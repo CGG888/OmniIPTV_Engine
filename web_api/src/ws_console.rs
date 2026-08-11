@@ -9,7 +9,7 @@ use axum::{
     },
     response::IntoResponse,
 };
-use futures_util::stream::StreamExt;
+use futures_util::{SinkExt, StreamExt};
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 use tokio::time::{interval, Duration};

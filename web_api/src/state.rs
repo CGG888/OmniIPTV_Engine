@@ -4,9 +4,9 @@
 
 use std::sync::Arc;
 use tokio::sync::RwLock;
-use core_logic::channel_manager::FailoverOrchestrator;
-use core_logic::epg_matcher::EpgMatcher;
-use core_logic::timeshift::TimeshiftRouter;
+use omni_core_logic::channel_manager::FailoverOrchestrator;
+use omni_core_logic::epg_matcher::EpgMatcher;
+use omni_core_logic::timeshift::TimeshiftRouter;
 use sqlx::{Sqlite, Pool};
 
 /// Application shared state
