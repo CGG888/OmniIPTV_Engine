@@ -34,7 +34,7 @@ impl From<Error> for io::Error {
             Error::SocketConfig(s) => io::Error::new(io::ErrorKind::Other, s),
             Error::MulticastJoin(s) => io::Error::new(io::ErrorKind::Other, s),
             Error::PipeCreation(s) => io::Error::new(io::ErrorKind::Other, s),
-            Error::Config(s) => io::Error::new(io::ErrorKind::Config, s),
+            Error::Config(s) => io::Error::new(io::ErrorKind::InvalidData, s),
         }
     }
 }

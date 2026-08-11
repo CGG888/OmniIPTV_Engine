@@ -189,7 +189,7 @@ impl FccRingBuffer {
 
         // Programs start at byte 13
         let mut offset = 13;
-        let programs = Vec::new();
+        let mut programs = Vec::new();
 
         // Parse program entries (until section_length - 9 bytes of program loop)
         let program_loop_end = 9 + section_length as usize - 4; // -4 for CRC

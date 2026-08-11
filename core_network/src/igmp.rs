@@ -39,7 +39,7 @@ pub fn create_multicast_socket(config: &MulticastConfig) -> Result<UdpSocket> {
         })?;
 
     // 4. Increase receive buffer size (16MB for high-bandwidth streams)
-    if let Err(e) = socket.set_recv_buffer_size(config.recv_buffer_size) {
+    if let Err(e) = socket.set_recv_buffer_size(config.recv_buffer_size as usize) {
         warn!("Failed to set recv_buffer_size to {}: {}", config.recv_buffer_size, e);
     }
 
@@ -57,7 +57,7 @@ pub fn create_multicast_socket(config: &MulticastConfig) -> Result<UdpSocket> {
                 e
             );
             // Fallback: set TTL explicitly and retry
-            if let Err(e) = socket.set_multicast_ttl(config.multicast_ttl) {
+            if let Err(e) = socket.set_multicast_ttl_v4(config.multicast_ttl) {
                 warn!("Failed to set multicast_ttl: {}", e);
             }
             socket.join_multicast_v4(&config.multicast_ip, &config.interface_ip)
@@ -73,10 +73,10 @@ pub fn create_multicast_socket(config: &MulticastConfig) -> Result<UdpSocket> {
     }
 
     // 6. Set multicast TTL
-    socket.set_multicast_ttl(config.multicast_ttl)?;
+    socket.set_multicast_ttl_v4(config.multicast_ttl)?;
 
     // 7. Disable multicast loopback
-    socket.set_multicast_loop(false)?;
+    socket.set_multicast_loop_v4(false)?;
 
     // 8. Set non-blocking mode for Tokio async runtime
     socket.set_nonblocking(true)?;
@@ -92,7 +92,10 @@ pub fn create_multicast_socket(config: &MulticastConfig) -> Result<UdpSocket> {
 
     // 9. Convert to Tokio UdpSocket
     let std_socket: std::net::UdpSocket = socket.into();
-    Ok(UdpSocket::from_std(std_socket))
+    UdpSocket::from_std(std_socket).map_err(|e| {
+        error!("Failed to convert to Tokio UdpSocket: {}", e);
+        Error::SocketConfig(e.to_string())
+    })
 }
 
 /// Health status of a multicast socket

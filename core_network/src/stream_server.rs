@@ -75,7 +75,7 @@ impl StreamServer {
     /// Start the streaming server
     pub async fn serve(self) -> Result<(), Error> {
         let listener = TcpListener::bind(self.bind_addr).await.map_err(|e| {
-            Error::Network(e.to_string())
+            Error::Io(e)
         })?;
 
         info!("Stream server listening on {}", self.bind_addr);
@@ -110,9 +110,7 @@ impl StreamServer {
     ) -> Result<(), Error> {
         // Read HTTP request
         let mut buf = [0u8; 2048];
-        let n = stream.read(&mut buf).await.map_err(|e| {
-            Error::Io(e.to_string())
-        })?;
+        let n = stream.read(&mut buf).await.map_err(Error::Io)?;
 
         if n == 0 {
             return Ok(());
@@ -147,9 +145,7 @@ impl StreamServer {
         channel_manager.record_view(channel_id);
 
         // Create multicast socket and join group
-        let udp_socket = create_multicast_socket(&multicast_config).map_err(|e| {
-            Error::MulticastJoin(e.to_string())
-        })?;
+        let udp_socket = create_multicast_socket(&multicast_config)?;
 
         info!("Streaming channel {} to {} via splice", channel_id, peer_addr);
 

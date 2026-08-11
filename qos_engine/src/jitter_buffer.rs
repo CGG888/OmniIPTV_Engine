@@ -196,10 +196,11 @@ impl JitterBuffer {
 
     /// Force advance the expected sequence when buffer is full
     fn force_advance(&mut self) {
-        if let Some((oldest_seq, _)) = self.buffer.first_key_value() {
+        if let Some(oldest_seq) = self.buffer.first_key() {
+            let oldest_seq = *oldest_seq;
             warn!("Buffer full, forcing advance from {} to {}",
                   self.expected_seq, oldest_seq.wrapping_add(1));
-            self.buffer.remove(oldest_seq);
+            self.buffer.remove(&oldest_seq);
             self.expected_seq = oldest_seq.wrapping_add(1);
             self.stats.packets_dropped += 1;
         }
@@ -228,7 +229,8 @@ impl JitterBuffer {
         let elapsed = self.last_output_time.elapsed();
         if elapsed.as_millis() as u64 > self.config.watchdog_timeout_ms {
             // Force advance: remove the oldest packet and move expected_seq forward
-            if let Some((oldest_seq, _)) = self.buffer.first_key_value().cloned() {
+            if let Some(oldest_seq) = self.buffer.first_key() {
+                let oldest_seq = *oldest_seq;
                 self.buffer.remove(&oldest_seq);
                 self.expected_seq = oldest_seq.wrapping_add(1);
                 self.last_output_time = Instant::now();

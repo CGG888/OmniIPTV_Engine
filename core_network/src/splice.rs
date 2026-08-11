@@ -9,48 +9,41 @@
 
 use nix::fcntl::{fcntl, FcntlArg, splice, SpliceFFlags};
 use std::io;
-use std::os::fd::{AsRawFd, OwnedFd};
-use std::os::unix::io::{FromRawFd, IntoRawFd};
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use std::os::fd::AsRawFd;
+use tokio::io::AsyncWriteExt;
 use tokio::io::unix::AsyncFd;
 use tokio::net::{TcpStream, UdpSocket};
 use tracing::{debug, error, info, warn};
-
-use crate::Error;
 
 /// RAII-protected kernel pipe wrapper
 ///
 /// Automatically closes both file descriptors when dropped,
 /// preventing FD leaks from early returns or errors.
 struct SafePipe {
-    read_fd: OwnedFd,
-    write_fd: OwnedFd,
+    read_fd: std::os::fd::RawFd,
+    write_fd: std::os::fd::RawFd,
 }
 
 impl SafePipe {
     /// Creates a new pipe with 1MB buffer capacity
     fn new() -> nix::Result<Self> {
-        let (r, w) = nix::unistd::pipe()?;
-
-        // Convert raw fds to OwnedFd for automatic cleanup (RAII)
-        let read_fd = unsafe { OwnedFd::from_raw_fd(r) };
-        let write_fd = unsafe { OwnedFd::from_raw_fd(w) };
+        let (read_fd, write_fd) = nix::unistd::pipe()?;
 
         // Expand pipe capacity to 1MB (default is only 64KB)
         // This prevents EAGAIN errors under high-bandwidth 4K streams
-        let _ = fcntl(w.as_raw_fd(), FcntlArg::F_SETPIPE_SZ(1024 * 1024));
+        let _ = fcntl(write_fd.as_raw_fd(), FcntlArg::F_SETPIPE_SZ(1024 * 1024));
 
         Ok(Self { read_fd, write_fd })
     }
 
     #[inline]
     fn read_fd(&self) -> std::os::fd::RawFd {
-        self.read_fd.as_raw_fd()
+        self.read_fd
     }
 
     #[inline]
     fn write_fd(&self) -> std::os::fd::RawFd {
-        self.write_fd.as_raw_fd()
+        self.write_fd
     }
 }
 

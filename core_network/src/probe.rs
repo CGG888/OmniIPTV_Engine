@@ -60,11 +60,11 @@ impl MulticastProbe {
         // Set a receive timeout
         let std_socket = socket.into_std()?;
         std_socket.set_read_timeout(Some(self.timeout))?;
-        let socket = UdpSocket::from_std(std_socket);
+        let udp_socket = UdpSocket::from_std(std_socket)?;
 
         // Try to receive a packet within the timeout
         let mut buf = [0u8; 188]; // Standard TS packet size
-        match tokio::time::timeout(self.timeout, socket.recv_from(&mut buf)).await {
+        match tokio::time::timeout(self.timeout, udp_socket.recv_from(&mut buf)).await {
             Ok(Ok((_size, _addr))) => {
                 info!("Discovered active source: {}:{}", multicast_ip, port);
                 Ok(Some(DiscoveredSource {
