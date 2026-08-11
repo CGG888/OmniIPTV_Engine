@@ -57,7 +57,7 @@ async fn ws_console(socket: WebSocket, state: Arc<AppState>) {
     // Send initial stats
     let initial_stats = WsMessage::Stats {
         uptime_secs: state.uptime_secs(),
-        channel_count: state.channel_manager.read().await.channels.len() as u32,
+        channel_count: state.channel_manager.read().await.get_channels().await.len() as u32,
         memory_mb: 0, // Would get from sysinfo
     };
 
@@ -73,7 +73,7 @@ async fn ws_console(socket: WebSocket, state: Arc<AppState>) {
     loop {
         tokio::select! {
             // Handle incoming messages
-            msg = receiver.recv() => {
+            msg = receiver.next() => {
                 match msg {
                     Ok(Message::Text(text)) => {
                         if text == "ping" {
@@ -90,7 +90,7 @@ async fn ws_console(socket: WebSocket, state: Arc<AppState>) {
             _ = interval_timer.tick() => {
                 let stats = WsMessage::Stats {
                     uptime_secs: state.uptime_secs(),
-                    channel_count: state.channel_manager.read().await.channels.len() as u32,
+                    channel_count: state.channel_manager.read().await.get_channels().await.len() as u32,
                     memory_mb: 0,
                 };
                 if sender.send(Message::Text(serde_json::to_string(&stats).unwrap())).await.is_err() {

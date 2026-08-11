@@ -46,7 +46,10 @@ impl<T: Serialize> IntoResponse for ApiResponse<T> {
             StatusCode::INTERNAL_SERVER_ERROR
         };
 
-        (status, Json(self)).into_response()
+        let json = Json(self);
+        let mut response = json.into_response();
+        *response.status_mut() = status;
+        response
     }
 }
 
@@ -60,7 +63,7 @@ pub async fn health_check() -> impl IntoResponse {
 
 /// GET /api/status - Server status
 pub async fn get_status(State(state): State<Arc<AppState>>) -> impl IntoResponse {
-    let channel_count = state.channel_manager.read().await.channels.len() as u32;
+    let channel_count = state.channel_manager.read().await.get_channels().await.len() as u32;
     let uptime = state.uptime_secs();
 
     ApiResponse::success(json!({
@@ -72,7 +75,7 @@ pub async fn get_status(State(state): State<Arc<AppState>>) -> impl IntoResponse
 
 /// GET /api/channels - List all channels
 pub async fn list_channels(State(state): State<Arc<AppState>>) -> impl IntoResponse {
-    let channels = state.channel_manager.read().await.channels.clone();
+    let channels = state.channel_manager.read().await.get_channels().await;
     let channel_list: Vec<HashMap<String, Value>> = channels
         .iter()
         .map(|c| {
@@ -100,7 +103,7 @@ pub async fn get_channel(
     State(state): State<Arc<AppState>>,
     Path(channel_id): Path<u32>,
 ) -> impl IntoResponse {
-    let channels = state.channel_manager.read().await.channels.clone();
+    let channels = state.channel_manager.read().await.get_channels().await;
     if let Some(channel) = channels.iter().find(|c| c.id == channel_id) {
         let active_url = channel.get_active_source().map(|s| s.url.clone());
         ApiResponse::success(json!({

@@ -228,6 +228,17 @@ impl Default for FailoverConfig {
     }
 }
 
+impl Default for FailoverConfig {
+    fn default() -> Self {
+        Self {
+            watchdog_interval_ms: 500,
+            switch_cooldown_ms: 200,
+            circuit_breaker_max_failures: 3,
+            circuit_breaker_cooldown_secs: 300,
+        }
+    }
+}
+
 /// Failover orchestrator with watchdog monitoring
 pub struct FailoverOrchestrator {
     channels: RwLock<Vec<Channel>>,
@@ -265,6 +276,11 @@ impl FailoverOrchestrator {
     pub async fn get_active_url(&self, channel_id: u32) -> Option<String> {
         let channels = self.channels.read().await;
         channels.iter().find(|c| c.id == channel_id).and_then(|c| c.get_active_url())
+    }
+
+    /// Get all channels (for web API)
+    pub async fn get_channels(&self) -> Vec<Channel> {
+        self.channels.read().await.clone()
     }
 
     /// Switch to next available source

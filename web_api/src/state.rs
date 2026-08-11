@@ -27,7 +27,7 @@ impl AppState {
     pub fn new(db: Pool<Sqlite>) -> Self {
         Self {
             db,
-            channel_manager: Arc::new(RwLock::new(FailoverOrchestrator::new())),
+            channel_manager: Arc::new(RwLock::new(FailoverOrchestrator::new(omni_core_logic::channel_manager::FailoverConfig::default()))),
             epg_matcher: Arc::new(RwLock::new(EpgMatcher::default())),
             timeshift_router: Arc::new(RwLock::new(TimeshiftRouter::default())),
             start_time: std::time::Instant::now(),
