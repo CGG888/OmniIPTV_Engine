@@ -12,7 +12,6 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::sync::{watch, RwLock};
 use tracing::{info, warn, error};
-use serde::Serialize;
 
 /// Source health status
 #[derive(Debug, Clone, Copy, PartialEq, serde::Serialize)]
@@ -30,6 +29,7 @@ pub struct ChannelSource {
     pub url: String,
     pub priority: u8,
     pub health: SourceHealth,
+    #[serde(skip)]
     pub last_check: Instant,
     pub consecutive_failures: u32,
 }
