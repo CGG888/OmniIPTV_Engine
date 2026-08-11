@@ -70,7 +70,7 @@ impl Default for TimeshiftConfig {
 /// Parse playseek parameter
 /// Format: "YYYYMMDDHHMMSS-YYYYMMDDHHMMSS"
 pub fn parse_playseek(playseek: &str) -> Option<(DateTime<FixedOffset>, DateTime<FixedOffset>)> {
-    let parts: Vec<&str> = playseek.split('-').collect()?;
+    let parts: Vec<&str> = playseek.split('-').collect::<Vec<_>>()?;
     if parts.len() != 2 {
         return None;
     }
@@ -280,7 +280,7 @@ impl WriteBuffer {
     }
 
     /// Set new file (called when starting new segment)
-    pub fn rotate(&mut self) -> std::io::Result<PathBuf> {
+    pub async fn rotate(&mut self) -> std::io::Result<PathBuf> {
         // Flush existing data first
         if !self.buffer.is_empty() {
             self.flush().await?;

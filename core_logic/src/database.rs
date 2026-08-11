@@ -3,7 +3,8 @@
 //! Simplified implementation using SQLite only for initial compilation.
 //! PostgreSQL/MySQL support can be added later with separate compilation.
 
-use sqlx::{Sqlite, Pool, SqlitePoolOptions};
+use sqlx::{Sqlite, Pool};
+use sqlx::sqlite::SqlitePoolOptions;
 use tracing::info;
 
 /// Database configuration

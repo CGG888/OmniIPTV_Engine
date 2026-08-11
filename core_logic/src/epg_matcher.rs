@@ -185,7 +185,7 @@ impl EpgMatcher {
         // For now, skip to Step C
 
         // Step C: Levenshtein distance fallback
-        let mut best_match: Option<(String, usize)> = None;
+        let mut best_match: Option<String> = None;
         let mut best_distance = self.config.max_levenshtein_distance + 1;
 
         for channel in known_channels {
