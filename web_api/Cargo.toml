@@ -8,7 +8,7 @@ description = "RESTful/WebSocket API and entry point"
 
 [dependencies]
 tokio.workspace = true
-axum.workspace = true
+axum = { version = "0.7", features = ["ws"] }
 tower.workspace = true
 tower-http.workspace = true
 sqlx.workspace = true

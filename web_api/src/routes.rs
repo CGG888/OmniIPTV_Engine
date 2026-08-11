@@ -11,6 +11,7 @@ use std::sync::Arc;
 
 use super::handlers;
 use super::state::AppState;
+use super::ws_console::ws_handler;
 
 /// Request logger middleware
 async fn log_requests<B>(req: axum::extract::Request<B>, next: middleware::Next) -> impl axum::response::IntoResponse {
@@ -34,7 +35,7 @@ pub fn create_router(state: Arc<AppState>) -> Router {
         // EPG
         .route("/epg/match", get(handlers::match_epg))
         // WebSocket
-        .route("/ws", get(handlers::ws_handler))
+        .route("/ws", get(ws_handler))
         .with_state(state)
         .layer(middleware::from_fn(log_requests));
 

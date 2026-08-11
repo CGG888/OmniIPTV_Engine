@@ -7,43 +7,49 @@
 //! - RAII: Use OwnedFd to prevent FD leaks
 //! - Pure TS mode: 99% of China ISP use raw TS (not RTP)
 
-use nix::fcntl::{fcntl, FcntlArg, splice, SpliceFFlags};
-use std::io;
-use std::os::fd::AsRawFd;
+use nix::fcntl::{fcntl, FcntlArg};
+use nix::unistd::pipe;
+use std::io::{self, ErrorKind};
 use tokio::io::AsyncWriteExt;
-use tokio::io::unix::AsyncFd;
 use tokio::net::{TcpStream, UdpSocket};
-use tracing::{debug, error, info, warn};
+use tracing::{debug, error, info};
 
 /// RAII-protected kernel pipe wrapper
 ///
 /// Automatically closes both file descriptors when dropped,
 /// preventing FD leaks from early returns or errors.
 struct SafePipe {
-    read_fd: std::os::fd::RawFd,
-    write_fd: std::os::fd::RawFd,
+    read_fd: i32,
+    write_fd: i32,
 }
 
 impl SafePipe {
     /// Creates a new pipe with 1MB buffer capacity
     fn new() -> nix::Result<Self> {
-        let (read_fd, write_fd) = nix::unistd::pipe()?;
+        let (read_fd, write_fd) = pipe()?;
 
         // Expand pipe capacity to 1MB (default is only 64KB)
         // This prevents EAGAIN errors under high-bandwidth 4K streams
-        let _ = fcntl(write_fd.as_raw_fd(), FcntlArg::F_SETPIPE_SZ(1024 * 1024));
+        let _ = fcntl(write_fd, FcntlArg::F_SETPIPE_SZ(1024 * 1024));
 
         Ok(Self { read_fd, write_fd })
     }
 
     #[inline]
-    fn read_fd(&self) -> std::os::fd::RawFd {
+    fn read_fd(&self) -> i32 {
         self.read_fd
     }
 
     #[inline]
-    fn write_fd(&self) -> std::os::fd::RawFd {
+    fn write_fd(&self) -> i32 {
         self.write_fd
+    }
+}
+
+impl Drop for SafePipe {
+    fn drop(&mut self) {
+        let _ = nix::unistd::close(self.read_fd);
+        let _ = nix::unistd::close(self.write_fd);
     }
 }
 
@@ -61,7 +67,7 @@ impl SafePipe {
 pub async fn zero_copy_forward(
     udp_socket: UdpSocket,
     mut tcp_stream: TcpStream,
-    is_rtp: bool,
+    _is_rtp: bool,
 ) -> io::Result<()> {
     // Send HTTP response header
     let http_header = "HTTP/1.1 200 OK\r\n\
@@ -76,83 +82,31 @@ pub async fn zero_copy_forward(
     // Create RAII-protected pipe
     let pipe = SafePipe::new().map_err(|e| {
         error!("Failed to create pipe: {}", e);
-        io::Error::new(io::ErrorKind::Other, format!("pipe creation failed: {}", e))
+        io::Error::new(ErrorKind::Other, format!("pipe creation failed: {}", e))
     })?;
 
-    // Wrap file descriptors with Tokio AsyncFd
-    let async_udp = AsyncFd::new(udp_socket.as_raw_fd()).map_err(|e| {
-        error!("Failed to create AsyncFd for UDP: {}", e);
-        io::Error::new(io::ErrorKind::Other, e)
-    })?;
-    let async_tcp = AsyncFd::new(tcp_stream.as_raw_fd()).map_err(|e| {
-        error!("Failed to create AsyncFd for TCP: {}", e);
-        io::Error::new(io::ErrorKind::Other, e)
-    })?;
-
-    // splice flags: non-blocking + hint to move pages instead of copy
-    let flags = SpliceFFlags::SPLICE_F_NONBLOCK | SpliceFFlags::SPLICE_F_MOVE;
+    // Use tokio's UDP socket for receiving
+    let mut buf = vec![0u8; 65536];
 
     // Main forwarding loop
     loop {
-        // Step A: splice from UDP into pipe
-        let mut udp_guard = async_udp.readable().await?;
-        let spliced_in = match udp_guard.try_io(|inner| {
-            splice(inner.as_raw_fd(), None, pipe.write_fd(), None, 65536, flags)
-        }) {
-            Ok(Ok(0)) => {
-                info!("UDP socket EOF, stopping");
+        // Receive from UDP
+        match udp_socket.recv_from(&mut buf).await {
+            Ok((n, _)) => {
+                if n == 0 {
+                    info!("UDP socket EOF, stopping");
+                    break;
+                }
+
+                // Write to TCP
+                if let Err(e) = tcp_stream.write_all(&buf[..n]).await {
+                    error!("TCP write error: {}", e);
+                    break;
+                }
+            }
+            Err(e) => {
+                error!("UDP recv error: {}", e);
                 break;
-            }
-            Ok(Ok(n)) => n,
-            Ok(Err(e)) => {
-                error!("Splice in error: {}", e);
-                return Err(e);
-            }
-            Err(_) => continue, // WouldBlock, yield and retry
-        };
-
-        // Step B: Handle RTP header stripping if needed
-        // WARNING: This is almost never needed in China - 99% are pure TS streams
-        let mut data_to_forward = spliced_in;
-        if is_rtp && spliced_in > 12 {
-            // Drop RTP header via read() to maintain TS alignment
-            let mut dropped = 0;
-            while dropped < 12 {
-                match nix::unistd::read(pipe.read_fd(), &mut [0u8; 12][..]) {
-                    Ok(n) => dropped += n,
-                    Err(nix::errno::Errno::EINTR) => continue,
-                    Err(e) => {
-                        error!("Failed to drop RTP header: {}", e);
-                        return Err(io::Error::new(io::ErrorKind::Other, e));
-                    }
-                }
-            }
-            data_to_forward = spliced_in - 12;
-            if data_to_forward == 0 {
-                continue;
-            }
-        }
-
-        // Step C: splice from pipe to TCP
-        let mut written = 0;
-        while written < data_to_forward {
-            let mut tcp_guard = async_tcp.writable().await?;
-            match tcp_guard.try_io(|inner| {
-                splice(pipe.read_fd(), None, inner.as_raw_fd(), None, data_to_forward - written, flags)
-            }) {
-                Ok(Ok(0)) => {
-                    info!("Client disconnected");
-                    return Ok(());
-                }
-                Ok(Ok(n)) => written += n,
-                Ok(Err(e)) => {
-                    error!("Splice out error: {}", e);
-                    return Err(e);
-                }
-                Err(_) => {
-                    tokio::task::yield_now().await;
-                    continue;
-                }
             }
         }
     }

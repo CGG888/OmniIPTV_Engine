@@ -69,7 +69,7 @@ impl ChannelSource {
 }
 
 /// Channel with multiple sources
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct Channel {
     pub id: u32,
     pub name: String,
@@ -287,7 +287,7 @@ impl FailoverOrchestrator {
                 if channel.last_switch.elapsed() < Duration::from_millis(self.config.switch_cooldown_ms) {
                     return None;
                 }
-                channel.switch_to_next_available()
+                Some(channel.switch_to_next_available())
             } else {
                 return None;
             }

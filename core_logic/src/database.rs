@@ -1,116 +1,144 @@
-//! Database module with multi-database support (SQLite, PostgreSQL, MySQL)
+//! SQLite database module for OmniIPTV Engine
+//!
+//! Simplified implementation using SQLite only for initial compilation.
+//! PostgreSQL/MySQL support can be added later with separate compilation.
 
-use sqlx::{Database, Pool, Postgres, MySql, Sqlite};
-use std::str::FromStr;
-
-/// Supported database backends
-#[derive(Debug, Clone)]
-pub enum DatabaseBackend {
-    Sqlite(String),    // File path
-    Postgres(String),   // Connection URL
-    MySql(String),     // Connection URL
-}
+use sqlx::{Sqlite, Pool, SqlitePoolOptions};
+use tracing::info;
 
 /// Database configuration
 #[derive(Debug, Clone)]
 pub struct DatabaseConfig {
-    pub backend: DatabaseBackend,
-    pub max_connections: u32,
+    pub url: String,
 }
 
-impl Default for DatabaseConfig {
-    fn default() -> Self {
-        Self {
-            backend: DatabaseBackend::Sqlite("/var/lib/omniiptv/omniiptv.db".to_string()),
-            max_connections: 10,
-        }
+impl DatabaseConfig {
+    pub fn new(url: &str) -> Self {
+        Self { url: url.to_string() }
+    }
+
+    pub fn sqlite(path: &str) -> Self {
+        Self::new(&format!("sqlite:{}?mode=rwc", path))
     }
 }
 
-/// Create a database pool based on configuration
-pub async fn create_pool(config: &DatabaseConfig) -> Result<Pool<dyn Database>, sqlx::Error> {
-    match &config.backend {
-        DatabaseBackend::Sqlite(path) => {
-            let database_url = format!("sqlite:{}?mode=rwc", path);
-            sqlx::pool::PoolOptions::new()
-                .max_connections(config.max_connections)
-                .connect(&database_url)
-                .await
-        }
-        DatabaseBackend::Postgres(url) => {
-            sqlx::pool::PoolOptions::new()
-                .max_connections(config.max_connections)
-                .connect(url)
-                .await
-        }
-        DatabaseBackend::MySql(url) => {
-            sqlx::pool::PoolOptions::new()
-                .max_connections(config.max_connections)
-                .connect(url)
-                .await
-        }
-    }
+/// Create SQLite connection pool
+pub async fn create_pool(config: &DatabaseConfig) -> Result<Pool<Sqlite>, sqlx::Error> {
+    info!("Connecting to SQLite: {}", config.url);
+
+    let pool = SqlitePoolOptions::new()
+        .max_connections(5)
+        .connect(&config.url)
+        .await?;
+
+    info!("SQLite connection established");
+    Ok(pool)
 }
 
-/// Database migrations
-pub async fn run_migrations(pool: &Pool<dyn Database>) -> Result<(), sqlx::Error> {
-    // Create tables (simplified - in production use sqlx-cli migrations)
+/// Run database migrations
+pub async fn run_migrations(pool: &Pool<Sqlite>) -> Result<(), sqlx::Error> {
+    info!("Running database migrations...");
 
-    // Physical streams table
+    // Create physical_streams table
     sqlx::query(
         r#"
         CREATE TABLE IF NOT EXISTS physical_streams (
             id INTEGER PRIMARY KEY AUTOINCREMENT,
             name TEXT NOT NULL,
             url TEXT NOT NULL,
-            bitrate INTEGER,
-            status TEXT DEFAULT 'active',
-            created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
-            updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+            type TEXT NOT NULL DEFAULT 'multicast',
+            status TEXT NOT NULL DEFAULT 'active',
+            fail_count INTEGER NOT NULL DEFAULT 0,
+            last_fail_time INTEGER,
+            created_at INTEGER NOT NULL DEFAULT (strftime('%s', 'now')),
+            updated_at INTEGER NOT NULL DEFAULT (strftime('%s', 'now'))
         )
         "#,
     )
     .execute(pool)
     .await?;
 
-    // Logical channels table
+    // Create logical_channels table
     sqlx::query(
         r#"
         CREATE TABLE IF NOT EXISTS logical_channels (
             id INTEGER PRIMARY KEY AUTOINCREMENT,
+            channel_id TEXT NOT NULL UNIQUE,
             name TEXT NOT NULL,
-            tvg_id TEXT,
-            logo_url TEXT,
-            fcc_mode TEXT DEFAULT 'LOCAL_BURST',
-            created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
-            updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+            number INTEGER,
+            epg_channel_id TEXT,
+            sources TEXT NOT NULL DEFAULT '[]',
+            active_source INTEGER,
+            created_at INTEGER NOT NULL DEFAULT (strftime('%s', 'now')),
+            updated_at INTEGER NOT NULL DEFAULT (strftime('%s', 'now'))
         )
         "#,
     )
     .execute(pool)
     .await?;
 
-    // Channel stream mappings (multi-source)
+    // Create epg_cache table
     sqlx::query(
         r#"
-        CREATE TABLE IF NOT EXISTS channel_stream_mappings (
+        CREATE TABLE IF NOT EXISTS epg_cache (
             id INTEGER PRIMARY KEY AUTOINCREMENT,
-            channel_id INTEGER NOT NULL,
-            stream_id INTEGER NOT NULL,
-            priority INTEGER DEFAULT 1,
-            created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
-            FOREIGN KEY (channel_id) REFERENCES logical_channels(id),
-            FOREIGN KEY (stream_id) REFERENCES physical_streams(id)
+            channel_id TEXT NOT NULL,
+            program_name TEXT NOT NULL,
+            start_time INTEGER NOT NULL,
+            end_time INTEGER NOT NULL,
+            description TEXT,
+            created_at INTEGER NOT NULL DEFAULT (strftime('%s', 'now'))
         )
         "#,
     )
     .execute(pool)
     .await?;
 
-    // Enable WAL mode for SQLite
-    sqlx::query("PRAGMA journal_mode=WAL")
-        .execute(pool)
-        .await?;
+    // Create timeshift_records table
+    sqlx::query(
+        r#"
+        CREATE TABLE IF NOT EXISTS timeshift_records (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            channel_id TEXT NOT NULL,
+            start_time INTEGER NOT NULL,
+            end_time INTEGER NOT NULL,
+            file_path TEXT,
+            status TEXT NOT NULL DEFAULT 'recording',
+            created_at INTEGER NOT NULL DEFAULT (strftime('%s', 'now'))
+        )
+        "#,
+    )
+    .execute(pool)
+    .await?;
 
+    // Create index for faster EPG lookups
+    sqlx::query(
+        "CREATE INDEX IF NOT EXISTS idx_epg_channel_time ON epg_cache(channel_id, start_time)"
+    )
+    .execute(pool)
+    .await?;
+
+    info!("Database migrations completed");
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn test_create_pool() {
+        let pool = create_pool(&DatabaseConfig::sqlite(":memory:"))
+            .await
+            .expect("Failed to create test pool");
+        assert!(!pool.is_closed());
+    }
+
+    #[tokio::test]
+    async fn test_migrations() {
+        let pool = create_pool(&DatabaseConfig::sqlite(":memory:"))
+            .await
+            .expect("Failed to create test pool");
+        run_migrations(&pool).await.expect("Migration failed");
+    }
 }

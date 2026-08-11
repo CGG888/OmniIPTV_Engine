@@ -7,13 +7,12 @@ use tokio::sync::RwLock;
 use core_logic::channel_manager::FailoverOrchestrator;
 use core_logic::epg_matcher::EpgMatcher;
 use core_logic::timeshift::TimeshiftRouter;
-use sqlx::Pool;
-use sqlx::Database;
+use sqlx::{Sqlite, Pool};
 
 /// Application shared state
 pub struct AppState {
-    /// Database connection pool
-    pub db: Pool<dyn Database>,
+    /// Database connection pool (SQLite)
+    pub db: Pool<Sqlite>,
     /// Channel manager with failover
     pub channel_manager: Arc<RwLock<FailoverOrchestrator>>,
     /// EPG matcher
@@ -25,7 +24,7 @@ pub struct AppState {
 }
 
 impl AppState {
-    pub fn new(db: Pool<dyn Database>) -> Self {
+    pub fn new(db: Pool<Sqlite>) -> Self {
         Self {
             db,
             channel_manager: Arc::new(RwLock::new(FailoverOrchestrator::new())),
