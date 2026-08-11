@@ -70,7 +70,7 @@ impl Default for TimeshiftConfig {
 /// Parse playseek parameter
 /// Format: "YYYYMMDDHHMMSS-YYYYMMDDHHMMSS"
 pub fn parse_playseek(playseek: &str) -> Option<(DateTime<FixedOffset>, DateTime<FixedOffset>)> {
-    let parts: Vec<&str> = playseek.split('-').collect::<Vec<_>>()?;
+    let parts: Vec<&str> = playseek.split('-').collect::<Vec<_>>();
     if parts.len() != 2 {
         return None;
     }
@@ -327,7 +327,7 @@ impl LocalRollingRecorder {
 
     /// Start a new segment (called every 5 minutes per documentation)
     pub async fn new_segment(&mut self) -> std::io::Result<PathBuf> {
-        let path = self.active_buffer.rotate()?;
+        let path = self.active_buffer.rotate().await?;
 
         // Check storage quota and evict old files if needed
         self.check_storage_quota().await?;

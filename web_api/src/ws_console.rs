@@ -7,13 +7,11 @@ use axum::{
         ws::{Message, WebSocket, WebSocketUpgrade},
         State,
     },
-    http::StatusCode,
     response::IntoResponse,
-    Json,
 };
+use futures_util::stream::StreamExt;
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
-use tokio::sync::broadcast;
 use tokio::time::{interval, Duration};
 
 use super::state::AppState;

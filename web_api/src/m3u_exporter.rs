@@ -21,9 +21,7 @@ impl M3uEntry {
         if let Some(id) = &self.tvg_id {
             attrs.push(format!("tvg-id=\"{}\"", id));
         }
-        if let Some(name) = &self.name {
-            attrs.push(format!("tvg-name=\"{}\"", name));
-        }
+        attrs.push(format!("tvg-name=\"{}\"", self.name));
         if let Some(logo) = &self.logo {
             attrs.push(format!("tvg-logo=\"{}\"", logo));
         }

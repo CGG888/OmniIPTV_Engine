@@ -7,7 +7,7 @@ use axum::{
     http::StatusCode,
     response::{IntoResponse, Json},
 };
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
 use std::{collections::HashMap, sync::Arc};
 
 use super::state::AppState;
@@ -19,19 +19,7 @@ pub struct ApiResponse<T> {
     pub error: Option<String>,
 }
 
-impl<T: Serialize> IntoResponse for ApiResponse<T> {
-    fn into_response(self) -> axum::response::Response {
-        let status = if self.success {
-            StatusCode::OK
-        } else {
-            StatusCode::INTERNAL_SERVER_ERROR
-        };
-
-        (status, Json(self)).into_response()
-    }
-}
-
-impl<T> ApiResponse<T> {
+impl<T: Serialize> ApiResponse<T> {
     pub fn success(data: T) -> Self {
         Self {
             success: true,
@@ -46,6 +34,18 @@ impl<T> ApiResponse<T> {
             data: None,
             error: Some(msg.into()),
         }
+    }
+}
+
+impl<T: Serialize> IntoResponse for ApiResponse<T> {
+    fn into_response(self) -> axum::response::Response {
+        let status = if self.success {
+            StatusCode::OK
+        } else {
+            StatusCode::INTERNAL_SERVER_ERROR
+        };
+
+        (status, Json(self)).into_response()
     }
 }
 
@@ -100,19 +100,19 @@ pub async fn list_channels(State(state): State<Arc<AppState>>) -> impl IntoRespo
 pub async fn get_channel(
     State(state): State<Arc<AppState>>,
     Path(channel_id): Path<u32>,
-) -> impl IntoResponse {
+) -> Box<dyn IntoResponse> {
     let channels = state.channel_manager.read().await.channels.clone();
     if let Some(channel) = channels.iter().find(|c| c.id == channel_id) {
         let active_url = channel.get_active_source().map(|s| s.url.clone());
-        ApiResponse::success(serde_json::json!({
+        Box::new(ApiResponse::success(serde_json::json!({
             "id": channel.id,
             "name": channel.name,
             "sources": channel.sources,
             "active_source": channel.active_source,
             "active_url": active_url,
-        }))
+        })))
     } else {
-        ApiResponse::<()>::error("Channel not found")
+        Box::new(ApiResponse::<()>::error("Channel not found"))
     }
 }
 
@@ -120,11 +120,11 @@ pub async fn get_channel(
 pub async fn get_stream_url(
     State(state): State<Arc<AppState>>,
     Path(channel_id): Path<u32>,
-) -> impl IntoResponse {
+) -> Box<dyn IntoResponse> {
     let url = state.channel_manager.read().await.get_active_url(channel_id).await;
     match url {
-        Some(url) => ApiResponse::success(serde_json::json!({ "url": url })),
-        None => ApiResponse::<()>::error("Channel not found or no active source"),
+        Some(url) => Box::new(ApiResponse::success(serde_json::json!({ "url": url }))),
+        None => Box::new(ApiResponse::<()>::error("Channel not found or no active source")),
     }
 }
 
@@ -132,11 +132,11 @@ pub async fn get_stream_url(
 pub async fn switch_source(
     State(state): State<Arc<AppState>>,
     Path(channel_id): Path<u32>,
-) -> impl IntoResponse {
+) -> Box<dyn IntoResponse> {
     let switched = state.channel_manager.write().await.switch_to_next_backup(channel_id).await;
     match switched {
-        Some(true) => ApiResponse::success(serde_json::json!({ "switched": true })),
-        _ => ApiResponse::<()>::error("No more backup sources available"),
+        Some(true) => Box::new(ApiResponse::success(serde_json::json!({ "switched": true }))),
+        _ => Box::new(ApiResponse::<()>::error("No more backup sources available")),
     }
 }
 
@@ -144,15 +144,15 @@ pub async fn switch_source(
 pub async fn match_epg(
     State(state): State<Arc<AppState>>,
     Query(params): Query<HashMap<String, String>>,
-) -> impl IntoResponse {
+) -> Box<dyn IntoResponse> {
     if let Some(name) = params.get("name") {
         let mut matcher = state.epg_matcher.write().await;
         let normalized = matcher.normalize(name);
-        ApiResponse::success(serde_json::json!({
+        Box::new(ApiResponse::success(serde_json::json!({
             "original": name,
             "normalized": normalized,
-        }))
+        })))
     } else {
-        ApiResponse::<()>::error("Missing 'name' parameter")
+        Box::new(ApiResponse::<()>::error("Missing 'name' parameter"))
     }
 }

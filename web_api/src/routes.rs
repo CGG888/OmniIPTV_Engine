@@ -7,6 +7,8 @@ use axum::{
     routing::{get, post},
     Router,
 };
+use axum::http::StatusCode;
+use axum::response::IntoResponse;
 use std::sync::Arc;
 
 use super::handlers;
@@ -14,7 +16,7 @@ use super::state::AppState;
 use super::ws_console::ws_handler;
 
 /// Request logger middleware
-async fn log_requests<B>(req: axum::extract::Request<B>, next: middleware::Next) -> impl axum::response::IntoResponse {
+async fn log_requests(req: axum::extract::Request, next: middleware::Next) -> impl IntoResponse {
     let path = req.uri().path().to_string();
     let method = req.method().to_string();
     tracing::debug!("{} {}", method, path);
@@ -45,8 +47,6 @@ pub fn create_router(state: Arc<AppState>) -> Router {
 }
 
 /// Fallback handler for unknown routes
-async fn fallback_handler() -> impl axum::response::IntoResponse {
+async fn fallback_handler() -> impl IntoResponse {
     (StatusCode::NOT_FOUND, "{\"error\":\"Not found\"}").into_response()
 }
-
-use axum::http::StatusCode;

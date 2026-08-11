@@ -25,9 +25,11 @@ clap.workspace = true
 uuid.workspace = true
 chrono.workspace = true
 futures.workspace = true
+futures-util.workspace = true
 tokio-util.workspace = true
 rust-embed.workspace = true
 notify.workspace = true
+omni_core_logic = { path = "../core_logic" }
 
 [dev-dependencies]
 axum-test = "15"
