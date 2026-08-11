@@ -1,0 +1,14 @@
+//! OmniIPTV Engine - Core Logic Layer
+//!
+//! This module provides core business logic including:
+//! - Channel management and failover orchestration
+//! - EPG matching with FTS5 and Levenshtein distance
+//! - Timeshift routing (HTTP template, RTSP bridge, local recording)
+
+pub mod channel_manager;
+pub mod epg_matcher;
+pub mod timeshift;
+pub mod database;
+pub mod error;
+
+pub use error::{Error, Result};

@@ -1,0 +1,18 @@
+//! OmniIPTV Engine - Core Network Layer
+//!
+//! This module provides the foundational network layer including:
+//! - IGMP v2/v3 multicast join/leave management
+//! - Linux splice() zero-copy forwarding
+//! - Multicast probe for source discovery
+//! - HTTP streaming server
+
+pub mod igmp;
+pub mod splice;
+pub mod probe;
+pub mod config;
+pub mod error;
+pub mod stream_server;
+
+pub use error::{Error, Result};
+pub use config::{Config, MulticastConfig};
+pub use stream_server::{StreamServer, ChannelManager, FccProvider, StreamHealth, StreamStats};

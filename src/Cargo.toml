@@ -1,0 +1,34 @@
+[package]
+name = "omni-iptv-engine"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+description = "OmniIPTV Engine - Next Generation IPTV Gateway"
+
+[[bin]]
+name = "omni-iptv-engine"
+path = "main.rs"
+
+[dependencies]
+# Workspace packages
+omni_core_network = { path = "../core_network" }
+omni_qos_engine = { path = "../qos_engine" }
+omni_core_logic = { path = "../core_logic" }
+omni_web_api = { path = "../web_api" }
+
+# CLI
+clap = { workspace = true, features = ["derive"] }
+
+# Logging
+tracing = { workspace = true }
+tracing-subscriber = { workspace = true }
+
+# Async
+tokio = { workspace = true, features = ["full"] }
+
+# Serialization
+toml = { workspace = true }
+
+# Error handling
+anyhow = { workspace = true }

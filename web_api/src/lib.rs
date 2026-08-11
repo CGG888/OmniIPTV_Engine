@@ -1,0 +1,17 @@
+//! OmniIPTV Engine - Web API Layer
+//!
+//! This module provides the HTTP API layer including:
+//! - RESTful endpoints for channel management
+//! - WebSocket for real-time monitoring
+//! - M3U and XMLTV export
+
+pub mod routes;
+pub mod handlers;
+pub mod m3u_exporter;
+pub mod ws_console;
+pub mod config;
+pub mod error;
+pub mod state;
+
+pub use error::{Error, Result};
+pub use state::AppState;

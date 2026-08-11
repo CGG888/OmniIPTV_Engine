@@ -1,0 +1,101 @@
+# OmniIPTV Engine Configuration
+# AGPL-3.0 Licensed - https://github.com/omni-iptv/omni-iptv-engine
+
+[server]
+# Server binding
+bind_address = "0.0.0.0"
+port = 8080
+
+[server.security]
+# Enable CORS for web console
+cors_enabled = true
+allowed_origins = ["*"]
+
+# Rate limiting (requests per minute per IP)
+rate_limit_rpm = 100
+
+[network]
+# Multicast settings
+multicast_ttl = 64
+multicast_recv_buffer_mb = 16
+igmp_version = "v3"  # v3 first, fallback to v2
+
+# IGMP join/leave timing (ms)
+igmp_join_delay_ms = 10000
+igmp_leave_delay_ms = 10000
+
+[network.igmp]
+# Auto-fallback: try v3 first, fall back to v2 on failure
+auto_fallback = true
+
+[splice]
+# Linux splice() zero-copy settings
+pipe_capacity_kb = 1024  # 1MB pipe capacity
+write_buffer_size_kb = 4096  # 4MB write buffer
+
+[qos]
+# Jitter Buffer configuration (packets 16-64)
+jitter_buffer_max = 32
+jitter_buffer_watchdog_ms = 40
+
+# FEC settings (SMPTE 2022-1)
+fec_enabled = true
+fec_primary_port = 8002
+fec_secondary_port = 8004
+fec_matrix_rows = 4
+fec_matrix_cols = 20
+fec_window_ms = 30
+
+[fcc]
+# Fast Channel Change (FCC) GOP buffer
+fcc_enabled = true
+fcc_buffer_size_mb = 4  # 4MB per channel
+
+# PAT/PMT injection
+auto_parse_pat_pmt = true
+
+[timeshift]
+# Timeshift/replay settings
+enabled = true
+default_mode = "local_rolling"  # http_template, rtsp_bridge, local_rolling
+
+[timeshift.local_rolling]
+storage_path = "/mnt/nvme_ssd/timeshift"
+chunk_size_mb = 128
+retention_hours = 72
+write_buffer_kb = 4096  # 4MB SSD protection buffer
+
+[timeshift.http_template]
+# Operator-provided HTTP replay URL template
+template = "http://replay.example.com/channel/{channel}?btime={btime}&etime={etime}"
+
+[failover]
+# Multi-source failover settings
+watchdog_interval_ms = 500
+switch_cooldown_ms = 200
+circuit_breaker_max_failures = 3
+circuit_breaker_cooldown_secs = 300
+
+[database]
+# Database backend: sqlite, postgres, mysql
+backend = "sqlite"
+path = "/var/lib/omniiptv/omniiptv.db"
+
+# Connection pool
+max_connections = 10
+
+[epg]
+# EPG matcher settings
+max_levenshtein_distance = 5
+
+# FTS5 tokenizer (for Chinese: trigram, english, unicode61)
+fts5_tokenizer = "trigram"
+
+[logging]
+# Logging configuration
+level = "info"  # trace, debug, info, warn, error
+format = "json"  # json, compact, pretty
+
+# Log rotation
+max_file_size_mb = 100
+max_files = 5

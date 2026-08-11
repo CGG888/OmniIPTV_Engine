@@ -1,0 +1,411 @@
+//! Channel manager with failover orchestration
+//!
+//! Implements multi-source failover with circuit breaker protection.
+//!
+//! **Key Features from Documentation:**
+//! - Primary → Backup1 → Backup2 主备源链
+//! - 500ms watchdog monitoring interval
+//! - 200ms switch cooldown (debounce)
+//! - Circuit breaker: 3 failures / 5 minutes cooldown
+
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+use tokio::sync::{watch, RwLock};
+use tracing::{info, warn, error};
+
+/// Source health status
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum SourceHealth {
+    Healthy,
+    Degraded(f32),    // Packet loss percentage
+    Failed,
+}
+
+/// Channel source (primary or backup)
+#[derive(Debug, Clone)]
+pub struct ChannelSource {
+    pub id: u32,
+    pub name: String,
+    pub url: String,
+    pub priority: u8,
+    pub health: SourceHealth,
+    pub last_check: Instant,
+    pub consecutive_failures: u32,
+}
+
+impl ChannelSource {
+    pub fn new(id: u32, name: String, url: String, priority: u8) -> Self {
+        Self {
+            id,
+            name,
+            url,
+            priority,
+            health: SourceHealth::Healthy,
+            last_check: Instant::now(),
+            consecutive_failures: 0,
+        }
+    }
+
+    pub fn mark_healthy(&mut self) {
+        self.health = SourceHealth::Healthy;
+        self.consecutive_failures = 0;
+        self.last_check = Instant::now();
+    }
+
+    pub fn mark_degraded(&mut self, loss_rate: f32) {
+        self.health = SourceHealth::Degraded(loss_rate);
+        self.last_check = Instant::now();
+    }
+
+    pub fn mark_failed(&mut self) {
+        self.health = SourceHealth::Failed;
+        self.consecutive_failures += 1;
+        self.last_check = Instant::now();
+    }
+
+    pub fn is_available(&self) -> bool {
+        !matches!(self.health, SourceHealth::Failed) || self.consecutive_failures < 3
+    }
+}
+
+/// Channel with multiple sources
+#[derive(Debug)]
+pub struct Channel {
+    pub id: u32,
+    pub name: String,
+    pub sources: Vec<ChannelSource>,
+    pub active_source: usize,
+    pub last_switch: Instant,
+}
+
+impl Channel {
+    pub fn new(id: u32, name: String) -> Self {
+        Self {
+            id,
+            name,
+            sources: Vec::new(),
+            active_source: 0,
+            last_switch: Instant::now(),
+        }
+    }
+
+    pub fn add_source(&mut self, name: String, url: String, priority: u8) {
+        let id = self.sources.len() as u32 + 1;
+        self.sources.push(ChannelSource::new(id, name, url, priority));
+        self.sources.sort_by_key(|s| s.priority);
+    }
+
+    pub fn get_active_source(&self) -> Option<&ChannelSource> {
+        self.sources.get(self.active_source)
+    }
+
+    pub fn get_active_url(&self) -> Option<String> {
+        self.get_active_source().map(|s| s.url.clone())
+    }
+
+    pub fn switch_to_source(&mut self, index: usize) -> bool {
+        if index < self.sources.len() && index != self.active_source {
+            let old_source = self.active_source;
+            self.active_source = index;
+            self.last_switch = Instant::now();
+            info!("Channel {} switched from source {} to {}", self.id, old_source, index);
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn switch_to_next_available(&mut self) -> bool {
+        let start = self.active_source;
+        let mut next = (start + 1) % self.sources.len();
+
+        // Find next available source
+        while next != start {
+            if self.sources[next].is_available() {
+                return self.switch_to_source(next);
+            }
+            next = (next + 1) % self.sources.len();
+        }
+
+        // If we get here, check if current source is still available
+        if self.sources[start].is_available() {
+            false // Stay on current source
+        } else if self.sources[next].is_available() {
+            self.switch_to_source(next)
+        } else {
+            false
+        }
+    }
+}
+
+/// Circuit breaker state
+#[derive(Debug, Clone)]
+pub struct CircuitBreaker {
+    /// Number of consecutive failures
+    failure_count: u32,
+    /// Last failure timestamp
+    last_failure_time: Option<Instant>,
+    /// Cooldown duration
+    cooldown: Duration,
+    /// Max failures before opening
+    max_failures: u32,
+    /// Is circuit open?
+    is_open: bool,
+}
+
+impl CircuitBreaker {
+    pub fn new(cooldown_secs: u64, max_failures: u32) -> Self {
+        Self {
+            failure_count: 0,
+            last_failure_time: None,
+            cooldown: Duration::from_secs(cooldown_secs),
+            max_failures,
+            is_open: false,
+        }
+    }
+
+    pub fn record_failure(&mut self) {
+        self.failure_count += 1;
+        self.last_failure_time = Some(Instant::now());
+
+        if self.failure_count >= self.max_failures {
+            self.is_open = true;
+            warn!("Circuit breaker opened after {} failures", self.failure_count);
+        }
+    }
+
+    pub fn record_success(&mut self) {
+        self.failure_count = 0;
+        self.is_open = false;
+    }
+
+    pub fn is_open(&self) -> bool {
+        if self.is_open {
+            if let Some(last_failure) = self.last_failure_time {
+                if last_failure.elapsed() > self.cooldown {
+                    // Cooldown passed, allow retry
+                    return false;
+                }
+            }
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn should_allow_request(&self) -> bool {
+        !self.is_open()
+    }
+}
+
+impl Default for CircuitBreaker {
+    fn default() -> Self {
+        Self::new(300, 3) // 5 minutes, 3 failures
+    }
+}
+
+/// Failover configuration
+#[derive(Debug, Clone)]
+pub struct FailoverConfig {
+    /// Watchdog monitoring interval (ms)
+    pub watchdog_interval_ms: u64,
+    /// Switch cooldown (ms) - prevents flapping
+    pub switch_cooldown_ms: u64,
+    /// Circuit breaker max failures
+    pub circuit_breaker_max_failures: u32,
+    /// Circuit breaker cooldown (seconds)
+    pub circuit_breaker_cooldown_secs: u64,
+}
+
+impl Default for FailoverConfig {
+    fn default() -> Self {
+        Self {
+            watchdog_interval_ms: 500,
+            switch_cooldown_ms: 200,
+            circuit_breaker_max_failures: 3,
+            circuit_breaker_cooldown_secs: 300,
+        }
+    }
+}
+
+/// Failover orchestrator with watchdog monitoring
+pub struct FailoverOrchestrator {
+    channels: RwLock<Vec<Channel>>,
+    circuit_breakers: RwLock<std::collections::HashMap<u32, CircuitBreaker>>,
+    config: FailoverConfig,
+    shutdown_tx: watch::Sender<()>,
+}
+
+impl FailoverOrchestrator {
+    pub fn new(config: FailoverConfig) -> Self {
+        let (shutdown_tx, _) = watch::channel(());
+        Self {
+            channels: RwLock::new(Vec::new()),
+            circuit_breakers: RwLock::new(std::collections::HashMap::new()),
+            config,
+            shutdown_tx,
+        }
+    }
+
+    pub async fn add_channel(&self, channel: Channel) {
+        let channel_id = channel.id;
+        self.channels.write().await.push(channel);
+        self.circuit_breakers.write().await.insert(
+            channel_id,
+            CircuitBreaker::new(self.config.circuit_breaker_cooldown_secs as u64, self.config.circuit_breaker_max_failures),
+        );
+    }
+
+    pub async fn remove_channel(&self, channel_id: u32) {
+        self.channels.write().await.retain(|c| c.id != channel_id);
+        self.circuit_breakers.write().await.remove(&channel_id);
+    }
+
+    /// Get active URL for a channel
+    pub async fn get_active_url(&self, channel_id: u32) -> Option<String> {
+        let channels = self.channels.read().await;
+        channels.iter().find(|c| c.id == channel_id).and_then(|c| c.get_active_url())
+    }
+
+    /// Switch to next available source
+    pub async fn switch_to_next_backup(&self, channel_id: u32) -> Option<bool> {
+        // Check circuit breaker
+        {
+            let cbs = self.circuit_breakers.read().await;
+            if let Some(cb) = cbs.get(&channel_id) {
+                if cb.is_open() {
+                    warn!("Channel {} circuit breaker is open, skipping switch", channel_id);
+                    return None;
+                }
+            }
+        }
+
+        let switched = {
+            let mut channels = self.channels.write().await;
+            if let Some(channel) = channels.iter_mut().find(|c| c.id == channel_id) {
+                // Check cooldown
+                if channel.last_switch.elapsed() < Duration::from_millis(self.config.switch_cooldown_ms) {
+                    return None;
+                }
+                channel.switch_to_next_available()
+            } else {
+                return None;
+            }
+        };
+
+        if switched == Some(true) {
+            // Record success in circuit breaker
+            let mut cbs = self.circuit_breakers.write().await;
+            if let Some(cb) = cbs.get_mut(&channel_id) {
+                cb.record_success();
+            }
+        }
+
+        switched
+    }
+
+    /// Record a failure for a channel
+    pub async fn record_failure(&self, channel_id: u32) {
+        let mut cbs = self.circuit_breakers.write().await;
+        if let Some(cb) = cbs.get_mut(&channel_id) {
+            cb.record_failure();
+        }
+    }
+
+    /// Record success for a channel
+    pub async fn record_success(&self, channel_id: u32) {
+        let mut cbs = self.circuit_breakers.write().await;
+        if let Some(cb) = cbs.get_mut(&channel_id) {
+            cb.record_success();
+        }
+    }
+
+    /// Get all channels
+    pub async fn get_channels(&self) -> Vec<Channel> {
+        self.channels.read().await.clone()
+    }
+
+    /// Get channel by ID
+    pub async fn get_channel(&self, channel_id: u32) -> Option<Channel> {
+        self.channels.read().await.iter().find(|c| c.id == channel_id).cloned()
+    }
+
+    /// Start watchdog monitoring task
+    pub fn start_watchdog(&self) -> tokio::task::JoinHandle<()> {
+        let channels = Arc::new(RwLock::new(Vec::<Channel>::new()));
+        let config = self.config.clone();
+
+        // Note: In real implementation, would spawn a background task
+        // that monitors source health and triggers failover
+        tokio::spawn(async move {
+            let interval = Duration::from_millis(config.watchdog_interval_ms);
+            loop {
+                tokio::time::sleep(interval).await;
+                // Watchdog logic would go here
+            }
+        })
+    }
+
+    /// Trigger graceful shutdown
+    pub fn shutdown(&self) {
+        let _ = self.shutdown_tx.send(());
+    }
+}
+
+impl Default for FailoverOrchestrator {
+    fn default() -> Self {
+        Self::new(FailoverConfig::default())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_channel_switch() {
+        let mut channel = Channel::new(1, "Test Channel".to_string());
+        channel.add_source("Primary".to_string(), "udp://239.1.1.1:8000".to_string(), 1);
+        channel.add_source("Backup1".to_string(), "udp://239.1.1.2:8000".to_string(), 2);
+
+        assert_eq!(channel.active_source, 0);
+        assert!(channel.get_active_url().is_some());
+
+        // Switch to next
+        assert!(channel.switch_to_next_available());
+        assert_eq!(channel.active_source, 1);
+
+        // Mark source as failed
+        channel.sources[0].mark_failed();
+        channel.sources[0].consecutive_failures = 3;
+        assert!(!channel.sources[0].is_available());
+    }
+
+    #[test]
+    fn test_circuit_breaker() {
+        let mut cb = CircuitBreaker::new(1, 3); // 1 second cooldown, 3 max failures
+
+        // Record failures
+        cb.record_failure();
+        assert!(!cb.is_open());
+
+        cb.record_failure();
+        assert!(!cb.is_open());
+
+        cb.record_failure(); // Third failure opens circuit
+        assert!(cb.is_open());
+
+        // Wait for cooldown
+        std::thread::sleep(Duration::from_secs(2));
+        assert!(!cb.is_open()); // Should close after cooldown
+    }
+
+    #[test]
+    fn test_failover_config() {
+        let config = FailoverConfig::default();
+        assert_eq!(config.watchdog_interval_ms, 500);
+        assert_eq!(config.switch_cooldown_ms, 200);
+        assert_eq!(config.circuit_breaker_max_failures, 3);
+        assert_eq!(config.circuit_breaker_cooldown_secs, 300);
+    }
+}
