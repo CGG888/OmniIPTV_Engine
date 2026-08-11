@@ -8,7 +8,6 @@ use tokio::net::UdpSocket;
 use tracing::{info, warn};
 
 use crate::config::MulticastConfig;
-use crate::Error;
 
 /// Discovered multicast source information
 #[derive(Debug, Clone)]
@@ -40,7 +39,7 @@ impl MulticastProbe {
         multicast_ip: Ipv4Addr,
         port: u16,
         bind_interface: Ipv4Addr,
-    ) -> Result<Option<DiscoveredSource>> {
+    ) -> crate::Result<Option<DiscoveredSource>> {
         let config = MulticastConfig {
             multicast_ip,
             port,

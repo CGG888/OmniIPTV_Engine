@@ -74,21 +74,25 @@ impl StreamServer {
 
     /// Start the streaming server
     pub async fn serve(self) -> Result<(), Error> {
-        let listener = TcpListener::bind(self.bind_addr).await.map_err(|e| {
+        let listener = TcpListener::bind(&self.bind_addr).await.map_err(|e| {
             Error::Io(e)
         })?;
+
+        let channel_manager = Arc::clone(&self.channel_manager);
+        let fcc_manager = self.fcc_manager.clone();
+        let use_splice = self.use_splice;
 
         info!("Stream server listening on {}", self.bind_addr);
 
         loop {
             match listener.accept().await {
                 Ok((stream, peer_addr)) => {
-                    let channel_manager = Arc::clone(&self.channel_manager);
-                    let fcc_manager = self.fcc_manager.clone();
+                    let cm = Arc::clone(&channel_manager);
+                    let fm = fcc_manager.clone();
 
                     // Spawn a new task for each client
                     tokio::spawn(async move {
-                        if let Err(e) = self.handle_client(stream, peer_addr, channel_manager, fcc_manager).await {
+                        if let Err(e) = handle_client_impl(stream, peer_addr, cm, fm, use_splice).await {
                             error!("Client handler error: {}", e);
                         }
                     });
@@ -99,74 +103,74 @@ impl StreamServer {
             }
         }
     }
+}
 
-    /// Handle a single client connection
-    async fn handle_client(
-        &self,
-        mut stream: TcpStream,
-        peer_addr: SocketAddr,
-        channel_manager: Arc<dyn ChannelManager>,
-        fcc_manager: Option<Arc<dyn FccProvider>>,
-    ) -> Result<(), Error> {
-        // Read HTTP request
-        let mut buf = [0u8; 2048];
-        let n = stream.read(&mut buf).await.map_err(Error::Io)?;
+/// Handle a single client connection (standalone function for use in spawn)
+async fn handle_client_impl(
+    mut stream: TcpStream,
+    peer_addr: SocketAddr,
+    channel_manager: Arc<dyn ChannelManager>,
+    fcc_manager: Option<Arc<dyn FccProvider>>,
+    use_splice: bool,
+) -> Result<(), Error> {
+    // Read HTTP request
+    let mut buf = [0u8; 2048];
+    let n = stream.read(&mut buf).await.map_err(Error::Io)?;
 
-        if n == 0 {
+    if n == 0 {
+        return Ok(());
+    }
+
+    // Parse HTTP request
+    let request = String::from_utf8_lossy(&buf[..n]);
+    debug!("Request from {}: {}", peer_addr, request.lines().next().unwrap_or(""));
+
+    // Extract channel ID from URL (format: /stream/{channel_id})
+    let channel_id = match parse_stream_path(&request) {
+        Some(id) => id,
+        None => {
+            // Send 404 response
+            let resp = "HTTP/1.1 404 Not Found\r\n\r\n";
+            stream.write_all(resp.as_bytes()).await.ok();
             return Ok(());
         }
+    };
 
-        // Parse HTTP request
-        let request = String::from_utf8_lossy(&buf[..n]);
-        debug!("Request from {}: {}", peer_addr, request.lines().next().unwrap_or(""));
-
-        // Extract channel ID from URL (format: /stream/{channel_id})
-        let channel_id = match parse_stream_path(&request) {
-            Some(id) => id,
-            None => {
-                // Send 404 response
-                let resp = "HTTP/1.1 404 Not Found\r\n\r\n";
-                stream.write_all(resp.as_bytes()).await.ok();
-                return Ok(());
-            }
-        };
-
-        // Get multicast configuration for this channel
-        let multicast_config = match channel_manager.get_multicast_url(channel_id) {
-            Some(cfg) => cfg,
-            None => {
-                let resp = "HTTP/1.1 404 Not Found\r\n\r\nChannel not found";
-                stream.write_all(resp.as_bytes()).await.ok();
-                return Ok(());
-            }
-        };
-
-        // Record view for statistics
-        channel_manager.record_view(channel_id);
-
-        // Create multicast socket and join group
-        let udp_socket = create_multicast_socket(&multicast_config)?;
-
-        info!("Streaming channel {} to {} via splice", channel_id, peer_addr);
-
-        // Send burst payload first (FCC fast channel change)
-        if let Some(ref fcc) = fcc_manager {
-            if let Some(burst) = fcc.get_burst_payload(channel_id) {
-                debug!("Sending FCC burst {} bytes", burst.len());
-                // Note: This would be sent before HTTP body, via 200 response
-            }
+    // Get multicast configuration for this channel
+    let multicast_config = match channel_manager.get_multicast_url(channel_id) {
+        Some(cfg) => cfg,
+        None => {
+            let resp = "HTTP/1.1 404 Not Found\r\n\r\nChannel not found";
+            stream.write_all(resp.as_bytes()).await.ok();
+            return Ok(());
         }
+    };
 
-        // Perform splice forwarding
-        if self.use_splice {
-            zero_copy_forward(udp_socket, stream, false).await?;
-        } else {
-            // Fallback to user-space forwarding
-            forward_user_space(udp_socket, stream).await?;
+    // Record view for statistics
+    channel_manager.record_view(channel_id);
+
+    // Create multicast socket and join group
+    let udp_socket = create_multicast_socket(&multicast_config)?;
+
+    info!("Streaming channel {} to {} via splice", channel_id, peer_addr);
+
+    // Send burst payload first (FCC fast channel change)
+    if let Some(ref fcc) = fcc_manager {
+        if let Some(burst) = fcc.get_burst_payload(channel_id) {
+            debug!("Sending FCC burst {} bytes", burst.len());
+            // Note: This would be sent before HTTP body, via 200 response
         }
-
-        Ok(())
     }
+
+    // Perform splice forwarding
+    if use_splice {
+        zero_copy_forward(udp_socket, stream, false).await?;
+    } else {
+        // Fallback to user-space forwarding
+        forward_user_space(udp_socket, stream).await?;
+    }
+
+    Ok(())
 }
 
 /// Parse channel ID from HTTP GET request

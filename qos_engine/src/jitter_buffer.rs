@@ -171,7 +171,7 @@ impl JitterBuffer {
     /// Uses half-ring space comparison: diff must be positive and less than 32768
     #[inline]
     fn is_newer_than(seq: u16, expected: u16) -> bool {
-        let diff = (seq as i32).wrapping_sub(expected as i32) as i16;
+        let diff = (seq as i32).wrapping_sub(expected as i32);
         diff > 0 && diff < 32768
     }
 
@@ -179,7 +179,7 @@ impl JitterBuffer {
     /// A sequence is "too old" if it's more than 32768 behind expected,
     /// or if it's more than max_seq_gap behind even if within half-ring
     fn is_too_old(&self, seq: u16) -> bool {
-        let diff = (self.expected_seq as i32).wrapping_sub(seq as i32) as i16;
+        let diff = (self.expected_seq as i32).wrapping_sub(seq as i32);
 
         // More than half the sequence space behind = definitely too old
         if diff > 32768 {

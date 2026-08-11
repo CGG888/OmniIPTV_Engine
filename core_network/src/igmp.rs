@@ -17,7 +17,7 @@ use crate::Error;
 /// - `igmp_version = 3` (auto-fallback to v2 on failure)
 /// - `igmp_leave_delay_s = 10` (delay Leave to prevent frequent Join/Leave)
 /// - `recv_buffer_size = 16MB` (handle burst high-bandwidth)
-pub fn create_multicast_socket(config: &MulticastConfig) -> Result<UdpSocket> {
+pub fn create_multicast_socket(config: &MulticastConfig) -> crate::Result<UdpSocket> {
     // 1. Create IPv4 UDP socket
     let socket = Socket::new(Domain::IPV4, Type::DGRAM, Some(Protocol::UDP))
         .map_err(|e| {

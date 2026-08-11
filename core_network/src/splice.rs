@@ -19,14 +19,18 @@ use tracing::{debug, error, info};
 /// Automatically closes both file descriptors when dropped,
 /// preventing FD leaks from early returns or errors.
 struct SafePipe {
-    read_fd: i32,
-    write_fd: i32,
+    read_fd: std::os::fd::RawFd,
+    write_fd: std::os::fd::RawFd,
 }
 
 impl SafePipe {
     /// Creates a new pipe with 1MB buffer capacity
     fn new() -> nix::Result<Self> {
         let (read_fd, write_fd) = pipe()?;
+
+        // Get raw file descriptors
+        let read_fd = read_fd.into_raw_fd();
+        let write_fd = write_fd.into_raw_fd();
 
         // Expand pipe capacity to 1MB (default is only 64KB)
         // This prevents EAGAIN errors under high-bandwidth 4K streams
@@ -36,12 +40,12 @@ impl SafePipe {
     }
 
     #[inline]
-    fn read_fd(&self) -> i32 {
+    fn read_fd(&self) -> std::os::fd::RawFd {
         self.read_fd
     }
 
     #[inline]
-    fn write_fd(&self) -> i32 {
+    fn write_fd(&self) -> std::os::fd::RawFd {
         self.write_fd
     }
 }
