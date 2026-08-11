@@ -7,13 +7,14 @@ use axum::{
     http::StatusCode,
     response::{IntoResponse, Json},
 };
-use serde::Serialize;
+use serde::{Serialize, Serializer};
 use serde_json::{json, Value};
 use std::{collections::HashMap, sync::Arc};
 
 use super::state::AppState;
 
 /// API response wrapper
+#[derive(Serialize)]
 pub struct ApiResponse<T> {
     pub success: bool,
     pub data: Option<T>,
@@ -49,7 +50,8 @@ impl<T: Serialize> IntoResponse for ApiResponse<T> {
         let json_string = serde_json::to_string(&self).unwrap();
         let body = axum::body::Body::from(json_string);
 
-        axum::response::Response::builder(status)
+        axum::response::Response::builder()
+            .status(status)
             .header("Content-Type", "application/json")
             .body(body)
             .unwrap()
