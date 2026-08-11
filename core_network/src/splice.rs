@@ -10,6 +10,7 @@
 use nix::fcntl::{fcntl, FcntlArg};
 use nix::unistd::pipe;
 use std::io::{self, ErrorKind};
+use std::os::fd::IntoRawFd;
 use tokio::io::AsyncWriteExt;
 use tokio::net::{TcpStream, UdpSocket};
 use tracing::{debug, error, info};

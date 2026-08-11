@@ -99,7 +99,7 @@ impl MulticastProbe {
 
         for ip_u32 in start_u32..=end_u32 {
             let ip = Ipv4Addr::from(ip_u32);
-            if let Some(source) = self.probe_single(ip, port, bind_interface).await {
+            if let Ok(Some(source)) = self.probe_single(ip, port, bind_interface).await {
                 results.push(source);
             }
         }
