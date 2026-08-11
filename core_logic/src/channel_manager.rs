@@ -12,9 +12,10 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::sync::{watch, RwLock};
 use tracing::{info, warn, error};
+use serde::Serialize;
 
 /// Source health status
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq, serde::Serialize)]
 pub enum SourceHealth {
     Healthy,
     Degraded(f32),    // Packet loss percentage
@@ -22,7 +23,7 @@ pub enum SourceHealth {
 }
 
 /// Channel source (primary or backup)
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize)]
 pub struct ChannelSource {
     pub id: u32,
     pub name: String,

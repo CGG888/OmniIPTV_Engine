@@ -46,10 +46,13 @@ impl<T: Serialize> IntoResponse for ApiResponse<T> {
             StatusCode::INTERNAL_SERVER_ERROR
         };
 
-        let json = Json(self);
-        let mut response = json.into_response();
-        *response.status_mut() = status;
-        response
+        let json_string = serde_json::to_string(&self).unwrap();
+        let body = axum::body::Body::from(json_string);
+
+        axum::response::Response::builder(status)
+            .header("Content-Type", "application/json")
+            .body(body)
+            .unwrap()
     }
 }
 

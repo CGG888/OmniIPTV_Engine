@@ -75,12 +75,12 @@ async fn ws_console(socket: WebSocket, state: Arc<AppState>) {
             // Handle incoming messages
             msg = receiver.next() => {
                 match msg {
-                    Ok(Message::Text(text)) => {
+                    Some(Ok(Message::Text(text))) => {
                         if text == "ping" {
                             let _ = sender.send(Message::Text(serde_json::to_string(&WsMessage::Pong).unwrap())).await;
                         }
                     }
-                    Ok(Message::Close(_)) | Err(_) => {
+                    Some(Ok(Message::Close(_))) | Some(Err(_)) | None => {
                         break;
                     }
                     _ => {}
