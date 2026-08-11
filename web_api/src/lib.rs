@@ -15,3 +15,6 @@ pub mod state;
 
 pub use error::{Error, Result};
 pub use state::AppState;
+
+// Re-export database from core_logic
+pub use omni_core_logic::database::{create_pool, run_migrations, DatabaseConfig};
