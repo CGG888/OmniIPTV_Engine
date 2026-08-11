@@ -17,6 +17,9 @@ omni_qos_engine = { path = "../qos_engine" }
 omni_core_logic = { path = "../core_logic" }
 omni_web_api = { path = "../web_api" }
 
+# Web framework
+axum = { workspace = true }
+
 # CLI
 clap = { workspace = true, features = ["derive"] }
 

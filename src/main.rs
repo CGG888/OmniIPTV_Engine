@@ -8,14 +8,11 @@
 
 use std::net::SocketAddr;
 use clap::Parser;
-use tracing::{info, error, Level};
+use tracing::info;
 use tracing_subscriber::{fmt, layer::SubscriberExt, util::SubscriberInitExt, EnvFilter};
 
-#[cfg(not(feature = "streaming-only"))]
 use omni_web_api::routes::create_router;
-#[cfg(not(feature = "streaming-only"))]
 use omni_web_api::state::AppState;
-#[cfg(not(feature = "streaming-only"))]
 use omni_core_logic::database::{create_pool, run_migrations, DatabaseConfig};
 
 /// CLI arguments
