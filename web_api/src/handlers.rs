@@ -145,6 +145,8 @@ pub async fn stream_channel(
     use futures_util::stream;
     use omni_core_network::igmp::create_multicast_socket;
 
+    eprintln!("[DEBUG] stream_channel handler called for channel_id={}", channel_id);
+
     // Get multicast config
     let multicast_cfg = {
         let channels = state.channel_manager.read().await.get_channels().await;
@@ -159,22 +161,28 @@ pub async fn stream_channel(
 
     tracing::info!("Streaming channel {} from {}", channel_id, multicast_cfg.multicast_ip);
 
+    eprintln!("[DEBUG] Creating stream body for channel_id={}", channel_id);
+
     let body = Body::from_stream(stream::unfold((udp_socket, 0usize), |(mut socket, mut recv_count)| async move {
+        eprintln!("[DEBUG] unfold callback called, recv_count={}", recv_count);
         let mut buf = vec![0u8; 65536];
         match socket.recv_from(&mut buf).await {
             Ok((n, _)) => {
                 recv_count += 1;
-                if recv_count == 1 {
-                    // Log first packet hex for debugging
-                    let hex = buf[..n.min(64)].iter().map(|b| format!("{:02x}", b)).collect::<Vec<_>>().join(" ");
-                    eprintln!("[DEBUG] First packet #{} ({} bytes): {}", recv_count, n, hex);
-                }
-                // Auto-detect RTP: check version field (buf[0] & 0xC0 == 0x80 means RTP v2)
+                let hex = buf[..n.min(64)].iter().map(|b| format!("{:02x}", b)).collect::<Vec<_>>().join(" ");
+                eprintln!("[DEBUG] recv_count={}, n={}, hex={}", recv_count, n, hex);
                 let header_len = if (buf[0] & 0xC0) == 0x80 { 12 } else { 0 };
                 let data = &buf[header_len..n];
                 Some((Ok::<_, std::io::Error>(Bytes::copy_from_slice(data)), (socket, recv_count)))
             }
-            _ => None,
+            Ok((0, _)) => {
+                eprintln!("[DEBUG] recv returned 0 bytes");
+                Some((Ok::<_, std::io::Error>(Bytes::new()), (socket, recv_count)))
+            }
+            Err(e) => {
+                eprintln!("[DEBUG] recv_from error: {}", e);
+                None
+            }
         }
     }));
 
