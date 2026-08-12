@@ -8,7 +8,7 @@ description = "RESTful/WebSocket API and entry point"
 
 [dependencies]
 tokio.workspace = true
-axum = { version = "0.7", features = ["ws", "stream"] }
+axum = { version = "0.7", features = ["ws", "tokio"] }
 tower.workspace = true
 tower-http.workspace = true
 sqlx.workspace = true
@@ -29,6 +29,7 @@ futures-util.workspace = true
 tokio-util.workspace = true
 rust-embed.workspace = true
 notify.workspace = true
+bytes.workspace = true
 omni_core_logic = { path = "../core_logic" }
 omni_core_network = { path = "../core_network" }
 
