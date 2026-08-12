@@ -64,6 +64,7 @@ async fn load_channels_from_db(db: &Pool<Sqlite>, channel_manager: &Arc<RwLock<F
     .await
     .unwrap_or_default();
 
+    let count = channels.len();
     for (channel_id, name, number, sources_json) in channels {
         // Parse sources JSON manually
         let sources: Vec<ChannelSource> = parse_sources_from_json(&sources_json);
@@ -79,7 +80,7 @@ async fn load_channels_from_db(db: &Pool<Sqlite>, channel_manager: &Arc<RwLock<F
         channel_manager.write().await.add_channel(channel).await;
     }
 
-    tracing::info!("Loaded {} channels from database", channels.len());
+    tracing::info!("Loaded {} channels from database", count);
 }
 
 /// Parse sources from JSON without needing ChannelSource to implement Deserialize
