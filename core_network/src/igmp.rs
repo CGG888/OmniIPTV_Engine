@@ -55,7 +55,7 @@ pub fn create_multicast_socket(config: &MulticastConfig) -> crate::Result<UdpSoc
                 libc::SOL_SOCKET,
                 libc::SO_BINDTODEVICE,
                 if_name_c.as_ptr() as *const libc::c_void,
-                if_name_c.byte_len() as libc::socklen_t,
+                if_name_c.as_bytes_with_nul().len() as libc::socklen_t,
             )
         };
         if ret < 0 {
