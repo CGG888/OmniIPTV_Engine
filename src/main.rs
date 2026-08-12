@@ -84,8 +84,8 @@ async fn run_server(bind_addr: SocketAddr) -> Result<(), Box<dyn std::error::Err
     run_migrations(&pool).await
         .map_err(|e| format!("Migration error: {}", e))?;
 
-    // Create application state
-    let state = std::sync::Arc::new(AppState::new(pool));
+    // Create application state (loads channels from DB)
+    let state = std::sync::Arc::new(AppState::new(pool).await);
 
     // Create router
     let app = create_router(state.clone());
