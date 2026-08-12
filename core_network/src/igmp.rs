@@ -43,13 +43,35 @@ pub fn create_multicast_socket(config: &MulticastConfig) -> crate::Result<UdpSoc
         warn!("Failed to set recv_buffer_size to {}: {}", config.recv_buffer_size, e);
     }
 
-    // 5. Set multicast outgoing interface (by interface name or IP)
+    // 5. Bind socket to specific interface (SO_BINDTODEVICE)
+    #[cfg(unix)]
     if let Some(ref if_name) = config.interface_name {
-        // Use interface name directly - get ifindex and set IP_MULTICAST_IF
+        use std::os::fd::AsRawFd;
+        // SO_BINDTODEVICE binds the socket to a specific interface
+        let if_name_c = std::ffi::CString::new(if_name.as_str()).unwrap();
+        let ret = unsafe {
+            libc::setsockopt(
+                socket.as_raw_fd(),
+                libc::SOL_SOCKET,
+                libc::SO_BINDTODEVICE,
+                if_name_c.as_ptr() as *const libc::c_void,
+                if_name_c.byte_len() as libc::socklen_t,
+            )
+        };
+        if ret < 0 {
+            warn!("Failed to SO_BINDTODEVICE {}: {}", if_name, std::io::Error::last_os_error());
+        } else {
+            info!("SO_BINDTODEVICE set to {}", if_name);
+        }
+    }
+
+    // 6. Set multicast outgoing interface (by interface name or IP)
+    if let Some(ref if_name) = config.interface_name {
         #[cfg(unix)]
         {
             use std::os::fd::AsRawFd;
-            let ifindex = unsafe { libc::if_nametoindex(if_name.as_ptr() as *const libc::c_char) };
+            let if_name_c = std::ffi::CString::new(if_name.as_str()).unwrap();
+            let ifindex = unsafe { libc::if_nametoindex(if_name_c.as_ptr()) };
             if ifindex == 0 {
                 warn!("Failed to get ifindex for {}, falling back to IP method", if_name);
             } else {
@@ -71,7 +93,7 @@ pub fn create_multicast_socket(config: &MulticastConfig) -> crate::Result<UdpSoc
         }
     }
 
-    // 6. Join multicast group (try IGMPv3 first, fallback to v2)
+    // 7. Join multicast group (try IGMPv3 first, fallback to v2)
     match socket.join_multicast_v4(&config.multicast_ip, &config.interface_ip) {
         Ok(_) => {
             info!(
