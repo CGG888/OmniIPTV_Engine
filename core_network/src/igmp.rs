@@ -61,7 +61,7 @@ pub fn create_multicast_socket(config: &MulticastConfig) -> crate::Result<UdpSoc
 
         let mut mreq: libc::ip_mreqn = unsafe { std::mem::zeroed() };
         mreq.imr_multiaddr.s_addr = std::net::Ipv4Addr::from(config.multicast_ip).into();
-        mreq.imr_address.s_addr = std::net::Ipv4Addr::from(config.interface_ip).into();
+        mreq.imr_address.s_addr = libc::INADDR_ANY as libc::in_addr_t;
         mreq.imr_ifindex = ifindex as libc::c_int;
 
         let ret = unsafe {
