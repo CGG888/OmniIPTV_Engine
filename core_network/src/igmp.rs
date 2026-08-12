@@ -11,13 +11,6 @@ use tracing::{info, warn, error};
 use crate::config::MulticastConfig;
 use crate::Error;
 
-// group_req structure for MCAST_JOIN_GROUP (RFC 3678)
-#[repr(C)]
-struct group_req {
-    gr_interface: libc::c_uint,
-    gr_group: libc::sockaddr_storage,
-}
-
 /// Creates a UDP socket and joins the specified IGMP multicast group.
 ///
 /// **Key Parameters from Documentation:**
@@ -53,50 +46,36 @@ pub fn create_multicast_socket(config: &MulticastConfig) -> crate::Result<UdpSoc
     // 6. Skip IP_MULTICAST_IF - SO_BINDTODEVICE already binds to eth2 (rtp2httpd approach)
     // IP_MULTICAST_IF can interfere with SO_BINDTODEVICE on some kernels
 
-    // 7. Join multicast group using MCAST_JOIN_GROUP (Linux RFC 3678 modern API)
-    // This works on interfaces without IP (like eth2) because it uses ifindex directly
+    // 7. Join multicast group using IP_ADD_MEMBERSHIP with ip_mreq struct (8 bytes)
+    // imr_interface=INADDR_ANY lets kernel choose the interface
     #[cfg(unix)]
     {
         use std::os::fd::AsRawFd;
 
-        let ifindex: libc::c_uint = if let Some(ref if_name) = config.interface_name {
-            let if_name_c = std::ffi::CString::new(if_name.as_str()).unwrap();
-            unsafe { libc::if_nametoindex(if_name_c.as_ptr()) }
-        } else {
-            0
-        };
-
-        // struct group_req { unsigned int gr_interface; sockaddr_storage gr_group; }
-        let mut gr: group_req = unsafe { std::mem::zeroed() };
-        gr.gr_interface = ifindex;
-
-        // Set gr_group to sockaddr_in with multicast IP and port
-        let sin = unsafe { &mut *(std::ptr::addr_of_mut!(gr.gr_group) as *mut libc::sockaddr_in) };
-        sin.sin_family = libc::AF_INET as libc::sa_family_t;
-        sin.sin_port = u16::to_be(config.port);
-        sin.sin_addr.s_addr = std::net::Ipv4Addr::from(config.multicast_ip).into();
+        let mut mreq: libc::ip_mreq = unsafe { std::mem::zeroed() };
+        mreq.imr_multiaddr.s_addr = std::net::Ipv4Addr::from(config.multicast_ip).into();
+        mreq.imr_interface.s_addr = libc::INADDR_ANY as libc::in_addr_t;
 
         let ret = unsafe {
             libc::setsockopt(
                 socket.as_raw_fd(),
-                libc::SOL_IP,
-                libc::MCAST_JOIN_GROUP,
-                &gr as *const _ as *const libc::c_void,
-                std::mem::size_of::<group_req>() as libc::socklen_t,
+                libc::IPPROTO_IP,
+                libc::IP_ADD_MEMBERSHIP,
+                &mreq as *const _ as *const libc::c_void,
+                std::mem::size_of::<libc::ip_mreq>() as libc::socklen_t,
             )
         };
 
         if ret < 0 {
             let err = std::io::Error::last_os_error();
-            error!("MCAST_JOIN_GROUP failed: {} (ifindex={})", err, ifindex);
+            error!("IP_ADD_MEMBERSHIP failed: {}", err);
             return Err(Error::MulticastJoin(err.to_string()));
         }
 
         info!(
-            "Multicast join successful: {} on {} (ifindex={})",
+            "Multicast join successful: {} on {}",
             config.multicast_ip,
-            config.interface_name.as_deref().unwrap_or("default"),
-            ifindex
+            config.interface_name.as_deref().unwrap_or("default")
         );
     }
 
