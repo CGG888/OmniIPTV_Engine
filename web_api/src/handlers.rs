@@ -166,8 +166,8 @@ pub async fn stream_channel(
     let body = Body::from_stream(stream::unfold((udp_socket, 0usize), |(mut socket, mut recv_count)| async move {
         eprintln!("[DEBUG] unfold callback called, recv_count={}", recv_count);
         let mut buf = vec![0u8; 65536];
-        match socket.recv_from(&mut buf).await {
-            Ok((n, _)) => {
+        match tokio::time::timeout(std::time::Duration::from_secs(3), socket.recv_from(&mut buf)).await {
+            Ok(Ok((n, _))) => {
                 recv_count += 1;
                 let hex = buf[..n.min(64)].iter().map(|b| format!("{:02x}", b)).collect::<Vec<_>>().join(" ");
                 eprintln!("[DEBUG] recv_count={}, n={}, hex={}", recv_count, n, hex);
@@ -175,13 +175,17 @@ pub async fn stream_channel(
                 let data = &buf[header_len..n];
                 Some((Ok::<_, std::io::Error>(Bytes::copy_from_slice(data)), (socket, recv_count)))
             }
-            Ok((0, _)) => {
+            Ok(Ok((0, _))) => {
                 eprintln!("[DEBUG] recv returned 0 bytes");
                 Some((Ok::<_, std::io::Error>(Bytes::new()), (socket, recv_count)))
             }
-            Err(e) => {
+            Ok(Err(e)) => {
                 eprintln!("[DEBUG] recv_from error: {}", e);
                 None
+            }
+            Err(_) => {
+                eprintln!("[DEBUG] recv_from timeout after 3s, recv_count={}", recv_count);
+                Some((Ok::<_, std::io::Error>(Bytes::new()), (socket, recv_count)))
             }
         }
     }));
