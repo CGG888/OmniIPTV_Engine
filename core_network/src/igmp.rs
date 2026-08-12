@@ -56,8 +56,8 @@ pub fn create_multicast_socket(config: &MulticastConfig) -> crate::Result<UdpSoc
         }
     }
 
-    // 4. Bind to multicast IP address (following rtp2httpd: bind to mcast addr, not INADDR_ANY)
-    let bind_addr = SocketAddr::new(IpAddr::V4(config.multicast_ip), config.port);
+    // 4. Bind to INADDR_ANY (SO_BINDTODEVICE already binds socket to eth2)
+    let bind_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), config.port);
     socket.bind(&bind_addr.into())
         .map_err(|e| {
             error!("Failed to bind socket to {}: {}", bind_addr, e);
