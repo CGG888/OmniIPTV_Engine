@@ -45,6 +45,7 @@ pub fn create_router(state: Arc<AppState>) -> Router {
         .nest("/api", api_routes)
         // Streaming endpoint (outside /api to be accessible by video players)
         .route("/stream/:id", get(handlers::stream_channel))
+        .with_state(state)
         .fallback(fallback_handler)
 }
 
