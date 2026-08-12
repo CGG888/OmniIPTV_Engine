@@ -162,7 +162,7 @@ pub async fn stream_channel(
     let body = Body::from_stream(stream::unfold(udp_socket, |mut socket| async move {
         let mut buf = vec![0u8; 65536];
         match socket.recv_from(&mut buf).await {
-            Ok((n, _)) if n > 0 => Some((Ok(Bytes::copy_from_slice(&buf[..n])), socket)),
+            Ok((n, _)) if n > 0 => Some((Ok::<_, std::io::Error>(Bytes::copy_from_slice(&buf[..n])), socket)),
             _ => None,
         }
     }));
