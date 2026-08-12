@@ -46,26 +46,56 @@ pub fn create_multicast_socket(config: &MulticastConfig) -> crate::Result<UdpSoc
     // 6. Skip IP_MULTICAST_IF - SO_BINDTODEVICE already binds to eth2 (rtp2httpd approach)
     // IP_MULTICAST_IF can interfere with SO_BINDTODEVICE on some kernels
 
-    // 7. Join multicast group (try IGMPv3 first, fallback to v2)
-    match socket.join_multicast_v4(&config.multicast_ip, &config.interface_ip) {
-        Ok(_) => {
-            info!(
-                "IGMPv3 join successful: {} on interface {}",
-                config.multicast_ip,
-                config.interface_name.as_deref().unwrap_or("default")
-            );
+    // 7. Join multicast group using libc IP_ADD_MEMBERSHIP with ifindex
+    // This works on interfaces without IP (like eth2) by using ifindex directly
+    #[cfg(unix)]
+    {
+        use std::os::fd::AsRawFd;
+
+        let ifindex: libc::c_uint = if let Some(ref if_name) = config.interface_name {
+            let if_name_c = std::ffi::CString::new(if_name.as_str()).unwrap();
+            unsafe { libc::if_nametoindex(if_name_c.as_ptr()) }
+        } else {
+            0
+        };
+
+        let mut mreq: libc::ip_mreqn = unsafe { std::mem::zeroed() };
+        mreq.imr_multiaddr.s_addr = std::net::Ipv4Addr::from(config.multicast_ip).into();
+        mreq.imr_address.s_addr = std::net::Ipv4Addr::from(config.interface_ip).into();
+        mreq.imr_ifindex = ifindex as libc::c_int;
+
+        let ret = unsafe {
+            libc::setsockopt(
+                socket.as_raw_fd(),
+                libc::IPPROTO_IP,
+                libc::IP_ADD_MEMBERSHIP,
+                &mreq as *const _ as *const libc::c_void,
+                std::mem::size_of::<libc::ip_mreqn>() as libc::socklen_t,
+            )
+        };
+
+        if ret < 0 {
+            let err = std::io::Error::last_os_error();
+            error!("IP_ADD_MEMBERSHIP failed: {} (ifindex={})", err, ifindex);
+            return Err(Error::MulticastJoin(err.to_string()));
         }
-        Err(e) => {
-            warn!("IGMPv3 join failed, falling back to IGMPv2: {}", e);
-            if let Err(e) = socket.set_multicast_ttl_v4(config.multicast_ttl) {
-                warn!("Failed to set multicast_ttl: {}", e);
+
+        info!(
+            "Multicast join successful: {} on {} (ifindex={})",
+            config.multicast_ip,
+            config.interface_name.as_deref().unwrap_or("default"),
+            ifindex
+        );
+    }
+
+    #[cfg(not(unix))]
+    {
+        match socket.join_multicast_v4(&config.multicast_ip, &config.interface_ip) {
+            Ok(_) => info!("Multicast join successful: {}", config.multicast_ip),
+            Err(e) => {
+                error!("Multicast join failed: {}", e);
+                return Err(Error::MulticastJoin(e.to_string()));
             }
-            socket.join_multicast_v4(&config.multicast_ip, &config.interface_ip)
-                .map_err(|e| {
-                    error!("IGMPv2 join also failed: {}", e);
-                    Error::MulticastJoin(e.to_string())
-                })?;
-            info!("IGMPv2 join successful: {}", config.multicast_ip);
         }
     }
 
