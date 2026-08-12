@@ -159,19 +159,20 @@ pub async fn stream_channel(
 
     tracing::info!("Streaming channel {} from {}", channel_id, multicast_cfg.multicast_ip);
 
-    let body = Body::from_stream(stream::unfold(udp_socket, |mut socket| async move {
+    let body = Body::from_stream(stream::unfold((udp_socket, 0usize), |(mut socket, mut recv_count)| async move {
         let mut buf = vec![0u8; 65536];
         match socket.recv_from(&mut buf).await {
-            Ok((n, _)) if n > 12 => {
+            Ok((n, _)) => {
+                recv_count += 1;
+                if recv_count == 1 {
+                    // Log first packet hex for debugging
+                    let hex = buf[..n.min(64)].iter().map(|b| format!("{:02x}", b)).collect::<Vec<_>>().join(" ");
+                    tracing::warn!("[DEBUG] First packet #{} ({} bytes): {}", recv_count, n, hex);
+                }
                 // Auto-detect RTP: check version field (buf[0] & 0xC0 == 0x80 means RTP v2)
-                // rtp2httpd logic: only strip if packet IS RTP
                 let header_len = if (buf[0] & 0xC0) == 0x80 { 12 } else { 0 };
                 let data = &buf[header_len..n];
-                Some((Ok::<_, std::io::Error>(Bytes::copy_from_slice(data)), socket))
-            }
-            Ok((n, _)) => {
-                // Too small to be RTP, pass through as-is
-                Some((Ok::<_, std::io::Error>(Bytes::copy_from_slice(&buf[..n])), socket))
+                Some((Ok::<_, std::io::Error>(Bytes::copy_from_slice(data)), (socket, recv_count)))
             }
             _ => None,
         }
