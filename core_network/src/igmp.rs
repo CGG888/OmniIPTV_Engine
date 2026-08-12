@@ -69,33 +69,8 @@ pub fn create_multicast_socket(config: &MulticastConfig) -> crate::Result<UdpSoc
         warn!("Failed to set recv_buffer_size to {}: {}", config.recv_buffer_size, e);
     }
 
-    // 6. Set IP_MULTICAST_IF (only if if_nametoindex succeeds)
-    if let Some(ref if_name) = config.interface_name {
-        #[cfg(unix)]
-        {
-            use std::os::fd::AsRawFd;
-            let if_name_c = std::ffi::CString::new(if_name.as_str()).unwrap();
-            let ifindex = unsafe { libc::if_nametoindex(if_name_c.as_ptr()) };
-            if ifindex == 0 {
-                warn!("Failed to get ifindex for {}", if_name);
-            } else {
-                let ret = unsafe {
-                    libc::setsockopt(
-                        socket.as_raw_fd(),
-                        libc::IPPROTO_IP,
-                        libc::IP_MULTICAST_IF,
-                        &ifindex as *const _ as *const libc::c_void,
-                        std::mem::size_of_val(&ifindex) as libc::socklen_t,
-                    )
-                };
-                if ret < 0 {
-                    warn!("Failed to set IP_MULTICAST_IF for {}", if_name);
-                } else {
-                    info!("IP_MULTICAST_IF set (ifindex={})", ifindex);
-                }
-            }
-        }
-    }
+    // 6. Skip IP_MULTICAST_IF - SO_BINDTODEVICE already binds to eth2 (rtp2httpd approach)
+    // IP_MULTICAST_IF can interfere with SO_BINDTODEVICE on some kernels
 
     // 7. Join multicast group (try IGMPv3 first, fallback to v2)
     match socket.join_multicast_v4(&config.multicast_ip, &config.interface_ip) {
