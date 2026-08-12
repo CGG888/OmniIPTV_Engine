@@ -23,7 +23,7 @@ pub enum SourceHealth {
 }
 
 /// Channel source (primary or backup)
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize)]
 pub struct ChannelSource {
     pub id: u32,
     pub name: String,
@@ -77,9 +77,7 @@ pub struct Channel {
     pub id: u32,
     pub name: String,
     pub sources: Vec<ChannelSource>,
-    #[serde(skip)]
     pub active_source: usize,
-    #[serde(skip)]
     pub last_switch: Instant,
 }
 

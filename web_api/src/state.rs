@@ -4,7 +4,7 @@
 
 use std::sync::Arc;
 use tokio::sync::RwLock;
-use omni_core_logic::channel_manager::{FailoverOrchestrator, Channel};
+use omni_core_logic::channel_manager::{FailoverOrchestrator, Channel, ChannelSource, SourceHealth};
 use omni_core_logic::epg_matcher::EpgMatcher;
 use omni_core_logic::timeshift::TimeshiftRouter;
 use sqlx::{Sqlite, Pool};
@@ -45,6 +45,15 @@ impl AppState {
     }
 }
 
+/// Simple source parsed from JSON
+#[derive(Debug)]
+struct ParsedSource {
+    id: u32,
+    name: String,
+    url: String,
+    priority: u8,
+}
+
 /// Load channels from database into channel manager
 async fn load_channels_from_db(db: &Pool<Sqlite>, channel_manager: &Arc<RwLock<FailoverOrchestrator>>) {
     // Load logical channels
@@ -56,9 +65,8 @@ async fn load_channels_from_db(db: &Pool<Sqlite>, channel_manager: &Arc<RwLock<F
     .unwrap_or_default();
 
     for (channel_id, name, number, sources_json) in channels {
-        // Parse sources JSON
-        let sources: Vec<omni_core_logic::channel_manager::ChannelSource> =
-            serde_json::from_str(&sources_json).unwrap_or_default();
+        // Parse sources JSON manually
+        let sources: Vec<ChannelSource> = parse_sources_from_json(&sources_json);
 
         let channel = Channel {
             id: number.unwrap_or(0) as u32,
@@ -72,4 +80,31 @@ async fn load_channels_from_db(db: &Pool<Sqlite>, channel_manager: &Arc<RwLock<F
     }
 
     tracing::info!("Loaded {} channels from database", channels.len());
+}
+
+/// Parse sources from JSON without needing ChannelSource to implement Deserialize
+fn parse_sources_from_json(json: &str) -> Vec<ChannelSource> {
+    let Ok(values) = serde_json::from_str::<Vec<serde_json::Value>>(json) else {
+        return Vec::new();
+    };
+
+    values
+        .into_iter()
+        .filter_map(|v| {
+            let id = v.get("id")?.as_u64()? as u32;
+            let name = v.get("name")?.as_str()?.to_string();
+            let url = v.get("url")?.as_str()?.to_string();
+            let priority = v.get("priority")?.as_u64().unwrap_or(1) as u8;
+
+            Some(ChannelSource {
+                id,
+                name,
+                url,
+                priority,
+                health: SourceHealth::Healthy,
+                last_check: std::time::Instant::now(),
+                consecutive_failures: 0,
+            })
+        })
+        .collect()
 }
