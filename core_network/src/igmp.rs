@@ -3,7 +3,7 @@
 //! Handles creation and lifecycle management of UDP sockets that join
 //! IGMP multicast groups for receiving IPTV streams.
 
-use std::net::{Ipv4Addr, SocketAddrV4};
+use std::net::Ipv4Addr;
 use tokio::net::UdpSocket;
 use tracing::{info, warn, error};
 
@@ -17,7 +17,7 @@ use crate::Error;
 pub fn create_multicast_socket(config: &MulticastConfig) -> crate::Result<UdpSocket> {
     #[cfg(unix)]
     {
-        use std::os::fd::{AsRawFd, FromRawFd, IntoRawFd};
+        use std::os::fd::FromRawFd;
 
         // 1. Create raw libc UDP socket (bypass socket2 entirely)
         let fd = unsafe { libc::socket(libc::AF_INET, libc::SOCK_DGRAM, libc::IPPROTO_UDP) };

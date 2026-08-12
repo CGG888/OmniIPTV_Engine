@@ -163,23 +163,19 @@ pub async fn stream_channel(
         let mut buf = vec![0u8; 65536];
         loop {
             match socket.recv_from(&mut buf).await {
-                // Normal data packet
-                Ok((n, _)) if n >= 12 => {
-                    let header_len = if (buf[0] & 0xC0) == 0x80 { 12 } else { 0 };
-                    let data = &buf[header_len..n];
-                    break Some((Ok::<_, std::io::Error>(Bytes::copy_from_slice(data)), socket));
-                }
-                // Small packet (e.g. keepalive) - forward as-is
-                Ok((n, _)) if n > 0 => {
-                    break Some((Ok::<_, std::io::Error>(Bytes::copy_from_slice(&buf[..n])), socket));
-                }
                 // Empty packet (0 bytes) - UDP allows this, skip and wait for real data
                 Ok((0, _)) => {
                     continue;
                 }
-                // Error (e.g. EWOULDBLOCK, multicast loopback) - skip and retry
+                // Error (e.g. EWOULDBLOCK) - skip and retry
                 Err(_) => {
                     continue;
+                }
+                // Data packet (n >= 1) - auto-detect RTP header
+                Ok((n, _)) => {
+                    let header_len = if n >= 12 && (buf[0] & 0xC0) == 0x80 { 12 } else { 0 };
+                    let data = &buf[header_len..n];
+                    break Some((Ok::<_, std::io::Error>(Bytes::copy_from_slice(data)), socket));
                 }
             }
         }
@@ -228,19 +224,19 @@ pub async fn rtp_proxy(
         let mut buf = vec![0u8; 65536];
         loop {
             match socket.recv_from(&mut buf).await {
-                Ok((n, _)) if n >= 12 => {
-                    let header_len = if (buf[0] & 0xC0) == 0x80 { 12 } else { 0 };
-                    let data = &buf[header_len..n];
-                    break Some((Ok::<_, std::io::Error>(Bytes::copy_from_slice(data)), socket));
-                }
-                Ok((n, _)) if n > 0 => {
-                    break Some((Ok::<_, std::io::Error>(Bytes::copy_from_slice(&buf[..n])), socket));
-                }
+                // Empty packet - skip and wait for real data
                 Ok((0, _)) => {
                     continue;
                 }
+                // Error (e.g. EWOULDBLOCK) - skip and retry
                 Err(_) => {
                     continue;
+                }
+                // Data packet (n >= 1) - auto-detect RTP header
+                Ok((n, _)) => {
+                    let header_len = if n >= 12 && (buf[0] & 0xC0) == 0x80 { 12 } else { 0 };
+                    let data = &buf[header_len..n];
+                    break Some((Ok::<_, std::io::Error>(Bytes::copy_from_slice(data)), socket));
                 }
             }
         }
