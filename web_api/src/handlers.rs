@@ -167,7 +167,7 @@ pub async fn stream_channel(
                 if recv_count == 1 {
                     // Log first packet hex for debugging
                     let hex = buf[..n.min(64)].iter().map(|b| format!("{:02x}", b)).collect::<Vec<_>>().join(" ");
-                    tracing::warn!("[DEBUG] First packet #{} ({} bytes): {}", recv_count, n, hex);
+                    eprintln!("[DEBUG] First packet #{} ({} bytes): {}", recv_count, n, hex);
                 }
                 // Auto-detect RTP: check version field (buf[0] & 0xC0 == 0x80 means RTP v2)
                 let header_len = if (buf[0] & 0xC0) == 0x80 { 12 } else { 0 };
