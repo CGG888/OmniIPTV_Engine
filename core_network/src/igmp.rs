@@ -46,8 +46,8 @@ pub fn create_multicast_socket(config: &MulticastConfig) -> crate::Result<UdpSoc
     // 6. Skip IP_MULTICAST_IF - SO_BINDTODEVICE already binds to eth2 (rtp2httpd approach)
     // IP_MULTICAST_IF can interfere with SO_BINDTODEVICE on some kernels
 
-    // 7. Join multicast group using libc IP_ADD_MEMBERSHIP with ifindex
-    // This works on interfaces without IP (like eth2) by using ifindex directly
+    // 7. Join multicast group using MCAST_JOIN_GROUP (Linux RFC 3678 modern API)
+    // This works on interfaces without IP (like eth2) because it uses ifindex directly
     #[cfg(unix)]
     {
         use std::os::fd::AsRawFd;
@@ -59,24 +59,29 @@ pub fn create_multicast_socket(config: &MulticastConfig) -> crate::Result<UdpSoc
             0
         };
 
-        let mut mreq: libc::ip_mreqn = unsafe { std::mem::zeroed() };
-        mreq.imr_multiaddr.s_addr = std::net::Ipv4Addr::from(config.multicast_ip).into();
-        mreq.imr_address.s_addr = libc::INADDR_ANY as libc::in_addr_t;
-        mreq.imr_ifindex = ifindex as libc::c_int;
+        // struct group_req { unsigned int gr_interface; sockaddr_storage gr_group; }
+        let mut gr: libc::group_req = unsafe { std::mem::zeroed() };
+        gr.gr_interface = ifindex;
+
+        // Set gr_group to sockaddr_in with multicast IP and port
+        let sin = unsafe { &mut *(std::ptr::addr_of_mut!(gr.gr_group) as *mut libc::sockaddr_in) };
+        sin.sin_family = libc::AF_INET as libc::sa_family_t;
+        sin.sin_port = u16::to_be(config.port);
+        sin.sin_addr.s_addr = std::net::Ipv4Addr::from(config.multicast_ip).into();
 
         let ret = unsafe {
             libc::setsockopt(
                 socket.as_raw_fd(),
-                libc::IPPROTO_IP,
-                libc::IP_ADD_MEMBERSHIP,
-                &mreq as *const _ as *const libc::c_void,
-                std::mem::size_of::<libc::ip_mreqn>() as libc::socklen_t,
+                libc::SOL_IP,
+                libc::MCAST_JOIN_GROUP,
+                &gr as *const _ as *const libc::c_void,
+                std::mem::size_of::<libc::group_req>() as libc::socklen_t,
             )
         };
 
         if ret < 0 {
             let err = std::io::Error::last_os_error();
-            error!("IP_ADD_MEMBERSHIP failed: {} (ifindex={})", err, ifindex);
+            error!("MCAST_JOIN_GROUP failed: {} (ifindex={})", err, ifindex);
             return Err(Error::MulticastJoin(err.to_string()));
         }
 
