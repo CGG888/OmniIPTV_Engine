@@ -9,7 +9,7 @@ use axum::{
 };
 use serde::{Serialize, Serializer};
 use serde_json::{json, Value};
-use std::{collections::HashMap, sync::Arc};
+use std::{collections::HashMap, net::Ipv4Addr, sync::Arc};
 
 use super::state::AppState;
 
@@ -164,6 +164,60 @@ pub async fn stream_channel(
         match socket.recv_from(&mut buf).await {
             Ok((n, _)) if n >= 12 => {
                 // Auto-detect RTP: check version field (buf[0] & 0xC0 == 0x80 means RTP v2)
+                let header_len = if (buf[0] & 0xC0) == 0x80 { 12 } else { 0 };
+                let data = &buf[header_len..n];
+                Some((Ok::<_, std::io::Error>(Bytes::copy_from_slice(data)), socket))
+            }
+            Ok((n, _)) => {
+                Some((Ok::<_, std::io::Error>(Bytes::copy_from_slice(&buf[..n])), socket))
+            }
+            _ => None,
+        }
+    }));
+
+    Ok(axum::response::Response::builder()
+        .status(StatusCode::OK)
+        .header("Content-Type", "video/mp2t")
+        .header("Cache-Control", "no-cache")
+        .body(body)
+        .unwrap())
+}
+
+/// GET /rtp/:addr - Direct RTP proxy without database (e.g. /rtp/239.77.0.119:5146)
+pub async fn rtp_proxy(
+    Path(addr): Path<String>,
+) -> Result<axum::response::Response, ApiResponse<Value>> {
+    use axum::body::Body;
+    use bytes::Bytes;
+    use futures_util::stream;
+    use omni_core_network::igmp::create_multicast_socket;
+
+    // Parse addr like "239.77.0.119:5146"
+    let (ip_str, port_str) = addr.split_once(':')
+        .ok_or_else(|| ApiResponse::<Value>::error("Invalid format, use IP:PORT"))?;
+    let multicast_ip: Ipv4Addr = ip_str.parse()
+        .map_err(|_| ApiResponse::<Value>::error("Invalid IP address"))?;
+    let port: u16 = port_str.parse()
+        .map_err(|_| ApiResponse::<Value>::error("Invalid port"))?;
+
+    let config = omni_core_network::MulticastConfig {
+        multicast_ip,
+        port,
+        interface_ip: Ipv4Addr::new(0, 0, 0, 0),
+        interface_name: None,
+        recv_buffer_size: 16 * 1024 * 1024,
+        multicast_ttl: 64,
+    };
+
+    let udp_socket = create_multicast_socket(&config)
+        .map_err(|e| ApiResponse::<Value>::error(format!("Failed to join multicast: {}", e)))?;
+
+    tracing::info!("RTP proxy streaming {}:{}", multicast_ip, port);
+
+    let body = Body::from_stream(stream::unfold(udp_socket, |mut socket| async move {
+        let mut buf = vec![0u8; 65536];
+        match socket.recv_from(&mut buf).await {
+            Ok((n, _)) if n >= 12 => {
                 let header_len = if (buf[0] & 0xC0) == 0x80 { 12 } else { 0 };
                 let data = &buf[header_len..n];
                 Some((Ok::<_, std::io::Error>(Bytes::copy_from_slice(data)), socket))
