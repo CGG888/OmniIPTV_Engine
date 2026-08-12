@@ -30,33 +30,7 @@ pub fn create_multicast_socket(config: &MulticastConfig) -> crate::Result<UdpSoc
     #[cfg(unix)]
     socket.set_reuse_port(true)?;
 
-    // 3. Set SO_BINDTODEVICE BEFORE bind (following rtp2httpd: uses struct ifreq + strncpy)
-    #[cfg(unix)]
-    if let Some(ref if_name) = config.interface_name {
-        use std::os::fd::AsRawFd;
-        let mut ifr: libc::ifreq = unsafe { std::mem::zeroed() };
-        let name_bytes = if_name.as_bytes();
-        // ifr_name is [i8; IFNAMSIZ], copy bytes one by one
-        for (i, &b) in name_bytes.iter().enumerate() {
-            ifr.ifr_name[i] = b as i8;
-        }
-        let ret = unsafe {
-            libc::setsockopt(
-                socket.as_raw_fd(),
-                libc::SOL_SOCKET,
-                libc::SO_BINDTODEVICE,
-                &ifr as *const _ as *const libc::c_void,
-                std::mem::size_of::<libc::ifreq>() as libc::socklen_t,
-            )
-        };
-        if ret < 0 {
-            warn!("Failed to SO_BINDTODEVICE {}: {}", if_name, std::io::Error::last_os_error());
-        } else {
-            info!("SO_BINDTODEVICE set to {}", if_name);
-        }
-    }
-
-    // 4. Bind to INADDR_ANY (SO_BINDTODEVICE already binds socket to eth2)
+    // 3. Bind to INADDR_ANY
     let bind_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), config.port);
     socket.bind(&bind_addr.into())
         .map_err(|e| {
