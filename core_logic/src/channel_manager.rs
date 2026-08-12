@@ -8,6 +8,7 @@
 //! - 200ms switch cooldown (debounce)
 //! - Circuit breaker: 3 failures / 5 minutes cooldown
 
+use std::net::Ipv4Addr;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::sync::{watch, RwLock};
