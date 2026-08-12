@@ -146,7 +146,7 @@ pub async fn stream_channel(
     use futures_util::stream;
     use omni_core_network::igmp::create_multicast_socket;
 
-    let interface_ip = Ipv4Addr::new(192, 168, 88, 254);
+    let interface_ip = Ipv4Addr::new(0, 0, 0, 0);
     let multicast_cfg = state.channel_manager.read().await
         .get_channels().await
         .into_iter()
