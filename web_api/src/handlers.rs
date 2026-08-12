@@ -145,22 +145,35 @@ pub async fn stream_channel(
     use futures_util::stream;
     use omni_core_network::igmp::create_multicast_socket;
 
-    let multicast_cfg = state.channel_manager.read().await
-        .get_channels().await
-        .into_iter()
-        .find(|c| c.id == channel_id)
-        .and_then(|c| c.get_multicast_config())
-        .ok_or_else(|| ApiResponse::<Value>::error("Channel not found"))?;
+    // Get multicast config AND source URL to detect RTP format
+    let (multicast_cfg, source_url) = {
+        let channels = state.channel_manager.read().await.get_channels().await;
+        let channel = channels.iter().find(|c| c.id == channel_id)?;
+        let url = channel.get_active_url()?;
+        let cfg = channel.get_multicast_config()?;
+        (cfg, url)
+    };
+
+    // Detect if source is RTP format (needs 12-byte header stripping)
+    let is_rtp = source_url.starts_with("rtp://");
 
     let udp_socket = create_multicast_socket(&multicast_cfg)
         .map_err(|e| ApiResponse::<Value>::error(format!("Failed to join multicast: {}", e)))?;
 
-    tracing::info!("Streaming channel {} from {}", channel_id, multicast_cfg.multicast_ip);
+    tracing::info!("Streaming channel {} from {} (rtp={})", channel_id, multicast_cfg.multicast_ip, is_rtp);
 
-    let body = Body::from_stream(stream::unfold(udp_socket, |mut socket| async move {
+    let body = Body::from_stream(stream::unfold(udp_socket, move |mut socket| async move {
         let mut buf = vec![0u8; 65536];
         match socket.recv_from(&mut buf).await {
-            Ok((n, _)) if n > 0 => Some((Ok::<_, std::io::Error>(Bytes::copy_from_slice(&buf[..n])), socket)),
+            Ok((n, _)) if n > 0 => {
+                // Strip 12-byte RTP header if this is an RTP stream
+                let data = if is_rtp && n > 12 {
+                    &buf[12..n]
+                } else {
+                    &buf[..n]
+                };
+                Some((Ok::<_, std::io::Error>(Bytes::copy_from_slice(data)), socket))
+            }
             _ => None,
         }
     }));
