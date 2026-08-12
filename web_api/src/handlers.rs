@@ -141,7 +141,7 @@ pub async fn stream_channel(
     Path(channel_id): Path<u32>,
 ) -> Result<axum::response::Response, ApiResponse<Value>> {
     use std::net::Ipv4Addr;
-    use axum::body::StreamBody;
+    use axum::body::Body;
     use bytes::Bytes;
     use futures_util::stream;
     use omni_core_network::igmp::create_multicast_socket;
@@ -159,7 +159,7 @@ pub async fn stream_channel(
 
     tracing::info!("Streaming channel {} from {}", channel_id, multicast_cfg.multicast_ip);
 
-    let body = StreamBody::new(stream::unfold(udp_socket, |mut socket| async move {
+    let body = Body::from_stream(stream::unfold(udp_socket, |mut socket| async move {
         let mut buf = vec![0u8; 65536];
         match socket.recv_from(&mut buf).await {
             Ok((n, _)) if n > 0 => Some((Ok(Bytes::copy_from_slice(&buf[..n])), socket)),
