@@ -140,18 +140,16 @@ pub async fn stream_channel(
     State(state): State<Arc<AppState>>,
     Path(channel_id): Path<u32>,
 ) -> Result<axum::response::Response, ApiResponse<Value>> {
-    use std::net::Ipv4Addr;
     use axum::body::Body;
     use bytes::Bytes;
     use futures_util::stream;
     use omni_core_network::igmp::create_multicast_socket;
 
-    let interface_ip = Ipv4Addr::new(0, 0, 0, 0);
     let multicast_cfg = state.channel_manager.read().await
         .get_channels().await
         .into_iter()
         .find(|c| c.id == channel_id)
-        .and_then(|c| c.get_multicast_config(interface_ip))
+        .and_then(|c| c.get_multicast_config())
         .ok_or_else(|| ApiResponse::<Value>::error("Channel not found"))?;
 
     let udp_socket = create_multicast_socket(&multicast_cfg)

@@ -10,7 +10,6 @@
 
 use std::sync::Arc;
 use std::time::{Duration, Instant};
-use std::net::Ipv4Addr;
 use tokio::sync::{watch, RwLock};
 use tracing::{info, warn, error};
 use serde::{Serialize, Deserialize};
@@ -107,10 +106,10 @@ impl Channel {
         self.get_active_source().map(|s| s.url.clone())
     }
 
-    /// Get multicast config from active source URL (e.g. "rtp://239.77.0.119:5146")
-    pub fn get_multicast_config(&self, interface_ip: Ipv4Addr) -> Option<omni_core_network::MulticastConfig> {
+    /// Get multicast config from active source URL (e.g. "rtp://eth2@239.77.0.119:5146")
+    pub fn get_multicast_config(&self) -> Option<omni_core_network::MulticastConfig> {
         let url = self.get_active_url()?;
-        parse_rtp_url(&url, interface_ip)
+        parse_rtp_url(&url)
     }
 
     pub fn switch_to_source(&mut self, index: usize) -> bool {
@@ -368,11 +367,21 @@ impl Default for FailoverOrchestrator {
     }
 }
 
-/// Parse rtp://multicast_ip:port into MulticastConfig
-fn parse_rtp_url(url: &str, interface_ip: Ipv4Addr) -> Option<omni_core_network::MulticastConfig> {
-    // URL format: "rtp://239.77.0.119:5146"
+/// Parse rtp://[interface@]multicast_ip:port into MulticastConfig
+/// Supports formats:
+///   - "rtp://239.77.0.119:5146" (default interface)
+///   - "rtp://eth2@239.77.0.119:5146" (specific interface)
+fn parse_rtp_url(url: &str) -> Option<omni_core_network::MulticastConfig> {
     let url = url.trim_start_matches("rtp://");
-    let parts: Vec<&str> = url.split(':').collect();
+
+    // Check for interface prefix (e.g. "eth2@239.77.0.119:5146")
+    let (interface_name, addr_part) = if let Some(idx) = url.find('@') {
+        (Some(url[..idx].to_string()), &url[idx+1..])
+    } else {
+        (None, url)
+    };
+
+    let parts: Vec<&str> = addr_part.split(':').collect();
     if parts.len() != 2 {
         return None;
     }
@@ -382,7 +391,8 @@ fn parse_rtp_url(url: &str, interface_ip: Ipv4Addr) -> Option<omni_core_network:
     Some(omni_core_network::MulticastConfig {
         multicast_ip,
         port,
-        interface_ip,
+        interface_ip: Ipv4Addr::new(0, 0, 0, 0),
+        interface_name,
         recv_buffer_size: 16 * 1024 * 1024,
         multicast_ttl: 64,
     })
@@ -393,13 +403,11 @@ fn parse_rtp_url(url: &str, interface_ip: Ipv4Addr) -> Option<omni_core_network:
 #[async_trait::async_trait]
 impl omni_core_network::stream_server::ChannelManager for FailoverOrchestrator {
     fn get_multicast_url(&self, channel_id: u32) -> Option<omni_core_network::MulticastConfig> {
-        // Use default interface IP (would be configurable in production)
-        let interface_ip = Ipv4Addr::new(192, 168, 88, 254);
         let channels = self.channels.blocking_read();
         channels
             .iter()
             .find(|c| c.id == channel_id)
-            .and_then(|c| c.get_multicast_config(interface_ip))
+            .and_then(|c| c.get_multicast_config())
     }
 
     fn record_view(&self, channel_id: u32) {

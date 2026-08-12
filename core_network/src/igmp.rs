@@ -43,12 +43,42 @@ pub fn create_multicast_socket(config: &MulticastConfig) -> crate::Result<UdpSoc
         warn!("Failed to set recv_buffer_size to {}: {}", config.recv_buffer_size, e);
     }
 
-    // 5. Join multicast group (try IGMPv3 first, fallback to v2)
+    // 5. Set multicast outgoing interface (by interface name or IP)
+    if let Some(ref if_name) = config.interface_name {
+        // Use interface name directly - get ifindex and set IP_MULTICAST_IF
+        #[cfg(unix)]
+        {
+            use std::os::fd::AsRawFd;
+            let ifindex = unsafe { libc::if_nametoindex(if_name.as_ptr() as *const libc::c_char) };
+            if ifindex == 0 {
+                warn!("Failed to get ifindex for {}, falling back to IP method", if_name);
+            } else {
+                let ret = unsafe {
+                    libc::setsockopt(
+                        socket.as_raw_fd(),
+                        libc::IPPROTO_IP,
+                        libc::IP_MULTICAST_IF,
+                        &ifindex as *const _ as *const libc::c_void,
+                        std::mem::size_of_val(&ifindex) as libc::socklen_t,
+                    )
+                };
+                if ret < 0 {
+                    warn!("Failed to set IP_MULTICAST_IF for {}, falling back to IP method", if_name);
+                } else {
+                    info!("Set multicast interface to {} (ifindex={})", if_name, ifindex);
+                }
+            }
+        }
+    }
+
+    // 6. Join multicast group (try IGMPv3 first, fallback to v2)
     match socket.join_multicast_v4(&config.multicast_ip, &config.interface_ip) {
         Ok(_) => {
             info!(
-                "IGMPv3 join successful: {} on interface {}",
-                config.multicast_ip, config.interface_ip
+                "IGMPv3 join successful: {} on interface {} ({})",
+                config.multicast_ip,
+                config.interface_name.as_deref().unwrap_or("default"),
+                config.interface_ip
             );
         }
         Err(e) => {
@@ -66,31 +96,33 @@ pub fn create_multicast_socket(config: &MulticastConfig) -> crate::Result<UdpSoc
                     Error::MulticastJoin(e.to_string())
                 })?;
             info!(
-                "IGMPv2 join successful: {} on interface {}",
-                config.multicast_ip, config.interface_ip
+                "IGMPv2 join successful: {} on interface {} ({})",
+                config.multicast_ip,
+                config.interface_name.as_deref().unwrap_or("default"),
+                config.interface_ip
             );
         }
     }
 
-    // 6. Set multicast TTL
+    // 7. Set multicast TTL
     socket.set_multicast_ttl_v4(config.multicast_ttl)?;
 
-    // 7. Disable multicast loopback
+    // 8. Disable multicast loopback
     socket.set_multicast_loop_v4(false)?;
 
-    // 8. Set non-blocking mode for Tokio async runtime
+    // 9. Set non-blocking mode for Tokio async runtime
     socket.set_nonblocking(true)?;
 
     info!(
-        "Multicast socket created: {}:{} on {} [buffer: {}MB, TTL: {}]",
+        "Multicast socket created: {}:{} via {} [buffer: {}MB, TTL: {}]",
         config.multicast_ip,
         config.port,
-        config.interface_ip,
+        config.interface_name.as_deref().unwrap_or("default"),
         config.recv_buffer_size / 1024 / 1024,
         config.multicast_ttl
     );
 
-    // 9. Convert to Tokio UdpSocket
+    // 10. Convert to Tokio UdpSocket
     let std_socket: std::net::UdpSocket = socket.into();
     UdpSocket::from_std(std_socket).map_err(|e| {
         error!("Failed to convert to Tokio UdpSocket: {}", e);

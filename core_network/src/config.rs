@@ -49,8 +49,11 @@ pub struct MulticastConfig {
     /// UDP port for the multicast stream
     pub port: u16,
 
-    /// Local interface IP to bind to
+    /// Local interface IP to bind to (used when interface_name is None)
     pub interface_ip: Ipv4Addr,
+
+    /// Local interface name to bind multicast to (e.g. "eth2")
+    pub interface_name: Option<String>,
 
     /// Receive buffer size in bytes
     pub recv_buffer_size: u32,
@@ -64,7 +67,8 @@ impl Default for MulticastConfig {
         Self {
             multicast_ip: Ipv4Addr::new(239, 1, 1, 1),
             port: 8000,
-            interface_ip: Ipv4Addr::new(192, 168, 1, 100),
+            interface_ip: Ipv4Addr::new(0, 0, 0, 0),
+            interface_name: None,
             recv_buffer_size: 16 * 1024 * 1024, // 16MB
             multicast_ttl: 64,
         }
