@@ -44,6 +44,7 @@ impl MulticastProbe {
             multicast_ip,
             port,
             interface_ip: bind_interface,
+            interface_name: None,
             recv_buffer_size: 1024 * 1024, // 1MB for probing
             multicast_ttl: 64,
         };
