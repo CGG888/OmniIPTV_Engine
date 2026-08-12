@@ -36,9 +36,10 @@ pub fn create_multicast_socket(config: &MulticastConfig) -> crate::Result<UdpSoc
         use std::os::fd::AsRawFd;
         let mut ifr: libc::ifreq = unsafe { std::mem::zeroed() };
         let name_bytes = if_name.as_bytes();
-        // ifr_name is [i8; IFNAMSIZ], name_bytes is [u8]
-        let ifr_name_i8: &mut [i8] = unsafe { &mut *(ifr.ifr_name.as_mut_ptr() as *mut i8) };
-        ifr_name_i8[..name_bytes.len()].copy_from_slice(&std::mem::transmute(name_bytes));
+        // ifr_name is [i8; IFNAMSIZ], copy bytes one by one
+        for (i, &b) in name_bytes.iter().enumerate() {
+            ifr.ifr_name[i] = b as i8;
+        }
         let ret = unsafe {
             libc::setsockopt(
                 socket.as_raw_fd(),
