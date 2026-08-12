@@ -11,6 +11,13 @@ use tracing::{info, warn, error};
 use crate::config::MulticastConfig;
 use crate::Error;
 
+// group_req structure for MCAST_JOIN_GROUP (RFC 3678)
+#[repr(C)]
+struct group_req {
+    gr_interface: libc::c_uint,
+    gr_group: libc::sockaddr_storage,
+}
+
 /// Creates a UDP socket and joins the specified IGMP multicast group.
 ///
 /// **Key Parameters from Documentation:**
@@ -60,7 +67,7 @@ pub fn create_multicast_socket(config: &MulticastConfig) -> crate::Result<UdpSoc
         };
 
         // struct group_req { unsigned int gr_interface; sockaddr_storage gr_group; }
-        let mut gr: libc::group_req = unsafe { std::mem::zeroed() };
+        let mut gr: group_req = unsafe { std::mem::zeroed() };
         gr.gr_interface = ifindex;
 
         // Set gr_group to sockaddr_in with multicast IP and port
@@ -75,7 +82,7 @@ pub fn create_multicast_socket(config: &MulticastConfig) -> crate::Result<UdpSoc
                 libc::SOL_IP,
                 libc::MCAST_JOIN_GROUP,
                 &gr as *const _ as *const libc::c_void,
-                std::mem::size_of::<libc::group_req>() as libc::socklen_t,
+                std::mem::size_of::<group_req>() as libc::socklen_t,
             )
         };
 
