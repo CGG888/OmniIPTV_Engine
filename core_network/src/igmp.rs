@@ -3,8 +3,7 @@
 //! Handles creation and lifecycle management of UDP sockets that join
 //! IGMP multicast groups for receiving IPTV streams.
 
-use socket2::{Domain, Protocol, Socket, Type};
-use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::net::{Ipv4Addr, SocketAddrV4};
 use tokio::net::UdpSocket;
 use tracing::{info, warn, error};
 
@@ -13,52 +12,82 @@ use crate::Error;
 
 /// Creates a UDP socket and joins the specified IGMP multicast group.
 ///
-/// **Key Parameters from Documentation:**
-/// - `igmp_version = 3` (auto-fallback to v2 on failure)
-/// - `igmp_leave_delay_s = 10` (delay Leave to prevent frequent Join/Leave)
-/// - `recv_buffer_size = 16MB` (handle burst high-bandwidth)
+/// Uses raw libc socket to avoid any interference from socket2 library
+/// that could cause IP_ADD_MEMBERSHIP to fail with EINVAL.
 pub fn create_multicast_socket(config: &MulticastConfig) -> crate::Result<UdpSocket> {
-    // 1. Create IPv4 UDP socket
-    let socket = Socket::new(Domain::IPV4, Type::DGRAM, Some(Protocol::UDP))
-        .map_err(|e| {
-            error!("Failed to create UDP socket: {}", e);
-            Error::SocketConfig(e.to_string())
-        })?;
-
-    // 2. Enable address reuse
-    socket.set_reuse_address(true)?;
-    #[cfg(unix)]
-    socket.set_reuse_port(true)?;
-
-    // 3. Bind to INADDR_ANY
-    let bind_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), config.port);
-    socket.bind(&bind_addr.into())
-        .map_err(|e| {
-            error!("Failed to bind socket to {}: {}", bind_addr, e);
-            Error::SocketConfig(e.to_string())
-        })?;
-
-    // 5. Increase receive buffer size
-    if let Err(e) = socket.set_recv_buffer_size(config.recv_buffer_size as usize) {
-        warn!("Failed to set recv_buffer_size to {}: {}", config.recv_buffer_size, e);
-    }
-
-    // 6. Skip IP_MULTICAST_IF - SO_BINDTODEVICE already binds to eth2 (rtp2httpd approach)
-    // IP_MULTICAST_IF can interfere with SO_BINDTODEVICE on some kernels
-
-    // 7. Join multicast group using IP_ADD_MEMBERSHIP with ip_mreq struct (8 bytes)
-    // imr_interface=INADDR_ANY lets kernel choose the interface
     #[cfg(unix)]
     {
-        use std::os::fd::AsRawFd;
+        use std::os::fd::{AsRawFd, FromRawFd, IntoRawFd};
 
+        // 1. Create raw libc UDP socket (bypass socket2 entirely)
+        let fd = unsafe { libc::socket(libc::AF_INET, libc::SOCK_DGRAM, libc::IPPROTO_UDP) };
+        if fd < 0 {
+            let err = std::io::Error::last_os_error();
+            error!("Failed to create UDP socket: {}", err);
+            return Err(Error::SocketConfig(err.to_string()));
+        }
+
+        // 2. Set SO_REUSEADDR
+        let on: libc::c_int = 1;
+        let ret = unsafe {
+            libc::setsockopt(
+                fd,
+                libc::SOL_SOCKET,
+                libc::SO_REUSEADDR,
+                &on as *const _ as *const libc::c_void,
+                std::mem::size_of_val(&on) as libc::socklen_t,
+            )
+        };
+        if ret < 0 {
+            let err = std::io::Error::last_os_error();
+            error!("SO_REUSEADDR failed: {}", err);
+            return Err(Error::SocketConfig(err.to_string()));
+        }
+
+        // 3. Set SO_RCVBUF (receive buffer size)
+        let rcvbuf: libc::c_int = config.recv_buffer_size as libc::c_int;
+        let ret = unsafe {
+            libc::setsockopt(
+                fd,
+                libc::SOL_SOCKET,
+                libc::SO_RCVBUF,
+                &rcvbuf as *const _ as *const libc::c_void,
+                std::mem::size_of_val(&rcvbuf) as libc::socklen_t,
+            )
+        };
+        if ret < 0 {
+            let err = std::io::Error::last_os_error();
+            warn!("SO_RCVBUF failed: {}", err);
+            // Non-fatal, continue
+        }
+
+        // 4. Bind to multicast address:port
+        let mut bind_sin: libc::sockaddr_in = unsafe { std::mem::zeroed() };
+        bind_sin.sin_family = libc::AF_INET as libc::sa_family_t;
+        bind_sin.sin_port = config.port.to_be();
+        bind_sin.sin_addr.s_addr = u32::from(config.multicast_ip).to_be();
+
+        let ret = unsafe {
+            libc::bind(
+                fd,
+                &bind_sin as *const _ as *const libc::sockaddr,
+                std::mem::size_of::<libc::sockaddr_in>() as libc::socklen_t,
+            )
+        };
+        if ret < 0 {
+            let err = std::io::Error::last_os_error();
+            error!("bind to {}:{} failed: {}", config.multicast_ip, config.port, err);
+            return Err(Error::SocketConfig(err.to_string()));
+        }
+
+        // 5. Join multicast group using IP_ADD_MEMBERSHIP with ip_mreq (8 bytes)
         let mut mreq: libc::ip_mreq = unsafe { std::mem::zeroed() };
-        mreq.imr_multiaddr.s_addr = std::net::Ipv4Addr::from(config.multicast_ip).into();
+        mreq.imr_multiaddr.s_addr = u32::from(config.multicast_ip).to_be();
         mreq.imr_interface.s_addr = libc::INADDR_ANY as libc::in_addr_t;
 
         let ret = unsafe {
             libc::setsockopt(
-                socket.as_raw_fd(),
+                fd,
                 libc::IPPROTO_IP,
                 libc::IP_ADD_MEMBERSHIP,
                 &mreq as *const _ as *const libc::c_void,
@@ -68,7 +97,12 @@ pub fn create_multicast_socket(config: &MulticastConfig) -> crate::Result<UdpSoc
 
         if ret < 0 {
             let err = std::io::Error::last_os_error();
-            error!("IP_ADD_MEMBERSHIP failed: {}", err);
+            error!(
+                "IP_ADD_MEMBERSHIP failed for {}: {} (errno={})",
+                config.multicast_ip,
+                err,
+                err.raw_os_error().unwrap_or(-1)
+            );
             return Err(Error::MulticastJoin(err.to_string()));
         }
 
@@ -77,43 +111,79 @@ pub fn create_multicast_socket(config: &MulticastConfig) -> crate::Result<UdpSoc
             config.multicast_ip,
             config.interface_name.as_deref().unwrap_or("default")
         );
+
+        // 6. Set multicast TTL
+        let ttl: libc::c_int = config.multicast_ttl as libc::c_int;
+        let ret = unsafe {
+            libc::setsockopt(
+                fd,
+                libc::IPPROTO_IP,
+                libc::IP_MULTICAST_TTL,
+                &ttl as *const _ as *const libc::c_void,
+                std::mem::size_of_val(&ttl) as libc::socklen_t,
+            )
+        };
+        if ret < 0 {
+            warn!("IP_MULTICAST_TTL failed: {}", std::io::Error::last_os_error());
+        }
+
+        // 7. Disable multicast loopback
+        let loop_: libc::c_int = 0;
+        let ret = unsafe {
+            libc::setsockopt(
+                fd,
+                libc::IPPROTO_IP,
+                libc::IP_MULTICAST_LOOP,
+                &loop_ as *const _ as *const libc::c_void,
+                std::mem::size_of_val(&loop_) as libc::socklen_t,
+            )
+        };
+        if ret < 0 {
+            warn!("IP_MULTICAST_LOOP failed: {}", std::io::Error::last_os_error());
+        }
+
+        // 8. Set non-blocking
+        let flags = unsafe { libc::fcntl(fd, libc::F_GETFL, 0) };
+        if flags >= 0 {
+            unsafe { libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK) };
+        }
+
+        info!(
+            "Multicast socket created: {}:{} via {} [buffer: {}MB, TTL: {}]",
+            config.multicast_ip,
+            config.port,
+            config.interface_name.as_deref().unwrap_or("default"),
+            config.recv_buffer_size / 1024 / 1024,
+            config.multicast_ttl
+        );
+
+        // 9. Transfer ownership to std UdpSocket, then tokio
+        let std_socket = unsafe { std::net::UdpSocket::from_raw_fd(fd) };
+        let tokio_socket = UdpSocket::from_std(std_socket)
+            .map_err(|e| Error::SocketConfig(e.to_string()))?;
+
+        Ok(tokio_socket)
     }
 
     #[cfg(not(unix))]
     {
-        match socket.join_multicast_v4(&config.multicast_ip, &config.interface_ip) {
-            Ok(_) => info!("Multicast join successful: {}", config.multicast_ip),
-            Err(e) => {
-                error!("Multicast join failed: {}", e);
-                return Err(Error::MulticastJoin(e.to_string()));
-            }
-        }
+        // Fallback for non-unix platforms using socket2
+        use socket2::{Domain, Protocol, Socket, Type};
+        use std::net::{IpAddr, SocketAddr};
+
+        let socket = Socket::new(Domain::IPV4, Type::DGRAM, Some(Protocol::UDP))
+            .map_err(|e| Error::SocketConfig(e.to_string()))?;
+        socket.set_reuse_address(true)?;
+        socket.bind(&SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), config.port).into())
+            .map_err(|e| Error::SocketConfig(e.to_string()))?;
+        socket.join_multicast_v4(&config.multicast_ip, &config.interface_ip)
+            .map_err(|e| Error::MulticastJoin(e.to_string()))?;
+        socket.set_multicast_ttl_v4(config.multicast_ttl)?;
+        socket.set_nonblocking(true)?;
+        let std_socket: std::net::UdpSocket = socket.into();
+        UdpSocket::from_std(std_socket)
+            .map_err(|e| Error::SocketConfig(e.to_string()))
     }
-
-    // 8. Set multicast TTL
-    socket.set_multicast_ttl_v4(config.multicast_ttl)?;
-
-    // 9. Disable multicast loopback
-    socket.set_multicast_loop_v4(false)?;
-
-    // 10. Set non-blocking for Tokio
-    socket.set_nonblocking(true)?;
-
-    info!(
-        "Multicast socket created: {}:{} via {} [buffer: {}MB, TTL: {}]",
-        config.multicast_ip,
-        config.port,
-        config.interface_name.as_deref().unwrap_or("default"),
-        config.recv_buffer_size / 1024 / 1024,
-        config.multicast_ttl
-    );
-
-    // 11. Convert to Tokio UdpSocket
-    let std_socket: std::net::UdpSocket = socket.into();
-    UdpSocket::from_std(std_socket).map_err(|e| {
-        error!("Failed to convert to Tokio UdpSocket: {}", e);
-        Error::SocketConfig(e.to_string())
-    })
 }
 
 /// Health status of a multicast socket
