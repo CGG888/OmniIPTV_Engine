@@ -73,7 +73,7 @@ async fn load_channels_from_db(db: &Pool<Sqlite>, channel_manager: &Arc<RwLock<F
             id: number.unwrap_or(0) as u32,
             name,
             sources,
-            active_source: 1,
+            active_source: 0,
             last_switch: std::time::Instant::now(),
         };
 
