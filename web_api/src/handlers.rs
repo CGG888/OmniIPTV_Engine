@@ -204,7 +204,7 @@ pub async fn rtp_proxy(
         multicast_ip,
         port,
         interface_ip: Ipv4Addr::new(0, 0, 0, 0),
-        interface_name: None,
+        interface_name: Some("eth2".to_string()),
         recv_buffer_size: 16 * 1024 * 1024,
         multicast_ttl: 64,
     };
