@@ -32,6 +32,7 @@ pub struct ChannelSource {
     pub health: SourceHealth,
     #[serde(skip)]
     pub last_check: Instant,
+    #[serde(skip)]
     pub consecutive_failures: u32,
 }
 
@@ -71,12 +72,14 @@ impl ChannelSource {
 }
 
 /// Channel with multiple sources
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone)]
 pub struct Channel {
     pub id: u32,
     pub name: String,
     pub sources: Vec<ChannelSource>,
+    #[serde(skip)]
     pub active_source: usize,
+    #[serde(skip)]
     pub last_switch: Instant,
 }
 
