@@ -145,15 +145,6 @@ pub async fn stream_channel(
     use futures_util::stream;
     use omni_core_network::igmp::create_multicast_socket;
 
-    // Get source URL first (for RTP detection)
-    let source_url: String = {
-        let channels = state.channel_manager.read().await.get_channels().await;
-        let channel = channels.iter().find(|c| c.id == channel_id)
-            .ok_or_else(|| ApiResponse::<Value>::error("Channel not found"))?;
-        channel.get_active_url()
-            .ok_or_else(|| ApiResponse::<Value>::error("No active source"))?
-    };
-
     // Get multicast config
     let multicast_cfg = {
         let channels = state.channel_manager.read().await.get_channels().await;
@@ -163,25 +154,24 @@ pub async fn stream_channel(
             .ok_or_else(|| ApiResponse::<Value>::error("Failed to get multicast config"))?
     };
 
-    // Detect if source is RTP format (needs 12-byte header stripping)
-    let is_rtp = source_url.starts_with("rtp://");
-
     let udp_socket = create_multicast_socket(&multicast_cfg)
         .map_err(|e| ApiResponse::<Value>::error(format!("Failed to join multicast: {}", e)))?;
 
-    tracing::info!("Streaming channel {} from {} (rtp={})", channel_id, multicast_cfg.multicast_ip, is_rtp);
+    tracing::info!("Streaming channel {} from {}", channel_id, multicast_cfg.multicast_ip);
 
-    let body = Body::from_stream(stream::unfold(udp_socket, move |mut socket| async move {
+    let body = Body::from_stream(stream::unfold(udp_socket, |mut socket| async move {
         let mut buf = vec![0u8; 65536];
         match socket.recv_from(&mut buf).await {
-            Ok((n, _)) if n > 0 => {
-                // Strip 12-byte RTP header if this is an RTP stream
-                let data = if is_rtp && n > 12 {
-                    &buf[12..n]
-                } else {
-                    &buf[..n]
-                };
+            Ok((n, _)) if n > 12 => {
+                // Auto-detect RTP: check version field (buf[0] & 0xC0 == 0x80 means RTP v2)
+                // rtp2httpd logic: only strip if packet IS RTP
+                let header_len = if (buf[0] & 0xC0) == 0x80 { 12 } else { 0 };
+                let data = &buf[header_len..n];
                 Some((Ok::<_, std::io::Error>(Bytes::copy_from_slice(data)), socket))
+            }
+            Ok((n, _)) => {
+                // Too small to be RTP, pass through as-is
+                Some((Ok::<_, std::io::Error>(Bytes::copy_from_slice(&buf[..n])), socket))
             }
             _ => None,
         }
