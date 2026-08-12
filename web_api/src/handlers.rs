@@ -3,15 +3,20 @@
 //! Implements REST API endpoints for channels, streams, and admin.
 
 use axum::{
+    body::StreamBody,
     extract::{Path, Query, State},
-    http::StatusCode,
+    http::{HeaderValue, StatusCode},
     response::{IntoResponse, Json},
 };
+use bytes::Bytes;
+use futures_util::stream;
 use serde::{Serialize, Serializer};
 use serde_json::{json, Value};
 use std::{collections::HashMap, sync::Arc};
 
 use super::state::AppState;
+use omni_core_network::igmp::create_multicast_socket;
+use omni_core_network::MulticastConfig;
 
 /// API response wrapper
 #[derive(Serialize)]
@@ -133,6 +138,52 @@ pub async fn get_stream_url(
         Some(url) => ApiResponse::success(json!({ "url": url })),
         None => ApiResponse::<Value>::error("Channel not found or no active source"),
     }
+}
+
+/// GET /stream/:id - Stream channel via HTTP (bypasses API prefix)
+pub async fn stream_channel(
+    State(state): State<Arc<AppState>>,
+    Path(channel_id): Path<u32>,
+) -> axum::response::Response {
+    use std::net::Ipv4Addr;
+
+    // Get multicast config for channel
+    let multicast_cfg = {
+        let cm = state.channel_manager.read().await;
+        let interface_ip = Ipv4Addr::new(192, 168, 88, 254);
+        let channels = cm.get_channels().await;
+        let channel = channels.iter().find(|c| c.id == channel_id)?;
+        channel.get_multicast_config(interface_ip)?
+    };
+
+    // Create IGMP multicast socket
+    let udp_socket = match create_multicast_socket(&multicast_cfg) {
+        Ok(socket) => socket,
+        Err(e) => {
+            return ApiResponse::<Value>::error(format!("Failed to join multicast: {}", e)).into_response();
+        }
+    };
+
+    tracing::info!("Streaming channel {} from {}", channel_id, multicast_cfg.multicast_ip);
+
+    // Create streaming body using tokio-util codec stream
+    let stream = stream::unfold(udp_socket, |mut socket| async move {
+        let mut buf = vec![0u8; 65536];
+        match socket.recv_from(&mut buf).await {
+            Ok((n, _)) if n > 0 => Some((Ok(Bytes::copy_from_slice(&buf[..n])), socket)),
+            _ => None,
+        }
+    });
+
+    let body = StreamBody::new(stream);
+
+    axum::response::Response::builder()
+        .status(StatusCode::OK)
+        .header("Content-Type", "video/mp2t")
+        .header("Cache-Control", "no-cache")
+        .header("X-Forwarded-By", "OmniIPTV-Engine/1.0")
+        .body(body)
+        .unwrap()
 }
 
 /// POST /api/channels/:id/switch - Switch to next source
