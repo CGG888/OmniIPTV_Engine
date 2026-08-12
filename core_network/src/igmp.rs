@@ -25,37 +25,25 @@ pub fn create_multicast_socket(config: &MulticastConfig) -> crate::Result<UdpSoc
             Error::SocketConfig(e.to_string())
         })?;
 
-    // 2. Enable address reuse (for multiple instances)
+    // 2. Enable address reuse
     socket.set_reuse_address(true)?;
     #[cfg(unix)]
     socket.set_reuse_port(true)?;
 
-    // 3. Bind to all interfaces on the specified port
-    let bind_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), config.port);
-    socket.bind(&bind_addr.into())
-        .map_err(|e| {
-            error!("Failed to bind socket to {}: {}", bind_addr, e);
-            Error::SocketConfig(e.to_string())
-        })?;
-
-    // 4. Increase receive buffer size (16MB for high-bandwidth streams)
-    if let Err(e) = socket.set_recv_buffer_size(config.recv_buffer_size as usize) {
-        warn!("Failed to set recv_buffer_size to {}: {}", config.recv_buffer_size, e);
-    }
-
-    // 5. Bind socket to specific interface (SO_BINDTODEVICE)
+    // 3. Set SO_BINDTODEVICE BEFORE bind (following rtp2httpd: uses struct ifreq + strncpy)
     #[cfg(unix)]
     if let Some(ref if_name) = config.interface_name {
         use std::os::fd::AsRawFd;
-        // SO_BINDTODEVICE binds the socket to a specific interface
-        let if_name_c = std::ffi::CString::new(if_name.as_str()).unwrap();
+        let mut ifr: libc::ifreq = unsafe { std::mem::zeroed() };
+        let name_bytes = if_name.as_bytes();
+        ifr.ifr_name[..name_bytes.len()].copy_from_slice(name_bytes);
         let ret = unsafe {
             libc::setsockopt(
                 socket.as_raw_fd(),
                 libc::SOL_SOCKET,
                 libc::SO_BINDTODEVICE,
-                if_name_c.as_ptr() as *const libc::c_void,
-                if_name_c.as_bytes_with_nul().len() as libc::socklen_t,
+                &ifr as *const _ as *const libc::c_void,
+                std::mem::size_of::<libc::ifreq>() as libc::socklen_t,
             )
         };
         if ret < 0 {
@@ -65,7 +53,20 @@ pub fn create_multicast_socket(config: &MulticastConfig) -> crate::Result<UdpSoc
         }
     }
 
-    // 6. Set multicast outgoing interface (by interface name or IP)
+    // 4. Bind to multicast IP address (following rtp2httpd: bind to mcast addr, not INADDR_ANY)
+    let bind_addr = SocketAddr::new(IpAddr::V4(config.multicast_ip), config.port);
+    socket.bind(&bind_addr.into())
+        .map_err(|e| {
+            error!("Failed to bind socket to {}: {}", bind_addr, e);
+            Error::SocketConfig(e.to_string())
+        })?;
+
+    // 5. Increase receive buffer size
+    if let Err(e) = socket.set_recv_buffer_size(config.recv_buffer_size as usize) {
+        warn!("Failed to set recv_buffer_size to {}: {}", config.recv_buffer_size, e);
+    }
+
+    // 6. Set IP_MULTICAST_IF (only if if_nametoindex succeeds)
     if let Some(ref if_name) = config.interface_name {
         #[cfg(unix)]
         {
@@ -73,7 +74,7 @@ pub fn create_multicast_socket(config: &MulticastConfig) -> crate::Result<UdpSoc
             let if_name_c = std::ffi::CString::new(if_name.as_str()).unwrap();
             let ifindex = unsafe { libc::if_nametoindex(if_name_c.as_ptr()) };
             if ifindex == 0 {
-                warn!("Failed to get ifindex for {}, falling back to IP method", if_name);
+                warn!("Failed to get ifindex for {}", if_name);
             } else {
                 let ret = unsafe {
                     libc::setsockopt(
@@ -85,9 +86,9 @@ pub fn create_multicast_socket(config: &MulticastConfig) -> crate::Result<UdpSoc
                     )
                 };
                 if ret < 0 {
-                    warn!("Failed to set IP_MULTICAST_IF for {}, falling back to IP method", if_name);
+                    warn!("Failed to set IP_MULTICAST_IF for {}", if_name);
                 } else {
-                    info!("Set multicast interface to {} (ifindex={})", if_name, ifindex);
+                    info!("IP_MULTICAST_IF set (ifindex={})", ifindex);
                 }
             }
         }
@@ -97,18 +98,13 @@ pub fn create_multicast_socket(config: &MulticastConfig) -> crate::Result<UdpSoc
     match socket.join_multicast_v4(&config.multicast_ip, &config.interface_ip) {
         Ok(_) => {
             info!(
-                "IGMPv3 join successful: {} on interface {} ({})",
+                "IGMPv3 join successful: {} on interface {}",
                 config.multicast_ip,
-                config.interface_name.as_deref().unwrap_or("default"),
-                config.interface_ip
+                config.interface_name.as_deref().unwrap_or("default")
             );
         }
         Err(e) => {
-            warn!(
-                "IGMPv3 join failed ({}), falling back to IGMPv2",
-                e
-            );
-            // Fallback: set TTL explicitly and retry
+            warn!("IGMPv3 join failed, falling back to IGMPv2: {}", e);
             if let Err(e) = socket.set_multicast_ttl_v4(config.multicast_ttl) {
                 warn!("Failed to set multicast_ttl: {}", e);
             }
@@ -117,22 +113,17 @@ pub fn create_multicast_socket(config: &MulticastConfig) -> crate::Result<UdpSoc
                     error!("IGMPv2 join also failed: {}", e);
                     Error::MulticastJoin(e.to_string())
                 })?;
-            info!(
-                "IGMPv2 join successful: {} on interface {} ({})",
-                config.multicast_ip,
-                config.interface_name.as_deref().unwrap_or("default"),
-                config.interface_ip
-            );
+            info!("IGMPv2 join successful: {}", config.multicast_ip);
         }
     }
 
-    // 7. Set multicast TTL
+    // 8. Set multicast TTL
     socket.set_multicast_ttl_v4(config.multicast_ttl)?;
 
-    // 8. Disable multicast loopback
+    // 9. Disable multicast loopback
     socket.set_multicast_loop_v4(false)?;
 
-    // 9. Set non-blocking mode for Tokio async runtime
+    // 10. Set non-blocking for Tokio
     socket.set_nonblocking(true)?;
 
     info!(
@@ -144,7 +135,7 @@ pub fn create_multicast_socket(config: &MulticastConfig) -> crate::Result<UdpSoc
         config.multicast_ttl
     );
 
-    // 10. Convert to Tokio UdpSocket
+    // 11. Convert to Tokio UdpSocket
     let std_socket: std::net::UdpSocket = socket.into();
     UdpSocket::from_std(std_socket).map_err(|e| {
         error!("Failed to convert to Tokio UdpSocket: {}", e);
