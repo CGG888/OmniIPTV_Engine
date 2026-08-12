@@ -38,7 +38,6 @@ pub fn create_router(state: Arc<AppState>) -> Router {
         .route("/epg/match", get(handlers::match_epg))
         // WebSocket
         .route("/ws", get(ws_handler))
-        .with_state(state)
         .layer(middleware::from_fn(log_requests));
 
     Router::new()
