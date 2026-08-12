@@ -145,13 +145,22 @@ pub async fn stream_channel(
     use futures_util::stream;
     use omni_core_network::igmp::create_multicast_socket;
 
-    // Get multicast config AND source URL to detect RTP format
-    let (multicast_cfg, source_url) = {
+    // Get source URL first (for RTP detection)
+    let source_url: String = {
         let channels = state.channel_manager.read().await.get_channels().await;
-        let channel = channels.iter().find(|c| c.id == channel_id)?;
-        let url = channel.get_active_url()?;
-        let cfg = channel.get_multicast_config()?;
-        (cfg, url)
+        let channel = channels.iter().find(|c| c.id == channel_id)
+            .ok_or_else(|| ApiResponse::<Value>::error("Channel not found"))?;
+        channel.get_active_url()
+            .ok_or_else(|| ApiResponse::<Value>::error("No active source"))?
+    };
+
+    // Get multicast config
+    let multicast_cfg = {
+        let channels = state.channel_manager.read().await.get_channels().await;
+        let channel = channels.iter().find(|c| c.id == channel_id)
+            .ok_or_else(|| ApiResponse::<Value>::error("Channel not found"))?;
+        channel.get_multicast_config()
+            .ok_or_else(|| ApiResponse::<Value>::error("Failed to get multicast config"))?
     };
 
     // Detect if source is RTP format (needs 12-byte header stripping)
