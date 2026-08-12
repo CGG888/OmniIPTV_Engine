@@ -10,6 +10,7 @@
 
 use std::sync::Arc;
 use std::time::{Duration, Instant};
+use std::net::Ipv4Addr;
 use tokio::sync::{watch, RwLock};
 use tracing::{info, warn, error};
 use serde::{Serialize, Deserialize};
@@ -104,6 +105,12 @@ impl Channel {
 
     pub fn get_active_url(&self) -> Option<String> {
         self.get_active_source().map(|s| s.url.clone())
+    }
+
+    /// Get multicast config from active source URL (e.g. "rtp://239.77.0.119:5146")
+    pub fn get_multicast_config(&self, interface_ip: Ipv4Addr) -> Option<omni_core_network::MulticastConfig> {
+        let url = self.get_active_url()?;
+        parse_rtp_url(&url, interface_ip)
     }
 
     pub fn switch_to_source(&mut self, index: usize) -> bool {
@@ -358,6 +365,46 @@ impl FailoverOrchestrator {
 impl Default for FailoverOrchestrator {
     fn default() -> Self {
         Self::new(FailoverConfig::default())
+    }
+}
+
+/// Parse rtp://multicast_ip:port into MulticastConfig
+fn parse_rtp_url(url: &str, interface_ip: Ipv4Addr) -> Option<omni_core_network::MulticastConfig> {
+    // URL format: "rtp://239.77.0.119:5146"
+    let url = url.trim_start_matches("rtp://");
+    let parts: Vec<&str> = url.split(':').collect();
+    if parts.len() != 2 {
+        return None;
+    }
+    let multicast_ip: Ipv4Addr = parts[0].parse().ok()?;
+    let port: u16 = parts[1].parse().ok()?;
+
+    Some(omni_core_network::MulticastConfig {
+        multicast_ip,
+        port,
+        interface_ip,
+        recv_buffer_size: 16 * 1024 * 1024,
+        multicast_ttl: 64,
+    })
+}
+
+// ============ ChannelManager trait for StreamServer integration ============
+
+#[async_trait::async_trait]
+impl omni_core_network::stream_server::ChannelManager for FailoverOrchestrator {
+    fn get_multicast_url(&self, channel_id: u32) -> Option<omni_core_network::MulticastConfig> {
+        // Use default interface IP (would be configurable in production)
+        let interface_ip = Ipv4Addr::new(192, 168, 88, 254);
+        let channels = self.channels.blocking_read();
+        channels
+            .iter()
+            .find(|c| c.id == channel_id)
+            .and_then(|c| c.get_multicast_config(interface_ip))
+    }
+
+    fn record_view(&self, channel_id: u32) {
+        // Record view statistics (could be expanded with per-channel counters)
+        tracing::debug!("Channel {} viewed", channel_id);
     }
 }
 

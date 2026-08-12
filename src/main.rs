@@ -7,13 +7,17 @@
 //! - web_api: Axum REST API + WebSocket
 
 use std::net::SocketAddr;
+use std::sync::Arc;
 use clap::Parser;
+use tokio::sync::RwLock;
 use tracing::info;
 use tracing_subscriber::{fmt, layer::SubscriberExt, util::SubscriberInitExt, EnvFilter};
 
 use omni_web_api::routes::create_router;
 use omni_web_api::state::AppState;
 use omni_core_logic::database::{create_pool, run_migrations, DatabaseConfig};
+use omni_core_network::stream_server::ChannelManager;
+use omni_core_network::StreamServer;
 
 /// CLI arguments
 #[derive(Parser, Debug)]
@@ -71,10 +75,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
-/// Run full server mode with web API
+/// Run full server mode with web API + streaming proxy
 async fn run_server(bind_addr: SocketAddr) -> Result<(), Box<dyn std::error::Error>> {
     // Create database pool (SQLite for simplicity)
-    let db_url = "sqlite:/var/lib/omniiptv/omniiptv.db?mode=rwc";
     info!("Connecting to database...");
 
     let pool = create_pool(&DatabaseConfig::sqlite("/var/lib/omniiptv/omniiptv.db"))
@@ -85,18 +88,39 @@ async fn run_server(bind_addr: SocketAddr) -> Result<(), Box<dyn std::error::Err
         .map_err(|e| format!("Migration error: {}", e))?;
 
     // Create application state (loads channels from DB)
-    let state = std::sync::Arc::new(AppState::new(pool).await);
+    let state = Arc::new(AppState::new(pool).await);
+
+    // Clone channel_manager for streaming server
+    let channel_manager = Arc::clone(&state.channel_manager);
 
     // Create router
     let app = create_router(state.clone());
 
     info!("Web API server listening on {}", bind_addr);
 
-    // Start server
-    let listener = tokio::net::TcpListener::bind(bind_addr).await?;
-    axum::serve(listener, app)
-        .with_graceful_shutdown(shutdown_signal())
-        .await?;
+    // Spawn web API server
+    let api_handle = tokio::spawn(async move {
+        let listener = tokio::net::TcpListener::bind(bind_addr).await
+            .expect("Failed to bind API port");
+        axum::serve(listener, app)
+            .with_graceful_shutdown(shutdown_signal())
+            .await
+    });
+
+    // Start streaming server on port 8081
+    let stream_addr: SocketAddr = "0.0.0.0:8081".parse().unwrap();
+    info!("Streaming proxy listening on {}", stream_addr);
+
+    let stream_handle = tokio::spawn(async move {
+        let server = StreamServer::new(stream_addr, channel_manager);
+        server.serve().await
+    });
+
+    // Wait for both servers
+    tokio::select! {
+        r = api_handle => { r?.ok(); }
+        r = stream_handle => { r?? }
+    }
 
     info!("Server stopped");
     Ok(())

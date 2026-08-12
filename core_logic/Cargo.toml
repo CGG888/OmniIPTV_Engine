@@ -20,6 +20,7 @@ futures.workspace = true
 notify.workspace = true
 regex.workspace = true
 levenshtein.workspace = true
+omni_core_network = { path = "../core_network" }
 
 [dev-dependencies]
 tokio-test = "0.4"
