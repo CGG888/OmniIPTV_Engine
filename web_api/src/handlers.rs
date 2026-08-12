@@ -161,17 +161,27 @@ pub async fn stream_channel(
 
     let body = Body::from_stream(stream::unfold(udp_socket, |mut socket| async move {
         let mut buf = vec![0u8; 65536];
-        match socket.recv_from(&mut buf).await {
-            Ok((n, _)) if n >= 12 => {
-                // Auto-detect RTP: check version field (buf[0] & 0xC0 == 0x80 means RTP v2)
-                let header_len = if (buf[0] & 0xC0) == 0x80 { 12 } else { 0 };
-                let data = &buf[header_len..n];
-                Some((Ok::<_, std::io::Error>(Bytes::copy_from_slice(data)), socket))
+        loop {
+            match socket.recv_from(&mut buf).await {
+                // Normal data packet
+                Ok((n, _)) if n >= 12 => {
+                    let header_len = if (buf[0] & 0xC0) == 0x80 { 12 } else { 0 };
+                    let data = &buf[header_len..n];
+                    break Some((Ok::<_, std::io::Error>(Bytes::copy_from_slice(data)), socket));
+                }
+                // Small packet (e.g. keepalive) - forward as-is
+                Ok((n, _)) if n > 0 => {
+                    break Some((Ok::<_, std::io::Error>(Bytes::copy_from_slice(&buf[..n])), socket));
+                }
+                // Empty packet (0 bytes) - UDP allows this, skip and wait for real data
+                Ok((0, _)) => {
+                    continue;
+                }
+                // Error (e.g. EWOULDBLOCK, multicast loopback) - skip and retry
+                Err(_) => {
+                    continue;
+                }
             }
-            Ok((n, _)) => {
-                Some((Ok::<_, std::io::Error>(Bytes::copy_from_slice(&buf[..n])), socket))
-            }
-            _ => None,
         }
     }));
 
@@ -216,16 +226,23 @@ pub async fn rtp_proxy(
 
     let body = Body::from_stream(stream::unfold(udp_socket, |mut socket| async move {
         let mut buf = vec![0u8; 65536];
-        match socket.recv_from(&mut buf).await {
-            Ok((n, _)) if n >= 12 => {
-                let header_len = if (buf[0] & 0xC0) == 0x80 { 12 } else { 0 };
-                let data = &buf[header_len..n];
-                Some((Ok::<_, std::io::Error>(Bytes::copy_from_slice(data)), socket))
+        loop {
+            match socket.recv_from(&mut buf).await {
+                Ok((n, _)) if n >= 12 => {
+                    let header_len = if (buf[0] & 0xC0) == 0x80 { 12 } else { 0 };
+                    let data = &buf[header_len..n];
+                    break Some((Ok::<_, std::io::Error>(Bytes::copy_from_slice(data)), socket));
+                }
+                Ok((n, _)) if n > 0 => {
+                    break Some((Ok::<_, std::io::Error>(Bytes::copy_from_slice(&buf[..n])), socket));
+                }
+                Ok((0, _)) => {
+                    continue;
+                }
+                Err(_) => {
+                    continue;
+                }
             }
-            Ok((n, _)) => {
-                Some((Ok::<_, std::io::Error>(Bytes::copy_from_slice(&buf[..n])), socket))
-            }
-            _ => None,
         }
     }));
 
