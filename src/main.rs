@@ -15,7 +15,7 @@ use clap::Parser;
 use tracing::info;
 use tracing_subscriber::{
     fmt,
-    fmt::writer::BoxMakeWriter,
+    fmt::writer::{BoxMakeWriter, MakeWriterExt},
     layer::{Layer, SubscriberExt},
     util::SubscriberInitExt,
     EnvFilter,
@@ -102,7 +102,7 @@ fn init_tracing(
             let (non_blocking, guard) = tracing_appender::non_blocking(file_appender);
             (BoxMakeWriter::new(non_blocking), Some(guard))
         }
-        _ => (BoxMakeWriter::new(std::io::stderr()), None),
+        _ => (BoxMakeWriter::new(std::io::stderr().make_writer()), None),
     };
 
     // Common fmt knobs; then the format-specific layer, boxed so the arms unify.
@@ -123,7 +123,7 @@ fn init_tracing(
 
     tracing_subscriber::registry()
         .with(env_filter)
-        .with(fmt_layer)
+        .with(fmt_layer.as_ref())
         .init();
 
     guard
