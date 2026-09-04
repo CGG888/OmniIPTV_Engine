@@ -14,8 +14,8 @@ use std::sync::Arc;
 use clap::Parser;
 use tracing::info;
 use tracing_subscriber::{
-    fmt,
-    layer::{Layer, SubscriberExt},
+    fmt::format::FmtSpan,
+    layer::SubscriberExt,
     util::SubscriberInitExt,
     EnvFilter,
 };
@@ -66,113 +66,47 @@ fn load_settings(path: &str) -> Result<Settings, Box<dyn std::error::Error>> {
 /// Initialize tracing/logging from `[logging]` settings.
 ///
 /// Returns a `WorkerGuard` that the caller must hold for the program's lifetime
-/// when file logging is enabled (dropping it prematurely flushes and stops the
-/// non-blocking writer, losing log lines). `None` means stderr-only.
-///
-/// Implementation notes:
-/// - `RUST_LOG` always wins; `[logging].level` is the fallback.
-/// - `format` selects `json`/`compact`/`pretty`/full. `fmt::Layer::json()` /
-///   `compact()` / `pretty()` each return a *different concrete type*, so each
-///   match arm constructs the layer fully and boxes it as `dyn Layer<Registry>`.
-/// - The writer (stderr or a non-blocking file appender) is erased with
-///   `BoxMakeWriter` (Writer = `Box<dyn Write>`) so both branches share one
-///   concrete `MakeWriter` type before reaching the format match.
-/// - `tracing-appender` 0.2 supports daily *time-based* rotation only;
-///   `max_file_size_mb` is parsed/stored but not honored, and `max_files`
-///   retention is not applied by this version. Known gap, documented here.
-fn init_tracing(
-    settings: &Settings,
-    debug: bool,
-) -> Option<tracing_appender::non_blocking::WorkerGuard> {
+/// when file logging is enabled. `None` means stderr-only.
+fn init_tracing(settings: &Settings, debug: bool) -> Option<tracing_appender::non_blocking::WorkerGuard> {
     let logging = &settings.logging;
 
     // RUST_LOG always wins; fall back to [logging].level.
     let env_filter = EnvFilter::try_from_default_env()
         .unwrap_or_else(|_| EnvFilter::new(logging.level.clone()));
 
-    // Choose format based on settings
-    let fmt_layer = match logging.format.trim().to_ascii_lowercase().as_str() {
-        "json" => {
-            if logging.dir.is_some() && !logging.dir.as_ref().unwrap().is_empty() {
-                // File logging with JSON format
-                let file_appender = tracing_appender::rolling::daily(&logging.dir.clone().unwrap(), "omniiptv.log");
-                let (non_blocking, guard) = tracing_appender::non_blocking(file_appender);
-                let layer = fmt::layer()
-                    .with_target(true)
-                    .with_thread_ids(debug)
-                    .with_file(debug)
-                    .with_line_number(debug)
-                    .with_writer(non_blocking)
-                    .json();
-                tracing_subscriber::registry()
-                    .with(env_filter)
-                    .with(layer)
-                    .init();
-                return Some(guard);
-            } else {
-                // Stderr with JSON format
-                fmt::layer()
-                    .with_target(true)
-                    .with_thread_ids(debug)
-                    .with_file(debug)
-                    .with_line_number(debug)
-                    .json()
-            }
-        }
-        "compact" => {
-            if logging.dir.is_some() && !logging.dir.as_ref().unwrap().is_empty() {
-                let file_appender = tracing_appender::rolling::daily(&logging.dir.clone().unwrap(), "omniiptv.log");
-                let (non_blocking, guard) = tracing_appender::non_blocking(file_appender);
-                let layer = fmt::layer()
-                    .with_target(true)
-                    .with_thread_ids(debug)
-                    .with_file(debug)
-                    .with_line_number(debug)
-                    .with_writer(non_blocking)
-                    .compact();
-                tracing_subscriber::registry()
-                    .with(env_filter)
-                    .with(layer)
-                    .init();
-                return Some(guard);
-            } else {
-                fmt::layer()
-                    .with_target(true)
-                    .with_thread_ids(debug)
-                    .with_file(debug)
-                    .with_line_number(debug)
-                    .compact()
-            }
-        }
-        _ => {
-            // Default or "pretty" - use default formatting
-            if logging.dir.is_some() && !logging.dir.as_ref().unwrap().is_empty() {
-                let file_appender = tracing_appender::rolling::daily(&logging.dir.clone().unwrap(), "omniiptv.log");
-                let (non_blocking, guard) = tracing_appender::non_blocking(file_appender);
-                let layer = fmt::layer()
-                    .with_target(true)
-                    .with_thread_ids(debug)
-                    .with_file(debug)
-                    .with_line_number(debug)
-                    .with_writer(non_blocking);
-                tracing_subscriber::registry()
-                    .with(env_filter)
-                    .with(layer)
-                    .init();
-                return Some(guard);
-            } else {
-                fmt::layer()
-                    .with_target(true)
-                    .with_thread_ids(debug)
-                    .with_file(debug)
-                    .with_line_number(debug)
-            }
-        }
-    };
+    // Build the fmt layer with appropriate span configuration
+    let span_events = if debug { FmtSpan::CLOSE } else { FmtSpan::NONE };
 
-    tracing_subscriber::registry()
-        .with(env_filter)
-        .with(fmt_layer)
+    if let Some(dir) = &logging.dir {
+        if !dir.is_empty() {
+            // File logging with daily rotation
+            let file_appender = tracing_appender::rolling::daily(dir, "omniiptv.log");
+            let (non_blocking, guard) = tracing_appender::non_blocking(file_appender);
+
+            tracing_subscriber::fmt()
+                .with_target(true)
+                .with_thread_ids(debug)
+                .with_file(debug)
+                .with_line_number(debug)
+                .with_writer(non_blocking)
+                .with_span_events(span_events)
+                .with_ansi(false)
+                .with_env_filter(env_filter)
+                .init();
+
+            return Some(guard);
+        }
+    }
+
+    // Stderr logging (default)
+    tracing_subscriber::fmt()
+        .with_target(true)
+        .with_thread_ids(debug)
+        .with_file(debug)
+        .with_line_number(debug)
+        .with_span_events(span_events)
+        .with_ansi(true)
+        .with_env_filter(env_filter)
         .init();
 
     None
