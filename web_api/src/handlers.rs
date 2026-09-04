@@ -175,9 +175,6 @@ pub async fn stream_channel(
     State(state): State<Arc<AppState>>,
     Path(channel_id): Path<u32>,
 ) -> Result<axum::response::Response, ApiResponse<Value>> {
-    use axum::body::Body;
-    use bytes::Bytes;
-    use futures_util::stream;
     use omni_core_network::igmp::create_multicast_socket;
 
     // Get multicast config (parsed from the channel's rtp:// URL), then apply
@@ -203,27 +200,7 @@ pub async fn stream_channel(
 
     tracing::info!("Streaming channel {} from {}", channel_id, multicast_cfg.multicast_ip);
 
-    let body = Body::from_stream(stream::unfold(udp_socket, |mut socket| async move {
-        let mut buf = vec![0u8; 65536];
-        loop {
-            match socket.recv_from(&mut buf).await {
-                // Empty packet (0 bytes) - UDP allows this, skip and wait for real data
-                Ok((0, _)) => {
-                    continue;
-                }
-                // Error (e.g. EWOULDBLOCK) - skip and retry
-                Err(_) => {
-                    continue;
-                }
-                // Data packet (n >= 1) - auto-detect RTP header
-                Ok((n, _)) => {
-                    let header_len = if n >= 12 && (buf[0] & 0xC0) == 0x80 { 12 } else { 0 };
-                    let data = &buf[header_len..n];
-                    break Some((Ok::<_, std::io::Error>(Bytes::copy_from_slice(data)), socket));
-                }
-            }
-        }
-    }));
+    let body = stream_multicast_udp(udp_socket);
 
     Ok(axum::response::Response::builder()
         .status(StatusCode::OK)
@@ -238,9 +215,6 @@ pub async fn rtp_proxy(
     State(state): State<Arc<AppState>>,
     Path(addr): Path<String>,
 ) -> Result<axum::response::Response, ApiResponse<Value>> {
-    use axum::body::Body;
-    use bytes::Bytes;
-    use futures_util::stream;
     use omni_core_network::igmp::create_multicast_socket;
 
     // Parse addr like "239.77.0.119:5146"
@@ -268,27 +242,7 @@ pub async fn rtp_proxy(
 
     tracing::info!("RTP proxy streaming {}:{}", multicast_ip, port);
 
-    let body = Body::from_stream(stream::unfold(udp_socket, |mut socket| async move {
-        let mut buf = vec![0u8; 65536];
-        loop {
-            match socket.recv_from(&mut buf).await {
-                // Empty packet - skip and wait for real data
-                Ok((0, _)) => {
-                    continue;
-                }
-                // Error (e.g. EWOULDBLOCK) - skip and retry
-                Err(_) => {
-                    continue;
-                }
-                // Data packet (n >= 1) - auto-detect RTP header
-                Ok((n, _)) => {
-                    let header_len = if n >= 12 && (buf[0] & 0xC0) == 0x80 { 12 } else { 0 };
-                    let data = &buf[header_len..n];
-                    break Some((Ok::<_, std::io::Error>(Bytes::copy_from_slice(data)), socket));
-                }
-            }
-        }
-    }));
+    let body = stream_multicast_udp(udp_socket);
 
     Ok(axum::response::Response::builder()
         .status(StatusCode::OK)
@@ -337,4 +291,36 @@ pub async fn match_epg(
             "Missing 'name' parameter",
         )
     }
+}
+
+/// Turn a joined multicast UDP socket into an MPEG-TS HTTP response body.
+///
+/// Shared by `/stream/:id` and `/rtp/:addr`: reads datagrams and forwards the
+/// TS payload, skipping empty packets, retrying transient receive errors and
+/// auto-stripping the 12-byte RTP header when a packet starts with one.
+fn stream_multicast_udp(udp_socket: tokio::net::UdpSocket) -> axum::body::Body {
+    use bytes::Bytes;
+    use futures_util::stream;
+
+    axum::body::Body::from_stream(stream::unfold(udp_socket, |mut socket| async move {
+        let mut buf = vec![0u8; 65536];
+        loop {
+            match socket.recv_from(&mut buf).await {
+                // Empty packet (0 bytes) - UDP allows this, skip and wait for real data
+                Ok((0, _)) => {
+                    continue;
+                }
+                // Error (e.g. EWOULDBLOCK) - skip and retry
+                Err(_) => {
+                    continue;
+                }
+                // Data packet (n >= 1) - auto-detect RTP header
+                Ok((n, _)) => {
+                    let header_len = if n >= 12 && (buf[0] & 0xC0) == 0x80 { 12 } else { 0 };
+                    let data = &buf[header_len..n];
+                    break Some((Ok::<_, std::io::Error>(Bytes::copy_from_slice(data)), socket));
+                }
+            }
+        }
+    }))
 }
