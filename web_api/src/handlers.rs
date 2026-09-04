@@ -333,7 +333,7 @@ fn stream_multicast_udp_with_fcc(udp_socket: tokio::net::UdpSocket, fcc_burst: O
         // If we have FCC burst, send it first
         if let Some(data) = burst.take() {
             if !data.is_empty() {
-                return Some((Ok::<_, std::io::Error>(Bytes::from(data)), socket));
+                return Some((Ok::<_, std::io::Error>(Bytes::from(data)), (socket, None)));
             }
         }
 
@@ -346,7 +346,7 @@ fn stream_multicast_udp_with_fcc(udp_socket: tokio::net::UdpSocket, fcc_burst: O
                 Ok((n, _)) => {
                     let header_len = if n >= 12 && (buf[0] & 0xC0) == 0x80 { 12 } else { 0 };
                     let data = &buf[header_len..n];
-                    break Some((Ok(Bytes::copy_from_slice(data)), socket));
+                    break Some((Ok::<_, std::io::Error>(Bytes::copy_from_slice(data)), (socket, burst)));
                 }
             }
         }
@@ -656,9 +656,9 @@ fn stream_http_response(tcp: tokio::net::TcpStream) -> axum::body::Body {
                 drop(guard); // Release lock before returning
 
                 if data_start < n {
-                    Some((Ok(Bytes::copy_from_slice(&buf[data_start..n])), tcp))
+                    Some((Ok::<_, std::io::Error>(Bytes::copy_from_slice(&buf[data_start..n])), tcp))
                 } else {
-                    Some((Ok(Bytes::new()), tcp))
+                    Some((Ok::<_, std::io::Error>(Bytes::new()), tcp))
                 }
             }
             Err(_) => None,
@@ -707,9 +707,10 @@ pub async fn import_m3u(
     State(state): State<Arc<AppState>>,
     Json(payload): Json<Value>,
 ) -> impl IntoResponse {
-    let m3u_content = payload.get("content")
-        .and_then(|v| v.as_str())
-        .ok_or_else(|| ApiResponse::<Value>::error_with_status(StatusCode::BAD_REQUEST, "Missing 'content' field with M3U playlist"))?;
+    let m3u_content = match payload.get("content").and_then(|v| v.as_str()) {
+        Some(s) => s,
+        None => return ApiResponse::<Value>::error_with_status(StatusCode::BAD_REQUEST, "Missing 'content' field with M3U playlist").into_response(),
+    };
 
     // Parse M3U
     let parsed = match parse_m3u(m3u_content) {
@@ -796,8 +797,10 @@ pub async fn import_m3u_from_url(
     State(state): State<Arc<AppState>>,
     Query(params): Query<HashMap<String, String>>,
 ) -> impl IntoResponse {
-    let url = params.get("url")
-        .ok_or_else(|| ApiResponse::<Value>::error_with_status(StatusCode::BAD_REQUEST, "Missing 'url' parameter").into_response());
+    let url = match params.get("url") {
+        Some(s) => s,
+        None => return ApiResponse::<Value>::error_with_status(StatusCode::BAD_REQUEST, "Missing 'url' parameter").into_response(),
+    };
 
     // Fetch M3U content from URL
     let response = match reqwest::get(url).await {
