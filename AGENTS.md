@@ -2,12 +2,16 @@
 
 ## 构建与测试
 
-```powershell
-# 本地检查（仅 Linux/macOS 或 WSL）
-cargo check --workspace
+> **重要**: 本项目**禁止在本地进行任何构建**。所有构建必须通过 GitHub Actions 完成。
 
-# GitHub Actions 自动化构建（推送到 GitHub 自动触发）
-# 仅编译 amd64 架构
+```powershell
+# 仅限代码修改和提交
+# 禁止运行 cargo build / cargo check / cargo test 等任何构建命令
+
+# 修改代码 → 提交 git → 推送到 GitHub → GitHub Actions 自动构建
+git add .
+git commit -m "type: description"
+git push github main
 ```
 
 ## 架构
@@ -101,10 +105,10 @@ cargo check --workspace
 
 ## 禁止事项
 
-- **每次修改完代码，编译成功后，必须主动提交 git**
+- **禁止在本地进行任何构建**（包括 cargo build / check / test / run 等）
+- **每次修改完代码，必须主动提交 git 并推送到 GitHub**
 - **提交 git 每次都是到 main 分支**
 - **commit 使用英文**
-- **不要在 Windows 本地运行 `cargo build`**，代码包含 Linux-only 依赖
 
 ## 代码提交规范
 
