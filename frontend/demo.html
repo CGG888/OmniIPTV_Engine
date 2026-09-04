@@ -197,6 +197,37 @@
   .bar2 .st.ok { color:var(--ok); } .bar2 .st.dirty { color:var(--warn); }
   .sec > h4 .p { margin-left:auto; }
 
+  /* ---------- 设置项：一条一行（行内 标签 | 控件） + 默认折叠 ---------- */
+  #cfgForm .sec { border-radius:10px; margin-bottom:8px; }
+  .sec > h4 { padding:12px 16px; border-radius:0; }
+  .sec > h4 .p { font-size:11px; }
+  .sec .grid { display:block; padding:0; }
+  .field { display:flex; align-items:center; gap:16px; padding:11px 18px;
+    border-bottom:1px solid #111c31; }
+  .field:last-child { border-bottom:0; }
+  .field:hover { background:#101c31; }
+  .field label { flex:none; width:320px; max-width:52%; margin:0; font-size:13px;
+    color:var(--txt); white-space:normal; line-height:1.45; }
+  .field label .rg2 { display:block; color:#5b739b; font-size:11px; font-family:var(--mono);
+    margin-top:1px; }
+  .field .ctrl { display:flex; align-items:center; gap:10px; flex:1; min-width:0; }
+  .ctrl input[type=text], .ctrl input[type=search] { flex:1; min-width:0; width:auto; }
+  .ctrl input[type=number] { width:150px; flex:none; }
+  .ctrl select { width:auto; flex:none; max-width:60%; }
+  .field.chk label { width:auto; flex:1; max-width:none; }
+  .field.chk .ctrl { flex:none; }
+  .field.chk input[type=checkbox] { appearance:none; -webkit-appearance:none; width:46px;
+    height:26px; border-radius:14px; background:#23304c; border:1px solid var(--line);
+    cursor:pointer; position:relative; transition:.2s; flex:none; }
+  .field.chk input[type=checkbox]::after { content:""; position:absolute; top:2px; left:2px;
+    width:20px; height:20px; border-radius:50%; background:#9fb4d8; transition:.2s; }
+  .field.chk input[type=checkbox]:checked { background:var(--acc); border-color:var(--acc); }
+  .field.chk input[type=checkbox]:checked::after { left:22px; background:#04203a; }
+  .sec .cnt { margin-left:auto; font-size:10px; color:#5b739b; background:#0d1526;
+    border:1px solid var(--line); border-radius:10px; padding:1px 7px; font-weight:400; }
+  .sec.collapsed .field { display:none; }
+  .sec .grid { display:block; }
+
   #player{display:none;position:fixed;inset:0;background:#000a;backdrop-filter:blur(3px);
     z-index:50;align-items:center;justify-content:center}
   #player .box{width:min(860px,94vw);background:var(--panel);border:1px solid var(--line);
@@ -482,7 +513,7 @@ function renderCfg(){
     const id = "sec_" + i;
     const g  = SECT_GROUP[i] || "server";
     const label = (sec.t.replace(/\s*\[.*/,"") || "设置").trim();
-    return `<div class="sec" id="${id}" data-secname="${escAttr(label)}">
+    return `<div class="sec collapsed" id="${id}" data-secname="${escAttr(label)}">
       <h4 onclick="toggleSec('${id}')"><span class="arr">▼</span>
         <b>${label}</b>
         <span class="p">${sec.p}</span><span class="dirtydot" title="该分组有未保存修改"></span></h4>
@@ -500,23 +531,25 @@ const SECT_GROUP = ["server","network","splice","qos","fcc","ts","tsRoll","tsHtt
 function fld(group,f){
   const val = CFG[group] ? CFG[group][f.k] : CFG[f.k];
   const id = `c_${group}_${f.k}`;
-  const search = `${f.l} ${group} ${f.k} ${f.t}`;
+  const search = `${f.l} ${group} ${f.k}`;
   const range = RANGE[f.k];
-  const rgTip = (range && range[1]>0) ? `（有效范围 ${range[0]}–${range[1]}）` : "";
-  if (f.t==="chk") return `<div class="field chk" data-s="${escAttr(search)}">
-      <input type="checkbox" id="${id}" data-group="${group}" data-k="${f.k}"
-        ${val?"checked":""} onchange="collect()">
-      <label for="${id}">${f.l}</label></div>`;
-  if (f.t==="sel") return `<div class="field" data-s="${escAttr(search)}"><label>${f.l}</label>
-      <select id="${id}" data-group="${group}" data-k="${f.k}" onchange="collect()">
-        ${f.o.map(o=>`<option ${o===val?"selected":""}>${o}</option>`).join("")}</select></div>`;
-  const isNum = f.t==="number";
-  const attr = isNum && range ? ` min="${range[0]}" max="${range[1]}" data-min="${range[0]}" data-max="${range[1]}"` : "";
-  return `<div class="field ${isNum?"num":""}" data-s="${escAttr(search)}">
-    <label for="${id}" title="${rgTip}">${f.l} ${isNum?"<span class='key'>"+rgTip+"</span>":""}</label>
-    <input type="${f.t}" id="${id}" value="${escAttr(String(val))}"${attr}
-      data-group="${group}" data-k="${f.k}" oninput="collect()">
-    <span class="rg">${range?`${range[0]}–${range[1]}`:""}</span></div>`;
+  const hasRg = f.t==="number" && range && range[1] > 0;
+  const labelInner = escAttr(f.l) + (hasRg
+    ? `<span class="rg2">有效范围 ${range[0]} – ${range[1]}</span>` : "");
+  const label = `<label for="${id}">${labelInner}</label>`;
+  if (f.t==="chk")
+    return `<div class="field chk" data-s="${escAttr(search)}">${label}
+      <div class="ctrl"><input type="checkbox" id="${id}" data-group="${group}" data-k="${f.k}"
+        ${val?"checked":""} onchange="collect()"></div></div>`;
+  if (f.t==="sel")
+    return `<div class="field" data-s="${escAttr(search)}">${label}
+      <div class="ctrl"><select id="${id}" data-group="${group}" data-k="${f.k}" onchange="collect()">
+        ${f.o.map(o=>`<option ${o===val?"selected":""}>${o}</option>`).join("")}</select></div></div>`;
+  const attr = hasRg
+    ? ` min="${range[0]}" max="${range[1]}" data-min="${range[0]}" data-max="${range[1]}"` : "";
+  return `<div class="field" data-s="${escAttr(search)}">${label}
+    <div class="ctrl"><input type="${f.t}" id="${id}" value="${escAttr(String(val))}"${attr}
+      data-group="${group}" data-k="${f.k}" oninput="collect()"></div></div>`;
 }
 
 /* ---- 目录 chip 导航 ---- */
