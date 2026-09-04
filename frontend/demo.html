@@ -139,6 +139,64 @@
     z-index:60; max-width:70vw; }
   .toast.show{opacity:1;transform:none}
 
+  /* ---------- 设置页：工具栏 / 导航 / 折叠 / 脏标记 ---------- */
+  .cfgTop { position:sticky; top:58px; z-index:18; background:var(--bg);
+    padding:8px 20px 4px; border-bottom:1px solid var(--line); }
+  .cfgBar { display:flex; align-items:center; gap:8px; flex-wrap:wrap; }
+  .cfgBar .ttl { font-size:15px; font-weight:700; margin-right:6px; }
+  .cfgBar .spc { flex:1; }
+  .chip { border:1px solid var(--line); background:var(--panel); color:var(--mut);
+    border-radius:20px; padding:4px 11px; font-size:12px; cursor:pointer;
+    white-space:nowrap; transition:.15s; }
+  .chip:hover { color:var(--txt); border-color:var(--acc); }
+  .chip.on { background:var(--acc); border-color:var(--acc); color:#04203a; font-weight:600; }
+  .chip.amber { background:#33270a; border-color:#b45309; color:var(--warn); font-weight:600; }
+  .chipNav { display:flex; gap:6px; overflow-x:auto; padding:8px 0 8px; scrollbar-width:thin; }
+  .chipNav::-webkit-scrollbar{height:4px} .chipNav::-webkit-scrollbar-thumb{background:#26344f;border-radius:2px}
+  .cfgTop input[type=search] { width:240px; }
+  .cfgHint { font-size:11px; color:var(--mut); padding:0 2px 8px; }
+
+  .sec { border:1px solid var(--line); border-radius:12px; background:var(--panel);
+    margin-bottom:10px; overflow:hidden; scroll-margin-top:132px; }
+  .sec > h4 { font-size:12px; color:var(--acc); font-weight:700; letter-spacing:.5px;
+    padding:10px 14px; background:var(--panel2); border-bottom:1px solid var(--line);
+    display:flex; align-items:center; gap:8px; cursor:pointer; user-select:none; }
+  .sec > h4:hover { background:#13223c; }
+  .sec > h4 .p { color:var(--mut); font-weight:400; letter-spacing:0; font-size:11px;
+    font-family:var(--mono); margin-left:auto; }
+  .sec > h4 .arr { color:var(--mut); font-size:10px; transition:transform .18s; }
+  .sec.collapsed > h4 .arr { transform:rotate(-90deg); }
+  .sec.collapsed .grid, .sec.collapsed .bar2 { display:none; }
+  .sec .badge { font-size:10px; color:var(--mut); background:#0d1526; border:1px solid var(--line);
+    border-radius:10px; padding:0 7px; margin-left:auto; font-weight:400; }
+  .sec .dirtydot { width:7px; height:7px; border-radius:50%; background:var(--warn);
+    display:none; box-shadow:0 0 6px var(--warn); }
+  .sec.dirty .dirtydot { display:inline-block; }
+  .sec.empty-sec { display:none; }
+  .field { position:relative; }
+  .field label { display:block; font-size:11px; color:var(--mut); margin-bottom:3px;
+    white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
+  .field label .key { color:#5b739b; font-family:var(--mono); }
+  .field input, .field select { width:100%; }
+  .field input.iv { border-color:var(--bad); box-shadow:0 0 0 1px #f8717155; }
+  .field .hl { color:var(--acc); }
+  .field .rg { display:none; position:absolute; right:8px; top:50%; transform:translateY(-50%);
+    font-size:10px; color:var(--bad); pointer-events:none; }
+  .field.num .rg { display:block; }
+  .cfgAside { position:sticky; top:140px; max-height:calc(100vh - 160px);
+    display:flex; flex-direction:column; }
+  .cfgAside.hidden textarea, .cfgAside.hidden .bar2 { display:none; }
+  .cfgAside.hidden { max-height:50px; }
+  .cfgAside.hidden h3 { border-bottom:0; }
+  .cfgAside textarea.cfgout { flex:1; min-height:320px; max-height:none; }
+  .cfgAside .tgl { font-size:11px; color:var(--mut); cursor:pointer; text-decoration:none;
+    margin-left:auto; }
+  .bar2 { display:flex; gap:8px; padding:10px 14px; border-top:1px solid var(--line);
+    background:var(--panel2); flex-wrap:wrap; align-items:center; }
+  .bar2 .st { font-size:11px; color:var(--mut); }
+  .bar2 .st.ok { color:var(--ok); } .bar2 .st.dirty { color:var(--warn); }
+  .sec > h4 .p { margin-left:auto; }
+
   #player{display:none;position:fixed;inset:0;background:#000a;backdrop-filter:blur(3px);
     z-index:50;align-items:center;justify-content:center}
   #player .box{width:min(860px,94vw);background:var(--panel);border:1px solid var(--line);
@@ -206,17 +264,34 @@
 
 <!-- ================= 设置页 ================= -->
 <section class="page" id="page-cfg">
+  <!-- 顶部工具栏：标题 + 保存状态 + 全局操作 -->
+  <div class="cfgTop">
+    <div class="cfgBar">
+      <span class="ttl">⚙ 引擎设置</span>
+      <span class="chip" id="saveState" onclick="applyCfg()">● 已保存</span>
+      <span class="spc"></span>
+      <input type="search" id="cfgSearch" placeholder="🔍 搜索设置项 / TOML 键…" oninput="applySearch()" />
+      <button class="btn" onclick="toggleAllSec()" id="btnFold">▸ 全部折叠</button>
+      <button class="btn warn" onclick="resetCfg()">↺ 恢复默认</button>
+    </div>
+    <div class="chipNav" id="cfgNav"></div>
+    <div class="cfgHint">点分组可快速跳转；改动会实时同步右侧 config.toml 预览，记得「应用并保存」。</div>
+  </div>
+
   <div class="cfgWrap">
     <div id="cfgForm"><!-- 由 JS 生成 --></div>
-    <div class="panel">
-      <h3>config.toml 预览 <span class="sp">改动实时同步，可一键导出给引擎使用</span></h3>
+    <aside class="panel cfgAside">
+      <h3>config.toml 预览
+        <a class="tgl" id="cfgTgl" onclick="toggleAside()">收起 ▸</a>
+      </h3>
       <textarea class="cfgout" id="cfgPreview" readonly spellcheck="false"></textarea>
       <div class="bar2">
         <button class="btn" onclick="copyCfg()">复制</button>
-        <button class="btn primary" onclick="downloadCfg()">⬇ 导出 config.toml</button>
-        <span class="right" id="cfgNote"></span>
+        <button class="btn primary" onclick="applyCfg()">✓ 应用并保存</button>
+        <button class="btn" onclick="downloadCfg()" title="下载为 config.toml">⬇ 导出</button>
+        <span class="st ok" id="cfgStatus">未修改</span>
       </div>
-    </div>
+    </aside>
   </div>
 </section>
 
@@ -390,42 +465,138 @@ const CFG_MAP = [
     max_file_size_mb:"sizeMb", max_files:"files"}],
 ];
 
-/* ---- 渲染设置表单 ---- */
+/* ---- 渲染设置表单（分组卡片 + 可折叠 + 目录导航） ---- */
+const RANGE = { bind:[0,0], port:[1,65535], rate:[1,1000000], ttl:[1,255], recvMb:[1,1024],
+  joinMs:[0,600000], leaveMs:[0,600000], pipeKb:[64,65536], bufKb:[64,1048576],
+  jbMax:[16,64], jbWatchdog:[1,5000], portL:[1,65535], portD:[1,65535],
+  rows:[1,64], cols:[1,255], winMs:[1,5000], mb:[1,1024], chunkMb:[4,1024],
+  retain:[1,87600], watchdogMs:[1,600000], cooldownMs:[0,60000],
+  breakerMax:[1,1000], breakerSec:[1,86400], maxConn:[1,10000],
+  dist:[0,255], sizeMb:[1,10240], files:[1,1000] };
+
+let baseline = "";
+let spyInit = false;
+
 function renderCfg(){
-  $("#cfgForm").innerHTML = SECTIONS.map(sec =>
-    `<div class="sec"><h4>${sec.t} <span class="p">${sec.p}</span></h4>
-      <div class="grid">${sec.g.map(f=>fld(sec,f)).join("")}</div></div>`).join("")
-    + `<div class="sec"><div class="bar2">
-        <button class="btn warn" onclick="resetCfg()">↺ 恢复默认</button>
-        <button class="btn primary" onclick="applyCfg()">✓ 应用并保存</button>
-        <span class="right">应用结果会同步到预览与仪表盘状态</span>
-      </div></div>`;
-  syncInputs();
+  $("#cfgForm").innerHTML = SECTIONS.map((sec,i)=>{
+    const id = "sec_" + i;
+    const g  = SECT_GROUP[i] || "server";
+    const label = (sec.t.replace(/\s*\[.*/,"") || "设置").trim();
+    return `<div class="sec" id="${id}" data-secname="${escAttr(label)}">
+      <h4 onclick="toggleSec('${id}')"><span class="arr">▼</span>
+        <b>${label}</b>
+        <span class="p">${sec.p}</span><span class="dirtydot" title="该分组有未保存修改"></span></h4>
+      <div class="grid">${sec.g.map(f=>fld(g,f)).join("")}</div></div>`;
+  }).join("");
+  buildNav(); syncInputs(); rememberBaseline();
+  if (!spyInit){
+    spyInit = true;
+    window.addEventListener("scroll", ()=>{ if($("#page-cfg").classList.contains("on")) scrollspy(); }, {passive:true});
+  }
 }
-function fld(sec,f){
-  const m = sec.p.match(/\[([^\]]+)\]/);          // 取 p 中第一个 [段名]，映射到 CFG 分组
-  const tomlSec = m ? m[1] : "";
-  const found = CFG_MAP.find(e => e[0] === tomlSec);
-  const group = found ? found[1]
-    : (sec.p.split(" ")[0] || "server").replace(/[\[\]]/g,"").split(".")[0];
+
+const SECT_GROUP = ["server","network","splice","qos","fcc","ts","tsRoll","tsHttp","failover","db","epg","log"];
+
+function fld(group,f){
   const val = CFG[group] ? CFG[group][f.k] : CFG[f.k];
   const id = `c_${group}_${f.k}`;
-  if (f.t==="chk") return `<div class="field chk">
+  const search = `${f.l} ${group} ${f.k} ${f.t}`;
+  const range = RANGE[f.k];
+  const rgTip = (range && range[1]>0) ? `（有效范围 ${range[0]}–${range[1]}）` : "";
+  if (f.t==="chk") return `<div class="field chk" data-s="${escAttr(search)}">
       <input type="checkbox" id="${id}" data-group="${group}" data-k="${f.k}"
         ${val?"checked":""} onchange="collect()">
       <label for="${id}">${f.l}</label></div>`;
-  if (f.t==="sel") return `<div class="field"><label>${f.l}</label>
+  if (f.t==="sel") return `<div class="field" data-s="${escAttr(search)}"><label>${f.l}</label>
       <select id="${id}" data-group="${group}" data-k="${f.k}" onchange="collect()">
         ${f.o.map(o=>`<option ${o===val?"selected":""}>${o}</option>`).join("")}</select></div>`;
-  return `<div class="field"><label>${f.l}</label>
-      <input type="${f.t}" id="${id}" value="${escAttr(String(val))}"
-        data-group="${group}" data-k="${f.k}" oninput="collect()"></div>`;
+  const isNum = f.t==="number";
+  const attr = isNum && range ? ` min="${range[0]}" max="${range[1]}" data-min="${range[0]}" data-max="${range[1]}"` : "";
+  return `<div class="field ${isNum?"num":""}" data-s="${escAttr(search)}">
+    <label for="${id}" title="${rgTip}">${f.l} ${isNum?"<span class='key'>"+rgTip+"</span>":""}</label>
+    <input type="${f.t}" id="${id}" value="${escAttr(String(val))}"${attr}
+      data-group="${group}" data-k="${f.k}" oninput="collect()">
+    <span class="rg">${range?`${range[0]}–${range[1]}`:""}</span></div>`;
 }
+
+/* ---- 目录 chip 导航 ---- */
+function buildNav(){
+  const chips = [];
+  document.querySelectorAll("#cfgForm .sec").forEach((sec,i)=>{
+    const label = sec.dataset.secname || `分组${i+1}`;
+    chips.push(`<span class="chip" data-sec="${sec.id}" onclick="jumpSec('${sec.id}')">${label}</span>`);
+  });
+  $("#cfgNav").innerHTML = chips.join("");
+}
+function jumpSec(id){
+  const sec = document.getElementById(id); if (!sec) return;
+  sec.classList.remove("collapsed");
+  sec.scrollIntoView({behavior:"smooth", block:"start"});
+  setChipActive(id);
+}
+function setChipActive(id){
+  document.querySelectorAll("#cfgNav .chip").forEach(c=>c.classList.toggle("on",c.dataset.sec===id));
+}
+function scrollspy(){
+  let cur = null;
+  document.querySelectorAll("#cfgForm .sec").forEach(sec=>{
+    if (sec.classList.contains("empty-sec")) return;
+    if (sec.getBoundingClientRect().top <= 170) cur = sec.id;
+  });
+  if (cur) setChipActive(cur);
+}
+
+/* ---- 折叠 ---- */
+function toggleSec(id){
+  const sec = document.getElementById(id); if (!sec) return;
+  sec.classList.toggle("collapsed");
+  setChipActive(id);
+  sec.scrollIntoView({behavior:"smooth", block:"start"});
+}
+function toggleAllSec(){
+  const els = [...document.querySelectorAll("#cfgForm .sec")];
+  const anyOpen = els.some(s=>!s.classList.contains("collapsed"));
+  els.forEach(s=>s.classList.toggle("collapsed", anyOpen));   // 有打开的 -> 全部折叠
+  $("#btnFold").textContent = anyOpen ? "▸ 全部展开" : "▾ 全部折叠";
+  toast(anyOpen ? "已全部折叠" : "已全部展开");
+}
+
+/* ---- 搜索 ---- */
+function applySearch(){
+  const q = ($("#cfgSearch").value||"").trim().toLowerCase();
+  let matched = 0;
+  document.querySelectorAll("#cfgForm .sec").forEach(sec=>{
+    let vis = 0;
+    sec.querySelectorAll(".field").forEach(f=>{
+      const hit = !q || (f.dataset.s||"").toLowerCase().includes(q);
+      f.style.display = hit ? "" : "none";
+      if (hit) vis++;
+    });
+    const hidden = vis === 0;
+    sec.classList.toggle("empty-sec", hidden);
+    if (!hidden && q) sec.classList.remove("collapsed");   // 命中自动展开
+    if (hidden) sec.classList.add("collapsed");
+    matched += vis;
+  });
+  scrollspy();
+  $("#cfgStatus").textContent = q ? `匹配 ${matched} 项` : "";
+  if (!q) $("#cfgStatus").textContent = "";
+}
+
+/* ---- 数值越界校验 ---- */
+function validateNum(el){
+  const v = Number(el.value);
+  const mn = Number(el.dataset.min), mx = Number(el.dataset.max);
+  el.classList.toggle("iv", !isFinite(v) || (isFinite(mn)&&v<mn) || (isFinite(mx)&&mx>0&&v>mx));
+}
+
+/* ---- 同步 / 收集 / 保存状态 ---- */
 function syncInputs(){
   document.querySelectorAll("#cfgForm [data-k]").forEach(el=>{
     const v = CFG[el.dataset.group] ? CFG[el.dataset.group][el.dataset.k] : CFG[el.dataset.k];
     if (el.type==="checkbox") el.checked = !!v;
     else el.value = v;
+    if (el.type==="number") validateNum(el);
   });
   updatePreview();
 }
@@ -433,21 +604,52 @@ function collect(){
   document.querySelectorAll("#cfgForm [data-k]").forEach(el=>{
     const g = CFG[el.dataset.group]; if (!g) return;
     if (el.type==="checkbox") g[el.dataset.k]=el.checked;
-    else if (el.type==="number") g[el.dataset.k]=el.value===""?0:Number(el.value);
+    else if (el.type==="number"){ g[el.dataset.k]=el.value===""?0:Number(el.value); validateNum(el); }
     else g[el.dataset.k]=el.value;
   });
-  updatePreview();
+  updatePreview(); refreshDirty();
+}
+function rememberBaseline(){ baseline = JSON.stringify(CFG); }
+function refreshDirty(){
+  const dirty = JSON.stringify(CFG) !== baseline;
+  const chip = $("#saveState");
+  const st = $("#cfgStatus");
+  chip.textContent = dirty ? "● 有未保存修改（点击保存）" : "● 已保存";
+  chip.classList.toggle("amber", dirty);
+  if (dirty){ st.textContent = "● 有未保存修改"; st.className = "st dirty"; }
+  else { st.textContent = "○ 已与预览同步"; st.className = "st ok"; }
+  // 分组级脏标记
+  const b = JSON.parse(baseline || "null") || {};
+  document.querySelectorAll("#cfgForm .sec").forEach((sec,i)=>{
+    const g = SECT_GROUP[i] || "";
+    const gd = b[g] ? JSON.stringify(CFG[g]) !== JSON.stringify(b[g]) : false;
+    sec.classList.toggle("dirty", gd);
+  });
+  const nIv = document.querySelectorAll("#cfgForm input.iv").length;
+  if (nIv){ st.textContent = `⚠ ${nIv} 个数值超出范围`; st.className = "st dirty"; }
 }
 function applyCfg(){
   collect();
-  $("#cfgNote").textContent = "已保存于 " + new Date().toLocaleTimeString("zh-CN",{hour12:false});
-  saveCfg(); log("设置已应用（演示模式，字段与 config.toml 一致）");
-  toast("设置已应用 ✔ 可导出右侧 config.toml");
+  saveCfg(); rememberBaseline(); refreshDirty();
+  const t = new Date().toLocaleTimeString("zh-CN",{hour12:false});
+  $("#saveState").textContent = `● 已保存 ${t}`;
+  $("#cfgStatus").textContent = `✓ 已保存 ${t}`;
+  $("#cfgStatus").className = "st ok";
+  log("设置已应用（字段与 config.toml 一致）");
+  toast("设置已应用 ✔ 可在右侧导出 config.toml");
   refreshAll(true);
 }
 function resetCfg(){ CFG=JSON.parse(JSON.stringify(DEFAULTS)); saveCfg(); renderCfg();
-  toast("已恢复默认设置"); }
-function escAttr(s){ return s.replace(/&/g,"&amp;").replace(/"/g,"&quot;").replace(/</g,"&lt;"); }
+  $("#cfgStatus").textContent = "已恢复默认设置"; toast("已恢复默认设置"); }
+function escAttr(s){ return s.replace(/&/g,"&amp;").replace(/"/g,"&quot;").replace(/</g,"&lt;").replace(/>/g,"&gt;"); }
+
+/* ---- 预览面板折叠 ---- */
+function toggleAside(){
+  const aside = document.querySelector(".cfgAside");
+  const t = $("#cfgTgl");
+  if (aside.classList.toggle("hidden")){ t.textContent = "展开 ▸"; }
+  else t.textContent = "收起 ▸";
+}
 
 /* ---- TOML 生成（对齐 config.toml.example） ---- */
 function tomlVal(v){
@@ -470,8 +672,6 @@ function updatePreview(){
     }
   }
   $("#cfgPreview").value = out.join("\n");
-  $("#cfgNote").textContent = CFG.server.bind+":"+CFG.server.port+" · "+CFG.db.backend
-    +" · 日志 "+(CFG.log.dir||"stderr");
 }
 function downloadCfg(){
   const blob = new Blob([$("#cfgPreview").value], {type:"text/plain;charset=utf-8"});
