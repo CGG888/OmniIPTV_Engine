@@ -722,6 +722,7 @@ pub async fn import_m3u(
         return ApiResponse::<Value>::error_with_status(StatusCode::BAD_REQUEST, "No entries found in M3U playlist").into_response();
     }
 
+    let total = parsed.len();
     let mut imported = 0;
     let mut errors = Vec::new();
 
@@ -787,7 +788,7 @@ pub async fn import_m3u(
 
     ApiResponse::success(json!({
         "imported": imported,
-        "total": parsed.len(),
+        "total": total,
         "errors": errors,
     })).into_response()
 }
@@ -823,6 +824,7 @@ pub async fn import_m3u_from_url(
         return ApiResponse::<Value>::error_with_status(StatusCode::BAD_REQUEST, "No entries found in M3U playlist").into_response();
     }
 
+    let total = parsed.len();
     let mut imported = 0;
     let mut errors = Vec::new();
 
@@ -884,7 +886,7 @@ pub async fn import_m3u_from_url(
 
     ApiResponse::success(json!({
         "imported": imported,
-        "total": parsed.len(),
+        "total": total,
         "errors": errors,
     })).into_response()
 }
