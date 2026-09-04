@@ -1,0 +1,643 @@
+//! Configuration loading for OmniIPTV Engine.
+//!
+//! The root [`Settings`] struct mirrors the `config.toml` contract (see
+//! `config.toml.example`) field-for-field, with no `#[serde(rename)]` surprises.
+//! Sub-structs adapt to the existing runtime types ([`DatabaseConfig`],
+//! [`EpgMatcherConfig`], [`TimeshiftConfig`]) via conversion methods, so the
+//! rest of the engine keeps its in-memory shapes unchanged.
+//!
+//! ## Loading philosophy
+//! - A *missing section* is tolerated: every top-level field carries
+//!   `#[serde(default)]`, so an absent section falls back to that section's
+//!   `Default` (which mirrors the example values). A minimal config still boots.
+//! - A *present-but-partial* section fails fast: leaf fields inside a present
+//!   section have no per-field default (the few intentional exceptions are
+//!   `network.multicast_interface` and `logging.dir`, both `Option`). Typos
+//!   surface immediately rather than silently coercing.
+//! - Semantic validation (IGMP version, DB backend, timeshift mode, bind
+//!   address) runs at the end of [`Settings::parse`], so an invalid config
+//!   aborts startup loudly instead of degrading at runtime.
+
+use std::net::SocketAddr;
+
+use serde::Deserialize;
+use thiserror::Error;
+
+use crate::channel_manager::FailoverConfig;
+use crate::database::DatabaseConfig;
+use crate::epg_matcher::EpgMatcherConfig;
+use crate::timeshift::{TimeshiftConfig, TimeshiftMode};
+
+/// Errors that can occur while loading or validating configuration.
+///
+/// Derives `thiserror::Error` so it satisfies `sqlx::Error::Configuration`'s
+/// `Box<dyn std::error::Error + Send + Sync>` requirement.
+#[derive(Debug, Error)]
+pub enum ConfigError {
+    /// `[database] backend` is something other than `sqlite`.
+    #[error("unsupported database backend: {0} (only 'sqlite' is supported)")]
+    UnsupportedDatabaseBackend(String),
+
+    /// `[network] igmp_version` is not `v2`/`2` or `v3`/`3`.
+    #[error("invalid igmp_version: {0} (expected 'v2' or 'v3')")]
+    InvalidIgmpVersion(String),
+
+    /// `[timeshift] default_mode` is not a known mode.
+    #[error("invalid timeshift default_mode: {0} (expected 'http_template', 'rtsp_bridge', or 'local_rolling')")]
+    InvalidTimeshiftMode(String),
+
+    /// `[server] bind_address:port` is not a valid `SocketAddr`.
+    #[error("invalid bind address: {0}")]
+    InvalidBindAddress(String),
+
+    /// The TOML itself is malformed.
+    #[error(transparent)]
+    Parse(#[from] toml::de::Error),
+
+    /// The config file could not be read (e.g. permission denied).
+    #[error(transparent)]
+    Io(#[from] std::io::Error),
+}
+
+// =========================================================================
+// Root settings
+// =========================================================================
+
+/// Root configuration, mirroring `config.toml`.
+#[derive(Debug, Clone, Deserialize)]
+pub struct Settings {
+    #[serde(default)]
+    pub server: ServerSettings,
+    #[serde(default)]
+    pub network: NetworkSettings,
+    #[serde(default)]
+    pub splice: SpliceSettings,
+    #[serde(default)]
+    pub qos: QosSettings,
+    #[serde(default)]
+    pub fcc: FccSettings,
+    #[serde(default)]
+    pub timeshift: TimeshiftSettings,
+    #[serde(default)]
+    pub failover: FailoverConfig,
+    #[serde(default)]
+    pub database: DatabaseSettings,
+    #[serde(default)]
+    pub epg: EpgSettings,
+    #[serde(default)]
+    pub logging: LoggingSettings,
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Self {
+            server: ServerSettings::default(),
+            network: NetworkSettings::default(),
+            splice: SpliceSettings::default(),
+            qos: QosSettings::default(),
+            fcc: FccSettings::default(),
+            timeshift: TimeshiftSettings::default(),
+            failover: FailoverConfig::default(),
+            database: DatabaseSettings::default(),
+            epg: EpgSettings::default(),
+            logging: LoggingSettings::default(),
+        }
+    }
+}
+
+impl Settings {
+    /// Compose the server bind `SocketAddr` from `[server]`.
+    pub fn server_socket_addr(&self) -> Result<SocketAddr, ConfigError> {
+        let addr = format!("{}:{}", self.server.bind_address, self.server.port);
+        addr.parse()
+            .map_err(|_| ConfigError::InvalidBindAddress(addr))
+    }
+
+    /// Validate the cross-field / semantic constraints.
+    ///
+    /// Called at the end of [`Settings::parse`] so that an invalid config
+    /// aborts startup instead of producing a half-working server.
+    pub fn validate(&self) -> Result<(), ConfigError> {
+        self.network.igmp_version_u8()?;
+        self.database.to_database_config()?;
+        self.timeshift.to_timeshift_config()?;
+        self.server_socket_addr()?;
+        Ok(())
+    }
+
+    /// Parse a TOML string into `Settings`, then validate.
+    pub fn parse(content: &str) -> Result<Self, ConfigError> {
+        let settings: Settings = toml::from_str(content)?;
+        settings.validate()?;
+        Ok(settings)
+    }
+
+    /// Load `Settings` from a file path.
+    ///
+    /// Returns `(settings, true)` when the file is read and validated. A
+    /// **missing** file is not an error: it returns `(Settings::default(),
+    /// false)` so the engine still boots with documented defaults (and the
+    /// caller can log a warning). Parse/validation errors are **propagated** —
+    /// a malformed or semantically invalid config must never silently fall
+    /// back, per the fail-fast philosophy.
+    pub fn load(path: &str) -> Result<(Self, bool), ConfigError> {
+        match std::fs::read_to_string(path) {
+            Ok(content) => {
+                let settings = Self::parse(&content)?;
+                Ok((settings, true))
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                Ok((Self::default(), false))
+            }
+            Err(e) => Err(e.into()),
+        }
+    }
+}
+
+// =========================================================================
+// [server] / [server.security]
+// =========================================================================
+
+/// `[server]` section.
+#[derive(Debug, Clone, Deserialize)]
+pub struct ServerSettings {
+    pub bind_address: String,
+    pub port: u16,
+    #[serde(default)]
+    pub security: ServerSecuritySettings,
+}
+
+impl Default for ServerSettings {
+    fn default() -> Self {
+        Self {
+            bind_address: "0.0.0.0".to_string(),
+            port: 8080,
+            security: ServerSecuritySettings::default(),
+        }
+    }
+}
+
+/// `[server.security]` section.
+///
+/// Mirrored only; CORS/rate-limit middleware is not wired in this task
+/// (it isn't wired today either).
+#[derive(Debug, Clone, Deserialize)]
+pub struct ServerSecuritySettings {
+    pub cors_enabled: bool,
+    pub allowed_origins: Vec<String>,
+    pub rate_limit_rpm: u32,
+}
+
+impl Default for ServerSecuritySettings {
+    fn default() -> Self {
+        Self {
+            cors_enabled: true,
+            allowed_origins: vec!["*".to_string()],
+            rate_limit_rpm: 100,
+        }
+    }
+}
+
+// =========================================================================
+// [network] / [network.igmp]
+// =========================================================================
+
+/// `[network]` section.
+#[derive(Debug, Clone, Deserialize)]
+pub struct NetworkSettings {
+    pub multicast_ttl: u32,
+    pub multicast_recv_buffer_mb: u32,
+    /// Default multicast interface for channels whose `rtp://` URL has no
+    /// `rtp://<iface>@...` prefix. `None` lets the OS choose.
+    #[serde(default)]
+    pub multicast_interface: Option<String>,
+    pub igmp_version: String,
+    pub igmp_join_delay_ms: u64,
+    pub igmp_leave_delay_ms: u64,
+    #[serde(default)]
+    pub igmp: IgmpSettings,
+}
+
+impl Default for NetworkSettings {
+    fn default() -> Self {
+        Self {
+            multicast_ttl: 64,
+            multicast_recv_buffer_mb: 16,
+            // None => no explicit interface override (OS picks). The example
+            // sets "eth2"; a missing config file stays None for zero regression.
+            multicast_interface: None,
+            igmp_version: "v3".to_string(),
+            igmp_join_delay_ms: 10000,
+            igmp_leave_delay_ms: 10000,
+            igmp: IgmpSettings::default(),
+        }
+    }
+}
+
+impl NetworkSettings {
+    /// Convert `multicast_recv_buffer_mb` to a byte count (`mb * 1024 * 1024`).
+    pub fn recv_buffer_size_bytes(&self) -> u32 {
+        self.multicast_recv_buffer_mb * 1024 * 1024
+    }
+
+    /// Parse `igmp_version` into a `u8` (2 or 3). Fails fast on unknown values.
+    pub fn igmp_version_u8(&self) -> Result<u8, ConfigError> {
+        parse_igmp_version(&self.igmp_version)
+    }
+}
+
+/// `[network.igmp]` section.
+#[derive(Debug, Clone, Deserialize)]
+pub struct IgmpSettings {
+    pub auto_fallback: bool,
+}
+
+impl Default for IgmpSettings {
+    fn default() -> Self {
+        Self { auto_fallback: true }
+    }
+}
+
+/// Parse an IGMP version string into a `u8` (2 or 3).
+fn parse_igmp_version(v: &str) -> Result<u8, ConfigError> {
+    match v.trim().to_ascii_lowercase().as_str() {
+        "v3" | "3" => Ok(3),
+        "v2" | "2" => Ok(2),
+        _ => Err(ConfigError::InvalidIgmpVersion(v.to_string())),
+    }
+}
+
+// =========================================================================
+// [splice] (mirrored; zero-copy splice() path not wired in this task)
+// =========================================================================
+
+/// `[splice]` section.
+#[derive(Debug, Clone, Deserialize)]
+pub struct SpliceSettings {
+    pub pipe_capacity_kb: u32,
+    pub write_buffer_size_kb: u32,
+}
+
+impl Default for SpliceSettings {
+    fn default() -> Self {
+        Self {
+            pipe_capacity_kb: 1024,
+            write_buffer_size_kb: 4096,
+        }
+    }
+}
+
+// =========================================================================
+// [qos] (mirrored; qos_engine consumers stay on Default for now)
+// =========================================================================
+
+/// `[qos]` section.
+#[derive(Debug, Clone, Deserialize)]
+pub struct QosSettings {
+    pub jitter_buffer_max: u32,
+    pub jitter_buffer_watchdog_ms: u64,
+    pub fec_enabled: bool,
+    pub fec_primary_port: u16,
+    pub fec_secondary_port: u16,
+    pub fec_matrix_rows: u32,
+    pub fec_matrix_cols: u32,
+    pub fec_window_ms: u32,
+}
+
+impl Default for QosSettings {
+    fn default() -> Self {
+        Self {
+            jitter_buffer_max: 32,
+            jitter_buffer_watchdog_ms: 40,
+            fec_enabled: true,
+            fec_primary_port: 8002,
+            fec_secondary_port: 8004,
+            fec_matrix_rows: 4,
+            fec_matrix_cols: 20,
+            fec_window_ms: 30,
+        }
+    }
+}
+
+// =========================================================================
+// [fcc] (mirrored; qos_engine consumers stay on Default for now)
+// =========================================================================
+
+/// `[fcc]` section.
+#[derive(Debug, Clone, Deserialize)]
+pub struct FccSettings {
+    pub fcc_enabled: bool,
+    pub fcc_buffer_size_mb: u32,
+    pub auto_parse_pat_pmt: bool,
+}
+
+impl Default for FccSettings {
+    fn default() -> Self {
+        Self {
+            fcc_enabled: true,
+            fcc_buffer_size_mb: 4,
+            auto_parse_pat_pmt: true,
+        }
+    }
+}
+
+// =========================================================================
+// [timeshift] / [timeshift.local_rolling] / [timeshift.http_template]
+// =========================================================================
+
+/// `[timeshift]` section.
+#[derive(Debug, Clone, Deserialize)]
+pub struct TimeshiftSettings {
+    pub enabled: bool,
+    pub default_mode: String,
+    #[serde(default)]
+    pub local_rolling: LocalRollingSettings,
+    #[serde(default)]
+    pub http_template: HttpTemplateSettings,
+}
+
+impl Default for TimeshiftSettings {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            default_mode: "local_rolling".to_string(),
+            local_rolling: LocalRollingSettings::default(),
+            http_template: HttpTemplateSettings::default(),
+        }
+    }
+}
+
+impl TimeshiftSettings {
+    /// Convert to the runtime [`TimeshiftConfig`].
+    pub fn to_timeshift_config(&self) -> Result<TimeshiftConfig, ConfigError> {
+        let default_mode = match self.default_mode.trim() {
+            "http_template" => TimeshiftMode::HttpTemplate {
+                template: self.http_template.template.clone(),
+            },
+            "rtsp_bridge" => TimeshiftMode::RtspBridge {
+                // No RTSP URL is configurable in config.toml today; rtsp_bridge
+                // is operator-supplied at runtime. Empty until a
+                // [timeshift.rtsp] section is defined.
+                rtsp_url: String::new(),
+            },
+            "local_rolling" => TimeshiftMode::LocalRolling {
+                storage_path: self.local_rolling.storage_path.clone(),
+                chunk_size_mb: self.local_rolling.chunk_size_mb,
+                retention_hours: self.local_rolling.retention_hours,
+                write_buffer_kb: self.local_rolling.write_buffer_kb,
+                // Not configurable in config.toml yet; keep the documented 20GB.
+                max_storage_gb: 20,
+            },
+            other => return Err(ConfigError::InvalidTimeshiftMode(other.to_string())),
+        };
+        Ok(TimeshiftConfig {
+            enabled: self.enabled,
+            default_mode,
+        })
+    }
+}
+
+/// `[timeshift.local_rolling]` section.
+#[derive(Debug, Clone, Deserialize)]
+pub struct LocalRollingSettings {
+    pub storage_path: String,
+    pub chunk_size_mb: u32,
+    pub retention_hours: u32,
+    pub write_buffer_kb: u32,
+}
+
+impl Default for LocalRollingSettings {
+    fn default() -> Self {
+        Self {
+            storage_path: "/mnt/nvme_ssd/timeshift".to_string(),
+            chunk_size_mb: 128,
+            retention_hours: 72,
+            write_buffer_kb: 4096,
+        }
+    }
+}
+
+/// `[timeshift.http_template]` section.
+#[derive(Debug, Clone, Deserialize)]
+pub struct HttpTemplateSettings {
+    pub template: String,
+}
+
+impl Default for HttpTemplateSettings {
+    fn default() -> Self {
+        Self {
+            template:
+                "http://replay.example.com/channel/{channel}?btime={btime}&etime={etime}"
+                    .to_string(),
+        }
+    }
+}
+
+// =========================================================================
+// [database]
+// =========================================================================
+
+/// `[database]` section.
+#[derive(Debug, Clone, Deserialize)]
+pub struct DatabaseSettings {
+    pub backend: String,
+    pub path: String,
+    pub max_connections: u32,
+}
+
+impl Default for DatabaseSettings {
+    fn default() -> Self {
+        Self {
+            backend: "sqlite".to_string(),
+            path: "/var/lib/omniiptv/omniiptv.db".to_string(),
+            max_connections: 10,
+        }
+    }
+}
+
+impl DatabaseSettings {
+    /// Convert to the runtime [`DatabaseConfig`]. Validates the backend.
+    pub fn to_database_config(&self) -> Result<DatabaseConfig, ConfigError> {
+        let config = DatabaseConfig {
+            backend: self.backend.clone(),
+            path: self.path.clone(),
+            max_connections: self.max_connections,
+        };
+        config.validate()?;
+        Ok(config)
+    }
+}
+
+// =========================================================================
+// [epg]
+// =========================================================================
+
+/// `[epg]` section.
+#[derive(Debug, Clone, Deserialize)]
+pub struct EpgSettings {
+    pub max_levenshtein_distance: u32,
+    pub fts5_tokenizer: String,
+}
+
+impl Default for EpgSettings {
+    fn default() -> Self {
+        Self {
+            max_levenshtein_distance: 5,
+            fts5_tokenizer: "trigram".to_string(),
+        }
+    }
+}
+
+impl EpgSettings {
+    /// Convert to the runtime [`EpgMatcherConfig`].
+    ///
+    /// FTS5 is enabled unless the tokenizer is explicitly `"off"`.
+    pub fn to_epg_matcher_config(&self) -> EpgMatcherConfig {
+        EpgMatcherConfig {
+            max_levenshtein_distance: self.max_levenshtein_distance as usize,
+            enable_fts5: !self.fts5_tokenizer.eq_ignore_ascii_case("off"),
+        }
+    }
+}
+
+// =========================================================================
+// [logging]
+// =========================================================================
+
+/// `[logging]` section.
+#[derive(Debug, Clone, Deserialize)]
+pub struct LoggingSettings {
+    pub level: String,
+    pub format: String,
+    /// Log directory; when set, enables daily file rotation. `None`/absent
+    /// means stderr only (preserves the pre-config runtime behaviour).
+    #[serde(default)]
+    pub dir: Option<String>,
+    pub max_file_size_mb: u32,
+    pub max_files: u32,
+}
+
+impl Default for LoggingSettings {
+    fn default() -> Self {
+        // Intentional divergence from config.toml.example: when no config file
+        // is present we keep the *previous* runtime behaviour (stderr, "full"
+        // format) for zero regression. The example opts into JSON + file
+        // rotation; a present [logging] section overrides these.
+        Self {
+            level: "info".to_string(),
+            format: "full".to_string(),
+            dir: None,
+            max_file_size_mb: 100,
+            max_files: 5,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The shipped example is the configuration contract. It must round-trip
+    /// cleanly through `Settings::parse`, and the documented key values must
+    /// survive — this guards against silent contract drift.
+    #[test]
+    fn example_parses_and_key_values_hold() {
+        let settings = Settings::parse(include_str!("../../config.toml.example"))
+            .expect("config.toml.example must parse and validate");
+
+        // [server]
+        assert_eq!(settings.server.bind_address, "0.0.0.0");
+        assert_eq!(settings.server.port, 8080);
+        assert_eq!(settings.server.security.rate_limit_rpm, 100);
+
+        // [network]
+        assert_eq!(settings.network.multicast_ttl, 64);
+        assert_eq!(settings.network.multicast_recv_buffer_mb, 16);
+        assert_eq!(settings.network.recv_buffer_size_bytes(), 16 * 1024 * 1024);
+        assert_eq!(settings.network.multicast_interface.as_deref(), Some("eth2"));
+        assert_eq!(settings.network.igmp_version_u8().unwrap(), 3);
+
+        // [database]
+        assert_eq!(settings.database.backend, "sqlite");
+        assert_eq!(settings.database.path, "/var/lib/omniiptv/omniiptv.db");
+        assert_eq!(settings.database.max_connections, 10);
+
+        // [logging]
+        assert_eq!(settings.logging.level, "info");
+        assert_eq!(settings.logging.format, "json");
+        assert_eq!(settings.logging.dir.as_deref(), Some("/var/log/omniiptv"));
+
+        // [failover]
+        assert_eq!(settings.failover.circuit_breaker_max_failures, 3);
+        assert_eq!(settings.failover.switch_cooldown_ms, 200);
+
+        // [epg]
+        assert_eq!(settings.epg.max_levenshtein_distance, 5);
+        assert!(settings.epg.to_epg_matcher_config().enable_fts5);
+
+        // [timeshift]
+        assert_eq!(settings.timeshift.default_mode, "local_rolling");
+    }
+
+    #[test]
+    fn igmp_version_parses_v2_and_v3() {
+        assert_eq!(parse_igmp_version("v3").unwrap(), 3);
+        assert_eq!(parse_igmp_version("3").unwrap(), 3);
+        assert_eq!(parse_igmp_version("V2").unwrap(), 2);
+        assert_eq!(parse_igmp_version("2").unwrap(), 2);
+        assert!(parse_igmp_version("vX").is_err());
+    }
+
+    #[test]
+    fn database_rejects_non_sqlite() {
+        let mut settings = Settings::default();
+        settings.database.backend = "postgres".to_string();
+        assert!(matches!(
+            settings.database.to_database_config().unwrap_err(),
+            ConfigError::UnsupportedDatabaseBackend(_)
+        ));
+        // sqlite still validates cleanly.
+        assert!(Settings::default().database.to_database_config().is_ok());
+    }
+
+    #[test]
+    fn timeshift_rejects_unknown_mode() {
+        let mut settings = Settings::default();
+        settings.timeshift.default_mode = "teleport".to_string();
+        assert!(matches!(
+            settings.timeshift.to_timeshift_config().unwrap_err(),
+            ConfigError::InvalidTimeshiftMode(_)
+        ));
+        // http_template reads the template into the variant.
+        let mut s = Settings::default();
+        s.timeshift.default_mode = "http_template".to_string();
+        s.timeshift.http_template.template = "http://x/{channel}".to_string();
+        let cfg = s.timeshift.to_timeshift_config().unwrap();
+        assert!(matches!(cfg.default_mode, TimeshiftMode::HttpTemplate { .. }));
+    }
+
+    #[test]
+    fn missing_sections_fall_back_to_defaults() {
+        // Empty config => every section takes its Default; still validates.
+        let settings = Settings::parse("").expect("empty config should default everything");
+        assert_eq!(settings.server.port, 8080);
+        assert_eq!(settings.database.backend, "sqlite");
+        // logging diverges by design: stderr + "full" when no file.
+        assert_eq!(settings.logging.format, "full");
+        assert!(settings.logging.dir.is_none());
+    }
+
+    #[test]
+    fn load_missing_file_yields_defaults() {
+        let (settings, loaded) = Settings::load("/nonexistent/omniiptv-no-such-file.toml")
+            .expect("missing file is not an error");
+        assert!(!loaded);
+        assert_eq!(settings.server.port, 8080);
+        assert!(settings.logging.dir.is_none());
+    }
+
+    #[test]
+    fn malformed_toml_propagates() {
+        assert!(Settings::parse("this is = = not toml = =").is_err());
+    }
+}

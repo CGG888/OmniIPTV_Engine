@@ -215,7 +215,7 @@ impl Default for CircuitBreaker {
 }
 
 /// Failover configuration
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Deserialize)]
 pub struct FailoverConfig {
     /// Watchdog monitoring interval (ms)
     pub watchdog_interval_ms: u64,

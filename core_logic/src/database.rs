@@ -3,33 +3,65 @@
 //! Simplified implementation using SQLite only for initial compilation.
 //! PostgreSQL/MySQL support can be added later with separate compilation.
 
+use serde::Deserialize;
 use sqlx::{Sqlite, Pool};
 use sqlx::sqlite::SqlitePoolOptions;
 use tracing::info;
 
+use crate::settings::ConfigError;
+
 /// Database configuration
-#[derive(Debug, Clone)]
+///
+/// Mirrors the `[database]` section of `config.toml`. Only the `sqlite` backend
+/// is currently supported; other backends fail fast at pool creation rather than
+/// silently falling back.
+#[derive(Debug, Clone, Deserialize)]
 pub struct DatabaseConfig {
-    pub url: String,
+    /// Database backend: currently only `sqlite` is supported.
+    pub backend: String,
+    /// Filesystem path (or `:memory:`) for the SQLite database.
+    pub path: String,
+    /// Maximum number of connections in the pool.
+    pub max_connections: u32,
 }
 
 impl DatabaseConfig {
-    pub fn new(url: &str) -> Self {
-        Self { url: url.to_string() }
+    /// Construct a SQLite config for the given path, defaulting `max_connections` to 10.
+    /// Kept for test ergonomics and backward compatibility.
+    pub fn sqlite(path: &str) -> Self {
+        Self {
+            backend: "sqlite".to_string(),
+            path: path.to_string(),
+            max_connections: 10,
+        }
     }
 
-    pub fn sqlite(path: &str) -> Self {
-        Self::new(&format!("sqlite:{}?mode=rwc", path))
+    /// Build the sqlx connection URL (e.g. `sqlite:/var/lib/omniiptv/omniiptv.db?mode=rwc`).
+    pub fn to_url(&self) -> String {
+        format!("sqlite:{}?mode=rwc", self.path)
+    }
+
+    /// Validate the backend. Non-SQLite backends are rejected loudly.
+    pub fn validate(&self) -> Result<(), ConfigError> {
+        if !self.backend.eq_ignore_ascii_case("sqlite") {
+            return Err(ConfigError::UnsupportedDatabaseBackend(self.backend.clone()));
+        }
+        Ok(())
     }
 }
 
 /// Create SQLite connection pool
 pub async fn create_pool(config: &DatabaseConfig) -> Result<Pool<Sqlite>, sqlx::Error> {
-    info!("Connecting to SQLite: {}", config.url);
+    config
+        .validate()
+        .map_err(|e| sqlx::Error::Configuration(e.into()))?;
+
+    let url = config.to_url();
+    info!("Connecting to SQLite: {}", url);
 
     let pool = SqlitePoolOptions::new()
-        .max_connections(5)
-        .connect(&config.url)
+        .max_connections(config.max_connections)
+        .connect(&url)
         .await?;
 
     info!("SQLite connection established");

@@ -18,6 +18,10 @@ rate_limit_rpm = 100
 # Multicast settings
 multicast_ttl = 64
 multicast_recv_buffer_mb = 16
+
+# Network interface for multicast join (default when a channel URL has no "rtp://eth2@..." prefix).
+# Per-channel "rtp://<iface>@<ip>:<port>" URLs override this.
+multicast_interface = "eth2"
 igmp_version = "v3"  # v3 first, fallback to v2
 
 # IGMP join/leave timing (ms)
@@ -95,6 +99,9 @@ fts5_tokenizer = "trigram"
 # Logging configuration
 level = "info"  # trace, debug, info, warn, error
 format = "json"  # json, compact, pretty
+
+# Log directory; set to enable daily file rotation. Absent/empty => stderr only.
+dir = "/var/log/omniiptv"
 
 # Log rotation
 max_file_size_mb = 100
