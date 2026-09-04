@@ -2,7 +2,7 @@
 
 **下一代商业级 IPTV 智能网关系统**
 
-[![License: AGPL-3.0](https://img.shields.io/badge/License-AGPL--3.0-blue.svg)](LICENSE)
+[![License: GPL v2](https://img.shields.io/badge/License-GPL--2.0-blue.svg)](LICENSE)
 [![Rust](https://img.shields.io/badge/Rust-1.75%2B-orange.svg)](https://www.rust-lang.org/)
 
 ## 概述
@@ -234,7 +234,24 @@ fcc_buffer_size_mb = 4     # 每频道 4MB GOP 缓存
 
 ## 许可证
 
-本项目基于 [AGPL-3.0](./LICENSE) 开源。
+本项目基于 **GNU General Public License v2.0（GPL v2）** 开源，完整协议文本见 [LICENSE](./LICENSE)。
+
+### 商用使用说明
+
+**✅ 允许（无需另行付费/授权）：**
+
+- 部署在商业环境中使用（如企业内部自用）
+- 基于本软件提供**收费的 IPTV 转码服务**
+- 在**有偿的 IPTV 咨询服务**中使用本软件
+- 销售**包含本软件的硬件设备**
+
+**⚠️ 使用时的义务（修改 / 分发时须遵守）：**
+
+- 如果修改了代码，必须**公开修改后的源代码**
+- 如果分发二进制文件，必须**同时提供对应的源代码**
+- 不能将本软件或其修改版本**闭源后再销售**（分发任何版本都必须保持 GPL v2）
+
+> 以上为面向非法律专业人士的通俗摘要；详细权利义务以 [LICENSE](./LICENSE) 原文为准。
 
 ## 致谢
 

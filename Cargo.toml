@@ -12,7 +12,7 @@ resolver = "2"
 version = "0.1.0"
 edition = "2021"
 authors = ["OmniIPTV Team"]
-license = "AGPL-3.0-only"
+license = "GPL-2.0-only"
 description = "OmniIPTV Engine - Next Generation Commercial IPTV Gateway"
 
 [workspace.dependencies]
