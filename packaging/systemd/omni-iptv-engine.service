@@ -1,0 +1,29 @@
+[Unit]
+Description=OmniIPTV Engine - Next Generation IPTV Gateway
+Documentation=https://github.com/omni-iptv/omni-iptv-engine
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=omniiptv
+Group=omniiptv
+ExecStart=/usr/local/bin/omni-iptv-engine --config /etc/omniiptv/config.toml
+Restart=always
+RestartSec=5
+StandardOutput=journal
+StandardError=journal
+
+# Security hardening
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+ReadWritePaths=/var/lib/omniiptv /mnt/nvme_ssd
+LimitNOFILE=65536
+
+# Environment
+Environment=RUST_LOG=info
+
+[Install]
+WantedBy=multi-user.target
