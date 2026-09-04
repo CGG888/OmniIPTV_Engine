@@ -167,7 +167,7 @@ jobs:
 
       - name: Build (static musl)
         run: |
-          cargo zigbuild --release --locked \
+          cargo zigbuild --release --offline \
             --target "$TRIPLE" \
             -p omni-iptv-engine --bin omni-iptv-engine
 
