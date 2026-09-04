@@ -41,3 +41,17 @@ Thumbs.db
 docs/
 OmniIPTV_Engine_执行计划.md
 OmniIPTV_Engine_TODO_执行计划.md
+
+# ===== TypeScript / build tooling artifacts =====
+# tsc/vue-tsc incremental build cache
+*.tsbuildinfo
+# Vite local environment overrides (secrets/ports); commit only .env.example
+frontend/.env.local
+frontend/.env.*.local
+
+# ===== Misc editors & backup residue =====
+.fleet/
+*.bak
+*.orig
+*.rej
+*.tmp
