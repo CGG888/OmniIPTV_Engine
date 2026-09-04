@@ -89,6 +89,9 @@ regex = "1.11"
 # Levenshtein distance (for EPG matching)
 levenshtein = "1.0"
 
+# HTTP client for M3U import from URL
+reqwest = { version = "0.12", features = ["json"] }
+
 [profile.release]
 opt-level = 3
 lto = true

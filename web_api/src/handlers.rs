@@ -12,6 +12,7 @@ use serde_json::{json, Value};
 use std::{collections::HashMap, net::Ipv4Addr, sync::Arc};
 
 use super::state::AppState;
+use super::m3u_exporter::parse_m3u;
 
 /// API response wrapper
 ///
@@ -211,11 +212,20 @@ pub async fn stream_channel(
 }
 
 /// GET /rtp/:addr - Direct RTP proxy without database (e.g. /rtp/239.77.0.119:5146)
+/// Optional query param: ?fcc=host:port to enable FCC (Fast Channel Change)
+/// Example: /rtp/239.76.253.62:9000?fcc=124.232.149.47:15970
 pub async fn rtp_proxy(
     State(state): State<Arc<AppState>>,
     Path(addr): Path<String>,
+    Query(params): Query<HashMap<String, String>>,
 ) -> Result<axum::response::Response, ApiResponse<Value>> {
     use omni_core_network::igmp::create_multicast_socket;
+
+    // Check if FCC is requested via query parameter
+    // User-defined fcc parameter takes priority over config default
+    let fcc_server = params.get("fcc")
+        .cloned()
+        .or_else(|| state.settings.fcc.default_fcc_server.clone());
 
     // Parse addr like "239.77.0.119:5146"
     let (ip_str, port_str) = addr.split_once(':')
@@ -225,8 +235,7 @@ pub async fn rtp_proxy(
     let port: u16 = port_str.parse()
         .map_err(|_| ApiResponse::<Value>::error_with_status(StatusCode::BAD_REQUEST, "Invalid port"))?;
 
-    // Build multicast config from [network] settings (replaces the former
-    // hardcoded eth2 / 16MB / TTL 64).
+    // Build multicast config from [network] settings
     let net = &state.settings.network;
     let config = omni_core_network::MulticastConfig {
         multicast_ip,
@@ -240,9 +249,29 @@ pub async fn rtp_proxy(
     let udp_socket = create_multicast_socket(&config)
         .map_err(|e| ApiResponse::<Value>::error(format!("Failed to join multicast: {}", e)))?;
 
-    tracing::info!("RTP proxy streaming {}:{}", multicast_ip, port);
+    tracing::info!("RTP proxy streaming {}:{} (fcc: {:?})", multicast_ip, port, fcc_server);
 
-    let body = stream_multicast_udp(udp_socket);
+    // If FCC is enabled, fetch burst data first
+    let fcc_burst = if let Some(ref fcc_addr) = fcc_server {
+        if state.settings.fcc.fcc_enabled {
+            match fetch_fcc_burst(fcc_addr, multicast_ip, port).await {
+                Ok(burst) => {
+                    tracing::info!("FCC burst retrieved: {} bytes", burst.len());
+                    Some(burst)
+                }
+                Err(e) => {
+                    tracing::warn!("FCC burst failed: {}, continuing without FCC", e);
+                    None
+                }
+            }
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
+    let body = stream_multicast_udp_with_fcc(udp_socket, fcc_burst);
 
     Ok(axum::response::Response::builder()
         .status(StatusCode::OK)
@@ -250,6 +279,75 @@ pub async fn rtp_proxy(
         .header("Cache-Control", "no-cache")
         .body(body)
         .unwrap())
+}
+
+/// Fetch FCC burst data from FCC server
+async fn fetch_fcc_burst(fcc_addr: &str, multicast_ip: Ipv4Addr, port: u16) -> Result<Vec<u8>, String> {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpStream;
+
+    // Parse FCC address
+    let (host, port_str) = fcc_addr.split_once(':')
+        .ok_or_else(|| "Invalid FCC address format".to_string())?;
+    let fcc_port: u16 = port_str.parse()
+        .map_err(|_| "Invalid FCC port".to_string())?;
+
+    // Connect to FCC server
+    let mut tcp = TcpStream::connect(format!("{}:{}", host, fcc_port))
+        .await
+        .map_err(|e| format!("Failed to connect to FCC server: {}", e))?;
+
+    // Build FCC request
+    // Format: MULTICAST:<ip>:<port>\r\n
+    let request = format!("MULTICAST:{}:{}\r\n", multicast_ip, port);
+
+    tcp.write_all(request.as_bytes()).await
+        .map_err(|e| format!("Failed to send FCC request: {}", e))?;
+
+    // Read response - first 4 bytes are length (big endian), then data
+    let mut len_buf = [0u8; 4];
+    tcp.read_exact(&mut len_buf).await
+        .map_err(|e| format!("Failed to read FCC response length: {}", e))?;
+
+    let data_len = u32::from_be_bytes(len_buf) as usize;
+    if data_len > 10 * 1024 * 1024 {
+        return Err("FCC burst too large (>10MB)".to_string());
+    }
+
+    let mut burst_data = vec![0u8; data_len];
+    tcp.read_exact(&mut burst_data).await
+        .map_err(|e| format!("Failed to read FCC burst data: {}", e))?;
+
+    Ok(burst_data)
+}
+
+/// Stream multicast UDP with optional FCC burst prepended
+fn stream_multicast_udp_with_fcc(udp_socket: tokio::net::UdpSocket, fcc_burst: Option<Vec<u8>>) -> axum::body::Body {
+    use bytes::Bytes;
+    use futures_util::stream;
+
+    axum::body::Body::from_stream(stream::unfold((udp_socket, fcc_burst), |(socket, mut burst)| async move {
+        // If we have FCC burst, send it first
+        if let Some(data) = burst.take() {
+            if !data.is_empty() {
+                return Some((Ok::<_, std::io::Error>(Bytes::from(data)), socket));
+            }
+        }
+
+        // Then stream regular multicast data
+        let mut buf = vec![0u8; 65536];
+        loop {
+            match socket.recv_from(&mut buf).await {
+                Ok((0, _)) => continue,
+                Err(_) => return None,
+                Ok((n, _)) => {
+                    let header_len = if n >= 12 && (buf[0] & 0xC0) == 0x80 { 12 } else { 0 };
+                    let data = &buf[header_len..n];
+                    break Some((Ok(Bytes::copy_from_slice(data)), socket));
+                }
+            }
+        }
+    }))
 }
 
 /// POST /api/channels/:id/switch - Switch to next source
@@ -293,6 +391,281 @@ pub async fn match_epg(
     }
 }
 
+/// GET /rtsp/:addr - RTSP proxy (e.g. /rtsp/192.168.1.100:554/stream)
+/// The addr format is: host:port[/path]
+pub async fn rtsp_proxy(
+    State(state): State<Arc<AppState>>,
+    Path(addr): Path<String>,
+) -> Result<axum::response::Response, ApiResponse<Value>> {
+    use tokio::net::TcpStream;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    // Parse RTSP address: "host:port[/path]"
+    let (host_port, rtsp_path) = if let Some(pos) = addr.find('/') {
+        (&addr[..pos], Some(&addr[pos+1..]))
+    } else {
+        (addr.as_str(), None)
+    };
+
+    let (host, port_str) = host_port.split_once(':')
+        .ok_or_else(|| ApiResponse::<Value>::error_with_status(StatusCode::BAD_REQUEST, "Invalid RTSP address format, use host:port[/path]"))?;
+    let port: u16 = port_str.parse()
+        .map_err(|_| ApiResponse::<Value>::error_with_status(StatusCode::BAD_REQUEST, "Invalid port"))?;
+    let path = rtsp_path.unwrap_or("/");
+
+    tracing::info!("RTSP proxy connecting to {}:{}", host, port);
+
+    // Connect to RTSP server
+    let mut tcp = TcpStream::connect(format!("{}:{}", host, port))
+        .await
+        .map_err(|e| ApiResponse::<Value>::error(format!("Failed to connect to RTSP server: {}", e)))?;
+
+    // Build RTSP DESCRIBE request
+    let describe = format!(
+        "DESCRIBE rtsp://{}/{} RTSP/1.0\r\n\
+         CSeq: 1\r\n\
+         User-Agent: OmniIPTV-Engine/1.0\r\n\
+         Accept: application/sdp\r\n\
+         \r\n",
+        host, path
+    );
+
+    tcp.write_all(describe.as_bytes()).await
+        .map_err(|e| ApiResponse::<Value>::error(format!("Failed to send DESCRIBE: {}", e)))?;
+
+    // Read response
+    let mut response_buf = vec![0u8; 65536];
+    let n = tcp.read(&mut response_buf).await
+        .map_err(|e| ApiResponse::<Value>::error(format!("Failed to read RTSP response: {}", e)))?;
+
+    if n == 0 {
+        return Err(ApiResponse::<Value>::error("Empty RTSP response").into());
+    }
+
+    let response_str = String::from_utf8_lossy(&response_buf[..n]);
+    tracing::debug!("RTSP DESCRIBE response: {}", response_str.lines().take(10).collect::<Vec<_>>().join("\n"));
+
+    // Check for 200 OK
+    if !response_str.contains("200 OK") {
+        return Err(ApiResponse::<Value>::error(format!("RTSP DESCRIBE failed: {}", response_str.lines().next().unwrap_or("Unknown error"))).into());
+    }
+
+    // Extract session and transport info from DESCRIBE response
+    // For now, we'll do a simple approach: send OPTIONS, then SETUP, then PLAY
+
+    // Send OPTIONS
+    let options = format!(
+        "OPTIONS rtsp://{}/{} RTSP/1.0\r\n\
+         CSeq: 2\r\n\
+         User-Agent: OmniIPTV-Engine/1.0\r\n\
+         \r\n",
+        host, path
+    );
+    tcp.write_all(options.as_bytes()).await
+        .map_err(|e| ApiResponse::<Value>::error(format!("Failed to send OPTIONS: {}", e)))?;
+
+    let mut opts_buf = vec![0u8; 4096];
+    let _ = tcp.read(&mut opts_buf).await;
+
+    // Send SETUP for video (typically trackID=0)
+    let setup = format!(
+        "SETUP rtsp://{}/{} trackID=0 RTSP/1.0\r\n\
+         CSeq: 3\r\n\
+         User-Agent: OmniIPTV-Engine/1.0\r\n\
+         Transport: RTP/AVP;unicast;client_port=5000-5001\r\n\
+         \r\n",
+        host, path
+    );
+    tcp.write_all(setup.as_bytes()).await
+        .map_err(|e| ApiResponse::<Value>::error(format!("Failed to send SETUP: {}", e)))?;
+
+    let mut setup_buf = vec![0u8; 4096];
+    let m = tcp.read(&mut setup_buf).await
+        .map_err(|e| ApiResponse::<Value>::error(format!("Failed to read SETUP response: {}", e)))?;
+    let setup_response = String::from_utf8_lossy(&setup_buf[..m]);
+
+    // Extract Session header if present
+    let session = setup_response.lines()
+        .find(|l| l.starts_with("Session:"))
+        .and_then(|l| l.split(':').nth(1).map(|s| s.trim().split(';').next().unwrap_or(s.trim()).to_string()));
+
+    // Send PLAY
+    let mut play = format!(
+        "PLAY rtsp://{}/{} RTSP/1.0\r\n\
+         CSeq: 4\r\n\
+         User-Agent: OmniIPTV-Engine/1.0\r\n",
+        host, path
+    );
+    if let Some(ref sess) = session {
+        play.push_str(&format!("Session: {}\r\n", sess));
+    }
+    play.push_str("Range: npt=0.000-\r\n\r\n");
+
+    tcp.write_all(play.as_bytes()).await
+        .map_err(|e| ApiResponse::<Value>::error(format!("Failed to send PLAY: {}", e)))?;
+
+    // Read PLAY response
+    let mut play_buf = vec![0u8; 4096];
+    let _ = tcp.read(&mut play_buf).await;
+
+    tracing::info!("RTSP PLAY started, forwarding stream");
+
+    // Now forward the RTSP TCP stream to HTTP client
+    // RTSP over TCP uses interleaved mode (bytes 0x24 '$' as marker)
+    let body = stream_rtsp_tcp(tcp);
+
+    Ok(axum::response::Response::builder()
+        .status(StatusCode::OK)
+        .header("Content-Type", "video/mp2t")
+        .header("Cache-Control", "no-cache")
+        .body(body)
+        .unwrap())
+}
+
+/// Stream RTSP over TCP to HTTP client
+/// RTSP interleaves RTP packets with 0x24 '$' marker byte
+fn stream_rtsp_tcp(tcp: tokio::net::TcpStream) -> axum::body::Body {
+    use bytes::Bytes;
+    use futures_util::stream;
+
+    // Spawn task to handle the streaming
+    let tcp = Arc::new(tokio::sync::Mutex::new(tcp));
+
+    axum::body::Body::from_stream(stream::unfold(tcp, |tcp| async move {
+        let mut buf = vec![0u8; 65536];
+        let mut tcp = tcp.lock().await;
+
+        match tcp.read(&mut buf).await {
+            Ok(0) => None, // Connection closed
+            Ok(n) => {
+                // RTSP TCP interleaved format: 0x24 '$' followed by channel (1 byte) and length (2 bytes)
+                // Then actual RTP/TS data
+                let mut offset = 0;
+                let mut output = Vec::new();
+
+                while offset < n {
+                    if buf[offset] == 0x24 && offset + 4 < n {
+                        // Interleaved packet marker
+                        let channel = buf[offset + 1] as usize;
+                        let len = (u16::from(buf[offset + 2]) << 8 | u16::from(buf[offset + 3])) as usize;
+
+                        if offset + 4 + len <= n {
+                            // Extract payload (RTP packet or TS data)
+                            output.extend_from_slice(&buf[offset + 4..offset + 4 + len]);
+                            offset += 4 + len;
+                        } else {
+                            // Incomplete packet, just copy what we have
+                            output.extend_from_slice(&buf[offset..n]);
+                            break;
+                        }
+                    } else {
+                        // Non-interleaved data, skip it ( RTSP responses)
+                        break;
+                    }
+                }
+
+                if output.is_empty() {
+                    // No payload extracted, might be RTSP control data
+                    return Some((Ok::<_, std::io::Error>(Bytes::new()), tcp));
+                }
+
+                Some((Ok(Bytes::from(output)), tcp))
+            }
+            Err(_) => None,
+        }
+    }))
+}
+
+/// GET /http/:addr - HTTP proxy (e.g. /http/192.168.1.100:8080/stream)
+/// The addr format is: host:port/path
+pub async fn http_proxy(
+    State(state): State<Arc<AppState>>,
+    Path(addr): Path<String>,
+) -> Result<axum::response::Response, ApiResponse<Value>> {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpStream;
+
+    // Parse HTTP address: "host:port/path"
+    let (host_port, http_path) = if let Some(pos) = addr.find('/') {
+        (&addr[..pos], Some(&addr[pos+1..]))
+    } else {
+        (addr.as_str(), None)
+    };
+
+    let (host, port_str) = host_port.split_once(':')
+        .ok_or_else(|| ApiResponse::<Value>::error_with_status(StatusCode::BAD_REQUEST, "Invalid HTTP address format, use host:port/path"))?;
+    let port: u16 = port_str.parse()
+        .map_err(|_| ApiResponse::<Value>::error_with_status(StatusCode::BAD_REQUEST, "Invalid port"))?;
+    let path = http_path.map(|p| format!("/{}", p)).unwrap_or_else(|| "/".to_string());
+
+    tracing::info!("HTTP proxy connecting to {}:{}{}", host, port, path);
+
+    // Connect to HTTP server
+    let mut tcp = TcpStream::connect(format!("{}:{}", host, port))
+        .await
+        .map_err(|e| ApiResponse::<Value>::error(format!("Failed to connect to HTTP server: {}", e)))?;
+
+    // Build HTTP GET request
+    let get_request = format!(
+        "GET {} HTTP/1.0\r\n\
+         Host: {}:{}\r\n\
+         User-Agent: OmniIPTV-Engine/1.0\r\n\
+         Accept: */*\r\n\
+         Connection: close\r\n\
+         \r\n",
+        path, host, port
+    );
+
+    tcp.write_all(get_request.as_bytes()).await
+        .map_err(|e| ApiResponse::<Value>::error(format!("Failed to send HTTP request: {}", e)))?;
+
+    tracing::info!("HTTP GET sent, forwarding response");
+
+    // Forward HTTP response to client
+    let body = stream_http_response(tcp);
+
+    Ok(axum::response::Response::builder()
+        .status(StatusCode::OK)
+        .header("Content-Type", "video/mp2t")
+        .header("Cache-Control", "no-cache")
+        .body(body)
+        .unwrap())
+}
+
+/// Stream HTTP response to client
+fn stream_http_response(tcp: tokio::net::TcpStream) -> axum::body::Body {
+    use bytes::Bytes;
+    use futures_util::stream;
+
+    let tcp = Arc::new(tokio::sync::Mutex::new(tcp));
+
+    axum::body::Body::from_stream(stream::unfold(tcp, |tcp| async move {
+        let mut buf = vec![0u8; 65536];
+        let mut tcp = tcp.lock().await;
+
+        match tcp.read(&mut buf).await {
+            Ok(0) => None,
+            Ok(n) => {
+                // Skip HTTP headers - look for \r\n\r\n
+                let mut data_start = 0;
+                for i in 0..n.saturating_sub(3) {
+                    if buf[i] == b'\r' && buf[i+1] == b'\n' && buf[i+2] == b'\r' && buf[i+3] == b'\n' {
+                        data_start = i + 4;
+                        break;
+                    }
+                }
+
+                if data_start < n {
+                    Some((Ok(Bytes::copy_from_slice(&buf[data_start..n])), tcp))
+                } else {
+                    Some((Ok(Bytes::new()), tcp))
+                }
+            }
+            Err(_) => None,
+        }
+    }))
+}
+
 /// Turn a joined multicast UDP socket into an MPEG-TS HTTP response body.
 ///
 /// Shared by `/stream/:id` and `/rtp/:addr`: reads datagrams and forwards the
@@ -323,4 +696,192 @@ fn stream_multicast_udp(udp_socket: tokio::net::UdpSocket) -> axum::body::Body {
             }
         }
     }))
+}
+
+// ============================================================================
+// M3U Import Handler
+// ============================================================================
+
+/// POST /api/import/m3u - Import M3U playlist
+pub async fn import_m3u(
+    State(state): State<Arc<AppState>>,
+    Json(payload): Json<Value>,
+) -> impl IntoResponse {
+    let m3u_content = payload.get("content")
+        .and_then(|v| v.as_str())
+        .ok_or_else(|| ApiResponse::<Value>::error_with_status(StatusCode::BAD_REQUEST, "Missing 'content' field with M3U playlist"))?;
+
+    // Parse M3U
+    let parsed = match parse_m3u(m3u_content) {
+        Ok(p) => p,
+        Err(e) => return ApiResponse::<Value>::error_with_status(StatusCode::BAD_REQUEST, format!("Failed to parse M3U: {}", e)).into_response(),
+    };
+
+    if parsed.is_empty() {
+        return ApiResponse::<Value>::error_with_status(StatusCode::BAD_REQUEST, "No entries found in M3U playlist").into_response();
+    }
+
+    let mut imported = 0;
+    let mut errors = Vec::new();
+
+    // Get next channel number
+    let channels = state.channel_manager.read().await.get_channels().await;
+    let mut next_number = channels.len() as u32 + 1;
+
+    for entry in parsed {
+        if entry.url.is_empty() {
+            errors.push(format!("Skipped '{}': empty URL", entry.name));
+            continue;
+        }
+
+        // Create sources JSON
+        let sources = serde_json::json!([{
+            "id": 1,
+            "name": "Primary",
+            "url": entry.url,
+            "priority": 1
+        }]);
+
+        let channel_id = format!("ch_{}", next_number);
+
+        // Insert into database
+        let result = sqlx::query(
+            r#"INSERT INTO logical_channels (channel_id, name, number, sources, active_source)
+               VALUES (?, ?, ?, ?, 0)
+               ON CONFLICT(channel_id) DO UPDATE SET
+               name = excluded.name, sources = excluded.sources"#
+        )
+        .bind(&channel_id)
+        .bind(&entry.name)
+        .bind(next_number as i64)
+        .bind(sources.to_string())
+        .execute(&state.db)
+        .await;
+
+        match result {
+            Ok(_) => {
+                // Add to channel manager
+                let source = omni_core_logic::channel_manager::ChannelSource::new(
+                    1,
+                    "Primary".to_string(),
+                    entry.url.clone(),
+                    1,
+                );
+                let mut channel = omni_core_logic::channel_manager::Channel::new(
+                    next_number,
+                    entry.name.clone(),
+                );
+                channel.sources.push(source);
+
+                state.channel_manager.write().await.add_channel(channel).await;
+
+                imported += 1;
+                next_number += 1;
+            }
+            Err(e) => {
+                errors.push(format!("Failed to import '{}': {}", entry.name, e));
+            }
+        }
+    }
+
+    ApiResponse::success(json!({
+        "imported": imported,
+        "total": parsed.len(),
+        "errors": errors,
+    })).into_response()
+}
+
+/// GET /api/import/m3u/url?url=xxx - Import M3U from URL
+pub async fn import_m3u_from_url(
+    State(state): State<Arc<AppState>>,
+    Query(params): Query<HashMap<String, String>>,
+) -> impl IntoResponse {
+    let url = params.get("url")
+        .ok_or_else(|| ApiResponse::<Value>::error_with_status(StatusCode::BAD_REQUEST, "Missing 'url' parameter").into_response());
+
+    // Fetch M3U content from URL
+    let response = match reqwest::get(url).await {
+        Ok(r) => r,
+        Err(e) => return ApiResponse::<Value>::error_with_status(StatusCode::BAD_REQUEST, format!("Failed to fetch M3U: {}", e)).into_response(),
+    };
+
+    let content = match response.text().await {
+        Ok(c) => c,
+        Err(e) => return ApiResponse::<Value>::error_with_status(StatusCode::BAD_REQUEST, format!("Failed to read M3U content: {}", e)).into_response(),
+    };
+
+    // Parse and import (reuse the same logic)
+    let parsed = match parse_m3u(&content) {
+        Ok(p) => p,
+        Err(e) => return ApiResponse::<Value>::error_with_status(StatusCode::BAD_REQUEST, format!("Failed to parse M3U: {}", e)).into_response(),
+    };
+
+    if parsed.is_empty() {
+        return ApiResponse::<Value>::error_with_status(StatusCode::BAD_REQUEST, "No entries found in M3U playlist").into_response();
+    }
+
+    let mut imported = 0;
+    let mut errors = Vec::new();
+
+    let channels = state.channel_manager.read().await.get_channels().await;
+    let mut next_number = channels.len() as u32 + 1;
+
+    for entry in parsed {
+        if entry.url.is_empty() {
+            errors.push(format!("Skipped '{}': empty URL", entry.name));
+            continue;
+        }
+
+        let sources = serde_json::json!([{
+            "id": 1,
+            "name": "Primary",
+            "url": entry.url,
+            "priority": 1
+        }]);
+
+        let channel_id = format!("ch_{}", next_number);
+
+        let result = sqlx::query(
+            r#"INSERT INTO logical_channels (channel_id, name, number, sources, active_source)
+               VALUES (?, ?, ?, ?, 0)
+               ON CONFLICT(channel_id) DO UPDATE SET
+               name = excluded.name, sources = excluded.sources"#
+        )
+        .bind(&channel_id)
+        .bind(&entry.name)
+        .bind(next_number as i64)
+        .bind(sources.to_string())
+        .execute(&state.db)
+        .await;
+
+        match result {
+            Ok(_) => {
+                let source = omni_core_logic::channel_manager::ChannelSource::new(
+                    1,
+                    "Primary".to_string(),
+                    entry.url.clone(),
+                    1,
+                );
+                let mut channel = omni_core_logic::channel_manager::Channel::new(
+                    next_number,
+                    entry.name.clone(),
+                );
+                channel.sources.push(source);
+
+                state.channel_manager.write().await.add_channel(channel).await;
+
+                imported += 1;
+                next_number += 1;
+            }
+            Err(e) => {
+                errors.push(format!("Failed to import '{}': {}", entry.name, e));
+            }
+        }
+    }
+
+    ApiResponse::success(json!({
+        "imported": imported,
+        "total": parsed.len(),
+        "errors": errors,
+    })).into_response()
 }

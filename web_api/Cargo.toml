@@ -30,6 +30,7 @@ tokio-util.workspace = true
 rust-embed.workspace = true
 notify.workspace = true
 bytes.workspace = true
+reqwest.workspace = true
 omni_core_logic = { path = "../core_logic" }
 omni_core_network = { path = "../core_network" }
 

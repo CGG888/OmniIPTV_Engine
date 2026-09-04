@@ -58,6 +58,10 @@ fcc_buffer_size_mb = 4  # 4MB per channel
 # PAT/PMT injection
 auto_parse_pat_pmt = true
 
+# Default FCC server for fast channel change (host:port)
+# Can be overridden per-request via ?fcc=host:port query parameter
+# default_fcc_server = "124.232.149.47:15970"
+
 [timeshift]
 # Timeshift/replay settings
 enabled = true

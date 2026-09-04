@@ -37,6 +37,9 @@ pub fn create_router(state: Arc<AppState>) -> Router {
         .route("/channels/:id/switch", post(handlers::switch_source))
         // EPG
         .route("/epg/match", get(handlers::match_epg))
+        // M3U Import
+        .route("/import/m3u", post(handlers::import_m3u))
+        .route("/import/m3u/url", get(handlers::import_m3u_from_url))
         // WebSocket
         .route("/ws", get(ws_handler))
         .layer(middleware::from_fn(log_requests));
@@ -46,7 +49,12 @@ pub fn create_router(state: Arc<AppState>) -> Router {
         // Streaming endpoint (outside /api to be accessible by video players)
         .route("/stream/:id", get(handlers::stream_channel))
         // Direct RTP proxy without database
-        .route("/rtp/:addr", get(handlers::rtp_proxy))
+        // Format: /rtp/IP:PORT or /rtp/IP:PORT?fcc=host:port
+        .route("/rtp/*addr", get(handlers::rtp_proxy))
+        // RTSP proxy
+        .route("/rtsp/*addr", get(handlers::rtsp_proxy))
+        // HTTP proxy
+        .route("/http/*addr", get(handlers::http_proxy))
         .with_state(state)
         .fallback(fallback_handler)
 }

@@ -329,6 +329,9 @@ pub struct FccSettings {
     pub fcc_enabled: bool,
     pub fcc_buffer_size_mb: u32,
     pub auto_parse_pat_pmt: bool,
+    /// Default FCC server address (host:port) for fast channel change
+    /// Example: "124.232.149.47:15970"
+    pub default_fcc_server: Option<String>,
 }
 
 impl Default for FccSettings {
@@ -337,6 +340,7 @@ impl Default for FccSettings {
             fcc_enabled: true,
             fcc_buffer_size_mb: 4,
             auto_parse_pat_pmt: true,
+            default_fcc_server: None,
         }
     }
 }
