@@ -246,11 +246,12 @@ impl WriteBuffer {
         open_options.create(true).append(true);
 
         let mut file = open_options.open(&file).await?;
+        let flushed_bytes = self.buffer.len();
         file.write_all(&self.buffer).await?;
         file.flush().await?;
 
         self.buffer.clear();
-        info!("Flushed {} bytes to {:?}", self.buffer.len(), file);
+        info!("Flushed {} bytes to {:?}", flushed_bytes, file);
 
         Ok(())
     }
