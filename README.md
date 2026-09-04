@@ -14,7 +14,7 @@ OmniIPTV Engine 是一款面向家庭/小型商业场景的 IPTV 智能网关系
 - **QoS 保障**: RTP Jitter Buffer + SMPTE 2022-1 FEC 纠错（库实现，待接入数据通路）
 - **多源容错**: 主备源链 + 熔断器保护（手动切换 API 可用；看门狗自动探测待接线）
 - **时移回看**: HTTP 模板/RTSP 桥接/本地 SSD 滚动录制三模架构（库实现，无对外路由）
-- **Web 管理**: Axum REST/WebSocket + Vue 3 前端（前端为骨架，尚未嵌入二进制）
+- **Web 管理**: Axum REST/WebSocket + Vue 3 前端（前端为骨架，尚未嵌入二进制）。离线交互演示：双击浏览器打开 `frontend/demo.html`
 
 > ⚠️ **实现状态（2026-08-12 校准）**：可端到端运行的是主链路
 > （config → SQLite → API → IGMP join → HTTP 转发，以及 `/api/metrics`）。

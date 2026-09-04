@@ -15,6 +15,7 @@ use clap::Parser;
 use tracing::info;
 use tracing_subscriber::{
     fmt,
+    fmt::writer::BoxMakeWriter,
     layer::{Layer, SubscriberExt},
     util::SubscriberInitExt,
     EnvFilter,
@@ -74,8 +75,9 @@ fn load_settings(path: &str) -> Result<Settings, Box<dyn std::error::Error>> {
 /// - `format` selects `json`/`compact`/`pretty`/full. `fmt::Layer::json()` /
 ///   `compact()` / `pretty()` each return a *different concrete type*, so each
 ///   match arm constructs the layer fully and boxes it as `dyn Layer<Registry>`.
-/// - The writer (stderr or a non-blocking file appender) is likewise boxed as
-///   `dyn MakeWriter` so the two cases unify before reaching the format match.
+/// - The writer (stderr or a non-blocking file appender) is erased with
+///   `BoxMakeWriter` (Writer = `Box<dyn Write>`) so both branches share one
+///   concrete `MakeWriter` type before reaching the format match.
 /// - `tracing-appender` 0.2 supports daily *time-based* rotation only;
 ///   `max_file_size_mb` is parsed/stored but not honored, and `max_files`
 ///   retention is not applied by this version. Known gap, documented here.
@@ -91,16 +93,16 @@ fn init_tracing(
 
     // Pick the writer: daily-rotated file appender (non-blocking) or stderr.
     let (writer, guard): (
-        Box<dyn for<'a> fmt::MakeWriter<'a> + Send + Sync>,
+        BoxMakeWriter,
         Option<tracing_appender::non_blocking::WorkerGuard>,
     ) = match &logging.dir {
         Some(dir) if !dir.is_empty() => {
             // daily(dir, prefix) => files like "omniiptv.log.2026-08-31"
             let file_appender = tracing_appender::rolling::daily(dir, "omniiptv.log");
             let (non_blocking, guard) = tracing_appender::non_blocking(file_appender);
-            (Box::new(non_blocking), Some(guard))
+            (BoxMakeWriter::new(non_blocking), Some(guard))
         }
-        _ => (Box::new(std::io::stderr()), None),
+        _ => (BoxMakeWriter::new(std::io::stderr()), None),
     };
 
     // Common fmt knobs; then the format-specific layer, boxed so the arms unify.
