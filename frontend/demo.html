@@ -7,22 +7,28 @@
 <style>
   /* ============ OmniIPTV Engine 控制台 Demo（纯前端，零依赖） ============ */
   :root {
-    --bg: #0b1220; --panel: #111a2c; --panel-2: #0e1626; --line: #1e2b45;
-    --txt: #e6edf7; --mut: #8ba0c0; --acc: #3da9fc; --acc2: #7c5cff;
-    --ok: #34d399; --warn: #fbbf24; --bad: #f87171;
-    --mono: "SFMono-Regular", Consolas, "Liberation Mono", Menlo, monospace;
+    --bg:#0b1220; --panel:#111a2c; --panel2:#0e1626; --line:#1e2b45;
+    --txt:#e6edf7; --mut:#8ba0c0; --acc:#3da9fc; --acc2:#7c5cff;
+    --ok:#34d399; --warn:#fbbf24; --bad:#f87171;
+    --mono:"SFMono-Regular",Consolas,"Liberation Mono",Menlo,monospace;
   }
-  * { box-sizing: border-box; margin: 0; padding: 0; }
-  body { background: var(--bg); color: var(--txt);
-    font: 14px/1.5 "PingFang SC","Microsoft YaHei",system-ui,sans-serif; }
-  a { color: var(--acc); }
+  * { box-sizing:border-box; margin:0; padding:0; }
+  body { background:var(--bg); color:var(--txt);
+    font:14px/1.5 "PingFang SC","Microsoft YaHei",system-ui,sans-serif; }
+  a { color:var(--acc); }
 
-  .top { display:flex; align-items:center; gap:14px; padding:14px 20px;
-    border-bottom:1px solid var(--line); background:linear-gradient(180deg,#0d1626,#0a1120); }
-  .logo { font-size:18px; font-weight:700; letter-spacing:.3px; }
-  .logo b { color: var(--acc); }
+  .top { display:flex; align-items:center; gap:14px; padding:12px 20px;
+    border-bottom:1px solid var(--line); background:linear-gradient(180deg,#0d1626,#0a1120);
+    position:sticky; top:0; z-index:20; }
+  .logo { font-size:18px; font-weight:700; }
+  .logo b { color:var(--acc); }
   .tag { font-size:11px; color:var(--mut); border:1px solid var(--line);
     border-radius:20px; padding:2px 9px; }
+  .nav { display:flex; gap:4px; margin-left:10px; }
+  .tab { background:transparent; border:0; color:var(--mut); font-size:13px;
+    padding:6px 14px; border-radius:8px; cursor:pointer; }
+  .tab:hover { color:var(--txt); background:#15203a; }
+  .tab.on { color:var(--acc); background:#122440; font-weight:600; }
   .pill { margin-left:auto; display:flex; align-items:center; gap:8px;
     font-size:12px; color:var(--mut); }
   .dot { width:8px; height:8px; border-radius:50%; background:var(--ok);
@@ -30,160 +36,198 @@
   @keyframes bl { 50% { opacity:.35; } }
   .clock { font-family:var(--mono); font-size:12px; color:var(--mut); }
 
+  .page { display:none; }
+  .page.on { display:block; }
+
   .cards { display:grid; grid-template-columns:repeat(auto-fit,minmax(150px,1fr));
     gap:12px; padding:16px 20px 4px; }
   .card { background:var(--panel); border:1px solid var(--line); border-radius:12px;
     padding:12px 14px; position:relative; overflow:hidden; }
-  .card .k { font-size:12px; color:var(--mut); display:flex; gap:6px; align-items:center; }
+  .card .k { font-size:12px; color:var(--mut); }
   .card .v { font-size:24px; font-weight:700; margin-top:6px; font-variant-numeric:tabular-nums; }
   .card .d { font-size:11px; color:var(--mut); margin-top:2px; }
   .card.good .v{color:var(--ok)} .card.warn .v{color:var(--warn)} .card.bad .v{color:var(--bad)}
   .card .bar { position:absolute; left:0; bottom:0; height:3px; width:var(--w);
     background:var(--acc); opacity:.8; }
 
-  .wrap { display:grid; grid-template-columns: minmax(0,1fr) 330px; gap:14px;
+  .wrap { display:grid; grid-template-columns:minmax(0,1fr) 330px; gap:14px;
     padding:14px 20px 20px; }
-  @media (max-width: 1080px) { .wrap { grid-template-columns: 1fr; } }
+  @media (max-width:1080px){ .wrap{grid-template-columns:1fr;} }
 
   .panel { background:var(--panel); border:1px solid var(--line); border-radius:12px;
     overflow:hidden; display:flex; flex-direction:column; }
   .panel > h3 { font-size:13px; font-weight:600; padding:10px 14px;
     border-bottom:1px solid var(--line); display:flex; align-items:center; gap:8px;
-    background:var(--panel-2);}
+    background:var(--panel2); }
   .panel > h3 .sp { margin-left:auto; font-weight:400; color:var(--mut); font-size:11px; }
-
   .tools { display:flex; gap:8px; padding:10px 14px; flex-wrap:wrap; align-items:center; }
-  input, select { background:#0d1526; color:var(--txt); border:1px solid var(--line);
-    border-radius:8px; padding:6px 10px; font-size:13px; outline:none; }
-  input:focus, select:focus { border-color: var(--acc); }
+  input, select, textarea { background:#0d1526; color:var(--txt);
+    border:1px solid var(--line); border-radius:8px; padding:6px 10px;
+    font-size:13px; outline:none; font-family:inherit; }
+  input:focus, select:focus, textarea:focus { border-color:var(--acc); }
   .btn { border:1px solid var(--line); background:#15203a; color:var(--txt);
     border-radius:8px; padding:6px 12px; cursor:pointer; font-size:13px; }
   .btn:hover { border-color:var(--acc); }
   .btn.primary { background:var(--acc); border-color:var(--acc); color:#04203a; font-weight:600; }
+  .btn.warn { border-color:#b45309; color:var(--warn); }
 
   table { width:100%; border-collapse:collapse; font-size:13px; }
   th { text-align:left; color:var(--mut); font-weight:500; font-size:11px;
-    padding:8px 12px; border-bottom:1px solid var(--line);
-    background:var(--panel-2); position:sticky; top:0; }
+    padding:8px 12px; border-bottom:1px solid var(--line); background:var(--panel2); }
   td { padding:8px 12px; border-bottom:1px solid #16223a; }
   tr:hover td { background:#131f36; }
   .led { display:inline-block; width:8px; height:8px; border-radius:50%; margin-right:6px; }
-  .s-on { background:var(--ok); box-shadow:0 0 6px var(--ok); }
-  .s-standby { background:var(--warn); box-shadow:0 0 6px var(--warn); }
-  .s-fail { background:var(--bad); box-shadow:0 0 6px var(--bad); }
-  .chname { font-weight:600; }
-  .mono { font-family:var(--mono); font-size:12px; }
+  .s-on{background:var(--ok);box-shadow:0 0 6px var(--ok)}
+  .s-standby{background:var(--warn);box-shadow:0 0 6px var(--warn)}
+  .s-fail{background:var(--bad);box-shadow:0 0 6px var(--bad)}
+  .chname{font-weight:600}
+  .mono{font-family:var(--mono);font-size:12px}
   .op a { cursor:pointer; margin-right:10px; font-size:12px; text-decoration:none; }
-  .op a:hover { text-decoration:underline; }
-  .grp { color:var(--mut); font-size:11px; background:#0d1526; border:1px solid var(--line);
-    border-radius:4px; padding:1px 6px; }
+  .op a:hover{text-decoration:underline}
+  .grp{color:var(--mut);font-size:11px;background:#0d1526;border:1px solid var(--line);
+    border-radius:4px;padding:1px 6px}
+  .scroll{overflow:auto}
+  .side{display:flex;flex-direction:column;gap:14px;min-height:0}
+  .epg-item{padding:9px 14px;border-bottom:1px solid #16223a}
+  .epg-item .t{color:var(--mut);font-size:11px;font-family:var(--mono)}
+  .epg-item .n{font-weight:600;margin-top:2px}
+  .epg-item.now{border-left:3px solid var(--acc);background:#12203a}
+  .prog{height:4px;background:#0d1526;border-radius:2px;margin-top:6px;overflow:hidden}
+  .prog i{display:block;height:100%;background:var(--acc)}
+  .log{font-family:var(--mono);font-size:11px;padding:8px 12px;height:170px;
+    overflow:auto;line-height:1.9}
+  .log .ts{color:#5b739b;margin-right:8px}
+  .log .lvl-i{color:var(--ok)}.log .lvl-w{color:var(--warn)}.log .lvl-e{color:var(--bad)}
+  .kpis{display:grid;grid-template-columns:1fr 1fr;gap:8px;padding:10px 12px}
+  .kpi{background:var(--panel2);border:1px solid var(--line);border-radius:8px;padding:8px 10px}
+  .kpi .kk{font-size:11px;color:var(--mut)}
+  .kpi .vv{font-size:16px;font-weight:700;font-variant-numeric:tabular-nums}
+  .meter{display:flex;align-items:center;gap:8px;padding:4px 0}
+  .meter .lbl{width:74px;color:var(--mut);font-size:11px}
+  .meter .tr{flex:1;height:6px;background:#0d1526;border-radius:3px;overflow:hidden}
+  .meter .tr i{display:block;height:100%;background:linear-gradient(90deg,var(--acc2),var(--acc))}
+  .meter .val{width:34px;text-align:right;font-family:var(--mono);font-size:11px}
 
-  .scroll { overflow:auto; }
-  .side { display:flex; flex-direction:column; gap:14px; min-height:0; }
-  .epg-item { padding:9px 14px; border-bottom:1px solid #16223a; }
-  .epg-item .t { color:var(--mut); font-size:11px; font-family:var(--mono); }
-  .epg-item .n { font-weight:600; margin-top:2px; }
-  .epg-item.now { border-left:3px solid var(--acc); background:#12203a; }
-  .prog { height:4px; background:#0d1526; border-radius:2px; margin-top:6px; overflow:hidden;}
-  .prog i { display:block; height:100%; background:var(--acc); }
+  /* ---------- 设置页 ---------- */
+  .cfgWrap { display:grid; grid-template-columns:minmax(0,1fr) 380px; gap:14px;
+    padding:14px 20px 20px; align-items:start; }
+  @media (max-width:1080px){ .cfgWrap{grid-template-columns:1fr;} }
+  .sec { border:1px solid var(--line); border-radius:12px; background:var(--panel);
+    margin-bottom:12px; overflow:hidden; }
+  .sec > h4 { font-size:12px; color:var(--acc); font-weight:700; letter-spacing:1px;
+    padding:9px 14px; background:var(--panel2); border-bottom:1px solid var(--line);
+    display:flex; align-items:center; gap:8px; }
+  .sec > h4 .p { color:var(--mut); font-weight:400; letter-spacing:0; font-size:11px;
+    font-family:var(--mono); }
+  .grid { display:grid; grid-template-columns:repeat(auto-fit,minmax(210px,1fr)); gap:10px 16px;
+    padding:12px 14px 14px; }
+  .field label { display:block; font-size:11px; color:var(--mut); margin-bottom:3px; }
+  .field input, .field select { width:100%; }
+  .field input[type=checkbox] { width:auto; }
+  .chk { display:flex; align-items:center; gap:8px; }
+  .chk label { margin:0; }
+  .bar2 { display:flex; gap:8px; padding:10px 14px; border-top:1px solid var(--line);
+    background:var(--panel2); flex-wrap:wrap; align-items:center; }
+  .right { margin-left:auto; font-size:12px; color:var(--mut); }
+  pre { white-space:pre-wrap; word-break:break-all; }
+  textarea.cfgout { width:100%; min-height:560px; font-family:var(--mono); font-size:12px;
+    line-height:1.7; border-radius:0; border:0; background:#0a111f; resize:vertical; }
+  .toast { position:fixed; right:18px; bottom:18px; background:#0f1c33;
+    border:1px solid var(--line); border-left:3px solid var(--acc);
+    padding:10px 14px; border-radius:10px; font-size:13px;
+    box-shadow:0 8px 24px #0009; opacity:0; transform:translateY(6px); transition:.25s;
+    z-index:60; max-width:70vw; }
+  .toast.show{opacity:1;transform:none}
 
-  .log { font-family:var(--mono); font-size:11px; padding:8px 12px; height:170px;
-    overflow:auto; line-height:1.9; }
-  .log .ts { color:#5b739b; margin-right:8px; }
-  .log .lvl-i { color:var(--ok); } .log .lvl-w { color:var(--warn); } .log .lvl-e{color:var(--bad);}
-
-  .kpis { display:grid; grid-template-columns:1fr 1fr; gap:8px; padding:10px 12px; }
-  .kpi { background:var(--panel-2); border:1px solid var(--line); border-radius:8px; padding:8px 10px;}
-  .kpi .kk { font-size:11px; color:var(--mut); }
-  .kpi .vv { font-size:16px; font-weight:700; font-variant-numeric:tabular-nums; }
-  .meter { display:flex; align-items:center; gap:8px; padding:4px 0; }
-  .meter .lbl { width:74px; color:var(--mut); font-size:11px; }
-  .meter .tr { flex:1; height:6px; background:#0d1526; border-radius:3px; overflow:hidden;}
-  .meter .tr i { display:block; height:100%; background:linear-gradient(90deg,var(--acc2),var(--acc)); }
-  .meter .val { width:34px; text-align:right; font-family:var(--mono); font-size:11px; }
-
-  .toast { position:fixed; right:18px; bottom:18px; background:#0f1c33; border:1px solid var(--line);
-    border-left:3px solid var(--acc); padding:10px 14px; border-radius:10px; font-size:13px;
-    box-shadow:0 8px 24px #0009; opacity:0; transform:translateY(6px); transition:.25s; }
-  .toast.show { opacity:1; transform:none; }
-
-  #player { display:none; position:fixed; inset:0; background:#000a; backdrop-filter:blur(3px);
-    z-index:50; align-items:center; justify-content:center; }
-  #player .box { width:min(860px,94vw); background:var(--panel); border:1px solid var(--line);
-    border-radius:14px; overflow:hidden; }
-  #player .phead { padding:10px 16px; border-bottom:1px solid var(--line); display:flex;
-    align-items:center; }
-  #player .phead .x { margin-left:auto; cursor:pointer; color:var(--mut); font-size:18px; }
-  .screen { aspect-ratio:16/9; background:#060a14; position:relative;
-    display:flex; align-items:center; justify-content:center; overflow:hidden; }
-  .screen .note { color:var(--mut); text-align:center; font-size:13px; z-index:2; padding:0 24px; }
-  .bars { position:absolute; inset:0; opacity:.55;
-    background:repeating-linear-gradient(115deg, transparent 0 34px, #0e3f66 34px 68px); }
-  .plink { padding:12px 16px; font-family:var(--mono); font-size:12px; color:var(--acc);
-    word-break:break-all; border-top:1px solid var(--line); }
-  .empty { color:var(--mut); text-align:center; padding:28px 12px; }
-  footer { padding:8px 20px 18px; color:#51688c; font-size:11px; }
+  #player{display:none;position:fixed;inset:0;background:#000a;backdrop-filter:blur(3px);
+    z-index:50;align-items:center;justify-content:center}
+  #player .box{width:min(860px,94vw);background:var(--panel);border:1px solid var(--line);
+    border-radius:14px;overflow:hidden}
+  #player .phead{padding:10px 16px;border-bottom:1px solid var(--line);display:flex;align-items:center}
+  #player .phead .x{margin-left:auto;cursor:pointer;color:var(--mut);font-size:18px}
+  .screen{aspect-ratio:16/9;background:#060a14;position:relative;display:flex;
+    align-items:center;justify-content:center;overflow:hidden}
+  .screen .note{color:var(--mut);text-align:center;font-size:13px;z-index:2;padding:0 24px}
+  .bars{position:absolute;inset:0;opacity:.5;
+    background:repeating-linear-gradient(115deg,transparent 0 34px,#0e3f66 34px 68px)}
+  .plink{padding:12px 16px;font-family:var(--mono);font-size:12px;color:var(--acc);
+    word-break:break-all;border-top:1px solid var(--line)}
+  footer{padding:8px 20px 18px;color:#51688c;font-size:11px}
 </style>
 </head>
 <body>
 <header class="top">
   <div class="logo">Omni<b>IPTV</b> Engine <span class="tag">控制台 Demo v0.1.0</span></div>
+  <nav class="nav">
+    <button class="tab on" data-pg="dash" onclick="showPage('dash')">仪表盘</button>
+    <button class="tab" data-pg="cfg" onclick="showPage('cfg')">⚙ 设置</button>
+  </nav>
   <div class="pill"><span class="dot"></span><span id="modeTxt">演示模式（模拟数据）</span></div>
   <span class="clock" id="clock"></span>
 </header>
 
-<section class="cards" id="cards"></section>
-
-<div class="wrap">
-  <div class="panel" style="min-height:420px">
-    <h3>频道列表 <span class="sp" id="chCnt"></span></h3>
-    <div class="tools">
-      <input id="q" placeholder="搜索频道 / EPG…" style="width:180px" />
-      <select id="grpF"></select>
-      <button class="btn" onclick="randomFail()">模拟源故障</button>
-      <button class="btn primary" onclick="refreshAll()">↻ 刷新</button>
-      <label style="margin-left:auto;font-size:12px;color:var(--mut)">
-        引擎地址 <input id="base" placeholder="http://192.168.1.1:8080" style="width:210px" />
-      </label>
-    </div>
-    <div class="scroll" style="flex:1">
-      <table><thead><tr>
-        <th style="width:30px"></th><th>频道</th><th>分组</th>
-        <th>主源</th><th>码率</th><th>时延</th><th style="width:150px">操作</th>
-      </tr></thead><tbody id="rows"></tbody></table>
-    </div>
-  </div>
-
-  <div class="side">
-    <div class="panel">
-      <h3>EPG 节目单（模拟）</h3>
-      <div class="scroll" id="epg" style="max-height:215px"></div>
-    </div>
-    <div class="panel">
-      <h3>QoS / 引擎状态</h3>
-      <div class="kpis">
-        <div class="kpi"><div class="kk">组播成员</div><div class="vv" id="kMembers">3</div></div>
-        <div class="kpi"><div class="kk">恢复包 (FEC)</div><div class="vv" id="kRecover">128</div></div>
-        <div class="kpi"><div class="kk">切台缓存 (FCC)</div><div class="vv" id="kFcc">12 MB</div></div>
-        <div class="kpi"><div class="kk">时移占用</div><div class="vv" id="kTs">1.4 GB</div></div>
+<!-- ================= 仪表盘页 ================= -->
+<section class="page on" id="page-dash">
+  <div class="cards" id="cards"></div>
+  <div class="wrap">
+    <div class="panel" style="min-height:420px">
+      <h3>频道列表 <span class="sp" id="chCnt"></span></h3>
+      <div class="tools">
+        <input id="q" placeholder="搜索频道 / EPG…" style="width:180px" oninput="renderRows()" />
+        <select id="grpF" onchange="renderRows()"></select>
+        <button class="btn" onclick="randomFail()">模拟源故障</button>
+        <button class="btn primary" onclick="refreshAll()">↻ 刷新</button>
+        <label style="margin-left:auto;font-size:12px;color:var(--mut)">
+          引擎地址 <input id="base" placeholder="http://192.168.1.1:8080" style="width:210px" />
+        </label>
       </div>
-      <div style="padding:2px 12px 12px" id="meters"></div>
+      <div class="scroll" style="flex:1">
+        <table><thead><tr>
+          <th style="width:30px"></th><th>频道</th><th>分组</th>
+          <th>主源</th><th>码率</th><th>时延</th><th style="width:150px">操作</th>
+        </tr></thead><tbody id="rows"></tbody></table>
+      </div>
     </div>
-    <div class="panel">
-      <h3>事件日志</h3>
-      <div class="log" id="log"></div>
+    <div class="side">
+      <div class="panel"><h3>EPG 节目单（模拟）</h3>
+        <div class="scroll" id="epg" style="max-height:215px"></div></div>
+      <div class="panel"><h3>QoS / 引擎状态</h3>
+        <div class="kpis">
+          <div class="kpi"><div class="kk">组播成员</div><div class="vv" id="kMembers">3</div></div>
+          <div class="kpi"><div class="kk">恢复包 (FEC)</div><div class="vv" id="kRecover">128</div></div>
+          <div class="kpi"><div class="kk">切台缓存 (FCC)</div><div class="vv" id="kFcc">12 MB</div></div>
+          <div class="kpi"><div class="kk">时移占用</div><div class="vv" id="kTs">1.4 GB</div></div>
+        </div>
+        <div style="padding:2px 12px 12px" id="meters"></div></div>
+      <div class="panel"><h3>事件日志</h3><div class="log" id="log"></div></div>
     </div>
   </div>
-</div>
+</section>
 
-<footer>离线演示：数据全部本地模拟 · 输入引擎地址后点刷新即可切换为真实 REST API（需引擎已启动，当前仅 GET /api/status、/api/channels、/api/health）。</footer>
+<!-- ================= 设置页 ================= -->
+<section class="page" id="page-cfg">
+  <div class="cfgWrap">
+    <div id="cfgForm"><!-- 由 JS 生成 --></div>
+    <div class="panel">
+      <h3>config.toml 预览 <span class="sp">改动实时同步，可一键导出给引擎使用</span></h3>
+      <textarea class="cfgout" id="cfgPreview" readonly spellcheck="false"></textarea>
+      <div class="bar2">
+        <button class="btn" onclick="copyCfg()">复制</button>
+        <button class="btn primary" onclick="downloadCfg()">⬇ 导出 config.toml</button>
+        <span class="right" id="cfgNote"></span>
+      </div>
+    </div>
+  </div>
+</section>
+
+<footer>离线演示：数据全部本地模拟 · 输入引擎地址后点刷新可切换为真实 REST API（需引擎已启动）。</footer>
 
 <div id="player">
   <div class="box">
     <div class="phead"><b id="pName">频道</b><span class="x" onclick="closePlayer()">✕</span></div>
     <div class="screen">
       <div class="bars"></div>
-      <div class="note" id="pNote">演示模式未接入真实组播流<br/>（真实环境播放地址如 <span class="mono">/stream/12</span> 或 <span class="mono">/rtp/239.77.0.119:5146</span>）</div>
+      <div class="note" id="pNote">演示模式未接入真实组播流</div>
     </div>
     <div class="plink" id="pLink"></div>
   </div>
@@ -192,208 +236,414 @@
 
 <script>
 "use strict";
-/* ===================== 数据模型（模拟后端） ===================== */
-const GROUPS = ["央视", "卫视", "地方", "体育", "电影", "纪实", "少儿"];
-const NAMES = [
-  ["CCTV-1 综合","cctv1"], ["CCTV-5 体育","cctv5"], ["CCTV-5+ 体育赛事","cctv5plus"],
-  ["湖南卫视","hunantv"], ["东方卫视","dfw"], ["浙江卫视","zjws"],
-  ["广东珠江","gd"], ["凤凰卫视中文台","phoenix"], ["翡翠台","tvb"],
-  ["CCTV-13 新闻","cctv13"], ["CCTV-6 电影","cctv6"], ["CCTV-8 电视剧","cctv8"],
-  ["纪实频道","jishi"], ["卡酷少儿","kaku"], ["劲爆体育","jinbao"],
-];
-function chName(i){ const n=NAMES[i%NAMES.length]; return i<NAMES.length? n[0] : `测试频道 ${i+1}`; }
-function chIcon(i){ return String.fromCodePoint(0x1F3AC + (i%5)); }
+const $ = s => document.querySelector(s);
 
+/* ============================================================
+ *  一、频道 / EPG 模拟数据
+ * ============================================================ */
+const GROUPS = ["央视","卫视","地方","体育","电影","纪实","少儿"];
+const NAMES = [
+  ["CCTV-1 综合"],["CCTV-5 体育"],["CCTV-5+ 体育赛事"],["湖南卫视"],["东方卫视"],
+  ["浙江卫视"],["广东珠江"],["凤凰卫视中文台"],["翡翠台"],["CCTV-13 新闻"],
+  ["CCTV-6 电影"],["CCTV-8 电视剧"],["纪实频道"],["卡酷少儿"],["劲爆体育"]];
 const chans = [];
 for (let i=0;i<24;i++){
-  const grp = GROUPS[i % GROUPS.length];
-  chans.push({
-    id: i+1, name: chName(i), icon: chIcon(i), group: grp,
-    primary: { status: i%7===3? "fail" : (i%5===1? "standby" : "on"), latency: 8 + (i*3)%40 },
-    backup:  { status: "standby", latency: 12 + (i*5)%45 },
-    bitrate: (2.2 + (i%10)*0.35).toFixed(2) + " Mb/s",
-    epg: null,
-  });
+  const n = i<NAMES.length ? NAMES[i][0] : `测试频道 ${i+1}`;
+  chans.push({ id:i+1, name:n, icon:String.fromCodePoint(0x1F3AC+(i%5)),
+    group:GROUPS[i%GROUPS.length],
+    primary:{ status:i%7===3?"fail":(i%5===1?"standby":"on"), latency:8+(i*3)%40 },
+    backup:{ status:"standby", latency:12+(i*5)%45 },
+    bitrate:(2.2+(i%10)*0.35).toFixed(2)+" Mb/s" });
 }
-
-/* 24 小时 EPG 生成（演示：以当前时间切 now/next） */
-const EPG_PROG = ["新闻直播间","电视剧《长夜》","体育新闻","电影《星际救援》","纪录片：地球脉动","动画剧场","综艺：周末去哪儿","纪录片：舌尖上的中国","法治在线","财经报道"];
+const EPG_PROG=["新闻直播间","电视剧《长夜》","体育新闻","电影《星际救援》",
+  "纪录片：地球脉动","动画剧场","综艺：周末去哪儿","法治在线","财经报道","纪录片：舌尖"];
 function epgFor(i){
-  const base = 8 + (i*5) % 20;   // 节目开始整点小时
-  const list = [];
-  for (let k=0;k<4;k++){
-    const h = (base + k*2) % 24;
-    list.push({ start:`${String(h).padStart(2,"0")}:00`, end:`${String((h+2)%24).padStart(2,"0")}:00`, name: EPG_PROG[(i+k) % EPG_PROG.length] });
-  }
+  const base=8+(i*5)%20, list=[];
+  for(let k=0;k<4;k++){ const h=(base+k*2)%24;
+    list.push({ start:`${String(h).padStart(2,"0")}:00`,
+      end:`${String((h+2)%24).padStart(2,"0")}:00`, name:EPG_PROG[(i+k)%EPG_PROG.length] }); }
   return list;
 }
+chans.forEach(c=>c.epg=epgFor(c.id));
+let stats={ channel_count:chans.length, online:chans.filter(c=>c.primary.status!=="fail").length,
+  failover:chans.filter(c=>c.primary.status==="standby").length,
+  dead:chans.filter(c=>c.primary.status==="fail").length, recovered:128, uptime:0 };
 
-/* 统计（模拟） */
-let stats = { channel_count: chans.length, online: chans.filter(c=>c.primary.status!=="fail").length,
-  failover: chans.filter(c=>c.primary.status==="standby").length, dead: chans.filter(c=>c.primary.status==="fail").length,
-  recovered: 128, uptime: 0, cpus: [24,38,19,61,42,33,55,27] };
+/* ============================================================
+ *  二、设置（与真实 config.toml.example 字段一一对应）
+ * ============================================================ */
+const DEFAULTS = {
+  server:{ bind:"0.0.0.0", port:8080, cors:true, rate:100 },
+  network:{ ttl:64, recvMb:16, iface:"eth2", igmp:"v3", joinMs:10000, leaveMs:10000, fallback:true },
+  splice:{ pipeKb:1024, bufKb:4096 },
+  qos:{ jbMax:32, jbWatchdog:40, fec:true, portL:8002, portD:8004, rows:4, cols:20, winMs:30 },
+  fcc:{ enabled:true, mb:4, patpmt:true },
+  ts:{ enabled:true, mode:"local_rolling" },
+  tsRoll:{ path:"/mnt/nvme_ssd/timeshift", chunkMb:128, retain:72, bufKb:4096 },
+  tsHttp:{ template:"http://replay.example.com/channel/{channel}?btime={btime}&etime={etime}" },
+  failover:{ watchdogMs:500, cooldownMs:200, breakerMax:3, breakerSec:300 },
+  db:{ backend:"sqlite", path:"/var/lib/omniiptv/omniiptv.db", maxConn:10 },
+  epg:{ dist:5, token:"trigram" },
+  log:{ level:"info", format:"json", dir:"/var/log/omniiptv", sizeMb:100, files:5 },
+};
+let CFG = loadCfg();
 
-/* ===================== UI 渲染 ===================== */
-const $ = s => document.querySelector(s);
-let timer=null;
+function loadCfg(){
+  try {
+    const raw = localStorage.getItem("omniiptv-demo-cfg");
+    if (raw){
+      const o = JSON.parse(raw);
+      const m = (a,b)=>{ for(const k of Object.keys(b))
+          a[k] = (b[k]&&typeof b[k]==="object"&&!Array.isArray(b[k]))
+            ? m(a[k]||{},b[k]) : (a[k]!==undefined?a[k]:b[k]); return a; };
+      return m(o, DEFAULTS);
+    }
+  } catch(e){ /* ignore corrupt storage */ }
+  return JSON.parse(JSON.stringify(DEFAULTS));
+}
+function saveCfg(){ try{ localStorage.setItem("omniiptv-demo-cfg", JSON.stringify(CFG)); }catch(e){} }
 
-function fmtUptime(s){ const d=Math.floor(s/86400),h=Math.floor(s%86400/3600),m=Math.floor(s%3600/60); return `${d}天${h}时${m}分`; }
+/* ---- 设置表单结构 ---- */
+const SECTIONS = [
+ { t:"服务器 [server]", p:"[server] / [server.security]", g:[
+   {k:"bind", l:"监听地址 bind_address", t:"text"},
+   {k:"port", l:"端口 port", t:"number"},
+   {k:"cors", l:"允许 CORS cors_enabled", t:"chk"},
+   {k:"rate", l:"限流 (次/分/IP) rate_limit_rpm", t:"number"}]},
+ { t:"网络·组播 [network]", p:"[network] / [network.igmp]", g:[
+   {k:"ttl", l:"组播 TTL multicast_ttl", t:"number"},
+   {k:"recvMb", l:"接收缓冲 (MB) multicast_recv_buffer_mb", t:"number"},
+   {k:"iface", l:"组播接口 multicast_interface", t:"text"},
+   {k:"igmp", l:"IGMP 版本 igmp_version", t:"sel", o:["v3","v2"]},
+   {k:"joinMs", l:"IGMP join 延迟 (ms)", t:"number"},
+   {k:"leaveMs", l:"IGMP leave 延迟 (ms)", t:"number"},
+   {k:"fallback", l:"v3 失败自动回退 v2 (auto_fallback)", t:"chk"}]},
+ { t:"零拷贝转发 [splice]", p:"[splice]", g:[
+   {k:"pipeKb", l:"管道容量 pipe_capacity_kb (KB)", t:"number"},
+   {k:"bufKb", l:"写缓冲 write_buffer_size_kb (KB)", t:"number"}]},
+ { t:"QoS [qos]", p:"[qos] FEC + Jitter", g:[
+   {k:"jbMax", l:"Jitter 缓冲 (包 16-64)", t:"number"},
+   {k:"jbWatchdog", l:"Jitter 看门狗 (ms)", t:"number"},
+   {k:"fec", l:"启用 FEC (SMPTE 2022-1)", t:"chk"},
+   {k:"portL", l:"FEC 列端口", t:"number"},
+   {k:"portD", l:"FEC 行端口", t:"number"},
+   {k:"rows", l:"矩阵行 L", t:"number"},
+   {k:"cols", l:"矩阵列 D", t:"number"},
+   {k:"winMs", l:"矩阵窗口 (ms)", t:"number"}]},
+ { t:"极速切台 [fcc]", p:"[fcc]", g:[
+   {k:"enabled", l:"启用 FCC", t:"chk"},
+   {k:"mb", l:"GOP 缓存 (MB/频道)", t:"number"},
+   {k:"patpmt", l:"PAT/PMT 注入 auto_parse_pat_pmt", t:"chk"}]},
+ { t:"时移回看 [timeshift]", p:"[timeshift]", g:[
+   {k:"enabled", l:"启用时移", t:"chk"},
+   {k:"mode", l:"模式 default_mode", t:"sel", o:["local_rolling","http_template","rtsp_bridge"]}]},
+ { t:"本地滚动录制 [timeshift.local_rolling]", p:"[timeshift.local_rolling]", g:[
+   {k:"path", l:"存储路径 storage_path", t:"text"},
+   {k:"chunkMb", l:"分片大小 (MB)", t:"number"},
+   {k:"retain", l:"保留时长 retention_hours", t:"number"},
+   {k:"bufKb", l:"SSD 写缓冲 (KB)", t:"number"}]},
+ { t:"运营商回看模板 [timeshift.http_template]", p:"[timeshift.http_template]", g:[
+   {k:"template", l:"URL 模板", t:"text"}]},
+ { t:"多源容错 [failover]", p:"[failover]", g:[
+   {k:"watchdogMs", l:"看门狗间隔 (ms)", t:"number"},
+   {k:"cooldownMs", l:"切换冷却 (ms)", t:"number"},
+   {k:"breakerMax", l:"熔断阈值 (次)", t:"number"},
+   {k:"breakerSec", l:"熔断冷却 (s)", t:"number"}]},
+ { t:"数据库 [database]", p:"[database]", g:[
+   {k:"backend", l:"后端 backend", t:"sel", o:["sqlite","postgres","mysql"]},
+   {k:"path", l:"路径 path", t:"text"},
+   {k:"maxConn", l:"连接池 max_connections", t:"number"}]},
+ { t:"EPG [epg]", p:"[epg]", g:[
+   {k:"dist", l:"Levenshtein 最大距离", t:"number"},
+   {k:"token", l:"FTS5 分词器", t:"sel", o:["trigram","english","unicode61"]}]},
+ { t:"日志 [logging]", p:"[logging]", g:[
+   {k:"level", l:"级别 level", t:"sel", o:["trace","debug","info","warn","error"]},
+   {k:"format", l:"格式 format", t:"sel", o:["json","compact","pretty","full"]},
+   {k:"dir", l:"日志目录 dir（空 = 仅 stderr）", t:"text"},
+   {k:"sizeMb", l:"单文件上限 (MB)", t:"number"},
+   {k:"files", l:"保留文件数", t:"number"}]},
+];
 
-function renderCards(){
-  const onlinePct = Math.round(stats.online/stats.channel_count*100);
-  $("#cards").innerHTML = `
-    <div class="card good"><div class="k">频道总数</div><div class="v">${stats.channel_count}</div><div class="d">分组 ${GROUPS.length} 个</div><div class="bar" style="--w:100%"></div></div>
-    <div class="card good"><div class="k">在线频道</div><div class="v">${stats.online}</div><div class="d">${onlinePct}% 可用</div><div class="bar" style="--w:${onlinePct}%"></div></div>
-    <div class="card warn"><div class="k">备用源运行中</div><div class="v">${stats.failover}</div><div class="d">Failover 熔断降级</div><div class="bar" style="--w:${Math.min(100,stats.failover*14)}%"></div></div>
-    <div class="card ${stats.dead?"bad":"good"}"><div class="k">故障源</div><div class="v">${stats.dead}</div><div class="d">看门狗每 10s 探测</div><div class="bar" style="--w:${stats.dead*30}%"></div></div>
-    <div class="card good"><div class="k">运行时长</div><div class="v" style="font-size:17px">${fmtUptime(stats.uptime)}</div><div class="d">FEC 已恢复 ${stats.recovered} 包</div></div>`;
+/* config 段  -> CFG 分组 + TOML 输出顺序 */
+const CFG_MAP = [
+  ["server",             "server",   {bind_address:"bind", port:"port"}],
+  ["server.security",    "server",   {cors_enabled:"cors", rate_limit_rpm:"rate"}],
+  ["network",            "network",  {multicast_ttl:"ttl", multicast_recv_buffer_mb:"recvMb",
+    multicast_interface:"iface", igmp_version:"igmp",
+    igmp_join_delay_ms:"joinMs", igmp_leave_delay_ms:"leaveMs"}],
+  ["network.igmp",       "network",  {auto_fallback:"fallback"}],
+  ["splice",             "splice",   {pipe_capacity_kb:"pipeKb", write_buffer_size_kb:"bufKb"}],
+  ["qos",                "qos",      {jitter_buffer_max:"jbMax", jitter_buffer_watchdog_ms:"jbWatchdog",
+    fec_enabled:"fec", fec_primary_port:"portL", fec_secondary_port:"portD",
+    fec_matrix_rows:"rows", fec_matrix_cols:"cols", fec_window_ms:"winMs"}],
+  ["fcc",                "fcc",      {fcc_enabled:"enabled", fcc_buffer_size_mb:"mb",
+    auto_parse_pat_pmt:"patpmt"}],
+  ["timeshift",          "ts",       {enabled:"enabled", default_mode:"mode"}],
+  ["timeshift.local_rolling", "tsRoll", {storage_path:"path", chunk_size_mb:"chunkMb",
+    retention_hours:"retain", write_buffer_kb:"bufKb"}],
+  ["timeshift.http_template","tsHttp", {template:"template"}],
+  ["failover",           "failover", {watchdog_interval_ms:"watchdogMs", switch_cooldown_ms:"cooldownMs",
+    circuit_breaker_max_failures:"breakerMax", circuit_breaker_cooldown_secs:"breakerSec"}],
+  ["database",           "db",       {backend:"backend", path:"path", max_connections:"maxConn"}],
+  ["epg",                "epg",      {max_levenshtein_distance:"dist", fts5_tokenizer:"token"}],
+  ["logging",            "log",      {level:"level", format:"format", dir:"dir",
+    max_file_size_mb:"sizeMb", max_files:"files"}],
+];
+
+/* ---- 渲染设置表单 ---- */
+function renderCfg(){
+  $("#cfgForm").innerHTML = SECTIONS.map(sec =>
+    `<div class="sec"><h4>${sec.t} <span class="p">${sec.p}</span></h4>
+      <div class="grid">${sec.g.map(f=>fld(sec,f)).join("")}</div></div>`).join("")
+    + `<div class="sec"><div class="bar2">
+        <button class="btn warn" onclick="resetCfg()">↺ 恢复默认</button>
+        <button class="btn primary" onclick="applyCfg()">✓ 应用并保存</button>
+        <span class="right">应用结果会同步到预览与仪表盘状态</span>
+      </div></div>`;
+  syncInputs();
+}
+function fld(sec,f){
+  const m = sec.p.match(/\[([^\]]+)\]/);          // 取 p 中第一个 [段名]，映射到 CFG 分组
+  const tomlSec = m ? m[1] : "";
+  const found = CFG_MAP.find(e => e[0] === tomlSec);
+  const group = found ? found[1]
+    : (sec.p.split(" ")[0] || "server").replace(/[\[\]]/g,"").split(".")[0];
+  const val = CFG[group] ? CFG[group][f.k] : CFG[f.k];
+  const id = `c_${group}_${f.k}`;
+  if (f.t==="chk") return `<div class="field chk">
+      <input type="checkbox" id="${id}" data-group="${group}" data-k="${f.k}"
+        ${val?"checked":""} onchange="collect()">
+      <label for="${id}">${f.l}</label></div>`;
+  if (f.t==="sel") return `<div class="field"><label>${f.l}</label>
+      <select id="${id}" data-group="${group}" data-k="${f.k}" onchange="collect()">
+        ${f.o.map(o=>`<option ${o===val?"selected":""}>${o}</option>`).join("")}</select></div>`;
+  return `<div class="field"><label>${f.l}</label>
+      <input type="${f.t}" id="${id}" value="${escAttr(String(val))}"
+        data-group="${group}" data-k="${f.k}" oninput="collect()"></div>`;
+}
+function syncInputs(){
+  document.querySelectorAll("#cfgForm [data-k]").forEach(el=>{
+    const v = CFG[el.dataset.group] ? CFG[el.dataset.group][el.dataset.k] : CFG[el.dataset.k];
+    if (el.type==="checkbox") el.checked = !!v;
+    else el.value = v;
+  });
+  updatePreview();
+}
+function collect(){
+  document.querySelectorAll("#cfgForm [data-k]").forEach(el=>{
+    const g = CFG[el.dataset.group]; if (!g) return;
+    if (el.type==="checkbox") g[el.dataset.k]=el.checked;
+    else if (el.type==="number") g[el.dataset.k]=el.value===""?0:Number(el.value);
+    else g[el.dataset.k]=el.value;
+  });
+  updatePreview();
+}
+function applyCfg(){
+  collect();
+  $("#cfgNote").textContent = "已保存于 " + new Date().toLocaleTimeString("zh-CN",{hour12:false});
+  saveCfg(); log("设置已应用（演示模式，字段与 config.toml 一致）");
+  toast("设置已应用 ✔ 可导出右侧 config.toml");
+  refreshAll(true);
+}
+function resetCfg(){ CFG=JSON.parse(JSON.stringify(DEFAULTS)); saveCfg(); renderCfg();
+  toast("已恢复默认设置"); }
+function escAttr(s){ return s.replace(/&/g,"&amp;").replace(/"/g,"&quot;").replace(/</g,"&lt;"); }
+
+/* ---- TOML 生成（对齐 config.toml.example） ---- */
+function tomlVal(v){
+  if (typeof v==="boolean") return v?"true":"false";
+  if (typeof v==="number") return String(v);
+  return `"${String(v).replace(/\\/g,"\\\\").replace(/"/g,'\\"')}"`;
+}
+function updatePreview(){
+  const out = [];
+  out.push("# OmniIPTV Engine Configuration");
+  out.push("# 由控制台 Demo「设置」页生成（字段与 config.toml.example 一致）");
+  out.push("");
+  let lastTop = "";
+  for (const [tomlSec, group, map] of CFG_MAP){
+    const top = tomlSec.split(".")[0];
+    if (top !== lastTop){ out.push(""); lastTop = top; }
+    out.push(`[${tomlSec}]`);
+    if (map){
+      for (const [key,k] of Object.entries(map)) out.push(`${key} = ${tomlVal(CFG[group][k])}`);
+    }
+  }
+  $("#cfgPreview").value = out.join("\n");
+  $("#cfgNote").textContent = CFG.server.bind+":"+CFG.server.port+" · "+CFG.db.backend
+    +" · 日志 "+(CFG.log.dir||"stderr");
+}
+function downloadCfg(){
+  const blob = new Blob([$("#cfgPreview").value], {type:"text/plain;charset=utf-8"});
+  const a = document.createElement("a");
+  a.href = URL.createObjectURL(blob); a.download = "config.toml";
+  document.body.appendChild(a); a.click();
+  setTimeout(()=>{ URL.revokeObjectURL(a.href); a.remove(); }, 200);
+  log("已导出 config.toml（可用于真实引擎）"); toast("config.toml 已下载");
+}
+function copyCfg(){
+  const t = $("#cfgPreview");
+  const done = ()=>toast("配置已复制到剪贴板");
+  const fallback = ()=>{ t.focus(); t.select(); document.execCommand("copy"); done(); };
+  if (navigator.clipboard && navigator.clipboard.writeText)
+    navigator.clipboard.writeText(t.value).then(done).catch(fallback);
+  else fallback();
 }
 
+/* ============================================================
+ *  三、仪表盘 UI
+ * ============================================================ */
+function fmtUptime(s){ const d=Math.floor(s/86400),h=Math.floor(s%86400/3600),m=Math.floor(s%3600/60);
+  return `${d}天${h}时${m}分`; }
+function renderCards(){
+  const pct = Math.round(stats.online/stats.channel_count*100);
+  $("#cards").innerHTML = `
+    <div class="card good"><div class="k">频道总数</div><div class="v">${stats.channel_count}</div>
+      <div class="d">分组 ${GROUPS.length} 个</div><div class="bar" style="--w:100%"></div></div>
+    <div class="card good"><div class="k">在线频道</div><div class="v">${stats.online}</div>
+      <div class="d">${pct}% 可用</div><div class="bar" style="--w:${pct}%"></div></div>
+    <div class="card warn"><div class="k">备用源运行中</div><div class="v">${stats.failover}</div>
+      <div class="d">Failover 熔断降级</div><div class="bar" style="--w:${Math.min(100,stats.failover*14)}%"></div></div>
+    <div class="card ${stats.dead?"bad":"good"}"><div class="k">故障源</div><div class="v">${stats.dead}</div>
+      <div class="d">看门狗每 ${CFG.failover.watchdogMs}ms 探测</div><div class="bar" style="--w:${stats.dead*30}%"></div></div>
+    <div class="card good"><div class="k">运行时长</div><div class="v" style="font-size:17px">${fmtUptime(stats.uptime)}</div>
+      <div class="d">FEC 已恢复 ${stats.recovered} 包</div></div>`;
+}
 function row(c){
-  const st = c.primary.status;
-  const led = st==="on" ? '<span class="led s-on"></span>在线'
-        : st==="standby" ? '<span class="led s-standby"></span>备用' : '<span class="led s-fail"></span>故障';
-  return `<tr data-id="${c.id}">
-    <td>${c.icon}</td>
+  const st=c.primary.status;
+  const led = st==="on"?'<span class="led s-on"></span>在线'
+    : st==="standby"?'<span class="led s-standby"></span>备用':'<span class="led s-fail"></span>故障';
+  return `<tr data-id="${c.id}"><td>${c.icon}</td>
     <td><span class="chname">${c.name}</span><br/>
-        <span class="mono" style="color:#5b739b">ID ${String(c.id).padStart(3,"0")}</span></td>
+      <span class="mono" style="color:#5b739b">ID ${String(c.id).padStart(3,"0")}</span></td>
     <td><span class="grp">${c.group}</span></td>
     <td>${led} <span class="mono" style="color:#5b739b">${c.primary.latency}ms</span></td>
     <td class="mono">${c.bitrate}</td>
-    <td class="mono">${c.primary.latency+ (st==="standby"?12:0)} ms</td>
-    <td class="op"><a onclick="play(${c.id})">▶ 播放</a><a onclick="switchSrc(${c.id})">切换源</a></td></tr>`;
+    <td class="mono">${c.primary.latency+(st==="standby"?12:0)} ms</td>
+    <td class="op"><a onclick="play(${c.id})">▶ 播放</a>
+      <a onclick="switchSrc(${c.id})">切换源</a></td></tr>`;
 }
-
 function renderRows(){
-  const q = $("#q").value.trim().toLowerCase();
-  const g = $("#grpF").value;
-  const list = chans.filter(c => (!g || c.group===g) && (!q || c.name.toLowerCase().includes(q) || c.epg?.some(e=>e.name.toLowerCase().includes(q))));
-  $("#rows").innerHTML = list.length ? list.map(row).join("") : `<tr><td colspan="7" class="empty">没有匹配的频道</td></tr>`;
-  $("#chCnt").textContent = `${list.length} / ${chans.length} 个`;
+  const q=$("#q").value.trim().toLowerCase(), g=$("#grpF").value;
+  const list=chans.filter(c=>(!g||c.group===g)&&(!q||c.name.toLowerCase().includes(q)));
+  $("#rows").innerHTML=list.length?list.map(row).join("")
+    :`<tr><td colspan="7" class="empty">没有匹配的频道</td></tr>`;
+  $("#chCnt").textContent=`${list.length} / ${chans.length} 个`;
 }
-
 function renderGroups(){
-  const gs = ["", ...GROUPS];
-  $("#grpF").innerHTML = gs.map(g => `<option value="${g}">${g? g : "全部分组"}</option>`).join("");
+  $("#grpF").innerHTML=["",...GROUPS].map(g=>`<option value="${g}">${g?g:"全部分组"}</option>`).join("");
 }
-
 function renderEpg(){
-  $("#epg").innerHTML = chans.slice(0,3).map(c => {
-    if (!c.epg) c.epg = epgFor(c.id);
-    const now = new Date(); const hm = now.getHours()*60 + now.getMinutes();
-    let cur = 0, pass = 0;
-    c.epg.forEach((e,idx)=>{ const [hh,mm]=e.start.split(":").map(Number); const st=hh*60+mm;
-      if (hm>=st && hm<st+120){ cur=idx; pass=Math.min(100,Math.round((hm-st)/120*100)); } });
-    const e = c.epg[cur], nxt = c.epg[cur+1] || c.epg[0];
+  $("#epg").innerHTML = chans.slice(0,3).map(c=>{
+    const now=new Date(), hm=now.getHours()*60+now.getMinutes();
+    let cur=0, pass=0;
+    c.epg.forEach((e,idx)=>{ const st=+e.start.slice(0,2)*60+ +e.start.slice(3,5);
+      if(hm>=st&&hm<st+120){ cur=idx; pass=Math.min(100,Math.round((hm-st)/120*100)); } });
+    const e=c.epg[cur], nxt=c.epg[cur+1]||c.epg[0];
     return `<div class="epg-item now"><span class="t">${e.start} - ${e.end} · 现在</span>
       <div class="n">${c.icon} ${c.name}</div><div style="color:var(--acc)">${e.name}</div>
       <div class="prog"><i style="width:${pass}%"></i></div>
       <div style="margin-top:5px;color:var(--mut);font-size:12px">接下来：${nxt.start} ${nxt.name}</div></div>`;
-  }).join("") || '<div class="empty">无 EPG</div>';
+  }).join("")||'<div class="empty">无 EPG</div>';
 }
-
 function meters(){
-  const rows = [
-    ["CPU", Math.round(24 + Math.random()*50)],
-    ["内存", Math.round(30 + Math.random()*25)],
-    ["入口带宽", Math.round(45 + Math.random()*40)],
-    ["出口带宽", Math.round(20 + Math.random()*60)],
-    ["时移写入", Math.round(10 + Math.random()*35)],
-  ];
-  $("#meters").innerHTML = rows.map(([l,v]) =>
-    `<div class="meter"><span class="lbl">${l}</span><span class="tr"><i style="width:${v}%"></i></span><span class="val">${v}%</span></div>`).join("");
+  const rows=[["CPU",24+Math.random()*50],["内存",30+Math.random()*25],
+    ["入口带宽",45+Math.random()*40],["出口带宽",20+Math.random()*60],
+    ["时移写入",10+Math.random()*35]];
+  $("#meters").innerHTML=rows.map(([l,v])=>`<div class="meter"><span class="lbl">${l}</span>
+    <span class="tr"><i style="width:${v}%"></i></span>
+    <span class="val">${Math.round(v)}%</span></div>`).join("");
 }
-
 const LOG=[];
-function log(msg, lvl="i"){
-  const t = new Date().toTimeString().slice(0,8);
-  LOG.push([t,lvl,msg]); if (LOG.length>60) LOG.shift();
-  $("#log").innerHTML = LOG.map(([ts,l,m]) =>
-    `<div><span class="ts">${ts}</span><span class="lvl-${l}">${l==="i"?"INFO":l==="w"?"WARN":"ERR "}</span> ${m}</div>`).join("");
-  $("#log").scrollTop = 1e9;
+function log(msg,lvl="i"){
+  const t=new Date().toTimeString().slice(0,8);
+  LOG.push([t,lvl,msg]); if(LOG.length>60)LOG.shift();
+  $("#log").innerHTML=LOG.map(([ts,l,m])=>`<div><span class="ts">${ts}</span>
+    <span class="lvl-${l}">${l==="i"?"INFO":l==="w"?"WARN":"ERR "}</span> ${m}</div>`).join("");
+  $("#log").scrollTop=1e9;
 }
-
 function toast(msg){
   const t=$("#toast"); t.textContent=msg; t.classList.add("show");
-  clearTimeout(t._h); t._h=setTimeout(()=>t.classList.remove("show"), 2600);
+  clearTimeout(t._h); t._h=setTimeout(()=>t.classList.remove("show"),2600);
 }
 
-/* ===================== 行为 ===================== */
+/* ---- 行为 ---- */
+function showPage(pg){
+  document.querySelectorAll(".tab").forEach(b=>b.classList.toggle("on",b.dataset.pg===pg));
+  document.querySelectorAll(".page").forEach(p=>p.classList.toggle("on",p.id==="page-"+pg));
+}
 function play(id){
-  const c = chans.find(x=>x.id===id); if(!c) return;
-  $("#player").style.display = "flex";
-  $("#pName").textContent = `${c.icon} ${c.name}`;
-  $("#pNote").innerHTML = (c.primary.status==="fail")
-    ? "⚠️ 主源故障，已自动 Failover 到备用源（演示）" : "演示模式未接入真实组播流";
-  $("#pLink").textContent = `播放地址示例：GET ${$("#base").value||"http://192.168.1.1:8080"}/stream/${c.id}`;
-  log(`▶ 频道 ${c.name} 开始播放（主源）`);
+  const c=chans.find(x=>x.id===id); if(!c)return;
+  $("#player").style.display="flex";
+  $("#pName").textContent=`${c.icon} ${c.name}`;
+  $("#pNote").innerHTML=(c.primary.status==="fail")
+    ?"⚠️ 主源故障，已自动 Failover 到备用源（演示）"
+    :"演示模式未接入真实组播流<br/><span class='mono'>端口 "+CFG.server.port
+      +" · IGMP "+CFG.network.igmp+" · FCC "+(CFG.fcc.enabled?"开":"关")+"</span>";
+  $("#pLink").textContent="播放地址示例：GET "
+    +($("#base").value||("http://"+CFG.server.bind+":"+CFG.server.port))+"/stream/"+c.id;
+  log(`▶ 频道 ${c.name} 开始播放`);
 }
 function closePlayer(){ $("#player").style.display="none"; }
-
 function switchSrc(id){
-  const c = chans.find(x=>x.id===id);
-  if (!c) return;
-  const had = c.primary.status;
-  c.primary = { status: had==="fail"?"standby": had==="standby"?"on":"standby", latency: 8+(c.id*3)%40 };
+  const c=chans.find(x=>x.id===id); if(!c)return;
+  const had=c.primary.status;
+  c.primary={status: had==="fail"?"standby":had==="standby"?"on":"standby",latency:8+(c.id*3)%40};
   renderRows(); refreshStats();
-  log(`${c.name} 手动切换源（主/备）`, "w");
+  log(`${c.name} 手动切换源（主/备）`,"w");
   toast(`${c.name}：已切换到${c.primary.status==="on"?"主源":"备用源"}`);
 }
-
 function randomFail(){
-  const on = chans.filter(c=>c.primary.status==="on");
-  const c = on[Math.floor(Math.random()*on.length)];
-  if (c){ c.primary.status="fail"; renderRows(); refreshStats();
-    log(`⚠️ 主源中断：${c.name} → 自动 Failover 至备用源`, "w");
+  const on=chans.filter(c=>c.primary.status==="on");
+  const c=on[Math.floor(Math.random()*on.length)];
+  if(c){ c.primary.status="fail"; renderRows(); refreshStats();
+    log(`⚠️ 主源中断：${c.name} → Failover 至备用源`,"w");
     toast(`${c.name} 主源故障，已启用备用源（演示）`);
   } else toast("没有可用频道用于演示故障");
 }
-
 function refreshStats(){
-  stats.online = chans.filter(c=>c.primary.status!=="fail").length;
-  stats.failover = chans.filter(c=>c.primary.status==="standby").length;
-  stats.dead = chans.filter(c=>c.primary.status==="fail").length;
-  $("#kMembers").textContent = 1 + Math.floor(Math.random()*4);
-  $("#kRecover").textContent = stats.recovered + Math.floor(Math.random()*6);
-  $("#kFcc").textContent = (Math.floor(8+Math.random()*9)) + " MB";
-  $("#kTs").textContent = (1.2 + Math.random()*0.8).toFixed(1) + " GB";
+  stats.online=chans.filter(c=>c.primary.status!=="fail").length;
+  stats.failover=chans.filter(c=>c.primary.status==="standby").length;
+  stats.dead=chans.filter(c=>c.primary.status==="fail").length;
+  $("#kMembers").textContent=1+Math.floor(Math.random()*4);
+  $("#kRecover").textContent=stats.recovered+Math.floor(Math.random()*6);
+  $("#kFcc").textContent=Math.floor(CFG.fcc.mb+Math.random()*6)+" MB";
+  $("#kTs").textContent=(1.2+Math.random()*0.8).toFixed(1)+" GB";
   renderCards();
 }
 
-/* ===================== 真实引擎接入（可选） ===================== */
+/* ---- 真实引擎接入（可选） ---- */
 async function fetchLive(){
-  const base = ($("#base").value||"").replace(/\/$/,"");
-  if (!base){ refreshAll(true); return; }
-  const tryJson = async u => { const r = await fetch(u,{signal:AbortSignal.timeout(3000)}); if(!r.ok) throw 0; return r.json(); };
-  try {
-    const [st, list] = await Promise.all([tryJson(base+"/api/status"), tryJson(base+"/api/channels")]);
-    if (st && Array.isArray(list) && list.length){ log(`已连接引擎 ${base}，频道 ${list.length} 个`); return; }
+  const base=($("#base").value||"").replace(/\/$/,"");
+  if(!base){ refreshAll(true); return; }
+  try{
+    const r=await fetch(base+"/api/status",{signal:AbortSignal.timeout(3000)});
+    if(r.ok){ log(`已连接引擎 ${base}`); return; }
     throw 0;
-  } catch {
-    toast("连接引擎失败，继续使用演示数据");
-    log(`无法连接 ${base}，回退演示模式`, "w");
-    refreshAll(true);
-  }
-}
-
-/* ===================== 定时器 / 初始化 ===================== */
-function tick(){
-  stats.uptime += 10; stats.recovered += Math.floor(Math.random()*3);
-  $("#clock").textContent = new Date().toLocaleString("zh-CN", {hour12:false});
-  renderEpg(); meters(); refreshStats();
-  if (Math.random()<0.12) log(`RTSP 桥接心跳 #${Math.floor(Math.random()*900)+100}`, Math.random()<0.9?"i":"w");
+  }catch{ toast("连接引擎失败，继续使用演示数据");
+    log(`无法连接 ${base}，回退演示模式`,"w"); refreshAll(true); }
 }
 function refreshAll(forceMock){
   renderCards(); renderRows(); renderEpg();
-  if (!forceMock) fetchLive();
+  if(!forceMock) fetchLive();
 }
 
-/* 初始化 */
-renderGroups(); chans.forEach(c=>c.epg=epgFor(c.id));
+/* ============================================================
+ *  四、定时器 / 初始化
+ * ============================================================ */
+function tick(){
+  stats.uptime+=10; stats.recovered+=Math.floor(Math.random()*3);
+  $("#clock").textContent=new Date().toLocaleString("zh-CN",{hour12:false});
+  renderEpg(); meters(); refreshStats();
+  if(Math.random()<0.12)
+    log(`RTSP 桥接心跳 #${Math.floor(Math.random()*900)+100}`,Math.random()<0.9?"i":"w");
+}
+renderGroups(); renderCfg(); renderCards(); renderRows(); renderEpg();
 log("OmniIPTV Engine 控制台 Demo 已启动（离线模拟）");
-log("QoS：JitterBuffer 正常 · FEC 列/行矩阵就绪 · FCC GOP 缓存已分配");
+log("当前设置："+CFG.server.bind+":"+CFG.server.port+" · Jitter="+CFG.qos.jbMax
+  +" · FEC="+(CFG.qos.fec?"开":"关")+" · FCC="+CFG.fcc.mb+"MB · 时移="+(CFG.ts.enabled?"开":"关"));
 refreshAll();
-setInterval(tick, 5000);
+setInterval(tick,5000);
 </script>
 </body>
 </html>
