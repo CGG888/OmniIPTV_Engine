@@ -652,10 +652,13 @@
         <div style="padding:4px 14px 14px">
           <div style="font-weight:600;font-size:12px;color:var(--acc);margin:8px 0 2px">▍IGMP 组播上游（rtp://接口@组播地址:端口）</div>
           <div id="if_igmp"></div>
-          <div style="font-weight:600;font-size:12px;color:var(--acc);margin:12px 0 2px">▍RTSP 上游桥接（PLTV 取流 / 时移回看源，经本机 :554 对外）</div>
+          <div style="font-weight:600;font-size:12px;color:var(--acc);margin:12px 0 2px">▍上游 RTSP 接口（PLTV 桥接 / 时移回看源）</div>
           <div id="if_rtsp"></div>
-          <div style="font-weight:600;font-size:12px;color:var(--acc);margin:12px 0 2px">▍HTTP 上游代理（引擎代客户端拉流：FLV/TS/HLS，带连接缓存）</div>
+          <div style="font-weight:600;font-size:12px;color:var(--acc);margin:12px 0 2px">▍上游 HTTP 代理接口（引擎代客户端拉流：FLV/TS/HLS）</div>
           <div id="if_http"></div>
+          <div style="font-weight:600;font-size:12px;color:var(--acc);margin:12px 0 2px">▍上游 FCC 快刷接口（向运营商请求 GOP 关键帧快照）</div>
+          <div id="if_fcc"></div>
+          <div class="desc" style="padding-top:4px">上述 RTSP / HTTP / FCC 上游地址在「⚙ 设置 → 网络」中配置与启停，改动即时反映到这里。</div>
         </div>
       </div>
       <div class="side" style="gap:12px">
@@ -726,7 +729,9 @@ let stats={ channel_count:chans.length, online:chans.filter(c=>c.primary.status!
  * ============================================================ */
 const DEFAULTS = {
   server:{ bind:"0.0.0.0", port:8080, cors:true, rate:100 },
-  network:{ ttl:64, recvMb:16, iface:"eth2", igmp:"v3", joinMs:10000, leaveMs:10000, fallback:true },
+  network:{ ttl:64, recvMb:16, iface:"eth2", igmp:"v3", joinMs:10000, leaveMs:10000, fallback:true,
+    rtspEn:true, rtspUrl:"rtsp://10.12.0.11:554", httpEn:true, httpUrl:"http://edge.example.com",
+    fccEn:true, fccUrl:"http://10.10.0.5:8088/fcc" },
   splice:{ enabled:true, pipeKb:1024, bufKb:4096 },
   qos:{ jbMax:32, jbWatchdog:40, fec:true, portL:8002, portD:8004, rows:4, cols:20, winMs:30 },
   fcc:{ enabled:true, mb:4, patpmt:true },
@@ -762,14 +767,20 @@ const SECTIONS = [
    {k:"port", l:"端口 port", t:"number"},
    {k:"cors", l:"允许 CORS cors_enabled", t:"chk"},
    {k:"rate", l:"限流 (次/分/IP) rate_limit_rpm", t:"number"}]},
- { t:"网络·组播 [network]", p:"[network] / [network.igmp]", g:[
+ { t:"网络 [network]", p:"[network] + [network.upstream]", g:[
    {k:"ttl", l:"组播 TTL multicast_ttl", t:"number"},
    {k:"recvMb", l:"接收缓冲 (MB) multicast_recv_buffer_mb", t:"number"},
    {k:"iface", l:"组播接口 multicast_interface", t:"text"},
    {k:"igmp", l:"IGMP 版本 igmp_version", t:"sel", o:["v3","v2"]},
    {k:"joinMs", l:"IGMP join 延迟 (ms)", t:"number"},
    {k:"leaveMs", l:"IGMP leave 延迟 (ms)", t:"number"},
-   {k:"fallback", l:"v3 失败自动回退 v2 (auto_fallback)", t:"chk"}]},
+   {k:"fallback", l:"v3 失败自动回退 v2 (auto_fallback)", t:"chk"},
+   {k:"rtspEn", l:"启用 上游 RTSP 接口（PLTV 桥接/时移源）", t:"chk"},
+   {k:"rtspUrl", l:"上游 RTSP 服务 rtsp_upstream", t:"text"},
+   {k:"httpEn", l:"启用 上游 HTTP 代理接口", t:"chk"},
+   {k:"httpUrl", l:"上游 HTTP 服务 http_upstream", t:"text"},
+   {k:"fccEn", l:"启用 上游 FCC 快刷接口", t:"chk"},
+   {k:"fccUrl", l:"上游 FCC 服务 fcc_upstream", t:"text"}]},
  { t:"零拷贝转发 [splice]", p:"[splice]", g:[
     {k:"enabled", l:"启用零拷贝 splice()（关闭 → 用户态缓冲拷贝）", t:"chk"},
    {k:"pipeKb", l:"管道容量 pipe_capacity_kb (KB)", t:"number"},
@@ -824,6 +835,9 @@ const CFG_MAP = [
   ["network",            "network",  {multicast_ttl:"ttl", multicast_recv_buffer_mb:"recvMb",
     multicast_interface:"iface", igmp_version:"igmp",
     igmp_join_delay_ms:"joinMs", igmp_leave_delay_ms:"leaveMs"}],
+  ["network.upstream",   "network",  {rtsp_enabled:"rtspEn", rtsp_upstream:"rtspUrl",
+    http_proxy_enabled:"httpEn", http_proxy_upstream:"httpUrl",
+    fcc_enabled:"fccEn", fcc_upstream:"fccUrl"}],
   ["network.igmp",       "network",  {auto_fallback:"fallback"}],
   ["splice",             "splice",   {enabled:"enabled", pipe_capacity_kb:"pipeKb", write_buffer_size_kb:"bufKb"}],
   ["qos",                "qos",      {jitter_buffer_max:"jbMax", jitter_buffer_watchdog_ms:"jbWatchdog",
@@ -1666,12 +1680,30 @@ function ifaceRender(){
     const st=c.primary.status==="fail"?"fail":c.primary.status==="standby"?"dim":"on";
     ig.push(upRow(`rtp://${CFG.network.iface||"eth2"}@239.${66+i}.0.${100+i}:5140`, c.name, st)); }
   $("#if_igmp").innerHTML=ig.join("");
-  $("#if_rtsp").innerHTML=["cctv1","cctv5","hunantv"].map((n,i)=>
-    upRow(`rtsp://10.12.0.${11+i}:554/live/${n}`, n.toUpperCase(), i===1?"dim":"on")).join("")
-    + `<div class="desc" style="padding-top:6px">引擎以 RTSP 桥接接入运营商 PLTV 源，供时移回看（rtsp_bridge 模式下经本机 RTSP :554 对外桥接）。</div>`;
-  $("#if_http").innerHTML=chans.slice(0,4).map((c,i)=>
-    upRow(`http://edge.example${i%3+1}.com/live/${c.name.replace(/[^A-Za-z0-9]/g,"")}.flv`,
-      "代理缓存命中 "+(70+i*5)+"%", i===2?"fail":"on")).join("");
+  // 上游接入（RTSP / HTTP / FCC 地址与开关来自 ⚙设置 → 网络）
+  const nw=CFG.network||{};
+  const rtspBase=(nw.rtspUrl||"").replace(/\/$/,"");
+  const httpBase=(nw.httpUrl||"").replace(/\/$/,"");
+  const fccBase=(nw.fccUrl||"").replace(/\/$/,"");
+  const offRow=t=>`<div class="uprow"><span class="u" style="color:var(--mut)">${t}</span></div>`;
+  $("#if_rtsp").innerHTML = nw.rtspEn && rtspBase
+    ? ["cctv1","cctv5","hunantv"].map((n,i)=>
+        upRow(`${rtspBase}/live/${n}`, n.toUpperCase(), i===1?"dim":"on")).join("")
+      + `<div class="desc" style="padding-top:6px">PLTV 桥接/时移回看源：上游 rtsp_upstream（设置中可改地址与启停）。</div>`
+    : offRow("上游 RTSP 接口未启用 —— 到 ⚙ 设置 → 网络 开启 rtsp_enabled 并填写 rtsp_upstream");
+  $("#if_http").innerHTML = nw.httpEn && httpBase
+    ? chans.slice(0,4).map((c,i)=>
+        upRow(`${httpBase}/live/${c.name.replace(/[^A-Za-z0-9]/g,"")}.flv`,
+          "代理缓存命中 "+(70+i*5)+"%", i===2?"fail":"on")).join("")
+      + `<div class="desc" style="padding-top:6px">上游 HTTP 代理：http_upstream（设置中可改地址与启停）。</div>`
+    : offRow("上游 HTTP 代理接口未启用 —— 到 ⚙ 设置 → 网络 开启 http_proxy_enabled");
+  $("#if_fcc").innerHTML = nw.fccEn && fccBase
+    ? upRow(`${fccBase}/switch/{channel}`, "GOP 快照命中 ~12ms", "on")
+      + `<div class="desc" style="padding-top:6px">引擎向该 FCC 服务请求关键帧快照用于极速切台（设置 → 网络 fcc_upstream）。</div>`
+    : offRow("上游 FCC 接口未启用 —— 到 ⚙ 设置 → 网络 开启 fcc_enabled");
+  const activeCls = 1 + (nw.rtspEn&&rtspBase?1:0) + (nw.httpEn&&httpBase?1:0) + (nw.fccEn&&fccBase?1:0);
+  $("#if_src").textContent = activeCls+" 类";
+  const sd=$("#if_src").nextElementSibling; if(sd) sd.textContent="IGMP 组播 / RTSP / HTTP / FCC";
   // 对外服务
   const cards=[
     {n:"HTTP 直播服务", p:"HTTP · TS/FLV", on:1,
