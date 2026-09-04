@@ -7,9 +7,12 @@ use axum::{
     http::StatusCode,
     response::{IntoResponse, Json},
 };
+use bytes::Bytes;
+use futures_util::stream;
 use serde::Serialize;
 use serde_json::{json, Value};
 use std::{collections::HashMap, net::Ipv4Addr, sync::Arc};
+use tokio::io::AsyncReadExt;
 
 use super::state::AppState;
 use super::m3u_exporter::parse_m3u;
@@ -525,17 +528,13 @@ pub async fn rtsp_proxy(
 /// Stream RTSP over TCP to HTTP client
 /// RTSP interleaves RTP packets with 0x24 '$' marker byte
 fn stream_rtsp_tcp(tcp: tokio::net::TcpStream) -> axum::body::Body {
-    use bytes::Bytes;
-    use futures_util::stream;
-
-    // Spawn task to handle the streaming
     let tcp = Arc::new(tokio::sync::Mutex::new(tcp));
 
     axum::body::Body::from_stream(stream::unfold(tcp, |tcp| async move {
         let mut buf = vec![0u8; 65536];
-        let mut tcp = tcp.lock().await;
+        let mut guard = tcp.lock().await;
 
-        match tcp.read(&mut buf).await {
+        match guard.read(&mut buf).await {
             Ok(0) => None, // Connection closed
             Ok(n) => {
                 // RTSP TCP interleaved format: 0x24 '$' followed by channel (1 byte) and length (2 bytes)
@@ -546,7 +545,7 @@ fn stream_rtsp_tcp(tcp: tokio::net::TcpStream) -> axum::body::Body {
                 while offset < n {
                     if buf[offset] == 0x24 && offset + 4 < n {
                         // Interleaved packet marker
-                        let channel = buf[offset + 1] as usize;
+                        let _channel = buf[offset + 1] as usize;
                         let len = (u16::from(buf[offset + 2]) << 8 | u16::from(buf[offset + 3])) as usize;
 
                         if offset + 4 + len <= n {
@@ -559,10 +558,12 @@ fn stream_rtsp_tcp(tcp: tokio::net::TcpStream) -> axum::body::Body {
                             break;
                         }
                     } else {
-                        // Non-interleaved data, skip it ( RTSP responses)
+                        // Non-interleaved data, skip it (RTSP responses)
                         break;
                     }
                 }
+
+                drop(guard); // Release lock before returning
 
                 if output.is_empty() {
                     // No payload extracted, might be RTSP control data
@@ -634,26 +635,25 @@ pub async fn http_proxy(
 
 /// Stream HTTP response to client
 fn stream_http_response(tcp: tokio::net::TcpStream) -> axum::body::Body {
-    use bytes::Bytes;
-    use futures_util::stream;
-
     let tcp = Arc::new(tokio::sync::Mutex::new(tcp));
 
     axum::body::Body::from_stream(stream::unfold(tcp, |tcp| async move {
         let mut buf = vec![0u8; 65536];
-        let mut tcp = tcp.lock().await;
+        let mut guard = tcp.lock().await;
 
-        match tcp.read(&mut buf).await {
+        match guard.read(&mut buf).await {
             Ok(0) => None,
             Ok(n) => {
                 // Skip HTTP headers - look for \r\n\r\n
-                let mut data_start = 0;
+                let mut data_start: usize = 0;
                 for i in 0..n.saturating_sub(3) {
                     if buf[i] == b'\r' && buf[i+1] == b'\n' && buf[i+2] == b'\r' && buf[i+3] == b'\n' {
                         data_start = i + 4;
                         break;
                     }
                 }
+
+                drop(guard); // Release lock before returning
 
                 if data_start < n {
                     Some((Ok(Bytes::copy_from_slice(&buf[data_start..n])), tcp))
