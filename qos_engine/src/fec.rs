@@ -161,6 +161,19 @@ struct MatrixWindow {
     pending_decodes: VecDeque<DecodeJob>,
     /// Statistics
     stats: FecStats,
+    // ---- FIFO key queues for bounded memory (eviction) ----
+    /// Insertion order of media packets, used to evict oldest first.
+    media_order: VecDeque<u16>,
+    /// Insertion order of column FEC packets.
+    column_fec_order: VecDeque<u16>,
+    /// Insertion order of row FEC packets.
+    row_fec_order: VecDeque<u16>,
+    /// Max buffered media packets (~2 matrix windows: 2 * L * D).
+    media_capacity: usize,
+    /// Max buffered column FEC packets (~2 * D).
+    column_fec_capacity: usize,
+    /// Max buffered row FEC packets (~2 * L).
+    row_fec_capacity: usize,
 }
 
 #[derive(Debug)]
@@ -185,13 +198,27 @@ impl MatrixWindow {
             row_fec_buffer: HashMap::new(),
             pending_decodes: VecDeque::new(),
             stats: FecStats::default(),
+            media_order: VecDeque::new(),
+            column_fec_order: VecDeque::new(),
+            row_fec_order: VecDeque::new(),
+            // Bound each buffer at ~two full matrix windows so a stalled or
+            // malicious stream cannot grow memory without limit.
+            media_capacity: l.saturating_mul(d).saturating_mul(2).max(16),
+            column_fec_capacity: d.saturating_mul(2).max(8),
+            row_fec_capacity: l.saturating_mul(2).max(8),
         }
     }
 
     /// Add a media packet to the buffer
     pub fn add_media_packet(&mut self, seq_num: u16, data: Bytes) {
+        let is_new = !self.media_buffer.contains_key(&seq_num);
         self.media_buffer.insert(seq_num, (data, Instant::now()));
         self.stats.media_packets += 1;
+
+        if is_new {
+            self.media_order.push_back(seq_num);
+            self.evict_oldest(&mut self.media_buffer, &mut self.media_order, self.media_capacity);
+        }
 
         // Check if we can recover any packets now
         self.try_recover_for_seq(seq_num);
@@ -199,14 +226,49 @@ impl MatrixWindow {
 
     /// Add a column FEC packet
     pub fn add_column_fec(&mut self, sn: u16, data: Bytes) {
+        let is_new = !self.column_fec_buffer.contains_key(&sn);
         self.column_fec_buffer.insert(sn, data);
         self.stats.column_fec_packets += 1;
+
+        if is_new {
+            self.column_fec_order.push_back(sn);
+            self.evict_oldest(
+                &mut self.column_fec_buffer,
+                &mut self.column_fec_order,
+                self.column_fec_capacity,
+            );
+        }
     }
 
     /// Add a row FEC packet
     pub fn add_row_fec(&mut self, sn: u16, data: Bytes) {
+        let is_new = !self.row_fec_buffer.contains_key(&sn);
         self.row_fec_buffer.insert(sn, data);
         self.stats.row_fec_packets += 1;
+
+        if is_new {
+            self.row_fec_order.push_back(sn);
+            self.evict_oldest(&mut self.row_fec_buffer, &mut self.row_fec_order, self.row_fec_capacity);
+        }
+    }
+
+    /// Drop oldest entries (FIFO) until `buf` holds at most `capacity`.
+    /// Guards against unbounded growth; the recovery logic itself is
+    /// unchanged — only entries past the window budget are discarded.
+    fn evict_oldest<T>(
+        &mut self,
+        buf: &mut HashMap<u16, T>,
+        order: &mut VecDeque<u16>,
+        capacity: usize,
+    ) {
+        while buf.len() > capacity {
+            match order.pop_front() {
+                Some(oldest) => {
+                    buf.remove(&oldest);
+                }
+                None => break, // order queue desynced; avoid infinite loop
+            }
+        }
     }
 
     /// Try to recover packets using FEC
@@ -475,5 +537,39 @@ mod tests {
         assert!(buffer.get_column(100).is_some());
         assert!(buffer.get_row(200).is_some());
         assert!(buffer.get_column(99).is_none());
+    }
+
+    #[test]
+    fn matrix_window_bounds_memory_with_fifo_eviction() {
+        // L=2, D=2 => media_capacity = 2*2*2 = 8, col/row capacity = 4.
+        let mut w = MatrixWindow::new(2, 2);
+        assert_eq!(w.media_capacity, 8);
+        assert_eq!(w.column_fec_capacity, 4);
+
+        // Inject far more media packets than the window budget. The buffer
+        // must stay bounded (oldest evicted FIFO) instead of growing forever.
+        for seq in 0..100u16 {
+            w.add_media_packet(seq, Bytes::from(vec![seq as u8; 8]));
+        }
+        assert!(
+            w.media_buffer.len() <= w.media_capacity,
+            "media buffer must stay bounded, got {}",
+            w.media_buffer.len()
+        );
+        assert_eq!(w.media_buffer.len(), w.media_capacity);
+
+        // Oldest seq (0) evicted; newest retained.
+        assert!(w.media_buffer.contains_key(&99));
+        assert!(!w.media_buffer.contains_key(&0));
+
+        // Column/row FEC buffers are bounded the same way.
+        for sn in 0..100u16 {
+            w.add_column_fec(sn, Bytes::from(vec![1u8; 8]));
+            w.add_row_fec(sn, Bytes::from(vec![1u8; 8]));
+        }
+        assert!(w.column_fec_buffer.len() <= w.column_fec_capacity);
+        assert!(w.row_fec_buffer.len() <= w.row_fec_capacity);
+        assert!(!w.column_fec_buffer.contains_key(&0));
+        assert!(w.column_fec_buffer.contains_key(&99));
     }
 }
