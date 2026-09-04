@@ -145,14 +145,23 @@ pub async fn stream_channel(
     use futures_util::stream;
     use omni_core_network::igmp::create_multicast_socket;
 
-    // Get multicast config
-    let multicast_cfg = {
+    // Get multicast config (parsed from the channel's rtp:// URL), then apply
+    // network-level overrides from [network] settings: recv buffer, TTL, and the
+    // default interface when the URL did not specify `rtp://<iface>@...`.
+    let mut multicast_cfg = {
         let channels = state.channel_manager.read().await.get_channels().await;
         let channel = channels.iter().find(|c| c.id == channel_id)
             .ok_or_else(|| ApiResponse::<Value>::error("Channel not found"))?;
         channel.get_multicast_config()
             .ok_or_else(|| ApiResponse::<Value>::error("Failed to get multicast config"))?
     };
+
+    let net = &state.settings.network;
+    multicast_cfg.recv_buffer_size = net.recv_buffer_size_bytes();
+    multicast_cfg.multicast_ttl = net.multicast_ttl;
+    if multicast_cfg.interface_name.is_none() {
+        multicast_cfg.interface_name = net.multicast_interface.clone();
+    }
 
     let udp_socket = create_multicast_socket(&multicast_cfg)
         .map_err(|e| ApiResponse::<Value>::error(format!("Failed to join multicast: {}", e)))?;
@@ -191,6 +200,7 @@ pub async fn stream_channel(
 
 /// GET /rtp/:addr - Direct RTP proxy without database (e.g. /rtp/239.77.0.119:5146)
 pub async fn rtp_proxy(
+    State(state): State<Arc<AppState>>,
     Path(addr): Path<String>,
 ) -> Result<axum::response::Response, ApiResponse<Value>> {
     use axum::body::Body;
@@ -206,13 +216,16 @@ pub async fn rtp_proxy(
     let port: u16 = port_str.parse()
         .map_err(|_| ApiResponse::<Value>::error("Invalid port"))?;
 
+    // Build multicast config from [network] settings (replaces the former
+    // hardcoded eth2 / 16MB / TTL 64).
+    let net = &state.settings.network;
     let config = omni_core_network::MulticastConfig {
         multicast_ip,
         port,
         interface_ip: Ipv4Addr::new(0, 0, 0, 0),
-        interface_name: Some("eth2".to_string()),
-        recv_buffer_size: 16 * 1024 * 1024,
-        multicast_ttl: 64,
+        interface_name: net.multicast_interface.clone(),
+        recv_buffer_size: net.recv_buffer_size_bytes(),
+        multicast_ttl: net.multicast_ttl,
     };
 
     let udp_socket = create_multicast_socket(&config)

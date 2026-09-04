@@ -6,6 +6,7 @@ use std::sync::Arc;
 use tokio::sync::RwLock;
 use omni_core_logic::channel_manager::{FailoverOrchestrator, Channel, ChannelSource, SourceHealth};
 use omni_core_logic::epg_matcher::EpgMatcher;
+use omni_core_logic::settings::Settings;
 use omni_core_logic::timeshift::TimeshiftRouter;
 use sqlx::{Sqlite, Pool};
 
@@ -13,6 +14,8 @@ use sqlx::{Sqlite, Pool};
 pub struct AppState {
     /// Database connection pool (SQLite)
     pub db: Pool<Sqlite>,
+    /// Loaded configuration (shared, read-only at runtime)
+    pub settings: Arc<Settings>,
     /// Channel manager with failover
     pub channel_manager: Arc<RwLock<FailoverOrchestrator>>,
     /// EPG matcher
@@ -24,17 +27,30 @@ pub struct AppState {
 }
 
 impl AppState {
-    pub async fn new(db: Pool<Sqlite>) -> Self {
-        let channel_manager = Arc::new(RwLock::new(FailoverOrchestrator::new(omni_core_logic::channel_manager::FailoverConfig::default())));
+    pub async fn new(db: Pool<Sqlite>, settings: Arc<Settings>) -> Self {
+        // Wire [failover] / [epg] / [timeshift] from the loaded settings instead
+        // of each subsystem's Default.
+        let channel_manager = Arc::new(RwLock::new(FailoverOrchestrator::new(
+            settings.failover.clone(),
+        )));
+        let epg_matcher = Arc::new(RwLock::new(EpgMatcher::new(
+            settings.epg.to_epg_matcher_config(),
+        )));
+        // validate() already ran during Settings::parse, so this is Ok in
+        // practice; unwrap_or_default() is a defensive fallback.
+        let timeshift_router = Arc::new(RwLock::new(TimeshiftRouter::new(
+            settings.timeshift.to_timeshift_config().unwrap_or_default(),
+        )));
 
         // Load channels from database into memory
         load_channels_from_db(&db, &channel_manager).await;
 
         Self {
             db,
+            settings,
             channel_manager,
-            epg_matcher: Arc::new(RwLock::new(EpgMatcher::default())),
-            timeshift_router: Arc::new(RwLock::new(TimeshiftRouter::default())),
+            epg_matcher,
+            timeshift_router,
             start_time: std::time::Instant::now(),
         }
     }
