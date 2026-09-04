@@ -34,15 +34,15 @@ on:
   workflow_dispatch:
     inputs:
       profile:
-        description: '架构组合：tag 默认 core，main push 默认 ci'
+        description: '架构组合（⚠️ 当前 ALL_TARGETS 仅启用 amd64，其他组合暂等同 amd64）'
         type: choice
         required: true
-        default: core
+        default: amd64
         options:
-          - core     # amd64 + x86_32 + arm64 + armv7 + armv6
-          - full     # core + armv5
-          - ci       # amd64 + arm64 + armv7（快速验证/日常产物）
-          - amd64    # 仅 amd64
+          - amd64    # 当前唯一启用
+          - core     # amd64 + x86_32 + arm64 + armv7 + armv6（恢复中）
+          - full     # core + armv5（恢复中）
+          - ci       # amd64 + arm64 + armv7（恢复中）
 
 permissions:
   contents: write
@@ -75,13 +75,15 @@ jobs:
         run: |
           set -euo pipefail
 
+          # ⚠️ 临时状态：先只编译 amd64。验证通过后把下方注释掉的条目
+          #    移回 ALL_TARGETS 数组即可恢复对应架构（注意保持 JSON 逗号）。
+          #   {"label":"x86_32","triple":"i686-unknown-linux-musl"},
+          #   {"label":"arm64","triple":"aarch64-unknown-linux-musl"},
+          #   {"label":"armv7","triple":"armv7-unknown-linux-musleabihf"},
+          #   {"label":"armv6","triple":"arm-unknown-linux-musleabihf"},
+          #   {"label":"armv5","triple":"armv5te-unknown-linux-musleabi"},
           ALL_TARGETS='[
-            {"label":"amd64","triple":"x86_64-unknown-linux-musl"},
-            {"label":"x86_32","triple":"i686-unknown-linux-musl"},
-            {"label":"arm64","triple":"aarch64-unknown-linux-musl"},
-            {"label":"armv7","triple":"armv7-unknown-linux-musleabihf"},
-            {"label":"armv6","triple":"arm-unknown-linux-musleabihf"},
-            {"label":"armv5","triple":"armv5te-unknown-linux-musleabi"}
+            {"label":"amd64","triple":"x86_64-unknown-linux-musl"}
           ]'
 
           PROFILE_IN="${{ inputs.profile }}"

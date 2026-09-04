@@ -92,10 +92,13 @@ OmniIPTV Engine 是一款面向家庭/小型商业场景的 IPTV 智能网关系
 
 架构组合（`workflow_dispatch` 的 `profile` 参数）：
 
-- `ci`：amd64 + arm64 + armv7 —— push main 时自动构建并上传 artifact
-- `core`：amd64 + x86_32 + arm64 + armv7 + armv6 —— **push `v*` tag 的默认组合**，自动发 Release
-- `full`：core + armv5 —— 手动选择，覆盖最全
-- `amd64`：仅 amd64，快速验证
+> ⚠️ **当前临时状态：仅启用 amd64 编译**（`release.yml` 的 `ALL_TARGETS`
+> 中其余架构已注释，验证通过后取消注释即可恢复）。下表为完整设计。
+
+- `amd64`：仅 amd64（当前唯一生效）
+- `ci`：amd64 + arm64 + armv7 —— push main 时自动构建并上传 artifact（恢复中）
+- `core`：amd64 + x86_32 + arm64 + armv7 + armv6 —— **push `v*` tag 的默认组合**，自动发 Release（恢复中）
+- `full`：core + armv5 —— 手动选择，覆盖最全（恢复中）
 
 > ⚠️ 为什么没有 mips/mipsel/mips64（老款 ramips/ath79 等路由器）：
 > Rust stable 已不再为 MIPS 目标提供预编译 std（`rustup target add mips*-unknown-linux-musl`
