@@ -228,6 +228,100 @@
   .sec.collapsed .field { display:none; }
   .sec .grid { display:block; }
 
+  /* ================= 功能展示页通用 ================= */
+  .feat { padding:14px 20px; display:flex; flex-direction:column; gap:12px; }
+  .cols2 { display:grid; grid-template-columns:1fr 1fr; gap:12px; }
+  .cols3 { display:grid; grid-template-columns:repeat(3,1fr); gap:12px; }
+  @media (max-width:1100px){ .cols2,.cols3{grid-template-columns:1fr;} }
+  .statrow { display:flex; gap:10px; flex-wrap:wrap; }
+  .mini { background:var(--panel); border:1px solid var(--line); border-radius:10px;
+    padding:10px 14px; min-width:150px; flex:1; }
+  .mini .mk { font-size:11px; color:var(--mut); }
+  .mini .mv { font-size:20px; font-weight:700; font-variant-numeric:tabular-nums; }
+  .mini .md { font-size:11px; color:var(--mut); }
+  .mini.ok .mv{color:var(--ok)} .mini.warn .mv{color:var(--warn)} .mini.bad .mv{color:var(--bad)}
+  .desc { font-size:12px; color:var(--mut); padding:2px 2px 0; }
+  .feat table td, .feat table th { font-size:12.5px; }
+  .tag2 { font-size:10px; border-radius:4px; padding:1px 6px; margin-left:6px;
+    background:#122440; color:var(--acc); border:1px solid var(--line); vertical-align:1px; }
+  .num-big{font-size:26px;font-weight:700;font-variant-numeric:tabular-nums}
+  .slider { width:100%; accent-color:var(--acc); }
+
+  /* FEC 矩阵 */
+  .mat { display:grid; gap:3px; }
+  .cell { border-radius:3px; height:16px; font-size:0; position:relative; }
+  .cell.got{background:#16344a;border:1px solid #1f4d6b}
+  .cell.lost{background:#3a1420;border:1px solid #6b1f2f}
+  .cell.recovered{background:var(--ok);box-shadow:0 0 6px var(--ok)}
+  .cell.fec{background:#241e47;border:1px dashed #4c3f8f}
+  .mlegend{display:flex;gap:14px;flex-wrap:wrap;font-size:11px;color:var(--mut);margin-top:8px}
+  .mlegend i{display:inline-block;width:12px;height:12px;border-radius:3px;margin-right:5px;vertical-align:-2px}
+
+  /* GOP / 切台 */
+  .gop{position:relative;height:46px;border-radius:8px;overflow:hidden;
+    background:repeating-linear-gradient(90deg,#101d33 0 14px,#0c1526 14px 16px)}
+  .gop .ifrm{position:absolute;top:0;bottom:0;width:4px;background:var(--acc);
+    box-shadow:0 0 8px var(--acc)}
+  .gop .mark{position:absolute;top:-4px;bottom:-4px;width:2px;background:var(--warn)}
+  .gop .prog{position:absolute;top:46px;left:0;height:3px;background:var(--ok)}
+
+  /* 时间轴 */
+  .tl { position:relative; height:64px; background:#0c1424; border:1px solid var(--line);
+    border-radius:8px; overflow:hidden; }
+  .tl .seg{position:absolute;top:0;bottom:0;border-right:1px solid #16223a;
+    display:flex;align-items:center;padding:0 6px;font-size:10px;color:var(--txt);overflow:hidden;
+    white-space:nowrap}
+  .tl .now{position:absolute;top:-3px;bottom:-3px;width:2px;background:var(--warn);
+    box-shadow:0 0 8px var(--warn)}
+  .tl .pb{position:absolute;top:0;bottom:0;width:2px;background:var(--acc);cursor:ew-resize;
+    box-shadow:0 0 8px var(--acc)}
+  .tick { margin-top:4px; font-size:10px; color:#5b739b; font-family:var(--mono);
+    display:flex; justify-content:space-between; }
+
+  /* 熔断状态机 */
+  .cb { display:flex; align-items:center; gap:10px; padding:10px 14px; }
+  .cb .node { border:2px solid var(--line); border-radius:10px; padding:8px 14px; text-align:center;
+    font-size:12px; min-width:104px; }
+  .cb .node.on { border-color:var(--ok); background:#0f2c22; color:var(--ok); }
+  .cb .node.hot { border-color:var(--bad); background:#33141c; color:var(--bad); }
+  .cb .node.warm { border-color:var(--warn); background:#2e2408; color:var(--warn); }
+  .cb .arrow { color:#5b739b; font-size:16px; }
+  .fails .dot2 { display:inline-block; width:10px; height:10px; border-radius:50%;
+    margin-right:8px; vertical-align:-1px; }
+  .fails .dot2.g { background:#26344f; } .fails .dot2.r { background:var(--bad); }
+  .fails .dot2.h { background:var(--warn); }
+
+  /* 源链 */
+  .srcrow { display:flex; align-items:center; gap:10px; padding:8px 12px;
+    border-bottom:1px solid #131f33; flex-wrap:wrap; }
+  .srcrow .nm { width:150px; font-weight:600; }
+  .chips { display:flex; gap:6px; flex-wrap:wrap; }
+  .chips .c1 { font-size:11px; padding:3px 9px; border-radius:20px; border:1px solid var(--line); }
+  .c1.active{background:#0f2c22;border-color:var(--ok);color:var(--ok)}
+  .c1.bk{background:#241e47;border-color:#4c3f8f;color:#b8a7ff}
+  .c1.dead{background:#33141c;border-color:var(--bad);color:var(--bad)}
+
+  /* EPG 对齐 */
+  .matchrow td .raw{color:var(--txt)}
+  .score{font-family:var(--mono)}
+  .bconf{font-size:10px;padding:2px 8px;border-radius:10px}
+  .bconf.high{background:#0f2c22;color:var(--ok)}
+  .bconf.mid{background:#2e2408;color:var(--warn)}
+  .bconf.low{background:#33141c;color:var(--bad)}
+
+  /* API */
+  .ep { border:1px solid var(--line); border-radius:10px; overflow:hidden; }
+  .ep .hd { display:flex; align-items:center; gap:10px; padding:8px 14px;
+    background:var(--panel2); border-bottom:1px solid var(--line); }
+  .mth { font-size:11px; font-weight:700; padding:2px 8px; border-radius:5px;
+    font-family:var(--mono); }
+  .mth.get{background:#0f2c22;color:var(--ok)} .mth.post{background:#2e2408;color:var(--warn)}
+  .mth.ws{background:#241e47;color:#b8a7ff}
+  .ep .bd { padding:10px 14px; }
+  .ep .bd code { font-family:var(--mono); font-size:12px; color:var(--acc); word-break:break-all; }
+  .jresp { font-family:var(--mono); font-size:11px; background:#0a111f; border-radius:8px;
+    padding:10px; margin-top:8px; white-space:pre-wrap; max-height:180px; overflow:auto; }
+
   #player{display:none;position:fixed;inset:0;background:#000a;backdrop-filter:blur(3px);
     z-index:50;align-items:center;justify-content:center}
   #player .box{width:min(860px,94vw);background:var(--panel);border:1px solid var(--line);
@@ -249,6 +343,11 @@
   <div class="logo">Omni<b>IPTV</b> Engine <span class="tag">控制台 Demo v0.1.0</span></div>
   <nav class="nav">
     <button class="tab on" data-pg="dash" onclick="showPage('dash')">仪表盘</button>
+    <button class="tab" data-pg="qos" onclick="showPage('qos')">QoS·FEC</button>
+    <button class="tab" data-pg="ts" onclick="showPage('ts')">时移回看</button>
+    <button class="tab" data-pg="fo" onclick="showPage('fo')">多源容错</button>
+    <button class="tab" data-pg="epgx" onclick="showPage('epgx')">EPG 对齐</button>
+    <button class="tab" data-pg="api" onclick="showPage('api')">API</button>
     <button class="tab" data-pg="cfg" onclick="showPage('cfg')">⚙ 设置</button>
   </nav>
   <div class="pill"><span class="dot"></span><span id="modeTxt">演示模式（模拟数据）</span></div>
@@ -323,6 +422,170 @@
         <span class="st ok" id="cfgStatus">未修改</span>
       </div>
     </aside>
+  </div>
+</section>
+
+<!-- ================= QoS · FEC ================= -->
+<section class="page" id="page-qos">
+  <div class="feat">
+    <div class="desc">RTP Jitter Buffer · SMPTE 2022-1 双向 FEC（列 8002 / 行 8004）· FCC GOP 快刷 —— 均为模拟演示。
+      矩阵单元格 = 一个 RTP 媒体包：<span style="color:var(--ok)">绿=被 FEC 恢复</span>、<span style="color:var(--bad)">红=丢失</span>、蓝描边=FEC 包。</div>
+    <div class="statrow">
+      <div class="mini ok"><div class="mk">FEC 列/行恢复包</div><div class="mv" id="q_recover">0</div><div class="md" id="q_lost">本窗丢失 0</div></div>
+      <div class="mini warn"><div class="mk">Jitter 乱序重排</div><div class="mv" id="q_reorder">0</div><div class="md">RFC1982 序号处理</div></div>
+      <div class="mini"><div class="mk">抖动缓冲深度</div><div class="mv" id="q_depth">32</div><div class="md">来自设置 [qos]</div></div>
+      <div class="mini"><div class="mk">FCC 命中 → 出画</div><div class="mv" id="q_fcc">12ms</div><div class="md">传统等待下一次 I 帧</div></div>
+    </div>
+    <div class="cols2">
+      <div class="panel">
+        <h3>FEC 矩阵窗口（L×D = 来自设置） <span class="sp" id="q_matinfo"></span></h3>
+        <div class="scroll" style="padding:12px"><div class="mat" id="q_mat"></div>
+          <div class="mlegend"><span><i style="background:#16344a"></i>已收到</span>
+            <span><i style="background:#3a1420"></i>丢失</span>
+            <span><i style="background:var(--ok)"></i>XOR 恢复</span>
+            <span><i style="border:1px dashed #4c3f8f"></i>FEC 包位</span></div>
+        </div>
+        <div class="bar2">
+          <span style="font-size:12px;color:var(--mut)">丢包率</span>
+          <input type="range" class="slider" id="q_loss" min="0" max="40" value="8" style="flex:1"
+            oninput="qosSim()">
+          <span class="mono" id="q_lossv" style="width:44px">8%</span>
+          <button class="btn" onclick="qosSim()">重放本窗</button>
+          <button class="btn" onclick="qosInjectReorder()">注入乱序</button>
+        </div>
+      </div>
+      <div class="side" style="gap:12px">
+        <div class="panel">
+          <h3>FCC 极速切台 <span class="sp">GOP 环形快刷</span></h3>
+          <div style="padding:12px">
+            <div class="gop" id="q_gop2"></div>
+            <div style="margin-top:8px;font-size:11px;color:#5b739b">
+              ▼ 细线 = 每 500ms 关键帧(I)；绿点 = 播放位置；黄线 = 上次切台点</div>
+            <div style="display:flex;gap:8px;margin-top:12px">
+              <button class="btn primary" onclick="fccZap()">⚡ 立即切台（命中快照）</button>
+              <button class="btn" onclick="fccZapSlow()">普通切台（等 I 帧）</button>
+            </div>
+            <div style="margin-top:10px;font-size:12px;color:var(--mut);min-height:16px" id="q_gopnote2"></div>
+          </div>
+        </div>
+        <div class="panel">
+          <h3>GOP 缓存命中统计</h3>
+          <div style="padding:10px 12px 12px" id="q_metrics"></div>
+        </div>
+      </div>
+    </div>
+  </div>
+</section>
+
+<!-- ================= 时移回看 ================= -->
+<section class="page" id="page-ts">
+  <div class="feat">
+    <div class="statrow">
+      <div class="mini"><div class="mk">当前模式</div><div class="mv" style="font-size:17px" id="ts_mode">—</div><div class="md">三模：HTTP 模板 / RTSP 桥接 / 本地滚动录制</div></div>
+      <div class="mini"><div class="mk">本地录制占用</div><div class="mv" id="ts_used">0 GB</div><div class="md" id="ts_ret">保留窗口 0h</div></div>
+      <div class="mini ok"><div class="mk">可回看范围</div><div class="mv" id="ts_range">0 h</div><div class="md">滚窗最早点 → 现在</div></div>
+      <div class="mini"><div class="mk">当前回看位置</div><div class="mv" id="ts_pos">—</div><div class="md" id="ts_delta">距现在 0 分钟</div></div>
+    </div>
+    <div class="cols2">
+      <div class="panel">
+        <h3>频道时间轴（点时间轴选择回看时刻）</h3>
+        <div style="padding:12px 14px 6px">
+          <select id="ts_chan" onchange="tsRender()"></select>
+        </div>
+        <div style="padding:4px 14px 2px">
+          <div class="tl" id="ts_tl" onclick="tsSeek(event)"></div>
+          <div class="tick"><span>00:00</span><span>06:00</span><span>12:00</span><span>18:00</span><span>24:00</span></div>
+        </div>
+        <div class="bar2">
+          <button class="btn primary" onclick="tsPlay()">▶ 从此处开始回看</button>
+          <button class="btn" onclick="tsLive()">回到直播</button>
+          <span class="right" id="ts_fmt"></span>
+        </div>
+      </div>
+      <div class="panel">
+        <h3>回看请求 / 播放 <span class="sp">三模地址生成</span></h3>
+        <div style="padding:12px 14px" id="ts_urls"></div>
+      </div>
+    </div>
+    <div class="panel">
+      <h3>本地滚动录制（local_rolling） <span class="sp" id="ts_chunks_info"></span></h3>
+      <div class="scroll" style="max-height:220px"><table><thead><tr>
+        <th>频道</th><th>分片</th><th>开始</th><th>时长</th><th>大小</th><th>状态</th><th style="width:70px"></th>
+      </tr></thead><tbody id="ts_chunks"></tbody></table></div>
+      <div class="bar2"><button class="btn" onclick="tsAddChunk()">＋ 模拟新分片</button>
+        <button class="btn warn" onclick="tsTrim()">按保留窗口清理</button>
+        <span class="right" id="ts_storage_note"></span></div>
+    </div>
+  </div>
+</section>
+
+<!-- ================= 多源容错 ================= -->
+<section class="page" id="page-fo">
+  <div class="feat">
+    <div class="statrow">
+      <div class="mini ok"><div class="mk">主源在线</div><div class="mv" id="fo_online">—</div><div class="md">看门狗 500ms 探测</div></div>
+      <div class="mini warn"><div class="mk">备用源运行</div><div class="mv" id="fo_backup">—</div></div>
+      <div class="mini bad"><div class="mk">熔断器 OPEN</div><div class="mv" id="fo_open">0</div><div class="md" id="fo_breaker_cfg"></div></div>
+      <div class="mini"><div class="mk">今日自动切换</div><div class="mv" id="fo_switches">3</div></div>
+    </div>
+    <div class="cols2">
+      <div class="panel">
+        <h3>源链管理（每频道 主 + 备）</h3>
+        <div style="max-height:430px" class="scroll" id="fo_rows"></div>
+      </div>
+      <div class="side" style="gap:12px">
+        <div class="panel">
+          <h3>熔断器状态机（选中频道）</h3>
+          <div class="cb" id="fo_cb"></div>
+          <div style="padding:2px 14px 12px;font-size:12px;color:var(--mut)" id="fo_cbinfo"></div>
+          <div class="bar2">
+            <button class="btn" onclick="foFault()">故障注入 ×1</button>
+            <button class="btn warn" onclick="foOpenNow()">连续故障→OPEN</button>
+            <button class="btn primary" onclick="foRecover()">半开探测成功→恢复</button>
+          </div>
+        </div>
+        <div class="panel">
+          <h3>看门狗 / 事件</h3>
+          <div class="log" id="fo_log" style="height:150px"></div>
+        </div>
+      </div>
+    </div>
+  </div>
+</section>
+
+<!-- ================= EPG 对齐 ================= -->
+<section class="page" id="page-epgx">
+  <div class="feat">
+    <div class="desc">上游 EPG / 频道名往往是脏数据（大小写、分辨率后缀、乱码）。演示用 Levenshtein 距离 + FTS5 分词把「源名」对齐到本机频道，阈值来自设置 [epg]。点击「自动对齐」执行。</div>
+    <div class="statrow">
+      <div class="mini ok"><div class="mk">对齐成功</div><div class="mv" id="ep_aligned">0</div></div>
+      <div class="mini warn"><div class="mk">需人工确认</div><div class="mv" id="ep_manual">0</div></div>
+      <div class="mini bad"><div class="mk">无法匹配</div><div class="mv" id="ep_none">0</div></div>
+      <div class="mini"><div class="mk">Levenshtein 阈值</div><div class="mv" id="ep_thr">5</div><div class="md">FTS5: trigram</div></div>
+    </div>
+    <div class="panel">
+      <h3>EPG 台标智能对齐 <span class="sp" id="ep_hint"></span></h3>
+      <div class="bar2">
+        <button class="btn primary" onclick="epgAlign()">⟳ 重新对齐</button>
+        <span class="right" style="display:flex;gap:6px;align-items:center">
+          FTS5 搜索：<input id="ep_fts" placeholder="如：cctv / 卫视 / 体育" style="width:200px" oninput="epgFts()">
+        </span>
+      </div>
+      <div class="scroll" style="max-height:520px">
+        <table><thead><tr>
+          <th>EPG 源名（脏）</th><th>距离</th><th>对齐到频道</th><th>置信度</th><th style="width:120px">状态</th>
+        </tr></thead><tbody id="ep_rows"></tbody></table>
+      </div>
+    </div>
+  </div>
+</section>
+
+<!-- ================= API ================= -->
+<section class="page" id="page-api">
+  <div class="feat">
+    <div class="desc">引擎真实 HTTP/WS 接口（对应 web_api crate）。离线演示显示示例响应；填入引擎地址（仪表盘右上）后点「请求」即访问真实引擎。</div>
+    <div class="statrow" id="api_minis"></div>
+    <div id="api_list"></div>
   </div>
 </section>
 
@@ -801,9 +1064,12 @@ function toast(msg){
 }
 
 /* ---- 行为 ---- */
+let pageNow = "dash";
 function showPage(pg){
+  pageNow = pg;
   document.querySelectorAll(".tab").forEach(b=>b.classList.toggle("on",b.dataset.pg===pg));
   document.querySelectorAll(".page").forEach(p=>p.classList.toggle("on",p.id==="page-"+pg));
+  ensurePage(pg);
 }
 function play(id){
   const c=chans.find(x=>x.id===id); if(!c)return;
@@ -862,6 +1128,406 @@ function refreshAll(forceMock){
 }
 
 /* ============================================================
+ *  三·五、功能展示页（QoS/FCC / 时移 / 容错 / EPG / API）
+ * ============================================================ */
+const PAGE_BUILT = {};
+function ensurePage(pg){
+  if (PAGE_BUILT[pg]) return;
+  PAGE_BUILT[pg] = true;
+  if (pg==="qos") qosInit();
+  else if (pg==="ts") tsInit();
+  else if (pg==="fo") foInit();
+  else if (pg==="epgx") epgxInit();
+  else if (pg==="api") apiInit();
+}
+function hostBase(){
+  return ($("#base").value || ("http://"+CFG.server.bind+":"+CFG.server.port)).replace(/\/$/,"");
+}
+
+/* ================= 1) QoS · FEC · FCC ================= */
+let qosRec=0, qosReorder=0, qosWin=0, qosZapMs=null, qosZapX=-1;
+function qosInit(){ qosSim(); }
+function qosSim(){
+  const L=Math.max(2,CFG.qos.rows||4), D=Math.max(4,CFG.qos.cols||20);
+  const el=$("#q_loss"); const loss=(+el.value)/100;
+  if(el){ $("#q_lossv").textContent=Math.round(loss*100)+"%"; }
+  const got=[], rowLost=Array(L).fill(0), colLost=Array(D).fill(0), rec=[];
+  for(let r=0;r<L;r++){ got.push([]); rec.push([]); for(let c=0;c<D;c++){
+    const ok=Math.random()>=loss; got[r].push(ok); rec[r].push(false);
+    if(!ok){ rowLost[r]++; colLost[c]++; } } }
+  let nRec=0;
+  for(let r=0;r<L;r++)for(let c=0;c<D;c++)
+    if(!got[r][c] && (rowLost[r]===1 || colLost[c]===1)){ rec[r][c]=true; nRec++; }
+  qosRec+=nRec; qosWin++;
+  const nLost=rowLost.reduce((a,b)=>a+b,0)-nRec;
+  const cols=D+1;
+  const m=$("#q_mat");
+  if(m){
+    $("#q_matinfo").textContent=`${L}×${D} 窗口 #${qosWin}`;
+    let h="";
+    for(let r=0;r<L;r++){ for(let c=0;c<D;c++){
+      h+=`<div class="cell ${!got[r][c]?(rec[r][c]?"recovered":"lost"):"got"}"
+        title="r${r+1}c${c+1}"></div>`; }
+      h+=`<div class="cell fec" title="该行 rowFEC"></div>`; }
+    for(let c=0;c<D;c++) h+=`<div class="cell fec" title="该列 colFEC"></div>`;
+    m.style.gridTemplateColumns=`repeat(${cols},1fr)`;
+    m.innerHTML=h;
+  }
+  $("#q_recover").textContent=qosRec;
+  const ql=$("#q_lost"); if(ql) ql.textContent=`本窗丢失 ${nLost+nRec} · XOR 恢复 ${nRec} · 余 ${nLost}`;
+  qosMetrics();
+}
+function qosInjectReorder(){ qosReorder++; const e=$("#q_reorder"); if(e) e.textContent=qosReorder;
+  toast(`注入乱序包 #${qosReorder}：Jitter 缓冲已重排归位`); qosMetrics(); }
+function qosMetrics(){
+  const d=$("#q_metrics"); if(!d) return;
+  d.innerHTML = `<div style="display:grid;grid-template-columns:1fr 1fr;gap:8px">
+      <div class="kpi"><div class="kk">FEC 恢复包(累计)</div><div class="vv" style="color:var(--ok)">${qosRec}</div></div>
+      <div class="kpi"><div class="kk">乱序重排(累计)</div><div class="vv">${qosReorder}</div></div>
+      <div class="kpi"><div class="kk">抖动缓冲深度</div><div class="vv">${CFG.qos.jbMax} 包</div></div>
+      <div class="kpi"><div class="kk">FCC 快照缓存</div><div class="vv" style="color:${CFG.fcc.enabled?"var(--ok)":"var(--warn)"}">${CFG.fcc.enabled?CFG.fcc.mb+" MB":"已关闭"}</div></div>
+    </div>`;
+  gopDraw();
+}
+function gopDraw(){
+  const el=document.getElementById("q_gop2"); if(!el) return;
+  const now=(performance.now()%5000)/5000*100;
+  let h="";
+  for(let i=0;i<10;i++) h+=`<div class="ifrm" style="left:${i*10}%"></div>`;
+  if(qosZapX>=0) h+=`<div class="mark" style="left:${qosZapX}%"></div>`;
+  h+=`<div style="position:absolute;top:0;bottom:0;width:2px;background:var(--ok);opacity:.8;left:${now}%"></div>`;
+  el.innerHTML=h;
+}
+function fccZap(){ qosZapX=15+Math.random()*70;
+  const wait=(5+Math.random()*40).toFixed(0); qosZapMs=wait;
+  $("#q_fcc").textContent=wait+"ms";
+  const n2=$("#q_gopnote2"); if(n2) n2.innerHTML=`⚡ <b style='color:var(--ok)'>FCC 命中本地快照，立即出画 ${wait} ms</b> —— 无需等待下一个关键帧`;
+  toast("FCC：命中快照 → 出画 "+wait+" ms"); gopDraw(); }
+function fccZapSlow(){ qosZapX=15+Math.random()*70;
+  const wait=(300+Math.random()*1400).toFixed(0); qosZapMs=wait;
+  $("#q_fcc").textContent=wait+"ms";
+  const n2=$("#q_gopnote2"); if(n2) n2.innerHTML=`普通切台：等待下一关键帧，出画 ≈ <b style='color:var(--warn)'>${wait} ms</b>（期间可能黑屏）`;
+  toast("普通切台需等关键帧 "+wait+" ms"); gopDraw(); }
+
+/* ================= 2) 时移回看 ================= */
+let tsCh=null, tsPick=null, tsPlayOn=false, tsPlayPos=null, tsRecs=null;
+function tsNowMin(){ const n=new Date(); return n.getHours()*60+n.getMinutes(); }
+function fmtHM(min){ min=((Math.round(min)%1440)+1440)%1440;
+  return String(Math.floor(min/60)).padStart(2,"0")+":"+String(Math.round(min)%60).padStart(2,"0"); }
+function fmtIso(min){ const n=new Date(); n.setHours(Math.floor(min/60),Math.round(min)%60,0,0);
+  const p=x=>String(x).padStart(2,"0");
+  return n.getFullYear()+"-"+p(n.getMonth()+1)+"-"+p(n.getDate())+"T"+p(n.getHours())+":"+p(n.getMinutes())+":00"; }
+function tsModeName(){ return CFG.ts.mode==="http_template"?"HTTP 模板重写"
+  : CFG.ts.mode==="rtsp_bridge"?"RTSP PLTV 桥接":"本地滚动录制"; }
+function tsInit(){
+  tsCh = tsCh || chans[0];
+  if(!tsRecs){ tsRecs=[]; const now=tsNowMin(); for(let i=0;i<9;i++)
+    tsRecs.push({id:i+1, ch:chans[i%chans.length].name, start:now-(i*31+18),
+      dur:31, size:(26+(i%5)*17).toFixed(1), st:i<2?"写入中":"已封存"}); }
+  if(tsPick==null) tsPick=Math.max(0, tsNowMin()-45);
+  tsRender();
+}
+function tsRender(){
+  const s=$("#ts_chan");
+  if(s && s.options.length<2){ s.innerHTML=chans.map(c=>`<option value="${c.id}">${c.icon} ${c.name}</option>`).join(""); s.value=tsCh.id; }
+  const now=tsNowMin();
+  const c=chans.find(x=>x.id===+s.value)||chans[0]; tsCh=c;
+  $("#ts_mode").textContent=tsModeName();
+  $("#ts_ret").textContent="保留窗口 "+CFG.tsRoll.retain+" h";
+  const used=tsRecs.reduce((a,r)=>a+(+r.size),0);
+  $("#ts_used").textContent=used.toFixed(0)+" MB";
+  $("#ts_range").textContent=Math.min(CFG.tsRoll.retain, Math.floor(now/60))+" h";
+  const tl=$("#ts_tl");
+  if(tl){
+    let h="";
+    for(let k=0;k<12;k++){ const x=k*2;
+      h+=`<div class="seg" style="left:${(x/24)*100}%;width:${100/12}%"
+        title="${fmtHM(x*60)} 起">${EPG_PROG[(c.id+k)%EPG_PROG.length]}</div>`; }
+    h+=`<div class="now" style="left:${(now/1440)*100}%"></div>`;
+    if(tsPick!=null) h+=`<div class="pb" style="left:${(Math.min(tsPick,now)/1440)*100}%"></div>`;
+    tl.innerHTML=h;
+  }
+  $("#ts_chunks_info").textContent=`${tsRecs.length} 个分片 · 写入中 ${tsRecs.filter(r=>r.st==="写入中").length}`;
+  $("#ts_chunks").innerHTML=tsRecs.slice().reverse().map(r=>{
+    const keep=(now-r.start)<=CFG.tsRoll.retain*60;
+    return `<tr><td>${r.ch}</td><td class="mono">#${String(r.id).padStart(3,"0")}</td>
+      <td class="mono">${fmtHM(r.start)}</td><td>${r.dur} 分</td><td class="mono">${r.size} MB</td>
+      <td>${keep?'<span style="color:var(--ok)">'+r.st+'</span>':'<span style="color:var(--bad)">待清理</span>'}</td>
+      <td><a onclick="tsPlayRec(${r.id})">回放</a></td></tr>`; }).join("");
+  $("#ts_storage_note").textContent=`占用 ${used.toFixed(0)} MB / 保留滚窗 ${CFG.tsRoll.retain}h`;
+  tsUrls();
+}
+function tsSeek(ev){
+  const tl=$("#ts_tl"); if(!tl) return;
+  const r=tl.getBoundingClientRect();
+  const frac=Math.min(1,Math.max(0,(ev.clientX-r.left)/r.width));
+  tsPick=Math.floor(frac*tsNowMin()); tsPlayOn=false;
+  tsRender(); toast("已选择回看时刻 "+fmtHM(tsPick));
+}
+function tsUrls(){
+  const now=tsNowMin();
+  const pick=Math.min(tsPick==null?now-45:tsPick, now);
+  const b=fmtIso(pick), e=fmtIso(now), id=tsCh?tsCh.id:1;
+  const base=hostBase();
+  const tpl=CFG.tsHttp.template.replace(/\{channel\}/g,id).replace(/\{btime\}/g,b).replace(/\{etime\}/g,e);
+  const urls=[
+    {n:"本地滚动录制",m:"local_rolling",u:base+"/timeshift/"+id+"?start="+b},
+    {n:"HTTP 模板重写",m:"http_template",u:tpl},
+    {n:"RTSP PLTV 桥接",m:"rtsp_bridge",u:"rtsp://"+base.replace(/^https?:\/\//,"")+"/plive/"+id+"?btime="+b+"&playtoken=demo"}];
+  $("#ts_fmt").textContent=`回看 ${fmtHM(pick)} → 现在 ${fmtHM(now)}`;
+  $("#ts_urls").innerHTML=urls.map(u=>`
+    <div style="padding:8px 10px;border:1px solid ${u.m===CFG.ts.mode?"var(--acc)":"var(--line)"};
+      border-radius:8px;margin-bottom:8px">
+      <div style="font-size:12px;margin-bottom:3px">${u.n} ${u.m===CFG.ts.mode?'<span class="tag2">当前模式</span>':''}</div>
+      <code style="font-family:var(--mono);font-size:11px;color:var(--acc);word-break:break-all">${u.u}</code>
+    </div>`).join("");
+}
+function tsPlay(){ if(tsPick==null) tsPick=Math.max(0,tsNowMin()-45);
+  tsPlayOn=true; tsPlayPos=tsPick;
+  toast("▶ 回看 "+fmtHM(tsPick)+"（演示播放，地址见右侧）");
+  log(`时移回看 ${tsCh.name} @ ${fmtHM(tsPick)} · ${tsModeName()}`); tsUrls(); }
+function tsLive(){ tsPlayOn=false; tsPick=null; tsRender(); toast("回到直播"); }
+function tsPlayRec(id){ const r=tsRecs.find(x=>x.id===id); if(!r)return;
+  tsPick=r.start; tsPlayOn=true; toast("回放分片 "+r.ch+" "+fmtHM(r.start));
+  log("回放本地录制分片 #"+r.id+" "+r.ch); tsRender(); }
+function tsAddChunk(){ const now=tsNowMin();
+  tsRecs.push({id:tsRecs.length+1,ch:tsCh?tsCh.name:chans[0].name,start:now,dur:30,size:(30+Math.random()*40).toFixed(1),st:"写入中"});
+  tsRender(); toast("新录制分片开始写入"); }
+function tsTrim(){ const now=tsNowMin(); const b4=tsRecs.length;
+  tsRecs=tsRecs.filter(r=>(now-r.start)<=CFG.tsRoll.retain*60);
+  tsRender(); toast(`清理 ${b4-tsRecs.length} 个过期分片`); log(`时移滚窗清理 ${b4-tsRecs.length} 个分片`,"w"); }
+function tsTick(){
+  if(!tsPlayOn) return;
+  tsPlayPos=(tsPlayPos==null?tsNowMin():tsPlayPos)+0.05;
+  const now=tsNowMin(); const e=$("#ts_delta");
+  if(e) e.textContent = tsPlayPos>=now ? "已追到直播点（自动回到直播）" : "距现在 "+Math.max(0,Math.round(now-tsPlayPos))+" 分钟";
+  if(tsPlayPos>=now){ tsPlayOn=false; tsPick=null; toast("回看已追上直播 → 回到直播"); }
+}
+
+/* ================= 3) 多源容错（Failover + 熔断） ================= */
+let foSel=null;
+const BRK={};
+function foSt(id){ return BRK[id]||(BRK[id]={state:"CLOSED",fail:0,openUntil:0,trips:0}); }
+function foEvts(msg,lvl){ const b=$("#fo_log"); if(!b) return;
+  const t=new Date().toTimeString().slice(0,8);
+  const d=document.createElement("div");
+  d.innerHTML=`<span class="ts">${t}</span><span class="lvl-${lvl}">${lvl==="i"?"INFO":lvl==="w"?"WARN":"ERR "}</span> ${msg}`;
+  b.appendChild(d); while(b.children.length>45) b.removeChild(b.firstChild); b.scrollTop=1e9; }
+function foInit(){ foSel=chans[0].id; foRender(); foEvts("看门狗启动：每 "+CFG.failover.watchdogMs+"ms 探测主源"); }
+function srcChip(label,st){
+  const map={on:'<span class="c1 active">在线</span>',standby:'<span class="c1 bk">备用</span>',fail:'<span class="c1 dead">故障</span>'};
+  return `${label} ${map[st]||""}`;
+}
+function foRender(){
+  if(!foSel) return;
+  const maxB=Math.max(1,CFG.failover.breakerMax);
+  const open=Object.values(BRK).filter(b=>b.state==="OPEN").length;
+  $("#fo_online").textContent=chans.filter(c=>c.primary.status==="on").length;
+  $("#fo_backup").textContent=chans.filter(c=>c.primary.status!=="on").length;
+  $("#fo_open").textContent=open;
+  $("#fo_switches").textContent=stats.failover;
+  $("#fo_breaker_cfg").textContent=`阈值 ${maxB} 次 · 冷却 ${CFG.failover.breakerSec}s`;
+  let rows="";
+  chans.forEach(c=>{
+    const b=foSt(c.id); const sel=c.id===foSel;
+    const brkBadge = b.state==="OPEN"?' <span class="tag2" style="color:var(--bad)">熔断OPEN</span>'
+      : b.state==="HALF_OPEN"?' <span class="tag2" style="color:var(--warn)">半开探测</span>' : "";
+    rows+=`<div class="srcrow ${sel?'':''}" onclick="foSelect(${c.id})" style="cursor:pointer;${sel?'background:#12233f':''}">
+      <span class="nm">${c.icon} ${c.name}</span>
+      <span class="chips">${srcChip("主",c.primary.status)} ${srcChip("备",c.backup.status)}</span>
+      <span style="margin-left:auto;font-size:11px;color:var(--mut)">主${c.primary.latency}ms / 备${c.backup.latency}ms${brkBadge}</span></div>`;
+  });
+  $("#fo_rows").innerHTML=rows||'<div class="empty">无频道</div>';
+  foCb();
+}
+function foCb(){
+  const b=foSt(foselSafe()); const c=chans.find(x=>x.id===foselSafe()); if(!c) return;
+  const maxB=Math.max(1,CFG.failover.breakerMax);
+  const now=Date.now();
+  const col = b.state==="OPEN"?"var(--bad)":b.state==="HALF_OPEN"?"var(--warn)":"var(--ok)";
+  const stName = b.state==="CLOSED"?"正常 CLOSED":b.state==="OPEN"?"已熔断 OPEN":"半开探测 HALF-OPEN";
+  const dots=Array.from({length:maxB},(_,i)=>`<span class="dot2 ${i<b.fail?'r':'g'}"></span>`).join("");
+  let line;
+  if(b.state==="OPEN") line=`冷却中：剩余 <b>${Math.max(0,Math.round((b.openUntil-now)/1000))}s</b> 后自动进入半开探测 · 累计熔断 ${b.trips} 次`;
+  else if(b.state==="HALF_OPEN") line="放行 1 个探测请求：成功→恢复 CLOSED；失败→再次 OPEN";
+  else line=`连续失败计数 ${b.fail}/${maxB}（达阈值即熔断并切备用源）`;
+  $("#fo_cbinfo").innerHTML=`<b>${c.name}</b> · 熔断器 <b style="color:${col}">${stName}</b><br/>
+    <span style="line-height:2">${dots} <span style="font-size:12px;color:var(--mut)">${b.fail}/${maxB}</span></span><br/>
+    <span style="color:var(--mut)">${line}</span>`;
+  const nodes=[["CLOSED","正常 · 放行","on"],["HALF_OPEN","半开 · 试探","warm"],["OPEN","熔断 · 拦截","hot"]];
+  const idx = b.state==="CLOSED"?0:b.state==="HALF_OPEN"?1:2;
+  $("#fo_cb").innerHTML=nodes.map((n,i)=>`<div class="node ${i===idx?n[2]:""}">${n[0]}<div style="font-size:10px;opacity:.7">${n[1]}</div></div>`)
+    .join('<span class="arrow">→</span>');
+}
+function foselSafe(){ return chans.some(c=>c.id===foSel)?foSel:chans[0].id; }
+function foSelect(id){ foSel=id; foRender(); }
+function foFault(){
+  const id=foselSafe(); const b=foSt(id); const maxB=Math.max(1,CFG.failover.breakerMax);
+  const c=chans.find(x=>x.id===id);
+  // 模拟一次主源探测失败
+  if(c && c.primary.status!=="fail"){ c.primary.status="fail"; c.backup.status="on";
+    foEvts(`${c.name}：主源探测失败 → 自动切换备用源`,"w"); }
+  if(b.state==="HALF_OPEN"){ b.state="OPEN"; b.openUntil=Date.now()+CFG.failover.breakerSec*1000; b.trips++;
+    foEvts(`${c.name}：半开探测失败 → 回到 OPEN`,"e"); }
+  else if(b.state==="CLOSED"){ b.fail++;
+    foEvts(`${c.name}：连续失败 ${b.fail}/${maxB}`,"w");
+    if(b.fail>=maxB){ b.state="OPEN"; b.openUntil=Date.now()+CFG.failover.breakerSec*1000; b.trips++;
+      foEvts(`${c.name}：连续 ${maxB} 次失败 → 熔断器 OPEN（${CFG.failover.breakerSec}s 内拦截直连主源）`,"e"); } }
+  refreshStats(); renderRows(); foRender();
+}
+function foOpenNow(){ const id=foselSafe(); const b=foSt(id); const maxB=Math.max(1,CFG.failover.breakerMax);
+  const c=chans.find(x=>x.id===id); if(c){ c.primary.status="fail"; c.backup.status="on"; }
+  b.fail=maxB; b.state="OPEN"; b.openUntil=Date.now()+CFG.failover.breakerSec*1000; b.trips++;
+  foEvts(`${c.name}：模拟连续故障 → 熔断器立即 OPEN`,"e");
+  refreshStats(); renderRows(); foRender(); }
+function foRecover(){
+  const id=foselSafe(); const b=foSt(id); const c=chans.find(x=>x.id===id);
+  const now=Date.now();
+  if(b.state==="HALF_OPEN"){
+    b.state="CLOSED"; b.fail=0; b.openUntil=0;
+    if(c){ c.primary.status="on"; c.backup.status="standby"; }
+    foEvts(`${c.name}：半开探测成功 → 熔断关闭，主源恢复`,"i");
+    toast(`${c.name} 熔断已恢复，回到主源`);
+  } else if(b.state==="OPEN"){
+    const left=Math.max(0,Math.round((b.openUntil-now)/1000));
+    toast(`仍处于 OPEN 冷却中（剩 ${left}s），冷却结束后自动半开探测`);
+  } else toast("熔断器正常（CLOSED），无需恢复");
+  refreshStats(); renderRows(); foRender();
+}
+function foTick(){
+  const now=Date.now();
+  Object.entries(BRK).forEach(([id,b])=>{
+    if(b.state==="OPEN" && now>=b.openUntil){ b.state="HALF_OPEN"; const c=chans.find(x=>x.id===+id);
+      foEvts(`${c?c.name:"#"+id}：冷却结束 → 半开探测（放行试探请求）`,"w"); }
+  });
+  foRender();
+}
+
+/* ================= 4) EPG 台标智能对齐 ================= */
+function levenshtein(a,b){
+  if(!a.length) return b.length; if(!b.length) return a.length;
+  const dp=Array.from({length:a.length+1},(_,i)=>[i]);
+  for(let j=0;j<=b.length;j++) dp[0][j]=j;
+  for(let i=1;i<=a.length;i++) for(let j=1;j<=b.length;j++){
+    dp[i][j]=Math.min(dp[i-1][j]+1, dp[i][j-1]+1, dp[i-1][j-1]+(a[i-1]===b[j-1]?0:1)); }
+  return dp[a.length][b.length];
+}
+const normS=s=>s.toLowerCase().replace(/[^a-z0-9\u4e00-\u9fa5]/g,"");
+const EPG_RAW=["CCTV-1综合高清","CCTV1 综合","cctv-5","中央5套体育","湖南卫视高清","HUNAN TV",
+  "浙江卫视标清","凤凰卫视中文台","CCTV-13 新闻-高清","东方卫视","TVB翡翠台 85","CCTV-6 电影",
+  "卡酷少儿 1080p","纪实频道","CGTN国际","广东珠江台","江苏卫视","深圳卫视","炫动卡通频道","未知台标XYZ"];
+let ALIGN=null;
+function epgAlign(){
+  const thr=Math.max(1,CFG.epg.dist||5);
+  const canon=chans.slice(0,15).map(c=>({id:c.id,norm:normS(c.name),name:c.name}));
+  ALIGN=EPG_RAW.map(raw=>{
+    const nr=normS(raw); let best=null;
+    canon.forEach(t=>{ const d=levenshtein(nr,t.norm);
+      if(!best || d<best.d) best={d,id:t.id,name:t.name}; });
+    if(best.d>thr*4) return {raw,d:best.d,target:null,conf:null,cls:"none"};
+    const cls = best.d<=thr ? "ok" : best.d<=thr*2 ? "manual" : "none";
+    const conf = best.d===0?"high":best.d<=Math.ceil(thr/2)?"high":best.d<=thr?"mid":"low";
+    return {raw,d:best.d,target:best.name,id:best.id,conf,cls:cls==="none"?"none":(cls==="manual"?"manual":"ok")};
+  });
+  return ALIGN;
+}
+function epgxInit(){ epgAlign(); epgxRender(); }
+function epgxRender(){
+  const list=ALIGN||epgAlign();
+  const q=(document.getElementById("ep_fts").value||"").trim().toLowerCase();
+  const rows=list.filter(r=>!q || (r.raw.toLowerCase().includes(q)) || (r.target&&r.target.toLowerCase().includes(q)));
+  const clsB={ok:'<span class="bconf high">已对齐</span>',manual:'<span class="bconf mid">需确认</span>',none:'<span class="bconf low">无法匹配</span>'};
+  $("#ep_aligned").textContent=list.filter(r=>r.cls==="ok").length;
+  $("#ep_manual").textContent=list.filter(r=>r.cls==="manual").length;
+  $("#ep_none").textContent=list.filter(r=>r.cls==="none").length;
+  $("#ep_thr").textContent=CFG.epg.dist;
+  $("#ep_hint").textContent=`FTS5 分词器：${CFG.epg.token} · ${q?"匹配 "+rows.length+" 行（过滤中）":"全部 "+list.length+" 条上游台标"}`;
+  $("#ep_rows").innerHTML=rows.map(r=>`<tr>
+    <td><span class="raw">${r.raw}</span></td>
+    <td class="score">${r.cls==="none"?"—":r.d}</td>
+    <td>${r.target? chans.find(c=>c.id===r.id)?.icon+" "+r.target : '<span style="color:var(--mut)">—</span>'}</td>
+    <td>${r.conf? (r.conf==="high"?'<span class="bconf high">高</span>':r.conf==="mid"?'<span class="bconf mid">中</span>':'<span class="bconf low">低</span>'):"—"}</td>
+    <td>${clsB[r.cls]}</td></tr>`).join("")||'<tr><td colspan="5" class="empty">无匹配</td></tr>';
+}
+function epgFts(){ epgxRender(); }
+
+/* ================= 5) API 展示 ================= */
+const APIS=[
+ {m:"GET",p:"/api/health",d:"健康检查（含 DB 状态）",txt:null,
+   snap:{status:"ok",version:"0.1.0",uptime_seconds:86400,database:{backend:"sqlite",ok:true}}},
+ {m:"GET",p:"/api/status",d:"服务器状态 / 转发统计",
+   snap:{channels:24,streams:5,forward_mbps:213.4,igmp_members:3,recovered_packets:512}},
+ {m:"GET",p:"/api/metrics",d:"Prometheus 文本指标",txt:"# HELP omniiptv_forward_bytes_total 转发字节\n# TYPE omniiptv_forward_bytes_total counter\nomniiptv_forward_bytes_total 123456789\nomniiptv_fec_recovered_total 512\nomniiptv_failover_switches_total 3\n"},
+ {m:"GET",p:"/api/channels",d:"频道列表",
+   snap:[{id:1,name:"CCTV-1 综合",group:"央视",status:"online",primary:"ok"},{id:2,name:"CCTV-5 体育",group:"央视",status:"online"},{id:3,name:"湖南卫视",group:"卫视",status:"fallback"}]},
+ {m:"GET",p:"/api/channels/:id",d:"频道详情",
+   snap:{id:1,name:"CCTV-1 综合",group:"央视",sources:[{priority:1,url:"rtp://eth2@239.1.1.1:5140",status:"active"},{priority:2,url:"http://up.iptv/cctv1",status:"standby"}],fcc_buffer_mb:4}},
+ {m:"GET",p:"/api/channels/:id/stream",d:"频道播放地址",
+   snap:{channel_id:1,url:"/stream/1",method:"GET",hls:false}},
+ {m:"POST",p:"/api/channels/:id/switch",d:"手动切换主备源",post:true,
+   snap:{ok:true,now:"backup",latency_ms:34}},
+ {m:"GET",p:"/api/epg/match?name=CCTV5",d:"EPG 台标模糊匹配（Levenshtein）",
+   snap:{query:"CCTV5",matches:[{candidate:"CCTV-5 体育",distance:2,accepted:true},{candidate:"CCTV-5+ 体育赛事",distance:6,accepted:false}]}},
+ {m:"GET",p:"/api/m3u",d:"导出 M3U 播放列表",m3u:true,
+   txt:"#EXTM3U\n#EXTINF:-1,CCTV-1 综合\nhttp://192.168.1.1:8080/stream/1\n#EXTINF:-1,CCTV-5 体育\nhttp://192.168.1.1:8080/stream/2\n"},
+ {m:"WS",p:"/api/ws",d:"实时事件推送（频道切换 / 熔断 / 恢复）",ws:true,
+   snap:{type:"Event",event:"failover",channel:1,message:"CCTV-1 主源中断，切换备用源"}},
+];
+let apiRes=[];
+function apiInit(){
+  const base=hostBase();
+  $("#api_minis").innerHTML=`
+    <div class="mini ok"><div class="mk">频道在线</div><div class="mv">${stats.online}</div></div>
+    <div class="mini"><div class="mk">FEC 恢复</div><div class="mv">${qosRec||stats.recovered}</div></div>
+    <div class="mini bad"><div class="mk">熔断 OPEN</div><div class="mv">${Object.values(BRK).filter(b=>b.state==="OPEN").length}</div></div>
+    <div class="mini"><div class="mk">引擎地址</div><div class="mv" style="font-size:13px;color:var(--mut)">${base}</div></div>`;
+  apiRes=APIS.map(a=>a.txt!=null?a.txt:(JSON.stringify(a.snap,null,2)));
+  $("#api_list").innerHTML=APIS.map((a,i)=>`
+    <div class="ep" style="margin-bottom:10px">
+      <div class="hd"><span class="mth ${a.m.toLowerCase()}">${a.m}</span>
+        <code style="font-family:var(--mono);font-size:12px;color:var(--txt)">${a.p}</code>
+        <span style="margin-left:auto;display:flex;gap:8px">
+          ${a.m3u?'<button class="btn" onclick="apiM3u()">⬇ M3U</button>':''}
+          <button class="btn primary" onclick="apiCall(${i})">请求</button></span></div>
+      <div class="bd"><div style="font-size:12px;color:var(--mut)">${a.d}</div>
+        <pre class="jresp" id="ar_${i}">${escapeHtml(apiRes[i])}</pre></div>
+    </div>`).join("");
+}
+function escapeHtml(s){ return s.replace(/&/g,"&amp;").replace(/</g,"&lt;").replace(/>/g,"&gt;"); }
+async function apiCall(i){
+  const a=APIS[i]; const base=($("#base").value||"").replace(/\/$/,"");
+  const el=document.getElementById("ar_"+i);
+  if(a.ws){ el.textContent='WebSocket 实时通道：连接 wss://'+base.replace(/^https?:\/\//,"")+"/api/ws —— 演示返回示例：\n"+JSON.stringify(a.snap,null,2); return; }
+  if(a.post){ el.textContent='POST 已模拟（离线）：\n'+JSON.stringify(a.snap,null,2); toast("演示模式：POST 已模拟"); return; }
+  if(!base){ el.textContent=apiRes[i]; toast("离线演示：显示示例响应（填入引擎地址后请求真实接口）"); return; }
+  try{
+    let path=a.p.replace(":id", chans[0].id);
+    if(path.includes(":id") && a.p.includes("/stream")) path=path.replace(":id",String(chans[0].id));
+    const r=await fetch(base+path,{signal:AbortSignal.timeout(4000)});
+    const raw=await r.text();
+    el.textContent= raw ? (a.m==="GET" && r.headers.get("content-type")&&r.headers.get("content-type").includes("json") ? JSON.stringify(JSON.parse(raw),null,2):raw) : "(空响应)";
+    toast(`请求 ${a.m} ${path} → ${r.status}`);
+    log(`${a.m} ${path} → ${r.status}`);
+  }catch(e){ el.textContent="请求失败："+e.message+"\n\n（演示数据见上：填入正确引擎地址后重试）";
+    toast("请求引擎失败，检查地址"); }
+}
+function apiM3u(){
+  const base=hostBase();
+  const m3u="#EXTM3U\n"+chans.map(c=>`#EXTINF:-1 group-title="${c.group}",${c.name}\n${base}/stream/${c.id}`).join("\n");
+  const blob=new Blob([m3u],{type:"audio/x-mpegurl"}); const a=document.createElement("a");
+  a.href=URL.createObjectURL(blob); a.download="omniiptv.m3u"; a.click();
+  setTimeout(()=>URL.revokeObjectURL(a.href),300);
+  toast("已导出 omniiptv.m3u（"+chans.length+" 条）"); log("导出 M3U："+chans.length+" 条频道");
+}
+
+/* 统一 1s 心跳（只在当前页做轻量刷新） */
+function pageTick(){
+  if(pageNow==="qos") gopDraw();
+  else if(pageNow==="fo") foTick();
+  else if(pageNow==="ts") tsTick();
+}
+
+/* ============================================================
  *  四、定时器 / 初始化
  * ============================================================ */
 function tick(){
@@ -877,6 +1543,8 @@ log("当前设置："+CFG.server.bind+":"+CFG.server.port+" · Jitter="+CFG.qos.
   +" · FEC="+(CFG.qos.fec?"开":"关")+" · FCC="+CFG.fcc.mb+"MB · 时移="+(CFG.ts.enabled?"开":"关"));
 refreshAll();
 setInterval(tick,5000);
+setInterval(pageTick,1000);
+log("顶部导航可体验：QoS·FEC / 时移回看 / 多源容错 / EPG 对齐 / API 演示");
 </script>
 </body>
 </html>
