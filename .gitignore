@@ -31,3 +31,13 @@ Thumbs.db
 .vscode/
 *.swp
 *~
+
+# ===== Docs & planning docs =====
+# NOTE: docs/, OmniIPTV_Engine_执行计划.md and OmniIPTV_Engine_TODO_执行计划.md
+# are currently TRACKED (committed in an earlier change) — .gitignore rules do
+# not affect already-tracked files. These rules only prevent *new* files
+# matching these patterns from being added accidentally. To stop tracking the
+# existing ones, run: git rm -r --cached docs/ <plan-files> (keeps local copies).
+docs/
+OmniIPTV_Engine_执行计划.md
+OmniIPTV_Engine_TODO_执行计划.md
