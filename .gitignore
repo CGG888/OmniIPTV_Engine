@@ -1,0 +1,33 @@
+# ===== Rust =====
+/target
+**/*.rs.bk
+
+# ===== Node / frontend =====
+frontend/node_modules/
+frontend/dist/
+frontend/.vite/
+npm-debug.log*
+yarn-debug.log*
+yarn-error.log*
+pnpm-debug.log*
+
+# ===== Local runtime config & data =====
+# Local config is copied from config.toml.example and must not be committed.
+config.toml
+*.db
+*.db-shm
+*.db-wal
+/data/
+/local-data/
+
+# ===== Logs =====
+*.log
+logs/
+
+# ===== OS / editor =====
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/
+*.swp
+*~
