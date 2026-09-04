@@ -428,28 +428,35 @@ pub type SharedFccBuffer = Arc<Mutex<FccRingBuffer>>;
 
 /// Manager for multiple channel buffers
 pub struct FccManager {
-    buffers: std::collections::HashMap<u32, SharedFccBuffer>,
+    buffers: Mutex<std::collections::HashMap<u32, SharedFccBuffer>>,
     config: FccConfig,
 }
 
 impl FccManager {
     pub fn new(config: FccConfig) -> Self {
         Self {
-            buffers: std::collections::HashMap::new(),
+            buffers: Mutex::new(std::collections::HashMap::new()),
             config,
         }
     }
 
-    /// Get or create buffer for a channel
+    /// Get the shared buffer for a channel, creating and caching it on
+    /// first use (per-channel 4MB ring is allocated exactly once and reused,
+    /// so concurrent writers/readers share the same ring via Arc).
     pub fn get_buffer(&self, channel_id: u32) -> SharedFccBuffer {
-        self.buffers
-            .get(&channel_id)
-            .map(|b| Arc::clone(b))
-            .unwrap_or_else(|| {
-                let buffer = Arc::new(Mutex::new(FccRingBuffer::new(&self.config)));
-                // Note: In production, should insert into self.buffers with proper locking
-                buffer
+        let mut buffers = self.buffers.lock().unwrap();
+        buffers
+            .entry(channel_id)
+            .or_insert_with(|| {
+                Arc::new(Mutex::new(FccRingBuffer::new(&self.config)))
             })
+            .clone()
+    }
+
+    /// Drop a channel's buffer to release its memory (e.g. on channel delete).
+    pub fn remove_buffer(&self, channel_id: u32) {
+        let mut buffers = self.buffers.lock().unwrap();
+        buffers.remove(&channel_id);
     }
 
     /// Write packet to channel buffer
@@ -491,5 +498,27 @@ mod tests {
         // Should not crash on valid sync
         let buffer = FccRingBuffer::new(&FccConfig::default());
         assert_eq!(buffer.packet_count, 0);
+    }
+
+    #[test]
+    fn fcc_manager_caches_one_buffer_per_channel() {
+        let manager = FccManager::new(FccConfig::default());
+
+        // First call creates and caches the ring buffer for channel 7.
+        let b1 = manager.get_buffer(7);
+        manager.write_packet(7, &[0x47, 0x00, 0x00, 0x00, 0x00]);
+
+        // Second call returns the *same* Arc (cached), not a fresh 4MB ring.
+        let b2 = manager.get_buffer(7);
+        assert!(Arc::ptr_eq(&b1, &b2), "buffer must be cached per channel");
+
+        // Map only holds one entry for channel 7.
+        let buffers = manager.buffers.lock().unwrap();
+        assert_eq!(buffers.len(), 1);
+
+        // Removing the channel drops the cached ring.
+        drop(buffers);
+        manager.remove_buffer(7);
+        assert_eq!(manager.buffers.lock().unwrap().len(), 0);
     }
 }
