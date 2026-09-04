@@ -1,0 +1,224 @@
+# ---------------------------------------------------------------------------
+# OmniIPTV Engine — OpenWrt 交叉编译 / 发布
+#
+# 目标：把 Rust workspace 交叉编译成 OpenWrt (musl libc) 可运行的
+#       静态二进制，并打包成 tar.gz。
+#
+# 触发方式：
+#   - push main 分支：构建 amd64 + arm64 + armv7，上传可下载 artifact
+#   - push v* tag    ：构建 core 架构集并自动创建 GitHub Release（含全部包）
+#   - workflow_dispatch（手动）：可选择 core / full / ci / amd64 架构组合
+#
+# 技术方案：cargo-zigbuild (zig 作为交叉链接器) + rustup musl 目标，
+#   产物为纯静态二进制（statically linked），OpenWrt 上无需任何依赖。
+#
+# 为什么没有 mips/mipsel/mips64：
+#   Rust stable 已不再为 MIPS 目标分发预编译 std（rustup target add
+#   已不提供），需要这些老架构时请改用 OpenWrt SDK + packaging/openwrt/
+#   Makefile 在源码树内编译（见 README）。
+#
+# 架构集（stable Rust 均有 musl std 预编译）：
+#   amd64  x86_64-unknown-linux-musl        OpenWrt x86/64
+#   x86_32 i686-unknown-linux-musl          OpenWrt x86 (32 位)
+#   arm64  aarch64-unknown-linux-musl       OpenWrt aarch64 (ARMv8)
+#   armv7  armv7-unknown-linux-musleabihf   ARMv7 硬浮点 (cortex-a7/a9/a15)
+#   armv6  arm-unknown-linux-musleabihf     ARMv6 硬浮点 (老款 ARM)
+#   armv5  armv5te-unknown-linux-musleabi   ARMv5 软浮点 (最老款)
+# ---------------------------------------------------------------------------
+name: Build OpenWrt Binaries
+
+on:
+  push:
+    branches: [main]
+    tags: ['v*']
+  workflow_dispatch:
+    inputs:
+      profile:
+        description: '架构组合：tag 默认 core，main push 默认 ci'
+        type: choice
+        required: true
+        default: core
+        options:
+          - core     # amd64 + x86_32 + arm64 + armv7 + armv6
+          - full     # core + armv5
+          - ci       # amd64 + arm64 + armv7（快速验证/日常产物）
+          - amd64    # 仅 amd64
+
+permissions:
+  contents: write
+
+concurrency:
+  group: openwrt-build-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  RUST_BACKTRACE: '1'
+
+jobs:
+  # -------------------------------------------------------------------------
+  # resolve：决定要构建哪些目标、版本号、以及本次是否需要发布 Release
+  # -------------------------------------------------------------------------
+  resolve:
+    name: Resolve matrix
+    runs-on: ubuntu-latest
+    outputs:
+      matrix: ${{ steps.select.outputs.matrix }}
+      version: ${{ steps.select.outputs.version }}
+      release: ${{ steps.select.outputs.release }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Select targets / version / release flag
+        id: select
+        run: |
+          set -euo pipefail
+
+          ALL_TARGETS='[
+            {"label":"amd64","triple":"x86_64-unknown-linux-musl"},
+            {"label":"x86_32","triple":"i686-unknown-linux-musl"},
+            {"label":"arm64","triple":"aarch64-unknown-linux-musl"},
+            {"label":"armv7","triple":"armv7-unknown-linux-musleabihf"},
+            {"label":"armv6","triple":"arm-unknown-linux-musleabihf"},
+            {"label":"armv5","triple":"armv5te-unknown-linux-musleabi"}
+          ]'
+
+          PROFILE_IN="${{ inputs.profile }}"
+          if [ -n "$PROFILE_IN" ]; then
+            PROFILE="$PROFILE_IN"
+          elif [[ "$GITHUB_REF" == refs/tags/v* ]]; then
+            PROFILE="core"
+          else
+            PROFILE="ci"
+          fi
+
+          case "$PROFILE" in
+            amd64) KEEP="amd64" ;;
+            ci)    KEEP="amd64 arm64 armv7" ;;
+            full)  KEEP="amd64 x86_32 arm64 armv7 armv6 armv5" ;;
+            core)  KEEP="amd64 x86_32 arm64 armv7 armv6" ;;
+            *)     echo "unknown profile: $PROFILE" >&2; exit 1 ;;
+          esac
+
+          MATRIX=$(ALL_TARGETS="$ALL_TARGETS" KEEP="$KEEP" python3 - <<'PY'
+          import json, os
+          all_t = json.loads(os.environ["ALL_TARGETS"])
+          keep = set(os.environ["KEEP"].split())
+          picked = [t for t in all_t if t["label"] in keep]
+          print(json.dumps(picked, separators=(",", ":")))
+          PY
+          )
+
+          # 版本：tag 用 v0.1.0 -> 0.1.0；非 tag 用 Cargo.toml 版本 + commit sha
+          PKG_VER=$(sed -n 's/^version = "\([^"]*\)"/\1/p' Cargo.toml | head -n1)
+          if [[ "$GITHUB_REF" == refs/tags/v* ]]; then
+            VER="${GITHUB_REF_NAME#v}"
+            RELEASE="true"
+          else
+            VER="${PKG_VER:-dev}-g$(git rev-parse --short HEAD)"
+            RELEASE="false"
+          fi
+
+          echo "profile=$PROFILE keep=$KEEP version=$VER release=$RELEASE"
+          echo "matrix=$MATRIX"   >> "$GITHUB_OUTPUT"
+          echo "version=$VER"     >> "$GITHUB_OUTPUT"
+          echo "release=$RELEASE" >> "$GITHUB_OUTPUT"
+
+  # -------------------------------------------------------------------------
+  # build：按矩阵并行交叉编译，验证静态链接，打包 tar.gz 并上传 artifact
+  # -------------------------------------------------------------------------
+  build:
+    name: build ${{ matrix.label }}
+    runs-on: ubuntu-latest
+    needs: resolve
+    if: ${{ needs.resolve.outputs.matrix != '[]' && needs.resolve.outputs.matrix != '' }}
+    timeout-minutes: 180
+    strategy:
+      fail-fast: false
+      matrix:
+        include: ${{ fromJson(needs.resolve.outputs.matrix) }}
+    env:
+      TRIPLE: ${{ matrix.triple }}
+      LABEL: ${{ matrix.label }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install Rust (stable) + target
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.triple }}
+
+      - name: Rust cache
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: openwrt-${{ matrix.label }}
+
+      - name: Install Zig (pinned)
+        uses: goto-bus-stop/setup-zig@v2
+        with:
+          version: 0.14.1
+
+      - name: Install cargo-zigbuild (pinned)
+        run: cargo install --locked cargo-zigbuild --version 0.21.8
+
+      - name: Build (static musl)
+        run: |
+          cargo zigbuild --release --locked \
+            --target "$TRIPLE" \
+            -p omni-iptv-engine --bin omni-iptv-engine
+
+      - name: Verify binary is statically linked
+        run: |
+          BIN="target/$TRIPLE/release/omni-iptv-engine"
+          file "$BIN"
+          if ! file "$BIN" | grep -q 'statically linked'; then
+            echo "::error::binary is NOT statically linked — won't run on OpenWrt"
+            exit 1
+          fi
+
+      - name: Package tarball (config + init + binary)
+        run: |
+          VER="${{ needs.resolve.outputs.version }}"
+          bash packaging/openwrt/package-static.sh \
+            "target/$TRIPLE/release/omni-iptv-engine" \
+            "$VER" "$LABEL" "$PWD"
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: package-${{ matrix.label }}
+          path: omniiptv-engine-*.tar.gz
+          if-no-files-found: ignore
+
+  # -------------------------------------------------------------------------
+  # release：仅 tag push 且全部 core 构建成功后，汇总所有包并创建 GitHub
+  # Release。普通 push / 手动触发不执行本 job（产物仍可下载）。
+  # -------------------------------------------------------------------------
+  release:
+    name: Publish GitHub Release
+    runs-on: ubuntu-latest
+    needs: [resolve, build]
+    if: ${{ success() && needs.resolve.outputs.release == 'true' }}
+    steps:
+      - name: Download all packages
+        uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+
+      - name: Generate combined checksums
+        run: |
+          cd dist
+          sha256sum omniiptv-engine-*.tar.gz > sha256sums.txt
+          cat sha256sums.txt
+
+      - name: Create GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          generate_release_notes: true
+          files: |
+            dist/*.tar.gz
+            dist/sha256sums.txt

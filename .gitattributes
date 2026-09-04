@@ -1,0 +1,13 @@
+# Normalize line endings so scripts and CI workflows are always LF
+# (GitHub Actions Linux runners and OpenWrt /bin/sh both break on CRLF).
+* text=auto
+
+# Shell scripts (also executed on OpenWrt after install) must be LF.
+*.sh text eol=lf
+
+# GitHub Actions workflow files must be LF.
+*.yml text eol=lf
+*.yaml text eol=lf
+
+# OpenWrt packaging assets (init scripts etc.) must be LF.
+packaging/openwrt/* text eol=lf

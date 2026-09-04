@@ -66,6 +66,61 @@ OmniIPTV Engine 是一款面向家庭/小型商业场景的 IPTV 智能网关系
 
 > 依赖注意：splice/IGMP 等为 Linux-only；Windows 上因 `nix`（`#![cfg(unix)]`）无法编译整个 workspace。
 
+## OpenWrt 预编译产物（GitHub Actions 自动化）
+
+仓库内置两个 GitHub Actions 工作流（`<repo>/.github/workflows/`）：
+
+| 工作流 | 触发 | 作用 |
+|--------|------|------|
+| `ci.yml` | push main / PR | Linux runner 上 `cargo check` 编译门禁 |
+| `release.yml` | push main、push `v*` tag、手动 | musl 静态交叉编译并打包 tar.gz；tag 自动创建 GitHub Release |
+
+### 架构与产物
+
+`release.yml` 用 **cargo-zigbuild（zig 链接器）+ rustup musl 目标**交叉编译，
+产物为**纯静态二进制**（`statically linked`，不依赖 OpenWrt 的 libc/运行时），
+解压即可运行。文件名形如 `omniiptv-engine-<版本>-openwrt-<架构>.tar.gz`：
+
+| 包内架构标签 | Rust 目标三元组 | 适用 OpenWrt |
+|--------------|-----------------|--------------|
+| `amd64` | `x86_64-unknown-linux-musl` | x86/64（主流 x86 软路由，含虚拟化/旁路由） |
+| `x86_32` | `i686-unknown-linux-musl` | x86（32 位旧软路由） |
+| `arm64` | `aarch64-unknown-linux-musl` | aarch64（ARMv8 路由器，如 R2S/R4S/各类新 ARM 设备） |
+| `armv7` | `armv7-unknown-linux-musleabihf` | 32 位 ARM 硬浮点（cortex-a7/a9/a15 等） |
+| `armv6` | `arm-unknown-linux-musleabihf` | 老款 32 位 ARM 硬浮点（arm1176jzf-s 等） |
+| `armv5` | `armv5te-unknown-linux-musleabi` | 最老款 ARM 软浮点设备（full 组合才构建） |
+
+架构组合（`workflow_dispatch` 的 `profile` 参数）：
+
+- `ci`：amd64 + arm64 + armv7 —— push main 时自动构建并上传 artifact
+- `core`：amd64 + x86_32 + arm64 + armv7 + armv6 —— **push `v*` tag 的默认组合**，自动发 Release
+- `full`：core + armv5 —— 手动选择，覆盖最全
+- `amd64`：仅 amd64，快速验证
+
+> ⚠️ 为什么没有 mips/mipsel/mips64（老款 ramips/ath79 等路由器）：
+> Rust stable 已不再为 MIPS 目标提供预编译 std（`rustup target add mips*-unknown-linux-musl`
+> 已不可用），故自动化流程无法输出 MIPS 静态二进制。这类设备请用 OpenWrt SDK
+> 源码树编译：把 `packaging/openwrt/` 下的 `Makefile` 与 `omni-iptv-engine.init`
+> 放入 OpenWrt SDK 的 `package/omniiptv-engine/`，然后
+> `make package/omniiptv-engine/compile`。
+
+### 安装到 OpenWrt
+
+```sh
+# 下载对应架构的 tar.gz 后：
+tar -C / -xzf omniiptv-engine-<版本>-openwrt-<架构>.tar.gz
+
+# 手动运行（首次可前台观察日志）
+/usr/local/bin/omni-iptv-engine --config /etc/omniiptv/config.toml
+
+# 或注册为 procd 服务，开机自启
+/etc/init.d/omniiptv-engine enable
+/etc/init.d/omniiptv-engine start
+```
+
+先编辑 `/etc/omniiptv/config.toml` 匹配你的网络；即使不改，守护进程也会按
+内置默认配置启动。更多打包细节见 `packaging/openwrt/package-static.sh`。
+
 ## 快速开始
 
 ### 依赖

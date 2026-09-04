@@ -1,0 +1,39 @@
+# ---------------------------------------------------------------------------
+# OmniIPTV Engine — CI (code gate)
+#
+# 快速编译门禁：在 Ubuntu (Linux) runner 上对 workspace 做 cargo check。
+#   - 本仓库包含 Linux-only 代码 (nix/splice/IGMP)，Windows 无法编译，
+#     因此这里必须使用 ubuntu-latest。
+#   - 注意：仓库代码尚未 rustfmt 对齐，所以本流程故意不跑 cargo fmt 门禁。
+#
+# 交叉编译 + OpenWrt 二进制产物由 release.yml 负责（tag 自动 Release，
+# main 分支 push 自动产出 amd64/arm64/armv7 artifact）。
+# ---------------------------------------------------------------------------
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  check:
+    name: cargo check (workspace)
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install Rust (stable)
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Rust cache
+        uses: Swatinem/rust-cache@v2
+
+      - name: cargo check (locked)
+        run: cargo check --locked --workspace --all-targets
