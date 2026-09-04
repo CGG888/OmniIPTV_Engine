@@ -217,7 +217,7 @@ impl MatrixWindow {
 
         if is_new {
             self.media_order.push_back(seq_num);
-            self.evict_oldest(&mut self.media_buffer, &mut self.media_order, self.media_capacity);
+            Self::evict_oldest(&mut self.media_buffer, &mut self.media_order, self.media_capacity);
         }
 
         // Check if we can recover any packets now
@@ -232,7 +232,7 @@ impl MatrixWindow {
 
         if is_new {
             self.column_fec_order.push_back(sn);
-            self.evict_oldest(
+            Self::evict_oldest(
                 &mut self.column_fec_buffer,
                 &mut self.column_fec_order,
                 self.column_fec_capacity,
@@ -248,7 +248,7 @@ impl MatrixWindow {
 
         if is_new {
             self.row_fec_order.push_back(sn);
-            self.evict_oldest(&mut self.row_fec_buffer, &mut self.row_fec_order, self.row_fec_capacity);
+            Self::evict_oldest(&mut self.row_fec_buffer, &mut self.row_fec_order, self.row_fec_capacity);
         }
     }
 
@@ -256,7 +256,6 @@ impl MatrixWindow {
     /// Guards against unbounded growth; the recovery logic itself is
     /// unchanged — only entries past the window budget are discarded.
     fn evict_oldest<T>(
-        &mut self,
         buf: &mut HashMap<u16, T>,
         order: &mut VecDeque<u16>,
         capacity: usize,
