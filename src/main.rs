@@ -15,7 +15,6 @@ use clap::Parser;
 use tracing::info;
 use tracing_subscriber::{
     fmt,
-    fmt::writer::{BoxMakeWriter, MakeWriterExt},
     layer::{Layer, SubscriberExt},
     util::SubscriberInitExt,
     EnvFilter,
@@ -91,42 +90,92 @@ fn init_tracing(
     let env_filter = EnvFilter::try_from_default_env()
         .unwrap_or_else(|_| EnvFilter::new(logging.level.clone()));
 
-    // Pick the writer: daily-rotated file appender (non-blocking) or stderr.
-    let (writer, guard): (
-        BoxMakeWriter,
-        Option<tracing_appender::non_blocking::WorkerGuard>,
-    ) = match &logging.dir {
-        Some(dir) if !dir.is_empty() => {
-            // daily(dir, prefix) => files like "omniiptv.log.2026-08-31"
-            let file_appender = tracing_appender::rolling::daily(dir, "omniiptv.log");
-            let (non_blocking, guard) = tracing_appender::non_blocking(file_appender);
-            (BoxMakeWriter::new(non_blocking), Some(guard))
+    // Choose format based on settings
+    let fmt_layer = match logging.format.trim().to_ascii_lowercase().as_str() {
+        "json" => {
+            if logging.dir.is_some() && !logging.dir.as_ref().unwrap().is_empty() {
+                // File logging with JSON format
+                let file_appender = tracing_appender::rolling::daily(&logging.dir.clone().unwrap(), "omniiptv.log");
+                let (non_blocking, guard) = tracing_appender::non_blocking(file_appender);
+                let layer = fmt::layer()
+                    .with_target(true)
+                    .with_thread_ids(debug)
+                    .with_file(debug)
+                    .with_line_number(debug)
+                    .with_writer(non_blocking)
+                    .json();
+                tracing_subscriber::registry()
+                    .with(env_filter)
+                    .with(layer)
+                    .init();
+                return Some(guard);
+            } else {
+                // Stderr with JSON format
+                fmt::layer()
+                    .with_target(true)
+                    .with_thread_ids(debug)
+                    .with_file(debug)
+                    .with_line_number(debug)
+                    .json()
+            }
         }
-        _ => (BoxMakeWriter::new(std::io::stderr().make_writer()), None),
+        "compact" => {
+            if logging.dir.is_some() && !logging.dir.as_ref().unwrap().is_empty() {
+                let file_appender = tracing_appender::rolling::daily(&logging.dir.clone().unwrap(), "omniiptv.log");
+                let (non_blocking, guard) = tracing_appender::non_blocking(file_appender);
+                let layer = fmt::layer()
+                    .with_target(true)
+                    .with_thread_ids(debug)
+                    .with_file(debug)
+                    .with_line_number(debug)
+                    .with_writer(non_blocking)
+                    .compact();
+                tracing_subscriber::registry()
+                    .with(env_filter)
+                    .with(layer)
+                    .init();
+                return Some(guard);
+            } else {
+                fmt::layer()
+                    .with_target(true)
+                    .with_thread_ids(debug)
+                    .with_file(debug)
+                    .with_line_number(debug)
+                    .compact()
+            }
+        }
+        _ => {
+            // Default or "pretty" - use default formatting
+            if logging.dir.is_some() && !logging.dir.as_ref().unwrap().is_empty() {
+                let file_appender = tracing_appender::rolling::daily(&logging.dir.clone().unwrap(), "omniiptv.log");
+                let (non_blocking, guard) = tracing_appender::non_blocking(file_appender);
+                let layer = fmt::layer()
+                    .with_target(true)
+                    .with_thread_ids(debug)
+                    .with_file(debug)
+                    .with_line_number(debug)
+                    .with_writer(non_blocking);
+                tracing_subscriber::registry()
+                    .with(env_filter)
+                    .with(layer)
+                    .init();
+                return Some(guard);
+            } else {
+                fmt::layer()
+                    .with_target(true)
+                    .with_thread_ids(debug)
+                    .with_file(debug)
+                    .with_line_number(debug)
+            }
+        }
     };
-
-    // Common fmt knobs; then the format-specific layer, boxed so the arms unify.
-    let base = fmt::layer()
-        .with_target(true)
-        .with_thread_ids(debug)
-        .with_file(debug)
-        .with_line_number(debug)
-        .with_writer(writer);
-
-    let fmt_layer: Box<dyn Layer<tracing_subscriber::Registry> + Send + Sync> =
-        match logging.format.trim().to_ascii_lowercase().as_str() {
-            "json" => Box::new(base.json()),
-            "compact" => Box::new(base.compact()),
-            "pretty" => Box::new(base.pretty()),
-            _ => Box::new(base),
-        };
 
     tracing_subscriber::registry()
         .with(env_filter)
-        .with(fmt_layer.as_ref())
+        .with(fmt_layer)
         .init();
 
-    guard
+    None
 }
 
 #[tokio::main]
