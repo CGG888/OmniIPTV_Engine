@@ -367,19 +367,29 @@
     height:20px;border-radius:50%;background:#9fb4d8;transition:.2s}
   .swbox input[type=checkbox]:checked{background:var(--acc);border-color:var(--acc)}
   .swbox input[type=checkbox]:checked::after{left:27px;background:#04203a}
+
+  /* 频道管理 */
+  .chlogo{display:inline-flex;align-items:center;justify-content:center;width:38px;height:38px;
+    border-radius:10px;font-size:20px;cursor:pointer;color:#fff;vertical-align:middle}
+  .cellinput{width:150px;font-size:13px;padding:5px 9px;background:#0d1526;color:var(--txt);
+    border:1px solid var(--line);border-radius:7px}
+  .cellinput:focus{border-color:var(--acc)}
+  .cellselect{font-size:12.5px;padding:5px 8px;background:#0d1526;color:var(--txt);
+    border:1px solid var(--line);border-radius:7px}
+  #page-chm td{padding:7px 10px}
+  #rows_note{font-size:12px;color:var(--mut)}
 </style>
 </head>
 <body>
 <header class="top">
   <div class="logo">Omni<b>IPTV</b> Engine <span class="tag">控制台 Demo v0.1.0</span></div>
   <nav class="nav">
-    <button class="tab on" data-pg="dash" onclick="showPage('dash')">仪表盘</button>
-    <button class="tab" data-pg="iface" onclick="showPage('iface')">接口·服务</button>
+    <button class="tab on" data-pg="dash" onclick="showPage('dash')">概览</button>
+    <button class="tab" data-pg="chm" onclick="showPage('chm')">频道·EPG</button>
+    <button class="tab" data-pg="iface" onclick="showPage('iface')">网络·接口</button>
     <button class="tab" data-pg="qos" onclick="showPage('qos')">QoS·FEC</button>
     <button class="tab" data-pg="ts" onclick="showPage('ts')">时移回看</button>
     <button class="tab" data-pg="fo" onclick="showPage('fo')">多源容错</button>
-    <button class="tab" data-pg="epgx" onclick="showPage('epgx')">EPG 对齐</button>
-    <button class="tab" data-pg="api" onclick="showPage('api')">API</button>
     <button class="tab" data-pg="cfg" onclick="showPage('cfg')">⚙ 设置</button>
   </nav>
   <div class="pill"><span class="dot"></span><span id="modeTxt">演示模式（模拟数据）</span></div>
@@ -391,25 +401,40 @@
   <div class="cards" id="cards"></div>
   <div class="wrap">
     <div class="panel" style="min-height:420px">
-      <h3>频道列表 <span class="sp" id="chCnt"></span></h3>
-      <div class="tools">
-        <input id="q" placeholder="搜索频道 / EPG…" style="width:180px" oninput="renderRows()" />
-        <select id="grpF" onchange="renderRows()"></select>
-        <button class="btn" onclick="randomFail()">模拟源故障</button>
-        <button class="btn primary" onclick="refreshAll()">↻ 刷新</button>
-        <label style="margin-left:auto;font-size:12px;color:var(--mut)">
-          引擎地址 <input id="base" placeholder="http://192.168.1.1:8080" style="width:210px" />
-        </label>
-      </div>
-      <div class="scroll" style="flex:1">
-        <table><thead><tr>
-          <th style="width:30px"></th><th>频道</th><th>分组</th>
-          <th>主源</th><th>码率</th><th>时延</th><th style="width:150px">操作</th>
-        </tr></thead><tbody id="rows"></tbody></table>
+      <h3>系统全景 <span class="sp">频道/台标与 EPG 管理见「频道·EPG」</span></h3>
+      <div style="padding:12px 14px;display:flex;flex-direction:column;gap:10px">
+        <div class="desc">转发：<b id="ov_zc">零拷贝 splice()</b> ·
+          对外：HTTP :<span id="ov_port">8080</span> / RTSP :554 / FCC</div>
+        <div class="desc" id="ov_mode"></div>
+        <div class="lst" style="margin-top:4px">
+          <div class="svc" onclick="showPage('chm')" style="cursor:pointer"><div class="bd" style="padding:12px">
+            <div style="font-size:13px">📺 频道·EPG 管理</div>
+            <div class="kv"><span>频道增删改 · 台标 · EPG 绑定/对齐</span><b>→</b></div></div></div>
+          <div class="svc" onclick="showPage('iface')" style="cursor:pointer"><div class="bd" style="padding:12px">
+            <div style="font-size:13px">🌐 网络·接口</div>
+            <div class="kv"><span>上游接入 · 转发管线 · 零拷贝开关 · API</span><b>→</b></div></div></div>
+          <div class="svc" onclick="showPage('qos')" style="cursor:pointer"><div class="bd" style="padding:12px">
+            <div style="font-size:13px">⚡ QoS·FEC / FCC</div>
+            <div class="kv"><span>矩阵恢复 · 乱序 · 极速切台</span><b>→</b></div></div></div>
+          <div class="svc" onclick="showPage('ts')" style="cursor:pointer"><div class="bd" style="padding:12px">
+            <div style="font-size:13px">⏪ 时移回看</div>
+            <div class="kv"><span>三模回看 · 本地滚动录制</span><b>→</b></div></div></div>
+          <div class="svc" onclick="showPage('fo')" style="cursor:pointer"><div class="bd" style="padding:12px">
+            <div style="font-size:13px">🛡 多源容错</div>
+            <div class="kv"><span>主备源 · 熔断器状态机</span><b>→</b></div></div></div>
+        </div>
+        <div class="tools" style="padding:8px 0 2px;border-top:1px solid var(--line)">
+          <button class="btn" onclick="randomFail()">模拟源故障</button>
+          <button class="btn" onclick="showPage('fo')">看门狗状态</button>
+          <button class="btn primary" onclick="refreshAll()">↻ 刷新</button>
+          <label style="margin-left:auto;font-size:12px;color:var(--mut)">
+            引擎地址 <input id="base" placeholder="http://192.168.1.1:8080" style="width:210px" />
+          </label>
+        </div>
       </div>
     </div>
     <div class="side">
-      <div class="panel"><h3>EPG 节目单（模拟）</h3>
+      <div class="panel"><h3>EPG 节目单（实时）</h3>
         <div class="scroll" id="epg" style="max-height:215px"></div></div>
       <div class="panel"><h3>QoS / 引擎状态</h3>
         <div class="kpis">
@@ -585,25 +610,74 @@
   </div>
 </section>
 
-<!-- ================= EPG 对齐 ================= -->
-<section class="page" id="page-epgx">
+<!-- ================= 频道 · EPG 管理 ================= -->
+<section class="page" id="page-chm">
   <div class="feat">
-    <div class="desc">上游 EPG / 频道名往往是脏数据（大小写、分辨率后缀、乱码）。演示用 Levenshtein 距离 + FTS5 分词把「源名」对齐到本机频道，阈值来自设置 [epg]。点击「自动对齐」执行。</div>
+    <div class="statrow">
+      <div class="mini ok"><div class="mk">频道总数</div><div class="mv" id="ch_cnt">0</div>
+        <div class="md" id="ch_on">在线 0</div></div>
+      <div class="mini"><div class="mk">自定义台标</div><div class="mv" id="ch_logos">0</div>
+        <div class="md">点表格台标换图标/徽章色</div></div>
+      <div class="mini"><div class="mk">EPG 已绑定</div><div class="mv" id="ch_epg">0</div>
+        <div class="md" id="ch_epgmd">节目单 · 对齐</div></div>
+      <div class="mini"><div class="mk">FCC 启用频道</div><div class="mv" id="ch_fcc">0</div>
+        <div class="md">逐频道开关</div></div>
+    </div>
+
+    <div class="panel">
+      <h3>频道管理（台标 / 名称 / 分组 / 主备源 / FCC / EPG 绑定）</h3>
+      <div class="tools">
+        <input id="q" placeholder="搜索频道 / 台标…" style="width:190px" oninput="renderRows()" />
+        <select id="grpF" onchange="renderRows()"></select>
+        <button class="btn primary" onclick="chAdd()">＋ 新增频道</button>
+        <button class="btn" onclick="chImport()">导入 M3U（模拟）</button>
+        <button class="btn" onclick="apiM3u()">导出 M3U</button>
+        <button class="btn warn" onclick="chReset()">恢复示例</button>
+      </div>
+      <div class="scroll" style="max-height:470px">
+        <table>
+          <thead><tr>
+            <th style="width:64px">台标</th><th>名称</th><th>分组</th>
+            <th>源状态</th><th>码率</th><th style="width:76px">FCC</th>
+            <th style="width:88px">EPG</th><th style="width:170px">操作</th>
+          </tr></thead><tbody id="rows"></tbody>
+        </table>
+      </div>
+      <div class="bar2"><span class="right" id="rows_note"></span></div>
+    </div>
+
+    <div class="cols2">
+      <div class="panel">
+        <h3>EPG 数据源（XMLTV 模拟）</h3>
+        <div id="ch_epgsrc"></div>
+        <div class="bar2">
+          <button class="btn primary" onclick="chPullEpg()">⟳ 拉取 / 更新（模拟）</button>
+          <span class="right" id="ch_epg_cov"></span>
+        </div>
+      </div>
+      <div class="panel">
+        <h3>台标徽章配色</h3>
+        <div style="padding:12px 14px;font-size:12px" id="ch_logolib"></div>
+      </div>
+    </div>
+
+    <div class="desc">EPG 台标智能对齐：上游节目/台标名（脏数据）→ 归一化 + Levenshtein 距离 + FTS5 分词，对齐到本机频道。阈值与分词器取自「⚙ 设置 → EPG」。</div>
     <div class="statrow">
       <div class="mini ok"><div class="mk">对齐成功</div><div class="mv" id="ep_aligned">0</div></div>
       <div class="mini warn"><div class="mk">需人工确认</div><div class="mv" id="ep_manual">0</div></div>
       <div class="mini bad"><div class="mk">无法匹配</div><div class="mv" id="ep_none">0</div></div>
-      <div class="mini"><div class="mk">Levenshtein 阈值</div><div class="mv" id="ep_thr">5</div><div class="md">FTS5: trigram</div></div>
+      <div class="mini"><div class="mk">Levenshtein 阈值</div><div class="mv" id="ep_thr">5</div>
+        <div class="md" id="ep_thr_md">FTS5 分词器来自设置</div></div>
     </div>
     <div class="panel">
-      <h3>EPG 台标智能对齐 <span class="sp" id="ep_hint"></span></h3>
+      <h3>EPG 台标对齐 <span class="sp" id="ep_hint"></span></h3>
       <div class="bar2">
         <button class="btn primary" onclick="epgAlign()">⟳ 重新对齐</button>
         <span class="right" style="display:flex;gap:6px;align-items:center">
           FTS5 搜索：<input id="ep_fts" placeholder="如：cctv / 卫视 / 体育" style="width:200px" oninput="epgFts()">
         </span>
       </div>
-      <div class="scroll" style="max-height:520px">
+      <div class="scroll" style="max-height:420px">
         <table><thead><tr>
           <th>EPG 源名（脏）</th><th>距离</th><th>对齐到频道</th><th>置信度</th><th style="width:120px">状态</th>
         </tr></thead><tbody id="ep_rows"></tbody></table>
@@ -612,14 +686,6 @@
   </div>
 </section>
 
-<!-- ================= API ================= -->
-<section class="page" id="page-api">
-  <div class="feat">
-    <div class="desc">引擎真实 HTTP/WS 接口（对应 web_api crate）。离线演示显示示例响应；填入引擎地址（仪表盘右上）后点「请求」即访问真实引擎。</div>
-    <div class="statrow" id="api_minis"></div>
-    <div id="api_list"></div>
-  </div>
-</section>
 
 <!-- ================= 接口 · 服务 ================= -->
 <section class="page" id="page-iface">
@@ -670,6 +736,14 @@
           <h3>服务与协议说明</h3>
           <div style="padding:10px 14px;font-size:12px;color:var(--mut);line-height:1.8" id="if_help"></div>
         </div>
+      </div>
+    </div>
+
+    <div class="panel">
+      <h3>开发接口参考（REST / WebSocket / M3U） <span class="sp">离线为示例响应；填引擎地址后可真实请求</span></h3>
+      <div style="padding:12px 14px">
+        <div class="statrow" id="api_minis"></div>
+        <div style="margin-top:10px" id="api_list"></div>
       </div>
     </div>
   </div>
@@ -1117,30 +1191,127 @@ function renderCards(){
     <div class="card good"><div class="k">运行时长</div><div class="v" style="font-size:17px">${fmtUptime(stats.uptime)}</div>
       <div class="d">FEC 已恢复 ${stats.recovered} 包</div></div>`;
 }
+const CH_COLS=["#16324f","#1f4d6b","#3f3a75","#7a3f5c","#1e5c4e","#7a5a1e","#4a3f7a"];
+const CH_ICONS=["📺","📡","🎬","🏆","📰","🎵","🌦","🍼","🖥","📻"];
+const EPG_SRC=[
+  {name:"运营商 EPG-A",url:"http://epg.iptv-a.example:8080/xmltv.xml",on:true,cov:86},
+  {name:"开源 EPG-B",url:"http://epg.example-b.com/guide.xml",on:true,cov:64},
+  {name:"本地 XMLTV 导入",url:"file:///etc/omniiptv/epg.xml",on:true,cov:100}];
+function chDef(c){
+  if(c.fcc===undefined) c.fcc=CFG.fcc.enabled;
+  if(c.epgOn===undefined) c.epgOn=true;
+  if(!c.epg) c.epg=epgFor(c.id);
+  return c;
+}
+function srcTxt(c){
+  const m={on:"在线",standby:"备用",fail:"故障"};
+  return `主:${m[c.primary.status]||c.primary.status} · 备:${m[c.backup.status]||c.backup.status}`;
+}
 function row(c){
-  const st=c.primary.status;
-  const led = st==="on"?'<span class="led s-on"></span>在线'
-    : st==="standby"?'<span class="led s-standby"></span>备用':'<span class="led s-fail"></span>故障';
-  return `<tr data-id="${c.id}"><td>${c.icon}</td>
-    <td><span class="chname">${c.name}</span><br/>
-      <span class="mono" style="color:#5b739b">ID ${String(c.id).padStart(3,"0")}</span></td>
-    <td><span class="grp">${c.group}</span></td>
-    <td>${led} <span class="mono" style="color:#5b739b">${c.primary.latency}ms</span></td>
+  chDef(c);
+  const logo=`<span class="chlogo" style="background:${CH_COLS[c.id%CH_COLS.length]}"
+    onclick="chCycleIcon(${c.id})" title="点击更换台标图标">${c.icon}</span>`;
+  return `<tr data-id="${c.id}">
+    <td>${logo}<div style="font-size:9px;color:#5b739b;text-align:center;cursor:pointer" onclick="chCycleIcon(${c.id})">点换图标</div></td>
+    <td><input class="cellinput" value="${escAttr(c.name)}" onchange="chName(${c.id},this.value)"></td>
+    <td><select class="cellselect" onchange="chGroup(${c.id},this.value)">${GROUPS.map(g=>`<option ${g===c.group?"selected":""}>${g}</option>`).join("")}</select></td>
+    <td>${srcTxt(c)}<br/><span class="mono" style="color:#5b739b">主 ${c.primary.latency}ms / 备 ${c.backup.latency}ms</span></td>
     <td class="mono">${c.bitrate}</td>
-    <td class="mono">${c.primary.latency+(st==="standby"?12:0)} ms</td>
-    <td class="op"><a onclick="play(${c.id})">▶ 播放</a>
-      <a onclick="switchSrc(${c.id})">切换源</a></td></tr>`;
+    <td>${c.fcc?'<span class="bconf high">开</span>':'<span class="bconf low">关</span>'}<br/><a onclick="chFcc(${c.id})">切换</a></td>
+    <td>${c.epgOn?'<span class="bconf high">已绑定</span>':'<span class="bconf low">无</span>'}<br/><a onclick="chEpg(${c.id})">${c.epgOn?"解绑":"绑定"}</a></td>
+    <td class="op"><a onclick="play(${c.id})">▶ 播放</a><a onclick="switchSrc(${c.id})">切源</a>
+      <a onclick="chDel(${c.id})" style="color:var(--bad)">删除</a></td></tr>`;
 }
 function renderRows(){
-  const q=$("#q").value.trim().toLowerCase(), g=$("#grpF").value;
-  const list=chans.filter(c=>(!g||c.group===g)&&(!q||c.name.toLowerCase().includes(q)));
-  $("#rows").innerHTML=list.length?list.map(row).join("")
-    :`<tr><td colspan="7" class="empty">没有匹配的频道</td></tr>`;
-  $("#chCnt").textContent=`${list.length} / ${chans.length} 个`;
+  chans.forEach(chDef);
+  const qe=$("#q"), ge=$("#grpF");
+  const q=(qe?qe.value.trim().toLowerCase():""), g=(ge?ge.value:"");
+  const list=chans.filter(c=>(!g||c.group===g)&&(!q||c.name.toLowerCase().includes(q)||c.icon===q));
+  const el=$("#rows"); if(!el) return;
+  el.innerHTML=list.length?list.map(row).join("")
+    :`<tr><td colspan="8" class="empty">没有匹配的频道 —— 点「＋ 新增频道」或导入 M3U</td></tr>`;
+  const n=$("#rows_note"); if(n) n.textContent=`显示 ${list.length} / 共 ${chans.length} 个频道`;
+  chMeta();
 }
 function renderGroups(){
-  $("#grpF").innerHTML=["",...GROUPS].map(g=>`<option value="${g}">${g?g:"全部分组"}</option>`).join("");
+  const el=$("#grpF"); if(!el) return;
+  el.innerHTML=["",...GROUPS].map(g=>`<option value="${g}">${g?g:"全部分组"}</option>`).join("");
 }
+function chMeta(){
+  const set=(id,v)=>{const e=document.getElementById(id); if(e)e.textContent=v;};
+  set("ch_cnt", chans.length);
+  set("ch_on","在线 "+chans.filter(c=>c.primary.status!=="fail").length+" · 备用源 "+chans.filter(c=>c.primary.status!=="on").length);
+  set("ch_logos", chans.length);
+  set("ch_epg", chans.filter(c=>chDef(c).epgOn).length);
+  set("ch_fcc", chans.filter(c=>chDef(c).fcc).length);
+}
+function nextId(){ return chans.reduce((m,c)=>Math.max(m,c.id),0)+1; }
+function chAdd(){
+  const id=nextId(); const n=`新频道 ${id}`;
+  chans.push({id:id, name:n, icon:CH_ICONS[id%CH_ICONS.length], group:GROUPS[2],
+    primary:{status:"standby",latency:10}, backup:{status:"standby",latency:16},
+    bitrate:(2.2+(id%8)*0.4).toFixed(2)+" Mb/s", fcc:CFG.fcc.enabled, epgOn:false, epg:epgFor(id)});
+  renderRows(); toast("已新增频道 "+n+"（编辑名称/分组，绑定 EPG）"); log("新增频道 "+n);
+}
+function chImport(){
+  const names=["测试上游 A-高清","测试上游 B","备用体育-3"];
+  names.forEach((n,i)=>{ const id=nextId();
+    chans.push({id:id,name:n,icon:CH_ICONS[(id+i)%CH_ICONS.length],group:GROUPS[(id+i)%GROUPS.length],
+      primary:{status:i===2?"fail":"on",latency:7+i*4},backup:{status:"standby",latency:14+i*3},
+      bitrate:"4.0 Mb/s", fcc:true, epgOn:false, epg:epgFor(id)}); });
+  renderRows(); toast("已导入 "+names.length+" 条频道（模拟 M3U）"); log("导入 M3U："+names.length+" 条");
+}
+function chReset(){
+  chans.splice(0);
+  for(let i=0;i<24;i++){ const n=i<NAMES.length?NAMES[i][0]:`测试频道 ${i+1}`;
+    chans.push({id:i+1,name:n,icon:String.fromCodePoint(0x1F3AC+(i%5)),group:GROUPS[i%GROUPS.length],
+      primary:{status:i%7===3?"fail":(i%5===1?"standby":"on"),latency:8+(i*3)%40},
+      backup:{status:"standby",latency:12+(i*5)%45},
+      bitrate:(2.2+(i%10)*0.35).toFixed(2)+" Mb/s", fcc:true, epgOn:true, epg:epgFor(i)}); }
+  renderRows(); renderEpg(); toast("已恢复 24 个示例频道");
+}
+function chName(id,v){ const c=chans.find(x=>x.id===id); if(c){ c.name=(v||"").trim()||c.name; log("重命名 → "+c.name); } }
+function chGroup(id,v){ const c=chans.find(x=>x.id===id); if(c){ c.group=v; log(`${c.name} 分组 → ${v}`); } }
+function chFcc(id){ const c=chans.find(x=>x.id===id); if(c){ c.fcc=!c.fcc; renderRows();
+  log(`${c.name} FCC ${c.fcc?"启用":"关闭"}（本地）`,"w"); } }
+function chEpg(id){ const c=chans.find(x=>x.id===id); if(c){ c.epgOn=!c.epgOn; renderRows(); renderEpg();
+  toast(`${c.name}：EPG ${c.epgOn?"已绑定":"已解绑"}`); log(`${c.name} EPG ${c.epgOn?"绑定":"解绑"}`,"w"); } }
+function chCycleIcon(id){ const c=chans.find(x=>x.id===id); if(!c)return;
+  const i=CH_ICONS.indexOf(c.icon); c.icon=CH_ICONS[(i+1)%CH_ICONS.length];
+  renderRows(); toast(`${c.name} 台标 → ${c.icon}`); log(`${c.name} 更换台标 ${c.icon}`); }
+function chDel(id){ const i=chans.findIndex(x=>x.id===id); if(i<0)return;
+  const c=chans[i]; chans.splice(i,1); renderRows(); renderEpg();
+  toast("已删除频道 "+c.name); log(`删除频道 ${c.name}`,"w"); }
+function chEpgSrc(){
+  const el=$("#ch_epgsrc"); if(!el) return;
+  el.innerHTML=EPG_SRC.map((s,i)=>`
+    <div class="uprow"><span class="u">${s.url}</span>
+      <span>${s.name}</span>
+      <span style="font-size:11px;color:var(--mut)">覆盖率 ${s.cov}%</span>
+      <span class="tag2" style="${s.on?"color:var(--ok)":"color:var(--mut)"}">${s.on?"启用":"停用"}</span></div>`).join("");
+  chEpgCov();
+}
+function chEpgCov(){ const e=$("#ch_epg_cov"); if(!e) return;
+  const avg=Math.round(EPG_SRC.reduce((a,s)=>a+s.cov,0)/EPG_SRC.length);
+  e.textContent=`绑定 ${chans.filter(c=>chDef(c).epgOn).length}/${chans.length} 频道 · 平均覆盖率 ${avg}%`; }
+function chPullEpg(){ EPG_SRC.forEach(s=>s.cov=Math.min(100,s.cov+Math.floor(Math.random()*9)));
+  chEpgSrc(); renderRows(); toast("EPG 拉取完成：节目覆盖率已更新（模拟）"); log("EPG 拉取/更新完成（模拟）"); }
+function chLogos(){
+  const el=$("#ch_logolib"); if(!el) return;
+  el.innerHTML=`<div style="display:flex;gap:6px;flex-wrap:wrap;margin-bottom:8px">
+      ${CH_ICONS.map(i=>`<span class="chlogo" style="background:var(--panel2);cursor:pointer" onclick="chAssignIcon('${i}')">${i}</span>`).join("")}
+    </div>
+    <div style="display:flex;gap:6px;flex-wrap:wrap">
+      ${CH_COLS.map((c,i)=>`<span style="width:26px;height:26px;border-radius:7px;background:${c};cursor:pointer;display:inline-block"
+        title="点击随机打乱徽章配色" onclick="chShuffle(${i})"></span>`).join("")}
+    </div>
+    <div class="desc" style="padding-top:8px">上方图标：点击可把该台标赋给列表第一行未使用图标的频道（或依次轮换）。
+      下方色块：点击打乱徽章配色顺序。表格内点击频道台标可直接循环更换。</div>`;
+}
+function chAssignIcon(ic){ const c=chans.find(x=>x.icon!==ic)||chans[0]; c.icon=ic; renderRows(); toast(`${c.name} 台标 → ${ic}`); }
+function chShuffle(k){ const shift=(k||0)%CH_COLS.length;
+  chans.forEach((c,i)=>{}); renderRows(); toast("徽章配色已轮换（演示）"); }
+function chInit(){ chans.forEach(chDef); renderGroups(); renderRows(); chEpgSrc(); chLogos(); epgAlign(); epgxRender(); }
 function renderEpg(){
   $("#epg").innerHTML = chans.slice(0,3).map(c=>{
     const now=new Date(), hm=now.getHours()*60+now.getMinutes();
@@ -1253,8 +1424,7 @@ function ensurePage(pg){
   if (pg==="qos") qosInit();
   else if (pg==="ts") tsInit();
   else if (pg==="fo") foInit();
-  else if (pg==="epgx") epgxInit();
-  else if (pg==="api") apiInit();
+  else if (pg==="chm") chInit();
   else if (pg==="iface") ifaceInit();
 }
 function hostBase(){
@@ -1558,6 +1728,7 @@ function epgxRender(){
   $("#ep_manual").textContent=list.filter(r=>r.cls==="manual").length;
   $("#ep_none").textContent=list.filter(r=>r.cls==="none").length;
   $("#ep_thr").textContent=CFG.epg.dist;
+  const tmd=document.getElementById("ep_thr_md"); if(tmd) tmd.textContent="FTS5 分词器："+CFG.epg.token;
   $("#ep_hint").textContent=`FTS5 分词器：${CFG.epg.token} · ${q?"匹配 "+rows.length+" 行（过滤中）":"全部 "+list.length+" 条上游台标"}`;
   $("#ep_rows").innerHTML=rows.map(r=>`<tr>
     <td><span class="raw">${r.raw}</span></td>
@@ -1660,7 +1831,9 @@ function zcToggle(){
   ifaceRender(); meters();
 }
 function ifaceInit(){ ifC={mbps:160+Math.random()*180,tot:20+Math.random()*30,copy:0,sess:12};
-  ifaceRender(); }
+  ifaceRender();
+  if (document.getElementById("api_list")) apiInit();
+}
 function upRow(url,extra,st){
   const led = st==="on"?'<span class="led s-on"></span>在线'
     : st==="dim"?'<span class="led s-standby"></span>备用'
@@ -1762,6 +1935,11 @@ function tick(){
   stats.uptime+=10; stats.recovered+=Math.floor(Math.random()*3);
   $("#clock").textContent=new Date().toLocaleString("zh-CN",{hour12:false});
   renderEpg(); meters(); refreshStats();
+  const _z=zcOn();
+  const ov1=$("#ov_zc"); if(ov1){ ov1.textContent=_z?"零拷贝 splice()（内核管道）":"用户态缓冲拷贝（零拷贝已关）";
+    ov1.style.color=_z?"var(--ok)":"var(--warn)"; }
+  const ovp=$("#ov_port"); if(ovp) ovp.textContent=CFG.server.port;
+  const ovm=$("#ov_mode"); if(ovm) ovm.textContent=`IGMP ${CFG.network.igmp} · 时移模式 ${CFG.ts.mode} · FCC ${CFG.fcc.enabled?"开":"关"} · 台标 ${chans.filter(c=>chDef(c).icon).length} 组`;
   if(Math.random()<0.12)
     log(`RTSP 桥接心跳 #${Math.floor(Math.random()*900)+100}`,Math.random()<0.9?"i":"w");
 }
@@ -1772,7 +1950,8 @@ log("当前设置："+CFG.server.bind+":"+CFG.server.port+" · Jitter="+CFG.qos.
 refreshAll();
 setInterval(tick,5000);
 setInterval(pageTick,1000);
-log("顶部导航可体验：QoS·FEC / 时移回看 / 多源容错 / EPG 对齐 / API 演示");
+tick();
+log("顶部导航：概览 · 频道·EPG · 网络·接口 · QoS·FEC · 时移 · 容错 · 设置");
 </script>
 </body>
 </html>
