@@ -9,12 +9,17 @@
 
 OmniIPTV Engine 是一款面向家庭/小型商业场景的 IPTV 智能网关系统，采用 Rust 语言开发，实现：
 
-- **零拷贝转发**: Linux `splice()` 内核态零拷贝，将运营商组播流转发至局域网
-- **极速切台 (FCC)**: 本地 GOP 环形快刷，切台延迟 < 200ms
-- **QoS 保障**: RTP Jitter Buffer + SMPTE 2022-1 FEC 纠错
-- **多源容错**: 主备源自动切换，熔断器保护
-- **时移回看**: HTTP 模板/RTSP 桥接/本地 SSD 滚动录制三模自适应
-- **Web 管理**: Vue 3 + Axum 单二进制部署
+- **组播转 HTTP**: Linux IGMP 组播 join + UDP→HTTP 转发（当前为**用户态**转发，splice 零拷贝尚未实现）
+- **极速切台 (FCC)**: 本地 GOP 环形快刷（库实现，待接入数据通路）
+- **QoS 保障**: RTP Jitter Buffer + SMPTE 2022-1 FEC 纠错（库实现，待接入数据通路）
+- **多源容错**: 主备源链 + 熔断器保护（手动切换 API 可用；看门狗自动探测待接线）
+- **时移回看**: HTTP 模板/RTSP 桥接/本地 SSD 滚动录制三模架构（库实现，无对外路由）
+- **Web 管理**: Axum REST/WebSocket + Vue 3 前端（前端为骨架，尚未嵌入二进制）
+
+> ⚠️ **实现状态（2026-08-12 校准）**：可端到端运行的是主链路
+> （config → SQLite → API → IGMP join → HTTP 转发，以及 `/api/metrics`）。
+> 上表标注"库实现/待接入"的能力目前仅有库代码与单元测试，**尚未接入实际
+> 组播/HTTP 数据通路**。逐阶段真实完成度见 `OmniIPTV_Engine_执行计划.md` 顶部。
 
 ## 架构
 
@@ -22,26 +27,28 @@ OmniIPTV Engine 是一款面向家庭/小型商业场景的 IPTV 智能网关系
 ┌─────────────────────────────────────────────────────────────┐
 │                    OmniIPTV Engine                          │
 ├─────────────────────────────────────────────────────────────┤
-│  frontend (Vue 3 SPA)                                       │
+│  frontend (Vue 3 SPA)  ← 骨架，未构建/未嵌入                 │
 ├─────────────────────────────────────────────────────────────┤
-│  web_api (Axum 0.7)                                        │
-│    ├── REST API: /api/channels, /api/status                │
-│    ├── WebSocket: /api/ws (real-time dashboard)            │
+│  web_api (Axum 0.7)  ← 主运行链路                           │
+│    ├── REST API: /api/health|status|metrics|channels|epg    │
+│    ├── WebSocket: /api/ws (real-time dashboard)             │
+│    ├── /stream/:id  /rtp/:addr (组播→HTTP 转发)             │
 │    └── M3U8 exporter                                        │
 ├─────────────────────────────────────────────────────────────┤
 │  core_logic                                                 │
-│    ├── FailoverOrchestrator (主备源切换 + 熔断)             │
-│    ├── EpgMatcher (台标清洗 + Levenshtein)                  │
-│    └── TimeshiftRouter (三模时移)                           │
+│    ├── FailoverOrchestrator (主备源链 + 熔断；手动切换可用)  │
+│    ├── EpgMatcher (台标清洗 + Levenshtein；FTS5 未接线)      │
+│    ├── TimeshiftRouter (三模时移；无对外路由)                │
+│    └── MetricsRegistry (Prometheus，/api/metrics 已接线)     │
 ├─────────────────────────────────────────────────────────────┤
-│  qos_engine                                                 │
+│  qos_engine  ← 库实现，当前无调用方                          │
 │    ├── JitterBuffer (RFC 1982 u16 序列号处理)               │
 │    ├── FecMatrixDecoder (SMPTE 2022-1 XOR)                 │
 │    └── FccRingBuffer (GOP 环形快刷)                         │
 ├─────────────────────────────────────────────────────────────┤
 │  core_network                                               │
-│    ├── IGMP v2/v3 (自动降级)                               │
-│    ├── splice() 零拷贝                                      │
+│    ├── IGMP 组播 join (原始 libc socket)                    │
+│    ├── forward_udp_to_tcp (用户态转发；真 splice 未实现)     │
 │    └── Multicast socket management                          │
 └─────────────────────────────────────────────────────────────┘
 ```
@@ -52,10 +59,12 @@ OmniIPTV Engine 是一款面向家庭/小型商业场景的 IPTV 智能网关系
 |------|------|
 | 异步运行时 | Tokio 1.x |
 | Web 框架 | Axum 0.7 |
-| 数据库 | sqlx (SQLite/PostgreSQL/MySQL) |
-| 底层网络 | `nix`, `socket2` |
-| 前端 | Vue 3 + Vite + TailwindCSS + Radix UI |
-| 交叉编译 | musl 静态链接 (OpenWrt) |
+| 数据库 | sqlx —— 当前仅 SQLite 后端被校验允许（PG/MySQL features 声明但未启用） |
+| 底层网络 | `nix`, `socket2`, `libc` |
+| 前端 | Vue 3 + Vite + TailwindCSS（骨架；Radix UI 未引入） |
+| 交叉编译 | musl 静态链接 (OpenWrt)，见 `packaging/openwrt` |
+
+> 依赖注意：splice/IGMP 等为 Linux-only；Windows 上因 `nix`（`#![cfg(unix)]`）无法编译整个 workspace。
 
 ## 快速开始
 
@@ -155,12 +164,15 @@ fcc_buffer_size_mb = 4     # 每频道 4MB GOP 缓存
 |------|------|------|
 | GET | `/api/health` | 健康检查 |
 | GET | `/api/status` | 服务器状态 |
+| GET | `/api/metrics` | Prometheus 文本指标 |
 | GET | `/api/channels` | 频道列表 |
 | GET | `/api/channels/:id` | 频道详情 |
 | GET | `/api/channels/:id/stream` | 获取播放 URL |
 | POST | `/api/channels/:id/switch` | 切换源 |
-| GET | `/api/epg/match?name=xxx` | EPG 台标匹配 |
+| GET | `/api/epg/match?name=xxx` | EPG 台标匹配（当前仅返回归一化结果） |
 | WS | `/api/ws` | WebSocket 实时监控 |
+| GET | `/stream/:id` | 组播→HTTP 直播流（视频播放器直连） |
+| GET | `/rtp/:addr` | 免数据库直连 RTP 组播代理，如 `/rtp/239.77.0.119:5146` |
 
 ## 许可证
 

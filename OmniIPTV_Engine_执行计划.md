@@ -1,6 +1,6 @@
 # OmniIPTV Engine 完整执行计划
 
-> **最后更新**: 2026-08-11
+> **最后更新**: 2026-08-12
 > **版本**: 0.1.0
 > **许可证**: AGPL-3.0
 
@@ -8,16 +8,37 @@
 
 ## 执行状态总览
 
+> ⚠️ **状态已按代码现实修正（2026-08-12）**。此前该表把全部阶段标为 ✅ 完成，
+> 但多数能力仅停留在"库代码 / 未接线"层面（依据见文末"状态与代码现实的差距"）。
+> 本次修正以"是否已接入实际运行链路并可端到端工作"为准。
+
 | 阶段 | 名称 | 状态 | 优先级 |
 |------|------|------|--------|
 | 阶段 0 | 项目初始化 | ✅ 完成 | - |
-| 阶段 1 | 底层 Zero-Copy 管道 (IGMP + splice) | ✅ 完成 | P0 |
-| 阶段 2 | FCC 极速切台引擎 (GOP 环形快刷) | ✅ 完成 | P0 |
-| 阶段 3 | QoS 传输增强 (Jitter Buffer + FEC) | ✅ 完成 | P1 |
-| 阶段 4 | 核心业务编排 (Failover + EPG) | ✅ 完成 | P1 |
-| 阶段 5 | 回看/时移 + Web 控制台 | ✅ 完成 | P1 |
-| 阶段 6 | 生产环境加固 | ✅ 完成 | P2 |
-| 阶段 7 | MSE 直播预览 | ✅ 完成 | P2 |
+| 阶段 1 | 底层网络管道 (IGMP + 转发) | 🟡 部分（IGMP join 可用；splice 零拷贝未实现，实为用户态转发） | P0 |
+| 阶段 2 | FCC 极速切台引擎 (GOP 环形快刷) | 🟡 库实现（FccRingBuffer + 单测）；未接入转发链路 | P0 |
+| 阶段 3 | QoS 传输增强 (Jitter Buffer + FEC) | 🟡 库实现（含单测）；crate 无调用方 | P1 |
+| 阶段 4 | 核心业务编排 (Failover + EPG) | 🟡 部分（数据结构 + 手动切换 API 可用；看门狗 / FTS5 未接线） | P1 |
+| 阶段 5 | 回看 / 时移 + Web 控制台 | 🔴 未完成（Timeshift 无调用方；前端为骨架未构建嵌入） | P1 |
+| 阶段 6 | 生产环境加固 | 🟡 部分（打包脚本、monitoring 已接线 /metrics、配置热重载模块存在） | P2 |
+| 阶段 7 | MSE 直播预览 | 🔴 已移除（原 mse_preview.rs 为未注册占位文件，2026-08-12 删除） | P2 |
+
+### 状态与代码现实的差距（核实依据，2026-08-12）
+
+- **真正端到端可跑的主链路**：config.toml → SQLite → 内存频道表 → Axum REST/WS
+  → IGMP 组播 join → HTTP(video/mp2t) 转发（`/stream/:id`、`/rtp/:addr`），以及
+  `GET /api/metrics`（Prometheus 文本导出）。
+- **splice() 零拷贝未实现**：`core_network/src/splice.rs` 曾宣称零拷贝，实为
+  `recv_from`+`write_all` 用户态拷贝并创建了从未使用的 SafePipe；已于 2026-08-12
+  重构为诚实的 `forward_udp_to_tcp`。真实内核 splice()（需阻塞 fd + 独立任务）留作
+  Linux 独立任务。
+- **qos_engine（Jitter Buffer / FEC / FCC）无任何调用方**：仅有库代码与单元测试，
+  未接入组播 / HTTP 数据通路（内存边界问题已修复：FEC 矩阵窗口 FIFO 淘汰、
+  FccManager 每频道单环形缓冲缓存）。
+- **monitoring.rs 与 mse_preview.rs 此前未被 lib.rs 注册（不参与编译）**：
+  monitoring 已接线为 `/api/metrics`；mse_preview 为占位实现，已删除。
+- **前端**：仅单页骨架（Vue3 + Vite 配置存在），未 `npm install`、未构建、未经
+  rust-embed 嵌入二进制（README 中"单二进制部署"尚未达成）。
 
 ---
 
@@ -100,7 +121,7 @@ omni-iptv-engine/
 
 ---
 
-## 阶段 1: 底层 Zero-Copy 管道转发 (IGMP + splice) ✅
+## 阶段 1: 底层网络管道 (IGMP + 转发) 🟡 部分完成
 
 ### 目标
 实现 Linux 内核态零拷贝转发，将运营商组播 UDP 流经 HTTP 单播转发给客户端。
@@ -137,7 +158,7 @@ write_buffer_size_kb = 4096
 
 ---
 
-## 阶段 2: FCC 极速切台引擎 (GOP 环形快刷) ✅
+## 阶段 2: FCC 极速切台引擎 (GOP 环形快刷) 🟡 库实现未接线
 
 ### 目标
 TiviMate 切台毫秒级出图，无黑屏/花屏。
@@ -167,7 +188,7 @@ auto_parse_pat_pmt = true
 
 ---
 
-## 阶段 3: QoS 传输增强 (Jitter Buffer + FEC) ✅
+## 阶段 3: QoS 传输增强 (Jitter Buffer + FEC) 🟡 库实现未接线
 
 ### 目标
 1% 丢包弱网下无马赛克。
@@ -212,7 +233,7 @@ fec_window_ms = 30
 
 ---
 
-## 阶段 4: 核心业务编排 (Failover + EPG) ✅
+## 阶段 4: 核心业务编排 (Failover + EPG) 🟡 部分完成
 
 ### 目标
 多源无缝降级 + EPG 台标智能清洗。
@@ -240,7 +261,7 @@ fec_window_ms = 30
 
 ---
 
-## 阶段 5: 回看/时移 + Web 控制台 ✅
+## 阶段 5: 回看/时移 + Web 控制台 🔴 未完成
 
 ### 目标
 全家设备无缝拖动进度条回看 + 单二进制一键分发。
@@ -270,7 +291,7 @@ fec_window_ms = 30
 
 ---
 
-## 阶段 6: 生产环境加固 ✅
+## 阶段 6: 生产环境加固 🟡 部分完成
 
 ### 目标
 生产环境稳定运行。
@@ -292,7 +313,7 @@ fec_window_ms = 30
 
 ---
 
-## 阶段 7: MSE 直播预览 ✅
+## 阶段 7: MSE 直播预览 🔴 已移除
 
 ### 目标
 浏览器后台预览直播流。
