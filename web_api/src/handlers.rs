@@ -78,6 +78,31 @@ pub async fn get_status(State(state): State<Arc<AppState>>) -> impl IntoResponse
     }))
 }
 
+/// GET /api/metrics - Prometheus text-format metrics export
+///
+/// Exposes the global `METRICS` registry from core_logic in the standard
+/// Prometheus exposition format (`# HELP <name> <help>` / `# TYPE ...`).
+/// Refreshes live gauges (uptime, channel count) from app state first so
+/// the export reflects reality instead of registry defaults.
+pub async fn get_metrics(State(state): State<Arc<AppState>>) -> impl IntoResponse {
+    use omni_core_logic::METRICS;
+
+    let channel_count =
+        state.channel_manager.read().await.get_channels().await.len() as u64;
+    METRICS.uptime_seconds.set(state.uptime_secs());
+    METRICS.active_channels.set(channel_count);
+
+    let body = METRICS.export();
+    axum::response::Response::builder()
+        .status(StatusCode::OK)
+        .header(
+            axum::http::header::CONTENT_TYPE,
+            "text/plain; version=0.0.4",
+        )
+        .body(axum::body::Body::from(body))
+        .unwrap()
+}
+
 /// GET /api/channels - List all channels
 pub async fn list_channels(State(state): State<Arc<AppState>>) -> impl IntoResponse {
     let channels = state.channel_manager.read().await.get_channels().await;

@@ -10,5 +10,9 @@ pub mod epg_matcher;
 pub mod timeshift;
 pub mod database;
 pub mod error;
+pub mod settings;
+pub mod config_hot_reload;
+pub mod monitoring;
 
 pub use error::{Error, Result};
+pub use monitoring::METRICS;

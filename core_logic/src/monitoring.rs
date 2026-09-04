@@ -1,4 +1,4 @@
-//! Monitoring module with Prometheus metrics
+﻿//! Monitoring module with Prometheus metrics
 //!
 //! Exposes metrics for Prometheus scraping:
 //! - Stream statistics (bitrate, connections)
@@ -232,8 +232,8 @@ impl MetricsRegistry {
         // Active connections
         output.push_str(&format!(
             "# HELP {} {}\n# TYPE {} gauge\n{} {}\n",
-            self.active_connections.help(),
             self.active_connections.name(),
+            self.active_connections.help(),
             self.active_connections.name(),
             self.active_connections.name(),
             self.active_connections.get()
@@ -242,8 +242,8 @@ impl MetricsRegistry {
         // Stream bytes
         output.push_str(&format!(
             "# HELP {} {}\n# TYPE {} counter\n{} {}\n",
-            self.stream_bytes_total.help(),
             self.stream_bytes_total.name(),
+            self.stream_bytes_total.help(),
             self.stream_bytes_total.name(),
             self.stream_bytes_total.name(),
             self.stream_bytes_total.get()
@@ -252,8 +252,8 @@ impl MetricsRegistry {
         // Stream packets
         output.push_str(&format!(
             "# HELP {} {}\n# TYPE {} counter\n{} {}\n",
-            self.stream_packets_total.help(),
             self.stream_packets_total.name(),
+            self.stream_packets_total.help(),
             self.stream_packets_total.name(),
             self.stream_packets_total.name(),
             self.stream_packets_total.get()
@@ -262,8 +262,8 @@ impl MetricsRegistry {
         // Stream errors
         output.push_str(&format!(
             "# HELP {} {}\n# TYPE {} counter\n{} {}\n",
-            self.stream_errors_total.help(),
             self.stream_errors_total.name(),
+            self.stream_errors_total.help(),
             self.stream_errors_total.name(),
             self.stream_errors_total.name(),
             self.stream_errors_total.get()
@@ -272,8 +272,8 @@ impl MetricsRegistry {
         // Active channels
         output.push_str(&format!(
             "# HELP {} {}\n# TYPE {} gauge\n{} {}\n",
-            self.active_channels.help(),
             self.active_channels.name(),
+            self.active_channels.help(),
             self.active_channels.name(),
             self.active_channels.name(),
             self.active_channels.get()
@@ -282,8 +282,8 @@ impl MetricsRegistry {
         // Channel switches
         output.push_str(&format!(
             "# HELP {} {}\n# TYPE {} counter\n{} {}\n",
-            self.channel_switches_total.help(),
             self.channel_switches_total.name(),
+            self.channel_switches_total.help(),
             self.channel_switches_total.name(),
             self.channel_switches_total.name(),
             self.channel_switches_total.get()
@@ -292,8 +292,8 @@ impl MetricsRegistry {
         // FEC packets
         output.push_str(&format!(
             "# HELP {} {}\n# TYPE {} counter\n{} {}\n",
-            self.fec_packets_total.help(),
             self.fec_packets_total.name(),
+            self.fec_packets_total.help(),
             self.fec_packets_total.name(),
             self.fec_packets_total.name(),
             self.fec_packets_total.get()
@@ -302,8 +302,8 @@ impl MetricsRegistry {
         // FEC recovered
         output.push_str(&format!(
             "# HELP {} {}\n# TYPE {} counter\n{} {}\n",
-            self.fec_packets_recovered.help(),
             self.fec_packets_recovered.name(),
+            self.fec_packets_recovered.help(),
             self.fec_packets_recovered.name(),
             self.fec_packets_recovered.name(),
             self.fec_packets_recovered.get()
@@ -312,8 +312,8 @@ impl MetricsRegistry {
         // FEC failures
         output.push_str(&format!(
             "# HELP {} {}\n# TYPE {} counter\n{} {}\n",
-            self.fec_decode_failures.help(),
             self.fec_decode_failures.name(),
+            self.fec_decode_failures.help(),
             self.fec_decode_failures.name(),
             self.fec_decode_failures.name(),
             self.fec_decode_failures.get()
@@ -322,8 +322,8 @@ impl MetricsRegistry {
         // Jitter buffer packets
         output.push_str(&format!(
             "# HELP {} {}\n# TYPE {} counter\n{} {}\n",
-            self.jitter_buffer_packets_total.help(),
             self.jitter_buffer_packets_total.name(),
+            self.jitter_buffer_packets_total.help(),
             self.jitter_buffer_packets_total.name(),
             self.jitter_buffer_packets_total.name(),
             self.jitter_buffer_packets_total.get()
@@ -332,8 +332,8 @@ impl MetricsRegistry {
         // Jitter buffer dropped
         output.push_str(&format!(
             "# HELP {} {}\n# TYPE {} counter\n{} {}\n",
-            self.jitter_buffer_dropped_total.help(),
             self.jitter_buffer_dropped_total.name(),
+            self.jitter_buffer_dropped_total.help(),
             self.jitter_buffer_dropped_total.name(),
             self.jitter_buffer_dropped_total.name(),
             self.jitter_buffer_dropped_total.get()
@@ -342,8 +342,8 @@ impl MetricsRegistry {
         // Jitter buffer watchdog
         output.push_str(&format!(
             "# HELP {} {}\n# TYPE {} counter\n{} {}\n",
-            self.jitter_buffer_watchdog_triggers.help(),
             self.jitter_buffer_watchdog_triggers.name(),
+            self.jitter_buffer_watchdog_triggers.help(),
             self.jitter_buffer_watchdog_triggers.name(),
             self.jitter_buffer_watchdog_triggers.name(),
             self.jitter_buffer_watchdog_triggers.get()
@@ -352,8 +352,8 @@ impl MetricsRegistry {
         // FCC burst requests
         output.push_str(&format!(
             "# HELP {} {}\n# TYPE {} counter\n{} {}\n",
-            self.fcc_burst_requests_total.help(),
             self.fcc_burst_requests_total.name(),
+            self.fcc_burst_requests_total.help(),
             self.fcc_burst_requests_total.name(),
             self.fcc_burst_requests_total.name(),
             self.fcc_burst_requests_total.get()
@@ -362,8 +362,8 @@ impl MetricsRegistry {
         // FCC burst bytes
         output.push_str(&format!(
             "# HELP {} {}\n# TYPE {} counter\n{} {}\n",
-            self.fcc_burst_payload_bytes_total.help(),
             self.fcc_burst_payload_bytes_total.name(),
+            self.fcc_burst_payload_bytes_total.help(),
             self.fcc_burst_payload_bytes_total.name(),
             self.fcc_burst_payload_bytes_total.name(),
             self.fcc_burst_payload_bytes_total.get()
@@ -372,8 +372,8 @@ impl MetricsRegistry {
         // Memory usage
         output.push_str(&format!(
             "# HELP {} {}\n# TYPE {} gauge\n{} {}\n",
-            self.memory_usage_bytes.help(),
             self.memory_usage_bytes.name(),
+            self.memory_usage_bytes.help(),
             self.memory_usage_bytes.name(),
             self.memory_usage_bytes.name(),
             self.memory_usage_bytes.get()
@@ -382,8 +382,8 @@ impl MetricsRegistry {
         // Uptime
         output.push_str(&format!(
             "# HELP {} {}\n# TYPE {} gauge\n{} {}\n",
-            self.uptime_seconds.help(),
             self.uptime_seconds.name(),
+            self.uptime_seconds.help(),
             self.uptime_seconds.name(),
             self.uptime_seconds.name(),
             self.uptime_seconds.get()
