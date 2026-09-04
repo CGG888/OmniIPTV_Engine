@@ -110,11 +110,10 @@ fn parse_sources_from_json(json: &str) -> Vec<ChannelSource> {
         .filter_map(|v| {
             let id = v.get("id")?.as_u64()? as u32;
             let name = v.get("name")?.as_str()?.to_string();
-            // Use provided url or fall back to the IPTV multicast source
-            let url = v.get("url")
-                .and_then(|u| u.as_str())
-                .unwrap_or("rtp://239.77.0.119:5146")
-                .to_string();
+            // Require an explicit source URL; never fall back to a hardcoded
+            // multicast address (a missing URL means the source is unusable,
+            // not that it should silently point at some fixed IP).
+            let url = v.get("url")?.as_str()?.to_string();
             let priority = v.get("priority")?.as_u64().unwrap_or(1) as u8;
 
             Some(ChannelSource {

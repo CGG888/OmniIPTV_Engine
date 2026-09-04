@@ -14,11 +14,17 @@ use std::{collections::HashMap, net::Ipv4Addr, sync::Arc};
 use super::state::AppState;
 
 /// API response wrapper
+///
+/// HTTP status is carried separately (not serialized into the JSON body) so
+/// that client errors such as "channel not found" map to 404 instead of an
+/// indiscriminate 500.
 #[derive(Serialize)]
 pub struct ApiResponse<T> {
     pub success: bool,
     pub data: Option<T>,
     pub error: Option<String>,
+    #[serde(skip)]
+    pub status: StatusCode,
 }
 
 impl<T: Serialize> ApiResponse<T> {
@@ -27,31 +33,32 @@ impl<T: Serialize> ApiResponse<T> {
             success: true,
             data: Some(data),
             error: None,
+            status: StatusCode::OK,
         }
     }
 
     pub fn error(msg: impl Into<String>) -> Self {
+        Self::error_with_status(StatusCode::INTERNAL_SERVER_ERROR, msg)
+    }
+
+    /// Error response with an explicit HTTP status (e.g. 404, 400).
+    pub fn error_with_status(status: StatusCode, msg: impl Into<String>) -> Self {
         Self {
             success: false,
             data: None,
             error: Some(msg.into()),
+            status,
         }
     }
 }
 
 impl<T: Serialize> IntoResponse for ApiResponse<T> {
     fn into_response(self) -> axum::response::Response {
-        let status = if self.success {
-            StatusCode::OK
-        } else {
-            StatusCode::INTERNAL_SERVER_ERROR
-        };
-
         let json_string = serde_json::to_string(&self).unwrap();
         let body = axum::body::Body::from(json_string);
 
         axum::response::Response::builder()
-            .status(status)
+            .status(self.status)
             .header("Content-Type", "application/json")
             .body(body)
             .unwrap()
@@ -144,7 +151,7 @@ pub async fn get_channel(
             "active_url": active_url,
         }))
     } else {
-        ApiResponse::<Value>::error("Channel not found")
+        ApiResponse::<Value>::error_with_status(StatusCode::NOT_FOUND, "Channel not found")
     }
 }
 
@@ -156,7 +163,10 @@ pub async fn get_stream_url(
     let url = state.channel_manager.read().await.get_active_url(channel_id).await;
     match url {
         Some(url) => ApiResponse::success(json!({ "url": url })),
-        None => ApiResponse::<Value>::error("Channel not found or no active source"),
+        None => ApiResponse::<Value>::error_with_status(
+            StatusCode::NOT_FOUND,
+            "Channel not found or no active source",
+        ),
     }
 }
 
@@ -176,9 +186,9 @@ pub async fn stream_channel(
     let mut multicast_cfg = {
         let channels = state.channel_manager.read().await.get_channels().await;
         let channel = channels.iter().find(|c| c.id == channel_id)
-            .ok_or_else(|| ApiResponse::<Value>::error("Channel not found"))?;
+            .ok_or_else(|| ApiResponse::<Value>::error_with_status(StatusCode::NOT_FOUND, "Channel not found"))?;
         channel.get_multicast_config()
-            .ok_or_else(|| ApiResponse::<Value>::error("Failed to get multicast config"))?
+            .ok_or_else(|| ApiResponse::<Value>::error_with_status(StatusCode::NOT_FOUND, "Failed to get multicast config"))?
     };
 
     let net = &state.settings.network;
@@ -235,11 +245,11 @@ pub async fn rtp_proxy(
 
     // Parse addr like "239.77.0.119:5146"
     let (ip_str, port_str) = addr.split_once(':')
-        .ok_or_else(|| ApiResponse::<Value>::error("Invalid format, use IP:PORT"))?;
+        .ok_or_else(|| ApiResponse::<Value>::error_with_status(StatusCode::BAD_REQUEST, "Invalid format, use IP:PORT"))?;
     let multicast_ip: Ipv4Addr = ip_str.parse()
-        .map_err(|_| ApiResponse::<Value>::error("Invalid IP address"))?;
+        .map_err(|_| ApiResponse::<Value>::error_with_status(StatusCode::BAD_REQUEST, "Invalid IP address"))?;
     let port: u16 = port_str.parse()
-        .map_err(|_| ApiResponse::<Value>::error("Invalid port"))?;
+        .map_err(|_| ApiResponse::<Value>::error_with_status(StatusCode::BAD_REQUEST, "Invalid port"))?;
 
     // Build multicast config from [network] settings (replaces the former
     // hardcoded eth2 / 16MB / TTL 64).
@@ -296,7 +306,16 @@ pub async fn switch_source(
     let switched = state.channel_manager.write().await.switch_to_next_backup(channel_id).await;
     match switched {
         Some(true) => ApiResponse::success(json!({ "switched": true })),
-        _ => ApiResponse::<Value>::error("No more backup sources available"),
+        // None covers both "channel not found" and "circuit breaker open";
+        // Some(false) means no further available source.
+        None => ApiResponse::<Value>::error_with_status(
+            StatusCode::NOT_FOUND,
+            "Channel not found or circuit breaker is open",
+        ),
+        Some(false) => ApiResponse::<Value>::error_with_status(
+            StatusCode::CONFLICT,
+            "No more backup sources available",
+        ),
     }
 }
 
@@ -313,6 +332,9 @@ pub async fn match_epg(
             "normalized": normalized,
         }))
     } else {
-        ApiResponse::<Value>::error("Missing 'name' parameter")
+        ApiResponse::<Value>::error_with_status(
+            StatusCode::BAD_REQUEST,
+            "Missing 'name' parameter",
+        )
     }
 }
