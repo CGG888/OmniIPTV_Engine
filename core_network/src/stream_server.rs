@@ -6,17 +6,20 @@
 //! 1. Client requests GET /stream/{channel_id}
 //! 2. Server looks up multicast URL from channel manager
 //! 3. Server creates IGMP socket and joins multicast group
-//! 4. Server forwards data via splice() to HTTP client
+//! 4. Server forwards data (user-space) to HTTP client
+//!
+//! **Note:** forwarding is user-space (see `splice` module docs); the kernel
+//! `splice()` zero-copy path is a documented, not-yet-implemented Linux task.
 
 use std::net::SocketAddr;
 use std::sync::Arc;
 use tokio::net::{TcpListener, TcpStream};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tracing::{info, warn, error, debug};
+use tracing::{info, error, debug};
 use bytes::Bytes;
 
-use crate::igmp::{create_multicast_socket, SocketHealth};
-use crate::splice::zero_copy_forward;
+use crate::igmp::create_multicast_socket;
+use crate::splice::forward_udp_to_tcp;
 use crate::config::MulticastConfig;
 use crate::Error;
 
@@ -28,8 +31,6 @@ pub struct StreamServer {
     channel_manager: Arc<dyn ChannelManager>,
     /// FCC burst engine for fast channel change
     fcc_manager: Option<Arc<dyn FccProvider>>,
-    /// Enable splice (disable for testing)
-    use_splice: bool,
 }
 
 /// Trait for channel management (implemented by core_logic)
@@ -56,19 +57,12 @@ impl StreamServer {
             bind_addr,
             channel_manager,
             fcc_manager: None,
-            use_splice: true,
         }
     }
 
     /// Enable FCC burst for fast channel change
     pub fn with_fcc(mut self, fcc_manager: Arc<dyn FccProvider>) -> Self {
         self.fcc_manager = Some(fcc_manager);
-        self
-    }
-
-    /// Disable splice (for testing)
-    pub fn with_splice_disabled(mut self) -> Self {
-        self.use_splice = false;
         self
     }
 
@@ -80,7 +74,6 @@ impl StreamServer {
 
         let channel_manager = Arc::clone(&self.channel_manager);
         let fcc_manager = self.fcc_manager.clone();
-        let use_splice = self.use_splice;
 
         info!("Stream server listening on {}", self.bind_addr);
 
@@ -92,7 +85,7 @@ impl StreamServer {
 
                     // Spawn a new task for each client
                     tokio::spawn(async move {
-                        if let Err(e) = handle_client_impl(stream, peer_addr, cm, fm, use_splice).await {
+                        if let Err(e) = handle_client_impl(stream, peer_addr, cm, fm).await {
                             error!("Client handler error: {}", e);
                         }
                     });
@@ -111,7 +104,6 @@ async fn handle_client_impl(
     peer_addr: SocketAddr,
     channel_manager: Arc<dyn ChannelManager>,
     fcc_manager: Option<Arc<dyn FccProvider>>,
-    use_splice: bool,
 ) -> Result<(), Error> {
     // Read HTTP request
     let mut buf = [0u8; 2048];
@@ -152,7 +144,7 @@ async fn handle_client_impl(
     // Create multicast socket and join group
     let udp_socket = create_multicast_socket(&multicast_config)?;
 
-    info!("Streaming channel {} to {} via splice", channel_id, peer_addr);
+    info!("Streaming channel {} to {}", channel_id, peer_addr);
 
     // Send burst payload first (FCC fast channel change)
     if let Some(ref fcc) = fcc_manager {
@@ -162,13 +154,9 @@ async fn handle_client_impl(
         }
     }
 
-    // Perform splice forwarding
-    if use_splice {
-        zero_copy_forward(udp_socket, stream, false).await?;
-    } else {
-        // Fallback to user-space forwarding
-        forward_user_space(udp_socket, stream).await?;
-    }
+    // Perform user-space UDP -> TCP forwarding (RTP stripping: false =
+    // pure-TS mode, matching the typical China-ISP case).
+    forward_udp_to_tcp(udp_socket, stream, false).await?;
 
     Ok(())
 }
@@ -184,32 +172,6 @@ fn parse_stream_path(request: &str) -> Option<u32> {
         }
     }
     None
-}
-
-/// User-space fallback forwarding (slower but works everywhere)
-async fn forward_user_space(
-    udp_socket: tokio::net::UdpSocket,
-    mut tcp_stream: TcpStream,
-) -> std::io::Result<()> {
-    // Send HTTP response header
-    let http_header = "HTTP/1.1 200 OK\r\n\
-                       Content-Type: video/mp2t\r\n\
-                       Connection: keep-alive\r\n\
-                       Cache-Control: no-cache\r\n\
-                       \r\n";
-    tcp_stream.write_all(http_header.as_bytes()).await?;
-
-    let mut buf = vec![0u8; 65536]; // 64KB buffer
-
-    loop {
-        let (n, _) = udp_socket.recv_from(&mut buf).await?;
-        if n == 0 {
-            break;
-        }
-        tcp_stream.write_all(&buf[..n]).await?;
-    }
-
-    Ok(())
 }
 
 /// Health monitor for streaming server
