@@ -231,13 +231,16 @@ fn handle_rtp_subscribe(
 /// channel; when the channel tears down (drain elapsed, slow-subscriber drop)
 /// it closes the write end and this loop sees EOF.
 fn splice_pipe_to_tcp(pipe_r: libc::c_int, tcp_fd: libc::c_int) -> io::Result<()> {
+    // Read timeout used purely as a keep-alive tick: while the channel is
+    // alive but momentarily idle we keep waiting; if the pipe write end is
+    // closed (teardown) poll reports POLLHUP which we handle below.
+    let tick_ms: libc::c_int = 5000;
     loop {
-        // Wait until the pipe has data or the client disconnects.
         let mut fds = [
             libc::pollfd { fd: pipe_r, events: libc::POLLIN, revents: 0 },
             libc::pollfd { fd: tcp_fd, events: libc::POLLHUP | libc::POLLERR, revents: 0 },
         ];
-        let r = unsafe { libc::poll(fds.as_mut_ptr(), 2, 5000) };
+        let r = unsafe { libc::poll(fds.as_mut_ptr(), 2, tick_ms) };
         if r < 0 {
             let e = io::Error::last_os_error();
             if e.kind() == io::ErrorKind::Interrupted {
@@ -246,17 +249,13 @@ fn splice_pipe_to_tcp(pipe_r: libc::c_int, tcp_fd: libc::c_int) -> io::Result<()
             return Ok(());
         }
         if r == 0 {
-            // No data for 5s but the channel is still live (it decides its
-            // own drain timeouts) - just keep waiting for this client.
-            continue;
+            continue; // idle keep-alive tick
         }
         if fds[1].revents != 0 {
             return Ok(()); // client disconnected
         }
-        // Pipe writers closed (channel teardown / slow-subscriber drop) and
-        // the pipe is drained: poll reports POLLHUP without POLLIN. Treat that
-        // as EOF — otherwise we busy-loop forever (POLLIN is level-triggered
-        // off once empty, so the `continue` below would spin at 100% CPU).
+        // Pipe writers closed AND pipe drained → EOF (channel teardown or the
+        // channel dropped us). Without this, POLLHUP-only would busy-loop.
         if fds[0].revents & libc::POLLHUP != 0 && fds[0].revents & libc::POLLIN == 0 {
             return Ok(());
         }
@@ -264,9 +263,10 @@ fn splice_pipe_to_tcp(pipe_r: libc::c_int, tcp_fd: libc::c_int) -> io::Result<()
             continue;
         }
 
-        // splice pipe -> TCP. On TCP backpressure (WouldBlock) back off
-        // briefly instead of busy-looping on the pipe's POLLIN.
-        let n = loop {
+        // Drain the pipe fully before returning to poll: a single 64 KiB
+        // splice per poll under-supplies high-bitrate (4K) streams and lets
+        // the pipe fill up, which would make the channel drop frames for us.
+        loop {
             let r = unsafe {
                 libc::splice(
                     pipe_r,
@@ -277,28 +277,30 @@ fn splice_pipe_to_tcp(pipe_r: libc::c_int, tcp_fd: libc::c_int) -> io::Result<()
                     libc::SPLICE_F_MOVE | libc::SPLICE_F_NONBLOCK,
                 )
             };
-            if r >= 0 {
-                break r;
-            }
-            let e = io::Error::last_os_error();
-            if e.kind() == io::ErrorKind::WouldBlock {
-                std::thread::sleep(Duration::from_millis(5));
-                // Re-check for client disconnect before retrying.
-                let mut tf = [libc::pollfd {
-                    fd: tcp_fd,
-                    events: libc::POLLHUP | libc::POLLERR,
-                    revents: 0,
-                }];
-                let pr = unsafe { libc::poll(tf.as_mut_ptr(), 1, 0) };
-                if pr > 0 && tf[0].revents != 0 {
-                    return Ok(());
+            if r < 0 {
+                let e = io::Error::last_os_error();
+                if e.kind() == io::ErrorKind::WouldBlock {
+                    // Pipe drained (or TCP full). If TCP is the bottleneck,
+                    // back off a moment and re-poll rather than spin.
+                    std::thread::sleep(Duration::from_millis(1));
+                    // Distinguish "pipe empty" (back to poll) from "TCP full"
+                    // (keep waiting on POLLOUT via poll on the tcp fd).
+                    let mut p = [libc::pollfd {
+                        fd: pipe_r,
+                        events: libc::POLLIN,
+                        revents: 0,
+                    }];
+                    let pr = unsafe { libc::poll(p.as_mut_ptr(), 1, 0) };
+                    if pr > 0 && p[0].revents & libc::POLLIN != 0 {
+                        continue; // more pipe data waiting → keep splicing
+                    }
+                    break; // pipe empty → back to outer poll
                 }
-                continue;
+                return Ok(()); // pipe error
             }
-            return Ok(()); // pipe closed / error -> end session
-        };
-        if n == 0 {
-            return Ok(()); // EOF: channel closed our pipe (teardown)
+            if r == 0 {
+                return Ok(()); // EOF (all writers closed and drained)
+            }
         }
     }
 }

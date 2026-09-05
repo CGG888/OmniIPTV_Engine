@@ -118,6 +118,10 @@ struct Subscriber {
     /// Write end owned by the channel (rx thread writes here).
     pipe_w: OwnedFd,
     dead: bool,
+    /// Last time a frame was successfully written to this subscriber. Used to
+    /// reap zombie clients (TCP half-open / stopped reading) whose pipe stays
+    /// full, without ever killing a merely-slow-but-alive player.
+    last_success: std::time::Instant,
 }
 
 struct Channel {
@@ -241,6 +245,7 @@ impl ChannelRegistry {
                 id: sub_id,
                 pipe_w,
                 dead: false,
+                last_success: std::time::Instant::now(),
             });
             // A subscriber joining during Draining cancels the drain.
             if st.lifecycle == Lifecycle::Draining {
@@ -538,6 +543,8 @@ fn channel_rx_loop_inner(channel: &Arc<Channel>) {
         let mut dropped: Vec<u64> = Vec::new();
         {
             let mut st = channel.state.lock().unwrap();
+            let zombie_after = Duration::from_secs(30);
+            let now = std::time::Instant::now();
             for sub in st.subscribers.iter_mut() {
                 if sub.dead {
                     continue;
@@ -550,16 +557,36 @@ fn channel_rx_loop_inner(channel: &Arc<Channel>) {
                     )
                 };
                 if w < 0 {
-                    if io::Error::last_os_error().kind() == io::ErrorKind::Interrupted {
-                        continue; // signal interrupted the write — retry next frame
+                    match io::Error::last_os_error().kind() {
+                        // Transient: either a signal or (crucially) a full
+                        // subscriber pipe. Live multicast must DROP the frame
+                        // for a slow consumer, never disconnect it — an
+                        // interrupted stream makes players zap to another
+                        // channel or stop. The consumer's own splice thread
+                        // detects real disconnects (TCP HUP / pipe EOF) and
+                        // unsubscribes itself.
+                        //
+                        // Only a *zombie* (pipe full for a very long time with
+                        // zero successful writes) is reaped here.
+                        io::ErrorKind::Interrupted | io::ErrorKind::WouldBlock => {
+                            if now.duration_since(sub.last_success) > zombie_after {
+                                sub.dead = true;
+                                dropped.push(sub.id);
+                            }
+                        }
+                        // Pipe broken / other hard error: subscriber gone.
+                        _ => {
+                            sub.dead = true;
+                            dropped.push(sub.id);
+                        }
                     }
-                    sub.dead = true;
-                    dropped.push(sub.id);
                 } else if (w as usize) != frame.len() {
                     // Partial write to a pipe is a real anomaly; drop rather
                     // than corrupt the stream for this client.
                     sub.dead = true;
                     dropped.push(sub.id);
+                } else {
+                    sub.last_success = now;
                 }
             }
             if !dropped.is_empty() {
@@ -657,7 +684,8 @@ fn new_pipe() -> io::Result<(OwnedFd, OwnedFd)> {
     }
     let (r, w) = (fds[0], fds[1]);
     unsafe {
-        let sz: libc::c_int = 256 * 1024;
+        // 1 MiB: the default fs.pipe-max-size cap, non-fatal if denied.
+        let sz: libc::c_int = 1024 * 1024;
         libc::fcntl(r, libc::F_SETPIPE_SZ, sz);
         libc::fcntl(w, libc::F_SETPIPE_SZ, sz);
         libc::fcntl(r, libc::F_SETFL, libc::O_NONBLOCK);
