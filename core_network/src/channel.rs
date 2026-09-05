@@ -34,6 +34,17 @@ use std::sync::{Arc, Condvar, Mutex, Weak};
 use std::time::{Duration, Instant};
 use tracing::{debug, info, warn};
 
+/// A channel that has been joined but delivers no datagram within this window
+/// — while someone is waiting — almost always means the modem/switch lost (or
+/// never acted on) our IGMP report, typically during a channel-scan storm
+/// (observed: joins "succeed" yet no data for 45 s+, and a fresh join of the
+/// same group delivers within ~200 ms). The rx thread re-issues the join so
+/// viewers are not stuck on a black screen until they give up and re-zap.
+const JOIN_REFRESH_INTERVAL: Duration = Duration::from_secs(10);
+/// Upper bound on automatic re-joins before giving up (the client's own
+/// connection timeout / drain eventually cleans the channel up).
+const MAX_JOIN_REFRESHES: u32 = 3;
+
 /// Tunables snapshot at startup.
 #[derive(Debug, Clone)]
 pub struct ChannelCfg {
@@ -214,10 +225,19 @@ impl ChannelRegistry {
                     None => {
                         // New channel needed — enforce channel cap.
                         if map.len() >= max_chans {
-                            return Err(io::Error::new(
-                                io::ErrorKind::AddrNotAvailable,
-                                "too many active channels",
-                            ));
+                            drop(map);
+                            // Prefer shedding an idle *draining* channel (zero
+                            // subscribers, only waiting out leave_delay) over
+                            // refusing the new viewer: a live zap matters more
+                            // than preserving a re-zap cache, and drain windows
+                            // are the only removable load under a scan storm.
+                            if !self.shed_one_draining() {
+                                return Err(io::Error::new(
+                                    io::ErrorKind::AddrNotAvailable,
+                                    "too many active channels",
+                                ));
+                            }
+                            continue; // re-resolve (map entry may have changed)
                         }
                         drop(map);
                         let mut map = self.channels.lock().unwrap();
@@ -422,6 +442,38 @@ impl ChannelRegistry {
             }
         }
     }
+
+    /// Under channel-cap pressure, evict one *draining* channel — zero
+    /// subscribers, merely waiting out `leave_delay` to serve a fast re-zap —
+    /// to make room for a new viewer. Returns `true` when a channel was shed.
+    ///
+    /// Lock order: candidate state locks are taken one at a time without the
+    /// map lock (a snapshot is copied first), and `evict_if_present` takes
+    /// the map lock after the state lock is released — no path in this file
+    /// acquires them in the opposite order.
+    fn shed_one_draining(&self) -> bool {
+        let candidates: Vec<Arc<Channel>> = {
+            let map = self.channels.lock().unwrap();
+            map.values().cloned().collect()
+        };
+        for ch in candidates {
+            {
+                let mut st = ch.state.lock().unwrap();
+                if st.lifecycle != Lifecycle::Draining {
+                    continue; // someone re-attached or it is already dying
+                }
+                st.lifecycle = Lifecycle::Dying;
+            }
+            ch.state_cond.notify_all();
+            self.evict_if_present(&ch);
+            info!(
+                "channel {}:{} drain shed under load (channel cap)",
+                ch.key.mcast_ip, ch.key.port
+            );
+            return true;
+        }
+        false
+    }
 }
 
 /// Full teardown + eviction from the registry map. `state` must already be
@@ -490,7 +542,7 @@ fn channel_rx_loop_inner(channel: &Arc<Channel>) {
     // Take ownership of the UDP fd. If a concurrent teardown (channel_finish
     // from a pipe-failure path) already removed it, exit gracefully instead
     // of panicking on a missing fd.
-    let udp_fd = {
+    let mut udp_fd = {
         let mut st = channel.state.lock().unwrap();
         match st.udp_fd.take() {
             Some(fd) => fd,
@@ -503,11 +555,14 @@ fn channel_rx_loop_inner(channel: &Arc<Channel>) {
             }
         }
     };
-    let udp_raw = udp_fd.as_raw_fd();
+    let mut udp_raw = udp_fd.as_raw_fd();
 
     let mut buf = vec![0u8; 65536];
     let tick_ms = 250.min(channel.cfg.leave_delay.as_millis().max(1)) as libc::c_int;
     let mut mode = ChannelMode::Unknown;
+    // Stale-join refresh bookkeeping (see JOIN_REFRESH_INTERVAL above).
+    let mut refresh_attempts: u32 = 0;
+    let mut refresh_deadline = Instant::now() + JOIN_REFRESH_INTERVAL;
 
     loop {
         if channel.stop.load(Ordering::Relaxed) {
@@ -560,6 +615,40 @@ fn channel_rx_loop_inner(channel: &Arc<Channel>) {
         }
 
         if r == 0 {
+            // No data this tick. A joined channel that still has not produced
+            // a single datagram usually means the modem/switch dropped our
+            // IGMP report. Re-issue the join (fresh socket + membership) so
+            // the group starts flowing — a fresh join of a stuck group was
+            // observed to deliver within ~200 ms vs. 45 s+ for the stale one.
+            if mode == ChannelMode::Unknown
+                && refresh_attempts < MAX_JOIN_REFRESHES
+                && Instant::now() >= refresh_deadline
+                && channel_has_waiting_subscriber(channel)
+            {
+                refresh_attempts += 1;
+                refresh_deadline = Instant::now() + JOIN_REFRESH_INTERVAL;
+                match join_multicast_raw(
+                    key.mcast_ip,
+                    key.port,
+                    channel.cfg.multicast_interface.clone(),
+                    channel.cfg.recv_buffer_size,
+                    channel.cfg.multicast_ttl,
+                ) {
+                    Ok(new_fd) => {
+                        info!(
+                            "channel {}:{} re-issuing IGMP join (no data); attempt {}/{}",
+                            key.mcast_ip, key.port, refresh_attempts, MAX_JOIN_REFRESHES
+                        );
+                        let old = std::mem::replace(&mut udp_fd, new_fd);
+                        udp_raw = udp_fd.as_raw_fd();
+                        drop(old); // close stale socket → IGMP leave for it
+                    }
+                    Err(e) => warn!(
+                        "channel {}:{} join refresh failed: {}",
+                        key.mcast_ip, key.port, e
+                    ),
+                }
+            }
             continue; // tick elapsed, no data
         }
         if fds[0].revents & libc::POLLIN == 0 {
@@ -758,6 +847,15 @@ impl Drop for Subscription {
             self.channel.remove_subscriber(self.sub_id);
         }
     }
+}
+
+/// True when at least one subscriber is attached and waiting for data (i.e.
+/// the channel is Active with a non-empty subscriber list). The stale-join
+/// refresh only fires then — re-joining an empty channel nobody is waiting
+/// on would only add IGMP churn to a scan storm.
+fn channel_has_waiting_subscriber(channel: &Arc<Channel>) -> bool {
+    let st = channel.state.lock().unwrap();
+    st.lifecycle == Lifecycle::Active && !st.subscribers.is_empty()
 }
 
 /// Create a non-blocking pipe pair, enlarged for burst smoothing.

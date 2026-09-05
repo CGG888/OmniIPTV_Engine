@@ -174,6 +174,20 @@ async fn run_server(
 
     // Start the front server on the public port (blocking thread).
     let net = &settings.network;
+    // Admission caps: derive from the process fd limit (raising RLIMIT_NOFILE
+    // when permitted) unless the operator pins them in `[network]`. The old
+    // fixed caps (64 chans / 256 subs) saturated under full channel-list
+    // scans and silently refused live zaps with 503s.
+    let (auto_channels, auto_subs, nofile) = omni_core_network::resolved_channel_caps();
+    let max_channels = net.max_channels.map(|v| v as usize).unwrap_or(auto_channels);
+    let max_subscriptions = net
+        .max_subscriptions
+        .map(|v| v as usize)
+        .unwrap_or(auto_subs);
+    info!(
+        "Admission caps: nofile={} channels={} subscriptions={}",
+        nofile, max_channels, max_subscriptions
+    );
     let front_cfg = FrontServerConfig {
         public_addr: bind_addr,
         backend_addr: internal_addr,
@@ -181,8 +195,8 @@ async fn run_server(
         recv_buffer_size: net.recv_buffer_size_bytes(),
         multicast_ttl: net.multicast_ttl,
         igmp_leave_delay_ms: net.igmp_leave_delay_ms,
-        max_channels: 64,
-        max_subscriptions: 256,
+        max_channels,
+        max_subscriptions,
     };
     info!("Starting front server on public address {}", bind_addr);
     start_front_server(front_cfg)

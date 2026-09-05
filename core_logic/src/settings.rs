@@ -211,6 +211,15 @@ pub struct NetworkSettings {
     /// `rtp://<iface>@...` prefix. `None` lets the OS choose.
     #[serde(default)]
     pub multicast_interface: Option<String>,
+    /// Optional hard cap on concurrent multicast channels (each costs a UDP
+    /// fd + rx thread). `None` derives a cap from the process fd limit at
+    /// startup (see `core_network::capacity`).
+    #[serde(default)]
+    pub max_channels: Option<u32>,
+    /// Optional hard cap on concurrent subscriptions (each costs a TCP fd +
+    /// a 2-fd pipe). `None` derives a cap from the process fd limit.
+    #[serde(default)]
+    pub max_subscriptions: Option<u32>,
     pub igmp_version: String,
     pub igmp_join_delay_ms: u64,
     pub igmp_leave_delay_ms: u64,
@@ -226,6 +235,8 @@ impl Default for NetworkSettings {
             // None => no explicit interface override (OS picks). The example
             // sets "eth2"; a missing config file stays None for zero regression.
             multicast_interface: None,
+            max_channels: None,
+            max_subscriptions: None,
             igmp_version: "v3".to_string(),
             igmp_join_delay_ms: 10000,
             igmp_leave_delay_ms: 10000,

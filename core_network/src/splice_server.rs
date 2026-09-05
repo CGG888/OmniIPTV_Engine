@@ -223,6 +223,17 @@ fn handle_rtp_subscribe(
     let subscription = match registry.subscribe(&key) {
         Ok(sub) => sub,
         Err(e) => {
+            // Rejections are otherwise invisible in the log (they were only
+            // inferable from caps being pinned at their limits). Log them so
+            // saturation / join failures are directly observable.
+            warn!(
+                "rtp subscribe {}:{} rejected: {} (active channels={}, subscriptions={})",
+                multicast_ip,
+                port,
+                e,
+                registry.channel_count(),
+                registry.subscription_count()
+            );
             let msg = format!("HTTP/1.1 503 Service Unavailable\r\n\r\nIGMP join failed: {}", e);
             let _ = client.write_all(msg.as_bytes());
             return Ok(());

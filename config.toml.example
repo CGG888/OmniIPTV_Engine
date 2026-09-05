@@ -28,6 +28,13 @@ igmp_version = "v3"  # v3 first, fallback to v2
 igmp_join_delay_ms = 10000
 igmp_leave_delay_ms = 10000
 
+# Optional admission caps. Absent => auto-derived from the process fd limit
+# (the engine raises RLIMIT_NOFILE when permitted, e.g. as root on OpenWrt).
+# Fixed caps used to saturate under full channel-list scans and refuse live
+# zaps with silent 503s, so prefer leaving these commented out.
+# max_channels = 256       # each channel: 1 UDP fd + 1 rx thread
+# max_subscriptions = 1024 # each subscription: 1 TCP fd + a 2-fd pipe
+
 [network.igmp]
 # Auto-fallback: try v3 first, fall back to v2 on failure
 auto_fallback = true
