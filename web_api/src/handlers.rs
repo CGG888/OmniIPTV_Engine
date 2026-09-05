@@ -68,6 +68,7 @@ impl<T: Serialize> IntoResponse for ApiResponse<T> {
         axum::response::Response::builder()
             .status(self.status)
             .header("Content-Type", "application/json")
+            .header("Cache-Control", "no-store")
             .body(body)
             .unwrap()
     }
@@ -120,7 +121,11 @@ pub async fn get_metrics(State(state): State<Arc<AppState>>) -> impl IntoRespons
 
 /// GET /status - Standalone connection status page (single HTML file)
 pub async fn get_status_page() -> impl IntoResponse {
-    Html(status_page::HTML)
+    let body = axum::body::Body::from(status_page::HTML);
+    axum::response::Response::builder()
+        .header("Cache-Control", "no-store")
+        .body(body)
+        .unwrap()
 }
 
 /// GET /api/diag - Aggregated live connection diagnostics
@@ -1101,7 +1106,11 @@ pub async fn delete_channel(
 
 /// GET /console - standalone control page (M3U import / channel management)
 pub async fn get_console_page() -> impl IntoResponse {
-    Html(console_page::HTML)
+    let body = axum::body::Body::from(console_page::HTML);
+    axum::response::Response::builder()
+        .header("Cache-Control", "no-store")
+        .body(body)
+        .unwrap()
 }
 
 /// GET /api/settings - Current runtime settings

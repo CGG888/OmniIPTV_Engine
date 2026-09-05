@@ -313,6 +313,12 @@ pub const HTML: &str = r##"<!DOCTYPE html>
     return "在线观看: " + parts.join("　|　");
   }
 
+  // Extract "ip:port" of a multicast source URL, or null for non-multicast.
+  function srcAddr(url) {
+    var m = /^(?:rtp|udp):\/\/(?:[^@]+@)?(\d+\.\d+\.\d+\.\d+):(\d+)/.exec(String(url || ""));
+    return m ? m[1] + ":" + m[2] : null;
+  }
+
   function renderChannels() {
     var body = $("chBody");
     body.innerHTML = "";
@@ -325,6 +331,13 @@ pub const HTML: &str = r##"<!DOCTYPE html>
       body.innerHTML = '<div class="empty">无匹配频道</div>';
       return;
     }
+
+    // multicast addr -> current viewer count (any channel, from /api/diag).
+    var online = {};
+    ((diag && diag.streaming && diag.streaming.channels) || []).forEach(function (sg) {
+      var n = (sg.subscribers || []).length;
+      if (n > 0) online[sg.multicast_ip + ":" + sg.port] = n;
+    });
 
     filtered.forEach(function (c) {
       var srcs = c.sources || [];
@@ -360,8 +373,12 @@ pub const HTML: &str = r##"<!DOCTYPE html>
       srcs.forEach(function (s, i) {
         var active = i === activeIdx;
         var show = srcs.length <= 1 || isExpanded || i === activeIdx;
+        var akey = srcAddr(s.url);
+        var watch = akey && online[akey]
+          ? ' <span class="badge b-green">观看 ' + online[akey] + "</span>"
+          : "";
         html += '<tr data-src="' + i + '" style="display:' + (show ? "" : "none") + '">' +
-          "<td>" + (active ? '<span class="badge b-blue">当前源 ' + (i + 1) + "</span>" : "源 " + (i + 1)) + "</td>" +
+          "<td>" + (active ? '<span class="badge b-blue">当前源 ' + (i + 1) + "</span>" : "源 " + (i + 1)) + watch + "</td>" +
           "<td>" + healthBadge(s.health) + "</td>" +
           '<td><span class="src-url">' + esc(s.url || "") + "</span></td></tr>";
       });

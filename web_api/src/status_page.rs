@@ -109,7 +109,7 @@ pub const HTML: &str = r##"<!DOCTYPE html>
     <table>
       <thead>
         <tr>
-          <th>组播频道</th><th>状态</th><th>流格式</th>
+          <th>组播频道</th><th>所属频道</th><th>状态</th><th>流格式</th>
           <th class="num">观看</th><th class="num">包/秒</th><th class="num">速率</th>
           <th class="num">丢弃</th><th class="num">存活</th>
         </tr>
@@ -205,10 +205,15 @@ pub const HTML: &str = r##"<!DOCTYPE html>
 
   function buildDetail(ch) {
     var subs = ch.subscribers || [];
-    if (subs.length === 0) {
-      return '<div class="subs">无客户端（等待播放器接入）</div>';
+    var head = "";
+    if (ch.channel) {
+      head = '<div class="subs">所属频道: <b>' + esc(ch.channel.name || ("#" + ch.channel.id)) +
+        "</b> · " + (ch.channel.role === "active" ? "当前源" : "备份源") + "</div>";
     }
-    var html = "";
+    if (subs.length === 0) {
+      return head + '<div class="subs">无客户端（等待播放器接入）</div>';
+    }
+    var html = head;
     subs.forEach(function (s) {
       html += '<div class="subs"><span class="peer">' + esc(s.peer) +
         "</span> · 接入 " + fmtDur(s.connected_secs) +
@@ -217,14 +222,14 @@ pub const HTML: &str = r##"<!DOCTYPE html>
     return html;
   }
 
-  // Source-channel tag: which logical channel this streaming group belongs to
-  // and whether it is that channel's current source (else a backup source).
-  function channelTag(t) {
-    if (!t) return "";
+  // 所属频道 cell: logical channel name + current/backup source badge
+  // (or a gray "未登记" for addresses not bound to any logical channel).
+  function chanNameCell(t) {
+    if (!t) return '<span class="badge b-gray">未登记频道</span>';
     var role = t.role === "active"
-      ? '<span class="badge b-green">当前源</span>'
+      ? '<span class="badge b-blue">当前源</span>'
       : '<span class="badge b-amber">备份源</span>';
-    return '<div class="chan-tag">→ ' + esc(t.name || ("#" + t.id)) + " " + role + "</div>";
+    return '<div style="font-weight:600">' + esc(t.name || ("#" + t.id)) + "</div>" + role;
   }
 
   function renderChannels(list) {
@@ -255,8 +260,8 @@ pub const HTML: &str = r##"<!DOCTYPE html>
       row.className = "chan-click";
       row.innerHTML =
         "<td><b>" + esc(ch.multicast_ip) + ":" + ch.port + "</b>" +
-        (ch.interface ? '<div class="src-url">iface: ' + esc(ch.interface) + "</div>" : "") +
-        channelTag(ch.channel) + "</td>" +
+        (ch.interface ? '<div class="src-url">iface: ' + esc(ch.interface) + "</div>" : "") + "</td>" +
+        "<td>" + chanNameCell(ch.channel) + "</td>" +
         "<td>" + badge(ch.lifecycle) + "</td>" +
         "<td>" + modeTxt(ch.mode) + "</td>" +
         '<td class="num">' + (ch.viewers || 0) + "</td>" +
@@ -269,7 +274,7 @@ pub const HTML: &str = r##"<!DOCTYPE html>
       detail.className = "detail-row";
       detail.style.display = "none";
       var detailCell = document.createElement("td");
-      detailCell.colSpan = 8;
+      detailCell.colSpan = 9;
       detailCell.innerHTML = buildDetail(ch);
       detail.appendChild(detailCell);
 
