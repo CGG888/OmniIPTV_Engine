@@ -10,6 +10,50 @@ use tracing::{info, warn, error};
 use crate::config::MulticastConfig;
 use crate::Error;
 
+/// Resolve a network interface name (e.g. "eth2") to its IPv4 address.
+/// Falls back to `INADDR_ANY` if the interface has no IPv4 address or an error occurs.
+fn get_interface_ip(iface_name: &str) -> libc::in_addr_t {
+    // # Safety: ifreq is POD (plain old data), zeroed-init is valid.
+    let mut ifr: libc::ifreq = unsafe { std::mem::zeroed() };
+
+    // Copy interface name into ifr.ifr_name (up to IFNAMSIZ-1 bytes)
+    let name_bytes = iface_name.as_bytes();
+    let copy_len = name_bytes.len().min(libc::IFNAMSIZ as usize - 1);
+    unsafe {
+        std::ptr::copy_nonoverlapping(
+            name_bytes.as_ptr(),
+            ifr.ifr_name.as_mut_ptr() as *mut u8,
+            copy_len,
+        );
+    }
+
+    // Open a temporary datagram socket just for the ioctl
+    let sock = unsafe { libc::socket(libc::AF_INET, libc::SOCK_DGRAM, 0) };
+    if sock < 0 {
+        return libc::INADDR_ANY;
+    }
+
+    // SIOCGIFADDR returns the address of the interface in ifr.ifr_addr
+    let ret = unsafe {
+        libc::ioctl(sock, libc::SIOCGIFADDR as libc::c_ulong, &mut ifr as *mut _ as *mut libc::c_void)
+    };
+
+    // # Safety: close() is always safe even on invalid fd
+    unsafe { libc::close(sock) };
+
+    if ret < 0 {
+        warn!("SIOCGIFADDR failed for interface '{}': {}", iface_name, std::io::Error::last_os_error());
+        return libc::INADDR_ANY;
+    }
+
+    // ifr.ifr_addr is a sockaddr; cast to sockaddr_in to get sin_addr
+    // # Safety: SIOCGIFADDR filled in a sockaddr_in, this cast is valid for AF_INET sockets
+    let sin_addr = unsafe {
+        &(*(&ifr.ifr_addr as *const _ as *const libc::sockaddr_in)).sin_addr
+    };
+    sin_addr.s_addr
+}
+
 /// Creates a UDP socket and joins the specified IGMP multicast group.
 ///
 /// Uses raw libc socket to avoid any interference from socket2 library
@@ -83,7 +127,15 @@ pub fn create_multicast_socket(config: &MulticastConfig) -> crate::Result<UdpSoc
         // 5. Join multicast group using IP_ADD_MEMBERSHIP with ip_mreq (8 bytes)
         let mut mreq: libc::ip_mreq = unsafe { std::mem::zeroed() };
         mreq.imr_multiaddr.s_addr = u32::from(config.multicast_ip).to_be();
-        mreq.imr_interface.s_addr = libc::INADDR_ANY as libc::in_addr_t;
+
+        // Resolve interface name to IP if specified; otherwise fall back to INADDR_ANY.
+        // Using the correct unicast IP here is critical — INADDR_ANY lets the OS pick
+        // the default interface, which may not be the one receiving the multicast stream.
+        let iface_ip = config.interface_name
+            .as_ref()
+            .map(|n| get_interface_ip(n))
+            .unwrap_or(libc::INADDR_ANY);
+        mreq.imr_interface.s_addr = iface_ip;
 
         let ret = unsafe {
             libc::setsockopt(
