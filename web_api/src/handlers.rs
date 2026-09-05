@@ -364,10 +364,8 @@ pub async fn rtp_proxy(
         }
     });
 
-    // Build body from the receiver stream
-    let body = axum::body::Body::from_stream(
-        tokio_util::codec::ReceiverStream::new(rx).map(|b| Ok::<_, std::io::Error>(b))
-    );
+    // Build body from the receiver — tokio::sync::mpsc::Receiver implements Stream
+    let body = axum::body::Body::from_stream(rx);
 
     Ok(axum::response::Response::builder()
         .status(StatusCode::OK)
