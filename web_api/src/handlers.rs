@@ -140,16 +140,37 @@ pub async fn get_diag(State(state): State<Arc<AppState>>) -> impl IntoResponse {
     let streaming = state.streaming_registry.snapshot();
     let channel_status = state.channel_manager.read().await.status_snapshot().await;
 
+    // channel id -> display name (used to tag streaming groups with their
+    // logical channel / active-or-backup role).
+    let name_by_id: std::collections::HashMap<u32, String> = channel_status
+        .iter()
+        .map(|(c, _)| (c.id, c.name.clone()))
+        .collect();
+
     let streaming_channels: Vec<Value> = streaming
         .channels
         .iter()
         .map(|c| {
+            let channel_tag = state
+                .source_policy
+                .resolve_channel(omni_core_network::SourceAddr::new(
+                    c.multicast_ip,
+                    c.port,
+                ))
+                .map(|(cid, is_active)| {
+                    json!({
+                        "id": cid,
+                        "name": name_by_id.get(&cid).cloned().unwrap_or_default(),
+                        "role": if is_active { "active" } else { "backup" },
+                    })
+                });
             json!({
                 "multicast_ip": c.multicast_ip.to_string(),
                 "port": c.port,
                 "interface": c.interface.clone(),
                 "lifecycle": c.lifecycle,
                 "mode": c.mode,
+                "channel": channel_tag,
                 "viewers": c.subscriber_count,
                 "packets_total": c.packets_total,
                 "bytes_total": c.bytes_total,

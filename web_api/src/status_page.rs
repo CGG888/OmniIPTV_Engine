@@ -79,6 +79,7 @@ pub const HTML: &str = r##"<!DOCTYPE html>
     border-top: 1px solid #1e293b; }
   .counters b { color: #e2e8f0; font-weight: 600; }
   footer { color: #475569; font-size: 12px; text-align: center; margin-top: 24px; }
+  .chan-tag { margin-top: 4px; color: #7dd3fc; font-size: 11.5px; line-height: 1.6; }
 </style>
 </head>
 <body>
@@ -216,6 +217,16 @@ pub const HTML: &str = r##"<!DOCTYPE html>
     return html;
   }
 
+  // Source-channel tag: which logical channel this streaming group belongs to
+  // and whether it is that channel's current source (else a backup source).
+  function channelTag(t) {
+    if (!t) return "";
+    var role = t.role === "active"
+      ? '<span class="badge b-green">当前源</span>'
+      : '<span class="badge b-amber">备份源</span>';
+    return '<div class="chan-tag">→ ' + esc(t.name || ("#" + t.id)) + " " + role + "</div>";
+  }
+
   function renderChannels(list) {
     var body = $("chanBody");
     body.innerHTML = "";
@@ -244,7 +255,8 @@ pub const HTML: &str = r##"<!DOCTYPE html>
       row.className = "chan-click";
       row.innerHTML =
         "<td><b>" + esc(ch.multicast_ip) + ":" + ch.port + "</b>" +
-        (ch.interface ? '<div class="src-url">iface: ' + esc(ch.interface) + "</div>" : "") + "</td>" +
+        (ch.interface ? '<div class="src-url">iface: ' + esc(ch.interface) + "</div>" : "") +
+        channelTag(ch.channel) + "</td>" +
         "<td>" + badge(ch.lifecycle) + "</td>" +
         "<td>" + modeTxt(ch.mode) + "</td>" +
         '<td class="num">' + (ch.viewers || 0) + "</td>" +

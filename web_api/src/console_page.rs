@@ -293,6 +293,26 @@ pub const HTML: &str = r##"<!DOCTYPE html>
   // Multi-source expansion state per channel (kept across re-renders).
   var expandedIds = {};
 
+  // Live viewing sessions that belong to logical channel `chId`, matched via
+  // the /api/diag channel tag on each active multicast group.
+  function sessionInfo(chId) {
+    var st = (diag && diag.streaming && diag.streaming.channels) || [];
+    var hits = st.filter(function (sg) {
+      return sg.channel && sg.channel.id === chId && (sg.subscribers || []).length > 0;
+    });
+    if (!hits.length) return "";
+    var parts = hits.map(function (sg) {
+      var subs = (sg.subscribers || []).map(function (s) {
+        return '<span style="color:#7dd3fc;font-family:ui-monospace,Menlo,Consolas,monospace">' +
+          esc(s.peer) + "</span> (" + fmtDur(s.connected_secs) + ")";
+      });
+      return esc(sg.multicast_ip) + ":" + sg.port +
+        " · " + (sg.lifecycle === "active" ? "播放中" : sg.lifecycle) +
+        " · " + subs.join(", ");
+    });
+    return "在线观看: " + parts.join("　|　");
+  }
+
   function renderChannels() {
     var body = $("chBody");
     body.innerHTML = "";
@@ -353,6 +373,14 @@ pub const HTML: &str = r##"<!DOCTYPE html>
       }
       tbl.innerHTML = html;
       box.appendChild(tbl);
+      var sess = sessionInfo(c.id);
+      if (sess) {
+        var sdiv = document.createElement("div");
+        sdiv.className = "counters";
+        sdiv.style.cssText = "border-top:none;padding:2px 16px 10px;font-size:12px;";
+        sdiv.innerHTML = sess;
+        box.appendChild(sdiv);
+      }
       body.appendChild(box);
 
       head.querySelector(".btnSwitch").addEventListener("click", function () {

@@ -169,6 +169,22 @@ impl SourcePolicy {
         g.channels.get(&channel_id).and_then(|c| c.active_multicast)
     }
 
+    /// If `addr` belongs to a logical channel, return
+    /// `(channel_id, is_it_the_channel's_current_active_source)`.
+    /// An address shared by several channels resolves to the one that streams
+    /// it as its active source; otherwise to the first channel that lists it.
+    pub fn resolve_channel(&self, addr: SourceAddr) -> Option<(u32, bool)> {
+        let g = self.inner.lock().unwrap();
+        let ids = g.by_addr.get(&addr)?;
+        for id in ids {
+            let active = g.channels.get(id).and_then(|c| c.active_multicast);
+            if active == Some(addr) {
+                return Some((*id, true));
+            }
+        }
+        Some((ids[0], false))
+    }
+
     /// Record one backup-source request redirected to the active source.
     pub fn inc_redirect(&self) {
         self.redirects_total.fetch_add(1, Ordering::Relaxed);
