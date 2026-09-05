@@ -36,16 +36,34 @@ impl SourceAddr {
     }
 }
 
-/// Parse the multicast address out of a channel source URL such as
-/// `rtp://239.1.1.1:5146` or `rtp://eth2@239.1.1.1:5146` (interface prefix is
-/// ignored). Non-multicast URLs (http/rtsp) return `None`.
+/// Parse the multicast address out of a channel source URL.
+///
+/// Accepts both native forms and the HTTP-proxy form used by players:
+/// - `rtp://239.1.1.1:5146` / `rtp://eth2@239.1.1.1:5146` / `udp://…`
+/// - `http://host:port/rtp/239.1.1.1:5146` (any leading scheme/path as long
+///   as it contains `/rtp/<ip>:<port>`)
+/// Trailing query/fragment/whitespace after the port is tolerated.
+/// Non-multicast URLs (http/rtsp streams without `/rtp/`) return `None`.
 pub fn parse_multicast_addr(url: &str) -> Option<SourceAddr> {
     let url = url.trim();
-    let rest = url
-        .strip_prefix("rtp://")
-        .or_else(|| url.strip_prefix("udp://"))?;
-    // Strip an optional interface prefix ("eth2@…").
-    let addr_part = rest.rsplit('@').next().unwrap_or(rest);
+    let candidate: &str = if let Some(pos) = url.find("/rtp/") {
+        // HTTP(S)-proxy style: whatever follows "/rtp/" up to the port.
+        &url[pos + 5..]
+    } else {
+        // Native rtp:// / udp:// with an optional interface prefix.
+        let lower = url.get(..7.min(url.len())).unwrap_or(url).to_ascii_lowercase();
+        if lower.starts_with("rtp://") || lower.starts_with("udp://") {
+            let rest = &url[6..];
+            rest.rsplit('@').next().unwrap_or(rest)
+        } else {
+            return None;
+        }
+    };
+    // Cut any trailing query / fragment / whitespace after the port.
+    let addr_part = candidate
+        .split(|c| c == '?' || c == '#' || c.is_ascii_whitespace())
+        .next()
+        .unwrap_or(candidate);
     let (ip_str, port_str) = addr_part.rsplit_once(':')?;
     let multicast_ip: Ipv4Addr = ip_str.parse().ok()?;
     let port: u16 = port_str.parse().ok()?;

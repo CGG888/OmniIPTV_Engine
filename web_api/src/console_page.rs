@@ -313,9 +313,13 @@ pub const HTML: &str = r##"<!DOCTYPE html>
     return "在线观看: " + parts.join("　|　");
   }
 
-  // Extract "ip:port" of a multicast source URL, or null for non-multicast.
+  // Extract "ip:port" of a multicast source URL. Accepts both native forms
+  // (rtp://… / udp://… with optional iface@) and the HTTP-proxy form
+  // (http://host:port/rtp/<ip>:<port>). Returns null when not multicast.
   function srcAddr(url) {
-    var m = /^(?:rtp|udp):\/\/(?:[^@]+@)?(\d+\.\d+\.\d+\.\d+):(\d+)/.exec(String(url || ""));
+    var s = String(url || "");
+    var m = /^(?:rtp|udp):\/\/(?:[^@]+@)?(\d+\.\d+\.\d+\.\d+):(\d+)/i.exec(s)
+      || /\/rtp\/(\d+\.\d+\.\d+\.\d+):(\d+)/.exec(s);
     return m ? m[1] + ":" + m[2] : null;
   }
 
