@@ -911,6 +911,22 @@ fn join_multicast_raw(
         return Err(io::Error::last_os_error());
     }
 
+    // SO_REUSEADDR lets a second socket bind the same multicast (ip, port)
+    // while the first is still open. The stale-join refresh in the rx thread
+    // creates the replacement socket *before* closing the old one; without
+    // this, every refresh failed with EADDRINUSE and stuck channels never
+    // recovered (observed: 45/45 'Address in use' refresh failures).
+    let reuse: libc::c_int = 1;
+    unsafe {
+        libc::setsockopt(
+            fd,
+            libc::SOL_SOCKET,
+            libc::SO_REUSEADDR,
+            &reuse as *const _ as *const libc::c_void,
+            std::mem::size_of_val(&reuse) as libc::socklen_t,
+        );
+    }
+
     let rcvbuf: libc::c_int = recv_buffer_size as libc::c_int;
     unsafe {
         libc::setsockopt(
