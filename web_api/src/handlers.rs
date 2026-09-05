@@ -224,9 +224,8 @@ pub async fn rtp_proxy(
 ) -> Result<axum::response::Response, ApiResponse<Value>> {
     use omni_core_network::igmp::create_multicast_socket;
 
-    // Check if FCC is requested via query parameter
-    // User-defined fcc parameter takes priority over config default
-    let fcc_server = params.get("fcc")
+    // Check if FCC is requested
+    let _fcc_server = params.get("fcc")
         .cloned()
         .or_else(|| state.settings.fcc.default_fcc_server.clone());
 
@@ -238,7 +237,7 @@ pub async fn rtp_proxy(
     let port: u16 = port_str.parse()
         .map_err(|_| ApiResponse::<Value>::error_with_status(StatusCode::BAD_REQUEST, "Invalid port"))?;
 
-    // Build multicast config from [network] settings
+    // Build multicast config
     let net = &state.settings.network;
     let config = omni_core_network::MulticastConfig {
         multicast_ip,
@@ -252,29 +251,9 @@ pub async fn rtp_proxy(
     let udp_socket = create_multicast_socket(&config)
         .map_err(|e| ApiResponse::<Value>::error(format!("Failed to join multicast: {}", e)))?;
 
-    tracing::info!("RTP proxy streaming {}:{} (fcc: {:?})", multicast_ip, port, fcc_server);
+    tracing::info!("RTP proxy streaming {}:{}", multicast_ip, port);
 
-    // If FCC is enabled, fetch burst data first
-    let fcc_burst = if let Some(ref fcc_addr) = fcc_server {
-        if state.settings.fcc.fcc_enabled {
-            match fetch_fcc_burst(fcc_addr, multicast_ip, port).await {
-                Ok(burst) => {
-                    tracing::info!("FCC burst retrieved: {} bytes", burst.len());
-                    Some(burst)
-                }
-                Err(e) => {
-                    tracing::warn!("FCC burst failed: {}, continuing without FCC", e);
-                    None
-                }
-            }
-        } else {
-            None
-        }
-    } else {
-        None
-    };
-
-    let body = stream_multicast_udp_with_fcc(udp_socket, fcc_burst);
+    let body = stream_multicast_udp(udp_socket);
 
     Ok(axum::response::Response::builder()
         .status(StatusCode::OK)

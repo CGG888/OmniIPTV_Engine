@@ -22,6 +22,7 @@ use tracing_subscriber::{
 
 use omni_core_logic::database::{create_pool, run_migrations};
 use omni_core_logic::settings::Settings;
+use omni_core_network::start_splice_server;
 use omni_web_api::routes::create_router;
 use omni_web_api::state::AppState;
 
@@ -135,6 +136,16 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let settings = Arc::new(settings);
     info!("Starting web API server on {}", bind_addr);
+
+    // Start the splice zero-copy streaming server on port 8081 (hardcoded for now)
+    // This handles /rtp/:addr requests with kernel-level splice forwarding
+    let splice_addr: SocketAddr = format!("0.0.0.0:8081")
+        .parse()
+        .expect("hardcoded splice addr is valid");
+    let _splice_handle = start_splice_server(splice_addr)
+        .map_err(|e| format!("Failed to start splice server: {}", e))?;
+    info!("Splice zero-copy server listening on {}", splice_addr);
+
     run_server(bind_addr, settings.clone()).await?;
 
     Ok(())
