@@ -206,6 +206,9 @@ pub async fn get_diag(State(state): State<Arc<AppState>>) -> impl IntoResponse {
     let db_open = state.db.size();
     let db_idle = state.db.num_idle();
 
+    let (policy_channels, policy_sources, policy_redirects, policy_rejects) =
+        state.source_policy.stats();
+
     ApiResponse::success(json!({
         "ts": ts_ms,
         "server": {
@@ -233,6 +236,12 @@ pub async fn get_diag(State(state): State<Arc<AppState>>) -> impl IntoResponse {
         "db": {
             "open": db_open,
             "idle": db_idle,
+        },
+        "policy": {
+            "managed_channels": policy_channels,
+            "managed_sources": policy_sources,
+            "redirects_total": policy_redirects,
+            "rejected_no_target_total": policy_rejects,
         },
         "channels": channels_status,
     }))
@@ -469,7 +478,19 @@ pub async fn switch_source(
     State(state): State<Arc<AppState>>,
     Path(channel_id): Path<u32>,
 ) -> impl IntoResponse {
-    let switched = state.channel_manager.write().await.switch_to_next_backup(channel_id).await;
+    let switched = state
+        .channel_manager
+        .write()
+        .await
+        .switch_to_next_backup(channel_id)
+        .await;
+
+    // The active source changed — rebuild the admission policy so the front
+    // server allows joins of the new source and redirects the old one away.
+    if switched == Some(true) {
+        state.refresh_policy().await;
+    }
+
     match switched {
         Some(true) => ApiResponse::success(json!({ "switched": true })),
         // None covers both "channel not found" and "circuit breaker open";
@@ -898,6 +919,10 @@ pub async fn import_m3u(
         }
     }
 
+    // Imported channels joined the manager — rebuild the join-admission
+    // policy so their multicast sources are governed from now on.
+    state.refresh_policy().await;
+
     ApiResponse::success(json!({
         "imported": imported,
         "total": total,
@@ -995,6 +1020,10 @@ pub async fn import_m3u_from_url(
             }
         }
     }
+
+    // Imported channels joined the manager — rebuild the join-admission
+    // policy so their multicast sources are governed from now on.
+    state.refresh_policy().await;
 
     ApiResponse::success(json!({
         "imported": imported,

@@ -119,6 +119,8 @@ pub const HTML: &str = r##"<!DOCTYPE html>
       <span>累计驱逐(drain shed): <b id="cShed">0</b></span>
       <span>IGMP 续订: <b id="cRefresh">0</b></span>
       <span>续订失败: <b id="cRefreshFail">0</b></span>
+      <span>同频道源重定向: <b id="cRedirect">0</b></span>
+      <span>无源目标拒绝: <b id="cReject">0</b></span>
       <span>运行时长: <b id="cUptime">-</b></span>
     </div>
   </section>
@@ -325,6 +327,9 @@ pub const HTML: &str = r##"<!DOCTYPE html>
     $("cShed").textContent = counters.shed_total || 0;
     $("cRefresh").textContent = counters.join_refreshes_total || 0;
     $("cRefreshFail").textContent = counters.join_refresh_failures || 0;
+    var pol = d.policy || {};
+    $("cRedirect").textContent = pol.redirects_total || 0;
+    $("cReject").textContent = pol.rejected_no_target_total || 0;
     $("cUptime").textContent = fmtDur(srv.uptime_seconds || 0);
     document.title = "OmniIPTV Engine · 连接状态 (" + fmtDur(srv.uptime_seconds || 0) + ")";
     renderChannels(st.channels || []);

@@ -29,6 +29,7 @@ use std::time::Duration;
 use tracing::{info, warn};
 
 use crate::channel::{ChannelCfg, ChannelKey, ChannelRegistry};
+use crate::policy::{Admission, SourceAddr, SourcePolicy};
 
 /// Configuration handed to the front server at startup.
 #[derive(Debug, Clone)]
@@ -55,8 +56,11 @@ pub struct FrontServerConfig {
 ///
 /// Returns the accept-loop handle plus the shared [`ChannelRegistry`] so the
 /// web API layer can expose live channel/subscription diagnostics.
+/// `policy` enforces one-active-source-per-channel admission on every
+/// `/rtp/` join (backup-source requests are redirected to the active source).
 pub fn start_front_server(
     cfg: FrontServerConfig,
+    policy: Arc<SourcePolicy>,
 ) -> io::Result<(thread::JoinHandle<()>, Arc<ChannelRegistry>)> {
     let channel_cfg = ChannelCfg {
         multicast_interface: cfg.multicast_interface.clone(),
@@ -87,8 +91,11 @@ pub fn start_front_server(
                     let backend = cfg.backend_addr;
                     let miface = cfg.multicast_interface.clone();
                     let registry = Arc::clone(&registry);
+                    let policy = Arc::clone(&policy);
                     let _ = thread::spawn(move || {
-                        if let Err(e) = handle_client(stream, backend, miface, registry) {
+                        if let Err(e) =
+                            handle_client(stream, backend, miface, registry, policy)
+                        {
                             // ConnectionReset/BrokenPipe are normal client disconnects.
                             if e.kind() != io::ErrorKind::ConnectionReset
                                 && e.kind() != io::ErrorKind::BrokenPipe
@@ -157,6 +164,7 @@ fn handle_client(
     backend: SocketAddr,
     miface: Option<String>,
     registry: Arc<ChannelRegistry>,
+    policy: Arc<SourcePolicy>,
 ) -> io::Result<()> {
     let _ = client.set_nodelay(true);
 
@@ -183,7 +191,7 @@ fn handle_client(
     {
         // Strip query string (?fcc=... or ?rtp=1) and trailing garbage.
         let addr_path = addr_path.split('?').next().unwrap_or(addr_path);
-        return handle_rtp_subscribe(client, addr_path, miface, registry);
+        return handle_rtp_subscribe(client, addr_path, miface, registry, policy);
     }
 
     // --- 3. Everything else ->tunnel to the internal axum backend -----------
@@ -198,6 +206,7 @@ fn handle_rtp_subscribe(
     addr_path: &str,
     miface: Option<String>,
     registry: Arc<ChannelRegistry>,
+    policy: Arc<SourcePolicy>,
 ) -> io::Result<()> {
     // Parse "<ip>:<port>".
     let (ip_str, port_str) = match addr_path.split_once(':') {
@@ -231,6 +240,48 @@ fn handle_rtp_subscribe(
         .peer_addr()
         .unwrap_or_else(|_| SocketAddr::from(([0, 0, 0, 0], 0)));
     let peer = peer_addr.to_string();
+
+    // --- Join admission: one active source per logical channel --------------
+    // A player may hold several candidate URLs per channel and request them
+    // (nearly) simultaneously; every join pulls a full-rate multicast stream.
+    // Only the channel's *active* source may be joined — backup-source
+    // requests are redirected (302) to the active source instead of joining a
+    // second feed. Addresses owned by no channel stay unmanaged.
+    let addr = SourceAddr::new(multicast_ip, port);
+    match policy.check(addr) {
+        Admission::Unmanaged | Admission::Active => {}
+        Admission::Backup(channel_id) => {
+            let redirect = policy
+                .active_of(channel_id)
+                .filter(|a| *a != addr)
+                .map(|a| format!("/rtp/{}:{}", a.multicast_ip, a.port));
+            match redirect {
+                Some(location) => {
+                    policy.inc_redirect();
+                    info!(
+                        "rtp backup {}:{} requested by {} → redirect to {}",
+                        multicast_ip, port, peer, location
+                    );
+                    let msg = format!(
+                        "HTTP/1.1 302 Found\r\nLocation: {}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                        location
+                    );
+                    let _ = client.write_all(msg.as_bytes());
+                    return Ok(());
+                }
+                None => {
+                    policy.inc_rejected();
+                    warn!(
+                        "rtp backup {}:{} requested by {} but channel {} has no active multicast source",
+                        multicast_ip, port, peer, channel_id
+                    );
+                    let msg = "HTTP/1.1 503 Service Unavailable\r\n\r\nno active multicast source for this channel";
+                    let _ = client.write_all(msg.as_bytes());
+                    return Ok(());
+                }
+            }
+        }
+    }
 
     // Subscribe -joins the group if we are the first viewer of this channel,
     // otherwise reuses the shared receiver (one IGMP join per channel).

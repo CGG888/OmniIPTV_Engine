@@ -22,7 +22,7 @@ use tracing_subscriber::{
 
 use omni_core_logic::database::{create_pool, run_migrations};
 use omni_core_logic::settings::Settings;
-use omni_core_network::{start_front_server, FrontServerConfig};
+use omni_core_network::{start_front_server, FrontServerConfig, SourcePolicy};
 use omni_web_api::routes::create_router;
 use omni_web_api::state::AppState;
 
@@ -196,11 +196,18 @@ async fn run_server(
         max_subscriptions,
     };
     info!("Starting front server on public address {}", bind_addr);
+    // Join-admission policy shared by the front server and the web API: the
+    // API rebuilds it on channel load/import/switch, the front server
+    // enforces it on every /rtp/ request.
+    let source_policy = Arc::new(SourcePolicy::new());
     // The accept loop runs on a detached thread; the shared registry handle is
     // kept alive below through AppState so REST handlers can report live
     // channel/subscription diagnostics.
-    let (front_handle, streaming_registry) = start_front_server(front_cfg)
-        .map_err(|e| format!("Failed to start front server on {}: {}", bind_addr, e))?;
+    let (front_handle, streaming_registry) = start_front_server(
+        front_cfg,
+        Arc::clone(&source_policy),
+    )
+    .map_err(|e| format!("Failed to start front server on {}: {}", bind_addr, e))?;
     drop(front_handle);
 
     info!("Server listening on {}", bind_addr);
@@ -211,6 +218,7 @@ async fn run_server(
             settings.clone(),
             bind_addr.to_string(),
             streaming_registry,
+            source_policy,
         )
         .await,
     );

@@ -9,7 +9,9 @@ use omni_core_logic::channel_manager::{FailoverOrchestrator, Channel, ChannelSou
 use omni_core_logic::epg_matcher::EpgMatcher;
 use omni_core_logic::settings::Settings;
 use omni_core_logic::timeshift::TimeshiftRouter;
-use omni_core_network::ChannelRegistry;
+use omni_core_network::{
+    ChannelRegistry, PolicyChannel, SourceAddr, SourcePolicy, parse_multicast_addr,
+};
 use sqlx::{Sqlite, Pool};
 
 /// Application shared state
@@ -27,6 +29,9 @@ pub struct AppState {
     /// Live multicast channel registry owned by the front streaming server
     /// (shared so REST handlers can expose connection diagnostics).
     pub streaming_registry: Arc<ChannelRegistry>,
+    /// Join-admission policy (one active multicast source per logical channel)
+    /// shared with the front server; rebuilt on channel load/import/switch.
+    pub source_policy: Arc<SourcePolicy>,
     /// Connected WebSocket console clients.
     pub ws_connections: Arc<AtomicUsize>,
     /// Public address the engine is listening on.
@@ -41,6 +46,7 @@ impl AppState {
         settings: Arc<Settings>,
         public_addr: String,
         streaming_registry: Arc<ChannelRegistry>,
+        source_policy: Arc<SourcePolicy>,
     ) -> Self {
         // Wire [failover] / [epg] / [timeshift] from the loaded settings instead
         // of each subsystem's Default.
@@ -59,6 +65,10 @@ impl AppState {
         // Load channels from database into memory
         load_channels_from_db(&db, &channel_manager).await;
 
+        // Build the join-admission policy from the loaded channels so the
+        // front server can enforce one-active-source-per-channel immediately.
+        refresh_policy_from(&channel_manager, &source_policy).await;
+
         Self {
             db,
             settings,
@@ -66,10 +76,17 @@ impl AppState {
             epg_matcher,
             timeshift_router,
             streaming_registry,
+            source_policy,
             ws_connections: Arc::new(AtomicUsize::new(0)),
             public_addr,
             start_time: std::time::Instant::now(),
         }
+    }
+
+    /// Rebuild the join-admission policy from the current channel manager
+    /// state (call after channel import / active-source switch).
+    pub async fn refresh_policy(&self) {
+        refresh_policy_from(&self.channel_manager, &self.source_policy).await;
     }
 
     /// Connected WebSocket console clients (diagnostics).
@@ -81,6 +98,41 @@ impl AppState {
     pub fn uptime_secs(&self) -> u64 {
         self.start_time.elapsed().as_secs()
     }
+}
+
+/// Rebuild `policy` from every logical channel's sources (async channel
+/// snapshot → synchronous table replacement).
+async fn refresh_policy_from(
+    channel_manager: &Arc<RwLock<FailoverOrchestrator>>,
+    policy: &Arc<SourcePolicy>,
+) {
+    let channels = channel_manager.read().await.get_channels().await;
+    policy.replace_all(collect_policy_channels(&channels));
+}
+
+/// Map logical channels to their multicast source inventory for the policy
+/// table. The active multicast source is the one the engine is allowed to
+/// join for this channel; non-multicast (http/rtsp) active sources yield
+/// `active_multicast: None`.
+fn collect_policy_channels(channels: &[Channel]) -> Vec<PolicyChannel> {
+    channels
+        .iter()
+        .map(|c| {
+            let sources: Vec<SourceAddr> = c
+                .sources
+                .iter()
+                .filter_map(|s| parse_multicast_addr(&s.url))
+                .collect();
+            let active_multicast = c
+                .get_active_source()
+                .and_then(|s| parse_multicast_addr(&s.url));
+            PolicyChannel {
+                channel_id: c.id,
+                sources,
+                active_multicast,
+            }
+        })
+        .collect()
 }
 
 /// Simple source parsed from JSON
