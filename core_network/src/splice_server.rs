@@ -218,6 +218,13 @@ fn handle_rtp_subscribe(
 
     let key = ChannelKey::new(miface, multicast_ip, port);
 
+    // Peer identity so log timelines can separate concurrent players (each
+    // player app / instance has its own source IP:port).
+    let peer = client
+        .peer_addr()
+        .map(|a| a.to_string())
+        .unwrap_or_else(|_| "unknown".to_string());
+
     // Subscribe -joins the group if we are the first viewer of this channel,
     // otherwise reuses the shared receiver (one IGMP join per channel).
     let subscription = match registry.subscribe(&key) {
@@ -227,9 +234,10 @@ fn handle_rtp_subscribe(
             // inferable from caps being pinned at their limits). Log them so
             // saturation / join failures are directly observable.
             warn!(
-                "rtp subscribe {}:{} rejected: {} (active channels={}, subscriptions={})",
+                "rtp subscribe {}:{} rejected (peer {}): {} (active channels={}, subscriptions={})",
                 multicast_ip,
                 port,
+                peer,
                 e,
                 registry.channel_count(),
                 registry.subscription_count()
@@ -248,13 +256,19 @@ fn handle_rtp_subscribe(
     client.write_all(headers)?;
     let _ = client.flush();
 
-    info!("streaming {}:{} to client via shared channel", multicast_ip, port);
+    info!(
+        "streaming {}:{} to client via shared channel (peer {})",
+        multicast_ip, port, peer
+    );
 
     // Consume the private pipe ->TCP (kernel zero-copy splice).
     let result = splice_pipe_to_tcp(subscription.rx_pipe_r.as_raw_fd(), client.as_raw_fd());
 
     // subscription drops here ->unsubscribes from the channel.
-    info!("stream {}:{} session ended", multicast_ip, port);
+    info!(
+        "stream {}:{} session ended (peer {})",
+        multicast_ip, port, peer
+    );
     result
 }
 

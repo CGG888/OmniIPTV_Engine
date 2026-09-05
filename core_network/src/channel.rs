@@ -45,6 +45,14 @@ const JOIN_REFRESH_INTERVAL: Duration = Duration::from_secs(10);
 /// connection timeout / drain eventually cleans the channel up).
 const MAX_JOIN_REFRESHES: u32 = 3;
 
+/// When the channel map is full and no drain can be shed, wait up to this
+/// long for a slot (a viewer leaving, a drain elapsing) before refusing.
+/// A live zap landing in the middle of another player's scan burst then
+/// starts after a short delay instead of failing outright with a 503.
+const CHANNEL_SLOT_WAIT: Duration = Duration::from_secs(5);
+/// How often a waiter re-checks for a free slot.
+const CHANNEL_SLOT_POLL: Duration = Duration::from_millis(100);
+
 /// Tunables snapshot at startup.
 #[derive(Debug, Clone)]
 pub struct ChannelCfg {
@@ -231,11 +239,21 @@ impl ChannelRegistry {
                             // refusing the new viewer: a live zap matters more
                             // than preserving a re-zap cache, and drain windows
                             // are the only removable load under a scan storm.
-                            if !self.shed_one_draining() {
-                                return Err(io::Error::new(
-                                    io::ErrorKind::AddrNotAvailable,
-                                    "too many active channels",
-                                ));
+                            // If nothing can be shed, wait briefly for a slot —
+                            // a map full of genuinely-watched channels clears
+                            // within seconds as viewers leave / drains elapse.
+                            let wait_deadline = Instant::now() + CHANNEL_SLOT_WAIT;
+                            loop {
+                                if self.shed_one_draining() {
+                                    break; // a drain freed a slot
+                                }
+                                if Instant::now() >= wait_deadline {
+                                    return Err(io::Error::new(
+                                        io::ErrorKind::AddrNotAvailable,
+                                        "too many active channels",
+                                    ));
+                                }
+                                std::thread::sleep(CHANNEL_SLOT_POLL);
                             }
                             continue; // re-resolve (map entry may have changed)
                         }
