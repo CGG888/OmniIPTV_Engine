@@ -3,63 +3,11 @@
 //! Handles creation and lifecycle management of UDP sockets that join
 //! IGMP multicast groups for receiving IPTV streams.
 
-use std::ffi::CStr;
-use std::net::Ipv4Addr;
 use tokio::net::UdpSocket;
 use tracing::{info, warn, error};
 
 use crate::config::MulticastConfig;
 use crate::Error;
-
-/// Resolve a network interface name (e.g. "eth2") to its IPv4 address.
-/// Falls back to `INADDR_ANY` if the interface has no IPv4 address or an error occurs.
-/// Uses getifaddrs to enumerate all interfaces, which works even for VLAN sub-interfaces.
-fn get_interface_ip(iface_name: &str) -> libc::in_addr_t {
-    // # Safety: getifaddrs allocates with malloc, we free with freeifaddrs
-    let mut addrs: *mut libc::ifaddrs = std::ptr::null_mut();
-    if unsafe { libc::getifaddrs(&mut addrs) } != 0 {
-        warn!("getifaddrs failed: {}", std::io::Error::last_os_error());
-        return libc::INADDR_ANY;
-    }
-
-    let mut result = libc::INADDR_ANY;
-    let mut exact_match = false;
-
-    // Safety: addrs is valid or NULL; we iterate and free below
-    let mut cur = unsafe { addrs };
-    while !cur.is_null() {
-        let ifaddr = unsafe { &*cur };
-        // Get interface name (ifa_name is a NUL-terminated C string)
-        let name = unsafe { CStr::from_ptr(ifaddr.ifa_name) }
-            .to_string_lossy();
-
-        // Check if this is the interface we're looking for
-        if name == iface_name {
-            // ifa_addr can be null for point-to-point interfaces; skip those
-            if !ifaddr.ifa_addr.is_null() {
-                let addr = unsafe { &*(ifaddr.ifa_addr as *const libc::sockaddr_in) };
-                if addr.sin_family == libc::AF_INET as libc::sa_family_t {
-                    result = addr.sin_addr.s_addr;
-                    exact_match = true;
-                    break;
-                }
-            }
-        }
-        cur = unsafe { (*cur).ifa_next };
-    }
-
-    unsafe { libc::freeifaddrs(addrs) };
-
-    if !exact_match {
-        warn!(
-            "Interface '{}' not found or has no IPv4 address; \
-             falling back to INADDR_ANY. Verify multicast_interface matches \
-             the interface that actually receives IPTV multicast.",
-            iface_name
-        );
-    }
-    result
-}
 
 /// Creates a UDP socket and joins the specified IGMP multicast group.
 ///
@@ -131,37 +79,53 @@ pub fn create_multicast_socket(config: &MulticastConfig) -> crate::Result<UdpSoc
             return Err(Error::SocketConfig(err.to_string()));
         }
 
-        // 5. Join multicast group using IP_ADD_MEMBERSHIP with ip_mreq (8 bytes)
-        let mut mreq: libc::ip_mreq = unsafe { std::mem::zeroed() };
-        mreq.imr_multiaddr.s_addr = u32::from(config.multicast_ip).to_be();
-
-        // Resolve interface name to IP if specified; otherwise fall back to INADDR_ANY.
-        // Using the correct unicast IP here is critical — INADDR_ANY lets the OS pick
-        // the default interface, which may not be the one receiving the multicast stream.
-        let iface_ip = config.interface_name
+        // 5. Join multicast group using IP_ADD_MEMBERSHIP.
+        // Get interface index for IP_ADD_MEMBERSHIP.
+        // Use if_nametoindex() so this works even when the interface has no IP
+        // (e.g. bare VLAN sub-interfaces used for IPTV).
+        let iface_index = config.interface_name
             .as_ref()
-            .map(|n| {
-                let ip = get_interface_ip(n);
-                if ip == libc::INADDR_ANY {
+            .and_then(|n| {
+                let idx = unsafe { libc::if_nametoindex(n.as_ptr() as *const libc::c_char) };
+                if idx == 0 {
                     warn!(
-                        "SIOCGIFADDR failed for interface '{}' (no IPv4 address or does not exist); \
-                         falling back to INADDR_ANY. Verify multicast_interface in config matches \
-                         the interface that receives IPTV multicast (e.g. eth2, br-lan, etc.)",
-                        n
+                        "if_nametoindex failed for '{}': {}; falling back to INADDR_ANY",
+                        n,
+                        std::io::Error::last_os_error()
                     );
+                    None
+                } else {
+                    info!("Interface '{}' has index {}", n, idx);
+                    Some(idx)
                 }
-                ip
-            })
-            .unwrap_or(libc::INADDR_ANY);
-        mreq.imr_interface.s_addr = iface_ip;
+            });
+
+        // Build ip_mreqn: { imr_multiaddr, imr_address (=INADDR_ANY), imr_ifindex }
+        // ip_mreqn is larger than ip_mreq but the first two fields are identical,
+        // so we build the larger struct and pass it as ip_mreq — the kernel reads
+        // imr_multiaddr + imr_address at the same offsets, and ignores extra bytes.
+        #[repr(C)]
+        struct ip_mreqn {
+            imr_multiaddr: libc::in_addr,
+            imr_address: libc::in_addr,
+            imr_ifindex: libc::c_int,
+        }
+
+        let mut mreqn = ip_mreqn {
+            imr_multiaddr: libc::in_addr {
+                s_addr: u32::from(config.multicast_ip).to_be(),
+            },
+            imr_address: libc::in_addr { s_addr: libc::INADDR_ANY },
+            imr_ifindex: iface_index.unwrap_or(0) as libc::c_int,
+        };
 
         let ret = unsafe {
             libc::setsockopt(
                 fd,
                 libc::IPPROTO_IP,
                 libc::IP_ADD_MEMBERSHIP,
-                &mreq as *const _ as *const libc::c_void,
-                std::mem::size_of::<libc::ip_mreq>() as libc::socklen_t,
+                &mreqn as *const _ as *const libc::c_void,
+                std::mem::size_of::<ip_mreqn>() as libc::socklen_t,
             )
         };
 
