@@ -2,12 +2,14 @@
 //!
 //! Uses Arc<RwLock<>> for thread-safe concurrent access.
 
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use tokio::sync::RwLock;
 use omni_core_logic::channel_manager::{FailoverOrchestrator, Channel, ChannelSource, SourceHealth};
 use omni_core_logic::epg_matcher::EpgMatcher;
 use omni_core_logic::settings::Settings;
 use omni_core_logic::timeshift::TimeshiftRouter;
+use omni_core_network::ChannelRegistry;
 use sqlx::{Sqlite, Pool};
 
 /// Application shared state
@@ -22,12 +24,24 @@ pub struct AppState {
     pub epg_matcher: Arc<RwLock<EpgMatcher>>,
     /// Timeshift router
     pub timeshift_router: Arc<RwLock<TimeshiftRouter>>,
+    /// Live multicast channel registry owned by the front streaming server
+    /// (shared so REST handlers can expose connection diagnostics).
+    pub streaming_registry: Arc<ChannelRegistry>,
+    /// Connected WebSocket console clients.
+    pub ws_connections: Arc<AtomicUsize>,
+    /// Public address the engine is listening on.
+    pub public_addr: String,
     /// Server start time (for uptime calculation)
     pub start_time: std::time::Instant,
 }
 
 impl AppState {
-    pub async fn new(db: Pool<Sqlite>, settings: Arc<Settings>) -> Self {
+    pub async fn new(
+        db: Pool<Sqlite>,
+        settings: Arc<Settings>,
+        public_addr: String,
+        streaming_registry: Arc<ChannelRegistry>,
+    ) -> Self {
         // Wire [failover] / [epg] / [timeshift] from the loaded settings instead
         // of each subsystem's Default.
         let channel_manager = Arc::new(RwLock::new(FailoverOrchestrator::new(
@@ -51,8 +65,16 @@ impl AppState {
             channel_manager,
             epg_matcher,
             timeshift_router,
+            streaming_registry,
+            ws_connections: Arc::new(AtomicUsize::new(0)),
+            public_addr,
             start_time: std::time::Instant::now(),
         }
+    }
+
+    /// Connected WebSocket console clients (diagnostics).
+    pub fn ws_connection_count(&self) -> usize {
+        self.ws_connections.load(Ordering::Relaxed)
     }
 
     /// Get server uptime in seconds

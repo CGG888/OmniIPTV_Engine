@@ -26,7 +26,7 @@
 
 use std::collections::HashMap;
 use std::io;
-use std::net::Ipv4Addr;
+use std::net::{Ipv4Addr, SocketAddr};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::ptr;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
@@ -136,6 +136,17 @@ pub enum ChannelMode {
     Rtp,
 }
 
+impl ChannelMode {
+    /// Stable short identifier for diagnostics/JSON.
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            ChannelMode::Unknown => "unknown",
+            ChannelMode::RawTs => "raw_ts",
+            ChannelMode::Rtp => "rtp",
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Lifecycle {
     /// IGMP join in progress (on the subscribing client thread).
@@ -159,6 +170,15 @@ struct ChannelState {
     /// Draining). Probe connections get a short window, real viewers the
     /// full `leave_delay` (re-zap cache).
     drain_until: Option<Instant>,
+    /// Stream format as last observed by the rx thread (`Unknown` until the
+    /// first datagram). Diagnostics only.
+    mode: ChannelMode,
+    /// Datagrams forwarded since the channel was created.
+    packets_total: u64,
+    /// Payload bytes forwarded since the channel was created.
+    bytes_total: u64,
+    /// Slow/dead subscribers reaped by the rx thread (diagnostics).
+    dropped_subs_total: u64,
 }
 
 struct Subscriber {
@@ -166,6 +186,8 @@ struct Subscriber {
     /// Write end owned by the channel (rx thread writes here).
     pipe_w: OwnedFd,
     dead: bool,
+    /// Peer address of the connected client (diagnostics).
+    peer: SocketAddr,
     /// Last time a frame was successfully written to this subscriber. Used to
     /// reap zombie clients (TCP half-open / stopped reading) whose pipe stays
     /// full, without ever killing a merely-slow-but-alive player.
@@ -181,6 +203,8 @@ struct Channel {
     state: Mutex<ChannelState>,
     state_cond: Condvar,
     stop: AtomicBool,
+    /// When this channel was created (diagnostics).
+    created_at: std::time::Instant,
     /// Weak back-reference so the rx thread can evict itself from the map.
     registry: Weak<ChannelRegistry>,
 }
@@ -192,6 +216,12 @@ pub struct ChannelRegistry {
     next_sub_id: AtomicU64,
     /// Live subscription count (each costs a TCP fd + 2 pipe fds).
     active_subs: AtomicUsize,
+    /// Draining channels shed under channel-cap pressure (diagnostics).
+    shed_total: AtomicUsize,
+    /// Stale IGMP joins re-issued because no data arrived (diagnostics).
+    join_refreshes_total: AtomicU64,
+    /// Failed stale-join re-issues (diagnostics).
+    join_refresh_failures: AtomicU64,
 }
 
 /// A client's handle on a channel.
@@ -203,6 +233,53 @@ pub struct Subscription {
     done: AtomicBool,
 }
 
+/// Diagnostics view of one subscribed client.
+#[derive(Debug, Clone)]
+pub struct SubscriberInfo {
+    pub id: u64,
+    /// Client peer address (IP:port).
+    pub peer: SocketAddr,
+    /// Seconds since this client attached.
+    pub connected_secs: u64,
+    /// Seconds since a frame was last successfully written to this client.
+    pub idle_secs: u64,
+}
+
+/// Diagnostics view of one active (or draining) multicast channel.
+#[derive(Debug, Clone)]
+pub struct ChannelSnapshot {
+    pub interface: Option<String>,
+    pub multicast_ip: Ipv4Addr,
+    pub port: u16,
+    /// One of "joining" | "active" | "draining" | "dying".
+    pub lifecycle: &'static str,
+    /// One of [`ChannelMode::as_str`] values.
+    pub mode: &'static str,
+    pub subscriber_count: usize,
+    pub subscribers: Vec<SubscriberInfo>,
+    pub packets_total: u64,
+    pub bytes_total: u64,
+    pub dropped_subs_total: u64,
+    /// Seconds since the channel was created.
+    pub age_secs: u64,
+}
+
+/// Diagnostics view of the whole registry.
+#[derive(Debug, Clone)]
+pub struct RegistrySnapshot {
+    pub channel_count: usize,
+    pub subscription_count: usize,
+    pub max_channels: usize,
+    pub max_subscriptions: usize,
+    /// Draining channels shed under channel-cap pressure.
+    pub shed_total: usize,
+    /// Stale IGMP joins re-issued because no data arrived.
+    pub join_refreshes_total: u64,
+    /// Failed stale-join re-issues.
+    pub join_refresh_failures: u64,
+    pub channels: Vec<ChannelSnapshot>,
+}
+
 impl ChannelRegistry {
     pub fn new(cfg: ChannelCfg) -> Self {
         Self {
@@ -210,6 +287,9 @@ impl ChannelRegistry {
             cfg,
             next_sub_id: AtomicU64::new(1),
             active_subs: AtomicUsize::new(0),
+            shed_total: AtomicUsize::new(0),
+            join_refreshes_total: AtomicU64::new(0),
+            join_refresh_failures: AtomicU64::new(0),
         }
     }
 
@@ -223,10 +303,68 @@ impl ChannelRegistry {
         self.active_subs.load(Ordering::Relaxed)
     }
 
+    /// Point-in-time diagnostics snapshot of the whole registry (channels +
+    /// counters + caps).
+    ///
+    /// Locking: the channel map is copied under its own lock, then each
+    /// channel's state is read one at a time — the map lock is never held
+    /// while taking a channel state lock.
+    pub fn snapshot(&self) -> RegistrySnapshot {
+        let channels: Vec<Arc<Channel>> = {
+            let map = self.channels.lock().unwrap();
+            map.values().cloned().collect()
+        };
+        let now = std::time::Instant::now();
+        let channel_count = channels.len();
+        let mut snaps = Vec::with_capacity(channel_count);
+        for ch in channels {
+            let st = ch.state.lock().unwrap();
+            let lifecycle = match st.lifecycle {
+                Lifecycle::Joining => "joining",
+                Lifecycle::Active => "active",
+                Lifecycle::Draining => "draining",
+                Lifecycle::Dying => "dying",
+            };
+            snaps.push(ChannelSnapshot {
+                interface: ch.key.interface.clone(),
+                multicast_ip: ch.key.mcast_ip,
+                port: ch.key.port,
+                lifecycle,
+                mode: st.mode.as_str(),
+                subscriber_count: st.subscribers.len(),
+                subscribers: st
+                    .subscribers
+                    .iter()
+                    .map(|s| SubscriberInfo {
+                        id: s.id,
+                        peer: s.peer,
+                        connected_secs: now.duration_since(s.attached_at).as_secs(),
+                        idle_secs: now.duration_since(s.last_success).as_secs(),
+                    })
+                    .collect(),
+                packets_total: st.packets_total,
+                bytes_total: st.bytes_total,
+                dropped_subs_total: st.dropped_subs_total,
+                age_secs: now.duration_since(ch.created_at).as_secs(),
+            });
+        }
+        RegistrySnapshot {
+            channel_count,
+            subscription_count: self.active_subs.load(Ordering::Relaxed),
+            max_channels: self.cfg.max_channels,
+            max_subscriptions: self.cfg.max_subscriptions,
+            shed_total: self.shed_total.load(Ordering::Relaxed),
+            join_refreshes_total: self.join_refreshes_total.load(Ordering::Relaxed),
+            join_refresh_failures: self.join_refresh_failures.load(Ordering::Relaxed),
+            channels: snaps,
+        }
+    }
+
     /// Subscribe a TCP client to a channel, joining the group on first use.
     /// Takes `&Arc<Self>` so channels can hold a `Weak<ChannelRegistry>` back
     /// reference for self-eviction (breaks the Arc cycle registry→channel→rx).
-    pub fn subscribe(self: &Arc<Self>, key: &ChannelKey) -> io::Result<Subscription> {
+    /// `peer` identifies the connected client for diagnostics.
+    pub fn subscribe(self: &Arc<Self>, key: &ChannelKey, peer: SocketAddr) -> io::Result<Subscription> {
         // Admission control: refuse new subscriptions when at capacity so a
         // player scanning many channels cannot exhaust the process fd limit
         // (which previously caused accept()/join() EMFILE storms).
@@ -368,6 +506,7 @@ impl ChannelRegistry {
                 id: sub_id,
                 pipe_w,
                 dead: false,
+                peer,
                 last_success: std::time::Instant::now(),
                 attached_at: std::time::Instant::now(),
             });
@@ -506,6 +645,7 @@ impl ChannelRegistry {
             }
             ch.state_cond.notify_all();
             self.evict_if_present(&ch);
+            self.shed_total.fetch_add(1, Ordering::Relaxed);
             info!(
                 "channel {}:{} drain shed under load (channel cap)",
                 ch.key.mcast_ip, ch.key.port
@@ -678,6 +818,9 @@ fn channel_rx_loop_inner(channel: &Arc<Channel>) {
                     channel.cfg.multicast_ttl,
                 ) {
                     Ok(new_fd) => {
+                        if let Some(reg) = channel.registry.upgrade() {
+                            reg.join_refreshes_total.fetch_add(1, Ordering::Relaxed);
+                        }
                         info!(
                             "channel {}:{} re-issuing IGMP join (no data); attempt {}/{}",
                             key.mcast_ip, key.port, refresh_attempts, MAX_JOIN_REFRESHES
@@ -686,10 +829,15 @@ fn channel_rx_loop_inner(channel: &Arc<Channel>) {
                         udp_raw = udp_fd.as_raw_fd();
                         drop(old); // close stale socket → IGMP leave for it
                     }
-                    Err(e) => warn!(
-                        "channel {}:{} join refresh failed: {}",
-                        key.mcast_ip, key.port, e
-                    ),
+                    Err(e) => {
+                        if let Some(reg) = channel.registry.upgrade() {
+                            reg.join_refresh_failures.fetch_add(1, Ordering::Relaxed);
+                        }
+                        warn!(
+                            "channel {}:{} join refresh failed: {}",
+                            key.mcast_ip, key.port, e
+                        );
+                    }
                 }
             }
             continue; // tick elapsed, no data
@@ -751,6 +899,10 @@ fn channel_rx_loop_inner(channel: &Arc<Channel>) {
             let mut st = channel.state.lock().unwrap();
             let zombie_after = Duration::from_secs(30);
             let now = std::time::Instant::now();
+            // Diagnostics: expose the observed mode and running counters.
+            st.mode = mode;
+            st.packets_total = st.packets_total.saturating_add(1);
+            st.bytes_total = st.bytes_total.saturating_add(frame.len() as u64);
             for sub in st.subscribers.iter_mut() {
                 if sub.dead {
                     continue;
@@ -799,6 +951,9 @@ fn channel_rx_loop_inner(channel: &Arc<Channel>) {
                 let before = st.subscribers.len();
                 st.subscribers.retain(|s| !dropped.contains(&s.id));
                 let after = st.subscribers.len();
+                st.dropped_subs_total = st
+                    .dropped_subs_total
+                    .saturating_add((before - after) as u64);
                 drop(st);
                 // Release the global subscription counter for each reaped sub.
                 if let Some(reg) = channel.registry.upgrade() {
@@ -843,9 +998,14 @@ impl Channel {
                 udp_fd: None,
                 subscribers: Vec::new(),
                 drain_until: None,
+                mode: ChannelMode::Unknown,
+                packets_total: 0,
+                bytes_total: 0,
+                dropped_subs_total: 0,
             }),
             state_cond: Condvar::new(),
             stop: AtomicBool::new(false),
+            created_at: std::time::Instant::now(),
             registry,
         }
     }

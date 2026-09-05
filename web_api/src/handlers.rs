@@ -5,7 +5,7 @@
 use axum::{
     extract::{Path, Query, State},
     http::StatusCode,
-    response::{IntoResponse, Json},
+    response::{Html, IntoResponse, Json},
 };
 use bytes::Bytes;
 use futures_util::stream;
@@ -14,8 +14,11 @@ use serde_json::{json, Value};
 use std::{collections::HashMap, net::Ipv4Addr, sync::Arc};
 use tokio::io::AsyncReadExt;
 
+use omni_core_logic::channel_manager::SourceHealth;
+
 use super::state::AppState;
 use super::m3u_exporter::parse_m3u;
+use super::status_page;
 
 /// API response wrapper
 ///
@@ -112,6 +115,127 @@ pub async fn get_metrics(State(state): State<Arc<AppState>>) -> impl IntoRespons
         )
         .body(axum::body::Body::from(body))
         .unwrap()
+}
+
+/// GET /status - Standalone connection status page (single HTML file)
+pub async fn get_status_page() -> impl IntoResponse {
+    Html(status_page::HTML)
+}
+
+/// GET /api/diag - Aggregated live connection diagnostics
+///
+/// Snapshot consumed by the `/status` page (and available to any tooling):
+/// front-server stream registry (per-channel + per-client), WebSocket console
+/// connections, database pool usage, and logical-channel source health with
+/// circuit-breaker state.
+pub async fn get_diag(State(state): State<Arc<AppState>>) -> impl IntoResponse {
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    let ts_ms = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0);
+
+    let streaming = state.streaming_registry.snapshot();
+    let channel_status = state.channel_manager.read().await.status_snapshot().await;
+
+    let streaming_channels: Vec<Value> = streaming
+        .channels
+        .iter()
+        .map(|c| {
+            json!({
+                "multicast_ip": c.multicast_ip.to_string(),
+                "port": c.port,
+                "interface": c.interface.clone(),
+                "lifecycle": c.lifecycle,
+                "mode": c.mode,
+                "viewers": c.subscriber_count,
+                "packets_total": c.packets_total,
+                "bytes_total": c.bytes_total,
+                "dropped_subs_total": c.dropped_subs_total,
+                "age_secs": c.age_secs,
+                "subscribers": c
+                    .subscribers
+                    .iter()
+                    .map(|s| {
+                        json!({
+                            "id": s.id,
+                            "peer": s.peer.to_string(),
+                            "connected_secs": s.connected_secs,
+                            "idle_secs": s.idle_secs,
+                        })
+                    })
+                    .collect::<Vec<_>>(),
+            })
+        })
+        .collect();
+
+    let channels_status: Vec<Value> = channel_status
+        .iter()
+        .map(|(c, cb)| {
+            json!({
+                "id": c.id,
+                "name": c.name.clone(),
+                "active_source": c.active_source,
+                "sources": c
+                    .sources
+                    .iter()
+                    .map(|s| {
+                        json!({
+                            "id": s.id,
+                            "name": s.name.clone(),
+                            "url": s.url.clone(),
+                            "priority": s.priority,
+                            "health": match s.health {
+                                SourceHealth::Healthy => json!("healthy"),
+                                SourceHealth::Failed => json!("failed"),
+                                SourceHealth::Degraded(pct) => json!({ "degraded": pct }),
+                            },
+                        })
+                    })
+                    .collect::<Vec<_>>(),
+                "circuit": {
+                    "open": cb.open,
+                    "failures": cb.failures,
+                    "cooldown_secs": cb.cooldown_secs,
+                },
+            })
+        })
+        .collect();
+
+    let db_open = state.db.size();
+    let db_idle = state.db.num_idle();
+
+    ApiResponse::success(json!({
+        "ts": ts_ms,
+        "server": {
+            "version": env!("CARGO_PKG_VERSION"),
+            "uptime_seconds": state.uptime_secs(),
+            "public_addr": state.public_addr.clone(),
+        },
+        "streaming": {
+            "channel_count": streaming.channel_count,
+            "subscription_count": streaming.subscription_count,
+            "caps": {
+                "max_channels": streaming.max_channels,
+                "max_subscriptions": streaming.max_subscriptions,
+            },
+            "counters": {
+                "shed_total": streaming.shed_total,
+                "join_refreshes_total": streaming.join_refreshes_total,
+                "join_refresh_failures": streaming.join_refresh_failures,
+            },
+            "channels": streaming_channels,
+        },
+        "ws_console": {
+            "connections": state.ws_connection_count(),
+        },
+        "db": {
+            "open": db_open,
+            "idle": db_idle,
+        },
+        "channels": channels_status,
+    }))
 }
 
 /// GET /api/channels - List all channels

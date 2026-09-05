@@ -214,6 +214,28 @@ impl Default for CircuitBreaker {
     }
 }
 
+/// Diagnostics state of a circuit breaker.
+#[derive(Debug, Clone)]
+pub struct CircuitState {
+    /// Whether the breaker currently rejects requests.
+    pub open: bool,
+    /// Consecutive failures recorded.
+    pub failures: u32,
+    /// Cooldown duration in seconds before an open breaker allows retries.
+    pub cooldown_secs: u64,
+}
+
+impl CircuitBreaker {
+    /// Read-only state snapshot for diagnostics.
+    pub fn state(&self) -> CircuitState {
+        CircuitState {
+            open: self.is_open(),
+            failures: self.failure_count,
+            cooldown_secs: self.cooldown.as_secs(),
+        }
+    }
+}
+
 /// Failover configuration
 #[derive(Debug, Clone, Deserialize)]
 pub struct FailoverConfig {
@@ -280,6 +302,27 @@ impl FailoverOrchestrator {
     /// Get all channels (for web API)
     pub async fn get_channels(&self) -> Vec<Channel> {
         self.channels.read().await.clone()
+    }
+
+    /// Diagnostics snapshot: every logical channel paired with its circuit
+    /// breaker state (open flag + failure count).
+    pub async fn status_snapshot(&self) -> Vec<(Channel, CircuitState)> {
+        let channels = self.channels.read().await.clone();
+        let breakers = self.circuit_breakers.read().await;
+        channels
+            .into_iter()
+            .map(|c| {
+                let cb = breakers
+                    .get(&c.id)
+                    .map(|b| b.state())
+                    .unwrap_or(CircuitState {
+                        open: false,
+                        failures: 0,
+                        cooldown_secs: 0,
+                    });
+                (c, cb)
+            })
+            .collect()
     }
 
     /// Switch to next available source

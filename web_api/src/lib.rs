@@ -12,6 +12,7 @@ pub mod ws_console;
 pub mod config;
 pub mod error;
 pub mod state;
+pub mod status_page;
 
 pub use error::{Error, Result};
 pub use state::AppState;

@@ -30,6 +30,7 @@ pub fn create_router(state: Arc<AppState>) -> Router {
         .route("/health", get(handlers::health_check))
         .route("/status", get(handlers::get_status))
         .route("/metrics", get(handlers::get_metrics))
+        .route("/diag", get(handlers::get_diag))
         // Channels
         .route("/channels", get(handlers::list_channels))
         .route("/channels/:id", get(handlers::get_channel))
@@ -46,6 +47,8 @@ pub fn create_router(state: Arc<AppState>) -> Router {
 
     Router::new()
         .nest("/api", api_routes)
+        // Standalone connection status page (single self-contained HTML file)
+        .route("/status", get(handlers::get_status_page))
         // Streaming endpoint (outside /api to be accessible by video players)
         .route("/stream/:id", get(handlers::stream_channel))
         // Direct RTP proxy without database

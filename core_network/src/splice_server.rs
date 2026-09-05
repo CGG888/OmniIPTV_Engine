@@ -52,7 +52,12 @@ pub struct FrontServerConfig {
 }
 
 /// Start the front server on a background thread. Blocks forever on accept.
-pub fn start_front_server(cfg: FrontServerConfig) -> io::Result<thread::JoinHandle<()>> {
+///
+/// Returns the accept-loop handle plus the shared [`ChannelRegistry`] so the
+/// web API layer can expose live channel/subscription diagnostics.
+pub fn start_front_server(
+    cfg: FrontServerConfig,
+) -> io::Result<(thread::JoinHandle<()>, Arc<ChannelRegistry>)> {
     let channel_cfg = ChannelCfg {
         multicast_interface: cfg.multicast_interface.clone(),
         recv_buffer_size: cfg.recv_buffer_size,
@@ -64,6 +69,7 @@ pub fn start_front_server(cfg: FrontServerConfig) -> io::Result<thread::JoinHand
         max_subscriptions: cfg.max_subscriptions,
     };
     let registry: Arc<ChannelRegistry> = Arc::new(ChannelRegistry::new(channel_cfg));
+    let registry_handle = Arc::clone(&registry);
 
     let listener = TcpListener::bind(cfg.public_addr)?;
     info!(
@@ -108,7 +114,7 @@ pub fn start_front_server(cfg: FrontServerConfig) -> io::Result<thread::JoinHand
         }
     });
 
-    Ok(handle)
+    Ok((handle, registry_handle))
 }
 
 /// HTTP/1.1 request head captured from the client (first line + headers).
@@ -219,15 +225,16 @@ fn handle_rtp_subscribe(
     let key = ChannelKey::new(miface, multicast_ip, port);
 
     // Peer identity so log timelines can separate concurrent players (each
-    // player app / instance has its own source IP:port).
-    let peer = client
+    // player app / instance has its own source IP:port) and so the registry
+    // diagnostics can list per-client connections.
+    let peer_addr = client
         .peer_addr()
-        .map(|a| a.to_string())
-        .unwrap_or_else(|_| "unknown".to_string());
+        .unwrap_or_else(|_| SocketAddr::from(([0, 0, 0, 0], 0)));
+    let peer = peer_addr.to_string();
 
     // Subscribe -joins the group if we are the first viewer of this channel,
     // otherwise reuses the shared receiver (one IGMP join per channel).
-    let subscription = match registry.subscribe(&key) {
+    let subscription = match registry.subscribe(&key, peer_addr) {
         Ok(sub) => sub,
         Err(e) => {
             // Rejections are otherwise invisible in the log (they were only

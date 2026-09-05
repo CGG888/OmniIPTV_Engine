@@ -164,9 +164,6 @@ async fn run_server(
         .await
         .map_err(|e| format!("Migration error: {}", e))?;
 
-    let state = Arc::new(AppState::new(pool, settings.clone()).await);
-    let app = create_router(state.clone());
-
     // axum binds on loopback with an OS-assigned port (internal only).
     let internal_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
     let internal_addr = internal_listener.local_addr()?;
@@ -199,10 +196,25 @@ async fn run_server(
         max_subscriptions,
     };
     info!("Starting front server on public address {}", bind_addr);
-    start_front_server(front_cfg)
+    // The accept loop runs on a detached thread; the shared registry handle is
+    // kept alive below through AppState so REST handlers can report live
+    // channel/subscription diagnostics.
+    let (front_handle, streaming_registry) = start_front_server(front_cfg)
         .map_err(|e| format!("Failed to start front server on {}: {}", bind_addr, e))?;
+    drop(front_handle);
 
     info!("Server listening on {}", bind_addr);
+
+    let state = Arc::new(
+        AppState::new(
+            pool,
+            settings.clone(),
+            bind_addr.to_string(),
+            streaming_registry,
+        )
+        .await,
+    );
+    let app = create_router(state.clone());
 
     axum::serve(internal_listener, app)
         .with_graceful_shutdown(shutdown_signal())
