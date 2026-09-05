@@ -1002,7 +1002,7 @@ async fn run_m3u_import(state: &Arc<AppState>, entries: Vec<ParsedM3uEntry>) -> 
                             j as u32 + 1,
                             format!("源 {}", j + 1),
                             u.clone(),
-                            j as u32 + 1,
+                            j as u8 + 1,
                         ),
                     );
                 }
