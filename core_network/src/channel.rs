@@ -42,6 +42,12 @@ pub struct ChannelCfg {
     pub multicast_ttl: u32,
     /// Keep the stream alive this long after the last viewer leaves.
     pub leave_delay: Duration,
+    /// Maximum concurrent channels (each holds a UDP fd + rx thread). Once
+    /// reached, new channel subscriptions are refused with a busy error
+    /// instead of exhausting the process fd limit.
+    pub max_channels: usize,
+    /// Maximum concurrent subscriptions (each holds a TCP fd + 2 pipe fds).
+    pub max_subscriptions: usize,
 }
 
 impl ChannelCfg {
@@ -56,6 +62,11 @@ impl ChannelCfg {
             recv_buffer_size,
             multicast_ttl,
             leave_delay: Duration::from_millis(leave_delay_ms),
+            // Conservative defaults for small OpenWrt boxes: every active
+            // channel costs 1 UDP fd; every subscription costs a TCP fd +
+            // a 2-fd pipe.
+            max_channels: 32,
+            max_subscriptions: 128,
         }
     }
 }
@@ -139,6 +150,8 @@ pub struct ChannelRegistry {
     channels: Mutex<HashMap<ChannelKey, Arc<Channel>>>,
     cfg: ChannelCfg,
     next_sub_id: AtomicU64,
+    /// Live subscription count (each costs a TCP fd + 2 pipe fds).
+    active_subs: AtomicUsize,
 }
 
 /// A client's handle on a channel.
@@ -156,6 +169,7 @@ impl ChannelRegistry {
             channels: Mutex::new(HashMap::new()),
             cfg,
             next_sub_id: AtomicU64::new(1),
+            active_subs: AtomicUsize::new(0),
         }
     }
 
@@ -164,26 +178,62 @@ impl ChannelRegistry {
         self.channels.lock().unwrap().len()
     }
 
+    /// Live subscription count (diagnostics).
+    pub fn subscription_count(&self) -> usize {
+        self.active_subs.load(Ordering::Relaxed)
+    }
+
     /// Subscribe a TCP client to a channel, joining the group on first use.
     /// Takes `&Arc<Self>` so channels can hold a `Weak<ChannelRegistry>` back
     /// reference for self-eviction (breaks the Arc cycle registry→channel→rx).
     pub fn subscribe(self: &Arc<Self>, key: &ChannelKey) -> io::Result<Subscription> {
+        // Admission control: refuse new subscriptions when at capacity so a
+        // player scanning many channels cannot exhaust the process fd limit
+        // (which previously caused accept()/join() EMFILE storms).
+        let max_subs = self.cfg.max_subscriptions;
+        let max_chans = self.cfg.max_channels;
+
         // The joiner (the thread that inserted the fresh Arc) performs the
         // IGMP join itself; concurrent subscribers wait for it to finish.
         loop {
+            // Admission control lives at the top of every iteration so a
+            // would-be joiner fails fast *before* burning an IGMP join, and
+            // no half-created channel is left behind.
+            if self.active_subs.load(Ordering::Relaxed) >= max_subs {
+                return Err(io::Error::new(
+                    io::ErrorKind::AddrNotAvailable,
+                    "too many active subscriptions",
+                ));
+            }
+
             let (channel, created) = {
-                let mut map = self.channels.lock().unwrap();
-                match map.get(key) {
-                    Some(ch) => (Arc::clone(ch), false),
+                let map = self.channels.lock().unwrap();
+                let existing = map.get(key).cloned();
+                match existing {
+                    Some(ch) => (ch, false),
                     None => {
-                        let weak = Arc::downgrade(self);
-                        let ch = Arc::new(Channel::new(
-                            key.clone(),
-                            self.cfg.clone(),
-                            weak,
-                        ));
-                        map.insert(key.clone(), Arc::clone(&ch));
-                        (ch, true)
+                        // New channel needed — enforce channel cap.
+                        if map.len() >= max_chans {
+                            return Err(io::Error::new(
+                                io::ErrorKind::AddrNotAvailable,
+                                "too many active channels",
+                            ));
+                        }
+                        drop(map);
+                        let mut map = self.channels.lock().unwrap();
+                        // Re-check under lock (another thread may have won).
+                        if let Some(ch) = map.get(key) {
+                            (Arc::clone(ch), false)
+                        } else {
+                            let weak = Arc::downgrade(self);
+                            let ch = Arc::new(Channel::new(
+                                key.clone(),
+                                self.cfg.clone(),
+                                weak,
+                            ));
+                            map.insert(key.clone(), Arc::clone(&ch));
+                            (ch, true)
+                        }
                     }
                 }
             };
@@ -212,6 +262,16 @@ impl ChannelRegistry {
             // Attach this subscriber under the state lock.
             let sub_id = self.next_sub_id.fetch_add(1, Ordering::Relaxed);
 
+            // Enforce the subscription cap.
+            let subs = self.active_subs.fetch_add(1, Ordering::Relaxed);
+            if subs >= max_subs {
+                self.active_subs.fetch_sub(1, Ordering::Relaxed);
+                return Err(io::Error::new(
+                    io::ErrorKind::AddrNotAvailable,
+                    "too many active subscriptions",
+                ));
+            }
+
             // Create the pipe *before* taking the state lock (pipe() is a
             // blocking syscall; holding the lock across it would stall the
             // whole channel). On failure we must not leave an orphaned
@@ -219,6 +279,8 @@ impl ChannelRegistry {
             let (rx_pipe_r, pipe_w) = match new_pipe() {
                 Ok(p) => p,
                 Err(e) => {
+                    // Roll back the subscription counter we reserved.
+                    self.active_subs.fetch_sub(1, Ordering::Relaxed);
                     // If nobody else subscribed while we were joining, tear
                     // the channel down so it does not linger in the map.
                     let empty = {
@@ -239,6 +301,8 @@ impl ChannelRegistry {
                 drop(st);
                 drop(rx_pipe_r);
                 drop(pipe_w);
+                // Roll back the subscription counter we reserved.
+                self.active_subs.fetch_sub(1, Ordering::Relaxed);
                 continue;
             }
             st.subscribers.push(Subscriber {
@@ -380,15 +444,25 @@ fn evict_and_finish(channel: &Arc<Channel>, reason: &str) {
 /// Called by the rx thread when a fatal error occurs (poll/recv). Unlike the
 /// drain path, this one does its own full state teardown.
 fn channel_finish(channel: &Arc<Channel>, reason: &str) {
-    {
+    let reaped = {
         let mut st = channel.state.lock().unwrap();
         if st.lifecycle == Lifecycle::Dying {
             return; // already tearing down
         }
         st.lifecycle = Lifecycle::Dying;
         // Closing every subscriber write end makes their pipe reads return 0.
+        let n = st.subscribers.len();
         st.subscribers.clear();
         st.udp_fd.take(); // drop → close → IGMP leave
+        n
+    };
+    // Their Subscription drops will run remove_subscriber (idempotent no-op)
+    // once the pipes hit EOF — but we already cleared them, so release the
+    // global subscription counter here.
+    if reaped > 0 {
+        if let Some(reg) = channel.registry.upgrade() {
+            reg.active_subs.fetch_sub(reaped, Ordering::Relaxed);
+        }
     }
     evict_and_finish(channel, reason);
 }
@@ -592,13 +666,16 @@ fn channel_rx_loop_inner(channel: &Arc<Channel>) {
             if !dropped.is_empty() {
                 let before = st.subscribers.len();
                 st.subscribers.retain(|s| !dropped.contains(&s.id));
+                let after = st.subscribers.len();
+                drop(st);
+                // Release the global subscription counter for each reaped sub.
+                if let Some(reg) = channel.registry.upgrade() {
+                    reg.active_subs
+                        .fetch_sub(before - after, Ordering::Relaxed);
+                }
                 warn!(
                     "channel {}:{} dropped {} slow/dead subscriber(s) ({} → {})",
-                    key.mcast_ip,
-                    key.port,
-                    dropped.len(),
-                    before,
-                    st.subscribers.len()
+                    key.mcast_ip, key.port, dropped.len(), before, after
                 );
             }
         }
@@ -646,20 +723,27 @@ impl Channel {
     }
 
     /// Remove one subscriber; if it was the last, start the drain window.
+    /// Decrements the registry's global subscription counter.
     fn remove_subscriber(&self, sub_id: u64) {
-        let mut st = self.state.lock().unwrap();
-        let before = st.subscribers.len();
-        st.subscribers.retain(|s| s.id != sub_id);
-        if st.subscribers.len() == before {
-            return; // idempotent
+        let mut removed = false;
+        {
+            let mut st = self.state.lock().unwrap();
+            let before = st.subscribers.len();
+            st.subscribers.retain(|s| s.id != sub_id);
+            removed = st.subscribers.len() != before;
+            if removed && st.subscribers.is_empty() && st.lifecycle == Lifecycle::Active {
+                st.lifecycle = Lifecycle::Draining;
+                st.drain_since = Some(Instant::now());
+                info!(
+                    "channel {}:{} draining (last viewer left)",
+                    self.key.mcast_ip, self.key.port
+                );
+            }
         }
-        if st.subscribers.is_empty() && st.lifecycle == Lifecycle::Active {
-            st.lifecycle = Lifecycle::Draining;
-            st.drain_since = Some(Instant::now());
-            info!(
-                "channel {}:{} draining (last viewer left)",
-                self.key.mcast_ip, self.key.port
-            );
+        if removed {
+            if let Some(reg) = self.registry.upgrade() {
+                reg.active_subs.fetch_sub(1, Ordering::Relaxed);
+            }
         }
     }
 }

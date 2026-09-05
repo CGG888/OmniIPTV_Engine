@@ -45,16 +45,24 @@ pub struct FrontServerConfig {
     pub multicast_ttl: u32,
     /// Drain window: how long to keep a channel after its last viewer leaves.
     pub igmp_leave_delay_ms: u64,
+    /// Max concurrent multicast channels (each holds a UDP fd + rx thread).
+    pub max_channels: usize,
+    /// Max concurrent client subscriptions (each holds TCP fd + 2 pipe fds).
+    pub max_subscriptions: usize,
 }
 
 /// Start the front server on a background thread. Blocks forever on accept.
 pub fn start_front_server(cfg: FrontServerConfig) -> io::Result<thread::JoinHandle<()>> {
-    let channel_cfg = ChannelCfg::new(
-        cfg.multicast_interface.clone(),
-        cfg.recv_buffer_size,
-        cfg.multicast_ttl,
-        cfg.igmp_leave_delay_ms,
-    );
+    let channel_cfg = ChannelCfg {
+        multicast_interface: cfg.multicast_interface.clone(),
+        recv_buffer_size: cfg.recv_buffer_size,
+        multicast_ttl: cfg.multicast_ttl,
+        leave_delay: Duration::from_millis(cfg.igmp_leave_delay_ms),
+        // Tunables exposed on the front-server config; default to conservative
+        // values that fit an OpenWrt box with a 1024-fd ulimit.
+        max_channels: cfg.max_channels,
+        max_subscriptions: cfg.max_subscriptions,
+    };
     let registry: Arc<ChannelRegistry> = Arc::new(ChannelRegistry::new(channel_cfg));
 
     let listener = TcpListener::bind(cfg.public_addr)?;
@@ -64,9 +72,11 @@ pub fn start_front_server(cfg: FrontServerConfig) -> io::Result<thread::JoinHand
     );
 
     let handle = thread::spawn(move || {
+        let mut backoff = Duration::from_millis(5);
         for client in listener.incoming() {
             match client {
                 Ok(stream) => {
+                    backoff = Duration::from_millis(5); // reset on success
                     // One thread per client -matches rtp2httpd; blocking IO.
                     let backend = cfg.backend_addr;
                     let miface = cfg.multicast_interface.clone();
@@ -83,7 +93,17 @@ pub fn start_front_server(cfg: FrontServerConfig) -> io::Result<thread::JoinHand
                         }
                     });
                 }
-                Err(e) => warn!("Accept error: {}", e),
+                Err(e) => {
+                    // EMFILE/ENFILE (fd exhaustion) or transient accept errors:
+                    // back off instead of hammering the log. Under a channel
+                    // scan storm this previously produced hundreds of
+                    // thousands of WARN lines and starved the process.
+                    warn!("Accept error: {}", e);
+                    thread::sleep(backoff);
+                    if backoff < Duration::from_millis(500) {
+                        backoff *= 2;
+                    }
+                }
             }
         }
     });
