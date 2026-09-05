@@ -219,7 +219,10 @@ pub const HTML: &str = r##"<!DOCTYPE html>
     subs.forEach(function (s) {
       html += '<div class="subs" style="padding-left:12px"><span class="peer">' + esc(s.peer) +
         "</span> · 接入 " + fmtDur(s.connected_secs) +
-        (s.idle_secs > 3 ? " · 空闲 " + fmtDur(s.idle_secs) : "") + "</div>";
+        (s.idle_secs > 3 ? " · 空闲 " + fmtDur(s.idle_secs) : "") +
+        ' <button class="kickOne" type="button" data-ip="' + esc(ch.multicast_ip) +
+        '" data-port="' + esc(String(ch.port)) + '" data-peer="' + esc(s.peer) +
+        '" style="margin-left:6px;padding:1px 8px;font-size:11px;color:#fecaca;background:#7f1d1d;border:1px solid #991b1b;border-radius:6px;cursor:pointer">断开</button></div>';
     });
     return html;
   }
@@ -263,8 +266,7 @@ pub const HTML: &str = r##"<!DOCTYPE html>
       var isOpen = !!openKeys[key];
       row.innerHTML =
         "<td><b>" + esc(ch.multicast_ip) + ":" + ch.port + "</b>" +
-        (ch.interface ? '<div class="src-url">iface: ' + esc(ch.interface) + "</div>" : "") +
-        '<div style="margin-top:4px"><button class="kickBtn" type="button" style="padding:2px 10px;font-size:12px;color:#fecaca;background:#7f1d1d;border:1px solid #991b1b;border-radius:6px;cursor:pointer">断开</button></div></td>' +
+        (ch.interface ? '<div class="src-url">iface: ' + esc(ch.interface) + "</div>" : "") + "</td>" +
         "<td>" + chanNameCell(ch.channel) + "</td>" +
         "<td>" + badge(ch.lifecycle) + "</td>" +
         "<td>" + modeTxt(ch.mode) + "</td>" +
@@ -290,14 +292,6 @@ pub const HTML: &str = r##"<!DOCTYPE html>
         detail.style.display = show ? "" : "none";
         row.style.background = show ? "#16233c" : "";
       });
-
-      var kb = row.querySelector(".kickBtn");
-      if (kb) {
-        kb.addEventListener("click", function (ev) {
-          ev.stopPropagation();
-          kickGroup(ch.multicast_ip, ch.port, kb);
-        });
-      }
 
       body.appendChild(row);
       body.appendChild(detail);
@@ -415,14 +409,15 @@ pub const HTML: &str = r##"<!DOCTYPE html>
     renderSources(d.channels || []);
   }
 
-  // “断开”: kick all viewers of one multicast group (pipes EOF + IGMP leave).
-  function kickGroup(ip, port, btn) {
-    if (!confirm("确定断开该频道组 " + ip + ":" + port + " 的所有观看客户端？")) return;
+  // “断开” a single viewer (one client row inside the expanded detail).
+  function kickOne(ip, port, peer, btn) {
+    if (!confirm("确定断开客户端 " + peer + "（组 " + ip + ":" + port + "）？")) return;
     var old = btn.textContent;
     btn.disabled = true;
     btn.textContent = "断开中…";
     fetch("/api/stream/disconnect?ip=" + encodeURIComponent(ip) +
-      "&port=" + encodeURIComponent(port), { method: "POST" })
+      "&port=" + encodeURIComponent(port) + "&peer=" + encodeURIComponent(peer),
+      { method: "POST" })
       .then(function (r) { return r.json(); })
       .then(function (j) {
         if (!j || j.success !== true) throw new Error((j && j.error) || "操作失败");
@@ -457,6 +452,19 @@ pub const HTML: &str = r##"<!DOCTYPE html>
     } else {
       load(); // next poll outcome decides the real status
     }
+  });
+
+  // Delegated handler for per-client “断开” buttons inside expanded details
+  // (the detail rows are recreated every poll, so we bind once on the tbody).
+  $("chanBody").addEventListener("click", function (ev) {
+    var t = ev.target;
+    while (t && t !== $("chanBody") && !(t.classList && t.classList.contains("kickOne"))) {
+      t = t.parentNode;
+    }
+    if (!t || t === $("chanBody")) return;
+    ev.stopPropagation();
+    kickOne(t.getAttribute("data-ip"), t.getAttribute("data-port"),
+      t.getAttribute("data-peer"), t);
   });
 
   timer = setInterval(function () { if (!paused) load(); }, POLL_MS);

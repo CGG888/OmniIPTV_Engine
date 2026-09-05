@@ -307,6 +307,29 @@ pub async fn disconnect_group(
             .into_response()
         }
     };
+    // Optional per-viewer kick: when `peer` is provided, only that client's
+    // subscription on this group is closed; otherwise the whole group.
+    if let Some(peer_raw) = params.get("peer") {
+        let peer: std::net::SocketAddr = match peer_raw.parse() {
+            Ok(p) => p,
+            Err(_) => {
+                return ApiResponse::<Value>::error_with_status(
+                    StatusCode::BAD_REQUEST,
+                    "Invalid 'peer' parameter (expected ip:port)",
+                )
+                .into_response()
+            }
+        };
+        let kicked = state.streaming_registry.kick_peer(ip, port, peer);
+        return ApiResponse::success(json!({
+            "kicked": kicked,
+            "ip": ip.to_string(),
+            "port": port,
+            "peer": peer.to_string(),
+        }))
+        .into_response();
+    }
+
     let kicked = state.streaming_registry.kick_addr(ip, port);
     ApiResponse::success(json!({
         "kicked": kicked,

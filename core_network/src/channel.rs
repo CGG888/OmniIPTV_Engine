@@ -322,6 +322,42 @@ impl ChannelRegistry {
         n
     }
 
+    /// Disconnect one specific viewer (`peer`) from the live group identified
+    /// by the multicast address. Closes that subscriber's pipe (its client
+    /// thread sees EOF and ends the stream) and releases its subscription
+    /// slot. Returns whether a subscriber was removed.
+    pub fn kick_peer(&self, ip: Ipv4Addr, port: u16, peer: SocketAddr) -> bool {
+        let ch = {
+            let map = self.channels.lock().unwrap();
+            map.iter()
+                .find(|(k, _)| k.mcast_ip == ip && k.port == port)
+                .map(|(_, c)| Arc::clone(c))
+        };
+        let Some(ch) = ch else {
+            return false;
+        };
+        let (before, after) = {
+            let mut st = ch.state.lock().unwrap();
+            let before = st.subscribers.len();
+            st.subscribers.retain(|s| s.peer != peer);
+            let after = st.subscribers.len();
+            // Last viewer left → start the normal drain window.
+            if after != before && after == 0 && st.lifecycle == Lifecycle::Active {
+                st.lifecycle = Lifecycle::Draining;
+                st.drain_until = Some(Instant::now() + ch.cfg.leave_delay);
+            }
+            (before, after)
+        };
+        if after != before {
+            if let Some(reg) = ch.registry.upgrade() {
+                reg.active_subs
+                    .fetch_sub(before - after, Ordering::Relaxed);
+            }
+            return true;
+        }
+        false
+    }
+
     /// Point-in-time diagnostics snapshot of the whole registry (channels +
     /// counters + caps).
     ///
