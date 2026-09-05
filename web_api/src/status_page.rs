@@ -88,6 +88,16 @@ pub const HTML: &str = r##"<!DOCTYPE html>
     <h1>OmniIPTV Engine<small>连接状态 / 实时诊断</small></h1>
     <div class="controls">
       <span id="conn" class="conn"><span class="dot"></span><span id="connTxt">连接中…</span></span>
+      <label style="color:#94a3b8;font-size:13px">刷新
+        <select id="refreshSel" title="页面刷新间隔" style="background:#1e293b;color:#e2e8f0;border:1px solid #334155;border-radius:6px;padding:5px 6px;font-size:13px;margin-left:4px">
+          <option value="0.5">0.5秒</option>
+          <option value="1">1秒</option>
+          <option value="2" selected>2秒</option>
+          <option value="3">3秒</option>
+          <option value="5">5秒</option>
+          <option value="10">10秒</option>
+        </select>
+      </label>
       <button id="pauseBtn" type="button">暂停刷新</button>
     </div>
   </header>
@@ -467,7 +477,30 @@ pub const HTML: &str = r##"<!DOCTYPE html>
       t.getAttribute("data-peer"), t);
   });
 
-  timer = setInterval(function () { if (!paused) load(); }, POLL_MS);
+  // Refresh interval picker (0.5/1/2/3/5/10 s), remembered in localStorage.
+  var REFRESH_KEY = "omniiptv_status_refresh_sec";
+  var REFRESH_ALLOWED = { "0.5": 1, "1": 1, "2": 1, "3": 1, "5": 1, "10": 1 };
+
+  function applyRefreshInterval(sec) {
+    if (timer) clearInterval(timer);
+    timer = setInterval(function () {
+      if (!paused) load();
+    }, Math.round(parseFloat(sec) * 1000));
+  }
+
+  function initRefreshSelect() {
+    var saved = localStorage.getItem(REFRESH_KEY);
+    var val = (saved && REFRESH_ALLOWED[saved]) ? saved : "2";
+    $("refreshSel").value = val;
+    $("refreshSel").addEventListener("change", function () {
+      localStorage.setItem(REFRESH_KEY, this.value);
+      applyRefreshInterval(this.value);
+      if (!paused) load();
+    });
+    applyRefreshInterval(val);
+  }
+
+  initRefreshSelect();
   load();
 })();
 </script>
