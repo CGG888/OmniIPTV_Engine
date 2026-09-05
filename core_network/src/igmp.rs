@@ -12,14 +12,17 @@ use crate::Error;
 
 /// Creates a UDP socket and joins the specified IGMP multicast group.
 ///
-/// Uses raw libc socket to avoid any interference from socket2 library
-/// that could cause IP_ADD_MEMBERSHIP to fail with EINVAL.
+/// Mirrors what rtp2httpd and other IPTV tools do:
+/// - No SO_REUSEADDR (not needed for multicast)
+/// - Bind to the multicast IP address (not INADDR_ANY)
+/// - Use ip_mreqn with correct interface index
+/// - No socket2, pure libc
 pub fn create_multicast_socket(config: &MulticastConfig) -> crate::Result<UdpSocket> {
     #[cfg(unix)]
     {
         use std::os::fd::FromRawFd;
 
-        // 1. Create raw libc UDP socket (bypass socket2 entirely)
+        // 1. Create raw libc UDP socket
         let fd = unsafe { libc::socket(libc::AF_INET, libc::SOCK_DGRAM, libc::IPPROTO_UDP) };
         if fd < 0 {
             let err = std::io::Error::last_os_error();
@@ -27,24 +30,7 @@ pub fn create_multicast_socket(config: &MulticastConfig) -> crate::Result<UdpSoc
             return Err(Error::SocketConfig(err.to_string()));
         }
 
-        // 2. Set SO_REUSEADDR
-        let on: libc::c_int = 1;
-        let ret = unsafe {
-            libc::setsockopt(
-                fd,
-                libc::SOL_SOCKET,
-                libc::SO_REUSEADDR,
-                &on as *const _ as *const libc::c_void,
-                std::mem::size_of_val(&on) as libc::socklen_t,
-            )
-        };
-        if ret < 0 {
-            let err = std::io::Error::last_os_error();
-            error!("SO_REUSEADDR failed: {}", err);
-            return Err(Error::SocketConfig(err.to_string()));
-        }
-
-        // 3. Set SO_RCVBUF (receive buffer size)
+        // 2. Set SO_RCVBUF (receive buffer size)
         let rcvbuf: libc::c_int = config.recv_buffer_size as libc::c_int;
         let ret = unsafe {
             libc::setsockopt(
@@ -56,20 +42,16 @@ pub fn create_multicast_socket(config: &MulticastConfig) -> crate::Result<UdpSoc
             )
         };
         if ret < 0 {
-            let err = std::io::Error::last_os_error();
-            warn!("SO_RCVBUF failed: {}", err);
-            // Non-fatal, continue
+            warn!("SO_RCVBUF failed: {}", std::io::Error::last_os_error());
         }
 
-        // 4. Bind to INADDR_ANY:port — NOT the multicast IP.
-        // Binding to the multicast IP directly can cause the kernel to drop
-        // packets when the source address doesn't exactly match (which is common
-        // with IPTV streams where the光猫 may send from a different source IP).
-        // Standard IPTV tools (rtp2httpd, udpxy) all bind to INADDR_ANY.
+        // 3. Bind to the multicast IP address (NOT INADDR_ANY).
+        // This is what allows the socket to receive multicast packets for this group.
+        // rtp2httpd binds to the multicast IP.
         let mut bind_sin: libc::sockaddr_in = unsafe { std::mem::zeroed() };
         bind_sin.sin_family = libc::AF_INET as libc::sa_family_t;
         bind_sin.sin_port = config.port.to_be();
-        bind_sin.sin_addr.s_addr = libc::INADDR_ANY;
+        bind_sin.sin_addr.s_addr = u32::from(config.multicast_ip).to_be();
 
         let ret = unsafe {
             libc::bind(
@@ -80,35 +62,31 @@ pub fn create_multicast_socket(config: &MulticastConfig) -> crate::Result<UdpSoc
         };
         if ret < 0 {
             let err = std::io::Error::last_os_error();
-            error!("bind to *:{} failed: {}", config.port, err);
+            error!("bind to {}:{} failed: {}", config.multicast_ip, config.port, err);
             return Err(Error::SocketConfig(err.to_string()));
         }
 
-        // 5. Join multicast group using IP_ADD_MEMBERSHIP.
-        // Get interface index for IP_ADD_MEMBERSHIP.
-        // Use if_nametoindex() so this works even when the interface has no IP
-        // (e.g. bare VLAN sub-interfaces used for IPTV).
-        let iface_index = config.interface_name
+        // 4. Join multicast group using IP_ADD_MEMBERSHIP with ip_mreqn.
+        // if_nametoindex lets us specify the interface by name even if it has no IP.
+        let iface_index = config
+            .interface_name
             .as_ref()
             .and_then(|n| {
                 let idx = unsafe { libc::if_nametoindex(n.as_ptr() as *const libc::c_char) };
                 if idx == 0 {
                     warn!(
-                        "if_nametoindex failed for '{}': {}; falling back to INADDR_ANY",
+                        "if_nametoindex failed for '{}': {}",
                         n,
                         std::io::Error::last_os_error()
                     );
                     None
                 } else {
-                    info!("Interface '{}' has index {}", n, idx);
+                    info!("Using interface '{}' (index {})", n, idx);
                     Some(idx)
                 }
-            });
+            })
+            .unwrap_or(0);
 
-        // Build ip_mreqn: { imr_multiaddr, imr_address (=INADDR_ANY), imr_ifindex }
-        // ip_mreqn is larger than ip_mreq but the first two fields are identical,
-        // so we build the larger struct and pass it as ip_mreq — the kernel reads
-        // imr_multiaddr + imr_address at the same offsets, and ignores extra bytes.
         #[repr(C)]
         struct ip_mreqn {
             imr_multiaddr: libc::in_addr,
@@ -121,7 +99,7 @@ pub fn create_multicast_socket(config: &MulticastConfig) -> crate::Result<UdpSoc
                 s_addr: u32::from(config.multicast_ip).to_be(),
             },
             imr_address: libc::in_addr { s_addr: libc::INADDR_ANY },
-            imr_ifindex: iface_index.unwrap_or(0) as libc::c_int,
+            imr_ifindex: iface_index as libc::c_int,
         };
 
         let ret = unsafe {
@@ -137,8 +115,9 @@ pub fn create_multicast_socket(config: &MulticastConfig) -> crate::Result<UdpSoc
         if ret < 0 {
             let err = std::io::Error::last_os_error();
             error!(
-                "IP_ADD_MEMBERSHIP failed for {}: {} (errno={})",
+                "IP_ADD_MEMBERSHIP failed for {} on iface '{}': {} (errno={})",
                 config.multicast_ip,
+                config.interface_name.as_deref().unwrap_or("(any)"),
                 err,
                 err.raw_os_error().unwrap_or(-1)
             );
@@ -146,12 +125,13 @@ pub fn create_multicast_socket(config: &MulticastConfig) -> crate::Result<UdpSoc
         }
 
         info!(
-            "Multicast join successful: {} on {}",
+            "Multicast join successful: {}:{} on {}",
             config.multicast_ip,
+            config.port,
             config.interface_name.as_deref().unwrap_or("default")
         );
 
-        // 6. Set multicast TTL
+        // 5. Set multicast TTL (for outgoing, not strictly needed for receive)
         let ttl: libc::c_int = config.multicast_ttl as libc::c_int;
         let ret = unsafe {
             libc::setsockopt(
@@ -166,7 +146,7 @@ pub fn create_multicast_socket(config: &MulticastConfig) -> crate::Result<UdpSoc
             warn!("IP_MULTICAST_TTL failed: {}", std::io::Error::last_os_error());
         }
 
-        // 7. Disable multicast loopback
+        // 6. Disable multicast loopback
         let loop_: libc::c_int = 0;
         let ret = unsafe {
             libc::setsockopt(
@@ -181,7 +161,7 @@ pub fn create_multicast_socket(config: &MulticastConfig) -> crate::Result<UdpSoc
             warn!("IP_MULTICAST_LOOP failed: {}", std::io::Error::last_os_error());
         }
 
-        // 8. Set non-blocking
+        // 7. Set non-blocking for tokio compatibility
         let flags = unsafe { libc::fcntl(fd, libc::F_GETFL, 0) };
         if flags >= 0 {
             unsafe { libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK) };
@@ -196,7 +176,7 @@ pub fn create_multicast_socket(config: &MulticastConfig) -> crate::Result<UdpSoc
             config.multicast_ttl
         );
 
-        // 9. Transfer ownership to std UdpSocket, then tokio
+        // 8. Transfer to tokio
         let std_socket = unsafe { std::net::UdpSocket::from_raw_fd(fd) };
         let tokio_socket = UdpSocket::from_std(std_socket)
             .map_err(|e| Error::SocketConfig(e.to_string()))?;
