@@ -33,7 +33,10 @@ pub fn create_router(state: Arc<AppState>) -> Router {
         .route("/diag", get(handlers::get_diag))
         // Channels
         .route("/channels", get(handlers::list_channels))
-        .route("/channels/:id", get(handlers::get_channel))
+        .route(
+            "/channels/:id",
+            get(handlers::get_channel).delete(handlers::delete_channel),
+        )
         .route("/channels/:id/stream", get(handlers::get_stream_url))
         .route("/channels/:id/switch", post(handlers::switch_source))
         // EPG
@@ -49,6 +52,8 @@ pub fn create_router(state: Arc<AppState>) -> Router {
         .nest("/api", api_routes)
         // Standalone connection status page (single self-contained HTML file)
         .route("/status", get(handlers::get_status_page))
+        // Standalone control page (M3U import / channel management)
+        .route("/console", get(handlers::get_console_page))
         // Streaming endpoint (outside /api to be accessible by video players)
         .route("/stream/:id", get(handlers::stream_channel))
         // Direct RTP proxy without database

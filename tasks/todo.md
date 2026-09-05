@@ -37,6 +37,25 @@
 - [x] 6. `web_api/src/status_page.rs`：计数器行展示同频道源重定向 / 无源目标拒绝
 - [ ] 7. 提交推送 main → GitHub Actions 编译验证
 
+# OmniIPTV Engine — M3U 导入聚合 + /console 控制台
+
+> 让引擎"认识频道"（DB 存在逻辑频道+多源），policy 同频道准入才能生效。
+> 用户已确认：M3U 同名多 URL 聚合为多源频道；控制台载体=引擎内置 /console
+> 独立页；需要频道删除功能。
+
+## 任务清单
+
+- [x] 1. `handlers.rs` 导入重构：`run_m3u_import` 按 tvg-id→tvg-name→名称聚合同名多行
+       URL 为一个逻辑频道多源（priority 按顺序），DB + channel_manager 同步，
+       导入后自动 refresh_policy；响应含 total_urls / channels_imported /
+       multi_source_channels / errors
+- [x] 2. 新增 `DELETE /api/channels/:id`（DB + 内存 + policy 同步删除）
+- [x] 3. 新增 `GET /console` 引擎内置独立控制台页（`web_api/src/console_page.rs`）：
+       总览（连接/policy 计数）/ 频道管理（搜索、多源展开、当前源、切换、删除）/
+       M3U 导入（粘贴或 URL，聚合语义说明、结果反馈）
+- [x] 4. 路由与模块注册（routes.rs / lib.rs）
+- [ ] 5. 提交推送 main → GitHub Actions 编译验证
+
 ## Review
 
 - 2026-09-05: 首次 CI（release build amd64）报 1 处编译错误 E0382（ws_console 中

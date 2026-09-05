@@ -17,7 +17,8 @@ use tokio::io::AsyncReadExt;
 use omni_core_logic::channel_manager::SourceHealth;
 
 use super::state::AppState;
-use super::m3u_exporter::parse_m3u;
+use super::m3u_exporter::{parse_m3u, ParsedM3uEntry};
+use super::console_page;
 use super::status_page;
 
 /// API response wrapper
@@ -845,7 +846,6 @@ pub async fn import_m3u(
         None => return ApiResponse::<Value>::error_with_status(StatusCode::BAD_REQUEST, "Missing 'content' field with M3U playlist").into_response(),
     };
 
-    // Parse M3U
     let parsed = match parse_m3u(m3u_content) {
         Ok(p) => p,
         Err(e) => return ApiResponse::<Value>::error_with_status(StatusCode::BAD_REQUEST, format!("Failed to parse M3U: {}", e)).into_response(),
@@ -855,79 +855,7 @@ pub async fn import_m3u(
         return ApiResponse::<Value>::error_with_status(StatusCode::BAD_REQUEST, "No entries found in M3U playlist").into_response();
     }
 
-    let total = parsed.len();
-    let mut imported = 0;
-    let mut errors = Vec::new();
-
-    // Get next channel number
-    let channels = state.channel_manager.read().await.get_channels().await;
-    let mut next_number = channels.len() as u32 + 1;
-
-    for entry in parsed {
-        if entry.url.is_empty() {
-            errors.push(format!("Skipped '{}': empty URL", entry.name));
-            continue;
-        }
-
-        // Create sources JSON
-        let sources = serde_json::json!([{
-            "id": 1,
-            "name": "Primary",
-            "url": entry.url,
-            "priority": 1
-        }]);
-
-        let channel_id = format!("ch_{}", next_number);
-
-        // Insert into database
-        let result = sqlx::query(
-            r#"INSERT INTO logical_channels (channel_id, name, number, sources, active_source)
-               VALUES (?, ?, ?, ?, 0)
-               ON CONFLICT(channel_id) DO UPDATE SET
-               name = excluded.name, sources = excluded.sources"#
-        )
-        .bind(&channel_id)
-        .bind(&entry.name)
-        .bind(next_number as i64)
-        .bind(sources.to_string())
-        .execute(&state.db)
-        .await;
-
-        match result {
-            Ok(_) => {
-                // Add to channel manager
-                let source = omni_core_logic::channel_manager::ChannelSource::new(
-                    1,
-                    "Primary".to_string(),
-                    entry.url.clone(),
-                    1,
-                );
-                let mut channel = omni_core_logic::channel_manager::Channel::new(
-                    next_number,
-                    entry.name.clone(),
-                );
-                channel.sources.push(source);
-
-                state.channel_manager.write().await.add_channel(channel).await;
-
-                imported += 1;
-                next_number += 1;
-            }
-            Err(e) => {
-                errors.push(format!("Failed to import '{}': {}", entry.name, e));
-            }
-        }
-    }
-
-    // Imported channels joined the manager — rebuild the join-admission
-    // policy so their multicast sources are governed from now on.
-    state.refresh_policy().await;
-
-    ApiResponse::success(json!({
-        "imported": imported,
-        "total": total,
-        "errors": errors,
-    })).into_response()
+    ApiResponse::success(run_m3u_import(&state, parsed).await).into_response()
 }
 
 /// GET /api/import/m3u/url?url=xxx - Import M3U from URL
@@ -951,7 +879,6 @@ pub async fn import_m3u_from_url(
         Err(e) => return ApiResponse::<Value>::error_with_status(StatusCode::BAD_REQUEST, format!("Failed to read M3U content: {}", e)).into_response(),
     };
 
-    // Parse and import (reuse the same logic)
     let parsed = match parse_m3u(&content) {
         Ok(p) => p,
         Err(e) => return ApiResponse::<Value>::error_with_status(StatusCode::BAD_REQUEST, format!("Failed to parse M3U: {}", e)).into_response(),
@@ -961,73 +888,182 @@ pub async fn import_m3u_from_url(
         return ApiResponse::<Value>::error_with_status(StatusCode::BAD_REQUEST, "No entries found in M3U playlist").into_response();
     }
 
-    let total = parsed.len();
-    let mut imported = 0;
-    let mut errors = Vec::new();
+    ApiResponse::success(run_m3u_import(&state, parsed).await).into_response()
+}
 
-    let channels = state.channel_manager.read().await.get_channels().await;
-    let mut next_number = channels.len() as u32 + 1;
+/// Merge parsed M3U entries into the database + channel manager.
+///
+/// Aggregation: playlist lines that carry the same channel identity
+/// (`tvg-id`, else `tvg-name`, else display name) collapse into a single
+/// logical channel with **multiple sources** (one per URL, in list order).
+/// This is what lets the join-admission policy recognise one channel's
+/// candidate URLs as belonging together and only allow its active source.
+async fn run_m3u_import(state: &Arc<AppState>, entries: Vec<ParsedM3uEntry>) -> Value {
+    // Group URL lines by channel identity (first-seen order preserved).
+    let mut names: Vec<String> = Vec::new();
+    let mut tvg_ids: Vec<Option<String>> = Vec::new();
+    let mut url_sets: Vec<Vec<String>> = Vec::new();
+    let mut index: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
 
-    for entry in parsed {
-        if entry.url.is_empty() {
-            errors.push(format!("Skipped '{}': empty URL", entry.name));
+    for entry in entries {
+        let url = entry.url.trim().to_string();
+        if url.is_empty() {
             continue;
         }
+        let key = entry
+            .tvg_id
+            .as_ref()
+            .map(|s| s.trim().to_lowercase())
+            .filter(|s| !s.is_empty())
+            .or_else(|| {
+                entry
+                    .tvg_name
+                    .as_ref()
+                    .map(|s| s.trim().to_lowercase())
+                    .filter(|s| !s.is_empty())
+            })
+            .unwrap_or_else(|| entry.name.trim().to_lowercase());
 
-        let sources = serde_json::json!([{
-            "id": 1,
-            "name": "Primary",
-            "url": entry.url,
-            "priority": 1
-        }]);
+        let idx = match index.get(&key) {
+            Some(&i) => i,
+            None => {
+                index.insert(key.clone(), names.len());
+                names.push(entry.name.clone());
+                tvg_ids.push(entry.tvg_id.clone());
+                url_sets.push(Vec::new());
+                names.len() - 1
+            }
+        };
+        if !url_sets[idx].contains(&url) {
+            url_sets[idx].push(url);
+        }
+    }
 
-        let channel_id = format!("ch_{}", next_number);
+    let total_urls: usize = url_sets.iter().map(|u| u.len()).sum();
+    let mut imported: u32 = 0;
+    let mut multi_source: u32 = 0;
+    let mut errors: Vec<String> = Vec::new();
 
-        let result = sqlx::query(
-            r#"INSERT INTO logical_channels (channel_id, name, number, sources, active_source)
-               VALUES (?, ?, ?, ?, 0)
+    let existing = state.channel_manager.read().await.get_channels().await;
+    let mut next_number = existing.len() as u32 + 1;
+
+    for (i, urls) in url_sets.iter().enumerate() {
+        let display = names[i].trim().to_string();
+        let name = if display.is_empty() {
+            format!("Channel {}", next_number)
+        } else {
+            display
+        };
+        let number = next_number;
+        next_number += 1;
+        let channel_id = format!("ch_{}", number);
+
+        // Serialize the source list (id/name/url/priority) into DB JSON.
+        let source_objs: Vec<Value> = urls
+            .iter()
+            .enumerate()
+            .map(|(j, u)| {
+                json!({
+                    "id": j as u32 + 1,
+                    "name": format!("源 {}", j + 1),
+                    "url": u,
+                    "priority": j as u32 + 1,
+                })
+            })
+            .collect();
+        let sources_json = serde_json::to_string(&source_objs).unwrap_or_else(|_| "[]".to_string());
+
+        let insert = sqlx::query(
+            r#"INSERT INTO logical_channels (channel_id, name, number, epg_channel_id, sources, active_source)
+               VALUES (?, ?, ?, ?, ?, 0)
                ON CONFLICT(channel_id) DO UPDATE SET
-               name = excluded.name, sources = excluded.sources"#
+                 name = excluded.name,
+                 number = excluded.number,
+                 epg_channel_id = excluded.epg_channel_id,
+                 sources = excluded.sources,
+                 active_source = 0"#,
         )
         .bind(&channel_id)
-        .bind(&entry.name)
-        .bind(next_number as i64)
-        .bind(sources.to_string())
+        .bind(&name)
+        .bind(number as i64)
+        .bind(tvg_ids[i].clone())
+        .bind(&sources_json)
         .execute(&state.db)
         .await;
 
-        match result {
+        match insert {
             Ok(_) => {
-                let source = omni_core_logic::channel_manager::ChannelSource::new(
-                    1,
-                    "Primary".to_string(),
-                    entry.url.clone(),
-                    1,
-                );
-                let mut channel = omni_core_logic::channel_manager::Channel::new(
-                    next_number,
-                    entry.name.clone(),
-                );
-                channel.sources.push(source);
-
+                // Update the in-memory channel manager (same shape as DB).
+                let mut channel =
+                    omni_core_logic::channel_manager::Channel::new(number, name.clone());
+                for (j, u) in urls.iter().enumerate() {
+                    channel.sources.push(
+                        omni_core_logic::channel_manager::ChannelSource::new(
+                            j as u32 + 1,
+                            format!("源 {}", j + 1),
+                            u.clone(),
+                            j as u32 + 1,
+                        ),
+                    );
+                }
                 state.channel_manager.write().await.add_channel(channel).await;
 
                 imported += 1;
-                next_number += 1;
+                if urls.len() > 1 {
+                    multi_source += 1;
+                }
             }
             Err(e) => {
-                errors.push(format!("Failed to import '{}': {}", entry.name, e));
+                errors.push(format!("Failed to import '{}': {}", name, e));
             }
         }
     }
 
-    // Imported channels joined the manager — rebuild the join-admission
-    // policy so their multicast sources are governed from now on.
+    // Merged channels joined the manager — rebuild the join-admission policy
+    // so their multicast sources are governed from now on.
     state.refresh_policy().await;
 
-    ApiResponse::success(json!({
+    json!({
         "imported": imported,
-        "total": total,
+        "channels_imported": imported,
+        "total_urls": total_urls,
+        "multi_source_channels": multi_source,
         "errors": errors,
-    })).into_response()
+    })
+}
+
+/// DELETE /api/channels/:id - Remove a logical channel (DB + memory + policy)
+pub async fn delete_channel(
+    State(state): State<Arc<AppState>>,
+    Path(channel_id): Path<u32>,
+) -> impl IntoResponse {
+    // Remove from the in-memory manager first (id == channel number).
+    state
+        .channel_manager
+        .write()
+        .await
+        .remove_channel(channel_id)
+        .await;
+
+    // Remove the persisted row (logical_channels is keyed by channel number).
+    let result = sqlx::query("DELETE FROM logical_channels WHERE number = ?")
+        .bind(channel_id as i64)
+        .execute(&state.db)
+        .await;
+
+    match result {
+        Ok(r) if r.rows_affected() > 0 => {
+            state.refresh_policy().await;
+            ApiResponse::success(json!({ "deleted": true, "id": channel_id }))
+        }
+        _ => ApiResponse::<Value>::error_with_status(
+            StatusCode::NOT_FOUND,
+            "Channel not found",
+        ),
+    }
+}
+
+/// GET /console - standalone control page (M3U import / channel management)
+pub async fn get_console_page() -> impl IntoResponse {
+    Html(console_page::HTML)
 }
