@@ -172,8 +172,12 @@ impl ChannelRegistry {
                 match map.get(key) {
                     Some(ch) => (Arc::clone(ch), false),
                     None => {
-                        let ch = Arc::new(Channel::new(key.clone(), self.cfg.clone()));
-                        ch.registry = Arc::downgrade(self);
+                        let weak = Arc::downgrade(self);
+                        let ch = Arc::new(Channel::new(
+                            key.clone(),
+                            self.cfg.clone(),
+                            weak,
+                        ));
                         map.insert(key.clone(), Arc::clone(&ch));
                         (ch, true)
                     }
@@ -594,7 +598,7 @@ fn rtp_payload(pkt: &[u8]) -> Option<(usize, usize)> {
 }
 
 impl Channel {
-    fn new(key: ChannelKey, cfg: ChannelCfg) -> Self {
+    fn new(key: ChannelKey, cfg: ChannelCfg, registry: Weak<ChannelRegistry>) -> Self {
         Self {
             key,
             cfg,
@@ -606,7 +610,7 @@ impl Channel {
             }),
             state_cond: Condvar::new(),
             stop: AtomicBool::new(false),
-            registry: Weak::new(),
+            registry,
         }
     }
 

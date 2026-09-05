@@ -28,7 +28,7 @@ use std::thread;
 use std::time::Duration;
 use tracing::{info, warn};
 
-use crate::channel::{ChannelCfg, ChannelKey, ChannelRegistry, Subscription};
+use crate::channel::{ChannelCfg, ChannelKey, ChannelRegistry};
 
 /// Configuration handed to the front server at startup.
 #[derive(Debug, Clone)]
