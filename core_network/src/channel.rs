@@ -1,0 +1,736 @@
+//! Per-channel shared multicast receiver (P1)
+//!
+//! Replaces the front server's per-connection model (one IGMP join + one UDP
+//! socket per TCP client) with a **per-channel** model:
+//!
+//! ```text
+//! subscribers (TCP clients)                 Channel (one per multicast group)
+//!   A ──pipe──▶  ┌──────────────────────────────────────────────────────┐
+//!   B ──pipe──▶  │  rx thread: poll(udp) → recvfrom → strip RTP header? │
+//!   C ──pipe──▶  │            → write each subscriber's pipe            │
+//!                │  lifecycle: Joining → Active ⇄ Draining → evicted    │
+//!                └──────────────────────────────────────────────────────┘
+//! ```
+//!
+//! Benefits:
+//! - one IGMP join per active channel regardless of viewer count
+//! - channel-scoped FCC ring buffer (fed by the rx thread in M2)
+//! - a drain window after the last viewer leaves keeps the stream alive so a
+//!   quick re-join hits the cached GOP → fast channel change
+//!
+//! Data plane:
+//! - baseline read is `recvfrom` (exactly one user-space copy per datagram
+//!   per channel); it also makes RTP stripping and FCC analysis possible
+//! - each subscriber owns a pipe; rx writes it, client thread splices
+//!   pipe→TCP (kernel zero-copy on the delivery side)
+
+use std::collections::HashMap;
+use std::io;
+use std::net::Ipv4Addr;
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+use std::ptr;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Condvar, Mutex, Weak};
+use std::time::{Duration, Instant};
+use tracing::{debug, info, warn};
+
+/// Tunables snapshot at startup.
+#[derive(Debug, Clone)]
+pub struct ChannelCfg {
+    pub multicast_interface: Option<String>,
+    pub recv_buffer_size: u32,
+    pub multicast_ttl: u32,
+    /// Keep the stream alive this long after the last viewer leaves.
+    pub leave_delay: Duration,
+}
+
+impl ChannelCfg {
+    pub fn new(
+        multicast_interface: Option<String>,
+        recv_buffer_size: u32,
+        multicast_ttl: u32,
+        leave_delay_ms: u64,
+    ) -> Self {
+        Self {
+            multicast_interface,
+            recv_buffer_size,
+            multicast_ttl,
+            leave_delay: Duration::from_millis(leave_delay_ms),
+        }
+    }
+}
+
+/// Identity of one multicast source.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct ChannelKey {
+    /// Interface is part of the key: the same group on different interfaces
+    /// is a different source.
+    pub interface: Option<String>,
+    pub mcast_ip: Ipv4Addr,
+    pub port: u16,
+}
+
+/// Stream format; `Unknown` until the first datagram arrives.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ChannelMode {
+    Unknown,
+    /// Raw MPEG-TS (leading 0x47 sync bytes).
+    RawTs,
+    /// TS inside RTP (leading 0x80 RTP v2 header).
+    Rtp,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Lifecycle {
+    /// IGMP join in progress (on the subscribing client thread).
+    Joining,
+    /// UDP socket open, rx thread running.
+    Active,
+    /// Zero subscribers; waiting out the drain window.
+    Draining,
+    /// Socket closed; waiting to be dropped from the map.
+    Dying,
+}
+
+/// Mutable per-channel state, guarded by [`Channel::state`].
+struct ChannelState {
+    lifecycle: Lifecycle,
+    /// Owned UDP fd (closed on teardown → kernel sends IGMP leave).
+    udp_fd: Option<OwnedFd>,
+    /// Subscribed clients.
+    subscribers: Vec<Subscriber>,
+    /// Set when entering Draining.
+    drain_since: Option<Instant>,
+}
+
+struct Subscriber {
+    id: u64,
+    /// Write end owned by the channel (rx thread writes here).
+    pipe_w: OwnedFd,
+    dead: bool,
+}
+
+struct Channel {
+    key: ChannelKey,
+    cfg: ChannelCfg,
+    state: Mutex<ChannelState>,
+    state_cond: Condvar,
+    stop: AtomicBool,
+    /// Weak back-reference so the rx thread can evict itself from the map.
+    registry: Weak<ChannelRegistry>,
+}
+
+/// The registry of live channels, shared by all front-server threads.
+pub struct ChannelRegistry {
+    channels: Mutex<HashMap<ChannelKey, Arc<Channel>>>,
+    cfg: ChannelCfg,
+    next_sub_id: AtomicU64,
+}
+
+/// A client's handle on a channel.
+pub struct Subscription {
+    /// Read end of this client's private pipe.
+    pub rx_pipe_r: OwnedFd,
+    channel: Arc<Channel>,
+    sub_id: u64,
+    done: AtomicBool,
+}
+
+impl ChannelRegistry {
+    pub fn new(cfg: ChannelCfg) -> Self {
+        Self {
+            channels: Mutex::new(HashMap::new()),
+            cfg,
+            next_sub_id: AtomicU64::new(1),
+        }
+    }
+
+    /// Live channel count (diagnostics).
+    pub fn channel_count(&self) -> usize {
+        self.channels.lock().unwrap().len()
+    }
+
+    /// Subscribe a TCP client to a channel, joining the group on first use.
+    /// Takes `&Arc<Self>` so channels can hold a `Weak<ChannelRegistry>` back
+    /// reference for self-eviction (breaks the Arc cycle registry→channel→rx).
+    pub fn subscribe(self: &Arc<Self>, key: &ChannelKey) -> io::Result<Subscription> {
+        // The joiner (the thread that inserted the fresh Arc) performs the
+        // IGMP join itself; concurrent subscribers wait for it to finish.
+        loop {
+            let (channel, created) = {
+                let mut map = self.channels.lock().unwrap();
+                match map.get(key) {
+                    Some(ch) => (Arc::clone(ch), false),
+                    None => {
+                        let ch = Arc::new(Channel::new(key.clone(), self.cfg.clone()));
+                        ch.registry = Arc::downgrade(self);
+                        map.insert(key.clone(), Arc::clone(&ch));
+                        (ch, true)
+                    }
+                }
+            };
+
+            if created {
+                if let Err(e) = self.join_channel(&channel) {
+                    // Mark dying + wake any waiters, then evict our own entry.
+                    {
+                        let mut st = channel.state.lock().unwrap();
+                        st.lifecycle = Lifecycle::Dying;
+                        channel.state_cond.notify_all();
+                    }
+                    self.evict_if_present(&channel);
+                    return Err(e);
+                }
+            } else {
+                // Wait until the joiner finished (Active) or the entry died.
+                self.wait_active(&channel);
+                // A concurrent teardown may have evicted it between our map
+                // lookup and here — loop and re-resolve.
+                if channel.is_dying() {
+                    continue;
+                }
+            }
+
+            // Attach this subscriber under the state lock.
+            let sub_id = self.next_sub_id.fetch_add(1, Ordering::Relaxed);
+
+            // Create the pipe *before* taking the state lock (pipe() is a
+            // blocking syscall; holding the lock across it would stall the
+            // whole channel). On failure we must not leave an orphaned
+            // 0-subscriber channel behind.
+            let (rx_pipe_r, pipe_w) = match new_pipe() {
+                Ok(p) => p,
+                Err(e) => {
+                    // If nobody else subscribed while we were joining, tear
+                    // the channel down so it does not linger in the map.
+                    let empty = {
+                        let st = channel.state.lock().unwrap();
+                        st.subscribers.is_empty()
+                    };
+                    if empty {
+                        channel_finish(&channel, "pipe allocation failed");
+                    }
+                    return Err(e);
+                }
+            };
+
+            let mut st = channel.state.lock().unwrap();
+            // Another teardown could have raced us; re-check (drop the fresh
+            // pipe so it does not leak, then retry the whole subscribe).
+            if st.lifecycle == Lifecycle::Dying {
+                drop(st);
+                drop(rx_pipe_r);
+                drop(pipe_w);
+                continue;
+            }
+            st.subscribers.push(Subscriber {
+                id: sub_id,
+                pipe_w,
+                dead: false,
+            });
+            // A subscriber joining during Draining cancels the drain.
+            if st.lifecycle == Lifecycle::Draining {
+                st.lifecycle = Lifecycle::Active;
+                st.drain_since = None;
+            }
+            drop(st);
+            self.state_cond_notify(&channel);
+
+            debug!(
+                "subscribed #{} to {}:{} (iface {:?})",
+                sub_id, key.mcast_ip, key.port, key.interface
+            );
+            return Ok(Subscription {
+                rx_pipe_r,
+                channel,
+                sub_id,
+                done: AtomicBool::new(false),
+            });
+        }
+    }
+
+    /// Run the IGMP join for a freshly created channel and start its rx
+    /// thread. Returns Err on join failure (the caller evicts the entry).
+    fn join_channel(&self, channel: &Arc<Channel>) -> io::Result<()> {
+        let fd = join_multicast_raw(
+            channel.key.mcast_ip,
+            channel.key.port,
+            self.cfg.multicast_interface.clone(),
+            self.cfg.recv_buffer_size,
+            self.cfg.multicast_ttl,
+        )
+        .map_err(|e| {
+            warn!(
+                "IGMP join {}:{} failed: {}",
+                channel.key.mcast_ip, channel.key.port, e
+            );
+            e
+        })?;
+
+        {
+            let mut st = channel.state.lock().unwrap();
+            st.lifecycle = Lifecycle::Active;
+            st.udp_fd = Some(fd);
+            st.drain_since = None;
+        }
+        self.state_cond_notify(channel);
+
+        // Spawn the rx thread (holds its own Arc clone). Dropping the
+        // JoinHandle detaches it — the thread lives until it tears the
+        // channel down on its own (drain/error), so we keep no handle.
+        let ch = Arc::clone(channel);
+        std::thread::Builder::new()
+            .name(format!("chan-rx-{}", channel.key.port))
+            .spawn(move || channel_rx_loop(&ch))
+            .map_err(|e| io::Error::other(e.to_string()))?;
+
+        info!(
+            "channel {}:{} active (join OK)",
+            channel.key.mcast_ip, channel.key.port
+        );
+        Ok(())
+    }
+
+    /// Block until `channel` leaves Joining (either Active or Dying).
+    fn wait_active(&self, channel: &Arc<Channel>) {
+        let mut st = channel.state.lock().unwrap();
+        while st.lifecycle == Lifecycle::Joining {
+            st = channel.state_cond.wait(st).unwrap();
+        }
+    }
+
+    fn state_cond_notify(&self, channel: &Arc<Channel>) {
+        channel.state_cond.notify_all();
+    }
+
+    /// Remove `channel` from the map if it is still the current entry.
+    fn evict_if_present(&self, channel: &Arc<Channel>) {
+        let mut map = self.channels.lock().unwrap();
+        if let Some(existing) = map.get(&channel.key) {
+            if Arc::ptr_eq(existing, channel) {
+                map.remove(&channel.key);
+                info!(
+                    "channel {}:{} evicted",
+                    channel.key.mcast_ip, channel.key.port
+                );
+            }
+        }
+    }
+}
+
+/// Called by the rx thread when the drain window elapses or on fatal error.
+fn channel_finish(channel: &Arc<Channel>, reason: &str) {
+    {
+        let mut st = channel.state.lock().unwrap();
+        if st.lifecycle == Lifecycle::Dying {
+            return; // already tearing down
+        }
+        st.lifecycle = Lifecycle::Dying;
+        // Closing every subscriber write end makes their pipe reads return 0.
+        st.subscribers.clear();
+        st.udp_fd.take(); // drop → close → IGMP leave
+    }
+    channel.stop.store(true, Ordering::Relaxed);
+    // Wake any subscribe() that is blocked waiting on a dying channel so it
+    // re-resolves instead of hanging.
+    channel.state_cond.notify_all();
+
+    debug!("channel {}:{} finishing: {}", channel.key.mcast_ip, channel.key.port, reason);
+
+    if let Some(reg) = channel.registry.upgrade() {
+        reg.evict_if_present(channel);
+    }
+}
+
+/// Poll the UDP socket and fan datagrams out to all subscribers.
+fn channel_rx_loop(channel: &Arc<Channel>) {
+    let key = channel.key.clone();
+    // Take ownership of the UDP fd. If a concurrent teardown (channel_finish
+    // from a pipe-failure path) already removed it, exit gracefully instead
+    // of panicking on a missing fd.
+    let udp_fd = {
+        let mut st = channel.state.lock().unwrap();
+        match st.udp_fd.take() {
+            Some(fd) => fd,
+            None => {
+                info!(
+                    "channel {}:{} rx thread skipped (no udp fd)",
+                    key.mcast_ip, key.port
+                );
+                return;
+            }
+        }
+    };
+    let udp_raw = udp_fd.as_raw_fd();
+
+    let mut buf = vec![0u8; 65536];
+    let tick_ms = 250.min(channel.cfg.leave_delay.as_millis().max(1)) as libc::c_int;
+    let mut mode = ChannelMode::Unknown;
+
+    loop {
+        if channel.stop.load(Ordering::Relaxed) {
+            break;
+        }
+
+        // Poll the UDP socket with a short tick so lifecycle changes are seen.
+        let mut fds = [libc::pollfd {
+            fd: udp_raw,
+            events: libc::POLLIN,
+            revents: 0,
+        }];
+        let r = unsafe { libc::poll(fds.as_mut_ptr(), 1, tick_ms) };
+        if r < 0 {
+            let e = io::Error::last_os_error();
+            if e.kind() == io::ErrorKind::Interrupted {
+                continue;
+            }
+            warn!("channel {}:{} poll error: {}", key.mcast_ip, key.port, e);
+            channel_finish(channel, "poll error");
+            break;
+        }
+
+        // Observe lifecycle: enforce the drain deadline.
+        {
+            let mut st = channel.state.lock().unwrap();
+            if st.lifecycle == Lifecycle::Draining {
+                let elapsed = st
+                    .drain_since
+                    .map(|t| t.elapsed())
+                    .unwrap_or_default();
+                if elapsed >= channel.cfg.leave_delay {
+                    drop(st);
+                    channel_finish(channel, "drain elapsed");
+                    break;
+                }
+            } else if st.lifecycle == Lifecycle::Dying {
+                drop(st);
+                break;
+            }
+        }
+
+        if r == 0 {
+            continue; // tick elapsed, no data
+        }
+        if fds[0].revents & libc::POLLIN == 0 {
+            continue;
+        }
+
+        // Read one datagram (baseline user-space path).
+        let n = unsafe {
+            libc::recvfrom(
+                udp_raw,
+                buf.as_mut_ptr() as *mut libc::c_void,
+                buf.len(),
+                0,
+                ptr::null_mut(),
+                ptr::null_mut(),
+            )
+        };
+        if n < 0 {
+            let e = io::Error::last_os_error();
+            if e.kind() == io::ErrorKind::WouldBlock {
+                continue;
+            }
+            warn!("channel {}:{} recv error: {}", key.mcast_ip, key.port, e);
+            channel_finish(channel, "recv error");
+            break;
+        }
+        if n == 0 {
+            continue;
+        }
+        let n = n as usize;
+
+        // Classify the stream on the first datagram.
+        if mode == ChannelMode::Unknown {
+            mode = if (buf[0] & 0xC0) == 0x80 {
+                ChannelMode::Rtp
+            } else {
+                ChannelMode::RawTs
+            };
+            info!("channel {}:{} stream mode = {:?}", key.mcast_ip, key.port, mode);
+        }
+
+        // Produce the frame that subscribers receive (RTP header stripped).
+        let frame: &[u8] = if mode == ChannelMode::Rtp {
+            match rtp_payload(&buf[..n]) {
+                Some((s, e)) if e > s => &buf[s..e],
+                _ => continue, // malformed RTP datagram
+            }
+        } else {
+            &buf[..n]
+        };
+
+        // Fan out; slow subscribers are dropped, never block the channel.
+        let mut dropped: Vec<u64> = Vec::new();
+        {
+            let mut st = channel.state.lock().unwrap();
+            for sub in st.subscribers.iter_mut() {
+                if sub.dead {
+                    continue;
+                }
+                let w = unsafe {
+                    libc::write(
+                        sub.pipe_w.as_raw_fd(),
+                        frame.as_ptr() as *const libc::c_void,
+                        frame.len(),
+                    )
+                };
+                if w < 0 {
+                    sub.dead = true;
+                    dropped.push(sub.id);
+                }
+            }
+            if !dropped.is_empty() {
+                let before = st.subscribers.len();
+                st.subscribers.retain(|s| !dropped.contains(&s.id));
+                warn!(
+                    "channel {}:{} dropped {} slow/dead subscriber(s) ({} → {})",
+                    key.mcast_ip,
+                    key.port,
+                    dropped.len(),
+                    before,
+                    st.subscribers.len()
+                );
+            }
+        }
+    }
+
+    info!("channel {}:{} rx thread exiting", key.mcast_ip, key.port);
+}
+
+/// Parse the RTP payload range (12B header + CSRC + extension + padding).
+fn rtp_payload(pkt: &[u8]) -> Option<(usize, usize)> {
+    if pkt.len() < 12 || (pkt[0] & 0xC0) != 0x80 {
+        return None;
+    }
+    let mut start = 12 + (((pkt[0] & 0x0F) as usize) * 4); // CSRC
+    if (pkt[0] & 0x10) != 0 && start + 4 <= pkt.len() {
+        let ext_len = u16::from_be_bytes([pkt[start + 2], pkt[start + 3]]) as usize;
+        start += 4 + ext_len * 4;
+    }
+    let mut end = pkt.len();
+    if (pkt[0] & 0x20) != 0 && pkt.len() > start {
+        end = end.saturating_sub(pkt[pkt.len() - 1] as usize);
+    }
+    Some((start, end))
+}
+
+impl Channel {
+    fn new(key: ChannelKey, cfg: ChannelCfg) -> Self {
+        Self {
+            key,
+            cfg,
+            state: Mutex::new(ChannelState {
+                lifecycle: Lifecycle::Joining,
+                udp_fd: None,
+                subscribers: Vec::new(),
+                drain_since: None,
+            }),
+            state_cond: Condvar::new(),
+            stop: AtomicBool::new(false),
+            registry: Weak::new(),
+        }
+    }
+
+    fn is_dying(&self) -> bool {
+        self.state.lock().unwrap().lifecycle == Lifecycle::Dying
+    }
+
+    /// Remove one subscriber; if it was the last, start the drain window.
+    fn remove_subscriber(&self, sub_id: u64) {
+        let mut st = self.state.lock().unwrap();
+        let before = st.subscribers.len();
+        st.subscribers.retain(|s| s.id != sub_id);
+        if st.subscribers.len() == before {
+            return; // idempotent
+        }
+        if st.subscribers.is_empty() && st.lifecycle == Lifecycle::Active {
+            st.lifecycle = Lifecycle::Draining;
+            st.drain_since = Some(Instant::now());
+            info!(
+                "channel {}:{} draining (last viewer left)",
+                self.key.mcast_ip, self.key.port
+            );
+        }
+    }
+}
+
+impl Drop for Subscription {
+    fn drop(&mut self) {
+        if self
+            .done
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_ok()
+        {
+            self.channel.remove_subscriber(self.sub_id);
+        }
+    }
+}
+
+/// Create a non-blocking pipe pair, enlarged for burst smoothing.
+fn new_pipe() -> io::Result<(OwnedFd, OwnedFd)> {
+    let mut fds = [0i32, 0i32];
+    if unsafe { libc::pipe(fds.as_mut_ptr()) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let (r, w) = (fds[0], fds[1]);
+    unsafe {
+        let sz: libc::c_int = 256 * 1024;
+        libc::fcntl(r, libc::F_SETPIPE_SZ, sz);
+        libc::fcntl(w, libc::F_SETPIPE_SZ, sz);
+        libc::fcntl(r, libc::F_SETFL, libc::O_NONBLOCK);
+        libc::fcntl(w, libc::F_SETFL, libc::O_NONBLOCK);
+    }
+    Ok((
+        unsafe { OwnedFd::from_raw_fd(r) },
+        unsafe { OwnedFd::from_raw_fd(w) },
+    ))
+}
+
+/// Join a multicast group; returns a raw **non-blocking** UDP socket fd.
+/// Mirrors the proven v0.1.x semantics (bind multicast IP + ip_mreqn).
+fn join_multicast_raw(
+    multicast_ip: Ipv4Addr,
+    port: u16,
+    interface_name: Option<String>,
+    recv_buffer_size: u32,
+    multicast_ttl: u32,
+) -> io::Result<OwnedFd> {
+    let fd = unsafe { libc::socket(libc::AF_INET, libc::SOCK_DGRAM, libc::IPPROTO_UDP) };
+    if fd < 0 {
+        return Err(io::Error::last_os_error());
+    }
+
+    let rcvbuf: libc::c_int = recv_buffer_size as libc::c_int;
+    unsafe {
+        libc::setsockopt(
+            fd,
+            libc::SOL_SOCKET,
+            libc::SO_RCVBUF,
+            &rcvbuf as *const _ as *const libc::c_void,
+            std::mem::size_of_val(&rcvbuf) as libc::socklen_t,
+        );
+    }
+
+    // Bind to the multicast IP.
+    let mut sin: libc::sockaddr_in = unsafe { std::mem::zeroed() };
+    sin.sin_family = libc::AF_INET as libc::sa_family_t;
+    sin.sin_port = port.to_be();
+    sin.sin_addr.s_addr = u32::from(multicast_ip).to_be();
+    let ret = unsafe {
+        libc::bind(
+            fd,
+            &sin as *const _ as *const libc::sockaddr,
+            std::mem::size_of::<libc::sockaddr_in>() as libc::socklen_t,
+        )
+    };
+    if ret < 0 {
+        let e = io::Error::last_os_error();
+        unsafe { libc::close(fd) };
+        return Err(e);
+    }
+
+    // Interface index by name.
+    let iface_index: libc::c_int = interface_name
+        .as_deref()
+        .and_then(|n| {
+            let c = std::ffi::CString::new(n).ok()?;
+            let idx = unsafe { libc::if_nametoindex(c.as_ptr()) };
+            if idx == 0 {
+                None
+            } else {
+                Some(idx as libc::c_int)
+            }
+        })
+        .unwrap_or(0);
+
+    #[repr(C)]
+    struct ip_mreqn {
+        imr_multiaddr: libc::in_addr,
+        imr_address: libc::in_addr,
+        imr_ifindex: libc::c_int,
+    }
+    let mreqn = ip_mreqn {
+        imr_multiaddr: libc::in_addr {
+            s_addr: u32::from(multicast_ip).to_be(),
+        },
+        imr_address: libc::in_addr { s_addr: libc::INADDR_ANY },
+        imr_ifindex: iface_index,
+    };
+    let ret = unsafe {
+        libc::setsockopt(
+            fd,
+            libc::IPPROTO_IP,
+            libc::IP_ADD_MEMBERSHIP,
+            &mreqn as *const _ as *const libc::c_void,
+            std::mem::size_of::<ip_mreqn>() as libc::socklen_t,
+        )
+    };
+    if ret < 0 {
+        let e = io::Error::last_os_error();
+        unsafe { libc::close(fd) };
+        return Err(io::Error::new(
+            e.kind(),
+            format!("IP_ADD_MEMBERSHIP {}:{} failed: {}", multicast_ip, port, e),
+        ));
+    }
+
+    let ttl: libc::c_int = multicast_ttl as libc::c_int;
+    unsafe {
+        libc::setsockopt(
+            fd,
+            libc::IPPROTO_IP,
+            libc::IP_MULTICAST_TTL,
+            &ttl as *const _ as *const libc::c_void,
+            std::mem::size_of_val(&ttl) as libc::socklen_t,
+        );
+        let loop_off: libc::c_int = 0;
+        libc::setsockopt(
+            fd,
+            libc::IPPROTO_IP,
+            libc::IP_MULTICAST_LOOP,
+            &loop_off as *const _ as *const libc::c_void,
+            std::mem::size_of_val(&loop_off) as libc::socklen_t,
+        );
+    }
+
+    // Non-blocking for poll-driven rx.
+    let flags = unsafe { libc::fcntl(fd, libc::F_GETFL, 0) };
+    if flags >= 0 {
+        unsafe { libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK) };
+    }
+
+    Ok(unsafe { OwnedFd::from_raw_fd(fd) })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rtp_payload_strips_basic_header() {
+        let mut pkt = [0u8; 1328];
+        pkt[0] = 0x80; // RTP v2, no CSRC/ext/padding
+        let (s, e) = rtp_payload(&pkt).unwrap();
+        assert_eq!(s, 12);
+        assert_eq!(e, 1328);
+    }
+
+    #[test]
+    fn rtp_payload_handles_csrc_and_padding() {
+        let mut pkt = vec![0u8; 128];
+        pkt[0] = 0x80 | 0x02; // 2 CSRC words → header 12 + 8 = 20
+        pkt[0] |= 0x20; // padding flag
+        let pad = 4usize;
+        let n = pkt.len();
+        pkt[n - 1] = pad as u8;
+        let (s, e) = rtp_payload(&pkt).unwrap();
+        assert_eq!(s, 20);
+        assert_eq!(e, n - pad);
+    }
+
+    #[test]
+    fn rtp_payload_rejects_non_rtp() {
+        assert!(rtp_payload(&[0x47; 188]).is_none());
+    }
+}

@@ -5,28 +5,30 @@
 //!
 //! ```text
 //! client
-//!   │
-//!   ▼
+//!   |
+//!   v
 //! front server (public port from config [server])
-//!   ├── GET /rtp/<mcast-ip:port>  → join multicast, then per-stream:
-//!   │        raw TS   → splice() UDP→pipe→TCP (kernel zero-copy)
-//!   │        TS-over-RTP → userspace RTP header strip + write (rtp2httpd
-//!   │                      style; splice cannot strip headers in-kernel)
-//!   └── everything else          → byte tunnel to the internal axum API
-//!                                   server bound on 127.0.0.1:<random port>
+//!   |-- GET /rtp/<mcast-ip:port> -> join multicast, then per-stream:
+//!   |      raw TS     -> splice() UDP->pipe->TCP (kernel zero-copy)
+//!   |      TS-over-RTP -> userspace RTP header strip + write (rtp2httpd
+//!   |                     style; splice cannot strip headers in-kernel)
+//!   +-- everything else -> byte tunnel to the internal axum API
+//!                          server bound on 127.0.0.1:<random port>
 //! ```
 //!
-//! The first datagram is peeked to classify the stream (RTP vs raw TS).
 //! axum therefore never listens on the public port; the front server does.
-//! One public port, one process — the same shape as rtp2httpd/udpxy.
+//! One public port, one process - the same shape as rtp2httpd/udpxy.
 
 use std::io::{self, Read, Write};
 use std::net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream};
 use std::os::fd::AsRawFd;
 use std::ptr;
+use std::sync::Arc;
 use std::thread;
 use std::time::Duration;
-use tracing::{debug, info, warn};
+use tracing::{info, warn};
+
+use crate::channel::{ChannelCfg, ChannelKey, ChannelRegistry, Subscription};
 
 /// Configuration handed to the front server at startup.
 #[derive(Debug, Clone)]
@@ -41,10 +43,20 @@ pub struct FrontServerConfig {
     pub recv_buffer_size: u32,
     /// Multicast TTL.
     pub multicast_ttl: u32,
+    /// Drain window: how long to keep a channel after its last viewer leaves.
+    pub igmp_leave_delay_ms: u64,
 }
 
 /// Start the front server on a background thread. Blocks forever on accept.
 pub fn start_front_server(cfg: FrontServerConfig) -> io::Result<thread::JoinHandle<()>> {
+    let channel_cfg = ChannelCfg::new(
+        cfg.multicast_interface.clone(),
+        cfg.recv_buffer_size,
+        cfg.multicast_ttl,
+        cfg.igmp_leave_delay_ms,
+    );
+    let registry: Arc<ChannelRegistry> = Arc::new(ChannelRegistry::new(channel_cfg));
+
     let listener = TcpListener::bind(cfg.public_addr)?;
     info!(
         "Front server listening on {} (backend: {}, multicast iface: {:?})",
@@ -55,13 +67,12 @@ pub fn start_front_server(cfg: FrontServerConfig) -> io::Result<thread::JoinHand
         for client in listener.incoming() {
             match client {
                 Ok(stream) => {
-                    // One thread per client — matches rtp2httpd; splice() is blocking.
+                    // One thread per client -matches rtp2httpd; blocking IO.
                     let backend = cfg.backend_addr;
                     let miface = cfg.multicast_interface.clone();
-                    let rbuf = cfg.recv_buffer_size;
-                    let ttl = cfg.multicast_ttl;
+                    let registry = Arc::clone(&registry);
                     let _ = thread::spawn(move || {
-                        if let Err(e) = handle_client(stream, backend, miface, rbuf, ttl) {
+                        if let Err(e) = handle_client(stream, backend, miface, registry) {
                             // ConnectionReset/BrokenPipe are normal client disconnects.
                             if e.kind() != io::ErrorKind::ConnectionReset
                                 && e.kind() != io::ErrorKind::BrokenPipe
@@ -119,8 +130,7 @@ fn handle_client(
     mut client: TcpStream,
     backend: SocketAddr,
     miface: Option<String>,
-    rbuf: u32,
-    ttl: u32,
+    registry: Arc<ChannelRegistry>,
 ) -> io::Result<()> {
     let _ = client.set_nodelay(true);
 
@@ -139,7 +149,7 @@ fn handle_client(
     };
     let line = request_line(&head);
 
-    // --- 2. /rtp/<ip:port> → splice zero-copy streaming ---------------------
+    // --- 2. /rtp/<ip:port> ->per-channel shared streaming -------------------
     if let Some(addr_path) = line
         .split_whitespace()
         .nth(1)
@@ -147,21 +157,23 @@ fn handle_client(
     {
         // Strip query string (?fcc=... or ?rtp=1) and trailing garbage.
         let addr_path = addr_path.split('?').next().unwrap_or(addr_path);
-        return handle_rtp_stream(client, addr_path, miface, rbuf, ttl);
+        return handle_rtp_subscribe(client, addr_path, miface, registry);
     }
 
-    // --- 3. Everything else → tunnel to the internal axum backend -----------
+    // --- 3. Everything else ->tunnel to the internal axum backend -----------
     tunnel_to_backend(client, backend, &head)
 }
 
-/// Join the multicast group for `addr_path` and splice it to the client.
-fn handle_rtp_stream(
+/// Stream `/rtp/<ip:port>` via the per-channel registry: subscribe (reusing
+/// the channel's single IGMP join when others watch it too), write the HTTP
+/// response, then splice the private pipe ->TCP until the client leaves.
+fn handle_rtp_subscribe(
     mut client: TcpStream,
     addr_path: &str,
     miface: Option<String>,
-    rbuf: u32,
-    ttl: u32,
+    registry: Arc<ChannelRegistry>,
 ) -> io::Result<()> {
+    // Parse "<ip>:<port>".
     let (ip_str, port_str) = match addr_path.split_once(':') {
         Some((ip, p)) => (ip, p.split_whitespace().next().unwrap_or(p)),
         None => {
@@ -184,9 +196,12 @@ fn handle_rtp_stream(
         }
     };
 
-    // Create + join the multicast socket (same semantics as igmp.rs).
-    let udp_fd = match create_multicast_socket(multicast_ip, port, miface, rbuf, ttl) {
-        Ok(fd) => fd,
+    let key = ChannelKey::new(miface, multicast_ip, port);
+
+    // Subscribe -joins the group if we are the first viewer of this channel,
+    // otherwise reuses the shared receiver (one IGMP join per channel).
+    let subscription = match registry.subscribe(&key) {
+        Ok(sub) => sub,
         Err(e) => {
             let msg = format!("HTTP/1.1 503 Service Unavailable\r\n\r\nIGMP join failed: {}", e);
             let _ = client.write_all(msg.as_bytes());
@@ -202,108 +217,24 @@ fn handle_rtp_stream(
     client.write_all(headers)?;
     let _ = client.flush();
 
-    // Probe the first datagram to decide the path:
-    //   - RTP-wrapped TS ((buf[0] & 0xC0) == 0x80) → strip the RTP header in
-    //     userspace before forwarding (mirrors rtp2httpd); a splice() path
-    //     cannot strip headers in-kernel.
-    //   - raw TS → keep the kernel zero-copy splice path.
-    let is_rtp = probe_is_rtp(udp_fd);
+    info!("streaming {}:{} to client via shared channel", multicast_ip, port);
 
-    info!(
-        "stream {}:{} → {} ({}), client {}",
-        multicast_ip,
-        port,
-        if is_rtp { "RTP+strip" } else { "raw TS splice" },
-        if is_rtp { "userspace" } else { "zero-copy" },
-        client.peer_addr().map(|a| a.to_string()).unwrap_or_else(|_| "?".into())
-    );
+    // Consume the private pipe ->TCP (kernel zero-copy splice).
+    let result = splice_pipe_to_tcp(subscription.rx_pipe_r.as_raw_fd(), client.as_raw_fd());
 
-    // RTP-wrapped streams must go through the userspace header-stripping
-    // forwarder (headers cannot be removed in-kernel). Raw TS gets the
-    // zero-copy splice path; if the kernel rejects splice() reads from
-    // datagram sockets (EINVAL), fall back to the userspace copy forwarder.
-    let res = if is_rtp {
-        stream_udp_userspace(udp_fd, &mut client, true)
-    } else {
-        match splice_stream_loop(udp_fd, client.as_raw_fd()) {
-            Ok(()) => Ok(()),
-            Err(e) if e.raw_os_error() == Some(libc::EINVAL) => {
-                warn!("splice not supported for UDP sockets on this kernel; falling back to userspace copy");
-                stream_udp_userspace(udp_fd, &mut client, false)
-            }
-            Err(e) => Err(e),
-        }
-    };
-
-    unsafe { libc::close(udp_fd) };
+    // subscription drops here ->unsubscribes from the channel.
     info!("stream {}:{} session ended", multicast_ip, port);
-    res
+    result
 }
 
-/// Peek the first pending UDP datagram and decide whether it is RTP-wrapped
-/// (RTP version 2 header => first byte 0x80). Returns false when no packet
-/// arrives within the probe window (treated as raw TS).
-fn probe_is_rtp(udp_fd: libc::c_int) -> bool {
-    let mut first = [0u8; 1];
-    for _ in 0..50 {
-        let mut fds = [libc::pollfd { fd: udp_fd, events: libc::POLLIN, revents: 0 }];
-        let r = unsafe { libc::poll(fds.as_mut_ptr(), 1, 100) };
-        if r < 0 {
-            return false;
-        }
-        if r == 0 {
-            // still no data — keep waiting up to ~5 s total
-            continue;
-        }
-        let n = unsafe {
-            libc::recvfrom(
-                udp_fd,
-                first.as_mut_ptr() as *mut libc::c_void,
-                first.len(),
-                libc::MSG_PEEK,
-                ptr::null_mut(),
-                ptr::null_mut(),
-            )
-        };
-        if n < 0 {
-            let e = io::Error::last_os_error();
-            if e.kind() == io::ErrorKind::WouldBlock {
-                continue;
-            }
-            return false;
-        }
-        // RTP version 2 sets the top two bits (0x80). Raw MPEG-TS starts with
-        // 0x47 sync bytes, so a leading 0x80 indicates an RTP header.
-        return n >= 1 && (first[0] & 0xC0) == 0x80;
-    }
-    false
-}
-
-/// Forward a multicast UDP stream to an HTTP client in userspace.
-///
-/// Two modes, mirroring rtp2httpd:
-/// - `strip_rtp == true`:  strip the RTP header from each datagram before
-///   forwarding (TS-over-RTP channels). This cannot be done with splice(),
-///   because headers cannot be removed in-kernel.
-/// - `strip_rtp == false`: forward datagrams verbatim (raw TS over UDP).
-///
-/// Either way this is a plain poll()+recv()+write() blocking loop with no
-/// async runtime and no per-packet allocation, so CPU stays low on small
-/// devices — the same shape as rtp2httpd's startRTPstream().
-fn stream_udp_userspace(
-    udp_fd: libc::c_int,
-    client: &mut TcpStream,
-    strip_rtp: bool,
-) -> io::Result<()> {
-    // Large enough for one full-size UDP datagram (TS over RTP ≤ MTU, plus
-    // headroom for larger multicast bursts).
-    let mut buf = [0u8; 65536];
-
+/// splice(pipe_r ->tcp) until EOF/error. The pipe write end lives in the
+/// channel; when the channel tears down (drain elapsed, slow-subscriber drop)
+/// it closes the write end and this loop sees EOF.
+fn splice_pipe_to_tcp(pipe_r: libc::c_int, tcp_fd: libc::c_int) -> io::Result<()> {
     loop {
-        // --- poll: wait for UDP data or TCP close (5 s tick) ----------------
-        let tcp_fd = client.as_raw_fd();
+        // Wait until the pipe has data or the client disconnects.
         let mut fds = [
-            libc::pollfd { fd: udp_fd, events: libc::POLLIN, revents: 0 },
+            libc::pollfd { fd: pipe_r, events: libc::POLLIN, revents: 0 },
             libc::pollfd { fd: tcp_fd, events: libc::POLLHUP | libc::POLLERR, revents: 0 },
         ];
         let r = unsafe { libc::poll(fds.as_mut_ptr(), 2, 5000) };
@@ -312,347 +243,57 @@ fn stream_udp_userspace(
             if e.kind() == io::ErrorKind::Interrupted {
                 continue;
             }
-            return Ok(()); // poll failure → end the session quietly
+            return Ok(());
         }
         if r == 0 {
-            // 5 s with no multicast data — the source may be idle. rtp2httpd
-            // behaves the same (its select() times out and ends the session).
-            info!("stream idle (no UDP data for 5s), ending session");
-            return Ok(());
+            // No data for 5s but the channel is still live (it decides its
+            // own drain timeouts) - just keep waiting for this client.
+            continue;
         }
         if fds[1].revents != 0 {
-            // client disconnected
-            return Ok(());
+            return Ok(()); // client disconnected
         }
         if fds[0].revents & libc::POLLIN == 0 {
             continue;
         }
 
-        // --- recv datagrams that are queued --------------------------------
-        loop {
-            let n = unsafe {
-                libc::recvfrom(
-                    udp_fd,
-                    buf.as_mut_ptr() as *mut libc::c_void,
-                    buf.len(),
-                    0,
+        // splice pipe -> TCP. On TCP backpressure (WouldBlock) back off
+        // briefly instead of busy-looping on the pipe's POLLIN.
+        let n = loop {
+            let r = unsafe {
+                libc::splice(
+                    pipe_r,
                     ptr::null_mut(),
+                    tcp_fd,
                     ptr::null_mut(),
+                    65536,
+                    libc::SPLICE_F_MOVE | libc::SPLICE_F_NONBLOCK,
                 )
             };
-            if n < 0 {
-                let e = io::Error::last_os_error();
-                if e.kind() == io::ErrorKind::WouldBlock {
-                    break; // drained for now
-                }
-                return Ok(());
+            if r >= 0 {
+                break r;
             }
-            if n == 0 {
-                continue;
-            }
-            let n_usize = n as usize;
-
-            if !strip_rtp {
-                // Raw TS: forward the whole datagram.
-                if let Err(e) = client.write_all(&buf[..n_usize]) {
-                    return Err(e);
-                }
-                continue;
-            }
-
-            // Strip the RTP header (mirrors rtp2httpd):
-            //   [0]&0xC0 must be 0x80 (RTP v2) else malformed → drop
-            if n_usize < 12 || (buf[0] & 0xC0) != 0x80 {
-                debug!("RTP stream: malformed/short datagram ({} bytes), dropping", n_usize);
-                continue;
-            }
-            let mut payload_start = 12 + (((buf[0] & 0x0F) as usize) * 4); // CSRC count
-            if (buf[0] & 0x10) != 0 && payload_start + 4 <= n_usize {
-                // extension header present: 4-byte ext header, then
-                // (buf[payload_start+2..=3]) * 4 bytes of extension data
-                let ext_len = u16::from_be_bytes([
-                    buf[payload_start + 2],
-                    buf[payload_start + 3],
-                ]) as usize;
-                payload_start += 4 + ext_len * 4;
-            }
-            let mut payload_end = n_usize;
-            if (buf[0] & 0x20) != 0 && n_usize > payload_start {
-                // padding: last octet says how many padding bytes
-                let pad = buf[n_usize - 1] as usize;
-                payload_end = payload_end.saturating_sub(pad);
-            }
-            if payload_end > payload_start {
-                if let Err(e) = client.write_all(&buf[payload_start..payload_end]) {
-                    // client gone
-                    return Err(e);
-                }
-            }
-        }
-    }
-}
-
-/// Create a raw UDP multicast socket (libc), mirroring `igmp.rs` semantics:
-/// bind to the multicast IP, join via ip_mreqn + interface index.
-fn create_multicast_socket(
-    multicast_ip: Ipv4Addr,
-    port: u16,
-    interface_name: Option<String>,
-    recv_buffer_size: u32,
-    multicast_ttl: u32,
-) -> io::Result<libc::c_int> {
-    let fd = unsafe { libc::socket(libc::AF_INET, libc::SOCK_DGRAM, libc::IPPROTO_UDP) };
-    if fd < 0 {
-        return Err(io::Error::last_os_error());
-    }
-
-    // SO_RCVBUF
-    let rcvbuf: libc::c_int = recv_buffer_size as libc::c_int;
-    unsafe {
-        libc::setsockopt(
-            fd,
-            libc::SOL_SOCKET,
-            libc::SO_RCVBUF,
-            &rcvbuf as *const _ as *const libc::c_void,
-            std::mem::size_of_val(&rcvbuf) as libc::socklen_t,
-        );
-    }
-
-    // Bind to the multicast IP (this is what allows receiving for the group).
-    let mut sin: libc::sockaddr_in = unsafe { std::mem::zeroed() };
-    sin.sin_family = libc::AF_INET as libc::sa_family_t;
-    sin.sin_port = port.to_be();
-    sin.sin_addr.s_addr = u32::from(multicast_ip).to_be();
-    let ret = unsafe {
-        libc::bind(
-            fd,
-            &sin as *const _ as *const libc::sockaddr,
-            std::mem::size_of::<libc::sockaddr_in>() as libc::socklen_t,
-        )
-    };
-    if ret < 0 {
-        let e = io::Error::last_os_error();
-        unsafe { libc::close(fd) };
-        return Err(e);
-    }
-
-    // Interface index by name (needed when the iface has no IPv4 address).
-    let iface_index: libc::c_int = interface_name
-        .as_deref()
-        .and_then(|n| {
-            let c = std::ffi::CString::new(n).ok()?;
-            let idx = unsafe { libc::if_nametoindex(c.as_ptr()) };
-            if idx == 0 {
-                warn!(
-                    "if_nametoindex('{}') failed: {}",
-                    n,
-                    io::Error::last_os_error()
-                );
-                None
-            } else {
-                debug!("iface '{}' → index {}", n, idx);
-                Some(idx as libc::c_int)
-            }
-        })
-        .unwrap_or(0);
-
-    // IP_ADD_MEMBERSHIP with ip_mreqn (struct is repr(C) identical to kernel's).
-    #[repr(C)]
-    struct ip_mreqn {
-        imr_multiaddr: libc::in_addr,
-        imr_address: libc::in_addr,
-        imr_ifindex: libc::c_int,
-    }
-    let mreqn = ip_mreqn {
-        imr_multiaddr: libc::in_addr {
-            s_addr: u32::from(multicast_ip).to_be(),
-        },
-        imr_address: libc::in_addr { s_addr: libc::INADDR_ANY },
-        imr_ifindex: iface_index,
-    };
-    let ret = unsafe {
-        libc::setsockopt(
-            fd,
-            libc::IPPROTO_IP,
-            libc::IP_ADD_MEMBERSHIP,
-            &mreqn as *const _ as *const libc::c_void,
-            std::mem::size_of::<ip_mreqn>() as libc::socklen_t,
-        )
-    };
-    if ret < 0 {
-        let e = io::Error::last_os_error();
-        unsafe { libc::close(fd) };
-        return Err(io::Error::new(
-            e.kind(),
-            format!("IP_ADD_MEMBERSHIP {}:{} failed: {}", multicast_ip, port, e),
-        ));
-    }
-
-    // IP_MULTICAST_TTL + IP_MULTICAST_LOOP (harmless for receive-only).
-    let ttl: libc::c_int = multicast_ttl as libc::c_int;
-    unsafe {
-        libc::setsockopt(
-            fd,
-            libc::IPPROTO_IP,
-            libc::IP_MULTICAST_TTL,
-            &ttl as *const _ as *const libc::c_void,
-            std::mem::size_of_val(&ttl) as libc::socklen_t,
-        );
-        let loop_off: libc::c_int = 0;
-        libc::setsockopt(
-            fd,
-            libc::IPPROTO_IP,
-            libc::IP_MULTICAST_LOOP,
-            &loop_off as *const _ as *const libc::c_void,
-            std::mem::size_of_val(&loop_off) as libc::socklen_t,
-        );
-    }
-
-    // Non-blocking so poll()/splice never park the thread indefinitely.
-    let flags = unsafe { libc::fcntl(fd, libc::F_GETFL, 0) };
-    if flags >= 0 {
-        unsafe { libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK) };
-    }
-
-    info!("Multicast join OK: {}:{} (iface {:?})", multicast_ip, port, interface_name);
-    Ok(fd)
-}
-
-/// Poll the UDP socket, the intermediate pipe and the TCP socket, and move
-/// data kernel-to-kernel with splice(). Zero userspace copies.
-///
-/// The pipe is polled as well, so when TCP applies backpressure the pipe fills
-/// up and we stop pulling from UDP (packets then queue in the kernel socket
-/// buffer instead of being dropped by a busy userspace drain loop).
-fn splice_stream_loop(udp_fd: libc::c_int, tcp_fd: libc::c_int) -> io::Result<()> {
-    // Pipe used by splice between UDP and TCP.
-    let mut pipe_fds = [0i32, 0i32];
-    if unsafe { libc::pipe(pipe_fds.as_mut_ptr()) } != 0 {
-        return Err(io::Error::last_os_error());
-    }
-    let pipe_r = pipe_fds[0];
-    let pipe_w = pipe_fds[1];
-    let _ = set_nonblock(pipe_r);
-    let _ = set_nonblock(pipe_w);
-
-    // Enlarge the pipe so high-bitrate bursts (4K/HEVC, ~50+ Mbps) can queue
-    // without stalling the UDP socket. Default pipe capacity is 64 KiB, which
-    // is small relative to a 100fps 4K burst. 256 KiB is a good middle ground
-    // (may fail on unprivileged users with low fs.pipe-max-size; non-fatal).
-    unsafe {
-        let sz: libc::c_int = 256 * 1024;
-        libc::fcntl(pipe_r, libc::F_SETPIPE_SZ, sz);
-        libc::fcntl(pipe_w, libc::F_SETPIPE_SZ, sz);
-    }
-
-    loop {
-        // --- poll: UDP has data, pipe holds data, or TCP closed -------------
-        let mut fds = [
-            libc::pollfd { fd: udp_fd, events: libc::POLLIN, revents: 0 },
-            libc::pollfd { fd: pipe_r, events: libc::POLLIN, revents: 0 },
-            libc::pollfd { fd: tcp_fd, events: libc::POLLHUP | libc::POLLERR, revents: 0 },
-        ];
-        let ret = unsafe { libc::poll(fds.as_mut_ptr(), 3, 5000) };
-        if ret < 0 {
             let e = io::Error::last_os_error();
-            if e.kind() == io::ErrorKind::Interrupted {
+            if e.kind() == io::ErrorKind::WouldBlock {
+                std::thread::sleep(Duration::from_millis(5));
+                // Re-check for client disconnect before retrying.
+                let mut tf = [libc::pollfd {
+                    fd: tcp_fd,
+                    events: libc::POLLHUP | libc::POLLERR,
+                    revents: 0,
+                }];
+                let pr = unsafe { libc::poll(tf.as_mut_ptr(), 1, 0) };
+                if pr > 0 && tf[0].revents != 0 {
+                    return Ok(());
+                }
                 continue;
             }
-            break;
-        }
-        if ret == 0 {
-            // 5 s idle — the source is likely dead; free the thread
-            // (matches rtp2httpd's select() timeout behaviour).
-            debug!("splice: no data for 5s, ending session");
-            break;
-        }
-
-        // TCP side closed or errored?
-        if fds[2].revents != 0 {
-            debug!("splice: client disconnected (revents={:#x})", fds[2].revents);
-            break;
-        }
-
-        // Drain pipe → TCP first, so any backpressured data goes out before
-        // we pull more from UDP (which would otherwise overflow the pipe).
-        if fds[1].revents & libc::POLLIN != 0 {
-            loop {
-                let m = unsafe {
-                    libc::splice(
-                        pipe_r,
-                        ptr::null_mut(),
-                        tcp_fd,
-                        ptr::null_mut(),
-                        65536,
-                        libc::SPLICE_F_MOVE | libc::SPLICE_F_NONBLOCK,
-                    )
-                };
-                if m < 0 {
-                    let e = io::Error::last_os_error();
-                    if e.kind() == io::ErrorKind::WouldBlock {
-                        // Either the pipe is empty (fine → re-poll) or the TCP
-                        // send buffer is full (back off briefly and retry).
-                        // Disambiguate with a zero-timeout poll on pipe_r.
-                        let mut p = libc::pollfd {
-                            fd: pipe_r,
-                            events: libc::POLLIN,
-                            revents: 0,
-                        };
-                        let pr = unsafe { libc::poll(&mut p as *mut _, 1, 0) };
-                        if pr <= 0 || p.revents & libc::POLLIN == 0 {
-                            break; // pipe empty → re-poll
-                        }
-                        std::thread::sleep(Duration::from_micros(200));
-                        continue; // TCP slow → retry drain
-                    }
-                    unsafe { libc::close(pipe_r); libc::close(pipe_w); }
-                    return Ok(());
-                }
-                if m == 0 {
-                    unsafe { libc::close(pipe_r); libc::close(pipe_w); }
-                    return Ok(());
-                }
-            }
-        }
-
-        // UDP readable → splice datagrams into the pipe (kernel zero-copy).
-        if fds[0].revents & libc::POLLIN != 0 {
-            loop {
-                let n = unsafe {
-                    libc::splice(
-                        udp_fd,
-                        ptr::null_mut(),
-                        pipe_w,
-                        ptr::null_mut(),
-                        65536,
-                        libc::SPLICE_F_MOVE | libc::SPLICE_F_NONBLOCK,
-                    )
-                };
-                if n < 0 {
-                    let e = io::Error::last_os_error();
-                    if e.kind() == io::ErrorKind::WouldBlock {
-                        break; // drained for now (pipe full or UDP empty)
-                    }
-                    // EINVAL: this kernel does not support splice() reads from
-                    // a datagram socket. Surface it so the caller can fall
-                    // back to the userspace forwarder instead of black screen.
-                    if e.raw_os_error() == Some(libc::EINVAL) {
-                        unsafe { libc::close(pipe_r); libc::close(pipe_w); }
-                        return Err(e);
-                    }
-                    warn!("splice udp→pipe error: {}", e);
-                    unsafe { libc::close(pipe_r); libc::close(pipe_w); }
-                    return Ok(());
-                }
-                if n == 0 {
-                    break; // EOF on UDP (multicast source gone)
-                }
-            }
+            return Ok(()); // pipe closed / error -> end session
+        };
+        if n == 0 {
+            return Ok(()); // EOF: channel closed our pipe (teardown)
         }
     }
-
-    unsafe { libc::close(pipe_r); libc::close(pipe_w); }
-    Ok(())
 }
 
 /// Byte-for-byte tunnel to the backend axum server.
@@ -668,7 +309,7 @@ fn tunnel_to_backend(mut client: TcpStream, backend: SocketAddr, head: &[u8]) ->
     upstream.write_all(head)?;
     upstream.flush()?;
 
-    // backend → client on a helper thread. When the backend closes (e.g.
+    // backend ->client on a helper thread. When the backend closes (e.g.
     // "Connection: close"), shut down the client write side so the client
     // sees EOF and drops the connection, which unblocks the copy below.
     let mut client2 = client.try_clone()?;
@@ -678,7 +319,7 @@ fn tunnel_to_backend(mut client: TcpStream, backend: SocketAddr, head: &[u8]) ->
         let _ = client2.shutdown(std::net::Shutdown::Write);
     });
 
-    // client → backend on this thread.
+    // client ->backend on this thread.
     let _ = io::copy(&mut client, &mut upstream);
     // Client side finished; tell the backend the request side is done so it
     // can close its end (unblocks the b2c thread for non-keep-alive clients).
@@ -686,16 +327,5 @@ fn tunnel_to_backend(mut client: TcpStream, backend: SocketAddr, head: &[u8]) ->
 
     // Wait for the reverse direction to finish up.
     let _ = b2c.join();
-    Ok(())
-}
-
-fn set_nonblock(fd: libc::c_int) -> io::Result<()> {
-    let flags = unsafe { libc::fcntl(fd, libc::F_GETFL, 0) };
-    if flags < 0 {
-        return Err(io::Error::last_os_error());
-    }
-    if unsafe { libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK) } < 0 {
-        return Err(io::Error::last_os_error());
-    }
     Ok(())
 }

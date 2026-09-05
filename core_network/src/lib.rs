@@ -9,6 +9,7 @@
 pub mod igmp;
 pub mod splice;
 pub mod splice_server;
+pub mod channel;
 pub mod probe;
 pub mod config;
 pub mod error;
@@ -18,3 +19,4 @@ pub use error::{Error, Result};
 pub use config::{Config, MulticastConfig};
 pub use stream_server::{StreamServer, ChannelManager, FccProvider, StreamHealth, StreamStats};
 pub use splice_server::{start_front_server, FrontServerConfig};
+pub use channel::{ChannelCfg, ChannelKey, ChannelMode, ChannelRegistry};

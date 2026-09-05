@@ -180,6 +180,7 @@ async fn run_server(
         multicast_interface: net.multicast_interface.clone(),
         recv_buffer_size: net.recv_buffer_size_bytes(),
         multicast_ttl: net.multicast_ttl,
+        igmp_leave_delay_ms: net.igmp_leave_delay_ms,
     };
     info!("Starting front server on public address {}", bind_addr);
     start_front_server(front_cfg)
