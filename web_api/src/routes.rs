@@ -39,6 +39,8 @@ pub fn create_router(state: Arc<AppState>) -> Router {
         )
         .route("/channels/:id/stream", get(handlers::get_stream_url))
         .route("/channels/:id/switch", post(handlers::switch_source))
+        // Stream control (console "断开")
+        .route("/stream/disconnect", post(handlers::disconnect_group))
         // EPG
         .route("/epg/match", get(handlers::match_epg))
         // M3U Import

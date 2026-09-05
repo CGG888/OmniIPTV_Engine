@@ -278,6 +278,44 @@ pub async fn get_diag(State(state): State<Arc<AppState>>) -> impl IntoResponse {
     }))
 }
 
+/// POST /api/stream/disconnect?ip=<mcast>&port=<udp>
+///
+/// Console “断开” action: tears down the live multicast group(s) for the
+/// address, closing every viewer's stream (pipes EOF) and releasing the IGMP
+/// join.
+pub async fn disconnect_group(
+    State(state): State<Arc<AppState>>,
+    Query(params): Query<HashMap<String, String>>,
+) -> impl IntoResponse {
+    let ip: Ipv4Addr = match params.get("ip").and_then(|v| v.parse().ok()) {
+        Some(v) => v,
+        None => {
+            return ApiResponse::<Value>::error_with_status(
+                StatusCode::BAD_REQUEST,
+                "Missing or invalid 'ip' parameter",
+            )
+            .into_response()
+        }
+    };
+    let port: u16 = match params.get("port").and_then(|v| v.parse().ok()) {
+        Some(v) => v,
+        None => {
+            return ApiResponse::<Value>::error_with_status(
+                StatusCode::BAD_REQUEST,
+                "Missing or invalid 'port' parameter",
+            )
+            .into_response()
+        }
+    };
+    let kicked = state.streaming_registry.kick_addr(ip, port);
+    ApiResponse::success(json!({
+        "kicked": kicked,
+        "ip": ip.to_string(),
+        "port": port,
+    }))
+    .into_response()
+}
+
 /// GET /api/channels - List all channels
 pub async fn list_channels(State(state): State<Arc<AppState>>) -> impl IntoResponse {
     let channels = state.channel_manager.read().await.get_channels().await;

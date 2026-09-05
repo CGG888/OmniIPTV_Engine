@@ -146,7 +146,8 @@ pub const HTML: &str = r##"<!DOCTYPE html>
   "use strict";
   var POLL_MS = 2000;
   var paused = false;
-  var prev = {};   // channelKey -> { ts, packets, bytes }
+  var prev = {};      // channelKey -> { ts, packets, bytes }
+  var openKeys = {};  // channelKey -> whether the subscriber detail is expanded
   var timer = null;
 
   var $ = function (id) { return document.getElementById(id); };
@@ -211,11 +212,12 @@ pub const HTML: &str = r##"<!DOCTYPE html>
         "</b> · " + (ch.channel.role === "active" ? "当前源" : "备份源") + "</div>";
     }
     if (subs.length === 0) {
-      return head + '<div class="subs">无客户端（等待播放器接入）</div>';
+      return head + '<div class="subs">客户端：无客户端（等待播放器接入）</div>';
     }
-    var html = head;
+    var html = head + '<div class="subs" style="margin-top:6px;font-weight:600">客户端（' +
+      subs.length + "）：</div>";
     subs.forEach(function (s) {
-      html += '<div class="subs"><span class="peer">' + esc(s.peer) +
+      html += '<div class="subs" style="padding-left:12px"><span class="peer">' + esc(s.peer) +
         "</span> · 接入 " + fmtDur(s.connected_secs) +
         (s.idle_secs > 3 ? " · 空闲 " + fmtDur(s.idle_secs) : "") + "</div>";
     });
@@ -258,9 +260,11 @@ pub const HTML: &str = r##"<!DOCTYPE html>
 
       var row = document.createElement("tr");
       row.className = "chan-click";
+      var isOpen = !!openKeys[key];
       row.innerHTML =
         "<td><b>" + esc(ch.multicast_ip) + ":" + ch.port + "</b>" +
-        (ch.interface ? '<div class="src-url">iface: ' + esc(ch.interface) + "</div>" : "") + "</td>" +
+        (ch.interface ? '<div class="src-url">iface: ' + esc(ch.interface) + "</div>" : "") +
+        '<div style="margin-top:4px"><button class="kickBtn" type="button" style="padding:2px 10px;font-size:12px;color:#fecaca;background:#7f1d1d;border:1px solid #991b1b;border-radius:6px;cursor:pointer">断开</button></div></td>' +
         "<td>" + chanNameCell(ch.channel) + "</td>" +
         "<td>" + badge(ch.lifecycle) + "</td>" +
         "<td>" + modeTxt(ch.mode) + "</td>" +
@@ -272,25 +276,37 @@ pub const HTML: &str = r##"<!DOCTYPE html>
 
       var detail = document.createElement("tr");
       detail.className = "detail-row";
-      detail.style.display = "none";
+      detail.style.display = isOpen ? "" : "none";
       var detailCell = document.createElement("td");
       detailCell.colSpan = 9;
       detailCell.innerHTML = buildDetail(ch);
       detail.appendChild(detailCell);
 
+      if (isOpen) row.style.background = "#16233c";
+
       row.addEventListener("click", function () {
         var show = detail.style.display === "none";
+        openKeys[key] = show;
         detail.style.display = show ? "" : "none";
         row.style.background = show ? "#16233c" : "";
       });
+
+      var kb = row.querySelector(".kickBtn");
+      if (kb) {
+        kb.addEventListener("click", function (ev) {
+          ev.stopPropagation();
+          kickGroup(ch.multicast_ip, ch.port, kb);
+        });
+      }
 
       body.appendChild(row);
       body.appendChild(detail);
       newRows[key] = true;
     });
 
-    // drop stale rate samples for channels that disappeared
+    // drop stale rate samples and expansion state for channels that left
     Object.keys(prev).forEach(function (k) { if (!newRows[k]) delete prev[k]; });
+    Object.keys(openKeys).forEach(function (k) { if (!newRows[k]) delete openKeys[k]; });
 
     $("subCount").textContent = "共 " + viewers + " 个播放客户端 / " + activeGroups + " 个活动频道";
     $("t-sub").querySelector(".val").textContent = viewers;
@@ -397,6 +413,23 @@ pub const HTML: &str = r##"<!DOCTYPE html>
     document.title = "OmniIPTV Engine · 连接状态 (" + fmtDur(srv.uptime_seconds || 0) + ")";
     renderChannels(st.channels || []);
     renderSources(d.channels || []);
+  }
+
+  // “断开”: kick all viewers of one multicast group (pipes EOF + IGMP leave).
+  function kickGroup(ip, port, btn) {
+    if (!confirm("确定断开该频道组 " + ip + ":" + port + " 的所有观看客户端？")) return;
+    var old = btn.textContent;
+    btn.disabled = true;
+    btn.textContent = "断开中…";
+    fetch("/api/stream/disconnect?ip=" + encodeURIComponent(ip) +
+      "&port=" + encodeURIComponent(port), { method: "POST" })
+      .then(function (r) { return r.json(); })
+      .then(function (j) {
+        if (!j || j.success !== true) throw new Error((j && j.error) || "操作失败");
+        load();
+      })
+      .catch(function (e) { alert("断开失败: " + e.message); })
+      .finally(function () { btn.disabled = false; btn.textContent = old; });
   }
 
   function load() {

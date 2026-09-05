@@ -303,6 +303,25 @@ impl ChannelRegistry {
         self.active_subs.load(Ordering::Relaxed)
     }
 
+    /// Tear down every live channel bound to the given multicast address
+    /// (console “断开” action): subscribers' pipes are closed, so the players
+    /// see EOF and the IGMP join is released. Returns the number of groups
+    /// kicked.
+    pub fn kick_addr(&self, ip: Ipv4Addr, port: u16) -> usize {
+        let targets: Vec<Arc<Channel>> = {
+            let map = self.channels.lock().unwrap();
+            map.iter()
+                .filter(|(k, _)| k.mcast_ip == ip && k.port == port)
+                .map(|(_, ch)| Arc::clone(ch))
+                .collect()
+        };
+        let n = targets.len();
+        for ch in targets {
+            channel_finish(&ch, "kicked by console");
+        }
+        n
+    }
+
     /// Point-in-time diagnostics snapshot of the whole registry (channels +
     /// counters + caps).
     ///

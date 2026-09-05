@@ -61,7 +61,7 @@ pub fn parse_multicast_addr(url: &str) -> Option<SourceAddr> {
     };
     // Cut any trailing query / fragment / whitespace after the port.
     let addr_part = candidate
-        .split(|c| c == '?' || c == '#' || c.is_ascii_whitespace())
+        .split(|c: char| c == '?' || c == '#' || c.is_ascii_whitespace())
         .next()
         .unwrap_or(candidate);
     let (ip_str, port_str) = addr_part.rsplit_once(':')?;
