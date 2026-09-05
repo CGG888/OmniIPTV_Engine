@@ -19,6 +19,7 @@
 use std::io;
 use std::os::fd::AsRawFd;
 use std::ptr;
+use tokio::io::AsyncWriteExt;
 use tokio::net::{TcpStream, UdpSocket};
 use tracing::{debug, error, info};
 
@@ -204,9 +205,9 @@ pub async fn forward_udp_to_tcp_spawn(
     tcp_stream: TcpStream,
     strip_rtp: bool,
 ) {
-    // Convert tokio sockets to std equivalents for use in blocking thread
-    let udp_std = udp_socket.into_std();
-    let tcp_std = tcp_stream.into_std();
+    // Convert tokio sockets to std equivalents — into_std() returns Result
+    let udp_std = udp_socket.into_std().expect("failed to convert UDP socket to std");
+    let tcp_std = tcp_stream.into_std().expect("failed to convert TCP socket to std");
 
     // Run blocking splice in thread pool — this won't block the tokio reactor
     let _ = tokio::task::spawn_blocking(move || {
