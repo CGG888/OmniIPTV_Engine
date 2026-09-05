@@ -3,6 +3,7 @@
 //! Handles creation and lifecycle management of UDP sockets that join
 //! IGMP multicast groups for receiving IPTV streams.
 
+use std::ffi::CStr;
 use std::net::Ipv4Addr;
 use tokio::net::UdpSocket;
 use tracing::{info, warn, error};
@@ -12,46 +13,52 @@ use crate::Error;
 
 /// Resolve a network interface name (e.g. "eth2") to its IPv4 address.
 /// Falls back to `INADDR_ANY` if the interface has no IPv4 address or an error occurs.
+/// Uses getifaddrs to enumerate all interfaces, which works even for VLAN sub-interfaces.
 fn get_interface_ip(iface_name: &str) -> libc::in_addr_t {
-    // # Safety: ifreq is POD (plain old data), zeroed-init is valid.
-    let mut ifr: libc::ifreq = unsafe { std::mem::zeroed() };
+    // # Safety: getifaddrs allocates with malloc, we free with freeifaddrs
+    let mut addrs: *mut libc::ifaddrs = std::ptr::null_mut();
+    if unsafe { libc::getifaddrs(&mut addrs) } != 0 {
+        warn!("getifaddrs failed: {}", std::io::Error::last_os_error());
+        return libc::INADDR_ANY;
+    }
 
-    // Copy interface name into ifr.ifr_name (up to IFNAMSIZ-1 bytes)
-    let name_bytes = iface_name.as_bytes();
-    let copy_len = name_bytes.len().min(libc::IFNAMSIZ as usize - 1);
-    unsafe {
-        std::ptr::copy_nonoverlapping(
-            name_bytes.as_ptr(),
-            ifr.ifr_name.as_mut_ptr() as *mut u8,
-            copy_len,
+    let mut result = libc::INADDR_ANY;
+    let mut exact_match = false;
+
+    // Safety: addrs is valid or NULL; we iterate and free below
+    let mut cur = unsafe { addrs };
+    while !cur.is_null() {
+        let ifaddr = unsafe { &*cur };
+        // Get interface name (ifa_name is a NUL-terminated C string)
+        let name = unsafe { CStr::from_ptr(ifaddr.ifa_name) }
+            .to_string_lossy();
+
+        // Check if this is the interface we're looking for
+        if name == iface_name {
+            // ifa_addr can be null for point-to-point interfaces; skip those
+            if !ifaddr.ifa_addr.is_null() {
+                let addr = unsafe { &*(ifaddr.ifa_addr as *const libc::sockaddr_in) };
+                if addr.sin_family == libc::AF_INET as libc::sa_family_t {
+                    result = addr.sin_addr.s_addr;
+                    exact_match = true;
+                    break;
+                }
+            }
+        }
+        cur = unsafe { (*cur).ifa_next };
+    }
+
+    unsafe { libc::freeifaddrs(addrs) };
+
+    if !exact_match {
+        warn!(
+            "Interface '{}' not found or has no IPv4 address; \
+             falling back to INADDR_ANY. Verify multicast_interface matches \
+             the interface that actually receives IPTV multicast.",
+            iface_name
         );
     }
-
-    // Open a temporary datagram socket just for the ioctl
-    let sock = unsafe { libc::socket(libc::AF_INET, libc::SOCK_DGRAM, 0) };
-    if sock < 0 {
-        return libc::INADDR_ANY;
-    }
-
-    // SIOCGIFADDR returns the address of the interface in ifr.ifr_addr
-    let ret = unsafe {
-        libc::ioctl(sock, libc::SIOCGIFADDR as libc::c_int, &mut ifr as *mut _ as *mut libc::c_void)
-    };
-
-    // # Safety: close() is always safe even on invalid fd
-    unsafe { libc::close(sock) };
-
-    if ret < 0 {
-        warn!("SIOCGIFADDR failed for interface '{}': {}", iface_name, std::io::Error::last_os_error());
-        return libc::INADDR_ANY;
-    }
-
-    // ifr.ifr_addr is stored in ifr_ifru union; cast to sockaddr_in to get sin_addr
-    // # Safety: SIOCGIFADDR filled a sockaddr_in into ifr_ifru, this cast is valid
-    let sin_addr = unsafe {
-        &(*(&ifr.ifr_ifru as *const _ as *const libc::sockaddr_in)).sin_addr
-    };
-    sin_addr.s_addr
+    result
 }
 
 /// Creates a UDP socket and joins the specified IGMP multicast group.
@@ -133,7 +140,18 @@ pub fn create_multicast_socket(config: &MulticastConfig) -> crate::Result<UdpSoc
         // the default interface, which may not be the one receiving the multicast stream.
         let iface_ip = config.interface_name
             .as_ref()
-            .map(|n| get_interface_ip(n))
+            .map(|n| {
+                let ip = get_interface_ip(n);
+                if ip == libc::INADDR_ANY {
+                    warn!(
+                        "SIOCGIFADDR failed for interface '{}' (no IPv4 address or does not exist); \
+                         falling back to INADDR_ANY. Verify multicast_interface in config matches \
+                         the interface that receives IPTV multicast (e.g. eth2, br-lan, etc.)",
+                        n
+                    );
+                }
+                ip
+            })
             .unwrap_or(libc::INADDR_ANY);
         mreq.imr_interface.s_addr = iface_ip;
 
