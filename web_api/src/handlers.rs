@@ -152,6 +152,19 @@ pub async fn get_diag(State(state): State<Arc<AppState>>) -> impl IntoResponse {
         .map(|(c, _)| (c.id, c.name.clone()))
         .collect();
 
+    // channel number -> (group, logo) metadata from the DB (console display).
+    let meta_rows: Vec<(i64, Option<String>, Option<String>)> = sqlx::query_as(
+        "SELECT number, group_name, logo FROM logical_channels",
+    )
+    .fetch_all(&state.db)
+    .await
+    .unwrap_or_default();
+    let meta_by_number: std::collections::HashMap<i64, (Option<String>, Option<String>)> =
+        meta_rows
+            .into_iter()
+            .map(|(n, g, l)| (n, (g, l)))
+            .collect();
+
     let streaming_channels: Vec<Value> = streaming
         .channels
         .iter()
@@ -221,10 +234,13 @@ pub async fn get_diag(State(state): State<Arc<AppState>>) -> impl IntoResponse {
                     })
                 })
                 .unwrap_or(c.active_source);
+            let meta = meta_by_number.get(&(c.id as i64));
             json!({
                 "id": c.id,
                 "name": c.name.clone(),
                 "active_source": eff_active,
+                "group": meta.and_then(|m| m.0.clone()),
+                "logo": meta.and_then(|m| m.1.clone()),
                 "sources": c
                     .sources
                     .iter()
@@ -1047,6 +1063,8 @@ async fn run_m3u_import(state: &Arc<AppState>, entries: Vec<ParsedM3uEntry>) -> 
     // Group URL lines by channel identity (first-seen order preserved).
     let mut names: Vec<String> = Vec::new();
     let mut tvg_ids: Vec<Option<String>> = Vec::new();
+    let mut group_names: Vec<Option<String>> = Vec::new();
+    let mut logos: Vec<Option<String>> = Vec::new();
     let mut url_sets: Vec<Vec<String>> = Vec::new();
     let mut index: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
 
@@ -1080,6 +1098,8 @@ async fn run_m3u_import(state: &Arc<AppState>, entries: Vec<ParsedM3uEntry>) -> 
                 index.insert(key.clone(), names.len());
                 names.push(entry.name.clone());
                 tvg_ids.push(entry.tvg_id.clone());
+                group_names.push(entry.group.clone());
+                logos.push(entry.logo.clone());
                 url_sets.push(Vec::new());
                 names.len() - 1
             }
@@ -1124,20 +1144,24 @@ async fn run_m3u_import(state: &Arc<AppState>, entries: Vec<ParsedM3uEntry>) -> 
         let sources_json = serde_json::to_string(&source_objs).unwrap_or_else(|_| "[]".to_string());
 
         let insert = sqlx::query(
-            r#"INSERT INTO logical_channels (channel_id, name, number, epg_channel_id, sources, active_source)
-               VALUES (?, ?, ?, ?, ?, 0)
+            r#"INSERT INTO logical_channels (channel_id, name, number, epg_channel_id, sources, active_source, group_name, logo)
+               VALUES (?, ?, ?, ?, ?, 0, ?, ?)
                ON CONFLICT(channel_id) DO UPDATE SET
                  name = excluded.name,
                  number = excluded.number,
                  epg_channel_id = excluded.epg_channel_id,
                  sources = excluded.sources,
-                 active_source = 0"#,
+                 active_source = 0,
+                 group_name = excluded.group_name,
+                 logo = excluded.logo"#,
         )
         .bind(&channel_id)
         .bind(&name)
         .bind(number as i64)
         .bind(tvg_ids[i].clone())
         .bind(&sources_json)
+        .bind(group_names[i].clone())
+        .bind(logos[i].clone())
         .execute(&state.db)
         .await;
 
@@ -1211,6 +1235,83 @@ pub async fn delete_channel(
             "Channel not found",
         ),
     }
+}
+
+/// PATCH /api/channels/:id/meta - edit channel display metadata
+///
+/// JSON fields (all optional): `name` (non-empty), `group` (string or null to
+/// clear), `logo` (string or null to clear). Persisted to the DB; `name` also
+/// updates the in-memory channel.
+pub async fn update_channel_meta(
+    State(state): State<Arc<AppState>>,
+    Path(channel_id): Path<u32>,
+    Json(payload): Json<Value>,
+) -> impl IntoResponse {
+    let num = channel_id as i64;
+    let mut ok_name = true;
+
+    if let Some(name) = payload.get("name").and_then(|v| v.as_str()) {
+        let name = name.trim();
+        if name.is_empty() {
+            return ApiResponse::<Value>::error_with_status(
+                StatusCode::BAD_REQUEST,
+                "name must not be empty",
+            )
+            .into_response();
+        }
+        if sqlx::query("UPDATE logical_channels SET name = ? WHERE number = ?")
+            .bind(name)
+            .bind(num)
+            .execute(&state.db)
+            .await
+            .map(|r| r.rows_affected() > 0)
+            .unwrap_or(false)
+        {
+            state
+                .channel_manager
+                .write()
+                .await
+                .rename_channel(channel_id, name.to_string())
+                .await;
+        } else {
+            ok_name = false;
+        }
+    }
+
+    let mut ok_meta = true;
+    for (field, dbcol) in [("group", "group_name"), ("logo", "logo")] {
+        if payload.get(field).is_some() {
+            let val: Option<String> = payload
+                .get(field)
+                .and_then(|v| v.as_str())
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty());
+            let q = format!(
+                "UPDATE logical_channels SET {} = ? WHERE number = ?",
+                dbcol
+            );
+            if !sqlx::query(&q)
+                .bind(val)
+                .bind(num)
+                .execute(&state.db)
+                .await
+                .map(|r| r.rows_affected() > 0)
+                .unwrap_or(false)
+            {
+                ok_meta = false;
+            }
+        }
+    }
+
+    if !ok_name || !ok_meta {
+        return ApiResponse::<Value>::error_with_status(
+            StatusCode::NOT_FOUND,
+            "Channel not found",
+        )
+        .into_response();
+    }
+
+    ApiResponse::success(json!({ "updated": true, "id": channel_id })).into_response()
 }
 
 /// GET /console - standalone control page (M3U import / channel management)

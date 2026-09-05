@@ -163,6 +163,25 @@ pub async fn run_migrations(pool: &Pool<Sqlite>) -> Result<(), sqlx::Error> {
     .execute(pool)
     .await?;
 
+    // Channel metadata for the console: display group and logo URL.
+    // SQLite has no "ADD COLUMN IF NOT EXISTS", so inspect the table first.
+    let cols: Vec<String> = sqlx::query_scalar::<_, String>(
+        "SELECT name FROM pragma_table_info('logical_channels')",
+    )
+    .fetch_all(pool)
+    .await
+    .unwrap_or_default();
+    if !cols.iter().any(|c| c == "group_name") {
+        sqlx::query("ALTER TABLE logical_channels ADD COLUMN group_name TEXT")
+            .execute(pool)
+            .await?;
+    }
+    if !cols.iter().any(|c| c == "logo") {
+        sqlx::query("ALTER TABLE logical_channels ADD COLUMN logo TEXT")
+            .execute(pool)
+            .await?;
+    }
+
     info!("Database migrations completed");
     Ok(())
 }

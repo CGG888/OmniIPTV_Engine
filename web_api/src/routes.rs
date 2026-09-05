@@ -35,7 +35,9 @@ pub fn create_router(state: Arc<AppState>) -> Router {
         .route("/channels", get(handlers::list_channels))
         .route(
             "/channels/:id",
-            get(handlers::get_channel).delete(handlers::delete_channel),
+            get(handlers::get_channel)
+                .delete(handlers::delete_channel)
+                .patch(handlers::update_channel_meta),
         )
         .route("/channels/:id/stream", get(handlers::get_stream_url))
         .route("/channels/:id/switch", post(handlers::switch_source))

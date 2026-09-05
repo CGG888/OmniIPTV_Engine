@@ -95,6 +95,12 @@ pub const HTML: &str = r##"<!DOCTYPE html>
     background: #cbd5e1; border-radius: 50%; transition: transform .2s; }
   .switch input:checked + span { background: #2563eb; }
   .switch input:checked + span:before { transform: translateX(20px); }
+  .logo-box { position: relative; width: 40px; height: 40px; flex: 0 0 auto;
+    border-radius: 8px; overflow: hidden; background: #1e293b; display: inline-flex;
+    align-items: center; justify-content: center; }
+  .logo-img { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: contain; }
+  .logo-letter { color: #94a3b8; font-size: 18px; font-weight: 700; }
+  .grp-badge { color: #60a5fa; font-size: 12px; margin-left: 6px; }
 </style>
 </head>
 <body>
@@ -153,14 +159,39 @@ pub const HTML: &str = r##"<!DOCTYPE html>
   <!-- ============ Channels ============ -->
   <section class="pane" id="pane-channels">
     <div class="panel">
-      <div class="row" style="padding:12px 16px;gap:12px">
-        <input type="text" id="chSearch" placeholder="搜索频道名称…" style="max-width:340px">
-        <span class="note" id="chStat"></span>
+      <div class="row" style="padding:12px 16px;gap:12px;flex-wrap:wrap">
+        <input type="text" id="chSearch" placeholder="搜索频道名称…" style="max-width:300px">
+        <select id="grpSel" title="按分组过滤" style="background:#0b1526;color:#e2e8f0;border:1px solid #334155;border-radius:6px;padding:8px 10px;font-size:13px;max-width:220px">
+          <option value="__all">全部分组</option>
+        </select>
+        <button id="pgPrev" type="button" style="padding:4px 12px">上一页</button>
+        <span class="note" id="pgInfo">-</span>
+        <button id="pgNext" type="button" style="padding:4px 12px">下一页</button>
+        <span class="note" id="chStat" style="margin-left:auto"></span>
       </div>
       <div id="chBody"></div>
       <div id="chEmpty" class="empty" style="display:none">暂无频道 —— 请先到「M3U 导入」导入列表</div>
     </div>
   </section>
+
+  <!-- Channel metadata editor modal -->
+  <div id="metaModal" style="display:none;position:fixed;inset:0;background:rgba(2,6,23,.72);z-index:50;align-items:center;justify-content:center">
+    <div class="panel" style="width:min(480px,92vw);margin:0">
+      <h2>编辑频道信息</h2>
+      <div style="padding:14px 16px">
+        <label style="display:block;color:#94a3b8;font-size:12px;margin:8px 0 4px">频道名称</label>
+        <input type="text" id="mName" style="width:100%">
+        <label style="display:block;color:#94a3b8;font-size:12px;margin:8px 0 4px">分组 (group-title，留空清除)</label>
+        <input type="text" id="mGroup" style="width:100%">
+        <label style="display:block;color:#94a3b8;font-size:12px;margin:8px 0 4px">台标 URL (留空清除)</label>
+        <input type="text" id="mLogo" style="width:100%">
+        <div class="row" style="margin-top:16px;justify-content:flex-end">
+          <button id="mCancel" type="button">取消</button>
+          <button id="mSave" class="primary" type="button">保存</button>
+        </div>
+      </div>
+    </div>
+  </div>
 
   <!-- ============ Import ============ -->
   <section class="pane" id="pane-import">
@@ -311,6 +342,12 @@ pub const HTML: &str = r##"<!DOCTYPE html>
   // Multi-source expansion state per channel (kept across re-renders).
   var expandedIds = {};
 
+  // Channel list browsing state (group filter / paging).
+  var curGroup = "__all";
+  var curPage = 1;
+  var PAGE_SIZE = 100;
+  var editCid = null;
+
   // Live viewing sessions that belong to logical channel `chId`, matched via
   // the /api/diag channel tag on each active multicast group.
   function sessionInfo(chId) {
@@ -341,18 +378,100 @@ pub const HTML: &str = r##"<!DOCTYPE html>
     return m ? m[1] + ":" + m[2] : null;
   }
 
+  // ---- group filter, paging and logo helpers ----
+  function buildGroupOptions(list) {
+    var sel = $("grpSel");
+    var want = curGroup;
+    var seen = {};
+    list.forEach(function (c) { if (c.group) seen[c.group] = 1; });
+    var hasNone = list.some(function (c) { return !c.group; });
+    var html = '<option value="__all">全部分组</option>';
+    if (hasNone) html += '<option value="__none">未分组</option>';
+    Object.keys(seen).sort().forEach(function (g) {
+      html += '<option value="' + esc(g) + '">' + esc(g) + "</option>";
+    });
+    sel.innerHTML = html;
+    var ok = want === "__all" || (want === "__none" ? hasNone : seen[want]);
+    sel.value = ok ? want : "__all";
+    curGroup = sel.value;
+  }
+
+  function logoHtml(name, logo) {
+    var letter = String(name || "?").trim().charAt(0) || "?";
+    var img = logo
+      ? '<img class="logo-img" src="' + esc(logo) + '" alt="" onerror="this.remove()">'
+      : "";
+    return '<span class="logo-box">' + img +
+      '<span class="logo-letter">' + esc(letter) + "</span></span>";
+  }
+
+  function openMeta(c) {
+    editCid = c.id;
+    $("mName").value = c.name || "";
+    $("mGroup").value = c.group || "";
+    $("mLogo").value = c.logo || "";
+    $("metaModal").style.display = "flex";
+  }
+  function closeMeta() {
+    $("metaModal").style.display = "none";
+    editCid = null;
+  }
+  function saveMeta() {
+    var name = ($("mName").value || "").trim();
+    if (!name) { alert("频道名称不能为空"); return; }
+    var btn = $("mSave");
+    btn.disabled = true;
+    fetch("/api/channels/" + editCid + "/meta", {
+      method: "PATCH",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        name: name,
+        group: $("mGroup").value.trim(),
+        logo: $("mLogo").value.trim(),
+      }),
+    })
+      .then(function (r) { return r.json(); })
+      .then(function (j) {
+        if (!j || j.success !== true) throw new Error((j && j.error) || "保存失败");
+        closeMeta();
+        loadDiag(function () { renderChannels(); });
+      })
+      .catch(function (e) { alert("保存失败: " + e.message); })
+      .finally(function () { btn.disabled = false; });
+  }
+
   function renderChannels() {
     var body = $("chBody");
     body.innerHTML = "";
     var list = (diag && diag.channels) || [];
+    buildGroupOptions(list);
+
     var q = ($("chSearch").value || "").trim().toLowerCase();
-    var filtered = q ? list.filter(function (c) { return String(c.name).toLowerCase().indexOf(q) >= 0; }) : list;
-    $("chStat").textContent = "共 " + list.length + " 个频道" + (q ? "（筛选后 " + filtered.length + "）" : "");
+    var base = q
+      ? list.filter(function (c) { return String(c.name).toLowerCase().indexOf(q) >= 0; })
+      : list.slice();
+    if (curGroup === "__none") {
+      base = base.filter(function (c) { return !c.group; });
+    } else if (curGroup !== "__all") {
+      base = base.filter(function (c) { return c.group === curGroup; });
+    }
     $("chEmpty").style.display = list.length ? "none" : "block";
-    if (!filtered.length) {
-      body.innerHTML = '<div class="empty">无匹配频道</div>';
+
+    if (!base.length) {
+      body.innerHTML = '<div class="empty">' +
+        (list.length ? "该分组下无匹配频道" : "暂无频道 —— 请先到「M3U 导入」导入列表") + "</div>";
+      $("chStat").textContent = "共 " + list.length + " 个频道";
+      $("pgInfo").textContent = "-";
       return;
     }
+
+    var pages = Math.max(1, Math.ceil(base.length / PAGE_SIZE));
+    if (curPage > pages) curPage = pages;
+    if (curPage < 1) curPage = 1;
+    var start = (curPage - 1) * PAGE_SIZE;
+    var slice = base.slice(start, start + PAGE_SIZE);
+    $("pgInfo").textContent = curPage + " / " + pages + " 页";
+    $("chStat").textContent = "共 " + list.length + " 个频道 · 筛选 " + base.length + " 个";
 
     // multicast addr -> current viewer count (any channel, from /api/diag).
     var online = {};
@@ -361,7 +480,7 @@ pub const HTML: &str = r##"<!DOCTYPE html>
       if (n > 0) online[sg.multicast_ip + ":" + sg.port] = n;
     });
 
-    filtered.forEach(function (c) {
+    slice.forEach(function (c) {
       var srcs = c.sources || [];
       var activeIdx = c.active_source != null ? c.active_source : 0;
       if (activeIdx < 0 || activeIdx >= srcs.length) activeIdx = 0;
@@ -379,10 +498,13 @@ pub const HTML: &str = r##"<!DOCTYPE html>
       head.style.padding = "12px 16px";
       head.innerHTML =
         '<div class="chan-head">' +
+        logoHtml(c.name, c.logo) +
         '<span class="name">' + esc(c.name) + "</span>" +
+        (c.group ? '<span class="grp-badge">[' + esc(c.group) + "]</span>" : "") +
         '<span class="id">#' + (c.id != null ? c.id : "-") + " · " + srcs.length + " 个源</span>" +
         cbBadge +
         '<span class="ops">' +
+        '<button class="btnEdit" type="button">编辑</button>' +
         '<button class="btnSwitch" type="button">切换源</button>' +
         '<button class="btnDelete danger" type="button">删除</button>' +
         "</span></div>";
@@ -422,6 +544,9 @@ pub const HTML: &str = r##"<!DOCTYPE html>
       }
       body.appendChild(box);
 
+      head.querySelector(".btnEdit").addEventListener("click", function () {
+        openMeta(c);
+      });
       head.querySelector(".btnSwitch").addEventListener("click", function () {
         switchSource(c.id, head.querySelector(".btnSwitch"));
       });
@@ -479,8 +604,26 @@ pub const HTML: &str = r##"<!DOCTYPE html>
   }
 
   $("chSearch").addEventListener("input", function () {
+    curPage = 1;
     if (diag) renderChannels();
   });
+  $("grpSel").addEventListener("change", function () {
+    curGroup = this.value;
+    curPage = 1;
+    if (diag) renderChannels();
+  });
+  $("pgPrev").addEventListener("click", function () {
+    if (curPage > 1) { curPage -= 1; renderChannels(); }
+  });
+  $("pgNext").addEventListener("click", function () {
+    curPage += 1;
+    renderChannels();
+  });
+  $("mCancel").addEventListener("click", closeMeta);
+  $("metaModal").addEventListener("click", function (ev) {
+    if (ev.target === $("metaModal")) closeMeta();
+  });
+  $("mSave").addEventListener("click", saveMeta);
 
   // ---------- settings ----------
   function loadSettingsUI() {

@@ -325,6 +325,18 @@ impl FailoverOrchestrator {
             .collect()
     }
 
+    /// Rename a channel (console metadata edit). Returns whether it existed.
+    pub async fn rename_channel(&self, channel_id: u32, name: String) -> bool {
+        let mut channels = self.channels.write().await;
+        match channels.iter_mut().find(|c| c.id == channel_id) {
+            Some(c) => {
+                c.name = name;
+                true
+            }
+            None => false,
+        }
+    }
+
     /// Switch to next available source
     pub async fn switch_to_next_backup(&self, channel_id: u32) -> Option<bool> {
         // Check circuit breaker
