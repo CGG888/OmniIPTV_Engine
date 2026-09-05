@@ -129,11 +129,12 @@ pub const HTML: &str = r##"<!DOCTYPE html>
     <h2>逻辑频道 · 源健康与熔断器 <span class="count" id="srcCount"></span></h2>
     <table>
       <thead>
-        <tr><th>频道</th><th>当前源</th><th>源健康</th><th>熔断器</th></tr>
+        <tr><th>频道</th><th>异常源 / 状态</th><th>熔断器</th></tr>
       </thead>
       <tbody id="srcBody"></tbody>
     </table>
-    <div id="srcEmpty" class="empty" style="display:none">暂无频道数据（可先通过控制台导入 M3U）</div>
+    <div id="srcEmpty" class="empty" style="display:none">暂无频道数据（可先通过 /console 导入 M3U）</div>
+    <div class="counters"><span>完整频道与源管理请使用 <a href="/console" style="color:#60a5fa">/console 控制台</a></span></div>
   </section>
 
   <footer>数据每 2 秒刷新 · OmniIPTV Engine /api/diag</footer>
@@ -279,32 +280,77 @@ pub const HTML: &str = r##"<!DOCTYPE html>
     $("t-sub").classList.toggle("warn", viewers >= 0 && list.length > 0 && viewers === 0);
   }
 
+  // Channels health panel: summary + issues only — never the full list.
+  // Full channel/source browsing and management lives on /console.
+  function isSrcIssue(h) {
+    return h === "failed" ||
+      (h && typeof h.degraded === "number" && h.degraded > 0);
+  }
+
   function renderSources(list) {
     var body = $("srcBody");
     body.innerHTML = "";
-    $("srcEmpty").style.display = list.length ? "none" : "block";
-    $("srcCount").textContent = list.length ? "共 " + list.length + " 个频道" : "";
+    if (!list.length) {
+      $("srcEmpty").style.display = "block";
+      $("srcCount").textContent = "";
+      return;
+    }
+    $("srcEmpty").style.display = "none";
 
+    var total = list.length, multi = 0, issues = [];
     list.forEach(function (c) {
-      var row = document.createElement("tr");
-      var srcCells = (c.sources || []).map(function (s) {
-        return '<div class="src-line">' + healthBadge(s.health) +
-          "<span>" + esc(s.name || ("源 " + s.id)) + "</span>" +
-          '<span class="src-url">' + esc(s.url) + "</span></div>";
-      }).join("");
-      var cur = c.active_source + 1;
+      var srcs = c.sources || [];
+      if (srcs.length > 1) multi += 1;
       var cb = c.circuit || {};
-      var cbHtml = cb.open
-        ? '<span class="badge b-red">熔断中 (失败 ' + (cb.failures || 0) + ")</span>"
-        : '<span class="badge b-green">正常</span>' +
-          (cb.failures ? " <span class='badge b-amber'>失败 " + cb.failures + "</span>" : "");
+      var bad = [];
+      srcs.forEach(function (s, i) {
+        if (isSrcIssue(s.health)) bad.push({ n: i + 1, h: s.health });
+      });
+      var noActive = srcs.length === 0 ||
+        (typeof c.active_source === "number" && c.active_source >= srcs.length);
+      if (cb.open || bad.length > 0 || noActive) {
+        issues.push({ c: c, cb: cb, bad: bad, noActive: noActive });
+      }
+    });
+    $("srcCount").textContent =
+      "共 " + total + " 频道 · " + multi + " 多源 · " + issues.length + " 异常";
+
+    if (!issues.length) {
+      var ok = document.createElement("tr");
+      ok.innerHTML = '<td colspan="3" class="empty">全部源健康正常，无熔断频道</td>';
+      body.appendChild(ok);
+      return;
+    }
+
+    var MAX_ROWS = 60;
+    issues.slice(0, MAX_ROWS).forEach(function (it) {
+      var c = it.c;
+      var row = document.createElement("tr");
+      var cells = it.bad.map(function (b) {
+        return '<span class="badge b-amber">源 ' + b.n + "</span> " + healthBadge(b.h);
+      }).join(" ");
+      if (it.noActive) {
+        cells += ' <span class="badge b-red">无有效当前源</span>';
+      }
+      if (!cells) cells = '<span class="badge b-green">源健康</span>';
+      var cbHtml = it.cb.open
+        ? '<span class="badge b-red">熔断中 (失败 ' + (it.cb.failures || 0) + ")</span>"
+        : (it.cb.failures
+            ? '<span class="badge b-amber">失败 ' + it.cb.failures + "</span>"
+            : '<span class="badge b-green">正常</span>');
       row.innerHTML =
-        "<td><b>" + esc(c.name) + "</b><div class='src-url'>#" + (c.id || "-") + "</div></td>" +
-        "<td>源 " + cur + "</td>" +
-        "<td>" + srcCells + "</td>" +
+        "<td><b>" + esc(c.name) + "</b> <span class='badge b-gray'>#" +
+          (c.id != null ? c.id : "-") + "</span></td>" +
+        "<td>" + cells + "</td>" +
         "<td>" + cbHtml + "</td>";
       body.appendChild(row);
     });
+    if (issues.length > MAX_ROWS) {
+      var more = document.createElement("tr");
+      more.innerHTML = '<td colspan="3" class="empty">… 以及其余 ' +
+        (issues.length - MAX_ROWS) + " 个异常频道（详见 /console）</td>";
+      body.appendChild(more);
+    }
   }
 
   function render(d) {
