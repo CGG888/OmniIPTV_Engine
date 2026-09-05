@@ -61,11 +61,15 @@ pub fn create_multicast_socket(config: &MulticastConfig) -> crate::Result<UdpSoc
             // Non-fatal, continue
         }
 
-        // 4. Bind to multicast address:port
+        // 4. Bind to INADDR_ANY:port — NOT the multicast IP.
+        // Binding to the multicast IP directly can cause the kernel to drop
+        // packets when the source address doesn't exactly match (which is common
+        // with IPTV streams where the光猫 may send from a different source IP).
+        // Standard IPTV tools (rtp2httpd, udpxy) all bind to INADDR_ANY.
         let mut bind_sin: libc::sockaddr_in = unsafe { std::mem::zeroed() };
         bind_sin.sin_family = libc::AF_INET as libc::sa_family_t;
         bind_sin.sin_port = config.port.to_be();
-        bind_sin.sin_addr.s_addr = u32::from(config.multicast_ip).to_be();
+        bind_sin.sin_addr.s_addr = libc::INADDR_ANY;
 
         let ret = unsafe {
             libc::bind(
@@ -76,7 +80,7 @@ pub fn create_multicast_socket(config: &MulticastConfig) -> crate::Result<UdpSoc
         };
         if ret < 0 {
             let err = std::io::Error::last_os_error();
-            error!("bind to {}:{} failed: {}", config.multicast_ip, config.port, err);
+            error!("bind to *:{} failed: {}", config.port, err);
             return Err(Error::SocketConfig(err.to_string()));
         }
 
