@@ -17,12 +17,8 @@
 //! China ISP streams are overwhelmingly raw TS (no RTP), so the fast path is zero-copy.
 
 use std::io;
-use std::os::fd::{AsRawFd, FromRawFd, IntoRawFd};
-use std::os::unix::net::UnixStream;
-use std::process;
+use std::os::fd::{AsRawFd, FromRawFd};
 use std::ptr;
-use tokio::io::AsyncWriteExt;
-use tokio::net::{TcpStream, UdpSocket};
 use tracing::{debug, error, info};
 
 /// HTTP response headers for MPEG-TS streaming.
@@ -99,13 +95,14 @@ pub async fn forward_udp_to_tcp(
             }
 
             // Check if this looks like an RTP packet (version=2, payload type != 0)
-            let header_len = if rtp_buf[0] & 0xC0 == 0x80 && (rtp_buf[1] & 0x7F) != 0 {
+            let header_len: usize = if rtp_buf[0] & 0xC0 == 0x80 && (rtp_buf[1] & 0x7F) != 0 {
                 12
             } else {
                 0
             };
 
-            let payload_len = n - header_len;
+            let n_usize = n as usize;
+            let payload_len = n_usize - header_len;
             if payload_len == 0 {
                 continue;
             }
@@ -206,25 +203,18 @@ pub async fn forward_udp_to_tcp_spawn(
     tcp_stream: TcpStream,
     strip_rtp: bool,
 ) {
-    let udp_fd = udp_socket.as_raw_fd();
-    let tcp_fd = tcp_stream.as_raw_fd();
-
-    // Convert tokio sockets to owned fds so we can move them into the blocking thread
-    let udp_owned = tokio::net::UdpSocket::from_std(
-        std::net::UdpSocket::from_raw_fd(udp_fd)
-    ).unwrap();
-    let tcp_owned = tokio::net::TcpStream::from_std(
-        std::net::TcpStream::from_raw_fd(tcp_fd)
-    ).unwrap();
+    // Convert tokio sockets to std equivalents for use in blocking thread
+    let udp_std = udp_socket.into_std();
+    let tcp_std = tcp_stream.into_std();
 
     // Run blocking splice in thread pool — this won't block the tokio reactor
     let _ = tokio::task::spawn_blocking(move || {
+        use std::io::Write;
         // Re-write HTTP header in the blocking context
-        let mut tcp = std::net::TcpStream::from_raw_fd(tcp_owned.into_raw_fd());
+        let mut tcp = tcp_std;
         let _ = tcp.write_all(TS_HTTP_HEADER);
         let _ = tcp.flush();
 
-        let udp_std = std::net::UdpSocket::from_raw_fd(udp_owned.into_raw_fd());
         let _ = run_splice_forward(udp_std, tcp, strip_rtp);
     }).await;
 }
