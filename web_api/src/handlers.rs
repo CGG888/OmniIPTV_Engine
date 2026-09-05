@@ -547,6 +547,19 @@ pub async fn switch_source(
     State(state): State<Arc<AppState>>,
     Path(channel_id): Path<u32>,
 ) -> impl IntoResponse {
+    // Remember the multicast address viewers are currently on (the old active
+    // source), so after the switch we can disconnect them and let them
+    // reconnect to the new source.
+    let old_active = {
+        let cm = state.channel_manager.read().await;
+        cm.get_channels()
+            .await
+            .iter()
+            .find(|c| c.id == channel_id)
+            .and_then(|c| c.get_active_source())
+            .and_then(|s| omni_core_network::parse_multicast_addr(&s.url))
+    };
+
     let switched = state
         .channel_manager
         .write()
@@ -555,9 +568,23 @@ pub async fn switch_source(
         .await;
 
     // The active source changed — rebuild the admission policy so the front
-    // server allows joins of the new source and redirects the old one away.
+    // server allows joins of the new source and redirects the old one away,
+    // then kick viewers still streaming the old source (they reconnect and are
+    // 302-redirected onto the new active source).
     if switched == Some(true) {
         state.refresh_policy().await;
+        if let Some(old) = old_active {
+            let kicked = state.streaming_registry.kick_addr(old.multicast_ip, old.port);
+            if kicked > 0 {
+                tracing::info!(
+                    "channel {} switched; disconnected {} group(s) still on old source {}:{}",
+                    channel_id,
+                    kicked,
+                    old.multicast_ip,
+                    old.port
+                );
+            }
+        }
     }
 
     match switched {
