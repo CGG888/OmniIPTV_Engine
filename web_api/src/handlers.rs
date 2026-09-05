@@ -341,8 +341,16 @@ fn stream_multicast_udp_with_fcc(udp_socket: tokio::net::UdpSocket, fcc_burst: O
         let mut buf = vec![0u8; 65536];
         loop {
             match socket.recv_from(&mut buf).await {
+                // Empty packet (0 bytes) - UDP allows this, skip and wait for real data
                 Ok((0, _)) => continue,
-                Err(_) => return None,
+                // EAGAIN/EWOULDBLOCK means no data yet, keep polling
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => continue,
+                // Real error - end the stream
+                Err(e) => {
+                    tracing::warn!("UDP recv error: {}, ending stream", e);
+                    return None;
+                }
+                // Data packet - auto-detect RTP header
                 Ok((n, _)) => {
                     let header_len = if n >= 12 && (buf[0] & 0xC0) == 0x80 { 12 } else { 0 };
                     let data = &buf[header_len..n];
@@ -669,8 +677,8 @@ fn stream_http_response(tcp: tokio::net::TcpStream) -> axum::body::Body {
 /// Turn a joined multicast UDP socket into an MPEG-TS HTTP response body.
 ///
 /// Shared by `/stream/:id` and `/rtp/:addr`: reads datagrams and forwards the
-/// TS payload, skipping empty packets, retrying transient receive errors and
-/// auto-stripping the 12-byte RTP header when a packet starts with one.
+/// TS payload, skipping empty packets, retrying EAGAIN and auto-stripping the
+/// 12-byte RTP header when a packet starts with 0x80.
 fn stream_multicast_udp(udp_socket: tokio::net::UdpSocket) -> axum::body::Body {
     use bytes::Bytes;
     use futures_util::stream;
@@ -680,14 +688,15 @@ fn stream_multicast_udp(udp_socket: tokio::net::UdpSocket) -> axum::body::Body {
         loop {
             match socket.recv_from(&mut buf).await {
                 // Empty packet (0 bytes) - UDP allows this, skip and wait for real data
-                Ok((0, _)) => {
-                    continue;
+                Ok((0, _)) => continue,
+                // EAGAIN/EWOULDBLOCK means no data yet, keep polling
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => continue,
+                // Real error - end the stream
+                Err(e) => {
+                    tracing::warn!("UDP recv error: {}, ending stream", e);
+                    return None;
                 }
-                // Error (e.g. EWOULDBLOCK) - skip and retry
-                Err(_) => {
-                    continue;
-                }
-                // Data packet (n >= 1) - auto-detect RTP header
+                // Data packet - auto-detect RTP header
                 Ok((n, _)) => {
                     let header_len = if n >= 12 && (buf[0] & 0xC0) == 0x80 { 12 } else { 0 };
                     let data = &buf[header_len..n];
