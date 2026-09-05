@@ -56,7 +56,7 @@ pub async fn ws_handler(
 /// page can report how many consoles are attached.
 async fn ws_console(socket: WebSocket, state: Arc<AppState>) {
     state.ws_connections.fetch_add(1, Ordering::Relaxed);
-    ws_console_inner(socket, state).await;
+    ws_console_inner(socket, state.clone()).await;
     state.ws_connections.fetch_sub(1, Ordering::Relaxed);
 }
 
