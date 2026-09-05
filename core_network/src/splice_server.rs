@@ -191,6 +191,23 @@ fn handle_client(
     {
         // Strip query string (?fcc=... or ?rtp=1) and trailing garbage.
         let addr_path = addr_path.split('?').next().unwrap_or(addr_path);
+
+        // HEAD requests are channel-list probes: return a static metadata
+        // response WITHOUT joining the multicast group or creating a
+        // subscription (probe storms must never pull real streams).
+        let method = line.split_whitespace().next().unwrap_or("GET");
+        if method.eq_ignore_ascii_case("HEAD") {
+            info!("rtp HEAD probe {} (static metadata, no join)", addr_path);
+            let _ = client.write_all(
+                b"HTTP/1.1 200 OK\r\n\
+                  Content-Type: video/mp2t\r\n\
+                  Cache-Control: no-cache\r\n\
+                  Content-Length: 0\r\n\
+                  Connection: close\r\n\r\n",
+            );
+            return Ok(());
+        }
+
         return handle_rtp_subscribe(client, addr_path, miface, registry, policy);
     }
 
