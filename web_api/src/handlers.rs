@@ -11,7 +11,7 @@ use bytes::Bytes;
 use futures_util::stream;
 use serde::Serialize;
 use serde_json::{json, Value};
-use std::{collections::HashMap, net::Ipv4Addr, sync::{Arc, Mutex}};
+use std::{collections::HashMap, net::Ipv4Addr, sync::Arc};
 use tokio::io::AsyncReadExt;
 
 use super::state::AppState;
@@ -268,8 +268,8 @@ pub async fn rtp_proxy(
 
     // Create tokio mpsc channel for passing data from blocking task to body stream
     let (tx, rx) = tokio::sync::mpsc::channel::<Bytes>(100);
-    // Arc<tokio::Mutex<...>> so the blocking closure can send without &mut self
-    let tx = Arc::new(tokio::sync::Mutex::new(tx));
+    // Arc<std::sync::Mutex<...>> so the blocking closure can send without &mut self
+    let tx = Arc::new(std::sync::Mutex::new(tx));
 
     // Spawn blocking task: splice UDP → pipe → tokio channel
     // The tx is cloned and moved here; it keeps the channel open
@@ -349,9 +349,8 @@ pub async fn rtp_proxy(
             // Send to tokio channel
             if sent > 0 {
                 let data = Bytes::copy_from_slice(&send_buf[..sent as usize]);
-                // tokio::Mutex::lock().await gives &mut Sender for blocking_send
-                let tx_guard = tx_clone.lock().await;
-                if tx_guard.blocking_send(data).is_err() {
+                // std::sync::Mutex::lock() is synchronous, ok in spawn_blocking
+                if tx_clone.lock().unwrap().blocking_send(data).is_err() {
                     // Body dropped (client disconnected)
                     break;
                 }
@@ -367,7 +366,7 @@ pub async fn rtp_proxy(
 
     // Build body from the receiver stream
     let body = axum::body::Body::from_stream(
-        tokio_stream::wrappers::ReceiverStream::new(rx).map(|b| Ok::<_, std::io::Error>(b))
+        tokio_util::codec::ReceiverStream::new(rx).map(|b| Ok::<_, std::io::Error>(b))
     );
 
     Ok(axum::response::Response::builder()
