@@ -17,9 +17,9 @@
 //! China ISP streams are overwhelmingly raw TS (no RTP), so the fast path is zero-copy.
 
 use std::io;
-use std::net::{TcpStream, UdpSocket};
-use std::os::fd::{AsRawFd, FromRawFd};
+use std::os::fd::AsRawFd;
 use std::ptr;
+use tokio::net::{TcpStream, UdpSocket};
 use tracing::{debug, error, info};
 
 /// HTTP response headers for MPEG-TS streaming.
