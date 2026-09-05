@@ -53,6 +53,22 @@ const CHANNEL_SLOT_WAIT: Duration = Duration::from_secs(5);
 /// How often a waiter re-checks for a free slot.
 const CHANNEL_SLOT_POLL: Duration = Duration::from_millis(100);
 
+/// A connection that lived shorter than this is a channel-list probe / wall
+/// tile (or a failed cold start), not a viewer. When such a connection is the
+/// last one on a channel, the IGMP join is released after `PROBE_DRAIN`
+/// instead of the full `leave_delay` — a player scanning hundreds of channels
+/// would otherwise hold hundreds of concurrent IGMP joins, which collides
+/// with the ONT/operator's concurrent-multicast limit (observed: 393 joined
+/// vs. only 8 channels actually delivering data).
+const PROBE_VIEW_LIFETIME: Duration = Duration::from_secs(2);
+const PROBE_DRAIN: Duration = Duration::from_secs(1);
+
+/// Only re-issue a stale join while few channels are joined. When hundreds of
+/// channels are joined at once, a channel without data is almost certainly
+/// beyond the ONT's concurrent-forwarding cap, and another IGMP report is
+/// pure churn (observed: 1242 refreshes recovered 3 channels).
+const REFRESH_JOINED_LIMIT: usize = 16;
+
 /// Tunables snapshot at startup.
 #[derive(Debug, Clone)]
 pub struct ChannelCfg {
@@ -139,8 +155,10 @@ struct ChannelState {
     udp_fd: Option<OwnedFd>,
     /// Subscribed clients.
     subscribers: Vec<Subscriber>,
-    /// Set when entering Draining.
-    drain_since: Option<Instant>,
+    /// Absolute deadline for the current drain window (set when entering
+    /// Draining). Probe connections get a short window, real viewers the
+    /// full `leave_delay` (re-zap cache).
+    drain_until: Option<Instant>,
 }
 
 struct Subscriber {
@@ -152,6 +170,9 @@ struct Subscriber {
     /// reap zombie clients (TCP half-open / stopped reading) whose pipe stays
     /// full, without ever killing a merely-slow-but-alive player.
     last_success: std::time::Instant,
+    /// When this connection attached; short-lived (probe) connections get a
+    /// shortened drain so a scanning player does not pile up IGMP joins.
+    attached_at: std::time::Instant,
 }
 
 struct Channel {
@@ -348,11 +369,12 @@ impl ChannelRegistry {
                 pipe_w,
                 dead: false,
                 last_success: std::time::Instant::now(),
+                attached_at: std::time::Instant::now(),
             });
             // A subscriber joining during Draining cancels the drain.
             if st.lifecycle == Lifecycle::Draining {
                 st.lifecycle = Lifecycle::Active;
-                st.drain_since = None;
+                st.drain_until = None;
             }
             drop(st);
             self.state_cond_notify(&channel);
@@ -423,7 +445,7 @@ impl ChannelRegistry {
             let mut st = channel.state.lock().unwrap();
             if st.lifecycle == Lifecycle::Joining {
                 st.lifecycle = Lifecycle::Active;
-                st.drain_since = None;
+                st.drain_until = None;
             }
         }
         channel.state_cond.notify_all();
@@ -611,11 +633,13 @@ fn channel_rx_loop_inner(channel: &Arc<Channel>) {
             let mut st = channel.state.lock().unwrap();
             match st.lifecycle {
                 Lifecycle::Draining => {
-                    let elapsed = st
-                        .drain_since
-                        .map(|t| t.elapsed())
-                        .unwrap_or_default();
-                    if elapsed >= channel.cfg.leave_delay {
+                    // drain_until is the absolute release deadline (probe
+                    // connections get 1 s, real viewers the full leave_delay).
+                    let expired = st
+                        .drain_until
+                        .map(|t| Instant::now() >= t)
+                        .unwrap_or(true);
+                    if expired {
                         st.lifecycle = Lifecycle::Dying;
                         st.subscribers.clear(); // close write ends → EOF
                         drop(st);
@@ -642,6 +666,7 @@ fn channel_rx_loop_inner(channel: &Arc<Channel>) {
                 && refresh_attempts < MAX_JOIN_REFRESHES
                 && Instant::now() >= refresh_deadline
                 && channel_has_waiting_subscriber(channel)
+                && channel_count_within_refresh_limit(channel)
             {
                 refresh_attempts += 1;
                 refresh_deadline = Instant::now() + JOIN_REFRESH_INTERVAL;
@@ -817,7 +842,7 @@ impl Channel {
                 lifecycle: Lifecycle::Joining,
                 udp_fd: None,
                 subscribers: Vec::new(),
-                drain_since: None,
+                drain_until: None,
             }),
             state_cond: Condvar::new(),
             stop: AtomicBool::new(false),
@@ -831,20 +856,41 @@ impl Channel {
 
     /// Remove one subscriber; if it was the last, start the drain window.
     /// Decrements the registry's global subscription counter.
+    ///
+    /// Short-lived (probe) connections release the IGMP join after 1 s so a
+    /// player scanning hundreds of channels does not hold hundreds of joins
+    /// against the ONT's concurrent-multicast limit; real viewers keep the
+    /// full `leave_delay` so an immediate re-zap hits the cached join.
     fn remove_subscriber(&self, sub_id: u64) {
         let mut removed = false;
         {
             let mut st = self.state.lock().unwrap();
             let before = st.subscribers.len();
+            let probe = st
+                .subscribers
+                .iter()
+                .find(|s| s.id == sub_id)
+                .map(|s| s.attached_at.elapsed() < PROBE_VIEW_LIFETIME)
+                .unwrap_or(false);
             st.subscribers.retain(|s| s.id != sub_id);
             removed = st.subscribers.len() != before;
             if removed && st.subscribers.is_empty() && st.lifecycle == Lifecycle::Active {
                 st.lifecycle = Lifecycle::Draining;
-                st.drain_since = Some(Instant::now());
-                info!(
-                    "channel {}:{} draining (last viewer left)",
-                    self.key.mcast_ip, self.key.port
-                );
+                let window = if probe { PROBE_DRAIN } else { self.cfg.leave_delay };
+                st.drain_until = Some(Instant::now() + window);
+                if probe {
+                    info!(
+                        "channel {}:{} probe left; short drain ({} ms)",
+                        self.key.mcast_ip,
+                        self.key.port,
+                        PROBE_DRAIN.as_millis()
+                    );
+                } else {
+                    info!(
+                        "channel {}:{} draining (last viewer left)",
+                        self.key.mcast_ip, self.key.port
+                    );
+                }
             }
         }
         if removed {
@@ -874,6 +920,18 @@ impl Drop for Subscription {
 fn channel_has_waiting_subscriber(channel: &Arc<Channel>) -> bool {
     let st = channel.state.lock().unwrap();
     st.lifecycle == Lifecycle::Active && !st.subscribers.is_empty()
+}
+
+/// Only refresh while few channels are joined. When hundreds of channels are
+/// joined at once, a channel without data is almost certainly beyond the
+/// ONT/operator's concurrent-forwarding cap, and another IGMP report is pure
+/// churn (observed: 1242 refreshes recovered 3 channels; only 8 channels
+/// could deliver data simultaneously while 393 were joined).
+fn channel_count_within_refresh_limit(channel: &Arc<Channel>) -> bool {
+    match channel.registry.upgrade() {
+        Some(reg) => reg.channel_count() <= REFRESH_JOINED_LIMIT,
+        None => false,
+    }
 }
 
 /// Create a non-blocking pipe pair, enlarged for burst smoothing.
