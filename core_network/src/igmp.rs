@@ -35,7 +35,7 @@ fn get_interface_ip(iface_name: &str) -> libc::in_addr_t {
 
     // SIOCGIFADDR returns the address of the interface in ifr.ifr_addr
     let ret = unsafe {
-        libc::ioctl(sock, libc::SIOCGIFADDR as libc::c_ulong, &mut ifr as *mut _ as *mut libc::c_void)
+        libc::ioctl(sock, libc::SIOCGIFADDR as libc::c_int, &mut ifr as *mut _ as *mut libc::c_void)
     };
 
     // # Safety: close() is always safe even on invalid fd
@@ -46,10 +46,10 @@ fn get_interface_ip(iface_name: &str) -> libc::in_addr_t {
         return libc::INADDR_ANY;
     }
 
-    // ifr.ifr_addr is a sockaddr; cast to sockaddr_in to get sin_addr
-    // # Safety: SIOCGIFADDR filled in a sockaddr_in, this cast is valid for AF_INET sockets
+    // ifr.ifr_addr is stored in ifr_ifru union; cast to sockaddr_in to get sin_addr
+    // # Safety: SIOCGIFADDR filled a sockaddr_in into ifr_ifru, this cast is valid
     let sin_addr = unsafe {
-        &(*(&ifr.ifr_addr as *const _ as *const libc::sockaddr_in)).sin_addr
+        &(*(&ifr.ifr_ifru as *const _ as *const libc::sockaddr_in)).sin_addr
     };
     sin_addr.s_addr
 }
