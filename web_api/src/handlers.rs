@@ -218,20 +218,12 @@ pub async fn stream_channel(
 /// GET /rtp/:addr - Direct RTP proxy without database (e.g. /rtp/239.77.0.119:5146)
 /// Optional query param: ?fcc=host:port to enable FCC (Fast Channel Change)
 /// Example: /rtp/239.76.253.62:9000?fcc=124.232.149.47:15970
-///
-/// Uses Linux splice() zero-copy for the UDP→pipe hop. A background
-/// spawn_blocking task continuously splices multicast UDP packets into a
-/// channel, which feeds the HTTP response body.
 pub async fn rtp_proxy(
     State(state): State<Arc<AppState>>,
     Path(addr): Path<String>,
     Query(params): Query<HashMap<String, String>>,
 ) -> Result<axum::response::Response, ApiResponse<Value>> {
-    use bytes::Bytes;
-    use futures_util::StreamExt;
     use omni_core_network::igmp::create_multicast_socket;
-    use std::os::fd::{AsRawFd, FromRawFd};
-    use tokio::sync::mpsc;
 
     // Check if FCC is requested
     let _fcc_server = params.get("fcc")
@@ -260,112 +252,9 @@ pub async fn rtp_proxy(
     let udp_socket = create_multicast_socket(&config)
         .map_err(|e| ApiResponse::<Value>::error(format!("Failed to join multicast: {}", e)))?;
 
-    tracing::info!("RTP proxy streaming {}:{} (splice mode)", multicast_ip, port);
+    tracing::info!("RTP proxy streaming {}:{}", multicast_ip, port);
 
-    // Get raw fd and convert to std UdpSocket (owned by udp_std, closes on drop)
-    let udp_fd = udp_socket.as_raw_fd();
-    let _udp_std = std::net::UdpSocket::from_raw_fd(udp_fd);
-
-    // Create tokio mpsc channel for passing data from blocking task to body stream
-    let (tx, rx) = tokio::sync::mpsc::channel::<Bytes>(100);
-    // Arc<std::sync::Mutex<...>> so the blocking closure can send without &mut self
-    let tx = Arc::new(std::sync::Mutex::new(tx));
-
-    // Spawn blocking task: splice UDP → pipe → tokio channel
-    // The tx is cloned and moved here; it keeps the channel open
-    // even after rtp_proxy returns. When tx is dropped, the body sees EOF.
-    let tx_clone = tx.clone();
-    tokio::task::spawn_blocking(move || {
-        // Create pipe for splice
-        let mut pipe_fds = [0i32, 0i32];
-        if unsafe { libc::pipe(pipe_fds.as_mut_ptr()) } != 0 {
-            tracing::error!("Failed to create pipe for splice");
-            return;
-        }
-        let read_fd = pipe_fds[0];
-        let write_fd = pipe_fds[1];
-
-        // Dup the UDP fd — the original (owned by _udp_std) will close when
-        // _udp_std is dropped at the end of rtp_proxy; dup stays valid for us
-        let udp_fd_copy = unsafe { libc::dup(udp_fd) };
-        if udp_fd_copy < 0 {
-            unsafe { libc::close(read_fd); libc::close(write_fd); }
-            tracing::error!("Failed to dup UDP fd");
-            return;
-        }
-
-        let mut send_buf = vec![0u8; 65536];
-
-        loop {
-            // splice: UDP → pipe (zero-copy in kernel)
-            let n = unsafe {
-                libc::splice(
-                    udp_fd_copy,
-                    std::ptr::null_mut(),
-                    write_fd,
-                    std::ptr::null_mut(),
-                    65536,
-                    libc::SPLICE_F_MOVE | libc::SPLICE_F_NONBLOCK,
-                )
-            };
-
-            if n < 0 {
-                let e = std::io::Error::last_os_error();
-                if e.kind() == std::io::ErrorKind::WouldBlock {
-                    std::thread::sleep(std::time::Duration::from_micros(200));
-                    continue;
-                }
-                tracing::warn!("splice UDP->pipe error: {}", e);
-                break;
-            }
-            if n == 0 {
-                tracing::info!("UDP source ended");
-                break;
-            }
-
-            // Read all data from pipe
-            let mut sent = 0isize;
-            while sent < n {
-                let m = unsafe {
-                    libc::read(
-                        read_fd,
-                        send_buf.as_mut_ptr().add(sent as usize) as *mut libc::c_void,
-                        (n - sent) as usize,
-                    )
-                };
-                if m < 0 {
-                    let e = std::io::Error::last_os_error();
-                    if e.kind() == std::io::ErrorKind::WouldBlock {
-                        continue;
-                    }
-                    break;
-                }
-                if m == 0 {
-                    break;
-                }
-                sent += m as isize;
-            }
-
-            // Send to tokio channel
-            if sent > 0 {
-                let data = Bytes::copy_from_slice(&send_buf[..sent as usize]);
-                // std::sync::Mutex::lock() is synchronous, ok in spawn_blocking
-                if tx_clone.lock().unwrap().blocking_send(data).is_err() {
-                    // Body dropped (client disconnected)
-                    break;
-                }
-            }
-        }
-
-        unsafe {
-            libc::close(read_fd);
-            libc::close(write_fd);
-            libc::close(udp_fd_copy);
-        }
-    });
-
-    // Build body from the receiver — tokio::sync::mpsc::Receiver implements Stream
-    let body = axum::body::Body::from_stream(rx);
+    let body = stream_multicast_udp(udp_socket);
 
     Ok(axum::response::Response::builder()
         .status(StatusCode::OK)
