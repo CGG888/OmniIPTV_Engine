@@ -3,6 +3,7 @@
 //! Handles creation and lifecycle management of UDP sockets that join
 //! IGMP multicast groups for receiving IPTV streams.
 
+use std::net::Ipv4Addr;
 use tokio::net::UdpSocket;
 use tracing::{info, warn, error};
 
