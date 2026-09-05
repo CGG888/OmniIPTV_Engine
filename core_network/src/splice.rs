@@ -17,6 +17,7 @@
 //! China ISP streams are overwhelmingly raw TS (no RTP), so the fast path is zero-copy.
 
 use std::io;
+use std::net::{TcpStream, UdpSocket};
 use std::os::fd::{AsRawFd, FromRawFd};
 use std::ptr;
 use tracing::{debug, error, info};
