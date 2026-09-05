@@ -156,17 +156,26 @@ pub async fn get_diag(State(state): State<Arc<AppState>>) -> impl IntoResponse {
         .channels
         .iter()
         .map(|c| {
+            let addr = omni_core_network::SourceAddr::new(c.multicast_ip, c.port);
             let channel_tag = state
                 .source_policy
-                .resolve_channel(omni_core_network::SourceAddr::new(
-                    c.multicast_ip,
-                    c.port,
-                ))
+                .resolve_channel(addr)
                 .map(|(cid, is_active)| {
+                    // 1-based index of this source within the channel's list.
+                    let index = channel_status
+                        .iter()
+                        .find(|(cc, _)| cc.id == cid)
+                        .and_then(|(cc, _)| {
+                            cc.sources.iter().position(|s| {
+                                omni_core_network::parse_multicast_addr(&s.url) == Some(addr)
+                            })
+                        })
+                        .map(|i| i as u32 + 1);
                     json!({
                         "id": cid,
                         "name": name_by_id.get(&cid).cloned().unwrap_or_default(),
                         "role": if is_active { "active" } else { "backup" },
+                        "index": index,
                     })
                 });
             json!({

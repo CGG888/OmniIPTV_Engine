@@ -237,14 +237,15 @@ pub const HTML: &str = r##"<!DOCTYPE html>
     return html;
   }
 
-  // 所属频道 cell: logical channel name + current/backup source badge
-  // (or a gray "未登记" for addresses not bound to any logical channel).
+  // 所属频道 cell: logical channel name + current/backup source badge with the
+  // 1-based source number (当前源1 / 备份源2), or 未登记 for unbound addresses.
   function chanNameCell(t) {
     if (!t) return '<span class="badge b-gray">未登记频道</span>';
-    var role = t.role === "active"
-      ? '<span class="badge b-blue">当前源</span>'
-      : '<span class="badge b-amber">备份源</span>';
-    return '<div style="font-weight:600">' + esc(t.name || ("#" + t.id)) + "</div>" + role;
+    var num = (t.index != null && t.index > 0) ? String(t.index) : "";
+    var txt = t.role === "active" ? "当前源" : "备份源";
+    var cls = t.role === "active" ? "b-blue" : "b-amber";
+    return '<div style="font-weight:600">' + esc(t.name || ("#" + t.id)) + "</div>" +
+      '<span class="badge ' + cls + '">' + txt + num + "</span>";
   }
 
   function renderChannels(list) {
