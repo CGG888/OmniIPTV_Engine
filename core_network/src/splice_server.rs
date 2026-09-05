@@ -251,33 +251,43 @@ fn handle_rtp_subscribe(
     match policy.check(addr) {
         Admission::Unmanaged | Admission::Active => {}
         Admission::Backup(channel_id) => {
-            let redirect = policy
-                .active_of(channel_id)
-                .filter(|a| *a != addr)
-                .map(|a| format!("/rtp/{}:{}", a.multicast_ip, a.port));
-            match redirect {
-                Some(location) => {
-                    policy.inc_redirect();
-                    info!(
-                        "rtp backup {}:{} requested by {} → redirect to {}",
-                        multicast_ip, port, peer, location
-                    );
-                    let msg = format!(
-                        "HTTP/1.1 302 Found\r\nLocation: {}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
-                        location
-                    );
-                    let _ = client.write_all(msg.as_bytes());
-                    return Ok(());
-                }
-                None => {
-                    policy.inc_rejected();
-                    warn!(
-                        "rtp backup {}:{} requested by {} but channel {} has no active multicast source",
-                        multicast_ip, port, peer, channel_id
-                    );
-                    let msg = "HTTP/1.1 503 Service Unavailable\r\n\r\nno active multicast source for this channel";
-                    let _ = client.write_all(msg.as_bytes());
-                    return Ok(());
+            // Follow mode: the viewer picked this channel's backup source, so
+            // instead of redirecting we promote it to the channel's current
+            // active source and let the join proceed.
+            if policy.is_follow_enabled() && policy.promote_active(channel_id, addr) {
+                info!(
+                    "follow: channel {} active -> {}:{} (requested by {})",
+                    channel_id, multicast_ip, port, peer
+                );
+            } else {
+                let redirect = policy
+                    .active_of(channel_id)
+                    .filter(|a| *a != addr)
+                    .map(|a| format!("/rtp/{}:{}", a.multicast_ip, a.port));
+                match redirect {
+                    Some(location) => {
+                        policy.inc_redirect();
+                        info!(
+                            "rtp backup {}:{} requested by {} → redirect to {}",
+                            multicast_ip, port, peer, location
+                        );
+                        let msg = format!(
+                            "HTTP/1.1 302 Found\r\nLocation: {}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                            location
+                        );
+                        let _ = client.write_all(msg.as_bytes());
+                        return Ok(());
+                    }
+                    None => {
+                        policy.inc_rejected();
+                        warn!(
+                            "rtp backup {}:{} requested by {} but channel {} has no active multicast source",
+                            multicast_ip, port, peer, channel_id
+                        );
+                        let msg = "HTTP/1.1 503 Service Unavailable\r\n\r\nno active multicast source for this channel";
+                        let _ = client.write_all(msg.as_bytes());
+                        return Ok(());
+                    }
                 }
             }
         }

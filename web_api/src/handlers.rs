@@ -200,10 +200,22 @@ pub async fn get_diag(State(state): State<Arc<AppState>>) -> impl IntoResponse {
     let channels_status: Vec<Value> = channel_status
         .iter()
         .map(|(c, cb)| {
+            // Effective active source: if the join-admission policy currently
+            // points this channel at one of its sources (e.g. follow-mode
+            // promoted it), the console should highlight that one.
+            let eff_active = state
+                .source_policy
+                .active_of(c.id)
+                .and_then(|a| {
+                    c.sources.iter().position(|s| {
+                        omni_core_network::parse_multicast_addr(&s.url) == Some(a)
+                    })
+                })
+                .unwrap_or(c.active_source);
             json!({
                 "id": c.id,
                 "name": c.name.clone(),
-                "active_source": c.active_source,
+                "active_source": eff_active,
                 "sources": c
                     .sources
                     .iter()
@@ -1240,10 +1252,23 @@ pub async fn update_settings(
         changed = true;
     }
 
+    if let Some(v) = payload.get("source_follow_enabled").and_then(|x| x.as_bool()) {
+        // Follow mode mirrors into the front-server join hot path.
+        state.source_policy.set_follow_enabled(v);
+        state.app_settings.set_source_follow_enabled(v);
+        super::state::persist_setting(
+            &state.db,
+            super::state::KEY_SOURCE_FOLLOW_ENABLED,
+            if v { "1" } else { "0" },
+        )
+        .await;
+        changed = true;
+    }
+
     if !changed {
         return ApiResponse::<Value>::error_with_status(
             StatusCode::BAD_REQUEST,
-            "No supported setting provided (source_policy_enabled / import_group_enabled)",
+            "No supported setting provided (source_policy_enabled / import_group_enabled / source_follow_enabled)",
         )
         .into_response();
     }
@@ -1256,5 +1281,6 @@ fn settings_json(state: &Arc<AppState>) -> Value {
     json!({
         "source_policy_enabled": state.app_settings.is_source_policy_enabled(),
         "import_group_enabled": state.app_settings.is_import_group_enabled(),
+        "source_follow_enabled": state.app_settings.is_source_follow_enabled(),
     })
 }

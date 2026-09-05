@@ -17,6 +17,7 @@ use sqlx::{Sqlite, Pool};
 /// Runtime-settings keys persisted in the `settings` table.
 pub const KEY_SOURCE_POLICY_ENABLED: &str = "source_policy_enabled";
 pub const KEY_IMPORT_GROUP_ENABLED: &str = "import_group_enabled";
+pub const KEY_SOURCE_FOLLOW_ENABLED: &str = "source_follow_enabled";
 
 /// Runtime toggles exposed by the console settings page.
 ///
@@ -26,13 +27,21 @@ pub const KEY_IMPORT_GROUP_ENABLED: &str = "import_group_enabled";
 pub struct RuntimeSettings {
     source_policy_enabled: AtomicBool,
     import_group_enabled: AtomicBool,
+    /// Follow mode: a viewer connecting to a channel backup source promotes it
+    /// to the channel's active source instead of being redirected.
+    source_follow_enabled: AtomicBool,
 }
 
 impl RuntimeSettings {
-    pub fn new(source_policy_enabled: bool, import_group_enabled: bool) -> Self {
+    pub fn new(
+        source_policy_enabled: bool,
+        import_group_enabled: bool,
+        source_follow_enabled: bool,
+    ) -> Self {
         Self {
             source_policy_enabled: AtomicBool::new(source_policy_enabled),
             import_group_enabled: AtomicBool::new(import_group_enabled),
+            source_follow_enabled: AtomicBool::new(source_follow_enabled),
         }
     }
 
@@ -50,6 +59,14 @@ impl RuntimeSettings {
 
     pub fn set_import_group_enabled(&self, v: bool) {
         self.import_group_enabled.store(v, Ordering::Relaxed);
+    }
+
+    pub fn is_source_follow_enabled(&self) -> bool {
+        self.source_follow_enabled.load(Ordering::Relaxed)
+    }
+
+    pub fn set_source_follow_enabled(&self, v: bool) {
+        self.source_follow_enabled.store(v, Ordering::Relaxed);
     }
 }
 
@@ -137,11 +154,15 @@ impl AppState {
             db_setting(&db, KEY_SOURCE_POLICY_ENABLED).await.as_deref() != Some("0");
         let import_group_enabled =
             db_setting(&db, KEY_IMPORT_GROUP_ENABLED).await.as_deref() != Some("0");
+        let source_follow_enabled =
+            db_setting(&db, KEY_SOURCE_FOLLOW_ENABLED).await.as_deref() != Some("0");
         let app_settings = Arc::new(RuntimeSettings::new(
             source_policy_enabled,
             import_group_enabled,
+            source_follow_enabled,
         ));
         source_policy.set_enabled(source_policy_enabled);
+        source_policy.set_follow_enabled(source_follow_enabled);
 
         Self {
             db,

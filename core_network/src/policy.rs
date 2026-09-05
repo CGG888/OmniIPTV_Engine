@@ -106,6 +106,10 @@ pub struct SourcePolicy {
     /// Master switch: when disabled the policy admits everything (all
     /// addresses are treated as unmanaged). Defaults to enabled.
     enabled: AtomicBool,
+    /// When enabled, a viewer connecting to a channel's *backup* source is
+    /// not redirected: the engine follows the player and promotes that source
+    /// to the channel's current active one. Defaults to enabled.
+    follow_enabled: AtomicBool,
     /// Backup-source requests redirected to the active source (diagnostics).
     redirects_total: AtomicU64,
     /// Backup-source requests rejected for lack of a multicast active target.
@@ -120,6 +124,7 @@ impl SourcePolicy {
                 channels: HashMap::new(),
             }),
             enabled: AtomicBool::new(true),
+            follow_enabled: AtomicBool::new(true),
             redirects_total: AtomicU64::new(0),
             rejected_no_target_total: AtomicU64::new(0),
         }
@@ -133,6 +138,29 @@ impl SourcePolicy {
     /// Enable/disable join admission (runtime, persisted by the caller).
     pub fn set_enabled(&self, enabled: bool) {
         self.enabled.store(enabled, Ordering::Relaxed);
+    }
+
+    /// Whether viewer-selected backup sources are promoted (follow mode).
+    pub fn is_follow_enabled(&self) -> bool {
+        self.follow_enabled.load(Ordering::Relaxed)
+    }
+
+    /// Enable/disable follow mode (runtime, persisted by the caller).
+    pub fn set_follow_enabled(&self, enabled: bool) {
+        self.follow_enabled.store(enabled, Ordering::Relaxed);
+    }
+
+    /// Promote `addr` to be the channel's current active multicast source.
+    /// Returns `true` when the address is indeed one of the channel's sources.
+    pub fn promote_active(&self, channel_id: u32, addr: SourceAddr) -> bool {
+        let mut g = self.inner.lock().unwrap();
+        match g.channels.get_mut(&channel_id) {
+            Some(ch) if ch.sources.contains(&addr) => {
+                ch.active_multicast = Some(addr);
+                true
+            }
+            _ => false,
+        }
     }
 
     /// Atomically replace the whole table. Rebuilding from a few hundred

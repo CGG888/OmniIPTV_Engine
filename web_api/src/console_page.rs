@@ -201,6 +201,14 @@ pub const HTML: &str = r##"<!DOCTYPE html>
           </div>
           <label class="switch"><input type="checkbox" id="setGroup"><span></span></label>
         </div>
+        <div class="setting" style="border-top:1px solid #1e293b">
+          <div>
+            <div class="s-name">播放器切源自动跟随</div>
+            <div class="note">开启时，播放器连接到该频道的备份源会直接放行并把该源提升为“当前源”（不再 302 弹回
+              列表第一个源）；播放客户端订阅与频道管理的当前源/观看标记随播放器实际选择的源变化。</div>
+          </div>
+          <label class="switch"><input type="checkbox" id="setFollow"><span></span></label>
+        </div>
       </div>
     </div>
     <div id="setResult" class="result"></div>
@@ -473,6 +481,7 @@ pub const HTML: &str = r##"<!DOCTYPE html>
         var d = j.data || {};
         $("setPolicy").checked = !!d.source_policy_enabled;
         $("setGroup").checked = !!d.import_group_enabled;
+        $("setFollow").checked = !!d.source_follow_enabled;
         $("setHint").textContent = "设置来自引擎";
       })
       .catch(function () { $("setHint").textContent = "读取失败"; });
@@ -495,8 +504,10 @@ pub const HTML: &str = r##"<!DOCTYPE html>
         var d = j.data || {};
         $("setPolicy").checked = !!d.source_policy_enabled;
         $("setGroup").checked = !!d.import_group_enabled;
+        $("setFollow").checked = !!d.source_follow_enabled;
         el.textContent = "已保存：同频道源准入 " + (d.source_policy_enabled ? "开启" : "关闭") +
-          " · 导入同名聚合 " + (d.import_group_enabled ? "开启" : "关闭");
+          " · 导入同名聚合 " + (d.import_group_enabled ? "开启" : "关闭") +
+          " · 播放器切源跟随 " + (d.source_follow_enabled ? "开启" : "关闭");
       })
       .catch(function (e) { el.className = "result err"; el.textContent = "保存失败：" + e.message; });
   }
@@ -506,6 +517,9 @@ pub const HTML: &str = r##"<!DOCTYPE html>
   });
   $("setGroup").addEventListener("change", function () {
     saveSetting("import_group_enabled", this.checked);
+  });
+  $("setFollow").addEventListener("change", function () {
+    saveSetting("source_follow_enabled", this.checked);
   });
 
   // ---------- import ----------
