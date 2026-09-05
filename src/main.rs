@@ -22,6 +22,7 @@ use tracing_subscriber::{
 
 use omni_core_logic::database::{create_pool, run_migrations};
 use omni_core_logic::settings::Settings;
+use omni_core_network::{start_front_server, FrontServerConfig};
 use omni_web_api::routes::create_router;
 use omni_web_api::state::AppState;
 
@@ -142,6 +143,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 }
 
 /// Run full server mode with web API + streaming proxy.
+///
+/// The **front server** owns the public `bind_addr` (config `[server]` port)
+/// and handles `/rtp/:addr` with Linux splice() zero-copy. The axum API
+/// server runs on an internal 127.0.0.1 listener (ephemeral port) behind the
+/// front server's byte tunnel, so there is exactly one public port.
 async fn run_server(
     bind_addr: SocketAddr,
     settings: Arc<Settings>,
@@ -161,10 +167,27 @@ async fn run_server(
     let state = Arc::new(AppState::new(pool, settings.clone()).await);
     let app = create_router(state.clone());
 
+    // axum binds on loopback with an OS-assigned port (internal only).
+    let internal_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let internal_addr = internal_listener.local_addr()?;
+    info!("Internal axum API listening on {}", internal_addr);
+
+    // Start the front server on the public port (blocking thread).
+    let net = &settings.network;
+    let front_cfg = FrontServerConfig {
+        public_addr: bind_addr,
+        backend_addr: internal_addr,
+        multicast_interface: net.multicast_interface.clone(),
+        recv_buffer_size: net.recv_buffer_size_bytes(),
+        multicast_ttl: net.multicast_ttl,
+    };
+    info!("Starting front server on public address {}", bind_addr);
+    start_front_server(front_cfg)
+        .map_err(|e| format!("Failed to start front server on {}: {}", bind_addr, e))?;
+
     info!("Server listening on {}", bind_addr);
 
-    let listener = tokio::net::TcpListener::bind(bind_addr).await?;
-    axum::serve(listener, app)
+    axum::serve(internal_listener, app)
         .with_graceful_shutdown(shutdown_signal())
         .await?;
 

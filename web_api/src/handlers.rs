@@ -215,7 +215,6 @@ pub async fn stream_channel(
 }
 
 /// GET /rtp/:addr - Direct RTP proxy without database (e.g. /rtp/239.77.0.119:5146)
-/// GET /rtp/:addr - Direct RTP proxy without database (e.g. /rtp/239.77.0.119:5146)
 /// Optional query param: ?fcc=host:port to enable FCC (Fast Channel Change)
 /// Example: /rtp/239.76.253.62:9000?fcc=124.232.149.47:15970
 pub async fn rtp_proxy(

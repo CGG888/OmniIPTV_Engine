@@ -17,3 +17,4 @@ pub mod stream_server;
 pub use error::{Error, Result};
 pub use config::{Config, MulticastConfig};
 pub use stream_server::{StreamServer, ChannelManager, FccProvider, StreamHealth, StreamStats};
+pub use splice_server::{start_front_server, FrontServerConfig};
