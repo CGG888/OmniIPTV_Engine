@@ -253,6 +253,13 @@ fn splice_pipe_to_tcp(pipe_r: libc::c_int, tcp_fd: libc::c_int) -> io::Result<()
         if fds[1].revents != 0 {
             return Ok(()); // client disconnected
         }
+        // Pipe writers closed (channel teardown / slow-subscriber drop) and
+        // the pipe is drained: poll reports POLLHUP without POLLIN. Treat that
+        // as EOF — otherwise we busy-loop forever (POLLIN is level-triggered
+        // off once empty, so the `continue` below would spin at 100% CPU).
+        if fds[0].revents & libc::POLLHUP != 0 && fds[0].revents & libc::POLLIN == 0 {
+            return Ok(());
+        }
         if fds[0].revents & libc::POLLIN == 0 {
             continue;
         }

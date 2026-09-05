@@ -70,6 +70,16 @@ pub struct ChannelKey {
     pub port: u16,
 }
 
+impl ChannelKey {
+    pub fn new(interface: Option<String>, mcast_ip: Ipv4Addr, port: u16) -> Self {
+        Self {
+            interface,
+            mcast_ip,
+            port,
+        }
+    }
+}
+
 /// Stream format; `Unknown` until the first datagram arrives.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ChannelMode {
@@ -250,7 +260,9 @@ impl ChannelRegistry {
     }
 
     /// Run the IGMP join for a freshly created channel and start its rx
-    /// thread. Returns Err on join failure (the caller evicts the entry).
+    /// thread. The channel is not flipped to Active until the rx thread is
+    /// successfully spawned; a spawn failure tears the channel down so
+    /// concurrent waiters can never attach to a thread-less zombie.
     fn join_channel(&self, channel: &Arc<Channel>) -> io::Result<()> {
         let fd = join_multicast_raw(
             channel.key.mcast_ip,
@@ -267,22 +279,43 @@ impl ChannelRegistry {
             e
         })?;
 
+        // Store the fd (still Joining). Waiters only proceed after Active.
         {
             let mut st = channel.state.lock().unwrap();
-            st.lifecycle = Lifecycle::Active;
             st.udp_fd = Some(fd);
-            st.drain_since = None;
         }
-        self.state_cond_notify(channel);
 
-        // Spawn the rx thread (holds its own Arc clone). Dropping the
-        // JoinHandle detaches it — the thread lives until it tears the
-        // channel down on its own (drain/error), so we keep no handle.
+        // Spawn the rx thread first. Dropping the JoinHandle detaches it —
+        // the thread lives until it tears the channel down on its own.
         let ch = Arc::clone(channel);
-        std::thread::Builder::new()
+        let spawn_result = std::thread::Builder::new()
             .name(format!("chan-rx-{}", channel.key.port))
-            .spawn(move || channel_rx_loop(&ch))
-            .map_err(|e| io::Error::other(e.to_string()))?;
+            .spawn(move || channel_rx_loop(&ch));
+        let handle = match spawn_result {
+            Ok(h) => h,
+            Err(e) => {
+                // Spawn failed: full teardown so nothing is left behind.
+                {
+                    let mut st = channel.state.lock().unwrap();
+                    st.lifecycle = Lifecycle::Dying;
+                    st.udp_fd.take(); // close → IGMP leave
+                    channel.state_cond.notify_all();
+                }
+                self.evict_if_present(channel);
+                return Err(io::Error::other(e.to_string()));
+            }
+        };
+        drop(handle);
+
+        // Now safe to flip Active and wake the waiters.
+        {
+            let mut st = channel.state.lock().unwrap();
+            if st.lifecycle == Lifecycle::Joining {
+                st.lifecycle = Lifecycle::Active;
+                st.drain_since = None;
+            }
+        }
+        channel.state_cond.notify_all();
 
         info!(
             "channel {}:{} active (join OK)",
@@ -318,18 +351,11 @@ impl ChannelRegistry {
     }
 }
 
-/// Called by the rx thread when the drain window elapses or on fatal error.
-fn channel_finish(channel: &Arc<Channel>, reason: &str) {
-    {
-        let mut st = channel.state.lock().unwrap();
-        if st.lifecycle == Lifecycle::Dying {
-            return; // already tearing down
-        }
-        st.lifecycle = Lifecycle::Dying;
-        // Closing every subscriber write end makes their pipe reads return 0.
-        st.subscribers.clear();
-        st.udp_fd.take(); // drop → close → IGMP leave
-    }
+/// Full teardown + eviction from the registry map. `state` must already be
+/// set to `Dying` (subscribers cleared) by the caller; the registry lookup is
+/// done under its own lock (no lock ordering issue: state is released before
+/// this is called).
+fn evict_and_finish(channel: &Arc<Channel>, reason: &str) {
     channel.stop.store(true, Ordering::Relaxed);
     // Wake any subscribe() that is blocked waiting on a dying channel so it
     // re-resolves instead of hanging.
@@ -342,8 +368,41 @@ fn channel_finish(channel: &Arc<Channel>, reason: &str) {
     }
 }
 
-/// Poll the UDP socket and fan datagrams out to all subscribers.
+/// Called by the rx thread when a fatal error occurs (poll/recv). Unlike the
+/// drain path, this one does its own full state teardown.
+fn channel_finish(channel: &Arc<Channel>, reason: &str) {
+    {
+        let mut st = channel.state.lock().unwrap();
+        if st.lifecycle == Lifecycle::Dying {
+            return; // already tearing down
+        }
+        st.lifecycle = Lifecycle::Dying;
+        // Closing every subscriber write end makes their pipe reads return 0.
+        st.subscribers.clear();
+        st.udp_fd.take(); // drop → close → IGMP leave
+    }
+    evict_and_finish(channel, reason);
+}
+
+/// Panic-safe wrapper for the rx loop. If the loop body ever panics (future
+/// bug), we still tear the channel down so subscribers are not left attached
+/// to a dead channel with pipes that never close.
 fn channel_rx_loop(channel: &Arc<Channel>) {
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        channel_rx_loop_inner(channel);
+    }));
+    if result.is_err() {
+        warn!(
+            "channel {}:{} rx thread panicked; tearing down",
+            channel.key.mcast_ip, channel.key.port
+        );
+        // channel_finish is idempotent against Dying.
+        channel_finish(channel, "rx panic");
+    }
+}
+
+/// Poll the UDP socket and fan datagrams out to all subscribers.
+fn channel_rx_loop_inner(channel: &Arc<Channel>) {
     let key = channel.key.clone();
     // Take ownership of the UDP fd. If a concurrent teardown (channel_finish
     // from a pipe-failure path) already removed it, exit gracefully instead
@@ -389,22 +448,31 @@ fn channel_rx_loop(channel: &Arc<Channel>) {
             break;
         }
 
-        // Observe lifecycle: enforce the drain deadline.
+        // Observe lifecycle: enforce the drain deadline. Teardown is atomic
+        // under the state lock so a concurrent subscribe() (which flips
+        // Draining → Active) cannot be torn down right after it attaches.
         {
             let mut st = channel.state.lock().unwrap();
-            if st.lifecycle == Lifecycle::Draining {
-                let elapsed = st
-                    .drain_since
-                    .map(|t| t.elapsed())
-                    .unwrap_or_default();
-                if elapsed >= channel.cfg.leave_delay {
-                    drop(st);
-                    channel_finish(channel, "drain elapsed");
-                    break;
+            match st.lifecycle {
+                Lifecycle::Draining => {
+                    let elapsed = st
+                        .drain_since
+                        .map(|t| t.elapsed())
+                        .unwrap_or_default();
+                    if elapsed >= channel.cfg.leave_delay {
+                        st.lifecycle = Lifecycle::Dying;
+                        st.subscribers.clear(); // close write ends → EOF
+                        drop(st);
+                        channel.state_cond.notify_all();
+                        evict_and_finish(channel, "drain elapsed");
+                        return;
+                    }
                 }
-            } else if st.lifecycle == Lifecycle::Dying {
-                drop(st);
-                break;
+                Lifecycle::Dying => {
+                    drop(st);
+                    return;
+                }
+                _ => {}
             }
         }
 
@@ -461,6 +529,8 @@ fn channel_rx_loop(channel: &Arc<Channel>) {
         };
 
         // Fan out; slow subscribers are dropped, never block the channel.
+        // EINTR does not kill a healthy subscriber; a partial write (rare,
+        // frames > PIPE_BUF) or a hard error does.
         let mut dropped: Vec<u64> = Vec::new();
         {
             let mut st = channel.state.lock().unwrap();
@@ -476,6 +546,14 @@ fn channel_rx_loop(channel: &Arc<Channel>) {
                     )
                 };
                 if w < 0 {
+                    if io::Error::last_os_error().kind() == io::ErrorKind::Interrupted {
+                        continue; // signal interrupted the write — retry next frame
+                    }
+                    sub.dead = true;
+                    dropped.push(sub.id);
+                } else if (w as usize) != frame.len() {
+                    // Partial write to a pipe is a real anomaly; drop rather
+                    // than corrupt the stream for this client.
                     sub.dead = true;
                     dropped.push(sub.id);
                 }
