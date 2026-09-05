@@ -19,7 +19,7 @@
 
 use std::collections::HashMap;
 use std::net::Ipv4Addr;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Mutex;
 
 /// A multicast source identity (address only — the front server runs with a
@@ -85,6 +85,9 @@ struct PolicyInner {
 /// on every `/rtp/` request, writes on channel load/import/switch.
 pub struct SourcePolicy {
     inner: Mutex<PolicyInner>,
+    /// Master switch: when disabled the policy admits everything (all
+    /// addresses are treated as unmanaged). Defaults to enabled.
+    enabled: AtomicBool,
     /// Backup-source requests redirected to the active source (diagnostics).
     redirects_total: AtomicU64,
     /// Backup-source requests rejected for lack of a multicast active target.
@@ -98,9 +101,20 @@ impl SourcePolicy {
                 by_addr: HashMap::new(),
                 channels: HashMap::new(),
             }),
+            enabled: AtomicBool::new(true),
             redirects_total: AtomicU64::new(0),
             rejected_no_target_total: AtomicU64::new(0),
         }
+    }
+
+    /// Whether join admission is currently enforced.
+    pub fn is_enabled(&self) -> bool {
+        self.enabled.load(Ordering::Relaxed)
+    }
+
+    /// Enable/disable join admission (runtime, persisted by the caller).
+    pub fn set_enabled(&self, enabled: bool) {
+        self.enabled.store(enabled, Ordering::Relaxed);
     }
 
     /// Atomically replace the whole table. Rebuilding from a few hundred
@@ -133,6 +147,9 @@ impl SourcePolicy {
     /// a channel that legitimately streams it); it is only treated as a backup
     /// when no channel has it active.
     pub fn check(&self, addr: SourceAddr) -> Admission {
+        if !self.enabled.load(Ordering::Relaxed) {
+            return Admission::Unmanaged;
+        }
         let g = self.inner.lock().unwrap();
         let Some(ids) = g.by_addr.get(&addr) else {
             return Admission::Unmanaged;

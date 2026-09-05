@@ -44,6 +44,11 @@ pub fn create_router(state: Arc<AppState>) -> Router {
         // M3U Import
         .route("/import/m3u", post(handlers::import_m3u))
         .route("/import/m3u/url", get(handlers::import_m3u_from_url))
+        // Runtime settings
+        .route(
+            "/settings",
+            get(handlers::get_settings).put(handlers::update_settings),
+        )
         // WebSocket
         .route("/ws", get(ws_handler))
         .layer(middleware::from_fn(log_requests));

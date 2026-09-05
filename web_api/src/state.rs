@@ -2,7 +2,7 @@
 //!
 //! Uses Arc<RwLock<>> for thread-safe concurrent access.
 
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
 use tokio::sync::RwLock;
 use omni_core_logic::channel_manager::{FailoverOrchestrator, Channel, ChannelSource, SourceHealth};
@@ -13,6 +13,67 @@ use omni_core_network::{
     ChannelRegistry, PolicyChannel, SourceAddr, SourcePolicy, parse_multicast_addr,
 };
 use sqlx::{Sqlite, Pool};
+
+/// Runtime-settings keys persisted in the `settings` table.
+pub const KEY_SOURCE_POLICY_ENABLED: &str = "source_policy_enabled";
+pub const KEY_IMPORT_GROUP_ENABLED: &str = "import_group_enabled";
+
+/// Runtime toggles exposed by the console settings page.
+///
+/// Held in memory for hot paths (every `/rtp/` join reads the policy switch;
+/// every import reads the grouping switch); every change is also persisted to
+/// the `settings` table so it survives restarts.
+pub struct RuntimeSettings {
+    source_policy_enabled: AtomicBool,
+    import_group_enabled: AtomicBool,
+}
+
+impl RuntimeSettings {
+    pub fn new(source_policy_enabled: bool, import_group_enabled: bool) -> Self {
+        Self {
+            source_policy_enabled: AtomicBool::new(source_policy_enabled),
+            import_group_enabled: AtomicBool::new(import_group_enabled),
+        }
+    }
+
+    pub fn is_source_policy_enabled(&self) -> bool {
+        self.source_policy_enabled.load(Ordering::Relaxed)
+    }
+
+    pub fn set_source_policy_enabled(&self, v: bool) {
+        self.source_policy_enabled.store(v, Ordering::Relaxed);
+    }
+
+    pub fn is_import_group_enabled(&self) -> bool {
+        self.import_group_enabled.load(Ordering::Relaxed)
+    }
+
+    pub fn set_import_group_enabled(&self, v: bool) {
+        self.import_group_enabled.store(v, Ordering::Relaxed);
+    }
+}
+
+/// Read one runtime setting from the `settings` table.
+async fn db_setting(pool: &Pool<Sqlite>, key: &str) -> Option<String> {
+    sqlx::query_scalar::<_, String>("SELECT value FROM settings WHERE key = ?")
+        .bind(key)
+        .fetch_optional(pool)
+        .await
+        .ok()
+        .flatten()
+}
+
+/// Upsert one runtime setting into the `settings` table.
+pub async fn persist_setting(pool: &Pool<Sqlite>, key: &str, value: &str) {
+    let _ = sqlx::query(
+        "INSERT INTO settings (key, value) VALUES (?, ?)
+         ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+    )
+    .bind(key)
+    .bind(value)
+    .execute(pool)
+    .await;
+}
 
 /// Application shared state
 pub struct AppState {
@@ -32,6 +93,8 @@ pub struct AppState {
     /// Join-admission policy (one active multicast source per logical channel)
     /// shared with the front server; rebuilt on channel load/import/switch.
     pub source_policy: Arc<SourcePolicy>,
+    /// Runtime toggles persisted in the DB and mirrored to hot paths.
+    pub app_settings: Arc<RuntimeSettings>,
     /// Connected WebSocket console clients.
     pub ws_connections: Arc<AtomicUsize>,
     /// Public address the engine is listening on.
@@ -69,6 +132,17 @@ impl AppState {
         // front server can enforce one-active-source-per-channel immediately.
         refresh_policy_from(&channel_manager, &source_policy).await;
 
+        // Runtime settings (persisted toggles) — defaults on first boot.
+        let source_policy_enabled =
+            db_setting(&db, KEY_SOURCE_POLICY_ENABLED).await.as_deref() != Some("0");
+        let import_group_enabled =
+            db_setting(&db, KEY_IMPORT_GROUP_ENABLED).await.as_deref() != Some("0");
+        let app_settings = Arc::new(RuntimeSettings::new(
+            source_policy_enabled,
+            import_group_enabled,
+        ));
+        source_policy.set_enabled(source_policy_enabled);
+
         Self {
             db,
             settings,
@@ -77,6 +151,7 @@ impl AppState {
             timeshift_router,
             streaming_registry,
             source_policy,
+            app_settings,
             ws_connections: Arc::new(AtomicUsize::new(0)),
             public_addr,
             start_time: std::time::Instant::now(),

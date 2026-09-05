@@ -86,6 +86,15 @@ pub const HTML: &str = r##"<!DOCTYPE html>
   footer { color: #475569; font-size: 12px; text-align: center; margin-top: 24px; }
   .counters { display: flex; flex-wrap: wrap; gap: 16px; color: #94a3b8; font-size: 12px; padding: 10px 16px; border-top: 1px solid #1e293b; }
   .counters b { color: #e2e8f0; font-weight: 600; }
+  .setting { display: flex; align-items: flex-start; justify-content: space-between; gap: 16px; padding: 14px 0; }
+  .s-name { color: #e2e8f0; font-weight: 600; margin-bottom: 4px; }
+  .switch { position: relative; display: inline-block; width: 44px; height: 24px; flex: 0 0 auto; margin-top: 2px; }
+  .switch input { opacity: 0; width: 0; height: 0; }
+  .switch span { position: absolute; inset: 0; background: #334155; border-radius: 999px; transition: background .2s; }
+  .switch span:before { content: ""; position: absolute; width: 18px; height: 18px; left: 3px; top: 3px;
+    background: #cbd5e1; border-radius: 50%; transition: transform .2s; }
+  .switch input:checked + span { background: #2563eb; }
+  .switch input:checked + span:before { transform: translateX(20px); }
 </style>
 </head>
 <body>
@@ -102,6 +111,7 @@ pub const HTML: &str = r##"<!DOCTYPE html>
     <button class="tab active" data-tab="overview" type="button">总览</button>
     <button class="tab" data-tab="channels" type="button">频道管理</button>
     <button class="tab" data-tab="import" type="button">M3U 导入</button>
+    <button class="tab" data-tab="settings" type="button">设置</button>
   </nav>
 
   <!-- ============ Overview ============ -->
@@ -170,6 +180,33 @@ pub const HTML: &str = r##"<!DOCTYPE html>
     </p>
   </section>
 
+  <!-- ============ Settings ============ -->
+  <section class="pane" id="pane-settings">
+    <div class="panel">
+      <h2>运行开关 <span class="count" id="setHint"></span></h2>
+      <div style="padding:6px 16px 14px">
+        <div class="setting">
+          <div>
+            <div class="s-name">同频道源准入</div>
+            <div class="note">开启时，同一逻辑频道的备份源请求会被 302 重定向到当前源，只有当前源会被 join；
+              关闭则放行全部组播源（用于对比/排查，不推荐长期关闭）。</div>
+          </div>
+          <label class="switch"><input type="checkbox" id="setPolicy"><span></span></label>
+        </div>
+        <div class="setting" style="border-top:1px solid #1e293b">
+          <div>
+            <div class="s-name">M3U 导入同名聚合</div>
+            <div class="note">开启时导入 M3U 会把同一 tvg-id / tvg-name / 名称的多行 URL 聚合成一个频道多源；
+              关闭则每行 URL 生成一个独立频道。</div>
+          </div>
+          <label class="switch"><input type="checkbox" id="setGroup"><span></span></label>
+        </div>
+      </div>
+    </div>
+    <div id="setResult" class="result"></div>
+    <p class="note" style="padding:0 4px">设置自动保存，重启后保留。</p>
+  </section>
+
   <footer>OmniIPTV Engine 控制台 · 数据来自 /api/diag 与 /api/import、/api/channels</footer>
 </div>
 
@@ -215,6 +252,7 @@ pub const HTML: &str = r##"<!DOCTYPE html>
       panes.forEach(function (p) { p.classList.remove("active"); });
       $("pane-" + t.dataset.tab).classList.add("active");
       if (t.dataset.tab === "channels") renderChannels();
+      if (t.dataset.tab === "settings") loadSettingsUI();
     });
   });
 
@@ -252,6 +290,9 @@ pub const HTML: &str = r##"<!DOCTYPE html>
   }
 
   // ---------- channel management ----------
+  // Multi-source expansion state per channel (kept across re-renders).
+  var expandedIds = {};
+
   function renderChannels() {
     var body = $("chBody");
     body.innerHTML = "";
@@ -268,10 +309,12 @@ pub const HTML: &str = r##"<!DOCTYPE html>
     filtered.forEach(function (c) {
       var srcs = c.sources || [];
       var activeIdx = c.active_source != null ? c.active_source : 0;
+      if (activeIdx < 0 || activeIdx >= srcs.length) activeIdx = 0;
       var cb = c.circuit || {};
       var cbBadge = cb.open
         ? '<span class="badge b-red">熔断</span>'
         : (cb.failures ? '<span class="badge b-amber">失败 ' + cb.failures + "</span>" : "");
+      var isExpanded = !!expandedIds[c.id];
 
       var box = document.createElement("div");
       box.className = "panel";
@@ -290,15 +333,24 @@ pub const HTML: &str = r##"<!DOCTYPE html>
         "</span></div>";
       box.appendChild(head);
 
+      // Source table: only the current (active) source row is visible by
+      // default; the rest stay folded behind an expand button.
       var tbl = document.createElement("table");
       var html = "<tr><th>源</th><th>健康</th><th>地址</th></tr>";
       srcs.forEach(function (s, i) {
         var active = i === activeIdx;
-        html += "<tr>" +
+        var show = srcs.length <= 1 || isExpanded || i === activeIdx;
+        html += '<tr data-src="' + i + '" style="display:' + (show ? "" : "none") + '">' +
           "<td>" + (active ? '<span class="badge b-blue">当前源 ' + (i + 1) + "</span>" : "源 " + (i + 1)) + "</td>" +
           "<td>" + healthBadge(s.health) + "</td>" +
           '<td><span class="src-url">' + esc(s.url || "") + "</span></td></tr>";
       });
+      if (srcs.length > 1) {
+        html += '<tr><td colspan="3" style="text-align:right">' +
+          '<button class="btnExpand" type="button">' +
+          (isExpanded ? "收起其他源" : "展开全部 " + srcs.length + " 个源") +
+          "</button></td></tr>";
+      }
       tbl.innerHTML = html;
       box.appendChild(tbl);
       body.appendChild(box);
@@ -311,6 +363,20 @@ pub const HTML: &str = r##"<!DOCTYPE html>
           deleteChannel(c.id, head.querySelector(".btnDelete"));
         }
       });
+
+      var expBtn = tbl.querySelector(".btnExpand");
+      if (expBtn) {
+        expBtn.addEventListener("click", function () {
+          expandedIds[c.id] = !expandedIds[c.id];
+          tbl.querySelectorAll("tr[data-src]").forEach(function (tr) {
+            var idx = parseInt(tr.getAttribute("data-src"), 10);
+            tr.style.display = expandedIds[c.id] || idx === activeIdx ? "" : "none";
+          });
+          expBtn.textContent = expandedIds[c.id]
+            ? "收起其他源"
+            : "展开全部 " + srcs.length + " 个源";
+        });
+      }
     });
   }
 
@@ -347,6 +413,50 @@ pub const HTML: &str = r##"<!DOCTYPE html>
 
   $("chSearch").addEventListener("input", function () {
     if (diag) renderChannels();
+  });
+
+  // ---------- settings ----------
+  function loadSettingsUI() {
+    fetch("/api/settings", { cache: "no-store" })
+      .then(function (r) { return r.json(); })
+      .then(function (j) {
+        if (!j || j.success !== true) throw new Error("bad payload");
+        var d = j.data || {};
+        $("setPolicy").checked = !!d.source_policy_enabled;
+        $("setGroup").checked = !!d.import_group_enabled;
+        $("setHint").textContent = "设置来自引擎";
+      })
+      .catch(function () { $("setHint").textContent = "读取失败"; });
+  }
+
+  function saveSetting(key, checked) {
+    var body = {};
+    body[key] = checked;
+    var el = $("setResult");
+    el.className = "result ok";
+    el.textContent = "保存中…";
+    fetch("/api/settings", {
+      method: "PUT",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(body),
+    })
+      .then(function (r) { return r.json(); })
+      .then(function (j) {
+        if (!j || j.success !== true) throw new Error((j && j.error) || "保存失败");
+        var d = j.data || {};
+        $("setPolicy").checked = !!d.source_policy_enabled;
+        $("setGroup").checked = !!d.import_group_enabled;
+        el.textContent = "已保存：同频道源准入 " + (d.source_policy_enabled ? "开启" : "关闭") +
+          " · 导入同名聚合 " + (d.import_group_enabled ? "开启" : "关闭");
+      })
+      .catch(function (e) { el.className = "result err"; el.textContent = "保存失败：" + e.message; });
+  }
+
+  $("setPolicy").addEventListener("change", function () {
+    saveSetting("source_policy_enabled", this.checked);
+  });
+  $("setGroup").addEventListener("change", function () {
+    saveSetting("import_group_enabled", this.checked);
   });
 
   // ---------- import ----------

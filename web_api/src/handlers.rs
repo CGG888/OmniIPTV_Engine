@@ -244,6 +244,10 @@ pub async fn get_diag(State(state): State<Arc<AppState>>) -> impl IntoResponse {
             "redirects_total": policy_redirects,
             "rejected_no_target_total": policy_rejects,
         },
+        "settings": {
+            "source_policy_enabled": state.app_settings.is_source_policy_enabled(),
+            "import_group_enabled": state.app_settings.is_import_group_enabled(),
+        },
         "channels": channels_status,
     }))
 }
@@ -899,6 +903,12 @@ pub async fn import_m3u_from_url(
 /// This is what lets the join-admission policy recognise one channel's
 /// candidate URLs as belonging together and only allow its active source.
 async fn run_m3u_import(state: &Arc<AppState>, entries: Vec<ParsedM3uEntry>) -> Value {
+    // When the grouping toggle is enabled, URL lines that carry the same
+    // channel identity (`tvg-id`, else `tvg-name`, else display name) collapse
+    // into a single logical channel with multiple sources; otherwise every URL
+    // line becomes its own channel (legacy behaviour).
+    let grouping = state.app_settings.is_import_group_enabled();
+
     // Group URL lines by channel identity (first-seen order preserved).
     let mut names: Vec<String> = Vec::new();
     let mut tvg_ids: Vec<Option<String>> = Vec::new();
@@ -910,19 +920,24 @@ async fn run_m3u_import(state: &Arc<AppState>, entries: Vec<ParsedM3uEntry>) -> 
         if url.is_empty() {
             continue;
         }
-        let key = entry
-            .tvg_id
-            .as_ref()
-            .map(|s| s.trim().to_lowercase())
-            .filter(|s| !s.is_empty())
-            .or_else(|| {
-                entry
-                    .tvg_name
-                    .as_ref()
-                    .map(|s| s.trim().to_lowercase())
-                    .filter(|s| !s.is_empty())
-            })
-            .unwrap_or_else(|| entry.name.trim().to_lowercase());
+        let key = if grouping {
+            entry
+                .tvg_id
+                .as_ref()
+                .map(|s| s.trim().to_lowercase())
+                .filter(|s| !s.is_empty())
+                .or_else(|| {
+                    entry
+                        .tvg_name
+                        .as_ref()
+                        .map(|s| s.trim().to_lowercase())
+                        .filter(|s| !s.is_empty())
+                })
+                .unwrap_or_else(|| entry.name.trim().to_lowercase())
+        } else {
+            // Grouping disabled: keep every URL line as a separate channel.
+            format!("__line_{}", names.len())
+        };
 
         let idx = match index.get(&key) {
             Some(&i) => i,
@@ -1066,4 +1081,62 @@ pub async fn delete_channel(
 /// GET /console - standalone control page (M3U import / channel management)
 pub async fn get_console_page() -> impl IntoResponse {
     Html(console_page::HTML)
+}
+
+/// GET /api/settings - Current runtime settings
+pub async fn get_settings(State(state): State<Arc<AppState>>) -> impl IntoResponse {
+    ApiResponse::success(settings_json(&state))
+}
+
+/// PUT /api/settings - Update runtime settings (persisted to the DB)
+///
+/// Accepts a JSON object with any of the supported booleans, e.g.
+/// `{"source_policy_enabled": false}` or `{"import_group_enabled": true}`.
+pub async fn update_settings(
+    State(state): State<Arc<AppState>>,
+    Json(payload): Json<Value>,
+) -> impl IntoResponse {
+    let mut changed = false;
+
+    if let Some(v) = payload.get("source_policy_enabled").and_then(|x| x.as_bool()) {
+        // Mirrors into the hot path used by the front server on every join.
+        state.source_policy.set_enabled(v);
+        state.app_settings.set_source_policy_enabled(v);
+        super::state::persist_setting(
+            &state.db,
+            super::state::KEY_SOURCE_POLICY_ENABLED,
+            if v { "1" } else { "0" },
+        )
+        .await;
+        changed = true;
+    }
+
+    if let Some(v) = payload.get("import_group_enabled").and_then(|x| x.as_bool()) {
+        state.app_settings.set_import_group_enabled(v);
+        super::state::persist_setting(
+            &state.db,
+            super::state::KEY_IMPORT_GROUP_ENABLED,
+            if v { "1" } else { "0" },
+        )
+        .await;
+        changed = true;
+    }
+
+    if !changed {
+        return ApiResponse::<Value>::error_with_status(
+            StatusCode::BAD_REQUEST,
+            "No supported setting provided (source_policy_enabled / import_group_enabled)",
+        )
+        .into_response();
+    }
+
+    ApiResponse::success(settings_json(&state)).into_response()
+}
+
+/// Build the current settings payload.
+fn settings_json(state: &Arc<AppState>) -> Value {
+    json!({
+        "source_policy_enabled": state.app_settings.is_source_policy_enabled(),
+        "import_group_enabled": state.app_settings.is_import_group_enabled(),
+    })
 }
