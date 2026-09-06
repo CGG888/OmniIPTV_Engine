@@ -611,37 +611,116 @@ pub async fn stream_channel(
 ) -> Result<axum::response::Response, ApiResponse<Value>> {
     use omni_core_network::igmp::create_multicast_socket;
 
-    // Get multicast config (parsed from the channel's rtp:// URL), then apply
-    // network-level overrides from [network] settings: recv buffer, TTL, and the
-    // default interface when the URL did not specify `rtp://<iface>@...`.
-    let mut multicast_cfg = {
+    // Resolve the logical channel and its current active source URL.
+    let (channel, active_url) = {
         let channels = state.channel_manager.read().await.get_channels().await;
-        let channel = channels.iter().find(|c| c.id == channel_id)
+        let channel = channels
+            .iter()
+            .find(|c| c.id == channel_id)
             .ok_or_else(|| ApiResponse::<Value>::error_with_status(StatusCode::NOT_FOUND, "Channel not found"))?;
-        channel.get_multicast_config()
-            .ok_or_else(|| ApiResponse::<Value>::error_with_status(StatusCode::NOT_FOUND, "Failed to get multicast config"))?
+        let url = channel.get_active_url().ok_or_else(|| {
+            ApiResponse::<Value>::error_with_status(StatusCode::NOT_FOUND, "Channel has no active source")
+        })?;
+        (channel.clone(), url)
     };
 
-    let net = &state.settings.network;
-    multicast_cfg.recv_buffer_size = net.recv_buffer_size_bytes();
-    multicast_cfg.multicast_ttl = net.multicast_ttl;
-    if multicast_cfg.interface_name.is_none() {
-        multicast_cfg.interface_name = net.multicast_interface.clone();
+    // Scheme decides how the active source is served.
+    let scheme = {
+        let s = active_url.trim().to_ascii_lowercase();
+        match s.find("://") {
+            Some(idx) => s[..idx].to_string(),
+            None => s,
+        }
+    };
+
+    match scheme.as_str() {
+        // Multicast: join the group via the channel's parsed rtp:// config
+        // with [network]-level overrides (recv buffer, TTL, default iface).
+        "rtp" => {
+            let mut multicast_cfg = channel.get_multicast_config().ok_or_else(|| {
+                ApiResponse::<Value>::error_with_status(StatusCode::BAD_REQUEST, "Invalid rtp:// active source URL")
+            })?;
+
+            let net = &state.settings.network;
+            multicast_cfg.recv_buffer_size = net.recv_buffer_size_bytes();
+            multicast_cfg.multicast_ttl = net.multicast_ttl;
+            if multicast_cfg.interface_name.is_none() {
+                multicast_cfg.interface_name = net.multicast_interface.clone();
+            }
+
+            let udp_socket = create_multicast_socket(&multicast_cfg)
+                .map_err(|e| ApiResponse::<Value>::error(format!("Failed to join multicast: {}", e)))?;
+
+            tracing::info!("Streaming channel {} from {}", channel_id, multicast_cfg.multicast_ip);
+
+            let body = stream_multicast_udp(udp_socket);
+
+            Ok(axum::response::Response::builder()
+                .status(StatusCode::OK)
+                .header("Content-Type", "video/mp2t")
+                .header("Cache-Control", "no-cache")
+                .body(body)
+                .unwrap())
+        }
+        // Unicast http/rtsp: redirect to the existing engine proxy routes so
+        // the stream is served by the same code paths as /http/* and /rtsp/*.
+        "rtsp" | "http" => {
+            let location = unicast_proxy_location(&active_url).ok_or_else(|| {
+                ApiResponse::<Value>::error_with_status(StatusCode::BAD_REQUEST, "Unsupported source URL")
+            })?;
+            Ok(axum::response::Response::builder()
+                .status(StatusCode::FOUND)
+                .header("Location", location)
+                .body(axum::body::Body::from(""))
+                .unwrap())
+        }
+        // https: no engine TLS proxy exists; hand the upstream URL to the
+        // player directly (cross-origin media is fine for players).
+        "https" => Ok(axum::response::Response::builder()
+            .status(StatusCode::FOUND)
+            .header("Location", active_url.as_str())
+            .body(axum::body::Body::from(""))
+            .unwrap()),
+        "udp" => Err(ApiResponse::<Value>::error_with_status(
+            StatusCode::BAD_REQUEST,
+            "udp:// sources are not proxied; use rtp:// or request /rtp/<ip:port>",
+        )),
+        _ => Err(ApiResponse::<Value>::error_with_status(
+            StatusCode::BAD_REQUEST,
+            "Unsupported active source scheme",
+        )),
     }
+}
 
-    let udp_socket = create_multicast_socket(&multicast_cfg)
-        .map_err(|e| ApiResponse::<Value>::error(format!("Failed to join multicast: {}", e)))?;
+/// Ensure an explicit port on `host[:port]` (engine proxy routes require one).
+fn ensure_host_port(host_port: &str, default_port: u16) -> String {
+    if host_port.contains(':') {
+        host_port.to_string()
+    } else {
+        format!("{}:{}", host_port, default_port)
+    }
+}
 
-    tracing::info!("Streaming channel {} from {}", channel_id, multicast_cfg.multicast_ip);
-
-    let body = stream_multicast_udp(udp_socket);
-
-    Ok(axum::response::Response::builder()
-        .status(StatusCode::OK)
-        .header("Content-Type", "video/mp2t")
-        .header("Cache-Control", "no-cache")
-        .body(body)
-        .unwrap())
+/// Map a unicast (rtsp:// or http://) source URL to an engine proxy path
+/// (`/rtsp/<host:port[/path]>` / `/http/<host:port[/path]>`), filling in the
+/// default port when the source URL omits it. Returns `None` for other schemes.
+fn unicast_proxy_location(url: &str) -> Option<String> {
+    let t = url.trim();
+    let lower = t.to_ascii_lowercase();
+    let (prefix, rest) = if lower.starts_with("rtsp://") {
+        ("/rtsp/", &t[7..])
+    } else if lower.starts_with("http://") {
+        ("/http/", &t[7..])
+    } else {
+        return None;
+    };
+    let default_port: u16 = if prefix == "/rtsp/" { 554 } else { 80 };
+    let (host_part, path_part) = match rest.find('/') {
+        Some(pos) => (&rest[..pos], &rest[pos..]),
+        None => (rest, "/"),
+    };
+    let host = ensure_host_port(host_part, default_port);
+    Some(format!("{}{}{}", prefix, host, path_part))
 }
 
 /// GET /rtp/:addr - Direct RTP proxy without database (e.g. /rtp/239.77.0.119:5146)

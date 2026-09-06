@@ -557,7 +557,7 @@ fix: resolve IGMP leave race condition
 
 | 方法 | 路径 | 说明 |
 |------|------|------|
-| GET | `/stream/:id` | HTTP 拉流（通过 DB 查频道） |
+| GET | `/stream/:id` | 按频道 active 源取流：rtp:// 组播直发；rtsp://、http:// 302 到引擎代理路由；https:// 302 直连 |
 | GET | `/rtp/*addr` | 直接 RTP 代理（无需 DB，格式 `/rtp/IP:PORT?fcc=host:port`） |
 | GET | `/rtsp/*addr` | RTSP 代理（格式 `/rtsp/host:port/path`） |
 | GET | `/http/*addr` | HTTP 代理（格式 `/http/host:port/path`） |

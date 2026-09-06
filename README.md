@@ -229,9 +229,9 @@ fcc_buffer_size_mb = 4     # 每频道 4MB GOP 缓存
 | GET | `/api/channels/:id/stream` | 获取播放 URL |
 | POST | `/api/channels/:id/switch` | 切换源 |
 | GET | `/api/epg/match?name=xxx` | EPG 台标匹配（当前仅返回归一化结果） |
-| WS | `/api/ws` | WebSocket 实时监控 |
-| GET | `/stream/:id` | 组播→HTTP 直播流（视频播放器直连） |
-| GET | `/rtp/:addr` | 免数据库直连 RTP 组播代理，如 `/rtp/239.77.0.119:5146` |
+| WS | `/ws` | WebSocket 实时监控 |
+| GET | `/stream/:id` | 按频道 active 源取流：rtp:// 组播直发，rtsp/http 302 到引擎代理，https 直连 |
+| GET | `/rtp/:addr` | 免数据库直连 RTP 组播代理，如 `/rtp/239.77.0.119:5146`（front server 处理） |
 
 ## 许可证
 
