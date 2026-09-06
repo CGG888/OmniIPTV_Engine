@@ -337,6 +337,30 @@ impl FailoverOrchestrator {
         }
     }
 
+    /// Replace a channel's full source list (console source editor). The
+    /// active index is clamped to the new list length. Returns whether it
+    /// existed.
+    pub async fn replace_channel_sources(
+        &self,
+        channel_id: u32,
+        sources: Vec<ChannelSource>,
+        active: usize,
+    ) -> bool {
+        let mut channels = self.channels.write().await;
+        match channels.iter_mut().find(|c| c.id == channel_id) {
+            Some(c) => {
+                c.sources = sources;
+                c.active_source = if c.sources.is_empty() {
+                    0
+                } else {
+                    active.min(c.sources.len() - 1)
+                };
+                true
+            }
+            None => false,
+        }
+    }
+
     /// Switch to next available source
     pub async fn switch_to_next_backup(&self, channel_id: u32) -> Option<bool> {
         // Check circuit breaker

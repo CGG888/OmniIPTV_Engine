@@ -152,17 +152,18 @@ pub async fn get_diag(State(state): State<Arc<AppState>>) -> impl IntoResponse {
         .map(|(c, _)| (c.id, c.name.clone()))
         .collect();
 
-    // channel number -> (group, logo) metadata from the DB (console display).
-    let meta_rows: Vec<(i64, Option<String>, Option<String>)> = sqlx::query_as(
-        "SELECT number, group_name, logo FROM logical_channels",
+    // channel number -> (group, logo, tvg_id) metadata from the DB.
+    let meta_rows: Vec<(i64, Option<String>, Option<String>, Option<String>)> = sqlx::query_as(
+        "SELECT number, group_name, logo, epg_channel_id FROM logical_channels",
     )
     .fetch_all(&state.db)
     .await
     .unwrap_or_default();
-    let meta_by_number: std::collections::HashMap<i64, (Option<String>, Option<String>)> =
+    let meta_by_number:
+        std::collections::HashMap<i64, (Option<String>, Option<String>, Option<String>)> =
         meta_rows
             .into_iter()
-            .map(|(n, g, l)| (n, (g, l)))
+            .map(|(n, g, l, t)| (n, (g, l, t)))
             .collect();
 
     let streaming_channels: Vec<Value> = streaming
@@ -241,6 +242,7 @@ pub async fn get_diag(State(state): State<Arc<AppState>>) -> impl IntoResponse {
                 "active_source": eff_active,
                 "group": meta.and_then(|m| m.0.clone()),
                 "logo": meta.and_then(|m| m.1.clone()),
+                "tvg_id": meta.and_then(|m| m.2.clone()),
                 "sources": c
                     .sources
                     .iter()
@@ -1279,7 +1281,11 @@ pub async fn update_channel_meta(
     }
 
     let mut ok_meta = true;
-    for (field, dbcol) in [("group", "group_name"), ("logo", "logo")] {
+    for (field, dbcol) in [
+        ("group", "group_name"),
+        ("logo", "logo"),
+        ("tvg_id", "epg_channel_id"),
+    ] {
         if payload.get(field).is_some() {
             let val: Option<String> = payload
                 .get(field)
@@ -1303,7 +1309,87 @@ pub async fn update_channel_meta(
         }
     }
 
-    if !ok_name || !ok_meta {
+    // Optional full source-list rewrite: `sources` is an array of URL strings.
+    // Sources are renumbered in list order; the old active index is kept when
+    // it still points at an existing source (otherwise clamped to the first).
+    let mut ok_sources = true;
+    if let Some(arr) = payload.get("sources").and_then(|v| v.as_array()) {
+        let urls: Vec<String> = arr
+            .iter()
+            .filter_map(|x| x.as_str())
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .collect();
+        if urls.is_empty() {
+            return ApiResponse::<Value>::error_with_status(
+                StatusCode::BAD_REQUEST,
+                "sources must contain at least one URL",
+            )
+            .into_response();
+        }
+        // Keep the previous active index when possible.
+        let old_active = {
+            let cm = state.channel_manager.read().await;
+            cm.get_channels()
+                .await
+                .iter()
+                .find(|c| c.id == channel_id)
+                .map(|c| c.active_source)
+                .unwrap_or(0)
+        };
+        let source_objs: Vec<Value> = urls
+            .iter()
+            .enumerate()
+            .map(|(j, u)| {
+                json!({
+                    "id": j as u32 + 1,
+                    "name": format!("源 {}", j + 1),
+                    "url": u,
+                    "priority": j as u32 + 1,
+                })
+            })
+            .collect();
+        let sources_json = serde_json::to_string(&source_objs)
+            .unwrap_or_else(|_| "[]".to_string());
+
+        let source_vec: Vec<omni_core_logic::channel_manager::ChannelSource> = urls
+            .iter()
+            .enumerate()
+            .map(|(j, u)| {
+                omni_core_logic::channel_manager::ChannelSource::new(
+                    j as u32 + 1,
+                    format!("源 {}", j + 1),
+                    u.clone(),
+                    j as u8 + 1,
+                )
+            })
+            .collect();
+
+        let up = sqlx::query(
+            "UPDATE logical_channels SET sources = ?, active_source = ? WHERE number = ?",
+        )
+        .bind(&sources_json)
+        .bind(old_active as i64)
+        .bind(num)
+        .execute(&state.db)
+        .await
+        .map(|r| r.rows_affected() > 0)
+        .unwrap_or(false);
+
+        if up {
+            state
+                .channel_manager
+                .write()
+                .await
+                .replace_channel_sources(channel_id, source_vec, old_active)
+                .await;
+            state.refresh_policy().await;
+        } else {
+            ok_sources = false;
+        }
+    }
+
+    if !ok_name || !ok_meta || !ok_sources {
         return ApiResponse::<Value>::error_with_status(
             StatusCode::NOT_FOUND,
             "Channel not found",
