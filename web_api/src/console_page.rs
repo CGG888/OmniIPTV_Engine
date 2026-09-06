@@ -1803,6 +1803,7 @@ pub const HTML: &str = r##"<!DOCTYPE html>
   var mpMod = null;        // cached ESM module
   var mpLoading = false;   // module import in-flight
   var mpQueue = [];        // callbacks while module loads
+  var urlProbeSent = {};   // per-playGeneration HEAD probes (diagnostics)
   var playGen = 0;         // guards stale async play attempts
   var curChan = null;      // channel currently in the modal
   // Play-outcome reporting: record the result of an actual play attempt to
@@ -2010,7 +2011,26 @@ pub const HTML: &str = r##"<!DOCTYPE html>
           var det = e || {};
           var code = det.code != null ? det.code : "";
           var msg = det.msg || det.message || "";
+          // Diagnostics: print the exact URL the MSE worker fetched, then
+          // compare with a main-thread HEAD probe. A worker 404 while the
+          // main-thread probe returns 200 points at the worker/absolute-form
+          // request path; a 404 on both points outside the engine.
           console.error("[MSE] playback error detail:", e);
+          console.error("[MSE] fetch url:", url);
+          if (!urlProbeSent[myGen]) {
+            urlProbeSent[myGen] = 1;
+            try {
+              fetch(url, { method: "HEAD", cache: "no-store" })
+                .then(function (r) {
+                  console.error("[MSE] main-thread HEAD status:", r.status, r.statusText);
+                })
+                .catch(function (err) {
+                  console.error("[MSE] main-thread HEAD failed:", String(err));
+                });
+            } catch (err) {
+              console.error("[MSE] main-thread HEAD threw:", String(err));
+            }
+          }
           var suffix = (code !== "" ? " (code=" + code + ")" : "") + (msg ? " " + msg : "");
           showNote("MSE 播放错误" + suffix, true);
           finishOutcome(false, "MSE 播放错误" + suffix);

@@ -231,6 +231,13 @@ fn handle_client(
     }
 
     // --- 3. Everything else ->tunnel to the internal axum backend -----------
+    // A request whose target looks like /rtp but did not classify here (e.g.
+    // absolute-form that origin_form_path could not normalize) would be
+    // answered 404 by axum, which has no /rtp route — log it for diagnostics.
+    let target = line.split_whitespace().nth(1).unwrap_or("");
+    if target.to_ascii_lowercase().contains("/rtp/") {
+        warn!("unclassified /rtp-looking request line: {}", line);
+    }
     tunnel_to_backend(client, backend, &head)
 }
 
