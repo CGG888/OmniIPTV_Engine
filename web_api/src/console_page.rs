@@ -975,7 +975,7 @@ pub const HTML: &str = r##"<!DOCTYPE html>
     applyRefreshInterval(val);
   }
 
-  // ---------- mpegts.js Player (UMD via script tag) ----------
+  // ---------- mpegts.js Player (dual-track: native first, MSE fallback) ----------
   // Modal HTML injected here so DOM is ready when event listeners attach
   document.body.insertAdjacentHTML("beforeend",
     '<div id="playerModal"><div class="player-box">' +
@@ -989,112 +989,187 @@ pub const HTML: &str = r##"<!DOCTYPE html>
     '<div class="player-url" id="pmUrlBar"></div></div></div>'
   );
 
-  var mp = null;           // mpegts.js player instance
-  var mpReady = false;
-  var mpLoading = false;
+  var mp = null;           // @rtp2httpd/mpegts.js player instance (MSE)
+  var mpMod = null;        // cached ESM module
+  var mpLoading = false;   // module import in-flight
+  var mpQueue = [];        // callbacks while module loads
+  var playGen = 0;         // guards stale async play attempts
+  var curChan = null;      // channel currently in the modal
 
-  function loadMpegts(cb) {
-    if (mpReady || mpLoading) {
-      if (mpReady) { cb(); return; }
-      var check = setInterval(function () { if (mpReady) { clearInterval(check); cb(); } }, 100);
-      return;
-    }
+  // Load @rtp2httpd/mpegts.js (CGG888 fork, ESM-only) via dynamic import.
+  // NOTE: plain `mpegts.js@3.1.2` does NOT exist on npm (only <=1.8.2); the
+  // fork package name is @rtp2httpd/mpegts.js and it ships ESM only.
+  function ensureMpegts(cb) {
+    if (mpMod) { cb(mpMod); return; }
+    mpQueue.push(cb);
+    if (mpLoading) return;
     mpLoading = true;
-    var scr = document.createElement("script");
-    scr.src = "https://cdn.jsdelivr.net/npm/mpegts.js@3.1.2/dist/mpegts.min.js";
-    scr.onload = function () { mpReady = true; mpLoading = false; cb(); };
-    scr.onerror = function () {
-      mpLoading = false;
-      var note = document.getElementById("pmNote");
-      if (note) { note.textContent = "播放器加载失败，请检查网络"; note.className = "pm-note err"; }
-    };
-    document.head.appendChild(scr);
+    import("https://cdn.jsdelivr.net/npm/@rtp2httpd/mpegts.js@3.1.2/dist/mpegts.esm.js")
+      .then(function (mod) {
+        mpMod = mod;
+        mpLoading = false;
+        var q = mpQueue; mpQueue = [];
+        q.forEach(function (f) { try { f(mod); } catch (e) {} });
+      })
+      .catch(function () {
+        mpLoading = false;
+        var q = mpQueue; mpQueue = [];
+        q.forEach(function (f) { try { f(null); } catch (e) {} });
+        var n = document.getElementById("pmNote");
+        if (n) { n.textContent = "MSE 播放器加载失败，请检查网络后重试"; n.className = "pm-note err"; }
+      });
   }
 
   function mpDestroy() {
     if (mp) {
-      try { mp.pause(); } catch (e) {}
+      try { if (mp.pause) mp.pause(); } catch (e) {}
       try { if (mp.unload) mp.unload(); } catch (e) {}
       try { if (mp.destroy) mp.destroy(); } catch (e) {}
       mp = null;
     }
     var v = document.getElementById("pmVideo");
     if (v) {
+      v.pause();
       v.removeAttribute("src");
       v.load();
       v.style.display = "none";
-      // Remove native event listeners
       v.onerror = null;
       v.oncanplay = null;
+      v.onplaying = null;
     }
   }
 
-  // Try native HTMLVideoElement playback (no library needed)
-  function tryNativePlay(url) {
-    var note = document.getElementById("pmNote");
-    var v = document.getElementById("pmVideo");
-    mpDestroy();
-    v.style.display = "block";
-    if (note) { note.textContent = "正在播放（原生）…"; note.style.display = "block"; }
-    v.onerror = function () {
-      // Native playback failed — fall back to mpegts.js MSE
-      v.onerror = null;
-      v.oncanplay = null;
-      tryMpegtsPlay(url);
-    };
-    v.oncanplay = function () {
-      v.onerror = null;
-      v.oncanplay = null;
-      if (note) { note.style.display = "none"; }
-    };
-    v.src = url;
-    v.play().catch(function () {});
+  function showNote(text, isErr) {
+    var n = document.getElementById("pmNote");
+    if (!n) return;
+    n.textContent = text;
+    n.className = "pm-note" + (isErr ? " err" : "");
+    n.style.display = "block";
   }
 
-  // Fallback: mpegts.js MSE playback
-  function tryMpegtsPlay(url) {
-    var note = document.getElementById("pmNote");
+  // Map a channel source URL to a browser-playable (engine-proxied) HTTP URL.
+  function buildPlayUrl(c, idx) {
+    var srcs = (c && c.sources) || [];
+    var src = srcs[idx] && srcs[idx].url || "";
+    if (!src) return "";
+    var base = window.location.protocol + "//" + window.location.host;
+    if (/^rtp:\/\//i.test(src)) {
+      // Multicast: engine resolves the ACTIVE multicast for the channel.
+      // When this source IS the active one, use the DB-driven /stream/<id>;
+      // otherwise use the raw multicast proxy (policy may 302 to the active
+      // group — engine only ever joins the active source).
+      if (idx === (c.active_source != null ? c.active_source : 0)) {
+        return base + "/stream/" + c.id;
+      }
+      var addr = src.replace(/^rtp:\/\//i, "").replace(/^[^@]*@/, "");
+      return base + "/rtp/" + addr;
+    }
+    if (/^rtsp:\/\//i.test(src)) {
+      return base + "/rtsp/" + src.replace(/^rtsp:\/\//i, "");
+    }
+    if (/^https:\/\//i.test(src)) {
+      return src; // HTTPS unicast: direct (no engine TLS proxy exists)
+    }
+    if (/^http:\/\//i.test(src)) {
+      // Same-origin engine proxy avoids CORS issues for MSE fallback.
+      var rest = src.replace(/^http:\/\//i, "");          // host[:port]/path
+      var slash = rest.indexOf("/");
+      var hp = slash >= 0 ? rest.slice(0, slash) : rest;  // host[:port]
+      var p = slash >= 0 ? rest.slice(slash + 1) : "";
+      if (hp.indexOf(":") < 0) hp += ":80";
+      return base + "/http/" + hp + (p ? "/" + p : "");
+    }
+    return src;
+  }
+
+  // MSE playback via @rtp2httpd/mpegts.js (CGG888 fork API).
+  function msePlay(url) {
     var v = document.getElementById("pmVideo");
-    if (note) { note.textContent = "正在加载 MSE 播放器…"; note.style.display = "block"; }
-    loadMpegts(function () {
+    var myGen = ++playGen;
+    showNote("正在加载 MSE 播放器…", false);
+    ensureMpegts(function (mod) {
+      if (myGen !== playGen) return;          // stale (user switched/closed)
+      if (!mod) return;                        // error note already shown
       mpDestroy();
       try {
-        mp = window.mpegts.createPlayer({
-          type: "mpegts",
-          isLive: true,
-          url: url,
+        if (mod.isSupported && !mod.isSupported()) {
+          showNote("当前浏览器不支持 MSE 播放", true);
+          return;
+        }
+        mp = mod.createPlayer(v, { liveSync: false });
+        mp.on("error", function (e) {
+          if (myGen !== playGen) return;
+          showNote("MSE 播放错误: " + ((e && e.message) || String(e)), true);
         });
-        mp.on(window.mpegts.Events.ERROR, function (e) {
-          var n = document.getElementById("pmNote");
-          if (n) { n.textContent = "MSE 播放错误: " + (e && e.message || String(e)); n.className = "pm-note err"; }
-        });
-        mp.attachMediaElement(v);
-        mp.load();
+        mp.loadSegments([{ url: url }]);
         v.style.display = "block";
-        if (note) { note.style.display = "none"; }
+        var n = document.getElementById("pmNote");
+        if (n) n.style.display = "none";
         v.play().catch(function () {});
-      } catch (e) {
-        if (note) { note.textContent = "MSE 播放初始化失败: " + e.message; note.className = "pm-note err"; }
+      } catch (err) {
+        if (myGen === playGen) showNote("MSE 播放初始化失败: " + err.message, true);
       }
     });
   }
 
-  // Dual-track: native first, MSE fallback
+  // Native HTMLVideoElement playback (browser plays MPEG-TS over HTTP directly).
+  function nativePlay(url) {
+    var v = document.getElementById("pmVideo");
+    var myGen = ++playGen;
+    mpDestroy();
+    v.style.display = "block";
+    showNote("正在播放（原生解码）…", false);
+    v.onerror = function () {
+      // Native failed (unsupported codec/format) — fall back to MSE.
+      if (myGen !== playGen) return;
+      v.onerror = null;
+      v.oncanplay = null;
+      v.onplaying = null;
+      msePlay(url);
+    };
+    v.oncanplay = function () {
+      if (myGen !== playGen) return;
+      v.onerror = null;
+      v.oncanplay = null;
+      var n = document.getElementById("pmNote");
+      if (n) n.style.display = "none";
+    };
+    v.onplaying = function () {
+      if (myGen !== playGen) return;
+      v.onerror = null;
+      v.oncanplay = null;
+      var n = document.getElementById("pmNote");
+      if (n) n.style.display = "none";
+    };
+    try {
+      v.src = url;
+      var p = v.play();
+      if (p && p.catch) p.catch(function () {});
+    } catch (e) {
+      msePlay(url);
+    }
+  }
+
+  // Dual-track entry: native first, MSE (@rtp2httpd/mpegts.js) on failure.
   function startPlay(url) {
-    tryNativePlay(url);
+    if (!url) { showNote("该源无可用播放地址", true); return; }
+    nativePlay(url);
   }
 
   function openPlayerModal(c) {
     var modal = document.getElementById("playerModal");
     var nameEl = document.getElementById("pmName");
-    var note = document.getElementById("pmNote");
-    var v = document.getElementById("pmVideo");
     var sel = document.getElementById("pmSrcSel");
     var urlBar = document.getElementById("pmUrlBar");
     var curUrlEl = document.getElementById("pmCurUrl");
     if (!modal || !nameEl) return;
-    if (note) { note.textContent = "正在加载播放器…"; note.className = "pm-note"; note.style.display = "block"; }
-    if (v) { v.style.display = "none"; v.src = ""; }
+    curChan = c;
+    playGen++; // cancel any in-flight play from a previous open
+    mpDestroy();
+    var n = document.getElementById("pmNote");
+    if (n) { n.className = "pm-note"; n.style.display = "block"; n.textContent = "正在准备播放…"; }
+    var v = document.getElementById("pmVideo");
+    if (v) { v.style.display = "none"; v.removeAttribute("src"); }
     nameEl.textContent = (c.name || "频道") + " #" + c.id;
     var srcs = (c.sources || []).map(function (s, i) {
       return { url: s.url || "", label: "源 " + (i + 1) + (i === c.active_source ? " ★当前" : "") };
@@ -1105,45 +1180,45 @@ pub const HTML: &str = r##"<!DOCTYPE html>
       sel.innerHTML = "";
       srcs.forEach(function (s, i) {
         var opt = document.createElement("option");
-        opt.value = s.url;
+        opt.value = String(i);
         opt.textContent = s.label;
         sel.appendChild(opt);
       });
       sel.selectedIndex = activeIdx;
     }
-    var baseUrl = window.location.protocol + "//" + window.location.host;
-    var streamUrl = srcs.length > activeIdx ? (baseUrl + "/stream/" + c.id) : "";
-    if (curUrlEl) curUrlEl.textContent = streamUrl;
-    if (urlBar) urlBar.textContent = "GET " + streamUrl;
+    var playUrl = buildPlayUrl(c, activeIdx);
+    if (curUrlEl) curUrlEl.textContent = playUrl;
+    if (urlBar) urlBar.textContent = "GET " + playUrl;
     modal.style.display = "flex";
-    loadMpegts(function () {
-      if (srcs.length > 0) {
-        startPlay(streamUrl);
-      } else {
-        if (note) { note.textContent = "该频道暂无播放地址"; note.className = "pm-note err"; }
-      }
-    });
+    if (srcs.length === 0) {
+      showNote("该频道暂无播放源", true);
+      return;
+    }
+    startPlay(playUrl); // native attempt does NOT wait for the MSE library
   }
 
-  function switchToSrc(url) {
-    if (!url) return;
+  function switchToSrc(idx) {
+    if (!curChan) return;
+    var playUrl = buildPlayUrl(curChan, idx);
     var curUrlEl = document.getElementById("pmCurUrl");
     var urlBar = document.getElementById("pmUrlBar");
-    if (curUrlEl) curUrlEl.textContent = url;
-    if (urlBar) urlBar.textContent = "GET " + url;
-    startPlay(url);
+    if (curUrlEl) curUrlEl.textContent = playUrl;
+    if (urlBar) urlBar.textContent = "GET " + playUrl;
+    startPlay(playUrl);
   }
 
   function closePlayerModal() {
+    playGen++;
     var modal = document.getElementById("playerModal");
     if (modal) modal.style.display = "none";
     mpDestroy();
+    curChan = null;
   }
 
   document.getElementById("pmClose").addEventListener("click", closePlayerModal);
   document.getElementById("pmSrcSel").addEventListener("change", function () {
-    var url = this.value;
-    if (url) switchToSrc(url);
+    var i = parseInt(this.value, 10);
+    if (!isNaN(i)) switchToSrc(i);
   });
   document.getElementById("playerModal").addEventListener("click", function (ev) {
     if (ev.target === this) closePlayerModal();
