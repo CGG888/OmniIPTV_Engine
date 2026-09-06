@@ -585,6 +585,10 @@ mod tests {
         // [failover]
         assert_eq!(settings.failover.circuit_breaker_max_failures, 3);
         assert_eq!(settings.failover.switch_cooldown_ms, 200);
+        // [failover.watchdog] (running no-data watchdog tunables)
+        assert_eq!(settings.failover.watchdog.poll_interval_ms, 2000);
+        assert_eq!(settings.failover.watchdog.no_data_polls, 3);
+        assert_eq!(settings.failover.watchdog.switch_cooldown_ms, 30000);
 
         // [epg]
         assert_eq!(settings.epg.max_levenshtein_distance, 5);

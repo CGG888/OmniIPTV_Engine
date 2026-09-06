@@ -247,6 +247,11 @@ pub struct FailoverConfig {
     pub circuit_breaker_max_failures: u32,
     /// Circuit breaker cooldown (seconds)
     pub circuit_breaker_cooldown_secs: u64,
+    /// Tunables for the *running* no-data watchdog (`web_api::auto_failover`).
+    /// Absent `[failover.watchdog]` subsection => [`WatchdogTunables::default`]
+    /// (which equals the previously hard-coded 2000 ms / 3 polls / 30 s).
+    #[serde(default)]
+    pub watchdog: WatchdogTunables,
 }
 
 impl Default for FailoverConfig {
@@ -256,6 +261,33 @@ impl Default for FailoverConfig {
             switch_cooldown_ms: 200,
             circuit_breaker_max_failures: 3,
             circuit_breaker_cooldown_secs: 300,
+            watchdog: WatchdogTunables::default(),
+        }
+    }
+}
+
+/// Tunables of the server-side no-data watchdog (`web_api/auto_failover.rs`).
+///
+/// These are the parameters that are actually applied at runtime, replacing
+/// the previously hard-coded constants. Defaults preserve current behaviour:
+/// poll every 2000 ms, declare no-data after 3 consecutive no-growth polls
+/// (≈6 s), and keep 30 s between automatic source switches.
+#[derive(Debug, Clone, Deserialize)]
+pub struct WatchdogTunables {
+    /// Poll interval (ms)
+    pub poll_interval_ms: u64,
+    /// Consecutive no-growth polls before a watched group is declared no-data
+    pub no_data_polls: u32,
+    /// Cooldown between automatic switches (ms), avoids flapping
+    pub switch_cooldown_ms: u64,
+}
+
+impl Default for WatchdogTunables {
+    fn default() -> Self {
+        Self {
+            poll_interval_ms: 2000,
+            no_data_polls: 3,
+            switch_cooldown_ms: 30000,
         }
     }
 }

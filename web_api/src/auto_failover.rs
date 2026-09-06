@@ -1,16 +1,19 @@
 //! Server-side no-data watchdog + automatic source failover.
 //!
-//! Every 2 s it samples the front-server channel registry. A multicast group
+//! Every poll interval (config `[failover.watchdog] poll_interval_ms`, default
+//! 2000 ms) it samples the front-server channel registry. A multicast group
 //! that is being watched (`subscribers > 0`) but whose `packets/bytes` do not
-//! grow for several consecutive polls (≈6 s) is a "no data" source:
+//! grow for `no_data_polls` consecutive polls (default 3 → ≈6 s) is a "no
+//! data" source:
 //!
 //! * the verdict is **persisted** per (channel, source index) into
 //!   `channel_source_status.data_state` so it survives the channel draining or
 //!   an engine restart (the console can still show "this source had no data");
 //! * the engine then automatically switches that channel to its next available
-//!   source (circuit breaker + switch cooldown respected) and kicks viewers of
-//!   the dead group — the console player auto-retries the channel's *current*
-//!   active source on EOF/error.
+//!   source (circuit breaker respected; per-channel auto-switch cooldown
+//!   `switch_cooldown_ms`, default 30 s) and kicks viewers of the dead group —
+//!   the console player auto-retries the channel's *current* active source on
+//!   EOF/error.
 //!
 //! Recovery: once a watched group starts growing again after having been
 //! flagged, `data_state` is reset to `ok` so stale red marks do not linger.
@@ -23,16 +26,10 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use omni_core_logic::channel_manager::FailoverOrchestrator;
+use omni_core_logic::channel_manager::{FailoverOrchestrator, WatchdogTunables};
 use omni_core_network::{ChannelRegistry, SourceAddr, SourcePolicy, parse_multicast_addr};
 use sqlx::{Pool, Sqlite};
 use tokio::sync::RwLock;
-
-const POLL_MS: u64 = 2000;
-/// Consecutive no-growth polls before a source is declared no-data.
-const NO_DATA_POLLS: u32 = 3;
-/// Per-channel cooldown between automatic switches (avoids flapping).
-const SWITCH_COOLDOWN: Duration = Duration::from_secs(30);
 
 type GroupKey = (String, u16);
 
@@ -69,6 +66,7 @@ pub fn spawn(
     channel_manager: Arc<RwLock<FailoverOrchestrator>>,
     registry: Arc<ChannelRegistry>,
     policy: Arc<SourcePolicy>,
+    tunables: WatchdogTunables,
 ) -> Arc<AtomicBool> {
     let stop = Arc::new(AtomicBool::new(false));
     let inner = Arc::new(WatchdogInner {
@@ -80,11 +78,11 @@ pub fn spawn(
 
     tokio::spawn(async move {
         loop {
-            tokio::time::sleep(Duration::from_millis(POLL_MS)).await;
+            tokio::time::sleep(Duration::from_millis(tunables.poll_interval_ms)).await;
             if wd.stopped.load(Ordering::Relaxed) {
                 break;
             }
-            tick(&db, &channel_manager, &registry, &policy, &wd).await;
+            tick(&db, &channel_manager, &registry, &policy, &wd, &tunables).await;
         }
     });
     stop
@@ -96,6 +94,7 @@ async fn tick(
     registry: &Arc<ChannelRegistry>,
     policy: &Arc<SourcePolicy>,
     wd: &Arc<WatchdogInner>,
+    tunables: &WatchdogTunables,
 ) {
     let snap = registry.snapshot();
     let mut actions: Vec<Action> = Vec::new();
@@ -150,7 +149,7 @@ async fn tick(
             }
             entry.ok_written = false; // next data resume should re-mark ok
             entry.streak = entry.streak.saturating_add(1);
-            if entry.streak < NO_DATA_POLLS {
+            if entry.streak < tunables.no_data_polls {
                 continue;
             }
 
@@ -168,9 +167,10 @@ async fn tick(
             if switched_now.contains(&cid) {
                 continue;
             }
+            let switch_cooldown = Duration::from_millis(tunables.switch_cooldown_ms);
             let cooled = last_switch
                 .get(&cid)
-                .map(|t| t.elapsed() >= SWITCH_COOLDOWN)
+                .map(|t| t.elapsed() >= switch_cooldown)
                 .unwrap_or(true);
             if !cooled {
                 continue;

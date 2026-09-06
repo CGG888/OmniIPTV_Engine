@@ -191,8 +191,10 @@ impl AppState {
         };
 
         // Start the no-data watchdog (auto source switch + persistence of the
-        // verdict).
-        crate::auto_failover::spawn(wd_db, wd_cm, wd_reg, wd_pol);
+        // verdict) with the tunables from `[failover.watchdog]` (defaults equal
+        // the previously hard-coded 2000 ms / 3 polls / 30 s).
+        let wd_tunables = state.settings.failover.watchdog.clone();
+        crate::auto_failover::spawn(wd_db, wd_cm, wd_reg, wd_pol, wd_tunables);
         state
     }
 

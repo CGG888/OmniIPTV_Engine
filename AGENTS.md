@@ -620,7 +620,8 @@ fix: resolve IGMP leave race condition
 | `[qos]` | `jitter_buffer_max`、`fec_enabled`、`fec_matrix_rows/cols` | Jitter Buffer + FEC |
 | `[fcc]` | `fcc_enabled`、`fcc_buffer_size_mb`、`default_fcc_server` | 快速切台 GOP 缓存 |
 | `[timeshift]` | `default_mode`（http_template / rtsp_bridge / local_rolling） | 时移回看模式 |
-| `[failover]` | `circuit_breaker_max_failures`、`switch_cooldown_ms` | 多源故障转移熔断 |
+| `[failover]` | `circuit_breaker_max_failures`、`switch_cooldown_ms` | 多源故障转移熔断（FailoverOrchestrator） |
+| `[failover.watchdog]` | `poll_interval_ms`、`no_data_polls`、`switch_cooldown_ms` | 服务端 no-data watchdog（auto_failover）参数，已接线，默认 2000/3/30000 |
 | `[database]` | `backend`（仅 sqlite）、`path`、`max_connections` | SQLite 路径及连接池 |
 | `[logging]` | `level`、`format`（json/full）、`dir`（None=stderr） | 日志配置 |
 

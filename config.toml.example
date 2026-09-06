@@ -118,16 +118,23 @@ write_buffer_kb = 4096  # 4MB SSD protection buffer
 template = "http://replay.example.com/channel/{channel}?btime={btime}&etime={etime}"
 
 [failover]
-# NOTE（部分接线）：switch_cooldown_ms / circuit_breaker_* 经
-# FailoverOrchestrator 生效（手动/自动切源时）。watchdog_interval_ms 只被
-# 从未启动的 FailoverOrchestrator::start_watchdog 读取 —— 实际运行的无数据
-# 自动切源守护（web_api/auto_failover.rs）参数为硬编码：2s 轮询 / 连续 3 次
-# 无增长≈6s 判定 / 30s 切源冷却，与本节数值无关。
 # Multi-source failover settings
+# NOTE（接线说明）：switch_cooldown_ms / circuit_breaker_* 经
+# FailoverOrchestrator 生效（手动/自动切源时的熔断与防抖）。
+# watchdog_interval_ms 仅被从未启动的旧 FailoverOrchestrator::start_watchdog
+# 读取（deprecated，勿依赖）——实际运行的无数据自动切源守护的参数见下方
+# [failover.watchdog] 子节。
 watchdog_interval_ms = 500
 switch_cooldown_ms = 200
 circuit_breaker_max_failures = 3
 circuit_breaker_cooldown_secs = 300
+
+[failover.watchdog]
+# 服务端 no-data watchdog（web_api/auto_failover.rs）参数 —— 本子节已接线，
+# 修改立即影响自动切源判定。缺省时取默认值（与旧硬编码行为一致）。
+poll_interval_ms = 2000      # 轮询注册表间隔
+no_data_polls = 3            # 连续无增长轮数达到即判定 no-data（3×2s≈6s）
+switch_cooldown_ms = 30000   # 同一频道两次自动切源的最小间隔（防抖动）
 
 [database]
 # Database backend: sqlite, postgres, mysql
