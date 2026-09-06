@@ -994,7 +994,7 @@ pub const HTML: &str = r##"<!DOCTYPE html>
         "</div>" +
         "</div>" +
         '<div class="chan-ops">' +
-        '<button class="btn-play" type="button">▶ 播放</button>' +
+        '<button class="btn-play" type="button" data-id="' + c.id + '">▶ 播放</button>' +
         '<button class="btnEdit" type="button">编辑</button>' +
         '<button class="btnSwitch" type="button">切换源</button>' +
         '<button class="btnDelete danger" type="button">删除</button>' +
@@ -1055,10 +1055,9 @@ pub const HTML: &str = r##"<!DOCTYPE html>
           deleteChannel(c.id, head.querySelector(".btnDelete"));
         }
       });
-      var playBtn = head.querySelector(".btn-play");
-      if (playBtn) {
-        playBtn.addEventListener("click", function () { openPlayerModal(c); });
-      }
+      // Play is handled by ONE delegated pointerdown/click pair on #chBody
+      // (registered once below) so an open is not lost when a diag-triggered
+      // rebuild replaces this row between mousedown and mouseup.
 
       var expBtn = tbl.querySelector(".btnExpand");
       if (expBtn) {
@@ -1181,6 +1180,36 @@ pub const HTML: &str = r##"<!DOCTYPE html>
     if (t.checked) sel[id] = 1;
     else delete sel[id];
     syncSelUI();
+  });
+
+  // Play button: delegated, and triggered on pointerdown (not click) so the
+  // player modal opens on press even if a diag refresh rebuilds #chBody and
+  // discards the row between mousedown and mouseup — a click event on a
+  // destroyed node is never fired, which caused "needs two clicks". Keyboard
+  // activation (Enter/Space -> click with event.detail === 0) is kept.
+  function chanFromPlayTarget(node) {
+    var t = node;
+    while (t && t !== $("chBody") && t.classList) {
+      if (t.classList.contains("btn-play")) break;
+      t = t.parentNode;
+    }
+    if (!t || t === $("chBody") || !t.getAttribute) return null;
+    var id = t.getAttribute("data-id");
+    if (id == null || id === "") return null;
+    var ch = ((diag && diag.channels) || []).find(function (x) {
+      return String(x.id) === String(id);
+    });
+    return ch || null;
+  }
+  $("chBody").addEventListener("pointerdown", function (ev) {
+    if (ev.button !== 0) return;                 // primary button only
+    var ch = chanFromPlayTarget(ev.target);
+    if (ch) openPlayerModal(ch);
+  });
+  $("chBody").addEventListener("click", function (ev) {
+    if (ev.detail !== 0) return;                 // pointer clicks: handled above
+    var ch = chanFromPlayTarget(ev.target);      // keyboard-originated click
+    if (ch) openPlayerModal(ch);
   });
   $("selAll").addEventListener("change", function () {
     var on = this.checked;
@@ -1975,8 +2004,16 @@ pub const HTML: &str = r##"<!DOCTYPE html>
         mp = mod.createPlayer(v, { liveSync: false });
         mp.on("error", function (e) {
           if (myGen !== playGen) return;
-          showNote("MSE 播放错误: " + ((e && e.message) || String(e)), true);
-          finishOutcome(false, (e && e.message) || "MSE 播放错误");
+          // e is an mpegts error-detail object ({code, msg|message, ...}),
+          // not always an Error — extract the real fields instead of
+          // String(e) => "[object Object]".
+          var det = e || {};
+          var code = det.code != null ? det.code : "";
+          var msg = det.msg || det.message || "";
+          console.error("[MSE] playback error detail:", e);
+          var suffix = (code !== "" ? " (code=" + code + ")" : "") + (msg ? " " + msg : "");
+          showNote("MSE 播放错误" + suffix, true);
+          finishOutcome(false, "MSE 播放错误" + suffix);
         });
         mp.loadSegments([{ url: url }]);
         v.style.display = "block";
@@ -1993,8 +2030,9 @@ pub const HTML: &str = r##"<!DOCTYPE html>
         v.play().catch(function () {});
       } catch (err) {
         if (myGen === playGen) {
-          showNote("MSE 播放初始化失败: " + err.message, true);
-          finishOutcome(false, "MSE 初始化失败: " + err.message);
+          var em = (err && err.message) || String(err);
+          showNote("MSE 播放初始化失败: " + em, true);
+          finishOutcome(false, "MSE 初始化失败: " + em);
         }
       }
     });
