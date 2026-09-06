@@ -1946,12 +1946,10 @@ pub const HTML: &str = r##"<!DOCTYPE html>
     if (/^rtp:\/\//i.test(src)) {
       // Multicast goes through the public front server's shared streaming
       // path, so console test plays register in the ChannelRegistry and are
-      // visible on /status + covered by the no-data watchdog. Use the /live/
-      // alias: it maps to the exact same subscribe/splice stream as /rtp/
-      // (which stays for external players), but avoids browser rules that
-      // block fetch to URLs containing "/rtp/".
+      // visible on /status + covered by the no-data watchdog.
       var addr = src.replace(/^rtp:\/\//i, "").replace(/^[^@]*@/, "");
-      return base + "/live/" + addr;
+      // TODO: switch back to /live/ once MSE compatibility issue is resolved
+      return base + "/rtp/" + addr;
     }
     if (/^rtsp:\/\//i.test(src)) {
       return base + "/rtsp/" + src.replace(/^rtsp:\/\//i, "");
@@ -1971,7 +1969,7 @@ pub const HTML: &str = r##"<!DOCTYPE html>
         var u = new URL(src);
         if (u.origin === window.location.origin) {
           var m = (u.pathname || "").match(/^\/(?:rtp|live)\/(.+)$/);
-          if (m) return base + "/live/" + m[1];
+          if (m) return base + "/rtp/" + m[1];
           // Other same-origin HTTP media is browser-playable as-is (avoids
           // the redundant double-hop /http/HOST:PORT/… wrapper seen before).
           return src;
