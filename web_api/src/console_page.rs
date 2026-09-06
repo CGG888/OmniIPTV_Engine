@@ -1054,13 +1054,14 @@ pub const HTML: &str = r##"<!DOCTYPE html>
     if (!src) return "";
     var base = window.location.protocol + "//" + window.location.host;
     if (/^rtp:\/\//i.test(src)) {
-      // Multicast: engine resolves the ACTIVE multicast for the channel.
-      // When this source IS the active one, use the DB-driven /stream/<id>;
-      // otherwise use the raw multicast proxy (policy may 302 to the active
-      // group — engine only ever joins the active source).
-      if (idx === (c.active_source != null ? c.active_source : 0)) {
-        return base + "/stream/" + c.id;
-      }
+      // Multicast always streams through the public front server
+      // (GET /rtp/<ip:port>). That path registers the browser viewer in the
+      // front-server ChannelRegistry, so /status (streaming_registry.snapshot)
+      // shows this playback with the channel, group and client peer. The old
+      // /stream/:id route joins its own multicast socket inside axum and never
+      // reaches the registry, so console test-plays were invisible on /status.
+      // Admission semantics: current source = Active (allowed), backup = 302 to
+      // the active source (or promoted in follow mode), unmanaged = allowed.
       var addr = src.replace(/^rtp:\/\//i, "").replace(/^[^@]*@/, "");
       return base + "/rtp/" + addr;
     }
