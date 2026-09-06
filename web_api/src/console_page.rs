@@ -1961,14 +1961,21 @@ pub const HTML: &str = r##"<!DOCTYPE html>
       return src;
     }
     if (/^http:\/\//i.test(src)) {
-      // Same-origin HTTP sources are browser-playable as-is (e.g. another
-      // engine's /rtp/ or /stream/ on this box). Playing them directly avoids
-      // the redundant double-hop URL seen before:
-      //   http://HOST:PORT/http/HOST:PORT/rtp/239.77.0.86:5146
-      // (that wrapper re-routed the stream through this engine and could even
-      // self-connect when the source pointed back at the console origin).
+      // A source that points back at THIS engine's own /rtp/<ip:port> or
+      // /live/<ip:port> stream (very common: rtp2httpd-style playlists list
+      // "http://host:port/rtp/…" addresses) is multicast, not a plain HTTP
+      // feed. Route it through the front stream path again under the /live/
+      // alias so it stays registered in the ChannelRegistry (/status) and
+      // avoids browser rules that block fetch URLs containing "/rtp/".
       try {
-        if (new URL(src).origin === window.location.origin) return src;
+        var u = new URL(src);
+        if (u.origin === window.location.origin) {
+          var m = (u.pathname || "").match(/^\/(?:rtp|live)\/(.+)$/);
+          if (m) return base + "/live/" + m[1];
+          // Other same-origin HTTP media is browser-playable as-is (avoids
+          // the redundant double-hop /http/HOST:PORT/… wrapper seen before).
+          return src;
+        }
       } catch (e) { return src; }
       // Cross-origin http: route through the engine /http/ proxy so the MSE
       // fetch fallback still works without upstream CORS headers.
