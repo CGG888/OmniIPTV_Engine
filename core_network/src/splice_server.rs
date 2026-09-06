@@ -211,6 +211,10 @@ fn handle_client(
     // URLs containing "/rtp/"; both register the same ChannelRegistry view.
     let stream_markers: [&str; 2] = ["/rtp/", "/live/"];
     let target = origin_form_path(line.split_whitespace().nth(1).unwrap_or(""));
+    
+    // DEBUG: log raw request for diagnosis
+    info!(target = %target, raw_line = %line, "incoming stream request");
+    
     let hit = stream_markers
         .iter()
         .filter_map(|m| target.find(*m).map(|i| (i, m.len())))
