@@ -1948,8 +1948,8 @@ pub const HTML: &str = r##"<!DOCTYPE html>
       // path, so console test plays register in the ChannelRegistry and are
       // visible on /status + covered by the no-data watchdog.
       var addr = src.replace(/^rtp:\/\//i, "").replace(/^[^@]*@/, "");
-      // Use /live/ alias to avoid browser rules that block fetch URLs containing "/rtp/"
-      return base + "/live/" + addr;
+      // Use /rtp/ for multicast streaming
+      return base + "/rtp/" + addr;
     }
     if (/^rtsp:\/\//i.test(src)) {
       return base + "/rtsp/" + src.replace(/^rtsp:\/\//i, "");
@@ -1969,7 +1969,7 @@ pub const HTML: &str = r##"<!DOCTYPE html>
         var u = new URL(src);
         if (u.origin === window.location.origin) {
           var m = (u.pathname || "").match(/^\/(?:rtp|live)\/(.+)$/);
-          if (m) return base + "/live/" + m[1];
+          if (m) return base + "/rtp/" + m[1];
           // Other same-origin HTTP media is browser-playable as-is (avoids
           // the redundant double-hop /http/HOST:PORT/… wrapper seen before).
           return src;
