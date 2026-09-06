@@ -566,16 +566,8 @@ pub const HTML: &str = r##"<!DOCTYPE html>
       </div>
     </div>
     <div class="panel">
-      <h2>生效配置摘要（只读） <span class="count" id="cfgHint"></span></h2>
-      <div style="padding:6px 16px 12px">
-        <div id="cfgBody"
-          style="font-family:ui-monospace,Menlo,Consolas,monospace;font-size:12px;line-height:1.9;color:#94a3b8;white-space:pre-wrap;word-break:break-all"></div>
-        <p class="note" style="padding:0 2px">来源为启动时加载的 config.toml；标记“仅解析/未接线”的键不改变行为，
-          修改文件后需重启进程生效。数据来自 GET /api/config。</p>
-      </div>
-    </div>
-    <div class="panel">
-      <h2>配置文件管理 <span class="count">config.toml · 保存后需重启生效</span></h2>
+      <h2>配置文件管理 <span class="count">config.toml · 保存后需重启生效</span>
+        <button id="cfgPreview" type="button" title="查看引擎当前生效的配置摘要（只读，来自 GET /api/config）">预览配置</button></h2>
       <div style="padding:6px 16px 12px">
         <div id="cfMeta" class="note" style="padding:0;margin-bottom:8px"></div>
         <textarea id="cfContent" spellcheck="false"
@@ -595,6 +587,19 @@ pub const HTML: &str = r##"<!DOCTYPE html>
       </div>
     </div>
   </section>
+
+  <!-- Effective-config summary preview modal (opened from 配置文件管理 → 预览配置) -->
+  <div id="cfgModal" style="display:none;position:fixed;inset:0;background:rgba(2,6,23,.72);z-index:80;align-items:center;justify-content:center">
+    <div class="panel" style="width:min(900px,94vw);margin:0;display:flex;flex-direction:column;max-height:88vh">
+      <h2>生效配置摘要（只读） <span class="count" id="cfgHint"></span>
+        <button id="cfgRefresh" type="button" title="重新读取配置摘要" style="flex:none">刷新</button>
+        <button id="cfgClose" type="button" title="关闭" style="flex:none">✕</button></h2>
+      <div id="cfgBody"
+        style="padding:12px 16px;overflow:auto;flex:1;font-family:ui-monospace,Menlo,Consolas,monospace;font-size:12px;line-height:1.9;color:#94a3b8;white-space:pre-wrap;word-break:break-all"></div>
+      <p class="note" style="padding:8px 16px;border-top:1px solid #1e293b">来源为启动时加载的 config.toml；
+        标记“仅解析/未接线”的键不改变行为，修改文件后需重启进程生效。数据来自 GET /api/config。</p>
+    </div>
+  </div>
 
   <footer>OmniIPTV Engine 控制台 · 数据来自 /api/diag 与 /api/import、/api/channels</footer>
 </div>
@@ -1229,6 +1234,37 @@ pub const HTML: &str = r##"<!DOCTYPE html>
     el.textContent = out.join("\n");
   }
 
+  // Effective-config summary preview modal: opened from 配置文件管理 → 预览配置.
+  // Data is fetched fresh on every open (进程启动加载的 config.toml，只读).
+  function refreshConfigPreview() {
+    var body = $("cfgBody");
+    $("cfgHint").textContent = "加载中…";
+    fetch("/api/config", { cache: "no-store" })
+      .then(function (r) { return r.json(); })
+      .then(function (j) {
+        if (!j || j.success !== true) throw new Error("bad payload");
+        renderConfigSummary(j.data || {});
+        $("cfgHint").textContent = "来自 /api/config";
+      })
+      .catch(function () {
+        $("cfgHint").textContent = "读取失败";
+        body.textContent = "无法获取配置摘要（/api/config 不可用）";
+      });
+  }
+
+  function openConfigPreview() {
+    var modal = $("cfgModal");
+    if (!modal) return;
+    modal.style.display = "flex";
+    $("cfgBody").textContent = "正在读取配置摘要…";
+    refreshConfigPreview();
+  }
+
+  function closeConfigPreview() {
+    var modal = $("cfgModal");
+    if (modal) modal.style.display = "none";
+  }
+
   function loadSettingsUI() {
     fetch("/api/settings", { cache: "no-store" })
       .then(function (r) { return r.json(); })
@@ -1250,14 +1286,13 @@ pub const HTML: &str = r##"<!DOCTYPE html>
         $("setHint").textContent = "设置来自引擎";
       })
       .catch(function () { $("setHint").textContent = "读取失败"; });
-    // Read-only effective-config summary (no change => no restart hint needed).
+    // Effective (startup) server/network values for the editor hint line.
+    // The full effective-config summary lives behind the 预览配置 modal
+    // (openConfigPreview / refreshConfigPreview above).
     fetch("/api/config", { cache: "no-store" })
       .then(function (r) { return r.json(); })
       .then(function (j) {
         if (!j || j.success !== true) throw new Error("bad payload");
-        renderConfigSummary(j.data || {});
-        $("cfgHint").textContent = "来自 /api/config";
-        // Effective (startup) values for the server/network editor.
         var d = j.data || {};
         var sv = d.server || {}, nw = d.network || {};
         var eff = "当前生效（启动时）：" + sv.bind_address + ":" + sv.port +
@@ -1267,10 +1302,7 @@ pub const HTML: &str = r##"<!DOCTYPE html>
           " · iface " + (nw.multicast_interface || "默认");
         $("netEffective").textContent = eff;
       })
-      .catch(function () {
-        $("cfgHint").textContent = "读取失败";
-        $("cfgBody").textContent = "无法获取配置摘要（/api/config 不可用）";
-      });
+      .catch(function () { $("netEffective").textContent = "无法获取当前生效值"; });
     // Server/network structured editor seed (from the on-disk file).
     loadNetFields();
     // Host interface list for the multicast-interface picker.
@@ -1609,6 +1641,12 @@ pub const HTML: &str = r##"<!DOCTYPE html>
   $("cfDownload").addEventListener("click", downloadConfig);
   $("cfRestore").addEventListener("click", restoreBackup);
   $("cfDefault").addEventListener("click", resetDefaultConfig);
+  $("cfgPreview").addEventListener("click", openConfigPreview);
+  $("cfgRefresh").addEventListener("click", refreshConfigPreview);
+  $("cfgClose").addEventListener("click", closeConfigPreview);
+  $("cfgModal").addEventListener("click", function (ev) {
+    if (ev.target === $("cfgModal")) closeConfigPreview();
+  });
 
   // ---------- import ----------
   function showResult(j) {
