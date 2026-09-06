@@ -110,6 +110,24 @@ pub async fn run_migrations(pool: &Pool<Sqlite>) -> Result<(), sqlx::Error> {
     .execute(pool)
     .await?;
 
+    // Per-source play-result markers, recorded when a user actually plays a
+    // channel from the console (probes are meaningless — only a real play
+    // tells whether a source works). ok=1 success; ok=0 failure (+ err text).
+    sqlx::query(
+        r#"
+        CREATE TABLE IF NOT EXISTS channel_source_status (
+            channel_id INTEGER NOT NULL,
+            source_index INTEGER NOT NULL,
+            ok INTEGER NOT NULL DEFAULT 0,
+            err TEXT,
+            at_ms INTEGER NOT NULL,
+            PRIMARY KEY (channel_id, source_index)
+        )
+        "#,
+    )
+    .execute(pool)
+    .await?;
+
     // Create epg_cache table
     sqlx::query(
         r#"

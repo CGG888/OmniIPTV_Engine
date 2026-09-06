@@ -166,6 +166,20 @@ pub async fn get_diag(State(state): State<Arc<AppState>>) -> impl IntoResponse {
             .map(|(n, g, l, t)| (n, (g, l, t)))
             .collect();
 
+    // Per-source play results (recorded when a user actually plays a channel
+    // from the console). Key: (channel_id, source_index) → (ok, err, at_ms).
+    let play_rows: Vec<(i64, i64, i64, Option<String>, i64)> = sqlx::query_as(
+        "SELECT channel_id, source_index, ok, err, at_ms FROM channel_source_status",
+    )
+    .fetch_all(&state.db)
+    .await
+    .unwrap_or_default();
+    let play_by_source: std::collections::HashMap<(i64, i64), (bool, Option<String>, i64)> =
+        play_rows
+            .into_iter()
+            .map(|(cid, idx, ok, err, at)| ((cid, idx), (ok != 0, err, at)))
+            .collect();
+
     let streaming_channels: Vec<Value> = streaming
         .channels
         .iter()
@@ -246,7 +260,13 @@ pub async fn get_diag(State(state): State<Arc<AppState>>) -> impl IntoResponse {
                 "sources": c
                     .sources
                     .iter()
-                    .map(|s| {
+                    .enumerate()
+                    .map(|(i, s)| {
+                        let play = play_by_source.get(&(c.id as i64, i as i64)).map(
+                            |(ok, err, at)| {
+                                json!({ "ok": ok, "err": err.clone(), "at_ms": at })
+                            },
+                        );
                         json!({
                             "id": s.id,
                             "name": s.name.clone(),
@@ -257,6 +277,7 @@ pub async fn get_diag(State(state): State<Arc<AppState>>) -> impl IntoResponse {
                                 SourceHealth::Failed => json!("failed"),
                                 SourceHealth::Degraded(pct) => json!({ "degraded": pct }),
                             },
+                            "play_status": play,
                         })
                     })
                     .collect::<Vec<_>>(),
@@ -360,6 +381,76 @@ pub async fn get_logs(
         max_lines,
         tail_bytes,
     )))
+}
+
+/// POST /api/channels/:id/play-result — record the outcome of an actual
+/// play attempt for one source (recorded by the console player; a probe would
+/// not prove playability).
+///
+/// Body: `{ "index": <0-based source index>, "ok": bool, "err": string|null }`
+pub async fn post_play_result(
+    State(state): State<Arc<AppState>>,
+    Path(channel_id): Path<u32>,
+    Json(payload): Json<Value>,
+) -> impl IntoResponse {
+    // Validate channel + source index against the in-memory channel list so a
+    // stale client can never write into a deleted/out-of-range source slot.
+    let index = match payload.get("index").and_then(|v| v.as_u64()) {
+        Some(i) if i <= u32::MAX as u64 => i as u32,
+        _ => {
+            return ApiResponse::<Value>::error_with_status(
+                StatusCode::BAD_REQUEST,
+                "Missing or invalid 'index'",
+            )
+            .into_response();
+        }
+    };
+    let ok = payload.get("ok").and_then(|v| v.as_bool()).unwrap_or(false);
+    let err = payload
+        .get("err")
+        .and_then(|v| v.as_str())
+        .map(str::to_string)
+        .filter(|s| !s.is_empty());
+
+    let valid = {
+        let channels = state.channel_manager.read().await.get_channels().await;
+        channels
+            .iter()
+            .find(|c| c.id == channel_id)
+            .map(|c| (index as usize) < c.sources.len())
+            .unwrap_or(false)
+    };
+    if !valid {
+        return ApiResponse::<Value>::error_with_status(
+            StatusCode::NOT_FOUND,
+            "Channel or source index not found",
+        )
+        .into_response();
+    }
+
+    let at_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0);
+
+    let res = sqlx::query(
+        "INSERT INTO channel_source_status (channel_id, source_index, ok, err, at_ms)
+         VALUES (?1, ?2, ?3, ?4, ?5)
+         ON CONFLICT(channel_id, source_index)
+         DO UPDATE SET ok = excluded.ok, err = excluded.err, at_ms = excluded.at_ms",
+    )
+    .bind(channel_id as i64)
+    .bind(index as i64)
+    .bind(if ok { 1i64 } else { 0i64 })
+    .bind(err.as_deref())
+    .bind(at_ms)
+    .execute(&state.db)
+    .await;
+
+    match res {
+        Ok(_) => ApiResponse::success(json!({ "recorded": true })).into_response(),
+        Err(e) => ApiResponse::<Value>::error(format!("DB error: {}", e)).into_response(),
+    }
 }
 
 /// POST /api/stream/disconnect?ip=<mcast>&port=<udp>
@@ -1429,6 +1520,12 @@ pub async fn update_channel_meta(
                 .replace_channel_sources(channel_id, source_vec, old_active)
                 .await;
             state.refresh_policy().await;
+            // Sources were renumbered — stale per-index play markers would no
+            // longer describe the same URLs, so clear them for this channel.
+            let _ = sqlx::query("DELETE FROM channel_source_status WHERE channel_id = ?")
+                .bind(num)
+                .execute(&state.db)
+                .await;
         } else {
             ok_sources = false;
         }

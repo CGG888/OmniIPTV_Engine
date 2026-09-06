@@ -156,6 +156,11 @@ pub const HTML: &str = r##"<!DOCTYPE html>
   .btn-play{background:#15203a;color:#3da9fc;border:1px solid #1e2b45;border-radius:8px;
     padding:4px 10px;cursor:pointer;font-size:12px}
   .btn-play:hover{border-color:#3da9fc}
+  tr.src-fail td { background: rgba(185, 28, 28, .09); }
+  .rm-src { margin-left: 6px; background: #7f1d1d; color: #fecaca;
+    border: 1px solid #991b1b; border-radius: 5px; padding: 1px 7px;
+    font-size: 11px; cursor: pointer; vertical-align: middle; }
+  .rm-src:hover { background: #991b1b; }
 </style>
 </head>
 <body>
@@ -422,6 +427,20 @@ pub const HTML: &str = r##"<!DOCTYPE html>
       return '<span class="badge b-amber">Degraded ' + (h.degraded * 100).toFixed(1) + "%</span>";
     return '<span class="badge b-gray">?</span>';
   }
+  // Play-result badge: reflects the LAST actual play attempt from the console
+  // (persisted in DB). Real playback is the only trustworthy signal.
+  function fmtClock(ms) {
+    if (!ms) return "";
+    var d = new Date(ms);
+    return ("0" + d.getHours()).slice(-2) + ":" + ("0" + d.getMinutes()).slice(-2);
+  }
+  function playBadge(st) {
+    if (!st) return '<span class="badge b-gray">未播放</span>';
+    if (st.ok) return '<span class="badge b-green">播放OK ' + fmtClock(st.at_ms) + "</span>";
+    return '<span class="badge b-red" title="' + esc(st.err || "播放失败") + '">播放失败 ' +
+      fmtClock(st.at_ms) + "</span>";
+  }
+
   function setConn(ok) {
     var dot = $("connDot");
     dot.classList.toggle("ok", !!ok);
@@ -591,6 +610,34 @@ pub const HTML: &str = r##"<!DOCTYPE html>
       .finally(function () { btn.disabled = false; });
   }
 
+  // Remove one source from a channel (channel metadata PATCH). DB play-status
+  // for the channel is cleared server-side so indices stay meaningful.
+  function removeSourceFrom(c, idx) {
+    var srcs = (c.sources || []).slice();
+    if (idx < 0 || idx >= srcs.length) return;
+    if (srcs.length <= 1) { alert("频道至少需要一个源"); return; }
+    if (!confirm("从频道「" + c.name + "」移除源 #" + (idx + 1) + "？\n" + srcs[idx].url)) return;
+    var urls = srcs.map(function (s) { return s.url; });
+    urls.splice(idx, 1);
+    fetch("/api/channels/" + c.id + "/meta", {
+      method: "PATCH",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        name: c.name || "",
+        group: (c.group != null ? c.group : "") || "",
+        logo: (c.logo != null ? c.logo : "") || "",
+        tvg_id: (c.tvg_id != null ? c.tvg_id : "") || "",
+        sources: urls,
+      }),
+    })
+      .then(function (r) { return r.json(); })
+      .then(function (j) {
+        if (!j || j.success !== true) throw new Error((j && j.error) || "移除失败");
+        loadDiag(function () { renderChannels(); });
+      })
+      .catch(function (e) { alert("移除失败: " + e.message); });
+  }
+
   function renderChannels() {
     var body = $("chBody");
     body.innerHTML = "";
@@ -683,10 +730,16 @@ pub const HTML: &str = r##"<!DOCTYPE html>
         var watch = akey && online[akey]
           ? ' <span class="badge b-green">观看 ' + online[akey] + "</span>"
           : "";
-        html += '<tr data-src="' + i + '" style="display:' + (show ? "" : "none") + '">' +
+        html += '<tr data-src="' + i + '"' +
+          (s.play_status && s.play_status.ok === false ? ' class="src-fail"' : "") +
+          ' style="display:' + (show ? "" : "none") + '">' +
           "<td>" + (active ? '<span class="badge b-blue">当前源 ' + (i + 1) + "</span>" : "源 " + (i + 1)) + watch + "</td>" +
-          "<td>" + healthBadge(s.health) + "</td>" +
-          '<td class="src-col"><span class="src-url">' + esc(s.url || "") + "</span></td></tr>";
+          "<td>" + healthBadge(s.health) + " " + playBadge(s.play_status) + "</td>" +
+          '<td class="src-col"><span class="src-url">' + esc(s.url || "") + "</span>" +
+          (srcs.length > 1
+            ? ' <button class="rm-src" data-idx="' + i + '" type="button" title="从该频道移除本源">✕ 删源</button>'
+            : "") +
+          "</td></tr>";
       });
       if (srcs.length > 1) {
         html += '<tr><td colspan="3" style="text-align:right">' +
@@ -735,6 +788,17 @@ pub const HTML: &str = r##"<!DOCTYPE html>
             : "展开全部 " + srcs.length + " 个源";
         });
       }
+
+      // Row-level "删除此源" (keeps the channel, removes one source).
+      tbl.addEventListener("click", function (ev) {
+        var t = ev.target;
+        while (t && t !== tbl && !(t.classList && t.classList.contains("rm-src"))) {
+          t = t.parentNode;
+        }
+        if (!t || t === tbl) return;
+        var idx = parseInt(t.getAttribute("data-idx"), 10);
+        if (!isNaN(idx)) removeSourceFrom(c, idx);
+      });
     });
     syncSelUI();
   }
@@ -995,6 +1059,31 @@ pub const HTML: &str = r##"<!DOCTYPE html>
   var mpQueue = [];        // callbacks while module loads
   var playGen = 0;         // guards stale async play attempts
   var curChan = null;      // channel currently in the modal
+  // Play-outcome reporting: record the result of an actual play attempt to
+  // the per-source DB marker (index persists across restarts).
+  var outPending = false;
+  var outIdx = -1;
+  var outFailMsg = "";
+
+  function beginOutcome(idx) {
+    outPending = true;
+    outIdx = idx;
+    outFailMsg = "";
+  }
+  function finishOutcome(ok, msg) {
+    if (!outPending || !curChan || outIdx < 0) return;
+    outPending = false;
+    var chanId = curChan.id;
+    var body = { index: outIdx, ok: !!ok, err: ok ? null : (msg || outFailMsg || "播放失败") };
+    fetch("/api/channels/" + chanId + "/play-result", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(body),
+    })
+      .then(function (r) { return r.json(); })
+      .then(function () { loadDiag(function () { renderChannels(); }); })
+      .catch(function () {});
+  }
 
   // Load @rtp2httpd/mpegts.js (CGG888 fork, ESM-only) via dynamic import.
   // NOTE: plain `mpegts.js@3.1.2` does NOT exist on npm (only <=1.8.2); the
@@ -1101,25 +1190,41 @@ pub const HTML: &str = r##"<!DOCTYPE html>
     showNote("正在加载 MSE 播放器…", false);
     ensureMpegts(function (mod) {
       if (myGen !== playGen) return;          // stale (user switched/closed)
-      if (!mod) return;                        // error note already shown
+      if (!mod) {                              // library load failed (offline/CDN)
+        finishOutcome(false, null);
+        return;
+      }
       mpDestroy();
       try {
         if (mod.isSupported && !mod.isSupported()) {
           showNote("当前浏览器不支持 MSE 播放", true);
+          finishOutcome(false, "当前浏览器不支持 MSE 播放");
           return;
         }
         mp = mod.createPlayer(v, { liveSync: false });
         mp.on("error", function (e) {
           if (myGen !== playGen) return;
           showNote("MSE 播放错误: " + ((e && e.message) || String(e)), true);
+          finishOutcome(false, (e && e.message) || "MSE 播放错误");
         });
         mp.loadSegments([{ url: url }]);
         v.style.display = "block";
         var n = document.getElementById("pmNote");
         if (n) n.style.display = "none";
+        v.oncanplay = function () {
+          if (myGen !== playGen) return;
+          finishOutcome(true);
+        };
+        v.onplaying = function () {
+          if (myGen !== playGen) return;
+          finishOutcome(true);
+        };
         v.play().catch(function () {});
       } catch (err) {
-        if (myGen === playGen) showNote("MSE 播放初始化失败: " + err.message, true);
+        if (myGen === playGen) {
+          showNote("MSE 播放初始化失败: " + err.message, true);
+          finishOutcome(false, "MSE 初始化失败: " + err.message);
+        }
       }
     });
   }
@@ -1134,6 +1239,7 @@ pub const HTML: &str = r##"<!DOCTYPE html>
     v.onerror = function () {
       // Native failed (unsupported codec/format) — fall back to MSE.
       if (myGen !== playGen) return;
+      outFailMsg = (v.error && (v.error.message || ("code " + v.error.code))) || "原生播放失败";
       v.onerror = null;
       v.oncanplay = null;
       v.onplaying = null;
@@ -1145,6 +1251,7 @@ pub const HTML: &str = r##"<!DOCTYPE html>
       v.oncanplay = null;
       var n = document.getElementById("pmNote");
       if (n) n.style.display = "none";
+      finishOutcome(true);
     };
     v.onplaying = function () {
       if (myGen !== playGen) return;
@@ -1152,12 +1259,14 @@ pub const HTML: &str = r##"<!DOCTYPE html>
       v.oncanplay = null;
       var n = document.getElementById("pmNote");
       if (n) n.style.display = "none";
+      finishOutcome(true);
     };
     try {
       v.src = url;
       var p = v.play();
       if (p && p.catch) p.catch(function () {});
     } catch (e) {
+      outFailMsg = String(e);
       msePlay(url);
     }
   }
@@ -1206,6 +1315,7 @@ pub const HTML: &str = r##"<!DOCTYPE html>
       showNote("该频道暂无播放源", true);
       return;
     }
+    beginOutcome(activeIdx);
     startPlay(playUrl); // native attempt does NOT wait for the MSE library
   }
 
@@ -1216,11 +1326,13 @@ pub const HTML: &str = r##"<!DOCTYPE html>
     var urlBar = document.getElementById("pmUrlBar");
     if (curUrlEl) curUrlEl.textContent = playUrl;
     if (urlBar) urlBar.textContent = "GET " + playUrl;
+    beginOutcome(idx);
     startPlay(playUrl);
   }
 
   function closePlayerModal() {
     playGen++;
+    outPending = false; // never write a late outcome for an aborted play
     var modal = document.getElementById("playerModal");
     if (modal) modal.style.display = "none";
     mpDestroy();
