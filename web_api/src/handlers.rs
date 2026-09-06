@@ -1534,6 +1534,108 @@ pub async fn get_console_page() -> impl IntoResponse {
         .unwrap()
 }
 
+/// GET /api/config - Read-only summary of the *effective* engine configuration.
+///
+/// Returns the values actually in effect (loaded from config.toml at startup).
+/// Each section carries `wired`: true = the key affects runtime behaviour,
+/// false = parsed/validated only (see
+/// docs/配置文件与已实现功能对照分析报告.md). No secret material is exposed
+/// (the config has no secret keys today).
+pub async fn get_config(State(state): State<Arc<AppState>>) -> impl IntoResponse {
+    let s = &state.settings;
+    ApiResponse::success(json!({
+        "server": {
+            "bind_address": s.server.bind_address,
+            "port": s.server.port,
+            "wired": true,
+        },
+        "server_security": {
+            "cors_enabled": s.server.security.cors_enabled,
+            "allowed_origins": s.server.security.allowed_origins,
+            "rate_limit_rpm": s.server.security.rate_limit_rpm,
+            "wired": false,
+        },
+        "network": {
+            "multicast_ttl": s.network.multicast_ttl,
+            "multicast_recv_buffer_mb": s.network.multicast_recv_buffer_mb,
+            "multicast_interface": s.network.multicast_interface,
+            "igmp_version": s.network.igmp_version,
+            "igmp_join_delay_ms": s.network.igmp_join_delay_ms,
+            "igmp_leave_delay_ms": s.network.igmp_leave_delay_ms,
+            "max_channels": s.network.max_channels,
+            "max_subscriptions": s.network.max_subscriptions,
+            "wired": true,
+            "parsed_only": ["igmp_version", "igmp_join_delay_ms"],
+        },
+        "network_igmp": {
+            "auto_fallback": s.network.igmp.auto_fallback,
+            "wired": false,
+        },
+        "splice": {
+            "pipe_capacity_kb": s.splice.pipe_capacity_kb,
+            "write_buffer_size_kb": s.splice.write_buffer_size_kb,
+            "wired": false,
+        },
+        "qos": {
+            "jitter_buffer_max": s.qos.jitter_buffer_max,
+            "jitter_buffer_watchdog_ms": s.qos.jitter_buffer_watchdog_ms,
+            "fec_enabled": s.qos.fec_enabled,
+            "fec_primary_port": s.qos.fec_primary_port,
+            "fec_secondary_port": s.qos.fec_secondary_port,
+            "fec_matrix_rows": s.qos.fec_matrix_rows,
+            "fec_matrix_cols": s.qos.fec_matrix_cols,
+            "fec_window_ms": s.qos.fec_window_ms,
+            "wired": false,
+        },
+        "timeshift": {
+            "enabled": s.timeshift.enabled,
+            "default_mode": s.timeshift.default_mode,
+            "local_rolling": {
+                "storage_path": s.timeshift.local_rolling.storage_path,
+                "chunk_size_mb": s.timeshift.local_rolling.chunk_size_mb,
+                "retention_hours": s.timeshift.local_rolling.retention_hours,
+                "write_buffer_kb": s.timeshift.local_rolling.write_buffer_kb,
+            },
+            "http_template": s.timeshift.http_template.template,
+            "wired": false,
+        },
+        "failover": {
+            "watchdog_interval_ms": s.failover.watchdog_interval_ms,
+            "switch_cooldown_ms": s.failover.switch_cooldown_ms,
+            "circuit_breaker_max_failures": s.failover.circuit_breaker_max_failures,
+            "circuit_breaker_cooldown_secs": s.failover.circuit_breaker_cooldown_secs,
+            "wired": true,
+            "deprecated": ["watchdog_interval_ms"],
+        },
+        "failover_watchdog": {
+            "poll_interval_ms": s.failover.watchdog.poll_interval_ms,
+            "no_data_polls": s.failover.watchdog.no_data_polls,
+            "switch_cooldown_ms": s.failover.watchdog.switch_cooldown_ms,
+            "wired": true,
+        },
+        "database": {
+            "backend": s.database.backend,
+            "path": s.database.path,
+            "max_connections": s.database.max_connections,
+            "wired": true,
+        },
+        "epg": {
+            "max_levenshtein_distance": s.epg.max_levenshtein_distance,
+            "fts5_tokenizer": s.epg.fts5_tokenizer,
+            "wired": false,
+        },
+        "logging": {
+            "level": s.logging.level,
+            "format": s.logging.format,
+            "dir": s.logging.dir,
+            "max_file_size_mb": s.logging.max_file_size_mb,
+            "max_files": s.logging.max_files,
+            "wired": true,
+            "parsed_only": ["max_file_size_mb", "max_files"],
+        },
+    }))
+}
+
 /// GET /api/settings - Current runtime settings
 pub async fn get_settings(State(state): State<Arc<AppState>>) -> impl IntoResponse {
     ApiResponse::success(settings_json(&state))
