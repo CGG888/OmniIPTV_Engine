@@ -411,6 +411,19 @@ pub const HTML: &str = r##"<!DOCTYPE html>
           </div>
           <label class="switch"><input type="checkbox" id="setFollow"><span></span></label>
         </div>
+        <div class="setting" style="border-top:1px solid #1e293b">
+          <div>
+            <div class="s-name">日志级别</div>
+            <div class="note">即时生效（进程内）；重启后恢复 config.toml / RUST_LOG。输出格式与位置需改配置重启。</div>
+          </div>
+          <select id="logLevel" style="background:#0b1526;color:#e2e8f0;border:1px solid #334155;border-radius:6px;padding:7px 10px">
+            <option value="trace">trace</option>
+            <option value="debug">debug</option>
+            <option value="info">info</option>
+            <option value="warn">warn</option>
+            <option value="error">error</option>
+          </select>
+        </div>
       </div>
     </div>
     <div id="setResult" class="result"></div>
@@ -1139,6 +1152,7 @@ pub const HTML: &str = r##"<!DOCTYPE html>
         $("fbSwitch").value = fo.switch_cooldown_ms != null ? fo.switch_cooldown_ms : 200;
         $("fbMaxFail").value = fo.circuit_breaker_max_failures != null ? fo.circuit_breaker_max_failures : 3;
         $("fbCoolSec").value = fo.circuit_breaker_cooldown_secs != null ? fo.circuit_breaker_cooldown_secs : 300;
+        $("logLevel").value = (d.logging && d.logging.level) || "info";
         $("setHint").textContent = "设置来自引擎";
       })
       .catch(function () { $("setHint").textContent = "读取失败"; });
@@ -1238,6 +1252,25 @@ pub const HTML: &str = r##"<!DOCTYPE html>
       .catch(function (e) { el.className = "result err"; el.textContent = "保存失败：" + e.message; });
   }
 
+  function saveLogLevel(level) {
+    var el = $("setResult");
+    el.className = "result ok";
+    el.textContent = "保存中…";
+    fetch("/api/settings", {
+      method: "PUT",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ logging: { level: level } }),
+    })
+      .then(function (r) { return r.json(); })
+      .then(function (j) {
+        if (!j || j.success !== true) throw new Error((j && j.error) || "保存失败");
+        var lv = ((j.data || {}).logging || {}).level;
+        $("logLevel").value = lv || "info";
+        el.textContent = "日志级别已切换为 " + lv + "（即时生效；重启后恢复 config.toml / RUST_LOG）";
+      })
+      .catch(function (e) { el.className = "result err"; el.textContent = "保存失败：" + e.message; });
+  }
+
   $("setPolicy").addEventListener("change", function () {
     saveSetting("source_policy_enabled", this.checked);
   });
@@ -1249,6 +1282,9 @@ pub const HTML: &str = r##"<!DOCTYPE html>
   });
   $("wdSave").addEventListener("click", saveWatchdog);
   $("fbSave").addEventListener("click", saveFailover);
+  $("logLevel").addEventListener("change", function () {
+    saveLogLevel(this.value);
+  });
 
   // ---------- import ----------
   function showResult(j) {
