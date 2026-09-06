@@ -95,9 +95,17 @@ pub const HTML: &str = r##"<!DOCTYPE html>
     background: #cbd5e1; border-radius: 50%; transition: transform .2s; }
   .switch input:checked + span { background: #2563eb; }
   .switch input:checked + span:before { transform: translateX(20px); }
-  .logo-box { position: relative; width: 40px; height: 40px; flex: 0 0 auto;
-    border-radius: 8px; overflow: hidden; background: #1e293b; display: inline-flex;
+  .logo-box { position: relative; width: 52px; height: 32px; flex: 0 0 auto;
+    border-radius: 4px; overflow: hidden; background: #1e293b; display: inline-flex;
     align-items: center; justify-content: center; }
+  .chan-row { display: flex; align-items: center; gap: 10px; }
+  .chan-row-main { display: flex; align-items: center; gap: 10px; padding: 12px 16px; }
+  .chan-info { flex: 1; min-width: 0; }
+  .chan-name-row { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+  .chan-name-row .name { font-weight: 600; font-size: 14px; }
+  .chan-meta { color: #64748b; font-size: 12px; margin-top: 2px; }
+  .chan-ops { display: flex; gap: 8px; padding: 6px 16px 10px; border-top: 1px solid #111c2f; flex-wrap: wrap; }
+  td.src-col { min-width: 220px; max-width: 380px; }
   .logo-img { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: contain; }
   .logo-letter { color: #94a3b8; font-size: 18px; font-weight: 700; }
   .grp-badge { color: #60a5fa; font-size: 12px; margin-left: 6px; }
@@ -174,9 +182,9 @@ pub const HTML: &str = r##"<!DOCTYPE html>
         <button id="pgNext" type="button" style="padding:4px 12px">下一页</button>
         <label style="display:inline-flex;align-items:center;color:#94a3b8;font-size:13px">每页
           <select id="pageSel" style="background:#0b1526;color:#e2e8f0;border:1px solid #334155;border-radius:6px;padding:6px;font-size:13px;margin-left:4px">
-            <option value="10">10</option>
+            <option value="10" selected>10</option>
             <option value="50">50</option>
-            <option value="100" selected>100</option>
+            <option value="100">100</option>
             <option value="200">200</option>
           </select>
         </label>
@@ -362,7 +370,7 @@ pub const HTML: &str = r##"<!DOCTYPE html>
   // Channel list browsing state (group filter / paging / selection).
   var curGroup = "__all";
   var curPage = 1;
-  var pageSize = 100;
+  var pageSize = 10;
   var editCid = null;
   var sel = {};         // channel id -> 1 (checked)
   var curPageIds = [];  // channel ids rendered on the current page
@@ -527,21 +535,26 @@ pub const HTML: &str = r##"<!DOCTYPE html>
       box.style.marginBottom = "10px";
 
       var head = document.createElement("div");
-      head.style.padding = "12px 16px";
+      head.style.padding = "0";
       head.innerHTML =
-        '<div class="chan-head">' +
+        '<div class="chan-row-main">' +
         '<label class="chk" title="选择" style="display:inline-flex;align-items:center;margin-right:2px">' +
         '<input type="checkbox" class="chkSel" data-id="' + c.id + '" style="width:15px;height:15px"></label>' +
         logoHtml(c.name, c.logo) +
+        '<div class="chan-info">' +
+        '<div class="chan-name-row">' +
         '<span class="name">' + esc(c.name) + "</span>" +
         (c.group ? '<span class="grp-badge">[' + esc(c.group) + "]</span>" : "") +
-        '<span class="id">#' + (c.id != null ? c.id : "-") + " · " + srcs.length + " 个源</span>" +
         cbBadge +
-        '<span class="ops">' +
+        "</div>" +
+        '<div class="chan-meta"><span class="id">#' + (c.id != null ? c.id : "-") + " · " + srcs.length + " 个源</span></div>" +
+        "</div>" +
+        "</div>" +
+        '<div class="chan-ops">' +
         '<button class="btnEdit" type="button">编辑</button>' +
         '<button class="btnSwitch" type="button">切换源</button>' +
         '<button class="btnDelete danger" type="button">删除</button>' +
-        "</span></div>";
+        "</div>";
       box.appendChild(head);
       var ck = head.querySelector(".chkSel");
       if (ck) ck.checked = !!sel[c.id];
@@ -560,7 +573,7 @@ pub const HTML: &str = r##"<!DOCTYPE html>
         html += '<tr data-src="' + i + '" style="display:' + (show ? "" : "none") + '">' +
           "<td>" + (active ? '<span class="badge b-blue">当前源 ' + (i + 1) + "</span>" : "源 " + (i + 1)) + watch + "</td>" +
           "<td>" + healthBadge(s.health) + "</td>" +
-          '<td><span class="src-url">' + esc(s.url || "") + "</span></td></tr>";
+          '<td class="src-col"><span class="src-url">' + esc(s.url || "") + "</span></td></tr>";
       });
       if (srcs.length > 1) {
         html += '<tr><td colspan="3" style="text-align:right">' +
