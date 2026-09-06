@@ -41,7 +41,7 @@
 
 ### 步骤
 
-- [ ] 1. `web_api/src/console_page.rs`：在 CSS 区添加 Player Modal 相关样式
+- [x] 1. `web_api/src/console_page.rs`：在 CSS 区添加 Player Modal 相关样式
   - 全屏遮罩 `position:fixed;inset:0;background:rgba(0,0,0,.6);backdrop-filter:blur(3px);z-index:50`
   - 圆角面板 `.player-box{width:min(860px,94vw);border-radius:14px;overflow:hidden}`
   - 头部 `.player-head{...display:flex;align-items:center;padding:10px 16px;border-bottom}`
@@ -51,7 +51,7 @@
   - 提示占位 `.player-bars{position:absolute;inset:0;opacity:.5;background:repeating-linear-gradient(...)}`
   - 按钮样式 `.btn-play{...}` `.btn-src{...}`（深色主题，与现有 `.btn` 协调）
 
-- [ ] 2. `web_api/src/console_page.rs`：在 HTML body 底部添加 Player Modal 元素
+- [x] 2. `web_api/src/console_page.rs`：在 HTML body 底部添加 Player Modal 元素
   - `<div id="playerModal" style="display:none">`
   - `<div class="player-box">`
   - `<div class="player-head"><b id="pmName">频道名</b><span id="pmClose" style="margin-left:auto;cursor:pointer">✕</span></div>`
@@ -59,7 +59,7 @@
   - `<div class="player-srcs"><select id="pmSrcSel"></select><span id="pmUrl" style="font-family:mono;font-size:11px;color:#60a5fa;word-break:break-all"></span></div>`
   - `<div class="player-url" id="pmUrlBar"></div>`
 
-- [ ] 3. `web_api/src/console_page.rs`：在 JS 区添加播放相关函数
+- [x] 3. `web_api/src/console_page.rs`：在 JS 区添加播放相关函数
   - `window.mpegtsPlayer = null` 全局 player 实例变量
   - `window.mpegtsLoaded = false` CDN 加载标志
   - `function loadMpegts(cb)` — dynamic import CDN，成功后设置标志并回调
@@ -69,12 +69,12 @@
   - `function closePlayerModal()` — player.suspend()，Modal `display:none`
   - `pmSrcSel` onchange → 切换源
 
-- [ ] 4. `web_api/src/console_page.rs`：频道行 `.chan-ops` 中增加播放按钮
+- [x] 4. `web_api/src/console_page.rs`：频道行 `.chan-ops` 中增加播放按钮
   - 原有操作按钮不变：`[编辑] [切换源] [删除]`
   - 新增 `<button class="btn-play" type="button">▶ 播放</button>`（独立按钮，不影响现有逻辑）
   - 绑定事件：`btn-play.addEventListener('click', () => openPlayerModal(c))`
 
-- [ ] 5. `web_api/src/console_page.rs`：CDN URL 确认
+- [x] 5. `web_api/src/console_page.rs`：CDN URL 确认
   - 使用 `https://cdn.jsdelivr.net/npm/@rtp2httpd/mpegts.js@3.1.2/dist/mpegts.esm.js`
   - 脚本在 Modal 打开时动态加载，不阻塞页面初始渲染
 
