@@ -126,6 +126,36 @@ pub const HTML: &str = r##"<!DOCTYPE html>
   .logo-img { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: contain; }
   .logo-letter { color: #94a3b8; font-size: 18px; font-weight: 700; }
   .grp-badge { color: #60a5fa; font-size: 12px; margin-left: 6px; }
+  /* ---------- Player Modal ---------- */
+  #playerModal{display:none;position:fixed;inset:0;background:rgba(2,6,23,.72);backdrop-filter:blur(3px);
+    z-index:200;align-items:center;justify-content:center}
+  .player-box{width:min(860px,94vw);background:#111a2c;border:1px solid #1e2b45;
+    border-radius:14px;overflow:hidden}
+  .player-head{padding:10px 16px;border-bottom:1px solid #1e2b45;display:flex;align-items:center;gap:10px}
+  .player-head .pm-title{font-size:14px;font-weight:600;color:#e2e8f0;flex:1;min-width:0;
+    overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+  .pm-close{margin-left:auto;cursor:pointer;color:#64748b;font-size:18px;line-height:1;padding:2px 4px;
+    border-radius:4px;background:transparent;border:none}
+  .pm-close:hover{color:#e2e8f0;background:#1e293b}
+  .player-screen{aspect-ratio:16/9;background:#060a14;position:relative;
+    display:flex;align-items:center;justify-content:center;overflow:hidden}
+  .player-bars{position:absolute;inset:0;opacity:.4;
+    background:repeating-linear-gradient(115deg,transparent 0 34px,#0e3f66 34px 68px)}
+  .pm-video{position:absolute;inset:0;width:100%;height:100%;object-fit:contain;z-index:2;display:none}
+  .pm-note{position:relative;z-index:3;color:#64748b;text-align:center;font-size:13px;padding:0 24px;pointer-events:none}
+  .pm-note.err{color:#f87171}
+  .player-srcs{display:flex;align-items:center;gap:10px;padding:8px 16px;
+    border-top:1px solid #1e2b45;flex-wrap:wrap}
+  .pm-src-sel{background:#0d1526;color:#e2e8f0;border:1px solid #1e2b45;border-radius:8px;
+    padding:4px 8px;font-size:12px;max-width:260px;outline:none}
+  .pm-src-sel:focus{border-color:#3da9fc}
+  .pm-url{font-family:ui-monospace,Menlo,Consolas,monospace;font-size:11px;color:#60a5fa;
+    word-break:break-all;flex:1;min-width:0}
+  .player-url{padding:8px 16px;font-family:ui-monospace,Menlo,Consolas,monospace;
+    font-size:11px;color:#475569;border-top:1px solid #1e2b45}
+  .btn-play{background:#15203a;color:#3da9fc;border:1px solid #1e2b45;border-radius:8px;
+    padding:4px 10px;cursor:pointer;font-size:12px}
+  .btn-play:hover{border-color:#3da9fc}
 </style>
 </head>
 <body>
@@ -633,6 +663,7 @@ pub const HTML: &str = r##"<!DOCTYPE html>
         "</div>" +
         "</div>" +
         '<div class="chan-ops">' +
+        '<button class="btn-play" type="button">▶ 播放</button>' +
         '<button class="btnEdit" type="button">编辑</button>' +
         '<button class="btnSwitch" type="button">切换源</button>' +
         '<button class="btnDelete danger" type="button">删除</button>' +
@@ -686,6 +717,10 @@ pub const HTML: &str = r##"<!DOCTYPE html>
           deleteChannel(c.id, head.querySelector(".btnDelete"));
         }
       });
+      var playBtn = head.querySelector(".btn-play");
+      if (playBtn) {
+        playBtn.addEventListener("click", function () { openPlayerModal(c); });
+      }
 
       var expBtn = tbl.querySelector(".btnExpand");
       if (expBtn) {
@@ -940,10 +975,186 @@ pub const HTML: &str = r##"<!DOCTYPE html>
     applyRefreshInterval(val);
   }
 
+  // ---------- mpegts.js Player ----------
+  var mp = null;           // mpegts player instance
+  var mpMod = null;        // mpegts module
+  var mpCurUrl = null;     // currently playing URL
+  var mpLoading = false;   // avoid double-load
+
+  function loadMpegts(cb) {
+    if (mpMod) { cb(); return; }
+    if (mpLoading) { setTimeout(function () { loadMpegts(cb); }, 200); return; }
+    mpLoading = true;
+    import("https://cdn.jsdelivr.net/npm/@rtp2httpd/mpegts.js@3.1.2/dist/mpegts.esm.js")
+      .then(function (mod) {
+        mpMod = mod;
+        mpLoading = false;
+        cb();
+      })
+      .catch(function (e) {
+        mpLoading = false;
+        var note = document.getElementById("pmNote");
+        if (note) { note.textContent = "播放器加载失败: " + e.message; note.className = "pm-note err"; }
+      });
+  }
+
+  function mpDestroy() {
+    if (mp) {
+      try { mp.pause(); } catch (e) {}
+      try {
+        if (mp.unload) mp.unload();
+        if (mp.destroy) mp.destroy();
+      } catch (e) {}
+      mp = null;
+    }
+    var v = document.getElementById("pmVideo");
+    if (v) { v.src = ""; v.style.display = "none"; }
+  }
+
+  function startPlay(url) {
+    var note = document.getElementById("pmNote");
+    var v = document.getElementById("pmVideo");
+    if (!mpMod) { if (note) { note.textContent = "播放器未就绪"; note.className = "pm-note err"; } return; }
+    mpCurUrl = url;
+    mpDestroy();
+    try {
+      mp = mpMod.createPlayer(v, {});
+      mp.on("error", function (e) {
+        var n = document.getElementById("pmNote");
+        if (n) { n.textContent = "播放错误: " + (e && e.message || String(e)); n.className = "pm-note err"; }
+      });
+      mp.loadSegments([{ url: url }]);
+      v.style.display = "block";
+      if (note) { note.style.display = "none"; }
+      v.play().catch(function () {});
+    } catch (e) {
+      if (note) { note.textContent = "播放初始化失败: " + e.message; note.className = "pm-note err"; }
+    }
+  }
+
+  function openPlayerModal(c) {
+    var modal = document.getElementById("playerModal");
+    var nameEl = document.getElementById("pmName");
+    var note = document.getElementById("pmNote");
+    var v = document.getElementById("pmVideo");
+    var sel = document.getElementById("pmSrcSel");
+    var urlBar = document.getElementById("pmUrlBar");
+    var curUrlEl = document.getElementById("pmCurUrl");
+    if (!modal || !nameEl) return;
+    if (note) { note.textContent = "正在加载播放器…"; note.className = "pm-note"; note.style.display = "block"; }
+    if (v) { v.style.display = "none"; v.src = ""; }
+    nameEl.textContent = (c.name || "频道") + " #" + c.id;
+    var srcs = (c.sources || []).map(function (s, i) {
+      return { url: s.url || "", label: "源 " + (i + 1) + (i === c.active_source ? " ★当前" : "") };
+    });
+    var activeSrc = c.active_source != null ? c.active_source : 0;
+    if (activeSrc < 0 || activeSrc >= srcs.length) activeSrc = 0;
+    // populate source selector
+    if (sel) {
+      sel.innerHTML = "";
+      srcs.forEach(function (s, i) {
+        var opt = document.createElement("option");
+        opt.value = s.url;
+        opt.textContent = s.label;
+        sel.appendChild(opt);
+      });
+      sel.selectedIndex = activeSrc;
+    }
+    var baseUrl = window.location.protocol + "//" + window.location.host;
+    var streamUrl = srcs.length > activeSrc ? (baseUrl + "/stream/" + c.id) : "";
+    if (curUrlEl) curUrlEl.textContent = streamUrl;
+    if (urlBar) urlBar.textContent = "GET " + streamUrl;
+    modal.style.display = "flex";
+    loadMpegts(function () {
+      if (srcs.length > 0) {
+        startPlay(streamUrl);
+      } else {
+        if (note) { note.textContent = "该频道暂无播放地址"; note.className = "pm-note err"; }
+      }
+    });
+  }
+
+  function switchToSrc(url) {
+    if (!mpMod || !url) return;
+    var note = document.getElementById("pmNote");
+    var v = document.getElementById("pmVideo");
+    var curUrlEl = document.getElementById("pmCurUrl");
+    var urlBar = document.getElementById("pmUrlBar");
+    if (curUrlEl) curUrlEl.textContent = url;
+    if (urlBar) urlBar.textContent = "GET " + url;
+    if (mp) {
+      mpDestroy();
+    }
+    try {
+      var videoEl = document.getElementById("pmVideo");
+      mp = mpMod.createPlayer(videoEl, {});
+      mp.on("error", function (e) {
+        var n = document.getElementById("pmNote");
+        if (n) { n.textContent = "播放错误: " + (e && e.message || String(e)); n.className = "pm-note err"; }
+      });
+      mp.loadSegments([{ url: url }]);
+      if (note) { note.style.display = "none"; }
+      if (v) v.style.display = "block";
+      v.play().catch(function () {});
+    } catch (e) {
+      if (note) { note.textContent = "切换失败: " + e.message; note.className = "pm-note err"; }
+    }
+  }
+
+  function closePlayerModal() {
+    var modal = document.getElementById("playerModal");
+    if (modal) modal.style.display = "none";
+    mpDestroy();
+    mpMod = null;
+    mpCurUrl = null;
+  }
+
+  // Close button
+  var pmCloseBtn = document.getElementById("pmClose");
+  if (pmCloseBtn) pmCloseBtn.addEventListener("click", closePlayerModal);
+
+  // Source selector change
+  var pmSrcSel = document.getElementById("pmSrcSel");
+  if (pmSrcSel) {
+    pmSrcSel.addEventListener("change", function () {
+      var url = this.value;
+      if (url) switchToSrc(url);
+    });
+  }
+
+  // Click outside to close
+  var playerModal = document.getElementById("playerModal");
+  if (playerModal) {
+    playerModal.addEventListener("click", function (ev) {
+      if (ev.target === playerModal) closePlayerModal();
+    });
+  }
+
+  // ---------- refresh loop ----------
   initRefreshSelect();
   loadDiag();
 })();
 </script>
+
+<!-- Player Modal -->
+<div id="playerModal">
+  <div class="player-box">
+    <div class="player-head">
+      <b class="pm-title" id="pmName">频道</b>
+      <button class="pm-close" id="pmClose" type="button">✕</button>
+    </div>
+    <div class="player-screen">
+      <div class="player-bars"></div>
+      <video id="pmVideo" class="pm-video" autoplay playsinline controls></video>
+      <div class="pm-note" id="pmNote">正在加载播放器…</div>
+    </div>
+    <div class="player-srcs">
+      <select id="pmSrcSel" class="pm-src-sel"></select>
+      <span class="pm-url" id="pmCurUrl"></span>
+    </div>
+    <div class="player-url" id="pmUrlBar"></div>
+  </div>
+</div>
 </body>
 </html>
 "##;
