@@ -7,6 +7,8 @@
 
 use std::fs;
 use std::io::{Read, Seek, SeekFrom};
+use std::sync::{Mutex, OnceLock};
+use std::time::{Duration, SystemTime};
 
 /// Result of a tail read, serialised into the `/api/logs` JSON response.
 #[derive(Debug, Clone, serde::Serialize)]
@@ -27,9 +29,51 @@ pub struct LogTail {
     pub total_bytes: u64,
     /// True when only a suffix of the file was read (older lines exist).
     pub truncated: bool,
+    /// Retention window: files older than this many days are pruned.
+    pub retention_days: u32,
 }
 
 const PREFIX: &str = "omniiptv.log";
+const RETENTION_DAYS: u32 = 7;
+/// Prune scans are throttled to once per hour (collect runs on every poll).
+const PRUNE_INTERVAL: Duration = Duration::from_secs(3600);
+
+static LAST_PRUNE: OnceLock<Mutex<Option<SystemTime>>> = OnceLock::new();
+
+/// Delete rotated log files older than `RETENTION_DAYS` (by file mtime, so no
+/// timezone/name parsing is needed). Throttled to one scan per hour.
+fn prune_old_logs(dir: &str) {
+    let gate = LAST_PRUNE.get_or_init(|| Mutex::new(None));
+    let now = SystemTime::now();
+    let mut guard = match gate.lock() {
+        Ok(g) => g,
+        Err(_) => return,
+    };
+    if let Some(last) = *guard {
+        if now.duration_since(last).unwrap_or(Duration::ZERO) < PRUNE_INTERVAL {
+            return;
+        }
+    }
+    *guard = Some(now);
+    drop(guard);
+
+    let cutoff = now - Duration::from_secs(RETENTION_DAYS as u64 * 86400);
+    let Ok(entries) = fs::read_dir(dir) else { return };
+    for entry in entries.flatten() {
+        let Some(name) = entry.file_name().into_string().ok() else { continue };
+        if !name.starts_with(PREFIX) {
+            continue;
+        }
+        let Ok(meta) = entry.metadata() else { continue };
+        if !meta.is_file() {
+            continue;
+        }
+        let Ok(mtime) = meta.modified() else { continue };
+        if mtime < cutoff {
+            let _ = fs::remove_file(entry.path());
+        }
+    }
+}
 
 /// Collect tail info for the log directory configured in `[logging]`.
 ///
@@ -58,8 +102,12 @@ pub fn collect(
             lines: Vec::new(),
             total_bytes: 0,
             truncated: false,
+            retention_days: RETENTION_DAYS,
         };
     };
+
+    // Rolling cleanup: drop rotated files older than the retention window.
+    prune_old_logs(&dir);
 
     // List candidate files, newest (lexicographically-largest daily name) first.
     let mut files: Vec<String> = Vec::new();
@@ -90,6 +138,7 @@ pub fn collect(
             lines: Vec::new(),
             total_bytes: 0,
             truncated: false,
+            retention_days: RETENTION_DAYS,
         };
     };
 
@@ -134,5 +183,6 @@ pub fn collect(
         lines,
         total_bytes,
         truncated,
+        retention_days: RETENTION_DAYS,
     }
 }

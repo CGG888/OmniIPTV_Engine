@@ -245,6 +245,10 @@ pub const HTML: &str = r##"<!DOCTYPE html>
   var logCurFile = "";
   var logPinned = true;
   var lastLog = null;
+  var MAX_LOG_ROWS = 1500;   // DOM row cap (drop oldest silently)
+  var logSig = "";           // last-applied filter signature (file|level|q)
+  var logShownFile = "";     // last-rendered file name
+  var logSeen = 0;           // how many source lines are already rendered
   var LOG_WEIGHT = { trace: 0, debug: 1, info: 2, warn: 3, error: 4 };
   var LOG_CLS = ["lg-trace", "lg-debug", "lg-info", "lg-warn", "lg-error"];
 
@@ -646,18 +650,23 @@ pub const HTML: &str = r##"<!DOCTYPE html>
   // the viewer can lay out 时间 | 级别 | 模块 | 消息 like:
   //   2026-09-05T19:22:07.243145Z  INFO omni_core_network::splice_server: msg
   function parseLogLine(line) {
-    try {
-      var o = JSON.parse(line);
-      if (o && typeof o === "object") {
-        var w = LOG_WEIGHT[String(o.level || "").toLowerCase()] != null
-          ? LOG_WEIGHT[String(o.level || "").toLowerCase()] : 2;
-        var msg = "";
-        if (o.fields && typeof o.fields.message === "string") msg = o.fields.message;
-        else if (typeof o.message === "string") msg = o.message;
-        else if (o.fields) msg = JSON.stringify(o.fields);
-        return { w: w, ts: o.timestamp || "", mod: o.target || "", msg: msg, full: line };
-      }
-    } catch (e) { /* not JSON */ }
+    // Only attempt JSON when the line actually looks like an object — the
+    // common "full"/pretty format would otherwise pay a failed JSON.parse
+    // cost for every row on every poll.
+    if (line.charAt(0) === "{" || line.charAt(0) === "[") {
+      try {
+        var o = JSON.parse(line);
+        if (o && typeof o === "object" && !Array.isArray(o)) {
+          var w = LOG_WEIGHT[String(o.level || "").toLowerCase()] != null
+            ? LOG_WEIGHT[String(o.level || "").toLowerCase()] : 2;
+          var msg = "";
+          if (o.fields && typeof o.fields.message === "string") msg = o.fields.message;
+          else if (typeof o.message === "string") msg = o.message;
+          else if (o.fields) msg = JSON.stringify(o.fields);
+          return { w: w, ts: o.timestamp || "", mod: o.target || "", msg: msg, full: line };
+        }
+      } catch (e) { /* not JSON after all — fall through to plain parsing */ }
+    }
     // Plain "full" format: [ts] LEVEL target: message
     var parts = line.split(/\s+/);
     var li = -1;
@@ -689,6 +698,39 @@ pub const HTML: &str = r##"<!DOCTYPE html>
       .catch(function () { /* keep last view; diag connection error is surfaced above */ });
   }
 
+  // Friendly label for a file name: prefer the trailing YYYY-MM-DD date.
+  function logFileLabel(name) {
+    var m = /^omniiptv\.log(?:\.(\d{4}-\d{2}-\d{2}))?$/.exec(name || "");
+    return m && m[1] ? m[1] : (name || "");
+  }
+
+  // Build one structured log row: ts | level badge | module | message.
+  function logRowEl(p) {
+    var row = document.createElement("div");
+    row.className = "logline " + (LOG_CLS[p.w] || "lg-info");
+    if (p.ts) {
+      var tEl = document.createElement("span");
+      tEl.className = "lg-ts";
+      tEl.textContent = p.ts;
+      row.appendChild(tEl);
+    }
+    var bEl = document.createElement("span");
+    bEl.className = "lg-badge";
+    bEl.textContent = LEVEL_NAMES[p.w] || "INFO";
+    row.appendChild(bEl);
+    if (p.mod) {
+      var moEl = document.createElement("span");
+      moEl.className = "lg-mod";
+      moEl.textContent = p.mod + ":";
+      row.appendChild(moEl);
+    }
+    var mEl = document.createElement("span");
+    mEl.className = "lg-msg";
+    mEl.textContent = p.msg || p.full;
+    row.appendChild(mEl);
+    return row;
+  }
+
   function renderLog(tail) {
     var box = $("logBox");
     var meta = $("logMeta");
@@ -698,18 +740,20 @@ pub const HTML: &str = r##"<!DOCTYPE html>
     if (!tail || !tail.enabled) {
       box.innerHTML = '<div class="empty">文件日志未启用 —— 请在 config.toml [logging] 设置 dir（目录）后重启。</div>';
       meta.textContent = tail && tail.dir ? "dir=" + tail.dir : "";
+      logSig = ""; logShownFile = ""; logSeen = 0;
       return;
     }
 
-    // Keep file list + selection in sync.
-    if (JSON.stringify(tail.files || []) !== JSON.stringify(logFiles)) {
+    // Keep file list + selection in sync (friendly date labels).
+    var filesKey = (tail.files || []).join(",");
+    if (filesKey !== logFiles.join(",")) {
       logFiles = tail.files || [];
       var cur = logCurFile || (logFiles[0] || "");
       sel.innerHTML = "";
       logFiles.forEach(function (f) {
         var opt = document.createElement("option");
         opt.value = f;
-        opt.textContent = f;
+        opt.textContent = logFileLabel(f);
         sel.appendChild(opt);
       });
       if (logFiles.indexOf(cur) >= 0) sel.value = cur;
@@ -719,58 +763,53 @@ pub const HTML: &str = r##"<!DOCTYPE html>
     var thr = LOG_WEIGHT[$("logLevel").value] != null ? LOG_WEIGHT[$("logLevel").value] : -1;
     if ($("logLevel").value === "all") thr = -1;
     var q = ($("logQ").value || "").trim().toLowerCase();
-    var shown = 0;
+    var lines = tail.lines || [];
 
+    var following = $("logFollow").checked;
     var wasPinned = logPinned || (box.scrollTop + box.clientHeight >= box.scrollHeight - 24);
-    var frag = document.createDocumentFragment();
-    (tail.lines || []).forEach(function (line) {
-      var p = parseLogLine(line);
-      if (thr >= 0 && p.w < thr) return;
-      if (q && p.full.toLowerCase().indexOf(q) < 0) return;
-      var row = document.createElement("div");
-      row.className = "logline " + (LOG_CLS[p.w] || "lg-info");
-      if (p.ts) {
-        var tEl = document.createElement("span");
-        tEl.className = "lg-ts";
-        tEl.textContent = p.ts;
-        row.appendChild(tEl);
+    var curSig = (logCurFile || "") + "|" + $("logLevel").value + "|" + q;
+
+    // Full rebuild only on filter/file change, file rotation (line count
+    // shrank), or a truncated file while following the live tail. Otherwise
+    // only the newly fetched lines are appended — no per-poll DOM rebuild.
+    var full = (curSig !== logSig) || (tail.file !== logShownFile) ||
+               (lines.length < logSeen) || (following && wasPinned && tail.truncated);
+    if (full) { box.innerHTML = ""; logSeen = 0; }
+
+    if (logSeen < lines.length) {
+      var frag = document.createDocumentFragment();
+      for (var i = logSeen; i < lines.length; i++) {
+        var p = parseLogLine(lines[i]);
+        if (thr >= 0 && p.w < thr) continue;
+        if (q && p.full.toLowerCase().indexOf(q) < 0) continue;
+        frag.appendChild(logRowEl(p));
       }
-      var bEl = document.createElement("span");
-      bEl.className = "lg-badge";
-      bEl.textContent = LEVEL_NAMES[p.w] || "INFO";
-      row.appendChild(bEl);
-      if (p.mod) {
-        var moEl = document.createElement("span");
-        moEl.className = "lg-mod";
-        moEl.textContent = p.mod + ":";
-        row.appendChild(moEl);
-      }
-      var mEl = document.createElement("span");
-      mEl.className = "lg-msg";
-      mEl.textContent = p.msg || p.full;
-      row.appendChild(mEl);
-      frag.appendChild(row);
-      shown++;
-    });
-    box.innerHTML = "";
-    if (!shown) {
+      if (frag.childNodes.length) box.appendChild(frag);
+      logSeen = lines.length;
+    }
+
+    // Keep the DOM bounded: drop oldest rows when over the cap.
+    while (box.childElementCount > MAX_LOG_ROWS) box.removeChild(box.firstChild);
+
+    logSig = curSig;
+    logShownFile = tail.file;
+
+    if (box.childElementCount === 0) {
       var empty = document.createElement("div");
       empty.className = "empty";
-      empty.textContent = q || thr > 0 ? "无匹配日志行（更改等级/关键字）" : "日志为空";
+      empty.textContent = q || thr >= 0 ? "无匹配日志行（更改等级/关键字）" : "日志为空";
       box.appendChild(empty);
-    } else {
-      box.appendChild(frag);
     }
 
+    var disp = box.querySelectorAll(".logline").length;
     var metaTxt = "目录 " + (tail.dir || "-") + " · 捕获级别 " + (tail.configured_level || "-") +
-      " · 文件 " + (tail.file || "-") + " · " + (tail.total_bytes || 0) + " B · 显示 " + shown + " / " +
-      ((tail.lines || []).length) + " 行";
-    if (tail.truncated) metaTxt += " · 仅尾部窗口，更早日志未显示";
+      " · 保留 " + (tail.retention_days || 7) + " 天 · 文件 " +
+      logFileLabel(tail.file) + " · " + (tail.total_bytes || 0) + " B · 显示 " + disp + " / " +
+      lines.length + " 行";
+    if (tail.truncated) metaTxt += " · 仅尾部窗口";
     meta.textContent = metaTxt;
 
-    if ($("logFollow").checked && wasPinned) {
-      box.scrollTop = box.scrollHeight;
-    }
+    if (following && wasPinned) box.scrollTop = box.scrollHeight;
   }
 
   function load() {
@@ -824,6 +863,10 @@ pub const HTML: &str = r##"<!DOCTYPE html>
   $("logClear").addEventListener("click", function () {
     if (logBoxEl) logBoxEl.innerHTML = "";
     if ($("logMeta")) $("logMeta").textContent = "";
+    // Reset incremental state so the next poll repopulates fresh lines.
+    logSeen = 0;
+    logSig = "";
+    logShownFile = "";
   });
 
   // Delegated handler for per-client “断开” buttons inside expanded details
