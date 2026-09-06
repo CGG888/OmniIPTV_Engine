@@ -576,8 +576,8 @@ fix: resolve IGMP leave race condition
 
 | 方法 | 路径 | 说明 |
 |------|------|------|
-| GET | `/api/settings` | 获取当前运行时开关与 watchdog 参数（见下方） |
-| PUT | `/api/settings` | 更新运行时开关 / watchdog 参数（JSON body，见下方） |
+| GET | `/api/settings` | 获取当前运行时开关与 watchdog / failover 参数（见下方） |
+| PUT | `/api/settings` | 更新运行时开关 / watchdog / failover 参数（JSON body，见下方） |
 
 **运行时开关**（存储于 SQLite `settings` 表，重启后持久化）：
 
@@ -591,6 +591,10 @@ fix: resolve IGMP leave race condition
 （`watchdog.poll_interval_ms` / `watchdog.no_data_polls` / `watchdog.switch_cooldown_ms`）
 可通过 `PUT /api/settings` 传 `{"watchdog":{...}}` **进程内即时调整、不持久化** ——
 重启后回退 config.toml `[failover.watchdog]` 值；数值范围校验：poll≥100ms、polls 1–100、cooldown≥1000ms。
+熔断与切源防抖参数（`failover.switch_cooldown_ms` / `failover.circuit_breaker_max_failures` /
+`failover.circuit_breaker_cooldown_secs`）同理：传 `{"failover":{...}}` 即时调整（含对已注册频道
+存量熔断器的刷新 `refresh_breaker_params`），不持久化，重启回退 config.toml `[failover]` 值；
+范围校验：switch_cooldown_ms 100–3600000、breaker_max_failures 1–100、breaker_cooldown_secs 1–86400。
 
 ### 前端页面
 
@@ -632,7 +636,7 @@ fix: resolve IGMP leave race condition
 
 **注意**: `[database] backend` 当前仅支持 `sqlite`，其他值启动时直接报错。
 
-**接线状态提示**: 并非所有配置键都已接入行为。`[server.security]`、`[splice]`、`[qos]` 整节未接线；`[timeshift]`、`[epg]`、`[logging] max_file_size_mb/max_files`、`igmp_version / igmp_join_delay_ms / auto_fallback` 仅解析（`[fcc]` 已于 P1 移除；详见 `config.toml.example` 内的逐节 NOTE 与 `docs/配置文件与已实现功能对照分析报告.md`）。设置项如需改运行参数：控制台「设置」页 3 个开关可在线生效并持久化，`watchdog` 参数可在线调整（进程内，重启回退文件值）；其余配置修改后需重启进程。
+**接线状态提示**: 并非所有配置键都已接入行为。`[server.security]`、`[splice]`、`[qos]` 整节未接线；`[timeshift]`、`[epg]`、`[logging] max_file_size_mb/max_files`、`igmp_version / igmp_join_delay_ms / auto_fallback` 仅解析（`[fcc]` 已于 P1 移除；详见 `config.toml.example` 内的逐节 NOTE 与 `docs/配置文件与已实现功能对照分析报告.md`）。设置项如需改运行参数：控制台「设置」页 3 个开关可在线生效并持久化，`watchdog` 与 `failover`（熔断/切源防抖）参数可在线调整（进程内，重启回退文件值）；其余配置修改后需重启进程。
 
 ---
 
@@ -660,3 +664,4 @@ omniiptv-engine [OPTIONS]
 | 2026-09-05 | 对齐实现现实：标注热重载未启动、QoS/时移/EPG/旧 splice 等“库实现未接线”状态、IGMP v3/回退与 [splice]/[server.security] 未接线、Vue 前端未嵌入（详见 docs/配置文件与已实现功能对照分析报告.md） |
 | 2026-09-05 | P1：watchdog 参数接线（新增 `[failover.watchdog]`，默认 2000/3/30000）；`/stream/:id` 按 active 源 scheme 分派（rtsp/http/https 302，udp/未知明确 4xx）；移除 FCC 残留（axum `/rtp` 路由、fetch_fcc_burst、stream_multicast_udp_with_fcc）与 `[fcc]` 配置节 |
 | 2026-09-05 | P2：新增只读 `GET /api/config`（生效配置摘要 + wired 接线状态标记）；`PUT /api/settings` 支持 `watchdog:{...}` 进程内在线调整（不持久化，重启回退 config.toml）；控制台「设置」页新增看门狗编辑表单与“生效配置摘要（只读）”面板 |
+| 2026-09-06 | P3-T1：`[failover]` 熔断/切源防抖参数在线可调（FailoverOrchestrator 改共享 `Arc<RwLock<FailoverConfig>>` + `refresh_breaker_params` 刷新存量熔断器）；`PUT /api/settings` 支持 `failover:{...}`；控制台新增“熔断与切源防抖”表单 |

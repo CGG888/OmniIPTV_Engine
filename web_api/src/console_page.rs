@@ -448,6 +448,37 @@ pub const HTML: &str = r##"<!DOCTYPE html>
       </div>
     </div>
     <div class="panel">
+      <h2>熔断与切源防抖 <span class="count">在线调整 · 重启后以 config.toml 为准</span></h2>
+      <div style="padding:4px 16px 12px">
+        <div class="setting">
+          <div>
+            <div class="s-name">切源防抖 (ms)</div>
+            <div class="note">同一频道两次切源的最小间隔（100–3600000，默认 200），防抖动。</div>
+          </div>
+          <input type="number" id="fbSwitch" min="100" max="3600000" step="100" value="200"
+            style="width:120px;background:#0b1526;color:#e2e8f0;border:1px solid #334155;border-radius:6px;padding:7px 10px">
+        </div>
+        <div class="setting" style="border-top:1px solid #1e293b">
+          <div>
+            <div class="s-name">熔断最大失败次数</div>
+            <div class="note">连续失败达到该次数后打开熔断（1–100，默认 3）。</div>
+          </div>
+          <input type="number" id="fbMaxFail" min="1" max="100" value="3"
+            style="width:120px;background:#0b1526;color:#e2e8f0;border:1px solid #334155;border-radius:6px;padding:7px 10px">
+        </div>
+        <div class="setting" style="border-top:1px solid #1e293b">
+          <div>
+            <div class="s-name">熔断冷却 (秒)</div>
+            <div class="note">熔断打开后允许重试的等待时间（1–86400，默认 300）。</div>
+          </div>
+          <input type="number" id="fbCoolSec" min="1" max="86400" step="10" value="300"
+            style="width:120px;background:#0b1526;color:#e2e8f0;border:1px solid #334155;border-radius:6px;padding:7px 10px">
+        </div>
+        <button class="primary" id="fbSave" type="button" style="margin-top:12px">保存熔断参数</button>
+        <div id="fbResult" class="result"></div>
+      </div>
+    </div>
+    <div class="panel">
       <h2>生效配置摘要（只读） <span class="count" id="cfgHint"></span></h2>
       <div style="padding:6px 16px 12px">
         <div id="cfgBody"
@@ -1104,6 +1135,10 @@ pub const HTML: &str = r##"<!DOCTYPE html>
         $("wdPoll").value = w.poll_interval_ms != null ? w.poll_interval_ms : 2000;
         $("wdPolls").value = w.no_data_polls != null ? w.no_data_polls : 3;
         $("wdCool").value = w.switch_cooldown_ms != null ? w.switch_cooldown_ms : 30000;
+        var fo = d.failover || {};
+        $("fbSwitch").value = fo.switch_cooldown_ms != null ? fo.switch_cooldown_ms : 200;
+        $("fbMaxFail").value = fo.circuit_breaker_max_failures != null ? fo.circuit_breaker_max_failures : 3;
+        $("fbCoolSec").value = fo.circuit_breaker_cooldown_secs != null ? fo.circuit_breaker_cooldown_secs : 300;
         $("setHint").textContent = "设置来自引擎";
       })
       .catch(function () { $("setHint").textContent = "读取失败"; });
@@ -1174,6 +1209,35 @@ pub const HTML: &str = r##"<!DOCTYPE html>
       .catch(function (e) { el.className = "result err"; el.textContent = "保存失败：" + e.message; });
   }
 
+  function saveFailover() {
+    var sw = parseInt($("fbSwitch").value, 10);
+    var mf = parseInt($("fbMaxFail").value, 10);
+    var cs = parseInt($("fbCoolSec").value, 10);
+    if (isNaN(sw) || sw < 100 || sw > 3600000) { alert("切源防抖需在 100–3600000ms"); return; }
+    if (isNaN(mf) || mf < 1 || mf > 100) { alert("熔断最大失败次数需在 1–100"); return; }
+    if (isNaN(cs) || cs < 1 || cs > 86400) { alert("熔断冷却需在 1–86400 秒"); return; }
+    var el = $("fbResult");
+    el.className = "result ok";
+    el.textContent = "保存中…";
+    fetch("/api/settings", {
+      method: "PUT",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ failover: { switch_cooldown_ms: sw, circuit_breaker_max_failures: mf, circuit_breaker_cooldown_secs: cs } }),
+    })
+      .then(function (r) { return r.json(); })
+      .then(function (j) {
+        if (!j || j.success !== true) throw new Error((j && j.error) || "保存失败");
+        var fo = (j.data || {}).failover || {};
+        $("fbSwitch").value = fo.switch_cooldown_ms;
+        $("fbMaxFail").value = fo.circuit_breaker_max_failures;
+        $("fbCoolSec").value = fo.circuit_breaker_cooldown_secs;
+        el.textContent = "已保存（即时生效，含已注册频道；重启后恢复 config.toml 的 [failover] 值）：防抖 " +
+          fo.switch_cooldown_ms + "ms · 熔断 " + fo.circuit_breaker_max_failures + " 次 / 冷却 " +
+          fo.circuit_breaker_cooldown_secs + "s";
+      })
+      .catch(function (e) { el.className = "result err"; el.textContent = "保存失败：" + e.message; });
+  }
+
   $("setPolicy").addEventListener("change", function () {
     saveSetting("source_policy_enabled", this.checked);
   });
@@ -1184,6 +1248,7 @@ pub const HTML: &str = r##"<!DOCTYPE html>
     saveSetting("source_follow_enabled", this.checked);
   });
   $("wdSave").addEventListener("click", saveWatchdog);
+  $("fbSave").addEventListener("click", saveFailover);
 
   // ---------- import ----------
   function showResult(j) {

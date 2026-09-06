@@ -209,6 +209,11 @@ jitter_buffer_max = 32      # 可配置 16-64
 jitter_buffer_watchdog_ms = 40
 ```
 
+> 运行时在线调整：自动切源看门狗（`[failover.watchdog]`）与熔断/切源防抖（`[failover]`）参数可通过
+> `PUT /api/settings`（`{"watchdog":{...}}` / `{"failover":{...}}`）在控制台「设置」页在线调整 ——
+> **进程内即时生效、不持久化**，重启后回退 config.toml 值；其余配置修改后需重启进程。
+> 当前生效配置摘要见只读 `GET /api/config`。
+
 ## API 端点
 
 | 方法 | 路径 | 描述 |
