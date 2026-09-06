@@ -22,6 +22,7 @@ use super::m3u_exporter::{parse_m3u, ParsedM3uEntry};
 use super::console_page;
 use super::status_page;
 use super::config_file;
+use super::net_ifaces;
 
 /// API response wrapper
 ///
@@ -1784,6 +1785,28 @@ const NETWORK_FIELD_KEYS: [&str; 6] = [
     "max_subscriptions",
 ];
 
+/// GET /api/network/interfaces - host network interfaces (Linux sysfs) for the
+/// multicast-interface picker. Read-only; empty list + platform marker on
+/// non-Linux so the console can fall back to free-text input.
+pub async fn get_network_interfaces() -> impl IntoResponse {
+    let ifaces: Vec<Value> = net_ifaces::list()
+        .into_iter()
+        .map(|i| {
+            json!({
+                "name": i.name,
+                "up": i.up,
+                "loopback": i.loopback,
+                "multicast": i.multicast,
+                "kind": i.kind,
+            })
+        })
+        .collect();
+    ApiResponse::success(json!({
+        "platform": net_ifaces::platform(),
+        "interfaces": ifaces,
+    }))
+}
+
 /// GET /api/config/file/fields - structured [server]/[network] values taken
 /// from the on-disk file (or `Settings::default` when no file exists yet),
 /// for seeding the console's structured editor form.
@@ -1954,13 +1977,25 @@ pub async fn put_config_file_fields(
             100_000
         );
         if let Some(i) = net.get("multicast_interface").and_then(|x| x.as_str()) {
-            // Empty string is rejected (None/OS-default is expressed by
-            // omitting the key or commenting it out in the full-file editor).
-            if !i.trim().is_empty() {
+            let iface = i.trim();
+            if !iface.is_empty() {
+                // Guard against a typo'd interface name: saving is fine only
+                // when the device actually has this interface (same netns the
+                // engine joins multicast from). Empty string = leave as-is.
+                if !net_ifaces::exists(iface) {
+                    return ApiResponse::<Value>::error_with_status(
+                        StatusCode::BAD_REQUEST,
+                        format!(
+                            "组播接口 \"{}\" 在本机不存在（可用 GET /api/network/interfaces 查看可用接口）",
+                            iface
+                        ),
+                    )
+                    .into_response();
+                }
                 patches.push(config_file::FieldPatch {
                     section: "network".into(),
                     key: "multicast_interface".into(),
-                    value: config_file::quoted(i.trim()),
+                    value: config_file::quoted(iface),
                 });
                 updated.push("network.multicast_interface".into());
             }

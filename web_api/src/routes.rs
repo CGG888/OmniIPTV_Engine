@@ -31,6 +31,7 @@ pub fn create_router(state: Arc<AppState>) -> Router {
         .route("/status", get(handlers::get_status))
         .route("/metrics", get(handlers::get_metrics))
         .route("/diag", get(handlers::get_diag))
+        .route("/network/interfaces", get(handlers::get_network_interfaces))
         .route("/config", get(handlers::get_config))
         .route(
             "/config/file",
