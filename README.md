@@ -215,6 +215,22 @@ jitter_buffer_watchdog_ms = 40
 > **进程内即时生效、不持久化**，重启后回退 config.toml 值；日志输出格式与位置需改配置重启。
 > 当前生效配置摘要见只读 `GET /api/config`。
 
+### 配置文件在线管理（P4）
+
+启动时加载的 `config.toml`（`-c` 指定，默认工作目录 `config.toml`）支持**整文件在线管理**，
+控制台「设置」页的「配置文件管理」面板与下列 API 提供同一套能力：
+
+- **查看 / 下载**：`GET /api/config/file` 返回磁盘上的配置全文（含 path/exists/size/mtime）
+- **保存并校验**：`PUT /api/config/file` 提交全文，先经 `Settings::parse` 校验（失败 400、不落盘），
+  通过后备份当前文件（`<name>.bak-YYYYmmddHHMMSS`，保留最近 5 份）再原子写入
+- **备份清单 / 恢复**：`GET /api/config/file/backups` 列出备份；`POST /api/config/file/restore`
+  恢复指定（`{"name": "..."}`）或最近一份备份，恢复前同样先校验并备份当前文件
+- **恢复默认模板**：`POST /api/config/file/default` 将仓库内置的示例模板
+  `config.toml.example` 写回（写入前先备份当前文件）
+
+> ⚠️ 保存/恢复仅落盘，**需重启进程生效**；不会改动运行中的参数。
+> 在线即时调整（看门狗 / 熔断 / 日志级别 / 3 个开关）仍走上方 `PUT /api/settings` 表单。
+
 ## API 端点
 
 | 方法 | 路径 | 描述 |
@@ -223,6 +239,11 @@ jitter_buffer_watchdog_ms = 40
 | GET | `/api/status` | 服务器状态 |
 | GET | `/api/metrics` | Prometheus 文本指标 |
 | GET | `/api/config` | 当前生效配置摘要（只读，分组键值 + 接线状态标记） |
+| GET | `/api/config/file` | 配置文件全文（整文件管理；含 exists/size/mtime） |
+| PUT | `/api/config/file` | 校验后原子保存配置全文（失败 400 不落盘；自动备份保留 5 份） |
+| GET | `/api/config/file/backups` | 配置文件备份清单（`*.bak-*`） |
+| POST | `/api/config/file/restore` | 恢复指定/最近备份（先校验后写，写前再备份当前） |
+| POST | `/api/config/file/default` | 重置为示例默认模板（先备份当前） |
 | GET | `/api/channels` | 频道列表 |
 | GET | `/api/channels/:id` | 频道详情 |
 | GET | `/api/channels/:id/stream` | 获取播放 URL |

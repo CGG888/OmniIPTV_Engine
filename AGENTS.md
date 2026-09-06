@@ -540,6 +540,11 @@ fix: resolve IGMP leave race condition
 | GET | `/api/status` | 服务器状态（uptime、channel_count） |
 | GET | `/api/diag` | 聚合诊断（streaming、db、policy、channels） |
 | GET | `/api/config` | 当前生效配置摘要（只读，分组键值 + `wired` 接线状态标记） |
+| GET | `/api/config/file` | 引擎配置文件全文（整文件管理；含 exists/size/mtime） |
+| PUT | `/api/config/file` | 校验（`Settings::parse`，失败 400 不落盘）后原子保存全文；自动备份保留 5 份 |
+| GET | `/api/config/file/backups` | 配置文件备份清单（`*.bak-*`） |
+| POST | `/api/config/file/restore` | 恢复指定/最近备份（先校验后写，写前再备份当前） |
+| POST | `/api/config/file/default` | 重置为示例默认模板（`EXAMPLE_CONFIG`，先备份当前） |
 | GET | `/api/metrics` | Prometheus 格式 metrics 导出 |
 | GET | `/status` | 独立 HTML 连接状态页（单文件，无需前端构建） |
 

@@ -500,6 +500,26 @@ pub const HTML: &str = r##"<!DOCTYPE html>
           修改文件后需重启进程生效。数据来自 GET /api/config。</p>
       </div>
     </div>
+    <div class="panel">
+      <h2>配置文件管理 <span class="count">config.toml · 保存后需重启生效</span></h2>
+      <div style="padding:6px 16px 12px">
+        <div id="cfMeta" class="note" style="padding:0;margin-bottom:8px"></div>
+        <textarea id="cfContent" spellcheck="false"
+          style="width:100%;min-height:220px;background:#0b1526;color:#cbd5e1;border:1px solid #334155;border-radius:8px;padding:10px;
+                 font-family:ui-monospace,Menlo,Consolas,monospace;font-size:12px;line-height:1.6;white-space:pre;resize:vertical"></textarea>
+        <div class="row" style="margin-top:10px;gap:8px;flex-wrap:wrap">
+          <button class="primary" id="cfSave" type="button">保存并校验</button>
+          <button id="cfDownload" type="button">下载</button>
+          <span class="note">备份：</span>
+          <select id="cfBakSel" style="max-width:260px;background:#0b1526;color:#e2e8f0;border:1px solid #334155;border-radius:6px;padding:6px 8px"></select>
+          <button id="cfRestore" type="button">恢复所选备份</button>
+          <button id="cfDefault" type="button" style="border-color:#7f1d1d">恢复默认模板</button>
+        </div>
+        <div id="cfResult" class="result"></div>
+        <p class="note" style="padding:0 2px;margin-top:8px">保存仅写入磁盘并自动生成备份（保留最近 5 份）；引擎需<b>重启进程</b>后新配置生效。
+          在线调整请用上方“运行开关 / 看门狗 / 熔断 / 日志级别”表单。</p>
+      </div>
+    </div>
   </section>
 
   <footer>OmniIPTV Engine 控制台 · 数据来自 /api/diag 与 /api/import、/api/channels</footer>
@@ -1168,6 +1188,8 @@ pub const HTML: &str = r##"<!DOCTYPE html>
         $("cfgHint").textContent = "读取失败";
         $("cfgBody").textContent = "无法获取配置摘要（/api/config 不可用）";
       });
+    // Config file management panel data.
+    loadConfigFileUI();
   }
 
   function saveSetting(key, checked) {
@@ -1271,6 +1293,109 @@ pub const HTML: &str = r##"<!DOCTYPE html>
       .catch(function (e) { el.className = "result err"; el.textContent = "保存失败：" + e.message; });
   }
 
+  // ---------- config file management ----------
+  function cfMsg(ok, text) {
+    var el = $("cfResult");
+    el.className = "result " + (ok ? "ok" : "err");
+    el.textContent = text;
+  }
+
+  function refreshBackupSelect(list) {
+    var sel = $("cfBakSel");
+    sel.innerHTML = "";
+    (list || []).forEach(function (b) {
+      var o = document.createElement("option");
+      o.value = b.name;
+      o.textContent = b.name;
+      sel.appendChild(o);
+    });
+    if (!list || !list.length) {
+      var o = document.createElement("option");
+      o.value = "";
+      o.textContent = "（无备份）";
+      sel.appendChild(o);
+    }
+  }
+
+  function loadConfigFileUI() {
+    fetch("/api/config/file", { cache: "no-store" })
+      .then(function (r) { return r.json(); })
+      .then(function (j) {
+        if (!j || j.success !== true) throw new Error((j && j.error) || "读取失败");
+        var d = j.data || {};
+        $("cfMeta").textContent = (d.exists
+          ? "路径：" + d.path + " · " + (d.size || 0) + " B"
+          : "路径：" + d.path + " · 文件不存在（可保存新建）");
+        $("cfContent").value = d.content || "";
+      })
+      .catch(function (e) { $("cfMeta").textContent = "读取配置失败：" + e.message; });
+    fetch("/api/config/file/backups", { cache: "no-store" })
+      .then(function (r) { return r.json(); })
+      .then(function (j) { refreshBackupSelect(j && j.data && j.data.backups); })
+      .catch(function () { refreshBackupSelect([]); });
+  }
+
+  function saveConfigFile() {
+    var content = $("cfContent").value;
+    cfMsg(true, "校验并保存中…");
+    fetch("/api/config/file", {
+      method: "PUT",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ content: content }),
+    })
+      .then(function (r) { return r.json(); })
+      .then(function (j) {
+        if (!j || j.success !== true) throw new Error((j && j.error) || "保存失败");
+        cfMsg(true, "已保存（备份：" + (j.data.backup || "无") + "）。请重启进程后生效。");
+        loadConfigFileUI();
+      })
+      .catch(function (e) { cfMsg(false, "保存失败：" + e.message); });
+  }
+
+  function downloadConfig() {
+    var content = $("cfContent").value || "";
+    var blob = new Blob([content], { type: "text/plain;charset=utf-8" });
+    var a = document.createElement("a");
+    a.href = URL.createObjectURL(blob);
+    a.download = "config.toml";
+    document.body.appendChild(a);
+    a.click();
+    document.body.removeChild(a);
+    setTimeout(function () { URL.revokeObjectURL(a.href); }, 1000);
+  }
+
+  function restoreBackup() {
+    var name = $("cfBakSel").value;
+    if (!name) { alert("没有可恢复的备份"); return; }
+    if (!confirm("用备份「" + name + "」覆盖当前 config.toml？")) return;
+    cfMsg(true, "恢复中…");
+    fetch("/api/config/file/restore", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ name: name }),
+    })
+      .then(function (r) { return r.json(); })
+      .then(function (j) {
+        if (!j || j.success !== true) throw new Error((j && j.error) || "恢复失败");
+        cfMsg(true, "已恢复备份。请重启进程后生效。");
+        loadConfigFileUI();
+      })
+      .catch(function (e) { cfMsg(false, "恢复失败：" + e.message); });
+  }
+
+  function resetDefaultConfig() {
+    if (!confirm("将 config.toml 重置为示例默认模板（当前内容会先备份）？")) return;
+    cfMsg(true, "恢复默认中…");
+    fetch("/api/config/file/default", { method: "POST" })
+      .then(function (r) { return r.json(); })
+      .then(function (j) {
+        if (!j || j.success !== true) throw new Error((j && j.error) || "操作失败");
+        cfMsg(true, "已恢复默认模板（备份：" + (j.data.backup || "无") + "）。请重启进程后生效。");
+        loadConfigFileUI();
+      })
+      .catch(function (e) { cfMsg(false, "操作失败：" + e.message); });
+  }
+
   $("setPolicy").addEventListener("change", function () {
     saveSetting("source_policy_enabled", this.checked);
   });
@@ -1285,6 +1410,10 @@ pub const HTML: &str = r##"<!DOCTYPE html>
   $("logLevel").addEventListener("change", function () {
     saveLogLevel(this.value);
   });
+  $("cfSave").addEventListener("click", saveConfigFile);
+  $("cfDownload").addEventListener("click", downloadConfig);
+  $("cfRestore").addEventListener("click", restoreBackup);
+  $("cfDefault").addEventListener("click", resetDefaultConfig);
 
   // ---------- import ----------
   function showResult(j) {
