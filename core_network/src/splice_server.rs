@@ -253,6 +253,8 @@ fn handle_client(
     {
         warn!("unclassified /rtp-looking request line: {}", line);
     }
+    // DEBUG: log when tunnel to backend happens
+    info!(target = %target, "tunneling to backend (route mismatch)");
     tunnel_to_backend(client, backend, &head)
 }
 
