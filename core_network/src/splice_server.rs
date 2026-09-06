@@ -158,6 +158,24 @@ fn request_line(head: &[u8]) -> String {
     String::from_utf8_lossy(&head[..end]).into_owned()
 }
 
+/// Reduce an HTTP request target to its origin-form path. HTTP proxies (and
+/// some browser/extension stacks behind them) send absolute-form request lines
+/// — "GET http://host:port/rtp/239.1.1.1:5146 HTTP/1.1" — instead of a bare
+/// path. Normalize first so `/rtp/<ip:port>` is still recognized here and is
+/// never tunneled to the axum backend (which has no /rtp route and answers 404).
+fn origin_form_path(target: &str) -> &str {
+    let rest = target
+        .strip_prefix("http://")
+        .or_else(|| target.strip_prefix("https://"));
+    match rest {
+        Some(after_scheme) => match after_scheme.find('/') {
+            Some(i) => &after_scheme[i..],
+            None => "/",
+        },
+        None => target,
+    }
+}
+
 /// Handle one accepted client connection.
 fn handle_client(
     mut client: TcpStream,
@@ -187,6 +205,7 @@ fn handle_client(
     if let Some(addr_path) = line
         .split_whitespace()
         .nth(1)
+        .map(origin_form_path)
         .and_then(|p| p.strip_prefix("/rtp/"))
     {
         // Strip query string (?fcc=... or ?rtp=1) and trailing garbage.
@@ -333,10 +352,18 @@ fn handle_rtp_subscribe(
         }
     };
 
+    // Frame the streamed TS body as close-delimited (RFC 7230 §3.3.3): a
+    // response without Content-Length and without Transfer-Encoding is legal
+    // only when the server closes the connection to mark the end of body.
+    // keep-alive + no framing is ambiguous; browser fetch/MediaSource stacks
+    // reject such responses even when curl/VLC tolerate them (console player
+    // reported errors on otherwise healthy /rtp streams). The raw TS keeps
+    // flowing until teardown closes the socket, which curl/VLC still read as
+    // a normal endless stream.
     let headers = b"HTTP/1.1 200 OK\r\n\
                    Content-Type: video/mp2t\r\n\
-                   Connection: keep-alive\r\n\
                    Cache-Control: no-cache\r\n\
+                   Connection: close\r\n\
                    X-Forwarded-By: OmniIPTV-Engine/1.0\r\n\r\n";
     client.write_all(headers)?;
     let _ = client.flush();
