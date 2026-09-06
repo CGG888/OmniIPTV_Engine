@@ -59,16 +59,6 @@ pub struct TunablesSnapshot {
     pub switch_cooldown_ms: u64,
 }
 
-impl TunablesSnapshot {
-    fn of(t: &WatchdogTunables) -> Self {
-        Self {
-            poll_interval_ms: t.poll_interval_ms,
-            no_data_polls: t.no_data_polls,
-            switch_cooldown_ms: t.switch_cooldown_ms,
-        }
-    }
-}
-
 /// What the watchdog decided during phase 1 (no awaits allowed there).
 enum Action {
     /// Persist a bad verdict for (channel, source index). idx resolved later.
@@ -97,8 +87,17 @@ pub fn spawn(
 
     tokio::spawn(async move {
         loop {
-            // Re-read the (runtime-adjustable) tunables every round.
-            let snapshot = TunablesSnapshot::of(&tunables.read().await);
+            // Re-read the (runtime-adjustable) tunables every round. Build the
+            // snapshot from the guard's fields (auto-deref) so no lock guard is
+            // held across the sleep below.
+            let snapshot = {
+                let guard = tunables.read().await;
+                TunablesSnapshot {
+                    poll_interval_ms: guard.poll_interval_ms,
+                    no_data_polls: guard.no_data_polls,
+                    switch_cooldown_ms: guard.switch_cooldown_ms,
+                }
+            };
             tokio::time::sleep(Duration::from_millis(snapshot.poll_interval_ms)).await;
             if wd.stopped.load(Ordering::Relaxed) {
                 break;
