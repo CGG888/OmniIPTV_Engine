@@ -251,13 +251,19 @@ async fn persist_verdict(db: &Pool<Sqlite>, cid: u32, idx: u32, state: &str) {
 }
 
 async fn clear_verdict(db: &Pool<Sqlite>, cid: u32, idx: u32) {
+    // Data resumed on this source: clear the bad data verdict AND promote the
+    // play marker to ok (server-side evidence the source now delivers) so the
+    // console flips to 正常 even if the player's own report was missed.
+    let now = now_ms();
     let _ = sqlx::query(
-        "UPDATE channel_source_status SET data_state = 'ok', data_at_ms = ?3
-         WHERE channel_id = ?1 AND source_index = ?2",
+        "UPDATE channel_source_status
+            SET data_state = 'ok', data_at_ms = ?3,
+                ok = 1, err = NULL, at_ms = ?3
+          WHERE channel_id = ?1 AND source_index = ?2",
     )
     .bind(cid as i64)
     .bind(idx as i64)
-    .bind(now_ms())
+    .bind(now)
     .execute(db)
     .await;
 }
