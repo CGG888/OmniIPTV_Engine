@@ -113,6 +113,9 @@ pub async fn run_migrations(pool: &Pool<Sqlite>) -> Result<(), sqlx::Error> {
     // Per-source play-result markers, recorded when a user actually plays a
     // channel from the console (probes are meaningless — only a real play
     // tells whether a source works). ok=1 success; ok=0 failure (+ err text).
+    // data_state/data_at_ms additionally persist the no-data/stalled verdict
+    // from the server watchdog so a channel that drains or a restart does not
+    // lose the "this source had no data" history.
     sqlx::query(
         r#"
         CREATE TABLE IF NOT EXISTS channel_source_status (
@@ -121,12 +124,32 @@ pub async fn run_migrations(pool: &Pool<Sqlite>) -> Result<(), sqlx::Error> {
             ok INTEGER NOT NULL DEFAULT 0,
             err TEXT,
             at_ms INTEGER NOT NULL,
+            data_state TEXT,
+            data_at_ms INTEGER,
             PRIMARY KEY (channel_id, source_index)
         )
         "#,
     )
     .execute(pool)
     .await?;
+    // Backfill the two data columns on databases created before this column
+    // existed (idempotent: pragma_table_info is authoritative).
+    let cols: Vec<String> = sqlx::query_scalar(
+        "SELECT name FROM pragma_table_info('channel_source_status')",
+    )
+    .fetch_all(pool)
+    .await
+    .unwrap_or_default();
+    for (col, decl) in [("data_state", "TEXT"), ("data_at_ms", "INTEGER")] {
+        if !cols.iter().any(|c| c == col) {
+            let _ = sqlx::query(&format!(
+                "ALTER TABLE channel_source_status ADD COLUMN {} {}",
+                col, decl
+            ))
+            .execute(pool)
+            .await;
+        }
+    }
 
     // Create epg_cache table
     sqlx::query(

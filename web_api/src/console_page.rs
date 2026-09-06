@@ -441,6 +441,18 @@ pub const HTML: &str = r##"<!DOCTYPE html>
     return '<span class="badge b-red" title="' + esc(st.err || "播放失败") + '">播放失败 ' +
       fmtClock(st.at_ms) + "</span>";
   }
+  // Persisted no-data/stalled history (server watchdog verdict, DB-backed).
+  // Shown when the group is not currently live, so a drained channel or a
+  // restart still reveals "this source had no data" instead of "未播放".
+  function dataHistBadge(st, live) {
+    if (live || !st) return "";
+    if (st.state !== "nodata" && st.state !== "stalled") return "";
+    var red = st.state === "nodata";
+    var lbl = red ? "曾无数据" : "曾停滞";
+    var t = st.at_ms ? fmtClock(st.at_ms) : "";
+    return ' <span class="badge ' + (red ? "b-red" : "b-amber") + '" title="' + lbl +
+      " " + t + '（服务端判定，已落盘，断开后仍保留）">' + lbl + " " + t + "</span>";
+  }
 
   function setConn(ok) {
     var dot = $("connDot");
@@ -805,7 +817,7 @@ pub const HTML: &str = r##"<!DOCTYPE html>
           ' style="display:' + (show ? "" : "none") + '">' +
           "<td>" + (active ? '<span class="badge b-blue">当前源 ' + (i + 1) + "</span>" : "源 " + (i + 1)) + watch + "</td>" +
           "<td>" + healthBadge(s.health) + " " + playBadge(s.play_status) +
-            liveBadge(akey) + "</td>" +
+            liveBadge(akey) + dataHistBadge(s.data_status, !!liveNow[akey]) + "</td>" +
           '<td class="src-col"><span class="src-url">' + esc(s.url || "") + "</span>" +
           (srcs.length > 1
             ? ' <button class="rm-src" data-idx="' + i + '" type="button" title="从该频道移除本源">✕ 删源</button>'
@@ -1137,13 +1149,26 @@ pub const HTML: &str = r##"<!DOCTYPE html>
   var outPending = false;
   var outIdx = -1;
   var outFailMsg = "";
+  var outcomeTimer = null;   // 10 s no-success timeout
+  var retryTimer = null;     // auto re-connect to the current active source
+  var autoRetries = 3;       // budget per manual play / switch
+  var lastPlayUrl = "";
 
   function beginOutcome(idx) {
     outPending = true;
     outIdx = idx;
     outFailMsg = "";
+    if (outcomeTimer) clearTimeout(outcomeTimer);
+    // A live stream that never delivers data produces neither canplay/playing
+    // nor an error event — without this timeout the attempt would never be
+    // recorded and the badge would stay "未播放".
+    outcomeTimer = setTimeout(function () {
+      outcomeTimer = null;
+      finishOutcome(false, "播放无数据/超时");
+    }, 10000);
   }
   function finishOutcome(ok, msg) {
+    if (outcomeTimer) { clearTimeout(outcomeTimer); outcomeTimer = null; }
     if (!outPending || !curChan || outIdx < 0) return;
     outPending = false;
     var chanId = curChan.id;
@@ -1156,6 +1181,37 @@ pub const HTML: &str = r##"<!DOCTYPE html>
       .then(function (r) { return r.json(); })
       .then(function () { loadDiag(function () { renderChannels(); }); })
       .catch(function () {});
+    // On failure of a multicast stream the engine watchdog may have switched
+    // the channel's active source — retry against the current active source.
+    if (!ok && /\/rtp\//.test(lastPlayUrl)) scheduleAutoRetry();
+  }
+  function scheduleAutoRetry() {
+    if (retryTimer || !curChan || autoRetries <= 0) return;
+    var gen = playGen;
+    retryTimer = setTimeout(function () {
+      retryTimer = null;
+      if (gen !== playGen || !curChan) return; // user switched or closed
+      autoRetries--;
+      var note = document.getElementById("pmNote");
+      if (note) {
+        note.textContent = "未收到数据，自动尝试当前源…";
+        note.className = "pm-note";
+        note.style.display = "block";
+      }
+      loadDiag(function () {
+        if (gen !== playGen || !curChan) return;
+        var ch = (diag.channels || []).find(function (x) { return x.id === curChan.id; });
+        if (!ch || !ch.sources || !ch.sources.length) return;
+        var idx = ch.active_source != null ? ch.active_source : 0;
+        if (idx < 0 || idx >= ch.sources.length) idx = 0;
+        curChan = ch;
+        beginOutcome(idx);
+        startPlay(buildPlayUrl(ch, idx));
+      });
+    }, 3000);
+  }
+  function stopAutoRetry() {
+    if (retryTimer) { clearTimeout(retryTimer); retryTimer = null; }
   }
 
   // Load @rtp2httpd/mpegts.js (CGG888 fork, ESM-only) via dynamic import.
@@ -1347,6 +1403,7 @@ pub const HTML: &str = r##"<!DOCTYPE html>
   // Dual-track entry: native first, MSE (@rtp2httpd/mpegts.js) on failure.
   function startPlay(url) {
     if (!url) { showNote("该源无可用播放地址", true); return; }
+    lastPlayUrl = url;
     nativePlay(url);
   }
 
@@ -1388,6 +1445,8 @@ pub const HTML: &str = r##"<!DOCTYPE html>
       showNote("该频道暂无播放源", true);
       return;
     }
+    autoRetries = 3; // fresh budget for each manual play / source switch
+    stopAutoRetry();
     beginOutcome(activeIdx);
     startPlay(playUrl); // native attempt does NOT wait for the MSE library
   }
@@ -1399,6 +1458,8 @@ pub const HTML: &str = r##"<!DOCTYPE html>
     var urlBar = document.getElementById("pmUrlBar");
     if (curUrlEl) curUrlEl.textContent = playUrl;
     if (urlBar) urlBar.textContent = "GET " + playUrl;
+    autoRetries = 3;
+    stopAutoRetry();
     beginOutcome(idx);
     startPlay(playUrl);
   }
@@ -1406,6 +1467,8 @@ pub const HTML: &str = r##"<!DOCTYPE html>
   function closePlayerModal() {
     playGen++;
     outPending = false; // never write a late outcome for an aborted play
+    if (outcomeTimer) { clearTimeout(outcomeTimer); outcomeTimer = null; }
+    stopAutoRetry();
     var modal = document.getElementById("playerModal");
     if (modal) modal.style.display = "none";
     mpDestroy();

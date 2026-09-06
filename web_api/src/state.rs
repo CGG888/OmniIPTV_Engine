@@ -168,7 +168,14 @@ impl AppState {
         source_policy.set_enabled(source_policy_enabled);
         source_policy.set_follow_enabled(source_follow_enabled);
 
-        Self {
+        // Clones handed to the background no-data watchdog (started below,
+        // after AppState is built — its handles must outlive the move).
+        let wd_db = db.clone();
+        let wd_cm = Arc::clone(&channel_manager);
+        let wd_reg = Arc::clone(&streaming_registry);
+        let wd_pol = Arc::clone(&source_policy);
+
+        let state = Self {
             db,
             settings,
             channel_manager,
@@ -181,7 +188,12 @@ impl AppState {
             public_addr,
             start_time: std::time::Instant::now(),
             host_stats: HostStats::start(),
-        }
+        };
+
+        // Start the no-data watchdog (auto source switch + persistence of the
+        // verdict).
+        crate::auto_failover::spawn(wd_db, wd_cm, wd_reg, wd_pol);
+        state
     }
 
     /// Rebuild the join-admission policy from the current channel manager
@@ -202,8 +214,9 @@ impl AppState {
 }
 
 /// Rebuild `policy` from every logical channel's sources (async channel
-/// snapshot → synchronous table replacement).
-async fn refresh_policy_from(
+/// snapshot → synchronous table replacement). Shared with the no-data
+/// watchdog (auto_failover) after it switches a channel's active source.
+pub(crate) async fn refresh_policy_from(
     channel_manager: &Arc<RwLock<FailoverOrchestrator>>,
     policy: &Arc<SourcePolicy>,
 ) {

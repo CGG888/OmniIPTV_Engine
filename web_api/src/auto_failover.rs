@@ -1,0 +1,270 @@
+//! Server-side no-data watchdog + automatic source failover.
+//!
+//! Every 2 s it samples the front-server channel registry. A multicast group
+//! that is being watched (`subscribers > 0`) but whose `packets/bytes` do not
+//! grow for several consecutive polls (≈6 s) is a "no data" source:
+//!
+//! * the verdict is **persisted** per (channel, source index) into
+//!   `channel_source_status.data_state` so it survives the channel draining or
+//!   an engine restart (the console can still show "this source had no data");
+//! * the engine then automatically switches that channel to its next available
+//!   source (circuit breaker + switch cooldown respected) and kicks viewers of
+//!   the dead group — the console player auto-retries the channel's *current*
+//!   active source on EOF/error.
+//!
+//! Recovery: once a watched group starts growing again after having been
+//! flagged, `data_state` is reset to `ok` so stale red marks do not linger.
+//!
+//! The per-tick work is split in two phases so no std MutexGuard is held
+//! across an `.await` (the spawned future must stay Send).
+
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use omni_core_logic::channel_manager::FailoverOrchestrator;
+use omni_core_network::{ChannelRegistry, SourceAddr, SourcePolicy, parse_multicast_addr};
+use sqlx::{Pool, Sqlite};
+use tokio::sync::RwLock;
+
+const POLL_MS: u64 = 2000;
+/// Consecutive no-growth polls before a source is declared no-data.
+const NO_DATA_POLLS: u32 = 3;
+/// Per-channel cooldown between automatic switches (avoids flapping).
+const SWITCH_COOLDOWN: Duration = Duration::from_secs(30);
+
+type GroupKey = (String, u16);
+
+#[derive(Default)]
+struct Prev {
+    packets: u64,
+    bytes: u64,
+    streak: u32,
+    bad_persisted: bool,
+}
+
+struct WatchdogInner {
+    prev: Mutex<HashMap<GroupKey, Prev>>,
+    last_switch: Mutex<HashMap<u32, Instant>>,
+    stopped: AtomicBool,
+}
+
+/// What the watchdog decided during phase 1 (no awaits allowed there).
+enum Action {
+    /// Persist a bad verdict for (channel, source index). idx resolved later.
+    PersistBad { cid: u32, addr: SourceAddr, kind: &'static str },
+    /// Clear a previously persisted bad verdict.
+    Clear { cid: u32, addr: SourceAddr },
+    /// Switch the channel to its next available source and kick old viewers.
+    Switch { cid: u32, old: Option<SourceAddr> },
+}
+
+pub fn spawn(
+    db: Pool<Sqlite>,
+    channel_manager: Arc<RwLock<FailoverOrchestrator>>,
+    registry: Arc<ChannelRegistry>,
+    policy: Arc<SourcePolicy>,
+) -> Arc<AtomicBool> {
+    let inner = Arc::new(WatchdogInner {
+        prev: Mutex::new(HashMap::new()),
+        last_switch: Mutex::new(HashMap::new()),
+        stopped: AtomicBool::new(false),
+    });
+    let stop = Arc::clone(&inner.stopped);
+    let wd = Arc::clone(&inner);
+
+    tokio::spawn(async move {
+        loop {
+            tokio::time::sleep(Duration::from_millis(POLL_MS)).await;
+            if wd.stopped.load(Ordering::Relaxed) {
+                break;
+            }
+            tick(&db, &channel_manager, &registry, &policy, &wd).await;
+        }
+    });
+    stop
+}
+
+async fn tick(
+    db: &Pool<Sqlite>,
+    cm: &Arc<RwLock<FailoverOrchestrator>>,
+    registry: &Arc<ChannelRegistry>,
+    policy: &Arc<SourcePolicy>,
+    wd: &Arc<WatchdogInner>,
+) {
+    let snap = registry.snapshot();
+    let mut actions: Vec<Action> = Vec::new();
+    let mut switched_now: Vec<u32> = Vec::new();
+    let mut seen: std::collections::HashSet<GroupKey> = Default::default();
+
+    // ---- Phase 1: collect decisions (sync only) ----------------------------
+    {
+        let mut prev_map = match wd.prev.lock() {
+            Ok(m) => m,
+            Err(_) => return,
+        };
+        let mut last_switch = match wd.last_switch.lock() {
+            Ok(m) => m,
+            Err(_) => return,
+        };
+
+        for ch in &snap.channels {
+            if ch.lifecycle != "active" || ch.subscriber_count == 0 {
+                continue;
+            }
+            let key = (ch.multicast_ip.to_string(), ch.port);
+            seen.insert(key.clone());
+            let pk = ch.packets_total;
+            let bt = ch.bytes_total;
+
+            let entry = prev_map
+                .entry(key.clone())
+                .or_insert_with(Prev::default);
+            let grew = pk > entry.packets || bt > entry.bytes;
+            let had_data = bt > 0 || pk > 0 || entry.bytes > 0 || entry.packets > 0;
+            entry.packets = pk;
+            entry.bytes = bt;
+
+            let addr = SourceAddr::new(ch.multicast_ip, ch.port);
+            let resolved = policy.resolve_channel(addr);
+
+            if grew {
+                if entry.bad_persisted {
+                    entry.bad_persisted = false;
+                    if let Some((cid, _)) = resolved {
+                        actions.push(Action::Clear { cid, addr });
+                    }
+                }
+                entry.streak = 0;
+                continue;
+            }
+
+            entry.streak = entry.streak.saturating_add(1);
+            if entry.streak < NO_DATA_POLLS {
+                continue;
+            }
+
+            let Some((cid, is_active)) = resolved else { continue };
+            if !is_active {
+                continue; // only auto-switch the channel's ACTIVE multicast
+            }
+
+            if !entry.bad_persisted {
+                entry.bad_persisted = true;
+                let kind: &'static str = if had_data { "stalled" } else { "nodata" };
+                actions.push(Action::PersistBad { cid, addr, kind });
+            }
+
+            if switched_now.contains(&cid) {
+                continue;
+            }
+            let cooled = last_switch
+                .get(&cid)
+                .map(|t| t.elapsed() >= SWITCH_COOLDOWN)
+                .unwrap_or(true);
+            if !cooled {
+                continue;
+            }
+            let old = policy.active_of(cid);
+            actions.push(Action::Switch { cid, old });
+            switched_now.push(cid);
+        }
+
+        prev_map.retain(|k, _| seen.contains(k));
+    }
+
+    // ---- Phase 2: apply decisions (awaits allowed here) --------------------
+    for act in actions {
+        match act {
+            Action::PersistBad { cid, addr, kind } => {
+                if let Some(i) = source_index_of(cm, cid, addr).await {
+                    persist_verdict(db, cid, i, kind).await;
+                }
+            }
+            Action::Clear { cid, addr } => {
+                if let Some(i) = source_index_of(cm, cid, addr).await {
+                    clear_verdict(db, cid, i).await;
+                }
+            }
+            Action::Switch { cid, old } => {
+                let switched = cm.write().await.switch_to_next_backup(cid).await;
+                if switched == Some(true) {
+                    crate::state::refresh_policy_from(cm, policy).await;
+                    if let Some(o) = old {
+                        let n = registry.kick_addr(o.multicast_ip, o.port);
+                        tracing::info!(
+                            "auto-failover: channel {} no-data on {}:{} -> switched (kicked {} viewer group(s))",
+                            cid, o.multicast_ip, o.port, n
+                        );
+                    } else {
+                        tracing::info!("auto-failover: channel {} no-data -> switched", cid);
+                    }
+                    if let Ok(mut ls) = wd.last_switch.lock() {
+                        ls.insert(cid, Instant::now());
+                    }
+                } else {
+                    tracing::warn!(
+                        "auto-failover: channel {} no-data but switch failed (breaker/no backup)",
+                        cid
+                    );
+                    if let Ok(mut ls) = wd.last_switch.lock() {
+                        ls.insert(cid, Instant::now()); // avoid tight retry loop
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// 0-based index of a multicast address inside the channel's source list
+/// (`channel_source_status.source_index` uses that index).
+async fn source_index_of(
+    cm: &Arc<RwLock<FailoverOrchestrator>>,
+    cid: u32,
+    addr: SourceAddr,
+) -> Option<u32> {
+    let channels = cm.read().await.get_channels().await;
+    let c = channels.iter().find(|c| c.id == cid)?;
+    let i = c
+        .sources
+        .iter()
+        .position(|s| parse_multicast_addr(&s.url) == Some(addr))?;
+    Some(i as u32)
+}
+
+async fn persist_verdict(db: &Pool<Sqlite>, cid: u32, idx: u32, state: &str) {
+    let at = now_ms();
+    let _ = sqlx::query(
+        "INSERT INTO channel_source_status (channel_id, source_index, ok, err, at_ms, data_state, data_at_ms)
+         VALUES (?1, ?2, 0, NULL, ?3, ?4, ?5)
+         ON CONFLICT(channel_id, source_index)
+         DO UPDATE SET data_state = excluded.data_state, data_at_ms = excluded.data_at_ms",
+    )
+    .bind(cid as i64)
+    .bind(idx as i64)
+    .bind(at)
+    .bind(state)
+    .bind(at)
+    .execute(db)
+    .await;
+}
+
+async fn clear_verdict(db: &Pool<Sqlite>, cid: u32, idx: u32) {
+    let _ = sqlx::query(
+        "UPDATE channel_source_status SET data_state = 'ok', data_at_ms = ?3
+         WHERE channel_id = ?1 AND source_index = ?2",
+    )
+    .bind(cid as i64)
+    .bind(idx as i64)
+    .bind(now_ms())
+    .execute(db)
+    .await;
+}
+
+fn now_ms() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0)
+}

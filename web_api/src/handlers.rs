@@ -169,7 +169,8 @@ pub async fn get_diag(State(state): State<Arc<AppState>>) -> impl IntoResponse {
     // Per-source play results (recorded when a user actually plays a channel
     // from the console). Key: (channel_id, source_index) → (ok, err, at_ms).
     let play_rows: Vec<(i64, i64, i64, Option<String>, i64)> = sqlx::query_as(
-        "SELECT channel_id, source_index, ok, err, at_ms FROM channel_source_status",
+        "SELECT channel_id, source_index, ok, err, at_ms FROM channel_source_status
+         WHERE NOT (ok = 0 AND err IS NULL)", // rows created only by the watchdog carry no real play result
     )
     .fetch_all(&state.db)
     .await
@@ -179,6 +180,20 @@ pub async fn get_diag(State(state): State<Arc<AppState>>) -> impl IntoResponse {
             .into_iter()
             .map(|(cid, idx, ok, err, at)| ((cid, idx), (ok != 0, err, at)))
             .collect();
+
+    // Persisted no-data/stalled verdicts (server watchdog). Key: (channel, idx)
+    // → (state, at_ms). Survives channel drain / restart.
+    let data_rows: Vec<(i64, i64, String, i64)> = sqlx::query_as(
+        "SELECT channel_id, source_index, data_state, data_at_ms
+         FROM channel_source_status WHERE data_state IS NOT NULL",
+    )
+    .fetch_all(&state.db)
+    .await
+    .unwrap_or_default();
+    let data_by_source: std::collections::HashMap<(i64, i64), (String, i64)> = data_rows
+        .into_iter()
+        .map(|(cid, idx, st, at)| ((cid, idx), (st, at)))
+        .collect();
 
     let streaming_channels: Vec<Value> = streaming
         .channels
@@ -267,6 +282,9 @@ pub async fn get_diag(State(state): State<Arc<AppState>>) -> impl IntoResponse {
                                 json!({ "ok": ok, "err": err.clone(), "at_ms": at })
                             },
                         );
+                        let data = data_by_source
+                            .get(&(c.id as i64, i as i64))
+                            .map(|(st, at)| json!({ "state": st, "at_ms": at }));
                         json!({
                             "id": s.id,
                             "name": s.name.clone(),
@@ -278,6 +296,7 @@ pub async fn get_diag(State(state): State<Arc<AppState>>) -> impl IntoResponse {
                                 SourceHealth::Degraded(pct) => json!({ "degraded": pct }),
                             },
                             "play_status": play,
+                            "data_status": data,
                         })
                     })
                     .collect::<Vec<_>>(),
