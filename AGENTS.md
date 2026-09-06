@@ -596,8 +596,8 @@ fix: resolve IGMP leave race condition
 存量熔断器的刷新 `refresh_breaker_params`），不持久化，重启回退 config.toml `[failover]` 值；
 范围校验：switch_cooldown_ms 100–3600000、breaker_max_failures 1–100、breaker_cooldown_secs 1–86400。
 日志级别（`logging.level`，trace/debug/info/warn/error）经 `{"logging":{"level":"debug"}}` 通过
-tracing `reload` 句柄**即时切换**（格式与输出目标在启动时定型、不可热改），不持久化，
-重启回退 config.toml / RUST_LOG。
+**进程内动态级别过滤器**（`web_api/log_filter.rs`，原子过滤器，非 tracing reload 类型）**即时切换**
+（格式与输出目标在启动时定型、不可热改），不持久化，重启回退 config.toml / RUST_LOG。
 
 ### 前端页面
 
@@ -668,4 +668,4 @@ omniiptv-engine [OPTIONS]
 | 2026-09-05 | P1：watchdog 参数接线（新增 `[failover.watchdog]`，默认 2000/3/30000）；`/stream/:id` 按 active 源 scheme 分派（rtsp/http/https 302，udp/未知明确 4xx）；移除 FCC 残留（axum `/rtp` 路由、fetch_fcc_burst、stream_multicast_udp_with_fcc）与 `[fcc]` 配置节 |
 | 2026-09-05 | P2：新增只读 `GET /api/config`（生效配置摘要 + wired 接线状态标记）；`PUT /api/settings` 支持 `watchdog:{...}` 进程内在线调整（不持久化，重启回退 config.toml）；控制台「设置」页新增看门狗编辑表单与“生效配置摘要（只读）”面板 |
 | 2026-09-06 | P3-T1：`[failover]` 熔断/切源防抖参数在线可调（FailoverOrchestrator 改共享 `Arc<RwLock<FailoverConfig>>` + `refresh_breaker_params` 刷新存量熔断器）；`PUT /api/settings` 支持 `failover:{...}`；控制台新增“熔断与切源防抖”表单 |
-| 2026-09-06 | P3-T2：日志级别在线切换（init_tracing 改用 tracing `reload::Layer`，subscriber 换 registry 装配；`PUT /api/settings` 支持 `logging:{level}`；设置页新增日志级别下拉；格式/输出目标仍启动定型） |
+| 2026-09-06 | P3-T2：日志级别在线切换——自研进程内动态级别过滤器 `web_api/log_filter.rs`（`Arc<AtomicU8>` + 实现 `tracing_subscriber::layer::Filter`，无 tracing reload 类型），init_tracing 用 registry 装配并以该过滤器替代 EnvFilter；`PUT /api/settings` 支持 `logging:{level}`；设置页新增日志级别下拉；格式/输出目标仍启动定型。说明：初版曾误用 `tracing reload` 方案（先后因不存在的 `reload` cargo feature、axum Handler/Send 约束失败），已整体改为动态过滤器方案（commit `9a934ad` 修 feature，`<fix>` 修 Handler 问题） |

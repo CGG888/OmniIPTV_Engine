@@ -17,10 +17,11 @@ use tracing_subscriber::{
     fmt,
     fmt::format::FmtSpan,
     layer::SubscriberExt,
-    reload,
     util::SubscriberInitExt,
-    EnvFilter, Layer as _, Registry,
+    Layer as _,
 };
+
+use omni_web_api::log_filter::DynLevelFilter;
 
 use omni_core_logic::database::{create_pool, run_migrations};
 use omni_core_logic::settings::Settings;
@@ -72,28 +73,27 @@ fn load_settings(path: &str) -> Result<Settings, Box<dyn std::error::Error>> {
 /// `[logging].dir` is set, writes to the rotating file **and** stderr so the
 /// process stays observable through systemd/journalctl or the OpenWrt console.
 ///
-/// The level filter is installed behind a [`reload`] handle so it can be
-/// changed at runtime (`PUT /api/settings` → `logging.level`); formatting and
-/// output targets stay fixed for the process lifetime.
+/// The level is enforced by a [`DynLevelFilter`] (atomic-backed, no tracing
+/// reload handles), so it can be changed at runtime
+/// (`PUT /api/settings` → `logging.level`); formatting and output targets stay
+/// fixed for the process lifetime.
 ///
 /// Returns the `WorkerGuard` (must be held while file logging is enabled) and
-/// the reload handle for the level filter.
+/// the shared level filter.
 fn init_tracing(
     settings: &Settings,
     debug: bool,
 ) -> (
     Option<tracing_appender::non_blocking::WorkerGuard>,
-    reload::Handle<EnvFilter, Registry>,
+    DynLevelFilter,
 ) {
     use tracing_subscriber::fmt::writer::MakeWriterExt;
 
     let logging = &settings.logging;
 
-    // RUST_LOG always wins at startup; fall back to [logging].level. Runtime
-    // level changes reload this filter explicitly.
-    let env_filter = EnvFilter::try_from_default_env()
-        .unwrap_or_else(|_| EnvFilter::new(logging.level.clone()));
-    let (filter_layer, reload_handle) = reload::Layer::new(env_filter);
+    // Effective startup level: RUST_LOG (first level token) wins, otherwise
+    // [logging].level. Runtime changes go through the returned filter.
+    let level_filter = DynLevelFilter::from_config(&logging.level);
 
     let span_events = if debug { FmtSpan::CLOSE } else { FmtSpan::NONE };
     let fmt_name = logging.format.trim().to_ascii_lowercase();
@@ -108,7 +108,7 @@ fn init_tracing(
             let writer = non_blocking.and(std::io::stderr);
 
             if json_fmt {
-                Registry::default()
+                tracing_subscriber::registry()
                     .with(
                         fmt::layer()
                             .json()
@@ -119,11 +119,11 @@ fn init_tracing(
                             .with_writer(writer)
                             .with_span_events(span_events)
                             .with_ansi(false)
-                            .with_filter(filter_layer),
+                            .with_filter(level_filter.clone()),
                     )
                     .init();
             } else if pretty_fmt {
-                Registry::default()
+                tracing_subscriber::registry()
                     .with(
                         fmt::layer()
                             .pretty()
@@ -132,11 +132,11 @@ fn init_tracing(
                             .with_writer(writer)
                             .with_span_events(span_events)
                             .with_ansi(false)
-                            .with_filter(filter_layer),
+                            .with_filter(level_filter.clone()),
                     )
                     .init();
             } else {
-                Registry::default()
+                tracing_subscriber::registry()
                     .with(
                         fmt::layer()
                             .with_target(true)
@@ -146,17 +146,17 @@ fn init_tracing(
                             .with_writer(writer)
                             .with_span_events(span_events)
                             .with_ansi(false)
-                            .with_filter(filter_layer),
+                            .with_filter(level_filter.clone()),
                     )
                     .init();
             }
-            return (Some(guard), reload_handle);
+            return (Some(guard), level_filter);
         }
     }
 
     // Stderr/stdout logging (default). ANSI on for human-readable full/pretty output.
     if json_fmt {
-        Registry::default()
+        tracing_subscriber::registry()
             .with(
                 fmt::layer()
                     .json()
@@ -166,11 +166,11 @@ fn init_tracing(
                     .with_line_number(debug)
                     .with_span_events(span_events)
                     .with_ansi(false)
-                    .with_filter(filter_layer),
+                    .with_filter(level_filter.clone()),
             )
             .init();
     } else if pretty_fmt {
-        Registry::default()
+        tracing_subscriber::registry()
             .with(
                 fmt::layer()
                     .pretty()
@@ -178,11 +178,11 @@ fn init_tracing(
                     .with_thread_ids(debug)
                     .with_span_events(span_events)
                     .with_ansi(true)
-                    .with_filter(filter_layer),
+                    .with_filter(level_filter.clone()),
             )
             .init();
     } else {
-        Registry::default()
+        tracing_subscriber::registry()
             .with(
                 fmt::layer()
                     .with_target(true)
@@ -191,12 +191,12 @@ fn init_tracing(
                     .with_line_number(debug)
                     .with_span_events(span_events)
                     .with_ansi(true)
-                    .with_filter(filter_layer),
+                    .with_filter(level_filter.clone()),
             )
             .init();
     }
 
-    (None, reload_handle)
+    (None, level_filter)
 }
 
 #[tokio::main]
@@ -208,8 +208,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let settings = load_settings(&args.config)?;
 
     // Initialize logging from [logging]; hold the guard for the process lifetime
-    // and keep the level-filter reload handle for runtime changes.
-    let (_log_guard, log_reload) = init_tracing(&settings, args.debug);
+    // and keep the shared level filter for runtime changes.
+    let (_log_guard, log_filter) = init_tracing(&settings, args.debug);
 
     info!("OmniIPTV Engine v{}", env!("CARGO_PKG_VERSION"));
 
@@ -224,7 +224,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let settings = Arc::new(settings);
     info!("Starting web API server on {}", bind_addr);
 
-    run_server(bind_addr, settings.clone(), log_reload).await?;
+    run_server(bind_addr, settings.clone(), log_filter).await?;
 
     Ok(())
 }
@@ -238,7 +238,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 async fn run_server(
     bind_addr: SocketAddr,
     settings: Arc<Settings>,
-    log_reload: reload::Handle<EnvFilter, Registry>,
+    log_filter: DynLevelFilter,
 ) -> Result<(), Box<dyn std::error::Error>> {
     // Build the DB config from [database]; this fails fast on a non-sqlite backend.
     let db_config = settings.database.to_database_config()?;
@@ -307,7 +307,7 @@ async fn run_server(
             bind_addr.to_string(),
             streaming_registry,
             source_policy,
-            log_reload,
+            log_filter,
         )
         .await,
     );

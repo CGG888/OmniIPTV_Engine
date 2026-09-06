@@ -15,7 +15,6 @@ use std::{collections::HashMap, net::Ipv4Addr, sync::Arc};
 use tokio::io::AsyncReadExt;
 
 use omni_core_logic::channel_manager::{SourceHealth, WatchdogTunables};
-use tracing_subscriber::EnvFilter;
 
 use super::state::AppState;
 use super::m3u_exporter::{parse_m3u, ParsedM3uEntry};
@@ -1873,18 +1872,10 @@ pub async fn update_settings(
                 .into_response();
             }
         };
-        if !matches!(level.as_str(), "trace" | "debug" | "info" | "warn" | "error") {
-            return ApiResponse::<Value>::error_with_status(
-                StatusCode::BAD_REQUEST,
-                "logging.level must be one of trace/debug/info/warn/error",
-            )
-            .into_response();
-        }
-        if let Err(e) = state.log_reload.reload(EnvFilter::new(level.clone())) {
-            return ApiResponse::<Value>::error(format!("Failed to reload log level: {}", e))
+        if let Err(e) = state.log_filter.set(&level) {
+            return ApiResponse::<Value>::error_with_status(StatusCode::BAD_REQUEST, e)
                 .into_response();
         }
-        *state.log_level.write().await = level;
         changed = true;
     }
 
@@ -1906,7 +1897,7 @@ async fn settings_json(state: &Arc<AppState>) -> Value {
         .failover_runtime
         .read()
         .unwrap_or_else(|e| e.into_inner());
-    let lv = state.log_level.read().await.clone();
+    let lv = state.log_filter.name();
     json!({
         "source_policy_enabled": state.app_settings.is_source_policy_enabled(),
         "import_group_enabled": state.app_settings.is_import_group_enabled(),

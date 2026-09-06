@@ -15,9 +15,9 @@ use omni_core_network::{
     ChannelRegistry, PolicyChannel, SourceAddr, SourcePolicy, parse_multicast_addr,
 };
 use sqlx::{Sqlite, Pool};
-use tracing_subscriber::{reload, EnvFilter, Registry};
 
 use crate::host_stats::HostStats;
+use crate::log_filter::DynLevelFilter;
 
 /// Runtime-settings keys persisted in the `settings` table.
 pub const KEY_SOURCE_POLICY_ENABLED: &str = "source_policy_enabled";
@@ -125,11 +125,9 @@ pub struct AppState {
     /// shared with the channel manager; runtime-adjustable via
     /// `PUT /api/settings` with a `failover` object (not persisted).
     pub failover_runtime: Arc<std::sync::RwLock<FailoverConfig>>,
-    /// Current effective log level (mirrors the reload filter), adjustable via
-    /// `PUT /api/settings` → `logging.level` (not persisted).
-    pub log_level: Arc<RwLock<String>>,
-    /// Reload handle for the tracing level filter (set up in `src/main.rs`).
-    pub log_reload: reload::Handle<EnvFilter, Registry>,
+    /// Effective log-level filter (atomic-backed, no tracing reload types),
+    /// adjustable via `PUT /api/settings` → `logging.level` (not persisted).
+    pub log_filter: DynLevelFilter,
     /// Connected WebSocket console clients.
     pub ws_connections: Arc<AtomicUsize>,
     /// Public address the engine is listening on.
@@ -147,7 +145,7 @@ impl AppState {
         public_addr: String,
         streaming_registry: Arc<ChannelRegistry>,
         source_policy: Arc<SourcePolicy>,
-        log_reload: reload::Handle<EnvFilter, Registry>,
+        log_filter: DynLevelFilter,
     ) -> Self {
         // Wire [failover] / [epg] / [timeshift] from the loaded settings instead
         // of each subsystem's Default.
@@ -200,9 +198,6 @@ impl AppState {
         // (breaker params + switch cooldown), used by PUT /api/settings.
         let failover_runtime = channel_manager.read().await.runtime_handle();
 
-        // Effective log level (initial = [logging].level; runtime changes only).
-        let log_level = Arc::new(RwLock::new(settings.logging.level.clone()));
-
         let state = Self {
             db,
             settings,
@@ -214,8 +209,7 @@ impl AppState {
             app_settings,
             watchdog_tunables: Arc::clone(&watchdog_tunables),
             failover_runtime,
-            log_level,
-            log_reload,
+            log_filter,
             ws_connections: Arc::new(AtomicUsize::new(0)),
             public_addr,
             start_time: std::time::Instant::now(),
