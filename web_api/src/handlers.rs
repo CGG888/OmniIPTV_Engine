@@ -14,7 +14,7 @@ use serde_json::{json, Value};
 use std::{collections::HashMap, net::Ipv4Addr, sync::Arc};
 use tokio::io::AsyncReadExt;
 
-use omni_core_logic::channel_manager::SourceHealth;
+use omni_core_logic::channel_manager::{SourceHealth, WatchdogTunables};
 
 use super::state::AppState;
 use super::m3u_exporter::{parse_m3u, ParsedM3uEntry};
@@ -1638,13 +1638,17 @@ pub async fn get_config(State(state): State<Arc<AppState>>) -> impl IntoResponse
 
 /// GET /api/settings - Current runtime settings
 pub async fn get_settings(State(state): State<Arc<AppState>>) -> impl IntoResponse {
-    ApiResponse::success(settings_json(&state))
+    ApiResponse::success(settings_json(&state).await)
 }
 
-/// PUT /api/settings - Update runtime settings (persisted to the DB)
+/// PUT /api/settings - Update runtime settings.
 ///
-/// Accepts a JSON object with any of the supported booleans, e.g.
-/// `{"source_policy_enabled": false}` or `{"import_group_enabled": true}`.
+/// Accepts a JSON object with any of the supported keys, e.g.
+/// `{"source_policy_enabled": false}`, `{"import_group_enabled": true}` or a
+/// watchdog tunables update `{"watchdog":{"poll_interval_ms":1000,...}}`.
+/// The three boolean toggles are persisted to the DB (survive restarts); the
+/// `watchdog` tunables are **process-local** — they take effect immediately
+/// but a restart reverts them to the `[failover.watchdog]` config file values.
 pub async fn update_settings(
     State(state): State<Arc<AppState>>,
     Json(payload): Json<Value>,
@@ -1688,22 +1692,96 @@ pub async fn update_settings(
         changed = true;
     }
 
+    // Runtime-adjustable no-data watchdog tunables (ephemeral on purpose: not
+    // persisted to the DB, so there is no "DB override vs config file"
+    // precedence ambiguity — a restart reverts to [failover.watchdog]).
+    if let Some(w) = payload.get("watchdog") {
+        let obj = match w.as_object() {
+            Some(o) => o,
+            None => {
+                return ApiResponse::<Value>::error_with_status(
+                    StatusCode::BAD_REQUEST,
+                    "\"watchdog\" must be an object with poll_interval_ms / no_data_polls / switch_cooldown_ms",
+                )
+                .into_response();
+            }
+        };
+        let cur = state.watchdog_tunables.read().await.clone();
+        let mut next = WatchdogTunables {
+            poll_interval_ms: cur.poll_interval_ms,
+            no_data_polls: cur.no_data_polls,
+            switch_cooldown_ms: cur.switch_cooldown_ms,
+        };
+        let mut touched = false;
+
+        if let Some(v) = obj.get("poll_interval_ms").and_then(|x| x.as_u64()) {
+            if v < 100 {
+                return ApiResponse::<Value>::error_with_status(
+                    StatusCode::BAD_REQUEST,
+                    "watchdog.poll_interval_ms must be >= 100 (ms)",
+                )
+                .into_response();
+            }
+            next.poll_interval_ms = v;
+            touched = true;
+        }
+        if let Some(v) = obj.get("no_data_polls").and_then(|x| x.as_u64()) {
+            if !(1..=100).contains(&v) {
+                return ApiResponse::<Value>::error_with_status(
+                    StatusCode::BAD_REQUEST,
+                    "watchdog.no_data_polls must be between 1 and 100",
+                )
+                .into_response();
+            }
+            next.no_data_polls = v as u32;
+            touched = true;
+        }
+        if let Some(v) = obj.get("switch_cooldown_ms").and_then(|x| x.as_u64()) {
+            if v < 1000 {
+                return ApiResponse::<Value>::error_with_status(
+                    StatusCode::BAD_REQUEST,
+                    "watchdog.switch_cooldown_ms must be >= 1000 (ms)",
+                )
+                .into_response();
+            }
+            next.switch_cooldown_ms = v;
+            touched = true;
+        }
+
+        if touched {
+            *state.watchdog_tunables.write().await = next;
+            changed = true;
+        } else {
+            return ApiResponse::<Value>::error_with_status(
+                StatusCode::BAD_REQUEST,
+                "watchdog object provided without any supported field",
+            )
+            .into_response();
+        }
+    }
+
     if !changed {
         return ApiResponse::<Value>::error_with_status(
             StatusCode::BAD_REQUEST,
-            "No supported setting provided (source_policy_enabled / import_group_enabled / source_follow_enabled)",
+            "No supported setting provided (source_policy_enabled / import_group_enabled / source_follow_enabled / watchdog)",
         )
         .into_response();
     }
 
-    ApiResponse::success(settings_json(&state)).into_response()
+    ApiResponse::success(settings_json(&state).await).into_response()
 }
 
 /// Build the current settings payload.
-fn settings_json(state: &Arc<AppState>) -> Value {
+async fn settings_json(state: &Arc<AppState>) -> Value {
+    let wd = state.watchdog_tunables.read().await;
     json!({
         "source_policy_enabled": state.app_settings.is_source_policy_enabled(),
         "import_group_enabled": state.app_settings.is_import_group_enabled(),
         "source_follow_enabled": state.app_settings.is_source_follow_enabled(),
+        "watchdog": {
+            "poll_interval_ms": wd.poll_interval_ms,
+            "no_data_polls": wd.no_data_polls,
+            "switch_cooldown_ms": wd.switch_cooldown_ms,
+        },
     })
 }

@@ -5,7 +5,7 @@
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
 use tokio::sync::RwLock;
-use omni_core_logic::channel_manager::{FailoverOrchestrator, Channel, ChannelSource, SourceHealth};
+use omni_core_logic::channel_manager::{FailoverOrchestrator, Channel, ChannelSource, SourceHealth, WatchdogTunables};
 use omni_core_logic::epg_matcher::EpgMatcher;
 use omni_core_logic::settings::Settings;
 use omni_core_logic::timeshift::TimeshiftRouter;
@@ -114,6 +114,10 @@ pub struct AppState {
     pub source_policy: Arc<SourcePolicy>,
     /// Runtime toggles persisted in the DB and mirrored to hot paths.
     pub app_settings: Arc<RuntimeSettings>,
+    /// Live no-data watchdog tunables (adjustable at runtime via
+    /// `PUT /api/settings` with a `watchdog` object; *not* persisted — a
+    /// restart reverts to the `[failover.watchdog]` config values).
+    pub watchdog_tunables: Arc<RwLock<WatchdogTunables>>,
     /// Connected WebSocket console clients.
     pub ws_connections: Arc<AtomicUsize>,
     /// Public address the engine is listening on.
@@ -175,6 +179,10 @@ impl AppState {
         let wd_reg = Arc::clone(&streaming_registry);
         let wd_pol = Arc::clone(&source_policy);
 
+        // Runtime-adjustable watchdog tunables, seeded from `[failover.watchdog]`
+        // (defaults equal the previously hard-coded 2000 ms / 3 polls / 30 s).
+        let watchdog_tunables = Arc::new(RwLock::new(settings.failover.watchdog.clone()));
+
         let state = Self {
             db,
             settings,
@@ -184,6 +192,7 @@ impl AppState {
             streaming_registry,
             source_policy,
             app_settings,
+            watchdog_tunables: Arc::clone(&watchdog_tunables),
             ws_connections: Arc::new(AtomicUsize::new(0)),
             public_addr,
             start_time: std::time::Instant::now(),
@@ -191,10 +200,9 @@ impl AppState {
         };
 
         // Start the no-data watchdog (auto source switch + persistence of the
-        // verdict) with the tunables from `[failover.watchdog]` (defaults equal
-        // the previously hard-coded 2000 ms / 3 polls / 30 s).
-        let wd_tunables = state.settings.failover.watchdog.clone();
-        crate::auto_failover::spawn(wd_db, wd_cm, wd_reg, wd_pol, wd_tunables);
+        // verdict); it reads the shared tunables every poll round so runtime
+        // adjustments take effect immediately.
+        crate::auto_failover::spawn(wd_db, wd_cm, wd_reg, wd_pol, watchdog_tunables);
         state
     }
 

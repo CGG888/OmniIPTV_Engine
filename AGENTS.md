@@ -539,6 +539,7 @@ fix: resolve IGMP leave race condition
 | GET | `/api/health` | 健康检查，返回 version |
 | GET | `/api/status` | 服务器状态（uptime、channel_count） |
 | GET | `/api/diag` | 聚合诊断（streaming、db、policy、channels） |
+| GET | `/api/config` | 当前生效配置摘要（只读，分组键值 + `wired` 接线状态标记） |
 | GET | `/api/metrics` | Prometheus 格式 metrics 导出 |
 | GET | `/status` | 独立 HTML 连接状态页（单文件，无需前端构建） |
 
@@ -575,8 +576,8 @@ fix: resolve IGMP leave race condition
 
 | 方法 | 路径 | 说明 |
 |------|------|------|
-| GET | `/api/settings` | 获取当前运行时开关（见下方） |
-| PUT | `/api/settings` | 更新运行时开关（JSON body） |
+| GET | `/api/settings` | 获取当前运行时开关与 watchdog 参数（见下方） |
+| PUT | `/api/settings` | 更新运行时开关 / watchdog 参数（JSON body，见下方） |
 
 **运行时开关**（存储于 SQLite `settings` 表，重启后持久化）：
 
@@ -585,6 +586,11 @@ fix: resolve IGMP leave race condition
 | `source_policy_enabled` | 同频道源准入策略（true=启用，false=关闭） |
 | `import_group_enabled` | M3U 导入时是否按 tvg-id/name 聚合同名多 URL |
 | `source_follow_enabled` | Follow 模式：客户端直连 backup 源是否提升为 active 源 |
+
+**说明**：三个布尔开关持久化到 `settings` 表（重启保留）。自动切源看门狗参数
+（`watchdog.poll_interval_ms` / `watchdog.no_data_polls` / `watchdog.switch_cooldown_ms`）
+可通过 `PUT /api/settings` 传 `{"watchdog":{...}}` **进程内即时调整、不持久化** ——
+重启后回退 config.toml `[failover.watchdog]` 值；数值范围校验：poll≥100ms、polls 1–100、cooldown≥1000ms。
 
 ### 前端页面
 
@@ -626,7 +632,7 @@ fix: resolve IGMP leave race condition
 
 **注意**: `[database] backend` 当前仅支持 `sqlite`，其他值启动时直接报错。
 
-**接线状态提示**: 并非所有配置键都已接入行为。`[server.security]`、`[splice]`、`[qos]` 整节未接线；`[timeshift]`、`[epg]`、`[logging] max_file_size_mb/max_files`、`igmp_version / igmp_join_delay_ms / auto_fallback` 仅解析（`[fcc]` 已于 P1 移除；详见 `config.toml.example` 内的逐节 NOTE 与 `docs/配置文件与已实现功能对照分析报告.md`）。设置项如需改运行参数，只有控制台「设置」页 3 个开关（见上）**可在线生效并持久化**；其余配置修改后需重启进程。
+**接线状态提示**: 并非所有配置键都已接入行为。`[server.security]`、`[splice]`、`[qos]` 整节未接线；`[timeshift]`、`[epg]`、`[logging] max_file_size_mb/max_files`、`igmp_version / igmp_join_delay_ms / auto_fallback` 仅解析（`[fcc]` 已于 P1 移除；详见 `config.toml.example` 内的逐节 NOTE 与 `docs/配置文件与已实现功能对照分析报告.md`）。设置项如需改运行参数：控制台「设置」页 3 个开关可在线生效并持久化，`watchdog` 参数可在线调整（进程内，重启回退文件值）；其余配置修改后需重启进程。
 
 ---
 
@@ -653,3 +659,4 @@ omniiptv-engine [OPTIONS]
 | 2026-09-05 | 补充 API 路由清单、config.toml 结构、CLI 参数参考 |
 | 2026-09-05 | 对齐实现现实：标注热重载未启动、QoS/时移/EPG/旧 splice 等“库实现未接线”状态、IGMP v3/回退与 [splice]/[server.security] 未接线、Vue 前端未嵌入（详见 docs/配置文件与已实现功能对照分析报告.md） |
 | 2026-09-05 | P1：watchdog 参数接线（新增 `[failover.watchdog]`，默认 2000/3/30000）；`/stream/:id` 按 active 源 scheme 分派（rtsp/http/https 302，udp/未知明确 4xx）；移除 FCC 残留（axum `/rtp` 路由、fetch_fcc_burst、stream_multicast_udp_with_fcc）与 `[fcc]` 配置节 |
+| 2026-09-05 | P2：新增只读 `GET /api/config`（生效配置摘要 + wired 接线状态标记）；`PUT /api/settings` 支持 `watchdog:{...}` 进程内在线调整（不持久化，重启回退 config.toml）；控制台「设置」页新增看门狗编辑表单与“生效配置摘要（只读）”面板 |

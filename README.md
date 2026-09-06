@@ -216,6 +216,7 @@ jitter_buffer_watchdog_ms = 40
 | GET | `/api/health` | 健康检查 |
 | GET | `/api/status` | 服务器状态 |
 | GET | `/api/metrics` | Prometheus 文本指标 |
+| GET | `/api/config` | 当前生效配置摘要（只读，分组键值 + 接线状态标记） |
 | GET | `/api/channels` | 频道列表 |
 | GET | `/api/channels/:id` | 频道详情 |
 | GET | `/api/channels/:id/stream` | 获取播放 URL |

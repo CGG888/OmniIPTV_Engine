@@ -50,6 +50,25 @@ struct WatchdogInner {
     stopped: Arc<AtomicBool>,
 }
 
+/// Immutable snapshot of the watchdog tunables taken at the top of each poll
+/// round, so the shared handle is never held across a sleep/await.
+#[derive(Debug, Clone, Copy)]
+pub struct TunablesSnapshot {
+    pub poll_interval_ms: u64,
+    pub no_data_polls: u32,
+    pub switch_cooldown_ms: u64,
+}
+
+impl TunablesSnapshot {
+    fn of(t: &WatchdogTunables) -> Self {
+        Self {
+            poll_interval_ms: t.poll_interval_ms,
+            no_data_polls: t.no_data_polls,
+            switch_cooldown_ms: t.switch_cooldown_ms,
+        }
+    }
+}
+
 /// What the watchdog decided during phase 1 (no awaits allowed there).
 enum Action {
     /// Persist a bad verdict for (channel, source index). idx resolved later.
@@ -66,7 +85,7 @@ pub fn spawn(
     channel_manager: Arc<RwLock<FailoverOrchestrator>>,
     registry: Arc<ChannelRegistry>,
     policy: Arc<SourcePolicy>,
-    tunables: WatchdogTunables,
+    tunables: Arc<RwLock<WatchdogTunables>>,
 ) -> Arc<AtomicBool> {
     let stop = Arc::new(AtomicBool::new(false));
     let inner = Arc::new(WatchdogInner {
@@ -78,11 +97,13 @@ pub fn spawn(
 
     tokio::spawn(async move {
         loop {
-            tokio::time::sleep(Duration::from_millis(tunables.poll_interval_ms)).await;
+            // Re-read the (runtime-adjustable) tunables every round.
+            let snapshot = TunablesSnapshot::of(&tunables.read().await);
+            tokio::time::sleep(Duration::from_millis(snapshot.poll_interval_ms)).await;
             if wd.stopped.load(Ordering::Relaxed) {
                 break;
             }
-            tick(&db, &channel_manager, &registry, &policy, &wd, &tunables).await;
+            tick(&db, &channel_manager, &registry, &policy, &wd, &snapshot).await;
         }
     });
     stop
@@ -94,7 +115,7 @@ async fn tick(
     registry: &Arc<ChannelRegistry>,
     policy: &Arc<SourcePolicy>,
     wd: &Arc<WatchdogInner>,
-    tunables: &WatchdogTunables,
+    tunables: &TunablesSnapshot,
 ) {
     let snap = registry.snapshot();
     let mut actions: Vec<Action> = Vec::new();

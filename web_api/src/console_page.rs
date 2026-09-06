@@ -416,6 +416,46 @@ pub const HTML: &str = r##"<!DOCTYPE html>
     <div id="setResult" class="result"></div>
     <p class="note" style="padding:0 4px">以上运行开关自动保存，重启后保留。引擎其余配置（网络/日志/数据库等）来自 config.toml，
       修改后需重启进程生效；其中部分键当前版本仅解析、不影响行为（见「总览」说明与项目分析报告）。</p>
+    <div class="panel">
+      <h2>自动切源看门狗 <span class="count">在线调整 · 重启后以 config.toml 为准</span></h2>
+      <div style="padding:4px 16px 12px">
+        <div class="setting">
+          <div>
+            <div class="s-name">轮询间隔 (ms)</div>
+            <div class="note">扫描播放订阅的最小周期，最小 100ms；越小发现“无数据”越快。</div>
+          </div>
+          <input type="number" id="wdPoll" min="100" step="100" value="2000"
+            style="width:120px;background:#0b1526;color:#e2e8f0;border:1px solid #334155;border-radius:6px;padding:7px 10px">
+        </div>
+        <div class="setting" style="border-top:1px solid #1e293b">
+          <div>
+            <div class="s-name">无数据判定轮数</div>
+            <div class="note">连续多少轮无流量增长判定为 no-data（1–100，默认 3，≈3×轮询间隔）。</div>
+          </div>
+          <input type="number" id="wdPolls" min="1" max="100" value="3"
+            style="width:120px;background:#0b1526;color:#e2e8f0;border:1px solid #334155;border-radius:6px;padding:7px 10px">
+        </div>
+        <div class="setting" style="border-top:1px solid #1e293b">
+          <div>
+            <div class="s-name">自动切源冷却 (ms)</div>
+            <div class="note">同一频道两次自动切源的最小间隔（≥1000，默认 30000），防抖动。</div>
+          </div>
+          <input type="number" id="wdCool" min="1000" step="1000" value="30000"
+            style="width:120px;background:#0b1526;color:#e2e8f0;border:1px solid #334155;border-radius:6px;padding:7px 10px">
+        </div>
+        <button class="primary" id="wdSave" type="button" style="margin-top:12px">保存看门狗参数</button>
+        <div id="wdResult" class="result"></div>
+      </div>
+    </div>
+    <div class="panel">
+      <h2>生效配置摘要（只读） <span class="count" id="cfgHint"></span></h2>
+      <div style="padding:6px 16px 12px">
+        <div id="cfgBody"
+          style="font-family:ui-monospace,Menlo,Consolas,monospace;font-size:12px;line-height:1.9;color:#94a3b8;white-space:pre-wrap;word-break:break-all"></div>
+        <p class="note" style="padding:0 2px">来源为启动时加载的 config.toml；标记“仅解析/未接线”的键不改变行为，
+          修改文件后需重启进程生效。数据来自 GET /api/config。</p>
+      </div>
+    </div>
   </section>
 
   <footer>OmniIPTV Engine 控制台 · 数据来自 /api/diag 与 /api/import、/api/channels</footer>
@@ -1017,6 +1057,40 @@ pub const HTML: &str = r##"<!DOCTYPE html>
   $("pageSel").value = String(pageSize);
 
   // ---------- settings ----------
+  function renderConfigSummary(cfg) {
+    var el = $("cfgBody");
+    var out = [];
+    function pushObj(name, o) {
+      if (!o) return;
+      var keys = Object.keys(o).filter(function (k) {
+        return k !== "wired" && k !== "parsed_only" && k !== "deprecated";
+      });
+      out.push("[" + name + "]");
+      keys.forEach(function (k) {
+        var v = o[k];
+        var s;
+        if (v && typeof v === "object" && !Array.isArray(v)) {
+          s = "  " + k + " = { " + Object.keys(v).map(function (kk) {
+            return kk + "=" + JSON.stringify(v[kk]);
+          }).join(", ") + " }";
+        } else {
+          s = "  " + k + " = " + JSON.stringify(v);
+        }
+        out.push(s);
+      });
+      if (Array.isArray(o.parsed_only) && o.parsed_only.length) {
+        out.push("  (仅解析未接线: " + o.parsed_only.join(", ") + ")");
+      }
+      if (Array.isArray(o.deprecated) && o.deprecated.length) {
+        out.push("  (deprecated: " + o.deprecated.join(", ") + ")");
+      }
+    }
+    ["server", "server_security", "network", "network_igmp", "splice", "qos",
+     "timeshift", "failover", "failover_watchdog", "database", "epg", "logging"
+    ].forEach(function (n) { pushObj(n, cfg[n]); });
+    el.textContent = out.join("\n");
+  }
+
   function loadSettingsUI() {
     fetch("/api/settings", { cache: "no-store" })
       .then(function (r) { return r.json(); })
@@ -1026,9 +1100,25 @@ pub const HTML: &str = r##"<!DOCTYPE html>
         $("setPolicy").checked = !!d.source_policy_enabled;
         $("setGroup").checked = !!d.import_group_enabled;
         $("setFollow").checked = !!d.source_follow_enabled;
+        var w = d.watchdog || {};
+        $("wdPoll").value = w.poll_interval_ms != null ? w.poll_interval_ms : 2000;
+        $("wdPolls").value = w.no_data_polls != null ? w.no_data_polls : 3;
+        $("wdCool").value = w.switch_cooldown_ms != null ? w.switch_cooldown_ms : 30000;
         $("setHint").textContent = "设置来自引擎";
       })
       .catch(function () { $("setHint").textContent = "读取失败"; });
+    // Read-only effective-config summary (no change => no restart hint needed).
+    fetch("/api/config", { cache: "no-store" })
+      .then(function (r) { return r.json(); })
+      .then(function (j) {
+        if (!j || j.success !== true) throw new Error("bad payload");
+        renderConfigSummary(j.data || {});
+        $("cfgHint").textContent = "来自 /api/config";
+      })
+      .catch(function () {
+        $("cfgHint").textContent = "读取失败";
+        $("cfgBody").textContent = "无法获取配置摘要（/api/config 不可用）";
+      });
   }
 
   function saveSetting(key, checked) {
@@ -1056,6 +1146,34 @@ pub const HTML: &str = r##"<!DOCTYPE html>
       .catch(function (e) { el.className = "result err"; el.textContent = "保存失败：" + e.message; });
   }
 
+  function saveWatchdog() {
+    var poll = parseInt($("wdPoll").value, 10);
+    var polls = parseInt($("wdPolls").value, 10);
+    var cool = parseInt($("wdCool").value, 10);
+    if (isNaN(poll) || poll < 100) { alert("轮询间隔需 ≥ 100ms"); return; }
+    if (isNaN(polls) || polls < 1 || polls > 100) { alert("无数据判定轮数需在 1–100"); return; }
+    if (isNaN(cool) || cool < 1000) { alert("自动切源冷却需 ≥ 1000ms"); return; }
+    var el = $("wdResult");
+    el.className = "result ok";
+    el.textContent = "保存中…";
+    fetch("/api/settings", {
+      method: "PUT",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ watchdog: { poll_interval_ms: poll, no_data_polls: polls, switch_cooldown_ms: cool } }),
+    })
+      .then(function (r) { return r.json(); })
+      .then(function (j) {
+        if (!j || j.success !== true) throw new Error((j && j.error) || "保存失败");
+        var w = (j.data || {}).watchdog || {};
+        $("wdPoll").value = w.poll_interval_ms;
+        $("wdPolls").value = w.no_data_polls;
+        $("wdCool").value = w.switch_cooldown_ms;
+        el.textContent = "已保存（即时生效；重启后恢复 config.toml 的 [failover.watchdog] 值）：轮询 " +
+          w.poll_interval_ms + "ms · 连续 " + w.no_data_polls + " 轮判定 · 冷却 " + w.switch_cooldown_ms + "ms";
+      })
+      .catch(function (e) { el.className = "result err"; el.textContent = "保存失败：" + e.message; });
+  }
+
   $("setPolicy").addEventListener("change", function () {
     saveSetting("source_policy_enabled", this.checked);
   });
@@ -1065,6 +1183,7 @@ pub const HTML: &str = r##"<!DOCTYPE html>
   $("setFollow").addEventListener("change", function () {
     saveSetting("source_follow_enabled", this.checked);
   });
+  $("wdSave").addEventListener("click", saveWatchdog);
 
   // ---------- import ----------
   function showResult(j) {
