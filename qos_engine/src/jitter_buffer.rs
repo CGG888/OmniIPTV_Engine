@@ -362,7 +362,7 @@ mod tests {
 
         // Fill buffer with gap in middle (simulating packet loss)
         for seq in [1, 2, 3, 4, 5] {
-            let p = RtpPacket::new(Bytes::from_static(&[seq as u8]), seq, 1000 + seq as u32);
+            let p = RtpPacket::new(Bytes::from(vec![seq as u8]), seq, 1000 + seq as u32);
             buffer.push(p);
         }
 

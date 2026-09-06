@@ -393,7 +393,9 @@ mod tests {
 
     #[test]
     fn forwarder_uses_splice() {
-        let src = include_str!(file!());
+        // include_str!(file!()) would double the crate-relative path from a
+        // nested test module; anchor on this file's own name instead.
+        let src = include_str!("splice.rs");
         assert!(src.contains("libc::splice"));
         assert!(src.contains("fn forward_udp_to_tcp"));
     }
