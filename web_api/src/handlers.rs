@@ -20,6 +20,7 @@ use super::state::AppState;
 use super::m3u_exporter::{parse_m3u, ParsedM3uEntry};
 use super::console_page;
 use super::status_page;
+use super::config_file;
 
 /// API response wrapper
 ///
@@ -1543,6 +1544,7 @@ pub async fn get_console_page() -> impl IntoResponse {
 /// (the config has no secret keys today).
 pub async fn get_config(State(state): State<Arc<AppState>>) -> impl IntoResponse {
     let s = &state.settings;
+    let (file_exists, _, _) = config_file::info(&state.config_path);
     ApiResponse::success(json!({
         "server": {
             "bind_address": s.server.bind_address,
@@ -1633,7 +1635,139 @@ pub async fn get_config(State(state): State<Arc<AppState>>) -> impl IntoResponse
             "wired": true,
             "parsed_only": ["max_file_size_mb", "max_files"],
         },
+        "file": {
+            "path": state.config_path,
+            "exists": file_exists,
+        },
     }))
+}
+
+/// GET /api/config/file - full raw contents of the on-disk config file.
+pub async fn get_config_file(State(state): State<Arc<AppState>>) -> impl IntoResponse {
+    let path = state.config_path.clone();
+    let (exists, size, mtime) = config_file::info(&path);
+    match config_file::read(&path) {
+        Ok(content) => ApiResponse::success(json!({
+            "path": path,
+            "exists": exists,
+            "size": size,
+            "mtime": mtime,
+            "content": content,
+        }))
+        .into_response(),
+        Err(e) => {
+            if exists {
+                ApiResponse::<Value>::error(e).into_response()
+            } else {
+                ApiResponse::success(json!({
+                    "path": path,
+                    "exists": false,
+                    "size": 0,
+                    "mtime": null,
+                    "content": "",
+                    "note": "配置文件尚不存在，可用「保存并校验」新建（需先确保父目录可写）",
+                }))
+                .into_response()
+            }
+        }
+    }
+}
+
+/// PUT /api/config/file - validate then atomically save new config content.
+pub async fn put_config_file(
+    State(state): State<Arc<AppState>>,
+    Json(payload): Json<Value>,
+) -> impl IntoResponse {
+    let content = match payload.get("content").and_then(|v| v.as_str()) {
+        Some(s) => s,
+        None => {
+            return ApiResponse::<Value>::error_with_status(
+                StatusCode::BAD_REQUEST,
+                "请求体需含 \"content\" (配置全文)",
+            )
+            .into_response();
+        }
+    };
+    let path = state.config_path.clone();
+    match config_file::write_validated(&path, content) {
+        Ok(backup) => ApiResponse::success(json!({
+            "path": path,
+            "saved": true,
+            "backup": backup,
+            "note": "已写入磁盘；请重启进程使其生效",
+        }))
+        .into_response(),
+        Err(e) => {
+            let status = if e.starts_with("配置校验失败") {
+                StatusCode::BAD_REQUEST
+            } else {
+                StatusCode::INTERNAL_SERVER_ERROR
+            };
+            ApiResponse::<Value>::error_with_status(status, e).into_response()
+        }
+    }
+}
+
+/// GET /api/config/file/backups - list timestamped backups (newest first).
+pub async fn get_config_backups(State(state): State<Arc<AppState>>) -> impl IntoResponse {
+    let path = state.config_path.clone();
+    let backups: Vec<Value> = config_file::list_backups(&path)
+        .into_iter()
+        .map(|(name, size, mtime)| {
+            json!({ "name": name, "size": size, "mtime": mtime })
+        })
+        .collect();
+    ApiResponse::success(json!({ "path": path, "backups": backups }))
+}
+
+/// POST /api/config/file/restore - restore a backup (latest unless `name` given).
+pub async fn post_config_restore(
+    State(state): State<Arc<AppState>>,
+    Json(payload): Json<Value>,
+) -> impl IntoResponse {
+    let name = payload
+        .get("name")
+        .and_then(|v| v.as_str())
+        .map(|s| s.to_string());
+    let path = state.config_path.clone();
+    match config_file::restore(&path, name.as_deref()) {
+        Ok(()) => ApiResponse::success(json!({
+            "path": path,
+            "restored": true,
+            "note": "已恢复并写入磁盘；请重启进程使其生效",
+        }))
+        .into_response(),
+        Err(e) => {
+            let status = if e.starts_with("配置校验失败") {
+                StatusCode::BAD_REQUEST
+            } else {
+                StatusCode::INTERNAL_SERVER_ERROR
+            };
+            ApiResponse::<Value>::error_with_status(status, e).into_response()
+        }
+    }
+}
+
+/// POST /api/config/file/default - reset to the shipped example template.
+pub async fn post_config_default(State(state): State<Arc<AppState>>) -> impl IntoResponse {
+    let path = state.config_path.clone();
+    match config_file::reset_default(&path) {
+        Ok(backup) => ApiResponse::success(json!({
+            "path": path,
+            "restored": true,
+            "backup": backup,
+            "note": "已恢复为示例默认并写入磁盘；请重启进程使其生效",
+        }))
+        .into_response(),
+        Err(e) => {
+            let status = if e.starts_with("配置校验失败") {
+                StatusCode::BAD_REQUEST
+            } else {
+                StatusCode::INTERNAL_SERVER_ERROR
+            };
+            ApiResponse::<Value>::error_with_status(status, e).into_response()
+        }
+    }
 }
 
 /// GET /api/settings - Current runtime settings

@@ -519,6 +519,10 @@ impl Default for LoggingSettings {
     }
 }
 
+/// Embedded copy of `config.toml.example` — single source for the web console's
+/// "restore default template" operation (kept identical to the shipped example).
+pub const EXAMPLE_CONFIG: &str = include_str!("../../config.toml.example");
+
 #[cfg(test)]
 mod tests {
     use super::*;

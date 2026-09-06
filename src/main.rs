@@ -205,6 +205,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let args = Args::parse();
 
     // Load configuration (missing file => documented defaults + warning)
+    let config_path = args.config.clone();
     let settings = load_settings(&args.config)?;
 
     // Initialize logging from [logging]; hold the guard for the process lifetime
@@ -224,7 +225,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let settings = Arc::new(settings);
     info!("Starting web API server on {}", bind_addr);
 
-    run_server(bind_addr, settings.clone(), log_filter).await?;
+    run_server(bind_addr, settings.clone(), log_filter, config_path).await?;
 
     Ok(())
 }
@@ -239,6 +240,7 @@ async fn run_server(
     bind_addr: SocketAddr,
     settings: Arc<Settings>,
     log_filter: DynLevelFilter,
+    config_path: String,
 ) -> Result<(), Box<dyn std::error::Error>> {
     // Build the DB config from [database]; this fails fast on a non-sqlite backend.
     let db_config = settings.database.to_database_config()?;
@@ -308,6 +310,7 @@ async fn run_server(
             streaming_registry,
             source_policy,
             log_filter,
+            config_path,
         )
         .await,
     );

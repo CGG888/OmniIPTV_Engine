@@ -18,6 +18,7 @@ pub mod host_stats;
 pub mod log_tail;
 pub mod auto_failover;
 pub mod log_filter;
+pub mod config_file;
 
 pub use error::{Error, Result};
 pub use state::AppState;

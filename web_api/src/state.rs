@@ -132,6 +132,9 @@ pub struct AppState {
     pub ws_connections: Arc<AtomicUsize>,
     /// Public address the engine is listening on.
     pub public_addr: String,
+    /// Path of the config file the engine loaded at startup (managed by the
+    /// config-file endpoints; never client-supplied).
+    pub config_path: String,
     /// Server start time (for uptime calculation)
     pub start_time: std::time::Instant,
     /// Host-level CPU/memory/network metrics (1 s background sampler).
@@ -146,6 +149,7 @@ impl AppState {
         streaming_registry: Arc<ChannelRegistry>,
         source_policy: Arc<SourcePolicy>,
         log_filter: DynLevelFilter,
+        config_path: String,
     ) -> Self {
         // Wire [failover] / [epg] / [timeshift] from the loaded settings instead
         // of each subsystem's Default.
@@ -212,6 +216,7 @@ impl AppState {
             log_filter,
             ws_connections: Arc::new(AtomicUsize::new(0)),
             public_addr,
+            config_path,
             start_time: std::time::Instant::now(),
             host_stats: HostStats::start(),
         };
