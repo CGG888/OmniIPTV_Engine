@@ -1845,7 +1845,7 @@ pub async fn put_config_file_fields(
     };
 
     // Validate unknown sections/keys early so a typo never silently no-ops.
-    for (sec, obj) in fields {
+    for (sec, secval) in fields {
         if !FIELD_SECTIONS.contains(&sec.as_str()) {
             return ApiResponse::<Value>::error_with_status(
                 StatusCode::BAD_REQUEST,
@@ -1853,6 +1853,14 @@ pub async fn put_config_file_fields(
             )
             .into_response();
         }
+        // Each section value must itself be an object of fields.
+        let Some(obj) = secval.as_object() else {
+            return ApiResponse::<Value>::error_with_status(
+                StatusCode::BAD_REQUEST,
+                format!("节 [{}] 的值必须是对象（示例：fields.server.port = 8080）", sec),
+            )
+            .into_response();
+        };
         let allowed: &[&str] = if sec == "server" { &SERVER_FIELD_KEYS } else { &NETWORK_FIELD_KEYS };
         for k in obj.keys() {
             if !allowed.contains(&k.as_str()) {

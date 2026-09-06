@@ -404,7 +404,7 @@ mod tests {
             &[
                 patch("server", "port", "9090"),
                 patch("network", "multicast_ttl", "128"),
-                patch("network", "multicast_interface", quoted("eth9")),
+                patch("network", "multicast_interface", &quoted("eth9")),
             ],
         )
         .unwrap();
