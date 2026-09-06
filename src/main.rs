@@ -14,10 +14,12 @@ use std::sync::Arc;
 use clap::Parser;
 use tracing::info;
 use tracing_subscriber::{
+    fmt,
     fmt::format::FmtSpan,
     layer::SubscriberExt,
+    reload,
     util::SubscriberInitExt,
-    EnvFilter,
+    EnvFilter, Layer as _, Registry,
 };
 
 use omni_core_logic::database::{create_pool, run_migrations};
@@ -70,21 +72,33 @@ fn load_settings(path: &str) -> Result<Settings, Box<dyn std::error::Error>> {
 /// `[logging].dir` is set, writes to the rotating file **and** stderr so the
 /// process stays observable through systemd/journalctl or the OpenWrt console.
 ///
-/// Returns a `WorkerGuard` that the caller must hold for the program's lifetime
-/// when file logging is enabled. `None` means stderr-only.
-fn init_tracing(settings: &Settings, debug: bool) -> Option<tracing_appender::non_blocking::WorkerGuard> {
+/// The level filter is installed behind a [`reload`] handle so it can be
+/// changed at runtime (`PUT /api/settings` → `logging.level`); formatting and
+/// output targets stay fixed for the process lifetime.
+///
+/// Returns the `WorkerGuard` (must be held while file logging is enabled) and
+/// the reload handle for the level filter.
+fn init_tracing(
+    settings: &Settings,
+    debug: bool,
+) -> (
+    Option<tracing_appender::non_blocking::WorkerGuard>,
+    reload::Handle<EnvFilter, Registry>,
+) {
     use tracing_subscriber::fmt::writer::MakeWriterExt;
 
     let logging = &settings.logging;
 
-    // RUST_LOG always wins; fall back to [logging].level.
+    // RUST_LOG always wins at startup; fall back to [logging].level. Runtime
+    // level changes reload this filter explicitly.
     let env_filter = EnvFilter::try_from_default_env()
         .unwrap_or_else(|_| EnvFilter::new(logging.level.clone()));
+    let (filter_layer, reload_handle) = reload::Layer::new(env_filter);
 
     let span_events = if debug { FmtSpan::CLOSE } else { FmtSpan::NONE };
-    let fmt = logging.format.trim().to_ascii_lowercase();
-    let json_fmt = fmt == "json";
-    let pretty_fmt = fmt == "pretty";
+    let fmt_name = logging.format.trim().to_ascii_lowercase();
+    let json_fmt = fmt_name == "json";
+    let pretty_fmt = fmt_name == "pretty";
 
     if let Some(dir) = &logging.dir {
         if !dir.is_empty() {
@@ -94,76 +108,95 @@ fn init_tracing(settings: &Settings, debug: bool) -> Option<tracing_appender::no
             let writer = non_blocking.and(std::io::stderr);
 
             if json_fmt {
-                tracing_subscriber::fmt()
+                Registry::default()
+                    .with(
+                        fmt::layer()
+                            .json()
+                            .with_target(true)
+                            .with_thread_ids(debug)
+                            .with_file(debug)
+                            .with_line_number(debug)
+                            .with_writer(writer)
+                            .with_span_events(span_events)
+                            .with_ansi(false)
+                            .with_filter(filter_layer),
+                    )
+                    .init();
+            } else if pretty_fmt {
+                Registry::default()
+                    .with(
+                        fmt::layer()
+                            .pretty()
+                            .with_target(true)
+                            .with_thread_ids(debug)
+                            .with_writer(writer)
+                            .with_span_events(span_events)
+                            .with_ansi(false)
+                            .with_filter(filter_layer),
+                    )
+                    .init();
+            } else {
+                Registry::default()
+                    .with(
+                        fmt::layer()
+                            .with_target(true)
+                            .with_thread_ids(debug)
+                            .with_file(debug)
+                            .with_line_number(debug)
+                            .with_writer(writer)
+                            .with_span_events(span_events)
+                            .with_ansi(false)
+                            .with_filter(filter_layer),
+                    )
+                    .init();
+            }
+            return (Some(guard), reload_handle);
+        }
+    }
+
+    // Stderr/stdout logging (default). ANSI on for human-readable full/pretty output.
+    if json_fmt {
+        Registry::default()
+            .with(
+                fmt::layer()
                     .json()
                     .with_target(true)
                     .with_thread_ids(debug)
                     .with_file(debug)
                     .with_line_number(debug)
-                    .with_writer(writer)
                     .with_span_events(span_events)
                     .with_ansi(false)
-                    .with_env_filter(env_filter)
-                    .init();
-            } else if pretty_fmt {
-                tracing_subscriber::fmt()
+                    .with_filter(filter_layer),
+            )
+            .init();
+    } else if pretty_fmt {
+        Registry::default()
+            .with(
+                fmt::layer()
                     .pretty()
                     .with_target(true)
                     .with_thread_ids(debug)
-                    .with_writer(writer)
                     .with_span_events(span_events)
-                    .with_ansi(false)
-                    .with_env_filter(env_filter)
-                    .init();
-            } else {
-                tracing_subscriber::fmt()
+                    .with_ansi(true)
+                    .with_filter(filter_layer),
+            )
+            .init();
+    } else {
+        Registry::default()
+            .with(
+                fmt::layer()
                     .with_target(true)
                     .with_thread_ids(debug)
                     .with_file(debug)
                     .with_line_number(debug)
-                    .with_writer(writer)
                     .with_span_events(span_events)
-                    .with_ansi(false)
-                    .with_env_filter(env_filter)
-                    .init();
-            }
-            return Some(guard);
-        }
-    }
-
-    // Stderr logging (default). ANSI on for human-readable full/pretty output.
-    if json_fmt {
-        tracing_subscriber::fmt()
-            .json()
-            .with_target(true)
-            .with_thread_ids(debug)
-            .with_file(debug)
-            .with_line_number(debug)
-            .with_span_events(span_events)
-            .with_ansi(false)
-            .with_env_filter(env_filter)
-            .init();
-    } else if pretty_fmt {
-        tracing_subscriber::fmt()
-            .pretty()
-            .with_target(true)
-            .with_thread_ids(debug)
-            .with_span_events(span_events)
-            .with_ansi(true)
-            .with_env_filter(env_filter)
-            .init();
-    } else {
-        tracing_subscriber::fmt()
-            .with_target(true)
-            .with_thread_ids(debug)
-            .with_file(debug)
-            .with_line_number(debug)
-            .with_ansi(true)
-            .with_env_filter(env_filter)
+                    .with_ansi(true)
+                    .with_filter(filter_layer),
+            )
             .init();
     }
 
-    None
+    (None, reload_handle)
 }
 
 #[tokio::main]
@@ -175,7 +208,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let settings = load_settings(&args.config)?;
 
     // Initialize logging from [logging]; hold the guard for the process lifetime
-    let _log_guard = init_tracing(&settings, args.debug);
+    // and keep the level-filter reload handle for runtime changes.
+    let (_log_guard, log_reload) = init_tracing(&settings, args.debug);
 
     info!("OmniIPTV Engine v{}", env!("CARGO_PKG_VERSION"));
 
@@ -190,7 +224,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let settings = Arc::new(settings);
     info!("Starting web API server on {}", bind_addr);
 
-    run_server(bind_addr, settings.clone()).await?;
+    run_server(bind_addr, settings.clone(), log_reload).await?;
 
     Ok(())
 }
@@ -204,6 +238,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 async fn run_server(
     bind_addr: SocketAddr,
     settings: Arc<Settings>,
+    log_reload: reload::Handle<EnvFilter, Registry>,
 ) -> Result<(), Box<dyn std::error::Error>> {
     // Build the DB config from [database]; this fails fast on a non-sqlite backend.
     let db_config = settings.database.to_database_config()?;
@@ -272,6 +307,7 @@ async fn run_server(
             bind_addr.to_string(),
             streaming_registry,
             source_policy,
+            log_reload,
         )
         .await,
     );

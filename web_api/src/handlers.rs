@@ -15,6 +15,7 @@ use std::{collections::HashMap, net::Ipv4Addr, sync::Arc};
 use tokio::io::AsyncReadExt;
 
 use omni_core_logic::channel_manager::{SourceHealth, WatchdogTunables};
+use tracing_subscriber::EnvFilter;
 
 use super::state::AppState;
 use super::m3u_exporter::{parse_m3u, ParsedM3uEntry};
@@ -1645,12 +1646,14 @@ pub async fn get_settings(State(state): State<Arc<AppState>>) -> impl IntoRespon
 ///
 /// Accepts a JSON object with any of the supported keys, e.g.
 /// `{"source_policy_enabled": false}`, `{"import_group_enabled": true}`,
-/// a watchdog tunables update `{"watchdog":{"poll_interval_ms":1000,...}}` or
+/// a watchdog tunables update `{"watchdog":{"poll_interval_ms":1000,...}}`,
 /// a failover tunables update
-/// `{"failover":{"switch_cooldown_ms":500,"circuit_breaker_max_failures":5,...}}`.
+/// `{"failover":{"switch_cooldown_ms":500,"circuit_breaker_max_failures":5,...}}`
+/// or a log-level change `{"logging":{"level":"debug"}}`.
 /// The three boolean toggles are persisted to the DB (survive restarts); the
-/// `watchdog` and `failover` tunables are **process-local** — they take effect
-/// immediately but a restart reverts them to the config file values.
+/// `watchdog`, `failover` and `logging` tunables are **process-local** — they
+/// take effect immediately but a restart reverts them to the config file
+/// values.
 pub async fn update_settings(
     State(state): State<Arc<AppState>>,
     Json(payload): Json<Value>,
@@ -1846,10 +1849,49 @@ pub async fn update_settings(
         }
     }
 
+    // Runtime log-level switch through the tracing reload handle. Process-local
+    // like watchdog/failover: immediate, not persisted (restart reverts to
+    // config/RUST_LOG); format and output targets are fixed at startup.
+    if let Some(l) = payload.get("logging") {
+        let obj = match l.as_object() {
+            Some(o) => o,
+            None => {
+                return ApiResponse::<Value>::error_with_status(
+                    StatusCode::BAD_REQUEST,
+                    "\"logging\" must be an object with a \"level\" field",
+                )
+                .into_response();
+            }
+        };
+        let level = match obj.get("level").and_then(|x| x.as_str()) {
+            Some(s) => s.trim().to_ascii_lowercase(),
+            None => {
+                return ApiResponse::<Value>::error_with_status(
+                    StatusCode::BAD_REQUEST,
+                    "\"logging.level\" (string) is required",
+                )
+                .into_response();
+            }
+        };
+        if !matches!(level.as_str(), "trace" | "debug" | "info" | "warn" | "error") {
+            return ApiResponse::<Value>::error_with_status(
+                StatusCode::BAD_REQUEST,
+                "logging.level must be one of trace/debug/info/warn/error",
+            )
+            .into_response();
+        }
+        if let Err(e) = state.log_reload.reload(EnvFilter::new(level.clone())) {
+            return ApiResponse::<Value>::error(format!("Failed to reload log level: {}", e))
+                .into_response();
+        }
+        *state.log_level.write().await = level;
+        changed = true;
+    }
+
     if !changed {
         return ApiResponse::<Value>::error_with_status(
             StatusCode::BAD_REQUEST,
-            "No supported setting provided (source_policy_enabled / import_group_enabled / source_follow_enabled / watchdog / failover)",
+            "No supported setting provided (source_policy_enabled / import_group_enabled / source_follow_enabled / watchdog / failover / logging)",
         )
         .into_response();
     }
@@ -1864,6 +1906,7 @@ async fn settings_json(state: &Arc<AppState>) -> Value {
         .failover_runtime
         .read()
         .unwrap_or_else(|e| e.into_inner());
+    let lv = state.log_level.read().await.clone();
     json!({
         "source_policy_enabled": state.app_settings.is_source_policy_enabled(),
         "import_group_enabled": state.app_settings.is_import_group_enabled(),
@@ -1877,6 +1920,9 @@ async fn settings_json(state: &Arc<AppState>) -> Value {
             "switch_cooldown_ms": fo.switch_cooldown_ms,
             "circuit_breaker_max_failures": fo.circuit_breaker_max_failures,
             "circuit_breaker_cooldown_secs": fo.circuit_breaker_cooldown_secs,
+        },
+        "logging": {
+            "level": lv,
         },
     })
 }
