@@ -989,12 +989,13 @@ pub const HTML: &str = r##"<!DOCTYPE html>
     '<div class="player-url" id="pmUrlBar"></div></div></div>'
   );
 
-  var mp = null;
+  var mp = null;           // mpegts.js player instance
   var mpReady = false;
   var mpLoading = false;
 
   function loadMpegts(cb) {
     if (mpReady || mpLoading) {
+      if (mpReady) { cb(); return; }
       var check = setInterval(function () { if (mpReady) { clearInterval(check); cb(); } }, 100);
       return;
     }
@@ -1018,35 +1019,69 @@ pub const HTML: &str = r##"<!DOCTYPE html>
       mp = null;
     }
     var v = document.getElementById("pmVideo");
-    if (v) { v.src = ""; v.style.display = "none"; }
+    if (v) {
+      v.removeAttribute("src");
+      v.load();
+      v.style.display = "none";
+      // Remove native event listeners
+      v.onerror = null;
+      v.oncanplay = null;
+    }
   }
 
-  function startPlay(url) {
+  // Try native HTMLVideoElement playback (no library needed)
+  function tryNativePlay(url) {
     var note = document.getElementById("pmNote");
     var v = document.getElementById("pmVideo");
-    if (!window.mpegts || !window.mpegts.isSupported()) {
-      if (note) { note.textContent = "您的浏览器不支持 MSE 播放"; note.className = "pm-note err"; }
-      return;
-    }
     mpDestroy();
-    try {
-      mp = window.mpegts.createPlayer({
-        type: "mpegts",
-        isLive: true,
-        url: url,
-      });
-      mp.on(window.mpegts.Events.ERROR, function (e) {
-        var n = document.getElementById("pmNote");
-        if (n) { n.textContent = "播放错误: " + (e && e.message || String(e)); n.className = "pm-note err"; }
-      });
-      mp.attachMediaElement(v);
-      mp.load();
-      v.style.display = "block";
+    v.style.display = "block";
+    if (note) { note.textContent = "正在播放（原生）…"; note.style.display = "block"; }
+    v.onerror = function () {
+      // Native playback failed — fall back to mpegts.js MSE
+      v.onerror = null;
+      v.oncanplay = null;
+      tryMpegtsPlay(url);
+    };
+    v.oncanplay = function () {
+      v.onerror = null;
+      v.oncanplay = null;
       if (note) { note.style.display = "none"; }
-      v.play().catch(function () {});
-    } catch (e) {
-      if (note) { note.textContent = "播放初始化失败: " + e.message; note.className = "pm-note err"; }
-    }
+    };
+    v.src = url;
+    v.play().catch(function () {});
+  }
+
+  // Fallback: mpegts.js MSE playback
+  function tryMpegtsPlay(url) {
+    var note = document.getElementById("pmNote");
+    var v = document.getElementById("pmVideo");
+    if (note) { note.textContent = "正在加载 MSE 播放器…"; note.style.display = "block"; }
+    loadMpegts(function () {
+      mpDestroy();
+      try {
+        mp = window.mpegts.createPlayer({
+          type: "mpegts",
+          isLive: true,
+          url: url,
+        });
+        mp.on(window.mpegts.Events.ERROR, function (e) {
+          var n = document.getElementById("pmNote");
+          if (n) { n.textContent = "MSE 播放错误: " + (e && e.message || String(e)); n.className = "pm-note err"; }
+        });
+        mp.attachMediaElement(v);
+        mp.load();
+        v.style.display = "block";
+        if (note) { note.style.display = "none"; }
+        v.play().catch(function () {});
+      } catch (e) {
+        if (note) { note.textContent = "MSE 播放初始化失败: " + e.message; note.className = "pm-note err"; }
+      }
+    });
+  }
+
+  // Dual-track: native first, MSE fallback
+  function startPlay(url) {
+    tryNativePlay(url);
   }
 
   function openPlayerModal(c) {
