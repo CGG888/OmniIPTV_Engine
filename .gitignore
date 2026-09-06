@@ -41,6 +41,7 @@ Thumbs.db
 docs/
 OmniIPTV_Engine_执行计划.md
 OmniIPTV_Engine_TODO_执行计划.md
+tasks/
 
 # ===== TypeScript / build tooling artifacts =====
 # tsc/vue-tsc incremental build cache
