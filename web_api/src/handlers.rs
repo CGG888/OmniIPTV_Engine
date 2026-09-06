@@ -1848,9 +1848,10 @@ pub async fn update_settings(
         }
     }
 
-    // Runtime log-level switch through the tracing reload handle. Process-local
-    // like watchdog/failover: immediate, not persisted (restart reverts to
-    // config/RUST_LOG); format and output targets are fixed at startup.
+    // Runtime log-level switch through the process-local DynLevelFilter.
+    // Process-local like watchdog/failover: immediate, not persisted (restart
+    // reverts to config / RUST_LOG); format and output targets are fixed at
+    // startup.
     if let Some(l) = payload.get("logging") {
         let obj = match l.as_object() {
             Some(o) => o,
