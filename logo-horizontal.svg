@@ -1,0 +1,78 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 420 108">
+  <defs>
+    <!-- Same design language as icon -->
+    <linearGradient id="ring" x1="30" y1="40" x2="160" y2="130" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#4F46E5"/>
+      <stop offset="45%" stop-color="#6366F1"/>
+      <stop offset="75%" stop-color="#8B5CF6"/>
+      <stop offset="100%" stop-color="#A855F7"/>
+    </linearGradient>
+    <radialGradient id="coreGlow" cx="50%" cy="50%" r="50%">
+      <stop offset="0%" stop-color="#7C3AED" stop-opacity="0.4"/>
+      <stop offset="100%" stop-color="#6D28D9" stop-opacity="0"/>
+    </radialGradient>
+    <filter id="soft" x="-30%" y="-30%" width="160%" height="160%">
+      <feGaussianBlur stdDeviation="1.6"/>
+    </filter>
+    <filter id="dotGlow" x="-200%" y="-200%" width="500%" height="500%">
+      <feGaussianBlur stdDeviation="4"/>
+    </filter>
+    <filter id="triShadow" x="-30%" y="-30%" width="160%" height="160%">
+      <feDropShadow dx="0" dy="2.5" stdDeviation="4" flood-color="#1E1B4B" flood-opacity="0.4"/>
+    </filter>
+  </defs>
+
+  <!-- ================= ICON (scaled to 0.19) ================= -->
+  <g transform="translate(6 2) scale(0.19)">
+    <circle cx="256" cy="256" r="170" fill="none"
+            stroke="#A5B4FC" stroke-opacity="0.35" stroke-width="2.5"/>
+
+    <!-- A -->
+    <circle cx="256" cy="256" r="170" fill="none"
+            stroke="url(#ring)" stroke-width="11" stroke-linecap="round"
+            pathLength="100" stroke-dasharray="27 73" transform="rotate(-90 256 256)"
+            opacity="0.95"/>
+    <circle cx="256" cy="256" r="170" fill="none"
+            stroke="#A855F7" stroke-width="22" stroke-linecap="round"
+            pathLength="100" stroke-dasharray="25 75" transform="rotate(-90 256 256)"
+            opacity="0.14" filter="url(#soft)"/>
+
+    <!-- B -->
+    <circle cx="256" cy="256" r="170" fill="none"
+            stroke="url(#ring)" stroke-width="9" stroke-linecap="round"
+            pathLength="100" stroke-dasharray="18 82" transform="rotate(30 256 256)"
+            opacity="0.7"/>
+
+    <!-- C -->
+    <circle cx="256" cy="256" r="170" fill="none"
+            stroke="url(#ring)" stroke-width="8" stroke-linecap="round"
+            pathLength="100" stroke-dasharray="15 85" transform="rotate(150 256 256)"
+            opacity="0.9"/>
+
+    <!-- data dot -->
+    <circle cx="171" cy="109" r="16" fill="#22D3EE" opacity="0.28" filter="url(#dotGlow)"/>
+    <circle cx="171" cy="109" r="7.5" fill="#E0F2FE"/>
+    <circle cx="171" cy="109" r="3.5" fill="#FFFFFF"/>
+
+    <!-- core glow + play -->
+    <circle cx="256" cy="256" r="120" fill="url(#coreGlow)"/>
+    <polygon points="226,216 226,296 286,256"
+             fill="#FFFFFF" filter="url(#triShadow)"/>
+  </g>
+
+  <!-- ================= WORDMARK ================= -->
+  <!-- "OmniIPTV" -->
+  <text x="122" y="44" font-family="'Segoe UI', system-ui, -apple-system, 'Helvetica Neue', Arial, sans-serif"
+        font-size="34" font-weight="800" letter-spacing="-1" fill="#0F172A">Omni<tspan fill="#7C3AED">IPTV</tspan></text>
+
+  <!-- "Engine" -->
+  <text x="126" y="68" font-family="'Segoe UI', system-ui, -apple-system, 'Helvetica Neue', Arial, sans-serif"
+        font-size="15" font-weight="600" letter-spacing="5" fill="#64748B">ENGINE</text>
+
+  <!-- small accent rule under wordmark -->
+  <rect x="126" y="78" width="120" height="2.5" rx="1.25" fill="url(#ring)"/>
+
+  <!-- tagline -->
+  <text x="126" y="94" font-family="'Segoe UI', system-ui, -apple-system, 'Helvetica Neue', Arial, sans-serif"
+        font-size="9.5" font-weight="500" letter-spacing="1.6" fill="#94A3B8">ZERO-COPY · MULTICAST · ULTRA-LOW-LATENCY</text>
+</svg>

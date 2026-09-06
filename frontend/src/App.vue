@@ -123,9 +123,16 @@ onMounted(() => {
       <div class="mx-auto max-w-7xl px-4 py-4">
         <div class="flex items-center justify-between">
           <div class="flex items-center gap-4">
-            <h1 class="text-2xl font-bold text-white">OmniIPTV Engine</h1>
-            <span v-if="wsConnected" class="badge badge-success">已连接</span>
-            <span v-else class="badge badge-error">断开</span>
+            <img
+              src="/logo-icon.svg"
+              alt="OmniIPTV Engine logo"
+              class="h-9 w-9 shrink-0"
+            />
+            <div class="flex items-center gap-4">
+              <h1 class="text-2xl font-bold text-white">OmniIPTV Engine</h1>
+              <span v-if="wsConnected" class="badge badge-success">已连接</span>
+              <span v-else class="badge badge-error">断开</span>
+            </div>
           </div>
           <div v-if="stats" class="text-sm text-gray-400">
             运行时间: {{ formatUptime(stats.uptime_seconds) }} | 频道: {{ stats.channel_count }}

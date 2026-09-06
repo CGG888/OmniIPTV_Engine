@@ -27,8 +27,9 @@ pub const HTML: &str = r##"<!DOCTYPE html>
   .wrap { max-width: 1200px; margin: 0 auto; padding: 20px 16px 60px; }
   header { display: flex; align-items: center; justify-content: space-between;
     border-bottom: 1px solid #1e293b; padding-bottom: 14px; margin-bottom: 14px; flex-wrap: wrap; gap: 8px; }
-  h1 { font-size: 20px; font-weight: 700; }
-  h1 small { color: #64748b; font-weight: 500; margin-left: 10px; font-size: 13px; }
+  h1 { font-size: 20px; font-weight: 700; display: flex; align-items: center; gap: 10px; }
+  h1 > svg { width: 32px; height: 32px; flex: none; }
+  h1 small { color: #64748b; font-weight: 500; margin-left: 2px; font-size: 13px; }
   .conn { display: inline-flex; align-items: center; gap: 8px; font-size: 13px; color: #94a3b8; }
   .dot { width: 9px; height: 9px; border-radius: 50%; display: inline-block; background: #f87171; }
   .dot.ok { background: #4ade80; box-shadow: 0 0 6px #4ade80; }
@@ -166,7 +167,21 @@ pub const HTML: &str = r##"<!DOCTYPE html>
 <body>
 <div class="wrap">
   <header>
-    <h1>OmniIPTV Engine<small>控制台</small></h1>
+    <h1><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512"><defs><linearGradient id="ring" x1="86" y1="120" x2="440" y2="400" gradientUnits="userSpaceOnUse"><stop offset="0%" stop-color="#4F46E5"/><stop offset="45%" stop-color="#6366F1"/><stop offset="75%" stop-color="#8B5CF6"/><stop offset="100%" stop-color="#A855F7"/></linearGradient><radialGradient id="coreGlow" cx="50%" cy="50%" r="50%"><stop offset="0%" stop-color="#7C3AED" stop-opacity="0.45"/><stop offset="55%" stop-color="#6D28D9" stop-opacity="0.15"/><stop offset="100%" stop-color="#6D28D9" stop-opacity="0"/></radialGradient><filter id="soft" x="-30%" y="-30%" width="160%" height="160%"><feGaussianBlur stdDeviation="4"/></filter><filter id="dotGlow" x="-200%" y="-200%" width="500%" height="500%"><feGaussianBlur stdDeviation="9"/></filter><filter id="triShadow" x="-30%" y="-30%" width="160%" height="160%"><feDropShadow dx="0" dy="6" stdDeviation="9" flood-color="#1E1B4B" flood-opacity="0.45"/></filter></defs><circle cx="256" cy="256" r="170" fill="none"
+          stroke="#A5B4FC" stroke-opacity="0.18" stroke-width="2.5"/><circle cx="256" cy="256" r="170" fill="none"
+          stroke="url(#ring)" stroke-width="11" stroke-linecap="round"
+          pathLength="100" stroke-dasharray="27 73" transform="rotate(-90 256 256)"
+          opacity="0.95"/><circle cx="256" cy="256" r="170" fill="none"
+          stroke="#A855F7" stroke-width="22" stroke-linecap="round"
+          pathLength="100" stroke-dasharray="25 75" transform="rotate(-90 256 256)"
+          opacity="0.14" filter="url(#soft)"/><circle cx="256" cy="256" r="170" fill="none"
+          stroke="url(#ring)" stroke-width="9" stroke-linecap="round"
+          pathLength="100" stroke-dasharray="18 82" transform="rotate(30 256 256)"
+          opacity="0.7"/><circle cx="256" cy="256" r="170" fill="none"
+          stroke="url(#ring)" stroke-width="8" stroke-linecap="round"
+          pathLength="100" stroke-dasharray="15 85" transform="rotate(150 256 256)"
+          opacity="0.9"/><circle cx="171" cy="109" r="16" fill="#22D3EE" opacity="0.28" filter="url(#dotGlow)"/><circle cx="171" cy="109" r="7.5" fill="#E0F2FE"/><circle cx="171" cy="109" r="3.5" fill="#FFFFFF"/><circle cx="256" cy="256" r="120" fill="url(#coreGlow)"/><polygon points="226,216 226,296 286,256"
+           fill="#FFFFFF" filter="url(#triShadow)"/></svg>OmniIPTV Engine<small>控制台</small></h1>
     <div class="row">
       <span class="conn"><span class="dot" id="connDot"></span><span id="connTxt">连接中…</span></span>
       <label style="color:#94a3b8;font-size:13px">刷新
