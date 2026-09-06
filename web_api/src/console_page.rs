@@ -437,7 +437,8 @@ pub const HTML: &str = r##"<!DOCTYPE html>
   }
   function playBadge(st) {
     if (!st) return '<span class="badge b-gray">未播放</span>';
-    if (st.ok) return '<span class="badge b-green">播放OK ' + fmtClock(st.at_ms) + "</span>";
+    if (st.ok) return '<span class="badge b-green" title="最近一次播放成功">正常 · ' +
+      fmtClock(st.at_ms) + "</span>";
     return '<span class="badge b-red" title="' + esc(st.err || "播放失败") + '">播放失败 ' +
       fmtClock(st.at_ms) + "</span>";
   }
@@ -1149,7 +1150,8 @@ pub const HTML: &str = r##"<!DOCTYPE html>
   var outPending = false;
   var outIdx = -1;
   var outFailMsg = "";
-  var outcomeTimer = null;   // 10 s no-success timeout
+  var outcomeTimer = null;   // 1 s data-flow watcher (12 ticks = 12 s)
+  var outcomeTicks = 0;
   var retryTimer = null;     // auto re-connect to the current active source
   var autoRetries = 3;       // budget per manual play / switch
   var lastPlayUrl = "";
@@ -1158,17 +1160,26 @@ pub const HTML: &str = r##"<!DOCTYPE html>
     outPending = true;
     outIdx = idx;
     outFailMsg = "";
-    if (outcomeTimer) clearTimeout(outcomeTimer);
-    // A live stream that never delivers data produces neither canplay/playing
-    // nor an error event — without this timeout the attempt would never be
-    // recorded and the badge would stay "未播放".
-    outcomeTimer = setTimeout(function () {
-      outcomeTimer = null;
-      finishOutcome(false, "播放无数据/超时");
-    }, 10000);
+    outcomeTicks = 0;
+    if (outcomeTimer) { clearInterval(outcomeTimer); outcomeTimer = null; }
+    // Success is decided by ACTUAL DATA FLOW, not by media events alone:
+    // a live stream that never delivers produces neither canplay/playing nor
+    // error; conversely some browsers suppress those events even when data is
+    // flowing. Watch readyState/currentTime every second.
+    outcomeTimer = setInterval(function () {
+      var v = document.getElementById("pmVideo");
+      if (outPending && v && (v.currentTime > 0 || v.readyState >= 2)) {
+        finishOutcome(true); // real frames reached the player
+        return;
+      }
+      outcomeTicks++;
+      if (outcomeTicks >= 12) {
+        finishOutcome(false, "播放无数据/超时");
+      }
+    }, 1000);
   }
   function finishOutcome(ok, msg) {
-    if (outcomeTimer) { clearTimeout(outcomeTimer); outcomeTimer = null; }
+    if (outcomeTimer) { clearInterval(outcomeTimer); outcomeTimer = null; }
     if (!outPending || !curChan || outIdx < 0) return;
     outPending = false;
     var chanId = curChan.id;
@@ -1467,7 +1478,7 @@ pub const HTML: &str = r##"<!DOCTYPE html>
   function closePlayerModal() {
     playGen++;
     outPending = false; // never write a late outcome for an aborted play
-    if (outcomeTimer) { clearTimeout(outcomeTimer); outcomeTimer = null; }
+    if (outcomeTimer) { clearInterval(outcomeTimer); outcomeTimer = null; }
     stopAutoRetry();
     var modal = document.getElementById("playerModal");
     if (modal) modal.style.display = "none";
