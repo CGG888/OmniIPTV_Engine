@@ -1068,10 +1068,21 @@ pub const HTML: &str = r##"<!DOCTYPE html>
       return base + "/rtsp/" + src.replace(/^rtsp:\/\//i, "");
     }
     if (/^https:\/\//i.test(src)) {
-      return src; // HTTPS unicast: direct (no engine TLS proxy exists)
+      // No engine TLS proxy exists; play HTTPS media feeds directly.
+      return src;
     }
     if (/^http:\/\//i.test(src)) {
-      // Same-origin engine proxy avoids CORS issues for MSE fallback.
+      // Same-origin HTTP sources are browser-playable as-is (e.g. another
+      // engine's /rtp/ or /stream/ on this box). Playing them directly avoids
+      // the redundant double-hop URL seen before:
+      //   http://HOST:PORT/http/HOST:PORT/rtp/239.77.0.86:5146
+      // (that wrapper re-routed the stream through this engine and could even
+      // self-connect when the source pointed back at the console origin).
+      try {
+        if (new URL(src).origin === window.location.origin) return src;
+      } catch (e) { return src; }
+      // Cross-origin http: route through the engine /http/ proxy so the MSE
+      // fetch fallback still works without upstream CORS headers.
       var rest = src.replace(/^http:\/\//i, "");          // host[:port]/path
       var slash = rest.indexOf("/");
       var hp = slash >= 0 ? rest.slice(0, slash) : rest;  // host[:port]
