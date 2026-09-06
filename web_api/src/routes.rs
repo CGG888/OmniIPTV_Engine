@@ -82,6 +82,8 @@ pub fn create_router(state: Arc<AppState>) -> Router {
         .route("/console", get(handlers::get_console_page))
         // Streaming endpoint (outside /api to be accessible by video players)
         .route("/stream/:id", get(handlers::stream_channel))
+        // Direct RTP proxy without database (fallback for absolute-form requests)
+        .route("/rtp/*addr", get(handlers::rtp_proxy_fallback))
         // RTSP proxy
         .route("/rtsp/*addr", get(handlers::rtsp_proxy))
         // HTTP proxy

@@ -695,6 +695,48 @@ pub async fn stream_channel(
     }
 }
 
+/// GET /rtp/*addr - Direct RTP proxy fallback (axum-side, for absolute-form requests
+/// that the front server cannot classify). Parses IP:PORT and streams the multicast.
+pub async fn rtp_proxy_fallback(
+    State(state): State<Arc<AppState>>,
+    Path(addr): Path<String>,
+) -> Result<axum::response::Response, ApiResponse<Value>> {
+    use omni_core_network::igmp::create_multicast_socket;
+
+    // Parse addr like "239.77.0.119:5146"
+    let (ip_str, port_str) = addr.split_once(':')
+        .ok_or_else(|| ApiResponse::<Value>::error_with_status(StatusCode::BAD_REQUEST, "Invalid format, use IP:PORT"))?;
+    let multicast_ip: Ipv4Addr = ip_str.parse()
+        .map_err(|_| ApiResponse::<Value>::error_with_status(StatusCode::BAD_REQUEST, "Invalid IP address"))?;
+    let port: u16 = port_str.parse()
+        .map_err(|_| ApiResponse::<Value>::error_with_status(StatusCode::BAD_REQUEST, "Invalid port"))?;
+
+    // Build multicast config
+    let net = &state.settings.network;
+    let config = omni_core_network::MulticastConfig {
+        multicast_ip,
+        port,
+        interface_ip: Ipv4Addr::new(0, 0, 0, 0),
+        interface_name: net.multicast_interface.clone(),
+        recv_buffer_size: net.recv_buffer_size_bytes(),
+        multicast_ttl: net.multicast_ttl,
+    };
+
+    let udp_socket = create_multicast_socket(&config)
+        .map_err(|e| ApiResponse::<Value>::error(format!("Failed to join multicast: {}", e)))?;
+
+    tracing::info!("RTP proxy fallback streaming {}:{}", multicast_ip, port);
+
+    let body = stream_multicast_udp(udp_socket);
+
+    Ok(axum::response::Response::builder()
+        .status(StatusCode::OK)
+        .header("Content-Type", "video/mp2t")
+        .header("Cache-Control", "no-cache")
+        .body(body)
+        .unwrap())
+}
+
 /// Ensure an explicit port on `host[:port]` (engine proxy routes require one).
 fn ensure_host_port(host_port: &str, default_port: u16) -> String {
     if host_port.contains(':') {
