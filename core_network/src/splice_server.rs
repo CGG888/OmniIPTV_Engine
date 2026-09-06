@@ -202,11 +202,15 @@ fn handle_client(
     let line = request_line(&head);
 
     // --- 2. /rtp/<ip:port> ->per-channel shared streaming -------------------
-    if let Some(addr_path) = line
-        .split_whitespace()
-        .nth(1)
-        .map(origin_form_path)
-        .and_then(|p| p.strip_prefix("/rtp/"))
+    // Accept the stream marker wherever it appears in the (normalized) request
+    // target. Browsers always send origin-form, but some proxies/extension
+    // stacks rewrite the request line (absolute-form or extra prefixes);
+    // classification must never fall through to axum, which has no /rtp route
+    // and answers 404 — that is what the console player observed.
+    let target = origin_form_path(line.split_whitespace().nth(1).unwrap_or(""));
+    if let Some(addr_path) = target
+        .strip_prefix("/rtp/")
+        .or_else(|| target.find("/rtp/").map(|i| &target[i + "/rtp/".len()..]))
     {
         // Strip query string (?fcc=... or ?rtp=1) and trailing garbage.
         let addr_path = addr_path.split('?').next().unwrap_or(addr_path);
@@ -231,10 +235,8 @@ fn handle_client(
     }
 
     // --- 3. Everything else ->tunnel to the internal axum backend -----------
-    // A request whose target looks like /rtp but did not classify here (e.g.
-    // absolute-form that origin_form_path could not normalize) would be
-    // answered 404 by axum, which has no /rtp route — log it for diagnostics.
-    let target = line.split_whitespace().nth(1).unwrap_or("");
+    // Any /rtp-looking request that still did not classify would be answered
+    // 404 by axum — log it so exotic request shapes stay visible.
     if target.to_ascii_lowercase().contains("/rtp/") {
         warn!("unclassified /rtp-looking request line: {}", line);
     }

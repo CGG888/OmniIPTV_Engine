@@ -1944,20 +1944,13 @@ pub const HTML: &str = r##"<!DOCTYPE html>
     if (!src) return "";
     var base = window.location.protocol + "//" + window.location.host;
     if (/^rtp:\/\//i.test(src)) {
-      // Active multicast source: play through the DB-driven /stream/:id route
-      // (axum hyper stream). This is the browser-proven console-player path —
-      // front /rtp/<ip:port> serves raw close-delimited TS that curl/VLC
-      // consume but some browser/MediaSource stacks reject with 404, so the
-      // console player regressed when multicast moved to /rtp (4388087).
-      // Trade-off: /stream/:id joins its own socket inside axum and is not
-      // registered in the front-server ChannelRegistry, so console test plays
-      // do not appear on /status (see 4388087 for the opposite trade-off).
-      if (idx === (c.active_source != null ? c.active_source : 0)) {
-        return base + "/stream/" + c.id;
-      }
-      // Backup multicast source: keep the front server /rtp/<ip:port> path —
-      // policy 302-redirects to the active group (or promotes it in follow
-      // mode), and unmanaged groups are joined directly.
+      // Multicast MUST always go through the public front server
+      // (GET /rtp/<ip:port>): that path registers the browser viewer in the
+      // front-server ChannelRegistry, so /status can show console test
+      // playback (channel/group/peer). /stream/:id would play but never
+      // reaches the registry. Browser MSE rejection of the front stream is
+      // addressed on the server side (valid close-delimited framing + request
+      // target normalization/fallback in splice_server.rs).
       var addr = src.replace(/^rtp:\/\//i, "").replace(/^[^@]*@/, "");
       return base + "/rtp/" + addr;
     }
