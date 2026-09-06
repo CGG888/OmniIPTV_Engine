@@ -15,6 +15,7 @@ pub mod state;
 pub mod status_page;
 pub mod console_page;
 pub mod host_stats;
+pub mod log_tail;
 
 pub use error::{Error, Result};
 pub use state::AppState;

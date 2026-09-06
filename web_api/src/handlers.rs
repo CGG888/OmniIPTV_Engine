@@ -332,12 +332,41 @@ pub async fn get_diag(State(state): State<Arc<AppState>>) -> impl IntoResponse {
     }))
 }
 
+/// GET /api/logs - Tail of the engine's rotating log file
+///
+/// Reads the newest `omniiptv.log.*` file under `[logging].dir` (or an
+/// explicitly selected file via `?file=`). Supports `?max_lines=` and
+/// `?tail_bytes=` bounds. When `[logging].dir` is unset it reports
+/// `enabled:false` so the page can show a hint instead of an error.
+pub async fn get_logs(
+    State(state): State<Arc<AppState>>,
+    Query(params): Query<HashMap<String, String>>,
+) -> impl IntoResponse {
+    let file = params.get("file").map(|s| s.as_str());
+    let max_lines = params
+        .get("max_lines")
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(800);
+    let tail_bytes = params
+        .get("tail_bytes")
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(384 * 1024);
+    let dir = state.settings.logging.dir.clone();
+    let level = state.settings.logging.level.clone();
+    ApiResponse::success(json!(crate::log_tail::collect(
+        dir.as_deref(),
+        level,
+        file,
+        max_lines,
+        tail_bytes,
+    )))
+}
+
 /// POST /api/stream/disconnect?ip=<mcast>&port=<udp>
 ///
 /// Console “断开” action: tears down the live multicast group(s) for the
 /// address, closing every viewer's stream (pipes EOF) and releasing the IGMP
-/// join.
-pub async fn disconnect_group(
+/// join.pub async fn disconnect_group(
     State(state): State<Arc<AppState>>,
     Query(params): Query<HashMap<String, String>>,
 ) -> impl IntoResponse {

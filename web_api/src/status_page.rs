@@ -88,6 +88,20 @@ pub const HTML: &str = r##"<!DOCTYPE html>
   .trend-box .ttl .now { margin-left: auto; font-variant-numeric: tabular-nums; color: #e2e8f0; }
   canvas.trend-cv { width: 100%; height: 60px; display: block; background: #0b1526;
     border: 1px solid #1e293b; border-radius: 6px; }
+  .logbar { display: flex; flex-wrap: wrap; gap: 8px; align-items: center;
+    padding: 8px 16px; border-bottom: 1px solid #1e293b; }
+  .logbar select, .logbar input[type="text"] { background: #0d1526; color: #e2e8f0;
+    border: 1px solid #334155; border-radius: 6px; padding: 4px 8px; font-size: 12px; outline: none; }
+  .logbar select:focus, .logbar input[type="text"]:focus { border-color: #3da9fc; }
+  .chkLbl { display: inline-flex; gap: 4px; align-items: center; color: #94a3b8; font-size: 12px; }
+  .logbox { max-height: 380px; overflow-y: auto; background: #0b1526;
+    font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+    font-size: 11.5px; line-height: 1.55; padding: 6px 12px; }
+  .logline { white-space: pre-wrap; word-break: break-all; }
+  .lg-error { color: #fecaca; } .lg-warn { color: #fde68a; }
+  .lg-info { color: #cbd5e1; } .lg-debug { color: #94a3b8; } .lg-trace { color: #64748b; }
+  .logmeta { color: #64748b; font-size: 11px; padding: 6px 16px; border-top: 1px solid #1e293b;
+    word-break: break-all; }
 </style>
 </head>
 <body>
@@ -147,6 +161,28 @@ pub const HTML: &str = r##"<!DOCTYPE html>
   </section>
 
   <section class="panel">
+    <h2>运行日志 <span class="count">tail [logging].dir</span>
+      <span class="right">等级为显示过滤 · 捕获级别取决于 config.toml [logging].level</span></h2>
+    <div class="logbar">
+      <select id="logFile" title="日志文件（默认最新）"></select>
+      <select id="logLevel" title="只显示 ≥ 该级别">
+        <option value="all">全部级别</option>
+        <option value="trace">TRACE</option>
+        <option value="debug">DEBUG</option>
+        <option value="info" selected>INFO</option>
+        <option value="warn">WARN</option>
+        <option value="error">ERROR</option>
+      </select>
+      <input type="text" id="logQ" placeholder="关键字过滤…" style="width:150px">
+      <button id="logClear" type="button">清屏</button>
+      <label class="chkLbl"><input type="checkbox" id="logFollow" checked> 自动滚动</label>
+      <button id="logBottom" type="button">回到底部</button>
+    </div>
+    <div id="logBox" class="logbox"><div class="empty">日志加载中…</div></div>
+    <div id="logMeta" class="logmeta"></div>
+  </section>
+
+  <section class="panel">
     <h2>播放客户端订阅 <span class="count" id="subCount"></span>
       <span class="right">容量: <span id="capTxt">-</span></span></h2>
     <table>
@@ -194,6 +230,14 @@ pub const HTML: &str = r##"<!DOCTYPE html>
   var timer = null;
 
   var $ = function (id) { return document.getElementById(id); };
+
+  // ---- log viewer state ----
+  var logFiles = [];
+  var logCurFile = "";
+  var logPinned = true;
+  var lastLog = null;
+  var LOG_WEIGHT = { trace: 0, debug: 1, info: 2, warn: 3, error: 4 };
+  var LOG_CLS = ["lg-trace", "lg-debug", "lg-info", "lg-warn", "lg-error"];
 
   // ---- host-metric history & helpers (CPU / mem / NIC RX-TX) ----
   var histCpu = [], histProc = [], histRx = [], histTx = [];
@@ -586,6 +630,98 @@ pub const HTML: &str = r##"<!DOCTYPE html>
       .finally(function () { btn.disabled = false; btn.textContent = old; });
   }
 
+  // ---- log viewer: fetch + render ----
+  function logWeight(line) {
+    try {
+      var o = JSON.parse(line);
+      if (o && typeof o.level === "string") {
+        var l = o.level.toLowerCase();
+        if (LOG_WEIGHT[l] != null) return LOG_WEIGHT[l];
+      }
+    } catch (e) { /* not JSON (full/pretty format) */ }
+    var m = line.match(/\b(ERROR|WARN|INFO|DEBUG|TRACE)\b/);
+    if (m) { var lv = m[1].toLowerCase(); if (LOG_WEIGHT[lv] != null) return LOG_WEIGHT[lv]; }
+    return 2;
+  }
+
+  function fetchLogs() {
+    var url = "/api/logs?max_lines=1000";
+    if (logCurFile) url += "&file=" + encodeURIComponent(logCurFile);
+    fetch(url, { cache: "no-store" })
+      .then(function (r) { return r.json(); })
+      .then(function (j) {
+        if (!j || j.success !== true) throw new Error("unexpected payload");
+        lastLog = j.data;
+        renderLog(lastLog);
+      })
+      .catch(function () { /* keep last view; diag connection error is surfaced above */ });
+  }
+
+  function renderLog(tail) {
+    var box = $("logBox");
+    var meta = $("logMeta");
+    var sel = $("logFile");
+    if (!box || !meta) return;
+
+    if (!tail || !tail.enabled) {
+      box.innerHTML = '<div class="empty">文件日志未启用 —— 请在 config.toml [logging] 设置 dir（目录）后重启。</div>';
+      meta.textContent = tail && tail.dir ? "dir=" + tail.dir : "";
+      return;
+    }
+
+    // Keep file list + selection in sync.
+    if (JSON.stringify(tail.files || []) !== JSON.stringify(logFiles)) {
+      logFiles = tail.files || [];
+      var cur = logCurFile || (logFiles[0] || "");
+      sel.innerHTML = "";
+      logFiles.forEach(function (f) {
+        var opt = document.createElement("option");
+        opt.value = f;
+        opt.textContent = f;
+        sel.appendChild(opt);
+      });
+      if (logFiles.indexOf(cur) >= 0) sel.value = cur;
+      logCurFile = sel.value || cur;
+    }
+
+    var thr = LOG_WEIGHT[$("logLevel").value] != null ? LOG_WEIGHT[$("logLevel").value] : -1;
+    if ($("logLevel").value === "all") thr = -1;
+    var q = ($("logQ").value || "").trim().toLowerCase();
+    var shown = 0;
+
+    var wasPinned = logPinned || (box.scrollTop + box.clientHeight >= box.scrollHeight - 24);
+    var frag = document.createDocumentFragment();
+    (tail.lines || []).forEach(function (line) {
+      var w = logWeight(line);
+      if (thr >= 0 && w < thr) return;
+      if (q && line.toLowerCase().indexOf(q) < 0) return;
+      var div = document.createElement("div");
+      div.className = "logline " + (LOG_CLS[w] || "lg-info");
+      div.textContent = line;
+      frag.appendChild(div);
+      shown++;
+    });
+    box.innerHTML = "";
+    if (!shown) {
+      var empty = document.createElement("div");
+      empty.className = "empty";
+      empty.textContent = q || thr > 0 ? "无匹配日志行（更改等级/关键字）" : "日志为空";
+      box.appendChild(empty);
+    } else {
+      box.appendChild(frag);
+    }
+
+    var metaTxt = "目录 " + (tail.dir || "-") + " · 捕获级别 " + (tail.configured_level || "-") +
+      " · 文件 " + (tail.file || "-") + " · " + (tail.total_bytes || 0) + " B · 显示 " + shown + " / " +
+      ((tail.lines || []).length) + " 行";
+    if (tail.truncated) metaTxt += " · 仅尾部窗口，更早日志未显示";
+    meta.textContent = metaTxt;
+
+    if ($("logFollow").checked && wasPinned) {
+      box.scrollTop = box.scrollHeight;
+    }
+  }
+
   function load() {
     fetch("/api/diag", { cache: "no-store" })
       .then(function (r) { return r.json(); })
@@ -609,8 +745,34 @@ pub const HTML: &str = r##"<!DOCTYPE html>
     if (paused) {
       setConn(false); // reflects the paused state
     } else {
-      load(); // next poll outcome decides the real status
+      load();     // next poll outcome decides the real status
+      fetchLogs();
     }
+  });
+
+  // ---- log viewer controls ----
+  var logBoxEl = $("logBox");
+  if (logBoxEl) {
+    logBoxEl.addEventListener("scroll", function () {
+      logPinned = (this.scrollTop + this.clientHeight >= this.scrollHeight - 24);
+    });
+  }
+  $("logFile").addEventListener("change", function () {
+    logCurFile = this.value;
+    fetchLogs();
+  });
+  $("logLevel").addEventListener("change", function () { if (lastLog) renderLog(lastLog); });
+  $("logQ").addEventListener("input", function () { if (lastLog) renderLog(lastLog); });
+  $("logFollow").addEventListener("change", function () {
+    if (this.checked && logBoxEl) logBoxEl.scrollTop = logBoxEl.scrollHeight;
+  });
+  $("logBottom").addEventListener("click", function () {
+    $("logFollow").checked = true;
+    if (logBoxEl) { logBoxEl.scrollTop = logBoxEl.scrollHeight; logPinned = true; }
+  });
+  $("logClear").addEventListener("click", function () {
+    if (logBoxEl) logBoxEl.innerHTML = "";
+    if ($("logMeta")) $("logMeta").textContent = "";
   });
 
   // Delegated handler for per-client “断开” buttons inside expanded details
@@ -633,7 +795,10 @@ pub const HTML: &str = r##"<!DOCTYPE html>
   function applyRefreshInterval(sec) {
     if (timer) clearInterval(timer);
     timer = setInterval(function () {
-      if (!paused) load();
+      if (!paused) {
+        load();
+        fetchLogs();
+      }
     }, Math.round(parseFloat(sec) * 1000));
   }
 
@@ -644,13 +809,17 @@ pub const HTML: &str = r##"<!DOCTYPE html>
     $("refreshSel").addEventListener("change", function () {
       localStorage.setItem(REFRESH_KEY, this.value);
       applyRefreshInterval(this.value);
-      if (!paused) load();
+      if (!paused) {
+        load();
+        fetchLogs();
+      }
     });
     applyRefreshInterval(val);
   }
 
   initRefreshSelect();
   load();
+  fetchLogs();
 })();
 </script>
 </body>

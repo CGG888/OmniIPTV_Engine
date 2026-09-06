@@ -66,49 +66,102 @@ fn load_settings(path: &str) -> Result<Settings, Box<dyn std::error::Error>> {
 
 /// Initialize tracing/logging from `[logging]` settings.
 ///
+/// Honors `[logging].format` (`json` / `pretty` / `full`) and, when
+/// `[logging].dir` is set, writes to the rotating file **and** stderr so the
+/// process stays observable through systemd/journalctl or the OpenWrt console.
+///
 /// Returns a `WorkerGuard` that the caller must hold for the program's lifetime
 /// when file logging is enabled. `None` means stderr-only.
 fn init_tracing(settings: &Settings, debug: bool) -> Option<tracing_appender::non_blocking::WorkerGuard> {
+    use tracing_subscriber::fmt::writer::MakeWriterExt;
+
     let logging = &settings.logging;
 
     // RUST_LOG always wins; fall back to [logging].level.
     let env_filter = EnvFilter::try_from_default_env()
         .unwrap_or_else(|_| EnvFilter::new(logging.level.clone()));
 
-    // Build the fmt layer with appropriate span configuration
     let span_events = if debug { FmtSpan::CLOSE } else { FmtSpan::NONE };
+    let fmt = logging.format.trim().to_ascii_lowercase();
+    let json_fmt = fmt == "json";
+    let pretty_fmt = fmt == "pretty";
 
     if let Some(dir) = &logging.dir {
         if !dir.is_empty() {
-            // File logging with daily rotation
+            // File logging with daily rotation, mirrored to stderr.
             let file_appender = tracing_appender::rolling::daily(dir, "omniiptv.log");
             let (non_blocking, guard) = tracing_appender::non_blocking(file_appender);
+            let writer = non_blocking.and(std::io::stderr);
 
-            tracing_subscriber::fmt()
-                .with_target(true)
-                .with_thread_ids(debug)
-                .with_file(debug)
-                .with_line_number(debug)
-                .with_writer(non_blocking)
-                .with_span_events(span_events)
-                .with_ansi(false)
-                .with_env_filter(env_filter)
-                .init();
-
+            if json_fmt {
+                tracing_subscriber::fmt()
+                    .json()
+                    .with_target(true)
+                    .with_thread_ids(debug)
+                    .with_file(debug)
+                    .with_line_number(debug)
+                    .with_writer(writer)
+                    .with_span_events(span_events)
+                    .with_ansi(false)
+                    .with_env_filter(env_filter)
+                    .init();
+            } else if pretty_fmt {
+                tracing_subscriber::fmt()
+                    .pretty()
+                    .with_target(true)
+                    .with_thread_ids(debug)
+                    .with_writer(writer)
+                    .with_span_events(span_events)
+                    .with_ansi(false)
+                    .with_env_filter(env_filter)
+                    .init();
+            } else {
+                tracing_subscriber::fmt()
+                    .with_target(true)
+                    .with_thread_ids(debug)
+                    .with_file(debug)
+                    .with_line_number(debug)
+                    .with_writer(writer)
+                    .with_span_events(span_events)
+                    .with_ansi(false)
+                    .with_env_filter(env_filter)
+                    .init();
+            }
             return Some(guard);
         }
     }
 
-    // Stderr logging (default)
-    tracing_subscriber::fmt()
-        .with_target(true)
-        .with_thread_ids(debug)
-        .with_file(debug)
-        .with_line_number(debug)
-        .with_span_events(span_events)
-        .with_ansi(true)
-        .with_env_filter(env_filter)
-        .init();
+    // Stderr logging (default). ANSI on for human-readable full/pretty output.
+    if json_fmt {
+        tracing_subscriber::fmt()
+            .json()
+            .with_target(true)
+            .with_thread_ids(debug)
+            .with_file(debug)
+            .with_line_number(debug)
+            .with_span_events(span_events)
+            .with_ansi(false)
+            .with_env_filter(env_filter)
+            .init();
+    } else if pretty_fmt {
+        tracing_subscriber::fmt()
+            .pretty()
+            .with_target(true)
+            .with_thread_ids(debug)
+            .with_span_events(span_events)
+            .with_ansi(true)
+            .with_env_filter(env_filter)
+            .init();
+    } else {
+        tracing_subscriber::fmt()
+            .with_target(true)
+            .with_thread_ids(debug)
+            .with_file(debug)
+            .with_line_number(debug)
+            .with_ansi(true)
+            .with_env_filter(env_filter)
+            .init();
+    }
 
     None
 }
