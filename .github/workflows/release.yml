@@ -169,11 +169,11 @@ jobs:
         run: |
           cargo zigbuild --release \
             --target "$TRIPLE" \
-            -p omni-iptv-engine --bin omni-iptv-engine
+            -p omniiptv-engine --bin omniiptv-engine
 
       - name: Verify binary is statically linked
         run: |
-          BIN="target/$TRIPLE/release/omni-iptv-engine"
+          BIN="target/$TRIPLE/release/omniiptv-engine"
           file "$BIN"
           if ! file "$BIN" | grep -q 'statically linked'; then
             echo "::error::binary is NOT statically linked — won't run on OpenWrt"

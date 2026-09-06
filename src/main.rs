@@ -28,7 +28,7 @@ use omni_web_api::state::AppState;
 
 /// CLI arguments
 #[derive(Parser, Debug)]
-#[command(name = "omni-iptv-engine")]
+#[command(name = "omniiptv-engine")]
 #[command(about = "OmniIPTV Engine - Next Generation IPTV Gateway", long_about = None)]
 struct Args {
     /// Configuration file path

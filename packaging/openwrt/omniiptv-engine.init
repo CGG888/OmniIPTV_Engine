@@ -5,7 +5,7 @@ STOP=10
 USE_PROCD=1
 
 NAME=omniiptv-engine
-PROG=/usr/local/bin/omni-iptv-engine
+PROG=/usr/local/bin/omniiptv-engine
 CONFIG=/etc/omniiptv/config.toml
 
 start_service() {

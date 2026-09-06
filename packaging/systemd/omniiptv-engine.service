@@ -1,6 +1,6 @@
 [Unit]
 Description=OmniIPTV Engine - Next Generation IPTV Gateway
-Documentation=https://github.com/omni-iptv/omni-iptv-engine
+Documentation=https://github.com/CGG888/OmniIPTV_Engine
 After=network-online.target
 Wants=network-online.target
 
@@ -8,7 +8,7 @@ Wants=network-online.target
 Type=simple
 User=omniiptv
 Group=omniiptv
-ExecStart=/usr/local/bin/omni-iptv-engine --config /etc/omniiptv/config.toml
+ExecStart=/usr/local/bin/omniiptv-engine --config /etc/omniiptv/config.toml
 Restart=always
 RestartSec=5
 StandardOutput=journal

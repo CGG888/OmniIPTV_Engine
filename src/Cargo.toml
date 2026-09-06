@@ -1,5 +1,5 @@
 [package]
-name = "omni-iptv-engine"
+name = "omniiptv-engine"
 version.workspace = true
 edition.workspace = true
 authors.workspace = true
@@ -7,7 +7,7 @@ license.workspace = true
 description = "OmniIPTV Engine - Next Generation IPTV Gateway"
 
 [[bin]]
-name = "omni-iptv-engine"
+name = "omniiptv-engine"
 path = "main.rs"
 
 [dependencies]

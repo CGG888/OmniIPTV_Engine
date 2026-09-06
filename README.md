@@ -103,7 +103,7 @@ OmniIPTV Engine 是一款面向家庭/小型商业场景的 IPTV 智能网关系
 > ⚠️ 为什么没有 mips/mipsel/mips64（老款 ramips/ath79 等路由器）：
 > Rust stable 已不再为 MIPS 目标提供预编译 std（`rustup target add mips*-unknown-linux-musl`
 > 已不可用），故自动化流程无法输出 MIPS 静态二进制。这类设备请用 OpenWrt SDK
-> 源码树编译：把 `packaging/openwrt/` 下的 `Makefile` 与 `omni-iptv-engine.init`
+> 源码树编译：把 `packaging/openwrt/` 下的 `Makefile` 与 `omniiptv-engine.init`
 > 放入 OpenWrt SDK 的 `package/omniiptv-engine/`，然后
 > `make package/omniiptv-engine/compile`。
 
@@ -114,7 +114,7 @@ OmniIPTV Engine 是一款面向家庭/小型商业场景的 IPTV 智能网关系
 tar -C / -xzf omniiptv-engine-<版本>-openwrt-<架构>.tar.gz
 
 # 手动运行（首次可前台观察日志）
-/usr/local/bin/omni-iptv-engine --config /etc/omniiptv/config.toml
+/usr/local/bin/omniiptv-engine --config /etc/omniiptv/config.toml
 
 # 或注册为 procd 服务，开机自启
 /etc/init.d/omniiptv-engine enable
@@ -159,10 +159,10 @@ vim config.toml
 
 ```bash
 # 开发模式
-cargo run -p omni-iptv-engine
+cargo run -p omniiptv-engine
 
 # 或指定配置
-RUST_LOG=info ./target/release/omni-iptv-engine --config config.toml
+RUST_LOG=info ./target/release/omniiptv-engine --config config.toml
 ```
 
 ### Docker 运行
