@@ -97,9 +97,18 @@ pub const HTML: &str = r##"<!DOCTYPE html>
   .logbox { max-height: 380px; overflow-y: auto; background: #0b1526;
     font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
     font-size: 11.5px; line-height: 1.55; padding: 6px 12px; }
-  .logline { white-space: pre-wrap; word-break: break-all; }
-  .lg-error { color: #fecaca; } .lg-warn { color: #fde68a; }
-  .lg-info { color: #cbd5e1; } .lg-debug { color: #94a3b8; } .lg-trace { color: #64748b; }
+  .logline { display: flex; gap: 8px; align-items: baseline; white-space: pre-wrap;
+    word-break: break-all; padding: 1px 0; }
+  .lg-ts { color: #64748b; font-size: 10.5px; flex: 0 0 auto; white-space: nowrap; }
+  .lg-badge { display: inline-block; min-width: 46px; text-align: center; flex: 0 0 auto;
+    border-radius: 4px; font-size: 10px; font-weight: 700; padding: 1px 4px; line-height: 1.5; }
+  .lg-mod { color: #93c5fd; flex: 0 0 auto; }
+  .lg-msg { color: #e2e8f0; flex: 1 1 auto; }
+  .lg-error .lg-msg { color: #fca5a5; } .lg-error .lg-badge { background: #7f1d1d; color: #fecaca; }
+  .lg-warn  .lg-msg { color: #fcd34d; } .lg-warn  .lg-badge { background: #713f12; color: #fde68a; }
+  .lg-info  .lg-msg { color: #e2e8f0; } .lg-info  .lg-badge { background: #1e3a8a; color: #bfdbfe; }
+  .lg-debug .lg-msg { color: #94a3b8; } .lg-debug .lg-badge { background: #334155; color: #cbd5e1; }
+  .lg-trace .lg-msg { color: #64748b; } .lg-trace .lg-badge { background: #1e293b; color: #64748b; }
   .logmeta { color: #64748b; font-size: 11px; padding: 6px 16px; border-top: 1px solid #1e293b;
     word-break: break-all; }
 </style>
@@ -161,28 +170,6 @@ pub const HTML: &str = r##"<!DOCTYPE html>
   </section>
 
   <section class="panel">
-    <h2>运行日志 <span class="count">tail [logging].dir</span>
-      <span class="right">等级为显示过滤 · 捕获级别取决于 config.toml [logging].level</span></h2>
-    <div class="logbar">
-      <select id="logFile" title="日志文件（默认最新）"></select>
-      <select id="logLevel" title="只显示 ≥ 该级别">
-        <option value="all">全部级别</option>
-        <option value="trace">TRACE</option>
-        <option value="debug">DEBUG</option>
-        <option value="info" selected>INFO</option>
-        <option value="warn">WARN</option>
-        <option value="error">ERROR</option>
-      </select>
-      <input type="text" id="logQ" placeholder="关键字过滤…" style="width:150px">
-      <button id="logClear" type="button">清屏</button>
-      <label class="chkLbl"><input type="checkbox" id="logFollow" checked> 自动滚动</label>
-      <button id="logBottom" type="button">回到底部</button>
-    </div>
-    <div id="logBox" class="logbox"><div class="empty">日志加载中…</div></div>
-    <div id="logMeta" class="logmeta"></div>
-  </section>
-
-  <section class="panel">
     <h2>播放客户端订阅 <span class="count" id="subCount"></span>
       <span class="right">容量: <span id="capTxt">-</span></span></h2>
     <table>
@@ -215,6 +202,28 @@ pub const HTML: &str = r##"<!DOCTYPE html>
     </table>
     <div id="srcEmpty" class="empty" style="display:none">暂无频道数据（可先通过 /console 导入 M3U）</div>
     <div class="counters"><span>完整频道与源管理请使用 <a href="/console" style="color:#60a5fa">/console 控制台</a></span></div>
+  </section>
+
+  <section class="panel">
+    <h2>运行日志 <span class="count">tail [logging].dir</span>
+      <span class="right">等级为显示过滤 · 捕获级别取决于 config.toml [logging].level</span></h2>
+    <div class="logbar">
+      <select id="logFile" title="日志文件（默认最新）"></select>
+      <select id="logLevel" title="只显示 ≥ 该级别">
+        <option value="all">全部级别</option>
+        <option value="trace">TRACE</option>
+        <option value="debug">DEBUG</option>
+        <option value="info" selected>INFO</option>
+        <option value="warn">WARN</option>
+        <option value="error">ERROR</option>
+      </select>
+      <input type="text" id="logQ" placeholder="关键字过滤…" style="width:150px">
+      <button id="logClear" type="button">清屏</button>
+      <label class="chkLbl"><input type="checkbox" id="logFollow" checked> 自动滚动</label>
+      <button id="logBottom" type="button">回到底部</button>
+    </div>
+    <div id="logBox" class="logbox"><div class="empty">日志加载中…</div></div>
+    <div id="logMeta" class="logmeta"></div>
   </section>
 
   <footer>数据每 2 秒刷新 · OmniIPTV Engine /api/diag</footer>
@@ -631,17 +640,40 @@ pub const HTML: &str = r##"<!DOCTYPE html>
   }
 
   // ---- log viewer: fetch + render ----
-  function logWeight(line) {
+  var LEVEL_NAMES = ["TRACE", "DEBUG", "INFO", "WARN", "ERROR"];
+
+  // Parse one log line (JSON or plain full/pretty) into structured parts so
+  // the viewer can lay out 时间 | 级别 | 模块 | 消息 like:
+  //   2026-09-05T19:22:07.243145Z  INFO omni_core_network::splice_server: msg
+  function parseLogLine(line) {
     try {
       var o = JSON.parse(line);
-      if (o && typeof o.level === "string") {
-        var l = o.level.toLowerCase();
-        if (LOG_WEIGHT[l] != null) return LOG_WEIGHT[l];
+      if (o && typeof o === "object") {
+        var w = LOG_WEIGHT[String(o.level || "").toLowerCase()] != null
+          ? LOG_WEIGHT[String(o.level || "").toLowerCase()] : 2;
+        var msg = "";
+        if (o.fields && typeof o.fields.message === "string") msg = o.fields.message;
+        else if (typeof o.message === "string") msg = o.message;
+        else if (o.fields) msg = JSON.stringify(o.fields);
+        return { w: w, ts: o.timestamp || "", mod: o.target || "", msg: msg, full: line };
       }
-    } catch (e) { /* not JSON (full/pretty format) */ }
-    var m = line.match(/\b(ERROR|WARN|INFO|DEBUG|TRACE)\b/);
-    if (m) { var lv = m[1].toLowerCase(); if (LOG_WEIGHT[lv] != null) return LOG_WEIGHT[lv]; }
-    return 2;
+    } catch (e) { /* not JSON */ }
+    // Plain "full" format: [ts] LEVEL target: message
+    var parts = line.split(/\s+/);
+    var li = -1;
+    for (var i = 0; i < Math.min(parts.length, 4); i++) {
+      var lv = (parts[i] || "").toUpperCase();
+      if (LOG_WEIGHT[lv.toLowerCase()] != null) { li = i; break; }
+    }
+    if (li < 0) return { w: 2, ts: "", mod: "", msg: line, full: line };
+    var w = LOG_WEIGHT[parts[li].toLowerCase()];
+    var ts = li === 1 ? parts[0] : "";
+    var rest = parts.slice(li + 1).join(" ");
+    var mod = "";
+    var msg = rest;
+    var ci = rest.indexOf(": ");
+    if (ci > 0) { mod = rest.slice(0, ci); msg = rest.slice(ci + 2); }
+    return { w: w, ts: ts, mod: mod, msg: msg, full: line };
   }
 
   function fetchLogs() {
@@ -692,13 +724,32 @@ pub const HTML: &str = r##"<!DOCTYPE html>
     var wasPinned = logPinned || (box.scrollTop + box.clientHeight >= box.scrollHeight - 24);
     var frag = document.createDocumentFragment();
     (tail.lines || []).forEach(function (line) {
-      var w = logWeight(line);
-      if (thr >= 0 && w < thr) return;
-      if (q && line.toLowerCase().indexOf(q) < 0) return;
-      var div = document.createElement("div");
-      div.className = "logline " + (LOG_CLS[w] || "lg-info");
-      div.textContent = line;
-      frag.appendChild(div);
+      var p = parseLogLine(line);
+      if (thr >= 0 && p.w < thr) return;
+      if (q && p.full.toLowerCase().indexOf(q) < 0) return;
+      var row = document.createElement("div");
+      row.className = "logline " + (LOG_CLS[p.w] || "lg-info");
+      if (p.ts) {
+        var tEl = document.createElement("span");
+        tEl.className = "lg-ts";
+        tEl.textContent = p.ts;
+        row.appendChild(tEl);
+      }
+      var bEl = document.createElement("span");
+      bEl.className = "lg-badge";
+      bEl.textContent = LEVEL_NAMES[p.w] || "INFO";
+      row.appendChild(bEl);
+      if (p.mod) {
+        var moEl = document.createElement("span");
+        moEl.className = "lg-mod";
+        moEl.textContent = p.mod + ":";
+        row.appendChild(moEl);
+      }
+      var mEl = document.createElement("span");
+      mEl.className = "lg-msg";
+      mEl.textContent = p.msg || p.full;
+      row.appendChild(mEl);
+      frag.appendChild(row);
       shown++;
     });
     box.innerHTML = "";
