@@ -106,6 +106,23 @@ pub const HTML: &str = r##"<!DOCTYPE html>
   .chan-meta { color: #64748b; font-size: 12px; margin-top: 2px; }
   .chan-ops { display: flex; gap: 8px; padding: 6px 16px 10px; border-top: 1px solid #111c2f; flex-wrap: wrap; }
   td.src-col { min-width: 220px; max-width: 380px; }
+  .flow { display: grid; grid-template-columns: repeat(3, 1fr); gap: 12px; margin: 14px 0 0; }
+  .flow-col { background: #0b1526; border: 1px solid #1e293b; border-radius: 10px; padding: 14px; display: flex; flex-direction: column; gap: 0; }
+  .flow-head { display: flex; align-items: center; gap: 8px; margin-bottom: 10px; }
+  .flow-icon { width: 36px; height: 36px; border-radius: 8px; display: flex; align-items: center; justify-content: center; font-size: 18px; flex: 0 0 auto; }
+  .flow-icon.mc { background: #1e3a5f; }
+  .flow-icon.uc { background: #3b1e5f; }
+  .flow-icon.ts { background: #1e3f2a; }
+  .flow-title { font-size: 13px; font-weight: 700; color: #e2e8f0; }
+  .flow-sub { font-size: 11px; color: #64748b; margin-top: 1px; }
+  .flow-steps { display: flex; flex-direction: column; gap: 4px; margin: 6px 0 8px; }
+  .flow-step { display: flex; align-items: center; gap: 6px; font-size: 12px; color: #94a3b8; padding: 4px 8px; background: #0f172a; border-radius: 5px; }
+  .flow-step b { color: #60a5fa; font-weight: 500; }
+  .flow-arrow { text-align: center; font-size: 11px; color: #334155; padding: 2px 0; }
+  .flow-out { font-size: 12px; color: #cbd5e1; background: #1e293b; border-radius: 6px; padding: 6px 10px; text-align: center; }
+  .flow-out span { color: #86efac; font-family: ui-monospace, Menlo, Consolas, monospace; }
+  .flow-note { font-size: 11px; color: #475569; margin-top: 6px; text-align: center; }
+  .flow-hint { font-size: 11px; color: #475569; margin-top: 8px; text-align: center; border-top: 1px solid #1e293b; padding-top: 8px; }
   .logo-img { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: contain; }
   .logo-letter { color: #94a3b8; font-size: 18px; font-weight: 700; }
   .grp-badge { color: #60a5fa; font-size: 12px; margin-left: 6px; }
@@ -155,6 +172,71 @@ pub const HTML: &str = r##"<!DOCTYPE html>
         <span>无源目标拒绝: <b id="oPolRej">0</b></span>
         <span>慢客户端丢弃: <b id="oDrop">0</b></span>
         <span>IGMP 续订: <b id="oRefresh">0</b></span>
+      </div>
+    </div>
+    <div class="flow">
+      <!-- 组播列 -->
+      <div class="flow-col">
+        <div class="flow-head">
+          <div class="flow-icon mc">📡</div>
+          <div>
+            <div class="flow-title">组播 UDP</div>
+            <div class="flow-sub">RTP/UDP Multicast</div>
+          </div>
+        </div>
+        <div class="flow-steps">
+          <div class="flow-step">📥 <b>IGMP Join</b> — 加入组播组</div>
+          <div class="flow-arrow">↓</div>
+          <div class="flow-step">📦 <b>Jitter Buffer</b> — RTP 乱序重排</div>
+          <div class="flow-arrow">↓</div>
+          <div class="flow-step">🔧 <b>FEC</b> — SMPTE 2022-1 前向纠错</div>
+          <div class="flow-arrow">↓</div>
+          <div class="flow-step">⚡ <b>FCC Burst</b> — GOP 环形缓存快切</div>
+          <div class="flow-arrow">↓</div>
+          <div class="flow-step">🔄 <b>Failover</b> — 多源熔断自动切换</div>
+          <div class="flow-arrow">↓</div>
+          <div class="flow-step">🚪 <b>Source Policy</b> — 同频道准入过滤</div>
+        </div>
+        <div class="flow-out">输出 → <span>/rtp/IP:PORT</span></div>
+        <div class="flow-hint">IGMP 续订 · 302 重定向备份源</div>
+      </div>
+      <!-- 单播列 -->
+      <div class="flow-col">
+        <div class="flow-head">
+          <div class="flow-icon uc">🌐</div>
+          <div>
+            <div class="flow-title">单播代理</div>
+            <div class="flow-sub">HTTP / RTSP / HTTP</div>
+          </div>
+        </div>
+        <div class="flow-steps">
+          <div class="flow-step">📥 <b>HTTP Proxy</b> — 转发 HTTP 上游</div>
+          <div class="flow-arrow">↓</div>
+          <div class="flow-step">📥 <b>RTSP Proxy</b> — 透传 RTSP 流</div>
+          <div class="flow-arrow">↓</div>
+          <div class="flow-step">🛡️ <b>Failover</b> — 多源熔断自动切换</div>
+        </div>
+        <div class="flow-out">输出 → <span>/http/*</span> 或 <span>/rtsp/*</span></div>
+        <div class="flow-hint">无需 IGMP，直接透传协议</div>
+      </div>
+      <!-- 时移列 -->
+      <div class="flow-col">
+        <div class="flow-head">
+          <div class="flow-icon ts">⏪</div>
+          <div>
+            <div class="flow-title">时移回看</div>
+            <div class="flow-sub">Time-Shift Replay</div>
+          </div>
+        </div>
+        <div class="flow-steps">
+          <div class="flow-step">🌐 <b>HTTP 模板</b> — 运营商回看服务器</div>
+          <div class="flow-arrow">↓ (优先)</div>
+          <div class="flow-step">📺 <b>RTSP 桥接</b> — 录制服务器回看</div>
+          <div class="flow-arrow">↓ (备选)</div>
+          <div class="flow-step">💾 <b>SSD 本地滚动</b> — 本地录制兜底</div>
+        </div>
+        <div class="flow-out">输出 → <span>/stream/:id</span></div>
+        <div class="flow-hint">运营商 HTTP 模板优先，本地 SSD 兜底</div>
       </div>
     </div>
     <p class="note">
