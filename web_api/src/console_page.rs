@@ -527,16 +527,17 @@ pub const HTML: &str = r##"<!DOCTYPE html>
         <div class="setting" style="border-top:1px solid #1e293b">
           <div>
             <div class="s-name">组播接口</div>
-            <div class="note">选择<b>运行引擎的设备</b>上的组播入接口（列表来自 GET /api/network/interfaces，即本机
-              sysfs）。通常选组播源所在侧接口（WAN 上行口），而非 br-lan。置空 = 保持文件现状；频道 URL 的
-              rtp://&lt;iface&gt;@ 前缀会覆盖。</div>
+            <div class="note">选择<b>运行引擎的设备</b>上的组播入接口（下拉列表来自 GET /api/network/interfaces，
+              即本机 sysfs；点击即可列出全部本机接口）。通常选组播源所在侧接口（WAN 上行口），而非 br-lan。
+              留空 = 保持文件现状；频道 URL 的 rtp://&lt;iface&gt;@ 前缀会覆盖。</div>
           </div>
           <div class="row" style="gap:8px;flex-wrap:wrap">
-            <input type="text" id="netIface" list="netIfaceList" spellcheck="false" placeholder="（默认 / 不修改）"
-              style="width:220px;background:#0b1526;color:#e2e8f0;border:1px solid #334155;border-radius:6px;padding:7px 10px">
+            <select id="netIface" title="选择本机组播入接口；留空 = 保持文件现状"
+              style="max-width:320px;background:#0b1526;color:#e2e8f0;border:1px solid #334155;border-radius:6px;padding:7px 10px">
+              <option value="">（默认 / 不修改）</option>
+            </select>
             <span id="netIfaceHint" class="note">接口列表加载中…</span>
           </div>
-          <datalist id="netIfaceList"></datalist>
         </div>
         <div class="setting" style="border-top:1px solid #1e293b">
           <div>
@@ -1413,6 +1414,31 @@ pub const HTML: &str = r##"<!DOCTYPE html>
   }
 
   // ---------- server/network structured editor (writes config.toml) ----------
+  // Multicast-interface picker: native <select> over GET /api/network/interfaces.
+  // A native select lists every host interface on click — a datalist only
+  // suggested matches after typing, which hid all but the pre-filled value.
+  var netIfaceVal = ""; // last known configured/selected value ('' = keep file)
+
+  function ensureNetIfaceOption(name) {
+    if (!name) return;
+    var sel = $("netIface");
+    for (var i = 0; i < sel.options.length; i++) {
+      if (sel.options[i].value === name) return;
+    }
+    // Keep a value from the config file selectable even when it is not in the
+    // current enumeration (hotplug / stale file); the backend re-validates.
+    var o = document.createElement("option");
+    o.value = name;
+    o.textContent = name + "（不在当前列表，保存时后端校验）";
+    sel.appendChild(o);
+  }
+
+  function netIfaceSet(v) {
+    netIfaceVal = v || "";
+    ensureNetIfaceOption(netIfaceVal);
+    $("netIface").value = netIfaceVal;
+  }
+
   function loadNetIfaces() {
     var hint = $("netIfaceHint");
     fetch("/api/network/interfaces", { cache: "no-store" })
@@ -1420,25 +1446,30 @@ pub const HTML: &str = r##"<!DOCTYPE html>
       .then(function (j) {
         if (!j || j.success !== true) throw new Error((j && j.error) || "读取失败");
         var d = j.data || {};
-        var dl = $("netIfaceList");
-        dl.innerHTML = "";
+        var sel = $("netIface");
         var list = d.interfaces || [];
+        // Keep the first placeholder option; drop previously filled entries.
+        while (sel.options.length > 1) sel.remove(sel.options.length - 1);
         list.forEach(function (i) {
           var o = document.createElement("option");
           o.value = i.name;
-          var badges = [];
-          if (!i.up) badges.push("down");
-          if (i.loopback) badges.push("lo");
-          else if (i.multicast) badges.push("mcast");
-          o.label = i.name + " — " + (i.up ? "up" : "down") + (i.loopback ? " loopback" : "") + (i.multicast ? " mcast" : "") + " (" + (i.kind || "?") + ")";
-          dl.appendChild(o);
+          o.textContent = i.name + " — " + (i.up ? "up" : "down") +
+            (i.loopback ? " · loopback" : (i.multicast ? " · mcast" : "")) +
+            " · " + (i.kind || "?");
+          sel.appendChild(o);
         });
-        hint.textContent = d.platform === "linux"
-          ? (list.length ? list.length + " 个接口可下拉（up/mcast/类型提示）" : "未发现接口（/sys/class/net 不可读？可手输，保存时校验）")
-          : "接口枚举不可用（非 Linux），可手输，保存时后端校验";
+        if (d.platform === "linux") {
+          hint.textContent = list.length
+            ? list.length + " 个接口可下拉（up/mcast/类型提示）；留空=不修改"
+            : "未发现接口（/sys/class/net 不可读？可留空不修改）";
+        } else {
+          hint.textContent = "接口枚举不可用（非 Linux）：仅“（默认 / 不修改）”，可直接在配置文件管理中编辑";
+        }
+        // Restore the configured/selected value after repopulating.
+        netIfaceSet(netIfaceVal);
       })
       .catch(function () {
-        hint.textContent = "接口列表不可用（可手输，保存时后端校验存在性）";
+        hint.textContent = "接口列表不可用（可留空不修改，或直接在配置文件管理中编辑）";
       });
   }
 
@@ -1453,7 +1484,7 @@ pub const HTML: &str = r##"<!DOCTYPE html>
         $("netPort").value = sv.port != null ? sv.port : "";
         $("netTtl").value = nw.multicast_ttl != null ? nw.multicast_ttl : "";
         $("netRcv").value = nw.multicast_recv_buffer_mb != null ? nw.multicast_recv_buffer_mb : "";
-        $("netIface").value = nw.multicast_interface || "";
+        netIfaceSet(nw.multicast_interface || "");
         $("netLeave").value = nw.igmp_leave_delay_ms != null ? nw.igmp_leave_delay_ms : "";
         $("netMaxCh").value = nw.max_channels != null ? nw.max_channels : "";
         $("netMaxSub").value = nw.max_subscriptions != null ? nw.max_subscriptions : "";
@@ -1488,10 +1519,11 @@ pub const HTML: &str = r##"<!DOCTYPE html>
     if (!num("netLeave", fields.network, "igmp_leave_delay_ms")) return;
     var iface = $("netIface").value.trim();
     if (iface !== "") {
-      // Warn (not block) when typing a name outside the enumerated list —
-      // the backend re-validates existence before saving.
-      var known = $("netIfaceList").querySelector('option[value="' + iface + '"]');
-      if (!known) {
+      // Options come from the live enumeration; an entry carrying the
+      // "不在当前列表" marker is a config value kept from the file for
+      // round-tripping — the backend re-validates existence before saving.
+      var opt = $("netIface").querySelector('option[value="' + iface + '"]');
+      if (opt && opt.textContent.indexOf("不在当前列表") >= 0) {
         el.className = "result ok";
         el.textContent = "接口 \"" + iface + "\" 不在本机接口列表里，保存时后端会再次校验存在性…";
       }
