@@ -42,6 +42,9 @@ struct Prev {
     bytes: u64,
     streak: u32,
     bad_persisted: bool,
+    /// Whether an ok marker was already written for this streaming session
+    /// (so sustained traffic does not rewrite the row every poll).
+    ok_written: bool,
 }
 
 struct WatchdogInner {
@@ -54,8 +57,9 @@ struct WatchdogInner {
 enum Action {
     /// Persist a bad verdict for (channel, source index). idx resolved later.
     PersistBad { cid: u32, addr: SourceAddr, kind: &'static str },
-    /// Clear a previously persisted bad verdict.
-    Clear { cid: u32, addr: SourceAddr },
+    /// Real data is flowing again (or for the first time this session):
+    /// write/refresh the ok marker (clears any previous bad verdict too).
+    MarkOk { cid: u32, addr: SourceAddr },
     /// Switch the channel to its next available source and kick old viewers.
     Switch { cid: u32, old: Option<SourceAddr> },
 }
@@ -130,16 +134,21 @@ async fn tick(
             let resolved = policy.resolve_channel(addr);
 
             if grew {
-                if entry.bad_persisted {
+                // Actual data is being delivered to viewers. Mark the source
+                // ok once per streaming session (covers external players too:
+                // the engine observes their traffic and updates the badge,
+                // without needing the in-page player report).
+                if entry.bad_persisted || !entry.ok_written {
                     entry.bad_persisted = false;
+                    entry.ok_written = true;
                     if let Some((cid, _)) = resolved {
-                        actions.push(Action::Clear { cid, addr });
+                        actions.push(Action::MarkOk { cid, addr });
                     }
                 }
                 entry.streak = 0;
                 continue;
             }
-
+            entry.ok_written = false; // next data resume should re-mark ok
             entry.streak = entry.streak.saturating_add(1);
             if entry.streak < NO_DATA_POLLS {
                 continue;
@@ -182,9 +191,9 @@ async fn tick(
                     persist_verdict(db, cid, i, kind).await;
                 }
             }
-            Action::Clear { cid, addr } => {
+            Action::MarkOk { cid, addr } => {
                 if let Some(i) = source_index_of(cm, cid, addr).await {
-                    clear_verdict(db, cid, i).await;
+                    mark_ok(db, cid, i).await;
                 }
             }
             Action::Switch { cid, old } => {
@@ -250,16 +259,16 @@ async fn persist_verdict(db: &Pool<Sqlite>, cid: u32, idx: u32, state: &str) {
     .await;
 }
 
-async fn clear_verdict(db: &Pool<Sqlite>, cid: u32, idx: u32) {
-    // Data resumed on this source: clear the bad data verdict AND promote the
-    // play marker to ok (server-side evidence the source now delivers) so the
-    // console flips to 正常 even if the player's own report was missed.
+/// Write/refresh the ok marker for one source. Clears any previous bad
+/// verdict at the same time (server-side evidence the source delivers).
+async fn mark_ok(db: &Pool<Sqlite>, cid: u32, idx: u32) {
     let now = now_ms();
     let _ = sqlx::query(
-        "UPDATE channel_source_status
-            SET data_state = 'ok', data_at_ms = ?3,
-                ok = 1, err = NULL, at_ms = ?3
-          WHERE channel_id = ?1 AND source_index = ?2",
+        "INSERT INTO channel_source_status (channel_id, source_index, ok, err, at_ms, data_state, data_at_ms)
+         VALUES (?1, ?2, 1, NULL, ?3, 'ok', ?3)
+         ON CONFLICT(channel_id, source_index)
+         DO UPDATE SET ok = 1, err = NULL, at_ms = excluded.at_ms,
+                       data_state = 'ok', data_at_ms = excluded.data_at_ms",
     )
     .bind(cid as i64)
     .bind(idx as i64)

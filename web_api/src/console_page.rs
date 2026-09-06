@@ -199,7 +199,7 @@ pub const HTML: &str = r##"<!DOCTYPE html>
       <div class="card"><div class="lbl">已加入组播</div><div class="val" id="oMc">-</div><div class="hint">IGMP 上游通道</div></div>
       <div class="card"><div class="lbl">WS 控制台 / DB</div><div class="val" id="oWs">-</div><div class="hint" id="oDb">-</div></div>
       <div class="card"><div class="lbl">源准入重定向</div><div class="val" id="oPol">-</div><div class="hint" id="oPolHint">备份源被302到当前源</div></div>
-      <div class="card"><div class="lbl">无数据源</div><div class="val" id="oNoData">0</div><div class="hint">正在观看但 ≥2 轮无流量</div></div>
+      <div class="card"><div class="lbl">无数据源</div><div class="val" id="oNoData">0</div><div class="hint">服务端判定：观看中无流量</div></div>
     </div>
     <div class="panel">
       <div class="counters">
@@ -422,11 +422,14 @@ pub const HTML: &str = r##"<!DOCTYPE html>
     return m + "分";
   }
   function healthBadge(h) {
-    if (h === "healthy") return '<span class="badge b-green">Healthy</span>';
+    // health metadata is never actually maintained at runtime — drop the
+    // always-true "Healthy" marker; only real signals (play / data verdicts)
+    // are shown.
+    if (h === "healthy") return "";
     if (h === "failed") return '<span class="badge b-red">Failed</span>';
     if (h && typeof h.degraded === "number")
       return '<span class="badge b-amber">Degraded ' + (h.degraded * 100).toFixed(1) + "%</span>";
-    return '<span class="badge b-gray">?</span>';
+    return "";
   }
   // Play-result badge: reflects the LAST actual play attempt from the console
   // (persisted in DB). Real playback is the only trustworthy signal.
@@ -442,17 +445,17 @@ pub const HTML: &str = r##"<!DOCTYPE html>
     return '<span class="badge b-red" title="' + esc(st.err || "播放失败") + '">播放失败 ' +
       fmtClock(st.at_ms) + "</span>";
   }
-  // Persisted no-data/stalled history (server watchdog verdict, DB-backed).
-  // Shown when the group is not currently live, so a drained channel or a
-  // restart still reveals "this source had no data" instead of "未播放".
-  function dataHistBadge(st, live) {
-    if (live || !st) return "";
+  // Server-persisted no-data/stalled verdict (single authority). Shows while
+  // the group is live too, so a red 无数据 appears as soon as the watchdog
+  // records it (≈6 s) rather than relying on a client-side guess.
+  function dataHistBadge(st) {
+    if (!st) return "";
     if (st.state !== "nodata" && st.state !== "stalled") return "";
     var red = st.state === "nodata";
-    var lbl = red ? "曾无数据" : "曾停滞";
+    var lbl = red ? "无数据" : "停滞";
     var t = st.at_ms ? fmtClock(st.at_ms) : "";
     return ' <span class="badge ' + (red ? "b-red" : "b-amber") + '" title="' + lbl +
-      " " + t + '（服务端判定，已落盘，断开后仍保留）">' + lbl + " " + t + "</span>";
+      " " + t + '（服务端判定，已落盘）">' + lbl + " " + t + "</span>";
   }
 
   function setConn(ok) {
@@ -495,8 +498,18 @@ pub const HTML: &str = r##"<!DOCTYPE html>
     $("oRefresh").textContent = ctr.join_refreshes_total || 0;
     var nd = $("oNoData");
     if (nd) {
-      nd.textContent = liveNoData || 0;
-      nd.parentNode.classList.toggle("warn", (liveNoData || 0) > 0);
+      // Count sources currently being watched whose server verdict is bad.
+      var bad = 0;
+      chans.forEach(function (c) {
+        (c.sources || []).forEach(function (s) {
+          var st = s.data_status;
+          if (!st || (st.state !== "nodata" && st.state !== "stalled")) return;
+          var a = srcAddr(s.url);
+          if (a && liveNow[a]) bad++;
+        });
+      });
+      nd.textContent = bad;
+      nd.parentNode.classList.toggle("warn", bad > 0);
     }
   }
 
@@ -526,20 +539,19 @@ pub const HTML: &str = r##"<!DOCTYPE html>
   var sel = {};         // channel id -> 1 (checked)
   var curPageIds = [];  // channel ids rendered on the current page
 
-  // ---- per-source live (no-data) tracking ----
-  // Only multicast (rtp) sources appear in the streaming registry, so http/rtsp
-  // sources never get a live badge — their only signal is the play_status.
+  // ---- per-source live tracking ----
+  // Only multicast (rtp) sources appear in the streaming registry. The engine
+  // watchdog is the authority for 无数据/停滞 (persisted in data_status); the
+  // client only computes the green 直播中 badge from real byte/packet growth,
+  // so there is exactly ONE no-data verdict (server) instead of two racing
+  // implementations.
   var livePrev = {};
-  var liveNow = {};     // "ip:port" -> { v, mode, grew, had, streak, pps, kbps }
-  var liveNoData = 0;   // watched groups with no growth for >= 2 polls
+  var liveNow = {}; // "ip:port" -> { v, grew, pps, kbps }
 
-  // Update live state from the current diag snapshot. Must run once per poll
-  // (call it from loadDiag, not from each renderer, so streaks stay honest).
   function refreshLive() {
     var groups = (diag && diag.streaming && diag.streaming.channels) || [];
     var seen = {};
     var now = Date.now();
-    var noData = 0;
     groups.forEach(function (sg) {
       var key = sg.multicast_ip + ":" + sg.port;
       var v = (sg.subscribers || []).length;
@@ -547,24 +559,18 @@ pub const HTML: &str = r##"<!DOCTYPE html>
       var bt = sg.bytes_total || 0;
       var p = livePrev[key];
       var grew = !!p && (pk > p.packets || bt > p.bytes);
-      var had = (!!p && p.had) || bt > 0 || pk > 0 || (sg.mode && sg.mode !== "unknown");
-      var streak = 0;
-      if (v > 0 && p) streak = grew ? 0 : (p.streak || 0) + 1;
-      livePrev[key] = { packets: pk, bytes: bt, had: had, streak: streak, ts: now };
+      livePrev[key] = { packets: pk, bytes: bt, ts: now };
       if (v > 0) {
         seen[key] = 1;
         var dt = p && p.ts ? (now - p.ts) / 1000 : 0;
         var pps = p && dt > 0 ? Math.max(0, (pk - p.packets) / dt) : 0;
         var kbps = p && dt > 0 ? Math.max(0, (bt - p.bytes) * 8 / 1000 / dt) : 0;
-        liveNow[key] = { v: v, mode: sg.mode || "", grew: grew, had: had,
-                         streak: streak, pps: pps, kbps: kbps };
-        if (streak >= 2) noData++;
+        liveNow[key] = { v: v, grew: grew, pps: pps, kbps: kbps };
       } else {
         delete liveNow[key];
       }
     });
     Object.keys(livePrev).forEach(function (k) { if (!seen[k]) delete livePrev[k]; });
-    liveNoData = noData;
   }
 
   function fmtRateKbps(k) {
@@ -572,21 +578,13 @@ pub const HTML: &str = r##"<!DOCTYPE html>
     return Math.max(0, Math.round(k)) + " kbps";
   }
 
-  // Live badge for one source row (empty string when the group is not active).
+  // Live badge: green only when bytes/packets are actually growing. The red
+  // 无数据 / amber 停滞 verdicts come exclusively from the server data_status.
   function liveBadge(key) {
     var st = key ? liveNow[key] : null;
-    if (!st) return "";
-    if (st.grew) {
-      return ' <span class="badge b-green" title="mode ' + st.mode + " · " +
-        st.pps.toFixed(0) + " pps · " + fmtRateKbps(st.kbps) + '">直播中</span>';
-    }
-    if (st.streak >= 2) {
-      return st.had
-        ? ' <span class="badge b-amber" title="曾有数据，现 ' + st.streak + ' 轮无增长">播放停滞</span>'
-        : ' <span class="badge b-red" title="join 成功但未收到数据（mode=' +
-          (st.mode || "?") + ' · 0 包）">无数据</span>';
-    }
-    return ' <span class="badge b-gray">等待数据…</span>';
+    if (!st || !st.grew) return "";
+    return ' <span class="badge b-green" title="' + st.pps.toFixed(0) +
+      " pps · " + fmtRateKbps(st.kbps) + '">直播中</span>';
   }
 
   // Live viewing sessions that belong to logical channel `chId`, matched via
@@ -818,7 +816,7 @@ pub const HTML: &str = r##"<!DOCTYPE html>
           ' style="display:' + (show ? "" : "none") + '">' +
           "<td>" + (active ? '<span class="badge b-blue">当前源 ' + (i + 1) + "</span>" : "源 " + (i + 1)) + watch + "</td>" +
           "<td>" + healthBadge(s.health) + " " + playBadge(s.play_status) +
-            liveBadge(akey) + dataHistBadge(s.data_status, !!liveNow[akey]) + "</td>" +
+            liveBadge(akey) + dataHistBadge(s.data_status) + "</td>" +
           '<td class="src-col"><span class="src-url">' + esc(s.url || "") + "</span>" +
           (srcs.length > 1
             ? ' <button class="rm-src" data-idx="' + i + '" type="button" title="从该频道移除本源">✕ 删源</button>'
