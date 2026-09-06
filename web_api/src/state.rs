@@ -5,7 +5,9 @@
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
 use tokio::sync::RwLock;
-use omni_core_logic::channel_manager::{FailoverOrchestrator, Channel, ChannelSource, SourceHealth, WatchdogTunables};
+use omni_core_logic::channel_manager::{
+    Channel, ChannelSource, FailoverConfig, FailoverOrchestrator, SourceHealth, WatchdogTunables,
+};
 use omni_core_logic::epg_matcher::EpgMatcher;
 use omni_core_logic::settings::Settings;
 use omni_core_logic::timeshift::TimeshiftRouter;
@@ -118,6 +120,10 @@ pub struct AppState {
     /// `PUT /api/settings` with a `watchdog` object; *not* persisted — a
     /// restart reverts to the `[failover.watchdog]` config values).
     pub watchdog_tunables: Arc<RwLock<WatchdogTunables>>,
+    /// Live failover tunables (switch cooldown + circuit breaker params),
+    /// shared with the channel manager; runtime-adjustable via
+    /// `PUT /api/settings` with a `failover` object (not persisted).
+    pub failover_runtime: Arc<std::sync::RwLock<FailoverConfig>>,
     /// Connected WebSocket console clients.
     pub ws_connections: Arc<AtomicUsize>,
     /// Public address the engine is listening on.
@@ -183,6 +189,10 @@ impl AppState {
         // (defaults equal the previously hard-coded 2000 ms / 3 polls / 30 s).
         let watchdog_tunables = Arc::new(RwLock::new(settings.failover.watchdog.clone()));
 
+        // Shared handle to the channel manager's live failover configuration
+        // (breaker params + switch cooldown), used by PUT /api/settings.
+        let failover_runtime = channel_manager.read().await.runtime_handle();
+
         let state = Self {
             db,
             settings,
@@ -193,6 +203,7 @@ impl AppState {
             source_policy,
             app_settings,
             watchdog_tunables: Arc::clone(&watchdog_tunables),
+            failover_runtime,
             ws_connections: Arc::new(AtomicUsize::new(0)),
             public_addr,
             start_time: std::time::Instant::now(),

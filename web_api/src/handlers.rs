@@ -1644,11 +1644,13 @@ pub async fn get_settings(State(state): State<Arc<AppState>>) -> impl IntoRespon
 /// PUT /api/settings - Update runtime settings.
 ///
 /// Accepts a JSON object with any of the supported keys, e.g.
-/// `{"source_policy_enabled": false}`, `{"import_group_enabled": true}` or a
-/// watchdog tunables update `{"watchdog":{"poll_interval_ms":1000,...}}`.
+/// `{"source_policy_enabled": false}`, `{"import_group_enabled": true}`,
+/// a watchdog tunables update `{"watchdog":{"poll_interval_ms":1000,...}}` or
+/// a failover tunables update
+/// `{"failover":{"switch_cooldown_ms":500,"circuit_breaker_max_failures":5,...}}`.
 /// The three boolean toggles are persisted to the DB (survive restarts); the
-/// `watchdog` tunables are **process-local** — they take effect immediately
-/// but a restart reverts them to the `[failover.watchdog]` config file values.
+/// `watchdog` and `failover` tunables are **process-local** — they take effect
+/// immediately but a restart reverts them to the config file values.
 pub async fn update_settings(
     State(state): State<Arc<AppState>>,
     Json(payload): Json<Value>,
@@ -1760,10 +1762,94 @@ pub async fn update_settings(
         }
     }
 
+    // Runtime-adjustable failover tunables (switch cooldown + circuit breaker).
+    // Process-local like watchdog: takes effect immediately (including on
+    // already-registered channels via refresh_breaker_params) and a restart
+    // reverts to the [failover] config file values.
+    if let Some(f) = payload.get("failover") {
+        let obj = match f.as_object() {
+            Some(o) => o,
+            None => {
+                return ApiResponse::<Value>::error_with_status(
+                    StatusCode::BAD_REQUEST,
+                    "\"failover\" must be an object with switch_cooldown_ms / circuit_breaker_max_failures / circuit_breaker_cooldown_secs",
+                )
+                .into_response();
+            }
+        };
+        let mut next = state
+            .failover_runtime
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        let mut touched = false;
+
+        if let Some(v) = obj.get("switch_cooldown_ms").and_then(|x| x.as_u64()) {
+            if !(100..=3_600_000).contains(&v) {
+                return ApiResponse::<Value>::error_with_status(
+                    StatusCode::BAD_REQUEST,
+                    "failover.switch_cooldown_ms must be between 100 and 3600000 (ms)",
+                )
+                .into_response();
+            }
+            next.switch_cooldown_ms = v;
+            touched = true;
+        }
+        if let Some(v) = obj
+            .get("circuit_breaker_max_failures")
+            .and_then(|x| x.as_u64())
+        {
+            if !(1..=100).contains(&v) {
+                return ApiResponse::<Value>::error_with_status(
+                    StatusCode::BAD_REQUEST,
+                    "failover.circuit_breaker_max_failures must be between 1 and 100",
+                )
+                .into_response();
+            }
+            next.circuit_breaker_max_failures = v as u32;
+            touched = true;
+        }
+        if let Some(v) = obj
+            .get("circuit_breaker_cooldown_secs")
+            .and_then(|x| x.as_u64())
+        {
+            if !(1..=86400).contains(&v) {
+                return ApiResponse::<Value>::error_with_status(
+                    StatusCode::BAD_REQUEST,
+                    "failover.circuit_breaker_cooldown_secs must be between 1 and 86400",
+                )
+                .into_response();
+            }
+            next.circuit_breaker_cooldown_secs = v;
+            touched = true;
+        }
+
+        if touched {
+            *state
+                .failover_runtime
+                .write()
+                .unwrap_or_else(|e| e.into_inner()) = next;
+            // Existing per-channel breakers pick up the new parameters too.
+            state
+                .channel_manager
+                .write()
+                .await
+                .refresh_breaker_params()
+                .await;
+            changed = true;
+        } else {
+            return ApiResponse::<Value>::error_with_status(
+                StatusCode::BAD_REQUEST,
+                "failover object provided without any supported field",
+            )
+            .into_response();
+        }
+    }
+
     if !changed {
         return ApiResponse::<Value>::error_with_status(
             StatusCode::BAD_REQUEST,
-            "No supported setting provided (source_policy_enabled / import_group_enabled / source_follow_enabled / watchdog)",
+            "No supported setting provided (source_policy_enabled / import_group_enabled / source_follow_enabled / watchdog / failover)",
         )
         .into_response();
     }
@@ -1774,6 +1860,10 @@ pub async fn update_settings(
 /// Build the current settings payload.
 async fn settings_json(state: &Arc<AppState>) -> Value {
     let wd = state.watchdog_tunables.read().await;
+    let fo = state
+        .failover_runtime
+        .read()
+        .unwrap_or_else(|e| e.into_inner());
     json!({
         "source_policy_enabled": state.app_settings.is_source_policy_enabled(),
         "import_group_enabled": state.app_settings.is_import_group_enabled(),
@@ -1782,6 +1872,11 @@ async fn settings_json(state: &Arc<AppState>) -> Value {
             "poll_interval_ms": wd.poll_interval_ms,
             "no_data_polls": wd.no_data_polls,
             "switch_cooldown_ms": wd.switch_cooldown_ms,
+        },
+        "failover": {
+            "switch_cooldown_ms": fo.switch_cooldown_ms,
+            "circuit_breaker_max_failures": fo.circuit_breaker_max_failures,
+            "circuit_breaker_cooldown_secs": fo.circuit_breaker_cooldown_secs,
         },
     })
 }

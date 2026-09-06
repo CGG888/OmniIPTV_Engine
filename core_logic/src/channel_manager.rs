@@ -9,7 +9,7 @@
 //! - Circuit breaker: 3 failures / 5 minutes cooldown
 
 use std::net::Ipv4Addr;
-use std::sync::Arc;
+use std::sync::{Arc, RwLock as StdRwLock};
 use std::time::{Duration, Instant};
 use tokio::sync::{watch, RwLock};
 use tracing::{info, warn, error};
@@ -189,6 +189,14 @@ impl CircuitBreaker {
         self.is_open = false;
     }
 
+    /// Update cooldown/threshold parameters in place (runtime adjustable via
+    /// `PUT /api/settings`). Failure count and last-failure time are kept; an
+    /// already-open breaker stays open until its (new) cooldown elapses.
+    pub fn set_params(&mut self, cooldown_secs: u64, max_failures: u32) {
+        self.cooldown = Duration::from_secs(cooldown_secs);
+        self.max_failures = max_failures;
+    }
+
     pub fn is_open(&self) -> bool {
         if self.is_open {
             if let Some(last_failure) = self.last_failure_time {
@@ -296,7 +304,10 @@ impl Default for WatchdogTunables {
 pub struct FailoverOrchestrator {
     channels: RwLock<Vec<Channel>>,
     circuit_breakers: RwLock<std::collections::HashMap<u32, CircuitBreaker>>,
-    config: FailoverConfig,
+    /// Shared, runtime-adjustable failover configuration (breaker params and
+    /// switch cooldown can be changed online via `PUT /api/settings`; the
+    /// handle is exposed through [`Self::runtime_handle`]).
+    config: Arc<StdRwLock<FailoverConfig>>,
     shutdown_tx: watch::Sender<()>,
 }
 
@@ -306,17 +317,32 @@ impl FailoverOrchestrator {
         Self {
             channels: RwLock::new(Vec::new()),
             circuit_breakers: RwLock::new(std::collections::HashMap::new()),
-            config,
+            config: Arc::new(StdRwLock::new(config)),
             shutdown_tx,
         }
     }
 
+    /// Shared handle to the live failover configuration (used by the web API
+    /// to adjust breaker/switch parameters at runtime).
+    pub fn runtime_handle(&self) -> Arc<StdRwLock<FailoverConfig>> {
+        Arc::clone(&self.config)
+    }
+
     pub async fn add_channel(&self, channel: Channel) {
         let channel_id = channel.id;
+        // Read current breaker tunables up-front (never hold the std lock
+        // across an await).
+        let (breaker_cooldown_secs, breaker_max_failures) = {
+            let g = self.config.read().unwrap_or_else(|e| e.into_inner());
+            (
+                g.circuit_breaker_cooldown_secs,
+                g.circuit_breaker_max_failures,
+            )
+        };
         self.channels.write().await.push(channel);
         self.circuit_breakers.write().await.insert(
             channel_id,
-            CircuitBreaker::new(self.config.circuit_breaker_cooldown_secs as u64, self.config.circuit_breaker_max_failures),
+            CircuitBreaker::new(breaker_cooldown_secs, breaker_max_failures),
         );
     }
 
@@ -395,6 +421,12 @@ impl FailoverOrchestrator {
 
     /// Switch to next available source
     pub async fn switch_to_next_backup(&self, channel_id: u32) -> Option<bool> {
+        // Live switch-cooldown (runtime adjustable, not held across awaits).
+        let switch_cooldown_ms = {
+            let g = self.config.read().unwrap_or_else(|e| e.into_inner());
+            g.switch_cooldown_ms
+        };
+
         // Check circuit breaker
         {
             let cbs = self.circuit_breakers.read().await;
@@ -410,7 +442,7 @@ impl FailoverOrchestrator {
             let mut channels = self.channels.write().await;
             if let Some(channel) = channels.iter_mut().find(|c| c.id == channel_id) {
                 // Check cooldown
-                if channel.last_switch.elapsed() < Duration::from_millis(self.config.switch_cooldown_ms) {
+                if channel.last_switch.elapsed() < Duration::from_millis(switch_cooldown_ms) {
                     return None;
                 }
                 Some(channel.switch_to_next_available())
@@ -446,6 +478,24 @@ impl FailoverOrchestrator {
         }
     }
 
+    /// Re-apply the current breaker tunables (cooldown + max failures) to every
+    /// existing per-channel circuit breaker. Called after a runtime `failover`
+    /// settings update so new parameters affect channels that are already
+    /// registered, not only future `add_channel` calls.
+    pub async fn refresh_breaker_params(&self) {
+        let (breaker_cooldown_secs, breaker_max_failures) = {
+            let g = self.config.read().unwrap_or_else(|e| e.into_inner());
+            (
+                g.circuit_breaker_cooldown_secs,
+                g.circuit_breaker_max_failures,
+            )
+        };
+        let mut cbs = self.circuit_breakers.write().await;
+        for cb in cbs.values_mut() {
+            cb.set_params(breaker_cooldown_secs, breaker_max_failures);
+        }
+    }
+
     /// Get channel by ID
     pub async fn get_channel(&self, channel_id: u32) -> Option<Channel> {
         self.channels.read().await.iter().find(|c| c.id == channel_id).cloned()
@@ -459,7 +509,11 @@ impl FailoverOrchestrator {
         // Note: In real implementation, would spawn a background task
         // that monitors source health and triggers failover
         tokio::spawn(async move {
-            let interval = Duration::from_millis(config.watchdog_interval_ms);
+            let interval_ms = {
+                let g = config.read().unwrap_or_else(|e| e.into_inner());
+                g.watchdog_interval_ms
+            };
+            let interval = Duration::from_millis(interval_ms);
             loop {
                 tokio::time::sleep(interval).await;
                 // Watchdog logic would go here
