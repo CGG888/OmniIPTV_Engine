@@ -61,6 +61,8 @@ pub fn create_router(state: Arc<AppState>) -> Router {
 
     Router::new()
         .nest("/api", api_routes)
+        // Multi-size ICO favicon for the embedded pages and browsers
+        .route("/favicon.ico", get(handlers::favicon_ico))
         // Standalone connection status page (single self-contained HTML file)
         .route("/status", get(handlers::get_status_page))
         // Standalone control page (M3U import / channel management)

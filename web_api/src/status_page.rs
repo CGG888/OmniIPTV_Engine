@@ -16,6 +16,7 @@ pub const HTML: &str = r##"<!DOCTYPE html>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>OmniIPTV Engine · 连接状态</title>
+<link rel="icon" type="image/x-icon" href="/favicon.ico">
 <style>
   :root { color-scheme: dark; }
   * { box-sizing: border-box; margin: 0; padding: 0; }

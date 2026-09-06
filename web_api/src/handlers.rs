@@ -119,6 +119,17 @@ pub async fn get_metrics(State(state): State<Arc<AppState>>) -> impl IntoRespons
         .unwrap()
 }
 
+/// GET /favicon.ico - Multi-size ICO favicon (16..256 px), embedded at build time.
+pub async fn favicon_ico() -> impl IntoResponse {
+    let body = axum::body::Body::from(Bytes::from_static(include_bytes!("../../favicon.ico")));
+    axum::response::Response::builder()
+        .status(StatusCode::OK)
+        .header(axum::http::header::CONTENT_TYPE, "image/x-icon")
+        .header("Cache-Control", "public, max-age=86400")
+        .body(body)
+        .unwrap()
+}
+
 /// GET /status - Standalone connection status page (single HTML file)
 pub async fn get_status_page() -> impl IntoResponse {
     let body = axum::body::Body::from(status_page::HTML);
