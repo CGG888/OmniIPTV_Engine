@@ -1944,15 +1944,14 @@ pub const HTML: &str = r##"<!DOCTYPE html>
     if (!src) return "";
     var base = window.location.protocol + "//" + window.location.host;
     if (/^rtp:\/\//i.test(src)) {
-      // Multicast MUST always go through the public front server
-      // (GET /rtp/<ip:port>): that path registers the browser viewer in the
-      // front-server ChannelRegistry, so /status can show console test
-      // playback (channel/group/peer). /stream/:id would play but never
-      // reaches the registry. Browser MSE rejection of the front stream is
-      // addressed on the server side (valid close-delimited framing + request
-      // target normalization/fallback in splice_server.rs).
+      // Multicast goes through the public front server's shared streaming
+      // path, so console test plays register in the ChannelRegistry and are
+      // visible on /status + covered by the no-data watchdog. Use the /live/
+      // alias: it maps to the exact same subscribe/splice stream as /rtp/
+      // (which stays for external players), but avoids browser rules that
+      // block fetch to URLs containing "/rtp/".
       var addr = src.replace(/^rtp:\/\//i, "").replace(/^[^@]*@/, "");
-      return base + "/rtp/" + addr;
+      return base + "/live/" + addr;
     }
     if (/^rtsp:\/\//i.test(src)) {
       return base + "/rtsp/" + src.replace(/^rtsp:\/\//i, "");

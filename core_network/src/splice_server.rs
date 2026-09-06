@@ -201,17 +201,23 @@ fn handle_client(
     };
     let line = request_line(&head);
 
-    // --- 2. /rtp/<ip:port> ->per-channel shared streaming -------------------
+    // --- 2. /rtp/<ip:port> (and the /live/<ip:port> alias) -> shared stream --
     // Accept the stream marker wherever it appears in the (normalized) request
     // target. Browsers always send origin-form, but some proxies/extension
     // stacks rewrite the request line (absolute-form or extra prefixes);
     // classification must never fall through to axum, which has no /rtp route
-    // and answers 404 — that is what the console player observed.
+    // and answers 404 — that is what the console player observed. /live/ is an
+    // identical alias used by the console to sidestep browser rules that block
+    // URLs containing "/rtp/"; both register the same ChannelRegistry view.
+    let stream_markers: [&str; 2] = ["/rtp/", "/live/"];
     let target = origin_form_path(line.split_whitespace().nth(1).unwrap_or(""));
-    if let Some(addr_path) = target
-        .strip_prefix("/rtp/")
-        .or_else(|| target.find("/rtp/").map(|i| &target[i + "/rtp/".len()..]))
-    {
+    let hit = stream_markers
+        .iter()
+        .filter_map(|m| target.find(*m).map(|i| (i, m.len())))
+        .min_by_key(|(i, _)| *i);
+    if let Some((i, len)) = hit {
+        let addr_path = &target[i + len..];
+
         // Strip query string (?fcc=... or ?rtp=1) and trailing garbage.
         let addr_path = addr_path.split('?').next().unwrap_or(addr_path);
 
@@ -235,9 +241,12 @@ fn handle_client(
     }
 
     // --- 3. Everything else ->tunnel to the internal axum backend -----------
-    // Any /rtp-looking request that still did not classify would be answered
+    // Any stream-looking request that still did not classify would be answered
     // 404 by axum — log it so exotic request shapes stay visible.
-    if target.to_ascii_lowercase().contains("/rtp/") {
+    if stream_markers
+        .iter()
+        .any(|m| target.to_ascii_lowercase().contains(*m))
+    {
         warn!("unclassified /rtp-looking request line: {}", line);
     }
     tunnel_to_backend(client, backend, &head)
