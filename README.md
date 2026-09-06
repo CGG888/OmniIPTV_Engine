@@ -232,6 +232,10 @@ jitter_buffer_watchdog_ms = 40
   同样先校验 + 备份 + 原子写。开放键：bind_address/port、multicast_ttl/recv_buffer_mb/
   multicast_interface/igmp_leave_delay_ms、max_channels/max_subscriptions（可选）；未接线的
   igmp_version/igmp_join_delay_ms/auto_fallback 不开放
+- **组播接口下拉（P5-A2）**：`GET /api/network/interfaces` 返回**运行引擎的设备**（Linux sysfs
+  `/sys/class/net`）的接口清单（up/loopback/multicast/kind），供 `multicast_interface` 下拉选择；
+  `PUT /api/config/file/fields` 保存非空接口名时校验其存在于本机（不存在 → 400），把"填错→重启失败"
+  前移到保存时
 
 > ⚠️ 以上保存/恢复仅落盘，**需重启进程生效**；不会改动运行中的参数。
 > 在线即时调整（看门狗 / 熔断 / 日志级别 / 3 个开关）仍走上方 `PUT /api/settings` 表单。
@@ -250,7 +254,8 @@ jitter_buffer_watchdog_ms = 40
 | POST | `/api/config/file/restore` | 恢复指定/最近备份（先校验后写，写前再备份当前） |
 | POST | `/api/config/file/default` | 重置为示例默认模板（先备份当前） |
 | GET | `/api/config/file/fields` | 结构化读取 `[server]`/`[network]` 字段（文件缺失返回引擎默认值 + source 标记） |
-| PUT | `/api/config/file/fields` | 按节更新 `[server]`/`[network]` 字段（白名单 + 范围校验；节感知文本替换；保存后需重启生效） |
+| PUT | `/api/config/file/fields` | 按节更新 `[server]`/`[network]` 字段（白名单 + 范围校验 + 接口存在性校验；节感知文本替换；保存后需重启生效） |
+| GET | `/api/network/interfaces` | 本机网络接口清单（Linux；供组播接口下拉，非 Linux 返回空 + platform 标记） |
 | GET | `/api/channels` | 频道列表 |
 | GET | `/api/channels/:id` | 频道详情 |
 | GET | `/api/channels/:id/stream` | 获取播放 URL |

@@ -527,11 +527,16 @@ pub const HTML: &str = r##"<!DOCTYPE html>
         <div class="setting" style="border-top:1px solid #1e293b">
           <div>
             <div class="s-name">组播接口</div>
-            <div class="note">默认加入组播的网卡名（如 eth2）。置空 = 保持文件现状；频道 URL 的 rtp://&lt;iface&gt;@ 前缀会覆盖。
-              改错网卡名会导致 join 失败——请谨慎。</div>
+            <div class="note">选择<b>运行引擎的设备</b>上的组播入接口（列表来自 GET /api/network/interfaces，即本机
+              sysfs）。通常选组播源所在侧接口（WAN 上行口），而非 br-lan。置空 = 保持文件现状；频道 URL 的
+              rtp://&lt;iface&gt;@ 前缀会覆盖。</div>
           </div>
-          <input type="text" id="netIface" spellcheck="false" placeholder="eth2（留空不改）"
-            style="width:200px;background:#0b1526;color:#e2e8f0;border:1px solid #334155;border-radius:6px;padding:7px 10px">
+          <div class="row" style="gap:8px;flex-wrap:wrap">
+            <input type="text" id="netIface" list="netIfaceList" spellcheck="false" placeholder="（默认 / 不修改）"
+              style="width:220px;background:#0b1526;color:#e2e8f0;border:1px solid #334155;border-radius:6px;padding:7px 10px">
+            <span id="netIfaceHint" class="note">接口列表加载中…</span>
+          </div>
+          <datalist id="netIfaceList"></datalist>
         </div>
         <div class="setting" style="border-top:1px solid #1e293b">
           <div>
@@ -1268,6 +1273,8 @@ pub const HTML: &str = r##"<!DOCTYPE html>
       });
     // Server/network structured editor seed (from the on-disk file).
     loadNetFields();
+    // Host interface list for the multicast-interface picker.
+    loadNetIfaces();
     // Config file management panel data.
     loadConfigFileUI();
   }
@@ -1374,6 +1381,35 @@ pub const HTML: &str = r##"<!DOCTYPE html>
   }
 
   // ---------- server/network structured editor (writes config.toml) ----------
+  function loadNetIfaces() {
+    var hint = $("netIfaceHint");
+    fetch("/api/network/interfaces", { cache: "no-store" })
+      .then(function (r) { return r.json(); })
+      .then(function (j) {
+        if (!j || j.success !== true) throw new Error((j && j.error) || "读取失败");
+        var d = j.data || {};
+        var dl = $("netIfaceList");
+        dl.innerHTML = "";
+        var list = d.interfaces || [];
+        list.forEach(function (i) {
+          var o = document.createElement("option");
+          o.value = i.name;
+          var badges = [];
+          if (!i.up) badges.push("down");
+          if (i.loopback) badges.push("lo");
+          else if (i.multicast) badges.push("mcast");
+          o.label = i.name + " — " + (i.up ? "up" : "down") + (i.loopback ? " loopback" : "") + (i.multicast ? " mcast" : "") + " (" + (i.kind || "?") + ")";
+          dl.appendChild(o);
+        });
+        hint.textContent = d.platform === "linux"
+          ? (list.length ? list.length + " 个接口可下拉（up/mcast/类型提示）" : "未发现接口（/sys/class/net 不可读？可手输，保存时校验）")
+          : "接口枚举不可用（非 Linux），可手输，保存时后端校验";
+      })
+      .catch(function () {
+        hint.textContent = "接口列表不可用（可手输，保存时后端校验存在性）";
+      });
+  }
+
   function loadNetFields() {
     fetch("/api/config/file/fields", { cache: "no-store" })
       .then(function (r) { return r.json(); })
@@ -1419,7 +1455,16 @@ pub const HTML: &str = r##"<!DOCTYPE html>
     if (!num("netRcv", fields.network, "multicast_recv_buffer_mb")) return;
     if (!num("netLeave", fields.network, "igmp_leave_delay_ms")) return;
     var iface = $("netIface").value.trim();
-    if (iface !== "") fields.network.multicast_interface = iface;
+    if (iface !== "") {
+      // Warn (not block) when typing a name outside the enumerated list —
+      // the backend re-validates existence before saving.
+      var known = $("netIfaceList").querySelector('option[value="' + iface + '"]');
+      if (!known) {
+        el.className = "result ok";
+        el.textContent = "接口 \"" + iface + "\" 不在本机接口列表里，保存时后端会再次校验存在性…";
+      }
+      fields.network.multicast_interface = iface;
+    }
     if (!num("netMaxCh", fields.network, "max_channels")) return;
     if (!num("netMaxSub", fields.network, "max_subscriptions")) return;
     var payload = { fields: fields };

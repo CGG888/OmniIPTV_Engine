@@ -545,8 +545,9 @@ fix: resolve IGMP leave race condition
 | GET | `/api/config/file/backups` | 配置文件备份清单（`*.bak-*`） |
 | POST | `/api/config/file/restore` | 恢复指定/最近备份（先校验后写，写前再备份当前） |
 | POST | `/api/config/file/default` | 重置为示例默认模板（`EXAMPLE_CONFIG`，先备份当前） |
+| GET | `/api/network/interfaces` | 本机网络接口清单（Linux sysfs `/sys/class/net`：name/up/loopback/multicast/kind；非 Linux 返回空 + `platform:unsupported`），供组播接口下拉选择 |
 | GET | `/api/config/file/fields` | 结构化读取 `[server]` / `[network]` 字段（白名单键；文件缺失返回引擎默认值并标 `source:default`） |
-| PUT | `/api/config/file/fields` | 按节更新 `[server]`/`[network]` 字段（白名单 + 范围校验，失败 400 不落盘）：节感知文本替换保留注释/其它节，经 `Settings::parse` 校验 + 备份 + 原子写；**需重启生效**（不做热应用） |
+| PUT | `/api/config/file/fields` | 按节更新 `[server]`/`[network]` 字段（白名单 + 范围校验，失败 400 不落盘）：节感知文本替换保留注释/其它节，经 `Settings::parse` 校验 + 备份 + 原子写；`multicast_interface` 非空时校验接口存在于本机（`/sys/class/net`），不存在 400；**需重启生效**（不做热应用） |
 | GET | `/api/metrics` | Prometheus 格式 metrics 导出 |
 | GET | `/status` | 独立 HTML 连接状态页（单文件，无需前端构建） |
 
@@ -686,3 +687,4 @@ omniiptv-engine [OPTIONS]
 | 2026-09-06 | P3-T2：日志级别在线切换——自研进程内动态级别过滤器 `web_api/log_filter.rs`（`Arc<AtomicU8>` + 实现 `tracing_subscriber::layer::Filter`，无 tracing reload 类型），init_tracing 用 registry 装配并以该过滤器替代 EnvFilter；`PUT /api/settings` 支持 `logging:{level}`；设置页新增日志级别下拉；格式/输出目标仍启动定型。说明：初版曾误用 `tracing reload` 方案（先后因不存在的 `reload` cargo feature、axum Handler/Send 约束失败），已整体改为动态过滤器方案（commit `9a934ad` 修 feature，`a9d364e` 落定动态过滤器方案） |
 | 2026-09-06 | P4-B1：配置文件整文件管理——`GET/PUT /api/config/file`（整文件读写，`Settings::parse` 校验失败 400 不落盘）、`GET /api/config/file/backups`、`POST /api/config/file/restore`、`POST /api/config/file/default`（`EXAMPLE_CONFIG` 内嵌示例模板）；写前自动备份剪 5、原子写；AppState 携带启动固定 `config_path`；设置页新增「配置文件管理」面板（查看/编辑/下载/备份恢复/恢复默认），保存需重启生效（commit `cdf03a7` / `394b347`；`95d11f9` 修复 lib-test 使 CI `--all-targets` 首次全绿） |
 | 2026-09-06 | P5-A1：设置页「服务器/网络参数」结构化表单——`GET/PUT /api/config/file/fields`（白名单 server/network 键 + 范围校验；节感知文本替换保留注释/其它节；经 `Settings::parse` 校验 + 备份 + 原子写；**写文件需重启生效**，区别于 watchdog/failover/logging 的进程内即时调整）；未接线键 igmp_version/igmp_join_delay_ms/auto_fallback 不开放 |
+| 2026-09-06 | P5-A2：组播接口下拉——新增只读 `GET /api/network/interfaces`（`web_api/net_ifaces.rs`，Linux sysfs `/sys/class/net`：name/up/loopback/multicast/kind；非 Linux 空列表 + platform 标记）；`PUT /api/config/file/fields` 的 `multicast_interface` 非空时校验接口存在于本机（不存在 400，把"填错→重启失败"前移到保存时）；设置页组播接口改 datalist 下拉（本机接口 + up/类型徽标，含空=不修改与手输兜底） |
