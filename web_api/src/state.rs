@@ -14,6 +14,8 @@ use omni_core_network::{
 };
 use sqlx::{Sqlite, Pool};
 
+use crate::host_stats::HostStats;
+
 /// Runtime-settings keys persisted in the `settings` table.
 pub const KEY_SOURCE_POLICY_ENABLED: &str = "source_policy_enabled";
 pub const KEY_IMPORT_GROUP_ENABLED: &str = "import_group_enabled";
@@ -118,6 +120,8 @@ pub struct AppState {
     pub public_addr: String,
     /// Server start time (for uptime calculation)
     pub start_time: std::time::Instant,
+    /// Host-level CPU/memory/network metrics (1 s background sampler).
+    pub host_stats: Arc<HostStats>,
 }
 
 impl AppState {
@@ -176,6 +180,7 @@ impl AppState {
             ws_connections: Arc::new(AtomicUsize::new(0)),
             public_addr,
             start_time: std::time::Instant::now(),
+            host_stats: HostStats::start(),
         }
     }
 

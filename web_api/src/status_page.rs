@@ -80,6 +80,14 @@ pub const HTML: &str = r##"<!DOCTYPE html>
   .counters b { color: #e2e8f0; font-weight: 600; }
   footer { color: #475569; font-size: 12px; text-align: center; margin-top: 24px; }
   .chan-tag { margin-top: 4px; color: #7dd3fc; font-size: 11.5px; line-height: 1.6; }
+  .card.warn2 { border-color: #b45309; }
+  .card.warn2 .val { color: #fbbf24; }
+  .trend { display: flex; gap: 14px; flex-wrap: wrap; padding: 12px 16px; }
+  .trend-box { flex: 1 1 300px; min-width: 260px; }
+  .trend-box .ttl { color: #94a3b8; font-size: 12px; margin-bottom: 5px; display: flex; gap: 8px; align-items: center; }
+  .trend-box .ttl .now { margin-left: auto; font-variant-numeric: tabular-nums; color: #e2e8f0; }
+  canvas.trend-cv { width: 100%; height: 60px; display: block; background: #0b1526;
+    border: 1px solid #1e293b; border-radius: 6px; }
 </style>
 </head>
 <body>
@@ -110,7 +118,32 @@ pub const HTML: &str = r##"<!DOCTYPE html>
     <div class="card" id="t-ws"><div class="lbl">WebSocket 控制台</div><div class="val">-</div><div class="hint">/api/ws 客户端数</div></div>
     <div class="card" id="t-db"><div class="lbl">数据库连接池</div><div class="val">-</div><div class="hint" id="dbHint">open / idle</div></div>
     <div class="card" id="t-src"><div class="lbl">逻辑频道</div><div class="val">-</div><div class="hint">含源的频道总数</div></div>
-    <div class="card" id="t-drop"><div class="lbl">慢客户端丢弃</div><div class="val">-</div><div class="hint">累计被回收的订阅</div></div>
+    <div class="card" id="t-drop"><div class="lbl">慢客户端丢弃</div><div class="val">-</div><div class="hint" id="dropHint">累计 / 近期速率</div></div>
+    <div class="card" id="t-cpu"><div class="lbl">CPU 占用</div><div class="val">-</div><div class="hint" id="cpuHint">系统负载</div></div>
+    <div class="card" id="t-mem"><div class="lbl">内存占用</div><div class="val">-</div><div class="hint" id="memHint">引擎 RSS / 系统可用</div></div>
+    <div class="card" id="t-rx"><div class="lbl">下行 RX</div><div class="val">-</div><div class="hint" id="rxHint">网卡接收 · 自启动累计</div></div>
+    <div class="card" id="t-tx"><div class="lbl">上行 TX</div><div class="val">-</div><div class="hint" id="txHint">网卡发送 · 自启动累计</div></div>
+    <div class="card" id="t-redir"><div class="lbl">源准入重定向</div><div class="val">-</div><div class="hint">备份源 302 累计</div></div>
+    <div class="card" id="t-rej"><div class="lbl">无源目标拒绝</div><div class="val">-</div><div class="hint">无 active 组播 503 累计</div></div>
+  </section>
+
+  <section class="panel">
+    <h2>资源与带宽趋势 <span class="count">CPU · 内存 · 网卡上下行</span>
+      <span class="right">RX = 引擎接收(组播进入) · TX = 引擎发送(向客户端)</span></h2>
+    <div class="trend">
+      <div class="trend-box">
+        <div class="ttl">CPU <span class="mono">系统</span><span class="now" id="trCpuNow">-</span></div>
+        <canvas id="trCpu" class="trend-cv" height="60"></canvas>
+      </div>
+      <div class="trend-box">
+        <div class="ttl">带宽 <span class="mono">RX 下行 / TX 上行</span><span class="now" id="trNetNow">-</span></div>
+        <canvas id="trNet" class="trend-cv" height="60"></canvas>
+      </div>
+      <div class="trend-box">
+        <div class="ttl">引擎进程 <span class="mono">CPU vs RSS</span><span class="now" id="trProcNow">-</span></div>
+        <canvas id="trProc" class="trend-cv" height="60"></canvas>
+      </div>
+    </div>
   </section>
 
   <section class="panel">
@@ -161,6 +194,108 @@ pub const HTML: &str = r##"<!DOCTYPE html>
   var timer = null;
 
   var $ = function (id) { return document.getElementById(id); };
+
+  // ---- host-metric history & helpers (CPU / mem / NIC RX-TX) ----
+  var histCpu = [], histProc = [], histRx = [], histTx = [];
+  var HIST_MAX = 120;
+  var lastPollAt = 0;
+  var prevDropSum = null;
+
+  function fmtBps(v) {
+    v = v || 0;
+    if (v >= 1e9) return (v / 1e9).toFixed(2) + " GB/s";
+    if (v >= 1e6) return (v / 1e6).toFixed(2) + " MB/s";
+    if (v >= 1e3) return (v / 1e3).toFixed(1) + " KB/s";
+    return Math.round(v) + " B/s";
+  }
+  function fmtGB(v) { return (v / 1e9).toFixed(2) + " GB"; }
+
+  // Draw one or two series as a line chart on the given canvas.
+  function drawSeries(canvas, series, fixedMax) {
+    if (!canvas) return;
+    var ctx = canvas.getContext("2d");
+    var dpr = window.devicePixelRatio || 1;
+    var cw = canvas.clientWidth || 300;
+    var ch = canvas.clientHeight || 60;
+    canvas.width = Math.round(cw * dpr);
+    canvas.height = Math.round(ch * dpr);
+    ctx.scale(dpr, dpr);
+    ctx.clearRect(0, 0, cw, ch);
+    var max = fixedMax;
+    if (!max) {
+      max = 10;
+      series.forEach(function (s) {
+        s.data.forEach(function (v) { if (v > max) max = v; });
+      });
+      max *= 1.1;
+    }
+    if (max <= 0) max = 1;
+    var n = 0;
+    series.forEach(function (s) { n = Math.max(n, s.data.length); });
+    if (n < 2) return;
+    var pad = 2;
+    series.forEach(function (s) {
+      var pts = s.data.length;
+      ctx.strokeStyle = s.color;
+      ctx.lineWidth = 1.5;
+      ctx.beginPath();
+      for (var i = 0; i < pts; i++) {
+        var x = pad + (i / (n - 1)) * (cw - pad * 2);
+        var y = ch - pad - (Math.max(0, Math.min(s.data[i], max)) / max) * (ch - pad * 2);
+        if (i === 0) ctx.moveTo(x, y); else ctx.lineTo(x, y);
+      }
+      ctx.stroke();
+    });
+  }
+
+  function renderSys(s) {
+    if (!s) return;
+    var cpuEl = $("t-cpu"), memEl = $("t-mem"),
+        rxEl = $("t-rx"), txEl = $("t-tx");
+
+    var cpu = s.cpu_pct || 0, proc = s.proc_cpu_pct || 0;
+    cpuEl.querySelector(".val").textContent = cpu.toFixed(0) + "%";
+    $("cpuHint").textContent = "系统负载 · 引擎进程 " + proc.toFixed(0) + "% / " + (s.ncpu || 1) + " 核";
+    cpuEl.classList.remove("warn", "bad", "warn2");
+    if (cpu > 90) cpuEl.classList.add("bad");
+    else if (cpu > 70) cpuEl.classList.add("warn2");
+
+    var rss = s.proc_rss_kb || 0, mt = s.mem_total_kb || 0, ma = s.mem_avail_kb || 0;
+    memEl.querySelector(".val").textContent = (rss / 1024).toFixed(1) + " MB";
+    var usedPct = mt ? (100 * (mt - ma) / mt) : 0;
+    $("memHint").textContent = "引擎 RSS · 系统已用 " + usedPct.toFixed(0) + "% (可用 " +
+      (ma / 1048576).toFixed(1) + "G / " + (mt / 1048576).toFixed(1) + "G)";
+    memEl.classList.remove("warn", "bad", "warn2");
+    if (usedPct > 90) memEl.classList.add("bad");
+    else if (usedPct > 75) memEl.classList.add("warn2");
+
+    var rx = s.net_rx_bps || 0, tx = s.net_tx_bps || 0;
+    rxEl.querySelector(".val").textContent = fmtBps(rx);
+    txEl.querySelector(".val").textContent = fmtBps(tx);
+    $("rxHint").textContent = "引擎接收(组播进入) · 累计 " + fmtGB(s.net_rx_total || 0);
+    $("txHint").textContent = "引擎发送(向客户端) · 累计 " + fmtGB(s.net_tx_total || 0);
+
+    // History for the trend canvases.
+    var now = Date.now();
+    var dt = lastPollAt ? (now - lastPollAt) / 1000 : 0;
+    lastPollAt = now;
+    histCpu.push(cpu); histProc.push(proc); histRx.push(rx); histTx.push(tx);
+    if (histCpu.length > HIST_MAX) histCpu.shift();
+    if (histProc.length > HIST_MAX) histProc.shift();
+    if (histRx.length > HIST_MAX) histRx.shift();
+    if (histTx.length > HIST_MAX) histTx.shift();
+
+    drawSeries($("trCpu"), [{ data: histCpu, color: "#60a5fa" }], 100);
+    drawSeries($("trNet"), [
+      { data: histRx, color: "#34d399" },
+      { data: histTx, color: "#fbbf24" },
+    ], 0);
+    drawSeries($("trProc"), [{ data: histProc, color: "#c084fc" }], 0);
+    $("trCpuNow").textContent = "系统 " + cpu.toFixed(0) + "%";
+    $("trNetNow").textContent = fmtBps(rx) + " / " + fmtBps(tx);
+    $("trProcNow").textContent = "进程 " + proc.toFixed(0) + "% · " +
+      (rss / 1024).toFixed(1) + "MB";
+  }
 
   function esc(s) {
     return String(s).replace(/[&<>"']/g, function (c) {
@@ -406,16 +541,29 @@ pub const HTML: &str = r##"<!DOCTYPE html>
     var caps = st.caps || {};
     $("capTxt").textContent = "组播 " + caps.max_channels + " · 订阅 " + caps.max_subscriptions;
     var counters = st.counters || {};
-    $("t-drop").querySelector(".val").textContent =
-      (st.channels || []).reduce(function (a, c) { return a + (c.dropped_subs_total || 0); }, 0);
+
+    // Slow-subscriber drop total + recent per-second rate.
+    var dropSum = (st.channels || []).reduce(function (a, c) { return a + (c.dropped_subs_total || 0); }, 0);
+    $("t-drop").querySelector(".val").textContent = dropSum;
+    var dropRate = 0;
+    if (prevDropSum != null && lastPollAt > 0) {
+      var dSec = (Date.now() - lastPollAt) / 1000;
+      if (dSec > 0) dropRate = (dropSum - prevDropSum) / dSec;
+    }
+    prevDropSum = dropSum;
+    $("dropHint").textContent = "累计 " + dropSum + " · 近期 " + dropRate.toFixed(2) + " 次/秒";
+
     $("cShed").textContent = counters.shed_total || 0;
     $("cRefresh").textContent = counters.join_refreshes_total || 0;
     $("cRefreshFail").textContent = counters.join_refresh_failures || 0;
     var pol = d.policy || {};
     $("cRedirect").textContent = pol.redirects_total || 0;
     $("cReject").textContent = pol.rejected_no_target_total || 0;
+    $("t-redir").querySelector(".val").textContent = pol.redirects_total || 0;
+    $("t-rej").querySelector(".val").textContent = pol.rejected_no_target_total || 0;
     $("cUptime").textContent = fmtDur(srv.uptime_seconds || 0);
     document.title = "OmniIPTV Engine · 连接状态 (" + fmtDur(srv.uptime_seconds || 0) + ")";
+    renderSys(d.sys);
     renderChannels(st.channels || []);
     renderSources(d.channels || []);
   }

@@ -272,6 +272,8 @@ pub async fn get_diag(State(state): State<Arc<AppState>>) -> impl IntoResponse {
     let db_open = state.db.size();
     let db_idle = state.db.num_idle();
 
+    let host = state.host_stats.metrics().await;
+
     let (policy_channels, policy_sources, policy_redirects, policy_rejects) =
         state.source_policy.stats();
 
@@ -281,6 +283,19 @@ pub async fn get_diag(State(state): State<Arc<AppState>>) -> impl IntoResponse {
             "version": env!("CARGO_PKG_VERSION"),
             "uptime_seconds": state.uptime_secs(),
             "public_addr": state.public_addr.clone(),
+        },
+        "sys": {
+            "cpu_pct": host.cpu_pct,
+            "proc_cpu_pct": host.proc_cpu_pct,
+            "ncpu": host.ncpu,
+            "mem_total_kb": host.mem_total_kb,
+            "mem_avail_kb": host.mem_avail_kb,
+            "proc_rss_kb": host.proc_rss_kb,
+            "mem_used_pct": host.mem_used_pct(),
+            "net_rx_bps": host.net_rx_bps,
+            "net_tx_bps": host.net_tx_bps,
+            "net_rx_total": host.net_rx_total,
+            "net_tx_total": host.net_tx_total,
         },
         "streaming": {
             "channel_count": streaming.channel_count,
