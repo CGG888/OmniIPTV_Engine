@@ -232,10 +232,11 @@ jitter_buffer_watchdog_ms = 40
   同样先校验 + 备份 + 原子写。开放键：bind_address/port、multicast_ttl/recv_buffer_mb/
   multicast_interface/igmp_leave_delay_ms、max_channels/max_subscriptions（可选）；未接线的
   igmp_version/igmp_join_delay_ms/auto_fallback 不开放
-- **组播接口下拉（P5-A2）**：`GET /api/network/interfaces` 返回**运行引擎的设备**（Linux sysfs
-  `/sys/class/net`）的接口清单（up/loopback/multicast/kind），供 `multicast_interface` 下拉选择；
-  `PUT /api/config/file/fields` 保存非空接口名时校验其存在于本机（不存在 → 400），把"填错→重启失败"
-  前移到保存时
+- **组播接口下拉（P5-A2/A3）**：控制台以原生 `<select>` 列出 `GET /api/network/interfaces` 返回的
+  **运行引擎的设备**（Linux sysfs `/sys/class/net`）接口清单（含 up/mcast/类型提示；首项「（默认 /
+  不修改）」= 留空不改，配置旧值若不在当前列表也保留可选、保存时后端校验）——点击即列出全部本机接口
+  （早期 datalist 需手输字母才联想，P5-A3 已替换）；`PUT /api/config/file/fields` 保存非空接口名时
+  校验其存在于本机（不存在 → 400），把"填错→重启失败"前移到保存时
 
 > ⚠️ 以上保存/恢复仅落盘，**需重启进程生效**；不会改动运行中的参数。
 > 在线即时调整（看门狗 / 熔断 / 日志级别 / 3 个开关）仍走上方 `PUT /api/settings` 表单。
