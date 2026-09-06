@@ -88,6 +88,8 @@ pub const HTML: &str = r##"<!DOCTYPE html>
   .trend-box .ttl .now { margin-left: auto; font-variant-numeric: tabular-nums; color: #e2e8f0; }
   canvas.trend-cv { width: 100%; height: 60px; display: block; background: #0b1526;
     border: 1px solid #1e293b; border-radius: 6px; }
+  .tblwrap { overflow-y: auto; overflow-x: auto; }
+  .tblwrap thead th { position: sticky; top: 0; background: #0f172a; z-index: 1; }
   .logbar { display: flex; flex-wrap: wrap; gap: 8px; align-items: center;
     padding: 8px 16px; border-bottom: 1px solid #1e293b; }
   .logbar select, .logbar input[type="text"] { background: #0d1526; color: #e2e8f0;
@@ -172,16 +174,18 @@ pub const HTML: &str = r##"<!DOCTYPE html>
   <section class="panel">
     <h2>播放客户端订阅 <span class="count" id="subCount"></span>
       <span class="right">容量: <span id="capTxt">-</span></span></h2>
-    <table>
-      <thead>
-        <tr>
-          <th>组播频道</th><th>所属频道</th><th>状态</th><th>流格式</th>
-          <th class="num">观看</th><th class="num">包/秒</th><th class="num">速率</th>
-          <th class="num">丢弃</th><th class="num">存活</th>
-        </tr>
-      </thead>
-      <tbody id="chanBody"></tbody>
-    </table>
+    <div class="tblwrap" id="chTblWrap">
+      <table>
+        <thead>
+          <tr>
+            <th>组播频道</th><th>所属频道</th><th>状态</th><th>流格式</th>
+            <th class="num">观看</th><th class="num">包/秒</th><th class="num">速率</th>
+            <th class="num">丢弃</th><th class="num">存活</th>
+          </tr>
+        </thead>
+        <tbody id="chanBody"></tbody>
+      </table>
+    </div>
     <div class="counters">
       <span>累计驱逐(drain shed): <b id="cShed">0</b></span>
       <span>IGMP 续订: <b id="cRefresh">0</b></span>
@@ -194,12 +198,14 @@ pub const HTML: &str = r##"<!DOCTYPE html>
 
   <section class="panel">
     <h2>逻辑频道 · 源健康与熔断器 <span class="count" id="srcCount"></span></h2>
-    <table>
-      <thead>
-        <tr><th>频道</th><th>异常源 / 状态</th><th>熔断器</th></tr>
-      </thead>
-      <tbody id="srcBody"></tbody>
-    </table>
+    <div class="tblwrap" id="srcTblWrap">
+      <table>
+        <thead>
+          <tr><th>频道</th><th>异常源 / 状态</th><th>熔断器</th></tr>
+        </thead>
+        <tbody id="srcBody"></tbody>
+      </table>
+    </div>
     <div id="srcEmpty" class="empty" style="display:none">暂无频道数据（可先通过 /console 导入 M3U）</div>
     <div class="counters"><span>完整频道与源管理请使用 <a href="/console" style="color:#60a5fa">/console 控制台</a></span></div>
   </section>
@@ -388,8 +394,7 @@ pub const HTML: &str = r##"<!DOCTYPE html>
       return '<span class="badge b-amber">Degraded ' + (h.degraded * 100).toFixed(1) + "%</span>";
     return '<span class="badge b-gray">?</span>';
   }
-  function setConn(ok) {
-    var el = $("conn");
+  function setConn(ok) {    var el = $("conn");
     var dot = el.querySelector(".dot");
     var txt = $("connTxt");
     if (paused) {
@@ -438,6 +443,28 @@ pub const HTML: &str = r##"<!DOCTYPE html>
     var cls = t.role === "active" ? "b-blue" : "b-amber";
     return '<div style="font-weight:600">' + esc(t.name || ("#" + t.id)) + "</div>" +
       '<span class="badge ' + cls + '">' + txt + num + "</span>";
+  }
+
+  // Fixed-height panels: show ~VISIBLE_ROWS table rows by default and scroll
+  // the rest inside the wrapper. Detail rows (expandable subscriber lists)
+  // are not counted toward the row budget.
+  var VISIBLE_ROWS = 5;
+  function capRows(wrapId) {
+    var wrap = document.getElementById(wrapId);
+    if (!wrap) return;
+    var rows = [];
+    var trs = wrap.querySelectorAll("tbody > tr");
+    for (var i = 0; i < trs.length; i++) {
+      if (!trs[i].classList.contains("detail-row")) rows.push(trs[i]);
+    }
+    if (rows.length <= VISIBLE_ROWS) { wrap.style.maxHeight = ""; return; }
+    var sumH = 0;
+    var n = Math.min(VISIBLE_ROWS, rows.length);
+    for (var j = 0; j < n; j++) sumH += (rows[j].offsetHeight || 0);
+    var avgH = n ? sumH / n : 0;
+    var thead = wrap.querySelector("thead");
+    var headH = thead ? thead.offsetHeight || 0 : 0;
+    wrap.style.maxHeight = Math.max(140, Math.ceil(headH + VISIBLE_ROWS * avgH + 2)) + "px";
   }
 
   function renderChannels(list) {
@@ -623,6 +650,8 @@ pub const HTML: &str = r##"<!DOCTYPE html>
     renderSys(d.sys);
     renderChannels(st.channels || []);
     renderSources(d.channels || []);
+    capRows("chTblWrap");
+    capRows("srcTblWrap");
   }
 
   // “断开” a single viewer (one client row inside the expanded detail).
