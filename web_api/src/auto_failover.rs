@@ -47,7 +47,7 @@ struct Prev {
 struct WatchdogInner {
     prev: Mutex<HashMap<GroupKey, Prev>>,
     last_switch: Mutex<HashMap<u32, Instant>>,
-    stopped: AtomicBool,
+    stopped: Arc<AtomicBool>,
 }
 
 /// What the watchdog decided during phase 1 (no awaits allowed there).
@@ -66,12 +66,12 @@ pub fn spawn(
     registry: Arc<ChannelRegistry>,
     policy: Arc<SourcePolicy>,
 ) -> Arc<AtomicBool> {
+    let stop = Arc::new(AtomicBool::new(false));
     let inner = Arc::new(WatchdogInner {
         prev: Mutex::new(HashMap::new()),
         last_switch: Mutex::new(HashMap::new()),
-        stopped: AtomicBool::new(false),
+        stopped: Arc::clone(&stop),
     });
-    let stop = Arc::clone(&inner.stopped);
     let wd = Arc::clone(&inner);
 
     tokio::spawn(async move {
@@ -104,7 +104,7 @@ async fn tick(
             Ok(m) => m,
             Err(_) => return,
         };
-        let mut last_switch = match wd.last_switch.lock() {
+        let last_switch = match wd.last_switch.lock() {
             Ok(m) => m,
             Err(_) => return,
         };
