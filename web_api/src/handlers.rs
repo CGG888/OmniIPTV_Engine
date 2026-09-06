@@ -15,6 +15,7 @@ use std::{collections::HashMap, net::Ipv4Addr, sync::Arc};
 use tokio::io::AsyncReadExt;
 
 use omni_core_logic::channel_manager::{SourceHealth, WatchdogTunables};
+use omni_core_logic::settings::Settings;
 
 use super::state::AppState;
 use super::m3u_exporter::{parse_m3u, ParsedM3uEntry};
@@ -1761,6 +1762,223 @@ pub async fn post_config_default(State(state): State<Arc<AppState>>) -> impl Int
         .into_response(),
         Err(e) => {
             let status = if e.starts_with("配置校验失败") {
+                StatusCode::BAD_REQUEST
+            } else {
+                StatusCode::INTERNAL_SERVER_ERROR
+            };
+            ApiResponse::<Value>::error_with_status(status, e).into_response()
+        }
+    }
+}
+
+/// Field set of the structured config editor (whitelisted section/key only).
+/// Values not present in the request are left untouched on disk.
+const FIELD_SECTIONS: [&str; 2] = ["server", "network"];
+const SERVER_FIELD_KEYS: [&str; 2] = ["bind_address", "port"];
+const NETWORK_FIELD_KEYS: [&str; 6] = [
+    "multicast_ttl",
+    "multicast_recv_buffer_mb",
+    "multicast_interface",
+    "igmp_leave_delay_ms",
+    "max_channels",
+    "max_subscriptions",
+];
+
+/// GET /api/config/file/fields - structured [server]/[network] values taken
+/// from the on-disk file (or `Settings::default` when no file exists yet),
+/// for seeding the console's structured editor form.
+pub async fn get_config_file_fields(State(state): State<Arc<AppState>>) -> impl IntoResponse {
+    let path = state.config_path.clone();
+    let (exists, _, _) = config_file::info(&path);
+    // Parse the live file when present; otherwise the engine defaults (which
+    // is what a missing-file boot uses).
+    let s = if exists {
+        match config_file::read(&path).and_then(|c| Settings::parse(&c).map_err(|e| e.to_string())) {
+            Ok(s) => s,
+            Err(e) => {
+                return ApiResponse::<Value>::error_with_status(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    format!("读取配置文件失败：{}", e),
+                )
+                .into_response()
+            }
+        }
+    } else {
+        Settings::default()
+    };
+    ApiResponse::success(json!({
+        "server": {
+            "bind_address": s.server.bind_address,
+            "port": s.server.port,
+        },
+        "network": {
+            "multicast_ttl": s.network.multicast_ttl,
+            "multicast_recv_buffer_mb": s.network.multicast_recv_buffer_mb,
+            "multicast_interface": s.network.multicast_interface,
+            "igmp_leave_delay_ms": s.network.igmp_leave_delay_ms,
+            "max_channels": s.network.max_channels,
+            "max_subscriptions": s.network.max_subscriptions,
+        },
+        "source": if exists { "file" } else { "default" },
+    }))
+    .into_response()
+}
+
+/// PUT /api/config/file/fields - section-scoped field update on the config
+/// file: only the whitelisted [server]/[network] keys are accepted, each is
+/// range-checked, then the raw text is patched in place (comments and other
+/// sections preserved) and saved through the validate+backup+atomic path.
+/// A restart is required for the new values to take effect.
+pub async fn put_config_file_fields(
+    State(state): State<Arc<AppState>>,
+    Json(payload): Json<Value>,
+) -> impl IntoResponse {
+    let fields = match payload.get("fields").and_then(|v| v.as_object()) {
+        Some(o) => o,
+        None => {
+            return ApiResponse::<Value>::error_with_status(
+                StatusCode::BAD_REQUEST,
+                "请求体需含 \"fields\" 对象，如 {\"fields\":{\"server\":{\"port\":8080},\"network\":{}}}",
+            )
+            .into_response()
+        }
+    };
+
+    // Validate unknown sections/keys early so a typo never silently no-ops.
+    for (sec, obj) in fields {
+        if !FIELD_SECTIONS.contains(&sec.as_str()) {
+            return ApiResponse::<Value>::error_with_status(
+                StatusCode::BAD_REQUEST,
+                format!("不支持的节 \"{}\"（仅支持 server / network）", sec),
+            )
+            .into_response();
+        }
+        let allowed: &[&str] = if sec == "server" { &SERVER_FIELD_KEYS } else { &NETWORK_FIELD_KEYS };
+        for k in obj.keys() {
+            if !allowed.contains(&k.as_str()) {
+                return ApiResponse::<Value>::error_with_status(
+                    StatusCode::BAD_REQUEST,
+                    format!("节 [{}] 不支持键 \"{}\"", sec, k),
+                )
+                .into_response();
+            }
+        }
+    }
+
+    // Build raw-TEXT patches (values serialized as TOML) with range checks.
+    let mut patches: Vec<config_file::FieldPatch> = Vec::new();
+    let mut updated: Vec<String> = Vec::new();
+
+    // helper to emit a numeric patch after a range check. `$val` is
+    // Option<&Value>; present-but-not-an-integer is a client error.
+    macro_rules! push_num {
+        ($sec:expr, $key:expr, $val:expr, $min:expr, $max:expr) => {
+            if let Some(raw) = $val {
+                let v = match raw.as_u64() {
+                    Some(v) => v,
+                    None => {
+                        return ApiResponse::<Value>::error_with_status(
+                            StatusCode::BAD_REQUEST,
+                            format!("[{}] {} 必须是整数", $sec, $key),
+                        )
+                        .into_response()
+                    }
+                };
+                if v < $min || v > $max {
+                    return ApiResponse::<Value>::error_with_status(
+                        StatusCode::BAD_REQUEST,
+                        format!("[{}] {} 超出范围 {}..={}", $sec, $key, $min, $max),
+                    )
+                    .into_response();
+                }
+                patches.push(config_file::FieldPatch {
+                    section: $sec.to_string(),
+                    key: $key.to_string(),
+                    value: v.to_string(),
+                });
+                updated.push(format!("{}.{}", $sec, $key));
+            }
+        };
+    }
+
+    if let Some(srv) = fields.get("server").and_then(|v| v.as_object()) {
+        if let Some(b) = srv.get("bind_address").and_then(|x| x.as_str()) {
+            let b = b.trim();
+            if b.is_empty() {
+                return ApiResponse::<Value>::error_with_status(
+                    StatusCode::BAD_REQUEST,
+                    "[server] bind_address 不能为空",
+                )
+                .into_response();
+            }
+            patches.push(config_file::FieldPatch {
+                section: "server".into(),
+                key: "bind_address".into(),
+                value: config_file::quoted(b),
+            });
+            updated.push("server.bind_address".into());
+        }
+        push_num!("server", "port", srv.get("port"), 1, 65535);
+    }
+
+    if let Some(net) = fields.get("network").and_then(|v| v.as_object()) {
+        push_num!("network", "multicast_ttl", net.get("multicast_ttl"), 1, 255);
+        push_num!(
+            "network",
+            "multicast_recv_buffer_mb",
+            net.get("multicast_recv_buffer_mb"),
+            1,
+            512
+        );
+        push_num!(
+            "network",
+            "igmp_leave_delay_ms",
+            net.get("igmp_leave_delay_ms"),
+            100,
+            3_600_000
+        );
+        push_num!("network", "max_channels", net.get("max_channels"), 1, 100_000);
+        push_num!(
+            "network",
+            "max_subscriptions",
+            net.get("max_subscriptions"),
+            1,
+            100_000
+        );
+        if let Some(i) = net.get("multicast_interface").and_then(|x| x.as_str()) {
+            // Empty string is rejected (None/OS-default is expressed by
+            // omitting the key or commenting it out in the full-file editor).
+            if !i.trim().is_empty() {
+                patches.push(config_file::FieldPatch {
+                    section: "network".into(),
+                    key: "multicast_interface".into(),
+                    value: config_file::quoted(i.trim()),
+                });
+                updated.push("network.multicast_interface".into());
+            }
+        }
+    }
+
+    if patches.is_empty() {
+        return ApiResponse::<Value>::error_with_status(
+            StatusCode::BAD_REQUEST,
+            "没有可写入的字段（服务器/网络参数表单只接受：server.bind_address/port、network.multicast_ttl/recv_buffer_mb/interface/leave_delay_ms/max_channels/max_subscriptions）",
+        )
+        .into_response();
+    }
+
+    let path = state.config_path.clone();
+    match config_file::update_fields(&path, &patches) {
+        Ok(backup) => ApiResponse::success(json!({
+            "path": path,
+            "saved": true,
+            "backup": backup,
+            "fields_updated": updated,
+            "note": "已写入磁盘；请重启进程使其生效",
+        }))
+        .into_response(),
+        Err(e) => {
+            let status = if e.starts_with("配置校验失败") || e.contains("没有 [") {
                 StatusCode::BAD_REQUEST
             } else {
                 StatusCode::INTERNAL_SERVER_ERROR

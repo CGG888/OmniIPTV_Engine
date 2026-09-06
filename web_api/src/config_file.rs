@@ -222,3 +222,242 @@ pub fn info(path: &str) -> (bool, u64, Option<i64>) {
         Err(_) => (false, 0, None),
     }
 }
+
+// ---------------------------------------------------------------------------
+// Section-scoped field updates (structured config editing for the console).
+//
+// Editing strategy: locate the exact top-level section in the raw text, then
+// rewrite only the requested `key = value` lines inside it, leaving comments,
+// blank lines, other keys and other sections untouched (no TOML round-trip,
+// which would drop operator comments/formatting).
+// ---------------------------------------------------------------------------
+
+/// A single field patch: `value` is the raw TOML value text (e.g. `"eth2"`,
+/// `64`, `8080`), produced by the caller (see [`quoted`] for strings).
+pub struct FieldPatch {
+    pub section: String,
+    pub key: String,
+    pub value: String,
+}
+
+/// Serialize a string as a TOML basic-string literal (escapes `\` and `"`).
+pub fn quoted(s: &str) -> String {
+    format!("\"{}\"", s.replace('\\', "\\\\").replace('"', "\\\""))
+}
+
+/// Apply section-scoped patches to `content`. Errors when a target section is
+/// absent (callers may fall back to the example template first).
+pub fn apply_field_patches(content: &str, patches: &[FieldPatch]) -> Result<String, String> {
+    // Split into lines while remembering whether the file ended with a newline.
+    let had_trailing_nl = content.ends_with('\n');
+    let mut lines: Vec<String> = content.split('\n').map(|s| s.to_string()).collect();
+    if had_trailing_nl {
+        lines.pop(); // trailing "" from the final '\n'
+    }
+
+    // Section end = next header line (any section) or EOF.
+    fn section_end(headers: &[(String, usize)], start: usize) -> usize {
+        headers
+            .iter()
+            .find(|(_, i)| *i > start)
+            .map(|(_, i)| *i)
+            .unwrap_or(usize::MAX)
+    }
+
+    let mut section_seen: Vec<String> = Vec::new();
+    for p in patches {
+        if !section_seen.contains(&p.section) {
+            section_seen.push(p.section.clone());
+        }
+    }
+
+    for section in &section_seen {
+        // Re-scan headers on every section: an append below shifts the line
+        // indices of all later headers, so stale positions would corrupt the
+        // next section's boundaries.
+        let headers: Vec<(String, usize)> = lines
+            .iter()
+            .enumerate()
+            .filter(|(_, line)| {
+                let t = line.trim();
+                t.starts_with('[') && t.ends_with(']')
+            })
+            .map(|(i, line)| {
+                let t = line.trim();
+                (t[1..t.len() - 1].trim().to_string(), i)
+            })
+            .collect();
+
+        // Last occurrence of this section's header (a section is normally
+        // unique; a later re-open would only redefine keys anyway).
+        let Some((_, start)) = headers.iter().rev().find(|(n, _)| n == section).cloned() else {
+            return Err(format!("配置文件中没有 [{}] 节，无法写入该节字段", section));
+        };
+        let end = section_end(&headers, start);
+
+        // Per patch: (1) rewrite a live `key = value` line, (2) else activate a
+        // commented example `# key = value` in place, (3) else queue an append.
+        // A key is handled by exactly one branch so no duplicate key appears.
+        let mut pending: Vec<&FieldPatch> = Vec::new();
+
+        for p in patches.iter().filter(|p| p.section == *section) {
+            // (1) live line
+            let mut done = false;
+            for abs in start + 1..end.min(lines.len()) {
+                let t = lines[abs].trim_start();
+                if !t.starts_with('#') {
+                    if let Some((k, _)) = t.split_once('=') {
+                        if k.trim() == p.key {
+                            let indent: String = lines[abs]
+                                .chars()
+                                .take_while(|c| c.is_whitespace())
+                                .collect();
+                            lines[abs] = format!("{}{} = {}", indent, p.key, p.value);
+                            done = true;
+                            break;
+                        }
+                    }
+                }
+            }
+            if done {
+                continue;
+            }
+            // (2) commented example in the same section
+            for abs in start + 1..end.min(lines.len()) {
+                let t = lines[abs].trim_start();
+                if let Some(rest) = t.strip_prefix('#') {
+                    if let Some((k, _)) = rest.trim_start().split_once('=') {
+                        if k.trim() == p.key {
+                            lines[abs] = format!("{} = {}", p.key, p.value);
+                            done = true;
+                            break;
+                        }
+                    }
+                }
+            }
+            if !done {
+                pending.push(p);
+            }
+        }
+
+        // (3) keys that exist in neither form: append after the section's last
+        // non-comment content line (or directly after the header).
+        if !pending.is_empty() {
+            let mut anchor = start;
+            for abs in start + 1..end.min(lines.len()) {
+                let t = lines[abs].trim();
+                if !t.is_empty() && !t.starts_with('#') {
+                    anchor = abs;
+                }
+            }
+            let mut at = anchor + 1;
+            for p in &pending {
+                lines.insert(at, format!("{} = {}", p.key, p.value));
+                at += 1;
+            }
+        }
+    }
+
+    let mut out = lines.join("\n");
+    if had_trailing_nl {
+        out.push('\n');
+    }
+    Ok(out)
+}
+
+/// Section-scoped field update on the config file on disk. Reads the current
+/// file (or falls back to the shipped example template when it does not exist
+/// yet), applies [`apply_field_patches`], then saves through the same
+/// validate-then-atomic-write path as whole-file saves.
+///
+/// Returns the created backup file name (None when no prior file existed).
+pub fn update_fields(path: &str, patches: &[FieldPatch]) -> Result<Option<String>, String> {
+    let _guard = lock();
+    let existing = Path::new(path).is_file();
+    let content = if existing {
+        read(path)?
+    } else {
+        EXAMPLE_CONFIG.to_string()
+    };
+    let next = apply_field_patches(&content, patches)?;
+    write_validated(path, &next)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use omni_core_logic::settings::{EXAMPLE_CONFIG as CFG_EXAMPLE, Settings};
+
+    fn patch(section: &str, key: &str, value: &str) -> FieldPatch {
+        FieldPatch {
+            section: section.to_string(),
+            key: key.to_string(),
+            value: value.to_string(),
+        }
+    }
+
+    #[test]
+    fn replaces_live_keys_and_preserves_other_sections() {
+        let base = "[server]\nbind_address = \"0.0.0.0\"\nport = 8080\n\n[network]\nmulticast_ttl = 64\nmulticast_interface = \"eth2\"\n\n[network.igmp]\nauto_fallback = true\n";
+        let out = apply_field_patches(
+            base,
+            &[
+                patch("server", "port", "9090"),
+                patch("network", "multicast_ttl", "128"),
+                patch("network", "multicast_interface", quoted("eth9")),
+            ],
+        )
+        .unwrap();
+        assert!(out.contains("port = 9090"));
+        assert!(out.contains("multicast_ttl = 128"));
+        assert!(out.contains("multicast_interface = \"eth9\""));
+        // untouched section and its values stay byte-identical.
+        assert!(out.contains("[network.igmp]\nauto_fallback = true"));
+        assert!(out.contains("bind_address = \"0.0.0.0\""));
+        assert_eq!(out.matches("multicast_ttl").count(), 1);
+        assert_eq!(out.matches("multicast_interface = \"eth2\"").count(), 0);
+    }
+
+    #[test]
+    fn missing_key_is_appended_inside_its_section() {
+        let base = "[server]\nbind_address = \"0.0.0.0\"\nport = 8080\n\n[network]\nmulticast_ttl = 64\n";
+        let out = apply_field_patches(base, &[patch("network", "igmp_leave_delay_ms", "5000")]).unwrap();
+        assert!(out.contains("multicast_ttl = 64"));
+        // appended after the last key of [network], before the following content
+        let net = out.split("[network]").nth(1).unwrap();
+        assert!(net.contains("multicast_ttl = 64\nigmp_leave_delay_ms = 5000"));
+    }
+
+    #[test]
+    fn commented_example_key_is_activated_in_place() {
+        // The shipped template ships caps as commented examples.
+        assert!(CFG_EXAMPLE.contains("# max_channels ="));
+        let out = apply_field_patches(
+            CFG_EXAMPLE,
+            &[
+                patch("network", "max_channels", "512"),
+                patch("network", "max_subscriptions", "2048"),
+            ],
+        )
+        .unwrap();
+        assert!(out.contains("max_channels = 512"));
+        assert!(out.contains("max_subscriptions = 2048"));
+        // The example still parses after the edit (validation gate).
+        Settings::parse(&out).expect("patched example must stay valid");
+        // No duplicate live keys.
+        assert_eq!(out.matches("max_channels =").count(), 1);
+    }
+
+    #[test]
+    fn missing_section_is_an_error() {
+        let base = "[database]\nbackend = \"sqlite\"\n";
+        let err = apply_field_patches(base, &[patch("server", "port", "1")]).unwrap_err();
+        assert!(err.contains("[server]"));
+    }
+
+    #[test]
+    fn quoted_escapes_backslash_and_quote() {
+        assert_eq!(quoted("eth2"), "\"eth2\"");
+        assert_eq!(quoted("a\"b\\c"), "\"a\\\"b\\\\c\"");
+    }
+}
