@@ -366,7 +366,8 @@ pub async fn get_logs(
 ///
 /// Console “断开” action: tears down the live multicast group(s) for the
 /// address, closing every viewer's stream (pipes EOF) and releasing the IGMP
-/// join.pub async fn disconnect_group(
+/// join.
+pub async fn disconnect_group(
     State(state): State<Arc<AppState>>,
     Query(params): Query<HashMap<String, String>>,
 ) -> impl IntoResponse {
