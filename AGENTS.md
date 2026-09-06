@@ -103,6 +103,8 @@
 ```
 omni-iptv-engine/
 ├── Cargo.toml              # Workspace 定义 (members + shared dependencies)
+├── config.toml.example     # 配置模板
+├── LICENSE                # GPL-2.0
 ├── src/
 │   └── main.rs            # 主二进制入口
 ├── core_network/          # 核心网络层 (Linux only)
@@ -163,7 +165,9 @@ omni-iptv-engine/
 │   └── index.html
 ├── packaging/
 │   ├── openwrt/
-│   │   └── package-static.sh  # 打包脚本
+│   │   ├── Makefile              # OpenWrt SDK Makefile
+│   │   ├── omniiptv-engine.init  # OpenWrt procd 启动脚本
+│   │   └── package-static.sh     # 静态 tar.gz 打包脚本
 │   └── systemd/
 │       ├── omniiptv-engine.service
 │       └── omniiptv-engine.sysusers
@@ -193,7 +197,7 @@ omni-iptv-engine/
 
 ### 数据库迁移
 
-`database.rs` 使用 sqlx 进行自动迁移（SQL 文件存放于 `core_logic/src/migrations/`）。
+`database.rs` 使用内联 `sqlx::query()` 迁移（所有 `CREATE TABLE IF NOT EXISTS` 直接写在 `run_migrations()` 中，无独立 migrations 目录）。启动时自动建表：`logical_channels`、`physical_streams`、`epg_cache`、`timeshift_records`、`settings`。字段增量通过 `ALTER TABLE` 动态添加（见 `database.rs` 源码）。
 
 ### IGMP 组播管理
 
@@ -525,6 +529,21 @@ fix: resolve IGMP leave race condition
 | POST | `/api/import/m3u` | 导入 M3U（JSON body: `{content: "..."}`） |
 | GET | `/api/import/m3u/url?url=` | 从 URL 拉取 M3U 并导入 |
 | GET | `/api/epg/match?name=` | EPG 名称归一化匹配 |
+
+### 运行时设置
+
+| 方法 | 路径 | 说明 |
+|------|------|------|
+| GET | `/api/settings` | 获取当前运行时开关（见下方） |
+| PUT | `/api/settings` | 更新运行时开关（JSON body） |
+
+**运行时开关**（存储于 SQLite `settings` 表，重启后持久化）：
+
+| 键 | 说明 |
+|----|------|
+| `source_policy_enabled` | 同频道源准入策略（true=启用，false=关闭） |
+| `import_group_enabled` | M3U 导入时是否按 tvg-id/name 聚合同名多 URL |
+| `source_follow_enabled` | Follow 模式：客户端直连 backup 源是否提升为 active 源 |
 
 ### 前端页面
 

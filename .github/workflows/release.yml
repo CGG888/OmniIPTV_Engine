@@ -184,7 +184,7 @@ jobs:
         run: |
           VER="${{ needs.resolve.outputs.version }}"
           bash packaging/openwrt/package-static.sh \
-            "target/$TRIPLE/release/omni-iptv-engine" \
+            "target/$TRIPLE/release/omniiptv-engine" \
             "$VER" "$LABEL" "$PWD"
 
       - name: Upload artifact
