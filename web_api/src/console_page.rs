@@ -294,8 +294,8 @@ pub const HTML: &str = r##"<!DOCTYPE html>
     </p>
     <p class="note">
       <b>尚未接入流路径的能力（规划中）：</b>RTP Jitter Buffer 乱序重排、SMPTE 2022-1 FEC、本地 GOP / FCC
-      快速切台，以及时移回看三模。对应 config.toml 的 <code>[qos]</code> / <code>[fcc]</code> /
-      <code>[timeshift]</code> 等键当前仅被解析，修改不会改变播放行为；
+      快速切台，以及时移回看三模。对应 config.toml 的 <code>[qos]</code> / <code>[timeshift]</code>
+      键当前仅被解析，修改不会改变播放行为（FCC 已无独立配置节，公开 <code>/rtp/</code> 忽略 <code>?fcc=</code>）；
       <code>[splice]</code> 与 <code>[server.security]</code> 同理。详见项目分析报告。
     </p>
   </section>

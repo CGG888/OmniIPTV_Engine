@@ -210,7 +210,7 @@ omni-iptv-engine/
 | 时移三模（`core_logic/timeshift.rs` Router / LocalRollingRecorder / WriteBuffer） | `state.rs` 构造 Router 后零调用；无 HTTP/回看入口 |
 | EPG 模糊匹配（`epg_matcher.rs` match_channel / FTS5） | `/api/epg/match` 仅返回 `normalize()` 结果；`epg_cache`/FTS5 表从不写入 |
 | DB 表 `physical_streams` / `epg_cache` / `timeshift_records` | 仅建表，无任何写路径 |
-| axum 侧 `/rtp/` 代理 + FCC burst（`handlers.rs` rtp_proxy / fetch_fcc_burst） | 公开 `/rtp/` 被 front server 直接处理且剥离 query，该路径不可达；`?fcc=` 不生效 |
+| axum 侧 `/rtp/` 代理 + FCC burst（rtp_proxy / fetch_fcc_burst / `[fcc]` 配置） | **已移除（P1）**：公开 `/rtp/` 由 front server 处理（忽略 `?fcc=`）；本地 GOP 快切仍属 `qos_engine` 库能力，规划中 |
 
 逐配置键的真实接线状态见 `config.toml.example` 的 NOTE 与 `docs/配置文件与已实现功能对照分析报告.md`。
 
@@ -558,7 +558,7 @@ fix: resolve IGMP leave race condition
 | 方法 | 路径 | 说明 |
 |------|------|------|
 | GET | `/stream/:id` | 按频道 active 源取流：rtp:// 组播直发；rtsp://、http:// 302 到引擎代理路由；https:// 302 直连 |
-| GET | `/rtp/*addr` | 直接 RTP 代理（无需 DB，格式 `/rtp/IP:PORT?fcc=host:port`） |
+| GET | `/rtp/*addr` | 直接 RTP 组播代理（front server 处理，无需 DB，格式 `/rtp/IP:PORT`） |
 | GET | `/rtsp/*addr` | RTSP 代理（格式 `/rtsp/host:port/path`） |
 | GET | `/http/*addr` | HTTP 代理（格式 `/http/host:port/path`） |
 | POST | `/api/stream/disconnect?ip=&port=[&peer=]` | 断开指定组播组（或指定客户端） |
@@ -609,7 +609,7 @@ fix: resolve IGMP leave race condition
 
 ## config.toml 配置结构
 
-完整配置节参考 `config.toml.example`，共 10 个 section：
+完整配置节参考 `config.toml.example`，顶层共 9 个 section（另含 `network.igmp` / `failover.watchdog` 子节）：
 
 | Section | 关键配置项 | 说明 |
 |---------|-----------|------|
@@ -618,8 +618,7 @@ fix: resolve IGMP leave race condition
 | `[network.igmp]` | `auto_fallback` | v3 失败自动回退 v2 |
 | `[splice]` | `pipe_capacity_kb`、`write_buffer_size_kb` | splice() 零拷贝参数 |
 | `[qos]` | `jitter_buffer_max`、`fec_enabled`、`fec_matrix_rows/cols` | Jitter Buffer + FEC |
-| `[fcc]` | `fcc_enabled`、`fcc_buffer_size_mb`、`default_fcc_server` | 快速切台 GOP 缓存 |
-| `[timeshift]` | `default_mode`（http_template / rtsp_bridge / local_rolling） | 时移回看模式 |
+| `[timeshift]` | `default_mode`（http_template / rtsp_bridge / local_rolling） | 时移回看模式（未接线） |
 | `[failover]` | `circuit_breaker_max_failures`、`switch_cooldown_ms` | 多源故障转移熔断（FailoverOrchestrator） |
 | `[failover.watchdog]` | `poll_interval_ms`、`no_data_polls`、`switch_cooldown_ms` | 服务端 no-data watchdog（auto_failover）参数，已接线，默认 2000/3/30000 |
 | `[database]` | `backend`（仅 sqlite）、`path`、`max_connections` | SQLite 路径及连接池 |
@@ -627,7 +626,7 @@ fix: resolve IGMP leave race condition
 
 **注意**: `[database] backend` 当前仅支持 `sqlite`，其他值启动时直接报错。
 
-**接线状态提示**: 并非所有配置键都已接入行为。`[server.security]`、`[splice]`、`[qos]` 整节未接线；`[fcc]`、`[timeshift]`、`[epg]`、`[logging] max_file_size_mb/max_files`、`igmp_version / igmp_join_delay_ms / auto_fallback` 仅解析（详见 `config.toml.example` 内的逐节 NOTE 与 `docs/配置文件与已实现功能对照分析报告.md`）。设置项如需改运行参数，只有控制台「设置」页 3 个开关（见上）**可在线生效并持久化**；其余配置修改后需重启进程。
+**接线状态提示**: 并非所有配置键都已接入行为。`[server.security]`、`[splice]`、`[qos]` 整节未接线；`[timeshift]`、`[epg]`、`[logging] max_file_size_mb/max_files`、`igmp_version / igmp_join_delay_ms / auto_fallback` 仅解析（`[fcc]` 已于 P1 移除；详见 `config.toml.example` 内的逐节 NOTE 与 `docs/配置文件与已实现功能对照分析报告.md`）。设置项如需改运行参数，只有控制台「设置」页 3 个开关（见上）**可在线生效并持久化**；其余配置修改后需重启进程。
 
 ---
 
@@ -653,3 +652,4 @@ omniiptv-engine [OPTIONS]
 | 2026-09-05 | 初始版本，补充架构图、技术栈、Hotfix 流程 |
 | 2026-09-05 | 补充 API 路由清单、config.toml 结构、CLI 参数参考 |
 | 2026-09-05 | 对齐实现现实：标注热重载未启动、QoS/时移/EPG/旧 splice 等“库实现未接线”状态、IGMP v3/回退与 [splice]/[server.security] 未接线、Vue 前端未嵌入（详见 docs/配置文件与已实现功能对照分析报告.md） |
+| 2026-09-05 | P1：watchdog 参数接线（新增 `[failover.watchdog]`，默认 2000/3/30000）；`/stream/:id` 按 active 源 scheme 分派（rtsp/http/https 302，udp/未知明确 4xx）；移除 FCC 残留（axum `/rtp` 路由、fetch_fcc_burst、stream_multicast_udp_with_fcc）与 `[fcc]` 配置节 |

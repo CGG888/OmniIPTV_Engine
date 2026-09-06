@@ -81,22 +81,6 @@ fec_matrix_rows = 4
 fec_matrix_cols = 20
 fec_window_ms = 30
 
-[fcc]
-# NOTE（基本未接线）：fcc_enabled / fcc_buffer_size_mb / auto_parse_pat_pmt
-# 无运行路径消费（无本地 GOP 缓存，无 PAT/PMT 解析）。
-# default_fcc_server 只被内部 axum 保留的 /rtp/ 代理读取，而公开 /rtp/ 由
-# front server 直接处理并剥离查询参数（?fcc= 不生效），因此 FCC 暂不可用。
-# Fast Channel Change (FCC) GOP buffer
-fcc_enabled = true
-fcc_buffer_size_mb = 4  # 4MB per channel
-
-# PAT/PMT injection
-auto_parse_pat_pmt = true
-
-# Default FCC server for fast channel change (host:port)
-# Can be overridden per-request via ?fcc=host:port query parameter
-# default_fcc_server = "124.232.149.47:15970"
-
 [timeshift]
 # NOTE（整节未接线）：TimeshiftRouter / LocalRollingRecorder 已入库但未接入
 # 任何 HTTP/拉流/回看入口，构造后无调用点。修改 enabled / default_mode /

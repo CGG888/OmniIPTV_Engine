@@ -209,14 +209,6 @@ jitter_buffer_max = 32      # 可配置 16-64
 jitter_buffer_watchdog_ms = 40
 ```
 
-### FCC 配置
-
-```toml
-[fcc]
-fcc_enabled = true
-fcc_buffer_size_mb = 4     # 每频道 4MB GOP 缓存
-```
-
 ## API 端点
 
 | 方法 | 路径 | 描述 |

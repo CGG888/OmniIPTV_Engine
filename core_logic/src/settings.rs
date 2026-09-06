@@ -75,8 +75,6 @@ pub struct Settings {
     #[serde(default)]
     pub qos: QosSettings,
     #[serde(default)]
-    pub fcc: FccSettings,
-    #[serde(default)]
     pub timeshift: TimeshiftSettings,
     #[serde(default)]
     pub failover: FailoverConfig,
@@ -95,7 +93,6 @@ impl Default for Settings {
             network: NetworkSettings::default(),
             splice: SpliceSettings::default(),
             qos: QosSettings::default(),
-            fcc: FccSettings::default(),
             timeshift: TimeshiftSettings::default(),
             failover: FailoverConfig::default(),
             database: DatabaseSettings::default(),
@@ -326,32 +323,6 @@ impl Default for QosSettings {
             fec_matrix_rows: 4,
             fec_matrix_cols: 20,
             fec_window_ms: 30,
-        }
-    }
-}
-
-// =========================================================================
-// [fcc] (mirrored; qos_engine consumers stay on Default for now)
-// =========================================================================
-
-/// `[fcc]` section.
-#[derive(Debug, Clone, Deserialize)]
-pub struct FccSettings {
-    pub fcc_enabled: bool,
-    pub fcc_buffer_size_mb: u32,
-    pub auto_parse_pat_pmt: bool,
-    /// Default FCC server address (host:port) for fast channel change
-    /// Example: "124.232.149.47:15970"
-    pub default_fcc_server: Option<String>,
-}
-
-impl Default for FccSettings {
-    fn default() -> Self {
-        Self {
-            fcc_enabled: true,
-            fcc_buffer_size_mb: 4,
-            auto_parse_pat_pmt: true,
-            default_fcc_server: None,
         }
     }
 }
