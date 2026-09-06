@@ -9,10 +9,10 @@
 
 OmniIPTV Engine 是一款面向家庭/小型商业场景的 IPTV 智能网关系统，采用 Rust 语言开发，实现：
 
-- **组播转 HTTP**: Linux IGMP 组播 join + UDP→HTTP 转发（当前为**用户态**转发，splice 零拷贝尚未实现）
+- **组播转 HTTP**: Linux IGMP 组播 join + UDP→HTTP 转发（半零拷贝：入向 UDP 用户态读取 → 每订阅者管道 → 出向 pipe→TCP 使用内核 splice()）
 - **极速切台 (FCC)**: 本地 GOP 环形快刷（库实现，待接入数据通路）
 - **QoS 保障**: RTP Jitter Buffer + SMPTE 2022-1 FEC 纠错（库实现，待接入数据通路）
-- **多源容错**: 主备源链 + 熔断器保护（手动切换 API 可用；看门狗自动探测待接线）
+- **多源容错**: 主备源链 + 熔断器保护；服务端 no-data 看门狗自动切源**已启用**（轮询 2s/判定 3 次/冷却 30s 为硬编码，暂不可配置）
 - **时移回看**: HTTP 模板/RTSP 桥接/本地 SSD 滚动录制三模架构（库实现，无对外路由）
 - **Web 管理**: Axum REST/WebSocket + Vue 3 前端（前端为骨架，尚未嵌入二进制）。离线交互演示：双击浏览器打开 `frontend/demo.html`
 
@@ -20,6 +20,7 @@ OmniIPTV Engine 是一款面向家庭/小型商业场景的 IPTV 智能网关系
 > （config → SQLite → API → IGMP join → HTTP 转发，以及 `/api/metrics`）。
 > 上表标注"库实现/待接入"的能力目前仅有库代码与单元测试，**尚未接入实际
 > 组播/HTTP 数据通路**。逐阶段真实完成度见 `OmniIPTV_Engine_执行计划.md` 顶部。
+> 配置文件逐键接线对照与「设置」缺口见 `docs/配置文件与已实现功能对照分析报告.md`。
 
 ## 架构
 
@@ -29,27 +30,27 @@ OmniIPTV Engine 是一款面向家庭/小型商业场景的 IPTV 智能网关系
 ├─────────────────────────────────────────────────────────────┤
 │  frontend (Vue 3 SPA)  ← 骨架，未构建/未嵌入                 │
 ├─────────────────────────────────────────────────────────────┤
-│  web_api (Axum 0.7)  ← 主运行链路                           │
-│    ├── REST API: /api/health|status|metrics|channels|epg    │
-│    ├── WebSocket: /api/ws (real-time dashboard)             │
-│    ├── /stream/:id  /rtp/:addr (组播→HTTP 转发)             │
-│    └── M3U8 exporter                                        │
+│  web_api (Axum 0.7)  ← 内部后端（front server 字节隧道进入）   │
+│    ├── REST: /api/health|status|diag|metrics|channels|logs    │
+│    ├── WebSocket: /ws (实时控制台)                             │
+│    ├── /stream/:id /rtsp/* /http/* 代理（组播/单播→HTTP）      │
+│    └── M3U 导入 /api/import/m3u（导出仅库函数，无对外路由）      │
 ├─────────────────────────────────────────────────────────────┤
 │  core_logic                                                 │
-│    ├── FailoverOrchestrator (主备源链 + 熔断；手动切换可用)  │
-│    ├── EpgMatcher (台标清洗 + Levenshtein；FTS5 未接线)      │
-│    ├── TimeshiftRouter (三模时移；无对外路由)                │
-│    └── MetricsRegistry (Prometheus，/api/metrics 已接线)     │
+│    ├── FailoverOrchestrator (主备源链 + 熔断；手动/自动切换)   │
+│    ├── EpgMatcher (台标清洗 + Levenshtein；仅 normalize 被调用)│
+│    ├── TimeshiftRouter (三模时移；无对外路由)                  │
+│    └── MetricsRegistry (Prometheus，/api/metrics 已接线)      │
 ├─────────────────────────────────────────────────────────────┤
-│  qos_engine  ← 库实现，当前无调用方                          │
-│    ├── JitterBuffer (RFC 1982 u16 序列号处理)               │
-│    ├── FecMatrixDecoder (SMPTE 2022-1 XOR)                 │
-│    └── FccRingBuffer (GOP 环形快刷)                         │
+│  qos_engine  ← 库实现，当前无调用方                           │
+│    ├── JitterBuffer (RFC 1982 u16 序列号处理)                 │
+│    ├── FecMatrixDecoder (SMPTE 2022-1 XOR)                   │
+│    └── FccRingBuffer (GOP 环形快刷)                           │
 ├─────────────────────────────────────────────────────────────┤
 │  core_network                                               │
-│    ├── IGMP 组播 join (原始 libc socket)                    │
-│    ├── forward_udp_to_tcp (用户态转发；真 splice 未实现)     │
-│    └── Multicast socket management                          │
+│    ├── IGMP 组播 join（IP_ADD_MEMBERSHIP；v3/回退未接线）      │
+│    ├── 现役 /rtp/：共享频道 rx + 出向 splice(pipe→TCP)        │
+│    └── splice.rs / stream_server.rs = 未接线旧实现             │
 └─────────────────────────────────────────────────────────────┘
 ```
 

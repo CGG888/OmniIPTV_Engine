@@ -237,20 +237,18 @@ pub const HTML: &str = r##"<!DOCTYPE html>
           </div>
         </div>
         <div class="flow-steps">
-          <div class="flow-step">📥 <b>IGMP Join</b> — 加入组播组</div>
+          <div class="flow-step">🚪 <b>Source Policy</b> — 同频道准入（当前源放行 / 备份源 302 / follow 提升）</div>
           <div class="flow-arrow">↓</div>
-          <div class="flow-step">📦 <b>Jitter Buffer</b> — RTP 乱序重排</div>
+          <div class="flow-step">📥 <b>IGMP Join</b> — 加入组播组（同频道共享 1 个 join + rx 线程）</div>
           <div class="flow-arrow">↓</div>
-          <div class="flow-step">🔧 <b>FEC</b> — SMPTE 2022-1 前向纠错</div>
+          <div class="flow-step">📦 <b>RTP 剥离</b> — 自动识别 raw TS / RTP 并去头</div>
           <div class="flow-arrow">↓</div>
-          <div class="flow-step">⚡ <b>FCC Burst</b> — GOP 环形缓存快切</div>
+          <div class="flow-step">🔄 <b>共享扇出</b> — 每订阅者独立管道；慢客户端丢弃不阻塞</div>
           <div class="flow-arrow">↓</div>
-          <div class="flow-step">🔄 <b>Failover</b> — 多源熔断自动切换</div>
-          <div class="flow-arrow">↓</div>
-          <div class="flow-step">🚪 <b>Source Policy</b> — 同频道准入过滤</div>
+          <div class="flow-step">⚙️ <b>splice()</b> — 管道 → TCP 内核零拷贝出向</div>
         </div>
         <div class="flow-out">输出 → <span>/rtp/IP:PORT</span></div>
-        <div class="flow-hint">IGMP 续订 · 302 重定向备份源</div>
+        <div class="flow-hint">无数据自动续订 IGMP · 无数据自动切源（服务端 watchdog）· drain 窗口保留 join</div>
       </div>
       <!-- 单播列 -->
       <div class="flow-col">
@@ -262,14 +260,14 @@ pub const HTML: &str = r##"<!DOCTYPE html>
           </div>
         </div>
         <div class="flow-steps">
-          <div class="flow-step">📥 <b>HTTP Proxy</b> — 转发 HTTP 上游</div>
+          <div class="flow-step">📥 <b>HTTP Proxy</b> — 直连转发 HTTP 上游</div>
           <div class="flow-arrow">↓</div>
-          <div class="flow-step">📥 <b>RTSP Proxy</b> — 透传 RTSP 流</div>
+          <div class="flow-step">📥 <b>RTSP Proxy</b> — 直连透传 RTSP 流</div>
           <div class="flow-arrow">↓</div>
-          <div class="flow-step">🛡️ <b>Failover</b> — 多源熔断自动切换</div>
+          <div class="flow-step">ℹ️ <b>直连透传</b> — 不经准入/熔断；切源走频道管理</div>
         </div>
         <div class="flow-out">输出 → <span>/http/*</span> 或 <span>/rtsp/*</span></div>
-        <div class="flow-hint">无需 IGMP，直接透传协议</div>
+        <div class="flow-hint">无需 IGMP · 频道级切源/熔断请用 /api/channels/:id/switch</div>
       </div>
       <!-- 时移列 -->
       <div class="flow-col">
@@ -281,20 +279,24 @@ pub const HTML: &str = r##"<!DOCTYPE html>
           </div>
         </div>
         <div class="flow-steps">
-          <div class="flow-step">🌐 <b>HTTP 模板</b> — 运营商回看服务器</div>
-          <div class="flow-arrow">↓ (优先)</div>
-          <div class="flow-step">📺 <b>RTSP 桥接</b> — 录制服务器回看</div>
-          <div class="flow-arrow">↓ (备选)</div>
-          <div class="flow-step">💾 <b>SSD 本地滚动</b> — 本地录制兜底</div>
+          <div class="flow-step">⏸️ <b>未启用</b> — 时移三模组件在库（HTTP 模板 / RTSP 桥接 / SSD 本地滚动）</div>
+          <div class="flow-arrow">↓</div>
+          <div class="flow-step">💡 <b>规划中</b> — 尚未接入任何拉流 / 回看入口</div>
         </div>
-        <div class="flow-out">输出 → <span>/stream/:id</span></div>
-        <div class="flow-hint">运营商 HTTP 模板优先，本地 SSD 兜底</div>
+        <div class="flow-out">当前无回看入口</div>
+        <div class="flow-hint">已入库的时移配置暂不生效</div>
       </div>
     </div>
     <p class="note">
       <b>同频道源准入已开启：</b>导入 M3U 后引擎认识每个频道的源地址；播放器并发请求该频道多个源时，
       只有<b>当前源</b>会被 join，其它备份源请求自动 <b>302 重定向</b>到当前源，避免多路全量组播同时占用带宽。
       详细逐频道/逐客户端连接情况见 <a href="/status" style="color:#60a5fa">/status</a> 状态页。
+    </p>
+    <p class="note">
+      <b>尚未接入流路径的能力（规划中）：</b>RTP Jitter Buffer 乱序重排、SMPTE 2022-1 FEC、本地 GOP / FCC
+      快速切台，以及时移回看三模。对应 config.toml 的 <code>[qos]</code> / <code>[fcc]</code> /
+      <code>[timeshift]</code> 等键当前仅被解析，修改不会改变播放行为；
+      <code>[splice]</code> 与 <code>[server.security]</code> 同理。详见项目分析报告。
     </p>
   </section>
 
@@ -412,7 +414,8 @@ pub const HTML: &str = r##"<!DOCTYPE html>
       </div>
     </div>
     <div id="setResult" class="result"></div>
-    <p class="note" style="padding:0 4px">设置自动保存，重启后保留。</p>
+    <p class="note" style="padding:0 4px">以上运行开关自动保存，重启后保留。引擎其余配置（网络/日志/数据库等）来自 config.toml，
+      修改后需重启进程生效；其中部分键当前版本仅解析、不影响行为（见「总览」说明与项目分析报告）。</p>
   </section>
 
   <footer>OmniIPTV Engine 控制台 · 数据来自 /api/diag 与 /api/import、/api/channels</footer>

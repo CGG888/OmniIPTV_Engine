@@ -1,5 +1,11 @@
 # OmniIPTV Engine Configuration
 # GPL-2.0 Licensed - https://github.com/CGG888/OmniIPTV_Engine
+#
+# ⚠️ 接线状态说明（重要）
+# 本示例文件是“配置契约”：所有键都能被解析与校验，但并非所有键都已
+# 接入运行时行为。改“未接线”键不会改变任何行为，容易造成“配了没用”的
+# 假象。逐节用 NOTE 标注了当前真实接线状态，完整对照见
+# docs/配置文件与已实现功能对照分析报告.md。
 
 [server]
 # Server binding
@@ -7,6 +13,8 @@ bind_address = "0.0.0.0"
 port = 8080
 
 [server.security]
+# NOTE（未接线）：本小节当前版本仅“可解析”，未实现 CORS 中间件与限流
+# 中间件；修改 cors_enabled / allowed_origins / rate_limit_rpm 不会改变行为。
 # Enable CORS for web console
 cors_enabled = true
 allowed_origins = ["*"]
@@ -22,8 +30,16 @@ multicast_recv_buffer_mb = 16
 # Network interface for multicast join (default when a channel URL has no "rtp://eth2@..." prefix).
 # Per-channel "rtp://<iface>@<ip>:<port>" URLs override this.
 multicast_interface = "eth2"
+
+# NOTE（部分未接线）：igmp_version 仅做“v2/v3 合法性”校验，代码中没有
+# 任何 IGMPv3 专用 join（IP_ADD_MEMBERSHIP 为经典 membership），实际使用
+# 版本取决于宿主机内核默认/系统参数；不存在“v3 失败自动回退 v2”逻辑
+# （见 [network.igmp].auto_fallback 的 NOTE）。
 igmp_version = "v3"  # v3 first, fallback to v2
 
+# NOTE（igmp_join_delay_ms 未接线，仅 igmp_leave_delay_ms 生效）：
+# join_delay 当前无任何消费点；leave_delay_ms 作为频道 drain 窗口使用
+# （最后一个观看者离开后保留组播 join 的时长）。
 # IGMP join/leave timing (ms)
 igmp_join_delay_ms = 10000
 igmp_leave_delay_ms = 10000
@@ -36,15 +52,23 @@ igmp_leave_delay_ms = 10000
 # max_subscriptions = 1024 # each subscription: 1 TCP fd + a 2-fd pipe
 
 [network.igmp]
+# NOTE（未接线）：auto_fallback 无任何消费点 —— 代码中不存在 IGMPv3 到
+# IGMPv2 的回退实现。
 # Auto-fallback: try v3 first, fall back to v2 on failure
 auto_fallback = true
 
 [splice]
+# NOTE（未接线）：本小节当前版本仅“可解析”。现役转发为“半零拷贝”：
+# 入向 UDP 由用户态读取后写入每订阅者管道（管道容量固定 1 MiB，不受
+# pipe_capacity_kb 控制），出向管道 → TCP 使用内核 splice()。
+# 修改 pipe_capacity_kb / write_buffer_size_kb 不会改变行为。
 # Linux splice() zero-copy settings
 pipe_capacity_kb = 1024  # 1MB pipe capacity
 write_buffer_size_kb = 4096  # 4MB write buffer
 
 [qos]
+# NOTE（整节未接线）：qos_engine crate 目前没有任何 crate 依赖/调用它，
+# 不会进入任何拉流路径。修改本节所有键均不改变行为。
 # Jitter Buffer configuration (packets 16-64)
 jitter_buffer_max = 32
 jitter_buffer_watchdog_ms = 40
@@ -58,6 +82,10 @@ fec_matrix_cols = 20
 fec_window_ms = 30
 
 [fcc]
+# NOTE（基本未接线）：fcc_enabled / fcc_buffer_size_mb / auto_parse_pat_pmt
+# 无运行路径消费（无本地 GOP 缓存，无 PAT/PMT 解析）。
+# default_fcc_server 只被内部 axum 保留的 /rtp/ 代理读取，而公开 /rtp/ 由
+# front server 直接处理并剥离查询参数（?fcc= 不生效），因此 FCC 暂不可用。
 # Fast Channel Change (FCC) GOP buffer
 fcc_enabled = true
 fcc_buffer_size_mb = 4  # 4MB per channel
@@ -70,6 +98,11 @@ auto_parse_pat_pmt = true
 # default_fcc_server = "124.232.149.47:15970"
 
 [timeshift]
+# NOTE（整节未接线）：TimeshiftRouter / LocalRollingRecorder 已入库但未接入
+# 任何 HTTP/拉流/回看入口，构造后无调用点。修改 enabled / default_mode /
+# 子节参数不会改变行为。local_rolling 的 max_storage_gb 不在配置中（硬编码
+# 20GB）；route_local_rolling 忽略 storage_path 硬编码
+# /mnt/nvme_ssd/timeshift；rtsp_bridge 模式无 rtsp_url 可配（必然不可用）。
 # Timeshift/replay settings
 enabled = true
 default_mode = "local_rolling"  # http_template, rtsp_bridge, local_rolling
@@ -85,6 +118,11 @@ write_buffer_kb = 4096  # 4MB SSD protection buffer
 template = "http://replay.example.com/channel/{channel}?btime={btime}&etime={etime}"
 
 [failover]
+# NOTE（部分接线）：switch_cooldown_ms / circuit_breaker_* 经
+# FailoverOrchestrator 生效（手动/自动切源时）。watchdog_interval_ms 只被
+# 从未启动的 FailoverOrchestrator::start_watchdog 读取 —— 实际运行的无数据
+# 自动切源守护（web_api/auto_failover.rs）参数为硬编码：2s 轮询 / 连续 3 次
+# 无增长≈6s 判定 / 30s 切源冷却，与本节数值无关。
 # Multi-source failover settings
 watchdog_interval_ms = 500
 switch_cooldown_ms = 200
@@ -93,6 +131,7 @@ circuit_breaker_cooldown_secs = 300
 
 [database]
 # Database backend: sqlite, postgres, mysql
+# NOTE：当前仅 sqlite 通过校验，postgres/mysql 会在启动时直接报错退出。
 backend = "sqlite"
 path = "/var/lib/omniiptv/omniiptv.db"
 
@@ -100,6 +139,11 @@ path = "/var/lib/omniiptv/omniiptv.db"
 max_connections = 10
 
 [epg]
+# NOTE（基本未接线）：max_levenshtein_distance 进入 EpgMatcher 配置，但
+# EpgMatcher 的模糊匹配（match_channel，含 FTS5）当前没有运行期调用方
+# （/api/epg/match 仅返回名称归一化结果；epg_cache 表从不写入）。
+# fts5_tokenizer 只被解释为“是否关闭 FTS5”（值为 off 才关闭），其值
+# （trigram/english/unicode61）不会改变任何 SQL。
 # EPG matcher settings
 max_levenshtein_distance = 5
 
@@ -114,6 +158,8 @@ format = "json"  # json, compact, pretty
 # Log directory; set to enable daily file rotation. Absent/empty => stderr only.
 dir = "/var/log/omniiptv"
 
+# NOTE（未接线）：轮转为按天（tracing_appender::rolling::daily），与大小无关；
+# max_file_size_mb / max_files 无消费点，旧日志不会自动清理/限量。
 # Log rotation
 max_file_size_mb = 100
 max_files = 5

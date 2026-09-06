@@ -45,15 +45,19 @@
 └─────────────────────────────────────────────────────────────────┘
 ```
 
+> 注：上图中 “QoS Engine” 与 “Frontend 嵌入二进制” 属**目标架构**。当前现实：`qos_engine`
+> 无任何 crate 依赖（未接入运行路径）；Vue 3 前端未嵌入二进制，现役 UI 是 `web_api` 内
+> Rust 内嵌的 `/status`、`/console` 独立 HTML 页。逐项对照见「实现状态速查」。
+
 ### 分层职责
 
 | 层级 | 目录 | 职责 |
 |------|------|------|
 | **主入口** | `src/` | 程序启动、CLI 解析、日志初始化、组件组装 |
 | **核心网络层** | `core_network/` | IGMP 组播管理、splice() 零拷贝转发、频道注册、流控策略 |
-| **QoS 引擎** | `qos_engine/` | RTP Jitter Buffer、FEC 前向纠错、FCC 快速切台 |
+| **QoS 引擎** | `qos_engine/` | RTP Jitter Buffer、FEC 前向纠错、FCC 快速切台（**库实现，未接入运行路径**） |
 | **核心业务层** | `core_logic/` | 频道管理、EPG 匹配、时移、回看、故障转移、数据库 |
-| **Web API 层** | `web_api/` | Axum REST API、WebSocket 控制台、M3U 导出、状态页 |
+| **Web API 层** | `web_api/` | Axum REST API、WebSocket 控制台、M3U 导入、状态页 |
 
 ---
 
@@ -110,7 +114,7 @@ omni-iptv-engine/
 ├── core_network/          # 核心网络层 (Linux only)
 │   ├── src/
 │   │   ├── lib.rs
-│   │   ├── igmp.rs       # IGMP v2/v3 组播管理
+│   │   ├── igmp.rs       # IGMP 组播 join（仅 IP_ADD_MEMBERSHIP，v3/回退未接线）
 │   │   ├── splice.rs     # splice() 零拷贝转发
 │   │   ├── splice_server.rs  # 前端服务器 /rtp/ 入口
 │   │   ├── channel.rs    # 频道注册表 + 订阅统计
@@ -121,7 +125,7 @@ omni-iptv-engine/
 │   │   ├── config.rs
 │   │   └── error.rs
 │   └── Cargo.toml
-├── qos_engine/            # QoS 引擎
+├── qos_engine/            # QoS 引擎（库实现，未接入运行路径）
 │   ├── src/
 │   │   ├── lib.rs
 │   │   ├── jitter_buffer.rs  # RTP 乱序重排
@@ -154,7 +158,7 @@ omni-iptv-engine/
 │   │   ├── config.rs
 │   │   └── error.rs
 │   └── Cargo.toml
-├── frontend/              # Vue 3 前端 (嵌入二进制)
+├── frontend/              # Vue 3 前端（骨架；未嵌入二进制，现役 UI 为 Rust 内嵌页）
 │   ├── src/
 │   │   ├── main.ts
 │   │   ├── App.vue
@@ -191,9 +195,24 @@ omni-iptv-engine/
 
 ## 关键设计模式
 
-### 配置热重载
+### 配置热重载（⚠️ 现状：仅骨架，未启动）
 
-`config_hot_reload.rs` 监控配置文件变更，自动重新加载并验证，无需重启服务。
+`core_logic/config_hot_reload.rs` 提供了基于 `notify` 的配置文件监听、变更事件判定与校验骨架（`watch_config_task`），但**当前没有任何调用点**：`main.rs` / `web_api` 均未启动该任务。因此修改 `config.toml` 需**重启进程**才生效；切勿在文档或对用户承诺“自动热加载”。
+
+### 实现状态速查（重要，避免把“库代码”当“已接线”）
+
+以下模块/能力在代码库中存在且可编译，但**当前未接入任何运行路径**，仅有库代码与单元测试：
+
+| 能力 | 现状 |
+|---|---|
+| `qos_engine`（Jitter Buffer / SMPTE 2022-1 FEC / FCC GOP 缓存） | 无任何 crate 依赖它（workspace 内无 `omni_qos` 引用），不参与拉流 |
+| `core_network/stream_server.rs` + `splice.rs::forward_udp_to_tcp` | 无运行期调用方（现役为 `splice_server.rs` front server 架构） |
+| 时移三模（`core_logic/timeshift.rs` Router / LocalRollingRecorder / WriteBuffer） | `state.rs` 构造 Router 后零调用；无 HTTP/回看入口 |
+| EPG 模糊匹配（`epg_matcher.rs` match_channel / FTS5） | `/api/epg/match` 仅返回 `normalize()` 结果；`epg_cache`/FTS5 表从不写入 |
+| DB 表 `physical_streams` / `epg_cache` / `timeshift_records` | 仅建表，无任何写路径 |
+| axum 侧 `/rtp/` 代理 + FCC burst（`handlers.rs` rtp_proxy / fetch_fcc_burst） | 公开 `/rtp/` 被 front server 直接处理且剥离 query，该路径不可达；`?fcc=` 不生效 |
+
+逐配置键的真实接线状态见 `config.toml.example` 的 NOTE 与 `docs/配置文件与已实现功能对照分析报告.md`。
 
 ### 数据库迁移
 
@@ -201,11 +220,15 @@ omni-iptv-engine/
 
 ### IGMP 组播管理
 
-`igmp.rs` 使用原生 `libc` socket（绕过 socket2 的封装），直接调用 `IP_ADD_MEMBERSHIP` / `IP_DROP_MEMBERSHIP`。
+`igmp.rs` 使用原生 `libc` socket（绕过 socket2 的封装），直接调用 `IP_ADD_MEMBERSHIP` / `IP_DROP_MEMBERSHIP`（经典 membership）。
 
-### 零拷贝转发
+注意：config 中的 `[network] igmp_version` 与 `[network.igmp] auto_fallback` **仅有“可解析/可校验”实现，无对应行为** —— 代码不存在 IGMPv3 专用 join 与 v3→v2 回退；`igmp_join_delay_ms` 亦无消费点（`igmp_leave_delay_ms` 作为 drain 窗口生效）。
 
-`splice.rs` 当前为用户态转发（通过 `nix::uio::splice()`，真正的内核 splice() 待实现）。
+### 零拷贝转发（半零拷贝）
+
+现役 `/rtp/` 公共路径（`splice_server.rs` + `channel.rs`）为“半零拷贝”：入向 UDP 由 rx 线程**用户态** `recvfrom` 后写入每订阅者管道（管道容量固定 1 MiB），出向**管道 → TCP 使用内核 `libc::splice()`**。
+
+`core_network/splice.rs::forward_udp_to_tcp`（含 `nix` 用法）与 `stream_server.rs` 为另一套未接线的旧实现，**无运行期调用方**；`[splice]` 配置整节未接线。
 
 ### 日志追踪
 
@@ -503,7 +526,7 @@ fix: resolve IGMP leave race condition
 | 修改依赖版本 | 编辑根 `Cargo.toml` 的 `[workspace.dependencies]` |
 | 添加新 crate | 在 workspace `members` 数组中添加路径，并创建对应的 `Cargo.toml` |
 | 修改 Web API | 在 `web_api/src/routes.rs` 添加路由，`web_api/src/handlers.rs` 添加处理函数 |
-| 修改前端 | 在 `frontend/` 目录修改 Vue 组件，构建后使用 `rust-embed` 自动嵌入 |
+| 修改前端 | 现役 UI 直接改 `web_api/src/console_page.rs` / `status_page.rs` 内嵌 HTML（Rust 字符串）；`frontend/`（Vue 3 骨架）未嵌入二进制，改动不会进入产物 |
 
 ---
 
@@ -603,6 +626,8 @@ fix: resolve IGMP leave race condition
 
 **注意**: `[database] backend` 当前仅支持 `sqlite`，其他值启动时直接报错。
 
+**接线状态提示**: 并非所有配置键都已接入行为。`[server.security]`、`[splice]`、`[qos]` 整节未接线；`[fcc]`、`[timeshift]`、`[epg]`、`[logging] max_file_size_mb/max_files`、`igmp_version / igmp_join_delay_ms / auto_fallback` 仅解析（详见 `config.toml.example` 内的逐节 NOTE 与 `docs/配置文件与已实现功能对照分析报告.md`）。设置项如需改运行参数，只有控制台「设置」页 3 个开关（见上）**可在线生效并持久化**；其余配置修改后需重启进程。
+
 ---
 
 ## CLI 参数参考
@@ -626,3 +651,4 @@ omniiptv-engine [OPTIONS]
 |------|----------|
 | 2026-09-05 | 初始版本，补充架构图、技术栈、Hotfix 流程 |
 | 2026-09-05 | 补充 API 路由清单、config.toml 结构、CLI 参数参考 |
+| 2026-09-05 | 对齐实现现实：标注热重载未启动、QoS/时移/EPG/旧 splice 等“库实现未接线”状态、IGMP v3/回退与 [splice]/[server.security] 未接线、Vue 前端未嵌入（详见 docs/配置文件与已实现功能对照分析报告.md） |
