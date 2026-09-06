@@ -545,6 +545,8 @@ fix: resolve IGMP leave race condition
 | GET | `/api/config/file/backups` | 配置文件备份清单（`*.bak-*`） |
 | POST | `/api/config/file/restore` | 恢复指定/最近备份（先校验后写，写前再备份当前） |
 | POST | `/api/config/file/default` | 重置为示例默认模板（`EXAMPLE_CONFIG`，先备份当前） |
+| GET | `/api/config/file/fields` | 结构化读取 `[server]` / `[network]` 字段（白名单键；文件缺失返回引擎默认值并标 `source:default`） |
+| PUT | `/api/config/file/fields` | 按节更新 `[server]`/`[network]` 字段（白名单 + 范围校验，失败 400 不落盘）：节感知文本替换保留注释/其它节，经 `Settings::parse` 校验 + 备份 + 原子写；**需重启生效**（不做热应用） |
 | GET | `/api/metrics` | Prometheus 格式 metrics 导出 |
 | GET | `/status` | 独立 HTML 连接状态页（单文件，无需前端构建） |
 
@@ -603,6 +605,14 @@ fix: resolve IGMP leave race condition
 日志级别（`logging.level`，trace/debug/info/warn/error）经 `{"logging":{"level":"debug"}}` 通过
 **进程内动态级别过滤器**（`web_api/log_filter.rs`，原子过滤器，非 tracing reload 类型）**即时切换**
 （格式与输出目标在启动时定型、不可热改），不持久化，重启回退 config.toml / RUST_LOG。
+
+**`[server]` / `[network]` 结构化编辑（与上述"即时生效"不同）**：这两个节是**启动参数**
+（front server 启动时固化，见 `splice_server.rs` / `ChannelRegistry.cfg`），控制台「服务器/网络参数」
+面板经 `GET/PUT /api/config/file/fields` 做**节感知字段更新**——只改磁盘 config.toml 的白名单键
+（server.bind_address/port；network.multicast_ttl/recv_buffer_mb/multicast_interface/
+igmp_leave_delay_ms/max_channels/max_subscriptions），保留注释/其它节，经 `Settings::parse` 校验 +
+自动备份 + 原子写，**需重启进程生效**（不做热应用）。`igmp_version`/`igmp_join_delay_ms`/
+`auto_fallback` 未接线，不在表单开放范围。
 
 ### 前端页面
 
@@ -674,3 +684,5 @@ omniiptv-engine [OPTIONS]
 | 2026-09-05 | P2：新增只读 `GET /api/config`（生效配置摘要 + wired 接线状态标记）；`PUT /api/settings` 支持 `watchdog:{...}` 进程内在线调整（不持久化，重启回退 config.toml）；控制台「设置」页新增看门狗编辑表单与“生效配置摘要（只读）”面板 |
 | 2026-09-06 | P3-T1：`[failover]` 熔断/切源防抖参数在线可调（FailoverOrchestrator 改共享 `Arc<RwLock<FailoverConfig>>` + `refresh_breaker_params` 刷新存量熔断器）；`PUT /api/settings` 支持 `failover:{...}`；控制台新增“熔断与切源防抖”表单 |
 | 2026-09-06 | P3-T2：日志级别在线切换——自研进程内动态级别过滤器 `web_api/log_filter.rs`（`Arc<AtomicU8>` + 实现 `tracing_subscriber::layer::Filter`，无 tracing reload 类型），init_tracing 用 registry 装配并以该过滤器替代 EnvFilter；`PUT /api/settings` 支持 `logging:{level}`；设置页新增日志级别下拉；格式/输出目标仍启动定型。说明：初版曾误用 `tracing reload` 方案（先后因不存在的 `reload` cargo feature、axum Handler/Send 约束失败），已整体改为动态过滤器方案（commit `9a934ad` 修 feature，`a9d364e` 落定动态过滤器方案） |
+| 2026-09-06 | P4-B1：配置文件整文件管理——`GET/PUT /api/config/file`（整文件读写，`Settings::parse` 校验失败 400 不落盘）、`GET /api/config/file/backups`、`POST /api/config/file/restore`、`POST /api/config/file/default`（`EXAMPLE_CONFIG` 内嵌示例模板）；写前自动备份剪 5、原子写；AppState 携带启动固定 `config_path`；设置页新增「配置文件管理」面板（查看/编辑/下载/备份恢复/恢复默认），保存需重启生效（commit `cdf03a7` / `394b347`；`95d11f9` 修复 lib-test 使 CI `--all-targets` 首次全绿） |
+| 2026-09-06 | P5-A1：设置页「服务器/网络参数」结构化表单——`GET/PUT /api/config/file/fields`（白名单 server/network 键 + 范围校验；节感知文本替换保留注释/其它节；经 `Settings::parse` 校验 + 备份 + 原子写；**写文件需重启生效**，区别于 watchdog/failover/logging 的进程内即时调整）；未接线键 igmp_version/igmp_join_delay_ms/auto_fallback 不开放 |

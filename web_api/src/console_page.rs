@@ -492,6 +492,75 @@ pub const HTML: &str = r##"<!DOCTYPE html>
       </div>
     </div>
     <div class="panel">
+      <h2>服务器 / 网络参数 <span class="count">写 config.toml · 重启后生效</span></h2>
+      <div style="padding:4px 16px 12px">
+        <div class="setting">
+          <div>
+            <div class="s-name">监听地址 [server]</div>
+            <div class="note">引擎公开端口绑定地址。保存后需重启进程生效；改错可能无法再访问本控制台（可用「配置文件管理」
+              的备份恢复回滚）。</div>
+          </div>
+          <div class="row" style="gap:8px;flex-wrap:wrap">
+            <input type="text" id="netBind" spellcheck="false" placeholder="0.0.0.0"
+              style="width:180px;background:#0b1526;color:#e2e8f0;border:1px solid #334155;border-radius:6px;padding:7px 10px">
+            <input type="number" id="netPort" min="1" max="65535" placeholder="8080"
+              style="width:120px;background:#0b1526;color:#e2e8f0;border:1px solid #334155;border-radius:6px;padding:7px 10px">
+            <span class="note">地址 : 端口</span>
+          </div>
+        </div>
+        <div class="setting" style="border-top:1px solid #1e293b">
+          <div>
+            <div class="s-name">组播 TTL</div>
+            <div class="note">出向组播包的 TTL（1–255，默认 64）。</div>
+          </div>
+          <input type="number" id="netTtl" min="1" max="255" placeholder="64"
+            style="width:120px;background:#0b1526;color:#e2e8f0;border:1px solid #334155;border-radius:6px;padding:7px 10px">
+        </div>
+        <div class="setting" style="border-top:1px solid #1e293b">
+          <div>
+            <div class="s-name">组播接收缓冲 (MB)</div>
+            <div class="note">每频道 UDP 接收缓冲（1–512，默认 16）。实际生效还受系统 net.core.rmem_max 上限约束。</div>
+          </div>
+          <input type="number" id="netRcv" min="1" max="512" placeholder="16"
+            style="width:120px;background:#0b1526;color:#e2e8f0;border:1px solid #334155;border-radius:6px;padding:7px 10px">
+        </div>
+        <div class="setting" style="border-top:1px solid #1e293b">
+          <div>
+            <div class="s-name">组播接口</div>
+            <div class="note">默认加入组播的网卡名（如 eth2）。置空 = 保持文件现状；频道 URL 的 rtp://&lt;iface&gt;@ 前缀会覆盖。
+              改错网卡名会导致 join 失败——请谨慎。</div>
+          </div>
+          <input type="text" id="netIface" spellcheck="false" placeholder="eth2（留空不改）"
+            style="width:200px;background:#0b1526;color:#e2e8f0;border:1px solid #334155;border-radius:6px;padding:7px 10px">
+        </div>
+        <div class="setting" style="border-top:1px solid #1e293b">
+          <div>
+            <div class="s-name">IGMP leave 延迟 (ms)</div>
+            <div class="note">最后一个观看者离开后保留组播 join 的时长（100–3600000，默认 10000）。</div>
+          </div>
+          <input type="number" id="netLeave" min="100" max="3600000" step="100" placeholder="10000"
+            style="width:140px;background:#0b1526;color:#e2e8f0;border:1px solid #334155;border-radius:6px;padding:7px 10px">
+        </div>
+        <div class="setting" style="border-top:1px solid #1e293b">
+          <div>
+            <div class="s-name">频道 / 订阅上限（可选）</div>
+            <div class="note">留空 = 不修改（保持自动推导或文件值）；填数则写入固定上限，重启生效。</div>
+          </div>
+          <div class="row" style="gap:8px;flex-wrap:wrap">
+            <input type="number" id="netMaxCh" min="1" max="100000" placeholder="max_channels（留空不改）"
+              style="width:200px;background:#0b1526;color:#e2e8f0;border:1px solid #334155;border-radius:6px;padding:7px 10px">
+            <input type="number" id="netMaxSub" min="1" max="100000" placeholder="max_subscriptions（留空不改）"
+              style="width:200px;background:#0b1526;color:#e2e8f0;border:1px solid #334155;border-radius:6px;padding:7px 10px">
+          </div>
+        </div>
+        <button class="primary" id="netSave" type="button" style="margin-top:12px">保存服务器/网络参数</button>
+        <span id="netEffective" class="note" style="margin-left:10px"></span>
+        <div id="netResult" class="result"></div>
+        <p class="note" style="padding:0 2px">保存仅写入磁盘的 [server] / [network] 节并自动备份（保留最近 5 份）；注释与其它节原样保留。
+          <b>需重启进程生效</b>。未开放：igmp_version / igmp_join_delay_ms / auto_fallback（当前版本仅解析，修改不改变行为）。</p>
+      </div>
+    </div>
+    <div class="panel">
       <h2>生效配置摘要（只读） <span class="count" id="cfgHint"></span></h2>
       <div style="padding:6px 16px 12px">
         <div id="cfgBody"
@@ -1183,11 +1252,22 @@ pub const HTML: &str = r##"<!DOCTYPE html>
         if (!j || j.success !== true) throw new Error("bad payload");
         renderConfigSummary(j.data || {});
         $("cfgHint").textContent = "来自 /api/config";
+        // Effective (startup) values for the server/network editor.
+        var d = j.data || {};
+        var sv = d.server || {}, nw = d.network || {};
+        var eff = "当前生效（启动时）：" + sv.bind_address + ":" + sv.port +
+          " · TTL " + nw.multicast_ttl +
+          " · recv " + nw.multicast_recv_buffer_mb + "MB" +
+          " · leave " + nw.igmp_leave_delay_ms + "ms" +
+          " · iface " + (nw.multicast_interface || "默认");
+        $("netEffective").textContent = eff;
       })
       .catch(function () {
         $("cfgHint").textContent = "读取失败";
         $("cfgBody").textContent = "无法获取配置摘要（/api/config 不可用）";
       });
+    // Server/network structured editor seed (from the on-disk file).
+    loadNetFields();
     // Config file management panel data.
     loadConfigFileUI();
   }
@@ -1289,6 +1369,75 @@ pub const HTML: &str = r##"<!DOCTYPE html>
         var lv = ((j.data || {}).logging || {}).level;
         $("logLevel").value = lv || "info";
         el.textContent = "日志级别已切换为 " + lv + "（即时生效；重启后恢复 config.toml / RUST_LOG）";
+      })
+      .catch(function (e) { el.className = "result err"; el.textContent = "保存失败：" + e.message; });
+  }
+
+  // ---------- server/network structured editor (writes config.toml) ----------
+  function loadNetFields() {
+    fetch("/api/config/file/fields", { cache: "no-store" })
+      .then(function (r) { return r.json(); })
+      .then(function (j) {
+        if (!j || j.success !== true) throw new Error((j && j.error) || "读取失败");
+        var d = j.data || {};
+        var sv = d.server || {}, nw = d.network || {};
+        $("netBind").value = sv.bind_address != null ? sv.bind_address : "";
+        $("netPort").value = sv.port != null ? sv.port : "";
+        $("netTtl").value = nw.multicast_ttl != null ? nw.multicast_ttl : "";
+        $("netRcv").value = nw.multicast_recv_buffer_mb != null ? nw.multicast_recv_buffer_mb : "";
+        $("netIface").value = nw.multicast_interface || "";
+        $("netLeave").value = nw.igmp_leave_delay_ms != null ? nw.igmp_leave_delay_ms : "";
+        $("netMaxCh").value = nw.max_channels != null ? nw.max_channels : "";
+        $("netMaxSub").value = nw.max_subscriptions != null ? nw.max_subscriptions : "";
+        var note = $("netResult");
+        note.className = "result ok";
+        note.textContent = "表单预填自磁盘配置（" + (d.source === "default" ? "文件不存在，显示引擎默认值；保存将新建" : "config.toml") + "）。";
+      })
+      .catch(function (e) {
+        var el = $("netResult");
+        el.className = "result err";
+        el.textContent = "读取字段失败：" + e.message;
+      });
+  }
+
+  function saveNetFields() {
+    var el = $("netResult");
+    var fields = { server: {}, network: {} };
+    function num(id, dst, key) {
+      var v = $(id).value.trim();
+      if (v !== "") {
+        var n = Number(v);
+        if (isNaN(n)) { alert("字段 " + key + " 必须是数字"); return false; }
+        dst[key] = n;
+      }
+      return true;
+    }
+    var b = $("netBind").value.trim();
+    if (b !== "") fields.server.bind_address = b;
+    if (!num("netPort", fields.server, "port")) return;
+    if (!num("netTtl", fields.network, "multicast_ttl")) return;
+    if (!num("netRcv", fields.network, "multicast_recv_buffer_mb")) return;
+    if (!num("netLeave", fields.network, "igmp_leave_delay_ms")) return;
+    var iface = $("netIface").value.trim();
+    if (iface !== "") fields.network.multicast_interface = iface;
+    if (!num("netMaxCh", fields.network, "max_channels")) return;
+    if (!num("netMaxSub", fields.network, "max_subscriptions")) return;
+    var payload = { fields: fields };
+    el.className = "result ok";
+    el.textContent = "校验并保存中…";
+    fetch("/api/config/file/fields", {
+      method: "PUT",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(payload),
+    })
+      .then(function (r) { return r.json(); })
+      .then(function (j) {
+        if (!j || j.success !== true) throw new Error((j && j.error) || "保存失败");
+        var d = j.data || {};
+        el.className = "result ok";
+        el.textContent = "已保存（更新：" + (d.fields_updated || []).join("、") +
+          " · 备份：" + (d.backup || "无") + "）。请重启进程后生效。";
+        loadNetFields();
       })
       .catch(function (e) { el.className = "result err"; el.textContent = "保存失败：" + e.message; });
   }
@@ -1407,6 +1556,7 @@ pub const HTML: &str = r##"<!DOCTYPE html>
   });
   $("wdSave").addEventListener("click", saveWatchdog);
   $("fbSave").addEventListener("click", saveFailover);
+  $("netSave").addEventListener("click", saveNetFields);
   $("logLevel").addEventListener("change", function () {
     saveLogLevel(this.value);
   });
