@@ -124,7 +124,12 @@ pub fn start_front_server(
     Ok((handle, registry_handle))
 }
 
-/// HTTP/1.1 request head captured from the client (first line + headers).
+/// HTTP/1.1 request head captured from the client: the request line plus all
+/// headers through the terminating blank line (`\r\n\r\n`). The complete head
+/// is needed so tunneled requests can be rewritten (X-Omni-Peer injection and
+/// deterministic Connection: close) without colliding with the client's own
+/// headers. Bytes read past the blank line (an over-read into a request body)
+/// stay in the buffer and are preserved in order when the head is replayed.
 fn read_request_head(client: &mut TcpStream) -> io::Result<Vec<u8>> {
     // Slow clients must not pin a thread forever.
     client.set_read_timeout(Some(Duration::from_secs(10)))?;
@@ -140,8 +145,8 @@ fn read_request_head(client: &mut TcpStream) -> io::Result<Vec<u8>> {
             break;
         }
         buf.extend_from_slice(&chunk[..n]);
-        // We only need the first line to route. Cap the head at 16 KiB.
-        if buf.len() >= 16 * 1024 || buf.windows(2).any(|w| w == b"\r\n") {
+        // Cap the head at 16 KiB; stop once the header block is complete.
+        if buf.len() >= 16 * 1024 || buf.windows(4).any(|w| w == b"\r\n\r\n") {
             break;
         }
     }
@@ -257,13 +262,17 @@ fn handle_client(
         .peer_addr()
         .unwrap_or_else(|_| SocketAddr::from(([0, 0, 0, 0], 0)))
         .to_string();
-    // WebSocket upgrades must survive the 101 handshake, so they are relayed
-    // without forcing Connection: close. Every other tunneled request is told
-    // to close: the browser then opens a fresh connection per request, and each
-    // request's first (only) line is re-classified here — /rtp//live/ stream
-    // requests can no longer slip past the front server into axum, where no
-    // ChannelRegistry entry (and thus no /status row) would ever be created.
-    let ws_upgrade = target == "/ws";
+    // A WebSocket upgrade must survive the 101 handshake, so it is relayed
+    // without forcing Connection: close (detected from the request target or
+    // the Upgrade header — the full head is available now).
+    let ws_upgrade = target == "/ws" || contains_ignore_case(&head, b"upgrade: websocket");
+    // Every other tunneled request is told to close: rewritten_head drops the
+    // client's own Connection header and injects a single "Connection: close",
+    // so the backend reliably closes each relayed connection after its response.
+    // The browser then opens a fresh connection per request and each request's
+    // first (only) line is re-classified here — /rtp//live/ stream requests can
+    // no longer slip past the front server into axum, where no ChannelRegistry
+    // entry (and thus no /status row with the real client address) would exist.
     debug!(path = %target, ws_upgrade = %ws_upgrade, "tunneling request to backend");
     tunnel_to_backend(client, backend, &head, &peer, !ws_upgrade)
 }
@@ -496,28 +505,76 @@ fn splice_pipe_to_tcp(pipe_r: libc::c_int, tcp_fd: libc::c_int) -> io::Result<()
     }
 }
 
-/// Insert per-request forwarding headers into the request head replayed to the
-/// backend.
+/// Case-insensitive substring scan (header tokens like `upgrade: websocket`).
+fn contains_ignore_case(haystack: &[u8], needle: &[u8]) -> bool {
+    if needle.is_empty() || needle.len() > haystack.len() {
+        return false;
+    }
+    haystack
+        .windows(needle.len())
+        .any(|w| w.eq_ignore_ascii_case(needle))
+}
+
+/// Rewrite the request head replayed to the backend:
+/// - `X-Omni-Peer` is injected right after the request line (the real client
+///   address, so backend endpoints that stream through the shared
+///   [`ChannelRegistry`] register the true viewer);
+/// - when `close_after`, any `Connection:` header the client sent is dropped
+///   and a single `Connection: close` is injected instead — with no conflicting
+///   `keep-alive` token the backend (hyper/axum) deterministically closes each
+///   relayed connection after its response. The browser then opens a fresh
+///   connection per request, and every request's first (only) line is
+///   re-classified here (see [`handle_client`]).
 ///
-/// `head` holds everything read so far, which may extend past the request line
-/// (a single read can capture the client's first headers too). The insertion
-/// point is the end of the first line (`\r\n`), so the injected headers always
-/// land inside the header block, before the client's own headers — those are
-/// written verbatim afterwards and end with the blank line that terminates the
-/// head, regardless of how much of them `head` already contains.
-fn injected_head(head: &[u8], peer: &str, close_after: bool) -> Vec<u8> {
-    let Some(i) = head.windows(2).position(|w| w == b"\r\n") else {
+/// `head` must contain the complete header block (through the blank line); any
+/// bytes read past it (an over-read into a request body) are preserved verbatim
+/// at the end. If the header block is incomplete (overlong/odd client) the head
+/// is forwarded unmodified.
+fn rewritten_head(head: &[u8], peer: &str, close_after: bool) -> Vec<u8> {
+    // hdr_end points at the blank line that terminates the header block; the
+    // block itself is the request line + headers without their trailing CRLF.
+    let Some(hdr_end) = head.windows(4).position(|w| w == b"\r\n\r\n") else {
         return head.to_vec();
     };
-    let (line, rest) = head.split_at(i + 2);
+    let (block, rest) = head.split_at(hdr_end);
+
     let mut out = Vec::with_capacity(head.len() + peer.len() + 32);
-    out.extend_from_slice(line);
-    out.extend_from_slice(b"X-Omni-Peer: ");
-    out.extend_from_slice(peer.as_bytes());
-    out.extend_from_slice(b"\r\n");
+    let mut first = true;
+    for line in block.split(|b| *b == b'\n') {
+        let line = match line.strip_suffix(b"\r") {
+            Some(l) => l,
+            None => line,
+        };
+        if line.is_empty() {
+            continue; // trailing empty piece after the final \n
+        }
+        if first {
+            // Request line, followed immediately by the injected peer header.
+            out.extend_from_slice(line);
+            out.extend_from_slice(b"\r\n");
+            out.extend_from_slice(b"X-Omni-Peer: ");
+            out.extend_from_slice(peer.as_bytes());
+            out.extend_from_slice(b"\r\n");
+            first = false;
+            continue;
+        }
+        // Drop the client's own Connection header so it cannot keep the relay
+        // alive with a conflicting keep-alive token.
+        if close_after
+            && line
+                .get(..11)
+                .map(|p| p.eq_ignore_ascii_case(b"connection:"))
+                == Some(true)
+        {
+            continue;
+        }
+        out.extend_from_slice(line);
+        out.extend_from_slice(b"\r\n");
+    }
     if close_after {
         out.extend_from_slice(b"Connection: close\r\n");
     }
+    // Blank line (header terminator) + any over-read bytes, verbatim.
     out.extend_from_slice(rest);
     out
 }
@@ -525,17 +582,8 @@ fn injected_head(head: &[u8], peer: &str, close_after: bool) -> Vec<u8> {
 /// Byte-for-byte tunnel to the backend axum server.
 ///
 /// The client request head (already read for routing) is replayed to the
-/// backend, then both directions are copied until either side closes. axum
-/// handles all API/stream/:id logic.
-///
-/// Before replaying, two per-request headers are injected right after the
-/// request line (see [`injected_head`]):
-/// - `X-Omni-Peer`: the real client address, so backend endpoints that stream
-///   through the shared [`ChannelRegistry`] register the true viewer;
-/// - `Connection: close` unless this is a WebSocket upgrade — closing each
-///   relayed connection forces the browser to open a fresh connection per
-///   request, which keeps every request under the front server's own
-///   classification (see [`handle_client`]).
+/// backend (see [`rewritten_head`]), then both directions are copied until
+/// either side closes. axum handles all API/stream/:id logic.
 fn tunnel_to_backend(
     mut client: TcpStream,
     backend: SocketAddr,
@@ -546,10 +594,10 @@ fn tunnel_to_backend(
     let mut upstream = TcpStream::connect(backend)?;
     let _ = upstream.set_nodelay(true);
 
-    // Replay the request head plus the injected forwarding headers. Any bytes
-    // already read past the request line are preserved in order; the client's
-    // remaining headers/body follow via the copy loops below.
-    let forwarded = injected_head(head, peer, close_after);
+    // Replay the rewritten request head (peer header + deterministic close).
+    // Any over-read body bytes are preserved inside; the rest of the client's
+    // body follows via the copy loops below.
+    let forwarded = rewritten_head(head, peer, close_after);
     upstream.write_all(&forwarded)?;
     upstream.flush()?;
 

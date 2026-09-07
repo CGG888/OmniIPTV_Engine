@@ -1213,7 +1213,18 @@ async fn registry_multicast_body(
 
     let subscription =
         match tokio::task::spawn_blocking(move || registry.subscribe(&key, peer)).await {
-            Ok(Ok(sub)) => sub,
+            Ok(Ok(sub)) => {
+                // Distinguishes axum-served plays from front /rtp//live/ plays
+                // in the engine log (front logs its own "streaming ... peer"
+                // line); peer here is real only when X-Omni-Peer arrived.
+                tracing::info!(
+                    "axum multicast stream registered in ChannelRegistry ({}:{}, peer {})",
+                    addr.multicast_ip,
+                    addr.port,
+                    peer
+                );
+                sub
+            }
             Ok(Err(e)) => {
                 return Err(ApiResponse::<Value>::error_with_status(
                     StatusCode::SERVICE_UNAVAILABLE,
