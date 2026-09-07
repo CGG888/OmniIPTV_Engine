@@ -253,9 +253,20 @@ fn handle_client(
     {
         warn!("unclassified /rtp-looking request line: {}", line);
     }
+    let peer = client
+        .peer_addr()
+        .unwrap_or_else(|_| SocketAddr::from(([0, 0, 0, 0], 0)))
+        .to_string();
+    // WebSocket upgrades must survive the 101 handshake, so they are relayed
+    // without forcing Connection: close. Every other tunneled request is told
+    // to close: the browser then opens a fresh connection per request, and each
+    // request's first (only) line is re-classified here — /rtp//live/ stream
+    // requests can no longer slip past the front server into axum, where no
+    // ChannelRegistry entry (and thus no /status row) would ever be created.
+    let ws_upgrade = target == "/ws";
     // DEBUG: log when tunnel to backend happens
-    info!(target = %target, "tunneling to backend (route mismatch)");
-    tunnel_to_backend(client, backend, &head)
+    info!(req = %target, ws_upgrade = %ws_upgrade, "tunneling to backend (route mismatch)");
+    tunnel_to_backend(client, backend, &head, &peer, !ws_upgrade)
 }
 
 /// Stream `/rtp/<ip:port>` via the per-channel registry: subscribe (reusing
@@ -486,17 +497,61 @@ fn splice_pipe_to_tcp(pipe_r: libc::c_int, tcp_fd: libc::c_int) -> io::Result<()
     }
 }
 
+/// Insert per-request forwarding headers into the request head replayed to the
+/// backend.
+///
+/// `head` holds everything read so far, which may extend past the request line
+/// (a single read can capture the client's first headers too). The insertion
+/// point is the end of the first line (`\r\n`), so the injected headers always
+/// land inside the header block, before the client's own headers — those are
+/// written verbatim afterwards and end with the blank line that terminates the
+/// head, regardless of how much of them `head` already contains.
+fn injected_head(head: &[u8], peer: &str, close_after: bool) -> Vec<u8> {
+    let Some(i) = head.windows(2).position(|w| w == b"\r\n") else {
+        return head.to_vec();
+    };
+    let (line, rest) = head.split_at(i + 2);
+    let mut out = Vec::with_capacity(head.len() + peer.len() + 32);
+    out.extend_from_slice(line);
+    out.extend_from_slice(b"X-Omni-Peer: ");
+    out.extend_from_slice(peer.as_bytes());
+    out.extend_from_slice(b"\r\n");
+    if close_after {
+        out.extend_from_slice(b"Connection: close\r\n");
+    }
+    out.extend_from_slice(rest);
+    out
+}
+
 /// Byte-for-byte tunnel to the backend axum server.
 ///
 /// The client request head (already read for routing) is replayed to the
-/// backend, then both directions are copied until either side closes. This
-/// preserves keep-alive and lets axum handle all API/stream/:id logic.
-fn tunnel_to_backend(mut client: TcpStream, backend: SocketAddr, head: &[u8]) -> io::Result<()> {
+/// backend, then both directions are copied until either side closes. axum
+/// handles all API/stream/:id logic.
+///
+/// Before replaying, two per-request headers are injected right after the
+/// request line (see [`injected_head`]):
+/// - `X-Omni-Peer`: the real client address, so backend endpoints that stream
+///   through the shared [`ChannelRegistry`] register the true viewer;
+/// - `Connection: close` unless this is a WebSocket upgrade — closing each
+///   relayed connection forces the browser to open a fresh connection per
+///   request, which keeps every request under the front server's own
+///   classification (see [`handle_client`]).
+fn tunnel_to_backend(
+    mut client: TcpStream,
+    backend: SocketAddr,
+    head: &[u8],
+    peer: &str,
+    close_after: bool,
+) -> io::Result<()> {
     let mut upstream = TcpStream::connect(backend)?;
     let _ = upstream.set_nodelay(true);
 
-    // Replay the part of the request we already consumed for routing.
-    upstream.write_all(head)?;
+    // Replay the request head plus the injected forwarding headers. Any bytes
+    // already read past the request line are preserved in order; the client's
+    // remaining headers/body follow via the copy loops below.
+    let forwarded = injected_head(head, peer, close_after);
+    upstream.write_all(&forwarded)?;
     upstream.flush()?;
 
     // backend ->client on a helper thread. When the backend closes (e.g.
