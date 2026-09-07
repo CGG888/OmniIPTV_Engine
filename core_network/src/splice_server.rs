@@ -533,10 +533,16 @@ fn contains_ignore_case(haystack: &[u8], needle: &[u8]) -> bool {
 fn rewritten_head(head: &[u8], peer: &str, close_after: bool) -> Vec<u8> {
     // hdr_end points at the blank line that terminates the header block; the
     // block itself is the request line + headers without their trailing CRLF.
+    // `body_prefix` holds only bytes read past the terminator (an over-read
+    // into the request body). The terminator itself is re-emitted exactly once
+    // below, so the body is never shifted by duplicated CRLFs — an extra
+    // "\r\n" would silently drop a body's last bytes under Content-Length
+    // (axum then answers "Failed to parse the request body as JSON: … EOF").
     let Some(hdr_end) = head.windows(4).position(|w| w == b"\r\n\r\n") else {
         return head.to_vec();
     };
-    let (block, rest) = head.split_at(hdr_end);
+    let block = &head[..hdr_end];
+    let body_prefix = &head[hdr_end + 4..];
 
     let mut out = Vec::with_capacity(head.len() + peer.len() + 32);
     let mut first = true;
@@ -574,8 +580,10 @@ fn rewritten_head(head: &[u8], peer: &str, close_after: bool) -> Vec<u8> {
     if close_after {
         out.extend_from_slice(b"Connection: close\r\n");
     }
-    // Blank line (header terminator) + any over-read bytes, verbatim.
-    out.extend_from_slice(rest);
+    // Exactly one blank line (header terminator), then the preserved over-read
+    // body bytes verbatim.
+    out.extend_from_slice(b"\r\n");
+    out.extend_from_slice(body_prefix);
     out
 }
 
