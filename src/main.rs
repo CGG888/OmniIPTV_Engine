@@ -208,6 +208,51 @@ fn init_tracing(
     (None, level_filter)
 }
 
+/// Read the OpenWrt timezone string from `/etc/config/system`
+/// (`option timezone '…'`), if present.
+fn read_openwrt_timezone() -> Option<String> {
+    let text = std::fs::read_to_string("/etc/config/system").ok()?;
+    for raw in text.lines() {
+        let line = raw.trim();
+        let Some(rest) = line.strip_prefix("option timezone") else {
+            continue;
+        };
+        let rest = rest.trim();
+        if rest.starts_with('\'') && rest.ends_with('\'') && rest.len() >= 2 {
+            let value = &rest[1..rest.len() - 1];
+            if !value.is_empty() {
+                return Some(value.to_string());
+            }
+        }
+    }
+    None
+}
+
+/// Make sure the process reports the local timezone.
+///
+/// `chrono::Local` follows the libc timezone, which is **UTC** when the process
+/// has no `TZ` and (musl static builds) cannot consult `/etc/localtime`. OpenWrt
+/// keeps its timezone in `/etc/config/system`; when the engine otherwise sees
+/// UTC, pick it up from there and refresh libc's tz state so log timestamps and
+/// the local-midnight daily rotation match the device clock.
+fn ensure_local_timezone() {
+    if std::env::var_os("TZ").is_some() {
+        return;
+    }
+    let is_utc = chrono::Local::now().offset().local_minus_utc() == 0;
+    if !is_utc {
+        return;
+    }
+    let Some(tz) = read_openwrt_timezone() else {
+        return;
+    };
+    std::env::set_var("TZ", tz);
+    // # Safety: tzset only reads global timezone state; safe after set_var.
+    unsafe {
+        libc::tzset();
+    }
+}
+
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // Parse CLI arguments
@@ -216,6 +261,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // Load configuration (missing file => documented defaults + warning)
     let config_path = args.config.clone();
     let settings = load_settings(&args.config)?;
+
+    // Apply OpenWrt timezone before any tracing/chrono use (log timestamps and
+    // the daily file split must follow device-local time).
+    ensure_local_timezone();
 
     // Initialize logging from [logging]; hold the guard for the process lifetime
     // and keep the shared level filter for runtime changes.

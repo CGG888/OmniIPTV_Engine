@@ -577,7 +577,17 @@
     var q = ($("logQ").value || "").trim().toLowerCase();
     var lines = tail.lines || [];
     var following = $("logFollow").checked;
-    if (full) box.innerHTML = "";
+    if (full) {
+      box.innerHTML = "";
+    } else {
+      // Drop stale empty placeholders before appending new rows so newly
+      // arrived log lines replace the "无匹配/为空" hint instead of hiding under it.
+      var emptyNodes = box.querySelectorAll(".empty");
+      for (var ei = emptyNodes.length - 1; ei >= 0; ei--) {
+        var en = emptyNodes[ei];
+        if (en && en.parentNode) en.parentNode.removeChild(en);
+      }
+    }
     var frag = document.createDocumentFragment();
     var appended = 0;
     for (var i = 0; i < lines.length; i++) {

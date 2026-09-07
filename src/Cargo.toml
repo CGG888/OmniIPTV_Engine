@@ -30,6 +30,7 @@ tracing-appender = { workspace = true }
 
 # Time (local-time log timestamps & daily file names)
 chrono = { workspace = true }
+libc = { workspace = true }
 
 # Async
 tokio = { workspace = true, features = ["full"] }
