@@ -29,6 +29,8 @@ use omni_core_network::{start_front_server, FrontServerConfig, SourcePolicy};
 use omni_web_api::routes::create_router;
 use omni_web_api::state::AppState;
 
+mod log_local;
+
 /// CLI arguments
 #[derive(Parser, Debug)]
 #[command(name = "omniiptv-engine")]
@@ -102,8 +104,9 @@ fn init_tracing(
 
     if let Some(dir) = &logging.dir {
         if !dir.is_empty() {
-            // File logging with daily rotation, mirrored to stderr.
-            let file_appender = tracing_appender::rolling::daily(dir, "omniiptv.log");
+            // File logging with local-midnight rotation (local date in file
+            // name), mirrored to stderr. Timestamps below use local time too.
+            let file_appender = log_local::DailyLocal::new(dir);
             let (non_blocking, guard) = tracing_appender::non_blocking(file_appender);
             let writer = non_blocking.and(std::io::stderr);
 
@@ -116,6 +119,7 @@ fn init_tracing(
                             .with_thread_ids(debug)
                             .with_file(debug)
                             .with_line_number(debug)
+                            .with_timer(log_local::LocalTimer)
                             .with_writer(writer)
                             .with_span_events(span_events)
                             .with_ansi(false)
@@ -129,6 +133,7 @@ fn init_tracing(
                             .pretty()
                             .with_target(true)
                             .with_thread_ids(debug)
+                            .with_timer(log_local::LocalTimer)
                             .with_writer(writer)
                             .with_span_events(span_events)
                             .with_ansi(false)
@@ -143,6 +148,7 @@ fn init_tracing(
                             .with_thread_ids(debug)
                             .with_file(debug)
                             .with_line_number(debug)
+                            .with_timer(log_local::LocalTimer)
                             .with_writer(writer)
                             .with_span_events(span_events)
                             .with_ansi(false)
@@ -164,6 +170,7 @@ fn init_tracing(
                     .with_thread_ids(debug)
                     .with_file(debug)
                     .with_line_number(debug)
+                    .with_timer(log_local::LocalTimer)
                     .with_span_events(span_events)
                     .with_ansi(false)
                     .with_filter(level_filter.clone()),
@@ -176,6 +183,7 @@ fn init_tracing(
                     .pretty()
                     .with_target(true)
                     .with_thread_ids(debug)
+                    .with_timer(log_local::LocalTimer)
                     .with_span_events(span_events)
                     .with_ansi(true)
                     .with_filter(level_filter.clone()),
@@ -189,6 +197,7 @@ fn init_tracing(
                     .with_thread_ids(debug)
                     .with_file(debug)
                     .with_line_number(debug)
+                    .with_timer(log_local::LocalTimer)
                     .with_span_events(span_events)
                     .with_ansi(true)
                     .with_filter(level_filter.clone()),

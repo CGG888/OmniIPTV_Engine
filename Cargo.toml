@@ -48,7 +48,7 @@ config = "0.14"
 
 # Logging
 tracing = "0.1"
-tracing-subscriber = { version = "0.3", features = ["env-filter", "json", "fmt", "registry"] }
+tracing-subscriber = { version = "0.3", features = ["env-filter", "json", "fmt", "registry", "time"] }
 tracing-appender = "0.2"
 
 # Error handling

@@ -392,13 +392,16 @@ pub async fn get_diag(State(state): State<Arc<AppState>>) -> impl IntoResponse {
 ///
 /// Reads the newest `omniiptv.log.*` file under `[logging].dir` (or an
 /// explicitly selected file via `?file=`). Supports `?max_lines=` and
-/// `?tail_bytes=` bounds. When `[logging].dir` is unset it reports
-/// `enabled:false` so the page can show a hint instead of an error.
+/// `?tail_bytes=` bounds. When `?after=<byte offset>` is given, only lines
+/// appended after that offset are returned (incremental tail); the response
+/// carries `next_offset` for the following poll. When `[logging].dir` is unset
+/// it reports `enabled:false` so the page can show a hint instead of an error.
 pub async fn get_logs(
     State(state): State<Arc<AppState>>,
     Query(params): Query<HashMap<String, String>>,
 ) -> impl IntoResponse {
     let file = params.get("file").map(|s| s.as_str());
+    let after = params.get("after").and_then(|v| v.parse::<u64>().ok());
     let max_lines = params
         .get("max_lines")
         .and_then(|v| v.parse().ok())
@@ -413,9 +416,38 @@ pub async fn get_logs(
         dir.as_deref(),
         level,
         file,
+        after,
         max_lines,
         tail_bytes,
     )))
+}
+
+/// DELETE /api/logs?file=… - delete a rotated (historical) log file.
+///
+/// The currently-written file (today's local-date file) is protected: deleting
+/// or truncating it underneath the open appender would orphan/garble output.
+pub async fn delete_log(
+    State(state): State<Arc<AppState>>,
+    Query(params): Query<HashMap<String, String>>,
+) -> impl IntoResponse {
+    let Some(file) = params.get("file") else {
+        return ApiResponse::<Value>::error_with_status(
+            StatusCode::BAD_REQUEST,
+            "Missing 'file' query parameter",
+        )
+        .into_response();
+    };
+    let dir = state.settings.logging.dir.clone();
+    match crate::log_tail::delete_log_file(dir.as_deref(), file) {
+        Ok(()) => ApiResponse::<Value>::success(json!({ "deleted": file })).into_response(),
+        Err(e) if e.contains("正在写入") => ApiResponse::<Value>::error_with_status(
+            StatusCode::CONFLICT,
+            e,
+        )
+        .into_response(),
+        Err(e) => ApiResponse::<Value>::error_with_status(StatusCode::BAD_REQUEST, e)
+            .into_response(),
+    }
 }
 
 /// POST /api/channels/:id/play-result — record the outcome of an actual

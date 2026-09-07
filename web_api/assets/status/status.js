@@ -11,12 +11,12 @@
   // ---- log viewer state ----
   var logFiles = [];
   var logCurFile = "";
+  var logUserFile = false;   // true once the user picks a file manually
   var logPinned = true;
   var lastLog = null;
   var MAX_LOG_ROWS = 1500;   // DOM row cap (drop oldest silently)
-  var logSig = "";           // last-applied filter signature (file|level|q)
-  var logShownFile = "";     // last-rendered file name
-  var logSeen = 0;           // how many source lines are already rendered
+  var logOffset = {};        // file -> bytes already consumed (incremental cursor)
+  var logClearHold = false;  // 清屏 EOF sync in flight: drop renders until done
   var LOG_WEIGHT = { trace: 0, debug: 1, info: 2, warn: 3, error: 4 };
   var LOG_CLS = ["lg-trace", "lg-debug", "lg-info", "lg-warn", "lg-error"];
 
@@ -476,15 +476,56 @@
     return { w: w, ts: ts, mod: mod, msg: msg, full: line };
   }
 
-  function fetchLogs() {
+  function fetchLogs(forceFull, silent) {
     var url = "/api/logs?max_lines=1000";
     if (logCurFile) url += "&file=" + encodeURIComponent(logCurFile);
+    var off = logOffset[logCurFile];
+    if (!forceFull && off != null) url += "&after=" + off;
     fetch(url, { cache: "no-store" })
       .then(function (r) { return r.json(); })
       .then(function (j) {
         if (!j || j.success !== true) throw new Error("unexpected payload");
-        lastLog = j.data;
-        renderLog(lastLog);
+        var tail = j.data;
+        lastLog = tail;
+        if (!tail || !tail.enabled) {
+          if (!silent && !logClearHold) renderLog(tail, true);
+          return;
+        }
+        // Keep file list + selection in sync (friendly date labels).
+        var filesKey = (tail.files || []).join(",");
+        if (filesKey !== logFiles.join(",")) {
+          logFiles = tail.files || [];
+          var cur = logCurFile || (logFiles[0] || "");
+          var sel = $("logFile");
+          sel.innerHTML = "";
+          logFiles.forEach(function (f) {
+            var opt = document.createElement("option");
+            opt.value = f;
+            opt.textContent = logFileLabel(f);
+            sel.appendChild(opt);
+          });
+          if (logFiles.indexOf(cur) >= 0) sel.value = cur;
+          logCurFile = sel.value || cur;
+        }
+        // Auto-follow the newest file unless the user pinned a specific one.
+        if (!logUserFile && logFiles.length && logFiles[0] !== logCurFile) {
+          logCurFile = logFiles[0];
+          var sel2 = $("logFile");
+          if (sel2) sel2.value = logCurFile;
+          return fetchLogs(true, silent);
+        }
+        // Advance the incremental cursor for the file we just read.
+        if (tail.file && tail.next_offset != null) logOffset[tail.file] = tail.next_offset;
+        var wasFull = !!forceFull || off == null;
+        if (silent && logClearHold) {
+          logClearHold = false;
+          var bx = $("logBox");
+          if (bx) bx.innerHTML = "";
+          var mt = $("logMeta");
+          if (mt) mt.textContent = "已清空 — 之后仅显示新增日志";
+          return;
+        }
+        if (!logClearHold) renderLog(tail, wasFull || !!tail.truncated);
       })
       .catch(function () { /* keep last view; diag connection error is surfaced above */ });
   }
@@ -522,144 +563,112 @@
     return row;
   }
 
-  function renderLog(tail) {
+  function renderLog(tail, full) {
     var box = $("logBox");
     var meta = $("logMeta");
-    var sel = $("logFile");
     if (!box || !meta) return;
-
     if (!tail || !tail.enabled) {
       box.innerHTML = '<div class="empty">文件日志未启用 —— 请在 config.toml [logging] 设置 dir（目录）后重启。</div>';
       meta.textContent = tail && tail.dir ? "dir=" + tail.dir : "";
-      logSig = ""; logShownFile = ""; logSeen = 0;
       return;
     }
-
-    // Keep file list + selection in sync (friendly date labels).
-    var filesKey = (tail.files || []).join(",");
-    if (filesKey !== logFiles.join(",")) {
-      logFiles = tail.files || [];
-      var cur = logCurFile || (logFiles[0] || "");
-      sel.innerHTML = "";
-      logFiles.forEach(function (f) {
-        var opt = document.createElement("option");
-        opt.value = f;
-        opt.textContent = logFileLabel(f);
-        sel.appendChild(opt);
-      });
-      if (logFiles.indexOf(cur) >= 0) sel.value = cur;
-      logCurFile = sel.value || cur;
-    }
-
     var thr = LOG_WEIGHT[$("logLevel").value] != null ? LOG_WEIGHT[$("logLevel").value] : -1;
     if ($("logLevel").value === "all") thr = -1;
     var q = ($("logQ").value || "").trim().toLowerCase();
     var lines = tail.lines || [];
-
     var following = $("logFollow").checked;
-    var wasPinned = logPinned || (box.scrollTop + box.clientHeight >= box.scrollHeight - 24);
-    var curSig = (logCurFile || "") + "|" + $("logLevel").value + "|" + q;
-
-    // Full rebuild only on filter/file change, file rotation (line count
-    // shrank), or a truncated file while following the live tail. Otherwise
-    // only the newly fetched lines are appended — no per-poll DOM rebuild.
-    var full = (curSig !== logSig) || (tail.file !== logShownFile) ||
-               (lines.length < logSeen) || (following && wasPinned && tail.truncated);
-    if (full) { box.innerHTML = ""; logSeen = 0; }
-
-    if (logSeen < lines.length) {
-      var frag = document.createDocumentFragment();
-      for (var i = logSeen; i < lines.length; i++) {
-        var p = parseLogLine(lines[i]);
-        if (thr >= 0 && p.w < thr) continue;
-        if (q && p.full.toLowerCase().indexOf(q) < 0) continue;
-        frag.appendChild(logRowEl(p));
-      }
-      if (frag.childNodes.length) box.appendChild(frag);
-      logSeen = lines.length;
+    if (full) box.innerHTML = "";
+    var frag = document.createDocumentFragment();
+    var appended = 0;
+    for (var i = 0; i < lines.length; i++) {
+      var p = parseLogLine(lines[i]);
+      if (thr >= 0 && p.w < thr) continue;
+      if (q && p.full.toLowerCase().indexOf(q) < 0) continue;
+      frag.appendChild(logRowEl(p));
+      appended++;
     }
-
+    if (appended) box.appendChild(frag);
     // Keep the DOM bounded: drop oldest rows when over the cap.
     while (box.childElementCount > MAX_LOG_ROWS) box.removeChild(box.firstChild);
-
-    logSig = curSig;
-    logShownFile = tail.file;
-
     if (box.childElementCount === 0) {
       var empty = document.createElement("div");
       empty.className = "empty";
-      empty.textContent = q || thr >= 0 ? "无匹配日志行（更改等级/关键字）" : "日志为空";
+      empty.textContent = (q || thr >= 0) ? "无匹配日志行（更改等级/关键字）" : "日志为空";
       box.appendChild(empty);
     }
-
     var disp = box.querySelectorAll(".logline").length;
+    var offTxt = tail.next_offset != null ? " · 游标 " + tail.next_offset + " B" : "";
     var metaTxt = "目录 " + (tail.dir || "-") + " · 捕获级别 " + (tail.configured_level || "-") +
       " · 保留 " + (tail.retention_days || 7) + " 天 · 文件 " +
-      logFileLabel(tail.file) + " · " + (tail.total_bytes || 0) + " B · 显示 " + disp + " / " +
-      lines.length + " 行";
-    if (tail.truncated) metaTxt += " · 仅尾部窗口";
+      logFileLabel(tail.file) + " · " + (tail.total_bytes || 0) + " B · 显示 " + disp + " 行" + offTxt;
+    if (tail.truncated) metaTxt += " · 跳转到最近窗口";
     meta.textContent = metaTxt;
-
-    if (following && wasPinned) box.scrollTop = box.scrollHeight;
+    if (following && logPinned) box.scrollTop = box.scrollHeight;
   }
 
-  function load() {
-    fetch("/api/diag", { cache: "no-store" })
-      .then(function (r) { return r.json(); })
-      .then(function (j) {
-        if (!j || j.success !== true) { throw new Error("unexpected payload"); }
-        setConn(true);
-        $("err").classList.remove("show");
-        render(j.data);
-      })
-      .catch(function (e) {
-        setConn(false);
-        var el = $("err");
-        el.textContent = "无法获取 /api/diag：" + e.message + "（引擎可能未运行或连接中断）";
-        el.classList.add("show");
-      });
-  }
-
-  $("pauseBtn").addEventListener("click", function () {
-    paused = !paused;
-    this.textContent = paused ? "继续刷新" : "暂停刷新";
+  function applyLogFilter() {
     if (paused) {
-      setConn(false); // reflects the paused state
+      if (lastLog) renderLog(lastLog, true);
     } else {
-      load();     // next poll outcome decides the real status
-      fetchLogs();
+      fetchLogs(true); // full re-read so the filter applies to the recent window
     }
-  });
+  }
 
-  // ---- log viewer controls ----
-  var logBoxEl = $("logBox");
-  if (logBoxEl) {
-    logBoxEl.addEventListener("scroll", function () {
+  var logFilterTimer = null;
+  var logBoxEl2 = $("logBox");
+  if (logBoxEl2) {
+    logBoxEl2.addEventListener("scroll", function () {
       logPinned = (this.scrollTop + this.clientHeight >= this.scrollHeight - 24);
     });
   }
   $("logFile").addEventListener("change", function () {
     logCurFile = this.value;
-    fetchLogs();
+    logUserFile = true;
+    fetchLogs(true);
   });
-  $("logLevel").addEventListener("change", function () { if (lastLog) renderLog(lastLog); });
-  $("logQ").addEventListener("input", function () { if (lastLog) renderLog(lastLog); });
+  $("logLevel").addEventListener("change", applyLogFilter);
+  $("logQ").addEventListener("input", function () {
+    if (logFilterTimer) clearTimeout(logFilterTimer);
+    logFilterTimer = setTimeout(applyLogFilter, 300);
+  });
   $("logFollow").addEventListener("change", function () {
-    if (this.checked && logBoxEl) logBoxEl.scrollTop = logBoxEl.scrollHeight;
+    if (this.checked && logBoxEl2) logBoxEl2.scrollTop = logBoxEl2.scrollHeight;
   });
   $("logBottom").addEventListener("click", function () {
     $("logFollow").checked = true;
-    if (logBoxEl) { logBoxEl.scrollTop = logBoxEl.scrollHeight; logPinned = true; }
+    if (logBoxEl2) { logBoxEl2.scrollTop = logBoxEl2.scrollHeight; logPinned = true; }
   });
   $("logClear").addEventListener("click", function () {
-    if (logBoxEl) logBoxEl.innerHTML = "";
-    if ($("logMeta")) $("logMeta").textContent = "";
-    // Reset incremental state so the next poll repopulates fresh lines.
-    logSeen = 0;
-    logSig = "";
-    logShownFile = "";
+    var box = $("logBox");
+    if (!box) return;
+    logClearHold = true;
+    box.innerHTML = "";
+    var mt = $("logMeta");
+    if (mt) mt.textContent = "已清空 — 正在同步游标（仅保留之后新增日志）…";
+    fetchLogs(true, true);
   });
-
+  var logDel = $("logDel");
+  if (logDel) {
+    logDel.addEventListener("click", function () {
+      if (!logCurFile) { alert("没有可删除的日志文件"); return; }
+      var file = logCurFile;
+      if (!window.confirm("删除日志文件 " + logFileLabel(file) + "（" + file + "）？\n当前正在写入的当日文件不可删除。")) return;
+      fetch("/api/logs?file=" + encodeURIComponent(file), { method: "DELETE" })
+        .then(function (r) { return r.json(); })
+        .then(function (j) {
+          if (!j || j.success !== true) { alert((j && j.error) || "删除失败"); return; }
+          delete logOffset[file];
+          logCurFile = "";
+          logUserFile = false;
+          var bx = $("logBox");
+          if (bx) bx.innerHTML = '<div class="empty">已删除，加载文件列表…</div>';
+          var mt2 = $("logMeta");
+          if (mt2) mt2.textContent = "";
+          fetchLogs(true);
+        })
+        .catch(function (e) { alert("删除失败: " + e.message); });
+    });
+  }
   // Delegated handler for per-client “断开” buttons inside expanded details
   // (the detail rows are recreated every poll, so we bind once on the tbody).
   $("chanBody").addEventListener("click", function (ev) {

@@ -1,9 +1,14 @@
 //! Tail reader for the engine's rotating log files.
 //!
-//! The `/status` page renders live logs by polling `GET /api/logs`, which reads
-//! the tail of the newest `omniiptv.log.YYYY-MM-DD` file under `[logging].dir`
-//! (falling back to an explicitly selected file). Reading is bounded by both a
-//! byte window and a line cap so the endpoint stays cheap even on huge logs.
+//! The `/status` page renders live logs by polling `GET /api/logs`. When the
+//! client passes `?after=<byte offset>` the endpoint returns **only the lines
+//! appended since that offset** (incremental tail); without it, it returns the
+//! bounded tail window of the newest `omniiptv.log.YYYY-MM-DD` file (falling
+//! back to an explicitly selected file). Reading is bounded by both a byte
+//! window and a line cap so the endpoint stays cheap even on huge logs.
+//!
+//! Deleting rotated log files is exposed through `DELETE /api/logs?file=…`;
+//! the currently-written (today's local-date) file is protected.
 
 use std::fs;
 use std::io::{Read, Seek, SeekFrom};
@@ -29,6 +34,9 @@ pub struct LogTail {
     pub total_bytes: u64,
     /// True when only a suffix of the file was read (older lines exist).
     pub truncated: bool,
+    /// Byte offset the caller should pass as `after` on the next poll to get
+    /// only newly-appended lines (EOF at read time). `None` when no file.
+    pub next_offset: Option<u64>,
     /// Retention window: files older than this many days are pruned.
     pub retention_days: u32,
 }
@@ -75,16 +83,65 @@ fn prune_old_logs(dir: &str) {
     }
 }
 
+fn is_date_suffix(s: &str) -> bool {
+    let b = s.as_bytes();
+    if b.len() != 10 {
+        return false;
+    }
+    (0..10).all(|i| match i {
+        4 | 7 => b[i] == b'-',
+        _ => b[i].is_ascii_digit(),
+    })
+}
+
+/// Validate that `name` looks like one of our log files (no path traversal).
+fn valid_log_name(name: &str) -> bool {
+    if name.is_empty() || name.contains('/') || name.contains('\\') || name.contains("..") {
+        return false;
+    }
+    name == PREFIX
+        || (name.len() > PREFIX.len() + 1
+            && name[..PREFIX.len()].eq(PREFIX)
+            && name[PREFIX.len()..].starts_with('.')
+            && is_date_suffix(&name[PREFIX.len() + 1..]))
+}
+
+/// Manually delete a rotated (non-current) log file. Today's local-date file —
+/// the one the appender is writing right now — is refused.
+pub fn delete_log_file(dir: Option<&str>, name: &str) -> Result<(), String> {
+    let dir = dir
+        .map(str::trim)
+        .filter(|d| !d.is_empty())
+        .ok_or_else(|| "文件日志未启用（[logging].dir 未配置）".to_string())?;
+    if !valid_log_name(name) {
+        return Err("非法文件名".to_string());
+    }
+    let today = chrono::Local::now().format("%Y-%m-%d").to_string();
+    if name == PREFIX || name == format!("{PREFIX}.{today}") {
+        return Err(
+            "不能删除正在写入的当前日志文件；如需清空当前日志请重启引擎，或删除历史文件".to_string(),
+        );
+    }
+    let path = std::path::Path::new(dir).join(name);
+    if !path.is_file() {
+        return Err("文件不存在".to_string());
+    }
+    fs::remove_file(&path).map_err(|e| format!("删除失败: {e}"))
+}
+
 /// Collect tail info for the log directory configured in `[logging]`.
 ///
 /// * `want_file` — optional explicit file name (must be a listed file; ignored
 ///   when missing/unsafe).
-/// * `max_lines` — line cap on the returned tail (clamped to 1..=2000).
-/// * `tail_bytes` — byte window from the end (clamped to 4096..=1 MiB).
+/// * `after` — optional byte offset; when given, return only lines appended
+///   after it (incremental). `None`/`0` selects the bounded tail window.
+/// * `max_lines` — line cap on the returned lines (clamped to 1..=2000).
+/// * `tail_bytes` — byte window from the end / max delta bytes (clamped).
 pub fn collect(
     dir: Option<&str>,
     configured_level: String,
     want_file: Option<&str>,
+    after: Option<u64>,
     max_lines: usize,
     tail_bytes: u64,
 ) -> LogTail {
@@ -102,6 +159,7 @@ pub fn collect(
             lines: Vec::new(),
             total_bytes: 0,
             truncated: false,
+            next_offset: None,
             retention_days: RETENTION_DAYS,
         };
     };
@@ -138,32 +196,46 @@ pub fn collect(
             lines: Vec::new(),
             total_bytes: 0,
             truncated: false,
+            next_offset: None,
             retention_days: RETENTION_DAYS,
         };
     };
 
-    // Read the tail window (best-effort; malformed file ⇒ empty output).
+    // Read the requested byte span (best-effort; malformed file ⇒ empty output).
     let path = std::path::Path::new(&dir).join(&file);
     let mut content = String::new();
     let mut total_bytes = 0u64;
     let mut truncated = false;
+    let mut next_offset: Option<u64> = None;
     if let Ok(mut f) = fs::File::open(&path) {
         if let Ok(meta) = f.metadata() {
             total_bytes = meta.len();
-            let start = total_bytes.saturating_sub(tail_bytes);
-            if start > 0 {
-                truncated = true;
+            next_offset = Some(total_bytes);
+            let window_start = total_bytes.saturating_sub(tail_bytes);
+            let (start, trunc) = match after {
+                Some(a) if a > 0 && a < total_bytes => {
+                    if total_bytes - a > tail_bytes {
+                        (window_start, true)
+                    } else {
+                        (a, false)
+                    }
+                }
+                Some(_) => (total_bytes, false),
+                None => (window_start, window_start > 0),
+            };
+            truncated = trunc;
+            if start < total_bytes {
                 let _ = f.seek(SeekFrom::Start(start));
                 let mut buf = String::new();
                 if f.read_to_string(&mut buf).is_ok() {
-                    // Drop the first (possibly partial) line of the window.
-                    if let Some(pos) = buf.find('\n') {
-                        buf = buf[pos + 1..].to_string();
+                    if truncated {
+                        // Skip the first (possibly partial) line of the window.
+                        if let Some(pos) = buf.find('\n') {
+                            buf = buf[pos + 1..].to_string();
+                        }
                     }
+                    content = buf;
                 }
-                content = buf;
-            } else if f.read_to_string(&mut content).is_err() {
-                content = String::new();
             }
         }
     }
@@ -183,6 +255,7 @@ pub fn collect(
         lines,
         total_bytes,
         truncated,
+        next_offset,
         retention_days: RETENTION_DAYS,
     }
 }

@@ -44,7 +44,10 @@ pub fn create_router(state: Arc<AppState>) -> Router {
             "/config/file/fields",
             get(handlers::get_config_file_fields).put(handlers::put_config_file_fields),
         )
-        .route("/logs", get(handlers::get_logs))
+        .route(
+            "/logs",
+            get(handlers::get_logs).delete(handlers::delete_log),
+        )
         // Channels
         .route("/channels", get(handlers::list_channels))
         .route(
