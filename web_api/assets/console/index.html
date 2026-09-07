@@ -227,6 +227,81 @@
   <!-- ============ Settings ============ -->
   <section class="pane" id="pane-settings">
     <div class="panel">
+      <h2>服务器 / 网络参数 <span class="count">写 config.toml · 重启后生效</span></h2>
+      <div style="padding:4px 16px 12px">
+        <div class="setting">
+          <div>
+            <div class="s-name">监听地址 [server]</div>
+            <div class="note">引擎公开端口绑定地址。保存后需重启进程生效；改错可能无法再访问本控制台（可用「配置文件管理」
+              的备份恢复回滚）。</div>
+          </div>
+          <div class="row" style="gap:8px;flex-wrap:wrap">
+            <input type="text" id="netBind" spellcheck="false" placeholder="0.0.0.0"
+              style="width:180px;background:#0b1526;color:#e2e8f0;border:1px solid #334155;border-radius:6px;padding:7px 10px">
+            <input type="number" id="netPort" min="1" max="65535" placeholder="8080"
+              style="width:120px;background:#0b1526;color:#e2e8f0;border:1px solid #334155;border-radius:6px;padding:7px 10px">
+            <span class="note">地址 : 端口</span>
+          </div>
+        </div>
+        <div class="setting" style="border-top:1px solid #1e293b">
+          <div>
+            <div class="s-name">组播 TTL</div>
+            <div class="note">出向组播包的 TTL（1–255，默认 64）。</div>
+          </div>
+          <input type="number" id="netTtl" min="1" max="255" placeholder="64"
+            style="width:120px;background:#0b1526;color:#e2e8f0;border:1px solid #334155;border-radius:6px;padding:7px 10px">
+        </div>
+        <div class="setting" style="border-top:1px solid #1e293b">
+          <div>
+            <div class="s-name">组播接收缓冲 (MB)</div>
+            <div class="note">每频道 UDP 接收缓冲（1–512，默认 16）。实际生效还受系统 net.core.rmem_max 上限约束。</div>
+          </div>
+          <input type="number" id="netRcv" min="1" max="512" placeholder="16"
+            style="width:120px;background:#0b1526;color:#e2e8f0;border:1px solid #334155;border-radius:6px;padding:7px 10px">
+        </div>
+        <div class="setting" style="border-top:1px solid #1e293b">
+          <div>
+            <div class="s-name">组播接口</div>
+            <div class="note">选择<b>运行引擎的设备</b>上的组播入接口（下拉列表来自 GET /api/network/interfaces，
+              即本机 sysfs；点击即可列出全部本机接口）。通常选组播源所在侧接口（WAN 上行口），而非 br-lan。
+              留空 = 保持文件现状；频道 URL 的 rtp://&lt;iface&gt;@ 前缀会覆盖。</div>
+          </div>
+          <div class="row" style="gap:8px;flex-wrap:wrap">
+            <select id="netIface" title="选择本机组播入接口；留空 = 保持文件现状"
+              style="max-width:320px;background:#0b1526;color:#e2e8f0;border:1px solid #334155;border-radius:6px;padding:7px 10px">
+              <option value="">（默认 / 不修改）</option>
+            </select>
+            <span id="netIfaceHint" class="note">接口列表加载中…</span>
+          </div>
+        </div>
+        <div class="setting" style="border-top:1px solid #1e293b">
+          <div>
+            <div class="s-name">IGMP leave 延迟 (ms)</div>
+            <div class="note">最后一个观看者离开后保留组播 join 的时长（100–3600000，默认 10000）。</div>
+          </div>
+          <input type="number" id="netLeave" min="100" max="3600000" step="100" placeholder="10000"
+            style="width:140px;background:#0b1526;color:#e2e8f0;border:1px solid #334155;border-radius:6px;padding:7px 10px">
+        </div>
+        <div class="setting" style="border-top:1px solid #1e293b">
+          <div>
+            <div class="s-name">频道 / 订阅上限（可选）</div>
+            <div class="note">留空 = 不修改（保持自动推导或文件值）；填数则写入固定上限，重启生效。</div>
+          </div>
+          <div class="row" style="gap:8px;flex-wrap:wrap">
+            <input type="number" id="netMaxCh" min="1" max="100000" placeholder="max_channels（留空不改）"
+              style="width:200px;background:#0b1526;color:#e2e8f0;border:1px solid #334155;border-radius:6px;padding:7px 10px">
+            <input type="number" id="netMaxSub" min="1" max="100000" placeholder="max_subscriptions（留空不改）"
+              style="width:200px;background:#0b1526;color:#e2e8f0;border:1px solid #334155;border-radius:6px;padding:7px 10px">
+          </div>
+        </div>
+        <button class="primary" id="netSave" type="button" style="margin-top:12px">保存服务器/网络参数</button>
+        <span id="netEffective" class="note" style="margin-left:10px"></span>
+        <div id="netResult" class="result"></div>
+        <p class="note" style="padding:0 2px">保存仅写入磁盘的 [server] / [network] 节并自动备份（保留最近 5 份）；注释与其它节原样保留。
+          <b>需重启进程生效</b>。未开放：igmp_version / igmp_join_delay_ms / auto_fallback（当前版本仅解析，修改不改变行为）。</p>
+      </div>
+    </div>
+    <div class="panel">
       <h2>运行开关 <span class="count" id="setHint"></span></h2>
       <div style="padding:6px 16px 14px">
         <div class="setting">
@@ -331,81 +406,6 @@
         </div>
         <button class="primary" id="fbSave" type="button" style="margin-top:12px">保存熔断参数</button>
         <div id="fbResult" class="result"></div>
-      </div>
-    </div>
-    <div class="panel">
-      <h2>服务器 / 网络参数 <span class="count">写 config.toml · 重启后生效</span></h2>
-      <div style="padding:4px 16px 12px">
-        <div class="setting">
-          <div>
-            <div class="s-name">监听地址 [server]</div>
-            <div class="note">引擎公开端口绑定地址。保存后需重启进程生效；改错可能无法再访问本控制台（可用「配置文件管理」
-              的备份恢复回滚）。</div>
-          </div>
-          <div class="row" style="gap:8px;flex-wrap:wrap">
-            <input type="text" id="netBind" spellcheck="false" placeholder="0.0.0.0"
-              style="width:180px;background:#0b1526;color:#e2e8f0;border:1px solid #334155;border-radius:6px;padding:7px 10px">
-            <input type="number" id="netPort" min="1" max="65535" placeholder="8080"
-              style="width:120px;background:#0b1526;color:#e2e8f0;border:1px solid #334155;border-radius:6px;padding:7px 10px">
-            <span class="note">地址 : 端口</span>
-          </div>
-        </div>
-        <div class="setting" style="border-top:1px solid #1e293b">
-          <div>
-            <div class="s-name">组播 TTL</div>
-            <div class="note">出向组播包的 TTL（1–255，默认 64）。</div>
-          </div>
-          <input type="number" id="netTtl" min="1" max="255" placeholder="64"
-            style="width:120px;background:#0b1526;color:#e2e8f0;border:1px solid #334155;border-radius:6px;padding:7px 10px">
-        </div>
-        <div class="setting" style="border-top:1px solid #1e293b">
-          <div>
-            <div class="s-name">组播接收缓冲 (MB)</div>
-            <div class="note">每频道 UDP 接收缓冲（1–512，默认 16）。实际生效还受系统 net.core.rmem_max 上限约束。</div>
-          </div>
-          <input type="number" id="netRcv" min="1" max="512" placeholder="16"
-            style="width:120px;background:#0b1526;color:#e2e8f0;border:1px solid #334155;border-radius:6px;padding:7px 10px">
-        </div>
-        <div class="setting" style="border-top:1px solid #1e293b">
-          <div>
-            <div class="s-name">组播接口</div>
-            <div class="note">选择<b>运行引擎的设备</b>上的组播入接口（下拉列表来自 GET /api/network/interfaces，
-              即本机 sysfs；点击即可列出全部本机接口）。通常选组播源所在侧接口（WAN 上行口），而非 br-lan。
-              留空 = 保持文件现状；频道 URL 的 rtp://&lt;iface&gt;@ 前缀会覆盖。</div>
-          </div>
-          <div class="row" style="gap:8px;flex-wrap:wrap">
-            <select id="netIface" title="选择本机组播入接口；留空 = 保持文件现状"
-              style="max-width:320px;background:#0b1526;color:#e2e8f0;border:1px solid #334155;border-radius:6px;padding:7px 10px">
-              <option value="">（默认 / 不修改）</option>
-            </select>
-            <span id="netIfaceHint" class="note">接口列表加载中…</span>
-          </div>
-        </div>
-        <div class="setting" style="border-top:1px solid #1e293b">
-          <div>
-            <div class="s-name">IGMP leave 延迟 (ms)</div>
-            <div class="note">最后一个观看者离开后保留组播 join 的时长（100–3600000，默认 10000）。</div>
-          </div>
-          <input type="number" id="netLeave" min="100" max="3600000" step="100" placeholder="10000"
-            style="width:140px;background:#0b1526;color:#e2e8f0;border:1px solid #334155;border-radius:6px;padding:7px 10px">
-        </div>
-        <div class="setting" style="border-top:1px solid #1e293b">
-          <div>
-            <div class="s-name">频道 / 订阅上限（可选）</div>
-            <div class="note">留空 = 不修改（保持自动推导或文件值）；填数则写入固定上限，重启生效。</div>
-          </div>
-          <div class="row" style="gap:8px;flex-wrap:wrap">
-            <input type="number" id="netMaxCh" min="1" max="100000" placeholder="max_channels（留空不改）"
-              style="width:200px;background:#0b1526;color:#e2e8f0;border:1px solid #334155;border-radius:6px;padding:7px 10px">
-            <input type="number" id="netMaxSub" min="1" max="100000" placeholder="max_subscriptions（留空不改）"
-              style="width:200px;background:#0b1526;color:#e2e8f0;border:1px solid #334155;border-radius:6px;padding:7px 10px">
-          </div>
-        </div>
-        <button class="primary" id="netSave" type="button" style="margin-top:12px">保存服务器/网络参数</button>
-        <span id="netEffective" class="note" style="margin-left:10px"></span>
-        <div id="netResult" class="result"></div>
-        <p class="note" style="padding:0 2px">保存仅写入磁盘的 [server] / [network] 节并自动备份（保留最近 5 份）；注释与其它节原样保留。
-          <b>需重启进程生效</b>。未开放：igmp_version / igmp_join_delay_ms / auto_fallback（当前版本仅解析，修改不改变行为）。</p>
       </div>
     </div>
     <div class="panel">
