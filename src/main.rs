@@ -232,25 +232,20 @@ fn read_openwrt_timezone() -> Option<String> {
 ///
 /// `chrono::Local` follows the libc timezone, which is **UTC** when the process
 /// has no `TZ` and (musl static builds) cannot consult `/etc/localtime`. OpenWrt
-/// keeps its timezone in `/etc/config/system`; when the engine otherwise sees
-/// UTC, pick it up from there and refresh libc's tz state so log timestamps and
-/// the local-midnight daily rotation match the device clock.
+/// keeps its timezone in `/etc/config/system`. This runs **before** any chrono
+/// use so the libc tz state initialises from the exported `TZ` on first call —
+/// no explicit `tzset()` (not exported by `libc` on Linux) is required.
 fn ensure_local_timezone() {
     if std::env::var_os("TZ").is_some() {
-        return;
-    }
-    let is_utc = chrono::Local::now().offset().local_minus_utc() == 0;
-    if !is_utc {
         return;
     }
     let Some(tz) = read_openwrt_timezone() else {
         return;
     };
-    std::env::set_var("TZ", tz);
-    // # Safety: tzset only reads global timezone state; safe after set_var.
-    unsafe {
-        libc::tzset();
+    if tz.trim().is_empty() || tz.eq_ignore_ascii_case("UTC") {
+        return;
     }
+    std::env::set_var("TZ", tz);
 }
 
 #[tokio::main]
