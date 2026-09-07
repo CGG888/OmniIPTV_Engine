@@ -16,7 +16,18 @@ name: CI
 on:
   push:
     branches: [main]
+    # 纯文档/任务改动不触发编译门禁（不影响二进制的文件）
+    paths-ignore:
+      - '*.md'
+      - '**/*.md'
+      - 'docs/**'
+      - 'tasks/**'
   pull_request:
+    paths-ignore:
+      - '*.md'
+      - '**/*.md'
+      - 'docs/**'
+      - 'tasks/**'
 
 concurrency:
   group: ci-${{ github.workflow }}-${{ github.ref }}
