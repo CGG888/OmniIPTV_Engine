@@ -603,7 +603,7 @@
     if (box.childElementCount === 0) {
       var empty = document.createElement("div");
       empty.className = "empty";
-      empty.textContent = (q || thr >= 0) ? "无匹配日志行（更改等级/关键字）" : "日志为空";
+      empty.textContent = (q || thr >= 0) ? "无匹配日志行（更改等级/关键字）" : "日志为空 — 等待新日志…";
       box.appendChild(empty);
     }
     var disp = box.querySelectorAll(".logline").length;
