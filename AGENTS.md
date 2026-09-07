@@ -27,7 +27,9 @@ Rust 编写的 IPTV 智能网关（组播→HTTP，splice 半零拷贝）。现�
 | `docs/配置文件与已实现功能对照分析报告.md`（仅本机，不入库） | 逐配置键"接线 or 仅解析"真值 | 涉及 config 键行为判断时必读 |
 | `tasks/docs/文档更新日志.md` | 变更历史（唯一 changelog 落点） | 变更后追加 / 查证旧改动时 |
 | `README.md` | 面向使用者：构建/部署/安装/许可 | 回答用户部署问题时 |
-| `tasks/todo.md` / `tasks/lessons.md`（仅本机，不入库） | 任务追踪 / 经验教训 | 动手前先查有无相关任务 |
+| `tasks/docs/任务台账.md` | 活跃任务台账（当前迭代，入库） | 回答"现在在做什么"时 |
+| `tasks/todo.md`（仅本机，不入库） | 任务追踪全文 / 历史流水 | 查历史任务时 |
+| `tasks/docs/经验与教训.md` | 经验教训（入库） | 用户反馈后记教训 / 防重复犯错 |
 
 ## 3. 代码地图速查（改哪看哪）
 
@@ -37,7 +39,7 @@ Rust 编写的 IPTV 智能网关（组播→HTTP，splice 半零拷贝）。现�
 | 控制台 UI | `web_api/assets/console/index.html` + `console.css`；**JS 按视图分片**于 `web_api/ui/console/00_core…08_boot.js`，`web_assets.rs` 编译期 `concat!(include_str!)` 拼回 `/assets/console/console.js` |
 | 状态页 | `web_api/assets/status/` |
 | 依赖 / 版本 | 根 `Cargo.toml`（`[workspace.dependencies]` / `[workspace.package]` / members） |
-| 改动与教训记录 | `tasks/todo.md` Review、`tasks/lessons.md`、`tasks/docs/文档更新日志.md`（**绝不写进本文件**） |
+| 改动与教训记录 | `tasks/todo.md` Review、`tasks/docs/经验与教训.md`、`tasks/docs/文档更新日志.md`（**绝不写进本文件**） |
 
 > `web_api/assets/common/README.md`：共享主题归一化未落地。`frontend/`（Vue 3 骨架）未嵌入二进制，改动不进产物。
 
@@ -45,7 +47,7 @@ Rust 编写的 IPTV 智能网关（组播→HTTP，splice 半零拷贝）。现�
 
 - 计划节点：任务 ≥3 步 → 先在 `tasks/todo.md` 追加清单并 check-in（格式 §5）。
 - 子代理：大面改动 / 独立研究交给 subagent，一个子代理只做一件事。
-- 自我改进：用户反馈后把教训记入 `tasks/lessons.md`。
+- 自我改进：用户反馈后把教训记入 `tasks/docs/经验与教训.md`（入库）。
 - 完成前验证：说清"改前 vs 改后"差异并给证据（结果 / 日志），别用口头结论。
 - 要求优雅：拒绝 hacky；改动最小化，只改必要文件。
 - 自主修 bug：收到即修；CI 失败先尝试自动修复，复杂则上报由用户定。
@@ -55,7 +57,7 @@ Rust 编写的 IPTV 智能网关（组播→HTTP，splice 半零拷贝）。现�
 - `tasks/todo.md`：每个新任务以顶级 `# 标题` 追加末尾；**不得修改/删除已有内容**。
   结构：背景 → `## 任务清单`（`- [ ] n. [模块]：…`）→ `## Review`（`YYYY-MM-DD HH:MM: 备注 (commit …)`）。
   每次 push 后补 commit hash。
-- `tasks/lessons.md`：新条目追加到"使用说明"之前；格式 `## [日期] <类型>` + 问题描述 / 根因分析 / 教训 / 预防措施；附 `**commit**: …`。
+- `tasks/docs/经验与教训.md`（入库，原 `tasks/lessons.md` 并入）：新条目追加到文末"## 使用说明"之前（模板保留在顶部）；格式 `## [日期] <类型>` + 问题描述 / 根因分析 / 教训 / 预防措施；附 `**commit**: …`。
 - 本地 `tasks/todo.md` 已较大（~111 KB）：每迭代收尾将已完成任务区折叠为 `<details>`（不改旧条目文字），结论提炼 1–3 行追加进 `tasks/docs/文档更新日志.md`，防止无界膨胀。
 - 判断"接线 or 库代码"一律以 `docs/配置文件与已实现功能对照分析报告.md`（仅本机，不入库）为准，不靠记忆。
 
@@ -71,7 +73,7 @@ Rust 编写的 IPTV 智能网关（组播→HTTP，splice 半零拷贝）。现�
 
 - 最小必要修改；改前读文件。
 - 涉及行为/API 的事实性改动，同步更新 `tasks/docs/开发参考.md` 或对照报告；**禁止往本文件追加事实/历史**。
-- 引用一致性：本文件与入库文档的相对路径必须指向**仓库内已跟踪**文件；仅本机文件（`tasks/todo.md`、`tasks/lessons.md`、`docs/*` 等）须标注"仅本机，不入库"。
+- 引用一致性：本文件与入库文档的相对路径必须指向**仓库内已跟踪**文件；仅本机文件（`tasks/todo.md`、`docs/*` 等）须标注"仅本机，不入库"。
 - 新增的方案/计划类 md 一律存放于 `docs/`（本机，不入库），不 commit、不 push。
 - **md 时间戳规范**：任何 `.md` 内容被修改后，须在文件末尾维护一行 `> 最后更新：YYYY-MM-DD HH:MM`；
   `tasks/*.md` 新条目与 `tasks/docs/文档更新日志.md` 记录同样写全日期+时间。
@@ -87,4 +89,4 @@ Rust 编写的 IPTV 智能网关（组播→HTTP，splice 半零拷贝）。现�
 
 ---
 
-> 最后更新：2026-09-07 20:01
+> 最后更新：2026-09-07 20:09
