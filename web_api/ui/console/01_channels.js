@@ -1,0 +1,506 @@
+// OmniIPTV Engine console page - assembly fragment.
+// web_api/src/web_assets.rs concatenates ui/console/*.js in file order into the single
+// /assets/console/console.js served at runtime. Keep edits inside this fragment and never
+// add a second IIFE/"use strict" or reorder files - all fragments share one script scope.
+// 01_channels.js - Channel management view: search/group/paging, multi-source rows, meta editor, bulk ops, delegated row events.
+
+  // ---------- channel management ----------
+  // Multi-source expansion state per channel (kept across re-renders).
+  var expandedIds = {};
+
+  // Channel list browsing state (group filter / paging / selection).
+  var curGroup = "__all";
+  var curPage = 1;
+  var pageSize = 10;
+  var editCid = null;
+  var sel = {};         // channel id -> 1 (checked)
+  var curPageIds = [];  // channel ids rendered on the current page
+
+  // ---- per-source live tracking ----
+  // Only multicast (rtp) sources appear in the streaming registry. The engine
+  // watchdog is the authority for 无数据/停滞 (persisted in data_status); the
+  // client only computes the green 直播中 badge from real byte/packet growth,
+  // so there is exactly ONE no-data verdict (server) instead of two racing
+  // implementations.
+  var livePrev = {};
+  var liveNow = {}; // "ip:port" -> { v, grew, pps, kbps }
+
+  function refreshLive() {
+    var groups = (diag && diag.streaming && diag.streaming.channels) || [];
+    var seen = {};
+    var now = Date.now();
+    groups.forEach(function (sg) {
+      var key = sg.multicast_ip + ":" + sg.port;
+      var v = (sg.subscribers || []).length;
+      var pk = sg.packets_total || 0;
+      var bt = sg.bytes_total || 0;
+      var p = livePrev[key];
+      var grew = !!p && (pk > p.packets || bt > p.bytes);
+      livePrev[key] = { packets: pk, bytes: bt, ts: now };
+      if (v > 0) {
+        seen[key] = 1;
+        var dt = p && p.ts ? (now - p.ts) / 1000 : 0;
+        var pps = p && dt > 0 ? Math.max(0, (pk - p.packets) / dt) : 0;
+        var kbps = p && dt > 0 ? Math.max(0, (bt - p.bytes) * 8 / 1000 / dt) : 0;
+        liveNow[key] = { v: v, grew: grew, pps: pps, kbps: kbps };
+      } else {
+        delete liveNow[key];
+      }
+    });
+    Object.keys(livePrev).forEach(function (k) { if (!seen[k]) delete livePrev[k]; });
+  }
+
+  function fmtRateKbps(k) {
+    if (k >= 1024) return (k / 1024).toFixed(2) + " Mbps";
+    return Math.max(0, Math.round(k)) + " kbps";
+  }
+
+  // Live badge: green only when bytes/packets are actually growing. The red
+  // 无数据 / amber 停滞 verdicts come exclusively from the server data_status.
+  function liveBadge(key) {
+    var st = key ? liveNow[key] : null;
+    if (!st || !st.grew) return "";
+    return ' <span class="badge b-green" title="' + st.pps.toFixed(0) +
+      " pps · " + fmtRateKbps(st.kbps) + '">直播中</span>';
+  }
+
+  // Live viewing sessions that belong to logical channel `chId`, matched via
+  // the /api/diag channel tag on each active multicast group.
+  function sessionInfo(chId) {
+    var st = (diag && diag.streaming && diag.streaming.channels) || [];
+    var hits = st.filter(function (sg) {
+      return sg.channel && sg.channel.id === chId && (sg.subscribers || []).length > 0;
+    });
+    if (!hits.length) return "";
+    var parts = hits.map(function (sg) {
+      var subs = (sg.subscribers || []).map(function (s) {
+        return '<span style="color:#7dd3fc;font-family:ui-monospace,Menlo,Consolas,monospace">' +
+          esc(s.peer) + "</span> (" + fmtDur(s.connected_secs) + ")";
+      });
+      return esc(sg.multicast_ip) + ":" + sg.port +
+        " · " + (sg.lifecycle === "active" ? "播放中" : sg.lifecycle) +
+        " · " + subs.join(", ");
+    });
+    return "在线观看: " + parts.join("　|　");
+  }
+
+  // Extract "ip:port" of a multicast source URL. Accepts both native forms
+  // (rtp://… / udp://… with optional iface@) and the HTTP-proxy form
+  // (http://host:port/rtp/<ip>:<port>). Returns null when not multicast.
+  function srcAddr(url) {
+    var s = String(url || "");
+    var m = /^(?:rtp|udp):\/\/(?:[^@]+@)?(\d+\.\d+\.\d+\.\d+):(\d+)/i.exec(s)
+      || /\/rtp\/(\d+\.\d+\.\d+\.\d+):(\d+)/.exec(s);
+    return m ? m[1] + ":" + m[2] : null;
+  }
+
+  // ---- group filter, paging and logo helpers ----
+  function buildGroupOptions(list) {
+    var sel = $("grpSel");
+    var want = curGroup;
+    var seen = {};
+    list.forEach(function (c) { if (c.group) seen[c.group] = 1; });
+    var hasNone = list.some(function (c) { return !c.group; });
+    var html = '<option value="__all">全部分组</option>';
+    if (hasNone) html += '<option value="__none">未分组</option>';
+    Object.keys(seen).sort().forEach(function (g) {
+      html += '<option value="' + esc(g) + '">' + esc(g) + "</option>";
+    });
+    sel.innerHTML = html;
+    var ok = want === "__all" || (want === "__none" ? hasNone : seen[want]);
+    sel.value = ok ? want : "__all";
+    curGroup = sel.value;
+  }
+
+  // Logo display: channels WITH a logo show only the logo image; the letter
+  // placeholder only appears when there is no logo or the image fails to load.
+  function logoHtml(name, logo) {
+    var letter = esc(String(name || "?").trim().charAt(0) || "?");
+    if (!logo) {
+      return '<span class="logo-box"><span class="logo-letter">' + letter + "</span></span>";
+    }
+    return '<span class="logo-box"><img class="logo-img" src="' + esc(logo) +
+      '" alt="" onerror="this.remove();var s=this.nextElementSibling;if(s){s.style.display=&#39;flex&#39;}">' +
+      '<span class="logo-letter" style="display:none">' + letter + "</span></span>";
+  }
+
+  function openMeta(c) {
+    editCid = c.id;
+    $("mName").value = c.name || "";
+    $("mGroup").value = c.group || "";
+    $("mLogo").value = c.logo || "";
+    $("mTvgId").value = c.tvg_id || "";
+    var urls = (c.sources || []).map(function (s) { return s.url || ""; });
+    $("mSources").value = urls.join("\n");
+    $("metaModal").style.display = "flex";
+  }
+  function closeMeta() {
+    $("metaModal").style.display = "none";
+    editCid = null;
+  }
+  function saveMeta() {
+    var name = ($("mName").value || "").trim();
+    if (!name) { alert("频道名称不能为空"); return; }
+    var sources = $("mSources").value.split(/\r?\n/)
+      .map(function (s) { return s.trim(); })
+      .filter(function (s) { return s.length > 0; });
+    if (!sources.length) { alert("源地址至少需要一行"); return; }
+    var btn = $("mSave");
+    btn.disabled = true;
+    fetch("/api/channels/" + editCid + "/meta", {
+      method: "PATCH",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        name: name,
+        group: $("mGroup").value.trim(),
+        logo: $("mLogo").value.trim(),
+        tvg_id: $("mTvgId").value.trim(),
+        sources: sources,
+      }),
+    })
+      .then(function (r) { return r.json(); })
+      .then(function (j) {
+        if (!j || j.success !== true) throw new Error((j && j.error) || "保存失败");
+        closeMeta();
+        loadDiag(function () { renderChannels(); });
+      })
+      .catch(function (e) { alert("保存失败: " + e.message); })
+      .finally(function () { btn.disabled = false; });
+  }
+
+  // Remove one source from a channel (channel metadata PATCH). DB play-status
+  // for the channel is cleared server-side so indices stay meaningful.
+  function removeSourceFrom(c, idx) {
+    var srcs = (c.sources || []).slice();
+    if (idx < 0 || idx >= srcs.length) return;
+    if (srcs.length <= 1) { alert("频道至少需要一个源"); return; }
+    if (!confirm("从频道「" + c.name + "」移除源 #" + (idx + 1) + "？\n" + srcs[idx].url)) return;
+    var urls = srcs.map(function (s) { return s.url; });
+    urls.splice(idx, 1);
+    fetch("/api/channels/" + c.id + "/meta", {
+      method: "PATCH",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        name: c.name || "",
+        group: (c.group != null ? c.group : "") || "",
+        logo: (c.logo != null ? c.logo : "") || "",
+        tvg_id: (c.tvg_id != null ? c.tvg_id : "") || "",
+        sources: urls,
+      }),
+    })
+      .then(function (r) { return r.json(); })
+      .then(function (j) {
+        if (!j || j.success !== true) throw new Error((j && j.error) || "移除失败");
+        loadDiag(function () { renderChannels(); });
+      })
+      .catch(function (e) { alert("移除失败: " + e.message); });
+  }
+
+  function renderChannels() {
+    if (!isPaneActive("channels")) return; // only (re)draw while this pane is visible
+    var body = $("chBody");
+    body.innerHTML = "";
+    var list = (diag && diag.channels) || [];
+    buildGroupOptions(list);
+
+    var q = ($("chSearch").value || "").trim().toLowerCase();
+    var base = q
+      ? list.filter(function (c) { return String(c.name).toLowerCase().indexOf(q) >= 0; })
+      : list.slice();
+    if (curGroup === "__none") {
+      base = base.filter(function (c) { return !c.group; });
+    } else if (curGroup !== "__all") {
+      base = base.filter(function (c) { return c.group === curGroup; });
+    }
+    $("chEmpty").style.display = list.length ? "none" : "block";
+
+    if (!base.length) {
+      body.innerHTML = '<div class="empty">' +
+        (list.length ? "该分组下无匹配频道" : "暂无频道 —— 请先到「M3U 导入」导入列表") + "</div>";
+      $("chStat").textContent = "共 " + list.length + " 个频道";
+      $("pgInfo").textContent = "-";
+      return;
+    }
+
+    var pages = Math.max(1, Math.ceil(base.length / pageSize));
+    if (curPage > pages) curPage = pages;
+    if (curPage < 1) curPage = 1;
+    var start = (curPage - 1) * pageSize;
+    var slice = base.slice(start, start + pageSize);
+    curPageIds = slice.map(function (c) { return c.id; });
+    $("pgInfo").textContent = curPage + " / " + pages + " 页";
+    $("chStat").textContent = "共 " + list.length + " 个频道 · 筛选 " + base.length + " 个";
+
+    // multicast addr -> current viewer count (any channel, from /api/diag).
+    var online = {};
+    ((diag && diag.streaming && diag.streaming.channels) || []).forEach(function (sg) {
+      var n = (sg.subscribers || []).length;
+      if (n > 0) online[sg.multicast_ip + ":" + sg.port] = n;
+    });
+
+    slice.forEach(function (c) {
+      var srcs = c.sources || [];
+      var activeIdx = c.active_source != null ? c.active_source : 0;
+      if (activeIdx < 0 || activeIdx >= srcs.length) activeIdx = 0;
+      var cb = c.circuit || {};
+      var cbBadge = cb.open
+        ? '<span class="badge b-red">熔断</span>'
+        : (cb.failures ? '<span class="badge b-amber">失败 ' + cb.failures + "</span>" : "");
+      var isExpanded = !!expandedIds[c.id];
+
+      var box = document.createElement("div");
+      box.className = "panel";
+      box.style.marginBottom = "10px";
+
+      var head = document.createElement("div");
+      head.style.padding = "0";
+      head.innerHTML =
+        '<div class="chan-row-main">' +
+        '<label class="chk" title="选择" style="display:inline-flex;align-items:center;margin-right:2px">' +
+        '<input type="checkbox" class="chkSel" data-id="' + c.id + '" style="width:15px;height:15px"></label>' +
+        logoHtml(c.name, c.logo) +
+        '<div class="chan-info">' +
+        '<div class="chan-name-row">' +
+        '<span class="name">' + esc(c.name) + "</span>" +
+        (c.group ? '<span class="grp-badge">[' + esc(c.group) + "]</span>" : "") +
+        cbBadge +
+        "</div>" +
+        '<div class="chan-meta"><span class="id">#' + (c.id != null ? c.id : "-") + " · " + srcs.length + " 个源</span></div>" +
+        "</div>" +
+        "</div>" +
+        '<div class="chan-ops">' +
+        '<button class="btn-play" type="button" data-id="' + c.id + '">▶ 播放</button>' +
+        '<button class="btnEdit" type="button">编辑</button>' +
+        '<button class="btnSwitch" type="button">切换源</button>' +
+        '<button class="btnDelete danger" type="button">删除</button>' +
+        "</div>";
+      box.appendChild(head);
+      var ck = head.querySelector(".chkSel");
+      if (ck) ck.checked = !!sel[c.id];
+
+      // Source table: only the current (active) source row is visible by
+      // default; the rest stay folded behind an expand button.
+      var tbl = document.createElement("table");
+      var html = "<tr><th>源</th><th>健康</th><th>地址</th></tr>";
+      srcs.forEach(function (s, i) {
+        var active = i === activeIdx;
+        var show = srcs.length <= 1 || isExpanded || i === activeIdx;
+        var akey = srcAddr(s.url);
+        var watch = akey && online[akey]
+          ? ' <span class="badge b-green">观看 ' + online[akey] + "</span>"
+          : "";
+        html += '<tr data-src="' + i + '"' +
+          (s.play_status && s.play_status.ok === false ? ' class="src-fail"' : "") +
+          ' style="display:' + (show ? "" : "none") + '">' +
+          "<td>" + (active ? '<span class="badge b-blue">当前源 ' + (i + 1) + "</span>" : "源 " + (i + 1)) + watch + "</td>" +
+          "<td>" + healthBadge(s.health) + " " + playBadge(s.play_status) +
+            liveBadge(akey) + dataHistBadge(s.data_status) + "</td>" +
+          '<td class="src-col"><span class="src-url">' + esc(s.url || "") + "</span>" +
+          (srcs.length > 1
+            ? ' <button class="rm-src" data-idx="' + i + '" type="button" title="从该频道移除本源">✕ 删源</button>'
+            : "") +
+          "</td></tr>";
+      });
+      if (srcs.length > 1) {
+        html += '<tr><td colspan="3" style="text-align:right">' +
+          '<button class="btnExpand" type="button">' +
+          (isExpanded ? "收起其他源" : "展开全部 " + srcs.length + " 个源") +
+          "</button></td></tr>";
+      }
+      tbl.innerHTML = html;
+      box.appendChild(tbl);
+      var sess = sessionInfo(c.id);
+      if (sess) {
+        var sdiv = document.createElement("div");
+        sdiv.className = "counters";
+        sdiv.style.cssText = "border-top:none;padding:2px 16px 10px;font-size:12px;";
+        sdiv.innerHTML = sess;
+        box.appendChild(sdiv);
+      }
+      body.appendChild(box);
+
+      head.querySelector(".btnEdit").addEventListener("click", function () {
+        openMeta(c);
+      });
+      head.querySelector(".btnSwitch").addEventListener("click", function () {
+        switchSource(c.id, head.querySelector(".btnSwitch"));
+      });
+      head.querySelector(".btnDelete").addEventListener("click", function () {
+        if (confirm("确定删除频道「" + c.name + "」？该操作会同时清除内存与数据库记录。")) {
+          deleteChannel(c.id, head.querySelector(".btnDelete"));
+        }
+      });
+      // Play is handled by ONE delegated pointerdown/click pair on #chBody
+      // (registered once below) so an open is not lost when a diag-triggered
+      // rebuild replaces this row between mousedown and mouseup.
+
+      var expBtn = tbl.querySelector(".btnExpand");
+      if (expBtn) {
+        expBtn.addEventListener("click", function () {
+          expandedIds[c.id] = !expandedIds[c.id];
+          tbl.querySelectorAll("tr[data-src]").forEach(function (tr) {
+            var idx = parseInt(tr.getAttribute("data-src"), 10);
+            tr.style.display = expandedIds[c.id] || idx === activeIdx ? "" : "none";
+          });
+          expBtn.textContent = expandedIds[c.id]
+            ? "收起其他源"
+            : "展开全部 " + srcs.length + " 个源";
+        });
+      }
+
+      // Row-level "删除此源" (keeps the channel, removes one source).
+      tbl.addEventListener("click", function (ev) {
+        var t = ev.target;
+        while (t && t !== tbl && !(t.classList && t.classList.contains("rm-src"))) {
+          t = t.parentNode;
+        }
+        if (!t || t === tbl) return;
+        var idx = parseInt(t.getAttribute("data-idx"), 10);
+        if (!isNaN(idx)) removeSourceFrom(c, idx);
+      });
+    });
+    syncSelUI();
+  }
+
+  function syncSelUI() {
+    var n = Object.keys(sel).length;
+    $("selInfo").textContent = n ? "已选 " + n + " 个频道" : "";
+    $("bulkDel").style.display = n ? "inline-block" : "none";
+    var pageOk = curPageIds.length > 0 && curPageIds.every(function (id) { return !!sel[id]; });
+    $("selAll").checked = pageOk;
+  }
+
+  function bulkDelete() {
+    var ids = Object.keys(sel);
+    if (!ids.length) return;
+    if (!confirm("确定删除选中的 " + ids.length + " 个频道？该操作会同时清除内存与数据库记录。")) return;
+    var btn = $("bulkDel");
+    btn.disabled = true;
+    var i = 0;
+    function nextDel() {
+      if (i >= ids.length) {
+        sel = {};
+        btn.disabled = false;
+        loadDiag(function () { renderChannels(); });
+        return;
+      }
+      var id = ids[i];
+      i += 1;
+      fetch("/api/channels/" + id, { method: "DELETE" })
+        .then(function (r) { return r.json(); })
+        .then(function () { nextDel(); })
+        .catch(function () { nextDel(); });
+    }
+    nextDel();
+  }
+
+  function setBusy(btn, busy) {
+    if (!btn) return;
+    btn.disabled = !!busy;
+    if (busy) { btn._txt = btn.textContent; btn.textContent = "处理中…"; }
+    else if (btn._txt) { btn.textContent = btn._txt; }
+  }
+
+  function switchSource(id, btn) {
+    setBusy(btn, true);
+    fetch("/api/channels/" + id + "/switch", { method: "POST" })
+      .then(function (r) { return r.json(); })
+      .then(function (j) {
+        if (!j || j.success !== true) { alert("切换失败: " + (j && j.error ? j.error : "未知错误")); return; }
+        loadDiag(function () { renderChannels(); });
+      })
+      .catch(function (e) { alert("请求失败: " + e.message); })
+      .finally(function () { setBusy(btn, false); });
+  }
+
+  function deleteChannel(id, btn) {
+    setBusy(btn, true);
+    fetch("/api/channels/" + id, { method: "DELETE" })
+      .then(function (r) { return r.json(); })
+      .then(function (j) {
+        if (!j || j.success !== true) { alert("删除失败: " + (j && j.error ? j.error : "未知错误")); return; }
+        loadDiag(function () { renderChannels(); });
+      })
+      .catch(function (e) { alert("请求失败: " + e.message); })
+      .finally(function () { setBusy(btn, false); });
+  }
+
+  $("chSearch").addEventListener("input", function () {
+    curPage = 1;
+    if (diag) renderChannels();
+  });
+  $("grpSel").addEventListener("change", function () {
+    curGroup = this.value;
+    curPage = 1;
+    if (diag) renderChannels();
+  });
+  $("pgPrev").addEventListener("click", function () {
+    if (curPage > 1) { curPage -= 1; renderChannels(); }
+  });
+  $("pgNext").addEventListener("click", function () {
+    curPage += 1;
+    renderChannels();
+  });
+  $("mCancel").addEventListener("click", closeMeta);
+  $("metaModal").addEventListener("click", function (ev) {
+    if (ev.target === $("metaModal")) closeMeta();
+  });
+  $("mSave").addEventListener("click", saveMeta);
+
+  // Row selection (delegated - cards are recreated on every refresh).
+  $("chBody").addEventListener("change", function (ev) {
+    var t = ev.target;
+    if (!t || !t.classList || !t.classList.contains("chkSel")) return;
+    var id = t.getAttribute("data-id");
+    if (t.checked) sel[id] = 1;
+    else delete sel[id];
+    syncSelUI();
+  });
+
+  // Play button: delegated, and triggered on pointerdown (not click) so the
+  // player modal opens on press even if a diag refresh rebuilds #chBody and
+  // discards the row between mousedown and mouseup — a click event on a
+  // destroyed node is never fired, which caused "needs two clicks". Keyboard
+  // activation (Enter/Space -> click with event.detail === 0) is kept.
+  function chanFromPlayTarget(node) {
+    var t = node;
+    while (t && t !== $("chBody") && t.classList) {
+      if (t.classList.contains("btn-play")) break;
+      t = t.parentNode;
+    }
+    if (!t || t === $("chBody") || !t.getAttribute) return null;
+    var id = t.getAttribute("data-id");
+    if (id == null || id === "") return null;
+    var ch = ((diag && diag.channels) || []).find(function (x) {
+      return String(x.id) === String(id);
+    });
+    return ch || null;
+  }
+  $("chBody").addEventListener("pointerdown", function (ev) {
+    if (ev.button !== 0) return;                 // primary button only
+    var ch = chanFromPlayTarget(ev.target);
+    if (ch) openPlayerModal(ch);
+  });
+  $("chBody").addEventListener("click", function (ev) {
+    if (ev.detail !== 0) return;                 // pointer clicks: handled above
+    var ch = chanFromPlayTarget(ev.target);      // keyboard-originated click
+    if (ch) openPlayerModal(ch);
+  });
+  $("selAll").addEventListener("change", function () {
+    var on = this.checked;
+    curPageIds.forEach(function (id) {
+      if (on) sel[id] = 1; else delete sel[id];
+    });
+    // Reflect on the visible checkboxes of this page.
+    var boxes = $("chBody").querySelectorAll(".chkSel");
+    boxes.forEach(function (b) { b.checked = !!sel[b.getAttribute("data-id")]; });
+    syncSelUI();
+  });
+  $("bulkDel").addEventListener("click", bulkDelete);
+  $("pageSel").addEventListener("change", function () {
+    pageSize = parseInt(this.value, 10) || 100;
+    curPage = 1;
+    if (diag) renderChannels();
+  });
+  $("pageSel").value = String(pageSize);
+

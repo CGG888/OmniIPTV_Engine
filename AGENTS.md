@@ -157,7 +157,8 @@ omni-iptv-engine/
 │   │   ├── web_assets.rs # rust-embed 嵌入 assets/（/console /status /assets/*）
 │   │   ├── config.rs
 │   │   └── error.rs
-│   ├── assets/           # 页面源码（console/ 与 status/ 各自的 index.html/css/js）
+│   ├── assets/           # 页面源码（console/ 与 status/ 的 index.html/css；页面逻辑分片见 ui/）
+│   ├── ui/console/       # console.js 按视图分片（00_core…08_boot，web_assets.rs 编译期拼回）
 │   └── Cargo.toml
 ├── frontend/              # Vue 3 前端（骨架；未嵌入二进制，现役 UI 为 web_api/assets 内嵌页）
 │   ├── src/
@@ -527,7 +528,7 @@ fix: resolve IGMP leave race condition
 | 修改依赖版本 | 编辑根 `Cargo.toml` 的 `[workspace.dependencies]` |
 | 添加新 crate | 在 workspace `members` 数组中添加路径，并创建对应的 `Cargo.toml` |
 | 修改 Web API | 在 `web_api/src/routes.rs` 添加路由，`web_api/src/handlers.rs` 添加处理函数 |
-| 修改前端 | 现役 UI 改 `web_api/assets/console/`（控制台：index.html/css/js）与 `web_api/assets/status/`（状态页）真实文件；改完提交推送 → CI 重编译内嵌。共享主题归一化尚未落地（`web_api/assets/common/README.md`）。`frontend/`（Vue 3 骨架）未嵌入二进制，改动不会进入产物 |
+| 修改前端 | 现役 UI 改 `web_api/assets/`：`console/`（index.html/css）与 `status/`（index.html/css/js）；**console 页面逻辑**按视图拆在 `web_api/ui/console/*.js`（`web_assets.rs` 编译期 `concat!(include_str!(…))` 拼回单一 `/assets/console/console.js`，改完提交推送 → CI 重编译内嵌）。共享主题归一化尚未落地（`web_api/assets/common/README.md`）。`frontend/`（Vue 3 骨架）未嵌入二进制，改动不会进入产物 |
 
 ---
 
@@ -702,3 +703,4 @@ omniiptv-engine [OPTIONS]
 | 2026-09-07 | `/status` 客户端仍显示 127.0.0.1（真机回报）：P2 记录出现但 peer=127.0.0.1 → 订阅在 axum 侧注册且走 ConnectInfo 兜底 = 流请求到达 axum 时未带 `X-Omni-Peer`（= 该请求不是其 TCP 连接的首个请求，浏览器仍复用了"已移交 axum 的 keep-alive 连接"，P1 注入的 `Connection: close` 与浏览器自带 `Connection: keep-alive` 并存时未可靠关连接）。路线 A（commit `b6fc111`）：front 改为**读完整个请求头（`\r\n\r\n`）**再分类/转发（`read_request_head` 读至头结束）；隧道重写头时**剔除客户端自带 `Connection:` 行、仅注入单个 `Connection: close`**（`rewritten_head`，配合 `X-Omni-Peer`），保证 hyper 确定性关连接 → 浏览器每请求新建连接 → `/rtp` `/live` 必由 front 分类（真实 peer）；WS 升级用 `Upgrade: websocket` 头 + `/ws` 目标判定、不注入 close；axum `registry_multicast_body` 注册成功补 INFO 日志（可区分 front/axum 路径与登记 peer）。commit `b6fc111` |
 | 2026-09-07 | 前端页面结构重构：`/console`（2197 行）与 `/status`（966 行）的巨型内嵌原始字符串拆为 `web_api/assets/{console,status}/` 真实 html/css/js 源文件，经 rust-embed（此前声明未使用）编译期内嵌；新增 `GET /assets/*path`（`web_assets.rs`，补 Content-Type、no-store）；删除 `console_page.rs`/`status_page.rs`。console 的 tab 改为 URL hash 状态（`#overview`/`#channels`/`#import`/`#settings`）——刷新/复制链接可恢复原 tab、不产生历史条目；`renderOverview`/`renderChannels` 增加当前 pane 可见性守卫，隐藏视图不再每轮重建 DOM、仅激活时懒加载（切回总览即时刷新）。CSS/JS 与原来逐字节一致（渲染零偏差）；跨页共享主题归一化另立任务（需真机视觉验证后落地） |
 | 2026-09-07 | 控制台设置页排版（commit `b5e5d93`）：把「服务器 / 网络参数」面板移到「设置」页最前，便于首次部署先确认绑定地址/端口、组播 TTL/入接口与容量上限；纯 HTML 面板搬移（`web_api/assets/console/index.html`），控件 id 不变、div 配平、未动 JS |
+| 2026-09-07 | console.js 按视图拆分（方向 A）：单体 `assets/console/console.js`（~1600 行）按职责切成 `web_api/ui/console/` 9 个源码分片（`00_core`/`01_channels`/`02_settings`/`03_netconfig`/`04_configfile`/`05_import`/`06_refresh`/`07_player`/`08_boot`），由 `web_assets.rs` 以 `concat!(include_str!(…))` 编译期拼回同一个 `/assets/console/console.js`——运行时仍单文件、行为零变化（分片拼回与原文件全等 + 拼装后 `node --check` 通过）；`index.html`/CSS 不动，/status 本次未拆 |
