@@ -561,13 +561,18 @@ fn rewritten_head(head: &[u8], peer: &str, close_after: bool) -> Vec<u8> {
             first = false;
             continue;
         }
-        // Drop the client's own Connection header so it cannot keep the relay
-        // alive with a conflicting keep-alive token.
+        // Drop the client's own Connection header (keep-alive conflicts with
+        // our injected close) and any Expect: 100-continue (we answer the
+        // interim response ourselves before reading the body).
         if close_after
-            && line
+            && (line
                 .get(..11)
                 .map(|p| p.eq_ignore_ascii_case(b"connection:"))
                 == Some(true)
+                || line
+                    .get(..7)
+                    .map(|p| p.eq_ignore_ascii_case(b"expect:"))
+                    == Some(true))
         {
             continue;
         }
@@ -686,15 +691,26 @@ fn tunnel_to_backend(
             .map(|e| head.len().saturating_sub(e + 4) as u64)
             .unwrap_or(0);
         if let Some(total) = header_u64(head, b"content-length:") {
+            // The browser may gate the body behind Expect: 100-continue; we
+            // already removed Expect from the replayed head, so answer it here
+            // before reading the body.
+            if contains_ignore_case(head, b"expect: 100-continue") {
+                let _ = client.write_all(b"HTTP/1.1 100 Continue\r\n\r\n");
+                let _ = client.flush();
+            }
             let sent = forward_body(&mut client, &mut upstream, total.saturating_sub(already))?;
             tracing::info!(
-                cl = total,
-                rest = already,
-                sent = sent,
-                "proxy: forwarded request body by content-length"
+                "proxy: forwarded request body by content-length cl={} rest={} sent={}",
+                total,
+                already,
+                sent
             );
             let _ = upstream.shutdown(std::net::Shutdown::Write);
-            let _ = io::copy(&mut upstream, &mut client);
+            let copied = io::copy(&mut upstream, &mut client);
+            match copied {
+                Ok(n) => tracing::info!("proxy: response relayed bytes={}", n),
+                Err(e) => tracing::warn!("proxy: response relay failed: {}", e),
+            }
             return Ok(());
         }
         if is_body_method(head) {
