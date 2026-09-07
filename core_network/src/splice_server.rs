@@ -531,12 +531,15 @@ fn contains_ignore_case(haystack: &[u8], needle: &[u8]) -> bool {
 /// at the end. If the header block is incomplete (overlong/odd client) the head
 /// is forwarded unmodified.
 fn rewritten_head(head: &[u8], peer: &str, close_after: bool) -> Vec<u8> {
-    // hdr_end points at the blank line that terminates the header block; the
-    // block itself is the request line + headers without their trailing CRLF.
-    let Some(hdr_end) = head.windows(4).position(|w| w == b"\r\n\r\n") else {
+    // Separator = blank line ending the header block. `over` holds only the
+    // bytes read past it (a body prefix); the separator itself is re-emitted
+    // exactly once below, so a body is never shifted by duplicated CRLFs
+    // (which would silently drop the body's last bytes under Content-Length).
+    let Some(sep) = head.windows(4).position(|w| w == b"\r\n\r\n") else {
         return head.to_vec();
     };
-    let (block, rest) = head.split_at(hdr_end);
+    let block = &head[..sep];
+    let over = &head[sep + 4..];
 
     let mut out = Vec::with_capacity(head.len() + peer.len() + 32);
     let mut first = true;
@@ -574,11 +577,12 @@ fn rewritten_head(head: &[u8], peer: &str, close_after: bool) -> Vec<u8> {
     if close_after {
         out.extend_from_slice(b"Connection: close\r\n");
     }
-    // Blank line (header terminator) + any over-read bytes, verbatim.
-    out.extend_from_slice(rest);
+    // Exactly one blank line (header terminator), then the preserved
+    // over-read body bytes verbatim.
+    out.extend_from_slice(b"\r\n");
+    out.extend_from_slice(over);
     out
 }
-
 /// Case-insensitive parse of a numeric header (e.g. `content-length`) from a
 /// raw HTTP request head block. Only decimal digits are consumed.
 fn header_u64(head: &[u8], name: &[u8]) -> Option<u64> {
