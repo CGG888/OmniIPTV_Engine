@@ -24,10 +24,10 @@ Rust 编写的 IPTV 智能网关（组播→HTTP，splice 半零拷贝）。现�
 |---|---|---|
 | 本文件 | 规则 / 红线 | 每个会话开始 |
 | `tasks/docs/开发参考.md` | 开发权威：工作区 / API 全清单 / config 结构 / CLI / 前后端改法 | 任何实现或改动 API/配置前 |
-| `docs/配置文件与已实现功能对照分析报告.md` | 逐配置键"接线 or 仅解析"真值 | 涉及 config 键行为判断时必读 |
+| `docs/配置文件与已实现功能对照分析报告.md`（仅本机，不入库） | 逐配置键"接线 or 仅解析"真值 | 涉及 config 键行为判断时必读 |
 | `tasks/docs/文档更新日志.md` | 变更历史（唯一 changelog 落点） | 变更后追加 / 查证旧改动时 |
 | `README.md` | 面向使用者：构建/部署/安装/许可 | 回答用户部署问题时 |
-| `tasks/todo.md` / `tasks/lessons.md` | 任务追踪 / 经验教训 | 动手前先查有无相关任务 |
+| `tasks/todo.md` / `tasks/lessons.md`（仅本机，不入库） | 任务追踪 / 经验教训 | 动手前先查有无相关任务 |
 
 ## 3. 代码地图速查（改哪看哪）
 
@@ -56,18 +56,23 @@ Rust 编写的 IPTV 智能网关（组播→HTTP，splice 半零拷贝）。现�
   结构：背景 → `## 任务清单`（`- [ ] n. [模块]：…`）→ `## Review`（`YYYY-MM-DD HH:MM: 备注 (commit …)`）。
   每次 push 后补 commit hash。
 - `tasks/lessons.md`：新条目追加到"使用说明"之前；格式 `## [日期] <类型>` + 问题描述 / 根因分析 / 教训 / 预防措施；附 `**commit**: …`。
-- 判断"接线 or 库代码"一律以 `docs/配置文件与已实现功能对照分析报告.md` 为准，不靠记忆。
+- 本地 `tasks/todo.md` 已较大（~111 KB）：每迭代收尾将已完成任务区折叠为 `<details>`（不改旧条目文字），结论提炼 1–3 行追加进 `tasks/docs/文档更新日志.md`，防止无界膨胀。
+- 判断"接线 or 库代码"一律以 `docs/配置文件与已实现功能对照分析报告.md`（仅本机，不入库）为准，不靠记忆。
 
 ## 6. 代码提交与分支
 
 - 格式 `<type>: <subject>`（feat/fix/docs/style/refactor/perf/test/chore）+ 要点正文；**英文**。
 - 目标分支恒为 `main`；构建/发版交给 CI：`ci.yml`（cargo check 门禁）、`release.yml`（交叉编译 + `v*` tag Release）。
 - 版本号统一在根 `Cargo.toml [workspace.package]`。
+- 目标 remote 恒为 `github`（CGG888/OmniIPTV_Engine）；`origin`（git.mtoo.vip:8443）是过期旧镜像，**禁止向其 push**；推送前用 `git remote -v` 核对目标。
+- 禁止把 token/密码写入 remote URL 或任何入库文件；一律使用 credential helper（manager/store）；发现泄露立即吊销并更换。
 
 ## 7. 变更纪律
 
 - 最小必要修改；改前读文件。
 - 涉及行为/API 的事实性改动，同步更新 `tasks/docs/开发参考.md` 或对照报告；**禁止往本文件追加事实/历史**。
+- 引用一致性：本文件与入库文档的相对路径必须指向**仓库内已跟踪**文件；仅本机文件（`tasks/todo.md`、`tasks/lessons.md`、`docs/*` 等）须标注"仅本机，不入库"。
+- 新增的方案/计划类 md 一律存放于 `docs/`（本机，不入库），不 commit、不 push。
 - **md 时间戳规范**：任何 `.md` 内容被修改后，须在文件末尾维护一行 `> 最后更新：YYYY-MM-DD HH:MM`；
   `tasks/*.md` 新条目与 `tasks/docs/文档更新日志.md` 记录同样写全日期+时间。
 - 变更描述从简：描述 / 变更内容 / 测试情况（CI 通过 + 必要验证）。
@@ -82,4 +87,4 @@ Rust 编写的 IPTV 智能网关（组播→HTTP，splice 半零拷贝）。现�
 
 ---
 
-> 最后更新：2026-09-07 19:49
+> 最后更新：2026-09-07 20:01
