@@ -1,78 +1,54 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 420 108">
+  <style>
+    /* Wordmark adapts to the surrounding theme (default = light surface) */
+    .wm-omni { fill: #0F172A; }
+    .wm-iptv { fill: #7C3AED; }
+    .wm-engine { fill: #64748B; }
+    .wm-tag { fill: #94A3B8; }
+    @media (prefers-color-scheme: dark) {
+      .wm-omni { fill: #F1F5F9; }
+      .wm-iptv { fill: #C4B5FD; }
+      .wm-engine { fill: #94A3B8; }
+      .wm-tag { fill: #64748B; }
+    }
+  </style>
   <defs>
-    <!-- Same design language as icon -->
-    <linearGradient id="ring" x1="30" y1="40" x2="160" y2="130" gradientUnits="userSpaceOnUse">
+    <!-- Same design language as the icon -->
+    <linearGradient id="chip" x1="12%" y1="10%" x2="88%" y2="90%">
       <stop offset="0%" stop-color="#4F46E5"/>
-      <stop offset="45%" stop-color="#6366F1"/>
-      <stop offset="75%" stop-color="#8B5CF6"/>
-      <stop offset="100%" stop-color="#A855F7"/>
+      <stop offset="35%" stop-color="#6366F1"/>
+      <stop offset="68%" stop-color="#8B5CF6"/>
+      <stop offset="100%" stop-color="#7C3AED"/>
     </linearGradient>
-    <radialGradient id="coreGlow" cx="50%" cy="50%" r="50%">
-      <stop offset="0%" stop-color="#7C3AED" stop-opacity="0.4"/>
-      <stop offset="100%" stop-color="#6D28D9" stop-opacity="0"/>
-    </radialGradient>
-    <filter id="soft" x="-30%" y="-30%" width="160%" height="160%">
-      <feGaussianBlur stdDeviation="1.6"/>
-    </filter>
-    <filter id="dotGlow" x="-200%" y="-200%" width="500%" height="500%">
-      <feGaussianBlur stdDeviation="4"/>
-    </filter>
-    <filter id="triShadow" x="-30%" y="-30%" width="160%" height="160%">
-      <feDropShadow dx="0" dy="2.5" stdDeviation="4" flood-color="#1E1B4B" flood-opacity="0.4"/>
-    </filter>
+    <linearGradient id="sheen" gradientUnits="userSpaceOnUse" x1="0" y1="8" x2="0" y2="188">
+      <stop offset="0%" stop-color="#FFFFFF" stop-opacity="0.42"/>
+      <stop offset="100%" stop-color="#FFFFFF" stop-opacity="0"/>
+    </linearGradient>
   </defs>
 
-  <!-- ================= ICON (scaled to 0.19) ================= -->
-  <g transform="translate(6 2) scale(0.19)">
-    <circle cx="256" cy="256" r="170" fill="none"
-            stroke="#A5B4FC" stroke-opacity="0.35" stroke-width="2.5"/>
-
-    <!-- A -->
-    <circle cx="256" cy="256" r="170" fill="none"
-            stroke="url(#ring)" stroke-width="11" stroke-linecap="round"
-            pathLength="100" stroke-dasharray="27 73" transform="rotate(-90 256 256)"
-            opacity="0.95"/>
-    <circle cx="256" cy="256" r="170" fill="none"
-            stroke="#A855F7" stroke-width="22" stroke-linecap="round"
-            pathLength="100" stroke-dasharray="25 75" transform="rotate(-90 256 256)"
-            opacity="0.14" filter="url(#soft)"/>
-
-    <!-- B -->
-    <circle cx="256" cy="256" r="170" fill="none"
-            stroke="url(#ring)" stroke-width="9" stroke-linecap="round"
-            pathLength="100" stroke-dasharray="18 82" transform="rotate(30 256 256)"
-            opacity="0.7"/>
-
-    <!-- C -->
-    <circle cx="256" cy="256" r="170" fill="none"
-            stroke="url(#ring)" stroke-width="8" stroke-linecap="round"
-            pathLength="100" stroke-dasharray="15 85" transform="rotate(150 256 256)"
-            opacity="0.9"/>
-
-    <!-- data dot -->
-    <circle cx="171" cy="109" r="16" fill="#22D3EE" opacity="0.28" filter="url(#dotGlow)"/>
-    <circle cx="171" cy="109" r="7.5" fill="#E0F2FE"/>
-    <circle cx="171" cy="109" r="3.5" fill="#FFFFFF"/>
-
-    <!-- core glow + play -->
-    <circle cx="256" cy="256" r="120" fill="url(#coreGlow)"/>
-    <polygon points="226,216 226,296 286,256"
-             fill="#FFFFFF" filter="url(#triShadow)"/>
+  <!-- ================= ICON (chip mark) ================= -->
+  <g transform="translate(2 16) scale(0.1406)">
+    <rect x="8" y="8" width="496" height="496" rx="118" fill="url(#chip)"/>
+    <rect x="8" y="8" width="496" height="496" rx="118" fill="url(#sheen)"/>
+    <circle cx="256" cy="256" r="162" fill="none" stroke="#FFFFFF" stroke-opacity="0.14" stroke-width="2.2"/>
+    <circle cx="256" cy="256" r="162" fill="none" stroke="#FFFFFF" stroke-opacity="0.92" stroke-width="15.5"
+            stroke-linecap="round" pathLength="100" stroke-dasharray="26.67 73.33" transform="rotate(-90 256 256)"/>
+    <circle cx="256" cy="256" r="162" fill="none" stroke="#FFFFFF" stroke-opacity="0.73" stroke-width="12.5"
+            stroke-linecap="round" pathLength="100" stroke-dasharray="17.78 82.22" transform="rotate(60 256 256)"/>
+    <circle cx="256" cy="256" r="162" fill="none" stroke="#FFFFFF" stroke-opacity="0.80" stroke-width="11.5"
+            stroke-linecap="round" pathLength="100" stroke-dasharray="14.44 85.56" transform="rotate(150 256 256)"/>
+    <circle cx="170" cy="108" r="12" fill="#67E8F9" opacity="0.28"/>
+    <circle cx="170" cy="108" r="7.5" fill="#E0F2FE" opacity="0.45"/>
+    <circle cx="170" cy="108" r="3.5" fill="#FFFFFF"/>
+    <polygon points="224,208 224,304 316,256" fill="#FFFFFF"/>
   </g>
 
   <!-- ================= WORDMARK ================= -->
-  <!-- "OmniIPTV" -->
-  <text x="122" y="44" font-family="'Segoe UI', system-ui, -apple-system, 'Helvetica Neue', Arial, sans-serif"
-        font-size="34" font-weight="800" letter-spacing="-1" fill="#0F172A">Omni<tspan fill="#7C3AED">IPTV</tspan></text>
-
-  <!-- "Engine" -->
-  <text x="126" y="68" font-family="'Segoe UI', system-ui, -apple-system, 'Helvetica Neue', Arial, sans-serif"
-        font-size="15" font-weight="600" letter-spacing="5" fill="#64748B">ENGINE</text>
-
-  <!-- small accent rule under wordmark -->
-  <rect x="126" y="78" width="120" height="2.5" rx="1.25" fill="url(#ring)"/>
-
-  <!-- tagline -->
-  <text x="126" y="94" font-family="'Segoe UI', system-ui, -apple-system, 'Helvetica Neue', Arial, sans-serif"
-        font-size="9.5" font-weight="500" letter-spacing="1.6" fill="#94A3B8">ZERO-COPY · MULTICAST · ULTRA-LOW-LATENCY</text>
+  <text x="96" y="44" class="wm-omni" font-family="'Segoe UI', system-ui, -apple-system, 'Helvetica Neue', Arial, sans-serif"
+        font-size="34" font-weight="800" letter-spacing="-1">Omni<tspan class="wm-iptv">IPTV</tspan></text>
+  <text x="100" y="68" class="wm-engine" font-family="'Segoe UI', system-ui, -apple-system, 'Helvetica Neue', Arial, sans-serif"
+        font-size="15" font-weight="600" letter-spacing="5">ENGINE</text>
+  <rect x="100" y="78" width="120" height="2.5" rx="1.25" fill="url(#chip)"/>
+  <text x="100" y="94" class="wm-tag" font-family="'Segoe UI', system-ui, -apple-system, 'Helvetica Neue', Arial, sans-serif"
+        font-size="9.5" font-weight="500" letter-spacing="1.6">ZERO-COPY · MULTICAST · ULTRA-LOW-LATENCY</text>
 </svg>
