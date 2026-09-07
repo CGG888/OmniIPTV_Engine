@@ -26,7 +26,7 @@ use std::ptr;
 use std::sync::Arc;
 use std::thread;
 use std::time::Duration;
-use tracing::{info, warn};
+use tracing::{debug, info, warn};
 
 use crate::channel::{ChannelCfg, ChannelKey, ChannelRegistry};
 use crate::policy::{Admission, SourceAddr, SourcePolicy};
@@ -211,10 +211,10 @@ fn handle_client(
     // URLs containing "/rtp/"; both register the same ChannelRegistry view.
     let stream_markers: [&str; 2] = ["/rtp/", "/live/"];
     let target = origin_form_path(line.split_whitespace().nth(1).unwrap_or(""));
-    
-    // DEBUG: log raw request for diagnosis
-    info!(target = %target, raw_line = %line, "incoming stream request");
-    
+
+    // Per-request routing debug (level-filtered so INFO stays clean — the old
+    // INFO lines fired on every request during the MSE 404 diagnosis).
+    debug!(path = %target, raw = %line, "incoming request");
     let hit = stream_markers
         .iter()
         .filter_map(|m| target.find(*m).map(|i| (i, m.len())))
@@ -264,8 +264,7 @@ fn handle_client(
     // requests can no longer slip past the front server into axum, where no
     // ChannelRegistry entry (and thus no /status row) would ever be created.
     let ws_upgrade = target == "/ws";
-    // DEBUG: log when tunnel to backend happens
-    info!(req = %target, ws_upgrade = %ws_upgrade, "tunneling to backend (route mismatch)");
+    debug!(path = %target, ws_upgrade = %ws_upgrade, "tunneling request to backend");
     tunnel_to_backend(client, backend, &head, &peer, !ws_upgrade)
 }
 
