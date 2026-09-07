@@ -708,6 +708,17 @@ fn tunnel_to_backend(
             let _ = upstream.shutdown(std::net::Shutdown::Write);
             let copied = io::copy(&mut upstream, &mut client);
             match copied {
+                Ok(0) => {
+                    // Backend consumed the full request then closed without
+                    // writing a single response byte: a handler panic/abort on
+                    // the axum side (spawned task dies -> connection drops),
+                    // which would otherwise look like a bare client-side
+                    // "Failed to fetch" with no server log.
+                    tracing::warn!(
+                        "proxy: backend closed before any response byte (handler panic/abort on backend?)"
+                    );
+                    tracing::info!("proxy: response relayed bytes=0");
+                }
                 Ok(n) => tracing::info!("proxy: response relayed bytes={}", n),
                 Err(e) => tracing::warn!("proxy: response relay failed: {}", e),
             }

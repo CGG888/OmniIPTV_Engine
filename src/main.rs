@@ -248,6 +248,43 @@ fn ensure_local_timezone() {
     std::env::set_var("TZ", tz);
 }
 
+/// Route Rust panics into the structured log file (in addition to the default
+/// stderr output). axum/hyper serve each connection on a spawned tokio task:
+/// when a handler panics the task dies and the connection closes with no
+/// response — browsers then report a bare "Failed to fetch" and, because raw
+/// stderr is not captured by the tracing writer, the log viewer shows nothing.
+/// The hook mirrors every panic through `tracing::error!` so aborts become
+/// visible and debuggable instead of silent connection drops.
+fn install_panic_hook() {
+    let default_hook = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        // Keep the default stderr output (systemd/journalctl/console visibility).
+        default_hook(info);
+        let payload = if let Some(s) = info.payload().downcast_ref::<&str>() {
+            (*s).to_string()
+        } else if let Some(s) = info.payload().downcast_ref::<String>() {
+            s.clone()
+        } else {
+            "non-string panic payload".to_string()
+        };
+        let thread = std::thread::current().name().unwrap_or("?").to_string();
+        match info.location() {
+            Some(loc) => tracing::error!(
+                target: "panic",
+                "thread '{}' panicked at {}:{}:{}: {}",
+                thread,
+                loc.file(),
+                loc.line(),
+                loc.column(),
+                payload
+            ),
+            None => {
+                tracing::error!(target: "panic", "thread '{}' panicked: {}", thread, payload)
+            }
+        }
+    }));
+}
+
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // Parse CLI arguments
@@ -264,6 +301,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // Initialize logging from [logging]; hold the guard for the process lifetime
     // and keep the shared level filter for runtime changes.
     let (_log_guard, log_filter) = init_tracing(&settings, args.debug);
+
+    // Panics in spawned tasks (e.g. an axum handler) otherwise die silently and
+    // close the connection without a response — make them visible in the log.
+    install_panic_hook();
 
     info!("OmniIPTV Engine v{}", env!("CARGO_PKG_VERSION"));
 
