@@ -711,6 +711,34 @@
     applyRefreshInterval(val);
   }
 
+  function load() {
+    fetch("/api/diag", { cache: "no-store" })
+      .then(function (r) { return r.json(); })
+      .then(function (j) {
+        if (!j || j.success !== true) { throw new Error("unexpected payload"); }
+        setConn(true);
+        $("err").classList.remove("show");
+        render(j.data);
+      })
+      .catch(function (e) {
+        setConn(false);
+        var el = $("err");
+        el.textContent = "无法获取 /api/diag：" + e.message + "（引擎可能未运行或连接中断）";
+        el.classList.add("show");
+      });
+  }
+
+  $("pauseBtn").addEventListener("click", function () {
+    paused = !paused;
+    this.textContent = paused ? "继续刷新" : "暂停刷新";
+    if (paused) {
+      setConn(false); // reflects the paused state
+    } else {
+      load();     // next poll outcome decides the real status
+      fetchLogs();
+    }
+  });
+
   initRefreshSelect();
   load();
   fetchLogs();
