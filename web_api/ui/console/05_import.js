@@ -53,7 +53,17 @@
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ content: content }),
     })
-      .then(function (r) { return r.json(); })
+      .then(function (r) {
+        if (!r.ok) {
+          // Try to extract error message from response body; fall back to status text
+          return r.text().then(function (body) {
+            var msg;
+            try { msg = JSON.parse(body).error || JSON.parse(body).message; } catch (_) { msg = null; }
+            throw new Error(msg || ("HTTP " + r.status + " " + r.statusText + (body ? ": " + body.slice(0, 200) : "")));
+          });
+        }
+        return r.json();
+      })
       .then(showResult)
       .catch(function (e) { var el = $("impResult"); if (el) { el.className = "result err"; el.textContent = "请求失败: " + e.message; } })
       .finally(function () { setBusy(btn, false); });
@@ -65,7 +75,16 @@
     var btn = $("impUrlBtn");
     setBusy(btn, true);
     fetch("/api/import/m3u/url?url=" + encodeURIComponent(url))
-      .then(function (r) { return r.json(); })
+      .then(function (r) {
+        if (!r.ok) {
+          return r.text().then(function (body) {
+            var msg;
+            try { msg = JSON.parse(body).error || JSON.parse(body).message; } catch (_) { msg = null; }
+            throw new Error(msg || ("HTTP " + r.status + " " + r.statusText + (body ? ": " + body.slice(0, 200) : "")));
+          });
+        }
+        return r.json();
+      })
       .then(showResult)
       .catch(function (e) { var el = $("impResult"); if (el) { el.className = "result err"; el.textContent = "请求失败: " + e.message; } })
       .finally(function () { setBusy(btn, false); });
