@@ -216,7 +216,7 @@
 
     if (!base.length) {
       body.innerHTML = '<div class="empty">' +
-        (list.length ? "该分组下无匹配频道" : "暂无频道 —— 请先到「M3U 导入」导入列表") + "</div>";
+        (list.length ? "该分组下无匹配频道" : "暂无频道 —— 点击「导入 M3U」按钮导入播放列表") + "</div>";
       $("chStat").textContent = "共 " + list.length + " 个频道";
       $("pgInfo").textContent = "-";
       return;

@@ -66,11 +66,14 @@
   }
 
   // ---------- tabs (URL-hash state: refresh / deep-link / back restore the tab) ----------
-  var TAB_NAMES = ["overview", "channels", "import", "settings"];
+  var TAB_NAMES = ["overview", "channels", "settings"];
+  // Legacy deep links: the standalone M3U 导入 tab was folded into 频道管理.
+  var TAB_ALIAS = { "import": "channels" };
   var booted = false;
 
   function readActiveTab() {
     var h = (location.hash || "").replace(/^#\/?/, "");
+    if (TAB_ALIAS[h]) h = TAB_ALIAS[h];
     return TAB_NAMES.indexOf(h) >= 0 ? h : "";
   }
   function isPaneActive(name) {
