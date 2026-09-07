@@ -17,6 +17,7 @@
   var MAX_LOG_ROWS = 1500;   // DOM row cap (drop oldest silently)
   var logOffset = {};        // file -> bytes already consumed (incremental cursor)
   var logClearHold = false;  // 清屏 EOF sync in flight: drop renders until done
+  var logCleared = false;     // 清屏生效中：空态提示应显示等待新日志
   var LOG_WEIGHT = { trace: 0, debug: 1, info: 2, warn: 3, error: 4 };
   var LOG_CLS = ["lg-trace", "lg-debug", "lg-info", "lg-warn", "lg-error"];
 
@@ -597,13 +598,13 @@
       frag.appendChild(logRowEl(p));
       appended++;
     }
-    if (appended) box.appendChild(frag);
+    if (appended) { box.appendChild(frag); logCleared = false; }
     // Keep the DOM bounded: drop oldest rows when over the cap.
     while (box.childElementCount > MAX_LOG_ROWS) box.removeChild(box.firstChild);
     if (box.childElementCount === 0) {
       var empty = document.createElement("div");
       empty.className = "empty";
-      empty.textContent = (q || thr >= 0) ? "无匹配日志行（更改等级/关键字）" : "日志为空 — 等待新日志…";
+      empty.textContent = logCleared ? "已清空 — 等待新日志…" : ((q || thr >= 0) ? "无匹配日志行（更改等级/关键字）" : "日志为空 — 等待新日志…");
       box.appendChild(empty);
     }
     var disp = box.querySelectorAll(".logline").length;
@@ -652,6 +653,7 @@
     var box = $("logBox");
     if (!box) return;
     logClearHold = true;
+    logCleared = true;
     box.innerHTML = "";
     var mt = $("logMeta");
     if (mt) mt.textContent = "已清空 — 正在同步游标（仅保留之后新增日志）…";
