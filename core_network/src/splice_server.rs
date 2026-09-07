@@ -617,9 +617,10 @@ fn header_u64(head: &[u8], name: &[u8]) -> Option<u64> {
 
 /// Read exactly `remaining` bytes from the client and forward them upstream.
 /// A client EOF before that still ends the loop so a broken peer never hangs
-/// the worker thread.
-fn forward_body(client: &mut TcpStream, upstream: &mut TcpStream, mut remaining: u64) -> io::Result<()> {
+/// the worker thread. Returns the number of bytes actually forwarded.
+fn forward_body(client: &mut TcpStream, upstream: &mut TcpStream, mut remaining: u64) -> io::Result<u64> {
     let mut buf = [0u8; 65536];
+    let mut sent = 0u64;
     while remaining > 0 {
         let want = usize::try_from(remaining).unwrap_or(buf.len()).min(buf.len());
         let n = client.read(&mut buf[..want])?;
@@ -627,9 +628,10 @@ fn forward_body(client: &mut TcpStream, upstream: &mut TcpStream, mut remaining:
             break;
         }
         upstream.write_all(&buf[..n])?;
+        sent += n as u64;
         remaining -= n as u64;
     }
-    Ok(())
+    Ok(sent)
 }
 
 /// Byte-for-byte tunnel to the backend axum server.
@@ -668,11 +670,18 @@ fn tunnel_to_backend(
             .map(|e| head.len().saturating_sub(e + 4) as u64)
             .unwrap_or(0);
         if let Some(total) = header_u64(head, b"content-length:") {
-            forward_body(&mut client, &mut upstream, total.saturating_sub(already))?;
+            let sent = forward_body(&mut client, &mut upstream, total.saturating_sub(already))?;
+            tracing::info!(
+                cl = total,
+                rest = already,
+                sent = sent,
+                "proxy: forwarded request body by content-length"
+            );
             let _ = upstream.shutdown(std::net::Shutdown::Write);
             let _ = io::copy(&mut upstream, &mut client);
             return Ok(());
         }
+        tracing::info!("proxy: request without content-length -> raw relay");
     }
 
     // WebSocket upgrade / no content length: raw relay.
