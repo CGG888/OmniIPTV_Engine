@@ -47,7 +47,6 @@ Rust 编写的 IPTV 智能网关（组播→HTTP，splice 半零拷贝）。现�
 
 - 计划节点：任务 ≥3 步 → 先在 `tasks/todo.md` 追加清单并 check-in（格式 §5）。
 - 子代理：大面改动 / 独立研究交给 subagent，一个子代理只做一件事。
-- 自我改进：用户反馈后把教训记入 `tasks/docs/经验与教训.md`（入库）。
 - 完成前验证：说清"改前 vs 改后"差异并给证据（结果 / 日志），别用口头结论。
 - 要求优雅：拒绝 hacky；改动最小化，只改必要文件。
 - 自主修 bug：收到即修；CI 失败先尝试自动修复，复杂则上报由用户定。
@@ -60,7 +59,6 @@ Rust 编写的 IPTV 智能网关（组播→HTTP，splice 半零拷贝）。现�
   每次 push 后补 commit hash。
 - `tasks/docs/经验与教训.md`（入库，原 `tasks/lessons.md` 并入）：新条目追加到文末"## 使用说明"之前（模板保留在顶部）；格式 `## [日期] <类型>` + 问题描述 / 根因分析 / 教训 / 预防措施；附 `**commit**: …`。
 - 本地 `tasks/todo.md` 已较大（~111 KB）：每迭代收尾将已完成任务区折叠为 `<details>`（不改旧条目文字），结论提炼 1–3 行追加进 `tasks/docs/文档更新日志.md`，防止无界膨胀。
-- 判断"接线 or 库代码"一律以 `docs/配置文件与已实现功能对照分析报告.md`（仅本机，不入库）为准，不靠记忆。
 
 ## 6. 代码提交与分支
 
@@ -69,12 +67,12 @@ Rust 编写的 IPTV 智能网关（组播→HTTP，splice 半零拷贝）。现�
 - 版本号统一在根 `Cargo.toml [workspace.package]`。
 - 目标 remote 恒为 `github`（CGG888/OmniIPTV_Engine）；`origin`（git.mtoo.vip:8443）是过期旧镜像，**禁止向其 push**；推送前用 `git remote -v` 核对目标。
 - 禁止把 token/密码写入 remote URL 或任何入库文件；一律使用 credential helper（manager/store）；发现泄露立即吊销并更换。
-- **push 后必须自查 CI 至终态**：纯文档改动（`*.md` / `docs/**` / `tasks/**`）因 workflow `paths-ignore` 不触发 CI，无需 watcher、可直达收尾；**代码/内嵌 UI 改动** push 后即以 GitHub API 轮询该 sha 的 Actions run 至 `status=completed`；`conclusion=success` 才可收尾，`failure/cancelled` 用 web_fetch 读 job 日志定位、修复后重推——不得只依赖用户回报。**success 且涉及行为/二进制 → 弹窗交用户本地测试并附 Build artifact 下载链接，收到反馈后才收尾**。流程与最小脚本见 `tasks/docs/开发参考.md`（CI 状态自查协议·分阶段）。
+- **代码/内嵌 UI 改动 push 前，先装载并遵循流程技能 `github-actions-ci-selfcheck`**（唯一事实源：仓库内已跟踪 `.claude/skills/github-actions-ci-selfcheck/SKILL.md`；不依赖本机 DSH 全局同名技能目录）完成 push 后自查与交付：纯文档改动（`*.md` / `docs/**` / `tasks/**`）因 `paths-ignore` 不触发 CI，直达收尾；`conclusion=success` 才可收尾，`failure/cancelled` 读 job 日志定位、修复后重推，不得只依赖用户回报；`success` 且涉及行为/二进制 → 弹窗交用户本地测试并附 Build artifact 链接，收到反馈后才收尾。技能缺失时回退 `tasks/docs/开发参考.md`（CI 状态自查协议·分阶段）手动执行。
 
 ## 7. 变更纪律
 
-- 最小必要修改；改前读文件。
-- 涉及行为/API 的事实性改动，同步更新 `tasks/docs/开发参考.md` 或对照报告；**禁止往本文件追加事实/历史**。
+- 最小必要修改。
+- 涉及行为/API 的事实性改动，同步更新 `tasks/docs/开发参考.md` 或对照报告。
 - 引用一致性：本文件与入库文档的相对路径必须指向**仓库内已跟踪**文件；仅本机文件（`tasks/todo.md`、`docs/*` 等）须标注"仅本机，不入库"。
 - 新增的方案/计划类 md 一律存放于 `docs/`（本机，不入库），不 commit、不 push。
 - **md 时间戳规范**：任何 `.md` 内容被修改后，须在文件末尾维护一行 `> 最后更新：YYYY-MM-DD HH:MM`；
@@ -91,4 +89,4 @@ Rust 编写的 IPTV 智能网关（组播→HTTP，splice 半零拷贝）。现�
 
 ---
 
-> 最后更新：2026-09-07 21:05
+> 最后更新：2026-09-08 03:24
