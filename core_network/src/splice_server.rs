@@ -579,11 +579,70 @@ fn rewritten_head(head: &[u8], peer: &str, close_after: bool) -> Vec<u8> {
     out
 }
 
+/// Case-insensitive parse of a numeric header (e.g. `content-length`) from a
+/// raw HTTP request head block. Only decimal digits are consumed.
+fn header_u64(head: &[u8], name: &[u8]) -> Option<u64> {
+    let mut i = 0;
+    while i < head.len() {
+        let eol = head[i..]
+            .iter()
+            .position(|&b| b == b'\n')
+            .map(|p| i + p)
+            .unwrap_or(head.len());
+        let mut line_end = eol;
+        if line_end > i && head[line_end - 1] == b'\r' {
+            line_end -= 1;
+        }
+        let line = &head[i..line_end];
+        if line.len() > name.len() && line[..name.len()].eq_ignore_ascii_case(name) {
+            let mut n: u64 = 0;
+            let mut any = false;
+            for &c in &line[name.len()..] {
+                if c.is_ascii_digit() {
+                    n = n.saturating_mul(10).saturating_add(u64::from(c - b'0'));
+                    any = true;
+                } else if any {
+                    break;
+                }
+            }
+            if any {
+                return Some(n);
+            }
+            return None;
+        }
+        i = eol.saturating_add(1);
+    }
+    None
+}
+
+/// Read exactly `remaining` bytes from the client and forward them upstream.
+/// A client EOF before that still ends the loop so a broken peer never hangs
+/// the worker thread.
+fn forward_body(client: &mut TcpStream, upstream: &mut TcpStream, mut remaining: u64) -> io::Result<()> {
+    let mut buf = [0u8; 65536];
+    while remaining > 0 {
+        let want = usize::try_from(remaining).unwrap_or(buf.len()).min(buf.len());
+        let n = client.read(&mut buf[..want])?;
+        if n == 0 {
+            break;
+        }
+        upstream.write_all(&buf[..n])?;
+        remaining -= n as u64;
+    }
+    Ok(())
+}
+
 /// Byte-for-byte tunnel to the backend axum server.
 ///
 /// The client request head (already read for routing) is replayed to the
 /// backend (see [`rewritten_head`]), then both directions are copied until
-/// either side closes. axum handles all API/stream/:id logic.
+/// either side closes. For regular HTTP requests with a `Content-Length`, the
+/// body is forwarded **to the exact length first** and the write side is shut
+/// down before the response is relayed — otherwise a fast backend response
+/// (with the injected `Connection: close`) can close the relay while a large
+/// POST body is still in flight, truncating it (axum then answers
+/// `Failed to parse the request body as JSON: … EOF`). WebSocket upgrades and
+/// requests without a content length keep the raw bidirectional relay.
 fn tunnel_to_backend(
     mut client: TcpStream,
     backend: SocketAddr,
@@ -601,6 +660,22 @@ fn tunnel_to_backend(
     upstream.write_all(&forwarded)?;
     upstream.flush()?;
 
+    if close_after {
+        // Regular request: prefer exact Content-Length forwarding so response
+        // relay cannot race the tail of a large body.
+        let hdr_end = head.windows(4).position(|w| w == b"\r\n\r\n");
+        let already = hdr_end
+            .map(|e| head.len().saturating_sub(e + 4) as u64)
+            .unwrap_or(0);
+        if let Some(total) = header_u64(head, b"content-length:") {
+            forward_body(&mut client, &mut upstream, total.saturating_sub(already))?;
+            let _ = upstream.shutdown(std::net::Shutdown::Write);
+            let _ = io::copy(&mut upstream, &mut client);
+            return Ok(());
+        }
+    }
+
+    // WebSocket upgrade / no content length: raw relay.
     // backend ->client on a helper thread. When the backend closes (e.g.
     // "Connection: close"), shut down the client write side so the client
     // sees EOF and drops the connection, which unblocks the copy below.
