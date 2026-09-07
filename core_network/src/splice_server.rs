@@ -531,15 +531,12 @@ fn contains_ignore_case(haystack: &[u8], needle: &[u8]) -> bool {
 /// at the end. If the header block is incomplete (overlong/odd client) the head
 /// is forwarded unmodified.
 fn rewritten_head(head: &[u8], peer: &str, close_after: bool) -> Vec<u8> {
-    // Separator = blank line ending the header block. `over` holds only the
-    // bytes read past it (a body prefix); the separator itself is re-emitted
-    // exactly once below, so a body is never shifted by duplicated CRLFs
-    // (which would silently drop the body's last bytes under Content-Length).
-    let Some(sep) = head.windows(4).position(|w| w == b"\r\n\r\n") else {
+    // hdr_end points at the blank line that terminates the header block; the
+    // block itself is the request line + headers without their trailing CRLF.
+    let Some(hdr_end) = head.windows(4).position(|w| w == b"\r\n\r\n") else {
         return head.to_vec();
     };
-    let block = &head[..sep];
-    let over = &head[sep + 4..];
+    let (block, rest) = head.split_at(hdr_end);
 
     let mut out = Vec::with_capacity(head.len() + peer.len() + 32);
     let mut first = true;
@@ -561,18 +558,13 @@ fn rewritten_head(head: &[u8], peer: &str, close_after: bool) -> Vec<u8> {
             first = false;
             continue;
         }
-        // Drop the client's own Connection header (keep-alive conflicts with
-        // our injected close) and any Expect: 100-continue (we answer the
-        // interim response ourselves before reading the body).
+        // Drop the client's own Connection header so it cannot keep the relay
+        // alive with a conflicting keep-alive token.
         if close_after
-            && (line
+            && line
                 .get(..11)
                 .map(|p| p.eq_ignore_ascii_case(b"connection:"))
                 == Some(true)
-                || line
-                    .get(..7)
-                    .map(|p| p.eq_ignore_ascii_case(b"expect:"))
-                    == Some(true))
         {
             continue;
         }
@@ -582,90 +574,16 @@ fn rewritten_head(head: &[u8], peer: &str, close_after: bool) -> Vec<u8> {
     if close_after {
         out.extend_from_slice(b"Connection: close\r\n");
     }
-    // Exactly one blank line (header terminator), then the preserved
-    // over-read body bytes verbatim.
-    out.extend_from_slice(b"\r\n");
-    out.extend_from_slice(over);
+    // Blank line (header terminator) + any over-read bytes, verbatim.
+    out.extend_from_slice(rest);
     out
-}
-/// Case-insensitive parse of a numeric header (e.g. `content-length`) from a
-/// raw HTTP request head block. Only decimal digits are consumed.
-fn header_u64(head: &[u8], name: &[u8]) -> Option<u64> {
-    let mut i = 0;
-    while i < head.len() {
-        let eol = head[i..]
-            .iter()
-            .position(|&b| b == b'\n')
-            .map(|p| i + p)
-            .unwrap_or(head.len());
-        let mut line_end = eol;
-        if line_end > i && head[line_end - 1] == b'\r' {
-            line_end -= 1;
-        }
-        let line = &head[i..line_end];
-        if line.len() > name.len() && line[..name.len()].eq_ignore_ascii_case(name) {
-            let mut n: u64 = 0;
-            let mut any = false;
-            for &c in &line[name.len()..] {
-                if c.is_ascii_digit() {
-                    n = n.saturating_mul(10).saturating_add(u64::from(c - b'0'));
-                    any = true;
-                } else if any {
-                    break;
-                }
-            }
-            if any {
-                return Some(n);
-            }
-            return None;
-        }
-        i = eol.saturating_add(1);
-    }
-    None
-}
-
-/// Request method (first token of the request line), uppercased semantics via
-/// case-insensitive compares.
-fn request_method(head: &[u8]) -> &[u8] {
-    head.split(|b| *b == b' ' || *b == b'\t').next().unwrap_or(&[])
-}
-
-/// Whether the request normally carries a body (POST/PUT/PATCH).
-fn is_body_method(head: &[u8]) -> bool {
-    let m = request_method(head);
-    m.eq_ignore_ascii_case(b"POST") || m.eq_ignore_ascii_case(b"PUT") || m.eq_ignore_ascii_case(b"PATCH")
-}
-
-/// Read exactly `remaining` bytes from the client and forward them upstream.
-/// A client EOF before that still ends the loop so a broken peer never hangs
-/// the worker thread. Returns the number of bytes actually forwarded.
-fn forward_body(client: &mut TcpStream, upstream: &mut TcpStream, mut remaining: u64) -> io::Result<u64> {
-    let mut buf = [0u8; 65536];
-    let mut sent = 0u64;
-    while remaining > 0 {
-        let want = usize::try_from(remaining).unwrap_or(buf.len()).min(buf.len());
-        let n = client.read(&mut buf[..want])?;
-        if n == 0 {
-            break;
-        }
-        upstream.write_all(&buf[..n])?;
-        sent += n as u64;
-        remaining -= n as u64;
-    }
-    Ok(sent)
 }
 
 /// Byte-for-byte tunnel to the backend axum server.
 ///
 /// The client request head (already read for routing) is replayed to the
 /// backend (see [`rewritten_head`]), then both directions are copied until
-/// either side closes. For regular HTTP requests with a `Content-Length`, the
-/// body is forwarded **to the exact length first** and the write side is shut
-/// down before the response is relayed — otherwise a fast backend response
-/// (with the injected `Connection: close`) can close the relay while a large
-/// POST body is still in flight, truncating it (axum then answers
-/// `Failed to parse the request body as JSON: … EOF`). WebSocket upgrades and
-/// requests without a content length keep the raw bidirectional relay.
+/// either side closes. axum handles all API/stream/:id logic.
 fn tunnel_to_backend(
     mut client: TcpStream,
     backend: SocketAddr,
@@ -683,56 +601,6 @@ fn tunnel_to_backend(
     upstream.write_all(&forwarded)?;
     upstream.flush()?;
 
-    if close_after {
-        // Regular request: prefer exact Content-Length forwarding so response
-        // relay cannot race the tail of a large body.
-        let hdr_end = head.windows(4).position(|w| w == b"\r\n\r\n");
-        let already = hdr_end
-            .map(|e| head.len().saturating_sub(e + 4) as u64)
-            .unwrap_or(0);
-        if let Some(total) = header_u64(head, b"content-length:") {
-            // The browser may gate the body behind Expect: 100-continue; we
-            // already removed Expect from the replayed head, so answer it here
-            // before reading the body.
-            if contains_ignore_case(head, b"expect: 100-continue") {
-                let _ = client.write_all(b"HTTP/1.1 100 Continue\r\n\r\n");
-                let _ = client.flush();
-            }
-            let sent = forward_body(&mut client, &mut upstream, total.saturating_sub(already))?;
-            tracing::info!(
-                "proxy: forwarded request body by content-length cl={} rest={} sent={}",
-                total,
-                already,
-                sent
-            );
-            let _ = upstream.shutdown(std::net::Shutdown::Write);
-            let copied = io::copy(&mut upstream, &mut client);
-            match copied {
-                Ok(0) => {
-                    // Backend consumed the full request then closed without
-                    // writing a single response byte: a handler panic/abort on
-                    // the axum side (spawned task dies -> connection drops),
-                    // which would otherwise look like a bare client-side
-                    // "Failed to fetch" with no server log.
-                    tracing::warn!(
-                        "proxy: backend closed before any response byte (handler panic/abort on backend?)"
-                    );
-                    tracing::info!("proxy: response relayed bytes=0");
-                }
-                Ok(n) => tracing::info!("proxy: response relayed bytes={}", n),
-                Err(e) => tracing::warn!("proxy: response relay failed: {}", e),
-            }
-            return Ok(());
-        }
-        if is_body_method(head) {
-            tracing::info!(
-                chunked = contains_ignore_case(head, b"transfer-encoding: chunked"),
-                "proxy: body request without content-length -> raw relay"
-            );
-        }
-    }
-
-    // WebSocket upgrade / no content length: raw relay.
     // backend ->client on a helper thread. When the backend closes (e.g.
     // "Connection: close"), shut down the client write side so the client
     // sees EOF and drops the connection, which unblocks the copy below.
@@ -743,31 +611,8 @@ fn tunnel_to_backend(
         let _ = client2.shutdown(std::net::Shutdown::Write);
     });
 
-    // client ->backend on this thread (counted, so truncation is measurable).
-    let mut sent: u64 = 0;
-    let mut eof = false;
-    loop {
-        let mut buf = [0u8; 65536];
-        match client.read(&mut buf) {
-            Ok(0) => {
-                eof = true;
-                break;
-            }
-            Ok(n) => {
-                upstream.write_all(&buf[..n])?;
-                sent += n as u64;
-            }
-            Err(_) => break,
-        }
-    }
-    if is_body_method(head) {
-        tracing::info!(
-            sent = sent,
-            eof = eof,
-            chunked = contains_ignore_case(head, b"transfer-encoding: chunked"),
-            "proxy: raw body relay finished"
-        );
-    }
+    // client ->backend on this thread.
+    let _ = io::copy(&mut client, &mut upstream);
     // Client side finished; tell the backend the request side is done so it
     // can close its end (unblocks the b2c thread for non-keep-alive clients).
     let _ = upstream.shutdown(std::net::Shutdown::Write);

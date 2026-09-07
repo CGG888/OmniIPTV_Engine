@@ -1413,15 +1413,6 @@ async fn run_m3u_import(state: &Arc<AppState>, entries: Vec<ParsedM3uEntry>) -> 
     // line becomes its own channel (legacy behaviour).
     let grouping = state.app_settings.is_import_group_enabled();
 
-    // Import lifecycle is user-visible and runs inside a spawned connection
-    // task: log start/end so an abort (handler panic dropping the connection
-    // with no response) is distinguishable from a slow or failed import.
-    tracing::info!(
-        "m3u import begin: {} url lines, grouping={}",
-        entries.len(),
-        grouping
-    );
-
     // Group URL lines by channel identity (first-seen order preserved).
     let mut names: Vec<String> = Vec::new();
     let mut tvg_ids: Vec<Option<String>> = Vec::new();
@@ -1558,14 +1549,6 @@ async fn run_m3u_import(state: &Arc<AppState>, entries: Vec<ParsedM3uEntry>) -> 
     // Merged channels joined the manager — rebuild the join-admission policy
     // so their multicast sources are governed from now on.
     state.refresh_policy().await;
-
-    tracing::info!(
-        "m3u import done: imported={} total_urls={} multi_source_channels={} errors={}",
-        imported,
-        total_urls,
-        multi_source,
-        errors.len()
-    );
 
     json!({
         "imported": imported,
