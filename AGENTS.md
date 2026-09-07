@@ -1,8 +1,8 @@
 # OmniIPTV Engine — Agent 指令
 
 > **元规则：本文件只承载"规则与红线"，不承载现状事实、整表 API 或历史记录。**
-> 现状事实 → `docs/开发参考.md`；逐键接线真值 → `docs/配置文件与已实现功能对照分析报告.md`；
-> 历史与变更记录 → `docs/文档更新日志.md` + git log。
+> 现状事实 → `tasks/docs/开发参考.md`；逐键接线真值 → `docs/配置文件与已实现功能对照分析报告.md`；
+> 历史与变更记录 → `tasks/docs/文档更新日志.md` + git log。
 > **任何向本文件追加 changelog / 整表 API / 现状快照的改动都应被拒。**
 
 ## 0. 铁律（违反即坏）
@@ -23,9 +23,9 @@ Rust 编写的 IPTV 智能网关（组播→HTTP，splice 半零拷贝）。现�
 | 文档 | 用途 | 何时读 |
 |---|---|---|
 | 本文件 | 规则 / 红线 | 每个会话开始 |
-| `docs/开发参考.md` | 开发权威：工作区 / API 全清单 / config 结构 / CLI / 前后端改法 | 任何实现或改动 API/配置前 |
+| `tasks/docs/开发参考.md` | 开发权威：工作区 / API 全清单 / config 结构 / CLI / 前后端改法 | 任何实现或改动 API/配置前 |
 | `docs/配置文件与已实现功能对照分析报告.md` | 逐配置键"接线 or 仅解析"真值 | 涉及 config 键行为判断时必读 |
-| `docs/文档更新日志.md` | 变更历史（唯一 changelog 落点） | 变更后追加 / 查证旧改动时 |
+| `tasks/docs/文档更新日志.md` | 变更历史（唯一 changelog 落点） | 变更后追加 / 查证旧改动时 |
 | `README.md` | 面向使用者：构建/部署/安装/许可 | 回答用户部署问题时 |
 | `tasks/todo.md` / `tasks/lessons.md` | 任务追踪 / 经验教训 | 动手前先查有无相关任务 |
 
@@ -33,11 +33,11 @@ Rust 编写的 IPTV 智能网关（组播→HTTP，splice 半零拷贝）。现�
 
 | 想改什么 | 去哪里 |
 |---|---|
-| 后端 API / 路由 / 逻辑 | `web_api/src/`（routes.rs / handlers.rs / state.rs …）；REST/config/CLI 权威见 `docs/开发参考.md` |
+| 后端 API / 路由 / 逻辑 | `web_api/src/`（routes.rs / handlers.rs / state.rs …）；REST/config/CLI 权威见 `tasks/docs/开发参考.md` |
 | 控制台 UI | `web_api/assets/console/index.html` + `console.css`；**JS 按视图分片**于 `web_api/ui/console/00_core…08_boot.js`，`web_assets.rs` 编译期 `concat!(include_str!)` 拼回 `/assets/console/console.js` |
 | 状态页 | `web_api/assets/status/` |
 | 依赖 / 版本 | 根 `Cargo.toml`（`[workspace.dependencies]` / `[workspace.package]` / members） |
-| 改动与教训记录 | `tasks/todo.md` Review、`tasks/lessons.md`、`docs/文档更新日志.md`（**绝不写进本文件**） |
+| 改动与教训记录 | `tasks/todo.md` Review、`tasks/lessons.md`、`tasks/docs/文档更新日志.md`（**绝不写进本文件**） |
 
 > `web_api/assets/common/README.md`：共享主题归一化未落地。`frontend/`（Vue 3 骨架）未嵌入二进制，改动不进产物。
 
@@ -67,9 +67,9 @@ Rust 编写的 IPTV 智能网关（组播→HTTP，splice 半零拷贝）。现�
 ## 7. 变更纪律
 
 - 最小必要修改；改前读文件。
-- 涉及行为/API 的事实性改动，同步更新 `docs/开发参考.md` 或对照报告；**禁止往本文件追加事实/历史**。
+- 涉及行为/API 的事实性改动，同步更新 `tasks/docs/开发参考.md` 或对照报告；**禁止往本文件追加事实/历史**。
 - **md 时间戳规范**：任何 `.md` 内容被修改后，须在文件末尾维护一行 `> 最后更新：YYYY-MM-DD HH:MM`；
-  `tasks/*.md` 新条目与 `docs/文档更新日志.md` 记录同样写全日期+时间。
+  `tasks/*.md` 新条目与 `tasks/docs/文档更新日志.md` 记录同样写全日期+时间。
 - 变更描述从简：描述 / 变更内容 / 测试情况（CI 通过 + 必要验证）。
 
 ## 8. 常见陷阱速记（细节以 docs 为准）
@@ -82,4 +82,4 @@ Rust 编写的 IPTV 智能网关（组播→HTTP，splice 半零拷贝）。现�
 
 ---
 
-> 最后更新：2026-09-07 19:42
+> 最后更新：2026-09-07 19:49
