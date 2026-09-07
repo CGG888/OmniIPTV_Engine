@@ -80,6 +80,8 @@ pub fn create_router(state: Arc<AppState>) -> Router {
         .route("/status", get(handlers::get_status_page))
         // Standalone control page (M3U import / channel management)
         .route("/console", get(handlers::get_console_page))
+        // Embedded page assets (css/js referenced by /console and /status)
+        .route("/assets/*path", get(handlers::get_asset))
         // Streaming endpoint (outside /api to be accessible by video players)
         .route("/stream/:id", get(handlers::stream_channel))
         // Direct RTP proxy without database (fallback for absolute-form requests)

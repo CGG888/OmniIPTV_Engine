@@ -26,8 +26,7 @@ use omni_core_network::{Admission, ChannelKey, SourceAddr, SourcePolicy, parse_m
 
 use super::state::AppState;
 use super::m3u_exporter::{parse_m3u, ParsedM3uEntry};
-use super::console_page;
-use super::status_page;
+use super::web_assets;
 use super::config_file;
 use super::net_ifaces;
 
@@ -140,13 +139,9 @@ pub async fn favicon_ico() -> impl IntoResponse {
         .unwrap()
 }
 
-/// GET /status - Standalone connection status page (single HTML file)
+/// GET /status - Standalone connection status page (embedded asset)
 pub async fn get_status_page() -> impl IntoResponse {
-    let body = axum::body::Body::from(status_page::HTML);
-    axum::response::Response::builder()
-        .header("Cache-Control", "no-store")
-        .body(body)
-        .unwrap()
+    web_assets::file("status/index.html")
 }
 
 /// GET /api/diag - Aggregated live connection diagnostics
@@ -1730,13 +1725,14 @@ pub async fn update_channel_meta(
     ApiResponse::success(json!({ "updated": true, "id": channel_id })).into_response()
 }
 
+/// GET /assets/*path - embedded page assets (css/js) referenced by the pages.
+pub async fn get_asset(Path(path): Path<String>) -> impl IntoResponse {
+    web_assets::file(&path)
+}
+
 /// GET /console - standalone control page (M3U import / channel management)
 pub async fn get_console_page() -> impl IntoResponse {
-    let body = axum::body::Body::from(console_page::HTML);
-    axum::response::Response::builder()
-        .header("Cache-Control", "no-store")
-        .body(body)
-        .unwrap()
+    web_assets::file("console/index.html")
 }
 
 /// GET /api/config - Read-only summary of the *effective* engine configuration.

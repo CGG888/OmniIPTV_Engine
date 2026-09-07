@@ -46,8 +46,9 @@
 ```
 
 > 注：上图中 “QoS Engine” 与 “Frontend 嵌入二进制” 属**目标架构**。当前现实：`qos_engine`
-> 无任何 crate 依赖（未接入运行路径）；Vue 3 前端未嵌入二进制，现役 UI 是 `web_api` 内
-> Rust 内嵌的 `/status`、`/console` 独立 HTML 页。逐项对照见「实现状态速查」。
+> 无任何 crate 依赖（未接入运行路径）；Vue 3 前端未嵌入二进制，现役 UI 是 `web_api/assets/`
+> 内的 `/status`、`/console` 独立 HTML 页（源码为真实 html/css/js 文件，经 `rust-embed`
+> 在编译期内嵌进二进制）。逐项对照见「实现状态速查」。
 
 ### 分层职责
 
@@ -153,12 +154,12 @@ omni-iptv-engine/
 │   │   ├── state.rs      # AppState (共享状态)
 │   │   ├── ws_console.rs # WebSocket 控制台
 │   │   ├── m3u_exporter.rs
-│   │   ├── status_page.rs   # GET /status 独立页
-│   │   ├── console_page.rs  # GET /console 内置控制台
+│   │   ├── web_assets.rs # rust-embed 嵌入 assets/（/console /status /assets/*）
 │   │   ├── config.rs
 │   │   └── error.rs
+│   ├── assets/           # 页面源码（console/ 与 status/ 各自的 index.html/css/js）
 │   └── Cargo.toml
-├── frontend/              # Vue 3 前端（骨架；未嵌入二进制，现役 UI 为 Rust 内嵌页）
+├── frontend/              # Vue 3 前端（骨架；未嵌入二进制，现役 UI 为 web_api/assets 内嵌页）
 │   ├── src/
 │   │   ├── main.ts
 │   │   ├── App.vue
@@ -526,7 +527,7 @@ fix: resolve IGMP leave race condition
 | 修改依赖版本 | 编辑根 `Cargo.toml` 的 `[workspace.dependencies]` |
 | 添加新 crate | 在 workspace `members` 数组中添加路径，并创建对应的 `Cargo.toml` |
 | 修改 Web API | 在 `web_api/src/routes.rs` 添加路由，`web_api/src/handlers.rs` 添加处理函数 |
-| 修改前端 | 现役 UI 直接改 `web_api/src/console_page.rs` / `status_page.rs` 内嵌 HTML（Rust 字符串）；`frontend/`（Vue 3 骨架）未嵌入二进制，改动不会进入产物 |
+| 修改前端 | 现役 UI 改 `web_api/assets/console/`（控制台：index.html/css/js）与 `web_api/assets/status/`（状态页）真实文件；改完提交推送 → CI 重编译内嵌。共享主题归一化尚未落地（`web_api/assets/common/README.md`）。`frontend/`（Vue 3 骨架）未嵌入二进制，改动不会进入产物 |
 
 ---
 
@@ -699,3 +700,4 @@ omniiptv-engine [OPTIONS]
 | 2026-09-07 | 局域网播放上 `/status` P1（commit `2152c23`，`core_network/splice_server.rs`）：front 隧道改为注入转发头——`X-Omni-Peer: <真实客户端 ip:port>` + 非 `/ws` 时 `Connection: close`（首行后按 `\r\n` 切分注入，保留已读多读字节顺序）；每隧道响应即关闭 → 浏览器每请求新建连接 → 每条请求都成为该连接首个请求 → `/rtp/` `/live/` 必被 front 分类登记（真实 peer）；`/ws` 升级请求保持 raw relay 不断连。控制台 MSE 404 诊断期的每请求 INFO 日志降级为 debug |
 | 2026-09-07 | 局域网播放上 `/status` P2（commit `433f3c1`，`web_api/handlers.rs` + `main.rs`）：axum 侧两条组播路径（`/rtp/*addr` fallback 与 `/stream/:id` rtp 分支）不再自建 socket 直发，改走共享 front ChannelRegistry——`request_peer`（`X-Omni-Peer` 头 → ConnectInfo 兜底，main 启用 `into_make_service_with_connect_info`）；`multicast_admission_response`（与 front 同语义：unmanaged/active 放行、backup follow 提升或 302/503）；`registry_multicast_body`（`spawn_blocking` 阻塞 subscribe → poll 驱动读订阅管道 → 有界 mpsc → `Body::from_stream`；Subscription drop 自动退订）。移除 web_api 内 `igmp::create_multicast_socket`/`stream_multicast_udp`，补 `libc` 依赖。效果：无论请求落 front 还是 axum，播放都登记 `/status`/看门狗/可踢断，客户端列为真实电脑 IP |
 | 2026-09-07 | `/status` 客户端仍显示 127.0.0.1（真机回报）：P2 记录出现但 peer=127.0.0.1 → 订阅在 axum 侧注册且走 ConnectInfo 兜底 = 流请求到达 axum 时未带 `X-Omni-Peer`（= 该请求不是其 TCP 连接的首个请求，浏览器仍复用了"已移交 axum 的 keep-alive 连接"，P1 注入的 `Connection: close` 与浏览器自带 `Connection: keep-alive` 并存时未可靠关连接）。路线 A（commit `b6fc111`）：front 改为**读完整个请求头（`\r\n\r\n`）**再分类/转发（`read_request_head` 读至头结束）；隧道重写头时**剔除客户端自带 `Connection:` 行、仅注入单个 `Connection: close`**（`rewritten_head`，配合 `X-Omni-Peer`），保证 hyper 确定性关连接 → 浏览器每请求新建连接 → `/rtp` `/live` 必由 front 分类（真实 peer）；WS 升级用 `Upgrade: websocket` 头 + `/ws` 目标判定、不注入 close；axum `registry_multicast_body` 注册成功补 INFO 日志（可区分 front/axum 路径与登记 peer）。commit `b6fc111` |
+| 2026-09-07 | 前端页面结构重构：`/console`（2197 行）与 `/status`（966 行）的巨型内嵌原始字符串拆为 `web_api/assets/{console,status}/` 真实 html/css/js 源文件，经 rust-embed（此前声明未使用）编译期内嵌；新增 `GET /assets/*path`（`web_assets.rs`，补 Content-Type、no-store）；删除 `console_page.rs`/`status_page.rs`。console 的 tab 改为 URL hash 状态（`#overview`/`#channels`/`#import`/`#settings`）——刷新/复制链接可恢复原 tab、不产生历史条目；`renderOverview`/`renderChannels` 增加当前 pane 可见性守卫，隐藏视图不再每轮重建 DOM、仅激活时懒加载（切回总览即时刷新）。CSS/JS 与原来逐字节一致（渲染零偏差）；跨页共享主题归一化另立任务（需真机视觉验证后落地） |

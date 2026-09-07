@@ -1,611 +1,3 @@
-//! Standalone control page.
-//!
-//! Served at `GET /console`. A self-contained dark-theme page (no external
-//! dependencies) that operates the implemented engine features:
-//! - overview tiles (runtime / connections / DB / join-admission policy)
-//! - channel management: list, per-channel multi-source view, source switch,
-//!   channel deletion
-//! - M3U import: paste content or fetch from a URL; identical channel names
-//!   collapse into one channel with multiple sources
-
-/// Inline HTML/CSS/JS. Raw-string delimited with `r##"..."##`; the content
-/// intentionally never contains the `"##` sequence.
-pub const HTML: &str = r##"<!DOCTYPE html>
-<html lang="zh-CN">
-<head>
-<meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1">
-<title>OmniIPTV Engine · 控制台</title>
-<link rel="icon" type="image/x-icon" href="/favicon.ico">
-<style>
-  :root { color-scheme: dark; }
-  * { box-sizing: border-box; margin: 0; padding: 0; }
-  body {
-    background: #0b1120; color: #e2e8f0;
-    font-family: ui-sans-serif, system-ui, -apple-system, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif;
-    font-size: 14px; min-height: 100vh;
-  }
-  .wrap { max-width: 1200px; margin: 0 auto; padding: 20px 16px 60px; }
-  header { display: flex; align-items: center; justify-content: space-between;
-    border-bottom: 1px solid #1e293b; padding-bottom: 14px; margin-bottom: 14px; flex-wrap: wrap; gap: 8px; }
-  h1 { font-size: 20px; font-weight: 700; display: flex; align-items: center; gap: 10px; }
-  h1 > svg { width: 32px; height: 32px; flex: none; }
-  h1 small { color: #64748b; font-weight: 500; margin-left: 2px; font-size: 13px; }
-  .conn { display: inline-flex; align-items: center; gap: 8px; font-size: 13px; color: #94a3b8; }
-  .dot { width: 9px; height: 9px; border-radius: 50%; display: inline-block; background: #f87171; }
-  .dot.ok { background: #4ade80; box-shadow: 0 0 6px #4ade80; }
-  .tabs { display: flex; gap: 4px; border-bottom: 1px solid #1e293b; margin-bottom: 18px; }
-  .tab { background: none; border: none; color: #94a3b8; padding: 10px 16px; font-size: 14px;
-    cursor: pointer; border-bottom: 2px solid transparent; }
-  .tab:hover { color: #e2e8f0; }
-  .tab.active { color: #60a5fa; border-bottom-color: #60a5fa; }
-  .pane { display: none; }
-  .pane.active { display: block; }
-  .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(150px, 1fr)); gap: 12px; margin-bottom: 16px; }
-  .card { background: #0f172a; border: 1px solid #1e293b; border-radius: 10px; padding: 12px 14px; }
-  .card .lbl { color: #94a3b8; font-size: 12px; margin-bottom: 6px; }
-  .card .val { font-size: 22px; font-weight: 700; }
-  .card .hint { color: #64748b; font-size: 11px; margin-top: 4px; }
-  .panel { background: #0f172a; border: 1px solid #1e293b; border-radius: 10px; margin-bottom: 16px; overflow: hidden; }
-  .panel > h2 { font-size: 15px; font-weight: 600; padding: 12px 16px; border-bottom: 1px solid #1e293b;
-    display: flex; align-items: center; gap: 10px; }
-  .panel > h2 .count { color: #64748b; font-size: 12px; font-weight: 400; margin-left: auto; }
-  table { width: 100%; border-collapse: collapse; }
-  th { text-align: left; color: #64748b; font-size: 12px; padding: 8px 16px; border-bottom: 1px solid #1e293b; white-space: nowrap; }
-  td { padding: 10px 16px; border-bottom: 1px solid #111c2f; vertical-align: top; }
-  tr:last-child td { border-bottom: none; }
-  .empty { color: #64748b; text-align: center; padding: 24px; }
-  .badge { display: inline-block; padding: 2px 8px; border-radius: 999px; font-size: 12px; white-space: nowrap; }
-  .b-green { background: #14532d; color: #86efac; }
-  .b-amber { background: #713f12; color: #fde68a; }
-  .b-red { background: #7f1d1d; color: #fecaca; }
-  .b-blue { background: #1e3a8a; color: #bfdbfe; }
-  .b-gray { background: #334155; color: #cbd5e1; }
-  .mono { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 12.5px; }
-  .src-url { color: #64748b; font-family: ui-monospace, Menlo, Consolas, monospace; font-size: 11.5px; word-break: break-all; }
-  .src-line { font-size: 12.5px; color: #94a3b8; margin: 3px 0; display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
-  button { background: #1e293b; color: #e2e8f0; border: 1px solid #334155; border-radius: 6px;
-    padding: 6px 12px; font-size: 13px; cursor: pointer; }
-  button:hover { background: #334155; }
-  button.primary { background: #1d4ed8; border-color: #2563eb; }
-  button.primary:hover { background: #2563eb; }
-  button.danger { background: #7f1d1d; border-color: #991b1b; }
-  button.danger:hover { background: #991b1b; }
-  button:disabled { opacity: .5; cursor: not-allowed; }
-  input[type=text], textarea { background: #0b1526; color: #e2e8f0; border: 1px solid #334155;
-    border-radius: 6px; padding: 8px 10px; font-size: 13px; width: 100%; }
-  textarea { font-family: ui-monospace, Menlo, Consolas, monospace; min-height: 180px; resize: vertical; }
-  .row { display: flex; gap: 10px; align-items: center; flex-wrap: wrap; }
-  .note { color: #94a3b8; font-size: 12.5px; line-height: 1.7; }
-  .note b { color: #e2e8f0; }
-  .result { display: none; border-radius: 8px; padding: 12px 14px; margin-top: 12px; font-size: 13px; line-height: 1.8; }
-  .result.ok { display: block; background: #052e16; border: 1px solid #14532d; color: #bbf7d0; }
-  .result.err { display: block; background: #450a0a; border: 1px solid #7f1d1d; color: #fecaca; }
-  .chan-head { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
-  .chan-head .name { font-weight: 600; }
-  .chan-head .id { color: #64748b; font-size: 12px; }
-  .ops { margin-left: auto; display: flex; gap: 8px; }
-  footer { color: #475569; font-size: 12px; text-align: center; margin-top: 24px; }
-  .counters { display: flex; flex-wrap: wrap; gap: 16px; color: #94a3b8; font-size: 12px; padding: 10px 16px; border-top: 1px solid #1e293b; }
-  .counters b { color: #e2e8f0; font-weight: 600; }
-  .setting { display: flex; align-items: flex-start; justify-content: space-between; gap: 16px; padding: 14px 0; }
-  .s-name { color: #e2e8f0; font-weight: 600; margin-bottom: 4px; }
-  .switch { position: relative; display: inline-block; width: 44px; height: 24px; flex: 0 0 auto; margin-top: 2px; }
-  .switch input { opacity: 0; width: 0; height: 0; }
-  .switch span { position: absolute; inset: 0; background: #334155; border-radius: 999px; transition: background .2s; }
-  .switch span:before { content: ""; position: absolute; width: 18px; height: 18px; left: 3px; top: 3px;
-    background: #cbd5e1; border-radius: 50%; transition: transform .2s; }
-  .switch input:checked + span { background: #2563eb; }
-  .switch input:checked + span:before { transform: translateX(20px); }
-  .logo-box { position: relative; width: 52px; height: 32px; flex: 0 0 auto;
-    border-radius: 4px; overflow: hidden; background: #1e293b; display: inline-flex;
-    align-items: center; justify-content: center; }
-  .chan-row { display: flex; align-items: center; gap: 10px; }
-  .chan-row-main { display: flex; align-items: center; gap: 10px; padding: 12px 16px; }
-  .chan-info { flex: 1; min-width: 0; }
-  .chan-name-row { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
-  .chan-name-row .name { font-weight: 600; font-size: 14px; }
-  .chan-meta { color: #64748b; font-size: 12px; margin-top: 2px; }
-  .chan-ops { display: flex; gap: 8px; padding: 6px 16px 10px; border-top: 1px solid #111c2f; flex-wrap: wrap; }
-  td.src-col { min-width: 220px; max-width: 380px; }
-  .flow { display: grid; grid-template-columns: repeat(3, 1fr); gap: 12px; margin: 14px 0 0; }
-  .flow-col { background: #0b1526; border: 1px solid #1e293b; border-radius: 10px; padding: 14px; display: flex; flex-direction: column; gap: 0; }
-  .flow-head { display: flex; align-items: center; gap: 8px; margin-bottom: 10px; }
-  .flow-icon { width: 36px; height: 36px; border-radius: 8px; display: flex; align-items: center; justify-content: center; font-size: 18px; flex: 0 0 auto; }
-  .flow-icon.mc { background: #1e3a5f; }
-  .flow-icon.uc { background: #3b1e5f; }
-  .flow-icon.ts { background: #1e3f2a; }
-  .flow-title { font-size: 13px; font-weight: 700; color: #e2e8f0; }
-  .flow-sub { font-size: 11px; color: #64748b; margin-top: 1px; }
-  .flow-steps { display: flex; flex-direction: column; gap: 4px; margin: 6px 0 8px; }
-  .flow-step { display: flex; align-items: center; gap: 6px; font-size: 12px; color: #94a3b8; padding: 4px 8px; background: #0f172a; border-radius: 5px; }
-  .flow-step b { color: #60a5fa; font-weight: 500; }
-  .flow-arrow { text-align: center; font-size: 11px; color: #334155; padding: 2px 0; }
-  .flow-out { font-size: 12px; color: #cbd5e1; background: #1e293b; border-radius: 6px; padding: 6px 10px; text-align: center; }
-  .flow-out span { color: #86efac; font-family: ui-monospace, Menlo, Consolas, monospace; }
-  .flow-note { font-size: 11px; color: #475569; margin-top: 6px; text-align: center; }
-  .flow-hint { font-size: 11px; color: #475569; margin-top: 8px; text-align: center; border-top: 1px solid #1e293b; padding-top: 8px; }
-  .logo-img { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: contain; }
-  .logo-letter { color: #94a3b8; font-size: 18px; font-weight: 700; }
-  .grp-badge { color: #60a5fa; font-size: 12px; margin-left: 6px; }
-  /* ---------- Player Modal ---------- */
-  #playerModal{display:none;position:fixed;inset:0;background:rgba(2,6,23,.72);backdrop-filter:blur(3px);
-    z-index:200;align-items:center;justify-content:center}
-  .player-box{width:min(860px,94vw);background:#111a2c;border:1px solid #1e2b45;
-    border-radius:14px;overflow:hidden}
-  .player-head{padding:10px 16px;border-bottom:1px solid #1e2b45;display:flex;align-items:center;gap:10px}
-  .player-head .pm-title{font-size:14px;font-weight:600;color:#e2e8f0;flex:1;min-width:0;
-    overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
-  .pm-close{margin-left:auto;cursor:pointer;color:#64748b;font-size:18px;line-height:1;padding:2px 4px;
-    border-radius:4px;background:transparent;border:none}
-  .pm-close:hover{color:#e2e8f0;background:#1e293b}
-  .player-screen{aspect-ratio:16/9;background:#060a14;position:relative;
-    display:flex;align-items:center;justify-content:center;overflow:hidden}
-  .player-bars{position:absolute;inset:0;opacity:.4;
-    background:repeating-linear-gradient(115deg,transparent 0 34px,#0e3f66 34px 68px)}
-  .pm-video{position:absolute;inset:0;width:100%;height:100%;object-fit:contain;z-index:2;display:none}
-  .pm-note{position:relative;z-index:3;color:#64748b;text-align:center;font-size:13px;padding:0 24px;pointer-events:none}
-  .pm-note.err{color:#f87171}
-  .player-srcs{display:flex;align-items:center;gap:10px;padding:8px 16px;
-    border-top:1px solid #1e2b45;flex-wrap:wrap}
-  .pm-src-sel{background:#0d1526;color:#e2e8f0;border:1px solid #1e2b45;border-radius:8px;
-    padding:4px 8px;font-size:12px;max-width:260px;outline:none}
-  .pm-src-sel:focus{border-color:#3da9fc}
-  .pm-url{font-family:ui-monospace,Menlo,Consolas,monospace;font-size:11px;color:#60a5fa;
-    word-break:break-all;flex:1;min-width:0}
-  .player-url{padding:8px 16px;font-family:ui-monospace,Menlo,Consolas,monospace;
-    font-size:11px;color:#475569;border-top:1px solid #1e2b45}
-  .btn-play{background:#15203a;color:#3da9fc;border:1px solid #1e2b45;border-radius:8px;
-    padding:4px 10px;cursor:pointer;font-size:12px}
-  .btn-play:hover{border-color:#3da9fc}
-  tr.src-fail td { background: rgba(185, 28, 28, .09); }
-  .rm-src { margin-left: 6px; background: #7f1d1d; color: #fecaca;
-    border: 1px solid #991b1b; border-radius: 5px; padding: 1px 7px;
-    font-size: 11px; cursor: pointer; vertical-align: middle; }
-  .rm-src:hover { background: #991b1b; }
-</style>
-</head>
-<body>
-<div class="wrap">
-  <header>
-    <h1><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512"><defs><linearGradient id="ring" x1="86" y1="120" x2="440" y2="400" gradientUnits="userSpaceOnUse"><stop offset="0%" stop-color="#4F46E5"/><stop offset="45%" stop-color="#6366F1"/><stop offset="75%" stop-color="#8B5CF6"/><stop offset="100%" stop-color="#A855F7"/></linearGradient><radialGradient id="coreGlow" cx="50%" cy="50%" r="50%"><stop offset="0%" stop-color="#7C3AED" stop-opacity="0.45"/><stop offset="55%" stop-color="#6D28D9" stop-opacity="0.15"/><stop offset="100%" stop-color="#6D28D9" stop-opacity="0"/></radialGradient><filter id="soft" x="-30%" y="-30%" width="160%" height="160%"><feGaussianBlur stdDeviation="4"/></filter><filter id="dotGlow" x="-200%" y="-200%" width="500%" height="500%"><feGaussianBlur stdDeviation="9"/></filter><filter id="triShadow" x="-30%" y="-30%" width="160%" height="160%"><feDropShadow dx="0" dy="6" stdDeviation="9" flood-color="#1E1B4B" flood-opacity="0.45"/></filter></defs><circle cx="256" cy="256" r="170" fill="none"
-          stroke="#A5B4FC" stroke-opacity="0.18" stroke-width="2.5"/><circle cx="256" cy="256" r="170" fill="none"
-          stroke="url(#ring)" stroke-width="11" stroke-linecap="round"
-          pathLength="100" stroke-dasharray="27 73" transform="rotate(-90 256 256)"
-          opacity="0.95"/><circle cx="256" cy="256" r="170" fill="none"
-          stroke="#A855F7" stroke-width="22" stroke-linecap="round"
-          pathLength="100" stroke-dasharray="25 75" transform="rotate(-90 256 256)"
-          opacity="0.14" filter="url(#soft)"/><circle cx="256" cy="256" r="170" fill="none"
-          stroke="url(#ring)" stroke-width="9" stroke-linecap="round"
-          pathLength="100" stroke-dasharray="18 82" transform="rotate(30 256 256)"
-          opacity="0.7"/><circle cx="256" cy="256" r="170" fill="none"
-          stroke="url(#ring)" stroke-width="8" stroke-linecap="round"
-          pathLength="100" stroke-dasharray="15 85" transform="rotate(150 256 256)"
-          opacity="0.9"/><circle cx="171" cy="109" r="16" fill="#22D3EE" opacity="0.28" filter="url(#dotGlow)"/><circle cx="171" cy="109" r="7.5" fill="#E0F2FE"/><circle cx="171" cy="109" r="3.5" fill="#FFFFFF"/><circle cx="256" cy="256" r="120" fill="url(#coreGlow)"/><polygon points="226,216 226,296 286,256"
-           fill="#FFFFFF" filter="url(#triShadow)"/></svg>OmniIPTV Engine<small>控制台</small></h1>
-    <div class="row">
-      <span class="conn"><span class="dot" id="connDot"></span><span id="connTxt">连接中…</span></span>
-      <label style="color:#94a3b8;font-size:13px">刷新
-        <select id="refreshSel" title="页面刷新间隔" style="background:#1e293b;color:#e2e8f0;border:1px solid #334155;border-radius:6px;padding:5px 6px;font-size:13px;margin-left:4px">
-          <option value="0.5">0.5秒</option>
-          <option value="1">1秒</option>
-          <option value="2">2秒</option>
-          <option value="3" selected>3秒</option>
-          <option value="5">5秒</option>
-          <option value="10">10秒</option>
-        </select>
-      </label>
-      <button id="refreshBtn" type="button">刷新</button>
-    </div>
-  </header>
-
-  <nav class="tabs">
-    <button class="tab active" data-tab="overview" type="button">总览</button>
-    <button class="tab" data-tab="channels" type="button">频道管理</button>
-    <button class="tab" data-tab="import" type="button">M3U 导入</button>
-    <button class="tab" data-tab="settings" type="button">设置</button>
-  </nav>
-
-  <!-- ============ Overview ============ -->
-  <section class="pane active" id="pane-overview">
-    <div class="grid">
-      <div class="card"><div class="lbl">运行时长</div><div class="val" id="oUptime">-</div><div class="hint" id="oVer">-</div></div>
-      <div class="card"><div class="lbl">逻辑频道</div><div class="val" id="oCh">-</div><div class="hint">已入库并受准入管理</div></div>
-      <div class="card"><div class="lbl">播放订阅</div><div class="val" id="oSub">-</div><div class="hint">所有观看客户端</div></div>
-      <div class="card"><div class="lbl">已加入组播</div><div class="val" id="oMc">-</div><div class="hint">IGMP 上游通道</div></div>
-      <div class="card"><div class="lbl">WS 控制台 / DB</div><div class="val" id="oWs">-</div><div class="hint" id="oDb">-</div></div>
-      <div class="card"><div class="lbl">源准入重定向</div><div class="val" id="oPol">-</div><div class="hint" id="oPolHint">备份源被302到当前源</div></div>
-      <div class="card"><div class="lbl">无数据源</div><div class="val" id="oNoData">0</div><div class="hint">服务端判定：观看中无流量</div></div>
-    </div>
-    <div class="panel">
-      <div class="counters">
-        <span>受管频道: <b id="oPolCh">0</b></span>
-        <span>受管组播源: <b id="oPolSrc">0</b></span>
-        <span>无源目标拒绝: <b id="oPolRej">0</b></span>
-        <span>慢客户端丢弃: <b id="oDrop">0</b></span>
-        <span>IGMP 续订: <b id="oRefresh">0</b></span>
-      </div>
-    </div>
-    <div class="flow">
-      <!-- 组播列 -->
-      <div class="flow-col">
-        <div class="flow-head">
-          <div class="flow-icon mc">📡</div>
-          <div>
-            <div class="flow-title">组播 UDP</div>
-            <div class="flow-sub">RTP/UDP Multicast</div>
-          </div>
-        </div>
-        <div class="flow-steps">
-          <div class="flow-step">🚪 <b>Source Policy</b> — 同频道准入（当前源放行 / 备份源 302 / follow 提升）</div>
-          <div class="flow-arrow">↓</div>
-          <div class="flow-step">📥 <b>IGMP Join</b> — 加入组播组（同频道共享 1 个 join + rx 线程）</div>
-          <div class="flow-arrow">↓</div>
-          <div class="flow-step">📦 <b>RTP 剥离</b> — 自动识别 raw TS / RTP 并去头</div>
-          <div class="flow-arrow">↓</div>
-          <div class="flow-step">🔄 <b>共享扇出</b> — 每订阅者独立管道；慢客户端丢弃不阻塞</div>
-          <div class="flow-arrow">↓</div>
-          <div class="flow-step">⚙️ <b>splice()</b> — 管道 → TCP 内核零拷贝出向</div>
-        </div>
-        <div class="flow-out">输出 → <span>/rtp/IP:PORT</span></div>
-        <div class="flow-hint">无数据自动续订 IGMP · 无数据自动切源（服务端 watchdog）· drain 窗口保留 join</div>
-      </div>
-      <!-- 单播列 -->
-      <div class="flow-col">
-        <div class="flow-head">
-          <div class="flow-icon uc">🌐</div>
-          <div>
-            <div class="flow-title">单播代理</div>
-            <div class="flow-sub">HTTP / RTSP / HTTP</div>
-          </div>
-        </div>
-        <div class="flow-steps">
-          <div class="flow-step">📥 <b>HTTP Proxy</b> — 直连转发 HTTP 上游</div>
-          <div class="flow-arrow">↓</div>
-          <div class="flow-step">📥 <b>RTSP Proxy</b> — 直连透传 RTSP 流</div>
-          <div class="flow-arrow">↓</div>
-          <div class="flow-step">ℹ️ <b>直连透传</b> — 不经准入/熔断；切源走频道管理</div>
-        </div>
-        <div class="flow-out">输出 → <span>/http/*</span> 或 <span>/rtsp/*</span></div>
-        <div class="flow-hint">无需 IGMP · 频道级切源/熔断请用 /api/channels/:id/switch</div>
-      </div>
-      <!-- 时移列 -->
-      <div class="flow-col">
-        <div class="flow-head">
-          <div class="flow-icon ts">⏪</div>
-          <div>
-            <div class="flow-title">时移回看</div>
-            <div class="flow-sub">Time-Shift Replay</div>
-          </div>
-        </div>
-        <div class="flow-steps">
-          <div class="flow-step">⏸️ <b>未启用</b> — 时移三模组件在库（HTTP 模板 / RTSP 桥接 / SSD 本地滚动）</div>
-          <div class="flow-arrow">↓</div>
-          <div class="flow-step">💡 <b>规划中</b> — 尚未接入任何拉流 / 回看入口</div>
-        </div>
-        <div class="flow-out">当前无回看入口</div>
-        <div class="flow-hint">已入库的时移配置暂不生效</div>
-      </div>
-    </div>
-    <p class="note">
-      <b>同频道源准入已开启：</b>导入 M3U 后引擎认识每个频道的源地址；播放器并发请求该频道多个源时，
-      只有<b>当前源</b>会被 join，其它备份源请求自动 <b>302 重定向</b>到当前源，避免多路全量组播同时占用带宽。
-      详细逐频道/逐客户端连接情况见 <a href="/status" style="color:#60a5fa">/status</a> 状态页。
-    </p>
-    <p class="note">
-      <b>尚未接入流路径的能力（规划中）：</b>RTP Jitter Buffer 乱序重排、SMPTE 2022-1 FEC、本地 GOP / FCC
-      快速切台，以及时移回看三模。对应 config.toml 的 <code>[qos]</code> / <code>[timeshift]</code>
-      键当前仅被解析，修改不会改变播放行为（FCC 已无独立配置节，公开 <code>/rtp/</code> 忽略 <code>?fcc=</code>）；
-      <code>[splice]</code> 与 <code>[server.security]</code> 同理。详见项目分析报告。
-    </p>
-  </section>
-
-  <!-- ============ Channels ============ -->
-  <section class="pane" id="pane-channels">
-    <div class="panel">
-      <div class="row" style="padding:12px 16px;gap:12px;flex-wrap:wrap">
-        <label title="全选当前页" style="display:inline-flex;align-items:center;color:#94a3b8;font-size:13px;cursor:pointer">
-          <input type="checkbox" id="selAll" style="margin-right:4px;width:15px;height:15px">全选本页
-        </label>
-        <button id="bulkDel" class="danger" type="button" style="display:none">批量删除</button>
-        <span class="note" id="selInfo"></span>
-        <input type="text" id="chSearch" placeholder="搜索频道名称…" style="max-width:280px">
-        <select id="grpSel" title="按分组过滤" style="background:#0b1526;color:#e2e8f0;border:1px solid #334155;border-radius:6px;padding:8px 10px;font-size:13px;max-width:220px">
-          <option value="__all">全部分组</option>
-        </select>
-        <button id="pgPrev" type="button" style="padding:4px 12px">上一页</button>
-        <span class="note" id="pgInfo">-</span>
-        <button id="pgNext" type="button" style="padding:4px 12px">下一页</button>
-        <label style="display:inline-flex;align-items:center;color:#94a3b8;font-size:13px">每页
-          <select id="pageSel" style="background:#0b1526;color:#e2e8f0;border:1px solid #334155;border-radius:6px;padding:6px;font-size:13px;margin-left:4px">
-            <option value="10" selected>10</option>
-            <option value="50">50</option>
-            <option value="100">100</option>
-            <option value="200">200</option>
-          </select>
-        </label>
-        <span class="note" id="chStat" style="margin-left:auto"></span>
-      </div>
-      <div id="chBody"></div>
-      <div id="chEmpty" class="empty" style="display:none">暂无频道 —— 请先到「M3U 导入」导入列表</div>
-    </div>
-  </section>
-
-  <!-- Channel metadata editor modal -->
-  <div id="metaModal" style="display:none;position:fixed;inset:0;background:rgba(2,6,23,.72);z-index:50;align-items:center;justify-content:center">
-    <div class="panel" style="width:min(480px,92vw);margin:0">
-      <h2>编辑频道信息</h2>
-      <div style="padding:14px 16px">
-        <label style="display:block;color:#94a3b8;font-size:12px;margin:8px 0 4px">频道名称</label>
-        <input type="text" id="mName" style="width:100%">
-        <label style="display:block;color:#94a3b8;font-size:12px;margin:8px 0 4px">分组 (group-title，留空清除)</label>
-        <input type="text" id="mGroup" style="width:100%">
-        <label style="display:block;color:#94a3b8;font-size:12px;margin:8px 0 4px">台标 URL (留空清除)</label>
-        <input type="text" id="mLogo" style="width:100%">
-        <label style="display:block;color:#94a3b8;font-size:12px;margin:8px 0 4px">tvg-id (留空清除)</label>
-        <input type="text" id="mTvgId" style="width:100%">
-        <label style="display:block;color:#94a3b8;font-size:12px;margin:10px 0 4px">源地址（每行一条，可增删改顺序）</label>
-        <textarea id="mSources" style="min-height:120px;font-family:ui-monospace,Menlo,Consolas,monospace"></textarea>
-        <div class="row" style="margin-top:16px;justify-content:flex-end">
-          <button id="mCancel" type="button">取消</button>
-          <button id="mSave" class="primary" type="button">保存</button>
-        </div>
-      </div>
-    </div>
-  </div>
-
-  <!-- ============ Import ============ -->
-  <section class="pane" id="pane-import">
-    <div class="panel">
-      <h2>从 URL 拉取导入</h2>
-      <div style="padding:14px 16px">
-        <div class="row">
-          <input type="text" id="impUrl" placeholder="http://…/playlist.m3u 或本地 http 地址" style="max-width:560px">
-          <button class="primary" id="impUrlBtn" type="button">从 URL 导入</button>
-        </div>
-      </div>
-    </div>
-    <div class="panel">
-      <h2>粘贴 M3U 内容导入</h2>
-      <div style="padding:14px 16px">
-        <textarea id="impContent" placeholder="#EXTM3U&#10;#EXTINF:-1 tvg-name=&#34;CCTV-1&#34;,CCTV-1 综合&#10;rtp://239.77.1.150:5146&#10;#EXTINF:-1 tvg-name=&#34;CCTV-1&#34;,CCTV-1 综合&#10;rtp://239.77.1.33:5146&#10;…"></textarea>
-        <div style="margin-top:12px" class="row">
-          <button class="primary" id="impContentBtn" type="button">导入</button>
-          <span class="note">同名（tvg-id / tvg-name / 名称）的多行 URL 会聚合成一个频道、多个源</span>
-        </div>
-      </div>
-    </div>
-    <div id="impResult" class="result"></div>
-    <p class="note" style="padding:0 16px">
-      导入后的频道可在「频道管理」查看与切换当前源。注意：当前版本每次导入会<b>新增</b>频道，
-      如需整表替换可先删除旧频道再导入。
-    </p>
-  </section>
-
-  <!-- ============ Settings ============ -->
-  <section class="pane" id="pane-settings">
-    <div class="panel">
-      <h2>运行开关 <span class="count" id="setHint"></span></h2>
-      <div style="padding:6px 16px 14px">
-        <div class="setting">
-          <div>
-            <div class="s-name">同频道源准入</div>
-            <div class="note">开启时，同一逻辑频道的备份源请求会被 302 重定向到当前源，只有当前源会被 join；
-              关闭则放行全部组播源（用于对比/排查，不推荐长期关闭）。</div>
-          </div>
-          <label class="switch"><input type="checkbox" id="setPolicy"><span></span></label>
-        </div>
-        <div class="setting" style="border-top:1px solid #1e293b">
-          <div>
-            <div class="s-name">M3U 导入同名聚合</div>
-            <div class="note">开启时导入 M3U 会把同一 tvg-id / tvg-name / 名称的多行 URL 聚合成一个频道多源；
-              关闭则每行 URL 生成一个独立频道。</div>
-          </div>
-          <label class="switch"><input type="checkbox" id="setGroup"><span></span></label>
-        </div>
-        <div class="setting" style="border-top:1px solid #1e293b">
-          <div>
-            <div class="s-name">播放器切源自动跟随</div>
-            <div class="note">开启时，播放器连接到该频道的备份源会直接放行并把该源提升为“当前源”（不再 302 弹回
-              列表第一个源）；播放客户端订阅与频道管理的当前源/观看标记随播放器实际选择的源变化。</div>
-          </div>
-          <label class="switch"><input type="checkbox" id="setFollow"><span></span></label>
-        </div>
-        <div class="setting" style="border-top:1px solid #1e293b">
-          <div>
-            <div class="s-name">日志级别</div>
-            <div class="note">即时生效（进程内）；重启后恢复 config.toml / RUST_LOG。输出格式与位置需改配置重启。</div>
-          </div>
-          <select id="logLevel" style="background:#0b1526;color:#e2e8f0;border:1px solid #334155;border-radius:6px;padding:7px 10px">
-            <option value="trace">trace</option>
-            <option value="debug">debug</option>
-            <option value="info">info</option>
-            <option value="warn">warn</option>
-            <option value="error">error</option>
-          </select>
-        </div>
-      </div>
-    </div>
-    <div id="setResult" class="result"></div>
-    <p class="note" style="padding:0 4px">以上运行开关自动保存，重启后保留。引擎其余配置（网络/日志/数据库等）来自 config.toml，
-      修改后需重启进程生效；其中部分键当前版本仅解析、不影响行为（见「总览」说明与项目分析报告）。</p>
-    <div class="panel">
-      <h2>自动切源看门狗 <span class="count">在线调整 · 重启后以 config.toml 为准</span></h2>
-      <div style="padding:4px 16px 12px">
-        <div class="setting">
-          <div>
-            <div class="s-name">轮询间隔 (ms)</div>
-            <div class="note">扫描播放订阅的最小周期，最小 100ms；越小发现“无数据”越快。</div>
-          </div>
-          <input type="number" id="wdPoll" min="100" step="100" value="2000"
-            style="width:120px;background:#0b1526;color:#e2e8f0;border:1px solid #334155;border-radius:6px;padding:7px 10px">
-        </div>
-        <div class="setting" style="border-top:1px solid #1e293b">
-          <div>
-            <div class="s-name">无数据判定轮数</div>
-            <div class="note">连续多少轮无流量增长判定为 no-data（1–100，默认 3，≈3×轮询间隔）。</div>
-          </div>
-          <input type="number" id="wdPolls" min="1" max="100" value="3"
-            style="width:120px;background:#0b1526;color:#e2e8f0;border:1px solid #334155;border-radius:6px;padding:7px 10px">
-        </div>
-        <div class="setting" style="border-top:1px solid #1e293b">
-          <div>
-            <div class="s-name">自动切源冷却 (ms)</div>
-            <div class="note">同一频道两次自动切源的最小间隔（≥1000，默认 30000），防抖动。</div>
-          </div>
-          <input type="number" id="wdCool" min="1000" step="1000" value="30000"
-            style="width:120px;background:#0b1526;color:#e2e8f0;border:1px solid #334155;border-radius:6px;padding:7px 10px">
-        </div>
-        <button class="primary" id="wdSave" type="button" style="margin-top:12px">保存看门狗参数</button>
-        <div id="wdResult" class="result"></div>
-      </div>
-    </div>
-    <div class="panel">
-      <h2>熔断与切源防抖 <span class="count">在线调整 · 重启后以 config.toml 为准</span></h2>
-      <div style="padding:4px 16px 12px">
-        <div class="setting">
-          <div>
-            <div class="s-name">切源防抖 (ms)</div>
-            <div class="note">同一频道两次切源的最小间隔（100–3600000，默认 200），防抖动。</div>
-          </div>
-          <input type="number" id="fbSwitch" min="100" max="3600000" step="100" value="200"
-            style="width:120px;background:#0b1526;color:#e2e8f0;border:1px solid #334155;border-radius:6px;padding:7px 10px">
-        </div>
-        <div class="setting" style="border-top:1px solid #1e293b">
-          <div>
-            <div class="s-name">熔断最大失败次数</div>
-            <div class="note">连续失败达到该次数后打开熔断（1–100，默认 3）。</div>
-          </div>
-          <input type="number" id="fbMaxFail" min="1" max="100" value="3"
-            style="width:120px;background:#0b1526;color:#e2e8f0;border:1px solid #334155;border-radius:6px;padding:7px 10px">
-        </div>
-        <div class="setting" style="border-top:1px solid #1e293b">
-          <div>
-            <div class="s-name">熔断冷却 (秒)</div>
-            <div class="note">熔断打开后允许重试的等待时间（1–86400，默认 300）。</div>
-          </div>
-          <input type="number" id="fbCoolSec" min="1" max="86400" step="10" value="300"
-            style="width:120px;background:#0b1526;color:#e2e8f0;border:1px solid #334155;border-radius:6px;padding:7px 10px">
-        </div>
-        <button class="primary" id="fbSave" type="button" style="margin-top:12px">保存熔断参数</button>
-        <div id="fbResult" class="result"></div>
-      </div>
-    </div>
-    <div class="panel">
-      <h2>服务器 / 网络参数 <span class="count">写 config.toml · 重启后生效</span></h2>
-      <div style="padding:4px 16px 12px">
-        <div class="setting">
-          <div>
-            <div class="s-name">监听地址 [server]</div>
-            <div class="note">引擎公开端口绑定地址。保存后需重启进程生效；改错可能无法再访问本控制台（可用「配置文件管理」
-              的备份恢复回滚）。</div>
-          </div>
-          <div class="row" style="gap:8px;flex-wrap:wrap">
-            <input type="text" id="netBind" spellcheck="false" placeholder="0.0.0.0"
-              style="width:180px;background:#0b1526;color:#e2e8f0;border:1px solid #334155;border-radius:6px;padding:7px 10px">
-            <input type="number" id="netPort" min="1" max="65535" placeholder="8080"
-              style="width:120px;background:#0b1526;color:#e2e8f0;border:1px solid #334155;border-radius:6px;padding:7px 10px">
-            <span class="note">地址 : 端口</span>
-          </div>
-        </div>
-        <div class="setting" style="border-top:1px solid #1e293b">
-          <div>
-            <div class="s-name">组播 TTL</div>
-            <div class="note">出向组播包的 TTL（1–255，默认 64）。</div>
-          </div>
-          <input type="number" id="netTtl" min="1" max="255" placeholder="64"
-            style="width:120px;background:#0b1526;color:#e2e8f0;border:1px solid #334155;border-radius:6px;padding:7px 10px">
-        </div>
-        <div class="setting" style="border-top:1px solid #1e293b">
-          <div>
-            <div class="s-name">组播接收缓冲 (MB)</div>
-            <div class="note">每频道 UDP 接收缓冲（1–512，默认 16）。实际生效还受系统 net.core.rmem_max 上限约束。</div>
-          </div>
-          <input type="number" id="netRcv" min="1" max="512" placeholder="16"
-            style="width:120px;background:#0b1526;color:#e2e8f0;border:1px solid #334155;border-radius:6px;padding:7px 10px">
-        </div>
-        <div class="setting" style="border-top:1px solid #1e293b">
-          <div>
-            <div class="s-name">组播接口</div>
-            <div class="note">选择<b>运行引擎的设备</b>上的组播入接口（下拉列表来自 GET /api/network/interfaces，
-              即本机 sysfs；点击即可列出全部本机接口）。通常选组播源所在侧接口（WAN 上行口），而非 br-lan。
-              留空 = 保持文件现状；频道 URL 的 rtp://&lt;iface&gt;@ 前缀会覆盖。</div>
-          </div>
-          <div class="row" style="gap:8px;flex-wrap:wrap">
-            <select id="netIface" title="选择本机组播入接口；留空 = 保持文件现状"
-              style="max-width:320px;background:#0b1526;color:#e2e8f0;border:1px solid #334155;border-radius:6px;padding:7px 10px">
-              <option value="">（默认 / 不修改）</option>
-            </select>
-            <span id="netIfaceHint" class="note">接口列表加载中…</span>
-          </div>
-        </div>
-        <div class="setting" style="border-top:1px solid #1e293b">
-          <div>
-            <div class="s-name">IGMP leave 延迟 (ms)</div>
-            <div class="note">最后一个观看者离开后保留组播 join 的时长（100–3600000，默认 10000）。</div>
-          </div>
-          <input type="number" id="netLeave" min="100" max="3600000" step="100" placeholder="10000"
-            style="width:140px;background:#0b1526;color:#e2e8f0;border:1px solid #334155;border-radius:6px;padding:7px 10px">
-        </div>
-        <div class="setting" style="border-top:1px solid #1e293b">
-          <div>
-            <div class="s-name">频道 / 订阅上限（可选）</div>
-            <div class="note">留空 = 不修改（保持自动推导或文件值）；填数则写入固定上限，重启生效。</div>
-          </div>
-          <div class="row" style="gap:8px;flex-wrap:wrap">
-            <input type="number" id="netMaxCh" min="1" max="100000" placeholder="max_channels（留空不改）"
-              style="width:200px;background:#0b1526;color:#e2e8f0;border:1px solid #334155;border-radius:6px;padding:7px 10px">
-            <input type="number" id="netMaxSub" min="1" max="100000" placeholder="max_subscriptions（留空不改）"
-              style="width:200px;background:#0b1526;color:#e2e8f0;border:1px solid #334155;border-radius:6px;padding:7px 10px">
-          </div>
-        </div>
-        <button class="primary" id="netSave" type="button" style="margin-top:12px">保存服务器/网络参数</button>
-        <span id="netEffective" class="note" style="margin-left:10px"></span>
-        <div id="netResult" class="result"></div>
-        <p class="note" style="padding:0 2px">保存仅写入磁盘的 [server] / [network] 节并自动备份（保留最近 5 份）；注释与其它节原样保留。
-          <b>需重启进程生效</b>。未开放：igmp_version / igmp_join_delay_ms / auto_fallback（当前版本仅解析，修改不改变行为）。</p>
-      </div>
-    </div>
-    <div class="panel">
-      <h2>配置文件管理 <span class="count">config.toml · 保存后需重启生效</span>
-        <button id="cfgPreview" type="button" title="查看引擎当前生效的配置摘要（只读，来自 GET /api/config）">预览配置</button></h2>
-      <div style="padding:6px 16px 12px">
-        <div id="cfMeta" class="note" style="padding:0;margin-bottom:8px"></div>
-        <textarea id="cfContent" spellcheck="false"
-          style="width:100%;min-height:220px;background:#0b1526;color:#cbd5e1;border:1px solid #334155;border-radius:8px;padding:10px;
-                 font-family:ui-monospace,Menlo,Consolas,monospace;font-size:12px;line-height:1.6;white-space:pre;resize:vertical"></textarea>
-        <div class="row" style="margin-top:10px;gap:8px;flex-wrap:wrap">
-          <button class="primary" id="cfSave" type="button">保存并校验</button>
-          <button id="cfDownload" type="button">下载</button>
-          <span class="note">备份：</span>
-          <select id="cfBakSel" style="max-width:260px;background:#0b1526;color:#e2e8f0;border:1px solid #334155;border-radius:6px;padding:6px 8px"></select>
-          <button id="cfRestore" type="button">恢复所选备份</button>
-          <button id="cfDefault" type="button" style="border-color:#7f1d1d">恢复默认模板</button>
-        </div>
-        <div id="cfResult" class="result"></div>
-        <p class="note" style="padding:0 2px;margin-top:8px">保存仅写入磁盘并自动生成备份（保留最近 5 份）；引擎需<b>重启进程</b>后新配置生效。
-          在线调整请用上方“运行开关 / 看门狗 / 熔断 / 日志级别”表单。</p>
-      </div>
-    </div>
-  </section>
-
-  <!-- Effective-config summary preview modal (opened from 配置文件管理 → 预览配置) -->
-  <div id="cfgModal" style="display:none;position:fixed;inset:0;background:rgba(2,6,23,.72);z-index:80;align-items:center;justify-content:center">
-    <div class="panel" style="width:min(900px,94vw);margin:0;display:flex;flex-direction:column;max-height:88vh">
-      <h2>生效配置摘要（只读） <span class="count" id="cfgHint"></span>
-        <button id="cfgRefresh" type="button" title="重新读取配置摘要" style="flex:none">刷新</button>
-        <button id="cfgClose" type="button" title="关闭" style="flex:none">✕</button></h2>
-      <div id="cfgBody"
-        style="padding:12px 16px;overflow:auto;flex:1;font-family:ui-monospace,Menlo,Consolas,monospace;font-size:12px;line-height:1.9;color:#94a3b8;white-space:pre-wrap;word-break:break-all"></div>
-      <p class="note" style="padding:8px 16px;border-top:1px solid #1e293b">来源为启动时加载的 config.toml；
-        标记“仅解析/未接线”的键不改变行为，修改文件后需重启进程生效。数据来自 GET /api/config。</p>
-    </div>
-  </div>
-
-  <footer>OmniIPTV Engine 控制台 · 数据来自 /api/diag 与 /api/import、/api/channels</footer>
-</div>
-
-<script>
 (function () {
   "use strict";
   var $ = function (id) { return document.getElementById(id); };
@@ -667,22 +59,47 @@ pub const HTML: &str = r##"<!DOCTYPE html>
     $("connTxt").textContent = ok ? "已连接" : "引擎不可达";
   }
 
-  // ---------- tabs ----------
+  // ---------- tabs (URL-hash state: refresh / deep-link / back restore the tab) ----------
+  var TAB_NAMES = ["overview", "channels", "import", "settings"];
+  var booted = false;
+
+  function readActiveTab() {
+    var h = (location.hash || "").replace(/^#\/?/, "");
+    return TAB_NAMES.indexOf(h) >= 0 ? h : "";
+  }
+  function isPaneActive(name) {
+    var p = $("pane-" + name);
+    return !!p && p.classList.contains("active");
+  }
+  function activateTab(name) {
+    if (TAB_NAMES.indexOf(name) < 0) name = "overview";
+    var tabs = document.querySelectorAll(".tab");
+    tabs.forEach(function (x) { x.classList.toggle("active", x.dataset.tab === name); });
+    var panes = document.querySelectorAll(".pane");
+    panes.forEach(function (p) { p.classList.toggle("active", p.id === "pane-" + name); });
+    // Lazy-load the pane just shown; every pane refreshes only while visible.
+    if (name === "channels") renderChannels();
+    if (name === "settings") loadSettingsUI();
+    if (name === "overview" && booted) loadDiag();
+  }
   var tabs = document.querySelectorAll(".tab");
   tabs.forEach(function (t) {
     t.addEventListener("click", function () {
-      tabs.forEach(function (x) { x.classList.remove("active"); });
-      t.classList.add("active");
-      var panes = document.querySelectorAll(".pane");
-      panes.forEach(function (p) { p.classList.remove("active"); });
-      $("pane-" + t.dataset.tab).classList.add("active");
-      if (t.dataset.tab === "channels") renderChannels();
-      if (t.dataset.tab === "settings") loadSettingsUI();
+      var name = t.dataset.tab;
+      activateTab(name);
+      // Keep the fragment in the URL (no history spam) so a browser refresh or
+      // a copied link reopens the same tab instead of always landing on 总览.
+      try { history.replaceState(null, "", "#" + name); }
+      catch (e) { location.hash = name; }
     });
+  });
+  window.addEventListener("hashchange", function () {
+    activateTab(readActiveTab() || "overview");
   });
 
   // ---------- diag load & overview ----------
   function renderOverview(d) {
+    if (!isPaneActive("overview")) return; // only (re)draw while this pane is visible
     var srv = d.server || {}, st = d.streaming || {}, db = d.db || {},
         ws = d.ws_console || {}, pol = d.policy || {}, ctr = st.counters || {};
     $("oUptime").textContent = fmtDur(srv.uptime_seconds || 0);
@@ -923,6 +340,7 @@ pub const HTML: &str = r##"<!DOCTYPE html>
   }
 
   function renderChannels() {
+    if (!isPaneActive("channels")) return; // only (re)draw while this pane is visible
     var body = $("chBody");
     body.innerHTML = "";
     var list = (diag && diag.channels) || [];
@@ -2188,10 +1606,8 @@ pub const HTML: &str = r##"<!DOCTYPE html>
   });
 
   // ---------- refresh loop ----------
+  activateTab(readActiveTab() || "overview"); // restore the URL-hash tab before first load
+  booted = true;
   initRefreshSelect();
   loadDiag();
 })();
-</script>
-</body>
-</html>
-"##;
