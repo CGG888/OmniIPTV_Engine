@@ -10,6 +10,11 @@
 //! An event is enabled when its level index >= the stored index
 //! (trace=1 … error=5). Changing the value at runtime takes effect on the next
 //! event, process-locally (a restart re-seeds from config / RUST_LOG).
+//!
+//! Noise gating: certain high-frequency instrumentation targets (sqlx's
+//! per-statement tracing) are suppressed unless the stored level is `trace`,
+//! so `debug` stays readable while full SQL/request forensics remain one
+//! level up. WARN/ERROR records from those targets are never suppressed.
 
 use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::Arc;
@@ -104,6 +109,22 @@ impl DynLevelFilter {
 
 impl<S: Subscriber> Filter<S> for DynLevelFilter {
     fn enabled(&self, meta: &Metadata<'_>, _ctx: &Context<'_, S>) -> bool {
-        level_index(meta.level()) >= self.state.load(Ordering::Relaxed)
+        let stored = self.state.load(Ordering::Relaxed);
+        let event = level_index(meta.level());
+        // High-frequency instrumentation (sqlx emits one DEBUG event per
+        // executed statement, SQL text included) is gated one notch stricter
+        // than the global level: at DEBUG it would otherwise flood the log
+        // file on every dashboard poll. Such events surface only at TRACE;
+        // sqlx WARN/ERROR records (event > DEBUG) are never affected.
+        if event <= 2 && is_verbose_noise_target(meta.target()) {
+            return stored == 1; // TRACE
+        }
+        event >= stored
     }
+}
+
+/// Targets whose per-event DEBUG/TRACE output is pure instrumentation noise
+/// below TRACE. Prefix matching keeps future sqlx targets covered too.
+fn is_verbose_noise_target(target: &str) -> bool {
+    target.starts_with("sqlx")
 }

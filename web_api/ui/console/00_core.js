@@ -9,6 +9,7 @@
   var $ = function (id) { return document.getElementById(id); };
   var diag = null;
   var timer = null;
+  var diagBusy = false; // in-flight guard: never stack a /api/diag poll
 
   function esc(s) {
     return String(s).replace(/[&<>"']/g, function (c) {
@@ -143,6 +144,8 @@
   }
 
   function loadDiag(cb) {
+    if (diagBusy) return; // coalesce: skip a refresh whose request is still in flight
+    diagBusy = true;
     fetch("/api/diag", { cache: "no-store" })
       .then(function (r) { return r.json(); })
       .then(function (j) {
@@ -153,6 +156,7 @@
         renderOverview(diag);
         if (typeof cb === "function") cb(diag);
       })
-      .catch(function () { setConn(false); });
+      .catch(function () { setConn(false); })
+      .finally(function () { diagBusy = false; });
   }
 

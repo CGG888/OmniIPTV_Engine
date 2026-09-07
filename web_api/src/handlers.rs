@@ -144,6 +144,69 @@ pub async fn get_status_page() -> impl IntoResponse {
     web_assets::file("status/index.html")
 }
 
+/// `/api/diag` DB snapshot cache.
+///
+/// `get_diag` reads three read-only row-sets (channel metadata, play results,
+/// watchdog verdicts) that change only on imports / watchdog writes, while the
+/// `/status` and `/console` dashboards poll it up to twice a second. A 1s
+/// snapshot keeps the pollers off SQLite without visible staleness on the UI;
+/// the live streaming-registry part of the response is never cached.
+struct DiagDbSnapshot {
+    meta: Vec<(i64, Option<String>, Option<String>, Option<String>)>,
+    play: Vec<(i64, i64, i64, Option<String>, i64)>,
+    data: Vec<(i64, i64, String, i64)>,
+    at: std::time::Instant,
+}
+
+static DIAG_DB_SNAPSHOT: std::sync::OnceLock<std::sync::Mutex<Option<std::sync::Arc<DiagDbSnapshot>>>> =
+    std::sync::OnceLock::new();
+
+/// Row-set snapshot TTL for [`DiagDbSnapshot`].
+const DIAG_DB_SNAPSHOT_TTL: std::time::Duration = std::time::Duration::from_secs(1);
+
+/// Return a fresh-or-cached `/api/diag` DB snapshot (see [`DiagDbSnapshot`]).
+///
+/// The mutex is only ever held for the short cache-hit check, never across an
+/// `.await`, so a plain `std::sync::Mutex` is safe here.
+async fn diag_db_snapshot(
+    db: &sqlx::Pool<sqlx::Sqlite>,
+) -> std::sync::Arc<DiagDbSnapshot> {
+    let cache = DIAG_DB_SNAPSHOT.get_or_init(|| std::sync::Mutex::new(None));
+    {
+        let guard = cache.lock().unwrap();
+        if let Some(snap) = guard.as_ref() {
+            if snap.at.elapsed() < DIAG_DB_SNAPSHOT_TTL {
+                return std::sync::Arc::clone(snap);
+            }
+        }
+    }
+    let fresh = std::sync::Arc::new(DiagDbSnapshot {
+        meta: sqlx::query_as(
+            "SELECT number, group_name, logo, epg_channel_id FROM logical_channels",
+        )
+        .fetch_all(db)
+        .await
+        .unwrap_or_default(),
+        play: sqlx::query_as(
+            "SELECT channel_id, source_index, ok, err, at_ms FROM channel_source_status
+             WHERE NOT (ok = 0 AND err IS NULL)",
+        )
+        .fetch_all(db)
+        .await
+        .unwrap_or_default(),
+        data: sqlx::query_as(
+            "SELECT channel_id, source_index, data_state, data_at_ms
+             FROM channel_source_status WHERE data_state IS NOT NULL",
+        )
+        .fetch_all(db)
+        .await
+        .unwrap_or_default(),
+        at: std::time::Instant::now(),
+    });
+    *cache.lock().unwrap() = Some(std::sync::Arc::clone(&fresh));
+    fresh
+}
+
 /// GET /api/diag - Aggregated live connection diagnostics
 ///
 /// Snapshot consumed by the `/status` page (and available to any tooling):
@@ -168,46 +231,35 @@ pub async fn get_diag(State(state): State<Arc<AppState>>) -> impl IntoResponse {
         .map(|(c, _)| (c.id, c.name.clone()))
         .collect();
 
+    // Read-only DB lookups below are served from a ~1s snapshot (see
+    // DiagDbSnapshot) so the dashboard pollers never hammer SQLite.
+
     // channel number -> (group, logo, tvg_id) metadata from the DB.
-    let meta_rows: Vec<(i64, Option<String>, Option<String>, Option<String>)> = sqlx::query_as(
-        "SELECT number, group_name, logo, epg_channel_id FROM logical_channels",
-    )
-    .fetch_all(&state.db)
-    .await
-    .unwrap_or_default();
+    let db_rows = diag_db_snapshot(&state.db).await;
     let meta_by_number:
         std::collections::HashMap<i64, (Option<String>, Option<String>, Option<String>)> =
-        meta_rows
-            .into_iter()
+        db_rows
+            .meta
+            .iter()
+            .cloned()
             .map(|(n, g, l, t)| (n, (g, l, t)))
             .collect();
 
     // Per-source play results (recorded when a user actually plays a channel
     // from the console). Key: (channel_id, source_index) → (ok, err, at_ms).
-    let play_rows: Vec<(i64, i64, i64, Option<String>, i64)> = sqlx::query_as(
-        "SELECT channel_id, source_index, ok, err, at_ms FROM channel_source_status
-         WHERE NOT (ok = 0 AND err IS NULL)", // rows created only by the watchdog carry no real play result
-    )
-    .fetch_all(&state.db)
-    .await
-    .unwrap_or_default();
-    let play_by_source: std::collections::HashMap<(i64, i64), (bool, Option<String>, i64)> =
-        play_rows
-            .into_iter()
-            .map(|(cid, idx, ok, err, at)| ((cid, idx), (ok != 0, err, at)))
-            .collect();
+    let play_by_source: std::collections::HashMap<(i64, i64), (bool, Option<String>, i64)> = db_rows
+        .play
+        .iter()
+        .cloned()
+        .map(|(cid, idx, ok, err, at)| ((cid, idx), (ok != 0, err, at)))
+        .collect();
 
     // Persisted no-data/stalled verdicts (server watchdog). Key: (channel, idx)
     // → (state, at_ms). Survives channel drain / restart.
-    let data_rows: Vec<(i64, i64, String, i64)> = sqlx::query_as(
-        "SELECT channel_id, source_index, data_state, data_at_ms
-         FROM channel_source_status WHERE data_state IS NOT NULL",
-    )
-    .fetch_all(&state.db)
-    .await
-    .unwrap_or_default();
-    let data_by_source: std::collections::HashMap<(i64, i64), (String, i64)> = data_rows
-        .into_iter()
+    let data_by_source: std::collections::HashMap<(i64, i64), (String, i64)> = db_rows
+        .data
+        .iter()
+        .cloned()
         .map(|(cid, idx, st, at)| ((cid, idx), (st, at)))
         .collect();
 

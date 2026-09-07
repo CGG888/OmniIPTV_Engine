@@ -26,7 +26,7 @@ use std::ptr;
 use std::sync::Arc;
 use std::thread;
 use std::time::Duration;
-use tracing::{debug, info, warn};
+use tracing::{debug, info, trace, warn};
 
 use crate::channel::{ChannelCfg, ChannelKey, ChannelRegistry};
 use crate::policy::{Admission, SourceAddr, SourcePolicy};
@@ -181,6 +181,26 @@ fn origin_form_path(target: &str) -> &str {
     }
 }
 
+/// True for high-frequency read-only HTTP requests that carry no per-request
+/// diagnostic value: dashboard polling endpoints and embedded page assets.
+/// They are recorded only at TRACE (see the two request logs in
+/// [`handle_client`]) so the DEBUG log stays free of poll traffic; every
+/// state-changing request (POST/PUT/PATCH/DELETE) and every stream request is
+/// always logged. The rule is method-based on purpose: any future GET/HEAD
+/// poller is covered without maintaining a per-path list.
+fn is_quiet_poll_get(line: &str, target: &str) -> bool {
+    let method = line
+        .split_whitespace()
+        .next()
+        .unwrap_or("")
+        .to_ascii_uppercase();
+    if method != "GET" && method != "HEAD" {
+        return false;
+    }
+    let quiet_roots: [&str; 5] = ["/api/", "/assets/", "/console", "/status", "/favicon.ico"];
+    quiet_roots.iter().any(|root| target.starts_with(*root))
+}
+
 /// Handle one accepted client connection.
 fn handle_client(
     mut client: TcpStream,
@@ -217,9 +237,15 @@ fn handle_client(
     let stream_markers: [&str; 2] = ["/rtp/", "/live/"];
     let target = origin_form_path(line.split_whitespace().nth(1).unwrap_or(""));
 
-    // Per-request routing debug (level-filtered so INFO stays clean — the old
-    // INFO lines fired on every request during the MSE 404 diagnosis).
-    debug!(path = %target, raw = %line, "incoming request");
+    // Per-request routing log. Polling/static GET traffic (dashboard
+    // refreshes, /api/diag + /api/logs tails, page assets) would otherwise
+    // flood the DEBUG log on its own cadence, so it is demoted to TRACE;
+    // state-changing requests and stream joins stay at DEBUG.
+    if is_quiet_poll_get(&line, target) {
+        trace!(path = %target, raw = %line, "incoming request");
+    } else {
+        debug!(path = %target, raw = %line, "incoming request");
+    }
     let hit = stream_markers
         .iter()
         .filter_map(|m| target.find(*m).map(|i| (i, m.len())))
@@ -273,7 +299,11 @@ fn handle_client(
     // first (only) line is re-classified here — /rtp//live/ stream requests can
     // no longer slip past the front server into axum, where no ChannelRegistry
     // entry (and thus no /status row with the real client address) would exist.
-    debug!(path = %target, ws_upgrade = %ws_upgrade, "tunneling request to backend");
+    if is_quiet_poll_get(&line, target) {
+        trace!(path = %target, ws_upgrade = %ws_upgrade, "tunneling request to backend");
+    } else {
+        debug!(path = %target, ws_upgrade = %ws_upgrade, "tunneling request to backend");
+    }
     tunnel_to_backend(client, backend, &head, &peer, !ws_upgrade)
 }
 

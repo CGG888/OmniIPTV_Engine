@@ -15,11 +15,16 @@ use super::handlers;
 use super::state::AppState;
 use super::ws_console::ws_handler;
 
-/// Request logger middleware
+/// Request logger middleware.
+///
+/// Records one line per /api request at TRACE only: the public splice front
+/// server already logs every request at DEBUG/TRACE (splice_server.rs), so a
+/// DEBUG record here would duplicate each one. TRACE keeps full per-request
+/// forensics without double-writing at DEBUG.
 async fn log_requests(req: axum::extract::Request, next: middleware::Next) -> impl IntoResponse {
     let path = req.uri().path().to_string();
     let method = req.method().to_string();
-    tracing::debug!("{} {}", method, path);
+    tracing::trace!("{} {}", method, path);
     next.run(req).await
 }
 

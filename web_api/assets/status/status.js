@@ -5,6 +5,7 @@
   var prev = {};      // channelKey -> { ts, packets, bytes }
   var openKeys = {};  // channelKey -> whether the subscriber detail is expanded
   var timer = null;
+  var diagBusy = false, logBusy = false; // in-flight guards: timer polls skip while a request is pending
 
   var $ = function (id) { return document.getElementById(id); };
 
@@ -478,6 +479,7 @@
   }
 
   function fetchLogs(forceFull, silent) {
+    logBusy = true;
     var url = "/api/logs?max_lines=1000";
     if (logCurFile) url += "&file=" + encodeURIComponent(logCurFile);
     var off = logOffset[logCurFile];
@@ -528,7 +530,8 @@
         }
         if (!logClearHold) renderLog(tail, wasFull || !!tail.truncated);
       })
-      .catch(function () { /* keep last view; diag connection error is surfaced above */ });
+      .catch(function () { /* keep last view; diag connection error is surfaced above */ })
+      .finally(function () { logBusy = false; });
   }
 
   // Friendly label for a file name: prefer the trailing YYYY-MM-DD date.
@@ -694,22 +697,28 @@
       t.getAttribute("data-peer"), t);
   });
 
-  // Refresh interval picker (0.5/1/2/3/5/10 s), remembered in localStorage.
+  // Refresh interval picker (1/2/3/5/10 s — 0.5 s removed so polling cannot
+  // drown the engine/log file), remembered in localStorage. Polling pauses
+  // while the tab is hidden and resumes with one immediate refresh on return.
   var REFRESH_KEY = "omniiptv_status_refresh_sec";
-  var REFRESH_ALLOWED = { "0.5": 1, "1": 1, "2": 1, "3": 1, "5": 1, "10": 1 };
+  var REFRESH_ALLOWED = { "1": 1, "2": 1, "3": 1, "5": 1, "10": 1 };
+  var refreshSec = 2;
+
+  function pollTick() {
+    if (paused) return;
+    load();          // load() coalesces when a poll is still in flight
+    if (!logBusy) fetchLogs(); // incremental tail; skip if the last read is pending
+  }
 
   function applyRefreshInterval(sec) {
+    refreshSec = sec;
     if (timer) clearInterval(timer);
-    timer = setInterval(function () {
-      if (!paused) {
-        load();
-        fetchLogs();
-      }
-    }, Math.round(parseFloat(sec) * 1000));
+    timer = setInterval(pollTick, Math.round(parseFloat(sec) * 1000));
   }
 
   function initRefreshSelect() {
     var saved = localStorage.getItem(REFRESH_KEY);
+    if (saved === "0.5") saved = "1"; // 0.5 s is no longer offered; keep memory sane
     var val = (saved && REFRESH_ALLOWED[saved]) ? saved : "2";
     $("refreshSel").value = val;
     $("refreshSel").addEventListener("change", function () {
@@ -723,7 +732,23 @@
     applyRefreshInterval(val);
   }
 
+  // Stop polling while the tab is hidden so background tabs do not keep the
+  // engine busy; refresh immediately on return.
+  document.addEventListener("visibilitychange", function () {
+    if (document.hidden) {
+      if (timer) { clearInterval(timer); timer = null; }
+    } else if (!timer) {
+      applyRefreshInterval(refreshSec);
+      if (!paused) {
+        load();
+        fetchLogs();
+      }
+    }
+  });
+
   function load() {
+    if (diagBusy) return; // coalesce: never stack a poll on an in-flight one
+    diagBusy = true;
     fetch("/api/diag", { cache: "no-store" })
       .then(function (r) { return r.json(); })
       .then(function (j) {
@@ -737,7 +762,8 @@
         var el = $("err");
         el.textContent = "无法获取 /api/diag：" + e.message + "（引擎可能未运行或连接中断）";
         el.classList.add("show");
-      });
+      })
+      .finally(function () { diagBusy = false; });
   }
 
   $("pauseBtn").addEventListener("click", function () {
