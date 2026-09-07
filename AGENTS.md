@@ -68,6 +68,7 @@ Rust 编写的 IPTV 智能网关（组播→HTTP，splice 半零拷贝）。现�
 - 版本号统一在根 `Cargo.toml [workspace.package]`。
 - 目标 remote 恒为 `github`（CGG888/OmniIPTV_Engine）；`origin`（git.mtoo.vip:8443）是过期旧镜像，**禁止向其 push**；推送前用 `git remote -v` 核对目标。
 - 禁止把 token/密码写入 remote URL 或任何入库文件；一律使用 credential helper（manager/store）；发现泄露立即吊销并更换。
+- **push 后必须自查 CI 至终态**：push 完成即以 GitHub API 轮询该 sha 的 Actions run 至 `status=completed`；`conclusion=success` 才可收尾，`failure/cancelled` 用 web_fetch 读 job 日志定位、修复后重推——不得只依赖用户回报。流程与最小脚本见 `tasks/docs/开发参考.md`（CI 状态自查协议）。
 
 ## 7. 变更纪律
 
@@ -89,4 +90,4 @@ Rust 编写的 IPTV 智能网关（组播→HTTP，splice 半零拷贝）。现�
 
 ---
 
-> 最后更新：2026-09-07 20:09
+> 最后更新：2026-09-07 20:32
