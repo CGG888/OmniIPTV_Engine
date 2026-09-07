@@ -3,19 +3,26 @@
 //! Implements REST API endpoints for channels, streams, and admin.
 
 use axum::{
-    extract::{Path, Query, State},
-    http::StatusCode,
+    extract::{ConnectInfo, Path, Query, State},
+    http::{HeaderMap, StatusCode},
     response::{Html, IntoResponse, Json},
 };
 use bytes::Bytes;
 use futures_util::stream;
 use serde::Serialize;
 use serde_json::{json, Value};
-use std::{collections::HashMap, net::Ipv4Addr, sync::Arc};
+use std::{
+    collections::HashMap,
+    io,
+    net::{Ipv4Addr, SocketAddr},
+    os::fd::AsRawFd,
+    sync::Arc,
+};
 use tokio::io::AsyncReadExt;
 
 use omni_core_logic::channel_manager::{SourceHealth, WatchdogTunables};
 use omni_core_logic::settings::Settings;
+use omni_core_network::{Admission, ChannelKey, SourceAddr, SourcePolicy, parse_multicast_addr};
 
 use super::state::AppState;
 use super::m3u_exporter::{parse_m3u, ParsedM3uEntry};
@@ -609,13 +616,13 @@ pub async fn get_stream_url(
 
 /// GET /stream/:id - Stream channel via HTTP
 pub async fn stream_channel(
+    headers: HeaderMap,
+    ConnectInfo(conn_peer): ConnectInfo<SocketAddr>,
     State(state): State<Arc<AppState>>,
     Path(channel_id): Path<u32>,
 ) -> Result<axum::response::Response, ApiResponse<Value>> {
-    use omni_core_network::igmp::create_multicast_socket;
-
     // Resolve the logical channel and its current active source URL.
-    let (channel, active_url) = {
+    let (_channel, active_url) = {
         let channels = state.channel_manager.read().await.get_channels().await;
         let channel = channels
             .iter()
@@ -637,27 +644,25 @@ pub async fn stream_channel(
     };
 
     match scheme.as_str() {
-        // Multicast: join the group via the channel's parsed rtp:// config
-        // with [network]-level overrides (recv buffer, TTL, default iface).
+        // Multicast: subscribe through the shared front ChannelRegistry (one
+        // IGMP join per group; registered on /status and under the no-data
+        // watchdog) instead of joining a private UDP socket that would be
+        // invisible to diagnostics.
         "rtp" => {
-            let mut multicast_cfg = channel.get_multicast_config().ok_or_else(|| {
-                ApiResponse::<Value>::error_with_status(StatusCode::BAD_REQUEST, "Invalid rtp:// active source URL")
+            let addr = parse_multicast_addr(&active_url).ok_or_else(|| {
+                ApiResponse::<Value>::error_with_status(
+                    StatusCode::BAD_REQUEST,
+                    "Invalid rtp:// active source URL",
+                )
             })?;
-
-            let net = &state.settings.network;
-            multicast_cfg.recv_buffer_size = net.recv_buffer_size_bytes();
-            multicast_cfg.multicast_ttl = net.multicast_ttl;
-            if multicast_cfg.interface_name.is_none() {
-                multicast_cfg.interface_name = net.multicast_interface.clone();
+            // Same join-admission rule as the front server (one active source
+            // per channel): a stale/backup address is redirected to the
+            // channel's current active source before subscribing.
+            if let Some(resp) = multicast_admission_response(&state.source_policy, addr) {
+                return Ok(resp);
             }
-
-            let udp_socket = create_multicast_socket(&multicast_cfg)
-                .map_err(|e| ApiResponse::<Value>::error(format!("Failed to join multicast: {}", e)))?;
-
-            tracing::info!("Streaming channel {} from {}", channel_id, multicast_cfg.multicast_ip);
-
-            let body = stream_multicast_udp(udp_socket);
-
+            let peer = request_peer(&headers, conn_peer);
+            let body = registry_multicast_body(state.clone(), addr, peer).await?;
             Ok(axum::response::Response::builder()
                 .status(StatusCode::OK)
                 .header("Content-Type", "video/mp2t")
@@ -695,39 +700,38 @@ pub async fn stream_channel(
     }
 }
 
-/// GET /rtp/*addr - Direct RTP proxy fallback (axum-side, for absolute-form requests
-/// that the front server cannot classify). Parses IP:PORT and streams the multicast.
+/// GET /rtp/*addr - Direct RTP proxy fallback for requests the front server
+/// could not classify (absolute-form or otherwise exotic request lines that
+/// still reach axum). Streams through the shared front ChannelRegistry so the
+/// play is registered on /status and covered by the no-data watchdog — the
+/// same path the front server's own /rtp//live/ handling uses.
 pub async fn rtp_proxy_fallback(
+    headers: HeaderMap,
+    ConnectInfo(conn_peer): ConnectInfo<SocketAddr>,
     State(state): State<Arc<AppState>>,
     Path(addr): Path<String>,
 ) -> Result<axum::response::Response, ApiResponse<Value>> {
-    use omni_core_network::igmp::create_multicast_socket;
-
     // Parse addr like "239.77.0.119:5146"
-    let (ip_str, port_str) = addr.split_once(':')
+    let (ip_str, port_str) = addr
+        .split_once(':')
         .ok_or_else(|| ApiResponse::<Value>::error_with_status(StatusCode::BAD_REQUEST, "Invalid format, use IP:PORT"))?;
-    let multicast_ip: Ipv4Addr = ip_str.parse()
+    let multicast_ip: Ipv4Addr = ip_str
+        .parse()
         .map_err(|_| ApiResponse::<Value>::error_with_status(StatusCode::BAD_REQUEST, "Invalid IP address"))?;
-    let port: u16 = port_str.parse()
+    let port: u16 = port_str
+        .parse()
         .map_err(|_| ApiResponse::<Value>::error_with_status(StatusCode::BAD_REQUEST, "Invalid port"))?;
 
-    // Build multicast config
-    let net = &state.settings.network;
-    let config = omni_core_network::MulticastConfig {
-        multicast_ip,
-        port,
-        interface_ip: Ipv4Addr::new(0, 0, 0, 0),
-        interface_name: net.multicast_interface.clone(),
-        recv_buffer_size: net.recv_buffer_size_bytes(),
-        multicast_ttl: net.multicast_ttl,
-    };
+    let source = SourceAddr::new(multicast_ip, port);
+    // Same join-admission rule as the front server: unmanaged/active addresses
+    // stream; a channel backup source is promoted to active in follow mode,
+    // else answered with a 302 to the channel's current active source.
+    if let Some(resp) = multicast_admission_response(&state.source_policy, source) {
+        return Ok(resp);
+    }
 
-    let udp_socket = create_multicast_socket(&config)
-        .map_err(|e| ApiResponse::<Value>::error(format!("Failed to join multicast: {}", e)))?;
-
-    tracing::info!("RTP proxy fallback streaming {}:{}", multicast_ip, port);
-
-    let body = stream_multicast_udp(udp_socket);
+    let peer = request_peer(&headers, conn_peer);
+    let body = registry_multicast_body(state.clone(), source, peer).await?;
 
     Ok(axum::response::Response::builder()
         .status(StatusCode::OK)
@@ -1120,37 +1124,182 @@ fn stream_http_response(tcp: tokio::net::TcpStream) -> axum::body::Body {
     }))
 }
 
-/// Turn a joined multicast UDP socket into an MPEG-TS HTTP response body.
-///
-/// Shared by `/stream/:id` and `/rtp/:addr`: reads datagrams and forwards the
-/// TS payload, skipping empty packets, retrying EAGAIN and auto-stripping the
-/// 12-byte RTP header when a packet starts with 0x80.
-fn stream_multicast_udp(udp_socket: tokio::net::UdpSocket) -> axum::body::Body {
-    use bytes::Bytes;
-    use futures_util::stream;
+/// Best-effort client identity for an axum-served stream request. The front
+/// server injects `X-Omni-Peer` (its own TCP peer = the real viewer address)
+/// on every tunneled request; `ConnectInfo` is only the loopback relay
+/// endpoint and serves as a fallback for direct/internal callers.
+fn request_peer(headers: &HeaderMap, conn_peer: SocketAddr) -> SocketAddr {
+    headers
+        .get("x-omni-peer")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(conn_peer)
+}
 
-    axum::body::Body::from_stream(stream::unfold(udp_socket, |mut socket| async move {
-        let mut buf = vec![0u8; 65536];
-        loop {
-            match socket.recv_from(&mut buf).await {
-                // Empty packet (0 bytes) - UDP allows this, skip and wait for real data
-                Ok((0, _)) => continue,
-                // EAGAIN/EWOULDBLOCK means no data yet, keep polling
-                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => continue,
-                // Real error - end the stream
-                Err(e) => {
-                    tracing::warn!("UDP recv error: {}, ending stream", e);
-                    return None;
-                }
-                // Data packet - auto-detect RTP header
-                Ok((n, _)) => {
-                    let header_len = if n >= 12 && (buf[0] & 0xC0) == 0x80 { 12 } else { 0 };
-                    let data = &buf[header_len..n];
-                    break Some((Ok::<_, std::io::Error>(Bytes::copy_from_slice(data)), socket));
+/// Join-admission outcome for an axum-side multicast join, mirroring the
+/// front server (`splice_server::handle_rtp_subscribe`): unmanaged/active
+/// addresses stream; a channel backup source is promoted to active in follow
+/// mode, else answered with a 302 to the channel's current active source (or
+/// 503 when the channel has no multicast active target). `None` = proceed.
+fn multicast_admission_response(
+    policy: &SourcePolicy,
+    addr: SourceAddr,
+) -> Option<axum::response::Response> {
+    match policy.check(addr) {
+        Admission::Unmanaged | Admission::Active => None,
+        Admission::Backup(channel_id) => {
+            if policy.is_follow_enabled() && policy.promote_active(channel_id, addr) {
+                tracing::info!(
+                    "follow: channel {} active -> {}:{} (requested via axum)",
+                    channel_id,
+                    addr.multicast_ip,
+                    addr.port
+                );
+                None
+            } else {
+                match policy
+                    .active_of(channel_id)
+                    .filter(|a| *a != addr)
+                {
+                    Some(a) => {
+                        policy.inc_redirect();
+                        Some(
+                            axum::response::Response::builder()
+                                .status(StatusCode::FOUND)
+                                .header(
+                                    "Location",
+                                    format!("/rtp/{}:{}", a.multicast_ip, a.port),
+                                )
+                                .body(axum::body::Body::from(""))
+                                .unwrap(),
+                        )
+                    }
+                    None => {
+                        policy.inc_rejected();
+                        Some(
+                            axum::response::Response::builder()
+                                .status(StatusCode::SERVICE_UNAVAILABLE)
+                                .body(axum::body::Body::from(
+                                    "no active multicast source for this channel",
+                                ))
+                                .unwrap(),
+                        )
+                    }
                 }
             }
         }
-    }))
+    }
+}
+
+/// Subscribe to a multicast address through the shared front ChannelRegistry
+/// and return an MPEG-TS HTTP response body that streams the subscriber's
+/// private pipe (chunked, RTP already stripped channel-wide by the rx thread).
+///
+/// Registering through the registry is what makes the play appear on /status
+/// and under the no-data watchdog — exactly the front server's `/rtp/`/`/live/`
+/// semantics. `subscribe()` performs the blocking IGMP join on first use and
+/// may wait for a channel/subscription slot, so it runs on `spawn_blocking`;
+/// the pipe read pump runs on another blocking task and the `Subscription` is
+/// dropped (auto-unsubscribe) when the HTTP client disconnects or the stream
+/// ends.
+async fn registry_multicast_body(
+    state: Arc<AppState>,
+    addr: SourceAddr,
+    peer: SocketAddr,
+) -> Result<axum::body::Body, ApiResponse<Value>> {
+    let iface = state.settings.network.multicast_interface.clone();
+    let key = ChannelKey::new(iface, addr.multicast_ip, addr.port);
+    let registry = Arc::clone(&state.streaming_registry);
+
+    let subscription =
+        match tokio::task::spawn_blocking(move || registry.subscribe(&key, peer)).await {
+            Ok(Ok(sub)) => sub,
+            Ok(Err(e)) => {
+                return Err(ApiResponse::<Value>::error_with_status(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    format!("multicast join failed: {}", e),
+                ))
+            }
+            Err(e) => {
+                return Err(ApiResponse::<Value>::error_with_status(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    format!("join task failed: {}", e),
+                ))
+            }
+        };
+
+    let (tx, rx) = tokio::sync::mpsc::channel::<Result<Bytes, io::Error>>(8);
+    tokio::task::spawn_blocking(move || {
+        // Non-blocking pipe (channel.rs new_pipe): drain on POLLIN, watch for
+        // HUP/ERR (channel teardown closes the write end → EOF).
+        let fd = subscription.rx_pipe_r.as_raw_fd();
+        let mut buf = vec![0u8; 65536];
+        let tick_ms: libc::c_int = 1000;
+        loop {
+            if tx.is_closed() {
+                return; // HTTP client disconnected → drop → unsubscribe
+            }
+            let mut fds = [libc::pollfd {
+                fd,
+                events: libc::POLLIN | libc::POLLHUP | libc::POLLERR,
+                revents: 0,
+            }];
+            let r = unsafe { libc::poll(fds.as_mut_ptr(), 1, tick_ms) };
+            if r < 0 {
+                let e = io::Error::last_os_error();
+                if e.kind() == io::ErrorKind::Interrupted {
+                    continue;
+                }
+                let _ = tx.blocking_send(Err(e));
+                return;
+            }
+            if r == 0 {
+                continue; // idle keep-alive tick
+            }
+            let ev = fds[0].revents;
+            if ev & (libc::POLLIN | libc::POLLHUP) != 0 {
+                let mut eof = false;
+                loop {
+                    let n = unsafe {
+                        libc::read(fd, buf.as_mut_ptr() as *mut libc::c_void, buf.len())
+                    };
+                    if n > 0 {
+                        if tx
+                            .blocking_send(Ok(Bytes::copy_from_slice(&buf[..n as usize])))
+                            .is_err()
+                        {
+                            return; // client disconnected
+                        }
+                        continue;
+                    }
+                    if n == 0 {
+                        eof = true;
+                        break;
+                    }
+                    let e = io::Error::last_os_error();
+                    if e.kind() == io::ErrorKind::WouldBlock
+                        || e.kind() == io::ErrorKind::Interrupted
+                    {
+                        break;
+                    }
+                    let _ = tx.blocking_send(Err(e));
+                    return;
+                }
+                // Writer closed and pipe drained (channel teardown) or error:
+                // end the stream cleanly; the subscription drops on return.
+                if eof || (ev & (libc::POLLERR | libc::POLLHUP)) != 0 {
+                    return;
+                }
+            } else if (ev & (libc::POLLERR | libc::POLLHUP)) != 0 {
+                return;
+            }
+        }
+    });
+
+    let body_stream = stream::unfold(rx, |mut rx| async move {
+        rx.recv().await.map(|item| (item, rx))
+    });
+    Ok(axum::body::Body::from_stream(body_stream))
 }
 
 // ============================================================================

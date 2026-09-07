@@ -314,7 +314,11 @@ async fn run_server(
         )
         .await,
     );
-    let app = create_router(state.clone());
+    let app = create_router(state.clone())
+        // Handlers that stream from the shared ChannelRegistry resolve the
+        // viewer's real address from the front-injected X-Omni-Peer header and
+        // fall back to the connection peer (the loopback relay endpoint) here.
+        .into_make_service_with_connect_info::<SocketAddr>();
 
     axum::serve(internal_listener, app)
         .with_graceful_shutdown(shutdown_signal())
