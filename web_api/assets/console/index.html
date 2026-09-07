@@ -88,8 +88,8 @@
           <div class="flow-arrow">↓</div>
           <div class="flow-step">⚙️ <b>splice()</b> — 管道 → TCP 内核零拷贝出向</div>
         </div>
-        <div class="flow-out">输出 → <span>/rtp/IP:PORT</span></div>
         <div class="flow-hint">无数据自动续订 IGMP · 无数据自动切源（服务端 watchdog）· drain 窗口保留 join</div>
+        <div class="flow-out">输出 → <span>/rtp/IP:PORT</span></div>
       </div>
       <!-- 单播列 -->
       <div class="flow-col">
@@ -107,8 +107,8 @@
           <div class="flow-arrow">↓</div>
           <div class="flow-step">ℹ️ <b>直连透传</b> — 不经准入/熔断；切源走频道管理</div>
         </div>
-        <div class="flow-out">输出 → <span>/http/*</span> 或 <span>/rtsp/*</span></div>
         <div class="flow-hint">无需 IGMP · 频道级切源/熔断请用 /api/channels/:id/switch</div>
+        <div class="flow-out">输出 → <span>/http/*</span> 或 <span>/rtsp/*</span></div>
       </div>
       <!-- 时移列 -->
       <div class="flow-col">
@@ -124,8 +124,8 @@
           <div class="flow-arrow">↓</div>
           <div class="flow-step">💡 <b>规划中</b> — 尚未接入任何拉流 / 回看入口</div>
         </div>
-        <div class="flow-out">当前无回看入口</div>
         <div class="flow-hint">已入库的时移配置暂不生效</div>
+        <div class="flow-out">当前无回看入口</div>
       </div>
     </div>
     <p class="note">
