@@ -615,6 +615,18 @@ fn header_u64(head: &[u8], name: &[u8]) -> Option<u64> {
     None
 }
 
+/// Request method (first token of the request line), uppercased semantics via
+/// case-insensitive compares.
+fn request_method(head: &[u8]) -> &[u8] {
+    head.split(|b| *b == b' ' || *b == b'\t').next().unwrap_or(&[])
+}
+
+/// Whether the request normally carries a body (POST/PUT/PATCH).
+fn is_body_method(head: &[u8]) -> bool {
+    let m = request_method(head);
+    m.eq_ignore_ascii_case(b"POST") || m.eq_ignore_ascii_case(b"PUT") || m.eq_ignore_ascii_case(b"PATCH")
+}
+
 /// Read exactly `remaining` bytes from the client and forward them upstream.
 /// A client EOF before that still ends the loop so a broken peer never hangs
 /// the worker thread. Returns the number of bytes actually forwarded.
@@ -681,7 +693,12 @@ fn tunnel_to_backend(
             let _ = io::copy(&mut upstream, &mut client);
             return Ok(());
         }
-        tracing::info!("proxy: request without content-length -> raw relay");
+        if is_body_method(head) {
+            tracing::info!(
+                chunked = contains_ignore_case(head, b"transfer-encoding: chunked"),
+                "proxy: body request without content-length -> raw relay"
+            );
+        }
     }
 
     // WebSocket upgrade / no content length: raw relay.
@@ -695,8 +712,31 @@ fn tunnel_to_backend(
         let _ = client2.shutdown(std::net::Shutdown::Write);
     });
 
-    // client ->backend on this thread.
-    let _ = io::copy(&mut client, &mut upstream);
+    // client ->backend on this thread (counted, so truncation is measurable).
+    let mut sent: u64 = 0;
+    let mut eof = false;
+    loop {
+        let mut buf = [0u8; 65536];
+        match client.read(&mut buf) {
+            Ok(0) => {
+                eof = true;
+                break;
+            }
+            Ok(n) => {
+                upstream.write_all(&buf[..n])?;
+                sent += n as u64;
+            }
+            Err(_) => break,
+        }
+    }
+    if is_body_method(head) {
+        tracing::info!(
+            sent = sent,
+            eof = eof,
+            chunked = contains_ignore_case(head, b"transfer-encoding: chunked"),
+            "proxy: raw body relay finished"
+        );
+    }
     // Client side finished; tell the backend the request side is done so it
     // can close its end (unblocks the b2c thread for non-keep-alive clients).
     let _ = upstream.shutdown(std::net::Shutdown::Write);
