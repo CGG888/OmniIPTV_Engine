@@ -9,6 +9,7 @@ use axum::extract::{Path, State};
 use axum::http::StatusCode;
 use axum::response::IntoResponse;
 use axum::Json;
+use serde::Serialize;
 use serde_json::{json, Value};
 use std::sync::Arc;
 
@@ -18,7 +19,7 @@ use super::handlers::ApiResponse;
 use super::state::AppState;
 
 /// 404 used by every gated handler while `[epg].enabled = false`.
-fn disabled<T>() -> ApiResponse<T> {
+fn disabled<T: Serialize>() -> ApiResponse<T> {
     ApiResponse::error_with_status(
         StatusCode::NOT_FOUND,
         "EPG feature is disabled ([epg].enabled=false)",
