@@ -208,12 +208,11 @@
 
   <!-- Channel metadata editor modal -->
   <div id="metaModal" style="display:none;position:fixed;inset:0;background:rgba(2,6,23,.72);z-index:50;align-items:center;justify-content:center">
-    <div class="panel" style="width:min(960px,96vw);margin:0;max-height:92vh;display:flex;flex-direction:column">
+    <div class="panel" style="width:min(960px,96vw);margin:0;height:80vh;display:flex;flex-direction:column">
       <h2>编辑频道信息</h2>
-      <div style="padding:14px 16px;display:grid;grid-template-columns:1fr 1fr;gap:16px 22px;overflow:auto;align-items:stretch">
-        <div style="display:flex;flex-direction:column">
-          <label style="display:block;color:#94a3b8;font-size:12px;margin:8px 0 4px">频道名称</label>
-          <input type="text" id="mName" style="width:100%">
+      <div style="flex:1;min-height:0;padding:14px 16px;display:grid;grid-template-columns:1fr 1fr;grid-template-rows:minmax(0,1fr);gap:16px 22px;overflow:hidden">
+        <div style="min-height:0;overflow-y:auto;display:flex;flex-direction:column">
+          <label style="display:block;color:#94a3b8;font-size:12px;margin:8px 0 4px">频道名称</label>          <input type="text" id="mName" style="width:100%">
           <label style="display:block;color:#94a3b8;font-size:12px;margin:8px 0 4px">分组 (group-title，留空清除)</label>
           <input type="text" id="mGroup" style="width:100%">
           <label style="display:block;color:#94a3b8;font-size:12px;margin:8px 0 4px">台标 URL (留空清除)</label>

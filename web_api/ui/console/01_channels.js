@@ -138,18 +138,6 @@
     $("metaModal").style.display = "flex";
     loadAliases(c.id);
     loadEpgToday(c.id);
-    requestAnimationFrame(alignEpgToday);
-  }
-  // Size the today-EPG box to the same bottom edge as the source URL
-  // textarea (left column sets the modal height; EPG scrolls inside).
-  function alignEpgToday() {
-    var box = $("mEpgToday"), label = $("mEpgTodayLabel"), src = $("mSources");
-    var modal = $("metaModal");
-    if (!box || !label || !src || !modal || modal.style.display !== "flex") return;
-    var srcBottom = src.getBoundingClientRect().bottom;
-    var labelBottom = label.getBoundingClientRect().bottom;
-    var h = Math.round(srcBottom - labelBottom);
-    if (h > 40) box.style.height = h + "px";
   }
   // Today EPG of a logical channel (right column of the edit modal). Resolves
   // every key (tvg-id + aliases) server-side via /api/epg/channel/:id/programs.
