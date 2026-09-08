@@ -210,34 +210,34 @@
   <div id="metaModal" style="display:none;position:fixed;inset:0;background:rgba(2,6,23,.72);z-index:50;overflow:auto;padding:24px 0">
     <div class="panel" style="width:min(960px,96vw);margin:0 auto;display:flex;flex-direction:column">
       <h2>编辑频道信息</h2>
-      <div style="position:relative;padding:14px 16px">
+      <div style="position:relative;padding:10px 16px">
         <div style="width:calc(50% - 11px)">
-          <label style="display:block;color:#94a3b8;font-size:12px;margin:8px 0 4px">频道名称</label>
+          <label style="display:block;color:#94a3b8;font-size:12px;margin:4px 0 2px">频道名称</label>
           <input type="text" id="mName" style="width:100%">
-          <label style="display:block;color:#94a3b8;font-size:12px;margin:8px 0 4px">分组 (group-title，留空清除)</label>
+          <label style="display:block;color:#94a3b8;font-size:12px;margin:4px 0 2px">分组 (group-title，留空清除)</label>
           <input type="text" id="mGroup" style="width:100%">
-          <label style="display:block;color:#94a3b8;font-size:12px;margin:8px 0 4px">台标 URL (留空清除)</label>
+          <label style="display:block;color:#94a3b8;font-size:12px;margin:4px 0 2px">台标 URL (留空清除)</label>
           <input type="text" id="mLogo" style="width:100%">
-          <label style="display:block;color:#94a3b8;font-size:12px;margin:8px 0 4px">tvg-id (留空清除)</label>
+          <label style="display:block;color:#94a3b8;font-size:12px;margin:4px 0 2px">tvg-id (留空清除)</label>
           <input type="text" id="mTvgId" style="width:100%">
-          <label style="display:block;color:#94a3b8;font-size:12px;margin:8px 0 4px">EPG 别名（provider + key，留空则不修改；manual 覆盖自动）</label>
-          <div class="row" style="gap:6px;margin:0 0 4px">
+          <label style="display:block;color:#94a3b8;font-size:12px;margin:6px 0 2px">EPG 别名（provider + key，留空则不修改；manual 覆盖自动）</label>
+          <div class="row" style="gap:6px;margin:0 0 2px">
             <input type="text" id="mEpgProvider" placeholder="provider 名" style="flex:1;min-width:90px">
             <input type="text" id="mEpgKey" placeholder="EPG key（如 tvg-id）" style="flex:2;min-width:120px">
             <button id="mEpgTest" type="button" onclick="epgTestMatchFromModal()">测试匹配</button>
           </div>
-          <div id="mEpgAliasList" class="note" style="margin:4px 0 8px"></div>
-          <label style="display:block;color:#94a3b8;font-size:12px;margin:10px 0 4px">源地址（每行一条，可增删改顺序）</label>
+          <div id="mEpgAliasList" class="note" style="margin:2px 0 6px"></div>
+          <label style="display:block;color:#94a3b8;font-size:12px;margin:6px 0 2px">源地址（每行一条，可增删改顺序）</label>
           <textarea id="mSources" style="height:150px;font-family:ui-monospace,Menlo,Consolas,monospace;width:100%;resize:vertical"></textarea>
         </div>
-        <div style="position:absolute;top:14px;bottom:14px;left:calc(50% + 11px);right:16px;display:flex;flex-direction:column;min-height:0">
-          <label id="mEpgTodayLabel" style="display:block;color:#94a3b8;font-size:12px;margin:8px 0 4px">今日 EPG（+08:00，绑定别名后可见节目）</label>
-          <div id="mEpgToday" style="flex:1 1 0;min-height:0;overflow:auto;border:1px solid #1e293b;border-radius:8px;padding:8px 10px;font-size:13px">
+        <div style="position:absolute;top:10px;bottom:10px;left:calc(50% + 11px);right:16px;display:flex;flex-direction:column;min-height:0">
+          <label id="mEpgTodayLabel" style="display:block;color:#94a3b8;font-size:12px;margin:4px 0 2px">今日 EPG（+08:00，绑定别名后可见节目）</label>
+          <div id="mEpgToday" style="flex:1 1 0;min-height:0;overflow:auto;border:1px solid #1e293b;border-radius:8px;padding:6px 10px;font-size:13px">
             <p class="note">加载中…</p>
           </div>
         </div>
       </div>
-      <div style="padding:0 16px 16px;display:flex;justify-content:flex-end">
+      <div style="padding:2px 16px 12px;display:flex;justify-content:flex-end">
         <button id="mCancel" type="button">取消</button>
         <button id="mSave" class="primary" type="button" style="margin-left:8px">保存</button>
       </div>
