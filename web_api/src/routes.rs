@@ -12,6 +12,7 @@ use axum::response::IntoResponse;
 use std::sync::Arc;
 
 use super::epg_admin;
+use super::epg_xmltv_export;
 use super::handlers;
 use super::state::AppState;
 use super::ws_console::ws_handler;
@@ -130,6 +131,9 @@ pub fn create_router(state: Arc<AppState>) -> Router {
         .route("/logos/*name", get(handlers::logo_file))
         // DIYP-compatible export C (outside /api so players can use it directly)
         .route("/epg", get(epg_admin::epg_export_c))
+        // XMLTV re-export B (gated by [epg].enabled; dirty-rebuild + 304)
+        .route("/epg.xml", get(epg_xmltv_export::epg_xml))
+        .route("/epg.xml.gz", get(epg_xmltv_export::epg_xml_gz))
         .with_state(state)
         .fallback(fallback_handler)
 }

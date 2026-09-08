@@ -2157,6 +2157,8 @@ pub async fn update_channel_meta(
                     }
                 }
             }
+            // Channel ownership changed -> export B must rebuild once.
+            super::epg_xmltv_export::mark_dirty();
         }
     }
 

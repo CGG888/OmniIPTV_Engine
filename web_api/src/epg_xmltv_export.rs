@@ -1,0 +1,165 @@
+//! Export B: XMLTV re-generation served at `/epg.xml` and `/epg.xml.gz`
+//! (EPG localization iteration 3).
+//!
+//! Serves a full XMLTV document containing **only the engine's own channels**
+//! (channels that own an EPG key: tvg-id or an alias row). The document is
+//! rebuilt at most once per data change — a `dirty` flag is raised whenever an
+//! ingest round finishes (or aliases change), and the next `/epg.xml[.gz]`
+//! request rebuilds on demand, caches the artifact in memory and answers with
+//! `Last-Modified`/304 afterwards. Rebuild never happens per request when the
+//! cache is fresh; memory caching keeps the module free of data-directory
+//! config (an on-disk artifact cache would need a `[epg]` cache dir key that
+//! does not exist yet).
+
+use axum::extract::State;
+use axum::http::{HeaderMap, StatusCode};
+use axum::response::IntoResponse;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
+
+use omni_core_logic::epg_export::{collect_export, render_xmltv, shift_date};
+
+use super::handlers::ApiResponse;
+use super::state::AppState;
+
+/// Raised after a successful ingest round (or alias edits) so the next request
+/// rebuilds the export document once.
+static EXPORT_DIRTY: AtomicBool = AtomicBool::new(true);
+
+/// A rebuilt artifact (plain + gzip bodies) cached between requests.
+struct ExportArtifact {
+    xml: Vec<u8>,
+    gz: Vec<u8>,
+    last_modified: String, // HTTP date
+    built_ms: i64,
+}
+
+static EXPORT_CACHE: OnceLock<Mutex<Option<Arc<ExportArtifact>>>> = OnceLock::new();
+
+/// Mark the export dirty (next `/epg.xml[.gz]` request rebuilds once).
+pub fn mark_dirty() {
+    EXPORT_DIRTY.store(true, Ordering::SeqCst);
+}
+
+fn cache_cell() -> &'static Mutex<Option<Arc<ExportArtifact>>> {
+    EXPORT_CACHE.get_or_init(|| Mutex::new(None))
+}
+
+/// Last calendar day of data to include (today + prefetch window).
+fn window_dates(prefetch_days: u32) -> (String, String) {
+    use omni_core_logic::epg_store::local_date;
+    let today = local_date(8 * 3600);
+    // Include "yesterday" so a programme spanning midnight into today is shown.
+    let from = shift_date(&today, -1);
+    let to = shift_date(&today, (prefetch_days.max(1)) as i64);
+    (from, to)
+}
+
+fn http_date(ms: i64) -> String {
+    use chrono::{DateTime, Utc};
+    match DateTime::<Utc>::from_timestamp(ms.div_euclid(1000), 0) {
+        Some(dt) => dt.format("%a, %d %b %Y %H:%M:%S GMT").to_string(),
+        None => String::new(),
+    }
+}
+
+/// Rebuild the XMLTV artifact from the DB if the cache is dirty/empty.
+async fn rebuild_if_needed(state: &AppState) -> Result<Arc<ExportArtifact>, String> {
+    // Fast path: clean cache exists.
+    let cached = cache_cell().lock().unwrap().clone();
+    if !EXPORT_DIRTY.load(Ordering::SeqCst) {
+        if let Some(a) = cached {
+            return Ok(a);
+        }
+    }
+
+    let (from, to) = window_dates(state.settings.epg.prefetch_days);
+    let (channels, programmes) = collect_export(&state.db, &from, &to).await?;
+
+    let xml = render_xmltv(&channels, &programmes).into_bytes();
+    // gzip (flate2 already a workspace dep, used by the scheduler decoder).
+    let gz = gzip_body(&xml)?;
+
+    let built_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0);
+    let art = Arc::new(ExportArtifact {
+        last_modified: http_date(built_ms),
+        built_ms,
+        xml,
+        gz,
+    });
+    *cache_cell().lock().unwrap() = Some(Arc::clone(&art));
+    EXPORT_DIRTY.store(false, Ordering::SeqCst);
+    Ok(art)
+}
+
+fn gzip_body(xml: &[u8]) -> Result<Vec<u8>, String> {
+    use flate2::write::GzEncoder;
+    use flate2::Compression;
+    use std::io::Write;
+    let mut enc = GzEncoder::new(Vec::new(), Compression::default());
+    enc.write_all(xml).map_err(|e| format!("gzip: {}", e))?;
+    enc.finish().map_err(|e| format!("gzip finish: {}", e))
+}
+
+/// Shared logic for `/epg.xml` and `/epg.xml.gz`.
+async fn serve_export(state: &AppState, headers: &HeaderMap, gzip: bool) -> axum::http::Response<axum::body::Body> {
+    let epg = &state.settings.epg;
+    if !epg.enabled {
+        return ApiResponse::<serde_json::Value>::error_with_status(
+            StatusCode::NOT_FOUND,
+            "EPG feature is disabled ([epg].enabled=false)",
+        )
+        .into_response();
+    }
+    let artifact = match rebuild_if_needed(state).await {
+        Ok(a) => a,
+        Err(e) => {
+            return ApiResponse::<serde_json::Value>::error(e).into_response();
+        }
+    };
+
+    // 304 when the client's If-Modified-Since >= our build time (second
+    // granularity is enough for HTTP date comparison).
+    if let Some(v) = headers.get(axum::http::header::IF_MODIFIED_SINCE) {
+        if let Ok(vs) = v.to_str() {
+            if let Ok(dt) = chrono::DateTime::parse_from_rfc2822(vs.trim()) {
+                let client_ms = dt.with_timezone(&chrono::Utc).timestamp_millis();
+                if client_ms >= artifact.built_ms {
+                    return axum::http::Response::builder()
+                        .status(StatusCode::NOT_MODIFIED)
+                        .header("Last-Modified", &artifact.last_modified)
+                        .body(axum::body::Body::empty())
+                        .unwrap();
+                }
+            }
+        }
+    }
+
+    let (body, ctype) = if gzip {
+        (artifact.gz.clone(), "application/xml".to_string())
+    } else {
+        (artifact.xml.clone(), "application/xml".to_string())
+    };
+    let mut resp = axum::http::Response::builder()
+        .status(StatusCode::OK)
+        .header("Content-Type", ctype)
+        .header("Last-Modified", &artifact.last_modified)
+        .header("Cache-Control", "no-cache");
+    if gzip {
+        resp = resp.header("Content-Encoding", "gzip");
+    }
+    resp.body(axum::body::Body::from(body)).unwrap()
+}
+
+/// GET /epg.xml — plain XMLTV export.
+pub async fn epg_xml(State(state): State<Arc<AppState>>, headers: HeaderMap) -> impl IntoResponse {
+    serve_export(&state, &headers, false).await
+}
+
+/// GET /epg.xml.gz — gzip-compressed XMLTV export.
+pub async fn epg_xml_gz(State(state): State<Arc<AppState>>, headers: HeaderMap) -> impl IntoResponse {
+    serve_export(&state, &headers, true).await
+}
