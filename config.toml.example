@@ -130,11 +130,11 @@ path = "/var/lib/omniiptv/omniiptv.db"
 max_connections = 10
 
 [epg]
-# NOTE（基本未接线）：max_levenshtein_distance 进入 EpgMatcher 配置，但
+# NOTE（部分接线）：max_levenshtein_distance 进入 EpgMatcher 配置，但
 # EpgMatcher 的模糊匹配（match_channel，含 FTS5）当前没有运行期调用方
-# （/api/epg/match 仅返回名称归一化结果；epg_cache 表从不写入）。
-# fts5_tokenizer 只被解释为“是否关闭 FTS5”（值为 off 才关闭），其值
-# （trigram/english/unicode61）不会改变任何 SQL。
+# （/api/epg/match 仅返回名称归一化结果）。
+# 迭代 1 已接线（见 AGENTS/台账）：enabled 门控、fetch_hour 调度、[epg.logo] 台标本地
+# 托管；prefetch_days/retention_days 由抓取窗口/清理任务接线（迭代 3 前仅解析）。
 # EPG matcher settings
 # enabled：EPG/台标本机化迭代总开关（additive 门控，默认关 = 解析但功能不启用；
 # 随迭代接线：关闭时新表可有、抓取任务不跑、新 REST 404/空态提示）。
@@ -144,6 +144,21 @@ max_levenshtein_distance = 5
 # FTS5 tokenizer (for Chinese: trigram, english, unicode61)
 fts5_tokenizer = "trigram"
 
+# 调度参数（迭代 1 接线；enabled=false 时调度器不启动）
+fetch_hour = 4              # 每日抓取小时（引擎本地时间，0-23）
+prefetch_days = 3           # 预取天数（随抓取窗口接线，目前仅解析）
+retention_days = 10         # epg_cache 保留天数（清理任务接线，目前仅解析）
+
+[epg.logo]
+# NOTE（接线，enabled=true 且 mode=local 时生效）：台标下载/本地托管参数；
+# mode=url 为合规开关（纯引用、不下载不落盘，/logos 与下载队列停用）。
+mode = "local"
+dir = "/var/lib/omniiptv/logos"   # 数据目录，勿落 NAND flash
+batch_concurrency = 4
+request_timeout_ms = 8000
+retry_times = 2
+max_bytes = 262144      # 单文件上限 256KB
+
 [logging]
 # Logging configuration
 level = "info"  # trace, debug, info, warn, error
@@ -152,7 +167,7 @@ format = "json"  # json, compact, pretty
 # Log directory; set to enable daily file rotation. Absent/empty => stderr only.
 dir = "/var/log/omniiptv"
 
-# NOTE（未接线）：轮转为按天（tracing_appender::rolling::daily），与大小无关；
+# NOTE（接线）：设置 dir 后按本地午夜切文件（src/log_local.rs DailyLocal）+ stderr 双写；
 # max_file_size_mb / max_files 无消费点，旧日志不会自动清理/限量。
 # Log rotation
 max_file_size_mb = 100
