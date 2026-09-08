@@ -1702,7 +1702,7 @@ async fn run_m3u_import(state: &Arc<AppState>, entries: Vec<ParsedM3uEntry>) -> 
         "duplicates_removed": removed_count,
         "total_urls": total_urls,
         "multi_source_channels": multi_source,
-        "errors": [] as Vec<String>,
+        "errors": [],
     }))
 }
 
