@@ -227,13 +227,17 @@
             <button id="mEpgTest" type="button" onclick="epgTestMatchFromModal()">测试匹配</button>
           </div>
           <div id="mEpgAliasList" class="note" style="margin:4px 0 8px"></div>
-          <label style="display:block;color:#94a3b8;font-size:12px;margin:10px 0 4px">源地址（每行一条，可增删改顺序）</label>
-          <textarea id="mSources" style="min-height:120px;flex:1;font-family:ui-monospace,Menlo,Consolas,monospace;width:100%;resize:vertical"></textarea>
+          <div style="margin-top:auto;display:flex;flex-direction:column">
+            <label style="display:block;color:#94a3b8;font-size:12px;margin:10px 0 4px">源地址（每行一条，可增删改顺序）</label>
+            <textarea id="mSources" style="height:150px;font-family:ui-monospace,Menlo,Consolas,monospace;width:100%;resize:vertical"></textarea>
+          </div>
         </div>
         <div style="display:flex;flex-direction:column">
-          <label style="display:block;color:#94a3b8;font-size:12px;margin:8px 0 4px">今日 EPG（+08:00，绑定别名后可见节目）</label>
-          <div id="mEpgToday" style="flex:1;border:1px solid #1e293b;border-radius:8px;padding:8px 10px;min-height:120px;overflow:auto;font-size:13px">
-            <p class="note">加载中…</p>
+          <div style="margin-top:auto;display:flex;flex-direction:column">
+            <label style="display:block;color:#94a3b8;font-size:12px;margin:8px 0 4px">今日 EPG（+08:00，绑定别名后可见节目）</label>
+            <div id="mEpgToday" style="height:340px;border:1px solid #1e293b;border-radius:8px;padding:8px 10px;overflow:auto;font-size:13px">
+              <p class="note">加载中…</p>
+            </div>
           </div>
         </div>
       </div>
