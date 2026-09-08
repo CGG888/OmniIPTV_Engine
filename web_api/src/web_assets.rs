@@ -37,6 +37,9 @@ pub const CONSOLE_JS: &str = concat!(
     include_str!("../ui/console/06_refresh.js"),
     include_str!("../ui/console/07_player.js"),
     include_str!("../ui/console/08_boot.js"),
+    // EPG/logos pane helpers - appended AFTER the IIFE (top-level global scope,
+    // deliberately not inside the 00-08 closure).
+    include_str!("../ui/console/09_epg.js"),
 );
 
 /// Serve one embedded asset (or the assembled console script), or 404 when the

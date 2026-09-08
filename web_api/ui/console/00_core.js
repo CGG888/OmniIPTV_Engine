@@ -67,7 +67,7 @@
   }
 
   // ---------- tabs (URL-hash state: refresh / deep-link / back restore the tab) ----------
-  var TAB_NAMES = ["overview", "channels", "settings"];
+  var TAB_NAMES = ["overview", "channels", "settings", "epg"];
   // Legacy deep links: the standalone M3U 导入 tab was folded into 频道管理.
   var TAB_ALIAS = { "import": "channels" };
   var booted = false;
@@ -90,6 +90,7 @@
     // Lazy-load the pane just shown; every pane refreshes only while visible.
     if (name === "channels") renderChannels();
     if (name === "settings") loadSettingsUI();
+    if (name === "epg") renderEpgUI();
     if (name === "overview" && booted) loadDiag();
   }
   var tabs = document.querySelectorAll(".tab");

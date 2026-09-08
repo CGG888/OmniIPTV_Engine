@@ -70,6 +70,7 @@
     <button class="tab active" data-tab="overview" type="button">总览</button>
     <button class="tab" data-tab="channels" type="button">频道管理</button>
     <button class="tab" data-tab="settings" type="button">设置</button>
+    <button class="tab" data-tab="epg" type="button">EPG / 台标</button>
   </nav>
 
   <!-- ============ Overview ============ -->
@@ -483,6 +484,15 @@
         标记“仅解析/未接线”的键不改变行为，修改文件后需重启进程生效。数据来自 GET /api/config。</p>
     </div>
   </div>
+
+  <!-- ============ EPG / Logos ============ -->
+  <section class="pane" id="pane-epg">
+    <div class="row" style="padding:12px 16px;gap:12px;flex-wrap:wrap">
+      <span class="note">EPG 抓取 / Provider / 台标状态（[epg].enabled 门控）</span>
+      <button id="epgRefresh" type="button">刷新</button>
+    </div>
+    <div id="epgBody"><p class="note">加载中…</p></div>
+  </section>
 
   <footer>OmniIPTV Engine 控制台 · 数据来自 /api/diag 与 /api/import、/api/channels</footer>
 </div>
