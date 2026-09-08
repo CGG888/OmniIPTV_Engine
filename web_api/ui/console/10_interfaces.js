@@ -125,10 +125,11 @@ function ifBuild(cfg, set, logos, epgOn, lgOn) {
     ifBtn("copy", ifUrl("/epg.xml")) + ifBtn("open", ifUrl("/epg.xml"))));
   out.push(ifRow("XMLTV Gzip", "/epg.xml.gz", "gzip 压缩的 XMLTV，弱设备更省流量", epgBadge,
     ifBtn("copy", ifUrl("/epg.xml.gz")) + ifBtn("open", ifUrl("/epg.xml.gz"))));
-  out.push(ifRow("DIYP 节目查询", "/epg?ch=频道名&date=YYYY-MM-DD", "DIYP/百川兼容单频道节目（缺省日期 = 今天，+08:00）", epgBadge,
-    ifBtn("copy", ifUrl("/epg?ch=频道名&date=YYYY-MM-DD"))));
+  out.push(ifRow("DIYP 节目查询", "/epg?ch=频道名&date=YYYY-MM-DD", "DIYP/百川 逐频道取当日节目（date 可省=今天，+08:00）；<b>超级直播类</b>用 ?channel=频道名；<b>TVBox 类</b>填模板 …/epg?ch={name}&date={date}", epgBadge,
+    ifBtn("copy", ifUrl("/epg?ch=频道名&date=YYYY-MM-DD"), "复制 ch") + ifBtn("copy", ifUrl("/epg?channel=频道名"), "复制 channel")));
   out.push("</tbody></table>");
-  out.push('<p class="note" style="padding:2px 2px 12px">以上 3 个出口沿用现有实现，仅作展示与地址复制；抓取数据为空/未启用时返回 404。</p></div>');
+  out.push('<p class="note" style="padding:2px 2px 12px">DIYP/百川/DIYP影音：EPG 地址填 ' + ifEsc("/epg") + '（客户端自动逐频道加 ?ch=&date=）；超级直播：填带 ' + ifEsc("?channel=") +
+    ' 的地址；TVBox/影视壳：epg 字段填 ' + ifEsc("/epg?ch={name}&date={date}") + '；标准播放器走 /epg.xml(.gz)。抓取数据为空/未启用时返回 404。</p></div>');
 
   out.push('<div class="panel"><h2>台标（本地托管） <span class="count">M3U 完整版的 tvg-logo 自动引用</span></h2>');
   out.push('<table class="tbl"><tbody>');

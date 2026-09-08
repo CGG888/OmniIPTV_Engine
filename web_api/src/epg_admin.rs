@@ -460,12 +460,19 @@ pub async fn epg_export_c(
     if !state.settings.epg.enabled {
         return disabled::<Value>().into_response();
     }
-    let ch = match params.get("ch").map(|s| s.trim()).filter(|s| !s.is_empty()) {
+    // `ch` is the canonical DIYP/百川 parameter; `channel` is accepted as an
+    // alias so 超级直播-style clients (which send `?channel=…`) also work.
+    let ch = match params
+        .get("ch")
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+        .or_else(|| params.get("channel").map(|s| s.trim()).filter(|s| !s.is_empty()))
+    {
         Some(c) => c.to_string(),
         None => {
             return ApiResponse::<Value>::error_with_status(
                 StatusCode::BAD_REQUEST,
-                "Missing 'ch' parameter",
+                "Missing 'ch' / 'channel' parameter",
             )
             .into_response();
         }
