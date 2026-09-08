@@ -39,28 +39,48 @@ function epgDisabledPane(msg) {
 // ---- P4 logo list client state (kept across re-renders) ----
 var epgLogosAll = [];      // full row snapshot (refreshed on each pane render)
 var epgLogoLimit = 10;     // rows per page: 10 | 50 | 100 | 1e9 ("all")
-var epgLogoFilter = "all"; // status filter: all | ok | missing | retry | pending
+var epgLogoFilter = "all"; // status filter: all | ok | missing | retry | pending | no_url
+var epgLogoPage = 1;       // 1-based page of the filtered list
 
-function epgLogoLimitSet(v) {
-  epgLogoLimit = (String(v) === "all") ? 1e9 : (parseInt(v, 10) || 10);
+function epgLogoPages(listLen) {
+  if (epgLogoLimit >= 1e9) return 1;
+  return Math.max(1, Math.ceil(listLen / epgLogoLimit));
+}
+function epgLogoNav(delta) {
+  var list = epgLogoFiltered();
+  var pages = epgLogoPages(list.length);
+  epgLogoPage = Math.min(pages, Math.max(1, epgLogoPage + delta));
   epgLogosRender();
 }
-function epgLogoFilterSet(v) {
-  epgLogoFilter = String(v || "all");
-  epgLogosRender();
-}
-function epgLogosRender() {
-  var box = document.getElementById("epgLogoBox");
-  if (!box) return;
+function epgLogoFiltered() {
   function match(r) {
     if (epgLogoFilter === "all") return true;
     if (epgLogoFilter === "no_url") return !r.has_url;
     return !!r.has_url && (r.status || "") === epgLogoFilter;
   }
-  var list = epgLogosAll.filter(match);
-  var shown = list.slice(0, epgLogoLimit);
+  return epgLogosAll.filter(match);
+}
+function epgLogoLimitSet(v) {
+  epgLogoLimit = (String(v) === "all") ? 1e9 : (parseInt(v, 10) || 10);
+  epgLogoPage = 1;
+  epgLogosRender();
+}
+function epgLogoFilterSet(v) {
+  epgLogoFilter = String(v || "all");
+  epgLogoPage = 1;
+  epgLogosRender();
+}
+function epgLogosRender() {
+  var box = document.getElementById("epgLogoBox");
+  if (!box) return;
+  var list = epgLogoFiltered();
+  var pages = epgLogoPages(list.length);
+  if (epgLogoPage > pages) epgLogoPage = pages;
+  var start = (epgLogoPage - 1) * (epgLogoLimit >= 1e9 ? list.length : epgLogoLimit);
+  var shown = list.slice(start, start + (epgLogoLimit >= 1e9 ? list.length : epgLogoLimit));
   if (!shown.length) {
     box.innerHTML = '<p class="note" style="margin:6px 10px">无匹配行。</p>';
+    if (epgLogoPagerSync) epgLogoPagerSync(0, 1);
     return;
   }
   var hh = ['<table class="tbl"><thead><tr><th>#</th><th>频道</th><th>key</th><th>状态</th><th>大小</th><th>错误</th></tr></thead><tbody>'];
@@ -73,8 +93,34 @@ function epgLogosRender() {
       "</td><td>" + epgEsc(r.err || "") + "</td></tr>");
   });
   hh.push("</tbody></table>");
-  var cap = epgLogoLimit >= 1e9 ? "全部" : "前 " + epgLogoLimit;
-  box.innerHTML = hh.join("") + '<p class="note">共 ' + list.length + " 行（过滤后）· 显示" + cap + "。</p>";
+  box.innerHTML = hh.join("");
+  if (epgLogoPagerSync) epgLogoPagerSync(list.length, pages);
+}
+
+// Pager row under the logo table (kept in sync with the rendered page).
+var epgLogoPagerSync = null;
+function epgLogoBindPager() {
+  var pager = document.getElementById("epgLogoPager");
+  if (!pager) return;
+  epgLogoPagerSync = function (total, pages) {
+    if (!pager) return;
+    if (!total) {
+      pager.innerHTML = "";
+      return;
+    }
+    var prev = epgLogoPage > 1
+      ? '<button type="button" onclick="epgLogoNav(-1)">上一页</button>'
+      : '<button type="button" disabled>上一页</button>';
+    var next = epgLogoPage < pages
+      ? '<button type="button" onclick="epgLogoNav(1)">下一页</button>'
+      : '<button type="button" disabled>下一页</button>';
+    var pageTxt = epgLogoLimit >= 1e9
+      ? "全部"
+      : "第 " + epgLogoPage + " / " + pages + " 页";
+    pager.innerHTML = prev + " " + pageTxt + " " + next +
+      ' <span class="note" style="font-size:12px">共 ' + total + " 行</span>";
+  };
+  epgLogosRender();
 }
 
 // ---- P0 top stats (from /api/epg/summary) ----
@@ -86,18 +132,31 @@ function epgStatsLoad() {
     if (!j || j.success !== true) { box.innerHTML = ""; return; }
     var d = j.data || {};
     var ch = d.channels || {}, lg = d.logos || {}, ew = d.epg || {};
-    var winTxt = (ew.min_date || "-") + " ~ " + (ew.max_date || "-") +
-      "（前 " + (ew.days_before || 0) + " 天 / 后 " + (ew.days_after || 0) + " 天 · 共 " +
-      (ew.distinct_days || 0) + " 天）";
-    box.innerHTML =
-      '<div class="row" style="gap:18px;flex-wrap:wrap;margin:0">' +
-      '<span><span class="badge b-green">EPG ' + (ch.with_epg || 0) + "</span> " +
-      '<span class="badge b-gray">无EPG ' + (ch.no_epg || 0) + "</span> 频道共 " + (ch.total || 0) + "</span>" +
-      '<span><span class="badge b-green">台标 ' + (lg.ok || 0) + "</span> " +
+    var noWin = !(ew.min_date && ew.max_date);
+    var winMain = noWin ? "—" : (ew.min_date + " ~ " + ew.max_date);
+    var winSub = noWin
+      ? "暂无可统计的节目数据"
+      : "前 " + (ew.days_before || 0) + " 天 / 后 " + (ew.days_after || 0) + " 天 · 覆盖 " + (ew.distinct_days || 0) + " 天";
+    function card(title, main, sub, mainSize) {
+      var fs = mainSize || 24;
+      return '<div style="flex:1 1 200px;min-width:190px;background:#0b1526;border:1px solid #1e293b;' +
+        'border-radius:10px;padding:10px 14px">' +
+        '<div style="color:#64748b;font-size:12px;margin-bottom:6px">' + title + "</div>" +
+        '<div style="font-size:' + fs + 'px;font-weight:700;line-height:1.15">' + main + "</div>" +
+        '<div style="color:#94a3b8;font-size:12px;margin-top:4px">' + sub + "</div></div>";
+    }
+    var card1 = card("EPG 频道",
+      '<span style="color:#4ade80">' + (ch.with_epg || 0) + "</span>" +
+      ' <span style="color:#475569;font-size:14px">/ 共 ' + (ch.total || 0) + "</span>",
+      '<span class="badge b-gray">无EPG ' + (ch.no_epg || 0) + "</span>");
+    var card2 = card("台标（本地）",
+      '<span style="color:#4ade80">' + (lg.ok || 0) + "</span>" +
+      ' <span style="color:#475569;font-size:14px">/ 有URL ' + (lg.url_total || 0) + "</span>",
       '<span class="badge b-amber">待处理 ' + (lg.pending || 0) + "</span> " +
-      '<span class="badge b-gray">无URL ' + (lg.no_url || 0) + "</span>（有URL " + (lg.url_total || 0) + "）</span>" +
-      '<span style="color:#94a3b8;font-size:12px">数据窗口：' + epgEsc(winTxt) + "</span>" +
-      "</div>";
+      '<span class="badge b-gray">无URL ' + (lg.no_url || 0) + "</span>");
+    var card3 = card("EPG 数据窗口", epgEsc(winMain), epgEsc(winSub), noWin ? 22 : 15);
+    box.innerHTML = '<div style="display:flex;gap:12px;flex-wrap:wrap;align-items:stretch">' +
+      card1 + card2 + card3 + "</div>";
   }).catch(function () { box.innerHTML = ""; });
 }
 
@@ -122,7 +181,7 @@ function renderEpgUI() {
       }
       body.innerHTML = epgPanes(st.data || {}, lg.data || {});
       epgStatsLoad();
-      epgLogosRender();
+      epgLogoBindPager();
       epgCoverageLoad();
       if (__epgPendingName) {
         var inp = document.getElementById("epgProbeName");
@@ -130,13 +189,22 @@ function renderEpgUI() {
           inp.value = __epgPendingName;
           __epgPendingName = null;
           // Bring the probe/match panel into view (channel row EPG button
-          // jumps here), flash its border, then run the probe.
-          var pan = document.getElementById("epgPanelDebug");
-          if (pan) {
-            pan.scrollIntoView({ behavior: "smooth", block: "start" });
-            pan.style.outline = "2px solid #38bdf8";
-            setTimeout(function () { pan.style.outline = ""; }, 1800);
+          // jumps here), flash its border, then run the probe. The stats /
+          // coverage panels load async above/below and shift layout, so the
+          // scroll is repeated once the page has settled.
+          function scrollToDebug(pan) {
+            if (pan) {
+              pan.scrollIntoView({ behavior: "smooth", block: "start" });
+              pan.style.outline = "2px solid #38bdf8";
+            }
           }
+          var pan0 = document.getElementById("epgPanelDebug");
+          scrollToDebug(pan0);
+          setTimeout(function () {
+            var pan = document.getElementById("epgPanelDebug");
+            scrollToDebug(pan);
+            if (pan) setTimeout(function () { pan.style.outline = ""; }, 1600);
+          }, 800);
           epgProbeRun();
         }
       }
@@ -227,8 +295,9 @@ function epgPanes(st, lg) {
     }).join("") +
     "</select></label>" +
     epgAct("补抓缺失", "epgRefetch(false)") + epgAct("全部重抓", "epgRefetch(true)") + "</div>");
-  h.push('<div style="max-height:380px;overflow:auto;border:1px solid #1e293b;border-radius:8px">' +
+  h.push('<div style="max-height:340px;overflow:auto;border:1px solid #1e293b;border-radius:8px">' +
     '<div id="epgLogoBox"></div></div>');
+  h.push('<div id="epgLogoPager" style="padding:8px 2px 0;display:flex;gap:6px;align-items:center;flex-wrap:wrap"></div>');
   h.push("</div></div>");
   // ---- P3 programme debug / match-test / one-click bind ----
   h.push('<div class="panel" id="epgPanelDebug"><h2>节目调试 / 匹配测试</h2><div style="padding:10px 16px">');
