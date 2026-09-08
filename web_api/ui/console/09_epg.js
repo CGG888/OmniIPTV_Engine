@@ -56,6 +56,7 @@ function renderEpgUI() {
         return;
       }
       body.innerHTML = epgPanes(st.data || {}, lg.data || {});
+      epgCoverageLoad();
     }).catch(function () { body.innerHTML = epgDisabledPane("网络错误"); });
   }).catch(function () { body.innerHTML = epgDisabledPane("网络错误"); });
 }
@@ -144,9 +145,10 @@ function epgPanes(st, lg) {
     "</div>" +
     '<div id="epgProbeOut"><p class="note">输入频道名点「匹配/查询」：显示候选 → 「查节目」看出口 A 时间轴，「绑定」写 manual 别名到频道。</p></div>' +
     "</div></div>");
+  // ---- P5 coverage summary (read-only; group-jump lands later) ----
+  h.push('<div class="panel"><h2>覆盖统计</h2><div id="epgCov" style="padding:10px 16px"><p class="note">加载中…</p></div></div>');
   return h.join("");
 }
-
 // ---- P2 actions ----
 function epgAddProvider() {
   var name = (document.getElementById("epgNewName") || {}).value || "";
@@ -176,6 +178,24 @@ function epgCancel() {
 }
 function epgRefetch(refreshAll) {
   epgCall("/api/epg/logos/refetch", "POST", { refresh_all: !!refreshAll });
+}
+
+// ---- P5 coverage summary ----
+function epgCoverageLoad() {
+  var box = document.getElementById("epgCov");
+  if (!box) return;
+  epgGet("/api/epg/coverage").then(function (j) {
+    if (!j || j.success !== true) { box.innerHTML = ""; return; }
+    var groups = j.data.groups || [];
+    if (!groups.length) { box.innerHTML = '<p class="note">暂无频道分组数据。</p>'; return; }
+    var hh = ['<table class="tbl"><thead><tr><th>分组</th><th>频道</th><th>有EPG</th><th>无EPG</th><th>台标ok</th><th>有台标URL</th></tr></thead><tbody>'];
+    groups.forEach(function (g) {
+      hh.push("<tr><td>" + epgEsc(g.group || "(未分组)") + "</td><td>" + g.total + "</td><td>" +
+        g.with_epg + "</td><td>" + g.no_epg + "</td><td>" + g.logo_ok + "</td><td>" + g.logo_url + "</td></tr>");
+    });
+    hh.push("</tbody></table>");
+    box.innerHTML = hh.join("");
+  }).catch(function () { box.innerHTML = ""; });
 }
 
 // ---- P3 helpers (candidate list cached for number-based actions) ----
