@@ -50,6 +50,9 @@ async fn daily_loop(state: Arc<AppState>, hour: u32) {
             Ok(()) => state.epg_runtime.touch_daily().await,
             Err(e) => tracing::warn!("epg daily round skipped: {}", e),
         }
+        // Retention runs on the same daily pass regardless of fetch outcome
+        // (keeps the cache bounded even when an upstream fetch fails).
+        super::epg_retention::run_retention(state.clone()).await;
     }
 }
 
