@@ -130,13 +130,24 @@ async fn fetch_one(state: &Arc<AppState>, number: i64, name: String, url: String
     record_fail(state, number, &key, &url, &last_err).await
 }
 
-fn is_image_magic(bytes: &[u8]) -> bool {
+/// Content type by magic bytes: PNG / JPEG / WebP.
+pub fn sniff_content_type(bytes: &[u8]) -> Option<&'static str> {
     if bytes.len() < 12 {
-        return false;
+        return None;
     }
-    bytes.starts_with(b"\x89PNG\r\n\x1a\n")
-        || (bytes[0] == 0xFF && bytes[1] == 0xD8 && bytes[2] == 0xFF)
-        || (bytes.starts_with(b"RIFF") && &bytes[8..12] == b"WEBP")
+    if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
+        Some("image/png")
+    } else if bytes[0] == 0xFF && bytes[1] == 0xD8 && bytes[2] == 0xFF {
+        Some("image/jpeg")
+    } else if bytes.starts_with(b"RIFF") && &bytes[8..12] == b"WEBP" {
+        Some("image/webp")
+    } else {
+        None
+    }
+}
+
+fn is_image_magic(bytes: &[u8]) -> bool {
+    sniff_content_type(bytes).is_some()
 }
 
 async fn save_file(

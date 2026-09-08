@@ -2059,6 +2059,41 @@ pub async fn get_console_page() -> impl IntoResponse {
     web_assets::file("console/index.html")
 }
 
+/// GET /logos/:name - serve one locally hosted logo file with a long cache
+/// header. Only exact sanitized keys are served (no path traversal); inert
+/// (404) unless `[epg].enabled` is on in `local` logo mode.
+pub async fn logo_file(
+    State(state): State<Arc<AppState>>,
+    Path(name): Path<String>,
+) -> axum::http::Response<axum::body::Body> {
+    fn done(status: StatusCode) -> axum::http::Response<axum::body::Body> {
+        axum::http::Response::builder()
+            .status(status)
+            .body(axum::body::Body::empty())
+            .unwrap()
+    }
+    let epg = &state.settings.epg;
+    if !epg.enabled || epg.logo.mode != "local" {
+        return done(StatusCode::NOT_FOUND);
+    }
+    match omni_core_logic::logo_store::sanitize_std_key(&name) {
+        Some(k) if k == name => {}
+        _ => return done(StatusCode::NOT_FOUND),
+    }
+    let path = std::path::Path::new(&epg.logo.dir).join(&name);
+    let bytes = match std::fs::read(&path) {
+        Ok(b) => b,
+        Err(_) => return done(StatusCode::NOT_FOUND),
+    };
+    let ctype = super::logo_download::sniff_content_type(&bytes).unwrap_or("application/octet-stream");
+    axum::http::Response::builder()
+        .status(StatusCode::OK)
+        .header("Content-Type", ctype)
+        .header("Cache-Control", "public, max-age=604800")
+        .body(axum::body::Body::from(bytes))
+        .unwrap()
+}
+
 /// GET /api/config - Read-only summary of the *effective* engine configuration.
 ///
 /// Returns the values actually in effect (loaded from config.toml at startup).

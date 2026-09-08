@@ -86,6 +86,8 @@ pub fn create_router(state: Arc<AppState>) -> Router {
         .route("/epg/admin/providers/:id/test", post(epg_admin::provider_test))
         .route("/epg/admin/fetch", post(epg_admin::fetch_start))
         .route("/epg/admin/fetch/cancel", post(epg_admin::fetch_cancel))
+        .route("/epg/logos/status", get(epg_admin::logos_status))
+        .route("/epg/logos/refetch", post(epg_admin::logos_refetch))
         // M3U Import
         .route("/import/m3u", post(handlers::import_m3u))
         .route("/import/m3u/url", get(handlers::import_m3u_from_url))
@@ -116,6 +118,8 @@ pub fn create_router(state: Arc<AppState>) -> Router {
         .route("/rtsp/*addr", get(handlers::rtsp_proxy))
         // HTTP proxy
         .route("/http/*addr", get(handlers::http_proxy))
+        // Locally hosted channel logos (EPG/logos local mode; 404 when dormant)
+        .route("/logos/*name", get(handlers::logo_file))
         .with_state(state)
         .fallback(fallback_handler)
 }

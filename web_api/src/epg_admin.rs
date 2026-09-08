@@ -14,9 +14,11 @@ use serde_json::{json, Value};
 use std::sync::Arc;
 
 use omni_core_logic::epg_store::{self, EpgProvider, EpgProviderInput};
+use omni_core_logic::logo_store;
 
 use super::epg_scheduler;
 use super::handlers::ApiResponse;
+use super::logo_download;
 use super::state::AppState;
 
 /// 404 used by every gated handler while `[epg].enabled = false`.
@@ -216,4 +218,35 @@ pub async fn fetch_cancel(State(state): State<Arc<AppState>>) -> impl IntoRespon
     }
     let cancelled = epg_scheduler::cancel_fetch(&state).await;
     ApiResponse::success(json!({ "cancelled": cancelled })).into_response()
+}
+
+/// GET /api/epg/logos/status - logo registry list + current config.
+pub async fn logos_status(State(state): State<Arc<AppState>>) -> impl IntoResponse {
+    if !state.settings.epg.enabled {
+        return disabled::<Value>().into_response();
+    }
+    match logo_store::registry_rows(&state.db).await {
+        Ok(rows) => ApiResponse::success(json!({
+            "enabled": state.settings.epg.enabled,
+            "mode": state.settings.epg.logo.mode,
+            "dir": state.settings.epg.logo.dir,
+            "rows": rows,
+        }))
+        .into_response(),
+        Err(e) => ApiResponse::<Value>::error(e.to_string()).into_response(),
+    }
+}
+
+/// POST /api/epg/logos/refetch - enqueue a logo pass (`refresh_all` optional).
+pub async fn logos_refetch(
+    State(state): State<Arc<AppState>>,
+    Json(payload): Json<Value>,
+) -> impl IntoResponse {
+    if !state.settings.epg.enabled || state.settings.epg.logo.mode != "local" {
+        return disabled::<Value>().into_response();
+    }
+    let refresh_all = payload.get("refresh_all").and_then(|v| v.as_bool()).unwrap_or(false);
+    let started = logo_download::request_refetch(state, refresh_all);
+    ApiResponse::success(json!({ "started": started, "refresh_all": refresh_all }))
+        .into_response()
 }
