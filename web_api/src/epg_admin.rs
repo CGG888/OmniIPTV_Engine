@@ -256,6 +256,78 @@ pub async fn epg_program(
     }
 }
 
+/// GET /api/epg/debug/match?name=<channel>&threshold=<dist> - P3 match-test
+/// tool: score every engine channel against the query (normalized
+/// Levenshtein), return candidates within `threshold` (default 5).
+pub async fn epg_debug_match(
+    State(state): State<Arc<AppState>>,
+    Query(params): Query<HashMap<String, String>>,
+) -> impl IntoResponse {
+    if !state.settings.epg.enabled {
+        return disabled::<Value>().into_response();
+    }
+    let name = match params.get("name").map(|s| s.trim()).filter(|s| !s.is_empty()) {
+        Some(n) => n.to_string(),
+        None => {
+            return ApiResponse::<Value>::error_with_status(
+                StatusCode::BAD_REQUEST,
+                "Missing 'name' parameter",
+            )
+            .into_response();
+        }
+    };
+    let threshold: usize = params
+        .get("threshold")
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(5)
+        .min(50);
+
+    let rows: Vec<(i64, String, Option<String>)> = match sqlx::query_as(
+        "SELECT number, name, epg_channel_id FROM logical_channels ORDER BY number",
+    )
+    .fetch_all(&state.db)
+    .await
+    {
+        Ok(r) => r,
+        Err(e) => {
+            return ApiResponse::<Value>::error(format!("match query failed: {}", e))
+                .into_response()
+        }
+    };
+
+    let query_norm = omni_core_logic::epg_matcher::normalize_text(&name);
+    let mut hits: Vec<Value> = Vec::new();
+    for (number, ch_name, tvg) in rows {
+        let norm = omni_core_logic::epg_matcher::normalize_text(&ch_name);
+        let dist = omni_core_logic::epg_matcher::levenshtein_distance(&query_norm, &norm);
+        if dist <= threshold {
+            let conf = if dist == 0 {
+                1.0
+            } else {
+                1.0 - (dist as f64 / (threshold as f64 + 1.0))
+            };
+            hits.push(json!({
+                "number": number,
+                "name": ch_name,
+                "tvg_id": tvg,
+                "distance": dist,
+                "confidence": conf,
+            }));
+        }
+    }
+    hits.sort_by(|a, b| {
+        let da = a.get("distance").and_then(|v| v.as_i64()).unwrap_or(0);
+        let db = b.get("distance").and_then(|v| v.as_i64()).unwrap_or(0);
+        da.cmp(&db)
+    });
+    ApiResponse::success(json!({
+        "query": name,
+        "threshold": threshold,
+        "candidates": hits.iter().take(20).collect::<Vec<_>>(),
+    }))
+    .into_response()
+}
+
 /// GET /api/epg/logos/status - logo registry list + current config.
 pub async fn logos_status(State(state): State<Arc<AppState>>) -> impl IntoResponse {
     if !state.settings.epg.enabled {
