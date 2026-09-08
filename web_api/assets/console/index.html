@@ -207,11 +207,11 @@
   </section>
 
   <!-- Channel metadata editor modal -->
-  <div id="metaModal" style="display:none;position:fixed;inset:0;background:rgba(2,6,23,.72);z-index:50;align-items:center;justify-content:center">
-    <div class="panel" style="width:min(960px,96vw);margin:0;height:80vh;display:flex;flex-direction:column">
+  <div id="metaModal" style="display:none;position:fixed;inset:0;background:rgba(2,6,23,.72);z-index:50;overflow:auto;padding:24px 0">
+    <div class="panel" style="width:min(960px,96vw);margin:0 auto;display:flex;flex-direction:column">
       <h2>编辑频道信息</h2>
-      <div style="flex:1 1 0;min-height:0;padding:14px 16px;display:flex;gap:22px">
-        <div style="flex:1 1 0;min-width:0;min-height:0;overflow-y:auto;padding-right:4px">
+      <div style="position:relative;padding:14px 16px">
+        <div style="width:calc(50% - 11px)">
           <label style="display:block;color:#94a3b8;font-size:12px;margin:8px 0 4px">频道名称</label>
           <input type="text" id="mName" style="width:100%">
           <label style="display:block;color:#94a3b8;font-size:12px;margin:8px 0 4px">分组 (group-title，留空清除)</label>
@@ -230,7 +230,7 @@
           <label style="display:block;color:#94a3b8;font-size:12px;margin:10px 0 4px">源地址（每行一条，可增删改顺序）</label>
           <textarea id="mSources" style="height:150px;font-family:ui-monospace,Menlo,Consolas,monospace;width:100%;resize:vertical"></textarea>
         </div>
-        <div style="flex:1 1 0;min-width:0;min-height:0;display:flex;flex-direction:column">
+        <div style="position:absolute;top:14px;bottom:14px;left:calc(50% + 11px);right:16px;display:flex;flex-direction:column;min-height:0">
           <label id="mEpgTodayLabel" style="display:block;color:#94a3b8;font-size:12px;margin:8px 0 4px">今日 EPG（+08:00，绑定别名后可见节目）</label>
           <div id="mEpgToday" style="flex:1 1 0;min-height:0;overflow:auto;border:1px solid #1e293b;border-radius:8px;padding:8px 10px;font-size:13px">
             <p class="note">加载中…</p>
