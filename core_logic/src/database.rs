@@ -203,6 +203,92 @@ pub async fn run_migrations(pool: &Pool<Sqlite>) -> Result<(), sqlx::Error> {
     .execute(pool)
     .await?;
 
+    // EPG/localization schema (iteration 1, additive & dormant until
+    // `[epg].enabled` is on): provider/date columns on epg_cache for
+    // multi-source bookkeeping and the per-(channel_id, provider, start_time)
+    // uniqueness that backs the idempotent batch upsert; plus the runtime
+    // provider registry, the manual/auto alias table and the logo registry.
+    // Guarded ALTERs keep pre-existing databases booting (epg_cache is never
+    // written today, so the unique index cannot hit legacy duplicates).
+    let epg_cols: Vec<String> = sqlx::query_scalar::<_, String>(
+        "SELECT name FROM pragma_table_info('epg_cache')",
+    )
+    .fetch_all(pool)
+    .await
+    .unwrap_or_default();
+    for (col, decl) in [("provider", "TEXT"), ("date", "TEXT")] {
+        if !epg_cols.iter().any(|c| c == col) {
+            let _ = sqlx::query(&format!(
+                "ALTER TABLE epg_cache ADD COLUMN {} {}",
+                col, decl
+            ))
+            .execute(pool)
+            .await;
+        }
+    }
+    sqlx::query(
+        "CREATE UNIQUE INDEX IF NOT EXISTS idx_epg_cache_dedup
+         ON epg_cache(channel_id, provider, start_time)"
+    )
+    .execute(pool)
+    .await?;
+
+    // EPG/logos data-source providers, editable at runtime (SQLite), never
+    // read from the config file.
+    sqlx::query(
+        r#"
+        CREATE TABLE IF NOT EXISTS epg_providers (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            name TEXT NOT NULL UNIQUE,
+            kind TEXT NOT NULL DEFAULT 'xmltv',
+            url TEXT NOT NULL,
+            priority INTEGER NOT NULL DEFAULT 0,
+            enabled INTEGER NOT NULL DEFAULT 1,
+            timezone TEXT,
+            updated_at INTEGER NOT NULL DEFAULT (strftime('%s', 'now'))
+        )
+        "#,
+    )
+    .execute(pool)
+    .await?;
+
+    // Channel -> upstream EPG key bindings (one channel may map to different
+    // keys per provider, e.g. 湖南卫视 vs CCTV1 sources); manual rows written
+    // by the console override matcher auto rows.
+    sqlx::query(
+        r#"
+        CREATE TABLE IF NOT EXISTS epg_aliases (
+            channel_pk INTEGER NOT NULL,
+            provider TEXT NOT NULL,
+            epg_key TEXT NOT NULL,
+            source TEXT NOT NULL DEFAULT 'auto',
+            confidence REAL,
+            at_ms INTEGER,
+            PRIMARY KEY (channel_pk, provider, epg_key)
+        )
+        "#,
+    )
+    .execute(pool)
+    .await?;
+
+    // Per-channel logo download state: avoids a stat() per request and lets
+    // the channel list join out a status badge without touching the filesystem.
+    sqlx::query(
+        r#"
+        CREATE TABLE IF NOT EXISTS logo_registry (
+            channel_pk INTEGER PRIMARY KEY,
+            std_key TEXT,
+            status TEXT NOT NULL DEFAULT 'pending',
+            src_url TEXT,
+            bytes INTEGER,
+            err TEXT,
+            at_ms INTEGER
+        )
+        "#,
+    )
+    .execute(pool)
+    .await?;
+
     // Runtime settings (key/value), e.g. toggles persisted from the console.
     sqlx::query(
         r#"
