@@ -78,6 +78,8 @@ pub fn create_router(state: Arc<AppState>) -> Router {
         // Edit-modal "today" timeline for one logical channel (gated)
         .route("/epg/channel/:number/programs", get(epg_admin::epg_channel_programs))
         .route("/epg/coverage", get(epg_admin::epg_coverage))
+        // Top-of-page summary (channels/logos/date window; gated)
+        .route("/epg/summary", get(epg_admin::epg_summary))
         .route("/epg/debug/match", get(epg_admin::epg_debug_match))
         // EPG admin namespace (gated by `[epg].enabled`; 404 while off)
         .route("/epg/admin/status", get(epg_admin::admin_status))

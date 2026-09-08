@@ -615,3 +615,138 @@ pub async fn epg_coverage(State(state): State<Arc<AppState>>) -> impl IntoRespon
         .collect();
     ApiResponse::success(json!({ "enabled": true, "groups": groups })).into_response()
 }
+
+/// Process-local short cache for the `epg_cache` date-window aggregate
+/// (MIN/MAX/COUNT DISTINCT date). Computing it scans the whole cache table,
+/// so we keep the result briefly instead of rescanning on every summary poll.
+struct EpgWindowSnapshot {
+    at: std::time::Instant,
+    min_date: Option<String>,
+    max_date: Option<String>,
+    distinct_days: i64,
+}
+
+static EPG_WINDOW_CACHE: std::sync::OnceLock<std::sync::Mutex<Option<EpgWindowSnapshot>>> =
+    std::sync::OnceLock::new();
+
+const EPG_WINDOW_TTL: std::time::Duration = std::time::Duration::from_secs(15);
+
+/// Top-of-page stats for the EPG console pane:
+/// - `channels`: total / with_epg / no_epg (same semantics as coverage:
+///   tvg-id declared OR owns an alias row);
+/// - `logos`: url_total / ok / pending(=url with non-ok registry) / no_url
+///   (no logo URL on the channel row);
+/// - `epg`: cached date window (min/max/distinct days) with offset from today
+///   (+08:00) so the UI can show "coverage from -N to +M days".
+pub async fn epg_summary(State(state): State<Arc<AppState>>) -> impl IntoResponse {
+    if !state.settings.epg.enabled {
+        return disabled::<Value>().into_response();
+    }
+
+    // One aggregate over logical_channels LEFT JOIN logo_registry (1:1 via
+    // logo_registry PK): total channels, EPG-keyed channels, channels that
+    // carry a logo URL, and how many of those downloaded OK.
+    type ChanAgg = (i64, i64, i64, i64);
+    let (total, with_epg, url_total, logo_ok) = match sqlx::query_as::<_, ChanAgg>(
+        "SELECT COUNT(*),
+                SUM(CASE WHEN (c.epg_channel_id IS NOT NULL AND length(trim(c.epg_channel_id)) > 0)
+                          OR EXISTS (SELECT 1 FROM epg_aliases a WHERE a.channel_pk = c.number)
+                         THEN 1 ELSE 0 END),
+                SUM(CASE WHEN c.logo IS NOT NULL AND length(trim(c.logo)) > 0
+                         THEN 1 ELSE 0 END),
+                SUM(CASE WHEN c.logo IS NOT NULL AND length(trim(c.logo)) > 0
+                          AND r.status = 'ok' THEN 1 ELSE 0 END)
+         FROM logical_channels c
+         LEFT JOIN logo_registry r ON r.channel_pk = c.number",
+    )
+    .fetch_one(&state.db)
+    .await
+    {
+        Ok(v) => v,
+        Err(e) => {
+            return ApiResponse::<Value>::error(format!("summary query failed: {}", e))
+                .into_response()
+        }
+    };
+
+    // Cached epg_cache date window (full-table scan; TTL 15s).
+    let now = std::time::Instant::now();
+    let cell = EPG_WINDOW_CACHE.get_or_init(|| std::sync::Mutex::new(None));
+    let (min_date, max_date, distinct_days) = {
+        let mut guard = cell.lock().unwrap();
+        let hit = guard
+            .as_ref()
+            .filter(|s| s.at.elapsed() < EPG_WINDOW_TTL)
+            .map(|s| (s.min_date.clone(), s.max_date.clone(), s.distinct_days));
+        match hit {
+            Some(v) => v,
+            None => {
+                type Win = (Option<String>, Option<String>, i64);
+                let v: Win = match sqlx::query_as(
+                    "SELECT MIN(date), MAX(date), COUNT(DISTINCT date) FROM epg_cache",
+                )
+                .fetch_one(&state.db)
+                .await
+                {
+                    Ok(v) => v,
+                    Err(e) => {
+                        return ApiResponse::<Value>::error(format!("window query failed: {}", e))
+                            .into_response()
+                    }
+                };
+                *guard = Some(EpgWindowSnapshot {
+                    at: now,
+                    min_date: v.0.clone(),
+                    max_date: v.1.clone(),
+                    distinct_days: v.2,
+                });
+                v
+            }
+        }
+    };
+
+    // Day offsets relative to today (+08:00 viewer day).
+    let (days_before, days_after) = day_offsets(min_date.as_deref(), max_date.as_deref());
+
+    ApiResponse::success(json!({
+        "enabled": true,
+        "channels": {
+            "total": total,
+            "with_epg": with_epg,
+            "no_epg": total - with_epg,
+        },
+        "logos": {
+            "url_total": url_total,
+            "ok": logo_ok,
+            "pending": url_total - logo_ok,
+            "no_url": total - url_total,
+        },
+        "epg": {
+            "min_date": min_date,
+            "max_date": max_date,
+            "distinct_days": distinct_days,
+            "days_before": days_before,
+            "days_after": days_after,
+        },
+    }))
+    .into_response()
+}
+
+/// Days between today (+08:00) and the cache window bounds.
+fn day_offsets(min_date: Option<&str>, max_date: Option<&str>) -> (i64, i64) {
+    use chrono::NaiveDate;
+    let today = omni_core_logic::epg_store::local_date(8 * 3600);
+    let today = NaiveDate::parse_from_str(&today, "%Y-%m-%d").unwrap_or_else(|_| NaiveDate::MIN);
+    let parse = |s: Option<&str>| -> Option<NaiveDate> {
+        s.and_then(|v| NaiveDate::parse_from_str(v, "%Y-%m-%d").ok())
+    };
+    let before = parse(min_date)
+        .map(|d| (today - d).num_days())
+        .unwrap_or(0)
+        .max(0);
+    let after = parse(max_date)
+        .map(|d| (d - today).num_days())
+        .unwrap_or(0)
+        .max(0);
+    (before, after)
+}

@@ -18,6 +18,9 @@ pub struct LogoRow {
     pub std_key: Option<String>,
     /// pending | ok | missing | retry (never stored: 'pending' for no row).
     pub status: String,
+    /// Whether the channel actually carries a logo URL (`logo` non-empty) —
+    /// distinguishes "no row yet / download pending" from "no logo at all".
+    pub has_url: bool,
     pub src_url: Option<String>,
     pub bytes: Option<i64>,
     pub err: Option<String>,
@@ -84,9 +87,10 @@ pub async fn upsert_registry(
 
 /// All channels with their registry state, in channel-number order.
 pub async fn registry_rows(db: &Pool<Sqlite>) -> Result<Vec<LogoRow>, String> {
-    let rows = sqlx::query_as::<_, (i64, String, Option<String>, String, Option<String>, Option<i64>, Option<String>, Option<i64>)>(
+    let rows = sqlx::query_as::<_, (i64, String, Option<String>, String, bool, Option<String>, Option<i64>, Option<String>, Option<i64>)>(
         "SELECT c.number, c.name, r.std_key,
                 COALESCE(r.status, 'pending'),
+                (c.logo IS NOT NULL AND length(trim(c.logo)) > 0),
                 r.src_url, r.bytes, r.err, r.at_ms
          FROM logical_channels c
          LEFT JOIN logo_registry r ON r.channel_pk = c.number
@@ -97,11 +101,12 @@ pub async fn registry_rows(db: &Pool<Sqlite>) -> Result<Vec<LogoRow>, String> {
     .map_err(|e| format!("failed to load logo registry: {}", e))?;
     Ok(rows
         .into_iter()
-        .map(|(number, name, std_key, status, src_url, bytes, err, at_ms)| LogoRow {
+        .map(|(number, name, std_key, status, has_url, src_url, bytes, err, at_ms)| LogoRow {
             number,
             name,
             std_key,
             status,
+            has_url,
             src_url,
             bytes,
             err,
