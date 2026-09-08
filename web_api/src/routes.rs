@@ -12,6 +12,7 @@ use axum::response::IntoResponse;
 use std::sync::Arc;
 
 use super::epg_admin;
+use super::epg_capacity;
 use super::epg_xmltv_export;
 use super::handlers;
 use super::state::AppState;
@@ -97,6 +98,10 @@ pub fn create_router(state: Arc<AppState>) -> Router {
         .route("/epg/admin/fetch/cancel", post(epg_admin::fetch_cancel))
         .route("/epg/logos/status", get(epg_admin::logos_status))
         .route("/epg/logos/refetch", post(epg_admin::logos_refetch))
+        // P6 capacity/cleanup (gated by [epg].enabled)
+        .route("/epg/capacity", get(epg_capacity::epg_capacity))
+        .route("/epg/capacity/cleanup", post(epg_capacity::epg_capacity_cleanup))
+        .route("/epg/capacity/vacuum", post(epg_capacity::epg_capacity_vacuum))
         // M3U Import
         .route("/import/m3u", post(handlers::import_m3u))
         .route("/import/m3u/url", get(handlers::import_m3u_from_url))

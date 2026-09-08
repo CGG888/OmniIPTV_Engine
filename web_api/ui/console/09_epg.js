@@ -233,6 +233,7 @@ function renderEpgUI() {
       epgStatsLoad();
       epgLogoBindPager();
       epgCoverageLoad();
+      epgCapacityLoad();
       if (__epgPendingName) {
         var inp = document.getElementById("epgProbeName");
         if (inp) {
@@ -404,6 +405,9 @@ function epgPanes(st, lg) {
   h.push('<div class="panel"><h2>覆盖统计</h2>' +
     '<div style="padding:10px 16px 0"><p class="note">按频道分组统计 EPG / 台标覆盖，行「跳转」到频道管理对应分组。</p></div>' +
     '<div id="epgCov" style="padding:0 16px;height:340px;overflow:auto"><p class="note">加载中…</p></div></div>');
+  // ---- P6 capacity / maintenance ----
+  h.push('<div class="panel" id="epgPanelCap"><h2>容量 / 维护</h2>' +
+    '<div id="epgCap" style="padding:10px 16px"><p class="note">加载中…</p></div></div>');
   return h.join("");
 }
 // ---- P2 actions ----
@@ -471,6 +475,49 @@ function epgCoverageLoad() {  var box = document.getElementById("epgCov");
     hh.push("</tbody></table>");
     box.innerHTML = hh.join("");
   }).catch(function () { box.innerHTML = ""; });
+}
+
+// ---- P6 capacity / maintenance ----
+function epgCapSize(b) {
+  if (b == null) return "-";
+  if (b < 1024) return b + " B";
+  if (b < 1024 * 1024) return (b / 1024).toFixed(1) + " KB";
+  return (b / 1024 / 1024).toFixed(2) + " MB";
+}
+function epgCapacityLoad() {
+  var box = document.getElementById("epgCap");
+  if (!box) return;
+  box.innerHTML = '<p class="note">加载中…</p>';
+  epgGet("/api/epg/capacity").then(function (j) {
+    if (!j || j.success !== true) { box.innerHTML = ""; return; }
+    var d = j.data || {};
+    var ec = d.epg_cache || {}, lg = d.logo || {}, db = d.db_file || {};
+    var win = (ec.min_date || "-") + " ~ " + (ec.max_date || "-");
+    var rows = [
+      ["EPG 缓存", ec.rows + " 行 · " + ec.keys + " 个 key · 日期 " + win],
+      ["保留天数", d.retention_days + " 天（改 config `[epg].retention_days` 后重启生效）"],
+      ["台标注册表", "总 " + lg.registry_total + " · ok " + lg.registry_ok + " · 模式 " + epgEsc(lg.mode)],
+      ["台标文件", lg.files + " 个 · " + epgCapSize(lg.bytes) + (lg.dir ? " · " + epgEsc(lg.dir) : "")],
+      ["SQLite 库", epgCapSize(db.bytes) + (db.path ? " · " + epgEsc(db.path) : "")],
+    ];
+    var hh = ['<table class="tbl"><tbody>'];
+    rows.forEach(function (r) {
+      hh.push("<tr><td style='width:120px;color:#94a3b8'>" + r[0] + "</td><td>" + epgEsc(r[1]) + "</td></tr>");
+    });
+    hh.push("</tbody></table>");
+    hh.push('<div class="row" style="gap:8px;padding-top:10px">' +
+      epgAct("手动清理", "epgCapacityCleanup()") + epgAct("VACUUM", "epgCapacityVacuum()") +
+      '<span class="note">清理 = retention + 孤儿审计；VACUUM 仅手动、不自动跑</span></div>');
+    box.innerHTML = hh.join("");
+  }).catch(function () { box.innerHTML = ""; });
+}
+function epgCapacityCleanup() {
+  if (!window.confirm("立即执行 retention + 孤儿清理？")) return;
+  epgCall("/api/epg/capacity/cleanup", "POST", {}, "清理完成");
+}
+function epgCapacityVacuum() {
+  if (!window.confirm("执行 VACUUM（压缩 SQLite，期间写操作可能阻塞）？")) return;
+  epgCall("/api/epg/capacity/vacuum", "POST", {}, "VACUUM 完成");
 }
 
 // ---- P3 helpers (candidate list cached for number-based actions) ----

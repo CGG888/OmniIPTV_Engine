@@ -9,6 +9,7 @@ pub mod routes;
 pub mod handlers;
 pub mod epg_admin;
 pub mod epg_audit;
+pub mod epg_capacity;
 pub mod epg_cleanup;
 pub mod epg_retention;
 pub mod epg_scheduler;
