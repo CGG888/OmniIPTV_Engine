@@ -122,12 +122,12 @@ async fn run_locked(state: Arc<AppState>, only: Option<i64>) {
         results.push(fetch_provider(&state, p).await);
     }
     let cancelled = state.epg_runtime.is_cancelled().await;
-    state.epg_runtime.finish(results, cancelled).await;
     // A provider round wrote (or refreshed) rows: the next /epg.xml[.gz]
     // request must rebuild the export document once (iteration-3 export B).
     if results.iter().any(|r| r.ok && (r.kept > 0 || r.changed > 0)) {
         super::epg_xmltv_export::mark_dirty();
     }
+    state.epg_runtime.finish(results, cancelled).await;
 }
 
 fn fail_result(p: &EpgProvider, error: String) -> EpgRunResult {
