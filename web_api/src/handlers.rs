@@ -1817,6 +1817,7 @@ pub async fn delete_channels_batch(
         "deleted": removed,
         "requested": ids.len(),
     }))
+    .into_response()
 }
 
 /// PATCH /api/channels/:id/meta - edit channel display metadata
