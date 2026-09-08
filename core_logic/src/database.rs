@@ -260,7 +260,14 @@ pub async fn run_migrations(pool: &Pool<Sqlite>) -> Result<(), sqlx::Error> {
     .fetch_all(pool)
     .await
     .unwrap_or_default();
-    for (col, decl) in [("etag", "TEXT"), ("last_modified", "TEXT")] {
+    for (col, decl) in [
+        ("etag", "TEXT"),
+        ("last_modified", "TEXT"),
+        // Provider failure cooldown (iteration-3 #2): epoch ms until which the
+        // auto round skips this mirror after a failed fetch (manual retries
+        // ignore it). NULL/0 = no cooldown.
+        ("cooldown_until_ms", "INTEGER"),
+    ] {
         if !prov_cols.iter().any(|c| c == col) {
             let _ = sqlx::query(&format!(
                 "ALTER TABLE epg_providers ADD COLUMN {} {}",

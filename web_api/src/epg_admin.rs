@@ -37,12 +37,40 @@ pub async fn admin_status(State(state): State<Arc<AppState>>) -> impl IntoRespon
         return disabled::<Value>().into_response();
     }
     match epg_store::list(&state.db).await {
-        Ok(providers) => ApiResponse::success(json!({
-            "enabled": state.settings.epg.enabled,
-            "job": state.epg_runtime.snapshot().await,
-            "providers": providers,
-        }))
-        .into_response(),
+        Ok(providers) => {
+            // Attach per-provider failure-cooldown deadline (iteration-3 #2).
+            let cooldown: std::collections::HashMap<i64, i64> = match sqlx::query_as(
+                "SELECT id, COALESCE(cooldown_until_ms, 0) FROM epg_providers",
+            )
+            .fetch_all(&state.db)
+            .await
+            {
+                Ok(rows) => rows.into_iter().collect(),
+                Err(_) => std::collections::HashMap::new(),
+            };
+            let provs: Vec<Value> = providers
+                .into_iter()
+                .map(|p| {
+                    json!({
+                        "id": p.id,
+                        "name": p.name,
+                        "kind": p.kind,
+                        "url": p.url,
+                        "priority": p.priority,
+                        "enabled": p.enabled,
+                        "timezone": p.timezone,
+                        "updated_at": p.updated_at,
+                        "cooldown_until_ms": cooldown.get(&p.id).copied().unwrap_or(0),
+                    })
+                })
+                .collect();
+            ApiResponse::success(json!({
+                "enabled": state.settings.epg.enabled,
+                "job": state.epg_runtime.snapshot().await,
+                "providers": provs,
+            }))
+            .into_response()
+        }
         Err(e) => ApiResponse::<Value>::error(e.to_string()).into_response(),
     }
 }

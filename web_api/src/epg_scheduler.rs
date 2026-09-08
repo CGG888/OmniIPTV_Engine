@@ -111,6 +111,25 @@ async fn run_locked(state: Arc<AppState>, only: Option<i64>) {
         }
     };
 
+    // Failure cooldown deadline per provider (iteration-3 #2): a mirror that
+    // just failed is skipped by auto rounds until the deadline; manual
+    // single-provider requests (`only`) ignore the cooldown so a retry is
+    // always possible.
+    let now = now_ms();
+    let cooldown_until: std::collections::HashMap<i64, i64> = match sqlx::query_as(
+        "SELECT id, COALESCE(cooldown_until_ms, 0) FROM epg_providers",
+    )
+    .fetch_all(&state.db)
+    .await
+    {
+        Ok(rows) => rows.into_iter().collect(),
+        Err(e) => {
+            tracing::warn!("epg round cooldown query failed: {}", e);
+            std::collections::HashMap::new()
+        }
+    };
+    const FAILURE_COOLDOWN_MS: i64 = 5 * 60 * 1000; // mirrors failover breaker (5 min)
+
     let mut results: Vec<EpgRunResult> = Vec::new();
     for p in &providers {
         if state.epg_runtime.is_cancelled().await {
@@ -123,8 +142,28 @@ async fn run_locked(state: Arc<AppState>, only: Option<i64>) {
             if p.id != id {
                 continue;
             }
+        } else if cooldown_until.get(&p.id).copied().unwrap_or(0) > now {
+            tracing::info!(
+                "epg: provider #{} ({}) in cooldown, skipped",
+                p.id,
+                p.name
+            );
+            continue;
         }
-        results.push(fetch_provider(&state, p).await);
+
+        let r = fetch_provider(&state, p).await;
+        if r.ok {
+            // Success (or 304 unchanged): clear any prior cooldown.
+            let _ = epg_store::set_provider_cooldown(&state.db, p.id, 0).await;
+        } else {
+            let _ = epg_store::set_provider_cooldown(
+                &state.db,
+                p.id,
+                now + FAILURE_COOLDOWN_MS,
+            )
+            .await;
+        }
+        results.push(r);
     }
     let cancelled = state.epg_runtime.is_cancelled().await;
     // A provider round wrote (or refreshed) rows: the next /epg.xml[.gz]

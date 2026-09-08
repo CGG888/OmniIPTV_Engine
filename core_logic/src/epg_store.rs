@@ -421,6 +421,25 @@ pub async fn save_provider_http_state(
     Ok(())
 }
 
+/// Set the failure-cooldown deadline for a provider (`until_ms` epoch ms;
+/// 0 clears an active cooldown).
+pub async fn set_provider_cooldown(
+    db: &Pool<Sqlite>,
+    id: i64,
+    until_ms: i64,
+) -> Result<(), String> {
+    sqlx::query(
+        "UPDATE epg_providers SET cooldown_until_ms = ?1, updated_at = strftime('%s','now')
+         WHERE id = ?2",
+    )
+    .bind(until_ms)
+    .bind(id)
+    .execute(db)
+    .await
+    .map_err(|e| format!("failed to set provider cooldown: {}", e))?;
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

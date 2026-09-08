@@ -338,12 +338,16 @@ function epgPanes(st, lg) {
     h.push('<table class="tbl"><thead><tr><th>#</th><th>名称</th><th>类型</th><th>URL</th><th>优先级</th><th>启用</th><th>操作</th></tr></thead><tbody>');
     provs.forEach(function (p) {
       var stb = p.enabled ? '<span class="badge b-green">on</span>' : '<span class="badge b-gray">off</span>';
+      var cd = p.cooldown_until_ms || 0;
+      var cdb = (cd > Date.now())
+        ? ' <span class="badge b-amber" title="失败冷却至 ' + new Date(cd).toLocaleTimeString() + '，自动抓取轮会跳过">冷却中</span>'
+        : "";
       var acts = "";
       acts += epgAct(p.enabled ? "停用" : "启用", "epgToggle(" + p.id + "," + (p.enabled ? "false" : "true") + ")");
       acts += epgAct("测试", "epgTest(" + p.id + ")");
       acts += epgAct("抓取", "epgFetchOne(" + p.id + ")");
       acts += epgAct("删除", "epgDel(" + p.id + ")");
-      h.push("<tr><td>" + p.id + "</td><td>" + epgEsc(p.name) + "</td><td>" + epgEsc(p.kind) +
+      h.push("<tr><td>" + p.id + "</td><td>" + epgEsc(p.name) + cdb + "</td><td>" + epgEsc(p.kind) +
         "</td><td style='word-break:break-all'>" + epgEsc(p.url) + "</td><td>" + p.priority +
         "</td><td>" + stb + "</td><td>" + acts + "</td></tr>");
     });
