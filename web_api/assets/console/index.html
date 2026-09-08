@@ -285,6 +285,15 @@
     </div>
   </div>
 
+  <!-- EPG programme timeline modal (opened from P3 节目调试 → 查节目) -->
+  <div id="epgProgModal" style="display:none;position:fixed;inset:0;background:rgba(2,6,23,.72);z-index:70;align-items:center;justify-content:center">
+    <div class="panel" style="width:min(760px,94vw);margin:0;display:flex;flex-direction:column;max-height:88vh">
+      <h2>频道节目 <span class="count" id="epgProgTitle"></span>
+        <button id="epgProgClose" type="button" title="关闭" style="flex:none">✕</button></h2>
+      <div id="epgProgBody" style="padding:10px 16px;overflow:auto"><p class="note">加载中…</p></div>
+    </div>
+  </div>
+
   <!-- ============ Settings ============ -->
   <section class="pane" id="pane-settings">
     <div class="panel">
