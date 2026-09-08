@@ -36,6 +36,71 @@ function epgDisabledPane(msg) {
     "。请启用后重启进程；新路由/表/任务在此前保持关闭。</p>";
 }
 
+// ---- P4 logo list client state (kept across re-renders) ----
+var epgLogosAll = [];      // full row snapshot (refreshed on each pane render)
+var epgLogoLimit = 10;     // rows per page: 10 | 50 | 100 | 1e9 ("all")
+var epgLogoFilter = "all"; // status filter: all | ok | missing | retry | pending
+
+function epgLogoLimitSet(v) {
+  epgLogoLimit = (String(v) === "all") ? 1e9 : (parseInt(v, 10) || 10);
+  epgLogosRender();
+}
+function epgLogoFilterSet(v) {
+  epgLogoFilter = String(v || "all");
+  epgLogosRender();
+}
+function epgLogosRender() {
+  var box = document.getElementById("epgLogoBox");
+  if (!box) return;
+  function match(r) {
+    if (epgLogoFilter === "all") return true;
+    if (epgLogoFilter === "no_url") return !r.has_url;
+    return !!r.has_url && (r.status || "") === epgLogoFilter;
+  }
+  var list = epgLogosAll.filter(match);
+  var shown = list.slice(0, epgLogoLimit);
+  if (!shown.length) {
+    box.innerHTML = '<p class="note" style="margin:6px 10px">无匹配行。</p>';
+    return;
+  }
+  var hh = ['<table class="tbl"><thead><tr><th>#</th><th>频道</th><th>key</th><th>状态</th><th>大小</th><th>错误</th></tr></thead><tbody>'];
+  shown.forEach(function (r) {
+    var st = !r.has_url
+      ? '<span class="badge b-gray">无URL</span>'
+      : epgStatusBadge(r.status);
+    hh.push("<tr><td>" + r.number + "</td><td>" + epgEsc(r.name) + "</td><td>" + epgEsc(r.std_key || "-") +
+      "</td><td>" + st + "</td><td>" + (r.bytes != null ? r.bytes : "-") +
+      "</td><td>" + epgEsc(r.err || "") + "</td></tr>");
+  });
+  hh.push("</tbody></table>");
+  var cap = epgLogoLimit >= 1e9 ? "全部" : "前 " + epgLogoLimit;
+  box.innerHTML = hh.join("") + '<p class="note">共 ' + list.length + " 行（过滤后）· 显示" + cap + "。</p>";
+}
+
+// ---- P0 top stats (from /api/epg/summary) ----
+function epgStatsLoad() {
+  var box = document.getElementById("epgStats");
+  if (!box) return;
+  box.innerHTML = '<p class="note">加载中…</p>';
+  epgGet("/api/epg/summary").then(function (j) {
+    if (!j || j.success !== true) { box.innerHTML = ""; return; }
+    var d = j.data || {};
+    var ch = d.channels || {}, lg = d.logos || {}, ew = d.epg || {};
+    var winTxt = (ew.min_date || "-") + " ~ " + (ew.max_date || "-") +
+      "（前 " + (ew.days_before || 0) + " 天 / 后 " + (ew.days_after || 0) + " 天 · 共 " +
+      (ew.distinct_days || 0) + " 天）";
+    box.innerHTML =
+      '<div class="row" style="gap:18px;flex-wrap:wrap;margin:0">' +
+      '<span><span class="badge b-green">EPG ' + (ch.with_epg || 0) + "</span> " +
+      '<span class="badge b-gray">无EPG ' + (ch.no_epg || 0) + "</span> 频道共 " + (ch.total || 0) + "</span>" +
+      '<span><span class="badge b-green">台标 ' + (lg.ok || 0) + "</span> " +
+      '<span class="badge b-amber">待处理 ' + (lg.pending || 0) + "</span> " +
+      '<span class="badge b-gray">无URL ' + (lg.no_url || 0) + "</span>（有URL " + (lg.url_total || 0) + "）</span>" +
+      '<span style="color:#94a3b8;font-size:12px">数据窗口：' + epgEsc(winTxt) + "</span>" +
+      "</div>";
+  }).catch(function () { box.innerHTML = ""; });
+}
+
 function renderEpgUI() {
   var body = document.getElementById("epgBody");
   if (!body) return;
@@ -56,10 +121,24 @@ function renderEpgUI() {
         return;
       }
       body.innerHTML = epgPanes(st.data || {}, lg.data || {});
+      epgStatsLoad();
+      epgLogosRender();
       epgCoverageLoad();
       if (__epgPendingName) {
         var inp = document.getElementById("epgProbeName");
-        if (inp) { inp.value = __epgPendingName; __epgPendingName = null; epgProbeRun(); }
+        if (inp) {
+          inp.value = __epgPendingName;
+          __epgPendingName = null;
+          // Bring the probe/match panel into view (channel row EPG button
+          // jumps here), flash its border, then run the probe.
+          var pan = document.getElementById("epgPanelDebug");
+          if (pan) {
+            pan.scrollIntoView({ behavior: "smooth", block: "start" });
+            pan.style.outline = "2px solid #38bdf8";
+            setTimeout(function () { pan.style.outline = ""; }, 1800);
+          }
+          epgProbeRun();
+        }
       }
     }).catch(function () { body.innerHTML = epgDisabledPane("网络错误"); });
   }).catch(function () { body.innerHTML = epgDisabledPane("网络错误"); });
@@ -67,10 +146,13 @@ function renderEpgUI() {
 
 function epgPanes(st, lg) {
   var h = [];
+  // ---- P0 top stats (filled by epgStatsLoad from /api/epg/summary) ----
+  h.push('<div class="panel"><h2>统计概览 <span class="count">频道 EPG / 台标 / 数据窗口</span></h2>' +
+    '<div id="epgStats" style="padding:10px 16px"><p class="note">加载中…</p></div></div>');
   // ---- P1 job state ----
   var job = st.job || {};
   var last = (job.last_results || []).slice(0, 5);
-  h.push('<div class="panel"><h2>运行状态</h2><div style="padding:10px 16px">');
+  h.push('<div class="panel" id="epgPanelJob"><h2>运行状态</h2><div style="padding:10px 16px">');
   h.push("<p>状态：<b>" + epgEsc(job.state || "idle") + "</b>" +
     (job.running_provider_id != null ? " · 仅 provider #" + job.running_provider_id : "") +
     (job.cancelled ? " · <span class='badge b-amber'>已取消</span>" : "") +
@@ -119,28 +201,37 @@ function epgPanes(st, lg) {
 
   // ---- P4 logos ----
   var rows = lg.rows || [];
-  var counts = { ok: 0, missing: 0, retry: 0, pending: 0 };
-  rows.forEach(function (r) { if (r.status) counts[r.status] = (counts[r.status] || 0) + 1; });
+  epgLogosAll = rows;
+  var counts = { ok: 0, missing: 0, retry: 0, pending: 0, no_url: 0 };
+  rows.forEach(function (r) {
+    if (!r.has_url) counts.no_url++;
+    else if (r.status) counts[r.status] = (counts[r.status] || 0) + 1;
+  });
   h.push('<div class="panel"><h2>台标（本地 ' + epgEsc(lg.dir || "-") + "，模式 " + epgEsc(lg.mode || "local") +
     "）</h2><div style='padding:10px 16px'>");
-  h.push("<p>总 " + rows.length + " · ok " + (counts.ok || 0) + " · missing " + (counts.missing || 0) +
-    " · retry " + (counts.retry || 0) + " · pending " + (counts.pending || 0) + "</p>");
-  h.push('<div class="row" style="gap:8px;padding-bottom:8px">' +
+  h.push("<p>共 " + rows.length + " 频道 · 台标URL " + (counts.ok + counts.missing + counts.retry + counts.pending) +
+    " · ok " + (counts.ok || 0) + " · 待处理 " + (counts.missing + counts.retry + counts.pending) +
+    " · 无URL " + (counts.no_url || 0) + "</p>");
+  h.push('<div class="row" style="gap:8px;flex-wrap:wrap;padding-bottom:8px">' +
+    '<label style="color:#94a3b8;font-size:12px">每页 ' +
+    '<select id="epgLogoLimitSel" onchange="epgLogoLimitSet(this.value)" style="background:#0b1526;color:#e2e8f0;border:1px solid #334155;border-radius:6px;padding:4px 6px">' +
+    '<option value="10"' + (epgLogoLimit === 10 ? " selected" : "") + '>10</option>' +
+    '<option value="50"' + (epgLogoLimit === 50 ? " selected" : "") + '>50</option>' +
+    '<option value="100"' + (epgLogoLimit === 100 ? " selected" : "") + '>100</option>' +
+    '<option value="all"' + (epgLogoLimit >= 1e9 ? " selected" : "") + '>全部</option>' +
+    "</select></label>" +
+    '<label style="color:#94a3b8;font-size:12px">状态 ' +
+    '<select id="epgLogoFilterSel" onchange="epgLogoFilterSet(this.value)" style="background:#0b1526;color:#e2e8f0;border:1px solid #334155;border-radius:6px;padding:4px 6px">' +
+    [['all', '全部'], ['ok', 'ok'], ['missing', 'missing'], ['retry', 'retry'], ['pending', 'pending'], ['no_url', '无URL']].map(function (s) {
+      return '<option value="' + s[0] + '"' + (epgLogoFilter === s[0] ? " selected" : "") + ">" + s[1] + "</option>";
+    }).join("") +
+    "</select></label>" +
     epgAct("补抓缺失", "epgRefetch(false)") + epgAct("全部重抓", "epgRefetch(true)") + "</div>");
-  var shown = rows.slice(0, 60);
-  if (shown.length) {
-    h.push('<table class="tbl"><thead><tr><th>#</th><th>频道</th><th>key</th><th>状态</th><th>大小</th><th>错误</th></tr></thead><tbody>');
-    shown.forEach(function (r) {
-      h.push("<tr><td>" + r.number + "</td><td>" + epgEsc(r.name) + "</td><td>" + epgEsc(r.std_key || "-") +
-        "</td><td>" + epgStatusBadge(r.status) + "</td><td>" + (r.bytes != null ? r.bytes : "-") +
-        "</td><td>" + epgEsc(r.err || "") + "</td></tr>");
-    });
-    h.push("</tbody></table>");
-    if (rows.length > shown.length) h.push('<p class="note">仅显示前 ' + shown.length + " 行。</p>");
-  }
+  h.push('<div style="max-height:380px;overflow:auto;border:1px solid #1e293b;border-radius:8px">' +
+    '<div id="epgLogoBox"></div></div>');
   h.push("</div></div>");
   // ---- P3 programme debug / match-test / one-click bind ----
-  h.push('<div class="panel"><h2>节目调试 / 匹配测试</h2><div style="padding:10px 16px">');
+  h.push('<div class="panel" id="epgPanelDebug"><h2>节目调试 / 匹配测试</h2><div style="padding:10px 16px">');
   h.push('<div class="row" style="gap:6px;flex-wrap:wrap;padding-bottom:8px">' +
     '<input id="epgProbeName" placeholder="频道名，如 湖南卫视" style="max-width:200px">' +
     '<input id="epgProbeDate" placeholder="YYYY-MM-DD(空=今天)" style="max-width:160px">' +
