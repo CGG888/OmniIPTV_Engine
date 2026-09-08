@@ -317,6 +317,15 @@ pub async fn get_diag(State(state): State<Arc<AppState>>) -> impl IntoResponse {
         })
         .collect();
 
+    // Per-channel logo registry status (small table; join for badge column).
+    let logo_status_by_number: HashMap<i64, String> =
+        sqlx::query_as::<_, (i64, String)>("SELECT channel_pk, status FROM logo_registry")
+            .fetch_all(&state.db)
+            .await
+            .unwrap_or_default()
+            .into_iter()
+            .collect();
+
     let channels_status: Vec<Value> = channel_status
         .iter()
         .map(|(c, cb)| {
@@ -333,6 +342,22 @@ pub async fn get_diag(State(state): State<Arc<AppState>>) -> impl IntoResponse {
                 })
                 .unwrap_or(c.active_source);
             let meta = meta_by_number.get(&(c.id as i64));
+            // Logo registry status (EPG/台标本机化徽标) + own-EPG hit flag.
+            let logo_status = logo_status_by_number
+                .get(&(c.id as i64))
+                .cloned()
+                .or_else(|| {
+                    if meta.and_then(|m| m.1.as_deref()).is_some() {
+                        Some("pending".to_string())
+                    } else {
+                        Some("none".to_string())
+                    }
+                })
+                .unwrap_or_else(|| "none".to_string());
+            let has_epg = meta
+                .and_then(|m| m.2.as_deref())
+                .map(|t| !t.trim().is_empty())
+                .unwrap_or(false);
             json!({
                 "id": c.id,
                 "name": c.name.clone(),
@@ -340,6 +365,8 @@ pub async fn get_diag(State(state): State<Arc<AppState>>) -> impl IntoResponse {
                 "group": meta.and_then(|m| m.0.clone()),
                 "logo": meta.and_then(|m| m.1.clone()),
                 "tvg_id": meta.and_then(|m| m.2.clone()),
+                "logo_status": logo_status,
+                "has_epg": has_epg,
                 "sources": c
                     .sources
                     .iter()
