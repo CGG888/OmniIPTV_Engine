@@ -17,7 +17,7 @@ use std::time::Duration;
 use flate2::read::GzDecoder;
 use omni_core_logic::epg_jobs::{EpgRunResult, EpgRuntime};
 use omni_core_logic::epg_store::{self, EpgProvider};
-use omni_core_logic::epg_xmltv::{self, XmltvProgram};
+use omni_core_logic::epg_xmltv::{self, OwnChannelMatch, XmltvProgram};
 use tokio::time::sleep;
 
 use super::state::AppState;
@@ -175,7 +175,14 @@ async fn fetch_provider(state: &Arc<AppState>, p: &EpgProvider) -> EpgRunResult 
     if outcome.not_modified {
         return unchanged_result(p);
     }
-    let own = match epg_store::own_epg_keys(&state.db, &p.name).await {
+    // Engine channel identities for feed association + keys already owned
+    // (tvg-ids / previous aliases) that must keep matching even without a
+    // fresh display-name hit.
+    let own_rows = match epg_store::own_channels(&state.db).await {
+        Ok(rows) => rows,
+        Err(e) => return fail_result(p, e),
+    };
+    let db_keys = match epg_store::own_epg_keys(&state.db, &p.name).await {
         Ok(keys) => keys,
         Err(e) => return fail_result(p, e),
     };
@@ -183,18 +190,22 @@ async fn fetch_provider(state: &Arc<AppState>, p: &EpgProvider) -> EpgRunResult 
     let name = p.name.clone();
     let body = outcome.bytes;
     let parse = tokio::task::spawn_blocking(move || {
-        let programs = epg_xmltv::parse_xmltv(&body)?;
-        let total = programs.len();
-        let filtered: Vec<XmltvProgram> = programs
+        let feed = epg_xmltv::parse_xmltv_full(&body)?;
+        let total = feed.programmes.len();
+        let (matches, hits) = epg_xmltv::associate_channels(&own_rows, &feed.channels);
+        let mut keys = db_keys;
+        keys.extend(hits.iter().cloned());
+        let filtered: Vec<XmltvProgram> = feed
+            .programmes
             .into_iter()
-            .filter(|x| own.contains(&x.channel))
+            .filter(|x| keys.contains(&x.channel))
             .collect();
-        Ok::<(usize, Vec<XmltvProgram>), String>((total, filtered))
+        Ok::<(usize, Vec<XmltvProgram>, Vec<OwnChannelMatch>), String>((total, filtered, matches))
     })
     .await
     .map_err(|e| format!("parse task join: {}", e));
 
-    let (total, filtered) = match parse {
+    let (total, filtered, matches) = match parse {
         Ok(Ok(v)) => v,
         Ok(Err(e)) => return fail_result(p, e),
         Err(e) => return fail_result(p, e),
@@ -210,6 +221,12 @@ async fn fetch_provider(state: &Arc<AppState>, p: &EpgProvider) -> EpgRunResult 
                 outcome.last_modified.as_deref(),
             )
             .await;
+            // Persist the auto associations so later rounds & the channel UI
+            // can resolve this provider's key per channel (manual wins).
+            for m in &matches {
+                let conf = if m.by_tvg { 1.0 } else { 0.95 };
+                let _ = epg_store::upsert_alias(&state.db, m.channel_pk, &p.name, &m.epg_key, "auto", conf).await;
+            }
             EpgRunResult {
                 provider_id: p.id,
                 provider_name: p.name.clone(),

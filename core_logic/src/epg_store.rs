@@ -269,6 +269,49 @@ pub async fn own_epg_keys(
     Ok(keys)
 }
 
+/// Engine channel identity rows used for feed association at ingest time:
+/// `(number, name, epg_channel_id)`.
+pub async fn own_channels(
+    db: &Pool<Sqlite>,
+) -> Result<Vec<(i64, String, Option<String>)>, String> {
+    let rows: Vec<(i64, String, Option<String>)> = sqlx::query_as(
+        "SELECT number, name, epg_channel_id FROM logical_channels ORDER BY number",
+    )
+    .fetch_all(db)
+    .await
+    .map_err(|e| format!("failed to load own channels: {}", e))?;
+    Ok(rows)
+}
+
+/// Upsert one alias row (`source` = auto|manual). Manual rows are never
+/// overwritten by later auto refreshes.
+pub async fn upsert_alias(
+    db: &Pool<Sqlite>,
+    channel_pk: i64,
+    provider: &str,
+    epg_key: &str,
+    source: &str,
+    confidence: f32,
+) -> Result<(), String> {
+    sqlx::query(
+        "INSERT INTO epg_aliases (channel_pk, provider, epg_key, source, confidence, at_ms)
+         VALUES (?1, ?2, ?3, ?4, ?5, strftime('%s','now')*1000)
+         ON CONFLICT(channel_pk, provider, epg_key) DO UPDATE SET
+             source = CASE WHEN epg_aliases.source = 'manual' THEN 'manual' ELSE excluded.source END,
+             confidence = excluded.confidence,
+             at_ms = excluded.at_ms",
+    )
+    .bind(channel_pk)
+    .bind(provider)
+    .bind(epg_key)
+    .bind(source)
+    .bind(confidence)
+    .execute(db)
+    .await
+    .map_err(|e| format!("failed to upsert epg alias: {}", e))?;
+    Ok(())
+}
+
 /// One ingested programme row served by export A (`/api/epg/program`).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct EpgCacheRow {
