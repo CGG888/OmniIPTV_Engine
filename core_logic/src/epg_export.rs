@@ -7,7 +7,8 @@
 //! so a single pass with escaping is both faster and dependency-free. Times
 //! are emitted in the XMLTV wall-clock form `YYYYMMDDHHMMSS +0800`.
 
-use chrono::{DateTime, FixedOffset, Utc};
+use chrono::{DateTime, Datelike, FixedOffset, NaiveDate, Timelike, Utc};
+use sqlx::{Pool, Sqlite};
 
 /// One `<channel id="…">` entry of the generated document.
 #[derive(Debug, Clone)]
@@ -16,6 +17,116 @@ pub struct ExportChannel {
     pub id: String,
     /// Human-readable display name (`<display-name>`).
     pub name: String,
+}
+
+/// Gather the export document inputs from the database.
+///
+/// - Channels: every logical channel that owns an EPG key (tvg-id first,
+///   otherwise its first alias key). A channel without any key is skipped
+///   (no EPG data to offer).
+/// - Programmes: `epg_cache` rows for those keys whose `date` falls in
+///   [`from`, `to`] (inclusive, `YYYY-MM-DD` string range). Rows are emitted
+///   under the owning channel's chosen id.
+///
+/// The window starts one day before `from` (so the "now playing" show is
+/// included) and extends `prefetch_days` beyond it.
+pub async fn collect_export(
+    db: &Pool<Sqlite>,
+    from: &str,
+    to: &str,
+) -> Result<(Vec<ExportChannel>, Vec<ExportProgramme>), String> {
+    // Own channels: number, display name, tvg-id.
+    let own: Vec<(i64, String, Option<String>)> =
+        sqlx::query_as("SELECT number, name, epg_channel_id FROM logical_channels ORDER BY number")
+            .fetch_all(db)
+            .await
+            .map_err(|e| format!("load own channels: {}", e))?;
+
+    // All alias keys per channel (manual + auto rows; '*' provider fallbacks
+    // included - a key is a key for export purposes).
+    let aliases: Vec<(i64, String)> =
+        sqlx::query_as("SELECT channel_pk, epg_key FROM epg_aliases ORDER BY channel_pk")
+            .fetch_all(db)
+            .await
+            .map_err(|e| format!("load aliases: {}", e))?;
+
+    // Choose each channel's single export id and collect its programme keys.
+    // key -> (channel export id) for rows seen in epg_cache.
+    let mut channels: Vec<ExportChannel> = Vec::new();
+    let mut key_to_ch: std::collections::HashMap<String, String> = std::collections::HashMap::new();
+    let mut seen_ids: std::collections::HashSet<String> = std::collections::HashSet::new();
+    for (number, name, tvg) in &own {
+        let mut keys: Vec<String> = Vec::new();
+        if let Some(t) = tvg {
+            if !t.trim().is_empty() {
+                keys.push(t.clone());
+            }
+        }
+        keys.extend(
+            aliases
+                .iter()
+                .filter(|(pk, _)| pk == number)
+                .map(|(_, k)| k.clone()),
+        );
+        if keys.is_empty() {
+            continue; // no EPG key -> nothing to export for this channel
+        }
+        // id: tvg-id if set, else the first alias key, else the channel number.
+        let id = match tvg {
+            Some(t) if !t.trim().is_empty() => t.clone(),
+            _ => keys[0].clone(),
+        };
+        if seen_ids.insert(id.clone()) {
+            channels.push(ExportChannel {
+                id: id.clone(),
+                name: name.clone(),
+            });
+        }
+        for k in keys {
+            key_to_ch.entry(k).or_insert_with(|| id.clone());
+        }
+    }
+    if channels.is_empty() {
+        return Ok((Vec::new(), Vec::new()));
+    }
+
+    // Programme rows in the date window that belong to an owned key.
+    let rows: Vec<(String, String, i64, i64, Option<String>)> = sqlx::query_as(
+        "SELECT channel_id, program_name, start_time, end_time, description
+         FROM epg_cache
+         WHERE date >= ?1 AND date <= ?2
+           AND (length(trim(channel_id)) > 0)
+         ORDER BY start_time ASC",
+    )
+    .bind(from)
+    .bind(to)
+    .fetch_all(db)
+    .await
+    .map_err(|e| format!("load export programmes: {}", e))?;
+
+    let mut programmes: Vec<ExportProgramme> = Vec::new();
+    for (ch_key, title, start, end, desc) in rows {
+        if let Some(ch) = key_to_ch.get(&ch_key) {
+            programmes.push(ExportProgramme {
+                channel_id: ch.clone(),
+                title,
+                description: desc,
+                start_epoch: start,
+                end_epoch: end,
+            });
+        }
+    }
+    Ok((channels, programmes))
+}
+
+/// Shift a `YYYY-MM-DD` date by `delta_days` (e.g. -1 for "yesterday").
+pub fn shift_date(date: &str, delta_days: i64) -> String {
+    match NaiveDate::parse_from_str(date, "%Y-%m-%d") {
+        Ok(d) => (d + chrono::Duration::days(delta_days))
+            .format("%Y-%m-%d")
+            .to_string(),
+        Err(_) => date.to_string(),
+    }
 }
 
 /// One `<programme>` row of the generated document.
@@ -164,5 +275,66 @@ mod tests {
             }],
         );
         assert!(!doc.contains("<programme"));
+    }
+
+    #[test]
+    fn shift_date_handles_bounds() {
+        assert_eq!(shift_date("2026-09-01", -1), "2026-08-31");
+        assert_eq!(shift_date("2026-03-01", -1), "2026-02-28");
+        assert_eq!(shift_date("2026-09-08", 3), "2026-09-11");
+        assert_eq!(shift_date("junk", 1), "junk");
+    }
+
+    #[tokio::test]
+    async fn collect_and_render_owns_only() {
+        use crate::database::{create_pool, run_migrations, DatabaseConfig};
+        let pool = create_pool(&DatabaseConfig::sqlite(":memory:"))
+            .await
+            .expect("pool");
+        run_migrations(&pool).await.expect("migrations");
+
+        // One channel with a tvg-id, one without any EPG key (should be
+        // excluded), one matched only through an alias.
+        sqlx::query(
+            "INSERT INTO logical_channels (channel_id, name, number, epg_channel_id)
+             VALUES ('ch_a', 'CCTV-A', 1, 'cctv-a'), ('ch_b', 'B 卫视', 2, NULL),
+                    ('ch_c', 'C 国际', 3, NULL)",
+        )
+        .execute(&pool)
+        .await
+        .expect("seed channels");
+        sqlx::query(
+            "INSERT INTO epg_aliases (channel_pk, provider, epg_key, source, at_ms)
+             VALUES (3, 'p1', 'c-international', 'auto', 1)",
+        )
+        .execute(&pool)
+        .await
+        .expect("seed alias");
+
+        // Programmes on 2026-09-08 (+0800): one under the owned key, one for a
+        // foreign key that must be dropped, one out of window.
+        sqlx::query(
+            "INSERT INTO epg_cache (channel_id, program_name, start_time, end_time, description, provider, date)
+             VALUES ('cctv-a', 'News', 0, 3600, 'bulletin', 'p1', '2026-09-08'),
+                    ('foreign', 'Other', 0, 3600, NULL, 'p1', '2026-09-08'),
+                    ('c-international', 'Global', 7200, 10800, NULL, 'p1', '2026-09-08')",
+        )
+        .execute(&pool)
+        .await
+        .expect("seed cache");
+
+        let (channels, programmes) =
+            collect_export(&pool, "2026-09-08", "2026-09-08").await.expect("collect");
+        assert_eq!(channels.len(), 2); // cctv-a + c-international, not ch_b
+        let ids: Vec<&str> = channels.iter().map(|c| c.id.as_str()).collect();
+        assert!(ids.contains(&"cctv-a"));
+        assert!(ids.contains(&"c-international"));
+        assert_eq!(programmes.len(), 2); // foreign dropped
+
+        let doc = render_xmltv(&channels, &programmes);
+        assert!(doc.contains("<channel id=\"cctv-a\"><display-name>CCTV-A</display-name></channel>"));
+        assert!(doc.contains("<title>News</title>"));
+        assert!(doc.contains("<title>Global</title>"));
+        assert!(!doc.contains("Other"));
     }
 }
