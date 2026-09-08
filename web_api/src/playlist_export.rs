@@ -2,18 +2,27 @@
 //!
 //! Serves the engine's own channel list to IPTV clients:
 //! - `GET /iptv.m3u` — full M3U (`#EXTM3U` with an EPG hint header,
-//!   group-title / tvg-id / tvg-logo per channel, play URLs via the engine's
-//!   `/stream/<channel-number>` gateway route). `?simple=1` switches to a
-//!   minimal playlist (channel name + URL only).
+//!   group-title / tvg-id / tvg-logo per channel entry, play URLs via the
+//!   engine gateway). **Every source of a channel is exported as its own
+//!   entry** (the current active source first). `?simple=1` switches to a
+//!   minimal playlist (channel name + URL only). `?name=indexed` appends a
+//!   `1/2/3…` suffix to duplicated channel names so players can tell sources
+//!   apart.
 //! - `GET /iptv.m3u8` — alias of `/iptv.m3u` (some players only trust .m3u8).
 //! - `GET /iptv.json` — JSON channel list (`name` / `url` / `logo` / `group`
-//!   / `tvg`), TVBox-style shells accept this shape.
+//!   / `tvg` / `sources[]`), TVBox-style shells accept this shape.
+//!
+//! Source URLs are mapped to their engine-equivalent outbound address so every
+//! exported entry works from any client that can reach this gateway:
+//! - `rtp://<ip:port>` → `http(s)://host/rtp/<ip:port>` (multicast proxy)
+//! - `rtsp://…` → `/rtsp/<host:port>/path`, `http://…` → `/http/<host:port>/path`
+//!   (existing unicast proxy routes; same mapping `/stream/:id` uses)
+//! - `https://…` → handed through as-is (no TLS proxy in the engine)
 //!
 //! Every endpoint is individually toggleable from the console and returns 404
 //! while disabled (settings rows `export_m3u_enabled` / `export_json_enabled`;
 //! absent row = enabled). Channel data comes straight from SQLite so the list
-//! always reflects what `/api/channels` reports, and stream URLs point at
-//! `/stream/<number>` exactly like the built-in player entry points.
+//! always reflects what `/api/channels` reports.
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -28,45 +37,37 @@ use crate::state::{
     runtime_bool_setting, AppState, KEY_EXPORT_JSON_ENABLED, KEY_EXPORT_M3U_ENABLED,
 };
 
-/// One channel row resolved for playlist output.
+/// One channel row resolved for playlist output (all its sources kept).
 struct OutChannel {
     number: i64,
     name: String,
     group: Option<String>,
     logo: Option<String>,
     tvg: Option<String>,
+    /// Raw upstream source URLs, current active source first (deduped).
+    urls: Vec<String>,
 }
 
-/// Pick the active source URL out of a stored `sources` JSON array. Prefers the
-/// `active_source` index, falls back to the first entry that still has a URL.
-fn resolve_active_url(sources_json: &str, active_index: i64) -> Option<String> {
+/// Read the raw `url` of each entry in a stored `sources` JSON array.
+fn raw_source_urls(sources_json: &str) -> Vec<String> {
     let arr: Value = serde_json::from_str(sources_json).unwrap_or(Value::Null);
-    let arr = arr.as_array()?;
-    let idx = if active_index >= 0 && (active_index as usize) < arr.len() {
-        active_index as usize
-    } else {
-        0
+    let arr = match arr.as_array() {
+        Some(a) => a,
+        None => return Vec::new(),
     };
-    for i in idx..arr.len() {
-        if let Some(u) = arr[i].get("url").and_then(|v| v.as_str()) {
-            let u = u.trim();
-            if !u.is_empty() {
-                return Some(u.to_string());
-            }
-        }
-    }
-    for item in arr.iter().take(idx) {
+    let mut seen: Vec<String> = Vec::new();
+    for item in arr {
         if let Some(u) = item.get("url").and_then(|v| v.as_str()) {
             let u = u.trim();
-            if !u.is_empty() {
-                return Some(u.to_string());
+            if !u.is_empty() && !seen.iter().any(|s| s == u) {
+                seen.push(u.to_string());
             }
         }
     }
-    None
+    seen
 }
 
-/// Load all logical channels (number order) that currently have an active URL.
+/// Load all logical channels (number order) with at least one source URL.
 async fn load_channels(state: &AppState) -> Vec<OutChannel> {
     let rows: Vec<(i64, String, Option<String>, Option<String>, Option<String>, String, i64)> =
         match sqlx::query_as(
@@ -86,16 +87,27 @@ async fn load_channels(state: &AppState) -> Vec<OutChannel> {
 
     rows.into_iter()
         .filter_map(|(number, name, group, logo, tvg, sources, active)| {
-            // Only channels with a resolvable active source are listed: the
-            // generated URLs go through the engine gateway (`/stream/<number>`)
-            // which 404s for channels without an active source.
-            resolve_active_url(&sources, active)?;
+            let mut urls = raw_source_urls(&sources);
+            if urls.is_empty() {
+                return None;
+            }
+            // Promote the current active source to the front of the playlist.
+            let act = if active >= 0 && (active as usize) < urls.len() {
+                active as usize
+            } else {
+                0
+            };
+            if act > 0 {
+                let first = urls.remove(act);
+                urls.insert(0, first);
+            }
             Some(OutChannel {
                 number,
                 name,
                 group: group.filter(|g| !g.trim().is_empty()),
                 logo: logo.filter(|l| !l.trim().is_empty()),
                 tvg: tvg.filter(|t| !t.trim().is_empty()),
+                urls,
             })
         })
         .collect()
@@ -141,6 +153,61 @@ fn abs_url(base: &str, p: &str) -> String {
     }
 }
 
+fn ensure_host_port(host_part: &str, default_port: u16) -> String {
+    if host_part.contains(':') {
+        host_part.to_string()
+    } else {
+        format!("{}:{}", host_part, default_port)
+    }
+}
+
+/// Map one raw upstream source URL to the engine-equivalent outbound URL that
+/// any gateway-reachable client can play.
+fn engine_url(raw: &str, base: &str) -> String {
+    let t = raw.trim();
+    let lower = t.to_ascii_lowercase();
+    if lower.starts_with("rtp://") {
+        // rtp://[iface@]ip:port → /rtp/<ip:port> multicast proxy.
+        let rest = &t[6..];
+        let rest = rest.rsplit('@').next().unwrap_or(rest);
+        let hp = rest
+            .split(|c: char| c == '/' || c == '?' || c == ' ' || c == '\t')
+            .next()
+            .unwrap_or("")
+            .trim();
+        let has_ip = hp.split(':').next().map(|p| !p.is_empty()).unwrap_or(false);
+        if hp.contains(':') && has_ip {
+            return abs_url(base, &format!("/rtp/{}", hp));
+        }
+    } else if lower.starts_with("rtsp://") || lower.starts_with("http://") {
+        // Same path shape /stream/:id 302s to (unicast_proxy_location).
+        let rest = &t[7..];
+        let default_port: u16 = if lower.starts_with("rtsp://") { 554 } else { 80 };
+        let (host_part, path_part) = match rest.find('/') {
+            Some(pos) => (&rest[..pos], &rest[pos..]),
+            None => (rest, "/"),
+        };
+        let host = ensure_host_port(host_part, default_port);
+        let prefix = if lower.starts_with("rtsp://") { "/rtsp/" } else { "/http/" };
+        return abs_url(base, &format!("{}{}{}", prefix, host, path_part));
+    } else if lower.starts_with("https://") {
+        // No engine TLS proxy: hand the upstream URL to the client directly.
+        return t.to_string();
+    }
+    // Unknown/odd shapes: keep the original URL rather than dropping the row.
+    t.to_string()
+}
+
+/// One playlist entry label; with `indexed` a per-source suffix is appended so
+/// players can tell duplicated channel names apart.
+fn entry_name(name: &str, indexed: bool, pos: usize) -> String {
+    if indexed && pos > 0 {
+        format!("{} {}", name, pos + 1)
+    } else {
+        name.to_string()
+    }
+}
+
 fn disabled(key: &str) -> Response {
     let body = format!("{{\"error\":\"{}\"}}", key);
     Response::builder()
@@ -159,16 +226,22 @@ async fn build_m3u(
 ) -> String {
     let base = base_url(headers, query, state);
     let simple = query.get("simple").map(|s| s == "1").unwrap_or(false);
+    let indexed = query
+        .get("name")
+        .map(|s| s == "1" || s == "indexed")
+        .unwrap_or(false);
     let channels = load_channels(state).await;
 
     if simple {
         let mut out = String::from("#EXTM3U\n");
         for c in &channels {
-            out.push_str(&format!(
-                "#EXTINF:-1,{}\n{}\n",
-                c.name,
-                abs_url(&base, &format!("/stream/{}", c.number))
-            ));
+            for (i, url) in c.urls.iter().enumerate() {
+                out.push_str(&format!(
+                    "#EXTINF:-1,{}\n{}\n",
+                    entry_name(&c.name, indexed, i),
+                    engine_url(url, &base)
+                ));
+            }
         }
         return out;
     }
@@ -179,15 +252,17 @@ async fn build_m3u(
         epg_hint, epg_hint
     );
     for c in &channels {
-        let entry = M3uEntry {
-            name: c.name.clone(),
-            url: abs_url(&base, &format!("/stream/{}", c.number)),
-            logo: c.logo.as_deref().map(|l| abs_url(&base, l)),
-            group: c.group.clone(),
-            tvg_id: Some(c.tvg.clone().unwrap_or_else(|| c.number.to_string())),
-        };
-        out.push_str(&entry.to_extinf());
-        out.push('\n');
+        for (i, url) in c.urls.iter().enumerate() {
+            let entry = M3uEntry {
+                name: entry_name(&c.name, indexed, i),
+                url: engine_url(url, &base),
+                logo: c.logo.as_deref().map(|l| abs_url(&base, l)),
+                group: c.group.clone(),
+                tvg_id: Some(c.tvg.clone().unwrap_or_else(|| c.number.to_string())),
+            };
+            out.push_str(&entry.to_extinf());
+            out.push('\n');
+        }
     }
     out
 }
@@ -211,7 +286,7 @@ pub async fn export_m3u(
         .unwrap()
 }
 
-/// GET /iptv.json — JSON channel list.
+/// GET /iptv.json — JSON channel list (active source first in `sources[]`).
 pub async fn export_json(
     State(state): State<Arc<AppState>>,
     Query(query): Query<HashMap<String, String>>,
@@ -226,9 +301,14 @@ pub async fn export_json(
     for c in &channels {
         let mut m = serde_json::Map::new();
         m.insert("name".into(), Value::String(c.name.clone()));
+        let mapped: Vec<String> = c.urls.iter().map(|u| engine_url(u, &base)).collect();
         m.insert(
             "url".into(),
-            Value::String(abs_url(&base, &format!("/stream/{}", c.number))),
+            Value::String(mapped.first().cloned().unwrap_or_default()),
+        );
+        m.insert(
+            "sources".into(),
+            Value::Array(mapped.into_iter().map(Value::String).collect()),
         );
         if let Some(l) = &c.logo {
             m.insert("logo".into(), Value::String(abs_url(&base, l)));
