@@ -4,13 +4,14 @@
 
 use axum::{
     middleware,
-    routing::{get, post},
+    routing::{get, patch, post},
     Router,
 };
 use axum::http::StatusCode;
 use axum::response::IntoResponse;
 use std::sync::Arc;
 
+use super::epg_admin;
 use super::handlers;
 use super::state::AppState;
 use super::ws_console::ws_handler;
@@ -72,6 +73,16 @@ pub fn create_router(state: Arc<AppState>) -> Router {
         .route("/stream/disconnect", post(handlers::disconnect_group))
         // EPG
         .route("/epg/match", get(handlers::match_epg))
+        // EPG admin namespace (gated by `[epg].enabled`; 404 while off)
+        .route("/epg/admin/status", get(epg_admin::admin_status))
+        .route(
+            "/epg/admin/providers",
+            get(epg_admin::providers_list).post(epg_admin::provider_create),
+        )
+        .route(
+            "/epg/admin/providers/:id",
+            patch(epg_admin::provider_update).delete(epg_admin::provider_delete),
+        )
         // M3U Import
         .route("/import/m3u", post(handlers::import_m3u))
         .route("/import/m3u/url", get(handlers::import_m3u_from_url))

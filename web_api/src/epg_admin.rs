@@ -1,0 +1,155 @@
+//! EPG / logos admin REST handlers (EPG localization iteration 1).
+//!
+//! New namespace under `/api/epg/admin/*`, additive to the existing
+//! `/api/epg/match`. Every endpoint is gated by `[epg].enabled`: while the
+//! feature switch is off the routes answer 404 with an explicit hint so the
+//! console can show an empty/dormant state instead of misleading data.
+
+use axum::extract::{Path, State};
+use axum::http::StatusCode;
+use axum::response::IntoResponse;
+use axum::Json;
+use serde_json::{json, Value};
+use std::sync::Arc;
+
+use omni_core_logic::epg_store::{self, EpgProvider, EpgProviderInput};
+
+use super::handlers::ApiResponse;
+use super::state::AppState;
+
+/// 404 used by every gated handler while `[epg].enabled = false`.
+fn disabled<T>() -> ApiResponse<T> {
+    ApiResponse::error_with_status(
+        StatusCode::NOT_FOUND,
+        "EPG feature is disabled ([epg].enabled=false)",
+    )
+}
+
+/// GET /api/epg/admin/status - feature switch + provider mirror list + job
+/// placeholder (real job state lands with the fetch scheduler).
+pub async fn admin_status(State(state): State<Arc<AppState>>) -> impl IntoResponse {
+    if !state.settings.epg.enabled {
+        return disabled::<Value>().into_response();
+    }
+    match epg_store::list(&state.db).await {
+        Ok(providers) => ApiResponse::success(json!({
+            "enabled": state.settings.epg.enabled,
+            "job": { "state": "idle", "running": false, "last": null },
+            "providers": providers,
+        }))
+        .into_response(),
+        Err(e) => ApiResponse::<Value>::error(e.to_string()).into_response(),
+    }
+}
+
+/// GET /api/epg/admin/providers - all providers in mirror order.
+pub async fn providers_list(State(state): State<Arc<AppState>>) -> impl IntoResponse {
+    if !state.settings.epg.enabled {
+        return disabled::<Vec<EpgProvider>>().into_response();
+    }
+    match epg_store::list(&state.db).await {
+        Ok(providers) => ApiResponse::success(providers).into_response(),
+        Err(e) => ApiResponse::<Vec<EpgProvider>>::error(e.to_string()).into_response(),
+    }
+}
+
+/// POST /api/epg/admin/providers - create a provider (name unique).
+pub async fn provider_create(
+    State(state): State<Arc<AppState>>,
+    Json(input): Json<EpgProviderInput>,
+) -> impl IntoResponse {
+    if !state.settings.epg.enabled {
+        return disabled::<EpgProvider>().into_response();
+    }
+    match epg_store::insert(&state.db, &input).await {
+        Ok(p) => ApiResponse::success(p).into_response(),
+        Err(e) => ApiResponse::<EpgProvider>::error_with_status(StatusCode::CONFLICT, e)
+            .into_response(),
+    }
+}
+
+/// PATCH /api/epg/admin/providers/:id - partial update (only given fields are
+/// touched; unchanged fields keep their stored values).
+pub async fn provider_update(
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<i64>,
+    Json(payload): Json<Value>,
+) -> impl IntoResponse {
+    if !state.settings.epg.enabled {
+        return disabled::<EpgProvider>().into_response();
+    }
+    let current = match epg_store::get(&state.db, id).await {
+        Ok(Some(p)) => p,
+        Ok(None) => {
+            return ApiResponse::<EpgProvider>::error_with_status(
+                StatusCode::NOT_FOUND,
+                "provider not found",
+            )
+            .into_response();
+        }
+        Err(e) => return ApiResponse::<EpgProvider>::error(e.to_string()).into_response(),
+    };
+
+    let input = EpgProviderInput {
+        name: payload
+            .get("name")
+            .and_then(|v| v.as_str())
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| current.name.clone()),
+        kind: payload
+            .get("kind")
+            .and_then(|v| v.as_str())
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| current.kind.clone()),
+        url: payload
+            .get("url")
+            .and_then(|v| v.as_str())
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| current.url.clone()),
+        priority: payload
+            .get("priority")
+            .and_then(|v| v.as_i64())
+            .unwrap_or(current.priority),
+        enabled: payload
+            .get("enabled")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(current.enabled),
+        timezone: match payload.get("timezone") {
+            Some(v) => v.as_str().map(|s| s.trim().to_string()).filter(|s| !s.is_empty()),
+            None => current.timezone.clone(),
+        },
+    };
+
+    match epg_store::update(&state.db, id, &input).await {
+        Ok(Some(p)) => ApiResponse::success(p).into_response(),
+        Ok(None) => ApiResponse::<EpgProvider>::error_with_status(
+            StatusCode::NOT_FOUND,
+            "provider not found",
+        )
+        .into_response(),
+        Err(e) => ApiResponse::<EpgProvider>::error_with_status(StatusCode::CONFLICT, e)
+            .into_response(),
+    }
+}
+
+/// DELETE /api/epg/admin/providers/:id - remove a provider.
+pub async fn provider_delete(
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<i64>,
+) -> impl IntoResponse {
+    if !state.settings.epg.enabled {
+        return disabled::<Value>().into_response();
+    }
+    match epg_store::delete(&state.db, id).await {
+        Ok(true) => ApiResponse::success(json!({ "deleted": id })).into_response(),
+        Ok(false) => ApiResponse::<Value>::error_with_status(
+            StatusCode::NOT_FOUND,
+            "provider not found",
+        )
+        .into_response(),
+        Err(e) => ApiResponse::<Value>::error(e.to_string()).into_response(),
+    }
+}
