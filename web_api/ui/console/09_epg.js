@@ -134,6 +134,16 @@ function epgPanes(st, lg) {
     if (rows.length > shown.length) h.push('<p class="note">仅显示前 ' + shown.length + " 行。</p>");
   }
   h.push("</div></div>");
+  // ---- P3 programme debug / match-test / one-click bind ----
+  h.push('<div class="panel"><h2>节目调试 / 匹配测试</h2><div style="padding:10px 16px">');
+  h.push('<div class="row" style="gap:6px;flex-wrap:wrap;padding-bottom:8px">' +
+    '<input id="epgProbeName" placeholder="频道名，如 湖南卫视" style="max-width:200px">' +
+    '<input id="epgProbeDate" placeholder="YYYY-MM-DD(空=今天)" style="max-width:160px">' +
+    epgAct("匹配/查询", "epgProbeRun()") +
+    '<input id="epgProbeProvider" placeholder="绑定用 provider 名" style="max-width:160px">' +
+    "</div>" +
+    '<div id="epgProbeOut"><p class="note">输入频道名点「匹配/查询」：显示候选 → 「查节目」看出口 A 时间轴，「绑定」写 manual 别名到频道。</p></div>' +
+    "</div></div>");
   return h.join("");
 }
 
@@ -166,4 +176,67 @@ function epgCancel() {
 }
 function epgRefetch(refreshAll) {
   epgCall("/api/epg/logos/refetch", "POST", { refresh_all: !!refreshAll });
+}
+
+// ---- P3 helpers (candidate list cached for number-based actions) ----
+var epgProbeCands = [];
+function epgProbeDate() {
+  var v = (document.getElementById("epgProbeDate") || {}).value || "";
+  if (v) return v;
+  var d = new Date();
+  var mm = ("0" + (d.getMonth() + 1)).slice(-2);
+  var dd = ("0" + d.getDate()).slice(-2);
+  return d.getFullYear() + "-" + mm + "-" + dd;
+}
+function epgProbeRun() {
+  var out = document.getElementById("epgProbeOut");
+  if (!out) return;
+  var name = (document.getElementById("epgProbeName") || {}).value || "";
+  if (!name) { out.innerHTML = '<p class="note">请输入频道名</p>'; return; }
+  out.innerHTML = '<p class="note">匹配中…</p>';
+  epgGet("/api/epg/debug/match?name=" + encodeURIComponent(name)).then(function (j) {
+    if (!j || j.success !== true) { out.innerHTML = epgDisabledPane((j && j.error) || "请求失败"); return; }
+    var cands = j.data.candidates || [];
+    epgProbeCands = cands;
+    if (!cands.length) { out.innerHTML = '<p class="note">无候选（阈值 ' + j.data.threshold + '）。</p>'; return; }
+    var hh = ['<table class="tbl"><thead><tr><th>#</th><th>频道</th><th>tvg-id</th><th>距离</th><th>置信度</th><th>操作</th></tr></thead><tbody>'];
+    cands.forEach(function (c) {
+      var acts = epgAct("查节目", "epgShowProgram(" + c.number + ")");
+      if (c.tvg_id) acts += epgAct("绑定tvg-id", "epgBind(" + c.number + ")");
+      hh.push("<tr><td>" + c.number + "</td><td>" + epgEsc(c.name) + "</td><td>" + epgEsc(c.tvg_id || "-") +
+        "</td><td>" + c.distance + "</td><td>" + (c.confidence * 100).toFixed(0) + "%</td><td>" + acts + "</td></tr>");
+    });
+    hh.push("</tbody></table><div id='epgProgOut'></div>");
+    out.innerHTML = hh.join("");
+  }).catch(function () { out.innerHTML = epgDisabledPane("网络错误"); });
+}
+function epgShowProgram(number) {
+  var cand = null;
+  for (var i = 0; i < epgProbeCands.length; i++) { if (epgProbeCands[i].number === number) cand = epgProbeCands[i]; }
+  var box = document.getElementById("epgProgOut");
+  if (!box || !cand) return;
+  var ch = cand.tvg_id || cand.name;
+  box.innerHTML = '<p class="note">查询节目（ch=' + epgEsc(ch) + "，date=" + epgEsc(epgProbeDate()) + "）…</p>";
+  epgGet("/api/epg/program?ch=" + encodeURIComponent(ch) + "&date=" + encodeURIComponent(epgProbeDate())).then(function (j) {
+    if (!j || j.success !== true) { box.innerHTML = epgDisabledPane((j && j.error) || "请求失败"); return; }
+    var prog = j.data.programs || [];
+    if (!prog.length) { box.innerHTML = '<p class="note">该 key 当日无节目（可能未抓取/未绑定，先「绑定tvg-id」再触发抓取）。</p>'; return; }
+    var hh = ['<table class="tbl"><thead><tr><th>时间</th><th>节目</th><th>描述</th></tr></thead><tbody>'];
+    prog.forEach(function (p) {
+      var t = p.start_time ? new Date(p.start_time * 1000).toTimeString().slice(0, 5) : "-";
+      hh.push("<tr><td>" + epgEsc(t) + "</td><td>" + epgEsc(p.program_name) + "</td><td>" + epgEsc(p.description || "") + "</td></tr>");
+    });
+    hh.push("</tbody></table>");
+    box.innerHTML = hh.join("");
+  }).catch(function () { box.innerHTML = epgDisabledPane("网络错误"); });
+}
+function epgBind(number) {
+  var provider = (document.getElementById("epgProbeProvider") || {}).value || "";
+  if (!provider) { alert("请先在上方填写绑定用 provider 名"); return; }
+  var cand = null;
+  for (var i = 0; i < epgProbeCands.length; i++) { if (epgProbeCands[i].number === number) cand = epgProbeCands[i]; }
+  if (!cand || !cand.tvg_id) { alert("该候选无 tvg-id 可绑定"); return; }
+  epgCall("/api/channels/" + number + "/meta", "PATCH", {
+    epg_aliases: [{ provider: provider, epg_key: cand.tvg_id }]
+  });
 }
