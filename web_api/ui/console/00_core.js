@@ -67,7 +67,7 @@
   }
 
   // ---------- tabs (URL-hash state: refresh / deep-link / back restore the tab) ----------
-  var TAB_NAMES = ["overview", "channels", "settings", "epg"];
+  var TAB_NAMES = ["overview", "channels", "epg", "settings"];
   // Legacy deep links: the standalone M3U 导入 tab was folded into 频道管理.
   var TAB_ALIAS = { "import": "channels" };
   var booted = false;
