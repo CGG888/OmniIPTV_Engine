@@ -124,6 +124,8 @@ pub fn create_router(state: Arc<AppState>) -> Router {
         .route("/http/*addr", get(handlers::http_proxy))
         // Locally hosted channel logos (EPG/logos local mode; 404 when dormant)
         .route("/logos/*name", get(handlers::logo_file))
+        // DIYP-compatible export C (outside /api so players can use it directly)
+        .route("/epg", get(epg_admin::epg_export_c))
         .with_state(state)
         .fallback(fallback_handler)
 }

@@ -328,6 +328,124 @@ pub async fn epg_debug_match(
     .into_response()
 }
 
+/// GET /epg?ch=<channel>&date=YYYY-MM-DD - export C, DIYP-compatible single
+/// object (field layout verified against mainstream DIYP/百川 servers, e.g.
+/// https://github.com/taksssss/iptv-tool): {channel_name,date,url,icon,
+/// epg_data:[{start:"HH:MM",end:"HH:MM",title,desc}]}. Times are +08:00 local.
+pub async fn epg_export_c(
+    State(state): State<Arc<AppState>>,
+    Query(params): Query<HashMap<String, String>>,
+) -> impl IntoResponse {
+    if !state.settings.epg.enabled {
+        return disabled::<Value>().into_response();
+    }
+    let ch = match params.get("ch").map(|s| s.trim()).filter(|s| !s.is_empty()) {
+        Some(c) => c.to_string(),
+        None => {
+            return ApiResponse::<Value>::error_with_status(
+                StatusCode::BAD_REQUEST,
+                "Missing 'ch' parameter",
+            )
+            .into_response();
+        }
+    };
+    let date = params
+        .get("date")
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| omni_core_logic::epg_store::local_date(8 * 3600));
+
+    // Resolve the queried display name to an engine channel (normalized exact
+    // first, then a small Levenshtein fallback) so we can collect its keys.
+    let rows: Vec<(i64, String, Option<String>)> = match sqlx::query_as(
+        "SELECT number, name, epg_channel_id FROM logical_channels ORDER BY number",
+    )
+    .fetch_all(&state.db)
+    .await
+    {
+        Ok(r) => r,
+        Err(e) => {
+            return ApiResponse::<Value>::error(format!("channel query failed: {}", e))
+                .into_response()
+        }
+    };
+    let qn = omni_core_logic::epg_matcher::normalize_text(&ch);
+    let mut best: Option<(i64, String, Option<String>, usize)> = None;
+    for (num, name, tvg) in rows {
+        let nn = omni_core_logic::epg_matcher::normalize_text(&name);
+        let d = omni_core_logic::epg_matcher::levenshtein_distance(&qn, &nn);
+        let better = match &best {
+            None => true,
+            Some((_, _, _, bd)) => d < *bd,
+        };
+        if better {
+            best = Some((num, name.clone(), tvg.clone(), d));
+        }
+    }
+
+    let mut keys: Vec<String> = Vec::new();
+    if let Some((_, _, tvg, d)) = &best {
+        if *d <= 2 {
+            if let Some(t) = tvg {
+                if !t.trim().is_empty() {
+                    keys.push(t.clone());
+                }
+            }
+            let num = best.as_ref().map(|b| b.0).unwrap_or(0);
+            let alias_keys: Vec<String> =
+                match sqlx::query_scalar("SELECT epg_key FROM epg_aliases WHERE channel_pk = ?")
+                    .bind(num)
+                    .fetch_all(&state.db)
+                    .await
+                {
+                    Ok(k) => k,
+                    Err(_) => Vec::new(),
+                };
+            keys.extend(alias_keys);
+        }
+    }
+
+    let mut epg: Vec<Value> = Vec::new();
+    let mut seen: std::collections::HashSet<i64> = std::collections::HashSet::new();
+    for key in keys {
+        if let Ok(rows) = omni_core_logic::epg_store::programs_on_date(&state.db, &key, &date).await
+        {
+            for p in rows {
+                if !seen.insert(p.start_time) {
+                    continue;
+                }
+                epg.push(json!({
+                    "start": fmt_hhmm(p.start_time, 8 * 3600),
+                    "end": fmt_hhmm(p.end_time, 8 * 3600),
+                    "title": p.program_name,
+                    "desc": p.description.unwrap_or_default(),
+                }));
+            }
+        }
+    }
+    epg.sort_by_key(|v| v.get("start").and_then(|s| s.as_str()).unwrap_or("").to_string());
+
+    ApiResponse::success(json!({
+        "channel_name": ch,
+        "date": date,
+        "url": "",
+        "icon": "",
+        "epg_data": epg,
+    }))
+    .into_response()
+}
+
+/// +08:00 HH:MM for a UTC epoch.
+fn fmt_hhmm(epoch: i64, offset_secs: i64) -> String {
+    use chrono::{DateTime, FixedOffset, Utc};
+    let off = FixedOffset::east_opt(offset_secs as i32)
+        .unwrap_or_else(|| FixedOffset::east_opt(8 * 3600).expect("fixed offset"));
+    match DateTime::<Utc>::from_timestamp(epoch, 0) {
+        Some(dt) => dt.with_timezone(&off).format("%H:%M").to_string(),
+        None => String::new(),
+    }
+}
+
 /// GET /api/epg/logos/status - logo registry list + current config.
 pub async fn logos_status(State(state): State<Arc<AppState>>) -> impl IntoResponse {
     if !state.settings.epg.enabled {
