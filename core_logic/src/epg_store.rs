@@ -8,6 +8,7 @@
 
 use serde::{Deserialize, Serialize};
 use sqlx::{Pool, Sqlite};
+use std::collections::HashSet;
 
 /// One runtime EPG/logos provider row.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -221,6 +222,51 @@ pub async fn delete(db: &Pool<Sqlite>, id: i64) -> Result<bool, String> {
         .await
         .map_err(|e| format!("failed to delete provider: {}", e))?;
     Ok(res.rows_affected() > 0)
+}
+
+/// The set of EPG keys this engine owns: every channel's `epg_channel_id`
+/// (tvg-id, when set) plus manual/auto `epg_aliases.epg_key` rows whose
+/// `channel_pk` still points at a live channel (aliases with `provider = '*'
+/// apply to every source; otherwise only to the given provider). Ingestion
+/// filters XMLTV `channel` attributes against this set ("own-channel only").
+pub async fn own_epg_keys(
+    db: &Pool<Sqlite>,
+    provider: &str,
+) -> Result<HashSet<String>, String> {
+    let mut keys: HashSet<String> = HashSet::new();
+
+    let channel_ids: Vec<String> = sqlx::query_scalar(
+        "SELECT epg_channel_id FROM logical_channels
+         WHERE epg_channel_id IS NOT NULL AND length(trim(epg_channel_id)) > 0",
+    )
+    .fetch_all(db)
+    .await
+    .map_err(|e| format!("failed to load channel epg ids: {}", e))?;
+    for id in channel_ids {
+        let id = id.trim();
+        if !id.is_empty() {
+            keys.insert(id.to_string());
+        }
+    }
+
+    // channel_pk is the engine channel handle (logical_channels.number).
+    let alias_keys: Vec<String> = sqlx::query_scalar(
+        "SELECT a.epg_key FROM epg_aliases a
+         JOIN logical_channels c ON c.number = a.channel_pk
+         WHERE a.provider = ?1 OR a.provider = '*'",
+    )
+    .bind(provider)
+    .fetch_all(db)
+    .await
+    .map_err(|e| format!("failed to load epg aliases: {}", e))?;
+    for k in alias_keys {
+        let k = k.trim();
+        if !k.is_empty() {
+            keys.insert(k.to_string());
+        }
+    }
+
+    Ok(keys)
 }
 
 #[cfg(test)]
