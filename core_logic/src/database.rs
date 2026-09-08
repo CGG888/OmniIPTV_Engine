@@ -5,7 +5,7 @@
 
 use serde::Deserialize;
 use sqlx::{Sqlite, Pool};
-use sqlx::sqlite::SqlitePoolOptions;
+use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions};
 use tracing::info;
 
 use crate::settings::ConfigError;
@@ -59,9 +59,20 @@ pub async fn create_pool(config: &DatabaseConfig) -> Result<Pool<Sqlite>, sqlx::
     let url = config.to_url();
     info!("Connecting to SQLite: {}", url);
 
+    // WAL + busy_timeout keep writes (channel delete/import, watchdog status
+    // rows) from stalling behind each other on slow flash storage: WAL turns
+    // one write into a single append + one fsync instead of a journaled
+    // double-fsync commit, and busy_timeout turns lock contention into a short
+    // wait instead of an immediate SQLITE_BUSY error.
+    let options = url
+        .parse::<SqliteConnectOptions>()?
+        .journal_mode(SqliteJournalMode::Wal)
+        .busy_timeout(std::time::Duration::from_secs(5))
+        .foreign_keys(true);
+
     let pool = SqlitePoolOptions::new()
         .max_connections(config.max_connections)
-        .connect(&url)
+        .connect_with(options)
         .await?;
 
     info!("SQLite connection established");
@@ -222,6 +233,14 @@ pub async fn run_migrations(pool: &Pool<Sqlite>) -> Result<(), sqlx::Error> {
             .execute(pool)
             .await?;
     }
+
+    // Deletes target `number` (see delete_channel / delete_channels_batch);
+    // index it so removal is a point lookup instead of a full table scan.
+    sqlx::query(
+        "CREATE INDEX IF NOT EXISTS idx_logical_channels_number ON logical_channels(number)",
+    )
+    .execute(pool)
+    .await?;
 
     info!("Database migrations completed");
     Ok(())

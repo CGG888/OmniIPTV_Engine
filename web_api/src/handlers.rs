@@ -1632,6 +1632,12 @@ pub async fn delete_channel(
 
     match result {
         Ok(r) if r.rows_affected() > 0 => {
+            // Drop per-source play/verdict rows so they cannot accumulate as
+            // orphans after the channel is gone.
+            let _ = sqlx::query("DELETE FROM channel_source_status WHERE channel_id = ?")
+                .bind(channel_id as i64)
+                .execute(&state.db)
+                .await;
             state.refresh_policy().await;
             ApiResponse::success(json!({ "deleted": true, "id": channel_id }))
         }
@@ -1640,6 +1646,82 @@ pub async fn delete_channel(
             "Channel not found",
         ),
     }
+}
+
+/// POST /api/channels/batch-delete - Remove several logical channels in one
+/// transaction: memory + DB row + per-source status rows, then a single policy
+/// rebuild. Body: `{"ids": [<channel number>, ...]}`.
+///
+/// The console bulk-delete previously issued one DELETE per channel
+/// (N commits, N fsyncs on flash, N policy rebuilds); batching collapses that
+/// to one transaction and one commit, which is what makes deleting 5–10 (or
+/// hundreds) of channels fast on OpenWrt.
+pub async fn delete_channels_batch(
+    State(state): State<Arc<AppState>>,
+    Json(payload): Json<Value>,
+) -> impl IntoResponse {
+    use sqlx::Acquire; // for `state.db.begin()`
+    let mut ids: Vec<u32> = match payload.get("ids").and_then(|v| v.as_array()) {
+        Some(arr) => arr
+            .iter()
+            .filter_map(|x| x.as_u64())
+            .map(|n| n as u32)
+            .collect(),
+        None => Vec::new(),
+    };
+    ids.sort_unstable();
+    ids.dedup();
+    if ids.is_empty() {
+        return ApiResponse::<Value>::error_with_status(
+            StatusCode::BAD_REQUEST,
+            "Missing non-empty 'ids' array (logical channel numbers)",
+        )
+        .into_response();
+    }
+
+    let mut tx = match state.db.begin().await {
+        Ok(tx) => tx,
+        Err(e) => {
+            return ApiResponse::<Value>::error(format!(
+                "Failed to begin delete transaction: {}",
+                e
+            ))
+            .into_response();
+        }
+    };
+    let mut removed: u32 = 0;
+    for id in &ids {
+        // Remove from the in-memory manager first (id == channel number).
+        state.channel_manager.write().await.remove_channel(*id).await;
+        match sqlx::query("DELETE FROM logical_channels WHERE number = ?")
+            .bind(*id as i64)
+            .execute(&mut *tx)
+            .await
+        {
+            Ok(r) => removed += r.rows_affected() as u32,
+            Err(e) => {
+                return ApiResponse::<Value>::error(format!(
+                    "Delete failed for channel {}: {}",
+                    id, e
+                ))
+                .into_response();
+            }
+        }
+        let _ = sqlx::query("DELETE FROM channel_source_status WHERE channel_id = ?")
+            .bind(*id as i64)
+            .execute(&mut *tx)
+            .await;
+    }
+    if let Err(e) = tx.commit().await {
+        return ApiResponse::<Value>::error(format!("Failed to commit delete: {}", e))
+            .into_response();
+    }
+
+    state.refresh_policy().await;
+    ApiResponse::success(json!({
+        "deleted": removed,
+        "requested": ids.len(),
+    }))
 }
 
 /// PATCH /api/channels/:id/meta - edit channel display metadata

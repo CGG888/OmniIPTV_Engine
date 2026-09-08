@@ -56,6 +56,10 @@ pub fn create_router(state: Arc<AppState>) -> Router {
         // Channels
         .route("/channels", get(handlers::list_channels))
         .route(
+            "/channels/batch-delete",
+            post(handlers::delete_channels_batch),
+        )
+        .route(
             "/channels/:id",
             get(handlers::get_channel)
                 .delete(handlers::delete_channel)

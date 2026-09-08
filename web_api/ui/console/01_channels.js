@@ -371,27 +371,35 @@
   }
 
   function bulkDelete() {
-    var ids = Object.keys(sel);
+    var raw = Object.keys(sel);
+    var ids = [];
+    raw.forEach(function (k) {
+      var n = Number(k);
+      if (!isNaN(n) && n > 0) ids.push(n);
+    });
     if (!ids.length) return;
     if (!confirm("确定删除选中的 " + ids.length + " 个频道？该操作会同时清除内存与数据库记录。")) return;
     var btn = $("bulkDel");
-    btn.disabled = true;
-    var i = 0;
-    function nextDel() {
-      if (i >= ids.length) {
+    setBusy(btn, true);
+    // One channel -> the plain DELETE endpoint; several -> a single batched
+    // request (one DB transaction + one policy rebuild) so deleting a
+    // selection is as fast as deleting one channel.
+    var req = ids.length === 1
+      ? fetch("/api/channels/" + ids[0], { method: "DELETE" })
+      : fetch("/api/channels/batch-delete", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ ids: ids }),
+        });
+    req
+      .then(function (r) { return r.json(); })
+      .then(function (j) {
+        if (!j || j.success !== true) { alert("删除失败: " + (j && j.error ? j.error : "未知错误")); return; }
         sel = {};
-        btn.disabled = false;
         loadDiag(function () { renderChannels(); });
-        return;
-      }
-      var id = ids[i];
-      i += 1;
-      fetch("/api/channels/" + id, { method: "DELETE" })
-        .then(function (r) { return r.json(); })
-        .then(function () { nextDel(); })
-        .catch(function () { nextDel(); });
-    }
-    nextDel();
+      })
+      .catch(function (e) { alert("请求失败: " + e.message); })
+      .finally(function () { setBusy(btn, false); });
   }
 
   function setBusy(btn, busy) {
