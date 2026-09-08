@@ -75,6 +75,7 @@ pub fn create_router(state: Arc<AppState>) -> Router {
         .route("/epg/match", get(handlers::match_epg))
         // Export A: programme timeline (gated by [epg].enabled)
         .route("/epg/program", get(epg_admin::epg_program))
+        .route("/epg/coverage", get(epg_admin::epg_coverage))
         // EPG admin namespace (gated by `[epg].enabled`; 404 while off)
         .route("/epg/admin/status", get(epg_admin::admin_status))
         .route(

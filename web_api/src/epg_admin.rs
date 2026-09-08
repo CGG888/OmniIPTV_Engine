@@ -286,3 +286,48 @@ pub async fn logos_refetch(
     ApiResponse::success(json!({ "started": started, "refresh_all": refresh_all }))
         .into_response()
 }
+
+/// GET /api/epg/coverage - per-group EPG/logo coverage (channels that carry a
+/// tvg-id vs a downloaded logo). Rows only for groups with channels.
+pub async fn epg_coverage(State(state): State<Arc<AppState>>) -> impl IntoResponse {
+    if !state.settings.epg.enabled {
+        return disabled::<Value>().into_response();
+    }
+    type Row = (Option<String>, i64, i64, i64, i64);
+    let rows: Vec<Row> = match sqlx::query_as(
+        "SELECT c.group_name, COUNT(*) AS total,
+                SUM(CASE WHEN c.epg_channel_id IS NOT NULL AND length(trim(c.epg_channel_id)) > 0
+                         THEN 1 ELSE 0 END) AS with_epg,
+                SUM(CASE WHEN r.status = 'ok' THEN 1 ELSE 0 END) AS logo_ok,
+                SUM(CASE WHEN c.logo IS NOT NULL AND length(trim(c.logo)) > 0
+                         THEN 1 ELSE 0 END) AS logo_url
+         FROM logical_channels c
+         LEFT JOIN logo_registry r ON r.channel_pk = c.number
+         GROUP BY c.group_name
+         ORDER BY c.group_name IS NULL, c.group_name",
+    )
+    .fetch_all(&state.db)
+    .await
+    {
+        Ok(r) => r,
+        Err(e) => {
+            return ApiResponse::<Value>::error(format!("coverage query failed: {}", e))
+                .into_response()
+        }
+    };
+
+    let groups: Vec<Value> = rows
+        .into_iter()
+        .map(|(group, total, with_epg, logo_ok, logo_url)| {
+            json!({
+                "group": group.unwrap_or_default(),
+                "total": total,
+                "with_epg": with_epg,
+                "no_epg": total - with_epg,
+                "logo_ok": logo_ok,
+                "logo_url": logo_url,
+            })
+        })
+        .collect();
+    ApiResponse::success(json!({ "enabled": true, "groups": groups })).into_response()
+}
