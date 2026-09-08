@@ -65,7 +65,7 @@ async fn purge_unowned_cache(db: &Pool<Sqlite>) -> u64 {
 
 /// Delete logo files in `dir` whose name is not a current registry `std_key`.
 /// Returns the number of files removed.
-fn purge_orphan_logo_files(db: &Pool<Sqlite>, dir: &str) -> u64 {
+async fn purge_orphan_logo_files(db: &Pool<Sqlite>, dir: &str) -> u64 {
     let reg: Vec<String> =
         match sqlx::query_scalar("SELECT std_key FROM logo_registry WHERE std_key IS NOT NULL")
             .fetch_all(db)
@@ -110,7 +110,7 @@ pub async fn run_audit(state: Arc<AppState>) {
         return;
     }
     purge_unowned_cache(&state.db).await;
-    purge_orphan_logo_files(&state.db, &state.settings.epg.logo.dir);
+    purge_orphan_logo_files(&state.db, &state.settings.epg.logo.dir).await;
 }
 
 #[cfg(test)]
