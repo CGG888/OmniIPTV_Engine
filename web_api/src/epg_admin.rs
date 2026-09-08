@@ -669,39 +669,41 @@ pub async fn epg_summary(State(state): State<Arc<AppState>>) -> impl IntoRespons
         }
     };
 
-    // Cached epg_cache date window (full-table scan; TTL 15s).
-    let now = std::time::Instant::now();
+    // Cached epg_cache date window (full-table scan; TTL 15s). The std Mutex
+    // guard must not be held across an .await (would make the handler future
+    // non-Send), so read the cache, drop the guard, and only re-lock to store.
     let cell = EPG_WINDOW_CACHE.get_or_init(|| std::sync::Mutex::new(None));
-    let (min_date, max_date, distinct_days) = {
-        let mut guard = cell.lock().unwrap();
-        let hit = guard
+    let cached = {
+        let guard = cell.lock().unwrap();
+        guard
             .as_ref()
             .filter(|s| s.at.elapsed() < EPG_WINDOW_TTL)
-            .map(|s| (s.min_date.clone(), s.max_date.clone(), s.distinct_days));
-        match hit {
-            Some(v) => v,
-            None => {
-                type Win = (Option<String>, Option<String>, i64);
-                let v: Win = match sqlx::query_as(
-                    "SELECT MIN(date), MAX(date), COUNT(DISTINCT date) FROM epg_cache",
-                )
-                .fetch_one(&state.db)
-                .await
-                {
-                    Ok(v) => v,
-                    Err(e) => {
-                        return ApiResponse::<Value>::error(format!("window query failed: {}", e))
-                            .into_response()
-                    }
-                };
-                *guard = Some(EpgWindowSnapshot {
-                    at: now,
-                    min_date: v.0.clone(),
-                    max_date: v.1.clone(),
-                    distinct_days: v.2,
-                });
-                v
-            }
+            .map(|s| (s.min_date.clone(), s.max_date.clone(), s.distinct_days))
+    };
+    let (min_date, max_date, distinct_days) = match cached {
+        Some(v) => v,
+        None => {
+            type Win = (Option<String>, Option<String>, i64);
+            let v: Win = match sqlx::query_as(
+                "SELECT MIN(date), MAX(date), COUNT(DISTINCT date) FROM epg_cache",
+            )
+            .fetch_one(&state.db)
+            .await
+            {
+                Ok(v) => v,
+                Err(e) => {
+                    return ApiResponse::<Value>::error(format!("window query failed: {}", e))
+                        .into_response()
+                }
+            };
+            let mut guard = cell.lock().unwrap();
+            *guard = Some(EpgWindowSnapshot {
+                at: std::time::Instant::now(),
+                min_date: v.0.clone(),
+                max_date: v.1.clone(),
+                distinct_days: v.2,
+            });
+            v
         }
     };
 
