@@ -221,21 +221,38 @@ pub async fn ingest_xmltv(
     tz_offset_secs: i64,
 ) -> Result<XmltvStats, String> {
     let programs = parse_xmltv(xml)?;
-    let kept: Vec<&XmltvProgram> = programs
+    let parsed_len = programs.len();
+    let filtered: Vec<XmltvProgram> = programs
         .iter()
         .filter(|p| own_keys.contains(&p.channel))
+        .cloned()
         .collect();
+    let mut stats = ingest_programs(db, provider, &filtered, tz_offset_secs).await?;
+    stats.read = parsed_len;
+    Ok(stats)
+}
+
+/// Write an already-parsed and own-filtered programme list in one idempotent
+/// transaction. Split from [`ingest_xmltv`] so schedulers can run the
+/// (CPU-bound) parse + own-key filter on `spawn_blocking` and only hand the
+/// surviving rows to this async writer.
+pub async fn ingest_programs(
+    db: &Pool<Sqlite>,
+    provider: &str,
+    programs: &[XmltvProgram],
+    tz_offset_secs: i64,
+) -> Result<XmltvStats, String> {
     let mut stats = XmltvStats {
         read: programs.len(),
-        kept: kept.len(),
+        kept: 0,
         changed: 0,
     };
-    if kept.is_empty() {
+    if programs.is_empty() {
         return Ok(stats);
     }
 
     let mut tx = db.begin().await.map_err(|e| format!("begin tx: {}", e))?;
-    for p in &kept {
+    for p in programs {
         let date = date_for(p.start_epoch, tz_offset_secs);
         let res = sqlx::query(
             "INSERT INTO epg_cache
@@ -258,6 +275,7 @@ pub async fn ingest_xmltv(
         .await
         .map_err(|e| format!("upsert row: {}", e))?;
         stats.changed += res.rows_affected() as usize;
+        stats.kept += 1;
     }
     tx.commit().await.map_err(|e| format!("commit tx: {}", e))?;
     Ok(stats)
