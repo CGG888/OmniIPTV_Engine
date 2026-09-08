@@ -3069,11 +3069,24 @@ pub async fn update_settings(
 
 /// Build the current settings payload.
 async fn settings_json(state: &Arc<AppState>) -> Value {
-    let wd = state.watchdog_tunables.read().await;
-    let fo = state
-        .failover_runtime
-        .read()
-        .unwrap_or_else(|e| e.into_inner());
+    // Snapshot the live tunables first and drop their lock guards before the
+    // DB reads below: holding a std `RwLockReadGuard` across `.await` makes the
+    // handler future non-`Send` and breaks axum's `Handler` bound.
+    let (wd_poll, wd_polls, wd_cool) = {
+        let g = state.watchdog_tunables.read().await;
+        (g.poll_interval_ms, g.no_data_polls, g.switch_cooldown_ms)
+    };
+    let (fb_switch, fb_max, fb_cool) = {
+        let g = state
+            .failover_runtime
+            .read()
+            .unwrap_or_else(|e| e.into_inner());
+        (
+            g.switch_cooldown_ms,
+            g.circuit_breaker_max_failures,
+            g.circuit_breaker_cooldown_secs,
+        )
+    };
     let lv = state.log_filter.name();
     let export_m3u = super::state::runtime_bool_setting(
         &state.db,
@@ -3094,14 +3107,14 @@ async fn settings_json(state: &Arc<AppState>) -> Value {
         "export_m3u_enabled": export_m3u,
         "export_json_enabled": export_json,
         "watchdog": {
-            "poll_interval_ms": wd.poll_interval_ms,
-            "no_data_polls": wd.no_data_polls,
-            "switch_cooldown_ms": wd.switch_cooldown_ms,
+            "poll_interval_ms": wd_poll,
+            "no_data_polls": wd_polls,
+            "switch_cooldown_ms": wd_cool,
         },
         "failover": {
-            "switch_cooldown_ms": fo.switch_cooldown_ms,
-            "circuit_breaker_max_failures": fo.circuit_breaker_max_failures,
-            "circuit_breaker_cooldown_secs": fo.circuit_breaker_cooldown_secs,
+            "switch_cooldown_ms": fb_switch,
+            "circuit_breaker_max_failures": fb_max,
+            "circuit_breaker_cooldown_secs": fb_cool,
         },
         "logging": {
             "level": lv,
