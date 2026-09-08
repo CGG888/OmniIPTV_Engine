@@ -351,6 +351,30 @@ impl FailoverOrchestrator {
         self.circuit_breakers.write().await.remove(&channel_id);
     }
 
+    /// Atomically replace every channel and rebuild breaker state so memory
+    /// mirrors the DB exactly. Used after an import (which can update / add /
+    /// remove arbitrary channels at once) and keeps the list free of stale
+    /// duplicates.
+    pub async fn replace_channels(&self, channels: Vec<Channel>) {
+        let (breaker_cooldown_secs, breaker_max_failures) = {
+            let g = self.config.read().unwrap_or_else(|e| e.into_inner());
+            (
+                g.circuit_breaker_cooldown_secs,
+                g.circuit_breaker_max_failures,
+            )
+        };
+        let ids: Vec<u32> = {
+            let mut chans = self.channels.write().await;
+            *chans = channels;
+            chans.iter().map(|c| c.id).collect()
+        };
+        let mut breakers = self.circuit_breakers.write().await;
+        breakers.clear();
+        for id in ids {
+            breakers.insert(id, CircuitBreaker::new(breaker_cooldown_secs, breaker_max_failures));
+        }
+    }
+
     /// Get active URL for a channel
     pub async fn get_active_url(&self, channel_id: u32) -> Option<String> {
         let channels = self.channels.read().await;

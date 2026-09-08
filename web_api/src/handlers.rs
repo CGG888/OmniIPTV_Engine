@@ -1415,7 +1415,10 @@ pub async fn import_m3u(
         return ApiResponse::<Value>::error_with_status(StatusCode::BAD_REQUEST, "No entries found in M3U playlist").into_response();
     }
 
-    ApiResponse::success(run_m3u_import(&state, parsed).await).into_response()
+    match run_m3u_import(&state, parsed).await {
+        Ok(v) => ApiResponse::success(v).into_response(),
+        Err(e) => ApiResponse::<Value>::error(e).into_response(),
+    }
 }
 
 /// GET /api/import/m3u/url?url=xxx - Import M3U from URL
@@ -1448,30 +1451,67 @@ pub async fn import_m3u_from_url(
         return ApiResponse::<Value>::error_with_status(StatusCode::BAD_REQUEST, "No entries found in M3U playlist").into_response();
     }
 
-    ApiResponse::success(run_m3u_import(&state, parsed).await).into_response()
+    match run_m3u_import(&state, parsed).await {
+        Ok(v) => ApiResponse::success(v).into_response(),
+        Err(e) => ApiResponse::<Value>::error(e).into_response(),
+    }
+}
+
+/// Canonical import identity of one playlist line: `tvg-id` → `tvg-name` →
+/// display name, lowercased/trimmed. This exact value is persisted in
+/// `logical_channels.import_key`, so a later import can match the channel in
+/// place and overwrite it instead of appending a duplicate.
+fn channel_identity(entry: &ParsedM3uEntry) -> String {
+    let candidate = entry
+        .tvg_id
+        .as_ref()
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+        .or_else(|| entry.tvg_name.as_ref().map(|s| s.trim()).filter(|s| !s.is_empty()))
+        .or_else(|| {
+            let n = entry.name.trim();
+            if n.is_empty() {
+                None
+            } else {
+                Some(n)
+            }
+        });
+    match candidate {
+        Some(c) => c.to_lowercase(),
+        // Anonymous line (no id/name): identity by URL so it is stable.
+        None => format!("url:{}", entry.url.trim().to_lowercase()),
+    }
 }
 
 /// Merge parsed M3U entries into the database + channel manager.
 ///
-/// Aggregation: playlist lines that carry the same channel identity
-/// (`tvg-id`, else `tvg-name`, else display name) collapse into a single
-/// logical channel with **multiple sources** (one per URL, in list order).
-/// This is what lets the join-admission policy recognise one channel's
-/// candidate URLs as belonging together and only allow its active source.
-async fn run_m3u_import(state: &Arc<AppState>, entries: Vec<ParsedM3uEntry>) -> Value {
-    // When the grouping toggle is enabled, URL lines that carry the same
-    // channel identity (`tvg-id`, else `tvg-name`, else display name) collapse
-    // into a single logical channel with multiple sources; otherwise every URL
-    // line becomes its own channel (legacy behaviour).
+/// **Incremental sync (same name/source overwrite, everything else kept)**:
+/// 1. Playlist lines sharing one identity (`tvg-id` → `tvg-name` → display
+///    name) collapse into a single logical channel with deduplicated sources.
+/// 2. Each aggregate channel is **upserted**: an existing channel whose
+///    persisted `import_key` matches (legacy rows fall back to matching by
+///    stored tvg-id or display name) is updated in place — sources are
+///    replaced, metadata refreshed, the channel number kept. Unknown
+///    identities are appended with fresh numbers (`max(number)+1`).
+/// 3. Surplus duplicate copies of the same identity (left behind by the old
+///    append-every-time importer) collapse into the updated channel.
+/// Channels that do not appear in this playlist are left untouched, so a
+/// re-import never loses manual edits or channels from other lists.
+async fn run_m3u_import(state: &Arc<AppState>, entries: Vec<ParsedM3uEntry>) -> Result<Value, String> {
+    use sqlx::Acquire; // for `state.db.begin()`
+    use std::collections::{HashMap, HashSet};
+
     let grouping = state.app_settings.is_import_group_enabled();
 
     // Group URL lines by channel identity (first-seen order preserved).
     let mut names: Vec<String> = Vec::new();
+    let mut keys: Vec<String> = Vec::new();
     let mut tvg_ids: Vec<Option<String>> = Vec::new();
     let mut group_names: Vec<Option<String>> = Vec::new();
     let mut logos: Vec<Option<String>> = Vec::new();
     let mut url_sets: Vec<Vec<String>> = Vec::new();
-    let mut index: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
+    let mut index: HashMap<String, usize> = HashMap::new();
+    let mut line_seq: usize = 0;
 
     for entry in entries {
         let url = entry.url.trim().to_string();
@@ -1479,29 +1519,19 @@ async fn run_m3u_import(state: &Arc<AppState>, entries: Vec<ParsedM3uEntry>) -> 
             continue;
         }
         let key = if grouping {
-            entry
-                .tvg_id
-                .as_ref()
-                .map(|s| s.trim().to_lowercase())
-                .filter(|s| !s.is_empty())
-                .or_else(|| {
-                    entry
-                        .tvg_name
-                        .as_ref()
-                        .map(|s| s.trim().to_lowercase())
-                        .filter(|s| !s.is_empty())
-                })
-                .unwrap_or_else(|| entry.name.trim().to_lowercase())
+            channel_identity(&entry)
         } else {
-            // Grouping disabled: keep every URL line as a separate channel.
-            format!("__line_{}", names.len())
+            // Grouping disabled: keep every URL line as its own channel.
+            format!("__line_{}", line_seq)
         };
+        line_seq += 1;
 
         let idx = match index.get(&key) {
             Some(&i) => i,
             None => {
                 index.insert(key.clone(), names.len());
                 names.push(entry.name.clone());
+                keys.push(key.clone());
                 tvg_ids.push(entry.tvg_id.clone());
                 group_names.push(entry.group.clone());
                 logos.push(entry.logo.clone());
@@ -1514,27 +1544,82 @@ async fn run_m3u_import(state: &Arc<AppState>, entries: Vec<ParsedM3uEntry>) -> 
         }
     }
 
+    // Snapshot what already exists: (number, name, epg_channel_id, import_key).
+    let rows: Vec<(i64, String, Option<String>, Option<String>)> = sqlx::query_as(
+        "SELECT COALESCE(number, 0), name, epg_channel_id, import_key FROM logical_channels",
+    )
+    .fetch_all(&state.db)
+    .await
+    .map_err(|e| format!("Failed to read existing channels: {}", e))?;
+
+    let max_existing = rows.iter().map(|(n, _, _, _)| *n).max().unwrap_or(0);
+    let mut next_new: i64 = max_existing + 1;
+
+    // Plan per aggregate channel: (primary number, url-set index, is_new).
+    // A matching row is reused in place (its number is kept and it is
+    // overwritten); surplus duplicate copies of the same identity collapse
+    // into it. Rows already claimed by another identity are left untouched.
+    let mut claimed: HashSet<i64> = HashSet::new();
+    let mut todo: Vec<(i64, usize, bool)> = Vec::new();
+    let mut surplus: Vec<i64> = Vec::new();
+    for (i, key) in keys.iter().enumerate() {
+        let mut candidates: Vec<i64> = rows
+            .iter()
+            .filter(|(_, name, epg, import_key)| match import_key {
+                Some(k) => *k == *key,
+                None => {
+                    epg.as_deref().map(|e| e.trim().to_lowercase())
+                        == Some(key.to_string())
+                        || name.trim().to_lowercase() == *key
+                }
+            })
+            .map(|(n, _, _, _)| *n)
+            .collect();
+        candidates.sort_unstable();
+
+        let mut primary: Option<i64> = None;
+        for n in candidates {
+            if claimed.insert(n) {
+                match primary {
+                    None => primary = Some(n),
+                    Some(_) => surplus.push(n), // duplicate copy, unclaimed elsewhere
+                }
+            }
+            // Already claimed by another identity -> leave it alone.
+        }
+        match primary {
+            Some(number) => todo.push((number, i, false)),
+            None => {
+                todo.push((next_new, i, true));
+                next_new += 1;
+            }
+        }
+    }
+    surplus.sort_unstable();
+    surplus.dedup();
+    let removed_count = surplus.len();
+
     let total_urls: usize = url_sets.iter().map(|u| u.len()).sum();
-    let mut imported: u32 = 0;
-    let mut multi_source: u32 = 0;
-    let mut errors: Vec<String> = Vec::new();
+    let multi_source: u32 = url_sets.iter().filter(|u| u.len() > 1).count() as u32;
 
-    let existing = state.channel_manager.read().await.get_channels().await;
-    let mut next_number = existing.len() as u32 + 1;
+    // Apply the plan in one transaction (one commit instead of N).
+    let mut tx = state
+        .db
+        .begin()
+        .await
+        .map_err(|e| format!("Failed to begin import transaction: {}", e))?;
 
-    for (i, urls) in url_sets.iter().enumerate() {
+    for &(number, i, is_new) in &todo {
         let display = names[i].trim().to_string();
         let name = if display.is_empty() {
-            format!("Channel {}", next_number)
+            format!("Channel {}", number)
         } else {
             display
         };
-        let number = next_number;
-        next_number += 1;
         let channel_id = format!("ch_{}", number);
 
         // Serialize the source list (id/name/url/priority) into DB JSON.
-        let source_objs: Vec<Value> = urls
+        let source_objs: Vec<Value> = url_sets[i]
             .iter()
             .enumerate()
             .map(|(j, u)| {
@@ -1548,67 +1633,77 @@ async fn run_m3u_import(state: &Arc<AppState>, entries: Vec<ParsedM3uEntry>) -> 
             .collect();
         let sources_json = serde_json::to_string(&source_objs).unwrap_or_else(|_| "[]".to_string());
 
-        let insert = sqlx::query(
-            r#"INSERT INTO logical_channels (channel_id, name, number, epg_channel_id, sources, active_source, group_name, logo)
-               VALUES (?, ?, ?, ?, ?, 0, ?, ?)
-               ON CONFLICT(channel_id) DO UPDATE SET
-                 name = excluded.name,
-                 number = excluded.number,
-                 epg_channel_id = excluded.epg_channel_id,
-                 sources = excluded.sources,
-                 active_source = 0,
-                 group_name = excluded.group_name,
-                 logo = excluded.logo"#,
-        )
-        .bind(&channel_id)
-        .bind(&name)
-        .bind(number as i64)
-        .bind(tvg_ids[i].clone())
-        .bind(&sources_json)
-        .bind(group_names[i].clone())
-        .bind(logos[i].clone())
-        .execute(&state.db)
-        .await;
+        let epg = tvg_ids[i].clone();
+        let group = group_names[i].clone();
+        let logo = logos[i].clone();
+        let key = keys[i].clone();
 
-        match insert {
-            Ok(_) => {
-                // Update the in-memory channel manager (same shape as DB).
-                let mut channel =
-                    omni_core_logic::channel_manager::Channel::new(number, name.clone());
-                for (j, u) in urls.iter().enumerate() {
-                    channel.sources.push(
-                        omni_core_logic::channel_manager::ChannelSource::new(
-                            j as u32 + 1,
-                            format!("源 {}", j + 1),
-                            u.clone(),
-                            j as u8 + 1,
-                        ),
-                    );
-                }
-                state.channel_manager.write().await.add_channel(channel).await;
-
-                imported += 1;
-                if urls.len() > 1 {
-                    multi_source += 1;
-                }
-            }
-            Err(e) => {
-                errors.push(format!("Failed to import '{}': {}", name, e));
-            }
+        if is_new {
+            sqlx::query(
+                r#"INSERT INTO logical_channels
+                   (channel_id, name, number, epg_channel_id, sources, active_source, group_name, logo, import_key)
+                   VALUES (?, ?, ?, ?, ?, 0, ?, ?, ?)"#,
+            )
+            .bind(&channel_id)
+            .bind(&name)
+            .bind(number)
+            .bind(epg)
+            .bind(&sources_json)
+            .bind(group)
+            .bind(logo)
+            .bind(Some(key))
+            .execute(&mut *tx)
+            .await
+            .map_err(|e| format!("Insert failed for '{}': {}", name, e))?;
+        } else {
+            sqlx::query(
+                r#"UPDATE logical_channels SET
+                   name = ?, epg_channel_id = ?, sources = ?, active_source = 0,
+                   group_name = ?, logo = ?, import_key = ?
+                   WHERE number = ?"#,
+            )
+            .bind(&name)
+            .bind(epg)
+            .bind(&sources_json)
+            .bind(group)
+            .bind(logo)
+            .bind(Some(key))
+            .bind(number)
+            .execute(&mut *tx)
+            .await
+            .map_err(|e| format!("Update failed for '{}': {}", name, e))?;
         }
     }
 
-    // Merged channels joined the manager — rebuild the join-admission policy
-    // so their multicast sources are governed from now on.
+    for &number in &surplus {
+        sqlx::query("DELETE FROM logical_channels WHERE number = ?")
+            .bind(number)
+            .execute(&mut *tx)
+            .await
+            .map_err(|e| format!("Dedupe remove failed for channel {}: {}", number, e))?;
+        let _ = sqlx::query("DELETE FROM channel_source_status WHERE channel_id = ?")
+            .bind(number)
+            .execute(&mut *tx)
+            .await;
+    }
+    tx.commit()
+        .await
+        .map_err(|e| format!("Failed to commit import: {}", e))?;
+
+    // Memory mirrors the DB again (also drops any stale duplicate entries).
+    state.reload_channels().await;
     state.refresh_policy().await;
 
-    json!({
-        "imported": imported,
-        "channels_imported": imported,
+    let added = todo.iter().filter(|(_, _, n)| *n).count();
+    Ok(json!({
+        "imported": added,
+        "channels_imported": added,
+        "updated": todo.len() - added,
+        "duplicates_removed": removed_count,
         "total_urls": total_urls,
         "multi_source_channels": multi_source,
-        "errors": errors,
-    })
+        "errors": [] as Vec<String>,
+    }))
 }
 
 /// DELETE /api/channels/:id - Remove a logical channel (DB + memory + policy)

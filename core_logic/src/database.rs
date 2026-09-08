@@ -233,6 +233,14 @@ pub async fn run_migrations(pool: &Pool<Sqlite>) -> Result<(), sqlx::Error> {
             .execute(pool)
             .await?;
     }
+    // Import identity key (tvg-id → tvg-name → name, normalized) used by the
+    // importer to match a channel across re-imports and overwrite it in place
+    // instead of appending duplicates. NULL = legacy row (pre-column import).
+    if !cols.iter().any(|c| c == "import_key") {
+        sqlx::query("ALTER TABLE logical_channels ADD COLUMN import_key TEXT")
+            .execute(pool)
+            .await?;
+    }
 
     // Deletes target `number` (see delete_channel / delete_channels_batch);
     // index it so removal is a point lookup instead of a full table scan.

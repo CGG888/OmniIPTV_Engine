@@ -234,6 +234,19 @@ impl AppState {
         refresh_policy_from(&self.channel_manager, &self.source_policy).await;
     }
 
+    /// Rebuild the in-memory channel manager from the persisted rows. A
+    /// full-sync import may update / add / remove arbitrary channels, so after
+    /// it commits we reload everything to keep memory == DB (this also drops
+    /// stale duplicate entries the old append importer could leave behind).
+    pub async fn reload_channels(&self) {
+        let channels = fetch_channels_from_db(&self.db).await;
+        self.channel_manager
+            .write()
+            .await
+            .replace_channels(channels)
+            .await;
+    }
+
     /// Connected WebSocket console clients (diagnostics).
     pub fn ws_connection_count(&self) -> usize {
         self.ws_connections.load(Ordering::Relaxed)
@@ -290,29 +303,32 @@ struct ParsedSource {
     priority: u8,
 }
 
-/// Load channels from database into channel manager
-async fn load_channels_from_db(db: &Pool<Sqlite>, channel_manager: &Arc<RwLock<FailoverOrchestrator>>) {
-    // Load logical channels
-    let channels: Vec<(String, String, Option<i64>, String)> = sqlx::query_as(
-        "SELECT channel_id, name, number, sources FROM logical_channels"
+/// Read every logical channel row (channel id == number) into `Channel`
+/// objects with sources parsed; ordered by number for deterministic reloads.
+async fn fetch_channels_from_db(db: &Pool<Sqlite>) -> Vec<Channel> {
+    let rows: Vec<(String, String, Option<i64>, String)> = sqlx::query_as(
+        "SELECT channel_id, name, number, sources FROM logical_channels ORDER BY number",
     )
     .fetch_all(db)
     .await
     .unwrap_or_default();
 
-    let count = channels.len();
-    for (channel_id, name, number, sources_json) in channels {
-        // Parse sources JSON manually
-        let sources: Vec<ChannelSource> = parse_sources_from_json(&sources_json);
-
-        let channel = Channel {
+    rows.into_iter()
+        .map(|(_channel_id, name, number, sources_json)| Channel {
             id: number.unwrap_or(0) as u32,
             name,
-            sources,
+            sources: parse_sources_from_json(&sources_json),
             active_source: 0,
             last_switch: std::time::Instant::now(),
-        };
+        })
+        .collect()
+}
 
+/// Load channels from database into channel manager (boot path).
+async fn load_channels_from_db(db: &Pool<Sqlite>, channel_manager: &Arc<RwLock<FailoverOrchestrator>>) {
+    let channels = fetch_channels_from_db(db).await;
+    let count = channels.len();
+    for channel in channels {
         channel_manager.write().await.add_channel(channel).await;
     }
 
