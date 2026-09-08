@@ -132,6 +132,9 @@
     $("mTvgId").value = c.tvg_id || "";
     var urls = (c.sources || []).map(function (s) { return s.url || ""; });
     $("mSources").value = urls.join("\n");
+    var pa = $("mEpgProvider"), pk = $("mEpgKey");
+    if (pa) pa.value = "";
+    if (pk) pk.value = "";
     $("metaModal").style.display = "flex";
   }
   function closeMeta() {
@@ -147,16 +150,21 @@
     if (!sources.length) { alert("源地址至少需要一行"); return; }
     var btn = $("mSave");
     btn.disabled = true;
+    var payload = {
+      name: name,
+      group: $("mGroup").value.trim(),
+      logo: $("mLogo").value.trim(),
+      tvg_id: $("mTvgId").value.trim(),
+      sources: sources,
+    };
+    var paEl = $("mEpgProvider"), pkEl = $("mEpgKey");
+    var pa = paEl ? (paEl.value || "").trim() : "";
+    var pk = pkEl ? (pkEl.value || "").trim() : "";
+    if (pa && pk) payload.epg_aliases = [{ provider: pa, epg_key: pk }];
     fetch("/api/channels/" + editCid + "/meta", {
       method: "PATCH",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({
-        name: name,
-        group: $("mGroup").value.trim(),
-        logo: $("mLogo").value.trim(),
-        tvg_id: $("mTvgId").value.trim(),
-        sources: sources,
-      }),
+      body: JSON.stringify(payload),
     })
       .then(function (r) { return r.json(); })
       .then(function (j) {

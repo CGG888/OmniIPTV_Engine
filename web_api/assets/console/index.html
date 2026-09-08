@@ -219,6 +219,11 @@
         <input type="text" id="mLogo" style="width:100%">
         <label style="display:block;color:#94a3b8;font-size:12px;margin:8px 0 4px">tvg-id (留空清除)</label>
         <input type="text" id="mTvgId" style="width:100%">
+        <label style="display:block;color:#94a3b8;font-size:12px;margin:8px 0 4px">EPG 别名（provider + key，留空则不修改；manual 覆盖自动）</label>
+        <div class="row" style="gap:6px;margin:0 0 4px">
+          <input type="text" id="mEpgProvider" placeholder="provider 名" style="flex:1;min-width:110px">
+          <input type="text" id="mEpgKey" placeholder="EPG key（如 tvg-id）" style="flex:2;min-width:150px">
+        </div>
         <label style="display:block;color:#94a3b8;font-size:12px;margin:10px 0 4px">源地址（每行一条，可增删改顺序）</label>
         <textarea id="mSources" style="min-height:120px;font-family:ui-monospace,Menlo,Consolas,monospace"></textarea>
         <div class="row" style="margin-top:16px;justify-content:flex-end">
