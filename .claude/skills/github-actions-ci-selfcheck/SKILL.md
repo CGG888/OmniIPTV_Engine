@@ -35,7 +35,7 @@ description: OmniIPTV Engine 项目专用的 push→CI 自查流程技能。触�
 `commit <short>/<full>` + `CI run <id> success` + `Build run <id>` + 产物名/artifact id + `RUN_PAGE` 链接 + 部署步骤（OpenWrt：覆盖 `/usr/local/bin/omniiptv-engine` → `/etc/init.d/omniiptv-engine restart`）+ 验证清单。**弹出询问用户本地验证**；未收到 OK 前不得宣称完成。
 
 ## 6) 收尾（AGENTS §5/§7）
-- 用户验证 OK 后：`tasks/todo.md`（仅本机）勾选+Review(commit+时间)；`tasks/docs/文档更新日志.md` 追加行；`tasks/docs/开发参考.md` 同步事实；`tasks/docs/经验与教训.md` 记教训；被改 `.md` 维护末尾 `> 最后更新：YYYY-MM-DD HH:MM`。
+- 任务清单项**随完成即时勾选**（`- [ ]`→`- [x]`）并备注 commit，不攒到收尾；用户验证 OK 后：`tasks/todo.md`（仅本机）补 Review(commit+时间)——**若仍存在未勾项且无原因说明，不得宣称完成**；`tasks/docs/文档更新日志.md` 追加行；`tasks/docs/开发参考.md` 同步事实；`tasks/docs/经验与教训.md` 记教训；被改 `.md` 维护末尾 `> 最后更新：YYYY-MM-DD HH:MM`。
 - 收尾必盘点后台 job：无关即 kill、相关先收结果；不留 running/stopping。
 - 提交英文 `type: subject`；目标 remote 恒为 `github`。
 
@@ -43,3 +43,10 @@ description: OmniIPTV Engine 项目专用的 push→CI 自查流程技能。触�
 - gh 缺失：python+代理下载官方 `gh_*_windows_amd64.zip` 解压到 `../.tmp/tools/gh`。
 - `gh_wrap.ps1`/`ci_watch_gh.ps1`/`ci_watch.py` 缺失：按上述要点重建（直连→代理→镜像分级、TSV 解析、结果落盘）。
 - 环境陷阱：PowerShell 5.1 脚本需 UTF-8 BOM；native 参数含逗号要整串引号；顶层 JSON 数组用 `gh api --jq @tsv` 解析。
+
+## 8) 流程自检（阶段边界，防过程偏差）
+- 每个阶段边界（实施每笔 commit 前 / push 前 / CI 终态 / 收尾）重锚定：AGENTS §4–§6 + `tasks/todo.md` 最新清单勾选态；发现偏差先纠正再前进。
+- 清单项**随完成即时勾选**并备注 commit；用户转向方案/语义时先回 AGENTS+任务清单登记，再动实现。
+- 收尾时若存在未勾项且无原因说明 → **不得宣称完成**，先补正（与 AGENTS §5「收尾自检」一致）。
+
+> 最后更新：2026-09-08 10:45
