@@ -202,10 +202,6 @@ async fn fetch_body(url: &str) -> Result<Vec<u8>, String> {
             return Err(format!("body too large: {} bytes", len));
         }
     }
-    let bytes = resp.bytes().await.map_err(|e| format!("read body: {}", e))?;
-    if bytes.len() as u64 > MAX_BODY_BYTES {
-        return Err("body too large".to_string());
-    }
     let gz_url = url.to_ascii_lowercase().ends_with(".gz");
     let gz_header = resp
         .headers()
@@ -213,6 +209,10 @@ async fn fetch_body(url: &str) -> Result<Vec<u8>, String> {
         .and_then(|v| v.to_str().ok())
         .map(|v| v.to_ascii_lowercase().contains("gzip"))
         .unwrap_or(false);
+    let bytes = resp.bytes().await.map_err(|e| format!("read body: {}", e))?;
+    if bytes.len() as u64 > MAX_BODY_BYTES {
+        return Err("body too large".to_string());
+    }
     if gz_url || gz_header {
         inflate_gzip(&bytes)
     } else {
