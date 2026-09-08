@@ -105,8 +105,17 @@ pub async fn collect_export(
     .map_err(|e| format!("load export programmes: {}", e))?;
 
     let mut programmes: Vec<ExportProgramme> = Vec::new();
+    // Same channel + identical time slot cached by several providers (epg_cache
+    // is unique per (channel_id, provider, start_time)) must only be exported
+    // once — keep the first row of each slot.
+    let mut seen_slots: std::collections::HashSet<(String, i64, i64)> =
+        std::collections::HashSet::new();
     for (ch_key, title, start, end, desc) in rows {
         if let Some(ch) = key_to_ch.get(&ch_key) {
+            let slot = (ch.clone(), start, end);
+            if !seen_slots.insert(slot) {
+                continue;
+            }
             programmes.push(ExportProgramme {
                 channel_id: ch.clone(),
                 title,

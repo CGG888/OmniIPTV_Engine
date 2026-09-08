@@ -36,6 +36,7 @@ use crate::m3u_exporter::M3uEntry;
 use crate::state::{
     runtime_bool_setting, AppState, KEY_EXPORT_JSON_ENABLED, KEY_EXPORT_M3U_ENABLED,
 };
+use omni_core_logic::logo_store::sanitize_std_key;
 
 /// One channel row resolved for playlist output (all its sources kept).
 struct OutChannel {
@@ -69,47 +70,74 @@ fn raw_source_urls(sources_json: &str) -> Vec<String> {
 
 /// Load all logical channels (number order) with at least one source URL.
 async fn load_channels(state: &AppState) -> Vec<OutChannel> {
-    let rows: Vec<(i64, String, Option<String>, Option<String>, Option<String>, String, i64)> =
-        match sqlx::query_as(
-            "SELECT number, name, group_name, logo, epg_channel_id,
-                    COALESCE(sources, '[]'), COALESCE(active_source, 0)
-             FROM logical_channels ORDER BY number",
-        )
-        .fetch_all(&state.db)
-        .await
-        {
-            Ok(r) => r,
-            Err(e) => {
-                tracing::warn!("playlist export: channel query failed: {}", e);
-                return Vec::new();
-            }
-        };
+    let local_logo = state.settings.epg.logo.mode == "local";
+    let rows: Vec<(
+        i64,
+        String,
+        Option<String>,
+        Option<String>,
+        Option<String>,
+        String,
+        i64,
+        Option<String>,
+        Option<String>,
+    )> = match sqlx::query_as(
+        "SELECT c.number, c.name, c.group_name, c.logo, c.epg_channel_id,
+                COALESCE(c.sources, '[]'), COALESCE(c.active_source, 0),
+                r.status, r.std_key
+         FROM logical_channels c
+         LEFT JOIN logo_registry r ON r.channel_pk = c.number
+         ORDER BY c.number",
+    )
+    .fetch_all(&state.db)
+    .await
+    {
+        Ok(r) => r,
+        Err(e) => {
+            tracing::warn!("playlist export: channel query failed: {}", e);
+            return Vec::new();
+        }
+    };
 
     rows.into_iter()
-        .filter_map(|(number, name, group, logo, tvg, sources, active)| {
-            let mut urls = raw_source_urls(&sources);
-            if urls.is_empty() {
-                return None;
-            }
-            // Promote the current active source to the front of the playlist.
-            let act = if active >= 0 && (active as usize) < urls.len() {
-                active as usize
-            } else {
-                0
-            };
-            if act > 0 {
-                let first = urls.remove(act);
-                urls.insert(0, first);
-            }
-            Some(OutChannel {
-                number,
-                name,
-                group: group.filter(|g| !g.trim().is_empty()),
-                logo: logo.filter(|l| !l.trim().is_empty()),
-                tvg: tvg.filter(|t| !t.trim().is_empty()),
-                urls,
-            })
-        })
+        .filter_map(
+            |(number, name, group, logo, tvg, sources, active, reg_status, reg_key)| {
+                let mut urls = raw_source_urls(&sources);
+                if urls.is_empty() {
+                    return None;
+                }
+                // Promote the current active source to the front of the playlist.
+                let act = if active >= 0 && (active as usize) < urls.len() {
+                    active as usize
+                } else {
+                    0
+                };
+                if act > 0 {
+                    let first = urls.remove(act);
+                    urls.insert(0, first);
+                }
+                // Local logo preference: when local hosting is on and the
+                // registry row is ok, point at the locally hosted file even if
+                // the stored channel.logo still holds an old remote URL.
+                let logo_abs = if local_logo && reg_status.as_deref() == Some("ok") {
+                    reg_key
+                        .as_deref()
+                        .and_then(|k| sanitize_std_key(k))
+                        .map(|s| format!("/logos/{}", s))
+                        .or_else(|| logo.clone())
+                } else {
+                    logo.clone()
+                };
+                Some(OutChannel {
+                    number,
+                    name,
+                    group: group.filter(|g| !g.trim().is_empty()),
+                    logo: logo_abs.filter(|l| !l.trim().is_empty()),
+                    tvg: tvg.filter(|t| !t.trim().is_empty()),
+                    urls,
+                })
+            },
+        )
         .collect()
 }
 

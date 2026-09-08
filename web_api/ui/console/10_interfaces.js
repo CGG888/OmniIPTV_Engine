@@ -67,14 +67,23 @@ function renderInterfacesUI() {
   Promise.all([
     fetch("/api/config", { cache: "no-store" }).then(function (r) { return r.json(); }).catch(function () { return null; }),
     fetch("/api/settings", { cache: "no-store" }).then(function (r) { return r.json(); }).catch(function () { return null; }),
+    // Gated endpoints are the authoritative on/off probe (200 while enabled,
+    // 404 when dormant), instead of guessing the [epg] flag from /api/config.
+    fetch("/api/epg/admin/status", { cache: "no-store" })
+      .then(function (r) { return r.ok ? r.json() : null; })
+      .catch(function () { return null; }),
     fetch("/api/epg/logos/status", { cache: "no-store" })
       .then(function (r) { return r.ok ? r.json() : null; })
       .catch(function () { return null; }),
   ]).then(function (res) {
     var cfg = (res[0] && res[0].data) || {};
     var set = (res[1] && res[1].data) || {};
-    var logos = (res[2] && res[2].data) || null;
-    body.innerHTML = ifBuild(cfg, set, logos);
+    var admin = res[2];
+    var logos = (res[3] && res[3].data) || null;
+    var epgOn = !!admin;
+    var lgMode = (logos && logos.mode) || (cfg.epg && cfg.epg.logo && cfg.epg.logo.mode) || "";
+    var lgOn = epgOn && lgMode === "local";
+    body.innerHTML = ifBuild(cfg, set, logos, epgOn, lgOn);
     ifBindActions(body);
     ifBindToggles(body);
   }).catch(function () {
@@ -102,11 +111,9 @@ function ifToggleRow(name, on, key, path, desc, note) {
     actions + "</td></tr>";
 }
 
-function ifBuild(cfg, set, logos) {
+function ifBuild(cfg, set, logos, epgOn, lgOn) {
   var epg = cfg.epg || {};
-  var epgOn = !!epg.enabled;
   var lg = epg.logo || {};
-  var lgOn = epgOn && (lg.mode || "") === "local";
   var m3u = set.export_m3u_enabled !== false;
   var json = set.export_json_enabled !== false;
   var epgBadge = ifBadge(epgOn, "已开启", "已关闭（[epg].enabled=false → 404）");
