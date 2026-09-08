@@ -37,11 +37,12 @@ pub fn sanitize_std_key(raw: &str) -> Option<String> {
     if cleaned.contains("..") {
         return None;
     }
-    let cleaned = cleaned.trim_matches(|c| c == '.' || c == '-' || c == '_');
-    if cleaned.is_empty() {
+    let mut s: String = cleaned
+        .trim_matches(|c| c == '.' || c == '-' || c == '_')
+        .to_string();
+    if s.is_empty() {
         return None;
     }
-    let mut s = cleaned;
     if s.len() > 180 {
         s.truncate(180);
     }
