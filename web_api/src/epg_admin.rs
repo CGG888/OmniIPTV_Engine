@@ -15,6 +15,7 @@ use std::sync::Arc;
 
 use omni_core_logic::epg_store::{self, EpgProvider, EpgProviderInput};
 
+use super::epg_scheduler;
 use super::handlers::ApiResponse;
 use super::state::AppState;
 
@@ -35,7 +36,7 @@ pub async fn admin_status(State(state): State<Arc<AppState>>) -> impl IntoRespon
     match epg_store::list(&state.db).await {
         Ok(providers) => ApiResponse::success(json!({
             "enabled": state.settings.epg.enabled,
-            "job": { "state": "idle", "running": false, "last": null },
+            "job": state.epg_runtime.snapshot().await,
             "providers": providers,
         }))
         .into_response(),
@@ -153,4 +154,34 @@ pub async fn provider_delete(
         .into_response(),
         Err(e) => ApiResponse::<Value>::error(e.to_string()).into_response(),
     }
+}
+
+/// POST /api/epg/admin/fetch - start a fetch round (optional `provider_id`);
+/// claims the single-flight slot and runs in the background.
+pub async fn fetch_start(
+    State(state): State<Arc<AppState>>,
+    Json(payload): Json<Value>,
+) -> impl IntoResponse {
+    if !state.settings.epg.enabled {
+        return disabled::<Value>().into_response();
+    }
+    let only = payload.get("provider_id").and_then(|v| v.as_i64());
+    match epg_scheduler::request_fetch(state, only).await {
+        Ok(()) => ApiResponse::success(json!({ "started": true, "provider_id": only }))
+            .into_response(),
+        Err(e) if e.contains("already running") => {
+            ApiResponse::<Value>::error_with_status(StatusCode::CONFLICT, e).into_response()
+        }
+        Err(e) => ApiResponse::<Value>::error_with_status(StatusCode::INTERNAL_SERVER_ERROR, e)
+            .into_response(),
+    }
+}
+
+/// POST /api/epg/admin/fetch/cancel - cooperatively cancel the running round.
+pub async fn fetch_cancel(State(state): State<Arc<AppState>>) -> impl IntoResponse {
+    if !state.settings.epg.enabled {
+        return disabled::<Value>().into_response();
+    }
+    let cancelled = epg_scheduler::cancel_fetch(&state).await;
+    ApiResponse::success(json!({ "cancelled": cancelled })).into_response()
 }

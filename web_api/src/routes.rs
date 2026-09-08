@@ -83,6 +83,8 @@ pub fn create_router(state: Arc<AppState>) -> Router {
             "/epg/admin/providers/:id",
             patch(epg_admin::provider_update).delete(epg_admin::provider_delete),
         )
+        .route("/epg/admin/fetch", post(epg_admin::fetch_start))
+        .route("/epg/admin/fetch/cancel", post(epg_admin::fetch_cancel))
         // M3U Import
         .route("/import/m3u", post(handlers::import_m3u))
         .route("/import/m3u/url", get(handlers::import_m3u_from_url))

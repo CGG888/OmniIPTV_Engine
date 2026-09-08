@@ -8,6 +8,7 @@
 pub mod routes;
 pub mod handlers;
 pub mod epg_admin;
+pub mod epg_scheduler;
 pub mod m3u_exporter;
 pub mod ws_console;
 pub mod config;

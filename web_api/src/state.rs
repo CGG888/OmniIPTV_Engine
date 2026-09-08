@@ -8,6 +8,7 @@ use tokio::sync::RwLock;
 use omni_core_logic::channel_manager::{
     Channel, ChannelSource, FailoverConfig, FailoverOrchestrator, SourceHealth, WatchdogTunables,
 };
+use omni_core_logic::epg_jobs::EpgRuntime;
 use omni_core_logic::epg_matcher::EpgMatcher;
 use omni_core_logic::settings::Settings;
 use omni_core_logic::timeshift::TimeshiftRouter;
@@ -107,6 +108,8 @@ pub struct AppState {
     pub channel_manager: Arc<RwLock<FailoverOrchestrator>>,
     /// EPG matcher
     pub epg_matcher: Arc<RwLock<EpgMatcher>>,
+    /// Single-flight EPG fetch job runtime (additive; gated by `[epg].enabled`).
+    pub epg_runtime: Arc<EpgRuntime>,
     /// Timeshift router
     pub timeshift_router: Arc<RwLock<TimeshiftRouter>>,
     /// Live multicast channel registry owned by the front streaming server
@@ -159,6 +162,10 @@ impl AppState {
         let epg_matcher = Arc::new(RwLock::new(EpgMatcher::new(
             settings.epg.to_epg_matcher_config(),
         )));
+        // EPG fetch job state machine; enabled flag mirrors [epg].enabled
+        // (dormant tables/routes are fine, the daily task is only spawned by
+        // main when the switch is on).
+        let epg_runtime = EpgRuntime::new(settings.epg.enabled);
         // validate() already ran during Settings::parse, so this is Ok in
         // practice; unwrap_or_default() is a defensive fallback.
         let timeshift_router = Arc::new(RwLock::new(TimeshiftRouter::new(
@@ -207,6 +214,7 @@ impl AppState {
             settings,
             channel_manager,
             epg_matcher,
+            epg_runtime,
             timeshift_router,
             streaming_registry,
             source_policy,
