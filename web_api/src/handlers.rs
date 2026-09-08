@@ -412,6 +412,10 @@ pub async fn get_diag(State(state): State<Arc<AppState>>) -> impl IntoResponse {
     let (policy_channels, policy_sources, policy_redirects, policy_rejects) =
         state.source_policy.stats();
 
+    // EPG fetch job summary (additive; present even while the feature is off,
+    // with enabled=false so dashboards can render a dormant state).
+    let epg_job = state.epg_runtime.snapshot().await;
+
     ApiResponse::success(json!({
         "ts": ts_ms,
         "server": {
@@ -462,6 +466,10 @@ pub async fn get_diag(State(state): State<Arc<AppState>>) -> impl IntoResponse {
         "settings": {
             "source_policy_enabled": state.app_settings.is_source_policy_enabled(),
             "import_group_enabled": state.app_settings.is_import_group_enabled(),
+        },
+        "epg": {
+            "enabled": state.settings.epg.enabled,
+            "job": epg_job,
         },
         "channels": channels_status,
     }))
