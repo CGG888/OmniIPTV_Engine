@@ -576,7 +576,9 @@ function epgShowProgram(number) {
   var date = epgProbeDate();
   epgProgCand = { number: cand.number, name: cand.name, tvg_id: cand.tvg_id, date: date };
   var t = document.getElementById("epgProgTitle");
-  if (t) t.textContent = cand.name + " · " + date;
+  if (t) t.textContent = cand.name;
+  var s = document.getElementById("epgProgSub");
+  if (s) s.textContent = date + "（+08:00）节目单";
   var body = document.getElementById("epgProgBody");
   if (body) body.innerHTML = '<p class="note">查询中…</p>';
   epgOpenProg();
