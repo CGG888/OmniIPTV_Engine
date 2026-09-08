@@ -250,8 +250,10 @@ pub async fn own_epg_keys(
     }
 
     // channel_pk is the engine channel handle (logical_channels.number).
-    let alias_keys: Vec<String> = sqlx::query_scalar(
-        "SELECT a.epg_key FROM epg_aliases a
+    // Manual bindings win over auto rows of the same (channel, provider);
+    // `provider = '*'` rows act as a global fallback and are always kept.
+    let alias_rows: Vec<(i64, String, String, String)> = sqlx::query_as(
+        "SELECT a.channel_pk, a.provider, a.epg_key, a.source FROM epg_aliases a
          JOIN logical_channels c ON c.number = a.channel_pk
          WHERE a.provider = ?1 OR a.provider = '*'",
     )
@@ -259,9 +261,20 @@ pub async fn own_epg_keys(
     .fetch_all(db)
     .await
     .map_err(|e| format!("failed to load epg aliases: {}", e))?;
-    for k in alias_keys {
-        let k = k.trim();
-        if !k.is_empty() {
+    let manual_pairs: HashSet<(i64, String)> = alias_rows
+        .iter()
+        .filter(|(_, prov, _, src)| src == "manual" && prov != "*")
+        .map(|(pk, prov, _, _)| (*pk, prov.clone()))
+        .collect();
+    for (pk, prov, key, src) in alias_rows {
+        let k = key.trim();
+        if k.is_empty() {
+            continue;
+        }
+        let shadowed = !src.eq_ignore_ascii_case("manual")
+            && prov != "*"
+            && manual_pairs.contains(&(pk, prov.clone()));
+        if !shadowed {
             keys.insert(k.to_string());
         }
     }

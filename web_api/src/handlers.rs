@@ -2046,6 +2046,37 @@ pub async fn update_channel_meta(
         }
     }
 
+    // EPG alias binding (additive; ignored while [epg].enabled is off so the
+    // default meta payload/behaviour never regresses). `epg_aliases` is an
+    // array of { "provider": "...", "epg_key": "..." } manual rows.
+    if state.settings.epg.enabled {
+        if let Some(arr) = payload.get("epg_aliases").and_then(|v| v.as_array()) {
+            for item in arr {
+                let provider = item
+                    .get("provider")
+                    .and_then(|v| v.as_str())
+                    .map(|s| s.trim())
+                    .filter(|s| !s.is_empty());
+                let epg_key = item
+                    .get("epg_key")
+                    .and_then(|v| v.as_str())
+                    .map(|s| s.trim())
+                    .filter(|s| !s.is_empty());
+                if let (Some(provider), Some(epg_key)) = (provider, epg_key) {
+                    let _ = omni_core_logic::epg_store::upsert_alias(
+                        &state.db,
+                        num,
+                        provider,
+                        epg_key,
+                        "manual",
+                        1.0,
+                    )
+                    .await;
+                }
+            }
+        }
+    }
+
     // Optional full source-list rewrite: `sources` is an array of URL strings.
     // Sources are renumbered in list order; the old active index is kept when
     // it still points at an existing source (otherwise clamped to the first).
