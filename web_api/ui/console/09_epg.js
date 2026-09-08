@@ -185,16 +185,26 @@ function epgRefetch(refreshAll) {
 }
 
 // ---- P5 coverage summary ----
+var epgCovGroups = [];
+function epgJumpGroup(i) {
+  var g = (epgCovGroups[i] || {}).group || "";
+  if (!g) return;
+  window.__epgJumpGroup = g;
+  location.hash = "#channels";
+}
 function epgCoverageLoad() {  var box = document.getElementById("epgCov");
   if (!box) return;
   epgGet("/api/epg/coverage").then(function (j) {
     if (!j || j.success !== true) { box.innerHTML = ""; return; }
     var groups = j.data.groups || [];
+    epgCovGroups = groups;
     if (!groups.length) { box.innerHTML = '<p class="note">暂无频道分组数据。</p>'; return; }
-    var hh = ['<table class="tbl"><thead><tr><th>分组</th><th>频道</th><th>有EPG</th><th>无EPG</th><th>台标ok</th><th>有台标URL</th></tr></thead><tbody>'];
-    groups.forEach(function (g) {
+    var hh = ['<table class="tbl"><thead><tr><th>分组</th><th>频道</th><th>有EPG</th><th>无EPG</th><th>台标ok</th><th>有台标URL</th><th></th></tr></thead><tbody>'];
+    groups.forEach(function (g, idx) {
+      var jump = g.group ? epgAct("跳转", "epgJumpGroup(" + idx + ")") : "";
       hh.push("<tr><td>" + epgEsc(g.group || "(未分组)") + "</td><td>" + g.total + "</td><td>" +
-        g.with_epg + "</td><td>" + g.no_epg + "</td><td>" + g.logo_ok + "</td><td>" + g.logo_url + "</td></tr>");
+        g.with_epg + "</td><td>" + g.no_epg + "</td><td>" + g.logo_ok + "</td><td>" + g.logo_url +
+        "</td><td>" + jump + "</td></tr>");
     });
     hh.push("</tbody></table>");
     box.innerHTML = hh.join("");

@@ -210,6 +210,16 @@
     body.innerHTML = "";
     var list = (diag && diag.channels) || [];
     buildGroupOptions(list);
+    // Group jump requested from the EPG tab coverage panel.
+    var jg = window.__epgJumpGroup;
+    if (jg) {
+      window.__epgJumpGroup = null;
+      var gsel = $("grpSel");
+      if (gsel && list.some(function (c) { return c.group === jg; })) {
+        gsel.value = jg;
+        curGroup = jg;
+      }
+    }
 
     var q = ($("chSearch").value || "").trim().toLowerCase();
     var base = q
