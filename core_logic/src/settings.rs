@@ -470,6 +470,30 @@ pub struct EpgSettings {
     pub enabled: bool,
     pub max_levenshtein_distance: u32,
     pub fts5_tokenizer: String,
+    /// Daily fetch hour (0-23, engine-local time); used by the EPG scheduler.
+    /// Per-field defaults keep existing `[epg]` sections parsing.
+    #[serde(default = "default_fetch_hour")]
+    pub fetch_hour: u32,
+    /// Days fetched ahead per provider round (parsed; consumed with the
+    /// scheduler's date windowing).
+    #[serde(default = "default_prefetch_days")]
+    pub prefetch_days: u32,
+    /// Retention window for epg_cache rows (parsed; consumed by the cleanup
+    /// task in iteration 3).
+    #[serde(default = "default_retention_days")]
+    pub retention_days: u32,
+}
+
+fn default_fetch_hour() -> u32 {
+    4
+}
+
+fn default_prefetch_days() -> u32 {
+    3
+}
+
+fn default_retention_days() -> u32 {
+    10
 }
 
 impl Default for EpgSettings {
@@ -478,6 +502,9 @@ impl Default for EpgSettings {
             enabled: false,
             max_levenshtein_distance: 5,
             fts5_tokenizer: "trigram".to_string(),
+            fetch_hour: default_fetch_hour(),
+            prefetch_days: default_prefetch_days(),
+            retention_days: default_retention_days(),
         }
     }
 }
@@ -576,6 +603,7 @@ mod tests {
         // [epg]
         assert_eq!(settings.epg.enabled, false); // additive gate default OFF
         assert_eq!(settings.epg.max_levenshtein_distance, 5);
+        assert_eq!(settings.epg.fetch_hour, 4);
         assert!(settings.epg.to_epg_matcher_config().enable_fts5);
 
         // [timeshift]
@@ -630,6 +658,8 @@ mod tests {
         assert!(settings.logging.dir.is_none());
         // epg gate stays off without a section / key.
         assert!(!settings.epg.enabled);
+        assert_eq!(settings.epg.fetch_hour, 4);
+        assert_eq!(settings.epg.retention_days, 10);
     }
 
     #[test]
