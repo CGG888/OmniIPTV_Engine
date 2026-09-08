@@ -15,6 +15,7 @@ use super::epg_admin;
 use super::epg_capacity;
 use super::epg_xmltv_export;
 use super::handlers;
+use super::playlist_export;
 use super::state::AppState;
 use super::ws_console::ws_handler;
 
@@ -139,6 +140,10 @@ pub fn create_router(state: Arc<AppState>) -> Router {
         // XMLTV re-export B (gated by [epg].enabled; dirty-rebuild + 304)
         .route("/epg.xml", get(epg_xmltv_export::epg_xml))
         .route("/epg.xml.gz", get(epg_xmltv_export::epg_xml_gz))
+        // Channel-list exports for IPTV clients (对外接口; toggleable, default on)
+        .route("/iptv.m3u", get(playlist_export::export_m3u))
+        .route("/iptv.m3u8", get(playlist_export::export_m3u))
+        .route("/iptv.json", get(playlist_export::export_json))
         .with_state(state)
         .fallback(fallback_handler)
 }

@@ -16,6 +16,7 @@ pub mod epg_scheduler;
 pub mod epg_xmltv_export;
 pub mod logo_download;
 pub mod m3u_exporter;
+pub mod playlist_export;
 pub mod ws_console;
 pub mod config;
 pub mod error;

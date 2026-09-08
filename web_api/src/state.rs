@@ -24,6 +24,11 @@ use crate::log_filter::DynLevelFilter;
 pub const KEY_SOURCE_POLICY_ENABLED: &str = "source_policy_enabled";
 pub const KEY_IMPORT_GROUP_ENABLED: &str = "import_group_enabled";
 pub const KEY_SOURCE_FOLLOW_ENABLED: &str = "source_follow_enabled";
+/// Outward playlist-export toggles (console 对外接口 page). Read from the
+/// `settings` table on every request (playlist generation is not a hot path),
+/// defaulting to ON when the row is absent.
+pub const KEY_EXPORT_M3U_ENABLED: &str = "export_m3u_enabled";
+pub const KEY_EXPORT_JSON_ENABLED: &str = "export_json_enabled";
 
 /// Runtime toggles exposed by the console settings page.
 ///
@@ -96,6 +101,12 @@ pub async fn persist_setting(pool: &Pool<Sqlite>, key: &str, value: &str) {
     .bind(value)
     .execute(pool)
     .await;
+}
+
+/// Read a persisted runtime boolean setting; `dflt` applies when the row is
+/// absent or unreadable. "0" is the only false value (any other content = true).
+pub async fn runtime_bool_setting(pool: &Pool<Sqlite>, key: &str, dflt: bool) -> bool {
+    db_setting(pool, key).await.map(|v| v != "0").unwrap_or(dflt)
 }
 
 /// Application shared state

@@ -2858,6 +2858,20 @@ pub async fn update_settings(
         changed = true;
     }
 
+    // Outward playlist-export toggles (console 对外接口): persisted key-value
+    // switches, read from the `settings` table by the export handlers
+    // themselves (not hot-path mirrors). Default = enabled (absent row).
+    let export_keys = [
+        ("export_m3u_enabled", super::state::KEY_EXPORT_M3U_ENABLED),
+        ("export_json_enabled", super::state::KEY_EXPORT_JSON_ENABLED),
+    ];
+    for (json_key, db_key) in export_keys {
+        if let Some(v) = payload.get(json_key).and_then(|x| x.as_bool()) {
+            super::state::persist_setting(&state.db, db_key, if v { "1" } else { "0" }).await;
+            changed = true;
+        }
+    }
+
     // Runtime-adjustable no-data watchdog tunables (ephemeral on purpose: not
     // persisted to the DB, so there is no "DB override vs config file"
     // precedence ambiguity — a restart reverts to [failover.watchdog]).
@@ -3045,7 +3059,7 @@ pub async fn update_settings(
     if !changed {
         return ApiResponse::<Value>::error_with_status(
             StatusCode::BAD_REQUEST,
-            "No supported setting provided (source_policy_enabled / import_group_enabled / source_follow_enabled / watchdog / failover / logging)",
+            "No supported setting provided (source_policy_enabled / import_group_enabled / source_follow_enabled / export_m3u_enabled / export_json_enabled / watchdog / failover / logging)",
         )
         .into_response();
     }
@@ -3061,10 +3075,24 @@ async fn settings_json(state: &Arc<AppState>) -> Value {
         .read()
         .unwrap_or_else(|e| e.into_inner());
     let lv = state.log_filter.name();
+    let export_m3u = super::state::runtime_bool_setting(
+        &state.db,
+        super::state::KEY_EXPORT_M3U_ENABLED,
+        true,
+    )
+    .await;
+    let export_json = super::state::runtime_bool_setting(
+        &state.db,
+        super::state::KEY_EXPORT_JSON_ENABLED,
+        true,
+    )
+    .await;
     json!({
         "source_policy_enabled": state.app_settings.is_source_policy_enabled(),
         "import_group_enabled": state.app_settings.is_import_group_enabled(),
         "source_follow_enabled": state.app_settings.is_source_follow_enabled(),
+        "export_m3u_enabled": export_m3u,
+        "export_json_enabled": export_json,
         "watchdog": {
             "poll_interval_ms": wd.poll_interval_ms,
             "no_data_polls": wd.no_data_polls,
