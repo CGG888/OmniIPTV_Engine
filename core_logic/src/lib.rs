@@ -7,6 +7,7 @@
 
 pub mod channel_manager;
 pub mod epg_matcher;
+pub mod epg_store;
 pub mod timeshift;
 pub mod database;
 pub mod error;

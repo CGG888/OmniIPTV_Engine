@@ -1,0 +1,281 @@
+//! Runtime EPG/logos provider store (EPG localization iteration 1).
+//!
+//! CRUD over the `epg_providers` table, which the engine edits at runtime
+//! (SQLite) instead of through `config.toml` — providers are mirror lists whose
+//! priority/enabled state changes without a restart. Additive & dormant: the
+//! table may exist while `[epg].enabled` is off; nothing here touches any
+//! existing data path.
+
+use serde::{Deserialize, Serialize};
+use sqlx::{Pool, Sqlite};
+
+/// One runtime EPG/logos provider row.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct EpgProvider {
+    pub id: i64,
+    pub name: String,
+    /// `xmltv` (whole-file pull) or `diyp` (per-channel JSON query).
+    pub kind: String,
+    pub url: String,
+    /// Lower wins when the engine picks the mirror order.
+    pub priority: i64,
+    pub enabled: bool,
+    pub timezone: Option<String>,
+    pub updated_at: i64,
+}
+
+/// Payload accepted for create/update. New optional keys keep the payload
+/// additive; `kind`/`url` are required.
+#[derive(Debug, Clone, Deserialize)]
+pub struct EpgProviderInput {
+    pub name: String,
+    #[serde(default = "default_kind")]
+    pub kind: String,
+    pub url: String,
+    #[serde(default = "default_priority")]
+    pub priority: i64,
+    #[serde(default = "default_enabled")]
+    pub enabled: bool,
+    #[serde(default)]
+    pub timezone: Option<String>,
+}
+
+fn default_kind() -> String {
+    "xmltv".to_string()
+}
+
+fn default_enabled() -> bool {
+    true
+}
+
+fn default_priority() -> i64 {
+    0
+}
+
+fn from_row(
+    (id, name, kind, url, priority, enabled, timezone, updated_at): (
+        i64,
+        String,
+        String,
+        String,
+        i64,
+        bool,
+        Option<String>,
+        i64,
+    ),
+) -> EpgProvider {
+    EpgProvider {
+        id,
+        name,
+        kind,
+        url,
+        priority,
+        enabled,
+        timezone,
+        updated_at,
+    }
+}
+
+/// Validate a payload before it touches the DB (additive, fail-fast).
+pub fn validate(input: &EpgProviderInput) -> Result<(), String> {
+    if input.name.trim().is_empty() {
+        return Err("provider name must not be empty".to_string());
+    }
+    if input.kind != "xmltv" && input.kind != "diyp" {
+        return Err("provider kind must be 'xmltv' or 'diyp'".to_string());
+    }
+    let url = input.url.trim();
+    if url.is_empty() {
+        return Err("provider url must not be empty".to_string());
+    }
+    if !(url.starts_with("http://") || url.starts_with("https://")) {
+        return Err("provider url must start with http:// or https://".to_string());
+    }
+    Ok(())
+}
+
+/// All providers, mirror order first (priority asc, then id asc).
+pub async fn list(db: &Pool<Sqlite>) -> Result<Vec<EpgProvider>, sqlx::Error> {
+    let rows = sqlx::query_as::<_, (i64, String, String, String, i64, bool, Option<String>, i64)>(
+        "SELECT id, name, kind, url, priority, enabled, timezone, updated_at
+         FROM epg_providers ORDER BY priority ASC, id ASC",
+    )
+    .fetch_all(db)
+    .await?;
+    Ok(rows.into_iter().map(from_row).collect())
+}
+
+/// One provider by id.
+pub async fn get(db: &Pool<Sqlite>, id: i64) -> Result<Option<EpgProvider>, sqlx::Error> {
+    let row = sqlx::query_as::<_, (i64, String, String, String, i64, bool, Option<String>, i64)>(
+        "SELECT id, name, kind, url, priority, enabled, timezone, updated_at
+         FROM epg_providers WHERE id = ?",
+    )
+    .bind(id)
+    .fetch_optional(db)
+    .await?;
+    Ok(row.map(from_row))
+}
+
+async fn name_taken(db: &Pool<Sqlite>, name: &str, except_id: Option<i64>) -> bool {
+    let exists: Option<i64> = match except_id {
+        Some(id) => {
+            sqlx::query_scalar(
+                "SELECT id FROM epg_providers WHERE name = ? AND id <> ? LIMIT 1",
+            )
+            .bind(name)
+            .bind(id)
+            .fetch_optional(db)
+            .await
+            .unwrap_or(None)
+        }
+        None => {
+            sqlx::query_scalar("SELECT id FROM epg_providers WHERE name = ? LIMIT 1")
+                .bind(name)
+                .fetch_optional(db)
+                .await
+                .unwrap_or(None)
+        }
+    };
+    exists.is_some()
+}
+
+/// Create a provider (name must be unique).
+pub async fn insert(
+    db: &Pool<Sqlite>,
+    input: &EpgProviderInput,
+) -> Result<EpgProvider, String> {
+    validate(input)?;
+    let name = input.name.trim().to_string();
+    if name_taken(db, &name, None).await {
+        return Err(format!("provider name already exists: {}", name));
+    }
+    let row = sqlx::query_as::<_, (i64, String, String, String, i64, bool, Option<String>, i64)>(
+        "INSERT INTO epg_providers (name, kind, url, priority, enabled, timezone, updated_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, strftime('%s','now'))
+         RETURNING id, name, kind, url, priority, enabled, timezone, updated_at",
+    )
+    .bind(&name)
+    .bind(input.kind.trim())
+    .bind(input.url.trim())
+    .bind(input.priority)
+    .bind(input.enabled)
+    .bind(&input.timezone)
+    .fetch_one(db)
+    .await
+    .map_err(|e| format!("failed to insert provider: {}", e))?;
+    Ok(from_row(row))
+}
+
+/// Update a provider in place (id must exist); returns the fresh row.
+pub async fn update(
+    db: &Pool<Sqlite>,
+    id: i64,
+    input: &EpgProviderInput,
+) -> Result<Option<EpgProvider>, String> {
+    validate(input)?;
+    let name = input.name.trim().to_string();
+    if name_taken(db, &name, Some(id)).await {
+        return Err(format!("provider name already exists: {}", name));
+    }
+    let res = sqlx::query(
+        "UPDATE epg_providers
+         SET name = ?1, kind = ?2, url = ?3, priority = ?4, enabled = ?5, timezone = ?6,
+             updated_at = strftime('%s','now')
+         WHERE id = ?7",
+    )
+    .bind(&name)
+    .bind(input.kind.trim())
+    .bind(input.url.trim())
+    .bind(input.priority)
+    .bind(input.enabled)
+    .bind(&input.timezone)
+    .bind(id)
+    .execute(db)
+    .await
+    .map_err(|e| format!("failed to update provider: {}", e))?;
+    if res.rows_affected() == 0 {
+        return Ok(None);
+    }
+    get(db, id).await.map_err(|e| format!("failed to reload provider: {}", e))
+}
+
+/// Flip only the enabled flag (mirror停用/启用 without rewriting the row).
+pub async fn set_enabled(db: &Pool<Sqlite>, id: i64, on: bool) -> Result<bool, String> {
+    let res = sqlx::query(
+        "UPDATE epg_providers SET enabled = ?1, updated_at = strftime('%s','now') WHERE id = ?2",
+    )
+    .bind(on)
+    .bind(id)
+    .execute(db)
+    .await
+    .map_err(|e| format!("failed to toggle provider: {}", e))?;
+    Ok(res.rows_affected() > 0)
+}
+
+/// Delete a provider; returns whether a row was removed.
+pub async fn delete(db: &Pool<Sqlite>, id: i64) -> Result<bool, String> {
+    let res = sqlx::query("DELETE FROM epg_providers WHERE id = ?")
+        .bind(id)
+        .execute(db)
+        .await
+        .map_err(|e| format!("failed to delete provider: {}", e))?;
+    Ok(res.rows_affected() > 0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::database::{create_pool, run_migrations, DatabaseConfig};
+
+    fn input(name: &str) -> EpgProviderInput {
+        EpgProviderInput {
+            name: name.to_string(),
+            kind: "xmltv".to_string(),
+            url: "http://epg.example.com/e.xml".to_string(),
+            priority: 0,
+            enabled: true,
+            timezone: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn provider_crud_roundtrip() {
+        let pool = create_pool(&DatabaseConfig::sqlite(":memory:"))
+            .await
+            .expect("test pool");
+        run_migrations(&pool).await.expect("migrations");
+
+        let p = insert(&pool, &input("51zmt")).await.expect("insert");
+        assert_eq!(p.name, "51zmt");
+        assert!(p.enabled);
+        assert_eq!(list(&pool).await.expect("list").len(), 1);
+
+        let mut changed = input("51zmt");
+        changed.enabled = false;
+        let u = update(&pool, p.id, &changed).await.expect("update").expect("row");
+        assert!(!u.enabled);
+
+        assert!(set_enabled(&pool, p.id, true).await.expect("toggle"));
+        assert!(get(&pool, p.id).await.expect("get").expect("row").enabled);
+
+        assert!(delete(&pool, p.id).await.expect("delete"));
+        assert!(list(&pool).await.expect("list").is_empty());
+    }
+
+    #[tokio::test]
+    async fn provider_rejects_invalid_kind_and_url() {
+        let pool = create_pool(&DatabaseConfig::sqlite(":memory:"))
+            .await
+            .expect("test pool");
+        run_migrations(&pool).await.expect("migrations");
+
+        let mut bad_kind = input("bad");
+        bad_kind.kind = "nope".to_string();
+        assert!(insert(&pool, &bad_kind).await.is_err());
+
+        let mut bad_url = input("bad2");
+        bad_url.url = "rtp://239.1.1.1:5000".to_string();
+        assert!(insert(&pool, &bad_url).await.is_err());
+    }
+}
