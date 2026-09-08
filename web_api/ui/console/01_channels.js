@@ -212,6 +212,14 @@
     } else if (curGroup !== "__all") {
       base = base.filter(function (c) { return c.group === curGroup; });
     }
+    // EPG/logo filter (badge data from /api/diag per-channel fields).
+    var epgFlt = $("epgFlt");
+    var ef = epgFlt ? epgFlt.value : "all";
+    if (ef === "no_epg") {
+      base = base.filter(function (c) { return !c.has_epg; });
+    } else if (ef === "no_logo") {
+      base = base.filter(function (c) { return c.logo_status !== "ok"; });
+    }
     $("chEmpty").style.display = list.length ? "none" : "block";
 
     if (!base.length) {
@@ -246,6 +254,13 @@
       var cbBadge = cb.open
         ? '<span class="badge b-red">熔断</span>'
         : (cb.failures ? '<span class="badge b-amber">失败 ' + cb.failures + "</span>" : "");
+      var epgBadges = c.has_epg
+        ? '<span class="badge b-green" title="该频道有 EPG 节目">EPG</span>'
+        : '<span class="badge b-gray" title="无 EPG 节目">无EPG</span>';
+      var ls = c.logo_status || "none";
+      var lsCls = ls === "ok" ? "b-green" : (ls === "missing" ? "b-red" : (ls === "pending" || ls === "retry" ? "b-amber" : "b-gray"));
+      var lsTxt = ls === "ok" ? "台标✓" : (ls === "none" ? "无台标" : "台标" + ls);
+      epgBadges += ' <span class="badge ' + lsCls + '" title="logo_registry: ' + esc(ls) + '">' + lsTxt + "</span>";
       var isExpanded = !!expandedIds[c.id];
 
       var box = document.createElement("div");
@@ -263,6 +278,7 @@
         '<div class="chan-name-row">' +
         '<span class="name">' + esc(c.name) + "</span>" +
         (c.group ? '<span class="grp-badge">[' + esc(c.group) + "]</span>" : "") +
+        epgBadges +
         cbBadge +
         "</div>" +
         '<div class="chan-meta"><span class="id">#' + (c.id != null ? c.id : "-") + " · " + srcs.length + " 个源</span></div>" +
@@ -442,6 +458,13 @@
     curPage = 1;
     if (diag) renderChannels();
   });
+  var epgFltEl = $("epgFlt");
+  if (epgFltEl) {
+    epgFltEl.addEventListener("change", function () {
+      curPage = 1;
+      if (diag) renderChannels();
+    });
+  }
   $("pgPrev").addEventListener("click", function () {
     if (curPage > 1) { curPage -= 1; renderChannels(); }
   });
