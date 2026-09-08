@@ -269,6 +269,67 @@ pub async fn own_epg_keys(
     Ok(keys)
 }
 
+/// One ingested programme row served by export A (`/api/epg/program`).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct EpgCacheRow {
+    pub channel_id: String,
+    pub provider: String,
+    pub program_name: String,
+    pub start_time: i64,
+    pub end_time: i64,
+    pub description: Option<String>,
+}
+
+/// Programmes for one EPG key + local day, ordered by start (export A view).
+pub async fn programs_on_date(
+    db: &Pool<Sqlite>,
+    channel: &str,
+    date: &str,
+) -> Result<Vec<EpgCacheRow>, String> {
+    let rows = sqlx::query_as::<_, (String, String, String, i64, i64, Option<String>)>(
+        "SELECT channel_id, provider, program_name, start_time, end_time, description
+         FROM epg_cache
+         WHERE channel_id = ? AND date = ?
+         ORDER BY start_time ASC
+         LIMIT 500",
+    )
+    .bind(channel)
+    .bind(date)
+    .fetch_all(db)
+    .await
+    .map_err(|e| format!("failed to query epg_cache: {}", e))?;
+    Ok(rows
+        .into_iter()
+        .map(
+            |(channel_id, provider, program_name, start_time, end_time, description)| EpgCacheRow {
+                channel_id,
+                provider,
+                program_name,
+                start_time,
+                end_time,
+                description,
+            },
+        )
+        .collect())
+}
+
+/// Local calendar date (`YYYY-MM-DD`) for a viewer-facing default (offset secs).
+pub fn local_date(offset_secs: i64) -> String {
+    use chrono::{DateTime, FixedOffset, Utc};
+    let off = FixedOffset::east_opt(offset_secs as i32)
+        .unwrap_or_else(|| FixedOffset::east_opt(8 * 3600).expect("fixed offset"));
+    match DateTime::<Utc>::from_timestamp(
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs() as i64)
+            .unwrap_or(0),
+        0,
+    ) {
+        Some(dt) => dt.with_timezone(&off).format("%Y-%m-%d").to_string(),
+        None => String::new(),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

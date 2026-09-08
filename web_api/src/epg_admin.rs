@@ -5,12 +5,13 @@
 //! feature switch is off the routes answer 404 with an explicit hint so the
 //! console can show an empty/dormant state instead of misleading data.
 
-use axum::extract::{Path, State};
+use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;
 use axum::response::IntoResponse;
 use axum::Json;
 use serde::Serialize;
 use serde_json::{json, Value};
+use std::collections::HashMap;
 use std::sync::Arc;
 
 use omni_core_logic::epg_store::{self, EpgProvider, EpgProviderInput};
@@ -218,6 +219,41 @@ pub async fn fetch_cancel(State(state): State<Arc<AppState>>) -> impl IntoRespon
     }
     let cancelled = epg_scheduler::cancel_fetch(&state).await;
     ApiResponse::success(json!({ "cancelled": cancelled })).into_response()
+}
+
+/// GET /api/epg/program?ch=<epg key>&date=YYYY-MM-DD - export A (programme
+/// timeline for one channel/day; `date` defaults to today, +08:00 viewer time).
+pub async fn epg_program(
+    State(state): State<Arc<AppState>>,
+    Query(params): Query<HashMap<String, String>>,
+) -> impl IntoResponse {
+    if !state.settings.epg.enabled {
+        return disabled::<Value>().into_response();
+    }
+    let ch = match params.get("ch").map(|s| s.trim()).filter(|s| !s.is_empty()) {
+        Some(c) => c.to_string(),
+        None => {
+            return ApiResponse::<Value>::error_with_status(
+                StatusCode::BAD_REQUEST,
+                "Missing 'ch' (EPG key) parameter",
+            )
+            .into_response();
+        }
+    };
+    let date = params
+        .get("date")
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| omni_core_logic::epg_store::local_date(8 * 3600));
+    match omni_core_logic::epg_store::programs_on_date(&state.db, &ch, &date).await {
+        Ok(programs) => ApiResponse::success(json!({
+            "channel": ch,
+            "date": date,
+            "programs": programs,
+        }))
+        .into_response(),
+        Err(e) => ApiResponse::<Value>::error(e.to_string()).into_response(),
+    }
 }
 
 /// GET /api/epg/logos/status - logo registry list + current config.
