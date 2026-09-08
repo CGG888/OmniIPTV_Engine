@@ -256,6 +256,99 @@ pub async fn epg_program(
     }
 }
 
+/// GET /api/epg/channel/:number/programs?date=YYYY-MM-DD - programme timeline
+/// for one logical channel (edit-modal "today" panel). Resolves every EPG key
+/// of that channel (`epg_channel_id` + `epg_aliases.epg_key`), merges the rows
+/// across providers/keys, dedupes by start_time and sorts by start. `date`
+/// defaults to today (+08:00 viewer time). Gated like the other EPG exports.
+pub async fn epg_channel_programs(
+    State(state): State<Arc<AppState>>,
+    Path(number): Path<i64>,
+    Query(params): Query<HashMap<String, String>>,
+) -> impl IntoResponse {
+    if !state.settings.epg.enabled {
+        return disabled::<Value>().into_response();
+    }
+    let date = params
+        .get("date")
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| omni_core_logic::epg_store::local_date(8 * 3600));
+
+    let name_row: Option<String> = match sqlx::query_scalar(
+        "SELECT name FROM logical_channels WHERE number = ?",
+    )
+    .bind(number)
+    .fetch_optional(&state.db)
+    .await
+    {
+        Ok(v) => v,
+        Err(e) => {
+            return ApiResponse::<Value>::error(format!("channel query failed: {}", e))
+                .into_response()
+        }
+    };
+    let Some(name) = name_row else {
+        return ApiResponse::<Value>::error_with_status(
+            StatusCode::NOT_FOUND,
+            "channel not found",
+        )
+        .into_response();
+    };
+
+    // All EPG keys this channel can resolve to: its own tvg-id plus every
+    // alias row bound to it (manual + auto).
+    let mut keys: Vec<String> = Vec::new();
+    let own_id: Option<String> = match sqlx::query_scalar(
+        "SELECT epg_channel_id FROM logical_channels WHERE number = ?",
+    )
+    .bind(number)
+    .fetch_optional(&state.db)
+    .await
+    {
+        Ok(v) => v.flatten(),
+        Err(_) => None,
+    };
+    if let Some(id) = own_id {
+        if !id.trim().is_empty() {
+            keys.push(id);
+        }
+    }
+    let alias_keys: Vec<String> =
+        match sqlx::query_scalar("SELECT epg_key FROM epg_aliases WHERE channel_pk = ?")
+            .bind(number)
+            .fetch_all(&state.db)
+            .await
+        {
+            Ok(k) => k,
+            Err(_) => Vec::new(),
+        };
+    keys.extend(alias_keys);
+
+    let mut programs: Vec<omni_core_logic::epg_store::EpgCacheRow> = Vec::new();
+    let mut seen: std::collections::HashSet<i64> = std::collections::HashSet::new();
+    for key in &keys {
+        if let Ok(rows) = omni_core_logic::epg_store::programs_on_date(&state.db, key, &date).await
+        {
+            for p in rows {
+                if !seen.insert(p.start_time) {
+                    continue;
+                }
+                programs.push(p);
+            }
+        }
+    }
+    programs.sort_by_key(|p| p.start_time);
+
+    ApiResponse::success(json!({
+        "number": number,
+        "name": name,
+        "date": date,
+        "programs": programs,
+    }))
+    .into_response()
+}
+
 /// GET /api/epg/debug/match?name=<channel>&threshold=<dist> - P3 match-test
 /// tool: score every engine channel against the query (normalized
 /// Levenshtein), return candidates within `threshold` (default 5).
@@ -486,7 +579,8 @@ pub async fn epg_coverage(State(state): State<Arc<AppState>>) -> impl IntoRespon
     type Row = (Option<String>, i64, i64, i64, i64);
     let rows: Vec<Row> = match sqlx::query_as(
         "SELECT c.group_name, COUNT(*) AS total,
-                SUM(CASE WHEN c.epg_channel_id IS NOT NULL AND length(trim(c.epg_channel_id)) > 0
+                SUM(CASE WHEN (c.epg_channel_id IS NOT NULL AND length(trim(c.epg_channel_id)) > 0)
+                          OR EXISTS (SELECT 1 FROM epg_aliases a WHERE a.channel_pk = c.number)
                          THEN 1 ELSE 0 END) AS with_epg,
                 SUM(CASE WHEN r.status = 'ok' THEN 1 ELSE 0 END) AS logo_ok,
                 SUM(CASE WHEN c.logo IS NOT NULL AND length(trim(c.logo)) > 0

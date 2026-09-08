@@ -12,7 +12,7 @@ use futures_util::stream;
 use serde::Serialize;
 use serde_json::{json, Value};
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     io,
     net::{Ipv4Addr, SocketAddr},
     os::fd::AsRawFd,
@@ -326,6 +326,19 @@ pub async fn get_diag(State(state): State<Arc<AppState>>) -> impl IntoResponse {
             .into_iter()
             .collect();
 
+    // Logical channels that own an EPG alias binding (auto or manual). A
+    // channel "has EPG" when it declares a tvg-id (`epg_channel_id`) OR owns
+    // an alias row; association writes aliases, not epg_channel_id, so the
+    // list badge must not depend on the M3U tvg-id alone.
+    let alias_pks: HashSet<i64> = sqlx::query_scalar::<_, i64>(
+        "SELECT DISTINCT channel_pk FROM epg_aliases",
+    )
+    .fetch_all(&state.db)
+    .await
+    .unwrap_or_default()
+    .into_iter()
+    .collect();
+
     let channels_status: Vec<Value> = channel_status
         .iter()
         .map(|(c, cb)| {
@@ -354,10 +367,11 @@ pub async fn get_diag(State(state): State<Arc<AppState>>) -> impl IntoResponse {
                     }
                 })
                 .unwrap_or_else(|| "none".to_string());
-            let has_epg = meta
+            let has_epg = (meta
                 .and_then(|m| m.2.as_deref())
                 .map(|t| !t.trim().is_empty())
-                .unwrap_or(false);
+                .unwrap_or(false))
+                || alias_pks.contains(&(c.id as i64));
             json!({
                 "id": c.id,
                 "name": c.name.clone(),
@@ -690,6 +704,7 @@ pub async fn list_channels(
     let mut meta_by_number: HashMap<i64, (Option<String>, Option<String>, Option<String>)> =
         HashMap::new();
     let mut logo_status_by_number: HashMap<i64, String> = HashMap::new();
+    let mut alias_pks: HashSet<i64> = HashSet::new();
     if include_meta {
         let rows: Vec<(i64, Option<String>, Option<String>, Option<String>)> = sqlx::query_as(
             "SELECT number, group_name, logo, epg_channel_id FROM logical_channels",
@@ -708,6 +723,15 @@ pub async fn list_channels(
         for (number, status) in logos {
             logo_status_by_number.insert(number, status);
         }
+        // Alias-bound channels also count as having EPG (see diag).
+        alias_pks = sqlx::query_scalar::<_, i64>(
+            "SELECT DISTINCT channel_pk FROM epg_aliases",
+        )
+        .fetch_all(&state.db)
+        .await
+        .unwrap_or_default()
+        .into_iter()
+        .collect();
     }
 
     let channel_list: Vec<HashMap<String, Value>> = channels
@@ -722,10 +746,11 @@ pub async fn list_channels(
                     .get(&(c.id as i64))
                     .cloned()
                     .unwrap_or((None, None, None));
-                let has_epg = tvg
+                let has_epg = (tvg
                     .as_deref()
                     .map(|t| !t.trim().is_empty())
-                    .unwrap_or(false);
+                    .unwrap_or(false))
+                    || alias_pks.contains(&(c.id as i64));
                 let logo_status = match logo_status_by_number.get(&(c.id as i64)) {
                     Some(s) => s.clone(),
                     None if logo.as_deref().is_some() => "pending".to_string(),
