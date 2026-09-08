@@ -138,20 +138,31 @@ async fn serve_export(state: &AppState, headers: &HeaderMap, gzip: bool) -> axum
         }
     }
 
-    let (body, ctype) = if gzip {
-        (artifact.gz.clone(), "application/xml".to_string())
-    } else {
-        (artifact.xml.clone(), "application/xml".to_string())
-    };
-    let mut resp = axum::http::Response::builder()
-        .status(StatusCode::OK)
-        .header("Content-Type", ctype)
-        .header("Last-Modified", &artifact.last_modified)
-        .header("Cache-Control", "no-cache");
+    // Distinguish the two artifacts:
+    // - plain `.xml`: Content-Type application/xml, no encoding header;
+    // - `.xml.gz`: serve the gzip *file* as-is — Content-Type application/gzip
+    //   WITHOUT Content-Encoding (that header means transport encoding and
+    //   makes browsers transparently inflate the body and render it as XML,
+    //   so the .gz endpoint would not download); Content-Disposition makes
+    //   browsers offer a download instead of displaying inline.
     if gzip {
-        resp = resp.header("Content-Encoding", "gzip");
+        axum::http::Response::builder()
+            .status(StatusCode::OK)
+            .header("Content-Type", "application/gzip")
+            .header("Content-Disposition", "attachment; filename=\"epg.xml.gz\"")
+            .header("Last-Modified", &artifact.last_modified)
+            .header("Cache-Control", "no-cache")
+            .body(axum::body::Body::from(artifact.gz.clone()))
+            .unwrap()
+    } else {
+        axum::http::Response::builder()
+            .status(StatusCode::OK)
+            .header("Content-Type", "application/xml; charset=utf-8")
+            .header("Last-Modified", &artifact.last_modified)
+            .header("Cache-Control", "no-cache")
+            .body(axum::body::Body::from(artifact.xml.clone()))
+            .unwrap()
     }
-    resp.body(axum::body::Body::from(body)).unwrap()
 }
 
 /// GET /epg.xml — plain XMLTV export.
