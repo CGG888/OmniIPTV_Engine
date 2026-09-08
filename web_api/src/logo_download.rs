@@ -176,7 +176,7 @@ async fn save_file(
         let _ = std::fs::remove_file(&tmp);
         return record_fail(state, number, key, url, &format!("write: {}", e)).await;
     }
-    logo_store::upsert_registry(
+    let registry_ok = logo_store::upsert_registry(
         &state.db,
         number,
         Some(key),
@@ -186,7 +186,23 @@ async fn save_file(
         None,
     )
     .await
-    .is_ok()
+    .is_ok();
+    if registry_ok {
+        // Point the channel logo at the locally hosted file so clients stop
+        // hitting the upstream URL (only when the stored logo still equals the
+        // URL we just fetched - a manual later edit is never overwritten).
+        let local = format!("/logos/{}", key);
+        let _ = sqlx::query(
+            "UPDATE logical_channels SET logo = ?1
+             WHERE number = ?2 AND COALESCE(logo, '') = ?3",
+        )
+        .bind(&local)
+        .bind(number)
+        .bind(url)
+        .execute(&state.db)
+        .await;
+    }
+    registry_ok
 }
 
 async fn record_fail(state: &Arc<AppState>, number: i64, key: &str, url: &str, err: &str) -> bool {

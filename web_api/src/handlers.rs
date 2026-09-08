@@ -2090,7 +2090,8 @@ pub async fn update_channel_meta(
 
     // EPG alias binding (additive; ignored while [epg].enabled is off so the
     // default meta payload/behaviour never regresses). `epg_aliases` is an
-    // array of { "provider": "...", "epg_key": "..." } manual rows.
+    // array of { "provider": "...", "epg_key": "..." } manual rows; include
+    // `"remove": true` to delete that binding instead of upserting it.
     if state.settings.epg.enabled {
         if let Some(arr) = payload.get("epg_aliases").and_then(|v| v.as_array()) {
             for item in arr {
@@ -2104,16 +2105,31 @@ pub async fn update_channel_meta(
                     .and_then(|v| v.as_str())
                     .map(|s| s.trim())
                     .filter(|s| !s.is_empty());
+                let remove = item
+                    .get("remove")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false);
                 if let (Some(provider), Some(epg_key)) = (provider, epg_key) {
-                    let _ = omni_core_logic::epg_store::upsert_alias(
-                        &state.db,
-                        num,
-                        provider,
-                        epg_key,
-                        "manual",
-                        1.0,
-                    )
-                    .await;
+                    if remove {
+                        let _ = sqlx::query(
+                            "DELETE FROM epg_aliases WHERE channel_pk = ?1 AND provider = ?2 AND epg_key = ?3",
+                        )
+                        .bind(num)
+                        .bind(provider)
+                        .bind(epg_key)
+                        .execute(&state.db)
+                        .await;
+                    } else {
+                        let _ = omni_core_logic::epg_store::upsert_alias(
+                            &state.db,
+                            num,
+                            provider,
+                            epg_key,
+                            "manual",
+                            1.0,
+                        )
+                        .await;
+                    }
                 }
             }
         }
