@@ -137,6 +137,48 @@
     if (pk) pk.value = "";
     $("metaModal").style.display = "flex";
     loadAliases(c.id);
+    loadEpgToday(c.id);
+  }
+  // Today EPG of a logical channel (right column of the edit modal). Resolves
+  // every key (tvg-id + aliases) server-side via /api/epg/channel/:id/programs.
+  function fmtHhmm(epoch) {
+    if (epoch == null) return "-";
+    return new Date((epoch + 8 * 3600) * 1000).toISOString().slice(11, 16);
+  }
+  function loadEpgToday(cid) {
+    var box = $("mEpgToday");
+    if (!box) return;
+    box.innerHTML = '<p class="note">加载今日 EPG…</p>';
+    fetch("/api/epg/channel/" + cid + "/programs", { cache: "no-store" })
+      .then(function (r) { return r.json(); })
+      .then(function (j) {
+        if (!j || j.success !== true) {
+          var msg = (j && j.error) || "请求失败";
+          box.innerHTML = '<p class="note">' + (msg.indexOf("disabled") >= 0
+            ? "EPG 功能未启用（[epg].enabled=false）" : esc(msg)) + "</p>";
+          return;
+        }
+        var progs = (j.data && j.data.programs) || [];
+        var date = (j.data && j.data.date) || "";
+        if (!progs.length) {
+          box.innerHTML = '<p class="note">' + date + " 当日无节目 —— 需先绑定 EPG 别名并抓取。</p>";
+          return;
+        }
+        var hh = ['<table style="width:100%;border-collapse:collapse"><thead><tr>' +
+          '<th style="text-align:left;padding:2px 4px">时间</th><th style="text-align:left;padding:2px 4px">节目</th>' +
+          '<th style="text-align:left;padding:2px 4px">源</th></tr></thead><tbody>'];
+        progs.forEach(function (p) {
+          var t = fmtHhmm(p.start_time) + "–" + fmtHhmm(p.end_time);
+          var extra = (p.provider ? ' <span class="grp-badge">' + esc(p.provider) + "</span>" : "");
+          hh.push("<tr><td style='padding:3px 6px;white-space:nowrap;color:#7dd3fc'>" + esc(t) +
+            "</td><td style='padding:3px 6px'>" + esc(p.program_name) +
+            (p.description ? '<div style="color:#64748b;font-size:12px">' + esc(p.description) + "</div>" : "") +
+            "</td><td style='padding:3px 6px'>" + extra + "</td></tr>");
+        });
+        hh.push("</tbody></table>");
+        box.innerHTML = hh.join("");
+      })
+      .catch(function () { box.innerHTML = '<p class="note">网络错误</p>'; });
   }
   function loadAliases(cid) {
     fetch("/api/channels/" + cid + "?meta=1", { cache: "no-store" })
@@ -173,6 +215,7 @@
         .then(function (j) {
           if (!j || j.success !== true) throw new Error((j && j.error) || "移除失败");
           loadAliases(cid);
+          loadEpgToday(cid);
         })
         .catch(function (e) { alert("移除失败: " + e.message); });
     };
