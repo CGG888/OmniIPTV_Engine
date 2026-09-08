@@ -22,6 +22,7 @@ notify.workspace = true
 regex.workspace = true
 levenshtein.workspace = true
 lazy_static.workspace = true
+quick-xml.workspace = true
 omni_core_network = { path = "../core_network" }
 
 [dev-dependencies]
