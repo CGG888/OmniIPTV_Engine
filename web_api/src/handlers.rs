@@ -1814,6 +1814,8 @@ async fn run_m3u_import(state: &Arc<AppState>, entries: Vec<ParsedM3uEntry>) -> 
     // Async logo backfill after import (never blocks the import response);
     // no-op unless EPG/logos are enabled in local mode.
     crate::logo_download::backfill_after_import(state.clone());
+    // Cascade-clean collapsed duplicate copies (aliases/registry/logo files).
+    crate::epg_cleanup::purge_channels(&state, &surplus).await;
 
     let added = todo.iter().filter(|(_, _, n)| *n).count();
     Ok(json!({
@@ -1854,6 +1856,8 @@ pub async fn delete_channel(
                 .bind(channel_id as i64)
                 .execute(&state.db)
                 .await;
+            // Cascade: epg aliases / logo registry row + logo file.
+            crate::epg_cleanup::purge_channels(&state, &[channel_id as i64]).await;
             state.refresh_policy().await;
             ApiResponse::success(json!({ "deleted": true, "id": channel_id }))
         }
@@ -1932,6 +1936,10 @@ pub async fn delete_channels_batch(
         return ApiResponse::<Value>::error(format!("Failed to commit delete: {}", e))
             .into_response();
     }
+
+    // Cascade: epg aliases / logo registry rows + logo files for removed ids.
+    let removed_ids: Vec<i64> = ids.iter().map(|&n| n as i64).collect();
+    crate::epg_cleanup::purge_channels(&state, &removed_ids).await;
 
     state.refresh_policy().await;
     ApiResponse::success(json!({
