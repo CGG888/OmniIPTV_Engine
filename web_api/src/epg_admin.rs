@@ -156,6 +156,38 @@ pub async fn provider_delete(
     }
 }
 
+/// POST /api/epg/admin/providers/:id/test - single-source pull verification.
+/// Reuses the single-flight fetch round restricted to one provider (runs in
+/// the background; progress lands in the `/api/epg/admin/status` job snapshot).
+pub async fn provider_test(
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<i64>,
+) -> impl IntoResponse {
+    if !state.settings.epg.enabled {
+        return disabled::<Value>().into_response();
+    }
+    match epg_store::get(&state.db, id).await {
+        Ok(Some(_)) => {}
+        Ok(None) => {
+            return ApiResponse::<Value>::error_with_status(
+                StatusCode::NOT_FOUND,
+                "provider not found",
+            )
+            .into_response();
+        }
+        Err(e) => return ApiResponse::<Value>::error(e.to_string()).into_response(),
+    }
+    match epg_scheduler::request_fetch(state, Some(id)).await {
+        Ok(()) => ApiResponse::success(json!({ "started": true, "provider_id": id }))
+            .into_response(),
+        Err(e) if e.contains("already running") => {
+            ApiResponse::<Value>::error_with_status(StatusCode::CONFLICT, e).into_response()
+        }
+        Err(e) => ApiResponse::<Value>::error_with_status(StatusCode::INTERNAL_SERVER_ERROR, e)
+            .into_response(),
+    }
+}
+
 /// POST /api/epg/admin/fetch - start a fetch round (optional `provider_id`);
 /// claims the single-flight slot and runs in the background.
 pub async fn fetch_start(
