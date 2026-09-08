@@ -634,8 +634,47 @@ pub async fn disconnect_group(
 }
 
 /// GET /api/channels - List all channels
-pub async fn list_channels(State(state): State<Arc<AppState>>) -> impl IntoResponse {
+/// GET /api/channels - list logical channels.
+///
+/// Default shape is unchanged (`id`/`name`/`active_source`). Passing
+/// `?meta=1` additively attaches per-channel `group`, `logo`, `tvg_id`,
+/// `logo_status` and `has_epg` fields for the EPG/logos console badges.
+pub async fn list_channels(
+    State(state): State<Arc<AppState>>,
+    Query(params): Query<HashMap<String, String>>,
+) -> impl IntoResponse {
+    let include_meta = params
+        .get("meta")
+        .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+        .unwrap_or(false);
+
     let channels = state.channel_manager.read().await.get_channels().await;
+
+    // EPG/logos meta maps (only loaded when requested): number -> meta tuple,
+    // number -> logo_registry status.
+    let mut meta_by_number: HashMap<i64, (Option<String>, Option<String>, Option<String>)> =
+        HashMap::new();
+    let mut logo_status_by_number: HashMap<i64, String> = HashMap::new();
+    if include_meta {
+        let rows: Vec<(i64, Option<String>, Option<String>, Option<String>)> = sqlx::query_as(
+            "SELECT number, group_name, logo, epg_channel_id FROM logical_channels",
+        )
+        .fetch_all(&state.db)
+        .await
+        .unwrap_or_default();
+        for (number, group, logo, tvg) in rows {
+            meta_by_number.insert(number, (group, logo, tvg));
+        }
+        let logos: Vec<(i64, String)> =
+            sqlx::query_as("SELECT channel_pk, status FROM logo_registry")
+                .fetch_all(&state.db)
+                .await
+                .unwrap_or_default();
+        for (number, status) in logos {
+            logo_status_by_number.insert(number, status);
+        }
+    }
+
     let channel_list: Vec<HashMap<String, Value>> = channels
         .iter()
         .map(|c| {
@@ -643,6 +682,26 @@ pub async fn list_channels(State(state): State<Arc<AppState>>) -> impl IntoRespo
             map.insert("id".to_string(), json!(c.id));
             map.insert("name".to_string(), json!(c.name));
             map.insert("active_source".to_string(), json!(c.active_source));
+            if include_meta {
+                let (group, logo, tvg) = meta_by_number
+                    .get(&(c.id as i64))
+                    .cloned()
+                    .unwrap_or((None, None, None));
+                let has_epg = tvg
+                    .as_deref()
+                    .map(|t| !t.trim().is_empty())
+                    .unwrap_or(false);
+                let logo_status = match logo_status_by_number.get(&(c.id as i64)) {
+                    Some(s) => s.clone(),
+                    None if logo.as_deref().is_some() => "pending".to_string(),
+                    None => "none".to_string(),
+                };
+                map.insert("group".to_string(), json!(group));
+                map.insert("logo".to_string(), json!(logo));
+                map.insert("tvg_id".to_string(), json!(tvg));
+                map.insert("logo_status".to_string(), json!(logo_status));
+                map.insert("has_epg".to_string(), json!(has_epg));
+            }
             map
         })
         .collect();
