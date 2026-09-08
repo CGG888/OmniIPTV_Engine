@@ -220,6 +220,11 @@ function epgTestMatchFromModal() {
   __epgPendingName = nm;
   location.hash = "#epg";
 }
+function epgProbeChannel(name) {
+  // Called from a channel row (01_ channels): probe that channel's EPG.
+  __epgPendingName = String(name || "");
+  location.hash = "#epg";
+}
 function epgProbeDate() {
   var v = (document.getElementById("epgProbeDate") || {}).value || "";
   if (v) return v;

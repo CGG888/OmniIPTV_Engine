@@ -136,6 +136,46 @@
     if (pa) pa.value = "";
     if (pk) pk.value = "";
     $("metaModal").style.display = "flex";
+    loadAliases(c.id);
+  }
+  function loadAliases(cid) {
+    fetch("/api/channels/" + cid + "?meta=1", { cache: "no-store" })
+      .then(function (r) { return r.json(); })
+      .then(function (j) {
+        if (j && j.success === true) {
+          renderEpgAliasList(cid, (j.data && j.data.aliases) || []);
+        }
+      })
+      .catch(function () {});
+  }
+  function renderEpgAliasList(cid, list) {
+    var box = $("mEpgAliasList");
+    if (!box) return;
+    if (!list.length) { box.innerHTML = "现有 EPG 别名：无"; box.onclick = null; return; }
+    var rows = list.map(function (a) {
+      return "<span class='grp-badge'>" + esc(a.provider) + " = " + esc(a.epg_key) +
+        " (" + esc(a.source) + ")</span> " +
+        '<button type="button" class="alias-rm" data-prov="' + esc(a.provider) +
+        '" data-key="' + esc(a.epg_key) + '">移除</button>';
+    });
+    box.innerHTML = "现有 EPG 别名：<br>" + rows.join("<br>");
+    box.onclick = function (ev) {
+      var t = ev.target;
+      if (!t || !t.classList || !t.classList.contains("alias-rm")) return;
+      var prov = t.getAttribute("data-prov");
+      var key = t.getAttribute("data-key");
+      fetch("/api/channels/" + cid + "/meta", {
+        method: "PATCH",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ epg_aliases: [{ provider: prov, epg_key: key, remove: true }] }),
+      })
+        .then(function (r) { return r.json(); })
+        .then(function (j) {
+          if (!j || j.success !== true) throw new Error((j && j.error) || "移除失败");
+          loadAliases(cid);
+        })
+        .catch(function (e) { alert("移除失败: " + e.message); });
+    };
   }
   function closeMeta() {
     $("metaModal").style.display = "none";
@@ -305,6 +345,7 @@
         '<div class="chan-ops">' +
         '<button class="btn-play" type="button" data-id="' + c.id + '">▶ 播放</button>' +
         '<button class="btnEdit" type="button">编辑</button>' +
+        '<button class="btnEpg" type="button" title="该频道 EPG：探测/绑定">EPG</button>' +
         '<button class="btnSwitch" type="button">切换源</button>' +
         '<button class="btnDelete danger" type="button">删除</button>' +
         "</div>";
@@ -356,6 +397,12 @@
       head.querySelector(".btnEdit").addEventListener("click", function () {
         openMeta(c);
       });
+      var epgRowBtn = head.querySelector(".btnEpg");
+      if (epgRowBtn) {
+        epgRowBtn.addEventListener("click", function () {
+          if (window.epgProbeChannel) window.epgProbeChannel(c.name);
+        });
+      }
       head.querySelector(".btnSwitch").addEventListener("click", function () {
         switchSource(c.id, head.querySelector(".btnSwitch"));
       });
