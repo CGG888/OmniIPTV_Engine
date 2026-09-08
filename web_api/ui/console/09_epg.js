@@ -295,7 +295,7 @@ function epgPanes(st, lg) {
     }).join("") +
     "</select></label>" +
     epgAct("补抓缺失", "epgRefetch(false)") + epgAct("全部重抓", "epgRefetch(true)") + "</div>");
-  h.push('<div style="max-height:340px;overflow:auto;border:1px solid #1e293b;border-radius:8px">' +
+  h.push('<div style="height:340px;overflow:auto;border:1px solid #1e293b;border-radius:8px">' +
     '<div id="epgLogoBox"></div></div>');
   h.push('<div id="epgLogoPager" style="padding:8px 2px 0;display:flex;gap:6px;align-items:center;flex-wrap:wrap"></div>');
   h.push("</div></div>");
@@ -307,10 +307,13 @@ function epgPanes(st, lg) {
     epgAct("匹配/查询", "epgProbeRun()") +
     '<input id="epgProbeProvider" placeholder="绑定用 provider 名" style="max-width:160px">' +
     "</div>" +
-    '<div id="epgProbeOut"><p class="note">输入频道名点「匹配/查询」：显示候选 → 「查节目」看出口 A 时间轴，「绑定」写 manual 别名到频道。</p></div>' +
+    '<div style="height:340px;overflow:auto;border:1px solid #1e293b;border-radius:8px">' +
+    '<div id="epgProbeOut" style="padding:4px 8px"><p class="note">输入频道名点「匹配/查询」：显示候选 → 「查节目」看出口 A 时间轴，「绑定」写 manual 别名到频道。</p></div></div>' +
     "</div></div>");
   // ---- P5 coverage summary (read-only; group-jump lands later) ----
-  h.push('<div class="panel"><h2>覆盖统计</h2><div id="epgCov" style="padding:10px 16px"><p class="note">加载中…</p></div></div>');
+  h.push('<div class="panel"><h2>覆盖统计</h2>' +
+    '<div style="padding:10px 16px 0"><p class="note">按频道分组统计 EPG / 台标覆盖，行「跳转」到频道管理对应分组。</p></div>' +
+    '<div id="epgCov" style="padding:0 16px;height:340px;overflow:auto"><p class="note">加载中…</p></div></div>');
   return h.join("");
 }
 // ---- P2 actions ----
