@@ -40,7 +40,7 @@
       " · 同名覆盖更新 " + (d.updated != null ? d.updated : 0) +
       " · 清理同名旧副本 " + (d.duplicates_removed != null ? d.duplicates_removed : 0) +
       "，共合并 URL " + (d.total_urls != null ? d.total_urls : d.total) + " 条");
-    lines.push("同名频道整源覆盖、编号保留；清单之外的旧频道不会被删除。");
+    lines.push("同名频道：导入源自动去重/追加，已有源保留不被删除；编号保留；清单外的频道不动。删除源请在频道内点“删除此源”。");
     lines.push("其中多源频道（同名多 URL 聚合）：" + (d.multi_source_channels != null ? d.multi_source_channels : 0) + " 个");
     if (d.errors && d.errors.length) {
       lines.push("错误 " + d.errors.length + " 条：" + d.errors.join("；"));

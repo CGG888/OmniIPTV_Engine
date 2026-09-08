@@ -1485,14 +1485,17 @@ fn channel_identity(entry: &ParsedM3uEntry) -> String {
 
 /// Merge parsed M3U entries into the database + channel manager.
 ///
-/// **Incremental sync (same name/source overwrite, everything else kept)**:
+/// **Incremental sync (same-name merge, everything else kept)**:
 /// 1. Playlist lines sharing one identity (`tvg-id` → `tvg-name` → display
 ///    name) collapse into a single logical channel with deduplicated sources.
 /// 2. Each aggregate channel is **upserted**: an existing channel whose
 ///    persisted `import_key` matches (legacy rows fall back to matching by
-///    stored tvg-id or display name) is updated in place — sources are
-///    replaced, metadata refreshed, the channel number kept. Unknown
-///    identities are appended with fresh numbers (`max(number)+1`).
+///    stored tvg-id or display name) is updated in place. Sources are
+///    **merged**, never replaced wholesale — an imported URL the channel
+///    already has is dropped, a missing one is appended, and existing sources
+///    are kept (removing a source is an explicit console action); metadata is
+///    refreshed and the channel number kept. Unknown identities are appended
+///    with fresh numbers (`max(number)+1`).
 /// 3. Surplus duplicate copies of the same identity (left behind by the old
 ///    append-every-time importer) collapse into the updated channel.
 /// Channels that do not appear in this playlist are left untouched, so a
@@ -1544,28 +1547,36 @@ async fn run_m3u_import(state: &Arc<AppState>, entries: Vec<ParsedM3uEntry>) -> 
         }
     }
 
-    // Snapshot what already exists: (number, name, epg_channel_id, import_key).
-    let rows: Vec<(i64, String, Option<String>, Option<String>)> = sqlx::query_as(
-        "SELECT COALESCE(number, 0), name, epg_channel_id, import_key FROM logical_channels",
+    // Snapshot what already exists: (number, name, epg_channel_id, import_key,
+    // sources JSON, active_source).
+    let rows: Vec<(i64, String, Option<String>, Option<String>, String, i64)> = sqlx::query_as(
+        "SELECT COALESCE(number, 0), name, epg_channel_id, import_key,
+                COALESCE(sources, '[]'), COALESCE(active_source, 0)
+         FROM logical_channels",
     )
     .fetch_all(&state.db)
     .await
     .map_err(|e| format!("Failed to read existing channels: {}", e))?;
+    // Existing sources per number, for source-level merging on matched rows.
+    let existing_by_number: HashMap<i64, (String, i64)> = rows
+        .iter()
+        .map(|(n, _, _, _, src, act)| (*n, (src.clone(), *act)))
+        .collect();
 
-    let max_existing = rows.iter().map(|(n, _, _, _)| *n).max().unwrap_or(0);
+    let max_existing = rows.iter().map(|(n, _, _, _, _, _)| *n).max().unwrap_or(0);
     let mut next_new: i64 = max_existing + 1;
 
     // Plan per aggregate channel: (primary number, url-set index, is_new).
-    // A matching row is reused in place (its number is kept and it is
-    // overwritten); surplus duplicate copies of the same identity collapse
-    // into it. Rows already claimed by another identity are left untouched.
+    // A matching row is reused in place (its number is kept); surplus duplicate
+    // copies of the same identity collapse into it. Rows already claimed by
+    // another identity are left untouched.
     let mut claimed: HashSet<i64> = HashSet::new();
     let mut todo: Vec<(i64, usize, bool)> = Vec::new();
     let mut surplus: Vec<i64> = Vec::new();
     for (i, key) in keys.iter().enumerate() {
         let mut candidates: Vec<i64> = rows
             .iter()
-            .filter(|(_, name, epg, import_key)| match import_key {
+            .filter(|(_, name, epg, import_key, _, _)| match import_key {
                 Some(k) => *k == *key,
                 None => {
                     epg.as_deref().map(|e| e.trim().to_lowercase())
@@ -1573,7 +1584,7 @@ async fn run_m3u_import(state: &Arc<AppState>, entries: Vec<ParsedM3uEntry>) -> 
                         || name.trim().to_lowercase() == *key
                 }
             })
-            .map(|(n, _, _, _)| *n)
+            .map(|(n, _, _, _, _, _)| *n)
             .collect();
         candidates.sort_unstable();
 
@@ -1618,20 +1629,66 @@ async fn run_m3u_import(state: &Arc<AppState>, entries: Vec<ParsedM3uEntry>) -> 
         };
         let channel_id = format!("ch_{}", number);
 
-        // Serialize the source list (id/name/url/priority) into DB JSON.
-        let source_objs: Vec<Value> = url_sets[i]
-            .iter()
-            .enumerate()
-            .map(|(j, u)| {
-                json!({
-                    "id": j as u32 + 1,
-                    "name": format!("源 {}", j + 1),
-                    "url": u,
-                    "priority": j as u32 + 1,
+        // Source list for this aggregate channel: brand-new channels take every
+        // URL of the playlist line; **matched channels merge instead of
+        // replacing** — an imported URL the channel already has (exact string)
+        // is dropped, a URL it lacks is appended, and existing sources are
+        // never removed by an import (deleting a source is an explicit console
+        // action). The stored active source index is preserved when it stays
+        // in range.
+        let urls = &url_sets[i];
+        let (sources_json, active_source): (String, i64) = if is_new {
+            let source_objs: Vec<Value> = urls
+                .iter()
+                .enumerate()
+                .map(|(j, u)| {
+                    json!({
+                        "id": j as u32 + 1,
+                        "name": format!("源 {}", j + 1),
+                        "url": u,
+                        "priority": j as u32 + 1,
+                    })
                 })
-            })
-            .collect();
-        let sources_json = serde_json::to_string(&source_objs).unwrap_or_else(|_| "[]".to_string());
+                .collect();
+            (
+                serde_json::to_string(&source_objs).unwrap_or_else(|_| "[]".to_string()),
+                0,
+            )
+        } else {
+            let (old_json, old_active) = existing_by_number
+                .get(&number)
+                .cloned()
+                .unwrap_or_else(|| ("[]".to_string(), 0i64));
+            let mut merged: Vec<Value> =
+                serde_json::from_str(&old_json).unwrap_or_default();
+            let mut next_id: u32 = merged
+                .iter()
+                .filter_map(|v| v.get("id").and_then(|x| x.as_u64()))
+                .max()
+                .map(|m| m as u32)
+                .unwrap_or(0)
+                + 1;
+            for u in urls {
+                let dup = merged
+                    .iter()
+                    .any(|v| v.get("url").and_then(|x| x.as_str()) == Some(u.as_str()));
+                if !dup {
+                    merged.push(json!({
+                        "id": next_id,
+                        "name": format!("源 {}", next_id),
+                        "url": u,
+                        "priority": next_id,
+                    }));
+                    next_id += 1;
+                }
+            }
+            let active =
+                if (old_active as usize) < merged.len() { old_active } else { 0 };
+            (
+                serde_json::to_string(&merged).unwrap_or_else(|_| "[]".to_string()),
+                active,
+            )
+        };
 
         let epg = tvg_ids[i].clone();
         let group = group_names[i].clone();
@@ -1658,13 +1715,14 @@ async fn run_m3u_import(state: &Arc<AppState>, entries: Vec<ParsedM3uEntry>) -> 
         } else {
             sqlx::query(
                 r#"UPDATE logical_channels SET
-                   name = ?, epg_channel_id = ?, sources = ?, active_source = 0,
+                   name = ?, epg_channel_id = ?, sources = ?, active_source = ?,
                    group_name = ?, logo = ?, import_key = ?
                    WHERE number = ?"#,
             )
             .bind(&name)
             .bind(epg)
             .bind(&sources_json)
+            .bind(active_source)
             .bind(group)
             .bind(logo)
             .bind(Some(key))
