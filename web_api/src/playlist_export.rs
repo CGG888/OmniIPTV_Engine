@@ -189,8 +189,52 @@ fn ensure_host_port(host_part: &str, default_port: u16) -> String {
     }
 }
 
+/// Lower-cased `host[:port]` authority of a URL (or of a bare `host:port`).
+fn url_authority(u: &str) -> Option<String> {
+    let t = u.trim();
+    let rest = match t.find("://") {
+        Some(i) => &t[i + 3..],
+        None => t,
+    };
+    if rest.is_empty() {
+        return None;
+    }
+    let end = rest
+        .find(|c: char| c == '/' || c == '?' || c == ' ' || c == '\t')
+        .unwrap_or(rest.len());
+    let a = &rest[..end];
+    if a.is_empty() {
+        None
+    } else {
+        Some(a.to_ascii_lowercase())
+    }
+}
+
+/// Path (starting with `/`) of a URL.
+fn url_path(u: &str) -> String {
+    let t = u.trim();
+    let rest = match t.find("://") {
+        Some(i) => &t[i + 3..],
+        None => t,
+    };
+    match rest.find('/') {
+        Some(i) => rest[i..].to_string(),
+        None => String::new(),
+    }
+}
+
 /// Map one raw upstream source URL to the engine-equivalent outbound URL that
 /// any gateway-reachable client can play.
+///
+/// `rtp://` multicast sources become `/rtp/<ip:port>` (the engine multicast
+/// proxy). `http://` / `rtsp://` upstreams are normally routed through the
+/// engine's unicast proxy paths (`/http/…`, `/rtsp/…`, the same mapping
+/// `/stream/:id` 302s to) so remote clients can reach LAN-only upstreams. A
+/// source that is **already on this gateway** (same authority as the requested
+/// base) or already points at an engine media route (`/rtp/`, `/http/`,
+/// `/rtsp/`) is handed through unchanged — wrapping it would produce a doubled
+/// `…/http/<host>/rtp/…` path. `https://` always passes through as-is (the
+/// engine has no TLS proxy).
 fn engine_url(raw: &str, base: &str) -> String {
     let t = raw.trim();
     let lower = t.to_ascii_lowercase();
@@ -207,7 +251,21 @@ fn engine_url(raw: &str, base: &str) -> String {
         if hp.contains(':') && has_ip {
             return abs_url(base, &format!("/rtp/{}", hp));
         }
+    } else if lower.starts_with("https://") {
+        // No engine TLS proxy: hand the upstream URL to the client directly.
+        return t.to_string();
     } else if lower.starts_with("rtsp://") || lower.starts_with("http://") {
+        let same_origin = match (url_authority(base), url_authority(t)) {
+            (Some(b), Some(r)) => b == r,
+            _ => false,
+        };
+        let media_path = {
+            let p = url_path(t);
+            p.starts_with("/rtp/") || p.starts_with("/http/") || p.starts_with("/rtsp/")
+        };
+        if same_origin || media_path {
+            return t.to_string();
+        }
         // Same path shape /stream/:id 302s to (unicast_proxy_location).
         let rest = &t[7..];
         let default_port: u16 = if lower.starts_with("rtsp://") { 554 } else { 80 };
@@ -218,12 +276,13 @@ fn engine_url(raw: &str, base: &str) -> String {
         let host = ensure_host_port(host_part, default_port);
         let prefix = if lower.starts_with("rtsp://") { "/rtsp/" } else { "/http/" };
         return abs_url(base, &format!("{}{}{}", prefix, host, path_part));
-    } else if lower.starts_with("https://") {
-        // No engine TLS proxy: hand the upstream URL to the client directly.
-        return t.to_string();
     }
     // Unknown/odd shapes: keep the original URL rather than dropping the row.
-    t.to_string()
+    if t.starts_with('/') {
+        abs_url(base, t)
+    } else {
+        t.to_string()
+    }
 }
 
 /// One playlist entry label; with `indexed` a per-source suffix is appended so
