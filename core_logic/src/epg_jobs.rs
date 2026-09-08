@@ -7,13 +7,13 @@
 //! [`EpgRuntime::begin`] and [`EpgRuntime::finish`] so the module stays free of
 //! HTTP concerns. Dormant until wired under `[epg].enabled`.
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use tokio::sync::RwLock;
 
 /// Result of one provider round inside a fetch job (newest-first list kept).
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct EpgRunResult {
     pub provider_id: i64,
     pub provider_name: String,
@@ -27,7 +27,7 @@ pub struct EpgRunResult {
 }
 
 /// Point-in-time job state exposed to REST/WS (serialize-friendly).
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct EpgJobSnapshot {
     /// `idle` | `running` (single-flight guard).
     pub state: String,

@@ -10,6 +10,7 @@ use axum::{
     response::IntoResponse,
 };
 use futures_util::{SinkExt, StreamExt};
+use omni_core_logic::epg_jobs::EpgJobSnapshot;
 use serde::{Deserialize, Serialize};
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
@@ -37,6 +38,10 @@ pub enum WsMessage {
     Alert {
         level: String,
         message: String,
+    },
+    /// EPG fetch job state change (change-granularity push; additive type).
+    EpgJob {
+        snapshot: EpgJobSnapshot,
     },
     /// Pong response
     Pong,
@@ -80,6 +85,19 @@ async fn ws_console_inner(socket: WebSocket, state: Arc<AppState>) {
         return;
     }
 
+    // EPG fetch job state, pushed only when something changed (change-granularity).
+    let mut last_epg_key: Option<EpgChangeKey> = None;
+    if let Some((key, msg)) = epg_change_message(&state).await {
+        last_epg_key = Some(key);
+        if sender
+            .send(Message::Text(serde_json::to_string(&msg).unwrap()))
+            .await
+            .is_err()
+        {
+            return;
+        }
+    }
+
     // Main event loop
     loop {
         tokio::select! {
@@ -97,7 +115,7 @@ async fn ws_console_inner(socket: WebSocket, state: Arc<AppState>) {
                     _ => {}
                 }
             }
-            // Periodic stats broadcast
+            // Periodic stats broadcast + change-granular EPG job push
             _ = interval_timer.tick() => {
                 let stats = WsMessage::Stats {
                     uptime_secs: state.uptime_secs(),
@@ -107,7 +125,34 @@ async fn ws_console_inner(socket: WebSocket, state: Arc<AppState>) {
                 if sender.send(Message::Text(serde_json::to_string(&stats).unwrap())).await.is_err() {
                     break;
                 }
+                if let Some((key, msg)) = epg_change_message(&state).await {
+                    if last_epg_key.as_ref() != Some(&key) {
+                        last_epg_key = Some(key);
+                        if sender.send(Message::Text(serde_json::to_string(&msg).unwrap())).await.is_err() {
+                            break;
+                        }
+                    }
+                }
             }
         }
     }
+}
+
+/// Compact identity of the EPG job snapshot for change detection.
+type EpgChangeKey = (String, Option<i64>, i64, bool, usize);
+
+/// Snapshot the EPG runtime; `Some((key, message))` when there is state to
+/// push (initial connect included).
+async fn epg_change_message(
+    state: &Arc<AppState>,
+) -> Option<(EpgChangeKey, WsMessage)> {
+    let snap = state.epg_runtime.snapshot().await;
+    let key: EpgChangeKey = (
+        snap.state.clone(),
+        snap.running_provider_id,
+        snap.finished_ms.unwrap_or(0),
+        snap.cancelled,
+        snap.last_results.len(),
+    );
+    Some((key, WsMessage::EpgJob { snapshot: snap }))
 }
