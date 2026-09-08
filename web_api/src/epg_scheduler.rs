@@ -137,18 +137,49 @@ fn fail_result(p: &EpgProvider, error: String) -> EpgRunResult {
     }
 }
 
+fn unchanged_result(p: &EpgProvider) -> EpgRunResult {
+    // 304 Not Modified: feed unchanged since last fetch (nothing re-ingested).
+    EpgRunResult {
+        provider_id: p.id,
+        provider_name: p.name.clone(),
+        kind: p.kind.clone(),
+        ok: true,
+        read: 0,
+        kept: 0,
+        changed: 0,
+        error: None,
+        at_ms: now_ms(),
+    }
+}
+
+/// Outcome of one conditional HTTP GET.
+struct FetchOutcome {
+    not_modified: bool,
+    bytes: Vec<u8>,
+    etag: Option<String>,
+    last_modified: Option<String>,
+}
+
 async fn fetch_provider(state: &Arc<AppState>, p: &EpgProvider) -> EpgRunResult {
     let tz = tz_offset_secs(p.timezone.as_deref());
-    let body = match fetch_body(&p.url).await {
-        Ok(b) => b,
+    let (etag, last_modified) = match epg_store::provider_http_state(&state.db, p.id).await {
+        Ok(v) => v,
+        Err(_) => (None, None),
+    };
+    let outcome = match fetch_body(&p.url, etag.as_deref(), last_modified.as_deref()).await {
+        Ok(o) => o,
         Err(e) => return fail_result(p, e),
     };
+    if outcome.not_modified {
+        return unchanged_result(p);
+    }
     let own = match epg_store::own_epg_keys(&state.db, &p.name).await {
         Ok(keys) => keys,
         Err(e) => return fail_result(p, e),
     };
 
     let name = p.name.clone();
+    let body = outcome.bytes;
     let parse = tokio::task::spawn_blocking(move || {
         let programs = epg_xmltv::parse_xmltv(&body)?;
         let total = programs.len();
@@ -168,32 +199,61 @@ async fn fetch_provider(state: &Arc<AppState>, p: &EpgProvider) -> EpgRunResult 
     };
 
     match epg_xmltv::ingest_programs(&state.db, &p.name, &filtered, tz).await {
-        Ok(stats) => EpgRunResult {
-            provider_id: p.id,
-            provider_name: p.name.clone(),
-            kind: p.kind.clone(),
-            ok: true,
-            read: total,
-            kept: stats.kept,
-            changed: stats.changed,
-            error: None,
-            at_ms: now_ms(),
-        },
+        Ok(stats) => {
+            // Keep the fresh validators for the next conditional request.
+            let _ = epg_store::save_provider_http_state(
+                &state.db,
+                p.id,
+                outcome.etag.as_deref(),
+                outcome.last_modified.as_deref(),
+            )
+            .await;
+            EpgRunResult {
+                provider_id: p.id,
+                provider_name: p.name.clone(),
+                kind: p.kind.clone(),
+                ok: true,
+                read: total,
+                kept: stats.kept,
+                changed: stats.changed,
+                error: None,
+                at_ms: now_ms(),
+            }
+        }
         Err(e) => fail_result(p, e),
     }
 }
 
-/// Bounded GET with optional gzip inflation (.gz URL or Content-Encoding).
-async fn fetch_body(url: &str) -> Result<Vec<u8>, String> {
+/// Bounded conditional GET with optional gzip inflation (.gz URL or
+/// Content-Encoding). Returns a [`FetchOutcome`] (304 short-circuits).
+async fn fetch_body(
+    url: &str,
+    etag: Option<&str>,
+    last_modified: Option<&str>,
+) -> Result<FetchOutcome, String> {
     let client = reqwest::Client::builder()
         .timeout(FETCH_TIMEOUT)
         .build()
         .map_err(|e| format!("http client: {}", e))?;
-    let resp = client
-        .get(url)
+    let mut req = client.get(url);
+    if let Some(e) = etag {
+        req = req.header(reqwest::header::IF_NONE_MATCH, e);
+    }
+    if let Some(m) = last_modified {
+        req = req.header(reqwest::header::IF_MODIFIED_SINCE, m);
+    }
+    let resp = req
         .send()
         .await
         .map_err(|e| format!("GET {}: {}", url, e))?;
+    if resp.status() == reqwest::StatusCode::NOT_MODIFIED {
+        return Ok(FetchOutcome {
+            not_modified: true,
+            bytes: Vec::new(),
+            etag: None,
+            last_modified: None,
+        });
+    }
     if !resp.status().is_success() {
         return Err(format!("GET {} -> HTTP {}", url, resp.status()));
     }
@@ -209,15 +269,31 @@ async fn fetch_body(url: &str) -> Result<Vec<u8>, String> {
         .and_then(|v| v.to_str().ok())
         .map(|v| v.to_ascii_lowercase().contains("gzip"))
         .unwrap_or(false);
+    let etag_out = resp
+        .headers()
+        .get(reqwest::header::ETAG)
+        .and_then(|v| v.to_str().ok())
+        .map(|v| v.to_string());
+    let last_modified_out = resp
+        .headers()
+        .get(reqwest::header::LAST_MODIFIED)
+        .and_then(|v| v.to_str().ok())
+        .map(|v| v.to_string());
     let bytes = resp.bytes().await.map_err(|e| format!("read body: {}", e))?;
     if bytes.len() as u64 > MAX_BODY_BYTES {
         return Err("body too large".to_string());
     }
-    if gz_url || gz_header {
-        inflate_gzip(&bytes)
+    let bytes = if gz_url || gz_header {
+        inflate_gzip(&bytes)?
     } else {
-        Ok(bytes.to_vec())
-    }
+        bytes.to_vec()
+    };
+    Ok(FetchOutcome {
+        not_modified: false,
+        bytes,
+        etag: etag_out,
+        last_modified: last_modified_out,
+    })
 }
 
 fn inflate_gzip(raw: &[u8]) -> Result<Vec<u8>, String> {

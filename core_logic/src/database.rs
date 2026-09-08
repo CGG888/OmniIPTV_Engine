@@ -252,6 +252,25 @@ pub async fn run_migrations(pool: &Pool<Sqlite>) -> Result<(), sqlx::Error> {
     .execute(pool)
     .await?;
 
+    // Conditional-request state per provider (iteration-1 close): last ETag /
+    // Last-Modified from the upstream feed so a 304 short-circuits re-ingest.
+    let prov_cols: Vec<String> = sqlx::query_scalar::<_, String>(
+        "SELECT name FROM pragma_table_info('epg_providers')",
+    )
+    .fetch_all(pool)
+    .await
+    .unwrap_or_default();
+    for (col, decl) in [("etag", "TEXT"), ("last_modified", "TEXT")] {
+        if !prov_cols.iter().any(|c| c == col) {
+            let _ = sqlx::query(&format!(
+                "ALTER TABLE epg_providers ADD COLUMN {} {}",
+                col, decl
+            ))
+            .execute(pool)
+            .await;
+        }
+    }
+
     // Channel -> upstream EPG key bindings (one channel may map to different
     // keys per provider, e.g. 湖南卫视 vs CCTV1 sources); manual rows written
     // by the console override matcher auto rows.

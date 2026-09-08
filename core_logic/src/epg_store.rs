@@ -330,6 +330,41 @@ pub fn local_date(offset_secs: i64) -> String {
     }
 }
 
+/// Stored conditional-request state for a provider (ETag / Last-Modified).
+pub async fn provider_http_state(
+    db: &Pool<Sqlite>,
+    id: i64,
+) -> Result<(Option<String>, Option<String>), String> {
+    let row: Option<(Option<String>, Option<String>)> = sqlx::query_as(
+        "SELECT etag, last_modified FROM epg_providers WHERE id = ?",
+    )
+    .bind(id)
+    .fetch_optional(db)
+    .await
+    .map_err(|e| format!("failed to read provider http state: {}", e))?;
+    Ok(row.unwrap_or((None, None)))
+}
+
+/// Persist the provider's latest conditional-request state after a 200 fetch.
+pub async fn save_provider_http_state(
+    db: &Pool<Sqlite>,
+    id: i64,
+    etag: Option<&str>,
+    last_modified: Option<&str>,
+) -> Result<(), String> {
+    sqlx::query(
+        "UPDATE epg_providers SET etag = ?1, last_modified = ?2, updated_at = strftime('%s','now')
+         WHERE id = ?3",
+    )
+    .bind(etag)
+    .bind(last_modified)
+    .bind(id)
+    .execute(db)
+    .await
+    .map_err(|e| format!("failed to save provider http state: {}", e))?;
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
