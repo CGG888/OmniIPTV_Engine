@@ -10,7 +10,7 @@
 //! (`20260908060000 +0800`); every stored time is a UTC epoch (`i64`), and the
 //! local `date` column is derived at ingest time from the provider offset.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use chrono::{DateTime, FixedOffset, NaiveDateTime, Utc};
 use quick_xml::events::{BytesStart, Event};
@@ -105,12 +105,21 @@ fn date_for(epoch: i64, offset_secs: i64) -> String {
     }
 }
 
-/// Streaming parse of a full XMLTV document into programmes with valid times.
-pub fn parse_xmltv(xml: &[u8]) -> Result<Vec<XmltvProgram>, String> {
+/// Full feed parsed in one pass: channel metadata + programmes.
+#[derive(Debug, Clone)]
+pub struct XmltvFeed {
+    /// XMLTV `id` -> display names (first `<channel id="x"><display-name>`s).
+    pub channels: HashMap<String, Vec<String>>,
+    pub programmes: Vec<XmltvProgram>,
+}
+
+/// Single-pass parse of a full XMLTV document.
+pub fn parse_xmltv_full(xml: &[u8]) -> Result<XmltvFeed, String> {
     let mut reader = Reader::from_reader(xml);
     reader.trim_text(true);
     let mut buf: Vec<u8> = Vec::new();
     let mut out: Vec<XmltvProgram> = Vec::new();
+    let mut channels: HashMap<String, Vec<String>> = HashMap::new();
 
     // Per-`<programme>` accumulation state.
     let mut in_programme = false;
@@ -120,6 +129,12 @@ pub fn parse_xmltv(xml: &[u8]) -> Result<Vec<XmltvProgram>, String> {
     let mut raw_end: Option<String> = None;
     let mut title = String::new();
     let mut desc = String::new();
+    // Per-`<channel>` accumulation state (id -> first display-name(s)).
+    let mut in_channel = false;
+    let mut in_display = false;
+    let mut channel_id: Option<String> = None;
+    let mut cur_display = String::new();
+    let mut display_names: Vec<String> = Vec::new();
 
     loop {
         buf.clear();
@@ -144,6 +159,17 @@ pub fn parse_xmltv(xml: &[u8]) -> Result<Vec<XmltvProgram>, String> {
                     raw_end = attr(&e, b"stop");
                     title.clear();
                     desc.clear();
+                }
+                b"channel" => {
+                    in_channel = true;
+                    in_display = false;
+                    channel_id = attr(&e, b"id");
+                    cur_display.clear();
+                    display_names.clear();
+                }
+                b"display-name" if in_channel => {
+                    in_display = true;
+                    cur_display.clear();
                 }
                 b"desc" if in_programme => in_desc = true,
                 _ => {}
@@ -175,6 +201,11 @@ pub fn parse_xmltv(xml: &[u8]) -> Result<Vec<XmltvProgram>, String> {
                     }
                 }
             }
+            Event::Text(t) if in_display && in_channel => {
+                if let Ok(text) = t.unescape() {
+                    cur_display.push_str(text.trim());
+                }
+            }
             Event::End(e) => match e.name().as_ref() {
                 b"programme" if in_programme => {
                     in_programme = false;
@@ -199,13 +230,119 @@ pub fn parse_xmltv(xml: &[u8]) -> Result<Vec<XmltvProgram>, String> {
                     start_epoch = None;
                     raw_end = None;
                 }
+                b"display-name" if in_display && in_channel => {
+                    in_display = false;
+                    let d = cur_display.trim().to_string();
+                    if !d.is_empty() {
+                        display_names.push(d);
+                    }
+                }
+                b"channel" if in_channel => {
+                    in_channel = false;
+                    in_display = false;
+                    if let Some(id) = channel_id.take() {
+                        let names = display_names.clone();
+                        if !names.is_empty() {
+                            channels.insert(id, names);
+                        }
+                    }
+                }
                 b"desc" if in_desc => in_desc = false,
                 _ => {}
             },
             _ => {}
         }
     }
-    Ok(out)
+    Ok(XmltvFeed {
+        channels,
+        programmes: out,
+    })
+}
+
+/// Streaming parse of a full XMLTV document into programmes with valid times
+/// (channel metadata is discarded by this lightweight entry point).
+pub fn parse_xmltv(xml: &[u8]) -> Result<Vec<XmltvProgram>, String> {
+    Ok(parse_xmltv_full(xml)?.programmes)
+}
+
+/// Lowercase-alphanumeric key for tolerant matching: strips qualifiers
+/// (高清/超高清/4K/标清/括号…) via the shared epg_matcher normalize, then
+/// keeps letters/digits only (so `CCTV-1` == `cctv1`).
+fn norm_key(s: &str) -> String {
+    let cleaned = crate::epg_matcher::normalize_text(s);
+    cleaned
+        .to_lowercase()
+        .chars()
+        .filter(|c| c.is_alphanumeric())
+        .collect()
+}
+
+/// One engine-channel -> feed-channel association resolved at ingest time.
+#[derive(Debug, Clone)]
+pub struct OwnChannelMatch {
+    /// Engine channel handle (`logical_channels.number`).
+    pub channel_pk: i64,
+    /// Feed EPG key to store/keep for this channel.
+    pub epg_key: String,
+    /// Matched via the channel's tvg-id rather than its display name.
+    pub by_tvg: bool,
+}
+
+/// Associate engine channels with feed channels: exact equality on the
+/// alphanumeric-normalized tvg-id or any display-name. Returns the matches
+/// (for auto-alias persistence) and the set of feed keys to keep.
+pub fn associate_channels(
+    own: &[(i64, String, Option<String>)],
+    feed: &HashMap<String, Vec<String>>,
+) -> (Vec<OwnChannelMatch>, HashSet<String>) {
+    let mut by_norm_id: HashMap<String, String> = HashMap::new();
+    let mut by_norm_name: HashMap<String, String> = HashMap::new();
+    for (id, names) in feed {
+        let key = norm_key(id);
+        if !key.is_empty() {
+            by_norm_id.entry(key).or_insert_with(|| id.clone());
+        }
+        for n in names {
+            let nk = norm_key(n);
+            if !nk.is_empty() {
+                by_norm_name.entry(nk).or_insert_with(|| id.clone());
+            }
+        }
+    }
+
+    let mut matches = Vec::new();
+    let mut hits = HashSet::new();
+    for (pk, name, tvg) in own {
+        let mut done = false;
+        if let Some(t) = tvg {
+            let tk = norm_key(t);
+            if !tk.is_empty() {
+                if let Some(id) = by_norm_id.get(&tk) {
+                    matches.push(OwnChannelMatch {
+                        channel_pk: *pk,
+                        epg_key: id.clone(),
+                        by_tvg: true,
+                    });
+                    hits.insert(id.clone());
+                    done = true;
+                }
+            }
+        }
+        if !done {
+            let nk = norm_key(name);
+            if !nk.is_empty() {
+                if let Some(id) = by_norm_name.get(&nk) {
+                    matches.push(OwnChannelMatch {
+                        channel_pk: *pk,
+                        epg_key: id.clone(),
+                        by_tvg: false,
+                    });
+                    hits.insert(id.clone());
+                }
+            }
+        }
+    }
+    (matches, hits)
 }
 
 /// Ingest one XMLTV feed: parse, filter to own keys, batch upsert in one
@@ -400,5 +537,47 @@ mod tests {
         .expect("row")
         .unwrap_or(expect_utc);
         v
+    }
+
+    #[test]
+    fn full_parse_collects_channel_display_names() {
+        let feed = parse_xmltv_full(SAMPLE.as_bytes()).expect("full parse");
+        assert_eq!(feed.programmes.len(), 3);
+        assert_eq!(feed.channels.len(), 2);
+        assert_eq!(
+            feed.channels.get("CCTV-1").map(|v| v.clone()),
+            Some(vec!["CCTV-1 综合".to_string()])
+        );
+    }
+
+    #[test]
+    fn associate_matches_tvg_and_display_name() {
+        let mut feed = HashMap::new();
+        feed.insert(
+            "cctv1.cntv.cn".to_string(),
+            vec!["CCTV-1 综合".to_string()],
+        );
+        feed.insert(
+            "hunantv".to_string(),
+            vec!["湖南卫视".to_string()],
+        );
+        let own = vec![
+            // tvg-id match
+            (1i64, "CCTV-1 综合".to_string(), Some("cctv1.cntv.cn".to_string())),
+            // display-name match only (no tvg-id)
+            (2i64, "湖南卫视 高清".to_string(), None),
+            // no match at all
+            (3i64, "不存在频道".to_string(), None),
+        ];
+        let (matches, hits) = associate_channels(&own, &feed);
+        assert_eq!(hits.len(), 2);
+        assert!(hits.contains("cctv1.cntv.cn"));
+        assert!(hits.contains("hunantv"));
+        let tvg_match = matches.iter().find(|m| m.channel_pk == 1).expect("c1");
+        assert!(tvg_match.by_tvg);
+        let name_match = matches.iter().find(|m| m.channel_pk == 2).expect("c2");
+        assert!(!name_match.by_tvg);
+        assert_eq!(name_match.epg_key, "hunantv");
+        assert!(!matches.iter().any(|m| m.channel_pk == 3));
     }
 }
