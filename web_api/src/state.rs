@@ -110,6 +110,8 @@ pub struct AppState {
     pub epg_matcher: Arc<RwLock<EpgMatcher>>,
     /// Single-flight EPG fetch job runtime (additive; gated by `[epg].enabled`).
     pub epg_runtime: Arc<EpgRuntime>,
+    /// Logo download pass single-flight flag (fire-and-forget worker).
+    pub logo_busy: Arc<AtomicBool>,
     /// Timeshift router
     pub timeshift_router: Arc<RwLock<TimeshiftRouter>>,
     /// Live multicast channel registry owned by the front streaming server
@@ -215,6 +217,7 @@ impl AppState {
             channel_manager,
             epg_matcher,
             epg_runtime,
+            logo_busy: Arc::new(AtomicBool::new(false)),
             timeshift_router,
             streaming_registry,
             source_policy,

@@ -1752,6 +1752,10 @@ async fn run_m3u_import(state: &Arc<AppState>, entries: Vec<ParsedM3uEntry>) -> 
     state.reload_channels().await;
     state.refresh_policy().await;
 
+    // Async logo backfill after import (never blocks the import response);
+    // no-op unless EPG/logos are enabled in local mode.
+    crate::logo_download::backfill_after_import(state.clone());
+
     let added = todo.iter().filter(|(_, _, n)| *n).count();
     Ok(json!({
         "imported": added,
