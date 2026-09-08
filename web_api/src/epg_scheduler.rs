@@ -24,8 +24,10 @@ use super::state::AppState;
 
 /// Per-request HTTP timeout for XMLTV pulls.
 const FETCH_TIMEOUT: Duration = Duration::from_secs(30);
-/// Body size cap (plain and after gunzip) to keep weak gateways alive.
-const MAX_BODY_BYTES: u64 = 64 * 1024 * 1024;
+/// Body size cap (plain and after gunzip). Full XMLTV feeds routinely exceed
+/// 64 MiB (a real-world domestic feed measured ~72 MB), so 256 MiB is the
+/// ceiling; parsing is spawn_blocking and rows are filtered before storage.
+const MAX_BODY_BYTES: u64 = 256 * 1024 * 1024;
 
 /// Start the daily EPG fetch loop. No-op while `[epg].enabled` is off.
 pub fn start(state: Arc<AppState>) {
