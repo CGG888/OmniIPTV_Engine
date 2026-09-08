@@ -461,6 +461,13 @@ impl DatabaseSettings {
 /// `[epg]` section.
 #[derive(Debug, Clone, Deserialize)]
 pub struct EpgSettings {
+    /// Master switch for the EPG/logos pipeline (additive feature gate from the
+    /// EPG-localization plan). Defaults to `false` so new tables/tasks/routes
+    /// stay dormant until explicitly enabled. Parsing-only for now (no consumer
+    /// yet); unlike other leaf keys it carries a per-field default on purpose —
+    /// existing `[epg]` sections without the key must keep parsing.
+    #[serde(default)]
+    pub enabled: bool,
     pub max_levenshtein_distance: u32,
     pub fts5_tokenizer: String,
 }
@@ -468,6 +475,7 @@ pub struct EpgSettings {
 impl Default for EpgSettings {
     fn default() -> Self {
         Self {
+            enabled: false,
             max_levenshtein_distance: 5,
             fts5_tokenizer: "trigram".to_string(),
         }
@@ -566,6 +574,7 @@ mod tests {
         assert_eq!(settings.failover.watchdog.switch_cooldown_ms, 30000);
 
         // [epg]
+        assert_eq!(settings.epg.enabled, false); // additive gate default OFF
         assert_eq!(settings.epg.max_levenshtein_distance, 5);
         assert!(settings.epg.to_epg_matcher_config().enable_fts5);
 
@@ -619,6 +628,8 @@ mod tests {
         // logging diverges by design: stderr + "full" when no file.
         assert_eq!(settings.logging.format, "full");
         assert!(settings.logging.dir.is_none());
+        // epg gate stays off without a section / key.
+        assert!(!settings.epg.enabled);
     }
 
     #[test]

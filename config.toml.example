@@ -136,6 +136,9 @@ max_connections = 10
 # fts5_tokenizer 只被解释为“是否关闭 FTS5”（值为 off 才关闭），其值
 # （trigram/english/unicode61）不会改变任何 SQL。
 # EPG matcher settings
+# enabled：EPG/台标本机化迭代总开关（additive 门控，默认关 = 解析但功能不启用；
+# 随迭代接线：关闭时新表可有、抓取任务不跑、新 REST 404/空态提示）。
+enabled = false
 max_levenshtein_distance = 5
 
 # FTS5 tokenizer (for Chinese: trigram, english, unicode61)
