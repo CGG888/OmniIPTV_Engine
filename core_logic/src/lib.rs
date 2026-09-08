@@ -10,6 +10,7 @@ pub mod epg_jobs;
 pub mod epg_matcher;
 pub mod epg_store;
 pub mod epg_xmltv;
+pub mod logo_store;
 pub mod timeshift;
 pub mod database;
 pub mod error;

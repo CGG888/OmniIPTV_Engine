@@ -482,6 +482,9 @@ pub struct EpgSettings {
     /// task in iteration 3).
     #[serde(default = "default_retention_days")]
     pub retention_days: u32,
+    /// Logo download/store settings (`[epg.logo]`).
+    #[serde(default)]
+    pub logo: EpgLogoSettings,
 }
 
 fn default_fetch_hour() -> u32 {
@@ -496,6 +499,64 @@ fn default_retention_days() -> u32 {
     10
 }
 
+fn logo_mode_default() -> String {
+    "local".to_string()
+}
+
+fn logo_dir_default() -> String {
+    "/var/lib/omniiptv/logos".to_string()
+}
+
+/// `[epg.logo]` section: local hosting of channel logos.
+#[derive(Debug, Clone, Deserialize)]
+pub struct EpgLogoSettings {
+    /// `local` = download into `dir` and serve from `/logos/...` (default);
+    /// `url` = compliance switch: keep URLs only, never download/store files.
+    #[serde(default = "logo_mode_default")]
+    pub mode: String,
+    /// On-disk logo directory (keep off NAND flash; data root preferred).
+    #[serde(default = "logo_dir_default")]
+    pub dir: String,
+    #[serde(default = "logo_concurrency_default")]
+    pub batch_concurrency: u32,
+    #[serde(default = "logo_timeout_default")]
+    pub request_timeout_ms: u64,
+    #[serde(default = "logo_retry_default")]
+    pub retry_times: u32,
+    /// Per-file byte cap after download.
+    #[serde(default = "logo_max_bytes_default")]
+    pub max_bytes: u64,
+}
+
+fn logo_concurrency_default() -> u32 {
+    4
+}
+
+fn logo_timeout_default() -> u64 {
+    8000
+}
+
+fn logo_retry_default() -> u32 {
+    2
+}
+
+fn logo_max_bytes_default() -> u64 {
+    256 * 1024
+}
+
+impl Default for EpgLogoSettings {
+    fn default() -> Self {
+        Self {
+            mode: logo_mode_default(),
+            dir: logo_dir_default(),
+            batch_concurrency: logo_concurrency_default(),
+            request_timeout_ms: logo_timeout_default(),
+            retry_times: logo_retry_default(),
+            max_bytes: logo_max_bytes_default(),
+        }
+    }
+}
+
 impl Default for EpgSettings {
     fn default() -> Self {
         Self {
@@ -505,6 +566,7 @@ impl Default for EpgSettings {
             fetch_hour: default_fetch_hour(),
             prefetch_days: default_prefetch_days(),
             retention_days: default_retention_days(),
+            logo: EpgLogoSettings::default(),
         }
     }
 }
@@ -604,6 +666,8 @@ mod tests {
         assert_eq!(settings.epg.enabled, false); // additive gate default OFF
         assert_eq!(settings.epg.max_levenshtein_distance, 5);
         assert_eq!(settings.epg.fetch_hour, 4);
+        assert_eq!(settings.epg.logo.mode, "local");
+        assert_eq!(settings.epg.logo.dir, "/var/lib/omniiptv/logos");
         assert!(settings.epg.to_epg_matcher_config().enable_fts5);
 
         // [timeshift]
