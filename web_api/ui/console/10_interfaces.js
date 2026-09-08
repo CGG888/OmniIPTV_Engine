@@ -1,0 +1,196 @@
+// OmniIPTV Engine console page - assembly fragment.
+// web_api/src/web_assets.rs concatenates ui/console/*.js in file order into the
+// single /assets/console/console.js served at runtime. 10_interfaces.js is
+// appended AFTER the 00-08 IIFE (top-level global scope), same as 09_epg.js.
+// 10_interfaces.js - 对外接口 pane: lists outward-facing client endpoints
+// (EPG XMLTV/gzip/DIYP, local logos, M3U/JSON channel lists), shows their
+// full subscription URLs and toggles the playlist exports.
+
+function ifEsc(s) {
+  return String(s == null ? "" : s).replace(/[&<>"']/g, function (c) {
+    return { "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c];
+  });
+}
+function ifOrigin() {
+  return window.location.origin;
+}
+function ifUrl(path) {
+  return ifOrigin() + path;
+}
+function ifToast(msg, ok) {
+  var el = document.getElementById("ifResult");
+  if (!el) return;
+  el.className = "result " + (ok ? "ok" : "err");
+  el.textContent = msg;
+}
+function ifCopyText(t) {
+  function fallback() {
+    var ta = document.createElement("textarea");
+    ta.value = t;
+    ta.style.position = "fixed";
+    ta.style.opacity = "0";
+    document.body.appendChild(ta);
+    ta.select();
+    try {
+      document.execCommand("copy");
+      ifToast("已复制：" + t, true);
+    } catch (e) {
+      ifToast("复制失败，请手动复制：" + t, false);
+    }
+    document.body.removeChild(ta);
+  }
+  if (navigator.clipboard && navigator.clipboard.writeText) {
+    navigator.clipboard.writeText(t).then(
+      function () { ifToast("已复制：" + t, true); },
+      fallback
+    );
+  } else {
+    fallback();
+  }
+}
+function ifBadge(on, onTxt, offTxt) {
+  return on
+    ? '<span class="badge b-green">' + ifEsc(onTxt) + "</span>"
+    : '<span class="badge b-gray">' + ifEsc(offTxt) + "</span>";
+}
+function ifBtn(act, url, label) {
+  return '<button type="button" data-act="' + act + '" data-url="' + ifEsc(url) +
+    '" style="padding:3px 10px;margin-left:4px">' + ifEsc(label || (act === "copy" ? "复制" : "预览")) + "</button>";
+}
+
+function renderInterfacesUI() {
+  var body = document.getElementById("ifBody");
+  var ref = document.getElementById("ifRefresh");
+  if (ref) ref.onclick = renderInterfacesUI;
+  if (!body) return;
+  body.innerHTML = '<p class="note">加载中…</p>';
+  Promise.all([
+    fetch("/api/config", { cache: "no-store" }).then(function (r) { return r.json(); }).catch(function () { return null; }),
+    fetch("/api/settings", { cache: "no-store" }).then(function (r) { return r.json(); }).catch(function () { return null; }),
+    fetch("/api/epg/logos/status", { cache: "no-store" })
+      .then(function (r) { return r.ok ? r.json() : null; })
+      .catch(function () { return null; }),
+  ]).then(function (res) {
+    var cfg = (res[0] && res[0].data) || {};
+    var set = (res[1] && res[1].data) || {};
+    var logos = (res[2] && res[2].data) || null;
+    body.innerHTML = ifBuild(cfg, set, logos);
+    ifBindActions(body);
+    ifBindToggles(body);
+  }).catch(function () {
+    body.innerHTML = '<p class="note">加载失败，请点「刷新」重试</p>';
+  });
+}
+
+function ifRow(name, path, desc, badgeHtml, actionsHtml) {
+  return "<tr><td style='white-space:nowrap;vertical-align:top'>" + name +
+    "<div class='note' style='margin-top:2px;white-space:normal'>" + ifEsc(path) + "</div></td>" +
+    "<td class='note' style='vertical-align:top'>" + desc + "</td>" +
+    "<td style='white-space:nowrap;vertical-align:top;text-align:right'>" +
+    (badgeHtml || "") + (actionsHtml ? "<br>" + actionsHtml : "") + "</td></tr>";
+}
+function ifToggleRow(name, on, key, path, desc, note) {
+  var actions = on
+    ? ifBtn("copy", ifUrl(path)) + ifBtn("open", ifUrl(path))
+    : '<span class="note">已停用 · 该地址 404</span>';
+  return "<tr><td style='white-space:nowrap;vertical-align:top'>" + name +
+    "<div class='note' style='margin-top:2px;white-space:normal'>" + ifEsc(path) + "</div></td>" +
+    "<td class='note' style='vertical-align:top'>" + desc +
+    (note ? "<div style='margin-top:4px'>" + note + "</div>" : "") + "</td>" +
+    "<td style='white-space:nowrap;vertical-align:top;text-align:right'>" +
+    '<label class="switch" title="开/关"><input type="checkbox" data-key="' + key + '"' + (on ? " checked" : "") + "><span></span></label><br>" +
+    actions + "</td></tr>";
+}
+
+function ifBuild(cfg, set, logos) {
+  var epg = cfg.epg || {};
+  var epgOn = !!epg.enabled;
+  var lg = epg.logo || {};
+  var lgOn = epgOn && (lg.mode || "") === "local";
+  var m3u = set.export_m3u_enabled !== false;
+  var json = set.export_json_enabled !== false;
+  var epgBadge = ifBadge(epgOn, "已开启", "已关闭（[epg].enabled=false → 404）");
+  var out = [];
+
+  out.push('<div class="panel"><h2>EPG 节目单 <span class="count">XMLTV / gzip / DIYP · 数据来自 [epg] 抓取窗口</span></h2>');
+  out.push('<table class="tbl"><tbody>');
+  out.push(ifRow("XMLTV", "/epg.xml", "标准 XMLTV 全量节目单（产物缓存 + 304）", epgBadge,
+    ifBtn("copy", ifUrl("/epg.xml")) + ifBtn("open", ifUrl("/epg.xml"))));
+  out.push(ifRow("XMLTV Gzip", "/epg.xml.gz", "gzip 压缩的 XMLTV，弱设备更省流量", epgBadge,
+    ifBtn("copy", ifUrl("/epg.xml.gz")) + ifBtn("open", ifUrl("/epg.xml.gz"))));
+  out.push(ifRow("DIYP 节目查询", "/epg?ch=频道名&date=YYYY-MM-DD", "DIYP/百川兼容单频道节目（缺省日期 = 今天，+08:00）", epgBadge,
+    ifBtn("copy", ifUrl("/epg?ch=频道名&date=YYYY-MM-DD"))));
+  out.push("</tbody></table>");
+  out.push('<p class="note" style="padding:2px 2px 12px">以上 3 个出口沿用现有实现，仅作展示与地址复制；抓取数据为空/未启用时返回 404。</p></div>');
+
+  out.push('<div class="panel"><h2>台标（本地托管） <span class="count">M3U 完整版的 tvg-logo 自动引用</span></h2>');
+  out.push('<table class="tbl"><tbody>');
+  out.push(ifRow("本地台标", "/logos/{频道key}", "本地模式下载的台标文件（文件名 = 频道规范化 key），随 M3U/JSON 输出为 tvg-logo / logo",
+    ifBadge(lgOn, "本地模式", "关闭（需 [epg].enabled 且 logo.mode=local）"), ""));
+  out.push("</tbody></table>");
+  if (logos && (logos.mode || lg.mode)) {
+    var regTxt = (logos.registry && logos.registry.length) ? "已登记 " + logos.registry.length + " 个" : "";
+    out.push('<p class="note" style="padding:0 2px 12px">模式 ' + ifEsc(logsOkMode(logos, lg)) +
+      " · 目录 " + ifEsc(logsDir(logos, lg)) + (regTxt ? " · " + regTxt : "") + "</p>");
+  }
+  out.push("</div>");
+
+  out.push('<div class="panel"><h2>频道播放列表 <span class="count">播放地址经网关 /stream/频道号</span></h2>');
+  out.push('<table class="tbl"><tbody>');
+  out.push(ifToggleRow("M3U 播放列表", m3u, "export_m3u_enabled", "/iptv.m3u",
+    "EXTM3U 完整版：分组 / tvg-id / 本地台标，文件头 url-tvg→/epg.xml；别名 /iptv.m3u8；加 ?simple=1 得仅名称+地址的简版",
+    "开关即时生效并持久化（settings 表，缺省开）"));
+  out.push(ifToggleRow("JSON 频道列表", json, "export_json_enabled", "/iptv.json",
+    "TVBox/影视类壳订阅：name / url / logo / group / tvg", "开关即时生效并持久化（settings 表，缺省开）"));
+  out.push("</tbody></table>");
+  out.push('<p class="note" style="padding:2px 2px 12px">生成地址以打开本页的主机为前缀；如需对外域名，可用 ' +
+    ifEsc("?base=http://公网域名:端口") + " 覆盖。播放列表引用本页主机的 /epg.xml 与 /logos/。</p></div>");
+  return out.join("\n");
+}
+function logsOkMode(logos, lg) {
+  return logos.mode || lg.mode || "-";
+}
+function logsDir(logos, lg) {
+  return logos.dir || lg.dir || "-";
+}
+
+function ifBindActions(root) {
+  root.addEventListener("click", function (ev) {
+    var el = ev.target;
+    while (el && el !== root && !(el.tagName === "BUTTON" && el.getAttribute("data-act"))) {
+      el = el.parentNode;
+    }
+    if (!el || el === root) return;
+    var act = el.getAttribute("data-act");
+    var url = el.getAttribute("data-url");
+    if (act === "copy") ifCopyText(url);
+    else if (act === "open") window.open(url, "_blank");
+  });
+}
+function ifBindToggles(root) {
+  var toggles = root.querySelectorAll("input[data-key]");
+  Array.prototype.forEach.call(toggles, function (inp) {
+    inp.addEventListener("change", function () {
+      var key = inp.getAttribute("data-key");
+      var val = inp.checked;
+      var o = {};
+      o[key] = val;
+      fetch("/api/settings", {
+        method: "PUT",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(o),
+      })
+        .then(function (r) { return r.json(); })
+        .then(function (j) {
+          if (!j || j.success !== true) throw new Error((j && j.error) || "保存失败");
+          ifToast(key + " → " + (val ? "开启" : "关闭") + "（已持久化，即时生效）", true);
+          var cur = (j.data || {})[key];
+          if (cur !== undefined) inp.checked = !!cur;
+        })
+        .catch(function (e) {
+          inp.checked = !val;
+          ifToast("保存失败：" + e.message, false);
+        });
+    });
+  });
+}

@@ -40,6 +40,8 @@ pub const CONSOLE_JS: &str = concat!(
     // EPG/logos pane helpers - appended AFTER the IIFE (top-level global scope,
     // deliberately not inside the 00-08 closure).
     include_str!("../ui/console/09_epg.js"),
+    // 对外接口 pane helpers - same top-level scope, after 09.
+    include_str!("../ui/console/10_interfaces.js"),
 );
 
 /// Serve one embedded asset (or the assembled console script), or 404 when the
