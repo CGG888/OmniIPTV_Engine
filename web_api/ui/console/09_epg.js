@@ -57,6 +57,10 @@ function renderEpgUI() {
       }
       body.innerHTML = epgPanes(st.data || {}, lg.data || {});
       epgCoverageLoad();
+      if (__epgPendingName) {
+        var inp = document.getElementById("epgProbeName");
+        if (inp) { inp.value = __epgPendingName; __epgPendingName = null; epgProbeRun(); }
+      }
     }).catch(function () { body.innerHTML = epgDisabledPane("网络错误"); });
   }).catch(function () { body.innerHTML = epgDisabledPane("网络错误"); });
 }
@@ -181,8 +185,7 @@ function epgRefetch(refreshAll) {
 }
 
 // ---- P5 coverage summary ----
-function epgCoverageLoad() {
-  var box = document.getElementById("epgCov");
+function epgCoverageLoad() {  var box = document.getElementById("epgCov");
   if (!box) return;
   epgGet("/api/epg/coverage").then(function (j) {
     if (!j || j.success !== true) { box.innerHTML = ""; return; }
@@ -200,6 +203,13 @@ function epgCoverageLoad() {
 
 // ---- P3 helpers (candidate list cached for number-based actions) ----
 var epgProbeCands = [];
+var __epgPendingName = null;
+function epgTestMatchFromModal() {
+  // Called from the channel edit modal (01_ channels): probe the channel name.
+  var nm = (document.getElementById("mName") || {}).value || "";
+  __epgPendingName = nm;
+  location.hash = "#epg";
+}
 function epgProbeDate() {
   var v = (document.getElementById("epgProbeDate") || {}).value || "";
   if (v) return v;
