@@ -756,17 +756,51 @@ fn error_response(msg: &str) -> Value {
 pub async fn get_channel(
     State(state): State<Arc<AppState>>,
     Path(channel_id): Path<u32>,
+    Query(params): Query<HashMap<String, String>>,
 ) -> impl IntoResponse {
+    let include_meta = params
+        .get("meta")
+        .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+        .unwrap_or(false);
     let channels = state.channel_manager.read().await.get_channels().await;
     if let Some(channel) = channels.iter().find(|c| c.id == channel_id) {
         let active_url = channel.get_active_source().map(|s| s.url.clone());
-        ApiResponse::success(json!({
+        let mut body = json!({
             "id": channel.id,
             "name": channel.name,
             "sources": channel.sources,
             "active_source": channel.active_source,
             "active_url": active_url,
-        }))
+        });
+        // Additive EPG meta for the edit modal (only when requested).
+        if include_meta && state.settings.epg.enabled {
+            let num = channel_id as i64;
+            let meta: Option<(Option<String>, Option<String>, Option<String>)> =
+                sqlx::query_as("SELECT group_name, logo, epg_channel_id FROM logical_channels WHERE number = ?")
+                    .bind(num)
+                    .fetch_optional(&state.db)
+                    .await
+                    .unwrap_or(None);
+            if let Some((group, logo, tvg)) = meta {
+                body["group"] = json!(group);
+                body["logo"] = json!(logo);
+                body["tvg_id"] = json!(tvg);
+            }
+            let aliases: Vec<Value> = sqlx::query_as::<_, (String, String, String)>(
+                "SELECT provider, epg_key, source FROM epg_aliases WHERE channel_pk = ? ORDER BY provider, source",
+            )
+            .bind(num)
+            .fetch_all(&state.db)
+            .await
+            .unwrap_or_default()
+            .into_iter()
+            .map(|(provider, epg_key, source)| {
+                json!({ "provider": provider, "epg_key": epg_key, "source": source })
+            })
+            .collect();
+            body["aliases"] = json!(aliases);
+        }
+        ApiResponse::success(body)
     } else {
         ApiResponse::<Value>::error_with_status(StatusCode::NOT_FOUND, "Channel not found")
     }
