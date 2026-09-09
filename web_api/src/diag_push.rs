@@ -54,5 +54,5 @@ pub fn current() -> Option<(u64, String)> {
     FRAME
         .get()
         .and_then(|c| c.lock().unwrap().clone())
-        .map(|f| (f.seq, f.text))
+        .map(|f| (f.seq, f.text.clone()))
 }
