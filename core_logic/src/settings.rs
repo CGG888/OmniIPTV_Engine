@@ -463,9 +463,10 @@ impl DatabaseSettings {
 pub struct EpgSettings {
     /// Master switch for the EPG/logos pipeline (additive feature gate from the
     /// EPG-localization plan). Defaults to `false` so new tables/tasks/routes
-    /// stay dormant until explicitly enabled. Parsing-only for now (no consumer
-    /// yet); unlike other leaf keys it carries a per-field default on purpose —
-    /// existing `[epg]` sections without the key must keep parsing.
+    /// stay dormant until explicitly enabled. Boot-time seed for the runtime
+    /// EPG overlay (`epg_cfg` settings row overrides it when present); parsed
+    /// with a per-field default on purpose — existing `[epg]` sections without
+    /// the key must keep parsing.
     #[serde(default)]
     pub enabled: bool,
     pub max_levenshtein_distance: u32,

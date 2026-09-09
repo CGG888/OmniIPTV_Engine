@@ -22,18 +22,18 @@ use super::handlers::ApiResponse;
 use super::logo_download;
 use super::state::AppState;
 
-/// 404 used by every gated handler while `[epg].enabled = false`.
+/// 404 used by every gated handler while the runtime EPG switch is off.
 fn disabled<T: Serialize>() -> ApiResponse<T> {
     ApiResponse::error_with_status(
         StatusCode::NOT_FOUND,
-        "EPG feature is disabled ([epg].enabled=false)",
+        "EPG feature is disabled (runtime switch off)",
     )
 }
 
 /// GET /api/epg/admin/status - feature switch + provider mirror list + job
 /// placeholder (real job state lands with the fetch scheduler).
 pub async fn admin_status(State(state): State<Arc<AppState>>) -> impl IntoResponse {
-    if !state.settings.epg.enabled {
+    if !state.epg_enabled() {
         return disabled::<Value>().into_response();
     }
     match epg_store::list(&state.db).await {
@@ -65,7 +65,7 @@ pub async fn admin_status(State(state): State<Arc<AppState>>) -> impl IntoRespon
                 })
                 .collect();
             ApiResponse::success(json!({
-                "enabled": state.settings.epg.enabled,
+                "enabled": state.epg_enabled(),
                 "job": state.epg_runtime.snapshot().await,
                 "providers": provs,
             }))
@@ -77,7 +77,7 @@ pub async fn admin_status(State(state): State<Arc<AppState>>) -> impl IntoRespon
 
 /// GET /api/epg/admin/providers - all providers in mirror order.
 pub async fn providers_list(State(state): State<Arc<AppState>>) -> impl IntoResponse {
-    if !state.settings.epg.enabled {
+    if !state.epg_enabled() {
         return disabled::<Vec<EpgProvider>>().into_response();
     }
     match epg_store::list(&state.db).await {
@@ -91,7 +91,7 @@ pub async fn provider_create(
     State(state): State<Arc<AppState>>,
     Json(input): Json<EpgProviderInput>,
 ) -> impl IntoResponse {
-    if !state.settings.epg.enabled {
+    if !state.epg_enabled() {
         return disabled::<EpgProvider>().into_response();
     }
     match epg_store::insert(&state.db, &input).await {
@@ -108,7 +108,7 @@ pub async fn provider_update(
     Path(id): Path<i64>,
     Json(payload): Json<Value>,
 ) -> impl IntoResponse {
-    if !state.settings.epg.enabled {
+    if !state.epg_enabled() {
         return disabled::<EpgProvider>().into_response();
     }
     let current = match epg_store::get(&state.db, id).await {
@@ -173,7 +173,7 @@ pub async fn provider_delete(
     State(state): State<Arc<AppState>>,
     Path(id): Path<i64>,
 ) -> impl IntoResponse {
-    if !state.settings.epg.enabled {
+    if !state.epg_enabled() {
         return disabled::<Value>().into_response();
     }
     match epg_store::delete(&state.db, id).await {
@@ -194,7 +194,7 @@ pub async fn provider_test(
     State(state): State<Arc<AppState>>,
     Path(id): Path<i64>,
 ) -> impl IntoResponse {
-    if !state.settings.epg.enabled {
+    if !state.epg_enabled() {
         return disabled::<Value>().into_response();
     }
     match epg_store::get(&state.db, id).await {
@@ -225,7 +225,7 @@ pub async fn fetch_start(
     State(state): State<Arc<AppState>>,
     Json(payload): Json<Value>,
 ) -> impl IntoResponse {
-    if !state.settings.epg.enabled {
+    if !state.epg_enabled() {
         return disabled::<Value>().into_response();
     }
     let only = payload.get("provider_id").and_then(|v| v.as_i64());
@@ -242,7 +242,7 @@ pub async fn fetch_start(
 
 /// POST /api/epg/admin/fetch/cancel - cooperatively cancel the running round.
 pub async fn fetch_cancel(State(state): State<Arc<AppState>>) -> impl IntoResponse {
-    if !state.settings.epg.enabled {
+    if !state.epg_enabled() {
         return disabled::<Value>().into_response();
     }
     let cancelled = epg_scheduler::cancel_fetch(&state).await;
@@ -255,7 +255,7 @@ pub async fn epg_program(
     State(state): State<Arc<AppState>>,
     Query(params): Query<HashMap<String, String>>,
 ) -> impl IntoResponse {
-    if !state.settings.epg.enabled {
+    if !state.epg_enabled() {
         return disabled::<Value>().into_response();
     }
     let ch = match params.get("ch").map(|s| s.trim()).filter(|s| !s.is_empty()) {
@@ -294,7 +294,7 @@ pub async fn epg_channel_programs(
     Path(number): Path<i64>,
     Query(params): Query<HashMap<String, String>>,
 ) -> impl IntoResponse {
-    if !state.settings.epg.enabled {
+    if !state.epg_enabled() {
         return disabled::<Value>().into_response();
     }
     let date = params
@@ -384,7 +384,7 @@ pub async fn epg_debug_match(
     State(state): State<Arc<AppState>>,
     Query(params): Query<HashMap<String, String>>,
 ) -> impl IntoResponse {
-    if !state.settings.epg.enabled {
+    if !state.epg_enabled() {
         return disabled::<Value>().into_response();
     }
     let name = match params.get("name").map(|s| s.trim()).filter(|s| !s.is_empty()) {
@@ -457,7 +457,7 @@ pub async fn epg_export_c(
     State(state): State<Arc<AppState>>,
     Query(params): Query<HashMap<String, String>>,
 ) -> impl IntoResponse {
-    if !state.settings.epg.enabled {
+    if !state.epg_enabled() {
         return disabled::<Value>().into_response();
     }
     // `ch` is the canonical DIYP/百川 parameter; `channel` is accepted as an
@@ -576,14 +576,14 @@ fn fmt_hhmm(epoch: i64, offset_secs: i64) -> String {
 
 /// GET /api/epg/logos/status - logo registry list + current config.
 pub async fn logos_status(State(state): State<Arc<AppState>>) -> impl IntoResponse {
-    if !state.settings.epg.enabled {
+    if !state.epg_enabled() {
         return disabled::<Value>().into_response();
     }
     match logo_store::registry_rows(&state.db).await {
         Ok(rows) => ApiResponse::success(json!({
-            "enabled": state.settings.epg.enabled,
-            "mode": state.settings.epg.logo.mode,
-            "dir": state.settings.epg.logo.dir,
+            "enabled": state.epg_enabled(),
+            "mode": state.epg_runtime_cfg().logo.mode,
+            "dir": state.epg_runtime_cfg().logo.dir,
             "rows": rows,
         }))
         .into_response(),
@@ -596,7 +596,7 @@ pub async fn logos_refetch(
     State(state): State<Arc<AppState>>,
     Json(payload): Json<Value>,
 ) -> impl IntoResponse {
-    if !state.settings.epg.enabled || state.settings.epg.logo.mode != "local" {
+    if !state.epg_enabled() || state.epg_runtime_cfg().logo.mode != "local" {
         return disabled::<Value>().into_response();
     }
     let refresh_all = payload.get("refresh_all").and_then(|v| v.as_bool()).unwrap_or(false);
@@ -608,7 +608,7 @@ pub async fn logos_refetch(
 /// GET /api/epg/coverage - per-group EPG/logo coverage (channels that carry a
 /// tvg-id vs a downloaded logo). Rows only for groups with channels.
 pub async fn epg_coverage(State(state): State<Arc<AppState>>) -> impl IntoResponse {
-    if !state.settings.epg.enabled {
+    if !state.epg_enabled() {
         return disabled::<Value>().into_response();
     }
     type Row = (Option<String>, i64, i64, i64, i64);
@@ -674,7 +674,7 @@ const EPG_WINDOW_TTL: std::time::Duration = std::time::Duration::from_secs(15);
 /// - `epg`: cached date window (min/max/distinct days) with offset from today
 ///   (+08:00) so the UI can show "coverage from -N to +M days".
 pub async fn epg_summary(State(state): State<Arc<AppState>>) -> impl IntoResponse {
-    if !state.settings.epg.enabled {
+    if !state.epg_enabled() {
         return disabled::<Value>().into_response();
     }
 

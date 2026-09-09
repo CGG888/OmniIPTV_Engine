@@ -77,7 +77,7 @@ pub async fn purge_expired(state: &Arc<AppState>) -> u64 {
     use omni_core_logic::epg_export::shift_date;
     use omni_core_logic::epg_store::local_date;
 
-    let retention = state.settings.epg.retention_days.max(1) as i64;
+    let retention = state.epg_runtime_cfg().retention_days.max(1) as i64;
     // Keep rows from (today - retention) onwards; delete strictly older dates.
     let cutoff = shift_date(&local_date(8 * 3600), -retention);
     let res = sqlx::query("DELETE FROM epg_cache WHERE date < ?")
@@ -105,7 +105,7 @@ pub async fn purge_expired(state: &Arc<AppState>) -> u64 {
 
 /// Run one retention pass: skip on low disk, otherwise purge + log.
 pub async fn run_retention(state: Arc<AppState>) {
-    if !state.settings.epg.enabled {
+    if !state.epg_enabled() {
         return;
     }
     if !disk_ok(&state) {

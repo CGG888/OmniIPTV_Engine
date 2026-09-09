@@ -20,7 +20,8 @@ use super::state::AppState;
 /// Request an async logo pass (single-flight). No-op unless the EPG/logos
 /// feature is enabled in `local` mode.
 pub fn request_refetch(state: Arc<AppState>, refresh_all: bool) -> bool {
-    if !state.settings.epg.enabled || state.settings.epg.logo.mode != "local" {
+    let cfg = state.epg_runtime_cfg();
+    if !cfg.enabled || cfg.logo.mode != "local" {
         return false;
     }
     if state.logo_busy.swap(true, Ordering::Relaxed) {
@@ -37,7 +38,8 @@ pub fn request_refetch(state: Arc<AppState>, refresh_all: bool) -> bool {
 
 /// Fire-and-forget backfill after an M3U import (never blocks the response).
 pub fn backfill_after_import(state: Arc<AppState>) {
-    if state.settings.epg.enabled && state.settings.epg.logo.mode == "local" {
+    let cfg = state.epg_runtime_cfg();
+    if cfg.enabled && cfg.logo.mode == "local" {
         request_refetch(state, false);
     }
 }
@@ -52,7 +54,7 @@ async fn run_once(state: &Arc<AppState>, refresh_all: bool) -> usize {
             return 0;
         }
     };
-    let concurrency = (state.settings.epg.logo.batch_concurrency as usize).max(1);
+    let concurrency = (state.epg_runtime_cfg().logo.batch_concurrency as usize).max(1);
     let results: Vec<bool> = stream::iter(candidates)
         .map(|c| {
             let state = state.clone();
@@ -88,7 +90,7 @@ async fn fetch_one(state: &Arc<AppState>, number: i64, name: String, url: String
         }
     };
 
-    let settings = &state.settings.epg.logo;
+    let settings = state.epg_runtime_cfg().logo;
     let timeout = Duration::from_millis(settings.request_timeout_ms.max(1000));
     let max_bytes = settings.max_bytes.max(1024);
     let client = match reqwest::Client::builder().timeout(timeout).build() {
@@ -157,7 +159,7 @@ async fn save_file(
     url: &str,
     bytes: &[u8],
 ) -> bool {
-    let dir = state.settings.epg.logo.dir.clone();
+    let dir = state.epg_runtime_cfg().logo.dir.clone();
     if let Err(e) = std::fs::create_dir_all(&dir) {
         return record_fail(state, number, key, url, &format!("mkdir: {}", e)).await;
     }

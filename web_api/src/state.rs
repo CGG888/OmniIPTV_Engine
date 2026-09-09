@@ -8,6 +8,7 @@ use tokio::sync::RwLock;
 use omni_core_logic::channel_manager::{
     Channel, ChannelSource, FailoverConfig, FailoverOrchestrator, SourceHealth, WatchdogTunables,
 };
+use omni_core_logic::epg_cfg::EpgRuntimeCfg;
 use omni_core_logic::epg_jobs::EpgRuntime;
 use omni_core_logic::epg_matcher::EpgMatcher;
 use omni_core_logic::settings::Settings;
@@ -29,6 +30,9 @@ pub const KEY_SOURCE_FOLLOW_ENABLED: &str = "source_follow_enabled";
 /// defaulting to ON when the row is absent.
 pub const KEY_EXPORT_M3U_ENABLED: &str = "export_m3u_enabled";
 pub const KEY_EXPORT_JSON_ENABLED: &str = "export_json_enabled";
+/// Runtime EPG/logos configuration (one JSON blob; overrides `[epg]` /
+/// `[epg.logo]` while present — the settings-page "EPG / 台标" panel).
+pub const KEY_EPG_CFG: &str = "epg_cfg";
 
 /// Runtime toggles exposed by the console settings page.
 ///
@@ -119,8 +123,14 @@ pub struct AppState {
     pub channel_manager: Arc<RwLock<FailoverOrchestrator>>,
     /// EPG matcher
     pub epg_matcher: Arc<RwLock<EpgMatcher>>,
-    /// Single-flight EPG fetch job runtime (additive; gated by `[epg].enabled`).
+    /// Single-flight EPG fetch job runtime (additive; gated by the runtime
+    /// EPG switch).
     pub epg_runtime: Arc<EpgRuntime>,
+    /// Runtime EPG/logos configuration overlay (`settings` table JSON blob;
+    /// seeded from `[epg]`/`[epg.logo]` at boot). Sync lock on purpose — every
+    /// consumer snapshots the small struct and never holds the guard across an
+    /// `.await`.
+    pub epg_cfg: Arc<std::sync::RwLock<EpgRuntimeCfg>>,
     /// Logo download pass single-flight flag (fire-and-forget worker).
     pub logo_busy: Arc<AtomicBool>,
     /// Timeshift router
@@ -168,17 +178,21 @@ impl AppState {
         config_path: String,
     ) -> Self {
         // Wire [failover] / [epg] / [timeshift] from the loaded settings instead
-        // of each subsystem's Default.
+        // of each subsystem's Default. The EPG/logos values come from the
+        // runtime overlay first: a saved `epg_cfg` row overrides [epg]/[epg.logo]
+        // (matcher + job gate + every consumer read it at runtime).
+        let epg_cfg_loaded: EpgRuntimeCfg = db_setting(&db, KEY_EPG_CFG)
+            .await
+            .and_then(|raw| serde_json::from_str::<EpgRuntimeCfg>(&raw).ok())
+            .unwrap_or_else(|| EpgRuntimeCfg::from(&settings.epg));
         let channel_manager = Arc::new(RwLock::new(FailoverOrchestrator::new(
             settings.failover.clone(),
         )));
         let epg_matcher = Arc::new(RwLock::new(EpgMatcher::new(
-            settings.epg.to_epg_matcher_config(),
+            epg_cfg_loaded.to_epg_matcher_config(),
         )));
-        // EPG fetch job state machine; enabled flag mirrors [epg].enabled
-        // (dormant tables/routes are fine, the daily task is only spawned by
-        // main when the switch is on).
-        let epg_runtime = EpgRuntime::new(settings.epg.enabled);
+        // EPG fetch job state machine; enabled flag mirrors the runtime switch.
+        let epg_runtime = EpgRuntime::new(epg_cfg_loaded.enabled);
         // validate() already ran during Settings::parse, so this is Ok in
         // practice; unwrap_or_default() is a defensive fallback.
         let timeshift_router = Arc::new(RwLock::new(TimeshiftRouter::new(
@@ -228,6 +242,7 @@ impl AppState {
             channel_manager,
             epg_matcher,
             epg_runtime,
+            epg_cfg: Arc::new(std::sync::RwLock::new(epg_cfg_loaded)),
             logo_busy: Arc::new(AtomicBool::new(false)),
             timeshift_router,
             streaming_registry,
@@ -272,6 +287,24 @@ impl AppState {
     /// Connected WebSocket console clients (diagnostics).
     pub fn ws_connection_count(&self) -> usize {
         self.ws_connections.load(Ordering::Relaxed)
+    }
+
+    /// Snapshot the runtime EPG/logos configuration (clone; no guard held).
+    pub fn epg_runtime_cfg(&self) -> EpgRuntimeCfg {
+        self.epg_cfg
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    /// Runtime EPG/logos master switch (single source for every gate check).
+    pub fn epg_enabled(&self) -> bool {
+        self.epg_runtime_cfg().enabled
+    }
+
+    /// Replace the runtime EPG/logos configuration (settings-page save).
+    pub fn set_epg_runtime_cfg(&self, cfg: EpgRuntimeCfg) {
+        *self.epg_cfg.write().unwrap_or_else(|e| e.into_inner()) = cfg;
     }
 
     /// Get server uptime in seconds

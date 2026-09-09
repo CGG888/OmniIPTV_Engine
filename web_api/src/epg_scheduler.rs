@@ -1,21 +1,26 @@
-//! EPG fetch scheduler & round runner (EPG localization iteration 1).
+//! EPG fetch scheduler & round runner (EPG localization iteration 1, extended
+//! by the runtime-settings iteration).
 //!
 //! Bridges the pure core pieces into the running process:
-//! - [`start`] spawns the daily loop (runs at `[epg].fetch_hour`, local time)
-//!   when `[epg].enabled` is on;
+//! - [`start`] spawns a resident scheduler loop (always; dormant while the
+//!   runtime EPG switch is off). The loop reads the live runtime config, so
+//!   `enabled` and the daily `fetch_times` (multiple `HH:MM`, engine-local)
+//!   take effect without a restart;
 //! - [`request_fetch`] claims the single-flight slot and runs the round on a
 //!   background task so HTTP handlers return immediately;
 //! - each provider round does a bounded HTTP GET (gzip aware), resolves the
 //!   own-channel key set, parses on `spawn_blocking` and writes only the own
 //!   rows via the idempotent upsert.
-//! Outcomes land in the shared [`EpgRuntime`] snapshot for REST/WS.
+//! Outcomes land in the shared `EpgRuntime` snapshot for REST/WS.
 
 use std::io::Read;
 use std::sync::Arc;
 use std::time::Duration;
 
+use chrono::{Datelike, Local, NaiveDate, NaiveTime};
 use flate2::read::GzDecoder;
-use omni_core_logic::epg_jobs::{EpgRunResult, EpgRuntime};
+use omni_core_logic::epg_cfg::EpgRuntimeCfg;
+use omni_core_logic::epg_jobs::EpgRunResult;
 use omni_core_logic::epg_store::{self, EpgProvider};
 use omni_core_logic::epg_xmltv::{self, OwnChannelMatch, XmltvProgram};
 use tokio::time::sleep;
@@ -28,54 +33,105 @@ const FETCH_TIMEOUT: Duration = Duration::from_secs(30);
 /// 64 MiB (a real-world domestic feed measured ~72 MB), so 256 MiB is the
 /// ceiling; parsing is spawn_blocking and rows are filtered before storage.
 const MAX_BODY_BYTES: u64 = 256 * 1024 * 1024;
+/// Scheduler polling cadence: recompute the next fetch instant at least every
+/// minute so runtime config edits (switch / times) are honored promptly.
+const SCHED_POLL_MS: u64 = 60_000;
 
-/// Start the daily EPG fetch loop. No-op while `[epg].enabled` is off.
+/// Start the resident EPG scheduler loop (dormant while disabled; runs fetch
+/// rounds at every configured daily time when enabled).
 pub fn start(state: Arc<AppState>) {
-    if !state.settings.epg.enabled {
-        return;
-    }
-    let hour = state.settings.epg.fetch_hour.min(23);
     tokio::spawn(async move {
-        daily_loop(state, hour).await;
+        scheduler_loop(state).await;
     });
 }
 
-async fn daily_loop(state: Arc<AppState>, hour: u32) {
+async fn scheduler_loop(state: Arc<AppState>) {
     loop {
-        sleep(seconds_until_hour(hour)).await;
-        if !state.settings.epg.enabled {
+        let cfg = state.epg_runtime_cfg();
+        if !cfg.enabled || cfg.fetch_times_minutes().is_empty() {
+            sleep(Duration::from_millis(SCHED_POLL_MS)).await;
             continue;
         }
-        match execute_round(state.clone(), None).await {
-            Ok(()) => state.epg_runtime.touch_daily().await,
-            Err(e) => tracing::warn!("epg daily round skipped: {}", e),
+        // Delay to the next fetch instant among the configured times. Poll in
+        // ≤1 min steps so a mid-wait config change is picked up quickly.
+        let delay_ms = match next_fetch_delay_ms(&cfg) {
+            Some(d) => d,
+            None => {
+                sleep(Duration::from_millis(SCHED_POLL_MS)).await;
+                continue;
+            }
+        };
+        if delay_ms > SCHED_POLL_MS {
+            sleep(Duration::from_millis(SCHED_POLL_MS)).await;
+            continue;
         }
-        // Retention runs on the same daily pass regardless of fetch outcome
-        // (keeps the cache bounded even when an upstream fetch fails), then a
-        // light orphan audit sweeps unowned cache rows and logo files.
-        super::epg_retention::run_retention(state.clone()).await;
-        super::epg_audit::run_audit(state.clone()).await;
+        sleep(Duration::from_millis(delay_ms.max(1))).await;
+        // Single-fire at the instant; the next loop iteration moves on to the
+        // following configured time (or the next day).
+        run_scheduled_pass(&state).await;
     }
 }
 
-fn seconds_until_hour(hour: u32) -> Duration {
-    use chrono::Timelike;
-    let now = chrono::Local::now();
-    let mut target = now.date_naive().and_hms_opt(hour, 0, 0).unwrap_or_else(|| {
-        now.date_naive().and_hms_opt(0, 0, 0).expect("midnight")
-    });
-    if target <= now.naive_local() {
-        target += chrono::Duration::days(1);
+/// One scheduled pass: fetch round (when still enabled) + retention + audit.
+async fn run_scheduled_pass(state: &Arc<AppState>) {
+    if !state.epg_enabled() {
+        return;
     }
-    let secs = (target - now.naive_local()).num_seconds().max(1) as u64;
-    Duration::from_secs(secs)
+    match execute_round(state.clone(), None).await {
+        Ok(()) => state.epg_runtime.touch_daily().await,
+        Err(e) => tracing::warn!("epg scheduled round skipped: {}", e),
+    }
+    // Retention runs on the same scheduled pass regardless of fetch outcome
+    // (keeps the cache bounded even when an upstream fetch fails), then a
+    // light orphan audit sweeps unowned cache rows and logo files.
+    super::epg_retention::run_retention(state.clone()).await;
+    super::epg_audit::run_audit(state.clone()).await;
+}
+
+/// Milliseconds until the next fetch instant among `cfg.fetch_times`
+/// (engine-local time); `None` when there is no usable time configured.
+fn next_fetch_delay_ms(cfg: &EpgRuntimeCfg) -> Option<u64> {
+    let mins = cfg.fetch_times_minutes();
+    if mins.is_empty() {
+        return None;
+    }
+    let now = Local::now();
+    let today = now.date_naive();
+    let to_dt = |day: NaiveDate, minute: u32| -> Option<chrono::DateTime<Local>> {
+        let t = NaiveTime::from_hms_opt(minute / 60, minute % 60, 0)?;
+        day.and_time(t).and_local_timezone(Local).single()
+    };
+    let mut best: Option<chrono::DateTime<Local>> = None;
+    for &m in &mins {
+        if let Some(cand) = to_dt(today, m) {
+            if cand > now && best.map(|b| cand < b).unwrap_or(true) {
+                best = Some(cand);
+            }
+        }
+    }
+    let target = match best {
+        Some(b) => b,
+        // Every time today already passed -> the earliest time tomorrow.
+        None => to_dt(today + chrono::Duration::days(1), mins[0])?,
+    };
+    let ms = target.timestamp_millis() - now.timestamp_millis();
+    Some(ms.max(1) as u64)
+}
+
+/// Epoch ms of the next scheduled fetch instant (for the settings UI preview);
+/// `None` when the feature is off or no time is configured.
+pub fn next_run_ms(cfg: &EpgRuntimeCfg) -> Option<i64> {
+    if !cfg.enabled {
+        return None;
+    }
+    next_fetch_delay_ms(cfg).map(|d| now_ms() + d as i64)
 }
 
 /// Manual entry for the admin REST layer: claim the single job slot and run
 /// the round in the background (does not block the HTTP request).
 pub async fn request_fetch(state: Arc<AppState>, only: Option<i64>) -> Result<(), String> {
-    if !state.settings.epg.enabled {
-        return Err("EPG feature is disabled ([epg].enabled=false)".to_string());
+    if !state.epg_enabled() {
+        return Err("EPG feature is disabled (runtime switch off)".to_string());
     }
     state.epg_runtime.begin(only).await?;
     let worker = state.clone();
@@ -85,10 +141,10 @@ pub async fn request_fetch(state: Arc<AppState>, only: Option<i64>) -> Result<()
     Ok(())
 }
 
-/// Blocking entry used by the daily loop (begin + run + finish).
+/// Blocking entry used by the scheduled loop (begin + run + finish).
 pub async fn execute_round(state: Arc<AppState>, only: Option<i64>) -> Result<(), String> {
-    if !state.settings.epg.enabled {
-        return Err("EPG feature is disabled ([epg].enabled=false)".to_string());
+    if !state.epg_enabled() {
+        return Err("EPG feature is disabled (runtime switch off)".to_string());
     }
     state.epg_runtime.begin(only).await?;
     run_locked(state, only).await;
@@ -111,11 +167,14 @@ async fn run_locked(state: Arc<AppState>, only: Option<i64>) {
         }
     };
 
-    // Failure cooldown deadline per provider (iteration-3 #2): a mirror that
-    // just failed is skipped by auto rounds until the deadline; manual
-    // single-provider requests (`only`) ignore the cooldown so a retry is
-    // always possible.
+    // Failure cooldown deadline per provider (iteration-3 #2, made runtime
+    // adjustable): a mirror that just failed is skipped by auto rounds until
+    // the deadline; manual single-provider requests (`only`) ignore the
+    // cooldown so a retry is always possible.
     let now = now_ms();
+    let cooldown_ms = (state.epg_runtime_cfg().failure_cooldown_min as i64)
+        .max(1)
+        .saturating_mul(60_000);
     let cooldown_until: std::collections::HashMap<i64, i64> = match sqlx::query_as(
         "SELECT id, COALESCE(cooldown_until_ms, 0) FROM epg_providers",
     )
@@ -128,7 +187,6 @@ async fn run_locked(state: Arc<AppState>, only: Option<i64>) {
             std::collections::HashMap::new()
         }
     };
-    const FAILURE_COOLDOWN_MS: i64 = 5 * 60 * 1000; // mirrors failover breaker (5 min)
 
     let mut results: Vec<EpgRunResult> = Vec::new();
     for p in &providers {
@@ -159,7 +217,7 @@ async fn run_locked(state: Arc<AppState>, only: Option<i64>) {
             let _ = epg_store::set_provider_cooldown(
                 &state.db,
                 p.id,
-                now + FAILURE_COOLDOWN_MS,
+                now + cooldown_ms,
             )
             .await;
         }

@@ -37,11 +37,12 @@ async fn purge_channel(state: &Arc<AppState>, number: i64) {
         .await;
 
     // Remove the downloaded file in local mode (key is a sanitized safe name).
-    if state.settings.epg.logo.mode == "local" {
+    let logo_mode = state.epg_runtime_cfg().logo.mode.clone();
+    if logo_mode == "local" {
         if let Some(k) = key {
             if !k.is_empty() && !k.contains('/') && !k.contains('\\') {
-                let dir = &state.settings.epg.logo.dir;
-                let path = std::path::Path::new(dir).join(&k);
+                let dir = state.epg_runtime_cfg().logo.dir;
+                let path = std::path::Path::new(&dir).join(&k);
                 let _ = std::fs::remove_file(path);
             }
         }

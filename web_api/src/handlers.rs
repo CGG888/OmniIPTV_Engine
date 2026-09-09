@@ -482,7 +482,7 @@ pub async fn get_diag(State(state): State<Arc<AppState>>) -> impl IntoResponse {
             "import_group_enabled": state.app_settings.is_import_group_enabled(),
         },
         "epg": {
-            "enabled": state.settings.epg.enabled,
+            "enabled": state.epg_enabled(),
             "job": epg_job,
         },
         "channels": channels_status,
@@ -798,7 +798,7 @@ pub async fn get_channel(
             "active_url": active_url,
         });
         // Additive EPG meta for the edit modal (only when requested).
-        if include_meta && state.settings.epg.enabled {
+        if include_meta && state.epg_enabled() {
             let num = channel_id as i64;
             let meta: Option<(Option<String>, Option<String>, Option<String>)> =
                 sqlx::query_as("SELECT group_name, logo, epg_channel_id FROM logical_channels WHERE number = ?")
@@ -2113,11 +2113,12 @@ pub async fn update_channel_meta(
         }
     }
 
-    // EPG alias binding (additive; ignored while [epg].enabled is off so the
-    // default meta payload/behaviour never regresses). `epg_aliases` is an
-    // array of { "provider": "...", "epg_key": "..." } manual rows; include
-    // `"remove": true` to delete that binding instead of upserting it.
-    if state.settings.epg.enabled {
+    // EPG alias binding (additive; ignored while the runtime EPG switch is
+    // off so the default meta payload/behaviour never regresses).
+    // `epg_aliases` is an array of { "provider": "...", "epg_key": "..." }
+    // manual rows; include `"remove": true` to delete that binding instead of
+    // upserting it.
+    if state.epg_enabled() {
         if let Some(arr) = payload.get("epg_aliases").and_then(|v| v.as_array()) {
             for item in arr {
                 let provider = item
@@ -2271,7 +2272,7 @@ pub async fn get_console_page() -> impl IntoResponse {
 
 /// GET /logos/:name - serve one locally hosted logo file with a long cache
 /// header. Only exact sanitized keys are served (no path traversal); inert
-/// (404) unless `[epg].enabled` is on in `local` logo mode.
+/// (404) unless the runtime EPG switch is on in `local` logo mode.
 pub async fn logo_file(
     State(state): State<Arc<AppState>>,
     Path(name): Path<String>,
@@ -2282,15 +2283,15 @@ pub async fn logo_file(
             .body(axum::body::Body::empty())
             .unwrap()
     }
-    let epg = &state.settings.epg;
-    if !epg.enabled || epg.logo.mode != "local" {
+    let cfg = state.epg_runtime_cfg();
+    if !cfg.enabled || cfg.logo.mode != "local" {
         return done(StatusCode::NOT_FOUND);
     }
     match omni_core_logic::logo_store::sanitize_std_key(&name) {
         Some(k) if k == name => {}
         _ => return done(StatusCode::NOT_FOUND),
     }
-    let path = std::path::Path::new(&epg.logo.dir).join(&name);
+    let path = std::path::Path::new(&cfg.logo.dir).join(&name);
     let bytes = match std::fs::read(&path) {
         Ok(b) => b,
         Err(_) => return done(StatusCode::NOT_FOUND),
@@ -2809,12 +2810,14 @@ pub async fn get_settings(State(state): State<Arc<AppState>>) -> impl IntoRespon
 /// `{"source_policy_enabled": false}`, `{"import_group_enabled": true}`,
 /// a watchdog tunables update `{"watchdog":{"poll_interval_ms":1000,...}}`,
 /// a failover tunables update
-/// `{"failover":{"switch_cooldown_ms":500,"circuit_breaker_max_failures":5,...}}`
+/// `{"failover":{"switch_cooldown_ms":500,"circuit_breaker_max_failures":5,...}}`,
+/// an EPG/logos update
+/// `{"epg":{"enabled":true,"fetch_times":["04:00","16:00"],"retention_days":10,...}}`
 /// or a log-level change `{"logging":{"level":"debug"}}`.
-/// The three boolean toggles are persisted to the DB (survive restarts); the
-/// `watchdog`, `failover` and `logging` tunables are **process-local** — they
-/// take effect immediately but a restart reverts them to the config file
-/// values.
+/// The three boolean toggles and the `epg` config are persisted to the DB
+/// (survive restarts); the `watchdog`, `failover` and `logging` tunables are
+/// **process-local** — they take effect immediately but a restart reverts them
+/// to the config file values.
 pub async fn update_settings(
     State(state): State<Arc<AppState>>,
     Json(payload): Json<Value>,
@@ -3024,6 +3027,135 @@ pub async fn update_settings(
         }
     }
 
+    // Runtime EPG/logos settings (console settings-page "EPG / 台标" panel):
+    // persisted as one JSON blob in the `settings` table (`epg_cfg`) which
+    // overrides `[epg]` / `[epg.logo]` on boot. Applied live — the scheduler,
+    // matcher, retention/export and the logo worker all read the runtime
+    // config, so no restart is needed. Turning the feature off cancels any
+    // running fetch round.
+    if let Some(e) = payload.get("epg") {
+        let obj = match e.as_object() {
+            Some(o) => o,
+            None => {
+                return ApiResponse::<Value>::error_with_status(
+                    StatusCode::BAD_REQUEST,
+                    "\"epg\" must be an object (enabled / fetch_times / prefetch_days / retention_days / failure_cooldown_min / max_levenshtein_distance / fts5_tokenizer / logo)",
+                )
+                .into_response();
+            }
+        };
+        let mut next = state.epg_runtime_cfg();
+        let mut touched = false;
+
+        if let Some(v) = obj.get("enabled").and_then(|x| x.as_bool()) {
+            next.enabled = v;
+            touched = true;
+        }
+        if let Some(arr) = obj.get("fetch_times").and_then(|x| x.as_array()) {
+            let mut times: Vec<String> = Vec::new();
+            for t in arr {
+                match t.as_str() {
+                    Some(s) => times.push(s.trim().to_string()),
+                    None => {
+                        return ApiResponse::<Value>::error_with_status(
+                            StatusCode::BAD_REQUEST,
+                            "epg.fetch_times must be an array of \"HH:MM\" strings",
+                        )
+                        .into_response();
+                    }
+                }
+            }
+            next.fetch_times = times;
+            touched = true;
+        }
+        if let Some(v) = obj.get("prefetch_days").and_then(|x| x.as_u64()) {
+            next.prefetch_days = v as u32;
+            touched = true;
+        }
+        if let Some(v) = obj.get("retention_days").and_then(|x| x.as_u64()) {
+            next.retention_days = v as u32;
+            touched = true;
+        }
+        if let Some(v) = obj.get("failure_cooldown_min").and_then(|x| x.as_u64()) {
+            next.failure_cooldown_min = v as u32;
+            touched = true;
+        }
+        if let Some(v) = obj.get("max_levenshtein_distance").and_then(|x| x.as_u64()) {
+            next.max_levenshtein_distance = v as u32;
+            touched = true;
+        }
+        if let Some(v) = obj.get("fts5_tokenizer").and_then(|x| x.as_str()) {
+            next.fts5_tokenizer = v.trim().to_ascii_lowercase();
+            touched = true;
+        }
+        if let Some(lo) = obj.get("logo").and_then(|x| x.as_object()) {
+            if let Some(v) = lo.get("mode").and_then(|x| x.as_str()) {
+                next.logo.mode = v.trim().to_ascii_lowercase();
+                touched = true;
+            }
+            if let Some(v) = lo.get("dir").and_then(|x| x.as_str()) {
+                next.logo.dir = v.trim().to_string();
+                touched = true;
+            }
+            if let Some(v) = lo.get("batch_concurrency").and_then(|x| x.as_u64()) {
+                next.logo.batch_concurrency = v as u32;
+                touched = true;
+            }
+            if let Some(v) = lo.get("request_timeout_ms").and_then(|x| x.as_u64()) {
+                next.logo.request_timeout_ms = v;
+                touched = true;
+            }
+            if let Some(v) = lo.get("retry_times").and_then(|x| x.as_u64()) {
+                next.logo.retry_times = v as u32;
+                touched = true;
+            }
+            if let Some(v) = lo.get("max_bytes").and_then(|x| x.as_u64()) {
+                next.logo.max_bytes = v;
+                touched = true;
+            }
+        }
+        if !touched {
+            return ApiResponse::<Value>::error_with_status(
+                StatusCode::BAD_REQUEST,
+                "epg object provided without any supported field",
+            )
+            .into_response();
+        }
+
+        next.normalize_fetch_times();
+        if let Err(e) = next.validate() {
+            return ApiResponse::<Value>::error_with_status(StatusCode::BAD_REQUEST, e)
+                .into_response();
+        }
+
+        let prev = state.epg_runtime_cfg();
+        // Turning the feature off cancels any running fetch round.
+        if !next.enabled {
+            super::epg_scheduler::cancel_fetch(&state).await;
+        }
+        // Rebuild the matcher when its knobs changed (atomic replacement).
+        if prev.max_levenshtein_distance != next.max_levenshtein_distance
+            || prev.fts5_tokenizer != next.fts5_tokenizer
+        {
+            let mut m = state.epg_matcher.write().await;
+            *m = omni_core_logic::epg_matcher::EpgMatcher::new(next.to_epg_matcher_config());
+            drop(m);
+        }
+        // The export window / gating changed -> export B rebuilds once.
+        if prev.enabled != next.enabled || prev.prefetch_days != next.prefetch_days {
+            super::epg_xmltv_export::mark_dirty();
+        }
+
+        super::state::persist_setting(
+            &state.db,
+            super::state::KEY_EPG_CFG,
+            &serde_json::to_string(&next).unwrap_or_default(),
+        )
+        .await;
+        state.set_epg_runtime_cfg(next);
+        changed = true;
+    }
+
     // Runtime log-level switch through the process-local DynLevelFilter.
     // Process-local like watchdog/failover: immediate, not persisted (restart
     // reverts to config / RUST_LOG); format and output targets are fixed at
@@ -3059,7 +3191,7 @@ pub async fn update_settings(
     if !changed {
         return ApiResponse::<Value>::error_with_status(
             StatusCode::BAD_REQUEST,
-            "No supported setting provided (source_policy_enabled / import_group_enabled / source_follow_enabled / export_m3u_enabled / export_json_enabled / watchdog / failover / logging)",
+            "No supported setting provided (source_policy_enabled / import_group_enabled / source_follow_enabled / export_m3u_enabled / export_json_enabled / epg / watchdog / failover / logging)",
         )
         .into_response();
     }
@@ -3100,6 +3232,9 @@ async fn settings_json(state: &Arc<AppState>) -> Value {
         true,
     )
     .await;
+    // EPG/logos runtime config + next scheduled fetch preview.
+    let epg_cfg = state.epg_runtime_cfg();
+    let epg_next_run = crate::epg_scheduler::next_run_ms(&epg_cfg);
     json!({
         "source_policy_enabled": state.app_settings.is_source_policy_enabled(),
         "import_group_enabled": state.app_settings.is_import_group_enabled(),
@@ -3115,6 +3250,24 @@ async fn settings_json(state: &Arc<AppState>) -> Value {
             "switch_cooldown_ms": fb_switch,
             "circuit_breaker_max_failures": fb_max,
             "circuit_breaker_cooldown_secs": fb_cool,
+        },
+        "epg": {
+            "enabled": epg_cfg.enabled,
+            "fetch_times": epg_cfg.fetch_times,
+            "next_run_ms": epg_next_run,
+            "prefetch_days": epg_cfg.prefetch_days,
+            "retention_days": epg_cfg.retention_days,
+            "failure_cooldown_min": epg_cfg.failure_cooldown_min,
+            "max_levenshtein_distance": epg_cfg.max_levenshtein_distance,
+            "fts5_tokenizer": epg_cfg.fts5_tokenizer,
+            "logo": {
+                "mode": epg_cfg.logo.mode,
+                "dir": epg_cfg.logo.dir,
+                "batch_concurrency": epg_cfg.logo.batch_concurrency,
+                "request_timeout_ms": epg_cfg.logo.request_timeout_ms,
+                "retry_times": epg_cfg.logo.retry_times,
+                "max_bytes": epg_cfg.logo.max_bytes,
+            },
         },
         "logging": {
             "level": lv,

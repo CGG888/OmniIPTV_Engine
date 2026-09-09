@@ -73,7 +73,7 @@ async fn rebuild_if_needed(state: &AppState) -> Result<Arc<ExportArtifact>, Stri
         }
     }
 
-    let (from, to) = window_dates(state.settings.epg.prefetch_days);
+    let (from, to) = window_dates(state.epg_runtime_cfg().prefetch_days);
     let (channels, programmes) = collect_export(&state.db, &from, &to).await?;
 
     let xml = render_xmltv(&channels, &programmes).into_bytes();
@@ -106,11 +106,10 @@ fn gzip_body(xml: &[u8]) -> Result<Vec<u8>, String> {
 
 /// Shared logic for `/epg.xml` and `/epg.xml.gz`.
 async fn serve_export(state: &AppState, headers: &HeaderMap, gzip: bool) -> axum::http::Response<axum::body::Body> {
-    let epg = &state.settings.epg;
-    if !epg.enabled {
+    if !state.epg_enabled() {
         return ApiResponse::<serde_json::Value>::error_with_status(
             StatusCode::NOT_FOUND,
-            "EPG feature is disabled ([epg].enabled=false)",
+            "EPG feature is disabled (runtime switch off)",
         )
         .into_response();
     }

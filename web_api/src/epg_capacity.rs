@@ -6,7 +6,7 @@
 //! - `POST /api/epg/capacity/cleanup` — run retention + orphan audit once;
 //! - `POST /api/epg/capacity/vacuum` — manual `VACUUM` (never automatic).
 //!
-//! Everything is gated by `[epg].enabled` like the other EPG endpoints.
+//! Everything is gated by the runtime EPG switch like the other EPG endpoints.
 
 use axum::extract::State;
 use axum::http::StatusCode;
@@ -58,10 +58,10 @@ fn dir_file_count(dir: &str) -> u64 {
 
 /// GET /api/epg/capacity — capacity & maintenance summary.
 pub async fn epg_capacity(State(state): State<Arc<AppState>>) -> impl IntoResponse {
-    if !state.settings.epg.enabled {
+    if !state.epg_enabled() {
         return ApiResponse::<Value>::error_with_status(
             StatusCode::NOT_FOUND,
-            "EPG feature is disabled ([epg].enabled=false)",
+            "EPG feature is disabled (runtime switch off)",
         )
         .into_response();
     }
@@ -82,8 +82,9 @@ pub async fn epg_capacity(State(state): State<Arc<AppState>>) -> impl IntoRespon
         "SELECT COUNT(*) FROM logo_registry WHERE status = 'ok'",
     ).fetch_one(db).await.unwrap_or(0);
 
-    let logo_dir = state.settings.epg.logo.dir.clone();
-    let mode = state.settings.epg.logo.mode.clone();
+    let cfg = state.epg_runtime_cfg();
+    let logo_dir = cfg.logo.dir.clone();
+    let mode = cfg.logo.mode.clone();
     let (logo_files, logo_bytes) = if mode == "local" {
         (dir_file_count(&logo_dir), dir_size_bytes(&logo_dir))
     } else {
@@ -92,8 +93,8 @@ pub async fn epg_capacity(State(state): State<Arc<AppState>>) -> impl IntoRespon
 
     ApiResponse::success(json!({
         "enabled": true,
-        "retention_days": state.settings.epg.retention_days,
-        "prefetch_days": state.settings.epg.prefetch_days,
+        "retention_days": cfg.retention_days,
+        "prefetch_days": cfg.prefetch_days,
         "epg_cache": {
             "rows": cache_rows,
             "keys": cache_keys,
@@ -118,10 +119,10 @@ pub async fn epg_capacity(State(state): State<Arc<AppState>>) -> impl IntoRespon
 
 /// POST /api/epg/capacity/cleanup — run retention + orphan audit once.
 pub async fn epg_capacity_cleanup(State(state): State<Arc<AppState>>) -> impl IntoResponse {
-    if !state.settings.epg.enabled {
+    if !state.epg_enabled() {
         return ApiResponse::<Value>::error_with_status(
             StatusCode::NOT_FOUND,
-            "EPG feature is disabled ([epg].enabled=false)",
+            "EPG feature is disabled (runtime switch off)",
         )
         .into_response();
     }
@@ -132,10 +133,10 @@ pub async fn epg_capacity_cleanup(State(state): State<Arc<AppState>>) -> impl In
 
 /// POST /api/epg/capacity/vacuum — manual VACUUM (never automatic).
 pub async fn epg_capacity_vacuum(State(state): State<Arc<AppState>>) -> impl IntoResponse {
-    if !state.settings.epg.enabled {
+    if !state.epg_enabled() {
         return ApiResponse::<Value>::error_with_status(
             StatusCode::NOT_FOUND,
-            "EPG feature is disabled ([epg].enabled=false)",
+            "EPG feature is disabled (runtime switch off)",
         )
         .into_response();
     }

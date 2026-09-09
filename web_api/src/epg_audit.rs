@@ -107,11 +107,12 @@ async fn purge_orphan_logo_files(db: &Pool<Sqlite>, dir: &str) -> u64 {
 /// Run one orphan audit pass (cache rows + logo files). Returns total removed.
 /// Safe to run daily.
 pub async fn run_audit(state: Arc<AppState>) -> u64 {
-    if !state.settings.epg.enabled {
+    if !state.epg_enabled() {
         return 0;
     }
     let cache_removed = purge_unowned_cache(&state.db).await;
-    let file_removed = purge_orphan_logo_files(&state.db, &state.settings.epg.logo.dir).await;
+    let logo_dir = state.epg_runtime_cfg().logo.dir.clone();
+    let file_removed = purge_orphan_logo_files(&state.db, &logo_dir).await;
     cache_removed + file_removed
 }
 

@@ -70,7 +70,7 @@ fn raw_source_urls(sources_json: &str) -> Vec<String> {
 
 /// Load all logical channels (number order) with at least one source URL.
 async fn load_channels(state: &AppState) -> Vec<OutChannel> {
-    let local_logo = state.settings.epg.logo.mode == "local";
+    let local_logo = state.epg_runtime_cfg().logo.mode == "local";
     let rows: Vec<(
         i64,
         String,
