@@ -4,6 +4,22 @@
   var paused = false;
   var prev = {};      // channelKey -> { ts, packets, bytes }
   var openKeys = {};  // channelKey -> whether the subscriber detail is expanded
+  var OPEN_KEYS_KEY = "omniiptv_status_open_subs";
+  function persistOpenKeys() {
+    try {
+      localStorage.setItem(OPEN_KEYS_KEY, JSON.stringify(Object.keys(openKeys)));
+    } catch (e) {}
+  }
+  function loadOpenKeys() {
+    try {
+      var raw = localStorage.getItem(OPEN_KEYS_KEY);
+      if (!raw) return;
+      var arr = JSON.parse(raw);
+      if (Array.isArray(arr)) {
+        arr.forEach(function (k) { openKeys[k] = true; });
+      }
+    } catch (e) {}
+  }
   var timer = null;
   var diagBusy = false, logBusy = false; // in-flight guards: timer polls skip while a request is pending
 
@@ -209,11 +225,13 @@
       '<span class="badge ' + cls + '">' + txt + num + "</span>";
   }
 
-  // Fixed-height panels: show ~VISIBLE_ROWS table rows by default and scroll
-  // the rest inside the wrapper. Detail rows (expandable subscriber lists)
-  // are not counted toward the row budget.
+  // Fixed-height panels: budget VISIBLE_ROWS table rows and scroll the rest
+  // inside the wrapper. With `force`, the wrapper height is ALWAYS the 5-row
+  // budget (rows < 5 keep the panel height stable, top-aligned); otherwise the
+  // panel only scrolls once it exceeds the budget. Detail rows (expandable
+  // subscriber lists) are never counted toward the row budget.
   var VISIBLE_ROWS = 5;
-  function capRows(wrapId) {
+  function capRows(wrapId, force) {
     var wrap = document.getElementById(wrapId);
     if (!wrap) return;
     var rows = [];
@@ -221,14 +239,25 @@
     for (var i = 0; i < trs.length; i++) {
       if (!trs[i].classList.contains("detail-row")) rows.push(trs[i]);
     }
-    if (rows.length <= VISIBLE_ROWS) { wrap.style.maxHeight = ""; return; }
-    var sumH = 0;
+    if (!rows.length) {
+      wrap.style.maxHeight = "";
+      wrap.style.height = "";
+      return;
+    }
     var n = Math.min(VISIBLE_ROWS, rows.length);
+    var sumH = 0;
     for (var j = 0; j < n; j++) sumH += (rows[j].offsetHeight || 0);
     var avgH = n ? sumH / n : 0;
     var thead = wrap.querySelector("thead");
     var headH = thead ? thead.offsetHeight || 0 : 0;
-    wrap.style.maxHeight = Math.max(140, Math.ceil(headH + VISIBLE_ROWS * avgH + 2)) + "px";
+    var px = Math.max(140, Math.ceil(headH + VISIBLE_ROWS * avgH + 2)) + "px";
+    if (force) {
+      wrap.style.height = px;
+      wrap.style.maxHeight = px;
+    } else {
+      wrap.style.height = "";
+      wrap.style.maxHeight = rows.length > VISIBLE_ROWS ? px : "";
+    }
   }
 
   function renderChannels(list) {
@@ -283,6 +312,7 @@
       row.addEventListener("click", function () {
         var show = detail.style.display === "none";
         openKeys[key] = show;
+        persistOpenKeys(); // remember the open state across reloads
         detail.style.display = show ? "" : "none";
         row.style.background = show ? "#16233c" : "";
       });
@@ -294,7 +324,11 @@
 
     // drop stale rate samples and expansion state for channels that left
     Object.keys(prev).forEach(function (k) { if (!newRows[k]) delete prev[k]; });
-    Object.keys(openKeys).forEach(function (k) { if (!newRows[k]) delete openKeys[k]; });
+    var droppedOpen = false;
+    Object.keys(openKeys).forEach(function (k) {
+      if (!newRows[k]) { delete openKeys[k]; droppedOpen = true; }
+    });
+    if (droppedOpen) persistOpenKeys();
 
     $("subCount").textContent = "共 " + viewers + " 个播放客户端 / " + activeGroups + " 个活动频道";
     $("t-sub").querySelector(".val").textContent = viewers;
@@ -414,7 +448,7 @@
     renderSys(d.sys);
     renderChannels(st.channels || []);
     renderSources(d.channels || []);
-    capRows("chTblWrap");
+    capRows("chTblWrap", true); // 播放客户端订阅：恒按 5 行固定高度
     capRows("srcTblWrap");
   }
 
@@ -889,6 +923,7 @@
     }
   });
 
+  loadOpenKeys(); // restore previously expanded 播放客户端订阅 rows
   initRefreshSelect();
   wsConnect();
   load();
