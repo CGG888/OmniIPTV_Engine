@@ -6,8 +6,8 @@
 //! ```text
 //! subscribers (TCP clients)                 Channel (one per multicast group)
 //!   A ──pipe──▶  ┌──────────────────────────────────────────────────────┐
-//!   B ──pipe──▶  │  rx thread: poll(udp) → recvfrom → strip RTP header? │
-//!   C ──pipe──▶  │            → write each subscriber's pipe            │
+//!   B ──pipe──▶  │  rx thread: poll(udp) → recvmmsg batch → strip RTP    │
+//!   C ──pipe──▶  │              header? → write each subscriber's pipe   │
 //!                │  lifecycle: Joining → Active ⇄ Draining → evicted    │
 //!                └──────────────────────────────────────────────────────┘
 //! ```
@@ -19,8 +19,9 @@
 //!   quick re-join hits the cached GOP → fast channel change
 //!
 //! Data plane:
-//! - baseline read is `recvfrom` (exactly one user-space copy per datagram
-//!   per channel); it also makes RTP stripping and FCC analysis possible
+//! - baseline read is a `recvmmsg` batch (exactly one user-space copy per
+//!   datagram per channel, one syscall per wake); it also makes RTP stripping
+//!   and FCC analysis possible
 //! - each subscriber owns a pipe; rx writes it, client thread splices
 //!   pipe→TCP (kernel zero-copy on the delivery side)
 
@@ -824,7 +825,26 @@ fn channel_rx_loop_inner(channel: &Arc<Channel>) {
     };
     let mut udp_raw = udp_fd.as_raw_fd();
 
-    let mut buf = vec![0u8; 65536];
+    // Batch receive structures. recvmmsg() fills up to RX_BATCH queued
+    // datagrams per syscall, so one poll + one recvmmsg per wake replaces the
+    // former poll + recvfrom per datagram — the dominant syscall cost while
+    // several channels stream at once. Datagrams land in fixed 4 KiB slots
+    // carved from one flat buffer: TS/RTP-over-UDP frames are <= MTU, so a
+    // larger datagram (never seen on TS/RTP multicast) is flagged MSG_TRUNC
+    // and dropped rather than corrupting the stream.
+    const RX_BATCH: usize = 8;
+    const RX_SLOT_LEN: usize = 4096;
+    let mut batch_buf = vec![0u8; RX_BATCH * RX_SLOT_LEN];
+    let mut iovs: Vec<libc::iovec> = Vec::with_capacity(RX_BATCH);
+    let mut msgv: Vec<libc::mmsghdr> = Vec::with_capacity(RX_BATCH);
+    for i in 0..RX_BATCH {
+        let base = unsafe { batch_buf.as_mut_ptr().add(i * RX_SLOT_LEN) as *mut libc::c_void };
+        iovs.push(libc::iovec {
+            iov_base: base,
+            iov_len: RX_SLOT_LEN,
+        });
+        msgv.push(unsafe { std::mem::zeroed() });
+    }
     let mut mode = ChannelMode::Unknown;
     // Stale-join refresh bookkeeping (see JOIN_REFRESH_INTERVAL above).
     let mut refresh_attempts: u32 = 0;
@@ -936,18 +956,35 @@ fn channel_rx_loop_inner(channel: &Arc<Channel>) {
             continue;
         }
 
-        // Read one datagram (baseline user-space path).
-        let n = unsafe {
-            libc::recvfrom(
-                udp_raw,
-                buf.as_mut_ptr() as *mut libc::c_void,
-                buf.len(),
-                0,
-                ptr::null_mut(),
-                ptr::null_mut(),
+        // Repoint each message header at its slot iovec and reset the fields
+        // recvmmsg may rewrite (msg_len / msg_flags / msg_namelen).
+        for i in 0..RX_BATCH {
+            let h = &mut msgv[i];
+            h.msg_hdr.msg_name = ptr::null_mut();
+            h.msg_hdr.msg_namelen = 0;
+            h.msg_hdr.msg_iov = iovs.as_mut_ptr().add(i);
+            h.msg_hdr.msg_iovlen = 1;
+            h.msg_hdr.msg_control = ptr::null_mut();
+            h.msg_hdr.msg_controllen = 0;
+            h.msg_hdr.msg_flags = 0;
+            h.msg_len = 0;
+        }
+
+        // Batch-receive up to RX_BATCH queued datagrams in one syscall. The
+        // socket is O_NONBLOCK, so recvmmsg returns immediately with whatever
+        // is queued; one poll + one recvmmsg per wake replaces the former
+        // poll + recvfrom per datagram.
+        let got = unsafe {
+            libc::syscall(
+                libc::SYS_recvmmsg,
+                udp_raw as libc::c_long,
+                msgv.as_mut_ptr() as *mut libc::c_void,
+                RX_BATCH as libc::c_long,
+                0 as libc::c_long,
+                ptr::null_mut::<libc::timespec>(),
             )
         };
-        if n < 0 {
+        if got < 0 {
             let e = io::Error::last_os_error();
             if e.kind() == io::ErrorKind::WouldBlock {
                 continue;
@@ -956,104 +993,125 @@ fn channel_rx_loop_inner(channel: &Arc<Channel>) {
             channel_finish(channel, "recv error");
             break;
         }
-        if n == 0 {
+        if got == 0 {
             continue;
         }
-        let n = n as usize;
+        let got = got as usize;
 
-        // Classify the stream on the first datagram.
-        if mode == ChannelMode::Unknown {
-            mode = if (buf[0] & 0xC0) == 0x80 {
-                ChannelMode::Rtp
-            } else {
-                ChannelMode::RawTs
-            };
-            info!("channel {}:{} stream mode = {:?}", key.mcast_ip, key.port, mode);
-        }
-
-        // Produce the frame that subscribers receive (RTP header stripped).
-        let frame: &[u8] = if mode == ChannelMode::Rtp {
-            match rtp_payload(&buf[..n]) {
-                Some((s, e)) if e > s => &buf[s..e],
-                _ => continue, // malformed RTP datagram
+        for (i, m) in msgv.iter().take(got).enumerate() {
+            let n = m.msg_len as usize;
+            if n == 0 {
+                continue;
             }
-        } else {
-            &buf[..n]
-        };
+            // A datagram larger than RX_SLOT_LEN would be truncated by the
+            // kernel (sets MSG_TRUNC). TS/RTP-over-UDP datagrams are <= MTU,
+            // so this never happens in practice; drop the frame rather than
+            // stream garbage past the slot boundary.
+            if m.msg_hdr.msg_flags & libc::MSG_TRUNC != 0 {
+                debug!(
+                    "channel {}:{} datagram > slot ({} B), dropped",
+                    key.mcast_ip, key.port, n
+                );
+                continue;
+            }
 
-        // Fan out; slow subscribers are dropped, never block the channel.
-        // EINTR does not kill a healthy subscriber; a partial write (rare,
-        // frames > PIPE_BUF) or a hard error does.
-        let mut dropped: Vec<u64> = Vec::new();
-        {
-            let mut st = channel.state.lock().unwrap();
-            let zombie_after = Duration::from_secs(30);
-            let now = std::time::Instant::now();
-            // Diagnostics: expose the observed mode and running counters.
-            st.mode = mode;
-            st.packets_total = st.packets_total.saturating_add(1);
-            st.bytes_total = st.bytes_total.saturating_add(frame.len() as u64);
-            for sub in st.subscribers.iter_mut() {
-                if sub.dead {
-                    continue;
-                }
-                let w = unsafe {
-                    libc::write(
-                        sub.pipe_w.as_raw_fd(),
-                        frame.as_ptr() as *const libc::c_void,
-                        frame.len(),
-                    )
+            let off = i * RX_SLOT_LEN;
+            let data = &batch_buf[off..off + n];
+
+            // Classify the stream on the first datagram.
+            if mode == ChannelMode::Unknown {
+                mode = if (data[0] & 0xC0) == 0x80 {
+                    ChannelMode::Rtp
+                } else {
+                    ChannelMode::RawTs
                 };
-                if w < 0 {
-                    match io::Error::last_os_error().kind() {
-                        // Transient: either a signal or (crucially) a full
-                        // subscriber pipe. Live multicast must DROP the frame
-                        // for a slow consumer, never disconnect it — an
-                        // interrupted stream makes players zap to another
-                        // channel or stop. The consumer's own splice thread
-                        // detects real disconnects (TCP HUP / pipe EOF) and
-                        // unsubscribes itself.
-                        //
-                        // Only a *zombie* (pipe full for a very long time with
-                        // zero successful writes) is reaped here.
-                        io::ErrorKind::Interrupted | io::ErrorKind::WouldBlock => {
-                            if now.duration_since(sub.last_success) > zombie_after {
+                info!("channel {}:{} stream mode = {:?}", key.mcast_ip, key.port, mode);
+            }
+
+            // Produce the frame that subscribers receive (RTP header stripped).
+            let frame: &[u8] = if mode == ChannelMode::Rtp {
+                match rtp_payload(data) {
+                    Some((s, e)) if e > s => &data[s..e],
+                    _ => continue, // malformed RTP datagram
+                }
+            } else {
+                data
+            };
+
+            // Fan out; slow subscribers are dropped, never block the channel.
+            // EINTR does not kill a healthy subscriber; a partial write (rare,
+            // frames > PIPE_BUF) or a hard error does.
+            let mut dropped: Vec<u64> = Vec::new();
+            {
+                let mut st = channel.state.lock().unwrap();
+                let zombie_after = Duration::from_secs(30);
+                let now = std::time::Instant::now();
+                // Diagnostics: expose the observed mode and running counters.
+                st.mode = mode;
+                st.packets_total = st.packets_total.saturating_add(1);
+                st.bytes_total = st.bytes_total.saturating_add(frame.len() as u64);
+                for sub in st.subscribers.iter_mut() {
+                    if sub.dead {
+                        continue;
+                    }
+                    let w = unsafe {
+                        libc::write(
+                            sub.pipe_w.as_raw_fd(),
+                            frame.as_ptr() as *const libc::c_void,
+                            frame.len(),
+                        )
+                    };
+                    if w < 0 {
+                        match io::Error::last_os_error().kind() {
+                            // Transient: either a signal or (crucially) a full
+                            // subscriber pipe. Live multicast must DROP the frame
+                            // for a slow consumer, never disconnect it — an
+                            // interrupted stream makes players zap to another
+                            // channel or stop. The consumer's own splice thread
+                            // detects real disconnects (TCP HUP / pipe EOF) and
+                            // unsubscribes itself.
+                            //
+                            // Only a *zombie* (pipe full for a very long time with
+                            // zero successful writes) is reaped here.
+                            io::ErrorKind::Interrupted | io::ErrorKind::WouldBlock => {
+                                if now.duration_since(sub.last_success) > zombie_after {
+                                    sub.dead = true;
+                                    dropped.push(sub.id);
+                                }
+                            }
+                            // Pipe broken / other hard error: subscriber gone.
+                            _ => {
                                 sub.dead = true;
                                 dropped.push(sub.id);
                             }
                         }
-                        // Pipe broken / other hard error: subscriber gone.
-                        _ => {
-                            sub.dead = true;
-                            dropped.push(sub.id);
-                        }
+                    } else if (w as usize) != frame.len() {
+                        // Partial write to a pipe is a real anomaly; drop rather
+                        // than corrupt the stream for this client.
+                        sub.dead = true;
+                        dropped.push(sub.id);
+                    } else {
+                        sub.last_success = now;
                     }
-                } else if (w as usize) != frame.len() {
-                    // Partial write to a pipe is a real anomaly; drop rather
-                    // than corrupt the stream for this client.
-                    sub.dead = true;
-                    dropped.push(sub.id);
-                } else {
-                    sub.last_success = now;
                 }
-            }
-            if !dropped.is_empty() {
-                let before = st.subscribers.len();
-                st.subscribers.retain(|s| !dropped.contains(&s.id));
-                let after = st.subscribers.len();
-                st.dropped_subs_total = st
-                    .dropped_subs_total
-                    .saturating_add((before - after) as u64);
-                drop(st);
-                // Release the global subscription counter for each reaped sub.
-                if let Some(reg) = channel.registry.upgrade() {
-                    reg.active_subs
-                        .fetch_sub(before - after, Ordering::Relaxed);
+                if !dropped.is_empty() {
+                    let before = st.subscribers.len();
+                    st.subscribers.retain(|s| !dropped.contains(&s.id));
+                    let after = st.subscribers.len();
+                    st.dropped_subs_total = st
+                        .dropped_subs_total
+                        .saturating_add((before - after) as u64);
+                    drop(st);
+                    // Release the global subscription counter for each reaped sub.
+                    if let Some(reg) = channel.registry.upgrade() {
+                        reg.active_subs
+                            .fetch_sub(before - after, Ordering::Relaxed);
+                    }
+                    warn!(
+                        "channel {}:{} dropped {} slow/dead subscriber(s) ({} → {})",
+                        key.mcast_ip, key.port, dropped.len(), before, after
+                    );
                 }
-                warn!(
-                    "channel {}:{} dropped {} slow/dead subscriber(s) ({} → {})",
-                    key.mcast_ip, key.port, dropped.len(), before, after
-                );
             }
         }
     }
