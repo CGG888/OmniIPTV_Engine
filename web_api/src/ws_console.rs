@@ -15,6 +15,7 @@ use serde::{Deserialize, Serialize};
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::time::Instant;
+use tokio::sync::{broadcast, mpsc};
 use tokio::time::{interval, Duration};
 
 use super::state::AppState;
@@ -70,8 +71,12 @@ async fn ws_console(socket: WebSocket, state: Arc<AppState>) {
 #[derive(Debug, Clone, Deserialize)]
 #[serde(tag = "type", rename_all = "lowercase")]
 enum WsIn {
-    /// `{"type":"sub","diag":true|false,"paused":true|false}`.
-    Sub { diag: Option<bool>, paused: Option<bool> },
+    /// `{"type":"sub","diag":true|false,"paused":true|false,"logs":true|false}`.
+    Sub {
+        diag: Option<bool>,
+        paused: Option<bool>,
+        logs: Option<bool>,
+    },
 }
 
 /// WebSocket console body (runs for the lifetime of one connection).
@@ -83,6 +88,12 @@ async fn ws_console_inner(socket: WebSocket, state: Arc<AppState>) {
     let mut paused = false;
     let mut want_diag = true;
     let mut last_diag_seq: u64 = 0;
+
+    // Log-line push (phase 1): per-connection unbounded queue fed by a
+    // forwarder task once the client subscribes to logs (`sub {logs:true}`).
+    let (log_q_tx, mut log_q_rx) = mpsc::unbounded_channel::<String>();
+    let mut logs_on = false;
+    let mut log_bus_rx: Option<broadcast::Receiver<String>> = None;
 
     let mut ticker = interval(Duration::from_secs(1));
     let mut tick_n: u64 = 0;
@@ -131,12 +142,29 @@ async fn ws_console_inner(socket: WebSocket, state: Arc<AppState>) {
                             let _ = sender.send(Message::Text(serde_json::to_string(&WsMessage::Pong).unwrap())).await;
                         } else if let Ok(inp) = serde_json::from_str::<WsIn>(&text) {
                             match inp {
-                                WsIn::Sub { diag, paused: p } => {
+                                WsIn::Sub { diag, paused: p, logs } => {
                                     if let Some(d) = diag { want_diag = d; }
                                     if let Some(ps) = p { paused = ps; }
+                                    if let Some(l) = logs {
+                                        logs_on = l;
+                                        // First enable: forward live lines
+                                        // into the per-connection queue.
+                                        // (No replay backlog: the page pulls
+                                        // its own history via /api/logs on
+                                        // load and after a disconnect, which
+                                        // keeps WS lines duplicate-free.)
+                                        if l && log_bus_rx.is_none() {
+                                            let (brx, _backlog) = crate::log_stream::subscribe();
+                                            log_bus_rx = Some(brx);
+                                            let t = log_q_tx.clone();
+                                            let _ = tokio::spawn(async move {
+                                                forward_log_lines(brx, t).await;
+                                            });
+                                        }
+                                    }
                                     if want_diag && !paused {
                                         // Resume (or first sub) → push the
-                                        // current frame right away.
+                                        // current diag frame right away.
                                         last_diag_seq = 0;
                                     }
                                 }
@@ -147,6 +175,20 @@ async fn ws_console_inner(socket: WebSocket, state: Arc<AppState>) {
                         break;
                     }
                     _ => {}
+                }
+            }
+            // Live log lines (only sent while subscribed and not paused)
+            logline = async { log_q_rx.recv().await } => {
+                if let Some(line) = logline {
+                    if logs_on && !paused {
+                        let frame = log_lines_frame(
+                            &crate::log_stream::current_file(),
+                            &[line],
+                        );
+                        if sender.send(Message::Text(frame)).await.is_err() {
+                            break;
+                        }
+                    }
                 }
             }
             // 1s heartbeat: diag change push + 5s stats + EPG change push
@@ -184,6 +226,32 @@ async fn ws_console_inner(socket: WebSocket, state: Arc<AppState>) {
                     }
                 }
             }
+        }
+    }
+}
+
+/// One `LogLines` frame for a batch of raw log lines.
+fn log_lines_frame(file: &str, lines: &[String]) -> String {
+    let f = serde_json::to_string(file).unwrap_or_else(|_| "\"\"".to_string());
+    let ls = serde_json::to_string(lines).unwrap_or_else(|_| "[]".to_string());
+    format!("{{\"type\":\"LogLines\",\"file\":{},\"lines\":{}}}", f, ls)
+}
+
+/// Bridge the broadcast log bus into a connection's unbounded queue. Ends when
+/// the queue is dropped or the bus closes; lagging readers simply skip ahead.
+async fn forward_log_lines(
+    mut rx: broadcast::Receiver<String>,
+    tx: mpsc::UnboundedSender<String>,
+) {
+    loop {
+        match rx.recv().await {
+            Ok(line) => {
+                if tx.send(line).is_err() {
+                    break; // receiver gone
+                }
+            }
+            Err(broadcast::error::RecvError::Lagged(_)) => continue,
+            Err(broadcast::error::RecvError::Closed) => break,
         }
     }
 }

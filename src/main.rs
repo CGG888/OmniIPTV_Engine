@@ -29,6 +29,7 @@ use omni_core_network::{start_front_server, FrontServerConfig, SourcePolicy};
 use omni_web_api::routes::create_router;
 use omni_web_api::state::AppState;
 
+mod log_fan;
 mod log_local;
 
 /// CLI arguments
@@ -108,7 +109,9 @@ fn init_tracing(
             // name), mirrored to stderr. Timestamps below use local time too.
             let file_appender = log_local::DailyLocal::new(dir);
             let (non_blocking, guard) = tracing_appender::non_blocking(file_appender);
-            let writer = non_blocking.and(std::io::stderr);
+            // Mirror every completed log line to the /ws log bus as well
+            // (write-side push; file/stderr bytes are unchanged).
+            let writer = log_fan::FanOut::new(non_blocking.and(std::io::stderr));
 
             if json_fmt {
                 tracing_subscriber::registry()

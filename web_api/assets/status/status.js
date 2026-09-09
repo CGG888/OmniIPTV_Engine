@@ -720,6 +720,8 @@
   var wsRetry = null;
   var lastFrameMs = 0;
   var WS_STALE_MS = 15000;
+  var wsLogs = false;   // log panel is being fed by WS LogLines frames
+  var wsLogFile = "";   // file name carried by the latest LogLines frame
 
   function wsSend(obj) {
     if (ws && ws.readyState === 1) ws.send(JSON.stringify(obj));
@@ -727,9 +729,24 @@
   function wsPing() {
     if (ws && ws.readyState === 1) ws.send("ping");
   }
-
   function wsSubState() {
-    wsSend({ type: "sub", diag: true, paused: paused || document.hidden });
+    wsSend({ type: "sub", diag: true, logs: true, paused: paused || document.hidden });
+  }
+
+  // Append live log lines pushed over WS using the same rendering path as the
+  // HTTP tail (metadata base comes from the last /api/logs response).
+  function wsAppendLogLines(lines) {
+    if (!lines || !lines.length) return;
+    // A pinned older file should not mix in lines from today's live file.
+    if (logUserFile && logCurFile && wsLogFile && logCurFile !== wsLogFile) return;
+    var base = (lastLog && typeof lastLog === "object") ? lastLog : {};
+    var tail = Object.assign({}, base, {
+      enabled: true,
+      file: wsLogFile || logCurFile || base.file || "",
+      lines: lines,
+      next_offset: null,
+    });
+    renderLog(tail, false);
   }
 
   function wsConnect() {
@@ -748,16 +765,30 @@
       lastFrameMs = Date.now();
       var m = null;
       try { m = JSON.parse(ev.data); } catch (e) { return; }
-      if (!m || m.type !== "Diag" || !m.data) return;
-      live = true;
-      setConn(true);
-      var el = $("err");
-      if (el) el.classList.remove("show");
-      render(m.data);
+      if (!m) return;
+      if (m.type === "Diag" && m.data) {
+        live = true;
+        setConn(true);
+        var el = $("err");
+        if (el) el.classList.remove("show");
+        render(m.data);
+        return;
+      }
+      if (m.type === "LogLines") {
+        wsLogFile = m.file || wsLogFile;
+        wsLogs = true;
+        wsAppendLogLines(m.lines || []);
+      }
     };
     sock.onclose = function () {
       live = false;
       ws = null;
+      var hadLogs = wsLogs;
+      wsLogs = false;
+      wsLogFile = "";
+      // Logs fall back to the HTTP tail with one full re-read so the offsets
+      // stay in sync with everything that arrived over the socket.
+      if (hadLogs) fetchLogs(true, true);
       scheduleWsReconnect();
     };
     sock.onerror = function () {
@@ -793,7 +824,7 @@
     wsEnsureLive();          // keep the push alive; reconnect when stale/closed
     if (live) wsPing();      // keep the server's idle timer fresh
     if (!live) load();       // HTTP-poll fallback while no Diag frame is flowing
-    if (!logBusy) fetchLogs(); // incremental tail; skip if the last read is pending
+    if (!wsLogs && !logBusy) fetchLogs(); // HTTP tail only while not on WS push
   }
 
   function applyRefreshInterval(sec) {
