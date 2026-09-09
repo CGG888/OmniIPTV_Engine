@@ -409,20 +409,6 @@
     $("cReject").textContent = pol.rejected_no_target_total || 0;
     $("t-redir").querySelector(".val").textContent = pol.redirects_total || 0;
     $("t-rej").querySelector(".val").textContent = pol.rejected_no_target_total || 0;
-    var epg = d.epg || {};
-    var tEpg = $("t-epg");
-    if (tEpg) {
-      var epgJob = epg.job || {};
-      var v = epg.enabled ? "已启用" : "关闭";
-      if (epgJob.state === "running") v = "抓取中";
-      tEpg.querySelector(".val").textContent = v;
-      var epgHint = $("epgHint");
-      if (epgHint) {
-        epgHint.textContent = epgJob.state === "running"
-          ? "运行中" + (epgJob.running_provider_id != null ? " · provider #" + epgJob.running_provider_id : "")
-          : "enabled=" + (!!epg.enabled) + " · 管理见 /console#epg";
-      }
-    }
     $("cUptime").textContent = fmtDur(srv.uptime_seconds || 0);
     document.title = "OmniIPTV Engine · 连接状态 (" + fmtDur(srv.uptime_seconds || 0) + ")";
     renderSys(d.sys);
