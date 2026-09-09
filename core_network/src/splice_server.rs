@@ -478,6 +478,11 @@ fn handle_rtp_subscribe(
 /// splice(pipe_r ->tcp) until EOF/error. The pipe write end lives in the
 /// channel; when the channel tears down (drain elapsed, slow-subscriber drop)
 /// it closes the write end and this loop sees EOF.
+///
+/// The client's TCP fd is watched for both POLLIN and POLLHUP/POLLERR: a
+/// normal peer close (FIN) surfaces as "readable with EOF", not POLLHUP, so on
+/// a silent channel (multicast not delivering — no pipe data, no direct-path
+/// send EPIPE) an EOF probe is the only way to notice the disconnect promptly.
 fn splice_pipe_to_tcp(pipe_r: libc::c_int, tcp_fd: libc::c_int) -> io::Result<()> {
     // Read timeout used purely as a keep-alive tick: while the channel is
     // alive but momentarily idle we keep waiting; if the pipe write end is
@@ -486,7 +491,7 @@ fn splice_pipe_to_tcp(pipe_r: libc::c_int, tcp_fd: libc::c_int) -> io::Result<()
     loop {
         let mut fds = [
             libc::pollfd { fd: pipe_r, events: libc::POLLIN, revents: 0 },
-            libc::pollfd { fd: tcp_fd, events: libc::POLLHUP | libc::POLLERR, revents: 0 },
+            libc::pollfd { fd: tcp_fd, events: libc::POLLIN | libc::POLLHUP | libc::POLLERR, revents: 0 },
         ];
         let r = unsafe { libc::poll(fds.as_mut_ptr(), 2, tick_ms) };
         if r < 0 {
@@ -499,8 +504,33 @@ fn splice_pipe_to_tcp(pipe_r: libc::c_int, tcp_fd: libc::c_int) -> io::Result<()
         if r == 0 {
             continue; // idle keep-alive tick
         }
-        if fds[1].revents != 0 {
-            return Ok(()); // client disconnected
+        if fds[1].revents & libc::POLLERR != 0 {
+            return Ok(()); // socket error
+        }
+        if fds[1].revents & (libc::POLLIN | libc::POLLHUP) != 0 {
+            // Probe for EOF (peer closed). Video clients send nothing during
+            // playback, so readable data is almost always "EOF available"; any
+            // stray inbound bytes are consumed and ignored.
+            let mut probe = [0u8; 256];
+            let pr = unsafe {
+                libc::recv(
+                    tcp_fd,
+                    probe.as_mut_ptr() as *mut libc::c_void,
+                    probe.len(),
+                    libc::MSG_DONTWAIT,
+                )
+            };
+            if pr == 0 {
+                return Ok(()); // peer closed → unsubscribe on drop
+            }
+            if pr < 0 {
+                let e = io::Error::last_os_error();
+                if e.kind() != io::ErrorKind::WouldBlock
+                    && e.kind() != io::ErrorKind::Interrupted
+                {
+                    return Ok(());
+                }
+            }
         }
         // Pipe writers closed AND pipe drained → EOF (channel teardown or the
         // channel dropped us). Without this, POLLHUP-only would busy-loop.
