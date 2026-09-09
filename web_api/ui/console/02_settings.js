@@ -2,58 +2,33 @@
 // web_api/src/web_assets.rs concatenates ui/console/*.js in file order into the single
 // /assets/console/console.js served at runtime. Keep edits inside this fragment and never
 // add a second IIFE/"use strict" or reorder files - all fragments share one script scope.
-// 02_settings.js - Settings view: runtime switches, watchdog / breaker forms, log level, effective-config summary.
+// 02_settings.js - Settings view: runtime switches, watchdog / breaker forms, log level, config-file preview.
 
   // ---------- settings ----------
-  function renderConfigSummary(cfg) {
-    var el = $("cfgBody");
-    var out = [];
-    function pushObj(name, o) {
-      if (!o) return;
-      var keys = Object.keys(o).filter(function (k) {
-        return k !== "wired" && k !== "parsed_only" && k !== "deprecated";
-      });
-      out.push("[" + name + "]");
-      keys.forEach(function (k) {
-        var v = o[k];
-        var s;
-        if (v && typeof v === "object" && !Array.isArray(v)) {
-          s = "  " + k + " = { " + Object.keys(v).map(function (kk) {
-            return kk + "=" + JSON.stringify(v[kk]);
-          }).join(", ") + " }";
-        } else {
-          s = "  " + k + " = " + JSON.stringify(v);
-        }
-        out.push(s);
-      });
-      if (Array.isArray(o.parsed_only) && o.parsed_only.length) {
-        out.push("  (仅解析未接线: " + o.parsed_only.join(", ") + ")");
-      }
-      if (Array.isArray(o.deprecated) && o.deprecated.length) {
-        out.push("  (deprecated: " + o.deprecated.join(", ") + ")");
-      }
-    }
-    ["server", "server_security", "network", "network_igmp", "splice", "qos",
-     "timeshift", "failover", "failover_watchdog", "database", "epg", "logging"
-    ].forEach(function (n) { pushObj(n, cfg[n]); });
-    el.textContent = out.join("\n");
-  }
-
-  // Effective-config summary preview modal: opened from 配置文件管理 → 预览配置.
-  // Data is fetched fresh on every open (进程启动加载的 config.toml，只读).
+  // Config-file content preview modal: opened from 配置文件管理 → 预览配置.
+  // Reads the CURRENT on-disk config.toml via GET /api/config/file (the same
+  // source as the editor textarea) on every open — the preview always shows
+  // the latest saved file, not the startup in-memory snapshot.
   function refreshConfigPreview() {
     var body = $("cfgBody");
     $("cfgHint").textContent = "加载中…";
-    fetch("/api/config", { cache: "no-store" })
+    fetch("/api/config/file", { cache: "no-store" })
       .then(function (r) { return r.json(); })
       .then(function (j) {
         if (!j || j.success !== true) throw new Error("bad payload");
-        renderConfigSummary(j.data || {});
-        $("cfgHint").textContent = "来自 /api/config";
+        var d = j.data || {};
+        if (!d.exists) {
+          body.textContent = "config.toml 尚不存在（路径：" + (d.path || "") +
+            "）——在“配置文件管理”里点「保存并校验」即可创建。";
+          $("cfgHint").textContent = "文件不存在";
+          return;
+        }
+        body.textContent = d.content || "（文件为空）";
+        $("cfgHint").textContent = "路径：" + (d.path || "");
       })
       .catch(function () {
         $("cfgHint").textContent = "读取失败";
-        body.textContent = "无法获取配置摘要（/api/config 不可用）";
+        body.textContent = "无法读取配置文件（/api/config/file 不可用）";
       });
   }
 
@@ -61,7 +36,7 @@
     var modal = $("cfgModal");
     if (!modal) return;
     modal.style.display = "flex";
-    $("cfgBody").textContent = "正在读取配置摘要…";
+    $("cfgBody").textContent = "正在读取配置文件…";
     refreshConfigPreview();
   }
 

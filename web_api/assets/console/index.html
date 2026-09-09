@@ -545,7 +545,7 @@
     </div>
     <div class="panel">
       <h2>配置文件管理 <span class="count">config.toml · 保存后需重启生效</span>
-        <button id="cfgPreview" type="button" title="查看引擎当前生效的配置摘要（只读，来自 GET /api/config）">预览配置</button></h2>
+        <button id="cfgPreview" type="button" title="预览 config.toml 最新内容（只读，实时读取磁盘文件）">预览配置</button></h2>
       <div style="padding:6px 16px 12px">
         <div id="cfMeta" class="note" style="padding:0;margin-bottom:8px"></div>
         <textarea id="cfContent" spellcheck="false"
@@ -565,15 +565,15 @@
     </div>
   </section>
 
-  <!-- Effective-config summary preview modal (opened from 配置文件管理 → 预览配置) -->
+  <!-- Config-file content preview modal (opened from 配置文件管理 → 预览配置) -->
   <div id="cfgModal" style="display:none;position:fixed;inset:0;background:rgba(2,6,23,.72);z-index:80;align-items:center;justify-content:center">
     <div class="panel" style="width:min(900px,94vw);margin:0;display:flex;flex-direction:column;max-height:88vh">
-      <h2>生效配置摘要（只读） <span class="count" id="cfgHint"></span>
-        <button id="cfgRefresh" type="button" title="重新读取配置摘要" style="flex:none">刷新</button>
+      <h2>配置文件内容预览（只读） <span class="count" id="cfgHint"></span>
+        <button id="cfgRefresh" type="button" title="重新读取磁盘上的 config.toml" style="flex:none">刷新</button>
         <button id="cfgClose" type="button" title="关闭" style="flex:none">✕</button></h2>
       <div id="cfgBody"
-        style="padding:12px 16px;overflow:auto;flex:1;font-family:ui-monospace,Menlo,Consolas,monospace;font-size:12px;line-height:1.9;color:#94a3b8;white-space:pre-wrap;word-break:break-all"></div>
-      <p class="note" style="padding:8px 16px;border-top:1px solid #1e293b">启动时加载的 config.toml 摘要；仅解析/未接线的键不生效，改后需重启。数据来自 /api/config。</p>
+        style="padding:12px 16px;overflow:auto;flex:1;font-family:ui-monospace,Menlo,Consolas,monospace;font-size:12px;line-height:1.9;color:#cbd5e1;white-space:pre-wrap;word-break:break-all"></div>
+      <p class="note" style="padding:8px 16px;border-top:1px solid #1e293b">内容 = 当前 config.toml（每次打开/刷新实时读取磁盘，保存后即为最新）；引擎需重启进程后应用。</p>
     </div>
   </div>
 
