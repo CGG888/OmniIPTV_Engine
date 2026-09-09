@@ -140,10 +140,12 @@ pub fn list_backups(path: &str) -> Vec<(String, u64, i64)> {
     out
 }
 
-/// Write a validated content to `path`: backups the current file (when one
-/// exists) and atomically replaces it, pruning old backups.
-pub fn write_validated(path: &str, content: &str) -> Result<Option<String>, String> {
-    let _guard = lock();
+/// Lock-free core of [`write_validated`]. Callers that already hold the
+/// process-wide [`lock`] (e.g. [`update_fields`]) must use this instead of
+/// [`write_validated`], which re-acquires the same non-reentrant mutex and
+/// deadlocks the request (observed as the console save hanging on
+/// "校验并保存中…").
+fn write_validated_locked(path: &str, content: &str) -> Result<Option<String>, String> {
     validate(content)?;
     let backup = if file_exists(path) {
         let target = backup_name_for(path).ok_or("无法生成备份名")?;
@@ -155,6 +157,13 @@ pub fn write_validated(path: &str, content: &str) -> Result<Option<String>, Stri
     atomic_write(path, content)?;
     prune_backups(path);
     Ok(backup)
+}
+
+/// Write a validated content to `path`: backups the current file (when one
+/// exists) and atomically replaces it, pruning old backups.
+pub fn write_validated(path: &str, content: &str) -> Result<Option<String>, String> {
+    let _guard = lock();
+    write_validated_locked(path, content)
 }
 
 /// Restore a specific backup (by file name inside the same directory) or the
@@ -380,7 +389,9 @@ pub fn update_fields(path: &str, patches: &[FieldPatch]) -> Result<Option<String
         EXAMPLE_CONFIG.to_string()
     };
     let next = apply_field_patches(&content, patches)?;
-    write_validated(path, &next)
+    // write_validated_locked: this function already holds FILE_LOCK and
+    // calling write_validated would deadlock on the same mutex.
+    write_validated_locked(path, &next)
 }
 
 #[cfg(test)]
