@@ -2344,7 +2344,10 @@ pub async fn get_config(State(state): State<Arc<AppState>>) -> impl IntoResponse
             "multicast_interface": s.network.multicast_interface,
             "igmp_version": s.network.igmp_version,
             "igmp_join_delay_ms": s.network.igmp_join_delay_ms,
-            "igmp_leave_delay_ms": s.network.igmp_leave_delay_ms,
+            // igmp_leave_delay_ms is runtime-hot: report the live registry
+            // knob (config saves apply it immediately, no restart needed)
+            // rather than the boot-time snapshot.
+            "igmp_leave_delay_ms": state.streaming_registry.leave_delay_ms(),
             "max_channels": s.network.max_channels,
             "max_subscriptions": s.network.max_subscriptions,
             "wired": true,
@@ -2471,13 +2474,23 @@ pub async fn put_config_file(
     };
     let path = state.config_path.clone();
     match config_file::write_validated(&path, content) {
-        Ok(backup) => ApiResponse::success(json!({
-            "path": path,
-            "saved": true,
-            "backup": backup,
-            "note": "已写入磁盘；请重启进程使其生效",
-        }))
-        .into_response(),
+        Ok(backup) => {
+            // Hot-apply the runtime-updatable IGMP leave delay so a whole-file
+            // save takes effect immediately; every other field is a boot-time
+            // snapshot and still needs a restart.
+            if let Ok(s) = Settings::parse(content) {
+                state
+                    .streaming_registry
+                    .set_leave_delay_ms(s.network.igmp_leave_delay_ms);
+            }
+            ApiResponse::success(json!({
+                "path": path,
+                "saved": true,
+                "backup": backup,
+                "note": "已写入磁盘；igmp_leave_delay_ms 已即时生效，其余字段请重启进程使其生效",
+            }))
+            .into_response()
+        },
         Err(e) => {
             let status = if e.starts_with("配置校验失败") {
                 StatusCode::BAD_REQUEST
@@ -2512,12 +2525,23 @@ pub async fn post_config_restore(
         .map(|s| s.to_string());
     let path = state.config_path.clone();
     match config_file::restore(&path, name.as_deref()) {
-        Ok(()) => ApiResponse::success(json!({
-            "path": path,
-            "restored": true,
-            "note": "已恢复并写入磁盘；请重启进程使其生效",
-        }))
-        .into_response(),
+        Ok(()) => {
+            // Hot-apply the runtime-updatable IGMP leave delay from the
+            // restored file (best effort; parse errors leave the knob as-is).
+            if let Ok(content) = config_file::read(&path) {
+                if let Ok(s) = Settings::parse(&content) {
+                    state
+                        .streaming_registry
+                        .set_leave_delay_ms(s.network.igmp_leave_delay_ms);
+                }
+            }
+            ApiResponse::success(json!({
+                "path": path,
+                "restored": true,
+                "note": "已恢复并写入磁盘；igmp_leave_delay_ms 已即时生效，其余字段请重启进程使其生效",
+            }))
+            .into_response()
+        },
         Err(e) => {
             let status = if e.starts_with("配置校验失败") {
                 StatusCode::BAD_REQUEST
@@ -2533,13 +2557,24 @@ pub async fn post_config_restore(
 pub async fn post_config_default(State(state): State<Arc<AppState>>) -> impl IntoResponse {
     let path = state.config_path.clone();
     match config_file::reset_default(&path) {
-        Ok(backup) => ApiResponse::success(json!({
-            "path": path,
-            "restored": true,
-            "backup": backup,
-            "note": "已恢复为示例默认并写入磁盘；请重启进程使其生效",
-        }))
-        .into_response(),
+        Ok(backup) => {
+            // Hot-apply the runtime-updatable IGMP leave delay from the reset
+            // example template (10000 ms unless the file default changes).
+            if let Ok(content) = config_file::read(&path) {
+                if let Ok(s) = Settings::parse(&content) {
+                    state
+                        .streaming_registry
+                        .set_leave_delay_ms(s.network.igmp_leave_delay_ms);
+                }
+            }
+            ApiResponse::success(json!({
+                "path": path,
+                "restored": true,
+                "backup": backup,
+                "note": "已恢复为示例默认并写入磁盘；igmp_leave_delay_ms 已即时生效，其余字段请重启进程使其生效",
+            }))
+            .into_response()
+        },
         Err(e) => {
             let status = if e.starts_with("配置校验失败") {
                 StatusCode::BAD_REQUEST
@@ -2731,7 +2766,12 @@ pub async fn put_config_file_fields(
         push_num!("server", "port", srv.get("port"), 1, 65535);
     }
 
+    // igmp_leave_delay_ms is runtime-hot: captured below and applied to the
+    // live registry knob right after a successful save (no restart needed).
+    let mut live_leave_ms: Option<u64> = None;
+
     if let Some(net) = fields.get("network").and_then(|v| v.as_object()) {
+        live_leave_ms = net.get("igmp_leave_delay_ms").and_then(|v| v.as_u64());
         push_num!("network", "multicast_ttl", net.get("multicast_ttl"), 1, 255);
         push_num!(
             "network",
@@ -2791,14 +2831,26 @@ pub async fn put_config_file_fields(
 
     let path = state.config_path.clone();
     match config_file::update_fields(&path, &patches) {
-        Ok(backup) => ApiResponse::success(json!({
-            "path": path,
-            "saved": true,
-            "backup": backup,
-            "fields_updated": updated,
-            "note": "已写入磁盘；请重启进程使其生效",
-        }))
-        .into_response(),
+        Ok(backup) => {
+            // The leave delay is runtime-hot: apply it immediately so the very
+            // next viewer leave uses the new drain window (no restart).
+            if let Some(v) = live_leave_ms {
+                state.streaming_registry.set_leave_delay_ms(v);
+            }
+            let note = if live_leave_ms.is_some() {
+                "已写入磁盘；network.igmp_leave_delay_ms 已即时生效，其余字段请重启进程使其生效"
+            } else {
+                "已写入磁盘；请重启进程使其生效"
+            };
+            ApiResponse::success(json!({
+                "path": path,
+                "saved": true,
+                "backup": backup,
+                "fields_updated": updated,
+                "note": note,
+            }))
+            .into_response()
+        },
         Err(e) => {
             let status = if e.starts_with("配置校验失败") || e.contains("没有 [") {
                 StatusCode::BAD_REQUEST

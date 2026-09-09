@@ -40,6 +40,8 @@ igmp_version = "v3"  # v3 first, fallback to v2
 # NOTE（igmp_join_delay_ms 未接线，仅 igmp_leave_delay_ms 生效）：
 # join_delay 当前无任何消费点；leave_delay_ms 作为频道 drain 窗口使用
 # （最后一个观看者离开后保留组播 join 的时长）。
+# 生效时机：进程启动时读取本文件；经 web 控制台「设置 → 配置文件管理 / 服务器网络参数」保存后，
+# igmp_leave_delay_ms 会**即时热更新**（无需重启），其余 [network] 字段仍须重启进程生效。
 # IGMP join/leave timing (ms)
 igmp_join_delay_ms = 10000
 igmp_leave_delay_ms = 10000

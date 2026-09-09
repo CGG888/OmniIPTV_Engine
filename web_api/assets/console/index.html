@@ -350,7 +350,7 @@
         <div class="setting" style="border-top:1px solid #1e293b">
           <div>
             <div class="s-name">IGMP leave 延迟 (ms)</div>
-            <div class="note">观众离开后仍保留组播 join 的时长（100–3600000ms，默认 10000）。</div>
+            <div class="note">观众离开后仍保留组播 join 的时长（100–3600000ms，默认 10000）；保存后即时生效，无需重启。</div>
           </div>
           <input type="number" id="netLeave" min="100" max="3600000" step="100" placeholder="10000"
             style="width:140px;background:#0b1526;color:#e2e8f0;border:1px solid #334155;border-radius:6px;padding:7px 10px">
@@ -370,7 +370,7 @@
         <button class="primary" id="netSave" type="button" style="margin-top:12px">保存服务器/网络参数</button>
         <span id="netEffective" class="note" style="margin-left:10px"></span>
         <div id="netResult" class="result"></div>
-        <p class="note" style="padding:0 2px">只写 [server] / [network] 节（自动备份留 5 份），其它节不动，重启生效。igmp_version / igmp_join_delay_ms / auto_fallback 仅解析、改了无效。</p>
+        <p class="note" style="padding:0 2px">只写 [server] / [network] 节（自动备份留 5 份），其它节不动；igmp_leave_delay_ms 保存后即时生效，其余字段重启生效。igmp_version / igmp_join_delay_ms / auto_fallback 仅解析、改了无效。</p>
       </div>
     </div>
     <div class="panel">

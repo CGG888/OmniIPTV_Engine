@@ -75,7 +75,9 @@ pub struct ChannelCfg {
     pub multicast_interface: Option<String>,
     pub recv_buffer_size: u32,
     pub multicast_ttl: u32,
-    /// Keep the stream alive this long after the last viewer leaves.
+    /// Boot-time drain window. Seeded into the registry's live knob at
+    /// construction; `ChannelRegistry::set_leave_delay_ms` overrides it for
+    /// every channel (already joined or not) at runtime without a restart.
     pub leave_delay: Duration,
     /// Maximum concurrent channels (each holds a UDP fd + rx thread). Once
     /// reached, new channel subscriptions are refused with a busy error
@@ -200,6 +202,10 @@ struct Subscriber {
 struct Channel {
     key: ChannelKey,
     cfg: ChannelCfg,
+    /// Live IGMP leave delay (ms), shared with the registry — drain windows
+    /// read this at drain-start time, so a runtime update (web console save)
+    /// takes effect on the very next viewer leave without a restart.
+    leave_delay_ms: Arc<AtomicU64>,
     state: Mutex<ChannelState>,
     state_cond: Condvar,
     stop: AtomicBool,
@@ -213,6 +219,10 @@ struct Channel {
 pub struct ChannelRegistry {
     channels: Mutex<HashMap<ChannelKey, Arc<Channel>>>,
     cfg: ChannelCfg,
+    /// Live IGMP leave delay (ms), seeded from `cfg.leave_delay` and shared
+    /// with every channel. Runtime-updatable (`set_leave_delay_ms`) so the
+    /// web console can change the drain window without a restart.
+    leave_delay_ms: Arc<AtomicU64>,
     next_sub_id: AtomicU64,
     /// Live subscription count (each costs a TCP fd + 2 pipe fds).
     active_subs: AtomicUsize,
@@ -285,12 +295,28 @@ impl ChannelRegistry {
         Self {
             channels: Mutex::new(HashMap::new()),
             cfg,
+            leave_delay_ms: Arc::new(AtomicU64::new(
+                cfg.leave_delay.as_millis() as u64,
+            )),
             next_sub_id: AtomicU64::new(1),
             active_subs: AtomicUsize::new(0),
             shed_total: AtomicUsize::new(0),
             join_refreshes_total: AtomicU64::new(0),
             join_refresh_failures: AtomicU64::new(0),
         }
+    }
+
+    /// Runtime-updatable IGMP leave delay (ms): how long a channel's multicast
+    /// join is retained after its last viewer leaves (drain window). Live for
+    /// every channel — including ones joined before the update — with no
+    /// restart (the web console applies this on config save).
+    pub fn set_leave_delay_ms(&self, ms: u64) {
+        self.leave_delay_ms.store(ms, Ordering::Relaxed);
+    }
+
+    /// Current effective IGMP leave delay (ms).
+    pub fn leave_delay_ms(&self) -> u64 {
+        self.leave_delay_ms.load(Ordering::Relaxed)
     }
 
     /// Live channel count (diagnostics).
@@ -344,7 +370,9 @@ impl ChannelRegistry {
             // Last viewer left → start the normal drain window.
             if after != before && after == 0 && st.lifecycle == Lifecycle::Active {
                 st.lifecycle = Lifecycle::Draining;
-                st.drain_until = Some(Instant::now() + ch.cfg.leave_delay);
+                st.drain_until = Some(Instant::now() + Duration::from_millis(
+                    ch.leave_delay_ms.load(Ordering::Relaxed),
+                ));
             }
             (before, after)
         };
@@ -481,6 +509,7 @@ impl ChannelRegistry {
                             let ch = Arc::new(Channel::new(
                                 key.clone(),
                                 self.cfg.clone(),
+                                Arc::clone(&self.leave_delay_ms),
                                 weak,
                             ));
                             map.insert(key.clone(), Arc::clone(&ch));
@@ -795,7 +824,6 @@ fn channel_rx_loop_inner(channel: &Arc<Channel>) {
     let mut udp_raw = udp_fd.as_raw_fd();
 
     let mut buf = vec![0u8; 65536];
-    let tick_ms = 250.min(channel.cfg.leave_delay.as_millis().max(1)) as libc::c_int;
     let mut mode = ChannelMode::Unknown;
     // Stale-join refresh bookkeeping (see JOIN_REFRESH_INTERVAL above).
     let mut refresh_attempts: u32 = 0;
@@ -805,6 +833,10 @@ fn channel_rx_loop_inner(channel: &Arc<Channel>) {
         if channel.stop.load(Ordering::Relaxed) {
             break;
         }
+
+        // Poll cadence tracks the live leave delay (min 1 ms, capped at 250 ms)
+        // so drain deadlines are honored promptly even after a runtime change.
+        let tick_ms = 250.min(channel.leave_delay_ms.load(Ordering::Relaxed).max(1)) as libc::c_int;
 
         // Poll the UDP socket with a short tick so lifecycle changes are seen.
         let mut fds = [libc::pollfd {
@@ -1046,10 +1078,16 @@ fn rtp_payload(pkt: &[u8]) -> Option<(usize, usize)> {
 }
 
 impl Channel {
-    fn new(key: ChannelKey, cfg: ChannelCfg, registry: Weak<ChannelRegistry>) -> Self {
+    fn new(
+        key: ChannelKey,
+        cfg: ChannelCfg,
+        leave_delay_ms: Arc<AtomicU64>,
+        registry: Weak<ChannelRegistry>,
+    ) -> Self {
         Self {
             key,
             cfg,
+            leave_delay_ms,
             state: Mutex::new(ChannelState {
                 lifecycle: Lifecycle::Joining,
                 udp_fd: None,
@@ -1093,7 +1131,13 @@ impl Channel {
             removed = st.subscribers.len() != before;
             if removed && st.subscribers.is_empty() && st.lifecycle == Lifecycle::Active {
                 st.lifecycle = Lifecycle::Draining;
-                let window = if probe { PROBE_DRAIN } else { self.cfg.leave_delay };
+                let window = if probe {
+                    PROBE_DRAIN
+                } else {
+                    // Read the live knob at drain-start so a runtime change
+                    // (web console save) applies to the very next viewer leave.
+                    Duration::from_millis(self.leave_delay_ms.load(Ordering::Relaxed))
+                };
                 st.drain_until = Some(Instant::now() + window);
                 if probe {
                     info!(

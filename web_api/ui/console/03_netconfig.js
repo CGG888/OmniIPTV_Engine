@@ -134,9 +134,14 @@
       .then(function (j) {
         if (!j || j.success !== true) throw new Error((j && j.error) || "保存失败");
         var d = j.data || {};
+        var upd = d.fields_updated || [];
+        var leaveHot = upd.indexOf("network.igmp_leave_delay_ms") >= 0;
         el.className = "result ok";
-        el.textContent = "已保存（更新：" + (d.fields_updated || []).join("、") +
-          " · 备份：" + (d.backup || "无") + "）。请重启进程后生效。";
+        el.textContent = "已保存（更新：" + upd.join("、") +
+          " · 备份：" + (d.backup || "无") + "）。" +
+          (leaveHot
+            ? "network.igmp_leave_delay_ms 已即时生效，其余字段重启后生效。"
+            : "请重启进程后生效。");
         loadNetFields();
       })
       .catch(function (e) { el.className = "result err"; el.textContent = "保存失败：" + e.message; });

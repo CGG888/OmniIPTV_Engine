@@ -76,7 +76,7 @@
         if (!j || j.success !== true) throw new Error("bad payload");
         var d = j.data || {};
         var sv = d.server || {}, nw = d.network || {};
-        var eff = "当前生效（启动时）：" + sv.bind_address + ":" + sv.port +
+        var eff = "当前生效（igmp_leave_delay_ms 保存后即时热更新，其余重启生效）：" + sv.bind_address + ":" + sv.port +
           " · TTL " + nw.multicast_ttl +
           " · recv " + nw.multicast_recv_buffer_mb + "MB" +
           " · leave " + nw.igmp_leave_delay_ms + "ms" +
