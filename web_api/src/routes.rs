@@ -111,8 +111,6 @@ pub fn create_router(state: Arc<AppState>) -> Router {
             "/settings",
             get(handlers::get_settings).put(handlers::update_settings),
         )
-        // WebSocket
-        .route("/ws", get(ws_handler))
         .layer(middleware::from_fn(log_requests));
 
     Router::new()
@@ -123,6 +121,9 @@ pub fn create_router(state: Arc<AppState>) -> Router {
         .route("/status", get(handlers::get_status_page))
         // Standalone control page (M3U import / channel management)
         .route("/console", get(handlers::get_console_page))
+        // WebSocket console/status push (canonical /ws; the splice front
+        // raw-relays this exact path to the backend axum server)
+        .route("/ws", get(ws_handler))
         // Embedded page assets (css/js referenced by /console and /status)
         .route("/assets/*path", get(handlers::get_asset))
         // Streaming endpoint (outside /api to be accessible by video players)
