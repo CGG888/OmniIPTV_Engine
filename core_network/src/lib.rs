@@ -7,6 +7,7 @@
 //! - HTTP streaming server
 
 pub mod igmp;
+pub mod live_rev;
 pub mod splice;
 pub mod splice_server;
 pub mod channel;

@@ -1040,6 +1040,7 @@ pub async fn switch_source(
     // 302-redirected onto the new active source).
     if switched == Some(true) {
         state.refresh_policy().await;
+        crate::diag_push::poke(); // active source changed → push diag promptly
         if let Some(old) = old_active {
             let kicked = state.streaming_registry.kick_addr(old.multicast_ip, old.port);
             if kicked > 0 {
@@ -1909,6 +1910,7 @@ async fn run_m3u_import(state: &Arc<AppState>, entries: Vec<ParsedM3uEntry>) -> 
     // Memory mirrors the DB again (also drops any stale duplicate entries).
     state.reload_channels().await;
     state.refresh_policy().await;
+    crate::diag_push::poke(); // channel set changed → push diag promptly
 
     // Async logo backfill after import (never blocks the import response);
     // no-op unless EPG/logos are enabled in local mode.
@@ -1958,6 +1960,7 @@ pub async fn delete_channel(
             // Cascade: epg aliases / logo registry row + logo file.
             crate::epg_cleanup::purge_channels(&state, &[channel_id as i64]).await;
             state.refresh_policy().await;
+            crate::diag_push::poke(); // channel deleted → push diag promptly
             ApiResponse::success(json!({ "deleted": true, "id": channel_id }))
         }
         _ => ApiResponse::<Value>::error_with_status(
@@ -2041,6 +2044,7 @@ pub async fn delete_channels_batch(
     crate::epg_cleanup::purge_channels(&state, &removed_ids).await;
 
     state.refresh_policy().await;
+    crate::diag_push::poke(); // channels deleted → push diag promptly
     ApiResponse::success(json!({
         "deleted": removed,
         "requested": ids.len(),
@@ -2243,6 +2247,7 @@ pub async fn update_channel_meta(
                 .replace_channel_sources(channel_id, source_vec, old_active)
                 .await;
             state.refresh_policy().await;
+            crate::diag_push::poke(); // sources changed → push diag promptly
             // Sources were renumbered — stale per-index play markers would no
             // longer describe the same URLs, so clear them for this channel.
             let _ = sqlx::query("DELETE FROM channel_source_status WHERE channel_id = ?")
@@ -2262,6 +2267,7 @@ pub async fn update_channel_meta(
         .into_response();
     }
 
+    crate::diag_push::poke(); // channel metadata edited → push diag promptly
     ApiResponse::success(json!({ "updated": true, "id": channel_id })).into_response()
 }
 

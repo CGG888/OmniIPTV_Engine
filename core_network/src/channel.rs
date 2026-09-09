@@ -577,6 +577,7 @@ impl ChannelRegistry {
                 "subscribed #{} to {}:{} (iface {:?})",
                 sub_id, key.mcast_ip, key.port, key.interface
             );
+            crate::live_rev::bump();
             return Ok(Subscription {
                 rx_pipe_r,
                 channel,
@@ -669,6 +670,7 @@ impl ChannelRegistry {
         if let Some(existing) = map.get(&channel.key) {
             if Arc::ptr_eq(existing, channel) {
                 map.remove(&channel.key);
+                crate::live_rev::bump();
                 info!(
                     "channel {}:{} evicted",
                     channel.key.mcast_ip, channel.key.port
@@ -1111,6 +1113,7 @@ impl Channel {
         if removed {
             if let Some(reg) = self.registry.upgrade() {
                 reg.active_subs.fetch_sub(1, Ordering::Relaxed);
+                crate::live_rev::bump();
             }
         }
     }
