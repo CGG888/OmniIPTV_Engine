@@ -367,7 +367,8 @@ async fn run_server(
         )
         .await,
     );
-    // Daily EPG fetch scheduler (spawns only when [epg].enabled is on).
+    // Resident EPG scheduler (dormant while the runtime switch is off; runs
+    // rounds at the configured daily times once enabled at runtime).
     omni_web_api::epg_scheduler::start(state.clone());
     let app = create_router(state.clone())
         // Handlers that stream from the shared ChannelRegistry resolve the
