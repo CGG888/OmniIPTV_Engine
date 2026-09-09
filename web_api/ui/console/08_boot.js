@@ -8,5 +8,6 @@
   activateTab(readActiveTab() || "overview"); // restore the URL-hash tab before first load
   booted = true;
   initRefreshSelect();
+  wsConnect(); // WS live push with poll fallback (see 06_refresh.js)
   loadDiag();
 })();

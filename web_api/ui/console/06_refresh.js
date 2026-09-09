@@ -7,6 +7,71 @@
   // ---------- refresh loop ----------
   $("refreshBtn").addEventListener("click", function () { loadDiag(function () { renderChannels(); }); });
 
+  // ---- WS live push (Diag frames) with HTTP-poll fallback ----
+  // While a Diag frame is flowing the periodic REST poll is skipped and the
+  // shared `diag` global is fed from push frames (rendering overview/channels
+  // exactly like loadDiag would). Any socket failure/staleness flips back to
+  // the existing poll, which stays wired as the safety net.
+  var live = false;
+  var ws = null;
+  var wsRetry = null;
+  var lastFrameMs = 0;
+  var WS_STALE_MS = 15000;
+
+  function wsSend(obj) {
+    if (ws && ws.readyState === 1) ws.send(JSON.stringify(obj));
+  }
+  function wsSubState() {
+    wsSend({ type: "sub", diag: true, paused: document.hidden });
+  }
+  function wsConnect() {
+    if (ws && (ws.readyState === 0 || ws.readyState === 1)) return;
+    var proto = (location.protocol === "https:") ? "wss://" : "ws://";
+    var sock;
+    try {
+      sock = new WebSocket(proto + location.host + "/ws");
+    } catch (e) {
+      scheduleWsReconnect();
+      return;
+    }
+    ws = sock;
+    sock.onopen = function () { wsSubState(); };
+    sock.onmessage = function (ev) {
+      lastFrameMs = Date.now();
+      var m = null;
+      try { m = JSON.parse(ev.data); } catch (e) { return; }
+      if (!m || m.type !== "Diag" || !m.data) return;
+      live = true;
+      diag = m.data;
+      setConn(true);
+      refreshLive();
+      renderOverview(diag);
+      renderChannels();
+    };
+    sock.onclose = function () {
+      live = false;
+      ws = null;
+      // Fall back to polling right away, then keep reconnecting.
+      loadDiag(function () { renderChannels(); });
+      scheduleWsReconnect();
+    };
+    sock.onerror = function () { try { sock.close(); } catch (e) {} };
+  }
+  function scheduleWsReconnect() {
+    if (wsRetry || document.hidden) return;
+    wsRetry = setTimeout(function () {
+      wsRetry = null;
+      wsConnect();
+    }, 3000);
+  }
+  function wsEnsureLive() {
+    if (live && lastFrameMs && (Date.now() - lastFrameMs) > WS_STALE_MS) {
+      live = false;
+      if (ws) { try { ws.close(); } catch (e) {} }
+    }
+    if (!live) wsConnect();
+  }
+
   // Refresh interval picker (1/2/3/5/10 s — 0.5 s removed so polling cannot
   // drown the engine/log file), remembered in localStorage. The refresh loop
   // pauses while the tab is hidden and resumes with one immediate refresh.
@@ -17,7 +82,10 @@
     refreshSec = sec;
     if (timer) clearInterval(timer);
     timer = setInterval(function () {
-      loadDiag(function () { renderChannels(); }); // keep live badges fresh
+      wsEnsureLive(); // keep the push alive; reconnect when stale/closed
+      if (!live) {
+        loadDiag(function () { renderChannels(); }); // keep live badges fresh
+      }
     }, Math.round(parseFloat(sec) * 1000));
   }
   function initRefreshSelect() {
@@ -34,8 +102,10 @@
   document.addEventListener("visibilitychange", function () {
     if (document.hidden) {
       if (timer) { clearInterval(timer); timer = null; }
+      wsSubState(); // server stops pushing to a hidden tab
     } else {
       applyRefreshInterval(refreshSec);
+      wsSubState(); // resume push on return
       loadDiag(function () { renderChannels(); });
     }
   });
