@@ -711,6 +711,73 @@
       t.getAttribute("data-peer"), t);
   });
 
+  // ---- WS live push (Diag frames) with HTTP-poll fallback ----
+  // When a Diag frame has been received the periodic load() is skipped and the
+  // page is driven by push; any socket failure/staleness flips back to the
+  // existing poll (which stays wired as the safety net).
+  var live = false;
+  var ws = null;
+  var wsRetry = null;
+  var lastFrameMs = 0;
+  var WS_STALE_MS = 15000;
+
+  function wsSend(obj) {
+    if (ws && ws.readyState === 1) ws.send(JSON.stringify(obj));
+  }
+
+  function wsSubState() {
+    wsSend({ type: "sub", diag: true, paused: paused || document.hidden });
+  }
+
+  function wsConnect() {
+    if (ws && (ws.readyState === 0 || ws.readyState === 1)) return;
+    var proto = (location.protocol === "https:") ? "wss://" : "ws://";
+    var sock;
+    try {
+      sock = new WebSocket(proto + location.host + "/ws");
+    } catch (e) {
+      scheduleWsReconnect();
+      return;
+    }
+    ws = sock;
+    sock.onopen = function () { wsSubState(); };
+    sock.onmessage = function (ev) {
+      lastFrameMs = Date.now();
+      var m = null;
+      try { m = JSON.parse(ev.data); } catch (e) { return; }
+      if (!m || m.type !== "Diag" || !m.data) return;
+      live = true;
+      setConn(true);
+      var el = $("err");
+      if (el) el.classList.remove("show");
+      render(m.data);
+    };
+    sock.onclose = function () {
+      live = false;
+      ws = null;
+      scheduleWsReconnect();
+    };
+    sock.onerror = function () {
+      try { sock.close(); } catch (e) {}
+    };
+  }
+  function scheduleWsReconnect() {
+    if (wsRetry || document.hidden) return;
+    wsRetry = setTimeout(function () {
+      wsRetry = null;
+      wsConnect();
+    }, 3000);
+  }
+  function wsEnsureLive() {
+    // Stale watchdog: no frame for WS_STALE_MS → drop and let poll take over
+    // until the socket reconnects.
+    if (live && lastFrameMs && (Date.now() - lastFrameMs) > WS_STALE_MS) {
+      live = false;
+      if (ws) { try { ws.close(); } catch (e) {} }
+    }
+    if (!live) wsConnect();
+  }
+
   // Refresh interval picker (1/2/3/5/10 s — 0.5 s removed so polling cannot
   // drown the engine/log file), remembered in localStorage. Polling pauses
   // while the tab is hidden and resumes with one immediate refresh on return.
@@ -720,7 +787,8 @@
 
   function pollTick() {
     if (paused) return;
-    load();          // load() coalesces when a poll is still in flight
+    wsEnsureLive();          // keep the push alive; reconnect when stale/closed
+    if (!live) load();       // HTTP-poll fallback while no Diag frame is flowing
     if (!logBusy) fetchLogs(); // incremental tail; skip if the last read is pending
   }
 
@@ -747,12 +815,14 @@
   }
 
   // Stop polling while the tab is hidden so background tabs do not keep the
-  // engine busy; refresh immediately on return.
+  // engine busy; refresh immediately on return. WS push pauses likewise.
   document.addEventListener("visibilitychange", function () {
     if (document.hidden) {
       if (timer) { clearInterval(timer); timer = null; }
+      wsSubState();
     } else if (!timer) {
       applyRefreshInterval(refreshSec);
+      wsSubState();
       if (!paused) {
         load();
         fetchLogs();
@@ -783,6 +853,7 @@
   $("pauseBtn").addEventListener("click", function () {
     paused = !paused;
     this.textContent = paused ? "继续刷新" : "暂停刷新";
+    wsSubState(); // mirror the pause to the server (stops diag pushes)
     if (paused) {
       setConn(false); // reflects the paused state
     } else {
@@ -792,6 +863,7 @@
   });
 
   initRefreshSelect();
+  wsConnect();
   load();
   fetchLogs();
 })();
