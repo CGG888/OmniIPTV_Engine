@@ -292,12 +292,13 @@ pub struct RegistrySnapshot {
 
 impl ChannelRegistry {
     pub fn new(cfg: ChannelCfg) -> Self {
+        let leave_delay_ms = Arc::new(AtomicU64::new(
+            cfg.leave_delay.as_millis() as u64,
+        ));
         Self {
             channels: Mutex::new(HashMap::new()),
             cfg,
-            leave_delay_ms: Arc::new(AtomicU64::new(
-                cfg.leave_delay.as_millis() as u64,
-            )),
+            leave_delay_ms,
             next_sub_id: AtomicU64::new(1),
             active_subs: AtomicUsize::new(0),
             shed_total: AtomicUsize::new(0),
