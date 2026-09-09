@@ -27,7 +27,7 @@ impl<'a, W> MakeWriter<'a> for FanOut<W>
 where
     W: MakeWriter<'a>,
 {
-    type Writer = FanWriter<'a, W::Writer>;
+    type Writer = FanWriter<W::Writer>;
 
     fn make_writer(&'a self) -> Self::Writer {
         FanWriter {
@@ -39,12 +39,12 @@ where
 
 /// One event's writer: writes through to the inner writer and mirrors every
 /// completed line to the shared log bus.
-pub struct FanWriter<'a, IW> {
+pub struct FanWriter<IW> {
     inner: IW,
     pending: Vec<u8>,
 }
 
-impl<'a, IW> Write for FanWriter<'a, IW>
+impl<IW> Write for FanWriter<IW>
 where
     IW: Write,
 {
