@@ -238,7 +238,8 @@ jitter_buffer_watchdog_ms = 40
   （早期 datalist 需手输字母才联想，P5-A3 已替换）；`PUT /api/config/file/fields` 保存非空接口名时
   校验其存在于本机（不存在 → 400），把"填错→重启失败"前移到保存时
 
-> ⚠️ 以上保存/恢复仅落盘，**需重启进程生效**；不会改动运行中的参数。
+> ⚠️ 以上保存/恢复均落盘：**`igmp_leave_delay_ms` 保存后即时生效**（drain 窗口热更新到运行时，无需重启），
+> 其余字段**需重启进程生效**、不会改动运行中的参数。
 > 在线即时调整（看门狗 / 熔断 / 日志级别 / 3 个开关）仍走上方 `PUT /api/settings` 表单。
 
 ## API 端点
@@ -255,7 +256,7 @@ jitter_buffer_watchdog_ms = 40
 | POST | `/api/config/file/restore` | 恢复指定/最近备份（先校验后写，写前再备份当前） |
 | POST | `/api/config/file/default` | 重置为示例默认模板（先备份当前） |
 | GET | `/api/config/file/fields` | 结构化读取 `[server]`/`[network]` 字段（文件缺失返回引擎默认值 + source 标记） |
-| PUT | `/api/config/file/fields` | 按节更新 `[server]`/`[network]` 字段（白名单 + 范围校验 + 接口存在性校验；节感知文本替换；保存后需重启生效） |
+| PUT | `/api/config/file/fields` | 按节更新 `[server]`/`[network]` 字段（白名单 + 范围校验 + 接口存在性校验；节感知文本替换；保存后 `igmp_leave_delay_ms` 即时生效，其余字段需重启） |
 | GET | `/api/network/interfaces` | 本机网络接口清单（Linux；供组播接口下拉，非 Linux 返回空 + platform 标记） |
 | GET | `/api/channels` | 频道列表 |
 | GET | `/api/channels/:id` | 频道详情 |
@@ -295,4 +296,4 @@ jitter_buffer_watchdog_ms = 40
 
 ---
 
-> 最后更新：2026-09-07 19:49
+> 最后更新：2026-09-09 13:55
