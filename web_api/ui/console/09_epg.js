@@ -37,8 +37,8 @@ function epgStatusBadge(s) {
   return '<span class="badge ' + cls + '">' + epgEsc(s || "none") + "</span>";
 }
 function epgDisabledPane(msg) {
-  return '<p class="note"><b>EPG / 台标功能未启用</b> — ' + epgEsc(msg || "配置 [epg].enabled=false") +
-    "。请启用后重启进程；新路由/表/任务在此前保持关闭。</p>";
+  return '<p class="note"><b>EPG / 台标功能未启用</b> — ' + epgEsc(msg || "运行时开关已关闭") +
+    "。请到 设置 → EPG / 台标 打开「自动抓取总开关」（即时生效，无需重启）。</p>";
 }
 
 // ---- shared helpers (time + toast) ----
@@ -499,7 +499,7 @@ function epgCapacityLoad() {
     var win = (ec.min_date || "-") + " ~ " + (ec.max_date || "-");
     var rows = [
       ["EPG 缓存", ec.rows + " 行 · " + ec.keys + " 个 key · 日期 " + win],
-      ["保留天数", d.retention_days + " 天（改 config `[epg].retention_days` 后重启生效）"],
+      ["保留天数", d.retention_days + " 天（设置 → EPG/台标 可运行时调整）"],
       ["台标注册表", "总 " + lg.registry_total + " · ok " + lg.registry_ok + " · 模式 " + epgEsc(lg.mode)],
       ["台标文件", lg.files + " 个 · " + epgCapSize(lg.bytes) + (lg.dir ? " · " + epgEsc(lg.dir) : "")],
       ["SQLite 库", epgCapSize(db.bytes) + (db.path ? " · " + epgEsc(db.path) : "")],

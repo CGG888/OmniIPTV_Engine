@@ -132,4 +132,16 @@
   $("cfgModal").addEventListener("click", function (ev) {
     if (ev.target === $("cfgModal")) closeConfigPreview();
   });
+  // EPG / logos runtime-settings panel (02_settings.js handlers).
+  $("epgSave").addEventListener("click", saveEpgSettings);
+  $("epgEnabled").addEventListener("change", saveEpgSettings);
+  $("epgTimeAdd").addEventListener("click", function () { epgTimeRow(); });
+  $("epgRunNow").addEventListener("click", function () {
+    // Reuse the EPG/logos-tab fetch entry (global helper from 09_epg.js).
+    if (typeof epgFetchAll === "function") { epgFetchAll(); }
+    else { saveEpgSettings(); }
+  });
+  $("epgLogoFetch").addEventListener("click", function () {
+    if (typeof epgRefetch === "function") { epgRefetch(false); }
+  });
 

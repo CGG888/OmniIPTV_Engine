@@ -374,6 +374,73 @@
       </div>
     </div>
     <div class="panel">
+      <h2>EPG / 台标 <span class="count">运行时即时生效 · 保存到 settings 表，重启保留</span></h2>
+      <div style="padding:4px 16px 12px">
+        <div class="setting">
+          <div>
+            <div class="s-name">自动抓取总开关</div>
+            <div class="note">开 = 启用 EPG/台标全链路并按下方时刻自动抓取（含抓取后自动清理）；关 = 停用（运行中的抓取会被取消）。</div>
+          </div>
+          <label class="switch"><input type="checkbox" id="epgEnabled"><span></span></label>
+        </div>
+        <div class="setting" style="border-top:1px solid #1e293b">
+          <div>
+            <div class="s-name">每日自动抓取时刻（引擎本地时间）</div>
+            <div class="note">支持一天多次；每次到点抓取全部已启用 provider（ETag/304 未变更自动跳过）。下次定时：<span id="epgNextRun" style="color:#7dd3fc">-</span></div>
+          </div>
+          <div id="epgTimesList" style="margin:4px 0 8px;display:flex;flex-direction:column;gap:6px;max-width:520px"></div>
+          <button id="epgTimeAdd" type="button" style="padding:4px 12px">＋ 增加时刻</button>
+        </div>
+        <div class="setting" style="border-top:1px solid #1e293b">
+          <div>
+            <div class="s-name">数据窗口 / 冷却</div>
+            <div class="note">预取（前瞻）= /epg.xml 覆盖到今天+N天；保留 = epg_cache 清理窗口（抓取后自动清理）；冷却 = 失败后自动轮跳过该源的分钟数（手动单源重试不受限）。</div>
+          </div>
+          <div class="row" style="gap:8px;flex-wrap:wrap">
+            <label class="note">预取(天) <input type="number" id="epgPrefetchDays" min="0" max="30" style="width:72px;background:#0b1526;color:#e2e8f0;border:1px solid #334155;border-radius:6px;padding:6px 8px"></label>
+            <label class="note">保留(天) <input type="number" id="epgRetentionDays" min="1" max="365" style="width:78px;background:#0b1526;color:#e2e8f0;border:1px solid #334155;border-radius:6px;padding:6px 8px"></label>
+            <label class="note">冷却(分) <input type="number" id="epgCoolMin" min="1" max="120" style="width:72px;background:#0b1526;color:#e2e8f0;border:1px solid #334155;border-radius:6px;padding:6px 8px"></label>
+          </div>
+        </div>
+        <div class="setting" style="border-top:1px solid #1e293b">
+          <div>
+            <div class="s-name">台标</div>
+            <div class="note">本地 = 下载到目录并自托管 /logos/；仅 URL = 不透传不落盘（合规）。目录/并发等改动对下次台标补抓生效。</div>
+          </div>
+          <div class="row" style="gap:8px;flex-wrap:wrap">
+            <select id="epgLogoMode" style="background:#0b1526;color:#e2e8f0;border:1px solid #334155;border-radius:6px;padding:7px 10px">
+              <option value="local">本地下载托管</option>
+              <option value="url">仅 URL 透传</option>
+            </select>
+            <input type="text" id="epgLogoDir" placeholder="/var/lib/omniiptv/logos" spellcheck="false" style="width:280px;background:#0b1526;color:#e2e8f0;border:1px solid #334155;border-radius:6px;padding:7px 10px">
+          </div>
+        </div>
+        <div class="setting" style="border-top:1px solid #1e293b">
+          <div>
+            <div class="s-name">EPG 频道匹配</div>
+            <div class="note">最大编辑距离（0–20，默认 5）与 FTS5 分词；改动即时重建匹配器，只影响之后的抓取/匹配。</div>
+          </div>
+          <div class="row" style="gap:8px;flex-wrap:wrap">
+            <input type="number" id="epgLev" min="0" max="20" style="width:72px;background:#0b1526;color:#e2e8f0;border:1px solid #334155;border-radius:6px;padding:7px 10px">
+            <select id="epgTok" style="background:#0b1526;color:#e2e8f0;border:1px solid #334155;border-radius:6px;padding:7px 10px">
+              <option value="trigram">trigram</option>
+              <option value="porter">porter</option>
+              <option value="unicode61">unicode61</option>
+              <option value="off">off（仅模糊匹配）</option>
+            </select>
+          </div>
+        </div>
+        <div class="row" style="margin-top:12px;gap:8px;flex-wrap:wrap">
+          <button class="primary" id="epgSave" type="button">保存EPG/台标参数</button>
+          <button id="epgRunNow" type="button" title="复用 EPG/台标 Tab 的抓取接口，抓取全部 provider">立即抓取全部</button>
+          <button id="epgLogoFetch" type="button" title="补抓缺失台标（本地模式）">补抓台标</button>
+          <span class="note" id="epgEffective"></span>
+        </div>
+        <div id="epgResult" class="result"></div>
+        <p class="note" style="padding:0 2px;margin-top:6px">Provider 增删/停用、节目调试、容量清理与 VACUUM 仍在「EPG / 台标」Tab；台标并发/超时/大小上限等高级参数见底部「配置文件管理」。</p>
+      </div>
+    </div>
+    <div class="panel">
       <h2>运行开关 <span class="count" id="setHint"></span></h2>
       <div style="padding:6px 16px 14px">
         <div class="setting">
@@ -513,7 +580,7 @@
   <!-- ============ EPG / Logos ============ -->
   <section class="pane" id="pane-epg">
     <div class="row" style="padding:12px 16px;gap:12px;flex-wrap:wrap">
-      <span class="note">EPG 抓取 / Provider / 台标状态（[epg].enabled 门控）</span>
+      <span class="note">EPG 抓取 / Provider / 台标状态（运行时总开关门控，见设置 → EPG/台标）</span>
       <button id="epgRefresh" type="button">刷新</button>
     </div>
     <div id="epgBody"><p class="note">加载中…</p></div>

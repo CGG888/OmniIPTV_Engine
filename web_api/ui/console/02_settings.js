@@ -89,6 +89,7 @@
         $("fbCoolSec").value = fo.circuit_breaker_cooldown_secs != null ? fo.circuit_breaker_cooldown_secs : 300;
         $("logLevel").value = (d.logging && d.logging.level) || "info";
         $("setHint").textContent = "设置来自引擎";
+        epgCfgFill(d.epg || {});
       })
       .catch(function () { $("setHint").textContent = "读取失败"; });
     // Effective (startup) server/network values for the editor hint line.
@@ -215,5 +216,110 @@
         el.textContent = "日志级别已切换为 " + lv + "（即时生效；重启后恢复 config.toml / RUST_LOG）";
       })
       .catch(function (e) { el.className = "result err"; el.textContent = "保存失败：" + e.message; });
+  }
+
+  // ---------- EPG / logos runtime settings (settings-page panel) ----------
+  function epgTimeRow(v) {
+    var box = $("epgTimesList");
+    if (!box) return;
+    var row = document.createElement("div");
+    row.className = "row";
+    row.style.cssText = "gap:6px";
+    var inp = document.createElement("input");
+    inp.type = "time";
+    inp.step = "60";
+    inp.value = v || "04:00";
+    inp.style.cssText = "width:120px;background:#0b1526;color:#e2e8f0;border:1px solid #334155;border-radius:6px;padding:6px 8px";
+    var del = document.createElement("button");
+    del.type = "button";
+    del.textContent = "✕";
+    del.title = "移除该时刻";
+    del.addEventListener("click", function () { box.removeChild(row); });
+    row.appendChild(inp);
+    row.appendChild(del);
+    box.appendChild(row);
+  }
+  function epgTimesSet(list) {
+    var box = $("epgTimesList");
+    if (!box) return;
+    box.innerHTML = "";
+    var arr = (list && list.length) ? list : ["04:00"];
+    arr.forEach(function (t) { epgTimeRow(t); });
+  }
+  function epgTimesRead() {
+    var out = [];
+    var box = $("epgTimesList");
+    if (box) {
+      box.querySelectorAll('input[type="time"]').forEach(function (i) {
+        if (i.value) out.push(i.value);
+      });
+    }
+    return out;
+  }
+  function epgNextText(ms) {
+    if (!ms) return "未配置/未启用";
+    var d = new Date(ms);
+    var p = function (n) { return ("0" + n).slice(-2); };
+    return p(d.getHours()) + ":" + p(d.getMinutes());
+  }
+  function epgCfgFill(e) {
+    e = e || {};
+    $("epgEnabled").checked = !!e.enabled;
+    epgTimesSet(e.fetch_times);
+    $("epgPrefetchDays").value = e.prefetch_days != null ? e.prefetch_days : 3;
+    $("epgRetentionDays").value = e.retention_days != null ? e.retention_days : 10;
+    $("epgCoolMin").value = e.failure_cooldown_min != null ? e.failure_cooldown_min : 5;
+    $("epgLogoMode").value = (e.logo && e.logo.mode) || "local";
+    $("epgLogoDir").value = (e.logo && e.logo.dir) || "/var/lib/omniiptv/logos";
+    $("epgLev").value = e.max_levenshtein_distance != null ? e.max_levenshtein_distance : 5;
+    var tok = (e.fts5_tokenizer || "trigram").toLowerCase();
+    var sel = $("epgTok");
+    if (["trigram", "porter", "unicode61", "off"].indexOf(tok) < 0) tok = "trigram";
+    sel.value = tok;
+    $("epgNextRun").textContent = epgNextText(e.next_run_ms);
+    $("epgEffective").textContent = e.enabled ? "自动抓取已启用" : "自动抓取已停用";
+  }
+  function saveEpgSettings() {
+    var num = function (id, dflt) {
+      var v = parseInt($(id).value, 10);
+      return isNaN(v) ? dflt : v;
+    };
+    var payload = {
+      epg: {
+        enabled: $("epgEnabled").checked,
+        fetch_times: epgTimesRead(),
+        prefetch_days: num("epgPrefetchDays", 3),
+        retention_days: num("epgRetentionDays", 10),
+        failure_cooldown_min: num("epgCoolMin", 5),
+        max_levenshtein_distance: num("epgLev", 5),
+        fts5_tokenizer: $("epgTok").value,
+        logo: {
+          mode: $("epgLogoMode").value,
+          dir: ($("epgLogoDir").value || "").trim(),
+        },
+      },
+    };
+    var el = $("epgResult");
+    el.className = "result ok";
+    el.textContent = "保存中…";
+    fetch("/api/settings", {
+      method: "PUT",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(payload),
+    })
+      .then(function (r) { return r.json(); })
+      .then(function (j) {
+        if (!j || j.success !== true) throw new Error((j && j.error) || "保存失败");
+        var e = (j.data && j.data.epg) || {};
+        epgCfgFill(e);
+        el.textContent = "已保存（即时生效，重启保留）：自动抓取 " + (e.enabled ? "开" : "关") +
+          " · 时刻 " + (((e.fetch_times || []).length ? e.fetch_times.join(" / ") : "未配置")) +
+          " · 预取 " + e.prefetch_days + " 天 · 保留 " + e.retention_days + " 天 · 台标 " +
+          ((e.logo && e.logo.mode === "local") ? "本地" : "仅URL");
+      })
+      .catch(function (err) {
+        el.className = "result err";
+        el.textContent = "保存失败：" + err.message;
+      });
   }
 
