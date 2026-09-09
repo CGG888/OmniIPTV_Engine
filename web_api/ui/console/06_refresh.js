@@ -16,6 +16,7 @@
   var ws = null;
   var wsRetry = null;
   var lastFrameMs = 0;
+  var lastChRenderMs = 0;
   var WS_STALE_MS = 15000;
 
   function wsSend(obj) {
@@ -46,7 +47,12 @@
       setConn(true);
       refreshLive();
       renderOverview(diag);
-      renderChannels();
+      // Throttle the (heavier) channel-table rebuild while its pane is open —
+      // 1.5s keeps live badges fresh without redrawing a long list every second.
+      if (isPaneActive("channels") && (Date.now() - lastChRenderMs) >= 1500) {
+        lastChRenderMs = Date.now();
+        renderChannels();
+      }
     };
     sock.onclose = function () {
       live = false;
