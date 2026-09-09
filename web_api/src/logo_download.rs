@@ -1,11 +1,14 @@
 //! Logo download worker (EPG localization iteration 1).
 //!
 //! Downloads channel logos (from the URL stored in `logical_channels.logo`)
-//! into `[epg.logo].dir` as `<sanitized-std-key>`, validates magic bytes,
-//! enforces size/timeout/concurrency caps and mirrors each outcome into
-//! `logo_registry`. `mode = "url"` keeps the worker inert (compliance switch).
-//! Runs are single-flight; [`backfill_after_import`] is fire-and-forget so an
-//! M3U import response is never blocked.
+//! into `[epg.logo].dir` as `<sanitized-std-key>.<ext>` (real image extension
+//! from magic sniffing), validates magic bytes, enforces
+//! size/timeout/concurrency caps and mirrors each outcome into
+//! `logo_registry`. The `logical_channels.logo` column is **never rewritten**
+//! — it keeps the intent URL so exports can switch 本地/透传 at render time.
+//! `mode = "url"` keeps the worker inert (compliance switch). Runs are
+//! single-flight; [`backfill_after_import`] is fire-and-forget so an M3U
+//! import response is never blocked.
 
 use std::io::Write;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -47,6 +50,9 @@ pub fn backfill_after_import(state: Arc<AppState>) {
 /// Run one logo pass over [`logo_store::download_candidates`] with bounded
 /// concurrency; returns the number of successful downloads.
 async fn run_once(state: &Arc<AppState>, refresh_all: bool) -> usize {
+    // Migrate legacy rows first (extension-less files / rewritten logo column)
+    // so candidates and file writes use the new naming consistently.
+    migrate_legacy_files(state).await;
     let candidates = match logo_store::download_candidates(&state.db, refresh_all).await {
         Ok(c) => c,
         Err(e) => {
@@ -90,12 +96,26 @@ async fn fetch_one(state: &Arc<AppState>, number: i64, name: String, url: String
         }
     };
 
+    // Existing file identity (if any): a failed attempt must not un-map the
+    // last good file — exports would then fall back and audits could orphan it.
+    let prev_key: Option<String> = match sqlx::query_scalar(
+        "SELECT std_key FROM logo_registry WHERE channel_pk = ?",
+    )
+    .bind(number)
+    .fetch_optional(&state.db)
+    .await
+    {
+        Ok(v) => v.flatten(),
+        Err(_) => None,
+    };
+    let fail_key: String = prev_key.filter(|k| !k.is_empty()).unwrap_or_else(|| key.clone());
+
     let settings = state.epg_runtime_cfg().logo;
     let timeout = Duration::from_millis(settings.request_timeout_ms.max(1000));
     let max_bytes = settings.max_bytes.max(1024);
     let client = match reqwest::Client::builder().timeout(timeout).build() {
         Ok(c) => c,
-        Err(e) => return record_fail(state, number, &key, &url, &e.to_string()).await,
+        Err(e) => return record_fail(state, number, &fail_key, &url, &e.to_string()).await,
     };
 
     let mut last_err = String::from("unknown error");
@@ -120,7 +140,15 @@ async fn fetch_one(state: &Arc<AppState>, number: i64, name: String, url: String
                         last_err = "not a PNG/JPEG/WebP image".to_string();
                         continue;
                     }
-                    return save_file(state, number, &key, &url, &bytes).await;
+                    let ext = match sniff_extension(&bytes) {
+                        Some(e) => e,
+                        None => {
+                            last_err = "not a PNG/JPEG/WebP image".to_string();
+                            continue;
+                        }
+                    };
+                    let filename = format!("{}.{}", key, ext);
+                    return save_file(state, number, &filename, &url, &bytes).await;
                 }
             }
             Err(e) => last_err = format!("{}", e),
@@ -129,7 +157,7 @@ async fn fetch_one(state: &Arc<AppState>, number: i64, name: String, url: String
             tokio::time::sleep(Duration::from_millis(200 * (attempt as u64 + 1))).await;
         }
     }
-    record_fail(state, number, &key, &url, &last_err).await
+    record_fail(state, number, &fail_key, &url, &last_err).await
 }
 
 /// Content type by magic bytes: PNG / JPEG / WebP.
@@ -150,6 +178,116 @@ pub fn sniff_content_type(bytes: &[u8]) -> Option<&'static str> {
 
 fn is_image_magic(bytes: &[u8]) -> bool {
     sniff_content_type(bytes).is_some()
+}
+
+/// File extension (no dot) for a sniffed image payload.
+pub fn sniff_extension(bytes: &[u8]) -> Option<&'static str> {
+    match sniff_content_type(bytes) {
+        Some("image/png") => Some("png"),
+        Some("image/jpeg") => Some("jpg"),
+        Some("image/webp") => Some("webp"),
+        _ => None,
+    }
+}
+
+fn has_image_ext(name: &str) -> bool {
+    let n = name.to_ascii_lowercase();
+    n.ends_with(".png") || n.ends_with(".jpg") || n.ends_with(".jpeg") || n.ends_with(".webp")
+}
+
+/// Idempotent legacy migration for rows written before logos carried an image
+/// extension / before the DB stopped being rewritten to `/logos/…`:
+/// 1. channels whose `logo` column still points at an engine-rewritten
+///    `/logos/<std_key>` (registry ok with an http source) are restored to the
+///    upstream URL — exports then show the real address in 透传 mode;
+/// 2. `ok` registry rows whose file has no image extension get the file
+///    renamed to `<std_key>.<ext>` (ext from content sniff) and the registry
+///    key updated, so `/logos/…` URLs carry a suffix.
+/// Safe to run on every logo pass / audit.
+pub async fn migrate_legacy_files(state: &Arc<AppState>) -> u64 {
+    let dir = state.epg_runtime_cfg().logo.dir.clone();
+    let mut changed = 0u64;
+
+    // 1) Restore rewritten intent URLs (only the exact engine pattern).
+    let rewritten: Vec<(i64, String, String, String)> = match sqlx::query_as(
+        "SELECT c.number, c.logo, r.std_key, r.src_url
+         FROM logical_channels c
+         JOIN logo_registry r ON r.channel_pk = c.number
+         WHERE c.logo LIKE '/logos/%' AND r.status = 'ok'
+           AND r.src_url LIKE 'http://%' AND r.std_key IS NOT NULL",
+    )
+    .fetch_all(&state.db)
+    .await
+    {
+        Ok(r) => r,
+        Err(e) => {
+            tracing::warn!("logo migration: restore query failed: {}", e);
+            Vec::new()
+        }
+    };
+    for (number, logo_val, std_key, src_url) in rewritten {
+        if logo_val == format!("/logos/{}", std_key) {
+            let ok = sqlx::query("UPDATE logical_channels SET logo = ? WHERE number = ?")
+                .bind(&src_url)
+                .bind(number)
+                .execute(&state.db)
+                .await
+                .map(|r| r.rows_affected() > 0)
+                .unwrap_or(false);
+            if ok {
+                changed += 1;
+            }
+        }
+    }
+    if changed > 0 {
+        tracing::info!("logo migration: restored {} rewritten logo URLs", changed);
+    }
+
+    // 2) Extension-ify ok files that still lack one.
+    let extless: Vec<(i64, String)> = match sqlx::query_as(
+        "SELECT channel_pk, std_key FROM logo_registry
+         WHERE status = 'ok' AND std_key IS NOT NULL AND length(std_key) > 0",
+    )
+    .fetch_all(&state.db)
+    .await
+    {
+        Ok(r) => r
+            .into_iter()
+            .filter(|(_, k)| !has_image_ext(k))
+            .collect(),
+        Err(e) => {
+            tracing::warn!("logo migration: registry query failed: {}", e);
+            Vec::new()
+        }
+    };
+    for (number, old_key) in extless {
+        let src = std::path::Path::new(&dir).join(&old_key);
+        let Ok(bytes) = std::fs::read(&src) else { continue };
+        let Some(ext) = sniff_extension(&bytes) else { continue };
+        let new_key = format!("{}.{}", old_key, ext);
+        let dst = std::path::Path::new(&dir).join(&new_key);
+        if std::fs::rename(&src, &dst).is_err() {
+            continue;
+        }
+        let up = sqlx::query(
+            "UPDATE logo_registry SET std_key = ?1, err = NULL
+             WHERE channel_pk = ?2 AND std_key = ?3",
+        )
+        .bind(&new_key)
+        .bind(number)
+        .bind(&old_key)
+        .execute(&state.db)
+        .await
+        .map(|r| r.rows_affected() > 0)
+        .unwrap_or(false);
+        if up {
+            changed += 1;
+        }
+    }
+    if changed > 0 {
+        tracing::info!("logo migration: extended {} logo files", changed);
+    }
+    changed
 }
 
 async fn save_file(
@@ -189,21 +327,10 @@ async fn save_file(
     )
     .await
     .is_ok();
-    if registry_ok {
-        // Point the channel logo at the locally hosted file so clients stop
-        // hitting the upstream URL (only when the stored logo still equals the
-        // URL we just fetched - a manual later edit is never overwritten).
-        let local = format!("/logos/{}", key);
-        let _ = sqlx::query(
-            "UPDATE logical_channels SET logo = ?1
-             WHERE number = ?2 AND COALESCE(logo, '') = ?3",
-        )
-        .bind(&local)
-        .bind(number)
-        .bind(url)
-        .execute(&state.db)
-        .await;
-    }
+    // The channel `logo` column intentionally keeps the *intent* URL (remote,
+    // or a user custom reference) — exports decide local-vs-remote at render
+    // time from the registry, so toggling 本地/透传 never loses the upstream
+    // logo address and refetches keep working.
     registry_ok
 }
 

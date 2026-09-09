@@ -111,6 +111,9 @@ pub async fn run_audit(state: Arc<AppState>) -> u64 {
         return 0;
     }
     let cache_removed = purge_unowned_cache(&state.db).await;
+    // Migrate legacy extension-less files / rewritten logo column before the
+    // orphan purge, so old files are renamed into the new naming, not deleted.
+    super::logo_download::migrate_legacy_files(&state).await;
     let logo_dir = state.epg_runtime_cfg().logo.dir.clone();
     let file_removed = purge_orphan_logo_files(&state.db, &logo_dir).await;
     cache_removed + file_removed

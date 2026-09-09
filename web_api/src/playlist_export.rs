@@ -36,7 +36,6 @@ use crate::m3u_exporter::M3uEntry;
 use crate::state::{
     runtime_bool_setting, AppState, KEY_EXPORT_JSON_ENABLED, KEY_EXPORT_M3U_ENABLED,
 };
-use omni_core_logic::logo_store::sanitize_std_key;
 
 /// One channel row resolved for playlist output (all its sources kept).
 struct OutChannel {
@@ -68,9 +67,48 @@ fn raw_source_urls(sources_json: &str) -> Vec<String> {
     seen
 }
 
+/// Resolve the logo address to export for one channel.
+///
+/// `logical_channels.logo` always holds the *intent* URL (a remote http(s)
+/// logo or a user custom reference such as `/logos/mine.png`) — downloads
+/// never rewrite it. The exported value is decided here by mode:
+/// - user custom reference (starts with `/`): exported as-is (their file);
+/// - remote intent in `local` mode with a matching healthy registry row →
+///   the locally hosted `/logos/<file>` address;
+/// - anything else (透传 mode, not downloaded yet, registry no longer matches
+///   the current intent) → the original remote/intent address.
+fn out_logo(
+    mode_local: bool,
+    intent: Option<String>,
+    reg_status: Option<&str>,
+    reg_key: Option<&str>,
+    reg_src: Option<&str>,
+) -> Option<String> {
+    let intent = intent?;
+    let t = intent.trim();
+    if t.is_empty() {
+        return None;
+    }
+    if t.starts_with('/') {
+        return Some(t.to_string()); // user custom local reference: passthrough
+    }
+    let is_http = t.starts_with("http://") || t.starts_with("https://");
+    if is_http
+        && mode_local
+        && reg_status == Some("ok")
+        && reg_key.map(|k| !k.is_empty()).unwrap_or(false)
+        && reg_src.map(|s| s == t).unwrap_or(false)
+    {
+        if let Some(k) = reg_key {
+            return Some(format!("/logos/{}", k));
+        }
+    }
+    Some(t.to_string())
+}
+
 /// Load all logical channels (number order) with at least one source URL.
 async fn load_channels(state: &AppState) -> Vec<OutChannel> {
-    let local_logo = state.epg_runtime_cfg().logo.mode == "local";
+    let mode_local = state.epg_runtime_cfg().logo.mode == "local";
     let rows: Vec<(
         i64,
         String,
@@ -81,10 +119,11 @@ async fn load_channels(state: &AppState) -> Vec<OutChannel> {
         i64,
         Option<String>,
         Option<String>,
+        Option<String>,
     )> = match sqlx::query_as(
         "SELECT c.number, c.name, c.group_name, c.logo, c.epg_channel_id,
                 COALESCE(c.sources, '[]'), COALESCE(c.active_source, 0),
-                r.status, r.std_key
+                r.status, r.std_key, r.src_url
          FROM logical_channels c
          LEFT JOIN logo_registry r ON r.channel_pk = c.number
          ORDER BY c.number",
@@ -101,7 +140,7 @@ async fn load_channels(state: &AppState) -> Vec<OutChannel> {
 
     rows.into_iter()
         .filter_map(
-            |(number, name, group, logo, tvg, sources, active, reg_status, reg_key)| {
+            |(number, name, group, logo, tvg, sources, active, reg_status, reg_key, reg_src)| {
                 let mut urls = raw_source_urls(&sources);
                 if urls.is_empty() {
                     return None;
@@ -116,18 +155,13 @@ async fn load_channels(state: &AppState) -> Vec<OutChannel> {
                     let first = urls.remove(act);
                     urls.insert(0, first);
                 }
-                // Local logo preference: when local hosting is on and the
-                // registry row is ok, point at the locally hosted file even if
-                // the stored channel.logo still holds an old remote URL.
-                let logo_abs = if local_logo && reg_status.as_deref() == Some("ok") {
-                    reg_key
-                        .as_deref()
-                        .and_then(|k| sanitize_std_key(k))
-                        .map(|s| format!("/logos/{}", s))
-                        .or_else(|| logo.clone())
-                } else {
-                    logo.clone()
-                };
+                let logo_abs = out_logo(
+                    mode_local,
+                    logo.clone(),
+                    reg_status.as_deref(),
+                    reg_key.as_deref(),
+                    reg_src.as_deref(),
+                );
                 Some(OutChannel {
                     number,
                     name,

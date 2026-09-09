@@ -3,8 +3,8 @@
 //! The `logo_registry` table records per-channel logo download state so the
 //! channel list can join out a status badge without stat()ing files and the
 //! download worker knows exactly what to (re)fetch. File identity is the
-//! sanitized channel name (`std_key`); the actual download/serve worker lives
-//! in the web API layer.
+//! sanitized channel name plus the real image extension (`std_key`, e.g.
+//! `cctv-1.png`); the actual download/serve worker lives in the web API layer.
 
 use serde::{Deserialize, Serialize};
 use sqlx::{Pool, Sqlite};
@@ -132,7 +132,8 @@ pub async fn download_candidates(
          LEFT JOIN logo_registry r ON r.channel_pk = c.number
          WHERE c.logo IS NOT NULL
            AND (c.logo LIKE 'http://%' OR c.logo LIKE 'https://%')
-           AND (r.status IS NULL OR r.status != 'ok')
+           AND (r.status IS NULL OR r.status != 'ok'
+                OR r.src_url IS NULL OR r.src_url != c.logo)
          ORDER BY c.number"
     };
     let rows: Vec<(i64, String, String)> = sqlx::query_as(sql).fetch_all(db).await
