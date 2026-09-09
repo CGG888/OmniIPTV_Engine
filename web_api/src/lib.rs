@@ -19,6 +19,7 @@ pub mod m3u_exporter;
 pub mod playlist_export;
 pub mod ws_console;
 pub mod config;
+pub mod diag_push;
 pub mod error;
 pub mod state;
 pub mod web_assets;

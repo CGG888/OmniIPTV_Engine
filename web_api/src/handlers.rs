@@ -207,13 +207,12 @@ async fn diag_db_snapshot(
     fresh
 }
 
-/// GET /api/diag - Aggregated live connection diagnostics
-///
-/// Snapshot consumed by the `/status` page (and available to any tooling):
-/// front-server stream registry (per-channel + per-client), WebSocket console
-/// connections, database pool usage, and logical-channel source health with
-/// circuit-breaker state.
-pub async fn get_diag(State(state): State<Arc<AppState>>) -> impl IntoResponse {
+/// Aggregated live diagnostics snapshot shared by `GET /api/diag` and the
+/// `/ws` real-time Diag frames. The payload shape is identical to the REST
+/// response data: front-server stream registry (per-channel + per-client),
+/// WebSocket console connections, database pool usage, and logical-channel
+/// source health with circuit-breaker state.
+pub(crate) async fn build_diag(state: &Arc<AppState>) -> Value {
     use std::time::{SystemTime, UNIX_EPOCH};
 
     let ts_ms = SystemTime::now()
@@ -430,7 +429,7 @@ pub async fn get_diag(State(state): State<Arc<AppState>>) -> impl IntoResponse {
     // with enabled=false so dashboards can render a dormant state).
     let epg_job = state.epg_runtime.snapshot().await;
 
-    ApiResponse::success(json!({
+    json!({
         "ts": ts_ms,
         "server": {
             "version": env!("CARGO_PKG_VERSION"),
@@ -486,7 +485,13 @@ pub async fn get_diag(State(state): State<Arc<AppState>>) -> impl IntoResponse {
             "job": epg_job,
         },
         "channels": channels_status,
-    }))
+    })
+}
+
+/// GET /api/diag - Aggregated live connection diagnostics (REST; payload shape
+/// shared with the `/ws` real-time Diag frames).
+pub async fn get_diag(State(state): State<Arc<AppState>>) -> impl IntoResponse {
+    ApiResponse::success(build_diag(&state).await).into_response()
 }
 
 /// GET /api/logs - Tail of the engine's rotating log file

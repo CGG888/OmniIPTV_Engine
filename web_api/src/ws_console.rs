@@ -65,12 +65,28 @@ async fn ws_console(socket: WebSocket, state: Arc<AppState>) {
     state.ws_connections.fetch_sub(1, Ordering::Relaxed);
 }
 
+/// Client → server control frames (additive; raw `"ping"` text stays valid).
+#[derive(Debug, Clone, Deserialize)]
+#[serde(tag = "type", rename_all = "lowercase")]
+enum WsIn {
+    /// `{"type":"sub","diag":true|false,"paused":true|false}`.
+    Sub { diag: Option<bool>, paused: Option<bool> },
+}
+
 /// WebSocket console body (runs for the lifetime of one connection).
 async fn ws_console_inner(socket: WebSocket, state: Arc<AppState>) {
     let (mut sender, mut receiver) = socket.split();
-    let mut interval_timer = interval(Duration::from_secs(5));
+    // Start the shared 1s diag pump (no-op after the first connection) and
+    // track a per-connection push cursor so unchanged diag is never re-sent.
+    crate::diag_push::ensure_running(state.clone());
+    let mut paused = false;
+    let mut want_diag = true;
+    let mut last_diag_seq: u64 = 0;
 
-    // Send initial stats
+    let mut ticker = interval(Duration::from_secs(1));
+    let mut tick_n: u64 = 0;
+
+    // Send initial stats (legacy message type kept).
     let initial_stats = WsMessage::Stats {
         uptime_secs: state.uptime_secs(),
         channel_count: state.channel_manager.read().await.get_channels().await.len() as u32,
@@ -107,6 +123,18 @@ async fn ws_console_inner(socket: WebSocket, state: Arc<AppState>) {
                     Some(Ok(Message::Text(text))) => {
                         if text == "ping" {
                             let _ = sender.send(Message::Text(serde_json::to_string(&WsMessage::Pong).unwrap())).await;
+                        } else if let Ok(inp) = serde_json::from_str::<WsIn>(&text) {
+                            match inp {
+                                WsIn::Sub { diag, paused: p } => {
+                                    if let Some(d) = diag { want_diag = d; }
+                                    if let Some(ps) = p { paused = ps; }
+                                    if want_diag && !paused {
+                                        // Resume (or first sub) → push the
+                                        // current frame right away.
+                                        last_diag_seq = 0;
+                                    }
+                                }
+                            }
                         }
                     }
                     Some(Ok(Message::Close(_))) | Some(Err(_)) | None => {
@@ -115,15 +143,28 @@ async fn ws_console_inner(socket: WebSocket, state: Arc<AppState>) {
                     _ => {}
                 }
             }
-            // Periodic stats broadcast + change-granular EPG job push
-            _ = interval_timer.tick() => {
-                let stats = WsMessage::Stats {
-                    uptime_secs: state.uptime_secs(),
-                    channel_count: state.channel_manager.read().await.get_channels().await.len() as u32,
-                    memory_mb: 0,
-                };
-                if sender.send(Message::Text(serde_json::to_string(&stats).unwrap())).await.is_err() {
-                    break;
+            // 1s heartbeat: diag change push + 5s stats + EPG change push
+            _ = ticker.tick() => {
+                tick_n += 1;
+                if want_diag && !paused {
+                    if let Some((seq, text)) = crate::diag_push::current() {
+                        if seq != last_diag_seq {
+                            last_diag_seq = seq;
+                            if sender.send(Message::Text(text)).await.is_err() {
+                                break;
+                            }
+                        }
+                    }
+                }
+                if tick_n % 5 == 0 {
+                    let stats = WsMessage::Stats {
+                        uptime_secs: state.uptime_secs(),
+                        channel_count: state.channel_manager.read().await.get_channels().await.len() as u32,
+                        memory_mb: 0,
+                    };
+                    if sender.send(Message::Text(serde_json::to_string(&stats).unwrap())).await.is_err() {
+                        break;
+                    }
                 }
                 if let Some((key, msg)) = epg_change_message(&state).await {
                     if last_epg_key.as_ref() != Some(&key) {
