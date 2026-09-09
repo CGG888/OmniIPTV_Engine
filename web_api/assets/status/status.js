@@ -769,6 +769,10 @@
       if (m.type === "Diag" && m.data) {
         live = true;
         setConn(true);
+        // A Diag frame proves the socket is subscribed to logs as well
+        // (sub {logs:true}), so the log panel can stop its HTTP tail even
+        // before the first LogLines frame (a quiet engine pushes none).
+        wsLogs = true;
         var el = $("err");
         if (el) el.classList.remove("show");
         render(m.data);
@@ -859,8 +863,10 @@
       applyRefreshInterval(refreshSec);
       wsSubState();
       if (!paused) {
-        load();
-        fetchLogs();
+        // Ask the server for a fresh frame; only fall back to HTTP when the
+        // push is not live yet (avoids redundant requests on every tab return).
+        if (!live) load();
+        if (!wsLogs) fetchLogs();
       }
     }
   });
