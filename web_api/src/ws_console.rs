@@ -93,7 +93,7 @@ async fn ws_console_inner(socket: WebSocket, state: Arc<AppState>) {
     // forwarder task once the client subscribes to logs (`sub {logs:true}`).
     let (log_q_tx, mut log_q_rx) = mpsc::unbounded_channel::<String>();
     let mut logs_on = false;
-    let mut log_bus_rx: Option<broadcast::Receiver<String>> = None;
+    let mut log_forwarding = false;
 
     let mut ticker = interval(Duration::from_secs(1));
     let mut tick_n: u64 = 0;
@@ -153,9 +153,9 @@ async fn ws_console_inner(socket: WebSocket, state: Arc<AppState>) {
                                         // its own history via /api/logs on
                                         // load and after a disconnect, which
                                         // keeps WS lines duplicate-free.)
-                                        if l && log_bus_rx.is_none() {
+                                        if l && !log_forwarding {
+                                            log_forwarding = true;
                                             let (brx, _backlog) = crate::log_stream::subscribe();
-                                            log_bus_rx = Some(brx);
                                             let t = log_q_tx.clone();
                                             let _ = tokio::spawn(async move {
                                                 forward_log_lines(brx, t).await;
