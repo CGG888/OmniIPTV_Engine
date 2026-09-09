@@ -14,6 +14,7 @@ use omni_core_logic::epg_jobs::EpgJobSnapshot;
 use serde::{Deserialize, Serialize};
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
+use std::time::Instant;
 use tokio::time::{interval, Duration};
 
 use super::state::AppState;
@@ -85,6 +86,10 @@ async fn ws_console_inner(socket: WebSocket, state: Arc<AppState>) {
 
     let mut ticker = interval(Duration::from_secs(1));
     let mut tick_n: u64 = 0;
+    // Idle guard: drop connections whose client vanished without a FIN (a
+    // hidden/closed tab would otherwise leave a ghost keeping the diag pump
+    // busy). Any inbound frame (ping/sub) refreshes the contact time.
+    let mut last_contact = Instant::now();
 
     // Send initial stats (legacy message type kept).
     let initial_stats = WsMessage::Stats {
@@ -121,6 +126,7 @@ async fn ws_console_inner(socket: WebSocket, state: Arc<AppState>) {
             msg = receiver.next() => {
                 match msg {
                     Some(Ok(Message::Text(text))) => {
+                        last_contact = Instant::now();
                         if text == "ping" {
                             let _ = sender.send(Message::Text(serde_json::to_string(&WsMessage::Pong).unwrap())).await;
                         } else if let Ok(inp) = serde_json::from_str::<WsIn>(&text) {
@@ -146,6 +152,9 @@ async fn ws_console_inner(socket: WebSocket, state: Arc<AppState>) {
             // 1s heartbeat: diag change push + 5s stats + EPG change push
             _ = ticker.tick() => {
                 tick_n += 1;
+                if last_contact.elapsed() > Duration::from_secs(120) {
+                    break; // ghost connection — no inbound frame for 2 min
+                }
                 if want_diag && !paused {
                     if let Some((seq, text)) = crate::diag_push::current() {
                         if seq != last_diag_seq {

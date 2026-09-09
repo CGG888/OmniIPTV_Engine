@@ -724,6 +724,9 @@
   function wsSend(obj) {
     if (ws && ws.readyState === 1) ws.send(JSON.stringify(obj));
   }
+  function wsPing() {
+    if (ws && ws.readyState === 1) ws.send("ping");
+  }
 
   function wsSubState() {
     wsSend({ type: "sub", diag: true, paused: paused || document.hidden });
@@ -788,6 +791,7 @@
   function pollTick() {
     if (paused) return;
     wsEnsureLive();          // keep the push alive; reconnect when stale/closed
+    if (live) wsPing();      // keep the server's idle timer fresh
     if (!live) load();       // HTTP-poll fallback while no Diag frame is flowing
     if (!logBusy) fetchLogs(); // incremental tail; skip if the last read is pending
   }

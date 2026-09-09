@@ -22,6 +22,9 @@
   function wsSend(obj) {
     if (ws && ws.readyState === 1) ws.send(JSON.stringify(obj));
   }
+  function wsPing() {
+    if (ws && ws.readyState === 1) ws.send("ping");
+  }
   function wsSubState() {
     wsSend({ type: "sub", diag: true, paused: document.hidden });
   }
@@ -89,6 +92,7 @@
     if (timer) clearInterval(timer);
     timer = setInterval(function () {
       wsEnsureLive(); // keep the push alive; reconnect when stale/closed
+      if (live) wsPing(); // keep the server's idle timer fresh
       if (!live) {
         loadDiag(function () { renderChannels(); }); // keep live badges fresh
       }
