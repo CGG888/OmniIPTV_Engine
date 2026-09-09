@@ -57,7 +57,7 @@
       .then(function (r) { return r.json(); })
       .then(function (j) {
         if (!j || j.success !== true) throw new Error((j && j.error) || "保存失败");
-        cfMsg(true, "已保存（备份：" + (j.data.backup || "无") + "）。请重启进程后生效。");
+        cfMsg(true, "已保存（备份：" + (j.data.backup || "无") + "）。igmp_leave_delay_ms 已即时生效，其余字段重启后生效。");
         loadConfigFileUI();
       })
       .catch(function (e) { cfMsg(false, "保存失败：" + e.message); });
@@ -88,7 +88,7 @@
       .then(function (r) { return r.json(); })
       .then(function (j) {
         if (!j || j.success !== true) throw new Error((j && j.error) || "恢复失败");
-        cfMsg(true, "已恢复备份。请重启进程后生效。");
+        cfMsg(true, "已恢复备份。igmp_leave_delay_ms 已即时生效，其余字段重启后生效。");
         loadConfigFileUI();
       })
       .catch(function (e) { cfMsg(false, "恢复失败：" + e.message); });
@@ -101,7 +101,7 @@
       .then(function (r) { return r.json(); })
       .then(function (j) {
         if (!j || j.success !== true) throw new Error((j && j.error) || "操作失败");
-        cfMsg(true, "已恢复默认模板（备份：" + (j.data.backup || "无") + "）。请重启进程后生效。");
+        cfMsg(true, "已恢复默认模板（备份：" + (j.data.backup || "无") + "）。igmp_leave_delay_ms 已即时生效，其余字段重启后生效。");
         loadConfigFileUI();
       })
       .catch(function (e) { cfMsg(false, "操作失败：" + e.message); });
