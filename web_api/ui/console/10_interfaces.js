@@ -55,7 +55,7 @@ function ifBadge(on, onTxt, offTxt) {
 }
 function ifBtn(act, url, label) {
   return '<button type="button" data-act="' + act + '" data-url="' + ifEsc(url) +
-    '" style="padding:3px 10px;margin-left:4px">' + ifEsc(label || (act === "copy" ? "复制" : "预览")) + "</button>";
+    '" style="padding:4px 11px;font-size:12.5px">' + ifEsc(label || (act === "copy" ? "复制" : "预览")) + "</button>";
 }
 
 function renderInterfacesUI() {
@@ -91,24 +91,37 @@ function renderInterfacesUI() {
   });
 }
 
+// Right-hand cell of a table row: a status element (badge / switch) on top and
+// action buttons below it, with even spacing in both directions (status ↔
+// buttons 8px, button ↔ button 6px) and both groups right-aligned.
+function ifRightBlock(topHtml, bottomHtml) {
+  var h = '<div style="display:inline-flex;flex-direction:column;align-items:flex-end;gap:8px">';
+  if (topHtml) {
+    h += '<div style="display:inline-flex;align-items:center;flex-wrap:wrap;justify-content:flex-end;gap:8px">' + topHtml + "</div>";
+  }
+  if (bottomHtml) {
+    h += '<div style="display:inline-flex;align-items:center;flex-wrap:wrap;justify-content:flex-end;gap:6px">' + bottomHtml + "</div>";
+  }
+  return h + "</div>";
+}
+
 function ifRow(name, path, desc, badgeHtml, actionsHtml) {
   return "<tr><td style='white-space:nowrap;vertical-align:top'>" + name +
-    "<div class='note' style='margin-top:2px;white-space:normal'>" + ifEsc(path) + "</div></td>" +
+    "<div class='note' style='margin-top:4px;white-space:normal'>" + ifEsc(path) + "</div></td>" +
     "<td class='note' style='vertical-align:top'>" + desc + "</td>" +
-    "<td style='white-space:nowrap;vertical-align:top;text-align:right'>" +
-    (badgeHtml || "") + (actionsHtml ? "<br>" + actionsHtml : "") + "</td></tr>";
+    "<td style='vertical-align:top;text-align:right'>" + ifRightBlock(badgeHtml || "", actionsHtml || "") + "</td></tr>";
 }
 function ifToggleRow(name, on, key, path, desc, note) {
-  var actions = on
+  var sw = '<label class="switch" title="开/关"><input type="checkbox" data-key="' + key + '"' +
+    (on ? " checked" : "") + "><span></span></label>";
+  var bottom = on
     ? ifBtn("copy", ifUrl(path)) + ifBtn("open", ifUrl(path))
     : '<span class="note">已停用 · 该地址 404</span>';
   return "<tr><td style='white-space:nowrap;vertical-align:top'>" + name +
-    "<div class='note' style='margin-top:2px;white-space:normal'>" + ifEsc(path) + "</div></td>" +
+    "<div class='note' style='margin-top:4px;white-space:normal'>" + ifEsc(path) + "</div></td>" +
     "<td class='note' style='vertical-align:top'>" + desc +
-    (note ? "<div style='margin-top:4px'>" + note + "</div>" : "") + "</td>" +
-    "<td style='white-space:nowrap;vertical-align:top;text-align:right'>" +
-    '<label class="switch" title="开/关"><input type="checkbox" data-key="' + key + '"' + (on ? " checked" : "") + "><span></span></label><br>" +
-    actions + "</td></tr>";
+    (note ? "<div style='margin-top:6px'>" + note + "</div>" : "") + "</td>" +
+    "<td style='vertical-align:top;text-align:right'>" + ifRightBlock(sw, bottom) + "</td></tr>";
 }
 
 function ifBuild(cfg, set, logos, epgOn, lgOn) {
@@ -116,7 +129,7 @@ function ifBuild(cfg, set, logos, epgOn, lgOn) {
   var lg = epg.logo || {};
   var m3u = set.export_m3u_enabled !== false;
   var json = set.export_json_enabled !== false;
-  var epgBadge = ifBadge(epgOn, "已开启", "已关闭（[epg].enabled=false → 404）");
+  var epgBadge = ifBadge(epgOn, "已开启", "已关闭（运行时开关 off → 404）");
   var out = [];
 
   out.push('<div class="panel"><h2>EPG 节目单 <span class="count">XMLTV / gzip / DIYP · 数据来自 [epg] 抓取窗口</span></h2>');
@@ -128,17 +141,17 @@ function ifBuild(cfg, set, logos, epgOn, lgOn) {
   out.push(ifRow("DIYP 节目查询", "/epg?ch=频道名&date=YYYY-MM-DD", "DIYP/百川 逐频道取当日节目（date 可省=今天，+08:00）；<b>超级直播类</b>用 ?channel=频道名；<b>TVBox 类</b>填模板 …/epg?ch={name}&date={date}", epgBadge,
     ifBtn("copy", ifUrl("/epg?ch=频道名&date=YYYY-MM-DD"), "复制 ch") + ifBtn("copy", ifUrl("/epg?channel=频道名"), "复制 channel")));
   out.push("</tbody></table>");
-  out.push('<p class="note" style="padding:2px 2px 12px">DIYP/百川/DIYP影音：EPG 地址填 ' + ifEsc("/epg") + '（客户端自动逐频道加 ?ch=&date=）；超级直播：填带 ' + ifEsc("?channel=") +
+  out.push('<p class="note" style="padding:10px 16px 14px">DIYP/百川/DIYP影音：EPG 地址填 ' + ifEsc("/epg") + '（客户端自动逐频道加 ?ch=&date=）；超级直播：填带 ' + ifEsc("?channel=") +
     ' 的地址；TVBox/影视壳：epg 字段填 ' + ifEsc("/epg?ch={name}&date={date}") + '；标准播放器走 /epg.xml(.gz)。抓取数据为空/未启用时返回 404。</p></div>');
 
   out.push('<div class="panel"><h2>台标（本地托管） <span class="count">M3U 完整版的 tvg-logo 自动引用</span></h2>');
   out.push('<table class="tbl"><tbody>');
   out.push(ifRow("本地台标", "/logos/{频道key}", "本地模式下载的台标文件（文件名 = 频道规范化 key），随 M3U/JSON 输出为 tvg-logo / logo",
-    ifBadge(lgOn, "本地模式", "关闭（需 [epg].enabled 且 logo.mode=local）"), ""));
+    ifBadge(lgOn, "本地模式", "关闭（需 EPG 总开关开启且台标=本地）"), ""));
   out.push("</tbody></table>");
   if (logos && (logos.mode || lg.mode)) {
     var regTxt = (logos.registry && logos.registry.length) ? "已登记 " + logos.registry.length + " 个" : "";
-    out.push('<p class="note" style="padding:0 2px 12px">模式 ' + ifEsc(logsOkMode(logos, lg)) +
+    out.push('<p class="note" style="padding:10px 16px 12px">模式 ' + ifEsc(logsOkMode(logos, lg)) +
       " · 目录 " + ifEsc(logsDir(logos, lg)) + (regTxt ? " · " + regTxt : "") + "</p>");
   }
   out.push("</div>");
@@ -151,7 +164,7 @@ function ifBuild(cfg, set, logos, epgOn, lgOn) {
   out.push(ifToggleRow("JSON 频道列表", json, "export_json_enabled", "/iptv.json",
     "TVBox/影视类壳订阅：name / url（当前源）/ logo / group / tvg / sources[]（全部源）", "开关即时生效并持久化（settings 表，缺省开）"));
   out.push("</tbody></table>");
-  out.push('<p class="note" style="padding:2px 2px 12px">生成地址以打开本页的主机为前缀；如需对外域名，可用 ' +
+  out.push('<p class="note" style="padding:10px 16px 14px">生成地址以打开本页的主机为前缀；如需对外域名，可用 ' +
     ifEsc("?base=http://公网域名:端口") + " 覆盖。播放列表引用本页主机的 /epg.xml 与 /logos/。</p></div>");
   return out.join("\n");
 }
