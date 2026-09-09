@@ -244,21 +244,22 @@ pub async fn migrate_legacy_files(state: &Arc<AppState>) -> u64 {
     }
 
     // 2) Extension-ify ok files that still lack one.
-    let extless: Vec<(i64, String)> = match sqlx::query_as(
+    let mut extless: Vec<(i64, String)> = Vec::new();
+    match sqlx::query_as::<_, (i64, String)>(
         "SELECT channel_pk, std_key FROM logo_registry
          WHERE status = 'ok' AND std_key IS NOT NULL AND length(std_key) > 0",
     )
     .fetch_all(&state.db)
     .await
     {
-        Ok(r) => r
-            .into_iter()
-            .filter(|(_, k)| !has_image_ext(k))
-            .collect(),
-        Err(e) => {
-            tracing::warn!("logo migration: registry query failed: {}", e);
-            Vec::new()
+        Ok(rows) => {
+            for (num, key) in rows {
+                if !has_image_ext(&key) {
+                    extless.push((num, key));
+                }
+            }
         }
+        Err(e) => tracing::warn!("logo migration: registry query failed: {}", e),
     };
     for (number, old_key) in extless {
         let src = std::path::Path::new(&dir).join(&old_key);
