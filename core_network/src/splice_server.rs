@@ -21,7 +21,7 @@
 
 use std::io::{self, Read, Write};
 use std::net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream};
-use std::os::fd::AsRawFd;
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::ptr;
 use std::sync::Arc;
 use std::thread;
@@ -403,8 +403,19 @@ fn handle_rtp_subscribe(
     }
 
     // Subscribe -joins the group if we are the first viewer of this channel,
-    // otherwise reuses the shared receiver (one IGMP join per channel).
-    let subscription = match registry.subscribe(&key, peer_addr) {
+    // otherwise reuses the shared receiver (one IGMP join per channel). Offer
+    // a dup of our TCP socket so a sole viewer can later be switched to the
+    // single-viewer direct path (rx → socket, no pipe hop). The registry
+    // consumes/closes the fd on every outcome; a dup failure only loses that
+    // optimization — the shared pipe fan-out still works.
+    let dup_fd = unsafe { libc::dup(client.as_raw_fd()) };
+    let subscription = if dup_fd >= 0 {
+        let duped = unsafe { OwnedFd::from_raw_fd(dup_fd) };
+        registry.subscribe_direct(&key, peer_addr, duped)
+    } else {
+        registry.subscribe(&key, peer_addr)
+    };
+    let subscription = match subscription {
         Ok(sub) => sub,
         Err(e) => {
             // Rejections are otherwise invisible in the log (they were only
@@ -440,6 +451,13 @@ fn handle_rtp_subscribe(
                    X-Forwarded-By: OmniIPTV-Engine/1.0\r\n\r\n";
     client.write_all(headers)?;
     let _ = client.flush();
+
+    // Headers are on the wire: arm the single-viewer direct path if this
+    // subscriber got one (no-op under the shared pipe fan-out). The rx thread
+    // then hands frames straight to our socket; this thread only idles on the
+    // pipe (POLLIN/HUP) until a second viewer demotes us back to fan-out or
+    // the channel tears down.
+    subscription.mark_direct_ready();
 
     info!(
         "streaming {}:{} to client via shared channel (peer {})",

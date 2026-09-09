@@ -189,6 +189,18 @@ struct Subscriber {
     /// Write end owned by the channel (rx thread writes here).
     pipe_w: OwnedFd,
     dead: bool,
+    /// Single-viewer fast path: while this subscriber is the channel's only
+    /// viewer, the rx thread sends frames straight to a duplicated copy of the
+    /// client's TCP socket — no pipe hop, no per-datagram splice-thread wake.
+    /// Set at attach time iff the channel was empty and a direct-capable fd was
+    /// offered; the next subscriber to attach demotes every existing direct
+    /// subscriber back to the shared pipe fan-out.
+    direct: bool,
+    /// Dup'd client TCP fd, used by the rx thread only while `direct`.
+    direct_fd: Option<OwnedFd>,
+    /// Latched after the client's HTTP response headers are on the wire; the
+    /// rx thread must not send before that or TS bytes would precede the 200.
+    direct_ready: bool,
     /// Peer address of the connected client (diagnostics).
     peer: SocketAddr,
     /// Last time a frame was successfully written to this subscriber. Used to
@@ -242,6 +254,22 @@ pub struct Subscription {
     channel: Arc<Channel>,
     sub_id: u64,
     done: AtomicBool,
+}
+
+impl Subscription {
+    /// Arm the single-viewer direct path once the client's HTTP response
+    /// headers are on the wire (see [`Subscriber::direct`]); the rx thread
+    /// must not send TS before the 200 response. No-op when the channel
+    /// already runs the shared pipe fan-out (e.g. a second viewer attached
+    /// while the headers were being written).
+    pub fn mark_direct_ready(&self) {
+        let mut st = self.channel.state.lock().unwrap();
+        if let Some(sub) = st.subscribers.iter_mut().find(|s| s.id == self.sub_id) {
+            if sub.direct {
+                sub.direct_ready = true;
+            }
+        }
+    }
 }
 
 /// Diagnostics view of one subscribed client.
@@ -449,7 +477,35 @@ impl ChannelRegistry {
     /// Takes `&Arc<Self>` so channels can hold a `Weak<ChannelRegistry>` back
     /// reference for self-eviction (breaks the Arc cycle registry→channel→rx).
     /// `peer` identifies the connected client for diagnostics.
-    pub fn subscribe(self: &Arc<Self>, key: &ChannelKey, peer: SocketAddr) -> io::Result<Subscription> {
+    pub fn subscribe(
+        self: &Arc<Self>,
+        key: &ChannelKey,
+        peer: SocketAddr,
+    ) -> io::Result<Subscription> {
+        self.subscribe_impl(key, peer, None)
+    }
+
+    /// Like [`subscribe`], but the caller hands over a duplicated copy of its
+    /// TCP socket so a sole viewer can receive frames straight from the rx
+    /// thread (single-viewer fast path). The fd is closed when the subscriber
+    /// attaches to a busy channel, on failure, or when the channel drops.
+    /// Call [`Subscription::mark_direct_ready`] once the HTTP response headers
+    /// are on the wire to arm the direct path.
+    pub fn subscribe_direct(
+        self: &Arc<Self>,
+        key: &ChannelKey,
+        peer: SocketAddr,
+        direct_fd: OwnedFd,
+    ) -> io::Result<Subscription> {
+        self.subscribe_impl(key, peer, Some(direct_fd))
+    }
+
+    fn subscribe_impl(
+        self: &Arc<Self>,
+        key: &ChannelKey,
+        peer: SocketAddr,
+        offered_direct_fd: Option<OwnedFd>,
+    ) -> io::Result<Subscription> {
         // Admission control: refuse new subscriptions when at capacity so a
         // player scanning many channels cannot exhaust the process fd limit
         // (which previously caused accept()/join() EMFILE storms).
@@ -588,6 +644,33 @@ impl ChannelRegistry {
                 self.active_subs.fetch_sub(1, Ordering::Relaxed);
                 continue;
             }
+            // A second (or later) viewer forces the shared pipe fan-out: any
+            // existing direct subscriber is demoted (its dup'd socket closes)
+            // and the rx thread resumes writing its pipe, which the parked
+            // splice thread picks up on the next frame.
+            let was_empty = st.subscribers.is_empty();
+            if !was_empty {
+                for s in st.subscribers.iter_mut() {
+                    if s.direct {
+                        s.direct = false;
+                        s.direct_fd = None; // close the dup → pipe fan-out
+                        info!(
+                            "subscriber #{} of {}:{} demoted to pipe fan-out",
+                            s.id, key.mcast_ip, key.port
+                        );
+                    }
+                }
+            }
+            // The direct path is granted only to the sole viewer of an empty
+            // channel; otherwise the offered fd (if any) is dropped here.
+            let (direct, direct_fd) = if was_empty {
+                match offered_direct_fd {
+                    Some(fd) => (true, Some(fd)),
+                    None => (false, None),
+                }
+            } else {
+                (false, None)
+            };
             st.subscribers.push(Subscriber {
                 id: sub_id,
                 pipe_w,
@@ -595,7 +678,16 @@ impl ChannelRegistry {
                 peer,
                 last_success: std::time::Instant::now(),
                 attached_at: std::time::Instant::now(),
+                direct,
+                direct_fd,
+                direct_ready: false,
             });
+            if direct {
+                info!(
+                    "subscriber #{} of {}:{} armed direct (sole viewer)",
+                    sub_id, key.mcast_ip, key.port
+                );
+            }
             // A subscriber joining during Draining cancels the drain.
             if st.lifecycle == Lifecycle::Draining {
                 st.lifecycle = Lifecycle::Active;
@@ -1052,6 +1144,66 @@ fn channel_rx_loop_inner(channel: &Arc<Channel>) {
                 st.bytes_total = st.bytes_total.saturating_add(frame.len() as u64);
                 for sub in st.subscribers.iter_mut() {
                     if sub.dead {
+                        continue;
+                    }
+                    // Single-viewer fast path: hand the frame straight to the
+                    // dup'd client socket (one non-blocking send) instead of
+                    // the pipe, eliminating the per-datagram splice-thread wake.
+                    if sub.direct {
+                        if !sub.direct_ready {
+                            // HTTP headers not yet on the wire — drop rather
+                            // than let TS bytes precede the 200 response.
+                            continue;
+                        }
+                        if sub.direct_fd.is_none() {
+                            sub.dead = true;
+                            dropped.push(sub.id);
+                            continue;
+                        }
+                        let fd = sub.direct_fd.as_ref().unwrap().as_raw_fd();
+                        let mut sent = 0usize;
+                        let mut err: Option<io::Error> = None;
+                        while sent < frame.len() {
+                            let w = unsafe {
+                                libc::send(
+                                    fd,
+                                    frame[sent..].as_ptr() as *const libc::c_void,
+                                    frame.len() - sent,
+                                    libc::MSG_DONTWAIT,
+                                )
+                            };
+                            if w < 0 {
+                                err = Some(io::Error::last_os_error());
+                                break;
+                            }
+                            if w == 0 {
+                                err = Some(io::Error::new(
+                                    io::ErrorKind::WriteZero,
+                                    "send() returned 0",
+                                ));
+                                break;
+                            }
+                            sent += w as usize;
+                        }
+                        match err {
+                            None => sub.last_success = now,
+                            Some(e) => match e.kind() {
+                                io::ErrorKind::Interrupted | io::ErrorKind::WouldBlock => {
+                                    // Socket send buffer full — treat exactly
+                                    // like a full subscriber pipe: drop frames,
+                                    // reap only a long-idle zombie.
+                                    if now.duration_since(sub.last_success) > zombie_after {
+                                        sub.dead = true;
+                                        dropped.push(sub.id);
+                                    }
+                                }
+                                _ => {
+                                    // Client gone / hard error.
+                                    sub.dead = true;
+                                    dropped.push(sub.id);
+                                }
+                            },
+                        }
                         continue;
                     }
                     let w = unsafe {
