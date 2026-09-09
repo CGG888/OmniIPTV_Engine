@@ -6,6 +6,7 @@
 //! - Timeshift routing (HTTP template, RTSP bridge, local recording)
 
 pub mod channel_manager;
+pub mod epg_cfg;
 pub mod epg_export;
 pub mod epg_jobs;
 pub mod epg_matcher;
