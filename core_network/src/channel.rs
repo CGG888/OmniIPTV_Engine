@@ -962,7 +962,7 @@ fn channel_rx_loop_inner(channel: &Arc<Channel>) {
             let h = &mut msgv[i];
             h.msg_hdr.msg_name = ptr::null_mut();
             h.msg_hdr.msg_namelen = 0;
-            h.msg_hdr.msg_iov = iovs.as_mut_ptr().add(i);
+            h.msg_hdr.msg_iov = unsafe { iovs.as_mut_ptr().add(i) };
             h.msg_hdr.msg_iovlen = 1;
             h.msg_hdr.msg_control = ptr::null_mut();
             h.msg_hdr.msg_controllen = 0;
