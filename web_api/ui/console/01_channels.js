@@ -533,6 +533,45 @@
     else if (btn._txt) { btn.textContent = btn._txt; }
   }
 
+  // T-32: collapse equivalent spellings of one source inside every channel
+  // (`/rtp/` vs `/udp/`, `rtp://` vs `udp://`, gateway hop vs direct join).
+  // Previews first (dry run), then applies on confirmation; the server backs the
+  // affected rows up to a JSON file next to the database before writing.
+  function dedupeSources() {
+    var btn = $("dedupeSrc");
+    setBusy(btn, true);
+    fetch("/api/channels/dedupe-sources?dry_run=1", { method: "POST" })
+      .then(function (r) { return r.json(); })
+      .then(function (j) {
+        if (!j || j.success !== true) { alert("预览失败: " + (j && j.error ? j.error : "未知错误")); return; }
+        var d = j.data || {};
+        if (!d.channels_changed) {
+          alert("没有需要合并的等价源（已扫描 " + (d.channels_scanned || 0) + " 个频道）。");
+          return;
+        }
+        var sample = (d.changes || []).slice(0, 5).map(function (c) {
+          return "  · " + (c.name || ("#" + c.number)) + "：" + c.sources_before + " → " + c.sources_after;
+        }).join("\n");
+        var more = (d.changes || []).length > 5 ? "\n  · …" : "";
+        if (!confirm("将合并 " + d.channels_changed + " 个频道中的 " + d.removed + " 条等价源（每路只保留最优写法，直连优先于网关代理）：\n" +
+                     sample + more + "\n\n执行前会自动备份到数据库同目录，确定继续？")) return;
+        setBusy(btn, true);
+        return fetch("/api/channels/dedupe-sources", { method: "POST" })
+          .then(function (r) { return r.json(); })
+          .then(function (j2) {
+            if (!j2 || j2.success !== true) { alert("合并失败: " + (j2 && j2.error ? j2.error : "未知错误")); return; }
+            var r2 = j2.data || {};
+            var msg = "已合并 " + r2.channels_applied + " 个频道，移除等价源 " + r2.removed + " 条";
+            if (r2.active_remapped) msg += "，重映射当前源 " + r2.active_remapped + " 个";
+            if (r2.backup) msg += "。备份：" + r2.backup;
+            alert(msg);
+            loadDiag(function () { renderChannels(); });
+          });
+      })
+      .catch(function (e) { alert("请求失败: " + e.message); })
+      .finally(function () { setBusy(btn, false); });
+  }
+
   function switchSource(id, btn) {
     setBusy(btn, true);
     fetch("/api/channels/" + id + "/switch", { method: "POST" })
@@ -636,6 +675,7 @@
     syncSelUI();
   });
   $("bulkDel").addEventListener("click", bulkDelete);
+  $("dedupeSrc").addEventListener("click", dedupeSources);
   $("pageSel").addEventListener("change", function () {
     pageSize = parseInt(this.value, 10) || 100;
     curPage = 1;

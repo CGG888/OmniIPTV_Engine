@@ -42,6 +42,9 @@
       "，共合并 URL " + (d.total_urls != null ? d.total_urls : d.total) + " 条");
     lines.push("同名频道：导入源自动去重/追加，已有源保留不被删除；编号保留；清单外的频道不动。删除源请在频道内点“删除此源”。");
     lines.push("其中多源频道（同名多 URL 聚合）：" + (d.multi_source_channels != null ? d.multi_source_channels : 0) + " 个");
+    if (d.deduped_sources) {
+      lines.push("等价源已合并：" + d.deduped_sources + " 条（同一路的 /rtp/ 与 /udp/、rtp:// 与 udp://、网关代理与直连等写法只保留最优一条）");
+    }
     if (d.errors && d.errors.length) {
       lines.push("错误 " + d.errors.length + " 条：" + d.errors.join("；"));
     }

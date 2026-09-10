@@ -36,19 +36,34 @@ impl SourceAddr {
     }
 }
 
+/// Path markers that all mean "this URL names a multicast source the engine (or
+/// another gateway) serves". `/udp/` is the udpxy-compatible alias of `/rtp/`
+/// and `/live/` is the console alias, so for admission/identity purposes all
+/// three are exactly equivalent.
+const MCAST_PATH_MARKERS: [&str; 3] = ["/rtp/", "/udp/", "/live/"];
+
+/// Earliest `(index, marker_len)` of any multicast path marker in `url`.
+fn find_mcast_path_marker(url: &str) -> Option<(usize, usize)> {
+    MCAST_PATH_MARKERS
+        .iter()
+        .filter_map(|m| url.find(m).map(|i| (i, m.len())))
+        .min_by_key(|(i, _)| *i)
+}
+
 /// Parse the multicast address out of a channel source URL.
 ///
 /// Accepts both native forms and the HTTP-proxy form used by players:
 /// - `rtp://239.1.1.1:5146` / `rtp://eth2@239.1.1.1:5146` / `udp://…`
-/// - `http://host:port/rtp/239.1.1.1:5146` (any leading scheme/path as long
-///   as it contains `/rtp/<ip>:<port>`)
+/// - `http://host:port/rtp/239.1.1.1:5146` — any leading scheme/path as long
+///   as it contains `/rtp/`, `/udp/` (udpxy alias) or `/live/` before the
+///   address
 /// Trailing query/fragment/whitespace after the port is tolerated.
-/// Non-multicast URLs (http/rtsp streams without `/rtp/`) return `None`.
+/// Non-multicast URLs (http/rtsp streams without a multicast path) return `None`.
 pub fn parse_multicast_addr(url: &str) -> Option<SourceAddr> {
     let url = url.trim();
-    let candidate: &str = if let Some(pos) = url.find("/rtp/") {
-        // HTTP(S)-proxy style: whatever follows "/rtp/" up to the port.
-        &url[pos + 5..]
+    let candidate: &str = if let Some((pos, len)) = find_mcast_path_marker(url) {
+        // HTTP-proxy style: whatever follows the marker up to the port.
+        &url[pos + len..]
     } else {
         // Native rtp:// / udp:// with an optional interface prefix.
         let lower = url.get(..7.min(url.len())).unwrap_or(url).to_ascii_lowercase();
@@ -70,14 +85,147 @@ pub fn parse_multicast_addr(url: &str) -> Option<SourceAddr> {
     Some(SourceAddr { multicast_ip, port })
 }
 
+/// How a source URL delivers the stream. Ordered best-first, so the smallest
+/// value wins when several spellings of one source compete (see
+/// [`prefer_source`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum SourceForm {
+    /// `rtp://ip:port` / `udp://ip:port`: the engine joins the group itself
+    /// (shared join, single-viewer fast path, watchdog coverage).
+    Direct = 0,
+    /// `http(s)://<gateway>/(rtp|udp|live)/<ip:port>`: an HTTP hop through a
+    /// gateway (possibly this engine itself, which costs a loopback round trip).
+    Gateway = 1,
+    /// Anything else: unicast URLs and opaque strings.
+    Other = 2,
+}
+
+/// Canonical identity of a channel source URL plus its delivery form.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SourceIdentity {
+    /// Equal keys mean "the very same upstream stream/source".
+    pub key: String,
+    pub form: SourceForm,
+}
+
+/// Explicit interface prefix of a native multicast URL (`rtp://eth2@ip:port`),
+/// lowercased. `None` = the default receive interface.
+fn explicit_iface(url: &str) -> Option<String> {
+    let head = url.get(..6).unwrap_or("").to_ascii_lowercase();
+    if head != "rtp://" && head != "udp://" {
+        return None;
+    }
+    let rest = url.get(6..)?;
+    match rest.rsplit_once('@') {
+        Some((iface, _)) if !iface.trim().is_empty() => {
+            Some(iface.trim().to_ascii_lowercase())
+        }
+        _ => None,
+    }
+}
+
+/// Length of the query string a URL carries (`0` when it has none). Used to keep
+/// the richer variant when two spellings of the same source differ only in
+/// parameters (e.g. a future `?fcc=`), so information is not silently lost.
+fn query_len(url: &str) -> usize {
+    url.split_once('?').map(|(_, q)| q.len()).unwrap_or(0)
+}
+
+/// Canonical identity of a source URL (T-32, v11 analysis).
+///
+/// Rules — spelling-only differences collapse, delivery paths are ranked:
+/// * any URL naming a multicast address (`rtp://`, `udp://`, `[iface@]`, or any
+///   host with a `/rtp/`, `/udp/`, `/live/` path) → `mcast|<iface>|<ip>:<port>`,
+///   with the explicit interface kept in the key so multi-operator domains
+///   (`rtp://eth2@…` vs `rtp://…`) stay distinct;
+/// * unicast URLs → `url|<scheme>|<host>:<port>|<path?query>` with lowercased
+///   scheme/host and default ports filled in (80/443/554);
+/// * anything else → `raw|<trimmed url>`.
+pub fn source_identity(url: &str) -> SourceIdentity {
+    let t = url.trim();
+    if let Some(addr) = parse_multicast_addr(t) {
+        let iface = explicit_iface(t).unwrap_or_default();
+        let form = if find_mcast_path_marker(t).is_some() {
+            SourceForm::Gateway
+        } else {
+            SourceForm::Direct
+        };
+        return SourceIdentity {
+            key: format!("mcast|{}|{}:{}", iface, addr.multicast_ip, addr.port),
+            form,
+        };
+    }
+
+    let lower = t.to_ascii_lowercase();
+    if let Some(idx) = lower.find("://") {
+        let scheme = lower[..idx].to_string();
+        let rest = &t[idx + 3..];
+        let (authority, path_query) = match rest.find(['/', '?']) {
+            Some(p) => (&rest[..p], &rest[p..]),
+            None => (rest, ""),
+        };
+        let default_port: Option<u16> = match scheme.as_str() {
+            "http" => Some(80),
+            "https" => Some(443),
+            "rtsp" => Some(554),
+            _ => None,
+        };
+        let (host, port) = match authority.rsplit_once(':') {
+            Some((h, p)) if !p.is_empty() && p.chars().all(|c| c.is_ascii_digit()) => {
+                (h.to_string(), p.to_string())
+            }
+            _ => (
+                authority.to_string(),
+                default_port.map(|p| p.to_string()).unwrap_or_default(),
+            ),
+        };
+        let host_port = if port.is_empty() {
+            host.to_ascii_lowercase()
+        } else {
+            format!("{}:{}", host.to_ascii_lowercase(), port)
+        };
+        return SourceIdentity {
+            key: format!("url|{}|{}|{}", scheme, host_port, path_query),
+            form: SourceForm::Other,
+        };
+    }
+
+    SourceIdentity {
+        key: format!("raw|{}", t),
+        form: SourceForm::Other,
+    }
+}
+
+/// True when both URLs denote the same source (same identity key).
+pub fn same_source(a: &str, b: &str) -> bool {
+    source_identity(a).key == source_identity(b).key
+}
+
+/// Should `candidate` replace `current` when both are spellings of one source?
+///
+/// Strict-mode preference (v11 §2): a better delivery form wins (direct join
+/// over a gateway HTTP hop), and at equal form the variant carrying more
+/// parameters wins (superset), so future `?fcc=`/`?fec=` information survives
+/// deduplication. Otherwise the first-seen entry is kept.
+pub fn prefer_source(candidate: &str, current: &str) -> bool {
+    let c = source_identity(candidate);
+    let cur = source_identity(current);
+    if c.key != cur.key {
+        return false; // not the same source — not comparable
+    }
+    if c.form != cur.form {
+        return c.form < cur.form;
+    }
+    query_len(candidate) > query_len(current)
+}
+
 /// Outcome of a join-admission query.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Admission {
     /// Address not referenced by any logical channel → allow as-is.
     Unmanaged,
     /// Address is the current active source of a channel → allow.
-    Active,
-    /// Address is a backup source of channel `0` → refuse/redirect.
+    Active,    /// Address is a backup source of channel `0` → refuse/redirect.
     Backup(u32),
 }
 
@@ -256,5 +404,86 @@ impl SourcePolicy {
 impl Default for SourcePolicy {
     fn default() -> Self {
         Self::new()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_multicast_addr_accepts_all_three_path_markers() {
+        let expect = SourceAddr::new(Ipv4Addr::new(239, 77, 0, 98), 5146);
+        for url in [
+            "http://192.168.88.254:8089/rtp/239.77.0.98:5146",
+            "http://192.168.88.254:8089/udp/239.77.0.98:5146",
+            "http://192.168.88.254:8089/live/239.77.0.98:5146",
+            "rtp://239.77.0.98:5146",
+            "udp://239.77.0.98:5146",
+            "rtp://eth2@239.77.0.98:5146",
+        ] {
+            assert_eq!(parse_multicast_addr(url), Some(expect), "{url}");
+        }
+        assert_eq!(parse_multicast_addr("http://host:80/stream.ts"), None);
+    }
+
+    /// The user-reported case: the same group spelled through `/rtp/` and
+    /// `/udp/` on the same gateway is one source.
+    #[test]
+    fn rtp_and_udp_spellings_share_one_identity() {
+        let a = "http://192.168.88.254:8089/rtp/239.77.0.98:5146";
+        let b = "http://192.168.88.254:8089/udp/239.77.0.98:5146";
+        assert!(same_source(a, b));
+        // …and they are also the same stream as a direct join…
+        assert!(same_source(a, "rtp://239.77.0.98:5146"));
+        assert!(same_source(a, "udp://239.77.0.98:5146"));
+        // …but the direct join is the preferred spelling.
+        assert!(prefer_source("rtp://239.77.0.98:5146", a));
+        assert!(!prefer_source(a, "rtp://239.77.0.98:5146"));
+        // Same form: the variant carrying parameters wins (superset rule).
+        assert!(prefer_source(
+            "rtp://239.77.0.98:5146?fcc=10.0.0.1:15970",
+            "rtp://239.77.0.98:5146"
+        ));
+    }
+
+    /// An explicit interface is a different source (multi-operator domains).
+    #[test]
+    fn explicit_interface_is_part_of_the_identity() {
+        assert!(!same_source("rtp://eth2@239.77.0.98:5146", "rtp://239.77.0.98:5146"));
+        assert!(same_source("rtp://eth2@239.77.0.98:5146", "udp://eth2@239.77.0.98:5146"));
+        assert!(same_source("rtp://eth2@239.77.0.98:5146", "rtp://ETH2@239.77.0.98:5146"));
+    }
+
+    /// Distinct addresses / ports / unicast URLs must never be merged.
+    #[test]
+    fn distinct_sources_keep_distinct_identities() {
+        assert!(!same_source("rtp://239.77.0.98:5146", "rtp://239.77.0.99:5146"));
+        assert!(!same_source("rtp://239.77.0.98:5146", "rtp://239.77.0.98:5147"));
+        assert!(!same_source(
+            "rtsp://10.0.0.1:554/live?playseek=1",
+            "rtsp://10.0.0.1:554/live?playseek=2"
+        ));
+    }
+
+    /// Unicast URLs normalise scheme/host case and fill default ports, so
+    /// equivalent spellings collapse while real differences stay apart.
+    #[test]
+    fn unicast_urls_normalise_scheme_host_and_default_port() {
+        assert!(same_source("HTTP://Example.COM/live/a.ts", "http://example.com:80/live/a.ts"));
+        assert!(same_source("RTSP://10.0.0.1/live", "rtsp://10.0.0.1:554/live"));
+        assert!(!same_source("http://example.com/live/a.ts", "https://example.com/live/a.ts"));
+        assert!(!same_source("http://example.com/live/a.ts", "http://example.com/live/b.ts"));
+        // Path/query stay case-sensitive (they identify the upstream resource).
+        assert!(!same_source("http://example.com/Live/a.ts", "http://example.com/live/a.ts"));
+        // A gateway path form must not be mistaken for a unicast URL.
+        assert_eq!(
+            source_identity("http://192.168.88.254:8089/udp/239.77.0.98:5146").form,
+            SourceForm::Gateway
+        );
+        assert_eq!(
+            source_identity("rtp://239.77.0.98:5146").form,
+            SourceForm::Direct
+        );
     }
 }

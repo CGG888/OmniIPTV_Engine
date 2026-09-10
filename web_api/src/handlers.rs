@@ -22,7 +22,10 @@ use tokio::io::AsyncReadExt;
 
 use omni_core_logic::channel_manager::{SourceHealth, WatchdogTunables};
 use omni_core_logic::settings::Settings;
-use omni_core_network::{Admission, ChannelKey, SourceAddr, SourcePolicy, parse_multicast_addr};
+use omni_core_network::{
+    parse_multicast_addr, prefer_source, same_source, Admission, ChannelKey, SourceAddr,
+    SourcePolicy,
+};
 
 use super::state::AppState;
 use super::m3u_exporter::{parse_m3u, ParsedM3uEntry};
@@ -1687,6 +1690,9 @@ async fn run_m3u_import(state: &Arc<AppState>, entries: Vec<ParsedM3uEntry>) -> 
     let mut url_sets: Vec<Vec<String>> = Vec::new();
     let mut index: HashMap<String, usize> = HashMap::new();
     let mut line_seq: usize = 0;
+    // Equivalent-source entries dropped by identity dedup (T-32), reported back
+    // to the caller so the console can tell the user what was collapsed.
+    let mut deduped: u32 = 0;
 
     for entry in entries {
         let url = entry.url.trim().to_string();
@@ -1714,11 +1720,21 @@ async fn run_m3u_import(state: &Arc<AppState>, entries: Vec<ParsedM3uEntry>) -> 
                 names.len() - 1
             }
         };
-        if !url_sets[idx].contains(&url) {
-            url_sets[idx].push(url);
+        // Identity-based dedup (T-32): spellings of the *same* source — `/rtp/`
+        // vs `/udp/` vs `/live/`, `rtp://` vs `udp://`, gateway hop vs direct
+        // join — collapse to a single entry. The best delivery form is kept
+        // (direct join beats a gateway HTTP hop) and, at equal form, the variant
+        // carrying more parameters (a future `?fcc=`) survives.
+        match url_sets[idx].iter().position(|u| same_source(u, &url)) {
+            Some(pos) => {
+                deduped += 1;
+                if prefer_source(&url, &url_sets[idx][pos]) {
+                    url_sets[idx][pos] = url;
+                }
+            }
+            None => url_sets[idx].push(url),
         }
     }
-
     // Snapshot what already exists: (number, name, epg_channel_id, import_key,
     // sources JSON, active_source).
     let rows: Vec<(i64, String, Option<String>, Option<String>, String, i64)> = sqlx::query_as(
@@ -1841,17 +1857,38 @@ async fn run_m3u_import(state: &Arc<AppState>, entries: Vec<ParsedM3uEntry>) -> 
                 .unwrap_or(0)
                 + 1;
             for u in urls {
-                let dup = merged
-                    .iter()
-                    .any(|v| v.get("url").and_then(|x| x.as_str()) == Some(u.as_str()));
-                if !dup {
-                    merged.push(json!({
-                        "id": next_id,
-                        "name": format!("源 {}", next_id),
-                        "url": u,
-                        "priority": next_id,
-                    }));
-                    next_id += 1;
+                // Same identity-based dedup as within the playlist: an existing
+                // source that denotes the same stream (any spelling) is not
+                // appended again; instead the better spelling replaces it.
+                let existing = merged.iter().position(|v| {
+                    v.get("url")
+                        .and_then(|x| x.as_str())
+                        .map(|old| same_source(old, u))
+                        .unwrap_or(false)
+                });
+                match existing {
+                    Some(pos) => {
+                        deduped += 1;
+                        let old = merged[pos]
+                            .get("url")
+                            .and_then(|x| x.as_str())
+                            .unwrap_or("")
+                            .to_string();
+                        if prefer_source(u, &old) {
+                            if let Some(obj) = merged[pos].as_object_mut() {
+                                obj.insert("url".to_string(), json!(u));
+                            }
+                        }
+                    }
+                    None => {
+                        merged.push(json!({
+                            "id": next_id,
+                            "name": format!("源 {}", next_id),
+                            "url": u,
+                            "priority": next_id,
+                        }));
+                        next_id += 1;
+                    }
                 }
             }
             let active =
@@ -1937,10 +1974,267 @@ async fn run_m3u_import(state: &Arc<AppState>, entries: Vec<ParsedM3uEntry>) -> 
         "channels_imported": added,
         "updated": todo.len() - added,
         "duplicates_removed": removed_count,
+        "deduped_sources": deduped,
         "total_urls": total_urls,
         "multi_source_channels": multi_source,
         "errors": [],
     }))
+}
+
+/// POST /api/channels/dedupe-sources - collapse equivalent spellings of the
+/// same source across every channel (T-32 maintenance action, manual trigger).
+///
+/// Two entries are equivalent when [`omni_core_network::source_identity`]
+/// agrees — same multicast address with the same explicit interface, or the
+/// same normalised unicast URL. That covers the operator-list case
+/// `/rtp/<ip>:<port>` vs `/udp/<ip>:<port>` (same gateway) and `rtp://` vs
+/// `udp://`. The best delivery form survives (direct join beats a gateway HTTP
+/// hop; at equal form the variant with more parameters wins) and each channel's
+/// `active_source` is remapped **by identity**, so a viewer keeps watching the
+/// same stream.
+///
+/// `?dry_run=1` reports the plan without writing. Before any write, a JSON
+/// backup of the affected rows is written next to the database file (skipped
+/// for in-memory databases); the response always carries the full per-channel
+/// before/after report.
+pub async fn dedupe_channel_sources(
+    State(state): State<Arc<AppState>>,
+    Query(params): Query<HashMap<String, String>>,
+) -> impl IntoResponse {
+    use sqlx::Acquire;
+
+    let dry_run = matches!(
+        params.get("dry_run").map(|v| v.trim()),
+        Some("1") | Some("true") | Some("yes")
+    );
+
+    let rows: Vec<(i64, String, String, i64)> = match sqlx::query_as(
+        "SELECT COALESCE(number, 0), name, COALESCE(sources, '[]'), COALESCE(active_source, 0)
+         FROM logical_channels",
+    )
+    .fetch_all(&state.db)
+    .await
+    {
+        Ok(r) => r,
+        Err(e) => {
+            return ApiResponse::<Value>::error(format!("Failed to read channels: {}", e))
+                .into_response()
+        }
+    };
+
+    let scanned = rows.len();
+    let mut changes: Vec<Value> = Vec::new();
+    let mut affected: Vec<(i64, String, String, i64)> = Vec::new();
+    let mut plan: Vec<(i64, String, i64)> = Vec::new();
+    let (mut before_total, mut after_total) = (0usize, 0usize);
+    let mut active_remapped: u32 = 0;
+
+    for (number, name, sources_json, active_source) in &rows {
+        let old: Vec<Value> = serde_json::from_str(sources_json).unwrap_or_default();
+        if old.is_empty() {
+            continue;
+        }
+        before_total += old.len();
+
+        let mut kept: Vec<Value> = Vec::with_capacity(old.len());
+        // old index -> index in `kept` (`usize::MAX` = entry was invalid/dropped)
+        let mut index_map: Vec<usize> = Vec::with_capacity(old.len());
+        let mut dropped: Vec<String> = Vec::new();
+
+        for value in &old {
+            let url = value
+                .get("url")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .trim()
+                .to_string();
+            if url.is_empty() {
+                index_map.push(usize::MAX);
+                continue;
+            }
+            let same = kept.iter().position(|k| {
+                same_source(
+                    k.get("url").and_then(|v| v.as_str()).unwrap_or(""),
+                    &url,
+                )
+            });
+            match same {
+                Some(pos) => {
+                    index_map.push(pos);
+                    let current = kept[pos]
+                        .get("url")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("")
+                        .to_string();
+                    if prefer_source(&url, &current) {
+                        if let Some(obj) = kept[pos].as_object_mut() {
+                            obj.insert("url".to_string(), json!(url));
+                        }
+                    }
+                    dropped.push(url);
+                }
+                None => {
+                    index_map.push(kept.len());
+                    kept.push(value.clone());
+                }
+            }
+        }
+        after_total += kept.len();
+
+        // Remap the active index by identity, never by position.
+        let old_active = (*active_source).max(0) as usize;
+        let new_active = index_map
+            .get(old_active)
+            .copied()
+            .filter(|v| *v != usize::MAX && *v < kept.len())
+            .unwrap_or(0);
+
+        if kept.len() == old.len() && (new_active as i64) == *active_source {
+            continue; // nothing equivalent to collapse in this channel
+        }
+        if (new_active as i64) != *active_source {
+            active_remapped += 1;
+        }
+
+        changes.push(json!({
+            "number": number,
+            "name": name,
+            "sources_before": old.len(),
+            "sources_after": kept.len(),
+            "dropped": dropped,
+            "kept": kept
+                .iter()
+                .filter_map(|v| v.get("url").and_then(|x| x.as_str()))
+                .collect::<Vec<_>>(),
+            "active_source": new_active,
+        }));
+        affected.push((*number, name.clone(), sources_json.clone(), *active_source));
+        plan.push((
+            *number,
+            serde_json::to_string(&kept).unwrap_or_else(|_| "[]".to_string()),
+            new_active as i64,
+        ));
+    }
+
+    let removed = before_total.saturating_sub(after_total);
+
+    if dry_run || plan.is_empty() {
+        return ApiResponse::success(json!({
+            "dry_run": true,
+            "channels_scanned": scanned,
+            "channels_changed": changes.len(),
+            "channels_applied": 0,
+            "sources_before": before_total,
+            "sources_after": after_total,
+            "removed": removed,
+            "active_remapped": active_remapped,
+            "backup": Value::Null,
+            "changes": changes,
+        }))
+        .into_response();
+    }
+
+    // Back up the rows we are about to rewrite before touching anything.
+    let backup = write_source_backup(&state, &affected).await;
+
+    let mut applied = 0usize;
+    let mut tx = match state.db.begin().await {
+        Ok(t) => t,
+        Err(e) => {
+            return ApiResponse::<Value>::error(format!("Failed to begin dedupe: {}", e))
+                .into_response()
+        }
+    };
+    for (number, sources_json, active) in &plan {
+        if let Err(e) =
+            sqlx::query("UPDATE logical_channels SET sources = ?, active_source = ? WHERE number = ?")
+                .bind(sources_json)
+                .bind(active)
+                .bind(number)
+                .execute(&mut *tx)
+                .await
+        {
+            return ApiResponse::<Value>::error(format!(
+                "Dedupe update failed for {}: {}",
+                number, e
+            ))
+            .into_response();
+        }
+        applied += 1;
+    }
+    if let Err(e) = tx.commit().await {
+        return ApiResponse::<Value>::error(format!("Failed to commit dedupe: {}", e))
+            .into_response();
+    }
+
+    // Memory mirrors the DB again (source lists + policy table).
+    state.reload_channels().await;
+    state.refresh_policy().await;
+    crate::diag_push::poke();
+
+    tracing::info!(
+        "dedupe-sources: {} channel(s) rewritten, {} equivalent source(s) removed, {} active index(es) remapped (backup {:?})",
+        applied,
+        removed,
+        active_remapped,
+        backup
+    );
+
+    ApiResponse::success(json!({
+        "dry_run": false,
+        "channels_scanned": scanned,
+        "channels_changed": changes.len(),
+        "channels_applied": applied,
+        "sources_before": before_total,
+        "sources_after": after_total,
+        "removed": removed,
+        "active_remapped": active_remapped,
+        "backup": backup,
+        "changes": changes,
+    }))
+    .into_response()
+}
+
+/// Best-effort JSON backup of the channel rows a dedupe run is about to
+/// rewrite, written next to the database file as
+/// `<db>.dedupe-backup-<unix-seconds>.json`. Returns the path, or `None` for
+/// in-memory/relative-free database paths (nothing to back up safely).
+async fn write_source_backup(
+    state: &Arc<AppState>,
+    rows: &[(i64, String, String, i64)],
+) -> Option<String> {
+    let raw = state.settings.database.path.trim();
+    let path = raw.strip_prefix("sqlite:").unwrap_or(raw);
+    let path = path.split('?').next().unwrap_or(path);
+    if path.is_empty() || path == ":memory:" {
+        return None;
+    }
+    let secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let backup = format!("{}.dedupe-backup-{}.json", path, secs);
+    let payload = json!({
+        "created_unix_secs": secs,
+        "reason": "POST /api/channels/dedupe-sources",
+        "channels": rows
+            .iter()
+            .map(|(number, name, sources, active)| json!({
+                "number": number,
+                "name": name,
+                "sources": sources,
+                "active_source": active,
+            }))
+            .collect::<Vec<_>>(),
+    });
+    let bytes = serde_json::to_vec_pretty(&payload).ok()?;
+    match tokio::fs::write(&backup, bytes).await {
+        Ok(()) => Some(backup),
+        Err(e) => {
+            tracing::warn!("dedupe-sources: backup write failed ({}): {}", backup, e);
+            None
+        }
+    }
 }
 
 /// DELETE /api/channels/:id - Remove a logical channel (DB + memory + policy)

@@ -176,6 +176,7 @@
           <input type="checkbox" id="selAll" style="margin-right:4px;width:15px;height:15px">全选本页
         </label>
         <button id="bulkDel" class="danger" type="button" style="display:none">批量删除</button>
+        <button id="dedupeSrc" type="button" title="把指向同一路的等价源写法（/rtp/ 与 /udp/、rtp:// 与 udp://、同址网关代理与直连）合并为一条，保留最优写法；先预览确认再执行">合并等价源</button>
         <span class="note" id="selInfo"></span>
         <input type="text" id="chSearch" placeholder="搜索频道名称…" style="max-width:280px">
         <select id="grpSel" title="按分组过滤" style="background:#0b1526;color:#e2e8f0;border:1px solid #334155;border-radius:6px;padding:8px 10px;font-size:13px;max-width:220px">

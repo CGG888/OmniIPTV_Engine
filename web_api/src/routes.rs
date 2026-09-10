@@ -72,6 +72,13 @@ pub fn create_router(state: Arc<AppState>) -> Router {
         .route("/channels/:id/stream", get(handlers::get_stream_url))
         .route("/channels/:id/switch", post(handlers::switch_source))
         .route("/channels/:id/play-result", post(handlers::post_play_result))
+        // Manual maintenance: collapse equivalent spellings of one source
+        // (`/rtp/` vs `/udp/`, `rtp://` vs `udp://`, gateway hop vs direct join)
+        // inside every channel. `?dry_run=1` previews. (T-32)
+        .route(
+            "/channels/dedupe-sources",
+            post(handlers::dedupe_channel_sources),
+        )
         // Stream control (console "断开")
         .route("/stream/disconnect", post(handlers::disconnect_group))
         // EPG
