@@ -3,7 +3,7 @@
 //! Implements REST API endpoints for channels, streams, and admin.
 
 use axum::{
-    extract::{ConnectInfo, Path, Query, State},
+    extract::{ConnectInfo, Path, Query, RawQuery, State},
     http::{HeaderMap, StatusCode},
     response::{Html, IntoResponse, Json},
 };
@@ -28,6 +28,7 @@ use omni_core_network::{
 };
 
 use super::state::AppState;
+use crate::upstream;
 use super::m3u_exporter::{parse_m3u, ParsedM3uEntry};
 use super::web_assets;
 use super::config_file;
@@ -866,11 +867,16 @@ pub async fn get_stream_url(
 }
 
 /// GET /stream/:id - Stream channel via HTTP
+///
+/// A query string supplied by the caller (`?playseek=…`, `?starttime=…`) is
+/// carried into the unicast proxy redirect so catch-up requests keep their time
+/// parameters end to end (T-09).
 pub async fn stream_channel(
     headers: HeaderMap,
     ConnectInfo(conn_peer): ConnectInfo<SocketAddr>,
     State(state): State<Arc<AppState>>,
     Path(channel_id): Path<u32>,
+    RawQuery(raw_query): RawQuery,
 ) -> Result<axum::response::Response, ApiResponse<Value>> {
     // Resolve the logical channel and its current active source URL.
     let (_channel, active_url) = {
@@ -929,10 +935,18 @@ pub async fn stream_channel(
         }
         // Unicast http/rtsp: redirect to the existing engine proxy routes so
         // the stream is served by the same code paths as /http/* and /rtsp/*.
+        // The caller's query (catch-up time parameters) travels along, and the
+        // source URL's own query is kept by `unicast_proxy_location`.
         "rtsp" | "http" => {
-            let location = unicast_proxy_location(&active_url).ok_or_else(|| {
+            let mut location = unicast_proxy_location(&active_url).ok_or_else(|| {
                 ApiResponse::<Value>::error_with_status(StatusCode::BAD_REQUEST, "Unsupported source URL")
             })?;
+            if let Some(q) = raw_query.as_deref() {
+                if !q.trim().is_empty() {
+                    location.push(if location.contains('?') { '&' } else { '?' });
+                    location.push_str(q);
+                }
+            }
             Ok(axum::response::Response::builder()
                 .status(StatusCode::FOUND)
                 .header("Location", location)
@@ -1005,7 +1019,9 @@ fn ensure_host_port(host_port: &str, default_port: u16) -> String {
 
 /// Map a unicast (rtsp:// or http://) source URL to an engine proxy path
 /// (`/rtsp/<host:port[/path]>` / `/http/<host:port[/path]>`), filling in the
-/// default port when the source URL omits it. Returns `None` for other schemes.
+/// default port when the source URL omits it. The source's own query string is
+/// preserved verbatim — catch-up source URLs carry `playseek=`/`starttime=`
+/// (T-09). Returns `None` for other schemes.
 fn unicast_proxy_location(url: &str) -> Option<String> {
     let t = url.trim();
     let lower = t.to_ascii_lowercase();
@@ -1017,9 +1033,16 @@ fn unicast_proxy_location(url: &str) -> Option<String> {
         return None;
     };
     let default_port: u16 = if prefix == "/rtsp/" { 554 } else { 80 };
-    let (host_part, path_part) = match rest.find('/') {
-        Some(pos) => (&rest[..pos], &rest[pos..]),
-        None => (rest, "/"),
+    // The authority ends at the first '/'… and at a '?' when the URL has no path.
+    let authority_end = rest
+        .find(|c| c == '/' || c == '?')
+        .unwrap_or(rest.len());
+    let host_part = &rest[..authority_end];
+    let tail = &rest[authority_end..];
+    let path_part = if tail.starts_with('?') || tail.is_empty() {
+        format!("/{}", tail)
+    } else {
+        tail.to_string()
     };
     let host = ensure_host_port(host_part, default_port);
     Some(format!("{}{}{}", prefix, host, path_part))
@@ -1106,128 +1129,157 @@ pub async fn match_epg(
     }
 }
 
-/// GET /rtsp/:addr - RTSP proxy (e.g. /rtsp/192.168.1.100:554/stream)
-/// The addr format is: host:port[/path]
+/// GET /rtsp/:addr - RTSP proxy (e.g. `/rtsp/192.168.1.100:554/stream`).
+///
+/// The addr format is `host:port[/path]`; the caller's query string is appended
+/// verbatim (operator catch-up URLs carry `playseek=`/`tvdr=` there — T-09).
+///
+/// Transport: `SETUP` asks for **TCP interleaved** (`RTP/AVP/TCP;unicast;
+/// interleaved=0-1`), which is the only transport this HTTP relay can carry.
+/// The old implementation asked for plain UDP (`client_port=5000-5001`) and
+/// then read interleaved frames off the TCP socket anyway, so a spec-compliant
+/// server sent nothing at all (T-06). If the server insists on UDP we fail with
+/// an explicit 502 instead of hanging.
+///
+/// Media: interleaved payloads are stripped of their RTP header with the same
+/// helper the multicast path uses (`omni_core_network::strip_rtp_payload`) and
+/// forwarded as `video/mp2t`.
 pub async fn rtsp_proxy(
-    State(state): State<Arc<AppState>>,
     Path(addr): Path<String>,
+    RawQuery(raw_query): RawQuery,
 ) -> Result<axum::response::Response, ApiResponse<Value>> {
-    use tokio::net::TcpStream;
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
-
-    // Parse RTSP address: "host:port[/path]"
+    // Parse RTSP address: "host:port[/path]".
     let (host_port, rtsp_path) = if let Some(pos) = addr.find('/') {
-        (&addr[..pos], Some(&addr[pos+1..]))
+        (&addr[..pos], Some(&addr[pos + 1..]))
     } else {
         (addr.as_str(), None)
     };
 
-    let (host, port_str) = host_port.split_once(':')
-        .ok_or_else(|| ApiResponse::<Value>::error_with_status(StatusCode::BAD_REQUEST, "Invalid RTSP address format, use host:port[/path]"))?;
-    let port: u16 = port_str.parse()
+    let (host, port_str) = host_port.split_once(':').ok_or_else(|| {
+        ApiResponse::<Value>::error_with_status(
+            StatusCode::BAD_REQUEST,
+            "Invalid RTSP address format, use host:port[/path]",
+        )
+    })?;
+    let port: u16 = port_str
+        .parse()
         .map_err(|_| ApiResponse::<Value>::error_with_status(StatusCode::BAD_REQUEST, "Invalid port"))?;
-    let path = rtsp_path.unwrap_or("/");
 
-    tracing::info!("RTSP proxy connecting to {}:{}", host, port);
+    // Build the upstream URL: path (may be empty) + the caller's query as-is.
+    let path = rtsp_path.unwrap_or("");
+    let query = raw_query.map(|q| format!("?{}", q)).unwrap_or_default();
+    let url = if path.is_empty() {
+        format!("rtsp://{}:{}{}", host, port, query)
+    } else {
+        format!("rtsp://{}:{}/{}{}", host, port, path, query)
+    };
 
-    // Connect to RTSP server
-    let mut tcp = TcpStream::connect(format!("{}:{}", host, port))
+    tracing::info!("RTSP proxy connecting to {}:{} (url={})", host, port, url);
+
+    let mut client = upstream::RtspClient::connect(host, port).await.map_err(|e| {
+        ApiResponse::<Value>::error_with_status(
+            StatusCode::BAD_GATEWAY,
+            format!("Failed to connect to RTSP server {}:{}: {}", host, port, e),
+        )
+    })?;
+
+    // DESCRIBE (SDP is not parsed yet — see the v10 backlog T-14 for track
+    // selection; today the request URL itself is used for SETUP/PLAY, which is
+    // what operator catch-up URLs and simple servers expect).
+    let describe = client
+        .request("DESCRIBE", &url, None, &[("Accept", "application/sdp")])
         .await
-        .map_err(|e| ApiResponse::<Value>::error(format!("Failed to connect to RTSP server: {}", e)))?;
-
-    // Build RTSP DESCRIBE request
-    let describe = format!(
-        "DESCRIBE rtsp://{}/{} RTSP/1.0\r\n\
-         CSeq: 1\r\n\
-         User-Agent: OmniIPTV-Engine/1.0\r\n\
-         Accept: application/sdp\r\n\
-         \r\n",
-        host, path
-    );
-
-    tcp.write_all(describe.as_bytes()).await
-        .map_err(|e| ApiResponse::<Value>::error(format!("Failed to send DESCRIBE: {}", e)))?;
-
-    // Read response
-    let mut response_buf = vec![0u8; 65536];
-    let n = tcp.read(&mut response_buf).await
-        .map_err(|e| ApiResponse::<Value>::error(format!("Failed to read RTSP response: {}", e)))?;
-
-    if n == 0 {
-        return Err(ApiResponse::<Value>::error("Empty RTSP response").into());
+        .map_err(|e| {
+            ApiResponse::<Value>::error_with_status(
+                StatusCode::BAD_GATEWAY,
+                format!("RTSP DESCRIBE failed: {}", e),
+            )
+        })?;
+    if !(200..300).contains(&describe.status) {
+        return Err(ApiResponse::<Value>::error_with_status(
+            StatusCode::BAD_GATEWAY,
+            format!("RTSP DESCRIBE rejected with status {}", describe.status),
+        ));
     }
 
-    let response_str = String::from_utf8_lossy(&response_buf[..n]);
-    tracing::debug!("RTSP DESCRIBE response: {}", response_str.lines().take(10).collect::<Vec<_>>().join("\n"));
-
-    // Check for 200 OK
-    if !response_str.contains("200 OK") {
-        return Err(ApiResponse::<Value>::error(format!("RTSP DESCRIBE failed: {}", response_str.lines().next().unwrap_or("Unknown error"))).into());
+    // OPTIONS is advisory: a server that does not answer it must not break the
+    // stream, so its outcome is only logged.
+    match client.request("OPTIONS", &url, None, &[]).await {
+        Ok(reply) if !(200..300).contains(&reply.status) => {
+            tracing::debug!("RTSP OPTIONS returned {}", reply.status)
+        }
+        Err(e) => tracing::debug!("RTSP OPTIONS failed (ignored): {}", e),
+        Ok(_) => {}
     }
 
-    // Extract session and transport info from DESCRIBE response
-    // For now, we'll do a simple approach: send OPTIONS, then SETUP, then PLAY
-
-    // Send OPTIONS
-    let options = format!(
-        "OPTIONS rtsp://{}/{} RTSP/1.0\r\n\
-         CSeq: 2\r\n\
-         User-Agent: OmniIPTV-Engine/1.0\r\n\
-         \r\n",
-        host, path
-    );
-    tcp.write_all(options.as_bytes()).await
-        .map_err(|e| ApiResponse::<Value>::error(format!("Failed to send OPTIONS: {}", e)))?;
-
-    let mut opts_buf = vec![0u8; 4096];
-    let _ = tcp.read(&mut opts_buf).await;
-
-    // Send SETUP for video (typically trackID=0)
-    let setup = format!(
-        "SETUP rtsp://{}/{} trackID=0 RTSP/1.0\r\n\
-         CSeq: 3\r\n\
-         User-Agent: OmniIPTV-Engine/1.0\r\n\
-         Transport: RTP/AVP;unicast;client_port=5000-5001\r\n\
-         \r\n",
-        host, path
-    );
-    tcp.write_all(setup.as_bytes()).await
-        .map_err(|e| ApiResponse::<Value>::error(format!("Failed to send SETUP: {}", e)))?;
-
-    let mut setup_buf = vec![0u8; 4096];
-    let m = tcp.read(&mut setup_buf).await
-        .map_err(|e| ApiResponse::<Value>::error(format!("Failed to read SETUP response: {}", e)))?;
-    let setup_response = String::from_utf8_lossy(&setup_buf[..m]);
-
-    // Extract Session header if present
-    let session = setup_response.lines()
-        .find(|l| l.starts_with("Session:"))
-        .and_then(|l| l.split(':').nth(1).map(|s| s.trim().split(';').next().unwrap_or(s.trim()).to_string()));
-
-    // Send PLAY
-    let mut play = format!(
-        "PLAY rtsp://{}/{} RTSP/1.0\r\n\
-         CSeq: 4\r\n\
-         User-Agent: OmniIPTV-Engine/1.0\r\n",
-        host, path
-    );
-    if let Some(ref sess) = session {
-        play.push_str(&format!("Session: {}\r\n", sess));
+    // SETUP: ask for TCP interleaved explicitly.
+    let setup = client
+        .request(
+            "SETUP",
+            &url,
+            None,
+            &[("Transport", "RTP/AVP/TCP;unicast;interleaved=0-1")],
+        )
+        .await
+        .map_err(|e| {
+            ApiResponse::<Value>::error_with_status(
+                StatusCode::BAD_GATEWAY,
+                format!("RTSP SETUP failed: {}", e),
+            )
+        })?;
+    if !(200..300).contains(&setup.status) {
+        return Err(ApiResponse::<Value>::error_with_status(
+            StatusCode::BAD_GATEWAY,
+            format!(
+                "RTSP SETUP rejected with status {} (the source may require UDP transport)",
+                setup.status
+            ),
+        ));
     }
-    play.push_str("Range: npt=0.000-\r\n\r\n");
+    let transport = setup.header("transport").unwrap_or("").to_string();
+    let Some((rtp_channel, _rtcp_channel)) = upstream::interleaved_channels(&transport) else {
+        return Err(ApiResponse::<Value>::error_with_status(
+            StatusCode::BAD_GATEWAY,
+            format!(
+                "RTSP server negotiated a non-interleaved transport ({}): UDP RTP relay is not supported yet",
+                transport
+            ),
+        ));
+    };
 
-    tcp.write_all(play.as_bytes()).await
-        .map_err(|e| ApiResponse::<Value>::error(format!("Failed to send PLAY: {}", e)))?;
+    let session = setup
+        .header("session")
+        .map(|s| s.split(';').next().unwrap_or(s).trim().to_string());
 
-    // Read PLAY response
-    let mut play_buf = vec![0u8; 4096];
-    let _ = tcp.read(&mut play_buf).await;
+    let play = client
+        .request(
+            "PLAY",
+            &url,
+            session.as_deref(),
+            &[("Range", "npt=0.000-")],
+        )
+        .await
+        .map_err(|e| {
+            ApiResponse::<Value>::error_with_status(
+                StatusCode::BAD_GATEWAY,
+                format!("RTSP PLAY failed: {}", e),
+            )
+        })?;
+    if !(200..300).contains(&play.status) {
+        return Err(ApiResponse::<Value>::error_with_status(
+            StatusCode::BAD_GATEWAY,
+            format!("RTSP PLAY rejected with status {}", play.status),
+        ));
+    }
 
-    tracing::info!("RTSP PLAY started, forwarding stream");
+    tracing::info!(
+        "RTSP PLAY started (interleaved channel {}, session {})",
+        rtp_channel,
+        session.as_deref().unwrap_or("-")
+    );
 
-    // Now forward the RTSP TCP stream to HTTP client
-    // RTSP over TCP uses interleaved mode (bytes 0x24 '$' as marker)
-    let body = stream_rtsp_tcp(tcp);
+    let (tcp, leftover) = client.into_parts();
+    let body = stream_rtsp_interleaved(tcp, leftover, rtp_channel);
 
     Ok(axum::response::Response::builder()
         .status(StatusCode::OK)
@@ -1237,145 +1289,237 @@ pub async fn rtsp_proxy(
         .unwrap())
 }
 
-/// Stream RTSP over TCP to HTTP client
-/// RTSP interleaves RTP packets with 0x24 '$' marker byte
-fn stream_rtsp_tcp(tcp: tokio::net::TcpStream) -> axum::body::Body {
-    let tcp = Arc::new(tokio::sync::Mutex::new(tcp));
-
-    axum::body::Body::from_stream(stream::unfold(tcp, |tcp| async move {
-        let mut buf = vec![0u8; 65536];
-        let mut guard = tcp.lock().await;
-
-        match guard.read(&mut buf).await {
-            Ok(0) => None, // Connection closed
-            Ok(n) => {
-                // RTSP TCP interleaved format: 0x24 '$' followed by channel (1 byte) and length (2 bytes)
-                // Then actual RTP/TS data
-                let mut offset = 0;
-                let mut output = Vec::new();
-
-                while offset < n {
-                    if buf[offset] == 0x24 && offset + 4 < n {
-                        // Interleaved packet marker
-                        let _channel = buf[offset + 1] as usize;
-                        let len = (u16::from(buf[offset + 2]) << 8 | u16::from(buf[offset + 3])) as usize;
-
-                        if offset + 4 + len <= n {
-                            // Extract payload (RTP packet or TS data)
-                            output.extend_from_slice(&buf[offset + 4..offset + 4 + len]);
-                            offset += 4 + len;
-                        } else {
-                            // Incomplete packet, just copy what we have
-                            output.extend_from_slice(&buf[offset..n]);
-                            break;
-                        }
-                    } else {
-                        // Non-interleaved data, skip it (RTSP responses)
-                        break;
-                    }
+/// Forward interleaved RTSP media as a raw MPEG-TS byte stream.
+///
+/// `$`-framed packets on the negotiated RTP channel are stripped of their RTP
+/// header (`strip_rtp_payload`, shared with the multicast path); the RTCP
+/// channel and any non-framed server chatter are dropped.
+fn stream_rtsp_interleaved(
+    tcp: tokio::net::TcpStream,
+    first: Vec<u8>,
+    rtp_channel: u8,
+) -> axum::body::Body {
+    axum::body::Body::from_stream(stream::unfold((tcp, first), |(mut tcp, buf)| async move {
+        let mut buf = buf;
+        loop {
+            // Emit every complete media frame already buffered.
+            if let Some((channel, len, total)) = upstream::parse_interleaved(&buf) {
+                let payload = buf[4..4 + len].to_vec();
+                buf.drain(..total);
+                if channel != rtp_channel {
+                    continue; // RTCP / control channel
                 }
-
-                drop(guard); // Release lock before returning
-
-                if output.is_empty() {
-                    // No payload extracted, might be RTSP control data
-                    return Some((Ok::<_, std::io::Error>(Bytes::new()), tcp));
+                let ts = omni_core_network::strip_rtp_payload(&payload);
+                if ts.is_empty() {
+                    continue;
                 }
-
-                Some((Ok(Bytes::from(output)), tcp))
+                return Some((
+                    Ok::<Bytes, io::Error>(Bytes::copy_from_slice(ts)),
+                    (tcp, buf),
+                ));
             }
-            Err(_) => None,
+            // Drop non-framed bytes up to the next frame marker, keeping a few
+            // bytes in case a frame header straddles the read boundary.
+            match buf.iter().position(|b| *b == 0x24) {
+                Some(0) => {}
+                Some(pos) => {
+                    buf.drain(..pos);
+                }
+                None => {
+                    let keep = buf.len().saturating_sub(3);
+                    buf.drain(..keep);
+                }
+            }
+            let mut chunk = vec![0u8; 64 * 1024];
+            match tcp.read(&mut chunk).await {
+                Ok(0) => return None,
+                Ok(n) => {
+                    chunk.truncate(n);
+                    buf.extend_from_slice(&chunk);
+                }
+                Err(e) => return Some((Err(e), (tcp, Vec::new()))),
+            }
         }
     }))
 }
 
-/// GET /http/:addr - HTTP proxy (e.g. /http/192.168.1.100:8080/stream)
-/// The addr format is: host:port/path
+/// GET /http/:addr - HTTP proxy (e.g. `/http/192.168.1.100:8080/stream.ts`).
+///
+/// Semantics (T-07/T-08/T-09):
+/// * the caller's query string is forwarded verbatim — signed HLS URLs and
+///   catch-up parameters depend on it;
+/// * the upstream status line and headers are relayed (no more flattening every
+///   answer to `200 video/mp2t`), with hop-by-hop headers left to us;
+/// * a playlist (`.m3u8`/`.m3u` by path, or an HLS content type) is buffered,
+///   de-chunked if needed and rewritten so its segments come back through this
+///   proxy — relative URIs are left alone because the engine path mirrors the
+///   upstream path;
+/// * everything else (TS segments, `video/mp4`, …) is streamed as-is,
+///   chunked pass-through included.
 pub async fn http_proxy(
-    State(state): State<Arc<AppState>>,
     Path(addr): Path<String>,
+    RawQuery(raw_query): RawQuery,
 ) -> Result<axum::response::Response, ApiResponse<Value>> {
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
-    use tokio::net::TcpStream;
-
-    // Parse HTTP address: "host:port/path"
+    // Parse HTTP address: "host:port[/path]" (port defaults to 80).
     let (host_port, http_path) = if let Some(pos) = addr.find('/') {
-        (&addr[..pos], Some(&addr[pos+1..]))
+        (&addr[..pos], Some(&addr[pos + 1..]))
     } else {
         (addr.as_str(), None)
     };
 
-    let (host, port_str) = host_port.split_once(':')
-        .ok_or_else(|| ApiResponse::<Value>::error_with_status(StatusCode::BAD_REQUEST, "Invalid HTTP address format, use host:port/path"))?;
-    let port: u16 = port_str.parse()
-        .map_err(|_| ApiResponse::<Value>::error_with_status(StatusCode::BAD_REQUEST, "Invalid port"))?;
-    let path = http_path.map(|p| format!("/{}", p)).unwrap_or_else(|| "/".to_string());
+    let (host, port) = match host_port.split_once(':') {
+        Some((h, p)) => {
+            let port: u16 = p.parse().map_err(|_| {
+                ApiResponse::<Value>::error_with_status(StatusCode::BAD_REQUEST, "Invalid port")
+            })?;
+            (h, port)
+        }
+        None => (host_port, 80u16),
+    };
 
-    tracing::info!("HTTP proxy connecting to {}:{}{}", host, port, path);
+    let path = http_path
+        .map(|p| format!("/{}", p))
+        .unwrap_or_else(|| "/".to_string());
+    let query = raw_query.map(|q| format!("?{}", q)).unwrap_or_default();
+    let path_query = format!("{}{}", path, query);
 
-    // Connect to HTTP server
-    let mut tcp = TcpStream::connect(format!("{}:{}", host, port))
+    tracing::info!("HTTP proxy {}:{}{}", host, port, path_query);
+
+    let mut origin = upstream::HttpOrigin::connect(host, port).await.map_err(|e| {
+        ApiResponse::<Value>::error_with_status(
+            StatusCode::BAD_GATEWAY,
+            format!("Failed to connect to HTTP upstream {}:{}: {}", host, port, e),
+        )
+    })?;
+
+    let head = origin
+        .request("GET", &path_query, &host_port, &[])
         .await
-        .map_err(|e| ApiResponse::<Value>::error(format!("Failed to connect to HTTP server: {}", e)))?;
+        .map_err(|e| {
+            ApiResponse::<Value>::error_with_status(
+                StatusCode::BAD_GATEWAY,
+                format!("Upstream request failed: {}", e),
+            )
+        })?;
 
-    // Build HTTP GET request
-    let get_request = format!(
-        "GET {} HTTP/1.0\r\n\
-         Host: {}:{}\r\n\
-         User-Agent: OmniIPTV-Engine/1.0\r\n\
-         Accept: */*\r\n\
-         Connection: close\r\n\
-         \r\n",
-        path, host, port
-    );
+    let content_type = head.content_type().map(|s| s.to_string());
 
-    tcp.write_all(get_request.as_bytes()).await
-        .map_err(|e| ApiResponse::<Value>::error(format!("Failed to send HTTP request: {}", e)))?;
+    // --- HLS playlist: buffer, de-chunk, rewrite ---------------------------
+    if upstream::is_manifest(&path, content_type.as_deref()) {
+        let raw = origin.read_body(&head).await.map_err(|e| {
+            ApiResponse::<Value>::error_with_status(
+                StatusCode::BAD_GATEWAY,
+                format!("Failed to read upstream playlist: {}", e),
+            )
+        })?;
+        let raw = if head.is_chunked() {
+            upstream::decode_chunked(&raw).map_err(|e| {
+                ApiResponse::<Value>::error_with_status(
+                    StatusCode::BAD_GATEWAY,
+                    format!("Failed to decode chunked playlist: {}", e),
+                )
+            })?
+        } else {
+            raw
+        };
+        let text = String::from_utf8_lossy(&raw).to_string();
+        let rewritten = upstream::rewrite_manifest(&text, &host_port);
+        let bytes = Bytes::from(rewritten.into_bytes());
+        tracing::debug!(
+            "HTTP proxy rewrote playlist {} ({} -> {} bytes)",
+            path,
+            raw.len(),
+            bytes.len()
+        );
+        return Ok(axum::response::Response::builder()
+            .status(StatusCode::from_u16(head.status).unwrap_or(StatusCode::OK))
+            .header(
+                "Content-Type",
+                content_type.unwrap_or_else(|| "application/vnd.apple.mpegurl".to_string()),
+            )
+            .header("Content-Length", bytes.len().to_string())
+            .header("Cache-Control", "no-cache")
+            .body(axum::body::Body::from(bytes))
+            .unwrap());
+    }
 
-    tracing::info!("HTTP GET sent, forwarding response");
+    // --- Everything else: relay status + headers and stream the body -------
+    let status = StatusCode::from_u16(head.status).unwrap_or(StatusCode::OK);
+    let chunked = head.is_chunked();
+    let content_length = head.content_length();
+    let (tcp, leftover) = origin.into_parts(&head);
 
-    // Forward HTTP response to client
-    let body = stream_http_response(tcp);
+    let mut builder = axum::response::Response::builder().status(status);
+    for (k, v) in &head.headers {
+        match k.to_ascii_lowercase().as_str() {
+            // Hop-by-hop headers: we decide these ourselves.
+            "connection" | "keep-alive" | "transfer-encoding" | "content-length" => continue,
+            _ => {
+                builder = builder.header(k.as_str(), v.as_str());
+            }
+        }
+    }
+    if chunked {
+        builder = builder.header("Transfer-Encoding", "chunked");
+    } else if let Some(len) = content_length {
+        builder = builder.header("Content-Length", len.to_string());
+    }
+    if content_type.is_none() {
+        builder = builder.header("Content-Type", "video/mp2t");
+    }
 
-    Ok(axum::response::Response::builder()
-        .status(StatusCode::OK)
-        .header("Content-Type", "video/mp2t")
-        .header("Cache-Control", "no-cache")
-        .body(body)
+    Ok(builder
+        .body(stream_http_body(tcp, leftover, content_length))
         .unwrap())
 }
 
-/// Stream HTTP response to client
-fn stream_http_response(tcp: tokio::net::TcpStream) -> axum::body::Body {
-    let tcp = Arc::new(tokio::sync::Mutex::new(tcp));
-
-    axum::body::Body::from_stream(stream::unfold(tcp, |tcp| async move {
-        let mut buf = vec![0u8; 65536];
-        let mut guard = tcp.lock().await;
-
-        match guard.read(&mut buf).await {
-            Ok(0) => None,
-            Ok(n) => {
-                // Skip HTTP headers - look for \r\n\r\n
-                let mut data_start: usize = 0;
-                for i in 0..n.saturating_sub(3) {
-                    if buf[i] == b'\r' && buf[i+1] == b'\n' && buf[i+2] == b'\r' && buf[i+3] == b'\n' {
-                        data_start = i + 4;
-                        break;
+/// Stream an upstream body to the client: already-read bytes first, then the
+/// socket, stopping at `Content-Length` when the upstream declared one.
+fn stream_http_body(
+    tcp: tokio::net::TcpStream,
+    first: Vec<u8>,
+    content_length: Option<usize>,
+) -> axum::body::Body {
+    axum::body::Body::from_stream(stream::unfold(
+        (tcp, first, content_length),
+        |(mut tcp, pending, remaining)| async move {
+            let mut pending = pending;
+            let mut remaining = remaining;
+            loop {
+                if !pending.is_empty() {
+                    let (chunk, rest) = match remaining {
+                        Some(rem) => {
+                            let take = rem.min(pending.len());
+                            (pending[..take].to_vec(), pending[take..].to_vec())
+                        }
+                        None => (std::mem::take(&mut pending), Vec::new()),
+                    };
+                    if let Some(rem) = remaining {
+                        remaining = Some(rem.saturating_sub(chunk.len()));
                     }
+                    if chunk.is_empty() {
+                        continue;
+                    }
+                    return Some((
+                        Ok::<Bytes, io::Error>(Bytes::from(chunk)),
+                        (tcp, rest, remaining),
+                    ));
                 }
-
-                drop(guard); // Release lock before returning
-
-                if data_start < n {
-                    Some((Ok::<_, std::io::Error>(Bytes::copy_from_slice(&buf[data_start..n])), tcp))
-                } else {
-                    Some((Ok::<_, std::io::Error>(Bytes::new()), tcp))
+                if remaining == Some(0) {
+                    return None;
+                }
+                let mut chunk = vec![0u8; 64 * 1024];
+                match tcp.read(&mut chunk).await {
+                    Ok(0) => return None,
+                    Ok(n) => {
+                        chunk.truncate(n);
+                        pending = chunk;
+                    }
+                    Err(e) => return Some((Err(e), (tcp, Vec::new(), remaining))),
                 }
             }
-            Err(_) => None,
-        }
-    }))
+        },
+    ))
 }
 
 /// Best-effort client identity for an axum-served stream request. The front

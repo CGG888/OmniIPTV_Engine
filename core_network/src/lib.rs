@@ -22,7 +22,9 @@ pub use error::{Error, Result};
 pub use config::{Config, MulticastConfig};
 pub use stream_server::{StreamServer, ChannelManager, FccProvider, StreamHealth, StreamStats};
 pub use splice_server::{start_front_server, FrontServerConfig};
-pub use channel::{ChannelCfg, ChannelKey, ChannelMode, ChannelRegistry};
+pub use channel::{
+    rtp_payload_range, strip_rtp_payload, ChannelCfg, ChannelKey, ChannelMode, ChannelRegistry,
+};
 pub use capacity::{derive_channel_caps, raise_nofile, resolved_channel_caps};
 pub use policy::{
     parse_multicast_addr, prefer_source, same_source, source_identity, Admission, PolicyChannel,

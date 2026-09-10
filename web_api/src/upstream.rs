@@ -1,0 +1,592 @@
+//! Unicast upstream plumbing for the engine's proxy routes (v10 backlog
+//! T-06…T-09).
+//!
+//! Three pieces, deliberately small and testable:
+//!
+//! * [`HttpOrigin`] — a buffer-owning HTTP client used by `/http/*`. It treats
+//!   the upstream response *semantically*: the real status line and headers are
+//!   parsed (and re-emitted), so a `404`, a `302` or an
+//!   `application/vnd.apple.mpegurl` body reaches the player as such instead of
+//!   being flattened to `200 video/mp2t`. `Transfer-Encoding: chunked` bodies
+//!   are passed through untouched, or decoded with [`decode_chunked`] when the
+//!   body has to be rewritten.
+//! * [`RtspClient`] — a minimal RTSP/1.0 client for `/rtsp/*`: request/reply
+//!   round-trips that tolerate interleaved binary frames, `SETUP` with
+//!   `interleaved=` (the only transport this relay can carry today) and frame
+//!   extraction via [`parse_interleaved`].
+//! * [`rewrite_manifest`] — the HLS playlist rewriter.
+//!
+//! Design note on manifest rewriting: the engine's proxy path mirrors the
+//! upstream path exactly (`/http/<host:port>/<path>`), so **relative** URIs in
+//! a playlist keep working untouched. Only absolute (`http(s)://…`) and
+//! root-relative (`/…`) URIs need a rewrite — and the query string is never
+//! touched, so signed URLs stay valid.
+
+use std::io;
+
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::TcpStream;
+
+/// Upper bound for a buffered upstream body (manifests are tiny; this only
+/// exists so a misdetected stream cannot balloon memory).
+pub const MAX_BUFFERED_BODY: usize = 4 * 1024 * 1024;
+
+// ---------------------------------------------------------------------------
+// HTTP
+// ---------------------------------------------------------------------------
+
+/// One parsed HTTP response head plus whatever body bytes were read with it.
+#[derive(Debug, Default, Clone)]
+pub struct HttpReply {
+    pub status: u16,
+    pub headers: Vec<(String, String)>,
+    /// Body bytes that arrived together with the header block.
+    pub leftover: Vec<u8>,
+}
+
+impl HttpReply {
+    pub fn header(&self, name: &str) -> Option<&str> {
+        self.headers
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case(name))
+            .map(|(_, v)| v.as_str())
+    }
+
+    pub fn is_chunked(&self) -> bool {
+        self.header("transfer-encoding")
+            .map(|v| v.to_ascii_lowercase().contains("chunked"))
+            .unwrap_or(false)
+    }
+
+    pub fn content_length(&self) -> Option<usize> {
+        self.header("content-length").and_then(|v| v.trim().parse().ok())
+    }
+
+    pub fn content_type(&self) -> Option<&str> {
+        self.header("content-type")
+    }
+}
+
+/// A TCP connection to an HTTP origin plus its read buffer. The buffer is kept
+/// between calls so bytes that arrive prematurely are never lost.
+pub struct HttpOrigin {
+    tcp: TcpStream,
+    buf: Vec<u8>,
+}
+
+impl HttpOrigin {
+    pub async fn connect(host: &str, port: u16) -> io::Result<Self> {
+        let tcp = TcpStream::connect((host, port)).await?;
+        tcp.set_nodelay(true).ok();
+        Ok(Self {
+            tcp,
+            buf: Vec::with_capacity(16 * 1024),
+        })
+    }
+
+    /// Send one request. `path_query` must include the query string verbatim
+    /// (signed URLs depend on it).
+    pub async fn request(
+        &mut self,
+        method: &str,
+        path_query: &str,
+        host_header: &str,
+        extra: &[(&str, &str)],
+    ) -> io::Result<HttpReply> {
+        let mut req = format!(
+            "{method} {path_query} HTTP/1.1\r\nHost: {host_header}\r\nUser-Agent: OmniIPTV-Engine/1.0\r\nAccept: */*\r\nConnection: close\r\n"
+        );
+        for (k, v) in extra {
+            req.push_str(&format!("{k}: {v}\r\n"));
+        }
+        req.push_str("\r\n");
+        self.tcp.write_all(req.as_bytes()).await?;
+        self.read_head().await
+    }
+
+    /// Read until the end of the header block, then split off whatever body
+    /// bytes came with it.
+    async fn read_head(&mut self) -> io::Result<HttpReply> {
+        loop {
+            // Reuse bytes left over from an earlier call first.
+            if let Some(pos) = find_subslice(&self.buf, b"\r\n\r\n") {
+                let head = String::from_utf8_lossy(&self.buf[..pos]).to_string();
+                let leftover = self.buf[pos + 4..].to_vec();
+                self.buf.clear();
+                let (status, headers) = parse_http_head(&head)
+                    .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "malformed HTTP status line"))?;
+                return Ok(HttpReply {
+                    status,
+                    headers,
+                    leftover,
+                });
+            }
+            if self.buf.len() > 64 * 1024 {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "upstream HTTP header block too large",
+                ));
+            }
+            let mut chunk = [0u8; 8192];
+            let n = self.tcp.read(&mut chunk).await?;
+            if n == 0 {
+                return Err(io::Error::new(
+                    io::ErrorKind::UnexpectedEof,
+                    "upstream closed before sending a complete HTTP header",
+                ));
+            }
+            self.buf.extend_from_slice(&chunk[..n]);
+        }
+    }
+
+    /// Read the whole body up to EOF (the request always asks for
+    /// `Connection: close`), honouring a `Content-Length` when present.
+    pub async fn read_body(&mut self, head: &HttpReply) -> io::Result<Vec<u8>> {
+        let mut body = head.leftover.clone();
+        if let Some(len) = head.content_length() {
+            while body.len() < len {
+                let mut chunk = [0u8; 16 * 1024];
+                let n = self.tcp.read(&mut chunk).await?;
+                if n == 0 {
+                    break;
+                }
+                body.extend_from_slice(&chunk[..n]);
+                if body.len() > MAX_BUFFERED_BODY {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "upstream body too large to buffer",
+                    ));
+                }
+            }
+            body.truncate(len);
+            return Ok(body);
+        }
+        loop {
+            let mut chunk = [0u8; 16 * 1024];
+            let n = self.tcp.read(&mut chunk).await?;
+            if n == 0 {
+                break;
+            }
+            body.extend_from_slice(&chunk[..n]);
+            if body.len() > MAX_BUFFERED_BODY {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "upstream body too large to buffer",
+                ));
+            }
+        }
+        Ok(body)
+    }
+
+    /// Split the connection into (socket, already-read bytes) for streaming.
+    pub fn into_parts(self, head: &HttpReply) -> (TcpStream, Vec<u8>) {
+        (self.tcp, head.leftover.clone())
+    }
+}
+
+/// Parse `HTTP/1.x <status> <reason>` plus headers.
+pub fn parse_http_head(head: &str) -> Option<(u16, Vec<(String, String)>)> {
+    let mut lines = head.split("\r\n");
+    let status_line = lines.next()?;
+    let mut parts = status_line.split_whitespace();
+    let _version = parts.next()?;
+    let status: u16 = parts.next()?.parse().ok()?;
+    let mut headers = Vec::new();
+    for line in lines {
+        if line.is_empty() {
+            continue;
+        }
+        if let Some((k, v)) = line.split_once(':') {
+            headers.push((k.trim().to_string(), v.trim().to_string()));
+        }
+    }
+    Some((status, headers))
+}
+
+/// Decode an HTTP chunked body (`Transfer-Encoding: chunked`).
+///
+/// Used only on the manifest rewrite path; media is passed through untouched.
+pub fn decode_chunked(data: &[u8]) -> Result<Vec<u8>, String> {
+    let mut out = Vec::with_capacity(data.len());
+    let mut pos = 0usize;
+    loop {
+        // Chunk size line.
+        let line_end = find_subslice(&data[pos..], b"\r\n")
+            .ok_or_else(|| "truncated chunk size line".to_string())?;
+        let size_line = String::from_utf8_lossy(&data[pos..pos + line_end]).to_string();
+        let size_token = size_line.split(';').next().unwrap_or("").trim();
+        let size = usize::from_str_radix(size_token, 16)
+            .map_err(|_| format!("bad chunk size {:?}", size_token))?;
+        pos += line_end + 2;
+        if size == 0 {
+            return Ok(out); // trailers (if any) are ignored
+        }
+        if pos + size > data.len() {
+            return Err("truncated chunk body".to_string());
+        }
+        out.extend_from_slice(&data[pos..pos + size]);
+        pos += size;
+        // Skip the CRLF after the chunk data.
+        if data.len() >= pos + 2 && &data[pos..pos + 2] == b"\r\n" {
+            pos += 2;
+        }
+    }
+}
+
+fn find_subslice(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+    if needle.is_empty() || haystack.len() < needle.len() {
+        return None;
+    }
+    haystack
+        .windows(needle.len())
+        .position(|window| window == needle)
+}
+
+// ---------------------------------------------------------------------------
+// RTSP
+// ---------------------------------------------------------------------------
+
+/// One RTSP reply (or server-initiated request) plus any interleaved bytes that
+/// were already in the buffer.
+#[derive(Debug, Default, Clone)]
+pub struct RtspMessage {
+    pub status: u16,
+    pub headers: Vec<(String, String)>,
+    pub body: Vec<u8>,
+    /// Binary bytes read past this message (media arriving early).
+    pub leftover: Vec<u8>,
+}
+
+impl RtspMessage {
+    pub fn header(&self, name: &str) -> Option<&str> {
+        self.headers
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case(name))
+            .map(|(_, v)| v.as_str())
+    }
+}
+
+/// Parse `Transport:` into the interleaved channels the server agreed to.
+/// `None` = the server chose plain UDP (unsupported by this relay today).
+pub fn interleaved_channels(transport: &str) -> Option<(u8, u8)> {
+    let lower = transport.to_ascii_lowercase();
+    if !lower.contains("tcp") {
+        return None;
+    }
+    let spec = lower.split("interleaved=").nth(1)?.split(';').next()?.trim();
+    let (a, b) = spec.split_once('-')?;
+    Some((a.trim().parse().ok()?, b.trim().parse().ok()?))
+}
+
+/// Split one `$`-framed interleaved packet: `(channel, payload_len, total_len)`.
+/// `None` when the buffer does not hold a complete frame yet.
+pub fn parse_interleaved(buf: &[u8]) -> Option<(u8, usize, usize)> {
+    if buf.len() < 4 || buf[0] != 0x24 {
+        return None;
+    }
+    let channel = buf[1];
+    let len = u16::from_be_bytes([buf[2], buf[3]]) as usize;
+    if buf.len() < 4 + len {
+        return None;
+    }
+    Some((channel, len, 4 + len))
+}
+
+/// A minimal RTSP/1.0 client.
+pub struct RtspClient {
+    tcp: TcpStream,
+    buf: Vec<u8>,
+    cseq: u32,
+}
+
+impl RtspClient {
+    pub async fn connect(host: &str, port: u16) -> io::Result<Self> {
+        let tcp = TcpStream::connect((host, port)).await?;
+        tcp.set_nodelay(true).ok();
+        Ok(Self {
+            tcp,
+            buf: Vec::with_capacity(16 * 1024),
+            cseq: 1,
+        })
+    }
+
+    /// Send one request and read its reply. Any interleaved media frames that
+    /// arrive before the reply are skipped (they cannot be shown yet) but the
+    /// buffer position is preserved.
+    pub async fn request(
+        &mut self,
+        method: &str,
+        url: &str,
+        session: Option<&str>,
+        extra: &[(&str, &str)],
+    ) -> io::Result<RtspMessage> {
+        self.cseq += 1;
+        let mut req = format!(
+            "{method} {url} RTSP/1.0\r\nCSeq: {}\r\nUser-Agent: OmniIPTV-Engine/1.0\r\n",
+            self.cseq
+        );
+        if let Some(s) = session {
+            req.push_str(&format!("Session: {s}\r\n"));
+        }
+        for (k, v) in extra {
+            req.push_str(&format!("{k}: {v}\r\n"));
+        }
+        req.push_str("\r\n");
+        self.tcp.write_all(req.as_bytes()).await?;
+        self.read_message().await
+    }
+
+    async fn read_message(&mut self) -> io::Result<RtspMessage> {
+        loop {
+            // Drop any complete interleaved frames sitting in the buffer.
+            while let Some((_ch, _len, total)) = parse_interleaved(&self.buf) {
+                self.buf.drain(..total);
+            }
+            if let Some(pos) = find_subslice(&self.buf, b"\r\n\r\n") {
+                let head = String::from_utf8_lossy(&self.buf[..pos]).to_string();
+                self.buf.drain(..pos + 4);
+                let mut msg = parse_rtsp_head(&head).ok_or_else(|| {
+                    io::Error::new(io::ErrorKind::InvalidData, "malformed RTSP status line")
+                })?;
+                let body_len = msg
+                    .header("content-length")
+                    .and_then(|v| v.trim().parse::<usize>().ok())
+                    .unwrap_or(0);
+                while self.buf.len() < body_len {
+                    let mut chunk = [0u8; 8192];
+                    let n = self.tcp.read(&mut chunk).await?;
+                    if n == 0 {
+                        break;
+                    }
+                    self.buf.extend_from_slice(&chunk[..n]);
+                }
+                msg.body = self.buf.drain(..body_len.min(self.buf.len())).collect();
+                msg.leftover = self.buf.clone();
+                return Ok(msg);
+            }
+            if self.buf.len() > 64 * 1024 {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "RTSP header block too large",
+                ));
+            }
+            let mut chunk = [0u8; 8192];
+            let n = self.tcp.read(&mut chunk).await?;
+            if n == 0 {
+                return Err(io::Error::new(
+                    io::ErrorKind::UnexpectedEof,
+                    "RTSP connection closed",
+                ));
+            }
+            self.buf.extend_from_slice(&chunk[..n]);
+        }
+    }
+
+    /// Split into (socket, buffered bytes) for the streaming stage.
+    pub fn into_parts(self) -> (TcpStream, Vec<u8>) {
+        (self.tcp, self.buf)
+    }
+}
+
+/// Parse `RTSP/1.0 <status> <reason>` plus headers.
+pub fn parse_rtsp_head(head: &str) -> Option<RtspMessage> {
+    let mut lines = head.split("\r\n");
+    let status_line = lines.next()?;
+    let mut parts = status_line.split_whitespace();
+    let first = parts.next()?;
+    if !first.starts_with("RTSP/") {
+        return None;
+    }
+    let status: u16 = parts.next()?.parse().ok()?;
+    let mut headers = Vec::new();
+    for line in lines {
+        if let Some((k, v)) = line.split_once(':') {
+            headers.push((k.trim().to_string(), v.trim().to_string()));
+        }
+    }
+    Some(RtspMessage {
+        status,
+        headers,
+        body: Vec::new(),
+        leftover: Vec::new(),
+    })
+}
+
+// ---------------------------------------------------------------------------
+// HLS manifest rewriting
+// ---------------------------------------------------------------------------
+
+/// Is this a playlist (by upstream path or content type)?
+pub fn is_manifest(path: &str, content_type: Option<&str>) -> bool {
+    let path = path.split('?').next().unwrap_or(path).to_ascii_lowercase();
+    if path.ends_with(".m3u8") || path.ends_with(".m3u") {
+        return true;
+    }
+    match content_type {
+        Some(ct) => {
+            let ct = ct.to_ascii_lowercase();
+            ct.contains("application/vnd.apple.mpegurl")
+                || ct.contains("application/x-mpegurl")
+                || ct.contains("audio/x-mpegurl")
+                || ct.contains("audio/mpegurl")
+        }
+        None => false,
+    }
+}
+
+/// Rewrite a playlist so its URIs come back through this engine's `/http/`
+/// proxy. `upstream_host_port` is the authority the playlist was fetched from
+/// (`host:port`), used to resolve root-relative URIs.
+///
+/// Rules (query strings are never modified — signed URLs must stay valid):
+/// * `http://…` / `https://…` → `/http/<authority><path?query>`
+/// * `/…` (root-relative)      → `/http/<upstream_host_port>/…`
+/// * anything else (relative)  → unchanged: the engine path mirrors upstream,
+///   so the player resolves it to the same proxy route.
+pub fn rewrite_manifest(text: &str, upstream_host_port: &str) -> String {
+    let mut out = String::with_capacity(text.len() + 64);
+    for line in text.split_inclusive('\n') {
+        let (body, newline) = match line.strip_suffix('\n') {
+            Some(b) => (b.strip_suffix('\r').unwrap_or(b), "\n"),
+            None => (line, ""),
+        };
+        let trimmed = body.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            // Tags may still carry URIs in attributes (`#EXT-X-KEY:URI="…"`).
+            if trimmed.starts_with("#EXT-X-KEY")
+                || trimmed.starts_with("#EXT-X-MEDIA")
+                || trimmed.starts_with("#EXT-X-MAP")
+                || trimmed.starts_with("#EXT-X-PART")
+                || trimmed.starts_with("#EXT-X-PRELOAD-HINT")
+            {
+                out.push_str(&rewrite_uri_attributes(body, upstream_host_port));
+            } else {
+                out.push_str(body);
+            }
+            out.push_str(newline);
+            continue;
+        }
+        out.push_str(&rewrite_uri(trimmed, upstream_host_port));
+        out.push_str(newline);
+    }
+    out
+}
+
+fn rewrite_uri_attributes(line: &str, upstream_host_port: &str) -> String {
+    let mut out = String::with_capacity(line.len() + 32);
+    let mut rest = line;
+    while let Some(idx) = rest.find("URI=\"") {
+        let (before, after) = rest.split_at(idx + 5);
+        out.push_str(before);
+        match after.find('"') {
+            Some(end) => {
+                out.push_str(&rewrite_uri(&after[..end], upstream_host_port));
+                out.push('"');
+                rest = &after[end + 1..];
+            }
+            None => {
+                out.push_str(after);
+                rest = "";
+            }
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
+/// Rewrite a single URI reference (see [`rewrite_manifest`]).
+pub fn rewrite_uri(uri: &str, upstream_host_port: &str) -> String {
+    let lower = uri.to_ascii_lowercase();
+    for scheme in ["http://", "https://"] {
+        if let Some(rest) = lower.strip_prefix(scheme) {
+            // Keep the original casing of the path/query; only the authority
+            // is re-used as an engine path segment.
+            let original = &uri[scheme.len()..];
+            let authority_len = rest.find(['/', '?']).unwrap_or(rest.len());
+            let authority = &original[..authority_len];
+            let tail = &original[authority_len..];
+            return format!("/http/{}{}", authority, tail);
+        }
+    }
+    if uri.starts_with('/') {
+        return format!("/http/{}{}", upstream_host_port, uri);
+    }
+    uri.to_string()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_http_head_with_status_and_headers() {
+        let (status, headers) =
+            parse_http_head("HTTP/1.1 302 Found\r\nLocation: /x\r\nContent-Length: 0").unwrap();
+        assert_eq!(status, 302);
+        assert_eq!(headers.len(), 2);
+        assert!(parse_http_head("garbage").is_none());
+    }
+
+    #[test]
+    fn decodes_chunked_bodies() {
+        let body = b"5\r\nhello\r\n6\r\n world\r\n0\r\n\r\n";
+        assert_eq!(decode_chunked(body).unwrap(), b"hello world");
+        // Size tokens may carry chunk extensions.
+        assert_eq!(decode_chunked(b"3;a=b\r\nabc\r\n0\r\n\r\n").unwrap(), b"abc");
+        // Truncated input is an error, never a silent partial body.
+        assert!(decode_chunked(b"9\r\nabc").is_err());
+    }
+
+    #[test]
+    fn parses_interleaved_frames_and_transport() {
+        let frame = [0x24, 0x00, 0x00, 0x03, 9, 9, 9];
+        assert_eq!(parse_interleaved(&frame), Some((0, 3, 7)));
+        // Incomplete frame → nothing yet (the caller keeps buffering).
+        assert_eq!(parse_interleaved(&frame[..5]), None);
+        assert_eq!(parse_interleaved(b"RTSP/1.0 200 OK"), None);
+
+        // The server may pick TCP interleaved…
+        assert_eq!(
+            interleaved_channels("RTP/AVP/TCP;unicast;interleaved=0-1"),
+            Some((0, 1))
+        );
+        assert_eq!(
+            interleaved_channels("MP2T/RTP/TCP;unicast;interleaved=2-3;ssrc=1"),
+            Some((2, 3))
+        );
+        // …or plain UDP, which this relay cannot carry yet (explicit `None`).
+        assert_eq!(
+            interleaved_channels("RTP/AVP;unicast;client_port=5000-5001;server_port=6000-6001"),
+            None
+        );
+    }
+
+    #[test]
+    fn rewrites_manifest_uris_without_touching_query() {
+        let manifest = "#EXTM3U\n#EXTINF:2.000,\nseg1.ts\n\
+                        #EXTINF:2.000,\n/root/seg2.ts?token=abc&expires=1\n\
+                        #EXTINF:2.000,\nhttp://up.example:8080/dir/seg3.ts?token=xyz\n\
+                        #EXT-X-KEY:METHOD=AES-128,URI=\"key.bin?token=k\"\n";
+        let out = rewrite_manifest(manifest, "up.example:8080");
+        // Relative stays relative (the engine path mirrors upstream).
+        assert!(out.contains("\nseg1.ts\n"));
+        // Root-relative gets the upstream authority.
+        assert!(out.contains("/http/up.example:8080/root/seg2.ts?token=abc&expires=1"));
+        // Absolute is folded into an engine proxy path, query untouched.
+        assert!(out.contains("/http/up.example:8080/dir/seg3.ts?token=xyz"));
+        assert!(out.contains("URI=\"/http/up.example:8080/key.bin?token=k\""));
+        // Tag lines and ordering survive.
+        assert!(out.starts_with("#EXTM3U\n"));
+        assert_eq!(out.matches("#EXTINF:2.000,").count(), 3);
+    }
+
+    #[test]
+    fn detects_manifests_by_path_or_content_type() {
+        assert!(is_manifest("/live/media.m3u8", None));
+        assert!(is_manifest("/live/list.M3U?x=1", None));
+        assert!(is_manifest("/live", Some("application/vnd.apple.mpegurl")));
+        assert!(is_manifest("/live", Some("audio/x-mpegurl")));
+        assert!(!is_manifest("/live/seg1.ts", Some("video/mp2t")));
+        assert!(!is_manifest("/live/stream", None));
+    }
+}

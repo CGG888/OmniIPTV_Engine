@@ -1659,6 +1659,27 @@ fn rtp_payload(pkt: &[u8]) -> Option<(usize, usize)> {
     Some((start, end))
 }
 
+/// Public view of the RTP payload parser, so unicast relays (the Web API
+/// `/rtsp/*` proxy) strip headers with exactly the multicast path's rules
+/// instead of re-implementing them (v10 backlog T-06).
+pub fn rtp_payload_range(packet: &[u8]) -> Option<(usize, usize)> {
+    rtp_payload(packet)
+}
+
+/// Strip the RTP header from one datagram payload when it looks like RTP v2,
+/// returning the MPEG-TS payload; non-RTP input is returned unchanged. This is
+/// the same per-datagram decision the multicast rx thread makes.
+pub fn strip_rtp_payload(payload: &[u8]) -> &[u8] {
+    if payload.len() >= 12 && (payload[0] & 0xC0) == 0x80 {
+        if let Some((start, end)) = rtp_payload(payload) {
+            if end > start && end <= payload.len() {
+                return &payload[start..end];
+            }
+        }
+    }
+    payload
+}
+
 impl Channel {
     fn new(
         key: ChannelKey,

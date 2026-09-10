@@ -30,6 +30,7 @@ pub mod auto_failover;
 pub mod log_filter;
 pub mod config_file;
 pub mod net_ifaces;
+pub mod upstream;
 
 pub use error::{Error, Result};
 pub use state::AppState;
