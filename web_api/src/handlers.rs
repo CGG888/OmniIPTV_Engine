@@ -1299,7 +1299,9 @@ fn stream_rtsp_interleaved(
     first: Vec<u8>,
     rtp_channel: u8,
 ) -> axum::body::Body {
-    axum::body::Body::from_stream(stream::unfold((tcp, first), |(mut tcp, buf)| async move {
+    axum::body::Body::from_stream(stream::unfold(
+        (tcp, first),
+        move |(mut tcp, buf)| async move {
         let mut buf = buf;
         loop {
             // Emit every complete media frame already buffered.
