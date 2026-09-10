@@ -300,6 +300,16 @@ pub(crate) async fn build_diag(state: &Arc<AppState>) -> Value {
                 "bytes_total": c.bytes_total,
                 "dropped_subs_total": c.dropped_subs_total,
                 "age_secs": c.age_secs,
+                // Unified source-plane fields (T-00, v10 backlog): identical
+                // shape for every source kind, so console/status JS never needs
+                // per-kind handling. `verdict` is diagnostics only — failover
+                // still runs in web_api::auto_failover.
+                "source_kind": c.source_kind,
+                "position": c.position,
+                "verdict": c.verdict,
+                "upstream_sessions": c.upstream_sessions,
+                "last_data_secs_ago": c.last_data_secs_ago,
+                "last_reason": c.last_reason,
                 "subscribers": c
                     .subscribers
                     .iter()

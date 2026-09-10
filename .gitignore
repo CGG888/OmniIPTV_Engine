@@ -56,3 +56,7 @@ frontend/.env.*.local
 *.orig
 *.rej
 *.tmp
+
+# ===== Python tooling artifacts (tools/e2e harness) =====
+__pycache__/
+*.pyc

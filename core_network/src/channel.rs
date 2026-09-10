@@ -166,6 +166,70 @@ impl ChannelMode {
     }
 }
 
+// ---------------------------------------------------------------------------
+// Unified source-plane diagnostics vocabulary (T-00, v10 backlog)
+//
+// The engine is converging on one "source plane" (see the v10 TODO): every
+// source — multicast today, RTSP/HTTP-TS/HLS later — reports the same five
+// diagnostic fields so `/api/diag` consumers (console + /status) never need
+// per-kind handling:
+//
+//   source_kind        "multicast" | "udp" | "rtsp" | "http_ts" | "hls"
+//   position           "live" | "catchup:<start>-<end>"
+//   verdict            "starting" | "ok" | "degraded" | "stalled" | "failed" | "ended"
+//   upstream_sessions  upstream sessions/fetches currently held for this source
+//   last_reason        human-readable reason for the current state (nullable)
+//
+// Today only the multicast registry exists, so `source_kind` is always
+// "multicast" and `position` is always "live"; `degraded` (loss above the QoE
+// threshold) and `failed` (explicit upstream error) are reserved for T-16/T-22
+// and are not emitted yet. `verdict` here is *diagnostics only* — the no-data
+// failover decision stays in `web_api::auto_failover` and is unchanged.
+// ---------------------------------------------------------------------------
+
+/// Time without a forwarded datagram after which an Active channel is reported
+/// as `stalled`. Chosen to sit just under the server watchdog's default
+/// no-data window (3 polls × 2 s), so `/api/diag` shows the problem at
+/// roughly the same moment the watchdog acts.
+const VERDICT_STALLED_AFTER: Duration = Duration::from_secs(6);
+
+/// Map channel lifecycle + last-data recency to the shared verdict vocabulary.
+fn verdict_of(lifecycle: Lifecycle, last_data_at: Option<Instant>, now: Instant) -> &'static str {
+    match lifecycle {
+        Lifecycle::Joining => "starting",
+        Lifecycle::Draining | Lifecycle::Dying => "ended",
+        Lifecycle::Active => match last_data_at {
+            Some(at) if now.duration_since(at) < VERDICT_STALLED_AFTER => "ok",
+            Some(_) => "stalled",
+            None => "starting",
+        },
+    }
+}
+
+/// Upstream sessions held for a registry channel.
+///
+/// The rx thread *takes* the UDP fd out of the channel state while streaming
+/// (`channel_rx_loop_inner`), so "is `udp_fd` in the state?" is not a valid
+/// "is the join held?" signal — lifecycle is. Active/Draining always hold the
+/// IGMP join; Joining holds it only once the fd has been stored (join
+/// completed, rx thread not started yet); Dying has already released it.
+fn upstream_sessions_of(lifecycle: Lifecycle, fd_in_state: bool) -> usize {
+    match lifecycle {
+        Lifecycle::Dying => 0,
+        Lifecycle::Joining => usize::from(fd_in_state),
+        Lifecycle::Active | Lifecycle::Draining => 1,
+    }
+}
+
+/// Source-plane kind of a registry channel. The registry only ever holds IGMP
+/// joins today; T-11/T-13 generalise the key so unicast producers register
+/// here too, at which point this returns their real kind.
+const SOURCE_KIND_MULTICAST: &str = "multicast";
+
+/// Position semantics of a registry channel: live streams only for now
+/// (catchup positions arrive with the source model, T-11).
+const POSITION_LIVE: &str = "live";
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Lifecycle {
     /// IGMP join in progress (on the subscribing client thread).
@@ -198,6 +262,14 @@ struct ChannelState {
     bytes_total: u64,
     /// Slow/dead subscribers reaped by the rx thread (diagnostics).
     dropped_subs_total: u64,
+    /// Last time a datagram was forwarded to subscribers. `None` until the
+    /// first datagram arrives. Diagnostics only (drives the `verdict` field of
+    /// the source-plane snapshot); the failover decision itself lives in the
+    /// web-api watchdog and does not read this.
+    last_data_at: Option<Instant>,
+    /// Reason attached to the current non-streaming state (e.g. why the
+    /// channel is draining). Reserved/optional — nothing depends on it yet.
+    last_reason: Option<String>,
 }
 
 struct Subscriber {
@@ -320,6 +392,22 @@ pub struct ChannelSnapshot {
     pub dropped_subs_total: u64,
     /// Seconds since the channel was created.
     pub age_secs: u64,
+    // --- unified source-plane fields (T-00): identical shape for every kind
+    // of source once unicast producers register here (T-13/T-14) ---
+    /// `"multicast"` today; `"udp"` / `"rtsp"` / `"http_ts"` / `"hls"` later.
+    pub source_kind: &'static str,
+    /// `"live"` today; `"catchup:<start>-<end>"` once catchup sources exist.
+    pub position: String,
+    /// One of `"starting" | "ok" | "degraded" | "stalled" | "failed" | "ended"`
+    /// (see the vocabulary note above `verdict_of`). Diagnostics only.
+    pub verdict: &'static str,
+    /// Upstream sessions/fetches currently held (multicast: 1 while the IGMP
+    /// join's socket is open, else 0).
+    pub upstream_sessions: usize,
+    /// Seconds since the last forwarded datagram (`None` = nothing forwarded).
+    pub last_data_secs_ago: Option<u64>,
+    /// Why the channel is in its current state (nullable, best-effort).
+    pub last_reason: Option<String>,
 }
 
 /// Diagnostics view of the whole registry.
@@ -485,6 +573,17 @@ impl ChannelRegistry {
                 bytes_total: st.bytes_total,
                 dropped_subs_total: st.dropped_subs_total,
                 age_secs: now.duration_since(ch.created_at).as_secs(),
+                // Unified source-plane fields (T-00). `source_kind` / `position`
+                // are constant for the multicast registry; T-11/T-13 will carry
+                // the real kind and the catchup position key here.
+                source_kind: SOURCE_KIND_MULTICAST,
+                position: POSITION_LIVE.to_string(),
+                verdict: verdict_of(st.lifecycle, st.last_data_at, now),
+                upstream_sessions: upstream_sessions_of(st.lifecycle, st.udp_fd.is_some()),
+                last_data_secs_ago: st
+                    .last_data_at
+                    .map(|at| now.duration_since(at).as_secs()),
+                last_reason: st.last_reason.clone(),
             });
         }
         RegistrySnapshot {
@@ -909,6 +1008,12 @@ fn start_drain_if_last_viewer_left(
         return false;
     }
     st.lifecycle = Lifecycle::Draining;
+    // Diagnostic reason for the source-plane snapshot (`last_reason`).
+    st.last_reason = Some(if probe {
+        "probe left (short drain)".to_string()
+    } else {
+        "last viewer left".to_string()
+    });
     // Read the live knob at drain-start so a runtime change (web console save)
     // applies to the very next viewer leave.
     st.drain_until = Some(
@@ -1252,6 +1357,9 @@ fn channel_rx_loop_inner(channel: &Arc<Channel>) {
                 st.mode = mode;
                 st.packets_total = st.packets_total.saturating_add(1);
                 st.bytes_total = st.bytes_total.saturating_add(frame.len() as u64);
+                // Recency for the source-plane `verdict` field (T-00); one
+                // Instant store per forwarded datagram, no extra syscall.
+                st.last_data_at = Some(now);
                 for sub in st.subscribers.iter_mut() {
                     if sub.dead {
                         continue;
@@ -1450,6 +1558,8 @@ impl Channel {
                 packets_total: 0,
                 bytes_total: 0,
                 dropped_subs_total: 0,
+                last_data_at: None,
+                last_reason: None,
             }),
             state_cond: Condvar::new(),
             stop: AtomicBool::new(false),
@@ -1745,6 +1855,8 @@ mod tests {
             packets_total: 0,
             bytes_total: 0,
             dropped_subs_total: 0,
+            last_data_at: None,
+            last_reason: None,
         }
     }
 
@@ -1783,5 +1895,62 @@ mod tests {
             PROBE_DRAIN.as_millis(),
             window
         );
+    }
+
+    // --- T-00: unified source-plane diagnostics vocabulary ---------------
+
+    /// The verdict vocabulary must be derivable from lifecycle + data recency
+    /// alone, and must never claim `ok` for a channel that is not delivering.
+    #[test]
+    fn verdict_tracks_lifecycle_and_data_recency() {
+        let now = Instant::now();
+        // Not yet joined / no datagram forwarded yet → "starting", never "ok".
+        assert_eq!(verdict_of(Lifecycle::Joining, None, now), "starting");
+        assert_eq!(verdict_of(Lifecycle::Active, None, now), "starting");
+        // Fresh data → ok.
+        assert_eq!(verdict_of(Lifecycle::Active, Some(now), now), "ok");
+        assert_eq!(
+            verdict_of(
+                Lifecycle::Active,
+                Some(now - (VERDICT_STALLED_AFTER - Duration::from_millis(1))),
+                now
+            ),
+            "ok"
+        );
+        // Silent past the threshold → stalled (not fatal, not ok).
+        assert_eq!(
+            verdict_of(Lifecycle::Active, Some(now - VERDICT_STALLED_AFTER), now),
+            "stalled"
+        );
+        // Draining/dying are terminal states from the viewer's perspective.
+        assert_eq!(verdict_of(Lifecycle::Draining, Some(now), now), "ended");
+        assert_eq!(verdict_of(Lifecycle::Dying, None, now), "ended");
+    }
+
+    /// `last_reason` is populated by the drain entry point so a `draining` row
+    /// explains itself (viewer-driven vs probe-driven window).
+    #[test]
+    fn drain_sets_diagnostic_reason() {
+        let mut st = empty_state(Lifecycle::Active);
+        assert!(start_drain_if_last_viewer_left(&mut st, 10_000, false));
+        assert_eq!(st.last_reason.as_deref(), Some("last viewer left"));
+
+        let mut st = empty_state(Lifecycle::Active);
+        assert!(start_drain_if_last_viewer_left(&mut st, 10_000, true));
+        assert_eq!(st.last_reason.as_deref(), Some("probe left (short drain)"));
+    }
+
+    /// `upstream_sessions` must report the held IGMP join, not the presence of
+    /// the fd in the state: the rx thread takes the fd while streaming.
+    #[test]
+    fn upstream_sessions_follows_lifecycle_not_fd_presence() {
+        // Streaming: fd lives in the rx thread, join is held.
+        assert_eq!(upstream_sessions_of(Lifecycle::Active, false), 1);
+        assert_eq!(upstream_sessions_of(Lifecycle::Draining, false), 1);
+        // Join completed but the rx thread has not started: fd still in state.
+        assert_eq!(upstream_sessions_of(Lifecycle::Joining, true), 1);
+        // Join still in flight (no fd yet) and already torn down: no session.
+        assert_eq!(upstream_sessions_of(Lifecycle::Joining, false), 0);
+        assert_eq!(upstream_sessions_of(Lifecycle::Dying, true), 0);
     }
 }
