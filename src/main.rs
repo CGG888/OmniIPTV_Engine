@@ -340,7 +340,11 @@ async fn run_server(
         igmp_leave_delay_ms: net.igmp_leave_delay_ms,
         max_channels,
         max_subscriptions,
+        strict_ts_probe: net.strict_ts_probe,
     };
+    if !net.strict_ts_probe {
+        info!("strict_ts_probe disabled: stream mode is decided by the first datagram only");
+    }
     info!("Starting front server on public address {}", bind_addr);
     // Join-admission policy shared by the front server and the web API: the
     // API rebuilds it on channel load/import/switch, the front server

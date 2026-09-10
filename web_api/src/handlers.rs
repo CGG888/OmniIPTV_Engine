@@ -2649,6 +2649,7 @@ pub async fn get_config(State(state): State<Arc<AppState>>) -> impl IntoResponse
             "multicast_ttl": s.network.multicast_ttl,
             "multicast_recv_buffer_mb": s.network.multicast_recv_buffer_mb,
             "multicast_interface": s.network.multicast_interface,
+            "strict_ts_probe": s.network.strict_ts_probe,
             "igmp_version": s.network.igmp_version,
             "igmp_join_delay_ms": s.network.igmp_join_delay_ms,
             // igmp_leave_delay_ms is runtime-hot: report the live registry
@@ -2962,6 +2963,7 @@ pub async fn get_config_file_fields(State(state): State<Arc<AppState>>) -> impl 
             "igmp_leave_delay_ms": s.network.igmp_leave_delay_ms,
             "max_channels": s.network.max_channels,
             "max_subscriptions": s.network.max_subscriptions,
+            "strict_ts_probe": s.network.strict_ts_probe,
         },
         "source": if exists { "file" } else { "default" },
     }))

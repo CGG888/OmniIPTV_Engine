@@ -46,6 +46,12 @@ igmp_version = "v3"  # v3 first, fallback to v2
 igmp_join_delay_ms = 10000
 igmp_leave_delay_ms = 10000
 
+# 封装判定加固（T-05，默认 true；需重启生效）：
+# true  = 前 16 个数据报内允许按内容重新判定 RTP/裸 TS（避免首个异常包把整场带错方向），
+#         且不像 MPEG-TS 的数据报会被丢弃（而不是拼进客户端流破坏 188 对齐）；
+# false = 恢复旧行为：首个数据报定终身、所有数据报一律转发（异常源需要时再关）。
+strict_ts_probe = true
+
 # Optional admission caps. Absent => auto-derived from the process fd limit
 # (the engine raises RLIMIT_NOFILE when permitted, e.g. as root on OpenWrt).
 # Fixed caps used to saturate under full channel-list scans and refuse live

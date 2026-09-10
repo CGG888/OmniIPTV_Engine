@@ -50,6 +50,10 @@ pub struct FrontServerConfig {
     pub max_channels: usize,
     /// Max concurrent client subscriptions (each holds TCP fd + 2 pipe fds).
     pub max_subscriptions: usize,
+    /// Mode-probe hardening (T-05): re-decide the RTP/bare-TS mode while the
+    /// first datagrams contradict the initial guess, and drop datagrams that do
+    /// not look like MPEG-TS instead of splicing them into the client stream.
+    pub strict_ts_probe: bool,
 }
 
 /// Start the front server on a background thread. Blocks forever on accept.
@@ -71,6 +75,7 @@ pub fn start_front_server(
         // values that fit an OpenWrt box with a 1024-fd ulimit.
         max_channels: cfg.max_channels,
         max_subscriptions: cfg.max_subscriptions,
+        strict_ts_probe: cfg.strict_ts_probe,
     };
     let registry: Arc<ChannelRegistry> = Arc::new(ChannelRegistry::new(channel_cfg));
     let registry_handle = Arc::clone(&registry);

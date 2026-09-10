@@ -220,6 +220,14 @@ pub struct NetworkSettings {
     pub igmp_version: String,
     pub igmp_join_delay_ms: u64,
     pub igmp_leave_delay_ms: u64,
+    /// Mode-probe hardening (T-05, default **on**): the RTP/bare-TS decision is
+    /// provisional for the first datagrams and can be re-decided when they
+    /// contradict each other, and datagrams that do not look like MPEG-TS are
+    /// dropped instead of being spliced into the client stream. Set `false` to
+    /// restore the historical behaviour (first datagram wins, forward
+    /// everything) for streams that need it.
+    #[serde(default = "default_strict_ts_probe")]
+    pub strict_ts_probe: bool,
     #[serde(default)]
     pub igmp: IgmpSettings,
 }
@@ -237,9 +245,15 @@ impl Default for NetworkSettings {
             igmp_version: "v3".to_string(),
             igmp_join_delay_ms: 10000,
             igmp_leave_delay_ms: 10000,
+            strict_ts_probe: default_strict_ts_probe(),
             igmp: IgmpSettings::default(),
         }
     }
+}
+
+/// `[network] strict_ts_probe` default (see the field docs).
+fn default_strict_ts_probe() -> bool {
+    true
 }
 
 impl NetworkSettings {

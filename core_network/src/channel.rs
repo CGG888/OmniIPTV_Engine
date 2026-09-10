@@ -102,6 +102,12 @@ pub struct ChannelCfg {
     pub max_channels: usize,
     /// Maximum concurrent subscriptions (each holds a TCP fd + 2 pipe fds).
     pub max_subscriptions: usize,
+    /// Mode-probe hardening (T-05): re-decide the stream mode while the first
+    /// datagrams contradict the initial guess, and drop datagrams that do not
+    /// look like MPEG-TS instead of splicing them into the output. `false`
+    /// restores the historical behaviour (first datagram wins, forward
+    /// everything) for streams that need it.
+    pub strict_ts_probe: bool,
 }
 
 impl ChannelCfg {
@@ -121,6 +127,7 @@ impl ChannelCfg {
             // a 2-fd pipe.
             max_channels: 32,
             max_subscriptions: 128,
+            strict_ts_probe: true,
         }
     }
 }
@@ -192,6 +199,64 @@ impl ChannelMode {
 /// no-data window (3 polls × 2 s), so `/api/diag` shows the problem at
 /// roughly the same moment the watchdog acts.
 const VERDICT_STALLED_AFTER: Duration = Duration::from_secs(6);
+
+/// MPEG-TS packet size and sync byte (what a player's demuxer depends on).
+const TS_PACKET_SIZE: usize = 188;
+const TS_SYNC_BYTE: u8 = 0x47;
+
+/// Datagrams inspected before the stream mode is frozen (T-05). One odd packet
+/// must not lock a session into the wrong mode, so the decision stays
+/// provisional for this many datagrams.
+const MODE_PROBE_DATAGRAMS: u32 = 16;
+/// Contradicting datagrams required to re-decide the mode during the probe
+/// window (a single stray datagram is not enough).
+const MODE_PROBE_SWITCH_VOTES: u32 = 4;
+
+/// Does `payload` look like MPEG-TS? Mirrors what rtp2httpd checks before
+/// accepting a bare-TS datagram: 188-byte alignment plus the 0x47 sync byte at
+/// the start and at up to three successive packet boundaries.
+fn looks_like_mpegts(payload: &[u8]) -> bool {
+    if payload.len() < TS_PACKET_SIZE || payload[0] != TS_SYNC_BYTE {
+        return false;
+    }
+    if payload.len() % TS_PACKET_SIZE != 0 {
+        return false;
+    }
+    let mut checked = 0;
+    let mut offset = 0;
+    while offset + TS_PACKET_SIZE <= payload.len() && checked < 3 {
+        if payload[offset] != TS_SYNC_BYTE {
+            return false;
+        }
+        checked += 1;
+        offset += TS_PACKET_SIZE;
+    }
+    true
+}
+
+/// Classify one datagram: the mode it votes for plus the payload range when the
+/// datagram is RTP.
+///
+/// Content first (RTP whose payload is MPEG-TS → `Rtp`; a datagram that itself
+/// looks like MPEG-TS → `RawTs`), then the historical first-byte heuristic as a
+/// fallback so exotic streams keep behaving exactly as before: the RTP v2 bit
+/// means "strip", anything else means "raw".
+fn classify_datagram(data: &[u8]) -> (ChannelMode, Option<(usize, usize)>) {
+    let rtp = rtp_payload(data).filter(|(s, e)| e > s);
+    if let Some((s, e)) = rtp {
+        if looks_like_mpegts(&data[s..e]) {
+            return (ChannelMode::Rtp, Some((s, e)));
+        }
+    }
+    if looks_like_mpegts(data) {
+        return (ChannelMode::RawTs, None);
+    }
+    if !data.is_empty() && (data[0] & 0xC0) == 0x80 {
+        (ChannelMode::Rtp, rtp)
+    } else {
+        (ChannelMode::RawTs, None)
+    }
+}
 
 /// Map channel lifecycle + last-data recency to the shared verdict vocabulary.
 fn verdict_of(lifecycle: Lifecycle, last_data_at: Option<Instant>, now: Instant) -> &'static str {
@@ -270,6 +335,10 @@ struct ChannelState {
     /// Reason attached to the current non-streaming state (e.g. why the
     /// channel is draining). Reserved/optional — nothing depends on it yet.
     last_reason: Option<String>,
+    /// Mode re-decisions during the probe window (T-05 diagnostics).
+    mode_switches_total: u64,
+    /// Datagrams dropped because they did not look like MPEG-TS / RTP (T-05).
+    probe_drops_total: u64,
 }
 
 struct Subscriber {
@@ -408,6 +477,12 @@ pub struct ChannelSnapshot {
     pub last_data_secs_ago: Option<u64>,
     /// Why the channel is in its current state (nullable, best-effort).
     pub last_reason: Option<String>,
+    /// Mode re-decisions during the probe window (T-05). Non-zero means the
+    /// first datagram did not represent the stream; a growing value is worth
+    /// investigating at the source.
+    pub mode_switches_total: u64,
+    /// Datagrams dropped because they did not look like MPEG-TS / RTP (T-05).
+    pub probe_drops_total: u64,
 }
 
 /// Diagnostics view of the whole registry.
@@ -584,6 +659,8 @@ impl ChannelRegistry {
                     .last_data_at
                     .map(|at| now.duration_since(at).as_secs()),
                 last_reason: st.last_reason.clone(),
+                mode_switches_total: st.mode_switches_total,
+                probe_drops_total: st.probe_drops_total,
             });
         }
         RegistrySnapshot {
@@ -1112,6 +1189,15 @@ fn channel_rx_loop_inner(channel: &Arc<Channel>) {
         msgv.push(unsafe { std::mem::zeroed() });
     }
     let mut mode = ChannelMode::Unknown;
+    // Mode-probe bookkeeping (T-05): while `probe_left > 0` contradicting
+    // datagrams can still re-decide the mode; after that it is frozen.
+    let strict_ts_probe = channel.cfg.strict_ts_probe;
+    let mut probe_left: u32 = if strict_ts_probe { MODE_PROBE_DATAGRAMS } else { 0 };
+    let mut probe_votes: u32 = 0;
+    // Diagnostics accumulated locally, folded into the channel state under the
+    // existing per-datagram lock (no extra lock, no extra allocation).
+    let mut mode_switches: u64 = 0;
+    let mut probe_drops: u64 = 0;
     // Stale-join refresh bookkeeping (see JOIN_REFRESH_INTERVAL above).
     let mut refresh_attempts: u32 = 0;
     let mut refresh_deadline = Instant::now() + JOIN_REFRESH_INTERVAL;
@@ -1325,22 +1411,53 @@ fn channel_rx_loop_inner(channel: &Arc<Channel>) {
             let off = i * RX_SLOT_LEN;
             let data = &batch_buf[off..off + n];
 
-            // Classify the stream on the first datagram.
+            // Classify the stream (T-05). The first datagram decides as before,
+            // but the mode is only *provisional* for the first
+            // `MODE_PROBE_DATAGRAMS` datagrams: contradicting datagrams can
+            // re-decide it, so one odd packet (a stray datagram, a mixed RTCP
+            // packet, a mid-frame join) can no longer lock the whole session
+            // into the wrong mode. After the probe window the mode is frozen.
+            let (vote, payload_range) = classify_datagram(data);
             if mode == ChannelMode::Unknown {
-                mode = if (data[0] & 0xC0) == 0x80 {
-                    ChannelMode::Rtp
+                mode = vote;
+                info!(
+                    "channel {}:{} stream mode = {:?}",
+                    key.mcast_ip, key.port, mode
+                );
+            } else if probe_left > 0 {
+                if vote != mode {
+                    probe_votes += 1;
+                    if probe_votes >= MODE_PROBE_SWITCH_VOTES {
+                        info!(
+                            "channel {}:{} stream mode re-decided {:?} → {:?} ({} contradicting datagrams while probing)",
+                            key.mcast_ip, key.port, mode, vote, probe_votes
+                        );
+                        mode = vote;
+                        probe_votes = 0;
+                        mode_switches += 1;
+                    }
                 } else {
-                    ChannelMode::RawTs
-                };
-                info!("channel {}:{} stream mode = {:?}", key.mcast_ip, key.port, mode);
+                    probe_votes = 0;
+                }
+                probe_left -= 1;
             }
 
             // Produce the frame that subscribers receive (RTP header stripped).
+            // With `strict_ts_probe` on, a datagram that does not look like
+            // MPEG-TS is dropped instead of being spliced into the output — the
+            // 188-byte alignment of the client stream is what a player depends
+            // on, so garbage is worse than a gap.
             let frame: &[u8] = if mode == ChannelMode::Rtp {
-                match rtp_payload(data) {
+                match payload_range.or_else(|| rtp_payload(data)) {
                     Some((s, e)) if e > s => &data[s..e],
-                    _ => continue, // malformed RTP datagram
+                    _ => {
+                        probe_drops += 1;
+                        continue; // malformed RTP datagram
+                    }
                 }
+            } else if strict_ts_probe && !looks_like_mpegts(data) {
+                probe_drops += 1;
+                continue;
             } else {
                 data
             };
@@ -1357,6 +1474,10 @@ fn channel_rx_loop_inner(channel: &Arc<Channel>) {
                 st.mode = mode;
                 st.packets_total = st.packets_total.saturating_add(1);
                 st.bytes_total = st.bytes_total.saturating_add(frame.len() as u64);
+                st.mode_switches_total = st.mode_switches_total.saturating_add(mode_switches);
+                st.probe_drops_total = st.probe_drops_total.saturating_add(probe_drops);
+                mode_switches = 0;
+                probe_drops = 0;
                 // Recency for the source-plane `verdict` field (T-00); one
                 // Instant store per forwarded datagram, no extra syscall.
                 st.last_data_at = Some(now);
@@ -1560,6 +1681,8 @@ impl Channel {
                 dropped_subs_total: 0,
                 last_data_at: None,
                 last_reason: None,
+                mode_switches_total: 0,
+                probe_drops_total: 0,
             }),
             state_cond: Condvar::new(),
             stop: AtomicBool::new(false),
@@ -1857,6 +1980,8 @@ mod tests {
             dropped_subs_total: 0,
             last_data_at: None,
             last_reason: None,
+            mode_switches_total: 0,
+            probe_drops_total: 0,
         }
     }
 
@@ -1952,5 +2077,75 @@ mod tests {
         // Join still in flight (no fd yet) and already torn down: no session.
         assert_eq!(upstream_sessions_of(Lifecycle::Joining, false), 0);
         assert_eq!(upstream_sessions_of(Lifecycle::Dying, true), 0);
+    }
+
+    // --- T-05: content-validated mode probe ------------------------------
+
+    fn bare_ts(packets: usize) -> Vec<u8> {
+        let mut v = vec![0u8; packets * TS_PACKET_SIZE];
+        for p in 0..packets {
+            v[p * TS_PACKET_SIZE] = TS_SYNC_BYTE;
+        }
+        v
+    }
+
+    fn rtp_wrapped_ts(packets: usize) -> Vec<u8> {
+        let mut v = vec![0u8; 12 + packets * TS_PACKET_SIZE];
+        v[0] = 0x80; // RTP v2, no CSRC/ext/padding
+        for p in 0..packets {
+            v[12 + p * TS_PACKET_SIZE] = TS_SYNC_BYTE;
+        }
+        v
+    }
+
+    #[test]
+    fn looks_like_mpegts_checks_alignment_and_sync_bytes() {
+        assert!(looks_like_mpegts(&bare_ts(7)));
+        assert!(looks_like_mpegts(&bare_ts(1)));
+        // Not 188-aligned → reject (a player's demuxer would desync).
+        let mut short = bare_ts(2);
+        short.truncate(200);
+        assert!(!looks_like_mpegts(&short));
+        // No sync byte at the start → reject.
+        let mut bad = bare_ts(3);
+        bad[0] = 0x00;
+        assert!(!looks_like_mpegts(&bad));
+        // Sync byte lost mid-datagram → reject (sampling catches it).
+        let mut mid = bare_ts(3);
+        mid[TS_PACKET_SIZE] = 0x12;
+        assert!(!looks_like_mpegts(&mid));
+        // Too small to be a packet.
+        assert!(!looks_like_mpegts(&[TS_SYNC_BYTE; 16]));
+        assert!(!looks_like_mpegts(&[]));
+    }
+
+    #[test]
+    fn classify_prefers_content_over_first_byte() {
+        // Bare TS → RawTs, no strip range.
+        assert_eq!(classify_datagram(&bare_ts(7)).0, ChannelMode::RawTs);
+        // RTP carrying TS → Rtp with the payload range after the 12-byte header.
+        let pkt = rtp_wrapped_ts(7);
+        let (mode, range) = classify_datagram(&pkt);
+        assert_eq!(mode, ChannelMode::Rtp);
+        assert_eq!(range, Some((12, pkt.len())));
+    }
+
+    /// The regression the probe exists for: a first datagram that is *not*
+    /// representative must not lock the session into the wrong mode forever.
+    #[test]
+    fn classify_detects_mismatched_leading_datagram() {
+        // A stray non-TS datagram (e.g. an RTCP-looking packet: v2 bit set but
+        // the payload is not MPEG-TS) still falls back to the historical
+        // heuristic — RTP v2 bit → strip — so behaviour for exotic streams is
+        // unchanged…
+        let mut stray = vec![0x80u8; 64];
+        stray[1] = 200; // RTCP SR payload type
+        assert_eq!(classify_datagram(&stray).0, ChannelMode::Rtp);
+        // …while the following real TS datagrams vote RawTs, which is what lets
+        // the warmup window re-decide the mode.
+        assert_eq!(classify_datagram(&bare_ts(7)).0, ChannelMode::RawTs);
+        assert_eq!(classify_datagram(&rtp_wrapped_ts(7)).0, ChannelMode::Rtp);
+        // Threshold sanity: a couple of contradicting datagrams are not enough.
+        assert!(MODE_PROBE_SWITCH_VOTES >= 2 && MODE_PROBE_SWITCH_VOTES <= MODE_PROBE_DATAGRAMS);
     }
 }
