@@ -264,8 +264,9 @@ jitter_buffer_watchdog_ms = 40
 | POST | `/api/channels/:id/switch` | 切换源 |
 | GET | `/api/epg/match?name=xxx` | EPG 台标匹配（当前仅返回归一化结果） |
 | WS | `/ws` | WebSocket 实时监控 |
-| GET | `/stream/:id` | 按频道 active 源取流：rtp:// 经共享组播注册表（ChannelRegistry）取流、登记 /status 与看门狗；rtsp/http 302 到引擎代理；https 直连 |
-| GET | `/rtp/:addr` | 免数据库直连 RTP 组播代理，如 `/rtp/239.77.0.119:5146`（front server 处理并登记 /status；漏分类的绝对形式等请求由 axum `/rtp/*addr` 兜底，同样走注册表登记） |
+| GET | `/stream/:id` | 按频道 active 源取流：`rtp://` 与 `udp://`（同义）经共享组播注册表（ChannelRegistry）取流、登记 /status 与看门狗；rtsp/http 302 到引擎代理；https 直连 |
+| GET | `/rtp/:addr` | 免数据库直连组播代理，如 `/rtp/239.77.0.119:5146`（front server 处理并登记 /status；漏分类的绝对形式等请求由 axum `/rtp/*addr` 兜底，同样走注册表登记） |
+| GET | `/udp/:addr` | **udpxy 兼容别名**，与 `/rtp/` 完全等价（来源既可用 `rtp://` 也可用 `udp://`；RTP 封装与裸 TS 由收包自动判定，与 URL 写法无关） |
 
 ## 许可证
 

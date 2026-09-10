@@ -226,15 +226,19 @@ fn handle_client(
     };
     let line = request_line(&head);
 
-    // --- 2. /rtp/<ip:port> (and the /live/<ip:port> alias) -> shared stream --
+    // --- 2. /rtp/<ip:port> (and the /udp/ + /live/<ip:port> aliases) --------
     // Accept the stream marker wherever it appears in the (normalized) request
     // target. Browsers always send origin-form, but some proxies/extension
     // stacks rewrite the request line (absolute-form or extra prefixes);
     // classification must never fall through to axum, which has no /rtp route
     // and answers 404 — that is what the console player observed. /live/ is an
     // identical alias used by the console to sidestep browser rules that block
-    // URLs containing "/rtp/"; both register the same ChannelRegistry view.
-    let stream_markers: [&str; 2] = ["/rtp/", "/live/"];
+    // URLs containing "/rtp/"; **/udp/ is the udpxy-compatible spelling**
+    // (udpxy and rtp2httpd treat `/udp/` and `/rtp/` as exactly the same
+    // thing), so existing udpxy playlists work against the engine unchanged.
+    // All three register the same ChannelRegistry view and the payload is
+    // classified per datagram (RTP vs bare TS), never by the URL.
+    let stream_markers: [&str; 3] = ["/rtp/", "/udp/", "/live/"];
     let target = origin_form_path(line.split_whitespace().nth(1).unwrap_or(""));
 
     // Per-request routing log. Polling/static GET traffic (dashboard

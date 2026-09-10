@@ -892,15 +892,21 @@ pub async fn stream_channel(
     };
 
     match scheme.as_str() {
-        // Multicast: subscribe through the shared front ChannelRegistry (one
-        // IGMP join per group; registered on /status and under the no-data
-        // watchdog) instead of joining a private UDP socket that would be
-        // invisible to diagnostics.
-        "rtp" => {
+        // Multicast/group address: subscribe through the shared front
+        // ChannelRegistry (one IGMP join per group; registered on /status and
+        // under the no-data watchdog) instead of joining a private UDP socket
+        // that would be invisible to diagnostics.
+        //
+        // `udp://` is accepted as an exact synonym of `rtp://` (udpxy and
+        // rtp2httpd treat `/udp/` and `/rtp/` alike, and operator playlists use
+        // both spellings). The scheme says *nothing* about encapsulation: the
+        // rx thread classifies each datagram (RTP v2 vs bare TS), so a source
+        // written as udp:// that actually carries RTP works, and vice versa.
+        "rtp" | "udp" => {
             let addr = parse_multicast_addr(&active_url).ok_or_else(|| {
                 ApiResponse::<Value>::error_with_status(
                     StatusCode::BAD_REQUEST,
-                    "Invalid rtp:// active source URL",
+                    "Invalid rtp://udp:// source URL (expected scheme://[iface@]<ip>:<port>)",
                 )
             })?;
             // Same join-admission rule as the front server (one active source
@@ -937,13 +943,9 @@ pub async fn stream_channel(
             .header("Location", active_url.as_str())
             .body(axum::body::Body::from(""))
             .unwrap()),
-        "udp" => Err(ApiResponse::<Value>::error_with_status(
-            StatusCode::BAD_REQUEST,
-            "udp:// sources are not proxied; use rtp:// or request /rtp/<ip:port>",
-        )),
         _ => Err(ApiResponse::<Value>::error_with_status(
             StatusCode::BAD_REQUEST,
-            "Unsupported active source scheme",
+            "Unsupported active source scheme (expected rtp:// udp:// rtsp:// http:// https://)",
         )),
     }
 }

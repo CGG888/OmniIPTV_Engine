@@ -260,8 +260,10 @@ fn url_path(u: &str) -> String {
 /// Map one raw upstream source URL to the engine-equivalent outbound URL that
 /// any gateway-reachable client can play.
 ///
-/// `rtp://` multicast sources become `/rtp/<ip:port>` (the engine multicast
-/// proxy). `http://` / `rtsp://` upstreams are normally routed through the
+/// `rtp://` / `udp://` multicast sources become `/rtp/<ip:port>` (the engine
+/// multicast proxy; the two schemes are synonyms and the engine also serves the
+/// udpxy-compatible `/udp/<ip:port>` spelling). `http://` / `rtsp://` upstreams
+/// are normally routed through the
 /// engine's unicast proxy paths (`/http/…`, `/rtsp/…`, the same mapping
 /// `/stream/:id` 302s to) so remote clients can reach LAN-only upstreams. A
 /// source that is **already on this gateway** (same authority as the requested
@@ -272,7 +274,11 @@ fn url_path(u: &str) -> String {
 fn engine_url(raw: &str, base: &str) -> String {
     let t = raw.trim();
     let lower = t.to_ascii_lowercase();
-    if lower.starts_with("rtp://") {
+    // `rtp://` and `udp://` are the same thing for the engine (udpxy/rtp2httpd
+    // treat `/rtp/` and `/udp/` alike, and operator playlists use both
+    // spellings), so both map to the `/rtp/<ip:port>` multicast proxy — the
+    // encapsulation (RTP vs bare TS) is decided per datagram, not by the URL.
+    if lower.starts_with("rtp://") || lower.starts_with("udp://") {
         // rtp://[iface@]ip:port → /rtp/<ip:port> multicast proxy.
         let rest = &t[6..];
         let rest = rest.rsplit('@').next().unwrap_or(rest);
@@ -295,7 +301,13 @@ fn engine_url(raw: &str, base: &str) -> String {
         };
         let media_path = {
             let p = url_path(t);
-            p.starts_with("/rtp/") || p.starts_with("/http/") || p.starts_with("/rtsp/")
+            // `/udp/` is the udpxy-compatible alias of `/rtp/`, so an upstream
+            // that already points at an engine/gateway media route must be
+            // handed through instead of being wrapped again.
+            p.starts_with("/rtp/")
+                || p.starts_with("/udp/")
+                || p.starts_with("/http/")
+                || p.starts_with("/rtsp/")
         };
         if same_origin || media_path {
             return t.to_string();
