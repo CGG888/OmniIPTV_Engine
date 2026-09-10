@@ -17,6 +17,11 @@
 //! - channel-scoped FCC ring buffer (fed by the rx thread in M2)
 //! - a drain window after the last viewer leaves keeps the stream alive so a
 //!   quick re-join hits the cached GOP → fast channel change
+//! - **invariant**: a joined channel always has at least one viewer. Every path
+//!   that can empty the subscriber list starts that drain window
+//!   (`start_drain_if_last_viewer_left`), and the rx thread re-checks the
+//!   invariant on every tick as a safety net, so no unforeseen path can hold an
+//!   IGMP join after its last viewer is gone
 //!
 //! Data plane:
 //! - baseline read is a `recvmmsg` batch (exactly one user-space copy per
@@ -63,6 +68,17 @@ const CHANNEL_SLOT_POLL: Duration = Duration::from_millis(100);
 /// vs. only 8 channels actually delivering data).
 const PROBE_VIEW_LIFETIME: Duration = Duration::from_secs(2);
 const PROBE_DRAIN: Duration = Duration::from_secs(1);
+
+/// A channel observed `Active` with **zero subscribers** for this long is an
+/// orphan: something emptied its subscriber list without starting the drain
+/// window. The rx thread then releases the join itself (orphan guard in
+/// `channel_rx_loop_inner`). Worst case a stale join is held
+/// `ORPHAN_GRACE + PROBE_DRAIN` + one poll tick after the list went empty.
+///
+/// The grace period cannot hit a freshly joined channel: the subscribing
+/// thread attaches its subscriber and cancels any drain under the same state
+/// lock (`subscribe_impl`), so the guard only ever fires on a genuine leak.
+const ORPHAN_GRACE: Duration = Duration::from_secs(1);
 
 /// Only re-issue a stale join while few channels are joined. When hundreds of
 /// channels are joined at once, a channel without data is almost certainly
@@ -245,6 +261,9 @@ pub struct ChannelRegistry {
     join_refreshes_total: AtomicU64,
     /// Failed stale-join re-issues (diagnostics).
     join_refresh_failures: AtomicU64,
+    /// Orphan channels whose join the rx thread released itself (diagnostics;
+    /// see [`RegistrySnapshot::orphans_reaped_total`]).
+    orphans_reaped_total: AtomicU64,
 }
 
 /// A client's handle on a channel.
@@ -316,6 +335,11 @@ pub struct RegistrySnapshot {
     pub join_refreshes_total: u64,
     /// Failed stale-join re-issues.
     pub join_refresh_failures: u64,
+    /// Orphan channels (Active with zero subscribers) whose join the rx thread
+    /// had to release itself — i.e. drains that some path failed to start.
+    /// Expected to stay 0; a growing value means a subscriber-removal path is
+    /// missing its `Active → Draining` transition.
+    pub orphans_reaped_total: u64,
     pub channels: Vec<ChannelSnapshot>,
 }
 
@@ -333,6 +357,7 @@ impl ChannelRegistry {
             shed_total: AtomicUsize::new(0),
             join_refreshes_total: AtomicU64::new(0),
             join_refresh_failures: AtomicU64::new(0),
+            orphans_reaped_total: AtomicU64::new(0),
         }
     }
 
@@ -398,11 +423,12 @@ impl ChannelRegistry {
             st.subscribers.retain(|s| s.peer != peer);
             let after = st.subscribers.len();
             // Last viewer left → start the normal drain window.
-            if after != before && after == 0 && st.lifecycle == Lifecycle::Active {
-                st.lifecycle = Lifecycle::Draining;
-                st.drain_until = Some(Instant::now() + Duration::from_millis(
+            if after != before {
+                start_drain_if_last_viewer_left(
+                    &mut *st,
                     ch.leave_delay_ms.load(Ordering::Relaxed),
-                ));
+                    false,
+                );
             }
             (before, after)
         };
@@ -469,6 +495,7 @@ impl ChannelRegistry {
             shed_total: self.shed_total.load(Ordering::Relaxed),
             join_refreshes_total: self.join_refreshes_total.load(Ordering::Relaxed),
             join_refresh_failures: self.join_refresh_failures.load(Ordering::Relaxed),
+            orphans_reaped_total: self.orphans_reaped_total.load(Ordering::Relaxed),
             channels: snaps,
         }
     }
@@ -853,6 +880,48 @@ fn evict_and_finish(channel: &Arc<Channel>, reason: &str) {
     }
 }
 
+/// The single place that turns "this channel has no viewers left" into the
+/// `Active → Draining` transition. Caller holds the state lock; returns `true`
+/// when a drain window was started.
+///
+/// Two paths remove subscribers on their own: `Channel::remove_subscriber`
+/// (a `Subscription` drop — the TCP session ending — and `kick_peer`) and the
+/// rx thread's slow/dead-subscriber reaper in `channel_rx_loop_inner`. The
+/// reaper once removed the entry and decremented the counters *without*
+/// starting the drain, so a channel whose last subscriber was reaped there
+/// stayed `Active` with zero subscribers forever: the UDP fd stayed open (the
+/// kernel never sent IGMP leave), the rx thread kept polling, and the entry was
+/// immune to channel-cap shedding (`shed_one_draining` only sheds `Draining`
+/// channels) — so the stale join survived until a process restart. In the
+/// field that showed up as "换台后旧频道断不开" (observed once per ~26 zaps, and
+/// the leaked join held on for 3m42s until the next restart).
+///
+/// `probe` marks a connection that lived < `PROBE_VIEW_LIFETIME` (channel-list
+/// probe / wall tile): it only gets the short `PROBE_DRAIN` window so a
+/// scanning player cannot pile up hundreds of concurrent IGMP joins, which
+/// collides with the ONT's concurrent-multicast limit.
+fn start_drain_if_last_viewer_left(
+    st: &mut ChannelState,
+    leave_delay_ms: u64,
+    probe: bool,
+) -> bool {
+    if !st.subscribers.is_empty() || st.lifecycle != Lifecycle::Active {
+        return false;
+    }
+    st.lifecycle = Lifecycle::Draining;
+    // Read the live knob at drain-start so a runtime change (web console save)
+    // applies to the very next viewer leave.
+    st.drain_until = Some(
+        Instant::now()
+            + if probe {
+                PROBE_DRAIN
+            } else {
+                Duration::from_millis(leave_delay_ms)
+            },
+    );
+    true
+}
+
 /// Called by the rx thread when a fatal error occurs (poll/recv). Unlike the
 /// drain path, this one does its own full state teardown.
 fn channel_finish(channel: &Arc<Channel>, reason: &str) {
@@ -941,6 +1010,10 @@ fn channel_rx_loop_inner(channel: &Arc<Channel>) {
     // Stale-join refresh bookkeeping (see JOIN_REFRESH_INTERVAL above).
     let mut refresh_attempts: u32 = 0;
     let mut refresh_deadline = Instant::now() + JOIN_REFRESH_INTERVAL;
+    // Orphan-guard bookkeeping: when this channel was last observed `Active`
+    // with zero subscribers (see the lifecycle check below). Re-armed as soon
+    // as the channel is seen Active with viewers again.
+    let mut empty_since: Option<Instant> = None;
 
     loop {
         if channel.stop.load(Ordering::Relaxed) {
@@ -994,7 +1067,44 @@ fn channel_rx_loop_inner(channel: &Arc<Channel>) {
                     drop(st);
                     return;
                 }
-                _ => {}
+                Lifecycle::Active => {
+                    // Orphan guard (safety net): `Active` with zero subscribers
+                    // is an invalid state — no path may leave a joined channel
+                    // without a viewer. The root-cause fix is that every
+                    // subscriber-removal path starts the drain window via
+                    // `start_drain_if_last_viewer_left`; this re-check releases
+                    // the join anyway should some future/unknown path (or the
+                    // reap path's own bookkeeping) ever miss it. Starting a
+                    // *drain* (not a teardown) is race-free: a subscribing
+                    // thread that attaches in the meantime flips Draining back
+                    // to Active under this same lock.
+                    if st.subscribers.is_empty() {
+                        let leaked = match empty_since {
+                            None => {
+                                empty_since = Some(Instant::now());
+                                false
+                            }
+                            Some(t) => t.elapsed() >= ORPHAN_GRACE,
+                        };
+                        if leaked {
+                            st.lifecycle = Lifecycle::Draining;
+                            st.drain_until = Some(Instant::now() + PROBE_DRAIN);
+                            if let Some(reg) = channel.registry.upgrade() {
+                                reg.orphans_reaped_total
+                                    .fetch_add(1, Ordering::Relaxed);
+                            }
+                            drop(st);
+                            channel.state_cond.notify_all();
+                            warn!(
+                                "channel {}:{} orphaned (active with 0 subscribers, no drain started); releasing join",
+                                key.mcast_ip, key.port
+                            );
+                        }
+                    } else {
+                        empty_since = None;
+                    }
+                }
+                Lifecycle::Joining => empty_since = None,
             }
         }
 
@@ -1248,11 +1358,30 @@ fn channel_rx_loop_inner(channel: &Arc<Channel>) {
                 }
                 if !dropped.is_empty() {
                     let before = st.subscribers.len();
+                    // A reaped subscriber that lived shorter than
+                    // PROBE_VIEW_LIFETIME is a channel-list probe / wall tile
+                    // (client closed almost immediately), not a viewer: it must
+                    // keep getting the short drain window, otherwise a scan
+                    // storm would hold hundreds of joins.
+                    let probe = st
+                        .subscribers
+                        .iter()
+                        .filter(|s| dropped.contains(&s.id))
+                        .all(|s| s.attached_at.elapsed() < PROBE_VIEW_LIFETIME);
                     st.subscribers.retain(|s| !dropped.contains(&s.id));
                     let after = st.subscribers.len();
                     st.dropped_subs_total = st
                         .dropped_subs_total
                         .saturating_add((before - after) as u64);
+                    // This path empties the channel exactly like the drop path
+                    // does, so it must start the drain window too — omitting it
+                    // left the join held forever (see
+                    // `start_drain_if_last_viewer_left`).
+                    let drain_started = start_drain_if_last_viewer_left(
+                        &mut *st,
+                        channel.leave_delay_ms.load(Ordering::Relaxed),
+                        probe,
+                    );
                     drop(st);
                     // Release the global subscription counter for each reaped sub.
                     if let Some(reg) = channel.registry.upgrade() {
@@ -1263,6 +1392,19 @@ fn channel_rx_loop_inner(channel: &Arc<Channel>) {
                         "channel {}:{} dropped {} slow/dead subscriber(s) ({} → {})",
                         key.mcast_ip, key.port, dropped.len(), before, after
                     );
+                    if drain_started {
+                        info!(
+                            "channel {}:{} draining (last subscriber reaped{}, {} ms)",
+                            key.mcast_ip,
+                            key.port,
+                            if probe { " as probe" } else { " as slow/dead" },
+                            if probe {
+                                PROBE_DRAIN.as_millis()
+                            } else {
+                                channel.leave_delay_ms.load(Ordering::Relaxed) as u128
+                            }
+                        );
+                    }
                 }
             }
         }
@@ -1320,8 +1462,9 @@ impl Channel {
         self.state.lock().unwrap().lifecycle == Lifecycle::Dying
     }
 
-    /// Remove one subscriber; if it was the last, start the drain window.
-    /// Decrements the registry's global subscription counter.
+    /// Remove one subscriber; if it was the last, start the drain window
+    /// (via [`start_drain_if_last_viewer_left`], shared with the rx thread's
+    /// reap path). Decrements the registry's global subscription counter.
     ///
     /// Short-lived (probe) connections release the IGMP join after 1 s so a
     /// player scanning hundreds of channels does not hold hundreds of joins
@@ -1340,16 +1483,13 @@ impl Channel {
                 .unwrap_or(false);
             st.subscribers.retain(|s| s.id != sub_id);
             removed = st.subscribers.len() != before;
-            if removed && st.subscribers.is_empty() && st.lifecycle == Lifecycle::Active {
-                st.lifecycle = Lifecycle::Draining;
-                let window = if probe {
-                    PROBE_DRAIN
-                } else {
-                    // Read the live knob at drain-start so a runtime change
-                    // (web console save) applies to the very next viewer leave.
-                    Duration::from_millis(self.leave_delay_ms.load(Ordering::Relaxed))
-                };
-                st.drain_until = Some(Instant::now() + window);
+            if removed
+                && start_drain_if_last_viewer_left(
+                    &mut *st,
+                    self.leave_delay_ms.load(Ordering::Relaxed),
+                    probe,
+                )
+            {
                 if probe {
                     info!(
                         "channel {}:{} probe left; short drain ({} ms)",
@@ -1589,5 +1729,59 @@ mod tests {
     #[test]
     fn rtp_payload_rejects_non_rtp() {
         assert!(rtp_payload(&[0x47; 188]).is_none());
+    }
+
+    /// The Active → Draining transition is the single guard that keeps the
+    /// "a joined channel always has a viewer" invariant (see
+    /// `start_drain_if_last_viewer_left`): it may only fire from `Active` with
+    /// an empty subscriber list, and never re-arm an in-flight drain.
+    fn empty_state(lifecycle: Lifecycle) -> ChannelState {
+        ChannelState {
+            lifecycle,
+            udp_fd: None,
+            subscribers: Vec::new(),
+            drain_until: None,
+            mode: ChannelMode::Unknown,
+            packets_total: 0,
+            bytes_total: 0,
+            dropped_subs_total: 0,
+        }
+    }
+
+    #[test]
+    fn drain_starts_only_from_active_with_no_viewers() {
+        for lifecycle in [
+            Lifecycle::Joining,
+            Lifecycle::Draining,
+            Lifecycle::Dying,
+        ] {
+            let mut st = empty_state(lifecycle);
+            assert!(
+                !start_drain_if_last_viewer_left(&mut st, 10_000, false),
+                "{:?} must not start a drain",
+                lifecycle
+            );
+            assert_eq!(st.lifecycle, lifecycle);
+            assert!(st.drain_until.is_none());
+        }
+
+        let mut st = empty_state(Lifecycle::Active);
+        assert!(start_drain_if_last_viewer_left(&mut st, 10_000, false));
+        assert_eq!(st.lifecycle, Lifecycle::Draining);
+        let window = st.drain_until.unwrap().saturating_duration_since(Instant::now());
+        assert!(window > Duration::from_secs(9) && window <= Duration::from_secs(10));
+    }
+
+    #[test]
+    fn drain_window_is_short_for_probe_connections() {
+        let mut st = empty_state(Lifecycle::Active);
+        assert!(start_drain_if_last_viewer_left(&mut st, 10_000, true));
+        let window = st.drain_until.unwrap().saturating_duration_since(Instant::now());
+        assert!(
+            window <= PROBE_DRAIN,
+            "probe drain must stay short ({} ms), got {:?}",
+            PROBE_DRAIN.as_millis(),
+            window
+        );
     }
 }

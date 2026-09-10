@@ -460,6 +460,7 @@ pub(crate) async fn build_diag(state: &Arc<AppState>) -> Value {
                 "shed_total": streaming.shed_total,
                 "join_refreshes_total": streaming.join_refreshes_total,
                 "join_refresh_failures": streaming.join_refresh_failures,
+                "orphans_reaped_total": streaming.orphans_reaped_total,
             },
             "channels": streaming_channels,
         },

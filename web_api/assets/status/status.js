@@ -438,6 +438,7 @@
     $("cShed").textContent = counters.shed_total || 0;
     $("cRefresh").textContent = counters.join_refreshes_total || 0;
     $("cRefreshFail").textContent = counters.join_refresh_failures || 0;
+    $("cOrphan").textContent = counters.orphans_reaped_total || 0;
     var pol = d.policy || {};
     $("cRedirect").textContent = pol.redirects_total || 0;
     $("cReject").textContent = pol.rejected_no_target_total || 0;
