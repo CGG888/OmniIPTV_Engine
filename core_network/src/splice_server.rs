@@ -721,6 +721,45 @@ fn fcc_prelude(
         }
     }
 
+    // FMT 4 says "the multicast has caught up with what the server has emitted",
+    // *not* "you have forwarded everything": a burst running faster than real
+    // time can leave hundreds of KB queued in our 4 MiB socket buffer. Dropping
+    // that tail cuts a hole in the stream exactly at the switch — the player
+    // then waits for the next I-frame — so forward it first, then terminate.
+    let mut tail_packets = 0u64;
+    if outcome == FccOutcome::Multicast && sess.state() == fcc::State::Multicast {
+        let tail_deadline = Instant::now() + Duration::from_millis(300);
+        loop {
+            if Instant::now() >= tail_deadline {
+                break;
+            }
+            match sess.recv(&mut buf) {
+                Ok(0) => continue,
+                Ok(n) => {
+                    if fcc::is_rtp_media(&buf[..n]) {
+                        let payload = strip_rtp_payload(&buf[..n]);
+                        if !payload.is_empty() {
+                            tail_packets += 1;
+                            if !write_client(tcp_fd, payload) {
+                                outcome = FccOutcome::ClientGone;
+                                break;
+                            }
+                        }
+                    }
+                }
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                Err(_) => break,
+            }
+        }
+        if tail_packets > 0 {
+            info!(
+                "FCC {}:{} forwarded {} queued unicast packets after sync (closing the switch gap)",
+                mcast_ip, mcast_port, tail_packets
+            );
+        }
+    }
+
     // The operator keeps pushing unicast until it is told to stop. The multicast
     // sequence number is not observable here (the pipe carries already-stripped
     // TS), so the termination uses seqn 0 — the protocol's "force" stop bit.

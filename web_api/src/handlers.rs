@@ -1612,39 +1612,139 @@ pub async fn http_proxy(
     // `[network] unicast_interface` pins the egress NIC; without it the kernel
     // routes the request by table (wrong on a multi-homed IPTV gateway).
     let http_iface = state.settings.network.unicast_interface.clone();
-    if let Some(name) = http_iface.as_deref() {
-        tracing::info!("HTTP proxy egress interface: {}", name);
+    let egress = http_iface.as_deref().unwrap_or("default route");
+    if http_iface.is_some() {
+        tracing::info!("HTTP proxy egress interface: {}", egress);
     }
-    let mut origin = upstream::HttpOrigin::connect(host, port, http_iface.as_deref())
+    // Timeouts: a silent server must not hang a player forever. Field logs used
+    // to stop right after "HTTP proxy host:port/…" with no answer at all — that
+    // is exactly what a missing read timeout looks like from the outside.
+    const CONNECT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(8);
+    const RESPONSE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(15);
+
+    let mut origin =
+        match tokio::time::timeout(
+            CONNECT_TIMEOUT,
+            upstream::HttpOrigin::connect(host, port, http_iface.as_deref()),
+        )
         .await
-        .map_err(|e| {
-            ApiResponse::<Value>::error_with_status(
-                StatusCode::BAD_GATEWAY,
-                format!(
-                    "Failed to connect to HTTP upstream {}:{} (egress {}): {}",
+        {
+            Ok(Ok(o)) => o,
+            Ok(Err(e)) => {
+                tracing::warn!(
+                    "HTTP proxy connect failed {}:{} (egress {}): {}",
                     host,
                     port,
-                    http_iface.as_deref().unwrap_or("default route"),
+                    egress,
                     e
-                ),
-            )
-        })?;
+                );
+                return Err(ApiResponse::<Value>::error_with_status(
+                    StatusCode::BAD_GATEWAY,
+                    format!(
+                        "Failed to connect to HTTP upstream {}:{} (egress {}): {}",
+                        host, port, egress, e
+                    ),
+                ));
+            }
+            Err(_) => {
+                tracing::warn!(
+                    "HTTP proxy connect timeout {}:{} (egress {}, {:?})",
+                    host,
+                    port,
+                    egress,
+                    CONNECT_TIMEOUT
+                );
+                return Err(ApiResponse::<Value>::error_with_status(
+                    StatusCode::GATEWAY_TIMEOUT,
+                    format!(
+                        "HTTP upstream {}:{} did not accept a connection within {:?} (egress {})",
+                        host, port, CONNECT_TIMEOUT, egress
+                    ),
+                ));
+            }
+        };
 
-    let head = origin
-        .request("GET", &path_query, &host_port, &upstream_headers)
-        .await
-        .map_err(|e| {
-            ApiResponse::<Value>::error_with_status(
+    let head = match tokio::time::timeout(
+        RESPONSE_TIMEOUT,
+        origin.request("GET", &path_query, &host_port, &upstream_headers),
+    )
+    .await
+    {
+        Ok(Ok(h)) => h,
+        Ok(Err(e)) => {
+            tracing::warn!(
+                "HTTP proxy request failed {}:{}{} (egress {}): {}",
+                host,
+                port,
+                path_query,
+                egress,
+                e
+            );
+            return Err(ApiResponse::<Value>::error_with_status(
                 StatusCode::BAD_GATEWAY,
                 format!("Upstream request failed: {}", e),
-            )
-        })?;
+            ));
+        }
+        Err(_) => {
+            tracing::warn!(
+                "HTTP proxy no response within {:?} from {}:{}{} (egress {})",
+                RESPONSE_TIMEOUT,
+                host,
+                port,
+                path_query,
+                egress
+            );
+            return Err(ApiResponse::<Value>::error_with_status(
+                StatusCode::GATEWAY_TIMEOUT,
+                format!(
+                    "HTTP upstream {}:{} sent no response within {:?} (egress {})",
+                    host, port, RESPONSE_TIMEOUT, egress
+                ),
+            ));
+        }
+    };
 
     let content_type = head.content_type().map(|s| s.to_string());
+    // One line per upstream answer: without it a failing channel is a silent
+    // black box (the old log printed only the outgoing URL).
+    tracing::info!(
+        "HTTP proxy {}:{}{} → {} ({})",
+        host,
+        port,
+        path_query,
+        head.status,
+        content_type.as_deref().unwrap_or("-")
+    );
+
+    // Redirects are relayed **before** playlist handling: a 3xx answer to a
+    // `.m3u8` URL has an empty body, and the playlist branch rebuilds the
+    // response without the upstream headers — including `Location` — which left
+    // the player with nothing to follow. The Location is rewritten to come back
+    // through this proxy: the operator's host is unreachable from the player's
+    // LAN, so handing it out verbatim fails the channel.
+    if (300..400).contains(&head.status) {
+        if let Some(loc) = head.header("location") {
+            let rewritten = rewrite_redirect_location(loc, &host_port);
+            tracing::info!(
+                "HTTP proxy {}:{} redirect {} → {}",
+                host,
+                port,
+                loc,
+                rewritten
+            );
+            return Ok(axum::response::Response::builder()
+                .status(StatusCode::from_u16(head.status).unwrap_or(StatusCode::FOUND))
+                .header("Location", rewritten)
+                .header("Cache-Control", "no-cache")
+                .body(axum::body::Body::empty())
+                .unwrap());
+        }
+    }
 
     // --- HLS playlist: buffer, de-chunk, rewrite ---------------------------
     if upstream::is_manifest(&path, content_type.as_deref()) {
         let raw = origin.read_body(&head).await.map_err(|e| {
+            tracing::warn!("HTTP proxy playlist read failed {}:{}{}: {}", host, port, path_query, e);
             ApiResponse::<Value>::error_with_status(
                 StatusCode::BAD_GATEWAY,
                 format!("Failed to read upstream playlist: {}", e),
@@ -1663,8 +1763,9 @@ pub async fn http_proxy(
         let text = String::from_utf8_lossy(&raw).to_string();
         let rewritten = upstream::rewrite_manifest(&text, &host_port);
         let bytes = Bytes::from(rewritten.into_bytes());
-        tracing::debug!(
-            "HTTP proxy rewrote playlist {} ({} -> {} bytes)",
+        tracing::info!(
+            "HTTP proxy rewrote playlist {}:{} ({} -> {} bytes)",
+            host_port,
             path,
             raw.len(),
             bytes.len()
@@ -1709,6 +1810,28 @@ pub async fn http_proxy(
     Ok(builder
         .body(stream_http_body(tcp, leftover, content_length))
         .unwrap())
+}
+
+/// Rewrite an upstream redirect (`Location`) so the player comes back through
+/// this proxy instead of trying to reach an IPTV-only address itself.
+///
+/// `/http/*` relays statuses verbatim (T-07), which is right for playlists and
+/// segments but wrong for `3xx`: an operator `Location` is unreachable from the
+/// player's LAN, so the channel never starts. `https://` targets and odd shapes
+/// are handed through unchanged (the engine has no TLS proxy).
+fn rewrite_redirect_location(location: &str, upstream_authority: &str) -> String {
+    let t = location.trim();
+    let lower = t.to_ascii_lowercase();
+    if let Some(rest) = lower
+        .starts_with("http://")
+        .then(|| &t["http://".len()..])
+    {
+        return format!("/http/{}", rest);
+    }
+    if t.starts_with('/') {
+        return format!("/http/{}{}", upstream_authority, t);
+    }
+    t.to_string()
 }
 
 /// Stream an upstream body to the client: already-read bytes first, then the
@@ -4189,5 +4312,32 @@ mod upstream_forward_headers_tests {
     fn header_values_cannot_inject_a_new_line() {
         assert_eq!(sanitize_header_value("a\r\nX-Evil: 1"), "a  X-Evil: 1");
         assert_eq!(sanitize_header_value("  v  "), "v");
+    }
+
+    #[test]
+    fn upstream_redirects_come_back_through_the_proxy() {
+        // Absolute operator URL → engine path (the player cannot reach the
+        // operator's network, so handing this out verbatim breaks the channel).
+        assert_eq!(
+            rewrite_redirect_location(
+                "http://124.232.231.172:8089/000000002000/index.m3u8?x=1",
+                "124.232.231.172:8089"
+            ),
+            "/http/124.232.231.172:8089/000000002000/index.m3u8?x=1"
+        );
+        // Root-relative Location keeps the upstream authority.
+        assert_eq!(
+            rewrite_redirect_location("/other/index.m3u8", "10.0.0.5:8080"),
+            "/http/10.0.0.5:8080/other/index.m3u8"
+        );
+        // https:// and odd shapes are handed through (no TLS proxy exists).
+        assert_eq!(
+            rewrite_redirect_location("https://cdn.example/x.ts", "10.0.0.5:8080"),
+            "https://cdn.example/x.ts"
+        );
+        assert_eq!(
+            rewrite_redirect_location("segment1.ts", "10.0.0.5:8080"),
+            "segment1.ts"
+        );
     }
 }
