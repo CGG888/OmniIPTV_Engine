@@ -1694,6 +1694,7 @@ dependencies = [
  "rust-embed",
  "serde",
  "serde_json",
+ "socket2",
  "sqlx",
  "thiserror 1.0.69",
  "tokio",

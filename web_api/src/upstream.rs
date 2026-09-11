@@ -71,6 +71,76 @@ impl HttpReply {
 /// `[network] upstream_user_agent` override supplies one.
 pub const DEFAULT_USER_AGENT: &str = "OmniIPTV-Engine/1.0";
 
+/// TCP connect with an optional **egress interface** pin.
+///
+/// `iface` is `[network] unicast_interface`. Without it the kernel picks the
+/// egress from the routing table, which is wrong on a multi-homed IPTV
+/// gateway: a request to the operator's unicast server leaves through the
+/// default route (WAN), and the operator only answers clients inside its own
+/// network — so **both** live unicast and catch-up fail (catch-up is the same
+/// `/http/*` path with `playseek`/`starttime` in the query).
+///
+/// Pinning is `SO_BINDTODEVICE` (needs root / `CAP_NET_RAW` — how the engine
+/// runs on OpenWrt), falling back to binding the interface's own IPv4 address
+/// when that is not permitted. `None` keeps the historical behaviour.
+pub async fn connect_tcp(host: &str, port: u16, iface: Option<&str>) -> io::Result<TcpStream> {
+    let Some(iface) = iface.map(str::trim).filter(|s| !s.is_empty()) else {
+        return TcpStream::connect((host, port)).await;
+    };
+    let addrs: Vec<std::net::SocketAddr> = tokio::net::lookup_host((host, port)).await?.collect();
+    let mut last: Option<io::Error> = None;
+    for addr in addrs {
+        match connect_bound(addr, iface).await {
+            Ok(s) => return Ok(s),
+            Err(e) => last = Some(e),
+        }
+    }
+    Err(last.unwrap_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::AddrNotAvailable,
+            format!("no usable address for {host}:{port}"),
+        )
+    }))
+}
+
+#[cfg(target_os = "linux")]
+async fn connect_bound(addr: std::net::SocketAddr, iface: &str) -> io::Result<TcpStream> {
+    use socket2::{Domain, Protocol, Socket, Type};
+
+    let socket = Socket::new(Domain::for_address(addr), Type::STREAM, Some(Protocol::TCP))?;
+    if let Err(e) = socket.bind_device(Some(iface.as_bytes())) {
+        // Unprivileged fallback: bind the interface's own address, which pins
+        // the egress just as well as long as the interface has an IPv4.
+        let ip = crate::net_ifaces::ipv4_of(iface).ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                format!("cannot bind to interface '{iface}' ({e}) and it has no IPv4 address"),
+            )
+        })?;
+        socket.bind(&std::net::SocketAddr::new(ip.into(), 0).into())?;
+    }
+    socket.set_nonblocking(true)?;
+    match socket.connect(&addr.into()) {
+        Ok(()) => {}
+        Err(e) if e.raw_os_error() == Some(libc::EINPROGRESS) => {}
+        Err(e) => return Err(e),
+    }
+    let stream = TcpStream::from_std(socket.into())?;
+    // A non-blocking connect only *starts* here: wait for it to settle and
+    // surface the real error (refused / unreachable / no route) instead of
+    // handing back a half-open socket the caller will read EOF from.
+    stream.writable().await?;
+    if let Some(e) = stream.take_error()? {
+        return Err(e);
+    }
+    Ok(stream)
+}
+
+#[cfg(not(target_os = "linux"))]
+async fn connect_bound(addr: std::net::SocketAddr, _iface: &str) -> io::Result<TcpStream> {
+    TcpStream::connect(addr).await
+}
+
 /// A TCP connection to an HTTP origin plus its read buffer. The buffer is kept
 /// between calls so bytes that arrive prematurely are never lost.
 pub struct HttpOrigin {
@@ -79,8 +149,9 @@ pub struct HttpOrigin {
 }
 
 impl HttpOrigin {
-    pub async fn connect(host: &str, port: u16) -> io::Result<Self> {
-        let tcp = TcpStream::connect((host, port)).await?;
+    /// `iface` = `[network] unicast_interface` (see [`connect_tcp`]).
+    pub async fn connect(host: &str, port: u16, iface: Option<&str>) -> io::Result<Self> {
+        let tcp = connect_tcp(host, port, iface).await?;
         tcp.set_nodelay(true).ok();
         Ok(Self {
             tcp,
@@ -311,8 +382,9 @@ pub struct RtspClient {
 }
 
 impl RtspClient {
-    pub async fn connect(host: &str, port: u16) -> io::Result<Self> {
-        let tcp = TcpStream::connect((host, port)).await?;
+    /// `iface` = `[network] unicast_interface` (see [`connect_tcp`]).
+    pub async fn connect(host: &str, port: u16, iface: Option<&str>) -> io::Result<Self> {
+        let tcp = connect_tcp(host, port, iface).await?;
         tcp.set_nodelay(true).ok();
         Ok(Self {
             tcp,

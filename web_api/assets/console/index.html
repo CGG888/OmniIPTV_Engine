@@ -350,6 +350,19 @@
         </div>
         <div class="setting" style="border-top:1px solid #1e293b">
           <div>
+            <div class="s-name">单播接口</div>
+            <div class="note">单播 / 回看（HTTP、RTSP 上游）出网用的网卡——一般选 IPTV 专网口。留空 = 按内核路由表走：多网卡环境下请求会从默认路由（WAN）出去，运营商的单播服务器不应答，单播与回看都会连不上。重启生效。</div>
+          </div>
+          <div class="row" style="gap:8px;flex-wrap:wrap">
+            <select id="netIfaceU" title="选择本机单播出网接口；留空 = 保持文件现状"
+              style="max-width:320px;background:#0b1526;color:#e2e8f0;border:1px solid #334155;border-radius:6px;padding:7px 10px">
+              <option value="">（默认 / 不修改）</option>
+            </select>
+            <span id="netIfaceUHint" class="note">接口列表加载中…</span>
+          </div>
+        </div>
+        <div class="setting" style="border-top:1px solid #1e293b">
+          <div>
             <div class="s-name">IGMP leave 延迟 (ms)</div>
             <div class="note">观众离开后仍保留组播 join 的时长（100–3600000ms，默认 10000）；保存后即时生效，无需重启。</div>
           </div>

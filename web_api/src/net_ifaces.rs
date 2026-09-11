@@ -1,18 +1,17 @@
 //! Host network-interface enumeration (Linux sysfs).
 //!
 //! Provides the interface list shown in the console's server/network editor
-//! so `[network] multicast_interface` can be picked from the interfaces that
-//! actually exist on the device running the engine (the engine and the IGMP
-//! join share the same network namespace, so what sysfs reports is exactly
-//! what `if_nametoindex` will resolve at join time).
+//! so `[network] multicast_interface` / `unicast_interface` can be picked from
+//! the interfaces that actually exist on the device running the engine (the
+//! engine, the IGMP join and the unicast upstream sockets all share the same
+//! network namespace, so what sysfs reports is exactly what `if_nametoindex`
+//! will resolve at join time).
 //!
 //! Data source: `/sys/class/net/<name>/` — directory per interface with
 //! `operstate` (up/down/unknown), `flags` (hex, cf. `struct ifreq` bitmask in
-//! `<linux/if.h>`), `type` (ARPHRD_*). IPv4 presence is detected from
-//! `/proc/net/if_inet6`-free approach: we read `/proc/net/fib_trie` is too
-//! fragile, so we simply report the interface name plus a coarse kind when
-//! determinable; address presence is intentionally omitted (the operator picks
-//! the multicast-facing interface, not by address).
+//! `<linux/if.h>`), `type` (ARPHRD_*). The picker itself chooses by name, so
+//! addresses are not part of the listing; [`ipv4_of`] reads them on demand
+//! (getifaddrs) for the unprivileged egress fallback in `upstream`.
 //!
 //! Non-Linux targets (e.g. local Windows dev) compile fine and report an
 //! empty list with `platform: "unsupported"` — the console then keeps the
@@ -72,6 +71,50 @@ pub fn exists(name: &str) -> bool {
         return true;
     }
     std::path::Path::new("/sys/class/net").join(name).is_dir()
+}
+
+/// First IPv4 address assigned to `name`, if any.
+///
+/// Used as the fallback egress pin for unicast upstream sockets when
+/// `SO_BINDTODEVICE` is not permitted (it needs root / `CAP_NET_RAW`): binding
+/// the interface's own address gives the same egress choice unprivileged.
+/// `None` on non-Linux or when the interface has no IPv4 address.
+#[cfg(target_os = "linux")]
+pub fn ipv4_of(name: &str) -> Option<std::net::Ipv4Addr> {
+    if name.is_empty() {
+        return None;
+    }
+    unsafe {
+        let mut head: *mut libc::ifaddrs = std::ptr::null_mut();
+        if libc::getifaddrs(&mut head) != 0 {
+            return None;
+        }
+        let mut found = None;
+        let mut cur = head;
+        while !cur.is_null() {
+            let ifa = &*cur;
+            if !ifa.ifa_name.is_null() && !ifa.ifa_addr.is_null() {
+                let ifname = std::ffi::CStr::from_ptr(ifa.ifa_name);
+                if ifname.to_bytes() == name.as_bytes()
+                    && (*ifa.ifa_addr).sa_family as i32 == libc::AF_INET
+                {
+                    let sin = &*(ifa.ifa_addr as *const libc::sockaddr_in);
+                    found = Some(std::net::Ipv4Addr::from(u32::from_be(sin.sin_addr.s_addr)));
+                    break;
+                }
+            }
+            cur = ifa.ifa_next;
+        }
+        libc::freeifaddrs(head);
+        found
+    }
+}
+
+/// Non-Linux stub (the engine only serves on Linux; this keeps `cargo check`
+/// on a dev host honest).
+#[cfg(not(target_os = "linux"))]
+pub fn ipv4_of(_name: &str) -> Option<std::net::Ipv4Addr> {
+    None
 }
 
 fn read_iface(name: &str) -> NetIface {

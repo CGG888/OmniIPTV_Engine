@@ -5,19 +5,20 @@
 // 03_netconfig.js - Settings view: server/network structured editor (bind/port, TTL, recv buffer, iface, caps).
 
   // ---------- server/network structured editor (writes config.toml) ----------
-  // Multicast-interface picker: native <select> over GET /api/network/interfaces.
+  // Interface pickers: native <select> over GET /api/network/interfaces.
   // A native select lists every host interface on click — a datalist only
   // suggested matches after typing, which hid all but the pre-filled value.
-  var netIfaceVal = ""; // last known configured/selected value ('' = keep file)
+  // Two of them: multicast ingress (`netIface`) + unicast egress (`netIfaceU`).
+  var netIfaceVals = { netIface: "", netIfaceU: "" }; // id -> configured value ('' = keep file)
   // Last values loaded from disk for the upstream request-header overrides:
   // the form only sends a key that the user actually edited, so saving an
   // untouched box never rewrites (or clears) the file's value.
   var netUpUaLoaded = "";
   var netUpRefLoaded = "";
 
-  function ensureNetIfaceOption(name) {
+  function ensureNetIfaceOption(selId, name) {
     if (!name) return;
-    var sel = $("netIface");
+    var sel = $(selId);
     for (var i = 0; i < sel.options.length; i++) {
       if (sel.options[i].value === name) return;
     }
@@ -29,43 +30,49 @@
     sel.appendChild(o);
   }
 
-  function netIfaceSet(v) {
-    netIfaceVal = v || "";
-    ensureNetIfaceOption(netIfaceVal);
-    $("netIface").value = netIfaceVal;
+  function netIfaceSet(selId, v) {
+    netIfaceVals[selId] = v || "";
+    ensureNetIfaceOption(selId, netIfaceVals[selId]);
+    $(selId).value = netIfaceVals[selId];
   }
 
   function loadNetIfaces() {
-    var hint = $("netIfaceHint");
     fetch("/api/network/interfaces", { cache: "no-store" })
       .then(function (r) { return r.json(); })
       .then(function (j) {
         if (!j || j.success !== true) throw new Error((j && j.error) || "读取失败");
         var d = j.data || {};
-        var sel = $("netIface");
         var list = d.interfaces || [];
-        // Keep the first placeholder option; drop previously filled entries.
-        while (sel.options.length > 1) sel.remove(sel.options.length - 1);
-        list.forEach(function (i) {
-          var o = document.createElement("option");
-          o.value = i.name;
-          o.textContent = i.name + " — " + (i.up ? "up" : "down") +
-            (i.loopback ? " · loopback" : (i.multicast ? " · mcast" : "")) +
-            " · " + (i.kind || "?");
-          sel.appendChild(o);
-        });
+        var hintText;
         if (d.platform === "linux") {
-          hint.textContent = list.length
+          hintText = list.length
             ? list.length + " 个接口可下拉（up/mcast/类型提示）；留空=不修改"
             : "未发现接口（/sys/class/net 不可读？可留空不修改）";
         } else {
-          hint.textContent = "接口枚举不可用（非 Linux）：仅“（默认 / 不修改）”，可直接在配置文件管理中编辑";
+          hintText = "接口枚举不可用（非 Linux）：仅“（默认 / 不修改）”，可直接在配置文件管理中编辑";
         }
-        // Restore the configured/selected value after repopulating.
-        netIfaceSet(netIfaceVal);
+        Object.keys(netIfaceVals).forEach(function (selId) {
+          var sel = $(selId);
+          // Keep the first placeholder option; drop previously filled entries.
+          while (sel.options.length > 1) sel.remove(sel.options.length - 1);
+          list.forEach(function (i) {
+            var o = document.createElement("option");
+            o.value = i.name;
+            o.textContent = i.name + " — " + (i.up ? "up" : "down") +
+              (i.loopback ? " · loopback" : (i.multicast ? " · mcast" : "")) +
+              " · " + (i.kind || "?");
+            sel.appendChild(o);
+          });
+          // Restore the configured/selected value after repopulating.
+          netIfaceSet(selId, netIfaceVals[selId]);
+        });
+        $("netIfaceHint").textContent = hintText;
+        $("netIfaceUHint").textContent = hintText;
       })
       .catch(function () {
-        hint.textContent = "接口列表不可用（可留空不修改，或直接在配置文件管理中编辑）";
+        var t = "接口列表不可用（可留空不修改，或直接在配置文件管理中编辑）";
+        $("netIfaceHint").textContent = t;
+        $("netIfaceUHint").textContent = t;
       });
   }
 
@@ -80,7 +87,8 @@
         $("netPort").value = sv.port != null ? sv.port : "";
         $("netTtl").value = nw.multicast_ttl != null ? nw.multicast_ttl : "";
         $("netRcv").value = nw.multicast_recv_buffer_mb != null ? nw.multicast_recv_buffer_mb : "";
-        netIfaceSet(nw.multicast_interface || "");
+        netIfaceSet("netIface", nw.multicast_interface || "");
+        netIfaceSet("netIfaceU", nw.unicast_interface || "");
         $("netLeave").value = nw.igmp_leave_delay_ms != null ? nw.igmp_leave_delay_ms : "";
         $("netMaxCh").value = nw.max_channels != null ? nw.max_channels : "";
         $("netMaxSub").value = nw.max_subscriptions != null ? nw.max_subscriptions : "";
@@ -118,17 +126,25 @@
     if (!num("netTtl", fields.network, "multicast_ttl")) return;
     if (!num("netRcv", fields.network, "multicast_recv_buffer_mb")) return;
     if (!num("netLeave", fields.network, "igmp_leave_delay_ms")) return;
-    var iface = $("netIface").value.trim();
-    if (iface !== "") {
-      // Options come from the live enumeration; an entry carrying the
-      // "不在当前列表" marker is a config value kept from the file for
-      // round-tripping — the backend re-validates existence before saving.
-      var opt = $("netIface").querySelector('option[value="' + iface + '"]');
+    // Interface pickers: only a non-empty selection is sent (blank = keep the
+    // file as-is). An option carrying the "不在当前列表" marker is a value kept
+    // from the file for round-tripping — the backend re-validates existence.
+    function warnUnknownIface(selId, iface) {
+      var opt = $(selId).querySelector('option[value="' + iface + '"]');
       if (opt && opt.textContent.indexOf("不在当前列表") >= 0) {
         el.className = "result ok";
         el.textContent = "接口 \"" + iface + "\" 不在本机接口列表里，保存时后端会再次校验存在性…";
       }
-      fields.network.multicast_interface = iface;
+    }
+    var mcIface = $("netIface").value.trim();
+    if (mcIface !== "") {
+      warnUnknownIface("netIface", mcIface);
+      fields.network.multicast_interface = mcIface;
+    }
+    var ucIface = $("netIfaceU").value.trim();
+    if (ucIface !== "") {
+      warnUnknownIface("netIfaceU", ucIface);
+      fields.network.unicast_interface = ucIface;
     }
     if (!num("netMaxCh", fields.network, "max_channels")) return;
     if (!num("netMaxSub", fields.network, "max_subscriptions")) return;

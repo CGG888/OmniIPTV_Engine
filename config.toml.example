@@ -46,6 +46,14 @@ multicast_recv_buffer_mb = 16
 # Per-channel "rtp://<iface>@<ip>:<port>" URLs override this.
 multicast_interface = "eth2"
 
+# 【单播 / 回看必须设置】单播上游（HTTP、RTSP）出网用的网卡——多网卡 IPTV 网关上
+# 一定要选 IPTV 专网口，否则内核按路由表把请求从默认路由（WAN）发出去，运营商的
+# 单播服务器只应答专网内的源 IP，表现为：**单播直播与回看（时移）都连不上**。
+# 回看走的是同一条 /http/* 通路（只是 query 带 playseek/starttime），所以一个键
+# 同时决定两者。留空/注释掉 = 按内核路由表（单网卡、或已有策略路由时可用）。
+# 生效时机：进程启动时读取；经控制台「服务器/网络参数」保存后须重启进程。
+unicast_interface = "eth3"
+
 # NOTE（部分未接线）：igmp_version 仅做“v2/v3 合法性”校验，代码中没有
 # 任何 IGMPv3 专用 join（IP_ADD_MEMBERSHIP 为经典 membership），实际使用
 # 版本取决于宿主机内核默认/系统参数；不存在“v3 失败自动回退 v2”逻辑

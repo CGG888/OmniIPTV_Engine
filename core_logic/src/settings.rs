@@ -254,6 +254,16 @@ pub struct NetworkSettings {
     /// `rtp://<iface>@...` prefix. `None` lets the OS choose.
     #[serde(default)]
     pub multicast_interface: Option<String>,
+    /// Interface that **unicast** upstream requests (`/http/*`, `/rtsp/*`, and
+    /// the `/stream/:id` redirect that feeds them) are sent from — the unicast
+    /// counterpart of `multicast_interface`. `None` (default) lets the kernel
+    /// pick the egress interface from the routing table, which is wrong on a
+    /// multi-homed IPTV gateway: a request to an operator's unicast server then
+    /// leaves through the default route (WAN) instead of the IPTV NIC, and the
+    /// operator only answers clients inside its own network. Catch-up/回看 uses
+    /// the same `/http/*` path, so both live unicast and catch-up depend on it.
+    #[serde(default)]
+    pub unicast_interface: Option<String>,
     /// Optional hard cap on concurrent multicast channels (each costs a UDP
     /// fd + rx thread). `None` derives a cap from the process fd limit at
     /// startup (see `core_network::capacity`).
@@ -296,6 +306,9 @@ impl Default for NetworkSettings {
             // None => no explicit interface override (OS picks). The example
             // sets "eth2"; a missing config file stays None for zero regression.
             multicast_interface: None,
+            // None => unicast egress follows the routing table (historical
+            // behaviour); see the field docs.
+            unicast_interface: None,
             max_channels: None,
             max_subscriptions: None,
             upstream_user_agent: None,
