@@ -60,7 +60,10 @@ pick_cross() {
   return 1
 }
 
-if ! pick_cross; then
+# 必须拿到 **no-FPU** 变体：硬浮点变体的 crt1.o 会把整个链接拉回 -mhard-float
+# （表现为 `FP ABI: Hard float` → MT7621 SIGILL）。所以只要没有 nf 工具链就下载，
+# 不能因为"已有一个可用工具链"就跳过（旧逻辑的顺序问题）。
+if ! ls "$TOOLCHAIN_DIR"/mips32el-nf--musl--stable-*/bin/*-gcc >/dev/null 2>&1; then
   mkdir -p "$TOOLCHAIN_DIR"
   tmp=$(mktemp -d)
   # nf 在前（无 FPU）；只有带 FPU 的变体时，后面用 -msoft-float 兜底
