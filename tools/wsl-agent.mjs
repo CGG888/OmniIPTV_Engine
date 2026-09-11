@@ -193,13 +193,16 @@ function runAction(action, shellCmd, extraEnv = {}) {
     errorKind: 'none',
     firstError: '',
   };
-  // 所有仓库内命令都必须先进入 WSL 侧仓库目录：`bash -lc` 的默认工作目录是
-  // $HOME，不 cd 的话 cargo 找不到 Cargo.toml（手动点每个按钮都会报错）。
-  // sync 例外——它自己负责创建/填充该目录。
+  // 所有仓库内命令都必须先进入 WSL 侧仓库目录（sync 例外：它自己创建目录）。
+  // 门禁动作（check/test/build）还要**先自动同步一次源码**，否则会在旧代码上
+  // 判定（更糟：新加的文件在 WSL 侧还不存在 → `bash: …: No such file or directory`）。
+  const needsSync = /^(check|test|build)/.test(action);
   const wrapped =
     action === 'sync'
       ? shellCmd
-      : `cd "$HOME/${WSL_HOME_REPO}" 2>/dev/null || { echo "WSL 仓库不存在：~/${WSL_HOME_REPO}（请先点「同步源码」）"; exit 3; }; ${shellCmd}`;
+      : `cd "$HOME/${WSL_HOME_REPO}" 2>/dev/null || { echo "WSL 仓库不存在：~/${WSL_HOME_REPO}（请先点「同步源码」）"; exit 3; }; ` +
+        (needsSync ? `${SHELL.sync} && ` : '') +
+        shellCmd;
   const child = wslSpawn(wrapped, extraEnv);
   current = { ...job, child };
   push(`==> #${job.id} ${action} 开始（commit ${commit.sha} · ${commit.subject}）`);
@@ -348,6 +351,7 @@ button:hover{background:#273449}button:disabled{opacity:.5;cursor:not-allowed}
 table{width:100%;border-collapse:collapse}td,th{border-bottom:1px solid #1e293b;padding:4px 6px;text-align:left}
 a{color:#60a5fa}.badge{border-radius:4px;padding:1px 6px;font-size:12px}
 .b-env{background:#7f1d1d}.b-link{background:#78350f}.b-compile{background:#1e3a8a}.b-test{background:#4a1d96}.b-other{background:#334155}
+.pass{background:#14532d;color:#4ade80;font-weight:700}.fail{background:#7f1d1d;color:#fca5a5;font-weight:700}
 </style>
 <h3>WSL 编译/测试代理 <span id="state" class="muted">…</span></h3>
 <div class="card" id="meta"></div>
@@ -367,7 +371,7 @@ a{color:#60a5fa}.badge{border-radius:4px;padding:1px 6px;font-size:12px}
 </div>
 <div class="card"><b>产物（WSL dist/）</b> <span class="muted" id="artHint"></span>
 <table id="arts"><thead><tr><th>文件</th><th>大小</th><th>时间</th><th>commit</th><th>已拉回</th><th></th></tr></thead><tbody></tbody></table></div>
-<div class="card"><b>最近任务</b><table id="hist"><thead><tr><th>#</th><th>动作</th><th>commit</th><th>耗时</th><th>exit</th><th>错误</th><th>分类</th><th>首个错误</th></tr></thead><tbody></tbody></table></div>
+<div class="card"><b>最近任务</b><table id="hist"><thead><tr><th>#</th><th>动作</th><th>commit</th><th>耗时</th><th>结果</th><th>错误</th><th>分类</th><th>首个错误</th></tr></thead><tbody></tbody></table></div>
 <div class="card"><b>错误汇总（最近一次）</b><div id="errs" class="muted">（无）</div></div>
 <div id="log"></div>
 <script>
@@ -393,7 +397,7 @@ function renderStatus(s) {
   (s.history || []).slice().reverse().forEach((j) => {
     const tr = document.createElement('tr');
     tr.innerHTML = '<td>' + j.id + '</td><td>' + esc(j.action) + '</td><td>' + esc(j.commit) + '</td><td>' + (j.durationMs/1000).toFixed(1) + 's</td>'
-      + '<td class="' + (j.exitCode === 0 ? 'ok' : 'e') + '">' + j.exitCode + '</td>'
+      + '<td><span class="badge ' + (j.exitCode === 0 ? 'pass' : 'fail') + '">' + (j.exitCode === 0 ? 'PASS' : 'FAIL') + '</span></td>'
       + '<td class="' + (j.errors.length ? 'e' : 'muted') + '">' + j.errors.length + '</td>'
       + '<td><span class="badge b-' + (j.errorKind || 'other') + '">' + (j.errorKind || 'none') + '</span></td>'
       + '<td class="muted" title="' + esc(j.firstError) + '">' + esc((j.firstError || '').slice(0, 70)) + '</td>';
