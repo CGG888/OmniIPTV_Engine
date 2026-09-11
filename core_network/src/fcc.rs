@@ -30,6 +30,7 @@ use std::io;
 use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4, UdpSocket};
 use std::os::fd::RawFd;
 use std::time::Duration;
+use tracing::{info, warn};
 
 /// RTCP payload type used by every FCC packet (Generic RTP Feedback).
 pub const PT_RTPFB: u8 = 205;
@@ -270,6 +271,10 @@ impl Session {
         match parse(buf) {
             Packet::Sync => {
                 self.state = State::Multicast;
+                info!(
+                    "FCC sync notification {}:{} — multicast caught up, switching ({} unicast packets)",
+                    self.mcast, self.mcast_port, self.unicast_packets
+                );
                 Action::SwitchToMulticast
             }
             Packet::Response(r) => self.on_response(r),
@@ -279,7 +284,14 @@ impl Session {
 
     fn on_response(&mut self, r: Response) -> Action {
         if r.result != 0 {
+            // The operator's FCC server answers with a result code when it will
+            // not serve this channel (not FCC-enabled, unknown group, capacity).
+            // Log it: "state Failed" alone is undiagnosable from the outside.
             self.state = State::Failed;
+            warn!(
+                "FCC {}:{} refused by {} — result={} type={} (falling back to multicast)",
+                self.mcast, self.mcast_port, self.server, r.result, r.kind
+            );
             return Action::SwitchToMulticast;
         }
         // A new server IP or signaling port means "talk to me over there".
@@ -320,6 +332,10 @@ impl Session {
             // No unicast needed: join multicast right away.
             1 => {
                 self.state = State::Multicast;
+                info!(
+                    "FCC {}:{} server says no unicast needed (type=1), using multicast",
+                    self.mcast, self.mcast_port
+                );
                 Action::SwitchToMulticast
             }
             // Unicast is coming: wait for the first media packet.
@@ -327,6 +343,15 @@ impl Session {
                 if self.state != State::UnicastActive {
                     self.state = State::UnicastPending;
                 }
+                info!(
+                    "FCC {}:{} accepted by {} (type=2, valid={}s, {} bps → {} bps after sync)",
+                    self.mcast,
+                    self.mcast_port,
+                    self.server,
+                    r.valid_time,
+                    r.speed_bps,
+                    r.speed_after_sync_bps
+                );
                 if moved {
                     Action::ResendRequest
                 } else {
@@ -338,14 +363,26 @@ impl Session {
                 self.redirects += 1;
                 if self.redirects > MAX_REDIRECTS {
                     self.state = State::Failed;
+                    warn!(
+                        "FCC {}:{} too many redirects ({}), using multicast",
+                        self.mcast, self.mcast_port, self.redirects
+                    );
                     Action::SwitchToMulticast
                 } else {
+                    info!(
+                        "FCC {}:{} redirected to {} (redirect #{})",
+                        self.mcast, self.mcast_port, self.server, self.redirects
+                    );
                     Action::ResendRequest
                 }
             }
             // Unknown action: plain multicast is always a safe answer.
-            _ => {
+            other => {
                 self.state = State::Failed;
+                warn!(
+                    "FCC {}:{} unsupported response type={} (result={}), using multicast",
+                    self.mcast, self.mcast_port, other, r.result
+                );
                 Action::SwitchToMulticast
             }
         }
