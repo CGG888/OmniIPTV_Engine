@@ -626,6 +626,11 @@ fn fcc_prelude(
     let mut awaiting_media = false;
     /// When the last unicast media datagram was forwarded.
     let mut last_media_at: Option<Instant> = None;
+    /// When the first media arrived (drives the unicast cap).
+    let mut first_media_at: Option<Instant> = None;
+    /// Bytes received from the locked node inside the current rate sample.
+    let mut sample_start = started;
+    let mut sample_bytes = 0u64;
     /// Why the unicast phase ended (for the summary line).
     let mut end_reason = "phase deadline";
     let mut outcome = FccOutcome::Multicast;
@@ -668,6 +673,44 @@ fn fcc_prelude(
         // gap in the media means "switch now" — otherwise we sit here until the
         // sync deadline while the player starves and disconnects.
         if sess.state() == fcc::State::UnicastActive {
+            // Delivery-rate check: the burst is over when the server stops
+            // feeding us at burst speed. Field log: after ~2 s it keeps
+            // *trickling* (~3 Mbps against a 9.2 Mbps stream) instead of
+            // stopping, so the gap check below never fires and the session sat
+            // until the 15 s sync deadline while the player starved.
+            let sample_elapsed = now.duration_since(sample_start);
+            if sample_elapsed >= fcc::RATE_SAMPLE {
+                let bps = sample_bytes as f64 * 8.0 / sample_elapsed.as_secs_f64();
+                let target = sess.speed_after_sync() as f64;
+                if target > 0.0 && bps < target * fcc::RATE_MIN_RATIO {
+                    end_reason = "burst caught up";
+                    info!(
+                        "FCC {}:{} unicast rate fell to {:.2} Mbps (stream {:.2} Mbps) — \
+                         burst caught up, switching to multicast",
+                        mcast_ip,
+                        mcast_port,
+                        bps / 1_000_000.0,
+                        target / 1_000_000.0
+                    );
+                    break;
+                }
+                sample_start = now;
+                sample_bytes = 0;
+            }
+            // Hard cap: FCC is a startup accelerator, not a permanent feed.
+            if let Some(first) = first_media_at {
+                if now.duration_since(first) >= fcc::UNICAST_MAX {
+                    end_reason = "unicast cap";
+                    info!(
+                        "FCC {}:{} unicast cap reached ({:?}, {} packets) — switching to multicast",
+                        mcast_ip,
+                        mcast_port,
+                        now.duration_since(first),
+                        sess.unicast_packets
+                    );
+                    break;
+                }
+            }
             if let Some(last) = last_media_at {
                 if now.duration_since(last) >= fcc::BURST_END_GAP {
                     end_reason = "burst ended";
@@ -808,7 +851,16 @@ fn fcc_prelude(
                     // Media is flowing: the remaining wait is for the sync
                     // notification (bounded), not for the request/media phases.
                     deadline = sync_deadline;
-                    last_media_at = Some(Instant::now());
+                    let now_media = Instant::now();
+                    last_media_at = Some(now_media);
+                    if first_media_at.is_none() {
+                        first_media_at = Some(now_media);
+                        // Start the rate sample with the burst, not with the
+                        // signaling round trips before it.
+                        sample_start = now_media;
+                        sample_bytes = 0;
+                    }
+                    sample_bytes = sample_bytes.saturating_add(n as u64);
                 }
                 fcc::Action::SwitchToMulticast => break,
                 fcc::Action::ResendRequest => {

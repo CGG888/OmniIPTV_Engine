@@ -66,6 +66,19 @@ pub const REPROBE_INTERVAL: Duration = Duration::from_millis(150);
 /// fraction of a millisecond, so a gap an order of magnitude smaller than its
 /// 1 s is already conclusive and gets the picture back sooner.
 pub const BURST_END_GAP: Duration = Duration::from_millis(200);
+/// Sample window for the delivery-rate check below.
+pub const RATE_SAMPLE: Duration = Duration::from_millis(200);
+/// Below this fraction of `speed_after_sync`, the burst has caught up.
+pub const RATE_MIN_RATIO: f64 = 0.6;
+/// Hard cap on the unicast phase.
+///
+/// Field log: after the ~2 s burst the server keeps *trickling* (about 3 Mbps
+/// against a 9.2 Mbps stream) instead of stopping, so "no media for 200 ms"
+/// never becomes true and the session sat until the 15 s sync deadline while the
+/// player starved. FCC is a startup accelerator — a couple of seconds of unicast
+/// is all it is for; the multicast is live and already joined, so switching after
+/// the cap is always safe.
+pub const UNICAST_MAX: Duration = Duration::from_secs(3);
 /// Max wait for the FMT 4 sync notification before switching anyway.
 pub const SYNC_TIMEOUT: Duration = Duration::from_secs(15);
 /// Redirects followed before falling back to plain multicast.
@@ -344,6 +357,10 @@ pub struct Session {
     last_probe: Option<std::time::Instant>,
     /// Datagrams sent to the server's media port (diagnostics).
     probes: u32,
+    /// Stream bitrate the server declared for the phase *after* the sync
+    /// (`speed_after_sync_bps` of the accepted response), used to recognise the
+    /// end of the burst by a drop in delivery rate.
+    speed_after_sync_bps: u32,
     /// Chooses which node's feed reaches the player when several push at once
     /// (field log: three accepts from three nodes, two packetisations mixed on
     /// one socket). Interleaving them is what no decoder can follow.
@@ -377,6 +394,7 @@ impl Session {
             unicast_packets: 0,
             unicast_bytes: 0,
             probes: 0,
+            speed_after_sync_bps: 0,
             arbiter: SourceArbiter::default(),
         };
         session.send_request()?;
@@ -478,6 +496,11 @@ impl Session {
     /// The source currently feeding the client (diagnostics).
     pub fn media_source(&self) -> Option<Ipv4Addr> {
         self.arbiter.locked()
+    }
+
+    /// Stream bitrate the server declared for after the sync (diagnostics).
+    pub fn speed_after_sync(&self) -> u32 {
+        self.speed_after_sync_bps
     }
 
     /// How many times the feed switched to another node (diagnostics).
@@ -617,6 +640,9 @@ impl Session {
                 );
                 if self.state != State::UnicastActive {
                     self.state = State::UnicastPending;
+                }
+                if r.speed_after_sync_bps > 0 {
+                    self.speed_after_sync_bps = r.speed_after_sync_bps;
                 }
                 Action::Ignore
             }
@@ -876,6 +902,7 @@ mod tests {
             unicast_bytes: 0,
             last_probe: None,
             probes: 0,
+            speed_after_sync_bps: 0,
             arbiter: SourceArbiter::default(),
         };
         s.sock.set_nonblocking(true).ok();
@@ -917,6 +944,7 @@ mod tests {
             unicast_bytes: 0,
             last_probe: None,
             probes: 0,
+            speed_after_sync_bps: 0,
             arbiter: SourceArbiter::default(),
         };
         assert_eq!(s2.on_datagram(&bad), Action::SwitchToMulticast);
@@ -941,6 +969,7 @@ mod tests {
             unicast_bytes: 0,
             last_probe: None,
             probes: 0,
+            speed_after_sync_bps: 0,
             arbiter: SourceArbiter::default(),
         };
         s.sock.set_nonblocking(true).ok();
@@ -974,6 +1003,7 @@ mod tests {
             unicast_bytes: 0,
             last_probe: None,
             probes: 0,
+            speed_after_sync_bps: 0,
             arbiter: SourceArbiter::default(),
         };
         s.sock.set_nonblocking(true).ok();
@@ -1000,6 +1030,7 @@ mod tests {
             unicast_bytes: 0,
             last_probe: None,
             probes: 0,
+            speed_after_sync_bps: 0,
             arbiter: SourceArbiter::default(),
         };
         s.sock.set_nonblocking(true).ok();
