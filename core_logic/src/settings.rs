@@ -420,6 +420,12 @@ pub struct TimeshiftSettings {
     /// (default) auto-detects `playseek` first, then `tvdr`.
     #[serde(default)]
     pub seek_name: Option<String>,
+    /// End parameter for operators that use **two** parameters
+    /// (`starttime` + `endtime`, as ZTE/电信 lists do) instead of one
+    /// `begin-end` value. `None` auto-derives `endtime` when `seek_name` is
+    /// `starttime`.
+    #[serde(default)]
+    pub seek_end_name: Option<String>,
     /// Seconds to add to the catch-up time before forwarding: a single value
     /// shifts both bounds, `a,b` shifts the begin and the end separately.
     /// `None` (default) = no shift. Always applied, also to times that already
@@ -443,6 +449,7 @@ impl Default for TimeshiftSettings {
             enabled: true,
             default_mode: "local_rolling".to_string(),
             seek_name: None,
+            seek_end_name: None,
             seek_offset: None,
             default_timezone: None,
             local_rolling: LocalRollingSettings::default(),

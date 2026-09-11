@@ -83,6 +83,11 @@ pub struct SeekConfig<'a> {
     pub enabled: bool,
     /// `[timeshift] seek_name` (explicit parameter name).
     pub name: Option<&'a str>,
+    /// `[timeshift] seek_end_name` — the **end** parameter when the operator
+    /// uses two separate parameters (`starttime` / `endtime`, as ZTE/电信 lists
+    /// do) instead of one `begin-end` value. Auto-derives `endtime` when the
+    /// start parameter is called `starttime`.
+    pub end_name: Option<&'a str>,
     /// `[timeshift] seek_offset` (`"0"`, `"-30"`, `"12,-12"`).
     pub offset: Option<&'a str>,
     /// `[timeshift] default_timezone` (`"UTC+8"`).
@@ -172,24 +177,58 @@ pub fn rewrite_query(query: &str, cfg: &SeekConfig<'_>, user_agent: Option<&str>
         .iter()
         .any(|p| ENGINE_PARAMS.iter().any(|n| p.key.eq_ignore_ascii_case(n)));
 
+    // Zone and offsets are resolved once, for both parameters.
+    let tz = user_agent
+        .and_then(parse_tz_from_user_agent)
+        .or_else(|| cfg.default_timezone.and_then(parse_utc_offset))
+        .unwrap_or(0);
+    let (begin_offset, end_offset) = parse_seek_offset(url_offset.as_deref().or(cfg.offset));
+
     // `(index, name, client value, value to forward)` — `None` when the query
     // carries no catch-up value we understand.
     let hit = find_seek_param(&params, url_name.as_deref().or(cfg.name)).and_then(
         |(idx, name, value)| {
             let seek = parse_value(&value)?;
-            let tz = user_agent
-                .and_then(parse_tz_from_user_agent)
-                .or_else(|| cfg.default_timezone.and_then(parse_utc_offset))
-                .unwrap_or(0);
-            let (begin_offset, end_offset) = parse_seek_offset(url_offset.as_deref().or(cfg.offset));
             let converted = convert_value(&seek, tz, begin_offset, end_offset);
             Some((idx, name, value, converted))
         },
     );
 
+    // Two-parameter form (`starttime` / `endtime`, ZTE/电信 lists): the end
+    // parameter is rewritten with the *end* offset, the start one with the
+    // begin offset. The name is configured, else derived from `starttime`.
+    let end_name: Option<String> = cfg
+        .end_name
+        .map(str::trim)
+        .filter(|n| !n.is_empty())
+        .map(|n| n.to_string())
+        .or_else(|| {
+            hit.as_ref().and_then(|(_, name, _, _)| {
+                name.eq_ignore_ascii_case("starttime")
+                    .then(|| "endtime".to_string())
+            })
+        });
+    let end_hit = end_name.and_then(|name| {
+        params.iter().enumerate().find_map(|(idx, param)| {
+            if !param.key.eq_ignore_ascii_case(&name) {
+                return None;
+            }
+            let value = percent_decode(&param.value)?;
+            if value.len() > MAX_VALUE_LEN {
+                return None;
+            }
+            let time = parse_time(&value)?;
+            let converted = time.to_upstream(tz, end_offset);
+            Some((idx, param.key.clone(), value, converted))
+        })
+    });
+
     let value_changed = hit
         .as_ref()
-        .is_some_and(|(_, _, from, to)| from != to);
+        .is_some_and(|(_, _, from, to)| from != to)
+        || end_hit
+            .as_ref()
+            .is_some_and(|(_, _, from, to)| from != to);
     if !value_changed && !strip_engine_params {
         return None; // nothing to change: keep the client's bytes
     }
@@ -200,10 +239,14 @@ pub fn rewrite_query(query: &str, cfg: &SeekConfig<'_>, user_agent: Option<&str>
         if ENGINE_PARAMS.iter().any(|n| param.key.eq_ignore_ascii_case(n)) {
             continue;
         }
-        match &hit {
-            // Only a value that actually changed is re-emitted decoded; an
-            // untouched value keeps the client's own bytes (and encoding).
-            Some((idx, _, from, to)) if *idx == i && from != to => {
+        // Only a value that actually changed is re-emitted decoded; an
+        // untouched value keeps the client's own bytes (and encoding).
+        let rewritten = hit
+            .as_ref()
+            .filter(|(idx, _, _, _)| *idx == i)
+            .or_else(|| end_hit.as_ref().filter(|(idx, _, _, _)| *idx == i));
+        match rewritten {
+            Some((_, _, from, to)) if from != to => {
                 out.push(format!("{}={}", param.key, to))
             }
             _ => out.push(param.raw.clone()),
@@ -834,6 +877,41 @@ mod tests {
     fn empty_segments_survive_a_rebuild() {
         let out = rewrite_query("a=1&&playseek=20240101120000&", &cfg_offset("60"), None).unwrap();
         assert_eq!(out.query, "a=1&&playseek=20240101120100&");
+    }
+
+    #[test]
+    fn two_parameter_form_rewrites_both_bounds() {
+        // ZTE/电信 lists send `starttime` and `endtime` separately, with the
+        // times already in UTC (`${(b)yyyyMMdd|UTC}T${(b)HHmmss|UTC}`).
+        let cfg = SeekConfig {
+            name: Some("starttime"),
+            end_name: Some("endtime"),
+            offset: Some("12,-12"),
+            ..cfg()
+        };
+        let out = rewrite_query(
+            "starttime=20240101T120000&endtime=20240101T130000&ispcode=2&zte_offset=30",
+            &cfg,
+            None,
+        )
+        .unwrap();
+        assert_eq!(
+            out.query,
+            "starttime=20240101T120012&endtime=20240101T125948&ispcode=2&zte_offset=30"
+        );
+    }
+
+    #[test]
+    fn endtime_is_derived_from_starttime_without_config() {
+        let cfg = SeekConfig {
+            name: Some("starttime"),
+            offset: Some("60"),
+            ..cfg()
+        };
+        let out = rewrite_query("starttime=20240101T120000&endtime=20240101T130000", &cfg, None)
+            .unwrap();
+        // The single offset moves both; a range-style `starttime` still works.
+        assert_eq!(out.query, "starttime=20240101T120100&endtime=20240101T130100");
     }
 
     #[test]

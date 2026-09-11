@@ -133,6 +133,21 @@ default_mode = "local_rolling"  # http_template, rtsp_bridge, local_rolling
 # ---- 回看时移参数（已接线；需重启生效）------------------------------------
 # seek_name（可选）：播放器 query 中回看时间参数的名称。
 #   留空 = 自动识别：playseek 优先，其次 tvdr（大小写不敏感，整名匹配）。
+# seek_end_name（可选）：**两参数制**运营商（中兴/电信清单用 `starttime`+`endtime`
+#   两个独立参数，而不是单参数 `begin-end`）的结束时间参数名；留空时若
+#   seek_name = "starttime" 会自动推导为 "endtime"。此时 begin/end 偏移分别作用。
+# ---- 湖南电信（中兴 ZTE）实测推荐（2026-09-12 用户样例）------------------
+# 清单形如：
+#   #EXTINF:… catchup="default" catchup-source="http://网关/http/<host>:<port>/<id>/index.m3u8
+#     ?starttime=${(b)yyyyMMdd|UTC}T${(b)HHmmss|UTC}&endtime=${(e)yyyyMMdd|UTC}T${(e)HHmmss|UTC}",频道名
+#   http://网关/http/<host>:<port>/<id>/index.m3u8?zte_offset=30&ispcode=2&starttime=$
+# 要点：① 参数名是 starttime/endtime（→ 配 seek_name/seek_end_name）；
+#      ② 值是紧凑 ISO `20240101T120000`（引擎已支持解析与保形）；
+#      ③ 模板里的 `|UTC` 表明时间本身是 UTC → **default_timezone 留空即可**
+#         （留空=UTC=原样透传）；只有当播放器发本地时间时才需设 "UTC+8"；
+#      ④ zte_offset / ispcode 等运营商私有参数引擎不碰、原样转发。
+# seek_name = "starttime"
+# seek_end_name = "endtime"
 # seek_offset（可选）：转发前给时间值叠加的秒数，可负。
 #   单值 = 起止同时平移；"a,b" = 分别作用于起始与结束时间。
 #   **总是叠加**——即使时间自带时区（Z / GMT / ±HH:MM）也照加。

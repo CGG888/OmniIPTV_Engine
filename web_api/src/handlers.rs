@@ -1374,6 +1374,7 @@ fn seek_config(state: &AppState) -> seek::SeekConfig<'_> {
     seek::SeekConfig {
         enabled: t.enabled,
         name: t.seek_name.as_deref(),
+        end_name: t.seek_end_name.as_deref(),
         offset: t.seek_offset.as_deref(),
         default_timezone: t.default_timezone.as_deref(),
     }
