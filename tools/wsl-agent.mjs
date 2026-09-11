@@ -67,7 +67,8 @@ const TEST_SKIPS = [
 
 /** 白名单里的 shell 片段：只用 "$WSL_REPO" 等环境变量，不拼路径。 */
 const SHELL = {
-  sync: 'mkdir -p "$HOME/$WSL_REPO" && tar -C "$WIN_REPO_WSL" --exclude=.git --exclude=target -czf - . | tar -xzf - -C "$HOME/$WSL_REPO" && echo "synced $(git -C "$WIN_REPO_WSL" rev-parse --short HEAD 2>/dev/null || echo '-')"',
+  // 注意：这条命令**不要**用管道/$( )（历史上字符串被解析破坏，值退化成 NaN）。
+  sync: 'mkdir -p "$HOME/$WSL_REPO" && tar -C "$WIN_REPO_WSL" --exclude=.git --exclude=target -czf /tmp/omni-sync.tgz . && tar -xzf /tmp/omni-sync.tgz -C "$HOME/$WSL_REPO" && echo synced',
   check: 'cargo check --workspace --all-targets --locked',
   test: `cargo test --workspace --locked --exclude omni_qos_engine -- ${TEST_SKIPS.map((s) => `--skip ${s}`).join(' ')}`,
   clean: 'cargo clean; rm -rf dist; echo cleaned',
