@@ -48,19 +48,26 @@ log "Rust：$(rustc --version)"
 ensure_zstd() {
   command -v zstd >/dev/null 2>&1 && return 0
   [ -x "$BIN_DIR/zstd" ] && return 0
-  log "系统无 zstd，尝试下载静态二进制到 $BIN_DIR（失败不影响后续，除非需要解 .zst）"
   mkdir -p "$BIN_DIR"
   tmp=$(mktemp -d)
-  # 官方 release 资产名在不同版本间变过，逐个候选尝试
-  for url in \
-    "https://github.com/facebook/zstd/releases/download/v1.5.6/zstd-1.5.6-linux-amd64.tar.gz" \
-    "https://github.com/facebook/zstd/releases/download/v1.5.5/zstd-1.5.5-linux-amd64.tar.gz" \
-    "https://github.com/facebook/zstd/releases/download/v1.5.7/zstd-1.5.7-linux-amd64.tar.gz"; do
-    if curl -fL --retry 2 -o "$tmp/z.tgz" "$url" 2>/dev/null && tar -xzf "$tmp/z.tgz" -C "$tmp" 2>/dev/null; then
-      f=$(find "$tmp" -type f -name zstd | head -n1)
-      [ -n "$f" ] && install -m 0755 "$f" "$BIN_DIR/zstd" && break
+  # 免 sudo 自举①：apt-get download 只下载不安装，再用 dpkg-deb 解出 zstd
+  if (cd "$tmp" && apt-get download zstd >/dev/null 2>&1); then
+    deb=$(ls "$tmp"/zstd_*.deb 2>/dev/null | head -n1 || true)
+    if [ -n "$deb" ] && dpkg-deb -x "$deb" "$tmp/x" 2>/dev/null; then
+      install -m 0755 "$tmp/x/usr/bin/zstd" "$BIN_DIR/zstd" 2>/dev/null || true
     fi
-  done
+  fi
+  # 免 sudo 自举②：静态二进制（多个候选 URL，命名在不同版本间变过）
+  if [ ! -x "$BIN_DIR/zstd" ]; then
+    for url in \
+      "https://github.com/facebook/zstd/releases/download/v1.5.6/zstd-1.5.6-linux-amd64.tar.gz" \
+      "https://github.com/facebook/zstd/releases/download/v1.5.5/zstd-1.5.5-linux-amd64.tar.gz"; do
+      if curl -fL --retry 2 -o "$tmp/z.tgz" "$url" 2>/dev/null && tar -xzf "$tmp/z.tgz" -C "$tmp" 2>/dev/null; then
+        f=$(find "$tmp" -type f -name zstd | head -n1)
+        [ -n "$f" ] && install -m 0755 "$f" "$BIN_DIR/zstd" && break
+      fi
+    done
+  fi
   rm -rf "$tmp"
   command -v zstd >/dev/null 2>&1 || [ -x "$BIN_DIR/zstd" ]
 }
@@ -80,17 +87,25 @@ find_toolchain() {
 
 if ! find_toolchain; then
   mkdir -p "$SDK_DIR"
-  log "解析 OpenWrt 最新稳定版本与 ramips/mt7621 SDK"
-  VER=$(curl -fsSL https://downloads.openwrt.org/releases/ 2>/dev/null \
-        | grep -oE '[0-9]+\.[0-9]+\.[0-9]+' | sort -uV | tail -n1 || true)
-  [ -n "$VER" ] || { echo "错误：无法确定 OpenWrt 版本（网络？）" >&2; exit 1; }
-  DIR="https://downloads.openwrt.org/releases/${VER}/targets/ramips/mt7621/"
-  # 优先"独立工具链包"（openwrt-toolchain-*，比整套 SDK 小），并优先 .xz（不需要 zstd）
-  XZ=$(curl -fsSL "$DIR" 2>/dev/null | grep -oE 'openwrt-(toolchain|sdk)-[^"]*Linux-x86_64\.tar\.xz' | head -n1 || true)
-  ZST=$(curl -fsSL "$DIR" 2>/dev/null | grep -oE 'openwrt-(toolchain|sdk)-[^"]*Linux-x86_64\.tar\.zst' | head -n1 || true)
-  SDK="${XZ:-$ZST}"
-  [ -n "$SDK" ] || { echo "错误：$DIR 未找到 SDK" >&2; exit 1; }
-  log "下载 $SDK（$VER）"
+  log "解析 OpenWrt 版本与 ramips/mt7621 工具链/SDK（优先 .tar.xz：无需 zstd）"
+  VERS=$(curl -fsSL https://downloads.openwrt.org/releases/ 2>/dev/null \
+         | grep -oE '[0-9]+\.[0-9]+\.[0-9]+' | sort -uVr | head -n 12 || true)
+  [ -n "$VERS" ] || { echo "错误：无法列出 OpenWrt 版本（网络？）" >&2; exit 1; }
+  SDK=""; VER=""; DIR=""
+  # 第一趟：找 .xz（免 zstd）；第二趟：才接受 .zst
+  for EXT in xz zst; do
+    for V in $VERS; do
+      D="https://downloads.openwrt.org/releases/${V}/targets/ramips/mt7621/"
+      P=$(curl -fsSL "$D" 2>/dev/null \
+          | grep -oE "openwrt-(toolchain|sdk)-[^\"]*Linux-x86_64\.tar\.${EXT}" | head -n1 || true)
+      [ -n "$P" ] && { SDK="$P"; VER="$V"; DIR="$D"; break 2; }
+    done
+  done
+  [ -n "$SDK" ] || { echo "错误：未在 OpenWrt releases 里找到 ramips/mt7621 的 SDK/工具链包" >&2; exit 1; }
+  case "$SDK" in
+    *.zst) ensure_zstd || { echo "错误：包是 .tar.zst 且本机没有 zstd —— 请执行一次 sudo apt install -y zstd 后重跑" >&2; exit 1; } ;;
+  esac
+  log "下载 $SDK（OpenWrt $VER）"
   tmp=$(mktemp -d)
   curl -fL --retry 3 -o "$tmp/sdk.tar" "${DIR}${SDK}"
   case "$SDK" in
