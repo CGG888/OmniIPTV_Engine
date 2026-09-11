@@ -482,6 +482,9 @@ pub(crate) async fn build_diag(state: &Arc<AppState>) -> Value {
                 "orphans_reaped_total": streaming.orphans_reaped_total,
             },
             "channels": streaming_channels,
+            // Unicast / catch-up proxy sessions: they never enter the multicast
+            // channel registry, so the panel used to show nothing for them.
+            "unicast": state.unicast_sessions.snapshot(),
         },
         "ws_console": {
             "connections": state.ws_connection_count(),
@@ -1233,6 +1236,18 @@ pub async fn rtsp_proxy(
 
     tracing::info!("RTSP proxy connecting to {}:{} (url={})", host, port, url);
 
+    // Unicast/回看 sessions are invisible to the multicast registry; register
+    // the RTSP bridge too so /status shows it.
+    let rtsp_peer = headers
+        .get("x-omni-peer")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("")
+        .to_string();
+    let rtsp_path = format!("/{}/{}", host, path);
+    let rtsp_session = state
+        .unicast_sessions
+        .begin("rtsp", &format!("{}:{}", host, port), &rtsp_path, &rtsp_peer);
+
     let rtsp_iface = state.settings.network.unicast_interface.clone();
     let mut client = upstream::RtspClient::connect(host, port, rtsp_iface.as_deref())
         .await
@@ -1352,7 +1367,7 @@ pub async fn rtsp_proxy(
     );
 
     let (tcp, leftover) = client.into_parts();
-    let body = stream_rtsp_interleaved(tcp, leftover, rtp_channel);
+    let body = stream_rtsp_interleaved(tcp, leftover, rtp_channel, rtsp_session);
 
     Ok(axum::response::Response::builder()
         .status(StatusCode::OK)
@@ -1371,10 +1386,11 @@ fn stream_rtsp_interleaved(
     tcp: tokio::net::TcpStream,
     first: Vec<u8>,
     rtp_channel: u8,
+    session: crate::unicast_sessions::Handle,
 ) -> axum::body::Body {
     axum::body::Body::from_stream(stream::unfold(
-        (tcp, first),
-        move |(mut tcp, buf)| async move {
+        (tcp, first, session),
+        move |(mut tcp, buf, session)| async move {
         let mut buf = buf;
         loop {
             // Emit every complete media frame already buffered.
@@ -1388,9 +1404,10 @@ fn stream_rtsp_interleaved(
                 if ts.is_empty() {
                     continue;
                 }
+                session.add_bytes(ts.len() as u64);
                 return Some((
                     Ok::<Bytes, io::Error>(Bytes::copy_from_slice(ts)),
-                    (tcp, buf),
+                    (tcp, buf, session),
                 ));
             }
             // Drop non-framed bytes up to the next frame marker, keeping a few
@@ -1412,7 +1429,7 @@ fn stream_rtsp_interleaved(
                     chunk.truncate(n);
                     buf.extend_from_slice(&chunk);
                 }
-                Err(e) => return Some((Err(e), (tcp, Vec::new()))),
+                Err(e) => return Some((Err(e), (tcp, Vec::new(), session))),
             }
         }
     }))
@@ -1605,6 +1622,23 @@ pub async fn http_proxy(
 
     tracing::info!("HTTP proxy {}:{}{}", host, port, path_query);
 
+    // Register the play session for /status: the multicast registry cannot see
+    // proxied unicast/catch-up streams, so without this the panel showed nothing
+    // while segments were clearly being fetched.
+    let peer = headers
+        .get("x-omni-peer")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("")
+        .to_string();
+    let session_kind: &'static str = if upstream::is_manifest(&path, None) {
+        "hls"
+    } else {
+        "http"
+    };
+    let session = state
+        .unicast_sessions
+        .begin(session_kind, &host_port, &path, &peer);
+
     // The player's own headers are relayed upstream (full passthrough) unless
     // `[network] upstream_user_agent` / `upstream_referer` override them.
     let upstream_headers = upstream_forward_headers(
@@ -1709,6 +1743,7 @@ pub async fn http_proxy(
     };
 
     let content_type = head.content_type().map(|s| s.to_string());
+    session.status(head.status);
     // One line per upstream answer: without it a failing channel is a silent
     // black box (the old log printed only the outgoing URL).
     tracing::info!(
@@ -1767,6 +1802,7 @@ pub async fn http_proxy(
         let text = String::from_utf8_lossy(&raw).to_string();
         let rewritten = upstream::rewrite_manifest(&text, &host_port);
         let bytes = Bytes::from(rewritten.into_bytes());
+        session.add_bytes(bytes.len() as u64);
         tracing::info!(
             "HTTP proxy rewrote playlist {}:{} ({} -> {} bytes)",
             host_port,
@@ -1812,7 +1848,7 @@ pub async fn http_proxy(
     }
 
     Ok(builder
-        .body(stream_http_body(tcp, leftover, content_length))
+        .body(stream_http_body(tcp, leftover, content_length, session))
         .unwrap())
 }
 
@@ -1844,10 +1880,11 @@ fn stream_http_body(
     tcp: tokio::net::TcpStream,
     first: Vec<u8>,
     content_length: Option<usize>,
+    session: crate::unicast_sessions::Handle,
 ) -> axum::body::Body {
     axum::body::Body::from_stream(stream::unfold(
-        (tcp, first, content_length),
-        |(mut tcp, pending, remaining)| async move {
+        (tcp, first, content_length, session),
+        |(mut tcp, pending, remaining, session)| async move {
             let mut pending = pending;
             let mut remaining = remaining;
             loop {
@@ -1865,9 +1902,13 @@ fn stream_http_body(
                     if chunk.is_empty() {
                         continue;
                     }
+                    // Keep the /status session alive and count real payload
+                    // bytes (this is the only place that sees them for a
+                    // streamed body).
+                    session.add_bytes(chunk.len() as u64);
                     return Some((
                         Ok::<Bytes, io::Error>(Bytes::from(chunk)),
-                        (tcp, rest, remaining),
+                        (tcp, rest, remaining, session),
                     ));
                 }
                 if remaining == Some(0) {
@@ -1880,7 +1921,7 @@ fn stream_http_body(
                         chunk.truncate(n);
                         pending = chunk;
                     }
-                    Err(e) => return Some((Err(e), (tcp, Vec::new(), remaining))),
+                    Err(e) => return Some((Err(e), (tcp, Vec::new(), remaining, session))),
                 }
             }
         },

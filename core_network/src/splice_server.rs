@@ -615,8 +615,9 @@ fn fcc_prelude(
     let started = Instant::now();
     let sync_deadline = started + fcc::SYNC_TIMEOUT;
     // Phase deadline: first the answer to our request, then the first media
-    // packet, then the sync notification.
+    // packet (a longer window, see MEDIA_WAIT), then the sync notification.
     let mut deadline = started + fcc::SIGNALING_TIMEOUT;
+    let mut awaiting_media = false;
     let mut outcome = FccOutcome::Multicast;
 
     loop {
@@ -628,12 +629,28 @@ fn fcc_prelude(
                     mcast_ip, mcast_port, sess.server(), fcc::SIGNALING_TIMEOUT
                 ),
                 fcc::State::UnicastPending => warn!(
-                    "FCC {}:{} no unicast media from {} within {:?}, using multicast",
-                    mcast_ip, mcast_port, sess.server(), fcc::MEDIA_TIMEOUT
+                    "FCC {}:{} accepted by {} but no unicast media within {:?} \
+                     ({} probes sent, local port {}), using multicast",
+                    mcast_ip,
+                    mcast_port,
+                    sess.server(),
+                    fcc::MEDIA_WAIT,
+                    sess.probes(),
+                    sess.local_port()
                 ),
                 _ => {}
             }
             break;
+        }
+        // While waiting for the burst, keep poking the media port: a single
+        // zero-length datagram is what makes some servers start pushing.
+        sess.reprobe();
+        // The server accepted: switch from the "answer" window to the longer
+        // "first packet" window (the burst can take a moment to start when the
+        // server redirected us to a media node).
+        if !awaiting_media && sess.state() == fcc::State::UnicastPending {
+            awaiting_media = true;
+            deadline = Instant::now() + fcc::MEDIA_WAIT;
         }
 
         let wait_ms = deadline
@@ -801,6 +818,22 @@ fn fcc_prelude(
         4
     };
     registry.set_fcc_phase(key, end_phase);
+    // One summary line for **every** exit path — including "the player left",
+    // which used to be silent and left the FCC outcome (how many packets
+    // actually arrived) invisible in the field logs.
+    info!(
+        "FCC {}:{} prelude ended as {:?} after {:?} ({} unicast packets / {} bytes, {} probes, \
+         state {:?}, peer {})",
+        mcast_ip,
+        mcast_port,
+        outcome,
+        started.elapsed(),
+        sess.unicast_packets,
+        sess.unicast_bytes,
+        sess.probes(),
+        sess.state(),
+        peer
+    );
     debug!(
         "FCC {}:{} prelude finished in {:?} (peer {})",
         mcast_ip,

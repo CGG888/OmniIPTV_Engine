@@ -141,6 +141,10 @@ pub struct AppState {
     /// Join-admission policy (one active multicast source per logical channel)
     /// shared with the front server; rebuilt on channel load/import/switch.
     pub source_policy: Arc<SourcePolicy>,
+    /// Active **unicast** proxy sessions (HTTP/HLS/RTSP live + catch-up). The
+    /// channel registry only knows multicast joins, so without this the status
+    /// page showed nothing at all for unicast/回看 playback.
+    pub unicast_sessions: Arc<crate::unicast_sessions::Registry>,
     /// Runtime toggles persisted in the DB and mirrored to hot paths.
     pub app_settings: Arc<RuntimeSettings>,
     /// Live no-data watchdog tunables (adjustable at runtime via
@@ -247,6 +251,7 @@ impl AppState {
             timeshift_router,
             streaming_registry,
             source_policy,
+            unicast_sessions: crate::unicast_sessions::Registry::new(),
             app_settings,
             watchdog_tunables: Arc::clone(&watchdog_tunables),
             failover_runtime,

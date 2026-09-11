@@ -48,6 +48,12 @@ const FMT_TERM: u8 = 5;
 pub const SIGNALING_TIMEOUT: Duration = Duration::from_millis(80);
 /// Max gap without unicast media before giving up on the FCC stream.
 pub const MEDIA_TIMEOUT: Duration = Duration::from_millis(1000);
+/// Total wait for the first unicast packet after the server accepted. Longer
+/// than [`MEDIA_TIMEOUT`] because the burst can take a moment to start when the
+/// server had to redirect us to a media node (see [`Session::reprobe`]).
+pub const MEDIA_WAIT: Duration = Duration::from_millis(1500);
+/// How often to re-poke the media port while waiting for the burst.
+pub const REPROBE_INTERVAL: Duration = Duration::from_millis(150);
 /// Max wait for the FMT 4 sync notification before switching anyway.
 pub const SYNC_TIMEOUT: Duration = Duration::from_secs(15);
 /// Redirects followed before falling back to plain multicast.
@@ -182,8 +188,14 @@ pub struct Session {
     state: State,
     redirects: u32,
     media_port: u16,
+    /// When we last poked the server's media port (see [`Session::reprobe`]).
+    last_probe: Option<std::time::Instant>,
+    /// Datagrams sent to the server's media port (diagnostics).
+    probes: u32,
     /// Number of unicast datagrams forwarded (diagnostics).
     pub unicast_packets: u64,
+    /// Payload bytes forwarded from the unicast burst (diagnostics).
+    pub unicast_bytes: u64,
 }
 
 impl Session {
@@ -205,7 +217,10 @@ impl Session {
             state: State::Requested,
             redirects: 0,
             media_port: 0,
+            last_probe: None,
             unicast_packets: 0,
+            unicast_bytes: 0,
+            probes: 0,
         };
         session.send_request()?;
         Ok(session)
@@ -254,6 +269,40 @@ impl Session {
         Ok(())
     }
 
+    /// Re-poke the server's media port while waiting for the burst.
+    ///
+    /// Field log: after a redirect the server answers `accepted` with a media
+    /// port and then stays silent long enough for the player to give up, while
+    /// the probe itself is a single UDP packet. The probe is therefore sent
+    /// three times at the accept and then roughly every
+    /// [`REPROBE_INTERVAL`] until media flows.
+    pub fn reprobe(&mut self) {
+        if self.state != State::UnicastPending || self.media_port == 0 {
+            return;
+        }
+        let now = std::time::Instant::now();
+        if let Some(last) = self.last_probe {
+            if now.duration_since(last) < REPROBE_INTERVAL {
+                return;
+            }
+        }
+        let ip = match self.server.ip() {
+            std::net::IpAddr::V4(v4) => v4,
+            _ => return,
+        };
+        let media = SocketAddr::from(SocketAddrV4::new(ip, self.media_port));
+        for _ in 0..3 {
+            let _ = self.sock.send_to(&[], media);
+        }
+        self.probes = self.probes.saturating_add(3);
+        self.last_probe = Some(now);
+    }
+
+    /// Number of probes sent to the server's media port (diagnostics).
+    pub fn probes(&self) -> u32 {
+        self.probes
+    }
+
     /// Read one datagram (the socket is non-blocking).
     pub fn recv(&self, buf: &mut [u8]) -> io::Result<usize> {
         self.sock.recv(buf)
@@ -265,6 +314,7 @@ impl Session {
             if self.state != State::Multicast && self.state != State::Failed {
                 self.state = State::UnicastActive;
                 self.unicast_packets = self.unicast_packets.saturating_add(1);
+                self.unicast_bytes = self.unicast_bytes.saturating_add(buf.len() as u64);
             }
             return Action::ForwardMedia;
         }
@@ -351,10 +401,19 @@ impl Session {
             2 => {
                 if media_moved {
                     let media = SocketAddr::from(SocketAddrV4::new(target_ip, self.media_port));
-                    let _ = self.sock.send_to(&[], media);
+                    // Three copies, like every other FCC datagram: the probe is
+                    // what makes the server start pushing, and it is a single
+                    // UDP packet on a link that just lost nothing.
+                    for _ in 0..3 {
+                        let _ = self.sock.send_to(&[], media);
+                    }
+                    self.probes = self.probes.saturating_add(3);
+                    self.last_probe = Some(std::time::Instant::now());
                 }
                 if signal_moved {
-                    let _ = self.sock.send_to(&[], self.server);
+                    for _ in 0..3 {
+                        let _ = self.sock.send_to(&[], self.server);
+                    }
                 }
                 info!(
                     "FCC {}:{} accepted by {} (type=2, local {} → server media {}, valid={}s, \
@@ -548,6 +607,9 @@ mod tests {
             redirects: 0,
             media_port: 0,
             unicast_packets: 0,
+            unicast_bytes: 0,
+            last_probe: None,
+            probes: 0,
         };
         s.sock.set_nonblocking(true).ok();
 
@@ -585,6 +647,9 @@ mod tests {
             redirects: 0,
             media_port: 0,
             unicast_packets: 0,
+            unicast_bytes: 0,
+            last_probe: None,
+            probes: 0,
         };
         assert_eq!(s2.on_datagram(&bad), Action::SwitchToMulticast);
         assert_eq!(s2.state(), State::Failed);
@@ -605,6 +670,9 @@ mod tests {
             redirects: 0,
             media_port: 0,
             unicast_packets: 0,
+            unicast_bytes: 0,
+            last_probe: None,
+            probes: 0,
         };
         s.sock.set_nonblocking(true).ok();
 
@@ -634,6 +702,9 @@ mod tests {
             redirects: 1, // we already followed one
             media_port: 0,
             unicast_packets: 0,
+            unicast_bytes: 0,
+            last_probe: None,
+            probes: 0,
         };
         s.sock.set_nonblocking(true).ok();
         let mut self_redirect = [0u8; 40];
@@ -656,6 +727,9 @@ mod tests {
             redirects: 0,
             media_port: 0,
             unicast_packets: 0,
+            unicast_bytes: 0,
+            last_probe: None,
+            probes: 0,
         };
         s.sock.set_nonblocking(true).ok();
         let mut redirect = [0u8; 40];

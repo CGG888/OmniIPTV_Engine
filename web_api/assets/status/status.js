@@ -460,9 +460,53 @@
     document.title = "OmniIPTV Engine · 连接状态 (" + fmtDur(srv.uptime_seconds || 0) + ")";
     renderSys(d.sys);
     renderChannels(st.channels || []);
+    renderUnicast(st.unicast || []);
     renderSources(d.channels || []);
     capRows("chTblWrap", true); // 播放客户端订阅：恒按 5 行固定高度
+    capRows("uniTblWrap", true);
     capRows("srcTblWrap");
+  }
+
+  // 单播 / 回看会话（HTTP、HLS、RTSP 代理）。频道表只看得见组播 join，所以这些
+  // 走代理的播放以前在面板上完全不可见 —— 明明在取流，却像"没工作"。
+  function fmtBytes(v) {
+    if (!v) return "-";
+    if (v >= 1048576) return (v / 1048576).toFixed(2) + " MiB";
+    if (v >= 1024) return (v / 1024).toFixed(1) + " KiB";
+    return v + " B";
+  }
+  function renderUnicast(list) {
+    var body = $("uniBody");
+    var empty = $("uniEmpty");
+    var wrap = $("uniTblWrap");
+    var cnt = $("uniCount");
+    if (cnt) cnt.textContent = list.length ? "(" + list.length + ")" : "";
+    if (!list.length) {
+      body.innerHTML = "";
+      empty.style.display = "";
+      wrap.style.display = "none";
+      return;
+    }
+    empty.style.display = "none";
+    wrap.style.display = "";
+    var kinds = { hls: "HLS 单播/回看", http: "HTTP 单播", rtsp: "RTSP 桥接" };
+    body.innerHTML = list
+      .map(function (s) {
+        var up = esc(s.authority) + '<div class="src-url">' + esc(s.group) + "</div>";
+        var sess = esc(s.example_path) +
+          (s.peer ? '<div class="src-url">peer: ' + esc(s.peer) + "</div>" : "");
+        var status = s.last_status ? String(s.last_status) : "-";
+        return (
+          "<tr><td>" + (kinds[s.kind] || esc(s.kind)) + "</td>" +
+          "<td>" + up + "</td>" +
+          "<td>" + sess + "</td>" +
+          '<td class="num">' + (s.requests || 0) + "</td>" +
+          '<td class="num">' + fmtBytes(s.bytes) + "</td>" +
+          '<td class="num">' + fmtDur(s.idle_secs || 0) + "</td>" +
+          '<td class="num">' + status + "</td></tr>"
+        );
+      })
+      .join("");
   }
 
   // “断开” a single viewer (one client row inside the expanded detail).

@@ -1,0 +1,231 @@
+//! 单播 / 回看（HTTP、RTSP）会话登记 —— 让 `/status` 也能看到单播与回看。
+//!
+//! 为什么需要单独一张表：`ChannelRegistry` 记录的是**组播**（IGMP join + 每频道
+//! 一条接收线程 + 订阅者管道），而单播 / 回看走的是 axum 里的 `/http/*`、`/rtsp/*`
+//! 代理，既不 join 组播也不进注册表 —— 于是在 `/status` 上"什么都没发生"。实机日志里
+//! 单播/回看其实一直在正常取流（302 → 播放列表改写 → TS 分片 206），但面板上空空如也，
+//! 使用者只能判断成"不能用"。
+//!
+//! 这里按**播放会话**聚合：一次播放会先取播放列表、再连续取分片，路径前缀
+//! （`/<provider>/<channel>`）稳定而 `IASHttpSessionId` 这类查询参数会变，所以用
+//! 路径前缀做分组键，每次请求刷新活跃时间。超过 [`IDLE_TIMEOUT`] 没有请求的会话在
+//! 读取快照时被清掉。
+
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+/// 会话在最后一次请求之后保留多久（HLS 分片间隔通常 2–10s，远小于该值）。
+const IDLE_TIMEOUT: Duration = Duration::from_secs(30);
+/// 分组用的路径前缀段数：运营商路径是 `/<provider>/<channel>/index.m3u8`，分片是
+/// `/<provider>/<channel>/1/1000/<日期>/<段>.ts`，所以前**两**段就足以把"播放列表 +
+/// 分片"归到一路播放，又不会把不同频道混在一起。
+const GROUP_DEPTH: usize = 2;
+
+/// 单播会话快照（`/status` 直接序列化本结构）。
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct UnicastSession {
+    /// `hls`（播放列表 + 分片）/ `http`（单条 HTTP 流）/ `rtsp`。
+    pub kind: &'static str,
+    /// 上游 authority（`host:port`）。
+    pub authority: String,
+    /// 分组前缀（展示用）。
+    pub group: String,
+    /// 最近一次请求的路径。
+    pub example_path: String,
+    /// 播放器地址（来自前端服务器注入的 `X-Omni-Peer`）。
+    pub peer: String,
+    pub requests: u64,
+    pub bytes: u64,
+    /// 最近一次上游状态码。
+    pub last_status: u16,
+    pub age_secs: u64,
+    pub idle_secs: u64,
+}
+
+#[derive(Debug, Clone)]
+struct Entry {
+    kind: &'static str,
+    authority: String,
+    group: String,
+    example_path: String,
+    peer: String,
+    requests: u64,
+    bytes: u64,
+    last_status: u16,
+    started: Instant,
+    last_seen: Instant,
+}
+
+/// 单播会话登记表（进程内，无持久化）。
+#[derive(Default)]
+pub struct Registry {
+    sessions: Mutex<HashMap<String, Entry>>,
+}
+
+impl Registry {
+    pub fn new() -> Arc<Self> {
+        Arc::new(Self::default())
+    }
+
+    /// 登记或刷新一个会话，返回可在流式响应期间继续记账的句柄。
+    pub fn begin(
+        self: &Arc<Self>,
+        kind: &'static str,
+        authority: &str,
+        path: &str,
+        peer: &str,
+    ) -> Handle {
+        let group = group_key(path);
+        let key = format!("{}|{}|{}", kind, authority, group);
+        let now = Instant::now();
+        {
+            let mut map = self.sessions.lock().unwrap();
+            // 顺手清理过期会话，避免"早已结束的播放"一直挂在面板上。
+            map.retain(|_, e| now.duration_since(e.last_seen) < IDLE_TIMEOUT);
+            let entry = map.entry(key.clone()).or_insert_with(|| Entry {
+                kind,
+                authority: authority.to_string(),
+                group: group.clone(),
+                example_path: path.to_string(),
+                peer: peer.to_string(),
+                requests: 0,
+                bytes: 0,
+                last_status: 0,
+                started: now,
+                last_seen: now,
+            });
+            entry.requests = entry.requests.saturating_add(1);
+            entry.last_seen = now;
+            entry.example_path = path.to_string();
+            if !peer.is_empty() {
+                entry.peer = peer.to_string();
+            }
+        }
+        Handle {
+            registry: Arc::clone(self),
+            key,
+        }
+    }
+
+    /// 当前会话快照（按活跃时间倒序）。
+    pub fn snapshot(&self) -> Vec<UnicastSession> {
+        let now = Instant::now();
+        let mut map = self.sessions.lock().unwrap();
+        map.retain(|_, e| now.duration_since(e.last_seen) < IDLE_TIMEOUT);
+        let mut out: Vec<UnicastSession> = map
+            .values()
+            .map(|e| UnicastSession {
+                kind: e.kind,
+                authority: e.authority.clone(),
+                group: e.group.clone(),
+                example_path: e.example_path.clone(),
+                peer: e.peer.clone(),
+                requests: e.requests,
+                bytes: e.bytes,
+                last_status: e.last_status,
+                age_secs: now.duration_since(e.started).as_secs(),
+                idle_secs: now.duration_since(e.last_seen).as_secs(),
+            })
+            .collect();
+        out.sort_by(|a, b| a.idle_secs.cmp(&b.idle_secs));
+        out
+    }
+
+    /// 活跃会话数（面板计数用）。
+    pub fn active_count(&self) -> usize {
+        self.snapshot().len()
+    }
+}
+
+/// 会话句柄：`http_proxy` / `rtsp_proxy` 持有它，流式响应期间继续累加字节数。
+#[derive(Clone)]
+pub struct Handle {
+    registry: Arc<Registry>,
+    key: String,
+}
+
+impl Handle {
+    fn with_entry<F: FnOnce(&mut Entry)>(&self, f: F) {
+        if let Some(e) = self.registry.sessions.lock().unwrap().get_mut(&self.key) {
+            f(e);
+            e.last_seen = Instant::now();
+        }
+    }
+
+    /// 记录上游状态码。
+    pub fn status(&self, code: u16) {
+        self.with_entry(|e| e.last_status = code);
+    }
+
+    /// 累加已转发的字节数（播放列表整包、流式分片按块）。
+    pub fn add_bytes(&self, n: u64) {
+        if n == 0 {
+            return;
+        }
+        self.with_entry(|e| e.bytes = e.bytes.saturating_add(n));
+    }
+}
+
+/// `/000000002000/201500000063/index.m3u8` → `/000000002000/201500000063`
+fn group_key(path: &str) -> String {
+    let mut out = String::new();
+    for seg in path.split('/').filter(|s| !s.is_empty()).take(GROUP_DEPTH) {
+        out.push('/');
+        out.push_str(seg);
+    }
+    if out.is_empty() {
+        "/".to_string()
+    } else {
+        out
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn group_key_folds_a_playlist_and_its_segments_into_one_session() {
+        assert_eq!(
+            group_key("/000000002000/201500000063/index.m3u8"),
+            "/000000002000/201500000063"
+        );
+        assert_eq!(
+            group_key("/000000002000/201500000063/1000.m3u8"),
+            "/000000002000/201500000063"
+        );
+        assert_eq!(
+            group_key("/000000002000/201500000063/1/1000/202609/x.ts"),
+            "/000000002000/201500000063"
+        );
+        // A short path is used as-is; an empty one collapses to "/".
+        assert_eq!(group_key("/a.ts"), "/a.ts");
+        assert_eq!(group_key(""), "/");
+    }
+
+    #[test]
+    fn sessions_are_grouped_counted_and_swept() {
+        let reg = Registry::new();
+        let h1 = reg.begin("hls", "10.0.0.5:8080", "/p/ch/index.m3u8", "192.168.1.9:5000");
+        h1.status(200);
+        h1.add_bytes(354);
+        // The segments of the same play land in the same session.
+        let h2 = reg.begin("hls", "10.0.0.5:8080", "/p/ch/1/seg1.ts", "192.168.1.9:5000");
+        h2.add_bytes(1000);
+        // A different channel or authority is a different session.
+        reg.begin("hls", "10.0.0.5:8080", "/p/other/index.m3u8", "192.168.1.9:5000");
+        reg.begin("rtsp", "10.0.0.6:554", "/live", "192.168.1.9:5000");
+
+        let snaps = reg.snapshot();
+        assert_eq!(snaps.len(), 3);
+        let ours = snaps
+            .iter()
+            .find(|s| s.group == "/p/ch")
+            .expect("the channel's session");
+        assert_eq!(ours.requests, 2);
+        assert_eq!(ours.bytes, 1354);
+        assert_eq!(ours.last_status, 200);
+        assert_eq!(ours.peer, "192.168.1.9:5000");
+    }
+}

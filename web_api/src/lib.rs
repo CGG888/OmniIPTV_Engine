@@ -33,6 +33,7 @@ pub mod net_ifaces;
 pub mod seek;
 pub mod admin_token;
 pub mod upstream;
+pub mod unicast_sessions;
 
 pub use error::{Error, Result};
 pub use state::AppState;

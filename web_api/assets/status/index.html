@@ -129,6 +129,24 @@
   </section>
 
   <section class="panel">
+    <h2>单播 / 回看会话 <span class="count" id="uniCount"></span>
+      <span class="right">HTTP / HLS / RTSP 代理</span></h2>
+    <div class="tblwrap" id="uniTblWrap">
+      <table>
+        <thead>
+          <tr>
+            <th>类型</th><th>上游</th><th>最近请求</th>
+            <th class="num">请求</th><th class="num">已转发</th><th class="num">空闲</th><th class="num">上游状态</th>
+          </tr>
+        </thead>
+        <tbody id="uniBody"></tbody>
+      </table>
+    </div>
+    <div id="uniEmpty" class="empty" style="display:none">暂无单播 / 回看会话（播放单播源或回看时在此出现）</div>
+    <div class="counters"><span>按播放会话聚合：同一路的播放列表与分片算一条；空闲 30 秒后自动消失（单播与回看走代理，不进组播注册表）</span></div>
+  </section>
+
+  <section class="panel">
     <h2>逻辑频道 · 源健康与熔断器 <span class="count" id="srcCount"></span></h2>
     <div class="tblwrap" id="srcTblWrap">
       <table>
