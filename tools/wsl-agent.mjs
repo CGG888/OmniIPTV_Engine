@@ -246,30 +246,39 @@ function autoTick() {
 }
 
 // --- 产物 -----------------------------------------------------------------
+/** 列出 dist/ 产物。返回 Promise，调用方可 await（否则会读到上一次的旧数组）。 */
 function refreshArtifacts() {
-  const child = wslSpawn(
-    'cd "$HOME/$WSL_REPO" 2>/dev/null || exit 0; for f in dist/*.tar.gz; do [ -f "$f" ] || continue; ' +
-      'printf "%s|%s|%s\\n" "$(basename "$f")" "$(stat -c %s "$f")" "$(stat -c %y "$f" | cut -d. -f1)"; done',
-  );
-  let out = '';
-  child.stdout.on('data', (b) => (out += String(b)));
-  const done = () => {
-    artifacts = out
-      .split(/\r?\n/)
-      .filter(Boolean)
-      .map((row) => {
-        const [name, size, mtime] = row.split('|');
-        const localPath = join(PULL_DIR, name);
-        let pulled = false;
-        try { pulled = existsSync(localPath) && statSync(localPath).size === Number(size); } catch { pulled = false; }
-        return { name, size: Number(size), mtime, pulled, localPath: pulled ? localPath : '' };
-      })
-      .filter((a) => a.name);
-    const last = history[history.length - 1];
-    emit({ type: 'artifacts', artifacts, commit: last ? last.commit : commitInfo().sha });
-  };
-  child.on('close', done);
-  child.on('error', () => emit({ type: 'artifacts', artifacts: [], error: `WSL 调用失败（${DISTRO}）` }));
+  return new Promise((resolve) => {
+    const child = wslSpawn(
+      `cd "$HOME/${WSL_HOME_REPO}" 2>/dev/null || exit 0; for f in dist/*.tar.gz; do [ -f "$f" ] || continue; ` +
+        'printf "%s|%s|%s\\n" "$(basename "$f")" "$(stat -c %s "$f")" "$(stat -c %y "$f" | cut -d. -f1)"; done',
+    );
+    let out = '';
+    child.stdout.on('data', (b) => (out += String(b)));
+    child.stderr.on('data', (b) => push(`[ls] ${String(b).trim()}`, 'warn'));
+    const done = () => {
+      artifacts = out
+        .split(/\r?\n/)
+        .filter(Boolean)
+        .map((row) => {
+          const [name, size, mtime] = row.split('|');
+          const localPath = join(PULL_DIR, name);
+          let pulled = false;
+          try { pulled = existsSync(localPath) && statSync(localPath).size === Number(size); } catch { pulled = false; }
+          return { name, size: Number(size), mtime, pulled, localPath: pulled ? localPath : '' };
+        })
+        .filter((a) => a.name);
+      const last = history[history.length - 1];
+      emit({ type: 'artifacts', artifacts, commit: last ? last.commit : commitInfo().sha });
+      resolve(artifacts);
+    };
+    child.on('close', done);
+    child.on('error', () => {
+      artifacts = [];
+      emit({ type: 'artifacts', artifacts: [], error: `WSL 调用失败（${DISTRO}）` });
+      resolve(artifacts);
+    });
+  });
 }
 
 /** 把 dist/*.tar.gz 拷回 Windows（走 wsl cat → 本地文件，兼容 WSL1）。 */
@@ -407,7 +416,7 @@ $('clr').onclick = () => (log.textContent = '');
 mkdirSync(join(WIN_REPO, '.tmp'), { recursive: true });
 try { if (existsSync(LOG_FILE)) buffer.push(...readFileSync(LOG_FILE, 'utf8').split(/\r?\n/).filter(Boolean).slice(-200).map((l) => ({ ts: l.slice(12, 20), line: l.replace(/^\[[^\]]+\]\[[a-z]+\]\s*/, ''), level: /\]\[error\]/.test(l) ? 'error' : /\]\[warn\]/.test(l) ? 'warn' : 'info' }))); } catch { /* 忽略 */ }
 
-createServer((req, res) => {
+createServer(async (req, res) => {
   const url = new URL(req.url, `http://127.0.0.1:${PORT}`);
   const given = url.searchParams.get('token') || req.headers['x-agent-token'];
   const send = (code, type, body) => { res.writeHead(code, { 'content-type': type }); res.end(body); };
@@ -454,7 +463,7 @@ createServer((req, res) => {
     const last = history[history.length - 1] || null;
     return json(200, { job: last, kind: last ? last.errorKind : 'none', errors: last ? last.errors : [] });
   }
-  if (url.pathname === '/artifacts') { refreshArtifacts(); return json(200, { artifacts, pullDir: PULL_DIR }); }
+  if (url.pathname === '/artifacts') { const list = await refreshArtifacts(); return json(200, { artifacts: list, pullDir: PULL_DIR }); }
 
   if (url.pathname === '/artifact') {
     const name = url.searchParams.get('name') || '';
