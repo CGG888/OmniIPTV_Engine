@@ -466,6 +466,19 @@ createServer(async (req, res) => {
     return;
   }
 
+  if (url.pathname === '/debug') {
+    // 自证端点：把运行时的命令表原样吐出来，避免"源码看着对、运行时是 NaN"这种猜谜
+    const shellTable = Object.fromEntries(
+      Object.entries(SHELL).map(([k, v]) => [k, { type: typeof v, preview: String(v).slice(0, 120) }]),
+    );
+    const sample = `cd "$HOME/${WSL_HOME_REPO}" 2>/dev/null || exit 3; ${SHELL.sync} && ${SHELL.check}`;
+    return json(200, {
+      shell: shellTable,
+      env: { WSL_HOME_REPO: String(WSL_HOME_REPO), WIN_REPO, winRepoWsl: winPathToWsl(WIN_REPO), distro: DISTRO },
+      sampleWrapped: sample,
+      node: process.version,
+    });
+  }
   if (url.pathname === '/status') return json(200, status());
   if (url.pathname === '/watch') {
     if (req.method === 'GET') return json(200, status().watch);
