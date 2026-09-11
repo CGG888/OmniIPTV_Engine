@@ -105,7 +105,15 @@ export CARGO_TARGET_MIPSEL_UNKNOWN_LINUX_MUSL_LINKER="$CROSS-gcc"
 # 而自建 std 的 sysroot 里没有这些 → 链接必然失败（"cannot find crt1.o"）。
 # `link-self-contained=no` 让它交给外部 GCC/Bootlin 工具链，并显式给出其 sysroot。
 CROSS_SYSROOT=$(find "$(dirname "$CROSS")/.." -maxdepth 3 -type d -name sysroot 2>/dev/null | head -n1)
-export RUSTFLAGS="${RUSTFLAGS:-} -C target-feature=+crt-static -C link-self-contained=no -C panic=abort"
+# `-Z build-std` + `link-self-contained=no` 时 rustc 不再自带 musl 的
+# `libunwind.a`，而 musl 交叉工具链也不提供它 → 链接报 `cannot find -lunwind`。
+# panic=abort 下不会真正使用 unwinding 符号，补一个空归档即可。
+STUB_DIR="$PWD/.link-stubs"
+mkdir -p "$STUB_DIR"
+if [ ! -f "$STUB_DIR/libunwind.a" ]; then
+  "$CROSS-ar" rcs "$STUB_DIR/libunwind.a"
+fi
+export RUSTFLAGS="${RUSTFLAGS:-} -C target-feature=+crt-static -C link-self-contained=no -C panic=abort -C link-arg=-L$STUB_DIR"
 [ -n "$CROSS_SYSROOT" ] && export RUSTFLAGS="$RUSTFLAGS -C link-arg=--sysroot=$CROSS_SYSROOT"
 log "sysroot：${CROSS_SYSROOT:-（未找到，交给 GCC 默认搜索路径）}"
 # panic=abort：musl 交叉工具链没有 libunwind（`-lunwind` 会链接失败），且能省体积；
