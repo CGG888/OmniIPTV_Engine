@@ -216,7 +216,11 @@ const MODE_PROBE_SWITCH_VOTES: u32 = 4;
 /// Does `payload` look like MPEG-TS? Mirrors what rtp2httpd checks before
 /// accepting a bare-TS datagram: 188-byte alignment plus the 0x47 sync byte at
 /// the start and at up to three successive packet boundaries.
-fn looks_like_mpegts(payload: &[u8]) -> bool {
+///
+/// Public because the FCC unicast path must apply the **same** gate: forwarding
+/// whatever a datagram happens to contain put control/garbage bytes straight
+/// into the client's TS stream.
+pub fn looks_like_mpegts(payload: &[u8]) -> bool {
     if payload.len() < TS_PACKET_SIZE || payload[0] != TS_SYNC_BYTE {
         return false;
     }
@@ -1707,6 +1711,28 @@ pub fn strip_rtp_payload(payload: &[u8]) -> &[u8] {
     payload
 }
 
+/// TS payload of a datagram on the **FCC unicast** path, or `None` when the
+/// datagram carries no usable media.
+///
+/// Content-first, exactly like [`classify_datagram`]: RTP whose payload is
+/// 188-aligned MPEG-TS, else a datagram that is itself MPEG-TS. The multicast rx
+/// thread has had this gate since T-05; the unicast path used to forward every
+/// non-RTCP datagram verbatim (RTP header stripped, nothing else checked), which
+/// is how control/garbage bytes end up inside the client's stream and the player
+/// gives up a second later.
+pub fn fcc_media_payload(data: &[u8]) -> Option<&[u8]> {
+    if let Some((s, e)) = rtp_payload(data).filter(|(s, e)| e > s) {
+        let payload = &data[s..e];
+        if looks_like_mpegts(payload) {
+            return Some(payload);
+        }
+    }
+    if looks_like_mpegts(data) {
+        return Some(data);
+    }
+    None
+}
+
 impl Channel {
     fn new(
         key: ChannelKey,
@@ -2149,8 +2175,7 @@ mod tests {
     }
 
     #[test]
-    fn looks_like_mpegts_checks_alignment_and_sync_bytes() {
-        assert!(looks_like_mpegts(&bare_ts(7)));
+    fn looks_like_mpegts_checks_alignment_and_sync_bytes() {        assert!(looks_like_mpegts(&bare_ts(7)));
         assert!(looks_like_mpegts(&bare_ts(1)));
         // Not 188-aligned → reject (a player's demuxer would desync).
         let mut short = bare_ts(2);
@@ -2178,6 +2203,26 @@ mod tests {
         let (mode, range) = classify_datagram(&pkt);
         assert_eq!(mode, ChannelMode::Rtp);
         assert_eq!(range, Some((12, pkt.len())));
+    }
+
+    #[test]
+    fn fcc_media_payload_only_passes_ts() {
+        // RTP wrapping TS → the TS payload after the 12-byte header.
+        let pkt = rtp_wrapped_ts(4);
+        let payload = fcc_media_payload(&pkt).expect("RTP+TS is media");
+        assert_eq!(payload.len(), pkt.len() - 12);
+        assert_eq!(payload[0], TS_SYNC_BYTE);
+        // Bare TS is accepted as-is (some operators send it without RTP).
+        let bare = bare_ts(4);
+        assert_eq!(fcc_media_payload(&bare).map(|p| p.len()), Some(bare.len()));
+        // RTP whose payload is not 188-aligned TS (e.g. a truncated/foreign
+        // payload) must be dropped rather than spliced into the client stream.
+        let mut junk = vec![0x80u8, 96, 0, 7, 0, 0, 0, 0, 0, 0, 0, 9];
+        junk.extend(std::iter::repeat(0xAB).take(100));
+        assert!(fcc_media_payload(&junk).is_none());
+        // RTCP / too short.
+        assert!(fcc_media_payload(&[0x84, 205, 0, 2, 0, 0, 0, 0]).is_none());
+        assert!(fcc_media_payload(&[]).is_none());
     }
 
     /// The regression the probe exists for: a first datagram that is *not*

@@ -143,10 +143,59 @@ pub fn parse(buf: &[u8]) -> Packet {
     }
 }
 
-/// True when the datagram is RTP media (v2) rather than the RTCP feedback the
-/// same socket also receives.
+/// True when the datagram is RTCP control rather than RTP media.
+///
+/// Mirrors the reference implementation's `is_rtcp_packet`: version 2, payload
+/// type in the RTCP range (200–211 — SR/RR/SDES/BYE/APP/RTPFB/PSFB/XR…), and a
+/// length field that fits. Checking only `PT != 205` (as this did initially)
+/// let every other RTCP type through as "media", and its bytes were then
+/// stripped of 12 bytes and spliced into the client's TS.
+pub fn is_rtcp(buf: &[u8]) -> bool {
+    if buf.len() < 8 || (buf[0] >> 6) & 0x03 != 2 {
+        return false;
+    }
+    let pt = buf[1];
+    if !(200..=211).contains(&pt) {
+        return false;
+    }
+    let len_words = u16::from_be_bytes([buf[2], buf[3]]);
+    let packet_len = (len_words as usize + 1) * 4;
+    packet_len > 0 && packet_len <= buf.len()
+}
+
+/// True when the datagram is RTP media (v2 and not RTCP).
 pub fn is_rtp_media(buf: &[u8]) -> bool {
-    buf.len() >= 12 && (buf[0] & 0xC0) == 0x80 && buf[1] != PT_RTPFB
+    buf.len() >= 12 && (buf[0] & 0xC0) == 0x80 && !is_rtcp(buf)
+}
+
+/// One-line description of a datagram for the "first packet" diagnostic.
+///
+/// Field logs could only say "1771 packets forwarded" while the player kept
+/// giving up; this says *what* those packets were (RTP header fields, payload
+/// head bytes, TS alignment).
+pub fn describe_datagram(buf: &[u8]) -> String {
+    if buf.len() < 12 {
+        return format!("{}B (shorter than an RTP header)", buf.len());
+    }
+    let payload = crate::channel::strip_rtp_payload(buf);
+    let head: String = payload
+        .iter()
+        .take(8)
+        .map(|b| format!("{:02x}", b))
+        .collect();
+    format!(
+        "{}B rtp=v{} pt={} seq={} ts={} ssrc=0x{:08X} payload={}B head={} ts_ok={} rtcp={}",
+        buf.len(),
+        (buf[0] >> 6) & 0x03,
+        buf[1] & 0x7F,
+        u16::from_be_bytes([buf[2], buf[3]]),
+        u32::from_be_bytes([buf[4], buf[5], buf[6], buf[7]]),
+        u32::from_be_bytes([buf[8], buf[9], buf[10], buf[11]]),
+        payload.len(),
+        head,
+        crate::channel::looks_like_mpegts(payload),
+        is_rtcp(buf)
+    )
 }
 
 /// FCC session state (mirrors the operator state machine).
@@ -594,6 +643,40 @@ mod tests {
         let rtcp = [0x84, PT_RTPFB, 0, 2, 0, 0, 0, 0, 0, 0, 0, 0];
         assert!(!is_rtp_media(&rtcp));
         assert!(!is_rtp_media(&[0x47; 20])); // bare TS is not RTP
+    }
+
+    #[test]
+    fn every_rtcp_type_is_control_not_media() {
+        // Regression: only PT 205 used to be recognised, so an RTCP SR/RR/XR
+        // (PT 200/201/207…) was treated as media, had 12 bytes chopped off and
+        // was spliced into the client's TS stream.
+        for pt in 200u8..=211 {
+            let mut rtcp = [0u8; 32];
+            rtcp[0] = 0x80; // version 2
+            rtcp[1] = pt;
+            rtcp[2..4].copy_from_slice(&7u16.to_be_bytes()); // (7+1)*4 = 32 bytes
+            assert!(is_rtcp(&rtcp), "PT {pt} must be RTCP");
+            assert!(!is_rtp_media(&rtcp), "PT {pt} must not be media");
+        }
+        // An RTP payload type (e.g. 33 = MPEG-TS) is media.
+        let media = [0x80u8, 33, 0, 1, 0, 0, 0, 0, 0, 0, 0, 1];
+        assert!(!is_rtcp(&media));
+        assert!(is_rtp_media(&media));
+        // A length field that overflows the datagram is not accepted as RTCP.
+        let bad = [0x80u8, 200, 0xFF, 0xFF, 0, 0, 0, 0];
+        assert!(!is_rtcp(&bad));
+    }
+
+    #[test]
+    fn the_first_datagram_description_names_the_fields() {
+        let mut dg = vec![0x80u8, 33, 0x04, 0xD2, 0, 0, 0x64, 0, 0xEF, 0x4C, 0xFD, 0x96];
+        dg.extend(std::iter::repeat(0x47).take(188)); // one TS packet
+        let text = describe_datagram(&dg);
+        assert!(text.contains("pt=33"), "{text}");
+        assert!(text.contains("seq=1234"), "{text}");
+        assert!(text.contains("ssrc=0xEF4CFD96"), "{text}");
+        assert!(text.contains("head=4747"), "{text}");
+        assert!(text.contains("ts_ok=true"), "{text}");
     }
 
     #[test]

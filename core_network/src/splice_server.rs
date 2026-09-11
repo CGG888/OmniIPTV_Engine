@@ -28,7 +28,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 use tracing::{debug, info, trace, warn};
 
-use crate::channel::{strip_rtp_payload, ChannelCfg, ChannelKey, ChannelRegistry};
+use crate::channel::{ChannelCfg, ChannelKey, ChannelRegistry};
 use crate::fcc;
 use crate::policy::{Admission, SourceAddr, SourcePolicy};
 
@@ -605,6 +605,8 @@ fn fcc_prelude(
     // channel visibly change (FCC 单播起播 → 已切组播) while it keeps playing.
     registry.set_fcc_phase(key, 1);
     let mut announced_unicast = false;
+    /// Datagrams that looked like media but carried no 188-aligned MPEG-TS.
+    let mut non_media = 0u64;
     let mut buf = vec![0u8; 2048];
     let devnull = unsafe {
         libc::open(
@@ -705,17 +707,32 @@ fn fcc_prelude(
             };
             match sess.on_datagram(&buf[..n]) {
                 fcc::Action::ForwardMedia => {
-                    let payload = strip_rtp_payload(&buf[..n]);
-                    if payload.is_empty() {
-                        continue;
+                    if !announced_unicast {
+                        announced_unicast = true;
+                        // Say what the burst actually is: the summary line alone
+                        // ("N packets forwarded") could not explain a player that
+                        // keeps giving up while packets clearly flow.
+                        info!(
+                            "FCC {}:{} first unicast datagram: {}",
+                            mcast_ip,
+                            mcast_port,
+                            fcc::describe_datagram(&buf[..n])
+                        );
+                        registry.set_fcc_phase(key, 2);
                     }
+                    // Content-first gate, identical to the multicast rx thread:
+                    // RTP whose payload is 188-aligned MPEG-TS, else a bare-TS
+                    // datagram. Forwarding "everything that is not RTCP" (the
+                    // previous behaviour) splices control/garbage bytes into the
+                    // client's stream.
+                    let Some(payload) = crate::channel::fcc_media_payload(&buf[..n]) else {
+                        non_media = non_media.saturating_add(1);
+                        deadline = sync_deadline;
+                        continue;
+                    };
                     if !write_client(tcp_fd, payload) {
                         outcome = FccOutcome::ClientGone;
                         break;
-                    }
-                    if !announced_unicast {
-                        announced_unicast = true;
-                        registry.set_fcc_phase(key, 2);
                     }
                     // Media is flowing: the remaining wait is for the sync
                     // notification (bounded), not for the request/media phases.
@@ -765,14 +782,11 @@ fn fcc_prelude(
             match sess.recv(&mut buf) {
                 Ok(0) => continue,
                 Ok(n) => {
-                    if fcc::is_rtp_media(&buf[..n]) {
-                        let payload = strip_rtp_payload(&buf[..n]);
-                        if !payload.is_empty() {
-                            tail_packets += 1;
-                            if !write_client(tcp_fd, payload) {
-                                outcome = FccOutcome::ClientGone;
-                                break;
-                            }
+                    if let Some(payload) = crate::channel::fcc_media_payload(&buf[..n]) {
+                        tail_packets += 1;
+                        if !write_client(tcp_fd, payload) {
+                            outcome = FccOutcome::ClientGone;
+                            break;
                         }
                     }
                 }
@@ -823,7 +837,7 @@ fn fcc_prelude(
     // actually arrived) invisible in the field logs.
     info!(
         "FCC {}:{} prelude ended as {:?} after {:?} ({} unicast packets / {} bytes, {} probes, \
-         state {:?}, peer {})",
+         {} non-TS datagrams dropped, state {:?}, peer {})",
         mcast_ip,
         mcast_port,
         outcome,
@@ -831,6 +845,7 @@ fn fcc_prelude(
         sess.unicast_packets,
         sess.unicast_bytes,
         sess.probes(),
+        non_media,
         sess.state(),
         peer
     );
