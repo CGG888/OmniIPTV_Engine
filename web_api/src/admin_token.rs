@@ -85,6 +85,10 @@ impl AdminToken {
     }
 
     /// Does the request carry the right token?
+    ///
+    /// A pure credential check: whether the token is *required* is
+    /// [`AdminToken::gate`]'s decision (mode- and path-dependent), so this stays
+    /// independent of the mode.
     pub fn authorize(&self, headers: &HeaderMap, query: Option<&str>) -> bool {
         if self.token.is_empty() {
             return false;
@@ -338,7 +342,10 @@ mod tests {
         let gate = AdminToken::new(Mode::Off, "s3cret");
         assert!(!gate.gate(&Method::POST, "/api/channels"));
         assert!(!gate.gate(&Method::GET, "/api/config"));
-        assert!(!gate.authorize(&headers(&[]), Some("admin_token=s3cret")));
+        // `authorize` is a pure credential check — it is only consulted for a
+        // request that `gate` already flagged, so it stays mode-independent.
+        assert!(gate.authorize(&headers(&[]), Some("admin_token=s3cret")));
+        assert!(!gate.authorize(&headers(&[]), Some("admin_token=wrong")));
     }
 
     #[test]
