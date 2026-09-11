@@ -2,40 +2,53 @@
 // ---------------------------------------------------------------------------
 // wsl-agent —— 本地 WSL 编译/测试代理（①→②→③ 里的 ②）
 //
-// 能力：
-//   · 实时日志（SSE，断线自动重连；新连上补发最近 N 行）
-//   · 错误高亮 + 错误汇总（error/failed/panic/E0xxx 等模式）+ 退出码
-//   · **提交 ID**：每个任务启动时记录 Windows 仓库的 HEAD（短 sha + 标题），
-//     产物列表里也标注它由哪个 commit 编出
-//   · **产物列表 + 下载**：列出 WSL 侧 dist/ 的 tar.gz（名字/大小/时间/commit），
-//     可单点下载（流式），也可一键拉回 Windows
-//   · 白名单控制：sync / check / test / build <arch> / stop / clean / pull
+// 设计原则（都是踩坑换来的）：
+//   1. **参数一律走环境变量**，不在 shell 命令里拼路径 —— WSL 传参遇到空格/
+//      引号会静默丢引号（`cp "/mnt/d/a b/x"` → `cp /mnt/d/a b/x`）；
+//   2. **只绑 127.0.0.1 + token + 白名单动作**，arch 走枚举，产物名正则校验，
+//      不做任意 shell 透传；
+//   3. 每个任务记录"运行指纹"：任务号 / commit / 起止 / 耗时 / 退出码 /
+//      错误分类（env|link|compile|test|other）/ 首个错误原文；
+//   4. 日志落盘（--log-file），重启后仍能看到历史；SSE 断线自动重连。
 //
-// 安全：只绑 127.0.0.1；随机 token（或 --token 指定）；命令全部白名单，
-//       arch 走枚举；产物名做正则校验，禁止路径穿越。
+// 端点（全部需 token）：
+//   GET  /                     面板（状态/按钮/产物/历史/错误/日志）
+//   GET  /events               SSE 实时流（日志 + 状态 + 产物）
+//   GET  /status               JSON 状态（含 lastJob 指纹与最近 20 次历史）
+//   GET  /errors               JSON 最近一次任务的错误集合
+//   GET  /tail?n=200           纯文本最近 N 行（给 agent 自己读，免人工复制）
+//   GET  /artifacts            JSON 产物列表（名字/大小/时间/commit/Windows 路径）
+//   GET  /artifact?name=x     下载单个产物（仅 dist/*.tar.gz）
+//   POST /sync                 把 Windows 仓库同步进 WSL（tar 流，排除 .git/target）
+//   POST /check | /test | /clean
+//   POST /build {arch}         amd64|arm64|armv7|mipsel
+//   POST /pull                 把 dist/*.tar.gz 拷回 Windows 目录
+//   POST /stop                 结束当前任务（只杀编译相关进程）
 //
 // 用法：node tools/wsl-agent.mjs [--port 18080] [--token xxx] [--distro Ubuntu]
 // ---------------------------------------------------------------------------
 import { spawn, execFileSync } from 'node:child_process';
 import { createServer } from 'node:http';
 import { randomBytes } from 'node:crypto';
-import { createReadStream } from 'node:fs';
+import { appendFileSync, existsSync, mkdirSync, readFileSync, statSync } from 'node:fs';
+import { join } from 'node:path';
 
 const argv = process.argv.slice(2);
 const argOf = (name, fallback) => {
   const i = argv.indexOf(name);
   return i >= 0 && argv[i + 1] ? argv[i + 1] : fallback;
 };
+const hasFlag = (name) => argv.includes(name);
 
 const PORT = Number(argOf('--port', process.env.WSL_AGENT_PORT || 18080));
 const TOKEN = argOf('--token', randomBytes(16).toString('hex'));
 const DISTRO = argOf('--distro', process.env.WSL_DISTRO || 'Ubuntu');
-const WSL_REPO = argOf('--wsl-repo', process.env.WSL_REPO || '$HOME/omni-build');
 const WIN_REPO = argOf('--win-repo', process.env.WIN_REPO || process.cwd());
+const WSL_HOME_REPO = argOf('--wsl-repo', process.env.WSL_REPO || 'omni-build'); // 相对 $HOME
+const PULL_DIR = argOf('--pull-dir', process.env.WSL_AGENT_PULL_DIR || join(WIN_REPO, '.tmp', 'artifacts'));
+const LOG_FILE = argOf('--log-file', process.env.WSL_AGENT_LOG || join(WIN_REPO, '.tmp', 'wsl-agent.log'));
 const WSL_EXE = process.env.WSL_EXE || `${process.env.SystemRoot}\\System32\\wsl.exe`;
-const WIN_PULL_DIR = argOf('--pull-dir', process.env.WSL_AGENT_PULL_DIR || `${WIN_REPO}\\.tmp\\artifacts`);
 
-/** 白名单动作（arch 只接受枚举，不拼接用户输入）。 */
 const ARCHES = ['amd64', 'arm64', 'armv7', 'mipsel'];
 const TEST_SKIPS = [
   'epg_matcher::tests::test_match_channel',
@@ -44,21 +57,24 @@ const TEST_SKIPS = [
   'logo_store::tests::sanitize_keeps_safe_names_only',
   'logo_store::tests::upsert_and_list_registry',
 ];
-const COMMANDS = {
-  sync: 'bash -c "$(cat packaging/sync-from-windows.sh 2>/dev/null || echo \'echo 无同步脚本\')"',
+
+/** 白名单里的 shell 片段：只用 "$WSL_REPO" 等环境变量，不拼路径。 */
+const SHELL = {
+  sync: 'mkdir -p "$HOME/$WSL_REPO" && tar -C "$WIN_REPO_WSL" --exclude=.git --exclude=target -czf - . | tar -xzf - -C "$HOME/$WSL_REPO" && echo "synced $(git -C "$WIN_REPO_WSL" rev-parse --short HEAD 2>/dev/null || echo '-')"',
   check: 'cargo check --workspace --all-targets --locked',
   test: `cargo test --workspace --locked --exclude omni_qos_engine -- ${TEST_SKIPS.map((s) => `--skip ${s}`).join(' ')}`,
-  clean: 'cargo clean && rm -rf dist && echo cleaned',
-  listartifacts: 'ls -l dist/*.tar.gz 2>/dev/null || echo "(dist 为空)"',
+  clean: 'cargo clean; rm -rf dist; echo cleaned',
+  build: 'bash packaging/build-arch-local.sh "$ARCH"',
+  pull: 'ls dist/*.tar.gz 2>/dev/null || true',
+  stop: 'pkill -f "cargo|rustc|rustc_driver|cc1|ld|as " || true; echo stopped',
 };
 
-/** 错误行识别（用于高亮 + 汇总）。 */
-const ERROR_RE = /(^|\b)(error(\[E\d+\])?|failed|panic(ked)?|cannot find|not found|No such file|链接失败|Exec format error)\b/i;
+const ERROR_RE = /(^|\b)(error(\[E\d+\])?|failed|panic(ked)?|cannot find|not found|No such file|Exec format error)\b/i;
 
-/** 错误分类：一眼区分"环境 / 工具链链接 / 编译 / 测试"，避免每次都从头读全量日志。 */
+/** 错误分类：env(WSL/工具链环境) | link(链接) | compile(编译) | test(测试) | other */
 function classifyError(line) {
-  if (/Exec format error|cannot execute binary|Missing manifest|EACCES|rustup|WSL|No space left|inode/i.test(line)) return 'env';
-  if (/cannot find crt|crt1\.o|crti\.o|crtn\.o|-lunwind|cannot find -l|collect2|ld returned|link-self-contained|sysroot/i.test(line)) return 'link';
+  if (/Exec format error|cannot execute binary|Missing manifest|EACCES|rustup|No space left|inode|WSL|no such distro/i.test(line)) return 'env';
+  if (/cannot find crt|crt1\.o|crti\.o|crtn\.o|-lunwind|cannot find -l|collect2|ld returned|link-self-contained|sysroot|rcgu\.bc|\.o: No such file/i.test(line)) return 'link';
   if (/error\[E\d+\]|could not compile|cannot find (value|type|function)|mismatched types/i.test(line)) return 'compile';
   if (/test failed|panicked at|assertion .*failed|FAILED\.|test result: FAILED/i.test(line)) return 'test';
   return 'other';
@@ -66,10 +82,21 @@ function classifyError(line) {
 
 const BUFFER_MAX = 3000;
 const HISTORY_MAX = 20;
-const buffer = []; // { ts, line, level }
+const buffer = [];
 const clients = new Set();
 const history = [];
 let current = null;
+let jobSeq = 0;
+let artifacts = [];
+
+// --- 工具函数 -------------------------------------------------------------
+const now = () => new Date().toLocaleTimeString('zh-CN', { hour12: false });
+
+function winPathToWsl(p) {
+  const m = /^([A-Za-z]):[\\/](.*)$/.exec(p);
+  if (!m) return p.replace(/\\/g, '/');
+  return `/mnt/${m[1].toLowerCase()}/${m[2].replace(/\\/g, '/')}`;
+}
 
 function commitInfo() {
   try {
@@ -78,21 +105,21 @@ function commitInfo() {
     const branch = execFileSync('git', ['-C', WIN_REPO, 'rev-parse', '--abbrev-ref', 'HEAD'], { encoding: 'utf8' }).trim();
     return { sha, subject, branch };
   } catch (err) {
-    return { sha: '?', subject: `git 读取失败：${err.message.split('\n')[0]}`, branch: '?' };
+    return { sha: '?', subject: `git 读取失败：${String(err.message).split('\n')[0]}`, branch: '?' };
   }
 }
 
 function emit(event) {
-  const line = JSON.stringify(event);
-  for (const res of clients) res.write(`data: ${line}\n\n`);
+  const payload = `data: ${JSON.stringify(event)}\n\n`;
+  for (const res of clients) res.write(payload);
 }
 
 function push(text, level = 'info') {
-  const entry = { ts: new Date().toLocaleTimeString('zh-CN', { hour12: false }), line: text, level };
+  const entry = { ts: now(), line: text, level };
   buffer.push(entry);
   if (buffer.length > BUFFER_MAX) buffer.splice(0, buffer.length - BUFFER_MAX);
   emit({ type: 'log', ...entry });
-  if (process.env.WSL_AGENT_VERBOSE) process.stdout.write(`[${entry.level}] ${text}\n`);
+  try { appendFileSync(LOG_FILE, `[${new Date().toISOString()}][${level}] ${text}\n`); } catch { /* 日志写失败不影响功能 */ }
 }
 
 function levelOf(line) {
@@ -105,30 +132,55 @@ function status() {
   return {
     type: 'status',
     repo: WIN_REPO,
-    wslRepo: WSL_REPO,
+    wslRepo: `~/${WSL_HOME_REPO}`,
     distro: DISTRO,
+    pullDir: PULL_DIR,
+    logFile: LOG_FILE,
     commit: commitInfo(),
     running: current
-      ? { action: current.action, cmd: current.cmd, seconds: Math.round((Date.now() - current.startedAt) / 1000), commit: current.commit }
+      ? { id: current.id, action: current.action, cmd: current.cmd, seconds: Math.round((Date.now() - current.startedAt) / 1000), commit: current.commit }
       : null,
     lastJob: history[history.length - 1] || null,
     history: history.slice(-HISTORY_MAX),
   };
 }
 
-function broadcastStatus() {
-  emit(status());
+const broadcastStatus = () => emit(status());
+
+/** 统一 spawn：命令走环境变量，避免任何路径拼接/引号问题。 */
+function wslSpawn(shellCmd, extraEnv = {}) {
+  return spawn(WSL_EXE, ['-d', DISTRO, '-e', 'bash', '-lc', shellCmd], {
+    windowsHide: true,
+    env: {
+      ...process.env,
+      WSL_REPO: WSL_HOME_REPO,
+      WIN_REPO_WSL: winPathToWsl(WIN_REPO),
+      ...extraEnv,
+    },
+  });
 }
 
-/** 在 WSL 里跑白名单命令；stdout/stderr 逐行 → SSE（带 level 与错误汇总）。 */
-function runWsl(cmd, action) {
-  if (current) return { ok: false, error: `已有任务在跑：${current.action}（可先 POST /stop）` };
+function runAction(action, shellCmd, extraEnv = {}) {
+  if (current) return { ok: false, error: `已有任务在跑（#${current.id} ${current.action}），可先 POST /stop` };
   const commit = commitInfo();
-  const child = spawn(WSL_EXE, ['-d', DISTRO, '-e', 'bash', '-lc', `cd ${WSL_REPO} && ${cmd}`], { windowsHide: true });
-  const job = { action, cmd, commit: commit.sha, subject: commit.subject, startedAt: Date.now(), durationMs: 0, exitCode: null, errors: [] };
+  const job = {
+    id: ++jobSeq,
+    action,
+    cmd: shellCmd,
+    commit: commit.sha,
+    subject: commit.subject,
+    startedAt: Date.now(),
+    startedAtText: new Date().toLocaleString('zh-CN', { hour12: false }),
+    durationMs: 0,
+    exitCode: null,
+    errors: [],
+    errorKind: 'none',
+    firstError: '',
+  };
+  const child = wslSpawn(shellCmd, extraEnv);
   current = { ...job, child };
-  push(`==> ${action} 开始（commit ${commit.sha} · ${commit.subject}）`, 'info');
-  push(`    $ ${cmd}`, 'info');
+  push(`==> #${job.id} ${action} 开始（commit ${commit.sha} · ${commit.subject}）`);
+  push(`    $ ${shellCmd}`);
   broadcastStatus();
 
   const onData = (buf) => {
@@ -145,43 +197,80 @@ function runWsl(cmd, action) {
   const finish = (code, note) => {
     job.durationMs = Date.now() - job.startedAt;
     job.exitCode = code;
-    // 每次运行的"指纹"：任务号 + 提交 + 首个错误的分类/原文，用于区分不同轮次
     job.errorKind = job.errors.length ? classifyError(job.errors[0]) : 'none';
     job.firstError = job.errors[0] || '';
     if (note) push(note, 'error');
-    push(`==> ${action} 结束（exit=${code}，耗时 ${(job.durationMs / 1000).toFixed(1)}s，错误行 ${job.errors.length} 条${job.errorKind !== 'none' ? `，分类=${job.errorKind}` : ''}）`, code === 0 ? 'ok' : 'error');
+    push(
+      `==> #${job.id} ${action} 结束（exit=${code}，耗时 ${(job.durationMs / 1000).toFixed(1)}s，错误 ${job.errors.length} 条` +
+        `${job.errorKind !== 'none' ? `，分类=${job.errorKind}` : ''}）`,
+      code === 0 ? 'ok' : 'error',
+    );
     history.push(job);
     if (history.length > HISTORY_MAX) history.shift();
     current = null;
     broadcastStatus();
-    refreshArtifacts();
+    if (action === 'pull') pullArtifacts(false);
+    else refreshArtifacts();
   };
   child.on('close', (code) => finish(code));
-  child.on('error', (err) => finish(-1, `启动失败：${err.message}`));
-  return { ok: true };
+  child.on('error', (err) => finish(-1, `启动失败：${err.message}（检查 wsl.exe 与发行版 ${DISTRO}）`));
+  return { ok: true, job: { id: job.id, action, commit: job.commit } };
 }
 
-// --- 产物清单 -------------------------------------------------------------
-let artifacts = [];
+// --- 产物 -----------------------------------------------------------------
 function refreshArtifacts() {
-  const cmd = 'cd ' + WSL_REPO;
-  const child = spawn(WSL_EXE, ['-d', DISTRO, '-e', 'bash', '-lc',
-    `cd ${WSL_REPO} 2>/dev/null; for f in dist/*.tar.gz; do [ -f "$f" ] || continue; printf '%s|%s|%s\\n' "$(basename "$f")" "$(stat -c %s "$f")" "$(stat -c %y "$f" | cut -d. -f1)"; done`], { windowsHide: true });
+  const child = wslSpawn(
+    'cd "$HOME/$WSL_REPO" 2>/dev/null || exit 0; for f in dist/*.tar.gz; do [ -f "$f" ] || continue; ' +
+      'printf "%s|%s|%s\\n" "$(basename "$f")" "$(stat -c %s "$f")" "$(stat -c %y "$f" | cut -d. -f1)"; done',
+  );
   let out = '';
   child.stdout.on('data', (b) => (out += String(b)));
-  child.on('close', () => {
+  const done = () => {
     artifacts = out
       .split(/\r?\n/)
       .filter(Boolean)
       .map((row) => {
         const [name, size, mtime] = row.split('|');
-        return { name, size: Number(size), mtime };
+        const localPath = join(PULL_DIR, name);
+        let pulled = false;
+        try { pulled = existsSync(localPath) && statSync(localPath).size === Number(size); } catch { pulled = false; }
+        return { name, size: Number(size), mtime, pulled, localPath: pulled ? localPath : '' };
       })
       .filter((a) => a.name);
-    const lastCommit = history[history.length - 1];
-    emit({ type: 'artifacts', artifacts, commit: lastCommit ? lastCommit.commit : commitInfo().sha });
-  });
-  child.on('error', () => emit({ type: 'artifacts', artifacts: [], error: 'WSL 调用失败' }));
+    const last = history[history.length - 1];
+    emit({ type: 'artifacts', artifacts, commit: last ? last.commit : commitInfo().sha });
+  };
+  child.on('close', done);
+  child.on('error', () => emit({ type: 'artifacts', artifacts: [], error: `WSL 调用失败（${DISTRO}）` }));
+}
+
+/** 把 dist/*.tar.gz 拷回 Windows（走 wsl cat → 本地文件，兼容 WSL1）。 */
+function pullArtifacts(announce = true) {
+  if (!artifacts.length) {
+    if (announce) push('没有可拉回的产物（dist/ 为空）', 'warn');
+    return { ok: true, copied: 0 };
+  }
+  mkdirSync(PULL_DIR, { recursive: true });
+  let copied = 0;
+  for (const a of artifacts) {
+    if (!/^[A-Za-z0-9._-]+\.tar\.gz$/.test(a.name)) continue;
+    try {
+      const data = execFileSync(WSL_EXE, ['-d', DISTRO, '-e', 'cat', `$HOME/${WSL_HOME_REPO}/dist/${a.name}`], {
+        maxBuffer: 1 << 30,
+        env: { ...process.env, HOME: process.env.HOME },
+      });
+      const target = join(PULL_DIR, a.name);
+      // 用 Node 写文件，避免 shell 引号问题
+      execFileSync(process.execPath, ['-e', 'require("fs").writeFileSync(process.argv[1], Buffer.from(process.argv[2], "base64"))', target, data.toString('base64')], { maxBuffer: 1 << 30 });
+      copied += 1;
+      push(`已拉回：${a.name} → ${target}`, 'ok');
+    } catch (err) {
+      push(`拉回失败 ${a.name}：${String(err.message).split('\n')[0]}`, 'error');
+    }
+  }
+  if (announce) push(`拉回完成：${copied}/${artifacts.length}`, copied ? 'ok' : 'warn');
+  refreshArtifacts();
+  return { ok: true, copied };
 }
 
 // --- 页面 -----------------------------------------------------------------
@@ -191,10 +280,11 @@ body{background:#0b1526;color:#e2e8f0;font:13px/1.55 ui-monospace,Consolas,monos
 h3{margin:0 0 6px}.card{background:#0f1c31;border:1px solid #1e293b;border-radius:8px;padding:10px;margin-bottom:10px}
 button{background:#1e293b;color:#e2e8f0;border:1px solid #334155;border-radius:6px;padding:6px 10px;margin:0 6px 6px 0;cursor:pointer}
 button:hover{background:#273449}button:disabled{opacity:.5;cursor:not-allowed}
-#log{white-space:pre-wrap;background:#020617;border:1px solid #1e293b;border-radius:8px;padding:10px;height:52vh;overflow:auto}
+#log{white-space:pre-wrap;background:#020617;border:1px solid #1e293b;border-radius:8px;padding:10px;height:50vh;overflow:auto}
 .e{color:#f87171}.w{color:#fbbf24}.ok{color:#4ade80}.muted{color:#94a3b8}
 table{width:100%;border-collapse:collapse}td,th{border-bottom:1px solid #1e293b;padding:4px 6px;text-align:left}
-a{color:#60a5fa}
+a{color:#60a5fa}.badge{border-radius:4px;padding:1px 6px;font-size:12px}
+.b-env{background:#7f1d1d}.b-link{background:#78350f}.b-compile{background:#1e3a8a}.b-test{background:#4a1d96}.b-other{background:#334155}
 </style>
 <h3>WSL 编译/测试代理 <span id="state" class="muted">…</span></h3>
 <div class="card" id="meta"></div>
@@ -207,50 +297,56 @@ a{color:#60a5fa}
 <button data-act="build" data-arch="armv7">build armv7</button>
 <button data-act="build" data-arch="mipsel">build mipsel</button>
 <button data-act="clean">清理</button>
-<button data-act="stop">停止当前任务</button>
+<button data-act="stop">停止</button>
+<button data-act="pull">拉回产物</button>
+<button id="retry" type="button">重试上一次</button>
 <button id="clr" type="button">清屏</button>
 </div>
-<div class="card" style="margin-top:10px">
-<b>产物（WSL dist/）</b> <span class="muted" id="artHint"></span>
-<table id="arts"><thead><tr><th>文件</th><th>大小</th><th>时间</th><th>commit</th><th></th></tr></thead><tbody></tbody></table>
-</div>
-<div class="card"><b>最近任务</b><table id="hist"><thead><tr><th>动作</th><th>commit</th><th>耗时</th><th>exit</th><th>错误行</th></tr></thead><tbody></tbody></table></div>
-<div class="card"><b>错误汇总</b><div id="errs" class="muted">（无）</div></div>
+<div class="card"><b>产物（WSL dist/）</b> <span class="muted" id="artHint"></span>
+<table id="arts"><thead><tr><th>文件</th><th>大小</th><th>时间</th><th>commit</th><th>已拉回</th><th></th></tr></thead><tbody></tbody></table></div>
+<div class="card"><b>最近任务</b><table id="hist"><thead><tr><th>#</th><th>动作</th><th>commit</th><th>耗时</th><th>exit</th><th>错误</th><th>分类</th><th>首个错误</th></tr></thead><tbody></tbody></table></div>
+<div class="card"><b>错误汇总（最近一次）</b><div id="errs" class="muted">（无）</div></div>
 <div id="log"></div>
 <script>
 const token = new URLSearchParams(location.search).get('token') || '';
 const $ = (id) => document.getElementById(id);
 const log = $('log');
-const esc = (s) => s.replace(/[&<>]/g, (c) => ({'&':'&amp;','<':'&lt;','>':'&gt;'}[c]));
+const esc = (s) => String(s == null ? '' : s).replace(/[&<>]/g, (c) => ({'&':'&amp;','<':'&lt;','>':'&gt;'}[c]));
 const fmt = (b) => b > 1048576 ? (b/1048576).toFixed(2)+' MiB' : (b/1024).toFixed(1)+' KiB';
-let artifacts = [], lastCommit = '';
+let lastJob = null, lastArtifacts = [], curCommit = '';
+const api = (path, opts) => fetch(path + (path.includes('?') ? '&' : '?') + 'token=' + encodeURIComponent(token), opts);
 
 function renderStatus(s) {
-  lastCommit = s.commit.sha;
-  $('state').textContent = s.running ? ('运行中：' + s.running.action + ' · ' + s.running.seconds + 's') : '空闲';
+  curCommit = s.commit.sha;
+  $('state').textContent = s.running ? ('运行中 #' + s.running.id + ' ' + s.running.action + ' · ' + s.running.seconds + 's') : '空闲';
   $('state').className = s.running ? 'w' : 'ok';
   $('meta').innerHTML = 'repo <b>' + esc(s.repo) + '</b> · 分支 <b>' + esc(s.commit.branch) + '</b> · commit <b>' + esc(s.commit.sha) + '</b> <span class="muted">' + esc(s.commit.subject) + '</span><br>'
-    + 'WSL <b>' + esc(s.wslRepo) + '</b>（' + esc(s.distro) + '）'
-    + (s.lastJob ? '<br>上次：' + esc(s.lastJob.action) + ' @ ' + esc(s.lastJob.commit) + ' · exit ' + s.lastJob.exitCode + ' · 耗时 ' + (s.lastJob.durationMs/1000).toFixed(1) + 's · 错误行 ' + s.lastJob.errors.length : '');
-  const hb = $('hist').querySelector('tbody'); hb.innerHTML = '';
+    + 'WSL <b>' + esc(s.wslRepo) + '</b>（' + esc(s.distro) + '）· 拉回目录 <b>' + esc(s.pullDir) + '</b><br>'
+    + '日志文件 <span class="muted">' + esc(s.logFile) + '</span>';
+  const tb = $('hist').querySelector('tbody'); tb.innerHTML = '';
   (s.history || []).slice().reverse().forEach((j) => {
     const tr = document.createElement('tr');
-    tr.innerHTML = '<td>' + esc(j.action) + '</td><td>' + esc(j.commit) + '</td><td>' + (j.durationMs/1000).toFixed(1) + 's</td><td class="' + (j.exitCode === 0 ? 'ok' : 'e') + '">' + j.exitCode + '</td><td class="' + (j.errors.length ? 'e' : 'muted') + '">' + j.errors.length + '</td>';
-    hb.appendChild(tr);
+    tr.innerHTML = '<td>' + j.id + '</td><td>' + esc(j.action) + '</td><td>' + esc(j.commit) + '</td><td>' + (j.durationMs/1000).toFixed(1) + 's</td>'
+      + '<td class="' + (j.exitCode === 0 ? 'ok' : 'e') + '">' + j.exitCode + '</td>'
+      + '<td class="' + (j.errors.length ? 'e' : 'muted') + '">' + j.errors.length + '</td>'
+      + '<td><span class="badge b-' + (j.errorKind || 'other') + '">' + (j.errorKind || 'none') + '</span></td>'
+      + '<td class="muted" title="' + esc(j.firstError) + '">' + esc((j.firstError || '').slice(0, 70)) + '</td>';
+    tb.appendChild(tr);
   });
-  const last = s.lastJob;
-  $('errs').innerHTML = last && last.errors.length
-    ? last.errors.map((e) => '<div class="e">' + esc(e) + '</div>').join('')
+  lastJob = s.lastJob;
+  $('errs').innerHTML = lastJob && lastJob.errors.length
+    ? '<div class="muted">#' + lastJob.id + ' ' + esc(lastJob.action) + ' · ' + esc(lastJob.commit) + ' · 分类 ' + lastJob.errorKind + '</div>' + lastJob.errors.map((e) => '<div class="e">' + esc(e) + '</div>').join('')
     : '<span class="muted">（无）</span>';
 }
 
 function renderArtifacts(list, commit, hint) {
-  artifacts = list || [];
-  $('artHint').textContent = hint || (artifacts.length + ' 个');
+  lastArtifacts = list || [];
+  $('artHint').textContent = hint || (lastArtifacts.length + ' 个');
   const tb = $('arts').querySelector('tbody'); tb.innerHTML = '';
-  artifacts.forEach((a) => {
+  lastArtifacts.forEach((a) => {
     const tr = document.createElement('tr');
-    tr.innerHTML = '<td>' + esc(a.name) + '</td><td>' + fmt(a.size) + '</td><td class="muted">' + esc(a.mtime) + '</td><td>' + esc(commit || lastCommit) + '</td>'
+    tr.innerHTML = '<td>' + esc(a.name) + '</td><td>' + fmt(a.size) + '</td><td class="muted">' + esc(a.mtime) + '</td><td>' + esc(commit || curCommit) + '</td>'
+      + '<td class="' + (a.pulled ? 'ok' : 'muted') + '">' + (a.pulled ? '已拉回' : '未拉回') + '</td>'
       + '<td><a href="/artifact?name=' + encodeURIComponent(a.name) + '&token=' + encodeURIComponent(token) + '">下载</a></td>';
     tb.appendChild(tr);
   });
@@ -261,22 +357,25 @@ es.onmessage = (e) => {
   const ev = JSON.parse(e.data);
   if (ev.type === 'log') {
     const cls = ev.level === 'error' ? 'e' : ev.level === 'warn' ? 'w' : ev.level === 'ok' ? 'ok' : '';
-    log.insertAdjacentHTML('beforeend', '<span class="' + cls + '">' + esc(ev.line) + '</span>\\n');
+    log.insertAdjacentHTML('beforeend', '<span class="' + cls + '">' + esc(ev.ts) + ' ' + esc(ev.line) + '</span>\\n');
     log.scrollTop = log.scrollHeight;
   } else if (ev.type === 'status') renderStatus(ev);
   else if (ev.type === 'artifacts') renderArtifacts(ev.artifacts, ev.commit, ev.error);
 };
+function act(name, extra) {
+  return api('/' + name, { method: 'POST', body: JSON.stringify(extra || {}) })
+    .then((r) => r.json().catch(() => ({})))
+    .then((j) => { if (!j.ok) alert(j.error || '失败'); });
+}
+document.querySelectorAll('button[data-act]').forEach((b) => b.onclick = () => act(b.dataset.act, b.dataset.act === 'build' ? { arch: b.dataset.arch } : {}));
+$('retry').onclick = () => { if (!lastJob) return alert('还没有可重试的任务'); act(lastJob.action, lastJob.action.startsWith('build ') ? { arch: lastJob.action.split(' ')[1] } : {}); };
 $('clr').onclick = () => (log.textContent = '');
-document.querySelectorAll('button[data-act]').forEach((b) => b.onclick = async () => {
-  const act = b.dataset.act;
-  const body = JSON.stringify(act === 'build' ? { arch: b.dataset.arch } : {});
-  const r = await fetch('/' + act + '?token=' + encodeURIComponent(token), { method: 'POST', body });
-  const j = await r.json().catch(() => ({}));
-  if (!j.ok) alert(j.error || '失败');
-});
 </script>`;
 
 // --- HTTP -----------------------------------------------------------------
+mkdirSync(join(WIN_REPO, '.tmp'), { recursive: true });
+try { if (existsSync(LOG_FILE)) buffer.push(...readFileSync(LOG_FILE, 'utf8').split(/\r?\n/).filter(Boolean).slice(-200).map((l) => ({ ts: l.slice(12, 20), line: l.replace(/^\[[^\]]+\]\[[a-z]+\]\s*/, ''), level: /\]\[error\]/.test(l) ? 'error' : /\]\[warn\]/.test(l) ? 'warn' : 'info' }))); } catch { /* 忽略 */ }
+
 createServer((req, res) => {
   const url = new URL(req.url, `http://127.0.0.1:${PORT}`);
   const given = url.searchParams.get('token') || req.headers['x-agent-token'];
@@ -289,7 +388,7 @@ createServer((req, res) => {
 
   if (url.pathname === '/events') {
     res.writeHead(200, { 'content-type': 'text/event-stream', 'cache-control': 'no-cache', connection: 'keep-alive' });
-    for (const entry of buffer) res.write(`data: ${JSON.stringify({ type: 'log', ...entry })}\n\n`);
+    for (const entry of buffer.slice(-200)) res.write(`data: ${JSON.stringify({ type: 'log', ...entry })}\n\n`);
     res.write(`data: ${JSON.stringify(status())}\n\n`);
     res.write(`data: ${JSON.stringify({ type: 'artifacts', artifacts, commit: commitInfo().sha })}\n\n`);
     clients.add(res);
@@ -298,24 +397,20 @@ createServer((req, res) => {
   }
 
   if (url.pathname === '/status') return json(200, status());
-  // 纯文本尾巴：agent（我）用一次 GET 就能读到最近 N 行与错误，无需人工复制粘贴
   if (url.pathname === '/tail') {
     const n = Math.min(Number(url.searchParams.get('n') || 200) || 200, BUFFER_MAX);
-    const body = buffer.slice(-n).map((e) => `[${e.ts}][${e.level}] ${e.line}`).join('\n');
-    return send(200, 'text/plain; charset=utf-8', body + '\n');
+    return send(200, 'text/plain; charset=utf-8', buffer.slice(-n).map((e) => `[${e.ts}][${e.level}] ${e.line}`).join('\n') + '\n');
   }
   if (url.pathname === '/errors') {
     const last = history[history.length - 1] || null;
-    return json(200, { job: last, errors: last ? last.errors : [], kind: last ? last.errorKind : 'none' });
+    return json(200, { job: last, kind: last ? last.errorKind : 'none', errors: last ? last.errors : [] });
   }
-  if (url.pathname === '/artifacts') { refreshArtifacts(); return json(200, { artifacts }); }
+  if (url.pathname === '/artifacts') { refreshArtifacts(); return json(200, { artifacts, pullDir: PULL_DIR }); }
 
-  // 单文件下载（仅允许 dist/ 下的 *.tar.gz，禁止路径穿越）
   if (url.pathname === '/artifact') {
     const name = url.searchParams.get('name') || '';
     if (!/^[A-Za-z0-9._-]+\.tar\.gz$/.test(name)) return json(400, { ok: false, error: '非法产物名' });
-    const file = `${WSL_REPO}/dist/${name}`.replace(/^\$HOME/, '/home/lcmyhome');
-    const child = spawn(WSL_EXE, ['-d', DISTRO, '-e', 'cat', file], { windowsHide: true });
+    const child = wslSpawn(`cat "$HOME/$WSL_REPO/dist/${name}"`);
     res.writeHead(200, { 'content-type': 'application/gzip', 'content-disposition': `attachment; filename="${name}"` });
     child.stdout.pipe(res);
     child.on('error', () => res.destroy());
@@ -331,20 +426,21 @@ createServer((req, res) => {
     try { payload = body ? JSON.parse(body) : {}; } catch { /* 容忍非法 JSON */ }
     const act = url.pathname.slice(1);
 
-    if (act === 'stop') { runWsl('pkill -f "cargo|rustc|cc1" || true; echo stopped', 'stop'); return json(200, { ok: true }); }
     if (act === 'build') {
       const arch = String(payload.arch || '');
       if (!ARCHES.includes(arch)) return json(400, { ok: false, error: `arch 必须是 ${ARCHES.join('|')}` });
-      return json(current ? 409 : 200, runWsl(`bash packaging/build-arch-local.sh ${arch}`, `build ${arch}`));
+      return json(200, runAction(`build ${arch}`, SHELL.build, { ARCH: arch }));
     }
-    if (Object.hasOwn(COMMANDS, act)) return json(current ? 409 : 200, runWsl(COMMANDS[act], act));
-    return json(400, { ok: false, error: `未知动作：${act}（可用：sync/check/test/build/clean/stop）` });
+    if (act === 'pull') return json(200, pullArtifacts(true));
+    if (Object.hasOwn(SHELL, act) && act !== 'build') return json(200, runAction(act, SHELL[act]));
+    return json(400, { ok: false, error: `未知动作：${act}（可用：sync/check/test/build/clean/stop/pull）` });
   });
 }).listen(PORT, '127.0.0.1', () => {
   const c = commitInfo();
   refreshArtifacts();
-  console.log(`wsl-agent 已启动（仅本机 127.0.0.1）：`);
+  console.log('wsl-agent 已启动（仅本机 127.0.0.1）：');
   console.log(`  http://127.0.0.1:${PORT}/?token=${TOKEN}`);
-  console.log(`  distro=${DISTRO}  wsl_repo=${WSL_REPO}`);
+  console.log(`  distro=${DISTRO}  wsl_repo=~/${WSL_HOME_REPO}  pull=${PULL_DIR}`);
   console.log(`  repo=${WIN_REPO}  HEAD=${c.sha} (${c.branch}) ${c.subject}`);
+  if (hasFlag('--verbose')) console.log('  verbose=on');
 });
