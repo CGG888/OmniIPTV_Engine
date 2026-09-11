@@ -298,6 +298,13 @@ jobs:
         # RUSTUP_TOOLCHAIN > rust-toolchain.toml > 默认）。
         env:
           RUSTUP_TOOLCHAIN: nightly
+          # `-Z build-std` 会让 cargo-zigbuild 的 cc 包装器把 Rust sysroot 当作
+          # C 的 sysroot 传给 zig → zig 在只有 rlib 的目录里找 libc 头，报
+          # `stdio.h not found`（SQLite/ring 的 C 代码编译失败）。这里改为直接
+          # 用 `zig cc` 交叉编译 C 侧：zig 自带 mipsel-linux-musl 的 libc 头与
+          # 启动文件，Rust 侧的链接仍由 cargo-zigbuild 负责。
+          CC_mipsel_unknown_linux_musl: zig cc -target mipsel-linux-musl
+          AR_mipsel_unknown_linux_musl: zig ar
         run: |
           cargo zigbuild --release --locked \
             --target "$TRIPLE" \
