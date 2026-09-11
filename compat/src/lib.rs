@@ -25,7 +25,9 @@ pub struct AtomicU64(std::sync::Mutex<u64>);
 
 #[cfg(not(target_has_atomic = "64"))]
 impl AtomicU64 {
-    pub fn new(value: u64) -> Self {
+    /// `const` so `static REV: AtomicU64 = AtomicU64::new(0);` keeps working
+    /// (`Mutex::new` has been const since Rust 1.63).
+    pub const fn new(value: u64) -> Self {
         Self(std::sync::Mutex::new(value))
     }
 
@@ -103,7 +105,8 @@ pub struct AtomicI64(std::sync::Mutex<i64>);
 
 #[cfg(not(target_has_atomic = "64"))]
 impl AtomicI64 {
-    pub fn new(value: i64) -> Self {
+    /// See [`AtomicU64::new`] — const for the same reason.
+    pub const fn new(value: i64) -> Self {
         Self(std::sync::Mutex::new(value))
     }
 
