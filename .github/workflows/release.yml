@@ -4,10 +4,12 @@
 # 目标：把 Rust workspace 交叉编译成 OpenWrt (musl libc) 可运行的
 #       静态二进制，并打包成 tar.gz。
 #
-# 触发方式：
-#   - push main 分支：构建 amd64 + arm64 + armv7，上传可下载 artifact
-#   - push v* tag    ：构建 core 架构集并自动创建 GitHub Release（含全部包）
-#   - workflow_dispatch（手动）：可选择 core / full / ci / amd64 架构组合
+# 触发方式（2026-09-12 起：**只有发版才运行**）：
+#   - push `v*` tag  ：发版。先跑 CI 门禁（check + test），再交叉编译并创建
+#                     GitHub Release；
+#   - workflow_dispatch（手动发版）：同上，可选架构组合。
+#   - push main / PR：**不再触发**（省 Actions 额度）。日常编译门禁由本地
+#     WSL 代理负责：`node tools/wsl-agent.mjs … --auto`（见 AGENTS §0.1/§7）。
 #
 # 技术方案：cargo-zigbuild (zig 作为交叉链接器) + rustup musl 目标，
 #   产物为纯静态二进制（statically linked），OpenWrt 上无需任何依赖。
@@ -28,15 +30,10 @@
 name: Build OpenWrt Binaries
 
 on:
+  # 只有发版才运行：打版本 tag（v0.1.4 / v0.2.0 …）
   push:
-    branches: [main]
     tags: ['v*']
-    # 纯文档/任务改动不触发交叉编译（不影响二进制的文件）
-    paths-ignore:
-      - '*.md'
-      - '**/*.md'
-      - 'docs/**'
-      - 'tasks/**'
+  # 手动发版（可选架构组合）
   workflow_dispatch:
     inputs:
       profile:
@@ -69,6 +66,15 @@ env:
   SIZE_BUDGET_BYTES: '11534336'
 
 jobs:
+  # -------------------------------------------------------------------------
+  # gate：发布前门禁 = 复用 ci.yml（cargo check + cargo test）。
+  #   只在发版链路里存在（本流程本身只在 v* tag / 手动发版时运行），
+  #   所以 CI 不再有任何"平时推送就编译"的路径。
+  # -------------------------------------------------------------------------
+  gate:
+    name: Release gate (CI)
+    uses: ./.github/workflows/ci.yml
+
   # -------------------------------------------------------------------------
   # resolve：决定要构建哪些目标、版本号、以及本次是否需要发布 Release
   # -------------------------------------------------------------------------
@@ -105,7 +111,8 @@ jobs:
           elif [[ "$GITHUB_REF" == refs/tags/v* ]]; then
             PROFILE="core"
           else
-            PROFILE="ci"
+            # 兜底：只有"手动发版却没选组合"才会走到这里，按最保守的 amd64 处理
+            PROFILE="amd64"
           fi
 
           case "$PROFILE" in
@@ -146,7 +153,7 @@ jobs:
   build:
     name: build ${{ matrix.label }}
     runs-on: ubuntu-latest
-    needs: resolve
+    needs: [gate, resolve]
     if: ${{ needs.resolve.outputs.matrix != '[]' && needs.resolve.outputs.matrix != '' }}
     timeout-minutes: 180
     strategy:
@@ -261,7 +268,7 @@ jobs:
   # -------------------------------------------------------------------------
   build-mipsel:
     name: build mipsel (ramips/mt7621)
-    needs: resolve
+    needs: [gate, resolve]
     runs-on: ubuntu-latest
     timeout-minutes: 120
     env:
@@ -389,7 +396,7 @@ jobs:
   bloat:
     name: size attribution (cargo bloat)
     runs-on: ubuntu-latest
-    needs: resolve
+    needs: [gate, resolve]
     if: ${{ needs.resolve.outputs.matrix != '[]' && needs.resolve.outputs.matrix != '' }}
     timeout-minutes: 120
     # Diagnostic only: a cargo-bloat/toolchain hiccup must not turn the run red.

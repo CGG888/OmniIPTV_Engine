@@ -1,6 +1,14 @@
 # ---------------------------------------------------------------------------
 # OmniIPTV Engine — CI (code gate)
 #
+# 触发条件（2026-09-12 起）：**只在发版链路里运行**。
+#   - 唯一入口是 release.yml（打 `v*` tag，或手动 workflow_dispatch 发版）通过
+#     `workflow_call` 调用本流程，作为发布前的编译 + 测试门禁；
+#   - 平时 `push main` / `pull_request` **一律不触发**（省 Actions 额度）。
+#     日常编译门禁由本地 WSL 代理负责：`node tools/wsl-agent.mjs … --auto`
+#     （见 AGENTS §0.1 / §7）。
+#   - 保留 workflow_dispatch 仅供人工单独跑一次门禁（不产出任何发布物）。
+#
 # 快速编译门禁：在 Ubuntu (Linux) runner 上对 workspace 做 cargo check。
 #   - 本仓库包含 Linux-only 代码 (nix/splice/IGMP)，Windows 无法编译，
 #     因此这里必须使用 ubuntu-latest。
@@ -10,26 +18,15 @@
 #   - Rust 工具链由根 rust-toolchain.toml 固定为 1.98.1（= 当前基线产物所用版本）。
 #   - 两个作业：check（类型/借用门禁）+ test（执行 workspace 单元测试）。
 #
-# 交叉编译 + OpenWrt 二进制产物由 release.yml 负责（tag 自动 Release，
-# main 分支 push 自动产出 amd64/arm64/armv7 artifact）。
+# 交叉编译 + OpenWrt 二进制产物由 release.yml 负责（仅 `v*` tag / 手动发版）。
 # ---------------------------------------------------------------------------
 name: CI
 
 on:
-  push:
-    branches: [main]
-    # 纯文档/任务改动不触发编译门禁（不影响二进制的文件）
-    paths-ignore:
-      - '*.md'
-      - '**/*.md'
-      - 'docs/**'
-      - 'tasks/**'
-  pull_request:
-    paths-ignore:
-      - '*.md'
-      - '**/*.md'
-      - 'docs/**'
-      - 'tasks/**'
+  # 被 release.yml 调用（发版前门禁）
+  workflow_call:
+  # 人工单独跑门禁（不产发布物）
+  workflow_dispatch:
 
 concurrency:
   group: ci-${{ github.workflow }}-${{ github.ref }}
