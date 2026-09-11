@@ -307,6 +307,9 @@ jobs:
             || { echo "::error::gcc not found in $TOOLCHAIN_BIN"; ls -la "$TOOLCHAIN_BIN"; exit 1; }
           echo "toolchain: $TOOLCHAIN_BIN"
           {
+            # OpenWrt 的交叉工具链被搬出 buildroot 使用时必须给 STAGING_DIR，
+            # 否则 ld 找不到 crt1.o/crti.o/crtn.o/-lunwind（"cannot find crt1.o"）。
+            echo "STAGING_DIR=$RUNNER_TEMP/sdk/staging_dir"
             echo "CC_mipsel_unknown_linux_musl=$TOOLCHAIN_BIN/mipsel-openwrt-linux-musl-gcc"
             echo "AR_mipsel_unknown_linux_musl=$TOOLCHAIN_BIN/mipsel-openwrt-linux-musl-ar"
             echo "CARGO_TARGET_MIPSEL_UNKNOWN_LINUX_MUSL_LINKER=$TOOLCHAIN_BIN/mipsel-openwrt-linux-musl-gcc"
