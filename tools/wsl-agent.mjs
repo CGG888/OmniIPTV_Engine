@@ -30,7 +30,7 @@
 import { spawn, execFileSync } from 'node:child_process';
 import { createServer } from 'node:http';
 import { randomBytes } from 'node:crypto';
-import { appendFileSync, existsSync, mkdirSync, readFileSync, statSync } from 'node:fs';
+import { appendFileSync, existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 
 const argv = process.argv.slice(2);
@@ -330,8 +330,9 @@ function pullArtifacts(announce = true) {
         maxBuffer: 1 << 30,
       });
       const target = join(PULL_DIR, a.name);
-      // 用 Node 写文件，避免 shell 引号问题
-      execFileSync(process.execPath, ['-e', 'require("fs").writeFileSync(process.argv[1], Buffer.from(process.argv[2], "base64"))', target, data.toString('base64')], { maxBuffer: 1 << 30 });
+      // 直接写 Buffer。**不要**再 `node -e … base64`：几 MB 的产物会撑爆
+      // Windows 32767 字符的命令行上限 → spawnSync ENAMETOOLONG（曾致 copied: 0）。
+      writeFileSync(target, data);
       copied += 1;
       push(`已拉回：${a.name} → ${target}`, 'ok');
     } catch (err) {
