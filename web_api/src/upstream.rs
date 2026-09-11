@@ -67,6 +67,10 @@ impl HttpReply {
     }
 }
 
+/// Fallback `User-Agent` for upstream requests when neither the player nor the
+/// `[network] upstream_user_agent` override supplies one.
+pub const DEFAULT_USER_AGENT: &str = "OmniIPTV-Engine/1.0";
+
 /// A TCP connection to an HTTP origin plus its read buffer. The buffer is kept
 /// between calls so bytes that arrive prematurely are never lost.
 pub struct HttpOrigin {
@@ -86,20 +90,23 @@ impl HttpOrigin {
 
     /// Send one request. `path_query` must include the query string verbatim
     /// (signed URLs depend on it).
+    ///
+    /// `headers` carries every header the caller wants on the wire — the caller
+    /// resolves the player's own headers plus the `[network]` overrides (see
+    /// `upstream_forward_headers` in `handlers`). Only `Host` and
+    /// `Connection: close` are added here.
     pub async fn request(
         &mut self,
         method: &str,
         path_query: &str,
         host_header: &str,
-        extra: &[(&str, &str)],
+        headers: &[(String, String)],
     ) -> io::Result<HttpReply> {
-        let mut req = format!(
-            "{method} {path_query} HTTP/1.1\r\nHost: {host_header}\r\nUser-Agent: OmniIPTV-Engine/1.0\r\nAccept: */*\r\nConnection: close\r\n"
-        );
-        for (k, v) in extra {
+        let mut req = format!("{method} {path_query} HTTP/1.1\r\nHost: {host_header}\r\n");
+        for (k, v) in headers {
             req.push_str(&format!("{k}: {v}\r\n"));
         }
-        req.push_str("\r\n");
+        req.push_str("Connection: close\r\n\r\n");
         self.tcp.write_all(req.as_bytes()).await?;
         self.read_head().await
     }
@@ -297,6 +304,10 @@ pub struct RtspClient {
     tcp: TcpStream,
     buf: Vec<u8>,
     cseq: u32,
+    /// `User-Agent` sent on every request. RTSP keeps a fixed engine UA (the
+    /// player's own UA is not forwarded) unless `[network] upstream_user_agent`
+    /// overrides it.
+    user_agent: String,
 }
 
 impl RtspClient {
@@ -307,7 +318,17 @@ impl RtspClient {
             tcp,
             buf: Vec::with_capacity(16 * 1024),
             cseq: 1,
+            user_agent: DEFAULT_USER_AGENT.to_string(),
         })
+    }
+
+    /// Override the `User-Agent` sent to the RTSP server. Blank values are
+    /// ignored (the engine default stays in place).
+    pub fn set_user_agent(&mut self, user_agent: &str) {
+        let user_agent = user_agent.trim();
+        if !user_agent.is_empty() {
+            self.user_agent = user_agent.to_string();
+        }
     }
 
     /// Send one request and read its reply. Any interleaved media frames that
@@ -321,10 +342,8 @@ impl RtspClient {
         extra: &[(&str, &str)],
     ) -> io::Result<RtspMessage> {
         self.cseq += 1;
-        let mut req = format!(
-            "{method} {url} RTSP/1.0\r\nCSeq: {}\r\nUser-Agent: OmniIPTV-Engine/1.0\r\n",
-            self.cseq
-        );
+        let mut req = format!("{method} {url} RTSP/1.0\r\nCSeq: {}\r\n", self.cseq);
+        req.push_str(&format!("User-Agent: {}\r\n", self.user_agent));
         if let Some(s) = session {
             req.push_str(&format!("Session: {s}\r\n"));
         }

@@ -9,6 +9,11 @@
   // A native select lists every host interface on click — a datalist only
   // suggested matches after typing, which hid all but the pre-filled value.
   var netIfaceVal = ""; // last known configured/selected value ('' = keep file)
+  // Last values loaded from disk for the upstream request-header overrides:
+  // the form only sends a key that the user actually edited, so saving an
+  // untouched box never rewrites (or clears) the file's value.
+  var netUpUaLoaded = "";
+  var netUpRefLoaded = "";
 
   function ensureNetIfaceOption(name) {
     if (!name) return;
@@ -79,6 +84,11 @@
         $("netLeave").value = nw.igmp_leave_delay_ms != null ? nw.igmp_leave_delay_ms : "";
         $("netMaxCh").value = nw.max_channels != null ? nw.max_channels : "";
         $("netMaxSub").value = nw.max_subscriptions != null ? nw.max_subscriptions : "";
+        // Upstream request-header overrides (null = key absent in the file).
+        netUpUaLoaded = nw.upstream_user_agent || "";
+        netUpRefLoaded = nw.upstream_referer || "";
+        $("netUpUa").value = netUpUaLoaded;
+        $("netUpRef").value = netUpRefLoaded;
         var note = $("netResult");
         note.className = "result ok";
         note.textContent = "表单预填自磁盘配置（" + (d.source === "default" ? "文件不存在，显示引擎默认值；保存将新建" : "config.toml") + "）。";
@@ -122,6 +132,12 @@
     }
     if (!num("netMaxCh", fields.network, "max_channels")) return;
     if (!num("netMaxSub", fields.network, "max_subscriptions")) return;
+    // Only an edited box is sent: blank = remove the override (`key = ""` is
+    // read back as "no override"), unchanged = leave the file alone.
+    var upUa = $("netUpUa").value.trim();
+    if (upUa !== netUpUaLoaded) fields.network.upstream_user_agent = upUa;
+    var upRef = $("netUpRef").value.trim();
+    if (upRef !== netUpRefLoaded) fields.network.upstream_referer = upRef;
     var payload = { fields: fields };
     el.className = "result ok";
     el.textContent = "校验并保存中…";

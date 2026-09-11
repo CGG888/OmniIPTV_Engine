@@ -960,10 +960,22 @@ pub async fn stream_channel(
             .header("Location", active_url.as_str())
             .body(axum::body::Body::from(""))
             .unwrap()),
-        _ => Err(ApiResponse::<Value>::error_with_status(
-            StatusCode::BAD_REQUEST,
-            "Unsupported active source scheme (expected rtp:// udp:// rtsp:// http:// https://)",
-        )),
+        _ => {
+            // Unknown scheme (rtmp://, file://, a bare path, …): fail fast with
+            // an explicit message instead of leaving the player hanging.
+            let hint = if scheme == "rtmp" {
+                " — rtmp:// is not supported by design (the engine has no RTMP client)"
+            } else {
+                ""
+            };
+            Err(ApiResponse::<Value>::error_with_status(
+                StatusCode::BAD_REQUEST,
+                format!(
+                    "Unsupported active source scheme \"{}\" (expected rtp:// udp:// rtsp:// http:// https://){}",
+                    scheme, hint
+                ),
+            ))
+        }
     }
 }
 
@@ -1145,6 +1157,7 @@ pub async fn match_epg(
 /// helper the multicast path uses (`omni_core_network::strip_rtp_payload`) and
 /// forwarded as `video/mp2t`.
 pub async fn rtsp_proxy(
+    State(state): State<Arc<AppState>>,
     Path(addr): Path<String>,
     RawQuery(raw_query): RawQuery,
 ) -> Result<axum::response::Response, ApiResponse<Value>> {
@@ -1182,6 +1195,13 @@ pub async fn rtsp_proxy(
             format!("Failed to connect to RTSP server {}:{}: {}", host, port, e),
         )
     })?;
+
+    // RTSP keeps a fixed UA (`OmniIPTV-Engine/1.0`) unless
+    // `[network] upstream_user_agent` overrides it: unlike HTTP, the player's
+    // own UA is never relayed (M1-10).
+    if let Some(ua) = state.settings.network.upstream_user_agent.as_deref() {
+        client.set_user_agent(ua);
+    }
 
     // DESCRIBE (SDP is not parsed yet — see the v10 backlog T-14 for track
     // selection; today the request URL itself is used for SETUP/PLAY, which is
@@ -1345,6 +1365,90 @@ fn stream_rtsp_interleaved(
     }))
 }
 
+/// Header names the `/http/*` relay must never forward upstream.
+///
+/// `host` is replaced by the upstream authority; the hop-by-hop headers describe
+/// the connection between the player and this engine; `content-length` /
+/// `transfer-encoding` belong to a request body this relay does not forward (it
+/// always issues its own `GET`); `accept-encoding` is dropped because the HLS
+/// manifest rewrite path expects an identity body. Everything else —
+/// `User-Agent`, `Referer`, `Cookie`, `Authorization`, `Range`, … — is passed on
+/// verbatim so sources that inspect them keep working.
+const UPSTREAM_DROPPED_HEADERS: [&str; 10] = [
+    "host",
+    "connection",
+    "keep-alive",
+    "proxy-connection",
+    "te",
+    "trailer",
+    "transfer-encoding",
+    "content-length",
+    "accept-encoding",
+    "upgrade",
+];
+
+/// Strip CR/LF (and surrounding blanks) so a player-supplied header value can
+/// never inject an extra header line into the upstream request.
+fn sanitize_header_value(value: &str) -> String {
+    value.replace(['\r', '\n'], " ").trim().to_string()
+}
+
+/// Build the header list of an upstream `/http/*` request.
+///
+/// Default behaviour (both overrides unset) is **full passthrough** of the
+/// player's own headers — the approach rtp2httpd takes — so per-source
+/// `User-Agent` / `Referer` / `Cookie` / `Authorization` / `Range` requirements
+/// keep working without any per-channel configuration. The engine default UA is
+/// only used when the player sent none.
+///
+/// `user_agent` / `referer` are the `[network] upstream_user_agent` /
+/// `upstream_referer` overrides: when set they **replace** the player's value
+/// instead of being appended (duplicate `User-Agent` headers make some origins
+/// reject the request). Blank overrides count as unset.
+fn upstream_forward_headers(
+    headers: &HeaderMap,
+    user_agent: Option<&str>,
+    referer: Option<&str>,
+) -> Vec<(String, String)> {
+    let user_agent = user_agent.map(str::trim).filter(|v| !v.is_empty());
+    let referer = referer.map(str::trim).filter(|v| !v.is_empty());
+    let mut out: Vec<(String, String)> = Vec::with_capacity(headers.len() + 3);
+    for (name, value) in headers.iter() {
+        // HeaderMap keys are lowercase already; normalize defensively.
+        let name_lower = name.as_str().to_ascii_lowercase();
+        if UPSTREAM_DROPPED_HEADERS.contains(&name_lower.as_str())
+            || name_lower.starts_with("x-omni")
+            || (user_agent.is_some() && name_lower == "user-agent")
+            || (referer.is_some() && name_lower == "referer")
+        {
+            continue;
+        }
+        // Non-ASCII / opaque values cannot be relayed as a header line.
+        let Ok(value) = value.to_str() else { continue };
+        let value = sanitize_header_value(value);
+        if value.is_empty() {
+            continue;
+        }
+        out.push((name_lower, value));
+    }
+    let has_ua = out.iter().any(|(k, _)| k == "user-agent");
+    match user_agent {
+        Some(ua) => out.push(("user-agent".to_string(), sanitize_header_value(ua))),
+        None if !has_ua => out.push((
+            "user-agent".to_string(),
+            upstream::DEFAULT_USER_AGENT.to_string(),
+        )),
+        None => {}
+    }
+    if !out.iter().any(|(k, _)| k == "accept") {
+        out.push(("accept".to_string(), "*/*".to_string()));
+    }
+    if let Some(referer) = referer {
+        out.push(("referer".to_string(), sanitize_header_value(referer)));
+    }
+    out
+}
+
 /// GET /http/:addr - HTTP proxy (e.g. `/http/192.168.1.100:8080/stream.ts`).
 ///
 /// Semantics (T-07/T-08/T-09):
@@ -1358,9 +1462,14 @@ fn stream_rtsp_interleaved(
 ///   upstream path;
 /// * everything else (TS segments, `video/mp4`, …) is streamed as-is,
 ///   chunked pass-through included.
+/// * the player's own request headers are relayed to the origin (M1-10), minus
+///   the ones that would corrupt the relay and minus an explicit
+///   `[network] upstream_user_agent` / `upstream_referer` override.
 pub async fn http_proxy(
+    State(state): State<Arc<AppState>>,
     Path(addr): Path<String>,
     RawQuery(raw_query): RawQuery,
+    headers: HeaderMap,
 ) -> Result<axum::response::Response, ApiResponse<Value>> {
     // Parse HTTP address: "host:port[/path]" (port defaults to 80).
     let (host_port, http_path) = if let Some(pos) = addr.find('/') {
@@ -1387,6 +1496,14 @@ pub async fn http_proxy(
 
     tracing::info!("HTTP proxy {}:{}{}", host, port, path_query);
 
+    // The player's own headers are relayed upstream (full passthrough) unless
+    // `[network] upstream_user_agent` / `upstream_referer` override them.
+    let upstream_headers = upstream_forward_headers(
+        &headers,
+        state.settings.network.upstream_user_agent.as_deref(),
+        state.settings.network.upstream_referer.as_deref(),
+    );
+
     let mut origin = upstream::HttpOrigin::connect(host, port).await.map_err(|e| {
         ApiResponse::<Value>::error_with_status(
             StatusCode::BAD_GATEWAY,
@@ -1395,7 +1512,7 @@ pub async fn http_proxy(
     })?;
 
     let head = origin
-        .request("GET", &path_query, &host_port, &[])
+        .request("GET", &path_query, &host_port, &upstream_headers)
         .await
         .map_err(|e| {
             ApiResponse::<Value>::error_with_status(
@@ -2804,6 +2921,8 @@ pub async fn get_config(State(state): State<Arc<AppState>>) -> impl IntoResponse
             "igmp_leave_delay_ms": state.streaming_registry.leave_delay_ms(),
             "max_channels": s.network.max_channels,
             "max_subscriptions": s.network.max_subscriptions,
+            "upstream_user_agent": s.network.upstream_user_agent,
+            "upstream_referer": s.network.upstream_referer,
             "wired": true,
             "parsed_only": ["igmp_version", "igmp_join_delay_ms"],
         },
@@ -3044,13 +3163,15 @@ pub async fn post_config_default(State(state): State<Arc<AppState>>) -> impl Int
 /// Values not present in the request are left untouched on disk.
 const FIELD_SECTIONS: [&str; 2] = ["server", "network"];
 const SERVER_FIELD_KEYS: [&str; 2] = ["bind_address", "port"];
-const NETWORK_FIELD_KEYS: [&str; 6] = [
+const NETWORK_FIELD_KEYS: [&str; 8] = [
     "multicast_ttl",
     "multicast_recv_buffer_mb",
     "multicast_interface",
     "igmp_leave_delay_ms",
     "max_channels",
     "max_subscriptions",
+    "upstream_user_agent",
+    "upstream_referer",
 ];
 
 /// GET /api/network/interfaces - host network interfaces (Linux sysfs) for the
@@ -3110,6 +3231,8 @@ pub async fn get_config_file_fields(State(state): State<Arc<AppState>>) -> impl 
             "max_channels": s.network.max_channels,
             "max_subscriptions": s.network.max_subscriptions,
             "strict_ts_probe": s.network.strict_ts_probe,
+            "upstream_user_agent": s.network.upstream_user_agent,
+            "upstream_referer": s.network.upstream_referer,
         },
         "source": if exists { "file" } else { "default" },
     }))
@@ -3201,6 +3324,39 @@ pub async fn put_config_file_fields(
         };
     }
 
+    // helper to emit a quoted-string patch. `$val` is Option<&Value>; an empty
+    // string is written as `""`, which the engine reads back as "no override"
+    // — that is how the console clears a previously saved value.
+    macro_rules! push_str {
+        ($sec:expr, $key:expr, $val:expr) => {
+            if let Some(raw) = $val {
+                let s = match raw.as_str() {
+                    Some(s) => s.replace(['\r', '\n'], " ").trim().to_string(),
+                    None => {
+                        return ApiResponse::<Value>::error_with_status(
+                            StatusCode::BAD_REQUEST,
+                            format!("[{}] {} 必须是字符串", $sec, $key),
+                        )
+                        .into_response()
+                    }
+                };
+                if s.len() > 512 {
+                    return ApiResponse::<Value>::error_with_status(
+                        StatusCode::BAD_REQUEST,
+                        format!("[{}] {} 过长（最多 512 字符）", $sec, $key),
+                    )
+                    .into_response();
+                }
+                patches.push(config_file::FieldPatch {
+                    section: $sec.to_string(),
+                    key: $key.to_string(),
+                    value: config_file::quoted(&s),
+                });
+                updated.push(format!("{}.{}", $sec, $key));
+            }
+        };
+    }
+
     if let Some(srv) = fields.get("server").and_then(|v| v.as_object()) {
         if let Some(b) = srv.get("bind_address").and_then(|x| x.as_str()) {
             let b = b.trim();
@@ -3274,12 +3430,16 @@ pub async fn put_config_file_fields(
                 updated.push("network.multicast_interface".into());
             }
         }
+        // Upstream request-header overrides (M1-10). An empty string is stored
+        // as `""` and read back as "no override" (see NetworkSettings docs).
+        push_str!("network", "upstream_user_agent", net.get("upstream_user_agent"));
+        push_str!("network", "upstream_referer", net.get("upstream_referer"));
     }
 
     if patches.is_empty() {
         return ApiResponse::<Value>::error_with_status(
             StatusCode::BAD_REQUEST,
-            "没有可写入的字段（服务器/网络参数表单只接受：server.bind_address/port、network.multicast_ttl/recv_buffer_mb/interface/leave_delay_ms/max_channels/max_subscriptions）",
+            "没有可写入的字段（服务器/网络参数表单只接受：server.bind_address/port、network.multicast_ttl/recv_buffer_mb/interface/leave_delay_ms/max_channels/max_subscriptions/upstream_user_agent/upstream_referer）",
         )
         .into_response();
     }
@@ -3791,4 +3951,108 @@ async fn settings_json(state: &Arc<AppState>) -> Value {
             "level": lv,
         },
     })
+}
+
+#[cfg(test)]
+mod upstream_forward_headers_tests {
+    use super::*;
+
+    fn hm(pairs: &[(&str, &str)]) -> HeaderMap {
+        let mut h = HeaderMap::new();
+        for (k, v) in pairs {
+            h.insert(
+                axum::http::HeaderName::from_bytes(k.as_bytes()).expect("header name"),
+                axum::http::HeaderValue::from_str(v).expect("header value"),
+            );
+        }
+        h
+    }
+
+    fn get<'a>(hs: &'a [(String, String)], name: &str) -> Option<&'a str> {
+        hs.iter().find(|(k, _)| k == name).map(|(_, v)| v.as_str())
+    }
+
+    fn count(hs: &[(String, String)], name: &str) -> usize {
+        hs.iter().filter(|(k, _)| k == name).count()
+    }
+
+    #[test]
+    fn player_headers_are_forwarded_verbatim() {
+        let hs = upstream_forward_headers(
+            &hm(&[
+                ("referer", "http://portal/"),
+                ("range", "npt=0-"),
+                ("cookie", "token=abc"),
+            ]),
+            None,
+            None,
+        );
+        assert_eq!(get(&hs, "referer"), Some("http://portal/"));
+        assert_eq!(get(&hs, "range"), Some("npt=0-"));
+        assert_eq!(get(&hs, "cookie"), Some("token=abc"));
+        // No UA from the player => engine default, plus a plain Accept.
+        assert_eq!(get(&hs, "user-agent"), Some(upstream::DEFAULT_USER_AGENT));
+        assert_eq!(get(&hs, "accept"), Some("*/*"));
+    }
+
+    #[test]
+    fn player_ua_beats_engine_default() {
+        let hs = upstream_forward_headers(&hm(&[("user-agent", "VLC/3.0")]), None, None);
+        assert_eq!(get(&hs, "user-agent"), Some("VLC/3.0"));
+        assert_eq!(count(&hs, "user-agent"), 1);
+    }
+
+    #[test]
+    fn overrides_replace_instead_of_duplicating() {
+        let hs = upstream_forward_headers(
+            &hm(&[("user-agent", "VLC/3.0"), ("referer", "http://portal/")]),
+            Some("Custom/9"),
+            Some("http://forced/"),
+        );
+        assert_eq!(count(&hs, "user-agent"), 1);
+        assert_eq!(get(&hs, "user-agent"), Some("Custom/9"));
+        assert_eq!(count(&hs, "referer"), 1);
+        assert_eq!(get(&hs, "referer"), Some("http://forced/"));
+    }
+
+    #[test]
+    fn blank_overrides_count_as_unset() {
+        let hs = upstream_forward_headers(
+            &hm(&[("user-agent", "VLC/3.0")]),
+            Some("   "),
+            Some(""),
+        );
+        assert_eq!(get(&hs, "user-agent"), Some("VLC/3.0"));
+        assert!(get(&hs, "referer").is_none());
+    }
+
+    #[test]
+    fn hop_by_hop_and_internal_headers_never_reach_upstream() {
+        let hs = upstream_forward_headers(
+            &hm(&[
+                ("host", "origin.example.com"),
+                ("connection", "keep-alive"),
+                ("accept-encoding", "gzip, br"),
+                ("content-length", "42"),
+                ("x-omni-peer", "10.0.0.1"),
+            ]),
+            None,
+            None,
+        );
+        for key in [
+            "host",
+            "connection",
+            "accept-encoding",
+            "content-length",
+            "x-omni-peer",
+        ] {
+            assert!(get(&hs, key).is_none(), "{key} must not be forwarded");
+        }
+    }
+
+    #[test]
+    fn header_values_cannot_inject_a_new_line() {
+        assert_eq!(sanitize_header_value("a\r\nX-Evil: 1"), "a  X-Evil: 1");
+        assert_eq!(sanitize_header_value("  v  "), "v");
+    }
 }

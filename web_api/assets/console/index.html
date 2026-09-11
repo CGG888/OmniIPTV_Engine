@@ -368,6 +368,18 @@
               style="width:200px;background:#0b1526;color:#e2e8f0;border:1px solid #334155;border-radius:6px;padding:7px 10px">
           </div>
         </div>
+        <div class="setting" style="border-top:1px solid #1e293b">
+          <div>
+            <div class="s-name">上游请求头覆盖（可选）</div>
+            <div class="note">默认把播放器自己的 UA / Referer 原样转发给上游；此处填写即<b>覆盖</b>它们（HTTP 与 RTSP 的 UA 同时生效，RTSP 不透传播放器 UA）。不改动的框不会被写入；清空一个框并保存 = 取消该项覆盖。</div>
+          </div>
+          <div class="row" style="gap:8px;flex-wrap:wrap">
+            <input type="text" id="netUpUa" maxlength="512" placeholder="upstream_user_agent（默认透传播放器 UA）"
+              style="width:330px;background:#0b1526;color:#e2e8f0;border:1px solid #334155;border-radius:6px;padding:7px 10px">
+            <input type="text" id="netUpRef" maxlength="512" placeholder="upstream_referer（默认透传播放器 Referer）"
+              style="width:300px;background:#0b1526;color:#e2e8f0;border:1px solid #334155;border-radius:6px;padding:7px 10px">
+          </div>
+        </div>
         <button class="primary" id="netSave" type="button" style="margin-top:12px">保存服务器/网络参数</button>
         <span id="netEffective" class="note" style="margin-left:10px"></span>
         <div id="netResult" class="result"></div>

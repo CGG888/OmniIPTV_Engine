@@ -217,6 +217,16 @@ pub struct NetworkSettings {
     /// a 2-fd pipe). `None` derives a cap from the process fd limit.
     #[serde(default)]
     pub max_subscriptions: Option<u32>,
+    /// Override for the `User-Agent` sent **upstream** (playback relay only:
+    /// `/http/*` and `/rtsp/*`). `None` (default) forwards the player's own UA
+    /// on the HTTP path and uses `OmniIPTV-Engine/1.0` on RTSP. Set it when a
+    /// source rejects the player's UA or expects a specific client string.
+    #[serde(default)]
+    pub upstream_user_agent: Option<String>,
+    /// Override for the `Referer` sent upstream on the HTTP path. `None`
+    /// (default) forwards the player's own `Referer` when it sends one.
+    #[serde(default)]
+    pub upstream_referer: Option<String>,
     pub igmp_version: String,
     pub igmp_join_delay_ms: u64,
     pub igmp_leave_delay_ms: u64,
@@ -242,6 +252,8 @@ impl Default for NetworkSettings {
             multicast_interface: None,
             max_channels: None,
             max_subscriptions: None,
+            upstream_user_agent: None,
+            upstream_referer: None,
             igmp_version: "v3".to_string(),
             igmp_join_delay_ms: 10000,
             igmp_leave_delay_ms: 10000,

@@ -59,6 +59,18 @@ strict_ts_probe = true
 # max_channels = 256       # each channel: 1 UDP fd + 1 rx thread
 # max_subscriptions = 1024 # each subscription: 1 TCP fd + a 2-fd pipe
 
+# 上游请求头（播放转发 /http/* 与 /rtsp/*；需重启生效）
+# HTTP 路径默认**全量透传**播放器自己的请求头（User-Agent / Referer / Cookie /
+# Authorization / Range …），只丢弃会破坏转发的头（Host、逐跳头 Connection/TE、
+# Accept-Encoding、引擎内部 X-Omni-*）；播放器没带 UA 时用引擎默认
+# OmniIPTV-Engine/1.0。上游要求特定 UA 时才需要下面的覆盖项。
+# upstream_user_agent 设置后**覆盖**（而不是追加）播放器的 UA，HTTP 与 RTSP 同时生效；
+# RTSP 不透传播放器 UA，固定使用本项或引擎默认值。
+# upstream_referer 设置后覆盖播放器的 Referer（仅 HTTP 路径有 Referer）。
+# 留空（或注释掉）= 保持默认行为；控制台「服务器/网络参数」可填写，清空即取消覆盖。
+# upstream_user_agent = "Mozilla/5.0 (Linux; Android 11) AppleWebKit/537.36 (KHTML, like Gecko)"
+# upstream_referer = "http://10.0.0.1/"
+
 [network.igmp]
 # NOTE（未接线）：auto_fallback 无任何消费点 —— 代码中不存在 IGMPv3 到
 # IGMPv2 的回退实现。
