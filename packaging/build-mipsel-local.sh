@@ -44,27 +44,35 @@ fi
 export RUSTUP_TOOLCHAIN=nightly
 log "Rust：$(rustc --version)"
 
-# --- 2. zstd（SDK 是 .tar.zst；优先用系统的，缺则下载静态二进制，无需 sudo）----
+# --- 2. zstd（SDK 是 .tar.zst；有系统的就用，缺了尝试下载静态包，都失败则软失败）--
 ensure_zstd() {
   command -v zstd >/dev/null 2>&1 && return 0
   [ -x "$BIN_DIR/zstd" ] && return 0
-  log "下载静态 zstd 到 $BIN_DIR（无需 sudo）"
+  log "系统无 zstd，尝试下载静态二进制到 $BIN_DIR（失败不影响后续，除非需要解 .zst）"
   mkdir -p "$BIN_DIR"
   tmp=$(mktemp -d)
-  url="https://github.com/facebook/zstd/releases/download/v1.5.6/zstd-v1.5.6-linux-amd64.tar.gz"
-  if curl -fL --retry 3 -o "$tmp/z.tgz" "$url" && tar -xzf "$tmp/z.tgz" -C "$tmp"; then
-    f=$(find "$tmp" -type f -name zstd | head -n1)
-    [ -n "$f" ] && install -m 0755 "$f" "$BIN_DIR/zstd"
-  fi
+  # 官方 release 资产名在不同版本间变过，逐个候选尝试
+  for url in \
+    "https://github.com/facebook/zstd/releases/download/v1.5.6/zstd-1.5.6-linux-amd64.tar.gz" \
+    "https://github.com/facebook/zstd/releases/download/v1.5.5/zstd-1.5.5-linux-amd64.tar.gz" \
+    "https://github.com/facebook/zstd/releases/download/v1.5.7/zstd-1.5.7-linux-amd64.tar.gz"; do
+    if curl -fL --retry 2 -o "$tmp/z.tgz" "$url" 2>/dev/null && tar -xzf "$tmp/z.tgz" -C "$tmp" 2>/dev/null; then
+      f=$(find "$tmp" -type f -name zstd | head -n1)
+      [ -n "$f" ] && install -m 0755 "$f" "$BIN_DIR/zstd" && break
+    fi
+  done
   rm -rf "$tmp"
   command -v zstd >/dev/null 2>&1 || [ -x "$BIN_DIR/zstd" ]
 }
-ensure_zstd || { echo "错误：无法获得 zstd（可手动 sudo apt install zstd 后重跑）" >&2; exit 1; }
+if ! ensure_zstd; then
+  log "注意：没有 zstd —— 只影响 .tar.zst 包；若 SDK 只提供 .zst，请在 WSL 里执行一次：sudo apt update && sudo apt install -y zstd"
+fi
 
 # --- 3. OpenWrt SDK 工具链 --------------------------------------------------
 TOOLCHAIN_BIN=""
 find_toolchain() {
-  for d in "$SDK_DIR"/staging_dir/toolchain-mipsel_24kc_*/bin; do
+  # 兼容两种解包布局：完整 SDK（staging_dir/toolchain-*）与独立 toolchain 包（toolchain-*）
+  for d in "$SDK_DIR"/staging_dir/toolchain-mipsel_24kc_*/bin "$SDK_DIR"/toolchain-mipsel_24kc_*/bin; do
     [ -x "$d/mipsel-openwrt-linux-musl-gcc" ] && { TOOLCHAIN_BIN="$d"; return 0; }
   done
   return 1
@@ -77,7 +85,10 @@ if ! find_toolchain; then
         | grep -oE '[0-9]+\.[0-9]+\.[0-9]+' | sort -uV | tail -n1 || true)
   [ -n "$VER" ] || { echo "错误：无法确定 OpenWrt 版本（网络？）" >&2; exit 1; }
   DIR="https://downloads.openwrt.org/releases/${VER}/targets/ramips/mt7621/"
-  SDK=$(curl -fsSL "$DIR" 2>/dev/null | grep -oE 'openwrt-sdk-[^"]*Linux-x86_64\.tar\.(zst|xz)' | head -n1 || true)
+  # 优先"独立工具链包"（openwrt-toolchain-*，比整套 SDK 小），并优先 .xz（不需要 zstd）
+  XZ=$(curl -fsSL "$DIR" 2>/dev/null | grep -oE 'openwrt-(toolchain|sdk)-[^"]*Linux-x86_64\.tar\.xz' | head -n1 || true)
+  ZST=$(curl -fsSL "$DIR" 2>/dev/null | grep -oE 'openwrt-(toolchain|sdk)-[^"]*Linux-x86_64\.tar\.zst' | head -n1 || true)
+  SDK="${XZ:-$ZST}"
   [ -n "$SDK" ] || { echo "错误：$DIR 未找到 SDK" >&2; exit 1; }
   log "下载 $SDK（$VER）"
   tmp=$(mktemp -d)
