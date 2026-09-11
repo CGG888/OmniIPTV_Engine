@@ -25,6 +25,8 @@
 #   真的失败时兜底产出，并明确告警。历史上这里守卫条件写成了另一个文件名
 #   （`…-<ver>-mipsel.tar.gz` vs `…-<ver>-openwrt-mipsel.tar.gz`），导致兜底
 #   恒真、每次编译都多出一个语义不同的裸包。
+#   打包成功后再清掉**同架构**的旧包，使 $OUT_DIR 恒等于"本次构建产物"
+#   （产物名带 commit 后，多次构建否则会按 commit 累积）。
 # ---------------------------------------------------------------------------
 set -euo pipefail
 cd "$(dirname "$0")/.."
@@ -61,5 +63,16 @@ if [ -z "$PACKED" ]; then
   PACKED="$OUT_DIR/omniiptv-engine-${VER}-${ARCH}.tar.gz"
   tar -czf "$PACKED" -C "$(dirname "$BIN")" omniiptv-engine
 fi
+
+# dist/ 的语义 = "**本次**构建产物"。产物名带 commit 后，多次构建会按 commit 累积，
+# 目录/面板看起来又像"一次编译出多个产物"；这里在打包成功后清掉**同架构的旧包**
+# （含历史 commit 与旧版裸包）。放在成功后清，失败时至少保留上一份可用产物。
+for old in "$OUT_DIR"/omniiptv-engine-*-openwrt-"$ARCH".tar.gz "$OUT_DIR"/omniiptv-engine-*-"$ARCH".tar.gz; do
+  [ -f "$old" ] || continue
+  if [ "$old" != "$PACKED" ]; then
+    rm -f "$old"
+    echo "已清理同架构旧产物：$(basename "$old")" >&2
+  fi
+done
 
 echo "$PACKED"
