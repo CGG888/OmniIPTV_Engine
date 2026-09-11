@@ -476,6 +476,10 @@ fn handle_rtp_subscribe(
                     server,
                     sess.local_port()
                 );
+                // Make the viewer visible on /status *now*: the multicast is not
+                // joined yet, so without this row the panel showed nothing for
+                // the whole burst and the FCC phase was invisible.
+                registry.mark_fcc_pending(&key, peer_addr);
                 // No pipe yet: the multicast is not joined until the burst ends.
                 let (outcome, sess) = fcc_prelude(
                     sess,
@@ -488,6 +492,7 @@ fn handle_rtp_subscribe(
                     &key,
                 );
                 if outcome == FccOutcome::ClientGone {
+                    registry.clear_fcc_pending(&key);
                     info!("stream {}:{} client {} left during FCC", multicast_ip, port, peer);
                     return Ok(());
                 }
@@ -551,6 +556,9 @@ fn handle_rtp_subscribe(
     // pipe (POLLIN/HUP) until a second viewer demotes us back to fan-out or
     // the channel tears down.
     subscription.mark_direct_ready();
+    // The multicast is live now: drop the "FCC pending" row so the ordinary
+    // channel row (with its own `fcc` phase) takes over.
+    registry.clear_fcc_pending(&key);
 
     // The multicast is flowing: now tell the operator's FCC server to stop. The
     // sequence number is not observable here (the pipe carries already-stripped
@@ -863,6 +871,7 @@ fn fcc_prelude(
                             fcc::describe_datagram(&buf[..n])
                         );
                         registry.set_fcc_phase(key, 2);
+                        registry.set_fcc_pending_phase(key, 2);
                     }
                     // Content-first gate, identical to the multicast rx thread:
                     // RTP whose payload is 188-aligned MPEG-TS, else a bare-TS

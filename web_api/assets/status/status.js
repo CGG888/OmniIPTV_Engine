@@ -159,7 +159,10 @@
   }
   function badge(lifecycle) {
     var map = { active: ["b-green", "播放中"], draining: ["b-amber", "排空等待"],
-                joining: ["b-blue", "加入中"], dying: ["b-gray", "关闭中"] };
+                joining: ["b-blue", "加入中"], dying: ["b-gray", "关闭中"],
+                // FCC unicast phase: the viewer is already being served, but from
+                // the operator's burst — the multicast join has not happened yet.
+                fcc: ["b-amber", "FCC 快刷中"] };
     var m = map[lifecycle] || ["b-gray", lifecycle];
     return '<span class="badge ' + m[0] + '">' + m[1] + "</span>";
   }

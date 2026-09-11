@@ -394,9 +394,25 @@ struct Channel {
     registry: Weak<ChannelRegistry>,
 }
 
+/// A client being served by an FCC unicast burst, before the multicast join.
+///
+/// The FCC path deliberately joins the group only **after** the burst, so during
+/// those ~2 seconds there is no channel entry at all and the viewer was invisible
+/// on /status. This is a diagnostics-only row: no IGMP join, no traffic, just the
+/// client and the phase, dropped the moment the multicast takes over.
+#[derive(Debug, Clone)]
+struct FccPending {
+    peer: SocketAddr,
+    since: Instant,
+    /// 1 = request sent, 2 = burst playing (`ChannelSnapshot.fcc`).
+    phase: u8,
+}
+
 /// The registry of live channels, shared by all front-server threads.
 pub struct ChannelRegistry {
     channels: Mutex<HashMap<ChannelKey, Arc<Channel>>>,
+    /// Clients in the FCC unicast phase (see [`FccPending`]).
+    fcc_pending: Mutex<HashMap<ChannelKey, FccPending>>,
     cfg: ChannelCfg,
     /// Live IGMP leave delay (ms), seeded from `cfg.leave_delay` and shared
     /// with every channel. Runtime-updatable (`set_leave_delay_ms`) so the
@@ -527,6 +543,7 @@ impl ChannelRegistry {
         ));
         Self {
             channels: Mutex::new(HashMap::new()),
+            fcc_pending: Mutex::new(HashMap::new()),
             cfg,
             leave_delay_ms,
             next_sub_id: AtomicU64::new(1),
@@ -559,6 +576,30 @@ impl ChannelRegistry {
         if let Some(ch) = channel {
             ch.state.lock().unwrap().fcc_phase = phase;
         }
+    }
+
+    /// A viewer has started an FCC unicast burst (no multicast join yet).
+    pub fn mark_fcc_pending(&self, key: &ChannelKey, peer: SocketAddr) {
+        self.fcc_pending.lock().unwrap().insert(
+            key.clone(),
+            FccPending {
+                peer,
+                since: Instant::now(),
+                phase: 1,
+            },
+        );
+    }
+
+    /// The burst is playing (phase 2) or still being requested (phase 1).
+    pub fn set_fcc_pending_phase(&self, key: &ChannelKey, phase: u8) {
+        if let Some(e) = self.fcc_pending.lock().unwrap().get_mut(key) {
+            e.phase = phase;
+        }
+    }
+
+    /// The multicast took over (or the client left): drop the pending row.
+    pub fn clear_fcc_pending(&self, key: &ChannelKey) {
+        self.fcc_pending.lock().unwrap().remove(key);
     }
 
     /// Live channel count (diagnostics).
@@ -692,6 +733,52 @@ impl ChannelRegistry {
                     4 => "refused",
                     _ => "none",
                 },
+            });
+        }
+        // FCC unicast phases (no IGMP join yet): append them as diagnostics-only
+        // rows so the panel shows the burst from the very first moment instead of
+        // popping a row into existence only when the multicast is joined.
+        let pending: Vec<(ChannelKey, FccPending)> = {
+            let map = self.fcc_pending.lock().unwrap();
+            map.iter().map(|(k, v)| (k.clone(), v.clone())).collect()
+        };
+        for (key, p) in pending {
+            let already_listed = snaps.iter().any(|s| {
+                s.interface == key.interface && s.multicast_ip == key.mcast_ip && s.port == key.port
+            });
+            if already_listed {
+                continue;
+            }
+            snaps.push(ChannelSnapshot {
+                interface: key.interface.clone(),
+                multicast_ip: key.mcast_ip,
+                port: key.port,
+                lifecycle: "fcc",
+                mode: "unknown",
+                subscriber_count: 1,
+                subscribers: vec![SubscriberInfo {
+                    id: 0,
+                    peer: p.peer,
+                    connected_secs: now.duration_since(p.since).as_secs(),
+                    idle_secs: 0,
+                }],
+                packets_total: 0,
+                bytes_total: 0,
+                dropped_subs_total: 0,
+                age_secs: now.duration_since(p.since).as_secs(),
+                source_kind: SOURCE_KIND_MULTICAST,
+                position: POSITION_LIVE.to_string(),
+                verdict: "starting",
+                upstream_sessions: 0,
+                last_data_secs_ago: None,
+                last_reason: Some(if p.phase >= 2 {
+                    "FCC 单播快刷中（尚未 join 组播）".to_string()
+                } else {
+                    "FCC 请求中（尚未 join 组播）".to_string()
+                }),
+                mode_switches_total: 0,
+                probe_drops_total: 0,
+                fcc: if p.phase >= 2 { "unicast" } else { "requesting" },
             });
         }
         RegistrySnapshot {
