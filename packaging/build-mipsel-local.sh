@@ -137,8 +137,8 @@ log "体积：$BYTES 字节（$(awk -v b="$BYTES" 'BEGIN{printf "%.2f", b/104857
 
 # --- 4. 打包（复用 CI 用的脚本：config + init + 二进制）--------------------
 mkdir -p "$OUT_DIR"
-VER=$(sed -n 's/^version = "\([^"]*\)"/\1/p' Cargo.toml | head -n1)
-VER="${VER:-0.1.4}-local-$(git rev-parse --short HEAD 2>/dev/null || echo dev)"
+VER=$(sed -n 's/^version = "\([^"]*\)"/\1/p' Cargo.toml | head -n1 | tr -d '\r')
+VER="${VER:-0.1.4}-local-$(git rev-parse --short HEAD 2>/dev/null | tr -d '\r' || echo dev)"
 log "打包到 $OUT_DIR（版本标签 $VER）"
 if ! bash packaging/openwrt/package-static.sh "$BIN" "$VER" "mipsel" "$REPO" 2>/dev/null; then
   log "package-static.sh 不适用，直接打 tar.gz"

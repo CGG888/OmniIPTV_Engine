@@ -261,11 +261,14 @@ function refreshArtifacts() {
         .split(/\r?\n/)
         .filter(Boolean)
         .map((row) => {
-          const [name, size, mtime] = row.split('|');
+          const [rawName, size, mtime] = row.split('|');
+          // 历史产物名可能带 CR（Cargo.toml 是 CRLF，sed 把 \r 带进版本号）：
+          // 展示/落地用干净名，访问 WSL 文件仍用原样名。
+          const name = String(rawName || '').replace(/\r/g, '');
           const localPath = join(PULL_DIR, name);
           let pulled = false;
           try { pulled = existsSync(localPath) && statSync(localPath).size === Number(size); } catch { pulled = false; }
-          return { name, size: Number(size), mtime, pulled, localPath: pulled ? localPath : '' };
+          return { name, raw: rawName, size: Number(size), mtime: String(mtime || '').replace(/\r/g, ''), pulled, localPath: pulled ? localPath : '' };
         })
         .filter((a) => a.name);
       const last = history[history.length - 1];
@@ -290,9 +293,10 @@ function pullArtifacts(announce = true) {
   mkdirSync(PULL_DIR, { recursive: true });
   let copied = 0;
   for (const a of artifacts) {
-    if (!/^[A-Za-z0-9._-]+\.tar\.gz$/.test(a.name)) continue;
+    const wslName = String(a.raw || a.name).replace(/"/g, '');
+    if (!/^[A-Za-z0-9._\r-]+\.tar\.gz$/.test(wslName) || wslName.includes('/')) continue;
     try {
-      const data = execFileSync(WSL_EXE, ['-d', DISTRO, '-e', 'cat', `$HOME/${WSL_HOME_REPO}/dist/${a.name}`], {
+      const data = execFileSync(WSL_EXE, ['-d', DISTRO, '-e', 'cat', `$HOME/${WSL_HOME_REPO}/dist/${wslName}`], {
         maxBuffer: 1 << 30,
         env: { ...process.env, HOME: process.env.HOME },
       });
