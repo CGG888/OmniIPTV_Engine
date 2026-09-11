@@ -113,7 +113,7 @@ mkdir -p "$STUB_DIR"
 if [ ! -f "$STUB_DIR/libunwind.a" ]; then
   "$CROSS-ar" rcs "$STUB_DIR/libunwind.a"
 fi
-export RUSTFLAGS="${RUSTFLAGS:-} -C target-feature=+crt-static -C link-self-contained=no -C panic=abort -C link-arg=-L$STUB_DIR"
+export RUSTFLAGS="${RUSTFLAGS:-} -C target-feature=+crt-static -C link-self-contained=no -Zunstable-options -Cpanic=immediate-abort -C link-arg=-L$STUB_DIR"
 [ -n "$CROSS_SYSROOT" ] && export RUSTFLAGS="$RUSTFLAGS -C link-arg=--sysroot=$CROSS_SYSROOT"
 log "sysroot：${CROSS_SYSROOT:-（未找到，交给 GCC 默认搜索路径）}"
 # panic=abort：musl 交叉工具链没有 libunwind（`-lunwind` 会链接失败），且能省体积；
@@ -124,7 +124,6 @@ log "开始编译（首次会从源码构建 std，之后有缓存会快很多�
 cargo +nightly build --release --locked \
   --target "$TARGET" \
   -Z build-std=std,panic_abort \
-  -Z build-std-features=panic_immediate_abort \
   -p omniiptv-engine --bin omniiptv-engine
 
 BIN="target/$TARGET/release/omniiptv-engine"
