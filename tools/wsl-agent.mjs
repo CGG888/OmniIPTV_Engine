@@ -55,6 +55,15 @@ const COMMANDS = {
 /** 错误行识别（用于高亮 + 汇总）。 */
 const ERROR_RE = /(^|\b)(error(\[E\d+\])?|failed|panic(ked)?|cannot find|not found|No such file|链接失败|Exec format error)\b/i;
 
+/** 错误分类：一眼区分"环境 / 工具链链接 / 编译 / 测试"，避免每次都从头读全量日志。 */
+function classifyError(line) {
+  if (/Exec format error|cannot execute binary|Missing manifest|EACCES|rustup|WSL|No space left|inode/i.test(line)) return 'env';
+  if (/cannot find crt|crt1\.o|crti\.o|crtn\.o|-lunwind|cannot find -l|collect2|ld returned|link-self-contained|sysroot/i.test(line)) return 'link';
+  if (/error\[E\d+\]|could not compile|cannot find (value|type|function)|mismatched types/i.test(line)) return 'compile';
+  if (/test failed|panicked at|assertion .*failed|FAILED\.|test result: FAILED/i.test(line)) return 'test';
+  return 'other';
+}
+
 const BUFFER_MAX = 3000;
 const HISTORY_MAX = 20;
 const buffer = []; // { ts, line, level }
@@ -136,8 +145,11 @@ function runWsl(cmd, action) {
   const finish = (code, note) => {
     job.durationMs = Date.now() - job.startedAt;
     job.exitCode = code;
+    // 每次运行的"指纹"：任务号 + 提交 + 首个错误的分类/原文，用于区分不同轮次
+    job.errorKind = job.errors.length ? classifyError(job.errors[0]) : 'none';
+    job.firstError = job.errors[0] || '';
     if (note) push(note, 'error');
-    push(`==> ${action} 结束（exit=${code}，耗时 ${(job.durationMs / 1000).toFixed(1)}s，错误行 ${job.errors.length} 条）`, code === 0 ? 'ok' : 'error');
+    push(`==> ${action} 结束（exit=${code}，耗时 ${(job.durationMs / 1000).toFixed(1)}s，错误行 ${job.errors.length} 条${job.errorKind !== 'none' ? `，分类=${job.errorKind}` : ''}）`, code === 0 ? 'ok' : 'error');
     history.push(job);
     if (history.length > HISTORY_MAX) history.shift();
     current = null;
@@ -152,7 +164,7 @@ function runWsl(cmd, action) {
 // --- 产物清单 -------------------------------------------------------------
 let artifacts = [];
 function refreshArtifacts() {
-  const cmd = "cd ' + WSL_REPO + ' 2>/dev/null; ls -l --time-style=+%Y-%m-%dT%H:%M dist/*.tar.gz 2>/dev/null";
+  const cmd = 'cd ' + WSL_REPO;
   const child = spawn(WSL_EXE, ['-d', DISTRO, '-e', 'bash', '-lc',
     `cd ${WSL_REPO} 2>/dev/null; for f in dist/*.tar.gz; do [ -f "$f" ] || continue; printf '%s|%s|%s\\n' "$(basename "$f")" "$(stat -c %s "$f")" "$(stat -c %y "$f" | cut -d. -f1)"; done`], { windowsHide: true });
   let out = '';
@@ -286,6 +298,16 @@ createServer((req, res) => {
   }
 
   if (url.pathname === '/status') return json(200, status());
+  // 纯文本尾巴：agent（我）用一次 GET 就能读到最近 N 行与错误，无需人工复制粘贴
+  if (url.pathname === '/tail') {
+    const n = Math.min(Number(url.searchParams.get('n') || 200) || 200, BUFFER_MAX);
+    const body = buffer.slice(-n).map((e) => `[${e.ts}][${e.level}] ${e.line}`).join('\n');
+    return send(200, 'text/plain; charset=utf-8', body + '\n');
+  }
+  if (url.pathname === '/errors') {
+    const last = history[history.length - 1] || null;
+    return json(200, { job: last, errors: last ? last.errors : [], kind: last ? last.errorKind : 'none' });
+  }
   if (url.pathname === '/artifacts') { refreshArtifacts(); return json(200, { artifacts }); }
 
   // 单文件下载（仅允许 dist/ 下的 *.tar.gz，禁止路径穿越）
