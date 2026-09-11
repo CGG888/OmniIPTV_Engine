@@ -76,7 +76,12 @@ const SHELL = {
   stop: 'pkill -f "cargo|rustc|rustc_driver|cc1|ld|as " || true; echo stopped',
 };
 
-const ERROR_RE = /(^|\b)(error(\[E\d+\])?|failed|panic(ked)?|cannot find|not found|No such file|Exec format error)\b/i;
+// 只认"真错误"行：早期版本用宽泛的 /error/ 会把 `unused import: \`error\``、
+// `Level::ERROR =>`、`use tracing::{…, error}` 这类**警告/标识符**误判成错误。
+const ERROR_LINE_RE =
+  /(^error\b|^error\[E\d+\]|error\[E\d+\]|fatal error|cannot find -l|undefined reference|ld returned|collect2: error|No such file or directory|Exec format error|test result: FAILED|panicked at|failed to (compile|run|execute|write)|could not compile|cannot execute binary|Missing manifest)/i;
+// rustc/cargo 的"非错误"噪声行（警告正文、源码摘录、note/help、位置指针）
+const NOISE_LINE_RE = /^(warning|note|help|-->|\||=|\d+\s*\||\s*\^)/i;
 
 /** 错误分类：env(WSL/工具链环境) | link(链接) | compile(编译) | test(测试) | other */
 function classifyError(line) {
@@ -130,8 +135,11 @@ function push(text, level = 'info') {
 }
 
 function levelOf(line) {
-  if (ERROR_RE.test(line)) return 'error';
-  if (/warning/i.test(line)) return 'warn';
+  const s = line.trim();
+  if (/^warning/i.test(s)) return 'warn';
+  if (NOISE_LINE_RE.test(s)) return 'info';
+  if (ERROR_LINE_RE.test(s)) return 'error';
+  if (/warning/i.test(s)) return 'warn';
   return 'info';
 }
 
