@@ -305,7 +305,7 @@ jobs:
         #   · std 由 rust-src + `-Z build-std` 源码构建（Tier-3 目标无预编译 std）。
         env:
           RUSTUP_TOOLCHAIN: nightly
-          CC_mipsel_unknown_linux_musl: zig cc -target mipsel-linux-musl
+          CC_mipsel_unknown_linux_musl: ${{ github.workspace }}/packaging/openwrt/zigcc-mipsel.sh
           AR_mipsel_unknown_linux_musl: zig ar
           CARGO_TARGET_MIPSEL_UNKNOWN_LINUX_MUSL_LINKER: ${{ github.workspace }}/packaging/openwrt/zigcc-mipsel.sh
           RUSTFLAGS: -C target-feature=+crt-static
