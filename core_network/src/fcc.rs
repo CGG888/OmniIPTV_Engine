@@ -682,6 +682,15 @@ impl Session {
         self.send_request()
     }
 
+    /// Whether a termination packet is owed: the server started serving us and
+    /// keeps pushing until it is told to stop.
+    pub fn should_terminate(&self) -> bool {
+        matches!(
+            self.state,
+            State::Multicast | State::UnicastActive | State::UnicastPending
+        )
+    }
+
     /// FMT 5 termination. `seqn` = first multicast sequence number after the
     /// switch, or 0 to set the "force" stop bit when it is not observable.
     pub fn send_term(&self, seqn: u16) {

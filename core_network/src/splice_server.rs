@@ -427,6 +427,79 @@ fn handle_rtp_subscribe(
         }
     }
 
+    // --- Order: FCC first, multicast after ----------------------------------
+    // The player's URL is the multicast one, but the picture must come from the
+    // operator's unicast burst first (it starts at an I-frame, so the viewer gets
+    // a picture immediately). The multicast is joined **when the burst is over**,
+    // exactly like the reference implementation: joining earlier would pull two
+    // full streams at once (the burst alone runs above real time) and the IPTV
+    // link is the bottleneck on a router.
+    let fcc_server = parse_fcc(query);
+
+    // Frame the streamed TS body as close-delimited (RFC 7230 §3.3.3): a
+    // response without Content-Length and without Transfer-Encoding is legal
+    // only when the server closes the connection to mark the end of body.
+    // keep-alive + no framing is ambiguous; browser fetch/MediaSource stacks
+    // reject such responses even when curl/VLC tolerate them (console player
+    // reported errors on otherwise healthy /rtp streams). The raw TS keeps
+    // flowing until teardown closes the socket, which curl/VLC still read as
+    // a normal endless stream.
+    let headers = b"HTTP/1.1 200 OK\r\n\
+                   Content-Type: video/mp2t\r\n\
+                   Cache-Control: no-cache\r\n\
+                   Connection: close\r\n\
+                   X-Forwarded-By: OmniIPTV-Engine/1.0\r\n\r\n";
+
+    // With `?fcc=` the response has to go out before the burst starts. Without
+    // it the historical order is kept (join first) so a rejected join can still
+    // answer 503 instead of a bare disconnect.
+    let mut fcc_session: Option<fcc::Session> = None;
+    if fcc_server.is_some() {
+        client.write_all(headers)?;
+        let _ = client.flush();
+    }
+
+    if let Some(server) = fcc_server {
+        // `miface` was moved into the channel key; its interface is the natural
+        // fallback for single-IPTV setups (one NIC carries both).
+        let iface = fcc_iface
+            .clone()
+            .or_else(|| key.interface.clone())
+            .filter(|s| !s.trim().is_empty());
+        match fcc::Session::start(multicast_ip, port, server, iface.as_deref()) {
+            Ok(sess) => {
+                info!(
+                    "FCC start {}:{} egress {} (server {}, local port {})",
+                    multicast_ip,
+                    port,
+                    iface.as_deref().unwrap_or("default route"),
+                    server,
+                    sess.local_port()
+                );
+                // No pipe yet: the multicast is not joined until the burst ends.
+                let (outcome, sess) = fcc_prelude(
+                    sess,
+                    multicast_ip,
+                    port,
+                    None,
+                    client.as_raw_fd(),
+                    &peer,
+                    &registry,
+                    &key,
+                );
+                if outcome == FccOutcome::ClientGone {
+                    info!("stream {}:{} client {} left during FCC", multicast_ip, port, peer);
+                    return Ok(());
+                }
+                fcc_session = Some(sess);
+            }
+            Err(e) => warn!(
+                "FCC request for {}:{} failed ({}), using plain multicast",
+                multicast_ip, port, e
+            ),
+        }
+    }
+
     // Subscribe -joins the group if we are the first viewer of this channel,
     // otherwise reuses the shared receiver (one IGMP join per channel). Offer
     // a dup of our TCP socket so a sole viewer can later be switched to the
@@ -455,73 +528,21 @@ fn handle_rtp_subscribe(
                 registry.channel_count(),
                 registry.subscription_count()
             );
+            if fcc_server.is_some() {
+                // The 200 is already on the wire (the burst needed it), so this
+                // can only be a disconnect; the player will retry.
+                let _ = client.shutdown(std::net::Shutdown::Both);
+                return Ok(());
+            }
             let msg = format!("HTTP/1.1 503 Service Unavailable\r\n\r\nIGMP join failed: {}", e);
             let _ = client.write_all(msg.as_bytes());
             return Ok(());
         }
     };
 
-    // Frame the streamed TS body as close-delimited (RFC 7230 §3.3.3): a
-    // response without Content-Length and without Transfer-Encoding is legal
-    // only when the server closes the connection to mark the end of body.
-    // keep-alive + no framing is ambiguous; browser fetch/MediaSource stacks
-    // reject such responses even when curl/VLC tolerate them (console player
-    // reported errors on otherwise healthy /rtp streams). The raw TS keeps
-    // flowing until teardown closes the socket, which curl/VLC still read as
-    // a normal endless stream.
-    let headers = b"HTTP/1.1 200 OK\r\n\
-                   Content-Type: video/mp2t\r\n\
-                   Cache-Control: no-cache\r\n\
-                   Connection: close\r\n\
-                   X-Forwarded-By: OmniIPTV-Engine/1.0\r\n\r\n";
-    client.write_all(headers)?;
-    let _ = client.flush();
-
-    // --- FCC fast start (optional, `?fcc=<ip>:<port>`) ----------------------
-    // Play the operator's unicast burst first: it starts at an I-frame, so the
-    // viewer gets a picture immediately instead of waiting for the next
-    // keyframe of the multicast feed. The multicast join above is already live,
-    // and the server's sync notification says exactly when the multicast has
-    // caught up — that is the switch point. Any failure (no answer, refusal,
-    // timeouts, a slow client) simply falls through to the multicast splice, so
-    // FCC can never make a channel unwatchable.
-    if let Some(server) = parse_fcc(query) {
-        // `miface` was moved into the channel key; its interface is the natural
-        // fallback for single-IPTV setups (one NIC carries both).
-        let iface = fcc_iface
-            .clone()
-            .or_else(|| key.interface.clone())
-            .filter(|s| !s.trim().is_empty());
-        match fcc::Session::start(multicast_ip, port, server, iface.as_deref()) {
-            Ok(sess) => {
-                info!(
-                    "FCC start {}:{} egress {} (server {}, local port {})",
-                    multicast_ip,
-                    port,
-                    iface.as_deref().unwrap_or("default route"),
-                    server,
-                    sess.local_port()
-                );
-                let outcome = fcc_prelude(
-                    sess,
-                    multicast_ip,
-                    port,
-                    subscription.rx_pipe_r.as_raw_fd(),
-                    client.as_raw_fd(),
-                    &peer,
-                    &registry,
-                    &key,
-                );
-                if outcome == FccOutcome::ClientGone {
-                    info!("stream {}:{} client {} left during FCC", multicast_ip, port, peer);
-                    return Ok(());
-                }
-            }
-            Err(e) => warn!(
-                "FCC request for {}:{} failed ({}), using plain multicast",
-                multicast_ip, port, e
-            ),
-        }
+    if fcc_server.is_none() {
+        client.write_all(headers)?;
+        let _ = client.flush();
     }
 
     // Headers are on the wire: arm the single-viewer direct path if this
@@ -530,6 +551,15 @@ fn handle_rtp_subscribe(
     // pipe (POLLIN/HUP) until a second viewer demotes us back to fan-out or
     // the channel tears down.
     subscription.mark_direct_ready();
+
+    // The multicast is flowing: now tell the operator's FCC server to stop. The
+    // sequence number is not observable here (the pipe carries already-stripped
+    // TS), so the termination uses seqn 0 — the protocol's "force" stop bit.
+    if let Some(sess) = &fcc_session {
+        if sess.should_terminate() {
+            sess.send_term(0);
+        }
+    }
 
     info!(
         "streaming {}:{} to client via shared channel (peer {})",
@@ -595,12 +625,15 @@ fn fcc_prelude(
     mut sess: fcc::Session,
     mcast_ip: Ipv4Addr,
     mcast_port: u16,
-    pipe_r: libc::c_int,
+    // Receive end of the channel's subscription pipe when the multicast has
+    // already been joined (only then is there anything to discard). The FCC path
+    // joins *after* the burst, so it passes `None`.
+    pipe_r: Option<libc::c_int>,
     tcp_fd: libc::c_int,
     peer: &str,
     registry: &Arc<ChannelRegistry>,
     key: &ChannelKey,
-) -> FccOutcome {
+) -> (FccOutcome, fcc::Session) {
     // Publish the phase for /status: this is what makes the "stream format" of a
     // channel visibly change (FCC 单播起播 → 已切组播) while it keeps playing.
     registry.set_fcc_phase(key, 1);
@@ -740,7 +773,9 @@ fn fcc_prelude(
         };
         let mut fds = [
             libc::pollfd { fd: sess.fd(), events: libc::POLLIN, revents: 0 },
-            libc::pollfd { fd: pipe_r, events: libc::POLLIN, revents: 0 },
+            // The FCC path joins the multicast *after* the burst, so there may be
+            // no pipe to drain at all (poll ignores negative fds).
+            libc::pollfd { fd: pipe_r.unwrap_or(-1), events: libc::POLLIN, revents: 0 },
             libc::pollfd {
                 fd: tcp_fd,
                 events: libc::POLLIN | libc::POLLHUP | libc::POLLERR,
@@ -764,9 +799,12 @@ fn fcc_prelude(
             outcome = FccOutcome::ClientGone;
             break;
         }
-        // Drop multicast data that arrives before the switch point.
+        // Drop multicast data that arrives before the switch point (nothing to
+        // drop when the join has not happened yet).
         if fds[1].revents & libc::POLLIN != 0 {
-            discard_pipe(pipe_r, devnull);
+            if let Some(fd) = pipe_r {
+                discard_pipe(fd, devnull);
+            }
         }
         if fds[0].revents & libc::POLLIN == 0 {
             continue;
@@ -944,21 +982,15 @@ fn fcc_prelude(
         }
     }
 
-    // The operator keeps pushing unicast until it is told to stop. The multicast
-    // sequence number is not observable here (the pipe carries already-stripped
-    // TS), so the termination uses seqn 0 — the protocol's "force" stop bit.
-    if outcome == FccOutcome::Multicast
-        && matches!(
-            sess.state(),
-            fcc::State::Multicast | fcc::State::UnicastActive | fcc::State::UnicastPending
-        )
-    {
-        sess.send_term(0);
-    }
+    // The termination packet is sent by the **caller**, after the multicast join:
+    // the operator keeps pushing until it is told to stop, and until the join is
+    // up that feed is the only thing keeping the picture alive.
     // Skip whatever the multicast pipe buffered *before* the switch point:
     // replaying it would jump the picture backwards, and sequence numbers are
     // unavailable after the RTP strip.
-    discard_pipe(pipe_r, devnull);
+    if let Some(fd) = pipe_r {
+        discard_pipe(fd, devnull);
+    }
     if devnull >= 0 {
         unsafe { libc::close(devnull) };
     }
@@ -1004,7 +1036,7 @@ fn fcc_prelude(
         started.elapsed(),
         peer
     );
-    outcome
+    (outcome, sess)
 }
 
 /// EOF probe on the client socket (see [`splice_pipe_to_tcp`]).
