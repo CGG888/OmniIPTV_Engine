@@ -72,7 +72,10 @@ const TEST_SKIPS = [
  * （表现为 `tar: : Cannot open`）。路径与参数一律在 Node 侧直接拼进命令。 */
 const REPO_Q = `"$HOME/${WSL_HOME_REPO}"`;
 const WIN_Q = `"${winPathToWsl(WIN_REPO)}"`;
-const buildCmd = (arch) => `cd ${REPO_Q} && bash packaging/build-arch-local.sh "${arch}"`;
+// WSL 构建副本里没有 .git（sync 排除了它），`git rev-parse` 必然失败 → 产物名会退化成
+// `…-local-dev`，两次不同 commit 的编译同名互相覆盖。这里把 HEAD 直接注入构建命令。
+const buildCmd = (arch) =>
+  `cd ${REPO_Q} && OMNI_BUILD_COMMIT=${commitInfo().sha} bash packaging/build-arch-local.sh "${arch}"`;
 const SHELL = {
   sync: `mkdir -p ${REPO_Q} && tar -C ${WIN_Q} --exclude=.git --exclude=target -czf /tmp/omni-sync.tgz . && tar -xzf /tmp/omni-sync.tgz -C ${REPO_Q} && echo synced`,
   check: `cd ${REPO_Q} && cargo check --workspace --all-targets --locked`,

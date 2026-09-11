@@ -5,7 +5,8 @@
 #   bash packaging/build-arch-local.sh <amd64|arm64|armv7|mipsel>
 #
 # mipsel（ramips/mt7621）走专用脚本：Tier-3 目标需要 nightly + `-Z build-std`，
-# 且 C 侧要用 x86_64 宿主的 musl 交叉工具链（Bootlin），细节见 build-mipsel-local.sh。
+# 且 C 侧要用 **OpenWrt SDK 的 x86_64 宿主软浮点工具链**（软浮点！），细节见
+# build-mipsel-local.sh。
 #
 # 其余架构 Rust 官方有预编译 std，走 zig 交叉编译即可（需本机有 zig；
 # WSL1 里没装的话脚本会给出明确提示而不是静默失败）。
@@ -19,13 +20,13 @@ case "$ARCH" in
     exec bash packaging/build-mipsel-local.sh
     ;;
   amd64|x86_64)
-    TRIPLE="x86_64-unknown-linux-musl" ;;
+    TRIPLE="x86_64-unknown-linux-musl"; LABEL="amd64" ;;
   arm64|aarch64)
-    TRIPLE="aarch64-unknown-linux-musl" ;;
+    TRIPLE="aarch64-unknown-linux-musl"; LABEL="arm64" ;;
   armv7)
-    TRIPLE="armv7-unknown-linux-musleabihf" ;;
+    TRIPLE="armv7-unknown-linux-musleabihf"; LABEL="armv7" ;;
   armv6)
-    TRIPLE="arm-unknown-linux-musleabihf" ;;
+    TRIPLE="arm-unknown-linux-musleabihf"; LABEL="armv6" ;;
   *)
     echo "用法：bash packaging/build-arch-local.sh <amd64|arm64|armv7|armv6|mipsel>" >&2
     exit 2 ;;
@@ -43,12 +44,13 @@ fi
 
 rustup target add "$TRIPLE" >/dev/null 2>&1 || true
 OUT_DIR="${OUT_DIR:-$PWD/dist}"
-mkdir -p "$OUT_DIR"
+export OUT_DIR
 echo "==> 编译 $ARCH（$TRIPLE，zig 交叉）"
 cargo zigbuild --release --locked --target "$TRIPLE" -p omniiptv-engine --bin omniiptv-engine
 
 BIN="target/$TRIPLE/release/omniiptv-engine"
 file "$BIN"
-VER=$(sed -n 's/^version = "\([^"]*\)"/\1/p' Cargo.toml | head -n1)
-tar -czf "$OUT_DIR/omniiptv-engine-${VER:-dev}-local-$ARCH.tar.gz" -C "$(dirname "$BIN")" omniiptv-engine
-echo "==> 产物：$OUT_DIR/omniiptv-engine-${VER:-dev}-local-$ARCH.tar.gz"
+# 与 mipsel 走同一个打包入口：结构化 OpenWrt 包 + 版本名带 commit（见 pack-one.sh）
+PACKED=$(bash packaging/pack-one.sh "$BIN" "$LABEL")
+echo "==> 体积：$(stat -c %s "$BIN") B"
+echo "==> 产物：$PACKED"

@@ -21,11 +21,13 @@ TARGET="mipsel-unknown-linux-musl"
 OPT_DIR="${TOOLCHAIN_DIR:-$HOME/opt}"
 SDK_DIR="$OPT_DIR/openwrt-sdk"
 BIN_DIR="$HOME/bin"
-OUT_DIR="${OUT_DIR:-$PWD/dist}"
 
 log() { printf '\033[1;36m==>\033[0m %s\n' "$*"; }
 cd "$(dirname "$0")/.."
 REPO="$PWD"
+# 产物目录在 cd 之后再定，否则从别处调用时 $PWD 指向调用方目录
+OUT_DIR="${OUT_DIR:-$REPO/dist}"
+export OUT_DIR
 log "仓库：$REPO"
 
 # --- 1. Rust nightly + rust-src（Tier-3）-----------------------------------
@@ -156,29 +158,9 @@ FPU_OPS=$("$CROSS-objdump" -d "$BIN" 2>/dev/null | grep -cE '\b(add\.s|sub\.s|mu
 echo "    FPU 指令条数：$FPU_OPS"
 [ "${FPU_OPS:-0}" -gt 0 ] && { echo "错误：产物含 FPU 指令 $FPU_OPS 条" >&2; exit 1; }
 
-# --- 6. 打包 ---------------------------------------------------------------
-mkdir -p "$OUT_DIR"
+# --- 6. 打包（唯一入口，保证一次编译一个产物）-------------------------------
+PACKED=$(bash packaging/pack-one.sh "$BIN" "mipsel")
 BYTES=$(stat -c %s "$BIN")
-VER=$(sed -n 's/^version = "\([^"]*\)"/\1/p' Cargo.toml | head -n1 | tr -d '\r')
-VER="${VER:-0.1.4}-local-$(git rev-parse --short HEAD 2>/dev/null | tr -d '\r' || echo dev)"
-PKG="$OUT_DIR/omniiptv-engine-${VER}-mipsel.tar.gz"
-# 打包**只有一条主路径**：package-static.sh 产出带目录布局的 OpenWrt 包
-# （usr/local/bin + etc/init.d + etc/omniiptv + README-install.txt）。
-# 裸二进制 tar 仅作为"结构化打包失败"时的兜底，避免一次编译出现两个产物。
-PACKED=""
-if [ -f packaging/openwrt/package-static.sh ]; then
-  if bash packaging/openwrt/package-static.sh "$BIN" "$VER" "mipsel" "$REPO" >/dev/null 2>&1; then
-    for f in "$REPO"/omniiptv-engine-*-openwrt-mipsel.tar.gz; do
-      [ -f "$f" ] || continue
-      mv -f "$f" "$OUT_DIR/" && PACKED="$OUT_DIR/$(basename "$f")"
-    done
-  else
-    echo "警告：package-static.sh 失败，回退为裸二进制包" >&2
-  fi
-fi
-if [ -z "$PACKED" ]; then
-  tar -czf "$PKG" -C "$(dirname "$BIN")" omniiptv-engine
-fi
 log "体积：$BYTES B（$(awk -v b="$BYTES" 'BEGIN{printf "%.2f", b/1048576}') MiB）"
-ls -lh "$OUT_DIR" 2>/dev/null | tail -n +2 || true
-log "完成。产物目录：$OUT_DIR"
+ls -lh "${OUT_DIR:-$REPO/dist}" 2>/dev/null | tail -n +2 || true
+log "完成。产物：$PACKED"
