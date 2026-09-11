@@ -105,9 +105,11 @@ export CARGO_TARGET_MIPSEL_UNKNOWN_LINUX_MUSL_LINKER="$CROSS-gcc"
 # 而自建 std 的 sysroot 里没有这些 → 链接必然失败（"cannot find crt1.o"）。
 # `link-self-contained=no` 让它交给外部 GCC/Bootlin 工具链，并显式给出其 sysroot。
 CROSS_SYSROOT=$(find "$(dirname "$CROSS")/.." -maxdepth 3 -type d -name sysroot 2>/dev/null | head -n1)
-export RUSTFLAGS="${RUSTFLAGS:-} -C target-feature=+crt-static -C link-self-contained=no"
+export RUSTFLAGS="${RUSTFLAGS:-} -C target-feature=+crt-static -C link-self-contained=no -C panic=abort"
 [ -n "$CROSS_SYSROOT" ] && export RUSTFLAGS="$RUSTFLAGS -C link-arg=--sysroot=$CROSS_SYSROOT"
 log "sysroot：${CROSS_SYSROOT:-（未找到，交给 GCC 默认搜索路径）}"
+# panic=abort：musl 交叉工具链没有 libunwind（`-lunwind` 会链接失败），且能省体积；
+# 与 `-Z build-std=std,panic_abort` 配套使用。
 
 log "开始编译（首次会从源码构建 std，之后有缓存会快很多）"
 cargo +nightly build --release --locked \
