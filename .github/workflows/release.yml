@@ -293,7 +293,7 @@ jobs:
         # never block the release path when a new cargo-bloat release appears.
         run: cargo install --locked cargo-bloat
 
-      - name: Install musl cross toolchain (for the C parts: ring, SQLite)
+      - name: 'Install musl cross toolchain (for the C parts: ring, SQLite)'
         # cargo bloat drives `cargo build` itself (NOT `cargo zigbuild`), so the
         # zig-based cross linker used by the build job is not in play here and
         # the C dependencies need a real musl compiler — without it ring aborts
