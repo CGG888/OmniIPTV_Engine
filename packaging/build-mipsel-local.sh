@@ -1,40 +1,34 @@
 #!/usr/bin/env bash
 # ---------------------------------------------------------------------------
-# 本机（WSL2/WSL1 Ubuntu 或任意 Linux）交叉编译 MT7621 (ramips/mt7621) 的
-# mipsel 二进制 —— 不依赖 GitHub Actions、不需要 Docker、不需要 sudo。
+# MT7621 (ramips/mt7621) mipsel 本地交叉编译 —— 与 tools/wsl-agent.mjs 配套
 #
-# 目标三元组：mipsel-unknown-linux-musl（小端、软浮点，对应 OpenWrt 的
-#   mipsel_24kc；硬浮点会写作 mipsel_24kc_24kf，与路由器不符）。
+# 目标：mipsel-unknown-linux-musl（小端 / **软浮点**，对应 OpenWrt mipsel_24kc）
 #
-# 为什么用 musl.cc 的预编译交叉工具链而不是 OpenWrt SDK：
-#   · musl.cc 的 mipsel-linux-musl-cross 是**独立交叉工具链**，纯 tar.gz、
-#     自带 sysroot 与 crt*/libc，无需 zstd（Ubuntu 20.04 默认没有）、无需
-#     STAGING_DIR / -B / --sysroot 那套仪式；
-#   · OpenWrt SDK 是给 buildroot 用的，搬出来单独用要手动补 crt1.o/sysroot。
-#
-# 用法：
-#   bash packaging/build-mipsel-local.sh            # 在仓库根目录执行
-#   OUT=~/out bash packaging/build-mipsel-local.sh  # 自定义产物目录
+# 关键约束（都是真机踩出来的）：
+#   1. Rust 把 mipsel 列为 **Tier-3**（rustup 无预编译 std）→ nightly + `-Z build-std`；
+#      仓库 rust-toolchain.toml 钉了 stable，须用 RUSTUP_TOOLCHAIN=nightly 覆盖。
+#   2. **MT7621 没有 FPU**：C 侧必须 `-msoft-float`，Rust 侧必须 `+soft-float`，
+#      否则二进制在路由器上跑几条指令就 **Illegal instruction (SIGILL)**。
+#      工具链优先 Bootlin 的 `mips32el-nf`（nf = no FPU），不是 `mips32el`。
+#   3. `-Z build-std` 时 rustc 默认去自建 std 的 sysroot 找 crt1.o/libunwind →
+#      必须 `link-self-contained=no` + `--sysroot=<工具链 sysroot>`；musl 工具链
+#      没有 libunwind，用空归档 stub 顶上（配合 panic=immediate-abort）。
+#   4. WSL1 高并发写文件会随机 ENOENT → 限制 CARGO_BUILD_JOBS（默认 4）。
 # ---------------------------------------------------------------------------
 set -euo pipefail
 
 TARGET="mipsel-unknown-linux-musl"
 TOOLCHAIN_DIR="${TOOLCHAIN_DIR:-$HOME/opt}"
-CROSS_DIR="$TOOLCHAIN_DIR/mipsel-linux-musl-cross"
-CROSS="$CROSS_DIR/bin/mipsel-linux-musl"
 OUT_DIR="${OUT_DIR:-$PWD/dist}"
 
 log() { printf '\033[1;36m==>\033[0m %s\n' "$*"; }
 
-# 仓库根目录（脚本在 packaging/ 下）
 cd "$(dirname "$0")/.."
 REPO="$PWD"
 log "仓库：$REPO"
 
-# --- 1. Rust nightly + rust-src（Tier-3 目标需要从源码构建 std）-------------
+# --- 1. Rust nightly + rust-src（Tier-3 需要从源码构建 std）------------------
 export PATH="$HOME/.cargo/bin:$PATH"
-# WSL1 下 rustup 的 sysinfo 内存探测会失败 → 误判为"低内存"并退回**单线程解包**
-# （实测会卡十几分钟）。这里强制多线程并给足解包预算。
 export RUSTUP_IO_THREADS="${RUSTUP_IO_THREADS:-8}"
 export RUSTUP_UNPACK_RAM="${RUSTUP_UNPACK_RAM:-4294967296}"
 if ! command -v rustup >/dev/null 2>&1; then
@@ -42,29 +36,23 @@ if ! command -v rustup >/dev/null 2>&1; then
   curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs \
     | sh -s -- -y --profile minimal --default-toolchain nightly --component rust-src
 fi
-log "rustup：$(rustup --version 2>/dev/null | head -n1)"
-# rust-toolchain.toml 把仓库钉在 stable，这里显式用 nightly 覆盖。
-# nightly + rust-src 已就绪就**不再重复安装**（重复安装会在 WSL1 上卡住）。
 if ls "$HOME/.rustup/toolchains/nightly-"*/lib/rustlib/src/rust/library >/dev/null 2>&1; then
-  log "nightly + rust-src 已就绪，跳过安装"
+  log "nightly + rust-src 已就绪"
 else
-  log "安装 nightly + rust-src（首次，约 1–2 分钟）"
+  log "安装 nightly + rust-src"
   rustup toolchain install nightly --profile minimal --component rust-src
 fi
 export RUSTUP_TOOLCHAIN=nightly
 log "工具链：$(rustc --version) / $(cargo --version)"
 
-# --- 2. C 交叉工具链（**必须是 x86_64 宿主**：WSL1 无法执行 32 位 ELF）------
-# 实测：musl.cc 的 mipsel-linux-musl-cross 里 gcc/ld 是 **32 位 x86** 宿主
-# 程序 → WSL1 报 `Exec format error`。所以首选 Bootlin 的 mips32el musl
-# （x86_64 宿主、tar.bz2、无需 sudo/zstd），musl.cc 仅作最后兜底（WSL2 可用）。
+# --- 2. C 交叉工具链：**优先 no-FPU 的 mips32el-nf** ------------------------
+CROSS=""
 pick_cross() {
   for gcc in \
-    "$TOOLCHAIN_DIR"/mips32el--musl--stable-*/bin/*-gcc \
-    "$TOOLCHAIN_DIR"/mipsel-linux-musl-cross/bin/mipsel-linux-musl-gcc; do
+    "$TOOLCHAIN_DIR"/mips32el-nf--musl--stable-*/bin/*-gcc \
+    "$TOOLCHAIN_DIR"/mips32el--musl--stable-*/bin/*-gcc; do
     [ -x "$gcc" ] || continue
-    # 直接试跑：能执行才算可用（顺带排除 32 位宿主）
-    if "$gcc" --version >/dev/null 2>&1; then
+    if "$gcc" --version >/dev/null 2>&1; then   # 能执行才算可用（排除 32 位宿主）
       CROSS="${gcc%-gcc}"
       return 0
     fi
@@ -75,86 +63,86 @@ pick_cross() {
 if ! pick_cross; then
   mkdir -p "$TOOLCHAIN_DIR"
   tmp=$(mktemp -d)
-  log "下载 Bootlin mips32el musl 工具链（x86_64 宿主）"
-  base="https://toolchains.bootlin.com/downloads/releases/toolchains/mips32el/tarballs/"
-  file=$(curl -fsSL "$base" 2>/dev/null \
-    | grep -oE 'mips32el--musl--stable-[0-9.]+-[0-9]+\.tar\.bz2' | sort -V | tail -n1)
-  if [ -n "$file" ]; then
-    log "Bootlin 包：$file"
+  # nf 在前（无 FPU）；只有带 FPU 的变体时，后面用 -msoft-float 兜底
+  for ARCHV in mips32el-nf mips32el; do
+    base="https://toolchains.bootlin.com/downloads/releases/toolchains/${ARCHV}/tarballs/"
+    file=$(curl -fsSL "$base" 2>/dev/null \
+      | grep -oE "${ARCHV}--musl--stable-[0-9.]+-[0-9]+\.tar\.bz2" | sort -V | tail -n1)
+    [ -n "$file" ] || continue
+    log "下载 Bootlin $ARCHV：$file"
     curl -fL --retry 3 -o "$tmp/toolchain.tar.bz2" "$base$file" \
       && tar -xjf "$tmp/toolchain.tar.bz2" -C "$TOOLCHAIN_DIR"
-  fi
+    pick_cross && break
+  done
   rm -rf "$tmp"
 fi
-if ! pick_cross; then
-  log "Bootlin 不可用，回退 musl.cc（32 位宿主：仅 WSL2 能跑）"
-  tmp=$(mktemp -d)
-  curl -fL --retry 3 -o "$tmp/toolchain.tgz" https://musl.cc/mipsel-linux-musl-cross.tgz \
-    && tar -xzf "$tmp/toolchain.tgz" -C "$TOOLCHAIN_DIR"
-  rm -rf "$tmp"
-  pick_cross || true
-fi
-pick_cross || { echo "错误：未找到可在本机执行的 mipsel C 交叉工具链（需 x86_64 宿主）" >&2; exit 1; }
+pick_cross || { echo "错误：未找到可在本机执行的 mipsel C 交叉工具链" >&2; exit 1; }
 log "C 交叉工具链：$("$CROSS-gcc" --version | head -n1)"
+case "$CROSS" in
+  *mips32el-nf-*) log "使用 no-FPU(软浮点) 变体 ✅" ;;
+  *) log "注意：用的是带 FPU 的变体，将强制 -msoft-float" ;;
+esac
 
-# --- 3. 构建 ---------------------------------------------------------------
+# --- 3. 构建参数：软浮点 + build-std + 链接修正 -----------------------------
 export CC_mipsel_unknown_linux_musl="$CROSS-gcc"
 export AR_mipsel_unknown_linux_musl="$CROSS-ar"
 export CARGO_TARGET_MIPSEL_UNKNOWN_LINUX_MUSL_LINKER="$CROSS-gcc"
-# `-Z build-std` 下 rustc 默认去**自带 sysroot** 找 crt1.o/crti.o/crtn.o/-lunwind，
-# 而自建 std 的 sysroot 里没有这些 → 链接必然失败（"cannot find crt1.o"）。
-# `link-self-contained=no` 让它交给外部 GCC/Bootlin 工具链，并显式给出其 sysroot。
-CROSS_SYSROOT=$(find "$(dirname "$CROSS")/.." -maxdepth 3 -type d -name sysroot 2>/dev/null | head -n1)
-# `-Z build-std` + `link-self-contained=no` 时 rustc 不再自带 musl 的
-# `libunwind.a`，而 musl 交叉工具链也不提供它 → 链接报 `cannot find -lunwind`。
-# panic=abort 下不会真正使用 unwinding 符号，补一个空归档即可。
-STUB_DIR="$PWD/.link-stubs"
-mkdir -p "$STUB_DIR"
-if [ ! -f "$STUB_DIR/libunwind.a" ]; then
-  "$CROSS-ar" rcs "$STUB_DIR/libunwind.a"
-fi
-export RUSTFLAGS="${RUSTFLAGS:-} -C target-feature=+crt-static -C link-self-contained=no -Zunstable-options -Cpanic=immediate-abort -C link-arg=-L$STUB_DIR"
-[ -n "$CROSS_SYSROOT" ] && export RUSTFLAGS="$RUSTFLAGS -C link-arg=--sysroot=$CROSS_SYSROOT"
-log "sysroot：${CROSS_SYSROOT:-（未找到，交给 GCC 默认搜索路径）}"
-# panic=abort：musl 交叉工具链没有 libunwind（`-lunwind` 会链接失败），且能省体积；
-# 与 `-Z build-std=std,panic_abort` 配套使用。
+export CFLAGS_mipsel_unknown_linux_musl="-msoft-float -mabi=32"
+export CXXFLAGS_mipsel_unknown_linux_musl="-msoft-float -mabi=32"
 
-export CARGO_BUILD_JOBS="${CARGO_BUILD_JOBS:-4}"   # WSL1 高并发写文件会随机 ENOENT，限并发
-log "开始编译（首次会从源码构建 std，之后有缓存会快很多；JOBS=$CARGO_BUILD_JOBS）"
-cargo +nightly build --release --locked \
+CROSS_SYSROOT=$(find "$(dirname "$CROSS")/.." -maxdepth 3 -type d -name sysroot 2>/dev/null | head -n1)
+STUB_DIR="$REPO/.link-stubs"
+mkdir -p "$STUB_DIR"
+[ -f "$STUB_DIR/libunwind.a" ] || "$CROSS-ar" rcs "$STUB_DIR/libunwind.a"
+
+export RUSTFLAGS="${RUSTFLAGS:-} -C target-feature=+crt-static,+soft-float -C link-self-contained=no -Zunstable-options -Cpanic=immediate-abort -C link-arg=-L$STUB_DIR"
+[ -n "$CROSS_SYSROOT" ] && export RUSTFLAGS="$RUSTFLAGS -C link-arg=--sysroot=$CROSS_SYSROOT"
+export CARGO_BUILD_JOBS="${CARGO_BUILD_JOBS:-4}"
+log "sysroot：${CROSS_SYSROOT:-（交给 GCC 默认搜索）} · JOBS=$CARGO_BUILD_JOBS"
+
+log "开始编译（首次从源码构建 std；软浮点）"
+cargo build --release --locked \
   --target "$TARGET" \
   -Z build-std=std,panic_abort \
   -p omniiptv-engine --bin omniiptv-engine
 
+# --- 4. 校验：静态链接 + **软浮点 ABI** + 无 FPU 指令 -----------------------
 BIN="target/$TARGET/release/omniiptv-engine"
+READELF="$CROSS-readelf"
+OBJDUMP="$CROSS-objdump"
 log "校验：$(file -b "$BIN")"
-if ! file "$BIN" | grep -q 'statically linked'; then
-  echo "错误：产物不是静态链接，路由器上跑不起来" >&2
-  exit 1
-fi
-BYTES=$(stat -c %s "$BIN")
-log "体积：$BYTES 字节（$(awk -v b="$BYTES" 'BEGIN{printf "%.2f", b/1048576}') MiB）"
+file "$BIN" | grep -q 'statically linked' || { echo "错误：不是静态链接" >&2; exit 1; }
 
-# --- 4. 打包（复用 CI 用的脚本：config + init + 二进制）--------------------
+if [ -x "$READELF" ]; then
+  FP_ABI=$("$READELF" -A "$BIN" 2>/dev/null | grep -i "FP ABI" || true)
+  echo "    $FP_ABI"
+  if echo "$FP_ABI" | grep -qi "hard"; then
+    echo "错误：产物是硬浮点（FP ABI: Hard float）→ MT7621 会 Illegal instruction" >&2
+    exit 1
+  fi
+fi
+if [ -x "$OBJDUMP" ]; then
+  FPU_OPS=$("$OBJDUMP" -d "$BIN" 2>/dev/null | grep -cE '\b(add\.s|sub\.s|mul\.s|div\.s|mtc1|mfc1|ldc1|sdc1|c\.lt\.s|c\.eq\.s)\b' || true)
+  echo "    FPU 指令条数：$FPU_OPS"
+  if [ "${FPU_OPS:-0}" -gt 0 ]; then
+    echo "错误：产物含 FPU 指令 $FPU_OPS 条 → MT7621 无 FPU，会在路由器上 SIGILL" >&2
+    exit 1
+  fi
+fi
+
+# --- 5. 打包（保留 dist）----------------------------------------------------
 mkdir -p "$OUT_DIR"
+BYTES=$(stat -c %s "$BIN")
 VER=$(sed -n 's/^version = "\([^"]*\)"/\1/p' Cargo.toml | head -n1 | tr -d '\r')
 VER="${VER:-0.1.4}-local-$(git rev-parse --short HEAD 2>/dev/null | tr -d '\r' || echo dev)"
-log "打包到 $OUT_DIR（版本标签 $VER）"
-if ! bash packaging/openwrt/package-static.sh "$BIN" "$VER" "mipsel" "$REPO" 2>/dev/null; then
-  log "package-static.sh 不适用，直接打 tar.gz"
-  tar -czf "$OUT_DIR/omniiptv-engine-$VER-mipsel.tar.gz" -C "$(dirname "$BIN")" omniiptv-engine
+PKG="$OUT_DIR/omniiptv-engine-${VER}-mipsel.tar.gz"
+if [ -f packaging/openwrt/package-static.sh ]; then
+  bash packaging/openwrt/package-static.sh "$BIN" "$VER" "mipsel" "$REPO" >/dev/null 2>&1 || true
+  for f in "$REPO"/omniiptv-engine-*.tar.gz; do
+    [ -f "$f" ] && mv -f "$f" "$OUT_DIR/" 2>/dev/null || true
+  done
 fi
-# 把站内生成的包统一挪到 OUT_DIR
-find "$REPO" -maxdepth 1 -name 'omniiptv-engine-*.tar.gz' -newermt '-10 minutes' \
-  -exec mv -f {} "$OUT_DIR/" \; 2>/dev/null || true
-ls -lh "$OUT_DIR"
-
-cat <<EOF
-
-完成。产物：$OUT_DIR
-部署到路由器（在 Windows 侧执行，IP 换成你的）：
-  scp "$(ls "$OUT_DIR"/omniiptv-engine-*.tar.gz | head -n1)" root@192.168.1.1:/tmp/
-  ssh root@192.168.1.1 'cd /tmp && tar -xzf omniiptv-engine-*.tar.gz && \\
-    cp -f omniiptv-engine /usr/local/bin/omniiptv-engine && chmod +x /usr/local/bin/omniiptv-engine && \\
-    /etc/init.d/omniiptv-engine restart && sleep 1 && omniiptv-engine --version'
-EOF
+[ -f "$PKG" ] || tar -czf "$PKG" -C "$(dirname "$BIN")" omniiptv-engine
+log "体积：$BYTES 字节（$(awk -v b="$BYTES" 'BEGIN{printf "%.2f", b/1048576}') MiB）"
+ls -lh "$OUT_DIR" 2>/dev/null | tail -n +2 || true
+log "完成。产物目录：$OUT_DIR"
