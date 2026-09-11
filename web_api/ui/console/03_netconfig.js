@@ -8,8 +8,9 @@
   // Interface pickers: native <select> over GET /api/network/interfaces.
   // A native select lists every host interface on click — a datalist only
   // suggested matches after typing, which hid all but the pre-filled value.
-  // Two of them: multicast ingress (`netIface`) + unicast egress (`netIfaceU`).
-  var netIfaceVals = { netIface: "", netIfaceU: "" }; // id -> configured value ('' = keep file)
+  // Two of them: multicast ingress (`netIface`) + unicast egress (`netIfaceU`)
+  // + FCC signaling/media egress (`netIfaceF`).
+  var netIfaceVals = { netIface: "", netIfaceU: "", netIfaceF: "" }; // id -> configured value ('' = keep file)
   // Last values loaded from disk for the upstream request-header overrides:
   // the form only sends a key that the user actually edited, so saving an
   // untouched box never rewrites (or clears) the file's value.
@@ -68,11 +69,13 @@
         });
         $("netIfaceHint").textContent = hintText;
         $("netIfaceUHint").textContent = hintText;
+        $("netIfaceFHint").textContent = hintText;
       })
       .catch(function () {
         var t = "接口列表不可用（可留空不修改，或直接在配置文件管理中编辑）";
         $("netIfaceHint").textContent = t;
         $("netIfaceUHint").textContent = t;
+        $("netIfaceFHint").textContent = t;
       });
   }
 
@@ -89,6 +92,7 @@
         $("netRcv").value = nw.multicast_recv_buffer_mb != null ? nw.multicast_recv_buffer_mb : "";
         netIfaceSet("netIface", nw.multicast_interface || "");
         netIfaceSet("netIfaceU", nw.unicast_interface || "");
+        netIfaceSet("netIfaceF", nw.fcc_interface || "");
         $("netLeave").value = nw.igmp_leave_delay_ms != null ? nw.igmp_leave_delay_ms : "";
         $("netMaxCh").value = nw.max_channels != null ? nw.max_channels : "";
         $("netMaxSub").value = nw.max_subscriptions != null ? nw.max_subscriptions : "";
@@ -145,6 +149,11 @@
     if (ucIface !== "") {
       warnUnknownIface("netIfaceU", ucIface);
       fields.network.unicast_interface = ucIface;
+    }
+    var fcIface = $("netIfaceF").value.trim();
+    if (fcIface !== "") {
+      warnUnknownIface("netIfaceF", fcIface);
+      fields.network.fcc_interface = fcIface;
     }
     if (!num("netMaxCh", fields.network, "max_channels")) return;
     if (!num("netMaxSub", fields.network, "max_subscriptions")) return;

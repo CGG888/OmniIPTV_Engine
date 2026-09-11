@@ -108,17 +108,9 @@ async fn connect_bound(addr: std::net::SocketAddr, iface: &str) -> io::Result<Tc
     use socket2::{Domain, Protocol, Socket, Type};
 
     let socket = Socket::new(Domain::for_address(addr), Type::STREAM, Some(Protocol::TCP))?;
-    if let Err(e) = socket.bind_device(Some(iface.as_bytes())) {
-        // Unprivileged fallback: bind the interface's own address, which pins
-        // the egress just as well as long as the interface has an IPv4.
-        let ip = crate::net_ifaces::ipv4_of(iface).ok_or_else(|| {
-            io::Error::new(
-                io::ErrorKind::PermissionDenied,
-                format!("cannot bind to interface '{iface}' ({e}) and it has no IPv4 address"),
-            )
-        })?;
-        socket.bind(&std::net::SocketAddr::new(ip.into(), 0).into())?;
-    }
+    // SO_BINDTODEVICE first (root / CAP_NET_RAW), else bind the interface's own
+    // IPv4 — the shared implementation also used by the FCC socket.
+    omni_core_network::iface::pin_socket(&socket, iface)?;
     socket.set_nonblocking(true)?;
     match socket.connect(&addr.into()) {
         Ok(()) => {}

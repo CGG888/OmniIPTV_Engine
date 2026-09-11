@@ -54,6 +54,14 @@ multicast_interface = "eth2"
 # 生效时机：进程启动时读取；经控制台「服务器/网络参数」保存后须重启进程。
 unicast_interface = "eth3"
 
+# FCC（快速换台）信令与单播快刷走的网卡。M3U 里的组播地址只要带 `?fcc=<ip>:<port>`
+# （如湖南电信 `http://<engine>:<port>/rtp/239.76.253.150:9000?fcc=124.232.149.47:15970`），
+# 引擎就会先向该 FCC 服务器请求一路单播流（从 I 帧开始，立刻出画），等服务器发来
+# 同步通知（组播已追平）再切到组播。留空/注释掉 = 回落到 multicast_interface
+# （单 IPTV 场景两者通常是同一张卡），再不行才按内核路由表。
+# 生效时机：进程启动时读取；保存后须重启进程。
+fcc_interface = "eth2"
+
 # NOTE（部分未接线）：igmp_version 仅做“v2/v3 合法性”校验，代码中没有
 # 任何 IGMPv3 专用 join（IP_ADD_MEMBERSHIP 为经典 membership），实际使用
 # 版本取决于宿主机内核默认/系统参数；不存在“v3 失败自动回退 v2”逻辑

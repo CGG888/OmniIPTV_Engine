@@ -161,10 +161,15 @@
       详细逐频道/逐客户端连接情况见 <a href="/status" style="color:#60a5fa">/status</a> 状态页。
     </p>
     <p class="note">
-      <b>尚未接入流路径的能力（规划中）：</b>RTP Jitter Buffer 乱序重排、SMPTE 2022-1 FEC、本地 GOP / FCC
-      快速切台，以及时移回看三模。对应 config.toml 的 <code>[qos]</code> / <code>[timeshift]</code>
-      键当前仅被解析，修改不会改变播放行为（FCC 已无独立配置节，公开 <code>/rtp/</code> 忽略 <code>?fcc=</code>）；
-      <code>[splice]</code> 与 <code>[server.security]</code> 同理。详见项目分析报告。
+      <b>已接线：FCC 快速换台</b>——频道地址带 <code>?fcc=&lt;ip&gt;:&lt;端口&gt;</code>
+      （运营商 FCC 服务器，如湖南电信 <code>124.232.149.47:15970</code>）时，引擎先播该服务器的单播快刷
+      （从 I 帧起播，立刻出画），收到同步通知后切回组播；出网网卡见「服务器/网络参数 → FCC 接口」。
+    </p>
+    <p class="note">
+      <b>尚未接入流路径的能力（规划中）：</b>RTP Jitter Buffer 乱序重排、SMPTE 2022-1 FEC、本地 GOP 快刷，
+      以及时移回看三模。对应 config.toml 的 <code>[qos]</code> / <code>[timeshift]</code>
+      键当前仅被解析，修改不会改变播放行为；<code>[splice]</code> 与 <code>[server.security]</code> 同理。
+      详见项目分析报告。
     </p>
   </section>
 
@@ -359,6 +364,19 @@
               <option value="">（默认 / 不修改）</option>
             </select>
             <span id="netIfaceUHint" class="note">接口列表加载中…</span>
+          </div>
+        </div>
+        <div class="setting" style="border-top:1px solid #1e293b">
+          <div>
+            <div class="s-name">FCC 接口</div>
+            <div class="note">快速换台（FCC）信令与单播快刷走的网卡。频道地址带 <code>?fcc=&lt;ip&gt;:&lt;端口&gt;</code> 时，引擎先向该服务器请求单播流（从 I 帧起播，立刻出画），收到同步通知后切回组播。留空 = 用「组播接口」。重启生效。</div>
+          </div>
+          <div class="row" style="gap:8px;flex-wrap:wrap">
+            <select id="netIfaceF" title="选择本机 FCC 出网接口；留空 = 保持文件现状"
+              style="max-width:320px;background:#0b1526;color:#e2e8f0;border:1px solid #334155;border-radius:6px;padding:7px 10px">
+              <option value="">（默认 / 不修改）</option>
+            </select>
+            <span id="netIfaceFHint" class="note">接口列表加载中…</span>
           </div>
         </div>
         <div class="setting" style="border-top:1px solid #1e293b">

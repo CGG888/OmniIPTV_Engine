@@ -279,9 +279,18 @@ fn engine_url(raw: &str, base: &str) -> String {
     // spellings), so both map to the `/rtp/<ip:port>` multicast proxy — the
     // encapsulation (RTP vs bare TS) is decided per datagram, not by the URL.
     if lower.starts_with("rtp://") || lower.starts_with("udp://") {
-        // rtp://[iface@]ip:port → /rtp/<ip:port> multicast proxy.
+        // rtp://[iface@]ip:port[?fcc=<ip>:<port>] → /rtp/<ip:port>[?fcc=…]
+        // multicast proxy. The query MUST survive: `?fcc=` is what tells the
+        // engine which FCC server to ask for the unicast fast-start burst, and
+        // dropping it here silently disabled FCC for every exported playlist.
+        // A trailing `$name` (some Chinese playlist styles append the channel
+        // name after a `$`) is not part of the URL and is cut off.
         let rest = &t[6..];
         let rest = rest.rsplit('@').next().unwrap_or(rest);
+        let (rest, query) = match rest.split_once('?') {
+            Some((a, q)) => (a, format!("?{}", q.split('$').next().unwrap_or("").trim())),
+            None => (rest.split('$').next().unwrap_or(rest), String::new()),
+        };
         let hp = rest
             .split(|c: char| c == '/' || c == '?' || c == ' ' || c == '\t')
             .next()
@@ -289,7 +298,7 @@ fn engine_url(raw: &str, base: &str) -> String {
             .trim();
         let has_ip = hp.split(':').next().map(|p| !p.is_empty()).unwrap_or(false);
         if hp.contains(':') && has_ip {
-            return abs_url(base, &format!("/rtp/{}", hp));
+            return abs_url(base, &format!("/rtp/{}{}", hp, query));
         }
     } else if lower.starts_with("https://") {
         // No engine TLS proxy: hand the upstream URL to the client directly.
@@ -461,4 +470,64 @@ pub async fn export_json(
         .header(header::CACHE_CONTROL, "no-store")
         .body(axum::body::Body::from(serde_json::to_string_pretty(&out).unwrap_or_else(|_| "[]".into())))
         .unwrap()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::engine_url;
+
+    const BASE: &str = "http://192.168.1.1:8080";
+
+    #[test]
+    fn multicast_source_maps_to_the_engine_proxy() {
+        assert_eq!(
+            engine_url("rtp://239.76.253.150:9000", BASE),
+            "http://192.168.1.1:8080/rtp/239.76.253.150:9000"
+        );
+        // udp:// is the udpxy-compatible synonym of rtp://.
+        assert_eq!(
+            engine_url("udp://239.76.253.150:9000", BASE),
+            "http://192.168.1.1:8080/rtp/239.76.253.150:9000"
+        );
+    }
+
+    #[test]
+    fn fcc_parameter_survives_the_rewrite() {
+        // 湖南电信: the exported URL must keep ?fcc= or players never get the
+        // unicast fast-start burst (the engine does the FCC work).
+        assert_eq!(
+            engine_url("rtp://239.76.253.150:9000?fcc=124.232.149.47:15970", BASE),
+            "http://192.168.1.1:8080/rtp/239.76.253.150:9000?fcc=124.232.149.47:15970"
+        );
+        // The interface prefix is engine-side configuration, so it is dropped —
+        // but the query still travels with the address.
+        assert_eq!(
+            engine_url(
+                "rtp://eth2@239.76.253.150:9000?fcc=124.232.149.47:15970",
+                BASE
+            ),
+            "http://192.168.1.1:8080/rtp/239.76.253.150:9000?fcc=124.232.149.47:15970"
+        );
+        // A `$name` suffix is playlist decoration, not part of the URL.
+        assert_eq!(
+            engine_url("rtp://239.76.253.150:9000?fcc=1.2.3.4:9$组播超高清", BASE),
+            "http://192.168.1.1:8080/rtp/239.76.253.150:9000?fcc=1.2.3.4:9"
+        );
+    }
+
+    #[test]
+    fn unicast_sources_keep_their_query() {
+        assert_eq!(
+            engine_url("http://10.0.0.5:8080/a.ts?playseek=1", BASE),
+            "http://192.168.1.1:8080/http/10.0.0.5:8080/a.ts?playseek=1"
+        );
+    }
+
+    #[test]
+    fn already_engine_shaped_urls_pass_through() {
+        let already = "http://192.168.1.1:8080/rtp/239.76.253.150:9000?fcc=1.2.3.4:9";
+        assert_eq!(engine_url(already, BASE), already);
+        let upstream_proxy = "http://12.12.12.254:8090/rtp/239.76.253.150:9000?fcc=1.2.3.4:9";
+        assert_eq!(engine_url(upstream_proxy, BASE), upstream_proxy);
+    }
 }

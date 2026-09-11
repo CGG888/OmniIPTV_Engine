@@ -20,15 +20,16 @@
 //! One public port, one process - the same shape as rtp2httpd/udpxy.
 
 use std::io::{self, Read, Write};
-use std::net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream};
+use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4, TcpListener, TcpStream};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::ptr;
 use std::sync::Arc;
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tracing::{debug, info, trace, warn};
 
-use crate::channel::{ChannelCfg, ChannelKey, ChannelRegistry};
+use crate::channel::{strip_rtp_payload, ChannelCfg, ChannelKey, ChannelRegistry};
+use crate::fcc;
 use crate::policy::{Admission, SourceAddr, SourcePolicy};
 
 /// Configuration handed to the front server at startup.
@@ -40,6 +41,10 @@ pub struct FrontServerConfig {
     pub backend_addr: SocketAddr,
     /// Multicast receive interface name (e.g. "eth2"); None = default route.
     pub multicast_interface: Option<String>,
+    /// Interface for **FCC** signaling and the unicast fast-start burst
+    /// (config `[network] fcc_interface`); None = the OS picks, which is wrong
+    /// on a multi-homed IPTV gateway where FCC lives inside the IPTV network.
+    pub fcc_interface: Option<String>,
     /// UDP receive buffer size in bytes.
     pub recv_buffer_size: u32,
     /// Multicast TTL.
@@ -95,11 +100,12 @@ pub fn start_front_server(
                     // One thread per client -matches rtp2httpd; blocking IO.
                     let backend = cfg.backend_addr;
                     let miface = cfg.multicast_interface.clone();
+                    let fcc_iface = cfg.fcc_interface.clone();
                     let registry = Arc::clone(&registry);
                     let policy = Arc::clone(&policy);
                     let _ = thread::spawn(move || {
                         if let Err(e) =
-                            handle_client(stream, backend, miface, registry, policy)
+                            handle_client(stream, backend, miface, fcc_iface, registry, policy)
                         {
                             // ConnectionReset/BrokenPipe are normal client disconnects.
                             if e.kind() != io::ErrorKind::ConnectionReset
@@ -211,6 +217,7 @@ fn handle_client(
     mut client: TcpStream,
     backend: SocketAddr,
     miface: Option<String>,
+    fcc_iface: Option<String>,
     registry: Arc<ChannelRegistry>,
     policy: Arc<SourcePolicy>,
 ) -> io::Result<()> {
@@ -262,8 +269,13 @@ fn handle_client(
     if let Some((i, len)) = hit {
         let addr_path = &target[i + len..];
 
-        // Strip query string (?fcc=... or ?rtp=1) and trailing garbage.
-        let addr_path = addr_path.split('?').next().unwrap_or(addr_path);
+        // Split the query off the address, but **keep** it: `?fcc=<ip>:<port>`
+        // names the operator's FCC server and is what makes fast zapping work
+        // (it used to be dropped here, so `?fcc=` never reached anything).
+        let (addr_path, query) = match addr_path.split_once('?') {
+            Some((a, q)) => (a, Some(q)),
+            None => (addr_path, None),
+        };
 
         // HEAD requests are channel-list probes: return a static metadata
         // response WITHOUT joining the multicast group or creating a
@@ -281,7 +293,9 @@ fn handle_client(
             return Ok(());
         }
 
-        return handle_rtp_subscribe(client, addr_path, miface, registry, policy);
+        return handle_rtp_subscribe(
+            client, addr_path, query, miface, fcc_iface, registry, policy,
+        );
     }
 
     // --- 3. Everything else ->tunnel to the internal axum backend -----------
@@ -322,7 +336,9 @@ fn handle_client(
 fn handle_rtp_subscribe(
     mut client: TcpStream,
     addr_path: &str,
+    query: Option<&str>,
     miface: Option<String>,
+    fcc_iface: Option<String>,
     registry: Arc<ChannelRegistry>,
     policy: Arc<SourcePolicy>,
 ) -> io::Result<()> {
@@ -461,6 +477,51 @@ fn handle_rtp_subscribe(
     client.write_all(headers)?;
     let _ = client.flush();
 
+    // --- FCC fast start (optional, `?fcc=<ip>:<port>`) ----------------------
+    // Play the operator's unicast burst first: it starts at an I-frame, so the
+    // viewer gets a picture immediately instead of waiting for the next
+    // keyframe of the multicast feed. The multicast join above is already live,
+    // and the server's sync notification says exactly when the multicast has
+    // caught up — that is the switch point. Any failure (no answer, refusal,
+    // timeouts, a slow client) simply falls through to the multicast splice, so
+    // FCC can never make a channel unwatchable.
+    if let Some(server) = parse_fcc(query) {
+        // `miface` was moved into the channel key; its interface is the natural
+        // fallback for single-IPTV setups (one NIC carries both).
+        let iface = fcc_iface
+            .clone()
+            .or_else(|| key.interface.clone())
+            .filter(|s| !s.trim().is_empty());
+        match fcc::Session::start(multicast_ip, port, server, iface.as_deref()) {
+            Ok(sess) => {
+                info!(
+                    "FCC start {}:{} egress {} (server {}, local port {})",
+                    multicast_ip,
+                    port,
+                    iface.as_deref().unwrap_or("default route"),
+                    server,
+                    sess.local_port()
+                );
+                let outcome = fcc_prelude(
+                    sess,
+                    multicast_ip,
+                    port,
+                    subscription.rx_pipe_r.as_raw_fd(),
+                    client.as_raw_fd(),
+                    &peer,
+                );
+                if outcome == FccOutcome::ClientGone {
+                    info!("stream {}:{} client {} left during FCC", multicast_ip, port, peer);
+                    return Ok(());
+                }
+            }
+            Err(e) => warn!(
+                "FCC request for {}:{} failed ({}), using plain multicast",
+                multicast_ip, port, e
+            ),
+        }
+    }
+
     // Headers are on the wire: arm the single-viewer direct path if this
     // subscriber got one (no-op under the shared pipe fan-out). The rx thread
     // then hands frames straight to our socket; this thread only idles on the
@@ -482,6 +543,290 @@ fn handle_rtp_subscribe(
         multicast_ip, port, peer
     );
     result
+}
+
+/// `?fcc=<ip>:<port>` → the operator's FCC server address.
+///
+/// Accepts the raw colon and the percent-encoded `%3A` spelling (playlists and
+/// players differ), ignores every other query parameter, and never fails hard:
+/// an unparseable value simply means "no FCC, plain multicast".
+fn parse_fcc(query: Option<&str>) -> Option<SocketAddr> {
+    let query = query?;
+    for pair in query.split('&') {
+        let Some((key, value)) = pair.split_once('=') else {
+            continue;
+        };
+        if !key.trim().eq_ignore_ascii_case("fcc") {
+            continue;
+        }
+        let value = value.replace("%3A", ":").replace("%3a", ":");
+        let (ip, port) = value.trim().rsplit_once(':')?;
+        let ip: Ipv4Addr = ip.trim().parse().ok()?;
+        let port: u16 = port.trim().parse().ok()?;
+        if port == 0 {
+            return None;
+        }
+        return Some(SocketAddr::from(SocketAddrV4::new(ip, port)));
+    }
+    None
+}
+
+/// How the FCC unicast phase ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FccOutcome {
+    /// Unicast phase over (switched, refused or timed out): splice multicast.
+    Multicast,
+    /// The player disconnected while the unicast burst was playing.
+    ClientGone,
+}
+
+/// Run the FCC unicast phase, forwarding media to the client until the server
+/// says the multicast feed has caught up.
+///
+/// The multicast join happened before this call, so the group is already
+/// flowing; while the unicast stream plays that data is **discarded** (the
+/// client must never see two interleaved streams). Discarding is a zero-copy
+/// `splice` to `/dev/null` for the shared-pipe path, and a no-op for a
+/// single-viewer subscription because the rx thread holds its frames back until
+/// `mark_direct_ready` — which the caller only calls once this returns.
+fn fcc_prelude(
+    mut sess: fcc::Session,
+    mcast_ip: Ipv4Addr,
+    mcast_port: u16,
+    pipe_r: libc::c_int,
+    tcp_fd: libc::c_int,
+    peer: &str,
+) -> FccOutcome {
+    let mut buf = vec![0u8; 2048];
+    let devnull = unsafe {
+        libc::open(
+            b"/dev/null\0".as_ptr() as *const libc::c_char,
+            libc::O_WRONLY,
+        )
+    };
+    let started = Instant::now();
+    let sync_deadline = started + fcc::SYNC_TIMEOUT;
+    // Phase deadline: first the answer to our request, then the first media
+    // packet, then the sync notification.
+    let mut deadline = started + fcc::SIGNALING_TIMEOUT;
+    let mut outcome = FccOutcome::Multicast;
+
+    loop {
+        let now = Instant::now();
+        if now >= deadline {
+            match sess.state() {
+                fcc::State::Requested => info!(
+                    "FCC {}:{} no response from {} within {:?}, using multicast",
+                    mcast_ip, mcast_port, sess.server(), fcc::SIGNALING_TIMEOUT
+                ),
+                fcc::State::UnicastPending => warn!(
+                    "FCC {}:{} no unicast media from {} within {:?}, using multicast",
+                    mcast_ip, mcast_port, sess.server(), fcc::MEDIA_TIMEOUT
+                ),
+                _ => {}
+            }
+            break;
+        }
+
+        let wait_ms = deadline
+            .saturating_duration_since(now)
+            .as_millis()
+            .min(1000) as libc::c_int;
+        let mut fds = [
+            libc::pollfd { fd: sess.fd(), events: libc::POLLIN, revents: 0 },
+            libc::pollfd { fd: pipe_r, events: libc::POLLIN, revents: 0 },
+            libc::pollfd {
+                fd: tcp_fd,
+                events: libc::POLLIN | libc::POLLHUP | libc::POLLERR,
+                revents: 0,
+            },
+        ];
+        let r = unsafe { libc::poll(fds.as_mut_ptr(), 3, wait_ms) };
+        if r < 0 {
+            let e = io::Error::last_os_error();
+            if e.kind() == io::ErrorKind::Interrupted {
+                continue;
+            }
+            break;
+        }
+
+        // Player gone? Video clients send nothing during playback, so a
+        // readable client socket almost always means EOF.
+        if fds[2].revents & (libc::POLLIN | libc::POLLHUP | libc::POLLERR) != 0 && client_gone(tcp_fd)
+        {
+            outcome = FccOutcome::ClientGone;
+            break;
+        }
+        // Drop multicast data that arrives before the switch point.
+        if fds[1].revents & libc::POLLIN != 0 {
+            discard_pipe(pipe_r, devnull);
+        }
+        if fds[0].revents & libc::POLLIN == 0 {
+            continue;
+        }
+
+        // Drain every datagram that is ready: the burst arrives faster than
+        // real time, so handling one per poll would build a backlog.
+        loop {
+            let n = match sess.recv(&mut buf) {
+                Ok(0) => continue,
+                Ok(n) => n,
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                Err(e) => {
+                    debug!("FCC {}:{} socket read: {}", mcast_ip, mcast_port, e);
+                    break;
+                }
+            };
+            match sess.on_datagram(&buf[..n]) {
+                fcc::Action::ForwardMedia => {
+                    let payload = strip_rtp_payload(&buf[..n]);
+                    if payload.is_empty() {
+                        continue;
+                    }
+                    if !write_client(tcp_fd, payload) {
+                        outcome = FccOutcome::ClientGone;
+                        break;
+                    }
+                    // Media is flowing: the remaining wait is for the sync
+                    // notification (bounded), not for the request/media phases.
+                    deadline = sync_deadline;
+                }
+                fcc::Action::SwitchToMulticast => break,
+                fcc::Action::ResendRequest => {
+                    if let Err(e) = sess.resend_request() {
+                        warn!("FCC {}:{} re-request failed: {}", mcast_ip, mcast_port, e);
+                        break;
+                    }
+                    deadline = Instant::now() + fcc::SIGNALING_TIMEOUT;
+                }
+                fcc::Action::Ignore => {}
+            }
+        }
+
+        if outcome == FccOutcome::ClientGone {
+            break;
+        }
+        // The datagram loop breaks out on a switch; leave the outer loop too.
+        if matches!(sess.state(), fcc::State::Multicast | fcc::State::Failed) {
+            info!(
+                "FCC {}:{} unicast phase over (state {:?}, {} packets, {:?})",
+                mcast_ip,
+                mcast_port,
+                sess.state(),
+                sess.unicast_packets,
+                started.elapsed()
+            );
+            break;
+        }
+    }
+
+    // The operator keeps pushing unicast until it is told to stop. The multicast
+    // sequence number is not observable here (the pipe carries already-stripped
+    // TS), so the termination uses seqn 0 — the protocol's "force" stop bit.
+    if outcome == FccOutcome::Multicast
+        && matches!(
+            sess.state(),
+            fcc::State::Multicast | fcc::State::UnicastActive | fcc::State::UnicastPending
+        )
+    {
+        sess.send_term(0);
+    }
+    // Skip whatever the multicast pipe buffered *before* the switch point:
+    // replaying it would jump the picture backwards, and sequence numbers are
+    // unavailable after the RTP strip.
+    discard_pipe(pipe_r, devnull);
+    if devnull >= 0 {
+        unsafe { libc::close(devnull) };
+    }
+    debug!(
+        "FCC {}:{} prelude finished in {:?} (peer {})",
+        mcast_ip,
+        mcast_port,
+        started.elapsed(),
+        peer
+    );
+    outcome
+}
+
+/// EOF probe on the client socket (see [`splice_pipe_to_tcp`]).
+fn client_gone(tcp_fd: libc::c_int) -> bool {
+    let mut probe = [0u8; 256];
+    let pr = unsafe {
+        libc::recv(
+            tcp_fd,
+            probe.as_mut_ptr() as *mut libc::c_void,
+            probe.len(),
+            libc::MSG_DONTWAIT,
+        )
+    };
+    if pr == 0 {
+        return true;
+    }
+    if pr < 0 {
+        let e = io::Error::last_os_error();
+        return e.kind() != io::ErrorKind::WouldBlock && e.kind() != io::ErrorKind::Interrupted;
+    }
+    false
+}
+
+/// Discard everything currently buffered in the multicast pipe (zero-copy).
+fn discard_pipe(pipe_r: libc::c_int, devnull: libc::c_int) {
+    if devnull < 0 {
+        return;
+    }
+    loop {
+        let r = unsafe {
+            libc::splice(
+                pipe_r,
+                ptr::null_mut(),
+                devnull,
+                ptr::null_mut(),
+                65536,
+                libc::SPLICE_F_MOVE | libc::SPLICE_F_NONBLOCK,
+            )
+        };
+        if r <= 0 {
+            return; // 0 = drained, <0 = empty (WouldBlock)
+        }
+    }
+}
+
+/// Write one stripped TS payload to the client, waiting briefly when the socket
+/// buffer is full. `false` = the player is gone or too slow to keep up.
+fn write_client(tcp_fd: libc::c_int, data: &[u8]) -> bool {
+    let mut off = 0usize;
+    while off < data.len() {
+        let n = unsafe {
+            libc::send(
+                tcp_fd,
+                data[off..].as_ptr() as *const libc::c_void,
+                data.len() - off,
+                libc::MSG_DONTWAIT,
+            )
+        };
+        if n > 0 {
+            off += n as usize;
+            continue;
+        }
+        if n == 0 {
+            return false;
+        }
+        let e = io::Error::last_os_error();
+        match e.kind() {
+            io::ErrorKind::Interrupted => continue,
+            io::ErrorKind::WouldBlock => {
+                let mut p = [libc::pollfd { fd: tcp_fd, events: libc::POLLOUT, revents: 0 }];
+                let pr = unsafe { libc::poll(p.as_mut_ptr(), 1, 200) };
+                if pr > 0 && p[0].revents & libc::POLLOUT != 0 {
+                    continue;
+                }
+                return false;
+            }
+            _ => return false,
+        }
+    }
+    true
 }
 
 /// splice(pipe_r ->tcp) until EOF/error. The pipe write end lives in the
@@ -715,4 +1060,49 @@ fn tunnel_to_backend(
     // Wait for the reverse direction to finish up.
     let _ = b2c.join();
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn fcc_parameter_is_parsed_from_the_query() {
+        // The exact shape operator playlists use (湖南电信).
+        assert_eq!(
+            parse_fcc(Some("fcc=124.232.149.47:15970")),
+            Some(SocketAddr::from(SocketAddrV4::new(
+                Ipv4Addr::new(124, 232, 149, 47),
+                15970
+            )))
+        );
+        // Extra parameters, any order, case-insensitive key.
+        assert_eq!(
+            parse_fcc(Some("rtp=1&FCC=10.0.0.1:9000&x=2")),
+            Some(SocketAddr::from(SocketAddrV4::new(
+                Ipv4Addr::new(10, 0, 0, 1),
+                9000
+            )))
+        );
+        // Percent-encoded colon (players that escape the value).
+        assert_eq!(
+            parse_fcc(Some("fcc=124.232.149.47%3A15970")),
+            Some(SocketAddr::from(SocketAddrV4::new(
+                Ipv4Addr::new(124, 232, 149, 47),
+                15970
+            )))
+        );
+    }
+
+    #[test]
+    fn absent_or_broken_fcc_never_joins() {
+        assert_eq!(parse_fcc(None), None);
+        assert_eq!(parse_fcc(Some("")), None);
+        assert_eq!(parse_fcc(Some("rtp=1")), None);
+        assert_eq!(parse_fcc(Some("fcc=")), None);
+        assert_eq!(parse_fcc(Some("fcc=124.232.149.47")), None);
+        assert_eq!(parse_fcc(Some("fcc=124.232.149.47:0")), None);
+        assert_eq!(parse_fcc(Some("fcc=not-an-ip:15970")), None);
+        assert_eq!(parse_fcc(Some("fcc=124.232.149.47:99999")), None);
+    }
 }

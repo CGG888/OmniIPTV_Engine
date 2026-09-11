@@ -264,6 +264,12 @@ pub struct NetworkSettings {
     /// the same `/http/*` path, so both live unicast and catch-up depend on it.
     #[serde(default)]
     pub unicast_interface: Option<String>,
+    /// Interface for **FCC** (`/rtp/<ip:port>?fcc=<server>`): the UDP socket
+    /// that carries the RTCP request/termination and receives the operator's
+    /// unicast fast-start burst. `None` falls back to `multicast_interface`
+    /// (single-IPTV setups use one NIC for both) and then to the OS default.
+    #[serde(default)]
+    pub fcc_interface: Option<String>,
     /// Optional hard cap on concurrent multicast channels (each costs a UDP
     /// fd + rx thread). `None` derives a cap from the process fd limit at
     /// startup (see `core_network::capacity`).
@@ -309,6 +315,7 @@ impl Default for NetworkSettings {
             // None => unicast egress follows the routing table (historical
             // behaviour); see the field docs.
             unicast_interface: None,
+            fcc_interface: None,
             max_channels: None,
             max_subscriptions: None,
             upstream_user_agent: None,

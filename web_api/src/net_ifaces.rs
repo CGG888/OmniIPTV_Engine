@@ -75,46 +75,11 @@ pub fn exists(name: &str) -> bool {
 
 /// First IPv4 address assigned to `name`, if any.
 ///
-/// Used as the fallback egress pin for unicast upstream sockets when
-/// `SO_BINDTODEVICE` is not permitted (it needs root / `CAP_NET_RAW`): binding
-/// the interface's own address gives the same egress choice unprivileged.
-/// `None` on non-Linux or when the interface has no IPv4 address.
-#[cfg(target_os = "linux")]
+/// Thin wrapper over [`omni_core_network::iface::ipv4_of`] so the console/API
+/// layer and the socket layer (unicast upstream + FCC) can never disagree about
+/// what address an interface has.
 pub fn ipv4_of(name: &str) -> Option<std::net::Ipv4Addr> {
-    if name.is_empty() {
-        return None;
-    }
-    unsafe {
-        let mut head: *mut libc::ifaddrs = std::ptr::null_mut();
-        if libc::getifaddrs(&mut head) != 0 {
-            return None;
-        }
-        let mut found = None;
-        let mut cur = head;
-        while !cur.is_null() {
-            let ifa = &*cur;
-            if !ifa.ifa_name.is_null() && !ifa.ifa_addr.is_null() {
-                let ifname = std::ffi::CStr::from_ptr(ifa.ifa_name);
-                if ifname.to_bytes() == name.as_bytes()
-                    && (*ifa.ifa_addr).sa_family as i32 == libc::AF_INET
-                {
-                    let sin = &*(ifa.ifa_addr as *const libc::sockaddr_in);
-                    found = Some(std::net::Ipv4Addr::from(u32::from_be(sin.sin_addr.s_addr)));
-                    break;
-                }
-            }
-            cur = ifa.ifa_next;
-        }
-        libc::freeifaddrs(head);
-        found
-    }
-}
-
-/// Non-Linux stub (the engine only serves on Linux; this keeps `cargo check`
-/// on a dev host honest).
-#[cfg(not(target_os = "linux"))]
-pub fn ipv4_of(_name: &str) -> Option<std::net::Ipv4Addr> {
-    None
+    omni_core_network::iface::ipv4_of(name)
 }
 
 fn read_iface(name: &str) -> NetIface {

@@ -3032,6 +3032,7 @@ pub async fn get_config(State(state): State<Arc<AppState>>) -> impl IntoResponse
             "multicast_recv_buffer_mb": s.network.multicast_recv_buffer_mb,
             "multicast_interface": s.network.multicast_interface,
             "unicast_interface": s.network.unicast_interface,
+            "fcc_interface": s.network.fcc_interface,
             "strict_ts_probe": s.network.strict_ts_probe,
             "igmp_version": s.network.igmp_version,
             "igmp_join_delay_ms": s.network.igmp_join_delay_ms,
@@ -3283,11 +3284,12 @@ pub async fn post_config_default(State(state): State<Arc<AppState>>) -> impl Int
 /// Values not present in the request are left untouched on disk.
 const FIELD_SECTIONS: [&str; 2] = ["server", "network"];
 const SERVER_FIELD_KEYS: [&str; 2] = ["bind_address", "port"];
-const NETWORK_FIELD_KEYS: [&str; 9] = [
+const NETWORK_FIELD_KEYS: [&str; 10] = [
     "multicast_ttl",
     "multicast_recv_buffer_mb",
     "multicast_interface",
     "unicast_interface",
+    "fcc_interface",
     "igmp_leave_delay_ms",
     "max_channels",
     "max_subscriptions",
@@ -3349,6 +3351,7 @@ pub async fn get_config_file_fields(State(state): State<Arc<AppState>>) -> impl 
             "multicast_recv_buffer_mb": s.network.multicast_recv_buffer_mb,
             "multicast_interface": s.network.multicast_interface,
             "unicast_interface": s.network.unicast_interface,
+            "fcc_interface": s.network.fcc_interface,
             "igmp_leave_delay_ms": s.network.igmp_leave_delay_ms,
             "max_channels": s.network.max_channels,
             "max_subscriptions": s.network.max_subscriptions,
@@ -3528,53 +3531,39 @@ pub async fn put_config_file_fields(
             1,
             100_000
         );
-        if let Some(i) = net.get("multicast_interface").and_then(|x| x.as_str()) {
+        // Interface keys share one existence guard: saving is fine only when the
+        // device actually has this interface (the engine, the IGMP join, the
+        // unicast sockets and the FCC socket all live in the same netns). A
+        // typo would silently send traffic out the wrong NIC — for unicast that
+        // means the operator never answers at all. Empty string = leave as-is.
+        for (key, label) in [
+            ("multicast_interface", "组播接口"),
+            ("unicast_interface", "单播接口"),
+            ("fcc_interface", "FCC 接口"),
+        ] {
+            let Some(i) = net.get(key).and_then(|x| x.as_str()) else {
+                continue;
+            };
             let iface = i.trim();
-            if !iface.is_empty() {
-                // Guard against a typo'd interface name: saving is fine only
-                // when the device actually has this interface (same netns the
-                // engine joins multicast from). Empty string = leave as-is.
-                if !net_ifaces::exists(iface) {
-                    return ApiResponse::<Value>::error_with_status(
-                        StatusCode::BAD_REQUEST,
-                        format!(
-                            "组播接口 \"{}\" 在本机不存在（可用 GET /api/network/interfaces 查看可用接口）",
-                            iface
-                        ),
-                    )
-                    .into_response();
-                }
-                patches.push(config_file::FieldPatch {
-                    section: "network".into(),
-                    key: "multicast_interface".into(),
-                    value: config_file::quoted(iface),
-                });
-                updated.push("network.multicast_interface".into());
+            if iface.is_empty() {
+                continue;
             }
-        }
-        // Unicast egress interface: same existence guard as the multicast one,
-        // because a typo silently sends every unicast/catch-up request out the
-        // default route instead of the IPTV NIC.
-        if let Some(i) = net.get("unicast_interface").and_then(|x| x.as_str()) {
-            let iface = i.trim();
-            if !iface.is_empty() {
-                if !net_ifaces::exists(iface) {
-                    return ApiResponse::<Value>::error_with_status(
-                        StatusCode::BAD_REQUEST,
-                        format!(
-                            "单播接口 \"{}\" 在本机不存在（可用 GET /api/network/interfaces 查看可用接口）",
-                            iface
-                        ),
-                    )
-                    .into_response();
-                }
-                patches.push(config_file::FieldPatch {
-                    section: "network".into(),
-                    key: "unicast_interface".into(),
-                    value: config_file::quoted(iface),
-                });
-                updated.push("network.unicast_interface".into());
+            if !net_ifaces::exists(iface) {
+                return ApiResponse::<Value>::error_with_status(
+                    StatusCode::BAD_REQUEST,
+                    format!(
+                        "{} \"{}\" 在本机不存在（可用 GET /api/network/interfaces 查看可用接口）",
+                        label, iface
+                    ),
+                )
+                .into_response();
             }
+            patches.push(config_file::FieldPatch {
+                section: "network".into(),
+                key: key.into(),
+                value: config_file::quoted(iface),
+            });
+            updated.push(format!("network.{}", key));
         }
         // Upstream request-header overrides (M1-10). An empty string is stored
         // as `""` and read back as "no override" (see NetworkSettings docs).
@@ -3585,7 +3574,7 @@ pub async fn put_config_file_fields(
     if patches.is_empty() {
         return ApiResponse::<Value>::error_with_status(
             StatusCode::BAD_REQUEST,
-            "没有可写入的字段（服务器/网络参数表单只接受：server.bind_address/port、network.multicast_ttl/recv_buffer_mb/multicast_interface/unicast_interface/igmp_leave_delay_ms/max_channels/max_subscriptions/upstream_user_agent/upstream_referer）",
+            "没有可写入的字段（服务器/网络参数表单只接受：server.bind_address/port、network.multicast_ttl/recv_buffer_mb/multicast_interface/unicast_interface/fcc_interface/igmp_leave_delay_ms/max_channels/max_subscriptions/upstream_user_agent/upstream_referer）",
         )
         .into_response();
     }

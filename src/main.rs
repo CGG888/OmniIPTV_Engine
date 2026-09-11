@@ -335,6 +335,7 @@ async fn run_server(
         public_addr: bind_addr,
         backend_addr: internal_addr,
         multicast_interface: net.multicast_interface.clone(),
+        fcc_interface: net.fcc_interface.clone(),
         recv_buffer_size: net.recv_buffer_size_bytes(),
         multicast_ttl: net.multicast_ttl,
         igmp_leave_delay_ms: net.igmp_leave_delay_ms,

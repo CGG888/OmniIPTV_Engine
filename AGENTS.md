@@ -69,7 +69,7 @@ Rust 编写的 IPTV 智能网关（组播→HTTP，splice 半零拷贝）。现�
 ## 6. 代码提交与分支
 
 - 格式 `<type>: <subject>`（feat/fix/docs/style/refactor/perf/test/chore）+ 要点正文；**英文**。
-- 目标分支恒为 `main`；构建/发版交给 CI：`ci.yml`（cargo check 门禁）、`release.yml`（交叉编译 + `v*` tag Release）。
+- 目标分支恒为 `main`；**GitHub Actions 只在发版时运行**（2026-09-12 起）：`release.yml` 仅 `v*` tag / 手动 dispatch 触发，其 `gate` job 复用 `ci.yml`（`workflow_call`：cargo check + cargo test）作为发布前门禁；`push main` / PR **不再触发任何 workflow**（日常门禁走本地 WSL 代理，见 §7）。
 - 版本号统一在根 `Cargo.toml [workspace.package]`。
 - 目标 remote 恒为 `github`（CGG888/OmniIPTV_Engine）；`origin`（git.mtoo.vip:8443）是过期旧镜像，**禁止向其 push**；推送前用 `git remote -v` 核对目标。
 - 禁止把 token/密码写入 remote URL 或任何入库文件；一律使用 credential helper（manager/store）；发现泄露立即吊销并更换。
@@ -94,10 +94,12 @@ Rust 编写的 IPTV 智能网关（组播→HTTP，splice 半零拷贝）。现�
 
 - 配置热重载未启动：改 config.toml 需重启进程，勿承诺"自动热加载"。
 - `[splice]`、`[server.security]`、`[qos]` 未接线；`[timeshift]`、`[epg]`、部分 `[logging]`、
-  `igmp_version / igmp_join_delay_ms / auto_fallback` 仅解析；FCC 已于 P1 移除。
-- 时移 / EPG 摄取 / QoS(FEC·Jitter) / FCC 为库实现未接入数据通路；IGMP 仅 v2 classic join。
+  `igmp_version / igmp_join_delay_ms / auto_fallback` 仅解析。
+- **运营商 FCC（`/rtp/…?fcc=<ip>:<port>`，电信制式）已接线**（2026-09-12，见 `开发参考.md` §FCC）；
+  华为制式 FCC 与 `qos_engine` 的**本地 GOP 快刷**（同名 "FCC"）仍是库实现未接入数据通路。
+- 时移 / EPG 摄取 / QoS(FEC·Jitter) 为库实现未接入数据通路；IGMP 仅 v2 classic join。
 - 核心网络仅 Linux（nix/splice）：Windows 下 workspace 编译失败属预期。
 
 ---
 
-> 最后更新：2026-09-12 03:40
+> 最后更新：2026-09-12 05:15

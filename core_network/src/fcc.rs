@@ -1,0 +1,565 @@
+//! 运营商 FCC（Fast Channel Change，快速换台）——**电信/中兴制式**（FMT 2/3/4/5）。
+//!
+//! ## 为什么需要它
+//!
+//! 组播换台的等待时间来自"等下一个 I 帧"（典型 0.5–2 s）。运营商的 FCC 服务在
+//! 机顶盒换台时先推一路**单播**流（从最近的 I 帧开始，略快于实时），机顶盒立刻
+//! 出画，同时照常 IGMP join 组播；等组播追平到同一位置，FCC 服务器用一条
+//! RTCP **同步通知**告诉你"现在切"，此刻切到组播即无感。
+//!
+//! 湖南电信的 FCC 服务器是 `124.232.149.47:15970`，制式即本模块实现的
+//! 电信 FMT 2/3/4/5（华为制式 FMT 5/6/8/9/12 未实现）。
+//!
+//! ## 线上协议（逐字节，UDP 直发 FCC 服务器；信令与单播媒体**同一个 socket**）
+//!
+//! 请求 FMT 2（40B）：`[0]=0x82`、`[1]=205`、`[2..4]=htons(9)`、`[8..12]=组播IP`、
+//! `[16..18]=本端RTP接收端口`、`[18..20]=组播端口`、`[20..24]=组播IP`。
+//! 响应 FMT 3（≥36B）：`[12]=result_code`（非 0 = 回退组播）、`[13]=type`
+//! （1=不需要单播直接组播／2=即将下发单播／3=重定向）、`[14..16]`新信令端口、
+//! `[16..18]`新媒体端口、`[20..24]`新服务器 IP、`[24..28]`有效期、
+//! `[28..32]`速率、`[32..36]`同步后速率。
+//! 同步 FMT 4（12B）：**切组播的时刻**。终止 FMT 5（16B）：`[12]=stop位`、
+//! `[14..16]=首个组播序号`，切换后必须补发，否则服务器会持续推单播。
+//!
+//! ## 来源说明
+//!
+//! 协议事实参照公开实现 rtp2httpd（GPL-2.0）的 `fcc_telecom.c` / `fcc.h` 核对，
+//! **代码为本项目自行实现**（未复制其源码）。
+
+use std::io;
+use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4, UdpSocket};
+use std::os::fd::RawFd;
+use std::time::Duration;
+
+/// RTCP payload type used by every FCC packet (Generic RTP Feedback).
+pub const PT_RTPFB: u8 = 205;
+/// Telecom FCC request packet length (FMT 2).
+pub const PK_LEN_REQ: usize = 40;
+/// Telecom FCC termination packet length (FMT 5).
+pub const PK_LEN_TERM: usize = 16;
+
+const FMT_REQ: u8 = 2;
+const FMT_RESP: u8 = 3;
+const FMT_SYNC: u8 = 4;
+const FMT_TERM: u8 = 5;
+
+/// Max time to wait for the FMT 3 answer after sending a request.
+pub const SIGNALING_TIMEOUT: Duration = Duration::from_millis(80);
+/// Max gap without unicast media before giving up on the FCC stream.
+pub const MEDIA_TIMEOUT: Duration = Duration::from_millis(1000);
+/// Max wait for the FMT 4 sync notification before switching anyway.
+pub const SYNC_TIMEOUT: Duration = Duration::from_secs(15);
+/// Redirects followed before falling back to plain multicast.
+pub const MAX_REDIRECTS: u32 = 5;
+/// UDP receive buffer for the burst (the unicast phase runs slightly faster
+/// than real time, so a small buffer drops the head of the stream).
+const RECV_BUFFER_BYTES: usize = 4 << 20;
+
+/// Build the FMT 2 request for `mcast`/`mcast_port`, telling the server which
+/// local UDP port will receive the unicast RTP.
+pub fn build_request(mcast: Ipv4Addr, mcast_port: u16, client_port: u16) -> [u8; PK_LEN_REQ] {
+    let mut pk = [0u8; PK_LEN_REQ];
+    pk[0] = 0x80 | FMT_REQ;
+    pk[1] = PT_RTPFB;
+    pk[2..4].copy_from_slice(&((PK_LEN_REQ / 4 - 1) as u16).to_be_bytes());
+    // pk[4..8] sender SSRC = 0
+    pk[8..12].copy_from_slice(&mcast.octets()); // media source SSRC = group IP
+    // pk[12..16] FCI version 0 + reserved
+    pk[16..18].copy_from_slice(&client_port.to_be_bytes());
+    pk[18..20].copy_from_slice(&mcast_port.to_be_bytes());
+    pk[20..24].copy_from_slice(&mcast.octets());
+    pk
+}
+
+/// Build the FMT 5 termination for `mcast`. `seqn` is the first multicast
+/// sequence number after the switch; `0` sets the "force" stop bit (used when
+/// the caller cannot observe multicast sequence numbers).
+pub fn build_term(mcast: Ipv4Addr, seqn: u16) -> [u8; PK_LEN_TERM] {
+    let mut pk = [0u8; PK_LEN_TERM];
+    pk[0] = 0x80 | FMT_TERM;
+    pk[1] = PT_RTPFB;
+    pk[2..4].copy_from_slice(&((PK_LEN_TERM / 4 - 1) as u16).to_be_bytes());
+    pk[8..12].copy_from_slice(&mcast.octets());
+    pk[12] = if seqn == 0 { 1 } else { 0 };
+    pk[14..16].copy_from_slice(&seqn.to_be_bytes());
+    pk
+}
+
+/// Parsed FMT 3 server response.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Response {
+    /// 0 = accepted; anything else = the server refused (fall back to multicast).
+    pub result: u8,
+    /// 1 = join multicast, no unicast needed; 2 = unicast is coming;
+    /// 3 = redirect to another FCC server.
+    pub kind: u8,
+    pub signal_port: u16,
+    pub media_port: u16,
+    pub server_ip: Option<Ipv4Addr>,
+    pub valid_time: u32,
+    pub speed_bps: u32,
+    pub speed_after_sync_bps: u32,
+}
+
+/// One datagram received on the FCC socket.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Packet {
+    /// FMT 3 answer to our FMT 2 request.
+    Response(Response),
+    /// FMT 4: multicast has caught up — switch now.
+    Sync,
+    /// Anything else (RTCP of another kind, truncated, foreign).
+    Ignored,
+}
+
+/// Classify a datagram from the FCC socket.
+pub fn parse(buf: &[u8]) -> Packet {
+    if buf.len() < 12 {
+        return Packet::Ignored;
+    }
+    match buf[0] & 0x1F {
+        FMT_RESP if buf[1] == PT_RTPFB && buf.len() >= 36 => {
+            let ip = Ipv4Addr::new(buf[20], buf[21], buf[22], buf[23]);
+            Packet::Response(Response {
+                result: buf[12],
+                kind: buf[13],
+                signal_port: u16::from_be_bytes([buf[14], buf[15]]),
+                media_port: u16::from_be_bytes([buf[16], buf[17]]),
+                server_ip: if ip.is_unspecified() { None } else { Some(ip) },
+                valid_time: u32::from_be_bytes([buf[24], buf[25], buf[26], buf[27]]),
+                speed_bps: u32::from_be_bytes([buf[28], buf[29], buf[30], buf[31]]),
+                speed_after_sync_bps: u32::from_be_bytes([buf[32], buf[33], buf[34], buf[35]]),
+            })
+        }
+        FMT_SYNC => Packet::Sync,
+        _ => Packet::Ignored,
+    }
+}
+
+/// True when the datagram is RTP media (v2) rather than the RTCP feedback the
+/// same socket also receives.
+pub fn is_rtp_media(buf: &[u8]) -> bool {
+    buf.len() >= 12 && (buf[0] & 0xC0) == 0x80 && buf[1] != PT_RTPFB
+}
+
+/// FCC session state (mirrors the operator state machine).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum State {
+    /// Request sent, waiting for FMT 3.
+    Requested,
+    /// Server accepted, waiting for the first unicast packet.
+    UnicastPending,
+    /// Unicast media is flowing to the client.
+    UnicastActive,
+    /// Sync notification seen (or timeout): the multicast feed takes over.
+    Multicast,
+    /// Server refused / unrecoverable: plain multicast from the start.
+    Failed,
+}
+
+/// What the caller should do after [`Session::on_datagram`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Action {
+    /// RTP media: strip the header and write it to the client.
+    ForwardMedia,
+    /// Stop the unicast phase, send the termination packet and splice the
+    /// multicast feed (success, refusal, or timeout — all end the same way).
+    SwitchToMulticast,
+    /// The server moved/redirected: re-send the request and restart the
+    /// signaling deadline.
+    ResendRequest,
+    /// Nothing to do.
+    Ignore,
+}
+
+/// A live FCC conversation with one operator server.
+pub struct Session {
+    sock: UdpSocket,
+    server: SocketAddr,
+    mcast: Ipv4Addr,
+    mcast_port: u16,
+    state: State,
+    redirects: u32,
+    media_port: u16,
+    /// Number of unicast datagrams forwarded (diagnostics).
+    pub unicast_packets: u64,
+}
+
+impl Session {
+    /// Open the signaling/media socket (pinned to `iface` when given) and send
+    /// the FMT 2 request. The same socket receives both the RTCP answers and
+    /// the unicast RTP burst, exactly as the protocol expects.
+    pub fn start(
+        mcast: Ipv4Addr,
+        mcast_port: u16,
+        server: SocketAddr,
+        iface: Option<&str>,
+    ) -> io::Result<Self> {
+        let sock = open_socket(iface)?;
+        let mut session = Self {
+            sock,
+            server,
+            mcast,
+            mcast_port,
+            state: State::Requested,
+            redirects: 0,
+            media_port: 0,
+            unicast_packets: 0,
+        };
+        session.send_request()?;
+        Ok(session)
+    }
+
+    /// Local UDP port advertised in the request (the server pushes media here).
+    pub fn local_port(&self) -> u16 {
+        self.sock.local_addr().map(|a| a.port()).unwrap_or(0)
+    }
+
+    /// fd for `poll(2)`.
+    pub fn fd(&self) -> RawFd {
+        use std::os::fd::AsRawFd;
+        self.sock.as_raw_fd()
+    }
+
+    pub fn state(&self) -> State {
+        self.state
+    }
+
+    pub fn server(&self) -> SocketAddr {
+        self.server
+    }
+
+    /// Datagrams sent three times, like the reference implementation: FCC
+    /// signaling is a single UDP round trip and must survive a lost packet.
+    fn send_reliable(&self, payload: &[u8]) {
+        for _ in 0..3 {
+            if self.sock.send_to(payload, self.server).is_err() {
+                break;
+            }
+        }
+    }
+
+    fn send_request(&mut self) -> io::Result<()> {
+        let port = self.local_port();
+        if port == 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::AddrNotAvailable,
+                "FCC socket has no local port",
+            ));
+        }
+        let pk = build_request(self.mcast, self.mcast_port, port);
+        self.send_reliable(&pk);
+        self.state = State::Requested;
+        Ok(())
+    }
+
+    /// Read one datagram (the socket is non-blocking).
+    pub fn recv(&self, buf: &mut [u8]) -> io::Result<usize> {
+        self.sock.recv(buf)
+    }
+
+    /// Feed one datagram to the state machine.
+    pub fn on_datagram(&mut self, buf: &[u8]) -> Action {
+        if is_rtp_media(buf) {
+            if self.state != State::Multicast && self.state != State::Failed {
+                self.state = State::UnicastActive;
+                self.unicast_packets = self.unicast_packets.saturating_add(1);
+            }
+            return Action::ForwardMedia;
+        }
+        match parse(buf) {
+            Packet::Sync => {
+                self.state = State::Multicast;
+                Action::SwitchToMulticast
+            }
+            Packet::Response(r) => self.on_response(r),
+            Packet::Ignored => Action::Ignore,
+        }
+    }
+
+    fn on_response(&mut self, r: Response) -> Action {
+        if r.result != 0 {
+            self.state = State::Failed;
+            return Action::SwitchToMulticast;
+        }
+        // A new server IP or signaling port means "talk to me over there".
+        let mut moved = false;
+        if let Some(ip) = r.server_ip {
+            if ip != self.server.ip() {
+                moved = true;
+            }
+        }
+        if r.signal_port != 0 && r.signal_port != self.server.port() {
+            moved = true;
+        }
+        if moved {
+            let ip = r.server_ip.unwrap_or_else(|| match self.server.ip() {
+                std::net::IpAddr::V4(v4) => v4,
+                _ => Ipv4Addr::UNSPECIFIED,
+            });
+            self.server = SocketAddr::from(SocketAddrV4::new(
+                ip,
+                if r.signal_port != 0 { r.signal_port } else { self.server.port() },
+            ));
+        }
+        // A media port means the RTP burst arrives on that port; a zero-length
+        // datagram there tells the server "start pushing", as the protocol's
+        // reference implementation does.
+        if r.media_port != 0 && r.media_port != self.media_port {
+            self.media_port = r.media_port;
+            let media = SocketAddr::from(SocketAddrV4::new(
+                match self.server.ip() {
+                    std::net::IpAddr::V4(v4) => v4,
+                    _ => Ipv4Addr::UNSPECIFIED,
+                },
+                r.media_port,
+            ));
+            let _ = self.sock.send_to(&[], media);
+        }
+        match r.kind {
+            // No unicast needed: join multicast right away.
+            1 => {
+                self.state = State::Multicast;
+                Action::SwitchToMulticast
+            }
+            // Unicast is coming: wait for the first media packet.
+            2 => {
+                if self.state != State::UnicastActive {
+                    self.state = State::UnicastPending;
+                }
+                if moved {
+                    Action::ResendRequest
+                } else {
+                    Action::Ignore
+                }
+            }
+            // Redirect to another FCC server.
+            3 => {
+                self.redirects += 1;
+                if self.redirects > MAX_REDIRECTS {
+                    self.state = State::Failed;
+                    Action::SwitchToMulticast
+                } else {
+                    Action::ResendRequest
+                }
+            }
+            // Unknown action: plain multicast is always a safe answer.
+            _ => {
+                self.state = State::Failed;
+                Action::SwitchToMulticast
+            }
+        }
+    }
+
+    /// Re-send the request after a redirect / endpoint change.
+    pub fn resend_request(&mut self) -> io::Result<()> {
+        self.send_request()
+    }
+
+    /// FMT 5 termination. `seqn` = first multicast sequence number after the
+    /// switch, or 0 to set the "force" stop bit when it is not observable.
+    pub fn send_term(&self, seqn: u16) {
+        self.send_reliable(&build_term(self.mcast, seqn));
+    }
+}
+
+/// Open the FCC UDP socket, pinned to `iface` when given.
+fn open_socket(iface: Option<&str>) -> io::Result<UdpSocket> {
+    use socket2::{Domain, Protocol, Socket, Type};
+
+    let socket = Socket::new(Domain::IPV4, Type::DGRAM, Some(Protocol::UDP))?;
+    socket.set_nonblocking(true)?;
+    // The burst is faster than real time; a default-sized receive buffer would
+    // drop its head. Clamped silently by the kernel when rmem_max is lower.
+    socket.set_recv_buffer_size(RECV_BUFFER_BYTES).ok();
+
+    let wildcard = SocketAddr::from(SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, 0));
+    match iface.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(name) => match crate::iface::pin_socket(&socket, name)? {
+            // SO_BINDTODEVICE pins the device but leaves the address unbound.
+            crate::iface::Pin::Device => socket.bind(&wildcard.into())?,
+            // The fallback already bound the interface's own IPv4:0.
+            crate::iface::Pin::Address => {}
+        },
+        None => socket.bind(&wildcard.into())?,
+    }
+    Ok(socket.into())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const MCAST: Ipv4Addr = Ipv4Addr::new(239, 76, 253, 150);
+
+    #[test]
+    fn request_matches_the_telecom_layout() {
+        let pk = build_request(MCAST, 9000, 51000);
+        assert_eq!(pk.len(), PK_LEN_REQ);
+        assert_eq!(pk[0], 0x82); // V=2, FMT=2
+        assert_eq!(pk[1], PT_RTPFB);
+        assert_eq!(u16::from_be_bytes([pk[2], pk[3]]), 9); // 40/4-1
+        assert_eq!(&pk[4..8], &[0, 0, 0, 0]); // sender SSRC
+        assert_eq!(&pk[8..12], &MCAST.octets()); // media source SSRC
+        assert_eq!(&pk[12..16], &[0, 0, 0, 0]); // FCI version + reserved
+        assert_eq!(u16::from_be_bytes([pk[16], pk[17]]), 51000); // client port
+        assert_eq!(u16::from_be_bytes([pk[18], pk[19]]), 9000); // group port
+        assert_eq!(&pk[20..24], &MCAST.octets()); // group IP
+        assert!(pk[24..].iter().all(|b| *b == 0));
+    }
+
+    #[test]
+    fn termination_matches_the_telecom_layout() {
+        let pk = build_term(MCAST, 4321);
+        assert_eq!(pk.len(), PK_LEN_TERM);
+        assert_eq!(pk[0], 0x85); // V=2, FMT=5
+        assert_eq!(pk[1], PT_RTPFB);
+        assert_eq!(u16::from_be_bytes([pk[2], pk[3]]), 3); // 16/4-1
+        assert_eq!(&pk[8..12], &MCAST.octets());
+        assert_eq!(pk[12], 0); // normal stop
+        assert_eq!(u16::from_be_bytes([pk[14], pk[15]]), 4321);
+
+        // seqn 0 means "we cannot name the multicast sequence" → force bit.
+        let forced = build_term(MCAST, 0);
+        assert_eq!(forced[12], 1);
+        assert_eq!(u16::from_be_bytes([forced[14], forced[15]]), 0);
+    }
+
+    #[test]
+    fn parses_a_server_response() {
+        let mut buf = [0u8; 40];
+        buf[0] = 0x80 | FMT_RESP;
+        buf[1] = PT_RTPFB;
+        buf[12] = 0; // accepted
+        buf[13] = 2; // unicast will start
+        buf[14..16].copy_from_slice(&15970u16.to_be_bytes());
+        buf[16..18].copy_from_slice(&16000u16.to_be_bytes());
+        buf[20..24].copy_from_slice(&Ipv4Addr::new(124, 232, 149, 47).octets());
+        buf[28..32].copy_from_slice(&8_000_000u32.to_be_bytes());
+        buf[32..36].copy_from_slice(&4_000_000u32.to_be_bytes());
+
+        match parse(&buf) {
+            Packet::Response(r) => {
+                assert_eq!(r.result, 0);
+                assert_eq!(r.kind, 2);
+                assert_eq!(r.signal_port, 15970);
+                assert_eq!(r.media_port, 16000);
+                assert_eq!(r.server_ip, Some(Ipv4Addr::new(124, 232, 149, 47)));
+                assert_eq!(r.speed_bps, 8_000_000);
+                assert_eq!(r.speed_after_sync_bps, 4_000_000);
+            }
+            other => panic!("expected a response, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn zero_server_ip_is_reported_as_absent() {
+        let mut buf = [0u8; 36];
+        buf[0] = 0x80 | FMT_RESP;
+        buf[1] = PT_RTPFB;
+        buf[13] = 1;
+        match parse(&buf) {
+            Packet::Response(r) => assert_eq!(r.server_ip, None),
+            other => panic!("expected a response, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn short_or_foreign_datagrams_are_ignored() {
+        assert_eq!(parse(&[]), Packet::Ignored);
+        assert_eq!(parse(&[0x84]), Packet::Ignored);
+        // FMT 3 but truncated below the FCI layout.
+        assert_eq!(parse(&[0x83, PT_RTPFB, 0, 0]), Packet::Ignored);
+        // FMT 4 only needs the RTCP header.
+        assert_eq!(parse(&[0x84, PT_RTPFB, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]), Packet::Sync);
+    }
+
+    #[test]
+    fn rtp_media_is_distinguished_from_rtcp() {
+        let rtp = [0x80, 33, 0, 1, 0, 0, 0, 0, 0, 0, 0, 1, 0x47];
+        assert!(is_rtp_media(&rtp));
+        let rtcp = [0x84, PT_RTPFB, 0, 2, 0, 0, 0, 0, 0, 0, 0, 0];
+        assert!(!is_rtp_media(&rtcp));
+        assert!(!is_rtp_media(&[0x47; 20])); // bare TS is not RTP
+    }
+
+    #[test]
+    fn state_machine_switches_on_sync_and_on_refusal() {
+        let mut s = Session {
+            sock: UdpSocket::bind(("127.0.0.1", 0)).expect("udp socket"),
+            server: SocketAddr::from((Ipv4Addr::new(124, 232, 149, 47), 15970)),
+            mcast: MCAST,
+            mcast_port: 9000,
+            state: State::Requested,
+            redirects: 0,
+            media_port: 0,
+            unicast_packets: 0,
+        };
+        s.sock.set_nonblocking(true).ok();
+
+        // Accepted → wait for unicast.
+        let mut ok = [0u8; 40];
+        ok[0] = 0x80 | FMT_RESP;
+        ok[1] = PT_RTPFB;
+        ok[13] = 2;
+        assert_eq!(s.on_datagram(&ok), Action::Ignore);
+        assert_eq!(s.state(), State::UnicastPending);
+
+        // First media packet flips to UNICAST_ACTIVE and is forwarded.
+        let rtp = [0x80, 33, 0, 1, 0, 0, 0, 0, 0, 0, 0, 1, 0x47];
+        assert_eq!(s.on_datagram(&rtp), Action::ForwardMedia);
+        assert_eq!(s.state(), State::UnicastActive);
+        assert_eq!(s.unicast_packets, 1);
+
+        // Sync notification ends the unicast phase.
+        let sync = [0x84, PT_RTPFB, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+        assert_eq!(s.on_datagram(&sync), Action::SwitchToMulticast);
+        assert_eq!(s.state(), State::Multicast);
+
+        // A refusal also ends it (fallback to plain multicast).
+        let mut bad = [0u8; 40];
+        bad[0] = 0x80 | FMT_RESP;
+        bad[1] = PT_RTPFB;
+        bad[12] = 7; // "channel not served here"
+        bad[13] = 2;
+        let mut s2 = Session {
+            sock: UdpSocket::bind(("127.0.0.1", 0)).expect("udp socket"),
+            server: s.server,
+            mcast: MCAST,
+            mcast_port: 9000,
+            state: State::Requested,
+            redirects: 0,
+            media_port: 0,
+            unicast_packets: 0,
+        };
+        assert_eq!(s2.on_datagram(&bad), Action::SwitchToMulticast);
+        assert_eq!(s2.state(), State::Failed);
+    }
+
+    #[test]
+    fn redirects_are_followed_then_given_up() {
+        let mut s = Session {
+            sock: UdpSocket::bind(("127.0.0.1", 0)).expect("udp socket"),
+            server: SocketAddr::from((Ipv4Addr::new(10, 0, 0, 1), 15970)),
+            mcast: MCAST,
+            mcast_port: 9000,
+            state: State::Requested,
+            redirects: 0,
+            media_port: 0,
+            unicast_packets: 0,
+        };
+        s.sock.set_nonblocking(true).ok();
+        let mut redirect = [0u8; 40];
+        redirect[0] = 0x80 | FMT_RESP;
+        redirect[1] = PT_RTPFB;
+        redirect[13] = 3;
+        redirect[20..24].copy_from_slice(&Ipv4Addr::new(10, 0, 0, 2).octets());
+
+        for _ in 0..MAX_REDIRECTS {
+            assert_eq!(s.on_datagram(&redirect), Action::ResendRequest);
+        }
+        // One too many: fall back to multicast instead of looping forever.
+        assert_eq!(s.on_datagram(&redirect), Action::SwitchToMulticast);
+        assert_eq!(s.state(), State::Failed);
+    }
+}

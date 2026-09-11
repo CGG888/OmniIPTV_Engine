@@ -17,6 +17,8 @@ pub mod config;
 pub mod error;
 pub mod stream_server;
 pub mod policy;
+pub mod iface;
+pub mod fcc;
 
 pub use error::{Error, Result};
 pub use config::{Config, MulticastConfig};
@@ -26,6 +28,7 @@ pub use channel::{
     rtp_payload_range, strip_rtp_payload, ChannelCfg, ChannelKey, ChannelMode, ChannelRegistry,
 };
 pub use capacity::{derive_channel_caps, raise_nofile, resolved_channel_caps};
+pub use iface::{ipv4_of, pin_socket, Pin};
 pub use policy::{
     parse_multicast_addr, prefer_source, same_source, source_identity, Admission, PolicyChannel,
     SourceAddr, SourceForm, SourceIdentity, SourcePolicy,
