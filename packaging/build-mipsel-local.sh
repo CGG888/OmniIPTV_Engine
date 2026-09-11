@@ -119,10 +119,12 @@ log "sysroot：${CROSS_SYSROOT:-（未找到，交给 GCC 默认搜索路径）}
 # panic=abort：musl 交叉工具链没有 libunwind（`-lunwind` 会链接失败），且能省体积；
 # 与 `-Z build-std=std,panic_abort` 配套使用。
 
-log "开始编译（首次会从源码构建 std，之后有缓存会快很多）"
+export CARGO_BUILD_JOBS="${CARGO_BUILD_JOBS:-4}"   # WSL1 高并发写文件会随机 ENOENT，限并发
+log "开始编译（首次会从源码构建 std，之后有缓存会快很多；JOBS=$CARGO_BUILD_JOBS）"
 cargo +nightly build --release --locked \
   --target "$TARGET" \
   -Z build-std=std,panic_abort \
+  -Z build-std-features=panic_immediate_abort \
   -p omniiptv-engine --bin omniiptv-engine
 
 BIN="target/$TARGET/release/omniiptv-engine"
