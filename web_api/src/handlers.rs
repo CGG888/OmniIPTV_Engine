@@ -303,6 +303,10 @@ pub(crate) async fn build_diag(state: &Arc<AppState>) -> Value {
                 // multicast | refused — lets /status show that a zap is
                 // currently being served from the operator's unicast burst.
                 "fcc": c.fcc,
+                // Duplicates / late RTP datagrams dropped by the rx thread
+                // (late-loss policy) — non-zero means the source is reordering
+                // or repeating packets.
+                "late_drops_total": c.late_drops_total,
                 "channel": channel_tag,
                 "viewers": c.subscriber_count,
                 "packets_total": c.packets_total,

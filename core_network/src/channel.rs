@@ -213,6 +213,18 @@ const MODE_PROBE_DATAGRAMS: u32 = 16;
 /// window (a single stray datagram is not enough).
 const MODE_PROBE_SWITCH_VOTES: u32 = 4;
 
+/// Late-loss policy for the multicast rx path.
+///
+/// RTP sequence numbers wrap at 16 bits, so "is `seq` behind `last`" is a signed
+/// 16-bit difference. A duplicate or an out-of-order straggler must be **dropped**,
+/// not forwarded: splicing it into the output duplicates/reorders TS packets and
+/// corrupts the continuity counters a player relies on. This is the policy every
+/// IPTV proxy uses, and it is also the prerequisite for a real jitter buffer or
+/// FEC — both need "have I already delivered this sequence number?".
+pub fn rtp_seq_is_late(last: u16, seq: u16) -> bool {
+    (seq.wrapping_sub(last) as i16) <= 0
+}
+
 /// Does `payload` look like MPEG-TS? Mirrors what rtp2httpd checks before
 /// accepting a bare-TS datagram: 188-byte alignment plus the 0x47 sync byte at
 /// the start and at up to three successive packet boundaries.
@@ -344,6 +356,8 @@ struct ChannelState {
     mode_switches_total: u64,
     /// Datagrams dropped because they did not look like MPEG-TS / RTP (T-05).
     probe_drops_total: u64,
+    /// Datagrams dropped for being duplicates / out of order (late-loss policy).
+    late_drops_total: u64,
     /// FCC phase of the *client-facing* stream (see [`ChannelSnapshot::fcc`]).
     /// Diagnostics only: it exists so `/status` can show that a zap is being
     /// served from the operator's unicast burst before the multicast takes over.
@@ -508,6 +522,8 @@ pub struct ChannelSnapshot {
     pub mode_switches_total: u64,
     /// Datagrams dropped because they did not look like MPEG-TS / RTP (T-05).
     pub probe_drops_total: u64,
+    /// Duplicates / out-of-order RTP datagrams dropped (late-loss policy).
+    pub late_drops_total: u64,
     /// FCC (fast zapping) phase of this channel:
     /// `"none"` (no `?fcc=`), `"requesting"` (FMT 2 sent), `"unicast"` (the
     /// player is being served the operator's burst), `"multicast"` (switched),
@@ -726,6 +742,7 @@ impl ChannelRegistry {
                 last_reason: st.last_reason.clone(),
                 mode_switches_total: st.mode_switches_total,
                 probe_drops_total: st.probe_drops_total,
+                late_drops_total: st.late_drops_total,
                 fcc: match st.fcc_phase {
                     1 => "requesting",
                     2 => "unicast",
@@ -778,6 +795,7 @@ impl ChannelRegistry {
                 }),
                 mode_switches_total: 0,
                 probe_drops_total: 0,
+                late_drops_total: 0,
                 fcc: if p.phase >= 2 { "unicast" } else { "requesting" },
             });
         }
@@ -1316,6 +1334,10 @@ fn channel_rx_loop_inner(channel: &Arc<Channel>) {
     // existing per-datagram lock (no extra lock, no extra allocation).
     let mut mode_switches: u64 = 0;
     let mut probe_drops: u64 = 0;
+    /// Last RTP sequence number accepted on this channel (late-loss policy).
+    let mut last_rtp_seq: Option<u16> = None;
+    /// Datagrams dropped for being duplicates / out of order.
+    let mut late_drops: u64 = 0;
     // Stale-join refresh bookkeeping (see JOIN_REFRESH_INTERVAL above).
     let mut refresh_attempts: u32 = 0;
     let mut refresh_deadline = Instant::now() + JOIN_REFRESH_INTERVAL;
@@ -1560,6 +1582,22 @@ fn channel_rx_loop_inner(channel: &Arc<Channel>) {
                 probe_left -= 1;
             }
 
+            // Late-loss policy: an RTP datagram that is not *ahead* of the last
+            // one accepted is a duplicate or an out-of-order straggler. Feeding it
+            // to the client re-orders/duplicates TS packets (visible as artefacts
+            // and, worse, as a corrupted continuity counter); dropping it is what
+            // every IPTV stack does. Counted so the loss is visible on /status.
+            if mode == ChannelMode::Rtp {
+                let seq = u16::from_be_bytes([data[2], data[3]]);
+                if let Some(last) = last_rtp_seq {
+                    if rtp_seq_is_late(last, seq) {
+                        late_drops += 1;
+                        continue;
+                    }
+                }
+                last_rtp_seq = Some(seq);
+            }
+
             // Produce the frame that subscribers receive (RTP header stripped).
             // With `strict_ts_probe` on, a datagram that does not look like
             // MPEG-TS is dropped instead of being spliced into the output — the
@@ -1594,6 +1632,8 @@ fn channel_rx_loop_inner(channel: &Arc<Channel>) {
                 st.bytes_total = st.bytes_total.saturating_add(frame.len() as u64);
                 st.mode_switches_total = st.mode_switches_total.saturating_add(mode_switches);
                 st.probe_drops_total = st.probe_drops_total.saturating_add(probe_drops);
+                st.late_drops_total = st.late_drops_total.saturating_add(late_drops);
+                late_drops = 0;
                 mode_switches = 0;
                 probe_drops = 0;
                 // Recency for the source-plane `verdict` field (T-00); one
@@ -1844,6 +1884,7 @@ impl Channel {
                 last_reason: None,
                 mode_switches_total: 0,
                 probe_drops_total: 0,
+                late_drops_total: 0,
                 fcc_phase: 0,
             }),
             state_cond: Condvar::new(),
@@ -2144,6 +2185,7 @@ mod tests {
             last_reason: None,
             mode_switches_total: 0,
             probe_drops_total: 0,
+            late_drops_total: 0,
             fcc_phase: 0,
         }
     }
@@ -2290,6 +2332,25 @@ mod tests {
         let (mode, range) = classify_datagram(&pkt);
         assert_eq!(mode, ChannelMode::Rtp);
         assert_eq!(range, Some((12, pkt.len())));
+    }
+
+    #[test]
+    fn late_or_duplicate_rtp_sequences_are_dropped() {
+        // In order → forward.
+        assert!(!rtp_seq_is_late(1000, 1001));
+        assert!(!rtp_seq_is_late(1000, 1500));
+        // Duplicate and out-of-order stragglers → drop.
+        assert!(rtp_seq_is_late(1000, 1000));
+        assert!(rtp_seq_is_late(1000, 999));
+        assert!(rtp_seq_is_late(1000, 500));
+        // Wrap-around: 65535 → 0 → 1 must keep flowing forward.
+        assert!(!rtp_seq_is_late(65535, 0));
+        assert!(!rtp_seq_is_late(65535, 1));
+        assert!(rtp_seq_is_late(0, 65535));
+        // Half the space away is "behind" by the signed-difference rule; a jump
+        // that large means a stream restart, which the caller resets on.
+        assert!(rtp_seq_is_late(0, 40000));
+        assert!(!rtp_seq_is_late(0, 30000));
     }
 
     #[test]
