@@ -313,6 +313,10 @@ jobs:
             echo "CC_mipsel_unknown_linux_musl=$TOOLCHAIN_BIN/mipsel-openwrt-linux-musl-gcc"
             echo "AR_mipsel_unknown_linux_musl=$TOOLCHAIN_BIN/mipsel-openwrt-linux-musl-ar"
             echo "CARGO_TARGET_MIPSEL_UNKNOWN_LINUX_MUSL_LINKER=$TOOLCHAIN_BIN/mipsel-openwrt-linux-musl-gcc"
+            # 仅 STAGING_DIR 还不够：让链接器用 -B 搜到 crt*.o、并用 --sysroot 找到
+            # 目标 libc/libunwind（两者都在 toolchain 根目录下）。
+            TOOLCHAIN_ROOT=$(dirname "$TOOLCHAIN_BIN")
+            echo "RUSTFLAGS=-C target-feature=+crt-static -C link-arg=-B$TOOLCHAIN_ROOT/lib -C link-arg=--sysroot=$TOOLCHAIN_ROOT"
           } >> "$GITHUB_ENV"
 
       - name: Build (static musl, std built from source)
@@ -323,7 +327,6 @@ jobs:
         # C 侧与链接交给 OpenWrt SDK 的 GCC（上一步注入 CC/AR/LINKER）。
         env:
           RUSTUP_TOOLCHAIN: nightly
-          RUSTFLAGS: -C target-feature=+crt-static
         run: |
           cargo build --release --locked \
             --target "$TRIPLE" \
