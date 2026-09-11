@@ -13,9 +13,13 @@ path = "main.rs"
 [dependencies]
 # Workspace packages
 omni_core_network = { path = "../core_network" }
-omni_qos_engine = { path = "../qos_engine" }
 omni_core_logic = { path = "../core_logic" }
 omni_web_api = { path = "../web_api" }
+# NOTE: omni_qos_engine is intentionally NOT a dependency of the binary crate.
+# The crate has zero call sites anywhere in the workspace and never reaches the
+# released binary (verified: no qos_engine source paths in the built artifact),
+# so declaring it only cost CI time. The library itself is kept as a workspace
+# member for future QoS work.
 
 # Web framework
 axum = { workspace = true }

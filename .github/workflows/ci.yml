@@ -5,8 +5,9 @@
 #   - 本仓库包含 Linux-only 代码 (nix/splice/IGMP)，Windows 无法编译，
 #     因此这里必须使用 ubuntu-latest。
 #   - 注意：仓库代码尚未 rustfmt 对齐，所以本流程故意不跑 cargo fmt 门禁。
-#   - 不传 --locked：本仓库的 Cargo.lock 依赖 release 流程自动同步（与
-#     release.yml 的 cargo zigbuild 行为一致），CI 只负责编译门禁。
+#   - Cargo.lock 已同步入库，故 check 传 --locked：lock 与 manifest 不一致时
+#     立即失败（而不是静默重新解析依赖 —— 那会让二进制体积不可复现）。
+#   - Rust 工具链由根 rust-toolchain.toml 固定为 1.98.1（= 当前基线产物所用版本）。
 #
 # 交叉编译 + OpenWrt 二进制产物由 release.yml 负责（tag 自动 Release，
 # main 分支 push 自动产出 amd64/arm64/armv7 artifact）。
@@ -42,11 +43,13 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v4
 
-      - name: Install Rust (stable)
-        uses: dtolnay/rust-toolchain@stable
+      - name: Install Rust (pinned by rust-toolchain.toml)
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: 1.98.1
 
       - name: Rust cache
         uses: Swatinem/rust-cache@v2
 
-      - name: cargo check (workspace)
-        run: cargo check --workspace --all-targets
+      - name: cargo check (workspace, locked)
+        run: cargo check --workspace --all-targets --locked

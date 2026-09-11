@@ -1,0 +1,13 @@
+# Pin the Rust toolchain so binary size and codegen are reproducible.
+#
+# 1.98.1 is the exact stable toolchain used by the CI build that produced the
+# current baseline artifact (`48a229ceaefd4985c50990b14116b6d856af0985` is the
+# rustc/cargo commit embedded in that binary). An unpinned `stable` channel
+# drifts with every LLVM release and silently changes binary size, which is why
+# the size budget cannot be enforced without this file.
+#
+# Targets are added per-job by the workflows (rustup target add <triple>) because
+# the build matrix picks the triple; do not list them here.
+[toolchain]
+channel = "1.98.1"
+profile = "minimal"

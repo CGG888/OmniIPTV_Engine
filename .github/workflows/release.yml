@@ -60,6 +60,13 @@ concurrency:
 env:
   CARGO_TERM_COLOR: always
   RUST_BACKTRACE: '1'
+  # Binary size budget in bytes. The gate below fails the run when exceeded.
+  # Baseline measured 2026-09-10 (commit 96ee5c9e): 10,748,456 B = 10.251 MiB.
+  # Observed growth rate: ~+178 KB/day, in feature-batch steps.
+  # NOTE: this is the *initial* ceiling (11 MiB = 10,748,456 B + ~786 KB headroom).
+  # The size-reduction work targets <=8 MiB; ratchet this number DOWN as soon as
+  # that lands, never up without stating why in the same PR.
+  SIZE_BUDGET_BYTES: '11534336'
 
 jobs:
   # -------------------------------------------------------------------------
@@ -153,9 +160,10 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v4
 
-      - name: Install Rust (stable) + target
-        uses: dtolnay/rust-toolchain@stable
+      - name: Install Rust (pinned 1.98.1) + target
+        uses: dtolnay/rust-toolchain@master
         with:
+          toolchain: 1.98.1
           targets: ${{ matrix.triple }}
 
       - name: Rust cache
@@ -173,7 +181,7 @@ jobs:
 
       - name: Build (static musl)
         run: |
-          cargo zigbuild --release \
+          cargo zigbuild --release --locked \
             --target "$TRIPLE" \
             -p omniiptv-engine --bin omniiptv-engine
 
@@ -185,6 +193,30 @@ jobs:
             echo "::error::binary is NOT statically linked — won't run on OpenWrt"
             exit 1
           fi
+
+      - name: Measure binary size (report)
+        run: |
+          BIN="target/$TRIPLE/release/omniiptv-engine"
+          BYTES=$(stat -c %s "$BIN")
+          MIB=$(awk -v b="$BYTES" 'BEGIN{printf "%.3f", b/1048576}')
+          BUDGET_MIB=$(awk -v b="$SIZE_BUDGET_BYTES" 'BEGIN{printf "%.2f", b/1048576}')
+          {
+            echo "### Binary size — $LABEL"
+            echo ""
+            echo "| metric | value |"
+            echo "|---|---|"
+            echo "| \`$TRIPLE\` binary bytes | $BYTES |"
+            echo "| MiB | $MIB |"
+            echo "| budget | $SIZE_BUDGET_BYTES B ($BUDGET_MIB MiB) |"
+            echo "| baseline 2026-09-10 (96ee5c9e) | 10748456 B (10.251 MiB) |"
+            echo ""
+            echo '```'
+            size "$BIN" || true
+            echo '```'
+            echo ""
+            echo "Section-level attribution: see the **size attribution (cargo bloat)** job."
+          } >> "$GITHUB_STEP_SUMMARY"
+          echo "binary: $BYTES bytes ($MIB MiB)"
 
       - name: Package tarball (config + init + binary)
         run: |
@@ -199,6 +231,104 @@ jobs:
         with:
           name: package-${{ matrix.label }}
           path: omniiptv-engine-*.tar.gz
+          if-no-files-found: ignore
+
+      # Runs LAST on purpose: the artifact is already uploaded, so a size
+      # regression still yields a downloadable build for testing while the run
+      # fails loudly. Enforces "no silent growth".
+      - name: Size budget gate
+        run: |
+          BIN="target/$TRIPLE/release/omniiptv-engine"
+          BYTES=$(stat -c %s "$BIN")
+          if [ "$BYTES" -gt "$SIZE_BUDGET_BYTES" ]; then
+            echo "::error::binary size $BYTES B exceeds budget $SIZE_BUDGET_BYTES B — see the step summary for the crate-level attribution"
+            echo "Growth is ~+178 KB/day in feature-batch steps; if this increase is intended, raise SIZE_BUDGET_BYTES in .github/workflows/release.yml in the SAME change and state why. Otherwise find the regression via the cargo bloat job."
+            exit 1
+          fi
+          echo "size gate OK: $BYTES B <= $SIZE_BUDGET_BYTES B"
+
+  # -------------------------------------------------------------------------
+  # bloat：体积归因（仅报告，不产出发布物，可失败而不影响 artifact）
+  #   正式产物是 strip 过的，无法做符号级归因，所以这里用
+  #   CARGO_PROFILE_RELEASE_STRIP=false 另建一份带符号的二进制，
+  #   再跑 cargo bloat --crates 得到"每个 crate 占多少 .text"。
+  #   目的：把体积估算变成确定数字（这是后续所有瘦身取舍的依据）。
+  # -------------------------------------------------------------------------
+  bloat:
+    name: size attribution (cargo bloat)
+    runs-on: ubuntu-latest
+    needs: resolve
+    if: ${{ needs.resolve.outputs.matrix != '[]' && needs.resolve.outputs.matrix != '' }}
+    timeout-minutes: 120
+    # Diagnostic only: a cargo-bloat/toolchain hiccup must not turn the run red.
+    # The size budget gate in the build job stays authoritative.
+    continue-on-error: true
+    env:
+      TRIPLE: x86_64-unknown-linux-musl
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install Rust (pinned 1.98.1) + target
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: 1.98.1
+          targets: x86_64-unknown-linux-musl
+
+      - name: Rust cache (bloat)
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: bloat-${{ env.TRIPLE }}
+
+      - name: Install Zig (pinned)
+        uses: goto-bus-stop/setup-zig@v2
+        with:
+          version: 0.14.1
+
+      - name: Install cargo-zigbuild (pinned)
+        run: cargo install --locked cargo-zigbuild --version 0.21.8
+
+      - name: Install cargo-bloat
+        # Deliberately NOT version-pinned: this job is diagnostic only and must
+        # never block the release path when a new cargo-bloat release appears.
+        run: cargo install --locked cargo-bloat
+
+      - name: Attribution report
+        run: |
+          # Keep symbols + drop debug info: attribution needs symbols, and debug
+          # info would dwarf .text and distort the report.
+          export CARGO_PROFILE_RELEASE_STRIP=false
+          export CARGO_PROFILE_RELEASE_DEBUG=0
+          echo "=== by crate ===" | tee bloat-crates.txt
+          cargo bloat --release --locked --target "$TRIPLE" --crates -n 40 | tee -a bloat-crates.txt
+          echo "=== top functions ===" | tee bloat-functions.txt
+          cargo bloat --release --locked --target "$TRIPLE" -n 25 | tee -a bloat-functions.txt
+
+      - name: Write job summary
+        if: always()
+        run: |
+          {
+            echo "### Size attribution — by crate (unstripped build)"
+            echo ""
+            echo '```'
+            cat bloat-crates.txt 2>/dev/null || echo "(no report)"
+            echo '```'
+            echo ""
+            echo "### Size attribution — top functions"
+            echo ""
+            echo '```'
+            cat bloat-functions.txt 2>/dev/null || echo "(no report)"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload attribution report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: bloat-report
+          path: |
+            bloat-crates.txt
+            bloat-functions.txt
           if-no-files-found: ignore
 
   # -------------------------------------------------------------------------
