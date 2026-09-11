@@ -292,6 +292,12 @@ jobs:
         run: cargo install --locked cargo-zigbuild --version 0.21.8
 
       - name: Build (static musl, std built from source)
+        # 根 rust-toolchain.toml 把整个仓库钉在 stable 1.98.1，其优先级高于
+        # `dtolnay/rust-toolchain@nightly` 设的默认工具链，而 `-Z` 只在 nightly
+        # 被接受 → 必须用 RUSTUP_TOOLCHAIN 覆盖（优先级：+toolchain 参数 >
+        # RUSTUP_TOOLCHAIN > rust-toolchain.toml > 默认）。
+        env:
+          RUSTUP_TOOLCHAIN: nightly
         run: |
           cargo zigbuild --release --locked \
             --target "$TRIPLE" \
