@@ -38,6 +38,10 @@ pub enum ConfigError {
     #[error("unsupported database backend: {0} (only 'sqlite' is supported)")]
     UnsupportedDatabaseBackend(String),
 
+    /// A `[database]` key has an unusable value (`journal_mode`, `synchronous`).
+    #[error("invalid [database] setting: {0}")]
+    InvalidDatabaseSetting(String),
+
     /// `[network] igmp_version` is not `v2`/`2` or `v3`/`3`.
     #[error("invalid igmp_version: {0} (expected 'v2' or 'v3')")]
     InvalidIgmpVersion(String),
@@ -554,6 +558,15 @@ pub struct DatabaseSettings {
     pub backend: String,
     pub path: String,
     pub max_connections: u32,
+    /// SQLite journal mode (`wal` default). WAL needs a shared-memory `-shm`
+    /// file; on **JFFS2 / some overlay filesystems** (common for `/root` and
+    /// `/var/lib` on OpenWrt routers) that can corrupt the database, so use
+    /// `truncate` there. See `DatabaseConfig::journal_mode`.
+    #[serde(default = "crate::database::default_journal_mode")]
+    pub journal_mode: String,
+    /// SQLite `synchronous` level (`normal` default; `full` is safer on flash).
+    #[serde(default = "crate::database::default_synchronous")]
+    pub synchronous: String,
 }
 
 impl Default for DatabaseSettings {
@@ -562,6 +575,8 @@ impl Default for DatabaseSettings {
             backend: "sqlite".to_string(),
             path: "/var/lib/omniiptv/omniiptv.db".to_string(),
             max_connections: 10,
+            journal_mode: crate::database::default_journal_mode(),
+            synchronous: crate::database::default_synchronous(),
         }
     }
 }
@@ -573,6 +588,8 @@ impl DatabaseSettings {
             backend: self.backend.clone(),
             path: self.path.clone(),
             max_connections: self.max_connections,
+            journal_mode: self.journal_mode.clone(),
+            synchronous: self.synchronous.clone(),
         };
         config.validate()?;
         Ok(config)

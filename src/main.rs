@@ -12,7 +12,7 @@
 use std::net::SocketAddr;
 use std::sync::Arc;
 use clap::Parser;
-use tracing::info;
+use tracing::{info, warn};
 use tracing_subscriber::{
     fmt,
     fmt::format::FmtSpan,
@@ -23,7 +23,7 @@ use tracing_subscriber::{
 
 use omni_web_api::log_filter::DynLevelFilter;
 
-use omni_core_logic::database::{create_pool, run_migrations};
+use omni_core_logic::database::{create_pool, recover_corrupt_file, run_migrations, Recovery};
 use omni_core_logic::settings::Settings;
 use omni_core_network::{start_front_server, FrontServerConfig, SourcePolicy};
 use omni_web_api::routes::create_router;
@@ -48,6 +48,18 @@ struct Args {
     /// Enable debug logging
     #[arg(short, long)]
     debug: bool,
+
+    /// Repair a corrupt SQLite database before starting.
+    ///
+    /// Run once after a `database disk image is malformed` (SQLITE_CORRUPT,
+    /// code 11) startup failure: the damaged file is kept as
+    /// `<path>.corrupt-<timestamp>` and every readable page is copied into a
+    /// fresh database with `VACUUM INTO`. If SQLite cannot read the file at all
+    /// an empty database is created instead (channels/EPG must be re-imported);
+    /// a PC with the `sqlite3` CLI can often salvage more from the kept copy
+    /// (`sqlite3 <path>.corrupt-… .recover | sqlite3 fixed.db`).
+    #[arg(long)]
+    db_repair: bool,
 }
 
 /// Load settings from the given path.
@@ -281,7 +293,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let settings = Arc::new(settings);
     info!("Starting web API server on {}", bind_addr);
 
-    run_server(bind_addr, settings.clone(), log_filter, config_path).await?;
+    run_server(bind_addr, settings.clone(), log_filter, config_path, args.db_repair).await?;
 
     Ok(())
 }
@@ -297,18 +309,34 @@ async fn run_server(
     settings: Arc<Settings>,
     log_filter: DynLevelFilter,
     config_path: String,
+    db_repair: bool,
 ) -> Result<(), Box<dyn std::error::Error>> {
     // Build the DB config from [database]; this fails fast on a non-sqlite backend.
     let db_config = settings.database.to_database_config()?;
     info!("Connecting to database: {}", db_config.to_url());
 
-    let pool = create_pool(&db_config)
-        .await
-        .map_err(|e| format!("Database error: {}", e))?;
+    // `--db-repair`: salvage what is readable and keep the damaged file aside.
+    if db_repair {
+        match recover_corrupt_file(&db_config.path).await {
+            Ok(Recovery::Salvaged { quarantined, bytes }) => info!(
+                "数据库抢救完成：{} 字节有效数据写入 {}；原文件保留在 {}",
+                bytes, db_config.path, quarantined
+            ),
+            Ok(Recovery::Quarantined { quarantined }) => warn!(
+                "数据库无任何可读数据：原文件保留在 {}，将新建空库（频道/EPG 需重新导入）",
+                quarantined
+            ),
+            Err(e) => warn!("数据库修复未完成（{}），继续按原文件启动", e),
+        }
+    }
 
-    run_migrations(&pool)
-        .await
-        .map_err(|e| format!("Migration error: {}", e))?;
+    let pool = create_pool(&db_config).await.map_err(|e| {
+        omni_core_logic::database::startup_error_message(&e, &db_config.path)
+    })?;
+
+    run_migrations(&pool).await.map_err(|e| {
+        omni_core_logic::database::startup_error_message(&e, &db_config.path)
+    })?;
 
     // axum binds on loopback with an OS-assigned port (internal only).
     let internal_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;

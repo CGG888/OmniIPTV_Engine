@@ -5,10 +5,22 @@
 
 use serde::Deserialize;
 use sqlx::{Sqlite, Pool};
-use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions};
-use tracing::info;
+use sqlx::sqlite::{
+    SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions, SqliteSynchronous,
+};
+use tracing::{info, warn};
 
 use crate::settings::ConfigError;
+
+/// Default journal mode (`[database] journal_mode`).
+pub fn default_journal_mode() -> String {
+    "wal".to_string()
+}
+
+/// Default `synchronous` level (`[database] synchronous`).
+pub fn default_synchronous() -> String {
+    "normal".to_string()
+}
 
 /// Database configuration
 ///
@@ -23,6 +35,20 @@ pub struct DatabaseConfig {
     pub path: String,
     /// Maximum number of connections in the pool.
     pub max_connections: u32,
+    /// SQLite journal mode: `wal` (default) / `truncate` / `delete` / `persist`
+    /// / `memory` / `off`.
+    ///
+    /// WAL turns a commit into one append + one fsync (much better on slow
+    /// flash) but needs a shared-memory `-shm` file; on **JFFS2 / some overlay
+    /// filesystems** — where many OpenWrt routers put `/root` and
+    /// `/var/lib` — that is a known corruption risk. Use `truncate` there.
+    #[serde(default = "default_journal_mode")]
+    pub journal_mode: String,
+    /// SQLite `synchronous` level: `normal` (default) / `full` / `extra` / `off`.
+    /// `full` survives power loss with fewer guarantees lost, at the cost of
+    /// more fsyncs; `off` is never appropriate for a gateway.
+    #[serde(default = "default_synchronous")]
+    pub synchronous: String,
 }
 
 impl DatabaseConfig {
@@ -33,6 +59,8 @@ impl DatabaseConfig {
             backend: "sqlite".to_string(),
             path: path.to_string(),
             max_connections: 10,
+            journal_mode: default_journal_mode(),
+            synchronous: default_synchronous(),
         }
     }
 
@@ -41,10 +69,52 @@ impl DatabaseConfig {
         format!("sqlite:{}?mode=rwc", self.path)
     }
 
+    /// Configured journal mode as sqlx's enum (validated in [`Self::validate`]).
+    fn journal(&self) -> SqliteJournalMode {
+        match self.journal_mode.trim().to_ascii_lowercase().as_str() {
+            "delete" => SqliteJournalMode::Delete,
+            "truncate" => SqliteJournalMode::Truncate,
+            "persist" => SqliteJournalMode::Persist,
+            "memory" => SqliteJournalMode::Memory,
+            "off" => SqliteJournalMode::Off,
+            _ => SqliteJournalMode::Wal,
+        }
+    }
+
+    /// Configured `synchronous` level as sqlx's enum.
+    fn sync(&self) -> SqliteSynchronous {
+        match self.synchronous.trim().to_ascii_lowercase().as_str() {
+            "full" => SqliteSynchronous::Full,
+            "extra" => SqliteSynchronous::Extra,
+            "off" => SqliteSynchronous::Off,
+            _ => SqliteSynchronous::Normal,
+        }
+    }
+
     /// Validate the backend. Non-SQLite backends are rejected loudly.
     pub fn validate(&self) -> Result<(), ConfigError> {
         if !self.backend.eq_ignore_ascii_case("sqlite") {
             return Err(ConfigError::UnsupportedDatabaseBackend(self.backend.clone()));
+        }
+        // A typo'd journal mode would silently fall back to WAL — exactly the
+        // setting a JFFS2 user is trying to get away from — so reject it.
+        const MODES: [&str; 6] = ["wal", "truncate", "delete", "persist", "memory", "off"];
+        let mode = self.journal_mode.trim().to_ascii_lowercase();
+        if !MODES.contains(&mode.as_str()) {
+            return Err(ConfigError::InvalidDatabaseSetting(format!(
+                "journal_mode = \"{}\"（可选：{}）",
+                self.journal_mode,
+                MODES.join(" / ")
+            )));
+        }
+        const SYNC: [&str; 4] = ["normal", "full", "extra", "off"];
+        let sync = self.synchronous.trim().to_ascii_lowercase();
+        if !SYNC.contains(&sync.as_str()) {
+            return Err(ConfigError::InvalidDatabaseSetting(format!(
+                "synchronous = \"{}\"（可选：{}）",
+                self.synchronous,
+                SYNC.join(" / ")
+            )));
         }
         Ok(())
     }
@@ -64,9 +134,14 @@ pub async fn create_pool(config: &DatabaseConfig) -> Result<Pool<Sqlite>, sqlx::
     // one write into a single append + one fsync instead of a journaled
     // double-fsync commit, and busy_timeout turns lock contention into a short
     // wait instead of an immediate SQLITE_BUSY error.
+    //
+    // Both are configurable: WAL's `-shm` file is a known corruption risk on
+    // JFFS2 / some overlay filesystems (see `DatabaseSettings`), so operators on
+    // such flash can select `truncate`.
     let options = url
         .parse::<SqliteConnectOptions>()?
-        .journal_mode(SqliteJournalMode::Wal)
+        .journal_mode(config.journal())
+        .synchronous(config.sync())
         .busy_timeout(std::time::Duration::from_secs(5))
         .foreign_keys(true);
 
@@ -77,6 +152,147 @@ pub async fn create_pool(config: &DatabaseConfig) -> Result<Pool<Sqlite>, sqlx::
 
     info!("SQLite connection established");
     Ok(pool)
+}
+
+/// What [`recover_corrupt_file`] did.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Recovery {
+    /// Readable data was copied into a fresh database; the original is kept
+    /// aside. `bytes` is the size of the salvaged file.
+    Salvaged { quarantined: String, bytes: u64 },
+    /// Nothing could be read: the original was moved aside and the normal boot
+    /// path will create an empty database.
+    Quarantined { quarantined: String },
+}
+
+/// True when a sqlx error means "the file is corrupt", not "the file is busy".
+///
+/// SQLite reports `SQLITE_CORRUPT` as code 11 / "database disk image is
+/// malformed"; sqlx surfaces it as a plain `Database` error whose text carries
+/// the code, so the text is what we can match on.
+pub fn is_corruption(err: &sqlx::Error) -> bool {
+    let text = err.to_string().to_ascii_lowercase();
+    text.contains("malformed")
+        || text.contains("code: 11")
+        || text.contains("database disk image")
+        || text.contains("file is not a database")
+        || text.contains("database corruption")
+}
+
+/// Move `path` (plus its `-wal` / `-shm` / `-journal` companions) aside.
+fn quarantine(path: &str) -> std::io::Result<String> {
+    let stamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let target = format!("{path}.corrupt-{stamp}");
+    std::fs::rename(path, &target)?;
+    for suffix in ["-wal", "-shm", "-journal"] {
+        let side = format!("{path}{suffix}");
+        if std::path::Path::new(&side).exists() {
+            let _ = std::fs::rename(&side, format!("{target}{suffix}"));
+        }
+    }
+    Ok(target)
+}
+
+/// `PRAGMA quick_check` on a standalone file: is it a database SQLite trusts?
+async fn file_is_sound(path: &str) -> bool {
+    let opts = SqliteConnectOptions::new()
+        .filename(path)
+        .create_if_missing(false)
+        .read_only(true);
+    let Ok(pool) = SqlitePoolOptions::new().max_connections(1).connect_with(opts).await else {
+        return false;
+    };
+    let verdict: Result<String, _> = sqlx::query_scalar("PRAGMA quick_check").fetch_one(&pool).await;
+    pool.close().await;
+    verdict.map(|v| v.eq_ignore_ascii_case("ok")).unwrap_or(false)
+}
+
+/// Repair a corrupt SQLite file **without discarding it**.
+///
+/// The engine refuses to boot on `SQLITE_CORRUPT` (code 11) because every query
+/// would keep failing. This is the documented way out (CLI `--db-repair`):
+///
+/// 1. `VACUUM INTO <path>.recovered` — SQLite rewrites every *readable* page
+///    into a brand-new file, which salvages the data of a partially damaged
+///    database (channels, EPG providers, settings);
+/// 2. `PRAGMA quick_check` the result — a garbage copy is not accepted;
+/// 3. move the original (`-wal`/`-shm` included) to `<path>.corrupt-<unix>`;
+/// 4. put the salvaged copy in place, or leave nothing so the normal boot path
+///    creates an empty database.
+pub async fn recover_corrupt_file(path: &str) -> Result<Recovery, sqlx::Error> {
+    let salvaged_path = format!("{path}.recovered");
+    for suffix in ["", "-wal", "-shm", "-journal"] {
+        let f = format!("{salvaged_path}{suffix}");
+        if std::path::Path::new(&f).exists() {
+            let _ = std::fs::remove_file(&f);
+        }
+    }
+
+    // Read the damaged file with a single plain connection: no WAL pragma (that
+    // would touch a `-shm` file of a database we already know is broken).
+    let mut salvaged = false;
+    let source = SqliteConnectOptions::new()
+        .filename(path)
+        .create_if_missing(false);
+    match SqlitePoolOptions::new().max_connections(1).connect_with(source).await {
+        Ok(pool) => {
+            let target = salvaged_path.replace('\'', "''");
+            let vacuum = sqlx::query(&format!("VACUUM INTO '{target}'"))
+                .execute(&pool)
+                .await;
+            pool.close().await;
+            match vacuum {
+                Ok(_) => salvaged = file_is_sound(&salvaged_path).await,
+                Err(e) => warn!("VACUUM INTO failed ({}), nothing could be salvaged", e),
+            }
+        }
+        Err(e) => warn!("could not open the damaged database ({}), quarantining it", e),
+    }
+    if !salvaged {
+        let _ = std::fs::remove_file(&salvaged_path);
+    }
+
+    let quarantined = quarantine(path).map_err(sqlx::Error::Io)?;
+    if salvaged {
+        std::fs::rename(&salvaged_path, path).map_err(sqlx::Error::Io)?;
+        let bytes = std::fs::metadata(path).map(|m| m.len()).unwrap_or(0);
+        info!(
+            "salvaged database written to {} ({} bytes); original kept at {}",
+            path, bytes, quarantined
+        );
+        Ok(Recovery::Salvaged { quarantined, bytes })
+    } else {
+        warn!(
+            "no readable data in {}; it was kept as {} and a fresh database will be created",
+            path, quarantined
+        );
+        Ok(Recovery::Quarantined { quarantined })
+    }
+}
+
+/// Turn a database startup failure into something the operator can act on.
+///
+/// `SQLITE_CORRUPT` (code 11) has a documented one-flag recovery, while the raw
+/// sqlx text ("error returned from database: (code: 11) database disk image is
+/// malformed") says nothing about what to do next.
+pub fn startup_error_message(err: &sqlx::Error, path: &str) -> String {
+    if is_corruption(err) {
+        return format!(
+            "数据库文件损坏（SQLITE_CORRUPT，code 11）：{path}\n\
+             ⟶ 修复：停掉引擎后执行一次\n\
+             \x20    omniiptv-engine --config <你的 config.toml> --db-repair\n\
+             \x20  它先把原文件改名保留为 {path}.corrupt-<时间戳>，再把可读页抢救进新库；\n\
+             \x20  抢救不出数据时新建空库（频道与 EPG 需重新导入）。\n\
+             ⟶ 若在 JFFS2 / overlay 闪存上反复出现：在 config.toml 的 [database] 设 \
+             journal_mode = \"truncate\"（WAL 依赖 -shm 共享内存文件，这类闪存上易损），\
+             并避免写入过程中断电。\n\
+             原始错误：{err}"
+        );
+    }
+    format!("Database error: {}", err)
 }
 
 /// Run database migrations
@@ -384,5 +600,104 @@ mod tests {
             .await
             .expect("Failed to create test pool");
         run_migrations(&pool).await.expect("Migration failed");
+    }
+
+    #[test]
+    fn corruption_is_recognised_from_the_sqlx_text() {
+        // The exact string a router produced:
+        // `error returned from database: (code: 11) database disk image is malformed`
+        let err = sqlx::Error::RowNotFound;
+        assert!(!is_corruption(&err));
+        assert!(is_corruption(&sqlx::Error::Protocol(
+            "error returned from database: (code: 11) database disk image is malformed".into()
+        )));
+        assert!(is_corruption(&sqlx::Error::Protocol(
+            "file is not a database".into()
+        )));
+    }
+
+    #[test]
+    fn journal_and_sync_settings_are_validated() {
+        let mut cfg = DatabaseConfig::sqlite("/tmp/x.db");
+        assert!(cfg.validate().is_ok()); // wal + normal
+        cfg.journal_mode = "truncate".into();
+        cfg.synchronous = "full".into();
+        assert!(cfg.validate().is_ok());
+        // A typo must not silently fall back to WAL — that is the very setting a
+        // JFFS2 user is trying to leave behind.
+        cfg.journal_mode = "wal2".into();
+        assert!(cfg.validate().is_err());
+        cfg.journal_mode = "wal".into();
+        cfg.synchronous = "sometimes".into();
+        assert!(cfg.validate().is_err());
+        assert_eq!(cfg.journal(), SqliteJournalMode::Wal);
+        assert_eq!(cfg.sync(), SqliteSynchronous::Normal);
+    }
+
+    /// The salvage path end to end: a sound database is rewritten into a fresh
+    /// file, the original is kept aside, and the data survives.
+    #[tokio::test]
+    async fn recovery_salvages_a_readable_database_and_quarantines_the_original() {
+        let dir = std::env::temp_dir().join(format!("omni-db-recover-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("omni.db");
+        let p = path.to_str().unwrap();
+
+        {
+            let pool = create_pool(&DatabaseConfig::sqlite(p)).await.unwrap();
+            run_migrations(&pool).await.unwrap();
+            sqlx::query(
+                "INSERT INTO logical_channels (channel_id, name, number, sources) \
+                 VALUES ('c1', 'CCTV-1', 1, '[]')",
+            )
+            .execute(&pool)
+            .await
+            .unwrap();
+            pool.close().await;
+        }
+
+        match recover_corrupt_file(p).await.unwrap() {
+            Recovery::Salvaged { quarantined, bytes } => {
+                assert!(bytes > 0);
+                assert!(std::path::Path::new(&quarantined).exists());
+            }
+            other => panic!("expected a salvage, got {other:?}"),
+        }
+
+        // The database in place is usable and kept its row.
+        let pool = create_pool(&DatabaseConfig::sqlite(p)).await.unwrap();
+        let n: i64 = sqlx::query_scalar("SELECT count(*) FROM logical_channels")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        pool.close().await;
+        assert_eq!(n, 1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A file SQLite cannot read at all is quarantined so the engine can start
+    /// on a fresh database instead of failing forever.
+    #[tokio::test]
+    async fn recovery_quarantines_an_unreadable_file() {
+        let dir = std::env::temp_dir().join(format!("omni-db-garbage-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("omni.db");
+        let p = path.to_str().unwrap();
+        std::fs::write(p, vec![0x5A; 64 * 1024]).unwrap();
+
+        match recover_corrupt_file(p).await.unwrap() {
+            Recovery::Quarantined { quarantined } => {
+                assert!(std::path::Path::new(&quarantined).exists());
+                // The path itself is now free for a fresh database.
+                assert!(!std::path::Path::new(p).exists());
+            }
+            other => panic!("expected quarantine, got {other:?}"),
+        }
+        let pool = create_pool(&DatabaseConfig::sqlite(p)).await.unwrap();
+        run_migrations(&pool).await.unwrap();
+        pool.close().await;
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

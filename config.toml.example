@@ -216,6 +216,19 @@ path = "/var/lib/omniiptv/omniiptv.db"
 # Connection pool
 max_connections = 10
 
+# SQLite 日志模式：wal（默认）| truncate | delete | persist | memory | off
+# 【重要】wal 依赖 `-shm` 共享内存文件；**JFFS2 / 部分 overlay 闪存**（很多 OpenWrt
+# 路由器的 /root 与 /var/lib 就在这类闪存上）对 mmap 共享内存支持不完整，是已知的
+# 库损坏诱因（表现为启动即 `database disk image is malformed`，SQLITE_CORRUPT 11）。
+# 这类设备请改成 "truncate"（每次提交多一次 fsync，但稳妥）。
+# 出错后的恢复：停掉引擎 → `omniiptv-engine --config <config> --db-repair`
+# （原文件保留为 <path>.corrupt-<时间戳>，可读页抢救进新库；抢救不出来则新建空库）。
+journal_mode = "wal"
+
+# SQLite synchronous：normal（默认）| full | extra | off
+# 闪存上更怕掉电/写中断时可设 "full"（更多 fsync，换更强保证）。
+synchronous = "normal"
+
 [epg]
 # NOTE（部分接线）：max_levenshtein_distance 进入 EpgMatcher 配置，但
 # EpgMatcher 的模糊匹配（match_channel，含 FTS5）当前没有运行期调用方
