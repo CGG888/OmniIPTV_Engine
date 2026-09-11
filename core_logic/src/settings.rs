@@ -46,6 +46,15 @@ pub enum ConfigError {
     #[error("invalid timeshift default_mode: {0} (expected 'http_template', 'rtsp_bridge', or 'local_rolling')")]
     InvalidTimeshiftMode(String),
 
+    /// `[server] admin_token_mode` is not `off`/`write`/`all`.
+    #[error("invalid admin_token_mode: {0} (expected 'off', 'write', or 'all')")]
+    InvalidAdminTokenMode(String),
+
+    /// `[server] admin_token` is empty while the mode is not `off` — nobody
+    /// could ever authenticate, so refuse to start.
+    #[error("admin_token must not be empty when admin_token_mode = \"{0}\"")]
+    MissingAdminToken(String),
+
     /// `[server] bind_address:port` is not a valid `SocketAddr`.
     #[error("invalid bind address: {0}")]
     InvalidBindAddress(String),
@@ -119,6 +128,7 @@ impl Settings {
         self.database.to_database_config()?;
         self.timeshift.to_timeshift_config()?;
         self.server_socket_addr()?;
+        self.server.admin_token_mode()?;
         Ok(())
     }
 
@@ -160,8 +170,42 @@ impl Settings {
 pub struct ServerSettings {
     pub bind_address: String,
     pub port: u16,
+    /// Admin gate: `off` (default) / `write` / `all`. The scope of each mode is
+    /// implemented by `web_api::admin_token` (playback and export routes are
+    /// never gated, so M3U players keep working).
+    #[serde(default = "default_admin_token_mode")]
+    pub admin_token_mode: String,
+    /// Shared secret for the mode above. Absent/empty = no token, which is only
+    /// accepted while the mode is `off`.
+    #[serde(default)]
+    pub admin_token: Option<String>,
     #[serde(default)]
     pub security: ServerSecuritySettings,
+}
+
+impl ServerSettings {
+    /// Parse and validate `admin_token_mode`, returning the normalised name.
+    pub fn admin_token_mode(&self) -> Result<&'static str, ConfigError> {
+        let mode = match self.admin_token_mode.trim().to_ascii_lowercase().as_str() {
+            "off" | "" => "off",
+            "write" => "write",
+            "all" => "all",
+            other => return Err(ConfigError::InvalidAdminTokenMode(other.to_string())),
+        };
+        let has_token = self
+            .admin_token
+            .as_deref()
+            .is_some_and(|t| !t.trim().is_empty());
+        if mode != "off" && !has_token {
+            return Err(ConfigError::MissingAdminToken(mode.to_string()));
+        }
+        Ok(mode)
+    }
+}
+
+/// `[server] admin_token_mode` default: the gate is off unless configured.
+fn default_admin_token_mode() -> String {
+    "off".to_string()
 }
 
 impl Default for ServerSettings {
@@ -169,6 +213,8 @@ impl Default for ServerSettings {
         Self {
             bind_address: "0.0.0.0".to_string(),
             port: 8080,
+            admin_token_mode: default_admin_token_mode(),
+            admin_token: None,
             security: ServerSecuritySettings::default(),
         }
     }

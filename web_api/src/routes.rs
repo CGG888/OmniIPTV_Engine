@@ -3,6 +3,7 @@
 //! Defines all REST and WebSocket endpoints.
 
 use axum::{
+    extract::State,
     middleware,
     routing::{get, patch, post},
     Router,
@@ -11,6 +12,7 @@ use axum::http::StatusCode;
 use axum::response::IntoResponse;
 use std::sync::Arc;
 
+use super::admin_token;
 use super::epg_admin;
 use super::epg_capacity;
 use super::epg_xmltv_export;
@@ -30,6 +32,20 @@ async fn log_requests(req: axum::extract::Request, next: middleware::Next) -> im
     let method = req.method().to_string();
     tracing::trace!("{} {}", method, path);
     next.run(req).await
+}
+
+/// Admin-token gate middleware (see `admin_token`): no-op while
+/// `[server] admin_token_mode = "off"` (the default), otherwise every request
+/// in scope must present the token.
+async fn admin_token_gate(
+    State(state): State<Arc<AppState>>,
+    req: axum::extract::Request,
+    next: middleware::Next,
+) -> axum::response::Response {
+    match admin_token::reject(&state, &req) {
+        Some(response) => response,
+        None => next.run(req).await,
+    }
 }
 
 /// Create API router with all routes
@@ -152,7 +168,8 @@ pub fn create_router(state: Arc<AppState>) -> Router {
         .route("/iptv.m3u", get(playlist_export::export_m3u))
         .route("/iptv.m3u8", get(playlist_export::export_m3u))
         .route("/iptv.json", get(playlist_export::export_json))
-        .with_state(state)
+        .with_state(state.clone())
+        .layer(middleware::from_fn_with_state(state, admin_token_gate))
         .fallback(fallback_handler)
 }
 

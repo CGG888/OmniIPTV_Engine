@@ -1391,8 +1391,8 @@ fn upstream_query(raw_query: Option<&str>, state: &AppState, headers: &HeaderMap
         return String::new();
     };
     let user_agent = headers.get("user-agent").and_then(|v| v.to_str().ok());
-    match seek::rewrite_query(query, &seek_config(state), user_agent) {
-        Some(rewrite) => {
+    let rewritten = seek::rewrite_query(query, &seek_config(state), user_agent)
+        .map(|rewrite| {
             // debug, not info: an HLS catch-up replays the query on every
             // segment request. An empty `parameter` means only the engine-only
             // pairs were stripped.
@@ -1404,9 +1404,13 @@ fn upstream_query(raw_query: Option<&str>, state: &AppState, headers: &HeaderMap
                     rewrite.to
                 );
             }
-            format!("?{}", rewrite.query)
-        }
-        None => format!("?{}", query),
+            rewrite.query
+        })
+        .unwrap_or_else(|| query.to_string());
+    // The admin token is ours: it must never reach the operator.
+    match crate::admin_token::strip_query_token(&rewritten) {
+        Some(stripped) => stripped,
+        None => format!("?{}", rewritten),
     }
 }
 
@@ -1491,6 +1495,14 @@ fn upstream_forward_headers(
     if let Some(referer) = referer {
         out.push(("referer".to_string(), sanitize_header_value(referer)));
     }
+    // The admin token may ride in the User-Agent (`OMNITOKEN/<token>`): it is
+    // ours and must never reach the operator.
+    for (name, value) in out.iter_mut() {
+        if name == "user-agent" {
+            *value = crate::admin_token::strip_user_agent_token(value);
+        }
+    }
+    out.retain(|(name, value)| name != "user-agent" || !value.is_empty());
     out
 }
 

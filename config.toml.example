@@ -22,6 +22,21 @@ allowed_origins = ["*"]
 # Rate limiting (requests per minute per IP)
 rate_limit_rpm = 100
 
+# 管理鉴权（admin_token，M1-18；需重启生效）
+# off（默认）= 完全不鉴权，行为与之前一致；write = 所有写操作（POST/PUT/PATCH/DELETE）
+#   + 敏感读（/api/config*、/api/logs*、/api/diag*、/api/status、/api/settings、/api/plugins*）；
+# all = 除"公开集"外全部需要 token。
+# **公开集永不需要 token**（保证播放器/M3U/导出照旧可用）：/stream/*、/rtp/*、/udp/*、
+#   /live/*、/rtsp/*、/http/*、/iptv.m3u|m3u8|json、/epg、/epg.xml(.gz)、/logos/*、
+#   /assets/*、/favicon.ico、/api/health。
+# token 三来源（任一命中即通过）：query `?admin_token=<token>`、Cookie
+#   `omniiptv_admin_token=<token>`、User-Agent `OMNITOKEN/<token>`；比较为恒定时间。
+# **转发上游前一律剥离**（query 参数与 UA 标记都会被去掉），运营商不会看到本 token。
+# 注意：mode 非 off 时 admin_token 不能为空（否则进程拒绝启动，配置校验兜底）。
+# 控制台设置表单（含 Cookie 载体）待下一批接入，当前请直接编辑本文件。
+admin_token_mode = "off"  # off, write, all
+# admin_token = "换成你自己的随机串"
+
 [network]
 # Multicast settings
 multicast_ttl = 64
