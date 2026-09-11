@@ -358,10 +358,33 @@ impl Default for QosSettings {
 // =========================================================================
 
 /// `[timeshift]` section.
+///
+/// Only the **seek/catch-up side** of this section is wired today: the proxy
+/// path (`/http/*`, `/rtsp/*`) rewrites the catch-up time value the player sent
+/// before forwarding it upstream (`web_api::seek`). `default_mode` and the
+/// sub-sections still only describe the (unwired) `TimeshiftRouter`.
 #[derive(Debug, Clone, Deserialize)]
 pub struct TimeshiftSettings {
+    /// Master switch for catch-up seek handling on the proxy path. `false`
+    /// forwards the player's query byte-for-byte, which is also what happens
+    /// when `seek_name` / `seek_offset` / `default_timezone` are all unset.
     pub enabled: bool,
     pub default_mode: String,
+    /// Explicit catch-up seek parameter name in the player's query. `None`
+    /// (default) auto-detects `playseek` first, then `tvdr`.
+    #[serde(default)]
+    pub seek_name: Option<String>,
+    /// Seconds to add to the catch-up time before forwarding: a single value
+    /// shifts both bounds, `a,b` shifts the begin and the end separately.
+    /// `None` (default) = no shift. Always applied, also to times that already
+    /// carry their own timezone.
+    #[serde(default)]
+    pub seek_offset: Option<String>,
+    /// Timezone of catch-up times that do **not** carry one, used when the
+    /// player's `User-Agent` has no `TZ/` marker. Accepts `UTC`, `UTC+8`,
+    /// `UTC-5`, `UTC+5:30`. `None` (default) = UTC, i.e. no conversion.
+    #[serde(default)]
+    pub default_timezone: Option<String>,
     #[serde(default)]
     pub local_rolling: LocalRollingSettings,
     #[serde(default)]
@@ -373,6 +396,9 @@ impl Default for TimeshiftSettings {
         Self {
             enabled: true,
             default_mode: "local_rolling".to_string(),
+            seek_name: None,
+            seek_offset: None,
+            default_timezone: None,
             local_rolling: LocalRollingSettings::default(),
             http_template: HttpTemplateSettings::default(),
         }

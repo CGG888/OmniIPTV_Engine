@@ -16,7 +16,7 @@ use std::sync::Arc;
 use tokio::sync::RwLock;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tracing::{info, warn, error};
-use chrono::{DateTime, FixedOffset, Datelike, Timelike};
+use chrono::{DateTime, FixedOffset, Datelike, NaiveDate, Timelike};
 
 /// Timeshift mode configuration
 #[derive(Debug, Clone)]
@@ -88,9 +88,13 @@ pub fn parse_playseek(playseek: &str) -> Option<(DateTime<FixedOffset>, DateTime
         let min: u32 = s[10..12].parse().ok()?;
         let sec: u32 = s[12..14].parse().ok()?;
 
-        chrono::NaiveDate::from_ymd_opt(year, month, day)
+        // The operator's catch-up time is a *local* wall clock (China time):
+        // attaching it to +08:00 keeps the digits as written. Treating it as
+        // UTC and converting to +08:00 (the previous behaviour) shifted every
+        // replay window by 8 hours.
+        NaiveDate::from_ymd_opt(year, month, day)
             .and_then(|d| d.and_hms_opt(hour, min, sec))
-            .map(|dt| dt.and_utc().with_timezone(&china_tz))
+            .and_then(|dt| dt.and_local_timezone(china_tz).single())
     };
 
     Some((parse_ts(parts[0])?, parse_ts(parts[1])?))

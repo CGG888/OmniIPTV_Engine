@@ -29,6 +29,7 @@ use omni_core_network::{
 
 use super::state::AppState;
 use crate::upstream;
+use crate::seek;
 use super::m3u_exporter::{parse_m3u, ParsedM3uEntry};
 use super::web_assets;
 use super::config_file;
@@ -1160,6 +1161,7 @@ pub async fn rtsp_proxy(
     State(state): State<Arc<AppState>>,
     Path(addr): Path<String>,
     RawQuery(raw_query): RawQuery,
+    headers: HeaderMap,
 ) -> Result<axum::response::Response, ApiResponse<Value>> {
     // Parse RTSP address: "host:port[/path]".
     let (host_port, rtsp_path) = if let Some(pos) = addr.find('/') {
@@ -1178,9 +1180,10 @@ pub async fn rtsp_proxy(
         .parse()
         .map_err(|_| ApiResponse::<Value>::error_with_status(StatusCode::BAD_REQUEST, "Invalid port"))?;
 
-    // Build the upstream URL: path (may be empty) + the caller's query as-is.
+    // Build the upstream URL: path (may be empty) + the caller's query with the
+    // catch-up time rewritten (`[timeshift]`) when one is present.
     let path = rtsp_path.unwrap_or("");
-    let query = raw_query.map(|q| format!("?{}", q)).unwrap_or_default();
+    let query = upstream_query(raw_query.as_deref(), &state, &headers);
     let url = if path.is_empty() {
         format!("rtsp://{}:{}{}", host, port, query)
     } else {
@@ -1365,6 +1368,45 @@ fn stream_rtsp_interleaved(
     }))
 }
 
+/// Catch-up (`[timeshift]`) rewrite settings of the running engine.
+fn seek_config(state: &AppState) -> seek::SeekConfig<'_> {
+    let t = &state.settings.timeshift;
+    seek::SeekConfig {
+        enabled: t.enabled,
+        name: t.seek_name.as_deref(),
+        offset: t.seek_offset.as_deref(),
+        default_timezone: t.default_timezone.as_deref(),
+    }
+}
+
+/// The query string to put on the upstream URL (leading `?` included, empty
+/// when the caller sent none).
+///
+/// This is where catch-up times are handled (M1-13…16): the `playseek`/`tvdr`
+/// value is re-framed for the configured zone and shifted by the configured
+/// offset. When nothing has to change the caller's query is passed through
+/// byte-for-byte (T-09: a signed URL must survive the relay).
+fn upstream_query(raw_query: Option<&str>, state: &AppState, headers: &HeaderMap) -> String {
+    let Some(query) = raw_query else {
+        return String::new();
+    };
+    let user_agent = headers.get("user-agent").and_then(|v| v.to_str().ok());
+    match seek::rewrite_query(query, &seek_config(state), user_agent) {
+        Some(rewrite) => {
+            // debug, not info: an HLS catch-up replays the query on every
+            // segment request.
+            tracing::debug!(
+                "catch-up seek rewritten {}={} -> {}",
+                rewrite.parameter,
+                rewrite.from,
+                rewrite.to
+            );
+            format!("?{}", rewrite.query)
+        }
+        None => format!("?{}", query),
+    }
+}
+
 /// Header names the `/http/*` relay must never forward upstream.
 ///
 /// `host` is replaced by the upstream authority; the hop-by-hop headers describe
@@ -1491,7 +1533,8 @@ pub async fn http_proxy(
     let path = http_path
         .map(|p| format!("/{}", p))
         .unwrap_or_else(|| "/".to_string());
-    let query = raw_query.map(|q| format!("?{}", q)).unwrap_or_default();
+    // Catch-up times are re-framed/shifted here when `[timeshift]` asks for it.
+    let query = upstream_query(raw_query.as_deref(), &state, &headers);
     let path_query = format!("{}{}", path, query);
 
     tracing::info!("HTTP proxy {}:{}{}", host, port, path_query);

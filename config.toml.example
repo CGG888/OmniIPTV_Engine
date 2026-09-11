@@ -102,14 +102,35 @@ fec_matrix_cols = 20
 fec_window_ms = 30
 
 [timeshift]
-# NOTE（整节未接线）：TimeshiftRouter / LocalRollingRecorder 已入库但未接入
-# 任何 HTTP/拉流/回看入口，构造后无调用点。修改 enabled / default_mode /
-# 子节参数不会改变行为。local_rolling 的 max_storage_gb 不在配置中（硬编码
-# 20GB）；route_local_rolling 忽略 storage_path 硬编码
-# /mnt/nvme_ssd/timeshift；rtsp_bridge 模式无 rtsp_url 可配（必然不可用）。
+# NOTE（本小节一半已接线、一半没有）：
+# ① **已接线（M1-13…16）**：回看时移参数处理——/http/* 与 /rtsp/* 在转发上游
+#    之前会把播放器 query 里的回看时间值按下面的 seek_name / seek_offset /
+#    default_timezone 重写。**三者都不配置时是字节级原样透传**（默认即零行为
+#    变化，签名 URL 不受影响）。
+# ② **未接线**：TimeshiftRouter / LocalRollingRecorder（default_mode 与两个子节）
+#    仍未接入任何取流入口，改这些值不改变行为；local_rolling 的 max_storage_gb
+#    不在配置中（硬编码 20GB）；route_local_rolling 忽略 storage_path 硬编码
+#    /mnt/nvme_ssd/timeshift；rtsp_bridge 模式无 rtsp_url 可配（必然不可用）。
 # Timeshift/replay settings
 enabled = true
 default_mode = "local_rolling"  # http_template, rtsp_bridge, local_rolling
+
+# ---- 回看时移参数（已接线；需重启生效）------------------------------------
+# seek_name（可选）：播放器 query 中回看时间参数的名称。
+#   留空 = 自动识别：playseek 优先，其次 tvdr（大小写不敏感，整名匹配）。
+# seek_offset（可选）：转发前给时间值叠加的秒数，可负。
+#   单值 = 起止同时平移；"a,b" = 分别作用于起始与结束时间。
+#   **总是叠加**——即使时间自带时区（Z / GMT / ±HH:MM）也照加。
+# default_timezone（可选）：播放器 User-Agent 里没有 TZ/ 标记时，用于解释
+#   **不自带时区**的时间值（如 20240101120000）。支持 UTC、UTC+8、UTC-5、UTC+5:30。
+#   留空 = UTC（不转换，等价于原样透传）。
+# 语义提醒：不自带时区的时间值按 default_timezone 解释后**以 UTC 形式转发**，
+#   所以 default_timezone = "UTC+8" 会把 20240101120000 转发成 20240101040000。
+#   中国运营商回看 URL 一般就吃本地时间，此时**保持留空**（原样透传）才是对的；
+#   只有当运营商侧要 UTC、而播放器发的是本地时间时才设置本项。
+# seek_name = "playseek"
+# seek_offset = "0"
+# default_timezone = "UTC+8"
 
 [timeshift.local_rolling]
 storage_path = "/mnt/nvme_ssd/timeshift"

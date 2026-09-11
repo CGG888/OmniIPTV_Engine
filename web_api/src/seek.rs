@@ -1,0 +1,846 @@
+//! Catch-up ("timeshift") seek handling for the unicast proxy path.
+//!
+//! An IPTV catch-up request carries the time window in a query parameter —
+//! `playseek` (most operators) or `tvdr` — e.g.
+//! `/http/10.0.0.1:8080/ch1?playseek=20240101120000-20240101130000`. Before the
+//! query is forwarded upstream this module
+//!
+//! 1. finds that parameter (`[timeshift] seek_name`, else `playseek` then
+//!    `tvdr`, case-insensitive, whole-name match),
+//! 2. interprets the time value (`[timeshift] default_timezone`, else the
+//!    client's `User-Agent: … TZ/UTC+8 …` marker, else UTC),
+//! 3. shifts it by `[timeshift] seek_offset` (or the `seek_offset` query
+//!    parameter, which wins) — a single value moves both bounds, `a,b` moves
+//!    the begin and the end separately,
+//! 4. and writes the result back **in the input's own format**.
+//!
+//! The parameter keeps its position in the query and every other parameter is
+//! left byte-for-byte alone. **When nothing has to change** (no timezone, no
+//! offset, no engine-only parameter to strip) the query is returned untouched —
+//! the T-09 promise that a signed URL survives the relay also holds for
+//! catch-up URLs. The engine-only `seek_name` / `seek_offset` parameters are
+//! removed from the forwarded query.
+//!
+//! Format table (all of them are recognised, and re-emitted the same way):
+//!
+//! | input                          | carries its own zone | forwarded as            |
+//! |--------------------------------|----------------------|-------------------------|
+//! | `1704096000` (≤10 digits)      | yes (UTC)            | digits + offset         |
+//! | `20240101120000`               | no                   | digits, UTC-framed      |
+//! | `20240101120000GMT`            | yes (UTC)            | digits + offset, `GMT`  |
+//! | `20240101T120000`              | no                   | same shape, UTC-framed  |
+//! | `20240101T120000Z`             | yes (UTC)            | same shape + offset     |
+//! | `20240101T200000+08:00`        | yes                  | same shape + offset     |
+//! | `2024-01-01T12:00:00`          | no                   | same shape, UTC-framed  |
+//! | `2024-01-01T12:00:00Z`         | yes                  | same shape + offset     |
+//! | `2024-01-01T12:00:00.123Z`     | yes                  | same shape + offset     |
+//!
+//! "UTC-framed" means a value without a zone marker is forwarded as UTC, i.e.
+//! `default_timezone = "UTC+8"` reads `20240101120000` as 12:00 Beijing and
+//! forwards `20240101040000`. With the default (no timezone configured) the
+//! framing is UTC → the value is forwarded unchanged. Values that carry their
+//! own zone are never re-framed: only `seek_offset` moves them.
+//!
+//! Reference: rtp2httpd `src/timezone.c` (`timezone_convert_time_with_offset`),
+//! `src/service.c` (`service_extract_seek_params`, `find_seek_range_separator`,
+//! `service_convert_seek_value`). Deliberate deviations, all of them on the
+//! safe side — a value we do not fully understand is forwarded untouched:
+//!
+//! * the value is rewritten **in place** (rtp2httpd strips it and appends it at
+//!   the end of the query), and every other pair keeps its original bytes;
+//! * a zone suffix is echoed back exactly as it arrived (`+0800` is not
+//!   normalised to `+08:00`), so a signed URL cannot be invalidated;
+//! * zone specs may carry minutes (`UTC+5:30`); rtp2httpd truncates them to
+//!   whole hours;
+//! * calendar fields are validated strictly (`20240231120000` is rejected
+//!   instead of being normalised to `20240302`) and leap second `:60` is not
+//!   accepted;
+//! * a rewritten value is emitted decoded (time values only use
+//!   `[0-9]`, `T`, `Z`, `:`, `+`, `-`, so re-encoding is unnecessary — the
+//!   reference implementation appends it raw as well);
+//! * an empty or unparseable value is left alone instead of being dropped.
+
+use chrono::{Datelike, NaiveDate, NaiveDateTime, Timelike};
+
+/// Parameter names probed when `[timeshift] seek_name` is not configured.
+const DEFAULT_SEEK_NAMES: [&str; 2] = ["playseek", "tvdr"];
+
+/// Engine-only query parameters: they configure *this* rewrite and must never
+/// reach the operator.
+const ENGINE_PARAMS: [&str; 2] = ["seek_name", "seek_offset"];
+
+/// Largest `|UTC offset|` accepted by [`parse_utc_offset`] (hours).
+const MAX_TZ_HOURS: i64 = 14;
+
+/// Longest value we are willing to touch (real catch-up values are ≤ 40 chars).
+const MAX_VALUE_LEN: usize = 128;
+
+/// `[timeshift]` the rewrite needs, borrowed from the live settings.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct SeekConfig<'a> {
+    /// `[timeshift] enabled` — `false` disables the whole rewrite.
+    pub enabled: bool,
+    /// `[timeshift] seek_name` (explicit parameter name).
+    pub name: Option<&'a str>,
+    /// `[timeshift] seek_offset` (`"0"`, `"-30"`, `"12,-12"`).
+    pub offset: Option<&'a str>,
+    /// `[timeshift] default_timezone` (`"UTC+8"`).
+    pub default_timezone: Option<&'a str>,
+}
+
+/// How a recognised time value has to be written back.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum TimeShape {
+    /// All-digit Unix timestamp (seconds).
+    Unix,
+    /// `yyyyMMddHHmmss`.
+    Compact,
+    /// `yyyyMMddHHmmssGMT` (self-contained UTC marker).
+    CompactGmt,
+    /// `yyyyMMddTHHMMSS` plus an optional `Z` / `±HH:MM` suffix.
+    BasicIso { suffix: String },
+    /// `yyyy-MM-ddTHH:MM:SS` plus optional `.mmm` and `Z` / `±HH:MM`.
+    FullIso {
+        millis: Option<u32>,
+        suffix: String,
+    },
+}
+
+/// A parsed time value: the wall-clock reading plus the shape it came in.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct TimeValue {
+    /// Seconds of the reading (no zone applied).
+    base: i64,
+    shape: TimeShape,
+}
+
+impl TimeShape {
+    /// Does the value carry its own zone marker?
+    fn carries_zone(&self) -> bool {
+        match self {
+            TimeShape::Unix | TimeShape::CompactGmt => true,
+            TimeShape::BasicIso { suffix } | TimeShape::FullIso { suffix, .. } => !suffix.is_empty(),
+            TimeShape::Compact => false,
+        }
+    }
+}
+
+/// The two bounds of a catch-up window (`end` is `None` for an open range).
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct SeekValue {
+    begin: TimeValue,
+    end: Option<TimeValue>,
+    /// Input ended with `-` (open range): keep the trailing separator.
+    trailing_separator: bool,
+}
+
+/// Result of a successful rewrite.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Rewrite {
+    /// The new query string, without the leading `?`.
+    pub query: String,
+    /// Parameter name that was rewritten.
+    pub parameter: String,
+    /// Original (decoded) value.
+    pub from: String,
+    /// Forwarded value.
+    pub to: String,
+}
+
+/// Rewrite the catch-up time in `query` (leading `?` optional).
+///
+/// Returns `None` when the query must be forwarded unchanged: rewriting is
+/// disabled, no catch-up parameter and no engine-only parameter is present, the
+/// value is not a recognised time, or the rewrite would be a no-op.
+pub fn rewrite_query(query: &str, cfg: &SeekConfig<'_>, user_agent: Option<&str>) -> Option<Rewrite> {
+    if !cfg.enabled {
+        return None;
+    }
+    let query = query.strip_prefix('?').unwrap_or(query);
+    if query.is_empty() {
+        return None;
+    }
+
+    let params = split_params(query);
+
+    // Engine-only overrides win over the configured values.
+    let url_offset = param_value(&params, "seek_offset");
+    let url_name = param_value(&params, "seek_name");
+    let strip_engine_params = params
+        .iter()
+        .any(|p| ENGINE_PARAMS.iter().any(|n| p.key.eq_ignore_ascii_case(n)));
+
+    let (name_idx, name, value) = find_seek_param(&params, url_name.as_deref().or(cfg.name))?;
+    let seek = parse_value(&value)?;
+
+    let tz = user_agent
+        .and_then(parse_tz_from_user_agent)
+        .or_else(|| cfg.default_timezone.and_then(parse_utc_offset))
+        .unwrap_or(0);
+    let (begin_offset, end_offset) = parse_seek_offset(url_offset.as_deref().or(cfg.offset));
+
+    let converted = convert_value(&seek, tz, begin_offset, end_offset);
+
+    if converted == value && !strip_engine_params {
+        return None; // nothing to change: keep the client's bytes
+    }
+
+    let mut out: Vec<String> = Vec::with_capacity(params.len() + 1);
+    for (i, param) in params.iter().enumerate() {
+        if ENGINE_PARAMS.iter().any(|n| param.key.eq_ignore_ascii_case(n)) {
+            continue;
+        }
+        if i == name_idx {
+            out.push(format!("{}={}", param.key, converted));
+        } else {
+            out.push(param.raw.clone());
+        }
+    }
+    Some(Rewrite {
+        query: out.join("&"),
+        parameter: name,
+        from: value,
+        to: converted,
+    })
+}
+
+/// One `key=value` pair of a query string: the decoded parts plus the original
+/// text, so untouched pairs are forwarded byte-for-byte.
+#[derive(Debug, Clone)]
+struct Param {
+    key: String,
+    value: String,
+    raw: String,
+}
+
+/// Split a query string into pairs. A pair without `=` keeps an empty value but
+/// still round-trips through `raw`.
+fn split_params(query: &str) -> Vec<Param> {
+    query
+        .split('&')
+        .filter(|s| !s.is_empty())
+        .map(|pair| match pair.split_once('=') {
+            Some((k, v)) => Param {
+                key: k.to_string(),
+                value: v.to_string(),
+                raw: pair.to_string(),
+            },
+            None => Param {
+                key: pair.to_string(),
+                value: String::new(),
+                raw: pair.to_string(),
+            },
+        })
+        .collect()
+}
+
+/// Raw value of the first `name=` pair (case-insensitive).
+fn param_value(params: &[Param], name: &str) -> Option<String> {
+    params
+        .iter()
+        .find(|p| p.key.eq_ignore_ascii_case(name))
+        .map(|p| p.value.clone())
+}
+
+/// Locate the catch-up parameter: `(index, name, decoded value)`.
+///
+/// `playseek` is probed before `tvdr` when no name is configured. Within one
+/// name the first occurrence whose value decodes and parses wins, so a leftover
+/// template placeholder (`${(b)YmdHMS}`) never shadows a real value.
+fn find_seek_param(params: &[Param], configured: Option<&str>) -> Option<(usize, String, String)> {
+    let configured = configured.map(str::trim).filter(|n| !n.is_empty());
+    let names: Vec<&str> = match configured {
+        Some(name) => vec![name],
+        None => DEFAULT_SEEK_NAMES.to_vec(),
+    };
+    for name in names {
+        let mut fallback: Option<(usize, String, String)> = None;
+        for (idx, param) in params.iter().enumerate() {
+            if !param.key.eq_ignore_ascii_case(name) {
+                continue;
+            }
+            let Some(value) = percent_decode(&param.value) else {
+                continue;
+            };
+            if value.len() > MAX_VALUE_LEN {
+                continue;
+            }
+            let hit = (idx, param.key.clone(), value.clone());
+            if parse_value(&value).is_some() {
+                return Some(hit);
+            }
+            if fallback.is_none() && !value.contains('{') && !value.contains('}') {
+                fallback = Some(hit);
+            }
+        }
+        if fallback.is_some() {
+            return fallback;
+        }
+    }
+    None
+}
+
+/// Percent-decode a query value. `+` is left as-is: catch-up values use it as
+/// the sign of a UTC offset (`+08:00`), never as a space.
+fn percent_decode(raw: &str) -> Option<String> {
+    if !raw.contains('%') {
+        return Some(raw.to_string());
+    }
+    let bytes = raw.as_bytes();
+    let mut out: Vec<u8> = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' {
+            if i + 2 >= bytes.len() {
+                return None;
+            }
+            let hi = (bytes[i + 1] as char).to_digit(16)?;
+            let lo = (bytes[i + 2] as char).to_digit(16)?;
+            out.push((hi * 16 + lo) as u8);
+            i += 3;
+        } else {
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8(out).ok()
+}
+
+/// Parse `UTC`, `UTC+8`, `UTC-5`, `UTC+5:30` into seconds east of UTC.
+pub fn parse_utc_offset(spec: &str) -> Option<i32> {
+    let spec = spec.trim();
+    let rest = spec.strip_prefix("UTC").or_else(|| spec.strip_prefix("utc"))?;
+    if rest.is_empty() {
+        return Some(0);
+    }
+    let mut chars = rest.chars();
+    let sign = match chars.next()? {
+        '+' => 1i64,
+        '-' => -1i64,
+        _ => return None,
+    };
+    let body = chars.as_str();
+    let (hours, minutes) = match body.split_once(':') {
+        Some((h, m)) => (h, m),
+        None => (body, "0"),
+    };
+    let hours: i64 = hours.parse().ok()?;
+    let minutes: i64 = minutes.parse().ok()?;
+    if minutes > 59 {
+        return None;
+    }
+    let total = hours * 3600 + minutes * 60;
+    if total > MAX_TZ_HOURS * 3600 {
+        return None;
+    }
+    Some((sign * total) as i32)
+}
+
+/// Timezone declared by the client as a `TZ/UTC+8` marker inside its
+/// `User-Agent` (first marker wins, like rtp2httpd).
+pub fn parse_tz_from_user_agent(user_agent: &str) -> Option<i32> {
+    let marker = user_agent.find("TZ/")? + 3;
+    let tail = &user_agent[marker..];
+    // The offset spec ends at the first character that cannot belong to it.
+    let end = tail
+        .find(|c: char| !(c.is_ascii_digit() || c == '+' || c == '-' || c == ':'))
+        .unwrap_or(tail.len());
+    parse_utc_offset(&tail[..end])
+}
+
+/// Parse `a` or `a,b` into `(begin, end)` second offsets.
+fn parse_seek_offset(spec: Option<&str>) -> (i64, i64) {
+    let Some(spec) = spec.map(str::trim).filter(|s| !s.is_empty()) else {
+        return (0, 0);
+    };
+    match spec.split_once(',') {
+        Some((a, b)) => (
+            a.trim().parse().unwrap_or(0),
+            b.trim().parse().unwrap_or(0),
+        ),
+        None => {
+            let v = spec.parse().unwrap_or(0);
+            (v, v)
+        }
+    }
+}
+
+/// Split `begin[-end]` and parse both bounds.
+fn parse_value(value: &str) -> Option<SeekValue> {
+    let value = value.trim();
+    if value.is_empty() {
+        return None;
+    }
+    if let Some(begin) = parse_time(value) {
+        return Some(SeekValue {
+            begin,
+            end: None,
+            trailing_separator: false,
+        });
+    }
+    // A `-` inside `2024-01-01T…` or `-05:00` is not a range separator: the
+    // candidate before it must itself be a time *and* the rest must be one too.
+    for (idx, _) in value.match_indices('-') {
+        let (head, tail) = (&value[..idx], &value[idx + 1..]);
+        let Some(begin) = parse_time(head) else {
+            continue;
+        };
+        if tail.is_empty() {
+            return Some(SeekValue {
+                begin,
+                end: None,
+                trailing_separator: true,
+            });
+        }
+        if let Some(end) = parse_time(tail) {
+            return Some(SeekValue {
+                begin,
+                end: Some(end),
+                trailing_separator: false,
+            });
+        }
+    }
+    None
+}
+
+/// Rewrite both bounds, keeping the input's separators.
+fn convert_value(value: &SeekValue, tz: i32, begin_offset: i64, end_offset: i64) -> String {
+    let begin = value.begin.to_upstream(tz, begin_offset);
+    match &value.end {
+        Some(end) => format!("{}-{}", begin, end.to_upstream(tz, end_offset)),
+        None if value.trailing_separator => format!("{}-", begin),
+        None => begin,
+    }
+}
+
+impl TimeValue {
+    /// Apply the timezone/offset rules of the format table and render the value
+    /// back in its own shape.
+    fn to_upstream(&self, tz: i32, offset: i64) -> String {
+        // A value that carries its own zone marker is never re-framed — only
+        // the per-request offset moves it. Everything else is interpreted in
+        // `tz` and forwarded in the UTC frame (tz == 0 => unchanged).
+        let shifted = if self.shape.carries_zone() {
+            self.base + offset
+        } else {
+            self.base - tz as i64 + offset
+        };
+        render(shifted, &self.shape)
+    }
+}
+
+/// Render seconds-since-epoch in the shape the value arrived in.
+fn render(secs: i64, shape: &TimeShape) -> String {
+    let Some(dt) = chrono::DateTime::from_timestamp(secs, 0).map(|d| d.naive_utc()) else {
+        // Out of chrono's range: give back the raw seconds rather than
+        // corrupting the value.
+        return secs.to_string();
+    };
+    match shape {
+        TimeShape::Unix => secs.to_string(),
+        TimeShape::Compact => dt.format("%Y%m%d%H%M%S").to_string(),
+        TimeShape::CompactGmt => format!("{}GMT", dt.format("%Y%m%d%H%M%S")),
+        TimeShape::BasicIso { suffix } => {
+            format!("{}T{}{}", dt.format("%Y%m%d"), dt.format("%H%M%S"), suffix)
+        }
+        TimeShape::FullIso { millis, suffix } => {
+            let base = format!(
+                "{}-{:02}-{:02}T{:02}:{:02}:{:02}",
+                dt.year(),
+                dt.month(),
+                dt.day(),
+                dt.hour(),
+                dt.minute(),
+                dt.second()
+            );
+            match millis {
+                Some(ms) => format!("{}.{:03}{}", base, ms, suffix),
+                None => format!("{}{}", base, suffix),
+            }
+        }
+    }
+}
+
+/// Recognise one time value (see the format table in the module docs).
+fn parse_time(input: &str) -> Option<TimeValue> {
+    let s = input.trim();
+    // Every accepted format is pure ASCII; the byte-index slicing below relies
+    // on that (`split_at` would panic on a multi-byte boundary).
+    if s.is_empty() || !s.is_ascii() {
+        return None;
+    }
+
+    // Unix timestamp: at most 10 digits.
+    if s.len() <= 10 && s.bytes().all(|b| b.is_ascii_digit()) {
+        return Some(TimeValue {
+            base: s.parse().ok()?,
+            shape: TimeShape::Unix,
+        });
+    }
+
+    // yyyyMMddHHmmss [+ GMT]
+    if s.len() == 17 && s.ends_with("GMT") {
+        let value = parse_compact(&s[..14])?;
+        return Some(TimeValue {
+            base: value,
+            shape: TimeShape::CompactGmt,
+        });
+    }
+    if s.len() == 14 {
+        return Some(TimeValue {
+            base: parse_compact(s)?,
+            shape: TimeShape::Compact,
+        });
+    }
+
+    // yyyyMMddTHHMMSS[Z|±HH:MM]
+    if s.len() >= 15 && s.as_bytes().get(8) == Some(&b'T') {
+        let (date, rest) = s.split_at(8);
+        let (time, suffix) = split_suffix(&rest[1..])?;
+        if time.len() != 6 || !time.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        let compact = format!("{}{}", date, time);
+        return Some(TimeValue {
+            base: parse_compact(&compact)?,
+            shape: TimeShape::BasicIso { suffix },
+        });
+    }
+
+    // yyyy-MM-ddTHH:MM:SS[.mmm][Z|±HH:MM]
+    if s.len() >= 19 && s.as_bytes().get(10) == Some(&b'T') {
+        let (head, tail) = s.split_at(19);
+        let (millis, suffix) = split_millis_suffix(tail)?;
+        let naive = NaiveDateTime::parse_from_str(head, "%Y-%m-%dT%H:%M:%S").ok()?;
+        return Some(TimeValue {
+            base: naive.and_utc().timestamp(),
+            shape: TimeShape::FullIso { millis, suffix },
+        });
+    }
+
+    None
+}
+
+/// `yyyyMMddHHmmss` → seconds (validating the calendar fields).
+fn parse_compact(s: &str) -> Option<i64> {
+    if s.len() != 14 || !s.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let year: i32 = s[0..4].parse().ok()?;
+    let month: u32 = s[4..6].parse().ok()?;
+    let day: u32 = s[6..8].parse().ok()?;
+    let hour: u32 = s[8..10].parse().ok()?;
+    let minute: u32 = s[10..12].parse().ok()?;
+    let second: u32 = s[12..14].parse().ok()?;
+    if !(1900..=9999).contains(&year) || hour > 23 || minute > 59 || second > 59 {
+        return None;
+    }
+    let date = NaiveDate::from_ymd_opt(year, month, day)?;
+    let time = chrono::NaiveTime::from_hms_opt(hour, minute, second)?;
+    Some(date.and_time(time).and_utc().timestamp())
+}
+
+/// Split a trailing `Z` / `±HH:MM` / `±HHMM` off a compact time.
+fn split_suffix(rest: &str) -> Option<(String, String)> {
+    if rest.len() < 6 {
+        return None;
+    }
+    let (time, suffix) = rest.split_at(6);
+    if check_suffix(suffix) {
+        Some((time.to_string(), suffix.to_string()))
+    } else {
+        None
+    }
+}
+
+/// Split `.mmm` and a `Z` / `±HH:MM` suffix off a full ISO time.
+fn split_millis_suffix(rest: &str) -> Option<(Option<u32>, String)> {
+    let (millis, rest) = if let Some(after_dot) = rest.strip_prefix('.') {
+        let digits: String = after_dot.chars().take_while(|c| c.is_ascii_digit()).collect();
+        if digits.is_empty() || digits.len() > 3 {
+            return None;
+        }
+        let mut ms: u32 = digits.parse().ok()?;
+        for _ in digits.len()..3 {
+            ms *= 10;
+        }
+        (Some(ms), &after_dot[digits.len()..])
+    } else {
+        (None, rest)
+    };
+    if check_suffix(rest) {
+        Some((millis, rest.to_string()))
+    } else {
+        None
+    }
+}
+
+/// Empty, `Z`, `±HH:MM` or `±HHMM`.
+fn check_suffix(suffix: &str) -> bool {
+    if suffix.is_empty() || suffix.eq_ignore_ascii_case("Z") {
+        return true;
+    }
+    let bytes = suffix.as_bytes();
+    if (bytes[0] != b'+' && bytes[0] != b'-') || (bytes.len() != 5 && bytes.len() != 6) {
+        return false;
+    }
+    let digits = &suffix[1..];
+    let (h, m) = match digits.len() {
+        4 => (&digits[..2], &digits[2..]),
+        5 if digits.as_bytes()[2] == b':' => (&digits[..2], &digits[3..]),
+        _ => return false,
+    };
+    let (Ok(h), Ok(m)) = (h.parse::<u32>(), m.parse::<u32>()) else {
+        return false;
+    };
+    h <= MAX_TZ_HOURS as u32 && m <= 59
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn cfg<'a>() -> SeekConfig<'a> {
+        SeekConfig {
+            enabled: true,
+            ..Default::default()
+        }
+    }
+
+    fn rewritten(query: &str, cfg: &SeekConfig<'_>, ua: Option<&str>) -> String {
+        rewrite_query(query, cfg, ua)
+            .map(|r| r.query)
+            .unwrap_or_else(|| query.strip_prefix('?').unwrap_or(query).to_string())
+    }
+
+    #[test]
+    fn untouched_without_config() {
+        // No timezone, no offset: the value is forwarded byte-for-byte.
+        let q = "playseek=20240101120000-20240101130000&x=1";
+        assert!(rewrite_query(q, &cfg(), None).is_none());
+        assert_eq!(rewritten(q, &cfg(), None), q);
+    }
+
+    /// A config whose offset makes every rewrite visible in the output.
+    fn cfg_offset(offset: &'static str) -> SeekConfig<'static> {
+        SeekConfig {
+            enabled: true,
+            offset: Some(offset),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn collects_tvdr_after_playseek() {
+        let q = "tvdr=20240101120000&foo=bar";
+        let out = rewrite_query(q, &cfg_offset("60"), None).unwrap();
+        assert_eq!(out.parameter, "tvdr");
+        assert_eq!(out.to, "20240101120100");
+        assert_eq!(out.query, "tvdr=20240101120100&foo=bar");
+    }
+
+    #[test]
+    fn playseek_wins_over_tvdr() {
+        let q = "tvdr=20240101120000&playseek=20240101130000";
+        let out = rewrite_query(q, &cfg_offset("60"), None).unwrap();
+        assert_eq!(out.parameter, "playseek");
+        assert_eq!(out.query, "tvdr=20240101120000&playseek=20240101130100");
+    }
+
+    #[test]
+    fn substring_of_another_parameter_is_ignored() {
+        assert!(rewrite_query("myplayseek=20240101120000", &cfg_offset("60"), None).is_none());
+    }
+
+    #[test]
+    fn configured_name_wins() {
+        let cfg = SeekConfig {
+            name: Some("custom"),
+            ..cfg_offset("60")
+        };
+        let out = rewrite_query("custom=1704096000&playseek=20240101120000", &cfg, None).unwrap();
+        assert_eq!(out.parameter, "custom");
+        assert_eq!(out.query, "custom=1704096060&playseek=20240101120000");
+    }
+
+    #[test]
+    fn placeholder_value_falls_back_to_a_real_one() {
+        let q = "playseek=${(b)YmdHMS}&playseek=20240101120000";
+        let out = rewrite_query(q, &cfg_offset("60"), None).unwrap();
+        assert_eq!(out.from, "20240101120000");
+        assert_eq!(out.query, "playseek=${(b)YmdHMS}&playseek=20240101120100");
+    }
+
+    #[test]
+    fn timezone_frames_zoneless_values() {
+        let cfg = SeekConfig {
+            default_timezone: Some("UTC+8"),
+            ..cfg()
+        };
+        let out = rewrite_query("playseek=20240101120000", &cfg, None).unwrap();
+        assert_eq!(out.to, "20240101040000");
+        // ...and the range keeps both bounds, in place.
+        let out = rewrite_query("a=1&playseek=20240101120000-20240101130000&b=2", &cfg, None).unwrap();
+        assert_eq!(out.query, "a=1&playseek=20240101040000-20240101050000&b=2");
+    }
+
+    #[test]
+    fn user_agent_timezone_beats_the_default() {
+        let cfg = SeekConfig {
+            default_timezone: Some("UTC+8"),
+            ..cfg()
+        };
+        let out = rewrite_query("playseek=20240101120000", &cfg, Some("VLC/3 TZ/UTC+1")).unwrap();
+        assert_eq!(out.to, "20240101110000");
+    }
+
+    #[test]
+    fn self_contained_zones_are_only_shifted() {
+        let cfg = SeekConfig {
+            default_timezone: Some("UTC+8"),
+            ..cfg()
+        };
+        for value in [
+            "1704096000",
+            "20240101120000GMT",
+            "20240101T120000Z",
+            "20240101T200000+08:00",
+            "2024-01-01T12:00:00Z",
+            "2024-01-01T12:00:00.123Z",
+        ] {
+            let q = format!("playseek={}", value);
+            assert!(
+                rewrite_query(&q, &cfg, None).is_none(),
+                "{value} must not be re-framed"
+            );
+        }
+    }
+
+    #[test]
+    fn offset_always_applies_and_keeps_the_shape() {
+        let cfg = SeekConfig {
+            offset: Some("3600"),
+            default_timezone: Some("UTC+8"),
+            ..cfg()
+        };
+        let out = rewrite_query("playseek=20240101120000-20240101130000", &cfg, None).unwrap();
+        assert_eq!(out.to, "20240101050000-20240101060000");
+        let out = rewrite_query("playseek=20240101T120000Z", &cfg, None).unwrap();
+        assert_eq!(out.to, "20240101T130000Z");
+        let out = rewrite_query("playseek=1704096000", &cfg, None).unwrap();
+        assert_eq!(out.to, "1704099600");
+        let out = rewrite_query("playseek=20240101120000GMT", &cfg, None).unwrap();
+        assert_eq!(out.to, "20240101130000GMT");
+    }
+
+    #[test]
+    fn separate_begin_and_end_offsets() {
+        let cfg = SeekConfig {
+            offset: Some("12,-12"),
+            ..cfg()
+        };
+        let out = rewrite_query("playseek=20240101120000-20240101130000", &cfg, None).unwrap();
+        assert_eq!(out.to, "20240101120012-20240101125948");
+    }
+
+    #[test]
+    fn url_override_wins_and_is_stripped() {
+        let cfg = SeekConfig {
+            offset: Some("0"),
+            ..cfg()
+        };
+        let out = rewrite_query("playseek=20240101120000&seek_offset=-60&seek_name=playseek", &cfg, None).unwrap();
+        assert_eq!(out.query, "playseek=20240101115900");
+    }
+
+    #[test]
+    fn open_range_keeps_its_separator() {
+        let cfg = SeekConfig {
+            offset: Some("-30"),
+            ..cfg()
+        };
+        let out = rewrite_query("playseek=20240101120000-", &cfg, None).unwrap();
+        assert_eq!(out.to, "20240101115930-");
+    }
+
+    #[test]
+    fn iso_dates_with_dashes_split_at_the_right_dash() {
+        let cfg = SeekConfig {
+            offset: Some("0"),
+            default_timezone: Some("UTC+8"),
+            ..cfg()
+        };
+        let out = rewrite_query(
+            "playseek=2024-01-01T12:00:00-2024-01-01T13:00:00",
+            &cfg,
+            None,
+        )
+        .unwrap();
+        assert_eq!(out.to, "2024-01-01T04:00:00-2024-01-01T05:00:00");
+        // A negative offset suffix is not a range separator.
+        let out = rewrite_query("playseek=2024-01-01T12:00:00-05:00", &cfg, None).unwrap();
+        assert_eq!(out.to, "2024-01-01T04:00:00-05:00");
+    }
+
+    #[test]
+    fn percent_encoded_values_are_decoded_before_rewriting() {
+        let cfg = SeekConfig {
+            offset: Some("-60"),
+            ..cfg()
+        };
+        let out = rewrite_query("playseek=20240101120000%2D20240101130000", &cfg, None).unwrap();
+        assert_eq!(out.to, "20240101115900-20240101125900");
+    }
+
+    #[test]
+    fn garbage_is_left_alone() {
+        for q in [
+            "playseek=not-a-time",
+            "playseek=",
+            "playseek=2024010112000",
+            "foo=bar",
+        ] {
+            assert!(rewrite_query(q, &cfg(), None).is_none(), "{q} must pass through");
+        }
+    }
+
+    #[test]
+    fn disabled_config_is_transparent() {
+        let cfg = SeekConfig {
+            enabled: false,
+            offset: Some("60"),
+            ..Default::default()
+        };
+        assert!(rewrite_query("playseek=20240101120000", &cfg, None).is_none());
+    }
+
+    #[test]
+    fn timezone_spec_parsing() {
+        assert_eq!(parse_utc_offset("UTC"), Some(0));
+        assert_eq!(parse_utc_offset("UTC+8"), Some(8 * 3600));
+        assert_eq!(parse_utc_offset("UTC-5"), Some(-5 * 3600));
+        assert_eq!(parse_utc_offset("UTC+5:30"), Some(5 * 3600 + 1800));
+        assert_eq!(parse_utc_offset("UTC+15"), None);
+        assert_eq!(parse_utc_offset("GMT+8"), None);
+        assert_eq!(parse_tz_from_user_agent("VLC/3.0 TZ/UTC+8"), Some(8 * 3600));
+        assert_eq!(parse_tz_from_user_agent("VLC/3.0"), None);
+        assert_eq!(parse_tz_from_user_agent("Player TZ/UTC-3.5"), Some(-3 * 3600));
+    }
+
+    #[test]
+    fn rendering_mirrors_the_input_shape() {
+        let cases = [
+            ("20240101120000", "20240101120000"),
+            ("20240101120000GMT", "20240101120000GMT"),
+            ("20240101T120000", "20240101T120000"),
+            ("20240101T120000Z", "20240101T120000Z"),
+            ("20240101T120000+08:00", "20240101T120000+08:00"),
+            ("2024-01-01T12:00:00", "2024-01-01T12:00:00"),
+            ("2024-01-01T12:00:00.5", "2024-01-01T12:00:00.500"),
+        ];
+        for (input, expected) in cases {
+            let parsed = parse_time(input).unwrap_or_else(|| panic!("{input} must parse"));
+            assert_eq!(parsed.to_upstream(0, 0), expected, "input {input}");
+        }
+    }
+}
