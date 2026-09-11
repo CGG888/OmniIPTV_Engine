@@ -622,6 +622,10 @@ fn fcc_prelude(
     // packet (a longer window, see MEDIA_WAIT), then the sync notification.
     let mut deadline = started + fcc::SIGNALING_TIMEOUT;
     let mut awaiting_media = false;
+    /// When the last unicast media datagram was forwarded.
+    let mut last_media_at: Option<Instant> = None;
+    /// Why the unicast phase ended (for the summary line).
+    let mut end_reason = "phase deadline";
     let mut outcome = FccOutcome::Multicast;
 
     loop {
@@ -656,11 +660,39 @@ fn fcc_prelude(
             awaiting_media = true;
             deadline = Instant::now() + fcc::MEDIA_WAIT;
         }
+        // Burst finished? The unicast feed is finite: once it has caught up with
+        // the live edge the server stops pushing and waits for us to move to the
+        // multicast. The explicit FMT 4 notification does not always arrive, so a
+        // gap in the media means "switch now" — otherwise we sit here until the
+        // sync deadline while the player starves and disconnects.
+        if sess.state() == fcc::State::UnicastActive {
+            if let Some(last) = last_media_at {
+                if now.duration_since(last) >= fcc::BURST_END_GAP {
+                    end_reason = "burst ended";
+                    info!(
+                        "FCC {}:{} unicast burst ended ({} ms without media, {} packets) — \
+                         switching to multicast",
+                        mcast_ip,
+                        mcast_port,
+                        now.duration_since(last).as_millis(),
+                        sess.unicast_packets
+                    );
+                    break;
+                }
+            }
+        }
 
         let wait_ms = deadline
             .saturating_duration_since(now)
             .as_millis()
             .min(1000) as libc::c_int;
+        // While the burst is playing, never sleep past the burst-end gap: the
+        // poll timeout is the detection latency for "the server stopped".
+        let wait_ms = if sess.state() == fcc::State::UnicastActive {
+            wait_ms.min(fcc::BURST_END_GAP.as_millis() as libc::c_int)
+        } else {
+            wait_ms
+        };
         let mut fds = [
             libc::pollfd { fd: sess.fd(), events: libc::POLLIN, revents: 0 },
             libc::pollfd { fd: pipe_r, events: libc::POLLIN, revents: 0 },
@@ -765,6 +797,7 @@ fn fcc_prelude(
                     // Media is flowing: the remaining wait is for the sync
                     // notification (bounded), not for the request/media phases.
                     deadline = sync_deadline;
+                    last_media_at = Some(Instant::now());
                 }
                 fcc::Action::SwitchToMulticast => break,
                 fcc::Action::ResendRequest => {
@@ -783,6 +816,11 @@ fn fcc_prelude(
         }
         // The datagram loop breaks out on a switch; leave the outer loop too.
         if matches!(sess.state(), fcc::State::Multicast | fcc::State::Failed) {
+            end_reason = if sess.state() == fcc::State::Multicast {
+                "sync notification"
+            } else {
+                "server refused"
+            };
             info!(
                 "FCC {}:{} unicast phase over (state {:?}, {} packets, {:?})",
                 mcast_ip,
@@ -871,12 +909,13 @@ fn fcc_prelude(
     // which used to be silent and left the FCC outcome (how many packets
     // actually arrived) invisible in the field logs.
     info!(
-        "FCC {}:{} prelude ended as {:?} after {:?} ({} unicast packets / {} bytes, {} probes, \
+        "FCC {}:{} prelude ended as {:?} ({}) after {:?} ({} unicast packets / {} bytes, {} probes, \
          {} non-TS dropped, {} slower-node dropped, {} source switches [{}], media source {:?}, \
          state {:?}, peer {})",
         mcast_ip,
         mcast_port,
         outcome,
+        end_reason,
         started.elapsed(),
         sess.unicast_packets,
         sess.unicast_bytes,

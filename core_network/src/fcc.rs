@@ -54,6 +54,18 @@ pub const MEDIA_TIMEOUT: Duration = Duration::from_millis(1000);
 pub const MEDIA_WAIT: Duration = Duration::from_millis(1500);
 /// How often to re-poke the media port while waiting for the burst.
 pub const REPROBE_INTERVAL: Duration = Duration::from_millis(150);
+/// No-media gap that means "the burst is over, switch to multicast".
+///
+/// The FCC burst is **finite**: the server pushes from an I-frame up to the
+/// live edge (~2 s of content) and then stops, expecting the client to move to
+/// the multicast feed. The explicit FMT 4 sync notification does not always
+/// arrive (field log: state stayed `UnicastActive` until the player gave up
+/// after ~2 s, on every channel whose FCC request was accepted, while
+/// FCC-refused channels played for 22 s). The reference implementation has the
+/// same fallback (`FCC_TIMEOUT_UNICAST_SEC`); the burst packets arrive every
+/// fraction of a millisecond, so a gap an order of magnitude smaller than its
+/// 1 s is already conclusive and gets the picture back sooner.
+pub const BURST_END_GAP: Duration = Duration::from_millis(200);
 /// Max wait for the FMT 4 sync notification before switching anyway.
 pub const SYNC_TIMEOUT: Duration = Duration::from_secs(15);
 /// Redirects followed before falling back to plain multicast.
