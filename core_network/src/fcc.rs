@@ -29,7 +29,7 @@
 use std::io;
 use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4, UdpSocket};
 use std::os::fd::RawFd;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tracing::{info, warn};
 
 /// RTCP payload type used by every FCC packet (Generic RTP Feedback).
@@ -143,6 +143,97 @@ pub fn parse(buf: &[u8]) -> Packet {
     }
 }
 
+/// How long after media starts we keep comparing sources.
+const ARBITER_WINDOW: Duration = Duration::from_millis(150);
+/// A locked source that has been silent this long loses the lock.
+const ARBITER_STALL: Duration = Duration::from_millis(300);
+/// Minimum bytes before "the other source is faster" can win.
+const ARBITER_MIN_BYTES: u64 = 64 * 1024;
+
+/// Picks which FCC node's feed reaches the player when a redirect chain left
+/// several nodes pushing at once.
+///
+/// Field log: three nodes answered `accepted` and datagrams alternated between
+/// two packetisations on one socket — interleaving them is what no decoder can
+/// follow. The first node to deliver wins the **first frame** (FCC is a startup
+/// accelerator; waiting for a measurement would delay the picture), then a short
+/// arbitration window compares throughput and the clearly faster node takes
+/// over; a locked node that falls silent also loses the lock.
+#[derive(Debug, Default)]
+pub struct SourceArbiter {
+    started: Option<Instant>,
+    locked: Option<Ipv4Addr>,
+    bytes: std::collections::HashMap<Ipv4Addr, u64>,
+    last_seen: std::collections::HashMap<Ipv4Addr, Instant>,
+    switches: u32,
+    dropped: u64,
+}
+
+impl SourceArbiter {
+    /// Record one media datagram; `true` = forward it to the client.
+    pub fn accept(&mut self, ip: Ipv4Addr, bytes: usize, now: Instant) -> bool {
+        *self.bytes.entry(ip).or_insert(0) += bytes as u64;
+        self.last_seen.insert(ip, now);
+        let started = *self.started.get_or_insert(now);
+
+        let Some(current) = self.locked else {
+            // First media of the burst: it starts the picture immediately.
+            self.locked = Some(ip);
+            return true;
+        };
+        if current == ip {
+            return true;
+        }
+
+        let current_bytes = *self.bytes.get(&current).unwrap_or(&0);
+        let candidate_bytes = *self.bytes.get(&ip).unwrap_or(&0);
+        let current_silent_for = now.duration_since(*self.last_seen.get(&current).unwrap_or(&now));
+        let stalled = current_silent_for >= ARBITER_STALL;
+        // "Clearly faster": at least a third more bytes than the current feed,
+        // and enough of them that a single burst of retransmissions cannot win.
+        let faster = now.duration_since(started) <= ARBITER_WINDOW
+            && candidate_bytes >= ARBITER_MIN_BYTES
+            && candidate_bytes * 3 >= current_bytes * 4;
+
+        if stalled || faster {
+            self.locked = Some(ip);
+            self.switches = self.switches.saturating_add(1);
+            true
+        } else {
+            self.dropped = self.dropped.saturating_add(1);
+            false
+        }
+    }
+
+    /// The source currently feeding the client.
+    pub fn locked(&self) -> Option<Ipv4Addr> {
+        self.locked
+    }
+
+    /// Whether datagrams from `ip` may be forwarded right now.
+    pub fn accepts(&self, ip: Ipv4Addr) -> bool {
+        self.locked.map(|l| l == ip).unwrap_or(true)
+    }
+
+    pub fn switches(&self) -> u32 {
+        self.switches
+    }
+
+    pub fn dropped(&self) -> u64 {
+        self.dropped
+    }
+
+    /// `10.255.168.35=2.10MiB, 10.255.168.38=0.50MiB` — every node that pushed.
+    pub fn stats(&self) -> String {
+        let mut rows: Vec<(Ipv4Addr, u64)> = self.bytes.iter().map(|(k, v)| (*k, *v)).collect();
+        rows.sort_by(|a, b| b.1.cmp(&a.1));
+        rows.iter()
+            .map(|(ip, bytes)| format!("{}={:.2}MiB", ip, *bytes as f64 / 1048576.0))
+            .collect::<Vec<_>>()
+            .join(", ")
+    }
+}
+
 /// True when the datagram is RTCP control rather than RTP media.
 ///
 /// Mirrors the reference implementation's `is_rtcp_packet`: version 2, payload
@@ -241,6 +332,10 @@ pub struct Session {
     last_probe: Option<std::time::Instant>,
     /// Datagrams sent to the server's media port (diagnostics).
     probes: u32,
+    /// Chooses which node's feed reaches the player when several push at once
+    /// (field log: three accepts from three nodes, two packetisations mixed on
+    /// one socket). Interleaving them is what no decoder can follow.
+    arbiter: SourceArbiter,
     /// Number of unicast datagrams forwarded (diagnostics).
     pub unicast_packets: u64,
     /// Payload bytes forwarded from the unicast burst (diagnostics).
@@ -270,6 +365,7 @@ impl Session {
             unicast_packets: 0,
             unicast_bytes: 0,
             probes: 0,
+            arbiter: SourceArbiter::default(),
         };
         session.send_request()?;
         Ok(session)
@@ -352,7 +448,37 @@ impl Session {
         self.probes
     }
 
-    /// Read one datagram (the socket is non-blocking).
+    /// Read one datagram together with its source (the socket is non-blocking).
+    pub fn recv_from(&self, buf: &mut [u8]) -> io::Result<(usize, SocketAddr)> {
+        self.sock.recv_from(buf)
+    }
+
+    /// Offer one media datagram to the source arbiter; `true` = forward it.
+    pub fn accept_media(&mut self, ip: Ipv4Addr, bytes: usize) -> bool {
+        self.arbiter.accept(ip, bytes, std::time::Instant::now())
+    }
+
+    /// Whether datagrams from `ip` may be forwarded right now.
+    pub fn accepts_media_from(&self, ip: Ipv4Addr) -> bool {
+        self.arbiter.accepts(ip)
+    }
+
+    /// The source currently feeding the client (diagnostics).
+    pub fn media_source(&self) -> Option<Ipv4Addr> {
+        self.arbiter.locked()
+    }
+
+    /// How many times the feed switched to another node (diagnostics).
+    pub fn source_switches(&self) -> u32 {
+        self.arbiter.switches()
+    }
+
+    /// Bytes seen per pushing node (diagnostics).
+    pub fn source_stats(&self) -> String {
+        self.arbiter.stats()
+    }
+
+    /// Read one datagram (the socket is non-blocking) without its source.
     pub fn recv(&self, buf: &mut [u8]) -> io::Result<usize> {
         self.sock.recv(buf)
     }
@@ -637,6 +763,51 @@ mod tests {
     }
 
     #[test]
+    fn the_fastest_pushing_node_wins_the_feed() {
+        let a = Ipv4Addr::new(10, 255, 168, 35);
+        let b = Ipv4Addr::new(10, 255, 168, 38);
+        let t0 = std::time::Instant::now();
+        let mut arb = SourceArbiter::default();
+
+        // The first node to deliver starts the picture, even before any
+        // measurement exists (FCC is a startup accelerator).
+        assert!(arb.accept(a, 408, t0));
+        assert_eq!(arb.locked(), Some(a));
+        // A second node's feed is dropped while the first is healthy.
+        assert!(!arb.accept(b, 408, t0 + Duration::from_millis(10)));
+        assert_eq!(arb.dropped(), 1);
+
+        // Inside the window a clearly faster node (a third more bytes, and
+        // enough of them) takes over.
+        for i in 0..200u64 {
+            let _ = arb.accept(a, 408, t0 + Duration::from_millis(20 + i));
+            let _ = arb.accept(b, 1400, t0 + Duration::from_millis(20 + i));
+        }
+        assert_eq!(arb.locked(), Some(b));
+        assert!(arb.switches() >= 1);
+        assert!(arb.stats().contains("10.255.168.38"));
+    }
+
+    #[test]
+    fn a_silent_source_loses_the_lock() {
+        let a = Ipv4Addr::new(10, 0, 0, 1);
+        let b = Ipv4Addr::new(10, 0, 0, 2);
+        let t0 = std::time::Instant::now();
+        let mut arb = SourceArbiter::default();
+        assert!(arb.accept(a, 1400, t0));
+        // `a` goes quiet. Before the stall window closes a slower `b` cannot
+        // take over: the current feed is merely idle, not gone.
+        assert!(!arb.accept(b, 408, t0 + Duration::from_millis(200)));
+        assert_eq!(arb.locked(), Some(a));
+        // Once `a` has been silent past the stall window, something beats
+        // nothing: `b` takes over even though it is slower.
+        assert!(arb.accept(b, 408, t0 + Duration::from_millis(400)));
+        assert_eq!(arb.locked(), Some(b));
+        // The silent source is not let back in afterwards.
+        assert!(!arb.accept(a, 1400, t0 + Duration::from_millis(410)));
+    }
+
+    #[test]
     fn rtp_media_is_distinguished_from_rtcp() {
         let rtp = [0x80, 33, 0, 1, 0, 0, 0, 0, 0, 0, 0, 1, 0x47];
         assert!(is_rtp_media(&rtp));
@@ -693,6 +864,7 @@ mod tests {
             unicast_bytes: 0,
             last_probe: None,
             probes: 0,
+            arbiter: SourceArbiter::default(),
         };
         s.sock.set_nonblocking(true).ok();
 
@@ -733,6 +905,7 @@ mod tests {
             unicast_bytes: 0,
             last_probe: None,
             probes: 0,
+            arbiter: SourceArbiter::default(),
         };
         assert_eq!(s2.on_datagram(&bad), Action::SwitchToMulticast);
         assert_eq!(s2.state(), State::Failed);
@@ -756,6 +929,7 @@ mod tests {
             unicast_bytes: 0,
             last_probe: None,
             probes: 0,
+            arbiter: SourceArbiter::default(),
         };
         s.sock.set_nonblocking(true).ok();
 
@@ -788,6 +962,7 @@ mod tests {
             unicast_bytes: 0,
             last_probe: None,
             probes: 0,
+            arbiter: SourceArbiter::default(),
         };
         s.sock.set_nonblocking(true).ok();
         let mut self_redirect = [0u8; 40];
@@ -813,6 +988,7 @@ mod tests {
             unicast_bytes: 0,
             last_probe: None,
             probes: 0,
+            arbiter: SourceArbiter::default(),
         };
         s.sock.set_nonblocking(true).ok();
         let mut redirect = [0u8; 40];

@@ -607,6 +607,8 @@ fn fcc_prelude(
     let mut announced_unicast = false;
     /// Datagrams that looked like media but carried no 188-aligned MPEG-TS.
     let mut non_media = 0u64;
+    /// Media datagrams from an FCC node other than the locked one.
+    let mut foreign = 0u64;
     let mut buf = vec![0u8; 2048];
     let devnull = unsafe {
         libc::open(
@@ -695,9 +697,8 @@ fn fcc_prelude(
         // Drain every datagram that is ready: the burst arrives faster than
         // real time, so handling one per poll would build a backlog.
         loop {
-            let n = match sess.recv(&mut buf) {
-                Ok(0) => continue,
-                Ok(n) => n,
+            let (n, src) = match sess.recv_from(&mut buf) {
+                Ok(v) => v,
                 Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
                 Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
                 Err(e) => {
@@ -705,8 +706,35 @@ fn fcc_prelude(
                     break;
                 }
             };
+            let src_ip = match src.ip() {
+                std::net::IpAddr::V4(v4) => v4,
+                _ => continue,
+            };
             match sess.on_datagram(&buf[..n]) {
                 fcc::Action::ForwardMedia => {
+                    let before = sess.media_source();
+                    if !sess.accept_media(src_ip, n) {
+                        // A slower (or stalled-elsewhere) node's feed: mixing it
+                        // with the chosen one is what made decoders give up.
+                        foreign = foreign.saturating_add(1);
+                        continue;
+                    }
+                    let now_source = sess.media_source();
+                    if before.is_none() {
+                        info!(
+                            "FCC {}:{} media from {} (a redirect chain can leave several nodes \
+                             pushing; the fastest feed wins)",
+                            mcast_ip, mcast_port, src
+                        );
+                    } else if now_source != before {
+                        info!(
+                            "FCC {}:{} switching feed to {} (source switch #{})",
+                            mcast_ip,
+                            mcast_port,
+                            src,
+                            sess.source_switches()
+                        );
+                    }
                     if !announced_unicast {
                         announced_unicast = true;
                         // Say what the burst actually is: the summary line alone
@@ -779,9 +807,16 @@ fn fcc_prelude(
             if Instant::now() >= tail_deadline {
                 break;
             }
-            match sess.recv(&mut buf) {
-                Ok(0) => continue,
-                Ok(n) => {
+            match sess.recv_from(&mut buf) {
+                Ok((n, src)) => {
+                    let same_source = match src.ip() {
+                        std::net::IpAddr::V4(v4) => sess.accepts_media_from(v4),
+                        _ => false,
+                    };
+                    if !same_source {
+                        foreign = foreign.saturating_add(1);
+                        continue;
+                    }
                     if let Some(payload) = crate::channel::fcc_media_payload(&buf[..n]) {
                         tail_packets += 1;
                         if !write_client(tcp_fd, payload) {
@@ -837,7 +872,8 @@ fn fcc_prelude(
     // actually arrived) invisible in the field logs.
     info!(
         "FCC {}:{} prelude ended as {:?} after {:?} ({} unicast packets / {} bytes, {} probes, \
-         {} non-TS datagrams dropped, state {:?}, peer {})",
+         {} non-TS dropped, {} slower-node dropped, {} source switches [{}], media source {:?}, \
+         state {:?}, peer {})",
         mcast_ip,
         mcast_port,
         outcome,
@@ -846,6 +882,10 @@ fn fcc_prelude(
         sess.unicast_bytes,
         sess.probes(),
         non_media,
+        foreign,
+        sess.source_switches(),
+        sess.source_stats(),
+        sess.media_source(),
         sess.state(),
         peer
     );
