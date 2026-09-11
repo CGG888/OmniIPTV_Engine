@@ -323,9 +323,10 @@ function pullArtifacts(announce = true) {
     const wslName = String(a.raw || a.name).replace(/"/g, '');
     if (!/^[A-Za-z0-9._\r-]+\.tar\.gz$/.test(wslName) || wslName.includes('/')) continue;
     try {
-      const data = execFileSync(WSL_EXE, ['-d', DISTRO, '-e', 'cat', `$HOME/${WSL_HOME_REPO}/dist/${wslName}`], {
+      // 必须经 shell 读文件：`wsl -e cat $HOME/...` **不会展开 $HOME**（-e 不经过 shell）
+      // → 之前一直"拉回失败"。这里用 bash -lc，由 bash 展开变量。
+      const data = execFileSync(WSL_EXE, ['-d', DISTRO, '-e', 'bash', '-lc', `cat "$HOME/${WSL_HOME_REPO}/dist/${wslName}"`], {
         maxBuffer: 1 << 30,
-        env: { ...process.env, HOME: process.env.HOME },
       });
       const target = join(PULL_DIR, a.name);
       // 用 Node 写文件，避免 shell 引号问题
