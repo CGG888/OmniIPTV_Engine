@@ -609,6 +609,8 @@ fn fcc_prelude(
     let mut non_media = 0u64;
     /// Media datagrams from an FCC node other than the locked one.
     let mut foreign = 0u64;
+    /// Frames dropped because the player temporarily stopped reading.
+    let mut backpressure = 0u64;
     let mut buf = vec![0u8; 2048];
     let devnull = unsafe {
         libc::open(
@@ -715,6 +717,7 @@ fn fcc_prelude(
         // readable client socket almost always means EOF.
         if fds[2].revents & (libc::POLLIN | libc::POLLHUP | libc::POLLERR) != 0 && client_gone(tcp_fd)
         {
+            end_reason = "player closed";
             outcome = FccOutcome::ClientGone;
             break;
         }
@@ -790,9 +793,17 @@ fn fcc_prelude(
                         deadline = sync_deadline;
                         continue;
                     };
-                    if !write_client(tcp_fd, payload) {
-                        outcome = FccOutcome::ClientGone;
-                        break;
+                    match write_client(tcp_fd, payload) {
+                        Ok(true) => {}
+                        // The player is not reading this instant: drop the frame,
+                        // keep the session (see `write_client`).
+                        Ok(false) => backpressure = backpressure.saturating_add(1),
+                        Err(e) => {
+                            end_reason = "player write failed";
+                            debug!("FCC {}:{} client write: {}", mcast_ip, mcast_port, e);
+                            outcome = FccOutcome::ClientGone;
+                            break;
+                        }
                     }
                     // Media is flowing: the remaining wait is for the sync
                     // notification (bounded), not for the request/media phases.
@@ -857,9 +868,14 @@ fn fcc_prelude(
                     }
                     if let Some(payload) = crate::channel::fcc_media_payload(&buf[..n]) {
                         tail_packets += 1;
-                        if !write_client(tcp_fd, payload) {
-                            outcome = FccOutcome::ClientGone;
-                            break;
+                        match write_client(tcp_fd, payload) {
+                            Ok(true) => {}
+                            Ok(false) => backpressure = backpressure.saturating_add(1),
+                            Err(_) => {
+                                end_reason = "player write failed";
+                                outcome = FccOutcome::ClientGone;
+                                break;
+                            }
                         }
                     }
                 }
@@ -910,8 +926,8 @@ fn fcc_prelude(
     // actually arrived) invisible in the field logs.
     info!(
         "FCC {}:{} prelude ended as {:?} ({}) after {:?} ({} unicast packets / {} bytes, {} probes, \
-         {} non-TS dropped, {} slower-node dropped, {} source switches [{}], media source {:?}, \
-         state {:?}, peer {})",
+         {} non-TS dropped, {} slower-node dropped, {} backpressure drops, {} source switches [{}], \
+         media source {:?}, state {:?}, peer {})",
         mcast_ip,
         mcast_port,
         outcome,
@@ -922,6 +938,7 @@ fn fcc_prelude(
         sess.probes(),
         non_media,
         foreign,
+        backpressure,
         sess.source_switches(),
         sess.source_stats(),
         sess.media_source(),
@@ -981,9 +998,19 @@ fn discard_pipe(pipe_r: libc::c_int, devnull: libc::c_int) {
     }
 }
 
-/// Write one stripped TS payload to the client, waiting briefly when the socket
-/// buffer is full. `false` = the player is gone or too slow to keep up.
-fn write_client(tcp_fd: libc::c_int, data: &[u8]) -> bool {
+/// Write one TS payload to the client during the FCC phase.
+///
+/// `Ok(true)` = written, `Ok(false)` = **dropped because the player is not
+/// reading right now**, `Err` = the connection is really gone (EPIPE/ECONNRESET).
+///
+/// Dropping is the whole point: a live stream loses frames, never its viewer.
+/// The multicast path has always behaved this way (`channel.rs`: "socket send
+/// buffer full — treat exactly like a full subscriber pipe: drop frames"), but
+/// this function used to give up after 200 ms and report the client as gone.
+/// Players routinely stop reading for a moment to prime their buffer, so the
+/// FCC phase was tearing the channel down after ~1.8 s — which the box showed as
+/// "the multicast drops and comes back on another source".
+fn write_client(tcp_fd: libc::c_int, data: &[u8]) -> io::Result<bool> {
     let mut off = 0usize;
     while off < data.len() {
         let n = unsafe {
@@ -999,23 +1026,33 @@ fn write_client(tcp_fd: libc::c_int, data: &[u8]) -> bool {
             continue;
         }
         if n == 0 {
-            return false;
+            return Err(io::Error::new(io::ErrorKind::WriteZero, "send() returned 0"));
         }
         let e = io::Error::last_os_error();
         match e.kind() {
             io::ErrorKind::Interrupted => continue,
             io::ErrorKind::WouldBlock => {
-                let mut p = [libc::pollfd { fd: tcp_fd, events: libc::POLLOUT, revents: 0 }];
-                let pr = unsafe { libc::poll(p.as_mut_ptr(), 1, 200) };
+                let mut p = [libc::pollfd {
+                    fd: tcp_fd,
+                    events: libc::POLLOUT,
+                    revents: 0,
+                }];
+                let pr = unsafe { libc::poll(p.as_mut_ptr(), 1, 250) };
                 if pr > 0 && p[0].revents & libc::POLLOUT != 0 {
-                    continue;
+                    continue; // the player drained its buffer, carry on
                 }
-                return false;
+                if pr > 0 && p[0].revents & (libc::POLLHUP | libc::POLLERR) != 0 {
+                    return Err(io::Error::new(
+                        io::ErrorKind::BrokenPipe,
+                        "client socket hung up while sending",
+                    ));
+                }
+                return Ok(false); // still full: drop this frame, keep the session
             }
-            _ => return false,
+            _ => return Err(e),
         }
     }
-    true
+    Ok(true)
 }
 
 /// splice(pipe_r ->tcp) until EOF/error. The pipe write end lives in the
