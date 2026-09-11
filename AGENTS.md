@@ -7,7 +7,7 @@
 
 ## 0. 铁律（违反即坏）
 
-1. 禁止本地任何构建：`cargo build/check/test/run`、`npm/vite build` 一律不执行；构建只走 GitHub Actions。
+1. **构建门禁：本地 WSL 优先，CI 兜底（2026-09-12 起）**——本地编译/测试是**首选门禁**（见 §7「本地编译门禁」，经 `tools/wsl-agent.mjs` 走 WSL）；CI（GitHub Actions）只作二道门禁，仅 tag 与手动 dispatch 触发，以省额度。**禁止**在 Windows 原生环境直接跑 `cargo build/check/test`（Linux-only 代码在 Windows 编不过；WSL1 下必须限并发 `CARGO_BUILD_JOBS=4`）。
 2. 每次改动必须 git commit 并 push 到 `main`（英文 commit，见 §6）。
 3. 沟通用简体中文（含分析过程）；代码注释用英文。
 4. 动手前先读相关文件；不确定先提问，不要猜测。
@@ -84,6 +84,11 @@ Rust 编写的 IPTV 智能网关（组播→HTTP，splice 半零拷贝）。现�
 - **md 时间戳规范**：任何 `.md` 内容被修改后，须在文件末尾维护一行 `> 最后更新：YYYY-MM-DD HH:MM`；
   `tasks/*.md` 新条目与 `tasks/docs/文档更新日志.md` 记录同样写全日期+时间。
 - 变更描述从简：描述 / 变更内容 / 测试情况（CI 通过 + 必要验证）。
+- **本地编译门禁（红线）**：push 后由 `tools/wsl-agent.mjs` 监视 HEAD，**自动**执行 `sync → cargo check（→ 按需 build <arch>）`；
+  门禁红（exit≠0）必须当轮修完再继续，不得带着未验证的改动推进。CI 只作二道门禁（tag / 手动 dispatch 触发，省 Actions 额度）。
+  启动：`node tools/wsl-agent.mjs --port 18080 --auto --auto-arch mipsel`（仅绑 127.0.0.1 + token）；
+  查看/读错：面板 `http://127.0.0.1:18080/?token=…`、`GET /status|/errors|/tail?n=200|/artifacts`、`POST /watch {on,arch}`。
+  **本机 Windows 是 1809（17763）→ 只能 WSL1**：编译须限并发（脚本内已 `CARGO_BUILD_JOBS=4`，WSL1 高并发写文件会随机 ENOENT）。
 
 ## 8. 常见陷阱速记（细节以 docs 为准）
 
@@ -95,4 +100,4 @@ Rust 编写的 IPTV 智能网关（组播→HTTP，splice 半零拷贝）。现�
 
 ---
 
-> 最后更新：2026-09-08 10:55
+> 最后更新：2026-09-12 03:40
