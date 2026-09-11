@@ -49,6 +49,13 @@ const PULL_DIR = argOf('--pull-dir', process.env.WSL_AGENT_PULL_DIR || join(WIN_
 const LOG_FILE = argOf('--log-file', process.env.WSL_AGENT_LOG || join(WIN_REPO, '.tmp', 'wsl-agent.log'));
 const WSL_EXE = process.env.WSL_EXE || `${process.env.SystemRoot}\\System32\\wsl.exe`;
 
+// 自动构建（推送即触发）：默认由 --auto / WSL_AGENT_AUTO=1 打开；
+// --auto-arch mipsel 表示新提交除了 sync+check 还要顺手编 mipsel。
+const AUTO_ON = hasFlag('--auto') || process.env.WSL_AGENT_AUTO === '1';
+const AUTO_ARCH = argOf('--auto-arch', process.env.WSL_AGENT_AUTO_ARCH || '');
+const AUTO_POLL_MS = Number(argOf('--auto-interval', process.env.WSL_AGENT_AUTO_INTERVAL || 15000));
+const watch = { on: AUTO_ON, arch: AUTO_ARCH, lastSha: '', lastAutoSha: '', lastAutoAt: '' };
+
 const ARCHES = ['amd64', 'arm64', 'armv7', 'mipsel'];
 const TEST_SKIPS = [
   'epg_matcher::tests::test_match_channel',
@@ -142,6 +149,7 @@ function status() {
       : null,
     lastJob: history[history.length - 1] || null,
     history: history.slice(-HISTORY_MAX),
+    watch: { on: watch.on, arch: watch.arch, lastAutoSha: watch.lastAutoSha, lastAutoAt: watch.lastAutoAt, intervalMs: AUTO_POLL_MS },
   };
 }
 
@@ -215,6 +223,26 @@ function runAction(action, shellCmd, extraEnv = {}) {
   child.on('close', (code) => finish(code));
   child.on('error', (err) => finish(-1, `启动失败：${err.message}（检查 wsl.exe 与发行版 ${DISTRO}）`));
   return { ok: true, job: { id: job.id, action, commit: job.commit } };
+}
+
+/** 自动构建循环：HEAD 变了就 sync → check（→ build <arch>），一条命令串起来保证顺序。 */
+function autoTick() {
+  if (!watch.on || current) return;
+  let sha = '?';
+  try {
+    sha = execFileSync('git', ['-C', WIN_REPO, 'rev-parse', 'HEAD'], { encoding: 'utf8' }).trim();
+  } catch {
+    return;
+  }
+  if (!watch.lastSha) { watch.lastSha = sha; return; } // 首次只记录，不触发
+  if (sha === watch.lastSha) return;
+  watch.lastSha = sha;
+  watch.lastAutoSha = sha.slice(0, 7);
+  watch.lastAutoAt = new Date().toLocaleString('zh-CN', { hour12: false });
+  const parts = [SHELL.sync, SHELL.check];
+  if (watch.arch) parts.push(SHELL.build);
+  push(`[自动] 检测到新提交 ${watch.lastAutoSha} → 触发 ${watch.arch ? `sync → check → build ${watch.arch}` : 'sync → check'}（推送即构建门禁）`, 'ok');
+  runAction(`auto(${watch.lastAutoSha})${watch.arch ? ` build ${watch.arch}` : ''}`, parts.join(' && '), { ARCH: watch.arch });
 }
 
 // --- 产物 -----------------------------------------------------------------
@@ -322,7 +350,10 @@ function renderStatus(s) {
   $('state').className = s.running ? 'w' : 'ok';
   $('meta').innerHTML = 'repo <b>' + esc(s.repo) + '</b> · 分支 <b>' + esc(s.commit.branch) + '</b> · commit <b>' + esc(s.commit.sha) + '</b> <span class="muted">' + esc(s.commit.subject) + '</span><br>'
     + 'WSL <b>' + esc(s.wslRepo) + '</b>（' + esc(s.distro) + '）· 拉回目录 <b>' + esc(s.pullDir) + '</b><br>'
-    + '日志文件 <span class="muted">' + esc(s.logFile) + '</span>';
+    + '日志文件 <span class="muted">' + esc(s.logFile) + '</span><br>'
+    + '自动构建门禁：<b class="' + (s.watch && s.watch.on ? 'ok' : 'muted') + '">' + (s.watch && s.watch.on ? '开' : '关') + '</b>'
+    + (s.watch && s.watch.arch ? ' · 附加 ' + esc(s.watch.arch) : '')
+    + (s.watch && s.watch.lastAutoSha ? ' · 上次自动 ' + esc(s.watch.lastAutoSha) + ' @ ' + esc(s.watch.lastAutoAt) : ' · 等待新提交');
   const tb = $('hist').querySelector('tbody'); tb.innerHTML = '';
   (s.history || []).slice().reverse().forEach((j) => {
     const tr = document.createElement('tr');
@@ -397,6 +428,24 @@ createServer((req, res) => {
   }
 
   if (url.pathname === '/status') return json(200, status());
+  if (url.pathname === '/watch') {
+    if (req.method === 'GET') return json(200, status().watch);
+    let body = '';
+    req.on('data', (c) => (body += c));
+    req.on('end', () => {
+      let p = {};
+      try { p = body ? JSON.parse(body) : {}; } catch { /* 忽略 */ }
+      if (typeof p.on === 'boolean') watch.on = p.on;
+      if (typeof p.arch === 'string') {
+        if (p.arch && !ARCHES.includes(p.arch)) return json(400, { ok: false, error: `arch 必须是 ${ARCHES.join('|')} 或空` });
+        watch.arch = p.arch;
+      }
+      push(`[自动] 监视器：${watch.on ? '开' : '关'}${watch.arch ? ` · 附加架构 ${watch.arch}` : ''}`);
+      broadcastStatus();
+      return json(200, { ok: true, ...status().watch });
+    });
+    return;
+  }
   if (url.pathname === '/tail') {
     const n = Math.min(Number(url.searchParams.get('n') || 200) || 200, BUFFER_MAX);
     return send(200, 'text/plain; charset=utf-8', buffer.slice(-n).map((e) => `[${e.ts}][${e.level}] ${e.line}`).join('\n') + '\n');
@@ -437,6 +486,8 @@ createServer((req, res) => {
   });
 }).listen(PORT, '127.0.0.1', () => {
   const c = commitInfo();
+  watch.lastSha = execFileSync('git', ['-C', WIN_REPO, 'rev-parse', 'HEAD'], { encoding: 'utf8' }).trim();
+  setInterval(autoTick, AUTO_POLL_MS).unref?.();
   refreshArtifacts();
   console.log('wsl-agent 已启动（仅本机 127.0.0.1）：');
   console.log(`  http://127.0.0.1:${PORT}/?token=${TOKEN}`);
