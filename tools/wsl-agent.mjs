@@ -77,7 +77,8 @@ const SHELL = {
   sync: `mkdir -p ${REPO_Q} && tar -C ${WIN_Q} --exclude=.git --exclude=target -czf /tmp/omni-sync.tgz . && tar -xzf /tmp/omni-sync.tgz -C ${REPO_Q} && echo synced`,
   check: `cd ${REPO_Q} && cargo check --workspace --all-targets --locked`,
   test: `cd ${REPO_Q} && cargo test --workspace --locked --exclude omni_qos_engine -- ${TEST_SKIPS.map((s) => `--skip ${s}`).join(' ')}`,
-  clean: `cd ${REPO_Q} && cargo clean; rm -rf ${REPO_Q}/dist; echo cleaned`,
+  // 注意：clean 只清编译缓存，**不得**删 dist —— 否则已构建的产物被"清理"掉
+  clean: `cd ${REPO_Q} && cargo clean && echo "cleaned (dist 保留)"`,
   pull: `ls ${REPO_Q}/dist/*.tar.gz 2>/dev/null || true`,
   stop: 'pkill -f "cargo|rustc|rustc_driver|cc1|ld|as " || true; echo stopped',
 };
@@ -525,7 +526,7 @@ createServer(async (req, res) => {
 
   let body = '';
   req.on('data', (c) => (body += c));
-  req.on('end', () => {
+  req.on('end', async () => {
     let payload = {};
     try { payload = body ? JSON.parse(body) : {}; } catch { /* 容忍非法 JSON */ }
     const act = url.pathname.slice(1);
@@ -535,7 +536,7 @@ createServer(async (req, res) => {
       if (!ARCHES.includes(arch)) return json(400, { ok: false, error: `arch 必须是 ${ARCHES.join('|')}` });
       return json(200, runAction(`build ${arch}`, buildCmd(arch), {}));
     }
-    if (act === 'pull') return json(200, pullArtifacts(true));
+    if (act === 'pull') { await refreshArtifacts(); return json(200, pullArtifacts(true)); }
     if (Object.hasOwn(SHELL, act) && act !== 'build') return json(200, runAction(act, SHELL[act]));
     return json(400, { ok: false, error: `未知动作：${act}（可用：sync/check/test/build/clean/stop/pull）` });
   });
