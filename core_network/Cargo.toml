@@ -17,6 +17,7 @@ bytes.workspace = true
 lazy_static.workspace = true
 serde.workspace = true
 libc = "0.2"
+omni_compat = { path = "../compat" }
 
 [dev-dependencies]
 tokio-test = "0.4"

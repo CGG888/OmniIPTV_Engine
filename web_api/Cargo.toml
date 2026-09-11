@@ -35,6 +35,7 @@ libc.workspace = true
 flate2.workspace = true
 omni_core_logic = { path = "../core_logic" }
 omni_core_network = { path = "../core_network" }
+omni_compat = { path = "../compat" }
 
 [dev-dependencies]
 axum-test = "15"

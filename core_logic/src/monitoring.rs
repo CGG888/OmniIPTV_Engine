@@ -1,11 +1,12 @@
-﻿//! Monitoring module with Prometheus metrics
+//! Monitoring module with Prometheus metrics
 //!
 //! Exposes metrics for Prometheus scraping:
 //! - Stream statistics (bitrate, connections)
 //! - FEC statistics (recovered packets, failures)
 //! - System metrics (memory, CPU)
 
-use std::sync::atomic::{AtomicU64, Ordering};
+use omni_compat::AtomicU64;
+use std::sync::atomic::Ordering;
 use std::sync::Arc;
 
 /// Counter metric

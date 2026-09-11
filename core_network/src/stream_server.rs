@@ -179,7 +179,7 @@ pub struct StreamHealth {
     /// Active client connections
     active_connections: std::sync::atomic::AtomicU32,
     /// Total bytes forwarded
-    bytes_forwarded: std::sync::atomic::AtomicU64,
+    bytes_forwarded: omni_compat::AtomicU64,
     /// Failed connections
     failed_connections: std::sync::atomic::AtomicU32,
 }
@@ -188,7 +188,7 @@ impl StreamHealth {
     pub fn new() -> Self {
         Self {
             active_connections: std::sync::atomic::AtomicU32::new(0),
-            bytes_forwarded: std::sync::atomic::AtomicU64::new(0),
+            bytes_forwarded: omni_compat::AtomicU64::new(0),
             failed_connections: std::sync::atomic::AtomicU32::new(0),
         }
     }

@@ -7,7 +7,8 @@
 //! when the value moved — so client count / channel list changes reach the
 //! dashboard in ~100ms instead of waiting for the 1s sampling tick.
 
-use std::sync::atomic::{AtomicU64, Ordering};
+use omni_compat::AtomicU64;
+use std::sync::atomic::Ordering;
 
 static REV: AtomicU64 = AtomicU64::new(0);
 

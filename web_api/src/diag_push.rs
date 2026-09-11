@@ -10,7 +10,8 @@
 //! while a 1 s forced tick still refreshes the sampled counters. Frames carry
 //! a monotonic `seq` so unchanged content is never re-sent.
 
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use omni_compat::AtomicU64;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 

@@ -1610,6 +1610,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "omni_compat"
+version = "0.1.4"
+
+[[package]]
 name = "omni_core_logic"
 version = "0.1.4"
 dependencies = [
@@ -1620,6 +1624,7 @@ dependencies = [
  "lazy_static",
  "levenshtein",
  "notify",
+ "omni_compat",
  "omni_core_network",
  "quick-xml",
  "regex",
@@ -1643,6 +1648,7 @@ dependencies = [
  "lazy_static",
  "libc",
  "nix",
+ "omni_compat",
  "serde",
  "socket2",
  "thiserror 1.0.69",
@@ -1681,6 +1687,7 @@ dependencies = [
  "futures-util",
  "libc",
  "notify",
+ "omni_compat",
  "omni_core_logic",
  "omni_core_network",
  "reqwest",

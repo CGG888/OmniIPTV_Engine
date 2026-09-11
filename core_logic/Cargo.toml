@@ -16,6 +16,7 @@ serde.workspace = true
 serde_json.workspace = true
 toml.workspace = true
 chrono.workspace = true
+omni_compat = { path = "../compat" }
 async-trait.workspace = true
 futures.workspace = true
 notify.workspace = true

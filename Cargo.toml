@@ -1,5 +1,6 @@
 [workspace]
 members = [
+    "compat",
     "core_network",
     "qos_engine",
     "core_logic",

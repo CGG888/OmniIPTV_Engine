@@ -1,0 +1,9 @@
+[package]
+name = "omni_compat"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+description = "Portability shims (atomic types for 32-bit targets without 64-bit atomics)"
+
+[dependencies]
