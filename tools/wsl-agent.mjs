@@ -65,15 +65,20 @@ const TEST_SKIPS = [
   'logo_store::tests::upsert_and_list_registry',
 ];
 
-/** 白名单里的 shell 片段：只用 "$WSL_REPO" 等环境变量，不拼路径。 */
+/** 白名单里的 shell 片段。
+ *
+ * 注意：**不要依赖环境变量**——WSL 不会自动继承 Windows 侧 env（需要 WSLENV），
+ * 所以 `$WSL_REPO` / `$WIN_REPO_WSL` / `$ARCH` 在 WSL 里都是空串
+ * （表现为 `tar: : Cannot open`）。路径与参数一律在 Node 侧直接拼进命令。 */
+const REPO_Q = `"$HOME/${WSL_HOME_REPO}"`;
+const WIN_Q = `"${winPathToWsl(WIN_REPO)}"`;
+const buildCmd = (arch) => `cd ${REPO_Q} && bash packaging/build-arch-local.sh "${arch}"`;
 const SHELL = {
-  // 注意：这条命令**不要**用管道/$( )（历史上字符串被解析破坏，值退化成 NaN）。
-  sync: 'mkdir -p "$HOME/$WSL_REPO" && tar -C "$WIN_REPO_WSL" --exclude=.git --exclude=target -czf /tmp/omni-sync.tgz . && tar -xzf /tmp/omni-sync.tgz -C "$HOME/$WSL_REPO" && echo synced',
-  check: 'cargo check --workspace --all-targets --locked',
-  test: `cargo test --workspace --locked --exclude omni_qos_engine -- ${TEST_SKIPS.map((s) => `--skip ${s}`).join(' ')}`,
-  clean: 'cargo clean; rm -rf dist; echo cleaned',
-  build: 'bash packaging/build-arch-local.sh "$ARCH"',
-  pull: 'ls dist/*.tar.gz 2>/dev/null || true',
+  sync: `mkdir -p ${REPO_Q} && tar -C ${WIN_Q} --exclude=.git --exclude=target -czf /tmp/omni-sync.tgz . && tar -xzf /tmp/omni-sync.tgz -C ${REPO_Q} && echo synced`,
+  check: `cd ${REPO_Q} && cargo check --workspace --all-targets --locked`,
+  test: `cd ${REPO_Q} && cargo test --workspace --locked --exclude omni_qos_engine -- ${TEST_SKIPS.map((s) => `--skip ${s}`).join(' ')}`,
+  clean: `cd ${REPO_Q} && cargo clean; rm -rf ${REPO_Q}/dist; echo cleaned`,
+  pull: `ls ${REPO_Q}/dist/*.tar.gz 2>/dev/null || true`,
   stop: 'pkill -f "cargo|rustc|rustc_driver|cc1|ld|as " || true; echo stopped',
 };
 
@@ -197,13 +202,9 @@ function runAction(action, shellCmd, extraEnv = {}) {
   // 所有仓库内命令都必须先进入 WSL 侧仓库目录（sync 例外：它自己创建目录）。
   // 门禁动作（check/test/build）还要**先自动同步一次源码**，否则会在旧代码上
   // 判定（更糟：新加的文件在 WSL 侧还不存在 → `bash: …: No such file or directory`）。
+  // 每条命令已自带 `cd`（见 SHELL），这里只负责前置同步。
   const needsSync = /^(check|test|build)/.test(action);
-  const wrapped =
-    action === 'sync'
-      ? shellCmd
-      : `cd "$HOME/${WSL_HOME_REPO}" 2>/dev/null || { echo "WSL 仓库不存在：~/${WSL_HOME_REPO}（请先点「同步源码」）"; exit 3; }; ` +
-        (needsSync ? `${SHELL.sync} && ` : '') +
-        shellCmd;
+  const wrapped = action === 'sync' ? shellCmd : (needsSync ? `${SHELL.sync} && ` : '') + shellCmd;
   const child = wslSpawn(wrapped, extraEnv);
   current = { ...job, child };
   push(`==> #${job.id} ${action} 开始（commit ${commit.sha} · ${commit.subject}）`);
@@ -259,7 +260,7 @@ function autoTick() {
   watch.lastAutoSha = sha.slice(0, 7);
   watch.lastAutoAt = new Date().toLocaleString('zh-CN', { hour12: false });
   const steps = [SHELL.sync, SHELL.check];
-  if (watch.arch) steps.push(SHELL.build);
+  if (watch.arch) steps.push(buildCmd(watch.arch));
   // 防御：任何一段缺失/未定义都不能被 join 进管线（曾出现 "NaN && cargo check …"
   // → `bash: NaN: command not found`，exit 127）。
   const pipeline = steps.filter((s) => typeof s === 'string' && s.trim() && s.trim() !== 'NaN').join(' && ');
@@ -531,7 +532,7 @@ createServer(async (req, res) => {
     if (act === 'build') {
       const arch = String(payload.arch || '');
       if (!ARCHES.includes(arch)) return json(400, { ok: false, error: `arch 必须是 ${ARCHES.join('|')}` });
-      return json(200, runAction(`build ${arch}`, SHELL.build, { ARCH: arch }));
+      return json(200, runAction(`build ${arch}`, buildCmd(arch), {}));
     }
     if (act === 'pull') return json(200, pullArtifacts(true));
     if (Object.hasOwn(SHELL, act) && act !== 'build') return json(200, runAction(act, SHELL[act]));
