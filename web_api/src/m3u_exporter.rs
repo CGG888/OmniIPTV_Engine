@@ -106,7 +106,25 @@ pub fn parse_m3u(content: &str) -> Result<Vec<ParsedM3uEntry>, String> {
 
         if line.starts_with("#EXTINF:") {
             // Parse EXTINF line
-            if let Some(entry) = parse_extinf(line) {
+            if let Some(mut entry) = parse_extinf(line) {
+                // Real-world lists also write the stream URL on the `#EXTINF:`
+                // line itself (`#EXTINF:-1 http://host/stream/123`, or
+                // `#EXTINF:-1,Name http://host/stream/123`). Such an entry is
+                // complete without a following URL line.
+                if let Some(url) = inline_url(line) {
+                    entry.url = url.clone();
+                    // `#EXTINF:-1,Name http://host/x`: the URL is part of the
+                    // parsed title, so drop it from the display name.
+                    if let Some(stripped) = entry.name.strip_suffix(&url) {
+                        entry.name = stripped.trim().to_string();
+                    }
+                    if entry.name == "Unknown" || entry.name.is_empty() {
+                        entry.name = extract_name_from_url(&entry.url);
+                    }
+                    entries.push(entry);
+                    current_extinf = None;
+                    continue;
+                }
                 current_extinf = Some(entry);
             }
         } else if line.starts_with('#') {
@@ -198,6 +216,25 @@ fn extract_quoted_value(attr: &str, prefix: &str) -> Option<String> {
     }
 }
 
+/// Stream URL written on the `#EXTINF:` line itself, if any.
+///
+/// Only the last whitespace-separated token is considered, and only when it
+/// starts with a known stream scheme — so a channel name, a `tvg-logo="http…"`
+/// attribute or a bare title never matches. `#EXTINF:-1 http://host/x,Name`
+/// (name after the URL) is understood as well.
+fn inline_url(line: &str) -> Option<String> {
+    let token = line.split_whitespace().last()?;
+    let token = token.split(',').next().unwrap_or(token);
+    let lower = token.to_ascii_lowercase();
+    const SCHEMES: [&str; 6] = [
+        "http://", "https://", "rtsp://", "rtmp://", "rtp://", "udp://",
+    ];
+    SCHEMES
+        .iter()
+        .any(|scheme| lower.starts_with(scheme))
+        .then(|| token.to_string())
+}
+
 /// Extract a readable name from URL for display
 fn extract_name_from_url(url: &str) -> String {
     // Try to extract meaningful part from URL
@@ -266,5 +303,23 @@ http://example.com/test
         assert_eq!(entries.len(), 1);
         assert_eq!(entries[0].name, "123");
         assert_eq!(entries[0].url, "http://example.com/stream/123");
+    }
+
+    #[test]
+    fn test_parse_m3u_inline_url_with_name() {
+        // URL on the EXTINF line *and* a name in front of it.
+        let content = "#EXTM3U\n#EXTINF:-1,频道A http://example.com/live/a.ts\n";
+        let entries = parse_m3u(content).unwrap();
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].name, "频道A");
+        assert_eq!(entries[0].url, "http://example.com/live/a.ts");
+
+        // A `tvg-logo` attribute is not mistaken for a stream URL.
+        let content = "#EXTM3U\n#EXTINF:-1 tvg-logo=\"http://logo/x.png\",CCTV-1\nhttp://host/a.ts\n";
+        let entries = parse_m3u(content).unwrap();
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].name, "CCTV-1");
+        assert_eq!(entries[0].url, "http://host/a.ts");
+        assert_eq!(entries[0].logo, Some("http://logo/x.png".to_string()));
     }
 }

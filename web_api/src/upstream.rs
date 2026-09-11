@@ -593,7 +593,10 @@ mod tests {
         assert!(out.contains("/http/up.example:8080/root/seg2.ts?token=abc&expires=1"));
         // Absolute is folded into an engine proxy path, query untouched.
         assert!(out.contains("/http/up.example:8080/dir/seg3.ts?token=xyz"));
-        assert!(out.contains("URI=\"/http/up.example:8080/key.bin?token=k\""));
+        // A relative URI in an attribute stays relative as well: the player
+        // resolves it against the manifest URL, which is already an engine path
+        // (T-08 keeps relative references untouched).
+        assert!(out.contains("URI=\"key.bin?token=k\""));
         // Tag lines and ordering survive.
         assert!(out.starts_with("#EXTM3U\n"));
         assert_eq!(out.matches("#EXTINF:2.000,").count(), 3);
