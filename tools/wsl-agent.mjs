@@ -254,10 +254,17 @@ function autoTick() {
   watch.lastSha = sha;
   watch.lastAutoSha = sha.slice(0, 7);
   watch.lastAutoAt = new Date().toLocaleString('zh-CN', { hour12: false });
-  const parts = [SHELL.sync, SHELL.check];
-  if (watch.arch) parts.push(SHELL.build);
+  const steps = [SHELL.sync, SHELL.check];
+  if (watch.arch) steps.push(SHELL.build);
+  // 防御：任何一段缺失/未定义都不能被 join 进管线（曾出现 "NaN && cargo check …"
+  // → `bash: NaN: command not found`，exit 127）。
+  const pipeline = steps.filter((s) => typeof s === 'string' && s.trim() && s.trim() !== 'NaN').join(' && ');
+  if (!pipeline || /(^|&&\s*)NaN(\s*&&|$)/.test(pipeline)) {
+    push('[自动] 管线构造异常，已跳过本次自动触发（插件 bug，请用面板手动跑一次）', 'error');
+    return;
+  }
   push(`[自动] 检测到新提交 ${watch.lastAutoSha} → 触发 ${watch.arch ? `sync → check → build ${watch.arch}` : 'sync → check'}（推送即构建门禁）`, 'ok');
-  runAction(`auto(${watch.lastAutoSha})${watch.arch ? ` build ${watch.arch}` : ''}`, parts.join(' && '), { ARCH: watch.arch });
+  runAction(`auto(${watch.lastAutoSha})${watch.arch ? ` build ${watch.arch}` : ''}`, pipeline, { ARCH: watch.arch });
 }
 
 // --- 产物 -----------------------------------------------------------------
