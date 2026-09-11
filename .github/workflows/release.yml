@@ -289,8 +289,11 @@ jobs:
       - name: Install OpenWrt SDK toolchain (ramips/mt7621)
         run: |
           set -euo pipefail
-          VER=$(curl -fsSL https://downloads.openwrt.org/.versions.json \
-                | python3 -c 'import json,sys; d=json.load(sys.stdin); print(d.get("stable") or d["latest"])')
+          # 版本发现不依赖 .versions.json 的字段结构（实测其键名会变，曾报
+          # KeyError: 'latest'）：直接抓 releases 目录列表取最新稳定版本号。
+          VER=$(curl -fsSL https://downloads.openwrt.org/releases/ \
+                | grep -oE '[0-9]+\.[0-9]+\.[0-9]+' | sort -uV | tail -n1)
+          test -n "$VER" || { echo "::error::could not determine an OpenWrt release"; exit 1; }
           DIR="https://downloads.openwrt.org/releases/${VER}/targets/ramips/mt7621/"
           echo "OpenWrt release: $VER"
           SDK=$(curl -fsSL "$DIR" | grep -o 'openwrt-sdk-[^"]*Linux-x86_64\.tar\.zst' | head -n1)
