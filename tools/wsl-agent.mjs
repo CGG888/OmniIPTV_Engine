@@ -185,7 +185,14 @@ function runAction(action, shellCmd, extraEnv = {}) {
     errorKind: 'none',
     firstError: '',
   };
-  const child = wslSpawn(shellCmd, extraEnv);
+  // 所有仓库内命令都必须先进入 WSL 侧仓库目录：`bash -lc` 的默认工作目录是
+  // $HOME，不 cd 的话 cargo 找不到 Cargo.toml（手动点每个按钮都会报错）。
+  // sync 例外——它自己负责创建/填充该目录。
+  const wrapped =
+    action === 'sync'
+      ? shellCmd
+      : `cd "$HOME/${WSL_HOME_REPO}" 2>/dev/null || { echo "WSL 仓库不存在：~/${WSL_HOME_REPO}（请先点「同步源码」）"; exit 3; }; ${shellCmd}`;
+  const child = wslSpawn(wrapped, extraEnv);
   current = { ...job, child };
   push(`==> #${job.id} ${action} 开始（commit ${commit.sha} · ${commit.subject}）`);
   push(`    $ ${shellCmd}`);
