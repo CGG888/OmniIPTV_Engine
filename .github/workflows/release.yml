@@ -248,6 +248,99 @@ jobs:
           echo "size gate OK: $BYTES B <= $SIZE_BUDGET_BYTES B"
 
   # -------------------------------------------------------------------------
+  # -------------------------------------------------------------------------
+  # build-mipsel：ramips/mt7621 等（MediaTek MT7621，MIPS 24KEc，**小端 + 软浮点**，
+  #   典型固件 Kwrt/OpenWrt 25.x → target `ramips/mt7621`, subtarget mipsel_24kc）
+  #
+  # 为什么单独一个 job：`mipsel-unknown-linux-musl` 是 Rust **Tier 3** 目标，
+  #   rustup 不提供预编译 std（见本文件顶部 NOTE），必须用 nightly 的
+  #   `-Z build-std=std,panic_abort` 从源码构建 std；主矩阵继续固定 stable
+  #   1.98.1，体积可复现性不受影响。
+  #   功能不裁剪：ring(TLS) 的 C 代码在 include/ring-core/target.h 中显式支持
+  #   `__MIPSEL__`（走纯 C 实现，无汇编），SQLite 也由 zig 交叉编译。
+  # -------------------------------------------------------------------------
+  build-mipsel:
+    name: build mipsel (ramips/mt7621)
+    needs: resolve
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    env:
+      TRIPLE: mipsel-unknown-linux-musl
+      LABEL: mipsel
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      # nightly 仅用于该 Tier-3 目标的 std 源码构建。首次跑通后请把 `nightly`
+      # 换成日志里的具体版本（nightly-YYYY-MM-DD）以恢复完全可复现。
+      - name: Install Rust nightly + rust-src (Tier-3 std from source)
+        uses: dtolnay/rust-toolchain@nightly
+        with:
+          components: rust-src
+
+      - name: Rust cache (mipsel)
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: openwrt-mipsel
+
+      - name: Install Zig (pinned)
+        uses: goto-bus-stop/setup-zig@v2
+        with:
+          version: 0.14.1
+
+      - name: Install cargo-zigbuild (pinned)
+        run: cargo install --locked cargo-zigbuild --version 0.21.8
+
+      - name: Build (static musl, std built from source)
+        run: |
+          cargo zigbuild --release --locked \
+            --target "$TRIPLE" \
+            -Z build-std=std,panic_abort \
+            -p omniiptv-engine --bin omniiptv-engine
+
+      - name: Verify binary is statically linked
+        run: |
+          BIN="target/$TRIPLE/release/omniiptv-engine"
+          file "$BIN"
+          if ! file "$BIN" | grep -q 'statically linked'; then
+            echo "::error::binary is NOT statically linked — won't run on OpenWrt"
+            exit 1
+          fi
+
+      - name: Measure binary size (report)
+        run: |
+          BIN="target/$TRIPLE/release/omniiptv-engine"
+          BYTES=$(stat -c %s "$BIN")
+          MIB=$(awk -v b="$BYTES" 'BEGIN{printf "%.3f", b/1048576}')
+          {
+            echo "### Binary size — $LABEL"
+            echo ""
+            echo "| metric | value |"
+            echo "|---|---|"
+            echo "| \`$TRIPLE\` binary bytes | $BYTES |"
+            echo "| MiB | $MIB |"
+            echo ""
+            echo '```'
+            size "$BIN" || true
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+          echo "binary: $BYTES bytes ($MIB MiB)"
+
+      - name: Package tarball (config + init + binary)
+        run: |
+          VER="${{ needs.resolve.outputs.version }}"
+          bash packaging/openwrt/package-static.sh \
+            "target/$TRIPLE/release/omniiptv-engine" \
+            "$VER" "$LABEL" "$PWD"
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: package-${{ env.LABEL }}
+          path: omniiptv-engine-*.tar.gz
+          if-no-files-found: ignore
+
   # bloat：体积归因（仅报告，不产出发布物，可失败而不影响 artifact）
   #   正式产物是 strip 过的，无法做符号级归因，所以这里用
   #   CARGO_PROFILE_RELEASE_STRIP=false 另建一份带符号的二进制，
