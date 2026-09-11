@@ -283,34 +283,42 @@ jobs:
         with:
           key: openwrt-mipsel
 
-      - name: Install Zig (pinned)
-        uses: goto-bus-stop/setup-zig@v2
-        with:
-          version: 0.14.1
-
-      - name: Install cargo-zigbuild (pinned)
-        run: cargo install --locked cargo-zigbuild --version 0.21.8
+      # OpenWrt 官方路线：用 ramips/mt7621 的 SDK 交叉工具链（mipsel_24kc + musl，
+      # 与目标固件同源）编 C 侧（ring / SQLite）并完成链接。这样 ABI（小端、
+      # 软浮点、musl）与设备固件天然一致，也不再有 zig 头文件路径问题。
+      - name: Install OpenWrt SDK toolchain (ramips/mt7621)
+        run: |
+          set -euo pipefail
+          VER=$(curl -fsSL https://downloads.openwrt.org/.versions.json \
+                | python3 -c 'import json,sys; d=json.load(sys.stdin); print(d.get("stable") or d["latest"])')
+          DIR="https://downloads.openwrt.org/releases/${VER}/targets/ramips/mt7621/"
+          echo "OpenWrt release: $VER"
+          SDK=$(curl -fsSL "$DIR" | grep -o 'openwrt-sdk-[^"]*Linux-x86_64\.tar\.zst' | head -n1)
+          if [ -z "$SDK" ]; then echo "::error::no SDK found at $DIR"; exit 1; fi
+          echo "SDK: $SDK"
+          curl -fsSL -o "$RUNNER_TEMP/sdk.tar.zst" "${DIR}${SDK}"
+          mkdir -p "$RUNNER_TEMP/sdk"
+          tar --zstd -xf "$RUNNER_TEMP/sdk.tar.zst" -C "$RUNNER_TEMP/sdk" --strip-components=1
+          TOOLCHAIN_BIN=$(echo "$RUNNER_TEMP"/sdk/staging_dir/toolchain-mipsel_24kc_*/bin)
+          test -x "$TOOLCHAIN_BIN/mipsel-openwrt-linux-musl-gcc" \
+            || { echo "::error::gcc not found in $TOOLCHAIN_BIN"; ls -la "$TOOLCHAIN_BIN"; exit 1; }
+          echo "toolchain: $TOOLCHAIN_BIN"
+          {
+            echo "CC_mipsel_unknown_linux_musl=$TOOLCHAIN_BIN/mipsel-openwrt-linux-musl-gcc"
+            echo "AR_mipsel_unknown_linux_musl=$TOOLCHAIN_BIN/mipsel-openwrt-linux-musl-ar"
+            echo "CARGO_TARGET_MIPSEL_UNKNOWN_LINUX_MUSL_LINKER=$TOOLCHAIN_BIN/mipsel-openwrt-linux-musl-gcc"
+          } >> "$GITHUB_ENV"
 
       - name: Build (static musl, std built from source)
         # 根 rust-toolchain.toml 把整个仓库钉在 stable 1.98.1，其优先级高于
         # `dtolnay/rust-toolchain@nightly` 设的默认工具链，而 `-Z` 只在 nightly
         # 被接受 → 用 RUSTUP_TOOLCHAIN 覆盖（优先级：+toolchain 参数 >
         # RUSTUP_TOOLCHAIN > rust-toolchain.toml > 默认）。
-        #
-        # 这里**不走 cargo-zigbuild**：它没有 mipsel 的映射，会把 Rust 三元组
-        # `mipsel-unknown-linux-musl`（vendor=unknown）原样交给 zig，zig 报
-        # `UnknownOperatingSystem`，C 侧（ring/SQLite）全部编译失败。改为：
-        #   · 链接器 / C 编译器 = packaging/openwrt/zigcc-mipsel.sh（zig cc
-        #     -target mipsel-linux-musl，zig 认的是三段的写法）；
-        #   · std 由 rust-src + `-Z build-std` 源码构建（Tier-3 目标无预编译 std）。
+        # C 侧与链接交给 OpenWrt SDK 的 GCC（上一步注入 CC/AR/LINKER）。
         env:
           RUSTUP_TOOLCHAIN: nightly
-          CC_mipsel_unknown_linux_musl: ${{ github.workspace }}/packaging/openwrt/zigcc-mipsel.sh
-          AR_mipsel_unknown_linux_musl: zig ar
-          CARGO_TARGET_MIPSEL_UNKNOWN_LINUX_MUSL_LINKER: ${{ github.workspace }}/packaging/openwrt/zigcc-mipsel.sh
           RUSTFLAGS: -C target-feature=+crt-static
         run: |
-          chmod +x packaging/openwrt/zigcc-mipsel.sh
           cargo build --release --locked \
             --target "$TRIPLE" \
             -Z build-std=std,panic_abort \
