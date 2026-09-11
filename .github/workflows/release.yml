@@ -293,16 +293,28 @@ jobs:
         # never block the release path when a new cargo-bloat release appears.
         run: cargo install --locked cargo-bloat
 
+      - name: Install musl cross toolchain (for the C parts: ring, SQLite)
+        # cargo bloat drives `cargo build` itself (NOT `cargo zigbuild`), so the
+        # zig-based cross linker used by the build job is not in play here and
+        # the C dependencies need a real musl compiler — without it ring aborts
+        # with `failed to find tool "x86_64-linux-musl-gcc"`.
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq musl-tools
+          sudo ln -sf "$(command -v musl-gcc)" /usr/local/bin/x86_64-linux-musl-gcc
+          x86_64-linux-musl-gcc --version | head -1
+
       - name: Attribution report
         run: |
           # Keep symbols + drop debug info: attribution needs symbols, and debug
           # info would dwarf .text and distort the report.
-          export CARGO_PROFILE_RELEASE_STRIP=false
+          # NOTE: `strip` takes an enum, so the env override must be `none`.
+          export CARGO_PROFILE_RELEASE_STRIP=none
           export CARGO_PROFILE_RELEASE_DEBUG=0
           echo "=== by crate ===" | tee bloat-crates.txt
-          cargo bloat --release --locked --target "$TRIPLE" --crates -n 40 | tee -a bloat-crates.txt
+          cargo bloat --release --locked --target "$TRIPLE" --crates -n 40 2>bloat-err.txt | tee -a bloat-crates.txt
           echo "=== top functions ===" | tee bloat-functions.txt
-          cargo bloat --release --locked --target "$TRIPLE" -n 25 | tee -a bloat-functions.txt
+          cargo bloat --release --locked --target "$TRIPLE" -n 25 2>>bloat-err.txt | tee -a bloat-functions.txt
 
       - name: Write job summary
         if: always()
@@ -319,6 +331,13 @@ jobs:
             echo '```'
             cat bloat-functions.txt 2>/dev/null || echo "(no report)"
             echo '```'
+            if [ -s bloat-err.txt ]; then
+              echo ""
+              echo "### stderr (last 40 lines — read this first when the table is empty)"
+              echo '```'
+              tail -40 bloat-err.txt
+              echo '```'
+            fi
           } >> "$GITHUB_STEP_SUMMARY"
 
       - name: Upload attribution report
@@ -329,6 +348,7 @@ jobs:
           path: |
             bloat-crates.txt
             bloat-functions.txt
+            bloat-err.txt
           if-no-files-found: ignore
 
   # -------------------------------------------------------------------------
