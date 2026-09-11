@@ -509,6 +509,8 @@ fn handle_rtp_subscribe(
                     subscription.rx_pipe_r.as_raw_fd(),
                     client.as_raw_fd(),
                     &peer,
+                    &registry,
+                    &key,
                 );
                 if outcome == FccOutcome::ClientGone {
                     info!("stream {}:{} client {} left during FCC", multicast_ip, port, peer);
@@ -596,7 +598,13 @@ fn fcc_prelude(
     pipe_r: libc::c_int,
     tcp_fd: libc::c_int,
     peer: &str,
+    registry: &Arc<ChannelRegistry>,
+    key: &ChannelKey,
 ) -> FccOutcome {
+    // Publish the phase for /status: this is what makes the "stream format" of a
+    // channel visibly change (FCC 单播起播 → 已切组播) while it keeps playing.
+    registry.set_fcc_phase(key, 1);
+    let mut announced_unicast = false;
     let mut buf = vec![0u8; 2048];
     let devnull = unsafe {
         libc::open(
@@ -688,6 +696,10 @@ fn fcc_prelude(
                         outcome = FccOutcome::ClientGone;
                         break;
                     }
+                    if !announced_unicast {
+                        announced_unicast = true;
+                        registry.set_fcc_phase(key, 2);
+                    }
                     // Media is flowing: the remaining wait is for the sync
                     // notification (bounded), not for the request/media phases.
                     deadline = sync_deadline;
@@ -778,6 +790,17 @@ fn fcc_prelude(
     if devnull >= 0 {
         unsafe { libc::close(devnull) };
     }
+    // Final phase for /status: 3 = the client is on multicast now, 4 = the
+    // operator would not serve it (channel plays as plain multicast).
+    let end_phase = if matches!(
+        sess.state(),
+        fcc::State::Multicast | fcc::State::UnicastActive | fcc::State::UnicastPending
+    ) {
+        3
+    } else {
+        4
+    };
+    registry.set_fcc_phase(key, end_phase);
     debug!(
         "FCC {}:{} prelude finished in {:?} (peer {})",
         mcast_ip,

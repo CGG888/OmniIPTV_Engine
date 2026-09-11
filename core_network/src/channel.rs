@@ -340,6 +340,10 @@ struct ChannelState {
     mode_switches_total: u64,
     /// Datagrams dropped because they did not look like MPEG-TS / RTP (T-05).
     probe_drops_total: u64,
+    /// FCC phase of the *client-facing* stream (see [`ChannelSnapshot::fcc`]).
+    /// Diagnostics only: it exists so `/status` can show that a zap is being
+    /// served from the operator's unicast burst before the multicast takes over.
+    fcc_phase: u8,
 }
 
 struct Subscriber {
@@ -484,6 +488,11 @@ pub struct ChannelSnapshot {
     pub mode_switches_total: u64,
     /// Datagrams dropped because they did not look like MPEG-TS / RTP (T-05).
     pub probe_drops_total: u64,
+    /// FCC (fast zapping) phase of this channel:
+    /// `"none"` (no `?fcc=`), `"requesting"` (FMT 2 sent), `"unicast"` (the
+    /// player is being served the operator's burst), `"multicast"` (switched),
+    /// `"refused"` (server would not serve it — plain multicast from the start).
+    pub fcc: &'static str,
 }
 
 /// Diagnostics view of the whole registry.
@@ -536,6 +545,16 @@ impl ChannelRegistry {
     /// Current effective IGMP leave delay (ms).
     pub fn leave_delay_ms(&self) -> u64 {
         self.leave_delay_ms.load(Ordering::Relaxed)
+    }
+
+    /// Record the FCC phase of a channel for `/status` (diagnostics only; the
+    /// front server drives it while handling `/rtp/…?fcc=`):
+    /// 1 = requesting, 2 = unicast, 3 = switched to multicast, 4 = refused.
+    pub fn set_fcc_phase(&self, key: &ChannelKey, phase: u8) {
+        let channel = self.channels.lock().unwrap().get(key).cloned();
+        if let Some(ch) = channel {
+            ch.state.lock().unwrap().fcc_phase = phase;
+        }
     }
 
     /// Live channel count (diagnostics).
@@ -662,6 +681,13 @@ impl ChannelRegistry {
                 last_reason: st.last_reason.clone(),
                 mode_switches_total: st.mode_switches_total,
                 probe_drops_total: st.probe_drops_total,
+                fcc: match st.fcc_phase {
+                    1 => "requesting",
+                    2 => "unicast",
+                    3 => "multicast",
+                    4 => "refused",
+                    _ => "none",
+                },
             });
         }
         RegistrySnapshot {
@@ -1705,6 +1731,7 @@ impl Channel {
                 last_reason: None,
                 mode_switches_total: 0,
                 probe_drops_total: 0,
+                fcc_phase: 0,
             }),
             state_cond: Condvar::new(),
             stop: AtomicBool::new(false),
@@ -2004,6 +2031,7 @@ mod tests {
             last_reason: None,
             mode_switches_total: 0,
             probe_drops_total: 0,
+            fcc_phase: 0,
         }
     }
 

@@ -294,40 +294,47 @@ impl Session {
             );
             return Action::SwitchToMulticast;
         }
-        // A new server IP or signaling port means "talk to me over there".
-        let mut moved = false;
-        if let Some(ip) = r.server_ip {
-            if ip != self.server.ip() {
-                moved = true;
-            }
+
+        let current_ip = match self.server.ip() {
+            std::net::IpAddr::V4(v4) => v4,
+            _ => Ipv4Addr::UNSPECIFIED,
+        };
+        let target_ip = r.server_ip.unwrap_or(current_ip);
+        let target_port = if r.signal_port != 0 {
+            r.signal_port
+        } else {
+            self.server.port()
+        };
+
+        // A server that "redirects" to where we already are is a loop: ignore it
+        // instead of spending the whole redirect budget on it.
+        if r.kind == 3 && self.redirects > 0 && target_ip == current_ip && target_port == self.server.port() {
+            return Action::Ignore;
+        }
+
+        // Endpoint updates. A changed port is **not** a reason to re-send the
+        // request: the reference implementation pokes the new endpoint with a
+        // zero-length datagram and keeps waiting for media. Re-sending made the
+        // server answer again (the same response, with the same new port), which
+        // moved the endpoint again — an endless ping-pong in which the unicast
+        // stream never started. Field log: three redirects, then "accepted" four
+        // times across two servers, zero media packets, and the player gave up.
+        let mut signal_moved = false;
+        let mut media_moved = false;
+        if target_ip != current_ip {
+            self.server = SocketAddr::from(SocketAddrV4::new(target_ip, self.server.port()));
+            signal_moved = true;
+            media_moved = true;
         }
         if r.signal_port != 0 && r.signal_port != self.server.port() {
-            moved = true;
+            self.server.set_port(r.signal_port);
+            signal_moved = true;
         }
-        if moved {
-            let ip = r.server_ip.unwrap_or_else(|| match self.server.ip() {
-                std::net::IpAddr::V4(v4) => v4,
-                _ => Ipv4Addr::UNSPECIFIED,
-            });
-            self.server = SocketAddr::from(SocketAddrV4::new(
-                ip,
-                if r.signal_port != 0 { r.signal_port } else { self.server.port() },
-            ));
-        }
-        // A media port means the RTP burst arrives on that port; a zero-length
-        // datagram there tells the server "start pushing", as the protocol's
-        // reference implementation does.
         if r.media_port != 0 && r.media_port != self.media_port {
             self.media_port = r.media_port;
-            let media = SocketAddr::from(SocketAddrV4::new(
-                match self.server.ip() {
-                    std::net::IpAddr::V4(v4) => v4,
-                    _ => Ipv4Addr::UNSPECIFIED,
-                },
-                r.media_port,
-            ));
-            let _ = self.sock.send_to(&[], media);
+            media_moved = true;
         }
+
         match r.kind {
             // No unicast needed: join multicast right away.
             1 => {
@@ -338,27 +345,37 @@ impl Session {
                 );
                 Action::SwitchToMulticast
             }
-            // Unicast is coming: wait for the first media packet.
+            // Unicast is coming: poke the endpoints and wait for media. The
+            // media port is where the RTP burst arrives; a zero-length datagram
+            // there is what makes some servers start pushing.
             2 => {
-                if self.state != State::UnicastActive {
-                    self.state = State::UnicastPending;
+                if media_moved {
+                    let media = SocketAddr::from(SocketAddrV4::new(target_ip, self.media_port));
+                    let _ = self.sock.send_to(&[], media);
+                }
+                if signal_moved {
+                    let _ = self.sock.send_to(&[], self.server);
                 }
                 info!(
-                    "FCC {}:{} accepted by {} (type=2, valid={}s, {} bps → {} bps after sync)",
+                    "FCC {}:{} accepted by {} (type=2, local {} → server media {}, valid={}s, \
+                     {} bps → {} bps after sync){}",
                     self.mcast,
                     self.mcast_port,
                     self.server,
+                    self.local_port(),
+                    self.media_port,
                     r.valid_time,
                     r.speed_bps,
-                    r.speed_after_sync_bps
+                    r.speed_after_sync_bps,
+                    if media_moved { ", media port probed" } else { "" }
                 );
-                if moved {
-                    Action::ResendRequest
-                } else {
-                    Action::Ignore
+                if self.state != State::UnicastActive {
+                    self.state = State::UnicastPending;
                 }
+                Action::Ignore
             }
-            // Redirect to another FCC server.
+            // Redirect to another FCC server: this one *is* worth re-asking, at
+            // the new address.
             3 => {
                 self.redirects += 1;
                 if self.redirects > MAX_REDIRECTS {
@@ -574,6 +591,61 @@ mod tests {
     }
 
     #[test]
+    fn an_endpoint_change_is_probed_not_re_asked() {
+        // Regression (field log): every endpoint move used to re-send the FMT 2
+        // request, the server answered with the same new port again, and the
+        // ping-pong never let the unicast stream start — "accepted" four times,
+        // zero media packets, player gave up. A move must stay quiet.
+        let mut s = Session {
+            sock: UdpSocket::bind(("127.0.0.1", 0)).expect("udp socket"),
+            server: SocketAddr::from((Ipv4Addr::new(124, 232, 149, 47), 15970)),
+            mcast: MCAST,
+            mcast_port: 9000,
+            state: State::Requested,
+            redirects: 0,
+            media_port: 0,
+            unicast_packets: 0,
+        };
+        s.sock.set_nonblocking(true).ok();
+
+        let mut ok = [0u8; 40];
+        ok[0] = 0x80 | FMT_RESP;
+        ok[1] = PT_RTPFB;
+        ok[13] = 2; // unicast is coming
+        ok[14..16].copy_from_slice(&47769u16.to_be_bytes()); // new signal port
+        ok[16..18].copy_from_slice(&16000u16.to_be_bytes()); // media port
+
+        assert_eq!(s.on_datagram(&ok), Action::Ignore);
+        assert_eq!(s.state(), State::UnicastPending);
+        assert_eq!(s.server().port(), 47769);
+        // Same answer again (the server repeats it): still nothing to send.
+        assert_eq!(s.on_datagram(&ok), Action::Ignore);
+        assert_eq!(s.server().port(), 47769);
+    }
+
+    #[test]
+    fn a_redirect_to_the_current_server_is_ignored() {
+        let mut s = Session {
+            sock: UdpSocket::bind(("127.0.0.1", 0)).expect("udp socket"),
+            server: SocketAddr::from((Ipv4Addr::new(10, 0, 0, 1), 15970)),
+            mcast: MCAST,
+            mcast_port: 9000,
+            state: State::Requested,
+            redirects: 1, // we already followed one
+            media_port: 0,
+            unicast_packets: 0,
+        };
+        s.sock.set_nonblocking(true).ok();
+        let mut self_redirect = [0u8; 40];
+        self_redirect[0] = 0x80 | FMT_RESP;
+        self_redirect[1] = PT_RTPFB;
+        self_redirect[13] = 3;
+        self_redirect[20..24].copy_from_slice(&Ipv4Addr::new(10, 0, 0, 1).octets()); // same server
+        assert_eq!(s.on_datagram(&self_redirect), Action::Ignore);
+        assert_eq!(s.redirects, 1); // budget untouched
+    }
+
+    #[test]
     fn redirects_are_followed_then_given_up() {
         let mut s = Session {
             sock: UdpSocket::bind(("127.0.0.1", 0)).expect("udp socket"),
@@ -590,12 +662,21 @@ mod tests {
         redirect[0] = 0x80 | FMT_RESP;
         redirect[1] = PT_RTPFB;
         redirect[13] = 3;
-        redirect[20..24].copy_from_slice(&Ipv4Addr::new(10, 0, 0, 2).octets());
 
-        for _ in 0..MAX_REDIRECTS {
-            assert_eq!(s.on_datagram(&redirect), Action::ResendRequest);
+        // A load balancer bouncing us to a new server each time: follow it.
+        for i in 0..MAX_REDIRECTS {
+            redirect[20..24].copy_from_slice(&Ipv4Addr::new(10, 0, 0, 2 + i as u8).octets());
+            redirect[14..16].copy_from_slice(&(15970 + i as u16).to_be_bytes());
+            assert_eq!(
+                s.on_datagram(&redirect),
+                Action::ResendRequest,
+                "redirect #{}",
+                i + 1
+            );
         }
         // One too many: fall back to multicast instead of looping forever.
+        redirect[20..24].copy_from_slice(&Ipv4Addr::new(10, 0, 0, 99).octets());
+        redirect[14..16].copy_from_slice(&16000u16.to_be_bytes());
         assert_eq!(s.on_datagram(&redirect), Action::SwitchToMulticast);
         assert_eq!(s.state(), State::Failed);
     }

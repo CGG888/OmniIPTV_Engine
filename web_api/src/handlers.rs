@@ -299,6 +299,10 @@ pub(crate) async fn build_diag(state: &Arc<AppState>) -> Value {
                 "interface": c.interface.clone(),
                 "lifecycle": c.lifecycle,
                 "mode": c.mode,
+                // FCC phase (diagnostics): none | requesting | unicast |
+                // multicast | refused — lets /status show that a zap is
+                // currently being served from the operator's unicast burst.
+                "fcc": c.fcc,
                 "channel": channel_tag,
                 "viewers": c.subscriber_count,
                 "packets_total": c.packets_total,

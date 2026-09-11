@@ -167,6 +167,18 @@
     var map = { raw_ts: "Raw TS", rtp: "TS-over-RTP", unknown: "未知" };
     return map[mode] || mode;
   }
+  // FCC phase of the client-facing stream: a zap is served from the operator's
+  // unicast burst first and switches to multicast when the server says so, so
+  // this cell changes while the channel keeps playing.
+  function fccTxt(fcc) {
+    var map = {
+      requesting: '<span class="badge b-blue">FCC 请求中</span>',
+      unicast: '<span class="badge b-amber">FCC 单播起播</span>',
+      multicast: '<span class="badge b-green">FCC 已切组播</span>',
+      refused: '<span class="badge b-gray">FCC 不支持</span>',
+    };
+    return map[fcc] || "";
+  }
   function healthBadge(h) {
     if (h === "healthy") return '<span class="badge b-green">Healthy</span>';
     if (h === "failed") return '<span class="badge b-red">Failed</span>';
@@ -292,7 +304,7 @@
         (ch.interface ? '<div class="src-url">iface: ' + esc(ch.interface) + "</div>" : "") + "</td>" +
         "<td>" + chanNameCell(ch.channel) + "</td>" +
         "<td>" + badge(ch.lifecycle) + "</td>" +
-        "<td>" + modeTxt(ch.mode) + "</td>" +
+        "<td>" + modeTxt(ch.mode) + (ch.fcc && ch.fcc !== "none" ? "<div>" + fccTxt(ch.fcc) + "</div>" : "") + "</td>" +
         '<td class="num">' + (ch.viewers || 0) + "</td>" +
         '<td class="num">' + (pps ? pps.toFixed(0) : "-") + "</td>" +
         '<td class="num">' + (kbps ? fmtRate(kbps) : "-") + "</td>" +
