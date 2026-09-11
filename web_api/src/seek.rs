@@ -5,13 +5,14 @@
 //! `/http/10.0.0.1:8080/ch1?playseek=20240101120000-20240101130000`. Before the
 //! query is forwarded upstream this module
 //!
-//! 1. finds that parameter (`[timeshift] seek_name`, else `playseek` then
-//!    `tvdr`, case-insensitive, whole-name match),
-//! 2. interprets the time value (`[timeshift] default_timezone`, else the
-//!    client's `User-Agent: … TZ/UTC+8 …` marker, else UTC),
-//! 3. shifts it by `[timeshift] seek_offset` (or the `seek_offset` query
-//!    parameter, which wins) — a single value moves both bounds, `a,b` moves
-//!    the begin and the end separately,
+//! 1. finds that parameter (`seek_name` in the query, else `[timeshift]
+//!    seek_name`, else `playseek` then `tvdr`, case-insensitive, whole-name
+//!    match),
+//! 2. interprets the time value (the client's `User-Agent: … TZ/UTC+8 …`
+//!    marker, else `[timeshift] default_timezone`, else UTC),
+//! 3. shifts it by `seek_offset` in the query or `[timeshift] seek_offset`
+//!    (the query wins) — a single value moves both bounds, `a,b` moves the
+//!    begin and the end separately,
 //! 4. and writes the result back **in the input's own format**.
 //!
 //! The parameter keeps its position in the query and every other parameter is
@@ -19,7 +20,7 @@
 //! offset, no engine-only parameter to strip) the query is returned untouched —
 //! the T-09 promise that a signed URL survives the relay also holds for
 //! catch-up URLs. The engine-only `seek_name` / `seek_offset` parameters are
-//! removed from the forwarded query.
+//! always removed from the forwarded query, whatever happens to the value.
 //!
 //! Format table (all of them are recognised, and re-emitted the same way):
 //!
@@ -150,8 +151,9 @@ pub struct Rewrite {
 /// Rewrite the catch-up time in `query` (leading `?` optional).
 ///
 /// Returns `None` when the query must be forwarded unchanged: rewriting is
-/// disabled, no catch-up parameter and no engine-only parameter is present, the
-/// value is not a recognised time, or the rewrite would be a no-op.
+/// disabled, or there is neither a usable catch-up value nor an engine-only
+/// parameter to strip. When the only change is the removal of engine-only
+/// parameters, [`Rewrite::parameter`] is empty.
 pub fn rewrite_query(query: &str, cfg: &SeekConfig<'_>, user_agent: Option<&str>) -> Option<Rewrite> {
     if !cfg.enabled {
         return None;
@@ -170,37 +172,57 @@ pub fn rewrite_query(query: &str, cfg: &SeekConfig<'_>, user_agent: Option<&str>
         .iter()
         .any(|p| ENGINE_PARAMS.iter().any(|n| p.key.eq_ignore_ascii_case(n)));
 
-    let (name_idx, name, value) = find_seek_param(&params, url_name.as_deref().or(cfg.name))?;
-    let seek = parse_value(&value)?;
+    // `(index, name, client value, value to forward)` — `None` when the query
+    // carries no catch-up value we understand.
+    let hit = find_seek_param(&params, url_name.as_deref().or(cfg.name)).and_then(
+        |(idx, name, value)| {
+            let seek = parse_value(&value)?;
+            let tz = user_agent
+                .and_then(parse_tz_from_user_agent)
+                .or_else(|| cfg.default_timezone.and_then(parse_utc_offset))
+                .unwrap_or(0);
+            let (begin_offset, end_offset) = parse_seek_offset(url_offset.as_deref().or(cfg.offset));
+            let converted = convert_value(&seek, tz, begin_offset, end_offset);
+            Some((idx, name, value, converted))
+        },
+    );
 
-    let tz = user_agent
-        .and_then(parse_tz_from_user_agent)
-        .or_else(|| cfg.default_timezone.and_then(parse_utc_offset))
-        .unwrap_or(0);
-    let (begin_offset, end_offset) = parse_seek_offset(url_offset.as_deref().or(cfg.offset));
-
-    let converted = convert_value(&seek, tz, begin_offset, end_offset);
-
-    if converted == value && !strip_engine_params {
+    let value_changed = hit
+        .as_ref()
+        .is_some_and(|(_, _, from, to)| from != to);
+    if !value_changed && !strip_engine_params {
         return None; // nothing to change: keep the client's bytes
     }
 
     let mut out: Vec<String> = Vec::with_capacity(params.len() + 1);
     for (i, param) in params.iter().enumerate() {
+        // Engine-only parameters are never forwarded upstream.
         if ENGINE_PARAMS.iter().any(|n| param.key.eq_ignore_ascii_case(n)) {
             continue;
         }
-        if i == name_idx {
-            out.push(format!("{}={}", param.key, converted));
-        } else {
-            out.push(param.raw.clone());
+        match &hit {
+            // Only a value that actually changed is re-emitted decoded; an
+            // untouched value keeps the client's own bytes (and encoding).
+            Some((idx, _, from, to)) if *idx == i && from != to => {
+                out.push(format!("{}={}", param.key, to))
+            }
+            _ => out.push(param.raw.clone()),
         }
     }
-    Some(Rewrite {
-        query: out.join("&"),
-        parameter: name,
-        from: value,
-        to: converted,
+    let query = out.join("&");
+    Some(match hit {
+        Some((_, name, from, to)) => Rewrite {
+            query,
+            parameter: name,
+            from,
+            to,
+        },
+        None => Rewrite {
+            query,
+            parameter: String::new(),
+            from: String::new(),
+            to: String::new(),
+        },
     })
 }
 
@@ -213,12 +235,11 @@ struct Param {
     raw: String,
 }
 
-/// Split a query string into pairs. A pair without `=` keeps an empty value but
-/// still round-trips through `raw`.
+/// Split a query string into pairs. A pair without `=` keeps an empty value and
+/// empty segments are preserved, so a rebuild reproduces the original bytes.
 fn split_params(query: &str) -> Vec<Param> {
     query
         .split('&')
-        .filter(|s| !s.is_empty())
         .map(|pair| match pair.split_once('=') {
             Some((k, v)) => Param {
                 key: k.to_string(),
@@ -253,31 +274,22 @@ fn find_seek_param(params: &[Param], configured: Option<&str>) -> Option<(usize,
         Some(name) => vec![name],
         None => DEFAULT_SEEK_NAMES.to_vec(),
     };
-    for name in names {
-        let mut fallback: Option<(usize, String, String)> = None;
-        for (idx, param) in params.iter().enumerate() {
+    // `playseek` is probed before `tvdr`; a name that only carries unusable
+    // values (a template placeholder, garbage) falls through to the next one.
+    // Only a value we can parse is ever returned — the caller needs to parse it
+    // again to rewrite anything.
+    names.into_iter().find_map(|name| {
+        params.iter().enumerate().find_map(|(idx, param)| {
             if !param.key.eq_ignore_ascii_case(name) {
-                continue;
+                return None;
             }
-            let Some(value) = percent_decode(&param.value) else {
-                continue;
-            };
-            if value.len() > MAX_VALUE_LEN {
-                continue;
+            let value = percent_decode(&param.value)?;
+            if value.len() > MAX_VALUE_LEN || parse_value(&value).is_none() {
+                return None;
             }
-            let hit = (idx, param.key.clone(), value.clone());
-            if parse_value(&value).is_some() {
-                return Some(hit);
-            }
-            if fallback.is_none() && !value.contains('{') && !value.contains('}') {
-                fallback = Some(hit);
-            }
-        }
-        if fallback.is_some() {
-            return fallback;
-        }
-    }
-    None
+            Some((idx, param.key.clone(), value))
+        })
+    })
 }
 
 /// Percent-decode a query value. `+` is left as-is: catch-up values use it as
@@ -337,15 +349,21 @@ pub fn parse_utc_offset(spec: &str) -> Option<i32> {
 }
 
 /// Timezone declared by the client as a `TZ/UTC+8` marker inside its
-/// `User-Agent` (first marker wins, like rtp2httpd).
+/// `User-Agent` (first marker wins, like rtp2httpd). Anything the offset spec
+/// cannot use is cut off: `TZ/UTC-3.5` reads as `UTC-3`.
 pub fn parse_tz_from_user_agent(user_agent: &str) -> Option<i32> {
     let marker = user_agent.find("TZ/")? + 3;
     let tail = &user_agent[marker..];
+    let rest = tail
+        .strip_prefix("UTC")
+        .or_else(|| tail.strip_prefix("utc"))?;
     // The offset spec ends at the first character that cannot belong to it.
-    let end = tail
+    let end = rest
         .find(|c: char| !(c.is_ascii_digit() || c == '+' || c == '-' || c == ':'))
-        .unwrap_or(tail.len());
-    parse_utc_offset(&tail[..end])
+        .unwrap_or(rest.len());
+    // `3 + end` is a char boundary of `tail` (UTC is ASCII, `end` came from a
+    // `find` on `rest`).
+    parse_utc_offset(&tail[..3 + end])
 }
 
 /// Parse `a` or `a,b` into `(begin, end)` second offsets.
@@ -777,9 +795,45 @@ mod tests {
         )
         .unwrap();
         assert_eq!(out.to, "2024-01-01T04:00:00-2024-01-01T05:00:00");
-        // A negative offset suffix is not a range separator.
-        let out = rewrite_query("playseek=2024-01-01T12:00:00-05:00", &cfg, None).unwrap();
-        assert_eq!(out.to, "2024-01-01T04:00:00-05:00");
+        // A negative offset suffix is not a range separator: the whole value is
+        // one self-contained time, so only the offset moves it.
+        assert!(rewrite_query("playseek=2024-01-01T12:00:00-05:00", &cfg, None).is_none());
+        let cfg_shifted = SeekConfig {
+            offset: Some("3600"),
+            ..cfg
+        };
+        let out = rewrite_query("playseek=2024-01-01T12:00:00-05:00", &cfg_shifted, None).unwrap();
+        assert_eq!(out.to, "2024-01-01T13:00:00-05:00");
+    }
+
+    #[test]
+    fn engine_parameters_never_reach_upstream() {
+        // No catch-up value at all: only the engine-only pairs are removed.
+        let out = rewrite_query("foo=1&seek_offset=-60&seek_name=playseek", &cfg(), None).unwrap();
+        assert_eq!(out.query, "foo=1");
+        assert_eq!(out.parameter, "");
+        // An unusable value no longer stops the cleanup either.
+        let out = rewrite_query("playseek=not-a-time&seek_offset=-60", &cfg(), None).unwrap();
+        assert_eq!(out.query, "playseek=not-a-time");
+        // Untouched pairs keep their own encoding.
+        let out = rewrite_query("playseek=20240101120000%2D20240101130000&seek_offset=0", &cfg(), None)
+            .unwrap();
+        assert_eq!(out.from, "20240101120000-20240101130000");
+        assert_eq!(out.to, out.from);
+        assert_eq!(out.query, "playseek=20240101120000%2D20240101130000");
+    }
+
+    #[test]
+    fn tvdr_still_wins_when_playseek_is_unusable() {
+        let out = rewrite_query("playseek=garbage&tvdr=20240101120000", &cfg_offset("60"), None).unwrap();
+        assert_eq!(out.parameter, "tvdr");
+        assert_eq!(out.query, "playseek=garbage&tvdr=20240101120100");
+    }
+
+    #[test]
+    fn empty_segments_survive_a_rebuild() {
+        let out = rewrite_query("a=1&&playseek=20240101120000&", &cfg_offset("60"), None).unwrap();
+        assert_eq!(out.query, "a=1&&playseek=20240101120100&");
     }
 
     #[test]

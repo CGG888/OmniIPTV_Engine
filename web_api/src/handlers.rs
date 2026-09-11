@@ -1394,13 +1394,16 @@ fn upstream_query(raw_query: Option<&str>, state: &AppState, headers: &HeaderMap
     match seek::rewrite_query(query, &seek_config(state), user_agent) {
         Some(rewrite) => {
             // debug, not info: an HLS catch-up replays the query on every
-            // segment request.
-            tracing::debug!(
-                "catch-up seek rewritten {}={} -> {}",
-                rewrite.parameter,
-                rewrite.from,
-                rewrite.to
-            );
+            // segment request. An empty `parameter` means only the engine-only
+            // pairs were stripped.
+            if !rewrite.parameter.is_empty() {
+                tracing::debug!(
+                    "catch-up seek rewritten {}={} -> {}",
+                    rewrite.parameter,
+                    rewrite.from,
+                    rewrite.to
+                );
+            }
             format!("?{}", rewrite.query)
         }
         None => format!("?{}", query),
