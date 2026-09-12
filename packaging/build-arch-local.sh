@@ -39,9 +39,25 @@ esac
 
 # --- amd64 在 x86_64 宿主上：宿主 musl 直连（不需要 zig）---------------------
 if [ "$TRIPLE" = "x86_64-unknown-linux-musl" ] && [ "$(uname -m)" = "x86_64" ]; then
-  MUSL_CC="$(command -v x86_64-linux-musl-gcc || command -v musl-gcc || true)"
+  # 优先用引导脚本装的 musl 1.2.x wrapper（$HOME/bin/x86_64-linux-musl-gcc）；
+  # 退化顺序里**不能**先撞上系统 `musl-gcc`——Ubuntu 20.04 的是 musl 1.1.24，
+  # 与 Rust 1.98 的 musl std 不兼容（编出来启动即段错误）。
+  MUSL_CC=""
+  for cand in "$HOME/bin/x86_64-linux-musl-gcc" "$(command -v x86_64-linux-musl-gcc || true)" "$(command -v musl-gcc || true)"; do
+    [ -n "$cand" ] && [ -x "$cand" ] && { MUSL_CC="$cand"; break; }
+  done
   if [ -n "$MUSL_CC" ]; then
     rustup target add "$TRIPLE" >/dev/null 2>&1 || true
+    # 开工前自证 specs 生效：musl-gcc 的空 specs 会静默退回 glibc 头，
+    # C 依赖（ring / SQLite）被编成 glibc 符号，链接期才炸 undefined reference
+    # （open64 / __memcpy_chk / stat64 …）。这里提前挡住。
+    if ! "$MUSL_CC" -E -v - </dev/null 2>&1 | grep -q "x86_64-linux-musl"; then
+      cat >&2 <<EOF
+错误：$MUSL_CC 的 specs 没生效（include 搜索路径里没有 musl 头）。
+  修法：bash packaging/bootstrap-musl-x86_64.sh（重装 musl 1.2.x 并生成 specs）
+EOF
+      exit 1
+    fi
     # ring / SQLite 的 C 侧与最终链接都用 musl-gcc；ring 的构建脚本按
     # `x86_64-linux-musl-gcc` 这个名字找编译器，所以两个名字都指向它（见引导脚本）。
     export CC_x86_64_unknown_linux_musl="$MUSL_CC"
@@ -55,10 +71,37 @@ if [ "$TRIPLE" = "x86_64-unknown-linux-musl" ] && [ "$(uname -m)" = "x86_64" ]; 
     OUT_DIR="${OUT_DIR:-$PWD/dist}"
     export OUT_DIR
     echo "==> 编译 $ARCH（$TRIPLE，宿主 musl 直连：$MUSL_CC）"
-    cargo build --release --locked --target "$TRIPLE" -p omniiptv-engine --bin omniiptv-engine
+    build_log="$(mktemp)"
+    if ! cargo build --release --locked --target "$TRIPLE" -p omniiptv-engine --bin omniiptv-engine 2>&1 | tee "$build_log"; then
+      # 链接期出现 glibc-only 符号 = target 目录里残留着坏 specs 时代编出的 C 依赖，
+      # cargo 不会因为 specs 内容变了而重编它们（指纹只看 CC 路径，不看内容）。
+      if grep -qE 'undefined reference to (open64|__memcpy_chk|__memset_chk|stat64|mmap64)' "$build_log"; then
+        cat >&2 <<EOF
+
+错误：链接期出现 glibc-only 符号（open64 / __*_chk / *64）——
+  这是 target 里缓存的 C 依赖（ring / libsqlite3-sys）由"空 specs 的 musl-gcc"
+  或系统 glibc gcc 编出来的残留。**清的是一次性缓存，不是代码问题**，执行：
+    cargo clean -p libsqlite3-sys -p ring --target $TRIPLE
+  然后重跑本脚本即可。
+EOF
+      fi
+      rm -f "$build_log"
+      exit 1
+    fi
+    rm -f "$build_log"
     BIN="target/$TRIPLE/release/omniiptv-engine"
     file "$BIN"
-    file "$BIN" | grep -q 'statically linked' || { echo "错误：不是静态链接" >&2; exit 1; }
+    # 自包含判定必须看 readelf，不能看 `file`：musl 的静态 PIE 是 ET_DYN，
+    # `file` 会把它说成 "dynamically linked"（内核其实不加载任何解释器），
+    # 而空 specs 编出来的 glibc 静态可执行文件倒是会被说成 "statically linked"
+    # ——正好判反。真凭据是 INTERP 段 0 个 + NEEDED 项 0 个。
+    interp=$(readelf -l "$BIN" | grep -c INTERP)
+    needed=$(readelf -d "$BIN" 2>/dev/null | grep -c NEEDED)
+    echo "==> 自包含检查：INTERP=$interp NEEDED=$needed"
+    [ "$interp" = "0" ] && [ "$needed" = "0" ] || {
+      echo "错误：二进制不是自包含的（INTERP/NEEDED 应为 0）——检查 musl specs 是否生效" >&2
+      exit 1
+    }
     PACKED=$(bash packaging/pack-one.sh "$BIN" "$LABEL")
     echo "==> 体积：$(stat -c %s "$BIN") B"
     echo "==> 产物：$PACKED"

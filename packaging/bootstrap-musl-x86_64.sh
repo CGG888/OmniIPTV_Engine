@@ -35,11 +35,17 @@ for pkg in musl musl-dev musl-tools; do
   echo "    ok ${pkg}"
 done
 
-spec_in="$(find "$D" -name musl-gcc.specs | head -n1)"
-[ -n "$spec_in" ] || { echo "错误：没找到 musl-gcc.specs" >&2; exit 1; }
+# 注意：`find | head -n1` 有可能撞上**空文件**（或者 sed 写出空文件），此时
+# `gcc -specs=<空>` 会静默退回 gcc 自带 specs（= 用 glibc 头/库），产出的 .o 带
+# `open64` / `__memcpy_chk` 这类 glibc 符号，后面链 musl 时才报 undefined reference
+# ——**错误点离原因很远**，所以这里必须硬校验非空。
+spec_in="$(find "$D" -name musl-gcc.specs -size +0c | head -n1)"
+[ -n "$spec_in" ] || { echo "错误：没找到非空的 musl-gcc.specs" >&2; exit 1; }
 spec="$D/musl-gcc-local.specs"
 sed "s#/usr/lib/x86_64-linux-musl#$D/usr/lib/x86_64-linux-musl#g;
      s#/usr/include/x86_64-linux-musl#$D/usr/include/x86_64-linux-musl#g" "$spec_in" > "$spec"
+[ -s "$spec" ] || { echo "错误：生成的 specs 为空（$spec）" >&2; exit 1; }
+echo "    specs: $spec ($(stat -c%s "$spec") B, 源 $spec_in)"
 
 cat > "$HOME/bin/musl-gcc-1.2" <<EOF
 #!/bin/sh
@@ -48,8 +54,16 @@ EOF
 chmod +x "$HOME/bin/musl-gcc-1.2"
 ln -sf "$HOME/bin/musl-gcc-1.2" "$HOME/bin/x86_64-linux-musl-gcc"
 
-echo "==> 自检（纯 C 静态 + 一个 Rust hello 必须都能跑起来）"
+echo "==> 自检（specs 生效 + 纯 C 静态 + 一个 Rust hello 必须都能跑起来）"
 "$HOME/bin/musl-gcc-1.2" --version | head -n1
+# 直接问 gcc 要 include 搜索路径：specs 生效时必然出现本地 musl 头目录，
+# 空 specs / 没带 -specs 时这里只会是 glibc 的 /usr/include。
+if "$HOME/bin/musl-gcc-1.2" -E -v - </dev/null 2>&1 | grep -q "$D/usr/include/x86_64-linux-musl"; then
+  echo "    specs ok（include 搜索路径指向 $D）"
+else
+  echo "错误：specs 未生效——include 搜索路径里没有 $D/usr/include/x86_64-linux-musl" >&2
+  exit 1
+fi
 printf 'int main(void){return 0;}\n' > "$work/t.c"
 "$HOME/bin/musl-gcc-1.2" -static "$work/t.c" -o "$work/t" && "$work/t" && echo "    C ok"
 
