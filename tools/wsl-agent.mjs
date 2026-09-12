@@ -176,7 +176,11 @@ const WIN_Q = `"${winPathToWsl(WIN_REPO)}"`;
 const buildCmd = (arch) =>
   `cd ${REPO_Q} && OMNI_BUILD_COMMIT=${commitInfo().sha} bash packaging/build-arch-local.sh "${arch}"`;
 const SHELL = {
-  sync: `mkdir -p ${REPO_Q} && tar -C ${WIN_Q} --exclude=.git --exclude=target -czf /tmp/omni-sync.tgz . && tar -xzf /tmp/omni-sync.tgz -C ${REPO_Q} && echo synced`,
+  // `.tmp` 必须排除：它是本仓库的草稿区，而且 **agent 自己的 log / state / 产物回拉目录都在里面** ——
+  // sync 期间它一直在变，GNU tar 会报 "file changed as we read it" 并 **exit 1**，
+  // 于是 `&&` 之后的 check/build 全部不执行，门禁被无故判红（实测 #55/#56 就是这么红的：
+  // 文档提交 2.8s 就 "失败"，日志里只有这一行）。
+  sync: `mkdir -p ${REPO_Q} && tar -C ${WIN_Q} --exclude=.git --exclude=target --exclude=.tmp -czf /tmp/omni-sync.tgz . && tar -xzf /tmp/omni-sync.tgz -C ${REPO_Q} && echo synced`,
   check: `cd ${REPO_Q} && cargo check --workspace --all-targets --locked`,
   test: `cd ${REPO_Q} && cargo test --workspace --locked --exclude omni_qos_engine -- ${TEST_SKIPS.map((s) => `--skip ${s}`).join(' ')}`,
   // 注意：clean 只清编译缓存，**不得**删 dist —— 否则已构建的产物被"清理"掉
