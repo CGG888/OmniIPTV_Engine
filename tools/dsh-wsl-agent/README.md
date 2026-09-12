@@ -174,6 +174,8 @@ git config core.hooksPath .githooks
 | `GET  /push-check?sha=<sha>` | 能否推送 + 原因（`&plain=1` 返回纯文本 `OK/NO <原因>`，供钩子用） |
 | `GET  /acceptance?sha=<sha>` | 同上（别名，语义化读取） |
 | `POST /accept` | `{sha,state:passed\|failed,checks,note,reason,device,firmware}` 写验收结论 |
+| `GET  /gh-log?run=<id>` | **由本地 WSL 侧**拉取该 GitHub run 的日志报告（job/step 结论 + 关键错误行 + 尾部），`&tail=<n>` 调尾部行数、`&save=0` 不落盘 |
+| `GET  /gh-log?sha=<sha>` | 按提交定位：自动挑该提交的 run（**优先失败的**）；没有 run 时返回可读说明（日常 push 不触发 workflow） |
 
 ## 卸载
 
@@ -216,6 +218,15 @@ dsh plugin --profile web remove dsh-wsl-agent
 链接用**全 40 位 sha**（本仓库是私有库，缩写 sha 拼 `/commit/<sha>/checks` 这类子路径解析不了 → 404）；
 "跑了哪几次自动化、结果如何"由 agent 走认证 API 取（token 在运行时从 git 的 credential store 读，**不落盘、不进日志**），
 拿到就逐个列出真实 run 链接 + 结论，拿不到就退回通用页并如实标注，**不假装有 run**。
+
+**GitHub 运行日志（发版排错也在 WSL 侧）**：日常 push 不触发 workflow，所以"等 CI"这件事已经不存在；
+真正需要看 GitHub 的场合是**发版**（tag → `release.yml`）或任何自动化失败 —— 这时**不用 gh、也不用任何外部工具/技能**：
+在完整面板「回查」区，每个 run 链接旁有 **「日志」** 按钮，点开就是一份可读报告：
+run 元信息（状态/event/branch/sha/链接）→ 每个 job 的**全部 step** 及其结论（✔/✖/⊘）→ 失败 job 的**关键错误行**
+（`##[error]` / `error[E…]` / `panicked at` …）→ 该 job 日志的**尾部若干行**。
+原始日志按 job 落盘 `.tmp/gh-logs/<run>/<job>.txt`，报告落 `report.md`（AI 可直接读）。
+命令行等价物：`GET /gh-log?run=<id>`，或用提交定位 —— `GET /gh-log?sha=<sha>`（自动挑该提交的 run，**优先失败的**）。
+GitHub 的日志接口返回 zip（且匿名请求 403），agent 用 credential store 的 token 取回后自行解压（内置极简 ZIP 解析，无额外依赖）。
 
 **推荐的本地优先流程**：触发方式设成 `commit`（或直接用 `manual` 手动点），先点
 **「本地门禁」** —— 它在当前 HEAD 上跑同一条流水线，**不需要 push**；通过后再 `git push`。
@@ -267,3 +278,5 @@ dsh plugin --profile web remove dsh-wsl-agent
    本地这边发版通常只需「拉回产物」，要出别的架构再单独点 build。
 
 > 面板里「触发方式」的 ①/②/③ 就是对应这三种用法；上表把机制名换成了流程名，避免歧义。
+
+> 最后更新：2026-09-12 23:45

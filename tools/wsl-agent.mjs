@@ -47,6 +47,7 @@ import { randomBytes } from 'node:crypto';
 import { appendFileSync, existsSync, mkdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { userInfo, homedir } from 'node:os';
+import { inflateRawSync } from 'node:zlib';
 
 const argv = process.argv.slice(2);
 const argOf = (name, fallback) => {
@@ -543,6 +544,7 @@ async function refreshGhRuns(shas) {
     try {
       const runs = await ghApi(`/repos/${slug}/actions/runs?head_sha=${s}&per_page=20`);
       entry.runs = (runs.workflow_runs || []).map((r) => ({
+        id: r.id || 0,
         name: r.name || r.path || 'workflow', url: r.html_url || '',
         status: r.status || '', conclusion: r.conclusion || '', event: r.event || '',
       }));
@@ -559,6 +561,130 @@ async function refreshGhRuns(shas) {
     ghCache.set(s, entry);
   }
   broadcastStatus();
+}
+
+// --- GitHub run/job 日志（发版出问题时由**本地 WSL 侧**拉回来，不依赖外部 gh/技能）---
+// 为什么放在 agent 里：token 已经在手上（credential store，只在内存用）、私有库的认证路径已经通了，
+// 而"发版失败要看日志"这件事属于门禁链的延伸 —— 让面板/AI 都能一条 GET 拿到可读报告。
+/** GitHub 的日志接口返回 **zip**（每个 job 一个 .txt）。这里只认 stored(0)/deflate(8)，
+ *  够用且不必引入依赖；条目名在中央目录里，数据偏移必须按**本地文件头**重算（两者可不一致）。 */
+function readZipEntries(buf) {
+  const out = [];
+  let eocd = -1;
+  const floor = Math.max(0, buf.length - 22 - 65536); // 末尾注释最长 64KB
+  for (let i = buf.length - 22; i >= floor; i -= 1) {
+    if (buf.readUInt32LE(i) === 0x06054b50) { eocd = i; break; }
+  }
+  if (eocd < 0) return out;
+  const count = buf.readUInt16LE(eocd + 10);
+  let p = buf.readUInt32LE(eocd + 16);
+  for (let n = 0; n < count && p + 46 <= buf.length; n += 1) {
+    if (buf.readUInt32LE(p) !== 0x02014b50) break; // 中央目录签名
+    const method = buf.readUInt16LE(p + 10);
+    const compSize = buf.readUInt32LE(p + 20);
+    const nameLen = buf.readUInt16LE(p + 28);
+    const extraLen = buf.readUInt16LE(p + 30);
+    const commentLen = buf.readUInt16LE(p + 32);
+    const localOff = buf.readUInt32LE(p + 42);
+    const name = buf.slice(p + 46, p + 46 + nameLen).toString('utf8');
+    let text = '';
+    try {
+      const lNameLen = buf.readUInt16LE(localOff + 26);
+      const lExtraLen = buf.readUInt16LE(localOff + 28);
+      const dataAt = localOff + 30 + lNameLen + lExtraLen;
+      const raw = buf.slice(dataAt, dataAt + compSize);
+      text = (method === 0 ? raw : inflateRawSync(raw)).toString('utf8');
+    } catch { text = ''; }
+    out.push({ name, text });
+    p += 46 + nameLen + extraLen + commentLen;
+  }
+  return out;
+}
+
+const GH_LOG_DIR = () => join(dirname(LOG_FILE), 'gh-logs');
+/** 下载某个 run 的原始日志并落盘到 `.tmp/gh-logs/<run>/`（便于事后翻、也便于 AI 直接 read）。 */
+async function ghFetchRunLogs(runId, slug) {
+  const tok = githubToken();
+  const res = await fetch(`https://api.github.com/repos/${slug}/actions/runs/${runId}/logs`, {
+    // 这个接口返回 302 → 短期签名 URL，fetch 默认跟随；签名 URL **不接受** Authorization 头，
+    // 但 GitHub 会在重定向时忽略它（实测可用）。
+    headers: Object.assign({ 'user-agent': 'wsl-agent' }, tok ? { authorization: 'Bearer ' + tok } : {}),
+  });
+  if (!res.ok) throw new Error(`${res.status} ${res.statusText}`);
+  const buf = Buffer.from(await res.arrayBuffer());
+  const dir = join(GH_LOG_DIR(), String(runId));
+  try { mkdirSync(dir, { recursive: true }); } catch { /* 忽略 */ }
+  return readZipEntries(buf).map((e) => {
+    const safe = String(e.name).replace(/[\\/]/g, '_').replace(/^\.+/, '');
+    const file = join(dir, /\.txt$/i.test(safe) ? safe : safe + '.txt');
+    try { writeFileSync(file, e.text, 'utf8'); } catch { /* 忽略 */ }
+    return { name: e.name, file, text: e.text };
+  });
+}
+
+const GH_LOG_CACHE = new Map(); // runId → { at, text }
+/** 某个 run 的可读报告：run 元信息 + 每个 job 的失败步骤 + 失败 job 日志尾部（含 error 行）。
+ *  报告同时落盘 `report.md`，方便 AI/人直接看。 */
+async function ghRunReport(runId, tailN = 60, save = true) {
+  const web = remoteWebUrl();
+  if (!web || !/github\.com/i.test(web)) throw new Error('没有 github 远端地址，定位不到仓库');
+  const slug = web.replace(/^https?:\/\/github\.com\//i, '');
+  const run = await ghApi(`/repos/${slug}/actions/runs/${runId}`);
+  const jobs = await ghApi(`/repos/${slug}/actions/runs/${runId}/jobs?per_page=50`);
+  const lines = [];
+  lines.push(`# GitHub run ${runId} · ${run.name || run.path || ''}`);
+  lines.push(`状态 ${run.status}/${run.conclusion || '—'} · event=${run.event} · branch=${run.head_branch || ''}`);
+  lines.push(`sha ${run.head_sha || ''} · ${run.created_at || ''} → ${run.updated_at || ''}`);
+  lines.push(`链接 ${run.html_url || ''}`);
+  let note = '';
+  let texts = [];
+  if (save) {
+    try { texts = await ghFetchRunLogs(runId, slug); }
+    catch (err) { note = `⚠ 原始日志下载失败：${err.message}（下面只有 job/step 结论）`; }
+  }
+  const list = jobs.jobs || [];
+  const failed = list.filter((j) => j.conclusion && !['success', 'skipped', 'neutral'].includes(j.conclusion));
+  for (const j of list) {
+    const steps = j.steps || [];
+    lines.push('');
+    lines.push(`## job「${j.name}」${j.status}/${j.conclusion || '—'}（${j.started_at || ''} → ${j.completed_at || ''}）`);
+    // 步骤**全列**（✔ 成功 / ✖ 失败 / ⊘ 跳过）：全绿的 run 也要能一眼看出跑到哪、跳过了什么，
+    // 只列失败步骤会让"发版成功"的报告变成一张白纸。
+    for (const s of steps) {
+      const mark = s.conclusion === 'success' ? '✔' : s.conclusion === 'skipped' ? '⊘' : (s.conclusion ? '✖' : '·');
+      lines.push(`  ${mark} step ${s.number} ${s.name} → ${s.conclusion || s.status || '—'}`);
+    }
+    if (!steps.length) lines.push('  （该 run 没有 step 明细）');
+  }
+  // 日志尾部：优先给失败的 job（按名字匹配 zip 里的条目），没有失败就给最后 3 个
+  const pick = (jobName) => texts.find((t) => String(t.name).includes(jobName))
+    || texts.find((t) => String(t.name).replace(/[\\/]/g, '_').includes(String(jobName).replace(/[\\/]/g, '_')));
+  const wanted = (failed.length ? failed : list.slice(-3)).map((j) => ({ job: j, log: pick(j.name) })).filter((x) => x.log);
+  for (const { job, log } of wanted) {
+    const all = String(log.text).replace(/\r/g, '').split('\n');
+    const errs = all.filter((l) => /##\[error\]|\berror\[E\d+\]|panicked at|error:|FAILED|No such file|not found/i.test(l)).slice(0, 40);
+    lines.push('');
+    lines.push(`## 日志「${job.name}」${failed.length ? '（失败）' : ''}｜文件 .tmp/gh-logs/${runId}/${String(log.name).replace(/[\\/]/g, '_')}`);
+    if (errs.length) { lines.push(`-- 关键行（${errs.length} 条，已截断）--`); lines.push(...errs); }
+    lines.push(`-- 尾部 ${tailN} 行 --`);
+    lines.push(...all.slice(-tailN));
+  }
+  if (note) lines.splice(4, 0, note);
+  const text = lines.join('\n');
+  if (save) {
+    try { writeFileSync(join(GH_LOG_DIR(), String(runId), 'report.md'), text, 'utf8'); } catch { /* 忽略 */ }
+  }
+  GH_LOG_CACHE.set(String(runId), { at: Date.now(), text });
+  return { run, text, failed: failed.length, files: texts.map((t) => t.file) };
+}
+
+/** 某个 sha 上**最近的** run（发版/推送后按提交定位用）。 */
+async function ghRunsForSha(sha) {
+  const web = remoteWebUrl();
+  if (!web || !/github\.com/i.test(web)) throw new Error('没有 github 远端地址，定位不到仓库');
+  const slug = web.replace(/^https?:\/\/github\.com\//i, '');
+  const r = await ghApi(`/repos/${slug}/actions/runs?head_sha=${sha}&per_page=20`);
+  return { slug, runs: r.workflow_runs || [] };
 }
 
 function emit(event) {  const payload = `data: ${JSON.stringify(event)}\n\n`;
@@ -702,6 +828,8 @@ function status() {
     pullDir: PULL_DIR,
     keepArtifacts: KEEP_ARTIFACTS,
     logFile: LOG_FILE,
+    // GitHub run 原始日志的落点（面板「日志」按钮 / `GET /gh-log` 会写到这里，便于事后翻）
+    ghLogDir: GH_LOG_DIR(),
     stateFile: STATE_FILE,
     lockFile: LOCK_FILE,
     tokenFile: TOKEN_FILE,
@@ -1697,6 +1825,10 @@ a{color:var(--accent)}a:hover{color:#93c5fd}
 #modal{position:fixed;inset:0;background:rgba(2,6,23,.62);display:flex;align-items:center;justify-content:center;z-index:99}
 #modal .mbody{background:linear-gradient(180deg,var(--panel) 0%,var(--panel-2) 100%);border:1px solid var(--line-2);
   border-radius:var(--radius);padding:14px 16px;box-shadow:0 20px 60px -20px #000;max-width:min(560px,90vw)}
+/* 长文本弹窗（GitHub run 日志）：宽一点、内部滚动 —— 日志会长到几百行，遮罩层不影响页面高度预算 */
+#modal .mbody.wide{max-width:min(1100px,94vw)}
+.ghpre{max-height:62vh;overflow:auto;background:#0b1526;border:1px solid var(--line);border-radius:6px;
+  padding:8px 10px;margin:8px 0;font-size:11.5px;line-height:1.5;white-space:pre-wrap;word-break:break-word}
 .pass{background:#14532d;color:#4ade80;font-weight:700}.fail{background:#7f1d1d;color:#fca5a5;font-weight:700}
 /* 固定行高 + 卡片内滚动：最近任务 5 行 / 当前任务错误 5 行 / 错误汇总 10 行。
    行高统一走 CSS 变量，max-height 由行数算出；错误行强制单行省略 —— 否则长路径
@@ -2039,7 +2171,9 @@ function renderCommits(list) {
   $('cmtMeta').innerHTML = '已选 <b>' + esc(c.sha) + '</b> · ' + esc(c.lastAt || '')
     + (c.url ? ' · <a href="' + esc(c.url) + '" target="_blank" rel="noreferrer">GitHub 提交</a>' : '')
     + ((c.runs || []).length
-      ? ' · ' + c.runs.map((r2) => '<a href="' + esc(r2.url) + '" target="_blank" rel="noreferrer">' + esc(r2.name) + '</a>（' + esc(r2.conclusion || r2.status || '—') + '）').join(' · ')
+      ? ' · ' + c.runs.map((r2) => '<a href="' + esc(r2.url) + '" target="_blank" rel="noreferrer">' + esc(r2.name) + '</a>（'
+        + esc(r2.conclusion || r2.status || '—') + '）'
+        + (r2.id ? ' <a href="#" class="ghlog" data-ghlog="' + esc(r2.id) + '" title="由本地 WSL 侧拉取这次 run 的日志（失败时给关键行+尾部）">日志</a>' : '')).join(' · ')
       : (c.checksUrl ? ' · <a href="' + esc(c.checksUrl) + '" target="_blank" rel="noreferrer">运行列表</a> <span class="muted">（该提交暂无 run）</span>' : ''))
     + (c.releaseUrl ? ' · <a href="' + esc(c.releaseUrl) + '" target="_blank" rel="noreferrer">Release ' + esc(c.tag || '') + '</a>' : '')
     + ' · ' + esc(KIND_TEXT[c.kind] || KIND_TEXT.unknown)
@@ -2213,6 +2347,40 @@ function askScope(title, names) {
   });
 }
 const pushLog = (m) => { log.insertAdjacentHTML('beforeend', '<span class="ok">' + esc(new Date().toLocaleTimeString('zh-CN', { hour12: false })) + ' ' + esc(m) + '</span>' + String.fromCharCode(10)); log.scrollTop = log.scrollHeight; };
+
+/** 长文本弹窗：给 GitHub run 日志这类"要看全文"的东西用（遮罩层，不动页面布局）。 */
+function showText(title, text, note) {
+  const old = $('modal'); if (old) old.remove();
+  const box = document.createElement('div');
+  box.id = 'modal';
+  box.innerHTML = '<div class="mbody wide"><b>' + esc(title) + '</b>'
+    + (note ? '<div class="muted" style="margin:6px 0">' + esc(note) + '</div>' : '')
+    + '<pre class="ghpre"></pre>'
+    + '<div class="accrow"><button class="accbtn" data-close="1">关闭</button></div></div>';
+  box.querySelector('pre').textContent = text || '(空)';
+  document.body.appendChild(box);
+  box.querySelector('button[data-close]').onclick = () => box.remove();
+  box.onclick = (e) => { if (e.target === box) box.remove(); };
+}
+
+/** 「日志」按钮：由**本地 WSL 侧**去拉 GitHub 的 run 日志（agent 有 token；不依赖 gh/外部技能）。
+ *  发版失败时人只要点这一下，就能看到失败步骤 + 关键错误行 + 尾部日志。 */
+document.addEventListener('click', async (e) => {
+  const a = e.target && e.target.closest ? e.target.closest('a.ghlog') : null;
+  if (!a) return;
+  e.preventDefault();
+  const id = a.getAttribute('data-ghlog');
+  const back = a.textContent;
+  a.textContent = '拉取中…';
+  try {
+    const r = await fetch(BASE + 'gh-log?run=' + encodeURIComponent(id) + '&tail=60&' + WSP() + '&token=' + encodeURIComponent(token));
+    const t = await r.text();
+    showText('GitHub run ' + id, t, '由本地 WSL 侧拉取；原始日志已落盘 ' + (lastStatus && lastStatus.ghLogDir ? lastStatus.ghLogDir : '.tmp/gh-logs') + '/' + id);
+  } catch (err) {
+    showText('拉取 GitHub 日志失败', String(err && err.message ? err.message : err));
+  }
+  a.textContent = back;
+});
 
 const es = new EventSource(BASE + 'events?' + WSP() + 'token=' + encodeURIComponent(token));
 es.onmessage = (e) => {
@@ -2416,6 +2584,33 @@ const server = createServer(async (req, res) => {
     }
     const last = history[history.length - 1] || null;
     return json(200, { job: last, kind: last ? last.errorKind : 'none', errors: last ? last.errors : [] });
+  }
+  // GitHub run 的**错误日志**：发版（tag → release.yml）或任何自动化失败时，由本地 WSL 侧拉回来。
+  // 面板的「日志」按钮、AI 读错、人工排查都走这一条；不需要 gh/其它技能（token 在 agent 手里）。
+  if (url.pathname === '/gh-log') {
+    const tailN = Math.min(Math.max(Number(url.searchParams.get('tail') || 60) || 60, 5), 2000);
+    const save = url.searchParams.get('save') !== '0';
+    try {
+      let runId = String(url.searchParams.get('run') || '').trim();
+      const sha = shaKey(url.searchParams.get('sha') || '');
+      if (!runId && sha) {
+        const { runs } = await ghRunsForSha(sha);
+        if (!runs.length) {
+          return send(200, 'text/plain; charset=utf-8', `该提交（${sha}）在 GitHub 上没有任何自动化运行记录。\n`
+            + '（本仓库日常 push 不触发 workflow；发版才会跑 release.yml —— 先确认 tag 是否推上去了。）\n');
+        }
+        const pick = runs.find((r) => r.conclusion && r.conclusion !== 'success') || runs[0];
+        runId = String(pick.id);
+      }
+      if (!/^\d+$/.test(runId)) return json(400, { ok: false, error: '需要 run=<id> 或 sha=<sha>' });
+      const cached = GH_LOG_CACHE.get(runId);
+      if (cached && Date.now() - cached.at < 30000) return send(200, 'text/plain; charset=utf-8', cached.text + '\n');
+      const rep = await ghRunReport(runId, tailN, save);
+      return send(200, 'text/plain; charset=utf-8', rep.text + '\n');
+    } catch (err) {
+      push(`[gh-log] 拉取失败：${String(err.message || err)}`, 'error');
+      return json(502, { ok: false, error: `拉取 GitHub 日志失败：${String(err.message || err)}` });
+    }
   }
   if (url.pathname === '/artifacts') { const list = await refreshArtifacts(); return json(200, { artifacts: list, pullDir: PULL_DIR }); }
 
