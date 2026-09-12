@@ -20,6 +20,7 @@ import { join } from 'node:path';
 import {
   workspaceKey, derivePort, agentPaths, readLock, pidAlive, checkTrust, spawnSpec,
   configFileOf, readJsonFile, writeJsonFile, normalizeConfig, migrateConfig, CONFIG_VERSION,
+  DEFAULT_ACCEPT_CHECKS, DEFAULT_DEPLOY_HINT,
   ensureToken, workspaceReadiness,
 } from './host-core.js';
 
@@ -37,6 +38,7 @@ export function apply(ctx, config = {}) {
     // （旧默认 auto=开 / push / mipsel 会让"什么都没设"也变成"每次推送自动打一个包"。）
     wslRepo: 'omni-build', auto: false, trigger: 'commit', autoRef: 'github/main', autoArch: '', nodePath: process.execPath,
     trustedHosts: [], workspaces: [{ name: 'omni-iptv-engine', root: repoOfPlugin }],
+    acceptChecks: DEFAULT_ACCEPT_CHECKS, deployHint: DEFAULT_DEPLOY_HINT,
   };
   // 配置优先级：**面板保存过的值 > profile 里 config 写的值 > 内置默认**。
   // 也就是"打开插件就能设置"，不必去手改 cordis.patch.yml（用户明确要的）。
@@ -52,11 +54,12 @@ export function apply(ctx, config = {}) {
   const publicConfig = () => ({
     wslRepo: cfg.wslRepo, auto: cfg.auto, trigger: cfg.trigger, autoRef: cfg.autoRef, autoArch: cfg.autoArch,
     trustedHosts: cfg.trustedHosts, workspaces: cfg.workspaces, path: configPath,
+    acceptChecks: cfg.acceptChecks, deployHint: cfg.deployHint,
   });
 
   /** key → { name, root, handle, lastError }。handle 存在 == 由**本插件**托管的实例。 */
   const registry = new Map();
-  for (const w of cfg.workspaces) registry.set(workspaceKey(w.root), { ...w, handle: undefined, lastError: '' });
+  for (const w of cfg.workspaces) registry.set(workspaceKey(w.root), { ...w, acceptChecks: cfg.acceptChecks, deployHint: cfg.deployHint, handle: undefined, lastError: '' });
 
   const tokenOf = (root) => {
     try { return readFileSync(agentPaths(root).token, 'utf8').trim(); } catch { return ''; }
@@ -105,6 +108,7 @@ export function apply(ctx, config = {}) {
         nodePath: cfg.nodePath, script: agentPaths(rec.root).script, repoRoot: rec.root,
         port: derivePort(key), token, wslRepo: rec.wslRepo,
         auto: rec.auto, autoOn: rec.trigger || cfg.trigger, autoRef: rec.autoRef, autoArch: rec.autoArch,
+        acceptChecks: cfg.acceptChecks, deployHint: cfg.deployHint,
       }));
     } catch (err) {
       rec.lastError = `派生失败：${err?.message || err}`;
@@ -170,15 +174,20 @@ export function apply(ctx, config = {}) {
       if (rec) {
         // agent 是**启动时**读 --auto-on/--auto-arch 等的：这些设置一变，必须重启才生效，
         // 否则面板显示的是新设置、跑的却是旧方式（用户报的正是这个不一致）。
-        const changed = ['trigger', 'auto', 'autoRef', 'autoArch', 'wslRepo'].filter((f) => String(rec[f]) !== String(w[f]));
+        // acceptChecks/deployHint 是**顶层全局**设置（记录里存的只是生效副本），所以拿 next 比 ——
+        // 与工作区字段比会永远"不相等"，于是每次保存都白重启一次服务。
+        const GLOBALS = ['acceptChecks', 'deployHint'];
+        const changed = ['trigger', 'auto', 'autoRef', 'autoArch', 'wslRepo'].filter((f) => String(rec[f]) !== String(w[f]))
+          .concat(GLOBALS.filter((f) => String(rec[f]) !== String(next[f])));
         Object.assign(rec, w);
+        for (const f of GLOBALS) rec[f] = next[f]; // 记下生效副本，供下次比较
         if (changed.length) {
           log(rec.name + '：派生参数变化（' + changed.join(',') + '）→ 重启服务以生效');
           Promise.resolve(stop(rec)).then(() => ensure(rec)).catch(() => {});
         }
         continue;
       }
-      const fresh = { ...w, handle: undefined, lastError: '' };
+      const fresh = { ...w, acceptChecks: next.acceptChecks, deployHint: next.deployHint, handle: undefined, lastError: '' };
       registry.set(k, fresh);
       ensure(fresh);
     }

@@ -52,6 +52,10 @@ window.__ModuleLoader__.load({
     const modeText = (m) => (m === 'commit' ? '本地 commit 后触发' : m === 'manual' ? '仅手动（用本地门禁按钮）' : 'push 后触发');
     // 改动类型（agent 侧按 GitHub CI 当年的 paths-ignore 同一套路径规则判定）
     const KIND_TEXT = { docs: '纯文档·免门禁', mixed: '文档+代码·需门禁', code: '纯代码·需门禁', unknown: '未知' };
+    // 实体机验收：出包成功后由人确认，通过才允许推送（pre-push 钩子读同一个结论）
+    const ACC_TEXT = { pending: '待验收（请在实体机上试包）', passed: '已验收（允许推送）', failed: '验收未通过（推送被拦）', none: '无' };
+    /** 最新一条有验收结论的归档 —— 归档按时间倒序。 */
+    const latestAcceptance = (st) => (st && st.commits ? st.commits.find((c) => c.acceptanceState && c.acceptanceState !== 'none') : null);
     // **必须把出包类型显式写出来**：只显示"附加 xxx"时，"一个架构都没勾"和"没配置"在界面上
     // 长得一模一样，用户看不出这一轮到底会不会 build（反馈原文："要显示对应的 build 类型"）。
     const packText = (arch) => (String(arch || '').trim() ? '出包 ' + arch : '不出包（只 sync → check）');
@@ -197,11 +201,30 @@ window.__ModuleLoader__.load({
             btnRow('④ 其他', [
               btn('打开完整面板', openFull, !cur.running),
             ]),
+            btnRow('⑤ 实体机验收', [
+              btn(busy === 'acc' ? '处理中…' : '去完整面板验收', async () => {
+                setBusy('acc'); setActMsg('');
+                const c = latestAcceptance(st);
+                openFull();
+                setActMsg(c && c.acceptanceState === 'pending'
+                  ? '已打开完整面板：「实体机验收」卡片里勾完清单、填设备/备注，点「验收通过」后即可推送'
+                  : '已打开完整面板（验收卡片就在最上方）');
+                setBusy('');
+              }, !cur.running),
+            ]),
             actMsg ? React.createElement('div', { style: { color: '#94a3b8', marginTop: 4 } }, actMsg) : null,
 
           st ? React.createElement('div', { style: { border: '1px solid #1e293b', borderRadius: 8, padding: 10 } },
             row('HEAD', ((st.commit && st.commit.sha) || '?')
               + (st.commit && st.commit.kind ? '（' + (KIND_TEXT[st.commit.kind] || '未知') + '）' : '')),
+            (function () {
+              const c = latestAcceptance(st);
+              if (!c) return row('实体机验收', '—');
+              const a = c.acceptance || {};
+              return row('实体机验收', (ACC_TEXT[a.state] || a.state || '—') + ' · ' + c.sha
+                + (a.state === 'passed' && a.at ? '（' + a.at + (a.by ? ' · ' + a.by : '') + '）' : '')
+                + (a.state === 'failed' && a.reason ? '（' + a.reason + '）' : ''));
+            })(),
             row('当前任务', st.running ? ('#' + st.running.id + ' ' + st.running.action + ' · ' + st.running.seconds + 's') : '空闲'),
             row('最近任务结果', st.lastJob ? ('#' + st.lastJob.id + ' ' + (st.lastJob.exitCode === 0 ? 'PASS' : 'FAIL')
               + (st.lastJob.errorKind && st.lastJob.errorKind !== 'none' ? ' · ' + st.lastJob.errorKind : '')) : '—'),
@@ -313,6 +336,14 @@ window.__ModuleLoader__.load({
             input('trustedHosts', (cfg.trustedHosts || []).join(', '),
               (v) => patch({ trustedHosts: v.split(',').map((s) => s.trim()).filter(Boolean) }),
               '局域网访问时填 192.168.x.x:3080，可空', 420),
+            React.createElement('div', { style: { color: '#94a3b8', marginTop: 10 } }, '实体机验收（出包后、推送前）'),
+            input('验收清单', cfg.acceptChecks == null ? '' : cfg.acceptChecks,
+              (v) => patch({ acceptChecks: v }), '逗号分隔；留空 = 不校验勾选', 420),
+            React.createElement('div', { style: { color: '#64748b', margin: '0 0 6px 132px' } },
+              '出包成功后，完整面板的「实体机验收」卡片会按这份清单渲染勾选框；'
+              + '全部勾上才允许「验收通过」，通过后推送才被 pre-push 钩子放行。不适用的项目直接从清单里删掉。'),
+            input('部署提示', cfg.deployHint == null ? '' : cfg.deployHint,
+              (v) => patch({ deployHint: v }), '验收入口里显示的部署步骤', 420),
             React.createElement('div', { style: { color: '#94a3b8', marginTop: 10 } }, '工作区'),
             (cfg.workspaces || []).map((w, i) => React.createElement('div', { key: i, style: { display: 'flex', gap: 6, alignItems: 'center', margin: '4px 0' } },
               React.createElement('input', { value: w.name || '', placeholder: '名称', onChange: (e) => patchWs(i, { name: e.target.value }),

@@ -1,0 +1,82 @@
+#!/bin/sh
+# ---------------------------------------------------------------------------
+# pre-push —— 推送前置：本地门禁 + 实体机验收，**fail-closed**。
+#
+# 判定不在这里重复实现：唯一来源是工作区 agent 的 GET /push-check
+# （纯文本 "OK <原因>" / "NO <原因>"），面板与 AI 读的是同一个结论。
+#   纯文档提交（*.md / docs/** / tasks/**）→ agent 直接判 OK，可直接推
+#   代码/文档+代码                          → 必须 门禁通过 + 实体机验收通过
+#
+# 逃生口：git push --no-verify（会留在 shell 历史里 —— 属于"我知道我在跳过什么"）
+#
+# 启用（每个 clone 一次）：git config core.hooksPath .githooks
+# ---------------------------------------------------------------------------
+set -u
+
+repo_root=$(git rev-parse --show-toplevel 2>/dev/null) || exit 0
+lock="$repo_root/.tmp/wsl-agent.lock"
+ZERO=0000000000000000000000000000000000000000
+MAX_CHECK=20   # 一次推太多提交就只查末端（并说明），免得一次推送打几十个请求
+
+fail() {
+  echo "" >&2
+  echo "✖ 推送被拦下：$1" >&2
+  shift
+  for line in "$@"; do [ -n "$line" ] && echo "  $line" >&2; done
+  echo "" >&2
+  echo "  验收怎么做：左侧栏「WSL 门禁」→「去完整面板验收」（勾清单 + 填设备/备注 → 验收通过）" >&2
+  echo "  确实要跳过：git push --no-verify" >&2
+  echo "" >&2
+  exit 1
+}
+
+command -v curl >/dev/null 2>&1 || fail "找不到 curl（本机应自带 C:\\Windows\\System32\\curl.exe）"
+[ -f "$lock" ] || fail "本地 agent 没在跑（$lock 不存在）" \
+  "先在 DSH 左侧栏「WSL 门禁」里点「启动」，或直接跑：node tools/wsl-agent.mjs"
+
+port=$(sed -n 's/.*"port"[[:space:]]*:[[:space:]]*\([0-9][0-9]*\).*/\1/p' "$lock" | head -n1)
+[ -n "$port" ] || fail "读不出 agent 端口（$lock 里没有 port）"
+
+# token 约定放在 <repo>/.tmp/wsl-agent-token；取不到就退回锁里的 tokenFile（反斜杠转斜杠）
+token_file="$repo_root/.tmp/wsl-agent-token"
+if [ ! -f "$token_file" ]; then
+  token_file=$(sed -n 's/.*"tokenFile"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' "$lock" | head -n1 | tr '\\' '/')
+fi
+[ -f "$token_file" ] || fail "找不到 token 文件（$token_file）"
+token=$(tr -d '\r\n' < "$token_file")
+
+check_one() {
+  sha="$1"
+  out=$(curl -sS --max-time 8 "http://127.0.0.1:$port/push-check?plain=1&sha=$sha&token=$token" 2>&1)
+  rc=$?
+  [ "$rc" -eq 0 ] || fail "问不到本地 agent（curl 退出码 $rc）：$out" "agent 可能在重启，稍后再推"
+  verdict=$(printf '%s' "$out" | head -n1 | cut -d' ' -f1)
+  reason=$(printf '%s' "$out" | head -n1 | cut -d' ' -f2-)
+  if [ "$verdict" != "OK" ]; then
+    fail "$sha 未满足推送前置：$reason"
+  fi
+}
+
+while read -r local_ref local_sha remote_ref remote_sha; do
+  [ "$local_sha" = "$ZERO" ] && continue            # 删除分支：没有要推的提交
+  if [ "$remote_sha" = "$ZERO" ]; then
+    # 新分支：拿不到范围，只查末端，并说清楚
+    echo "[pre-push] 新分支 $local_ref：只校验末端提交 $local_sha" >&2
+    check_one "$local_sha"
+    continue
+  fi
+  range=$(git rev-list "$remote_sha..$local_sha" 2>/dev/null | wc -l | tr -d ' ')
+  if [ -z "$range" ] || [ "$range" -eq 0 ]; then
+    check_one "$local_sha"                          # 没有新提交（例如只改远端跟踪）
+  elif [ "$range" -gt "$MAX_CHECK" ]; then
+    echo "[pre-push] $local_ref 有 $range 个提交，只校验末端（上限 $MAX_CHECK）" >&2
+    check_one "$local_sha"
+  else
+    # 逐个校验：每个要上去的提交都该满足前置（纯文档在 agent 侧自动放行）
+    for sha in $(git rev-list "$remote_sha..$local_sha"); do
+      check_one "$sha"
+    done
+  fi
+done
+
+exit 0

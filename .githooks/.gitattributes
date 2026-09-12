@@ -1,0 +1,6 @@
+# Git hooks (enabled per clone with: git config core.hooksPath .githooks)
+#
+# The pre-push hook gates pushes on the local build gate AND on the
+# real-hardware acceptance recorded in the workspace agent. Keep hooks
+# LF: sh on Git for Windows dies on a CRLF shebang.
+* text eol=lf

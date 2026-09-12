@@ -46,6 +46,7 @@ import { createServer } from 'node:http';
 import { randomBytes } from 'node:crypto';
 import { appendFileSync, existsSync, mkdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
+import { userInfo } from 'node:os';
 
 const argv = process.argv.slice(2);
 const argOf = (name, fallback) => {
@@ -311,6 +312,74 @@ function classifyChange(to, from) {
   return cls;
 }
 
+/** 工作树是否干净（用于"这次构建的东西是不是提交内容"的判定）。 */
+function treeClean() {
+  try {
+    return execFileSync('git', ['-C', WIN_REPO, 'status', '--porcelain'], { encoding: 'utf8' }).trim() === '';
+  } catch { return false; }
+}
+
+// --- 实体机验收（推送前的最后一道门）----------------------------------------
+/** 验收状态机：none（还没出包/没验收）→ pending（包已就绪，等人在实体机上试）
+ *  → passed（通过，允许推送）/ failed（打回，禁止推送，修完新 commit 重走）。
+ *  结论存在 commit 归档里（跨重启存活），**面板、AI、pre-push 钩子读的是同一份**。 */
+const ACCEPT_STATES = ['none', 'pending', 'passed', 'failed'];
+const blankAcceptance = () => ({
+  state: 'none', at: '', by: '', note: '', reason: '', device: '', firmware: '',
+  checks: {}, artifacts: [], dirty: false,
+});
+const sameArtifactSet = (a, b) => JSON.stringify(a || []) === JSON.stringify(b || []);
+
+/** 某个 sha 对应的、**现在还在 dist/ 里**的产物快照（按名字排序，便于比较）。 */
+const artifactSnapshot = (k) => artifacts
+  .filter((a) => shaKey((SHA_IN_NAME_RE.exec(String(a.name || '')) || [])[1]) === k)
+  .map((a) => ({ name: a.name, size: a.size }))
+  .sort((a, b) => String(a.name).localeCompare(String(b.name)));
+
+/** 任务结束后决定验收状态。成功的门禁/出包 → 进入"待验收"并记下产物快照。
+ *  同一批产物、干净树、且已经验收通过过 → 保持通过（no-op 重跑不该逼人再验一次）。 */
+function settleAcceptance(job) {
+  const k = shaKey(job.commit);
+  const r = k ? commitArchive.get(k) : null;
+  if (!r) return;
+  if (job.exitCode === 0 && /check/.test(job.action)) r.checked = true; // 门禁真的跑过并通过
+  const snap = artifactSnapshot(k);
+  if (!snap.length) return; // 这一轮没出包（只门禁）→ 没什么可验收的
+  r.dirty = !!job.dirtyAtStart;
+  const a = r.acceptance || blankAcceptance();
+  if (a.state === 'passed' && sameArtifactSet(a.artifacts, snap) && !r.dirty) return;
+  r.acceptance = { ...blankAcceptance(), state: 'pending', artifacts: snap, dirty: r.dirty };
+  push(`[验收] ${k} 产物就绪（${snap.length} 个）→ 待实体机验收`
+    + (r.dirty ? '（⚠ 构建时工作树是脏的：这个包不是该提交的内容，不能作为验收依据）' : ''), r.dirty ? 'warn' : 'ok');
+  saveState();
+}
+
+/** 能不能推送这个 sha —— **唯一判定入口**（面板、AI、pre-push 钩子共用同一套结论）。
+ *  fail-closed：任何一项说不清，就不许推。 */
+function pushReadiness(sha) {
+  const k = shaKey(sha);
+  if (!k) return { ok: false, sha: k, state: 'none', reason: '拿不到提交 sha' };
+  const r = commitArchive.get(k);
+  if (!r) return { ok: false, sha: k, kind: 'unknown', state: 'none', reason: '这个提交没有归档记录：先在本地跑一次门禁（面板「本地门禁」）' };
+  const acc = r.acceptance || blankAcceptance();
+  const base = { sha: k, kind: r.kind, state: acc.state, acceptance: acc };
+  if (r.kind === 'docs') return { ...base, ok: true, reason: '纯文档提交：免门禁、免验收' };
+  if (!r.checked) return { ...base, ok: false, reason: '还没在这个提交上跑通过门禁（cargo check）' };
+  if (r.status !== 'pass') return { ...base, ok: false, reason: `这个提交最近一次任务是「${r.status}」（失败/已停止）：先修好再验` };
+  if (r.dirty) return { ...base, ok: false, reason: '构建时工作树是脏的：无法确认验收的就是提交内容（先提交，再在干净树上重跑门禁）' };
+  if (acc.state === 'pending') return { ...base, ok: false, reason: '产物已就绪但还没做实体机验收（面板「验收」卡片）' };
+  if (acc.state === 'failed') return { ...base, ok: false, reason: '实体机验收未通过：' + (acc.reason || '未填原因') };
+  if (acc.state !== 'passed') return { ...base, ok: false, reason: '还没有实体机验收记录' };
+  if (!(acc.artifacts || []).length) return { ...base, ok: false, reason: '验收记录里没有任何产物快照（没有可测的包）' };
+  return { ...base, ok: true, reason: `门禁通过 + 实体机验收通过（${acc.at}${acc.by ? '，' + acc.by : ''}）`, artifacts: acc.artifacts };
+}
+
+/** 验收清单 / 部署提示：可配置（插件设置里改），面板拿它渲染勾选项与部署步骤。 */
+const ACCEPT_CHECKS = String(argOf('--accept-checks', process.env.WSL_AGENT_ACCEPT_CHECKS
+  || '组播播放正常,FCC 起播正常,时移正常,连续播放 10 分钟不花屏') ).split(',').map((s) => s.trim()).filter(Boolean);
+const DEPLOY_HINT = argOf('--deploy-hint', process.env.WSL_AGENT_DEPLOY_HINT
+  || 'scp 包到路由器 /tmp → 覆盖 /usr/local/bin/omniiptv-engine → /etc/init.d/omniiptv-engine restart');
+
 function emit(event) {  const payload = `data: ${JSON.stringify(event)}\n\n`;
   for (const res of [...clients]) {
     // 半开连接上 write 会 EPIPE/ERR_STREAM_WRITE_AFTER_END，一个坏连接不能拖垮整轮广播
@@ -422,6 +491,7 @@ function status() {
     lastJob: history[history.length - 1] || null,
     history: history.slice(-HISTORY_MAX),
     commits: commitList(),
+    accept: { checks: ACCEPT_CHECKS, deployHint: DEPLOY_HINT, states: ACCEPT_STATES },
     watch: { on: watch.on, mode: watch.mode, arch: watch.arch, ref: watch.ref, lastBuiltSha: watch.lastBuiltSha, lastAutoSha: watch.lastAutoSha, lastAutoAt: watch.lastAutoAt, intervalMs: AUTO_POLL_MS },
   };
 }
@@ -474,6 +544,9 @@ function runAction(action, shellCmd, extraEnv = {}) {
     errorKind: 'none',
     firstError: '',
     killedBy: '',
+    // ★ 构建**开始时**工作树是否干净。sync 打的是工作树、产物名标的是 HEAD ——
+    // 脏树意味着"名为 <sha> 的包并不是 <sha> 的内容"，这种包不该被当作验收依据。
+    dirtyAtStart: !treeClean(),
   };
   // 所有仓库内命令都必须先进入 WSL 侧仓库目录（sync 例外：它自己创建目录）。
   // 门禁动作（check/test/build）还要**先自动同步一次源码**，否则会在旧代码上
@@ -535,7 +608,7 @@ function runAction(action, shellCmd, extraEnv = {}) {
     saveState();
     broadcastStatus();
     if (action === 'pull') pullArtifacts(false);
-    else refreshArtifacts();
+    else refreshArtifacts().then(() => { settleAcceptance(job); saveState(); broadcastStatus(); }).catch(() => {});
   };
   live.finish = finish;
 
@@ -753,6 +826,10 @@ const blankCommit = (sha) => ({
   errorKind: 'none', errors: [], firstError: '', durationMs: 0, artifacts: [], pushed: false,
   // 改动类型：docs（纯文档，免门禁）/ mixed（文档+代码）/ code / unknown（取不到改动清单）
   kind: 'unknown', changedFiles: 0, docsCount: 0, docsSkipped: false,
+  // 有没有跑通过门禁（cargo check）；构建时工作树是否干净；实体机验收结论
+  checked: false, dirty: false, acceptance: blankAcceptance(),
+  // 这个提交**出过**的产物（按名字累积，不随 dist/ 轮转消失）
+  produced: {},
 });
 
 function commitRecord(sha, subject) {
@@ -791,14 +868,23 @@ function pruneCommits() {
   while (commitArchive.size > COMMIT_MAX) commitArchive.delete(byAge.shift().sha);
 }
 
-/** 产物是"每次重建"的，所以先清空再挂 —— 否则被清理掉的产物会在面板上变成幽灵。 */
+/** 产物是"每次重建"的，所以 `artifacts`（当前还在 dist/ 里的）先清空再挂 —— 否则被清理掉的
+ *  产物会在面板上变成幽灵。但 `produced` 是**累积台账**：只要出过包就记下来（含名字/大小/时间），
+ *  这样"按 commit 回查产物"不会因为 dist/ 轮转（每架构只留一个包）而失忆。 */
 function linkArtifacts() {
   for (const r of commitArchive.values()) r.artifacts = [];
   for (const a of artifacts) {
     const sha = shaKey((SHA_IN_NAME_RE.exec(String(a.name || '')) || [])[1]);
     if (!sha) continue;
     const r = commitRecord(sha);
-    if (r) r.artifacts.push({ name: a.name, size: a.size, mtime: a.mtime, pulled: a.pulled });
+    if (!r) continue;
+    r.artifacts.push({ name: a.name, size: a.size, mtime: a.mtime, pulled: a.pulled });
+    r.produced = r.produced || {};
+    const prev = r.produced[a.name];
+    // 同名包重出（覆盖）也要更新大小/时间
+    if (!prev || prev.size !== a.size || prev.mtime !== a.mtime) {
+      r.produced[a.name] = { size: a.size, mtime: a.mtime };
+    }
   }
 }
 
@@ -814,6 +900,12 @@ const commitList = () => [...commitArchive.values()]
     firstError: r.firstError, durationMs: r.durationMs, pushed: r.pushed,
     kind: r.kind || 'unknown', changedFiles: r.changedFiles || 0, docsCount: r.docsCount || 0,
     docsSkipped: !!r.docsSkipped,
+    checked: !!r.checked, dirty: !!r.dirty,
+    acceptance: r.acceptance || blankAcceptance(),
+    acceptanceState: (r.acceptance && r.acceptance.state) || 'none',
+    produced: r.produced || {},
+    // 推送判定也一起下发：面板/AI 不必自己拼规则（钩子走 /push-check 的纯文本口径）
+    push: (() => { const p = pushReadiness(r.sha); return { ok: p.ok, reason: p.reason }; })(),
     artifactCount: r.artifacts.length, artifacts: r.artifacts,
   }));
 
@@ -996,6 +1088,20 @@ a{color:#60a5fa}.badge{border-radius:4px;padding:1px 6px;font-size:12px}
 .b-timeout{background:#7c2d12}.b-stopped{background:#3f3f46}
 /* 改动类型徽标：纯文档=灰（免门禁），纯代码/文档+代码=蓝（要门禁）。颜色刻意与"错误分类"错开。 */
 .b-docs{background:#334155;color:#cbd5e1}.b-code{background:#1d4ed8}.b-mixed{background:#5b21b6}.b-unknown{background:#3f3f46;color:#94a3b8}
+/* 验收状态：待验收=琥珀（要人动手），已验收=绿，打回=红。 */
+.b-acc-pending{background:#78350f;color:#fde68a}.b-acc-pass{background:#14532d;color:#bbf7d0}.b-acc-fail{background:#7f1d1d;color:#fecaca}
+/* 验收卡片：待验收时整卡描边高亮，避免"忘了推"。 */
+#accCard.pending{border-color:#f59e0b;box-shadow:0 0 0 1px #78350f inset}
+#accCard.failed{border-color:#ef4444}
+.accbody{margin-top:6px}
+.accrow{display:flex;flex-wrap:wrap;gap:10px;align-items:center;margin:4px 0}
+.acclist{height:calc(var(--err-h) * 3);max-height:calc(var(--err-h) * 3);overflow:auto;background:#020617;border:1px solid #1e293b;border-radius:6px;padding:4px 8px}
+.accchk{display:inline-block;margin-right:12px;white-space:nowrap}
+.accinput{background:#0b1526;color:#e2e8f0;border:1px solid #334155;border-radius:4px;padding:3px 6px}
+.accbtn{background:#166534;color:#dcfce7;border:1px solid #22c55e;border-radius:6px;padding:4px 12px;cursor:pointer}
+.accbtn.no{background:#7f1d1d;color:#fee2e2;border-color:#ef4444}
+.accbtn:disabled{opacity:.5;cursor:not-allowed}
+.accpush{background:#052e16;border:1px solid #166534;border-radius:6px;padding:6px 8px;margin-top:6px}
 .pass{background:#14532d;color:#4ade80;font-weight:700}.fail{background:#7f1d1d;color:#fca5a5;font-weight:700}
 /* 固定行高 + 卡片内滚动：最近任务 5 行 / 当前任务错误 5 行 / 错误汇总 10 行。
    行高统一走 CSS 变量，max-height 由行数算出；错误行强制单行省略 —— 否则长路径
@@ -1045,6 +1151,8 @@ button.busy:disabled{opacity:1}
 <button id="clr" type="button">清屏</button>
 </div>
 <div class="scroller">
+<div class="card" id="accCard"><b>实体机验收</b> <span class="muted" id="accMeta">（读取中…）</span>
+<div id="accBody" class="accbody"></div></div>
 <div class="card"><b>产物（WSL dist/）</b> <span class="muted" id="artHint"></span>
 <div class="scroll h5"><table id="arts"><thead><tr><th>文件</th><th>大小</th><th>时间</th><th>commit</th><th>已拉回</th><th></th></tr></thead><tbody></tbody></table></div></div>
 <div class="card"><b>当前任务错误</b> <span class="muted" id="curMeta">（空闲）</span>
@@ -1177,7 +1285,7 @@ function renderHistory(running, list) {
 
 // --- 按 commit 回查 --------------------------------------------------------
 let lastCommits = [], pinnedSha = '', detailSha = '', detailSig = '';
-
+let lastStatus = null; // 验收卡片的提交动作要用整份 status（拿清单/部署提示/产物快照）
 function cmtRow(c) {
   const tr = document.createElement('tr');
   if (c.sha === pinnedSha) tr.className = 'pinned';
@@ -1193,7 +1301,11 @@ function cmtRow(c) {
   const kk = c.kind || 'unknown';
   const kTag = '<span class="badge b-' + esc(kk) + '" title="改动 ' + (c.changedFiles || 0) + ' 个文件（其中 ' + (c.docsCount || 0) + ' 个文档）'
     + (kk === 'docs' ? '：纯文档无需门禁 / test / 出包' : '') + '">' + esc(KIND_TEXT[kk] || KIND_TEXT.unknown) + '</span>';
-  tr.innerHTML = '<td>' + esc(c.sha) + '</td><td>' + st + '</td><td>' + kTag + '</td>'
+  // 验收状态与门禁状态并排：光看 PASS/FAIL 看不出"能不能推"。
+  const accS = (c.acceptance && c.acceptance.state) || 'none';
+  const accTag = accS === 'none' ? '' : ' <span class="badge b-acc-' + esc(accS) + '">'
+    + (accS === 'pending' ? '待验收' : accS === 'passed' ? '已验收' : '验收未过') + '</span>';
+  tr.innerHTML = '<td>' + esc(c.sha) + '</td><td>' + st + accTag + '</td><td>' + kTag + '</td>'
     + '<td><span class="badge b-' + esc(c.errorKind || 'other') + '">' + esc(c.errorKind || 'none') + '</span></td>'
     + '<td class="' + (c.errorCount ? 'e' : 'muted') + '">' + c.errorCount + '</td>'
     + '<td class="' + (c.artifactCount ? 'ok' : 'muted') + '">' + c.artifactCount + '</td>'
@@ -1248,7 +1360,9 @@ async function loadCommit(sha) {
 function renderStatus(s) {
   curCommit = s.commit.sha;
   lastHistory = s.history || [];
-  $('meta').innerHTML = 'repo <b>' + esc(s.repo) + '</b> · 分支 <b>' + esc(s.commit.branch) + '</b> · commit <b>' + esc(s.commit.sha) + '</b> <span class="muted">' + esc(s.commit.subject) + '</span><br>'
+  lastStatus = s;
+  $('meta').innerHTML = 'repo <b>' + esc(s.repo) + '</b> · 分支 <b>' + esc(s.commit.branch) + '</b> · commit <b>' + esc(s.commit.sha) + '</b> <span class="muted">' + esc(s.commit.subject) + '</span>'
+    + ' · ' + esc(accKindText(s.commit.kind)) + '<br>'
     + 'WSL <b>' + esc(s.wslRepo) + '</b>（' + esc(s.distro) + '）· 拉回目录 <b>' + esc(s.pullDir) + '</b><br>'
     + '日志文件 <span class="muted">' + esc(s.logFile) + '</span><br>'
     + '状态文件 <span class="muted">' + esc(s.stateFile || '-') + '</span> · 锁 <span class="muted">' + esc(s.lockFile || '-') + '</span><br>'
@@ -1264,6 +1378,7 @@ function renderStatus(s) {
   applyRunning(s.running);
   renderHistory(s.running, lastHistory);
   renderCommits(s.commits);
+  renderAcceptance(s);
   lastJob = s.lastJob;
   $('errsMeta').innerHTML = lastJob
     ? '#' + lastJob.id + ' ' + esc(lastJob.action) + ' · ' + esc(lastJob.commit) + ' · '
@@ -1301,8 +1416,84 @@ es.onmessage = (e) => {
 function act(name, extra) {
   return api('/' + name, { method: 'POST', body: JSON.stringify(extra || {}) })
     .then((r) => r.json().catch(() => ({})))
-    .then((j) => { if (!j.ok) alert(j.error || '失败'); });
+    .then((j) => { if (!j.ok) alert(j.error || '失败'); return j; });
 }
+
+// --- 实体机验收 -------------------------------------------------------------
+// 交互设计：出包成功 → 这里自动变成「待验收」（琥珀描边），人拿着这个包去实体机上试，
+// 勾完清单、填设备/固件/备注，点「验收通过」——只有通过之后，推送才被允许
+// （pre-push 钩子读的是同一个判定）。失败必须写原因，会挡住推送。
+let accState = { sha: '', state: 'none' };
+const ACC_LABEL = { pending: '待验收', passed: '已验收', failed: '验收未通过', none: '无待验收' };
+const accKindText = (k) => (KIND_TEXT[k] || KIND_TEXT.unknown);
+
+function renderAcceptance(s) {
+  const body = $('accBody'), meta = $('accMeta'), card = $('accCard');
+  if (!s || !s.accept) { meta.textContent = '（读取中…）'; return; }
+  const list = (s.commits || []).filter((c) => c.acceptance && c.acceptance.state !== 'none');
+  const cur = list[0] || null;             // 归档按时间倒序
+  accState = cur ? { sha: cur.sha, state: cur.acceptance.state } : { sha: '', state: 'none' };
+  card.className = 'card ' + accState.state;
+  if (!cur) {
+    meta.innerHTML = '<span class="muted">暂无待验收（出包成功后会自动出现在这里）</span>';
+    body.innerHTML = '<div class="muted">流程：本地 commit → 门禁 → 出包 → <b>在这里验收</b> → 才允许推送。'
+      + '纯文档提交免门禁免验收，可直接推。</div>';
+    return;
+  }
+  const acc = cur.acceptance;
+  const bid = 'acc-' + cur.sha;
+  meta.innerHTML = '<span class="badge b-acc-' + esc(acc.state) + '">' + esc(ACC_LABEL[acc.state]) + '</span> '
+    + '<b>' + esc(cur.sha) + '</b> · ' + esc(accKindText(cur.kind))
+    + (cur.dirty ? ' · <span class="badge b-acc-fail">脏树构建</span>' : '');
+  const arts = (acc.artifacts || []).length ? acc.artifacts : (cur.artifacts || []);
+  const artHtml = arts.length
+    ? arts.map((a) => '<div class="err"><span>' + esc(a.name) + '</span> <span class="muted">' + fmt(a.size) + '</span></div>').join('')
+    : '<div class="err muted">（没有产物快照：这一轮只跑了门禁，没有出包）</div>';
+  const checks = (s.accept && s.accept.checks) || [];
+  const chkHtml = checks.map((c) => '<label class="accchk"><input type="checkbox" data-chk="' + esc(c) + '"'
+    + (acc.state === 'passed' && acc.checks && acc.checks[c] ? ' checked' : '') + '> ' + esc(c) + '</label>').join('');
+  const canAccept = acc.state === 'pending';
+  body.innerHTML =
+    '<div class="muted">请在实体机上装这个包试运行，然后把结果反馈到下面。</div>'
+    + '<div class="acclist">' + artHtml + '</div>'
+    + '<div class="accrow muted">部署：' + esc((s.accept && s.accept.deployHint) || '') + '</div>'
+    + '<div class="accrow">' + chkHtml + '</div>'
+    + '<div class="accrow">'
+    + '<input class="accinput" id="' + bid + '-dev" placeholder="设备型号（可选）" value="' + esc(acc.device || '') + '" style="width:160px">'
+    + '<input class="accinput" id="' + bid + '-fw" placeholder="固件版本（可选）" value="' + esc(acc.firmware || '') + '" style="width:150px">'
+    + '<input class="accinput" id="' + bid + '-note" placeholder="备注（失败时必填原因）" value="' + esc(acc.note || acc.reason || '') + '" style="flex:1;min-width:220px">'
+    + '</div>'
+    + '<div class="accrow">'
+    + '<button class="accbtn" id="' + bid + '-ok"' + (canAccept ? '' : ' disabled') + '>✅ 验收通过（允许推送）</button>'
+    + '<button class="accbtn no" id="' + bid + '-no"' + (canAccept ? '' : ' disabled') + '>❌ 验收失败（打回）</button>'
+    + (acc.state === 'passed' ? '<span class="ok">已通过 ' + esc(acc.at) + (acc.by ? ' · ' + esc(acc.by) : '') + '</span>' : '')
+    + (acc.state === 'failed' ? '<span class="e">未通过：' + esc(acc.reason || '') + '</span>' : '')
+    + '</div>'
+    + (acc.state === 'passed'
+      ? '<div class="accpush"><b>下一步：推送</b><div class="muted">推送前置已满足（门禁 + 实体机验收）。'
+        + '你可以自己执行，也可以让 AI 来做 —— 它读的也是这份验收结论。</div>'
+        + '<code>git push github main</code> <button class="accbtn" id="' + bid + '-copy">复制命令</button></div>'
+      : (acc.state === 'failed' ? '<div class="muted">修好之后重新 commit（新 sha 会重新走门禁与验收）。</div>'
+        : '<div class="muted">验收通过前，推送会被 pre-push 钩子拦下。</div>'));
+
+  const val = (suf) => { const el = $(bid + suf); return el ? el.value.trim() : ''; };
+  const boxes = () => {
+    const o = {};
+    document.querySelectorAll('input[data-chk]').forEach((b) => { o[b.getAttribute('data-chk')] = !!b.checked; });
+    return o;
+  };
+  const send = (state) => {
+    const note = val('-note');
+    const payload = { sha: cur.sha, state, checks: boxes(), note, device: val('-dev'), firmware: val('-fw') };
+    if (state === 'failed') payload.reason = note;
+    act('accept', payload).then((j) => { if (j && j.ok) renderAcceptance(lastStatus); else if (j) alert(j.error || '失败'); });
+  };
+  const okBtn = $(bid + '-ok'), noBtn = $(bid + '-no'), cpBtn = $(bid + '-copy');
+  if (okBtn) okBtn.onclick = () => send('passed');
+  if (noBtn) noBtn.onclick = () => send('failed');
+  if (cpBtn) cpBtn.onclick = () => { const t = 'git push github main'; if (navigator.clipboard) navigator.clipboard.writeText(t); else log.textContent += t + String.fromCharCode(10); cpBtn.textContent = '已复制'; };
+}
+
 document.querySelectorAll('button[data-act]').forEach((b) => b.onclick = () => act(b.dataset.act, b.dataset.act === 'build' ? { arch: b.dataset.arch } : {}));
 $('retry').onclick = () => { if (!lastJob) return alert('还没有可重试的任务'); act(lastJob.action, lastJob.action.startsWith('build ') ? { arch: lastJob.action.split(' ')[1] } : {}); };
 $('clr').onclick = () => (log.textContent = '');
@@ -1386,6 +1577,16 @@ const server = createServer(async (req, res) => {
     return send(200, 'text/plain; charset=utf-8', buffer.slice(-n).map((e) => `[${e.ts}][${e.level}] ${e.line}`).join('\n') + '\n');
   }
   if (url.pathname === '/commits') return json(200, { commits: commitList(), ref: watch.ref, total: commitArchive.size });
+  // 推送前判定：面板、AI、pre-push 钩子读的都是这一份结论（唯一真相源）。
+  if (url.pathname === '/acceptance' || url.pathname === '/push-check') {
+    const sha = url.searchParams.get('sha') || gitRev('HEAD') || '';
+    const p = pushReadiness(sha);
+    // 钩子用纯文本：免得在 sh 里解析 JSON（Git for Windows 的 bash 没有 jq）
+    if (url.pathname === '/push-check' && url.searchParams.get('plain')) {
+      return send(200, 'text/plain; charset=utf-8', (p.ok ? 'OK' : 'NO') + ' ' + p.reason + '\n');
+    }
+    return json(200, p);
+  }
   if (url.pathname === '/commit') {
     const sha = shaKey(url.searchParams.get('sha') || '');
     if (!sha) return json(400, { ok: false, error: '需要 sha 参数' });
@@ -1458,6 +1659,46 @@ const server = createServer(async (req, res) => {
       const arch = String(payload.arch || '');
       if (!ARCHES.includes(arch)) return json(400, { ok: false, error: `arch 必须是 ${ARCHES.join('|')}` });
       return json(200, runAction(`build ${arch}`, buildCmd(arch), {}));
+    }
+    // 实体机验收的**唯一写入口**：人工在面板点，或 AI 依据用户反馈代记。
+    // 通过 = 允许推送；打回 = 禁止推送（修完新 commit 重走）。
+    if (act === 'accept') {
+      const k = shaKey(payload.sha || gitRev('HEAD') || '');
+      const r = k ? commitArchive.get(k) : null;
+      if (!r) return json(404, { ok: false, error: `没有该 commit 的归档：${k || '?'}` });
+      const state = String(payload.state || '');
+      if (!['passed', 'failed'].includes(state)) return json(400, { ok: false, error: 'state 必须是 passed 或 failed' });
+      const note = String(payload.note || '').trim().slice(0, 500);
+      const reason = String(payload.reason || '').trim().slice(0, 500);
+      if (state === 'failed' && !reason) return json(400, { ok: false, error: '验收失败必须写原因（reason）' });
+      const acc = r.acceptance || blankAcceptance();
+      if (state === 'passed') {
+        if (r.dirty) return json(409, { ok: false, error: '构建时工作树是脏的：这个包不是该提交的内容，不能作为验收依据' });
+        if (acc.state !== 'pending') return json(409, { ok: false, error: `这个提交不在待验收状态（当前：${acc.state}）` });
+        if (!(acc.artifacts || []).length) return json(409, { ok: false, error: '验收记录里没有产物快照：先出包再验收' });
+      }
+      const checks = (payload.checks && typeof payload.checks === 'object') ? payload.checks : {};
+      if (state === 'passed') {
+        const missing = ACCEPT_CHECKS.filter((c) => checks[c] !== true);
+        if (missing.length) return json(400, { ok: false, error: '以下测试项未勾选：' + missing.join('、') + '（确实不适用的项目请在设置里从清单中删掉）' });
+      }
+      let by = String(payload.by || '').trim();
+      if (!by) { try { by = userInfo().username; } catch { by = 'unknown'; } }
+      r.acceptance = {
+        ...acc, state, checks,
+        at: new Date().toLocaleString('zh-CN', { hour12: false }),
+        by: by.slice(0, 40), note, reason,
+        device: String(payload.device || '').trim().slice(0, 80),
+        firmware: String(payload.firmware || '').trim().slice(0, 80),
+        dirty: !!r.dirty,
+      };
+      push(`[验收] ${k} → ${state === 'passed' ? '通过（允许推送）' : '未通过（禁止推送）'}`
+        + (note ? ' · ' + note : '') + (reason ? ' · ' + reason : '')
+        + (r.acceptance.device ? ' · 设备 ' + r.acceptance.device : ''), state === 'passed' ? 'ok' : 'error');
+      saveState();
+      broadcastStatus();
+      const p = pushReadiness(k);
+      return json(200, { ok: true, acceptance: r.acceptance, push: { ok: p.ok, reason: p.reason } });
     }
     if (act === 'pull') { await refreshArtifacts(); return json(200, pullArtifacts(true)); }
     // stop 必须走 killCurrentJob：它是**控制动作**，既不能受 runAction 的 `if (current)` 守卫
