@@ -953,8 +953,11 @@ let lastJob = null, lastArtifacts = [], lastHistory = [], curCommit = '', live =
 // 页面可能被直接访问（/），也可能经宿主反代挂在某个前缀下（/wsl-agent/proxy/）。
 // 一律相对「当前页面所在目录」拼，否则反代下会打到宿主根路径，表现为「只有空框架」。
 const BASE = location.pathname.replace(/[^/]*$/, '');
+// 经宿主反代时必须把 ws 一路带上：反代靠它决定代理哪个工作区，丢了就一律 404。
+const WS = new URLSearchParams(location.search).get('ws') || '';
+const WSP = () => (WS ? 'ws=' + encodeURIComponent(WS) + '&' : '');
 const rel = (p) => (String(p).charAt(0) === '/' ? String(p).slice(1) : String(p)); // 不用正则：模板字面量会吃掉反斜杠
-const api = (path, opts) => fetch(BASE + rel(path) + (path.includes('?') ? '&' : '?') + 'token=' + encodeURIComponent(token), opts);
+const api = (path, opts) => fetch(BASE + rel(path) + (path.includes('?') ? '&' : '?') + WSP() + 'token=' + encodeURIComponent(token), opts);
 
 // 错误行清洗：去掉 ANSI 颜色转义（rustc 偶尔带）与首尾空白；行内单行省略 + 悬浮看全文，
 // 长路径不再把卡片撑高。error[Exxxx] / panicked at 等关键片段加亮，便于扫读。
@@ -1087,7 +1090,7 @@ function renderCommits(list) {
     + (c.durationMs ? ' · 耗时 ' + (c.durationMs / 1000).toFixed(1) + 's' : '');
   // 产物列表在紧凑数据里就有，直接画；只有错误明细要按需取
   $('cmtArts').innerHTML = (c.artifacts || []).length
-    ? c.artifacts.map((a) => '<div class="err"><a href="' + BASE + 'artifact?name=' + encodeURIComponent(a.name)
+    ? c.artifacts.map((a) => '<div class="err"><a href="' + BASE + 'artifact?name=' + encodeURIComponent(a.name) + '&' + WSP()
       + '&token=' + encodeURIComponent(token) + '">' + esc(a.name) + '</a> <span class="muted">' + fmt(a.size) + '</span></div>').join('')
     : '<div class="err muted">（该 commit 没有产物）</div>';
   // 只在"与上次取明细时不同"才重新拉，避免每个 status 广播都打一次
@@ -1143,12 +1146,12 @@ function renderArtifacts(list, commit, hint) {
     const tr = document.createElement('tr');
     tr.innerHTML = '<td>' + esc(a.name) + '</td><td>' + fmt(a.size) + '</td><td class="muted">' + esc(a.mtime) + '</td><td>' + esc(commit || curCommit) + '</td>'
       + '<td class="' + (a.pulled ? 'ok' : 'muted') + '">' + (a.pulled ? '已拉回' : '未拉回') + '</td>'
-      + '<td><a href="' + BASE + 'artifact?name=' + encodeURIComponent(a.name) + '&token=' + encodeURIComponent(token) + '">下载</a></td>';
+      + '<td><a href="' + BASE + 'artifact?name=' + encodeURIComponent(a.name) + '&' + WSP() + '&token=' + encodeURIComponent(token) + '">下载</a></td>';
     tb.appendChild(tr);
   });
 }
 
-const es = new EventSource(BASE + 'events?token=' + encodeURIComponent(token));
+const es = new EventSource(BASE + 'events?' + WSP() + 'token=' + encodeURIComponent(token));
 es.onmessage = (e) => {
   const ev = JSON.parse(e.data);
   if (ev.type === 'log') {
