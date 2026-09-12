@@ -70,6 +70,8 @@ const DISTRO = argOf('--distro', process.env.WSL_DISTRO || 'Ubuntu');
 const WIN_REPO = argOf('--win-repo', process.env.WIN_REPO || process.cwd());
 const WSL_HOME_REPO = argOf('--wsl-repo', process.env.WSL_REPO || 'omni-build'); // 相对 $HOME
 const PULL_DIR = argOf('--pull-dir', process.env.WSL_AGENT_PULL_DIR || join(WIN_REPO, '.tmp', 'artifacts'));
+/** 远端 dist/ 保留最近几个产物（按时间删旧）。0 = 不限制。 */
+const KEEP_ARTIFACTS = numOf('--keep-artifacts', process.env.WSL_AGENT_KEEP_ARTIFACTS || 5);
 const LOG_FILE = argOf('--log-file', process.env.WSL_AGENT_LOG || join(WIN_REPO, '.tmp', 'wsl-agent.log'));
 const STATE_FILE = argOf('--state-file', process.env.WSL_AGENT_STATE || join(WIN_REPO, '.tmp', 'wsl-agent-state.json'));
 const LOCK_FILE = argOf('--lock-file', process.env.WSL_AGENT_LOCK || join(WIN_REPO, '.tmp', 'wsl-agent.lock'));
@@ -556,6 +558,7 @@ function status() {
     wslRepo: `~/${WSL_HOME_REPO}`,
     distro: DISTRO,
     pullDir: PULL_DIR,
+    keepArtifacts: KEEP_ARTIFACTS,
     logFile: LOG_FILE,
     stateFile: STATE_FILE,
     lockFile: LOCK_FILE,
@@ -862,6 +865,7 @@ function refreshArtifacts() {
           return { name, raw: rawName, size: Number(size), mtime: String(mtime || '').replace(/\r/g, ''), pulled, localPath: pulled ? localPath : '' };
         })
         .filter((a) => a.name);
+      pruneRemoteArtifacts(); // 远端 dist/ 只留最近 N 个（按时间），其余删掉
       linkArtifacts(); // 产物名里带短 sha → 挂到对应 commit
       const last = history[history.length - 1];
       emit({ type: 'artifacts', artifacts, commit: last ? last.commit : commitInfo().sha });
@@ -874,6 +878,43 @@ function refreshArtifacts() {
       resolve(artifacts);
     });
   });
+}
+
+/** 远端 dist/ 的保留策略：**只留最近 N 个**（按 mtime，新→旧），超出的删掉。
+ *  打包脚本本身会清掉"同架构旧包"，但跨架构/脚本失败/历史遗留仍会堆积，所以在列产物时兜一道。
+ *  N 由 `--keep-artifacts` 配置（默认 5），面板会显示当前值。 */
+function pruneRemoteArtifacts() {
+  if (!(KEEP_ARTIFACTS > 0) || artifacts.length <= KEEP_ARTIFACTS) return [];
+  const byTime = artifacts.slice().sort((a, b) => String(b.mtime || '').localeCompare(String(a.mtime || '')));
+  const drop = byTime.slice(KEEP_ARTIFACTS).filter((a) => /^[A-Za-z0-9._-]+\.tar\.gz$/.test(String(a.name || '')));
+  if (!drop.length) return [];
+  const names = drop.map((a) => '"' + String(a.raw || a.name).replace(/"/g, '') + '"').join(' ');
+  try {
+    execFileSync(WSL_EXE, ['-d', DISTRO, '-e', 'bash', '-lc', `cd "$HOME/${WSL_HOME_REPO}/dist" && rm -f -- ${names}`], { encoding: 'utf8' });
+    push(`[产物] 远端保留最近 ${KEEP_ARTIFACTS} 个，已删旧包 ${drop.length} 个：${drop.map((a) => a.name).join('、')}`, 'ok');
+    const gone = new Set(drop.map((a) => a.name));
+    artifacts = artifacts.filter((a) => !gone.has(a.name));
+  } catch (err) {
+    push(`[产物] 远端清理旧包失败：${String(err.message).split('\n')[0]}`, 'warn');
+  }
+  return drop;
+}
+
+/** 删远端 dist/ 里的产物（面板「删除 → 远端」用）。返回删掉的名字。 */
+function deleteRemoteArtifacts(names) {
+  const ok = [];
+  for (const raw of names) {
+    const n = String(raw || '').replace(/"/g, '');
+    if (!/^[A-Za-z0-9._-]+\.tar\.gz$/.test(n)) continue;
+    try {
+      execFileSync(WSL_EXE, ['-d', DISTRO, '-e', 'bash', '-lc', `cd "$HOME/${WSL_HOME_REPO}/dist" 2>/dev/null && rm -f -- "${n}"`], { encoding: 'utf8' });
+      ok.push(n);
+      push(`已删除远端产物：~/${WSL_HOME_REPO}/dist/${n}`, 'ok');
+    } catch (err) {
+      push(`删除远端产物失败 ${n}：${String(err.message).split('\n')[0]}`, 'error');
+    }
+  }
+  return ok;
 }
 
 /** 把 dist/*.tar.gz 拷回 Windows（走 wsl cat → 本地文件，兼容 WSL1）。
@@ -913,15 +954,47 @@ function pullArtifacts(announce = true, only = '') {
   return { ok: true, copied, skipped };
 }
 
-/** 在资源管理器里定位产物（`/select` 精准选中该文件）；不给名字就打开拉回目录本身。
- *  explorer.exe 成功时也可能返回非 0，所以用 detached spawn，**不看退出码**。 */
-function openInExplorer(target) {
-  try {
-    spawn('explorer.exe', [target], { detached: true, stdio: 'ignore' }).unref();
-    return { ok: true, opened: target };
-  } catch (err) {
-    return { ok: false, error: `打开失败：${String(err.message).split('\n')[0]}` };
-  }
+/** explorer.exe 的绝对路径。**不能依赖 PATH**：agent 由 DSH 拉起，环境里的 PATH 未必含
+ *  `C:\Windows`（实测 `spawn explorer.exe` 直接 ENOENT）。用 SystemRoot/WINDIR 拼绝对路径。 */
+function explorerPath() {
+  const root = process.env.SystemRoot || process.env.WINDIR || 'C:\\Windows';
+  const p = join(root, 'explorer.exe');
+  return existsSync(p) ? p : 'explorer.exe'; // 实在找不到才退回 PATH
+}
+
+/** 打开给定路径：目录 → 文件夹窗口；文件 → 用系统默认程序打开它
+ *  （产物是 .tar.gz，默认程序通常是解压工具，正好用来"看看包里有什么"）。
+ *  按用户要求，行列按钮对产物走的就是这条"打开文件"。
+ *  ★ 三个坑都踩过：
+ *  ① **不能 detached**：Windows 上 detached 会请求 CREATE_BREAKAWAY_FROM_JOB，而本进程由 DSH 的
+ *     Job Object 监管，创建失败时 Node 抛的是子进程的 **`error` 事件** —— 异步抛出，外层 try/catch
+ *     **抓不到**，结果是未捕获异常、agent **静默退出**（表现为"点一下面板就重启"）。
+ *  ② **必须挂 error 监听**，并且**必须等结果**：spawn 失败是异步的，只看 `spawn()` 不抛异常就返回
+ *     ok:true 是**假成功**（实测：接口回 200，日志里却是 ENOENT，界面上什么都不弹）。
+ *     这里等 `spawn`/`error` 事件（或 300ms 兜底）再作答。
+ *  ③ `explorer.exe` 要走绝对路径（见 explorerPath）。
+ *  另外 explorer.exe 成功时也可能返回非 0，所以不看退出码、不等待它结束。 */
+async function openInExplorer(target) {
+  const exe = explorerPath();
+  return await new Promise((resolve) => {
+    let settled = false;
+    const done = (v) => { if (!settled) { settled = true; resolve(v); } };
+    let child;
+    try {
+      child = spawn(exe, [target], { stdio: 'ignore', windowsHide: false });
+    } catch (err) {
+      push(`打开资源管理器失败：${String(err.message).split('\n')[0]}`, 'warn');
+      return done({ ok: false, error: `打开失败：${String(err.message).split('\n')[0]}` });
+    }
+    child.on('error', (err) => {
+      const msg = String(err.message).split('\n')[0];
+      push(`打开资源管理器失败：${msg}（用 ${exe}）`, 'warn');
+      done({ ok: false, error: `打开失败：${msg}` });
+    });
+    child.on('spawn', () => done({ ok: true, opened: target, via: exe }));
+    setTimeout(() => done({ ok: true, opened: target, via: exe, note: '未等到 spawn 事件，按已下发处理' }), 300).unref?.();
+    child.unref();
+  });
 }
 /** 产物名 → 本地路径。**必须挡目录穿越**：只认"纯文件名 + .tar.gz"，且必须落在拉回目录内。 */
 function localArtifactPath(name) {
@@ -1279,11 +1352,15 @@ a{color:var(--accent)}a:hover{color:#93c5fd}
 .accbtn.no{background:#7f1d1d;color:#fee2e2;border-color:#ef4444}
 .accbtn:disabled{opacity:.5;cursor:not-allowed}
 .accpush{background:#052e16;border:1px solid #166534;border-radius:6px;padding:6px 8px;margin-top:6px}
+/* 删除范围弹窗：轻量遮罩 + 居中卡片（不用 native confirm —— 它给不了"本地/远端/两边"三选一） */
+#modal{position:fixed;inset:0;background:rgba(2,6,23,.62);display:flex;align-items:center;justify-content:center;z-index:99}
+#modal .mbody{background:linear-gradient(180deg,var(--panel) 0%,var(--panel-2) 100%);border:1px solid var(--line-2);
+  border-radius:var(--radius);padding:14px 16px;box-shadow:0 20px 60px -20px #000;max-width:min(560px,90vw)}
 .pass{background:#14532d;color:#4ade80;font-weight:700}.fail{background:#7f1d1d;color:#fca5a5;font-weight:700}
 /* 固定行高 + 卡片内滚动：最近任务 5 行 / 当前任务错误 5 行 / 错误汇总 10 行。
    行高统一走 CSS 变量，max-height 由行数算出；错误行强制单行省略 —— 否则长路径
    会把行撑高、卡片高度随内容变化，整页跳动。 */
-:root{--row-h:26px;--head-h:28px;--err-h:20px}
+:root{--row-h:26px;--head-h:28px;--err-h:18px}
 .scroll{overflow:auto;overscroll-behavior:contain}
 .scroll::-webkit-scrollbar,.errs::-webkit-scrollbar{width:10px;height:10px}
 .scroll::-webkit-scrollbar-thumb,.errs::-webkit-scrollbar-thumb{background:#334155;border-radius:5px}
@@ -1305,8 +1382,12 @@ a{color:var(--accent)}a:hover{color:#93c5fd}
    行内控件一高就把行撑过 --row-h → 5 行预算立刻变成 4 行（实测 28.4px）。 */
 #arts button{padding:2px 8px;font-size:11.5px;line-height:1.25}
 .h5{max-height:calc(var(--head-h) + var(--row-h) * 5)}
+/* 按用户要求：最近任务 / 按 commit 回查默认只露 **3 行**，其余用滚轮看（产物表仍是 5 行）。 */
+.h3{max-height:calc(var(--head-h) + var(--row-h) * 3)}
 .errs{height:calc(var(--err-h) * 5);max-height:calc(var(--err-h) * 5);overflow:auto;overscroll-behavior:contain} /* 错误日志固定 5 行 */
 .errs.ten{height:calc(var(--err-h) * 10);max-height:calc(var(--err-h) * 10)} /* 固定 10 行；必须一并覆盖基类的 max-height，否则被压回 5 行 */
+/* 「当前任务」只需要一眼看清正在报什么：3 行足够，剩下的空间留给下面几张卡。 */
+.errs.three{height:calc(var(--err-h) * 3);max-height:calc(var(--err-h) * 3)}
 /* 按需高度：高度跟内容走，行数上限仍由上面的 max-height 封顶。
    用于「按 commit 回查」的产物/错误明细 —— 一条记录也占满 5/10 行会留下大片空白。 */
 .errs.flow{height:auto}
@@ -1359,23 +1440,25 @@ button.busy:disabled{opacity:1}
 <div class="card" id="accCard"><b>实体机验收</b> <span class="muted" id="accMeta">（读取中…）</span>
 <div id="accBody" class="accbody"></div></div>
 <div class="card"><b>产物（WSL dist/）</b> <span class="muted" id="artHint"></span>
-<div class="scroll h5"><table id="arts"><thead><tr><th>文件</th><th>大小</th><th>验收</th><th>时间</th><th>commit</th><th>本地</th><th>操作</th></tr></thead><tbody></tbody></table></div></div>
-<div class="card"><b>当前任务错误</b> <span class="muted" id="curMeta">（空闲）</span>
-<div id="curErrs" class="errs"><div class="err muted">（无运行中的任务）</div></div></div>
-<div class="card"><b>最近任务</b> <span class="muted">显示 5 行 · 滚轮查看其余记录</span>
-<div class="scroll h5"><table id="hist">
-<colgroup><col style="width:5%"><col style="width:12%"><col style="width:10%"><col style="width:8%"><col style="width:7%"><col style="width:6%"><col style="width:9%"><col></colgroup>
+<div class="scroll h5"><table id="arts">
+<colgroup><col><col style="width:76px"><col style="width:76px"><col style="width:148px"><col style="width:76px"><col style="width:64px"><col style="width:210px"></colgroup>
+<thead><tr><th>文件</th><th>大小</th><th>验收</th><th>时间</th><th>commit</th><th>本地</th><th>操作</th></tr></thead><tbody></tbody></table></div></div>
+<div class="card"><b>当前任务</b> <span class="muted" id="curMeta">（空闲）</span>
+<div id="curErrs" class="errs three"><div class="err muted">（无运行中的任务）</div></div></div>
+<div class="card"><b>最近任务</b> <span class="muted">显示 3 行 · 滚轮查看其余记录</span>
+<div class="scroll h3"><table id="hist">
+<colgroup><col style="width:38px"><col style="width:236px"><col style="width:78px"><col style="width:58px"><col style="width:74px"><col style="width:46px"><col style="width:86px"><col></colgroup>
 <thead><tr><th>#</th><th>动作</th><th>commit</th><th>耗时</th><th>结果</th><th>错误</th><th>分类</th><th>首个错误</th></tr></thead><tbody></tbody></table></div></div>
-<div class="card"><b>按 commit 回查</b> <span class="muted">显示 5 行 · 点一行看它的错误与产物 · 推送列＝该提交是否已在远端跟踪引用上</span>
-<div class="scroll h5"><table id="cmts">
-<colgroup><col style="width:10%"><col style="width:7%"><col style="width:7%"><col style="width:7%"><col style="width:6%"><col style="width:6%"><col style="width:7%"><col></colgroup>
+<div class="card"><b>按 commit 回查</b> <span class="muted">显示 3 行 · 点一行看它的错误与产物 · 推送列＝该提交是否已在远端跟踪引用上</span>
+<div class="scroll h3"><table id="cmts">
+<colgroup><col style="width:78px"><col style="width:134px"><col style="width:84px"><col style="width:72px"><col style="width:44px"><col style="width:44px"><col style="width:110px"><col></colgroup>
 <thead><tr><th>commit</th><th>状态</th><th>类型</th><th>分类</th><th>错误</th><th>产物</th><th>推送</th><th>最近时间 / 标题</th></tr></thead><tbody></tbody></table></div>
 <div class="muted" id="cmtMeta">（暂无归档）</div>
 <div id="cmtArts" class="errs flow"></div>
 <div id="cmtErrs" class="errs ten flow"></div></div>
-<div class="card"><b>错误汇总（最近一次）</b> <span class="muted">显示 10 行 · 滚轮查看其余</span>
+<div class="card"><b>错误汇总（最近 10 条）</b> <span class="muted">固定 3 行 · 滚轮查看其余</span>
 <div class="muted" id="errsMeta">（无）</div>
-<div id="errs" class="errs ten"></div></div>
+<div id="errs" class="errs three"></div></div>
 <div id="log"></div>
 </div>
 <script>
@@ -1496,6 +1579,7 @@ function renderHistory(running, list) {
 let lastCommits = [], pinnedSha = '', detailSha = '', detailSig = '';
 let lastStatus = null; // 验收卡片的提交动作要用整份 status（拿清单/部署提示/产物快照）
 let lastPullDir = '.'; // 产物默认落在本地拉回目录（面板标题显示 + 「打开目录」用）
+let lastKeep = 0;      // 远端 dist/ 保留几个（面板提示用）
 function cmtRow(c) {
   const tr = document.createElement('tr');
   if (c.sha === pinnedSha) tr.className = 'pinned';
@@ -1587,6 +1671,7 @@ function renderStatus(s) {
   lastHistory = s.history || [];
   lastStatus = s;
   lastPullDir = s.pullDir || lastPullDir;
+  lastKeep = s.keepArtifacts || 0;
   // 顶部状态卡改成"标签/值"两列网格：路径这类长值自动折行，扫读时不再是一行挤到底。
   const kv = (k, v) => '<span class="k">' + k + '</span><span class="v">' + v + '</span>';
   $('meta').innerHTML = '<div class="kv">'
@@ -1613,13 +1698,41 @@ function renderStatus(s) {
   renderCommits(s.commits);
   renderAcceptance(s);
   lastJob = s.lastJob;
+  // ★「错误汇总」原来是"只画最后一个任务的错误" —— 那个任务没报错（或被清空）时整卡就是空的，
+  // 用户看到的就是"只显示一条 / 什么都没有"。改成**跨近期任务取最新 10 条**，每条前面带任务号，
+  // 于是"最近到底在报什么"一眼可见，而不是取决于最后那一次碰巧报了几条。
+  const recent = recentErrors(10);
+  const fromJobs = [];
+  for (const line of recent) {
+    const id = String(line).split(' ')[0];
+    if (id && fromJobs.indexOf(id) < 0) fromJobs.push(id);
+  }
   $('errsMeta').innerHTML = lastJob
-    ? '#' + lastJob.id + ' ' + esc(lastJob.action) + ' · ' + esc(lastJob.commit) + ' · '
-      + (lastJob.errors.length
-        ? '分类 <span class="badge b-' + esc(lastJob.errorKind || 'other') + '">' + esc(lastJob.errorKind || 'none') + '</span> · 错误 ' + lastJob.errors.length + ' 条'
-        : '<span class="ok">无错误</span>')
+    ? (lastJob.errors.length
+      ? '最近 <b>' + recent.length + '</b> 条（来自 ' + esc(fromJobs.join(' ')) + '）· 最后一条 '
+        + '<span class="badge b-' + esc(lastJob.errorKind || 'other') + '">' + esc(lastJob.errorKind || 'none') + '</span>'
+      : '<span class="ok">最后一个任务（#' + lastJob.id + ' ' + esc(lastJob.action) + '）无错误</span>'
+        + (recent.length ? ' · 下面是最近的 ' + recent.length + ' 条历史错误' : ''))
     : '<span class="muted">（无）</span>';
-  $('errs').innerHTML = lastJob && lastJob.errors.length ? errList(lastJob.errors) : '';
+  $('errs').innerHTML = recent.length ? errList(recent) : '';
+}
+
+/** 最近 N 条错误：当前任务的错误 + 历史任务（新→旧）的错误，每条前面带任务号。
+ *  只取"最后一个任务"会让这张卡时有时无（那次没报错就空了）——用户报的正是这个。 */
+function recentErrors(n) {
+  const out = [];
+  const take = (jobs) => {
+    for (const j of jobs) {
+      if (!j || !j.errors || !j.errors.length) continue;
+      for (const e of j.errors) {
+        if (out.length >= n) return;
+        out.push('#' + j.id + ' ' + e);
+      }
+    }
+  };
+  take(lastStatus && lastStatus.running ? [lastStatus.running] : []);
+  take((lastHistory || []).slice().reverse());
+  return out;
 }
 
 function renderArtifacts(list, commit, hint) {
@@ -1627,8 +1740,10 @@ function renderArtifacts(list, commit, hint) {
   const pulledN = lastArtifacts.filter((a) => a.pulled).length;
   $('artHint').innerHTML = esc(hint || (lastArtifacts.length + ' 个'))
     + ' · 本地 ' + pulledN + '/' + lastArtifacts.length
+    + (lastKeep ? ' · 远端保留最近 ' + lastKeep + ' 个' : '')
     + ' · <span class="muted" title="' + esc(lastPullDir) + '">' + esc(lastPullDir) + '</span>'
-    + ' <button class="accbtn" id="openPullDir" style="padding:1px 8px">打开目录</button>';
+    + ' <button class="accbtn" id="openPullDir" style="padding:1px 8px">打开目录</button>'
+    + ' <button class="accbtn no" id="pruneArts" style="padding:1px 8px">清理产物…</button>';
   const tb = $('arts').querySelector('tbody'); tb.innerHTML = '';
   lastArtifacts.forEach((a) => {
     const tr = document.createElement('tr');
@@ -1646,24 +1761,49 @@ function renderArtifacts(list, commit, hint) {
     tr.innerHTML = '<td title="' + esc(a.name) + '">' + esc(a.name) + '</td><td>' + fmt(a.size) + '</td><td>' + accCell + '</td>'
       + '<td class="muted">' + esc(a.mtime) + '</td><td>' + esc(sha || '') + '</td><td>' + localCell + '</td>'
       + '<td>'
-      + '<button class="accbtn" data-art="open" data-name="' + esc(a.name) + '" style="padding:1px 8px"' + (a.pulled ? '' : ' disabled') + '>打开文件夹</button> '
+      + '<button class="accbtn" data-art="open" data-name="' + esc(a.name) + '" style="padding:1px 8px"' + (a.pulled ? '' : ' disabled') + '>打开文件</button> '
       + '<button class="accbtn" data-art="pull" data-name="' + esc(a.name) + '" style="padding:1px 8px"' + (a.pulled ? ' disabled' : '') + '>拉回</button> '
-      + '<button class="accbtn no" data-art="del" data-name="' + esc(a.name) + '" style="padding:1px 8px"' + (a.pulled ? '' : ' disabled') + '>删除</button>'
+      + '<button class="accbtn no" data-art="del" data-name="' + esc(a.name) + '" style="padding:1px 8px">删除…</button>'
       + '</td>';
     tb.appendChild(tr);
   });
   document.querySelectorAll('#arts button[data-art]').forEach((b) => b.onclick = () => {
     const name = b.getAttribute('data-name');
-    if (b.getAttribute('data-art') === 'del') {
-      if (!confirm('删除本地产物（WSL dist/ 里的那份不动）：\\n' + name)) return;
-      act('artifact-delete', { name }).then((j) => { if (j && j.ok) renderArtifacts(lastArtifacts, commit); });
-      return;
-    }
+    // 删除要给"删哪一份"的选择：产物同时存在于本地拉回目录与 WSL dist/，两边代价不同
+    if (b.getAttribute('data-art') === 'del') return askScope('删除产物', [name]);
     act(b.getAttribute('data-art') === 'open' ? 'open' : 'pull', { name });
   });
   const od = $('openPullDir');
   if (od) od.onclick = () => act('open', {});
+  const pa = $('pruneArts');
+  if (pa) pa.onclick = () => askScope('清理全部产物', lastArtifacts.map((a) => a.name));
 }
+
+// --- 删除范围弹窗：本地 / 远端 / 两边 ---
+// 只让用户选"全部/本地/远端"，**不提供"只删远端某个"的模糊语义** —— 名字列表由调用方给。
+function askScope(title, names) {
+  if (!names.length) return;
+  const old = $('modal'); if (old) old.remove();
+  const box = document.createElement('div');
+  box.id = 'modal';
+  box.innerHTML = '<div class="mbody"><b>' + esc(title) + '</b>'
+    + '<div class="muted" style="margin:6px 0">共 ' + names.length + ' 个：' + esc(names.slice(0, 3).join('、')) + (names.length > 3 ? ' 等' : '') + '</div>'
+    + '<div class="accrow">'
+    + '<button class="accbtn" data-scope="local">只删本地</button>'
+    + '<button class="accbtn no" data-scope="remote">只删远端（WSL dist/）</button>'
+    + '<button class="accbtn no" data-scope="both">两边都删</button>'
+    + '<button class="accbtn" data-scope="">取消</button>'
+    + '</div></div>';
+  document.body.appendChild(box);
+  box.querySelectorAll('button[data-scope]').forEach((b2) => b2.onclick = async () => {
+    const scope = b2.getAttribute('data-scope');
+    box.remove();
+    if (!scope) return;
+    const j = await act('artifact-delete', { names, scope });
+    if (j && j.ok) pushLog('已删除：本地 ' + (j.deleted || []).length + ' 个 · 远端 ' + (j.deletedRemote || []).length + ' 个');
+  });
+}
+const pushLog = (m) => { log.insertAdjacentHTML('beforeend', '<span class="ok">' + esc(new Date().toLocaleTimeString('zh-CN', { hour12: false })) + ' ' + esc(m) + '</span>' + String.fromCharCode(10)); log.scrollTop = log.scrollHeight; };
 
 const es = new EventSource(BASE + 'events?' + WSP() + 'token=' + encodeURIComponent(token));
 es.onmessage = (e) => {
@@ -1914,6 +2054,17 @@ const server = createServer(async (req, res) => {
   let body = '';
   req.on('data', (c) => (body += c));
   req.on('end', async () => {
+    // ★ 整个 POST 分发必须包一层：这是 async 回调，里面任何 throw 都会变成
+    // **未捕获的 Promise rejection** → Node 直接退出进程（表现为"点个按钮门禁就重启"）。
+    // 路由里已经有 await（readBody / refreshArtifacts）与外部进程交互，必须有兜底。
+    try {
+      await handlePost();
+    } catch (err) {
+      push(`[接口] ${url.pathname} 处理失败：${String((err && err.message) || err)}`, 'error');
+      try { json(500, { ok: false, error: String((err && err.message) || err) }); } catch { /* 响应可能已发出 */ }
+    }
+
+    async function handlePost() {
     let payload = {};
     try { payload = body ? JSON.parse(body) : {}; } catch { /* 容忍非法 JSON */ }
     const act = url.pathname.slice(1);
@@ -1973,26 +2124,32 @@ const server = createServer(async (req, res) => {
     // 直接打开文件夹比再走一遍 HTTP 下载更贴近实际用法（右键复制/拖去做刷机）。
     if (act === 'open') {
       const name = String(payload.name || '');
-      if (!name) { mkdirSync(PULL_DIR, { recursive: true }); return json(200, openInExplorer(PULL_DIR)); }
+      if (!name) { mkdirSync(PULL_DIR, { recursive: true }); return json(200, await openInExplorer(PULL_DIR)); }
       const p = localArtifactPath(name);
       if (!p) return json(400, { ok: false, error: '产物名非法' });
       if (!existsSync(p)) return json(404, { ok: false, error: `本地没有 ${name}（先「拉回」）` });
-      return json(200, openInExplorer(p));
+      return json(200, await openInExplorer(p));
     }
-    // 删本地副本。**只删拉回目录里的文件**，绝不动 WSL 侧 dist/（那是构建产物，由打包脚本/「清理」管）。
+    // 删产物。**范围可选**：local（本地拉回目录）/ remote（WSL dist/）/ both（两边都删）。
+    // 默认只删本地 —— 远端那份是构建产物，误删要重编；范围由面板的弹窗确认里选。
     if (act === 'artifact-delete') {
       const names = Array.isArray(payload.names) ? payload.names : [payload.name];
-      const done = [], missing = [];
-      for (const raw of names) {
-        const p = localArtifactPath(raw);
-        if (!p) return json(400, { ok: false, error: `产物名非法：${raw}` });
-        if (!existsSync(p)) { missing.push(raw); continue; }
-        try { rmSync(p, { force: true }); done.push(raw); push(`已删除本地产物：${p}`, 'ok'); }
-        catch (err) { return json(500, { ok: false, error: `删除失败 ${raw}：${String(err.message).split('\n')[0]}` }); }
+      const scope = ['local', 'remote', 'both'].includes(String(payload.scope)) ? String(payload.scope) : 'local';
+      const list = names.map((n) => String(n || '')).filter(Boolean);
+      const doneLocal = [], missing = [], doneRemote = [];
+      if (scope !== 'remote') {
+        for (const raw of list) {
+          const p = localArtifactPath(raw);
+          if (!p) return json(400, { ok: false, error: `产物名非法：${raw}` });
+          if (!existsSync(p)) { missing.push(raw); continue; }
+          try { rmSync(p, { force: true }); doneLocal.push(raw); push(`已删除本地产物：${p}`, 'ok'); }
+          catch (err) { return json(500, { ok: false, error: `删除失败 ${raw}：${String(err.message).split('\n')[0]}` }); }
+        }
       }
+      if (scope !== 'local') doneRemote.push(...deleteRemoteArtifacts(list));
       await refreshArtifacts();
       broadcastStatus();
-      return json(200, { ok: true, deleted: done, missing });
+      return json(200, { ok: true, scope, deleted: doneLocal, deletedRemote: doneRemote, missing });
     }
     // stop 必须走 killCurrentJob：它是**控制动作**，既不能受 runAction 的 `if (current)` 守卫
     // 阻挡（那会让停止按钮形同虚设），也不该在 history 里记一条 PASS 挤掉真实构建结果。
@@ -2025,6 +2182,7 @@ const server = createServer(async (req, res) => {
     }
     if (Object.hasOwn(SHELL, act)) return json(200, runAction(act, SHELL[act]));
     return json(400, { ok: false, error: `未知动作：${act}（可用：sync/check/test/build/clean/stop/pull）` });
+    }
   });
 });
 
