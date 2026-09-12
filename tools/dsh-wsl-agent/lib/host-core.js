@@ -118,9 +118,11 @@ export function checkTrust(req, trustedHosts = []) {
  *  清单里每一项都必须勾上才允许"验收通过"；不适用的项目就从清单里删掉。 */
 export const DEFAULT_ACCEPT_CHECKS = '组播播放正常,FCC 起播正常,时移正常,连续播放 10 分钟不花屏';
 export const DEFAULT_DEPLOY_HINT = 'scp 包到路由器 /tmp → 覆盖 /usr/local/bin/omniiptv-engine → /etc/init.d/omniiptv-engine restart';
+/** 门禁里 cargo test 的策略：always（一律跑）/ product（只有进产物的改动才跑，默认）/ never（不跑）。 */
+export const GATE_TEST_MODES = ['always', 'product', 'never'];
 
 /** ctx.subprocess.spawn 的 spec。argv 直传、永不经过 shell。 */
-export function spawnSpec({ nodePath, script, repoRoot, port, token, wslRepo, auto, autoOn, autoRef, autoArch, acceptChecks, deployHint }) {
+export function spawnSpec({ nodePath, script, repoRoot, port, token, wslRepo, auto, autoOn, autoRef, autoArch, acceptChecks, deployHint, gateTest }) {
   const argv = [nodePath, script, '--win-repo', repoRoot, '--port', String(port), '--token', token];
   if (wslRepo) argv.push('--wsl-repo', wslRepo);
   // `auto` 必须**双向显式**：只写 `if (auto) push('--auto')` 时，auto=false 与"没表态"在 argv 里
@@ -136,6 +138,7 @@ export function spawnSpec({ nodePath, script, repoRoot, port, token, wslRepo, au
   // 同样按类型传：空清单（= 不做勾选校验）与"没配置"必须能区分
   if (typeof acceptChecks === 'string') argv.push('--accept-checks', acceptChecks);
   if (typeof deployHint === 'string') argv.push('--deploy-hint', deployHint);
+  if (GATE_TEST_MODES.includes(gateTest)) argv.push('--gate-test', gateTest);
   return {
     argv,
     cwd: repoRoot,
@@ -228,6 +231,7 @@ export function normalizeConfig(raw, defaults = {}) {
     autoArch: normalizeArchs(defaults.autoArch === undefined ? '' : defaults.autoArch), // 默认空 = 只门禁不出包
     acceptChecks: String(defaults.acceptChecks === undefined ? DEFAULT_ACCEPT_CHECKS : defaults.acceptChecks),
     deployHint: String(defaults.deployHint === undefined ? DEFAULT_DEPLOY_HINT : defaults.deployHint),
+    gateTest: GATE_TEST_MODES.includes(defaults.gateTest) ? defaults.gateTest : 'product',
     nodePath: String(defaults.nodePath || process.execPath),
     trustedHosts: Array.isArray(defaults.trustedHosts) ? [...defaults.trustedHosts] : [],
     workspaces: Array.isArray(defaults.workspaces) ? [...defaults.workspaces] : [],
@@ -244,6 +248,7 @@ export function normalizeConfig(raw, defaults = {}) {
   // 按**类型**判断（不是真值）：显式清空清单 = 不做勾选校验，与"没配置"是两回事
   if (typeof raw.acceptChecks === 'string') out.acceptChecks = raw.acceptChecks.trim();
   if (typeof raw.deployHint === 'string') out.deployHint = raw.deployHint.trim();
+  if (GATE_TEST_MODES.includes(raw.gateTest)) out.gateTest = raw.gateTest;
   if (Array.isArray(raw.trustedHosts)) out.trustedHosts = raw.trustedHosts.map(str).filter(Boolean);
 
   // 工作区列表**无论来自 raw 还是 defaults 都要逐项补齐**默认值。

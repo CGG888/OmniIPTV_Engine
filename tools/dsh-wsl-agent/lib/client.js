@@ -45,7 +45,7 @@ window.__ModuleLoader__.load({
     const fmtTime = (v) => { try { return v ? new Date(v).toLocaleString() : ''; } catch (e) { return String(v || ''); } };
     // 每种触发方式对应的说明（下拉一改，下面这行就跟着换）
     const TRIGGER_HELP = {
-      push: 'push 成功后自动跑一轮（sync → check，勾了架构才出包）。想推之前先验：先点「本地门禁」。',
+      push: 'push 成功后自动跑一轮（门禁 sync → check → test，勾了架构才出包）。想推之前先验：先点「本地门禁」。',
       commit: '本地一 commit 就自动跑一轮（只改文件不算），能在推之前发现问题；push 后不会重复跑。',
       manual: '什么都不自动触发。要跑就点「本地门禁」「cargo check」或任务区的 build。',
     };
@@ -56,13 +56,23 @@ window.__ModuleLoader__.load({
     const ACC_TEXT = { pending: '待验收（请在实体机上试包）', passed: '已验收（允许推送）', failed: '验收未通过（推送被拦）', none: '无' };
     /** 最新一条有验收结论的归档 —— 归档按时间倒序。 */
     const latestAcceptance = (st) => (st && st.commits ? st.commits.find((c) => c.acceptanceState && c.acceptanceState !== 'none') : null);
+    // 门禁链：**用 agent 下发的同一份构造**（st.gate.*），界面说的就是真正会跑的，避免两边漂移
+    const gateChain = (st, kind) => {
+      const g = (st && st.gate) || {};
+      const steps = (kind === 'tools' || kind === 'docs') ? g.toolsSteps : g.productSteps;
+      if (steps && steps.length) return steps.join(' → ');
+      if (kind === 'docs') return '（纯文档：跳过门禁）';
+      return '—（等 agent 状态）';
+    };
     // **必须把出包类型显式写出来**：只显示"附加 xxx"时，"一个架构都没勾"和"没配置"在界面上
     // 长得一模一样，用户看不出这一轮到底会不会 build（反馈原文："要显示对应的 build 类型"）。
-    const packText = (arch) => (String(arch || '').trim() ? '出包 ' + arch : '不出包（只 sync → check）');
+    const packText = (arch) => (String(arch || '').trim() ? '出包 ' + arch : '不出包（门禁只到 check/test）');
     /** 门禁设置/运行态的一句话描述。设置与运行中各调一次，好让两者能逐字对比。 */
     const gateText = (on, mode, ref, arch) => (!on ? '关'
       : modeText(mode) + (mode === 'push' && ref ? '（' + ref + '）' : '') + ' · ' + packText(arch));
-    const stepsOf = (arch) => ['sync', 'check'].concat(String(arch || '').split(',').filter(Boolean).map((a) => 'build ' + a)).join(' → ');
+    // 门禁链的"手拼版"：只在设置页（还没拿到 st.gate）用作预览，口径与 agent 的 gateSteps 保持一致
+    const stepsOf = (arch, withTest = true) => ['sync', 'check'].concat(withTest ? ['test'] : [])
+      .concat(String(arch || '').split(',').filter(Boolean).map((a) => 'build ' + a)).join(' → ');
     const row = (k, v) => React.createElement('div', { style: { margin: '2px 0' } },
       React.createElement('span', { style: { color: '#94a3b8' } }, k + '：'), String(v));
     // 分组按钮行：标签 + 一行按钮，让面板不像一堆堆在一起的方块
@@ -172,7 +182,8 @@ window.__ModuleLoader__.load({
             row('端口', cur.port),
             row('归属', cur.managed ? '本插件托管（随 DSH 主进程存活）' : (cur.running ? '外部实例（面板仍可停止它）' : '—')),
             row('自动门禁（设置）', gateText(cur.auto, cur.trigger, cur.autoRef, cur.autoArch)),
-            row('门禁将执行', stepsOf(cur.autoArch)),
+            row('门禁将执行（本提交按类型）', gateChain(st, cur.kind || 'code')),
+            row('门禁链（设置）', gateChain(st, 'code')),
             st && st.watch ? row('自动门禁（运行中）', (st.watch.on === false ? '关（agent 未开自动门禁）'
               : gateText(true, st.watch.mode, st.watch.ref, st.watch.arch))
               + (st.watch.on !== false && (st.watch.mode !== cur.trigger || String(st.watch.arch || '') !== String(cur.autoArch || ''))
@@ -186,7 +197,7 @@ window.__ModuleLoader__.load({
               btn(busy === 'svc:restart' ? '重启中…' : '重启服务', () => act('restart'), !!busy || !cur.running),
             ]),
             btnRow('② 门禁（本地先跑，通过再推）', [
-              btn(busy === 'gate' ? '门禁运行中…' : '本地门禁（' + stepsOf(cur.autoArch) + '）', () => gate('gate'), !!busy || !cur.running),
+              btn(busy === 'gate' ? '门禁运行中…' : '本地门禁（' + gateChain(st, cur.kind || 'code') + '）', () => gate('gate'), !!busy || !cur.running),
               btn('重试上一次', retryLast, !!busy || !cur.running),
             ]),
             btnRow('③ 任务（与完整面板同集合、同顺序）', [
@@ -343,9 +354,17 @@ window.__ModuleLoader__.load({
                 }),
                 React.createElement('span', { style: { color: '#cbd5e1', marginLeft: 4 } }, a)))),
             React.createElement('div', { style: { color: '#64748b', margin: '0 0 8px 132px' } },
-              '门禁固定先跑 sync → check；通过后才按勾选的架构出包；一个都不勾 = 只门禁不出包（不会再兜底 mipsel）。'),
+              '门禁固定先跑 sync → check（进产物的改动再跑 test），**全部通过后**才按勾选的架构出包；一个架构都不勾 = 只到门禁、不出包（不会再兜底 mipsel）。'),
+            select('门禁里的 test', cfg.gateTest || 'product', [
+              ['product', '① 只有「进产物」的改动才跑 test（默认）'],
+              ['always', '② 一律跑 test（工具改动也跑）'],
+              ['never', '③ 不跑 test（只用「cargo test」按钮手动跑）'],
+            ], (v) => patch({ gateTest: v })),
+            React.createElement('div', { style: { color: '#64748b', margin: '0 0 8px 132px' } },
+              '门禁链：sync → check（→ test，按上面的策略）→ 按勾选架构出包。**test 不通过就不会出包**；'
+              + '纯文档提交整条跳过（可直接推）；工具改动只到 check、不出包、免实体机验收。'),
             React.createElement('div', { style: { color: '#94a3b8', marginTop: 8 } },
-              '本地门禁将执行：' + stepsOf(cfg.autoArch) + '　·　当前：' + packText(cfg.autoArch)),
+              '本地门禁将执行：' + stepsOf(cfg.autoArch) + '（纯文档跳过；工具改动只到 check、不出包）　·　' + packText(cfg.autoArch)),
             input('trustedHosts', (cfg.trustedHosts || []).join(', '),
               (v) => patch({ trustedHosts: v.split(',').map((s) => s.trim()).filter(Boolean) }),
               '局域网访问时填 192.168.x.x:3080，可空', 420),

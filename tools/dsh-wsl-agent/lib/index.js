@@ -38,7 +38,7 @@ export function apply(ctx, config = {}) {
     // （旧默认 auto=开 / push / mipsel 会让"什么都没设"也变成"每次推送自动打一个包"。）
     wslRepo: 'omni-build', auto: false, trigger: 'commit', autoRef: 'github/main', autoArch: '', nodePath: process.execPath,
     trustedHosts: [], workspaces: [{ name: 'omni-iptv-engine', root: repoOfPlugin }],
-    acceptChecks: DEFAULT_ACCEPT_CHECKS, deployHint: DEFAULT_DEPLOY_HINT,
+    acceptChecks: DEFAULT_ACCEPT_CHECKS, deployHint: DEFAULT_DEPLOY_HINT, gateTest: 'product',
   };
   // 配置优先级：**面板保存过的值 > profile 里 config 写的值 > 内置默认**。
   // 也就是"打开插件就能设置"，不必去手改 cordis.patch.yml（用户明确要的）。
@@ -59,7 +59,7 @@ export function apply(ctx, config = {}) {
 
   /** key → { name, root, handle, lastError }。handle 存在 == 由**本插件**托管的实例。 */
   const registry = new Map();
-  for (const w of cfg.workspaces) registry.set(workspaceKey(w.root), { ...w, acceptChecks: cfg.acceptChecks, deployHint: cfg.deployHint, handle: undefined, lastError: '' });
+  for (const w of cfg.workspaces) registry.set(workspaceKey(w.root), { ...w, acceptChecks: cfg.acceptChecks, deployHint: cfg.deployHint, gateTest: cfg.gateTest, handle: undefined, lastError: '' });
 
   const tokenOf = (root) => {
     try { return readFileSync(agentPaths(root).token, 'utf8').trim(); } catch { return ''; }
@@ -176,7 +176,7 @@ export function apply(ctx, config = {}) {
         // 否则面板显示的是新设置、跑的却是旧方式（用户报的正是这个不一致）。
         // acceptChecks/deployHint 是**顶层全局**设置（记录里存的只是生效副本），所以拿 next 比 ——
         // 与工作区字段比会永远"不相等"，于是每次保存都白重启一次服务。
-        const GLOBALS = ['acceptChecks', 'deployHint'];
+        const GLOBALS = ['acceptChecks', 'deployHint', 'gateTest'];
         const changed = ['trigger', 'auto', 'autoRef', 'autoArch', 'wslRepo'].filter((f) => String(rec[f]) !== String(w[f]))
           .concat(GLOBALS.filter((f) => String(rec[f]) !== String(next[f])));
         Object.assign(rec, w);
@@ -187,7 +187,7 @@ export function apply(ctx, config = {}) {
         }
         continue;
       }
-      const fresh = { ...w, acceptChecks: next.acceptChecks, deployHint: next.deployHint, handle: undefined, lastError: '' };
+      const fresh = { ...w, acceptChecks: next.acceptChecks, deployHint: next.deployHint, gateTest: next.gateTest, handle: undefined, lastError: '' };
       registry.set(k, fresh);
       ensure(fresh);
     }

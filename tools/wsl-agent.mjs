@@ -46,7 +46,7 @@ import { createServer } from 'node:http';
 import { randomBytes } from 'node:crypto';
 import { appendFileSync, existsSync, mkdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
-import { userInfo } from 'node:os';
+import { userInfo, homedir } from 'node:os';
 
 const argv = process.argv.slice(2);
 const argOf = (name, fallback) => {
@@ -72,6 +72,9 @@ const WSL_HOME_REPO = argOf('--wsl-repo', process.env.WSL_REPO || 'omni-build');
 const PULL_DIR = argOf('--pull-dir', process.env.WSL_AGENT_PULL_DIR || join(WIN_REPO, '.tmp', 'artifacts'));
 /** 远端 dist/ 保留最近几个产物（按时间删旧）。0 = 不限制。 */
 const KEEP_ARTIFACTS = numOf('--keep-artifacts', process.env.WSL_AGENT_KEEP_ARTIFACTS || 5);
+/** 门禁里 test 的策略：always / product（默认，只有进产物的改动才测）/ never。 */
+const GATE_TEST_ARG = String(argOf('--gate-test', process.env.WSL_AGENT_GATE_TEST || 'product')).toLowerCase();
+const GATE_TEST = ['always', 'product', 'never'].includes(GATE_TEST_ARG) ? GATE_TEST_ARG : 'product';
 const LOG_FILE = argOf('--log-file', process.env.WSL_AGENT_LOG || join(WIN_REPO, '.tmp', 'wsl-agent.log'));
 const STATE_FILE = argOf('--state-file', process.env.WSL_AGENT_STATE || join(WIN_REPO, '.tmp', 'wsl-agent-state.json'));
 const LOCK_FILE = argOf('--lock-file', process.env.WSL_AGENT_LOCK || join(WIN_REPO, '.tmp', 'wsl-agent.lock'));
@@ -462,6 +465,77 @@ function tagMap() {
   return map;
 }
 
+// --- GitHub 自动化链接（走认证 API 拿"真实 run 链接"）-------------------------
+// 网页链接只能拼出 `/commit/<sha>` 这种通用页；"CI 跑了哪一次、结果如何"必须问 API。
+// 本仓库是**私有**库，所以：① 链接必须用**全 40 位 sha**（缩写 + 子路径在私有库下解析不了）；
+// ② 问 API 必须带 token —— 从 git 的 credential store 读（等同 git 自己的用法），
+//    只在内存里用于请求头，**绝不落盘、绝不进日志**。
+let ghTokenCache = null;
+function githubToken() {
+  if (ghTokenCache !== null) return ghTokenCache;
+  let tok = process.env.GITHUB_TOKEN || process.env.GH_TOKEN || '';
+  if (!tok) {
+    try {
+      const cred = join(process.env.USERPROFILE || homedir(), '.git-credentials');
+      for (const line of (existsSync(cred) ? readFileSync(cred, 'utf8') : '').split('\n')) {
+        const m = /^https:\/\/([^@/]+)@github\.com\/?$/.exec(line.trim());
+        if (!m) continue;
+        const t = (m[1].split(':')[1] || m[1]).trim();
+        if (t.length > tok.length) tok = t;
+      }
+    } catch { /* 读不到就当没有 */ }
+  }
+  ghTokenCache = tok;
+  return tok;
+}
+const ghCache = new Map();      // 短 sha → { at, commitUrl, runs:[{name,url,status,conclusion,event}], releaseUrl, note }
+let ghOk = true;               // API 不可用（403/网络）时退避，别每轮都打
+let ghRetryAt = 0;
+const ghApi = async (path) => {
+  const res = await fetch('https://api.github.com' + path, {
+    headers: Object.assign(
+      { accept: 'application/vnd.github+json', 'user-agent': 'wsl-agent' },
+      githubToken() ? { authorization: 'Bearer ' + githubToken() } : {},
+    ),
+  });
+  if (!res.ok) throw new Error(`${res.status} ${res.statusText}`);
+  return res.json();
+};
+/** 刷新某几个提交的 GitHub 链接（异步、带缓存与退避），结果进 ghCache 供状态下发用。 */
+async function refreshGhRuns(shas) {
+  const web = remoteWebUrl();
+  if (!web || !/github\.com/i.test(web)) return;
+  const slug = web.replace(/^https?:\/\/github\.com\//i, '');
+  const now = Date.now();
+  if (!ghOk && now < ghRetryAt) return;
+  const todo = [...new Set(shas)].filter((s) => {
+    const c = ghCache.get(s);
+    return s && (!c || now - c.at > 60000);
+  }).slice(0, 3); // 一次最多问 3 个，别把限流吃满
+  if (!todo.length) return;
+  for (const s of todo) {
+    const entry = { at: now, commitUrl: '', runs: [], releaseUrl: '', note: '' };
+    try {
+      const runs = await ghApi(`/repos/${slug}/actions/runs?head_sha=${s}&per_page=20`);
+      entry.runs = (runs.workflow_runs || []).map((r) => ({
+        name: r.name || r.path || 'workflow', url: r.html_url || '',
+        status: r.status || '', conclusion: r.conclusion || '', event: r.event || '',
+      }));
+      const head = entry.runs[0];
+      if (head) entry.commitUrl = ''; // 由下面的 commits 接口给权威地址
+      const c = await ghApi(`/repos/${slug}/commits/${s}`);
+      entry.commitUrl = c.html_url || '';
+      ghOk = true;
+    } catch (err) {
+      entry.note = String(err.message || err);
+      // 403（限流）/ 404（私有+无权限）都退避 5 分钟，别刷屏
+      if (/40[13]/.test(entry.note)) { ghOk = false; ghRetryAt = Date.now() + 5 * 60 * 1000; }
+    }
+    ghCache.set(s, entry);
+  }
+  broadcastStatus();
+}
+
 function emit(event) {  const payload = `data: ${JSON.stringify(event)}\n\n`;
   for (const res of [...clients]) {
     // 半开连接上 write 会 EPIPE/ERR_STREAM_WRITE_AFTER_END，一个坏连接不能拖垮整轮广播
@@ -575,6 +649,14 @@ function status() {
     history: history.slice(-HISTORY_MAX),
     commits: commitList(),
     accept: { checks: ACCEPT_CHECKS, deployHint: DEPLOY_HINT, states: ACCEPT_STATES },
+    // 远端网页地址：页面里所有 commit 字段都靠它拼 GitHub 链接（私有库要用**全 sha**）
+    webUrl: remoteWebUrl(),
+    // 面板按这两条渲染"门禁将执行什么"，与真实管线共用 gateSteps 构造（避免界面说的和跑的不一样）
+    gate: {
+      test: GATE_TEST,
+      productSteps: gateSteps(undefined, wantsTest('code')), // 进产物的改动
+      toolsSteps: gateSteps([], wantsTest('tools')),         // 工具改动（不出包）
+    },
     watch: { on: watch.on, mode: watch.mode, arch: watch.arch, ref: watch.ref, lastBuiltSha: watch.lastBuiltSha, lastAutoSha: watch.lastAutoSha, lastAutoAt: watch.lastAutoAt, intervalMs: AUTO_POLL_MS },
   };
 }
@@ -701,6 +783,8 @@ function runAction(action, shellCmd, extraEnv = {}) {
       }
       saveState();
       broadcastStatus();
+      // 顺手刷新该提交的 GitHub 链接（异步、带缓存/退避，失败不影响门禁）
+      refreshGhRuns([job.commit, (history[history.length - 1] || {}).commit]).catch(() => {});
     }).catch(() => {});
   };
   live.finish = finish;
@@ -796,13 +880,15 @@ function autoTick() {
   saveState();
   // 工具改动**不出包**：Rust 源码没动，打出来的包与上一版逐字节等同，跑了纯属浪费。
   // 只跑 sync → check（门禁），需要出包的是"进产物"的改动。
+  // test 也是门禁的一环，但按类型分级（--gate-test）：默认只有"进产物"的改动才跑。
   const gateArchs = cls.kind === 'tools' ? [] : undefined;
-  const pipeline = gatePipeline(gateArchs);
+  const withTest = wantsTest(cls.kind);
+  const pipeline = gatePipeline(gateArchs, withTest);
   if (!pipeline) return;
   push('[自动] ' + (watch.mode === 'push' ? ref + ' 前进到' : '本地 HEAD 到') + ' ' + watch.lastAutoSha
-    + ' → ' + kindLabel(cls.kind) + ' → 触发 ' + gateStepsLabel(gateArchs), 'ok');
+    + ' → ' + kindLabel(cls.kind) + ' → 触发 ' + gateStepsLabel(gateArchs, withTest), 'ok');
   // 任务名带上**完整步骤链**，别只写 build —— 否则"先门禁后出包"在历史表里看不出门禁跑过。
-  runAction('auto(' + watch.lastAutoSha + ') ' + gateStepsCompact(gateArchs), pipeline, { ARCH: resolveArchs(gateArchs).join(',') });
+  runAction('auto(' + watch.lastAutoSha + ') ' + gateStepsCompact(gateArchs, withTest), pipeline, { ARCH: resolveArchs(gateArchs).join(',') });
 }
 
 /** 门禁要跑哪些架构。三种输入严格区分 —— 这是"一个都不勾 = 只门禁不出包"的实现基础：
@@ -816,13 +902,21 @@ function resolveArchs(archsOverride) {
 }
 /** 门禁的步骤序列。**任务名、日志、面板展示共用同一份** —— 早先日志写全了
  *  `sync → check → build mipsel` 而任务名只写 `build mipsel`，于是"推送后自动门禁"
- *  在历史表里看起来像"跳过门禁直接 build"。 */
-const gateSteps = (archsOverride) => ['sync', 'check'].concat(resolveArchs(archsOverride).map((a) => 'build ' + a));
+ *  在历史表里看起来像"跳过门禁直接 build"。
+ *  ★ `test` 现在是门禁的一环（曾只是手动按钮）。按改动类型分级（`--gate-test`）：
+ *    always  —— 一律跑 test；
+ *    product —— 只有"进产物"的改动才跑（工具改动不进产物，跑 cargo test 纯属仪式）**默认**；
+ *    never   —— 不跑 test（想全手动时用）。 */
+const gateSteps = (archsOverride, withTest = true) => ['sync', 'check']
+  .concat(withTest ? ['test'] : [])
+  .concat(resolveArchs(archsOverride).map((a) => 'build ' + a));
 
-/** 门禁流水线：sync → check（→ build <arch>）。构造异常一律拒绝执行
+/** 门禁流水线：sync → check（→ test）→ build <arch>…。构造异常一律拒绝执行
  *  （曾出现 "NaN && cargo check …" → bash: NaN: command not found，exit 127）。 */
-function gatePipeline(archsOverride) {
-  const steps = [SHELL.sync, SHELL.check].concat(resolveArchs(archsOverride).map(buildCmd)); // 多架构串行：前一个失败后面不会跑
+function gatePipeline(archsOverride, withTest = true) {
+  const steps = [SHELL.sync, SHELL.check]
+    .concat(withTest ? [SHELL.test] : [])
+    .concat(resolveArchs(archsOverride).map(buildCmd)); // 多架构串行：前一个失败后面不会跑
   const pipeline = steps.filter((x) => typeof x === 'string' && x.trim() && x.trim() !== 'NaN').join(' && ');
   if (!pipeline || /(^|&&\s*)NaN(\s*&&|$)/.test(pipeline)) {
     push('[门禁] 管线构造异常，已跳过（插件 bug，请用面板手动跑一次）', 'error');
@@ -830,9 +924,11 @@ function gatePipeline(archsOverride) {
   }
   return pipeline;
 }
-const gateStepsLabel = (archsOverride) => gateSteps(archsOverride).join(' → ');
+const gateStepsLabel = (archsOverride, withTest) => gateSteps(archsOverride, withTest).join(' → ');
 /** 任务名用的紧凑写法（历史表的"动作"列很窄，带空格的长箭头链会被截掉）。 */
-const gateStepsCompact = (archsOverride) => gateSteps(archsOverride).join('→');
+const gateStepsCompact = (archsOverride, withTest) => gateSteps(archsOverride, withTest).join('→');
+/** 这个改动类型要不要跑 test（`--gate-test` 决定策略）。 */
+const wantsTest = (kind) => GATE_TEST === 'always' || (GATE_TEST === 'product' && kind !== 'tools' && kind !== 'docs');
 // --- 产物 -----------------------------------------------------------------
 /** 列出 dist/ 产物。返回 Promise，调用方可 await（否则会读到上一次的旧数组）。 */
 function refreshArtifacts() {
@@ -1027,12 +1123,15 @@ function commitRecord(sha, subject) {
   if (!r) { r = blankCommit(k); r.firstAtMs = Date.now(); commitArchive.set(k, r); }
   if (subject && !r.subject) r.subject = subject;
   // 改动类型在这里**按单提交**补齐：凡是进了归档的 sha（跑过任务、或只是从产物名里认出来的）
-  // 都能显示"纯文档 / 文档+代码 / 纯代码"。注意**不要**把区间口径的结果写到某条记录上 ——
+  // 都能显示"纯文档 / 工具改动 / 文档+代码 / 纯代码"。注意**不要**把区间口径的结果写到某条记录上 ——
   // "区间里有代码"不代表"HEAD 这个提交是代码"。
   if (r.kind === 'unknown') {
     const c = classifyChange(k);
     r.kind = c.kind; r.changedFiles = c.files; r.docsCount = c.docsCount;
   }
+  // 全 40 位 sha：本仓库是**私有库**，缩写 sha 拼 `/commit/<sha>/checks` 这类子路径解析不了（实测 404）。
+  // 链接一律用全 sha，所以在这里解析一次并随归档落盘。
+  if (!r.fullSha) r.fullSha = gitRev(k) || '';
   return r;
 }
 
@@ -1087,6 +1186,10 @@ const commitList = () => {
     .sort((a, b) => (b.lastAtMs || b.firstAtMs) - (a.lastAtMs || a.firstAtMs))
     .map((r) => {
       const tag = tags.get(r.sha) || '';
+      const full = r.fullSha || '';
+      // 链接一律基于**全 sha**；API 拿到什么就显示什么（run 的真实链接 + 结论），
+      // 拿不到时退回确定性的通用页，且不假装有 run。
+      const gh = ghCache.get(r.sha) || null;
       return {
         sha: r.sha, subject: r.subject,
         firstAt: stampMs(r.firstAtMs), lastAt: stampMs(r.lastAtMs || r.firstAtMs),
@@ -1095,10 +1198,14 @@ const commitList = () => {
         // 以实际远端跟踪引用为准；历史上记过 pushed 的仍保留（换了 ref 也不至于丢信息）
         pushed: !!r.pushed || onRemote.has(r.sha),
         pushedRef: watch.ref,
-        // GitHub 链接：commit 页、该提交的 checks（= CI/自动化运行列表）、以及打了 tag 时的 Release 页。
-        // 全部由远端地址拼出来，**不需要 token、不调 API**，所以永远可用。
-        url: web ? web + '/commit/' + r.sha : '',
-        checksUrl: web ? web + '/commit/' + r.sha + '/checks' : '',
+        // GitHub 链接：commit 页、该提交的 checks（= 该提交的自动化运行列表）、以及打了 tag 时的 Release 页。
+        // 有 API 结果时用它给的权威地址与**每一次 run** 的链接（CI / 发版打包都在这）。
+        fullSha: full,
+        url: (gh && gh.commitUrl) || (web && full ? web + '/commit/' + full : ''),
+        checksUrl: web && full ? web + '/commit/' + full + '/checks' : '',
+        actionsUrl: web ? web + '/actions' : '',
+        runs: (gh && gh.runs) || [],
+        ghNote: (gh && gh.note) || '',
         tag,
         releaseUrl: web && tag ? web + '/releases/tag/' + encodeURIComponent(tag) : '',
         kind: r.kind || 'unknown', changedFiles: r.changedFiles || 0, docsCount: r.docsCount || 0,
@@ -1544,7 +1651,7 @@ function applyRunning(r) {
   }
   live = { ...r, baseAt: Date.now(), errors: r.errors || [] };
   const n = r.errorCount == null ? live.errors.length : r.errorCount;
-  $('curMeta').innerHTML = '#' + r.id + ' ' + esc(r.action) + ' · ' + esc(r.commit) + ' · 错误 ' + n + ' 条'
+  $('curMeta').innerHTML = '#' + r.id + ' ' + esc(r.action) + ' · ' + cmtLink(r.commit) + ' · 错误 ' + n + ' 条'
     + (r.errorKind && r.errorKind !== 'none' ? ' · <span class="badge b-' + esc(r.errorKind) + '">' + esc(r.errorKind) + '</span>' : '')
     + ' · 已运行 <span id="curSecs">' + live.seconds + 's</span>';
   fillErrs(el, live.errors, '（运行中，暂无错误）');
@@ -1560,7 +1667,7 @@ function histRow(j, isLive) {
   const res = isLive ? '<span class="spin"></span><span class="w">运行中</span>'
     : '<span class="badge ' + (j.exitCode === 0 ? 'pass' : 'fail') + '">' + (j.exitCode === 0 ? 'PASS' : 'FAIL') + '</span>';
   const tr = document.createElement('tr');
-  tr.innerHTML = '<td>' + j.id + '</td><td>' + esc(j.action) + '</td><td>' + esc(j.commit) + '</td><td>' + dur + '</td>'
+  tr.innerHTML = '<td>' + j.id + '</td><td>' + esc(j.action) + '</td><td>' + cmtLink(j.commit) + '</td><td>' + dur + '</td>'
     + '<td>' + res + '</td>'
     + '<td class="' + (n ? 'e' : 'muted') + '">' + n + '</td>'
     + '<td><span class="badge b-' + esc(kind) + '">' + esc(kind) + '</span></td>'
@@ -1580,6 +1687,17 @@ let lastCommits = [], pinnedSha = '', detailSha = '', detailSig = '';
 let lastStatus = null; // 验收卡片的提交动作要用整份 status（拿清单/部署提示/产物快照）
 let lastPullDir = '.'; // 产物默认落在本地拉回目录（面板标题显示 + 「打开目录」用）
 let lastKeep = 0;      // 远端 dist/ 保留几个（面板提示用）
+let ghWeb = '';        // GitHub 网页地址（所有 commit 字段靠它拼链接）
+/** 提交 sha → GitHub 链接。优先用归档里记的**全 sha / 权威 html_url**（私有库里缩写子路径会 404），
+ *  拿不到就退回 web + /commit/ + sha。页面上**每个** commit 字段都走这里，保证可点且一致。 */
+function cmtLink(sha, label) {
+  const s = String(sha || '').trim();
+  if (!s) return '';
+  const rec = (lastStatus && (lastStatus.commits || []).find((c) => c.sha === sha7(s))) || null;
+  const href = (rec && rec.url) || (ghWeb ? ghWeb + '/commit/' + ((rec && rec.fullSha) || s) : '');
+  if (!href) return esc(s);
+  return '<a href="' + esc(href) + '" target="_blank" rel="noreferrer" title="在 GitHub 上打开该提交">' + esc(label || s) + '</a>';
+}
 function cmtRow(c) {
   const tr = document.createElement('tr');
   if (c.sha === pinnedSha) tr.className = 'pinned';
@@ -1603,10 +1721,21 @@ function cmtRow(c) {
   const shaCell = c.url
     ? '<a href="' + esc(c.url) + '" target="_blank" rel="noreferrer" title="在 GitHub 上打开该提交">' + esc(c.sha) + '</a>'
     : esc(c.sha);
-  // 推送列：是否已在远端 + 直达 GitHub 的链接（commit 的 checks 页就是该提交的 CI/自动化运行列表；
-  // 打了 tag 还会给 Release 页）。没有远端地址时退回纯文本，不显示死链。
+  // 推送列：是否已在远端 + **GitHub 上的全部自动化链接**。
+  // 有 API 结果就逐个列出真实的 workflow run（CI / 发版打包…）并带结论；没有则退回通用页
+  // （commit 的 checks 页 = 该提交的运行列表、Actions 总览），不显示造假链接。
+  const RUN_BADGE = { success: ['b-acc-pass', '通过'], failure: ['b-acc-fail', '失败'], cancelled: ['b-stopped', '取消'], skipped: ['b-stopped', '跳过'], in_progress: ['b-acc-pending', '运行中'], queued: ['b-acc-pending', '排队'], requested: ['b-acc-pending', '已请求'] };
   const linkCell = [];
-  if (c.checksUrl) linkCell.push('<a href="' + esc(c.checksUrl) + '" target="_blank" rel="noreferrer" title="GitHub 上该提交的 CI / 自动化运行">CI</a>');
+  (c.runs || []).forEach((r2) => {
+    if (!r2.url) return;
+    const b = RUN_BADGE[r2.conclusion || r2.status] || ['b-other', r2.conclusion || r2.status || '—'];
+    linkCell.push('<a href="' + esc(r2.url) + '" target="_blank" rel="noreferrer" title="' + esc(r2.name + ' · ' + (r2.event || '') + ' · ' + (r2.conclusion || r2.status || '')) + '">'
+      + esc(String(r2.name).slice(0, 12)) + '</a><span class="badge ' + b[0] + '" style="margin-left:2px">' + esc(b[1]) + '</span>');
+  });
+  if (!(c.runs || []).length) {
+    if (c.checksUrl) linkCell.push('<a href="' + esc(c.checksUrl) + '" target="_blank" rel="noreferrer" title="GitHub 上该提交的运行列表（还没有任何 run 时为通用页）">checks</a>');
+    if (c.actionsUrl) linkCell.push('<a href="' + esc(c.actionsUrl) + '" target="_blank" rel="noreferrer" title="GitHub Actions 总览">Actions</a>');
+  }
   if (c.releaseUrl) linkCell.push('<a href="' + esc(c.releaseUrl) + '" target="_blank" rel="noreferrer" title="发版产物（tag ' + esc(c.tag || '') + '）">Release</a>');
   tr.innerHTML = '<td>' + shaCell + '</td><td>' + st + accTag + '</td><td>' + kTag + '</td>'
     + '<td><span class="badge b-' + esc(c.errorKind || 'other') + '">' + esc(c.errorKind || 'none') + '</span></td>'
@@ -1635,10 +1764,11 @@ function renderCommits(list) {
   const c = lastCommits.find((x) => x.sha === pinnedSha);
   if (!c) return;
   $('cmtMeta').innerHTML = '已选 <b>' + esc(c.sha) + '</b> · ' + esc(c.lastAt || '')
-    + (c.url ? ' · <a href="' + esc(c.url) + '" target="_blank" rel="noreferrer">GitHub 提交</a>'
-      + (c.checksUrl ? ' · <a href="' + esc(c.checksUrl) + '" target="_blank" rel="noreferrer">CI 运行</a>' : '')
-      + (c.releaseUrl ? ' · <a href="' + esc(c.releaseUrl) + '" target="_blank" rel="noreferrer">Release ' + esc(c.tag || '') + '</a>' : '')
-      : '')
+    + (c.url ? ' · <a href="' + esc(c.url) + '" target="_blank" rel="noreferrer">GitHub 提交</a>' : '')
+    + ((c.runs || []).length
+      ? ' · ' + c.runs.map((r2) => '<a href="' + esc(r2.url) + '" target="_blank" rel="noreferrer">' + esc(r2.name) + '</a>（' + esc(r2.conclusion || r2.status || '—') + '）').join(' · ')
+      : (c.checksUrl ? ' · <a href="' + esc(c.checksUrl) + '" target="_blank" rel="noreferrer">运行列表</a> <span class="muted">（该提交暂无 run）</span>' : ''))
+    + (c.releaseUrl ? ' · <a href="' + esc(c.releaseUrl) + '" target="_blank" rel="noreferrer">Release ' + esc(c.tag || '') + '</a>' : '')
     + ' · ' + esc(KIND_TEXT[c.kind] || KIND_TEXT.unknown)
     + (c.changedFiles ? '（' + c.changedFiles + ' 文件' + (c.docsCount ? '，其中文档 ' + c.docsCount : '') + '）' : '')
     + (c.kind === 'docs' ? ' <span class="muted">→ 无需门禁 / test / 出包</span>' : '')
@@ -1672,11 +1802,12 @@ function renderStatus(s) {
   lastStatus = s;
   lastPullDir = s.pullDir || lastPullDir;
   lastKeep = s.keepArtifacts || 0;
+  ghWeb = s.webUrl || ghWeb;
   // 顶部状态卡改成"标签/值"两列网格：路径这类长值自动折行，扫读时不再是一行挤到底。
   const kv = (k, v) => '<span class="k">' + k + '</span><span class="v">' + v + '</span>';
   $('meta').innerHTML = '<div class="kv">'
     + kv('仓库', '<b>' + esc(s.repo) + '</b>')
-    + kv('分支 / 提交', '<b>' + esc(s.commit.branch) + '</b> · <b>' + esc(s.commit.sha) + '</b> · ' + esc(accKindText(s.commit.kind)))
+    + kv('分支 / 提交', '<b>' + esc(s.commit.branch) + '</b> · ' + cmtLink(s.commit.sha) + ' · ' + esc(accKindText(s.commit.kind)))
     + kv('提交标题', '<span class="muted">' + esc(s.commit.subject) + '</span>')
     + kv('WSL 构建副本', '<b>' + esc(s.wslRepo) + '</b>（' + esc(s.distro) + '）')
     + kv('产物本地目录', '<b>' + esc(s.pullDir) + '</b>')
@@ -1692,6 +1823,11 @@ function renderStatus(s) {
       + (s.watch && s.watch.on ? ' 触发＝<b>' + esc(s.watch.ref || '-') + '</b>' + (s.watch.mode === 'commit' ? '（本地 commit）' : s.watch.mode === 'push' ? '（push 后）' : '（仅手动）') : '')
       + (s.watch && s.watch.arch ? ' · 出包 <b>' + esc(s.watch.arch) + '</b>' : ' · 不出包')
       + (s.watch && s.watch.lastAutoSha ? ' · 上次自动 <b>' + esc(s.watch.lastAutoSha) + '</b> @ ' + esc(s.watch.lastAutoAt) : ''))
+    // 门禁链必须写全（含 test 与出包），并说明按改动类型分级 —— 否则界面说的和跑的对不上
+    + kv('门禁链（进产物）', '<b>' + esc(((s.gate && s.gate.productSteps) || []).join(' → ')) + '</b>')
+    + kv('门禁链（工具改动）', '<b>' + esc(((s.gate && s.gate.toolsSteps) || []).join(' → ')) + '</b>'
+      + ' <span class="muted">· 纯文档跳过门禁；test 策略 <b>' + esc((s.gate && s.gate.test) || 'product') + '</b>'
+      + '（always 一律跑 / product 只有进产物才跑 / never 不跑）</span>')
     + '</div>';
   applyRunning(s.running);
   renderHistory(s.running, lastHistory);
@@ -1759,7 +1895,7 @@ function renderArtifacts(list, commit, hint) {
       ? '<span class="ok" title="' + esc(a.localPath || '') + '">已拉回</span>'
       : '<span class="muted">未拉回</span>';
     tr.innerHTML = '<td title="' + esc(a.name) + '">' + esc(a.name) + '</td><td>' + fmt(a.size) + '</td><td>' + accCell + '</td>'
-      + '<td class="muted">' + esc(a.mtime) + '</td><td>' + esc(sha || '') + '</td><td>' + localCell + '</td>'
+      + '<td class="muted">' + esc(a.mtime) + '</td><td>' + (sha ? cmtLink(sha) : '') + '</td><td>' + localCell + '</td>'
       + '<td>'
       + '<button class="accbtn" data-art="open" data-name="' + esc(a.name) + '" style="padding:1px 8px"' + (a.pulled ? '' : ' disabled') + '>打开文件</button> '
       + '<button class="accbtn" data-art="pull" data-name="' + esc(a.name) + '" style="padding:1px 8px"' + (a.pulled ? ' disabled' : '') + '>拉回</button> '
@@ -2168,9 +2304,10 @@ const server = createServer(async (req, res) => {
       }
       // 工具改动：只跑门禁，不出包（产物与上一版等同）
       const archs = cls.kind === 'tools' ? [] : resolveArchs();
-      const pipeline = gatePipeline(archs);
+      const withTest = wantsTest(cls.kind);
+      const pipeline = gatePipeline(archs, withTest);
       if (!pipeline) return json(500, { ok: false, error: '门禁管线构造失败，详见日志' });
-      const r = runAction('gate(' + (sha || '?').slice(0, 7) + ') ' + gateStepsCompact(archs), pipeline, { ARCH: archs.join(',') });
+      const r = runAction('gate(' + (sha || '?').slice(0, 7) + ') ' + gateStepsCompact(archs, withTest), pipeline, { ARCH: archs.join(',') });
       if (r.ok && sha) {
         // 工作树干净时把该提交记为"已门禁" → push 后不会为同一个提交再跑一遍（省一整轮编译）
         let clean = false;
