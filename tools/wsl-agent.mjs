@@ -147,6 +147,19 @@ const AUTO_ARCH_ARG = AUTO_ARCH_RAW !== null ? AUTO_ARCH_RAW : (process.env.WSL_
 const AUTO_REF_ARG = argOf('--auto-ref', process.env.WSL_AGENT_AUTO_REF || null);
 const AUTO_MODE_ARG = argOf('--auto-on', process.env.WSL_AGENT_AUTO_ON || null);
 const AUTO_POLL_MS = numOf('--auto-interval', process.env.WSL_AGENT_AUTO_INTERVAL || 15000);
+// 周期状态广播。SSE 只在"事件发生的时刻"推数据，而**外部世界的变化不产生事件** ——
+// 你在终端 / 另一个对话里 push 了、GitHub 上跑出了新 run，agent 一无所知，面板就一直停在
+// 旧状态（"已推送"迟迟不亮 / 状态列的 run 链接不出来），非得手动刷新页面。这里每 REFRESH_MS
+// 主动广播一次，把"外部变化"也纳进刷新节奏（status() 里的 git 查询全带缓存，开销可忽略）。
+const REFRESH_MS = numOf('--refresh-interval', process.env.WSL_AGENT_REFRESH_INTERVAL || 10000);
+/** 每 N 轮周期刷新顺带问一次 GitHub API（runs 缓存 60s，轮数×REFRESH_MS 与之对齐）。 */
+const GH_REFRESH_EVERY = Math.max(1, Math.round(60000 / Math.max(2000, REFRESH_MS)));
+/** 同时在跑的任务上限。默认 2：几个架构的 build 各有独立 target 目录，并行才真省时间；
+ *  但 WSL1 高并发写文件会随机 ENOENT（见 AGENTS §7），所以不放开了跑。 */
+const MAX_PARALLEL = Math.max(1, numOf('--max-parallel', process.env.WSL_AGENT_MAX_PARALLEL || 2));
+/** 单次 cargo 的编译并发。build-arch-local.sh 里没有 CARGO_BUILD_JOBS（只有 mipsel 那份脚本有），
+ *  所以这里显式给：并行扇出时按"同时几个 build"分摊，避免 2 个 build × 4 并发把 WSL1 写崩。 */
+const CARGO_JOBS_TOTAL = Math.max(1, numOf('--cargo-jobs', process.env.WSL_AGENT_CARGO_JOBS || 4));
 /** 架构是否已被"明确表态"（命令行 / 环境 / 运行期 /watch / 状态文件恢复）。
  *  只有 false 时才允许回落到 DEFAULT_GATE_ARCH。 */
 let archExplicit = AUTO_ARCH_SET;
@@ -232,7 +245,14 @@ const COMMIT_MAX = 50; // 归档保留的 commit 数（面板"按 commit"卡的�
 const buffer = [];
 const clients = new Set();
 const history = [];
-let current = null;
+/** 正在跑的任务（可能同时有好几个 —— 门禁的 build <arch> 是并行扇出）。
+ *  原来是单个 `current`，那样"一个任务"和"一次门禁"被绑死，谁也并不起来。 */
+const activeJobs = new Map();
+/** 正在跑的流水线（把若干阶段按"组间串行、组内并行"编排）。 */
+let currentRun = null;
+let runSeq = 0;
+const activeCount = () => activeJobs.size;
+const firstActive = () => activeJobs.values().next().value || null;
 let jobSeq = 0;
 let artifacts = [];
 /** commit 归档：短 sha → {状态/错误/产物/推送标记}。任务号只是流水，commit 才是回查的钥匙。 */
@@ -247,15 +267,20 @@ function winPathToWsl(p) {
   return `/mnt/${m[1].toLowerCase()}/${m[2].replace(/\\/g, '/')}`;
 }
 
+/** HEAD 信息（每次现取，见下）。**不做时间窗缓存**：那是错的 —— 连续轮询/刚 commit 完立刻
+ *  查状态时，时间窗会让 `/status.commit` 停在上一拍（面板据此说"纯文档"而实际是代码改动，
+ *  门禁判断被带偏；实测连续请求会成片滞后）。一次 status() 里只取一次即可（见 status()）。 */
 function commitInfo() {
+  let out;
   try {
     const sha = execFileSync('git', ['-C', WIN_REPO, 'rev-parse', '--short', 'HEAD'], { encoding: 'utf8' }).trim();
     const subject = execFileSync('git', ['-C', WIN_REPO, 'log', '-1', '--pretty=%s'], { encoding: 'utf8' }).trim();
     const branch = execFileSync('git', ['-C', WIN_REPO, 'rev-parse', '--abbrev-ref', 'HEAD'], { encoding: 'utf8' }).trim();
-    return { sha, subject, branch };
+    out = { sha, subject, branch };
   } catch (err) {
-    return { sha: '?', subject: `git 读取失败：${String(err.message).split('\n')[0]}`, branch: '?' };
+    out = { sha: '?', subject: `git 读取失败：${String(err.message).split('\n')[0]}`, branch: '?' };
   }
+  return out;
 }
 
 /** 解析一个 ref 到 commit sha；解析不到（例如远端跟踪引用还没建立）返回 null。
@@ -611,21 +636,64 @@ function levelOf(line) {
 }
 
 /** 运行中任务的实时快照。**不调 git**（status() 会调），所以可以随错误行高频 emit。 */
-function runningInfo() {
-  if (!current) return null;
+function liveInfo(l) {
   return {
-    id: current.id,
-    action: current.action,
-    cmd: current.cmd,
-    seconds: Math.round((Date.now() - current.startedAt) / 1000),
-    commit: current.commit,
-    errorCount: current.errors.length,
-    errorKind: current.errors.length ? classifyError(current.errors[0]) : 'none',
-    errors: current.errors.slice(-20),
+    id: l.id,
+    action: l.action,
+    cmd: l.cmd,
+    stage: l.stage || '',
+    seconds: Math.round((Date.now() - l.startedAt) / 1000),
+    commit: l.commit,
+    errorCount: l.errors.length,
+    errorKind: l.errors.length ? classifyError(l.errors[0]) : 'none',
+    errors: l.errors.slice(-20),
+  };
+}
+/** 并行扇出时会有多个任务同时在跑 —— 逐个给一份实时快照（页面把它们都画成"运行中"行）。 */
+const runningList = () => [...activeJobs.values()].map(liveInfo);
+
+/** 流水线快照：阶段状态就是"门禁跑到哪一步了"的唯一答案（面板的阶段徽标用它）。 */
+function runInfo() {
+  const r = currentRun;
+  if (!r) return null;
+  return {
+    id: r.id,
+    label: r.label,
+    commit: r.sha,
+    state: r.state,
+    note: r.note || '',
+    seconds: Math.round((Date.now() - r.startedAt) / 1000),
+    stages: r.stages.map((s) => ({
+      name: s.name, state: s.state, exitCode: s.exitCode, durationMs: s.durationMs, error: s.error || '',
+    })),
+  };
+}
+
+/** `running` 是给"一个任务"用的旧口径：单任务原样返回；流水线/并行时**聚合**成一条
+ *  （id 用流水线号，action 用流水线名，错误合并到一张卡里），页面再按 run.stages 画细粒度状态。 */
+function runningInfo() {
+  const list = [...activeJobs.values()];
+  if (!list.length) return currentRun ? Object.assign(liveInfo(currentRun), { id: currentRun.id, action: currentRun.label }) : null;
+  const primary = list[0];
+  if (list.length === 1 && !currentRun) return liveInfo(primary);
+  const errors = list.flatMap((l) => l.errors).slice(0, 20);
+  return {
+    id: currentRun ? currentRun.id : primary.id,
+    action: currentRun ? currentRun.label : list.map((l) => l.action).join(' ∥ '),
+    cmd: primary.cmd,
+    stage: primary.stage || '',
+    seconds: Math.round((Date.now() - (currentRun ? currentRun.startedAt : primary.startedAt)) / 1000),
+    commit: primary.commit,
+    errorCount: errors.length,
+    errorKind: errors.length ? classifyError(errors[0]) : 'none',
+    errors,
+    parallel: list.length,
   };
 }
 
 function status() {
+  // 一次广播只读一次 HEAD（原来这里调了两次 commitInfo，相等但白 fork 两次 git）
+  const head = commitInfo();
   return {
     type: 'status',
     repo: WIN_REPO,
@@ -640,22 +708,29 @@ function status() {
     port: PORT,
     url: urlWithToken(),
     workspace: WIN_REPO,
-    limits: { jobTimeoutMs: JOB_TIMEOUT_MS, idleTimeoutMs: IDLE_TIMEOUT_MS, streamTimeoutMs: STREAM_TIMEOUT_MS, historyMax: HISTORY_MAX, logMaxBytes: LOG_MAX_BYTES },
+    limits: { jobTimeoutMs: JOB_TIMEOUT_MS, idleTimeoutMs: IDLE_TIMEOUT_MS, streamTimeoutMs: STREAM_TIMEOUT_MS, historyMax: HISTORY_MAX, logMaxBytes: LOG_MAX_BYTES, refreshMs: REFRESH_MS, ghRefreshMs: GH_REFRESH_EVERY * Math.max(2000, REFRESH_MS) },
     // HEAD 自身的类型（单提交口径）—— 给面板显示"这个提交要不要门禁"用；
     // 门禁决策用的是**区间**口径（自上次已处理以来），两者刻意分开，别混。
-    commit: Object.assign(commitInfo(), { kind: classifyChange(commitInfo().sha).kind }),
+    commit: Object.assign(head, { kind: classifyChange(head.sha).kind }),
     running: runningInfo(),
+    // 并行扇出时"当前任务"不止一个：页面逐行画运行中任务（running 是聚合口径，保持兼容）
+    runningList: runningList(),
+    run: runInfo(),
     lastJob: history[history.length - 1] || null,
     history: history.slice(-HISTORY_MAX),
     commits: commitList(),
     accept: { checks: ACCEPT_CHECKS, deployHint: DEPLOY_HINT, states: ACCEPT_STATES },
     // 远端网页地址：页面里所有 commit 字段都靠它拼 GitHub 链接（私有库要用**全 sha**）
     webUrl: remoteWebUrl(),
-    // 面板按这两条渲染"门禁将执行什么"，与真实管线共用 gateSteps 构造（避免界面说的和跑的不一样）
+    // 面板按这些条渲染"门禁将执行什么"，与真实管线共用 gateSteps/gateStages 构造（避免界面说的和跑的不一样）
     gate: {
       test: GATE_TEST,
       productSteps: gateSteps(undefined, wantsTest('code')), // 进产物的改动
       toolsSteps: gateSteps([], wantsTest('tools')),         // 工具改动（不出包）
+      // 展示用的形状：并行扇出的归档用 ∥ 连（"会同时跑"这件事必须在界面上看得出来）
+      productChain: gateStepsLabel(undefined, wantsTest('code')),
+      toolsChain: gateStepsLabel([], wantsTest('tools')),
+      maxParallel: MAX_PARALLEL,
     },
     watch: { on: watch.on, mode: watch.mode, arch: watch.arch, ref: watch.ref, lastBuiltSha: watch.lastBuiltSha, lastAutoSha: watch.lastAutoSha, lastAutoAt: watch.lastAutoAt, intervalMs: AUTO_POLL_MS },
   };
@@ -692,12 +767,37 @@ function wslRun(shellCmd) {
   });
 }
 
-function runAction(action, shellCmd, extraEnv = {}) {
-  if (current) return { ok: false, error: `已有任务在跑（#${current.id} ${current.action}），点「停止」或 POST /stop 可结束它` };
+/** 起一个任务（历史表里一行）。`opts`：
+ *  · pipeline —— 由流水线内部调用：允许多个并存（受 `--max-parallel` 与"同架构不重复"约束）；
+ *  · noSync   —— 不再前置 sync（流水线第一步已经同步过；每阶段各同步一次等于白打 N 次源码包，
+ *                更糟的是并行阶段会同时往同一个 WSL 仓库 tar 解包）；
+ *  · label    —— 历史表里的动作名（如 `auto(8a1b2c3) check`），不传就用 action；
+ *  · arch     —— 该任务对应的架构（同架构并行会产出同名包并互相删，必须互斥）。
+ *  返回 `{ok, job, done}`：`done` 在任务结算（落盘/归档）之后 resolve 出 job，
+ *  流水线靠它做"组间串行"的同步点。 */
+function runAction(action, shellCmd, extraEnv = {}, opts = {}) {
+  const active = [...activeJobs.values()];
+  if (opts.pipeline) {
+    if (active.length >= MAX_PARALLEL) {
+      return { ok: false, error: `并发已到上限 ${MAX_PARALLEL}（--max-parallel），${action} 排队失败` };
+    }
+    if (opts.arch && active.some((l) => l.arch === opts.arch)) {
+      return { ok: false, error: `架构 ${opts.arch} 已有任务在跑（同架构并行会产出同名产物互相覆盖）` };
+    }
+  } else if (active.length || currentRun) {
+    const busy = currentRun || active[0];
+    const what = currentRun ? currentRun.label : busy.action;
+    const ids = currentRun ? `流水线 #${currentRun.id}` : `#${busy.id}`;
+    return { ok: false, error: `已有任务在跑（${ids} ${what}），点「停止」或 POST /stop 可结束它` };
+  }
   const commit = commitInfo();
+  const label = opts.label || action;
   const job = {
     id: ++jobSeq,
-    action,
+    action: label,
+    stage: action,
+    runId: opts.runId || 0,
+    arch: opts.arch || '',
     cmd: shellCmd,
     commit: commit.sha,
     subject: commit.subject,
@@ -717,12 +817,23 @@ function runAction(action, shellCmd, extraEnv = {}) {
   // 门禁动作（check/test/build）还要**先自动同步一次源码**，否则会在旧代码上
   // 判定（更糟：新加的文件在 WSL 侧还不存在 → `bash: …: No such file or directory`）。
   // 每条命令已自带 `cd`（见 SHELL），这里只负责前置同步。
-  const needsSync = /^(check|test|build)/.test(action);
-  const bare = action === 'sync' ? shellCmd : (needsSync ? `${SHELL.sync} && ` : '') + shellCmd;
+  // 白名单里的单个动作（面板直接点的 sync/check/test/build）走自动同步；
+  // 流水线（门禁）自己第一步就是 sync，用 noSync 关掉，避免重复打源码包。
+  const needsSync = !opts.noSync && /^(check|test|build)/.test(action);
+  // ★ 环境变量必须写进**命令串**，而且要用 `export`：WSL 不会把 Windows 侧 env 透传进发行版
+  // （要 WSLENV），所以早先那种 `wslSpawn(cmd, {ARCH})` 是空转的（脚本里 $ARCH 一直是空串）。
+  // 前缀形式 `K='v' cd … && bash script` 只对 `cd` 生效（POSIX：前缀只作用于那条简单命令），
+  // 必须 `export` 才能活到 `&&` 之后的脚本里。
+  const envPrefix = Object.entries(extraEnv)
+    .filter(([, v]) => v !== undefined && v !== null && v !== '')
+    .map(([k, v]) => `${k}='${String(v).replace(/'/g, `'\\''`)}'`).join(' ');
+  const bare = (envPrefix ? `export ${envPrefix}; ` : '') + (action === 'sync' ? shellCmd : (needsSync ? `${SHELL.sync} && ` : '') + shellCmd);
   const child = wslSpawn(groupCmd(job.id, bare), extraEnv);
   const live = { ...job, child, settled: false, killedBy: '', killedKind: '', jobTimer: null, idleTimer: null, forceTimer: null };
-  current = live;
-  push(`==> #${job.id} ${action} 开始（commit ${commit.sha} · ${commit.subject}）`);
+  live.done = new Promise((resolve) => { live.doneResolve = resolve; });
+  activeJobs.set(job.id, live);
+  const tag = opts.tag ? `[${opts.tag}] ` : '';
+  push(`==> #${job.id} ${label} 开始${tag ? ` ${tag.trim()}` : ''}（commit ${commit.sha} · ${commit.subject}）`);
   push(`    $ ${shellCmd}`);
   broadcastStatus();
 
@@ -730,7 +841,7 @@ function runAction(action, shellCmd, extraEnv = {}) {
   const armIdle = () => {
     if (!IDLE_TIMEOUT_MS) return;
     clearTimeout(live.idleTimer);
-    live.idleTimer = setTimeout(() => killCurrentJob(`空闲超时（${IDLE_TIMEOUT_MS / 1000}s 无输出）`, 'timeout'), IDLE_TIMEOUT_MS);
+    live.idleTimer = setTimeout(() => killJob(live, `空闲超时（${IDLE_TIMEOUT_MS / 1000}s 无输出）`, 'timeout'), IDLE_TIMEOUT_MS);
     live.idleTimer.unref?.();
   };
 
@@ -743,8 +854,9 @@ function runAction(action, shellCmd, extraEnv = {}) {
       if (level === 'error' && job.errors.length < 20) { job.errors.push(raw.trim()); fresh = true; }
     }
     armIdle();
-    // 新错误立刻推给面板，"当前任务错误"卡与运行中的任务行才能实时长出来
-    if (fresh) emit({ type: 'current', running: runningInfo() });
+    // 新错误立刻推给面板，"当前任务错误"卡与运行中的任务行才能实时长出来。
+    // 并行扇出时要连 runningList 一起推，否则后起的那个任务的错误没人画。
+    if (fresh) emit({ type: 'current', running: runningInfo(), runningList: runningList(), run: runInfo() });
   };
   child.stdout.on('data', onData);
   child.stderr.on('data', onData);
@@ -762,16 +874,18 @@ function runAction(action, shellCmd, extraEnv = {}) {
     job.firstError = job.errors[0] || live.killedBy || '';
     if (note) push(note, 'error');
     push(
-      `==> #${job.id} ${action} 结束（exit=${code}，耗时 ${(job.durationMs / 1000).toFixed(1)}s，错误 ${job.errors.length} 条` +
+      `==> #${job.id} ${label} 结束（exit=${code}，耗时 ${(job.durationMs / 1000).toFixed(1)}s，错误 ${job.errors.length} 条` +
         `${job.errorKind !== 'none' ? `，分类=${job.errorKind}` : ''}${live.killedBy ? `，${live.killedBy}` : ''}）`,
       code === 0 ? 'ok' : 'error',
     );
     history.push(job);
     if (history.length > HISTORY_MAX) history.shift();
     archiveJob(job);
-    if (current === live) current = null;
+    activeJobs.delete(live.id);
     saveState();
     broadcastStatus();
+    // 流水线在等这个任务结算（它拿到的 job 已经归档、状态已经写进 commit 记录）
+    live.doneResolve?.(job);
     if (action === 'pull') pullArtifacts(false);
     else refreshArtifacts().then(() => {
       settleAcceptance(job);
@@ -790,26 +904,25 @@ function runAction(action, shellCmd, extraEnv = {}) {
   live.finish = finish;
 
   if (JOB_TIMEOUT_MS) {
-    live.jobTimer = setTimeout(() => killCurrentJob(`任务超时（${JOB_TIMEOUT_MS / 1000}s）`, 'timeout'), JOB_TIMEOUT_MS);
+    live.jobTimer = setTimeout(() => killJob(live, `任务超时（${JOB_TIMEOUT_MS / 1000}s）`, 'timeout'), JOB_TIMEOUT_MS);
     live.jobTimer.unref?.();
   }
   armIdle();
 
   child.on('close', (code) => finish(code));
   child.on('error', (err) => finish(-1, `启动失败：${err.message}（检查 wsl.exe 与发行版 ${DISTRO}）`));
-  return { ok: true, job: { id: job.id, action, commit: job.commit } };
+  return { ok: true, job: { id: job.id, action: label, commit: job.commit }, done: live.done };
 }
 
-/** 终止当前任务。**必须绕开 runAction** —— runAction 开头的 `if (current)` 守卫
- *  会把「停止」自己也挡回去（历史 bug：提示"可先 POST /stop"，而用户点的就是它）。
+/** 终止**一个**任务（看门狗超时/空闲超时用）。**必须绕开 runAction** —— runAction 开头
+ *  的守卫会把「停止」自己也挡回去（历史 bug：提示"可先 POST /stop"，而用户点的就是它）。
  *  这里只杀该任务的进程组；进程组没在宽限期内退出，再杀 wsl.exe 并强制结算。 */
-function killCurrentJob(why, kind = 'stopped') {
-  const live = current;
-  if (!live || live.settled) return { ok: true, stopped: false, note: '当前没有在跑的任务' };
+function killJob(live, why, kind = 'stopped') {
+  if (!live || live.settled) return { ok: true, stopped: false, note: '该任务已经结束' };
   if (!live.killedBy) {
     live.killedBy = why;
     live.killedKind = kind;
-    push(`!! #${live.id} ${why} → 终止该任务的进程组`, 'error');
+    push(`!! #${live.id} ${live.action} ${why} → 终止该任务的进程组`, 'error');
   }
   try {
     wslSpawn(killGroupCmd(live.id)).on('error', () => { /* 杀不掉也不能把 agent 带崩 */ });
@@ -823,13 +936,28 @@ function killCurrentJob(why, kind = 'stopped') {
   return { ok: true, stopped: true, id: live.id, action: live.action, why };
 }
 
+/** 终止**所有**在跑的任务（面板「停止」/ POST /stop / 进程退出）。
+ *  并行扇出时它们属于同一条流水线：只停一个 build 会让另一个继续写 target，
+ *  而且流水线还等着它 —— 所以"停止"的语义必须是停掉整条流水线。 */
+function killCurrentJob(why, kind = 'stopped') {
+  const list = [...activeJobs.values()].filter((l) => !l.settled);
+  if (!list.length) {
+    if (currentRun) currentRun.note = why;
+    return { ok: true, stopped: false, note: '当前没有在跑的任务' };
+  }
+  if (currentRun) currentRun.note = why;
+  const killed = list.map((l) => killJob(l, why, kind));
+  const first = killed[0];
+  return { ok: true, stopped: true, id: first.id, action: first.action, why, count: killed.length };
+}
+
 /** 自动门禁循环。触发方式由 watch.mode 决定（--auto-on）：
  *  push   —— 远端跟踪引用前进、且本地正处其上（只有 push 成功才会推进它）
  *  commit —— 本地 HEAD 变化即触发（改文件不算）
  *  manual —— 不自动触发，只等面板的「本地门禁」按钮
  * 三者跑同一条流水线：sync → check（→ build <arch>）。 */
 function autoTick() {
-  if (!watch.on || current || watch.mode === 'manual') return;
+  if (!watch.on || currentRun || activeCount() || watch.mode === 'manual') return;
   const ref = watch.mode === 'commit' ? 'HEAD' : watch.ref;
   const sha = gitRev(ref);
   if (!sha) {
@@ -883,12 +1011,13 @@ function autoTick() {
   // test 也是门禁的一环，但按类型分级（--gate-test）：默认只有"进产物"的改动才跑。
   const gateArchs = cls.kind === 'tools' ? [] : undefined;
   const withTest = wantsTest(cls.kind);
-  const pipeline = gatePipeline(gateArchs, withTest);
-  if (!pipeline) return;
+  const stages = gateStages(gateArchs, withTest);
+  if (!stages.length) { push('[门禁] 管线构造异常，已跳过（插件 bug，请用面板手动跑一次）', 'error'); return; }
   push('[自动] ' + (watch.mode === 'push' ? ref + ' 前进到' : '本地 HEAD 到') + ' ' + watch.lastAutoSha
     + ' → ' + kindLabel(cls.kind) + ' → 触发 ' + gateStepsLabel(gateArchs, withTest), 'ok');
-  // 任务名带上**完整步骤链**，别只写 build —— 否则"先门禁后出包"在历史表里看不出门禁跑过。
-  runAction('auto(' + watch.lastAutoSha + ') ' + gateStepsCompact(gateArchs, withTest), pipeline, { ARCH: resolveArchs(gateArchs).join(',') });
+  // 流水线名带上**完整步骤链**，别只写 build —— 否则"先门禁后出包"看不出门禁跑过；
+  // 并行扇出的那一段用 ∥ 标出来（build amd64 ∥ build mipsel）。
+  runPipeline('auto(' + watch.lastAutoSha + ') ' + gateStepsCompact(gateArchs, withTest), stages, {}, { prefix: 'auto(' + watch.lastAutoSha + ')' });
 }
 
 /** 门禁要跑哪些架构。三种输入严格区分 —— 这是"一个都不勾 = 只门禁不出包"的实现基础：
@@ -911,24 +1040,126 @@ const gateSteps = (archsOverride, withTest = true) => ['sync', 'check']
   .concat(withTest ? ['test'] : [])
   .concat(resolveArchs(archsOverride).map((a) => 'build ' + a));
 
-/** 门禁流水线：sync → check（→ test）→ build <arch>…。构造异常一律拒绝执行
- *  （曾出现 "NaN && cargo check …" → bash: NaN: command not found，exit 127）。 */
-function gatePipeline(archsOverride, withTest = true) {
-  const steps = [SHELL.sync, SHELL.check]
-    .concat(withTest ? [SHELL.test] : [])
-    .concat(resolveArchs(archsOverride).map(buildCmd)); // 多架构串行：前一个失败后面不会跑
-  const pipeline = steps.filter((x) => typeof x === 'string' && x.trim() && x.trim() !== 'NaN').join(' && ');
-  if (!pipeline || /(^|&&\s*)NaN(\s*&&|$)/.test(pipeline)) {
-    push('[门禁] 管线构造异常，已跳过（插件 bug，请用面板手动跑一次）', 'error');
-    return '';
-  }
-  return pipeline;
+/** 步骤链的展示文本。**build <arch> 之间是并行的**，所以用 ∥ 而不是 → ——
+ *  界面/日志必须说清"会同时跑"，否则"两个架构的包一起出"这件事在链上看不出来。 */
+function chainText(steps, sep) {
+  const builds = steps.filter((s) => /^build /.test(s));
+  const head = steps.filter((s) => !/^build /.test(s));
+  return head.concat(builds.length ? [builds.join(' ∥ ')] : []).join(sep);
 }
-const gateStepsLabel = (archsOverride, withTest) => gateSteps(archsOverride, withTest).join(' → ');
+const gateStepsLabel = (archsOverride, withTest) => chainText(gateSteps(archsOverride, withTest), ' → ');
 /** 任务名用的紧凑写法（历史表的"动作"列很窄，带空格的长箭头链会被截掉）。 */
-const gateStepsCompact = (archsOverride, withTest) => gateSteps(archsOverride, withTest).join('→');
+const gateStepsCompact = (archsOverride, withTest) => chainText(gateSteps(archsOverride, withTest), '→');
 /** 这个改动类型要不要跑 test（`--gate-test` 决定策略）。 */
 const wantsTest = (kind) => GATE_TEST === 'always' || (GATE_TEST === 'product' && kind !== 'tools' && kind !== 'docs');
+
+/** 门禁的阶段序列：**组间串行、组内并行**（组名相同且相邻 = 并行）。
+ *  · sync        —— 独占第一步：它把 Windows 工作树打成包再解到 WSL 仓库，并行做等于自毁；
+ *  · check/test  —— 各自一组，串行 barrier：它们共用同一份 cargo target 锁，并行只会互相等；
+ *  · build <x>   —— 同一组，**并行扇出**：各架构各有自己的 target/<triple> 目录，互不抢锁。
+ *  组内并行的阶段按人数分摊 cargo 并发（`--cargo-jobs` 是总量）：WSL1 上并发写文件多了会随机 ENOENT。 */
+function gateStages(archsOverride, withTest = true) {
+  const archs = resolveArchs(archsOverride);
+  // 分摊口径是**实际并发数**（架构数受 --max-parallel 上限约束之后再分）：
+  // 2 个架构 + 上限 1 → 串行，每个 build 可以用满 4；4 个架构 + 上限 2 → 每个 2。
+  const perBuild = Math.max(1, Math.floor(CARGO_JOBS_TOTAL / Math.max(1, Math.min(archs.length, MAX_PARALLEL))));
+  const stages = [
+    { name: 'sync', cmd: SHELL.sync, group: 'sync' },
+    { name: 'check', cmd: SHELL.check, group: 'check' },
+  ];
+  if (withTest) stages.push({ name: 'test', cmd: SHELL.test, group: 'test' });
+  for (const a of archs) {
+    stages.push({
+      name: 'build ' + a, cmd: buildCmd(a), group: 'build', arch: a,
+      env: { ARCH: a, CARGO_BUILD_JOBS: String(perBuild) },
+    });
+  }
+  return stages.filter((s) => typeof s.cmd === 'string' && s.cmd.trim() && !/\bNaN\b/.test(s.cmd));
+}
+
+/** 把阶段切成"组"：相邻同组 = 一组（并行），组与组之间是串行 barrier。 */
+function stageGroups(stages) {
+  const groups = [];
+  for (const s of stages) {
+    const key = s.group || s.name;
+    const last = groups[groups.length - 1];
+    if (last && last.key === key) last.items.push(s);
+    else groups.push({ key, items: [s] });
+  }
+  return groups;
+}
+
+/** 跑一条流水线。**每个阶段在历史表里各占一行**（于是"哪一步慢/哪一步红"都有耗时与错误可查），
+ *  流水线本身活在「当前任务」卡里：阶段状态 + 组间串行/组内并行的形状。
+ *  失败即停（fail-fast）：同组里已在跑的让它跑完（杀掉半成品包没有意义），没轮到的标记 skipped。
+ *  `label` 是流水线名（写全步骤链，如 `auto(8a1b2c3) sync→check→test→build amd64∥build mipsel`）；
+ *  `opts.prefix`（如 `auto(8a1b2c3)`）只给**阶段行**用 —— 阶段行叫 `auto(8a1b2c3) check`，
+ *  不是把整条链再前缀一遍（那是冗长到看不清的）。
+ *  返回 `{ok, run, job, done?}`；`done` 在整条流水线结算后 resolve。 */
+function runPipeline(label, stages, extraEnv = {}, opts = {}) {
+  if (currentRun || activeCount()) {
+    const busy = currentRun ? `流水线 #${currentRun.id} ${currentRun.label}` : `#${firstActive().id} ${firstActive().action}`;
+    return { ok: false, error: `已有任务在跑（${busy}），点「停止」或 POST /stop 可结束它` };
+  }
+  if (!stages.length) return { ok: false, error: '没有可执行的阶段（管线构造失败，详见日志）' };
+  const prefix = opts.prefix || label;
+  const commit = commitInfo();
+  const run = {
+    id: ++runSeq, label, sha: commit.sha, subject: commit.subject, cmd: label,
+    startedAt: Date.now(), state: 'running', note: '', errors: [],
+    stages: stages.map((s) => ({ name: s.name, state: 'pending', exitCode: null, durationMs: 0, error: '' })),
+  };
+  currentRun = run;
+  push(`==> 流水线 #${run.id} ${label} 开始（步骤 ${stages.map((s) => s.name).join(' → ')}`
+    + `${stages.length > 1 ? `，最多 ${MAX_PARALLEL} 个并行` : ''}）`);
+  broadcastStatus();
+  run.done = (async () => {
+    let failed = false;
+    for (const g of stageGroups(stages)) {
+      const queue = g.items.slice();
+      // 组内 worker：JS 单线程，`queue.shift()` 就是原子的取号，不需要锁。
+      // 并发数 = min(上限, 组内阶段数) —— 所以 runAction 的并发守卫不会被自己撞上。
+      const workers = Array.from({ length: Math.min(MAX_PARALLEL, queue.length) }, async () => {
+        for (;;) {
+          const st = queue.shift();
+          if (!st || failed) return; // 同组里有失败 → 不再起新的阶段
+          const slot = run.stages.find((x) => x.name === st.name);
+          slot.state = 'running';
+          broadcastStatus();
+          const r = runAction(st.name, st.cmd, { ...extraEnv, ...(st.env || {}) },
+            { pipeline: true, noSync: true, arch: st.arch, runId: run.id, label: `${prefix} ${st.name}`, tag: g.items.length > 1 ? st.name : '' });
+          if (!r.ok) { slot.state = 'blocked'; slot.error = r.error; failed = true; return; }
+          const job = await r.done;
+          slot.exitCode = job.exitCode;
+          slot.durationMs = job.durationMs;
+          slot.error = job.firstError || job.killedBy || '';
+          slot.state = job.exitCode === 0 ? 'pass' : (job.killedBy ? 'stopped' : 'fail');
+          if (job.exitCode !== 0) failed = true;
+          broadcastStatus();
+        }
+      });
+      await Promise.all(workers);
+      if (failed) break;
+    }
+    for (const slot of run.stages) if (slot.state === 'pending') slot.state = 'skipped';
+    run.state = failed ? 'fail' : 'pass';
+    run.durationMs = Date.now() - run.startedAt;
+    // 流水线的裁决是**最终裁决**：并行组里"失败的那个先结算、成功的后结算"会让 commit 记录
+    // 停在 pass，而推送门禁读的就是它 —— 必须由整条流水线来定，而不是最后一个阶段。
+    const rec = commitRecord(run.sha);
+    if (rec) {
+      rec.status = failed ? 'fail' : 'pass';
+      rec.gateRunId = run.id;
+    }
+    push(`==> 流水线 #${run.id} ${label} ${failed ? '未通过' : '全部通过'}（${(run.durationMs / 1000).toFixed(1)}s · `
+      + run.stages.map((s) => `${s.name}=${s.state}`).join(' '), failed ? 'error' : 'ok');
+    currentRun = null;
+    saveState();
+    broadcastStatus();
+    return run;
+  })();
+  return { ok: true, run: runInfo(), job: { id: run.id, action: label, commit: run.sha }, done: run.done };
+}
 // --- 产物 -----------------------------------------------------------------
 /** 列出 dist/ 产物。返回 Promise，调用方可 await（否则会读到上一次的旧数组）。 */
 function refreshArtifacts() {
@@ -1145,7 +1376,10 @@ function archiveJob(job) {
   r.errorKind = job.errorKind || 'none';
   r.errors = (job.errors || []).slice(0, 20);
   r.firstError = job.firstError || '';
-  r.durationMs = job.durationMs || 0;
+  // 同一轮流水线的多个阶段：耗时**累加**成整轮的量（否则面板上的"耗时"只是最后一个阶段，
+  // 而门禁真正的代价是 sync+check+test+build 的总和）。换一轮流水线/手动任务则重新计。
+  if (job.runId && r.runId === job.runId) r.durationMs = (r.durationMs || 0) + (job.durationMs || 0);
+  else { r.durationMs = job.durationMs || 0; r.runId = job.runId || 0; }
   pruneCommits();
 }
 
@@ -1380,11 +1614,11 @@ function shutdown(sig) {
     releaseLock();
     process.exit(0);
   };
-  if (!current) return exitNow();
+  if (!activeCount() && !currentRun) return exitNow();
   killCurrentJob(`收到 ${sig}`, 'stopped');
   const deadline = Date.now() + Math.min(KILL_GRACE_MS, 5000);
   const iv = setInterval(() => {
-    if (!current || Date.now() > deadline) { clearInterval(iv); exitNow(); }
+    if (Date.now() > deadline || (!activeCount() && !currentRun)) { clearInterval(iv); exitNow(); }
   }, 200);
 }
 
@@ -1442,7 +1676,7 @@ a{color:var(--accent)}a:hover{color:#93c5fd}
 .pill.on{background:rgba(74,222,128,.12);color:var(--ok);border-color:rgba(74,222,128,.35)}
 .pill.off{background:rgba(148,163,184,.1);color:var(--muted);border-color:var(--line-2)}
 .b-env{background:#7f1d1d}.b-link{background:#78350f}.b-compile{background:#1e3a8a}.b-test{background:#4a1d96}.b-other{background:#334155}
-.b-timeout{background:#7c2d12}.b-stopped{background:#3f3f46}
+.b-timeout{background:#7c2d12}.b-stopped{background:#3f3f46}.b-running{background:#78350f;color:#fde68a}
 /* 改动类型徽标：纯文档=灰（免门禁），纯代码/文档+代码=蓝（要门禁）。颜色刻意与"错误分类"错开。 */
 .b-docs{background:#334155;color:#cbd5e1}.b-tools{background:#0e7490;color:#cffafe}.b-code{background:#1d4ed8}.b-mixed{background:#5b21b6}.b-unknown{background:#3f3f46;color:#94a3b8}
 /* 验收状态：待验收=琥珀（要人动手），已验收=绿，打回=红。 */
@@ -1523,6 +1757,13 @@ button.busy:disabled{opacity:1}
   .card{padding:9px 10px}
   button{padding:5px 9px}
 }
+/* 流水线阶段徽标（"当前任务"那一行）：状态用颜色区分，行高与 .badge 一致 → 不动布局预算 */
+.st{padding:1px 4px;border-radius:4px;border:1px solid var(--line-2);margin:0 1px;font-size:11.5px;white-space:nowrap}
+.st-pass{color:var(--ok);border-color:#14532d}
+.st-running{color:var(--warn);border-color:#78350f}
+.st-fail,.st-stopped,.st-blocked{color:var(--err);border-color:#7f1d1d}
+.st-skipped,.st-pending{color:var(--muted)}
+.st-sep{color:var(--line-2);margin:0 1px}
 </style>
 <h3>WSL 编译/测试代理 <span id="state" class="muted">…</span></h3>
 <div class="card" id="meta"></div>
@@ -1608,14 +1849,17 @@ function fillErrs(el, lines, empty) {
   if (atBottom) el.scrollTop = el.scrollHeight;
 }
 
-/** 运行中任务的本地秒表：服务端只在事件里给基准秒数，之后由本地推算（不额外轮询）。 */
+/** 运行中任务的本地秒表：服务端只在事件里给基准秒数，之后由本地推算（不额外轮询）。
+ *  并行扇出时会有好几行"运行中"，每行自带基准（data-sec/data-at），各算各的。 */
 const elapsed = () => (live ? live.seconds + Math.round((Date.now() - live.baseAt) / 1000) : 0);
 function tick() {
   if (!live) return;
   const s = elapsed();
   $('state').innerHTML = '<span class="spin"></span>运行中 #' + live.id + ' ' + esc(live.action) + ' · ' + s + 's';
   const a = $('curSecs'); if (a) a.textContent = s + 's';
-  const b = $('liveDur'); if (b) b.textContent = s + 's';
+  document.querySelectorAll('.liveDur').forEach((e) => {
+    e.textContent = (Number(e.dataset.sec || 0) + Math.round((Date.now() - Number(e.dataset.at || 0)) / 1000)) + 's';
+  });
 }
 setInterval(tick, 1000);
 
@@ -1626,19 +1870,34 @@ function btnFor(action) {
   return [...document.querySelectorAll('button[data-act]')]
     .find((b) => b.dataset.act === act && (!arch || b.dataset.arch === arch)) || null;
 }
-/** 运行中：命中按钮转缓冲圈，其余按钮禁用。停止只在有任务时可点（空闲时点了没意义）。 */
-function setBusy(r) {
-  const want = r ? btnFor(r.action) : null;
+/** 运行中：命中按钮转缓冲圈（并行时可能同时命中好几颗），其余按钮禁用。 */
+function setBusy(list) {
+  const arr = Array.isArray(list) ? list : (list ? [list] : []);
+  const wants = arr.map((r) => btnFor(r.action)).filter(Boolean);
   document.querySelectorAll('button[data-act]').forEach((b) => {
-    b.classList.toggle('busy', b === want);
-    b.disabled = !!r && b.dataset.act !== 'stop';
+    b.classList.toggle('busy', wants.indexOf(b) >= 0);
+    b.disabled = !!arr.length && b.dataset.act !== 'stop';
   });
   const stop = document.querySelector('button[data-act="stop"]');
-  if (stop) stop.disabled = !r;
+  if (stop) stop.disabled = !arr.length;
+}
+
+/** 流水线阶段徽标：把"门禁跑到哪一步了"画在同一行里（行高不变，不动布局预算）。
+ *  状态用符号 + 颜色区分：✔ 通过 / ⟳ 运行中 / ✖ 失败 / ⊘ 跳过 / · 未开始。 */
+const STAGE_MARK = { pass: '✔', running: '⟳', fail: '✖', stopped: '✖', blocked: '✖', skipped: '⊘', pending: '·' };
+function stageChips(run) {
+  if (!run || !run.stages || !run.stages.length) return '';
+  return run.stages.map((s) => {
+    const st = STAGE_MARK[s.state] ? s.state : 'pending';
+    const mark = STAGE_MARK[st];
+    const title = s.state + (s.exitCode == null ? '' : ' exit=' + s.exitCode)
+      + (s.durationMs ? ' · ' + (s.durationMs / 1000).toFixed(1) + 's' : '') + (s.error ? ' · ' + cleanErr(s.error) : '');
+    return '<span class="st st-' + esc(st) + '" title="' + esc(title) + '">' + esc(s.name) + mark + '</span>';
+  }).join('<span class="st-sep">→</span>');
 }
 
 /** 顶部状态 + "当前任务错误"卡 + 按钮缓冲态，三处同源，避免各画各的。 */
-function applyRunning(r) {
+function applyRunning(r, run) {
   const el = $('curErrs');
   if (!r) {
     live = null;
@@ -1651,19 +1910,32 @@ function applyRunning(r) {
   }
   live = { ...r, baseAt: Date.now(), errors: r.errors || [] };
   const n = r.errorCount == null ? live.errors.length : r.errorCount;
-  $('curMeta').innerHTML = '#' + r.id + ' ' + esc(r.action) + ' · ' + cmtLink(r.commit) + ' · 错误 ' + n + ' 条'
+  const np = r.parallel ? ' <span class="badge b-running">并行 ' + r.parallel + '</span>' : '';
+  $('curMeta').innerHTML = '#' + r.id + ' ' + (run ? stageChips(run) : esc(r.action)) + np + ' · ' + cmtLink(r.commit)
+    + ' · 错误 ' + n + ' 条'
     + (r.errorKind && r.errorKind !== 'none' ? ' · <span class="badge b-' + esc(r.errorKind) + '">' + esc(r.errorKind) + '</span>' : '')
     + ' · 已运行 <span id="curSecs">' + live.seconds + 's</span>';
   fillErrs(el, live.errors, '（运行中，暂无错误）');
-  setBusy(r);
+  setBusy(r.parallel ? liveList : r);
   tick();
 }
+
+/** 一份 status / current 事件 → 顶部状态 + 当前任务卡 + 任务表，全部同源。 */
+function applyLive(o) {
+  const live0 = Array.isArray(o.runningList) ? o.runningList : (o.running ? [o.running] : []);
+  liveList = live0;
+  applyRunning(o.running || live0[0] || null, o.run || null);
+  renderHistory(live0, lastHistory);
+}
+let liveList = [];
 
 function histRow(j, isLive) {
   const err = cleanErr(j.firstError || (j.errors || [])[0] || '');
   const n = isLive ? (j.errorCount == null ? (j.errors || []).length : j.errorCount) : (j.errors || []).length;
   const kind = j.errorKind || 'none';
-  const dur = isLive ? '<span id="liveDur">' + elapsed() + 's</span>' : (j.durationMs / 1000).toFixed(1) + 's';
+  const dur = isLive
+    ? '<span class="liveDur" data-sec="' + (j.seconds || 0) + '" data-at="' + Date.now() + '">' + (j.seconds || 0) + 's</span>'
+    : (j.durationMs / 1000).toFixed(1) + 's';
   const res = isLive ? '<span class="spin"></span><span class="w">运行中</span>'
     : '<span class="badge ' + (j.exitCode === 0 ? 'pass' : 'fail') + '">' + (j.exitCode === 0 ? 'PASS' : 'FAIL') + '</span>';
   const tr = document.createElement('tr');
@@ -1675,10 +1947,11 @@ function histRow(j, isLive) {
   return tr;
 }
 
-/** 运行中的任务作为第 1 行实时插入（history 里只有已完成的任务）。 */
+/** 运行中的任务作为最上面的若干行实时插入（history 里只有已完成的任务）。
+ *  并行扇出时**每一个**在跑的阶段都要有自己的行 —— 否则同时跑的两个 build 只有一个看得见。 */
 function renderHistory(running, list) {
   const tb = $('hist').querySelector('tbody'); tb.innerHTML = '';
-  if (running) tb.appendChild(histRow(running, true));
+  (Array.isArray(running) ? running : (running ? [running] : [])).forEach((j) => tb.appendChild(histRow(j, true)));
   (list || []).slice().reverse().forEach((j) => tb.appendChild(histRow(j, false)));
 }
 
@@ -1823,14 +2096,14 @@ function renderStatus(s) {
       + (s.watch && s.watch.on ? ' 触发＝<b>' + esc(s.watch.ref || '-') + '</b>' + (s.watch.mode === 'commit' ? '（本地 commit）' : s.watch.mode === 'push' ? '（push 后）' : '（仅手动）') : '')
       + (s.watch && s.watch.arch ? ' · 出包 <b>' + esc(s.watch.arch) + '</b>' : ' · 不出包')
       + (s.watch && s.watch.lastAutoSha ? ' · 上次自动 <b>' + esc(s.watch.lastAutoSha) + '</b> @ ' + esc(s.watch.lastAutoAt) : ''))
-    // 门禁链必须写全（含 test 与出包），并说明按改动类型分级 —— 否则界面说的和跑的对不上
-    + kv('门禁链（进产物）', '<b>' + esc(((s.gate && s.gate.productSteps) || []).join(' → ')) + '</b>')
-    + kv('门禁链（工具改动）', '<b>' + esc(((s.gate && s.gate.toolsSteps) || []).join(' → ')) + '</b>'
+    // 门禁链必须写全（含 test 与出包），并说明按改动类型分级 —— 否则界面说的和跑的对不上。
+    // 并行的 build 用 ∥ 标出来（同一个组会同时跑），串行的用 →。
+    + kv('门禁链（进产物）', '<b>' + esc((s.gate && (s.gate.productChain || ((s.gate.productSteps || []).join(' → ')))) || '') + '</b>')
+    + kv('门禁链（工具改动）', '<b>' + esc((s.gate && (s.gate.toolsChain || ((s.gate.toolsSteps || []).join(' → ')))) || '') + '</b>'
       + ' <span class="muted">· 纯文档跳过门禁；test 策略 <b>' + esc((s.gate && s.gate.test) || 'product') + '</b>'
-      + '（always 一律跑 / product 只有进产物才跑 / never 不跑）</span>')
+      + '（always 一律跑 / product 只有进产物才跑 / never 不跑）· 并行上限 ' + esc((s.gate && s.gate.maxParallel) || 2) + '</span>')
     + '</div>';
-  applyRunning(s.running);
-  renderHistory(s.running, lastHistory);
+  applyLive(s);
   renderCommits(s.commits);
   renderAcceptance(s);
   lastJob = s.lastJob;
@@ -1949,7 +2222,7 @@ es.onmessage = (e) => {
     log.insertAdjacentHTML('beforeend', '<span class="' + cls + '">' + esc(ev.ts) + ' ' + esc(ev.line) + '</span>\\n');
     log.scrollTop = log.scrollHeight;
   } else if (ev.type === 'status') renderStatus(ev);
-  else if (ev.type === 'current') { applyRunning(ev.running); renderHistory(ev.running, lastHistory); }
+  else if (ev.type === 'current') applyLive(ev);
   else if (ev.type === 'artifacts') renderArtifacts(ev.artifacts, ev.commit, ev.error);
 };
 function act(name, extra) {
@@ -2305,9 +2578,9 @@ const server = createServer(async (req, res) => {
       // 工具改动：只跑门禁，不出包（产物与上一版等同）
       const archs = cls.kind === 'tools' ? [] : resolveArchs();
       const withTest = wantsTest(cls.kind);
-      const pipeline = gatePipeline(archs, withTest);
-      if (!pipeline) return json(500, { ok: false, error: '门禁管线构造失败，详见日志' });
-      const r = runAction('gate(' + (sha || '?').slice(0, 7) + ') ' + gateStepsCompact(archs, withTest), pipeline, { ARCH: archs.join(',') });
+      const stages = gateStages(archs, withTest);
+      if (!stages.length) return json(500, { ok: false, error: '门禁管线构造失败，详见日志' });
+      const r = runPipeline('gate(' + (sha || '?').slice(0, 7) + ') ' + gateStepsCompact(archs, withTest), stages, {}, { prefix: 'gate(' + (sha || '?').slice(0, 7) + ')' });
       if (r.ok && sha) {
         // 工作树干净时把该提交记为"已门禁" → push 后不会为同一个提交再跑一遍（省一整轮编译）
         let clean = false;
@@ -2344,6 +2617,19 @@ function onListening() {
     }
   }
   setInterval(autoTick, Math.max(1000, AUTO_POLL_MS)).unref?.();
+  // 周期刷新：把"外部世界的变化"（他处 push / GitHub 新 run / 别的进程改了仓库）拉进刷新区，
+  // 而不是等某个事件。广播只对开着 SSE 的完整面板有意义（侧栏走 HTTP 轮询，随时拿到新状态），
+  // 所以没人连着 SSE 时只做 GitHub runs 刷新，不做广播。
+  let refreshTick = 0;
+  setInterval(() => {
+    if (shuttingDown) return;
+    refreshTick += 1;
+    if (clients.size) broadcastStatus();
+    if (refreshTick % GH_REFRESH_EVERY === 0) {
+      const shas = commitList().slice(0, 3).map((c) => c.fullSha || c.sha).filter(Boolean);
+      if (shas.length) refreshGhRuns(shas).catch(() => { /* 网络/限流都不该影响门禁 */ });
+    }
+  }, Math.max(2000, REFRESH_MS)).unref?.();
   refreshArtifacts();
   console.log('wsl-agent 已启动（仅本机 127.0.0.1）：');
   console.log(`  ${urlWithToken()}`);

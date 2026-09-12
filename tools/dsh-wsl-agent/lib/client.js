@@ -56,10 +56,15 @@ window.__ModuleLoader__.load({
     const ACC_TEXT = { pending: '待验收（请在实体机上试包）', passed: '已验收（允许推送）', failed: '验收未通过（推送被拦）', none: '无' };
     /** 最新一条有验收结论的归档 —— 归档按时间倒序。 */
     const latestAcceptance = (st) => (st && st.commits ? st.commits.find((c) => c.acceptanceState && c.acceptanceState !== 'none') : null);
-    // 门禁链：**用 agent 下发的同一份构造**（st.gate.*），界面说的就是真正会跑的，避免两边漂移
+    // 门禁链：**用 agent 下发的同一份构造**（st.gate.*），界面说的就是真正会跑的，避免两边漂移。
+    // 用 productChain/toolsChain：它把并行扇出标出来了（`… → build amd64 ∥ build mipsel`），
+    // 只拼 steps 数组看不出"两个架构会同时跑"。老 agent 没有这俩字段时退回数组拼法。
     const gateChain = (st, kind) => {
       const g = (st && st.gate) || {};
-      const steps = (kind === 'tools' || kind === 'docs') ? g.toolsSteps : g.productSteps;
+      const toolsLike = kind === 'tools' || kind === 'docs';
+      const chain = toolsLike ? g.toolsChain : g.productChain;
+      if (chain) return chain;
+      const steps = toolsLike ? g.toolsSteps : g.productSteps;
       if (steps && steps.length) return steps.join(' → ');
       if (kind === 'docs') return '（纯文档：跳过门禁）';
       return '—（等 agent 状态）';
