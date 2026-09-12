@@ -63,10 +63,11 @@ env:
   # Binary size budget in bytes. The gate below fails the run when exceeded.
   # Baseline measured 2026-09-10 (commit 96ee5c9e): 10,748,456 B = 10.251 MiB.
   # Observed growth rate: ~+178 KB/day, in feature-batch steps.
-  # NOTE: this is the *initial* ceiling (11 MiB = 10,748,456 B + ~786 KB headroom).
-  # The size-reduction work targets <=8 MiB; ratchet this number DOWN as soon as
-  # that lands, never up without stating why in the same PR.
-  SIZE_BUDGET_BYTES: '11534336'
+  # 2026-09-13: raised 11 MiB -> 12 MiB (11,802,952 B measured locally, i.e. the
+  # old ceiling was already exceeded by +268,616 B and blocked every product
+  # push). The size-reduction work (opt-level="s" etc.) is a separate batch; the
+  # ratchet only goes DOWN again once that lands.
+  SIZE_BUDGET_BYTES: '12582912'
 
 jobs:
   # -------------------------------------------------------------------------

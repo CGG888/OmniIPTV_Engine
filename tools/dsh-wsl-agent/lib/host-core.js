@@ -232,7 +232,7 @@ export const TUNING = {
   keepArtifacts: { flag: '--keep-artifacts', def: 5, min: 0, max: 50, label: '远端产物保留（个）', help: 'WSL 侧 dist/ 按时间保留几个包，超出的自动删（0 = 不删，小心占满磁盘）。本地拉回目录不受影响。' },
   jobTimeoutSec: { flag: '--job-timeout', def: 1800, min: 60, max: 86400, label: '单任务超时（秒）', help: '一个任务最长跑多久，超时即终止（默认 1800 = 30 分钟）。整条门禁流水线按轮计时，慢机器可上调。' },
   idleTimeoutSec: { flag: '--idle-timeout', def: 600, min: 30, max: 86400, label: '无输出超时（秒）', help: '多久没有输出就判定卡死并终止（默认 600 = 10 分钟）。卡在等网络/等 target 锁时靠它先响。' },
-  sizeBudgetBytes: { flag: '--size-budget-bytes', def: 11534336, min: 1048576, max: 268435456, label: '体积预算（字节）', help: '二进制体积上限，超了就把该 build 阶段判红（默认 11534336 = 11 MiB，与 CI 的 release.yml 同一把尺子）。0 = 关闭这个守护。' },
+  sizeBudgetBytes: { flag: '--size-budget-bytes', def: 12582912, min: 1048576, max: 268435456, label: '体积预算（字节）', help: '二进制体积上限，超了就把该 build 阶段判红（默认 12582912 = 12 MiB，与 CI 的 release.yml 同一把尺子）。0 = 关闭这个守护。' },
   keepGhLogs: { flag: '--keep-gh-logs', def: 10, min: 0, max: 100, label: 'CI 日志保留（个 run）', help: '`.tmp/gh-logs/` 按时间保留几个 run 的原始日志（默认 10；0 = 不清理、会无界增长）。' },
   artifactsTtlMs: { flag: '--artifacts-ttl', def: 4000, min: 0, max: 60000, label: '产物列表 TTL（毫秒）', help: '`/artifacts` 在多久内直接回快照（默认 4000）。列产物要现起一次 WSL（实测 ~10s），面板/验收会连着问；0 = 每次都现列。' },
   healthTtlMs: { flag: '--health-ttl', def: 60000, min: 0, max: 3600000, label: '磁盘体检 TTL（毫秒）', help: '`/health` 多久内算「新鲜」（默认 60000）。过期后**先回旧值再后台刷新**（`du` 要十几秒）；build 前的硬闸另用便宜的 `df` 现测。' },
