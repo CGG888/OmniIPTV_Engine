@@ -1,0 +1,136 @@
+// ---------------------------------------------------------------------------
+// dsh-wsl-agent —— 宿主半的**可单测核心**。
+//
+// 这里刻意不 import 任何 DSH 包：宿主半由 profile 的 Loader 从
+// ~/.dsh/profiles/web/node_modules 解析，而 @deepseek-ai/dsh-client-connection
+// 之类的包**并不在 profile 里**（它们被内联进 shell bundle）。所以围栏按框架
+// 文档的规则自带一份（dsh-better-sidebar 也是自带 src/trust-fence.ts 的）。
+// 把纯逻辑放这里，就能用 node 直接跑单测，不必先装进 DSH、重启 GUI。
+// ---------------------------------------------------------------------------
+import { existsSync, readFileSync } from 'node:fs';
+import { join } from 'node:path';
+
+/** 工作区键：大小写与斜杠差异不该被当成两个工作区。与 wsl-agent 的 WS_KEY 保持一致。 */
+export const workspaceKey = (root) => String(root || '').replace(/\\/g, '/').replace(/\/+$/, '').toLowerCase();
+
+/** FNV-1a，和 tools/wsl-agent.mjs 的 hashPort 完全同一套 —— 两侧算出的默认端口必须一致。 */
+export function derivePort(key, { base = 18110, span = 800 } = {}) {
+  let h = 2166136261;
+  for (const ch of String(key)) { h ^= ch.charCodeAt(0); h = Math.imul(h, 16777619); }
+  return base + (Math.abs(h) % span);
+}
+
+/** 一个工作区在本插件里的全部落盘位置（相对该工作区仓库根）。 */
+export function agentPaths(repoRoot) {
+  const tmp = join(repoRoot, '.tmp');
+  return {
+    tmp,
+    state: join(tmp, 'wsl-agent-state.json'),
+    lock: join(tmp, 'wsl-agent.lock'),
+    log: join(tmp, 'wsl-agent.log'),
+    token: join(tmp, 'wsl-agent-token'),
+    script: join(repoRoot, 'tools', 'wsl-agent.mjs'),
+  };
+}
+
+/** 读锁文件 = 读"服务句柄"。返回 null 表示这个工作区当前没有在跑的服务。 */
+export function readLock(repoRoot) {
+  try {
+    const f = agentPaths(repoRoot).lock;
+    if (!existsSync(f)) return null;
+    const j = JSON.parse(readFileSync(f, 'utf8'));
+    if (!j || !Number.isInteger(j.pid) || !j.port) return null;
+    return { ...j, repoRoot };
+  } catch {
+    return null; // 锁文件损坏就当作没在跑，不要因此抛给面板
+  }
+}
+
+/** 进程是否还活着。EPERM 说明进程存在但没权限发信号 → 也算活着。 */
+export function pidAlive(pid) {
+  try { process.kill(pid, 0); return true; } catch (err) { return err?.code === 'EPERM'; }
+}
+
+// --- 信任围栏 --------------------------------------------------------------
+// 复刻 @deepseek-ai/dsh-client-connection 的 /api 围栏语义（见其
+// api-request-trust.d.ts）：Host 必须是回环或已声明的可信 authority（DNS rebinding
+// 唯一伪造不了的头部），且**浏览器主动附上的标记**必须是同源。
+// 说明：本围栏**不是鉴权层**；wsl-agent 自己还有 per-workspace token 兜底。
+const LOOPBACK = new Set(['127.0.0.1', 'localhost', '[::1]', '::1']);
+
+/** 去掉端口，得到裸主机名（IPv6 保留方括号）。 */
+export function hostOnly(host) {
+  const h = String(host || '').trim().toLowerCase();
+  if (h.startsWith('[')) { const i = h.indexOf(']'); return i >= 0 ? h.slice(0, i + 1) : h; }
+  const i = h.lastIndexOf(':');
+  return i > 0 ? h.slice(0, i) : h;
+}
+
+/** `trustedHosts` 条目：精确 `host:port`，或**不含端口**的 `host`（匹配任意端口）。 */
+export function hostMatches(host, trustedHosts = []) {
+  const h = String(host || '').trim().toLowerCase();
+  const bare = hostOnly(h);
+  if (LOOPBACK.has(bare)) return true;
+  for (const raw of trustedHosts) {
+    const t = String(raw || '').trim().toLowerCase();
+    if (!t) continue;
+    if (t === h) return true;          // 精确 host:port
+    if (!t.includes(':') && t === bare) return true; // 不含端口 → 匹配任意端口
+    if (t.startsWith('[') && t === bare) return true;
+  }
+  return false;
+}
+
+/** 浏览器标记：Origin / Referer / Sec-Fetch-Site 只要出现，就必须指向我们自己。 */
+function browserMarkersSameOrigin(headers, host) {
+  const origin = headers.origin;
+  if (origin) {
+    try { if (new URL(origin).host.toLowerCase() !== String(host).toLowerCase()) return false; }
+    catch { return false; } // 解析不了的 Origin 一律不放行
+  }
+  const sfs = headers['sec-fetch-site'];
+  if (sfs && !['same-origin', 'none'].includes(String(sfs).toLowerCase())) return false;
+  const referer = headers.referer;
+  if (referer) {
+    try { if (new URL(referer).host.toLowerCase() !== String(host).toLowerCase()) return false; }
+    catch { return false; }
+  }
+  return true;
+}
+
+/** 返回 { ok:true } 或 { ok:false, code, reason }。 */
+export function checkTrust(req, trustedHosts = []) {
+  const headers = req?.headers || {};
+  const host = headers.host;
+  if (!host) return { ok: false, code: 403, reason: '缺少 Host 头，拒绝' };
+  if (!hostMatches(host, trustedHosts)) {
+    return { ok: false, code: 403, reason: `Host ${host} 不在回环或 trustedHosts 内，拒绝` };
+  }
+  if (!browserMarkersSameOrigin(headers, host)) {
+    return { ok: false, code: 403, reason: 'Origin/Referer/Sec-Fetch-Site 与 Host 不同源，拒绝' };
+  }
+  return { ok: true };
+}
+
+// --- 子进程规格 ------------------------------------------------------------
+/** ctx.subprocess.spawn 的 spec。argv 直传、永不经过 shell。 */
+export function spawnSpec({ nodePath, script, repoRoot, port, token, wslRepo, auto, autoRef, autoArch }) {
+  const argv = [nodePath, script, '--win-repo', repoRoot, '--port', String(port), '--token', token];
+  if (wslRepo) argv.push('--wsl-repo', wslRepo);
+  if (auto) argv.push('--auto');
+  if (autoRef) argv.push('--auto-ref', autoRef);
+  if (autoArch) argv.push('--auto-arch', autoArch);
+  return {
+    argv,
+    cwd: repoRoot,
+    stdio: { stdin: 'pipe', stdout: { maxBytes: 1 << 20, spill: { maxBytes: 1 << 26 } }, stderr: 'inherit' },
+    graceMs: 5000,
+  };
+}
+
+/** 代理到本工作区 agent 的目标地址；没有在跑就返回 null。 */
+export function proxyTarget(repoRoot) {
+  const lock = readLock(repoRoot);
+  if (!lock || !pidAlive(lock.pid)) return null;
+  return { port: lock.port, url: lock.url, pid: lock.pid, workspace: lock.workspace };
+}

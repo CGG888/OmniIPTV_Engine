@@ -1,0 +1,160 @@
+// ---------------------------------------------------------------------------
+// dsh-wsl-agent —— 客户端半（浏览器）。
+//
+// 手写 lazy-CJS bundle，**无需打包器**：协议就是 window.__ModuleLoader__.load，
+// 参照 @liustack/modlens/dsh/client.js 的做法。只 require 平台基线模块
+// （react 等由 shell 的 staticModules 提供，不必声明 external）。
+//
+// 左栏入口与主面板是**成对**的：sidebar.panellist 的 id 必须等于 main 的 key，
+// 否则点击会让 layout 抛错（ui-layout/lib/client.js:515 会校验 key 存在）。
+// ---------------------------------------------------------------------------
+window.__ModuleLoader__.load({
+  id: 'dsh-wsl-agent',
+  factory: (require) => {
+    var module = { exports: {} };
+    var exports = module.exports;
+
+    const React = require('react');
+    let primitives = null;
+    try { primitives = require('@deepseek-ai/dsh-client-ui-primitives'); } catch (e) { primitives = null; }
+
+    const PANEL_ID = 'wsl-agent';
+    const API = '/wsl-agent';
+
+    function SidebarIcon(props) {
+      const size = props.size || 16;
+      const opacity = props.active ? 1 : 0.72;
+      const Icon = primitives && primitives.IconGaugeOutline16;
+      if (Icon) return React.createElement(Icon, { width: size, height: size, style: { opacity } });
+      // 兜底：拿不到内置图标时也不要把侧栏画成空的
+      return React.createElement('svg', { width: size, height: size, viewBox: '0 0 16 16', style: { opacity } },
+        React.createElement('rect', { x: 1.5, y: 2.5, width: 13, height: 11, rx: 2, fill: 'none', stroke: 'currentColor', strokeWidth: 1.4 }),
+        React.createElement('path', { d: 'M4.5 6.5h7M4.5 9.5h4', stroke: 'currentColor', strokeWidth: 1.4, fill: 'none' }));
+    }
+
+    const dot = (on) => React.createElement('span', {
+      style: { display: 'inline-block', width: 8, height: 8, borderRadius: 4, marginRight: 6,
+        background: on ? '#4ade80' : '#64748b', boxShadow: on ? '0 0 6px #4ade80' : 'none' },
+    });
+    const btn = (label, onClick, disabled) => React.createElement('button', {
+      type: 'button', onClick, disabled,
+      style: { background: '#1e293b', color: '#e2e8f0', border: '1px solid #334155', borderRadius: 6,
+        padding: '4px 10px', marginRight: 6, cursor: disabled ? 'not-allowed' : 'pointer', opacity: disabled ? 0.5 : 1 },
+    }, label);
+    const row = (k, v) => React.createElement('div', { style: { margin: '2px 0' } },
+      React.createElement('span', { style: { color: '#94a3b8' } }, k + '：'), String(v));
+
+    function Panel() {
+      const [list, setList] = React.useState([]);
+      const [sel, setSel] = React.useState('');
+      const [st, setSt] = React.useState(null);
+      const [busy, setBusy] = React.useState('');
+      const [err, setErr] = React.useState('');
+      const selRef = React.useRef('');
+      selRef.current = sel;
+
+      const loadList = React.useCallback(async () => {
+        try {
+          const r = await fetch(API + '/list', { headers: { accept: 'application/json' } });
+          const j = await r.json();
+          if (!j || !j.ok) throw new Error((j && j.error) || ('HTTP ' + r.status));
+          setList(j.workspaces || []);
+          setErr('');
+          if (!selRef.current && (j.workspaces || [])[0]) setSel(j.workspaces[0].key);
+        } catch (e) { setErr(String(e && e.message ? e.message : e)); }
+      }, []);
+
+      React.useEffect(() => {
+        loadList();
+        const t = setInterval(loadList, 4000);
+        return () => clearInterval(t);
+      }, [loadList]);
+
+      const cur = list.filter((w) => w.key === sel)[0] || null;
+      const running = !!(cur && cur.running);
+
+      // 选中工作区在跑时，才去代理取它的状态
+      React.useEffect(() => {
+        if (!running || !sel) { setSt(null); return undefined; }
+        let alive = true;
+        const tick = async () => {
+          try {
+            const r = await fetch(API + '/proxy/status?ws=' + encodeURIComponent(sel), { headers: { accept: 'application/json' } });
+            if (alive && r.ok) setSt(await r.json());
+          } catch (e) { /* 轮询失败不弹错，下一轮再试 */ }
+        };
+        tick();
+        const t = setInterval(tick, 2500);
+        return () => { alive = false; clearInterval(t); };
+      }, [running, sel]);
+
+      const act = async (verb) => {
+        if (!sel) return;
+        setBusy(verb);
+        try {
+          await fetch(API + '/' + verb, {
+            method: 'POST', headers: { 'content-type': 'application/json' },
+            body: JSON.stringify({ key: sel }),
+          });
+          await new Promise((r) => setTimeout(r, verb === 'stop' ? 900 : 1200));
+          await loadList();
+        } catch (e) { setErr(String(e && e.message ? e.message : e)); } finally { setBusy(''); }
+      };
+
+      const openFull = () => window.open(API + '/proxy/?ws=' + encodeURIComponent(sel), '_blank', 'noopener');
+
+      return React.createElement('div', { style: { padding: 16, font: '13px/1.6 ui-monospace,Consolas,monospace', color: '#e2e8f0', height: '100%', overflow: 'auto' } },
+        React.createElement('h2', { style: { margin: '0 0 4px' } }, 'WSL 构建门禁'),
+        React.createElement('div', { style: { color: '#94a3b8', marginBottom: 12 } },
+          '每个工作区一份常驻服务，由 DSH 主进程托管（不随对话结束而消失）。'),
+
+        err ? React.createElement('div', { style: { background: '#7f1d1d', padding: '6px 10px', borderRadius: 6, marginBottom: 12 } }, err) : null,
+
+        React.createElement('div', { style: { display: 'flex', gap: 8, marginBottom: 12, flexWrap: 'wrap' } },
+          list.map((w) => React.createElement('button', {
+            key: w.key, type: 'button', onClick: () => setSel(w.key),
+            style: { background: w.key === sel ? '#1d3055' : '#0f1c31', color: '#e2e8f0', border: '1px solid ' + (w.key === sel ? '#60a5fa' : '#334155'),
+              borderRadius: 6, padding: '4px 10px', cursor: 'pointer' },
+          }, dot(w.running), w.name)),
+          !list.length ? React.createElement('span', { style: { color: '#94a3b8' } }, '（插件还没有配置任何工作区）') : null),
+
+        cur ? React.createElement('div', null,
+          React.createElement('div', { style: { border: '1px solid #1e293b', borderRadius: 8, padding: 10, marginBottom: 12 } },
+            React.createElement('div', { style: { fontWeight: 700, marginBottom: 4 } }, dot(cur.running), cur.running ? '运行中' : '未运行'),
+            row('工作区', cur.root),
+            row('端口', cur.port),
+            row('归属', cur.managed ? '本插件托管（随 DSH 主进程存活）' : (cur.running ? '外部实例（面板仍可停止它）' : '—')),
+            row('自动门禁', cur.auto ? ('开 · push ' + cur.autoRef + ' 后触发') : '关'),
+            cur.startedAt ? row('启动于', cur.startedAt) : null,
+            cur.lastError ? React.createElement('div', { style: { color: '#fca5a5' } }, '最后错误：' + cur.lastError) : null,
+            React.createElement('div', { style: { marginTop: 8 } },
+              btn(busy === 'start' ? '启动中…' : '启动', () => act('start'), !!busy || cur.running),
+              btn(busy === 'stop' ? '停止中…' : '停止', () => act('stop'), !!busy || !cur.running),
+              btn(busy === 'restart' ? '重启中…' : '重启', () => act('restart'), !!busy || !cur.running),
+              btn('打开完整面板', openFull, !cur.running))),
+
+          st ? React.createElement('div', { style: { border: '1px solid #1e293b', borderRadius: 8, padding: 10 } },
+            row('HEAD', (st.commit && st.commit.sha) || '?'),
+            row('当前任务', st.running ? ('#' + st.running.id + ' ' + st.running.action + ' · ' + st.running.seconds + 's') : '空闲'),
+            row('最近任务结果', st.lastJob ? ('#' + st.lastJob.id + ' ' + (st.lastJob.exitCode === 0 ? 'PASS' : 'FAIL')
+              + (st.lastJob.errorKind && st.lastJob.errorKind !== 'none' ? ' · ' + st.lastJob.errorKind : '')) : '—'),
+            row('commit 归档', (st.commits || []).length + ' 个'),
+            row('产物', (st.commit && st.commit.subject) || '')) : null) : null,
+      );
+    }
+
+    const inject = ['slots'];
+
+    function apply(ctx) {
+      // keyed 槽用 key；必须在 ui-layout 声明 'main' 之后注册，故用 inject 等它出现
+      ctx.slots.inject('main', () => ctx.slots.register({ name: 'main', key: PANEL_ID }, Panel));
+      // list 槽用 id/order/label；id 必须与 main 的 key 相同
+      ctx.slots.inject('sidebar.panellist', () => ctx.slots.register(
+        { name: 'sidebar.panellist', id: PANEL_ID, order: 100, label: 'WSL 门禁' }, SidebarIcon));
+    }
+
+    exports.apply = apply;
+    exports.inject = inject;
+    return module.exports;
+  },
+});

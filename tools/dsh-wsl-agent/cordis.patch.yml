@@ -1,0 +1,9 @@
+# Profile layer for dsh-wsl-agent.
+# Loading the host half is what makes the client half discoverable: dsh-client-modules
+# scans the enabled Loader entries and serves ./client for each package that declares
+# dsh.client. The `disabled` guard mirrors the dsh-better-sidebar bundle so a
+# hand-written row with a different id does not mount this plugin twice.
+- insert:
+    - id: dsh-wsl-agent
+      name: 'dsh-wsl-agent'
+      disabled: !!js "[...ctx.loader.entries()].some((e) => e.options.name === 'dsh-wsl-agent' && e.options.id !== 'dsh-wsl-agent' && !e.disabled)"

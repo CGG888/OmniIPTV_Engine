@@ -1,0 +1,215 @@
+// ---------------------------------------------------------------------------
+// dsh-wsl-agent —— 宿主半（cordis 插件）。
+//
+// 为什么是宿主插件而不是"每次对话开个后台任务"：DSH 里 `dsh web` 挂载**一棵**插件树，
+// 整个 GUI 含全部对话就是**一个 Node 进程**；profile patch 插入的插件行只挂载一次，
+// 生命周期 = 该进程。所以这里 spawn 的 wsl-agent 跨全部对话存活，也不随对话结束而消失。
+// （换端口再开一个 dsh web 就是另一个进程，会有另一份；这是刻意的边界。）
+//
+// 两个必须守住的点：
+//   1) `patchReload: live` 会在改 profile 补丁时**热重挂插件 fiber 但不重启进程** ——
+//      所以 disposer 里必须 terminate() + waitForExit()，否则子进程泄漏/重复派生；
+//   2) 本部署的 webserver 开在 0.0.0.0（用户为局域网访问刻意开的），所以自定义路由
+//      **必须**自己过信任围栏，否则局域网上的人可以直连这个构建代理。
+//      token 由宿主半注入，**不下发给浏览器**。
+// ---------------------------------------------------------------------------
+import { request as httpRequest } from 'node:http';
+import { readFileSync } from 'node:fs';
+import {
+  workspaceKey, derivePort, agentPaths, readLock, pidAlive, checkTrust, spawnSpec,
+} from './host-core.js';
+
+export const name = 'dsh-wsl-agent';
+export const inject = ['subprocess', 'webServer'];
+
+const LOG = '[dsh-wsl-agent]';
+const RESTART_DELAY_MS = 1500;
+const PREFIX = '/wsl-agent';
+
+export function apply(ctx, config = {}) {
+  const repoOfPlugin = new URL('../../../', import.meta.url).pathname.replace(/^\/([A-Za-z]:)/, '$1');
+  const defaults = { wslRepo: 'omni-build', auto: true, autoRef: 'github/main', autoArch: '', nodePath: process.execPath };
+  const cfg = {
+    ...defaults,
+    ...config,
+    trustedHosts: Array.isArray(config.trustedHosts) ? config.trustedHosts : [],
+    workspaces: (Array.isArray(config.workspaces) && config.workspaces.length ? config.workspaces : [{ name: 'omni-iptv-engine', root: decodeURIComponent(repoOfPlugin) }])
+      .map((w) => ({ ...defaults, ...w })),
+  };
+  const log = (m) => (ctx.logger?.info ? ctx.logger.info(`${LOG} ${m}`) : console.log(`${LOG} ${m}`));
+  const warn = (m) => (ctx.logger?.warn ? ctx.logger.warn(`${LOG} ${m}`) : console.warn(`${LOG} ${m}`));
+
+  /** key → { name, root, handle, lastError }。handle 存在 == 由**本插件**托管的实例。 */
+  const registry = new Map();
+  for (const w of cfg.workspaces) registry.set(workspaceKey(w.root), { ...w, handle: undefined, lastError: '' });
+
+  const tokenOf = (root) => {
+    try { return readFileSync(agentPaths(root).token, 'utf8').trim(); } catch { return ''; }
+  };
+
+  /** 该工作区当前是否可用：优先看锁文件（可能是别的实例在跑），否则看自己的 handle。 */
+  const statusOf = (rec) => {
+    const lock = readLock(rec.root);
+    const alive = lock && pidAlive(lock.pid);
+    return {
+      key: workspaceKey(rec.root),
+      name: rec.name,
+      root: rec.root,
+      running: !!alive,
+      managed: !!rec.handle,
+      port: alive ? lock.port : derivePort(workspaceKey(rec.root)),
+      pid: alive ? lock.pid : null,
+      startedAt: alive ? lock.startedAt : '',
+      auto: !!rec.auto,
+      autoRef: rec.autoRef || '',
+      scriptExists: true,
+      lastError: rec.lastError || '',
+    };
+  };
+
+  function ensure(rec) {
+    const key = workspaceKey(rec.root);
+    if (rec.handle) return statusOf(rec);
+    const lock = readLock(rec.root);
+    if (lock && pidAlive(lock.pid)) {
+      warn(`${rec.name}：已有实例在跑（pid ${lock.pid}，端口 ${lock.port}），本插件不重复派生`);
+      return statusOf(rec);
+    }
+    const token = tokenOf(rec.root);
+    if (!token) { rec.lastError = '缺少 token 文件，请先手动跑一次 wsl-agent 生成'; return statusOf(rec); }
+    try {
+      rec.handle = ctx.subprocess.spawn(spawnSpec({
+        nodePath: cfg.nodePath, script: agentPaths(rec.root).script, repoRoot: rec.root,
+        port: derivePort(key), token, wslRepo: rec.wslRepo,
+        auto: rec.auto, autoRef: rec.autoRef, autoArch: rec.autoArch,
+      }));
+    } catch (err) {
+      rec.lastError = `派生失败：${err?.message || err}`;
+      warn(`${rec.name}：${rec.lastError}`);
+      return statusOf(rec);
+    }
+    rec.lastError = '';
+    log(`${rec.name}：已派生（端口 ${derivePort(key)}，托管中）`);
+    // 崩溃自愈：done 结算后清掉 handle 再拉起（Unloading 时 disposed 会挡住）
+    let disposed = false;
+    rec.handle.done.then((outcome) => {
+      rec.handle = undefined;
+      if (disposed) return;
+      warn(`${rec.name}：子进程退出（${JSON.stringify(outcome)}），${RESTART_DELAY_MS}ms 后重启`);
+      setTimeout(() => { if (!disposed) ensure(rec); }, RESTART_DELAY_MS).unref?.();
+    });
+    rec.dispose = () => { disposed = true; };
+    return statusOf(rec);
+  }
+
+  async function stop(rec) {
+    rec.dispose?.();
+    const h = rec.handle;
+    rec.handle = undefined;
+    if (h) { try { h.terminate(); await h.waitForExit(); } catch (err) { warn(`${rec.name}：停止时出错 ${err?.message || err}`); } }
+    // 不是自己托管的实例（例如你手动跑的）也要能停
+    const lock = readLock(rec.root);
+    if (lock && pidAlive(lock.pid)) {
+      try { process.kill(lock.pid, 'SIGTERM'); } catch (err) { warn(`${rec.name}：向 pid ${lock.pid} 发信号失败 ${err?.code || err}`); }
+    }
+    return statusOf(rec);
+  }
+
+  const find = (key) => registry.get(String(key || '')) || null;
+
+  function listAll() { return [...registry.values()].map(statusOf); }
+
+  // --- 路由 ---------------------------------------------------------------
+  const readBody = (req) => new Promise((resolve) => {
+    let b = ''; req.on('data', (c) => (b += c)); req.on('end', () => { try { resolve(b ? JSON.parse(b) : {}); } catch { resolve({}); } });
+  });
+  const sendJson = (res, code, obj) => {
+    const body = JSON.stringify(obj);
+    res.writeHead(code, { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store', 'content-length': Buffer.byteLength(body) });
+    res.end(body);
+  };
+  /** 所有自定义路由的统一入口：先过围栏，再过"这个 key 存不存在"。 */
+  async function handle(req, res, pathname) {
+    const gate = checkTrust(req, cfg.trustedHosts);
+    if (!gate.ok) return sendJson(res, gate.code, { ok: false, error: gate.reason });
+    const url = new URL(req.url, `http://${req.headers.host || '127.0.0.1'}`);
+    const route = pathname.slice(PREFIX.length) || '/';
+
+    if (route === '/list' || route === '/list/') return sendJson(res, 200, { ok: true, trustedHosts: cfg.trustedHosts, workspaces: listAll() });
+
+    if (route === '/start' || route === '/stop' || route === '/restart') {
+      if (req.method !== 'POST') return sendJson(res, 405, { ok: false, error: '需要 POST' });
+      const body = await readBody(req);
+      const rec = find(body.key);
+      if (!rec) return sendJson(res, 404, { ok: false, error: `未知工作区：${body.key}` });
+      if (route === '/stop') return sendJson(res, 200, { ok: true, workspace: await stop(rec) });
+      if (route === '/restart') { await stop(rec); await new Promise((r) => setTimeout(r, 500)); }
+      return sendJson(res, 200, { ok: true, workspace: ensure(rec) });
+    }
+
+    if (route === '/proxy' || route.startsWith('/proxy/')) {
+      const key = url.searchParams.get('ws') || '';
+      const rec = find(key);
+      if (!rec) return sendJson(res, 404, { ok: false, error: `未知工作区：${key}` });
+      const lock = readLock(rec.root);
+      if (!lock || !pidAlive(lock.pid)) return sendJson(res, 503, { ok: false, error: `${rec.name} 当前没有在跑的服务` });
+      // `ws` 是给本插件选工作区用的，不该透传给 agent
+      const q = new URLSearchParams(url.search);
+      q.delete('ws');
+      const qs = q.toString();
+      const rest = route.slice('/proxy'.length) || '/';
+      return proxy(req, res, lock, rest + (qs ? `?${qs}` : ''), tokenOf(rec.root), rec.name);
+    }
+
+    return sendJson(res, 404, { ok: false, error: `未知路由：${PREFIX}${route}` });
+  }
+
+  /** 反向代理：token 在这里注入，浏览器不需要、也拿不到它。 */
+  function proxy(req, res, lock, targetPath, token, label) {
+    const up = httpRequest({
+      host: '127.0.0.1', port: lock.port, path: targetPath, method: req.method,
+      headers: { ...req.headers, host: `127.0.0.1:${lock.port}`, 'x-agent-token': token, 'accept-encoding': 'identity' },
+    }, (upRes) => {
+      res.writeHead(upRes.statusCode || 502, upRes.headers);
+      upRes.pipe(res); // 流式：/events 是 SSE，不能缓冲
+    });
+    up.on('error', (err) => {
+      warn(`${label}：代理到 127.0.0.1:${lock.port} 失败 ${err?.code || err?.message}`);
+      try { sendJson(res, 502, { ok: false, error: `agent 不可达：${err?.code || err?.message}` }); } catch { /* 头已发出 */ }
+    });
+    req.pipe(up);
+    res.on('close', () => { try { up.destroy(); } catch { /* 忽略 */ } });
+    return undefined;
+  }
+
+  ctx.inject(['webServer'], (webCtx) => {
+    webCtx.effect(
+      () => webCtx.webServer.register({ kind: 'prefix', path: PREFIX, handler: handle }),
+      `${name}: routes`,
+    );
+    log(`路由已挂载：${PREFIX}/list · /start · /stop · /restart · /proxy/*（trustedHosts=${cfg.trustedHosts.length}）`);
+  });
+
+  // 生命周期：fiber 卸载（含 patch 热重挂）时必须把子进程收干净
+  ctx.effect(() => {
+    for (const rec of registry.values()) {
+      try { ensure(rec); } catch (err) { warn(`${rec.name}：启动失败 ${err?.message || err}`); }
+    }
+    return async () => {
+      for (const rec of registry.values()) {
+        rec.dispose?.();
+        const h = rec.handle;
+        rec.handle = undefined;
+        if (!h) continue;
+        try { h.terminate(); await h.waitForExit(); } catch { /* 尽力而为 */ }
+      }
+      log('已卸载，托管中的子进程已终止');
+    };
+  }, `${name}: supervised children`);
+
+  ctx.provide?.('wslAgent', {
+    list: listAll,
+    ensure: (key) => { const r = find(key); return r ? ensure(r) : null; },
+    stop: async (key) => { const r = find(key); return r ? await stop(r) : null; },
+  });
+}
