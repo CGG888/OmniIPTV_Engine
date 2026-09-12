@@ -199,17 +199,21 @@ export function normalizeConfig(raw, defaults = {}) {
   if (typeof raw.autoArch === 'string') out.autoArch = str(raw.autoArch);
   if (Array.isArray(raw.trustedHosts)) out.trustedHosts = raw.trustedHosts.map(str).filter(Boolean);
 
-  if (Array.isArray(raw.workspaces)) {
-    out.workspaces = raw.workspaces
-      .filter((w) => w && typeof w === 'object' && str(w.root))
-      .map((w) => ({
-        name: str(w.name) || str(w.root),
-        root: str(w.root),
-        wslRepo: str(w.wslRepo) || out.wslRepo,
-        auto: typeof w.auto === 'boolean' ? w.auto : out.auto,
-        autoRef: str(w.autoRef) || out.autoRef,
-        autoArch: typeof w.autoArch === 'string' ? w.autoArch.trim() : out.autoArch,
-      }));
-  }
+  // 工作区列表**无论来自 raw 还是 defaults 都要逐项补齐**默认值。
+  // 曾经只在 raw.workspaces 存在时才 map，于是"没写 config"的默认工作区缺了
+  // auto/autoRef/autoArch —— 派生 agent 时没带 --auto，门禁静默变成关，面板显示"关"。
+  // 只有在**没提供** workspaces 字段时才回退到默认列表；显式传空数组要原样保留，
+  // 好让调用方（面板保存）能被明确拒绝，而不是被悄悄替换成默认值。
+  const list = Array.isArray(raw.workspaces) ? raw.workspaces : out.workspaces;
+  out.workspaces = list
+    .filter((w) => w && typeof w === 'object' && str(w.root))
+    .map((w) => ({
+      name: str(w.name) || str(w.root),
+      root: str(w.root),
+      wslRepo: str(w.wslRepo) || out.wslRepo,
+      auto: typeof w.auto === 'boolean' ? w.auto : out.auto,
+      autoRef: str(w.autoRef) || out.autoRef,
+      autoArch: typeof w.autoArch === 'string' ? w.autoArch.trim() : out.autoArch,
+    }));
   return out;
 }
