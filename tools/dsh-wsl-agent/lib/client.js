@@ -49,6 +49,7 @@ window.__ModuleLoader__.load({
       const [sel, setSel] = React.useState('');
       const [st, setSt] = React.useState(null);
       const [busy, setBusy] = React.useState('');
+      const [actMsg, setActMsg] = React.useState('');
       const [err, setErr] = React.useState('');
       const selRef = React.useRef('');
       selRef.current = sel;
@@ -101,6 +102,15 @@ window.__ModuleLoader__.load({
         } catch (e) { setErr(String(e && e.message ? e.message : e)); } finally { setBusy(''); }
       };
 
+      // 本地门禁/编译：都走宿主反代打到 wsl-agent，**不需要 push**
+      const gate = async (action) => {
+        setBusy(action); setActMsg('');
+        try {
+          const r = await fetch(API + '/proxy/' + action + '?ws=' + encodeURIComponent(sel), { method: 'POST', headers: { 'content-type': 'application/json' }, body: '{}' });
+          const j = await r.json().catch(() => null);
+          setActMsg(j && j.ok ? ('已下发：' + action) : ('下发失败：' + ((j && j.error) || r.status)));
+        } catch (e) { setActMsg('下发失败：' + (e && e.message ? e.message : e)); } finally { setBusy(''); }
+      };
       const openFull = () => window.open(API + '/proxy/?ws=' + encodeURIComponent(sel), '_blank', 'noopener');
 
       return React.createElement('div', { style: { padding: 16, font: '13px/1.6 ui-monospace,Consolas,monospace', color: '#e2e8f0', height: '100%', overflow: 'auto' } },
@@ -124,7 +134,7 @@ window.__ModuleLoader__.load({
             row('工作区', cur.root),
             row('端口', cur.port),
             row('归属', cur.managed ? '本插件托管（随 DSH 主进程存活）' : (cur.running ? '外部实例（面板仍可停止它）' : '—')),
-            row('自动门禁', cur.auto ? ('开 · push ' + cur.autoRef + ' 后触发') : '关'),
+            row('自动门禁', cur.auto ? ('开 · ' + (cur.trigger === 'commit' ? '本地 commit 后触发' : cur.trigger === 'manual' ? '仅手动' : 'push ' + cur.autoRef + ' 后触发')) : '关'),
             cur.startedAt ? row('启动于', cur.startedAt) : null,
             (!cur.ready && cur.reason) ? React.createElement('div', { style: { color: '#fca5a5' } }, '不可启动：' + cur.reason)
               : (cur.lastError ? React.createElement('div', { style: { color: '#fca5a5' } }, '最后错误：' + cur.lastError) : null),
@@ -132,7 +142,11 @@ window.__ModuleLoader__.load({
               btn(busy === 'start' ? '启动中…' : '启动', () => act('start'), !!busy || cur.running),
               btn(busy === 'stop' ? '停止中…' : '停止', () => act('stop'), !!busy || !cur.running),
               btn(busy === 'restart' ? '重启中…' : '重启', () => act('restart'), !!busy || !cur.running),
-              btn('打开完整面板', openFull, !cur.running))),
+              btn(busy === 'gate' ? '门禁运行中…' : '本地门禁（不推送）', () => gate('gate'), !!busy || !cur.running),
+              btn(busy === 'check' ? '检查中…' : 'cargo check', () => gate('check'), !!busy || !cur.running),
+              btn(busy === 'stop' ? '停止中…' : '停止任务', () => gate('stop'), !!busy || !cur.running),
+              btn('打开完整面板', openFull, !cur.running),
+              actMsg ? React.createElement('div', { style: { color: '#94a3b8', marginTop: 4 } }, actMsg) : null)),
 
           st ? React.createElement('div', { style: { border: '1px solid #1e293b', borderRadius: 8, padding: 10 } },
             row('HEAD', (st.commit && st.commit.sha) || '?'),
@@ -148,7 +162,7 @@ window.__ModuleLoader__.load({
 
     // --- 设置：打开插件就能配，不必去改 profile 的 cordis.patch.yml ---------------
     function Settings(props) {
-      const [open, setOpen] = React.useState(false);
+      const [open, setOpen] = React.useState(true); // 默认展开：设置藏起来等于没有
       const [cfg, setCfg] = React.useState(null);
       const [msg, setMsg] = React.useState('');
       const [saving, setSaving] = React.useState(false);
@@ -183,6 +197,10 @@ window.__ModuleLoader__.load({
         React.createElement('span', { style: { color: '#94a3b8', display: 'inline-block', minWidth: 132 } }, label),
         React.createElement('input', { value: value == null ? '' : value, placeholder: ph || '', onChange: (e) => onChange(e.target.value),
           style: Object.assign({}, box, { width: width || 360 }) }));
+      const select = (label, value, opts, onChange) => React.createElement('label', { style: { display: 'block', margin: '6px 0' } },
+        React.createElement('span', { style: { color: '#94a3b8', display: 'inline-block', minWidth: 132 } }, label),
+        React.createElement('select', { value: value || opts[0][0], onChange: (e) => onChange(e.target.value), style: Object.assign({}, box, { width: 220 }) },
+          opts.map((o) => React.createElement('option', { key: o[0], value: o[0] }, o[1]))));
       const check = (label, value, onChange) => React.createElement('label', { style: { display: 'block', margin: '6px 0' } },
         React.createElement('input', { type: 'checkbox', checked: !!value, onChange: (e) => onChange(e.target.checked) }),
         React.createElement('span', { style: { color: '#94a3b8', marginLeft: 6 } }, label));
@@ -196,6 +214,7 @@ window.__ModuleLoader__.load({
         !open ? null : (!cfg ? React.createElement('div', { style: { color: '#94a3b8', marginTop: 6 } }, '读取中…')
           : React.createElement('div', { style: { marginTop: 6 } },
             check('自动门禁（只在 push 推进 autoRef 后触发）', cfg.auto, (v) => patch({ auto: v })),
+            select('触发方式 trigger', cfg.trigger, [['push', 'push 后（远端引用前进才跑）'], ['commit', '本地 commit 后就跑'], ['manual', '仅手动（用本地门禁按钮）']], (v) => patch({ trigger: v })),
             input('触发引用 autoRef', cfg.autoRef, (v) => patch({ autoRef: v }), 'github/main'),
             input('附加架构 autoArch', cfg.autoArch, (v) => patch({ autoArch: v }), 'mipsel（可空）'),
             input('trustedHosts', (cfg.trustedHosts || []).join(', '),

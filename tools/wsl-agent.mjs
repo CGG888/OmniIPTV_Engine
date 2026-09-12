@@ -36,7 +36,7 @@
 //   **不给 --port 就按工作区路径派生**（同一工作区固定，占用时自动顺延；显式给了则不顺延）
 //   **不给 --token 就持久化到 <repo>/.tmp/wsl-agent-token**，这样 URL 跨重启不变
 //   [--token-file p] [--host 恒为 127.0.0.1]
-//   [--auto|--no-auto] [--auto-arch mipsel] [--auto-interval ms] [--auto-ref github/main]
+//   [--auto|--no-auto] [--auto-on push|commit|manual] [--auto-arch mipsel] [--auto-interval ms] [--auto-ref github/main]
 //   [--job-timeout s] [--idle-timeout s] [--kill-grace s]        （0 = 关闭）
 //   [--log-max-mb n] [--log-keep-lines n] [--log-flush-ms ms] [--replay-lines n]
 //   [--state-file p] [--lock-file p] [--no-lock] [--force]
@@ -115,18 +115,24 @@ const REPLAY_LINES = numOf('--replay-lines', process.env.WSL_AGENT_REPLAY_LINES 
 const STREAM_TIMEOUT_MS = numOf('--artifact-timeout', process.env.WSL_AGENT_ARTIFACT_TIMEOUT || 120) * 1000;
 const STATE_VERSION = 1;
 
-// 自动构建门禁：--auto / WSL_AGENT_AUTO=1 打开，--no-auto 关。
-// **触发条件是"远端跟踪引用前进了"，不是"HEAD 变了"** —— 改文件、本地 commit 都不该惊动门禁，
-// 只有真 push 上去（push 成功会推进 refs/remotes/<remote>/<branch>）才跑。
+// 自动构建门禁。**触发方式可配**（--auto-on）：
+//   push   —— 只有 push 推进远端跟踪引用、且本地正处在该提交上才跑（默认）
+//   commit —— 本地 HEAD 一变就跑（改文件不算，commit 算）
+//   manual —— 什么都不自动触发，只靠面板的"本地门禁"按钮
+// 之所以要有 commit/manual：典型用法是**先在本地把门禁和编译跑通，通过了再 push**；
+// 只留 push 一种会让"推之前先验一遍"变得没有手段。
 // **CLI 优先于状态文件**：只有 CLI/ENV 都没表态时，才从上次落盘的状态恢复开关/架构/ref。
 const DEFAULT_AUTO_REF = 'github/main';
+const AUTO_MODES = ['push', 'commit', 'manual'];
 const AUTO_ENV = process.env.WSL_AGENT_AUTO === '1' ? true : process.env.WSL_AGENT_AUTO === '0' ? false : null;
 const AUTO_FLAG = hasFlag('--auto') ? true : hasFlag('--no-auto') ? false : AUTO_ENV;
 const AUTO_ARCH_ARG = argOf('--auto-arch', process.env.WSL_AGENT_AUTO_ARCH || null);
 const AUTO_REF_ARG = argOf('--auto-ref', process.env.WSL_AGENT_AUTO_REF || null);
+const AUTO_MODE_ARG = argOf('--auto-on', process.env.WSL_AGENT_AUTO_ON || null);
 const AUTO_POLL_MS = numOf('--auto-interval', process.env.WSL_AGENT_AUTO_INTERVAL || 15000);
 const watch = {
   on: AUTO_FLAG === true,
+  mode: AUTO_MODES.includes(AUTO_MODE_ARG) ? AUTO_MODE_ARG : 'push',
   arch: AUTO_ARCH_ARG || '',
   ref: AUTO_REF_ARG || DEFAULT_AUTO_REF,
   lastBuiltSha: '', // 已经门禁过的远端提交（落盘，重启不重复构建）
@@ -350,7 +356,7 @@ function status() {
     lastJob: history[history.length - 1] || null,
     history: history.slice(-HISTORY_MAX),
     commits: commitList(),
-    watch: { on: watch.on, arch: watch.arch, ref: watch.ref, lastBuiltSha: watch.lastBuiltSha, lastAutoSha: watch.lastAutoSha, lastAutoAt: watch.lastAutoAt, intervalMs: AUTO_POLL_MS },
+    watch: { on: watch.on, mode: watch.mode, arch: watch.arch, ref: watch.ref, lastBuiltSha: watch.lastBuiltSha, lastAutoSha: watch.lastAutoSha, lastAutoAt: watch.lastAutoAt, intervalMs: AUTO_POLL_MS },
   };
 }
 
@@ -501,53 +507,63 @@ function killCurrentJob(why, kind = 'stopped') {
   return { ok: true, stopped: true, id: live.id, action: live.action, why };
 }
 
-/** 自动门禁循环：**只在远端跟踪引用前进、且本地正处在该提交上**时跑
- *  sync → check（→ build <arch>）。改文件、本地 commit 都不触发（那是刻意的：
- *  迭代插件时不该每提交一次就整轮编译）。 */
+/** 自动门禁循环。触发方式由 watch.mode 决定（--auto-on）：
+ *  push   —— 远端跟踪引用前进、且本地正处其上（只有 push 成功才会推进它）
+ *  commit —— 本地 HEAD 变化即触发（改文件不算）
+ *  manual —— 不自动触发，只等面板的「本地门禁」按钮
+ * 三者跑同一条流水线：sync → check（→ build <arch>）。 */
 function autoTick() {
-  if (!watch.on || current) return;
-  const ref = watch.ref;
-  const remoteSha = gitRev(ref);
-  if (!remoteSha) {
-    // 只告警一次，避免每 15s 刷屏
-    if (watch.warnedSha !== `unresolved:${ref}`) {
-      watch.warnedSha = `unresolved:${ref}`;
-      push(`[自动] 解析不到 ${ref}：门禁不会触发。先 git fetch，或用 --auto-ref 指定正确的远端引用（如 origin/main）`, 'warn');
+  if (!watch.on || current || watch.mode === 'manual') return;
+  const ref = watch.mode === 'commit' ? 'HEAD' : watch.ref;
+  const sha = gitRev(ref);
+  if (!sha) {
+    if (watch.warnedSha !== 'unresolved:' + ref) {
+      watch.warnedSha = 'unresolved:' + ref;
+      push('[自动] 解析不到 ' + ref + '：门禁不会触发。先 git fetch，或用 --auto-ref 指定正确的远端引用（如 origin/main）', 'warn');
     }
     return;
   }
-  if (remoteSha === watch.lastBuiltSha) return; // 这个远端提交已经门禁过
-  const headSha = gitRev('HEAD');
-  if (headSha !== remoteSha) {
-    // 远端前进了但本地不在那个提交上（比如只是 fetch 到别人的提交，或本地还有未推的改动）。
-    // 门禁测的是"你推上去的那个提交"，所以这里跳过；等你切到/pull 到该提交后会自动补跑。
-    if (watch.warnedSha !== remoteSha) {
-      watch.warnedSha = remoteSha;
-      const short = (s) => (s ? s.slice(0, 7) : '?');
-      push(`[自动] 跳过：${ref} 已到 ${short(remoteSha)}，但本地 HEAD 在 ${short(headSha)}（门禁只测你推上去的提交；切到/pull 到该提交后会自动触发）`, 'warn');
+  if (sha === watch.lastBuiltSha) return; // 这个提交已经门禁过
+  if (watch.mode === 'push') {
+    const headSha = gitRev('HEAD');
+    if (headSha !== sha) {
+      // 远端前进了但本地不在那上面（只是 fetch 到别人的提交，或本地还有未推的改动）。
+      // 门禁测的是"你推上去的那个提交"，所以跳过；切到/pull 到该提交后会自动补跑。
+      if (watch.warnedSha !== sha) {
+        watch.warnedSha = sha;
+        const short = (v) => (v ? v.slice(0, 7) : '?');
+        push('[自动] 跳过：' + ref + ' 已到 ' + short(sha) + '，但本地 HEAD 在 ' + short(headSha) + '（门禁只测你推上去的提交；切到/pull 到该提交后会自动触发）', 'warn');
+      }
+      return;
     }
-    return;
   }
-  watch.lastBuiltSha = remoteSha;
-  // 门禁只会在推送后触发，所以走到这里就说明该提交确实已在远端
-  const rec = commitRecord(remoteSha);
-  if (rec) rec.pushed = true;
-  watch.lastAutoSha = remoteSha.slice(0, 7);
+  watch.lastBuiltSha = sha;
+  if (watch.mode === 'push') {
+    const rec = commitRecord(sha);
+    if (rec) rec.pushed = true; // 只有 push 模式走到这里，才说明该提交确实已在远端
+  }
+  watch.lastAutoSha = sha.slice(0, 7);
   watch.lastAutoAt = new Date().toLocaleString('zh-CN', { hour12: false });
   saveState();
-  const steps = [SHELL.sync, SHELL.check];
-  if (watch.arch) steps.push(buildCmd(watch.arch));
-  // 防御：任何一段缺失/未定义都不能被 join 进管线（曾出现 "NaN && cargo check …"
-  // → `bash: NaN: command not found`，exit 127）。
-  const pipeline = steps.filter((s) => typeof s === 'string' && s.trim() && s.trim() !== 'NaN').join(' && ');
-  if (!pipeline || /(^|&&\s*)NaN(\s*&&|$)/.test(pipeline)) {
-    push('[自动] 管线构造异常，已跳过本次自动触发（插件 bug，请用面板手动跑一次）', 'error');
-    return;
-  }
-  push(`[自动] ${ref} 前进到 ${watch.lastAutoSha} → 触发 ${watch.arch ? `sync → check → build ${watch.arch}` : 'sync → check'}（推送即构建门禁）`, 'ok');
-  runAction(`auto(${watch.lastAutoSha})${watch.arch ? ` build ${watch.arch}` : ''}`, pipeline, { ARCH: watch.arch });
+  const pipeline = gatePipeline();
+  if (!pipeline) return;
+  push('[自动] ' + (watch.mode === 'push' ? ref + ' 前进到' : '本地 HEAD 到') + ' ' + watch.lastAutoSha + ' → 触发 ' + gateStepsLabel(), 'ok');
+  runAction('auto(' + watch.lastAutoSha + ')' + (watch.arch ? ' build ' + watch.arch : ''), pipeline, { ARCH: watch.arch });
 }
 
+/** 门禁流水线：sync → check（→ build <arch>）。构造异常一律拒绝执行
+ *  （曾出现 "NaN && cargo check …" → bash: NaN: command not found，exit 127）。 */
+function gatePipeline() {
+  const steps = [SHELL.sync, SHELL.check];
+  if (watch.arch) steps.push(buildCmd(watch.arch));
+  const pipeline = steps.filter((x) => typeof x === 'string' && x.trim() && x.trim() !== 'NaN').join(' && ');
+  if (!pipeline || /(^|&&\s*)NaN(\s*&&|$)/.test(pipeline)) {
+    push('[门禁] 管线构造异常，已跳过（插件 bug，请用面板手动跑一次）', 'error');
+    return '';
+  }
+  return pipeline;
+}
+const gateStepsLabel = () => (watch.arch ? 'sync → check → build ' + watch.arch : 'sync → check');
 // --- 产物 -----------------------------------------------------------------
 /** 列出 dist/ 产物。返回 Promise，调用方可 await（否则会读到上一次的旧数组）。 */
 function refreshArtifacts() {
@@ -809,7 +825,7 @@ function writeState() {
     jobSeq,
     history: history.slice(-HISTORY_MAX).map(jobForState),
     commits: [...commitArchive.values()],
-    watch: { on: watch.on, arch: watch.arch, ref: watch.ref, lastBuiltSha: watch.lastBuiltSha, lastAutoSha: watch.lastAutoSha, lastAutoAt: watch.lastAutoAt },
+    watch: { on: watch.on, mode: watch.mode, arch: watch.arch, ref: watch.ref, lastBuiltSha: watch.lastBuiltSha, lastAutoSha: watch.lastAutoSha, lastAutoAt: watch.lastAutoAt },
   };
   try {
     mkdirSync(dirname(STATE_FILE), { recursive: true });
@@ -1295,7 +1311,22 @@ const server = createServer(async (req, res) => {
     // stop 必须走 killCurrentJob：它是**控制动作**，既不能受 runAction 的 `if (current)` 守卫
     // 阻挡（那会让停止按钮形同虚设），也不该在 history 里记一条 PASS 挤掉真实构建结果。
     if (act === 'stop') return json(200, killCurrentJob('手动停止', 'stopped'));
-    if (Object.hasOwn(SHELL, act)) return json(200, runAction(act, SHELL[act]));
+    // 本地门禁：在当前 HEAD 上跑同一条流水线，**不需要 push**。
+    // 主流程就是"先在本地跑通、再推"，所以这个入口是必需的。
+    if (act === 'gate') {
+      const sha = gitRev('HEAD');
+      const pipeline = gatePipeline();
+      if (!pipeline) return json(500, { ok: false, error: '门禁管线构造失败，详见日志' });
+      const r = runAction('gate(' + (sha || '?').slice(0, 7) + ')' + (watch.arch ? ' build ' + watch.arch : ''), pipeline, { ARCH: watch.arch });
+      if (r.ok && sha) {
+        // 工作树干净时把该提交记为"已门禁" → push 后不会为同一个提交再跑一遍（省一整轮编译）
+        let clean = false;
+        try { clean = execFileSync('git', ['-C', WIN_REPO, 'status', '--porcelain'], { encoding: 'utf8' }).trim() === ''; } catch { clean = false; }
+        if (clean) { watch.lastBuiltSha = sha; saveState(); }
+        else push('[门禁] 工作树有未提交改动：本次结果只对当前工作树有效，push 后仍会重新跑一遍', 'warn');
+      }
+      return json(200, r);
+    }    if (Object.hasOwn(SHELL, act)) return json(200, runAction(act, SHELL[act]));
     return json(400, { ok: false, error: `未知动作：${act}（可用：sync/check/test/build/clean/stop/pull）` });
   });
 });

@@ -115,10 +115,11 @@ export function checkTrust(req, trustedHosts = []) {
 
 // --- 子进程规格 ------------------------------------------------------------
 /** ctx.subprocess.spawn 的 spec。argv 直传、永不经过 shell。 */
-export function spawnSpec({ nodePath, script, repoRoot, port, token, wslRepo, auto, autoRef, autoArch }) {
+export function spawnSpec({ nodePath, script, repoRoot, port, token, wslRepo, auto, autoOn, autoRef, autoArch }) {
   const argv = [nodePath, script, '--win-repo', repoRoot, '--port', String(port), '--token', token];
   if (wslRepo) argv.push('--wsl-repo', wslRepo);
   if (auto) argv.push('--auto');
+  if (autoOn) argv.push('--auto-on', autoOn);
   if (autoRef) argv.push('--auto-ref', autoRef);
   if (autoArch) argv.push('--auto-arch', autoArch);
   return {
@@ -184,6 +185,7 @@ export function normalizeConfig(raw, defaults = {}) {
   const out = {
     wslRepo: String(defaults.wslRepo || 'omni-build'),
     auto: defaults.auto !== false,
+    trigger: 'push',
     autoRef: String(defaults.autoRef || 'github/main'),
     autoArch: String(defaults.autoArch || ''),
     nodePath: String(defaults.nodePath || process.execPath),
@@ -195,6 +197,7 @@ export function normalizeConfig(raw, defaults = {}) {
   const str = (v) => (typeof v === 'string' ? v.trim() : '');
   if (str(raw.wslRepo)) out.wslRepo = str(raw.wslRepo);
   if (typeof raw.auto === 'boolean') out.auto = raw.auto;
+  if (['push', 'commit', 'manual'].includes(raw.trigger)) out.trigger = raw.trigger;
   if (str(raw.autoRef)) out.autoRef = str(raw.autoRef);
   if (typeof raw.autoArch === 'string') out.autoArch = str(raw.autoArch);
   if (Array.isArray(raw.trustedHosts)) out.trustedHosts = raw.trustedHosts.map(str).filter(Boolean);
@@ -212,6 +215,7 @@ export function normalizeConfig(raw, defaults = {}) {
       root: str(w.root),
       wslRepo: str(w.wslRepo) || out.wslRepo,
       auto: typeof w.auto === 'boolean' ? w.auto : out.auto,
+      trigger: ['push', 'commit', 'manual'].includes(w.trigger) ? w.trigger : out.trigger,
       autoRef: str(w.autoRef) || out.autoRef,
       autoArch: typeof w.autoArch === 'string' ? w.autoArch.trim() : out.autoArch,
     }));

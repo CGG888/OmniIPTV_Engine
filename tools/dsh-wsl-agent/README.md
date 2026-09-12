@@ -126,3 +126,23 @@ dsh plugin --profile web remove dsh-wsl-agent
 
 卸载时 `ctx.effect` 的 disposer 会 `terminate()` 并 `waitForExit()` 收掉托管的子进程
 （`patchReload: live` 热重挂 fiber 时也走同一路径，不会重复派生）。
+
+## 触发方式（--auto-on / 面板里的"触发方式"）
+
+| 值 | 行为 | 适用 |
+|---|---|---|
+| `push`（默认） | 只有 **push 成功**推进了 `autoRef`、且本地正处在该提交上才跑 | 以远端为唯一真相 |
+| `commit` | **本地 commit** 后就跑（改文件不算） | 提交即验 |
+| `manual` | **什么都不自动触发**，只用面板的「本地门禁」按钮 | 完全手动掌控 |
+
+**推荐的本地优先流程**（也是加这个开关的原因）：把触发方式设成 `push`，先点
+**「本地门禁（不推送）」** —— 它在当前 HEAD 上跑同一条流水线（`sync → check → build <arch>`），
+**不需要 push**；编译通过后再 `git push`。若此时工作树是干净的，该提交会被记为"已门禁"，
+push 后**不会**为同一个提交再跑一整轮编译；工作树有未提交改动则会提示 you 需要重跑。
+
+面板还提供 `cargo check` 与 `停止任务`；要跑 test / 单独某架构的 build / 清理，用「打开完整面板」。
+
+## 本地门禁端点
+
+`POST /wsl-agent/gate`（或经插件反代 `POST /wsl-agent/proxy/gate?ws=<key>`）——
+在当前 HEAD 上跑完整门禁流水线，任务名为 `gate(<sha7>)`，与自动触发的 `auto(<sha7>)` 区分得开。

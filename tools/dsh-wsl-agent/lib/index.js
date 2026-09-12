@@ -47,7 +47,7 @@ export function apply(ctx, config = {}) {
   const warn = (m) => (ctx.logger?.warn ? ctx.logger.warn(`${LOG} ${m}`) : console.warn(`${LOG} ${m}`));
 
   const publicConfig = () => ({
-    wslRepo: cfg.wslRepo, auto: cfg.auto, autoRef: cfg.autoRef, autoArch: cfg.autoArch,
+    wslRepo: cfg.wslRepo, auto: cfg.auto, trigger: cfg.trigger, autoRef: cfg.autoRef, autoArch: cfg.autoArch,
     trustedHosts: cfg.trustedHosts, workspaces: cfg.workspaces, path: configPath,
   });
 
@@ -75,6 +75,7 @@ export function apply(ctx, config = {}) {
       startedAt: alive ? lock.startedAt : '',
       auto: !!rec.auto,
       autoRef: rec.autoRef || '',
+      trigger: rec.trigger || cfg.trigger,
       ready: ready.ok,
       reason: ready.reason,
       lastError: rec.lastError || '',
@@ -99,7 +100,7 @@ export function apply(ctx, config = {}) {
       rec.handle = ctx.subprocess.spawn(spawnSpec({
         nodePath: cfg.nodePath, script: agentPaths(rec.root).script, repoRoot: rec.root,
         port: derivePort(key), token, wslRepo: rec.wslRepo,
-        auto: rec.auto, autoRef: rec.autoRef, autoArch: rec.autoArch,
+        auto: rec.auto, autoOn: rec.trigger || cfg.trigger, autoRef: rec.autoRef, autoArch: rec.autoArch,
       }));
     } catch (err) {
       rec.lastError = `派生失败：${err?.message || err}`;
