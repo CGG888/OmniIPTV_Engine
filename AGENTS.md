@@ -76,7 +76,8 @@ Rust 编写的 IPTV 智能网关（组播→HTTP，splice 半零拷贝）。现�
 - **推送前置（红线，2026-09-12 起）**：`git push` 前必须①本地门禁通过；②按**改动类型**决定是否还要**实体机验收**：
   - **纯文档**（`*.md` / `docs/**` / `tasks/**`）→ 免门禁、免验收、免出包，**可直接推**；
   - **工具改动**（`tools/**`、`.githooks/**`、`.github/**`、`.claude/**` 等**不进产物**的路径）→ 只跑 `sync → cargo check`（**不出包**，Rust 没动时包与上版逐字节等同），**免**实体机验收；
-  - **文档+代码 / 纯代码**（含 `src`、`packaging`、`web_api`、`Cargo.toml` 等进产物的路径）→ 门禁 **+ 实体机验收**都过才可推。
+  - **文档+代码 / 纯代码**（含 `src`、`packaging`、`web_api`、`Cargo.toml` 等进产物的路径）→ 门禁（`sync → check → **test**`）**+ 实体机验收**都过才可推。
+  test 是门禁的一环（不再是纯手动按钮），策略由 `--gate-test` 决定：`product`（默认，只有进产物的改动才跑）/ `always`（一律跑）/ `never`（不跑）；**test 不通过就不会出包**。
   由入库的 `.githooks/pre-push` 强制（每个 clone 执行一次 `git config core.hooksPath .githooks`；判定唯一来源是 agent 的 `GET /push-check`，fail-closed）；
   验收入口：DSH 左侧栏「WSL 门禁」→「去完整面板验收」（勾清单 + 设备/固件/备注，全部勾上才可通过）。
   逃生口 `git push --no-verify` 仅在明知后果时使用。
@@ -92,7 +93,7 @@ Rust 编写的 IPTV 智能网关（组播→HTTP，splice 半零拷贝）。现�
   `tasks/*.md` 新条目与 `tasks/docs/文档更新日志.md` 记录同样写全日期+时间。
 - 变更描述从简：描述 / 变更内容 / 测试情况（CI 通过 + 必要验证）。
 - **本地编译门禁（红线）**：由 `tools/wsl-agent.mjs` 监视 HEAD，**本地提交后**（插件默认 `--auto-on commit`，可改 push/manual）或 push 后**自动**执行 `sync → cargo check`；
-  进产物的改动再按配置 `build <arch>`，**工具改动只门禁不出包**，**纯文档直接跳过**（判定口径见 §6 推送前置）；
+  进产物的改动再跑 `test`、按配置 `build <arch>`，**工具改动只到 check、不出包**，**纯文档直接跳过**（判定口径见 §6 推送前置）；
   门禁红（exit≠0）必须当轮修完再继续，不得带着未验证的改动推进。CI 只作二道门禁（tag / 手动 dispatch 触发，省 Actions 额度）。
   启动：`node tools/wsl-agent.mjs --port 18080 --auto --auto-arch mipsel`（仅绑 127.0.0.1 + token）；
   查看/读错：面板 `http://127.0.0.1:18080/?token=…`、`GET /status|/errors|/tail?n=200|/artifacts`、`POST /watch {on,arch}`。
@@ -110,4 +111,4 @@ Rust 编写的 IPTV 智能网关（组播→HTTP，splice 半零拷贝）。现�
 
 ---
 
-> 最后更新：2026-09-12 20:24
+> 最后更新：2026-09-12 22:40
