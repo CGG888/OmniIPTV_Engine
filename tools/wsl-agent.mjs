@@ -903,6 +903,9 @@ a{color:#60a5fa}.badge{border-radius:4px;padding:1px 6px;font-size:12px}
 .h5{max-height:calc(var(--head-h) + var(--row-h) * 5)}
 .errs{height:calc(var(--err-h) * 5);max-height:calc(var(--err-h) * 5);overflow:auto;overscroll-behavior:contain} /* 错误日志固定 5 行 */
 .errs.ten{height:calc(var(--err-h) * 10);max-height:calc(var(--err-h) * 10)} /* 固定 10 行；必须一并覆盖基类的 max-height，否则被压回 5 行 */
+/* 按需高度：高度跟内容走，行数上限仍由上面的 max-height 封顶。
+   用于「按 commit 回查」的产物/错误明细 —— 一条记录也占满 5/10 行会留下大片空白。 */
+.errs.flow{height:auto}
 .err{height:var(--err-h);line-height:var(--err-h);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 .err b{color:#fca5a5;font-weight:700}
 .err .no{color:#475569;margin-right:6px}
@@ -944,8 +947,8 @@ button.busy:disabled{opacity:1}
 <colgroup><col style="width:11%"><col style="width:8%"><col style="width:9%"><col style="width:7%"><col style="width:7%"><col style="width:8%"><col></colgroup>
 <thead><tr><th>commit</th><th>状态</th><th>分类</th><th>错误</th><th>产物</th><th>推送</th><th>最近时间 / 标题</th></tr></thead><tbody></tbody></table></div>
 <div class="muted" id="cmtMeta">（暂无归档）</div>
-<div id="cmtArts" class="errs"></div>
-<div id="cmtErrs" class="errs ten"></div></div>
+<div id="cmtArts" class="errs flow"></div>
+<div id="cmtErrs" class="errs ten flow"></div></div>
 <div class="card"><b>错误汇总（最近一次）</b> <span class="muted">显示 10 行 · 滚轮查看其余</span>
 <div class="muted" id="errsMeta">（无）</div>
 <div id="errs" class="errs ten"></div></div>
