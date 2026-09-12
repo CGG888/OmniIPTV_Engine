@@ -21,7 +21,7 @@ import {
   workspaceKey, derivePort, agentPaths, readLock, pidAlive, checkTrust, spawnSpec, TUNING, TUNING_KEYS,
   agentScriptOf, BUNDLED_AGENT, controlAccess,
   configFileOf, readJsonFile, writeJsonFile, normalizeConfig, migrateConfig, CONFIG_VERSION,
-  DEFAULT_ACCEPT_CHECKS, DEFAULT_DEPLOY_HINT, DEFAULT_GH_PROXY, DEFAULT_GH_MIRROR,
+  DEFAULT_ACCEPT_CHECKS, DEFAULT_DEPLOY_HINT, DEFAULT_GH_PROXY, DEFAULT_GH_MIRROR, DEFAULT_GH_CRED_HELPER,
   ensureToken, workspaceReadiness,
 } from './host-core.js';
 
@@ -36,7 +36,7 @@ export function apply(ctx, config = {}) {
   const repoOfPlugin = decodeURIComponent(new URL('../../../', import.meta.url).pathname.replace(/^\/([A-Za-z]:)/, '$1'));
   /** **顶层全局策略**：这些字段只存一份（设置页顶层），但 agent 是启动时读 argv 的，
    *  所以每条工作区记录里存一份"生效副本"，spawnSpec 用它派生。改值 → 服务重启（见 applyConfig）。 */
-  const GLOBALS = ['acceptChecks', 'deployHint', 'gateTest', 'ghMode', 'ghProxy', 'ghMirror', 'ghWslProxy', ...TUNING_KEYS];
+  const GLOBALS = ['acceptChecks', 'deployHint', 'gateTest', 'ghMode', 'ghProxy', 'ghMirror', 'ghWslProxy', 'ghCreds', 'ghCredHelper', ...TUNING_KEYS];
   const globalsOf = (c) => Object.fromEntries(GLOBALS.map((f) => [f, c[f]]));
   const defaults = {
     // 默认值 = "没设置过"时的行为：**不自动跑、不出包**。要出包必须显式勾架构。
@@ -46,6 +46,8 @@ export function apply(ctx, config = {}) {
     acceptChecks: DEFAULT_ACCEPT_CHECKS, deployHint: DEFAULT_DEPLOY_HINT, gateTest: 'product',
     // GitHub 访问通道（面板可改；保存后重启该工作区服务生效）
     ghMode: 'auto', ghProxy: DEFAULT_GH_PROXY, ghMirror: DEFAULT_GH_MIRROR, ghWslProxy: false,
+    // 推送凭据：按仓库的 {source, ref} 表（**只有引用，没有 token 真值**）+ 绑定写到哪个后端
+    ghCreds: {}, ghCredHelper: DEFAULT_GH_CRED_HELPER,
   };
   // 配置优先级：**面板保存过的值 > profile 里 config 写的值 > 内置默认**。
   // 也就是"打开插件就能设置"，不必去手改 cordis.patch.yml（用户明确要的）。

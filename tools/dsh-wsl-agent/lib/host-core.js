@@ -187,6 +187,39 @@ export const DEFAULT_GH_MIRROR = 'https://gh-proxy.org/';
 /** http(s) 绝对地址校验（代理/镜像地址都要过这一关）。 */
 export const isHttpUrl = (v) => /^https?:\/\/[^\s]+$/i.test(String(v || ''));
 
+// --- GitHub 推送凭据（**按仓库**）-------------------------------------------
+/** 凭据来源：auto（默认解析顺序）/ env:<变量> / file:<路径> / manager（Windows 凭据管理器 = DPAPI）/ store（明文文件）。 */
+export const GH_CRED_SOURCES = ['auto', 'env', 'file', 'manager', 'store'];
+/** 新绑定写到哪个后端（agent 侧 `--gh-cred-helper`）。 */
+export const GH_CRED_HELPERS = ['manager', 'store'];
+export const DEFAULT_GH_CRED_HELPER = 'manager';
+/** 仓库键：`host/owner/repo`（小写、去 `.git`）。**只用于展示与聚合**；真正写/查凭据时 agent 用远端**原样** path
+ *  —— git 的 path 匹配逐字符精确（大小写、`.git`、尾斜杠都影响命中，实测过）。 */
+export const REPO_KEY_RE = /^[a-z0-9][a-z0-9.-]*\/[a-z0-9._-]+\/[a-z0-9._-]+$/;
+export const normalizeRepoKey = (s) => String(s || '').trim()
+  .replace(/^https?:\/\//i, '').toLowerCase().replace(/\.git$/, '').replace(/^\/+|\/+$/g, '');
+/** 归一化"仓库 → {source, ref}"表：坏键/坏来源/坏引用**直接丢掉**（不抛错、不阻塞启动）。
+ *  ★ 表里**只有引用**（env 变量名 / 文件路径 / 后端名），**永远不含 token 真值** ——
+ *  这是硬要求：`GET /config` 会把配置回给浏览器。token 本体只在系统 git 凭据里。 */
+export function normalizeGhCreds(raw) {
+  const out = {};
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return out;
+  let n = 0;
+  for (const [k, v] of Object.entries(raw)) {
+    if (n >= 50) break;
+    const key = normalizeRepoKey(k);
+    if (!REPO_KEY_RE.test(key)) continue;
+    const src = String((v && v.source) || 'auto').toLowerCase();
+    if (!GH_CRED_SOURCES.includes(src)) continue;
+    const ref = String((v && v.ref) || '').trim();
+    if (ref.length > 512 || /[\r\n\0]/.test(ref)) continue;
+    if (src === 'env' && !/^[A-Za-z_][A-Za-z0-9_]*$/.test(ref)) continue;
+    out[key] = { source: src, ref };
+    n += 1;
+  }
+  return out;
+}
+
 /** 可调**运行参数**：与 acceptChecks/deployHint/gateTest 同一类（顶层全局策略，面板可改、保存后重启服务生效），
  *  只是取值是数字。以前它们只有命令行入口（`--max-parallel` 之类），用户要改就得去翻 profile/改启动脚本 ——
  *  这里给每个参数一份"旗标 + 默认 + 允许范围 + 面板文案"，设置页据此自动生成输入框，避免三处各写一遍。
@@ -216,7 +249,7 @@ export function clampTuning(key, v) {
 
 /** ctx.subprocess.spawn 的 spec。argv 直传、永不经过 shell。 */
 export function spawnSpec(spec) {
-  const { nodePath, script, repoRoot, port, token, wslRepo, auto, autoOn, autoRef, autoArch, acceptChecks, deployHint, gateTest, ghMode, ghProxy, ghMirror, ghWslProxy } = spec;
+  const { nodePath, script, repoRoot, port, token, wslRepo, auto, autoOn, autoRef, autoArch, acceptChecks, deployHint, gateTest, ghMode, ghProxy, ghMirror, ghWslProxy, ghCredHelper } = spec;
   const argv = [nodePath, script, '--win-repo', repoRoot, '--port', String(port), '--token', token];
   if (wslRepo) argv.push('--wsl-repo', wslRepo);
   // `auto` 必须**双向显式**：只写 `if (auto) push('--auto')` 时，auto=false 与"没表态"在 argv 里
@@ -239,6 +272,10 @@ export function spawnSpec(spec) {
   if (typeof ghProxy === 'string' && (ghProxy === '' || isHttpUrl(ghProxy))) argv.push('--gh-proxy', ghProxy);
   if (typeof ghMirror === 'string' && (ghMirror === '' || isHttpUrl(ghMirror))) argv.push('--gh-mirror', ghMirror);
   if (ghWslProxy === true) argv.push('--gh-wsl-proxy');
+  // 按仓库的推送凭据表：**只有引用**（token 本体在系统 git 凭据里），所以可以安全地进 argv
+  const creds = normalizeGhCreds(spec.ghCreds);
+  if (Object.keys(creds).length) argv.push('--gh-creds', JSON.stringify(creds));
+  if (GH_CRED_HELPERS.includes(spec.ghCredHelper)) argv.push('--gh-cred-helper', spec.ghCredHelper);
   // 可调运行参数：值合法就传，非法/缺省就不传（agent 自己用默认，保持手工起 agent 的老行为）
   for (const k of TUNING_KEYS) {
     const v = spec[k];
@@ -353,6 +390,9 @@ export function normalizeConfig(raw, defaults = {}) {
     ghMode: GH_MODES.includes(defaults.ghMode) ? defaults.ghMode : 'auto',
     ghProxy: typeof defaults.ghProxy === 'string' ? defaults.ghProxy : DEFAULT_GH_PROXY,
     ghMirror: typeof defaults.ghMirror === 'string' ? defaults.ghMirror : DEFAULT_GH_MIRROR,
+    // 推送凭据：按仓库的 {source, ref} 表 + 绑定写到哪个后端（**表里没有 token 真值**）
+    ghCreds: normalizeGhCreds(defaults.ghCreds),
+    ghCredHelper: GH_CRED_HELPERS.includes(defaults.ghCredHelper) ? defaults.ghCredHelper : DEFAULT_GH_CRED_HELPER,
     ghWslProxy: defaults.ghWslProxy === true,
     nodePath: String(defaults.nodePath || process.execPath),
     trustedHosts: Array.isArray(defaults.trustedHosts) ? [...defaults.trustedHosts] : [],
@@ -403,6 +443,9 @@ export function normalizeConfig(raw, defaults = {}) {
     else out.ghMirrorInvalid = true;
   }
   if (typeof raw.ghWslProxy === 'boolean') out.ghWslProxy = raw.ghWslProxy;
+  // 按仓库的推送凭据表（**只有引用**）：坏键/坏来源/坏引用逐个丢掉
+  if (raw.ghCreds !== undefined && raw.ghCreds !== null) out.ghCreds = normalizeGhCreds(raw.ghCreds);
+  if (GH_CRED_HELPERS.includes(raw.ghCredHelper)) out.ghCredHelper = raw.ghCredHelper;
   // 运行参数：**按"有没有给"判断**（不是真值）—— 0 是合法值（例如 keepArtifacts=0 表示不清理），
   // 用 `if (raw[k])` 会把 0 吃掉。越界/非数字一律 clamp 回范围。
   for (const k of TUNING_KEYS) if (raw[k] !== undefined && raw[k] !== null && raw[k] !== '') out[k] = clampTuning(k, raw[k]);

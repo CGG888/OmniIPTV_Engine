@@ -146,6 +146,36 @@ API 请求的 URL 根本不会套镜像前缀（`probe-net.mjs` 里用本地镜�
 直连不通时推送用现成参数：`git -c http.proxy=http://127.0.0.1:10808 -c https.proxy=http://127.0.0.1:10808 push github main`
 （`/net` 会把这段参数一并回给你）。
 
+## 推送凭据（**按仓库**）与 `POST /push`
+
+**token 从不在插件设置里填、也从不经过浏览器**：它存在**系统 git 凭据**里（Windows 凭据管理器 = DPAPI，或明文
+`%USERPROFILE%\.git-credentials`），插件只持有"引用 + 指纹"。
+
+| 设置项 | 旗标 | 默认 | 说明 |
+|---|---|---|---|
+| 按仓库的凭据表 | `--gh-creds` | `{}` | JSON：`{"github.com/owner/repo": {"source":"auto\|env\|file\|manager\|store", "ref":"变量名或路径"}}`。**只有引用，没有 token** |
+| 绑定写到 | `--gh-cred-helper` | `manager` | 新绑定写进哪个后端：`manager`（凭据管理器/DPAPI，推荐）或 `store`（明文文件） |
+| 凭据文件 | `--gh-cred-file` | `%USERPROFILE%\.git-credentials` | 明文 store 文件位置（读兜底 + `store` 后端写入） |
+
+**仓库键**用远端身份（`host/owner/repo`，小写、去 `.git`）——**不要另设别的地址**：凭据匹配必须与 `git push` 发出的
+`protocol/host/path` 一致。实测 git 的 path 匹配是**逐字符精确**的（大小写、`.git`、尾斜杠任一不同都命中不到），
+所以绑定时会一次写**多个变体**（远端原样 / 去 `.git` / 小写 / 小写去 `.git`），远端两种写法都能命中。
+
+**解析顺序**（fail-closed）：显式配置（env/file/manager/store）→ git 凭据链 → store 精确 path 条目 → `env:GITHUB_TOKEN` →
+store 的 host 级兜底（**仅当该 host 只有一条**时才用，并带告警）→ 都没有就明确拒绝。
+**同 host 有多条 host 级凭据时直接判 `ambiguous` 并拒绝**（本机现状就是 2 条）——拿错 token 会推到别的仓库去，
+这是选"按仓库"的核心收益。
+
+| 端点 | 说明 |
+|---|---|
+| `GET /tokens` | 每仓库的凭据状态：`{ok, repo, source, fp(sha256 前 8 位), warn}` + 明文 store 条目的 host/path/用户/指纹。**永不回真值**；`&force=1` 重新问一次 git，`&plain=1` 纯文本 |
+| `POST /token-bind` | **绑定 = 拉起 git 凭据**：`{repo?, repoRaw?, helper?}` → 跑 `git credential fill`（允许交互 → **GCM 弹原生窗口**让你登录/粘贴），成功后写到所选后端。本机命令行也可用 `{mode:"stdin", secret, username}`（值只进 git，不回显） |
+| `POST /token-clear` | `{repo?, repoRaw?, helper?}` → `git credential reject`（含各 path 变体） |
+| `POST /push` | `{ref?}` → **先过与 pre-push 钩子同一套判定**（不过就 409 + 原因），再 `git push github <ref>`：token 经一次性 0600 凭据文件传给 git，`finally` 删除；输出做凭据样式脱敏；成功/失败都写日志（日志里只有 repo/ref/指纹）。远端不是 https（如本地裸库）时不需要凭据 |
+
+**安全四条**：① 控制类路由默认**仅回环**（`allowLanControl=false` 时局域网连写都进不来）；② 不进 argv / 父进程 env / 日志 / 配置文件；
+③ `GET /config`、`/status`、SSE 只给**指纹**；④ 无凭据时 **fail-closed**，绝不复用别的仓库的 token。
+
 
 两点必须知道：
 
@@ -392,4 +422,4 @@ GitHub 的日志接口返回 zip（且匿名请求 403），agent 用 credential
 
 > 面板里「触发方式」的 ①/②/③ 就是对应这三种用法；上表把机制名换成了流程名，避免歧义。
 
-> 最后更新：2026-09-13 03:30
+> 最后更新：2026-09-13 04:00

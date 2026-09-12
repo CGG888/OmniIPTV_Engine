@@ -172,6 +172,33 @@ window.__ModuleLoader__.load({
           if (j && j.ok) { setPulse((n) => n + 1); loadList(); } // 立刻刷一拍，不必等下一个轮询周期
         } catch (e) { setActMsg('下发失败：' + (e && e.message ? e.message : e)); } finally { setBusy(''); }
       };
+      /** 通用 POST 动作（绑定/清除/推送都走它）：立即反馈 + 把服务端的原因原样显示。 */
+      const postAct = async (action, body, label) => {
+        setBusy(action);
+        setActMsg('已下发：' + (label || action) + '（等待确认…）');
+        try {
+          const r = await fetch(API + '/proxy/' + action + '?ws=' + encodeURIComponent(sel),
+            { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body || {}) });
+          const j = await r.json().catch(() => null);
+          const tok = j && j.token ? (j.token.fp ? '（指纹 ' + j.token.fp + '，来源 ' + (j.token.source || '—') + '）' : '') : '';
+          setActMsg(j && j.ok ? ('完成：' + (label || action) + tok)
+            : ('失败：' + ((j && j.error) || r.status) + (j && j.summary ? '｜' + j.summary : '')));
+          setPulse((n) => n + 1);
+        } catch (e) { setActMsg('失败：' + (e && e.message ? e.message : e)); } finally { setBusy(''); }
+      };
+      /** 「测试凭据」：让 agent 现问一次 git 凭据（结果只回指纹/来源/告警）。 */
+      const testTok = async () => {
+        if (!sel) return;
+        setBusy('testtok'); setActMsg('正在探测该仓库的推送凭据…');
+        try {
+          const r = await fetch(API + '/proxy/tokens?ws=' + encodeURIComponent(sel) + '&force=1', { headers: { accept: 'application/json' } });
+          const j = await r.json().catch(() => null);
+          const cur = j && j.currentRepo ? (j.tokens || []).find((x) => x.repo === j.currentRepo) : null;
+          setActMsg(cur ? ('仓库 ' + cur.repo + '：' + (cur.ok ? '已就绪 · 来源 ' + cur.source + ' · 指纹 ' + cur.fp : '未就绪：' + (cur.warn || '—')))
+            : ('探测失败：' + ((j && j.error) || r.status)));
+          setPulse((n) => n + 1);
+        } catch (e) { setActMsg('探测失败：' + (e && e.message ? e.message : e)); } finally { setBusy(''); }
+      };
       /** 「测试 GitHub 通道」：让 agent 现场把三条通道各打一枪、并逐个实测候选镜像节点。
        *  为什么放在插件侧而不是 agent 的页面里：agent 那个页面是**内嵌**的，布局尺寸被
        *  `check-wsl-page.mjs` / `measure-cmt-card.mjs` 钉住，加控件会牵动整块布局；
@@ -234,6 +261,7 @@ window.__ModuleLoader__.load({
               + ' · 无输出超时 ' + Math.round(((st.limits && st.limits.idleTimeoutMs) || 0) / 1000) + 's'
               + ' · 面板刷新 ' + Math.round(((st.limits && st.limits.refreshMs) || 0) / 1000) + 's') : null,
             st ? row('GitHub 通道', netLine(st.net)) : null,
+            st ? row('推送凭据', tokenLine(st.token)) : null,
             cur.startedAt ? row('启动于', fmtTime(cur.startedAt)) : null,
             (!cur.ready && cur.reason) ? React.createElement('div', { style: { color: '#fca5a5' } }, '不可启动：' + cur.reason)
               : (cur.lastError ? React.createElement('div', { style: { color: '#fca5a5' } }, '最后错误：' + cur.lastError) : null),
@@ -258,6 +286,15 @@ window.__ModuleLoader__.load({
             btnRow('④ 其他', [
               btn('打开完整面板', openFull, !cur.running),
               btn(busy === 'net' ? '测试中…' : '测试 GitHub 通道', () => testNet(), !!busy || !cur.running),
+              btn(busy === 'testtok' ? '探测中…' : '测试推送凭据', () => testTok(), !!busy || !cur.running),
+            ]),
+            // 推送与凭据（**按仓库**）：绑定 = 拉起 git 凭据（GCM 弹窗），token 从不经过浏览器
+            btnRow('⑥ 推送（按仓库的凭据）', [
+              btn(busy === 'token-bind' ? '绑定中…（在弹窗里操作）' : '绑定 git 凭据',
+                () => postAct('token-bind', { repo: (st && st.token && st.token.repo) || '' }, '绑定'), !!busy || !cur.running),
+              btn('清除凭据', () => postAct('token-clear', { repo: (st && st.token && st.token.repo) || '' }, '清除'), !!busy || !cur.running),
+              btn(busy === 'push' ? '推送中…' : '推送到 GitHub',
+                () => postAct('push', { ref: (st && st.watch && st.watch.ref) || 'github/main' }, '推送'), !!busy || !cur.running),
             ]),
             btnRow('⑤ 实体机验收', [
               btn(busy === 'acc' ? '处理中…' : '去完整面板验收', async () => {
@@ -338,7 +375,16 @@ window.__ModuleLoader__.load({
       proxy: 'proxy（只走本地代理）',
       mirror: 'mirror（镜像只服务公开下载；API 仍走直连/代理）',
     };
-    /** 状态卡上的一行：当前生效通道 + 参数（不探测，只在 /status 有 net 时显示）。 */
+    /** 状态卡上的一行：**按仓库**的推送凭据（只显示来源/指纹，绝不显示真值）。 */
+    const tokenLine = (n) => {
+      if (!n || !n.repo) return '—（读不到 github 远端）';
+      if (n.ok === null) return n.repo + ' · 未探测（点「测试凭据」或「绑定」）';
+      const src = n.source ? ' · 来源 ' + n.source : '';
+      const fp = n.fp ? ' · 指纹 ' + n.fp : '';
+      return n.repo + (n.ok ? ' · 已就绪' + src + fp : ' · **未就绪**' + (n.warn ? '：' + n.warn : ''))
+        + (n.credHelper ? '（绑定后端 ' + n.credHelper + '）' : '');
+    };
+
     const netLine = (n) => {
       if (!n) return '—';
       const ch = n.apiChannel === 'proxy' ? '本地代理' : n.apiChannel === 'direct' ? '直连' : n.apiChannel === 'mirror' ? '镜像' : '未探测';
@@ -416,6 +462,21 @@ window.__ModuleLoader__.load({
       };
 
       const box = { background: '#0b1526', color: '#e2e8f0', border: '1px solid #334155', borderRadius: 4, padding: '3px 6px' };
+      // ---- 按仓库的推送凭据表（**只有引用**：token 本体在系统 git 凭据里）----
+      const [newRepo, setNewRepo] = React.useState('');
+      const setCred = (repo, p) => patch({ ghCreds: Object.assign({}, cfg.ghCreds, { [repo]: Object.assign({ source: 'auto', ref: '' }, (cfg.ghCreds || {})[repo], p) }) });
+      const delCred = (repo) => {
+        const next = Object.assign({}, cfg.ghCreds);
+        delete next[repo];
+        patch({ ghCreds: next });
+      };
+      const addCred = () => {
+        const key = String(newRepo || '').trim().toLowerCase().replace(/^https?:\/\//, '').replace(/\.git$/, '').replace(/^\/+|\/+$/g, '');
+        if (!/^[a-z0-9][a-z0-9.-]*\/[a-z0-9._-]+\/[a-z0-9._-]+$/.test(key)) { setMsg('仓库键要写成 host/owner/repo（小写），例如 github.com/cgg888/omniiptv_engine'); return; }
+        setCred(key, { source: 'auto', ref: '' });
+        setNewRepo('');
+        setMsg('已加行（还要点「保存」）：' + key);
+      };
       const input = (label, value, onChange, ph, width) => React.createElement('label', { style: { display: 'block', margin: '6px 0' } },
         React.createElement('span', { style: { color: '#94a3b8', display: 'inline-block', minWidth: 132 } }, label),
         React.createElement('input', { value: value == null ? '' : value, placeholder: ph || '', onChange: (e) => onChange(e.target.value),
@@ -508,6 +569,32 @@ window.__ModuleLoader__.load({
               '代理地址不是 http(s) 绝对地址，已落回默认值（' + NET_DEFAULTS.ghProxy + '）') : null,
             cfg.ghMirrorInvalid ? React.createElement('div', { style: { color: '#fca5a5', margin: '0 0 6px 132px' } },
               '镜像地址不是 http(s) 绝对地址，已落回默认值（' + NET_DEFAULTS.ghMirror + '）') : null,
+            // ---- 推送凭据（**按仓库**）：这里只配"来源 + 引用"，token 本体在系统 git 凭据里 ----
+            React.createElement('div', { style: { color: '#94a3b8', marginTop: 10 } },
+              '推送凭据（按仓库；token **不在这里填** —— 它存在系统 git 凭据里，用状态卡的「绑定 git 凭据」拉起 git/GCM 去设置）'),
+            Object.entries(cfg.ghCreds || {}).map(([repo, v]) => React.createElement('div', { key: repo },
+              React.createElement('div', { style: { color: '#cbd5e1', margin: '6px 0 0 132px' } }, repo),
+              select('　来源', (v && v.source) || 'auto', [
+                ['auto', 'auto（默认顺序：git 凭据 → store → env）'],
+                ['manager', 'manager（Windows 凭据管理器 / DPAPI）'],
+                ['store', 'store（明文 .git-credentials）'],
+                ['env', 'env：读环境变量'],
+                ['file', 'file：读一行秘密文件'],
+              ], (x) => setCred(repo, { source: x })),
+              input('　引用', (v && v.ref) || '', (x) => setCred(repo, { ref: x }),
+                'source=env 填变量名；source=file 填文件路径；auto/manager/store 留空', 400),
+              React.createElement('div', { style: { margin: '0 0 4px 132px' } },
+                btn('移除此仓库', () => delCred(repo))))),
+            React.createElement('div', { style: { margin: '6px 0 2px 132px' } },
+              input('新增仓库', newRepo, setNewRepo, 'host/owner/repo（小写；例：github.com/cgg888/omniiptv_engine）', 400),
+              btn('加一行', addCred)),
+            React.createElement('div', { style: { color: '#64748b', margin: '0 0 6px 132px' } },
+              '仓库键请用**小写**（展示与聚合用）；真正写/查凭据时 agent 用远端**原样** path，'
+              + '并在绑定时同时写「原样 / 去 .git / 小写 / 小写去 .git」几个变体，所以远端写法不同也能命中。'),
+            select('绑定写到', cfg.ghCredHelper || 'manager', [
+              ['manager', 'manager：Windows 凭据管理器（DPAPI 加密，推荐）'],
+              ['store', 'store：明文 %USERPROFILE%\\.git-credentials'],
+            ], (v) => patch({ ghCredHelper: v })),
             React.createElement('div', { style: { color: '#94a3b8', marginTop: 10 } },
               '运行参数（可调；保存后自动重启该工作区的服务以生效）'),
             tuningOf(cfg).map((f) => React.createElement('div', { key: f.key },

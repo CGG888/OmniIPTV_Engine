@@ -46,7 +46,7 @@ import { createServer, request as httpRequest } from 'node:http';
 import { request as httpsRequest, Agent as HttpsAgent } from 'node:https';
 import { connect as netConnect } from 'node:net';
 import { connect as tlsConnect } from 'node:tls';
-import { randomBytes } from 'node:crypto';
+import { randomBytes, createHash } from 'node:crypto';
 import { appendFileSync, createWriteStream, existsSync, mkdirSync, readFileSync, readdirSync, renameSync, rmSync, statfsSync, statSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { userInfo, homedir } from 'node:os';
@@ -910,6 +910,317 @@ const wslProxyEnv = () => (GH_WSL_PROXY && GH_PROXY
   ? { http_proxy: GH_PROXY, https_proxy: GH_PROXY, HTTP_PROXY: GH_PROXY, HTTPS_PROXY: GH_PROXY }
   : {});
 
+// --- GitHub 推送凭据（**按仓库**）----------------------------------------------
+// 用户口径（2026-09-13）：① 来源 = **系统 git 凭据**；② 推送由本插件执行；③ 粒度 = **按仓库**。
+// 键 = `host/owner/repo`（小写、去 `.git`）；凭据只存在**系统 git 凭据**里（Windows 凭据管理器 = DPAPI，
+// 或明文 `%USERPROFILE%\.git-credentials`），本插件**不另存一份、也不经由浏览器明文传递**。
+// 实测（GCM 2.9，假 host）：`credential approve/fill/reject` 带 `path=` + `useHttpPath=true` 时**按仓库隔离**
+// （同 host 不同 path 互不可见）；不带 path 就退化成 host 级（同 host 多仓库时"先出现的赢"）。
+/** 每仓库的显式配置（插件下发，**只有来源+引用，没有秘密**）：
+ *  `{ "github.com/owner/repo": { source: 'auto'|'env'|'file'|'manager'|'store', ref: '' } }` */
+const GH_CREDS = (() => {
+  const raw = argSetOf('--gh-creds');
+  if (!raw) return {};
+  try { const j = JSON.parse(raw); return j && typeof j === 'object' ? j : {}; } catch { return {}; }
+})();
+/** 明文 store 文件（默认就是 git 自己那个）。**首选不是它** —— 先问 git，可能命中 DPAPI 的 manager。 */
+const GH_CRED_FILE = String(argSetOf('--gh-cred-file')
+  ?? process.env.WSL_AGENT_GH_CRED_FILE ?? join(process.env.USERPROFILE || homedir(), '.git-credentials'));
+/** 新绑定写哪个 helper：`manager`（Windows 凭据管理器，DPAPI，默认）或 `store`（明文文件）。 */
+const GH_CRED_HELPER = String(argSetOf('--gh-cred-helper') ?? process.env.WSL_AGENT_GH_CRED_HELPER ?? 'manager').toLowerCase();
+const normRepo = (s) => String(s || '').trim().replace(/^https?:\/\//i, '').toLowerCase().replace(/\.git$/, '').replace(/^\/+|\/+$/g, '');
+/** 远端**原样**的 `host/owner/repo[.git]`（保留大小写与 `.git`）—— git 的 path 匹配逐字符精确，
+ *  所以"写/查"必须用远端自己的写法；规范化键只用于展示与聚合。 */
+const rawRepoOf = (s) => String(s || '').trim().replace(/^https?:\/\//i, '').replace(/^\/+|\/+$/g, '');
+/** 绑定时要写的 path 变体：原样 / 去 .git / 小写 / 小写去 .git（最多 4 条，同 token）。
+ *  这样远端写成 `CGG888/OmniIPTV_Engine.git` 或 `cgg888/omniiptv_engine` 都能命中。 */
+function repoPathVariants(rawKey, key) {
+  const raw = rawRepoOf(rawKey || key);
+  const slash = raw.indexOf('/');
+  const rawPath = slash < 0 ? '' : raw.slice(slash + 1);
+  const kSlash = String(key || '').indexOf('/');
+  const normPath = kSlash < 0 ? '' : String(key).slice(kSlash + 1);
+  return [...new Set([rawPath, rawPath.replace(/\.git$/i, ''), normPath, normPath.replace(/\.git$/i, '')].filter(Boolean))];
+}
+const tokenFp = (t) => createHash('sha256').update(String(t)).digest('hex').slice(0, 8);
+/** 脱敏：推送/错误输出里绝不允许出现凭据样式。`extra` 是本次实际用到的 token（保险起见按值替换）。 */
+function redactSecrets(s, extra = []) {
+  let t = String(s);
+  for (const v of extra) if (typeof v === 'string' && v.length >= 8) t = t.split(v).join('***');
+  return t
+    .replace(/(https?:\/\/)[^:@/\s]+:[^@\s]+@/gi, '$1***@')
+    .replace(/\bgh[pousr]_[A-Za-z0-9]{16,}\b/g, '***')
+    .replace(/\bgithub_pat_[A-Za-z0-9_]{16,}\b/g, '***');
+}
+/** 当前工作区 `github` 远端对应的仓库键（读不到返回 ''）。 */
+function currentRepoKey() {
+  const web = remoteWebUrl();
+  if (!web || !/github\.com/i.test(web)) return '';
+  return normRepo(web);
+}
+/** 同上的**原样**形式（保留大小写与 `.git`）—— 写/查凭据用它，展示与聚合用规范化键。 */
+function currentRepoRaw() {
+  const web = remoteWebUrl();
+  if (!web || !/github\.com/i.test(web)) return '';
+  return rawRepoOf(web);
+}
+/** 明文 store 里的条目（只用于兜底/诊断）。 */
+function gitCredEntries(file = GH_CRED_FILE) {
+  const out = [];
+  let text = '';
+  try { text = existsSync(file) ? readFileSync(file, 'utf8') : ''; } catch { return out; }
+  for (const line of text.split('\n')) {
+    const s = line.trim();
+    if (!s) continue;
+    const m = /^(https?):\/\/([^:@/]+):([^@]*)@(.+)$/.exec(s);
+    if (!m) continue;
+    const rest = m[4];
+    const slash = rest.indexOf('/');
+    const host = (slash < 0 ? rest : rest.slice(0, slash)).toLowerCase();
+    const path = slash < 0 ? '' : normRepo(rest.slice(slash + 1));
+    out.push({ protocol: m[1], host, path, username: m[2], password: m[3] });
+  }
+  return out;
+}
+/** 读一个"只有一行秘密"的文件（`--gh-creds` 的 `file:` 来源用）。 */
+function readSecretFile(p) {
+  try {
+    const t = readFileSync(String(p), 'utf8').split('\n').map((x) => x.trim()).find(Boolean) || '';
+    return t.length > 4 ? t : '';
+  } catch { return ''; }
+}
+/** 问 git 要该仓库的凭据（`credential fill`）。**不弹窗**（`GIT_TERMINAL_PROMPT=0`），异步 + 超时。
+ *  `helper` 为空 = 走配置里的完整 helper 链（manager → store …），这正是"按仓库"由 git 自己判的地方。 */
+function gitCredFill(repoKey, { helper = '', timeoutMs = 8000, rawKey = '' } = {}) {
+  const key = normRepo(repoKey);
+  const raw = rawRepoOf(rawKey || key);
+  const host = key.split('/')[0];
+  const slash = raw.indexOf('/');
+  // ★ 用远端**原样**的 path 问（git 的 path 匹配逐字符精确；小写化会命中不到 GCM/store 里的条目）
+  const ownerRepo = slash < 0 ? '' : raw.slice(slash + 1);
+  const lines = ['protocol=https', `host=${host}`];
+  if (ownerRepo) lines.push(`path=${ownerRepo}`);
+  const args = ['-c', `credential.useHttpPath=${ownerRepo ? 'true' : 'false'}`];
+  if (helper) args.push('-c', 'credential.helper=', '-c', `credential.helper=${helper}`);
+  args.push('credential', 'fill');
+  return new Promise((resolve) => {
+    let child;
+    try {
+      child = spawn('git', args, {
+        windowsHide: true,
+        env: Object.assign({}, process.env, { GIT_TERMINAL_PROMPT: '0', GCM_INTERACTIVE: 'never' }),
+      });
+    } catch (e) { return resolve({ ok: false, why: redactSecrets(String(e.message)) }); }
+    let out = '', err = '';
+    const timer = setTimeout(() => { try { child.kill(); } catch { /* 忽略 */ } }, timeoutMs);
+    const done = (r) => { clearTimeout(timer); resolve(r); };
+    child.stdout.on('data', (b) => (out += String(b)));
+    child.stderr.on('data', (b) => (err += String(b)));
+    child.on('error', (e) => done({ ok: false, why: redactSecrets(String(e.message)) }));
+    child.on('close', (code) => {
+      const pw = /^password=(.*)$/m.exec(out);
+      const user = /^username=(.*)$/m.exec(out);
+      if (code === 0 && pw && pw[1].trim()) return done({ ok: true, token: pw[1].trim(), username: user ? user[1].trim() : '' });
+      const last = String(err).trim().split('\n').filter(Boolean).pop() || `exit=${code}`;
+      done({ ok: false, why: redactSecrets(last) });
+    });
+    try { child.stdin.end(lines.join('\n') + '\n\n'); } catch { /* 忽略 */ }
+  });
+}
+/** 按仓库解析推送凭据。**fail-closed**：没有该仓库的条目时绝不回落到别的仓库。
+ *  顺序：显式配置（env/file/manager/store）→ git 凭据链 → store 精确 path → env → store host-only（带 warn）→ 失败。 */
+const tokenCache = new Map(); // repo → { at, v }
+const TOKEN_TTL_MS = 30000;
+async function resolveRepoToken(repoKey, force = false, rawKey = '') {
+  const key = normRepo(repoKey);
+  if (!key) return { ok: false, repo: '', source: '', fp: '', warn: '读不到 git 的 github 远端地址', token: '' };
+  const raw = rawRepoOf(rawKey || key);
+  const hit = tokenCache.get(key);
+  if (!force && hit && Date.now() - hit.at < TOKEN_TTL_MS) return hit.v;
+  const [host, ...rest] = key.split('/');
+  const ownerRepo = rest.join('/');
+  const cfg = GH_CREDS[key] || {};
+  const want = String(cfg.source || 'auto').toLowerCase();
+  const ref = String(cfg.ref || '');
+  const stamp = () => new Date().toLocaleString('zh-CN', { hour12: false });
+  const wrap = (ok, source, token, warn = '') => ({ ok, repo: key, source, fp: token ? tokenFp(token) : '', warn, token: ok ? token : '', at: stamp() });
+  const finish = (v) => { tokenCache.set(key, { at: Date.now(), v }); return v; };
+  if (want === 'env' && ref) {
+    const t = (process.env[ref] || '').trim();
+    return finish(t ? wrap(true, 'env:' + ref, t) : wrap(false, 'env:' + ref, '', `环境变量 ${ref} 为空`));
+  }
+  if (want === 'file' && ref) {
+    const t = readSecretFile(ref);
+    return finish(t ? wrap(true, 'file', t) : wrap(false, 'file', '', `读不到凭据文件 ${ref}`));
+  }
+  if (want === 'manager' || want === 'store') {
+    const r = await gitCredFill(key, { helper: want, rawKey: raw });
+    return finish(r.ok ? wrap(true, want, r.token) : wrap(false, want, '', r.why));
+  }
+  // auto：先问 git（可能命中 DPAPI 的 manager）→ store 精确条目 → env → store host-only 兜底
+  const viaGit = await gitCredFill(key, { rawKey: raw });
+  if (viaGit.ok) return finish(wrap(true, 'git-credential', viaGit.token));
+  const entries = gitCredEntries();
+  const exact = entries.find((e) => e.host === host && e.path && e.path === ownerRepo);
+  if (exact) return finish(wrap(true, 'store-path', exact.password));
+  const envTok = (process.env.GITHUB_TOKEN || process.env.GH_TOKEN || '').trim();
+  if (envTok) return finish(wrap(true, 'env', envTok));
+  const hostOnly = entries.filter((e) => e.host === host && !e.path);
+  // ★ host 级兜底只在**没有歧义**时可用：该 host 只有一条 host 级凭据 → 用它等同于 git 自己的行为。
+  //   多条（现实中就有：`gho_…` 与 `github_pat_…`）→ **必须 fail-closed**：拿错 token 会推到别的仓库去。
+  if (hostOnly.length === 1) {
+    return finish(wrap(true, 'store-host', hostOnly[0].password,
+      `按 host 兜底（${host} 只有这一条 host 级凭据）：建议在该仓库上「绑定」一条带 path 的凭据，避免日后加仓库时串用`));
+  }
+  if (hostOnly.length > 1) {
+    return finish(wrap(false, 'ambiguous', '',
+      `${host} 上有 ${hostOnly.length} 条 host 级凭据（指纹 ${hostOnly.map((e) => tokenFp(e.password)).join(' / ')}），`
+      + `无法确定哪条属于 ${key}：请在该仓库上「绑定」一条**按仓库**的凭据`));
+  }
+  return finish(wrap(false, 'none', '', `没有 ${key} 的可用凭据：点「绑定」（拉起 git 凭据），或命令行执行 git credential approve`));
+}
+/** 直接读写 store 文件（格式：每行 `proto://user:pass@host[/path]`）。
+ *  ★ 为什么不走 `-c credential.helper=store --file=<路径>`：**helper 值会被 git 按空格切分**，
+ *  而本仓库路径里就有空格（`D:\github\OmniIPTV Engine\…`）→ 路径被切碎、写不进去（实测踩到）。
+ *  store 文件格式是一行一条，直接改比"绕过 git 的字符串解析"更可靠。 */
+function storeCredEdit(repoKey, username, secret, remove = false, rawKey = '') {
+  const key = normRepo(repoKey);
+  const [host] = key.split('/');
+  const variants = repoPathVariants(rawKey || key, key);
+  const targets = new Set([host, ...(variants.length ? variants : ['']).map((p) => `${host}/${p.toLowerCase().replace(/\.git$/, '')}`)]);
+  let lines = [];
+  try { lines = (existsSync(GH_CRED_FILE) ? readFileSync(GH_CRED_FILE, 'utf8') : '').split('\n'); } catch { lines = []; }
+  const kept = lines.filter((line) => {
+    const s = line.trim();
+    if (!s) return false;
+    const m = /^(https?):\/\/([^:@/]+):([^@]*)@(.+)$/.exec(s);
+    if (!m) return true; // 非标准行原样保留（历史上就有几条）
+    const rest2 = m[4];
+    const slash = rest2.indexOf('/');
+    const h = (slash < 0 ? rest2 : rest2.slice(0, slash)).toLowerCase();
+    const p = slash < 0 ? '' : rest2.slice(slash + 1).replace(/\.git$/i, '').toLowerCase();
+    return !targets.has(p ? `${h}/${p}` : h);
+  });
+  const added = variants.length ? variants : [''];
+  if (!remove) for (const p of added) kept.push(`https://${username || 'git'}:${secret}@${host}${p ? '/' + p : ''}`);
+  try {
+    const out = kept.filter(Boolean).join('\n');
+    const tmp = `${GH_CRED_FILE}.tmp-wsl-agent`;
+    writeFileSync(tmp, out ? out + '\n' : '', { encoding: 'utf8' });
+    renameSync(tmp, GH_CRED_FILE);
+  } catch (e) { return { ok: false, why: `写 store 文件失败：${redactSecrets(String(e.message), [secret])}`, wrote: 0 }; }
+  return { ok: true, why: '', wrote: remove ? 0 : added.length };
+}
+/** 把一条**按仓库**凭据写进目标后端（`manager` = Windows 凭据管理器/DPAPI；`store` = 明文文件）。
+ *  ★ 写**两个 path 变体**（远端原样 + 去 `.git`）：git 的 path 匹配逐字符精确（大小写/`.git`/尾斜杠都影响命中）。 */
+function gitCredWrite(repoKey, username, secret, helper, kind = 'approve', rawKey = '') {
+  if (helper === 'store') return Promise.resolve(storeCredEdit(repoKey, username, secret, kind === 'reject', rawKey));
+  const key = normRepo(repoKey);
+  const [host] = key.split('/');
+  const variants = repoPathVariants(rawKey || key, key);
+  const one = (path) => new Promise((resolve) => {
+    const lines = ['protocol=https', `host=${host}`];
+    if (path) lines.push(`path=${path}`);
+    lines.push(`username=${username || 'git'}`, `password=${secret}`, '');
+    const args = ['-c', `credential.useHttpPath=${path ? 'true' : 'false'}`, '-c', 'credential.helper=', '-c', 'credential.helper=manager', 'credential', kind];
+    let child;
+    try { child = spawn('git', args, { windowsHide: true, env: Object.assign({}, process.env, { GIT_TERMINAL_PROMPT: '0' }) }); }
+    catch (e) { return resolve({ ok: false, why: redactSecrets(String(e.message), [secret]) }); }
+    let err = '';
+    const timer = setTimeout(() => { try { child.kill(); } catch { /* 忽略 */ } }, 15000);
+    child.stderr.on('data', (b) => (err += String(b)));
+    child.on('close', (code) => {
+      clearTimeout(timer);
+      resolve(code === 0 ? { ok: true } : { ok: false, why: redactSecrets(String(err).trim().split('\n').filter(Boolean).pop() || `exit=${code}`, [secret]) });
+    });
+    child.on('error', (e) => { clearTimeout(timer); resolve({ ok: false, why: redactSecrets(String(e.message), [secret]) }); });
+    try { child.stdin.end(lines.join('\n') + '\n'); } catch { /* 忽略 */ }
+  });
+  const targets = variants.length ? variants : [''];
+  return targets.reduce((p, path) => p.then((acc) => one(path).then((r) => ({
+    ok: acc.ok && r.ok, why: [acc.why, r.ok ? '' : r.why].filter(Boolean).join('；'), wrote: acc.wrote + (r.ok ? 1 : 0),
+  }))), Promise.resolve({ ok: true, why: '', wrote: 0 }));
+}
+/** 清除某仓库的凭据（同样写全变体）。 */
+const gitCredClear = (repoKey, helper, rawKey = '') => gitCredWrite(repoKey, 'git', '', helper, 'reject', rawKey);
+/** **拉起 git 凭据**（GCM 弹原生窗口 / 终端提示），最长等 timeoutMs；成功后把结果写到目标后端。
+ *  ★ 这是"绑定"的唯一入口（用户口径 ①）：token 由 git 自己收，**从不经过浏览器/本插件的 HTTP 面**。 */
+function gitCredInteractive(repoKey, helper, rawKey = '', timeoutMs = 180000) {
+  const key = normRepo(repoKey);
+  const raw = rawRepoOf(rawKey || key);
+  const host = key.split('/')[0];
+  const slash = raw.indexOf('/');
+  const ownerRepo = slash < 0 ? '' : raw.slice(slash + 1);
+  const lines = ['protocol=https', `host=${host}`];
+  if (ownerRepo) lines.push(`path=${ownerRepo}`);
+  // 用**完整 helper 链**触发提示（GCM 会弹窗；store 不提示，git 自己会问终端/askpass）
+  const args = ['-c', 'credential.useHttpPath=true', 'credential', 'fill'];
+  return new Promise((resolve) => {
+    let child;
+    try {
+      // windowsHide:false —— 有些 helper 需要控制台；GCM 自己是 GUI 窗口，不受影响
+      child = spawn('git', args, { windowsHide: false, env: Object.assign({}, process.env, { GIT_TERMINAL_PROMPT: '1', GCM_INTERACTIVE: 'auto' }) });
+    } catch (e) { return resolve({ ok: false, why: redactSecrets(String(e.message)) }); }
+    let out = '', err = '';
+    let settled = false;
+    const finish = (v) => { if (!settled) { settled = true; clearTimeout(timer); resolve(v); } };
+    const timer = setTimeout(() => { try { child.kill(); } catch { /* 忽略 */ } finish({ ok: false, why: `等待绑定超时（${Math.round(timeoutMs / 1000)}s）` }); }, timeoutMs);
+    child.stdout.on('data', (b) => (out += String(b)));
+    child.stderr.on('data', (b) => (err += String(b)));
+    child.on('error', (e) => finish({ ok: false, why: redactSecrets(String(e.message)) }));
+    child.on('close', (code) => {
+      const pw = /^password=(.*)$/m.exec(out);
+      const user = /^username=(.*)$/m.exec(out);
+      if (code !== 0 || !pw || !pw[1].trim()) {
+        return finish({ ok: false, why: redactSecrets(String(err).trim().split('\n').filter(Boolean).pop() || `exit=${code}`) });
+      }
+      const secret = pw[1].trim();
+      gitCredWrite(key, user ? user[1].trim() : 'git', secret, helper, 'approve', raw).then((r) => {
+        finish(r.ok ? { ok: true, approved: true } : { ok: false, why: r.why });
+      });
+    });
+    try { child.stdin.end(lines.join('\n') + '\n\n'); } catch { /* 忽略 */ }
+  });
+}
+/** 跑一次 git（异步 + 超时），返回 {code,out,err}。 */
+function runGit(args, timeoutMs = 180000) {
+  return new Promise((resolve) => {
+    let child;
+    try { child = spawn('git', args, { windowsHide: true, env: Object.assign({}, process.env, { GIT_TERMINAL_PROMPT: '0' }) }); }
+    catch (e) { return resolve({ code: -1, out: '', err: String(e.message) }); }
+    let out = '', err = '';
+    const timer = setTimeout(() => { try { child.kill(); } catch { /* 忽略 */ } }, timeoutMs);
+    child.stdout.on('data', (b) => (out += String(b)));
+    child.stderr.on('data', (b) => (err += String(b)));
+    child.on('close', (code) => { clearTimeout(timer); resolve({ code, out, err }); });
+    child.on('error', (e) => { clearTimeout(timer); resolve({ code: -1, out, err: String(e.message) }); });
+  });
+}
+/** 对外只给"能不能用 + 指纹"，绝不带真值。 */
+const stripToken = (v) => ({ ok: v.ok, repo: v.repo, source: v.source, fp: v.fp, warn: v.warn, at: v.at });
+
+/** 同步读缓存（`/status` 用，**绝不在状态广播里 spawn git**）；没探测过返回 ok:null。 */
+function tokenSummary(repoKey) {  const key = normRepo(repoKey);
+  const hit = key ? tokenCache.get(key) : null;
+  const v = hit ? hit.v : null;
+  return {
+    repo: key, ok: v ? v.ok : null, source: (v && v.source) || '', fp: (v && v.fp) || '',
+    warn: (v && v.warn) || (v ? '' : '未探测（打开面板或 GET /tokens 会探测一次）'), at: (v && v.at) || '',
+    configured: !!GH_CREDS[key], credHelper: GH_CRED_HELPER,
+  };
+}
+
+/** `/tokens` 的纯文本视图（给人/AI 读；**只有指纹**）。 */
+const tokenText = (v) => [
+  `GitHub 推送凭据（${v.at}）· 后端=${v.credHelper} · store 文件=${v.credFile}`,
+  `当前工作区仓库：${v.currentRepo || '（读不到 github 远端）'}`,
+  ...v.tokens.map((t) => `${t.ok ? '✓' : '✗'} ${t.repo}：来源=${t.source || '—'} 指纹=${t.fp || '—'}${t.warn ? ' ← ' + t.warn : ''}`),
+  ...(v.storeEntries.length ? ['明文 store 条目（host / path / 用户 / 指纹）：',
+    ...v.storeEntries.map((e) => `  ${e.host}/${e.path || '（host 级）'} · ${e.username} · ${e.fp}`)] : []),
+  `口径：${v.hint}`,
+  '',
+].join('\n');
+
 // --- GitHub 自动化链接（走认证 API 拿"真实 run 链接"）-------------------------
 // 网页链接只能拼出 `/commit/<sha>` 这种通用页；"CI 跑了哪一次、结果如何"必须问 API。
 // 本仓库是**私有**库，所以：① 链接必须用**全 40 位 sha**（缩写 + 子路径在私有库下解析不了）；
@@ -1280,6 +1591,17 @@ async function doctorInfo(force = false) {
   if (GH_WSL_PROXY && GH_PROXY) {
     checks.push({ id: 'gh-wsl-proxy', ok: true, detail: `门禁命令内 export http(s)_proxy=${GH_PROXY}（cargo/rustup/SDK 下载也走代理）` });
   }
+  // 推送凭据（**按仓库**）：只报来源/指纹，绝不报真值
+  {
+    const repo = currentRepoKey();
+    const t = repo ? await resolveRepoToken(repo, false, currentRepoRaw()) : null;
+    checks.push(t ? {
+      id: 'gh-token',
+      ok: !!t.ok,
+      detail: `${t.repo}：来源=${t.source || '—'} 指纹=${t.fp || '—'}（后端 ${GH_CRED_HELPER}）${t.warn ? '｜' + t.warn : ''}`,
+      hint: `在该仓库上「绑定」（拉起 git 凭据）或执行：printf 'protocol=https\\nhost=<host>\\npath=<owner/repo.git>\\n\\n' | git -c credential.useHttpPath=true credential approve`,
+    } : { id: 'gh-token', ok: false, detail: '读不到 git 的 github 远端地址', hint: 'git remote get-url github' });
+  }
   const v = { ok: checks.every((c) => c.ok), at: new Date().toLocaleString('zh-CN', { hour12: false }), checks };
   doctorCache = { at: Date.now(), v };
   return v;
@@ -1538,6 +1860,8 @@ function status() {
     watch: { on: watch.on, mode: watch.mode, arch: watch.arch, ref: watch.ref, lastBuiltSha: watch.lastBuiltSha, lastAutoSha: watch.lastAutoSha, lastAutoAt: watch.lastAutoAt, intervalMs: AUTO_POLL_MS },
     // GitHub 访问通道：只回**缓存**的结论（状态每 10s 广播，绝不能在这里打网络）。现场实测走 `/net`。
     net: netSummary(),
+    // 推送凭据（按仓库）：只回**缓存**的指纹/来源，绝不在状态广播里 spawn git
+    token: tokenSummary(currentRepoKey()),
   };
 }
 
@@ -3571,6 +3895,32 @@ const server = createServer(async (req, res) => {
     if (url.searchParams.get('plain')) return send(200, 'text/plain; charset=utf-8', netText(n));
     return json(200, n);
   }
+  // 按仓库的**推送凭据**状态（键 = host/owner/repo）。**只回指纹，永不回真值**。
+  // `&force=1` = 重新问一次 git（会 spawn git，所以是显式动作）；`&repo=<host/owner/repo>` = 追加探测某个仓库。
+  if (url.pathname === '/tokens') {
+    const repos = new Set(Object.keys(GH_CREDS));
+    const cur = currentRepoKey();
+    if (cur) repos.add(cur);
+    const only = url.searchParams.get('repo');
+    if (only) repos.add(normRepo(only));
+    const force = url.searchParams.get('force') === '1';
+    const tokens = [];
+    // 当前工作区的仓库用**远端原样** path 去查/写（git 的 path 匹配逐字符精确）；其它行用键本身
+    const rawOf = (k) => (k === cur ? (currentRepoRaw() || k) : k);
+    for (const r of repos) {
+      const v = await resolveRepoToken(r, force, rawOf(r));
+      tokens.push({ ok: v.ok, repo: v.repo, source: v.source, fp: v.fp, warn: v.warn, at: v.at });
+    }
+    const v = {
+      at: new Date().toLocaleString('zh-CN', { hour12: false }),
+      credHelper: GH_CRED_HELPER, credFile: GH_CRED_FILE, currentRepo: cur, tokens,
+      // 诊断用：明文 store 里有哪些条目（只有 host/path/用户名/指纹，**没有秘密**）
+      storeEntries: gitCredEntries().map((e) => ({ host: e.host, path: e.path, username: e.username, fp: tokenFp(e.password) })),
+      hint: 'token 只存在系统 git 凭据里；这里只回指纹。绑定请在面板点「绑定」（拉起 git 凭据）',
+    };
+    if (url.searchParams.get('plain')) return send(200, 'text/plain; charset=utf-8', tokenText(v));
+    return json(200, v);
+  }
   if (url.pathname === '/release/preflight') {
     const r = releasePreflight(url.searchParams.get('tag'));
     if (url.searchParams.get('plain')) return send(200, 'text/plain; charset=utf-8', releaseText(r));
@@ -3728,6 +4078,89 @@ const server = createServer(async (req, res) => {
       await refreshArtifactsCoalesced(true);
       broadcastStatus();
       return json(200, { ok: true, scope, deleted: doneLocal, deletedRemote: doneRemote, missing });
+    }
+    // ---- 推送凭据（按仓库）--------------------------------------------------
+    // 「绑定」= 拉起 git 凭据（用户口径 ①）：token 由 git/GCM 自己收，本插件只等结果 + 算指纹。
+    if (act === 'token-bind') {
+      const rawRepo = rawRepoOf(payload.repoRaw || payload.repo || currentRepoRaw());
+      const repo = normRepo(rawRepo);
+      if (!repo) return json(400, { ok: false, error: '需要 repo（host/owner/repo），或先让工作区有 github 远端' });
+      const helper = ['manager', 'store'].includes(String(payload.helper || '')) ? String(payload.helper) : GH_CRED_HELPER;
+      const mode = String(payload.mode || 'interactive');
+      if (mode === 'stdin') {
+        // 供本机命令行/脚本用（不在浏览器里用）：直接把值交给目标后端，随后只留指纹
+        const secret = String(payload.secret || '');
+        if (secret.length < 8) return json(400, { ok: false, error: 'secret 太短（至少 8 个字符）' });
+        const w = await gitCredWrite(repo, String(payload.username || 'git'), secret, helper, 'approve', rawRepo);
+        tokenCache.delete(repo);
+        const st = stripToken(await resolveRepoToken(repo, true, rawRepo));
+        return json(w.ok ? 200 : 500, { ok: w.ok, mode, helper, repo, wrote: w.wrote, error: w.why || '', token: st });
+      }
+      const r = await gitCredInteractive(repo, helper, rawRepo);
+      tokenCache.delete(repo);
+      const st = stripToken(await resolveRepoToken(repo, true, rawRepo));
+      push(`[凭据] ${repo} 绑定${r.ok && st.ok ? '成功' : '未完成'}（后端 ${helper}${st.fp ? '，指纹 ' + st.fp : ''}）`, r.ok && st.ok ? 'ok' : 'warn');
+      broadcastStatus();
+      return json(r.ok && st.ok ? 200 : 500, { ok: r.ok && st.ok, mode: 'interactive', helper, repo, error: r.why || '', token: st });
+    }
+    if (act === 'token-clear') {
+      const rawRepo = rawRepoOf(payload.repoRaw || payload.repo || currentRepoRaw());
+      const repo = normRepo(rawRepo);
+      if (!repo) return json(400, { ok: false, error: '需要 repo（host/owner/repo）' });
+      const helper = ['manager', 'store'].includes(String(payload.helper || '')) ? String(payload.helper) : GH_CRED_HELPER;
+      const r = await gitCredClear(repo, helper, rawRepo);
+      tokenCache.delete(repo);
+      const st = stripToken(await resolveRepoToken(repo, true, rawRepo));
+      push(`[凭据] ${repo} 已清除（后端 ${helper}，清掉 ${r.wrote} 条）`, r.ok ? 'ok' : 'warn');
+      broadcastStatus();
+      return json(r.ok ? 200 : 500, { ok: r.ok, helper, repo, cleared: r.wrote, error: r.why || '', token: st });
+    }
+    // ---- 推送：先过与 pre-push 钩子**同一套**判定，再由本插件执行 `git push` --------------
+    if (act === 'push') {
+      const ref = String(payload.ref || watch.ref || 'github/main');
+      let remote = '';
+      try { remote = execFileSync('git', ['-C', WIN_REPO, 'remote', 'get-url', REMOTE_NAME], { encoding: 'utf8' }).trim(); } catch { remote = ''; }
+      if (!remote) return json(400, { ok: false, error: `读不到远端 ${REMOTE_NAME}` });
+      const isHttp = /^https?:\/\//i.test(remote);
+      const verdict = pushReadinessRange(watch.ref, 'HEAD');
+      if (!verdict.ok) {
+        return json(409, { ok: false, blocked: true, ref, error: verdict.reason, range: verdict.range });
+      }
+      const repo = isHttp ? currentRepoKey() : '';
+      let token = '';
+      if (isHttp) {
+        const r = await resolveRepoToken(repo, false, currentRepoRaw());
+        if (!r.ok) {
+          return json(400, {
+            ok: false, ref, repo,
+            error: `该仓库没有可用推送凭据（${repo}）：${r.warn || '未配置'}`,
+            token: stripToken(r),
+          });
+        }
+        token = r.token;
+      }
+      const tmp = join(dirname(TOKEN_FILE), `push-cred-${process.pid}-${Date.now()}`);
+      const t0 = Date.now();
+      let res = { code: -1, out: '', err: '' };
+      try {
+        if (isHttp) writeFileSync(tmp, `https://git:${token}@${repo.split('/')[0]}\n`, { encoding: 'utf8', mode: 0o600 });
+        const args = ['-C', WIN_REPO];
+        if (isHttp) args.push('-c', 'credential.helper=', '-c', `credential.helper=store --file=${tmp}`, '-c', 'credential.useHttpPath=true');
+        args.push('push', REMOTE_NAME, ref);
+        res = await runGit(args, 180000);
+      } finally {
+        try { rmSync(tmp, { force: true }); } catch { /* 忽略 */ }
+      }
+      const secs = Math.round((Date.now() - t0) / 1000);
+      const summary = redactSecrets(String(res.err || res.out).trim().split('\n').filter(Boolean).slice(-3).join(' | '), [token]);
+      push(`[推送] ${res.code === 0 ? '成功' : '失败'} → ${REMOTE_NAME} ${ref}（${secs}s）${res.code === 0 ? '' : '：' + summary}`, res.code === 0 ? 'ok' : 'error');
+      pushedCache.at = 0; // 让"已推送"立刻反映（否则要等 5s 缓存过期）
+      broadcastStatus();
+      return json(res.code === 0 ? 200 : 500, {
+        ok: res.code === 0, ref, repo, seconds: secs,
+        token: isHttp ? { ok: true, repo, fp: tokenFp(token) } : { ok: null, repo: '', note: '远端不是 https，无需凭据' },
+        summary,
+      });
     }
     // stop 必须走 killCurrentJob：它是**控制动作**，既不能受 runAction 的 `if (current)` 守卫
     // 阻挡（那会让停止按钮形同虚设），也不该在 history 里记一条 PASS 挤掉真实构建结果。

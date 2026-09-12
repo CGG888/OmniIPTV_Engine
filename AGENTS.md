@@ -138,6 +138,12 @@ Rust 编写的 IPTV 智能网关（组播→HTTP，splice 半零拷贝）。现�
   直连慢或被墙时可走本地代理（CONNECT 隧道）或公共镜像；实测口径见插件 README 与 `GET /net`（面板「测试 GitHub 通道」）。
   **红线**：带 token 的 API **只走直连/本地代理，永不经过公共镜像**（实测镜像会剥掉 `Authorization` 并改用它自己的 token，
   私有库经镜像必然 404）；镜像只用于公开下载，跨 host 重定向一律剥掉 `Authorization`。
+  **推送凭据（按仓库，2026-09-13）**：粒度 = **仓库**（`host/owner/repo`，不要另设地址 —— 匹配必须与 `git push` 的
+  `protocol/host/path` 一致，实测 git 的 path 匹配逐字符精确）；来源 = **系统 git 凭据**（Windows 凭据管理器/DPAPI 或
+  `%USERPROFILE%\.git-credentials`）；**绑定 = 拉起 git 凭据**（`POST /token-bind` → GCM 原生窗口），
+  **推送由本插件执行**（`POST /push`，先过与 pre-push 同一套判定，再 `git push github <ref>`，token 经一次性 0600 文件、`finally` 删）。
+  **红线**：token **永不经过浏览器/`/config`/`/status`/SSE/日志/argv/父进程 env**，对外只给**指纹**（`sha256` 前 8 位）；
+  无凭据或**同 host 有多条 host 级凭据（歧义）**时必须 **fail-closed**，绝不拿别的仓库的 token 去推。
   **本机 Windows 是 1809（17763）→ 只能 WSL1**：编译须限并发（脚本内已 `CARGO_BUILD_JOBS=4`，WSL1 高并发写文件会随机 ENOENT）。
 
 ## 8. 常见陷阱速记（细节以 docs 为准）
@@ -152,4 +158,4 @@ Rust 编写的 IPTV 智能网关（组播→HTTP，splice 半零拷贝）。现�
 
 ---
 
-> 最后更新：2026-09-13 03:30
+> 最后更新：2026-09-13 04:00
