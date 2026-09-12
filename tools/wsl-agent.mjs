@@ -31,7 +31,7 @@
 //   wsl-agent.lock            单实例锁（pid 存活则拒绝启动；--force 接管）
 //
 // 用法：node tools/wsl-agent.mjs [--port 18080] [--token xxx] [--distro Ubuntu]
-//   [--auto|--no-auto] [--auto-arch mipsel] [--auto-interval ms]
+//   [--auto|--no-auto] [--auto-arch mipsel] [--auto-interval ms] [--auto-ref github/main]
 //   [--job-timeout s] [--idle-timeout s] [--kill-grace s]        （0 = 关闭）
 //   [--log-max-mb n] [--log-keep-lines n] [--log-flush-ms ms] [--replay-lines n]
 //   [--state-file p] [--lock-file p] [--no-lock] [--force]
@@ -79,13 +79,25 @@ const REPLAY_LINES = numOf('--replay-lines', process.env.WSL_AGENT_REPLAY_LINES 
 const STREAM_TIMEOUT_MS = numOf('--artifact-timeout', process.env.WSL_AGENT_ARTIFACT_TIMEOUT || 120) * 1000;
 const STATE_VERSION = 1;
 
-// 自动构建（推送即触发）：--auto / WSL_AGENT_AUTO=1 打开，--no-auto 关。
-// **CLI 优先于状态文件**：只有 CLI/ENV 都没表态时，才从上次落盘的状态恢复开关与架构。
+// 自动构建门禁：--auto / WSL_AGENT_AUTO=1 打开，--no-auto 关。
+// **触发条件是"远端跟踪引用前进了"，不是"HEAD 变了"** —— 改文件、本地 commit 都不该惊动门禁，
+// 只有真 push 上去（push 成功会推进 refs/remotes/<remote>/<branch>）才跑。
+// **CLI 优先于状态文件**：只有 CLI/ENV 都没表态时，才从上次落盘的状态恢复开关/架构/ref。
+const DEFAULT_AUTO_REF = 'github/main';
 const AUTO_ENV = process.env.WSL_AGENT_AUTO === '1' ? true : process.env.WSL_AGENT_AUTO === '0' ? false : null;
 const AUTO_FLAG = hasFlag('--auto') ? true : hasFlag('--no-auto') ? false : AUTO_ENV;
 const AUTO_ARCH_ARG = argOf('--auto-arch', process.env.WSL_AGENT_AUTO_ARCH || null);
+const AUTO_REF_ARG = argOf('--auto-ref', process.env.WSL_AGENT_AUTO_REF || null);
 const AUTO_POLL_MS = numOf('--auto-interval', process.env.WSL_AGENT_AUTO_INTERVAL || 15000);
-const watch = { on: AUTO_FLAG === true, arch: AUTO_ARCH_ARG || '', lastSha: '', lastAutoSha: '', lastAutoAt: '' };
+const watch = {
+  on: AUTO_FLAG === true,
+  arch: AUTO_ARCH_ARG || '',
+  ref: AUTO_REF_ARG || DEFAULT_AUTO_REF,
+  lastBuiltSha: '', // 已经门禁过的远端提交（落盘，重启不重复构建）
+  lastAutoSha: '',
+  lastAutoAt: '',
+  warnedSha: '', // 只用于"远端动了但本地不在其上"的去重告警，不落盘
+};
 
 const ARCHES = ['amd64', 'arm64', 'armv7', 'mipsel'];
 const TEST_SKIPS = [
@@ -174,6 +186,18 @@ function commitInfo() {
     return { sha, subject, branch };
   } catch (err) {
     return { sha: '?', subject: `git 读取失败：${String(err.message).split('\n')[0]}`, branch: '?' };
+  }
+}
+
+/** 解析一个 ref 到 commit sha；解析不到（例如远端跟踪引用还没建立）返回 null。
+ *  **不能看输出判断成败**：`git rev-parse <不存在的 ref>` 会把 ref 名原样打到 stdout
+ *  并以非 0 退出（实测），所以只认异常与形状校验。 */
+function gitRev(ref) {
+  try {
+    const out = execFileSync('git', ['-C', WIN_REPO, 'rev-parse', '--verify', '--quiet', `${ref}^{commit}`], { encoding: 'utf8' }).trim();
+    return /^[0-9a-f]{40}$/.test(out) ? out : null;
+  } catch {
+    return null;
   }
 }
 
@@ -282,7 +306,7 @@ function status() {
     running: runningInfo(),
     lastJob: history[history.length - 1] || null,
     history: history.slice(-HISTORY_MAX),
-    watch: { on: watch.on, arch: watch.arch, lastAutoSha: watch.lastAutoSha, lastAutoAt: watch.lastAutoAt, intervalMs: AUTO_POLL_MS },
+    watch: { on: watch.on, arch: watch.arch, ref: watch.ref, lastBuiltSha: watch.lastBuiltSha, lastAutoSha: watch.lastAutoSha, lastAutoAt: watch.lastAutoAt, intervalMs: AUTO_POLL_MS },
   };
 }
 
@@ -432,19 +456,35 @@ function killCurrentJob(why, kind = 'stopped') {
   return { ok: true, stopped: true, id: live.id, action: live.action, why };
 }
 
-/** 自动构建循环：HEAD 变了就 sync → check（→ build <arch>），一条命令串起来保证顺序。 */
+/** 自动门禁循环：**只在远端跟踪引用前进、且本地正处在该提交上**时跑
+ *  sync → check（→ build <arch>）。改文件、本地 commit 都不触发（那是刻意的：
+ *  迭代插件时不该每提交一次就整轮编译）。 */
 function autoTick() {
   if (!watch.on || current) return;
-  let sha = '?';
-  try {
-    sha = execFileSync('git', ['-C', WIN_REPO, 'rev-parse', 'HEAD'], { encoding: 'utf8' }).trim();
-  } catch {
+  const ref = watch.ref;
+  const remoteSha = gitRev(ref);
+  if (!remoteSha) {
+    // 只告警一次，避免每 15s 刷屏
+    if (watch.warnedSha !== `unresolved:${ref}`) {
+      watch.warnedSha = `unresolved:${ref}`;
+      push(`[自动] 解析不到 ${ref}：门禁不会触发。先 git fetch，或用 --auto-ref 指定正确的远端引用（如 origin/main）`, 'warn');
+    }
     return;
   }
-  if (!watch.lastSha) { watch.lastSha = sha; return; } // 首次只记录，不触发
-  if (sha === watch.lastSha) return;
-  watch.lastSha = sha;
-  watch.lastAutoSha = sha.slice(0, 7);
+  if (remoteSha === watch.lastBuiltSha) return; // 这个远端提交已经门禁过
+  const headSha = gitRev('HEAD');
+  if (headSha !== remoteSha) {
+    // 远端前进了但本地不在那个提交上（比如只是 fetch 到别人的提交，或本地还有未推的改动）。
+    // 门禁测的是"你推上去的那个提交"，所以这里跳过；等你切到/pull 到该提交后会自动补跑。
+    if (watch.warnedSha !== remoteSha) {
+      watch.warnedSha = remoteSha;
+      const short = (s) => (s ? s.slice(0, 7) : '?');
+      push(`[自动] 跳过：${ref} 已到 ${short(remoteSha)}，但本地 HEAD 在 ${short(headSha)}（门禁只测你推上去的提交；切到/pull 到该提交后会自动触发）`, 'warn');
+    }
+    return;
+  }
+  watch.lastBuiltSha = remoteSha;
+  watch.lastAutoSha = remoteSha.slice(0, 7);
   watch.lastAutoAt = new Date().toLocaleString('zh-CN', { hour12: false });
   saveState();
   const steps = [SHELL.sync, SHELL.check];
@@ -456,7 +496,7 @@ function autoTick() {
     push('[自动] 管线构造异常，已跳过本次自动触发（插件 bug，请用面板手动跑一次）', 'error');
     return;
   }
-  push(`[自动] 检测到新提交 ${watch.lastAutoSha} → 触发 ${watch.arch ? `sync → check → build ${watch.arch}` : 'sync → check'}（推送即构建门禁）`, 'ok');
+  push(`[自动] ${ref} 前进到 ${watch.lastAutoSha} → 触发 ${watch.arch ? `sync → check → build ${watch.arch}` : 'sync → check'}（推送即构建门禁）`, 'ok');
   runAction(`auto(${watch.lastAutoSha})${watch.arch ? ` build ${watch.arch}` : ''}`, pipeline, { ARCH: watch.arch });
 }
 
@@ -604,6 +644,8 @@ function loadState() {
       // CLI/ENV 明确表过态的，不该被状态文件覆盖
       if (AUTO_FLAG === null && typeof w.on === 'boolean') watch.on = w.on;
       if (!AUTO_ARCH_ARG && typeof w.arch === 'string' && (w.arch === '' || ARCHES.includes(w.arch))) watch.arch = w.arch;
+      if (!AUTO_REF_ARG && typeof w.ref === 'string' && w.ref) watch.ref = w.ref;
+      if (typeof w.lastBuiltSha === 'string') watch.lastBuiltSha = w.lastBuiltSha;
       if (typeof w.lastAutoSha === 'string') watch.lastAutoSha = w.lastAutoSha;
       if (typeof w.lastAutoAt === 'string') watch.lastAutoAt = w.lastAutoAt;
     }
@@ -631,7 +673,7 @@ function writeState() {
     savedAt: new Date().toISOString(),
     jobSeq,
     history: history.slice(-HISTORY_MAX).map(jobForState),
-    watch: { on: watch.on, arch: watch.arch, lastAutoSha: watch.lastAutoSha, lastAutoAt: watch.lastAutoAt },
+    watch: { on: watch.on, arch: watch.arch, ref: watch.ref, lastBuiltSha: watch.lastBuiltSha, lastAutoSha: watch.lastAutoSha, lastAutoAt: watch.lastAutoAt },
   };
   try {
     mkdirSync(dirname(STATE_FILE), { recursive: true });
@@ -842,8 +884,9 @@ function renderStatus(s) {
     + ' · 下载无进展 <b>' + fmtLimit(s.limits && s.limits.streamTimeoutMs) + '</b>'
     + ' · 历史 ' + ((s.limits && s.limits.historyMax) || '-') + ' 条 · 日志 ' + (s.limits && s.limits.logMaxBytes ? fmt(s.limits.logMaxBytes) : '不轮转') + '<br>'
     + '自动构建门禁：<b class="' + (s.watch && s.watch.on ? 'ok' : 'muted') + '">' + (s.watch && s.watch.on ? '开' : '关') + '</b>'
+    + (s.watch && s.watch.on ? ' · 触发＝<b>' + esc(s.watch.ref || '-') + '</b> 前进（即 push 后，本地 commit/改文件不触发）' : '')
     + (s.watch && s.watch.arch ? ' · 附加 ' + esc(s.watch.arch) : '')
-    + (s.watch && s.watch.lastAutoSha ? ' · 上次自动 ' + esc(s.watch.lastAutoSha) + ' @ ' + esc(s.watch.lastAutoAt) : ' · 等待新提交');
+    + (s.watch && s.watch.lastAutoSha ? ' · 上次自动 ' + esc(s.watch.lastAutoSha) + ' @ ' + esc(s.watch.lastAutoAt) : (s.watch && s.watch.on ? ' · 尚未因 push 触发' : ''));
   applyRunning(s.running);
   renderHistory(s.running, lastHistory);
   lastJob = s.lastJob;
@@ -1032,9 +1075,20 @@ createServer(async (req, res) => {
   });
 }).listen(PORT, '127.0.0.1', () => {
   const c = commitInfo();
-  // git 不可用时不能把启动带崩：旧版这里是裸 execFileSync('git', …)，git 不在 PATH 就直接崩进程
-  try { watch.lastSha = execFileSync('git', ['-C', WIN_REPO, 'rev-parse', 'HEAD'], { encoding: 'utf8' }).trim(); }
-  catch { push('git rev-parse HEAD 失败：自动门禁基准未记录（首次 tick 只记录、不触发）', 'warn'); }
+  // 自动门禁的基准是**远端跟踪引用**。启动时**不补跑**历史提交：把远端当前提交标记为
+  // "已门禁过"（若状态文件里已有记录则沿用），这样重启不会平白触发一整轮编译。
+  const remoteNow = gitRev(watch.ref);
+  if (!remoteNow) {
+    push(`自动门禁已开，但解析不到 ${watch.ref} —— 先 git fetch，或用 --auto-ref 指定远端引用（如 origin/main）`, 'warn');
+  } else if (!watch.lastBuiltSha) {
+    if (gitRev('HEAD') === remoteNow) {
+      watch.lastBuiltSha = remoteNow;
+      saveState();
+      push(`自动门禁已开：基准 ${watch.ref}=${remoteNow.slice(0, 7)}（启动不补跑历史提交，之后只有 push 推进该引用才触发）`, 'ok');
+    } else {
+      push(`自动门禁已开：${watch.ref}=${remoteNow.slice(0, 7)} 与本地 HEAD 不一致，等 push 或切到该提交后再触发`, 'warn');
+    }
+  }
   setInterval(autoTick, Math.max(1000, AUTO_POLL_MS)).unref?.();
   refreshArtifacts();
   console.log('wsl-agent 已启动（仅本机 127.0.0.1）：');
