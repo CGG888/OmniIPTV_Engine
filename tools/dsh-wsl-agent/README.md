@@ -22,15 +22,24 @@ DSH 里 `dsh web` 挂载**一棵**插件树，整个 GUI（含全部对话）就
 
 ## 安装
 
-```powershell
-# 1) 装成本地 profile 层（file: 指向本目录）
-dsh plugin --profile web add file:"D:\github\OmniIPTV Engine\omni-iptv-engine\tools\dsh-wsl-agent"
+> **路径带空格时 `dsh plugin add file:` 会失败**：pnpm 在空格处切断 spec，报
+> `Could not install from "D:/github/OmniIPTV"`；`%20` 转义与 `link:` 都不行。本仓库路径
+> `D:\github\OmniIPTV Engine\...` 正好命中。实测可行的是先建一个**无空格的目录联接（junction）**：
 
-# 2) 新增 bundle 层改变了启动组合，需要重启一次 dsh web 才生效
-#    （之后只改本插件源码/补丁属 patchReload: live 范围，热重挂即可）
+```powershell
+$j = "$env:USERPROFILE\.dsh\plugin-src\dsh-wsl-agent"
+New-Item -ItemType Directory -Force -Path (Split-Path $j) | Out-Null
+if (Test-Path $j) { Remove-Item $j -Force -Recurse }
+New-Item -ItemType Junction -Path $j -Target "D:\github\OmniIPTV Engine\omni-iptv-engine\tools\dsh-wsl-agent" | Out-Null
+
+dsh plugin --profile web add "file:$($j -replace '\\','/')"
 ```
 
-装完在 **Settings → Plugins** 应能看到 `dsh-wsl-agent`，状态 `active`。
+- 实测**确实会把本包提升为 profile 层**：`dsh.profile.bundles` 追加 `dsh-wsl-agent`，`dependencies` 记成 `file:...`。
+- 源码仍改在仓库里（junction 指过去），**junction 不要删**。
+- 新增 bundle 层改变了启动组合，需重启一次 `dsh web`；之后改用户补丁是 `patchReload: live` 热重挂。
+
+装完在 **Settings → Plugins** 应能看到 `dsh-wsl-agent`。
 
 > 未验证项：`dsh plugin add file:<本地目录>` 之后 bundle 行的 `name` 能否解析到被链接的包。
 > 本包的**宿主半就是包根导出**（`exports["."]`），照 `@liustack/modlens` 的先例，这是能走通的形式。
@@ -42,9 +51,18 @@ dsh plugin --profile web add file:"D:\github\OmniIPTV Engine\omni-iptv-engine\to
       name: 'dsh-wsl-agent'
 ```
 
-## 配置
+## 设置（推荐：在面板里改）
 
-默认自动取**本插件所在仓库**作为一个工作区。要显式配置，在 profile 补丁里给插件的 `config`：
+打开左栏「WSL 门禁」→ 面板底部 **设置**，可改：自动门禁开关、`autoRef`、`autoArch`、
+`trustedHosts`、以及**工作区列表（增删）**。保存即生效（工作区增删会立即起停对应服务），
+**不用重启 `dsh web`**。
+
+配置优先级：**面板保存的值 > profile 里 config 写的值 > 内置默认**。
+落盘位置：`$DSH_HOME/wsl-agent.json`（不在仓库里，随 DSH 状态一起走）。
+
+## 配置（YAML，仍支持）
+
+也可以继续在 profile 补丁里给插件的 `config` 写默认值（面板没保存过时生效）：
 
 ```yaml
 - insert:
@@ -81,6 +99,8 @@ dsh plugin --profile web add file:"D:\github\OmniIPTV Engine\omni-iptv-engine\to
 | 路由 | 说明 |
 |---|---|
 | `GET  /wsl-agent/list` | 工作区列表 + 运行状态（**不含 token**） |
+| `GET  /wsl-agent/config` | 当前配置 + 落盘路径 |
+| `POST /wsl-agent/config` | 保存配置并立即生效（写 `$DSH_HOME/wsl-agent.json`） |
 | `POST /wsl-agent/start` | `{key}` → 派生并托管 |
 | `POST /wsl-agent/stop` | `{key}` → 停托管实例；外部实例也一并停 |
 | `POST /wsl-agent/restart` | `{key}` |
