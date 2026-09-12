@@ -36,7 +36,7 @@
 //   **不给 --port 就按工作区路径派生**（同一工作区固定，占用时自动顺延；显式给了则不顺延）
 //   **不给 --token 就持久化到 <repo>/.tmp/wsl-agent-token**，这样 URL 跨重启不变
 //   [--token-file p] [--host 恒为 127.0.0.1]
-//   [--auto|--no-auto] [--auto-on push|commit|manual] [--auto-arch mipsel] [--auto-interval ms] [--auto-ref github/main]
+//   [--auto|--no-auto] [--auto-on push|commit|manual]（缺省 push）[--auto-arch mipsel]（**给空串 = 只门禁不出包**）[--auto-interval ms] [--auto-ref github/main]
 //   [--job-timeout s] [--idle-timeout s] [--kill-grace s]        （0 = 关闭）
 //   [--log-max-mb n] [--log-keep-lines n] [--log-flush-ms ms] [--replay-lines n]
 //   [--state-file p] [--lock-file p] [--no-lock] [--force]
@@ -124,17 +124,26 @@ const STATE_VERSION = 1;
 // **CLI 优先于状态文件**：只有 CLI/ENV 都没表态时，才从上次落盘的状态恢复开关/架构/ref。
 const DEFAULT_AUTO_REF = 'github/main';
 const AUTO_MODES = ['push', 'commit', 'manual'];
-// 本地门禁没写附加架构时的兜底架构（本地全流程要出包，必须有架构）
+// 门禁在"**从没设置过**架构"时的兜底。只在没表过态时才用：显式留空 = 只门禁不出包。
 const DEFAULT_GATE_ARCH = argOf('--gate-arch', process.env.WSL_AGENT_GATE_ARCH || 'mipsel');
 /** 逗号分隔的架构列表 → 只保留已知架构。打错字不许静默变成一条坏命令。 */
 const KNOWN_ARCHES = ['amd64', 'arm64', 'armv7', 'mipsel'];
 const parseArchs = (v) => String(v || '').split(',').map((x) => x.trim()).filter((a) => KNOWN_ARCHES.includes(a));
+/** 取"允许显式留空"的参数：**参数出现即算表过态**，返回 null 才表示没出现。
+ *  argOf 的 `argv[i+1] ? … : fallback` 会把空串当假值吃掉，于是"一个架构都不勾"和
+ *  "从没配过架构"在实现里无法区分 —— 设置页写着"一个都不勾 = 只门禁不出包"却照样出包。 */
+const argSetOf = (name) => { const i = argv.indexOf(name); return i >= 0 ? (argv[i + 1] ?? '') : null; };
 const AUTO_ENV = process.env.WSL_AGENT_AUTO === '1' ? true : process.env.WSL_AGENT_AUTO === '0' ? false : null;
 const AUTO_FLAG = hasFlag('--auto') ? true : hasFlag('--no-auto') ? false : AUTO_ENV;
-const AUTO_ARCH_ARG = argOf('--auto-arch', process.env.WSL_AGENT_AUTO_ARCH || null);
+const AUTO_ARCH_RAW = argSetOf('--auto-arch');
+const AUTO_ARCH_SET = AUTO_ARCH_RAW !== null || typeof process.env.WSL_AGENT_AUTO_ARCH === 'string';
+const AUTO_ARCH_ARG = AUTO_ARCH_RAW !== null ? AUTO_ARCH_RAW : (process.env.WSL_AGENT_AUTO_ARCH ?? null);
 const AUTO_REF_ARG = argOf('--auto-ref', process.env.WSL_AGENT_AUTO_REF || null);
 const AUTO_MODE_ARG = argOf('--auto-on', process.env.WSL_AGENT_AUTO_ON || null);
 const AUTO_POLL_MS = numOf('--auto-interval', process.env.WSL_AGENT_AUTO_INTERVAL || 15000);
+/** 架构是否已被"明确表态"（命令行 / 环境 / 运行期 /watch / 状态文件恢复）。
+ *  只有 false 时才允许回落到 DEFAULT_GATE_ARCH。 */
+let archExplicit = AUTO_ARCH_SET;
 const watch = {
   on: AUTO_FLAG === true,
   mode: AUTO_MODES.includes(AUTO_MODE_ARG) ? AUTO_MODE_ARG : 'push',
@@ -553,18 +562,28 @@ function autoTick() {
   const pipeline = gatePipeline();
   if (!pipeline) return;
   push('[自动] ' + (watch.mode === 'push' ? ref + ' 前进到' : '本地 HEAD 到') + ' ' + watch.lastAutoSha + ' → 触发 ' + gateStepsLabel(), 'ok');
-  runAction('auto(' + watch.lastAutoSha + ')' + (watch.arch ? ' build ' + watch.arch : ''), pipeline, { ARCH: watch.arch });
+  // 任务名带上**完整步骤链**，别只写 build —— 否则"先门禁后出包"在历史表里看不出门禁跑过。
+  runAction('auto(' + watch.lastAutoSha + ') ' + gateStepsCompact(), pipeline, { ARCH: resolveArchs().join(',') });
 }
+
+/** 门禁要跑哪些架构。三种输入严格区分 —— 这是"一个都不勾 = 只门禁不出包"的实现基础：
+ *  · undefined —— 用当前设置：**表过态**就照它（可能是空 = 不出包），从没表过态才兜底 DEFAULT_GATE_ARCH；
+ *  · '' / []    —— 显式"不出包"，门禁只跑 sync → check；
+ *  · 'a,b'      —— 指定架构（未知架构被 parseArchs 过滤）。 */
+function resolveArchs(archsOverride) {
+  if (archsOverride !== undefined) return parseArchs(Array.isArray(archsOverride) ? archsOverride.join(',') : archsOverride);
+  if (archExplicit) return parseArchs(watch.arch);
+  return parseArchs(watch.arch || DEFAULT_GATE_ARCH);
+}
+/** 门禁的步骤序列。**任务名、日志、面板展示共用同一份** —— 早先日志写全了
+ *  `sync → check → build mipsel` 而任务名只写 `build mipsel`，于是"推送后自动门禁"
+ *  在历史表里看起来像"跳过门禁直接 build"。 */
+const gateSteps = (archsOverride) => ['sync', 'check'].concat(resolveArchs(archsOverride).map((a) => 'build ' + a));
 
 /** 门禁流水线：sync → check（→ build <arch>）。构造异常一律拒绝执行
  *  （曾出现 "NaN && cargo check …" → bash: NaN: command not found，exit 127）。 */
 function gatePipeline(archsOverride) {
-  // 本地门禁是【全流程】：sync → check → build。既然要求本地全过才推，
-  // 默认就必须带 build；没配附加架构时用 DEFAULT_GATE_ARCH 兜底。
-  const raw = archsOverride === undefined ? (watch.arch || DEFAULT_GATE_ARCH) : archsOverride;
-  const archs = parseArchs(Array.isArray(raw) ? raw.join(',') : raw);
-  const steps = [SHELL.sync, SHELL.check];
-  for (const a of archs) steps.push(buildCmd(a)); // 多架构串行：前一个失败后面不会跑
+  const steps = [SHELL.sync, SHELL.check].concat(resolveArchs(archsOverride).map(buildCmd)); // 多架构串行：前一个失败后面不会跑
   const pipeline = steps.filter((x) => typeof x === 'string' && x.trim() && x.trim() !== 'NaN').join(' && ');
   if (!pipeline || /(^|&&\s*)NaN(\s*&&|$)/.test(pipeline)) {
     push('[门禁] 管线构造异常，已跳过（插件 bug，请用面板手动跑一次）', 'error');
@@ -572,11 +591,9 @@ function gatePipeline(archsOverride) {
   }
   return pipeline;
 }
-const gateStepsLabel = (archsOverride) => {
-  const raw = archsOverride === undefined ? (watch.arch || DEFAULT_GATE_ARCH) : archsOverride;
-  const archs = parseArchs(Array.isArray(raw) ? raw.join(',') : raw);
-  return ['sync', 'check'].concat(archs.map((a) => 'build ' + a)).join(' → ');
-};
+const gateStepsLabel = (archsOverride) => gateSteps(archsOverride).join(' → ');
+/** 任务名用的紧凑写法（历史表的"动作"列很窄，带空格的长箭头链会被截掉）。 */
+const gateStepsCompact = (archsOverride) => gateSteps(archsOverride).join('→');
 // --- 产物 -----------------------------------------------------------------
 /** 列出 dist/ 产物。返回 Promise，调用方可 await（否则会读到上一次的旧数组）。 */
 function refreshArtifacts() {
@@ -798,7 +815,8 @@ function loadState() {
     if (w && typeof w === 'object') {
       // CLI/ENV 明确表过态的，不该被状态文件覆盖
       if (AUTO_FLAG === null && typeof w.on === 'boolean') watch.on = w.on;
-      if (!AUTO_ARCH_ARG && typeof w.arch === 'string' && (w.arch === '' || ARCHES.includes(w.arch))) watch.arch = w.arch;
+      // 状态文件里的架构只有在"命令行/环境没表过态"时才采纳；采纳即算表过态
+      if (!archExplicit && typeof w.arch === 'string' && (w.arch === '' || ARCHES.includes(w.arch))) { watch.arch = w.arch; archExplicit = true; }
       if (!AUTO_REF_ARG && typeof w.ref === 'string' && w.ref) watch.ref = w.ref;
       if (typeof w.lastBuiltSha === 'string') watch.lastBuiltSha = w.lastBuiltSha;
       if (typeof w.lastAutoSha === 'string') watch.lastAutoSha = w.lastAutoSha;
@@ -1250,8 +1268,9 @@ const server = createServer(async (req, res) => {
       if (typeof p.arch === 'string') {
         if (p.arch && !ARCHES.includes(p.arch)) return json(400, { ok: false, error: `arch 必须是 ${ARCHES.join('|')} 或空` });
         watch.arch = p.arch;
+        archExplicit = true; // 运行期改过就算表过态：留空就是"只门禁不出包"，不许再兜底
       }
-      push(`[自动] 监视器：${watch.on ? '开' : '关'}${watch.arch ? ` · 附加架构 ${watch.arch}` : ''}`);
+      push(`[自动] 监视器：${watch.on ? '开' : '关'}${watch.arch ? ` · 附加架构 ${watch.arch}` : ' · 不出包（只 sync → check）'}`);
       saveState();
       broadcastStatus();
       return json(200, { ok: true, ...status().watch });
@@ -1342,12 +1361,13 @@ const server = createServer(async (req, res) => {
     if (act === 'stop') return json(200, killCurrentJob('手动停止', 'stopped'));
     // 本地门禁：在当前 HEAD 上跑同一条流水线，**不需要 push**。
     // 主流程就是"先在本地跑通、再推"，所以这个入口是必需的。
+    // 出不出包按当前设置：架构留空 = 只 sync → check（不再兜底 mipsel）。
     if (act === 'gate') {
       const sha = gitRev('HEAD');
-      const arch = watch.arch || DEFAULT_GATE_ARCH; // 本地全流程总是带 build
-      const pipeline = gatePipeline(arch);
+      const archs = resolveArchs();
+      const pipeline = gatePipeline(archs);
       if (!pipeline) return json(500, { ok: false, error: '门禁管线构造失败，详见日志' });
-      const r = runAction('gate(' + (sha || '?').slice(0, 7) + ') build ' + arch, pipeline, { ARCH: watch.arch });
+      const r = runAction('gate(' + (sha || '?').slice(0, 7) + ') ' + gateStepsCompact(archs), pipeline, { ARCH: archs.join(',') });
       if (r.ok && sha) {
         // 工作树干净时把该提交记为"已门禁" → push 后不会为同一个提交再跑一遍（省一整轮编译）
         let clean = false;

@@ -118,10 +118,16 @@ export function checkTrust(req, trustedHosts = []) {
 export function spawnSpec({ nodePath, script, repoRoot, port, token, wslRepo, auto, autoOn, autoRef, autoArch }) {
   const argv = [nodePath, script, '--win-repo', repoRoot, '--port', String(port), '--token', token];
   if (wslRepo) argv.push('--wsl-repo', wslRepo);
-  if (auto) argv.push('--auto');
+  // `auto` 必须**双向显式**：只写 `if (auto) push('--auto')` 时，auto=false 与"没表态"在 argv 里
+  // 长得一样，agent 就会用它自己**状态文件**里残留的 on=true 覆盖插件的意思（实测：
+  // 面板显示"关"，agent 却还在 commit 后自动跑）。同理 `--auto-arch` 见下。
+  argv.push(auto ? '--auto' : '--no-auto');
   if (autoOn) argv.push('--auto-on', autoOn);
   if (autoRef) argv.push('--auto-ref', autoRef);
-  if (autoArch) argv.push('--auto-arch', autoArch);
+  // 必须按**类型**判断而不是真值：`autoArch: ''` 是"显式不出包"，与"没配置"是两回事。
+  // 原来写 `if (autoArch)` 会让空串被丢掉，agent 收不到 → 回落到自带兜底 mipsel → 照样出包，
+  // 于是设置页那句"一个都不勾 = 只门禁不出包"从来没生效过。
+  if (typeof autoArch === 'string') argv.push('--auto-arch', autoArch);
   return {
     argv,
     cwd: repoRoot,
@@ -185,17 +191,37 @@ export function writeJsonFile(file, value) {
   writeFileSync(file, `${JSON.stringify(value, null, 1)}\n`, 'utf8');
 }
 
-/** 把任意输入洗成可用配置。**坏输入不抛错**，退回默认 —— 面板保存错东西不该把插件带崩。 */
+/** 配置版本。落盘文件带版本号，才能对"旧默认值"做一次性迁移（见 migrateConfig）。 */
+export const CONFIG_VERSION = 2;
+
+/** v1 → v2：**只盖版本号，不替用户改值**。
+ *  一度想"把恰好等于旧默认（auto=开 / push / mipsel）的字段按新默认处理"，但文件里
+ *  "从没设置过"与"用户主动选的就是这个值"**无法区分** —— 用户刚在设置里显式勾了出包，
+ *  就会被静默改回去。宁可什么都不动：新默认只对**未设置的字段**和新安装生效，
+ *  已经保存过的值一律尊重；想让现有配置回到新默认，用设置页的「恢复默认」。 */
+export function migrateConfig(raw) {
+  if (!raw || typeof raw !== 'object') return raw;
+  const from = Number(raw.configVersion) || 1;
+  if (from >= CONFIG_VERSION) return raw;
+  return { ...raw, configVersion: CONFIG_VERSION };
+}
+
+/** 新默认值（"没设置过"时的行为）：不自动跑、不出包。设置页的「恢复默认」用的就是它。 */
+export const SAFE_DEFAULTS = { auto: false, trigger: 'commit', autoArch: '' };
+
+/** 把任意输入洗成可用配置。**坏输入不抛错**，退回默认 —— 面板保存错东西不该把插件带崩。
+ *  默认值即"没设置过"时的行为：**不自动跑、不出包**（要出包必须显式勾架构）。 */
 export function normalizeConfig(raw, defaults = {}) {
   const out = {
     wslRepo: String(defaults.wslRepo || 'omni-build'),
-    auto: defaults.auto !== false,
-    trigger: 'push',
+    auto: defaults.auto === true,                       // 默认关：没设置就别动
+    trigger: ['push', 'commit', 'manual'].includes(defaults.trigger) ? defaults.trigger : 'commit',
     autoRef: String(defaults.autoRef || 'github/main'),
-    autoArch: normalizeArchs(defaults.autoArch === undefined ? 'mipsel' : defaults.autoArch),
+    autoArch: normalizeArchs(defaults.autoArch === undefined ? '' : defaults.autoArch), // 默认空 = 只门禁不出包
     nodePath: String(defaults.nodePath || process.execPath),
     trustedHosts: Array.isArray(defaults.trustedHosts) ? [...defaults.trustedHosts] : [],
     workspaces: Array.isArray(defaults.workspaces) ? [...defaults.workspaces] : [],
+    configVersion: CONFIG_VERSION,
   };
   if (!raw || typeof raw !== 'object') return out;
 
@@ -204,7 +230,7 @@ export function normalizeConfig(raw, defaults = {}) {
   if (typeof raw.auto === 'boolean') out.auto = raw.auto;
   if (['push', 'commit', 'manual'].includes(raw.trigger)) out.trigger = raw.trigger;
   if (str(raw.autoRef)) out.autoRef = str(raw.autoRef);
-  if (typeof raw.autoArch === 'string') out.autoArch = str(raw.autoArch);
+  if (typeof raw.autoArch === 'string') out.autoArch = normalizeArchs(raw.autoArch);
   if (Array.isArray(raw.trustedHosts)) out.trustedHosts = raw.trustedHosts.map(str).filter(Boolean);
 
   // 工作区列表**无论来自 raw 还是 defaults 都要逐项补齐**默认值。

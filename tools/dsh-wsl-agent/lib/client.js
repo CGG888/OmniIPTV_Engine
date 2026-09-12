@@ -45,11 +45,18 @@ window.__ModuleLoader__.load({
     const fmtTime = (v) => { try { return v ? new Date(v).toLocaleString() : ''; } catch (e) { return String(v || ''); } };
     // 每种触发方式对应的说明（下拉一改，下面这行就跟着换）
     const TRIGGER_HELP = {
-      push: 'push 成功后自动跑一轮（sync → check → build）。想推之前先验：先点「本地门禁」。',
+      push: 'push 成功后自动跑一轮（sync → check，勾了架构才出包）。想推之前先验：先点「本地门禁」。',
       commit: '本地一 commit 就自动跑一轮（只改文件不算），能在推之前发现问题；push 后不会重复跑。',
-      manual: '什么都不自动触发。要跑就点「本地门禁（全流程）」「cargo check」或任务区的 build。',
+      manual: '什么都不自动触发。要跑就点「本地门禁」「cargo check」或任务区的 build。',
     };
     const modeText = (m) => (m === 'commit' ? '本地 commit 后触发' : m === 'manual' ? '仅手动（用本地门禁按钮）' : 'push 后触发');
+    // **必须把出包类型显式写出来**：只显示"附加 xxx"时，"一个架构都没勾"和"没配置"在界面上
+    // 长得一模一样，用户看不出这一轮到底会不会 build（反馈原文："要显示对应的 build 类型"）。
+    const packText = (arch) => (String(arch || '').trim() ? '出包 ' + arch : '不出包（只 sync → check）');
+    /** 门禁设置/运行态的一句话描述。设置与运行中各调一次，好让两者能逐字对比。 */
+    const gateText = (on, mode, ref, arch) => (!on ? '关'
+      : modeText(mode) + (mode === 'push' && ref ? '（' + ref + '）' : '') + ' · ' + packText(arch));
+    const stepsOf = (arch) => ['sync', 'check'].concat(String(arch || '').split(',').filter(Boolean).map((a) => 'build ' + a)).join(' → ');
     const row = (k, v) => React.createElement('div', { style: { margin: '2px 0' } },
       React.createElement('span', { style: { color: '#94a3b8' } }, k + '：'), String(v));
     // 分组按钮行：标签 + 一行按钮，让面板不像一堆堆在一起的方块
@@ -155,9 +162,12 @@ window.__ModuleLoader__.load({
             row('工作区', cur.root),
             row('端口', cur.port),
             row('归属', cur.managed ? '本插件托管（随 DSH 主进程存活）' : (cur.running ? '外部实例（面板仍可停止它）' : '—')),
-            row('自动门禁（设置）', cur.auto ? ('开 · ' + modeText(cur.trigger) + (cur.trigger === 'push' ? '（' + cur.autoRef + '）' : '') + (cur.autoArch ? ' · 附加 ' + cur.autoArch : '')) : '关'),
-            st && st.watch ? row('自动门禁（运行中）', (st.watch.on === false ? '关（agent 未开自动门禁）' : modeText(st.watch.mode))
-              + (st.watch.on !== false && st.watch.mode !== cur.trigger ? ' ← 与设置不一致，重启服务后生效' : '')) : null,
+            row('自动门禁（设置）', gateText(cur.auto, cur.trigger, cur.autoRef, cur.autoArch)),
+            row('门禁将执行', stepsOf(cur.autoArch)),
+            st && st.watch ? row('自动门禁（运行中）', (st.watch.on === false ? '关（agent 未开自动门禁）'
+              : gateText(true, st.watch.mode, st.watch.ref, st.watch.arch))
+              + (st.watch.on !== false && (st.watch.mode !== cur.trigger || String(st.watch.arch || '') !== String(cur.autoArch || ''))
+                ? ' ← 与设置不一致，重启服务后生效' : '')) : null,
             cur.startedAt ? row('启动于', fmtTime(cur.startedAt)) : null,
             (!cur.ready && cur.reason) ? React.createElement('div', { style: { color: '#fca5a5' } }, '不可启动：' + cur.reason)
               : (cur.lastError ? React.createElement('div', { style: { color: '#fca5a5' } }, '最后错误：' + cur.lastError) : null),
@@ -167,7 +177,7 @@ window.__ModuleLoader__.load({
               btn(busy === 'svc:restart' ? '重启中…' : '重启服务', () => act('restart'), !!busy || !cur.running),
             ]),
             btnRow('② 门禁（本地先跑，通过再推）', [
-              btn(busy === 'gate' ? '门禁运行中…' : '本地门禁（全流程 check+build）', () => gate('gate'), !!busy || !cur.running),
+              btn(busy === 'gate' ? '门禁运行中…' : '本地门禁（' + stepsOf(cur.autoArch) + '）', () => gate('gate'), !!busy || !cur.running),
               btn('重试上一次', retryLast, !!busy || !cur.running),
             ]),
             btnRow('③ 任务（与完整面板同集合、同顺序）', [
@@ -220,12 +230,28 @@ window.__ModuleLoader__.load({
       };
       const save = async () => {
         setSaving(true); setMsg('');
+        // 门禁策略（开关/触发方式/引用/架构）是**全体工作区共用**的：表单只编辑顶层，
+        // 而每个工作区自己还有一份同名字段、且优先级更高 —— 不一起写下去就会出现
+        // "表单说出包 amd64,mipsel、上面那行设置却说不出包"（用户报的正是这个）。
+        const payload = Object.assign({}, cfg, {
+          workspaces: (cfg.workspaces || []).map((w) => Object.assign({}, w, {
+            auto: cfg.auto, trigger: cfg.trigger, autoRef: cfg.autoRef, autoArch: cfg.autoArch,
+          })),
+        });
+        setCfg(payload);
         try {
-          const r = await fetch(API + '/config', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(cfg) });
+          const r = await fetch(API + '/config', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(payload) });
           const j = await r.json();
           if (j && j.ok) { setCfg(j.config); setMsg('已保存并生效'); if (props.onSaved) props.onSaved(); }
           else setMsg('保存失败：' + ((j && j.error) || r.status));
         } catch (e) { setMsg('保存失败：' + (e && e.message ? e.message : e)); } finally { setSaving(false); }
+      };
+      /** 回到"没设置过"的行为：不自动跑、不出包。顶层与**每个工作区**都要改 ——
+       *  工作区级的值优先于顶层，只改顶层等于没改（这个坑本插件踩过）。 */
+      const resetDefaults = () => {
+        const d = { auto: false, trigger: 'commit', autoArch: '' };
+        setCfg(Object.assign({}, cfg, d, { workspaces: (cfg.workspaces || []).map((w) => Object.assign({}, w, d)) }));
+        setMsg('已填入新默认（关 / 本地 commit 触发 / 不出包）—— 还要点「保存」');
       };
 
       const box = { background: '#0b1526', color: '#e2e8f0', border: '1px solid #334155', borderRadius: 4, padding: '3px 6px' };
@@ -249,7 +275,9 @@ window.__ModuleLoader__.load({
           btn(open ? '收起' : '展开', () => setOpen(!open))),
         !open ? null : (!cfg ? React.createElement('div', { style: { color: '#94a3b8', marginTop: 6 } }, '读取中…')
           : React.createElement('div', { style: { marginTop: 6 } },
-            check('自动门禁（只在 push 推进 autoRef 后触发）', cfg.auto, (v) => patch({ auto: v })),
+            React.createElement('div', { style: { color: '#64748b', marginBottom: 6 } },
+              '下面 4 项是**门禁策略**，保存时对**所有工作区**一起生效（每个工作区仍是各自独立的常驻服务）。'),
+            check('自动门禁（按下面的触发方式自动跑一轮）', cfg.auto, (v) => patch({ auto: v })),
             select('触发方式', cfg.trigger, [
               ['push', '① 与 GitHub 同步后跑（push 才触发）'],
               ['commit', '② 本地先跑（本地 commit 就触发）'],
@@ -273,9 +301,9 @@ window.__ModuleLoader__.load({
                 }),
                 React.createElement('span', { style: { color: '#cbd5e1', marginLeft: 4 } }, a)))),
             React.createElement('div', { style: { color: '#64748b', margin: '0 0 8px 132px' } },
-              '门禁固定先跑 sync → check；通过后才按勾选的架构出包；一个都不勾 = 只门禁不出包。'),
+              '门禁固定先跑 sync → check；通过后才按勾选的架构出包；一个都不勾 = 只门禁不出包（不会再兜底 mipsel）。'),
             React.createElement('div', { style: { color: '#94a3b8', marginTop: 8 } },
-              '本地门禁将执行：' + ['sync', 'check'].concat((cfg.autoArch || '').split(',').filter(Boolean).map((a) => 'build ' + a)).join(' → ')),
+              '本地门禁将执行：' + stepsOf(cfg.autoArch) + '　·　当前：' + packText(cfg.autoArch)),
             input('trustedHosts', (cfg.trustedHosts || []).join(', '),
               (v) => patch({ trustedHosts: v.split(',').map((s) => s.trim()).filter(Boolean) }),
               '局域网访问时填 192.168.x.x:3080，可空', 420),
@@ -291,7 +319,9 @@ window.__ModuleLoader__.load({
             btn('＋ 添加工作区', () => patch({
               workspaces: (cfg.workspaces || []).concat([{ name: '', root: '', wslRepo: cfg.wslRepo || 'omni-build', auto: cfg.auto, autoRef: cfg.autoRef, autoArch: cfg.autoArch }]),
             })),
-            React.createElement('div', { style: { marginTop: 10 } }, btn(saving ? '保存中…' : '保存并生效', save, saving)),
+            React.createElement('div', { style: { marginTop: 10 } },
+              btn(saving ? '保存中…' : '保存并生效', save, saving),
+              btn('恢复默认（关 / 本地 commit / 不出包）', resetDefaults, saving)),
             msg ? React.createElement('div', { style: { marginTop: 6, color: /失败/.test(msg) ? '#fca5a5' : '#4ade80' } }, msg) : null,
             cfg.path ? React.createElement('div', { style: { marginTop: 6, color: '#94a3b8' } }, '配置文件：' + cfg.path) : null)),
       );

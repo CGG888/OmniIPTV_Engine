@@ -58,9 +58,20 @@ dsh plugin --profile web install
 
 ## 设置（推荐：在面板里改）
 
-打开左栏「WSL 门禁」→ 面板底部 **设置**，可改：自动门禁开关、`autoRef`、`autoArch`、
-`trustedHosts`、以及**工作区列表（增删）**。保存即生效（工作区增删会立即起停对应服务），
+打开左栏「WSL 门禁」→ 面板底部 **设置**，可改：自动门禁开关、触发方式、`autoRef`、
+构建架构、`trustedHosts`、以及**工作区列表（增删）**。保存即生效（工作区增删会立即起停对应服务），
 **不用重启 `dsh web`**。
+
+两点必须知道：
+
+- **门禁策略（开关 / 触发方式 / autoRef / 构建架构）对「所有工作区」一起生效** —— 保存时插件会把顶层这 4 项
+  写进每个工作区（每个工作区仍是各自独立的常驻服务）。早先只在顶层改、而工作区自己那份优先级更高，
+  于是面板上会出现"表单说出包 `amd64,mipsel`、上面那行设置却说不出包"的自相矛盾。
+- **默认值 = "没设置过"的行为**：`auto=false`、`trigger=commit`、`autoArch=''`（只 `sync → check`，**不出包**）。
+  旧版本默认是 `auto=true / push / mipsel`，也就是"什么都没设"也会在每次 push 后自动打一个包；
+  这一版改成显式选择。已经保存过配置的不会被动值 —— 想切到新默认，点设置页的 **「恢复默认」** 再保存。
+- **架构留空 = 不出包**（不是"用默认架构"）。`--auto-arch ''` 与"完全不传 `--auto-arch`"是两回事：
+  后者才会回落到 `--gate-arch`（默认 `mipsel`），这只为手工起 agent 的场景保留。
 
 配置优先级：**面板保存的值 > profile 里 config 写的值 > 内置默认**。
 落盘位置：`$DSH_HOME/wsl-agent.json`（不在仓库里，随 DSH 状态一起走）。
@@ -76,13 +87,14 @@ dsh plugin --profile web install
       config:
         # 局域网访问时，把对外用的 authority 写进来；不写则只信任回环
         trustedHosts: ['192.168.88.108:3080']
+        # 门禁策略默认值（对下面所有工作区生效；面板保存过则以面板为准）
+        auto: false                # 默认关：没设置过就不自动跑
+        trigger: commit            # commit = 本地提交就验（推之前）；push = 推完再验
+        autoArch: ''               # 留空 = 只门禁不出包；填 mipsel / amd64,mipsel 才出包
         workspaces:
           - name: omni-iptv-engine
             root: 'D:\github\OmniIPTV Engine\omni-iptv-engine'
-            wslRepo: omni-build        # WSL 侧的构建副本名（$HOME/<wslRepo>）
-            auto: true                 # 自动门禁：只在 push 推进 autoRef 后触发
-            autoRef: github/main
-            autoArch: mipsel           # 可空
+            wslRepo: omni-build      # WSL 侧的构建副本名（$HOME/<wslRepo>）
 ```
 
 ## 安全（两条必须知道的）
@@ -131,29 +143,38 @@ dsh plugin --profile web remove dsh-wsl-agent
 
 | 值 | 行为 | 适用 |
 |---|---|---|
-| `push`（默认） | 只有 **push 成功**推进了 `autoRef`、且本地正处在该提交上才跑 | 以远端为唯一真相 |
-| `commit` | **本地 commit** 后就跑（改文件不算） | 提交即验 |
+| `push` | 只有 **push 成功**推进了 `autoRef`、且本地正处在该提交上才跑 | 以远端为唯一真相 |
+| `commit`（默认） | **本地 commit** 后就跑（改文件不算）—— 推之前就能发现问题 | 提交即验，配合"本地全绿才推" |
 | `manual` | **什么都不自动触发**，只用面板的「本地门禁」按钮 | 完全手动掌控 |
 
-**推荐的本地优先流程**（也是加这个开关的原因）：把触发方式设成 `push`，先点
-**「本地门禁（不推送）」** —— 它在当前 HEAD 上跑同一条流水线（`sync → check → build <arch>`），
-**不需要 push**；编译通过后再 `git push`。若此时工作树是干净的，该提交会被记为"已门禁"，
-push 后**不会**为同一个提交再跑一整轮编译；工作树有未提交改动则会提示 you 需要重跑。
+**出不出包由"构建架构"决定，与触发方式无关**：架构为空时自动/手动门禁都只跑 `sync → check`；
+勾了架构才会在 check 通过后串 `build <arch>`（多架构按勾选顺序串行，前一个失败后面不跑）。
+任务名会把整条链写全（`auto(<sha7>) sync→check→build mipsel`），所以历史表里**能直接看出门禁有没有跑**——
+早先只写 `build mipsel`，把 `sync → check` 藏了，看起来就像"跳过门禁直接 build"。
+
+**推荐的本地优先流程**：触发方式设成 `commit`（或直接用 `manual` 手动点），先点
+**「本地门禁」** —— 它在当前 HEAD 上跑同一条流水线，**不需要 push**；通过后再 `git push`。
+若此时工作树是干净的，该提交会被记为"已门禁"，push 后**不会**为同一个提交再跑一整轮编译；
+工作树有未提交改动则会提示需要重跑。
 
 面板还提供 `cargo check` 与 `停止任务`；要跑 test / 单独某架构的 build / 清理，用「打开完整面板」。
 
 ## 本地门禁端点
 
 `POST /wsl-agent/gate`（或经插件反代 `POST /wsl-agent/proxy/gate?ws=<key>`）——
-在当前 HEAD 上跑完整门禁流水线，任务名为 `gate(<sha7>)`，与自动触发的 `auto(<sha7>)` 区分得开。
+在当前 HEAD 上跑门禁流水线，任务名 `gate(<sha7>) sync→check[→build <arch>]`，
+与自动触发的 `auto(<sha7>) …` 区分得开。
 
 ## 三种流程怎么选（对应面板里的触发方式）
 
 | 你的流程 | 触发方式 | 做法 |
 |---|---|---|
 | ① 本地与 GitHub 同步，跑门禁和编译 | `push` | 什么都不用点：push 成功后自动跑一轮 |
-| ② **本地先门禁和编译，全过了再推** | `push`（默认） | 先点「本地门禁」→ 通过 → 再 `git push` |
+| ② **本地先门禁和编译，全过了再推** | `commit`（默认） | 本地一 commit 就自动验；或点「本地门禁」→ 通过 → 再 `git push` |
 | ③ 只手动 | `manual` | 只用「本地门禁」「cargo check」「build <arch>」 |
+
+**注意 ① 与 ② 的顺序**：`push` 是**推完才验**，`commit` 才是**验完再推**。想走"本地全绿才推"就必须用
+`commit`（或 `manual`），选 `push` 等于把验证放在了推送之后。
 
 **关于流程②的一个关键点**：如果本地门禁是在**干净工作树**上跑过、且跑的就是那个提交，那么它已经证明了
 这份源码能编译通过 —— push 之后再跑一遍是**同一份源码的同一轮编译，不会多出任何信息**。
@@ -171,8 +192,8 @@ push 后**不会**为同一个提交再跑一整轮编译；工作树有未提�
 
 **本地跑完整流程，全过才推；GitHub 只在发版时跑一次。**
 
-1. 点 **「本地门禁（全流程 check+build）」** —— 它就是 `sync → check → build <架构>`，
-   架构取「附加架构」设置，未配则默认 `mipsel`（`--gate-arch` 可改）。
+1. 点 **「本地门禁（sync → check[→ build <架构>]）」**（按钮上会写全当前设置会跑什么），
+   架构取「构建架构」设置；**留空 = 只门禁不出包**，勾了才出包（旧版会兜底 `mipsel`，已改）。
 2. 全绿之后再 `git push`。因为本地门禁已在**干净工作树**上证明了这份源码能编译，
    该提交会被记为「已门禁」，**push 后不会再重复跑一遍**。
 3. **GitHub 侧 push 不跑任何东西**：本仓库 `ci.yml` 只有 `workflow_call` / `workflow_dispatch`，

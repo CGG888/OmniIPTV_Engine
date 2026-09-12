@@ -19,7 +19,7 @@ import { homedir } from 'node:os';
 import { join } from 'node:path';
 import {
   workspaceKey, derivePort, agentPaths, readLock, pidAlive, checkTrust, spawnSpec,
-  configFileOf, readJsonFile, writeJsonFile, normalizeConfig,
+  configFileOf, readJsonFile, writeJsonFile, normalizeConfig, migrateConfig, CONFIG_VERSION,
   ensureToken, workspaceReadiness,
 } from './host-core.js';
 
@@ -33,15 +33,18 @@ const PREFIX = '/wsl-agent';
 export function apply(ctx, config = {}) {
   const repoOfPlugin = decodeURIComponent(new URL('../../../', import.meta.url).pathname.replace(/^\/([A-Za-z]:)/, '$1'));
   const defaults = {
-    wslRepo: 'omni-build', auto: true, autoRef: 'github/main', autoArch: 'mipsel', nodePath: process.execPath,
+    // 默认值 = "没设置过"时的行为：**不自动跑、不出包**。要出包必须显式勾架构。
+    // （旧默认 auto=开 / push / mipsel 会让"什么都没设"也变成"每次推送自动打一个包"。）
+    wslRepo: 'omni-build', auto: false, trigger: 'commit', autoRef: 'github/main', autoArch: '', nodePath: process.execPath,
     trustedHosts: [], workspaces: [{ name: 'omni-iptv-engine', root: repoOfPlugin }],
   };
   // 配置优先级：**面板保存过的值 > profile 里 config 写的值 > 内置默认**。
   // 也就是"打开插件就能设置"，不必去手改 cordis.patch.yml（用户明确要的）。
   const dshHome = process.env.DSH_HOME || join(homedir(), '.dsh');
   const configPath = configFileOf(dshHome);
-  const persisted = readJsonFile(configPath);
-  let cfg = normalizeConfig({ ...config, ...(persisted || {}) }, defaults);
+  const storedRaw = readJsonFile(configPath);
+  const stored = storedRaw ? migrateConfig(storedRaw) : null;
+  let cfg = normalizeConfig({ ...config, ...(stored || {}) }, defaults);
   if (!cfg.workspaces.length) cfg = normalizeConfig({}, defaults);
   const log = (m) => (ctx.logger?.info ? ctx.logger.info(`${LOG} ${m}`) : console.log(`${LOG} ${m}`));
   const warn = (m) => (ctx.logger?.warn ? ctx.logger.warn(`${LOG} ${m}`) : console.warn(`${LOG} ${m}`));
@@ -138,6 +141,20 @@ export function apply(ctx, config = {}) {
   const find = (key) => registry.get(String(key || '')) || null;
 
   function listAll() { return [...registry.values()].map(statusOf); }
+
+  // 旧版落盘的配置升级到 v2 只需**盖版本号**（不替用户改值，见 migrateConfig 注释）。
+  // 顺便把"还停在旧行为"这件事说清楚：agent 是启动时读 --auto/--auto-on/--auto-arch 的，
+  // 想让新默认生效得改设置（设置页有「恢复默认」），改完 applyConfig 会重启服务。
+  if (stored && storedRaw && (Number(storedRaw.configVersion) || 1) < CONFIG_VERSION) {
+    const from = Number(storedRaw.configVersion) || 1;
+    try { writeJsonFile(configPath, cfg); } catch (err) { warn(`配置升级后写盘失败：${err?.message || err}`); }
+    const legacy = [];
+    if (cfg.auto) legacy.push('自动门禁=开');
+    if (cfg.trigger === 'push') legacy.push('触发=push');
+    if (cfg.autoArch) legacy.push('出包=' + cfg.autoArch);
+    log(`配置已升级到 v${CONFIG_VERSION}（原 v${from}）。已保存的值一律保留`
+      + (legacy.length ? `；当前仍是旧行为：${legacy.join(' / ')}，想让新默认（关 / 本地 commit / 不出包）生效请在设置里改或点「恢复默认」` : ''));
+  }
 
   /** 保存配置：写盘 → 停掉被移除的工作区 → 起新增的。改完立即生效，不用重启 dsh web。 */
   function applyConfig(next) {
