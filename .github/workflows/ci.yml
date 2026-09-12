@@ -27,6 +27,12 @@ on:
   workflow_call:
   # 人工单独跑门禁（不产发布物）
   workflow_dispatch:
+  # 注：本仓库**没有 push 触发源** —— 推 main 不跑任何 workflow（日常门禁走本地 WSL 代理，AGENTS §7）。
+  # 本地门禁按改动类型分级，若将来恢复 push 触发，**paths-ignore 必须与之一致**（AGENTS §6 推送前置）：
+  #   纯文档（*.md / docs/** / tasks/**）                          → 免门禁
+  #   工具改动（tools/**、.githooks/**、.github/**、.claude/**）    → 只 check，不出包（不进产物）
+  #   进产物的改动（src / packaging / web_api / Cargo.toml）        → check + build + 实体机验收
+  # 也就是说：忽略路径时**别只忽略文档**，工具路径同样不该触发编译门禁。
 
 concurrency:
   group: ci-${{ github.workflow }}-${{ github.ref }}

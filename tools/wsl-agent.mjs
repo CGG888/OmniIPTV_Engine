@@ -404,6 +404,60 @@ const ACCEPT_CHECKS = String(argOf('--accept-checks', process.env.WSL_AGENT_ACCE
 const DEPLOY_HINT = argOf('--deploy-hint', process.env.WSL_AGENT_DEPLOY_HINT
   || 'scp 包到路由器 /tmp → 覆盖 /usr/local/bin/omniiptv-engine → /etc/init.d/omniiptv-engine restart');
 
+/** 哪些 sha **已经在远端** —— 判据是"它是 `watch.ref`（默认 github/main）的祖先"。
+ *  ★ 原来这个标记只在 `watch.mode === 'push'` 时由 autoTick 置位（"我见过它被推上去"）。
+ *  改成默认本地 commit 触发之后那条路径根本不走，于是**已经推到 GitHub 的提交在面板上全显示"—"**
+ *  （用户报的正是这个）。现在实际查一次远端跟踪引用：一条 `git log` 拿到最近 200 个 sha，
+ *  比逐个 `git merge-base --is-ancestor` 便宜一个数量级。5s 缓存，避免状态广播风暴里反复 fork git。 */
+let pushedCache = { ref: '', at: 0, set: new Set() };
+function pushedSet() {
+  const now = Date.now();
+  if (pushedCache.ref === watch.ref && now - pushedCache.at < 5000) return pushedCache.set;
+  let set = new Set();
+  try {
+    const out = execFileSync('git', ['-C', WIN_REPO, 'log', '--format=%H', '-n', '200', watch.ref], { encoding: 'utf8' });
+    set = new Set(out.split('\n').map((s) => shaKey(s.trim())).filter(Boolean));
+  } catch { /* 引用不存在（还没 fetch/push 过）→ 空集合，面板显示"—" */ }
+  pushedCache = { ref: watch.ref, at: now, set };
+  return set;
+}
+
+/** 远端网页地址：把 `git remote get-url github` 归一成 `https://host/path`（取不到返回 ''）。 */
+const normalizeRemote = (raw) => {
+  let s = String(raw || '').trim();
+  if (!s) return '';
+  const scp = /^[\w.-]+@([^:]+):(.+)$/.exec(s); // git@github.com:owner/repo.git
+  if (scp) s = 'https://' + scp[1] + '/' + scp[2];
+  if (!/^https?:\/\//i.test(s)) return '';
+  return s.replace(/\.git$/i, '').replace(/\/+$/, '');
+};
+const REMOTE_NAME = 'github'; // 推送目标恒为 github（AGENTS §6），据此拼网页链接
+let remoteUrlCache = { at: 0, url: '' };
+function remoteWebUrl() {
+  if (remoteUrlCache.at && Date.now() - remoteUrlCache.at < 30000) return remoteUrlCache.url;
+  let url = '';
+  try { url = normalizeRemote(execFileSync('git', ['-C', WIN_REPO, 'remote', 'get-url', REMOTE_NAME], { encoding: 'utf8' })); } catch { url = ''; }
+  remoteUrlCache = { at: Date.now(), url };
+  return url;
+}
+/** 提交 → tag 名（附注 tag 要用 peeled 的 `*objectname` 才是它指向的提交）。一次 for-each-ref 拿全量。 */
+let tagCache = { at: 0, map: new Map() };
+function tagMap() {
+  if (Date.now() - tagCache.at < 5000) return tagCache.map;
+  const map = new Map();
+  try {
+    const out = execFileSync('git', ['-C', WIN_REPO, 'for-each-ref', '--format=%(refname:short) %(objectname) %(*objectname)', 'refs/tags'], { encoding: 'utf8' });
+    for (const line of out.split('\n')) {
+      const parts = line.trim().split(/\s+/);
+      if (!parts[0]) continue;
+      const k = shaKey(parts[2] || parts[1]);
+      if (k && !map.has(k)) map.set(k, parts[0]);
+    }
+  } catch { /* 没有 tag（或还没建过）→ 空表 */ }
+  tagCache = { at: Date.now(), map };
+  return map;
+}
+
 function emit(event) {  const payload = `data: ${JSON.stringify(event)}\n\n`;
   for (const res of [...clients]) {
     // 半开连接上 write 会 EPIPE/ERR_STREAM_WRITE_AFTER_END，一个坏连接不能拖垮整轮广播
@@ -632,7 +686,17 @@ function runAction(action, shellCmd, extraEnv = {}) {
     saveState();
     broadcastStatus();
     if (action === 'pull') pullArtifacts(false);
-    else refreshArtifacts().then(() => { settleAcceptance(job); saveState(); broadcastStatus(); }).catch(() => {});
+    else refreshArtifacts().then(() => {
+      settleAcceptance(job);
+      // 出包成功后**自动拉回**：产物默认就落在本地拉回目录，人不必再点一次按钮
+      // （只拷新包/变了的包 —— 已存在且大小一致的直接跳过，所以不会重复搬 MB 级文件）。
+      if (job.exitCode === 0 && artifacts.length) {
+        const r = pullArtifacts(false);
+        if (r.copied) push(`[产物] 自动拉回 ${r.copied} 个 → ${PULL_DIR}`, 'ok');
+      }
+      saveState();
+      broadcastStatus();
+    }).catch(() => {});
   };
   live.finish = finish;
 
@@ -810,24 +874,29 @@ function refreshArtifacts() {
   });
 }
 
-/** 把 dist/*.tar.gz 拷回 Windows（走 wsl cat → 本地文件，兼容 WSL1）。 */
-function pullArtifacts(announce = true) {
-  if (!artifacts.length) {
-    if (announce) push('没有可拉回的产物（dist/ 为空）', 'warn');
-    return { ok: true, copied: 0 };
+/** 把 dist/*.tar.gz 拷回 Windows（走 wsl cat → 本地文件，兼容 WSL1）。
+ *  ★ 已存在且**大小一致**的跳过：这样"每次出包自动拉回"就只拷新包/变了的包，
+ *  不会每轮把几 MB 全量重拷一遍（原来每次都全量）。`only` 给单个产物名时只拉那一个。 */
+function pullArtifacts(announce = true, only = '') {
+  const want = artifacts.filter((a) => !only || a.name === only);
+  if (!want.length) {
+    if (announce) push(only ? `产物列表里没有 ${only}` : '没有可拉回的产物（dist/ 为空）', 'warn');
+    return { ok: true, copied: 0, skipped: 0 };
   }
   mkdirSync(PULL_DIR, { recursive: true });
-  let copied = 0;
-  for (const a of artifacts) {
+  let copied = 0, skipped = 0;
+  for (const a of want) {
     const wslName = String(a.raw || a.name).replace(/"/g, '');
     if (!/^[A-Za-z0-9._\r-]+\.tar\.gz$/.test(wslName) || wslName.includes('/')) continue;
+    const target = join(PULL_DIR, a.name);
+    // 已经拉过且大小一致 → 跳过（面板的"已拉回"判定用的是同一条规则）
+    try { if (existsSync(target) && statSync(target).size === Number(a.size)) { skipped += 1; continue; } } catch { /* 读不到就当没拉过 */ }
     try {
       // 必须经 shell 读文件：`wsl -e cat $HOME/...` **不会展开 $HOME**（-e 不经过 shell）
       // → 之前一直"拉回失败"。这里用 bash -lc，由 bash 展开变量。
       const data = execFileSync(WSL_EXE, ['-d', DISTRO, '-e', 'bash', '-lc', `cat "$HOME/${WSL_HOME_REPO}/dist/${wslName}"`], {
         maxBuffer: 1 << 30,
       });
-      const target = join(PULL_DIR, a.name);
       // 直接写 Buffer。**不要**再 `node -e … base64`：几 MB 的产物会撑爆
       // Windows 32767 字符的命令行上限 → spawnSync ENAMETOOLONG（曾致 copied: 0）。
       writeFileSync(target, data);
@@ -837,9 +906,26 @@ function pullArtifacts(announce = true) {
       push(`拉回失败 ${a.name}：${String(err.message).split('\n')[0]}`, 'error');
     }
   }
-  if (announce) push(`拉回完成：${copied}/${artifacts.length}`, copied ? 'ok' : 'warn');
+  if (announce) push(`拉回完成：新拷 ${copied} 个、跳过 ${skipped} 个（已存在且大小一致）`, copied || skipped ? 'ok' : 'warn');
   refreshArtifacts();
-  return { ok: true, copied };
+  return { ok: true, copied, skipped };
+}
+
+/** 在资源管理器里定位产物（`/select` 精准选中该文件）；不给名字就打开拉回目录本身。
+ *  explorer.exe 成功时也可能返回非 0，所以用 detached spawn，**不看退出码**。 */
+function openInExplorer(target) {
+  try {
+    spawn('explorer.exe', [target], { detached: true, stdio: 'ignore' }).unref();
+    return { ok: true, opened: target };
+  } catch (err) {
+    return { ok: false, error: `打开失败：${String(err.message).split('\n')[0]}` };
+  }
+}
+/** 产物名 → 本地路径。**必须挡目录穿越**：只认"纯文件名 + .tar.gz"，且必须落在拉回目录内。 */
+function localArtifactPath(name) {
+  const n = String(name || '').replace(/"/g, '');
+  if (!/^[A-Za-z0-9._-]+\.tar\.gz$/.test(n) || n.includes('/') || n.includes('..')) return '';
+  return join(PULL_DIR, n);
 }
 
 // --- commit 归档 -----------------------------------------------------------
@@ -918,23 +1004,40 @@ function linkArtifacts() {
 /** 给 /status 用的**紧凑**列表：带产物（小），但**不带 errors 数组** ——
  *  50 条 × 20 条错误会把每次状态广播撑到几十 KB，而状态在任务中每条错误都会广播一次。
  *  错误明细走 /commit?sha= 按需取。 */
-const commitList = () => [...commitArchive.values()]
-  .sort((a, b) => (b.lastAtMs || b.firstAtMs) - (a.lastAtMs || a.firstAtMs))
-  .map((r) => ({
-    sha: r.sha, subject: r.subject,
-    firstAt: stampMs(r.firstAtMs), lastAt: stampMs(r.lastAtMs || r.firstAtMs),
-    jobIds: r.jobIds, status: r.status, errorKind: r.errorKind, errorCount: r.errors.length,
-    firstError: r.firstError, durationMs: r.durationMs, pushed: r.pushed,
-    kind: r.kind || 'unknown', changedFiles: r.changedFiles || 0, docsCount: r.docsCount || 0,
-    docsSkipped: !!r.docsSkipped,
-    checked: !!r.checked, dirty: !!r.dirty,
-    acceptance: r.acceptance || blankAcceptance(),
-    acceptanceState: (r.acceptance && r.acceptance.state) || 'none',
-    produced: r.produced || {},
-    // 推送判定也一起下发：面板/AI 不必自己拼规则（钩子走 /push-check 的纯文本口径）
-    push: (() => { const p = pushReadiness(r.sha); return { ok: p.ok, reason: p.reason }; })(),
-    artifactCount: r.artifacts.length, artifacts: r.artifacts,
-  }));
+const commitList = () => {
+  const onRemote = pushedSet();
+  const web = remoteWebUrl();
+  const tags = tagMap();
+  return [...commitArchive.values()]
+    .sort((a, b) => (b.lastAtMs || b.firstAtMs) - (a.lastAtMs || a.firstAtMs))
+    .map((r) => {
+      const tag = tags.get(r.sha) || '';
+      return {
+        sha: r.sha, subject: r.subject,
+        firstAt: stampMs(r.firstAtMs), lastAt: stampMs(r.lastAtMs || r.firstAtMs),
+        jobIds: r.jobIds, status: r.status, errorKind: r.errorKind, errorCount: r.errors.length,
+        firstError: r.firstError, durationMs: r.durationMs,
+        // 以实际远端跟踪引用为准；历史上记过 pushed 的仍保留（换了 ref 也不至于丢信息）
+        pushed: !!r.pushed || onRemote.has(r.sha),
+        pushedRef: watch.ref,
+        // GitHub 链接：commit 页、该提交的 checks（= CI/自动化运行列表）、以及打了 tag 时的 Release 页。
+        // 全部由远端地址拼出来，**不需要 token、不调 API**，所以永远可用。
+        url: web ? web + '/commit/' + r.sha : '',
+        checksUrl: web ? web + '/commit/' + r.sha + '/checks' : '',
+        tag,
+        releaseUrl: web && tag ? web + '/releases/tag/' + encodeURIComponent(tag) : '',
+        kind: r.kind || 'unknown', changedFiles: r.changedFiles || 0, docsCount: r.docsCount || 0,
+        docsSkipped: !!r.docsSkipped,
+        checked: !!r.checked, dirty: !!r.dirty,
+        acceptance: r.acceptance || blankAcceptance(),
+        acceptanceState: (r.acceptance && r.acceptance.state) || 'none',
+        produced: r.produced || {},
+        // 推送判定也一起下发：面板/AI 不必自己拼规则（钩子走 /push-check 的纯文本口径）
+        push: (() => { const p = pushReadiness(r.sha); return { ok: p.ok, reason: p.reason }; })(),
+        artifactCount: r.artifacts.length, artifacts: r.artifacts,
+      };
+    });
+};
 
 const commitDetail = (sha) => {
   const r = commitArchive.get(shaKey(sha));
@@ -1186,14 +1289,14 @@ button.busy:disabled{opacity:1}
 <div class="card" id="accCard"><b>实体机验收</b> <span class="muted" id="accMeta">（读取中…）</span>
 <div id="accBody" class="accbody"></div></div>
 <div class="card"><b>产物（WSL dist/）</b> <span class="muted" id="artHint"></span>
-<div class="scroll h5"><table id="arts"><thead><tr><th>文件</th><th>大小</th><th>时间</th><th>commit</th><th>已拉回</th><th></th></tr></thead><tbody></tbody></table></div></div>
+<div class="scroll h5"><table id="arts"><thead><tr><th>文件</th><th>大小</th><th>验收</th><th>时间</th><th>commit</th><th>本地</th><th>操作</th></tr></thead><tbody></tbody></table></div></div>
 <div class="card"><b>当前任务错误</b> <span class="muted" id="curMeta">（空闲）</span>
 <div id="curErrs" class="errs"><div class="err muted">（无运行中的任务）</div></div></div>
 <div class="card"><b>最近任务</b> <span class="muted">显示 5 行 · 滚轮查看其余记录</span>
 <div class="scroll h5"><table id="hist">
 <colgroup><col style="width:5%"><col style="width:12%"><col style="width:10%"><col style="width:8%"><col style="width:7%"><col style="width:6%"><col style="width:9%"><col></colgroup>
 <thead><tr><th>#</th><th>动作</th><th>commit</th><th>耗时</th><th>结果</th><th>错误</th><th>分类</th><th>首个错误</th></tr></thead><tbody></tbody></table></div></div>
-<div class="card"><b>按 commit 回查</b> <span class="muted">显示 5 行 · 点一行看它的错误与产物</span>
+<div class="card"><b>按 commit 回查</b> <span class="muted">显示 5 行 · 点一行看它的错误与产物 · 推送列＝该提交是否已在远端跟踪引用上</span>
 <div class="scroll h5"><table id="cmts">
 <colgroup><col style="width:10%"><col style="width:7%"><col style="width:7%"><col style="width:7%"><col style="width:6%"><col style="width:6%"><col style="width:7%"><col></colgroup>
 <thead><tr><th>commit</th><th>状态</th><th>类型</th><th>分类</th><th>错误</th><th>产物</th><th>推送</th><th>最近时间 / 标题</th></tr></thead><tbody></tbody></table></div>
@@ -1213,6 +1316,10 @@ const esc = (s) => String(s == null ? '' : s).replace(/[&<>]/g, (c) => ({'&':'&a
 // 改动类型标签 —— 浏览器侧必须**自己定义一份**：后端（Node 模块作用域）那套常量这里看不见，
 // 直接把后端名字拿过来用会 ReferenceError（面板整块渲染不出来）。
 const KIND_TEXT = { docs: '纯文档', tools: '工具改动', mixed: '文档+代码', code: '纯代码', unknown: '未知' };
+// 产物名里的 sha：**页面侧必须自己一份**，后端那个 SHA_IN_NAME_RE 的作用域到不了浏览器
+// （跟 KIND_LABEL 同一类坑：语法检查看不出 ReferenceError，面板会整块渲染不出来）。
+const SHA_IN_NAME = /-([0-9a-f]{7,40})-openwrt-/i;
+const sha7 = (s) => String(s || '').trim().slice(0, 7); // 后端 shaKey 的页面侧等价物（同名常量到不了这里）
 const fmt = (b) => b > 1048576 ? (b/1048576).toFixed(2)+' MiB' : (b/1024).toFixed(1)+' KiB';
 const fmtLimit = (ms) => (ms ? (ms / 1000) + 's' : '关');
 let lastJob = null, lastArtifacts = [], lastHistory = [], curCommit = '', live = null;
@@ -1318,6 +1425,7 @@ function renderHistory(running, list) {
 // --- 按 commit 回查 --------------------------------------------------------
 let lastCommits = [], pinnedSha = '', detailSha = '', detailSig = '';
 let lastStatus = null; // 验收卡片的提交动作要用整份 status（拿清单/部署提示/产物快照）
+let lastPullDir = '.'; // 产物默认落在本地拉回目录（面板标题显示 + 「打开目录」用）
 function cmtRow(c) {
   const tr = document.createElement('tr');
   if (c.sha === pinnedSha) tr.className = 'pinned';
@@ -1338,11 +1446,21 @@ function cmtRow(c) {
   const accS = (c.acceptance && c.acceptance.state) || 'none';
   const accTag = accS === 'none' ? '' : ' <span class="badge b-acc-' + esc(accS) + '">'
     + (accS === 'pending' ? '待验收' : accS === 'passed' ? '已验收' : '验收未过') + '</span>';
-  tr.innerHTML = '<td>' + esc(c.sha) + '</td><td>' + st + accTag + '</td><td>' + kTag + '</td>'
+  const shaCell = c.url
+    ? '<a href="' + esc(c.url) + '" target="_blank" rel="noreferrer" title="在 GitHub 上打开该提交">' + esc(c.sha) + '</a>'
+    : esc(c.sha);
+  // 推送列：是否已在远端 + 直达 GitHub 的链接（commit 的 checks 页就是该提交的 CI/自动化运行列表；
+  // 打了 tag 还会给 Release 页）。没有远端地址时退回纯文本，不显示死链。
+  const linkCell = [];
+  if (c.checksUrl) linkCell.push('<a href="' + esc(c.checksUrl) + '" target="_blank" rel="noreferrer" title="GitHub 上该提交的 CI / 自动化运行">CI</a>');
+  if (c.releaseUrl) linkCell.push('<a href="' + esc(c.releaseUrl) + '" target="_blank" rel="noreferrer" title="发版产物（tag ' + esc(c.tag || '') + '）">Release</a>');
+  tr.innerHTML = '<td>' + shaCell + '</td><td>' + st + accTag + '</td><td>' + kTag + '</td>'
     + '<td><span class="badge b-' + esc(c.errorKind || 'other') + '">' + esc(c.errorKind || 'none') + '</span></td>'
     + '<td class="' + (c.errorCount ? 'e' : 'muted') + '">' + c.errorCount + '</td>'
     + '<td class="' + (c.artifactCount ? 'ok' : 'muted') + '">' + c.artifactCount + '</td>'
-    + '<td>' + (c.pushed ? '<span class="ok">已推送</span>' : '<span class="muted">—</span>') + '</td>'
+    + '<td title="' + (c.pushed ? '已在本仓库远端 ' + esc(c.pushedRef || '?') + ' 上' : '不在 ' + esc(c.pushedRef || '?') + ' 上') + '">'
+    + (c.pushed ? '<span class="ok">已推送</span>' : '<span class="muted">未推送</span>')
+    + (linkCell.length ? ' ' + linkCell.join(' ') : '') + '</td>'
     + '<td class="muted" title="' + esc(c.subject || '') + '">' + esc(c.lastAt || '') + (c.subject ? ' · ' + esc(c.subject) : '') + '</td>';
   tr.onclick = () => { pinnedSha = c.sha; renderCommits(lastCommits); };
   return tr;
@@ -1363,6 +1481,10 @@ function renderCommits(list) {
   const c = lastCommits.find((x) => x.sha === pinnedSha);
   if (!c) return;
   $('cmtMeta').innerHTML = '已选 <b>' + esc(c.sha) + '</b> · ' + esc(c.lastAt || '')
+    + (c.url ? ' · <a href="' + esc(c.url) + '" target="_blank" rel="noreferrer">GitHub 提交</a>'
+      + (c.checksUrl ? ' · <a href="' + esc(c.checksUrl) + '" target="_blank" rel="noreferrer">CI 运行</a>' : '')
+      + (c.releaseUrl ? ' · <a href="' + esc(c.releaseUrl) + '" target="_blank" rel="noreferrer">Release ' + esc(c.tag || '') + '</a>' : '')
+      : '')
     + ' · ' + esc(KIND_TEXT[c.kind] || KIND_TEXT.unknown)
     + (c.changedFiles ? '（' + c.changedFiles + ' 文件' + (c.docsCount ? '，其中文档 ' + c.docsCount : '') + '）' : '')
     + (c.kind === 'docs' ? ' <span class="muted">→ 无需门禁 / test / 出包</span>' : '')
@@ -1394,6 +1516,7 @@ function renderStatus(s) {
   curCommit = s.commit.sha;
   lastHistory = s.history || [];
   lastStatus = s;
+  lastPullDir = s.pullDir || lastPullDir;
   $('meta').innerHTML = 'repo <b>' + esc(s.repo) + '</b> · 分支 <b>' + esc(s.commit.branch) + '</b> · commit <b>' + esc(s.commit.sha) + '</b> <span class="muted">' + esc(s.commit.subject) + '</span>'
     + ' · ' + esc(accKindText(s.commit.kind)) + '<br>'
     + 'WSL <b>' + esc(s.wslRepo) + '</b>（' + esc(s.distro) + '）· 拉回目录 <b>' + esc(s.pullDir) + '</b><br>'
@@ -1424,15 +1547,45 @@ function renderStatus(s) {
 
 function renderArtifacts(list, commit, hint) {
   lastArtifacts = list || [];
-  $('artHint').textContent = hint || (lastArtifacts.length + ' 个');
+  const pulledN = lastArtifacts.filter((a) => a.pulled).length;
+  $('artHint').innerHTML = esc(hint || (lastArtifacts.length + ' 个'))
+    + ' · 本地 ' + pulledN + '/' + lastArtifacts.length
+    + ' · <span class="muted" title="' + esc(lastPullDir) + '">' + esc(lastPullDir) + '</span>'
+    + ' <button class="accbtn" id="openPullDir" style="padding:1px 8px">打开目录</button>';
   const tb = $('arts').querySelector('tbody'); tb.innerHTML = '';
   lastArtifacts.forEach((a) => {
     const tr = document.createElement('tr');
-    tr.innerHTML = '<td>' + esc(a.name) + '</td><td>' + fmt(a.size) + '</td><td class="muted">' + esc(a.mtime) + '</td><td>' + esc(commit || curCommit) + '</td>'
-      + '<td class="' + (a.pulled ? 'ok' : 'muted') + '">' + (a.pulled ? '已拉回' : '未拉回') + '</td>'
-      + '<td><a href="' + BASE + 'artifact?name=' + encodeURIComponent(a.name) + '&' + WSP() + '&token=' + encodeURIComponent(token) + '">下载</a></td>';
+    // 产物 ↔ 验收的关联：从名字里的 sha 找到那条 commit 归档，显示它的门禁/验收状态。
+    // "还没通过实体机验证的产物"因此在列表里一眼可见，而不是只在验收卡片里。
+    const sha = sha7((SHA_IN_NAME.exec(String(a.name || '')) || [])[1]);
+    const rec = (lastStatus && (lastStatus.commits || []).find((c) => c.sha === sha)) || null;
+    const accS = (rec && rec.acceptanceState) || 'none';
+    const accCell = !rec ? '<span class="muted">—</span>'
+      : '<span class="badge b-acc-' + esc(accS === 'none' ? 'none' : accS) + '">'
+        + esc(accS === 'pending' ? '待验收' : accS === 'passed' ? '已验收' : accS === 'failed' ? '验收未过' : '无验收') + '</span>';
+    const localCell = a.pulled
+      ? '<span class="ok" title="' + esc(a.localPath || '') + '">已拉回</span>'
+      : '<span class="muted">未拉回</span>';
+    tr.innerHTML = '<td title="' + esc(a.name) + '">' + esc(a.name) + '</td><td>' + fmt(a.size) + '</td><td>' + accCell + '</td>'
+      + '<td class="muted">' + esc(a.mtime) + '</td><td>' + esc(sha || '') + '</td><td>' + localCell + '</td>'
+      + '<td>'
+      + '<button class="accbtn" data-art="open" data-name="' + esc(a.name) + '" style="padding:1px 8px"' + (a.pulled ? '' : ' disabled') + '>打开文件夹</button> '
+      + '<button class="accbtn" data-art="pull" data-name="' + esc(a.name) + '" style="padding:1px 8px"' + (a.pulled ? ' disabled' : '') + '>拉回</button> '
+      + '<button class="accbtn no" data-art="del" data-name="' + esc(a.name) + '" style="padding:1px 8px"' + (a.pulled ? '' : ' disabled') + '>删除</button>'
+      + '</td>';
     tb.appendChild(tr);
   });
+  document.querySelectorAll('#arts button[data-art]').forEach((b) => b.onclick = () => {
+    const name = b.getAttribute('data-name');
+    if (b.getAttribute('data-art') === 'del') {
+      if (!confirm('删除本地产物（WSL dist/ 里的那份不动）：\\n' + name)) return;
+      act('artifact-delete', { name }).then((j) => { if (j && j.ok) renderArtifacts(lastArtifacts, commit); });
+      return;
+    }
+    act(b.getAttribute('data-art') === 'open' ? 'open' : 'pull', { name });
+  });
+  const od = $('openPullDir');
+  if (od) od.onclick = () => act('open', {});
 }
 
 const es = new EventSource(BASE + 'events?' + WSP() + 'token=' + encodeURIComponent(token));
@@ -1733,7 +1886,37 @@ const server = createServer(async (req, res) => {
       const p = pushReadiness(k);
       return json(200, { ok: true, acceptance: r.acceptance, push: { ok: p.ok, reason: p.reason } });
     }
-    if (act === 'pull') { await refreshArtifacts(); return json(200, pullArtifacts(true)); }
+    if (act === 'pull') {
+      const only = String(payload.name || '');
+      await refreshArtifacts();
+      if (only && !artifacts.some((a) => a.name === only)) return json(404, { ok: false, error: `dist/ 里没有 ${only}` });
+      return json(200, pullArtifacts(true, only));
+    }
+    // 打开产物所在的**本地**文件夹（定位到具体文件）。下载按钮改成它：产物默认已自动拉回本地，
+    // 直接打开文件夹比再走一遍 HTTP 下载更贴近实际用法（右键复制/拖去做刷机）。
+    if (act === 'open') {
+      const name = String(payload.name || '');
+      if (!name) { mkdirSync(PULL_DIR, { recursive: true }); return json(200, openInExplorer(PULL_DIR)); }
+      const p = localArtifactPath(name);
+      if (!p) return json(400, { ok: false, error: '产物名非法' });
+      if (!existsSync(p)) return json(404, { ok: false, error: `本地没有 ${name}（先「拉回」）` });
+      return json(200, openInExplorer(p));
+    }
+    // 删本地副本。**只删拉回目录里的文件**，绝不动 WSL 侧 dist/（那是构建产物，由打包脚本/「清理」管）。
+    if (act === 'artifact-delete') {
+      const names = Array.isArray(payload.names) ? payload.names : [payload.name];
+      const done = [], missing = [];
+      for (const raw of names) {
+        const p = localArtifactPath(raw);
+        if (!p) return json(400, { ok: false, error: `产物名非法：${raw}` });
+        if (!existsSync(p)) { missing.push(raw); continue; }
+        try { rmSync(p, { force: true }); done.push(raw); push(`已删除本地产物：${p}`, 'ok'); }
+        catch (err) { return json(500, { ok: false, error: `删除失败 ${raw}：${String(err.message).split('\n')[0]}` }); }
+      }
+      await refreshArtifacts();
+      broadcastStatus();
+      return json(200, { ok: true, deleted: done, missing });
+    }
     // stop 必须走 killCurrentJob：它是**控制动作**，既不能受 runAction 的 `if (current)` 守卫
     // 阻挡（那会让停止按钮形同虚设），也不该在 history 里记一条 PASS 挤掉真实构建结果。
     if (act === 'stop') return json(200, killCurrentJob('手动停止', 'stopped'));

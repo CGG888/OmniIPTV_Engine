@@ -218,6 +218,19 @@ window.__ModuleLoader__.load({
             row('HEAD', ((st.commit && st.commit.sha) || '?')
               + (st.commit && st.commit.kind ? '（' + (KIND_TEXT[st.commit.kind] || '未知') + '）' : '')),
             (function () {
+              // GitHub 链接由 agent 按远端地址拼好（不需要 token/API）：commit 页 + 该提交的 checks 页
+              const c = st && st.commits ? st.commits.find((x) => st.commit && x.sha === st.commit.sha) : null;
+              const label = (c && (c.url || c.checksUrl)) ? c.sha : '';
+              if (!label) return null;
+              return React.createElement('div', { style: { margin: '2px 0' } },
+                React.createElement('span', { style: { color: '#94a3b8' } }, 'GitHub：'),
+                React.createElement('a', { href: c.url || c.checksUrl, target: '_blank', rel: 'noreferrer', style: { color: '#60a5fa' } }, label),
+                c.checksUrl ? React.createElement('span', null, ' · ',
+                  React.createElement('a', { href: c.checksUrl, target: '_blank', rel: 'noreferrer', style: { color: '#60a5fa' } }, 'CI 运行')) : null,
+                c.releaseUrl ? React.createElement('span', null, ' · ',
+                  React.createElement('a', { href: c.releaseUrl, target: '_blank', rel: 'noreferrer', style: { color: '#60a5fa' } }, 'Release ' + (c.tag || ''))) : null);
+            })(),
+            (function () {
               const c = latestAcceptance(st);
               if (!c) return row('实体机验收', '—');
               const a = c.acceptance || {};
