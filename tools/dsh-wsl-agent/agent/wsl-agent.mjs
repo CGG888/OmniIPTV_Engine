@@ -492,9 +492,12 @@ const artifactSha = (name) => shaKey((SHA_IN_NAME_RE.exec(String(name || '')) ||
  *    走 `pruneRemoteArtifacts()`，不受本许可限制（本地产物仍在，验收照样能继续）。 */
 function artifactLicence(name) {
   const sha = artifactSha(name);
-  if (!sha) return { ok: false, sha: '', state: 'none', reason: '产物名里没有 commit 短 sha：无法关联验收，按 fail-closed 不许删' };
+  // 名字里没有 commit 短 sha = 与任何验收都无关（手动塞进 dist/ 的包、测试夹具留下的文件）
+  // → 不是验收对象，**可以直接删**（否则这类文件会在列表里灰着删不掉，永远清不掉）。
+  if (!sha) return { ok: true, sha: '', state: 'unlinked', exempt: true, reason: '产物名里没有 commit 短 sha：不与任何验收关联，可直接删' };
+  // 有 sha 但归档里没有这条：不是本插件门禁出的包（谁手放的、或归档被裁剪），**说不出它的来路** → fail-closed
   const r = commitArchive.get(sha);
-  if (!r) return { ok: false, sha, state: 'none', reason: `没有 ${sha} 的验收归档（不是本插件门禁出的包，或归档已被裁剪）` };
+  if (!r) return { ok: false, sha, state: 'none', reason: `没有 ${sha} 的验收归档（不是本插件门禁出的包，或归档已被裁剪）：来路说不清，先别删` };
   // ★ **免验收的提交不受本许可约束**（用户口径 2026-09-13）：纯文档 / 工具改动根本不做实体机验收
   //   （`settleAcceptance` 对这两类直接 return），所以它们的产物**没有"待验收"这回事** ——
   //   拿"已通过验收"当删除前提会让这些包永远删不掉（实测：dist/ 里堆着 e4acd7d[docs]、19c0aa2[tools]
@@ -1449,6 +1452,14 @@ async function pushCleanup() {
   broadcastStatus();
   return { ok: true, ref, deleted, seconds, token: ctx.tokenInfo };
 }
+/** 给人和 AI 复制的**推送命令**：一律带 `-C "<仓库>"`。
+ *  ★ 为什么不给裸 `git push github main`：用户在一个 shell 里跑它时，**cwd 是哪个仓库就推哪个仓库** ——
+ *  实测用户在另一个工作区（SrcBox，只有 origin 没有 github 远端）里跑了它，得到
+ *  `fatal: ambiguous argument 'github/main'` + `error: No such remote 'github'`，
+ *  看上去像"工具坏了"，其实是命令没带仓库。带 `-C` 后在任何目录都对；路径用正斜杠
+ *  （bash 里反斜杠是转义符，Windows 的 git 两种都认）。 */
+const pushCmdFor = (branch) => `git -C "${String(WIN_REPO).replace(/\\/g, '/')}" push ${REMOTE_NAME} ${branch || 'main'}`;
+
 /** `/status` 里的反馈摘要（**只回计数与最新一条**，不塞整个队列）。 */
 function feedbackSummary() {
   const un = feedbackUnacked();
@@ -1914,7 +1925,7 @@ function releasePreflight(tagRaw) {
   const exists = [...tags.values()].includes(tag);
   if (exists) warnings.push({ id: 'tag-exists', msg: `tag ${tag} 已存在：重打会移动它（CI 也会重跑一次全量构建）` });
   // 3) 该提交已推送
-  if (!pushedSet().has(short)) blockers.push({ id: 'pushed', msg: `${short} 还没推到 ${watch.ref}`, fix: 'git push github main' });
+  if (!pushedSet().has(short)) blockers.push({ id: 'pushed', msg: `${short} 还没推到 ${watch.ref}`, fix: pushCmdFor('main') });
   else oks.push({ id: 'pushed', msg: `已推送：${short} 在 ${watch.ref} 上` });
   // 4) 工作树干净
   if (!treeClean()) blockers.push({ id: 'dirty', msg: '工作树不干净（tag 会指向一个不是工作树内容的提交）', fix: '先提交' });
@@ -1941,9 +1952,9 @@ function releasePreflight(tagRaw) {
   // 8) GitHub 侧可用性（token 在不在）
   if (!githubToken()) warnings.push({ id: 'gh-token', msg: '没有 GitHub token：发版后无法用 /gh-log 读运行日志', fix: '确认 ~/.git-credentials 里有 github 凭据' });
   const plan = [
-    exists ? `# tag 已存在，重打请确认：git tag -f ${tag} && git push -f github refs/tags/${tag}`
-      : `git tag -a ${tag} -m "${tag}"`,
-    `git push github refs/tags/${tag}`,
+    exists ? `# tag 已存在，重打请确认：git tag -f ${tag} && git -C "${String(WIN_REPO).replace(/\\/g, '/')}" push -f ${REMOTE_NAME} refs/tags/${tag}`
+      : `git -C "${String(WIN_REPO).replace(/\\/g, '/')}" tag -a ${tag} -m "${tag}"`,
+    `git -C "${String(WIN_REPO).replace(/\\/g, '/')}" push ${REMOTE_NAME} refs/tags/${tag}`,
   ];
   return { ok: blockers.length === 0, tag, sha: short, version: ver, blockers, warnings, oks, plan };
 }
@@ -2115,6 +2126,8 @@ function status() {
     tokenFile: TOKEN_FILE,
     port: PORT,
     url: `http://${HOST}:${PORT}/`,
+    // 给人和 AI 复制的推送命令（**带 -C "<仓库>"**，在任何目录执行都对；见 pushCmdFor 的事故注释）
+    pushCmd: pushCmdFor('main'),
     workspace: WIN_REPO,
     limits: { jobTimeoutMs: JOB_TIMEOUT_MS, idleTimeoutMs: IDLE_TIMEOUT_MS, streamTimeoutMs: STREAM_TIMEOUT_MS, historyMax: HISTORY_MAX, logMaxBytes: LOG_MAX_BYTES, refreshMs: REFRESH_MS, ghRefreshMs: GH_REFRESH_EVERY * Math.max(2000, REFRESH_MS), sizeBudgetBytes: SIZE_BUDGET_BYTES, cargoJobs: CARGO_JOBS_TOTAL, ghLogsKeep: GH_LOGS_KEEP },
     // HEAD 自身的类型（单提交口径）—— 给面板显示"这个提交要不要门禁"用；
@@ -3071,6 +3084,22 @@ function pushOfRow(r) {
   return v;
 }
 
+/** 归档行的**有效验收态**：门禁没过的提交**不是验收对象**（用户口径 2026-09-13）——
+ *  它的处置是"再提一个新提交修正后重推"，既不推也不验。持久化状态里可能还留着**旧版**写下的
+ *  `pending`（那时还没有这条规则；实测用户点名：`2be6716` 已 FAIL 却还挂着"待验收"），
+ *  所以读取时也按现规则归一，而不是只靠"下一个任务结算"去改（那样老记录会一直挂着）。
+ *  **已 passed 的人工结论不动**。返回 `{ acc, deadEnd }`。 */
+function effectiveAcceptance(r) {
+  const acc0 = r.acceptance || blankAcceptance();
+  const eff = r.gateStatus || r.status || 'none';
+  const deadEnd = r.kind !== 'docs' && r.kind !== 'tools' && eff !== 'pass' && acc0.state !== 'passed';
+  if (!deadEnd) return { acc: acc0, deadEnd: false, eff };
+  return {
+    acc: { ...acc0, state: 'none', note: acc0.note || `门禁结论 ${eff}：由新提交修正后重推，本提交不需要验收` },
+    deadEnd: true, eff,
+  };
+}
+
 const commitList = () => {
   const onRemote = pushedSet();
   const web = remoteWebUrl();
@@ -3083,6 +3112,7 @@ const commitList = () => {
       // 链接一律基于**全 sha**；API 拿到什么就显示什么（run 的真实链接 + 结论），
       // 拿不到时退回确定性的通用页，且不假装有 run。
       const gh = ghCache.get(r.sha) || null;
+      const ea = effectiveAcceptance(r); // ★ 门禁没过的提交在这里被归一成"不需要验收"
       return {
         sha: r.sha, subject: r.subject,
         firstAt: stampMs(r.firstAtMs), lastAt: stampMs(r.lastAtMs || r.firstAtMs),
@@ -3109,8 +3139,11 @@ const commitList = () => {
         gateStatus: r.gateStatus || '',
         // 各架构二进制的体积留痕（发版预检/趋势读它；来源是构建脚本打的 `==> 体积：N B`）
         binaryBytes: r.binaryBytes || {},
-        acceptance: r.acceptance || blankAcceptance(),
-        acceptanceState: (r.acceptance && r.acceptance.state) || 'none',
+        acceptance: ea.acc,
+        acceptanceState: ea.acc.state || 'none',
+        // 门禁没过 → 不是验收对象（面板据此显示「不需验收」而不是「待验收」）
+        acceptanceDeadEnd: ea.deadEnd,
+        acceptanceNote: ea.acc.note || '',
         produced: r.produced || {},
         // 推送判定也一起下发：面板/AI 不必自己拼规则（钩子走 /push-check 的纯文本口径）
         push: (() => { const p = pushOfRow(r); return { ok: p.ok, reason: p.reason }; })(),
@@ -3232,6 +3265,13 @@ function loadState() {
       if ((r.kind === 'tools' || r.kind === 'docs') && r.acceptance && r.acceptance.state === 'pending') {
         r.acceptance = blankAcceptance();
       }
+      // ★ **门禁没过的提交也不是验收对象**（用户口径 2026-09-13）：旧版状态里留下的 pending 一并归一，
+      //   否则面板会一直挂着"待验收"（实测用户点名：`2be6716` 已 FAIL 却显示待验收）。
+      const ea = effectiveAcceptance(r);
+      if (ea.deadEnd && r.acceptance.state === 'pending') {
+        r.acceptance = ea.acc;
+        reclassified++;
+      }
     }
     if (reclassified) push(`已按当前规则重算 ${reclassified} 条归档的改动类型（纯文档/工具改动/文档+代码/纯代码）`, 'ok');
     push(`已恢复上次状态：历史 ${history.length} 条、commit 归档 ${commitArchive.size} 个、任务号续至 #${jobSeq}${raw.savedAt ? `（存于 ${raw.savedAt}）` : ''}`, 'ok');
@@ -3350,8 +3390,9 @@ a{color:var(--accent)}a:hover{color:#93c5fd}
 .b-timeout{background:#7c2d12}.b-stopped{background:#3f3f46}.b-running{background:#78350f;color:#fde68a}
 /* 改动类型徽标：纯文档=灰（免门禁），纯代码/文档+代码=蓝（要门禁）。颜色刻意与"错误分类"错开。 */
 .b-docs{background:#334155;color:#cbd5e1}.b-tools{background:#0e7490;color:#cffafe}.b-code{background:#1d4ed8}.b-mixed{background:#5b21b6}.b-unknown{background:#3f3f46;color:#94a3b8}
-/* 验收状态：待验收=琥珀（要人动手），已验收=绿，打回=红。 */
+/* 验收状态：待验收=琥珀（要人动手），已验收=绿，打回=红；不需验收=灰（门禁没过的死胡同提交）。 */
 .b-acc-pending{background:#78350f;color:#fde68a}.b-acc-pass{background:#14532d;color:#bbf7d0}.b-acc-fail{background:#7f1d1d;color:#fecaca}
+.b-acc-none{background:#3f3f46;color:#cbd5e1}
 /* 验收卡片：待验收时整卡描边高亮，避免"忘了推"。 */
 #accCard.pending{border-color:#f59e0b;box-shadow:0 0 0 1px #78350f inset}
 #accCard.failed{border-color:#ef4444}
@@ -3683,8 +3724,12 @@ function cmtRow(c) {
     + '">' + esc(KIND_TEXT[kk] || KIND_TEXT.unknown) + '</span>';
   // 验收状态与门禁状态并排：光看 PASS/FAIL 看不出"能不能推"。
   const accS = (c.acceptance && c.acceptance.state) || 'none';
-  const accTag = accS === 'none' ? '' : ' <span class="badge b-acc-' + esc(accS) + '">'
-    + (accS === 'pending' ? '待验收' : accS === 'passed' ? '已验收' : '验收未过') + '</span>';
+  // 门禁没过的提交**不是验收对象**（用户口径 2026-09-13）：显示「不需验收」而不是「待验收」——
+  // 否则会看到"FAIL + 待验收"这种自相矛盾的组合，还让人以为自己得去验一个已经作废的提交。
+  const accTag = c.acceptanceDeadEnd
+    ? ' <span class="badge b-acc-none" title="' + esc(c.acceptanceNote || '门禁未通过：由新提交修正后重推，不需要验收') + '">不需验收</span>'
+    : (accS === 'none' ? '' : ' <span class="badge b-acc-' + esc(accS) + '">'
+      + (accS === 'pending' ? '待验收' : accS === 'passed' ? '已验收' : '验收未过') + '</span>');
   const shaCell = c.url
     ? '<a href="' + esc(c.url) + '" target="_blank" rel="noreferrer" title="在 GitHub 上打开该提交">' + esc(c.sha) + '</a>'
     : esc(c.sha);
@@ -4052,6 +4097,12 @@ function act(name, extra) {
 let accState = { sha: '', state: 'none' };
 /** 上一次渲染验收卡的服务端签名（见 renderAcceptance：签名没变就不重建，避免清掉用户正在填的内容）。 */
 let lastAccSig = '';
+/** 页面侧要显示的推送命令：以 /status.pushCmd 为准（服务端拼好、带 -C "<仓库>"），
+ *  拿不到时退回一个**明确指向本仓库**的等价写法 —— 绝不显示裸 "git push github main"
+ *  （那会在别的仓库里执行，用户实测被这个坑到：SrcBox 只有 origin，于是报 "No such remote 'github'"）。 */
+function pushCmdText() {
+  return (lastStatus && lastStatus.pushCmd) || ('git -C "' + String((lastStatus && lastStatus.repo) || '.').replace(/\\\\/g, '/') + '" push github main');
+}
 const ACC_LABEL = { pending: '待验收', passed: '已验收', failed: '验收未通过', none: '无待验收' };
 const accKindText = (k) => (KIND_TEXT[k] || KIND_TEXT.unknown);
 
@@ -4154,7 +4205,8 @@ function renderAcceptance(s) {
         : '（无记录）')
       + '；本地产物保留在列表里，要清就在产物卡点「删除」。'
       + (pr && pr.ok ? '' : ' 推送可用回查表里 HEAD 行的「推送」按钮重试。') + '</div>'
-      + '<code>git push github main</code> <button class="accbtn" id="' + bid + '-copy">复制命令</button></div>'
+      + '<code id="' + bid + '-cmd">' + esc(pushCmdText()) + '</code> <button class="accbtn" id="' + bid + '-copy">复制命令</button>'
+      + ' <span class="muted">（已带 -C &lt;仓库&gt;，在任何目录执行都对）</span></div>'
     : (acc.state === 'failed' ? '<div class="muted">修好之后重新 commit（新 sha 会重新走门禁与验收）。</div>'
       : '<div class="muted">验收通过前，推送会被 pre-push 钩子拦下。</div>');
   body.innerHTML =
@@ -4193,7 +4245,7 @@ function renderAcceptance(s) {
   const okBtn = $(bid + '-ok'), noBtn = $(bid + '-no'), cpBtn = $(bid + '-copy');
   if (okBtn) okBtn.onclick = () => send('passed');
   if (noBtn) noBtn.onclick = () => send('failed');
-  if (cpBtn) cpBtn.onclick = () => { const t = 'git push github main'; if (navigator.clipboard) navigator.clipboard.writeText(t); else log.textContent += t + String.fromCharCode(10); cpBtn.textContent = '已复制'; };
+  if (cpBtn) cpBtn.onclick = () => { const t = pushCmdText(); if (navigator.clipboard) navigator.clipboard.writeText(t); else log.textContent += t + String.fromCharCode(10); cpBtn.textContent = '已复制'; };
 }
 /** 验收记录的空白形状（页面侧只需要 state/artifacts 等几个字段；后端 blankAcceptance 在浏览器里不可见）。 */
 function blankAcc() { return { state: 'none', at: '', by: '', note: '', reason: '', device: '', firmware: '', checks: {}, artifacts: [], push: null, remoteDeleted: null }; }
