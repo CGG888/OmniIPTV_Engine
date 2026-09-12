@@ -1199,14 +1199,40 @@ function runGit(args, timeoutMs = 180000) {
 /** 对外只给"能不能用 + 指纹"，绝不带真值。 */
 const stripToken = (v) => ({ ok: v.ok, repo: v.repo, source: v.source, fp: v.fp, warn: v.warn, at: v.at });
 
-/** 同步读缓存（`/status` 用，**绝不在状态广播里 spawn git**）；没探测过返回 ok:null。 */
-function tokenSummary(repoKey) {  const key = normRepo(repoKey);
+/** 同步读缓存（`/status` 用，**绝不在状态广播里同步 spawn git**）；没有结论就**后台补一次**。
+ *  ★ 为什么不能只回"未探测"：`tokenCache` 只在内存里，**重启后就空了** —— 于是明明已经绑定过的仓库
+ *  在面板上显示"未探测"，必须手动点一次「测试推送凭据」才正常（用户实测反馈）。这里按 `/health`、
+ *  `/artifacts` 同一套口径处理：**快路径先回，后台刷新，落地后广播**。 */
+let tokenResolveInflight = null;
+let tokenAttemptAt = 0;
+const TOKEN_RETRY_MS = numOf('--token-retry', process.env.WSL_AGENT_TOKEN_RETRY || 60000);
+const TOKEN_SWEEP_MS = numOf('--token-sweep', process.env.WSL_AGENT_TOKEN_SWEEP || 300000);
+/** 后台补一次凭据判定（不阻塞请求）。冷启动与长期运行都需要：外部可能在 GCM 里改过凭据。 */
+function kickTokenResolve(force = false) {
+  const repo = currentRepoKey();
+  if (!repo || tokenResolveInflight) return;
+  const now = Date.now();
+  if (!force && now - tokenAttemptAt < TOKEN_RETRY_MS) return;
+  const hit = tokenCache.get(repo);
+  if (!force && hit && now - hit.at < TOKEN_SWEEP_MS) return;
+  tokenAttemptAt = now;
+  tokenResolveInflight = resolveRepoToken(repo, true, currentRepoRaw())
+    .catch(() => null)
+    .then((v) => {
+      tokenResolveInflight = null;
+      broadcastStatus();
+      return v;
+    });
+}
+function tokenSummary(repoKey) {
+  const key = normRepo(repoKey);
   const hit = key ? tokenCache.get(key) : null;
   const v = hit ? hit.v : null;
+  if (key && !v) kickTokenResolve();
   return {
     repo: key, ok: v ? v.ok : null, source: (v && v.source) || '', fp: (v && v.fp) || '',
-    warn: (v && v.warn) || (v ? '' : '未探测（打开面板或 GET /tokens 会探测一次）'), at: (v && v.at) || '',
-    configured: !!GH_CREDS[key], credHelper: GH_CRED_HELPER,
+    warn: (v && v.warn) || (v ? '' : '正在探测…（后台问一次 git 凭据，稍后自动显示）'),
+    at: (v && v.at) || '', pending: !v, configured: !!GH_CREDS[key], credHelper: GH_CRED_HELPER,
   };
 }
 
@@ -4238,8 +4264,11 @@ function onListening() {
       const shas = commitList().slice(0, 3).map((c) => c.fullSha || c.sha).filter(Boolean);
       if (shas.length) refreshGhRuns(shas).catch(() => { /* 网络/限流都不该影响门禁 */ });
     }
+    // 凭据判定也要"会自己刷新"：内部按 TOKEN_SWEEP_MS 判断新鲜度，过期才真去问 git（并广播）
+    kickTokenResolve();
   }, Math.max(2000, REFRESH_MS)).unref?.();
   refreshArtifacts();
+  kickTokenResolve(true); // 冷启动就把结论取回来，面板不必手动点「测试推送凭据」
   console.log('wsl-agent 已启动（仅本机 127.0.0.1）：');
   console.log(`  ${urlWithToken()}`);
   console.log(`  端口 ${PORT}${PORT_EXPLICIT ? '（--port 显式指定）' : `（按工作区派生自 ${WS_KEY}）`}`);

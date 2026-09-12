@@ -288,13 +288,15 @@ window.__ModuleLoader__.load({
               btn(busy === 'net' ? '测试中…' : '测试 GitHub 通道', () => testNet(), !!busy || !cur.running),
               btn(busy === 'testtok' ? '探测中…' : '测试推送凭据', () => testTok(), !!busy || !cur.running),
             ]),
-            // 推送与凭据（**按仓库**）：绑定 = 拉起 git 凭据（GCM 弹窗），token 从不经过浏览器
-            btnRow('⑥ 推送（按仓库的凭据）', [
-              btn(busy === 'token-bind' ? '绑定中…（在弹窗里操作）' : '绑定 git 凭据',
-                () => postAct('token-bind', { repo: (st && st.token && st.token.repo) || '' }, '绑定'), !!busy || !cur.running),
+            // 推送与凭据（**按仓库**）：绑定 = 拉起 git 凭据（GCM 弹窗），token 从不经过浏览器。
+            // ★ 按钮文案与标题**跟着状态走**（过去写死"绑定 git 凭据"，绑定成功后看起来像没生效）。
+            btnRow('⑥ 推送 · ' + (st && st.token && st.token.repo ? st.token.repo + ' · ' + tokenStateText(st.token) : '读不到仓库'), [
+              btn(busy === 'token-bind' ? '绑定中…（在弹窗里操作）'
+                : (st && st.token && st.token.ok ? '重新绑定（已绑定 · 指纹 ' + st.token.fp + '）' : '绑定 git 凭据'),
+              () => postAct('token-bind', { repo: (st && st.token && st.token.repo) || '' }, '绑定'), !!busy || !cur.running),
               btn('清除凭据', () => postAct('token-clear', { repo: (st && st.token && st.token.repo) || '' }, '清除'), !!busy || !cur.running),
               btn(busy === 'push' ? '推送中…' : '推送到 GitHub',
-                () => postAct('push', { ref: (st && st.watch && st.watch.ref) || 'github/main' }, '推送'), !!busy || !cur.running),
+                () => postAct('push', { ref: (st && st.watch && st.watch.ref) || 'github/main' }, '推送'), !!busy || !st || !st.token || !st.token.ok || !cur.running),
             ]),
             btnRow('⑤ 实体机验收', [
               btn(busy === 'acc' ? '处理中…' : '去完整面板验收', async () => {
@@ -375,13 +377,19 @@ window.__ModuleLoader__.load({
       proxy: 'proxy（只走本地代理）',
       mirror: 'mirror（镜像只服务公开下载；API 仍走直连/代理）',
     };
+    /** 一句话状态（按钮标题/状态行共用）：**只显示来源与指纹，绝不显示真值**。 */
+    const tokenStateText = (n) => {
+      if (!n || n.ok === null) return '未探测';
+      if (n.ok) return '已绑定' + (n.source ? '（' + n.source : '') + (n.fp ? ' · 指纹 ' + n.fp : '') + (n.source ? '）' : '');
+      return '未就绪';
+    };
     /** 状态卡上的一行：**按仓库**的推送凭据（只显示来源/指纹，绝不显示真值）。 */
     const tokenLine = (n) => {
       if (!n || !n.repo) return '—（读不到 github 远端）';
       if (n.ok === null) return n.repo + ' · 未探测（点「测试凭据」或「绑定」）';
       const src = n.source ? ' · 来源 ' + n.source : '';
       const fp = n.fp ? ' · 指纹 ' + n.fp : '';
-      return n.repo + (n.ok ? ' · 已就绪' + src + fp : ' · **未就绪**' + (n.warn ? '：' + n.warn : ''))
+      return n.repo + (n.ok ? ' · 已绑定' + src + fp : ' · **未就绪**' + (n.warn ? '：' + n.warn : ''))
         + (n.credHelper ? '（绑定后端 ' + n.credHelper + '）' : '');
     };
 
