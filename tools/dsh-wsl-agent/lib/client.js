@@ -186,6 +186,9 @@ window.__ModuleLoader__.load({
             row('工作区', cur.root),
             row('端口', cur.port),
             row('归属', cur.managed ? '本插件托管（随 DSH 主进程存活）' : (cur.running ? '外部实例（面板仍可停止它）' : '—')),
+            cur.agentSource ? row('agent 来源', cur.agentSource === 'bundled'
+              ? '插件包自带（agent/wsl-agent.mjs）'
+              : (cur.agentSource === 'workspace' ? '工作区里的 tools/wsl-agent.mjs（回退）' : '缺失')) : null,
             row('自动门禁（设置）', gateText(cur.auto, cur.trigger, cur.autoRef, cur.autoArch)),
             row('门禁将执行（本提交按类型）', gateChain(st, cur.kind || 'code')),
             row('门禁链（设置）', gateChain(st, 'code')),
@@ -418,7 +421,7 @@ window.__ModuleLoader__.load({
             (cfg.workspaces || []).map((w, i) => React.createElement('div', { key: i, style: { display: 'flex', gap: 6, alignItems: 'center', margin: '4px 0' } },
               React.createElement('input', { value: w.name || '', placeholder: '名称', onChange: (e) => patchWs(i, { name: e.target.value }),
                 style: Object.assign({}, box, { width: 130 }) }),
-              React.createElement('input', { value: w.root || '', placeholder: '仓库绝对路径（含 tools/wsl-agent.mjs）',
+              React.createElement('input', { value: w.root || '', placeholder: '仓库绝对路径（agent 由插件自带，仓库里没有也能跑）',
                 onChange: (e) => patchWs(i, { root: e.target.value }), style: Object.assign({}, box, { flex: 1, minWidth: 260 }) }),
               React.createElement('input', { value: w.wslRepo || '', placeholder: 'wslRepo', onChange: (e) => patchWs(i, { wslRepo: e.target.value }),
                 style: Object.assign({}, box, { width: 110 }) }),

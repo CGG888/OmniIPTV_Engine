@@ -7,7 +7,7 @@
 
 ## 0. 铁律（违反即坏）
 
-1. **构建门禁：本地 WSL 优先，CI 兜底（2026-09-12 起）**——本地编译/测试是**首选门禁**（见 §7「本地编译门禁」，经 `tools/wsl-agent.mjs` 走 WSL）；CI（GitHub Actions）只作二道门禁，仅 tag 与手动 dispatch 触发，以省额度。**禁止**在 Windows 原生环境直接跑 `cargo build/check/test`（Linux-only 代码在 Windows 编不过；WSL1 下必须限并发 `CARGO_BUILD_JOBS=4`）。
+1. **构建门禁：本地 WSL 优先，CI 兜底（2026-09-12 起）**——本地编译/测试是**首选门禁**（见 §7「本地编译门禁」，经 `tools/dsh-wsl-agent/agent/wsl-agent.mjs` 走 WSL）；CI（GitHub Actions）只作二道门禁，仅 tag 与手动 dispatch 触发，以省额度。**禁止**在 Windows 原生环境直接跑 `cargo build/check/test`（Linux-only 代码在 Windows 编不过；WSL1 下必须限并发 `CARGO_BUILD_JOBS=4`）。
 2. 每次改动必须 git commit 并 push 到 `main`（英文 commit，见 §6）。
 3. 沟通用简体中文（含分析过程）；代码注释用英文。
 4. 动手前先读相关文件；不确定先提问，不要猜测。
@@ -108,7 +108,7 @@ Rust 编写的 IPTV 智能网关（组播→HTTP，splice 半零拷贝）。现�
 - **md 时间戳规范**：任何 `.md` 内容被修改后，须在文件末尾维护一行 `> 最后更新：YYYY-MM-DD HH:MM`；
   `tasks/*.md` 新条目与 `tasks/docs/文档更新日志.md` 记录同样写全日期+时间。
 - 变更描述从简：描述 / 变更内容 / 测试情况（CI 通过 + 必要验证）。
-- **本地编译门禁（红线）**：由 `tools/wsl-agent.mjs` 监视 HEAD，**本地提交后**（插件默认 `--auto-on commit`，可改 push/manual）或 push 后**自动**执行 `sync → cargo check`；
+- **本地编译门禁（红线）**：由 `tools/dsh-wsl-agent/agent/wsl-agent.mjs`（**随插件包发布**，见插件 README）监视 HEAD，**本地提交后**（插件默认 `--auto-on commit`，可改 push/manual）或 push 后**自动**执行 `sync → cargo check`；
   进产物的改动再跑 `test`、按配置 `build <arch>`，**工具改动只到 check、不出包**，**纯文档直接跳过**（判定口径见 §6 推送前置）；
   门禁红的阶段**立即中断整轮**（fail-fast，后面的阶段标 skipped），必须当轮修完再继续，不得带着未验证的改动推进。CI 只作二道门禁（tag / 手动 dispatch 触发，省 Actions 额度）。
   **流水线形状（阶段化，2026-09-12 起）**：`sync`（独占第一步，打源码包）→ `check` → `test`（各自成组、**串行 barrier**：共用同一份 cargo target 锁，并行只会互相等）→ `build <arch>…`（**并行扇出**：各架构各有 `target/<triple>`，互不抢锁）。
@@ -116,7 +116,7 @@ Rust 编写的 IPTV 智能网关（组播→HTTP，splice 半零拷贝）。现�
   **这些参数都在插件设置里可改**（左栏「WSL 门禁」→ 设置 → 运行参数：并行上限/ cargo 并发 / 面板刷新 / 自动门禁轮询 / 远端产物保留 / 单任务超时 / 无输出超时，越界自动夹回范围），
   改完自动重启该工作区的服务生效；侧栏「运行参数（生效）」一行显示运行中的实际值，可当场核对。改这些不用动命令行。
   面板按阶段显示进度（「当前任务」卡的阶段徽标 + 每个阶段一行历史），`/status` 的 `run.stages` 是"门禁跑到哪一步"的唯一答案。
-  启动：`node tools/wsl-agent.mjs --port 18080 --auto --auto-arch mipsel`（仅绑 127.0.0.1 + token）；多加一个架构时可用 `--max-parallel 2` 并行出包；
+  启动：`node tools/dsh-wsl-agent/agent/wsl-agent.mjs --port 18080 --auto --auto-arch mipsel`（仅绑 127.0.0.1 + token）；多加一个架构时可用 `--max-parallel 2` 并行出包；
   查看/读错：面板 `http://127.0.0.1:18080/?token=…`、`GET /status|/errors|/tail?n=200|/artifacts`、`POST /watch {on,arch}`。
   面板状态**每 10s 周期刷新一次**（`--refresh-interval`，只对打开 SSE 的面板有意义；侧栏走 HTTP 轮询）——
   否则"他处 push / GitHub 新 run"这类**外部变化不产生事件**，界面会一直停在旧状态直到手动刷新。

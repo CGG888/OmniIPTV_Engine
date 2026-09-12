@@ -32,7 +32,7 @@
 //   wsl-agent-state.json      {version, jobSeq, history, watch} —— 重启后面板/任务号/自动门禁接得上
 //   wsl-agent.lock            单实例锁（pid 存活则拒绝启动；--force 接管）
 //
-// 用法：node tools/wsl-agent.mjs [--port 18080] [--token xxx] [--distro Ubuntu]
+// 用法：node tools/dsh-wsl-agent/agent/wsl-agent.mjs [--port 18080] [--token xxx] [--distro Ubuntu]
 //   **不给 --port 就按工作区路径派生**（同一工作区固定，占用时自动顺延；显式给了则不顺延）
 //   **不给 --token 就持久化到 <repo>/.tmp/wsl-agent-token**，这样 URL 跨重启不变
 //   [--token-file p] [--host 恒为 127.0.0.1]

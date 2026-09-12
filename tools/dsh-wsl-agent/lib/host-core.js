@@ -10,18 +10,35 @@
 import { randomBytes } from 'node:crypto';
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
+import { fileURLToPath } from 'node:url';
 
 /** 工作区键：大小写与斜杠差异不该被当成两个工作区。与 wsl-agent 的 WS_KEY 保持一致。 */
 export const workspaceKey = (root) => String(root || '').replace(/\\/g, '/').replace(/\/+$/, '').toLowerCase();
 
-/** FNV-1a，和 tools/wsl-agent.mjs 的 hashPort 完全同一套 —— 两侧算出的默认端口必须一致。 */
+/** FNV-1a，和 agent（`agent/wsl-agent.mjs`）的 hashPort 完全同一套 —— 两侧算出的默认端口必须一致。 */
 export function derivePort(key, { base = 18110, span = 800 } = {}) {
   let h = 2166136261;
   for (const ch of String(key)) { h ^= ch.charCodeAt(0); h = Math.imul(h, 16777619); }
   return base + (Math.abs(h) % span);
 }
 
-/** 一个工作区在本插件里的全部落盘位置（相对该工作区仓库根）。 */
+/** 插件**包内自带**的 agent（随插件一起发布，见 package.json 的 files.agent）。
+ *  它让插件仓库自治：目标仓库里没有 agent 也能被托管（这是"上传到 DSH 插件仓库后装上就能用"的前提）。 */
+export const BUNDLED_AGENT = fileURLToPath(new URL('../agent/wsl-agent.mjs', import.meta.url));
+/** 老位置：agent 曾住在工作区的 `tools/wsl-agent.mjs`。保留为**回退**（老仓库/自己改过 agent 的场景）。 */
+export const legacyAgentOf = (repoRoot) => join(repoRoot, 'tools', 'wsl-agent.mjs');
+
+/** agent 脚本用哪一份：**包内优先**，没有才回退工作区里的老位置。
+ *  返回 `{ script, source: 'bundled' | 'workspace' | 'missing' }` —— source 会下发到面板，
+ *  免得"到底跑的是哪一份 agent"要靠猜（插件与 agent 版本必须匹配，混用会出怪问题）。 */
+export function agentScriptOf(repoRoot) {
+  if (existsSync(BUNDLED_AGENT)) return { script: BUNDLED_AGENT, source: 'bundled' };
+  const legacy = legacyAgentOf(repoRoot);
+  return { script: legacy, source: existsSync(legacy) ? 'workspace' : 'missing' };
+}
+
+/** 一个工作区在本插件里的全部落盘位置（相对该工作区仓库根）。
+ *  ★ agent 脚本**不在工作区里**：它在插件包内（`agent/`），只有回退时才用工作区那份。 */
 export function agentPaths(repoRoot) {
   const tmp = join(repoRoot, '.tmp');
   return {
@@ -30,7 +47,7 @@ export function agentPaths(repoRoot) {
     lock: join(tmp, 'wsl-agent.lock'),
     log: join(tmp, 'wsl-agent.log'),
     token: join(tmp, 'wsl-agent-token'),
-    script: join(repoRoot, 'tools', 'wsl-agent.mjs'),
+    script: agentScriptOf(repoRoot).script,
   };
 }
 
@@ -185,15 +202,20 @@ export function proxyTarget(repoRoot) {
   return { port: lock.port, url: lock.url, pid: lock.pid, workspace: lock.workspace };
 }
 
-/** 该工作区是否具备被托管的条件；不具备时给一句人能看懂的话。 */
+/** 该工作区是否具备被托管的条件；不具备时给一句人能看懂的话。
+ *  ★ 现在**只要求工作区目录存在**：agent 由插件包自带（`agent/wsl-agent.mjs`），
+ *  目标仓库里有没有 `tools/wsl-agent.mjs` 都行（老仓库回退到那份）。 */
 export function workspaceReadiness(repoRoot) {
   const { script, token } = agentPaths(repoRoot);
+  const src = agentScriptOf(repoRoot);
   if (!existsSync(repoRoot)) return { ok: false, reason: `工作区目录不存在：${repoRoot}` };
-  if (!existsSync(script)) return { ok: false, reason: `找不到 ${script}（工作区根要指向含 tools/wsl-agent.mjs 的仓库）` };
+  if (src.source === 'missing' || !existsSync(script)) {
+    return { ok: false, reason: `找不到 agent 脚本（包内的 ${BUNDLED_AGENT} 与工作区的 ${legacyAgentOf(repoRoot)} 都不存在；插件可能装坏了，重装一次）` };
+  }
   if (!existsSync(dirname(token))) {
     try { mkdirSync(dirname(token), { recursive: true }); } catch { return { ok: false, reason: `无法创建 ${dirname(token)}` }; }
   }
-  return { ok: true, reason: '' };
+  return { ok: true, reason: '', agentSource: src.source };
 }
 
 /** 取（必要时**自动生成**）本工作区的 token。

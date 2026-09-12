@@ -19,6 +19,7 @@ import { homedir } from 'node:os';
 import { join } from 'node:path';
 import {
   workspaceKey, derivePort, agentPaths, readLock, pidAlive, checkTrust, spawnSpec, TUNING, TUNING_KEYS,
+  agentScriptOf, BUNDLED_AGENT,
   configFileOf, readJsonFile, writeJsonFile, normalizeConfig, migrateConfig, CONFIG_VERSION,
   DEFAULT_ACCEPT_CHECKS, DEFAULT_DEPLOY_HINT,
   ensureToken, workspaceReadiness,
@@ -92,6 +93,8 @@ export function apply(ctx, config = {}) {
       trigger: rec.trigger || cfg.trigger,
       ready: ready.ok,
       reason: ready.reason,
+      // 跑的是包内自带的 agent 还是工作区里那份（插件与 agent 版本必须匹配，混用会出怪问题）
+      agentSource: agentScriptOf(rec.root).source,
       lastError: rec.lastError || '',
     };
   };
@@ -124,7 +127,7 @@ export function apply(ctx, config = {}) {
       return statusOf(rec);
     }
     rec.lastError = '';
-    log(`${rec.name}：已派生（端口 ${derivePort(key)}，托管中）`);
+    log(`${rec.name}：已派生（端口 ${derivePort(key)}，agent=${agentScriptOf(rec.root).source}，托管中）`);
     // 崩溃自愈：done 结算后清掉 handle 再拉起（Unloading 时 disposed 会挡住）
     let disposed = false;
     rec.handle.done.then((outcome) => {

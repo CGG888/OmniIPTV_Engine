@@ -1,7 +1,12 @@
 # dsh-wsl-agent
 
-把 `tools/wsl-agent.mjs` 从「每次对话里开一个后台任务」变成**每个工作区一份的常驻服务**，
+把 WSL 构建门禁从「每次对话里开一个后台任务」变成**每个工作区一份的常驻服务**，
 由 DSH 主进程托管，并在**左侧栏**给一个入口，可启动 / 停止 / 重启。
+
+**agent 由插件自带**（`agent/wsl-agent.mjs`，见 `package.json` 的 `files.agent`）：插件包是**自治**的 ——
+目标工作区里**不需要**有 `tools/wsl-agent.mjs` 也能被托管（这是"上传到 DSH 插件仓库后装上就能用"的前提）。
+老仓库里若还有那份副本，只作为**回退**（包内找不到时才用），侧栏「agent 来源」一行会写明当前用的是哪一份 ——
+插件与 agent 版本必须匹配，混用会出怪问题（例如设置改了不生效）。
 
 ## 为什么能"用主进程"而不是对话里的后台进程
 
@@ -15,6 +20,7 @@ DSH 里 `dsh web` 挂载**一棵**插件树，整个 GUI（含全部对话）就
 
 | 文件 | 作用 |
 |---|---|
+| `agent/wsl-agent.mjs` | **真正的 agent**（单文件 Node 服务，在 WSL 里跑门禁/出包/验收/日志）。随插件一起发布；老仓库里的 `tools/wsl-agent.mjs` 只作回退 |
 | `lib/host-core.js` | **纯逻辑、可单测**：工作区键、端口派生（与 agent 同一套 FNV-1a）、锁文件即服务句柄、信任围栏、spawn spec |
 | `lib/index.js` | 宿主半：cordis 接线 —— 注册 `/wsl-agent/*` 路由、用 `ctx.subprocess.spawn` 托管子进程、生命周期收尾 |
 | `lib/client.js` | 浏览器半：手写 lazy-CJS（**无需打包器**），注册 `main` + `sidebar.panellist` 左栏入口与主面板 |
@@ -45,6 +51,11 @@ dsh plugin --profile web install
   我正是这样白追了一轮"幽灵 bug"：明明修好了 `lib/index.js`，重启后行为却纹丝不动。
 
 新增 bundle 层改变了启动组合，装完需重启一次 `dsh web`。装完在 **Settings → Plugins** 应能看到 `dsh-wsl-agent`。
+
+> **独立发布**：本包已**自治**（`files` 含 `agent/`），所以它可以直接作为一个仓库/包发布 ——
+> 使用者把插件指向任意仓库即可（那个仓库里**不需要**有 agent 脚本）。
+> 发布前要做的两件小事：把 `package.json` 的 `private` 改为 `false`（并可补 `repository`），
+> 以及**保持插件与 agent 版本一致**（布局变化与 agent 行为变化都认作 minor，例如插件 `0.2.0` 内含 agent `0.2.0`）。
 
 > 未验证项：`dsh plugin add file:<本地目录>` 之后 bundle 行的 `name` 能否解析到被链接的包。
 > 本包的**宿主半就是包根导出**（`exports["."]`），照 `@liustack/modlens` 的先例，这是能走通的形式。

@@ -5,7 +5,7 @@
 #   - 唯一入口是 release.yml（打 `v*` tag，或手动 workflow_dispatch 发版）通过
 #     `workflow_call` 调用本流程，作为发布前的编译 + 测试门禁；
 #   - 平时 `push main` / `pull_request` **一律不触发**（省 Actions 额度）。
-#     日常编译门禁由本地 WSL 代理负责：`node tools/wsl-agent.mjs … --auto`
+#     日常编译门禁由本地 WSL 代理负责：`node tools/dsh-wsl-agent/agent/wsl-agent.mjs … --auto`
 #     （见 AGENTS §0.1 / §7）。
 #   - 保留 workflow_dispatch 仅供人工单独跑一次门禁（不产出任何发布物）。
 #

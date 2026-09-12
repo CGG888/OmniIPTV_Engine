@@ -1,8 +1,8 @@
 {
   "name": "dsh-wsl-agent",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "private": true,
-  "description": "DSH host+client plugin: one WSL build-agent service per workspace, driven from the left sidebar",
+  "description": "DSH host+client plugin: one WSL build-agent service per workspace (agent bundled), driven from the left sidebar",
   "type": "module",
   "main": "lib/index.js",
   "exports": {
@@ -11,6 +11,7 @@
   },
   "files": [
     "lib",
+    "agent",
     "cordis.patch.yml",
     "README.md"
   ],
