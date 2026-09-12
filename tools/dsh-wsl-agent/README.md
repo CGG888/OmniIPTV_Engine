@@ -20,26 +20,31 @@ DSH 里 `dsh web` 挂载**一棵**插件树，整个 GUI（含全部对话）就
 | `lib/client.js` | 浏览器半：手写 lazy-CJS（**无需打包器**），注册 `main` + `sidebar.panellist` 左栏入口与主面板 |
 | `cordis.patch.yml` | profile 层：把插件行 insert 进插件树 |
 
-## 安装
+## 安装（profile 层）
 
-> **路径带空格时 `dsh plugin add file:` 会失败**：pnpm 在空格处切断 spec，报
-> `Could not install from "D:/github/OmniIPTV"`；`%20` 转义与 `link:` 都不行。本仓库路径
-> `D:\github\OmniIPTV Engine\...` 正好命中。实测可行的是先建一个**无空格的目录联接（junction）**：
+本仓库路径含空格，`dsh plugin add file:<路径>` 会失败：pnpm 在空格处把 spec 切断。
+**不要绕道 junction** —— 更正规也更可靠的是直接把它写进 profile 依赖（JSON 字符串不会被 argv 拆开），
+再用 pnpm 正常安装：
 
 ```powershell
-$j = "$env:USERPROFILE\.dsh\plugin-src\dsh-wsl-agent"
-New-Item -ItemType Directory -Force -Path (Split-Path $j) | Out-Null
-if (Test-Path $j) { Remove-Item $j -Force -Recurse }
-New-Item -ItemType Junction -Path $j -Target "D:\github\OmniIPTV Engine\omni-iptv-engine\tools\dsh-wsl-agent" | Out-Null
+$p = "$env:USERPROFILE\.dsh\profiles\web\package.json"
+$j = Get-Content $p -Raw | ConvertFrom-Json
+$j.dependencies.'dsh-wsl-agent' = 'link:D:/github/OmniIPTV Engine/omni-iptv-engine/tools/dsh-wsl-agent'
+if ($j.dsh.profile.bundles -notcontains 'dsh-wsl-agent') { $j.dsh.profile.bundles = @($j.dsh.profile.bundles) + 'dsh-wsl-agent' }
+# ★ 必须写成无 BOM 的 UTF-8：DSH 用 JSON.parse 读这个文件，BOM 会让它直接报错
+[IO.File]::WriteAllText($p, ($j | ConvertTo-Json -Depth 12), [Text.UTF8Encoding]::new($false))
 
-dsh plugin --profile web add "file:$($j -replace '\\','/')"
+cd "$env:USERPROFILE\.dsh\profiles\web"
+dsh plugin --profile web install
 ```
 
-- 实测**确实会把本包提升为 profile 层**：`dsh.profile.bundles` 追加 `dsh-wsl-agent`，`dependencies` 记成 `file:...`。
-- 源码仍改在仓库里（junction 指过去），**junction 不要删**。
-- 新增 bundle 层改变了启动组合，需重启一次 `dsh web`；之后改用户补丁是 `patchReload: live` 热重挂。
+**务必用 `link:` 而不是 `file:`**，这是本项目踩过的最大一个坑：
 
-装完在 **Settings → Plugins** 应能看到 `dsh-wsl-agent`。
+- `link:` → `node_modules/dsh-wsl-agent` 是指向本仓库的 junction，**改插件源码后重启 `dsh web` 即是新代码**。
+- `file:` → pnpm 会把它**拷成快照**。之后无论你改多少次源码、重启多少次，跑的都还是**安装那一刻**的旧代码。
+  我正是这样白追了一轮"幽灵 bug"：明明修好了 `lib/index.js`，重启后行为却纹丝不动。
+
+新增 bundle 层改变了启动组合，装完需重启一次 `dsh web`。装完在 **Settings → Plugins** 应能看到 `dsh-wsl-agent`。
 
 > 未验证项：`dsh plugin add file:<本地目录>` 之后 bundle 行的 `name` 能否解析到被链接的包。
 > 本包的**宿主半就是包根导出**（`exports["."]`），照 `@liustack/modlens` 的先例，这是能走通的形式。
