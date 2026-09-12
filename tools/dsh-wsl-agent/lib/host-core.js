@@ -276,6 +276,9 @@ export function spawnSpec(spec) {
   const creds = normalizeGhCreds(spec.ghCreds);
   if (Object.keys(creds).length) argv.push('--gh-creds', JSON.stringify(creds));
   if (GH_CRED_HELPERS.includes(spec.ghCredHelper)) argv.push('--gh-cred-helper', spec.ghCredHelper);
+  // 自动推送：**双向显式**（true/false 都要传），否则"关掉"会被 agent 的默认值吃掉
+  if (spec.autoPushOnAccept === true) argv.push('--auto-push-on-accept');
+  else if (spec.autoPushOnAccept === false) argv.push('--no-auto-push-on-accept');
   // 可调运行参数：值合法就传，非法/缺省就不传（agent 自己用默认，保持手工起 agent 的老行为）
   for (const k of TUNING_KEYS) {
     const v = spec[k];
@@ -386,6 +389,8 @@ export function normalizeConfig(raw, defaults = {}) {
     acceptChecks: String(defaults.acceptChecks === undefined ? DEFAULT_ACCEPT_CHECKS : defaults.acceptChecks),
     deployHint: String(defaults.deployHint === undefined ? DEFAULT_DEPLOY_HINT : defaults.deployHint),
     gateTest: GATE_TEST_MODES.includes(defaults.gateTest) ? defaults.gateTest : 'product',
+    // 验收通过后自动推送（默认**开**：那次点击本身就是"同意推送"；pre-push 钩子仍兜底）
+    autoPushOnAccept: defaults.autoPushOnAccept !== false,
     // GitHub 访问通道：模式 + 代理地址 + 镜像地址 + 是否把代理也带进 WSL 门禁命令
     ghMode: GH_MODES.includes(defaults.ghMode) ? defaults.ghMode : 'auto',
     ghProxy: typeof defaults.ghProxy === 'string' ? defaults.ghProxy : DEFAULT_GH_PROXY,
@@ -446,6 +451,7 @@ export function normalizeConfig(raw, defaults = {}) {
   // 按仓库的推送凭据表（**只有引用**）：坏键/坏来源/坏引用逐个丢掉
   if (raw.ghCreds !== undefined && raw.ghCreds !== null) out.ghCreds = normalizeGhCreds(raw.ghCreds);
   if (GH_CRED_HELPERS.includes(raw.ghCredHelper)) out.ghCredHelper = raw.ghCredHelper;
+  if (typeof raw.autoPushOnAccept === 'boolean') out.autoPushOnAccept = raw.autoPushOnAccept;
   // 运行参数：**按"有没有给"判断**（不是真值）—— 0 是合法值（例如 keepArtifacts=0 表示不清理），
   // 用 `if (raw[k])` 会把 0 吃掉。越界/非数字一律 clamp 回范围。
   for (const k of TUNING_KEYS) if (raw[k] !== undefined && raw[k] !== null && raw[k] !== '') out[k] = clampTuning(k, raw[k]);

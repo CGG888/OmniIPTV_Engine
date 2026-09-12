@@ -172,6 +172,16 @@ window.__ModuleLoader__.load({
           if (j && j.ok) { setPulse((n) => n + 1); loadList(); } // 立刻刷一拍，不必等下一个轮询周期
         } catch (e) { setActMsg('下发失败：' + (e && e.message ? e.message : e)); } finally { setBusy(''); }
       };
+      /** 「查看反馈」：把 agent 的反馈队列读成文本显示；顺带一键"已读"。 */
+      const showFeedback = async (ack = false) => {
+        if (!sel) return;
+        setBusy('fb'); setActMsg('读取工作区反馈…');
+        try {
+          if (ack) await postAct('feedback-ack', { all: true }, '标记已读');
+          const r = await fetch(API + '/proxy/feedback?plain=1&ws=' + encodeURIComponent(sel), { headers: { accept: 'text/plain' } });
+          setActMsg((await r.text()).slice(0, 4000));
+        } catch (e) { setActMsg('读取反馈失败：' + (e && e.message ? e.message : e)); } finally { setBusy(''); }
+      };
       /** 通用 POST 动作（绑定/清除/推送都走它）：立即反馈 + 把服务端的原因原样显示。 */
       const postAct = async (action, body, label) => {
         setBusy(action);
@@ -262,6 +272,7 @@ window.__ModuleLoader__.load({
               + ' · 面板刷新 ' + Math.round(((st.limits && st.limits.refreshMs) || 0) / 1000) + 's') : null,
             st ? row('GitHub 通道', netLine(st.net)) : null,
             st ? row('推送凭据', tokenLine(st.token)) : null,
+            st ? row('工作区反馈', fbLine(st.feedback)) : null,
             cur.startedAt ? row('启动于', fmtTime(cur.startedAt)) : null,
             (!cur.ready && cur.reason) ? React.createElement('div', { style: { color: '#fca5a5' } }, '不可启动：' + cur.reason)
               : (cur.lastError ? React.createElement('div', { style: { color: '#fca5a5' } }, '最后错误：' + cur.lastError) : null),
@@ -287,6 +298,8 @@ window.__ModuleLoader__.load({
               btn('打开完整面板', openFull, !cur.running),
               btn(busy === 'net' ? '测试中…' : '测试 GitHub 通道', () => testNet(), !!busy || !cur.running),
               btn(busy === 'testtok' ? '探测中…' : '测试推送凭据', () => testTok(), !!busy || !cur.running),
+              btn(busy === 'fb' ? '读取中…' : '查看反馈', () => showFeedback(false), !!busy || !cur.running),
+              btn('反馈标记已读', () => showFeedback(true), !!busy || !cur.running),
             ]),
             // 推送与凭据（**按仓库**）：绑定 = 拉起 git 凭据（GCM 弹窗），token 从不经过浏览器。
             // ★ 按钮文案与标题**跟着状态走**（过去写死"绑定 git 凭据"，绑定成功后看起来像没生效）。
@@ -383,8 +396,14 @@ window.__ModuleLoader__.load({
       if (n.ok) return '已绑定' + (n.source ? '（' + n.source : '') + (n.fp ? ' · 指纹 ' + n.fp : '') + (n.source ? '）' : '');
       return '未就绪';
     };
-    /** 状态卡上的一行：**按仓库**的推送凭据（只显示来源/指纹，绝不显示真值）。 */
-    const tokenLine = (n) => {
+    /** 状态卡上的一行：**工作区反馈**（未读数 + 最新一条；完整内容走「查看反馈」）。 */
+    const fbLine = (f) => {
+      if (!f) return '—';
+      if (!f.unacked) return `无未读（历史 ${f.total} 条）`;
+      const l = f.last || {};
+      return `**${f.unacked} 条未读** · 最新 [${l.kind || '?'}] ${l.summary || ''}`;
+    };
+    /** 状态卡上的一行：**按仓库**的推送凭据（只显示来源/指纹，绝不显示真值）。 */    const tokenLine = (n) => {
       if (!n || !n.repo) return '—（读不到 github 远端）';
       if (n.ok === null) return n.repo + ' · 未探测（点「测试凭据」或「绑定」）';
       const src = n.source ? ' · 来源 ' + n.source : '';
@@ -612,6 +631,11 @@ window.__ModuleLoader__.load({
                 f.help + '　·　范围 ' + f.min + '–' + f.max + '，越界会被夹回（旗标 ' + f.flag + '）'))),
             check('允许局域网控制（默认关：控制类路由只允许本机 127.0.0.1）', cfg.allowLanControl === true,
               (v) => patch({ allowLanControl: v })),
+            check('验收通过后自动推送（点「验收通过」即视为同意推送；pre-push 钩子仍兜底）', cfg.autoPushOnAccept !== false,
+              (v) => patch({ autoPushOnAccept: v })),
+            React.createElement('div', { style: { color: '#64748b', margin: '0 0 8px 132px' } },
+              '开着时：验收通过 → 自动 `git push github <ref>`（先过与钩子同一套判定）→ 结果写进验收记录并发一条反馈；'
+              + '推送失败**不回滚验收**，只在状态卡提示原因，等你/AI 修完再点重试。'),
             React.createElement('div', { style: { color: '#64748b', margin: '0 0 8px 132px' } },
               '关着时：局域网只能**看**（工作区列表 / 设置只读），不能保存设置、起停服务、读 agent 状态、拉 CI 日志 —— '
               + '因为 dsh web 监听 0.0.0.0 而插件路由本身没有身份概念（只有 Host/Origin 围栏），'

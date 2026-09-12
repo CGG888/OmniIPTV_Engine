@@ -229,6 +229,10 @@ const GH_TIMEOUT_MS = numOf('--gh-timeout', process.env.WSL_AGENT_GH_TIMEOUT || 
  *  默认关：本机直连可用时不该给 cargo 加一跳。WSL1 与 Windows 共用网络栈，所以
  *  `127.0.0.1:<port>` 在 WSL 里指向的就是 Windows 侧的代理。 */
 const GH_WSL_PROXY = hasFlag('--gh-wsl-proxy') || process.env.WSL_AGENT_GH_WSL_PROXY === '1';
+/** 验收通过后**自动推送**（默认开；`--no-auto-push-on-accept` 关掉）。这次点击本身就是"同意推送"，
+ *  之后仍由 pre-push 钩子兜底；失败**不回滚验收**，只发反馈让工作区去处理。 */
+const AUTO_PUSH_ON_ACCEPT = hasFlag('--no-auto-push-on-accept') ? false
+  : (hasFlag('--auto-push-on-accept') || process.env.WSL_AGENT_AUTO_PUSH_ON_ACCEPT !== '0');
 /** 架构是否已被"明确表态"（命令行 / 环境 / 运行期 /watch / 状态文件恢复）。
  *  只有 false 时才允许回落到 DEFAULT_GATE_ARCH。 */
 let archExplicit = AUTO_ARCH_SET;
@@ -472,6 +476,8 @@ const ACCEPT_STATES = ['none', 'pending', 'passed', 'failed'];
 const blankAcceptance = () => ({
   state: 'none', at: '', by: '', note: '', reason: '', device: '', firmware: '',
   checks: {}, artifacts: [], dirty: false,
+  // 验收通过后自动推送的结果（`{ok, blocked, at, ref, summary, fp}`；未推过为 null）
+  push: null,
 });
 const sameArtifactSet = (a, b) => JSON.stringify(a || []) === JSON.stringify(b || []);
 
@@ -1200,6 +1206,95 @@ function runGit(args, timeoutMs = 180000) {
 /** 对外只给"能不能用 + 指纹"，绝不带真值。 */
 const stripToken = (v) => ({ ok: v.ok, repo: v.repo, source: v.source, fp: v.fp, warn: v.warn, at: v.at });
 
+// --- 反馈队列（给"工作区"读的下游动作）----------------------------------------
+// 用户口径（2026-09-13）：**验收通过就自动推送**，推送成功后要把结果反馈给工作区（让它做发版/changelog/下一个任务），
+// 验收失败要把"要改什么"反馈回去（让它继续改代码），而不是全靠人手动传话。
+// 通道：agent 侧的**有界队列**（持久化，重启不丢）+ `GET /feedback` + `POST /feedback-ack`；
+// 规则层由 AGENTS §7 要求"每轮开始/状态变化后先读 /feedback"；面板显示未读数与最新一条。
+// DSH 插件拿不到"往会话里注入消息"的服务（已核实为打包产物），所以不做依赖它的通知。
+const FEEDBACK_MAX = numOf('--feedback-max', process.env.WSL_AGENT_FEEDBACK_MAX || 50);
+let feedbackItems = [];
+let feedbackSeq = 0;
+function emitFeedback(kind, { sha = '', summary = '', detail = '', next = [] } = {}) {
+  const it = {
+    id: ++feedbackSeq,
+    at: new Date().toLocaleString('zh-CN', { hour12: false }),
+    kind,
+    sha: shaKey(sha || commitInfo().sha),
+    summary: clipLine(summary).slice(0, 500),
+    detail: clipLine(detail).slice(0, 4000),
+    next: (Array.isArray(next) ? next : []).slice(0, 8).map((s) => clipLine(s).slice(0, 300)),
+    ackedAt: '',
+  };
+  feedbackItems.push(it);
+  if (feedbackItems.length > FEEDBACK_MAX) feedbackItems = feedbackItems.slice(-FEEDBACK_MAX);
+  push(`[反馈] ${kind}：${it.summary}`, kind === 'pushed' ? 'ok' : 'warn');
+  saveState();
+  broadcastStatus();
+  return it;
+}
+const feedbackUnacked = () => feedbackItems.filter((f) => !f.ackedAt);
+const feedbackText = (v) => [
+  `工作区反馈（未读 ${v.unacked} 条 · 共 ${v.items.length} 条 · ${v.at}）`,
+  ...(v.items.length ? v.items.map((f) => [
+    `#${f.id} [${f.kind}] ${f.at} · ${f.sha}`,
+    `  ${f.summary}`,
+    ...(f.detail ? f.detail.split('\n').map((l) => '  ' + l) : []),
+    ...(f.next.length ? ['  建议下一步：', ...f.next.map((s) => '    · ' + s)] : []),
+    f.ackedAt ? `  （已确认 ${f.ackedAt}）` : '  （**未确认**：处理完请 POST /feedback-ack {id}）',
+  ].join('\n')) : ['（没有反馈）']),
+  '',
+].join('\n');
+/** 推送一次（`POST /push` 与"验收通过后自动推送"共用）。**先过与 pre-push 钩子同一套判定**（fail-closed）。 */
+async function doPush(refWanted = '') {
+  const ref = String(refWanted || watch.ref || 'github/main');
+  let remote = '';
+  try { remote = execFileSync('git', ['-C', WIN_REPO, 'remote', 'get-url', REMOTE_NAME], { encoding: 'utf8' }).trim(); } catch { remote = ''; }
+  if (!remote) return { ok: false, blocked: true, ref, error: `读不到远端 ${REMOTE_NAME}` };
+  const isHttp = /^https?:\/\//i.test(remote);
+  const verdict = pushReadinessRange(watch.ref, 'HEAD');
+  if (!verdict.ok) return { ok: false, blocked: true, ref, error: verdict.reason, range: verdict.range };
+  const repo = isHttp ? currentRepoKey() : '';
+  let token = '';
+  if (isHttp) {
+    const r = await resolveRepoToken(repo, false, currentRepoRaw());
+    if (!r.ok) {
+      return { ok: false, blocked: true, ref, repo, error: `该仓库没有可用推送凭据（${repo}）：${r.warn || '未配置'}`, token: stripToken(r) };
+    }
+    token = r.token;
+  }
+  const tmp = join(dirname(TOKEN_FILE), `push-cred-${process.pid}-${Date.now()}`);
+  const t0 = Date.now();
+  let res = { code: -1, out: '', err: '' };
+  try {
+    if (isHttp) writeFileSync(tmp, `https://git:${token}@${repo.split('/')[0]}\n`, { encoding: 'utf8', mode: 0o600 });
+    const args = ['-C', WIN_REPO];
+    if (isHttp) args.push('-c', 'credential.helper=', '-c', `credential.helper=store --file=${tmp}`, '-c', 'credential.useHttpPath=true');
+    args.push('push', REMOTE_NAME, ref);
+    res = await runGit(args, 180000);
+  } finally {
+    try { rmSync(tmp, { force: true }); } catch { /* 忽略 */ }
+  }
+  const seconds = Math.round((Date.now() - t0) / 1000);
+  const summary = redactSecrets(String(res.err || res.out).trim().split('\n').filter(Boolean).slice(-3).join(' | '), [token]);
+  const tokenInfo = isHttp ? { ok: true, repo, fp: tokenFp(token) } : { ok: null, repo: '', note: '远端不是 https，无需凭据' };
+  pushedCache.at = 0; // 让"已推送"立刻反映（否则要等 5s 缓存过期）
+  if (res.code === 0) {
+    push(`[推送] 成功 → ${REMOTE_NAME} ${ref}（${seconds}s）`, 'ok');
+    broadcastStatus();
+    return { ok: true, blocked: false, ref, repo, seconds, summary, token: tokenInfo };
+  }
+  push(`[推送] 失败 → ${REMOTE_NAME} ${ref}（${seconds}s）：${summary}`, 'error');
+  broadcastStatus();
+  return { ok: false, blocked: false, ref, repo, seconds, summary, error: summary || '推送失败', token: tokenInfo };
+}
+/** `/status` 里的反馈摘要（**只回计数与最新一条**，不塞整个队列）。 */
+function feedbackSummary() {
+  const un = feedbackUnacked();
+  const last = feedbackItems[feedbackItems.length - 1] || null;
+  return { unacked: un.length, total: feedbackItems.length, last };
+}
+
 /** 同步读缓存（`/status` 用，**绝不在状态广播里同步 spawn git**）；没有结论就**后台补一次**。
  *  ★ 为什么不能只回"未探测"：`tokenCache` 只在内存里，**重启后就空了** —— 于是明明已经绑定过的仓库
  *  在面板上显示"未探测"，必须手动点一次「测试推送凭据」才正常（用户实测反馈）。这里按 `/health`、
@@ -1889,6 +1984,10 @@ function status() {
     net: netSummary(),
     // 推送凭据（按仓库）：只回**缓存**的指纹/来源，绝不在状态广播里 spawn git
     token: tokenSummary(currentRepoKey()),
+    // 工作区反馈：只回未读数与最新一条（完整队列走 GET /feedback）
+    feedback: feedbackSummary(),
+    // 验收通过后是否自动推送（面板/插件显示用）
+    autoPushOnAccept: AUTO_PUSH_ON_ACCEPT,
   };
 }
 
@@ -2871,6 +2970,11 @@ function loadState() {
       if (typeof w.lastAutoSha === 'string') watch.lastAutoSha = w.lastAutoSha;
       if (typeof w.lastAutoAt === 'string') watch.lastAutoAt = w.lastAutoAt;
     }
+    // 反馈队列：重启后仍在（工作区可能在下一轮才读它）
+    if (Array.isArray(raw.feedback)) {
+      feedbackItems = raw.feedback.filter((f) => f && typeof f === 'object' && Number.isInteger(f.id)).slice(-FEEDBACK_MAX);
+      feedbackSeq = Number.isInteger(raw.feedbackSeq) ? raw.feedbackSeq : (feedbackItems.reduce((m, f) => Math.max(m, f.id), 0));
+    }
     // commit 归档：坏记录跳过，不让它把整个状态文件带废
     if (Array.isArray(raw.commits)) {
       for (const c of raw.commits) {
@@ -2921,6 +3025,8 @@ function writeState() {
     history: history.slice(-HISTORY_MAX).map(jobForState),
     commits: [...commitArchive.values()],
     watch: { on: watch.on, mode: watch.mode, arch: watch.arch, ref: watch.ref, lastBuiltSha: watch.lastBuiltSha, lastAutoSha: watch.lastAutoSha, lastAutoAt: watch.lastAutoAt },
+    feedback: feedbackItems.slice(-FEEDBACK_MAX),   // 反馈队列（给"工作区"读的下游动作），重启不丢
+    feedbackSeq,
   };
   try {
     mkdirSync(dirname(STATE_FILE), { recursive: true });
@@ -3922,6 +4028,18 @@ const server = createServer(async (req, res) => {
     if (url.searchParams.get('plain')) return send(200, 'text/plain; charset=utf-8', netText(n));
     return json(200, n);
   }
+  // 反馈队列（给"工作区"读的下游动作）：`?since=<id>` 只取新的；`&plain=1` 给人/AI 直接读
+  if (url.pathname === '/feedback') {
+    const since = Number(url.searchParams.get('since') || 0) || 0;
+    const items = feedbackItems.filter((f) => f.id > since);
+    const v = {
+      at: new Date().toLocaleString('zh-CN', { hour12: false }),
+      unacked: feedbackUnacked().length, total: feedbackItems.length,
+      items, ackHint: 'POST /feedback-ack {id} 或 {all:true}',
+    };
+    if (url.searchParams.get('plain')) return send(200, 'text/plain; charset=utf-8', feedbackText(v));
+    return json(200, v);
+  }
   // 按仓库的**推送凭据**状态（键 = host/owner/repo）。**只回指纹，永不回真值**。
   // `&force=1` = 重新问一次 git（会 spawn git，所以是显式动作）；`&repo=<host/owner/repo>` = 追加探测某个仓库。
   if (url.pathname === '/tokens') {
@@ -4059,10 +4177,64 @@ const server = createServer(async (req, res) => {
       push(`[验收] ${k} → ${state === 'passed' ? '通过（允许推送）' : '未通过（禁止推送）'}`
         + (note ? ' · ' + note : '') + (reason ? ' · ' + reason : '')
         + (r.acceptance.device ? ' · 设备 ' + r.acceptance.device : ''), state === 'passed' ? 'ok' : 'error');
+      // ★ 验收通过 → **自动推送**（用户口径 2026-09-13）：这次人工点击本身就是"同意推送"。
+      //   推送结果记进验收记录（`acceptance.push`）；**推送失败不回滚验收**（验收 ≠ 推送），
+      //   并给工作区发一条反馈（`pushed` / `push-blocked`），让它接着做后续动作或去修问题。
+      let pushResult = null;
+      if (state === 'passed') {
+        if (AUTO_PUSH_ON_ACCEPT) {
+          const pr = await doPush(watch.ref);
+          pushResult = pr;
+          r.acceptance.push = {
+            ok: !!pr.ok, blocked: !!pr.blocked, at: new Date().toLocaleString('zh-CN', { hour12: false }),
+            ref: pr.ref || '', summary: pr.summary || pr.error || '', fp: (pr.token && pr.token.fp) || '',
+          };
+          emitFeedback(pr.ok ? 'pushed' : 'push-blocked', {
+            sha: k,
+            summary: pr.ok ? `验收通过，已自动推送 ${pr.ref}` : `验收已通过，但推送未完成：${pr.error || pr.summary || '未知原因'}`,
+            detail: pr.ok
+              ? `ref=${pr.ref} 远端=${REMOTE_NAME} 耗时=${pr.seconds || 0}s 指纹=${(pr.token && pr.token.fp) || '—'}${pr.summary ? '\n' + pr.summary : ''}`
+              : `ref=${pr.ref || ''} 远端=${REMOTE_NAME} 原因=${pr.error || pr.summary || ''}\n相关：GET /tokens?force=1（凭据）· GET /doctor（环境）· POST /push（重试）`,
+            next: pr.ok
+              ? ['如需发版：先 GET /release/preflight?tag=vX.Y.Z 预检，再打 tag 并推送（发版产物以 CI 为准）',
+                '把本轮变更写进 tasks/docs/文档更新日志.md 与 tasks/docs/任务台账.md',
+                '继续下一个任务；收尾前把未处理的反馈 ack 掉']
+              : ['先看原因：凭据 GET /tokens?force=1（需要时在面板「绑定 git 凭据」），环境 GET /doctor',
+                '修好后重试：POST /push',
+                '仍失败就把摘要贴回会话由人决定（**不要**自动重试成循环）'],
+          });
+        } else {
+          emitFeedback('accept-passed', {
+            sha: k,
+            summary: '验收通过（自动推送已关闭：请手动推送）',
+            detail: `设置项 autoPushOnAccept=false；可用 POST /push，或 git push ${REMOTE_NAME} ${watch.ref}`,
+            next: [`手动推送：POST /push 或 git push ${REMOTE_NAME} ${watch.ref}`],
+          });
+        }
+      } else {
+        const lastJob = history[history.length - 1] || null;
+        emitFeedback('accept-failed', {
+          sha: k,
+          summary: `验收未通过：${reason}`,
+          detail: [
+            `reason=${reason}`,
+            r.acceptance.device ? `设备=${r.acceptance.device} 固件=${r.acceptance.firmware}` : '',
+            note ? `备注=${note}` : '',
+            lastJob ? `最近任务 #${lastJob.id} ${lastJob.action} exit=${lastJob.exitCode} 分类=${lastJob.errorKind}` : '',
+            lastJob && lastJob.firstError ? `首个错误：${clipLine(lastJob.firstError)}` : '',
+          ].filter(Boolean).join('\n'),
+          next: ['按 reason 修代码 → 新 commit → 门禁（面板「本地门禁」）→ 重新出包 → 再验收',
+            '若判定口径不合适（例如清单里多了一项），在设置里改「验收清单」'],
+        });
+      }
       saveState();
       broadcastStatus();
       const p = pushReadiness(k);
-      return json(200, { ok: true, acceptance: r.acceptance, push: { ok: p.ok, reason: p.reason } });
+      return json(200, {
+        ok: true, acceptance: r.acceptance, push: { ok: p.ok, reason: p.reason },
+        autoPush: AUTO_PUSH_ON_ACCEPT,
+        pushed: pushResult ? { ok: !!pushResult.ok, blocked: !!pushResult.blocked, summary: pushResult.summary || pushResult.error || '' } : null,
+      });
     }
     if (act === 'pull') {
       const only = String(payload.name || '');
@@ -4143,51 +4315,38 @@ const server = createServer(async (req, res) => {
       return json(r.ok ? 200 : 500, { ok: r.ok, helper, repo, cleared: r.wrote, error: r.why || '', token: st });
     }
     // ---- 推送：先过与 pre-push 钩子**同一套**判定，再由本插件执行 `git push` --------------
-    if (act === 'push') {
-      const ref = String(payload.ref || watch.ref || 'github/main');
-      let remote = '';
-      try { remote = execFileSync('git', ['-C', WIN_REPO, 'remote', 'get-url', REMOTE_NAME], { encoding: 'utf8' }).trim(); } catch { remote = ''; }
-      if (!remote) return json(400, { ok: false, error: `读不到远端 ${REMOTE_NAME}` });
-      const isHttp = /^https?:\/\//i.test(remote);
-      const verdict = pushReadinessRange(watch.ref, 'HEAD');
-      if (!verdict.ok) {
-        return json(409, { ok: false, blocked: true, ref, error: verdict.reason, range: verdict.range });
+    // 反馈队列：工作区（AI/人）读它决定下一步（发版 / 写 changelog / 修代码）
+    if (act === 'feedback-ack') {
+      const id = Number(payload.id || 0);
+      const all = payload.all === true;
+      let n = 0;
+      const at = new Date().toLocaleString('zh-CN', { hour12: false });
+      for (const f of feedbackItems) {
+        if ((all || (Number.isInteger(id) && f.id === id)) && !f.ackedAt) { f.ackedAt = at; n += 1; }
       }
-      const repo = isHttp ? currentRepoKey() : '';
-      let token = '';
-      if (isHttp) {
-        const r = await resolveRepoToken(repo, false, currentRepoRaw());
-        if (!r.ok) {
-          return json(400, {
-            ok: false, ref, repo,
-            error: `该仓库没有可用推送凭据（${repo}）：${r.warn || '未配置'}`,
-            token: stripToken(r),
-          });
-        }
-        token = r.token;
-      }
-      const tmp = join(dirname(TOKEN_FILE), `push-cred-${process.pid}-${Date.now()}`);
-      const t0 = Date.now();
-      let res = { code: -1, out: '', err: '' };
-      try {
-        if (isHttp) writeFileSync(tmp, `https://git:${token}@${repo.split('/')[0]}\n`, { encoding: 'utf8', mode: 0o600 });
-        const args = ['-C', WIN_REPO];
-        if (isHttp) args.push('-c', 'credential.helper=', '-c', `credential.helper=store --file=${tmp}`, '-c', 'credential.useHttpPath=true');
-        args.push('push', REMOTE_NAME, ref);
-        res = await runGit(args, 180000);
-      } finally {
-        try { rmSync(tmp, { force: true }); } catch { /* 忽略 */ }
-      }
-      const secs = Math.round((Date.now() - t0) / 1000);
-      const summary = redactSecrets(String(res.err || res.out).trim().split('\n').filter(Boolean).slice(-3).join(' | '), [token]);
-      push(`[推送] ${res.code === 0 ? '成功' : '失败'} → ${REMOTE_NAME} ${ref}（${secs}s）${res.code === 0 ? '' : '：' + summary}`, res.code === 0 ? 'ok' : 'error');
-      pushedCache.at = 0; // 让"已推送"立刻反映（否则要等 5s 缓存过期）
+      saveState();
       broadcastStatus();
-      return json(res.code === 0 ? 200 : 500, {
-        ok: res.code === 0, ref, repo, seconds: secs,
-        token: isHttp ? { ok: true, repo, fp: tokenFp(token) } : { ok: null, repo: '', note: '远端不是 https，无需凭据' },
-        summary,
-      });
+      return json(200, { ok: true, acked: n, unacked: feedbackUnacked().length });
+    }
+    if (act === 'push') {
+      const r = await doPush(payload.ref);
+      // 手动推送也要进反馈队列：失败时工作区同样需要"下一步做什么"
+      if (r.ok) {
+        emitFeedback('pushed', {
+          sha: commitInfo().sha,
+          summary: `手动推送成功：${r.ref}`,
+          detail: `远端=${REMOTE_NAME} 耗时=${r.seconds || 0}s 指纹=${(r.token && r.token.fp) || '—'}${r.summary ? '\n' + r.summary : ''}`,
+          next: ['如需发版：GET /release/preflight?tag=vX.Y.Z 预检后打 tag 并推送', '把本轮变更写进 changelog 与台账'],
+        });
+      } else {
+        emitFeedback('push-blocked', {
+          sha: commitInfo().sha,
+          summary: `手动推送未完成：${r.error || r.summary || '未知原因'}`,
+          detail: `ref=${r.ref || ''} 远端=${REMOTE_NAME} 原因=${r.error || r.summary || ''}\n相关：GET /tokens?force=1 · GET /doctor · GET /push-check`,
+          next: ['先看原因（凭据/环境/门禁判定），修好后重试 POST /push', '仍失败就把摘要贴回会话由人决定'],
+        });
+      }
+      return json(r.ok ? 200 : (r.blocked ? 409 : 500), r);
     }
     // stop 必须走 killCurrentJob：它是**控制动作**，既不能受 runAction 的 `if (current)` 守卫
     // 阻挡（那会让停止按钮形同虚设），也不该在 history 里记一条 PASS 挤掉真实构建结果。

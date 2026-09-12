@@ -173,6 +173,19 @@ store 的 host 级兜底（**仅当该 host 只有一条**时才用，并带告�
 | `POST /token-clear` | `{repo?, repoRaw?, helper?}` → `git credential reject`（含各 path 变体） |
 | `POST /push` | `{ref?}` → **先过与 pre-push 钩子同一套判定**（不过就 409 + 原因），再 `git push github <ref>`：token 经一次性 0600 凭据文件传给 git，`finally` 删除；输出做凭据样式脱敏；成功/失败都写日志（日志里只有 repo/ref/指纹）。远端不是 https（如本地裸库）时不需要凭据 |
 
+| `GET  /feedback` | **工作区反馈队列**（`?since=<id>`、`&plain=1`）：验收通过→自动推送的结果、推送未完成的原因、验收打回的原因等；每条含 `{id, at, kind, sha, summary, detail, next[]}`。有界 50 条、**持久化（重启不丢）** |
+| `POST /feedback-ack` | `{id}` 或 `{all:true}`：工作区处理完打勾，`/status.feedback.unacked` 随之归零 |
+
+### 验收 → 自动推送 → 反馈给工作区
+
+**点「验收通过」= 同意推送**（设置项 `autoPushOnAccept`，默认开、可关）：
+1. 记录验收 `passed`；2. **自动推送**（与 `POST /push` 同路径：`push-check` 判定 → 解析该仓库凭据 → `git push github <ref>`）；
+3. 结果写进 `acceptance.push = {ok, blocked, at, ref, summary, fp}`；**推送失败不回滚验收**（验收≠推送），面板显示原因 + 可重试；
+4. 发反馈：`pushed` / `push-blocked`；验收打回则 `accept-failed`（带原因 + 最近失败任务的错误分类）与建议下一步。
+
+**工作区怎么"收到"**：DSH 插件拿不到"往会话注入消息"的服务（已核实），所以用三件套 —— `GET /feedback?plain=1`（AI/人直接读）
++ AGENTS §7 规则（每轮开始或状态变化后先读、处理完 `ack`）+ 面板「工作区反馈」行（未读数 + 最新一条，按钮「查看反馈 / 反馈标记已读」）。
+
 **安全四条**：① 控制类路由默认**仅回环**（`allowLanControl=false` 时局域网连写都进不来）；② 不进 argv / 父进程 env / 日志 / 配置文件；
 ③ `GET /config`、`/status`、SSE 只给**指纹**；④ 无凭据时 **fail-closed**，绝不复用别的仓库的 token。
 
