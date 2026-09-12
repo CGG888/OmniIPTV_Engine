@@ -167,11 +167,23 @@ export function apply(ctx, config = {}) {
     res.writeHead(code, { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store', 'content-length': Buffer.byteLength(body) });
     res.end(body);
   };
-  /** 所有自定义路由的统一入口：先过围栏，再过"这个 key 存不存在"。
-   *  **框架只传 (req, res)，没有第三个 pathname 参数** —— 路径必须自己从 req.url 取。
-   *  （第一版按 (req,res,pathname) 写；单测的假实现"更宽容"地补了第三个参数，于是真机上
-   *   pathname 是 undefined，一进函数就 TypeError，被 webserver 的统一错误兜底吞成 400 空体。） */
+  /** 包一层：**任何异常都要以可读 JSON 回出去**。
+   *  否则 dsh-host-webserver 会把异常统一吞成 400 空体，面板只看到
+   *  "Unexpected end of JSON input"，完全不可诊断 —— 我就是这么被绊住的。 */
   async function handle(req, res) {
+    try {
+      return await routeRequest(req, res);
+    } catch (err) {
+      const detail = err && err.stack ? err.stack : String(err);
+      warn(`请求处理异常：${detail}`);
+      try { sendJson(res, 500, { ok: false, error: `插件内部错误：${err && err.message ? err.message : err}`, detail }); } catch { /* 头可能已发出 */ }
+      return undefined;
+    }
+  }
+
+  /** 所有自定义路由的统一入口：先过围栏，再过"这个 key 存不存在"。
+   *  **框架只传 (req, res)，没有第三个 pathname 参数** —— 路径必须自己从 req.url 取。 */
+  async function routeRequest(req, res) {
     const gate = checkTrust(req, cfg.trustedHosts);
     if (!gate.ok) return sendJson(res, gate.code, { ok: false, error: gate.reason });
     const url = new URL(req.url, `http://${req.headers.host || '127.0.0.1'}`);
