@@ -23,15 +23,24 @@
 //   POST /check | /test | /clean
 //   POST /build {arch}         amd64|arm64|armv7|mipsel
 //   POST /pull                 把 dist/*.tar.gz 拷回 Windows 目录
-//   POST /stop                 结束当前任务（只杀编译相关进程）
+//   POST /stop                 结束当前任务的**进程组**（不记历史、不受"已有任务在跑"守卫阻挡）
+//
+// 落盘（都在 --win-repo 的 .tmp/ 下，除日志外都是整份覆盖写）：
+//   wsl-agent.log             完整日志副本（攒批写 + 超 --log-max-mb 时保留尾部若干行）
+//   wsl-agent-state.json      {version, jobSeq, history, watch} —— 重启后面板/任务号/自动门禁接得上
+//   wsl-agent.lock            单实例锁（pid 存活则拒绝启动；--force 接管）
 //
 // 用法：node tools/wsl-agent.mjs [--port 18080] [--token xxx] [--distro Ubuntu]
+//   [--auto|--no-auto] [--auto-arch mipsel] [--auto-interval ms]
+//   [--job-timeout s] [--idle-timeout s] [--kill-grace s]        （0 = 关闭）
+//   [--log-max-mb n] [--log-keep-lines n] [--log-flush-ms ms] [--replay-lines n]
+//   [--state-file p] [--lock-file p] [--no-lock] [--force]
 // ---------------------------------------------------------------------------
 import { spawn, execFileSync } from 'node:child_process';
 import { createServer } from 'node:http';
 import { randomBytes } from 'node:crypto';
-import { appendFileSync, existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from 'node:fs';
-import { join } from 'node:path';
+import { appendFileSync, existsSync, mkdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { dirname, join } from 'node:path';
 
 const argv = process.argv.slice(2);
 const argOf = (name, fallback) => {
@@ -39,6 +48,11 @@ const argOf = (name, fallback) => {
   return i >= 0 && argv[i + 1] ? argv[i + 1] : fallback;
 };
 const hasFlag = (name) => argv.includes(name);
+/** 取数值参数；非法/负数一律退回默认值（`--job-timeout abc` 不能让超时变成 NaN）。 */
+const numOf = (name, fallback) => {
+  const v = Number(argOf(name, fallback));
+  return Number.isFinite(v) && v >= 0 ? v : fallback;
+};
 
 const PORT = Number(argOf('--port', process.env.WSL_AGENT_PORT || 18080));
 const TOKEN = argOf('--token', randomBytes(16).toString('hex'));
@@ -47,14 +61,28 @@ const WIN_REPO = argOf('--win-repo', process.env.WIN_REPO || process.cwd());
 const WSL_HOME_REPO = argOf('--wsl-repo', process.env.WSL_REPO || 'omni-build'); // 相对 $HOME
 const PULL_DIR = argOf('--pull-dir', process.env.WSL_AGENT_PULL_DIR || join(WIN_REPO, '.tmp', 'artifacts'));
 const LOG_FILE = argOf('--log-file', process.env.WSL_AGENT_LOG || join(WIN_REPO, '.tmp', 'wsl-agent.log'));
+const STATE_FILE = argOf('--state-file', process.env.WSL_AGENT_STATE || join(WIN_REPO, '.tmp', 'wsl-agent-state.json'));
+const LOCK_FILE = argOf('--lock-file', process.env.WSL_AGENT_LOCK || join(WIN_REPO, '.tmp', 'wsl-agent.lock'));
 const WSL_EXE = process.env.WSL_EXE || `${process.env.SystemRoot}\\System32\\wsl.exe`;
 
-// 自动构建（推送即触发）：默认由 --auto / WSL_AGENT_AUTO=1 打开；
-// --auto-arch mipsel 表示新提交除了 sync+check 还要顺手编 mipsel。
-const AUTO_ON = hasFlag('--auto') || process.env.WSL_AGENT_AUTO === '1';
-const AUTO_ARCH = argOf('--auto-arch', process.env.WSL_AGENT_AUTO_ARCH || '');
-const AUTO_POLL_MS = Number(argOf('--auto-interval', process.env.WSL_AGENT_AUTO_INTERVAL || 15000));
-const watch = { on: AUTO_ON, arch: AUTO_ARCH, lastSha: '', lastAutoSha: '', lastAutoAt: '' };
+// 限制（秒，0 = 关闭该项）。
+const JOB_TIMEOUT_MS = numOf('--job-timeout', process.env.WSL_AGENT_JOB_TIMEOUT || 1800) * 1000;
+const IDLE_TIMEOUT_MS = numOf('--idle-timeout', process.env.WSL_AGENT_IDLE_TIMEOUT || 600) * 1000;
+// 发出杀进程组后，等它自然退出多久；超时则连 wsl.exe 一起杀并强制结算。
+const KILL_GRACE_MS = numOf('--kill-grace', process.env.WSL_AGENT_KILL_GRACE || 8) * 1000;
+const LOG_MAX_BYTES = numOf('--log-max-mb', process.env.WSL_AGENT_LOG_MAX_MB || 5) * 1024 * 1024;
+const LOG_KEEP_LINES = numOf('--log-keep-lines', process.env.WSL_AGENT_LOG_KEEP_LINES || 2000);
+const LOG_FLUSH_MS = numOf('--log-flush-ms', process.env.WSL_AGENT_LOG_FLUSH_MS || 200);
+const REPLAY_LINES = numOf('--replay-lines', process.env.WSL_AGENT_REPLAY_LINES || 200);
+const STATE_VERSION = 1;
+
+// 自动构建（推送即触发）：--auto / WSL_AGENT_AUTO=1 打开，--no-auto 关。
+// **CLI 优先于状态文件**：只有 CLI/ENV 都没表态时，才从上次落盘的状态恢复开关与架构。
+const AUTO_ENV = process.env.WSL_AGENT_AUTO === '1' ? true : process.env.WSL_AGENT_AUTO === '0' ? false : null;
+const AUTO_FLAG = hasFlag('--auto') ? true : hasFlag('--no-auto') ? false : AUTO_ENV;
+const AUTO_ARCH_ARG = argOf('--auto-arch', process.env.WSL_AGENT_AUTO_ARCH || null);
+const AUTO_POLL_MS = numOf('--auto-interval', process.env.WSL_AGENT_AUTO_INTERVAL || 15000);
+const watch = { on: AUTO_FLAG === true, arch: AUTO_ARCH_ARG || '', lastSha: '', lastAutoSha: '', lastAutoAt: '' };
 
 const ARCHES = ['amd64', 'arm64', 'armv7', 'mipsel'];
 const TEST_SKIPS = [
@@ -83,7 +111,22 @@ const SHELL = {
   // 注意：clean 只清编译缓存，**不得**删 dist —— 否则已构建的产物被"清理"掉
   clean: `cd ${REPO_Q} && cargo clean && echo "cleaned (dist 保留)"`,
   pull: `ls ${REPO_Q}/dist/*.tar.gz 2>/dev/null || true`,
-  stop: 'pkill -f "cargo|rustc|rustc_driver|cc1|ld|as " || true; echo stopped',
+};
+
+// --- 进程组：精确终止 ------------------------------------------------------
+// 原实现用 `pkill -f "cargo|rustc|…"` 停任务 —— 那是**按名字连坐**：同一发行版里
+// 用户自己的 rust-analyzer / 另一个终端里的 cargo 也会被一起杀掉。
+// 改成：每条任务用 `setsid` 起自己的进程组，组长 PID 落盘；停止/超时只杀这一个组。
+// `setsid` 非组长时会直接 setsid() 而不 fork，所以 `$!` 就是新组的 PGID。
+const PID_DIR = '/tmp/omni-wsl-agent';
+const pidFileOf = (id) => `${PID_DIR}/job-${id}.pid`;
+/** 单引号包裹任意字符串（内含单引号走 `'\''`）。用来把整条命令塞进 `bash -c`。 */
+const shq = (s) => `'${String(s).replace(/'/g, "'\\''")}'`;
+const groupCmd = (id, cmd) => `mkdir -p ${PID_DIR}; setsid bash -c ${shq(cmd)} & echo $! > ${pidFileOf(id)}; wait $!`;
+const killGroupCmd = (id) => {
+  const f = pidFileOf(id);
+  return `if [ -s ${f} ]; then PG=$(cat ${f}); kill -TERM -$PG 2>/dev/null; sleep 1; kill -KILL -$PG 2>/dev/null; ` +
+    `echo "已终止进程组 $PG"; else echo "无 pidfile（${f}），该任务可能未起来"; fi`;
 };
 
 // 只认"真错误"行：早期版本用宽泛的 /error/ 会把 `unused import: \`error\``、
@@ -133,15 +176,68 @@ function commitInfo() {
 
 function emit(event) {
   const payload = `data: ${JSON.stringify(event)}\n\n`;
-  for (const res of clients) res.write(payload);
+  for (const res of [...clients]) {
+    // 半开连接上 write 会 EPIPE/ERR_STREAM_WRITE_AFTER_END，一个坏连接不能拖垮整轮广播
+    if (res.writableEnded || res.destroyed) { clients.delete(res); continue; }
+    try { res.write(payload); } catch { clients.delete(res); }
+  }
 }
+
+// SSE 心跳：长时间无数据时中间层/浏览器会掐连接，定期发注释行保活（客户端 EventSource 忽略注释）
+const heartbeat = setInterval(() => {
+  for (const res of [...clients]) {
+    if (res.writableEnded || res.destroyed) { clients.delete(res); continue; }
+    try { res.write(': ka\n\n'); } catch { clients.delete(res); }
+  }
+}, 20000);
+heartbeat.unref?.();
 
 function push(text, level = 'info') {
   const entry = { ts: now(), line: text, level };
   buffer.push(entry);
   if (buffer.length > BUFFER_MAX) buffer.splice(0, buffer.length - BUFFER_MAX);
   emit({ type: 'log', ...entry });
-  try { appendFileSync(LOG_FILE, `[${new Date().toISOString()}][${level}] ${text}\n`); } catch { /* 日志写失败不影响功能 */ }
+  queueLogLine(`[${new Date().toISOString()}][${level}] ${text}\n`);
+}
+
+// 日志落盘攒批：流式构建每分钟上千行，逐行 appendFileSync 等于在事件循环里做上千次
+// 同步 open/write/close。攒 200ms 一次写，代价是一次系统调用。
+let logChunks = [];
+let logTimer = null;
+function queueLogLine(line) {
+  logChunks.push(line);
+  if (!logTimer) logTimer = setTimeout(flushLog, LOG_FLUSH_MS);
+}
+function flushLog() {
+  if (logTimer) { clearTimeout(logTimer); logTimer = null; }
+  if (!logChunks.length) return;
+  const data = logChunks.join('');
+  logChunks = [];
+  try {
+    appendFileSync(LOG_FILE, data);
+    rotateLogIfNeeded(); // 每次 flush 检查一次大小，代价是一个 statSync（每秒最多 5 次）
+  } catch { /* 日志写失败不影响功能 */ }
+}
+/** 按大小轮转：超限就把尾部若干行留下重写。**行数和字节数都要卡**——只按行截断时，
+ *  一条超长行（rustc 偶尔会吐很长的一行）就能让"轮转"后文件依旧超标。 */
+function rotateLogIfNeeded() {
+  if (!(LOG_MAX_BYTES > 0)) return;
+  try {
+    if (statSync(LOG_FILE).size < LOG_MAX_BYTES) return;
+    const lines = readFileSync(LOG_FILE, 'utf8').split(/\r?\n/).filter(Boolean).slice(-LOG_KEEP_LINES);
+    const cap = Math.max(64 * 1024, Math.floor(LOG_MAX_BYTES / 2));
+    const kept = [];
+    let bytes = 0;
+    for (let i = lines.length - 1; i >= 0; i--) {
+      const b = Buffer.byteLength(lines[i]) + 1;
+      if (bytes + b > cap) break;
+      bytes += b;
+      kept.push(lines[i]);
+    }
+    kept.reverse();
+    writeFileSync(LOG_FILE, kept.length ? `${kept.join('\n')}\n` : '');
+    push(`日志已轮转（超过 ${(LOG_MAX_BYTES / 1048576).toFixed(1)} MiB，保留最后 ${kept.length} 行 / ${(bytes / 1024).toFixed(0)} KiB）`, 'warn');
+  } catch { /* 轮转失败不致命 */ }
 }
 
 function levelOf(line) {
@@ -176,6 +272,9 @@ function status() {
     distro: DISTRO,
     pullDir: PULL_DIR,
     logFile: LOG_FILE,
+    stateFile: STATE_FILE,
+    lockFile: LOCK_FILE,
+    limits: { jobTimeoutMs: JOB_TIMEOUT_MS, idleTimeoutMs: IDLE_TIMEOUT_MS, historyMax: HISTORY_MAX, logMaxBytes: LOG_MAX_BYTES },
     commit: commitInfo(),
     running: runningInfo(),
     lastJob: history[history.length - 1] || null,
@@ -199,8 +298,24 @@ function wslSpawn(shellCmd, extraEnv = {}) {
   });
 }
 
+/** WSL 在命令**非 0 退出**时会在 stdout 吐一段清屏序列（ESC[3J ESC[H ESC[2J）。
+ *  凡是解析 stdout 的地方都必须先剥掉它，否则失败会伪装成"有输出"。 */
+const stripWslNoise = (s) => String(s).replace(/\u001b\[[0-9;]*[A-Za-z]/g, '');
+
+/** 跑一次 WSL 并收集输出，返回 {code, out}。
+ *  用它做"先确认再动作"：**光看 stdout 有没有内容判断不了成败**（见上）。 */
+function wslRun(shellCmd) {
+  return new Promise((resolve) => {
+    const child = wslSpawn(shellCmd);
+    let out = '';
+    child.stdout.on('data', (b) => (out += String(b)));
+    child.on('close', (code) => resolve({ code, out: stripWslNoise(out) }));
+    child.on('error', () => resolve({ code: -1, out: '' }));
+  });
+}
+
 function runAction(action, shellCmd, extraEnv = {}) {
-  if (current) return { ok: false, error: `已有任务在跑（#${current.id} ${current.action}），可先 POST /stop` };
+  if (current) return { ok: false, error: `已有任务在跑（#${current.id} ${current.action}），点「停止」或 POST /stop 可结束它` };
   const commit = commitInfo();
   const job = {
     id: ++jobSeq,
@@ -215,18 +330,28 @@ function runAction(action, shellCmd, extraEnv = {}) {
     errors: [],
     errorKind: 'none',
     firstError: '',
+    killedBy: '',
   };
   // 所有仓库内命令都必须先进入 WSL 侧仓库目录（sync 例外：它自己创建目录）。
   // 门禁动作（check/test/build）还要**先自动同步一次源码**，否则会在旧代码上
   // 判定（更糟：新加的文件在 WSL 侧还不存在 → `bash: …: No such file or directory`）。
   // 每条命令已自带 `cd`（见 SHELL），这里只负责前置同步。
   const needsSync = /^(check|test|build)/.test(action);
-  const wrapped = action === 'sync' ? shellCmd : (needsSync ? `${SHELL.sync} && ` : '') + shellCmd;
-  const child = wslSpawn(wrapped, extraEnv);
-  current = { ...job, child };
+  const bare = action === 'sync' ? shellCmd : (needsSync ? `${SHELL.sync} && ` : '') + shellCmd;
+  const child = wslSpawn(groupCmd(job.id, bare), extraEnv);
+  const live = { ...job, child, settled: false, killedBy: '', killedKind: '', jobTimer: null, idleTimer: null, forceTimer: null };
+  current = live;
   push(`==> #${job.id} ${action} 开始（commit ${commit.sha} · ${commit.subject}）`);
   push(`    $ ${shellCmd}`);
   broadcastStatus();
+
+  /** 空闲看门狗：有任何输出就重置。卡在等网络/等 target 锁时，这里先响。 */
+  const armIdle = () => {
+    if (!IDLE_TIMEOUT_MS) return;
+    clearTimeout(live.idleTimer);
+    live.idleTimer = setTimeout(() => killCurrentJob(`空闲超时（${IDLE_TIMEOUT_MS / 1000}s 无输出）`, 'timeout'), IDLE_TIMEOUT_MS);
+    live.idleTimer.unref?.();
+  };
 
   const onData = (buf) => {
     let fresh = false;
@@ -236,6 +361,7 @@ function runAction(action, shellCmd, extraEnv = {}) {
       push(raw, level);
       if (level === 'error' && job.errors.length < 20) { job.errors.push(raw.trim()); fresh = true; }
     }
+    armIdle();
     // 新错误立刻推给面板，"当前任务错误"卡与运行中的任务行才能实时长出来
     if (fresh) emit({ type: 'current', running: runningInfo() });
   };
@@ -243,26 +369,64 @@ function runAction(action, shellCmd, extraEnv = {}) {
   child.stderr.on('data', onData);
 
   const finish = (code, note) => {
+    if (live.settled) return; // close 与强制结算可能都来，只认第一次
+    live.settled = true;
+    clearTimeout(live.jobTimer);
+    clearTimeout(live.idleTimer);
+    clearTimeout(live.forceTimer);
     job.durationMs = Date.now() - job.startedAt;
     job.exitCode = code;
-    job.errorKind = job.errors.length ? classifyError(job.errors[0]) : 'none';
-    job.firstError = job.errors[0] || '';
+    job.killedBy = live.killedBy;
+    job.errorKind = live.killedBy ? (live.killedKind || 'stopped') : (job.errors.length ? classifyError(job.errors[0]) : 'none');
+    job.firstError = job.errors[0] || live.killedBy || '';
     if (note) push(note, 'error');
     push(
       `==> #${job.id} ${action} 结束（exit=${code}，耗时 ${(job.durationMs / 1000).toFixed(1)}s，错误 ${job.errors.length} 条` +
-        `${job.errorKind !== 'none' ? `，分类=${job.errorKind}` : ''}）`,
+        `${job.errorKind !== 'none' ? `，分类=${job.errorKind}` : ''}${live.killedBy ? `，${live.killedBy}` : ''}）`,
       code === 0 ? 'ok' : 'error',
     );
     history.push(job);
     if (history.length > HISTORY_MAX) history.shift();
-    current = null;
+    if (current === live) current = null;
+    saveState();
     broadcastStatus();
     if (action === 'pull') pullArtifacts(false);
     else refreshArtifacts();
   };
+  live.finish = finish;
+
+  if (JOB_TIMEOUT_MS) {
+    live.jobTimer = setTimeout(() => killCurrentJob(`任务超时（${JOB_TIMEOUT_MS / 1000}s）`, 'timeout'), JOB_TIMEOUT_MS);
+    live.jobTimer.unref?.();
+  }
+  armIdle();
+
   child.on('close', (code) => finish(code));
   child.on('error', (err) => finish(-1, `启动失败：${err.message}（检查 wsl.exe 与发行版 ${DISTRO}）`));
   return { ok: true, job: { id: job.id, action, commit: job.commit } };
+}
+
+/** 终止当前任务。**必须绕开 runAction** —— runAction 开头的 `if (current)` 守卫
+ *  会把「停止」自己也挡回去（历史 bug：提示"可先 POST /stop"，而用户点的就是它）。
+ *  这里只杀该任务的进程组；进程组没在宽限期内退出，再杀 wsl.exe 并强制结算。 */
+function killCurrentJob(why, kind = 'stopped') {
+  const live = current;
+  if (!live || live.settled) return { ok: true, stopped: false, note: '当前没有在跑的任务' };
+  if (!live.killedBy) {
+    live.killedBy = why;
+    live.killedKind = kind;
+    push(`!! #${live.id} ${why} → 终止该任务的进程组`, 'error');
+  }
+  try {
+    wslSpawn(killGroupCmd(live.id)).on('error', () => { /* 杀不掉也不能把 agent 带崩 */ });
+  } catch { /* 忽略 */ }
+  clearTimeout(live.forceTimer);
+  live.forceTimer = setTimeout(() => {
+    try { live.child.kill(); } catch { /* 忽略 */ }
+    live.finish(-1, `${why}（进程组未在 ${KILL_GRACE_MS / 1000}s 内退出，已强制结算）`);
+  }, KILL_GRACE_MS);
+  live.forceTimer.unref?.();
+  return { ok: true, stopped: true, id: live.id, action: live.action, why };
 }
 
 /** 自动构建循环：HEAD 变了就 sync → check（→ build <arch>），一条命令串起来保证顺序。 */
@@ -279,6 +443,7 @@ function autoTick() {
   watch.lastSha = sha;
   watch.lastAutoSha = sha.slice(0, 7);
   watch.lastAutoAt = new Date().toLocaleString('zh-CN', { hour12: false });
+  saveState();
   const steps = [SHELL.sync, SHELL.check];
   if (watch.arch) steps.push(buildCmd(watch.arch));
   // 防御：任何一段缺失/未定义都不能被 join 进管线（曾出现 "NaN && cargo check …"
@@ -303,8 +468,14 @@ function refreshArtifacts() {
     let out = '';
     child.stdout.on('data', (b) => (out += String(b)));
     child.stderr.on('data', (b) => push(`[ls] ${String(b).trim()}`, 'warn'));
-    const done = () => {
-      artifacts = out
+    const done = (code) => {
+      // 非 0 退出时 stdout 可能是清屏噪声；此时保留上一次的列表，别把垃圾当产物名发出去
+      if (code !== 0) {
+        push(`[ls] 产物列举失败（exit=${code}），沿用上一次列表`, 'warn');
+        emit({ type: 'artifacts', artifacts, commit: commitInfo().sha });
+        return resolve(artifacts);
+      }
+      artifacts = stripWslNoise(out)
         .split(/\r?\n/)
         .filter(Boolean)
         .map((row) => {
@@ -363,6 +534,132 @@ function pullArtifacts(announce = true) {
   return { ok: true, copied };
 }
 
+// --- 持久化 / 单实例 / 收尾 ------------------------------------------------
+function pidAlive(pid) {
+  try { process.kill(pid, 0); return true; } catch (err) { return err && err.code === 'EPERM'; }
+}
+
+/** 单实例锁：两个 agent 指向同一仓库会互相抢日志、状态文件与拉回目录。 */
+function acquireLock() {
+  if (hasFlag('--no-lock')) return;
+  try {
+    if (existsSync(LOCK_FILE)) {
+      const old = JSON.parse(readFileSync(LOCK_FILE, 'utf8'));
+      const foreign = old && Number.isInteger(old.pid) && old.pid !== process.pid && pidAlive(old.pid);
+      if (foreign && !hasFlag('--force')) {
+        console.error(`已有 wsl-agent 在跑：pid=${old.pid} port=${old.port} 起于 ${old.startedAt}`);
+        console.error('  同一仓库的两个实例会互相抢：');
+        console.error(`    ${LOG_FILE}`);
+        console.error(`    ${STATE_FILE}`);
+        console.error(`    ${PULL_DIR}`);
+        console.error('  确认那个进程已僵死可加 --force 接管，否则先结束它。');
+        process.exit(1);
+      }
+      if (foreign) console.error(`[warn] --force：接管仍被 pid ${old.pid} 占用的锁`);
+    }
+  } catch { /* 锁文件坏了当作没有锁 */ }
+  try {
+    mkdirSync(dirname(LOCK_FILE), { recursive: true });
+    writeFileSync(LOCK_FILE, JSON.stringify({ pid: process.pid, port: PORT, distro: DISTRO, startedAt: new Date().toISOString() }, null, 1), 'utf8');
+  } catch { /* 忽略 */ }
+}
+
+function releaseLock() {
+  try {
+    if (!existsSync(LOCK_FILE)) return;
+    const cur = JSON.parse(readFileSync(LOCK_FILE, 'utf8'));
+    if (cur && cur.pid === process.pid) rmSync(LOCK_FILE, { force: true });
+  } catch { /* 忽略 */ }
+}
+
+/** 只留面板真正要用的字段：`cmd` 是长 shell 串、`errors` 已在此截断，避免状态文件无界增长。 */
+function jobForState(j) {
+  return {
+    id: j.id, action: j.action, commit: j.commit, startedAtText: j.startedAtText,
+    durationMs: j.durationMs, exitCode: j.exitCode, errorKind: j.errorKind,
+    firstError: j.firstError, killedBy: j.killedBy || '', errors: (j.errors || []).slice(0, 20),
+  };
+}
+const isJobLike = (j) => j && Number.isInteger(j.id) && typeof j.action === 'string' && Array.isArray(j.errors);
+
+/** 恢复 {jobSeq, history, watch}。坏文件/版本不符一律按全新启动 —— 状态文件绝不能变成启动阻塞点。 */
+function loadState() {
+  try {
+    if (!existsSync(STATE_FILE)) return;
+    const raw = JSON.parse(readFileSync(STATE_FILE, 'utf8'));
+    if (!raw || raw.version !== STATE_VERSION) {
+      push(`状态文件版本不符（${raw && raw.version} ≠ ${STATE_VERSION}），按全新启动`, 'warn');
+      return;
+    }
+    if (Number.isInteger(raw.jobSeq) && raw.jobSeq >= 0) jobSeq = raw.jobSeq;
+    if (Array.isArray(raw.history)) history.push(...raw.history.filter(isJobLike).slice(-HISTORY_MAX));
+    // 任务号必须严格大于已恢复的历史最大号，否则新任务会和旧记录撞号（日志里出现两个 #7）
+    const maxId = history.reduce((m, j) => Math.max(m, j.id), 0);
+    if (jobSeq < maxId) jobSeq = maxId;
+    const w = raw.watch;
+    if (w && typeof w === 'object') {
+      // CLI/ENV 明确表过态的，不该被状态文件覆盖
+      if (AUTO_FLAG === null && typeof w.on === 'boolean') watch.on = w.on;
+      if (!AUTO_ARCH_ARG && typeof w.arch === 'string' && (w.arch === '' || ARCHES.includes(w.arch))) watch.arch = w.arch;
+      if (typeof w.lastAutoSha === 'string') watch.lastAutoSha = w.lastAutoSha;
+      if (typeof w.lastAutoAt === 'string') watch.lastAutoAt = w.lastAutoAt;
+    }
+    push(`已恢复上次状态：历史 ${history.length} 条、任务号续至 #${jobSeq}${raw.savedAt ? `（存于 ${raw.savedAt}）` : ''}`, 'ok');
+  } catch (err) {
+    push(`状态文件读取失败（按全新启动）：${String(err.message).split('\n')[0]}`, 'warn');
+  }
+}
+
+let stateDirty = false;
+let stateTimer = null;
+function saveState(now = false) {
+  stateDirty = true;
+  if (now) return writeState();
+  if (stateTimer) return;
+  stateTimer = setTimeout(() => { stateTimer = null; writeState(); }, 500);
+  stateTimer.unref?.();
+}
+/** 原子写（tmp + rename）：强杀/掉电只会留下 `.tmp`，不会把半个 JSON 变成下次启动的坏输入。 */
+function writeState() {
+  if (!stateDirty) return;
+  stateDirty = false;
+  const data = {
+    version: STATE_VERSION,
+    savedAt: new Date().toISOString(),
+    jobSeq,
+    history: history.slice(-HISTORY_MAX).map(jobForState),
+    watch: { on: watch.on, arch: watch.arch, lastAutoSha: watch.lastAutoSha, lastAutoAt: watch.lastAutoAt },
+  };
+  try {
+    mkdirSync(dirname(STATE_FILE), { recursive: true });
+    const tmp = `${STATE_FILE}.tmp`;
+    writeFileSync(tmp, `${JSON.stringify(data, null, 1)}\n`, 'utf8');
+    renameSync(tmp, STATE_FILE);
+  } catch (err) {
+    push(`状态文件写入失败：${String(err.message).split('\n')[0]}`, 'warn');
+  }
+}
+
+let shuttingDown = false;
+/** 收尾：结束当前任务 → 等它结算（这样最后一条任务也能落盘）→ flush 日志 → 释放锁 → 退出。 */
+function shutdown(sig) {
+  if (shuttingDown) return;
+  shuttingDown = true;
+  push(`收到 ${sig}，收尾中（结束当前任务 / 落盘状态 / 释放锁）…`, 'warn');
+  const exitNow = () => {
+    flushLog();
+    saveState(true);
+    releaseLock();
+    process.exit(0);
+  };
+  if (!current) return exitNow();
+  killCurrentJob(`收到 ${sig}`, 'stopped');
+  const deadline = Date.now() + Math.min(KILL_GRACE_MS, 5000);
+  const iv = setInterval(() => {
+    if (!current || Date.now() > deadline) { clearInterval(iv); exitNow(); }
+  }, 200);
+}
+
 // --- 页面 -----------------------------------------------------------------
 const PAGE = `<!doctype html><meta charset="utf-8"><title>WSL 构建代理</title>
 <style>
@@ -375,6 +672,7 @@ button:hover{background:#273449}button:disabled{opacity:.5;cursor:not-allowed}
 table{width:100%;border-collapse:collapse}td,th{border-bottom:1px solid #1e293b;padding:4px 6px;text-align:left}
 a{color:#60a5fa}.badge{border-radius:4px;padding:1px 6px;font-size:12px}
 .b-env{background:#7f1d1d}.b-link{background:#78350f}.b-compile{background:#1e3a8a}.b-test{background:#4a1d96}.b-other{background:#334155}
+.b-timeout{background:#7c2d12}.b-stopped{background:#3f3f46}
 .pass{background:#14532d;color:#4ade80;font-weight:700}.fail{background:#7f1d1d;color:#fca5a5;font-weight:700}
 /* 固定行高 + 卡片内滚动：最近任务 5 行 / 当前任务错误 5 行 / 错误汇总 10 行。
    行高统一走 CSS 变量，max-height 由行数算出；错误行强制单行省略 —— 否则长路径
@@ -436,6 +734,7 @@ const $ = (id) => document.getElementById(id);
 const log = $('log');
 const esc = (s) => String(s == null ? '' : s).replace(/[&<>]/g, (c) => ({'&':'&amp;','<':'&lt;','>':'&gt;'}[c]));
 const fmt = (b) => b > 1048576 ? (b/1048576).toFixed(2)+' MiB' : (b/1024).toFixed(1)+' KiB';
+const fmtLimit = (ms) => (ms ? (ms / 1000) + 's' : '关');
 let lastJob = null, lastArtifacts = [], lastHistory = [], curCommit = '', live = null;
 const api = (path, opts) => fetch(path + (path.includes('?') ? '&' : '?') + 'token=' + encodeURIComponent(token), opts);
 
@@ -473,13 +772,15 @@ function btnFor(action) {
   return [...document.querySelectorAll('button[data-act]')]
     .find((b) => b.dataset.act === act && (!arch || b.dataset.arch === arch)) || null;
 }
-/** 运行中：命中按钮转缓冲圈，其余按钮禁用（stop 例外，要能随时叫停）。 */
+/** 运行中：命中按钮转缓冲圈，其余按钮禁用。停止只在有任务时可点（空闲时点了没意义）。 */
 function setBusy(r) {
   const want = r ? btnFor(r.action) : null;
   document.querySelectorAll('button[data-act]').forEach((b) => {
     b.classList.toggle('busy', b === want);
     b.disabled = !!r && b.dataset.act !== 'stop';
   });
+  const stop = document.querySelector('button[data-act="stop"]');
+  if (stop) stop.disabled = !r;
 }
 
 /** 顶部状态 + "当前任务错误"卡 + 按钮缓冲态，三处同源，避免各画各的。 */
@@ -533,6 +834,9 @@ function renderStatus(s) {
   $('meta').innerHTML = 'repo <b>' + esc(s.repo) + '</b> · 分支 <b>' + esc(s.commit.branch) + '</b> · commit <b>' + esc(s.commit.sha) + '</b> <span class="muted">' + esc(s.commit.subject) + '</span><br>'
     + 'WSL <b>' + esc(s.wslRepo) + '</b>（' + esc(s.distro) + '）· 拉回目录 <b>' + esc(s.pullDir) + '</b><br>'
     + '日志文件 <span class="muted">' + esc(s.logFile) + '</span><br>'
+    + '状态文件 <span class="muted">' + esc(s.stateFile || '-') + '</span> · 锁 <span class="muted">' + esc(s.lockFile || '-') + '</span><br>'
+    + '上限：单任务 <b>' + fmtLimit(s.limits && s.limits.jobTimeoutMs) + '</b> · 空闲无输出 <b>' + fmtLimit(s.limits && s.limits.idleTimeoutMs) + '</b>'
+    + ' · 历史 ' + ((s.limits && s.limits.historyMax) || '-') + ' 条 · 日志 ' + (s.limits && s.limits.logMaxBytes ? fmt(s.limits.logMaxBytes) : '不轮转') + '<br>'
     + '自动构建门禁：<b class="' + (s.watch && s.watch.on ? 'ok' : 'muted') + '">' + (s.watch && s.watch.on ? '开' : '关') + '</b>'
     + (s.watch && s.watch.arch ? ' · 附加 ' + esc(s.watch.arch) : '')
     + (s.watch && s.watch.lastAutoSha ? ' · 上次自动 ' + esc(s.watch.lastAutoSha) + ' @ ' + esc(s.watch.lastAutoAt) : ' · 等待新提交');
@@ -582,10 +886,23 @@ $('retry').onclick = () => { if (!lastJob) return alert('还没有可重试的�
 $('clr').onclick = () => (log.textContent = '');
 </script>`;
 
-// --- HTTP -----------------------------------------------------------------
+// --- 启动 -----------------------------------------------------------------
 mkdirSync(join(WIN_REPO, '.tmp'), { recursive: true });
-try { if (existsSync(LOG_FILE)) buffer.push(...readFileSync(LOG_FILE, 'utf8').split(/\r?\n/).filter(Boolean).slice(-200).map((l) => ({ ts: l.slice(12, 20), line: l.replace(/^\[[^\]]+\]\[[a-z]+\]\s*/, ''), level: /\]\[error\]/.test(l) ? 'error' : /\]\[warn\]/.test(l) ? 'warn' : 'info' }))); } catch { /* 忽略 */ }
+acquireLock();
+loadState();
 
+// 回灌日志面板：日志文件是**完整副本**，这里只取尾部若干行，免得开机就把几千行推给浏览器。
+// 分级取文件里记的真实 level（旧实现靠 `][error]` 子串猜，把 ok 一律报成 info）。
+try {
+  if (existsSync(LOG_FILE)) {
+    for (const l of readFileSync(LOG_FILE, 'utf8').split(/\r?\n/).filter(Boolean).slice(-REPLAY_LINES)) {
+      const m = /^\[[^\]]+\]\[([a-z]+)\]\s*([\s\S]*)$/.exec(l);
+      buffer.push({ ts: l.slice(12, 20), line: m ? m[2] : l, level: m ? m[1] : 'info' });
+    }
+  }
+} catch { /* 忽略 */ }
+
+// --- HTTP -----------------------------------------------------------------
 createServer(async (req, res) => {
   const url = new URL(req.url, `http://127.0.0.1:${PORT}`);
   const given = url.searchParams.get('token') || req.headers['x-agent-token'];
@@ -633,6 +950,7 @@ createServer(async (req, res) => {
         watch.arch = p.arch;
       }
       push(`[自动] 监视器：${watch.on ? '开' : '关'}${watch.arch ? ` · 附加架构 ${watch.arch}` : ''}`);
+      saveState();
       broadcastStatus();
       return json(200, { ok: true, ...status().watch });
     });
@@ -651,10 +969,24 @@ createServer(async (req, res) => {
   if (url.pathname === '/artifact') {
     const name = url.searchParams.get('name') || '';
     if (!/^[A-Za-z0-9._-]+\.tar\.gz$/.test(name)) return json(400, { ok: false, error: '非法产物名' });
-    const child = wslSpawn(`cat "$HOME/$WSL_REPO/dist/${name}"`);
-    res.writeHead(200, { 'content-type': 'application/gzip', 'content-disposition': `attachment; filename="${name}"` });
+    // 两段式：先探存在与大小，再流式下发。**不能拿"第一块 stdout"当成功标志** ——
+    // WSL 在命令非 0 退出时也会往 stdout 吐清屏序列，那样 404 会变成 9 字节的 200。
+    // 路径必须内联：WSL 不继承 Windows 侧 env，`$WSL_REPO` 在 bash 里是空串（见文件头注释）。
+    const p = `"$HOME/${WSL_HOME_REPO}/dist/${name}"`;
+    const probe = await wslRun(`P=${p}; [ -f "$P" ] || exit 7; [ -r "$P" ] || exit 8; stat -c %s "$P"`);
+    if (probe.code === 7) return json(404, { ok: false, error: `产物不存在：${name}` });
+    if (probe.code !== 0) return json(500, { ok: false, error: `读取产物失败（exit=${probe.code}）：${name}` });
+    const size = Number(probe.out.trim()) || 0;
+    if (!size) return json(404, { ok: false, error: `产物为空：${name}` });
+    res.writeHead(200, {
+      'content-type': 'application/gzip',
+      'content-length': String(size),
+      'content-disposition': `attachment; filename="${name}"`,
+    });
+    const child = wslSpawn(`exec cat ${p}`);
     child.stdout.pipe(res);
     child.on('error', () => res.destroy());
+    res.on('close', () => { try { child.kill(); } catch { /* 忽略 */ } });
     return;
   }
 
@@ -673,17 +1005,29 @@ createServer(async (req, res) => {
       return json(200, runAction(`build ${arch}`, buildCmd(arch), {}));
     }
     if (act === 'pull') { await refreshArtifacts(); return json(200, pullArtifacts(true)); }
-    if (Object.hasOwn(SHELL, act) && act !== 'build') return json(200, runAction(act, SHELL[act]));
+    // stop 必须走 killCurrentJob：它是**控制动作**，既不能受 runAction 的 `if (current)` 守卫
+    // 阻挡（那会让停止按钮形同虚设），也不该在 history 里记一条 PASS 挤掉真实构建结果。
+    if (act === 'stop') return json(200, killCurrentJob('手动停止', 'stopped'));
+    if (Object.hasOwn(SHELL, act)) return json(200, runAction(act, SHELL[act]));
     return json(400, { ok: false, error: `未知动作：${act}（可用：sync/check/test/build/clean/stop/pull）` });
   });
 }).listen(PORT, '127.0.0.1', () => {
   const c = commitInfo();
-  watch.lastSha = execFileSync('git', ['-C', WIN_REPO, 'rev-parse', 'HEAD'], { encoding: 'utf8' }).trim();
-  setInterval(autoTick, AUTO_POLL_MS).unref?.();
+  // git 不可用时不能把启动带崩：旧版这里是裸 execFileSync('git', …)，git 不在 PATH 就直接崩进程
+  try { watch.lastSha = execFileSync('git', ['-C', WIN_REPO, 'rev-parse', 'HEAD'], { encoding: 'utf8' }).trim(); }
+  catch { push('git rev-parse HEAD 失败：自动门禁基准未记录（首次 tick 只记录、不触发）', 'warn'); }
+  setInterval(autoTick, Math.max(1000, AUTO_POLL_MS)).unref?.();
   refreshArtifacts();
   console.log('wsl-agent 已启动（仅本机 127.0.0.1）：');
   console.log(`  http://127.0.0.1:${PORT}/?token=${TOKEN}`);
   console.log(`  distro=${DISTRO}  wsl_repo=~/${WSL_HOME_REPO}  pull=${PULL_DIR}`);
+  console.log(`  state=${STATE_FILE}`);
+  console.log(`  lock=${LOCK_FILE}`);
+  console.log(`  上限：单任务 ${JOB_TIMEOUT_MS / 1000}s · 空闲 ${IDLE_TIMEOUT_MS / 1000}s · 日志轮转 ${LOG_MAX_BYTES ? `${LOG_MAX_BYTES / 1048576} MiB` : '关'}`);
   console.log(`  repo=${WIN_REPO}  HEAD=${c.sha} (${c.branch}) ${c.subject}`);
   if (hasFlag('--verbose')) console.log('  verbose=on');
 });
+
+// Ctrl-C / kill：结束当前任务的进程组 → 落盘 → 释放锁，别把 WSL 侧的 cargo 留成孤儿占住 target 锁
+process.on('SIGINT', () => shutdown('SIGINT'));
+process.on('SIGTERM', () => shutdown('SIGTERM'));
