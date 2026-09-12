@@ -10,6 +10,11 @@
 #
 # 其余架构 Rust 官方有预编译 std，走 zig 交叉编译即可（需本机有 zig；
 # WSL1 里没装的话脚本会给出明确提示而不是静默失败）。
+#
+# **amd64 例外**：宿主就是 x86_64 时不需要交叉编译器——cargo + musl C 工具链
+# 直接静态链接即可（`musl-gcc` / `x86_64-linux-musl-gcc` 在 PATH 上就用这条路）。
+# 它同时是 WSL1 下唯一可行的路：zig 0.14.1 的缓存在 WSL1 文件系统上必然
+# `CacheCheckFailed`（换 ZIG_GLOBAL_CACHE_DIR 也一样）。
 # ---------------------------------------------------------------------------
 set -euo pipefail
 cd "$(dirname "$0")/.."
@@ -31,6 +36,33 @@ case "$ARCH" in
     echo "用法：bash packaging/build-arch-local.sh <amd64|arm64|armv7|armv6|mipsel>" >&2
     exit 2 ;;
 esac
+
+# --- amd64 在 x86_64 宿主上：宿主 musl 直连（不需要 zig）---------------------
+if [ "$TRIPLE" = "x86_64-unknown-linux-musl" ] && [ "$(uname -m)" = "x86_64" ]; then
+  MUSL_CC="$(command -v x86_64-linux-musl-gcc || command -v musl-gcc || true)"
+  if [ -n "$MUSL_CC" ]; then
+    rustup target add "$TRIPLE" >/dev/null 2>&1 || true
+    # ring / SQLite 的 C 侧与最终链接都用 musl-gcc；ring 的构建脚本按
+    # `x86_64-linux-musl-gcc` 这个名字找编译器，所以两个名字都指向它（见引导脚本）。
+    export CC_x86_64_unknown_linux_musl="$MUSL_CC"
+    export CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_LINKER="$MUSL_CC"
+    # musl-gcc 默认是**动态**链接（产物带 /lib/ld-musl-x86_64.so.1 解释器，
+    # 直接丢到 OpenWrt 上跑不了）；crt-static + 显式 -static 保证纯静态。
+    export RUSTFLAGS="${RUSTFLAGS:-} -C target-feature=+crt-static -C link-arg=-static"
+    OUT_DIR="${OUT_DIR:-$PWD/dist}"
+    export OUT_DIR
+    echo "==> 编译 $ARCH（$TRIPLE，宿主 musl 直连：$MUSL_CC）"
+    cargo build --release --locked --target "$TRIPLE" -p omniiptv-engine --bin omniiptv-engine
+    BIN="target/$TRIPLE/release/omniiptv-engine"
+    file "$BIN"
+    file "$BIN" | grep -q 'statically linked' || { echo "错误：不是静态链接" >&2; exit 1; }
+    PACKED=$(bash packaging/pack-one.sh "$BIN" "$LABEL")
+    echo "==> 体积：$(stat -c %s "$BIN") B"
+    echo "==> 产物：$PACKED"
+    exit 0
+  fi
+  echo "提示：没有找到 musl-gcc / x86_64-linux-musl-gcc，回退 zig 路径（WSL1 下会失败）。" >&2
+fi
 
 if ! command -v zig >/dev/null 2>&1; then
   cat >&2 <<EOF
