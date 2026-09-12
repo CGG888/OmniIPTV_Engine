@@ -360,7 +360,13 @@ function pushReadiness(sha) {
   const k = shaKey(sha);
   if (!k) return { ok: false, sha: k, state: 'none', reason: '拿不到提交 sha' };
   const r = commitArchive.get(k);
-  if (!r) return { ok: false, sha: k, kind: 'unknown', state: 'none', reason: '这个提交没有归档记录：先在本地跑一次门禁（面板「本地门禁」）' };
+  if (!r) {
+    // 没有归档记录：**现场判一次类型**。"纯文档可以直接推"不能因为"agent 还没见过这个提交"
+    // 就被拦下 —— 尤其是钩子会逐个校验推送范围内的每个提交，一批文档提交里只有末端会有记录。
+    const cls = classifyChange(k);
+    if (cls.kind === 'docs') return { ok: true, sha: k, kind: 'docs', state: 'none', reason: '纯文档提交：免门禁、免验收' };
+    return { ok: false, sha: k, kind: cls.kind, state: 'none', reason: '这个提交没有归档记录：先在本地跑一次门禁（面板「本地门禁」）' };
+  }
   const acc = r.acceptance || blankAcceptance();
   const base = { sha: k, kind: r.kind, state: acc.state, acceptance: acc };
   if (r.kind === 'docs') return { ...base, ok: true, reason: '纯文档提交：免门禁、免验收' };
