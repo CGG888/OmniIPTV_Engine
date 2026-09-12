@@ -2592,7 +2592,10 @@ const server = createServer(async (req, res) => {
     const save = url.searchParams.get('save') !== '0';
     try {
       let runId = String(url.searchParams.get('run') || '').trim();
-      const sha = shaKey(url.searchParams.get('sha') || '');
+      // ★ 必须把 sha 解析成**全 40 位**再问 API：GitHub 的 `head_sha=` 用短 sha 一律返回 0 run
+      // （实测踩过），而"没有 run"和"sha 写短了"在结果上长得一模一样 —— 那种假阴性最误事。
+      const shaArg = url.searchParams.get('sha') || '';
+      const sha = shaArg ? (gitRev(shaArg) || shaKey(shaArg)) : '';
       if (!runId && sha) {
         const { runs } = await ghRunsForSha(sha);
         if (!runs.length) {
