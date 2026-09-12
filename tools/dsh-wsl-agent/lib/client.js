@@ -126,7 +126,8 @@ window.__ModuleLoader__.load({
             row('归属', cur.managed ? '本插件托管（随 DSH 主进程存活）' : (cur.running ? '外部实例（面板仍可停止它）' : '—')),
             row('自动门禁', cur.auto ? ('开 · push ' + cur.autoRef + ' 后触发') : '关'),
             cur.startedAt ? row('启动于', cur.startedAt) : null,
-            cur.lastError ? React.createElement('div', { style: { color: '#fca5a5' } }, '最后错误：' + cur.lastError) : null,
+            (!cur.ready && cur.reason) ? React.createElement('div', { style: { color: '#fca5a5' } }, '不可启动：' + cur.reason)
+              : (cur.lastError ? React.createElement('div', { style: { color: '#fca5a5' } }, '最后错误：' + cur.lastError) : null),
             React.createElement('div', { style: { marginTop: 8 } },
               btn(busy === 'start' ? '启动中…' : '启动', () => act('start'), !!busy || cur.running),
               btn(busy === 'stop' ? '停止中…' : '停止', () => act('stop'), !!busy || !cur.running),

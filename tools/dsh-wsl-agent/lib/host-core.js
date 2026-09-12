@@ -7,6 +7,7 @@
 // 文档的规则自带一份（dsh-better-sidebar 也是自带 src/trust-fence.ts 的）。
 // 把纯逻辑放这里，就能用 node 直接跑单测，不必先装进 DSH、重启 GUI。
 // ---------------------------------------------------------------------------
+import { randomBytes } from 'node:crypto';
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 
@@ -133,6 +134,36 @@ export function proxyTarget(repoRoot) {
   const lock = readLock(repoRoot);
   if (!lock || !pidAlive(lock.pid)) return null;
   return { port: lock.port, url: lock.url, pid: lock.pid, workspace: lock.workspace };
+}
+
+/** 该工作区是否具备被托管的条件；不具备时给一句人能看懂的话。 */
+export function workspaceReadiness(repoRoot) {
+  const { script, token } = agentPaths(repoRoot);
+  if (!existsSync(repoRoot)) return { ok: false, reason: `工作区目录不存在：${repoRoot}` };
+  if (!existsSync(script)) return { ok: false, reason: `找不到 ${script}（工作区根要指向含 tools/wsl-agent.mjs 的仓库）` };
+  if (!existsSync(dirname(token))) {
+    try { mkdirSync(dirname(token), { recursive: true }); } catch { return { ok: false, reason: `无法创建 ${dirname(token)}` }; }
+  }
+  return { ok: true, reason: '' };
+}
+
+/** 取（必要时**自动生成**）本工作区的 token。
+ *  面板要能"打开就能用"：没跑过 wsl-agent 的工作区不该因为缺 token 文件就起不来。
+ *  生成的文件与 wsl-agent 自己写的位置/格式一致，两侧可互换。 */
+export function ensureToken(repoRoot) {
+  const p = agentPaths(repoRoot).token;
+  try {
+    if (existsSync(p)) {
+      const existing = readFileSync(p, 'utf8').trim();
+      if (existing) return existing;
+    }
+    mkdirSync(dirname(p), { recursive: true });
+    const t = randomBytes(16).toString('hex');
+    writeFileSync(p, `${t}\n`, { encoding: 'utf8', mode: 0o600 });
+    return t;
+  } catch {
+    return '';
+  }
 }
 
 // --- 面板内设置：持久化 + 归一 ----------------------------------------------

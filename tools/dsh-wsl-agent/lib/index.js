@@ -20,6 +20,7 @@ import { join } from 'node:path';
 import {
   workspaceKey, derivePort, agentPaths, readLock, pidAlive, checkTrust, spawnSpec,
   configFileOf, readJsonFile, writeJsonFile, normalizeConfig,
+  ensureToken, workspaceReadiness,
 } from './host-core.js';
 
 export const name = 'dsh-wsl-agent';
@@ -62,6 +63,7 @@ export function apply(ctx, config = {}) {
   const statusOf = (rec) => {
     const lock = readLock(rec.root);
     const alive = lock && pidAlive(lock.pid);
+    const ready = workspaceReadiness(rec.root);
     return {
       key: workspaceKey(rec.root),
       name: rec.name,
@@ -73,7 +75,8 @@ export function apply(ctx, config = {}) {
       startedAt: alive ? lock.startedAt : '',
       auto: !!rec.auto,
       autoRef: rec.autoRef || '',
-      scriptExists: true,
+      ready: ready.ok,
+      reason: ready.reason,
       lastError: rec.lastError || '',
     };
   };
@@ -86,8 +89,12 @@ export function apply(ctx, config = {}) {
       warn(`${rec.name}：已有实例在跑（pid ${lock.pid}，端口 ${lock.port}），本插件不重复派生`);
       return statusOf(rec);
     }
-    const token = tokenOf(rec.root);
-    if (!token) { rec.lastError = '缺少 token 文件，请先手动跑一次 wsl-agent 生成'; return statusOf(rec); }
+    // 起之前先确认"这个工作区能不能被托管"，并**自动生成** token ——
+    // 面板要"打开就能用"，没跑过 wsl-agent 的工作区不该因为缺 token 文件就起不来。
+    const ready = workspaceReadiness(rec.root);
+    if (!ready.ok) { rec.lastError = ready.reason; warn(`${rec.name}：${ready.reason}`); return statusOf(rec); }
+    const token = ensureToken(rec.root);
+    if (!token) { rec.lastError = `无法读写 token 文件：${agentPaths(rec.root).token}`; return statusOf(rec); }
     try {
       rec.handle = ctx.subprocess.spawn(spawnSpec({
         nodePath: cfg.nodePath, script: agentPaths(rec.root).script, repoRoot: rec.root,
