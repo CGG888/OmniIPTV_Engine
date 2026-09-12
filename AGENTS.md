@@ -81,7 +81,18 @@ Rust 编写的 IPTV 智能网关（组播→HTTP，splice 半零拷贝）。现�
   由入库的 `.githooks/pre-push` 强制（每个 clone 执行一次 `git config core.hooksPath .githooks`；判定唯一来源是 agent 的 `GET /push-check`，fail-closed）；
   验收入口：DSH 左侧栏「WSL 门禁」→「去完整面板验收」（勾清单 + 设备/固件/备注，全部勾上才可通过）。
   逃生口 `git push --no-verify` 仅在明知后果时使用。
-- **代码/内嵌 UI 改动 push 前，先装载并遵循流程技能 `github-actions-ci-selfcheck`**（唯一事实源：仓库内已跟踪 `.claude/skills/github-actions-ci-selfcheck/SKILL.md`；不依赖本机 DSH 全局同名技能目录）完成 push 后自查与交付：纯文档改动（`*.md` / `docs/**` / `tasks/**`）因 `paths-ignore` 不触发 CI，直达收尾；`conclusion=success` 才可收尾，`failure/cancelled` 读 job 日志定位、修复后重推，不得只依赖用户回报；`success` 且涉及行为/二进制 → 弹窗交用户本地测试并附 Build artifact 链接，收到反馈后才收尾。技能缺失时回退 `tasks/docs/开发参考.md`（CI 状态自查协议·分阶段）手动执行。
+- **推送后的"CI 自查"已取消，改由 WSL 门禁插件接管（2026-09-12 起）**：日常 `push main` **不触发任何 workflow**
+  （`ci.yml` 只有 `workflow_call` / `workflow_dispatch`，`release.yml` 只绑 `v*` tag），所以**推完没有 CI 要等** ——
+  唯一的门禁就是本地 WSL 门禁（§7），判定证据是 agent 的 `GET /push-check`（`OK` / `NO <原因>`）。
+  交付与验收都在 DSH 左侧栏「WSL 门禁」里完成：门禁链与实时进度、错误分类、产物（出包后自动拉回本地）、实体机验收卡片。
+  **不再装载任何 CI 自查技能**：`.claude/skills/github-actions-ci-selfcheck` 已废弃（文件仅作历史留存，不是流程事实源，
+  也不要再按它执行）；流程事实源 = 本文件 §6/§7 + `tools/dsh-wsl-agent/README.md`。
+- **发版（以及任何自动化失败）的 GitHub 运行日志，由 WSL 侧拉取**：打 `v*` tag（或手动 dispatch）触发
+  `release.yml`（其 `gate` job 复用 `ci.yml`：`cargo check` + `cargo test`）。查错**不用 gh、不用任何外部工具/技能**：
+  完整面板「回查」区每个 run 旁的**「日志」按钮** → `GET /gh-log?run=<id>`（或 `?sha=<sha>`，自动挑该提交的 run；
+  优先失败的），agent 用 credential store 里的 token 取该 run 的 job/step 结论 + 关键错误行 + 日志尾部，
+  原文落盘 `.tmp/gh-logs/<run>/`（`report.md` 可直接读给 AI/人看）。
+  `failure/cancelled` 必须读日志定位、修复后重打 tag，**不得只依赖用户回报**；发版产物以 GitHub artifact 为准。
 
 ## 7. 变更纪律
 
@@ -94,9 +105,14 @@ Rust 编写的 IPTV 智能网关（组播→HTTP，splice 半零拷贝）。现�
 - 变更描述从简：描述 / 变更内容 / 测试情况（CI 通过 + 必要验证）。
 - **本地编译门禁（红线）**：由 `tools/wsl-agent.mjs` 监视 HEAD，**本地提交后**（插件默认 `--auto-on commit`，可改 push/manual）或 push 后**自动**执行 `sync → cargo check`；
   进产物的改动再跑 `test`、按配置 `build <arch>`，**工具改动只到 check、不出包**，**纯文档直接跳过**（判定口径见 §6 推送前置）；
-  门禁红（exit≠0）必须当轮修完再继续，不得带着未验证的改动推进。CI 只作二道门禁（tag / 手动 dispatch 触发，省 Actions 额度）。
-  启动：`node tools/wsl-agent.mjs --port 18080 --auto --auto-arch mipsel`（仅绑 127.0.0.1 + token）；
+  门禁红的阶段**立即中断整轮**（fail-fast，后面的阶段标 skipped），必须当轮修完再继续，不得带着未验证的改动推进。CI 只作二道门禁（tag / 手动 dispatch 触发，省 Actions 额度）。
+  **流水线形状（阶段化，2026-09-12 起）**：`sync`（独占第一步，打源码包）→ `check` → `test`（各自成组、**串行 barrier**：共用同一份 cargo target 锁，并行只会互相等）→ `build <arch>…`（**并行扇出**：各架构各有 `target/<triple>`，互不抢锁）。
+  并发上限 `--max-parallel`（默认 2，WSL1 高并发写文件会随机 ENOENT）；并行扇出时 `CARGO_BUILD_JOBS` 按"同时几个 build"分摊（`--cargo-jobs` 默认 4 是总量），**同一架构绝不允许两个 build 同时跑**（同名产物会互相删）。
+  面板按阶段显示进度（「当前任务」卡的阶段徽标 + 每个阶段一行历史），`/status` 的 `run.stages` 是"门禁跑到哪一步"的唯一答案。
+  启动：`node tools/wsl-agent.mjs --port 18080 --auto --auto-arch mipsel`（仅绑 127.0.0.1 + token）；多加一个架构时可用 `--max-parallel 2` 并行出包；
   查看/读错：面板 `http://127.0.0.1:18080/?token=…`、`GET /status|/errors|/tail?n=200|/artifacts`、`POST /watch {on,arch}`。
+  面板状态**每 10s 周期刷新一次**（`--refresh-interval`，只对打开 SSE 的面板有意义；侧栏走 HTTP 轮询）——
+  否则"他处 push / GitHub 新 run"这类**外部变化不产生事件**，界面会一直停在旧状态直到手动刷新。
   **本机 Windows 是 1809（17763）→ 只能 WSL1**：编译须限并发（脚本内已 `CARGO_BUILD_JOBS=4`，WSL1 高并发写文件会随机 ENOENT）。
 
 ## 8. 常见陷阱速记（细节以 docs 为准）
@@ -111,4 +127,4 @@ Rust 编写的 IPTV 智能网关（组播→HTTP，splice 半零拷贝）。现�
 
 ---
 
-> 最后更新：2026-09-12 22:40
+> 最后更新：2026-09-12 23:45

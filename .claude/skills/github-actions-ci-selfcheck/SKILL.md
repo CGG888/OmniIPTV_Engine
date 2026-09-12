@@ -1,11 +1,22 @@
 ---
 name: github-actions-ci-selfcheck
-description: OmniIPTV Engine 项目专用的 push→CI 自查流程技能。触发场景：向 github remote 推送代码/内嵌 UI（web_api/assets、cargo 等）后，需自查 GitHub Actions CI/Build 至终态并交付产物（含 commit id、run 链接、artifact），失败自修，成功后等真机验证并收尾文档。纯文档推送不触发 CI 时跳过 watcher 直接收尾。
+description: （已废弃，2026-09-12）原 push→CI 自查流程技能。日常 push main 已不触发任何 workflow，流程改由 WSL 门禁插件负责；本文件仅作历史留存，不应被引用为流程事实源。触发场景（历史）：推送后自查 GitHub Actions 至终态并交付产物。
 ---
 
 # GitHub Actions CI Self-Check（OmniIPTV Engine 项目技能）
 
-适用范围：本仓库（OmniIPTV_Engine）。仓库红线以根目录 `AGENTS.md` 为准（§5 文档/台账、§6 提交与 CI 自查、§7 变更纪律）；凭据唯一来源为本机 `~/.git-credentials`，token 只进进程环境，禁止写入文件/URL，禁止向第三方镜像发送认证流量。
+> ## ⚠️ 已废弃（2026-09-12 起）—— 不要按本文件执行
+>
+> 日常 `push main` / PR **已不触发任何 workflow**（`ci.yml` 只有 `workflow_call` / `workflow_dispatch`；
+> `release.yml` 只绑 `v*` tag + 手动 dispatch），所以"push 后等 CI 自查"这个场景**本身已不存在**。
+> 现在的流程事实源是：
+> - **AGENTS.md §6/§7** —— 推送前置 = 本地 WSL 门禁 + 按改动类型的实体机验收；判定唯一来源是 agent 的 `GET /push-check`；
+> - **`tools/dsh-wsl-agent/README.md`** —— DSH 左侧栏「WSL 门禁」插件：门禁链/实时进度/错误分类/产物/验收卡片；
+> - 发版（tag → `release.yml`）时的 CI 结果自查见 `tasks/docs/开发参考.md`「发版 CI 结果自查（仅发版需要）」。
+>
+> 本文件**仅作历史留存**（记录当年 push→CI 自查的分阶段做法），不再是流程依据，也不应被任何文档引用为事实源。
+
+适用范围（历史）：本仓库（OmniIPTV_Engine）。仓库红线以根目录 `AGENTS.md` 为准（§5 文档/台账、§6 提交与 CI 自查、§7 变更纪律）；凭据唯一来源为本机 `~/.git-credentials`，token 只进进程环境，禁止写入文件/URL，禁止向第三方镜像发送认证流量。
 
 工具位置约定：本技能依赖的本地工具位于**仓库的上一级 `.tmp/`**（与 `omni-iptv-engine/` 平级，不入库），即 `../.tmp/`；若缺失按文末「工具自举」重建。
 
@@ -50,4 +61,4 @@ description: OmniIPTV Engine 项目专用的 push→CI 自查流程技能。触�
 - 清单项**随完成即时勾选**并备注 commit；用户转向方案/语义时先回 AGENTS+任务清单登记，再动实现。
 - 收尾时若存在未勾项且无原因说明 → **不得宣称完成**，先补正（与 AGENTS §5「收尾自检」一致）。
 
-> 最后更新：2026-09-08 10:55
+> 最后更新：2026-09-12 23:30（标记废弃：日常推送改由 WSL 门禁插件接管，本技能不再被引用）
