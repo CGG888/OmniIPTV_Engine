@@ -307,9 +307,11 @@ function classifyChange(to, from) {
   const key = (from ? from + '..' : '') + to;
   const hit = clsCache.get(key);
   if (hit) return hit;
-  let files = null;
-  if (from && to && from !== to) files = gitNames(['diff', '--name-only', from + '..' + to]);
-  if (files === null) files = gitNames(['show', '--name-only', '--pretty=format:', to]);
+  const range = (from && to && from !== to) ? gitNames(['diff', '--name-only', from + '..' + to]) : null;
+  // 区间**为空**时不能判成"未知"：`--amend` 只改提交信息时树完全一样，diff 是空的，
+  // 而"未知"会保守到连包一起打（实测：改一次提交信息就白跑一轮 build）。
+  // 空区间退回**单提交**口径；diff 本身失败（null）也退回，行为与原来一致。
+  const files = (range && range.length) ? range : gitNames(['show', '--name-only', '--pretty=format:', to]);
   const cls = classifyFiles(files);
   cls.to = to; cls.from = from || '';
   if (clsCache.size > 64) clsCache.clear(); // 粗粒度上限足够：活跃的只有最近几个 sha
