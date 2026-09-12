@@ -73,6 +73,13 @@ Rust 编写的 IPTV 智能网关（组播→HTTP，splice 半零拷贝）。现�
 - 版本号统一在根 `Cargo.toml [workspace.package]`。
 - 目标 remote 恒为 `github`（CGG888/OmniIPTV_Engine）；`origin`（git.mtoo.vip:8443）是过期旧镜像，**禁止向其 push**；推送前用 `git remote -v` 核对目标。
 - 禁止把 token/密码写入 remote URL 或任何入库文件；一律使用 credential helper（manager/store）；发现泄露立即吊销并更换。
+- **推送前置（红线，2026-09-12 起）**：`git push` 前必须①本地门禁通过；②按**改动类型**决定是否还要**实体机验收**：
+  - **纯文档**（`*.md` / `docs/**` / `tasks/**`）→ 免门禁、免验收、免出包，**可直接推**；
+  - **工具改动**（`tools/**`、`.githooks/**`、`.github/**`、`.claude/**` 等**不进产物**的路径）→ 只跑 `sync → cargo check`（**不出包**，Rust 没动时包与上版逐字节等同），**免**实体机验收；
+  - **文档+代码 / 纯代码**（含 `src`、`packaging`、`web_api`、`Cargo.toml` 等进产物的路径）→ 门禁 **+ 实体机验收**都过才可推。
+  由入库的 `.githooks/pre-push` 强制（每个 clone 执行一次 `git config core.hooksPath .githooks`；判定唯一来源是 agent 的 `GET /push-check`，fail-closed）；
+  验收入口：DSH 左侧栏「WSL 门禁」→「去完整面板验收」（勾清单 + 设备/固件/备注，全部勾上才可通过）。
+  逃生口 `git push --no-verify` 仅在明知后果时使用。
 - **代码/内嵌 UI 改动 push 前，先装载并遵循流程技能 `github-actions-ci-selfcheck`**（唯一事实源：仓库内已跟踪 `.claude/skills/github-actions-ci-selfcheck/SKILL.md`；不依赖本机 DSH 全局同名技能目录）完成 push 后自查与交付：纯文档改动（`*.md` / `docs/**` / `tasks/**`）因 `paths-ignore` 不触发 CI，直达收尾；`conclusion=success` 才可收尾，`failure/cancelled` 读 job 日志定位、修复后重推，不得只依赖用户回报；`success` 且涉及行为/二进制 → 弹窗交用户本地测试并附 Build artifact 链接，收到反馈后才收尾。技能缺失时回退 `tasks/docs/开发参考.md`（CI 状态自查协议·分阶段）手动执行。
 
 ## 7. 变更纪律
@@ -84,7 +91,8 @@ Rust 编写的 IPTV 智能网关（组播→HTTP，splice 半零拷贝）。现�
 - **md 时间戳规范**：任何 `.md` 内容被修改后，须在文件末尾维护一行 `> 最后更新：YYYY-MM-DD HH:MM`；
   `tasks/*.md` 新条目与 `tasks/docs/文档更新日志.md` 记录同样写全日期+时间。
 - 变更描述从简：描述 / 变更内容 / 测试情况（CI 通过 + 必要验证）。
-- **本地编译门禁（红线）**：push 后由 `tools/wsl-agent.mjs` 监视 HEAD，**自动**执行 `sync → cargo check（→ 按需 build <arch>）`；
+- **本地编译门禁（红线）**：由 `tools/wsl-agent.mjs` 监视 HEAD，**本地提交后**（插件默认 `--auto-on commit`，可改 push/manual）或 push 后**自动**执行 `sync → cargo check`；
+  进产物的改动再按配置 `build <arch>`，**工具改动只门禁不出包**，**纯文档直接跳过**（判定口径见 §6 推送前置）；
   门禁红（exit≠0）必须当轮修完再继续，不得带着未验证的改动推进。CI 只作二道门禁（tag / 手动 dispatch 触发，省 Actions 额度）。
   启动：`node tools/wsl-agent.mjs --port 18080 --auto --auto-arch mipsel`（仅绑 127.0.0.1 + token）；
   查看/读错：面板 `http://127.0.0.1:18080/?token=…`、`GET /status|/errors|/tail?n=200|/artifacts`、`POST /watch {on,arch}`。
@@ -102,4 +110,4 @@ Rust 编写的 IPTV 智能网关（组播→HTTP，splice 半零拷贝）。现�
 
 ---
 
-> 最后更新：2026-09-12 05:15
+> 最后更新：2026-09-12 20:24

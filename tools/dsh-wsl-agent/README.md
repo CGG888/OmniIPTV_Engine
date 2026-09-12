@@ -59,8 +59,8 @@ dsh plugin --profile web install
 ## 设置（推荐：在面板里改）
 
 打开左栏「WSL 门禁」→ 面板底部 **设置**，可改：自动门禁开关、触发方式、`autoRef`、
-构建架构、`trustedHosts`、以及**工作区列表（增删）**。保存即生效（工作区增删会立即起停对应服务），
-**不用重启 `dsh web`**。
+构建架构、**验收清单**、**部署提示**、`trustedHosts`、以及**工作区列表（增删）**。保存即生效
+（工作区增删会立即起停对应服务），**不用重启 `dsh web`**。
 
 两点必须知道：
 
@@ -129,6 +129,50 @@ dsh plugin --profile web install
 curl "http://127.0.0.1:3080/wsl-agent/list"
 curl "http://127.0.0.1:3080/wsl-agent/proxy/status?ws=<key>"
 ```
+
+## 实体机验收（推送前置）
+
+出包成功只说明"编得过"，不说明"在路由器上跑得起来"。所以推送前多了一道人工确认：
+
+```
+本地 commit → 门禁(sync→check) → 出包(build <arch>) → 【待验收】→ 人工在实体机上试
+                                                      → 通过 → 允许推送（手动 或 让 AI 推）
+                                                      → 打回 → 禁止推送，修完新 commit 重走
+```
+
+**按改动类型决定要走到哪一步**（判定按文件路径，与产物是否受影响对齐）：
+
+| 改动类型 | 路径 | 门禁 check | 出包 build | 实体机验收 |
+|---|---|---|---|---|
+| **纯文档** | `*.md`、`docs/**`、`tasks/**` | 免 | 免 | 免（可直接推） |
+| **工具改动** | `tools/**`、`.githooks/**`、`.github/**`、`.claude/**` | 跑 | **免**（Rust 没动，包与上版逐字节等同） | **免** |
+| **文档+代码 / 纯代码** | `src`、`packaging`、`web_api`、`Cargo.toml` … | 跑 | 按配置 | **必须** |
+
+**怎么验收**：完整面板最上方「实体机验收」卡片（待验收时整卡描边高亮）——
+产物清单 → 「拉回产物」→ 按部署提示装到路由器 → 勾满**测试清单**、填设备/固件/备注
+→ `✅ 验收通过`（通过后卡片直接给出推送命令）。清单与部署提示都在**设置**里可改。
+打回必须写原因，会连同 sha 一起写进日志。
+
+**AI 参与**：AI 推送前会先读 `GET /push-check?sha=HEAD`，`OK` 才推；否则它拒绝推并说明缺什么。
+你口头说"验收通过了"，AI 可以据你的话调 `POST /accept` 代记（`by` 标明来源）后再推 ——
+人工反馈始终是一个显式动作，AI 不会自己认定通过。
+
+**强制**：`.githooks/pre-push`（已入库）逐个校验推送范围内的每个提交，fail-closed：
+agent 没在跑 / 没 token / 没 curl 全部拦下。每个 clone 启用一次：
+
+```powershell
+git config core.hooksPath .githooks
+```
+
+逃生口 `git push --no-verify`（会留在 shell 历史里，属于"我知道我在跳过什么"）。
+
+验收相关端点（都挂在工作区 agent 上，经 `/wsl-agent/proxy/…?ws=<key>` 访问）：
+
+| 端点 | 说明 |
+|---|---|
+| `GET  /push-check?sha=<sha>` | 能否推送 + 原因（`&plain=1` 返回纯文本 `OK/NO <原因>`，供钩子用） |
+| `GET  /acceptance?sha=<sha>` | 同上（别名，语义化读取） |
+| `POST /accept` | `{sha,state:passed\|failed,checks,note,reason,device,firmware}` 写验收结论 |
 
 ## 卸载
 
