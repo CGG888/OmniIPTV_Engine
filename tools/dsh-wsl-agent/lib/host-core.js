@@ -173,6 +173,20 @@ export const DEFAULT_DEPLOY_HINT = 'scp 包到路由器 /tmp → 覆盖 /usr/loc
 /** 门禁里 cargo test 的策略：always（一律跑）/ product（只有进产物的改动才跑，默认）/ never（不跑）。 */
 export const GATE_TEST_MODES = ['always', 'product', 'never'];
 
+// --- GitHub 访问通道（代理 / 镜像）------------------------------------------
+/** 通道模式，与 agent 的 `--gh-mode` 同义：
+ *  auto（直连优先、失败退代理）· direct · proxy（只走本地代理）· mirror。
+ *  红线（实测 2026-09-13）：**带 token 的 API 永不经过镜像** —— gh-proxy 系镜像会剥掉
+ *  Authorization 并用它自己的 token 打 GitHub（私有库必然 404）。镜像只服务公开下载。
+ *  详见 README「GitHub 访问通道」。 */
+export const GH_MODES = ['auto', 'direct', 'proxy', 'mirror'];
+/** 本地代理默认值（Clash/V2Ray 常用端口）；留空 = 不用代理。 */
+export const DEFAULT_GH_PROXY = 'http://127.0.0.1:10808';
+/** 公共镜像默认值；留空 = 不用镜像。本机实测 gh-proxy 主站比 .com 稳。 */
+export const DEFAULT_GH_MIRROR = 'https://gh-proxy.org/';
+/** http(s) 绝对地址校验（代理/镜像地址都要过这一关）。 */
+export const isHttpUrl = (v) => /^https?:\/\/[^\s]+$/i.test(String(v || ''));
+
 /** 可调**运行参数**：与 acceptChecks/deployHint/gateTest 同一类（顶层全局策略，面板可改、保存后重启服务生效），
  *  只是取值是数字。以前它们只有命令行入口（`--max-parallel` 之类），用户要改就得去翻 profile/改启动脚本 ——
  *  这里给每个参数一份"旗标 + 默认 + 允许范围 + 面板文案"，设置页据此自动生成输入框，避免三处各写一遍。
@@ -200,7 +214,7 @@ export function clampTuning(key, v) {
 
 /** ctx.subprocess.spawn 的 spec。argv 直传、永不经过 shell。 */
 export function spawnSpec(spec) {
-  const { nodePath, script, repoRoot, port, token, wslRepo, auto, autoOn, autoRef, autoArch, acceptChecks, deployHint, gateTest } = spec;
+  const { nodePath, script, repoRoot, port, token, wslRepo, auto, autoOn, autoRef, autoArch, acceptChecks, deployHint, gateTest, ghMode, ghProxy, ghMirror, ghWslProxy } = spec;
   const argv = [nodePath, script, '--win-repo', repoRoot, '--port', String(port), '--token', token];
   if (wslRepo) argv.push('--wsl-repo', wslRepo);
   // `auto` 必须**双向显式**：只写 `if (auto) push('--auto')` 时，auto=false 与"没表态"在 argv 里
@@ -217,6 +231,12 @@ export function spawnSpec(spec) {
   if (typeof acceptChecks === 'string') argv.push('--accept-checks', acceptChecks);
   if (typeof deployHint === 'string') argv.push('--deploy-hint', deployHint);
   if (GATE_TEST_MODES.includes(gateTest)) argv.push('--gate-test', gateTest);
+  // GitHub 访问通道：模式 + 代理 + 镜像。**地址一律按类型传**（`''` = 显式关掉那条通道）：
+  // 用 `if (ghProxy)` 会把"关掉代理"吃掉，agent 又回落到它自己的默认 10808。
+  if (GH_MODES.includes(ghMode)) argv.push('--gh-mode', ghMode);
+  if (typeof ghProxy === 'string' && (ghProxy === '' || isHttpUrl(ghProxy))) argv.push('--gh-proxy', ghProxy);
+  if (typeof ghMirror === 'string' && (ghMirror === '' || isHttpUrl(ghMirror))) argv.push('--gh-mirror', ghMirror);
+  if (ghWslProxy === true) argv.push('--gh-wsl-proxy');
   // 可调运行参数：值合法就传，非法/缺省就不传（agent 自己用默认，保持手工起 agent 的老行为）
   for (const k of TUNING_KEYS) {
     const v = spec[k];
@@ -327,6 +347,11 @@ export function normalizeConfig(raw, defaults = {}) {
     acceptChecks: String(defaults.acceptChecks === undefined ? DEFAULT_ACCEPT_CHECKS : defaults.acceptChecks),
     deployHint: String(defaults.deployHint === undefined ? DEFAULT_DEPLOY_HINT : defaults.deployHint),
     gateTest: GATE_TEST_MODES.includes(defaults.gateTest) ? defaults.gateTest : 'product',
+    // GitHub 访问通道：模式 + 代理地址 + 镜像地址 + 是否把代理也带进 WSL 门禁命令
+    ghMode: GH_MODES.includes(defaults.ghMode) ? defaults.ghMode : 'auto',
+    ghProxy: typeof defaults.ghProxy === 'string' ? defaults.ghProxy : DEFAULT_GH_PROXY,
+    ghMirror: typeof defaults.ghMirror === 'string' ? defaults.ghMirror : DEFAULT_GH_MIRROR,
+    ghWslProxy: defaults.ghWslProxy === true,
     nodePath: String(defaults.nodePath || process.execPath),
     trustedHosts: Array.isArray(defaults.trustedHosts) ? [...defaults.trustedHosts] : [],
     workspaces: Array.isArray(defaults.workspaces) ? [...defaults.workspaces] : [],
@@ -335,6 +360,10 @@ export function normalizeConfig(raw, defaults = {}) {
     // 不合法输入的**留痕**：归一化会把坏值换成安全默认，但 readiness 要据此明确拒绝启动，
     // 而不是"悄悄改成一个能跑的值"（那样注入尝试会被静默吞掉，用户永远不知道自己被改过配置）
     wslRepoInvalid: false,
+    // GitHub 通道里地址写坏时的留痕（不阻塞启动：坏地址只会让那条通道不可用，
+    // 而 auto 还有另一条路；设置页据此提示"你填的不是 http(s) 地址"）
+    ghProxyInvalid: false,
+    ghMirrorInvalid: false,
     configVersion: CONFIG_VERSION,
   };
   // 可调运行参数：默认取 TUNING 里的 def（defaults 给过就尊重，且一律 clamp 进范围）
@@ -356,6 +385,22 @@ export function normalizeConfig(raw, defaults = {}) {
   if (typeof raw.acceptChecks === 'string') out.acceptChecks = raw.acceptChecks.trim();
   if (typeof raw.deployHint === 'string') out.deployHint = raw.deployHint.trim();
   if (GATE_TEST_MODES.includes(raw.gateTest)) out.gateTest = raw.gateTest;
+  // GitHub 通道。地址字段**按类型判**（不是真值）：空串是"显式关掉这条通道"，与"没配"不同 ——
+  // agent 侧也用 argSetOf 语义接收，所以空串必须真的传下去（否则"关掉代理"永远关不掉）。
+  if (GH_MODES.includes(raw.ghMode)) out.ghMode = raw.ghMode;
+  if (typeof raw.ghProxy === 'string') {
+    const v = raw.ghProxy.trim().replace(/\/+$/, '');
+    if (!v) out.ghProxy = '';
+    else if (isHttpUrl(v)) out.ghProxy = v;
+    else out.ghProxyInvalid = true;
+  }
+  if (typeof raw.ghMirror === 'string') {
+    const v = raw.ghMirror.trim().replace(/\/+$/, '');
+    if (!v) out.ghMirror = '';
+    else if (isHttpUrl(v)) out.ghMirror = v;
+    else out.ghMirrorInvalid = true;
+  }
+  if (typeof raw.ghWslProxy === 'boolean') out.ghWslProxy = raw.ghWslProxy;
   // 运行参数：**按"有没有给"判断**（不是真值）—— 0 是合法值（例如 keepArtifacts=0 表示不清理），
   // 用 `if (raw[k])` 会把 0 吃掉。越界/非数字一律 clamp 回范围。
   for (const k of TUNING_KEYS) if (raw[k] !== undefined && raw[k] !== null && raw[k] !== '') out[k] = clampTuning(k, raw[k]);

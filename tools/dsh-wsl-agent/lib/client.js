@@ -155,6 +155,21 @@ window.__ModuleLoader__.load({
             : j && j.ok ? ('已下发：' + action) : ('下发失败：' + ((j && j.error) || r.status)));
         } catch (e) { setActMsg('下发失败：' + (e && e.message ? e.message : e)); } finally { setBusy(''); }
       };
+      /** 「测试 GitHub 通道」：让 agent 现场把三条通道各打一枪、并逐个实测候选镜像节点。
+       *  为什么放在插件侧而不是 agent 的页面里：agent 那个页面是**内嵌**的，布局尺寸被
+       *  `check-wsl-page.mjs` / `measure-cmt-card.mjs` 钉住，加控件会牵动整块布局；
+       *  而这里走反代调 `/net`，token 由宿主注入，浏览器拿不到。 */
+      const testNet = async () => {
+        if (!sel) return;
+        setBusy('net');
+        setActMsg('正在实测通道（每条一枪 + 逐个镜像节点，最慢约 20s）…');
+        try {
+          const r = await fetch(API + '/proxy/net?ws=' + encodeURIComponent(sel) + '&force=1&nodes=1',
+            { headers: { accept: 'application/json' } });
+          const j = await r.json().catch(() => null);
+          setActMsg(j && (j.channels || j.mode) ? netReport(j) : ('测试失败：' + ((j && j.error) || r.status)));
+        } catch (e) { setActMsg('测试失败：' + (e && e.message ? e.message : e)); } finally { setBusy(''); }
+      };
       const retryLast = () => {
         const a = st && st.lastJob && st.lastJob.action;
         if (!a) { setActMsg('还没有可重试的任务'); return; }
@@ -201,6 +216,7 @@ window.__ModuleLoader__.load({
               + ' · 单任务超时 ' + Math.round(((st.limits && st.limits.jobTimeoutMs) || 0) / 1000) + 's'
               + ' · 无输出超时 ' + Math.round(((st.limits && st.limits.idleTimeoutMs) || 0) / 1000) + 's'
               + ' · 面板刷新 ' + Math.round(((st.limits && st.limits.refreshMs) || 0) / 1000) + 's') : null,
+            st ? row('GitHub 通道', netLine(st.net)) : null,
             cur.startedAt ? row('启动于', fmtTime(cur.startedAt)) : null,
             (!cur.ready && cur.reason) ? React.createElement('div', { style: { color: '#fca5a5' } }, '不可启动：' + cur.reason)
               : (cur.lastError ? React.createElement('div', { style: { color: '#fca5a5' } }, '最后错误：' + cur.lastError) : null),
@@ -224,6 +240,7 @@ window.__ModuleLoader__.load({
             ]),
             btnRow('④ 其他', [
               btn('打开完整面板', openFull, !cur.running),
+              btn(busy === 'net' ? '测试中…' : '测试 GitHub 通道', () => testNet(), !!busy || !cur.running),
             ]),
             btnRow('⑤ 实体机验收', [
               btn(busy === 'acc' ? '处理中…' : '去完整面板验收', async () => {
@@ -291,6 +308,42 @@ window.__ModuleLoader__.load({
       const t = (cfg && cfg.tuning) || {};
       // 用 agent 下发的 TUNING 补全文案/范围（版本不一致时以本地兜底为准，绝不因此崩掉设置页）
       return TUNING_FALLBACK.map((f) => Object.assign({}, f, t[f.key] ? { help: t[f.key].help || f.help, min: t[f.key].min, max: t[f.key].max, def: t[f.key].def } : {}));
+    };
+
+    // --- GitHub 访问通道（与 agent 的 /status.net、/net 对应）----------------
+    /** 与 host-core 的 DEFAULT_GH_PROXY / DEFAULT_GH_MIRROR 保持一致（连不上时也能显示人话）。 */
+    const NET_DEFAULTS = { ghProxy: 'http://127.0.0.1:10808', ghMirror: 'https://gh-proxy.org/' };
+    const NET_MODE_TEXT = {
+      auto: 'auto（直连优先，失败退本地代理）',
+      direct: 'direct（只用直连）',
+      proxy: 'proxy（只走本地代理）',
+      mirror: 'mirror（镜像只服务公开下载；API 仍走直连/代理）',
+    };
+    /** 状态卡上的一行：当前生效通道 + 参数（不探测，只在 /status 有 net 时显示）。 */
+    const netLine = (n) => {
+      if (!n) return '—';
+      const ch = n.apiChannel === 'proxy' ? '本地代理' : n.apiChannel === 'direct' ? '直连' : n.apiChannel === 'mirror' ? '镜像' : '未探测';
+      return (NET_MODE_TEXT[n.mode] || n.mode || '?').split('（')[0] + ' · 生效 ' + ch
+        + (n.proxy ? ' · 代理 ' + n.proxy : ' · 无代理')
+        + (n.mirror ? ' · 镜像 ' + n.mirror : ' · 无镜像')
+        + (n.wslProxy ? ' · WSL 内也走代理' : '')
+        + (n.note ? ' ← 最近失败：' + n.note : '');
+    };
+    /** 「测试通道」结果的人话：每条通道一枪 + 候选镜像节点按耗时排序。 */
+    const netReport = (j) => {
+      if (!j) return '（无结果）';
+      const lines = ['模式 ' + (j.mode || '?') + ' · 生效通道 ' + (j.apiChannel || '无可用通道')];
+      for (const c of (j.channels || [])) {
+        lines.push((c.ok ? '✓ ' : '✗ ') + c.id + '：' + c.ms + 'ms ' + (c.detail || '') + (c.note ? ' ← ' + c.note : ''));
+      }
+      const nodes = (j.nodes || []).slice().sort((a, b) => (b.ok - a.ok) || (a.ms - b.ms));
+      if (nodes.length) {
+        lines.push('候选镜像节点（按可用/耗时）：');
+        for (const nd of nodes) lines.push('  ' + (nd.ok ? '✓' : '✗') + ' ' + nd.url + '：' + nd.ms + 'ms' + (nd.note ? ' ← ' + nd.note : ''));
+      }
+      if (j.bestNode) lines.push('建议镜像：' + j.bestNode + '（填进下面「公共镜像」）');
+      if (j.gitProxyArgs) lines.push('直连不通时推送：git ' + j.gitProxyArgs + ' push github main');
+      return lines.join('\n');
     };
 
     function Settings(props) {
@@ -412,6 +465,30 @@ window.__ModuleLoader__.load({
               + '全部勾上才允许「验收通过」，通过后推送才被 pre-push 钩子放行。不适用的项目直接从清单里删掉。'),
             input('部署提示', cfg.deployHint == null ? '' : cfg.deployHint,
               (v) => patch({ deployHint: v }), '验收入口里显示的部署步骤', 420),
+            React.createElement('div', { style: { color: '#94a3b8', marginTop: 10 } },
+              'GitHub 访问通道（保存后自动重启该工作区的服务以生效；点上方「测试 GitHub 通道」可现场实测）'),
+            select('通道模式', cfg.ghMode || 'auto', [
+              ['auto', '① auto：直连优先，失败自动退到本地代理（推荐）'],
+              ['direct', '② direct：只走直连（不使用代理/镜像）'],
+              ['proxy', '③ proxy：只走本地代理（本机 10808 实测比直连快）'],
+              ['mirror', '④ mirror：公开下载走镜像；带 token 的 API 仍走直连/代理'],
+            ], (v) => patch({ ghMode: v })),
+            React.createElement('div', { style: { color: '#64748b', margin: '0 0 6px 132px' } },
+              '红线：带 token 的 API **永不经过公共镜像** —— 实测镜像会剥掉 Authorization 并改用它自己的 token，'
+              + '私有库经镜像必然 404。镜像只服务公开下载（Release/raw/archive）。'),
+            input('本地代理', cfg.ghProxy == null ? '' : cfg.ghProxy, (v) => patch({ ghProxy: v }),
+              'http://127.0.0.1:10808（留空 = 不用代理）', 420),
+            input('公共镜像', cfg.ghMirror == null ? '' : cfg.ghMirror, (v) => patch({ ghMirror: v }),
+              'https://gh-proxy.org/（留空 = 不用镜像）', 420),
+            check('门禁命令也走代理（在 WSL 内 export http(s)_proxy，供 cargo/rustup/SDK 下载用）', cfg.ghWslProxy === true,
+              (v) => patch({ ghWslProxy: v })),
+            React.createElement('div', { style: { color: '#64748b', margin: '0 0 8px 132px' } },
+              'WSL1 与 Windows 共用网络栈，所以 `127.0.0.1:10808` 在 WSL 里就是 Windows 侧那个代理；'
+              + '默认关（直连可用时不该给 cargo 加一跳）。'),
+            cfg.ghProxyInvalid ? React.createElement('div', { style: { color: '#fca5a5', margin: '0 0 6px 132px' } },
+              '代理地址不是 http(s) 绝对地址，已落回默认值（' + NET_DEFAULTS.ghProxy + '）') : null,
+            cfg.ghMirrorInvalid ? React.createElement('div', { style: { color: '#fca5a5', margin: '0 0 6px 132px' } },
+              '镜像地址不是 http(s) 绝对地址，已落回默认值（' + NET_DEFAULTS.ghMirror + '）') : null,
             React.createElement('div', { style: { color: '#94a3b8', marginTop: 10 } },
               '运行参数（可调；保存后自动重启该工作区的服务以生效）'),
             tuningOf(cfg).map((f) => React.createElement('div', { key: f.key },

@@ -21,7 +21,7 @@ import {
   workspaceKey, derivePort, agentPaths, readLock, pidAlive, checkTrust, spawnSpec, TUNING, TUNING_KEYS,
   agentScriptOf, BUNDLED_AGENT, controlAccess,
   configFileOf, readJsonFile, writeJsonFile, normalizeConfig, migrateConfig, CONFIG_VERSION,
-  DEFAULT_ACCEPT_CHECKS, DEFAULT_DEPLOY_HINT,
+  DEFAULT_ACCEPT_CHECKS, DEFAULT_DEPLOY_HINT, DEFAULT_GH_PROXY, DEFAULT_GH_MIRROR,
   ensureToken, workspaceReadiness,
 } from './host-core.js';
 
@@ -36,7 +36,7 @@ export function apply(ctx, config = {}) {
   const repoOfPlugin = decodeURIComponent(new URL('../../../', import.meta.url).pathname.replace(/^\/([A-Za-z]:)/, '$1'));
   /** **顶层全局策略**：这些字段只存一份（设置页顶层），但 agent 是启动时读 argv 的，
    *  所以每条工作区记录里存一份"生效副本"，spawnSpec 用它派生。改值 → 服务重启（见 applyConfig）。 */
-  const GLOBALS = ['acceptChecks', 'deployHint', 'gateTest', ...TUNING_KEYS];
+  const GLOBALS = ['acceptChecks', 'deployHint', 'gateTest', 'ghMode', 'ghProxy', 'ghMirror', 'ghWslProxy', ...TUNING_KEYS];
   const globalsOf = (c) => Object.fromEntries(GLOBALS.map((f) => [f, c[f]]));
   const defaults = {
     // 默认值 = "没设置过"时的行为：**不自动跑、不出包**。要出包必须显式勾架构。
@@ -44,6 +44,8 @@ export function apply(ctx, config = {}) {
     wslRepo: 'omni-build', auto: false, trigger: 'commit', autoRef: 'github/main', autoArch: '', nodePath: process.execPath,
     trustedHosts: [], workspaces: [{ name: 'omni-iptv-engine', root: repoOfPlugin }],
     acceptChecks: DEFAULT_ACCEPT_CHECKS, deployHint: DEFAULT_DEPLOY_HINT, gateTest: 'product',
+    // GitHub 访问通道（面板可改；保存后重启该工作区服务生效）
+    ghMode: 'auto', ghProxy: DEFAULT_GH_PROXY, ghMirror: DEFAULT_GH_MIRROR, ghWslProxy: false,
   };
   // 配置优先级：**面板保存过的值 > profile 里 config 写的值 > 内置默认**。
   // 也就是"打开插件就能设置"，不必去手改 cordis.patch.yml（用户明确要的）。
@@ -62,6 +64,9 @@ export function apply(ctx, config = {}) {
     // 控制类路由的局域网开关（默认关）+ 非法配置留痕，供设置页显示
     allowLanControl: cfg.allowLanControl === true,
     wslRepoInvalid: cfg.wslRepoInvalid === true,
+    // GitHub 通道地址写坏时的留痕（设置页据此提示"已落回默认值"）
+    ghProxyInvalid: cfg.ghProxyInvalid === true,
+    ghMirrorInvalid: cfg.ghMirrorInvalid === true,
     rejectedWorkspaces: cfg.rejectedWorkspaces || 0,
     // 顶层全局策略（验收清单/部署提示/test 策略 + 可调运行参数）一起下发，设置页据此渲染
     ...globalsOf(cfg),

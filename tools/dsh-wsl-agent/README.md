@@ -91,6 +91,50 @@ dsh plugin --profile web install
 设置页每项下面都写着"范围 + 旗标"，保存后侧栏的「运行参数（生效）」一行会显示**运行中的实际值**，
 所以"改了到底生效没有"可以当场核对。
 
+## GitHub 访问通道（代理 / 镜像）
+
+直连 GitHub 慢或被墙时，agent 可以走**本地代理**（CONNECT 隧道）或**公共镜像**。设置页「GitHub 访问通道」
+里可改，点「测试 GitHub 通道」当场实测（每条通道各打一枪 + 逐个候选镜像节点），结果也写进 `/status.net`。
+
+| 设置项 | 旗标 | 默认 | 说明 |
+|---|---|---|---|
+| 通道模式 | `--gh-mode` | `auto` | `auto`（直连优先，失败自动退到本地代理）· `direct` · `proxy`（只走代理）· `mirror`（公开下载走镜像） |
+| 本地代理 | `--gh-proxy` | `http://127.0.0.1:10808` | 本地代理（Clash/V2Ray 之类）。**留空 = 不用代理**（显式空串真的关掉，不会回落默认值） |
+| 公共镜像 | `--gh-mirror` | `https://gh-proxy.org/` | 公共镜像根，`<镜像>/<原 GitHub 绝对地址>`。**留空 = 不用镜像** |
+| 候选镜像节点 | `--gh-mirror-nodes` | gh-proxy 官方 8 个节点 | 「测试 GitHub 通道」逐个实测的清单（逗号分隔） |
+| 单次超时（秒） | `--gh-timeout` | 20 | 单次 GitHub HTTP 超时（网络探测不该拖住门禁） |
+| 门禁也走代理 | `--gh-wsl-proxy` | 关 | 在 **WSL 内的门禁命令**里 `export http(s)_proxy`，供 `cargo`/`rustup`/SDK 下载使用（WSL1 与 Windows 共用网络栈，`127.0.0.1:10808` 直达） |
+
+### 红线：带 token 的 API **永不经过镜像**
+
+**实测（2026-09-13）**：gh-proxy 系镜像会**剥掉 `Authorization` 头**，改用**它自己的 token** 打 GitHub
+（未认证请求也返回 `core.limit=5000`）。于是：
+
+| 探测 | 直连 / 本地代理 | 镜像 |
+|---|---|---|
+| 带真 token 问**私有库** `CGG888/OmniIPTV_Engine` | `200` | **`404`**（镜像用的是它自己的权限） |
+| 带**故意写错**的 token 问 `/rate_limit` | `401` | `200`（说明 Authorization 被剥掉） |
+
+所以本插件的口径是：**API（带 token）只走直连或本地代理**；镜像**只服务公开下载**
+（`github.com` / `raw.githubusercontent.com` / `codeload.github.com` / `gist*` 这些 host），
+API 请求的 URL 根本不会套镜像前缀（`probe-net.mjs` 里用本地镜像桩钉住了这条不变量）。
+另外 GitHub 日志接口会 302 到第三方签名 URL，**跨 host 重定向一律剥掉 `Authorization`**（既防泄密，也因为签名 URL 不接受它）。
+
+### 本机实测（2026-09-13，仅供参考；网络环境不同结果会不同）
+
+| 通道 | API（带 token） | raw 4.7 KB | Release 4.6 MB |
+|---|---|---|---|
+| `127.0.0.1:10808` 代理 | **407 ms** | **228 ms** | **0.95 MB/s** |
+| 直连 | 1805 ms | 1205 ms | 0.37 MB/s |
+| `gh-proxy.org` / `cdn.gh-proxy.org` / `axisnow.gh-proxy.org` | 439–2041 ms | 542–718 ms | 0.65–0.78 MB/s |
+| `v4.` / `v6.` / `gh-proxy.com` 主站 | 时通时超时（15–20 s） | 不稳 | 不稳 |
+| `ghproxy.net` / `ghfast.top` | **403**（不放行 api 路径） | 1.2–1.7 s | 0.53–0.70 MB/s |
+
+本机 10808 比直连快 2.5–4 倍，所以 `auto` 之外也可以直接把模式设成 `proxy`。
+直连不通时推送用现成参数：`git -c http.proxy=http://127.0.0.1:10808 -c https.proxy=http://127.0.0.1:10808 push github main`
+（`/net` 会把这段参数一并回给你）。
+
+
 两点必须知道：
 
 - **门禁策略（开关 / 触发方式 / autoRef / 构建架构）对「所有工作区」一起生效** —— 保存时插件会把顶层这 4 项
@@ -222,12 +266,13 @@ git config core.hooksPath .githooks
 | `GET  /push-check?from=&to=` | **整段判定**：范围内每个提交逐个按类型判（纯文档自动放行），第一个不满足的**点名**返回；>200 个提交直接拒绝分批推。pre-push 钩子走这条（旧写法"提交多了只查末端"能被绕过） |
 | `GET  /acceptance?sha=<sha>` | 同上（别名，语义化读取） |
 | `POST /accept` | `{sha,state:passed\|failed,checks,note,reason,device,firmware}` 写验收结论 |
-| `GET  /status` | 运行态快照（含 `run.stages` 阶段进度、`runningList`、`gate`、`limits`）。**url 不含 token**；要带 token 的 URL 用 `?withToken=1` |
+| `GET  /status` | 运行态快照（含 `run.stages` 阶段进度、`runningList`、`gate`、`limits`、**`net`（GitHub 通道，只回缓存不探测）**）。**url 不含 token**；要带 token 的 URL 用 `?withToken=1` |
 | `POST /shutdown` | **优雅退出**（token 保护）：插件「停止服务」先调它（结束进程组 / 落盘 / **释放锁**），超时才硬杀 —— Windows 上 `process.kill` 只有 TerminateProcess，直接杀会让 agent 的收尾逻辑永远不执行 |
 | `GET  /gh-log?run=<id>` | **由本地 WSL 侧**拉取该 GitHub run 的日志报告（job/step 结论 + 关键错误行 + 尾部），`&tail=<n>` 调尾部行数、`&save=0` 不落盘 |
 | `GET  /gh-log?sha=<sha>` | 按提交定位：自动挑该提交的 run（**优先失败的**）；没有 run 时返回可读说明（日常 push 不触发 workflow） |
 | `GET  /health` | **磁盘守护**：WSL 根分区余量 + `target`/`dist`/rustup 占用 + 阈值 + 建议。根分区低于 4 GiB 时 **build 会拒绝启动**（把"编到一半 ENOSPC"变成一句人话）；`&plain=1` 纯文本、`&force=1` 绕过 60s 缓存 |
-| `GET  /doctor` | **环境自检**（13 项）：WSL/rustc/工具链 pin/clippy·rustfmt/交叉 target/zig/cargo-zigbuild/musl 包装/zstd/OpenWrt SDK/并发上限/远端/token/陈旧树；失败项带可复制 hint；`&plain=1` 纯文本 |
+| `GET  /doctor` | **环境自检**：WSL/rustc/工具链 pin/clippy·rustfmt/交叉 target/zig/cargo-zigbuild/musl 包装/zstd/OpenWrt SDK/并发上限/远端/token/陈旧树 + **GitHub 通道**（`gh-access` 按 mode 判是否必须有可用通道；`gh-proxy`/`gh-mirror` 在对应模式下才作硬判）；失败项带可复制 hint；`&plain=1` 纯文本 |
+| `GET  /net` | **GitHub 通道现场实测**：三条通道（直连/本地代理/镜像）各打一枪 + `&nodes=1` 逐个实测候选镜像节点，给出耗时表、最快的节点、以及直连不通时给 git 用的 `gitProxyArgs`；`&plain=1` 纯文本、`&force=1` 绕过 60s 缓存。结果同时进 `/status.net` 供面板显示 |
 | `GET  /release/preflight?tag=vX.Y.Z` | **发版预检**（打 tag 前跑）：版本一致 / tag 是否已存在 / 该提交已推送 / 工作树干净 / 门禁+验收结论 / 体积预算 / CI 目标架构 / token；返回 `blockers`+`warnings`+`oks`+`plan`，`&plain=1` 纯文本 |
 
 ## 卸载
@@ -332,4 +377,4 @@ GitHub 的日志接口返回 zip（且匿名请求 403），agent 用 credential
 
 > 面板里「触发方式」的 ①/②/③ 就是对应这三种用法；上表把机制名换成了流程名，避免歧义。
 
-> 最后更新：2026-09-13 01:55
+> 最后更新：2026-09-13 02:20

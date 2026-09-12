@@ -42,7 +42,10 @@
 //   [--state-file p] [--lock-file p] [--no-lock] [--force]
 // ---------------------------------------------------------------------------
 import { spawn, execFileSync } from 'node:child_process';
-import { createServer } from 'node:http';
+import { createServer, request as httpRequest } from 'node:http';
+import { request as httpsRequest, Agent as HttpsAgent } from 'node:https';
+import { connect as netConnect } from 'node:net';
+import { connect as tlsConnect } from 'node:tls';
 import { randomBytes } from 'node:crypto';
 import { appendFileSync, existsSync, mkdirSync, readFileSync, readdirSync, renameSync, rmSync, statfsSync, statSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
@@ -195,6 +198,36 @@ const clipLine = (s) => {
 const MAX_BODY_BYTES = numOf('--max-body-bytes', process.env.WSL_AGENT_MAX_BODY_BYTES || 262144);
 /** `GH_LOG_CACHE` 条数上限（缓存整份报告文本，长时间回查多个 run 会无界增长，审计 R11）。 */
 const GH_LOG_CACHE_MAX = 8;
+// --- GitHub 访问通道（代理 / 镜像）-------------------------------------------
+// 用户需求（2026-09-13）：① 本机 `127.0.0.1:10808` 可代理访问 GitHub；② 用 gh-proxy.com 这类
+// 公共镜像加速；③ 关心"GitHub **API** 能不能走代理"。
+// 实测结论（2026-09-13，本机；证据见 README「GitHub 访问通道」表）：
+//   · **代理可用且安全**：10808 是 CONNECT 隧道（端到端 TLS），带 token 走它问 `/rate_limit`
+//     返回 `5000/5000` + `x-oauth-scopes: gist, repo, workflow` —— 与直连逐字节同义。
+//   · **镜像不能用于 API**：gh-proxy 系镜像会**剥掉 Authorization**、改用**它自己的 token** 打
+//     GitHub（未认证请求也回 `core.limit=5000`）。于是私有库（本仓库）经镜像必然 404，
+//     而"把我们的 token 交给第三方"毫无收益 —— 所以 **API 永不经过镜像**，镜像只服务
+//     **公开下载**（Release/raw/archive/codeload/gist 这些 host）。
+// 通道选择：mode=auto 时 API 先直连、失败退到本地代理；任何一个通道连续失败都会被记住 5 分钟，
+// 免得每次调用都先白等一次超时（探测结果与耗时也一并落进 `/status.net` 与 `/doctor`）。
+const GH_MODES = ['auto', 'direct', 'proxy', 'mirror'];
+const GH_MODE_ARG = String(argOf('--gh-mode', process.env.WSL_AGENT_GH_MODE || 'auto')).toLowerCase();
+const GH_MODE = GH_MODES.includes(GH_MODE_ARG) ? GH_MODE_ARG : 'auto';
+/** 本地代理（Clash/V2Ray 之类）。**显式给空串 = 不用代理**，所以要用 argSetOf 语义
+ *  （`argOf` 会把空串当"没给"从而回落默认值 → "关掉代理"永远关不掉）。 */
+const GH_PROXY = String((argSetOf('--gh-proxy') ?? process.env.WSL_AGENT_GH_PROXY ?? 'http://127.0.0.1:10808')).trim().replace(/\/+$/, '');
+/** 公共镜像根地址，只用于**公开下载**。默认 gh-proxy 主站（本机实测可用）；空串 = 不用镜像。 */
+const GH_MIRROR = String((argSetOf('--gh-mirror') ?? process.env.WSL_AGENT_GH_MIRROR ?? 'https://gh-proxy.org/')).trim().replace(/\/+$/, '');
+/** 面板「测试通道」要逐个试的候选镜像（逗号分隔）。默认 = gh-proxy 官方页给出的多区域节点。 */
+const GH_MIRROR_NODES = String(argOf('--gh-mirror-nodes', process.env.WSL_AGENT_GH_MIRROR_NODES
+  || 'https://gh-proxy.org/,https://cdn.gh-proxy.org/,https://axisnow.gh-proxy.org/,https://v4.gh-proxy.org/,https://v6.gh-proxy.org/,https://gh-proxy.com/,https://ghproxy.net/,https://ghfast.top/'))
+  .split(',').map((s) => s.trim().replace(/\/+$/, '')).filter(isHttpUrl);
+/** 单次 GitHub HTTP 请求的超时（秒）。比"任务超时"小得多：网络探测不该拖住门禁。 */
+const GH_TIMEOUT_MS = numOf('--gh-timeout', process.env.WSL_AGENT_GH_TIMEOUT || 20) * 1000;
+/** 是否把代理也导出到 **WSL 内的门禁命令**（cargo/rustup/git/SDK 下载都会读 https_proxy）。
+ *  默认关：本机直连可用时不该给 cargo 加一跳。WSL1 与 Windows 共用网络栈，所以
+ *  `127.0.0.1:<port>` 在 WSL 里指向的就是 Windows 侧的代理。 */
+const GH_WSL_PROXY = hasFlag('--gh-wsl-proxy') || process.env.WSL_AGENT_GH_WSL_PROXY === '1';
 /** 架构是否已被"明确表态"（命令行 / 环境 / 运行期 /watch / 状态文件恢复）。
  *  只有 false 时才允许回落到 DEFAULT_GATE_ARCH。 */
 let archExplicit = AUTO_ARCH_SET;
@@ -319,16 +352,20 @@ function winPathToWsl(p) {
   return `/mnt/${m[1].toLowerCase()}/${m[2].replace(/\\/g, '/')}`;
 }
 
-/** HEAD 信息（每次现取，见下）。**不做时间窗缓存**：那是错的 —— 连续轮询/刚 commit 完立刻
+/** HEAD 信息。**不做时间窗缓存**：那是错的 —— 连续轮询/刚 commit 完立刻
  *  查状态时，时间窗会让 `/status.commit` 停在上一拍（面板据此说"纯文档"而实际是代码改动，
- *  门禁判断被带偏；实测连续请求会成片滞后）。一次 status() 里只取一次即可（见 status()）。 */
+ *  门禁判断被带偏；实测连续请求会成片滞后）。一次 status() 里只取一次即可（见 status()）。
+ *  ★ 一次 fork 就够（2026-09-13）：原来是 3 条 git（sha/subject/branch）≈ 200–600ms，而
+ *  `/status` 每次广播都要调它 —— 改成一条 `log -1 --format` 全拿回来，分支名从 `%D` 里解。 */
 function commitInfo() {
   let out;
   try {
-    const sha = execFileSync('git', ['-C', WIN_REPO, 'rev-parse', '--short', 'HEAD'], { encoding: 'utf8' }).trim();
-    const subject = execFileSync('git', ['-C', WIN_REPO, 'log', '-1', '--pretty=%s'], { encoding: 'utf8' }).trim();
-    const branch = execFileSync('git', ['-C', WIN_REPO, 'rev-parse', '--abbrev-ref', 'HEAD'], { encoding: 'utf8' }).trim();
-    out = { sha, subject, branch };
+    // `%x00` = NUL 分隔：主题里带空格/竖线也不会切错字段
+    const raw = execFileSync('git', ['-C', WIN_REPO, 'log', '-1', '--format=%h%x00%s%x00%D'], { encoding: 'utf8' });
+    const [sha = '?', subject = '', deco = ''] = raw.replace(/\r?\n$/, '').split('\u0000');
+    // `%D` 形如 `HEAD -> main, github/main, tag: v0.1.4`；detached 时没有 `HEAD -> x`
+    const branch = (/HEAD -> ([^,]+)/.exec(deco) || [])[1] || (sha !== '?' ? 'HEAD' : '?');
+    out = { sha: sha || '?', subject: subject || '', branch: branch.trim() };
   } catch (err) {
     out = { sha: '?', subject: `git 读取失败：${String(err.message).split('\n')[0]}`, branch: '?' };
   }
@@ -337,14 +374,32 @@ function commitInfo() {
 
 /** 解析一个 ref 到 commit sha；解析不到（例如远端跟踪引用还没建立）返回 null。
  *  **不能看输出判断成败**：`git rev-parse <不存在的 ref>` 会把 ref 名原样打到 stdout
- *  并以非 0 退出（实测），所以只认异常与形状校验。 */
+ *  并以非 0 退出（实测），所以只认异常与形状校验。
+ *  ★ **必须缓存**（2026-09-13 卡顿事故）：本函数一次 fork 一个 git 进程（Windows 上 70–220ms），
+ *  而 `commitList()` 会对**每一行归档**（最多 50 行）问一次 —— 于是每次 `/status` 要 fork 50 次 git，
+ *  单线程事件循环被堵 3–11 秒；侧栏每 2.5s 轮询一次 `/status`，请求层层堆积 →
+ *  "点按钮半天没反应"（实测 /status 3618–10831ms）。
+ *  ★ 缓存口径**只认 sha 形态的入参**（7–40 位十六进制）：sha 的含义永远不变，缓存绝对安全。
+ *  **符号引用（HEAD / 分支 / tag）一律不缓存** —— 它们会移动，而"刚 commit 完立刻查"正是
+ *  门禁最依赖的时序（同 `commitInfo()` 注释里那条"不做时间窗缓存"的铁律；加 TTL 的版本
+ *  曾让 `/status.commit.kind` 停在上一拍，判错改动类型）。 */
+const revCache = new Map(); // sha 形态 → 全 sha
+const REV_CACHE_MAX = 600;
 function gitRev(ref) {
+  const key = String(ref);
+  const cacheable = /^[0-9a-f]{7,40}$/i.test(key);
+  if (cacheable && revCache.has(key)) return revCache.get(key);
+  let sha = null;
   try {
     const out = execFileSync('git', ['-C', WIN_REPO, 'rev-parse', '--verify', '--quiet', `${ref}^{commit}`], { encoding: 'utf8' }).trim();
-    return /^[0-9a-f]{40}$/.test(out) ? out : null;
-  } catch {
-    return null;
+    if (/^[0-9a-f]{40}$/.test(out)) sha = out;
+  } catch { /* 解析不到就是 null */ }
+  // 只缓存**成功**结果：失败（例如刚 push 完远端引用还没 fetch 到）必须能重试出来
+  if (sha && cacheable) {
+    revCache.set(key, sha);
+    while (revCache.size > REV_CACHE_MAX) revCache.delete(revCache.keys().next().value);
   }
+  return sha;
 }
 
 // --- 改动分类：纯文档 / 文档+代码 / 纯代码 -----------------------------------
@@ -449,8 +504,11 @@ function settleAcceptance(job) {
  *  fail-closed：任何一项说不清，就不许推。
  *  ★ `sha` 可以是 ref / tag / 缩写：**先剥到 commit** —— annotated tag 的 push 会把 tag 对象 sha
  *  传进来，`git show` 还会输出 `tag v0.1.4`/`Tagger: …` 被当成源码路径，于是判成"没有门禁记录"（审计 F2）。 */
-function pushReadiness(sha) {
-  const k = shaKey(gitRev(sha) || sha);
+function pushReadiness(sha, fullHint) {
+  // ★ 归档行里已经存了**全 sha**（`r.fullSha`），别再去 fork 一次 `git rev-parse` 解析它 ——
+  //   `commitList()` 会对每行调本函数，一次 fork 就是 70–220ms × 50 行（卡顿事故根因）。
+  const hint = /^[0-9a-f]{40}$/i.test(String(fullHint || '')) ? String(fullHint) : '';
+  const k = shaKey(hint || gitRev(sha) || sha);
   if (!k) return { ok: false, sha: k, state: 'none', reason: '拿不到提交 sha' };
   const r = commitArchive.get(k);
   if (!r) {
@@ -581,6 +639,276 @@ function tagMap() {
   tagCache = { at: Date.now(), map };
   return map;
 }
+
+// --- GitHub 网络层：直连 / 本地代理（CONNECT 隧道）/ 公共镜像 --------------------
+/** http(s) 绝对地址。**函数声明**：上面的 GH_MIRROR_NODES 初始化就要用到（提升调用）。 */
+function isHttpUrl(s) { return /^https?:\/\/[^\s]+$/i.test(String(s || '')); }
+/** 能安全套镜像前缀的 host：镜像只懂这些**公开**资源地址（API/Auth 一律不套，见文件头）。 */
+const MIRRORABLE_HOSTS = ['github.com', 'raw.githubusercontent.com', 'codeload.github.com', 'gist.githubusercontent.com', 'gist.github.com', 'objects.githubusercontent.com'];
+const mirrorable = (url) => {
+  try { const u = new URL(url); return u.protocol === 'https:' && MIRRORABLE_HOSTS.includes(u.hostname.toLowerCase()); } catch { return false; }
+};
+/** 套镜像前缀（gh-proxy 系官方格式）：`<mirror>/<原绝对地址>`。 */
+const mirrorOf = (url, mirror) => `${String(mirror || GH_MIRROR).replace(/\/+$/, '')}/${url}`;
+
+/** CONNECT 隧道：让 https 经本地代理出去（不引依赖）。返回**裸 socket**，TLS 由 https.request 的
+ *  createConnection 包上去 —— 这样端到端 TLS，token 对代理不可见，代理侧也无需任何配置。 */
+function connectTunnel(proxyUrl, host, port) {
+  return new Promise((resolve, reject) => {
+    let u;
+    try { u = new URL(proxyUrl); } catch { return reject(new Error(`代理地址非法：${proxyUrl}`)); }
+    const pPort = Number(u.port || (u.protocol === 'https:' ? 443 : 80));
+    const sock = u.protocol === 'https:'
+      ? tlsConnect({ host: u.hostname, port: pPort, servername: u.hostname })
+      : netConnect({ host: u.hostname, port: pPort });
+    let done = false;
+    const fail = (e) => { if (!done) { done = true; try { sock.destroy(); } catch { /* 忽略 */ } reject(e); } };
+    sock.setTimeout(GH_TIMEOUT_MS, () => fail(new Error(`连代理超时（${proxyUrl}，${GH_TIMEOUT_MS / 1000}s）`)));
+    sock.once('error', (e) => fail(new Error(`连代理失败：${e.message}`)));
+    const onConnect = () => {
+      sock.write(`CONNECT ${host}:${port} HTTP/1.1\r\nHost: ${host}:${port}\r\nProxy-Connection: keep-alive\r\n\r\n`);
+      let buf = Buffer.alloc(0);
+      const onData = (c) => {
+        buf = Buffer.concat([buf, c]);
+        const i = buf.indexOf('\r\n\r\n');
+        if (i < 0) { if (buf.length > 16384) fail(new Error('代理回包异常（头部过大）')); return; }
+        sock.removeListener('data', onData);
+        const head = buf.slice(0, i).toString('latin1');
+        const rest = buf.slice(i + 4);
+        const m = /^HTTP\/1\.[01]\s+(\d{3})/.exec(head);
+        if (!m) return fail(new Error(`代理回包无法解析：${head.split('\r\n')[0] || '(空)'}`));
+        if (m[1] !== '200') return fail(new Error(`代理拒绝 CONNECT：HTTP ${m[1]}`));
+        done = true;
+        sock.setTimeout(0);
+        if (rest.length) sock.unshift(rest); // 代理可能把首个数据段一起塞回来了
+        resolve(sock);
+      };
+      sock.on('data', onData);
+    };
+    if (u.protocol === 'https:') sock.once('secureConnect', onConnect); else sock.once('connect', onConnect);
+  });
+}
+
+/** 走本地代理的 https 连接：**必须用自定义 Agent**。
+ *  ★ 踩过的坑：写成 `httpsRequest(url, { agent: false, createConnection })` 时 createConnection **被忽略**
+ *  —— 请求悄悄走了直连。探针里用"死代理 127.0.0.1:1"当场抓到（本该 ECONNREFUSED，却回了 200）。
+ *  Agent 子类才是被保证的挂载点（https-proxy-agent 也是这么做的）。 */
+class ProxyTunnelAgent extends HttpsAgent {
+  constructor(proxyUrl) {
+    super({ keepAlive: false, maxSockets: 8 });
+    this.proxyUrl = proxyUrl;
+  }
+  createConnection(options, cb) {
+    connectTunnel(this.proxyUrl, options.host, Number(options.port || 443))
+      .then((sock) => cb(null, tlsConnect({ socket: sock, servername: options.host })), (e) => cb(e));
+  }
+}
+
+/** 单次 GET。https 走直连或 CONNECT 隧道；http 目标（本地桩/自建镜像）走直连，
+ *  经代理时用代理的**绝对形式**请求（`GET http://host/path`）—— 常见于自建 http 镜像 + 本地代理。 */
+function ghHttpGetOnce(url, headers, channel) {
+  return new Promise((resolve, reject) => {
+    let u;
+    try { u = new URL(url); } catch { return reject(new Error(`URL 非法：${url}`)); }
+    const isHttps = u.protocol === 'https:';
+    if (!isHttps && u.protocol !== 'http:') return reject(new Error(`只支持 http(s)：${url}`));
+    const t0 = Date.now();
+    const mod = isHttps ? httpsRequest : httpRequest;
+    const opts = {
+      method: 'GET', host: u.hostname, port: Number(u.port || (isHttps ? 443 : 80)), path: u.pathname + u.search,
+      headers, timeout: GH_TIMEOUT_MS,
+    };
+    if (channel === 'proxy' && GH_PROXY) {
+      if (isHttps) {
+        opts.agent = new ProxyTunnelAgent(GH_PROXY);
+      } else {
+        let p;
+        try { p = new URL(GH_PROXY); } catch { return reject(new Error(`代理地址非法：${GH_PROXY}`)); }
+        opts.host = p.hostname;
+        opts.port = Number(p.port || (p.protocol === 'https:' ? 443 : 80));
+        opts.path = u.toString(); // 绝对形式：http 代理按 URL 自己转发
+      }
+    } else {
+      opts.agent = false;
+    }
+    let settled = false;
+    const fail = (e) => { if (!settled) { settled = true; reject(e); } };
+    const req = mod(opts, (res) => {
+      const chunks = [];
+      res.on('data', (c) => chunks.push(c));
+      res.on('error', fail);
+      res.on('end', () => {
+        if (settled) return;
+        settled = true;
+        resolve({ status: res.statusCode, headers: res.headers, body: Buffer.concat(chunks), ms: Date.now() - t0, channel });
+      });
+    });
+    req.on('timeout', () => { try { req.destroy(new Error(`请求超时（${GH_TIMEOUT_MS / 1000}s）`)); } catch { /* 忽略 */ } });
+    req.on('error', fail);
+    req.end();
+  });
+}
+
+/** GET + 跟随重定向（最多 5 跳）。**跨 host 重定向一律剥掉 Authorization**：日志接口会 302 到
+ *  `*.blob.core.windows.net` 的**自签名** URL，那里不需要也不能带我们的 token（既会被拒，也是泄密面）。 */
+async function ghHttpGet(url, { headers = {}, channel = 'direct' } = {}) {
+  let target = url;
+  let hdrs = { ...headers };
+  for (let hop = 0; hop <= 5; hop += 1) {
+    const r = await ghHttpGetOnce(target, hdrs, channel);
+    const loc = r.headers && r.headers.location;
+    if (loc && [301, 302, 303, 307, 308].includes(r.status)) {
+      const next = new URL(loc, target);
+      if (next.host !== new URL(target).host) {
+        hdrs = Object.fromEntries(Object.entries(hdrs).filter(([k]) => k.toLowerCase() !== 'authorization'));
+      }
+      target = next.toString();
+      continue;
+    }
+    return Object.assign(r, { url: target });
+  }
+  throw new Error('重定向次数过多');
+}
+
+/** 通道健康记忆：auto 时记住"上次哪条通"，省掉每次先白等一次超时（失败也会被记住 5 分钟）。 */
+const ghNetState = { api: { channel: '', at: 0, note: '' }, download: { channel: '', at: 0, note: '' } };
+const GH_NET_TTL_MS = 5 * 60 * 1000;
+/** 带 token 的请求（API）可选通道：**永不包含镜像**（镜像会剥掉 Authorization 并用自己的 token）。 */
+function apiChannels() {
+  if (GH_MODE === 'direct') return ['direct'];
+  if (GH_MODE === 'proxy') return GH_PROXY ? ['proxy'] : ['direct'];
+  if (GH_MODE === 'mirror') return ['direct']; // 镜像不服务 API → 明确退直连
+  return GH_PROXY ? ['direct', 'proxy'] : ['direct'];
+}
+/** 下载通道：只有**可镜像的公开地址 + 不带鉴权头**才允许镜像参与（私有库的签名 URL 也不套）。 */
+function downloadChannels(url, hasAuth) {
+  const canMirror = !hasAuth && !!GH_MIRROR && mirrorable(url);
+  if (GH_MODE === 'direct') return ['direct'];
+  if (GH_MODE === 'proxy') return GH_PROXY ? ['proxy'] : ['direct'];
+  if (GH_MODE === 'mirror') return canMirror ? ['mirror', 'direct'] : ['direct'];
+  return (GH_PROXY ? ['direct', 'proxy'] : ['direct']).concat(canMirror ? ['mirror'] : []);
+}
+/** 按候选顺序试通道，成功即记住；全挂时把**每条通道各自的原因**一起抛出来（只报最后一条会误导）。 */
+async function ghGetAuto(url, { headers = {}, kind = 'api' } = {}) {
+  const key = kind === 'download' ? 'download' : 'api';
+  const hasAuth = Object.keys(headers).some((k) => k.toLowerCase() === 'authorization');
+  const cands = kind === 'download' ? downloadChannels(url, hasAuth) : apiChannels();
+  const st = ghNetState[key];
+  const ordered = st.channel && cands.includes(st.channel) && Date.now() - st.at < GH_NET_TTL_MS
+    ? [st.channel].concat(cands.filter((c) => c !== st.channel)) : cands;
+  const errs = [];
+  for (const ch of ordered) {
+    try {
+      const target = ch === 'mirror' ? mirrorOf(url, GH_MIRROR) : url;
+      const r = await ghHttpGet(target, { headers, channel: ch === 'mirror' ? 'direct' : ch });
+      if (r.status >= 400) { errs.push(`${ch}: HTTP ${r.status}`); continue; }
+      st.channel = ch; st.at = Date.now(); st.note = '';
+      return Object.assign(r, { channel: ch });
+    } catch (e) { errs.push(`${ch}: ${String((e && e.message) || e)}`); }
+  }
+  st.note = errs.join('；');
+  throw new Error(`GitHub 取数失败（${ordered.join(' → ')}）：${errs.join('；')}`);
+}
+
+/** 公开小文件，用来验证"镜像确实能取到 GitHub 的东西"（体积小、上游稳定）。 */
+const NET_PROBE_FILE = 'https://raw.githubusercontent.com/github/gitignore/main/Rust.gitignore';
+/** 打一枪某条通道。`/net`、`/doctor` 共用。 */
+async function probeChannel(id, url, headers, channel) {
+  const t0 = Date.now();
+  try {
+    const r = await ghHttpGet(url, { headers, channel });
+    let extra = '';
+    if (r.status < 400 && /rate_limit$/.test(new URL(url).pathname)) {
+      try {
+        const j = JSON.parse(r.body.toString('utf8'));
+        extra = `core=${j.resources.core.limit}（余 ${j.resources.core.remaining}）`;
+      } catch { /* 非 JSON 就算了 */ }
+    } else if (r.status < 400) extra = `${r.body.length} B`;
+    return { id, ok: r.status < 400, ms: Date.now() - t0, status: r.status, detail: extra || `HTTP ${r.status}`, note: '' };
+  } catch (e) {
+    return { id, ok: false, ms: Date.now() - t0, status: 0, detail: '', note: String((e && e.message) || e) };
+  }
+}
+/** 单个镜像节点：用**公开 raw 文件**实测（根路径 200 只证明站点活着，证明不了它能取 GitHub）。 */
+async function probeMirrorNode(base) {
+  const t0 = Date.now();
+  const url = `${String(base).replace(/\/+$/, '')}/${NET_PROBE_FILE}`;
+  try {
+    const r = await ghHttpGet(url, { headers: { 'user-agent': 'wsl-agent' }, channel: 'direct' });
+    const ok = r.status === 200 && r.body.length > 20;
+    return { url: base, ok, ms: Date.now() - t0, status: r.status, bytes: r.body.length, note: ok ? '' : `HTTP ${r.status}` };
+  } catch (e) {
+    return { url: base, ok: false, ms: Date.now() - t0, status: 0, bytes: 0, note: String((e && e.message) || e) };
+  }
+}
+let netCache = { at: 0, v: null };
+/** 通道实测：每条通道各打一枪（并发），可选把候选镜像节点逐个测一遍。结果缓存 60s。
+ *  这是"为什么 GitHub 连不上 / 该用哪条路"的唯一事实源（面板「测试通道」、`/doctor`、AI 都读它）。 */
+async function netInfo(force = false, withNodes = false) {
+  if (!force && !withNodes && netCache.v && Date.now() - netCache.at < 60000) return netCache.v;
+  const tok = githubToken();
+  const apiHeaders = Object.assign({ accept: 'application/vnd.github+json', 'user-agent': 'wsl-agent' },
+    tok ? { authorization: 'Bearer ' + tok } : {});
+  const jobs = apiChannels().map((ch) => probeChannel(ch, 'https://api.github.com/rate_limit', apiHeaders, ch));
+  if (GH_MIRROR) jobs.push(probeChannel('mirror', mirrorOf(NET_PROBE_FILE), { 'user-agent': 'wsl-agent' }, 'direct'));
+  const channels = await Promise.all(jobs);
+  const nodes = withNodes ? await Promise.all(GH_MIRROR_NODES.map(probeMirrorNode)) : [];
+  const usable = channels.filter((c) => c.ok && c.id !== 'mirror');
+  const fastest = usable.slice().sort((a, b) => a.ms - b.ms)[0] || null;
+  // 生效通道：direct/proxy 模式看自己那条；auto 看上次实际用的，没有就用实测最快的那条
+  const remembered = ghNetState.api.channel && usable.some((c) => c.id === ghNetState.api.channel) ? ghNetState.api.channel : '';
+  const apiChannel = GH_MODE === 'auto' ? (remembered || (fastest ? fastest.id : ''))
+    : (GH_MODE === 'proxy' ? (usable.some((c) => c.id === 'proxy') ? 'proxy' : '') : (usable.some((c) => c.id === 'direct') ? 'direct' : ''));
+  const v = {
+    mode: GH_MODE, proxy: GH_PROXY, mirror: GH_MIRROR, wslProxy: GH_WSL_PROXY,
+    token: tok ? 'credential-store' : 'none（未认证：私有库接口会 404）',
+    at: new Date().toLocaleString('zh-CN', { hour12: false }),
+    apiChannel, ok: !!apiChannel,
+    channels, nodes,
+    bestNode: (nodes.filter((n) => n.ok).sort((a, b) => a.ms - b.ms)[0] || {}).url || '',
+    note: ghNetState.api.note || '',
+    // 直连不通时，git 自己也要能走代理（推/拉由人执行；这里给现成参数）
+    gitProxyArgs: GH_PROXY ? `-c http.proxy=${GH_PROXY} -c https.proxy=${GH_PROXY}` : '',
+    hint: GH_MODE === 'mirror'
+      ? '镜像只服务**公开下载**；带 token 的 API 一律走直连/代理（镜像会剥掉 Authorization）'
+      : 'API（带 token）只走直连/代理；镜像仅用于公开下载',
+  };
+  // 通道实测结果**一律进缓存**（含候选节点那轮）：面板「测试通道」刚测完，状态卡/`/doctor` 应立刻显示同一结论。
+  // 带 nodes 的那轮也不贵（节点是并发打的），没必要留两套口径。
+  netCache = { at: Date.now(), v };
+  return v;
+}
+const netText = (n) => [
+  `GitHub 通道（${n.at}）mode=${n.mode} 生效=${n.apiChannel || '无可用通道'}`,
+  `代理 ${n.proxy || '（未配置）'} · 镜像 ${n.mirror || '（未配置）'} · WSL 内代理=${n.wslProxy ? 'on' : 'off'} · token=${n.token}`,
+  ...n.channels.map((c) => `${c.ok ? '✓' : '✗'} ${c.id}：${c.ms}ms ${c.detail}${c.note ? ' ← ' + c.note : ''}`),
+  ...(n.nodes.length ? ['候选镜像节点：', ...n.nodes.map((c) => `${c.ok ? '✓' : '✗'} ${c.url}：${c.ms}ms ${c.bytes} B${c.note ? ' ← ' + c.note : ''}`)] : []),
+  ...(n.bestNode ? [`最快的镜像节点：${n.bestNode}（填进设置「GitHub 镜像」即可）`] : []),
+  ...(n.note ? [`最近一次取数失败：${n.note}`] : []),
+  `口径：${n.hint}`,
+  '',
+].join('\n');
+
+/** `/status.net`：**只回缓存**的通道概况（不打网络）—— 状态每 10s 广播一次，绝不能在里面探测。
+ *  已经实测过就把结论带上；没测过就只报配置 + "未探测"。 */
+function netSummary() {
+  const v = netCache.v;
+  return {
+    mode: GH_MODE, proxy: GH_PROXY, mirror: GH_MIRROR, wslProxy: GH_WSL_PROXY,
+    apiChannel: (v && v.apiChannel) || ghNetState.api.channel || '',
+    downloadChannel: ghNetState.download.channel || '',
+    checked: !!v, at: (v && v.at) || '',
+    ok: v ? !!v.ok : null,
+    note: ghNetState.api.note || '',
+    gitProxyArgs: GH_PROXY ? `-c http.proxy=${GH_PROXY} -c https.proxy=${GH_PROXY}` : '',
+  };
+}
+/** 门禁命令要不要也走代理（可选）：cargo/rustup/git/SDK 下载都读 `http_proxy`/`https_proxy`。
+ *  WSL1 与 Windows **共用网络栈**，所以 `127.0.0.1:<port>` 在 WSL 里就是 Windows 侧那个代理。
+ *  默认关：直连可用时不该给 cargo 加一跳。 */
+const wslProxyEnv = () => (GH_WSL_PROXY && GH_PROXY
+  ? { http_proxy: GH_PROXY, https_proxy: GH_PROXY, HTTP_PROXY: GH_PROXY, HTTPS_PROXY: GH_PROXY }
+  : {});
 
 // --- GitHub 自动化链接（走认证 API 拿"真实 run 链接"）-------------------------
 // 网页链接只能拼出 `/commit/<sha>` 这种通用页；"CI 跑了哪一次、结果如何"必须问 API。
@@ -914,6 +1242,29 @@ async function doctorInfo(force = false) {
   ];
   const stale = get('stale').split(',').filter(Boolean);
   checks.push({ id: 'sync-tree', ok: stale.length === 0, detail: stale.length ? `WSL 树里有 ${stale.length} 项非 build 产物：${stale.slice(0, 6).join(' ')}` : '（无多余文件）', hint: '如出现"源码已删但树里还在"，说明 sync 没清旧文件（重建一次：面板「同步源码」）' });
+  // GitHub 访问通道：**按 mode 要求**判是否必须有可用通道（auto 只要有一条能用就算过），
+  // 代理那条只在"mode=proxy 或开了 WSL 内代理"时才作硬判 —— 否则本机直连可用时会被误报成红。
+  const net = await netInfo(false);
+  const chOf = (id) => net.channels.find((c) => c.id === id) || null;
+  const direct = chOf('direct'), prox = chOf('proxy'), mir = chOf('mirror');
+  const need = GH_MODE === 'direct' ? direct : GH_MODE === 'proxy' ? prox
+    : GH_MODE === 'mirror' ? mir : (direct && direct.ok ? direct : prox);
+  const chText = (c) => (c ? `${c.id}=${c.ok ? '✓' : '✗'}${c.ms}ms${c.detail ? ' ' + c.detail : ''}${c.note ? ' ← ' + c.note : ''}` : '');
+  checks.push({
+    id: 'gh-access',
+    ok: !!(need && need.ok),
+    detail: `mode=${GH_MODE} 生效=${net.apiChannel || '无可用通道'}｜${[direct, prox, mir].filter(Boolean).map(chText).join('｜')}`,
+    hint: GH_MODE === 'proxy' ? `本地代理不可用：确认它在本机监听（${GH_PROXY || '未配置'}）` : '直连与代理都不通：检查网络/代理端口，或把「公共镜像」用于公开下载',
+  });
+  if (GH_MODE === 'proxy' || GH_WSL_PROXY) {
+    checks.push({ id: 'gh-proxy', ok: !!(prox && prox.ok), detail: chText(prox) || `未配置代理（${GH_PROXY || '空'}）`, hint: `本地代理 ${GH_PROXY} 连不上：确认端口/进程（WSL1 与 Windows 共用网络栈，WSL 内也是 127.0.0.1）` });
+  }
+  if (GH_MODE === 'mirror') {
+    checks.push({ id: 'gh-mirror', ok: !!(mir && mir.ok), detail: chText(mir) || `未配置镜像（${GH_MIRROR || '空'}）`, hint: `镜像 ${GH_MIRROR} 取不到公开文件：换个节点（点「测试 GitHub 通道」看候选）` });
+  }
+  if (GH_WSL_PROXY && GH_PROXY) {
+    checks.push({ id: 'gh-wsl-proxy', ok: true, detail: `门禁命令内 export http(s)_proxy=${GH_PROXY}（cargo/rustup/SDK 下载也走代理）` });
+  }
   const v = { ok: checks.every((c) => c.ok), at: new Date().toLocaleString('zh-CN', { hour12: false }), checks };
   doctorCache = { at: Date.now(), v };
   return v;
@@ -1170,9 +1521,17 @@ function status() {
       maxParallel: MAX_PARALLEL,
     },
     watch: { on: watch.on, mode: watch.mode, arch: watch.arch, ref: watch.ref, lastBuiltSha: watch.lastBuiltSha, lastAutoSha: watch.lastAutoSha, lastAutoAt: watch.lastAutoAt, intervalMs: AUTO_POLL_MS },
+    // GitHub 访问通道：只回**缓存**的结论（状态每 10s 广播，绝不能在这里打网络）。现场实测走 `/net`。
+    net: netSummary(),
   };
 }
 
+/** ★ **不要给 `status()` 加时间窗缓存**（2026-09-13 实测教训）：卡顿事故里我一度加了 800ms 快照，
+ *  结果 `e2e-accept-artifacts` 立刻挂了 12 项 —— 测试连续提交（docs → tools → 混合 → docs）后**马上**
+ *  读 `/status`，快照把 `commit` 停在上一拍：`commit.kind` 说"纯文档"而实际是代码改动，
+ *  `/gate` 于是不跳过、门禁判定被带偏（与 `commitInfo()` 注释里那条"不做时间窗缓存"完全同因）。
+ *  真正该省的是**每行 50 次 fork git**（见 gitRev 缓存 + pushOfRow），不是把状态本身缓存住：
+ *  去掉快照后实测 status() 仍只要 69–96ms（`/watch` 走的是同一条构造路径）。 */
 const broadcastStatus = () => emit(status());
 
 /** 统一 spawn：命令走环境变量，避免任何路径拼接/引号问题。 */
@@ -1260,7 +1619,8 @@ function runAction(action, shellCmd, extraEnv = {}, opts = {}) {
   // ★ 手动按钮（POST /check、/test、/build <arch>）也必须限并发：它们不走 gateStages，
   // 过去就是裸 cargo（WSL 里 nproc=36 → 随机 ENOENT）。这里按动作补默认并发，显式给的优先。
   const cargoDefault = /^(check|test|build)/.test(action) ? { CARGO_BUILD_JOBS: String(CARGO_JOBS_TOTAL) } : {};
-  const envAll = { ...cargoDefault, ...extraEnv };
+  // GitHub 通道可选地也带进 WSL（cargo/rustup/git/SDK 下载）；默认关，见 wslProxyEnv 注释
+  const envAll = { ...cargoDefault, ...wslProxyEnv(), ...extraEnv };
   // ★ 环境变量必须写进**命令串**，而且要用 `export`：WSL 不会把 Windows 侧 env 透传进发行版
   // （要 WSLENV），所以早先那种 `wslSpawn(cmd, {ARCH})` 是空转的（脚本里 $ARCH 一直是空串）。
   // 前缀形式 `K='v' cd … && bash script` 只对 `cd` 生效（POSIX：前缀只作用于那条简单命令），
@@ -1922,6 +2282,23 @@ function linkArtifacts() {
 /** 给 /status 用的**紧凑**列表：带产物（小），但**不带 errors 数组** ——
  *  50 条 × 20 条错误会把每次状态广播撑到几十 KB，而状态在任务中每条错误都会广播一次。
  *  错误明细走 /commit?sha= 按需取。 */
+/** `commitList()` 每行的推送判定：**按行签名记忆**。
+ *  为什么必须记忆：状态每 10s 广播一次、侧栏每 2.5s 轮询一次，而 `pushReadiness` 会走归档查询 +
+ *  （缺 fullSha 时）fork git；49 行 × 每次广播 = 界面永远在"算状态"（卡顿事故）。
+ *  签名只包含**会影响判定**的字段：门禁结论/验收态/脏树/已推送 —— 任一变化都会换签名并重算。 */
+const pushMemo = new Map(); // sha → { sig, v }
+function pushOfRow(r) {
+  const acc = r.acceptance || {};
+  const sig = [r.sha, r.fullSha || '', r.kind || '', r.gateStatus || '', r.status || '',
+    r.checked ? 1 : 0, r.dirty ? 1 : 0, acc.state || '', acc.at || '', r.pushed ? 1 : 0].join('|');
+  const hit = pushMemo.get(r.sha);
+  if (hit && hit.sig === sig) return hit.v;
+  const v = pushReadiness(r.sha, r.fullSha);
+  pushMemo.set(r.sha, { sig, v });
+  while (pushMemo.size > COMMIT_MAX * 4) pushMemo.delete(pushMemo.keys().next().value);
+  return v;
+}
+
 const commitList = () => {
   const onRemote = pushedSet();
   const web = remoteWebUrl();
@@ -1964,7 +2341,7 @@ const commitList = () => {
         acceptanceState: (r.acceptance && r.acceptance.state) || 'none',
         produced: r.produced || {},
         // 推送判定也一起下发：面板/AI 不必自己拼规则（钩子走 /push-check 的纯文本口径）
-        push: (() => { const p = pushReadiness(r.sha); return { ok: p.ok, reason: p.reason }; })(),
+        push: (() => { const p = pushOfRow(r); return { ok: p.ok, reason: p.reason }; })(),
         artifactCount: r.artifacts.length, artifacts: r.artifacts,
       };
     });
@@ -2943,6 +3320,8 @@ const server = createServer(async (req, res) => {
     });
   }
   if (url.pathname === '/status') {
+    // ★ 每次**现取**，不做时间窗缓存：刚 commit 完立刻读状态时，缓存会让 commit.kind 停在上一拍，
+    //   门禁据此判错类型（见 broadcastStatus 上面的教训）。省时间靠"不 fork 50 次 git"，不靠缓存状态。
     const s = status();
     // ★ token **只在显式索取时**下发（本机 AI/人手工拼 URL 用）。
     // 以前 `status.url` 一直带 token，而状态会经插件反代一路交给浏览器与 SSE——
@@ -3069,6 +3448,13 @@ const server = createServer(async (req, res) => {
     const d = await doctorInfo(url.searchParams.get('force') === '1');
     if (url.searchParams.get('plain')) return send(200, 'text/plain; charset=utf-8', doctorText(d));
     return json(200, d);
+  }
+  // GitHub 访问通道现场实测：三条通道各打一枪（并发），`&nodes=1` 再把候选镜像节点逐个测一遍。
+  // 面板/设置页的「测试 GitHub 通道」走这里；结果同时灌进 netCache，供 /status.net 与 /doctor 复用。
+  if (url.pathname === '/net') {
+    const n = await netInfo(url.searchParams.get('force') === '1', url.searchParams.get('nodes') === '1');
+    if (url.searchParams.get('plain')) return send(200, 'text/plain; charset=utf-8', netText(n));
+    return json(200, n);
   }
   if (url.pathname === '/release/preflight') {
     const r = releasePreflight(url.searchParams.get('tag'));

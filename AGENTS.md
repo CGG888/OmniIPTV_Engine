@@ -123,6 +123,14 @@ Rust 编写的 IPTV 智能网关（组播→HTTP，splice 半零拷贝）。现�
   查看/读错：面板 `http://127.0.0.1:18080/?token=…`、`GET /status|/errors|/tail?n=200|/artifacts`、`POST /watch {on,arch}`。
   面板状态**每 10s 周期刷新一次**（`--refresh-interval`，只对打开 SSE 的面板有意义；侧栏走 HTTP 轮询）——
   否则"他处 push / GitHub 新 run"这类**外部变化不产生事件**，界面会一直停在旧状态直到手动刷新。
+  **性能红线（2026-09-13 卡顿事故）**：`/status` 会**现取**、**不得加时间窗缓存**（刚 commit 完立刻读状态时，
+  缓存会让 `commit.kind` 停在上一拍 → 门禁判错改动类型，实测被 `e2e-accept-artifacts` 否掉 12 项）；
+  也**不得在状态构造里对归档每一行 fork git**（曾 49 行 × 1 次 `git rev-parse` = 每次 `/status` 3.2–10.8s，
+  侧栏 2.5s 一poll → 整页卡死）。省时间靠"缓存 sha→全 sha 的解析 + 按行签名记忆判定"，不靠缓存状态。
+  **GitHub 访问通道**（设置页「GitHub 访问通道」，`--gh-mode/--gh-proxy/--gh-mirror/--gh-wsl-proxy`）：
+  直连慢或被墙时可走本地代理（CONNECT 隧道）或公共镜像；实测口径见插件 README 与 `GET /net`（面板「测试 GitHub 通道」）。
+  **红线**：带 token 的 API **只走直连/本地代理，永不经过公共镜像**（实测镜像会剥掉 `Authorization` 并改用它自己的 token，
+  私有库经镜像必然 404）；镜像只用于公开下载，跨 host 重定向一律剥掉 `Authorization`。
   **本机 Windows 是 1809（17763）→ 只能 WSL1**：编译须限并发（脚本内已 `CARGO_BUILD_JOBS=4`，WSL1 高并发写文件会随机 ENOENT）。
 
 ## 8. 常见陷阱速记（细节以 docs 为准）
@@ -137,4 +145,4 @@ Rust 编写的 IPTV 智能网关（组播→HTTP，splice 半零拷贝）。现�
 
 ---
 
-> 最后更新：2026-09-13 01:55
+> 最后更新：2026-09-13 02:20
