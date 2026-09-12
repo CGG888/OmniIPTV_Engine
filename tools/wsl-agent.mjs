@@ -1211,16 +1211,56 @@ function shutdown(sig) {
 // --- 页面 -----------------------------------------------------------------
 const PAGE = `<!doctype html><meta charset="utf-8"><title>WSL 构建代理</title>
 <style>
-body{background:#0b1526;color:#e2e8f0;font:13px/1.55 ui-monospace,Consolas,monospace;margin:0;padding:12px;box-sizing:border-box;height:100vh;display:flex;flex-direction:column;overflow:hidden}
+/* 设计令牌：颜色/圆角集中在这里，改主题只动这一处（行高三个变量仍在下面的 :root 里）。 */
+:root{--bg:#070e1a;--bg-2:#0b1526;--panel:#0f1c31;--panel-2:#0c1729;--line:#1e293b;--line-2:#334155;
+  --fg:#e6edf7;--fg-2:#c7d2e0;--muted:#8fa3bd;--accent:#60a5fa;--accent-dim:#1d4ed8;
+  --ok:#4ade80;--warn:#fbbf24;--err:#f87171;--radius:10px}
+*,*::before,*::after{box-sizing:border-box}
+body{background:radial-gradient(1100px 520px at 12% -12%,#13253f 0%,var(--bg) 62%) fixed var(--bg);color:var(--fg);
+  font:13px/1.55 ui-monospace,SFMono-Regular,Consolas,Menlo,monospace;margin:0;padding:14px;box-sizing:border-box;
+  height:100vh;display:flex;flex-direction:column;overflow:hidden;-webkit-font-smoothing:antialiased}
+::selection{background:#1d4ed8;color:#fff}
 /* 整页不再出现右侧滚动条：页面高度恒等于视口，卡片区自己滚 */
-.scroller{flex:1 1 auto;min-height:0;overflow:auto;overscroll-behavior:contain;padding-right:4px}
-h3{margin:0 0 6px}.card{background:#0f1c31;border:1px solid #1e293b;border-radius:8px;padding:10px;margin-bottom:10px}
-button{background:#1e293b;color:#e2e8f0;border:1px solid #334155;border-radius:6px;padding:6px 10px;margin:0 6px 6px 0;cursor:pointer}
-button:hover{background:#273449}button:disabled{opacity:.5;cursor:not-allowed}
-#log{white-space:pre-wrap;background:#020617;border:1px solid #1e293b;border-radius:8px;padding:10px;height:calc(var(--err-h) * 10);overflow:auto} /* 日志固定 10 行高，内容内部滚动 */
-.e{color:#f87171}.w{color:#fbbf24}.ok{color:#4ade80}.muted{color:#94a3b8}
-table{width:100%;border-collapse:collapse}td,th{border-bottom:1px solid #1e293b;padding:4px 6px;text-align:left}
-a{color:#60a5fa}.badge{border-radius:4px;padding:1px 6px;font-size:12px}
+.scroller{flex:1 1 auto;min-height:0;overflow:auto;overscroll-behavior:contain;padding-right:6px}
+/* 顶栏：左侧色条 + 标题，右侧状态 */
+h3{margin:0 0 10px;display:flex;align-items:center;gap:8px;font-size:15px;font-weight:600;letter-spacing:.2px;
+  padding-bottom:8px;border-bottom:1px solid var(--line)}
+h3::before{content:'';width:4px;height:16px;border-radius:2px;background:linear-gradient(180deg,var(--accent),var(--accent-dim))}
+h3 #state{margin-left:auto;font-weight:400;font-size:12.5px}
+/* 工具条：分组横排，窄屏自动换行（button 自身不再带外边距，靠 gap） */
+.toolbar{display:flex;flex-wrap:wrap;gap:6px;align-items:center;margin-bottom:12px}
+.toolbar .sep{width:1px;height:20px;background:var(--line-2);margin:0 3px}
+.card{background:linear-gradient(180deg,var(--panel) 0%,var(--panel-2) 100%);border:1px solid var(--line);
+  border-radius:var(--radius);padding:10px 12px;margin-bottom:10px;box-shadow:0 8px 24px -20px #000}
+/* 卡片标题：统一加一根强调色小条（纯 CSS，不用改每张卡的 HTML） */
+.card>b:first-of-type{font-size:13.5px;font-weight:600;color:#fff;letter-spacing:.2px}
+.card>b:first-of-type::before{content:'';display:inline-block;width:3px;height:12px;border-radius:2px;
+  background:var(--accent);margin-right:8px;vertical-align:-1px}
+.card>b:first-of-type+span.muted{margin-left:8px;font-size:12px}
+button{background:#16233a;color:var(--fg-2);border:1px solid var(--line-2);border-radius:7px;padding:5px 11px;
+  font:inherit;font-size:12.5px;cursor:pointer;transition:background .12s,border-color .12s,color .12s}
+button:hover:not(:disabled){background:#1e3050;border-color:#475569;color:#fff}
+button:active:not(:disabled){transform:translateY(1px)}
+button:disabled{opacity:.45;cursor:not-allowed}
+button:focus-visible{outline:2px solid var(--accent);outline-offset:1px}
+button[data-act="build"]{border-color:#1e40af;color:#bfdbfe}
+button[data-act="stop"]{border-color:#7f1d1d;color:#fecaca}
+button[data-act="clean"],button[data-act="pull"]{color:var(--muted)}
+#log{white-space:pre-wrap;background:#020617;border:1px solid var(--line);border-radius:var(--radius);padding:10px;height:calc(var(--err-h) * 10);overflow:auto;font-size:12.5px;line-height:var(--err-h);box-sizing:content-box} /* 日志固定 10 行高，内容内部滚动（content-box：height 就是 10 行内容高，不算 padding/border） */
+.e{color:var(--err)}.w{color:var(--warn)}.ok{color:var(--ok)}.muted{color:var(--muted)}
+table{width:100%;border-collapse:collapse;font-variant-numeric:tabular-nums}
+td,th{border-bottom:1px solid var(--line);padding:4px 6px;text-align:left}
+th{font-size:11.5px;font-weight:600;letter-spacing:.4px;text-transform:uppercase;color:var(--muted)}
+a{color:var(--accent)}a:hover{color:#93c5fd}
+.badge{border-radius:999px;padding:1px 8px;font-size:11.5px;font-weight:600;letter-spacing:.2px;white-space:nowrap}
+/* 状态键值表：标签/值两列对齐，长路径自动折行 */
+.kv{display:grid;grid-template-columns:max-content 1fr;gap:3px 12px;font-size:12.5px}
+.kv .k{color:var(--muted);white-space:nowrap}
+.kv .v{color:var(--fg-2);overflow-wrap:anywhere}
+.kv .v b{color:#fff;font-weight:600}
+.pill{border-radius:999px;padding:1px 9px;font-size:12px;border:1px solid transparent}
+.pill.on{background:rgba(74,222,128,.12);color:var(--ok);border-color:rgba(74,222,128,.35)}
+.pill.off{background:rgba(148,163,184,.1);color:var(--muted);border-color:var(--line-2)}
 .b-env{background:#7f1d1d}.b-link{background:#78350f}.b-compile{background:#1e3a8a}.b-test{background:#4a1d96}.b-other{background:#334155}
 .b-timeout{background:#7c2d12}.b-stopped{background:#3f3f46}
 /* 改动类型徽标：纯文档=灰（免门禁），纯代码/文档+代码=蓝（要门禁）。颜色刻意与"错误分类"错开。 */
@@ -1232,7 +1272,7 @@ a{color:#60a5fa}.badge{border-radius:4px;padding:1px 6px;font-size:12px}
 #accCard.failed{border-color:#ef4444}
 .accbody{margin-top:6px}
 .accrow{display:flex;flex-wrap:wrap;gap:10px;align-items:center;margin:4px 0}
-.acclist{height:calc(var(--err-h) * 3);max-height:calc(var(--err-h) * 3);overflow:auto;background:#020617;border:1px solid #1e293b;border-radius:6px;padding:4px 8px}
+.acclist{height:calc(var(--err-h) * 3);max-height:calc(var(--err-h) * 3);overflow:auto;background:#020617;border:1px solid var(--line);border-radius:6px;padding:4px 8px;box-sizing:content-box}
 .accchk{display:inline-block;margin-right:12px;white-space:nowrap}
 .accinput{background:#0b1526;color:#e2e8f0;border:1px solid #334155;border-radius:4px;padding:3px 6px}
 .accbtn{background:#166534;color:#dcfce7;border:1px solid #22c55e;border-radius:6px;padding:4px 12px;cursor:pointer}
@@ -1250,10 +1290,20 @@ a{color:#60a5fa}.badge{border-radius:4px;padding:1px 6px;font-size:12px}
 .scroll::-webkit-scrollbar-track,.errs::-webkit-scrollbar-track{background:#0b1526}
 #hist,#cmts,#arts{border-collapse:separate;border-spacing:0;table-layout:fixed}
 #hist th,#hist td,#cmts th,#cmts td,#arts th,#arts td{height:var(--row-h);box-sizing:border-box;padding:2px 6px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
-#hist thead th,#cmts thead th,#arts thead th{height:var(--head-h);position:sticky;top:0;z-index:2;background:#0f1c31;box-shadow:inset 0 -1px 0 #334155}
-#hist tbody tr:hover td,#cmts tbody tr:hover td,#arts tbody tr:hover td{background:#132443}
+#hist thead th,#cmts thead th,#arts thead th{height:var(--head-h);position:sticky;top:0;z-index:2;background:#121f36;box-shadow:inset 0 -1px 0 var(--line-2)}
+/* 斑马纹 + 悬停：横向扫读时不容易串行（行高不变，5 行预算不受影响） */
+#hist tbody tr:nth-child(even) td,#cmts tbody tr:nth-child(even) td,#arts tbody tr:nth-child(even) td{background:rgba(148,163,184,.045)}
+#hist tbody tr:hover td,#cmts tbody tr:hover td,#arts tbody tr:hover td{background:#16294a}
+/* 数字列右对齐（配合 tabular-nums）：大小/耗时/错误数/产物数 */
+#arts th:nth-child(2),#arts td:nth-child(2),#hist th:nth-child(1),#hist td:nth-child(1),
+#hist th:nth-child(4),#hist td:nth-child(4),#hist th:nth-child(6),#hist td:nth-child(6),
+#cmts th:nth-child(5),#cmts td:nth-child(5),#cmts th:nth-child(6),#cmts td:nth-child(6){text-align:right}
 #cmts tbody tr{cursor:pointer}
-#cmts tbody tr.pinned td{background:#1d3055}
+#cmts tbody tr.pinned td{background:#1d3055;box-shadow:inset 2px 0 0 var(--accent)}
+#arts td:last-child{white-space:nowrap}
+/* 表格里的按钮必须比工具条上的更矮：表格单元格的 height 只是"最小高度"，
+   行内控件一高就把行撑过 --row-h → 5 行预算立刻变成 4 行（实测 28.4px）。 */
+#arts button{padding:2px 8px;font-size:11.5px;line-height:1.25}
 .h5{max-height:calc(var(--head-h) + var(--row-h) * 5)}
 .errs{height:calc(var(--err-h) * 5);max-height:calc(var(--err-h) * 5);overflow:auto;overscroll-behavior:contain} /* 错误日志固定 5 行 */
 .errs.ten{height:calc(var(--err-h) * 10);max-height:calc(var(--err-h) * 10)} /* 固定 10 行；必须一并覆盖基类的 max-height，否则被压回 5 行 */
@@ -1270,20 +1320,38 @@ button.busy{border-color:#60a5fa;color:#bfdbfe}
 button.busy:disabled{opacity:1}
 @keyframes sp{to{transform:rotate(360deg)}}
 @media (prefers-reduced-motion:reduce){.spin,button.busy::before{animation-duration:2.4s}}
+/* 滚动条统一（含卡片区与日志） */
+.scroller::-webkit-scrollbar,#log::-webkit-scrollbar{width:10px;height:10px}
+.scroller::-webkit-scrollbar-thumb,#log::-webkit-scrollbar-thumb{background:var(--line-2);border-radius:5px}
+.scroller::-webkit-scrollbar-thumb:hover,#log::-webkit-scrollbar-thumb:hover{background:#475569}
+.scroller::-webkit-scrollbar-track,#log::-webkit-scrollbar-track{background:transparent}
+/* 空状态：占位文字弱化一点，不与真实数据抢注意力 */
+.muted:only-child{font-style:italic}
+/* 窄屏：值列换到下一行，按钮更紧凑 */
+@media (max-width:900px){
+  body{padding:10px}
+  .kv{grid-template-columns:1fr;gap:0 0}
+  .kv .k{margin-top:5px}
+  .card{padding:9px 10px}
+  button{padding:5px 9px}
+}
 </style>
 <h3>WSL 编译/测试代理 <span id="state" class="muted">…</span></h3>
 <div class="card" id="meta"></div>
-<div>
+<div class="toolbar">
 <button data-act="sync">同步源码</button>
 <button data-act="check">cargo check</button>
 <button data-act="test">cargo test</button>
+<span class="sep"></span>
 <button data-act="build" data-arch="amd64">build amd64</button>
 <button data-act="build" data-arch="arm64">build arm64</button>
 <button data-act="build" data-arch="armv7">build armv7</button>
 <button data-act="build" data-arch="mipsel">build mipsel</button>
+<span class="sep"></span>
 <button data-act="clean">清理</button>
 <button data-act="stop">停止</button>
 <button data-act="pull">拉回产物</button>
+<span class="sep"></span>
 <button id="retry" type="button">重试上一次</button>
 <button id="clr" type="button">清屏</button>
 </div>
@@ -1519,20 +1587,27 @@ function renderStatus(s) {
   lastHistory = s.history || [];
   lastStatus = s;
   lastPullDir = s.pullDir || lastPullDir;
-  $('meta').innerHTML = 'repo <b>' + esc(s.repo) + '</b> · 分支 <b>' + esc(s.commit.branch) + '</b> · commit <b>' + esc(s.commit.sha) + '</b> <span class="muted">' + esc(s.commit.subject) + '</span>'
-    + ' · ' + esc(accKindText(s.commit.kind)) + '<br>'
-    + 'WSL <b>' + esc(s.wslRepo) + '</b>（' + esc(s.distro) + '）· 拉回目录 <b>' + esc(s.pullDir) + '</b><br>'
-    + '日志文件 <span class="muted">' + esc(s.logFile) + '</span><br>'
-    + '状态文件 <span class="muted">' + esc(s.stateFile || '-') + '</span> · 锁 <span class="muted">' + esc(s.lockFile || '-') + '</span><br>'
-    + '本机地址 <b>' + esc(s.url || '-') + '</b> · 端口 <b>' + (s.port || '-') + '</b>'
-    + (s.workspace ? ' · 工作区 <span class="muted">' + esc(s.workspace) + '</span>' : '') + '<br>'
-    + '上限：单任务 <b>' + fmtLimit(s.limits && s.limits.jobTimeoutMs) + '</b> · 空闲无输出 <b>' + fmtLimit(s.limits && s.limits.idleTimeoutMs) + '</b>'
-    + ' · 下载无进展 <b>' + fmtLimit(s.limits && s.limits.streamTimeoutMs) + '</b>'
-    + ' · 历史 ' + ((s.limits && s.limits.historyMax) || '-') + ' 条 · 日志 ' + (s.limits && s.limits.logMaxBytes ? fmt(s.limits.logMaxBytes) : '不轮转') + '<br>'
-    + '自动构建门禁：<b class="' + (s.watch && s.watch.on ? 'ok' : 'muted') + '">' + (s.watch && s.watch.on ? '开' : '关') + '</b>'
-    + (s.watch && s.watch.on ? ' · 触发＝<b>' + esc(s.watch.ref || '-') + '</b> 前进（即 push 后，本地 commit/改文件不触发）' : '')
-    + (s.watch && s.watch.arch ? ' · 附加 ' + esc(s.watch.arch) : '')
-    + (s.watch && s.watch.lastAutoSha ? ' · 上次自动 ' + esc(s.watch.lastAutoSha) + ' @ ' + esc(s.watch.lastAutoAt) : (s.watch && s.watch.on ? ' · 尚未因 push 触发' : ''));
+  // 顶部状态卡改成"标签/值"两列网格：路径这类长值自动折行，扫读时不再是一行挤到底。
+  const kv = (k, v) => '<span class="k">' + k + '</span><span class="v">' + v + '</span>';
+  $('meta').innerHTML = '<div class="kv">'
+    + kv('仓库', '<b>' + esc(s.repo) + '</b>')
+    + kv('分支 / 提交', '<b>' + esc(s.commit.branch) + '</b> · <b>' + esc(s.commit.sha) + '</b> · ' + esc(accKindText(s.commit.kind)))
+    + kv('提交标题', '<span class="muted">' + esc(s.commit.subject) + '</span>')
+    + kv('WSL 构建副本', '<b>' + esc(s.wslRepo) + '</b>（' + esc(s.distro) + '）')
+    + kv('产物本地目录', '<b>' + esc(s.pullDir) + '</b>')
+    + kv('服务地址', '<b>' + esc(s.url || '-') + '</b> · 端口 <b>' + (s.port || '-') + '</b>'
+      + (s.workspace ? ' · 工作区 <span class="muted">' + esc(s.workspace) + '</span>' : ''))
+    + kv('日志 / 状态 / 锁', '<span class="muted">' + esc(s.logFile) + '</span>'
+      + '<br><span class="muted">' + esc(s.stateFile || '-') + '</span>'
+      + '<br><span class="muted">' + esc(s.lockFile || '-') + '</span>')
+    + kv('超时上限', '单任务 <b>' + fmtLimit(s.limits && s.limits.jobTimeoutMs) + '</b> · 空闲无输出 <b>' + fmtLimit(s.limits && s.limits.idleTimeoutMs) + '</b>'
+      + ' · 下载无进展 <b>' + fmtLimit(s.limits && s.limits.streamTimeoutMs) + '</b>'
+      + ' · 历史 ' + ((s.limits && s.limits.historyMax) || '-') + ' 条 · 日志 ' + (s.limits && s.limits.logMaxBytes ? fmt(s.limits.logMaxBytes) : '不轮转'))
+    + kv('自动门禁', '<span class="pill ' + (s.watch && s.watch.on ? 'on' : 'off') + '">' + (s.watch && s.watch.on ? '开' : '关') + '</span>'
+      + (s.watch && s.watch.on ? ' 触发＝<b>' + esc(s.watch.ref || '-') + '</b>' + (s.watch.mode === 'commit' ? '（本地 commit）' : s.watch.mode === 'push' ? '（push 后）' : '（仅手动）') : '')
+      + (s.watch && s.watch.arch ? ' · 出包 <b>' + esc(s.watch.arch) + '</b>' : ' · 不出包')
+      + (s.watch && s.watch.lastAutoSha ? ' · 上次自动 <b>' + esc(s.watch.lastAutoSha) + '</b> @ ' + esc(s.watch.lastAutoAt) : ''))
+    + '</div>';
   applyRunning(s.running);
   renderHistory(s.running, lastHistory);
   renderCommits(s.commits);
