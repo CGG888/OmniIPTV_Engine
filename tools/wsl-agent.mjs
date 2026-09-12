@@ -74,6 +74,9 @@ const LOG_MAX_BYTES = numOf('--log-max-mb', process.env.WSL_AGENT_LOG_MAX_MB || 
 const LOG_KEEP_LINES = numOf('--log-keep-lines', process.env.WSL_AGENT_LOG_KEEP_LINES || 2000);
 const LOG_FLUSH_MS = numOf('--log-flush-ms', process.env.WSL_AGENT_LOG_FLUSH_MS || 200);
 const REPLAY_LINES = numOf('--replay-lines', process.env.WSL_AGENT_REPLAY_LINES || 200);
+// 产物下载的"无进展"上限：客户端保持连接却不再读时，pipe 背压会卡住 cat，
+// wsl.exe 会一直挂着（实测见过 7 个 `exec cat` 就这样僵在那里）。0 = 不设。
+const STREAM_TIMEOUT_MS = numOf('--artifact-timeout', process.env.WSL_AGENT_ARTIFACT_TIMEOUT || 120) * 1000;
 const STATE_VERSION = 1;
 
 // 自动构建（推送即触发）：--auto / WSL_AGENT_AUTO=1 打开，--no-auto 关。
@@ -274,7 +277,7 @@ function status() {
     logFile: LOG_FILE,
     stateFile: STATE_FILE,
     lockFile: LOCK_FILE,
-    limits: { jobTimeoutMs: JOB_TIMEOUT_MS, idleTimeoutMs: IDLE_TIMEOUT_MS, historyMax: HISTORY_MAX, logMaxBytes: LOG_MAX_BYTES },
+    limits: { jobTimeoutMs: JOB_TIMEOUT_MS, idleTimeoutMs: IDLE_TIMEOUT_MS, streamTimeoutMs: STREAM_TIMEOUT_MS, historyMax: HISTORY_MAX, logMaxBytes: LOG_MAX_BYTES },
     commit: commitInfo(),
     running: runningInfo(),
     lastJob: history[history.length - 1] || null,
@@ -836,6 +839,7 @@ function renderStatus(s) {
     + '日志文件 <span class="muted">' + esc(s.logFile) + '</span><br>'
     + '状态文件 <span class="muted">' + esc(s.stateFile || '-') + '</span> · 锁 <span class="muted">' + esc(s.lockFile || '-') + '</span><br>'
     + '上限：单任务 <b>' + fmtLimit(s.limits && s.limits.jobTimeoutMs) + '</b> · 空闲无输出 <b>' + fmtLimit(s.limits && s.limits.idleTimeoutMs) + '</b>'
+    + ' · 下载无进展 <b>' + fmtLimit(s.limits && s.limits.streamTimeoutMs) + '</b>'
     + ' · 历史 ' + ((s.limits && s.limits.historyMax) || '-') + ' 条 · 日志 ' + (s.limits && s.limits.logMaxBytes ? fmt(s.limits.logMaxBytes) : '不轮转') + '<br>'
     + '自动构建门禁：<b class="' + (s.watch && s.watch.on ? 'ok' : 'muted') + '">' + (s.watch && s.watch.on ? '开' : '关') + '</b>'
     + (s.watch && s.watch.arch ? ' · 附加 ' + esc(s.watch.arch) : '')
@@ -984,9 +988,24 @@ createServer(async (req, res) => {
       'content-disposition': `attachment; filename="${name}"`,
     });
     const child = wslSpawn(`exec cat ${p}`);
+    // 卡死兜底：客户端连着但不读 → pipe 背压让 cat 永远阻塞，wsl.exe 会一直挂着。
+    // 用"数据有进展就重置"的软看门狗，而不是 res.setTimeout（后者会留在 keep-alive 的 socket 上影响后续请求）。
+    let stall = null;
+    const armStall = () => {
+      if (!STREAM_TIMEOUT_MS) return;
+      clearTimeout(stall);
+      stall = setTimeout(() => {
+        push(`产物下载无进展超过 ${STREAM_TIMEOUT_MS / 1000}s，已断开并回收：${name}`, 'warn');
+        try { child.kill(); } catch { /* 忽略 */ }
+        res.destroy();
+      }, STREAM_TIMEOUT_MS);
+      stall.unref?.();
+    };
+    armStall();
+    child.stdout.on('data', armStall);
     child.stdout.pipe(res);
     child.on('error', () => res.destroy());
-    res.on('close', () => { try { child.kill(); } catch { /* 忽略 */ } });
+    res.on('close', () => { clearTimeout(stall); try { child.kill(); } catch { /* 忽略 */ } });
     return;
   }
 
