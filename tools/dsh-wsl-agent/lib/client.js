@@ -43,6 +43,12 @@ window.__ModuleLoader__.load({
     }, label);
     // 锁里存的是 UTC（toISOString），直接显示会与本地时间差时区，必须本地化
     const fmtTime = (v) => { try { return v ? new Date(v).toLocaleString() : ''; } catch (e) { return String(v || ''); } };
+    // 每种触发方式对应的说明（下拉一改，下面这行就跟着换）
+    const TRIGGER_HELP = {
+      push: 'push 成功后自动跑一轮（sync → check → build）。想推之前先验：先点「本地门禁」。',
+      commit: '本地一 commit 就自动跑一轮（只改文件不算），能在推之前发现问题；push 后不会重复跑。',
+      manual: '什么都不自动触发。要跑就点「本地门禁（全流程）」「cargo check」或任务区的 build。',
+    };
     const modeText = (m) => (m === 'commit' ? '本地 commit 后触发' : m === 'manual' ? '仅手动（用本地门禁按钮）' : 'push 后触发');
     const row = (k, v) => React.createElement('div', { style: { margin: '2px 0' } },
       React.createElement('span', { style: { color: '#94a3b8' } }, k + '：'), String(v));
@@ -249,8 +255,10 @@ window.__ModuleLoader__.load({
               ['commit', '② 本地先跑（本地 commit 就触发）'],
               ['manual', '③ 只手动（用「本地门禁」按钮）'],
             ], (v) => patch({ trigger: v })),
-            React.createElement('div', { style: { color: '#64748b', margin: '2px 0 8px 132px' } },
-              '流程②：先点「本地门禁（全流程 check+build）」——本地全过再 push；通过且工作树干净时 push 不会再重复跑。发布时只需「拉回产物」，或再点 build 出别的架构。'),
+            React.createElement('div', { style: { color: '#94a3b8', margin: '2px 0 2px 132px' } },
+              (TRIGGER_HELP[cfg.trigger] || TRIGGER_HELP.push)),
+            React.createElement('div', { style: { color: '#64748b', margin: '0 0 8px 132px' } },
+              '通用：本地门禁是在干净工作树上跑过的话，随后 push 不会再重复跑一遍。'),
             input('触发引用 autoRef', cfg.autoRef, (v) => patch({ autoRef: v }), 'github/main'),
             input('附加架构 autoArch', cfg.autoArch, (v) => patch({ autoArch: v }), 'mipsel（可空）'),
             input('trustedHosts', (cfg.trustedHosts || []).join(', '),
