@@ -725,12 +725,15 @@ function autoTick() {
   watch.lastAutoSha = sha.slice(0, 7);
   watch.lastAutoAt = new Date().toLocaleString('zh-CN', { hour12: false });
   saveState();
-  const pipeline = gatePipeline();
+  // 工具改动**不出包**：Rust 源码没动，打出来的包与上一版逐字节等同，跑了纯属浪费。
+  // 只跑 sync → check（门禁），需要出包的是"进产物"的改动。
+  const gateArchs = cls.kind === 'tools' ? [] : undefined;
+  const pipeline = gatePipeline(gateArchs);
   if (!pipeline) return;
   push('[自动] ' + (watch.mode === 'push' ? ref + ' 前进到' : '本地 HEAD 到') + ' ' + watch.lastAutoSha
-    + ' → ' + kindLabel(cls.kind) + ' → 触发 ' + gateStepsLabel(), 'ok');
+    + ' → ' + kindLabel(cls.kind) + ' → 触发 ' + gateStepsLabel(gateArchs), 'ok');
   // 任务名带上**完整步骤链**，别只写 build —— 否则"先门禁后出包"在历史表里看不出门禁跑过。
-  runAction('auto(' + watch.lastAutoSha + ') ' + gateStepsCompact(), pipeline, { ARCH: resolveArchs().join(',') });
+  runAction('auto(' + watch.lastAutoSha + ') ' + gateStepsCompact(gateArchs), pipeline, { ARCH: resolveArchs(gateArchs).join(',') });
 }
 
 /** 门禁要跑哪些架构。三种输入严格区分 —— 这是"一个都不勾 = 只门禁不出包"的实现基础：
@@ -1746,7 +1749,8 @@ const server = createServer(async (req, res) => {
         return json(200, { ok: true, skipped: true, kind: 'docs', files: cls.files,
           reason: kindLabel(cls.kind) + '（' + cls.files + ' 个文件全是 .md/docs/tasks）：无需门禁、test 与出包' });
       }
-      const archs = resolveArchs();
+      // 工具改动：只跑门禁，不出包（产物与上一版等同）
+      const archs = cls.kind === 'tools' ? [] : resolveArchs();
       const pipeline = gatePipeline(archs);
       if (!pipeline) return json(500, { ok: false, error: '门禁管线构造失败，详见日志' });
       const r = runAction('gate(' + (sha || '?').slice(0, 7) + ') ' + gateStepsCompact(archs), pipeline, { ARCH: archs.join(',') });
@@ -1758,7 +1762,8 @@ const server = createServer(async (req, res) => {
         else push('[门禁] 工作树有未提交改动：本次结果只对当前工作树有效，push 后仍会重新跑一遍', 'warn');
       }
       return json(200, r);
-    }    if (Object.hasOwn(SHELL, act)) return json(200, runAction(act, SHELL[act]));
+    }
+    if (Object.hasOwn(SHELL, act)) return json(200, runAction(act, SHELL[act]));
     return json(400, { ok: false, error: `未知动作：${act}（可用：sync/check/test/build/clean/stop/pull）` });
   });
 });
