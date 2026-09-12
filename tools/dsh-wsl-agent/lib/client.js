@@ -41,6 +41,8 @@ window.__ModuleLoader__.load({
       style: { background: '#1e293b', color: '#e2e8f0', border: '1px solid #334155', borderRadius: 6,
         padding: '4px 10px', marginRight: 6, cursor: disabled ? 'not-allowed' : 'pointer', opacity: disabled ? 0.5 : 1 },
     }, label);
+    // 锁里存的是 UTC（toISOString），直接显示会与本地时间差时区，必须本地化
+    const fmtTime = (v) => { try { return v ? new Date(v).toLocaleString() : ''; } catch (e) { return String(v || ''); } };
     const modeText = (m) => (m === 'commit' ? '本地 commit 后触发' : m === 'manual' ? '仅手动（用本地门禁按钮）' : 'push 后触发');
     const row = (k, v) => React.createElement('div', { style: { margin: '2px 0' } },
       React.createElement('span', { style: { color: '#94a3b8' } }, k + '：'), String(v));
@@ -150,7 +152,7 @@ window.__ModuleLoader__.load({
             row('自动门禁（设置）', cur.auto ? ('开 · ' + modeText(cur.trigger) + (cur.trigger === 'push' ? '（' + cur.autoRef + '）' : '') + (cur.autoArch ? ' · 附加 ' + cur.autoArch : '')) : '关'),
             st && st.watch ? row('自动门禁（运行中）', (st.watch.on === false ? '关（agent 未开自动门禁）' : modeText(st.watch.mode))
               + (st.watch.on !== false && st.watch.mode !== cur.trigger ? ' ← 与设置不一致，重启服务后生效' : '')) : null,
-            cur.startedAt ? row('启动于', cur.startedAt) : null,
+            cur.startedAt ? row('启动于', fmtTime(cur.startedAt)) : null,
             (!cur.ready && cur.reason) ? React.createElement('div', { style: { color: '#fca5a5' } }, '不可启动：' + cur.reason)
               : (cur.lastError ? React.createElement('div', { style: { color: '#fca5a5' } }, '最后错误：' + cur.lastError) : null),
             btnRow('① 服务（随 DSH 主进程存活）', [
@@ -242,7 +244,13 @@ window.__ModuleLoader__.load({
         !open ? null : (!cfg ? React.createElement('div', { style: { color: '#94a3b8', marginTop: 6 } }, '读取中…')
           : React.createElement('div', { style: { marginTop: 6 } },
             check('自动门禁（只在 push 推进 autoRef 后触发）', cfg.auto, (v) => patch({ auto: v })),
-            select('触发方式 trigger', cfg.trigger, [['push', 'push 后（远端引用前进才跑）'], ['commit', '本地 commit 后就跑'], ['manual', '仅手动（用本地门禁按钮）']], (v) => patch({ trigger: v })),
+            select('触发方式', cfg.trigger, [
+              ['push', '① 与 GitHub 同步后跑（push 才触发）'],
+              ['commit', '② 本地先跑（本地 commit 就触发）'],
+              ['manual', '③ 只手动（用「本地门禁」按钮）'],
+            ], (v) => patch({ trigger: v })),
+            React.createElement('div', { style: { color: '#64748b', margin: '2px 0 8px 132px' } },
+              '流程②：先点「本地门禁」，通过且工作树干净时，随后 push 不会再重复跑一遍；发布前用任务区的 build 跑目标架构即可。'),
             input('触发引用 autoRef', cfg.autoRef, (v) => patch({ autoRef: v }), 'github/main'),
             input('附加架构 autoArch', cfg.autoArch, (v) => patch({ autoArch: v }), 'mipsel（可空）'),
             input('trustedHosts', (cfg.trustedHosts || []).join(', '),
