@@ -618,6 +618,16 @@ impl ChannelRegistry {
         self.fcc_pending.lock().unwrap().remove(key);
     }
 
+    /// Datagrams forwarded since the channel was created (diagnostics + the FCC
+    /// handover: the front server watches this to know when the multicast has
+    /// actually started after the join).
+    pub fn packets_total(&self, key: &ChannelKey) -> u64 {
+        let channel = self.channels.lock().unwrap().get(key).cloned();
+        channel
+            .map(|ch| ch.state.lock().unwrap().packets_total)
+            .unwrap_or(0)
+    }
+
     /// Live channel count (diagnostics).
     pub fn channel_count(&self) -> usize {
         self.channels.lock().unwrap().len()

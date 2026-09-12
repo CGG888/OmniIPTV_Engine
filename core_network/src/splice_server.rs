@@ -550,6 +550,60 @@ fn handle_rtp_subscribe(
         let _ = client.flush();
     }
 
+    // --- FCC handover: hide the join latency behind the unicast tail ---------
+    // The burst ends at (about) the live edge, so the multicast that starts after
+    // the join is at the same content position: what the viewer would lose is not
+    // the player's buffer (that keeps playing) but the **IGMP join latency**
+    // (~100–300 ms) if we stopped the unicast the moment we decided to switch.
+    // So keep feeding from the FCC socket until the multicast has actually
+    // delivered its first frame, then arm the subscriber. The rx thread drops
+    // the multicast frames that arrive before arming (a direct subscriber is
+    // held back until `mark_direct_ready`), which is exactly what we want: the
+    // client continues on live content without a gap.
+    if let Some(sess) = &fcc_session {
+        let before = registry.packets_total(&key);
+        let overlap_deadline = Instant::now() + Duration::from_millis(600);
+        let mut tail_buf = vec![0u8; 2048];
+        let mut fcc_fd = [libc::pollfd {
+            fd: sess.fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        }];
+        while Instant::now() < overlap_deadline && registry.packets_total(&key) <= before {
+            if sess.state() != fcc::State::UnicastActive {
+                break; // nothing left to forward
+            }
+            let pr = unsafe { libc::poll(fcc_fd.as_mut_ptr(), 1, 50) };
+            if pr <= 0 {
+                continue;
+            }
+            match sess.recv_from(&mut tail_buf) {
+                Ok((n, src)) => {
+                    let same_source = match src.ip() {
+                        std::net::IpAddr::V4(v4) => sess.accepts_media_from(v4),
+                        _ => false,
+                    };
+                    if same_source {
+                        if let Some(payload) = crate::channel::fcc_media_payload(&tail_buf[..n]) {
+                            if write_client(client.as_raw_fd(), payload).is_err() {
+                                break;
+                            }
+                        }
+                    }
+                }
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => {}
+                Err(_) => break,
+            }
+        }
+        debug!(
+            "FCC {}:{} handover: multicast had data after {} ({} packets seen before)",
+            multicast_ip,
+            port,
+            before,
+            registry.packets_total(&key).saturating_sub(before)
+        );
+    }
+
     // Headers are on the wire: arm the single-viewer direct path if this
     // subscriber got one (no-op under the shared pipe fan-out). The rx thread
     // then hands frames straight to our socket; this thread only idles on the
