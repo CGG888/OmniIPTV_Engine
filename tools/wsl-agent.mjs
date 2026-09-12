@@ -892,15 +892,15 @@ a{color:#60a5fa}.badge{border-radius:4px;padding:1px 6px;font-size:12px}
 .scroll::-webkit-scrollbar,.errs::-webkit-scrollbar{width:10px;height:10px}
 .scroll::-webkit-scrollbar-thumb,.errs::-webkit-scrollbar-thumb{background:#334155;border-radius:5px}
 .scroll::-webkit-scrollbar-track,.errs::-webkit-scrollbar-track{background:#0b1526}
-#hist,#cmts{border-collapse:separate;border-spacing:0;table-layout:fixed}
-#hist th,#hist td,#cmts th,#cmts td{height:var(--row-h);box-sizing:border-box;padding:2px 6px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
-#hist thead th,#cmts thead th{height:var(--head-h);position:sticky;top:0;z-index:2;background:#0f1c31;box-shadow:inset 0 -1px 0 #334155}
-#hist tbody tr:hover td,#cmts tbody tr:hover td{background:#132443}
+#hist,#cmts,#arts{border-collapse:separate;border-spacing:0;table-layout:fixed}
+#hist th,#hist td,#cmts th,#cmts td,#arts th,#arts td{height:var(--row-h);box-sizing:border-box;padding:2px 6px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+#hist thead th,#cmts thead th,#arts thead th{height:var(--head-h);position:sticky;top:0;z-index:2;background:#0f1c31;box-shadow:inset 0 -1px 0 #334155}
+#hist tbody tr:hover td,#cmts tbody tr:hover td,#arts tbody tr:hover td{background:#132443}
 #cmts tbody tr{cursor:pointer}
 #cmts tbody tr.pinned td{background:#1d3055}
 .h5{max-height:calc(var(--head-h) + var(--row-h) * 5)}
 .errs{max-height:calc(var(--err-h) * 5);overflow:auto;overscroll-behavior:contain}
-.errs.ten{max-height:calc(var(--err-h) * 10)}
+.errs.ten{height:calc(var(--err-h) * 10);max-height:calc(var(--err-h) * 10)} /* 固定 10 行；必须一并覆盖基类的 max-height，否则被压回 5 行 */
 .err{height:var(--err-h);line-height:var(--err-h);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 .err b{color:#fca5a5;font-weight:700}
 .err .no{color:#475569;margin-right:6px}
@@ -929,7 +929,7 @@ button.busy:disabled{opacity:1}
 <button id="clr" type="button">清屏</button>
 </div>
 <div class="card"><b>产物（WSL dist/）</b> <span class="muted" id="artHint"></span>
-<table id="arts"><thead><tr><th>文件</th><th>大小</th><th>时间</th><th>commit</th><th>已拉回</th><th></th></tr></thead><tbody></tbody></table></div>
+<div class="scroll h5"><table id="arts"><thead><tr><th>文件</th><th>大小</th><th>时间</th><th>commit</th><th>已拉回</th><th></th></tr></thead><tbody></tbody></table></div></div>
 <div class="card"><b>当前任务错误</b> <span class="muted" id="curMeta">（空闲）</span>
 <div id="curErrs" class="errs"><div class="err muted">（无运行中的任务）</div></div></div>
 <div class="card"><b>最近任务</b> <span class="muted">显示 5 行 · 滚轮查看其余记录</span>
