@@ -121,8 +121,32 @@ export const DEFAULT_DEPLOY_HINT = 'scp 包到路由器 /tmp → 覆盖 /usr/loc
 /** 门禁里 cargo test 的策略：always（一律跑）/ product（只有进产物的改动才跑，默认）/ never（不跑）。 */
 export const GATE_TEST_MODES = ['always', 'product', 'never'];
 
+/** 可调**运行参数**：与 acceptChecks/deployHint/gateTest 同一类（顶层全局策略，面板可改、保存后重启服务生效），
+ *  只是取值是数字。以前它们只有命令行入口（`--max-parallel` 之类），用户要改就得去翻 profile/改启动脚本 ——
+ *  这里给每个参数一份"旗标 + 默认 + 允许范围 + 面板文案"，设置页据此自动生成输入框，避免三处各写一遍。
+ *  ★ 单位写进 label：`refreshMs/autoIntervalMs` 就是毫秒（命令行怎么收就怎么存，不偷偷换算）。 */
+export const TUNING = {
+  maxParallel: { flag: '--max-parallel', def: 2, min: 1, max: 4, label: '并行上限（个）', help: '同时跑几个 build。各架构各有 target 目录，并行才真省时间；WSL1 写文件并发高会随机 ENOENT，所以别放开（默认 2，同架构永不并行）。' },
+  cargoJobs: { flag: '--cargo-jobs', def: 4, min: 1, max: 32, label: 'cargo 并发总量', help: '所有在跑的 build 加起来用多少核（按"同时几个"自动分摊）。WSL1 建议 ≤4；机器强可上调。' },
+  refreshMs: { flag: '--refresh-interval', def: 10000, min: 2000, max: 600000, label: '面板刷新（毫秒）', help: '周期广播状态的间隔（默认 10000 = 10 秒）。只对开着完整面板的 SSE 连接有意义 —— 他处 push / GitHub 新 run 这类外部变化不会产生事件，没有周期刷新就得手动刷页面。' },
+  autoIntervalMs: { flag: '--auto-interval', def: 15000, min: 1000, max: 600000, label: '自动门禁轮询（毫秒）', help: '多久查一次"该不该自动跑门禁"（默认 15000 = 15 秒）。只影响触发时机，不影响门禁本身。' },
+  keepArtifacts: { flag: '--keep-artifacts', def: 5, min: 0, max: 50, label: '远端产物保留（个）', help: 'WSL 侧 dist/ 按时间保留几个包，超出的自动删（0 = 不删，小心占满磁盘）。本地拉回目录不受影响。' },
+  jobTimeoutSec: { flag: '--job-timeout', def: 1800, min: 60, max: 86400, label: '单任务超时（秒）', help: '一个任务最长跑多久，超时即终止（默认 1800 = 30 分钟）。整条门禁流水线按轮计时，慢机器可上调。' },
+  idleTimeoutSec: { flag: '--idle-timeout', def: 600, min: 30, max: 86400, label: '无输出超时（秒）', help: '多久没有输出就判定卡死并终止（默认 600 = 10 分钟）。卡在等网络/等 target 锁时靠它先响。' },
+};
+export const TUNING_KEYS = Object.keys(TUNING);
+/** 越界/写错一律 clamp 回范围（写错也不抛错）——设置页填错东西不该把插件带崩。 */
+export function clampTuning(key, v) {
+  const t = TUNING[key];
+  if (!t) return v;
+  const n = Number(v);
+  if (!Number.isFinite(n)) return t.def;
+  return Math.min(t.max, Math.max(t.min, Math.round(n)));
+}
+
 /** ctx.subprocess.spawn 的 spec。argv 直传、永不经过 shell。 */
-export function spawnSpec({ nodePath, script, repoRoot, port, token, wslRepo, auto, autoOn, autoRef, autoArch, acceptChecks, deployHint, gateTest }) {
+export function spawnSpec(spec) {
+  const { nodePath, script, repoRoot, port, token, wslRepo, auto, autoOn, autoRef, autoArch, acceptChecks, deployHint, gateTest } = spec;
   const argv = [nodePath, script, '--win-repo', repoRoot, '--port', String(port), '--token', token];
   if (wslRepo) argv.push('--wsl-repo', wslRepo);
   // `auto` 必须**双向显式**：只写 `if (auto) push('--auto')` 时，auto=false 与"没表态"在 argv 里
@@ -139,6 +163,13 @@ export function spawnSpec({ nodePath, script, repoRoot, port, token, wslRepo, au
   if (typeof acceptChecks === 'string') argv.push('--accept-checks', acceptChecks);
   if (typeof deployHint === 'string') argv.push('--deploy-hint', deployHint);
   if (GATE_TEST_MODES.includes(gateTest)) argv.push('--gate-test', gateTest);
+  // 可调运行参数：值合法就传，非法/缺省就不传（agent 自己用默认，保持手工起 agent 的老行为）
+  for (const k of TUNING_KEYS) {
+    const v = spec[k];
+    if (v === undefined || v === null || v === '') continue;
+    if (!Number.isFinite(Number(v))) continue;
+    argv.push(TUNING[k].flag, String(clampTuning(k, v)));
+  }
   return {
     argv,
     cwd: repoRoot,
@@ -237,6 +268,8 @@ export function normalizeConfig(raw, defaults = {}) {
     workspaces: Array.isArray(defaults.workspaces) ? [...defaults.workspaces] : [],
     configVersion: CONFIG_VERSION,
   };
+  // 可调运行参数：默认取 TUNING 里的 def（defaults 给过就尊重，且一律 clamp 进范围）
+  for (const k of TUNING_KEYS) out[k] = clampTuning(k, defaults[k] === undefined ? TUNING[k].def : defaults[k]);
   if (!raw || typeof raw !== 'object') return out;
 
   const str = (v) => (typeof v === 'string' ? v.trim() : '');
@@ -249,6 +282,9 @@ export function normalizeConfig(raw, defaults = {}) {
   if (typeof raw.acceptChecks === 'string') out.acceptChecks = raw.acceptChecks.trim();
   if (typeof raw.deployHint === 'string') out.deployHint = raw.deployHint.trim();
   if (GATE_TEST_MODES.includes(raw.gateTest)) out.gateTest = raw.gateTest;
+  // 运行参数：**按"有没有给"判断**（不是真值）—— 0 是合法值（例如 keepArtifacts=0 表示不清理），
+  // 用 `if (raw[k])` 会把 0 吃掉。越界/非数字一律 clamp 回范围。
+  for (const k of TUNING_KEYS) if (raw[k] !== undefined && raw[k] !== null && raw[k] !== '') out[k] = clampTuning(k, raw[k]);
   if (Array.isArray(raw.trustedHosts)) out.trustedHosts = raw.trustedHosts.map(str).filter(Boolean);
 
   // 工作区列表**无论来自 raw 还是 defaults 都要逐项补齐**默认值。

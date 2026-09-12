@@ -193,6 +193,11 @@ window.__ModuleLoader__.load({
               : gateText(true, st.watch.mode, st.watch.ref, st.watch.arch))
               + (st.watch.on !== false && (st.watch.mode !== cur.trigger || String(st.watch.arch || '') !== String(cur.autoArch || ''))
                 ? ' ← 与设置不一致，重启服务后生效' : '')) : null,
+            // 运行参数**生效值**（服务在跑时才有 st）：与设置面板对照一眼，改完能立刻核对有没有生效
+            st ? row('运行参数（生效）', '并行 ' + ((st.gate && st.gate.maxParallel) || 2)
+              + ' · 单任务超时 ' + Math.round(((st.limits && st.limits.jobTimeoutMs) || 0) / 1000) + 's'
+              + ' · 无输出超时 ' + Math.round(((st.limits && st.limits.idleTimeoutMs) || 0) / 1000) + 's'
+              + ' · 面板刷新 ' + Math.round(((st.limits && st.limits.refreshMs) || 0) / 1000) + 's') : null,
             cur.startedAt ? row('启动于', fmtTime(cur.startedAt)) : null,
             (!cur.ready && cur.reason) ? React.createElement('div', { style: { color: '#fca5a5' } }, '不可启动：' + cur.reason)
               : (cur.lastError ? React.createElement('div', { style: { color: '#fca5a5' } }, '最后错误：' + cur.lastError) : null),
@@ -265,6 +270,24 @@ window.__ModuleLoader__.load({
     }
 
     // --- 设置：打开插件就能配，不必去改 profile 的 cordis.patch.yml ---------------
+    /** 可调**运行参数**的兜底清单（agent 侧的 TUNING 会经 /config 下发；这里只是"连不上时也能显示"）。
+     *  与 host-core 的 TUNING 一一对应：旗标 + 默认 + 范围 + 一句人话。 */
+    const TUNING_FALLBACK = [
+      { key: 'maxParallel', flag: '--max-parallel', def: 2, min: 1, max: 4, label: '并行上限（个）', help: '同时跑几个 build（默认 2）。同架构永不并行。' },
+      { key: 'cargoJobs', flag: '--cargo-jobs', def: 4, min: 1, max: 32, label: 'cargo 并发总量', help: '所有在跑的 build 加起来用多少核（默认 4）。' },
+      { key: 'refreshMs', flag: '--refresh-interval', def: 10000, min: 2000, max: 600000, label: '面板刷新（毫秒）', help: '周期广播状态（默认 10000 = 10 秒）。' },
+      { key: 'autoIntervalMs', flag: '--auto-interval', def: 15000, min: 1000, max: 600000, label: '自动门禁轮询（毫秒）', help: '多久查一次该不该自动跑门禁（默认 15000）。' },
+      { key: 'keepArtifacts', flag: '--keep-artifacts', def: 5, min: 0, max: 50, label: '远端产物保留（个）', help: 'WSL 侧 dist/ 保留几个包（0 = 不清理）。' },
+      { key: 'jobTimeoutSec', flag: '--job-timeout', def: 1800, min: 60, max: 86400, label: '单任务超时（秒）', help: '一个任务最长跑多久（默认 1800 = 30 分钟）。' },
+      { key: 'idleTimeoutSec', flag: '--idle-timeout', def: 600, min: 30, max: 86400, label: '无输出超时（秒）', help: '多久没输出就判定卡死（默认 600 = 10 分钟）。' },
+    ];
+    const TUNING_FIELDS = TUNING_FALLBACK;
+    const tuningOf = (cfg) => {
+      const t = (cfg && cfg.tuning) || {};
+      // 用 agent 下发的 TUNING 补全文案/范围（版本不一致时以本地兜底为准，绝不因此崩掉设置页）
+      return TUNING_FALLBACK.map((f) => Object.assign({}, f, t[f.key] ? { help: t[f.key].help || f.help, min: t[f.key].min, max: t[f.key].max, def: t[f.key].def } : {}));
+    };
+
     function Settings(props) {
       const [open, setOpen] = React.useState(true); // 默认展开：设置藏起来等于没有
       const [cfg, setCfg] = React.useState(null);
@@ -305,11 +328,14 @@ window.__ModuleLoader__.load({
         } catch (e) { setMsg('保存失败：' + (e && e.message ? e.message : e)); } finally { setSaving(false); }
       };
       /** 回到"没设置过"的行为：不自动跑、不出包。顶层与**每个工作区**都要改 ——
-       *  工作区级的值优先于顶层，只改顶层等于没改（这个坑本插件踩过）。 */
+       *  工作区级的值优先于顶层，只改顶层等于没改（这个坑本插件踩过）。
+       *  运行参数（并行/并发/刷新/保留/超时）也一起回默认 —— 它们只有顶层一份。 */
       const resetDefaults = () => {
         const d = { auto: false, trigger: 'commit', autoArch: '' };
-        setCfg(Object.assign({}, cfg, d, { workspaces: (cfg.workspaces || []).map((w) => Object.assign({}, w, d)) }));
-        setMsg('已填入新默认（关 / 本地 commit 触发 / 不出包）—— 还要点「保存」');
+        const td = {};
+        for (const f of TUNING_FIELDS) td[f.key] = f.def;
+        setCfg(Object.assign({}, cfg, d, td, { workspaces: (cfg.workspaces || []).map((w) => Object.assign({}, w, d)) }));
+        setMsg('已填入新默认（关 / 本地 commit 触发 / 不出包 / 运行参数回默认）—— 还要点「保存」');
       };
 
       const box = { background: '#0b1526', color: '#e2e8f0', border: '1px solid #334155', borderRadius: 4, padding: '3px 6px' };
@@ -381,6 +407,13 @@ window.__ModuleLoader__.load({
               + '全部勾上才允许「验收通过」，通过后推送才被 pre-push 钩子放行。不适用的项目直接从清单里删掉。'),
             input('部署提示', cfg.deployHint == null ? '' : cfg.deployHint,
               (v) => patch({ deployHint: v }), '验收入口里显示的部署步骤', 420),
+            React.createElement('div', { style: { color: '#94a3b8', marginTop: 10 } },
+              '运行参数（可调；保存后自动重启该工作区的服务以生效）'),
+            tuningOf(cfg).map((f) => React.createElement('div', { key: f.key },
+              input(f.label, cfg[f.key] == null ? f.def : cfg[f.key],
+                (v) => patch({ [f.key]: v === '' ? '' : Number(v) }), String(f.def), 110),
+              React.createElement('div', { style: { color: '#64748b', margin: '-2px 0 6px 132px' } },
+                f.help + '　·　范围 ' + f.min + '–' + f.max + '，越界会被夹回（旗标 ' + f.flag + '）'))),
             React.createElement('div', { style: { color: '#94a3b8', marginTop: 10 } }, '工作区'),
             (cfg.workspaces || []).map((w, i) => React.createElement('div', { key: i, style: { display: 'flex', gap: 6, alignItems: 'center', margin: '4px 0' } },
               React.createElement('input', { value: w.name || '', placeholder: '名称', onChange: (e) => patchWs(i, { name: e.target.value }),

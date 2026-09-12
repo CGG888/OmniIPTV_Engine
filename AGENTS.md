@@ -113,6 +113,8 @@ Rust 编写的 IPTV 智能网关（组播→HTTP，splice 半零拷贝）。现�
   门禁红的阶段**立即中断整轮**（fail-fast，后面的阶段标 skipped），必须当轮修完再继续，不得带着未验证的改动推进。CI 只作二道门禁（tag / 手动 dispatch 触发，省 Actions 额度）。
   **流水线形状（阶段化，2026-09-12 起）**：`sync`（独占第一步，打源码包）→ `check` → `test`（各自成组、**串行 barrier**：共用同一份 cargo target 锁，并行只会互相等）→ `build <arch>…`（**并行扇出**：各架构各有 `target/<triple>`，互不抢锁）。
   并发上限 `--max-parallel`（默认 2，WSL1 高并发写文件会随机 ENOENT）；并行扇出时 `CARGO_BUILD_JOBS` 按"同时几个 build"分摊（`--cargo-jobs` 默认 4 是总量），**同一架构绝不允许两个 build 同时跑**（同名产物会互相删）。
+  **这些参数都在插件设置里可改**（左栏「WSL 门禁」→ 设置 → 运行参数：并行上限/ cargo 并发 / 面板刷新 / 自动门禁轮询 / 远端产物保留 / 单任务超时 / 无输出超时，越界自动夹回范围），
+  改完自动重启该工作区的服务生效；侧栏「运行参数（生效）」一行显示运行中的实际值，可当场核对。改这些不用动命令行。
   面板按阶段显示进度（「当前任务」卡的阶段徽标 + 每个阶段一行历史），`/status` 的 `run.stages` 是"门禁跑到哪一步"的唯一答案。
   启动：`node tools/wsl-agent.mjs --port 18080 --auto --auto-arch mipsel`（仅绑 127.0.0.1 + token）；多加一个架构时可用 `--max-parallel 2` 并行出包；
   查看/读错：面板 `http://127.0.0.1:18080/?token=…`、`GET /status|/errors|/tail?n=200|/artifacts`、`POST /watch {on,arch}`。
@@ -132,4 +134,4 @@ Rust 编写的 IPTV 智能网关（组播→HTTP，splice 半零拷贝）。现�
 
 ---
 
-> 最后更新：2026-09-12 23:50
+> 最后更新：2026-09-12 23:55

@@ -59,8 +59,24 @@ dsh plugin --profile web install
 ## 设置（推荐：在面板里改）
 
 打开左栏「WSL 门禁」→ 面板底部 **设置**，可改：自动门禁开关、触发方式、`autoRef`、
-构建架构、**验收清单**、**部署提示**、`trustedHosts`、以及**工作区列表（增删）**。保存即生效
-（工作区增删会立即起停对应服务），**不用重启 `dsh web`**。
+构建架构、**门禁里的 test 策略**、**运行参数**（见下表）、**验收清单**、**部署提示**、`trustedHosts`、
+以及**工作区列表（增删）**。保存即生效（工作区增删会立即起停对应服务；**运行参数/策略变化会重启该工作区的服务**，
+因为 agent 只在启动时读 argv），**不用重启 `dsh web`**。
+
+**运行参数**（以前只有命令行旗标，现在设置页就能改；越界会被**夹回范围**，不会写坏配置）：
+
+| 设置项 | 旗标 | 默认 | 范围 | 说明 |
+|---|---|---|---|---|
+| 并行上限（个） | `--max-parallel` | 2 | 1–4 | 同时跑几个 `build <arch>`（各架构各有 target 目录才真省时间；**同架构永不并行**） |
+| cargo 并发总量 | `--cargo-jobs` | 4 | 1–32 | 所有在跑的 build 加起来用多少核，按"同时几个"自动分摊（WSL1 建议 ≤4） |
+| 面板刷新（毫秒） | `--refresh-interval` | 10000 | 2000–600000 | 周期广播状态；外部变化（他处 push / GitHub 新 run）不产生事件，没有它就得手动刷页面 |
+| 自动门禁轮询（毫秒） | `--auto-interval` | 15000 | 1000–600000 | 多久查一次"该不该自动跑门禁"，只影响触发时机 |
+| 远端产物保留（个） | `--keep-artifacts` | 5 | 0–50 | WSL 侧 `dist/` 按时间保留几个包，超出自动删（0 = 不清理） |
+| 单任务超时（秒） | `--job-timeout` | 1800 | 60–86400 | 一个任务最长跑多久，超时终止 |
+| 无输出超时（秒） | `--idle-timeout` | 600 | 30–86400 | 多久没输出就判定卡死并终止 |
+
+设置页每项下面都写着"范围 + 旗标"，保存后侧栏的「运行参数（生效）」一行会显示**运行中的实际值**，
+所以"改了到底生效没有"可以当场核对。
 
 两点必须知道：
 
@@ -91,6 +107,15 @@ dsh plugin --profile web install
         auto: false                # 默认关：没设置过就不自动跑
         trigger: commit            # commit = 本地提交就验（推之前）；push = 推完再验
         autoArch: ''               # 留空 = 只门禁不出包；填 mipsel / amd64,mipsel 才出包
+        gateTest: product          # 门禁里的 test：always / product（进产物才跑）/ never
+        # 运行参数（也可只在面板设置里改；不写就用内置默认）
+        maxParallel: 2             # 并行 build 上限（同架构永不并行）
+        cargoJobs: 4               # 所有在跑的 build 加起来的 cargo 并发总量
+        refreshMs: 10000           # 面板状态周期刷新（毫秒）
+        autoIntervalMs: 15000      # 自动门禁轮询间隔（毫秒）
+        keepArtifacts: 5           # WSL 侧 dist/ 保留几个包（0 = 不清理）
+        jobTimeoutSec: 1800        # 单任务超时（秒）
+        idleTimeoutSec: 600        # 无输出超时（秒）
         workspaces:
           - name: omni-iptv-engine
             root: 'D:\github\OmniIPTV Engine\omni-iptv-engine'

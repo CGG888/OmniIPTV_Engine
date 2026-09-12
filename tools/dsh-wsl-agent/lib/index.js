@@ -18,7 +18,7 @@ import { readFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
 import {
-  workspaceKey, derivePort, agentPaths, readLock, pidAlive, checkTrust, spawnSpec,
+  workspaceKey, derivePort, agentPaths, readLock, pidAlive, checkTrust, spawnSpec, TUNING, TUNING_KEYS,
   configFileOf, readJsonFile, writeJsonFile, normalizeConfig, migrateConfig, CONFIG_VERSION,
   DEFAULT_ACCEPT_CHECKS, DEFAULT_DEPLOY_HINT,
   ensureToken, workspaceReadiness,
@@ -33,6 +33,10 @@ const PREFIX = '/wsl-agent';
 
 export function apply(ctx, config = {}) {
   const repoOfPlugin = decodeURIComponent(new URL('../../../', import.meta.url).pathname.replace(/^\/([A-Za-z]:)/, '$1'));
+  /** **顶层全局策略**：这些字段只存一份（设置页顶层），但 agent 是启动时读 argv 的，
+   *  所以每条工作区记录里存一份"生效副本"，spawnSpec 用它派生。改值 → 服务重启（见 applyConfig）。 */
+  const GLOBALS = ['acceptChecks', 'deployHint', 'gateTest', ...TUNING_KEYS];
+  const globalsOf = (c) => Object.fromEntries(GLOBALS.map((f) => [f, c[f]]));
   const defaults = {
     // 默认值 = "没设置过"时的行为：**不自动跑、不出包**。要出包必须显式勾架构。
     // （旧默认 auto=开 / push / mipsel 会让"什么都没设"也变成"每次推送自动打一个包"。）
@@ -54,12 +58,15 @@ export function apply(ctx, config = {}) {
   const publicConfig = () => ({
     wslRepo: cfg.wslRepo, auto: cfg.auto, trigger: cfg.trigger, autoRef: cfg.autoRef, autoArch: cfg.autoArch,
     trustedHosts: cfg.trustedHosts, workspaces: cfg.workspaces, path: configPath,
-    acceptChecks: cfg.acceptChecks, deployHint: cfg.deployHint,
+    // 顶层全局策略（验收清单/部署提示/test 策略 + 可调运行参数）一起下发，设置页据此渲染
+    ...globalsOf(cfg),
+    // 每个参数的旗标/默认/范围/文案由 host-core 的 TUNING 提供，设置页不必再抄一遍
+    tuning: TUNING,
   });
 
   /** key → { name, root, handle, lastError }。handle 存在 == 由**本插件**托管的实例。 */
   const registry = new Map();
-  for (const w of cfg.workspaces) registry.set(workspaceKey(w.root), { ...w, acceptChecks: cfg.acceptChecks, deployHint: cfg.deployHint, gateTest: cfg.gateTest, handle: undefined, lastError: '' });
+  for (const w of cfg.workspaces) registry.set(workspaceKey(w.root), { ...w, ...globalsOf(cfg), handle: undefined, lastError: '' });
 
   const tokenOf = (root) => {
     try { return readFileSync(agentPaths(root).token, 'utf8').trim(); } catch { return ''; }
@@ -108,7 +115,8 @@ export function apply(ctx, config = {}) {
         nodePath: cfg.nodePath, script: agentPaths(rec.root).script, repoRoot: rec.root,
         port: derivePort(key), token, wslRepo: rec.wslRepo,
         auto: rec.auto, autoOn: rec.trigger || cfg.trigger, autoRef: rec.autoRef, autoArch: rec.autoArch,
-        acceptChecks: cfg.acceptChecks, deployHint: cfg.deployHint,
+        // 验收清单/部署提示/test 策略 + 可调运行参数 —— 全部来自顶层全局（记录里只是生效副本）
+        ...globalsOf(cfg),
       }));
     } catch (err) {
       rec.lastError = `派生失败：${err?.message || err}`;
@@ -174,9 +182,8 @@ export function apply(ctx, config = {}) {
       if (rec) {
         // agent 是**启动时**读 --auto-on/--auto-arch 等的：这些设置一变，必须重启才生效，
         // 否则面板显示的是新设置、跑的却是旧方式（用户报的正是这个不一致）。
-        // acceptChecks/deployHint 是**顶层全局**设置（记录里存的只是生效副本），所以拿 next 比 ——
-        // 与工作区字段比会永远"不相等"，于是每次保存都白重启一次服务。
-        const GLOBALS = ['acceptChecks', 'deployHint', 'gateTest'];
+        // acceptChecks/deployHint/gateTest/运行参数是**顶层全局**设置（记录里存的只是生效副本），
+        // 所以拿 next 比 —— 与工作区字段比会永远"不相等"，于是每次保存都白重启一次服务。
         const changed = ['trigger', 'auto', 'autoRef', 'autoArch', 'wslRepo'].filter((f) => String(rec[f]) !== String(w[f]))
           .concat(GLOBALS.filter((f) => String(rec[f]) !== String(next[f])));
         Object.assign(rec, w);
@@ -187,7 +194,7 @@ export function apply(ctx, config = {}) {
         }
         continue;
       }
-      const fresh = { ...w, acceptChecks: next.acceptChecks, deployHint: next.deployHint, gateTest: next.gateTest, handle: undefined, lastError: '' };
+      const fresh = { ...w, ...globalsOf(next), handle: undefined, lastError: '' };
       registry.set(k, fresh);
       ensure(fresh);
     }
