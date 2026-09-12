@@ -873,7 +873,9 @@ function shutdown(sig) {
 // --- 页面 -----------------------------------------------------------------
 const PAGE = `<!doctype html><meta charset="utf-8"><title>WSL 构建代理</title>
 <style>
-body{background:#0b1526;color:#e2e8f0;font:13px/1.55 ui-monospace,Consolas,monospace;margin:0;padding:12px}
+body{background:#0b1526;color:#e2e8f0;font:13px/1.55 ui-monospace,Consolas,monospace;margin:0;padding:12px;box-sizing:border-box;height:100vh;display:flex;flex-direction:column;overflow:hidden}
+/* 整页不再出现右侧滚动条：页面高度恒等于视口，卡片区自己滚 */
+.scroller{flex:1 1 auto;min-height:0;overflow:auto;overscroll-behavior:contain;padding-right:4px}
 h3{margin:0 0 6px}.card{background:#0f1c31;border:1px solid #1e293b;border-radius:8px;padding:10px;margin-bottom:10px}
 button{background:#1e293b;color:#e2e8f0;border:1px solid #334155;border-radius:6px;padding:6px 10px;margin:0 6px 6px 0;cursor:pointer}
 button:hover{background:#273449}button:disabled{opacity:.5;cursor:not-allowed}
@@ -928,6 +930,7 @@ button.busy:disabled{opacity:1}
 <button id="retry" type="button">重试上一次</button>
 <button id="clr" type="button">清屏</button>
 </div>
+<div class="scroller">
 <div class="card"><b>产物（WSL dist/）</b> <span class="muted" id="artHint"></span>
 <div class="scroll h5"><table id="arts"><thead><tr><th>文件</th><th>大小</th><th>时间</th><th>commit</th><th>已拉回</th><th></th></tr></thead><tbody></tbody></table></div></div>
 <div class="card"><b>当前任务错误</b> <span class="muted" id="curMeta">（空闲）</span>
@@ -947,6 +950,7 @@ button.busy:disabled{opacity:1}
 <div class="muted" id="errsMeta">（无）</div>
 <div id="errs" class="errs ten"></div></div>
 <div id="log"></div>
+</div>
 <script>
 const token = new URLSearchParams(location.search).get('token') || '';
 const $ = (id) => document.getElementById(id);
@@ -1064,7 +1068,9 @@ function cmtRow(c) {
   const st = c.status === 'pass' ? '<span class="badge pass">PASS</span>'
     : c.status === 'fail' ? '<span class="badge fail">FAIL</span>'
     : c.status === 'stopped' ? '<span class="badge b-stopped">已停止</span>'
-    : '<span class="badge b-timeout">' + (c.status === 'running' ? '运行中' : '未跑') + '</span>';
+    // 「未跑」太含糊：产物是按文件名里的 sha 挂上来的，门禁可能压根没在这个 sha 上跑过，
+    // 并排显示就会被读成「先 build 没门禁」。这里把两种来路分开说清楚。
+    : '<span class="badge b-timeout">' + (c.status === 'running' ? '运行中' : (c.pushed ? '已推送·未门禁' : '未门禁')) + '</span>';
   tr.innerHTML = '<td>' + esc(c.sha) + '</td><td>' + st + '</td>'
     + '<td><span class="badge b-' + esc(c.errorKind || 'other') + '">' + esc(c.errorKind || 'none') + '</span></td>'
     + '<td class="' + (c.errorCount ? 'e' : 'muted') + '">' + c.errorCount + '</td>'
