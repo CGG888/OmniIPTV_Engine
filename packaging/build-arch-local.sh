@@ -46,9 +46,12 @@ if [ "$TRIPLE" = "x86_64-unknown-linux-musl" ] && [ "$(uname -m)" = "x86_64" ]; 
     # `x86_64-linux-musl-gcc` 这个名字找编译器，所以两个名字都指向它（见引导脚本）。
     export CC_x86_64_unknown_linux_musl="$MUSL_CC"
     export CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_LINKER="$MUSL_CC"
-    # musl-gcc 默认是**动态**链接（产物带 /lib/ld-musl-x86_64.so.1 解释器，
-    # 直接丢到 OpenWrt 上跑不了）；crt-static + 显式 -static 保证纯静态。
-    export RUSTFLAGS="${RUSTFLAGS:-} -C target-feature=+crt-static -C link-arg=-static"
+    # **只加 crt-static**：rustc 对 musl 目标默认 `-static-pie`，配合自带 crt 产出
+    # 自包含二进制（INTERP/NEEDED 都是 0）。实测**不能**再加 `-static` 或
+    # `-no-pie`（编出来启动即段错误），也不能用 Ubuntu 20.04 自带的 musl 1.1.24
+    # （与 Rust 1.98 的 musl std 不兼容，同样段错误）——见
+    # `packaging/bootstrap-musl-x86_64.sh`。
+    export RUSTFLAGS="${RUSTFLAGS:-} -C target-feature=+crt-static"
     OUT_DIR="${OUT_DIR:-$PWD/dist}"
     export OUT_DIR
     echo "==> 编译 $ARCH（$TRIPLE，宿主 musl 直连：$MUSL_CC）"
