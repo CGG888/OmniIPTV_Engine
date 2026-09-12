@@ -98,7 +98,8 @@ dsh plugin --profile web install
 | 接口 | 语义 | 说明 |
 |---|---|---|
 | `/status` | **每次现取**（不缓存） | 门禁决策依赖"刚 commit 完立刻看到 HEAD"；省时间靠"不逐行 fork git"，不靠缓存状态 |
-| `/artifacts` | TTL 内回快照；并发**共用同一次** WSL 刷新；`&force=1` 强制现列 | 回包带 `at`/`ageMs`/`cached`/`refreshing`；远端保留策略的删包动作改成**异步**（过去 `execFileSync` 会堵事件循环） |
+| `/artifacts` | TTL 内回快照；**同一拍**的并发请求共用同一次 WSL 刷新；晚到的 `&force=1` 会在在飞的那次落地后**再补一次**（保证看到"我请求之后"的改动）；`&force=1` 还会等远端保留策略的删包完成 | 回包带 `at`/`ageMs`/`cached`/`refreshing`；远端清理的删包走异步 `wslSpawn`（过去 `execFileSync` 会堵事件循环） |
+| `/pull` | 流式异步（`.part` → rename） | 过去 `execFileSync(cat)` 同步读几 MB，正好发生在"刚出包、面板正在刷"的时刻 |
 | `/health` | **先回旧值 + 后台刷新**（`&force=1` 才等新鲜的） | 回包带 `ageMs`/`stale`/`refreshing`；build 前的磁盘硬闸另用便宜的 `df` **现测**（不再只看几小时前的缓存） |
 | `/doctor`、`/net` | 显式动作，走 60s 缓存 | 面板按钮/设置页触发，不需要"永远最新" |
 
@@ -281,7 +282,9 @@ git config core.hooksPath .githooks
 | `POST /shutdown` | **优雅退出**（token 保护）：插件「停止服务」先调它（结束进程组 / 落盘 / **释放锁**），超时才硬杀 —— Windows 上 `process.kill` 只有 TerminateProcess，直接杀会让 agent 的收尾逻辑永远不执行 |
 | `GET  /gh-log?run=<id>` | **由本地 WSL 侧**拉取该 GitHub run 的日志报告（job/step 结论 + 关键错误行 + 尾部），`&tail=<n>` 调尾部行数、`&save=0` 不落盘 |
 | `GET  /gh-log?sha=<sha>` | 按提交定位：自动挑该提交的 run（**优先失败的**）；没有 run 时返回可读说明（日常 push 不触发 workflow） |
-| `GET  /artifacts` | 产物列表（`&force=1` 强制现列）：**TTL 内直接回快照**、并发请求共用同一次 WSL 刷新；回包带 `at`/`ageMs`/`cached`/`refreshing`；"远端只保留最近 N 个"的删包动作**异步**执行（不再堵事件循环） |
+| `GET  /artifacts` | 产物列表（`&force=1` 强制现列）：**TTL 内直接回快照**、同一拍的并发请求共用同一次 WSL 刷新；回包带 `at`/`ageMs`/`cached`/`refreshing`。"远端只保留最近 N 个"的删包动作**异步**执行，且 **`&force=1` 会等它删完**（否则会看到"列表说删了、盘上还在"） |
+| `POST /pull` | `{name?}` 把产物**流式**拉回本地（`cat` → `<名字>.part` → rename，半截文件不会被当成"已拉回"；大小不符就不认）。过去是 `execFileSync(cat, maxBuffer:1GiB)` —— 每个包几 MB 会按住事件循环 |
+| `POST /artifact-delete` | `{name\|names, scope:local\|remote\|both}` **先整份校验再动手**（名单里有非法名就 400，绝不"删掉前两个再报错"）；远端删除**一批一次** WSL 调用 |
 | `GET  /health` | **磁盘守护**：WSL 根分区余量 + `target`/`dist`/rustup 占用 + 阈值 + 建议；**先回旧值再后台刷新**（回包带 `ageMs`/`stale`/`refreshing`，`&force=1` 才等新鲜的 `du`）。根分区不足时 **build 会拒绝启动**（判定用**现测的 `df`**，不吃老缓存）；`&plain=1` 纯文本 |
 | `GET  /doctor` | **环境自检**：WSL/rustc/工具链 pin/clippy·rustfmt/交叉 target/zig/cargo-zigbuild/musl 包装/zstd/OpenWrt SDK/并发上限/远端/token/陈旧树 + **GitHub 通道**（`gh-access` 按 mode 判是否必须有可用通道；`gh-proxy`/`gh-mirror` 在对应模式下才作硬判）；失败项带可复制 hint；`&plain=1` 纯文本 |
 | `GET  /net` | **GitHub 通道现场实测**：三条通道（直连/本地代理/镜像）各打一枪 + `&nodes=1` 逐个实测候选镜像节点，给出耗时表、最快的节点、以及直连不通时给 git 用的 `gitProxyArgs`；`&plain=1` 纯文本、`&force=1` 绕过 60s 缓存。结果同时进 `/status.net` 供面板显示 |
@@ -389,4 +392,4 @@ GitHub 的日志接口返回 zip（且匿名请求 403），agent 用 credential
 
 > 面板里「触发方式」的 ①/②/③ 就是对应这三种用法；上表把机制名换成了流程名，避免歧义。
 
-> 最后更新：2026-09-13 02:55
+> 最后更新：2026-09-13 03:30

@@ -311,7 +311,18 @@ export function apply(ctx, config = {}) {
       const rec = find(body.key);
       if (!rec) return sendJson(res, 404, { ok: false, error: `未知工作区：${body.key}` });
       if (route === '/stop') return sendJson(res, 200, { ok: true, workspace: await stop(rec) });
-      if (route === '/restart') { await stop(rec); await new Promise((r) => setTimeout(r, 500)); }
+      if (route === '/restart') {
+        await stop(rec);
+        // ★ 不能只 sleep 500ms 就起新的（审计 P3）：旧进程可能还没释放**端口与锁**，`ensure()` 会
+        //   读到"上一个 pid 还活着"的锁 → 要么起不来，要么被顶到别的端口（面板显示的端口就变了）。
+        //   这里等到锁真的释放（pid 不在了），最多等 5s，再起。
+        const t0 = Date.now();
+        while (Date.now() - t0 < 5000) {
+          const l = readLock(rec.root);
+          if (!l || !pidAlive(l.pid)) break;
+          await new Promise((r) => setTimeout(r, 150));
+        }
+      }
       return sendJson(res, 200, { ok: true, workspace: ensure(rec) });
     }
 

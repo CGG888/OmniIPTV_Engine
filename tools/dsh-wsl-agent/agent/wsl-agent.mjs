@@ -47,7 +47,7 @@ import { request as httpsRequest, Agent as HttpsAgent } from 'node:https';
 import { connect as netConnect } from 'node:net';
 import { connect as tlsConnect } from 'node:tls';
 import { randomBytes } from 'node:crypto';
-import { appendFileSync, existsSync, mkdirSync, readFileSync, readdirSync, renameSync, rmSync, statfsSync, statSync, writeFileSync } from 'node:fs';
+import { appendFileSync, createWriteStream, existsSync, mkdirSync, readFileSync, readdirSync, renameSync, rmSync, statfsSync, statSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { userInfo, homedir } from 'node:os';
 import { inflateRawSync } from 'node:zlib';
@@ -1732,14 +1732,18 @@ function runAction(action, shellCmd, extraEnv = {}, opts = {}) {
     broadcastStatus();
     // 流水线在等这个任务结算（它拿到的 job 已经归档、状态已经写进 commit 记录）
     live.doneResolve?.(job);
-    if (action === 'pull') pullArtifacts(false);
+    if (action === 'pull') pullArtifacts(false).catch(() => { /* 失败已记日志 */ });
     else refreshArtifacts().then(() => {
       settleAcceptance(job);
       // 出包成功后**自动拉回**：产物默认就落在本地拉回目录，人不必再点一次按钮
       // （只拷新包/变了的包 —— 已存在且大小一致的直接跳过，所以不会重复搬 MB 级文件）。
       if (job.exitCode === 0 && artifacts.length) {
-        const r = pullArtifacts(false);
-        if (r.copied) push(`[产物] 自动拉回 ${r.copied} 个 → ${PULL_DIR}`, 'ok');
+        // ★ 不再等它（拉回是流式异步的）：写 `<名字>.part` → rename，半截文件不会被当成"已拉回"。
+        pullArtifacts(false).then((r) => {
+          if (r.copied) push(`[产物] 自动拉回 ${r.copied} 个 → ${PULL_DIR}`, 'ok');
+          saveState();
+          broadcastStatus();
+        }).catch(() => {});
       }
       saveState();
       broadcastStatus();
@@ -2093,14 +2097,27 @@ function refreshArtifacts() {
  *  没有 TTL 就是"每问一次等一次"，没有去重就是"同时问几次就排几次 WSL 调用"。 */
 let artifactsAt = 0;
 let artifactsInflight = null;
+let artifactsInflightStart = 0; // 在飞那次刷新的**开始时刻**（判"它是否覆盖了本次请求"用）
 const ARTIFACTS_TTL_MS = numOf('--artifacts-ttl', process.env.WSL_AGENT_ARTIFACTS_TTL || 4000);
+/** 同一"拍"的判定窗口：多个 `force=1` 在这段时间内到达视为**一次误触/并发点击**，共用同一次刷新。
+ *  晚于它的强制请求（用户真的又点了一次、或脚本在改动远端后又问一次）才另起一次 —— 见下面的生成守卫。 */
+const ARTIFACTS_FORCE_JOIN_MS = numOf('--artifacts-join-ms', process.env.WSL_AGENT_ARTIFACTS_JOIN_MS || 25);
 function refreshArtifactsCoalesced(force = false) {
-  if (!force && artifactsAt && Date.now() - artifactsAt < ARTIFACTS_TTL_MS) return Promise.resolve(artifacts);
-  if (artifactsInflight) return artifactsInflight;
-  artifactsInflight = refreshArtifacts()
-    .catch(() => artifacts)
-    .finally(() => { artifactsInflight = null; });
-  return artifactsInflight;
+  const startedAt = Date.now();
+  if (!force && artifactsAt && startedAt - artifactsAt < ARTIFACTS_TTL_MS) return Promise.resolve(artifacts);
+  const start = () => {
+    artifactsInflightStart = Date.now();
+    artifactsInflight = refreshArtifacts().catch(() => artifacts).finally(() => { artifactsInflight = null; });
+    return artifactsInflight;
+  };
+  if (artifactsInflight) {
+    // 普通请求、以及"同一拍"的强制请求：共用这一次。
+    if (!force || startedAt - artifactsInflightStart <= ARTIFACTS_FORCE_JOIN_MS) return artifactsInflight;
+    // 生成守卫（审计 W6）：在飞的这次**早于**本次请求 → 它列出的可能是"我这次请求发起之前"的状态
+    // （刚放进去/刚删掉的包看不见）。等它落地后**再补一次**，拿到覆盖本次请求的快照。
+    return artifactsInflight.then(() => (artifactsInflight ? artifactsInflight : start()));
+  }
+  return start();
 }
 
 /** 删除动作**异步**（过去是 `execFileSync`）：一次 WSL 冷启动 + `rm` 会把这一个同步调用
@@ -2131,27 +2148,39 @@ function pruneRemoteArtifacts() {
   return drop;
 }
 
-/** 删远端 dist/ 里的产物（面板「删除 → 远端」用）。返回删掉的名字。 */
+/** 删远端 dist/ 里的产物（面板「删除 → 远端」用）。返回删掉的名字（Promise）。
+ *  ★ **一次 WSL 调用删一批**：过去是"每个名字一次 `execFileSync`" —— 删 5 个包 = 5 次同步 WSL
+ *  冷启动（每次 ~200ms 起），事件循环被堵住好几秒，正是这批修复要消灭的形态。
+ *  名字先过白名单，再整体拼进 `rm -f --`（绝不把原始输入直接拼进命令）。 */
 function deleteRemoteArtifacts(names) {
-  const ok = [];
-  for (const raw of names) {
-    const n = String(raw || '').replace(/"/g, '');
-    if (!/^[A-Za-z0-9._-]+\.tar\.gz$/.test(n)) continue;
-    try {
-      execFileSync(WSL_EXE, ['-d', DISTRO, '-e', 'bash', '-lc', `cd "$HOME/${WSL_HOME_REPO}/dist" 2>/dev/null && rm -f -- "${n}"`], { encoding: 'utf8' });
-      ok.push(n);
-      push(`已删除远端产物：~/${WSL_HOME_REPO}/dist/${n}`, 'ok');
-    } catch (err) {
-      push(`删除远端产物失败 ${n}：${String(err.message).split('\n')[0]}`, 'error');
-    }
-  }
-  return ok;
+  const ok = names.map((raw) => String(raw || '').replace(/"/g, ''))
+    .filter((n) => /^[A-Za-z0-9._-]+\.tar\.gz$/.test(n));
+  if (!ok.length) return Promise.resolve([]);
+  const list = ok.map((n) => `"${n}"`).join(' ');
+  return new Promise((resolve) => {
+    const child = wslSpawn(`cd "$HOME/${WSL_HOME_REPO}/dist" 2>/dev/null && rm -f -- ${list}`);
+    let err = '';
+    child.stderr.on('data', (b) => (err += String(b)));
+    child.on('close', (code) => {
+      if (code === 0) {
+        for (const n of ok) push(`已删除远端产物：~/${WSL_HOME_REPO}/dist/${n}`, 'ok');
+        resolve(ok);
+      } else {
+        push(`删除远端产物失败（exit=${code}）：${String(err).trim().split('\n')[0] || '（无输出）'}`, 'error');
+        resolve([]);
+      }
+    });
+    child.on('error', () => { push('删除远端产物失败：WSL 调用失败', 'error'); resolve([]); });
+  });
 }
 
-/** 把 dist/*.tar.gz 拷回 Windows（走 wsl cat → 本地文件，兼容 WSL1）。
+/** 把 dist/*.tar.gz 拷回 Windows（走 wsl cat → 本地文件，兼容 WSL1）。**返回 Promise**。
  *  ★ 已存在且**大小一致**的跳过：这样"每次出包自动拉回"就只拷新包/变了的包，
- *  不会每轮把几 MB 全量重拷一遍（原来每次都全量）。`only` 给单个产物名时只拉那一个。 */
-function pullArtifacts(announce = true, only = '') {
+ *  不会每轮把几 MB 全量重拷一遍（原来每次都全量）。
+ *  ★ 改成**流式异步**（过去是 `execFileSync(cat, {maxBuffer: 1GiB})`）：每个包几 MB，
+ *  同步读会把事件循环按住数百毫秒～数秒（拉回又正好发生在"刚出包、面板正在刷"的时刻）。
+ *  先写 `<名字>.part` 再 rename —— 半截文件不会被当成"已拉回"。`only` 给单名时只拉那一个。 */
+async function pullArtifacts(announce = true, only = '') {
   const want = artifacts.filter((a) => !only || a.name === only);
   if (!want.length) {
     if (announce) push(only ? `产物列表里没有 ${only}` : '没有可拉回的产物（dist/ 为空）', 'warn');
@@ -2165,20 +2194,32 @@ function pullArtifacts(announce = true, only = '') {
     const target = join(PULL_DIR, a.name);
     // 已经拉过且大小一致 → 跳过（面板的"已拉回"判定用的是同一条规则）
     try { if (existsSync(target) && statSync(target).size === Number(a.size)) { skipped += 1; continue; } } catch { /* 读不到就当没拉过 */ }
-    try {
+    const tmp = `${target}.part`;
+    const res = await new Promise((resolve) => {
       // 必须经 shell 读文件：`wsl -e cat $HOME/...` **不会展开 $HOME**（-e 不经过 shell）
-      // → 之前一直"拉回失败"。这里用 bash -lc，由 bash 展开变量。
-      const data = execFileSync(WSL_EXE, ['-d', DISTRO, '-e', 'bash', '-lc', `cat "$HOME/${WSL_HOME_REPO}/dist/${wslName}"`], {
-        maxBuffer: 1 << 30,
+      const child = wslSpawn(`cat "$HOME/${WSL_HOME_REPO}/dist/${wslName}"`);
+      const out = createWriteStream(tmp);
+      let bytes = 0;
+      let failed = null;
+      child.stdout.on('data', (b) => { bytes += b.length; });
+      child.stdout.pipe(out);
+      child.stderr.on('data', (b) => { failed = failed || String(b).trim().split('\n')[0]; });
+      out.on('error', (e) => { failed = failed || String(e.message); });
+      child.on('error', (e) => { failed = failed || String(e.message); });
+      child.on('close', (code) => {
+        out.end(() => {
+          if (code !== 0 || failed) { try { rmSync(tmp, { force: true }); } catch { /* 忽略 */ } return resolve({ ok: false, why: failed || `exit=${code}` }); }
+          try {
+            // 大小对不上就不认（半截/被截断）：宁可下次再拉
+            if (Number(a.size) && bytes !== Number(a.size)) { rmSync(tmp, { force: true }); return resolve({ ok: false, why: `大小不符（${bytes} != ${a.size}）` }); }
+            renameSync(tmp, target);
+            resolve({ ok: true, bytes });
+          } catch (e) { try { rmSync(tmp, { force: true }); } catch { /* 忽略 */ } resolve({ ok: false, why: String(e.message) }); }
+        });
       });
-      // 直接写 Buffer。**不要**再 `node -e … base64`：几 MB 的产物会撑爆
-      // Windows 32767 字符的命令行上限 → spawnSync ENAMETOOLONG（曾致 copied: 0）。
-      writeFileSync(target, data);
-      copied += 1;
-      push(`已拉回：${a.name} → ${target}`, 'ok');
-    } catch (err) {
-      push(`拉回失败 ${a.name}：${String(err.message).split('\n')[0]}`, 'error');
-    }
+    });
+    if (res.ok) { copied += 1; push(`已拉回：${a.name} → ${target}`, 'ok'); }
+    else push(`拉回失败 ${a.name}：${res.why}`, 'error');
   }
   if (announce) push(`拉回完成：新拷 ${copied} 个、跳过 ${skipped} 个（已存在且大小一致）`, copied || skipped ? 'ok' : 'warn');
   refreshArtifacts();
@@ -3648,9 +3689,11 @@ const server = createServer(async (req, res) => {
     }
     if (act === 'pull') {
       const only = String(payload.name || '');
-      await refreshArtifacts();
+      await refreshArtifactsCoalesced(true); // 强制现列（TTL 内也要看到刚放进去/刚删掉的）
       if (only && !artifacts.some((a) => a.name === only)) return json(404, { ok: false, error: `dist/ 里没有 ${only}` });
-      return json(200, pullArtifacts(true, only));
+      // ★ 必须 await：`pullArtifacts` 现在是异步流式（写 .part → rename），不 await 会把一个
+      //   Promise 序列化成 `{}` 回给面板（"拉了但没结果"）。
+      return json(200, await pullArtifacts(true, only));
     }
     // 打开产物所在的**本地**文件夹（定位到具体文件）。下载按钮改成它：产物默认已自动拉回本地，
     // 直接打开文件夹比再走一遍 HTTP 下载更贴近实际用法（右键复制/拖去做刷机）。
@@ -3668,18 +3711,21 @@ const server = createServer(async (req, res) => {
       const names = Array.isArray(payload.names) ? payload.names : [payload.name];
       const scope = ['local', 'remote', 'both'].includes(String(payload.scope)) ? String(payload.scope) : 'local';
       const list = names.map((n) => String(n || '')).filter(Boolean);
-      const doneLocal = [], missing = [], doneRemote = [];
+      // ★ **先校验再动手**（审计 R24）：过去是边删边校验 —— 第 3 个名字非法时前两个**已经删掉了**，
+      //   然后返回 400，调用方看到"失败"却已经被删了两个产物（不可逆）。现在一次性校验完再执行。
+      const bad = list.filter((n) => scope !== 'remote' ? !localArtifactPath(n) : !/^[A-Za-z0-9._-]+\.tar\.gz$/.test(n));
+      if (bad.length) return json(400, { ok: false, error: `产物名非法：${bad.join('、')}` });
+      const doneLocal = [], missing = [];
       if (scope !== 'remote') {
         for (const raw of list) {
           const p = localArtifactPath(raw);
-          if (!p) return json(400, { ok: false, error: `产物名非法：${raw}` });
           if (!existsSync(p)) { missing.push(raw); continue; }
           try { rmSync(p, { force: true }); doneLocal.push(raw); push(`已删除本地产物：${p}`, 'ok'); }
           catch (err) { return json(500, { ok: false, error: `删除失败 ${raw}：${String(err.message).split('\n')[0]}` }); }
         }
       }
-      if (scope !== 'local') doneRemote.push(...deleteRemoteArtifacts(list));
-      await refreshArtifacts();
+      const doneRemote = scope !== 'local' ? await deleteRemoteArtifacts(list) : [];
+      await refreshArtifactsCoalesced(true);
       broadcastStatus();
       return json(200, { ok: true, scope, deleted: doneLocal, deletedRemote: doneRemote, missing });
     }
