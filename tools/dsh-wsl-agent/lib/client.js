@@ -283,6 +283,8 @@ window.__ModuleLoader__.load({
       { key: 'keepArtifacts', flag: '--keep-artifacts', def: 5, min: 0, max: 50, label: '远端产物保留（个）', help: 'WSL 侧 dist/ 保留几个包（0 = 不清理）。' },
       { key: 'jobTimeoutSec', flag: '--job-timeout', def: 1800, min: 60, max: 86400, label: '单任务超时（秒）', help: '一个任务最长跑多久（默认 1800 = 30 分钟）。' },
       { key: 'idleTimeoutSec', flag: '--idle-timeout', def: 600, min: 30, max: 86400, label: '无输出超时（秒）', help: '多久没输出就判定卡死（默认 600 = 10 分钟）。' },
+      { key: 'sizeBudgetBytes', flag: '--size-budget-bytes', def: 11534336, min: 1048576, max: 268435456, label: '体积预算（字节）', help: '二进制超限即把 build 阶段判红（默认 11 MiB，与 CI 同尺）。' },
+      { key: 'keepGhLogs', flag: '--keep-gh-logs', def: 10, min: 0, max: 100, label: 'CI 日志保留（个）', help: '.tmp/gh-logs/ 保留几个 run（默认 10）。' },
     ];
     const TUNING_FIELDS = TUNING_FALLBACK;
     const tuningOf = (cfg) => {
@@ -417,6 +419,16 @@ window.__ModuleLoader__.load({
                 (v) => patch({ [f.key]: v === '' ? '' : Number(v) }), String(f.def), 110),
               React.createElement('div', { style: { color: '#64748b', margin: '-2px 0 6px 132px' } },
                 f.help + '　·　范围 ' + f.min + '–' + f.max + '，越界会被夹回（旗标 ' + f.flag + '）'))),
+            check('允许局域网控制（默认关：控制类路由只允许本机 127.0.0.1）', cfg.allowLanControl === true,
+              (v) => patch({ allowLanControl: v })),
+            React.createElement('div', { style: { color: '#64748b', margin: '0 0 8px 132px' } },
+              '关着时：局域网只能**看**（工作区列表 / 设置只读），不能保存设置、起停服务、读 agent 状态、拉 CI 日志 —— '
+              + '因为 dsh web 监听 0.0.0.0 而插件路由本身没有身份概念（只有 Host/Origin 围栏），'
+              + '打开它等于把本机的构建与验收权限交给整个局域网。'),
+            cfg.wslRepoInvalid ? React.createElement('div', { style: { color: '#fca5a5', margin: '6px 0' } },
+              '⚠ wslRepo 含非法字符，已拒绝启动服务（只允许字母数字与 . _ -，且不能含 ..）：改正后保存即可') : null,
+            cfg.rejectedWorkspaces ? React.createElement('div', { style: { color: '#fca5a5', margin: '6px 0' } },
+              '⚠ 有 ' + cfg.rejectedWorkspaces + ' 个工作区因路径含引号/换行被拒绝（像是注入尝试或粘贴事故），未写入配置') : null,
             React.createElement('div', { style: { color: '#94a3b8', marginTop: 10 } }, '工作区'),
             (cfg.workspaces || []).map((w, i) => React.createElement('div', { key: i, style: { display: 'flex', gap: 6, alignItems: 'center', margin: '4px 0' } },
               React.createElement('input', { value: w.name || '', placeholder: '名称', onChange: (e) => patchWs(i, { name: e.target.value }),

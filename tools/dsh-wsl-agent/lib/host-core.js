@@ -130,6 +130,41 @@ export function checkTrust(req, trustedHosts = []) {
   return { ok: true };
 }
 
+/** 请求是否来自本机回环。**控制类路由（改配置/起停服务/读 agent 内部状态）据此收紧**：
+ *  部署会把局域网 authority 写进 `trustedHosts`（那是给"看面板"用的），而 `dsh web` 监听 0.0.0.0、
+ *  框架鉴权只覆盖 `/api` —— 于是插件路由在局域网里是**无凭据可达**的（安全审计 A1/A2/B6：
+ *  可起停构建、删产物、代签实体机验收、读到带 token 的 URL）。围栏本身不是鉴权层，所以这里加一条：
+ *  **默认只允许回环调用控制类路由**，要局域网控制必须显式打开 `allowLanControl`（默认 false）。 */
+export function isLoopback(req) {
+  const a = String(req?.socket?.remoteAddress || '');
+  return a === '127.0.0.1' || a === '::1' || a === '::ffff:127.0.0.1';
+}
+/** 控制类路由的准入判定。返回 `{ok, reason?}`。 */
+export function controlAccess(req, cfg = {}) {
+  if (isLoopback(req)) return { ok: true };
+  if (cfg.allowLanControl === true) return { ok: true, lan: true };
+  return {
+    ok: false,
+    reason: '控制类路由默认只允许本机（127.0.0.1）调用。确实要允许局域网控制构建代理：'
+      + '在设置里打开「允许局域网控制」（allowLanControl）—— 那等于把本机构建权限交给整个局域网，风险自负',
+  };
+}
+
+/** **安全校验：会被拼进 WSL 命令行 / 用作目录名的字符串**。
+ *  `wslRepo` 是 `$HOME/<wslRepo>` 里的一段目录名，`repoRoot` 会经 winPathToWsl 拼进 `tar -C "…"`。
+ *  命令注入正是从这两个字段进来的（审计 A1/R1：`wslRepo: "x$(…)"` 在双引号里照样展开），
+ *  所以这里在**归一化阶段就掐死**：不合法的值一律落回安全默认，并置 `*Invalid` 标记让 readiness 明确拒绝启动。 */
+export const WSL_REPO_RE = /^[A-Za-z0-9._-]+$/;
+export const isSafeWslRepo = (v) => WSL_REPO_RE.test(String(v || '')) && !String(v).includes('..');
+/** Windows 路径：正常路径允许空格、括号、`$`（"Program Files (x86)" 都合法），所以这里只拒
+ *  **引号/换行/控制字符**（`"` 本来就是 Windows 文件名的非法字符，`'` 会破坏单引号引用）——
+ *  其余字符由 agent 侧的**单引号引用**兜住。 */
+export const isSafeRepoRoot = (v) => {
+  const s = String(v || '');
+  if (!s) return false;
+  return !/[\r\n\0'"]/.test(s);
+};
+
 // --- 子进程规格 ------------------------------------------------------------
 /** 实体机验收的默认清单与部署提示（可在面板设置里改）。
  *  清单里每一项都必须勾上才允许"验收通过"；不适用的项目就从清单里删掉。 */
@@ -150,6 +185,8 @@ export const TUNING = {
   keepArtifacts: { flag: '--keep-artifacts', def: 5, min: 0, max: 50, label: '远端产物保留（个）', help: 'WSL 侧 dist/ 按时间保留几个包，超出的自动删（0 = 不删，小心占满磁盘）。本地拉回目录不受影响。' },
   jobTimeoutSec: { flag: '--job-timeout', def: 1800, min: 60, max: 86400, label: '单任务超时（秒）', help: '一个任务最长跑多久，超时即终止（默认 1800 = 30 分钟）。整条门禁流水线按轮计时，慢机器可上调。' },
   idleTimeoutSec: { flag: '--idle-timeout', def: 600, min: 30, max: 86400, label: '无输出超时（秒）', help: '多久没有输出就判定卡死并终止（默认 600 = 10 分钟）。卡在等网络/等 target 锁时靠它先响。' },
+  sizeBudgetBytes: { flag: '--size-budget-bytes', def: 11534336, min: 1048576, max: 268435456, label: '体积预算（字节）', help: '二进制体积上限，超了就把该 build 阶段判红（默认 11534336 = 11 MiB，与 CI 的 release.yml 同一把尺子）。0 = 关闭这个守护。' },
+  keepGhLogs: { flag: '--keep-gh-logs', def: 10, min: 0, max: 100, label: 'CI 日志保留（个 run）', help: '`.tmp/gh-logs/` 按时间保留几个 run 的原始日志（默认 10；0 = 不清理、会无界增长）。' },
 };
 export const TUNING_KEYS = Object.keys(TUNING);
 /** 越界/写错一律 clamp 回范围（写错也不抛错）——设置页填错东西不该把插件带崩。 */
@@ -208,6 +245,11 @@ export function proxyTarget(repoRoot) {
 export function workspaceReadiness(repoRoot) {
   const { script, token } = agentPaths(repoRoot);
   const src = agentScriptOf(repoRoot);
+  // 纵深防御：路径会被拼进 WSL 命令行。**先判危险字符再判存在性** —— 否则"路径不存在"会先返回，
+  // 危险输入就被掩盖成"目录不存在"了（fail-closed 的顺序很重要）。
+  if (!isSafeRepoRoot(repoRoot)) {
+    return { ok: false, reason: '工作区路径含引号或换行等危险字符，拒绝托管（像是注入尝试或粘贴事故）' };
+  }
   if (!existsSync(repoRoot)) return { ok: false, reason: `工作区目录不存在：${repoRoot}` };
   if (src.source === 'missing' || !existsSync(script)) {
     return { ok: false, reason: `找不到 agent 脚本（包内的 ${BUNDLED_AGENT} 与工作区的 ${legacyAgentOf(repoRoot)} 都不存在；插件可能装坏了，重装一次）` };
@@ -288,6 +330,11 @@ export function normalizeConfig(raw, defaults = {}) {
     nodePath: String(defaults.nodePath || process.execPath),
     trustedHosts: Array.isArray(defaults.trustedHosts) ? [...defaults.trustedHosts] : [],
     workspaces: Array.isArray(defaults.workspaces) ? [...defaults.workspaces] : [],
+    // 控制类路由是否允许局域网调用（默认**不允许**；见 controlAccess 的说明）
+    allowLanControl: defaults.allowLanControl === true,
+    // 不合法输入的**留痕**：归一化会把坏值换成安全默认，但 readiness 要据此明确拒绝启动，
+    // 而不是"悄悄改成一个能跑的值"（那样注入尝试会被静默吞掉，用户永远不知道自己被改过配置）
+    wslRepoInvalid: false,
     configVersion: CONFIG_VERSION,
   };
   // 可调运行参数：默认取 TUNING 里的 def（defaults 给过就尊重，且一律 clamp 进范围）
@@ -295,7 +342,12 @@ export function normalizeConfig(raw, defaults = {}) {
   if (!raw || typeof raw !== 'object') return out;
 
   const str = (v) => (typeof v === 'string' ? v.trim() : '');
-  if (str(raw.wslRepo)) out.wslRepo = str(raw.wslRepo);
+  // ★ 会被拼进 WSL 命令行的字段**必须过白名单**：不合法就落回默认 + 打标记（readiness 会拒绝启动）。
+  if (str(raw.wslRepo)) {
+    if (isSafeWslRepo(str(raw.wslRepo))) out.wslRepo = str(raw.wslRepo);
+    else out.wslRepoInvalid = true;
+  }
+  if (typeof raw.allowLanControl === 'boolean') out.allowLanControl = raw.allowLanControl;
   if (typeof raw.auto === 'boolean') out.auto = raw.auto;
   if (['push', 'commit', 'manual'].includes(raw.trigger)) out.trigger = raw.trigger;
   if (str(raw.autoRef)) out.autoRef = str(raw.autoRef);
@@ -316,15 +368,20 @@ export function normalizeConfig(raw, defaults = {}) {
   // 好让调用方（面板保存）能被明确拒绝，而不是被悄悄替换成默认值。
   const list = Array.isArray(raw.workspaces) ? raw.workspaces : out.workspaces;
   out.workspaces = list
-    .filter((w) => w && typeof w === 'object' && str(w.root))
+    .filter((w) => w && typeof w === 'object' && str(w.root) && isSafeRepoRoot(str(w.root)))
     .map((w) => ({
       name: str(w.name) || str(w.root),
       root: str(w.root),
-      wslRepo: str(w.wslRepo) || out.wslRepo,
+      // 工作区级 wslRepo 同样过白名单：它是 `$HOME/<wslRepo>` 的一段目录名
+      wslRepo: isSafeWslRepo(str(w.wslRepo)) ? str(w.wslRepo) : out.wslRepo,
       auto: typeof w.auto === 'boolean' ? w.auto : out.auto,
       trigger: ['push', 'commit', 'manual'].includes(w.trigger) ? w.trigger : out.trigger,
       autoRef: str(w.autoRef) || out.autoRef,
       autoArch: normalizeArchs(typeof w.autoArch === 'string' ? w.autoArch : out.autoArch),
     }));
+  // 被拒的工作区**不能静默丢掉**：列表空掉的话调用方会以为"你删了工作区"，
+  // 而真实原因是路径里带了引号/换行（几乎只可能是注入尝试或粘贴事故）。
+  const rejected = list.filter((w) => w && typeof w === 'object' && str(w.root) && !isSafeRepoRoot(str(w.root))).length;
+  if (rejected) out.rejectedWorkspaces = rejected;
   return out;
 }

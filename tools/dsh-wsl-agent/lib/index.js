@@ -19,7 +19,7 @@ import { homedir } from 'node:os';
 import { join } from 'node:path';
 import {
   workspaceKey, derivePort, agentPaths, readLock, pidAlive, checkTrust, spawnSpec, TUNING, TUNING_KEYS,
-  agentScriptOf, BUNDLED_AGENT,
+  agentScriptOf, BUNDLED_AGENT, controlAccess,
   configFileOf, readJsonFile, writeJsonFile, normalizeConfig, migrateConfig, CONFIG_VERSION,
   DEFAULT_ACCEPT_CHECKS, DEFAULT_DEPLOY_HINT,
   ensureToken, workspaceReadiness,
@@ -59,6 +59,10 @@ export function apply(ctx, config = {}) {
   const publicConfig = () => ({
     wslRepo: cfg.wslRepo, auto: cfg.auto, trigger: cfg.trigger, autoRef: cfg.autoRef, autoArch: cfg.autoArch,
     trustedHosts: cfg.trustedHosts, workspaces: cfg.workspaces, path: configPath,
+    // 控制类路由的局域网开关（默认关）+ 非法配置留痕，供设置页显示
+    allowLanControl: cfg.allowLanControl === true,
+    wslRepoInvalid: cfg.wslRepoInvalid === true,
+    rejectedWorkspaces: cfg.rejectedWorkspaces || 0,
     // 顶层全局策略（验收清单/部署提示/test 策略 + 可调运行参数）一起下发，设置页据此渲染
     ...globalsOf(cfg),
     // 每个参数的旗标/默认/范围/文案由 host-core 的 TUNING 提供，设置页不必再抄一遍
@@ -102,6 +106,13 @@ export function apply(ctx, config = {}) {
   function ensure(rec) {
     const key = workspaceKey(rec.root);
     if (rec.handle) return statusOf(rec);
+    // ★ 非法配置**明确拒绝启动**（normalizeConfig 已经把坏值换成安全默认并打标记）：
+    // 静默用一个"能跑的值"等于把注入尝试吞掉，用户永远不知道自己被改过配置。
+    if (cfg.wslRepoInvalid) {
+      rec.lastError = 'wslRepo 含非法字符（只允许字母数字与 . _ -，且不能含 ..）：已拒绝启动，请在设置里改正';
+      warn(`${rec.name}：${rec.lastError}`);
+      return statusOf(rec);
+    }
     const lock = readLock(rec.root);
     if (lock && pidAlive(lock.pid)) {
       warn(`${rec.name}：已有实例在跑（pid ${lock.pid}，端口 ${lock.port}），本插件不重复派生`);
@@ -144,13 +155,40 @@ export function apply(ctx, config = {}) {
     rec.dispose?.();
     const h = rec.handle;
     rec.handle = undefined;
-    if (h) { try { h.terminate(); await h.waitForExit(); } catch (err) { warn(`${rec.name}：停止时出错 ${err?.message || err}`); } }
-    // 不是自己托管的实例（例如你手动跑的）也要能停
+    // ★ 先**优雅停**（agent 自己清进程组 / 落盘 / 释放锁），失败再硬杀。
+    // Windows 上 process.kill 的 signal 被忽略、一律 TerminateProcess ⇒ 直接杀等于让 agent 的
+    // shutdown() 永不执行：孤儿 cargo 占着 target 锁、锁文件残留、最后一条任务不落盘（审计 A3/P1）。
+    const graceful = await gracefulShutdown(rec).catch(() => false);
+    if (h) {
+      try { h.terminate(); await h.waitForExit(); }
+      catch (err) { warn(`${rec.name}：停止时出错 ${err?.message || err}`); }
+    }
+    // 不是自己托管的实例（例如你手动跑的）也要能停；优雅停成功的就别再发信号了
     const lock = readLock(rec.root);
-    if (lock && pidAlive(lock.pid)) {
+    if (!graceful && lock && pidAlive(lock.pid)) {
       try { process.kill(lock.pid, 'SIGTERM'); } catch (err) { warn(`${rec.name}：向 pid ${lock.pid} 发信号失败 ${err?.code || err}`); }
     }
     return statusOf(rec);
+  }
+
+  /** 请 agent **优雅收尾**：POST /shutdown（带 token）。返回是否被接受。
+   *  这是"插件所有停止路径都是硬杀"这条审计发现的正面修法（A3）。 */
+  function gracefulShutdown(rec, ms = 5000) {
+    const lock = readLock(rec.root);
+    if (!lock || !pidAlive(lock.pid)) return Promise.resolve(false);
+    const token = tokenOf(rec.root);
+    return new Promise((resolve) => {
+      let settled = false;
+      const fin = (v) => { if (!settled) { settled = true; resolve(v); } };
+      const req2 = httpRequest({
+        host: '127.0.0.1', port: lock.port, path: '/shutdown', method: 'POST',
+        headers: { 'x-agent-token': token, 'content-length': 0 },
+      }, (res) => { res.resume(); res.on('end', () => fin(res.statusCode === 200)); });
+      const timer = setTimeout(() => { try { req2.destroy(); } catch { /* 忽略 */ } fin(false); }, ms);
+      req2.on('error', () => { clearTimeout(timer); fin(false); });
+      req2.on('close', () => clearTimeout(timer));
+      req2.end();
+    });
   }
 
   const find = (key) => registry.get(String(key || '')) || null;
@@ -208,7 +246,12 @@ export function apply(ctx, config = {}) {
 
   // --- 路由 ---------------------------------------------------------------
   const readBody = (req) => new Promise((resolve) => {
-    let b = ''; req.on('data', (c) => (b += c)); req.on('end', () => { try { resolve(b ? JSON.parse(b) : {}); } catch { resolve({}); } });
+    let b = ''; const cap = 262144;
+    req.on('data', (c) => {
+      b += c;
+      if (b.length > cap) { b = ''; try { req.destroy(); } catch { /* 忽略 */ } }
+    });
+    req.on('end', () => { try { resolve(b ? JSON.parse(b) : {}); } catch { resolve({}); } });
   });
   const sendJson = (res, code, obj) => {
     const body = JSON.stringify(obj);
@@ -222,9 +265,9 @@ export function apply(ctx, config = {}) {
     try {
       return await routeRequest(req, res);
     } catch (err) {
-      const detail = err && err.stack ? err.stack : String(err);
-      warn(`请求处理异常：${detail}`);
-      try { sendJson(res, 500, { ok: false, error: `插件内部错误：${err && err.message ? err.message : err}`, detail }); } catch { /* 头可能已发出 */ }
+      // 只回一句人话 + 日志里留全栈：**不要把 err.stack 回给请求方**（会泄露宿主绝对路径，审计 A9）
+      warn(`请求处理异常：${err && err.stack ? err.stack : String(err)}`);
+      try { sendJson(res, 500, { ok: false, error: `插件内部错误：${err && err.message ? err.message : err}` }); } catch { /* 头可能已发出 */ }
       return undefined;
     }
   }
@@ -236,6 +279,13 @@ export function apply(ctx, config = {}) {
     if (!gate.ok) return sendJson(res, gate.code, { ok: false, error: gate.reason });
     const url = new URL(req.url, `http://${req.headers.host || '127.0.0.1'}`);
     const route = url.pathname.slice(PREFIX.length) || '/';
+
+    // ★ 控制类路由的**第二道闸**：围栏只回答"这个 Host 可不可信"，不回答"你是谁"。
+    // 默认只放行回环；局域网要看面板（GET /list、GET /config）不受影响（审计 A1/A2/B6）。
+    if (req.method === 'POST' || route.startsWith('/proxy')) {
+      const ctl = controlAccess(req, cfg);
+      if (!ctl.ok) return sendJson(res, 403, { ok: false, error: ctl.reason });
+    }
 
     if (route === '/list' || route === '/list/') return sendJson(res, 200, { ok: true, trustedHosts: cfg.trustedHosts, workspaces: listAll() });
 

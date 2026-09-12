@@ -85,6 +85,8 @@ dsh plugin --profile web install
 | 远端产物保留（个） | `--keep-artifacts` | 5 | 0–50 | WSL 侧 `dist/` 按时间保留几个包，超出自动删（0 = 不清理） |
 | 单任务超时（秒） | `--job-timeout` | 1800 | 60–86400 | 一个任务最长跑多久，超时终止 |
 | 无输出超时（秒） | `--idle-timeout` | 600 | 30–86400 | 多久没输出就判定卡死并终止 |
+| 体积预算（字节） | `--size-budget-bytes` | 11534336 | 1MiB–256MiB | **二进制体积上限**，超了就把该 build 阶段判红（与 CI 的 `release.yml` 同一把尺子；0 = 关） |
+| CI 日志保留（个） | `--keep-gh-logs` | 10 | 0–100 | `.tmp/gh-logs/` 按时间保留几个 run 的原始日志（0 = 不清理） |
 
 设置页每项下面都写着"范围 + 旗标"，保存后侧栏的「运行参数（生效）」一行会显示**运行中的实际值**，
 所以"改了到底生效没有"可以当场核对。
@@ -119,6 +121,7 @@ dsh plugin --profile web install
         trigger: commit            # commit = 本地提交就验（推之前）；push = 推完再验
         autoArch: ''               # 留空 = 只门禁不出包；填 mipsel / amd64,mipsel 才出包
         gateTest: product          # 门禁里的 test：always / product（进产物才跑）/ never
+        allowLanControl: false     # 控制类路由是否允许局域网调用（默认 **false**，见下节"安全"）
         # 运行参数（也可只在面板设置里改；不写就用内置默认）
         maxParallel: 2             # 并行 build 上限（同架构永不并行）
         cargoJobs: 4               # 所有在跑的 build 加起来的 cargo 并发总量
@@ -133,7 +136,7 @@ dsh plugin --profile web install
             wslRepo: omni-build      # WSL 侧的构建副本名（$HOME/<wslRepo>）
 ```
 
-## 安全（两条必须知道的）
+## 安全（三条必须知道的）
 
 1. **本部署的 webserver 开在 `0.0.0.0`**（`~/.dsh/profiles/web/cordis.patch.yml` 里为局域网访问刻意开的），
    而 wsl-agent 绑 `127.0.0.1`。所以面板**不能**裸 iframe 指 `127.0.0.1:<port>`（局域网客户端上那是客户端自己），
@@ -141,8 +144,16 @@ dsh plugin --profile web install
 2. 自定义路由挂在你自己的 webserver 上，框架的信任围栏只覆盖 `/api`，所以本插件
    **自带一份围栏**（`host-core.js` 的 `checkTrust`，复刻 `@deepseek-ai/dsh-client-connection`
    的 `api-request-trust` 语义：Host 必须是回环或 `trustedHosts`，且 Origin/Referer/Sec-Fetch-Site
-   出现时必须同源）。**它不是鉴权层**；真正的票据是 wsl-agent 自己的 per-workspace token，
-   而那个 token **只由宿主半读取并注入到代理请求头里，不下发给浏览器**。
+   出现时必须同源）。**它不是鉴权层**。
+3. **控制类路由默认只允许本机（`127.0.0.1`）调用**（`controlAccess`，2026-09-13 加，安全审计 A1/A2/B6）。
+   `trustedHosts` 里写了局域网 authority（那是给"**看**面板"用的）时，局域网仍然只能只读
+   （`GET /list`、`GET /config`），**不能**保存设置、起停服务、读 agent 状态、拉 CI 日志 ——
+   因为这些动作等于本机的构建/验收权限。确实需要局域网控制就显式打开
+   `allowLanControl: true`（设置页有开关与风险提示），**风险自负**。
+   另外 wsl-agent 自己的 per-workspace token 由宿主半读取并注入代理请求头，
+   **不再随 `/status` 下发给浏览器**（带 token 的 URL 只在显式 `?withToken=1` 时给；锁文件里那份是本机服务句柄）。
+   注入面：`wslRepo` 与工作区 `root` 会拼进 WSL 命令行，因此都过白名单（非法值**拒绝启动**而不是静默兜底），
+   Windows 路径一律单引号引用。
 
 > 为什么自带围栏而不是 import：`@deepseek-ai/dsh-client-connection` **不在 profile 的 node_modules 里**
 > （它被内联进 shell bundle），profile 插件解析不到它。`dsh-better-sidebar` 也是自带 `src/trust-fence.ts`。
@@ -208,10 +219,16 @@ git config core.hooksPath .githooks
 | 端点 | 说明 |
 |---|---|
 | `GET  /push-check?sha=<sha>` | 能否推送 + 原因（`&plain=1` 返回纯文本 `OK/NO <原因>`，供钩子用） |
+| `GET  /push-check?from=&to=` | **整段判定**：范围内每个提交逐个按类型判（纯文档自动放行），第一个不满足的**点名**返回；>200 个提交直接拒绝分批推。pre-push 钩子走这条（旧写法"提交多了只查末端"能被绕过） |
 | `GET  /acceptance?sha=<sha>` | 同上（别名，语义化读取） |
 | `POST /accept` | `{sha,state:passed\|failed,checks,note,reason,device,firmware}` 写验收结论 |
+| `GET  /status` | 运行态快照（含 `run.stages` 阶段进度、`runningList`、`gate`、`limits`）。**url 不含 token**；要带 token 的 URL 用 `?withToken=1` |
+| `POST /shutdown` | **优雅退出**（token 保护）：插件「停止服务」先调它（结束进程组 / 落盘 / **释放锁**），超时才硬杀 —— Windows 上 `process.kill` 只有 TerminateProcess，直接杀会让 agent 的收尾逻辑永远不执行 |
 | `GET  /gh-log?run=<id>` | **由本地 WSL 侧**拉取该 GitHub run 的日志报告（job/step 结论 + 关键错误行 + 尾部），`&tail=<n>` 调尾部行数、`&save=0` 不落盘 |
 | `GET  /gh-log?sha=<sha>` | 按提交定位：自动挑该提交的 run（**优先失败的**）；没有 run 时返回可读说明（日常 push 不触发 workflow） |
+| `GET  /health` | **磁盘守护**：WSL 根分区余量 + `target`/`dist`/rustup 占用 + 阈值 + 建议。根分区低于 4 GiB 时 **build 会拒绝启动**（把"编到一半 ENOSPC"变成一句人话）；`&plain=1` 纯文本、`&force=1` 绕过 60s 缓存 |
+| `GET  /doctor` | **环境自检**（13 项）：WSL/rustc/工具链 pin/clippy·rustfmt/交叉 target/zig/cargo-zigbuild/musl 包装/zstd/OpenWrt SDK/并发上限/远端/token/陈旧树；失败项带可复制 hint；`&plain=1` 纯文本 |
+| `GET  /release/preflight?tag=vX.Y.Z` | **发版预检**（打 tag 前跑）：版本一致 / tag 是否已存在 / 该提交已推送 / 工作树干净 / 门禁+验收结论 / 体积预算 / CI 目标架构 / token；返回 `blockers`+`warnings`+`oks`+`plan`，`&plain=1` 纯文本 |
 
 ## 卸载
 
@@ -315,4 +332,4 @@ GitHub 的日志接口返回 zip（且匿名请求 403），agent 用 credential
 
 > 面板里「触发方式」的 ①/②/③ 就是对应这三种用法；上表把机制名换成了流程名，避免歧义。
 
-> 最后更新：2026-09-12 23:45
+> 最后更新：2026-09-13 01:55

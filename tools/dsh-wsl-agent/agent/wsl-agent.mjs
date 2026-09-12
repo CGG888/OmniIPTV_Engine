@@ -44,10 +44,11 @@
 import { spawn, execFileSync } from 'node:child_process';
 import { createServer } from 'node:http';
 import { randomBytes } from 'node:crypto';
-import { appendFileSync, existsSync, mkdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { appendFileSync, existsSync, mkdirSync, readFileSync, readdirSync, renameSync, rmSync, statfsSync, statSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { userInfo, homedir } from 'node:os';
 import { inflateRawSync } from 'node:zlib';
+import { StringDecoder } from 'node:string_decoder';
 
 const argv = process.argv.slice(2);
 const argOf = (name, fallback) => {
@@ -65,6 +66,16 @@ const numOf = (name, fallback) => {
 // 被占用时自动顺延；显式给了 --port 就完全按它来、不顺延（便于你固定）。
 const PORT_ARG = argOf('--port', process.env.WSL_AGENT_PORT || null);
 const PORT_EXPLICIT = PORT_ARG !== null && PORT_ARG !== '';
+// ★ 非法端口必须**明确拒绝**：过去 `--port abc`/`--port 0` 会静默改用派生端口（提示却仍写"显式指定"），
+// 而 `--port 70000`/`--port 1.5` 会让 `server.listen` **同步抛** ERR_SOCKET_BAD_PORT ——
+// 抛点在 `server.on('error')` 覆盖范围之外，进程带着栈退出（审计 R23）。
+if (PORT_EXPLICIT) {
+  const p = Number(PORT_ARG);
+  if (!Number.isInteger(p) || p < 1 || p > 65535) {
+    console.error(`--port 非法：${JSON.stringify(PORT_ARG)}（需要 1..65535 的整数）`);
+    process.exit(2);
+  }
+}
 let PORT = PORT_EXPLICIT ? Number(PORT_ARG) : 0; // 0 = 启动时派生
 const HOST = '127.0.0.1';
 const DISTRO = argOf('--distro', process.env.WSL_DISTRO || 'Ubuntu');
@@ -161,6 +172,29 @@ const MAX_PARALLEL = Math.max(1, numOf('--max-parallel', process.env.WSL_AGENT_M
 /** 单次 cargo 的编译并发。build-arch-local.sh 里没有 CARGO_BUILD_JOBS（只有 mipsel 那份脚本有），
  *  所以这里显式给：并行扇出时按"同时几个 build"分摊，避免 2 个 build × 4 并发把 WSL1 写崩。 */
 const CARGO_JOBS_TOTAL = Math.max(1, numOf('--cargo-jobs', process.env.WSL_AGENT_CARGO_JOBS || 4));
+/** **二进制体积预算**（字节）。默认与 CI 的 `release.yml:SIZE_BUDGET_BYTES` 同值（11534336 = 11 MiB）——
+ *  过去只有 CI 有硬 gate、本地只 `echo` 体积，于是"本地全绿、发版因超体积红"必然发生
+ *  （审计实测：本地 amd64 二进制已 11,790,536 B > 预算 +256KB）。构建脚本会打印 `==> 体积：N B`，
+ *  这里解析它并在超限时把该 build 阶段判红（fail-fast 会拦下整轮，push-check 随之拦住推送）。
+ *  0 = 关闭这个守护。 */
+const SIZE_BUDGET_BYTES = numOf('--size-budget-bytes', process.env.WSL_AGENT_SIZE_BUDGET || 11534336);
+/** 构建输出里的体积行（`build-arch-local.sh` / `build-mipsel-local.sh` 都打这个格式）。 */
+const SIZE_LINE_RE = /==>\s*体积：\s*(\d+)\s*B/;
+/** `.tmp/gh-logs/<run>/` 保留几个（按目录时间删旧）。每次回查都会落一份完整 job 日志，
+ *  没有上限就是无界增长（审计 R10/E7）。0 = 不清理。 */
+const GH_LOGS_KEEP = numOf('--keep-gh-logs', process.env.WSL_AGENT_KEEP_GH_LOGS || 10);
+/** 单条日志行的**入库长度上限**：错误行会进 job/归档/状态文件/SSE，一条 1MB 的巨行能让
+ *  `/status`（每 10s 广播）与状态落盘同时膨胀到 MB 级（审计 R14）。 */
+const MAX_LINE_BYTES = numOf('--max-line-bytes', process.env.WSL_AGENT_MAX_LINE_BYTES || 4096);
+const clipLine = (s) => {
+  const t = String(s);
+  return Buffer.byteLength(t) <= MAX_LINE_BYTES ? t : `${t.slice(0, MAX_LINE_BYTES)}…（已截断 ${Buffer.byteLength(t) - MAX_LINE_BYTES} B）`;
+};
+/** POST body 上限：两侧（agent 与插件）过去都是无上限 `body += c`，一个超大请求体就能吃光内存（审计 R30/A7）。
+ *  本工具的 POST 都是小 JSON，256 KiB 足够。 */
+const MAX_BODY_BYTES = numOf('--max-body-bytes', process.env.WSL_AGENT_MAX_BODY_BYTES || 262144);
+/** `GH_LOG_CACHE` 条数上限（缓存整份报告文本，长时间回查多个 run 会无界增长，审计 R11）。 */
+const GH_LOG_CACHE_MAX = 8;
 /** 架构是否已被"明确表态"（命令行 / 环境 / 运行期 /watch / 状态文件恢复）。
  *  只有 false 时才允许回落到 DEFAULT_GATE_ARCH。 */
 let archExplicit = AUTO_ARCH_SET;
@@ -184,13 +218,31 @@ const TEST_SKIPS = [
   'logo_store::tests::upsert_and_list_registry',
 ];
 
+/** 单引号 shell 引用（内含单引号走 `'\''`）：路径与命令一律走它 —— 双引号挡不住 `$( )`/反引号。
+ *  **必须定义在这里**：下面 `WIN_Q` 在模块加载期就要用它（放后面会 TDZ 崩在启动路径上）。 */
+const shq = (s) => `'${String(s).replace(/'/g, `'\\''`)}'`;
+
+/** 会被拼进命令行的两个输入**先过白名单**，不合法就直接拒绝启动（fail-closed，不静默兜底）：
+ *  · `--wsl-repo` 是 `$HOME/<wslRepo>` 的一段目录名 → 只允许字母数字与 `. _ -`，且不得含 `..`；
+ *  · `--win-repo` 是 Windows 路径 → 只禁引号/换行/控制字符（空格、括号、`$` 都是合法路径字符）。 */
+if (!/^[A-Za-z0-9._-]+$/.test(WSL_HOME_REPO) || WSL_HOME_REPO.includes('..')) {
+  console.error(`--wsl-repo 非法：${JSON.stringify(WSL_HOME_REPO)}（只允许字母数字与 . _ -，且不能含 ..）`);
+  process.exit(2);
+}
+if (!WIN_REPO || /[\r\n\0'"]/.test(WIN_REPO)) {
+  console.error(`--win-repo 非法：${JSON.stringify(WIN_REPO)}（不得含引号/换行/控制字符；" 在 Windows 文件名里本就非法）`);
+  process.exit(2);
+}
+
 /** 白名单里的 shell 片段。
  *
  * 注意：**不要依赖环境变量**——WSL 不会自动继承 Windows 侧 env（需要 WSLENV），
  * 所以 `$WSL_REPO` / `$WIN_REPO_WSL` / `$ARCH` 在 WSL 里都是空串
- * （表现为 `tar: : Cannot open`）。路径与参数一律在 Node 侧直接拼进命令。 */
+ * （表现为 `tar: : Cannot open`）。路径与参数一律在 Node 侧直接拼进命令。
+ * ★ `$HOME` 需要展开（所以外层必须双引号），但 `${WSL_HOME_REPO}` 已过上面的白名单；
+ *   Windows 侧路径改走单引号 `shq()`，双引号挡不住的字符在那里也炸不了。 */
 const REPO_Q = `"$HOME/${WSL_HOME_REPO}"`;
-const WIN_Q = `"${winPathToWsl(WIN_REPO)}"`;
+const WIN_Q = shq(winPathToWsl(WIN_REPO));
 // WSL 构建副本里没有 .git（sync 排除了它），`git rev-parse` 必然失败 → 产物名会退化成
 // `…-local-dev`，两次不同 commit 的编译同名互相覆盖。这里把 HEAD 直接注入构建命令。
 const buildCmd = (arch) =>
@@ -215,8 +267,7 @@ const SHELL = {
 // `setsid` 非组长时会直接 setsid() 而不 fork，所以 `$!` 就是新组的 PGID。
 const PID_DIR = '/tmp/omni-wsl-agent';
 const pidFileOf = (id) => `${PID_DIR}/job-${id}.pid`;
-/** 单引号包裹任意字符串（内含单引号走 `'\''`）。用来把整条命令塞进 `bash -c`。 */
-const shq = (s) => `'${String(s).replace(/'/g, "'\\''")}'`;
+// （`shq` 已在文件上方定义 —— 它要被模块加载期的 WIN_Q 用到，不能再放这里）
 const groupCmd = (id, cmd) => `mkdir -p ${PID_DIR}; setsid bash -c ${shq(cmd)} & echo $! > ${pidFileOf(id)}; wait $!`;
 const killGroupCmd = (id) => {
   const f = pidFileOf(id);
@@ -395,9 +446,11 @@ function settleAcceptance(job) {
 }
 
 /** 能不能推送这个 sha —— **唯一判定入口**（面板、AI、pre-push 钩子共用同一套结论）。
- *  fail-closed：任何一项说不清，就不许推。 */
+ *  fail-closed：任何一项说不清，就不许推。
+ *  ★ `sha` 可以是 ref / tag / 缩写：**先剥到 commit** —— annotated tag 的 push 会把 tag 对象 sha
+ *  传进来，`git show` 还会输出 `tag v0.1.4`/`Tagger: …` 被当成源码路径，于是判成"没有门禁记录"（审计 F2）。 */
 function pushReadiness(sha) {
-  const k = shaKey(sha);
+  const k = shaKey(gitRev(sha) || sha);
   if (!k) return { ok: false, sha: k, state: 'none', reason: '拿不到提交 sha' };
   const r = commitArchive.get(k);
   if (!r) {
@@ -409,7 +462,7 @@ function pushReadiness(sha) {
       // 工具改动没有自己的门禁记录时，看**末端**（HEAD）的门禁结论：它证明这批工具改动落在
       // 一个能编过的树上。这样"一气提交好几个工具提交、只门禁了末端"也能正常推。
       const headRec = commitArchive.get(shaKey(gitRev('HEAD') || ''));
-      if (headRec && headRec.checked && headRec.status === 'pass') {
+      if (headRec && headRec.checked && (headRec.gateStatus || headRec.status) === 'pass') {
         return { ok: true, sha: k, kind: 'tools', state: 'none', reason: '工具改动（不进产物）：末端提交门禁已通过，免实体机验收' };
       }
       return { ok: false, sha: k, kind: 'tools', state: 'none', reason: '工具改动还没有门禁记录：先跑一次门禁（面板「本地门禁」）' };
@@ -419,8 +472,14 @@ function pushReadiness(sha) {
   const acc = r.acceptance || blankAcceptance();
   const base = { sha: k, kind: r.kind, state: acc.state, acceptance: acc };
   if (r.kind === 'docs') return { ...base, ok: true, reason: '纯文档提交：免门禁、免验收' };
+  // ★ 红线看的是**整条门禁流水线的裁决**（`gateStatus`），而不是"最近一次任务"（`status`）：
+  // 否则 test 失败之后手动点一次 cargo check（exit 0）就能把这个提交翻回 pass 并放行（审计 B2）。
+  const eff = r.gateStatus || r.status;
   if (!r.checked) return { ...base, ok: false, reason: '还没在这个提交上跑通过门禁（cargo check）' };
-  if (r.status !== 'pass') return { ...base, ok: false, reason: `这个提交最近一次任务是「${r.status}」（失败/已停止）：先修好再验` };
+  if (eff !== 'pass') {
+    return { ...base, ok: false, reason: `这个提交的门禁结论是「${eff}」（失败/已停止）：先修好再验`
+      + (r.gateStatus && r.status !== r.gateStatus ? `（最近一次任务「${r.status}」不改这个结论）` : '') };
+  }
   // 工具改动：门禁过了就能推，不需要实体机验收（它的产物与上一版二进制等同）
   if (r.kind === 'tools') return { ...base, ok: true, reason: '工具改动（不进产物）：门禁已通过，免实体机验收' };
   if (r.dirty) return { ...base, ok: false, reason: '构建时工作树是脏的：无法确认验收的就是提交内容（先提交，再在干净树上重跑门禁）' };
@@ -429,6 +488,30 @@ function pushReadiness(sha) {
   if (acc.state !== 'passed') return { ...base, ok: false, reason: '还没有实体机验收记录' };
   if (!(acc.artifacts || []).length) return { ...base, ok: false, reason: '验收记录里没有任何产物快照（没有可测的包）' };
   return { ...base, ok: true, reason: `门禁通过 + 实体机验收通过（${acc.at}${acc.by ? '，' + acc.by : ''}）`, artifacts: acc.artifacts };
+}
+
+/** **推送范围**判定：`from..to` 里的每个提交都要满足推送前置（纯文档自动放行）。
+ *  为什么需要它：钩子过去在"提交数 > 20"或新分支时**只校验末端** —— 于是
+ *  "19 个文档提交 + 1 个没门禁的代码提交 + 末端文档"能整批过关（审计 B5/A5）。
+ *  这里逐个提交按**类型**判（docs 免判、其余走 pushReadiness），第一个不满足的**点名**返回。 */
+function pushReadinessRange(from, to) {
+  const range = { from: shaKey(from), to: shaKey(to), commits: 0 };
+  const revs = gitNames(['rev-list', `${from}..${to}`]);
+  if (revs === null) {
+    return { ok: false, sha: shaKey(to), state: 'none', reason: `解析不了推送范围 ${range.from}..${range.to}（先 git fetch）`, range };
+  }
+  range.commits = revs.length;
+  if (!revs.length) return { ...pushReadiness(to), range };
+  if (revs.length > 200) {
+    return { ok: false, sha: shaKey(to), state: 'none', reason: `推送范围太大（${revs.length} 个提交）：请分批推（一次 ≤ 200）`, range };
+  }
+  for (const s of revs) {
+    const p = pushReadiness(s);
+    if (!p.ok) {
+      return { ok: false, sha: p.sha, kind: p.kind, state: p.state, reason: `${p.sha} 未满足推送前置：${p.reason}`, range };
+    }
+  }
+  return { ok: true, sha: shaKey(to), state: 'none', reason: `范围内 ${revs.length} 个提交逐个判过（纯文档自动放行）都满足推送前置`, range };
 }
 
 /** 验收清单 / 部署提示：可配置（插件设置里改），面板拿它渲染勾选项与部署步骤。 */
@@ -462,6 +545,14 @@ const normalizeRemote = (raw) => {
   const scp = /^[\w.-]+@([^:]+):(.+)$/.exec(s); // git@github.com:owner/repo.git
   if (scp) s = 'https://' + scp[1] + '/' + scp[2];
   if (!/^https?:\/\//i.test(s)) return '';
+  // ★ 必须剥掉 userinfo：remote 若写成 `https://user:token@github.com/o/r.git`（AGENTS §6 禁项，
+  // 但可能是历史残留），原样返回会把**凭据拼进 /status 与面板链接**并渲染进 DOM；
+  // 同时 slug 会变成整条 URL、所有 GitHub API 调用 404（审计 R29）。
+  try {
+    const u = new URL(s);
+    u.username = ''; u.password = '';
+    s = u.toString();
+  } catch { return ''; }
   return s.replace(/\.git$/i, '').replace(/\/+$/, '');
 };
 const REMOTE_NAME = 'github'; // 推送目标恒为 github（AGENTS §6），据此拼网页链接
@@ -527,22 +618,28 @@ const ghApi = async (path) => {
   if (!res.ok) throw new Error(`${res.status} ${res.statusText}`);
   return res.json();
 };
-/** 刷新某几个提交的 GitHub 链接（异步、带缓存与退避），结果进 ghCache 供状态下发用。 */
+/** 刷新某几个提交的 GitHub 链接（异步、带缓存与退避），结果进 ghCache 供状态下发用。
+ *  ★ 缓存键一律用 **7 位短 sha**（`shaKey`）：面板读的是短键（`commitList` 里 `ghCache.get(r.sha)`），
+ *  而周期刷新过去拿 `fullSha`（40 位）当键 → **周期刷新的结果永远显示不出来**，同一提交还被问两次
+ *  （限流消耗翻倍）。审计 C4。 */
 async function refreshGhRuns(shas) {
   const web = remoteWebUrl();
   if (!web || !/github\.com/i.test(web)) return;
   const slug = web.replace(/^https?:\/\/github\.com\//i, '');
   const now = Date.now();
   if (!ghOk && now < ghRetryAt) return;
-  const todo = [...new Set(shas)].filter((s) => {
-    const c = ghCache.get(s);
-    return s && (!c || now - c.at > 60000);
+  const todo = [...new Set(shas.map((s) => shaKey(s)).filter(Boolean))].filter((k) => {
+    const c = ghCache.get(k);
+    return !c || now - c.at > 60000;
   }).slice(0, 3); // 一次最多问 3 个，别把限流吃满
   if (!todo.length) return;
   for (const s of todo) {
+    // `s` 是 7 位短 sha；问 API 必须用**全 40 位**（GitHub 的 head_sha 用短 sha 一律 0 run）
+    const full = gitRev(s) || '';
     const entry = { at: now, commitUrl: '', runs: [], releaseUrl: '', note: '' };
+    if (!full) { entry.note = '本地解析不到该提交的全 sha（先 fetch）'; ghCache.set(s, entry); continue; }
     try {
-      const runs = await ghApi(`/repos/${slug}/actions/runs?head_sha=${s}&per_page=20`);
+      const runs = await ghApi(`/repos/${slug}/actions/runs?head_sha=${full}&per_page=20`);
       entry.runs = (runs.workflow_runs || []).map((r) => ({
         id: r.id || 0,
         name: r.name || r.path || 'workflow', url: r.html_url || '',
@@ -550,13 +647,14 @@ async function refreshGhRuns(shas) {
       }));
       const head = entry.runs[0];
       if (head) entry.commitUrl = ''; // 由下面的 commits 接口给权威地址
-      const c = await ghApi(`/repos/${slug}/commits/${s}`);
+      const c = await ghApi(`/repos/${slug}/commits/${full}`);
       entry.commitUrl = c.html_url || '';
       ghOk = true;
     } catch (err) {
       entry.note = String(err.message || err);
-      // 403（限流）/ 404（私有+无权限）都退避 5 分钟，别刷屏
-      if (/40[13]/.test(entry.note)) { ghOk = false; ghRetryAt = Date.now() + 5 * 60 * 1000; }
+      // 401/403（限流或无权限）、**429（主限流）**、5xx 都要退避：过去只认 40[13]，
+      // 于是 429/5xx 期间每 60s 继续打、面板还反复刷同一条 note（审计 C4）。
+      if (/^(401|403|429|5\d\d)\b/.test(entry.note.trim())) { ghOk = false; ghRetryAt = Date.now() + 5 * 60 * 1000; }
     }
     ghCache.set(s, entry);
   }
@@ -602,6 +700,28 @@ function readZipEntries(buf) {
 }
 
 const GH_LOG_DIR = () => join(dirname(LOG_FILE), 'gh-logs');
+/** `.tmp/gh-logs/` 按目录时间只留最近 N 个 run（避免"每次回查都永久落盘"的无界增长，审计 R10/E7）。 */
+function pruneGhLogs() {
+  if (!(GH_LOGS_KEEP > 0)) return 0;
+  const root = GH_LOG_DIR();
+  let dirs = [];
+  try {
+    dirs = readdirSync(root, { withFileTypes: true }).filter((d) => d.isDirectory())
+      .map((d) => {
+        const p = join(root, d.name);
+        let mtime = 0;
+        try { mtime = statSync(p).mtimeMs; } catch { /* 忽略 */ }
+        return { p, name: d.name, mtime };
+      }).sort((a, b) => b.mtime - a.mtime);
+  } catch { return 0; }
+  let removed = 0;
+  for (const d of dirs.slice(GH_LOGS_KEEP)) {
+    try { rmSync(d.p, { recursive: true, force: true }); removed += 1; } catch { /* 忽略 */ }
+  }
+  if (removed) push(`[gh-logs] 保留最近 ${GH_LOGS_KEEP} 个 run 的日志，已清理 ${removed} 个旧目录`, 'info');
+  return removed;
+}
+
 /** 下载某个 run 的原始日志并落盘到 `.tmp/gh-logs/<run>/`（便于事后翻、也便于 AI 直接 read）。 */
 async function ghFetchRunLogs(runId, slug) {
   const tok = githubToken();
@@ -614,12 +734,15 @@ async function ghFetchRunLogs(runId, slug) {
   const buf = Buffer.from(await res.arrayBuffer());
   const dir = join(GH_LOG_DIR(), String(runId));
   try { mkdirSync(dir, { recursive: true }); } catch { /* 忽略 */ }
-  return readZipEntries(buf).map((e) => {
+  const out = readZipEntries(buf).map((e) => {
     const safe = String(e.name).replace(/[\\/]/g, '_').replace(/^\.+/, '');
     const file = join(dir, /\.txt$/i.test(safe) ? safe : safe + '.txt');
-    try { writeFileSync(file, e.text, 'utf8'); } catch { /* 忽略 */ }
-    return { name: e.name, file, text: e.text };
+    let saved = false;
+    try { writeFileSync(file, e.text, 'utf8'); saved = true; } catch { /* 忽略 */ }
+    return { name: e.name, file, text: e.text, saved };
   });
+  pruneGhLogs();
+  return out;
 }
 
 const GH_LOG_CACHE = new Map(); // runId → { at, text }
@@ -675,6 +798,11 @@ async function ghRunReport(runId, tailN = 60, save = true) {
     try { writeFileSync(join(GH_LOG_DIR(), String(runId), 'report.md'), text, 'utf8'); } catch { /* 忽略 */ }
   }
   GH_LOG_CACHE.set(String(runId), { at: Date.now(), text });
+  // 按插入顺序裁到上限（Map 保序 → 删最旧的键）；整份报告文本可能几百 KB，不能无界留
+  while (GH_LOG_CACHE.size > GH_LOG_CACHE_MAX) {
+    const oldest = GH_LOG_CACHE.keys().next().value;
+    GH_LOG_CACHE.delete(oldest);
+  }
   return { run, text, failed: failed.length, files: texts.map((t) => t.file) };
 }
 
@@ -686,6 +814,176 @@ async function ghRunsForSha(sha) {
   const r = await ghApi(`/repos/${slug}/actions/runs?head_sha=${sha}&per_page=20`);
   return { slug, runs: r.workflow_runs || [] };
 }
+
+// --- 磁盘守护 / 环境自检 / 发版预检（审计"专业化"三件套）------------------------
+/** WSL 根分区可用空间低于这个值就**不启动 build**（把"编到一半 ENOSPC"变成"先清盘再说"）。 */
+const DISK_BLOCK_BYTES = numOf('--disk-block-bytes', process.env.WSL_AGENT_DISK_BLOCK || 4294967296); // 4 GiB
+const DISK_WARN_BYTES = numOf('--disk-warn-bytes', process.env.WSL_AGENT_DISK_WARN || 10737418240);   // 10 GiB
+const fmtGiB = (b) => `${(Number(b || 0) / 1073741824).toFixed(1)} GiB`;
+
+let healthCache = { at: 0, v: null };
+/** 磁盘体检：WSL 根分区 + 各占地目录 + Windows 侧盘余量。`du` 慢 → 结果缓存 60s。
+ *  用途有二：给面板/AI 一个"还差多少空间"的数字；build 前用它做**硬门禁**（见 runPipeline）。 */
+async function healthInfo(force = false) {
+  if (!force && healthCache.v && Date.now() - healthCache.at < 60000) return healthCache.v;
+  const script = [
+    'df -Pk / 2>/dev/null | tail -n +2',
+    'echo "---"',
+    `for d in "$HOME/${WSL_HOME_REPO}" "$HOME/${WSL_HOME_REPO}/target" "$HOME/${WSL_HOME_REPO}/dist" "$HOME/.rustup" "$HOME/opt"; do`,
+    '  [ -e "$d" ] && printf "DIR|%s|%s\\n" "$d" "$(du -s -k "$d" 2>/dev/null | cut -f1)"',
+    'done',
+  ].join('\n'); // ★ 必须按**换行**拼：用 '; ' 拼会把 `do` 变成 `do;`（bash 语法错）→ 整段无输出，数据全 0
+  const { out } = await wslRun(script);
+  const wsl = { fs: '/', sizeBytes: 0, usedBytes: 0, availBytes: 0, usedPct: '' };
+  const dirs = {};
+  for (const line of String(out).split('\n')) {
+    if (line.startsWith('DIR|')) {
+      const [, p, kb] = line.split('|');
+      dirs[p.replace(/^.*\/([^/]+)$/, '$1')] = Number(kb) * 1024;
+      continue;
+    }
+    const f = line.trim().split(/\s+/); // Filesystem 1024-blocks Used Available Capacity Mounted
+    if (f.length >= 5 && /^\d+$/.test(f[1])) {
+      wsl.sizeBytes = Number(f[1]) * 1024; wsl.usedBytes = Number(f[2]) * 1024;
+      wsl.availBytes = Number(f[3]) * 1024; wsl.usedPct = f[4];
+    }
+  }
+  let winFree = 0;
+  try { const st = statfsSync(WIN_REPO); winFree = Number(st.bavail) * Number(st.bsize); } catch { /* 忽略 */ }
+  const level = wsl.availBytes && wsl.availBytes < DISK_BLOCK_BYTES ? 'block'
+    : (wsl.availBytes && wsl.availBytes < DISK_WARN_BYTES ? 'warn' : 'ok');
+  const suggest = [];
+  if (dirs.target > 2 * 1073741824) suggest.push(`WSL 构建缓存 target ${fmtGiB(dirs.target)}：可「清理」（cargo clean）或定向 cargo clean -p <crate>`);
+  if (level !== 'ok') suggest.push(`WSL 根分区仅剩 ${fmtGiB(wsl.availBytes)}（阈值 warn ${fmtGiB(DISK_WARN_BYTES)} / block ${fmtGiB(DISK_BLOCK_BYTES)}）——build 前会拒绝启动`);
+  const v = { ok: level !== 'block', level, at: new Date().toLocaleString('zh-CN', { hour12: false }),
+    wsl, dirs, windows: { repoFreeBytes: winFree, repoFree: fmtGiB(winFree) },
+    thresholds: { warnBytes: DISK_WARN_BYTES, blockBytes: DISK_BLOCK_BYTES }, suggest };
+  healthCache = { at: Date.now(), v };
+  return v;
+}
+const healthText = (h) => [
+  `磁盘体检（${h.at}）level=${h.level}`,
+  `WSL ${h.wsl.fs}：${fmtGiB(h.wsl.sizeBytes)} 总 / ${fmtGiB(h.wsl.usedBytes)} 已用（${h.wsl.usedPct}）/ 可用 ${fmtGiB(h.wsl.availBytes)}`,
+  `WSL 占地：${Object.entries(h.dirs).map(([k, v2]) => `${k}=${fmtGiB(v2)}`).join(' ')}`,
+  `Windows 侧仓库所在盘可用：${h.windows.repoFree}`,
+  ...(h.suggest.length ? ['建议：', ...h.suggest.map((s2) => '  · ' + s2)] : []),
+  '',
+].join('\n');
+
+let doctorCache = { at: 0, v: null };
+/** **环境自检**：把"环境漂移"这一整类失败前置。每一项 `ok=0|1`，附 detail 与可复制的 hint。 */
+async function doctorInfo(force = false) {
+  if (!force && doctorCache.v && Date.now() - doctorCache.at < 60000) return doctorCache.v;
+  const script = [
+    'echo "wsl|$(. /etc/os-release 2>/dev/null; echo "$PRETTY_NAME")|$(uname -r)|nproc=$(nproc)"',
+    'echo "rustc|$(rustc --version 2>&1)|$(cargo --version 2>&1)"',
+    'echo "toolchain-pin|$(cat rust-toolchain.toml 2>/dev/null | tr -d " \\r" | tr "\\n" " ")"',
+    'echo "components|$(rustup component list --installed 2>/dev/null | tr "\\n" ",")"',
+    'echo "targets|$(rustup target list --installed 2>/dev/null | tr "\\n" ",")"',
+    'echo "zig|$(zig version 2>&1)"',
+    'echo "zigbuild|$(cargo zigbuild --version 2>&1 | head -1)"',
+    `echo "musl|$(command -v x86_64-linux-musl-gcc || command -v musl-gcc || echo none)"`,
+    `echo "zstd|$(command -v zstd || echo none)"`,
+    `echo "sdk|$(ls -d "$HOME"/opt/*openwrt*sdk* 2>/dev/null | head -1 || echo none)"`,
+    `echo "jobs|$(echo "${CARGO_JOBS_TOTAL}")"`,
+    // WSL 构建树里"源码已删但树里还在"的文件（sync 不带 --delete 的后果）
+    `echo "stale|$(cd "$HOME/${WSL_HOME_REPO}" 2>/dev/null && ls -A | grep -vE '^(target|dist|\\.git)$' | head -20 | tr "\\n" "," )"`,
+  ].join('; ');
+  const { out } = await wslRun(script);
+  const get = (k) => {
+    const line = String(out).split('\n').find((l) => l.startsWith(k + '|'));
+    return line ? line.slice(k.length + 1) : '';
+  };
+  const comps = get('components');
+  const targets = get('targets');
+  const checks = [
+    { id: 'wsl', ok: !!get('wsl'), detail: get('wsl') },
+    { id: 'rustc', ok: /rustc 1\.\d+/.test(get('rustc')), detail: get('rustc').replace(/\|/g, ' · ') },
+    { id: 'toolchain-pin', ok: true, detail: get('toolchain-pin') || '（没有 rust-toolchain.toml）' },
+    { id: 'clippy/rustfmt', ok: /clippy/.test(comps) && /rustfmt/.test(comps), detail: comps || '（读不到组件）', hint: 'rustup component add clippy rustfmt' },
+    { id: 'targets', ok: /x86_64-unknown-linux-musl/.test(targets), detail: targets, hint: 'rustup target add x86_64-unknown-linux-musl aarch64-unknown-linux-musl armv7-unknown-linux-musleabihf' },
+    { id: 'zig', ok: /^0\./.test(get('zig')), detail: get('zig'), hint: '见 packaging/build-arch-local.sh 顶部注释（WSL1 上 zig 交叉会 CacheCheckFailed，只作后备）' },
+    { id: 'zigbuild', ok: !!get('zigbuild') && !/error/.test(get('zigbuild')), detail: get('zigbuild'), hint: 'cargo install --locked cargo-zigbuild --version 0.21.8（与 CI 同版本）' },
+    { id: 'musl-wrapper', ok: get('musl') !== 'none', detail: get('musl'), hint: 'bash packaging/bootstrap-musl-x86_64.sh' },
+    { id: 'zstd', ok: get('zstd') !== 'none', detail: get('zstd'), hint: '免 sudo 自举见 packaging/build-mipsel-local.sh' },
+    { id: 'openwrt-sdk', ok: get('sdk') !== 'none', detail: get('sdk'), hint: '首次跑 mipsel 构建会自动下载 SDK' },
+    { id: 'cargo-jobs', ok: true, detail: `门禁统一 export CARGO_BUILD_JOBS=${get('jobs')}（check/test/build 都限并发）` },
+    { id: 'remote', ok: remoteWebUrl() !== '', detail: remoteWebUrl() || '（读不到 github 远端；发版/链接功能不可用）' },
+    { id: 'token', ok: !!githubToken(), detail: githubToken() ? '已从 credential store 读到（只内存使用）' : '没有 token（/gh-log 与 run 链接不可用）' },
+  ];
+  const stale = get('stale').split(',').filter(Boolean);
+  checks.push({ id: 'sync-tree', ok: stale.length === 0, detail: stale.length ? `WSL 树里有 ${stale.length} 项非 build 产物：${stale.slice(0, 6).join(' ')}` : '（无多余文件）', hint: '如出现"源码已删但树里还在"，说明 sync 没清旧文件（重建一次：面板「同步源码」）' });
+  const v = { ok: checks.every((c) => c.ok), at: new Date().toLocaleString('zh-CN', { hour12: false }), checks };
+  doctorCache = { at: Date.now(), v };
+  return v;
+}
+const doctorText = (d) => [
+  `环境自检（${d.at}）：${d.ok ? '全部通过' : '有问题项（见下）'}`,
+  ...d.checks.map((c) => `${c.ok ? '✓' : '✗'} ${c.id}：${c.detail}${c.hint && !c.ok ? `\n    ↳ ${c.hint}` : ''}`),
+  '',
+].join('\n');
+
+/** **发版预检**：打 tag 是唯一不可逆的公开动作，动作前把"能用机器判的"全判一遍。
+ *  全部复用已有函数（判定口径与门禁/钩子一致），只加"预检"这一层。 */
+function releasePreflight(tagRaw) {
+  const tag = String(tagRaw || '').trim();
+  const blockers = [], warnings = [], oks = [];
+  const head = gitRev('HEAD') || '';
+  const short = shaKey(head);
+  const rec = commitArchive.get(short) || null;
+  // 1) 版本号与 tag 一致
+  let ver = '';
+  try { ver = (/^\s*version\s*=\s*"([^"]+)"/m.exec(readFileSync(join(WIN_REPO, 'Cargo.toml'), 'utf8')) || [])[1] || ''; } catch { /* 忽略 */ }
+  if (!tag) blockers.push({ id: 'tag', msg: '需要 ?tag=vX.Y.Z' });
+  else if (tag.replace(/^v/, '') !== ver) blockers.push({ id: 'version', msg: `Cargo.toml version=${ver || '?'} 与 tag ${tag} 不一致`, fix: '改 [workspace.package] version（或换个 tag）' });
+  else oks.push({ id: 'version', msg: `版本一致：${ver}` });
+  // 2) tag 是否已存在（重打要显式 force）
+  const tags = tagMap();
+  const exists = [...tags.values()].includes(tag);
+  if (exists) warnings.push({ id: 'tag-exists', msg: `tag ${tag} 已存在：重打会移动它（CI 也会重跑一次全量构建）` });
+  // 3) 该提交已推送
+  if (!pushedSet().has(short)) blockers.push({ id: 'pushed', msg: `${short} 还没推到 ${watch.ref}`, fix: 'git push github main' });
+  else oks.push({ id: 'pushed', msg: `已推送：${short} 在 ${watch.ref} 上` });
+  // 4) 工作树干净
+  if (!treeClean()) blockers.push({ id: 'dirty', msg: '工作树不干净（tag 会指向一个不是工作树内容的提交）', fix: '先提交' });
+  else oks.push({ id: 'clean', msg: '工作树干净' });
+  // 5) 门禁 + 验收（与钩子同一套结论）
+  const p = pushReadiness(head);
+  if (!p.ok) blockers.push({ id: 'push-check', msg: p.reason, fix: '跑门禁 / 做实体机验收' });
+  else oks.push({ id: 'push-check', msg: p.reason });
+  // 6) 体积预算（用归档里留痕的二进制体积，与本地 build 阶段的判定同一把尺子）
+  const sizeRows = [];
+  for (const rr of commitArchive.values()) {
+    for (const [arch, bytes] of Object.entries(rr.binaryBytes || {})) sizeRows.push({ sha: rr.sha, arch, bytes: Number(bytes) });
+  }
+  const over = SIZE_BUDGET_BYTES > 0 ? sizeRows.filter((s2) => s2.bytes > SIZE_BUDGET_BYTES) : [];
+  if (over.length) {
+    blockers.push({ id: 'size', msg: `最近的构建已超预算：${over.slice(-3).map((s2) => `${s2.arch} ${s2.bytes} B`).join('、')} > ${SIZE_BUDGET_BYTES} B`, fix: '瘦身，或在设置里上调「体积预算」（CI 的 release.yml 是同一把尺子）' });
+  } else if (sizeRows.length) oks.push({ id: 'size', msg: `体积在预算内（最近 ${sizeRows.length} 次构建的最大 ${Math.max(...sizeRows.map((s2) => s2.bytes))} B ≤ ${SIZE_BUDGET_BYTES} B）` });
+  // 7) CI 会编哪些架构 vs 本地出过哪些包
+  const wanted = ['amd64']; // CI 当前矩阵（release.yml 的 ALL_TARGETS 被砍到只剩 amd64）
+  const have = [...new Set(artifacts.map((a) => (SHA_IN_NAME_RE.exec(a.name) || [])[0]).filter(Boolean))];
+  const missing = wanted.filter((w) => !artifacts.some((a) => new RegExp(`-openwrt-${w}\\.tar\\.gz$`).test(a.name)));
+  if (missing.length) warnings.push({ id: 'artifacts', msg: `本地还没有 CI 会编的架构包：${missing.join(',')}（发版产物以 CI 为准，本地包只是自测）` });
+  else oks.push({ id: 'artifacts', msg: `本地已有 CI 目标架构的包（${wanted.join(',')}）；架构吻合=${have.length ? '部分' : '未知'}` });
+  // 8) GitHub 侧可用性（token 在不在）
+  if (!githubToken()) warnings.push({ id: 'gh-token', msg: '没有 GitHub token：发版后无法用 /gh-log 读运行日志', fix: '确认 ~/.git-credentials 里有 github 凭据' });
+  const plan = [
+    exists ? `# tag 已存在，重打请确认：git tag -f ${tag} && git push -f github refs/tags/${tag}`
+      : `git tag -a ${tag} -m "${tag}"`,
+    `git push github refs/tags/${tag}`,
+  ];
+  return { ok: blockers.length === 0, tag, sha: short, version: ver, blockers, warnings, oks, plan };
+}
+const releaseText = (r) => [
+  `发版预检：${r.ok ? '可以打 tag' : '还有阻塞项'}（tag=${r.tag || '?'} sha=${r.sha || '?'} version=${r.version || '?'}）`,
+  ...(r.blockers.length ? ['阻塞：', ...r.blockers.map((b) => `  ✗ ${b.id}：${b.msg}${b.fix ? `  → ${b.fix}` : ''}`)] : []),
+  ...(r.warnings.length ? ['警告：', ...r.warnings.map((b) => `  ! ${b.id}：${b.msg}${b.fix ? `  → ${b.fix}` : ''}`)] : []),
+  ...(r.oks.length ? ['通过：', ...r.oks.map((b) => `  ✓ ${b.id}：${b.msg}`)] : []),
+  '计划：',
+  ...r.plan.map((l) => '  ' + l),
+  '',
+].join('\n');
 
 function emit(event) {  const payload = `data: ${JSON.stringify(event)}\n\n`;
   for (const res of [...clients]) {
@@ -747,7 +1045,17 @@ function rotateLogIfNeeded() {
       kept.push(lines[i]);
     }
     kept.reverse();
-    writeFileSync(LOG_FILE, kept.length ? `${kept.join('\n')}\n` : '');
+    // ★ 至少留一行：如果**最新一行本身就超上限**，上面的循环第一次就 break，kept 会是空 ——
+    // 旧实现于是把整份日志清空（"最需要日志的时刻历史全丢"，审计 R12）。这里把它截断后保留。
+    if (!kept.length && lines.length) {
+      const last = lines[lines.length - 1];
+      kept.push(last.slice(0, cap - 64) + '…（单行超上限，已截断）');
+      bytes = Buffer.byteLength(kept[0]) + 1;
+    }
+    // 原子替换：轮转中途被杀不能留下半截文件
+    const tmpFile = `${LOG_FILE}.rotating`;
+    writeFileSync(tmpFile, kept.length ? `${kept.join('\n')}\n` : '');
+    renameSync(tmpFile, LOG_FILE);
     push(`日志已轮转（超过 ${(LOG_MAX_BYTES / 1048576).toFixed(1)} MiB，保留最后 ${kept.length} 行 / ${(bytes / 1024).toFixed(0)} KiB）`, 'warn');
   } catch { /* 轮转失败不致命 */ }
 }
@@ -834,9 +1142,9 @@ function status() {
     lockFile: LOCK_FILE,
     tokenFile: TOKEN_FILE,
     port: PORT,
-    url: urlWithToken(),
+    url: `http://${HOST}:${PORT}/`,
     workspace: WIN_REPO,
-    limits: { jobTimeoutMs: JOB_TIMEOUT_MS, idleTimeoutMs: IDLE_TIMEOUT_MS, streamTimeoutMs: STREAM_TIMEOUT_MS, historyMax: HISTORY_MAX, logMaxBytes: LOG_MAX_BYTES, refreshMs: REFRESH_MS, ghRefreshMs: GH_REFRESH_EVERY * Math.max(2000, REFRESH_MS) },
+    limits: { jobTimeoutMs: JOB_TIMEOUT_MS, idleTimeoutMs: IDLE_TIMEOUT_MS, streamTimeoutMs: STREAM_TIMEOUT_MS, historyMax: HISTORY_MAX, logMaxBytes: LOG_MAX_BYTES, refreshMs: REFRESH_MS, ghRefreshMs: GH_REFRESH_EVERY * Math.max(2000, REFRESH_MS), sizeBudgetBytes: SIZE_BUDGET_BYTES, cargoJobs: CARGO_JOBS_TOTAL, ghLogsKeep: GH_LOGS_KEEP },
     // HEAD 自身的类型（单提交口径）—— 给面板显示"这个提交要不要门禁"用；
     // 门禁决策用的是**区间**口径（自上次已处理以来），两者刻意分开，别混。
     commit: Object.assign(head, { kind: classifyChange(head.sha).kind }),
@@ -948,21 +1256,27 @@ function runAction(action, shellCmd, extraEnv = {}, opts = {}) {
   // 白名单里的单个动作（面板直接点的 sync/check/test/build）走自动同步；
   // 流水线（门禁）自己第一步就是 sync，用 noSync 关掉，避免重复打源码包。
   const needsSync = !opts.noSync && /^(check|test|build)/.test(action);
+  // ★ 手动按钮（POST /check、/test、/build <arch>）也必须限并发：它们不走 gateStages，
+  // 过去就是裸 cargo（WSL 里 nproc=36 → 随机 ENOENT）。这里按动作补默认并发，显式给的优先。
+  const cargoDefault = /^(check|test|build)/.test(action) ? { CARGO_BUILD_JOBS: String(CARGO_JOBS_TOTAL) } : {};
+  const envAll = { ...cargoDefault, ...extraEnv };
   // ★ 环境变量必须写进**命令串**，而且要用 `export`：WSL 不会把 Windows 侧 env 透传进发行版
   // （要 WSLENV），所以早先那种 `wslSpawn(cmd, {ARCH})` 是空转的（脚本里 $ARCH 一直是空串）。
   // 前缀形式 `K='v' cd … && bash script` 只对 `cd` 生效（POSIX：前缀只作用于那条简单命令），
   // 必须 `export` 才能活到 `&&` 之后的脚本里。
-  const envPrefix = Object.entries(extraEnv)
+  const envPrefix = Object.entries(envAll)
     .filter(([, v]) => v !== undefined && v !== null && v !== '')
     .map(([k, v]) => `${k}='${String(v).replace(/'/g, `'\\''`)}'`).join(' ');
   const bare = (envPrefix ? `export ${envPrefix}; ` : '') + (action === 'sync' ? shellCmd : (needsSync ? `${SHELL.sync} && ` : '') + shellCmd);
-  const child = wslSpawn(groupCmd(job.id, bare), extraEnv);
+  const child = wslSpawn(groupCmd(job.id, bare), envAll);
   const live = { ...job, child, settled: false, killedBy: '', killedKind: '', jobTimer: null, idleTimer: null, forceTimer: null };
   live.done = new Promise((resolve) => { live.doneResolve = resolve; });
   activeJobs.set(job.id, live);
   const tag = opts.tag ? `[${opts.tag}] ` : '';
   push(`==> #${job.id} ${label} 开始${tag ? ` ${tag.trim()}` : ''}（commit ${commit.sha} · ${commit.subject}）`);
   push(`    $ ${shellCmd}`);
+  // 把生效的 env 明写一行：面板/AI/测试都能核对"到底限没限并发"（以前只在 build 阶段有，且看不见）
+  if (envPrefix) push(`    env: export ${envPrefix}`);
   broadcastStatus();
 
   /** 空闲看门狗：有任何输出就重置。卡在等网络/等 target 锁时，这里先响。 */
@@ -973,21 +1287,35 @@ function runAction(action, shellCmd, extraEnv = {}, opts = {}) {
     live.idleTimer.unref?.();
   };
 
-  const onData = (buf) => {
+  // ★ 按**完整行**处理，并且用 StringDecoder 跨块解码：直接 `String(buf).split()` 会在两个地方出错 ——
+  // ① 长行被分片时 `error[E0308]` 这类关键字可能被切断 → 错误漏计、errorKind 误判；
+  // ② 多字节字符跨块会变 U+FFFD（中文输出乱码）（审计 R13）。
+  const decoders = { out: new StringDecoder('utf8'), err: new StringDecoder('utf8') };
+  const pendingLine = { out: '', err: '' };
+  const handleLine = (raw) => {
+    const line = raw.trim();
+    if (!line) return false;
+    const level = levelOf(line);
+    push(clipLine(line), level);
     let fresh = false;
-    for (const raw of String(buf).split(/\r?\n/)) {
-      if (!raw.trim()) continue;
-      const level = levelOf(raw);
-      push(raw, level);
-      if (level === 'error' && job.errors.length < 20) { job.errors.push(raw.trim()); fresh = true; }
-    }
+    if (level === 'error' && job.errors.length < 20) { job.errors.push(clipLine(line)); fresh = true; }
+    const sm = SIZE_LINE_RE.exec(line);
+    if (sm) job.sizeBytes = Number(sm[1]);
+    return fresh;
+  };
+  const feed = (which, buf) => {
+    pendingLine[which] += decoders[which].write(buf);
+    const lines = pendingLine[which].split(/\r?\n/);
+    pendingLine[which] = lines.pop() || ''; // 末尾不完整的那段留到下一块
+    let fresh = false;
+    for (const raw of lines) if (handleLine(raw)) fresh = true;
     armIdle();
     // 新错误立刻推给面板，"当前任务错误"卡与运行中的任务行才能实时长出来。
     // 并行扇出时要连 runningList 一起推，否则后起的那个任务的错误没人画。
     if (fresh) emit({ type: 'current', running: runningInfo(), runningList: runningList(), run: runInfo() });
   };
-  child.stdout.on('data', onData);
-  child.stderr.on('data', onData);
+  child.stdout.on('data', (b) => feed('out', b));
+  child.stderr.on('data', (b) => feed('err', b));
 
   const finish = (code, note) => {
     if (live.settled) return; // close 与强制结算可能都来，只认第一次
@@ -995,9 +1323,23 @@ function runAction(action, shellCmd, extraEnv = {}, opts = {}) {
     clearTimeout(live.jobTimer);
     clearTimeout(live.idleTimer);
     clearTimeout(live.forceTimer);
+    // 收尾把两个流里残留的半行吐出来（跨块缓冲的尾巴不能丢）
+    for (const which of ['out', 'err']) {
+      try { pendingLine[which] += decoders[which].end(); } catch { /* 忽略 */ }
+      if (pendingLine[which].trim()) handleLine(pendingLine[which]);
+      pendingLine[which] = '';
+    }
     job.durationMs = Date.now() - job.startedAt;
     job.exitCode = code;
     job.killedBy = live.killedBy;
+    // ★ 体积预算：构建成功但二进制超预算 → 这一阶段判红（CI 有硬 gate，本地过去只打印体积，
+    // 实测本地 amd64 已经超出 CI 预算却"本地全绿"）。预算 0 = 关闭守护。
+    if (!live.killedBy && code === 0 && job.sizeBytes && SIZE_BUDGET_BYTES > 0 && job.sizeBytes > SIZE_BUDGET_BYTES) {
+      job.overBudget = { bytes: job.sizeBytes, budget: SIZE_BUDGET_BYTES };
+      job.errors.push(`二进制体积 ${job.sizeBytes} B 超过预算 ${SIZE_BUDGET_BYTES} B（+${job.sizeBytes - SIZE_BUDGET_BYTES} B）：`
+        + '要么瘦身，要么在设置里上调「体积预算」（CI 的 release.yml 有同一把尺子）');
+      push(`!! ${label}：体积 ${job.sizeBytes} B > 预算 ${SIZE_BUDGET_BYTES} B（+${job.sizeBytes - SIZE_BUDGET_BYTES} B）`, 'error');
+    }
     job.errorKind = live.killedBy ? (live.killedKind || 'stopped') : (job.errors.length ? classifyError(job.errors[0]) : 'none');
     job.firstError = job.errors[0] || live.killedBy || '';
     if (note) push(note, 'error');
@@ -1126,26 +1468,38 @@ function autoTick() {
     broadcastStatus();
     return;
   }
-  watch.lastBuiltSha = sha;
+  watch.lastAutoSha = sha.slice(0, 7);
   if (watch.mode === 'push') {
     const rec = commitRecord(sha);
     if (rec) rec.pushed = true; // 只有 push 模式走到这里，才说明该提交确实已在远端
   }
-  watch.lastAutoSha = sha.slice(0, 7);
   watch.lastAutoAt = new Date().toLocaleString('zh-CN', { hour12: false });
-  saveState();
   // 工具改动**不出包**：Rust 源码没动，打出来的包与上一版逐字节等同，跑了纯属浪费。
   // 只跑 sync → check（门禁），需要出包的是"进产物"的改动。
   // test 也是门禁的一环，但按类型分级（--gate-test）：默认只有"进产物"的改动才跑。
   const gateArchs = cls.kind === 'tools' ? [] : undefined;
   const withTest = wantsTest(cls.kind);
   const stages = gateStages(gateArchs, withTest);
-  if (!stages.length) { push('[门禁] 管线构造异常，已跳过（插件 bug，请用面板手动跑一次）', 'error'); return; }
+  if (!stages.length) {
+    // ★ 构造异常时**不许记账**：`lastBuiltSha = sha` 过去写在开跑之前，于是"管线构造异常/起不来"
+    // 这类情况会把提交标成"已门禁过" → 之后**永远不再门禁**（静默失效，审计 B1/W8）。
+    push('[门禁] 管线构造异常，已跳过（插件 bug，请用面板手动跑一次）', 'error');
+    return;
+  }
   push('[自动] ' + (watch.mode === 'push' ? ref + ' 前进到' : '本地 HEAD 到') + ' ' + watch.lastAutoSha
     + ' → ' + kindLabel(cls.kind) + ' → 触发 ' + gateStepsLabel(gateArchs, withTest), 'ok');
   // 流水线名带上**完整步骤链**，别只写 build —— 否则"先门禁后出包"看不出门禁跑过；
   // 并行扇出的那一段用 ∥ 标出来（build amd64 ∥ build mipsel）。
-  runPipeline('auto(' + watch.lastAutoSha + ') ' + gateStepsCompact(gateArchs, withTest), stages, {}, { prefix: 'auto(' + watch.lastAutoSha + ')' });
+  const started = runPipeline('auto(' + watch.lastAutoSha + ') ' + gateStepsCompact(gateArchs, withTest), stages, {}, { prefix: 'auto(' + watch.lastAutoSha + ')' });
+  // ★ 记账放在**确认开跑之后**：没起来（例如已有任务在跑）就不算"已门禁过"，下一轮轮询会重试；
+  // 否则一次失败就永久漏跑这个提交（审计 B1）。
+  if (started.ok) {
+    watch.lastBuiltSha = sha;
+  } else {
+    watch.lastBuiltSha = '';
+    push('[自动] 本轮没能启动门禁：' + started.error + '；保持未门禁状态，稍后自动重试', 'warn');
+  }
+  saveState();
 }
 
 /** 门禁要跑哪些架构。三种输入严格区分 —— 这是"一个都不勾 = 只门禁不出包"的实现基础：
@@ -1191,11 +1545,15 @@ function gateStages(archsOverride, withTest = true) {
   // 分摊口径是**实际并发数**（架构数受 --max-parallel 上限约束之后再分）：
   // 2 个架构 + 上限 1 → 串行，每个 build 可以用满 4；4 个架构 + 上限 2 → 每个 2。
   const perBuild = Math.max(1, Math.floor(CARGO_JOBS_TOTAL / Math.max(1, Math.min(archs.length, MAX_PARALLEL))));
+  // ★ check/test 也**必须限并发**：AGENTS §7 那条"WSL1 必须 CARGO_BUILD_JOBS=4"过去只覆盖了 build，
+  // 而 check/test 是裸 `cargo check/test` → WSL 登录 shell 里该变量为空、nproc=36，
+  // 于是冷 check 会以 36 并发写 target（随机 ENOENT 的经典配方，审计 A4）。
+  const gateEnv = { CARGO_BUILD_JOBS: String(CARGO_JOBS_TOTAL) };
   const stages = [
     { name: 'sync', cmd: SHELL.sync, group: 'sync' },
-    { name: 'check', cmd: SHELL.check, group: 'check' },
+    { name: 'check', cmd: SHELL.check, group: 'check', env: gateEnv },
   ];
-  if (withTest) stages.push({ name: 'test', cmd: SHELL.test, group: 'test' });
+  if (withTest) stages.push({ name: 'test', cmd: SHELL.test, group: 'test', env: gateEnv });
   for (const a of archs) {
     stages.push({
       name: 'build ' + a, cmd: buildCmd(a), group: 'build', arch: a,
@@ -1230,6 +1588,15 @@ function runPipeline(label, stages, extraEnv = {}, opts = {}) {
     return { ok: false, error: `已有任务在跑（${busy}），点「停止」或 POST /stop 可结束它` };
   }
   if (!stages.length) return { ok: false, error: '没有可执行的阶段（管线构造失败，详见日志）' };
+  // 磁盘守护：要出包但 WSL 根分区快满了 → **不启动**（把"编到一半 ENOSPC / 随机 ENOENT"变成一句人话）。
+  // 用缓存的体检结果（`du` 慢，不能每次开跑都算）；没有缓存就顺手取一份供下次判断。
+  if (stages.some((s) => /^build /.test(s.name))) {
+    const h = healthCache.v;
+    if (h && h.level === 'block') {
+      return { ok: false, error: `WSL 根分区只剩 ${fmtGiB(h.wsl.availBytes)}（低于 ${fmtGiB(DISK_BLOCK_BYTES)}）：先清盘再出包（GET /health?force=1 看占用与建议）` };
+    }
+    if (!h) healthInfo().catch(() => { /* 取不到就算了，不挡门禁 */ });
+  }
   const prefix = opts.prefix || label;
   const commit = commitInfo();
   const run = {
@@ -1261,8 +1628,9 @@ function runPipeline(label, stages, extraEnv = {}, opts = {}) {
           slot.exitCode = job.exitCode;
           slot.durationMs = job.durationMs;
           slot.error = job.firstError || job.killedBy || '';
-          slot.state = job.exitCode === 0 ? 'pass' : (job.killedBy ? 'stopped' : 'fail');
-          if (job.exitCode !== 0) failed = true;
+          // 体积超预算也按"这一阶段没过"处理（fail-fast 会拦下整轮 → push-check 随之拦住）
+          slot.state = (job.exitCode === 0 && !job.overBudget) ? 'pass' : (job.killedBy ? 'stopped' : 'fail');
+          if (job.exitCode !== 0 || job.overBudget) failed = true;
           broadcastStatus();
         }
       });
@@ -1276,7 +1644,8 @@ function runPipeline(label, stages, extraEnv = {}, opts = {}) {
     // 停在 pass，而推送门禁读的就是它 —— 必须由整条流水线来定，而不是最后一个阶段。
     const rec = commitRecord(run.sha);
     if (rec) {
-      rec.status = failed ? 'fail' : 'pass';
+      rec.status = failed ? 'fail' : 'pass';       // 展示用
+      rec.gateStatus = failed ? 'fail' : 'pass';   // 红线判定用（只有整轮裁决能写）
       rec.gateRunId = run.id;
     }
     push(`==> 流水线 #${run.id} ${label} ${failed ? '未通过' : '全部通过'}（${(run.durationMs / 1000).toFixed(1)}s · `
@@ -1500,14 +1869,26 @@ function archiveJob(job) {
   if (!r) return;
   if (!r.jobIds.includes(job.id)) r.jobIds.push(job.id);
   r.lastAtMs = Date.now();
-  r.status = job.killedBy ? 'stopped' : (job.exitCode === 0 ? 'pass' : 'fail');
-  r.errorKind = job.errorKind || 'none';
-  r.errors = (job.errors || []).slice(0, 20);
-  r.firstError = job.firstError || '';
+  const verdict = job.killedBy ? 'stopped' : ((job.exitCode === 0 && !job.overBudget) ? 'pass' : 'fail');
+  r.status = verdict;                        // **展示用**：最近一次任务的结果
+  if (job.runId) r.gateStatus = verdict;     // **红线判定用**：只有整条门禁流水线的裁决才写它
+  // 错误证据：单步任务成功**不得**抹掉流水线失败的原因 —— 否则面板一片绿，
+  // 而 push 被拦，人却查不到是为什么（审计 B2）。
+  const keepEvidence = r.gateStatus === 'fail' && !job.runId && !job.errors.length;
+  if (!keepEvidence) {
+    r.errorKind = job.errorKind || 'none';
+    r.errors = (job.errors || []).slice(0, 20);
+    r.firstError = job.firstError || '';
+  }
   // 同一轮流水线的多个阶段：耗时**累加**成整轮的量（否则面板上的"耗时"只是最后一个阶段，
   // 而门禁真正的代价是 sync+check+test+build 的总和）。换一轮流水线/手动任务则重新计。
   if (job.runId && r.runId === job.runId) r.durationMs = (r.durationMs || 0) + (job.durationMs || 0);
   else { r.durationMs = job.durationMs || 0; r.runId = job.runId || 0; }
+  // 二进制体积留痕（按架构）：发版预检要拿它跟预算比，面板/趋势也读它。
+  // 构建脚本打的 `==> 体积：N B` 被 runAction 解析进 job.sizeBytes。
+  if (job.sizeBytes && job.arch) {
+    r.binaryBytes = Object.assign({}, r.binaryBytes || {}, { [job.arch]: job.sizeBytes });
+  }
   pruneCommits();
 }
 
@@ -1573,6 +1954,11 @@ const commitList = () => {
         kind: r.kind || 'unknown', changedFiles: r.changedFiles || 0, docsCount: r.docsCount || 0,
         docsSkipped: !!r.docsSkipped,
         checked: !!r.checked, dirty: !!r.dirty,
+        // `gateStatus` = **整条门禁流水线的裁决**（红线判定读它）；`status` 只是"最近一次任务"的展示口径。
+        // 两者分开是为了让"test 失败后手动跑一次 check"没法把提交翻回可推（审计 B2）。
+        gateStatus: r.gateStatus || '',
+        // 各架构二进制的体积留痕（发版预检/趋势读它；来源是构建脚本打的 `==> 体积：N B`）
+        binaryBytes: r.binaryBytes || {},
         acceptance: r.acceptance || blankAcceptance(),
         acceptanceState: (r.acceptance && r.acceptance.state) || 'none',
         produced: r.produced || {},
@@ -1945,7 +2331,7 @@ button.busy:disabled{opacity:1}
 const token = new URLSearchParams(location.search).get('token') || '';
 const $ = (id) => document.getElementById(id);
 const log = $('log');
-const esc = (s) => String(s == null ? '' : s).replace(/[&<>]/g, (c) => ({'&':'&amp;','<':'&lt;','>':'&gt;'}[c]));
+const esc = (s) => String(s == null ? '' : s).replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
 // 改动类型标签 —— 浏览器侧必须**自己定义一份**：后端（Node 模块作用域）那套常量这里看不见，
 // 直接把后端名字拿过来用会 ReferenceError（面板整块渲染不出来）。
 const KIND_TEXT = { docs: '纯文档', tools: '工具改动', mixed: '文档+代码', code: '纯代码', unknown: '未知' };
@@ -2404,6 +2790,8 @@ function act(name, extra) {
 // 勾完清单、填设备/固件/备注，点「验收通过」——只有通过之后，推送才被允许
 // （pre-push 钩子读的是同一个判定）。失败必须写原因，会挡住推送。
 let accState = { sha: '', state: 'none' };
+/** 上一次渲染验收卡的服务端签名（见 renderAcceptance：签名没变就不重建，避免清掉用户正在填的内容）。 */
+let lastAccSig = '';
 const ACC_LABEL = { pending: '待验收', passed: '已验收', failed: '验收未通过', none: '无待验收' };
 const accKindText = (k) => (KIND_TEXT[k] || KIND_TEXT.unknown);
 
@@ -2413,7 +2801,15 @@ function renderAcceptance(s) {
   const list = (s.commits || []).filter((c) => c.acceptance && c.acceptance.state !== 'none');
   const cur = list[0] || null;             // 归档按时间倒序
   accState = cur ? { sha: cur.sha, state: cur.acceptance.state } : { sha: '', state: 'none' };
+  // ★ 服务端状态没变就别重建表单：状态每 10s 周期广播一次，无条件重建会把**正在填的**
+  //   设备/固件/备注与所有勾选清空（每个周期重置一次，最坏情况反复填不完，审计 R17）。
+  //   签名只看服务端事实（sha + 验收状态 + 勾选快照），用户本地输入不在其中。
+  const sig = [accState.sha, accState.state, JSON.stringify((cur && cur.acceptance && cur.acceptance.checks) || {})].join('|');
+  const unchanged = sig === lastAccSig && card.dataset.rendered === '1';
+  if (unchanged) return;
+  lastAccSig = sig;
   card.className = 'card ' + accState.state;
+  card.dataset.rendered = '1';
   if (!cur) {
     meta.innerHTML = '<span class="muted">暂无待验收（出包成功后会自动出现在这里）</span>';
     body.innerHTML = '<div class="muted">流程：本地 commit → 门禁 → 出包 → <b>在这里验收</b> → 才允许推送。'
@@ -2499,6 +2895,10 @@ try {
 
 // --- HTTP -----------------------------------------------------------------
 const server = createServer(async (req, res) => {
+  // ★ 整个请求处理都包在 try 里：createServer 的 handler 是 async，**任何漏网的 throw 都会变成
+  // 未捕获 rejection**（Node 24 默认直接退进程 = 门禁服务凭空消失）。POST 分支本来就有兜底，
+  // GET 分支过去没有（审计 W2/安全审计"崩溃面"），这里统一收口。
+  try {
   const url = new URL(req.url, `http://127.0.0.1:${PORT}`);
   const given = url.searchParams.get('token') || req.headers['x-agent-token'];
   const send = (code, type, body) => { res.writeHead(code, { 'content-type': type }); res.end(body); };
@@ -2509,12 +2909,22 @@ const server = createServer(async (req, res) => {
   if (req.method === 'GET' && (url.pathname === '/' || url.pathname === '/index.html')) return send(200, 'text/html; charset=utf-8', PAGE);
 
   if (url.pathname === '/events') {
+    if (req.method !== 'GET') return send(405, 'text/plain; charset=utf-8', '需要 GET\n');
     res.writeHead(200, { 'content-type': 'text/event-stream', 'cache-control': 'no-cache', connection: 'keep-alive' });
     for (const entry of buffer.slice(-200)) res.write(`data: ${JSON.stringify({ type: 'log', ...entry })}\n\n`);
     res.write(`data: ${JSON.stringify(status())}\n\n`);
     res.write(`data: ${JSON.stringify({ type: 'artifacts', artifacts, commit: commitInfo().sha })}\n\n`);
     clients.add(res);
     req.on('close', () => clients.delete(res));
+    return;
+  }
+
+  // 优雅退出：插件的「停止服务」走这里（Windows 上直接杀进程 = TerminateProcess，
+  // agent 的 shutdown() 永不执行 → 孤儿 cargo 占 target 锁 + 陈旧锁文件，见安全审计 A3/P1）。
+  if (url.pathname === '/shutdown' && req.method === 'POST') {
+    json(200, { ok: true, note: '收到停止请求，正在收尾（结束任务 / 落盘 / 释放锁）' });
+    push('[插件] 收到 POST /shutdown，优雅收尾中…', 'warn');
+    setTimeout(() => shutdown('POST /shutdown'), 50).unref?.();
     return;
   }
 
@@ -2531,12 +2941,24 @@ const server = createServer(async (req, res) => {
       node: process.version,
     });
   }
-  if (url.pathname === '/status') return json(200, status());
+  if (url.pathname === '/status') {
+    const s = status();
+    // ★ token **只在显式索取时**下发（本机 AI/人手工拼 URL 用）。
+    // 以前 `status.url` 一直带 token，而状态会经插件反代一路交给浏览器与 SSE——
+    // 与"token 不下发给浏览器"的声明自相矛盾（安全审计 A3/B6）。
+    if (url.searchParams.get('withToken')) s.tokenUrl = urlWithToken();
+    return json(200, s);
+  }
   if (url.pathname === '/watch') {
     if (req.method === 'GET') return json(200, status().watch);
     let body = '';
-    req.on('data', (c) => (body += c));
+    let tooBig = false;
+    req.on('data', (c) => {
+      body += c;
+      if (body.length > MAX_BODY_BYTES) { tooBig = true; body = ''; try { req.destroy(); } catch { /* 忽略 */ } }
+    });
     req.on('end', () => {
+      if (tooBig) return json(413, { ok: false, error: `请求体过大（上限 ${MAX_BODY_BYTES} B）` });
       let p = {};
       try { p = body ? JSON.parse(body) : {}; } catch { /* 忽略 */ }
       if (typeof p.on === 'boolean') watch.on = p.on;
@@ -2553,13 +2975,25 @@ const server = createServer(async (req, res) => {
     return;
   }
   if (url.pathname === '/tail') {
-    const n = Math.min(Number(url.searchParams.get('n') || 200) || 200, BUFFER_MAX);
+    // 下限也要卡：`n=-5` 过去会让 slice 语义反转（返回几乎整个缓冲区），`n=0` 被 `||200` 吃掉（审计 R22）
+    const nRaw = Number(url.searchParams.get('n'));
+    const n = Number.isFinite(nRaw) && nRaw > 0 ? Math.min(Math.trunc(nRaw), BUFFER_MAX) : 200;
     return send(200, 'text/plain; charset=utf-8', buffer.slice(-n).map((e) => `[${e.ts}][${e.level}] ${e.line}`).join('\n') + '\n');
   }
   if (url.pathname === '/commits') return json(200, { commits: commitList(), ref: watch.ref, total: commitArchive.size });
   // 推送前判定：面板、AI、pre-push 钩子读的都是这一份结论（唯一真相源）。
   if (url.pathname === '/acceptance' || url.pathname === '/push-check') {
-    const sha = url.searchParams.get('sha') || gitRev('HEAD') || '';
+    // `to` 是范围判定的末端写法（钩子用 `?from=&to=`）；`sha` 是单提交写法（面板/AI 用）
+    const from = url.searchParams.get('from') || '';
+    const sha = url.searchParams.get('to') || url.searchParams.get('sha') || gitRev('HEAD') || '';
+    // ★ 范围判定：一次请求判整段（钩子不再"提交多了就只查末端"）——见 pushReadinessRange
+    if (url.pathname === '/push-check' && from && sha) {
+      const p = pushReadinessRange(from, sha);
+      if (url.searchParams.get('plain')) {
+        return send(200, 'text/plain; charset=utf-8', (p.ok ? 'OK' : 'NO') + ' ' + p.reason + '\n');
+      }
+      return json(200, p);
+    }
     const p = pushReadiness(sha);
     // 钩子用纯文本：免得在 sh 里解析 JSON（Git for Windows 的 bash 没有 jq）
     if (url.pathname === '/push-check' && url.searchParams.get('plain')) {
@@ -2593,9 +3027,17 @@ const server = createServer(async (req, res) => {
     try {
       let runId = String(url.searchParams.get('run') || '').trim();
       // ★ 必须把 sha 解析成**全 40 位**再问 API：GitHub 的 `head_sha=` 用短 sha 一律返回 0 run
-      // （实测踩过），而"没有 run"和"sha 写短了"在结果上长得一模一样 —— 那种假阴性最误事。
+      // （实测踩过）。**解析不到就不许退化成短 sha 去问** —— 那会把"本地没有这个提交"
+      // 伪装成"GitHub 上没有运行记录"，让人往完全错误的方向排查（审计 R6）。
       const shaArg = url.searchParams.get('sha') || '';
-      const sha = shaArg ? (gitRev(shaArg) || shaKey(shaArg)) : '';
+      const resolved = shaArg ? gitRev(shaArg) : '';
+      const sha = resolved || (/^[0-9a-f]{40}$/i.test(shaArg.trim()) ? shaArg.trim() : '');
+      if (shaArg && !sha) {
+        return send(200, 'text/plain; charset=utf-8',
+          `本地解析不到这个 ref/sha：${shaArg}\n`
+          + '（发版的 tag 常常只存在于远端：先 `git fetch --tags`，或直接给 40 位完整 sha。\n'
+          + ' 注意：这里**不会**用短 sha 去问 GitHub —— 短 sha 在 head_sha 过滤下永远 0 run，会假装"没有运行记录"。）\n');
+      }
       if (!runId && sha) {
         const { runs } = await ghRunsForSha(sha);
         if (!runs.length) {
@@ -2616,6 +3058,22 @@ const server = createServer(async (req, res) => {
     }
   }
   if (url.pathname === '/artifacts') { const list = await refreshArtifacts(); return json(200, { artifacts: list, pullDir: PULL_DIR }); }
+  // 磁盘守护 / 环境自检 / 发版预检（三者都支持 `&plain=1` 给人和 AI 直接读）
+  if (url.pathname === '/health') {
+    const h = await healthInfo(url.searchParams.get('force') === '1');
+    if (url.searchParams.get('plain')) return send(200, 'text/plain; charset=utf-8', healthText(h));
+    return json(200, h);
+  }
+  if (url.pathname === '/doctor') {
+    const d = await doctorInfo(url.searchParams.get('force') === '1');
+    if (url.searchParams.get('plain')) return send(200, 'text/plain; charset=utf-8', doctorText(d));
+    return json(200, d);
+  }
+  if (url.pathname === '/release/preflight') {
+    const r = releasePreflight(url.searchParams.get('tag'));
+    if (url.searchParams.get('plain')) return send(200, 'text/plain; charset=utf-8', releaseText(r));
+    return json(200, r);
+  }
 
   if (url.pathname === '/artifact') {
     const name = url.searchParams.get('name') || '';
@@ -2659,8 +3117,13 @@ const server = createServer(async (req, res) => {
   if (req.method !== 'POST') return send(405, 'text/plain', 'method not allowed');
 
   let body = '';
-  req.on('data', (c) => (body += c));
+  let bodyTooBig = false;
+  req.on('data', (c) => {
+    body += c;
+    if (body.length > MAX_BODY_BYTES) { bodyTooBig = true; body = ''; try { req.destroy(); } catch { /* 忽略 */ } }
+  });
   req.on('end', async () => {
+    if (bodyTooBig) return json(413, { ok: false, error: `请求体过大（上限 ${MAX_BODY_BYTES} B）` });
     // ★ 整个 POST 分发必须包一层：这是 async 回调，里面任何 throw 都会变成
     // **未捕获的 Promise rejection** → Node 直接退出进程（表现为"点个按钮门禁就重启"）。
     // 路由里已经有 await（readBody / refreshArtifacts）与外部进程交互，必须有兜底。
@@ -2679,7 +3142,8 @@ const server = createServer(async (req, res) => {
     if (act === 'build') {
       const arch = String(payload.arch || '');
       if (!ARCHES.includes(arch)) return json(400, { ok: false, error: `arch 必须是 ${ARCHES.join('|')}` });
-      return json(200, runAction(`build ${arch}`, buildCmd(arch), {}));
+      // 带上 `arch`：体积留痕（归档 binaryBytes）与"同架构互斥"都靠它
+      return json(200, runAction(`build ${arch}`, buildCmd(arch), {}, { arch }));
     }
     // 实体机验收的**唯一写入口**：人工在面板点，或 AI 依据用户反馈代记。
     // 通过 = 允许推送；打回 = 禁止推送（修完新 commit 重走）。
@@ -2792,6 +3256,13 @@ const server = createServer(async (req, res) => {
     return json(400, { ok: false, error: `未知动作：${act}（可用：sync/check/test/build/clean/stop/pull）` });
     }
   });
+  } catch (err) {
+    push(`[接口] 请求处理异常：${String((err && err.message) || err)}`, 'error');
+    try {
+      res.writeHead(500, { 'content-type': 'application/json; charset=utf-8' });
+      res.end(JSON.stringify({ ok: false, error: '内部错误（详见面板日志）' }));
+    } catch { /* 头可能已发出 */ }
+  }
 });
 
 // 监听：派生端口被占用时自动顺延（显式 --port 不顺延，便于你固定）
@@ -2858,3 +3329,13 @@ server.listen(PORT, HOST, onListening);
 // Ctrl-C / kill：结束当前任务的进程组 → 落盘 → 释放锁，别把 WSL 侧的 cargo 留成孤儿占住 target 锁
 process.on('SIGINT', () => shutdown('SIGINT'));
 process.on('SIGTERM', () => shutdown('SIGTERM'));
+
+// ★ 最后一道网：**未捕获的 rejection 默认会让 Node 24 直接退进程** —— 一个漏网的 await 就能让
+// 门禁服务凭空消失（表现为"面板突然说没在跑"）。这里只记日志不退：服务活着比"干净退出"重要。
+process.on('unhandledRejection', (reason) => {
+  push(`[内部] 未处理的 Promise rejection：${String((reason && reason.message) || reason)}（已忽略，服务继续）`, 'error');
+});
+process.on('uncaughtException', (err) => {
+  push(`[内部] 未捕获异常：${String((err && err.stack) || err)}（已忽略，服务继续）`, 'error');
+  try { flushLog(); } catch { /* 忽略 */ }
+});

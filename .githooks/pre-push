@@ -45,8 +45,14 @@ fi
 [ -f "$token_file" ] || fail "找不到 token 文件（$token_file）"
 token=$(tr -d '\r\n' < "$token_file")
 
+# 判定统一在 agent 侧做，钩子只负责"把范围传对"：
+#  · **一次请求判整段**（`?from=&to=`）—— 逐个问会在提交多时被"只查末端"的上限绕过
+#    （"19 个文档 + 1 个没门禁的代码 + 末端文档"能整批过关，实测过）；
+#  · tag 推送先**剥到 commit**（annotated tag 的 sha 是 tag 对象，直接问会判成"没有门禁记录"）。
+peel() { git rev-parse --verify --quiet "$1^{commit}" 2>/dev/null || printf '%s' "$1"; }
+
 check_one() {
-  sha="$1"
+  sha=$(peel "$1")
   out=$(curl -sS --max-time 8 "http://127.0.0.1:$port/push-check?plain=1&sha=$sha&token=$token" 2>&1)
   rc=$?
   [ "$rc" -eq 0 ] || fail "问不到本地 agent（curl 退出码 $rc）：$out" "agent 可能在重启，稍后再推"
@@ -54,6 +60,18 @@ check_one() {
   reason=$(printf '%s' "$out" | head -n1 | cut -d' ' -f2-)
   if [ "$verdict" != "OK" ]; then
     fail "$sha 未满足推送前置：$reason"
+  fi
+}
+
+check_range() {
+  from=$(peel "$1"); to=$(peel "$2")
+  out=$(curl -sS --max-time 20 "http://127.0.0.1:$port/push-check?plain=1&from=$from&to=$to&token=$token" 2>&1)
+  rc=$?
+  [ "$rc" -eq 0 ] || fail "问不到本地 agent（curl 退出码 $rc）：$out" "agent 可能在重启，稍后再推"
+  verdict=$(printf '%s' "$out" | head -n1 | cut -d' ' -f1)
+  reason=$(printf '%s' "$out" | head -n1 | cut -d' ' -f2-)
+  if [ "$verdict" != "OK" ]; then
+    fail "推送范围 $from..$to 未通过：$reason"
   fi
 }
 
@@ -68,14 +86,10 @@ while read -r local_ref local_sha remote_ref remote_sha; do
   range=$(git rev-list "$remote_sha..$local_sha" 2>/dev/null | wc -l | tr -d ' ')
   if [ -z "$range" ] || [ "$range" -eq 0 ]; then
     check_one "$local_sha"                          # 没有新提交（例如只改远端跟踪）
-  elif [ "$range" -gt "$MAX_CHECK" ]; then
-    echo "[pre-push] $local_ref 有 $range 个提交，只校验末端（上限 $MAX_CHECK）" >&2
-    check_one "$local_sha"
   else
-    # 逐个校验：每个要上去的提交都该满足前置（纯文档在 agent 侧自动放行）
-    for sha in $(git rev-list "$remote_sha..$local_sha"); do
-      check_one "$sha"
-    done
+    # ★ 整段判定（纯文档在 agent 侧自动放行；任何一个没门禁/没验收的提交都会点名拦下）
+    [ "$range" -gt "$MAX_CHECK" ] && echo "[pre-push] $local_ref 有 $range 个提交：整段判定（agent 侧逐个按类型判）" >&2
+    check_range "$remote_sha" "$local_sha"
   fi
 done
 
