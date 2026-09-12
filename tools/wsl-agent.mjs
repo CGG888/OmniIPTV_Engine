@@ -153,6 +153,21 @@ function levelOf(line) {
   return 'info';
 }
 
+/** 运行中任务的实时快照。**不调 git**（status() 会调），所以可以随错误行高频 emit。 */
+function runningInfo() {
+  if (!current) return null;
+  return {
+    id: current.id,
+    action: current.action,
+    cmd: current.cmd,
+    seconds: Math.round((Date.now() - current.startedAt) / 1000),
+    commit: current.commit,
+    errorCount: current.errors.length,
+    errorKind: current.errors.length ? classifyError(current.errors[0]) : 'none',
+    errors: current.errors.slice(-20),
+  };
+}
+
 function status() {
   return {
     type: 'status',
@@ -162,9 +177,7 @@ function status() {
     pullDir: PULL_DIR,
     logFile: LOG_FILE,
     commit: commitInfo(),
-    running: current
-      ? { id: current.id, action: current.action, cmd: current.cmd, seconds: Math.round((Date.now() - current.startedAt) / 1000), commit: current.commit }
-      : null,
+    running: runningInfo(),
     lastJob: history[history.length - 1] || null,
     history: history.slice(-HISTORY_MAX),
     watch: { on: watch.on, arch: watch.arch, lastAutoSha: watch.lastAutoSha, lastAutoAt: watch.lastAutoAt, intervalMs: AUTO_POLL_MS },
@@ -216,12 +229,15 @@ function runAction(action, shellCmd, extraEnv = {}) {
   broadcastStatus();
 
   const onData = (buf) => {
+    let fresh = false;
     for (const raw of String(buf).split(/\r?\n/)) {
       if (!raw.trim()) continue;
       const level = levelOf(raw);
       push(raw, level);
-      if (level === 'error' && job.errors.length < 20) job.errors.push(raw.trim());
+      if (level === 'error' && job.errors.length < 20) { job.errors.push(raw.trim()); fresh = true; }
     }
+    // 新错误立刻推给面板，"当前任务错误"卡与运行中的任务行才能实时长出来
+    if (fresh) emit({ type: 'current', running: runningInfo() });
   };
   child.stdout.on('data', onData);
   child.stderr.on('data', onData);
@@ -360,6 +376,31 @@ table{width:100%;border-collapse:collapse}td,th{border-bottom:1px solid #1e293b;
 a{color:#60a5fa}.badge{border-radius:4px;padding:1px 6px;font-size:12px}
 .b-env{background:#7f1d1d}.b-link{background:#78350f}.b-compile{background:#1e3a8a}.b-test{background:#4a1d96}.b-other{background:#334155}
 .pass{background:#14532d;color:#4ade80;font-weight:700}.fail{background:#7f1d1d;color:#fca5a5;font-weight:700}
+/* 固定行高 + 卡片内滚动：最近任务 5 行 / 当前任务错误 5 行 / 错误汇总 10 行。
+   行高统一走 CSS 变量，max-height 由行数算出；错误行强制单行省略 —— 否则长路径
+   会把行撑高、卡片高度随内容变化，整页跳动。 */
+:root{--row-h:26px;--head-h:28px;--err-h:20px}
+.scroll{overflow:auto;overscroll-behavior:contain}
+.scroll::-webkit-scrollbar,.errs::-webkit-scrollbar{width:10px;height:10px}
+.scroll::-webkit-scrollbar-thumb,.errs::-webkit-scrollbar-thumb{background:#334155;border-radius:5px}
+.scroll::-webkit-scrollbar-track,.errs::-webkit-scrollbar-track{background:#0b1526}
+#hist{border-collapse:separate;border-spacing:0;table-layout:fixed}
+#hist th,#hist td{height:var(--row-h);box-sizing:border-box;padding:2px 6px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+#hist thead th{height:var(--head-h);position:sticky;top:0;z-index:2;background:#0f1c31;box-shadow:inset 0 -1px 0 #334155}
+#hist tbody tr:hover td{background:#132443}
+.h5{max-height:calc(var(--head-h) + var(--row-h) * 5)}
+.errs{max-height:calc(var(--err-h) * 5);overflow:auto;overscroll-behavior:contain}
+.errs.ten{max-height:calc(var(--err-h) * 10)}
+.err{height:var(--err-h);line-height:var(--err-h);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.err b{color:#fca5a5;font-weight:700}
+.err .no{color:#475569;margin-right:6px}
+/* 运行中一律用缓冲圈（纯 CSS，不依赖图片/字体）：状态行、任务行、当前动作按钮。 */
+.spin{display:inline-block;width:10px;height:10px;border:2px solid #334155;border-top-color:#60a5fa;border-radius:50%;animation:sp .8s linear infinite;vertical-align:-1px;margin-right:5px}
+button.busy::before{content:'';display:inline-block;width:9px;height:9px;border:2px solid #334155;border-top-color:#60a5fa;border-radius:50%;animation:sp .8s linear infinite;margin-right:6px;vertical-align:-1px}
+button.busy{border-color:#60a5fa;color:#bfdbfe}
+button.busy:disabled{opacity:1}
+@keyframes sp{to{transform:rotate(360deg)}}
+@media (prefers-reduced-motion:reduce){.spin,button.busy::before{animation-duration:2.4s}}
 </style>
 <h3>WSL 编译/测试代理 <span id="state" class="muted">…</span></h3>
 <div class="card" id="meta"></div>
@@ -379,8 +420,15 @@ a{color:#60a5fa}.badge{border-radius:4px;padding:1px 6px;font-size:12px}
 </div>
 <div class="card"><b>产物（WSL dist/）</b> <span class="muted" id="artHint"></span>
 <table id="arts"><thead><tr><th>文件</th><th>大小</th><th>时间</th><th>commit</th><th>已拉回</th><th></th></tr></thead><tbody></tbody></table></div>
-<div class="card"><b>最近任务</b><table id="hist"><thead><tr><th>#</th><th>动作</th><th>commit</th><th>耗时</th><th>结果</th><th>错误</th><th>分类</th><th>首个错误</th></tr></thead><tbody></tbody></table></div>
-<div class="card"><b>错误汇总（最近一次）</b><div id="errs" class="muted">（无）</div></div>
+<div class="card"><b>当前任务错误</b> <span class="muted" id="curMeta">（空闲）</span>
+<div id="curErrs" class="errs"><div class="err muted">（无运行中的任务）</div></div></div>
+<div class="card"><b>最近任务</b> <span class="muted">显示 5 行 · 滚轮查看其余记录</span>
+<div class="scroll h5"><table id="hist">
+<colgroup><col style="width:5%"><col style="width:12%"><col style="width:10%"><col style="width:8%"><col style="width:7%"><col style="width:6%"><col style="width:9%"><col></colgroup>
+<thead><tr><th>#</th><th>动作</th><th>commit</th><th>耗时</th><th>结果</th><th>错误</th><th>分类</th><th>首个错误</th></tr></thead><tbody></tbody></table></div></div>
+<div class="card"><b>错误汇总（最近一次）</b> <span class="muted">显示 10 行 · 滚轮查看其余</span>
+<div class="muted" id="errsMeta">（无）</div>
+<div id="errs" class="errs ten"></div></div>
 <div id="log"></div>
 <script>
 const token = new URLSearchParams(location.search).get('token') || '';
@@ -388,33 +436,116 @@ const $ = (id) => document.getElementById(id);
 const log = $('log');
 const esc = (s) => String(s == null ? '' : s).replace(/[&<>]/g, (c) => ({'&':'&amp;','<':'&lt;','>':'&gt;'}[c]));
 const fmt = (b) => b > 1048576 ? (b/1048576).toFixed(2)+' MiB' : (b/1024).toFixed(1)+' KiB';
-let lastJob = null, lastArtifacts = [], curCommit = '';
+let lastJob = null, lastArtifacts = [], lastHistory = [], curCommit = '', live = null;
 const api = (path, opts) => fetch(path + (path.includes('?') ? '&' : '?') + 'token=' + encodeURIComponent(token), opts);
+
+// 错误行清洗：去掉 ANSI 颜色转义（rustc 偶尔带）与首尾空白；行内单行省略 + 悬浮看全文，
+// 长路径不再把卡片撑高。error[Exxxx] / panicked at 等关键片段加亮，便于扫读。
+const cleanErr = (s) => String(s == null ? '' : s).replace(/\\u001b\\[[0-9;]*[A-Za-z]/g, '').trim();
+function errList(lines, empty) {
+  const rows = (lines || []).map(cleanErr).filter(Boolean);
+  if (!rows.length) return empty ? '<div class="err muted">' + empty + '</div>' : '';
+  return rows.map((t, i) => '<div class="err" title="' + esc(t) + '"><span class="no">' + (i + 1) + '</span>'
+    + esc(t).replace(/error\\[E\\d+\\]|error:|panicked at|cannot find -l\\S*/g, '<b>$&</b>') + '</div>').join('');
+}
+/** 重绘错误区：原本贴底就跟随贴底（像日志），否则保持用户当前滚动位置。 */
+function fillErrs(el, lines, empty) {
+  const atBottom = el.scrollTop + el.clientHeight >= el.scrollHeight - 4;
+  el.innerHTML = errList(lines, empty);
+  if (atBottom) el.scrollTop = el.scrollHeight;
+}
+
+/** 运行中任务的本地秒表：服务端只在事件里给基准秒数，之后由本地推算（不额外轮询）。 */
+const elapsed = () => (live ? live.seconds + Math.round((Date.now() - live.baseAt) / 1000) : 0);
+function tick() {
+  if (!live) return;
+  const s = elapsed();
+  $('state').innerHTML = '<span class="spin"></span>运行中 #' + live.id + ' ' + esc(live.action) + ' · ' + s + 's';
+  const a = $('curSecs'); if (a) a.textContent = s + 's';
+  const b = $('liveDur'); if (b) b.textContent = s + 's';
+}
+setInterval(tick, 1000);
+
+/** 运行中的动作对应哪个按钮（auto(sha) build mipsel 也要认到 build mipsel 那颗）。 */
+function btnFor(action) {
+  const arch = (/build\\s+(\\S+)/.exec(action) || [])[1];
+  const act = arch ? 'build' : String(action).trim();
+  return [...document.querySelectorAll('button[data-act]')]
+    .find((b) => b.dataset.act === act && (!arch || b.dataset.arch === arch)) || null;
+}
+/** 运行中：命中按钮转缓冲圈，其余按钮禁用（stop 例外，要能随时叫停）。 */
+function setBusy(r) {
+  const want = r ? btnFor(r.action) : null;
+  document.querySelectorAll('button[data-act]').forEach((b) => {
+    b.classList.toggle('busy', b === want);
+    b.disabled = !!r && b.dataset.act !== 'stop';
+  });
+}
+
+/** 顶部状态 + "当前任务错误"卡 + 按钮缓冲态，三处同源，避免各画各的。 */
+function applyRunning(r) {
+  const el = $('curErrs');
+  if (!r) {
+    live = null;
+    $('state').className = 'ok';
+    $('state').textContent = '空闲';
+    $('curMeta').innerHTML = '<span class="muted">（空闲）</span>';
+    fillErrs(el, [], '（无运行中的任务）');
+    setBusy(null);
+    return;
+  }
+  live = { ...r, baseAt: Date.now(), errors: r.errors || [] };
+  const n = r.errorCount == null ? live.errors.length : r.errorCount;
+  $('curMeta').innerHTML = '#' + r.id + ' ' + esc(r.action) + ' · ' + esc(r.commit) + ' · 错误 ' + n + ' 条'
+    + (r.errorKind && r.errorKind !== 'none' ? ' · <span class="badge b-' + esc(r.errorKind) + '">' + esc(r.errorKind) + '</span>' : '')
+    + ' · 已运行 <span id="curSecs">' + live.seconds + 's</span>';
+  fillErrs(el, live.errors, '（运行中，暂无错误）');
+  setBusy(r);
+  tick();
+}
+
+function histRow(j, isLive) {
+  const err = cleanErr(j.firstError || (j.errors || [])[0] || '');
+  const n = isLive ? (j.errorCount == null ? (j.errors || []).length : j.errorCount) : (j.errors || []).length;
+  const kind = j.errorKind || 'none';
+  const dur = isLive ? '<span id="liveDur">' + elapsed() + 's</span>' : (j.durationMs / 1000).toFixed(1) + 's';
+  const res = isLive ? '<span class="spin"></span><span class="w">运行中</span>'
+    : '<span class="badge ' + (j.exitCode === 0 ? 'pass' : 'fail') + '">' + (j.exitCode === 0 ? 'PASS' : 'FAIL') + '</span>';
+  const tr = document.createElement('tr');
+  tr.innerHTML = '<td>' + j.id + '</td><td>' + esc(j.action) + '</td><td>' + esc(j.commit) + '</td><td>' + dur + '</td>'
+    + '<td>' + res + '</td>'
+    + '<td class="' + (n ? 'e' : 'muted') + '">' + n + '</td>'
+    + '<td><span class="badge b-' + esc(kind) + '">' + esc(kind) + '</span></td>'
+    + '<td class="' + (err ? 'e' : 'muted') + '" title="' + esc(err) + '">' + esc(err) + '</td>';
+  return tr;
+}
+
+/** 运行中的任务作为第 1 行实时插入（history 里只有已完成的任务）。 */
+function renderHistory(running, list) {
+  const tb = $('hist').querySelector('tbody'); tb.innerHTML = '';
+  if (running) tb.appendChild(histRow(running, true));
+  (list || []).slice().reverse().forEach((j) => tb.appendChild(histRow(j, false)));
+}
 
 function renderStatus(s) {
   curCommit = s.commit.sha;
-  $('state').textContent = s.running ? ('运行中 #' + s.running.id + ' ' + s.running.action + ' · ' + s.running.seconds + 's') : '空闲';
-  $('state').className = s.running ? 'w' : 'ok';
+  lastHistory = s.history || [];
   $('meta').innerHTML = 'repo <b>' + esc(s.repo) + '</b> · 分支 <b>' + esc(s.commit.branch) + '</b> · commit <b>' + esc(s.commit.sha) + '</b> <span class="muted">' + esc(s.commit.subject) + '</span><br>'
     + 'WSL <b>' + esc(s.wslRepo) + '</b>（' + esc(s.distro) + '）· 拉回目录 <b>' + esc(s.pullDir) + '</b><br>'
     + '日志文件 <span class="muted">' + esc(s.logFile) + '</span><br>'
     + '自动构建门禁：<b class="' + (s.watch && s.watch.on ? 'ok' : 'muted') + '">' + (s.watch && s.watch.on ? '开' : '关') + '</b>'
     + (s.watch && s.watch.arch ? ' · 附加 ' + esc(s.watch.arch) : '')
     + (s.watch && s.watch.lastAutoSha ? ' · 上次自动 ' + esc(s.watch.lastAutoSha) + ' @ ' + esc(s.watch.lastAutoAt) : ' · 等待新提交');
-  const tb = $('hist').querySelector('tbody'); tb.innerHTML = '';
-  (s.history || []).slice().reverse().forEach((j) => {
-    const tr = document.createElement('tr');
-    tr.innerHTML = '<td>' + j.id + '</td><td>' + esc(j.action) + '</td><td>' + esc(j.commit) + '</td><td>' + (j.durationMs/1000).toFixed(1) + 's</td>'
-      + '<td><span class="badge ' + (j.exitCode === 0 ? 'pass' : 'fail') + '">' + (j.exitCode === 0 ? 'PASS' : 'FAIL') + '</span></td>'
-      + '<td class="' + (j.errors.length ? 'e' : 'muted') + '">' + j.errors.length + '</td>'
-      + '<td><span class="badge b-' + (j.errorKind || 'other') + '">' + (j.errorKind || 'none') + '</span></td>'
-      + '<td class="muted" title="' + esc(j.firstError) + '">' + esc((j.firstError || '').slice(0, 70)) + '</td>';
-    tb.appendChild(tr);
-  });
+  applyRunning(s.running);
+  renderHistory(s.running, lastHistory);
   lastJob = s.lastJob;
-  $('errs').innerHTML = lastJob && lastJob.errors.length
-    ? '<div class="muted">#' + lastJob.id + ' ' + esc(lastJob.action) + ' · ' + esc(lastJob.commit) + ' · 分类 ' + lastJob.errorKind + '</div>' + lastJob.errors.map((e) => '<div class="e">' + esc(e) + '</div>').join('')
+  $('errsMeta').innerHTML = lastJob
+    ? '#' + lastJob.id + ' ' + esc(lastJob.action) + ' · ' + esc(lastJob.commit) + ' · '
+      + (lastJob.errors.length
+        ? '分类 <span class="badge b-' + esc(lastJob.errorKind || 'other') + '">' + esc(lastJob.errorKind || 'none') + '</span> · 错误 ' + lastJob.errors.length + ' 条'
+        : '<span class="ok">无错误</span>')
     : '<span class="muted">（无）</span>';
+  $('errs').innerHTML = lastJob && lastJob.errors.length ? errList(lastJob.errors) : '';
 }
 
 function renderArtifacts(list, commit, hint) {
@@ -438,6 +569,7 @@ es.onmessage = (e) => {
     log.insertAdjacentHTML('beforeend', '<span class="' + cls + '">' + esc(ev.ts) + ' ' + esc(ev.line) + '</span>\\n');
     log.scrollTop = log.scrollHeight;
   } else if (ev.type === 'status') renderStatus(ev);
+  else if (ev.type === 'current') { applyRunning(ev.running); renderHistory(ev.running, lastHistory); }
   else if (ev.type === 'artifacts') renderArtifacts(ev.artifacts, ev.commit, ev.error);
 };
 function act(name, extra) {
