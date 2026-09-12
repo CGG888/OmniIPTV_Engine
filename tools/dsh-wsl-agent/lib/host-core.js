@@ -7,8 +7,8 @@
 // 文档的规则自带一份（dsh-better-sidebar 也是自带 src/trust-fence.ts 的）。
 // 把纯逻辑放这里，就能用 node 直接跑单测，不必先装进 DSH、重启 GUI。
 // ---------------------------------------------------------------------------
-import { existsSync, readFileSync } from 'node:fs';
-import { join } from 'node:path';
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { dirname, join } from 'node:path';
 
 /** 工作区键：大小写与斜杠差异不该被当成两个工作区。与 wsl-agent 的 WS_KEY 保持一致。 */
 export const workspaceKey = (root) => String(root || '').replace(/\\/g, '/').replace(/\/+$/, '').toLowerCase();
@@ -133,4 +133,52 @@ export function proxyTarget(repoRoot) {
   const lock = readLock(repoRoot);
   if (!lock || !pidAlive(lock.pid)) return null;
   return { port: lock.port, url: lock.url, pid: lock.pid, workspace: lock.workspace };
+}
+
+// --- 面板内设置：持久化 + 归一 ----------------------------------------------
+// 面板改完就写这里，而不是让你去手改 profile 的 cordis.patch.yml。
+// 优先级：面板保存过的值 > profile 里 config 写的值 > 内置默认。
+export const configFileOf = (dshHome) => join(dshHome, 'wsl-agent.json');
+
+export function readJsonFile(file) {
+  try { return existsSync(file) ? JSON.parse(readFileSync(file, 'utf8')) : null; } catch { return null; }
+}
+export function writeJsonFile(file, value) {
+  mkdirSync(dirname(file), { recursive: true });
+  writeFileSync(file, `${JSON.stringify(value, null, 1)}\n`, 'utf8');
+}
+
+/** 把任意输入洗成可用配置。**坏输入不抛错**，退回默认 —— 面板保存错东西不该把插件带崩。 */
+export function normalizeConfig(raw, defaults = {}) {
+  const out = {
+    wslRepo: String(defaults.wslRepo || 'omni-build'),
+    auto: defaults.auto !== false,
+    autoRef: String(defaults.autoRef || 'github/main'),
+    autoArch: String(defaults.autoArch || ''),
+    nodePath: String(defaults.nodePath || process.execPath),
+    trustedHosts: Array.isArray(defaults.trustedHosts) ? [...defaults.trustedHosts] : [],
+    workspaces: Array.isArray(defaults.workspaces) ? [...defaults.workspaces] : [],
+  };
+  if (!raw || typeof raw !== 'object') return out;
+
+  const str = (v) => (typeof v === 'string' ? v.trim() : '');
+  if (str(raw.wslRepo)) out.wslRepo = str(raw.wslRepo);
+  if (typeof raw.auto === 'boolean') out.auto = raw.auto;
+  if (str(raw.autoRef)) out.autoRef = str(raw.autoRef);
+  if (typeof raw.autoArch === 'string') out.autoArch = str(raw.autoArch);
+  if (Array.isArray(raw.trustedHosts)) out.trustedHosts = raw.trustedHosts.map(str).filter(Boolean);
+
+  if (Array.isArray(raw.workspaces)) {
+    out.workspaces = raw.workspaces
+      .filter((w) => w && typeof w === 'object' && str(w.root))
+      .map((w) => ({
+        name: str(w.name) || str(w.root),
+        root: str(w.root),
+        wslRepo: str(w.wslRepo) || out.wslRepo,
+        auto: typeof w.auto === 'boolean' ? w.auto : out.auto,
+        autoRef: str(w.autoRef) || out.autoRef,
+        autoArch: typeof w.autoArch === 'string' ? w.autoArch.trim() : out.autoArch,
+      }));
+  }
+  return out;
 }

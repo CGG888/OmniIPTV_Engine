@@ -140,6 +140,81 @@ window.__ModuleLoader__.load({
               + (st.lastJob.errorKind && st.lastJob.errorKind !== 'none' ? ' · ' + st.lastJob.errorKind : '')) : '—'),
             row('commit 归档', (st.commits || []).length + ' 个'),
             row('产物', (st.commit && st.commit.subject) || '')) : null) : null,
+
+        React.createElement(Settings, { onSaved: loadList }),
+      );
+    }
+
+    // --- 设置：打开插件就能配，不必去改 profile 的 cordis.patch.yml ---------------
+    function Settings(props) {
+      const [open, setOpen] = React.useState(false);
+      const [cfg, setCfg] = React.useState(null);
+      const [msg, setMsg] = React.useState('');
+      const [saving, setSaving] = React.useState(false);
+
+      const load = React.useCallback(async () => {
+        try {
+          const r = await fetch(API + '/config', { headers: { accept: 'application/json' } });
+          const j = await r.json();
+          if (j && j.ok) setCfg(j.config); else setMsg('读取失败：' + ((j && j.error) || r.status));
+        } catch (e) { setMsg('读取失败：' + (e && e.message ? e.message : e)); }
+      }, []);
+      React.useEffect(() => { if (open && !cfg) load(); }, [open, cfg, load]);
+
+      const patch = (p) => setCfg(Object.assign({}, cfg, p));
+      const patchWs = (i, p) => {
+        const ws = (cfg.workspaces || []).slice();
+        ws[i] = Object.assign({}, ws[i], p);
+        patch({ workspaces: ws });
+      };
+      const save = async () => {
+        setSaving(true); setMsg('');
+        try {
+          const r = await fetch(API + '/config', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(cfg) });
+          const j = await r.json();
+          if (j && j.ok) { setCfg(j.config); setMsg('已保存并生效'); if (props.onSaved) props.onSaved(); }
+          else setMsg('保存失败：' + ((j && j.error) || r.status));
+        } catch (e) { setMsg('保存失败：' + (e && e.message ? e.message : e)); } finally { setSaving(false); }
+      };
+
+      const box = { background: '#0b1526', color: '#e2e8f0', border: '1px solid #334155', borderRadius: 4, padding: '3px 6px' };
+      const input = (label, value, onChange, ph, width) => React.createElement('label', { style: { display: 'block', margin: '6px 0' } },
+        React.createElement('span', { style: { color: '#94a3b8', display: 'inline-block', minWidth: 132 } }, label),
+        React.createElement('input', { value: value == null ? '' : value, placeholder: ph || '', onChange: (e) => onChange(e.target.value),
+          style: Object.assign({}, box, { width: width || 360 }) }));
+      const check = (label, value, onChange) => React.createElement('label', { style: { display: 'block', margin: '6px 0' } },
+        React.createElement('input', { type: 'checkbox', checked: !!value, onChange: (e) => onChange(e.target.checked) }),
+        React.createElement('span', { style: { color: '#94a3b8', marginLeft: 6 } }, label));
+
+      return React.createElement('div', { style: { border: '1px solid #1e293b', borderRadius: 8, padding: 10, marginTop: 12 } },
+        React.createElement('div', { style: { display: 'flex', alignItems: 'center' } },
+          React.createElement('b', null, '设置'),
+          React.createElement('span', { style: { color: '#94a3b8', margin: '0 8px', flex: 1 } },
+            '在面板里改，保存即生效（写 DSH_HOME/wsl-agent.json，优先于 profile 里的 config）'),
+          btn(open ? '收起' : '展开', () => setOpen(!open))),
+        !open ? null : (!cfg ? React.createElement('div', { style: { color: '#94a3b8', marginTop: 6 } }, '读取中…')
+          : React.createElement('div', { style: { marginTop: 6 } },
+            check('自动门禁（只在 push 推进 autoRef 后触发）', cfg.auto, (v) => patch({ auto: v })),
+            input('触发引用 autoRef', cfg.autoRef, (v) => patch({ autoRef: v }), 'github/main'),
+            input('附加架构 autoArch', cfg.autoArch, (v) => patch({ autoArch: v }), 'mipsel（可空）'),
+            input('trustedHosts', (cfg.trustedHosts || []).join(', '),
+              (v) => patch({ trustedHosts: v.split(',').map((s) => s.trim()).filter(Boolean) }),
+              '局域网访问时填 192.168.x.x:3080，可空', 420),
+            React.createElement('div', { style: { color: '#94a3b8', marginTop: 10 } }, '工作区'),
+            (cfg.workspaces || []).map((w, i) => React.createElement('div', { key: i, style: { display: 'flex', gap: 6, alignItems: 'center', margin: '4px 0' } },
+              React.createElement('input', { value: w.name || '', placeholder: '名称', onChange: (e) => patchWs(i, { name: e.target.value }),
+                style: Object.assign({}, box, { width: 130 }) }),
+              React.createElement('input', { value: w.root || '', placeholder: '仓库绝对路径（含 tools/wsl-agent.mjs）',
+                onChange: (e) => patchWs(i, { root: e.target.value }), style: Object.assign({}, box, { flex: 1, minWidth: 260 }) }),
+              React.createElement('input', { value: w.wslRepo || '', placeholder: 'wslRepo', onChange: (e) => patchWs(i, { wslRepo: e.target.value }),
+                style: Object.assign({}, box, { width: 110 }) }),
+              btn('删除', () => patch({ workspaces: (cfg.workspaces || []).filter((_, j) => j !== i) })))),
+            btn('＋ 添加工作区', () => patch({
+              workspaces: (cfg.workspaces || []).concat([{ name: '', root: '', wslRepo: cfg.wslRepo || 'omni-build', auto: cfg.auto, autoRef: cfg.autoRef, autoArch: cfg.autoArch }]),
+            })),
+            React.createElement('div', { style: { marginTop: 10 } }, btn(saving ? '保存中…' : '保存并生效', save, saving)),
+            msg ? React.createElement('div', { style: { marginTop: 6, color: /失败/.test(msg) ? '#fca5a5' : '#4ade80' } }, msg) : null,
+            cfg.path ? React.createElement('div', { style: { marginTop: 6, color: '#94a3b8' } }, '配置文件：' + cfg.path) : null)),
       );
     }
 

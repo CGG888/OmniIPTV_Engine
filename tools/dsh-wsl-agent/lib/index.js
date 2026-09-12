@@ -15,8 +15,11 @@
 // ---------------------------------------------------------------------------
 import { request as httpRequest } from 'node:http';
 import { readFileSync } from 'node:fs';
+import { homedir } from 'node:os';
+import { join } from 'node:path';
 import {
   workspaceKey, derivePort, agentPaths, readLock, pidAlive, checkTrust, spawnSpec,
+  configFileOf, readJsonFile, writeJsonFile, normalizeConfig,
 } from './host-core.js';
 
 export const name = 'dsh-wsl-agent';
@@ -27,17 +30,25 @@ const RESTART_DELAY_MS = 1500;
 const PREFIX = '/wsl-agent';
 
 export function apply(ctx, config = {}) {
-  const repoOfPlugin = new URL('../../../', import.meta.url).pathname.replace(/^\/([A-Za-z]:)/, '$1');
-  const defaults = { wslRepo: 'omni-build', auto: true, autoRef: 'github/main', autoArch: '', nodePath: process.execPath };
-  const cfg = {
-    ...defaults,
-    ...config,
-    trustedHosts: Array.isArray(config.trustedHosts) ? config.trustedHosts : [],
-    workspaces: (Array.isArray(config.workspaces) && config.workspaces.length ? config.workspaces : [{ name: 'omni-iptv-engine', root: decodeURIComponent(repoOfPlugin) }])
-      .map((w) => ({ ...defaults, ...w })),
+  const repoOfPlugin = decodeURIComponent(new URL('../../../', import.meta.url).pathname.replace(/^\/([A-Za-z]:)/, '$1'));
+  const defaults = {
+    wslRepo: 'omni-build', auto: true, autoRef: 'github/main', autoArch: '', nodePath: process.execPath,
+    trustedHosts: [], workspaces: [{ name: 'omni-iptv-engine', root: repoOfPlugin }],
   };
+  // 配置优先级：**面板保存过的值 > profile 里 config 写的值 > 内置默认**。
+  // 也就是"打开插件就能设置"，不必去手改 cordis.patch.yml（用户明确要的）。
+  const dshHome = process.env.DSH_HOME || join(homedir(), '.dsh');
+  const configPath = configFileOf(dshHome);
+  const persisted = readJsonFile(configPath);
+  let cfg = normalizeConfig({ ...config, ...(persisted || {}) }, defaults);
+  if (!cfg.workspaces.length) cfg = normalizeConfig({}, defaults);
   const log = (m) => (ctx.logger?.info ? ctx.logger.info(`${LOG} ${m}`) : console.log(`${LOG} ${m}`));
   const warn = (m) => (ctx.logger?.warn ? ctx.logger.warn(`${LOG} ${m}`) : console.warn(`${LOG} ${m}`));
+
+  const publicConfig = () => ({
+    wslRepo: cfg.wslRepo, auto: cfg.auto, autoRef: cfg.autoRef, autoArch: cfg.autoArch,
+    trustedHosts: cfg.trustedHosts, workspaces: cfg.workspaces, path: configPath,
+  });
 
   /** key → { name, root, handle, lastError }。handle 存在 == 由**本插件**托管的实例。 */
   const registry = new Map();
@@ -119,6 +130,27 @@ export function apply(ctx, config = {}) {
 
   function listAll() { return [...registry.values()].map(statusOf); }
 
+  /** 保存配置：写盘 → 停掉被移除的工作区 → 起新增的。改完立即生效，不用重启 dsh web。 */
+  function applyConfig(next) {
+    const want = new Map(next.workspaces.map((w) => [workspaceKey(w.root), w]));
+    for (const [k, rec] of [...registry]) {
+      if (want.has(k)) continue;
+      Promise.resolve(stop(rec)).catch(() => {});
+      registry.delete(k);
+      log(`${rec.name}：已从配置移除，托管实例随之停止`);
+    }
+    for (const [k, w] of want) {
+      const rec = registry.get(k);
+      if (rec) { Object.assign(rec, w); continue; }
+      const fresh = { ...w, handle: undefined, lastError: '' };
+      registry.set(k, fresh);
+      ensure(fresh);
+    }
+    cfg = next;
+    writeJsonFile(configPath, next);
+    log(`配置已保存到 ${configPath}（工作区 ${next.workspaces.length} 个，trustedHosts ${next.trustedHosts.length} 条）`);
+  }
+
   // --- 路由 ---------------------------------------------------------------
   const readBody = (req) => new Promise((resolve) => {
     let b = ''; req.on('data', (c) => (b += c)); req.on('end', () => { try { resolve(b ? JSON.parse(b) : {}); } catch { resolve({}); } });
@@ -139,6 +171,17 @@ export function apply(ctx, config = {}) {
     const route = url.pathname.slice(PREFIX.length) || '/';
 
     if (route === '/list' || route === '/list/') return sendJson(res, 200, { ok: true, trustedHosts: cfg.trustedHosts, workspaces: listAll() });
+
+    // 面板里的"设置"：GET 读当前配置，POST 保存并立即生效（写 DSH_HOME/wsl-agent.json）
+    if (route === '/config' || route === '/config/') {
+      if (req.method === 'GET') return sendJson(res, 200, { ok: true, config: publicConfig() });
+      if (req.method !== 'POST') return sendJson(res, 405, { ok: false, error: '需要 GET 或 POST' });
+      const body = await readBody(req);
+      const next = normalizeConfig(body, defaults);
+      if (!next.workspaces.length) return sendJson(res, 400, { ok: false, error: '至少要配置一个工作区（每项要有 root）' });
+      try { applyConfig(next); } catch (err) { return sendJson(res, 500, { ok: false, error: `保存失败：${err?.message || err}` }); }
+      return sendJson(res, 200, { ok: true, config: publicConfig(), workspaces: listAll() });
+    }
 
     if (route === '/start' || route === '/stop' || route === '/restart') {
       if (req.method !== 'POST') return sendJson(res, 405, { ok: false, error: '需要 POST' });
