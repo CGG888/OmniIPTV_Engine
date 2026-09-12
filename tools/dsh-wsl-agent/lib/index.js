@@ -128,12 +128,15 @@ export function apply(ctx, config = {}) {
     res.writeHead(code, { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store', 'content-length': Buffer.byteLength(body) });
     res.end(body);
   };
-  /** 所有自定义路由的统一入口：先过围栏，再过"这个 key 存不存在"。 */
-  async function handle(req, res, pathname) {
+  /** 所有自定义路由的统一入口：先过围栏，再过"这个 key 存不存在"。
+   *  **框架只传 (req, res)，没有第三个 pathname 参数** —— 路径必须自己从 req.url 取。
+   *  （第一版按 (req,res,pathname) 写；单测的假实现"更宽容"地补了第三个参数，于是真机上
+   *   pathname 是 undefined，一进函数就 TypeError，被 webserver 的统一错误兜底吞成 400 空体。） */
+  async function handle(req, res) {
     const gate = checkTrust(req, cfg.trustedHosts);
     if (!gate.ok) return sendJson(res, gate.code, { ok: false, error: gate.reason });
     const url = new URL(req.url, `http://${req.headers.host || '127.0.0.1'}`);
-    const route = pathname.slice(PREFIX.length) || '/';
+    const route = url.pathname.slice(PREFIX.length) || '/';
 
     if (route === '/list' || route === '/list/') return sendJson(res, 200, { ok: true, trustedHosts: cfg.trustedHosts, workspaces: listAll() });
 
