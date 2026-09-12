@@ -495,11 +495,33 @@ function artifactLicence(name) {
   if (!sha) return { ok: false, sha: '', state: 'none', reason: '产物名里没有 commit 短 sha：无法关联验收，按 fail-closed 不许删' };
   const r = commitArchive.get(sha);
   if (!r) return { ok: false, sha, state: 'none', reason: `没有 ${sha} 的验收归档（不是本插件门禁出的包，或归档已被裁剪）` };
+  // ★ **免验收的提交不受本许可约束**（用户口径 2026-09-13）：纯文档 / 工具改动根本不做实体机验收
+  //   （`settleAcceptance` 对这两类直接 return），所以它们的产物**没有"待验收"这回事** ——
+  //   拿"已通过验收"当删除前提会让这些包永远删不掉（实测：dist/ 里堆着 e4acd7d[docs]、19c0aa2[tools]
+  //   之类名字的包，全都灰着删除按钮）。它们的二进制与上一版逐字节等同，删掉不需要任何验收。
+  if (r.kind === 'docs' || r.kind === 'tools') {
+    return { ok: true, sha, state: 'exempt', exempt: true, reason: `${kindLabel(r.kind)}：免实体机验收，产物可直接删` };
+  }
   const a = r.acceptance || blankAcceptance();
+  // ★ **门禁没过的提交是死胡同**（用户口径 2026-09-13）：规则是"再提一个新提交修正后重推"，
+  //   这个提交既不会被推、也不需要验收 —— 它的产物不是验收对象，所以不受删除许可约束。
+  //   （已通过验收的不受影响：那说明门禁早就过了，只是之后手动跑了别的任务。）
+  const eff = r.gateStatus || r.status || 'none';
+  if (eff !== 'pass' && a.state !== 'passed') {
+    const why = (eff === 'fail' || eff === 'stopped') ? `门禁未通过（${eff}）` : `还没有门禁记录（${eff}）`;
+    return { ok: true, sha, state: 'nogate', exempt: true, reason: `${why}：这类提交由新提交修正后重推，不需要验收，产物可直接删` };
+  }
   if (a.state === 'passed') return { ok: true, sha, state: a.state, reason: `已通过实体机验收${a.at ? '（' + a.at + '）' : ''}` };
   if (a.state === 'pending') return { ok: false, sha, state: a.state, reason: '还在待验收：验收通过后才能删（它就是验收的对象）' };
   if (a.state === 'failed') return { ok: false, sha, state: a.state, reason: '实体机验收未通过：先修完重出包，再删旧的' };
   return { ok: false, sha, state: a.state, reason: '还没有验收记录：验收通过后才能删' };
+}
+
+/** 列表里**每一行**的删除许可都现算一次：必须在 `linkArtifacts()` **之后**调用 ——
+ *  名字里带的新 sha 的归档行是它刚建出来的，先算许可会把"有归档（免验收/门禁未过）"误判成"没有归档"，
+ *  于是面板上的删除按钮会灰着（实测：e2e 里新放的包第一次刷新就拿到"没有归档"）。 */
+function applyArtifactLicences() {
+  for (const a of artifacts) a.del = artifactLicence(a.name);
 }
 
 /** 某个 sha 对应的、**现在还在产物列表里**的产物快照（按名字排序，便于比较）。
@@ -519,6 +541,24 @@ function settleAcceptance(job) {
   if (!r) return;
   if (job.exitCode === 0 && /check/.test(job.action)) r.checked = true; // 门禁真的跑过并通过
   if (r.kind === 'docs' || r.kind === 'tools') return; // 免验收的两类：不生成待验收
+  // ★ **门禁没过的提交不进待验收**（用户口径 2026-09-13）：它的处置是"再提一个新提交修正后重推"，
+  //   既不会被推、也不需要验收 —— 而"待验收"会把删除按钮锁死（没验收通过就不许删），
+  //   于是 dist/ 里堆着一批永远不会被验的死包。这里把非 pass 的裁决记成 state=none（保留产物快照，
+  //   便于面板显示"为什么不用验"），**已 passed 的结论不动**（那是人工结论，不该被后续失败任务抹掉）。
+  const eff = r.gateStatus || r.status || 'none';
+  if (eff !== 'pass') {
+    const a0 = r.acceptance || blankAcceptance();
+    if (a0.state !== 'passed') {
+      const snap0 = artifactSnapshot(k);
+      r.acceptance = {
+        ...blankAcceptance(), state: 'none', artifacts: snap0, dirty: !!r.dirty,
+        note: `门禁结论 ${eff}：由新提交修正后重推，本提交不需要验收`,
+      };
+      push(`[验收] ${k} 门禁结论 ${eff} → 不进入待验收（修正请提新提交；其产物不再受删除许可约束）`, 'warn');
+      saveState();
+    }
+    return;
+  }
   const snap = artifactSnapshot(k);
   if (!snap.length) return; // 这一轮没出包（只门禁）→ 没什么可验收的
   r.dirty = !!job.dirtyAtStart;
@@ -1268,48 +1308,146 @@ const feedbackText = (v) => [
   ].join('\n')) : ['（没有反馈）']),
   '',
 ].join('\n');
-/** 推送一次（`POST /push` 与"验收通过后自动推送"共用）。**先过与 pre-push 钩子同一套判定**（fail-closed）。 */
-async function doPush(refWanted = '') {
-  const ref = String(refWanted || watch.ref || 'github/main');
+/** 推送时给 git 的**一次性凭据文件**路径：`-c credential.helper=store --file=<路径>` 里的值会被
+ *  git 按 shell 规则再拆一次词，含空格的路径必须带引号（反斜杠在拆词里是转义符，一并换成正斜杠）。
+ *  实测：仓库路径 `D:\github\OmniIPTV Engine\…` 不加引号时 store 收到空 `--file` → 打印 usage →
+ *  回落到交互认证 → `could not read Username …: terminal prompts disabled`（2026-09-13）。 */
+const gitHelperFileArg = (p) => `"${String(p).replace(/\\/g, '/').replace(/(["\\])/g, '\\$1')}"`;
+
+/** `watch.ref` 是**远端跟踪引用**（`github/main`），**不是分支名** —— 直接拿它当 refspec 源会推错东西
+ *  （2026-09-13 实测事故）：`git push github github/main` 把跟踪引用本身推成远端的
+ *  `refs/remotes/github/main` → **`main` 一动不动**，远端还多了个垃圾引用；更糟的是 pre-push 钩子
+ *  把它当"新分支"、只校验末端提交，门禁的逐提交判定被绕过。
+ *  这里统一归一成**远端分支名**，最终推 `HEAD:refs/heads/<branch>`。
+ *  `main` → `main`；`github/main` / `origin/main` → `main`；`HEAD`/`refs/remotes/…` → ''（交给调用方兜底）。 */
+function pushBranchOf(ref) {
+  const s = String(ref || '').trim();
+  if (!s || s === 'HEAD' || s.startsWith('refs/remotes/') || s.startsWith('refs/tags/')) return '';
+  if (s.startsWith('refs/heads/')) return s.slice('refs/heads/'.length);
+  if (s.startsWith('refs/')) return '';
+  const parts = s.split('/').filter(Boolean);
+  if (parts.length <= 1) return parts[0] || '';
+  return parts.slice(1).join('/');
+}
+
+/** 推送/清理共用的**一次性凭据上下文**：铺好凭据文件并给出前置的 git 参数（`-C` + `-c` 那几项）。
+ *  调用方 `try { ...用 ctx.args... } finally { ctx.done() }`。失败时 `ctx.err` 就是可以直接回给面板的对象。 */
+async function pushCredContext(ref) {
   let remote = '';
   try { remote = execFileSync('git', ['-C', WIN_REPO, 'remote', 'get-url', REMOTE_NAME], { encoding: 'utf8' }).trim(); } catch { remote = ''; }
-  if (!remote) return { ok: false, blocked: true, ref, error: `读不到远端 ${REMOTE_NAME}` };
+  if (!remote) return { ok: false, err: { ok: false, blocked: true, ref, error: `读不到远端 ${REMOTE_NAME}` } };
   const isHttp = /^https?:\/\//i.test(remote);
-  const verdict = pushReadinessRange(watch.ref, 'HEAD');
-  if (!verdict.ok) return { ok: false, blocked: true, ref, error: verdict.reason, range: verdict.range };
   const repo = isHttp ? currentRepoKey() : '';
   let token = '';
   if (isHttp) {
     const r = await resolveRepoToken(repo, false, currentRepoRaw());
     if (!r.ok) {
-      return { ok: false, blocked: true, ref, repo, error: `该仓库没有可用推送凭据（${repo}）：${r.warn || '未配置'}`, token: stripToken(r) };
+      return { ok: false, err: { ok: false, blocked: true, ref, repo, error: `该仓库没有可用推送凭据（${repo}）：${r.warn || '未配置'}`, token: stripToken(r) } };
     }
     token = r.token;
   }
   const tmp = join(dirname(TOKEN_FILE), `push-cred-${process.pid}-${Date.now()}`);
+  const args = ['-C', WIN_REPO];
+  if (isHttp) {
+    // ★ 一次性凭据文件的**内容形态**也是实测出来的（见 `.tmp/probe-credmatch.mjs`）：
+    //   - 只写 host 级条目（`https://git:tok@github.com`）+ `credential.useHttpPath=true`
+    //     → git 请求里带 path，而 store **匹配不到 host-only 条目** → 退化成交互认证 →
+    //     `could not read Username for 'https://github.com/…': terminal prompts disabled`（2026-09-13 实测）；
+    //   - 带 path 的条目（`…/CGG888/OmniIPTV_Engine.git`）在 useHttpPath 开/关**两种模式下都能命中**。
+    //   两条都写：与 git 模式无关，且文件只有这一份凭据、用完 `finally` 删除。
+    const ru = new URL(remote);
+    const rawPath = ru.pathname.replace(/^\/+/, '');
+    writeFileSync(tmp, `https://git:${token}@${ru.host}/${rawPath}\nhttps://git:${token}@${ru.host}\n`, { encoding: 'utf8', mode: 0o600 });
+    // ★ `-c credential.helper=<值>` 的值**会被 git 再按 shell 规则拆词**（split_cmdline）：
+    //   本仓库路径里有空格（`D:\github\OmniIPTV Engine\…`）→ 不加引号时 `store --file=D:\github\OmniIPTV`
+    //   被拆成两段，store 收到空的 `--file` → 打印 usage，随后回落到交互认证（2026-09-13 实测；
+    //   与 `storeCredEdit` 那条注释同一个坑，只是这次出在推送的 argv 上）。
+    args.push('-c', 'credential.helper=', '-c', `credential.helper=store --file=${gitHelperFileArg(tmp)}`, '-c', 'credential.useHttpPath=true');
+  }
+  return {
+    ok: true, args, token, isHttp, remote,
+    tokenInfo: isHttp ? { ok: true, repo, fp: tokenFp(token) } : { ok: null, repo: '', note: '远端不是 https，无需凭据' },
+    done: () => { try { rmSync(tmp, { force: true }); } catch { /* 忽略 */ } },
+  };
+}
+
+/** 推送一次（`POST /push` 与"验收通过后自动推送"共用）。**先过与 pre-push 钩子同一套判定**（fail-closed）。 */
+async function doPush(refWanted = '') {
+  const wantRaw = String(refWanted || watch.ref || '');
+  const head = commitInfo();
+  // 目标分支：优先取显式 ref / watch.ref 归一后的分支名，其次用当前分支名
+  const branch = pushBranchOf(wantRaw) || pushBranchOf(head.branch);
+  const ref = branch ? `${REMOTE_NAME}/${branch}` : (wantRaw || `${REMOTE_NAME}/main`);
+  if (!branch) {
+    return { ok: false, blocked: true, ref, error: `解析不出要推送的分支名（ref=${wantRaw || '（空）'}）：用 POST /push {ref:"<分支名>"} 明确指定` };
+  }
+  // ★ 本地在别的分支上却往目标分支推 = 把 feature 分支的内容塞进 main。这种"意外合并"必须拦下
+  //  （detached HEAD 不算：那正是"我已经验过这个提交，就推它"的正常用法）。
+  const cur = String(head.branch || '');
+  if (cur && cur !== 'HEAD' && cur !== branch) {
+    return { ok: false, blocked: true, ref, error: `当前本地分支是 ${cur}，而推送目标是 ${branch}：先切到 ${branch}（或显式 POST /push {ref:"${cur}"}）` };
+  }
+  const verdict = pushReadinessRange(watch.ref, 'HEAD');
+  if (!verdict.ok) return { ok: false, blocked: true, ref, error: verdict.reason, range: verdict.range };
+  const ctx = await pushCredContext(ref);
+  if (!ctx.ok) return ctx.err;
   const t0 = Date.now();
   let res = { code: -1, out: '', err: '' };
   try {
-    if (isHttp) writeFileSync(tmp, `https://git:${token}@${repo.split('/')[0]}\n`, { encoding: 'utf8', mode: 0o600 });
-    const args = ['-C', WIN_REPO];
-    if (isHttp) args.push('-c', 'credential.helper=', '-c', `credential.helper=store --file=${tmp}`, '-c', 'credential.useHttpPath=true');
-    args.push('push', REMOTE_NAME, ref);
-    res = await runGit(args, 180000);
+    // ★ 推的是 `HEAD:refs/heads/<branch>`，**不是** `watch.ref` 那个跟踪引用（见 pushBranchOf 的事故注释）。
+    ctx.args.push('push', REMOTE_NAME, `HEAD:refs/heads/${branch}`);
+    res = await runGit(ctx.args, 180000);
   } finally {
-    try { rmSync(tmp, { force: true }); } catch { /* 忽略 */ }
+    ctx.done();
   }
   const seconds = Math.round((Date.now() - t0) / 1000);
-  const summary = redactSecrets(String(res.err || res.out).trim().split('\n').filter(Boolean).slice(-3).join(' | '), [token]);
-  const tokenInfo = isHttp ? { ok: true, repo, fp: tokenFp(token) } : { ok: null, repo: '', note: '远端不是 https，无需凭据' };
+  const summary = redactSecrets(String(res.err || res.out).trim().split('\n').filter(Boolean).slice(-3).join(' | '), [ctx.token]);
+  const tokenInfo = ctx.tokenInfo;
   pushedCache.at = 0; // 让"已推送"立刻反映（否则要等 5s 缓存过期）
   if (res.code === 0) {
-    push(`[推送] 成功 → ${REMOTE_NAME} ${ref}（${seconds}s）`, 'ok');
+    push(`[推送] 成功 → ${REMOTE_NAME} ${ref}（HEAD → refs/heads/${branch}，${seconds}s）`, 'ok');
     broadcastStatus();
-    return { ok: true, blocked: false, ref, repo, seconds, summary, token: tokenInfo };
+    return { ok: true, blocked: false, ref, branch, repo: ctx.isHttp ? currentRepoKey() : '', seconds, summary, token: tokenInfo };
   }
   push(`[推送] 失败 → ${REMOTE_NAME} ${ref}（${seconds}s）：${summary}`, 'error');
   broadcastStatus();
-  return { ok: false, blocked: false, ref, repo, seconds, summary, error: summary || '推送失败', token: tokenInfo };
+  return { ok: false, blocked: false, ref, branch, repo: ctx.isHttp ? currentRepoKey() : '', seconds, summary, error: summary || '推送失败', token: tokenInfo };
+}
+
+/** **只清一种东西**：远端上 `refs/remotes/<远端名>/*` 的垃圾引用 —— 那是"把远端跟踪引用当 refspec 源推出去"
+ *  这个 bug 的产物（2026-09-13 事故，见 pushBranchOf）。**不接受任意 ref 名**（不做通用删除），
+ *  模式写死、先列出再逐个删，删除结果进日志。 */
+async function pushCleanup() {
+  const ref = `${REMOTE_NAME}/refs-remotes`;
+  const ctx = await pushCredContext(ref);
+  if (!ctx.ok) return ctx.err;
+  const t0 = Date.now();
+  const deleted = [];
+  try {
+    const pat = `refs/remotes/${REMOTE_NAME}/*`;
+    const ls = await runGit([...ctx.args, 'ls-remote', REMOTE_NAME, pat], 60000);
+    if (ls.code !== 0) {
+      const why = redactSecrets(String(ls.err || ls.out).trim().split('\n').filter(Boolean).slice(-1)[0] || `exit=${ls.code}`, [ctx.token]);
+      push(`[清理] 列远端引用失败：${why}`, 'error');
+      return { ok: false, ref, error: `列远端引用失败：${why}`, token: ctx.tokenInfo };
+    }
+    const names = String(ls.out).split('\n').map((l) => l.trim().split(/\s+/)[1]).filter((n) => n && n.startsWith(`refs/remotes/${REMOTE_NAME}/`));
+    for (const n of names) {
+      const r = await runGit([...ctx.args, 'push', REMOTE_NAME, '--delete', n], 120000);
+      if (r.code === 0) deleted.push(n);
+      else {
+        const why = redactSecrets(String(r.err || r.out).trim().split('\n').filter(Boolean).slice(-1)[0] || `exit=${r.code}`, [ctx.token]);
+        push(`[清理] 删除远端垃圾引用失败 ${n}：${why}`, 'warn');
+      }
+    }
+  } finally {
+    ctx.done();
+  }
+  const seconds = Math.round((Date.now() - t0) / 1000);
+  push(`[清理] 远端 ${REMOTE_NAME} 的 refs/remotes/* 垃圾引用：删除 ${deleted.length} 个`
+    + (deleted.length ? `（${deleted.join('、')}）` : '（没有）') + `（${seconds}s）`, deleted.length ? 'ok' : 'info');
+  broadcastStatus();
+  return { ok: true, ref, deleted, seconds, token: ctx.tokenInfo };
 }
 /** `/status` 里的反馈摘要（**只回计数与最新一条**，不塞整个队列）。 */
 function feedbackSummary() {
@@ -2553,7 +2691,6 @@ function mergeArtifactRows(remoteRows) {
     rows.push({
       ...a, remote: true, local: !!l, localOnly: false, sizeMatch: same,
       pulled: same, localPath: same || l ? (l || {}).localPath || '' : '', localSize: l ? l.localSize : 0,
-      del: artifactLicence(a.name),
     });
   }
   for (const l of locals.values()) {
@@ -2561,7 +2698,6 @@ function mergeArtifactRows(remoteRows) {
       name: l.name, raw: '', size: l.size, mtime: l.mtime,
       remote: false, local: true, localOnly: true, sizeMatch: true,
       pulled: true, localPath: l.localPath, localSize: l.localSize,
-      del: artifactLicence(l.name),
     });
   }
   // 远端在前、仅本地的排后面（面板上"哪些只剩本地一份"一眼可辨）；各自按时间倒序
@@ -2604,6 +2740,7 @@ function refreshArtifacts() {
       artifacts = mergeArtifactRows(remote);
       pruneRemoteArtifacts(); // 远端 dist/ 只留最近 N 个（按时间），其余删掉
       linkArtifacts(); // 产物名里带短 sha → 挂到对应 commit
+      applyArtifactLicences(); // ★ 必须在 linkArtifacts **之后**（新 sha 的归档行刚建出来，见函数注释）
       const last = history[history.length - 1];
       emit({ type: 'artifacts', artifacts, commit: last ? last.commit : commitInfo().sha });
       resolve(artifacts);
@@ -2665,7 +2802,7 @@ function pruneRemoteArtifacts() {
   for (const a of drop) {
     const i = artifacts.indexOf(a);
     if (i < 0) continue;
-    if (a.local) artifacts[i] = { ...a, remote: false, localOnly: true, raw: '', size: a.localSize || a.size, del: artifactLicence(a.name) };
+    if (a.local) artifacts[i] = { ...a, remote: false, localOnly: true, raw: '', size: a.localSize || a.size };
     else artifacts.splice(i, 1);
   }
   const child = wslSpawn(`cd "$HOME/${WSL_HOME_REPO}/dist" && rm -f -- ${names}`);
@@ -3768,9 +3905,14 @@ function renderArtifacts(list, commit, hint) {
     const sha = artShaOf(a.name);
     const rec = (lastStatus && (lastStatus.commits || []).find((c) => c.sha === sha)) || null;
     const accS = (rec && rec.acceptanceState) || 'none';
+    // 免验收的提交（纯文档 / 工具改动）不参与验收：产物名里可能带着它们的 sha（构建时 HEAD 就是这个提交），
+    // 但"待验收/已验收"对它们没有意义 —— 列表里明确标「免验收」，别让人对着灰按钮猜。
+    const exempt = !!(rec && (rec.kind === 'docs' || rec.kind === 'tools'));
     const accCell = !rec ? '<span class="muted">—</span>'
-      : '<span class="badge b-acc-' + esc(accS === 'none' ? 'none' : accS) + '">'
-        + esc(accS === 'pending' ? '待验收' : accS === 'passed' ? '已验收' : accS === 'failed' ? '验收未过' : '无验收') + '</span>';
+      : exempt
+        ? '<span class="badge b-' + esc(rec.kind) + '" title="' + esc(accKindText(rec.kind) + '：免实体机验收（不进产物/与上版等同），产物不参与验收）') + '">免验收</span>'
+        : '<span class="badge b-acc-' + esc(accS === 'none' ? 'none' : accS) + '">'
+          + esc(accS === 'pending' ? '待验收' : accS === 'passed' ? '已验收' : accS === 'failed' ? '验收未过' : '无验收') + '</span>';
     // 本地列：远端 ∪ 本地之后有三种真实状态（已拉回 / 本地那份大小对不上 / 只剩本地一份）
     let localCell;
     if (a.localOnly) localCell = '<span class="loc only" title="远端那份已被保留策略清理，本地还留着">仅本地</span>';
@@ -3968,9 +4110,26 @@ function renderAcceptance(s) {
     + (cur.dirty ? ' · <span class="badge b-acc-fail">脏树构建</span>' : '');
   // 「没有验收记录」的提交（例如从产物行点进来一个历史包）：说清楚为什么不能验收，别让人对着灰按钮猜
   if (acc.state === 'none') {
-    body.innerHTML = '<div class="muted">这个提交没有验收记录：'
-      + (cur.dirty ? '构建时工作树是脏的（不能作为验收依据）。' : '（还没出过包，或归档里还没生成待验收条目）。')
-      + '要在它上面验收，先在这条提交上跑一次门禁并出包（面板工具条「build …」或「本地门禁」）。</div>';
+    // ★ 免验收的两类（纯文档 / 工具改动）要单独说：它们**本来就不该在这里操作**
+    //   （产物与上一版逐字节等同），而且它们的产物可以直接删 —— 用户口径 2026-09-13。
+    const exempt = (cur.kind === 'docs' || cur.kind === 'tools');
+    // ★ 门禁没过的提交：处置是"提一个新提交修正后重推"，**不需要验收、也不需要在这里推**
+    //   （用户口径 2026-09-13）；它的产物同样可以直接删。
+    const eff = cur.gateStatus || cur.status || 'none';
+    const gateBad = (eff === 'fail' || eff === 'stopped' || eff === 'skipped');
+    body.innerHTML = exempt
+      ? '<div class="muted">这个提交是 <b>' + esc(accKindText(cur.kind)) + '</b>：<b>免实体机验收</b>'
+        + (cur.kind === 'tools' ? '（工具改动不进产物，产物与上版逐字节等同）' : '（纯文档不改产物）')
+        + ' —— 所以这里没有要你确认的东西；它的产物在下面产物卡里是可直接删的。'
+        + '要验收请选一条**进了产物**的提交（胶囊是"有验收记录"的那些；需要时先在那条提交上跑门禁出包）。</div>'
+      : gateBad
+        ? '<div class="muted">这个提交的门禁结论是 <span class="e">' + esc(eff) + '</span>'
+          + (cur.errorKind && cur.errorKind !== 'none' ? '（分类 ' + esc(cur.errorKind) + '）' : '')
+          + '：按流程**提一个新的修正提交**，由新提交去走门禁 → 出包 → 验收 → 推送 —— '
+          + '这个提交既不需要推送、也不需要验收，它的产物可以直接删。</div>'
+        : '<div class="muted">这个提交没有验收记录：'
+          + (cur.dirty ? '构建时工作树是脏的（不能作为验收依据）。' : '（还没出过包，或归档里还没生成待验收条目）。')
+          + '要在它上面验收，先在这条提交上跑一次门禁并出包（面板工具条「build …」或「本地门禁」）。</div>';
     return;
   }
   const arts = (acc.artifacts || []).length ? acc.artifacts : (cur.artifacts || []);
@@ -4662,6 +4821,12 @@ const server = createServer(async (req, res) => {
         });
       }
       return json(r.ok ? 200 : (r.blocked ? 409 : 500), r);
+    }
+    // 一次性修复入口：清掉远端上 `refs/remotes/<远端名>/*` 的垃圾引用（2026-09-13 推送 bug 的产物，
+    // 见 pushBranchOf 注释）。**只删这一个写死的模式**，不接受任意 ref 名。
+    if (act === 'push-cleanup') {
+      const r = await pushCleanup();
+      return json(r.ok ? 200 : 500, r);
     }
     // stop 必须走 killCurrentJob：它是**控制动作**，既不能受 runAction 的 `if (current)` 守卫
     // 阻挡（那会让停止按钮形同虚设），也不该在 history 里记一条 PASS 挤掉真实构建结果。

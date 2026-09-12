@@ -171,7 +171,8 @@ store 的 host 级兜底（**仅当该 host 只有一条**时才用，并带告�
 | `GET /tokens` | 每仓库的凭据状态：`{ok, repo, source, fp(sha256 前 8 位), warn}` + 明文 store 条目的 host/path/用户/指纹。**永不回真值**；`&force=1` 重新问一次 git，`&plain=1` 纯文本 |
 | `POST /token-bind` | **绑定 = 拉起 git 凭据**：`{repo?, repoRaw?, helper?}` → 跑 `git credential fill`（允许交互 → **GCM 弹原生窗口**让你登录/粘贴），成功后写到所选后端。本机命令行也可用 `{mode:"stdin", secret, username}`（值只进 git，不回显） |
 | `POST /token-clear` | `{repo?, repoRaw?, helper?}` → `git credential reject`（含各 path 变体） |
-| `POST /push` | `{ref?}` → **先过与 pre-push 钩子同一套判定**（不过就 409 + 原因），再 `git push github <ref>`：token 经一次性 0600 凭据文件传给 git，`finally` 删除；输出做凭据样式脱敏；成功/失败都写日志（日志里只有 repo/ref/指纹）。远端不是 https（如本地裸库）时不需要凭据 |
+| `POST /push` | `{ref?}` → **先过与 pre-push 钩子同一套判定**（不过就 409 + 原因），再 `git push github HEAD:refs/heads/<branch>`：token 经一次性 0600 凭据文件传给 git，`finally` 删除；输出做凭据样式脱敏；成功/失败都写日志（日志里只有 repo/ref/指纹）。远端不是 https（如本地裸库）时不需要凭据。**`ref`/`watch.ref` 里的 `github/main` 是远端跟踪引用，会被归一成分支名 `main`**（直接拿它当 refspec 源会把 `refs/remotes/github/main` 推成远端垃圾引用、而 `main` 一动不动 —— 2026-09-13 实测事故）；本地在别的分支上却往目标分支推会被拦下 |
+| `POST /push-cleanup` | 一次性修复入口：清掉远端上 `refs/remotes/<远端名>/*` 的**垃圾引用**（上面那个 bug 的产物）。**只删这一个写死的模式**，不接受任意 ref 名；先 `ls-remote` 列出再逐个删，结果进日志 |
 
 | `GET  /feedback` | **工作区反馈队列**（`?since=<id>`、`&plain=1`）：验收通过→自动推送的结果、推送未完成的原因、验收打回的原因等；每条含 `{id, at, kind, sha, summary, detail, next[]}`。有界 50 条、**持久化（重启不丢）** |
 | `POST /feedback-ack` | `{id}` 或 `{all:true}`：工作区处理完打勾，`/status.feedback.unacked` 随之归零 |
@@ -195,8 +196,17 @@ store 的 host 级兜底（**仅当该 host 只有一条**时才用，并带告�
   「保留最近 N 个」只是**磁盘策略**，不是这里的用户删除，且只统计远端行（本地那份不受影响）。
 - **删除许可（红线）= 该产物对应的提交已通过实体机验收**：`POST /artifact-delete` 对 local/remote/both **一视同仁**，
   名单里只要有一个没许可就 **403 + `denied[]`（逐个给原因）**，**一个都不删**（与"先整份校验再动手"同一纪律）。
-  fail-closed：名字里没有 commit sha、没有归档、状态是 `pending`/`failed`/`none` → 都不许删。
+  fail-closed：名字里没有 commit sha、没有归档 → 都不许删。
   面板据此把行内「删除…」置灰（原因写在 `title`），清理弹窗把它们列成 **「跳过 N 个（原因）」** 并禁用三个范围按钮。
+- **不是验收对象的产物可以直接删**（用户口径 2026-09-13 —— 只有"改了代码的产物"才是验收对象）：
+  | 提交类型 | 验收 | 产物的删除许可 |
+  |---|---|---|
+  | 纯文档 / 工具改动 | 免（产物与上版逐字节等同） | **直接可删**（`state=exempt`；面板验收列显示「免验收」） |
+  | 门禁**没过**（fail/stopped）或还没门禁记录 | 不进入待验收 —— 规则是"**再提一个新提交修正后重推**"，这类提交不推也不验 | **直接可删**（`state=nogate`） |
+  | 进产物且门禁通过 → 待验收 | 必须 | **不可删**（它在等实体机结论，删掉就把待验收这件事抹掉） |
+  | 进产物且验收通过 | 已验 | 可删 |
+  | 进产物但**人工打回** | 未通过 | 不可删（它是"哪里没通过"的证据，修完重出包再删） |
+  面板在这一行的「验收」列会写明属于哪种；点它时验收卡也会解释"为什么这里不需要/不能操作"。
 - **点选验收对象**（决定验收卡片在验哪个提交）：点「按 commit 回查」的**行**、点**产物行**、点验收卡上的**胶囊**
   都行；**产物行按文件名里的 sha 选**（不是当前 HEAD）。选中的提交若没有验收记录，卡片会说明原因而不是悄悄换成别的提交。
 - **手动推送**：回查表每行一颗「推送」，**只对 HEAD 开放**（推历史要强推/新分支，面板不做），不满足时置灰并把原因写在 `title`；
@@ -204,6 +214,12 @@ store 的 host 级兜底（**仅当该 host 只有一条**时才用，并带告�
 
 **安全四条**：① 控制类路由默认**仅回环**（`allowLanControl=false` 时局域网连写都进不来）；② 不进 argv / 父进程 env / 日志 / 配置文件；
 ③ `GET /config`、`/status`、SSE 只给**指纹**；④ 无凭据时 **fail-closed**，绝不复用别的仓库的 token。
+
+**两个"路径里带空格"的坑（都实测踩过，改回去就废）**：`-c credential.helper=store --file=<路径>` 的值会被 git
+**再按 shell 规则拆词**，路径含空格（本仓库 `D:\github\OmniIPTV Engine\…`）时必须带引号（`.tmp/probe-credmatch.mjs`
+把这条钉住了）；而且一次性凭据文件里要写**带 path 的那一条**（`…/owner/repo.git`）—— 只写 host 级条目时，
+`credential.useHttpPath=true` 下 git 请求带 path、store 匹配不到 host-only 条目，会退化成交互认证并报
+`could not read Username …: terminal prompts disabled`。
 
 
 两点必须知道：
@@ -452,4 +468,4 @@ GitHub 的日志接口返回 zip（且匿名请求 403），agent 用 credential
 
 > 面板里「触发方式」的 ①/②/③ 就是对应这三种用法；上表把机制名换成了流程名，避免歧义。
 
-> 最后更新：2026-09-13 06:05
+> 最后更新：2026-09-13 06:55
