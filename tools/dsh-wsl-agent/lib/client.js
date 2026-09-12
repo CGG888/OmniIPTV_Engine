@@ -50,6 +50,8 @@ window.__ModuleLoader__.load({
       manual: '什么都不自动触发。要跑就点「本地门禁」「cargo check」或任务区的 build。',
     };
     const modeText = (m) => (m === 'commit' ? '本地 commit 后触发' : m === 'manual' ? '仅手动（用本地门禁按钮）' : 'push 后触发');
+    // 改动类型（agent 侧按 GitHub CI 当年的 paths-ignore 同一套路径规则判定）
+    const KIND_TEXT = { docs: '纯文档·免门禁', mixed: '文档+代码·需门禁', code: '纯代码·需门禁', unknown: '未知' };
     // **必须把出包类型显式写出来**：只显示"附加 xxx"时，"一个架构都没勾"和"没配置"在界面上
     // 长得一模一样，用户看不出这一轮到底会不会 build（反馈原文："要显示对应的 build 类型"）。
     const packText = (arch) => (String(arch || '').trim() ? '出包 ' + arch : '不出包（只 sync → check）');
@@ -128,7 +130,10 @@ window.__ModuleLoader__.load({
         try {
           const r = await fetch(API + '/proxy/' + action + '?ws=' + encodeURIComponent(sel), { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body || {}) });
           const j = await r.json().catch(() => null);
-          setActMsg(j && j.ok ? ('已下发：' + action) : ('下发失败：' + ((j && j.error) || r.status)));
+          // agent 对纯文档提交会**拒跑门禁**并给出 reason（那是设计，不是失败）——
+          // 直接显示"下发失败"会让人以为坏了。
+          setActMsg(j && j.skipped ? ('已跳过：' + (j.reason || '无需门禁'))
+            : j && j.ok ? ('已下发：' + action) : ('下发失败：' + ((j && j.error) || r.status)));
         } catch (e) { setActMsg('下发失败：' + (e && e.message ? e.message : e)); } finally { setBusy(''); }
       };
       const retryLast = () => {
@@ -195,7 +200,8 @@ window.__ModuleLoader__.load({
             actMsg ? React.createElement('div', { style: { color: '#94a3b8', marginTop: 4 } }, actMsg) : null,
 
           st ? React.createElement('div', { style: { border: '1px solid #1e293b', borderRadius: 8, padding: 10 } },
-            row('HEAD', (st.commit && st.commit.sha) || '?'),
+            row('HEAD', ((st.commit && st.commit.sha) || '?')
+              + (st.commit && st.commit.kind ? '（' + (KIND_TEXT[st.commit.kind] || '未知') + '）' : '')),
             row('当前任务', st.running ? ('#' + st.running.id + ' ' + st.running.action + ' · ' + st.running.seconds + 's') : '空闲'),
             row('最近任务结果', st.lastJob ? ('#' + st.lastJob.id + ' ' + (st.lastJob.exitCode === 0 ? 'PASS' : 'FAIL')
               + (st.lastJob.errorKind && st.lastJob.errorKind !== 'none' ? ' · ' + st.lastJob.errorKind : '')) : '—'),

@@ -264,8 +264,54 @@ function gitRev(ref) {
   }
 }
 
-function emit(event) {
-  const payload = `data: ${JSON.stringify(event)}\n\n`;
+// --- 改动分类：纯文档 / 文档+代码 / 纯代码 -----------------------------------
+/** "文档路径"刻意与 GitHub CI **收窄触发条件前**的 paths-ignore 完全一致
+ *  （`179f353` 之前的 ci.yml：`*.md` / `**\/*.md` / `docs\/**` / `tasks\/**`）——
+ *  这样"本地要不要门禁"和"当年 GitHub 要不要跑 CI"用的是同一把尺子，不会各说各话。 */
+const isDocPath = (p) => /\.md$/i.test(p) || /^(docs|tasks)\//i.test(p);
+const KIND_LABEL = { docs: '纯文档', mixed: '文档+代码', code: '纯代码', unknown: '未知' };
+const kindLabel = (k) => KIND_LABEL[k] || KIND_LABEL.unknown;
+
+/** 分类结果按 `from..to` 缓存：/status 每次广播都要显示类型，不能每广播都去 fork git。 */
+const clsCache = new Map();
+function classifyFiles(files) {
+  const list = (files || []).filter(Boolean);
+  if (!list.length) return { kind: 'unknown', files: 0, docsCount: 0, sample: [] };
+  const docs = list.filter(isDocPath).length;
+  return {
+    kind: docs === list.length ? 'docs' : docs === 0 ? 'code' : 'mixed',
+    files: list.length, docsCount: docs, sample: list.slice(0, 4),
+  };
+}
+const gitNames = (args) => {
+  try {
+    // `-c core.quotepath=false`：否则 git 会把非 ASCII 路径**转义并加引号**
+    // （`"tasks/docs/\347\273\217…md"`），于是路径既不以 .md 结尾也不以 tasks/ 开头，
+    // 中文名的文档会**全部被判成代码** —— 本仓库的文档恰好全是中文名。
+    const out = execFileSync('git', ['-C', WIN_REPO, '-c', 'core.quotepath=false', ...args], { encoding: 'utf8' });
+    // 即便关了 quotepath，含引号/控制字符的路径仍会被整段加引号，这里再剥一层。
+    return out.split('\n').map((s) => s.trim()).filter(Boolean)
+      .map((s) => (s.length > 1 && s.startsWith('"') && s.endsWith('"') ? s.slice(1, -1) : s));
+  } catch { return null; }
+};
+/** 提交改动分类。`from` 给了就按 **from..to 这个区间**判 —— 门禁的单位是"自上次已门禁以来改了什么"，
+ *  不是单个提交：只看 HEAD 会漏掉"先提一个代码提交、紧接着提一个文档提交"（那时 HEAD 是纯文档，
+ *  但那个代码提交从未门禁过）。`from` 不是祖先（或解析不到）时自动退回单提交判定。 */
+function classifyChange(to, from) {
+  const key = (from ? from + '..' : '') + to;
+  const hit = clsCache.get(key);
+  if (hit) return hit;
+  let files = null;
+  if (from && to && from !== to) files = gitNames(['diff', '--name-only', from + '..' + to]);
+  if (files === null) files = gitNames(['show', '--name-only', '--pretty=format:', to]);
+  const cls = classifyFiles(files);
+  cls.to = to; cls.from = from || '';
+  if (clsCache.size > 64) clsCache.clear(); // 粗粒度上限足够：活跃的只有最近几个 sha
+  clsCache.set(key, cls);
+  return cls;
+}
+
+function emit(event) {  const payload = `data: ${JSON.stringify(event)}\n\n`;
   for (const res of [...clients]) {
     // 半开连接上 write 会 EPIPE/ERR_STREAM_WRITE_AFTER_END，一个坏连接不能拖垮整轮广播
     if (res.writableEnded || res.destroyed) { clients.delete(res); continue; }
@@ -369,7 +415,9 @@ function status() {
     url: urlWithToken(),
     workspace: WIN_REPO,
     limits: { jobTimeoutMs: JOB_TIMEOUT_MS, idleTimeoutMs: IDLE_TIMEOUT_MS, streamTimeoutMs: STREAM_TIMEOUT_MS, historyMax: HISTORY_MAX, logMaxBytes: LOG_MAX_BYTES },
-    commit: commitInfo(),
+    // HEAD 自身的类型（单提交口径）—— 给面板显示"这个提交要不要门禁"用；
+    // 门禁决策用的是**区间**口径（自上次已处理以来），两者刻意分开，别混。
+    commit: Object.assign(commitInfo(), { kind: classifyChange(commitInfo().sha).kind }),
     running: runningInfo(),
     lastJob: history[history.length - 1] || null,
     history: history.slice(-HISTORY_MAX),
@@ -555,6 +603,23 @@ function autoTick() {
       return;
     }
   }
+  // 纯文档提交不进本地门禁：不需要 cargo check / test，也不需要出包 —— 可以直接推。
+  // 判定单位是「自上次已处理提交以来」的**区间**，不是单个 HEAD（见 classifyChange 注释）；
+  // 类型本身由 commitRecord 按单提交补齐，这里只决定"跑不跑"。
+  const cls = classifyChange(sha, watch.lastBuiltSha);
+  const settled = commitRecord(sha);
+  if (cls.kind === 'docs') {
+    // 记成"已处理"，否则每轮轮询都会重新分类、反复刷同一行日志
+    watch.lastBuiltSha = sha;
+    watch.lastAutoSha = sha.slice(0, 7);
+    watch.lastAutoAt = new Date().toLocaleString('zh-CN', { hour12: false });
+    if (settled) { settled.status = 'skipped'; settled.docsSkipped = true; settled.lastAtMs = Date.now(); }
+    push('[自动] ' + (watch.mode === 'push' ? ref + ' 前进到' : '本地 HEAD 到') + ' ' + watch.lastAutoSha
+      + ' → ' + kindLabel(cls.kind) + '（' + cls.files + ' 个文件全是 .md/docs/tasks）→ 跳过门禁、test 与出包', 'ok');
+    saveState();
+    broadcastStatus();
+    return;
+  }
   watch.lastBuiltSha = sha;
   if (watch.mode === 'push') {
     const rec = commitRecord(sha);
@@ -565,7 +630,8 @@ function autoTick() {
   saveState();
   const pipeline = gatePipeline();
   if (!pipeline) return;
-  push('[自动] ' + (watch.mode === 'push' ? ref + ' 前进到' : '本地 HEAD 到') + ' ' + watch.lastAutoSha + ' → 触发 ' + gateStepsLabel(), 'ok');
+  push('[自动] ' + (watch.mode === 'push' ? ref + ' 前进到' : '本地 HEAD 到') + ' ' + watch.lastAutoSha
+    + ' → ' + kindLabel(cls.kind) + ' → 触发 ' + gateStepsLabel(), 'ok');
   // 任务名带上**完整步骤链**，别只写 build —— 否则"先门禁后出包"在历史表里看不出门禁跑过。
   runAction('auto(' + watch.lastAutoSha + ') ' + gateStepsCompact(), pipeline, { ARCH: resolveArchs().join(',') });
 }
@@ -685,6 +751,8 @@ const SHA_IN_NAME_RE = /-([0-9a-f]{7,40})-openwrt-/i;
 const blankCommit = (sha) => ({
   sha, subject: '', firstAtMs: 0, lastAtMs: 0, jobIds: [], status: 'none',
   errorKind: 'none', errors: [], firstError: '', durationMs: 0, artifacts: [], pushed: false,
+  // 改动类型：docs（纯文档，免门禁）/ mixed（文档+代码）/ code / unknown（取不到改动清单）
+  kind: 'unknown', changedFiles: 0, docsCount: 0, docsSkipped: false,
 });
 
 function commitRecord(sha, subject) {
@@ -693,6 +761,13 @@ function commitRecord(sha, subject) {
   let r = commitArchive.get(k);
   if (!r) { r = blankCommit(k); r.firstAtMs = Date.now(); commitArchive.set(k, r); }
   if (subject && !r.subject) r.subject = subject;
+  // 改动类型在这里**按单提交**补齐：凡是进了归档的 sha（跑过任务、或只是从产物名里认出来的）
+  // 都能显示"纯文档 / 文档+代码 / 纯代码"。注意**不要**把区间口径的结果写到某条记录上 ——
+  // "区间里有代码"不代表"HEAD 这个提交是代码"。
+  if (r.kind === 'unknown') {
+    const c = classifyChange(k);
+    r.kind = c.kind; r.changedFiles = c.files; r.docsCount = c.docsCount;
+  }
   return r;
 }
 
@@ -737,6 +812,8 @@ const commitList = () => [...commitArchive.values()]
     firstAt: stampMs(r.firstAtMs), lastAt: stampMs(r.lastAtMs || r.firstAtMs),
     jobIds: r.jobIds, status: r.status, errorKind: r.errorKind, errorCount: r.errors.length,
     firstError: r.firstError, durationMs: r.durationMs, pushed: r.pushed,
+    kind: r.kind || 'unknown', changedFiles: r.changedFiles || 0, docsCount: r.docsCount || 0,
+    docsSkipped: !!r.docsSkipped,
     artifactCount: r.artifacts.length, artifacts: r.artifacts,
   }));
 
@@ -835,6 +912,16 @@ function loadState() {
       }
       pruneCommits();
     }
+    // 老归档里没有 kind（这次才加的功能）：**启动时补一次**并落盘。
+    // 放到 /commits 序列化里做会让每次状态广播都去 fork git（最多 50 条），代价太大。
+    let backfilled = 0;
+    for (const r of commitArchive.values()) {
+      if (r.kind !== 'unknown') continue;
+      const c = classifyChange(r.sha);
+      r.kind = c.kind; r.changedFiles = c.files; r.docsCount = c.docsCount;
+      if (c.kind !== 'unknown') backfilled++;
+    }
+    if (backfilled) push(`已为 ${backfilled} 条历史归档补上改动类型（纯文档/文档+代码/纯代码）`, 'ok');
     push(`已恢复上次状态：历史 ${history.length} 条、commit 归档 ${commitArchive.size} 个、任务号续至 #${jobSeq}${raw.savedAt ? `（存于 ${raw.savedAt}）` : ''}`, 'ok');
   } catch (err) {
     push(`状态文件读取失败（按全新启动）：${String(err.message).split('\n')[0]}`, 'warn');
@@ -907,6 +994,8 @@ table{width:100%;border-collapse:collapse}td,th{border-bottom:1px solid #1e293b;
 a{color:#60a5fa}.badge{border-radius:4px;padding:1px 6px;font-size:12px}
 .b-env{background:#7f1d1d}.b-link{background:#78350f}.b-compile{background:#1e3a8a}.b-test{background:#4a1d96}.b-other{background:#334155}
 .b-timeout{background:#7c2d12}.b-stopped{background:#3f3f46}
+/* 改动类型徽标：纯文档=灰（免门禁），纯代码/文档+代码=蓝（要门禁）。颜色刻意与"错误分类"错开。 */
+.b-docs{background:#334155;color:#cbd5e1}.b-code{background:#1d4ed8}.b-mixed{background:#5b21b6}.b-unknown{background:#3f3f46;color:#94a3b8}
 .pass{background:#14532d;color:#4ade80;font-weight:700}.fail{background:#7f1d1d;color:#fca5a5;font-weight:700}
 /* 固定行高 + 卡片内滚动：最近任务 5 行 / 当前任务错误 5 行 / 错误汇总 10 行。
    行高统一走 CSS 变量，max-height 由行数算出；错误行强制单行省略 —— 否则长路径
@@ -966,8 +1055,8 @@ button.busy:disabled{opacity:1}
 <thead><tr><th>#</th><th>动作</th><th>commit</th><th>耗时</th><th>结果</th><th>错误</th><th>分类</th><th>首个错误</th></tr></thead><tbody></tbody></table></div></div>
 <div class="card"><b>按 commit 回查</b> <span class="muted">显示 5 行 · 点一行看它的错误与产物</span>
 <div class="scroll h5"><table id="cmts">
-<colgroup><col style="width:11%"><col style="width:8%"><col style="width:9%"><col style="width:7%"><col style="width:7%"><col style="width:8%"><col></colgroup>
-<thead><tr><th>commit</th><th>状态</th><th>分类</th><th>错误</th><th>产物</th><th>推送</th><th>最近时间 / 标题</th></tr></thead><tbody></tbody></table></div>
+<colgroup><col style="width:10%"><col style="width:7%"><col style="width:7%"><col style="width:7%"><col style="width:6%"><col style="width:6%"><col style="width:7%"><col></colgroup>
+<thead><tr><th>commit</th><th>状态</th><th>类型</th><th>分类</th><th>错误</th><th>产物</th><th>推送</th><th>最近时间 / 标题</th></tr></thead><tbody></tbody></table></div>
 <div class="muted" id="cmtMeta">（暂无归档）</div>
 <div id="cmtArts" class="errs flow"></div>
 <div id="cmtErrs" class="errs ten flow"></div></div>
@@ -981,6 +1070,9 @@ const token = new URLSearchParams(location.search).get('token') || '';
 const $ = (id) => document.getElementById(id);
 const log = $('log');
 const esc = (s) => String(s == null ? '' : s).replace(/[&<>]/g, (c) => ({'&':'&amp;','<':'&lt;','>':'&gt;'}[c]));
+// 改动类型标签 —— 浏览器侧必须**自己定义一份**：后端（Node 模块作用域）那套常量这里看不见，
+// 直接把后端名字拿过来用会 ReferenceError（面板整块渲染不出来）。
+const KIND_TEXT = { docs: '纯文档', mixed: '文档+代码', code: '纯代码', unknown: '未知' };
 const fmt = (b) => b > 1048576 ? (b/1048576).toFixed(2)+' MiB' : (b/1024).toFixed(1)+' KiB';
 const fmtLimit = (ms) => (ms ? (ms / 1000) + 's' : '关');
 let lastJob = null, lastArtifacts = [], lastHistory = [], curCommit = '', live = null;
@@ -1093,10 +1185,15 @@ function cmtRow(c) {
   const st = c.status === 'pass' ? '<span class="badge pass">PASS</span>'
     : c.status === 'fail' ? '<span class="badge fail">FAIL</span>'
     : c.status === 'stopped' ? '<span class="badge b-stopped">已停止</span>'
+    : c.status === 'skipped' ? '<span class="badge b-docs">免门禁</span>'
     // 「未跑」太含糊：产物是按文件名里的 sha 挂上来的，门禁可能压根没在这个 sha 上跑过，
     // 并排显示就会被读成「先 build 没门禁」。这里把两种来路分开说清楚。
     : '<span class="badge b-timeout">' + (c.status === 'running' ? '运行中' : (c.pushed ? '已推送·未门禁' : '未门禁')) + '</span>';
-  tr.innerHTML = '<td>' + esc(c.sha) + '</td><td>' + st + '</td>'
+  // 改动类型单独一列：纯文档免门禁、纯代码/文档+代码都要门禁 —— 光看错误分类看不出这件事。
+  const kk = c.kind || 'unknown';
+  const kTag = '<span class="badge b-' + esc(kk) + '" title="改动 ' + (c.changedFiles || 0) + ' 个文件（其中 ' + (c.docsCount || 0) + ' 个文档）'
+    + (kk === 'docs' ? '：纯文档无需门禁 / test / 出包' : '') + '">' + esc(KIND_TEXT[kk] || KIND_TEXT.unknown) + '</span>';
+  tr.innerHTML = '<td>' + esc(c.sha) + '</td><td>' + st + '</td><td>' + kTag + '</td>'
     + '<td><span class="badge b-' + esc(c.errorKind || 'other') + '">' + esc(c.errorKind || 'none') + '</span></td>'
     + '<td class="' + (c.errorCount ? 'e' : 'muted') + '">' + c.errorCount + '</td>'
     + '<td class="' + (c.artifactCount ? 'ok' : 'muted') + '">' + c.artifactCount + '</td>'
@@ -1121,6 +1218,9 @@ function renderCommits(list) {
   const c = lastCommits.find((x) => x.sha === pinnedSha);
   if (!c) return;
   $('cmtMeta').innerHTML = '已选 <b>' + esc(c.sha) + '</b> · ' + esc(c.lastAt || '')
+    + ' · ' + esc(KIND_TEXT[c.kind] || KIND_TEXT.unknown)
+    + (c.changedFiles ? '（' + c.changedFiles + ' 文件' + (c.docsCount ? '，其中文档 ' + c.docsCount : '') + '）' : '')
+    + (c.kind === 'docs' ? ' <span class="muted">→ 无需门禁 / test / 出包</span>' : '')
     + ' · 任务 ' + ((c.jobIds || []).map((i) => '#' + i).join(', ') || '—')
     + ' · 产物 ' + c.artifactCount + ' 个'
     + (c.durationMs ? ' · 耗时 ' + (c.durationMs / 1000).toFixed(1) + 's' : '');
@@ -1368,6 +1468,13 @@ const server = createServer(async (req, res) => {
     // 出不出包按当前设置：架构留空 = 只 sync → check（不再兜底 mipsel）。
     if (act === 'gate') {
       const sha = gitRev('HEAD');
+      // 纯文档不必门禁（用户明确要求）。这里直接跳过并说明原因 —— 想强跑单个任务请用
+      // 任务区的 cargo check / build 按钮（那是显式动作，不该被"门禁"语义拦下）。
+      const cls = classifyChange(sha, watch.lastBuiltSha);
+      if (cls.kind === 'docs') {
+        return json(200, { ok: true, skipped: true, kind: 'docs', files: cls.files,
+          reason: kindLabel(cls.kind) + '（' + cls.files + ' 个文件全是 .md/docs/tasks）：无需门禁、test 与出包' });
+      }
       const archs = resolveArchs();
       const pipeline = gatePipeline(archs);
       if (!pipeline) return json(500, { ok: false, error: '门禁管线构造失败，详见日志' });
