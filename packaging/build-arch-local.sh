@@ -51,13 +51,18 @@ if [ "$TRIPLE" = "x86_64-unknown-linux-musl" ] && [ "$(uname -m)" = "x86_64" ]; 
     # 开工前自证 specs 生效：musl-gcc 的空 specs 会静默退回 glibc 头，
     # C 依赖（ring / SQLite）被编成 glibc 符号，链接期才炸 undefined reference
     # （open64 / __memcpy_chk / stat64 …）。这里提前挡住。
-    if ! "$MUSL_CC" -E -v - </dev/null 2>&1 | grep -q "x86_64-linux-musl"; then
-      cat >&2 <<EOF
+    # 必须"先取输出再匹配"：写成 `if ! cc … | grep -q` 时 grep -q 命中即退出，
+    # cc1 吃 SIGPIPE 返回非 0，叠加 pipefail + `!` 会反转成**误报**（实测 exit=2）。
+    cc_search="$("$MUSL_CC" -E -v - </dev/null 2>&1 || true)"
+    case "$cc_search" in
+      *include/x86_64-linux-musl*) : ;;
+      *)
+        cat >&2 <<EOF
 错误：$MUSL_CC 的 specs 没生效（include 搜索路径里没有 musl 头）。
   修法：bash packaging/bootstrap-musl-x86_64.sh（重装 musl 1.2.x 并生成 specs）
 EOF
-      exit 1
-    fi
+        exit 1 ;;
+    esac
     # ring / SQLite 的 C 侧与最终链接都用 musl-gcc；ring 的构建脚本按
     # `x86_64-linux-musl-gcc` 这个名字找编译器，所以两个名字都指向它（见引导脚本）。
     export CC_x86_64_unknown_linux_musl="$MUSL_CC"
@@ -95,8 +100,10 @@ EOF
     # `file` 会把它说成 "dynamically linked"（内核其实不加载任何解释器），
     # 而空 specs 编出来的 glibc 静态可执行文件倒是会被说成 "statically linked"
     # ——正好判反。真凭据是 INTERP 段 0 个 + NEEDED 项 0 个。
-    interp=$(readelf -l "$BIN" | grep -c INTERP)
-    needed=$(readelf -d "$BIN" 2>/dev/null | grep -c NEEDED)
+    # `|| true` 不能省：`grep -c` 在**计数为 0 时退出码是 1**，而 0 正是这里的
+    # 期望值——少了它，本脚本的 `set -e` 会在成功路径上静默中止。
+    interp=$(readelf -l "$BIN" | grep -c INTERP || true)
+    needed=$(readelf -d "$BIN" 2>/dev/null | grep -c NEEDED || true)
     echo "==> 自包含检查：INTERP=$interp NEEDED=$needed"
     [ "$interp" = "0" ] && [ "$needed" = "0" ] || {
       echo "错误：二进制不是自包含的（INTERP/NEEDED 应为 0）——检查 musl specs 是否生效" >&2

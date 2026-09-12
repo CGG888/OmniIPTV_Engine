@@ -58,14 +58,22 @@ echo "==> 自检（specs 生效 + 纯 C 静态 + 一个 Rust hello 必须都能�
 "$HOME/bin/musl-gcc-1.2" --version | head -n1
 # 直接问 gcc 要 include 搜索路径：specs 生效时必然出现本地 musl 头目录，
 # 空 specs / 没带 -specs 时这里只会是 glibc 的 /usr/include。
-if "$HOME/bin/musl-gcc-1.2" -E -v - </dev/null 2>&1 | grep -q "$D/usr/include/x86_64-linux-musl"; then
-  echo "    specs ok（include 搜索路径指向 $D）"
-else
-  echo "错误：specs 未生效——include 搜索路径里没有 $D/usr/include/x86_64-linux-musl" >&2
-  exit 1
-fi
+# 注意用"先取输出再匹配"，不要写成 `if ! gcc … | grep -q`：grep -q 命中即退出，
+# gcc/cc1 会吃到 SIGPIPE 而返回非 0，本脚本又开了 pipefail —— 管道整体非 0 被
+# `!` 反转，就变成"specs 没生效"的**误报**（实测管道 exit=2）。
+cc_search="$("$HOME/bin/musl-gcc-1.2" -E -v - </dev/null 2>&1 || true)"
+case "$cc_search" in
+  *"$D/usr/include/x86_64-linux-musl"*)
+    echo "    specs ok（include 搜索路径指向 $D）" ;;
+  *)
+    echo "错误：specs 未生效——include 搜索路径里没有 $D/usr/include/x86_64-linux-musl" >&2
+    exit 1 ;;
+esac
 printf 'int main(void){return 0;}\n' > "$work/t.c"
 "$HOME/bin/musl-gcc-1.2" -static "$work/t.c" -o "$work/t" && "$work/t" && echo "    C ok"
+# 纯 C 静态也要自包含（INTERP 段 0 个）；`|| true` 必备：grep -c 计数 0 时退出码为 1
+[ "$(readelf -l "$work/t" | grep -c INTERP || true)" = "0" ] || {
+  echo "错误：C 自检产物不是自包含的" >&2; exit 1; }
 
 tmp_rs="$work/hello"
 cargo new --bin "$tmp_rs" -q
