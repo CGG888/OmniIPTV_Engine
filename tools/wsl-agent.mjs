@@ -15,7 +15,9 @@
 //   GET  /                     面板（状态/按钮/产物/历史/错误/日志）
 //   GET  /events               SSE 实时流（日志 + 状态 + 产物）
 //   GET  /status               JSON 状态（含 lastJob 指纹与最近 20 次历史）
-//   GET  /errors               JSON 最近一次任务的错误集合
+//   GET  /errors?sha=x         JSON 某 commit 的错误集合（不带 sha 则=最近一次任务，保持兼容）
+//   GET  /commits              JSON commit 归档列表（状态/错误数/产物，紧凑，给面板）
+//   GET  /commit?sha=x         JSON 某 commit 的明细（含错误原文与完整产物列表）
 //   GET  /tail?n=200           纯文本最近 N 行（给 agent 自己读，免人工复制）
 //   GET  /artifacts            JSON 产物列表（名字/大小/时间/commit/Windows 路径）
 //   GET  /artifact?name=x     下载单个产物（仅 dist/*.tar.gz）
@@ -162,12 +164,15 @@ function classifyError(line) {
 
 const BUFFER_MAX = 3000;
 const HISTORY_MAX = 20;
+const COMMIT_MAX = 50; // 归档保留的 commit 数（面板"按 commit"卡的数据窗口）
 const buffer = [];
 const clients = new Set();
 const history = [];
 let current = null;
 let jobSeq = 0;
 let artifacts = [];
+/** commit 归档：短 sha → {状态/错误/产物/推送标记}。任务号只是流水，commit 才是回查的钥匙。 */
+let commitArchive = new Map();
 
 // --- 工具函数 -------------------------------------------------------------
 const now = () => new Date().toLocaleTimeString('zh-CN', { hour12: false });
@@ -306,6 +311,7 @@ function status() {
     running: runningInfo(),
     lastJob: history[history.length - 1] || null,
     history: history.slice(-HISTORY_MAX),
+    commits: commitList(),
     watch: { on: watch.on, arch: watch.arch, ref: watch.ref, lastBuiltSha: watch.lastBuiltSha, lastAutoSha: watch.lastAutoSha, lastAutoAt: watch.lastAutoAt, intervalMs: AUTO_POLL_MS },
   };
 }
@@ -414,6 +420,7 @@ function runAction(action, shellCmd, extraEnv = {}) {
     );
     history.push(job);
     if (history.length > HISTORY_MAX) history.shift();
+    archiveJob(job);
     if (current === live) current = null;
     saveState();
     broadcastStatus();
@@ -484,6 +491,9 @@ function autoTick() {
     return;
   }
   watch.lastBuiltSha = remoteSha;
+  // 门禁只会在推送后触发，所以走到这里就说明该提交确实已在远端
+  const rec = commitRecord(remoteSha);
+  if (rec) rec.pushed = true;
   watch.lastAutoSha = remoteSha.slice(0, 7);
   watch.lastAutoAt = new Date().toLocaleString('zh-CN', { hour12: false });
   saveState();
@@ -532,6 +542,7 @@ function refreshArtifacts() {
           return { name, raw: rawName, size: Number(size), mtime: String(mtime || '').replace(/\r/g, ''), pulled, localPath: pulled ? localPath : '' };
         })
         .filter((a) => a.name);
+      linkArtifacts(); // 产物名里带短 sha → 挂到对应 commit
       const last = history[history.length - 1];
       emit({ type: 'artifacts', artifacts, commit: last ? last.commit : commitInfo().sha });
       resolve(artifacts);
@@ -576,6 +587,76 @@ function pullArtifacts(announce = true) {
   refreshArtifacts();
   return { ok: true, copied };
 }
+
+// --- commit 归档 -----------------------------------------------------------
+// 键统一取短 sha 的**前 7 位**：job.commit 来自 `git rev-parse --short`，产物名里嵌的也是同一段。
+const shaKey = (s) => String(s || '').trim().slice(0, 7);
+const stampMs = (ms) => (ms ? new Date(ms).toLocaleString('zh-CN', { hour12: false }) : '');
+/** 产物名实测形如 `<pkg>-<ver>-local-<sha7>-openwrt-<arch>.tar.gz` → 抠出中间那段 sha。 */
+const SHA_IN_NAME_RE = /-([0-9a-f]{7,40})-openwrt-/i;
+const blankCommit = (sha) => ({
+  sha, subject: '', firstAtMs: 0, lastAtMs: 0, jobIds: [], status: 'none',
+  errorKind: 'none', errors: [], firstError: '', durationMs: 0, artifacts: [], pushed: false,
+});
+
+function commitRecord(sha, subject) {
+  const k = shaKey(sha);
+  if (!k) return null;
+  let r = commitArchive.get(k);
+  if (!r) { r = blankCommit(k); r.firstAtMs = Date.now(); commitArchive.set(k, r); }
+  if (subject && !r.subject) r.subject = subject;
+  return r;
+}
+
+/** 任务结束后把结果归到它对应的 commit。同一 commit 跑多次就是**合并**到同一条。 */
+function archiveJob(job) {
+  const r = commitRecord(job.commit, job.subject);
+  if (!r) return;
+  if (!r.jobIds.includes(job.id)) r.jobIds.push(job.id);
+  r.lastAtMs = Date.now();
+  r.status = job.killedBy ? 'stopped' : (job.exitCode === 0 ? 'pass' : 'fail');
+  r.errorKind = job.errorKind || 'none';
+  r.errors = (job.errors || []).slice(0, 20);
+  r.firstError = job.firstError || '';
+  r.durationMs = job.durationMs || 0;
+  pruneCommits();
+}
+
+function pruneCommits() {
+  if (commitArchive.size <= COMMIT_MAX) return;
+  const byAge = [...commitArchive.values()].sort((a, b) => (a.lastAtMs || a.firstAtMs) - (b.lastAtMs || b.firstAtMs));
+  while (commitArchive.size > COMMIT_MAX) commitArchive.delete(byAge.shift().sha);
+}
+
+/** 产物是"每次重建"的，所以先清空再挂 —— 否则被清理掉的产物会在面板上变成幽灵。 */
+function linkArtifacts() {
+  for (const r of commitArchive.values()) r.artifacts = [];
+  for (const a of artifacts) {
+    const sha = shaKey((SHA_IN_NAME_RE.exec(String(a.name || '')) || [])[1]);
+    if (!sha) continue;
+    const r = commitRecord(sha);
+    if (r) r.artifacts.push({ name: a.name, size: a.size, mtime: a.mtime, pulled: a.pulled });
+  }
+}
+
+/** 给 /status 用的**紧凑**列表：带产物（小），但**不带 errors 数组** ——
+ *  50 条 × 20 条错误会把每次状态广播撑到几十 KB，而状态在任务中每条错误都会广播一次。
+ *  错误明细走 /commit?sha= 按需取。 */
+const commitList = () => [...commitArchive.values()]
+  .sort((a, b) => (b.lastAtMs || b.firstAtMs) - (a.lastAtMs || a.firstAtMs))
+  .map((r) => ({
+    sha: r.sha, subject: r.subject,
+    firstAt: stampMs(r.firstAtMs), lastAt: stampMs(r.lastAtMs || r.firstAtMs),
+    jobIds: r.jobIds, status: r.status, errorKind: r.errorKind, errorCount: r.errors.length,
+    firstError: r.firstError, durationMs: r.durationMs, pushed: r.pushed,
+    artifactCount: r.artifacts.length, artifacts: r.artifacts,
+  }));
+
+const commitDetail = (sha) => {
+  const r = commitArchive.get(shaKey(sha));
+  if (!r) return null;
+  return { ...r, firstAt: stampMs(r.firstAtMs), lastAt: stampMs(r.lastAtMs || r.firstAtMs) };
+};
 
 // --- 持久化 / 单实例 / 收尾 ------------------------------------------------
 function pidAlive(pid) {
@@ -649,7 +730,16 @@ function loadState() {
       if (typeof w.lastAutoSha === 'string') watch.lastAutoSha = w.lastAutoSha;
       if (typeof w.lastAutoAt === 'string') watch.lastAutoAt = w.lastAutoAt;
     }
-    push(`已恢复上次状态：历史 ${history.length} 条、任务号续至 #${jobSeq}${raw.savedAt ? `（存于 ${raw.savedAt}）` : ''}`, 'ok');
+    // commit 归档：坏记录跳过，不让它把整个状态文件带废
+    if (Array.isArray(raw.commits)) {
+      for (const c of raw.commits) {
+        const k = shaKey(c && c.sha);
+        if (!k) continue;
+        commitArchive.set(k, { ...blankCommit(k), ...c, sha: k });
+      }
+      pruneCommits();
+    }
+    push(`已恢复上次状态：历史 ${history.length} 条、commit 归档 ${commitArchive.size} 个、任务号续至 #${jobSeq}${raw.savedAt ? `（存于 ${raw.savedAt}）` : ''}`, 'ok');
   } catch (err) {
     push(`状态文件读取失败（按全新启动）：${String(err.message).split('\n')[0]}`, 'warn');
   }
@@ -673,6 +763,7 @@ function writeState() {
     savedAt: new Date().toISOString(),
     jobSeq,
     history: history.slice(-HISTORY_MAX).map(jobForState),
+    commits: [...commitArchive.values()],
     watch: { on: watch.on, arch: watch.arch, ref: watch.ref, lastBuiltSha: watch.lastBuiltSha, lastAutoSha: watch.lastAutoSha, lastAutoAt: watch.lastAutoAt },
   };
   try {
@@ -727,10 +818,12 @@ a{color:#60a5fa}.badge{border-radius:4px;padding:1px 6px;font-size:12px}
 .scroll::-webkit-scrollbar,.errs::-webkit-scrollbar{width:10px;height:10px}
 .scroll::-webkit-scrollbar-thumb,.errs::-webkit-scrollbar-thumb{background:#334155;border-radius:5px}
 .scroll::-webkit-scrollbar-track,.errs::-webkit-scrollbar-track{background:#0b1526}
-#hist{border-collapse:separate;border-spacing:0;table-layout:fixed}
-#hist th,#hist td{height:var(--row-h);box-sizing:border-box;padding:2px 6px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
-#hist thead th{height:var(--head-h);position:sticky;top:0;z-index:2;background:#0f1c31;box-shadow:inset 0 -1px 0 #334155}
-#hist tbody tr:hover td{background:#132443}
+#hist,#cmts{border-collapse:separate;border-spacing:0;table-layout:fixed}
+#hist th,#hist td,#cmts th,#cmts td{height:var(--row-h);box-sizing:border-box;padding:2px 6px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+#hist thead th,#cmts thead th{height:var(--head-h);position:sticky;top:0;z-index:2;background:#0f1c31;box-shadow:inset 0 -1px 0 #334155}
+#hist tbody tr:hover td,#cmts tbody tr:hover td{background:#132443}
+#cmts tbody tr{cursor:pointer}
+#cmts tbody tr.pinned td{background:#1d3055}
 .h5{max-height:calc(var(--head-h) + var(--row-h) * 5)}
 .errs{max-height:calc(var(--err-h) * 5);overflow:auto;overscroll-behavior:contain}
 .errs.ten{max-height:calc(var(--err-h) * 10)}
@@ -769,6 +862,13 @@ button.busy:disabled{opacity:1}
 <div class="scroll h5"><table id="hist">
 <colgroup><col style="width:5%"><col style="width:12%"><col style="width:10%"><col style="width:8%"><col style="width:7%"><col style="width:6%"><col style="width:9%"><col></colgroup>
 <thead><tr><th>#</th><th>动作</th><th>commit</th><th>耗时</th><th>结果</th><th>错误</th><th>分类</th><th>首个错误</th></tr></thead><tbody></tbody></table></div></div>
+<div class="card"><b>按 commit 回查</b> <span class="muted">显示 5 行 · 点一行看它的错误与产物</span>
+<div class="scroll h5"><table id="cmts">
+<colgroup><col style="width:11%"><col style="width:8%"><col style="width:9%"><col style="width:7%"><col style="width:7%"><col style="width:8%"><col></colgroup>
+<thead><tr><th>commit</th><th>状态</th><th>分类</th><th>错误</th><th>产物</th><th>推送</th><th>最近时间 / 标题</th></tr></thead><tbody></tbody></table></div>
+<div class="muted" id="cmtMeta">（暂无归档）</div>
+<div id="cmtArts" class="errs"></div>
+<div id="cmtErrs" class="errs ten"></div></div>
 <div class="card"><b>错误汇总（最近一次）</b> <span class="muted">显示 10 行 · 滚轮查看其余</span>
 <div class="muted" id="errsMeta">（无）</div>
 <div id="errs" class="errs ten"></div></div>
@@ -873,6 +973,66 @@ function renderHistory(running, list) {
   (list || []).slice().reverse().forEach((j) => tb.appendChild(histRow(j, false)));
 }
 
+// --- 按 commit 回查 --------------------------------------------------------
+let lastCommits = [], pinnedSha = '', detailSha = '', detailSig = '';
+
+function cmtRow(c) {
+  const tr = document.createElement('tr');
+  if (c.sha === pinnedSha) tr.className = 'pinned';
+  tr.title = '点击回查该 commit 的错误与产物';
+  const st = c.status === 'pass' ? '<span class="badge pass">PASS</span>'
+    : c.status === 'fail' ? '<span class="badge fail">FAIL</span>'
+    : c.status === 'stopped' ? '<span class="badge b-stopped">已停止</span>'
+    : '<span class="badge b-timeout">' + (c.status === 'running' ? '运行中' : '未跑') + '</span>';
+  tr.innerHTML = '<td>' + esc(c.sha) + '</td><td>' + st + '</td>'
+    + '<td><span class="badge b-' + esc(c.errorKind || 'other') + '">' + esc(c.errorKind || 'none') + '</span></td>'
+    + '<td class="' + (c.errorCount ? 'e' : 'muted') + '">' + c.errorCount + '</td>'
+    + '<td class="' + (c.artifactCount ? 'ok' : 'muted') + '">' + c.artifactCount + '</td>'
+    + '<td>' + (c.pushed ? '<span class="ok">已推送</span>' : '<span class="muted">—</span>') + '</td>'
+    + '<td class="muted" title="' + esc(c.subject || '') + '">' + esc(c.lastAt || '') + (c.subject ? ' · ' + esc(c.subject) : '') + '</td>';
+  tr.onclick = () => { pinnedSha = c.sha; renderCommits(lastCommits); };
+  return tr;
+}
+
+/** 归档列表。默认钉住最新一个；用户手动点选后不再被刷新抢走。 */
+function renderCommits(list) {
+  lastCommits = list || [];
+  const tb = $('cmts').querySelector('tbody'); tb.innerHTML = '';
+  if (!lastCommits.length) {
+    $('cmtMeta').innerHTML = '<span class="muted">（暂无归档：跑一次任务、或条带 commit 的产物出现后就有了）</span>';
+    $('cmtArts').innerHTML = ''; $('cmtErrs').innerHTML = '';
+    return;
+  }
+  if (!lastCommits.some((c) => c.sha === pinnedSha)) pinnedSha = lastCommits[0].sha;
+  lastCommits.forEach((c) => tb.appendChild(cmtRow(c)));
+
+  const c = lastCommits.find((x) => x.sha === pinnedSha);
+  if (!c) return;
+  $('cmtMeta').innerHTML = '已选 <b>' + esc(c.sha) + '</b> · ' + esc(c.lastAt || '')
+    + ' · 任务 ' + ((c.jobIds || []).map((i) => '#' + i).join(', ') || '—')
+    + ' · 产物 ' + c.artifactCount + ' 个'
+    + (c.durationMs ? ' · 耗时 ' + (c.durationMs / 1000).toFixed(1) + 's' : '');
+  // 产物列表在紧凑数据里就有，直接画；只有错误明细要按需取
+  $('cmtArts').innerHTML = (c.artifacts || []).length
+    ? c.artifacts.map((a) => '<div class="err"><a href="/artifact?name=' + encodeURIComponent(a.name)
+      + '&token=' + encodeURIComponent(token) + '">' + esc(a.name) + '</a> <span class="muted">' + fmt(a.size) + '</span></div>').join('')
+    : '<div class="err muted">（该 commit 没有产物）</div>';
+  // 只在"与上次取明细时不同"才重新拉，避免每个 status 广播都打一次
+  const sig = [c.status, c.errorCount, c.artifactCount, (c.jobIds || []).join(',')].join('|');
+  if (c.sha !== detailSha || sig !== detailSig) { detailSha = c.sha; detailSig = sig; loadCommit(c.sha); }
+}
+
+async function loadCommit(sha) {
+  try {
+    const r = await api('/commit?sha=' + encodeURIComponent(sha));
+    const j = await r.json().catch(() => null);
+    if (!j || !j.commit) { $('cmtErrs').innerHTML = '<div class="err muted">（取不到该 commit 的明细）</div>'; return; }
+    $('cmtErrs').innerHTML = errList(j.commit.errors, '（该 commit 没有错误记录）');
+  } catch (e) {
+    $('cmtErrs').innerHTML = '<div class="err muted">明细读取失败：' + esc(String(e)) + '</div>';
+  }
+}
+
 function renderStatus(s) {
   curCommit = s.commit.sha;
   lastHistory = s.history || [];
@@ -889,6 +1049,7 @@ function renderStatus(s) {
     + (s.watch && s.watch.lastAutoSha ? ' · 上次自动 ' + esc(s.watch.lastAutoSha) + ' @ ' + esc(s.watch.lastAutoAt) : (s.watch && s.watch.on ? ' · 尚未因 push 触发' : ''));
   applyRunning(s.running);
   renderHistory(s.running, lastHistory);
+  renderCommits(s.commits);
   lastJob = s.lastJob;
   $('errsMeta').innerHTML = lastJob
     ? '#' + lastJob.id + ' ' + esc(lastJob.action) + ' · ' + esc(lastJob.commit) + ' · '
@@ -1007,7 +1168,22 @@ createServer(async (req, res) => {
     const n = Math.min(Number(url.searchParams.get('n') || 200) || 200, BUFFER_MAX);
     return send(200, 'text/plain; charset=utf-8', buffer.slice(-n).map((e) => `[${e.ts}][${e.level}] ${e.line}`).join('\n') + '\n');
   }
+  if (url.pathname === '/commits') return json(200, { commits: commitList(), ref: watch.ref, total: commitArchive.size });
+  if (url.pathname === '/commit') {
+    const sha = shaKey(url.searchParams.get('sha') || '');
+    if (!sha) return json(400, { ok: false, error: '需要 sha 参数' });
+    const detail = commitDetail(sha);
+    if (!detail) return json(404, { ok: false, error: `没有该 commit 的归档：${sha}` });
+    // 明细里再附上仍在内存 history 里的完整任务记录（更早的任务已被裁剪，属正常）
+    return json(200, { commit: detail, jobs: history.filter((j) => shaKey(j.commit) === sha) });
+  }
   if (url.pathname === '/errors') {
+    const sha = shaKey(url.searchParams.get('sha') || '');
+    if (sha) {
+      const r = commitArchive.get(sha);
+      if (!r) return json(404, { ok: false, error: `没有该 commit 的归档：${sha}` });
+      return json(200, { sha, job: null, kind: r.errorKind, errors: r.errors });
+    }
     const last = history[history.length - 1] || null;
     return json(200, { job: last, kind: last ? last.errorKind : 'none', errors: last ? last.errors : [] });
   }
