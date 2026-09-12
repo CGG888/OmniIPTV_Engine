@@ -317,7 +317,7 @@ window.__ModuleLoader__.load({
                 const c = latestAcceptance(st);
                 openFull();
                 setActMsg(c && c.acceptanceState === 'pending'
-                  ? '已打开完整面板：「实体机验收」卡片里勾完清单、填设备/备注，点「验收通过」后即可推送'
+                  ? '已打开完整面板：「实体机验收」卡片里勾完清单、填设备/备注，点「验收通过」后会自动推送并删除远端包（本地产物保留）'
                   : '已打开完整面板（验收卡片就在最上方）');
                 setBusy('');
               }, !cur.running),
@@ -635,7 +635,8 @@ window.__ModuleLoader__.load({
               (v) => patch({ autoPushOnAccept: v })),
             React.createElement('div', { style: { color: '#64748b', margin: '0 0 8px 132px' } },
               '开着时：验收通过 → 自动 `git push github <ref>`（先过与钩子同一套判定）→ 结果写进验收记录并发一条反馈；'
-              + '推送失败**不回滚验收**，只在状态卡提示原因，等你/AI 修完再点重试。'),
+              + '随后**远端包随验收删除**（`acceptance.remoteDeleted`，本地产物保留 —— 删除要手动点，且只有已验收的包可删）；'
+              + '推送失败**不回滚验收、也不阻止删远端**，只在状态卡提示原因，等你/AI 修完再点回查表 HEAD 行的「推送」重试。'),
             React.createElement('div', { style: { color: '#64748b', margin: '0 0 8px 132px' } },
               '关着时：局域网只能**看**（工作区列表 / 设置只读），不能保存设置、起停服务、读 agent 状态、拉 CI 日志 —— '
               + '因为 dsh web 监听 0.0.0.0 而插件路由本身没有身份概念（只有 Host/Origin 围栏），'

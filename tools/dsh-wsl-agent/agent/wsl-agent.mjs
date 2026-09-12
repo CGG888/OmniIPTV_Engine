@@ -481,9 +481,32 @@ const blankAcceptance = () => ({
 });
 const sameArtifactSet = (a, b) => JSON.stringify(a || []) === JSON.stringify(b || []);
 
-/** 某个 sha 对应的、**现在还在 dist/ 里**的产物快照（按名字排序，便于比较）。 */
+/** 产物名 → 里面嵌的 commit 短 sha（实测形如 `<pkg>-<ver>-local-<sha7>-openwrt-<arch>.tar.gz`）。 */
+const artifactSha = (name) => shaKey((SHA_IN_NAME_RE.exec(String(name || '')) || [])[1]);
+
+/** **删除许可**（用户口径 2026-09-13）：只有**已通过实体机验收**的提交，其产物才允许被删。
+ *  产物就是"我验收过的那个包"的实证：还没验收就把它删掉，等于把待验收这件事抹掉。
+ *  fail-closed：名字里没有 sha / 没有归档 / 有归档但状态不是 `passed` → 都不许删，
+ *  并给出**可以直接显示给人**的原因（面板据此把删除按钮置灰、清理弹窗据此列出"跳过"）。
+ *  ⚠ 远端「保留最近 N 个」（`--keep-artifacts`）**不是**用户删除：它保的是磁盘，
+ *    走 `pruneRemoteArtifacts()`，不受本许可限制（本地产物仍在，验收照样能继续）。 */
+function artifactLicence(name) {
+  const sha = artifactSha(name);
+  if (!sha) return { ok: false, sha: '', state: 'none', reason: '产物名里没有 commit 短 sha：无法关联验收，按 fail-closed 不许删' };
+  const r = commitArchive.get(sha);
+  if (!r) return { ok: false, sha, state: 'none', reason: `没有 ${sha} 的验收归档（不是本插件门禁出的包，或归档已被裁剪）` };
+  const a = r.acceptance || blankAcceptance();
+  if (a.state === 'passed') return { ok: true, sha, state: a.state, reason: `已通过实体机验收${a.at ? '（' + a.at + '）' : ''}` };
+  if (a.state === 'pending') return { ok: false, sha, state: a.state, reason: '还在待验收：验收通过后才能删（它就是验收的对象）' };
+  if (a.state === 'failed') return { ok: false, sha, state: a.state, reason: '实体机验收未通过：先修完重出包，再删旧的' };
+  return { ok: false, sha, state: a.state, reason: '还没有验收记录：验收通过后才能删' };
+}
+
+/** 某个 sha 对应的、**现在还在产物列表里**的产物快照（按名字排序，便于比较）。
+ *  ★ 列表是「远端 ∪ 本地」：远端那份被保留策略轮转掉、而本地还留着时，快照照样成立 ——
+ *  否则"验收过的包"会因为一次远端清理就凭空失去依据（`/accept` 会拒收空快照）。 */
 const artifactSnapshot = (k) => artifacts
-  .filter((a) => shaKey((SHA_IN_NAME_RE.exec(String(a.name || '')) || [])[1]) === k)
+  .filter((a) => artifactSha(a.name) === k)
   .map((a) => ({ name: a.name, size: a.size }))
   .sort((a, b) => String(a.name).localeCompare(String(b.name)));
 
@@ -2495,6 +2518,59 @@ function runPipeline(label, stages, extraEnv = {}, opts = {}) {
   return { ok: true, run: runInfo(), job: { id: run.id, action: label, commit: run.sha }, done: run.done };
 }
 // --- 产物 -----------------------------------------------------------------
+/** 本地拉回目录里的产物（Windows 侧 `readdirSync`，**不花一次 WSL 调用**）。
+ *  ★ 为什么必须并进列表：过去只列 WSL `dist/`，于是**远端被保留策略轮转掉、而本地还留着的包**
+ *  在面板上凭空消失 —— 用户要的是「远端 ∪ 本地」。未验收的包尤其必须一直看得见：
+ *  远端那份可以因为数量策略被清掉，但"我还有一个没验收的包"这件事不能跟着消失。 */
+function localArtifactRows() {
+  const map = new Map();
+  let names = [];
+  try { names = readdirSync(PULL_DIR); } catch { return map; } // 目录还没建 = 没有本地产物
+  for (const n of names) {
+    if (!/^[A-Za-z0-9._-]+\.tar\.gz$/.test(n)) continue;
+    const full = join(PULL_DIR, n);
+    let st = null;
+    try { st = statSync(full); } catch { continue; }
+    if (!st.isFile()) continue;
+    map.set(n, {
+      name: n, size: st.size, mtime: new Date(st.mtimeMs).toLocaleString('zh-CN', { hour12: false }),
+      localSize: st.size, localPath: full,
+    });
+  }
+  return map;
+}
+
+/** 远端 ∪ 本地 → 一行的字段。**权威字段取远端那份**（大小/时间是构建产物的事实），
+ *  本地只作补充标记。`pulled` 保持老语义（本地有一份**大小一致**的副本）——`/pull` 与面板
+ *  「已拉回」判定都靠它；新增 `remote`/`local`/`localOnly`/`sizeMatch`/`del`（删除许可）。 */
+function mergeArtifactRows(remoteRows) {
+  const locals = localArtifactRows();
+  const rows = [];
+  for (const a of remoteRows) {
+    const l = locals.get(a.name);
+    if (l) locals.delete(a.name);
+    const same = !!l && Number(l.localSize) === Number(a.size);
+    rows.push({
+      ...a, remote: true, local: !!l, localOnly: false, sizeMatch: same,
+      pulled: same, localPath: same || l ? (l || {}).localPath || '' : '', localSize: l ? l.localSize : 0,
+      del: artifactLicence(a.name),
+    });
+  }
+  for (const l of locals.values()) {
+    rows.push({
+      name: l.name, raw: '', size: l.size, mtime: l.mtime,
+      remote: false, local: true, localOnly: true, sizeMatch: true,
+      pulled: true, localPath: l.localPath, localSize: l.localSize,
+      del: artifactLicence(l.name),
+    });
+  }
+  // 远端在前、仅本地的排后面（面板上"哪些只剩本地一份"一眼可辨）；各自按时间倒序
+  rows.sort((x, y) => (x.remote === y.remote
+    ? String(y.mtime || '').localeCompare(String(x.mtime || ''))
+    : (x.remote ? -1 : 1)));
+  return rows;
+}
+
 /** 列出 dist/ 产物。返回 Promise，调用方可 await（否则会读到上一次的旧数组）。 */
 function refreshArtifacts() {
   return new Promise((resolve) => {
@@ -2513,7 +2589,7 @@ function refreshArtifacts() {
         emit({ type: 'artifacts', artifacts, commit: commitInfo().sha });
         return resolve(artifacts);
       }
-      artifacts = stripWslNoise(out)
+      const remote = stripWslNoise(out)
         .split(/\r?\n/)
         .filter(Boolean)
         .map((row) => {
@@ -2521,12 +2597,11 @@ function refreshArtifacts() {
           // 历史产物名可能带 CR（Cargo.toml 是 CRLF，sed 把 \r 带进版本号）：
           // 展示/落地用干净名，访问 WSL 文件仍用原样名。
           const name = String(rawName || '').replace(/\r/g, '');
-          const localPath = join(PULL_DIR, name);
-          let pulled = false;
-          try { pulled = existsSync(localPath) && statSync(localPath).size === Number(size); } catch { pulled = false; }
-          return { name, raw: rawName, size: Number(size), mtime: String(mtime || '').replace(/\r/g, ''), pulled, localPath: pulled ? localPath : '' };
+          return { name, raw: rawName, size: Number(size), mtime: String(mtime || '').replace(/\r/g, '') };
         })
         .filter((a) => a.name);
+      // ★ 远端 ∪ 本地（见 mergeArtifactRows）：本地产物不会再因为远端轮转而从列表里消失
+      artifacts = mergeArtifactRows(remote);
       pruneRemoteArtifacts(); // 远端 dist/ 只留最近 N 个（按时间），其余删掉
       linkArtifacts(); // 产物名里带短 sha → 挂到对应 commit
       const last = history[history.length - 1];
@@ -2577,20 +2652,32 @@ function refreshArtifactsCoalesced(force = false) {
  *  不一致视图（实测被 `e2e-accept-artifacts` 的"留下的是最新的 5 个"抓到）。 */
 let artifactsPrune = Promise.resolve(false);
 function pruneRemoteArtifacts() {
-  if (!(KEEP_ARTIFACTS > 0) || artifacts.length <= KEEP_ARTIFACTS) return [];
-  const byTime = artifacts.slice().sort((a, b) => String(b.mtime || '').localeCompare(String(a.mtime || '')));
+  if (!(KEEP_ARTIFACTS > 0)) return [];
+  // ★ 只统计**远端**那份：列表是「远端 ∪ 本地」，把仅本地的行也算进保留名额，
+  //   会让远端包被提前删掉（而它才是"还能重新拉回来的源头"）。
+  const remoteRows = artifacts.filter((a) => a.remote !== false);
+  if (remoteRows.length <= KEEP_ARTIFACTS) return [];
+  const byTime = remoteRows.slice().sort((a, b) => String(b.mtime || '').localeCompare(String(a.mtime || '')));
   const drop = byTime.slice(KEEP_ARTIFACTS).filter((a) => /^[A-Za-z0-9._-]+\.tar\.gz$/.test(String(a.name || '')));
   if (!drop.length) return [];
   const names = drop.map((a) => '"' + String(a.raw || a.name).replace(/"/g, '') + '"').join(' ');
-  const gone = new Set(drop.map((a) => a.name));
-  artifacts = artifacts.filter((a) => !gone.has(a.name));
+  // 远端那份没了，但**本地那份还在**：行不能整条消失（用户要看"我还留着这个包"），降级成"仅本地"
+  for (const a of drop) {
+    const i = artifacts.indexOf(a);
+    if (i < 0) continue;
+    if (a.local) artifacts[i] = { ...a, remote: false, localOnly: true, raw: '', size: a.localSize || a.size, del: artifactLicence(a.name) };
+    else artifacts.splice(i, 1);
+  }
   const child = wslSpawn(`cd "$HOME/${WSL_HOME_REPO}/dist" && rm -f -- ${names}`);
   let err = '';
   child.stderr.on('data', (b) => (err += String(b)));
   artifactsPrune = new Promise((resolve) => {
     child.on('close', (code) => {
-      if (code === 0) push(`[产物] 远端保留最近 ${KEEP_ARTIFACTS} 个，已删旧包 ${drop.length} 个：${drop.map((a) => a.name).join('、')}`, 'ok');
-      else push(`[产物] 远端清理旧包失败（exit=${code}）：${String(err).trim().split('\n')[0] || '（无输出）'}`, 'warn');
+      if (code === 0) {
+        const kept = drop.filter((a) => a.local).length;
+        push(`[产物] 远端保留最近 ${KEEP_ARTIFACTS} 个，已删旧包 ${drop.length} 个：${drop.map((a) => a.name).join('、')}`
+          + (kept ? `（其中 ${kept} 个本地还留着，列表里标为「仅本地」）` : ''), 'ok');
+      } else push(`[产物] 远端清理旧包失败（exit=${code}）：${String(err).trim().split('\n')[0] || '（无输出）'}`, 'warn');
       resolve(code === 0);
     });
     child.on('error', () => { push('[产物] 远端清理旧包失败：WSL 调用失败', 'warn'); resolve(false); });
@@ -2622,6 +2709,17 @@ function deleteRemoteArtifacts(names) {
     });
     child.on('error', () => { push('删除远端产物失败：WSL 调用失败', 'error'); resolve([]); });
   });
+}
+
+/** 验收通过后的**远端回收**（用户口径 2026-09-13）：远端包跟随「验收通过」按钮同步删除。
+ *  删的是验收记录里的产物快照（远端已经不在了也照发 —— `rm -f` 幂等，不必先问一遍）。
+ *  返回被删（或本来就不在）的名单，写进 `acceptance.remoteDeleted` 并发回面板。 */
+async function deleteAcceptedRemotes(acc) {
+  const names = ((acc && acc.artifacts) || []).map((a) => String((a && a.name) || '')).filter(Boolean);
+  if (!names.length) return [];
+  const gone = await deleteRemoteArtifacts(names);
+  await refreshArtifactsCoalesced(true); // 面板立刻看到"远端没了、本地那份还在（仅本地）"
+  return gone;
 }
 
 /** 把 dist/*.tar.gz 拷回 Windows（走 wsl cat → 本地文件，兼容 WSL1）。**返回 Promise**。
@@ -3129,6 +3227,20 @@ a{color:var(--accent)}a:hover{color:#93c5fd}
 .accbtn.no{background:#7f1d1d;color:#fee2e2;border-color:#ef4444}
 .accbtn:disabled{opacity:.5;cursor:not-allowed}
 .accpush{background:#052e16;border:1px solid #166534;border-radius:6px;padding:6px 8px;margin-top:6px}
+/* 验收对象点选：产物行/commit 行都能选（产物按**名字里的 sha** 选，比"当前 HEAD"准）。
+   选中的那一行描边，避免"我到底在验收哪个提交"说不清。 */
+#arts tbody tr,#cmts tbody tr{cursor:pointer}
+#arts tbody tr.sel td,#cmts tbody tr.pinned td{background:#1d3055;box-shadow:inset 2px 0 0 var(--accent)}
+.accpick{display:inline-flex;flex-wrap:wrap;gap:6px}
+.accpick button{padding:2px 9px;font-size:11.5px}
+.accpick button.cur{border-color:var(--accent);color:#bfdbfe}
+/* 删除许可不满足 → 按钮置灰并给出原因（title；弹窗里另有完整清单） */
+.accbtn.no.del-no{opacity:.4;cursor:not-allowed}
+.loc{font-size:11.5px}
+.loc.only{color:var(--warn);font-weight:600}
+/* 推送列：每行一颗「推送」（只对 HEAD 且判定通过时可用） */
+#cmts button.prow{padding:1px 7px;font-size:11.5px;line-height:1.25;margin-left:3px}
+.pfilter{font-size:11.5px;color:var(--muted);margin-left:8px;user-select:none}
 /* 删除范围弹窗：轻量遮罩 + 居中卡片（不用 native confirm —— 它给不了"本地/远端/两边"三选一） */
 #modal{position:fixed;inset:0;background:rgba(2,6,23,.62);display:flex;align-items:center;justify-content:center;z-index:99}
 #modal .mbody{background:linear-gradient(180deg,var(--panel) 0%,var(--panel-2) 100%);border:1px solid var(--line-2);
@@ -3226,8 +3338,9 @@ button.busy:disabled{opacity:1}
 </div>
 <div class="scroller">
 <div class="card" id="accCard"><b>实体机验收</b> <span class="muted" id="accMeta">（读取中…）</span>
+<div id="accPick" class="accrow accpick"></div>
 <div id="accBody" class="accbody"></div></div>
-<div class="card"><b>产物（WSL dist/）</b> <span class="muted" id="artHint"></span>
+<div class="card"><b>产物（远端 dist/ ∪ 本地）</b> <span class="muted" id="artHint"></span>
 <div class="scroll h5"><table id="arts">
 <colgroup><col><col style="width:76px"><col style="width:76px"><col style="width:148px"><col style="width:76px"><col style="width:64px"><col style="width:210px"></colgroup>
 <thead><tr><th>文件</th><th>大小</th><th>验收</th><th>时间</th><th>commit</th><th>本地</th><th>操作</th></tr></thead><tbody></tbody></table></div></div>
@@ -3237,7 +3350,7 @@ button.busy:disabled{opacity:1}
 <div class="scroll h3"><table id="hist">
 <colgroup><col style="width:38px"><col style="width:236px"><col style="width:78px"><col style="width:58px"><col style="width:74px"><col style="width:46px"><col style="width:86px"><col></colgroup>
 <thead><tr><th>#</th><th>动作</th><th>commit</th><th>耗时</th><th>结果</th><th>错误</th><th>分类</th><th>首个错误</th></tr></thead><tbody></tbody></table></div></div>
-<div class="card"><b>按 commit 回查</b> <span class="muted">显示 3 行 · 点一行看它的错误与产物 · 推送列＝该提交是否已在远端跟踪引用上</span>
+<div class="card"><b>按 commit 回查</b> <span class="muted">显示 3 行 · 点一行看它的错误与产物（同时把它设为验收对象）· 推送列＝是否已在远端跟踪引用上</span><label class="pfilter"><input type="checkbox" id="cmtOnlyUnpushed"> 只看未推送</label>
 <div class="scroll h3"><table id="cmts">
 <colgroup><col style="width:78px"><col style="width:134px"><col style="width:84px"><col style="width:72px"><col style="width:44px"><col style="width:44px"><col style="width:110px"><col></colgroup>
 <thead><tr><th>commit</th><th>状态</th><th>类型</th><th>分类</th><th>错误</th><th>产物</th><th>推送</th><th>最近时间 / 标题</th></tr></thead><tbody></tbody></table></div>
@@ -3261,6 +3374,9 @@ const KIND_TEXT = { docs: '纯文档', tools: '工具改动', mixed: '文档+代
 // （跟 KIND_LABEL 同一类坑：语法检查看不出 ReferenceError，面板会整块渲染不出来）。
 const SHA_IN_NAME = /-([0-9a-f]{7,40})-openwrt-/i;
 const sha7 = (s) => String(s || '').trim().slice(0, 7); // 后端 shaKey 的页面侧等价物（同名常量到不了这里）
+// 产物名 → 短 sha。产物行用它关联 commit 与验收（**不是**当前 HEAD：见用户报过的错标 bug），
+// 点选验收对象也用它（"产物名里的 sha 说了算"）。
+const artShaOf = (n) => sha7((SHA_IN_NAME.exec(String(n || '')) || [])[1]);
 const fmt = (b) => b > 1048576 ? (b/1048576).toFixed(2)+' MiB' : (b/1024).toFixed(1)+' KiB';
 const fmtLimit = (ms) => (ms ? (ms / 1000) + 's' : '关');
 let lastJob = null, lastArtifacts = [], lastHistory = [], curCommit = '', live = null;
@@ -3397,6 +3513,7 @@ function renderHistory(running, list) {
 
 // --- 按 commit 回查 --------------------------------------------------------
 let lastCommits = [], pinnedSha = '', detailSha = '', detailSig = '';
+let accSel = '';       // 验收卡片当前选中的提交（'' = 自动取最近一条有验收记录的）；产物行/commit 行点选都改它
 let lastStatus = null; // 验收卡片的提交动作要用整份 status（拿清单/部署提示/产物快照）
 let lastPullDir = '.'; // 产物默认落在本地拉回目录（面板标题显示 + 「打开目录」用）
 let lastKeep = 0;      // 远端 dist/ 保留几个（面板提示用）
@@ -3450,31 +3567,61 @@ function cmtRow(c) {
     if (c.actionsUrl) linkCell.push('<a href="' + esc(c.actionsUrl) + '" target="_blank" rel="noreferrer" title="GitHub Actions 总览">Actions</a>');
   }
   if (c.releaseUrl) linkCell.push('<a href="' + esc(c.releaseUrl) + '" target="_blank" rel="noreferrer" title="发版产物（tag ' + esc(c.tag || '') + '）">Release</a>');
+  // 手动推送（用户口径 2026-09-13）：回查表里每行一颗「推送」。
+  // ★ **只有 HEAD 可推** —— push 出去的永远是"当前 HEAD → 远端跟踪引用"，
+  //   对历史提交按钮不可能"推那一个"（要推历史就得强推/新建分支，那是另一回事，默认不做）。
+  //   其余情况按钮置灰，并把原因写在 title 里（不让人猜）。
+  const running = ((typeof liveList !== 'undefined' && liveList) || []).length > 0;
+  const isHead = !!curCommit && c.sha === sha7(curCommit);
+  const canPush = isHead && !running && !!(c.push && c.push.ok);
+  const whyPush = canPush ? ((c.push && c.push.reason) || '可以推送')
+    : !isHead ? '只有 HEAD 能推：这是历史提交（推历史需要强推/分支，面板不做）'
+    : running ? '有任务在跑：等它结束再推'
+    : (c.push && c.push.reason) || '推送前置未满足';
+  const pushCell = '<button class="prow" data-push="' + esc(c.sha) + '"' + (canPush ? '' : ' disabled')
+    + ' title="' + esc(whyPush) + '">推送</button>';
   tr.innerHTML = '<td>' + shaCell + '</td><td>' + st + accTag + '</td><td>' + kTag + '</td>'
     + '<td><span class="badge b-' + esc(c.errorKind || 'other') + '">' + esc(c.errorKind || 'none') + '</span></td>'
     + '<td class="' + (c.errorCount ? 'e' : 'muted') + '">' + c.errorCount + '</td>'
     + '<td class="' + (c.artifactCount ? 'ok' : 'muted') + '">' + c.artifactCount + '</td>'
     + '<td title="' + (c.pushed ? '已在本仓库远端 ' + esc(c.pushedRef || '?') + ' 上' : '不在 ' + esc(c.pushedRef || '?') + ' 上') + '">'
     + (c.pushed ? '<span class="ok">已推送</span>' : '<span class="muted">未推送</span>')
-    + (linkCell.length ? ' ' + linkCell.join(' ') : '') + '</td>'
+    + (linkCell.length ? ' ' + linkCell.join(' ') : '') + pushCell + '</td>'
     + '<td class="muted" title="' + esc(c.subject || '') + '">' + esc(c.lastAt || '') + (c.subject ? ' · ' + esc(c.subject) : '') + '</td>';
-  tr.onclick = () => { pinnedSha = c.sha; renderCommits(lastCommits); };
+  // 点行 = 回查该 commit **并且**把它设为验收对象（用户口径：产物行/commit 行都能点选）。
+  // 推送按钮自己处理点击（stopPropagation 在委托里），不能让"点推送"顺带改选中项。
+  tr.onclick = (e) => {
+    if (e && e.target && e.target.closest && e.target.closest('button[data-push]')) return;
+    pinnedSha = c.sha;
+    accSel = c.sha;
+    renderCommits(lastCommits);
+    renderAcceptance(lastStatus);
+  };
   return tr;
 }
 
-/** 归档列表。默认钉住最新一个；用户手动点选后不再被刷新抢走。 */
+/** 归档列表。默认钉住最新一个；用户手动点选后不再被刷新抢走。
+ *  「只看未推送」勾上后只画未推送的行（过滤**不影响**明细：选中的那条若被过滤掉，
+ *  自动把选中项挪到第一条可见行，避免"表里没有、下面却在显示它"的错位）。 */
 function renderCommits(list) {
   lastCommits = list || [];
+  const only = !!($('cmtOnlyUnpushed') || {}).checked;
+  const shown = only ? lastCommits.filter((c) => !c.pushed) : lastCommits;
   const tb = $('cmts').querySelector('tbody'); tb.innerHTML = '';
   if (!lastCommits.length) {
     $('cmtMeta').innerHTML = '<span class="muted">（暂无归档：跑一次任务、或条带 commit 的产物出现后就有了）</span>';
     $('cmtArts').innerHTML = ''; $('cmtErrs').innerHTML = '';
     return;
   }
-  if (!lastCommits.some((c) => c.sha === pinnedSha)) pinnedSha = lastCommits[0].sha;
-  lastCommits.forEach((c) => tb.appendChild(cmtRow(c)));
+  if (!shown.length) {
+    $('cmtMeta').innerHTML = '<span class="muted">（按「只看未推送」过滤后没有可显示的提交）</span>';
+    $('cmtArts').innerHTML = ''; $('cmtErrs').innerHTML = '';
+    return;
+  }
+  if (!shown.some((c) => c.sha === pinnedSha)) pinnedSha = shown[0].sha;
+  shown.forEach((c) => tb.appendChild(cmtRow(c)));
 
-  const c = lastCommits.find((x) => x.sha === pinnedSha);
+  const c = shown.find((x) => x.sha === pinnedSha);
   if (!c) return;
   $('cmtMeta').innerHTML = '已选 <b>' + esc(c.sha) + '</b> · ' + esc(c.lastAt || '')
     + (c.url ? ' · <a href="' + esc(c.url) + '" target="_blank" rel="noreferrer">GitHub 提交</a>' : '')
@@ -3490,10 +3637,24 @@ function renderCommits(list) {
     + ' · 任务 ' + ((c.jobIds || []).map((i) => '#' + i).join(', ') || '—')
     + ' · 产物 ' + c.artifactCount + ' 个'
     + (c.durationMs ? ' · 耗时 ' + (c.durationMs / 1000).toFixed(1) + 's' : '');
-  // 产物列表在紧凑数据里就有，直接画；只有错误明细要按需取
+  // 产物明细：**远端 ∪ 本地**（用户口径：只要有没验收的就必须看得见，远端那份被轮转掉也一样）。
+  // 每行给两个动作：「验收…」把该 commit 设为验收对象（点选入口之一）；「删除」按**删除许可**置灰
+  // ——只有已通过实体机验收的产物才可删（判定在后端，这里只显示它给的原因）。
   $('cmtArts').innerHTML = (c.artifacts || []).length
-    ? c.artifacts.map((a) => '<div class="err"><a href="' + BASE + 'artifact?name=' + encodeURIComponent(a.name) + '&' + WSP()
-      + '&token=' + encodeURIComponent(token) + '">' + esc(a.name) + '</a> <span class="muted">' + fmt(a.size) + '</span></div>').join('')
+    ? c.artifacts.map((a) => {
+      const L = (lastArtifacts || []).find((x) => x.name === a.name) || null;
+      const link = (!L || L.remote)
+        ? '<a href="' + BASE + 'artifact?name=' + encodeURIComponent(a.name) + '&' + WSP()
+          + '&token=' + encodeURIComponent(token) + '">' + esc(a.name) + '</a>'
+        : esc(a.name);
+      const dl = L && L.del ? L.del : { ok: false, reason: '删除许可未知（刷新一下产物列表）' };
+      return '<div class="err">' + link + ' <span class="muted">' + fmt(a.size) + '</span>'
+        + (L && L.localOnly ? ' <span class="loc only" title="远端那份已被保留策略清理，本地还留着">仅本地</span>' : '')
+        + ' <button class="accbtn" data-accpick="' + esc(c.sha) + '" style="padding:1px 8px">验收…</button>'
+        + ' <button class="accbtn no' + (dl.ok ? '' : ' del-no') + '" data-art="del" data-name="' + esc(a.name) + '"'
+        + ' style="padding:1px 8px"' + (dl.ok ? '' : ' disabled') + ' title="' + esc(dl.reason) + '">删除</button>'
+        + '</div>';
+    }).join('')
     : '<div class="err muted">（该 commit 没有产物）</div>';
   // 只在"与上次取明细时不同"才重新拉，避免每个 status 广播都打一次
   const sig = [c.status, c.errorCount, c.artifactCount, (c.jobIds || []).join(',')].join('|');
@@ -3589,8 +3750,10 @@ function recentErrors(n) {
 function renderArtifacts(list, commit, hint) {
   lastArtifacts = list || [];
   const pulledN = lastArtifacts.filter((a) => a.pulled).length;
+  const onlyLocalN = lastArtifacts.filter((a) => a.localOnly).length;
   $('artHint').innerHTML = esc(hint || (lastArtifacts.length + ' 个'))
     + ' · 本地 ' + pulledN + '/' + lastArtifacts.length
+    + (onlyLocalN ? ' · <span class="loc only">仅本地 ' + onlyLocalN + '</span>' : '')
     + (lastKeep ? ' · 远端保留最近 ' + lastKeep + ' 个' : '')
     + ' · <span class="muted" title="' + esc(lastPullDir) + '">' + esc(lastPullDir) + '</span>'
     + ' <button class="accbtn" id="openPullDir" style="padding:1px 8px">打开目录</button>'
@@ -3600,30 +3763,44 @@ function renderArtifacts(list, commit, hint) {
     const tr = document.createElement('tr');
     // 产物 ↔ 验收的关联：从名字里的 sha 找到那条 commit 归档，显示它的门禁/验收状态。
     // "还没通过实体机验证的产物"因此在列表里一眼可见，而不是只在验收卡片里。
-    const sha = sha7((SHA_IN_NAME.exec(String(a.name || '')) || [])[1]);
+    // ★ 点选也用**这个名字里的 sha**（用户口径 2026-09-13）：产物行点了就把它对应的提交
+    //   设为验收对象 —— 比"当前 HEAD"准（一个提交可能有多个包，也可能在看历史包）。
+    const sha = artShaOf(a.name);
     const rec = (lastStatus && (lastStatus.commits || []).find((c) => c.sha === sha)) || null;
     const accS = (rec && rec.acceptanceState) || 'none';
     const accCell = !rec ? '<span class="muted">—</span>'
       : '<span class="badge b-acc-' + esc(accS === 'none' ? 'none' : accS) + '">'
         + esc(accS === 'pending' ? '待验收' : accS === 'passed' ? '已验收' : accS === 'failed' ? '验收未过' : '无验收') + '</span>';
-    const localCell = a.pulled
-      ? '<span class="ok" title="' + esc(a.localPath || '') + '">已拉回</span>'
-      : '<span class="muted">未拉回</span>';
+    // 本地列：远端 ∪ 本地之后有三种真实状态（已拉回 / 本地那份大小对不上 / 只剩本地一份）
+    let localCell;
+    if (a.localOnly) localCell = '<span class="loc only" title="远端那份已被保留策略清理，本地还留着">仅本地</span>';
+    else if (a.pulled) localCell = '<span class="ok" title="' + esc(a.localPath || '') + '">已拉回</span>';
+    else if (a.local) localCell = '<span class="loc" title="' + esc(a.localPath || '') + '">本地不一致</span>';
+    else localCell = '<span class="muted">未拉回</span>';
+    // 删除许可：后端算（唯一真相源），这里只显示「能不能 + 为什么」
+    const dl = a.del || { ok: false, reason: '删除许可未知（刷新一下产物列表）' };
     tr.innerHTML = '<td title="' + esc(a.name) + '">' + esc(a.name) + '</td><td>' + fmt(a.size) + '</td><td>' + accCell + '</td>'
       + '<td class="muted">' + esc(a.mtime) + '</td><td>' + (sha ? cmtLink(sha) : '') + '</td><td>' + localCell + '</td>'
       + '<td>'
-      + '<button class="accbtn" data-art="open" data-name="' + esc(a.name) + '" style="padding:1px 8px"' + (a.pulled ? '' : ' disabled') + '>打开文件</button> '
-      + '<button class="accbtn" data-art="pull" data-name="' + esc(a.name) + '" style="padding:1px 8px"' + (a.pulled ? ' disabled' : '') + '>拉回</button> '
-      + '<button class="accbtn no" data-art="del" data-name="' + esc(a.name) + '" style="padding:1px 8px">删除…</button>'
+      + '<button class="accbtn" data-art="open" data-name="' + esc(a.name) + '" style="padding:1px 8px"' + (a.local ? '' : ' disabled') + '>打开文件</button> '
+      + '<button class="accbtn" data-art="pull" data-name="' + esc(a.name) + '" style="padding:1px 8px"' + (a.remote === false || a.pulled ? ' disabled' : '') + '>拉回</button> '
+      + '<button class="accbtn no' + (dl.ok ? '' : ' del-no') + '" data-art="del" data-name="' + esc(a.name) + '" style="padding:1px 8px"'
+      + (dl.ok ? '' : ' disabled') + ' title="' + esc(dl.reason) + '">删除…</button>'
       + '</td>';
+    if (sha && sha === accSel) tr.className = 'sel';
+    if (sha) tr.title = '点这一行 → 把它（' + sha + '）设为验收对象';
+    tr.onclick = (e) => {
+      const t = e && e.target;
+      if (t && t.closest && t.closest('button[data-art]')) return; // 行内按钮自己处理
+      if (!sha) return;
+      accSel = sha;
+      renderCommits(lastCommits);
+      renderAcceptance(lastStatus);
+    };
     tb.appendChild(tr);
   });
-  document.querySelectorAll('#arts button[data-art]').forEach((b) => b.onclick = () => {
-    const name = b.getAttribute('data-name');
-    // 删除要给"删哪一份"的选择：产物同时存在于本地拉回目录与 WSL dist/，两边代价不同
-    if (b.getAttribute('data-art') === 'del') return askScope('删除产物', [name]);
-    act(b.getAttribute('data-art') === 'open' ? 'open' : 'pull', { name });
-  });
+  // 行内按钮**不再逐次重挂 handler**：统一走 document 上的事件委托（见页面末尾的委托块），
+  // 否则每次渲染都要重绑一遍（渲染很频繁），也容易漏挂新加的按钮。
   const od = $('openPullDir');
   if (od) od.onclick = () => act('open', {});
   const pa = $('pruneArts');
@@ -3632,26 +3809,45 @@ function renderArtifacts(list, commit, hint) {
 
 // --- 删除范围弹窗：本地 / 远端 / 两边 ---
 // 只让用户选"全部/本地/远端"，**不提供"只删远端某个"的模糊语义** —— 名字列表由调用方给。
+// ★ 删除许可（用户口径 2026-09-13）：**没通过实体机验收的产物一律不可删**，三个范围同理。
+//   弹窗把它们**列出来并给原因**（"跳过 N 个"），而不是静默少删 —— 用户看到的是"为什么删不了"。
 function askScope(title, names) {
   if (!names.length) return;
+  const rows = names.map((n) => {
+    const a = (lastArtifacts || []).find((x) => x.name === n) || null;
+    return { name: n, lic: (a && a.del) || { ok: false, reason: '删除许可未知（刷新一下产物列表）' } };
+  });
+  const okNames = rows.filter((r) => r.lic.ok).map((r) => r.name);
+  const hold = rows.filter((r) => !r.lic.ok);
   const old = $('modal'); if (old) old.remove();
   const box = document.createElement('div');
   box.id = 'modal';
+  const holdHtml = hold.length
+    ? '<div class="muted" style="margin:6px 0">跳过 ' + hold.length + ' 个（没通过实体机验收 → 删除不可操作）：</div>'
+      + hold.slice(0, 8).map((r) => '<div class="err muted" title="' + esc(r.lic.reason) + '">⊘ ' + esc(r.name)
+        + ' — ' + esc(r.lic.reason) + '</div>').join('')
+      + (hold.length > 8 ? '<div class="err muted">…另有 ' + (hold.length - 8) + ' 个（原因同上）</div>' : '')
+    : '';
   box.innerHTML = '<div class="mbody"><b>' + esc(title) + '</b>'
-    + '<div class="muted" style="margin:6px 0">共 ' + names.length + ' 个：' + esc(names.slice(0, 3).join('、')) + (names.length > 3 ? ' 等' : '') + '</div>'
+    + '<div class="muted" style="margin:6px 0">可删 ' + okNames.length + ' 个：'
+    + esc(okNames.slice(0, 3).join('、') || '（无）') + (okNames.length > 3 ? ' 等' : '') + '</div>'
+    + holdHtml
     + '<div class="accrow">'
-    + '<button class="accbtn" data-scope="local">只删本地</button>'
-    + '<button class="accbtn no" data-scope="remote">只删远端（WSL dist/）</button>'
-    + '<button class="accbtn no" data-scope="both">两边都删</button>'
+    + '<button class="accbtn" data-scope="local"' + (okNames.length ? '' : ' disabled') + '>只删本地</button>'
+    + '<button class="accbtn no" data-scope="remote"' + (okNames.length ? '' : ' disabled') + '>只删远端（WSL dist/）</button>'
+    + '<button class="accbtn no" data-scope="both"' + (okNames.length ? '' : ' disabled') + '>两边都删</button>'
     + '<button class="accbtn" data-scope="">取消</button>'
-    + '</div></div>';
+    + '</div>'
+    + '<div class="muted" style="margin-top:6px">远端「保留最近 N 个」是**磁盘策略**（不是这里的删除）：'
+    + '它按数量清旧包，不受验收限制；本地产物始终留在列表里（标「仅本地」）。</div></div>';
   document.body.appendChild(box);
   box.querySelectorAll('button[data-scope]').forEach((b2) => b2.onclick = async () => {
     const scope = b2.getAttribute('data-scope');
     box.remove();
-    if (!scope) return;
-    const j = await act('artifact-delete', { names, scope });
-    if (j && j.ok) pushLog('已删除：本地 ' + (j.deleted || []).length + ' 个 · 远端 ' + (j.deletedRemote || []).length + ' 个');
+    if (!scope || !okNames.length) return;
+    const j = await act('artifact-delete', { names: okNames, scope });
+    if (j && j.ok) pushLog('已删除：本地 ' + (j.deleted || []).length + ' 个 · 远端 ' + (j.deletedRemote || []).length + ' 个'
+      + (hold.length ? ' · 跳过 ' + hold.length + ' 个（未验收）' : ''));
   });
 }
 const pushLog = (m) => { log.insertAdjacentHTML('beforeend', '<span class="ok">' + esc(new Date().toLocaleTimeString('zh-CN', { hour12: false })) + ' ' + esc(m) + '</span>' + String.fromCharCode(10)); log.scrollTop = log.scrollHeight; };
@@ -3718,31 +3914,65 @@ const ACC_LABEL = { pending: '待验收', passed: '已验收', failed: '验收�
 const accKindText = (k) => (KIND_TEXT[k] || KIND_TEXT.unknown);
 
 function renderAcceptance(s) {
-  const body = $('accBody'), meta = $('accMeta'), card = $('accCard');
+  const body = $('accBody'), meta = $('accMeta'), card = $('accCard'), pick = $('accPick');
   if (!s || !s.accept) { meta.textContent = '（读取中…）'; return; }
-  const list = (s.commits || []).filter((c) => c.acceptance && c.acceptance.state !== 'none');
-  const cur = list[0] || null;             // 归档按时间倒序
-  accState = cur ? { sha: cur.sha, state: cur.acceptance.state } : { sha: '', state: 'none' };
+  const all = s.commits || [];
+  // ★ 点选（用户口径 2026-09-13）：产物行 / commit 行 / 这里的胶囊都能指定"验收哪个提交"。
+  //   产物行与胶囊都按**产物名里的 sha** 或归档 sha 选；没选就取最近一条有验收记录的。
+  const withAcc = all.filter((c) => c.acceptance && c.acceptance.state !== 'none');
+  const selRec = accSel ? (all.find((c) => c.sha === accSel) || null) : null;
+  // ★ 选了但**归档里没有这个 sha**（历史包 / 归档被裁剪）：不许"悄悄换成别的提交"——
+  //   那正是用户抱怨过的"界面说的和实际对象对不上"。这里明确报出来，并把可选项摆回去。
+  const missing = !!accSel && !selRec;
+  const cur = selRec || (missing ? null : withAcc[0]) || null;
+  accState = cur ? { sha: cur.sha, state: (cur.acceptance && cur.acceptance.state) || 'none' } : { sha: accSel, state: 'none' };
   // ★ 服务端状态没变就别重建表单：状态每 10s 周期广播一次，无条件重建会把**正在填的**
   //   设备/固件/备注与所有勾选清空（每个周期重置一次，最坏情况反复填不完，审计 R17）。
-  //   签名只看服务端事实（sha + 验收状态 + 勾选快照），用户本地输入不在其中。
-  const sig = [accState.sha, accState.state, JSON.stringify((cur && cur.acceptance && cur.acceptance.checks) || {})].join('|');
+  //   签名只看服务端事实（sha + 验收状态 + 勾选快照 + 推送/删远端结论），用户本地输入不在其中。
+  const sig = [accState.sha, missing ? 'missing' : '', accState.state, JSON.stringify((cur && cur.acceptance && cur.acceptance.checks) || {}),
+    JSON.stringify((cur && cur.acceptance && cur.acceptance.push) || null),
+    JSON.stringify((cur && cur.acceptance && cur.acceptance.remoteDeleted) || null)].join('|');
   const unchanged = sig === lastAccSig && card.dataset.rendered === '1';
   if (unchanged) return;
   lastAccSig = sig;
   card.className = 'card ' + accState.state;
   card.dataset.rendered = '1';
+  // 点选胶囊：所有"有验收记录"的提交 + 当前选中的那个（哪怕它的状态是 none，也要能看见自己在看什么）
+  const chips = [];
+  if (selRec && !withAcc.some((c) => c.sha === selRec.sha)) chips.push(selRec);
+  chips.push(...withAcc);
+  pick.innerHTML = chips.length
+    ? '<span class="muted">验收对象：</span>' + chips.slice(0, 8).map((c) => {
+      const st2 = (c.acceptance && c.acceptance.state) || 'none';
+      return '<button class="accbtn' + (cur && c.sha === cur.sha ? ' cur' : '') + '" data-accpick="' + esc(c.sha) + '">'
+        + esc(c.sha) + ' · ' + esc(ACC_LABEL[st2] || st2) + '</button>';
+    }).join('') + (chips.length > 8 ? '<span class="muted">…另有 ' + (chips.length - 8) + ' 个</span>' : '')
+    : '<span class="muted">还没有任何验收记录（出包成功后自动出现）</span>';
   if (!cur) {
+    if (missing) {
+      meta.innerHTML = '<span class="badge b-acc-fail">选中的提交不在归档里</span> <b>' + esc(accSel) + '</b>';
+      body.innerHTML = '<div class="muted">这个 sha（<b>' + esc(accSel) + '</b>）不在 commit 归档里：'
+        + '它可能是被保留策略裁剪掉的历史包，或不属于本仓库。这里没法对它做验收 —— '
+        + '用上面的胶囊或「按 commit 回查」里的一行换一个验收对象。</div>';
+      return;
+    }
     meta.innerHTML = '<span class="muted">暂无待验收（出包成功后会自动出现在这里）</span>';
-    body.innerHTML = '<div class="muted">流程：本地 commit → 门禁 → 出包 → <b>在这里验收</b> → 才允许推送。'
-      + '纯文档提交免门禁免验收，可直接推。</div>';
+    body.innerHTML = '<div class="muted">流程：本地 commit → 门禁 → 出包 → <b>在这里验收</b> → 才允许推送'
+      + '（验收通过会**自动推送**并删除远端包，本地产物保留）。纯文档提交免门禁免验收，可直接推。</div>';
     return;
   }
-  const acc = cur.acceptance;
+  const acc = cur.acceptance || blankAcc();
   const bid = 'acc-' + cur.sha;
-  meta.innerHTML = '<span class="badge b-acc-' + esc(acc.state) + '">' + esc(ACC_LABEL[acc.state]) + '</span> '
+  meta.innerHTML = '<span class="badge b-acc-' + esc(acc.state) + '">' + esc(ACC_LABEL[acc.state] || acc.state) + '</span> '
     + '<b>' + esc(cur.sha) + '</b> · ' + esc(accKindText(cur.kind))
     + (cur.dirty ? ' · <span class="badge b-acc-fail">脏树构建</span>' : '');
+  // 「没有验收记录」的提交（例如从产物行点进来一个历史包）：说清楚为什么不能验收，别让人对着灰按钮猜
+  if (acc.state === 'none') {
+    body.innerHTML = '<div class="muted">这个提交没有验收记录：'
+      + (cur.dirty ? '构建时工作树是脏的（不能作为验收依据）。' : '（还没出过包，或归档里还没生成待验收条目）。')
+      + '要在它上面验收，先在这条提交上跑一次门禁并出包（面板工具条「build …」或「本地门禁」）。</div>';
+    return;
+  }
   const arts = (acc.artifacts || []).length ? acc.artifacts : (cur.artifacts || []);
   const artHtml = arts.length
     ? arts.map((a) => '<div class="err"><span>' + esc(a.name) + '</span> <span class="muted">' + fmt(a.size) + '</span></div>').join('')
@@ -3751,6 +3981,23 @@ function renderAcceptance(s) {
   const chkHtml = checks.map((c) => '<label class="accchk"><input type="checkbox" data-chk="' + esc(c) + '"'
     + (acc.state === 'passed' && acc.checks && acc.checks[c] ? ' checked' : '') + '> ' + esc(c) + '</label>').join('');
   const canAccept = acc.state === 'pending';
+  // 验收通过后的两个后果，界面必须自己说出来（否则用户不知道"点了之后发生了什么"）
+  const pr = acc.push || null;
+  const rd = acc.remoteDeleted || null;
+  const afterHtml = acc.state === 'passed'
+    ? '<div class="accpush"><b>下一步：推送 / 收尾</b>'
+      + '<div class="muted">' + (pr
+        ? (pr.ok ? '已自动推送 ' + esc(pr.ref || '') + '（' + esc(pr.at || '') + '，指纹 ' + esc(pr.fp || '—') + '）'
+          : '<span class="e">自动推送未完成</span>：' + esc(pr.summary || '（无摘要）'))
+        : '（没有推送记录：设置里关掉了自动推送，请手动推）')
+      + '<br>远端包：' + (rd
+        ? (rd.count ? '已随验收删除 ' + rd.count + ' 个' + (rd.at ? '（' + esc(rd.at) + '）' : '') : '远端本来就没有')
+        : '（无记录）')
+      + '；本地产物保留在列表里，要清就在产物卡点「删除」。'
+      + (pr && pr.ok ? '' : ' 推送可用回查表里 HEAD 行的「推送」按钮重试。') + '</div>'
+      + '<code>git push github main</code> <button class="accbtn" id="' + bid + '-copy">复制命令</button></div>'
+    : (acc.state === 'failed' ? '<div class="muted">修好之后重新 commit（新 sha 会重新走门禁与验收）。</div>'
+      : '<div class="muted">验收通过前，推送会被 pre-push 钩子拦下。</div>');
   body.innerHTML =
     '<div class="muted">请在实体机上装这个包试运行，然后把结果反馈到下面。</div>'
     + '<div class="acclist">' + artHtml + '</div>'
@@ -3762,17 +4009,12 @@ function renderAcceptance(s) {
     + '<input class="accinput" id="' + bid + '-note" placeholder="备注（失败时必填原因）" value="' + esc(acc.note || acc.reason || '') + '" style="flex:1;min-width:220px">'
     + '</div>'
     + '<div class="accrow">'
-    + '<button class="accbtn" id="' + bid + '-ok"' + (canAccept ? '' : ' disabled') + '>✅ 验收通过（允许推送）</button>'
+    + '<button class="accbtn" id="' + bid + '-ok"' + (canAccept ? '' : ' disabled') + '>✅ 验收通过（允许推送 + 删远端包）</button>'
     + '<button class="accbtn no" id="' + bid + '-no"' + (canAccept ? '' : ' disabled') + '>❌ 验收失败（打回）</button>'
     + (acc.state === 'passed' ? '<span class="ok">已通过 ' + esc(acc.at) + (acc.by ? ' · ' + esc(acc.by) : '') + '</span>' : '')
     + (acc.state === 'failed' ? '<span class="e">未通过：' + esc(acc.reason || '') + '</span>' : '')
     + '</div>'
-    + (acc.state === 'passed'
-      ? '<div class="accpush"><b>下一步：推送</b><div class="muted">推送前置已满足（门禁 + 实体机验收）。'
-        + '你可以自己执行，也可以让 AI 来做 —— 它读的也是这份验收结论。</div>'
-        + '<code>git push github main</code> <button class="accbtn" id="' + bid + '-copy">复制命令</button></div>'
-      : (acc.state === 'failed' ? '<div class="muted">修好之后重新 commit（新 sha 会重新走门禁与验收）。</div>'
-        : '<div class="muted">验收通过前，推送会被 pre-push 钩子拦下。</div>'));
+    + afterHtml;
 
   const val = (suf) => { const el = $(bid + suf); return el ? el.value.trim() : ''; };
   const boxes = () => {
@@ -3784,15 +4026,61 @@ function renderAcceptance(s) {
     const note = val('-note');
     const payload = { sha: cur.sha, state, checks: boxes(), note, device: val('-dev'), firmware: val('-fw') };
     if (state === 'failed') payload.reason = note;
-    act('accept', payload).then((j) => { if (j && j.ok) renderAcceptance(lastStatus); else if (j) alert(j.error || '失败'); });
+    act('accept', payload).then((j) => {
+      if (j && j.ok) { lastAccSig = ''; renderAcceptance(lastStatus); renderCommits(lastCommits); }
+      else if (j) alert(j.error || '失败');
+    });
   };
   const okBtn = $(bid + '-ok'), noBtn = $(bid + '-no'), cpBtn = $(bid + '-copy');
   if (okBtn) okBtn.onclick = () => send('passed');
   if (noBtn) noBtn.onclick = () => send('failed');
   if (cpBtn) cpBtn.onclick = () => { const t = 'git push github main'; if (navigator.clipboard) navigator.clipboard.writeText(t); else log.textContent += t + String.fromCharCode(10); cpBtn.textContent = '已复制'; };
 }
+/** 验收记录的空白形状（页面侧只需要 state/artifacts 等几个字段；后端 blankAcceptance 在浏览器里不可见）。 */
+function blankAcc() { return { state: 'none', at: '', by: '', note: '', reason: '', device: '', firmware: '', checks: {}, artifacts: [], push: null, remoteDeleted: null }; }
+
+// --- 行内按钮：一律走**事件委托** -------------------------------------------
+// 产物表每次状态广播都会重画；逐次 querySelectorAll + onclick 既费事又容易漏挂新按钮。
+// 这里一次性接管三类行内动作：产物（打开/拉回/删除…）、验收对象点选（产物行 & 胶囊）、HEAD 推送。
+document.addEventListener('click', (e) => {
+  const t = e.target && e.target.closest ? e.target.closest('button[data-art],button[data-accpick]') : null;
+  if (!t) return;
+  e.preventDefault();
+  e.stopPropagation(); // 行点击（选中该行对应提交）不该被按钮顺带触发两次
+  const pick = t.getAttribute('data-accpick');
+  if (pick) {
+    accSel = pick;
+    renderCommits(lastCommits);
+    renderAcceptance(lastStatus);
+    return;
+  }
+  const name = t.getAttribute('data-name');
+  if (t.getAttribute('data-art') === 'del') return askScope('删除产物', [name]);
+  act(t.getAttribute('data-art') === 'open' ? 'open' : 'pull', { name });
+});
+// 「按 commit 回查」里的手动推送：**只对 HEAD 开放**（后端 doPush 推的也是 HEAD → watch.ref）。
+document.addEventListener('click', async (e) => {
+  const b = e.target && e.target.closest ? e.target.closest('#cmts button[data-push]') : null;
+  if (!b) return;
+  e.preventDefault();
+  e.stopPropagation();
+  const sha = b.getAttribute('data-push');
+  const back = b.textContent;
+  b.disabled = true;
+  b.textContent = '推送中…';
+  pushLog('开始推送 ' + sha + '（HEAD → 远端跟踪引用）…');
+  const j = await act('push', {});
+  b.textContent = back;
+  if (j && j.ok) {
+    pushLog('已推送 ' + (j.ref || '') + '（' + (j.seconds || 0) + 's）');
+    if (j.token && j.token.fp) pushLog('使用的推送凭据指纹 ' + j.token.fp);
+  }
+  if (lastStatus) { renderCommits(lastCommits); renderAcceptance(lastStatus); }
+});
 
 document.querySelectorAll('button[data-act]').forEach((b) => b.onclick = () => act(b.dataset.act, b.dataset.act === 'build' ? { arch: b.dataset.arch } : {}));
+const onlyUn = $('cmtOnlyUnpushed');
+if (onlyUn) onlyUn.onchange = () => renderCommits(lastCommits);
 $('retry').onclick = () => { if (!lastJob) return alert('还没有可重试的任务'); act(lastJob.action, lastJob.action.startsWith('build ') ? { arch: lastJob.action.split(' ')[1] } : {}); };
 $('clr').onclick = () => (log.textContent = '');
 </script>`;
@@ -4180,21 +4468,37 @@ const server = createServer(async (req, res) => {
       // ★ 验收通过 → **自动推送**（用户口径 2026-09-13）：这次人工点击本身就是"同意推送"。
       //   推送结果记进验收记录（`acceptance.push`）；**推送失败不回滚验收**（验收 ≠ 推送），
       //   并给工作区发一条反馈（`pushed` / `push-blocked`），让它接着做后续动作或去修问题。
+      // ★ 验收通过 → **远端包同步删除**（同一口径）：验收 = 删除许可，远端那份是"构建缓存"，
+      //   验完就没必要再占 WSL 磁盘；**本地那份留着**（面板可手动删，删除同样要许可）。
       let pushResult = null;
+      let remoteDeleted = [];
       if (state === 'passed') {
         if (AUTO_PUSH_ON_ACCEPT) {
-          const pr = await doPush(watch.ref);
-          pushResult = pr;
+          pushResult = await doPush(watch.ref);
           r.acceptance.push = {
-            ok: !!pr.ok, blocked: !!pr.blocked, at: new Date().toLocaleString('zh-CN', { hour12: false }),
-            ref: pr.ref || '', summary: pr.summary || pr.error || '', fp: (pr.token && pr.token.fp) || '',
+            ok: !!pushResult.ok, blocked: !!pushResult.blocked, at: new Date().toLocaleString('zh-CN', { hour12: false }),
+            ref: pushResult.ref || '', summary: pushResult.summary || pushResult.error || '', fp: (pushResult.token && pushResult.token.fp) || '',
           };
+        }
+        // 删远端在推送之后（顺序无所谓，但先推后删时"远端包"这个概念与 GitHub 无关，
+        // 删除许可只取决于验收本身 —— 推送失败也照删，本地那份还在）
+        remoteDeleted = await deleteAcceptedRemotes(r.acceptance);
+        r.acceptance.remoteDeleted = {
+          at: new Date().toLocaleString('zh-CN', { hour12: false }),
+          count: remoteDeleted.length, names: remoteDeleted,
+        };
+        push(`[验收] ${k} 远端产物随验收通过删除 ${remoteDeleted.length} 个`
+          + (remoteDeleted.length ? '：' + remoteDeleted.join('、') : '（远端本来就没有）'), 'ok');
+        const delLine = `远端包已删除 ${remoteDeleted.length} 个${remoteDeleted.length ? '：' + remoteDeleted.slice(0, 5).join('、') : ''}（本地产物保留，可手动删）`;
+        if (pushResult) {
+          const pr = pushResult;
           emitFeedback(pr.ok ? 'pushed' : 'push-blocked', {
             sha: k,
             summary: pr.ok ? `验收通过，已自动推送 ${pr.ref}` : `验收已通过，但推送未完成：${pr.error || pr.summary || '未知原因'}`,
-            detail: pr.ok
+            detail: (pr.ok
               ? `ref=${pr.ref} 远端=${REMOTE_NAME} 耗时=${pr.seconds || 0}s 指纹=${(pr.token && pr.token.fp) || '—'}${pr.summary ? '\n' + pr.summary : ''}`
-              : `ref=${pr.ref || ''} 远端=${REMOTE_NAME} 原因=${pr.error || pr.summary || ''}\n相关：GET /tokens?force=1（凭据）· GET /doctor（环境）· POST /push（重试）`,
+              : `ref=${pr.ref || ''} 远端=${REMOTE_NAME} 原因=${pr.error || pr.summary || ''}\n相关：GET /tokens?force=1（凭据）· GET /doctor（环境）· POST /push（重试）`)
+              + '\n' + delLine,
             next: pr.ok
               ? ['如需发版：先 GET /release/preflight?tag=vX.Y.Z 预检，再打 tag 并推送（发版产物以 CI 为准）',
                 '把本轮变更写进 tasks/docs/文档更新日志.md 与 tasks/docs/任务台账.md',
@@ -4207,7 +4511,7 @@ const server = createServer(async (req, res) => {
           emitFeedback('accept-passed', {
             sha: k,
             summary: '验收通过（自动推送已关闭：请手动推送）',
-            detail: `设置项 autoPushOnAccept=false；可用 POST /push，或 git push ${REMOTE_NAME} ${watch.ref}`,
+            detail: `设置项 autoPushOnAccept=false；可用 POST /push，或 git push ${REMOTE_NAME} ${watch.ref}\n${delLine}`,
             next: [`手动推送：POST /push 或 git push ${REMOTE_NAME} ${watch.ref}`],
           });
         }
@@ -4233,6 +4537,7 @@ const server = createServer(async (req, res) => {
       return json(200, {
         ok: true, acceptance: r.acceptance, push: { ok: p.ok, reason: p.reason },
         autoPush: AUTO_PUSH_ON_ACCEPT,
+        remoteDeleted,
         pushed: pushResult ? { ok: !!pushResult.ok, blocked: !!pushResult.blocked, summary: pushResult.summary || pushResult.error || '' } : null,
       });
     }
@@ -4264,6 +4569,16 @@ const server = createServer(async (req, res) => {
       //   然后返回 400，调用方看到"失败"却已经被删了两个产物（不可逆）。现在一次性校验完再执行。
       const bad = list.filter((n) => scope !== 'remote' ? !localArtifactPath(n) : !/^[A-Za-z0-9._-]+\.tar\.gz$/.test(n));
       if (bad.length) return json(400, { ok: false, error: `产物名非法：${bad.join('、')}` });
+      // ★ **删除许可**（用户口径 2026-09-13）：只有**已通过实体机验收**的提交，其产物才允许删，
+      //   三个范围（本地/远端/两边）一视同仁 —— 没验收就删掉，等于把"待验收"这件事抹掉。
+      //   和上面同一条纪律：名单里只要有一个没许可，**整体拒绝、一个都不删**（绝不"删掉前两个再报错"）。
+      const denied = list.map((n) => ({ n, lic: artifactLicence(n) })).filter((x) => !x.lic.ok);
+      if (denied.length) {
+        return json(403, {
+          ok: false, denied: denied.map((x) => ({ name: x.n, sha: x.lic.sha, state: x.lic.state, reason: x.lic.reason })),
+          error: '没通过实体机验收的产物不能删除：' + denied.map((x) => `${x.n}（${x.lic.reason}）`).join('；'),
+        });
+      }
       const doneLocal = [], missing = [];
       if (scope !== 'remote') {
         for (const raw of list) {

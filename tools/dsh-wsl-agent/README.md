@@ -176,15 +176,31 @@ store 的 host 级兜底（**仅当该 host 只有一条**时才用，并带告�
 | `GET  /feedback` | **工作区反馈队列**（`?since=<id>`、`&plain=1`）：验收通过→自动推送的结果、推送未完成的原因、验收打回的原因等；每条含 `{id, at, kind, sha, summary, detail, next[]}`。有界 50 条、**持久化（重启不丢）** |
 | `POST /feedback-ack` | `{id}` 或 `{all:true}`：工作区处理完打勾，`/status.feedback.unacked` 随之归零 |
 
-### 验收 → 自动推送 → 反馈给工作区
+### 验收 → 自动推送 → 删除远端包 → 反馈给工作区
 
-**点「验收通过」= 同意推送**（设置项 `autoPushOnAccept`，默认开、可关）：
+**点「验收通过」= 同意推送 + 同意回收远端包**（设置项 `autoPushOnAccept`，默认开、可关）：
 1. 记录验收 `passed`；2. **自动推送**（与 `POST /push` 同路径：`push-check` 判定 → 解析该仓库凭据 → `git push github <ref>`）；
 3. 结果写进 `acceptance.push = {ok, blocked, at, ref, summary, fp}`；**推送失败不回滚验收**（验收≠推送），面板显示原因 + 可重试；
-4. 发反馈：`pushed` / `push-blocked`；验收打回则 `accept-failed`（带原因 + 最近失败任务的错误分类）与建议下一步。
+4. **远端包同步删除**：验收记录里的产物快照从 WSL `dist/` 里删掉（`acceptance.remoteDeleted = {at, count, names}`），
+   **本地那份保留**（删除要人手动点，且同样要许可 —— 见下节）；删除在推送之后执行，推送失败也照删（许可只取决于验收）；
+5. 发反馈：`pushed` / `push-blocked`（含远端删除了几个）；验收打回则 `accept-failed`（带原因 + 最近失败任务的错误分类）与建议下一步。
 
 **工作区怎么"收到"**：DSH 插件拿不到"往会话注入消息"的服务（已核实），所以用三件套 —— `GET /feedback?plain=1`（AI/人直接读）
 + AGENTS §7 规则（每轮开始或状态变化后先读、处理完 `ack`）+ 面板「工作区反馈」行（未读数 + 最新一条，按钮「查看反馈 / 反馈标记已读」）。
+
+### 产物：远端 ∪ 本地、**删除许可**、点选验收、手动推送
+
+- **列表 = WSL `dist/` ∪ 本地拉回目录**（`--pull-dir`）。每行带 `remote`/`local`/`localOnly`/`sizeMatch`：
+  远端那份被「保留最近 N 个」轮转掉、而本地还留着时，行**继续留在列表里并标「仅本地」**（未验收的包绝不能凭空消失）；
+  「保留最近 N 个」只是**磁盘策略**，不是这里的用户删除，且只统计远端行（本地那份不受影响）。
+- **删除许可（红线）= 该产物对应的提交已通过实体机验收**：`POST /artifact-delete` 对 local/remote/both **一视同仁**，
+  名单里只要有一个没许可就 **403 + `denied[]`（逐个给原因）**，**一个都不删**（与"先整份校验再动手"同一纪律）。
+  fail-closed：名字里没有 commit sha、没有归档、状态是 `pending`/`failed`/`none` → 都不许删。
+  面板据此把行内「删除…」置灰（原因写在 `title`），清理弹窗把它们列成 **「跳过 N 个（原因）」** 并禁用三个范围按钮。
+- **点选验收对象**（决定验收卡片在验哪个提交）：点「按 commit 回查」的**行**、点**产物行**、点验收卡上的**胶囊**
+  都行；**产物行按文件名里的 sha 选**（不是当前 HEAD）。选中的提交若没有验收记录，卡片会说明原因而不是悄悄换成别的提交。
+- **手动推送**：回查表每行一颗「推送」，**只对 HEAD 开放**（推历史要强推/新分支，面板不做），不满足时置灰并把原因写在 `title`；
+  表头有「只看未推送」过滤。它走的就是 `POST /push`（同一条判定 + 同一条凭据路径）。
 
 **安全四条**：① 控制类路由默认**仅回环**（`allowLanControl=false` 时局域网连写都进不来）；② 不进 argv / 父进程 env / 日志 / 配置文件；
 ③ `GET /config`、`/status`、SSE 只给**指纹**；④ 无凭据时 **fail-closed**，绝不复用别的仓库的 token。
@@ -282,7 +298,7 @@ curl "http://127.0.0.1:3080/wsl-agent/proxy/status?ws=<key>"
 
 ```
 本地 commit → 门禁(sync→check→test) → 出包(build <arch>…) → 【待验收】→ 人工在实体机上试
-                                                      → 通过 → 允许推送（手动 或 让 AI 推）
+                                                      → 通过 → 自动推送 + 删除远端包 + 反馈给工作区（本地包保留）
                                                       → 打回 → 禁止推送，修完新 commit 重走
 ```
 （多个架构时 `build` 是**并行扇出**的，见下节「触发方式」里的流水线形状。）
@@ -295,10 +311,11 @@ curl "http://127.0.0.1:3080/wsl-agent/proxy/status?ws=<key>"
 | **工具改动** | `tools/**`、`.githooks/**`、`.github/**`、`.claude/**` | 跑 | **免**（Rust 没动，包与上版逐字节等同） | **免** |
 | **文档+代码 / 纯代码** | `src`、`packaging`、`web_api`、`Cargo.toml` … | 跑 | 按配置 | **必须** |
 
-**怎么验收**：完整面板最上方「实体机验收」卡片（待验收时整卡描边高亮）——
+**怎么验收**：完整面板最上方「实体机验收」卡片（待验收时整卡描边高亮；要验哪个提交用**产物行 / 回查行 / 卡片胶囊**点选）——
 产物清单 → 「拉回产物」→ 按部署提示装到路由器 → 勾满**测试清单**、填设备/固件/备注
-→ `✅ 验收通过`（通过后卡片直接给出推送命令）。清单与部署提示都在**设置**里可改。
-打回必须写原因，会连同 sha 一起写进日志。
+→ `✅ 验收通过`：随后 agent **自动推送**，推送结果与「远端包已删除几个」都直接写在卡片里
+（远端包随验收删除，本地产物保留 —— 要清就在产物卡点「删除」，只有已验收的包才可删）。
+清单与部署提示都在**设置**里可改。打回必须写原因，会连同 sha 一起写进日志。
 
 **AI 参与**：AI 推送前会先读 `GET /push-check?sha=HEAD`，`OK` 才推；否则它拒绝推并说明缺什么。
 你口头说"验收通过了"，AI 可以据你的话调 `POST /accept` 代记（`by` 标明来源）后再推 ——
@@ -320,14 +337,14 @@ git config core.hooksPath .githooks
 | `GET  /push-check?sha=<sha>` | 能否推送 + 原因（`&plain=1` 返回纯文本 `OK/NO <原因>`，供钩子用） |
 | `GET  /push-check?from=&to=` | **整段判定**：范围内每个提交逐个按类型判（纯文档自动放行），第一个不满足的**点名**返回；>200 个提交直接拒绝分批推。pre-push 钩子走这条（旧写法"提交多了只查末端"能被绕过） |
 | `GET  /acceptance?sha=<sha>` | 同上（别名，语义化读取） |
-| `POST /accept` | `{sha,state:passed\|failed,checks,note,reason,device,firmware}` 写验收结论 |
+| `POST /accept` | `{sha,state:passed\|failed,checks,note,reason,device,firmware}` 写验收结论；`state=passed` 会顺带**自动推送 + 删除远端包**，回包带 `remoteDeleted[]` 与 `pushed{}` |
 | `GET  /status` | 运行态快照（含 `run.stages` 阶段进度、`runningList`、`gate`、`limits`、**`net`（GitHub 通道，只回缓存不探测）**）。**url 不含 token**；要带 token 的 URL 用 `?withToken=1` |
 | `POST /shutdown` | **优雅退出**（token 保护）：插件「停止服务」先调它（结束进程组 / 落盘 / **释放锁**），超时才硬杀 —— Windows 上 `process.kill` 只有 TerminateProcess，直接杀会让 agent 的收尾逻辑永远不执行 |
 | `GET  /gh-log?run=<id>` | **由本地 WSL 侧**拉取该 GitHub run 的日志报告（job/step 结论 + 关键错误行 + 尾部），`&tail=<n>` 调尾部行数、`&save=0` 不落盘 |
 | `GET  /gh-log?sha=<sha>` | 按提交定位：自动挑该提交的 run（**优先失败的**）；没有 run 时返回可读说明（日常 push 不触发 workflow） |
-| `GET  /artifacts` | 产物列表（`&force=1` 强制现列）：**TTL 内直接回快照**、同一拍的并发请求共用同一次 WSL 刷新；回包带 `at`/`ageMs`/`cached`/`refreshing`。"远端只保留最近 N 个"的删包动作**异步**执行，且 **`&force=1` 会等它删完**（否则会看到"列表说删了、盘上还在"） |
+| `GET  /artifacts` | 产物列表 = **WSL `dist/` ∪ 本地拉回目录**（每行带 `remote`/`local`/`localOnly`/`sizeMatch`/`del{ok,reason}`）：`&force=1` 强制现列；**TTL 内直接回快照**、同一拍的并发请求共用同一次 WSL 刷新；回包带 `at`/`ageMs`/`cached`/`refreshing`。"远端只保留最近 N 个"的删包动作**异步**执行（只看远端行、只删远端那份），且 **`&force=1` 会等它删完**（否则会看到"列表说删了、盘上还在"） |
 | `POST /pull` | `{name?}` 把产物**流式**拉回本地（`cat` → `<名字>.part` → rename，半截文件不会被当成"已拉回"；大小不符就不认）。过去是 `execFileSync(cat, maxBuffer:1GiB)` —— 每个包几 MB 会按住事件循环 |
-| `POST /artifact-delete` | `{name\|names, scope:local\|remote\|both}` **先整份校验再动手**（名单里有非法名就 400，绝不"删掉前两个再报错"）；远端删除**一批一次** WSL 调用 |
+| `POST /artifact-delete` | `{name\|names, scope:local\|remote\|both}` **先整份校验再动手**（非法名 → 400；**没通过验收 → 403 + `denied[]` 原因**；两种情况都**一个都不删**）。远端删除**一批一次** WSL 调用 |
 | `GET  /health` | **磁盘守护**：WSL 根分区余量 + `target`/`dist`/rustup 占用 + 阈值 + 建议；**先回旧值再后台刷新**（回包带 `ageMs`/`stale`/`refreshing`，`&force=1` 才等新鲜的 `du`）。根分区不足时 **build 会拒绝启动**（判定用**现测的 `df`**，不吃老缓存）；`&plain=1` 纯文本 |
 | `GET  /doctor` | **环境自检**：WSL/rustc/工具链 pin/clippy·rustfmt/交叉 target/zig/cargo-zigbuild/musl 包装/zstd/OpenWrt SDK/并发上限/远端/token/陈旧树 + **GitHub 通道**（`gh-access` 按 mode 判是否必须有可用通道；`gh-proxy`/`gh-mirror` 在对应模式下才作硬判）；失败项带可复制 hint；`&plain=1` 纯文本 |
 | `GET  /net` | **GitHub 通道现场实测**：三条通道（直连/本地代理/镜像）各打一枪 + `&nodes=1` 逐个实测候选镜像节点，给出耗时表、最快的节点、以及直连不通时给 git 用的 `gitProxyArgs`；`&plain=1` 纯文本、`&force=1` 绕过 60s 缓存。结果同时进 `/status.net` 供面板显示 |
@@ -435,4 +452,4 @@ GitHub 的日志接口返回 zip（且匿名请求 403），agent 用 credential
 
 > 面板里「触发方式」的 ①/②/③ 就是对应这三种用法；上表把机制名换成了流程名，避免歧义。
 
-> 最后更新：2026-09-13 04:00
+> 最后更新：2026-09-13 06:05
