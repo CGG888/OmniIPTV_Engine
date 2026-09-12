@@ -877,11 +877,12 @@ async function doctorInfo(force = false) {
   const script = [
     'echo "wsl|$(. /etc/os-release 2>/dev/null; echo "$PRETTY_NAME")|$(uname -r)|nproc=$(nproc)"',
     'echo "rustc|$(rustc --version 2>&1)|$(cargo --version 2>&1)"',
-    'echo "toolchain-pin|$(cat rust-toolchain.toml 2>/dev/null | tr -d " \\r" | tr "\\n" " ")"',
+    'echo "toolchain-pin|$(grep -m1 channel rust-toolchain.toml 2>/dev/null | tr -d " \\r")"',
     'echo "components|$(rustup component list --installed 2>/dev/null | tr "\\n" ",")"',
     'echo "targets|$(rustup target list --installed 2>/dev/null | tr "\\n" ",")"',
     'echo "zig|$(zig version 2>&1)"',
-    'echo "zigbuild|$(cargo zigbuild --version 2>&1 | head -1)"',
+    // `cargo zigbuild` 不认识 --version（实测报 unexpected argument）→ 用 cargo install --list 认版本
+    'echo "zigbuild|$(cargo install --list 2>/dev/null | grep -A1 "^cargo-zigbuild" | tr "\\n" " " | sed "s/  */ /g")"',
     `echo "musl|$(command -v x86_64-linux-musl-gcc || command -v musl-gcc || echo none)"`,
     `echo "zstd|$(command -v zstd || echo none)"`,
     `echo "sdk|$(ls -d "$HOME"/opt/*openwrt*sdk* 2>/dev/null | head -1 || echo none)"`,
@@ -899,11 +900,11 @@ async function doctorInfo(force = false) {
   const checks = [
     { id: 'wsl', ok: !!get('wsl'), detail: get('wsl') },
     { id: 'rustc', ok: /rustc 1\.\d+/.test(get('rustc')), detail: get('rustc').replace(/\|/g, ' · ') },
-    { id: 'toolchain-pin', ok: true, detail: get('toolchain-pin') || '（没有 rust-toolchain.toml）' },
+    { id: 'toolchain-pin', ok: /1\.\d+/.test(get('toolchain-pin')), detail: get('toolchain-pin') || '（没有 rust-toolchain.toml）', hint: 'rust-toolchain.toml 必须钉住与 CI 相同的版本（否则体积/产物不可复现）' },
     { id: 'clippy/rustfmt', ok: /clippy/.test(comps) && /rustfmt/.test(comps), detail: comps || '（读不到组件）', hint: 'rustup component add clippy rustfmt' },
     { id: 'targets', ok: /x86_64-unknown-linux-musl/.test(targets), detail: targets, hint: 'rustup target add x86_64-unknown-linux-musl aarch64-unknown-linux-musl armv7-unknown-linux-musleabihf' },
     { id: 'zig', ok: /^0\./.test(get('zig')), detail: get('zig'), hint: '见 packaging/build-arch-local.sh 顶部注释（WSL1 上 zig 交叉会 CacheCheckFailed，只作后备）' },
-    { id: 'zigbuild', ok: !!get('zigbuild') && !/error/.test(get('zigbuild')), detail: get('zigbuild'), hint: 'cargo install --locked cargo-zigbuild --version 0.21.8（与 CI 同版本）' },
+    { id: 'zigbuild', ok: /cargo-zigbuild/.test(get('zigbuild')), detail: get('zigbuild') || '（没装）', hint: 'cargo install --locked cargo-zigbuild --version 0.21.8（与 CI 同版本）' },
     { id: 'musl-wrapper', ok: get('musl') !== 'none', detail: get('musl'), hint: 'bash packaging/bootstrap-musl-x86_64.sh' },
     { id: 'zstd', ok: get('zstd') !== 'none', detail: get('zstd'), hint: '免 sudo 自举见 packaging/build-mipsel-local.sh' },
     { id: 'openwrt-sdk', ok: get('sdk') !== 'none', detail: get('sdk'), hint: '首次跑 mipsel 构建会自动下载 SDK' },
