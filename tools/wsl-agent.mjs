@@ -877,7 +877,7 @@ body{background:#0b1526;color:#e2e8f0;font:13px/1.55 ui-monospace,Consolas,monos
 h3{margin:0 0 6px}.card{background:#0f1c31;border:1px solid #1e293b;border-radius:8px;padding:10px;margin-bottom:10px}
 button{background:#1e293b;color:#e2e8f0;border:1px solid #334155;border-radius:6px;padding:6px 10px;margin:0 6px 6px 0;cursor:pointer}
 button:hover{background:#273449}button:disabled{opacity:.5;cursor:not-allowed}
-#log{white-space:pre-wrap;background:#020617;border:1px solid #1e293b;border-radius:8px;padding:10px;height:50vh;overflow:auto}
+#log{white-space:pre-wrap;background:#020617;border:1px solid #1e293b;border-radius:8px;padding:10px;height:calc(var(--err-h) * 10);overflow:auto} /* 日志固定 10 行高，内容内部滚动 */
 .e{color:#f87171}.w{color:#fbbf24}.ok{color:#4ade80}.muted{color:#94a3b8}
 table{width:100%;border-collapse:collapse}td,th{border-bottom:1px solid #1e293b;padding:4px 6px;text-align:left}
 a{color:#60a5fa}.badge{border-radius:4px;padding:1px 6px;font-size:12px}
@@ -899,7 +899,7 @@ a{color:#60a5fa}.badge{border-radius:4px;padding:1px 6px;font-size:12px}
 #cmts tbody tr{cursor:pointer}
 #cmts tbody tr.pinned td{background:#1d3055}
 .h5{max-height:calc(var(--head-h) + var(--row-h) * 5)}
-.errs{max-height:calc(var(--err-h) * 5);overflow:auto;overscroll-behavior:contain}
+.errs{height:calc(var(--err-h) * 5);max-height:calc(var(--err-h) * 5);overflow:auto;overscroll-behavior:contain} /* 错误日志固定 5 行 */
 .errs.ten{height:calc(var(--err-h) * 10);max-height:calc(var(--err-h) * 10)} /* 固定 10 行；必须一并覆盖基类的 max-height，否则被压回 5 行 */
 .err{height:var(--err-h);line-height:var(--err-h);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 .err b{color:#fca5a5;font-weight:700}
