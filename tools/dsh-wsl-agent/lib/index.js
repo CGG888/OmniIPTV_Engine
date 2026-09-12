@@ -150,7 +150,17 @@ export function apply(ctx, config = {}) {
     }
     for (const [k, w] of want) {
       const rec = registry.get(k);
-      if (rec) { Object.assign(rec, w); continue; }
+      if (rec) {
+        // agent 是**启动时**读 --auto-on/--auto-arch 等的：这些设置一变，必须重启才生效，
+        // 否则面板显示的是新设置、跑的却是旧方式（用户报的正是这个不一致）。
+        const changed = ['trigger', 'auto', 'autoRef', 'autoArch', 'wslRepo'].filter((f) => String(rec[f]) !== String(w[f]));
+        Object.assign(rec, w);
+        if (changed.length) {
+          log(rec.name + '：派生参数变化（' + changed.join(',') + '）→ 重启服务以生效');
+          Promise.resolve(stop(rec)).then(() => ensure(rec)).catch(() => {});
+        }
+        continue;
+      }
       const fresh = { ...w, handle: undefined, lastError: '' };
       registry.set(k, fresh);
       ensure(fresh);

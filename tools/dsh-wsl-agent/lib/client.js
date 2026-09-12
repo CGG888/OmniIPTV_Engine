@@ -41,6 +41,7 @@ window.__ModuleLoader__.load({
       style: { background: '#1e293b', color: '#e2e8f0', border: '1px solid #334155', borderRadius: 6,
         padding: '4px 10px', marginRight: 6, cursor: disabled ? 'not-allowed' : 'pointer', opacity: disabled ? 0.5 : 1 },
     }, label);
+    const modeText = (m) => (m === 'commit' ? '本地 commit 后触发' : m === 'manual' ? '仅手动（用本地门禁按钮）' : 'push 后触发');
     const row = (k, v) => React.createElement('div', { style: { margin: '2px 0' } },
       React.createElement('span', { style: { color: '#94a3b8' } }, k + '：'), String(v));
     // 分组按钮行：标签 + 一行按钮，让面板不像一堆堆在一起的方块
@@ -146,7 +147,9 @@ window.__ModuleLoader__.load({
             row('工作区', cur.root),
             row('端口', cur.port),
             row('归属', cur.managed ? '本插件托管（随 DSH 主进程存活）' : (cur.running ? '外部实例（面板仍可停止它）' : '—')),
-            row('自动门禁', cur.auto ? ('开 · ' + (cur.trigger === 'commit' ? '本地 commit 后触发' : cur.trigger === 'manual' ? '仅手动' : 'push ' + cur.autoRef + ' 后触发')) : '关'),
+            row('自动门禁（设置）', cur.auto ? ('开 · ' + modeText(cur.trigger) + (cur.trigger === 'push' ? '（' + cur.autoRef + '）' : '') + (cur.autoArch ? ' · 附加 ' + cur.autoArch : '')) : '关'),
+            st && st.watch ? row('自动门禁（运行中）', (st.watch.on === false ? '关（agent 未开自动门禁）' : modeText(st.watch.mode))
+              + (st.watch.on !== false && st.watch.mode !== cur.trigger ? ' ← 与设置不一致，重启服务后生效' : '')) : null,
             cur.startedAt ? row('启动于', cur.startedAt) : null,
             (!cur.ready && cur.reason) ? React.createElement('div', { style: { color: '#fca5a5' } }, '不可启动：' + cur.reason)
               : (cur.lastError ? React.createElement('div', { style: { color: '#fca5a5' } }, '最后错误：' + cur.lastError) : null),
