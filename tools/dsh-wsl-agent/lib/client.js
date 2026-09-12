@@ -115,24 +115,35 @@ window.__ModuleLoader__.load({
       const cur = list.filter((w) => w.key === sel)[0] || null;
       const running = !!(cur && cur.running);
 
-      // 选中工作区在跑时，才去代理取它的状态
+      // 选中工作区在跑时，才去代理取它的状态。
+      // ★ **自适应轮询**：空闲 5s 一拍，有任务在跑 2s 一拍 —— 过去固定 2.5s 且不看得不得出结论，
+      //   于是"任务一跑起来面板反而更卡"（每次轮询都要 agent 现取状态）。`pulse` 由按钮/操作 +1，
+      //   用来在动作后**立刻**刷一次（不必等下一个轮询周期）。
+      const [pulse, setPulse] = React.useState(0);
+      const stRef = React.useRef(null);
+      const refreshNow = React.useCallback(() => setPulse((n) => n + 1), []);
       React.useEffect(() => {
-        if (!running || !sel) { setSt(null); return undefined; }
+        if (!running || !sel) { setSt(null); stRef.current = null; return undefined; }
         let alive = true;
+        let timer = null;
         const tick = async () => {
           try {
             const r = await fetch(API + '/proxy/status?ws=' + encodeURIComponent(sel), { headers: { accept: 'application/json' } });
-            if (alive && r.ok) setSt(await r.json());
+            if (alive && r.ok) { const j = await r.json(); stRef.current = j; setSt(j); }
           } catch (e) { /* 轮询失败不弹错，下一轮再试 */ }
+          if (!alive) return;
+          const busyNow = !!(stRef.current && (stRef.current.running || (stRef.current.run && stRef.current.run.state === 'running')));
+          timer = setTimeout(tick, busyNow ? 2000 : 5000);
         };
         tick();
-        const t = setInterval(tick, 2500);
-        return () => { alive = false; clearInterval(t); };
-      }, [running, sel]);
+        return () => { alive = false; if (timer) clearTimeout(timer); };
+      }, [running, sel, pulse]);
 
       const act = async (verb) => {
         if (!sel) return;
         setBusy('svc:' + verb);
+        setActMsg('已下发：' + verb + '（等待服务确认…）'); // ★ 先给反馈，别让按钮看起来没反应
+        setErr('');
         try {
           await fetch(API + '/' + verb, {
             method: 'POST', headers: { 'content-type': 'application/json' },
@@ -140,19 +151,25 @@ window.__ModuleLoader__.load({
           });
           await new Promise((r) => setTimeout(r, verb === 'stop' ? 900 : 1200));
           await loadList();
+          refreshNow();
+          setActMsg('已生效：' + verb);
         } catch (e) { setErr(String(e && e.message ? e.message : e)); } finally { setBusy(''); }
       };
 
       // 本地门禁/编译：都走宿主反代打到 wsl-agent，**不需要 push**
       const gate = async (action, body) => {
-        setBusy(action); setActMsg('');
+        setBusy(action);
+        // ★ 立即反馈：POST 只是"下发"，agent 受理后马上回；真正跑起来靠轮询/面板。
+        //   过去这里先 setActMsg('') 再等响应，网络一慢按钮就像没反应（用户明确抱怨过）。
+        setActMsg('已下发：' + action + '（等待服务确认…）');
         try {
           const r = await fetch(API + '/proxy/' + action + '?ws=' + encodeURIComponent(sel), { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body || {}) });
           const j = await r.json().catch(() => null);
           // agent 对纯文档提交会**拒跑门禁**并给出 reason（那是设计，不是失败）——
           // 直接显示"下发失败"会让人以为坏了。
           setActMsg(j && j.skipped ? ('已跳过：' + (j.reason || '无需门禁'))
-            : j && j.ok ? ('已下发：' + action) : ('下发失败：' + ((j && j.error) || r.status)));
+            : j && j.ok ? ('已下发：' + action + ' —— 进度看下面「当前任务」') : ('下发失败：' + ((j && j.error) || r.status)));
+          if (j && j.ok) { setPulse((n) => n + 1); loadList(); } // 立刻刷一拍，不必等下一个轮询周期
         } catch (e) { setActMsg('下发失败：' + (e && e.message ? e.message : e)); } finally { setBusy(''); }
       };
       /** 「测试 GitHub 通道」：让 agent 现场把三条通道各打一枪、并逐个实测候选镜像节点。
@@ -302,6 +319,8 @@ window.__ModuleLoader__.load({
       { key: 'idleTimeoutSec', flag: '--idle-timeout', def: 600, min: 30, max: 86400, label: '无输出超时（秒）', help: '多久没输出就判定卡死（默认 600 = 10 分钟）。' },
       { key: 'sizeBudgetBytes', flag: '--size-budget-bytes', def: 11534336, min: 1048576, max: 268435456, label: '体积预算（字节）', help: '二进制超限即把 build 阶段判红（默认 11 MiB，与 CI 同尺）。' },
       { key: 'keepGhLogs', flag: '--keep-gh-logs', def: 10, min: 0, max: 100, label: 'CI 日志保留（个）', help: '.tmp/gh-logs/ 保留几个 run（默认 10）。' },
+      { key: 'artifactsTtlMs', flag: '--artifacts-ttl', def: 4000, min: 0, max: 60000, label: '产物列表 TTL（毫秒）', help: '多久内直接回快照（默认 4000）；0 = 每次现列。' },
+      { key: 'healthTtlMs', flag: '--health-ttl', def: 60000, min: 0, max: 3600000, label: '磁盘体检 TTL（毫秒）', help: '多久内算新鲜（默认 60000）；过期先回旧值再后台刷新。' },
     ];
     const TUNING_FIELDS = TUNING_FALLBACK;
     const tuningOf = (cfg) => {

@@ -87,9 +87,20 @@ dsh plugin --profile web install
 | 无输出超时（秒） | `--idle-timeout` | 600 | 30–86400 | 多久没输出就判定卡死并终止 |
 | 体积预算（字节） | `--size-budget-bytes` | 11534336 | 1MiB–256MiB | **二进制体积上限**，超了就把该 build 阶段判红（与 CI 的 `release.yml` 同一把尺子；0 = 关） |
 | CI 日志保留（个） | `--keep-gh-logs` | 10 | 0–100 | `.tmp/gh-logs/` 按时间保留几个 run 的原始日志（0 = 不清理） |
+| 产物列表 TTL（毫秒） | `--artifacts-ttl` | 4000 | 0–60000 | `/artifacts` 多久内直接回快照：列产物要现起一次 WSL（实测 ~10s），面板/验收会连着问（0 = 每次现列） |
+| 磁盘体检 TTL（毫秒） | `--health-ttl` | 60000 | 0–3600000 | `/health` 多久内算"新鲜"；过期后**先回旧值再后台刷新**（`du` 要十几秒） |
 
 设置页每项下面都写着"范围 + 旗标"，保存后侧栏的「运行参数（生效）」一行会显示**运行中的实际值**，
 所以"改了到底生效没有"可以当场核对。
+
+### 慢接口的语义（为什么它们不再"卡住"）
+
+| 接口 | 语义 | 说明 |
+|---|---|---|
+| `/status` | **每次现取**（不缓存） | 门禁决策依赖"刚 commit 完立刻看到 HEAD"；省时间靠"不逐行 fork git"，不靠缓存状态 |
+| `/artifacts` | TTL 内回快照；并发**共用同一次** WSL 刷新；`&force=1` 强制现列 | 回包带 `at`/`ageMs`/`cached`/`refreshing`；远端保留策略的删包动作改成**异步**（过去 `execFileSync` 会堵事件循环） |
+| `/health` | **先回旧值 + 后台刷新**（`&force=1` 才等新鲜的） | 回包带 `ageMs`/`stale`/`refreshing`；build 前的磁盘硬闸另用便宜的 `df` **现测**（不再只看几小时前的缓存） |
+| `/doctor`、`/net` | 显式动作，走 60s 缓存 | 面板按钮/设置页触发，不需要"永远最新" |
 
 ## GitHub 访问通道（代理 / 镜像）
 
@@ -270,7 +281,8 @@ git config core.hooksPath .githooks
 | `POST /shutdown` | **优雅退出**（token 保护）：插件「停止服务」先调它（结束进程组 / 落盘 / **释放锁**），超时才硬杀 —— Windows 上 `process.kill` 只有 TerminateProcess，直接杀会让 agent 的收尾逻辑永远不执行 |
 | `GET  /gh-log?run=<id>` | **由本地 WSL 侧**拉取该 GitHub run 的日志报告（job/step 结论 + 关键错误行 + 尾部），`&tail=<n>` 调尾部行数、`&save=0` 不落盘 |
 | `GET  /gh-log?sha=<sha>` | 按提交定位：自动挑该提交的 run（**优先失败的**）；没有 run 时返回可读说明（日常 push 不触发 workflow） |
-| `GET  /health` | **磁盘守护**：WSL 根分区余量 + `target`/`dist`/rustup 占用 + 阈值 + 建议。根分区低于 4 GiB 时 **build 会拒绝启动**（把"编到一半 ENOSPC"变成一句人话）；`&plain=1` 纯文本、`&force=1` 绕过 60s 缓存 |
+| `GET  /artifacts` | 产物列表（`&force=1` 强制现列）：**TTL 内直接回快照**、并发请求共用同一次 WSL 刷新；回包带 `at`/`ageMs`/`cached`/`refreshing`；"远端只保留最近 N 个"的删包动作**异步**执行（不再堵事件循环） |
+| `GET  /health` | **磁盘守护**：WSL 根分区余量 + `target`/`dist`/rustup 占用 + 阈值 + 建议；**先回旧值再后台刷新**（回包带 `ageMs`/`stale`/`refreshing`，`&force=1` 才等新鲜的 `du`）。根分区不足时 **build 会拒绝启动**（判定用**现测的 `df`**，不吃老缓存）；`&plain=1` 纯文本 |
 | `GET  /doctor` | **环境自检**：WSL/rustc/工具链 pin/clippy·rustfmt/交叉 target/zig/cargo-zigbuild/musl 包装/zstd/OpenWrt SDK/并发上限/远端/token/陈旧树 + **GitHub 通道**（`gh-access` 按 mode 判是否必须有可用通道；`gh-proxy`/`gh-mirror` 在对应模式下才作硬判）；失败项带可复制 hint；`&plain=1` 纯文本 |
 | `GET  /net` | **GitHub 通道现场实测**：三条通道（直连/本地代理/镜像）各打一枪 + `&nodes=1` 逐个实测候选镜像节点，给出耗时表、最快的节点、以及直连不通时给 git 用的 `gitProxyArgs`；`&plain=1` 纯文本、`&force=1` 绕过 60s 缓存。结果同时进 `/status.net` 供面板显示 |
 | `GET  /release/preflight?tag=vX.Y.Z` | **发版预检**（打 tag 前跑）：版本一致 / tag 是否已存在 / 该提交已推送 / 工作树干净 / 门禁+验收结论 / 体积预算 / CI 目标架构 / token；返回 `blockers`+`warnings`+`oks`+`plan`，`&plain=1` 纯文本 |
@@ -377,4 +389,4 @@ GitHub 的日志接口返回 zip（且匿名请求 403），agent 用 credential
 
 > 面板里「触发方式」的 ①/②/③ 就是对应这三种用法；上表把机制名换成了流程名，避免歧义。
 
-> 最后更新：2026-09-13 02:20
+> 最后更新：2026-09-13 02:55

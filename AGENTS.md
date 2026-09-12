@@ -127,6 +127,10 @@ Rust 编写的 IPTV 智能网关（组播→HTTP，splice 半零拷贝）。现�
   缓存会让 `commit.kind` 停在上一拍 → 门禁判错改动类型，实测被 `e2e-accept-artifacts` 否掉 12 项）；
   也**不得在状态构造里对归档每一行 fork git**（曾 49 行 × 1 次 `git rev-parse` = 每次 `/status` 3.2–10.8s，
   侧栏 2.5s 一poll → 整页卡死）。省时间靠"缓存 sha→全 sha 的解析 + 按行签名记忆判定"，不靠缓存状态。
+  **慢接口一律"快路径 + 后台刷新"**：`/artifacts` TTL 内回快照且并发共用同一次 WSL 刷新（`--artifacts-ttl`，`&force=1` 现列）、
+  远端保留策略的删包**异步**执行；`/health` **先回旧值再后台刷新**（`--health-ttl`，`&force=1` 等新鲜的 `du`），
+  而 build 前的磁盘硬闸用便宜的 `df` **现测**（不许只看几小时前的缓存）；侧栏轮询自适应（有任务 2s / 空闲 5s），
+  按钮点击**立即反馈**"已下发"并当场刷一拍。新增慢接口时照此办理，别让页面/事件循环等它。
   **GitHub 访问通道**（设置页「GitHub 访问通道」，`--gh-mode/--gh-proxy/--gh-mirror/--gh-wsl-proxy`）：
   直连慢或被墙时可走本地代理（CONNECT 隧道）或公共镜像；实测口径见插件 README 与 `GET /net`（面板「测试 GitHub 通道」）。
   **红线**：带 token 的 API **只走直连/本地代理，永不经过公共镜像**（实测镜像会剥掉 `Authorization` 并改用它自己的 token，
@@ -145,4 +149,4 @@ Rust 编写的 IPTV 智能网关（组播→HTTP，splice 半零拷贝）。现�
 
 ---
 
-> 最后更新：2026-09-13 02:20
+> 最后更新：2026-09-13 02:55

@@ -1150,10 +1150,26 @@ const DISK_WARN_BYTES = numOf('--disk-warn-bytes', process.env.WSL_AGENT_DISK_WA
 const fmtGiB = (b) => `${(Number(b || 0) / 1073741824).toFixed(1)} GiB`;
 
 let healthCache = { at: 0, v: null };
-/** 磁盘体检：WSL 根分区 + 各占地目录 + Windows 侧盘余量。`du` 慢 → 结果缓存 60s。
- *  用途有二：给面板/AI 一个"还差多少空间"的数字；build 前用它做**硬门禁**（见 runPipeline）。 */
+/** 磁盘体检的**新鲜阈值**：超过它就算"旧"（`/health` 会先回旧值 + 后台刷新，而不是让页面干等 `du`）。 */
+const HEALTH_TTL_MS = numOf('--health-ttl', process.env.WSL_AGENT_HEALTH_TTL || 60000);
+/** 后台刷新中的体检（去重：多个请求同时发现过期也只跑一次 `du`）。 */
+let healthInflight = null;
+/** 只取根分区余量（`df`，~0.3s）。**build 前的硬闸只需要这个数** —— 不必等 `du` 那十几秒，
+ *  也不能只信一份几小时前的缓存（`healthInfo` 的缓存只有 60s，但面板可能半天没访问过）。
+ *  同步实现：`runPipeline` 本身是同步函数（返回 `{ok, run, done}`，调用方不等它），那里取不了 await。
+ *  一次 WSL 冷启动 ~200ms，且只在**要出包**时执行一次，相对一次构建可忽略。 */
+function diskFreeSync() {
+  try {
+    const out = execFileSync(WSL_EXE, ['-d', DISTRO, '-e', 'bash', '-lc', 'df -Pk / 2>/dev/null | tail -n +2'], { encoding: 'utf8' });
+    const f = stripWslNoise(out).trim().split(/\s+/);
+    if (f.length >= 5 && /^\d+$/.test(f[1])) return { availBytes: Number(f[3]) * 1024, usedPct: f[4], at: Date.now() };
+  } catch { /* 取不到就退回缓存值 */ }
+  return null;
+}
+/** 磁盘体检：WSL 根分区 + 各占地目录 + Windows 侧盘余量。`du` 慢 → 结果缓存。
+ *  用途有二：给面板/AI 一个"还差多少空间"的数字；build 前给**硬门禁**一个余量数字（见 runPipeline）。 */
 async function healthInfo(force = false) {
-  if (!force && healthCache.v && Date.now() - healthCache.at < 60000) return healthCache.v;
+  if (!force && healthCache.v && Date.now() - healthCache.at < HEALTH_TTL_MS) return healthCache.v;
   const script = [
     'df -Pk / 2>/dev/null | tail -n +2',
     'echo "---"',
@@ -1198,8 +1214,7 @@ const healthText = (h) => [
   '',
 ].join('\n');
 
-let doctorCache = { at: 0, v: null };
-/** **环境自检**：把"环境漂移"这一整类失败前置。每一项 `ok=0|1`，附 detail 与可复制的 hint。 */
+let doctorCache = { at: 0, v: null };/** **环境自检**：把"环境漂移"这一整类失败前置。每一项 `ok=0|1`，附 detail 与可复制的 hint。 */
 async function doctorInfo(force = false) {
   if (!force && doctorCache.v && Date.now() - doctorCache.at < 60000) return doctorCache.v;
   const script = [
@@ -1950,13 +1965,20 @@ function runPipeline(label, stages, extraEnv = {}, opts = {}) {
   }
   if (!stages.length) return { ok: false, error: '没有可执行的阶段（管线构造失败，详见日志）' };
   // 磁盘守护：要出包但 WSL 根分区快满了 → **不启动**（把"编到一半 ENOSPC / 随机 ENOENT"变成一句人话）。
-  // 用缓存的体检结果（`du` 慢，不能每次开跑都算）；没有缓存就顺手取一份供下次判断。
+  // 判定用 `df`（~0.3s，便宜且权威）；`du` 那份完整体检只用来给面板看占用明细，异步补。
+  // ★ 不能只信 `healthCache`：它可能已经放了几小时（面板半天没开），而磁盘是在变的。
   if (stages.some((s) => /^build /.test(s.name))) {
-    const h = healthCache.v;
-    if (h && h.level === 'block') {
-      return { ok: false, error: `WSL 根分区只剩 ${fmtGiB(h.wsl.availBytes)}（低于 ${fmtGiB(DISK_BLOCK_BYTES)}）：先清盘再出包（GET /health?force=1 看占用与建议）` };
+    const cached = healthCache.v;
+    const fresh = diskFreeSync();
+    const avail = fresh ? fresh.availBytes : (cached ? cached.wsl.availBytes : 0);
+    if (avail && avail < DISK_BLOCK_BYTES) {
+      return {
+        ok: false,
+        error: `WSL 根分区只剩 ${fmtGiB(avail)}（低于 ${fmtGiB(DISK_BLOCK_BYTES)}）：先清盘再出包`
+          + `（GET /health?force=1 看占用与建议；df 实测于 ${fresh ? new Date(fresh.at).toLocaleTimeString('zh-CN', { hour12: false }) : '缓存'}）`,
+      };
     }
-    if (!h) healthInfo().catch(() => { /* 取不到就算了，不挡门禁 */ });
+    if (!cached || Date.now() - healthCache.at > HEALTH_TTL_MS) healthInfo(true).catch(() => { /* 取不到就算了，不挡门禁 */ });
   }
   const prefix = opts.prefix || label;
   const commit = commitInfo();
@@ -2030,6 +2052,7 @@ function refreshArtifacts() {
     child.stdout.on('data', (b) => (out += String(b)));
     child.stderr.on('data', (b) => push(`[ls] ${String(b).trim()}`, 'warn'));
     const done = (code) => {
+      artifactsAt = Date.now(); // 供 /artifacts 的 TTL 与 ageMs 用（任何调用路径都更新时间戳）
       // 非 0 退出时 stdout 可能是清屏噪声；此时保留上一次的列表，别把垃圾当产物名发出去
       if (code !== 0) {
         push(`[ls] 产物列举失败（exit=${code}），沿用上一次列表`, 'warn');
@@ -2065,23 +2088,46 @@ function refreshArtifacts() {
   });
 }
 
-/** 远端 dist/ 的保留策略：**只留最近 N 个**（按 mtime，新→旧），超出的删掉。
- *  打包脚本本身会清掉"同架构旧包"，但跨架构/脚本失败/历史遗留仍会堆积，所以在列产物时兜一道。
- *  N 由 `--keep-artifacts` 配置（默认 5），面板会显示当前值。 */
+/** 产物列举的**时间戳 + 去重**（`/artifacts` 用）：TTL 内直接回快照，并发请求共用同一次刷新。
+ *  为什么要它：`/artifacts` 每次现起一次 WSL（实测 10.7 s），而面板/验收/脚本会连着问好几次 ——
+ *  没有 TTL 就是"每问一次等一次"，没有去重就是"同时问几次就排几次 WSL 调用"。 */
+let artifactsAt = 0;
+let artifactsInflight = null;
+const ARTIFACTS_TTL_MS = numOf('--artifacts-ttl', process.env.WSL_AGENT_ARTIFACTS_TTL || 4000);
+function refreshArtifactsCoalesced(force = false) {
+  if (!force && artifactsAt && Date.now() - artifactsAt < ARTIFACTS_TTL_MS) return Promise.resolve(artifacts);
+  if (artifactsInflight) return artifactsInflight;
+  artifactsInflight = refreshArtifacts()
+    .catch(() => artifacts)
+    .finally(() => { artifactsInflight = null; });
+  return artifactsInflight;
+}
+
+/** 删除动作**异步**（过去是 `execFileSync`）：一次 WSL 冷启动 + `rm` 会把这一个同步调用
+ *  变成事件循环上的几百毫秒～几秒的停顿，而它只是"顺手清理"。列表先乐观更新，删完再记日志。
+ *  ★ 但"删完了没有"必须**可等待**：`refreshArtifacts()` 把这次 rm 的 promise 存进
+ *  `artifactsPrune`，`/artifacts?force=1` 会等它 —— 否则调用方拿到"列表说删了、磁盘上还在"的
+ *  不一致视图（实测被 `e2e-accept-artifacts` 的"留下的是最新的 5 个"抓到）。 */
+let artifactsPrune = Promise.resolve(false);
 function pruneRemoteArtifacts() {
   if (!(KEEP_ARTIFACTS > 0) || artifacts.length <= KEEP_ARTIFACTS) return [];
   const byTime = artifacts.slice().sort((a, b) => String(b.mtime || '').localeCompare(String(a.mtime || '')));
   const drop = byTime.slice(KEEP_ARTIFACTS).filter((a) => /^[A-Za-z0-9._-]+\.tar\.gz$/.test(String(a.name || '')));
   if (!drop.length) return [];
   const names = drop.map((a) => '"' + String(a.raw || a.name).replace(/"/g, '') + '"').join(' ');
-  try {
-    execFileSync(WSL_EXE, ['-d', DISTRO, '-e', 'bash', '-lc', `cd "$HOME/${WSL_HOME_REPO}/dist" && rm -f -- ${names}`], { encoding: 'utf8' });
-    push(`[产物] 远端保留最近 ${KEEP_ARTIFACTS} 个，已删旧包 ${drop.length} 个：${drop.map((a) => a.name).join('、')}`, 'ok');
-    const gone = new Set(drop.map((a) => a.name));
-    artifacts = artifacts.filter((a) => !gone.has(a.name));
-  } catch (err) {
-    push(`[产物] 远端清理旧包失败：${String(err.message).split('\n')[0]}`, 'warn');
-  }
+  const gone = new Set(drop.map((a) => a.name));
+  artifacts = artifacts.filter((a) => !gone.has(a.name));
+  const child = wslSpawn(`cd "$HOME/${WSL_HOME_REPO}/dist" && rm -f -- ${names}`);
+  let err = '';
+  child.stderr.on('data', (b) => (err += String(b)));
+  artifactsPrune = new Promise((resolve) => {
+    child.on('close', (code) => {
+      if (code === 0) push(`[产物] 远端保留最近 ${KEEP_ARTIFACTS} 个，已删旧包 ${drop.length} 个：${drop.map((a) => a.name).join('、')}`, 'ok');
+      else push(`[产物] 远端清理旧包失败（exit=${code}）：${String(err).trim().split('\n')[0] || '（无输出）'}`, 'warn');
+      resolve(code === 0);
+    });
+    child.on('error', () => { push('[产物] 远端清理旧包失败：WSL 调用失败', 'warn'); resolve(false); });
+  });
   return drop;
 }
 
@@ -3437,12 +3483,40 @@ const server = createServer(async (req, res) => {
       return json(502, { ok: false, error: `拉取 GitHub 日志失败：${String(err.message || err)}` });
     }
   }
-  if (url.pathname === '/artifacts') { const list = await refreshArtifacts(); return json(200, { artifacts: list, pullDir: PULL_DIR }); }
+  // 产物列表：TTL 内直接回快照（面板/验收/脚本常连着问），并发请求共用同一次 WSL 刷新；
+  // `&force=1` 强制现列一次。回包带上 at/ageMs/cached，调用方不必猜"这份是不是刚取的"。
+  if (url.pathname === '/artifacts') {
+    const force = url.searchParams.get('force') === '1';
+    const list = await refreshArtifactsCoalesced(force);
+    // 强制现列时把"远端保留策略的删包"也等完：否则调用方会看到"列表说删了、磁盘上还在"
+    // 的不一致视图（卡片/验收/脚本据此判断就错了）。TTL 快路径不等它 —— 那是为了让轮询秒回。
+    if (force) { try { await artifactsPrune; } catch { /* 删失败已在日志里说明 */ } }
+    const ageMs = artifactsAt ? Date.now() - artifactsAt : null;
+    return json(200, {
+      artifacts: list, pullDir: PULL_DIR,
+      at: artifactsAt ? new Date(artifactsAt).toLocaleString('zh-CN', { hour12: false }) : '',
+      ageMs, cached: ageMs !== null && ageMs < ARTIFACTS_TTL_MS, refreshing: !!artifactsInflight,
+    });
+  }
   // 磁盘守护 / 环境自检 / 发版预检（三者都支持 `&plain=1` 给人和 AI 直接读）
   if (url.pathname === '/health') {
-    const h = await healthInfo(url.searchParams.get('force') === '1');
-    if (url.searchParams.get('plain')) return send(200, 'text/plain; charset=utf-8', healthText(h));
-    return json(200, h);
+    const force = url.searchParams.get('force') === '1';
+    const age0 = healthCache.v ? Date.now() - healthCache.at : null;
+    const stale = !healthCache.v || age0 > HEALTH_TTL_MS;
+    if (!force && healthCache.v) {
+      // 「先回旧值 + 后台刷新」：`du` 在这台机器上要十几秒，页面/面板不该为它干等。
+      // 需要**确定新鲜**的调用方（面板的强制刷新、人工排查）用 `&force=1`。
+      if (stale && !healthInflight) {
+        healthInflight = healthInfo(true).catch(() => { /* 后台失败不打扰调用方 */ }).finally(() => { healthInflight = null; });
+      }
+    } else {
+      await healthInfo(force);
+    }
+    const h = healthCache.v;
+    const ageMs = h ? Date.now() - healthCache.at : null;
+    const out = Object.assign({}, h, { ageMs, stale: !h || ageMs > HEALTH_TTL_MS, refreshing: !!healthInflight });
+    if (url.searchParams.get('plain')) return send(200, 'text/plain; charset=utf-8', healthText(out));
+    return json(200, out);
   }
   if (url.pathname === '/doctor') {
     const d = await doctorInfo(url.searchParams.get('force') === '1');
