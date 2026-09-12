@@ -51,7 +51,7 @@ window.__ModuleLoader__.load({
     };
     const modeText = (m) => (m === 'commit' ? '本地 commit 后触发' : m === 'manual' ? '仅手动（用本地门禁按钮）' : 'push 后触发');
     // 改动类型（agent 侧按 GitHub CI 当年的 paths-ignore 同一套路径规则判定）
-    const KIND_TEXT = { docs: '纯文档·免门禁', mixed: '文档+代码·需门禁', code: '纯代码·需门禁', unknown: '未知' };
+    const KIND_TEXT = { docs: '纯文档·免门禁', tools: '工具改动·免验收', mixed: '文档+代码·需门禁', code: '纯代码·需门禁', unknown: '未知' };
     // 实体机验收：出包成功后由人确认，通过才允许推送（pre-push 钩子读同一个结论）
     const ACC_TEXT = { pending: '待验收（请在实体机上试包）', passed: '已验收（允许推送）', failed: '验收未通过（推送被拦）', none: '无' };
     /** 最新一条有验收结论的归档 —— 归档按时间倒序。 */

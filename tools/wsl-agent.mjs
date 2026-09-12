@@ -270,19 +270,24 @@ function gitRev(ref) {
  *  （`179f353` 之前的 ci.yml：`*.md` / `**\/*.md` / `docs\/**` / `tasks\/**`）——
  *  这样"本地要不要门禁"和"当年 GitHub 要不要跑 CI"用的是同一把尺子，不会各说各话。 */
 const isDocPath = (p) => /\.md$/i.test(p) || /^(docs|tasks)\//i.test(p);
-const KIND_LABEL = { docs: '纯文档', mixed: '文档+代码', code: '纯代码', unknown: '未知' };
+/** "工具路径"：**不参与产物构建**的开发侧文件。改这些不会让路由器上的二进制变样，
+ *  所以跑门禁（证明仓库还能编）就够，**不需要实体机验收** —— 逼人在路由器上重测一遍
+ *  与上一版完全相同的二进制没有意义。注意 `packaging/**` 与 Rust 源码**不在此列**（它们进产物）。 */
+const isToolPath = (p) => /^(tools|\.githooks|\.github|\.claude)\//i.test(p) || /^\.git(ignore|attributes)$/i.test(p);
+const KIND_LABEL = { docs: '纯文档', tools: '工具改动', mixed: '文档+代码', code: '纯代码', unknown: '未知' };
 const kindLabel = (k) => KIND_LABEL[k] || KIND_LABEL.unknown;
 
 /** 分类结果按 `from..to` 缓存：/status 每次广播都要显示类型，不能每广播都去 fork git。 */
 const clsCache = new Map();
 function classifyFiles(files) {
   const list = (files || []).filter(Boolean);
-  if (!list.length) return { kind: 'unknown', files: 0, docsCount: 0, sample: [] };
+  if (!list.length) return { kind: 'unknown', files: 0, docsCount: 0, toolsCount: 0, productCount: 0, sample: [] };
   const docs = list.filter(isDocPath).length;
-  return {
-    kind: docs === list.length ? 'docs' : docs === 0 ? 'code' : 'mixed',
-    files: list.length, docsCount: docs, sample: list.slice(0, 4),
-  };
+  const tools = list.filter((p) => !isDocPath(p) && isToolPath(p)).length;
+  const product = list.length - docs - tools;
+  // 只要有"进产物"的文件，就必须门禁 + 实体机验收；否则看是不是纯文档。
+  const kind = product > 0 ? (docs > 0 ? 'mixed' : 'code') : (tools > 0 ? 'tools' : 'docs');
+  return { kind, files: list.length, docsCount: docs, toolsCount: tools, productCount: product, sample: list.slice(0, 4) };
 }
 const gitNames = (args) => {
   try {
@@ -337,12 +342,14 @@ const artifactSnapshot = (k) => artifacts
   .sort((a, b) => String(a.name).localeCompare(String(b.name)));
 
 /** 任务结束后决定验收状态。成功的门禁/出包 → 进入"待验收"并记下产物快照。
- *  同一批产物、干净树、且已经验收通过过 → 保持通过（no-op 重跑不该逼人再验一次）。 */
+ *  同一批产物、干净树、且已经验收通过过 → 保持通过（no-op 重跑不该逼人再验一次）。
+ *  **工具改动不进验收**：它的产物与上一版二进制等同，逼人重测没有意义。 */
 function settleAcceptance(job) {
   const k = shaKey(job.commit);
   const r = k ? commitArchive.get(k) : null;
   if (!r) return;
   if (job.exitCode === 0 && /check/.test(job.action)) r.checked = true; // 门禁真的跑过并通过
+  if (r.kind === 'docs' || r.kind === 'tools') return; // 免验收的两类：不生成待验收
   const snap = artifactSnapshot(k);
   if (!snap.length) return; // 这一轮没出包（只门禁）→ 没什么可验收的
   r.dirty = !!job.dirtyAtStart;
@@ -365,6 +372,15 @@ function pushReadiness(sha) {
     // 就被拦下 —— 尤其是钩子会逐个校验推送范围内的每个提交，一批文档提交里只有末端会有记录。
     const cls = classifyChange(k);
     if (cls.kind === 'docs') return { ok: true, sha: k, kind: 'docs', state: 'none', reason: '纯文档提交：免门禁、免验收' };
+    if (cls.kind === 'tools') {
+      // 工具改动没有自己的门禁记录时，看**末端**（HEAD）的门禁结论：它证明这批工具改动落在
+      // 一个能编过的树上。这样"一气提交好几个工具提交、只门禁了末端"也能正常推。
+      const headRec = commitArchive.get(shaKey(gitRev('HEAD') || ''));
+      if (headRec && headRec.checked && headRec.status === 'pass') {
+        return { ok: true, sha: k, kind: 'tools', state: 'none', reason: '工具改动（不进产物）：末端提交门禁已通过，免实体机验收' };
+      }
+      return { ok: false, sha: k, kind: 'tools', state: 'none', reason: '工具改动还没有门禁记录：先跑一次门禁（面板「本地门禁」）' };
+    }
     return { ok: false, sha: k, kind: cls.kind, state: 'none', reason: '这个提交没有归档记录：先在本地跑一次门禁（面板「本地门禁」）' };
   }
   const acc = r.acceptance || blankAcceptance();
@@ -372,6 +388,8 @@ function pushReadiness(sha) {
   if (r.kind === 'docs') return { ...base, ok: true, reason: '纯文档提交：免门禁、免验收' };
   if (!r.checked) return { ...base, ok: false, reason: '还没在这个提交上跑通过门禁（cargo check）' };
   if (r.status !== 'pass') return { ...base, ok: false, reason: `这个提交最近一次任务是「${r.status}」（失败/已停止）：先修好再验` };
+  // 工具改动：门禁过了就能推，不需要实体机验收（它的产物与上一版二进制等同）
+  if (r.kind === 'tools') return { ...base, ok: true, reason: '工具改动（不进产物）：门禁已通过，免实体机验收' };
   if (r.dirty) return { ...base, ok: false, reason: '构建时工作树是脏的：无法确认验收的就是提交内容（先提交，再在干净树上重跑门禁）' };
   if (acc.state === 'pending') return { ...base, ok: false, reason: '产物已就绪但还没做实体机验收（面板「验收」卡片）' };
   if (acc.state === 'failed') return { ...base, ok: false, reason: '实体机验收未通过：' + (acc.reason || '未填原因') };
@@ -1010,16 +1028,21 @@ function loadState() {
       }
       pruneCommits();
     }
-    // 老归档里没有 kind（这次才加的功能）：**启动时补一次**并落盘。
-    // 放到 /commits 序列化里做会让每次状态广播都去 fork git（最多 50 条），代价太大。
-    let backfilled = 0;
+    // 改动类型是**派生数据**：每次启动全量重算（历史上加过/改过规则，不能只补 unknown）。
+    // 最多 50 条 × 一条 git show，启动时一次的开销可接受。
+    let reclassified = 0;
     for (const r of commitArchive.values()) {
-      if (r.kind !== 'unknown') continue;
       const c = classifyChange(r.sha);
+      if (c.kind === 'unknown') continue;
+      if (r.kind !== c.kind) reclassified++;
       r.kind = c.kind; r.changedFiles = c.files; r.docsCount = c.docsCount;
-      if (c.kind !== 'unknown') backfilled++;
+      // 规则变化可能让一条记录从"要验收"变成"免验收"：此时残留的 pending 是**无意义**的
+      // （面板会显示"待验收"却根本不需要验），清掉它。
+      if ((r.kind === 'tools' || r.kind === 'docs') && r.acceptance && r.acceptance.state === 'pending') {
+        r.acceptance = blankAcceptance();
+      }
     }
-    if (backfilled) push(`已为 ${backfilled} 条历史归档补上改动类型（纯文档/文档+代码/纯代码）`, 'ok');
+    if (reclassified) push(`已按当前规则重算 ${reclassified} 条归档的改动类型（纯文档/工具改动/文档+代码/纯代码）`, 'ok');
     push(`已恢复上次状态：历史 ${history.length} 条、commit 归档 ${commitArchive.size} 个、任务号续至 #${jobSeq}${raw.savedAt ? `（存于 ${raw.savedAt}）` : ''}`, 'ok');
   } catch (err) {
     push(`状态文件读取失败（按全新启动）：${String(err.message).split('\n')[0]}`, 'warn');
@@ -1093,7 +1116,7 @@ a{color:#60a5fa}.badge{border-radius:4px;padding:1px 6px;font-size:12px}
 .b-env{background:#7f1d1d}.b-link{background:#78350f}.b-compile{background:#1e3a8a}.b-test{background:#4a1d96}.b-other{background:#334155}
 .b-timeout{background:#7c2d12}.b-stopped{background:#3f3f46}
 /* 改动类型徽标：纯文档=灰（免门禁），纯代码/文档+代码=蓝（要门禁）。颜色刻意与"错误分类"错开。 */
-.b-docs{background:#334155;color:#cbd5e1}.b-code{background:#1d4ed8}.b-mixed{background:#5b21b6}.b-unknown{background:#3f3f46;color:#94a3b8}
+.b-docs{background:#334155;color:#cbd5e1}.b-tools{background:#0e7490;color:#cffafe}.b-code{background:#1d4ed8}.b-mixed{background:#5b21b6}.b-unknown{background:#3f3f46;color:#94a3b8}
 /* 验收状态：待验收=琥珀（要人动手），已验收=绿，打回=红。 */
 .b-acc-pending{background:#78350f;color:#fde68a}.b-acc-pass{background:#14532d;color:#bbf7d0}.b-acc-fail{background:#7f1d1d;color:#fecaca}
 /* 验收卡片：待验收时整卡描边高亮，避免"忘了推"。 */
@@ -1186,7 +1209,7 @@ const log = $('log');
 const esc = (s) => String(s == null ? '' : s).replace(/[&<>]/g, (c) => ({'&':'&amp;','<':'&lt;','>':'&gt;'}[c]));
 // 改动类型标签 —— 浏览器侧必须**自己定义一份**：后端（Node 模块作用域）那套常量这里看不见，
 // 直接把后端名字拿过来用会 ReferenceError（面板整块渲染不出来）。
-const KIND_TEXT = { docs: '纯文档', mixed: '文档+代码', code: '纯代码', unknown: '未知' };
+const KIND_TEXT = { docs: '纯文档', tools: '工具改动', mixed: '文档+代码', code: '纯代码', unknown: '未知' };
 const fmt = (b) => b > 1048576 ? (b/1048576).toFixed(2)+' MiB' : (b/1024).toFixed(1)+' KiB';
 const fmtLimit = (ms) => (ms ? (ms / 1000) + 's' : '关');
 let lastJob = null, lastArtifacts = [], lastHistory = [], curCommit = '', live = null;
@@ -1306,7 +1329,8 @@ function cmtRow(c) {
   // 改动类型单独一列：纯文档免门禁、纯代码/文档+代码都要门禁 —— 光看错误分类看不出这件事。
   const kk = c.kind || 'unknown';
   const kTag = '<span class="badge b-' + esc(kk) + '" title="改动 ' + (c.changedFiles || 0) + ' 个文件（其中 ' + (c.docsCount || 0) + ' 个文档）'
-    + (kk === 'docs' ? '：纯文档无需门禁 / test / 出包' : '') + '">' + esc(KIND_TEXT[kk] || KIND_TEXT.unknown) + '</span>';
+    + (kk === 'docs' ? '：纯文档无需门禁 / test / 出包' : kk === 'tools' ? '：工具改动，跑门禁但免实体机验收' : '')
+    + '">' + esc(KIND_TEXT[kk] || KIND_TEXT.unknown) + '</span>';
   // 验收状态与门禁状态并排：光看 PASS/FAIL 看不出"能不能推"。
   const accS = (c.acceptance && c.acceptance.state) || 'none';
   const accTag = accS === 'none' ? '' : ' <span class="badge b-acc-' + esc(accS) + '">'
