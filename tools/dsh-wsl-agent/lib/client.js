@@ -43,6 +43,10 @@ window.__ModuleLoader__.load({
     }, label);
     const row = (k, v) => React.createElement('div', { style: { margin: '2px 0' } },
       React.createElement('span', { style: { color: '#94a3b8' } }, k + '：'), String(v));
+    // 分组按钮行：标签 + 一行按钮，让面板不像一堆堆在一起的方块
+    const btnRow = (label, kids) => React.createElement('div', { style: { marginTop: 10, borderTop: '1px solid #1e293b', paddingTop: 8 } },
+      React.createElement('div', { style: { color: '#94a3b8', marginBottom: 4 } }, label),
+      React.createElement('div', null, kids));
 
     function Panel() {
       const [list, setList] = React.useState([]);
@@ -91,7 +95,7 @@ window.__ModuleLoader__.load({
 
       const act = async (verb) => {
         if (!sel) return;
-        setBusy(verb);
+        setBusy('svc:' + verb);
         try {
           await fetch(API + '/' + verb, {
             method: 'POST', headers: { 'content-type': 'application/json' },
@@ -103,13 +107,21 @@ window.__ModuleLoader__.load({
       };
 
       // 本地门禁/编译：都走宿主反代打到 wsl-agent，**不需要 push**
-      const gate = async (action) => {
+      const gate = async (action, body) => {
         setBusy(action); setActMsg('');
         try {
-          const r = await fetch(API + '/proxy/' + action + '?ws=' + encodeURIComponent(sel), { method: 'POST', headers: { 'content-type': 'application/json' }, body: '{}' });
+          const r = await fetch(API + '/proxy/' + action + '?ws=' + encodeURIComponent(sel), { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body || {}) });
           const j = await r.json().catch(() => null);
           setActMsg(j && j.ok ? ('已下发：' + action) : ('下发失败：' + ((j && j.error) || r.status)));
         } catch (e) { setActMsg('下发失败：' + (e && e.message ? e.message : e)); } finally { setBusy(''); }
+      };
+      const retryLast = () => {
+        const a = st && st.lastJob && st.lastJob.action;
+        if (!a) { setActMsg('还没有可重试的任务'); return; }
+        const b = /^build (\\S+)/.exec(a);
+        if (b) return gate('build', { arch: b[1] });
+        const bare = a.replace(/^auto\\([^)]*\\)\\s*/, '').replace(/ .*$/, '');
+        return gate(bare);
       };
       const openFull = () => window.open(API + '/proxy/?ws=' + encodeURIComponent(sel), '_blank', 'noopener');
 
@@ -138,15 +150,28 @@ window.__ModuleLoader__.load({
             cur.startedAt ? row('启动于', cur.startedAt) : null,
             (!cur.ready && cur.reason) ? React.createElement('div', { style: { color: '#fca5a5' } }, '不可启动：' + cur.reason)
               : (cur.lastError ? React.createElement('div', { style: { color: '#fca5a5' } }, '最后错误：' + cur.lastError) : null),
-            React.createElement('div', { style: { marginTop: 8 } },
-              btn(busy === 'start' ? '启动中…' : '启动', () => act('start'), !!busy || cur.running),
-              btn(busy === 'stop' ? '停止中…' : '停止', () => act('stop'), !!busy || !cur.running),
-              btn(busy === 'restart' ? '重启中…' : '重启', () => act('restart'), !!busy || !cur.running),
+            btnRow('① 服务（随 DSH 主进程存活）', [
+              btn(busy === 'svc:start' ? '启动中…' : '启动', () => act('start'), !!busy || cur.running),
+              btn(busy === 'svc:stop' ? '停止中…' : '停止服务', () => act('stop'), !!busy || !cur.running),
+              btn(busy === 'svc:restart' ? '重启中…' : '重启服务', () => act('restart'), !!busy || !cur.running),
+            ]),
+            btnRow('② 门禁（本地先跑，通过再推）', [
               btn(busy === 'gate' ? '门禁运行中…' : '本地门禁（不推送）', () => gate('gate'), !!busy || !cur.running),
+              btn('重试上一次', retryLast, !!busy || !cur.running),
+            ]),
+            btnRow('③ 任务（与完整面板同集合、同顺序）', [
+              btn('同步源码', () => gate('sync'), !!busy || !cur.running),
               btn(busy === 'check' ? '检查中…' : 'cargo check', () => gate('check'), !!busy || !cur.running),
+              btn(busy === 'test' ? '测试中…' : 'cargo test', () => gate('test'), !!busy || !cur.running),
+              ['amd64', 'arm64', 'armv7', 'mipsel'].map((a) => btn(busy === 'build:' + a ? '构建中…' : 'build ' + a, () => gate('build', { arch: a }), !!busy || !cur.running)),
+              btn('清理', () => gate('clean'), !!busy || !cur.running),
               btn(busy === 'stop' ? '停止中…' : '停止任务', () => gate('stop'), !!busy || !cur.running),
+              btn('拉回产物', () => gate('pull'), !!busy || !cur.running),
+            ]),
+            btnRow('④ 其他', [
               btn('打开完整面板', openFull, !cur.running),
-              actMsg ? React.createElement('div', { style: { color: '#94a3b8', marginTop: 4 } }, actMsg) : null)),
+            ]),
+            actMsg ? React.createElement('div', { style: { color: '#94a3b8', marginTop: 4 } }, actMsg) : null,
 
           st ? React.createElement('div', { style: { border: '1px solid #1e293b', borderRadius: 8, padding: 10 } },
             row('HEAD', (st.commit && st.commit.sha) || '?'),
@@ -154,7 +179,7 @@ window.__ModuleLoader__.load({
             row('最近任务结果', st.lastJob ? ('#' + st.lastJob.id + ' ' + (st.lastJob.exitCode === 0 ? 'PASS' : 'FAIL')
               + (st.lastJob.errorKind && st.lastJob.errorKind !== 'none' ? ' · ' + st.lastJob.errorKind : '')) : '—'),
             row('commit 归档', (st.commits || []).length + ' 个'),
-            row('产物', (st.commit && st.commit.subject) || '')) : null) : null,
+            row('产物', (st.commit && st.commit.subject) || '')) : null)) : null,
 
         React.createElement(Settings, { onSaved: loadList }),
       );

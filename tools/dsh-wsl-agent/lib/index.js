@@ -75,6 +75,7 @@ export function apply(ctx, config = {}) {
       startedAt: alive ? lock.startedAt : '',
       auto: !!rec.auto,
       autoRef: rec.autoRef || '',
+      autoArch: rec.autoArch || '',
       trigger: rec.trigger || cfg.trigger,
       ready: ready.ok,
       reason: ready.reason,
