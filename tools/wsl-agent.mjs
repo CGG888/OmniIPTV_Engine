@@ -33,6 +33,9 @@
 //   wsl-agent.lock            单实例锁（pid 存活则拒绝启动；--force 接管）
 //
 // 用法：node tools/wsl-agent.mjs [--port 18080] [--token xxx] [--distro Ubuntu]
+//   **不给 --port 就按工作区路径派生**（同一工作区固定，占用时自动顺延；显式给了则不顺延）
+//   **不给 --token 就持久化到 <repo>/.tmp/wsl-agent-token**，这样 URL 跨重启不变
+//   [--token-file p] [--host 恒为 127.0.0.1]
 //   [--auto|--no-auto] [--auto-arch mipsel] [--auto-interval ms] [--auto-ref github/main]
 //   [--job-timeout s] [--idle-timeout s] [--kill-grace s]        （0 = 关闭）
 //   [--log-max-mb n] [--log-keep-lines n] [--log-flush-ms ms] [--replay-lines n]
@@ -56,8 +59,12 @@ const numOf = (name, fallback) => {
   return Number.isFinite(v) && v >= 0 ? v : fallback;
 };
 
-const PORT = Number(argOf('--port', process.env.WSL_AGENT_PORT || 18080));
-const TOKEN = argOf('--token', randomBytes(16).toString('hex'));
+// 端口默认**按工作区派生**（同一工作区每次同一个，不同工作区自然错开），
+// 被占用时自动顺延；显式给了 --port 就完全按它来、不顺延（便于你固定）。
+const PORT_ARG = argOf('--port', process.env.WSL_AGENT_PORT || null);
+const PORT_EXPLICIT = PORT_ARG !== null && PORT_ARG !== '';
+let PORT = PORT_EXPLICIT ? Number(PORT_ARG) : 0; // 0 = 启动时派生
+const HOST = '127.0.0.1';
 const DISTRO = argOf('--distro', process.env.WSL_DISTRO || 'Ubuntu');
 const WIN_REPO = argOf('--win-repo', process.env.WIN_REPO || process.cwd());
 const WSL_HOME_REPO = argOf('--wsl-repo', process.env.WSL_REPO || 'omni-build'); // 相对 $HOME
@@ -65,7 +72,34 @@ const PULL_DIR = argOf('--pull-dir', process.env.WSL_AGENT_PULL_DIR || join(WIN_
 const LOG_FILE = argOf('--log-file', process.env.WSL_AGENT_LOG || join(WIN_REPO, '.tmp', 'wsl-agent.log'));
 const STATE_FILE = argOf('--state-file', process.env.WSL_AGENT_STATE || join(WIN_REPO, '.tmp', 'wsl-agent-state.json'));
 const LOCK_FILE = argOf('--lock-file', process.env.WSL_AGENT_LOCK || join(WIN_REPO, '.tmp', 'wsl-agent.lock'));
+const TOKEN_FILE = argOf('--token-file', process.env.WSL_AGENT_TOKEN_FILE || join(WIN_REPO, '.tmp', 'wsl-agent-token'));
 const WSL_EXE = process.env.WSL_EXE || `${process.env.SystemRoot}\\System32\\wsl.exe`;
+// 工作区标识：派生端口与"同一工作区"判定都用它（大小写与斜杠差异不该产生两个服务）
+const WS_KEY = String(WIN_REPO).replace(/\\/g, '/').replace(/\/+$/, '').toLowerCase();
+/** token 落盘：这样**任何对话/工具**都能用同一个 URL 调用，而不是每次启动换一个随机串。
+ *  落盘失败也要能跑（退回随机串），不能让诊断工具因为写不了文件就起不来。 */
+function readOrCreateToken() {
+  try {
+    if (existsSync(TOKEN_FILE)) {
+      const t = readFileSync(TOKEN_FILE, 'utf8').trim();
+      if (t) return t;
+    }
+    const t = randomBytes(16).toString('hex');
+    mkdirSync(dirname(TOKEN_FILE), { recursive: true });
+    writeFileSync(TOKEN_FILE, `${t}\n`, { encoding: 'utf8', mode: 0o600 });
+    return t;
+  } catch {
+    return randomBytes(16).toString('hex');
+  }
+}
+const TOKEN = argOf('--token', process.env.WSL_AGENT_TOKEN || '') || readOrCreateToken();
+const urlWithToken = () => `http://${HOST}:${PORT}/?token=${TOKEN}`;
+/** FNV-1a：按工作区路径派生稳定端口，占用时再顺延。 */
+function hashPort(seed) {
+  let h = 2166136261;
+  for (const ch of String(seed)) { h ^= ch.charCodeAt(0); h = Math.imul(h, 16777619); }
+  return 18110 + (Math.abs(h) % 800);
+}
 
 // 限制（秒，0 = 关闭该项）。
 const JOB_TIMEOUT_MS = numOf('--job-timeout', process.env.WSL_AGENT_JOB_TIMEOUT || 1800) * 1000;
@@ -306,6 +340,10 @@ function status() {
     logFile: LOG_FILE,
     stateFile: STATE_FILE,
     lockFile: LOCK_FILE,
+    tokenFile: TOKEN_FILE,
+    port: PORT,
+    url: urlWithToken(),
+    workspace: WIN_REPO,
     limits: { jobTimeoutMs: JOB_TIMEOUT_MS, idleTimeoutMs: IDLE_TIMEOUT_MS, streamTimeoutMs: STREAM_TIMEOUT_MS, historyMax: HISTORY_MAX, logMaxBytes: LOG_MAX_BYTES },
     commit: commitInfo(),
     running: runningInfo(),
@@ -664,6 +702,7 @@ function pidAlive(pid) {
 }
 
 /** 单实例锁：两个 agent 指向同一仓库会互相抢日志、状态文件与拉回目录。 */
+const LOCK_STARTED_AT = new Date().toISOString();
 function acquireLock() {
   if (hasFlag('--no-lock')) return;
   try {
@@ -671,7 +710,7 @@ function acquireLock() {
       const old = JSON.parse(readFileSync(LOCK_FILE, 'utf8'));
       const foreign = old && Number.isInteger(old.pid) && old.pid !== process.pid && pidAlive(old.pid);
       if (foreign && !hasFlag('--force')) {
-        console.error(`已有 wsl-agent 在跑：pid=${old.pid} port=${old.port} 起于 ${old.startedAt}`);
+        console.error(`已有 wsl-agent 在跑：pid=${old.pid} port=${old.port ?? '?'} 起于 ${old.startedAt}`);
         console.error('  同一仓库的两个实例会互相抢：');
         console.error(`    ${LOG_FILE}`);
         console.error(`    ${STATE_FILE}`);
@@ -682,9 +721,15 @@ function acquireLock() {
       if (foreign) console.error(`[warn] --force：接管仍被 pid ${old.pid} 占用的锁`);
     }
   } catch { /* 锁文件坏了当作没有锁 */ }
+  writeLock();
+}
+
+/** 锁文件同时是**服务句柄**：port/url 写在里面，任何对话 `cat` 一下就知道该调的地址。 */
+function writeLock(extra = {}) {
   try {
     mkdirSync(dirname(LOCK_FILE), { recursive: true });
-    writeFileSync(LOCK_FILE, JSON.stringify({ pid: process.pid, port: PORT, distro: DISTRO, startedAt: new Date().toISOString() }, null, 1), 'utf8');
+    const body = { pid: process.pid, workspace: WIN_REPO, distro: DISTRO, startedAt: LOCK_STARTED_AT, ...extra };
+    writeFileSync(LOCK_FILE, `${JSON.stringify(body, null, 1)}\n`, 'utf8');
   } catch { /* 忽略 */ }
 }
 
@@ -1040,6 +1085,8 @@ function renderStatus(s) {
     + 'WSL <b>' + esc(s.wslRepo) + '</b>（' + esc(s.distro) + '）· 拉回目录 <b>' + esc(s.pullDir) + '</b><br>'
     + '日志文件 <span class="muted">' + esc(s.logFile) + '</span><br>'
     + '状态文件 <span class="muted">' + esc(s.stateFile || '-') + '</span> · 锁 <span class="muted">' + esc(s.lockFile || '-') + '</span><br>'
+    + '本机地址 <b>' + esc(s.url || '-') + '</b> · 端口 <b>' + (s.port || '-') + '</b>'
+    + (s.workspace ? ' · 工作区 <span class="muted">' + esc(s.workspace) + '</span>' : '') + '<br>'
     + '上限：单任务 <b>' + fmtLimit(s.limits && s.limits.jobTimeoutMs) + '</b> · 空闲无输出 <b>' + fmtLimit(s.limits && s.limits.idleTimeoutMs) + '</b>'
     + ' · 下载无进展 <b>' + fmtLimit(s.limits && s.limits.streamTimeoutMs) + '</b>'
     + ' · 历史 ' + ((s.limits && s.limits.historyMax) || '-') + ' 条 · 日志 ' + (s.limits && s.limits.logMaxBytes ? fmt(s.limits.logMaxBytes) : '不轮转') + '<br>'
@@ -1096,6 +1143,8 @@ $('clr').onclick = () => (log.textContent = '');
 
 // --- 启动 -----------------------------------------------------------------
 mkdirSync(join(WIN_REPO, '.tmp'), { recursive: true });
+// 没给 --port 就按工作区派生：同一工作区每次同一个端口，不同工作区自然错开
+if (!PORT) PORT = hashPort(WS_KEY);
 acquireLock();
 loadState();
 
@@ -1111,7 +1160,7 @@ try {
 } catch { /* 忽略 */ }
 
 // --- HTTP -----------------------------------------------------------------
-createServer(async (req, res) => {
+const server = createServer(async (req, res) => {
   const url = new URL(req.url, `http://127.0.0.1:${PORT}`);
   const given = url.searchParams.get('token') || req.headers['x-agent-token'];
   const send = (code, type, body) => { res.writeHead(code, { 'content-type': type }); res.end(body); };
@@ -1249,7 +1298,13 @@ createServer(async (req, res) => {
     if (Object.hasOwn(SHELL, act)) return json(200, runAction(act, SHELL[act]));
     return json(400, { ok: false, error: `未知动作：${act}（可用：sync/check/test/build/clean/stop/pull）` });
   });
-}).listen(PORT, '127.0.0.1', () => {
+});
+
+// 监听：派生端口被占用时自动顺延（显式 --port 不顺延，便于你固定）
+let listenTries = 0;
+function onListening() {
+  // 把实际端口与带 token 的 URL 写进锁文件 —— 这就是"工作区中的都能调用"的入口
+  writeLock({ port: PORT, url: urlWithToken(), tokenFile: TOKEN_FILE, ref: watch.ref });
   const c = commitInfo();
   // 自动门禁的基准是**远端跟踪引用**。启动时**不补跑**历史提交：把远端当前提交标记为
   // "已门禁过"（若状态文件里已有记录则沿用），这样重启不会平白触发一整轮编译。
@@ -1268,14 +1323,30 @@ createServer(async (req, res) => {
   setInterval(autoTick, Math.max(1000, AUTO_POLL_MS)).unref?.();
   refreshArtifacts();
   console.log('wsl-agent 已启动（仅本机 127.0.0.1）：');
-  console.log(`  http://127.0.0.1:${PORT}/?token=${TOKEN}`);
+  console.log(`  ${urlWithToken()}`);
+  console.log(`  端口 ${PORT}${PORT_EXPLICIT ? '（--port 显式指定）' : `（按工作区派生自 ${WS_KEY}）`}`);
+  console.log(`  token 文件=${TOKEN_FILE}`);
   console.log(`  distro=${DISTRO}  wsl_repo=~/${WSL_HOME_REPO}  pull=${PULL_DIR}`);
   console.log(`  state=${STATE_FILE}`);
-  console.log(`  lock=${LOCK_FILE}`);
+  console.log(`  lock=${LOCK_FILE}（内含 port 与带 token 的 url，供其它对话直接取用）`);
   console.log(`  上限：单任务 ${JOB_TIMEOUT_MS / 1000}s · 空闲 ${IDLE_TIMEOUT_MS / 1000}s · 日志轮转 ${LOG_MAX_BYTES ? `${LOG_MAX_BYTES / 1048576} MiB` : '关'}`);
   console.log(`  repo=${WIN_REPO}  HEAD=${c.sha} (${c.branch}) ${c.subject}`);
   if (hasFlag('--verbose')) console.log('  verbose=on');
+}
+
+server.on('error', (err) => {
+  if (server.listening) { console.error(`  [warn] 服务错误：${err.message}`); return; }
+  if (err.code === 'EADDRINUSE' && !PORT_EXPLICIT && listenTries < 20) {
+    listenTries += 1;
+    PORT += 1;
+    console.error(`  端口被占用，顺延到 ${PORT}`);
+    setTimeout(() => server.listen(PORT, HOST, onListening), 30);
+    return;
+  }
+  console.error(`  监听失败：${err.message}${PORT_EXPLICIT ? '（--port 是显式指定的，不会自动顺延）' : ''}`);
+  process.exit(1);
 });
+server.listen(PORT, HOST, onListening);
 
 // Ctrl-C / kill：结束当前任务的进程组 → 落盘 → 释放锁，别把 WSL 侧的 cargo 留成孤儿占住 target 锁
 process.on('SIGINT', () => shutdown('SIGINT'));
