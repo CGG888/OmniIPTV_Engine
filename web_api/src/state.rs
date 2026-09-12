@@ -366,22 +366,53 @@ struct ParsedSource {
 /// Read every logical channel row (channel id == number) into `Channel`
 /// objects with sources parsed; ordered by number for deterministic reloads.
 async fn fetch_channels_from_db(db: &Pool<Sqlite>) -> Vec<Channel> {
-    let rows: Vec<(String, String, Option<i64>, String)> = sqlx::query_as(
-        "SELECT channel_id, name, number, sources FROM logical_channels ORDER BY number",
+    // `active_source` is persisted by every writer (import / manual switch /
+    // equivalent-source dedupe) — it must be read back here too, otherwise a
+    // restart silently resets each channel to its first source.
+    let rows: Vec<(String, String, Option<i64>, String, i64)> = sqlx::query_as(
+        "SELECT channel_id, name, number, sources, COALESCE(active_source, 0)
+         FROM logical_channels ORDER BY number",
     )
     .fetch_all(db)
     .await
     .unwrap_or_default();
 
     rows.into_iter()
-        .map(|(_channel_id, name, number, sources_json)| Channel {
-            id: number.unwrap_or(0) as u32,
-            name,
-            sources: parse_sources_from_json(&sources_json),
-            active_source: 0,
-            last_switch: std::time::Instant::now(),
+        .map(|(_channel_id, name, number, sources_json, active_source)| {
+            let sources = parse_sources_from_json(&sources_json);
+            let clamped = clamp_active_source(active_source, sources.len());
+            if clamped != active_source.max(0) as usize {
+                tracing::warn!(
+                    "channel {} stored active_source {} is out of range for {} source(s); using {}",
+                    number.unwrap_or(0),
+                    active_source,
+                    sources.len(),
+                    clamped
+                );
+            }
+            Channel {
+                id: number.unwrap_or(0) as u32,
+                name,
+                sources,
+                active_source: clamped,
+                last_switch: std::time::Instant::now(),
+            }
         })
         .collect()
+}
+
+/// Clamp a persisted `active_source` to a valid index into `len` sources.
+///
+/// `Channel::get_active_source()` is `sources.get(active_source)`, so an
+/// out-of-range value makes the channel look like it has no playable source at
+/// all — which is exactly what happens when sources were removed after the
+/// index was written. Empty list → 0 (nothing to point at).
+fn clamp_active_source(stored: i64, len: usize) -> usize {
+    if len == 0 {
+        0
+    } else {
+        (stored.max(0) as usize).min(len - 1)
+    }
 }
 
 /// Load channels from database into channel manager (boot path).
@@ -395,32 +426,134 @@ async fn load_channels_from_db(db: &Pool<Sqlite>, channel_manager: &Arc<RwLock<F
     tracing::info!("Loaded {} channels from database", count);
 }
 
-/// Parse sources from JSON without needing ChannelSource to implement Deserialize
+/// Parse sources from JSON without needing ChannelSource to implement Deserialize.
+///
+/// **Only `url` is mandatory** (a source without one cannot be played, so it is
+/// dropped — with a warning). `id` / `name` / `priority` fall back to
+/// deterministic defaults; previously a missing `name`, `priority` or `id` made
+/// the whole element disappear **silently**, which presented as "the channel
+/// lost sources after a restart" while the DB row still listed them.
 fn parse_sources_from_json(json: &str) -> Vec<ChannelSource> {
     let Ok(values) = serde_json::from_str::<Vec<serde_json::Value>>(json) else {
+        let trimmed = json.trim();
+        if !trimmed.is_empty() && trimmed != "[]" {
+            let snippet: String = trimmed.chars().take(120).collect();
+            tracing::warn!("sources JSON is not an array (ignored): {}", snippet);
+        }
         return Vec::new();
     };
 
-    values
+    let mut dropped = 0usize;
+    let mut defaulted = 0usize;
+    let parsed: Vec<ChannelSource> = values
         .into_iter()
-        .filter_map(|v| {
-            let id = v.get("id")?.as_u64()? as u32;
-            let name = v.get("name")?.as_str()?.to_string();
-            // Require an explicit source URL; never fall back to a hardcoded
-            // multicast address (a missing URL means the source is unusable,
-            // not that it should silently point at some fixed IP).
-            let url = v.get("url")?.as_str()?.to_string();
-            let priority = v.get("priority")?.as_u64().unwrap_or(1) as u8;
+        .enumerate()
+        .filter_map(|(index, v)| {
+            let Some(url) = v
+                .get("url")
+                .and_then(|u| u.as_str())
+                .map(str::trim)
+                .filter(|u| !u.is_empty())
+            else {
+                dropped += 1;
+                return None;
+            };
+            let id = v
+                .get("id")
+                .and_then(|x| x.as_u64())
+                .map(|x| x as u32)
+                .unwrap_or(index as u32 + 1); // import writes 1-based ids
+            let name = match v.get("name").and_then(|x| x.as_str()).filter(|s| !s.is_empty()) {
+                Some(n) => n.to_string(),
+                None => {
+                    defaulted += 1;
+                    url.to_string()
+                }
+            };
+            let priority = match v.get("priority").and_then(|x| x.as_u64()) {
+                Some(p) => p as u8,
+                None => {
+                    defaulted += 1;
+                    1
+                }
+            };
 
             Some(ChannelSource {
                 id,
                 name,
-                url,
+                url: url.to_string(),
                 priority,
                 health: SourceHealth::Healthy,
                 last_check: std::time::Instant::now(),
                 consecutive_failures: 0,
             })
         })
-        .collect()
+        .collect();
+
+    if dropped > 0 {
+        tracing::warn!(
+            "{} source(s) dropped: no usable `url` in the stored sources JSON",
+            dropped
+        );
+    }
+    if defaulted > 0 {
+        tracing::info!(
+            "{} source field(s) missing name/priority — filled with defaults (source kept)",
+            defaulted
+        );
+    }
+    parsed
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn active_source_is_clamped_to_the_source_list() {
+        // In range: untouched.
+        assert_eq!(clamp_active_source(2, 3), 2);
+        assert_eq!(clamp_active_source(0, 3), 0);
+        // Sources shrank after the index was written: clamp instead of pointing
+        // past the end (which `get_active_source()` would report as "no source").
+        assert_eq!(clamp_active_source(5, 3), 2);
+        // Negative / empty are safe.
+        assert_eq!(clamp_active_source(-1, 3), 0);
+        assert_eq!(clamp_active_source(0, 0), 0);
+        assert_eq!(clamp_active_source(7, 0), 0);
+    }
+
+    #[test]
+    fn sources_missing_optional_fields_are_kept() {
+        // `name` and `priority` absent (the reported silent-loss case).
+        let parsed = parse_sources_from_json(r#"[{"id":1,"url":"rtp://239.1.1.1:5146"}]"#);
+        assert_eq!(parsed.len(), 1, "a source without name/priority must survive");
+        assert_eq!(parsed[0].name, "rtp://239.1.1.1:5146");
+        assert_eq!(parsed[0].priority, 1);
+        assert_eq!(parsed[0].id, 1);
+
+        // `id` absent → 1-based position.
+        let parsed = parse_sources_from_json(
+            r#"[{"url":"rtp://239.1.1.1:5146"},{"url":"rtp://239.1.1.2:5146"}]"#,
+        );
+        assert_eq!(parsed.len(), 2);
+        assert_eq!(parsed[0].id, 1);
+        assert_eq!(parsed[1].id, 2);
+    }
+
+    #[test]
+    fn sources_without_url_are_dropped_not_kept_broken() {
+        let parsed = parse_sources_from_json(
+            r#"[{"id":1,"name":"a","priority":1},{"id":2,"name":"b","url":"","priority":2},{"id":3,"url":"rtp://239.1.1.3:5146","priority":3}]"#,
+        );
+        assert_eq!(parsed.len(), 1);
+        assert_eq!(parsed[0].url, "rtp://239.1.1.3:5146");
+    }
+
+    #[test]
+    fn malformed_sources_json_is_empty_not_a_panic() {
+        assert!(parse_sources_from_json("not json").is_empty());
+        assert!(parse_sources_from_json(r#"{"a":1}"#).is_empty());
+        assert!(parse_sources_from_json("").is_empty());
+    }
 }

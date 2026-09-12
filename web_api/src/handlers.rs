@@ -2282,6 +2282,16 @@ async fn run_m3u_import(state: &Arc<AppState>, entries: Vec<ParsedM3uEntry>) -> 
         match url_sets[idx].iter().position(|u| same_source(u, &url)) {
             Some(pos) => {
                 deduped += 1;
+                // Never drop a source silently: the two spellings are printed so an
+                // operator can spot "same address, different provider" by eye. The
+                // identity key has no domain dimension yet (M3 #34/#35), so the
+                // engine cannot tell those apart on its own.
+                tracing::info!(
+                    "source deduped within playlist ({}): {} == {}",
+                    entry.name,
+                    url,
+                    url_sets[idx][pos]
+                );
                 if prefer_source(&url, &url_sets[idx][pos]) {
                     url_sets[idx][pos] = url;
                 }
@@ -2428,6 +2438,15 @@ async fn run_m3u_import(state: &Arc<AppState>, entries: Vec<ParsedM3uEntry>) -> 
                             .and_then(|x| x.as_str())
                             .unwrap_or("")
                             .to_string();
+                        // Same visibility rule as above: this is the branch where a
+                        // *second provider's* URL for an already-known address is
+                        // dropped, so both spellings go to the log.
+                        tracing::info!(
+                            "source deduped against existing channel (number {}): {} == {}",
+                            number,
+                            u,
+                            old
+                        );
                         if prefer_source(u, &old) {
                             if let Some(obj) = merged[pos].as_object_mut() {
                                 obj.insert("url".to_string(), json!(u));
