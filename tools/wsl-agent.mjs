@@ -126,6 +126,9 @@ const DEFAULT_AUTO_REF = 'github/main';
 const AUTO_MODES = ['push', 'commit', 'manual'];
 // 本地门禁没写附加架构时的兜底架构（本地全流程要出包，必须有架构）
 const DEFAULT_GATE_ARCH = argOf('--gate-arch', process.env.WSL_AGENT_GATE_ARCH || 'mipsel');
+/** 逗号分隔的架构列表 → 只保留已知架构。打错字不许静默变成一条坏命令。 */
+const KNOWN_ARCHES = ['amd64', 'arm64', 'armv7', 'mipsel'];
+const parseArchs = (v) => String(v || '').split(',').map((x) => x.trim()).filter((a) => KNOWN_ARCHES.includes(a));
 const AUTO_ENV = process.env.WSL_AGENT_AUTO === '1' ? true : process.env.WSL_AGENT_AUTO === '0' ? false : null;
 const AUTO_FLAG = hasFlag('--auto') ? true : hasFlag('--no-auto') ? false : AUTO_ENV;
 const AUTO_ARCH_ARG = argOf('--auto-arch', process.env.WSL_AGENT_AUTO_ARCH || null);
@@ -555,12 +558,13 @@ function autoTick() {
 
 /** 门禁流水线：sync → check（→ build <arch>）。构造异常一律拒绝执行
  *  （曾出现 "NaN && cargo check …" → bash: NaN: command not found，exit 127）。 */
-function gatePipeline(archOverride) {
+function gatePipeline(archsOverride) {
   // 本地门禁是【全流程】：sync → check → build。既然要求本地全过才推，
   // 默认就必须带 build；没配附加架构时用 DEFAULT_GATE_ARCH 兜底。
-  const arch = archOverride === undefined ? (watch.arch || DEFAULT_GATE_ARCH) : archOverride;
+  const raw = archsOverride === undefined ? (watch.arch || DEFAULT_GATE_ARCH) : archsOverride;
+  const archs = parseArchs(Array.isArray(raw) ? raw.join(',') : raw);
   const steps = [SHELL.sync, SHELL.check];
-  if (arch) steps.push(buildCmd(arch));
+  for (const a of archs) steps.push(buildCmd(a)); // 多架构串行：前一个失败后面不会跑
   const pipeline = steps.filter((x) => typeof x === 'string' && x.trim() && x.trim() !== 'NaN').join(' && ');
   if (!pipeline || /(^|&&\s*)NaN(\s*&&|$)/.test(pipeline)) {
     push('[门禁] 管线构造异常，已跳过（插件 bug，请用面板手动跑一次）', 'error');
@@ -568,9 +572,10 @@ function gatePipeline(archOverride) {
   }
   return pipeline;
 }
-const gateStepsLabel = (archOverride) => {
-  const arch = archOverride === undefined ? (watch.arch || DEFAULT_GATE_ARCH) : archOverride;
-  return arch ? 'sync → check → build ' + arch : 'sync → check';
+const gateStepsLabel = (archsOverride) => {
+  const raw = archsOverride === undefined ? (watch.arch || DEFAULT_GATE_ARCH) : archsOverride;
+  const archs = parseArchs(Array.isArray(raw) ? raw.join(',') : raw);
+  return ['sync', 'check'].concat(archs.map((a) => 'build ' + a)).join(' → ');
 };
 // --- 产物 -----------------------------------------------------------------
 /** 列出 dist/ 产物。返回 Promise，调用方可 await（否则会读到上一次的旧数组）。 */

@@ -170,6 +170,11 @@ export function ensureToken(repoRoot) {
 // --- 面板内设置：持久化 + 归一 ----------------------------------------------
 // 面板改完就写这里，而不是让你去手改 profile 的 cordis.patch.yml。
 // 优先级：面板保存过的值 > profile 里 config 写的值 > 内置默认。
+export const PLUGIN_ARCHES = ['amd64', 'arm64', 'armv7', 'mipsel'];
+/** 架构设置 → 校验后的逗号串：只保留已知架构并按固定顺序；空串 = 只门禁不出包。
+ *  以前是自由文本框，打错字要到构建时才炸，而且留空会**静默**编 mipsel。 */
+export const normalizeArchs = (v) => PLUGIN_ARCHES.filter((a) => String(v || '').split(',').map((x) => x.trim()).includes(a)).join(',');
+
 export const configFileOf = (dshHome) => join(dshHome, 'wsl-agent.json');
 
 export function readJsonFile(file) {
@@ -187,7 +192,7 @@ export function normalizeConfig(raw, defaults = {}) {
     auto: defaults.auto !== false,
     trigger: 'push',
     autoRef: String(defaults.autoRef || 'github/main'),
-    autoArch: String(defaults.autoArch || ''),
+    autoArch: normalizeArchs(defaults.autoArch === undefined ? 'mipsel' : defaults.autoArch),
     nodePath: String(defaults.nodePath || process.execPath),
     trustedHosts: Array.isArray(defaults.trustedHosts) ? [...defaults.trustedHosts] : [],
     workspaces: Array.isArray(defaults.workspaces) ? [...defaults.workspaces] : [],
@@ -217,7 +222,7 @@ export function normalizeConfig(raw, defaults = {}) {
       auto: typeof w.auto === 'boolean' ? w.auto : out.auto,
       trigger: ['push', 'commit', 'manual'].includes(w.trigger) ? w.trigger : out.trigger,
       autoRef: str(w.autoRef) || out.autoRef,
-      autoArch: typeof w.autoArch === 'string' ? w.autoArch.trim() : out.autoArch,
+      autoArch: normalizeArchs(typeof w.autoArch === 'string' ? w.autoArch : out.autoArch),
     }));
   return out;
 }

@@ -33,7 +33,7 @@ const PREFIX = '/wsl-agent';
 export function apply(ctx, config = {}) {
   const repoOfPlugin = decodeURIComponent(new URL('../../../', import.meta.url).pathname.replace(/^\/([A-Za-z]:)/, '$1'));
   const defaults = {
-    wslRepo: 'omni-build', auto: true, autoRef: 'github/main', autoArch: '', nodePath: process.execPath,
+    wslRepo: 'omni-build', auto: true, autoRef: 'github/main', autoArch: 'mipsel', nodePath: process.execPath,
     trustedHosts: [], workspaces: [{ name: 'omni-iptv-engine', root: repoOfPlugin }],
   };
   // 配置优先级：**面板保存过的值 > profile 里 config 写的值 > 内置默认**。

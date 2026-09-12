@@ -260,7 +260,22 @@ window.__ModuleLoader__.load({
             React.createElement('div', { style: { color: '#64748b', margin: '0 0 8px 132px' } },
               '通用：本地门禁是在干净工作树上跑过的话，随后 push 不会再重复跑一遍。'),
             input('触发引用 autoRef', cfg.autoRef, (v) => patch({ autoRef: v }), 'github/main'),
-            input('附加架构 autoArch', cfg.autoArch, (v) => patch({ autoArch: v }), 'mipsel（可空）'),
+            React.createElement('div', { style: { margin: '6px 0' } },
+              React.createElement('span', { style: { color: '#94a3b8', display: 'inline-block', minWidth: 132 } }, '构建架构（可多选）'),
+              ['amd64', 'arm64', 'armv7', 'mipsel'].map((a) => React.createElement('label', { key: a, style: { marginRight: 12, display: 'inline-block' } },
+                React.createElement('input', {
+                  type: 'checkbox', checked: (cfg.autoArch || '').split(',').indexOf(a) >= 0,
+                  onChange: (e) => {
+                    const cur = (cfg.autoArch || '').split(',').filter(Boolean);
+                    const next = e.target.checked ? cur.concat([a]) : cur.filter((x) => x !== a);
+                    patch({ autoArch: ['amd64', 'arm64', 'armv7', 'mipsel'].filter((x) => next.indexOf(x) >= 0).join(',') });
+                  },
+                }),
+                React.createElement('span', { style: { color: '#cbd5e1', marginLeft: 4 } }, a)))),
+            React.createElement('div', { style: { color: '#64748b', margin: '0 0 8px 132px' } },
+              '门禁固定先跑 sync → check；通过后才按勾选的架构出包；一个都不勾 = 只门禁不出包。'),
+            React.createElement('div', { style: { color: '#94a3b8', marginTop: 8 } },
+              '本地门禁将执行：' + ['sync', 'check'].concat((cfg.autoArch || '').split(',').filter(Boolean).map((a) => 'build ' + a)).join(' → ')),
             input('trustedHosts', (cfg.trustedHosts || []).join(', '),
               (v) => patch({ trustedHosts: v.split(',').map((s) => s.trim()).filter(Boolean) }),
               '局域网访问时填 192.168.x.x:3080，可空', 420),
