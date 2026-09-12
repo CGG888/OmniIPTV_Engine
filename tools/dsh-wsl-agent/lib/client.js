@@ -161,7 +161,7 @@ window.__ModuleLoader__.load({
               btn(busy === 'svc:restart' ? '重启中…' : '重启服务', () => act('restart'), !!busy || !cur.running),
             ]),
             btnRow('② 门禁（本地先跑，通过再推）', [
-              btn(busy === 'gate' ? '门禁运行中…' : '本地门禁（不推送）', () => gate('gate'), !!busy || !cur.running),
+              btn(busy === 'gate' ? '门禁运行中…' : '本地门禁（全流程 check+build）', () => gate('gate'), !!busy || !cur.running),
               btn('重试上一次', retryLast, !!busy || !cur.running),
             ]),
             btnRow('③ 任务（与完整面板同集合、同顺序）', [
@@ -250,7 +250,7 @@ window.__ModuleLoader__.load({
               ['manual', '③ 只手动（用「本地门禁」按钮）'],
             ], (v) => patch({ trigger: v })),
             React.createElement('div', { style: { color: '#64748b', margin: '2px 0 8px 132px' } },
-              '流程②：先点「本地门禁」，通过且工作树干净时，随后 push 不会再重复跑一遍；发布前用任务区的 build 跑目标架构即可。'),
+              '流程②：先点「本地门禁（全流程 check+build）」——本地全过再 push；通过且工作树干净时 push 不会再重复跑。发布时只需「拉回产物」，或再点 build 出别的架构。'),
             input('触发引用 autoRef', cfg.autoRef, (v) => patch({ autoRef: v }), 'github/main'),
             input('附加架构 autoArch', cfg.autoArch, (v) => patch({ autoArch: v }), 'mipsel（可空）'),
             input('trustedHosts', (cfg.trustedHosts || []).join(', '),
