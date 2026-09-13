@@ -199,7 +199,29 @@ pub fn source_identity(url: &str) -> SourceIdentity {
 
 /// True when both URLs denote the same source (same identity key).
 pub fn same_source(a: &str, b: &str) -> bool {
-    source_identity(a).key == source_identity(b).key
+    same_source_in(a, "", b, "")
+}
+
+/// [`source_identity`], with the operator/domain label (`sources[].domain`)
+/// mixed into the key.
+///
+/// This is what makes M3 #34 work: on a single-interface box the URL alone
+/// cannot tell two operators' identical multicast address apart, so the label
+/// has to enter the key — otherwise the import treats them as one source and
+/// **silently drops the second provider**. Empty/blank domain → the plain key,
+/// so every pre-domain row (and every existing caller) keeps its behaviour.
+pub fn source_identity_in(url: &str, domain: &str) -> SourceIdentity {
+    let mut id = source_identity(url);
+    let d = domain.trim().to_ascii_lowercase();
+    if !d.is_empty() {
+        id.key = format!("{}|dom:{}", id.key, d);
+    }
+    id
+}
+
+/// [`same_source`], but each side also carries its operator/domain label.
+pub fn same_source_in(a: &str, domain_a: &str, b: &str, domain_b: &str) -> bool {
+    source_identity_in(a, domain_a).key == source_identity_in(b, domain_b).key
 }
 
 /// Should `candidate` replace `current` when both are spellings of one source?
@@ -209,8 +231,20 @@ pub fn same_source(a: &str, b: &str) -> bool {
 /// parameters wins (superset), so future `?fcc=`/`?fec=` information survives
 /// deduplication. Otherwise the first-seen entry is kept.
 pub fn prefer_source(candidate: &str, current: &str) -> bool {
-    let c = source_identity(candidate);
-    let cur = source_identity(current);
+    prefer_source_in(candidate, "", current, "")
+}
+
+/// [`prefer_source`] with a domain per side: sources from two different
+/// operators are never "the better spelling" of each other, so this is `false`
+/// across domains (the keys differ).
+pub fn prefer_source_in(
+    candidate: &str,
+    domain_candidate: &str,
+    current: &str,
+    domain_current: &str,
+) -> bool {
+    let c = source_identity_in(candidate, domain_candidate);
+    let cur = source_identity_in(current, domain_current);
     if c.key != cur.key {
         return false; // not the same source — not comparable
     }
@@ -455,6 +489,50 @@ mod tests {
         assert!(same_source("rtp://eth2@239.77.0.98:5146", "udp://eth2@239.77.0.98:5146"));
         assert!(same_source("rtp://eth2@239.77.0.98:5146", "rtp://ETH2@239.77.0.98:5146"));
     }
+
+    /// M3 #34：同一地址被两家运营商同时使用（单接口，URL 分不出来）必须是两个源 ——
+    /// 否则导入会把第二家静默丢掉。
+    #[test]
+    fn domain_keeps_cross_operator_same_address_apart() {
+        let addr = "rtp://239.77.0.98:5146";
+        // 同域（含空/默认域）仍是一个源，且域标签大小写/空格归一。
+        assert!(same_source_in(addr, "ct-hunan", addr, "ct-hunan"));
+        assert!(same_source_in(addr, "CT-Hunan ", addr, "ct-hunan"));
+        assert!(same_source_in(addr, "", addr, ""));
+        assert!(same_source_in(addr, "", addr, "   "));
+        // 跨域 = 两个源。
+        assert!(!same_source_in(addr, "ct-hunan", addr, "cu-hunan"));
+        assert!(!same_source_in(addr, "ct-hunan", addr, ""));
+        assert!(!same_source_in(addr, "", addr, "cu-hunan"));
+        // 域内不同写法仍合并（T-32 行为不回退）。
+        assert!(same_source_in(
+            "http://192.168.88.254:8089/udp/239.77.0.98:5146",
+            "ct-hunan",
+            "rtp://239.77.0.98:5146",
+            "ct-hunan"
+        ));
+        // 跨域绝不算"更好的写法"；域内直连仍胜网关跳转。
+        assert!(!prefer_source_in(
+            "rtp://239.77.0.98:5146",
+            "cu-hunan",
+            "http://192.168.88.254:8089/rtp/239.77.0.98:5146",
+            "ct-hunan"
+        ));
+        assert!(prefer_source_in(
+            "rtp://239.77.0.98:5146",
+            "ct-hunan",
+            "http://192.168.88.254:8089/rtp/239.77.0.98:5146",
+            "ct-hunan"
+        ));
+        // 空域不得污染旧键。
+        assert_eq!(source_identity_in(addr, "").key, source_identity(addr).key);
+        assert_eq!(source_identity_in(addr, "  ").key, source_identity(addr).key);
+        assert_ne!(source_identity_in(addr, "ct").key, source_identity(addr).key);
+    }
+
+    /// M3 #34：同一地址被两家运营商同时使用（单接口，URL 分不出来）必须是两个源 ——
+    /// 否则导入会把第二家静默丢掉。
+    #[test]
 
     /// Distinct addresses / ports / unicast URLs must never be merged.
     #[test]

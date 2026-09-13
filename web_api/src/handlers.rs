@@ -23,7 +23,8 @@ use tokio::io::AsyncReadExt;
 use omni_core_logic::channel_manager::{SourceHealth, WatchdogTunables};
 use omni_core_logic::settings::Settings;
 use omni_core_network::{
-    parse_multicast_addr, prefer_source, same_source, Admission, ChannelKey, SourceAddr,
+    parse_multicast_addr, prefer_source, prefer_source_in, same_source, same_source_in,
+    Admission, ChannelKey, SourceAddr,
     SourcePolicy,
 };
 
@@ -421,6 +422,7 @@ pub(crate) async fn build_diag(state: &Arc<AppState>) -> Value {
                             "name": s.name.clone(),
                             "url": s.url.clone(),
                             "priority": s.priority,
+                            "domain": s.domain.clone(),
                             "health": match s.health {
                                 SourceHealth::Healthy => json!("healthy"),
                                 SourceHealth::Failed => json!("failed"),
@@ -2135,6 +2137,13 @@ pub async fn import_m3u(
         None => return ApiResponse::<Value>::error_with_status(StatusCode::BAD_REQUEST, "Missing 'content' field with M3U playlist").into_response(),
     };
 
+    // Optional operator/domain label for every source this import adds (M3 #34);
+    // absent = the default domain.
+    let import_domain = payload
+        .get("domain")
+        .and_then(|v| v.as_str())
+        .map(|s| s.to_string());
+
     let parsed = match parse_m3u(m3u_content) {
         Ok(p) => p,
         Err(e) => return ApiResponse::<Value>::error_with_status(StatusCode::BAD_REQUEST, format!("Failed to parse M3U: {}", e)).into_response(),
@@ -2144,7 +2153,7 @@ pub async fn import_m3u(
         return ApiResponse::<Value>::error_with_status(StatusCode::BAD_REQUEST, "No entries found in M3U playlist").into_response();
     }
 
-    match run_m3u_import(&state, parsed).await {
+    match run_m3u_import(&state, parsed, import_domain.as_deref()).await {
         Ok(v) => ApiResponse::success(v).into_response(),
         Err(e) => ApiResponse::<Value>::error(e).into_response(),
     }
@@ -2159,6 +2168,8 @@ pub async fn import_m3u_from_url(
         Some(s) => s,
         None => return ApiResponse::<Value>::error_with_status(StatusCode::BAD_REQUEST, "Missing 'url' parameter").into_response(),
     };
+    // Optional operator/domain label for every source this import adds (M3 #34).
+    let import_domain = params.get("domain").cloned();
 
     // Fetch M3U content from URL
     let response = match reqwest::get(url).await {
@@ -2180,7 +2191,7 @@ pub async fn import_m3u_from_url(
         return ApiResponse::<Value>::error_with_status(StatusCode::BAD_REQUEST, "No entries found in M3U playlist").into_response();
     }
 
-    match run_m3u_import(&state, parsed).await {
+    match run_m3u_import(&state, parsed, import_domain.as_deref()).await {
         Ok(v) => ApiResponse::success(v).into_response(),
         Err(e) => ApiResponse::<Value>::error(e).into_response(),
     }
@@ -2229,7 +2240,26 @@ fn channel_identity(entry: &ParsedM3uEntry) -> String {
 ///    append-every-time importer) collapse into the updated channel.
 /// Channels that do not appear in this playlist are left untouched, so a
 /// re-import never loses manual edits or channels from other lists.
-async fn run_m3u_import(state: &Arc<AppState>, entries: Vec<ParsedM3uEntry>) -> Result<Value, String> {
+/// One `sources[]` element. `domain` is written **only when non-empty**, so a
+/// default-domain channel's stored JSON stays byte-identical to a pre-domain
+/// engine (no migration churn).
+fn source_json(id: u32, name: String, url: &str, priority: u32, domain: &str) -> Value {
+    let mut obj = json!({ "id": id, "name": name, "url": url, "priority": priority });
+    let d = domain.trim().to_ascii_lowercase();
+    if !d.is_empty() {
+        obj["domain"] = json!(d);
+    }
+    obj
+}
+
+async fn run_m3u_import(
+    state: &Arc<AppState>,
+    entries: Vec<ParsedM3uEntry>,
+    domain: Option<&str>,
+) -> Result<Value, String> {
+    // Operator/domain label applied to every source this import adds (M3 #34).
+    // Empty = the default domain → byte-identical behaviour to before.
+    let import_domain = domain.unwrap_or("").trim().to_ascii_lowercase();
     use sqlx::Acquire; // for `state.db.begin()`
     use std::collections::{HashMap, HashSet};
 
@@ -2394,12 +2424,13 @@ async fn run_m3u_import(state: &Arc<AppState>, entries: Vec<ParsedM3uEntry>) -> 
                 .iter()
                 .enumerate()
                 .map(|(j, u)| {
-                    json!({
-                        "id": j as u32 + 1,
-                        "name": format!("源 {}", j + 1),
-                        "url": u,
-                        "priority": j as u32 + 1,
-                    })
+                    source_json(
+                        j as u32 + 1,
+                        format!("源 {}", j + 1),
+                        u,
+                        j as u32 + 1,
+                        &import_domain,
+                    )
                 })
                 .collect();
             (
@@ -2424,10 +2455,19 @@ async fn run_m3u_import(state: &Arc<AppState>, entries: Vec<ParsedM3uEntry>) -> 
                 // Same identity-based dedup as within the playlist: an existing
                 // source that denotes the same stream (any spelling) is not
                 // appended again; instead the better spelling replaces it.
+                // Domain-aware (M3 #34): the same address from a *different*
+                // operator is a different source → appended, not dropped.
                 let existing = merged.iter().position(|v| {
                     v.get("url")
                         .and_then(|x| x.as_str())
-                        .map(|old| same_source(old, u))
+                        .map(|old| {
+                            same_source_in(
+                                old,
+                                v.get("domain").and_then(|d| d.as_str()).unwrap_or(""),
+                                u,
+                                &import_domain,
+                            )
+                        })
                         .unwrap_or(false)
                 });
                 match existing {
@@ -2436,6 +2476,11 @@ async fn run_m3u_import(state: &Arc<AppState>, entries: Vec<ParsedM3uEntry>) -> 
                         let old = merged[pos]
                             .get("url")
                             .and_then(|x| x.as_str())
+                            .unwrap_or("")
+                            .to_string();
+                        let old_domain = merged[pos]
+                            .get("domain")
+                            .and_then(|d| d.as_str())
                             .unwrap_or("")
                             .to_string();
                         // Same visibility rule as above: this is the branch where a
@@ -2447,19 +2492,20 @@ async fn run_m3u_import(state: &Arc<AppState>, entries: Vec<ParsedM3uEntry>) -> 
                             u,
                             old
                         );
-                        if prefer_source(u, &old) {
+                        if prefer_source_in(u, &import_domain, &old, &old_domain) {
                             if let Some(obj) = merged[pos].as_object_mut() {
                                 obj.insert("url".to_string(), json!(u));
                             }
                         }
                     }
                     None => {
-                        merged.push(json!({
-                            "id": next_id,
-                            "name": format!("源 {}", next_id),
-                            "url": u,
-                            "priority": next_id,
-                        }));
+                        merged.push(source_json(
+                            next_id,
+                            format!("源 {}", next_id),
+                            u,
+                            next_id,
+                            &import_domain,
+                        ));
                         next_id += 1;
                     }
                 }
@@ -2625,10 +2671,20 @@ pub async fn dedupe_channel_sources(
                 index_map.push(usize::MAX);
                 continue;
             }
+            // Domain-aware (M3 #34): only spellings of the *same* operator's
+            // source are collapsed; two operators' identical address stays two.
+            let url_domain = value
+                .get("domain")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .trim()
+                .to_ascii_lowercase();
             let same = kept.iter().position(|k| {
-                same_source(
+                same_source_in(
                     k.get("url").and_then(|v| v.as_str()).unwrap_or(""),
+                    k.get("domain").and_then(|v| v.as_str()).unwrap_or(""),
                     &url,
+                    &url_domain,
                 )
             });
             match same {
@@ -2639,7 +2695,12 @@ pub async fn dedupe_channel_sources(
                         .and_then(|v| v.as_str())
                         .unwrap_or("")
                         .to_string();
-                    if prefer_source(&url, &current) {
+                    let current_domain = kept[pos]
+                        .get("domain")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("")
+                        .to_string();
+                    if prefer_source_in(&url, &url_domain, &current, &current_domain) {
                         if let Some(obj) = kept[pos].as_object_mut() {
                             obj.insert("url".to_string(), json!(url));
                         }
@@ -3057,54 +3118,84 @@ pub async fn update_channel_meta(
     // it still points at an existing source (otherwise clamped to the first).
     let mut ok_sources = true;
     if let Some(arr) = payload.get("sources").and_then(|v| v.as_array()) {
-        let urls: Vec<String> = arr
-            .iter()
-            .filter_map(|x| x.as_str())
-            .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty())
-            .collect();
-        if urls.is_empty() {
+        // Accept both shapes: a plain URL string (what the console sends today)
+        // and `{ "url": …, "domain": … }` (API callers can set the label).
+        let mut entries: Vec<(String, Option<String>)> = Vec::new();
+        for x in arr {
+            if let Some(s) = x.as_str() {
+                let u = s.trim();
+                if !u.is_empty() {
+                    entries.push((u.to_string(), None));
+                }
+            } else if let Some(u) = x.get("url").and_then(|v| v.as_str()) {
+                let u = u.trim();
+                if !u.is_empty() {
+                    entries.push((
+                        u.to_string(),
+                        x.get("domain")
+                            .and_then(|d| d.as_str())
+                            .map(|d| d.trim().to_ascii_lowercase()),
+                    ));
+                }
+            }
+        }
+        if entries.is_empty() {
             return ApiResponse::<Value>::error_with_status(
                 StatusCode::BAD_REQUEST,
                 "sources must contain at least one URL",
             )
             .into_response();
         }
-        // Keep the previous active index when possible.
-        let old_active = {
+        // Keep the previous active index when possible, and remember each
+        // source's domain so a plain-string rewrite (the console) cannot erase
+        // the operator label (M3 #34).
+        let (old_active, old_domains) = {
             let cm = state.channel_manager.read().await;
-            cm.get_channels()
-                .await
-                .iter()
-                .find(|c| c.id == channel_id)
-                .map(|c| c.active_source)
-                .unwrap_or(0)
+            let chans = cm.get_channels().await;
+            match chans.iter().find(|c| c.id == channel_id) {
+                Some(c) => (
+                    c.active_source,
+                    c.sources
+                        .iter()
+                        .map(|s| (s.url.clone(), s.domain.clone()))
+                        .collect::<std::collections::HashMap<_, _>>(),
+                ),
+                None => (0, std::collections::HashMap::new()),
+            }
         };
-        let source_objs: Vec<Value> = urls
+        let domain_of = |u: &str, explicit: &Option<String>| -> String {
+            explicit
+                .clone()
+                .or_else(|| old_domains.get(u).cloned())
+                .unwrap_or_default()
+        };
+        let source_objs: Vec<Value> = entries
             .iter()
             .enumerate()
-            .map(|(j, u)| {
-                json!({
-                    "id": j as u32 + 1,
-                    "name": format!("源 {}", j + 1),
-                    "url": u,
-                    "priority": j as u32 + 1,
-                })
+            .map(|(j, (u, explicit))| {
+                source_json(
+                    j as u32 + 1,
+                    format!("源 {}", j + 1),
+                    u,
+                    j as u32 + 1,
+                    &domain_of(u, explicit),
+                )
             })
             .collect();
         let sources_json = serde_json::to_string(&source_objs)
             .unwrap_or_else(|_| "[]".to_string());
 
-        let source_vec: Vec<omni_core_logic::channel_manager::ChannelSource> = urls
+        let source_vec: Vec<omni_core_logic::channel_manager::ChannelSource> = entries
             .iter()
             .enumerate()
-            .map(|(j, u)| {
+            .map(|(j, (u, explicit))| {
                 omni_core_logic::channel_manager::ChannelSource::new(
                     j as u32 + 1,
                     format!("源 {}", j + 1),
                     u.clone(),
                     j as u8 + 1,
                 )
+                .with_domain(domain_of(u, explicit))
             })
             .collect();
 

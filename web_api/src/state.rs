@@ -477,12 +477,20 @@ fn parse_sources_from_json(json: &str) -> Vec<ChannelSource> {
                     1
                 }
             };
+            // Operator/domain label (M3 #34). Absent/blank = the default domain,
+            // which is what every pre-domain row means.
+            let domain = v
+                .get("domain")
+                .and_then(|x| x.as_str())
+                .map(|d| d.trim().to_ascii_lowercase())
+                .unwrap_or_default();
 
             Some(ChannelSource {
                 id,
                 name,
                 url: url.to_string(),
                 priority,
+                domain,
                 health: SourceHealth::Healthy,
                 last_check: std::time::Instant::now(),
                 consecutive_failures: 0,

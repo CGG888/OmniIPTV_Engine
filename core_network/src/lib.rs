@@ -30,6 +30,7 @@ pub use channel::{
 pub use capacity::{derive_channel_caps, raise_nofile, resolved_channel_caps};
 pub use iface::{ipv4_of, pin_socket, Pin};
 pub use policy::{
-    parse_multicast_addr, prefer_source, same_source, source_identity, Admission, PolicyChannel,
+    parse_multicast_addr, prefer_source, prefer_source_in, same_source, same_source_in,
+    source_identity, source_identity_in, Admission, PolicyChannel,
     SourceAddr, SourceForm, SourceIdentity, SourcePolicy,
 };

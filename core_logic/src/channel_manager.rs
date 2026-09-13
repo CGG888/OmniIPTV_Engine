@@ -30,6 +30,11 @@ pub struct ChannelSource {
     pub name: String,
     pub url: String,
     pub priority: u8,
+    /// Operator/domain label (`sources[].domain` in the DB). Empty = the single
+    /// default domain — also what every pre-domain row means. It is part of the
+    /// source identity, so the same address from two operators stays two
+    /// sources on a single-interface box (M3 #34).
+    pub domain: String,
     pub health: SourceHealth,
     #[serde(skip)]
     pub last_check: Instant,
@@ -44,10 +49,17 @@ impl ChannelSource {
             name,
             url,
             priority,
+            domain: String::new(),
             health: SourceHealth::Healthy,
             last_check: Instant::now(),
             consecutive_failures: 0,
         }
+    }
+
+    /// Attach the operator/domain label (see [`Self::domain`]).
+    pub fn with_domain(mut self, domain: impl Into<String>) -> Self {
+        self.domain = domain.into();
+        self
     }
 
     pub fn mark_healthy(&mut self) {
