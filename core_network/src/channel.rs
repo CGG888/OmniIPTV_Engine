@@ -493,7 +493,14 @@ const PENDING_FRAMES_MAX: usize = 4096;
 
 /// How long a client gets to make progress on a handover backlog before the
 /// engine concludes it cannot drain it and fast-forwards it to the live edge.
-const CATCHUP_GRACE: Duration = Duration::from_secs(2);
+const CATCHUP_GRACE: Duration = Duration::from_secs(1);
+
+/// After a fast-forward, leave the client alone for this long: the field player
+/// stalled on the jump itself, and jumping every grace window turned one
+/// discontinuity into a permanent slideshow. One jump, then a long cooldown —
+/// if the client still cannot keep up, its queue is bounded by
+/// [`PENDING_FRAMES_MAX`] and nothing else is thrown at it.
+const CATCHUP_COOLDOWN: Duration = Duration::from_secs(10);
 
 /// The client must clear at least this fraction of its backlog peak within
 /// [`CATCHUP_GRACE`], otherwise it is judged unable to catch up.
@@ -1206,6 +1213,11 @@ struct Subscriber {
     /// High-water mark of `pending` since `pending_since`, so "no progress at
     /// all" can be told apart from "draining slowly".
     pending_peak: usize,
+    /// Frames successfully written to this client (drain-rate diagnostic).
+    frames_sent: u64,
+    /// Until this instant the catch-up watchdog stays quiet (see
+    /// [`CATCHUP_COOLDOWN`]): one fast-forward per cooldown, not one per grace.
+    catchup_cooldown_until: Option<Instant>,
 }
 
 /// What happened to one frame handed to [`Subscriber::write_frame`].
@@ -1264,6 +1276,7 @@ impl Subscriber {
             return match err {
                 None => {
                     self.last_success = now;
+                    self.frames_sent = self.frames_sent.saturating_add(1);
                     WriteOutcome::Written
                 }
                 Some(e) => match e.kind() {
@@ -1305,6 +1318,7 @@ impl Subscriber {
             return WriteOutcome::Dead;
         }
         self.last_success = now;
+        self.frames_sent = self.frames_sent.saturating_add(1);
         WriteOutcome::Written
     }
 
@@ -1340,7 +1354,9 @@ impl Subscriber {
     fn drain_pending(&mut self, now: Instant, zombie_after: Duration) -> bool {
         while let Some((stamp, bytes)) = self.pending.pop_front() {
             match self.write_frame(&bytes, now, zombie_after) {
-                WriteOutcome::Written => {}
+                WriteOutcome::Written => {
+                    // `write_frame` already counted it (both paths share it).
+                }
                 WriteOutcome::Dropped => {
                     // Still alive, socket full: put it back at the head and stop.
                     self.pending.push_front((stamp, bytes));
@@ -1452,6 +1468,15 @@ pub struct SubscriberInfo {
     pub connected_secs: u64,
     /// Seconds since a frame was last successfully written to this client.
     pub idle_secs: u64,
+    /// Frames this client is still owed (its socket would not take them yet).
+    /// Rising depth means the client is draining slower than the stream — the
+    /// answer to "is the player too slow or is the line losing packets?".
+    pub pending_frames: usize,
+    /// Frames successfully written to this client since it attached. Sample it
+    /// twice to get the client's real drain rate.
+    pub frames_sent: u64,
+    /// Frames dropped for this client (backlog overflow / catch-up cut).
+    pub pending_drops: u64,
 }
 
 /// Diagnostics view of one active (or draining) multicast channel.
@@ -1714,6 +1739,9 @@ impl ChannelRegistry {
                         peer: s.peer,
                         connected_secs: now.duration_since(s.attached_at).as_secs(),
                         idle_secs: now.duration_since(s.last_success).as_secs(),
+                        pending_frames: s.pending.len(),
+                        frames_sent: s.frames_sent,
+                        pending_drops: s.pending_dropped,
                     })
                     .collect(),
                 packets_total: st.packets_total,
@@ -1773,6 +1801,9 @@ impl ChannelRegistry {
                     peer: p.peer,
                     connected_secs: now.duration_since(p.since).as_secs(),
                     idle_secs: 0,
+                    pending_frames: 0,
+                    frames_sent: 0,
+                    pending_drops: 0,
                 }],
                 packets_total: 0,
                 bytes_total: 0,
@@ -2041,6 +2072,8 @@ impl ChannelRegistry {
                 pending_stalls: 0,
                 pending_since: None,
                 pending_peak: 0,
+                frames_sent: 0,
+                catchup_cooldown_until: None,
             });
             if direct {
                 info!(
@@ -2973,21 +3006,29 @@ fn channel_rx_loop_inner(channel: &Arc<Channel>) {
                             .saturating_add(sub.pending_dropped - pending_before);
                         pending_stalls_batch = pending_stalls_batch
                             .saturating_add(sub.pending_stalls - stalls_before);
-                        // Catch-up watchdog (see [`CATCHUP_GRACE`]): the field's
-                        // player drained ~500 fps against a ~900-1260 fps stream,
-                        // so the handover backlog never emptied — the engine kept
-                        // dropping for it and the picture stayed stalled. A client
-                        // that shows no progress within the grace window gets the
-                        // live edge instead (a short, decodable jump).
+                        // Catch-up watchdog (see [`CATCHUP_GRACE`], [`CATCHUP_COOLDOWN`]):
+                        // when the burst stops short of the live edge (this
+                        // operator: always), the handover has ~1000 frames to make
+                        // up, and a player that cannot hold that never drains it —
+                        // the queue grows to its ceiling and the picture stalls. A
+                        // client that shows no progress within the grace window is
+                        // fast-forwarded to the live edge **once**; the cooldown
+                        // then keeps the engine from turning one discontinuity into
+                        // a slideshow of them.
                         if sub.pending.is_empty() {
                             sub.pending_since = None;
                             sub.pending_peak = 0;
+                            sub.catchup_cooldown_until = None;
                         } else {
                             if sub.pending.len() > sub.pending_peak {
                                 sub.pending_peak = sub.pending.len();
                             }
                             let since = *sub.pending_since.get_or_insert(now);
-                            if now.duration_since(since) >= CATCHUP_GRACE {
+                            let cooling = sub
+                                .catchup_cooldown_until
+                                .map(|t| now < t)
+                                .unwrap_or(false);
+                            if !cooling && now.duration_since(since) >= CATCHUP_GRACE {
                                 let draining = sub.pending.len() * CATCHUP_PROGRESS_DEN
                                     < sub.pending_peak * CATCHUP_PROGRESS_NUM;
                                 if !draining {
@@ -3004,19 +3045,22 @@ fn channel_rx_loop_inner(channel: &Arc<Channel>) {
                                             pending_dropped_batch.saturating_add(cut as u64);
                                         warn!(
                                             "subscriber #{}: client did not absorb the catch-up \
-                                             ({} frames left of a {} peak after {} s) — jumping to \
-                                             the live edge: skipped {} frames (≈{} ms, from seq \
-                                             {:?}), keeping {} frames; it now plays ~0.4 s behind \
-                                             live instead of stalling on a backlog it cannot drain",
+                                             ({} frames left of a {} peak within {} ms, sent {} \
+                                             frames so far) — jumping to the live edge once: skipped \
+                                             {} frames (≈{} ms, from seq {:?}), keeping {}; the next \
+                                             jump is at least {} s away",
                                             sub.id,
                                             sub.pending.len(),
                                             sub.pending_peak,
-                                            CATCHUP_GRACE.as_secs(),
+                                            CATCHUP_GRACE.as_millis(),
+                                            sub.frames_sent,
                                             cut,
                                             ms,
                                             first_seq,
-                                            sub.pending.len()
+                                            sub.pending.len(),
+                                            CATCHUP_COOLDOWN.as_secs()
                                         );
+                                        sub.catchup_cooldown_until = Some(now + CATCHUP_COOLDOWN);
                                     }
                                 }
                                 sub.pending_since = Some(now);

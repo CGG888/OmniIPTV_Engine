@@ -353,6 +353,13 @@ pub(crate) async fn build_diag(state: &Arc<AppState>) -> Value {
                             "peer": s.peer.to_string(),
                             "connected_secs": s.connected_secs,
                             "idle_secs": s.idle_secs,
+                            // Client-side health, so "who is slow?" is answerable
+                            // from the panel: a *rising* `pending_frames` means the
+                            // player drains slower than the stream arrives, and
+                            // `frames_sent` sampled twice gives its drain rate.
+                            "pending_frames": s.pending_frames,
+                            "frames_sent": s.frames_sent,
+                            "pending_drops": s.pending_drops,
                         })
                     })
                     .collect::<Vec<_>>(),

@@ -239,6 +239,11 @@
       html += '<div class="subs" style="padding-left:12px"><span class="peer">' + esc(s.peer) +
         "</span> · 接入 " + fmtDur(s.connected_secs) +
         (s.idle_secs > 3 ? " · 空闲 " + fmtDur(s.idle_secs) : "") +
+        // Client-side health: a rising queue means this player drains slower
+        // than the stream arrives (its own problem, not the line's).
+        (s.pending_frames ? " · 待发 " + s.pending_frames + " 帧" : "") +
+        (s.frames_sent != null ? " · 已发 " + s.frames_sent + " 帧" : "") +
+        (s.pending_drops ? " · 丢弃 " + s.pending_drops + " 帧" : "") +
         ' <button class="kickOne" type="button" data-ip="' + esc(ch.multicast_ip) +
         '" data-port="' + esc(String(ch.port)) + '" data-peer="' + esc(s.peer) +
         '" style="margin-left:6px;padding:1px 8px;font-size:11px;color:#fecaca;background:#7f1d1d;border:1px solid #991b1b;border-radius:6px;cursor:pointer">断开</button></div>';
