@@ -476,26 +476,15 @@ fn handle_rtp_subscribe(
                     server,
                     sess.local_port()
                 );
-                // Make the viewer visible on /status *now*: the multicast is not
-                // joined yet, so without this row the panel showed nothing for
-                // the whole burst and the FCC phase was invisible.
+                // Make the viewer visible on /status *now*: the burst has not
+                // delivered anything yet, so without this row the panel showed
+                // nothing for the whole burst (see `FccPending`).
                 registry.mark_fcc_pending(&key, peer_addr);
-                // No pipe yet: the multicast is not joined until the burst ends.
-                let (outcome, sess) = fcc_prelude(
-                    sess,
-                    multicast_ip,
-                    port,
-                    None,
-                    client.as_raw_fd(),
-                    &peer,
-                    &registry,
-                    &key,
-                );
-                if outcome == FccOutcome::ClientGone {
-                    registry.clear_fcc_pending(&key);
-                    info!("stream {}:{} client {} left during FCC", multicast_ip, port, peer);
-                    return Ok(());
-                }
+                // The burst is **not** played here: the multicast is joined
+                // first (in "hold" mode) so the handover has live sequence
+                // numbers to rendezvous with while the burst catches up. See
+                // `channel::Handover` for why joining after the burst can only
+                // ever produce a ~0.4 s hole.
                 fcc_session = Some(sess);
             }
             Err(e) => warn!(
@@ -512,12 +501,24 @@ fn handle_rtp_subscribe(
     // consumes/closes the fd on every outcome; a dup failure only loses that
     // optimization — the shared pipe fan-out still works.
     let dup_fd = unsafe { libc::dup(client.as_raw_fd()) };
-    let subscription = if dup_fd >= 0 {
-        let duped = unsafe { OwnedFd::from_raw_fd(dup_fd) };
-        registry.subscribe_direct(&key, peer_addr, duped)
+    let duped = if dup_fd >= 0 {
+        Some(unsafe { OwnedFd::from_raw_fd(dup_fd) })
     } else {
-        registry.subscribe(&key, peer_addr)
+        None
     };
+    // With `?fcc=` the join happens **before** the burst plays: the handover
+    // rendezvous needs the multicast's live sequence numbers while the burst is
+    // still catching up, and the subscriber is created in "hold" mode so not one
+    // multicast frame reaches the client before the burst has caught up with it.
+    let subscription = if fcc_session.is_some() {
+        registry.subscribe_direct_hold(&key, peer_addr, duped)
+    } else {
+        match duped {
+            Some(fd) => registry.subscribe_direct(&key, peer_addr, fd),
+            None => registry.subscribe(&key, peer_addr),
+        }
+    };
+    let handover = subscription.as_ref().ok().and_then(|s| s.handover());
     let subscription = match subscription {
         Ok(sub) => sub,
         Err(e) => {
@@ -550,78 +551,89 @@ fn handle_rtp_subscribe(
         let _ = client.flush();
     }
 
-    // --- FCC handover: hide the join latency behind the unicast tail ---------
-    // The burst ends at (about) the live edge, so the multicast that starts after
-    // the join is at the same content position: what the viewer would lose is not
-    // the player's buffer (that keeps playing) but the **IGMP join latency**
-    // (~100–300 ms) if we stopped the unicast the moment we decided to switch.
-    // So keep feeding from the FCC socket until the multicast has actually
-    // delivered its first frame, then arm the subscriber. The rx thread drops
-    // the multicast frames that arrive before arming (a direct subscriber is
-    // held back until `mark_direct_ready`), which is exactly what we want: the
-    // client continues on live content without a gap.
-    if let Some(sess) = &fcc_session {
-        let before = registry.packets_total(&key);
-        let overlap_deadline = Instant::now() + Duration::from_millis(600);
-        let mut tail_buf = vec![0u8; 2048];
-        let mut fcc_fd = [libc::pollfd {
-            fd: sess.fd(),
-            events: libc::POLLIN,
-            revents: 0,
-        }];
-        while Instant::now() < overlap_deadline && registry.packets_total(&key) <= before {
-            if sess.state() != fcc::State::UnicastActive {
-                break; // nothing left to forward
-            }
-            let pr = unsafe { libc::poll(fcc_fd.as_mut_ptr(), 1, 50) };
-            if pr <= 0 {
-                continue;
-            }
-            match sess.recv_from(&mut tail_buf) {
-                Ok((n, src)) => {
-                    let same_source = match src.ip() {
-                        std::net::IpAddr::V4(v4) => sess.accepts_media_from(v4),
-                        _ => false,
-                    };
-                    if same_source {
-                        if let Some(payload) = crate::channel::fcc_media_payload(&tail_buf[..n]) {
-                            if write_client(client.as_raw_fd(), payload).is_err() {
-                                break;
-                            }
-                        }
-                    }
-                }
-                Err(e) if e.kind() == io::ErrorKind::WouldBlock => {}
-                Err(_) => break,
-            }
-        }
-        debug!(
-            "FCC {}:{} handover: multicast had data after {} ({} packets seen before)",
+    // Headers are on the wire: arm the single-viewer direct path if this
+    // subscriber got one (no-op under the shared pipe fan-out). With `?fcc=`
+    // this is safe *before* the burst because the subscriber is in "hold" mode:
+    // the rx thread keeps dropping multicast frames until the handover
+    // rendezvous, so no multicast byte can overtake the unicast burst.
+    subscription.mark_direct_ready();
+
+    // --- FCC: play the burst, then hand over on the sequence rendezvous ------
+    // The multicast is already joined (in "hold" mode). The burst plays until
+    // the unicast delivery progress reaches the multicast frame right after it
+    // (`channel::Handover`), at which point the held frames continue the
+    // client's stream with no gap and no duplicate. Every other exit — the
+    // server stops early, a rate collapse, the 3 s cap — falls back to a
+    // deadline handover and reports the residual hole in the summary line.
+    if let Some(sess) = fcc_session.take() {
+        let (outcome, sess) = fcc_prelude(
+            sess,
             multicast_ip,
             port,
-            before,
-            registry.packets_total(&key).saturating_sub(before)
+            None,
+            client.as_raw_fd(),
+            &peer,
+            &registry,
+            &key,
+            handover.as_ref(),
         );
+        if outcome == FccOutcome::ClientGone {
+            registry.clear_fcc_pending(&key);
+            info!("stream {}:{} client {} left during FCC", multicast_ip, port, peer);
+            return Ok(());
+        }
+        // The burst may have ended (server stopped / rate collapsed) before the
+        // rendezvous: keep feeding its tail until the multicast catches up.
+        let mut tail_packets = 0u64;
+        if let Some(h) = &handover {
+            tail_packets = fcc_handover_wait(&sess, h, client.as_raw_fd(), multicast_ip, port);
+        }
+        // Tell the operator's FCC server where we are: the reference sends the
+        // **first multicast sequence + 2** so the server can stop relaying at
+        // exactly that point (seqn 0 = "force" only when it is not observable).
+        if sess.should_terminate() {
+            let seqn = handover
+                .as_ref()
+                .and_then(|h| h.first())
+                .map(|s| s.seq.wrapping_add(2))
+                .unwrap_or(0);
+            sess.send_term(seqn);
+        }
+        if let Some(h) = &handover {
+            let term_seqn = h.first().map(|s| s.seq.wrapping_add(2)).unwrap_or(0);
+            if h.met() {
+                info!(
+                    "FCC {}:{} handover: SEAMLESS — the multicast frame right after the burst's last \
+                     one arrived while {} frames were held back ({} tail packets, term seqn {})",
+                    multicast_ip,
+                    port,
+                    h.held_drops(),
+                    tail_packets,
+                    term_seqn
+                );
+            } else {
+                let hole = h
+                    .switch_gap()
+                    .map(|(packets, ms)| format!("{} packets (~{} ms)", packets, ms))
+                    .unwrap_or_else(|| "unknown (no multicast frame seen)".to_string());
+                warn!(
+                    "FCC {}:{} handover: NOT seamless — the multicast was ahead by {} when the burst \
+                     stopped ({} tail packets, {} frames held, term seqn {}); the player loses that \
+                     hole (artifacts until the next I-frame)",
+                    multicast_ip,
+                    port,
+                    hole,
+                    tail_packets,
+                    h.held_drops(),
+                    term_seqn
+                );
+            }
+        }
     }
 
-    // Headers are on the wire: arm the single-viewer direct path if this
-    // subscriber got one (no-op under the shared pipe fan-out). The rx thread
-    // then hands frames straight to our socket; this thread only idles on the
-    // pipe (POLLIN/HUP) until a second viewer demotes us back to fan-out or
-    // the channel tears down.
-    subscription.mark_direct_ready();
     // The multicast is live now: drop the "FCC pending" row so the ordinary
     // channel row (with its own `fcc` phase) takes over.
     registry.clear_fcc_pending(&key);
-
-    // The multicast is flowing: now tell the operator's FCC server to stop. The
-    // sequence number is not observable here (the pipe carries already-stripped
-    // TS), so the termination uses seqn 0 — the protocol's "force" stop bit.
-    if let Some(sess) = &fcc_session {
-        if sess.should_terminate() {
-            sess.send_term(0);
-        }
-    }
 
     info!(
         "streaming {}:{} to client via shared channel (peer {})",
@@ -665,36 +677,46 @@ fn parse_fcc(query: Option<&str>) -> Option<SocketAddr> {
     None
 }
 
+/// How long the handover keeps the unicast tail alive while waiting for the
+/// multicast to become the continuation of the client's stream. The rendezvous
+/// normally fires during the burst itself; this window only covers a server that
+/// stops (or trickles) before the unicast has caught up.
+const HANDOVER_WAIT: Duration = Duration::from_millis(600);
+/// Consecutive quiet polls (40 ms each) after which the tail counts as exhausted
+/// — waiting longer would only delay the switch without feeding the player.
+const HANDOVER_SILENT_POLLS: u32 = 3;
+
 /// How the FCC unicast phase ended.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum FccOutcome {
-    /// Unicast phase over (switched, refused or timed out): splice multicast.
+enum FccOutcome {    /// Unicast phase over (switched, refused or timed out): splice multicast.
     Multicast,
     /// The player disconnected while the unicast burst was playing.
     ClientGone,
 }
 
-/// Run the FCC unicast phase, forwarding media to the client until the server
-/// says the multicast feed has caught up.
+/// Run the FCC unicast phase, forwarding media to the client until the
+/// multicast feed has caught up with it.
 ///
-/// The multicast join happened before this call, so the group is already
-/// flowing; while the unicast stream plays that data is **discarded** (the
-/// client must never see two interleaved streams). Discarding is a zero-copy
-/// `splice` to `/dev/null` for the shared-pipe path, and a no-op for a
-/// single-viewer subscription because the rx thread holds its frames back until
-/// `mark_direct_ready` — which the caller only calls once this returns.
+/// The multicast join happened before this call, in **hold** mode: the rx thread
+/// is already receiving the group but drops every frame until the rendezvous, so
+/// nothing from the two streams can interleave at the client. While the burst
+/// plays, each forwarded frame publishes its RTP sequence to `handover`; the rx
+/// thread arms the subscriber the moment a multicast frame turns out to be the
+/// exact continuation of that progress, and this function then stops the unicast
+/// immediately — that is the seamless switch (see [`crate::channel::Handover`]).
 fn fcc_prelude(
     mut sess: fcc::Session,
     mcast_ip: Ipv4Addr,
     mcast_port: u16,
     // Receive end of the channel's subscription pipe when the multicast has
     // already been joined (only then is there anything to discard). The FCC path
-    // joins *after* the burst, so it passes `None`.
+    // holds frames inside the rx thread instead, so it passes `None`.
     pipe_r: Option<libc::c_int>,
     tcp_fd: libc::c_int,
     peer: &str,
     registry: &Arc<ChannelRegistry>,
     key: &ChannelKey,
+    handover: Option<&Arc<crate::channel::Handover>>,
 ) -> (FccOutcome, fcc::Session) {
     // Publish the phase for /status: this is what makes the "stream format" of a
     // channel visibly change (FCC 单播起播 → 已切组播) while it keeps playing.
@@ -729,6 +751,9 @@ fn fcc_prelude(
     /// Why the unicast phase ended (for the summary line).
     let mut end_reason = "phase deadline";
     let mut outcome = FccOutcome::Multicast;
+    /// Set the moment the rx thread reports the multicast frame that continues
+    /// the burst's progress (the seamless switch point).
+    let mut handover_armed = false;
 
     loop {
         let now = Instant::now();
@@ -949,6 +974,20 @@ fn fcc_prelude(
                             break;
                         }
                     }
+                    // Publish the delivered progress for the handover rendezvous.
+                    // The rx thread compares every multicast frame against it and
+                    // arms the subscriber on the exact continuation frame.
+                    if let Some(h) = handover {
+                        if let Some(stamp) = crate::channel::RtpStamp::parse(&buf[..n]) {
+                            h.set_delivered(stamp);
+                            if h.armed() {
+                                // The multicast is already at the next frame:
+                                // stop the burst at once, the tail is a duplicate
+                                // of what the multicast will deliver.
+                                handover_armed = true;
+                            }
+                        }
+                    }
                     // Media is flowing: the remaining wait is for the sync
                     // notification (bounded), not for the request/media phases.
                     deadline = sync_deadline;
@@ -976,6 +1015,20 @@ fn fcc_prelude(
         }
 
         if outcome == FccOutcome::ClientGone {
+            break;
+        }
+        // The rendezvous fired: the multicast is at the frame right after the
+        // last one the client got. Feeding more unicast now would duplicate it.
+        if handover_armed {
+            end_reason = "handover rendezvous";
+            info!(
+                "FCC {}:{} unicast caught up with the multicast after {:?} ({} packets) — \
+                 switching on the sequence rendezvous",
+                mcast_ip,
+                mcast_port,
+                started.elapsed(),
+                sess.unicast_packets
+            );
             break;
         }
         // The datagram loop breaks out on a switch; leave the outer loop too.
@@ -1102,9 +1155,100 @@ fn fcc_prelude(
     (outcome, sess)
 }
 
+/// Keep the unicast tail flowing until the multicast rendezvous (or give up).
+///
+/// The burst normally ends on the rendezvous itself. It can also end first: the
+/// operator's server stops (or trickles below the stream rate) before the
+/// unicast has caught up — in the field that is the common case when the server
+/// never sends the FMT 4 sync notification. Continuing to forward the tail keeps
+/// the picture alive (it is still real content, just slightly stale) while the
+/// multicast advances towards the burst's progress; the moment it becomes the
+/// continuation frame the rx thread arms the subscriber and this returns.
+///
+/// If the deadline expires the handover cannot be seamless: the residual hole is
+/// `handover.gap()` and the caller logs it. Returns the number of tail frames
+/// forwarded.
+fn fcc_handover_wait(
+    sess: &fcc::Session,
+    handover: &Arc<crate::channel::Handover>,
+    tcp_fd: libc::c_int,
+    mcast_ip: Ipv4Addr,
+    mcast_port: u16,
+) -> u64 {
+    if handover.armed() {
+        return 0;
+    }
+    let deadline = Instant::now() + HANDOVER_WAIT;
+    let mut buf = vec![0u8; 2048];
+    let mut fds = [libc::pollfd {
+        fd: sess.fd(),
+        events: libc::POLLIN,
+        revents: 0,
+    }];
+    let mut tail_packets = 0u64;
+    let mut silent_polls = 0u32;
+    while Instant::now() < deadline {
+        if handover.armed() {
+            return tail_packets;
+        }
+        if sess.state() != fcc::State::UnicastActive && silent_polls > 0 {
+            break; // nothing left to forward
+        }
+        let pr = unsafe { libc::poll(fds.as_mut_ptr(), 1, 40) };
+        if pr <= 0 {
+            silent_polls += 1;
+            // The tail is what keeps the picture alive; once the server is
+            // quiet there is nothing to gain by waiting further.
+            if silent_polls >= HANDOVER_SILENT_POLLS {
+                break;
+            }
+            continue;
+        }
+        silent_polls = 0;
+        match sess.recv_from(&mut buf) {
+            Ok((n, src)) => {
+                let same_source = match src.ip() {
+                    std::net::IpAddr::V4(v4) => sess.accepts_media_from(v4),
+                    _ => false,
+                };
+                if !same_source {
+                    continue;
+                }
+                if let Some(payload) = crate::channel::fcc_media_payload(&buf[..n]) {
+                    if write_client(tcp_fd, payload).is_err() {
+                        break;
+                    }
+                    tail_packets += 1;
+                    if let Some(stamp) = crate::channel::RtpStamp::parse(&buf[..n]) {
+                        handover.set_delivered(stamp);
+                    }
+                }
+            }
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock => {}
+            Err(_) => break,
+        }
+    }
+    if !handover.armed() {
+        // Deadline: the multicast never became the continuation of the burst.
+        // Measure the hole **now** (the rx thread keeps advancing its own
+        // progress, so reading it later would overstate it), then release the
+        // subscriber anyway — the alternative is a frozen picture — and let the
+        // caller report the hole.
+        let hole = handover
+            .switch_gap()
+            .map(|(packets, ms)| format!("{} packets (~{} ms)", packets, ms))
+            .unwrap_or_else(|| "unknown".to_string());
+        handover.force_arm();
+        info!(
+            "FCC {}:{} handover deadline after {:?}: releasing the subscriber with a residual gap of {}",
+            mcast_ip, mcast_port, HANDOVER_WAIT, hole
+        );
+    }
+    tail_packets
+}
+
 /// EOF probe on the client socket (see [`splice_pipe_to_tcp`]).
-fn client_gone(tcp_fd: libc::c_int) -> bool {
-    let mut probe = [0u8; 256];
+fn client_gone(tcp_fd: libc::c_int) -> bool {    let mut probe = [0u8; 256];
     let pr = unsafe {
         libc::recv(
             tcp_fd,

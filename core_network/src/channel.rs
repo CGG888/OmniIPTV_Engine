@@ -36,7 +36,7 @@ use std::net::{Ipv4Addr, SocketAddr};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::ptr;
 use omni_compat::AtomicU64;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, Weak};
 use std::time::{Duration, Instant};
 use tracing::{debug, info, warn};
@@ -225,6 +225,175 @@ pub fn rtp_seq_is_late(last: u16, seq: u16) -> bool {
     (seq.wrapping_sub(last) as i16) <= 0
 }
 
+/// RTP sequence + timestamp of a media datagram (RTP mode only).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RtpStamp {
+    pub seq: u16,
+    /// 90 kHz media clock (`rtp_ts`), the only cross-check that still works when
+    /// the operator's FCC relay re-stamps sequence numbers.
+    pub ts: u32,
+}
+
+impl RtpStamp {
+    /// Read the RTP header of `data` (`None` when it is not RTP v2).
+    pub fn parse(data: &[u8]) -> Option<Self> {
+        if data.len() < 12 || (data[0] & 0xC0) != 0x80 {
+            return None;
+        }
+        Some(Self {
+            seq: u16::from_be_bytes([data[2], data[3]]),
+            ts: u32::from_be_bytes([data[4], data[5], data[6], data[7]]),
+        })
+    }
+}
+
+/// Rendezvous between an FCC unicast burst and the multicast it hands over to.
+///
+/// The operator's FCC server replays **the same stream** over unicast, starting
+/// somewhere in the past and running faster than real time, so the unicast RTP
+/// sequence numbers live in the same space as the multicast's: the burst
+/// eventually catches up with the live edge. Switching at an arbitrary moment —
+/// what this engine used to do — therefore *skips* every multicast packet that
+/// arrived between the last unicast packet and the completion of the IGMP join:
+/// a hole worth ~0.4 s in the field log, which the decoder shows as 花屏 plus a
+/// visible 顿挫.
+///
+/// The reference implementation (`rtp2httpd/fcc.c`) instead waits until the
+/// unicast delivery progress reaches `mcast_first_seq + 2` and only then flushes
+/// the multicast packets it buffered meanwhile. We reach the same rendezvous
+/// without buffering anything: the session publishes the sequence it has
+/// delivered, the rx thread **drops** multicast frames while they are still
+/// ahead of that progress, and the first frame that is no longer ahead is the
+/// exact continuation of the client's stream (`d == 1`), so the handover is
+/// seamless — no gap, no duplicate, no continuity-counter break.
+#[derive(Debug, Default)]
+pub struct Handover {
+    /// Last sequence the unicast side delivered, +1 (0 = nothing yet). The +1
+    /// bias is what lets 0 mean "unset" without stealing a legal sequence.
+    delivered: AtomicU32,
+    /// Timestamp published together with `delivered` (valid once it is non-zero).
+    delivered_ts: AtomicU32,
+    /// First multicast frame seen after the join, +1 (diagnostics).
+    first_seq: AtomicU32,
+    first_ts: AtomicU32,
+    /// Latest multicast frame seen, +1 — the multicast's live progress, used to
+    /// measure the residual hole when the rendezvous is missed.
+    last_seq: AtomicU32,
+    last_ts: AtomicU32,
+    /// Set by the rx thread on the rendezvous (or by the session on the
+    /// fallback deadline): from here on the subscriber takes multicast frames.
+    armed: AtomicBool,
+    /// Set **only** by a real rendezvous, never by the fallback — this is what
+    /// tells a seamless handover from a forced one.
+    met: AtomicBool,
+    /// Multicast frames dropped while waiting for the burst to catch up.
+    held_drops: AtomicU64,
+}
+
+impl Handover {
+    pub fn new() -> Arc<Self> {
+        Arc::new(Self::default())
+    }
+
+    fn delivered_raw(&self) -> Option<(u16, u32)> {
+        let raw = self.delivered.load(Ordering::Acquire);
+        if raw == 0 {
+            return None;
+        }
+        Some(((raw - 1) as u16, self.delivered_ts.load(Ordering::Relaxed)))
+    }
+
+    /// Publish the last unicast frame handed to the client (session side).
+    pub fn set_delivered(&self, stamp: RtpStamp) {
+        self.delivered_ts.store(stamp.ts, Ordering::Relaxed);
+        self.delivered
+            .store(stamp.seq as u32 + 1, Ordering::Release);
+    }
+
+    /// True once the multicast has taken over (rendezvous or fallback).
+    pub fn armed(&self) -> bool {
+        self.armed.load(Ordering::Acquire)
+    }
+
+    /// True only when the takeover was the arithmetic continuation of the burst
+    /// (no gap, no duplicate); false after a fallback.
+    pub fn met(&self) -> bool {
+        self.met.load(Ordering::Acquire)
+    }
+
+    /// Release the subscriber without a rendezvous (session-side deadline).
+    pub fn force_arm(&self) {
+        self.armed.store(true, Ordering::Release);
+    }
+
+    /// First multicast frame observed, if any (diagnostics).
+    pub fn first(&self) -> Option<RtpStamp> {
+        let raw = self.first_seq.load(Ordering::Acquire);
+        if raw == 0 {
+            return None;
+        }
+        Some(RtpStamp {
+            seq: (raw - 1) as u16,
+            ts: self.first_ts.load(Ordering::Relaxed),
+        })
+    }
+
+    pub fn held_drops(&self) -> u64 {
+        self.held_drops.load(Ordering::Relaxed)
+    }
+
+    /// How far the multicast's live progress is ahead of what the burst has
+    /// delivered, in RTP packets and in media milliseconds. Read *before* the
+    /// fallback release: that difference is the hole the player is about to see.
+    pub fn switch_gap(&self) -> Option<(i32, i32)> {
+        let (target, target_ts) = self.delivered_raw()?;
+        let raw = self.last_seq.load(Ordering::Acquire);
+        if raw == 0 {
+            return None;
+        }
+        let ahead = (raw - 1) as u16;
+        let seq_gap = ahead.wrapping_sub(target) as i16 as i32;
+        let ts_gap = self.last_ts.load(Ordering::Relaxed).wrapping_sub(target_ts) as i32;
+        Some((seq_gap, ts_gap / 90))
+    }
+
+    /// Multicast side: feed one frame; `true` = it continues the client's
+    /// stream (the caller forwards it), `false` = still ahead of the burst.
+    fn observe(&self, stamp: RtpStamp) -> bool {
+        if self.first_seq.load(Ordering::Relaxed) == 0 {
+            self.first_ts.store(stamp.ts, Ordering::Relaxed);
+            let _ = self.first_seq.compare_exchange(
+                0,
+                stamp.seq as u32 + 1,
+                Ordering::Release,
+                Ordering::Relaxed,
+            );
+        }
+        self.last_ts.store(stamp.ts, Ordering::Relaxed);
+        self.last_seq.store(stamp.seq as u32 + 1, Ordering::Release);
+        match self.delivered_raw() {
+            // The burst has not delivered anything yet: nothing to rendezvous with.
+            None => false,
+            Some((target, _)) => {
+                // `d == 1` is the continuation frame. It is a *stable* state:
+                // once the burst has caught up, both feeds advance at the stream
+                // rate, so the difference stays at one frame until we switch.
+                if stamp.seq.wrapping_sub(target) == 1 {
+                    self.met.store(true, Ordering::Release);
+                    self.armed.store(true, Ordering::Release);
+                    true
+                } else {
+                    false
+                }
+            }
+        }
+    }
+
+    fn note_held_drop(&self) {
+        self.held_drops.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
 /// Does `payload` look like MPEG-TS? Mirrors what rtp2httpd checks before
 /// accepting a bare-TS datagram: 188-byte alignment plus the 0x47 sync byte at
 /// the start and at up to three successive packet boundaries.
@@ -381,6 +550,10 @@ struct Subscriber {
     /// Latched after the client's HTTP response headers are on the wire; the
     /// rx thread must not send before that or TS bytes would precede the 200.
     direct_ready: bool,
+    /// FCC handover rendezvous: while set, the rx thread holds multicast frames
+    /// back until the unicast burst has caught up with them (see [`Handover`]).
+    /// `None` for ordinary subscribers — the common case, zero extra cost.
+    hold: Option<Arc<Handover>>,
     /// Peer address of the connected client (diagnostics).
     peer: SocketAddr,
     /// Last time a frame was successfully written to this subscriber. Used to
@@ -453,6 +626,9 @@ pub struct Subscription {
     channel: Arc<Channel>,
     sub_id: u64,
     done: AtomicBool,
+    /// Set for a subscriber that must wait for the FCC rendezvous (see
+    /// [`Handover`]); shared with the rx thread.
+    handover: Option<Arc<Handover>>,
 }
 
 impl Subscription {
@@ -468,6 +644,12 @@ impl Subscription {
                 sub.direct_ready = true;
             }
         }
+    }
+
+    /// The FCC handover rendezvous for this subscriber, when it was created by
+    /// [`ChannelRegistry::subscribe_direct_hold`].
+    pub fn handover(&self) -> Option<Arc<Handover>> {
+        self.handover.clone()
     }
 }
 
@@ -831,7 +1013,7 @@ impl ChannelRegistry {
         key: &ChannelKey,
         peer: SocketAddr,
     ) -> io::Result<Subscription> {
-        self.subscribe_impl(key, peer, None)
+        self.subscribe_impl(key, peer, None, None)
     }
 
     /// Like [`subscribe`], but the caller hands over a duplicated copy of its
@@ -846,7 +1028,21 @@ impl ChannelRegistry {
         peer: SocketAddr,
         direct_fd: OwnedFd,
     ) -> io::Result<Subscription> {
-        self.subscribe_impl(key, peer, Some(direct_fd))
+        self.subscribe_impl(key, peer, Some(direct_fd), None)
+    }
+
+    /// Subscribe **before** an FCC burst plays, joining the group early so the
+    /// rendezvous has live sequence numbers to compare against, while holding
+    /// every multicast frame back until the burst has caught up with it (see
+    /// [`Handover`]). Without the early join the switch can only happen after
+    /// the burst and therefore skips the join latency worth of content.
+    pub fn subscribe_direct_hold(
+        self: &Arc<Self>,
+        key: &ChannelKey,
+        peer: SocketAddr,
+        direct_fd: Option<OwnedFd>,
+    ) -> io::Result<Subscription> {
+        self.subscribe_impl(key, peer, direct_fd, Some(Handover::new()))
     }
 
     fn subscribe_impl(
@@ -854,6 +1050,7 @@ impl ChannelRegistry {
         key: &ChannelKey,
         peer: SocketAddr,
         offered_direct_fd: Option<OwnedFd>,
+        hold: Option<Arc<Handover>>,
     ) -> io::Result<Subscription> {
         // Admission control: refuse new subscriptions when at capacity so a
         // player scanning many channels cannot exhaust the process fd limit
@@ -1030,6 +1227,7 @@ impl ChannelRegistry {
                 direct,
                 direct_fd,
                 direct_ready: false,
+                hold: hold.clone(),
             });
             if direct {
                 info!(
@@ -1055,6 +1253,7 @@ impl ChannelRegistry {
                 channel,
                 sub_id,
                 done: AtomicBool::new(false),
+                handover: hold,
             });
         }
     }
@@ -1597,8 +1796,15 @@ fn channel_rx_loop_inner(channel: &Arc<Channel>) {
             // to the client re-orders/duplicates TS packets (visible as artefacts
             // and, worse, as a corrupted continuity counter); dropping it is what
             // every IPTV stack does. Counted so the loss is visible on /status.
+            // RTP sequence + timestamp of the frame about to be produced. The
+            // FCC rendezvous needs both: the sequence is what the handover
+            // compares against the unicast burst's progress, the timestamp is
+            // the cross-check that survives a relay that re-stamps sequences.
+            let mut stamp: Option<RtpStamp> = None;
             if mode == ChannelMode::Rtp {
-                let seq = u16::from_be_bytes([data[2], data[3]]);
+                let parsed = RtpStamp::parse(data);
+                let seq = parsed.map(|s| s.seq).unwrap_or_else(|| u16::from_be_bytes([data[2], data[3]]));
+                stamp = parsed;
                 if let Some(last) = last_rtp_seq {
                     if rtp_seq_is_late(last, seq) {
                         late_drops += 1;
@@ -1652,6 +1858,26 @@ fn channel_rx_loop_inner(channel: &Arc<Channel>) {
                 for sub in st.subscribers.iter_mut() {
                     if sub.dead {
                         continue;
+                    }
+                    // FCC handover rendezvous. While the client is still being
+                    // fed by the unicast burst, a multicast frame that is
+                    // *ahead* of the burst's delivery progress is content the
+                    // burst is about to deliver itself — forwarding it would
+                    // skip the difference (the field's 花屏 + 顿挫). Frames are
+                    // held until the progress reaches the frame right before
+                    // this one, which is the exact continuation of the client's
+                    // stream. Checked before the headers gate because a held
+                    // subscriber must stay silent even once its 200 is out.
+                    if let Some(h) = &sub.hold {
+                        if !h.armed() {
+                            if let Some(s) = stamp {
+                                h.observe(s);
+                            }
+                            if !h.armed() {
+                                h.note_held_drop();
+                                continue;
+                            }
+                        }
                     }
                     // Single-viewer fast path: hand the frame straight to the
                     // dup'd client socket (one non-blocking send) instead of
@@ -2363,9 +2589,74 @@ mod tests {
         assert!(!rtp_seq_is_late(0, 30000));
     }
 
+    /// RTP header parsing for the handover rendezvous.
     #[test]
-    fn fcc_media_payload_only_passes_ts() {
-        // RTP wrapping TS → the TS payload after the 12-byte header.
+    fn rtp_stamp_reads_sequence_and_timestamp() {
+        fn rtp_with(seq: u16, ts: u32) -> Vec<u8> {
+            let mut v = rtp_wrapped_ts(1);
+            v[2..4].copy_from_slice(&seq.to_be_bytes());
+            v[4..8].copy_from_slice(&ts.to_be_bytes());
+            v
+        }
+        let stamp = RtpStamp::parse(&rtp_with(4, 90_000)).expect("v2 RTP header");
+        assert_eq!(stamp.seq, 4);
+        assert_eq!(stamp.ts, 90_000);
+        // Bare TS / RTCP / short datagrams are not RTP: no stamp, no rendezvous.
+        assert!(RtpStamp::parse(&bare_ts(4)).is_none());
+        assert!(RtpStamp::parse(&[0x84, 205, 0, 2, 0, 0, 0, 0]).is_none());
+        assert!(RtpStamp::parse(&[]).is_none());
+    }
+
+    /// The handover only switches on the frame that is the **arithmetic
+    /// continuation** of the burst: anything the burst is about to deliver
+    /// itself must be held back, or the client sees the hole as 花屏.
+    #[test]
+    fn handover_arms_only_on_the_continuation_frame() {
+        let h = Handover::new();
+        // Nothing delivered yet: no rendezvous is possible.
+        assert!(!h.observe(RtpStamp { seq: 10, ts: 0 }));
+        assert!(!h.armed());
+
+        h.set_delivered(RtpStamp { seq: 100, ts: 90_000 });
+        // The multicast is still ahead (the burst has not caught up): held.
+        assert!(!h.observe(RtpStamp { seq: 180, ts: 162_000 }));
+        assert!(!h.observe(RtpStamp { seq: 101 + 1, ts: 91_800 + 1 }));
+        assert!(!h.armed());
+        // …and the exact continuation arms it.
+        assert!(h.observe(RtpStamp { seq: 101, ts: 90_900 }));
+        assert!(h.armed() && h.met());
+        // Once armed the rx thread stops consulting the rendezvous at all (the
+        // hold gate checks `armed()` first), so a repeated call is harmless: it
+        // still answers "this frame does not continue a burst that is over".
+        assert!(h.observe(RtpStamp { seq: 101, ts: 90_900 }));
+    }
+
+    /// Sequence numbers wrap at 16 bits; the rendezvous must survive the wrap.
+    #[test]
+    fn handover_survives_sequence_wraparound() {
+        let h = Handover::new();
+        h.set_delivered(RtpStamp { seq: 65_535, ts: 1_000 });
+        assert!(!h.observe(RtpStamp { seq: 5, ts: 2_000 }));
+        assert!(h.observe(RtpStamp { seq: 0, ts: 2_100 }));
+        assert!(h.armed() && h.met());
+    }
+
+    /// A missed rendezvous (the operator stopped before catching up) must be
+    /// reported with the size of the hole the player is about to see.
+    #[test]
+    fn handover_reports_the_residual_gap_when_forced() {
+        let h = Handover::new();
+        h.set_delivered(RtpStamp { seq: 1_000, ts: 900_000 });
+        // The multicast is 300 packets (~2.1 s) ahead and stays there.
+        assert!(!h.observe(RtpStamp { seq: 1_300, ts: 900_000 + 270_000 }));
+        assert_eq!(h.switch_gap(), Some((300, 3_000)));
+        h.force_arm();
+        assert!(h.armed());
+        assert!(!h.met(), "a deadline release is not a rendezvous");
+    }
+
+    #[test]
+    fn fcc_media_payload_only_passes_ts() {        // RTP wrapping TS → the TS payload after the 12-byte header.
         let pkt = rtp_wrapped_ts(4);
         let payload = fcc_media_payload(&pkt).expect("RTP+TS is media");
         assert_eq!(payload.len(), pkt.len() - 12);
