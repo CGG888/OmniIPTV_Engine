@@ -613,13 +613,13 @@ fn handle_rtp_subscribe(
                 );
             } else {
                 let hole = h
-                    .switch_gap()
-                    .map(|(packets, ms)| format!("{} packets (~{} ms)", packets, ms))
+                    .hole_packets()
+                    .map(|packets| format!("{} packets", packets))
                     .unwrap_or_else(|| "unknown (no multicast frame seen)".to_string());
                 warn!(
-                    "FCC {}:{} handover: NOT seamless — the multicast was ahead by {} when the burst \
-                     stopped ({} tail packets, {} frames held, term seqn {}); the player loses that \
-                     hole (artifacts until the next I-frame)",
+                    "FCC {}:{} handover: NOT seamless — the unicast never reached the buffered \
+                     content; the player loses {} ({} tail packets, {} frames held, term seqn {}); \
+                     it resumes at the next I-frame",
                     multicast_ip,
                     port,
                     hole,
@@ -678,13 +678,19 @@ fn parse_fcc(query: Option<&str>) -> Option<SocketAddr> {
 }
 
 /// How long the handover keeps the unicast tail alive while waiting for the
-/// multicast to become the continuation of the client's stream. The rendezvous
-/// normally fires during the burst itself; this window only covers a server that
-/// stops (or trickles) before the unicast has caught up.
-const HANDOVER_WAIT: Duration = Duration::from_millis(600);
+/// multicast to become the continuation of the client's stream.
+///
+/// The wait is only as long as the unicast needs to reach the **oldest buffered
+/// frame** (the reference implementation's frozen `mcast_first_seq`): in the field
+/// that was ~150 frames behind, and the trickle closes it in ~300 ms. A slower
+/// trickle or a deeper start needs more, and the client is being fed the whole
+/// time, so the window is generous — the alternative (giving up early) is exactly
+/// the 花屏 this exists to prevent.
+const HANDOVER_WAIT: Duration = Duration::from_millis(3000);
 /// Consecutive quiet polls (40 ms each) after which the tail counts as exhausted
 /// — waiting longer would only delay the switch without feeding the player.
-const HANDOVER_SILENT_POLLS: u32 = 3;
+/// The field's trickle pauses in bursts, so this is deliberately a few hundred ms.
+const HANDOVER_SILENT_POLLS: u32 = 12;
 
 /// How the FCC unicast phase ended.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -978,6 +984,10 @@ fn fcc_prelude(
                     // The rx thread compares every multicast frame against it and
                     // arms the subscriber on the exact continuation frame.
                     if let Some(h) = handover {
+                        // PSI travels on both feeds: remember what the burst
+                        // carries, so a handover that lands mid-PSI-interval can
+                        // still start the client with a program map.
+                        h.note_psi(payload);
                         if let Some(stamp) = crate::channel::RtpStamp::parse(&buf[..n]) {
                             h.set_delivered(stamp);
                             if h.armed() {
@@ -1236,6 +1246,7 @@ fn fcc_handover_wait(
                         break;
                     }
                     tail_packets += 1;
+                    handover.note_psi(payload);
                     if let Some(stamp) = crate::channel::RtpStamp::parse(&buf[..n]) {
                         handover.set_delivered(stamp);
                     }
@@ -1252,13 +1263,13 @@ fn fcc_handover_wait(
         // subscriber anyway — the alternative is a frozen picture — and let the
         // caller report the hole.
         let hole = handover
-            .switch_gap()
-            .map(|(packets, ms)| format!("{} packets (~{} ms)", packets, ms))
+            .hole_packets()
+            .map(|packets| format!("{} packets", packets))
             .unwrap_or_else(|| "unknown".to_string());
         handover.force_arm();
         info!(
-            "FCC {}:{} handover deadline after {:?}: releasing the subscriber with a residual gap of {} \
-             (the buffered frames still close whatever part of it they cover)",
+            "FCC {}:{} handover deadline after {:?}: releasing the subscriber with a residual hole of {} \
+             (whatever the buffered frames do not cover)",
             mcast_ip, mcast_port, HANDOVER_WAIT, hole
         );
     }

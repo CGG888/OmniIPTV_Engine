@@ -263,17 +263,163 @@ enum Observe {
 
 /// Multicast frames buffered for a handover (per held subscriber).
 ///
-/// The rendezvous alone is not enough: the operator stops the burst **at** the
-/// catch-up point, so the frame that would complete the rendezvous can be the
-/// very last one the server sends and the window is a single frame wide (the e2e
-/// harness reproduces this: `d == 1` existed for ~3.5 ms and was missed). The
-/// reference implementation solves it with its `pending_list`: it triggers early
-/// and then replays the multicast frames the unicast never delivered. We do the
-/// same with a bounded ring of the most recent frames, flushed in sequence order
-/// at release. 320 frames ≈ 420 KB at 1316 B/frame ≈ 340 ms of a 9 Mbps stream —
-/// enough to cover a join latency plus the burst-end detection, and only ever
-/// allocated for the (one) viewer waiting on a handover.
-const HOLD_QUEUE_FRAMES: usize = 320;
+/// The rendezvous alone is not enough, for two field-proven reasons:
+///
+/// 1. the operator stops the burst **before** it reaches live (measured: 1.2 s of
+///    burst at 1.5× real time leaves the unicast ~1.3 s behind live, then it
+///    trickles at ~0.4×), so a "the multicast frame equals what we delivered + 1"
+///    test can never fire — the reference implementation instead compares against
+///    the **join-time** multicast position and flushes what it buffered since;
+/// 2. the window is a single frame wide when the server does stop on the exact
+///    catch-up frame (measured 3.5 ms in the e2e range).
+///
+/// So the subscriber's frames are buffered while the burst runs, and the handover
+/// starts as soon as the unicast has caught up with the **oldest frame still
+/// buffered** — the flush then continues the client's stream exactly.
+///
+/// How big the buffer has to be is set by the field: the unicast sits ~1.3 s and
+/// **falling further** behind live (the trickle is slower than the stream), so
+/// the oldest frame we must still hold is ~1.3 s of content ≈ 1150 frames. 2048
+/// frames ≈ 2.7 MB covers that with margin, and it is a **transient** cost: the
+/// queue only exists while a viewer waits for its FCC handover, and it is
+/// released the moment the switch happens. If the unicast ends up even further
+/// behind, the queue slides and the arm rule degrades gracefully into "wait until
+/// the unicast reaches the oldest frame we still hold".
+const HOLD_QUEUE_FRAMES: usize = 2048;
+
+/// What a TS packet carries, as far as the handover cares.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PsiKind {
+    Pat,
+    Pmt,
+}
+
+/// One TS packet's PSI identity, or `None`.
+///
+/// A PSI section always starts a TS packet (`payload_unit_start`), so the check
+/// is cheap and never has to reassemble a section: PID 0 with `table_id 0x00` is
+/// the PAT, the program's PMT PID with `table_id 0x02` is the PMT. The pointer
+/// field and an adaptation field (both legal) are skipped.
+fn psi_kind(pkt: &[u8], pmt_pid: Option<u16>) -> Option<PsiKind> {
+    if pkt.len() < TS_PACKET_SIZE || pkt[0] != TS_SYNC_BYTE {
+        return None;
+    }
+    let pid = ((pkt[1] as u16 & 0x1F) << 8) | pkt[2] as u16;
+    if pkt[1] & 0x40 == 0 {
+        return None; // not the start of a section
+    }
+    let afc = (pkt[3] >> 4) & 0x03;
+    if afc == 0 || afc == 2 {
+        return None; // no payload
+    }
+    let mut off = 4usize;
+    if afc == 3 {
+        off += 1 + pkt[4] as usize; // adaptation_field_length + the field
+    }
+    if off >= TS_PACKET_SIZE {
+        return None;
+    }
+    let table_off = off + 1 + pkt[off] as usize; // pointer_field + pointer
+    if table_off >= TS_PACKET_SIZE {
+        return None;
+    }
+    match (pid, pkt[table_off]) {
+        (0x0000, 0x00) => Some(PsiKind::Pat),
+        (0x0002..=0x1FFE, 0x02) => {
+            // Prefer the PID the PAT named; before a PAT has been seen, any
+            // non-reserved PID carrying a PMT table counts (a stream that
+            // starts mid-PSI must still produce a cache).
+            if pmt_pid.is_none() || pmt_pid == Some(pid) {
+                Some(PsiKind::Pmt)
+            } else {
+                None
+            }
+        }
+        _ => None,
+    }
+}
+
+/// The PAT/PMT of the stream being handed over, so the first multicast frames
+/// the client sees can carry the program map.
+///
+/// Why this is not redundant with the burst: the switch point is chosen by RTP
+/// sequence, so it can land in the middle of a PSI interval. A player that
+/// already holds the PMT does not care, but one that just reset (or a mid-stream
+/// join) would sit on undecodable packets until the next PAT arrives. The
+/// reference implementation solves the same problem by collecting the first
+/// `RTP_REORDER_INIT_COLLECT` packets; we solve it by remembering the last
+/// PAT/PMT seen on **either** feed and, when the handover window does not
+/// contain one, writing them just before the resumed stream.
+///
+/// The continuity counter of an injected packet is set to "the next one after
+/// the last PSI the client saw", so the decoder accepts it as fresh. If the real
+/// PAT then arrives with the same counter it is seen as a duplicate and dropped —
+/// harmless for PSI, and much cheaper than waiting for the next interval.
+#[derive(Debug, Default)]
+pub struct PsiCache {
+    pat: Option<(Vec<u8>, u8)>,
+    pmt: Option<(Vec<u8>, u8)>,
+    pmt_pid: Option<u16>,
+}
+
+impl PsiCache {
+    /// Record any PAT/PMT inside one forwarded frame (RTP-stripped TS).
+    fn observe(&mut self, payload: &[u8]) {
+        let mut off = 0usize;
+        while off + TS_PACKET_SIZE <= payload.len() {
+            let pkt = &payload[off..off + TS_PACKET_SIZE];
+            match psi_kind(pkt, self.pmt_pid) {
+                Some(PsiKind::Pat) => {
+                    if self.pmt_pid.is_none() {
+                        self.pmt_pid = pat_pmt_pid(pkt);
+                    }
+                    self.pat = Some((pkt.to_vec(), pkt[3] & 0x0F));
+                }
+                Some(PsiKind::Pmt) => self.pmt = Some((pkt.to_vec(), pkt[3] & 0x0F)),
+                None => {}
+            }
+            off += TS_PACKET_SIZE;
+        }
+    }
+
+    /// PAT + PMT ready to be written, with continuity counters advanced past
+    /// what the client has already seen.
+    fn injection(&self) -> Vec<Vec<u8>> {
+        let mut out = Vec::new();
+        for cached in [&self.pat, &self.pmt].into_iter().flatten() {
+            let (pkt, cc) = cached;
+            let mut pkt = pkt.clone();
+            pkt[3] = (pkt[3] & 0xF0) | ((cc + 1) & 0x0F);
+            out.push(pkt);
+        }
+        out
+    }
+}
+
+/// The PMT PID of the first program in a PAT packet (`None` when unparsable).
+fn pat_pmt_pid(pkt: &[u8]) -> Option<u16> {
+    let mut off = 4usize;
+    let afc = (pkt[3] >> 4) & 0x03;
+    if afc == 3 {
+        off += 1 + pkt[4] as usize;
+    }
+    let table_off = off + 1 + pkt[off] as usize;
+    let section_len = (((pkt[table_off + 1] as usize & 0x0F) << 8) | pkt[table_off + 2] as usize).min(
+        TS_PACKET_SIZE - table_off - 4,
+    );
+    // 3-byte header + 5 bytes of table fields, then 4-byte program entries.
+    let mut p = table_off + 8;
+    let end = table_off + 3 + section_len;
+    while p + 4 <= end && p + 4 <= TS_PACKET_SIZE {
+        let program = u16::from_be_bytes([pkt[p], pkt[p + 1]]);
+        let pid = ((pkt[p + 2] as u16 & 0x1F) << 8) | pkt[p + 3] as u16;
+        if program != 0 {
+            return Some(pid);
+        }
+        p += 4;
+    }
+    None
+}
 
 /// Rendezvous between an FCC unicast burst and the multicast it hands over to.
 ///
@@ -315,6 +461,8 @@ pub struct Handover {
     /// measure the residual hole when the rendezvous is missed.
     last_seq: AtomicU32,
     last_ts: AtomicU32,
+    /// Oldest multicast frame still in the hold queue, +1 (0 = empty).
+    queue_first: AtomicU32,
     /// Set when the multicast has caught up (`d <= 1`): the session stops the
     /// unicast on this.
     armed: AtomicBool,
@@ -326,6 +474,8 @@ pub struct Handover {
     met: AtomicBool,
     /// Multicast frames dropped while waiting for the burst to catch up.
     held_drops: AtomicU64,
+    /// Last PAT/PMT seen on either feed (see [`PsiCache`]).
+    psi: Mutex<PsiCache>,
 }
 
 impl Handover {
@@ -403,6 +553,52 @@ impl Handover {
 
     pub fn held_drops(&self) -> u64 {
         self.held_drops.load(Ordering::Relaxed)
+    }
+
+    /// Remember any PAT/PMT in a forwarded frame, from **either** feed.
+    pub fn note_psi(&self, payload: &[u8]) {
+        self.psi.lock().unwrap().observe(payload);
+    }
+
+    /// PSI to write before the resumed stream when the handover window has none.
+    pub fn psi_injection(&self) -> Vec<Vec<u8>> {
+        self.psi.lock().unwrap().injection()
+    }
+
+    /// The rx thread's reference-based rendezvous: the unicast has caught up with
+    /// the oldest multicast frame still buffered, so flushing from
+    /// `delivered + 1` continues the client's stream with no hole. This is the
+    /// reference implementation's `mcast_first_seq + 2` rule, adapted to a
+    /// sliding buffer (the "first" is what we still hold).
+    fn arm_from_queue(&self) {
+        self.armed.store(true, Ordering::Release);
+    }
+
+    /// The oldest multicast frame still buffered, +1 (0 = queue empty). Published
+    /// by the rx thread so the session can report the *real* hole.
+    fn set_queue_first(&self, seq: Option<u16>) {
+        match seq {
+            Some(seq) => self.queue_first.store(seq as u32 + 1, Ordering::Release),
+            None => self.queue_first.store(0, Ordering::Release),
+        }
+    }
+
+    /// Frames that were never delivered by either feed (the hole the player
+    /// sees). Measured against the oldest buffered frame, **not** against the
+    /// multicast's live position: the buffered frames are content the flush will
+    /// deliver, so counting them as a hole overstated it by an order of magnitude
+    /// in the field (1122 reported vs 150 real).
+    pub fn hole_packets(&self) -> Option<i32> {
+        let (target, _) = self.delivered_raw()?;
+        let first = match self.queue_first.load(Ordering::Acquire) {
+            0 => self.last_seq.load(Ordering::Acquire),
+            raw => raw,
+        };
+        if first == 0 {
+            return None;
+        }
+        let gap = (first - 1) as u16;
+        Some(gap.wrapping_sub(target).wrapping_add(1) as i16 as i32)
     }
 
     /// `(delivered unicast frame, latest multicast frame)` — both sides of the
@@ -651,23 +847,34 @@ struct Subscriber {
     hold_queue: VecDeque<(u16, Vec<u8>)>,
 }
 
+/// What happened to one frame handed to [`Subscriber::write_frame`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum WriteOutcome {
+    /// Fully written.
+    Written,
+    /// The client's buffer is full: the frame was dropped (a slow-but-alive
+    /// player must never be disconnected).
+    Dropped,
+    /// The subscriber is gone and must be reaped.
+    Dead,
+}
+
 impl Subscriber {
     /// Write one frame to this client: the dup'd TCP socket when this is the
     /// channel's sole viewer (single-viewer fast path), else its private pipe.
     ///
-    /// Returns `true` when the subscriber died and must be reaped. A full pipe or
-    /// socket buffer only **drops** the frame: a slow-but-alive player must never
-    /// be disconnected (that made players zap away mid-stream), and only a
-    /// long-idle zombie is reaped.
-    fn write_frame(&mut self, frame: &[u8], now: Instant, zombie_after: Duration) -> bool {
+    /// A full pipe or socket buffer only **drops** the frame: a slow-but-alive
+    /// player must never be disconnected (that made players zap away
+    /// mid-stream), and only a long-idle zombie is reaped.
+    fn write_frame(&mut self, frame: &[u8], now: Instant, zombie_after: Duration) -> WriteOutcome {
         if self.direct {
             if !self.direct_ready {
                 // HTTP headers not yet on the wire — drop rather than let TS
                 // bytes precede the 200 response.
-                return false;
+                return WriteOutcome::Dropped;
             }
             let Some(fd) = self.direct_fd.as_ref().map(|f| f.as_raw_fd()) else {
-                return true;
+                return WriteOutcome::Dead;
             };
             let mut sent = 0usize;
             let mut err: Option<io::Error> = None;
@@ -696,13 +903,18 @@ impl Subscriber {
             return match err {
                 None => {
                     self.last_success = now;
-                    false
+                    WriteOutcome::Written
                 }
                 Some(e) => match e.kind() {
-                    io::ErrorKind::Interrupted | io::ErrorKind::WouldBlock => {
-                        now.duration_since(self.last_success) > zombie_after
+                    io::ErrorKind::Interrupted => WriteOutcome::Dropped,
+                    io::ErrorKind::WouldBlock => {
+                        if now.duration_since(self.last_success) > zombie_after {
+                            WriteOutcome::Dead
+                        } else {
+                            WriteOutcome::Dropped
+                        }
                     }
-                    _ => true,
+                    _ => WriteOutcome::Dead,
                 },
             };
         }
@@ -715,19 +927,45 @@ impl Subscriber {
         };
         if w < 0 {
             return match io::Error::last_os_error().kind() {
-                io::ErrorKind::Interrupted | io::ErrorKind::WouldBlock => {
-                    now.duration_since(self.last_success) > zombie_after
+                io::ErrorKind::Interrupted => WriteOutcome::Dropped,
+                io::ErrorKind::WouldBlock => {
+                    if now.duration_since(self.last_success) > zombie_after {
+                        WriteOutcome::Dead
+                    } else {
+                        WriteOutcome::Dropped
+                    }
                 }
-                _ => true,
+                _ => WriteOutcome::Dead,
             };
         }
         if (w as usize) != frame.len() {
             // Partial write to a pipe is a real anomaly; drop rather than
             // splice a torn frame into this client's stream.
-            return true;
+            return WriteOutcome::Dead;
         }
         self.last_success = now;
-        false
+        WriteOutcome::Written
+    }
+
+    /// [`write_frame`] with a bounded retry, for the handover flush: it hands the
+    /// client up to a second of buffered content in one go (the fast-forward that
+    /// closes the gap), which will hit the socket buffer's limit — dropping those
+    /// frames would put back exactly the hole the buffer exists to close.
+    fn write_frame_flush(
+        &mut self,
+        frame: &[u8],
+        now: Instant,
+        zombie_after: Duration,
+        deadline: Instant,
+    ) -> WriteOutcome {
+        let mut outcome = self.write_frame(frame, now, zombie_after);
+        let mut tries = 0;
+        while outcome == WriteOutcome::Dropped && tries < 40 && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(2));
+            tries += 1;
+            outcome = self.write_frame(frame, Instant::now(), zombie_after);
+        }
+        outcome
     }
 }
 
@@ -2043,6 +2281,26 @@ fn channel_rx_loop_inner(channel: &Arc<Channel>) {
                     if let Some(h) = hold {
                         if !h.released() {
                             let verdict = stamp.map(|s| h.observe(s));
+                            // Keep the PAT/PMT cache fresh from the multicast
+                            // side too — the burst may end before the first PSI
+                            // of the group arrives.
+                            h.note_psi(frame);
+                            // Reference-based rendezvous (rtp2httpd's rule): the
+                            // unicast only has to catch up with the *oldest frame
+                            // we still hold*. The field's server stops its burst
+                            // ~1.3 s before live, so waiting for the live frame
+                            // (what `observe` tests) can never succeed, while
+                            // this fires as soon as the trickle closes the gap.
+                            if !h.armed() {
+                                if let (Some(first), Some(delivered)) = (
+                                    sub.hold_queue.front().map(|(s, _)| *s),
+                                    h.delivered_seq(),
+                                ) {
+                                    if delivered.wrapping_add(1).wrapping_sub(first) as i16 >= 0 {
+                                        h.arm_from_queue();
+                                    }
+                                }
+                            }
                             if !h.armed() {
                                 // Still ahead of the burst: keep it, the client
                                 // needs it if the burst stops first.
@@ -2051,6 +2309,7 @@ fn channel_rx_loop_inner(channel: &Arc<Channel>) {
                                         sub.hold_queue.pop_front();
                                     }
                                     sub.hold_queue.push_back((s.seq, frame.to_vec()));
+                                    h.set_queue_first(sub.hold_queue.front().map(|(s, _)| *s));
                                 }
                                 h.note_held_drop();
                                 continue;
@@ -2072,16 +2331,74 @@ fn channel_rx_loop_inner(channel: &Arc<Channel>) {
                                 }
                             }
                             let mut died = false;
+                            // PSI first: the switch point is chosen by RTP
+                            // sequence, so it can land mid-PSI-interval. When the
+                            // window we are about to write carries no PAT/PMT,
+                            // send the remembered pair (continuity counters
+                            // advanced) so the client's decoder has the program
+                            // map from the very first multicast frames.
+                            let window_has_pat = queued.iter().any(|(_, bytes)| {
+                                bytes
+                                    .chunks_exact(TS_PACKET_SIZE)
+                                    .any(|p| psi_kind(p, None) == Some(PsiKind::Pat))
+                            });
+                            let window_has_pmt = queued.iter().any(|(_, bytes)| {
+                                bytes
+                                    .chunks_exact(TS_PACKET_SIZE)
+                                    .any(|p| psi_kind(p, None) == Some(PsiKind::Pmt))
+                            });
+                            if !(window_has_pat && window_has_pmt) {
+                                let inject = h.psi_injection();
+                                info!(
+                                    "handover subscriber #{}: window PSI pat={} pmt={} → injecting {} \
+                                     cached TS packets so the client gets the program map immediately",
+                                    sub.id,
+                                    window_has_pat,
+                                    window_has_pmt,
+                                    inject.len()
+                                );
+                                for pkt in inject {
+                                    if sub.write_frame(&pkt, now, zombie_after) == WriteOutcome::Dead {
+                                        dropped.push(sub.id);
+                                        died = true;
+                                        break;
+                                    }
+                                }
+                            }
+                            // The flush runs on a deadline: it hands over up to a
+                            // second of buffered content, and a client that stops
+                            // reading must not stall the whole channel (the rx
+                            // thread serves every viewer of it).
+                            let flush_deadline = now + Duration::from_millis(1500);
+                            let mut lost = 0u64;
                             for (seq, bytes) in queued {
+                                if died {
+                                    break;
+                                }
                                 let needed = target
                                     .map(|t| seq.wrapping_sub(t) as i16 > 0)
                                     .unwrap_or(true);
-                                if needed && sub.write_frame(&bytes, now, zombie_after) {
-                                    dropped.push(sub.id);
-                                    died = true;
-                                    break;
+                                if !needed {
+                                    continue;
+                                }
+                                match sub.write_frame_flush(&bytes, now, zombie_after, flush_deadline)
+                                {
+                                    WriteOutcome::Written => {}
+                                    WriteOutcome::Dropped => lost = lost.saturating_add(1),
+                                    WriteOutcome::Dead => {
+                                        dropped.push(sub.id);
+                                        died = true;
+                                    }
                                 }
                             }
+                            if lost > 0 {
+                                warn!(
+                                    "handover flush dropped {} buffered frames for subscriber #{} \
+                                     (client not reading): that is the hole the buffer exists to close",
+                                    lost, sub.id
+                                );
+                            }
+                            h.set_queue_first(None);
                             sub.hold_queue.shrink_to_fit();
                             h.mark_released();
                             if died {
@@ -2093,11 +2410,24 @@ fn channel_rx_loop_inner(channel: &Arc<Channel>) {
                                 continue;
                             }
                         }
+                        // Even after the handover, frames older than what the burst
+                        // already delivered must not be written: the arm fires on
+                        // the *buffered* position, which can sit a few frames
+                        // behind the multicast's live arrival, and a backward step
+                        // is exactly the decoder glitch this whole mechanism
+                        // exists to avoid. The session freezes `delivered` at the
+                        // arm, so it stays the client's true position.
+                        if let (Some(seq), Some(t)) = (stamp.map(|s| s.seq), h.delivered_seq()) {
+                            if seq.wrapping_sub(t) as i16 <= 0 {
+                                h.note_held_drop();
+                                continue;
+                            }
+                        }
                     }
                     // Single-viewer fast path: hand the frame straight to the
                     // dup'd client socket (one non-blocking send) instead of
                     // the pipe, eliminating the per-datagram splice-thread wake.
-                    if sub.write_frame(frame, now, zombie_after) {
+                    if sub.write_frame(frame, now, zombie_after) == WriteOutcome::Dead {
                         dropped.push(sub.id);
                     }
                 }
@@ -2768,10 +3098,84 @@ mod tests {
         assert!(!rtp_seq_is_late(0, 30000));
     }
 
+    /// PSI builders for the cache tests: a PAT naming program 1 → `pmt_pid`, and
+    /// a PMT on that PID. Both are structurally complete enough for the parser
+    /// (sync byte, PUSI, payload, pointer field, table header).
+    fn pat_packet(cc: u8, pmt_pid: u16) -> Vec<u8> {
+        let mut p = vec![0xFFu8; TS_PACKET_SIZE];
+        p[0] = 0x47;
+        p[1] = 0x40; // PUSI, PID = 0
+        p[2] = 0x00;
+        p[3] = 0x10 | (cc & 0x0F);
+        p[4] = 0x00; // pointer_field
+        let t = 5;
+        p[t] = 0x00; // table_id = PAT
+        p[t + 1] = 0xB0;
+        p[t + 2] = 0x0D;
+        p[t + 3] = 0x00;
+        p[t + 4] = 0x01;
+        p[t + 5] = 0xC1;
+        p[t + 8] = 0x00;
+        p[t + 9] = 0x01; // program_number = 1
+        p[t + 10] = 0xE0 | ((pmt_pid >> 8) as u8 & 0x1F);
+        p[t + 11] = pmt_pid as u8;
+        p
+    }
+
+    fn pmt_packet(cc: u8, pid: u16) -> Vec<u8> {
+        let mut p = vec![0xFFu8; TS_PACKET_SIZE];
+        p[0] = 0x47;
+        p[1] = 0x40 | ((pid >> 8) as u8 & 0x1F);
+        p[2] = pid as u8;
+        p[3] = 0x10 | (cc & 0x0F);
+        p[4] = 0x00;
+        p[5] = 0x02; // table_id = PMT
+        p
+    }
+
+    #[test]
+    fn psi_kind_finds_the_pat_and_the_pmt_it_names() {
+        let pat = pat_packet(3, 0x0100);
+        assert_eq!(psi_kind(&pat, None), Some(PsiKind::Pat));
+        assert_eq!(pat_pmt_pid(&pat), Some(0x0100));
+        let pmt = pmt_packet(7, 0x0100);
+        assert_eq!(psi_kind(&pmt, Some(0x0100)), Some(PsiKind::Pmt));
+        // A PMT-looking table on another PID is not this program's PMT.
+        assert_eq!(psi_kind(&pmt_packet(0, 0x0200), Some(0x0100)), None);
+        // Media packets are not PSI; neither is a section continuation.
+        assert_eq!(psi_kind(&bare_ts(1), Some(0x0100)), None);
+        let mut no_pusi = pmt.clone();
+        no_pusi[1] &= !0x40;
+        assert_eq!(psi_kind(&no_pusi, Some(0x0100)), None);
+    }
+
+    /// The cache is what lets a handover that lands mid-PSI-interval still start
+    /// the client with a program map — and the injected packets must carry the
+    /// **next** continuity counter, or the decoder drops them as duplicates.
+    #[test]
+    fn psi_cache_injects_pat_and_pmt_with_advanced_counters() {
+        let mut cache = PsiCache::default();
+        // A frame carrying PAT (cc=3) + PMT (cc=9), like the burst would.
+        let mut frame = pat_packet(3, 0x0100);
+        frame.extend_from_slice(&pmt_packet(9, 0x0100));
+        cache.observe(&frame);
+        let inject = cache.injection();
+        assert_eq!(inject.len(), 2, "PAT then PMT");
+        assert_eq!(inject[0][3] & 0x0F, 4, "PAT cc 3 → 4");
+        assert_eq!(inject[1][3] & 0x0F, 10, "PMT cc 9 → 10");
+        assert_eq!(psi_kind(&inject[0], Some(0x0100)), Some(PsiKind::Pat));
+        assert_eq!(psi_kind(&inject[1], Some(0x0100)), Some(PsiKind::Pmt));
+        // Wrap-around is a 4-bit counter.
+        let mut wrap = PsiCache::default();
+        wrap.observe(&pat_packet(15, 0x0100));
+        assert_eq!(wrap.injection()[0][3] & 0x0F, 0);
+        // Nothing seen → nothing to inject (the window's own PSI is used).
+        assert!(PsiCache::default().injection().is_empty());
+    }
+
     /// RTP header parsing for the handover rendezvous.
     #[test]
-    fn rtp_stamp_reads_sequence_and_timestamp() {
-        fn rtp_with(seq: u16, ts: u32) -> Vec<u8> {
+    fn rtp_stamp_reads_sequence_and_timestamp() {        fn rtp_with(seq: u16, ts: u32) -> Vec<u8> {
             let mut v = rtp_wrapped_ts(1);
             v[2..4].copy_from_slice(&seq.to_be_bytes());
             v[4..8].copy_from_slice(&ts.to_be_bytes());

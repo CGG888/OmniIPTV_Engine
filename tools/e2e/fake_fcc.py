@@ -51,27 +51,83 @@ def ts_packet(content_index: int, cc: int) -> bytes:
     return bytes(pkt)
 
 
+def pat_packet(content_index: int, cc: int, pmt_pid: int) -> bytes:
+    """PAT：program 1 → pmt_pid。内容序号仍写在尾部，连续性校验照样能读。"""
+    p = bytearray(TS_SIZE)
+    p[0] = 0x47
+    p[1] = 0x40  # PUSI, PID 0
+    p[2] = 0x00
+    p[3] = 0x10 | (cc & 0x0F)
+    p[4] = 0x00  # pointer_field
+    t = 5
+    p[t] = 0x00  # table_id = PAT
+    p[t + 1] = 0xB0
+    p[t + 2] = 0x0D
+    p[t + 4] = 0x01
+    p[t + 5] = 0xC1
+    p[t + 8] = 0x00
+    p[t + 9] = 0x01  # program_number = 1
+    p[t + 10] = 0xE0 | ((pmt_pid >> 8) & 0x1F)
+    p[t + 11] = pmt_pid & 0xFF
+    for i in range(12, TS_SIZE - 8):
+        p[i] = 0xFF
+    p[TS_SIZE - 8:] = int(content_index).to_bytes(8, "big")
+    return bytes(p)
+
+
+def pmt_packet(content_index: int, cc: int, pid: int) -> bytes:
+    p = bytearray(TS_SIZE)
+    p[0] = 0x47
+    p[1] = 0x40 | ((pid >> 8) & 0x1F)
+    p[2] = pid & 0xFF
+    p[3] = 0x10 | (cc & 0x0F)
+    p[4] = 0x00
+    p[5] = 0x02  # table_id = PMT
+    for i in range(6, TS_SIZE - 8):
+        p[i] = 0xFF
+    p[TS_SIZE - 8:] = int(content_index).to_bytes(8, "big")
+    return bytes(p)
+
+
 def rtp_packet(seq: int, ts: int, payload: bytes) -> bytes:
     return struct.pack("!BBHII", 0x80, 33, seq & 0xFFFF, ts & 0xFFFFFFFF, 0x11223344) + payload
 
 
 class Source:
-    """按内容位置生成 RTP 包（内容位置 = 全局 TS 包序号）。"""
+    """按内容位置生成 RTP 包（内容位置 = 全局 TS 包序号）。
 
-    def __init__(self, ts_pps: float):
+    `psi_every` 决定每隔多少个 TS 包插入一对 PAT + PMT（默认按
+    `--psi-interval-ms` 折算成内容距离）；`psi=False` 时不插（用于模拟
+    "组播首包还没带 PSI"）。PSI 位置由内容位置决定，所以单播与组播两路
+    在**相同内容位置**带 PSI —— 与真实流一致。"""
+
+    PMT_PID = 0x0100
+
+    def __init__(self, ts_pps: float, psi_every: int = 0):
         self.ts_pps = ts_pps
+        self.psi_every = max(0, psi_every)
         self.t0 = time.time()
         self.cc = 0
 
     def live_index(self, now: float) -> int:
         return int((now - self.t0) * self.ts_pps)
 
-    def build(self, content_index: int) -> bytes:
+    def build(self, content_index: int, psi: bool = True) -> bytes:
         """内容位置 content_index 起的一个 RTP 包（7 个 TS 包）。"""
         payload = bytearray()
         for i in range(TS_PER_RTP):
-            payload += ts_packet(content_index + i, self.cc)
-            self.cc = (self.cc + 1) & 0x0F
+            index = content_index + i
+            if psi and self.psi_every and i < 2 and index % self.psi_every == 0:
+                # PSI 的连续计数由内容位置决定 → 两路流在同一内容位置发出
+                # **完全一致**的 PAT/PMT（含 CC），与真实流一致。
+                cc = (index // self.psi_every) & 0x0F
+                if i == 0:
+                    payload += pat_packet(index, cc, self.PMT_PID)
+                else:
+                    payload += pmt_packet(index, cc, self.PMT_PID)
+            else:
+                payload += ts_packet(index, self.cc)
+                self.cc = (self.cc + 1) & 0x0F
         rtp_index = content_index // TS_PER_RTP
         # 90 kHz 媒体时钟：每个 RTP 包覆盖约 1.1 ms（与真实 9 Mbps 流同量级）
         return rtp_packet(rtp_index, rtp_index * 100, bytes(payload))
@@ -80,7 +136,8 @@ class Source:
 class FakeFcc:
     def __init__(self, args):
         self.args = args
-        self.source = Source(args.ts_pps)
+        psi_every = max(0, int(args.psi_interval_ms / 1000.0 * args.ts_pps))
+        self.source = Source(args.ts_pps, psi_every)
         self.client = None  # (ip, port) 单播目的
         self.unicast_run = False
         self.unicast_next = 0
@@ -167,21 +224,26 @@ class FakeFcc:
             if cursor is None:
                 cursor = live
             while cursor + TS_PER_RTP <= live:
-                self.mcast.sendto(self.source.build(cursor), dest)
+                self.mcast.sendto(self.source.build(cursor, psi=not self.args.mcast_no_psi), dest)
                 cursor += TS_PER_RTP
             time.sleep(0.0005)
 
     # --- 单播突发 ---------------------------------------------------------
     def unicast_loop(self):
-        """按"时间表"追赶发送，速率由时钟决定。
+        """两段式：突发追到"距实时 burst_stop_short_ms"即转为细水长流。
 
-        两处必须注意：① 不能用"每包 sleep"限速 —— Python 的 sleep 粒度足以把 6 Mbps
-        拖到 2.4 Mbps（低于实时），突发永远追不上，测的就是兜底路径而不是会合路径；
-        ② 目标位置必须从**固定起点基线**算，不能从当次发送游标算 —— 后者把"已发送量"
-        和"时钟进度"重复计入，实测导致突发在实时之前 375 个包就停了。"""
+        现场（湖南电信）实测就是这种服务器：突发约 1.2s（1.5× 实时）后**并没有追平**
+        （仍落后实时约 1.3s），随后降到 ~0.4× 实时。此时"单播追上实时"的会合判据永远
+        不可能触发 —— 这正是本地最早那版靶场（突发必定追平）没能复现现场花屏的原因。
+
+        注意两点：① 不能用"每包 sleep"限速（Python 的 sleep 粒度足以把 6 Mbps 拖到
+        2.4 Mbps）；② 目标位置必须从**固定起点基线**算，不能从当次发送游标算。"""
         burst_ts_pps = self.args.burst_mbps * 1_000_000 / (TS_SIZE * 8)
+        trickle_ts_pps = self.args.trickle_mbps * 1_000_000 / (TS_SIZE * 8)
+        stop_short_ts = int(self.args.burst_stop_short_ms / 1000.0 * self.source.ts_pps)
         base_index = None
         base_time = 0.0
+        base_live = 0
         cursor = 0
         while True:
             if not self.unicast_run or self.client is None:
@@ -193,19 +255,25 @@ class FakeFcc:
                 if base_index is None:
                     base_index = self.unicast_next
                     base_time = time.time()
+                    base_live = self.source.live_index(base_time)
                     cursor = base_index
+            elapsed = time.time() - base_time
             live = self.source.live_index(time.time())
-            target = base_index + int((time.time() - base_time) * burst_ts_pps)
-            if target >= live:
-                if not self.args.keep_unicast:
-                    with self.lock:
-                        self.unicast_run = False
-                    print(f"[fcc] 单播已追平实时（内容位置 {live}，共补 {cursor - base_index} 个 TS 包），"
-                          "停止推送"
-                          + ("（未发 FMT4，复现现场：服务器不发同步通知）"
-                             if not self.args.fmt4 else ""), flush=True)
-                    continue
-                target = live
+            limit = base_live - stop_short_ts          # 突发允许到达的最远内容位置
+            burst_pos = base_index + int(elapsed * burst_ts_pps)
+            if burst_pos >= limit and stop_short_ts > 0:
+                over = max(0.0, elapsed - (limit - base_index) / max(1.0, burst_ts_pps))
+                target = min(limit + int(over * trickle_ts_pps), live)
+            else:
+                target = burst_pos
+                if target >= live:
+                    if not self.args.keep_unicast:
+                        with self.lock:
+                            self.unicast_run = False
+                        print(f"[fcc] 单播已追平实时（内容位置 {live}，共补 {cursor - base_index} 个 TS 包），"
+                              "停止推送（未发 FMT4，复现现场：服务器不发同步通知）", flush=True)
+                        continue
+                    target = live
             sent = 0
             while cursor + TS_PER_RTP <= target and sent < 40:
                 if self.args.fmt4 and not self.fmt4_sent:
@@ -226,19 +294,44 @@ class FakeFcc:
 
 
 # --- 校验：读引擎输出，检查内容序号连续性 ---------------------------------
-def verify(url: str, seconds: float):
+def classify_psi(pkt: bytes):
+    """`"pat"` / `"pmt"` / `None` —— 校验器的 PSI 识别（与引擎侧同规则）。"""
+    if len(pkt) < TS_SIZE or pkt[0] != 0x47 or not (pkt[1] & 0x40):
+        return None
+    afc = (pkt[3] >> 4) & 0x03
+    if afc == 0 or afc == 2:
+        return None
+    pid = ((pkt[1] & 0x1F) << 8) | pkt[2]
+    off = 4 + (1 + pkt[4] if afc == 3 else 0)
+    if off >= TS_SIZE:
+        return None
+    table_off = off + 1 + pkt[off]
+    if table_off >= TS_SIZE:
+        return None
+    table_id = pkt[table_off]
+    if pid == 0 and table_id == 0x00:
+        return "pat"
+    if pid == 0x0100 and table_id == 0x02:
+        return "pmt"
+    return None
+
+
+def verify(url: str, seconds: float, require_psi_late: bool = False):
     import urllib.request
 
     print(f"[verify] 连接 {url}", flush=True)
     resp = urllib.request.urlopen(url, timeout=10)
     buf = bytearray()
-    deadline = time.time() + seconds
+    started = time.time()
+    deadline = started + seconds
     last = None
     received = 0
     missing = 0
     duplicates = 0
     gap_at = []  # (内容位置, 缺口)
     first_index = None
+    pat_at = []  # 收到 PAT 的时间点（相对开始）
+    pmt_at = []
     while time.time() < deadline:
         chunk = resp.read(64 * 1024)
         if not chunk:
@@ -250,7 +343,23 @@ def verify(url: str, seconds: float):
             if pkt[0] != 0x47:
                 print("[verify] 警告：TS 同步字丢失，输出流未对齐", flush=True)
                 return 1
-            index = int.from_bytes(pkt[4:12], "big")
+            # PSI 包单独处理：它们的内容序号写在**尾部**（180..188），中间是表结构，
+            # 按普通包的 4..12 读会得到天文数字的"缺口"（早期版本正是这样把一次
+            # 正常运行的报成了丢几千万个包）。PSI 也是内容流的一部分，仍参与连续性
+            # 判定 —— 但**引擎在切换点补发的 PAT/PMT 是缓存副本**，序号比当前进度旧，
+            # 那种按"旧帧"跳过（仍计入 PSI 统计）。
+            psi = classify_psi(pkt)
+            if psi:
+                elapsed = time.time() - started
+                if psi == "pat":
+                    pat_at.append(elapsed)
+                else:
+                    pmt_at.append(elapsed)
+                index = int.from_bytes(pkt[TS_SIZE - 8:], "big")
+                if last is not None and index <= last:
+                    continue  # 补发的旧 PSI：既不是缺口也不是重复
+            else:
+                index = int.from_bytes(pkt[4:12], "big")
             received += 1
             if first_index is None:
                 first_index = index
@@ -271,7 +380,18 @@ def verify(url: str, seconds: float):
               + (" …" if len(gap_at) > 8 else ""))
     elif received:
         print("[verify] 全程连续：切换点没有丢包也没有重复 ✅")
-    return 0 if (received and missing == 0 and duplicates == 0) else 1
+    late_cut = seconds * 0.6
+    late_pat = [t for t in pat_at if t >= late_cut]
+    late_pmt = [t for t in pmt_at if t >= late_cut]
+    print(f"[verify] PSI：PAT {len(pat_at)} 个（首次 "
+          f"{pat_at[0]:.1f}s）" if pat_at else "[verify] PSI：PAT 0 个")
+    print(f"[verify] PSI：PMT {len(pmt_at)} 个" + (f"（首次 {pmt_at[0]:.1f}s）" if pmt_at else ""))
+    print(f"[verify] 后半程（>{late_cut:.1f}s）：PAT {len(late_pat)} 个、PMT {len(late_pmt)} 个")
+    ok = bool(received) and missing == 0 and duplicates == 0
+    if require_psi_late and not (late_pat and late_pmt):
+        print("[verify] ❌ 后半程没有 PAT/PMT —— 切换点没补上节目表", flush=True)
+        ok = False
+    return 0 if ok else 1
 
 
 def main():
@@ -291,15 +411,31 @@ def main():
     ap.add_argument("--keep-unicast", action="store_true",
                     help="追平实时后继续按实时速率推（模拟服务器不停）")
     ap.add_argument("--fmt4", action="store_true", help="追平前发送 FMT4 同步通知")
+    ap.add_argument("--psi-interval-ms", type=int, default=200,
+                    help="PAT/PMT 出现的内容间隔毫秒数（0 = 从不发 PSI）")
+    ap.add_argument("--burst-stop-short-ms", type=int, default=0,
+                    help="突发只补到'距实时这么多毫秒'就转细水长流（0 = 一路追平实时）")
+    ap.add_argument("--trickle-mbps", type=float, default=None,
+                    help="细水长流速率（默认实时码率的 0.4 倍，现场实测 ≈0.4×）")
+    ap.add_argument("--mcast-no-psi", action="store_true",
+                    help="组播流不带 PSI（用于验证引擎在切换点自行补 PAT/PMT）")
+    ap.add_argument("--require-psi-late", action="store_true",
+                    help="校验模式：要求后半程仍能收到 PAT/PMT（配合 --mcast-no-psi 验证补发）")
     args = ap.parse_args()
 
     if args.verify:
-        return verify(args.verify, args.seconds)
+        return verify(args.verify, args.seconds, args.require_psi_late)
 
     if args.ts_pps is None:
         args.ts_pps = args.mbps * 1_000_000 / (TS_SIZE * 8)
+    if args.trickle_mbps is None:
+        args.trickle_mbps = args.mbps * 0.4
     print(f"[fcc] 实时 {args.mbps} Mbps ≈ {args.ts_pps:.0f} TS/s，"
-          f"突发 {args.burst_mbps} Mbps，起播滞后 {args.lag_ms} ms", flush=True)
+          f"突发 {args.burst_mbps} Mbps"
+          + (f"（只补到距实时 {args.burst_stop_short_ms} ms，之后 {args.trickle_mbps:.1f} Mbps 细水长流）"
+             if args.burst_stop_short_ms else "（追平实时）")
+          + f"，起播滞后 {args.lag_ms} ms，PSI 间隔 {args.psi_interval_ms} ms"
+          + ("，组播不带 PSI" if args.mcast_no_psi else ""), flush=True)
     FakeFcc(args).serve()
     return 0
 
