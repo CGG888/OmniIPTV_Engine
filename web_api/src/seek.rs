@@ -306,6 +306,47 @@ fn param_value(params: &[Param], name: &str) -> Option<String> {
         .map(|p| p.value.clone())
 }
 
+/// Is this query a **catch-up / 时移（回看）** request rather than a live
+/// unicast one?
+///
+/// Used to label sessions on `/status` ("单播" vs "回看"). The judgement follows
+/// the same parameter discovery as [`rewrite_query`] — explicit `seek_name` /
+/// `seek_offset`, else `[timeshift] seek_name`, else `playseek` then `tvdr` —
+/// plus the ZTE/电信 two-parameter form (`starttime` / `endtime`, or a configured
+/// `seek_end_name`), so the label can never disagree with what the engine
+/// actually rewrites. A *present but unparseable* value still counts as
+/// catch-up: the client asked for a replay, that is what the panel must say.
+pub fn is_catchup(query: &str, cfg: &SeekConfig<'_>) -> bool {
+    let query = query.strip_prefix('?').unwrap_or(query);
+    if query.is_empty() {
+        return false;
+    }
+    let params = split_params(query);
+    let url_name = param_value(&params, "seek_name");
+    let mut names: Vec<&str> = match url_name
+        .as_deref()
+        .or(cfg.name)
+        .map(str::trim)
+        .filter(|n| !n.is_empty())
+    {
+        Some(name) => vec![name],
+        None => DEFAULT_SEEK_NAMES.to_vec(),
+    };
+    if let Some(end) = cfg.end_name.as_deref().map(str::trim).filter(|n| !n.is_empty()) {
+        if !names.iter().any(|n| n.eq_ignore_ascii_case(end)) {
+            names.push(end);
+        }
+    }
+    for extra in ["starttime", "endtime"] {
+        if !names.iter().any(|n| n.eq_ignore_ascii_case(extra)) {
+            names.push(extra);
+        }
+    }
+    params
+        .iter()
+        .any(|p| !p.value.is_empty() && names.iter().any(|n| p.key.eq_ignore_ascii_case(n)))
+}
+
 /// Locate the catch-up parameter: `(index, name, decoded value)`.
 ///
 /// `playseek` is probed before `tvdr` when no name is configured. Within one
@@ -680,6 +721,34 @@ mod tests {
         let q = "playseek=20240101120000-20240101130000&x=1";
         assert!(rewrite_query(q, &cfg(), None).is_none());
         assert_eq!(rewritten(q, &cfg(), None), q);
+    }
+
+    /// 单播直播 vs 回看（时移）：面板标签用的判据，必须与"引擎会不会改写时间"
+    /// 同源 —— 否则会出现"标着直播却在改写时间"这种自相矛盾的行。
+    #[test]
+    fn catchup_is_recognised_from_the_same_parameters_the_rewriter_uses() {
+        // 直播：没有时间参数。
+        assert!(!is_catchup("", &cfg()));
+        assert!(!is_catchup("?ispcode=2&zte_offset=30", &cfg()));
+        assert!(!is_catchup("playseek=", &cfg()));
+        // 回看：默认名（playseek / tvdr）两种写法都算。
+        assert!(is_catchup("?playseek=20240101120000", &cfg()));
+        assert!(is_catchup("playseek=20240101120000-20240101130000&x=1", &cfg()));
+        assert!(is_catchup("?tvdr=1704096000", &cfg()));
+        // 值不可解析也算回看：播放器明确要的是回看，面板就该这么显示。
+        assert!(is_catchup("?playseek=not-a-time", &cfg()));
+        // ZTE/电信两参数形式（starttime / endtime）。
+        assert!(is_catchup("?starttime=20240101T120000&endtime=20240101T130000", &cfg()));
+        // 配置了自有参数名时以配置为准；未配置的名字不再算（运营商改名场景）。
+        let custom = SeekConfig {
+            enabled: true,
+            name: Some("myseek"),
+            ..Default::default()
+        };
+        assert!(is_catchup("?myseek=20240101120000", &custom));
+        assert!(!is_catchup("?playseek=20240101120000", &custom));
+        // `seek_name` 在 URL 里（引擎私有参数）同样生效。
+        assert!(is_catchup("?seek_name=myseek&myseek=20240101120000", &cfg()));
     }
 
     /// A config whose offset makes every rewrite visible in the output.

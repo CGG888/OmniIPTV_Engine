@@ -493,6 +493,12 @@
     empty.style.display = "none";
     wrap.style.display = "";
     var kinds = { hls: "HLS 单播/回看", http: "HTTP 单播", rtsp: "RTSP 桥接" };
+    // 单播直播 vs 回看（时移）：同一条 /http/* 通路两者都走，只有 query 里带
+    // 时间参数（playseek/starttime…）才是回看 —— 后端按同一判据打 `mode` 标记。
+    var modes = {
+      live: '<span class="badge b-green">单播直播</span>',
+      catchup: '<span class="badge b-amber">回看</span>'
+    };
     body.innerHTML = list
       .map(function (s) {
         var up = esc(s.authority) + '<div class="src-url">' + esc(s.group) + "</div>";
@@ -500,7 +506,8 @@
           (s.peer ? '<div class="src-url">peer: ' + esc(s.peer) + "</div>" : "");
         var status = s.last_status ? String(s.last_status) : "-";
         return (
-          "<tr><td>" + (kinds[s.kind] || esc(s.kind)) + "</td>" +
+          "<tr><td>" + (kinds[s.kind] || esc(s.kind)) + " " +
+          (modes[s.mode] || "") + "</td>" +
           "<td>" + up + "</td>" +
           "<td>" + sess + "</td>" +
           '<td class="num">' + (s.requests || 0) + "</td>" +

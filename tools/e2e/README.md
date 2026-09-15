@@ -11,7 +11,7 @@
 | `gen_ts.py` | 合成**单节目 MPEG-TS**：PAT + PMT + 一个 H.264 视频 PID；含 PCR、每 PID 连续计数器、每 GOP 一个 IDR（`00 00 00 01 65`） | 判定/剥头（T-05）、FCC 环 IDR 检测（T-21）、QoE 计数（T-22） |
 | `send_udp.py` | 把 TS 以**裸 UDP TS**或 **RTP v2(PT 33) 封装**发到组播组或单播地址，可限速/循环 | `/udp/`、`udp://` 兼容（T-02/03/04）、裸 TS vs RTP 判定（T-05） |
 | `fake_rtsp.py` | **极简 RTSP/1.0 服务端**：OPTIONS/DESCRIBE/SETUP/PLAY/GET_PARAMETER/TEARDOWN；支持 TCP interleaved 与 UDP 两种传输，`--mode auto|tcp|udp` 控制是否只接受其中一种 | RTSP 透传（T-06）：`auto` 复现"引擎要 UDP 却读 TCP"的失败；修好后两种模式都能过 |
-| `fake_hls.py` | **极简 HLS 源**：master/media 播放列表 + 分片；`--absolute`（绝对 URI）、`--signed`（签名 URL，query 被改动即 403）、`--live`（滚动窗口）、`--catchup`（把 `playseek=` 等原样回显到分片 URI） | HLS 透传（T-07/T-08）、清单轮询（T-15）、时间参数透传（T-09） |
+| `fake_fcc.py` | **电信制式 FCC 靶场**：假 FCC 服务器（FMT2/3 信令 + 单播按时间表高速补发 + 可选 FMT4 + 收 FMT5 停推）**加上**同内容的组播实时源（与单播**共用同一 RTP 序号空间**），另有 `--verify <引擎URL>` 模式读引擎输出、按 TS 里嵌的内容序号判定切换缺口 | 运营商 FCC 起播 → 组播切换是否**无损**（`缺失 0 / 重复 0`）；媒体端口重探；FMT4 缺失时的兜底 || `fake_hls.py` | **极简 HLS 源**：master/media 播放列表 + 分片；`--absolute`（绝对 URI）、`--signed`（签名 URL，query 被改动即 403）、`--live`（滚动窗口）、`--catchup`（把 `playseek=` 等原样回显到分片 URI） | HLS 透传（T-07/T-08）、清单轮询（T-15）、时间参数透传（T-09） |
 
 ## 快速开始
 
@@ -54,9 +54,44 @@ http://engine:port/stream/<id>?playseek=…   回看参数透传（T-09）
 4. **语义正确**：HLS 响应的 `Content-Type` 是 `application/vnd.apple.mpegurl`（不是 `video/mp2t`）；`--signed` 模式下分片请求不被 403（证明引擎没增删 query）；`--catchup` 模式下回显行出现客户端原始 `playseek=`。
 5. **失败可解释**：`--mode udp` 下引擎应给出明确错误而不是挂起（T-10）。
 
+
+## FCC 切换靶场（`fake_fcc.py`）
+
+FCC 的"无损切换"只能靠**同一路内容在两条通路上对齐**来验证，而 FCC 的机制本身就是"同一路流从过去某点高速补发"，所以本机可以精确复现：
+
+```bash
+# 1) 起靶场（FCC 信令 + 组播实时源 + 单播突发）
+python3 fake_fcc.py --bind 127.0.0.1 --fcc-port 15970 --media-port 15000 \
+  --group 239.255.42.42 --mcast-port 5140 --iface-addr <接收网卡IP> \
+  --lag-ms 1000 --burst-mbps 6 --mbps 3
+
+# 2) 引擎拉流（配置里 multicast_interface 指向同一块网卡；fcc_interface 指 lo，
+#    因为靶场信令在 127.0.0.1）
+#    multicast_interface = "<网卡>"  fcc_interface = "lo"
+# 3) 校验（读引擎输出，16 秒）
+python3 fake_fcc.py --verify "http://127.0.0.1:18099/rtp/239.255.42.42:5140?fcc=127.0.0.1:15970" --seconds 16
+```
+
+**判据**：校验器输出 `缺失 0 个包，重复 0 个包`（`exit 0`），且引擎日志出现
+`handover: SEAMLESS`。任一不满足即为回归 —— 引擎侧还会打印
+`handover window opens: burst delivered seq … / multicast at seq … / first multicast seq …`
+用于定位是"序号空间不对齐"还是"突发没追上"。
+
+**注意**（读源码时容易踩）：
+
+* 单播发送必须按**时间表**而不是"每包 sleep"：Python 的 sleep 粒度足以把 6 Mbps 拖到
+  2.4 Mbps（低于实时码率），突发就永远追不上，测的会变成兜底路径而不是会合路径；
+* 目标位置必须从**固定起点基线**算，不能从"当次发送游标"算（后者把已发送量与时钟进度
+  重复计入，突发出现在实时前 375 个包就停）；
+* 组播发送要**逐包推进游标**，不能按 `live_index(now)` 采样（线程被抢占时会跳包，
+  把靶场的抖动记成引擎丢包）；
+* 组播 group 请用不与现网冲突的地址（脚本里用 `239.255.42.42`），且只在实验网卡上跑。
+
 ## 说明与边界
 
 - 这些脚本产出的是**合成内容**：只保证 TS 结构、同步字、连续计数器、IDR NAL 模式正确，**不含真实可解码视频**。
   需要真实画面时，用 `--ts` 指向一个真实录制的 `.ts` 文件即可（脚本对输入文件没有格式假设）。
 - 不要在公网接口上跑 `send_udp.py`（组播会灌到该网段）；测试请限定在 IPTV 口或 loopback。
 - 脚本不参与 `cargo check`；改动它们不需要 CI，但改动引擎代码仍需走 CI（AGENTS §0.1 禁止本地构建）。
+
+> 最后更新：2026-09-15 22:20

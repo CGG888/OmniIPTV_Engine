@@ -30,7 +30,7 @@
 //! - each subscriber owns a pipe; rx writes it, client thread splices
 //!   pipe→TCP (kernel zero-copy on the delivery side)
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::io;
 use std::net::{Ipv4Addr, SocketAddr};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
@@ -247,6 +247,34 @@ impl RtpStamp {
     }
 }
 
+/// What the multicast side should do with one frame while a handover is in
+/// progress (see [`Handover::observe`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Observe {
+    /// Still ahead of the burst — hold it back.
+    Hold,
+    /// The multicast has caught up: stop the unicast, but this frame itself is a
+    /// duplicate of what the client already has (or an older frame), so drop it
+    /// and take the next one.
+    Caught,
+    /// The exact continuation: hand it over now (the seamless switch).
+    Take,
+}
+
+/// Multicast frames buffered for a handover (per held subscriber).
+///
+/// The rendezvous alone is not enough: the operator stops the burst **at** the
+/// catch-up point, so the frame that would complete the rendezvous can be the
+/// very last one the server sends and the window is a single frame wide (the e2e
+/// harness reproduces this: `d == 1` existed for ~3.5 ms and was missed). The
+/// reference implementation solves it with its `pending_list`: it triggers early
+/// and then replays the multicast frames the unicast never delivered. We do the
+/// same with a bounded ring of the most recent frames, flushed in sequence order
+/// at release. 320 frames ≈ 420 KB at 1316 B/frame ≈ 340 ms of a 9 Mbps stream —
+/// enough to cover a join latency plus the burst-end detection, and only ever
+/// allocated for the (one) viewer waiting on a handover.
+const HOLD_QUEUE_FRAMES: usize = 320;
+
 /// Rendezvous between an FCC unicast burst and the multicast it hands over to.
 ///
 /// The operator's FCC server replays **the same stream** over unicast, starting
@@ -263,9 +291,16 @@ impl RtpStamp {
 /// the multicast packets it buffered meanwhile. We reach the same rendezvous
 /// without buffering anything: the session publishes the sequence it has
 /// delivered, the rx thread **drops** multicast frames while they are still
-/// ahead of that progress, and the first frame that is no longer ahead is the
-/// exact continuation of the client's stream (`d == 1`), so the handover is
-/// seamless — no gap, no duplicate, no continuity-counter break.
+/// ahead of that progress, and the frame that is exactly one past it is the
+/// continuation of the client's stream.
+///
+/// Two details the field log forced (see the e2e harness `tools/e2e/fake_fcc.py`):
+/// * the burst runs ~2× real time, so the difference shrinks by **two** per
+///   multicast frame and can step straight over 1 — landing on 0, where it stays.
+///   So "caught up" must be `d <= 1`, not `d == 1`;
+/// * a frame that is *at* the delivered progress is a duplicate, not a
+///   continuation: it must be dropped while the *next* one is taken, otherwise
+///   the client sees a repeated RTP packet (a TS continuity-counter break).
 #[derive(Debug, Default)]
 pub struct Handover {
     /// Last sequence the unicast side delivered, +1 (0 = nothing yet). The +1
@@ -280,9 +315,12 @@ pub struct Handover {
     /// measure the residual hole when the rendezvous is missed.
     last_seq: AtomicU32,
     last_ts: AtomicU32,
-    /// Set by the rx thread on the rendezvous (or by the session on the
-    /// fallback deadline): from here on the subscriber takes multicast frames.
+    /// Set when the multicast has caught up (`d <= 1`): the session stops the
+    /// unicast on this.
     armed: AtomicBool,
+    /// Set when the frame that actually continues the stream has been handed
+    /// over (`d == 1`): only then does the subscriber take every following frame.
+    released: AtomicBool,
     /// Set **only** by a real rendezvous, never by the fallback — this is what
     /// tells a seamless handover from a forced one.
     met: AtomicBool,
@@ -315,13 +353,38 @@ impl Handover {
         self.armed.load(Ordering::Acquire)
     }
 
+    /// True once the frame that continues the stream has been handed over; from
+    /// here on every following frame goes to the client.
+    pub fn released(&self) -> bool {
+        self.released.load(Ordering::Acquire)
+    }
+
+    /// Mark the hold finished (the rx thread does this after flushing).
+    fn mark_released(&self) {
+        self.released.store(true, Ordering::Release);
+    }
+
+    /// What the burst has delivered so far (the flush uses it to pick the frames
+    /// the client still needs).
+    pub fn delivered_seq(&self) -> Option<u16> {
+        self.delivered_raw().map(|(seq, _)| seq)
+    }
+
     /// True only when the takeover was the arithmetic continuation of the burst
     /// (no gap, no duplicate); false after a fallback.
     pub fn met(&self) -> bool {
         self.met.load(Ordering::Acquire)
     }
 
-    /// Release the subscriber without a rendezvous (session-side deadline).
+    /// The rx thread records a continuous handover (the frame right after the
+    /// burst's progress was still buffered, so the flush closes the gap).
+    fn mark_met(&self) {
+        self.met.store(true, Ordering::Release);
+    }
+
+    /// Release the subscriber without a rendezvous (session-side deadline). The
+    /// rx thread still flushes whatever it buffered, so this is "stop waiting",
+    /// not "drop the buffered content".
     pub fn force_arm(&self) {
         self.armed.store(true, Ordering::Release);
     }
@@ -342,6 +405,20 @@ impl Handover {
         self.held_drops.load(Ordering::Relaxed)
     }
 
+    /// `(delivered unicast frame, latest multicast frame)` — both sides of the
+    /// rendezvous, for the handover diagnostics.
+    pub fn progress(&self) -> (Option<RtpStamp>, Option<RtpStamp>) {
+        let delivered = self.delivered_raw().map(|(seq, ts)| RtpStamp { seq, ts });
+        let last = match self.last_seq.load(Ordering::Acquire) {
+            0 => None,
+            raw => Some(RtpStamp {
+                seq: (raw - 1) as u16,
+                ts: self.last_ts.load(Ordering::Relaxed),
+            }),
+        };
+        (delivered, last)
+    }
+
     /// How far the multicast's live progress is ahead of what the burst has
     /// delivered, in RTP packets and in media milliseconds. Read *before* the
     /// fallback release: that difference is the hole the player is about to see.
@@ -357,9 +434,8 @@ impl Handover {
         Some((seq_gap, ts_gap / 90))
     }
 
-    /// Multicast side: feed one frame; `true` = it continues the client's
-    /// stream (the caller forwards it), `false` = still ahead of the burst.
-    fn observe(&self, stamp: RtpStamp) -> bool {
+    /// Multicast side: feed one frame; the caller acts on the returned verdict.
+    fn observe(&self, stamp: RtpStamp) -> Observe {
         if self.first_seq.load(Ordering::Relaxed) == 0 {
             self.first_ts.store(stamp.ts, Ordering::Relaxed);
             let _ = self.first_seq.compare_exchange(
@@ -371,21 +447,28 @@ impl Handover {
         }
         self.last_ts.store(stamp.ts, Ordering::Relaxed);
         self.last_seq.store(stamp.seq as u32 + 1, Ordering::Release);
-        match self.delivered_raw() {
+        let Some((target, _)) = self.delivered_raw() else {
             // The burst has not delivered anything yet: nothing to rendezvous with.
-            None => false,
-            Some((target, _)) => {
-                // `d == 1` is the continuation frame. It is a *stable* state:
-                // once the burst has caught up, both feeds advance at the stream
-                // rate, so the difference stays at one frame until we switch.
-                if stamp.seq.wrapping_sub(target) == 1 {
-                    self.met.store(true, Ordering::Release);
-                    self.armed.store(true, Ordering::Release);
-                    true
-                } else {
-                    false
-                }
+            return Observe::Hold;
+        };
+        match stamp.seq.wrapping_sub(target) as i16 {
+            // Exactly the next frame: the continuation. This is the seamless
+            // switch — the burst ends here and the multicast carries on.
+            1 => {
+                self.met.store(true, Ordering::Release);
+                self.armed.store(true, Ordering::Release);
+                Observe::Take
             }
+            // Caught up, but this frame is what the client already has (the burst
+            // stepped over 1 because it runs faster than real time): stop the
+            // burst now and take the *next* multicast frame.
+            d if d <= 1 => {
+                self.armed.store(true, Ordering::Release);
+                Observe::Caught
+            }
+            // Still ahead of the burst: the burst will deliver this content
+            // itself, forwarding it now would skip the difference.
+            _ => Observe::Hold,
         }
     }
 
@@ -563,6 +646,89 @@ struct Subscriber {
     /// When this connection attached; short-lived (probe) connections get a
     /// shortened drain so a scanning player does not pile up IGMP joins.
     attached_at: std::time::Instant,
+    /// Multicast frames buffered while an FCC handover is pending (see
+    /// [`HOLD_QUEUE_FRAMES`]); empty for every ordinary subscriber.
+    hold_queue: VecDeque<(u16, Vec<u8>)>,
+}
+
+impl Subscriber {
+    /// Write one frame to this client: the dup'd TCP socket when this is the
+    /// channel's sole viewer (single-viewer fast path), else its private pipe.
+    ///
+    /// Returns `true` when the subscriber died and must be reaped. A full pipe or
+    /// socket buffer only **drops** the frame: a slow-but-alive player must never
+    /// be disconnected (that made players zap away mid-stream), and only a
+    /// long-idle zombie is reaped.
+    fn write_frame(&mut self, frame: &[u8], now: Instant, zombie_after: Duration) -> bool {
+        if self.direct {
+            if !self.direct_ready {
+                // HTTP headers not yet on the wire — drop rather than let TS
+                // bytes precede the 200 response.
+                return false;
+            }
+            let Some(fd) = self.direct_fd.as_ref().map(|f| f.as_raw_fd()) else {
+                return true;
+            };
+            let mut sent = 0usize;
+            let mut err: Option<io::Error> = None;
+            while sent < frame.len() {
+                let w = unsafe {
+                    libc::send(
+                        fd,
+                        frame[sent..].as_ptr() as *const libc::c_void,
+                        frame.len() - sent,
+                        libc::MSG_DONTWAIT,
+                    )
+                };
+                if w < 0 {
+                    err = Some(io::Error::last_os_error());
+                    break;
+                }
+                if w == 0 {
+                    err = Some(io::Error::new(
+                        io::ErrorKind::WriteZero,
+                        "send() returned 0",
+                    ));
+                    break;
+                }
+                sent += w as usize;
+            }
+            return match err {
+                None => {
+                    self.last_success = now;
+                    false
+                }
+                Some(e) => match e.kind() {
+                    io::ErrorKind::Interrupted | io::ErrorKind::WouldBlock => {
+                        now.duration_since(self.last_success) > zombie_after
+                    }
+                    _ => true,
+                },
+            };
+        }
+        let w = unsafe {
+            libc::write(
+                self.pipe_w.as_raw_fd(),
+                frame.as_ptr() as *const libc::c_void,
+                frame.len(),
+            )
+        };
+        if w < 0 {
+            return match io::Error::last_os_error().kind() {
+                io::ErrorKind::Interrupted | io::ErrorKind::WouldBlock => {
+                    now.duration_since(self.last_success) > zombie_after
+                }
+                _ => true,
+            };
+        }
+        if (w as usize) != frame.len() {
+            // Partial write to a pipe is a real anomaly; drop rather than
+            // splice a torn frame into this client's stream.
+            return true;
+        }
+        self.last_success = now;
+        false
+    }
 }
 
 struct Channel {
@@ -1228,6 +1394,7 @@ impl ChannelRegistry {
                 direct_fd,
                 direct_ready: false,
                 hold: hold.clone(),
+                hold_queue: VecDeque::new(),
             });
             if direct {
                 info!(
@@ -1860,20 +2027,68 @@ fn channel_rx_loop_inner(channel: &Arc<Channel>) {
                         continue;
                     }
                     // FCC handover rendezvous. While the client is still being
-                    // fed by the unicast burst, a multicast frame that is
-                    // *ahead* of the burst's delivery progress is content the
-                    // burst is about to deliver itself — forwarding it would
-                    // skip the difference (the field's 花屏 + 顿挫). Frames are
-                    // held until the progress reaches the frame right before
-                    // this one, which is the exact continuation of the client's
-                    // stream. Checked before the headers gate because a held
-                    // subscriber must stay silent even once its 200 is out.
-                    if let Some(h) = &sub.hold {
-                        if !h.armed() {
-                            if let Some(s) = stamp {
-                                h.observe(s);
-                            }
+                    // fed by the unicast burst, multicast frames are **buffered**
+                    // instead of forwarded: they are exactly the content between
+                    // the burst's progress and the multicast's live edge — the
+                    // reference implementation's pending chain. One of them is the
+                    // continuation of the client's stream; handing it over is the
+                    // seamless switch (see [`Handover`]). Checked before the
+                    // headers gate because a held subscriber must stay silent even
+                    // once its 200 is out.
+                    //
+                    // The Arc is cloned out of the subscriber first: the flush
+                    // below needs `&mut sub` to write, and a borrow of
+                    // `sub.hold` would still be alive.
+                    let hold = sub.hold.clone();
+                    if let Some(h) = hold {
+                        if !h.released() {
+                            let verdict = stamp.map(|s| h.observe(s));
                             if !h.armed() {
+                                // Still ahead of the burst: keep it, the client
+                                // needs it if the burst stops first.
+                                if let Some(s) = stamp {
+                                    if sub.hold_queue.len() >= HOLD_QUEUE_FRAMES {
+                                        sub.hold_queue.pop_front();
+                                    }
+                                    sub.hold_queue.push_back((s.seq, frame.to_vec()));
+                                }
+                                h.note_held_drop();
+                                continue;
+                            }
+                            // Armed (the rendezvous, or the session's deadline):
+                            // hand over everything the client still needs, in
+                            // sequence order.
+                            let target = h.delivered_seq();
+                            let queued: Vec<(u16, Vec<u8>)> = sub.hold_queue.drain(..).collect();
+                            // If the queue still holds the frame right after the
+                            // burst's progress, the client's stream continues
+                            // without a hole — that is a seamless handover even
+                            // when the session gave up waiting for the exact
+                            // rendezvous (the operator's server often stops on
+                            // that very frame).
+                            if let (Some(first), Some(t)) = (queued.first().map(|(s, _)| *s), target) {
+                                if first.wrapping_sub(t) as i16 <= 1 {
+                                    h.mark_met();
+                                }
+                            }
+                            let mut died = false;
+                            for (seq, bytes) in queued {
+                                let needed = target
+                                    .map(|t| seq.wrapping_sub(t) as i16 > 0)
+                                    .unwrap_or(true);
+                                if needed && sub.write_frame(&bytes, now, zombie_after) {
+                                    dropped.push(sub.id);
+                                    died = true;
+                                    break;
+                                }
+                            }
+                            sub.hold_queue.shrink_to_fit();
+                            h.mark_released();
+                            if died {
+                                continue;
+                            }
+                            if matches!(verdict, Some(Observe::Caught)) {
+                                // …and this frame is one the client already has.
                                 h.note_held_drop();
                                 continue;
                             }
@@ -1882,101 +2097,8 @@ fn channel_rx_loop_inner(channel: &Arc<Channel>) {
                     // Single-viewer fast path: hand the frame straight to the
                     // dup'd client socket (one non-blocking send) instead of
                     // the pipe, eliminating the per-datagram splice-thread wake.
-                    if sub.direct {
-                        if !sub.direct_ready {
-                            // HTTP headers not yet on the wire — drop rather
-                            // than let TS bytes precede the 200 response.
-                            continue;
-                        }
-                        if sub.direct_fd.is_none() {
-                            sub.dead = true;
-                            dropped.push(sub.id);
-                            continue;
-                        }
-                        let fd = sub.direct_fd.as_ref().unwrap().as_raw_fd();
-                        let mut sent = 0usize;
-                        let mut err: Option<io::Error> = None;
-                        while sent < frame.len() {
-                            let w = unsafe {
-                                libc::send(
-                                    fd,
-                                    frame[sent..].as_ptr() as *const libc::c_void,
-                                    frame.len() - sent,
-                                    libc::MSG_DONTWAIT,
-                                )
-                            };
-                            if w < 0 {
-                                err = Some(io::Error::last_os_error());
-                                break;
-                            }
-                            if w == 0 {
-                                err = Some(io::Error::new(
-                                    io::ErrorKind::WriteZero,
-                                    "send() returned 0",
-                                ));
-                                break;
-                            }
-                            sent += w as usize;
-                        }
-                        match err {
-                            None => sub.last_success = now,
-                            Some(e) => match e.kind() {
-                                io::ErrorKind::Interrupted | io::ErrorKind::WouldBlock => {
-                                    // Socket send buffer full — treat exactly
-                                    // like a full subscriber pipe: drop frames,
-                                    // reap only a long-idle zombie.
-                                    if now.duration_since(sub.last_success) > zombie_after {
-                                        sub.dead = true;
-                                        dropped.push(sub.id);
-                                    }
-                                }
-                                _ => {
-                                    // Client gone / hard error.
-                                    sub.dead = true;
-                                    dropped.push(sub.id);
-                                }
-                            },
-                        }
-                        continue;
-                    }
-                    let w = unsafe {
-                        libc::write(
-                            sub.pipe_w.as_raw_fd(),
-                            frame.as_ptr() as *const libc::c_void,
-                            frame.len(),
-                        )
-                    };
-                    if w < 0 {
-                        match io::Error::last_os_error().kind() {
-                            // Transient: either a signal or (crucially) a full
-                            // subscriber pipe. Live multicast must DROP the frame
-                            // for a slow consumer, never disconnect it — an
-                            // interrupted stream makes players zap to another
-                            // channel or stop. The consumer's own splice thread
-                            // detects real disconnects (TCP HUP / pipe EOF) and
-                            // unsubscribes itself.
-                            //
-                            // Only a *zombie* (pipe full for a very long time with
-                            // zero successful writes) is reaped here.
-                            io::ErrorKind::Interrupted | io::ErrorKind::WouldBlock => {
-                                if now.duration_since(sub.last_success) > zombie_after {
-                                    sub.dead = true;
-                                    dropped.push(sub.id);
-                                }
-                            }
-                            // Pipe broken / other hard error: subscriber gone.
-                            _ => {
-                                sub.dead = true;
-                                dropped.push(sub.id);
-                            }
-                        }
-                    } else if (w as usize) != frame.len() {
-                        // Partial write to a pipe is a real anomaly; drop rather
-                        // than corrupt the stream for this client.
-                        sub.dead = true;
+                    if sub.write_frame(frame, now, zombie_after) {
                         dropped.push(sub.id);
-                    } else {
-                        sub.last_success = now;
                     }
                 }
                 if !dropped.is_empty() {
@@ -2281,22 +2403,39 @@ fn join_multicast_raw(
         );
     }
 
-    // Bind to the multicast IP.
-    let mut sin: libc::sockaddr_in = unsafe { std::mem::zeroed() };
-    sin.sin_family = libc::AF_INET as libc::sa_family_t;
-    sin.sin_port = port.to_be();
-    sin.sin_addr.s_addr = u32::from(multicast_ip).to_be();
-    let ret = unsafe {
-        libc::bind(
-            fd,
-            &sin as *const _ as *const libc::sockaddr,
-            std::mem::size_of::<libc::sockaddr_in>() as libc::socklen_t,
-        )
+    // Bind to the multicast IP (the classic IPTV idiom — rtp2httpd does it too).
+    // Some kernels reject a bind to a multicast address with EADDRNOTAVAIL even
+    // though the membership join itself works (WSL1's lxcore, and some
+    // containers). Falling back to INADDR_ANY keeps the stream alive there: it
+    // is the `IP_ADD_MEMBERSHIP` below that filters the datagrams, the group
+    // bind is only an extra socket-level filter.
+    let bind_to = |addr: Ipv4Addr| -> io::Result<()> {
+        let mut sin: libc::sockaddr_in = unsafe { std::mem::zeroed() };
+        sin.sin_family = libc::AF_INET as libc::sa_family_t;
+        sin.sin_port = port.to_be();
+        sin.sin_addr.s_addr = u32::from(addr).to_be();
+        let ret = unsafe {
+            libc::bind(
+                fd,
+                &sin as *const _ as *const libc::sockaddr,
+                std::mem::size_of::<libc::sockaddr_in>() as libc::socklen_t,
+            )
+        };
+        if ret < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(())
     };
-    if ret < 0 {
-        let e = io::Error::last_os_error();
-        unsafe { libc::close(fd) };
-        return Err(e);
+    if let Err(e) = bind_to(multicast_ip) {
+        warn!(
+            "bind to multicast address {}:{} failed ({}), falling back to INADDR_ANY \
+             (the IGMP membership still filters the group)",
+            multicast_ip, port, e
+        );
+        if let Err(e) = bind_to(Ipv4Addr::UNSPECIFIED) {
+            unsafe { libc::close(fd) };
+            return Err(e);
+        }
     }
 
     // Interface index by name.
@@ -2336,12 +2475,54 @@ fn join_multicast_raw(
         )
     };
     if ret < 0 {
-        let e = io::Error::last_os_error();
-        unsafe { libc::close(fd) };
-        return Err(io::Error::new(
-            e.kind(),
-            format!("IP_ADD_MEMBERSHIP {}:{} failed: {}", multicast_ip, port, e),
-        ));
+        let first = io::Error::last_os_error();
+        // `ip_mreqn` (12 bytes, interface by index) is the Linux spelling, but
+        // some stacks reject it with EINVAL — WSL1's lxcore does, which made
+        // multicast unreceivable there. Retry with the classic 8-byte `ip_mreq`
+        // (interface by **address**): the same membership, portably spelled, and
+        // the router accepts either.
+        #[repr(C)]
+        struct ip_mreq {
+            imr_multiaddr: libc::in_addr,
+            imr_interface: libc::in_addr,
+        }
+        let iface_addr = interface_name
+            .as_deref()
+            .and_then(crate::iface::ipv4_of)
+            .unwrap_or(Ipv4Addr::UNSPECIFIED);
+        let mreq = ip_mreq {
+            imr_multiaddr: libc::in_addr {
+                s_addr: u32::from(multicast_ip).to_be(),
+            },
+            imr_interface: libc::in_addr {
+                s_addr: u32::from(iface_addr).to_be(),
+            },
+        };
+        let ret2 = unsafe {
+            libc::setsockopt(
+                fd,
+                libc::IPPROTO_IP,
+                libc::IP_ADD_MEMBERSHIP,
+                &mreq as *const _ as *const libc::c_void,
+                std::mem::size_of::<ip_mreq>() as libc::socklen_t,
+            )
+        };
+        if ret2 < 0 {
+            let e = io::Error::last_os_error();
+            unsafe { libc::close(fd) };
+            return Err(io::Error::new(
+                e.kind(),
+                format!(
+                    "IP_ADD_MEMBERSHIP {}:{} failed: {} (ip_mreqn form: {})",
+                    multicast_ip, port, e, first
+                ),
+            ));
+        }
+        warn!(
+            "IP_ADD_MEMBERSHIP {}:{} via ip_mreqn failed ({}), joined with the classic \
+             ip_mreq form on {}",
+            multicast_ip, port, first, iface_addr
+        );
     }
 
     let ttl: libc::c_int = multicast_ttl as libc::c_int;
@@ -2353,15 +2534,13 @@ fn join_multicast_raw(
             &ttl as *const _ as *const libc::c_void,
             std::mem::size_of_val(&ttl) as libc::socklen_t,
         );
-        let loop_off: libc::c_int = 0;
-        libc::setsockopt(
-            fd,
-            libc::IPPROTO_IP,
-            libc::IP_MULTICAST_LOOP,
-            &loop_off as *const _ as *const libc::c_void,
-            std::mem::size_of_val(&loop_off) as libc::socklen_t,
-        );
     }
+    // IP_MULTICAST_LOOP is deliberately **not** cleared here. It governs whether
+    // multicast *this socket sends* is looped back, and this socket is
+    // receive-only — on Linux the call is a no-op, but WSL1's lxcore reads it as
+    // "this socket does not accept looped-back multicast", which silently kills
+    // every local source (the e2e harness could join the group and still receive
+    // nothing). Nothing is sent from here, so the setting has no use anyway.
 
     // Non-blocking for poll-driven rx.
     let flags = unsafe { libc::fcntl(fd, libc::F_GETFL, 0) };
@@ -2614,21 +2793,44 @@ mod tests {
     fn handover_arms_only_on_the_continuation_frame() {
         let h = Handover::new();
         // Nothing delivered yet: no rendezvous is possible.
-        assert!(!h.observe(RtpStamp { seq: 10, ts: 0 }));
-        assert!(!h.armed());
+        assert_eq!(h.observe(RtpStamp { seq: 10, ts: 0 }), Observe::Hold);
+        assert!(!h.armed() && !h.released());
 
         h.set_delivered(RtpStamp { seq: 100, ts: 90_000 });
         // The multicast is still ahead (the burst has not caught up): held.
-        assert!(!h.observe(RtpStamp { seq: 180, ts: 162_000 }));
-        assert!(!h.observe(RtpStamp { seq: 101 + 1, ts: 91_800 + 1 }));
-        assert!(!h.armed());
-        // …and the exact continuation arms it.
-        assert!(h.observe(RtpStamp { seq: 101, ts: 90_900 }));
+        assert_eq!(h.observe(RtpStamp { seq: 180, ts: 162_000 }), Observe::Hold);
+        assert_eq!(h.observe(RtpStamp { seq: 102, ts: 91_800 }), Observe::Hold);
+        assert!(!h.armed() && !h.released());
+        // …and the exact continuation is taken.
+        assert_eq!(h.observe(RtpStamp { seq: 101, ts: 90_900 }), Observe::Take);
         assert!(h.armed() && h.met());
-        // Once armed the rx thread stops consulting the rendezvous at all (the
-        // hold gate checks `armed()` first), so a repeated call is harmless: it
-        // still answers "this frame does not continue a burst that is over".
-        assert!(h.observe(RtpStamp { seq: 101, ts: 90_900 }));
+        // `released` is the rx thread's verdict *after* it flushed the buffer.
+        assert!(!h.released());
+        h.mark_released();
+        assert!(h.released());
+    }
+
+    /// Field/e2e case: the burst runs ~2× real time, so the difference shrinks
+    /// by two per multicast frame and steps **over** 1, landing on 0 where it
+    /// stays. "Caught up" must therefore be `d <= 1`, but the frame at 0 is a
+    /// duplicate and must be dropped while the next one is taken — otherwise the
+    /// client receives a repeated RTP packet (a continuity-counter break).
+    #[test]
+    fn handover_steps_over_the_exact_frame_without_duplicating_it() {
+        let h = Handover::new();
+        h.set_delivered(RtpStamp { seq: 100, ts: 90_000 });
+        assert_eq!(h.observe(RtpStamp { seq: 104, ts: 93_600 }), Observe::Hold);
+        assert_eq!(h.observe(RtpStamp { seq: 102, ts: 91_800 }), Observe::Hold);
+        // Landed on what the client already has: stop the burst, drop this one.
+        assert_eq!(h.observe(RtpStamp { seq: 100, ts: 90_000 }), Observe::Caught);
+        assert!(h.armed(), "the session must stop the unicast here");
+        assert!(!h.released(), "…but this frame is a duplicate, not the switch");
+        assert!(!h.met(), "a duplicate is not a seamless rendezvous");
+        // The very next frame continues the stream.
+        assert_eq!(h.observe(RtpStamp { seq: 101, ts: 90_900 }), Observe::Take);
+        assert!(h.met());
+        h.mark_released();
+        assert!(h.released());
     }
 
     /// Sequence numbers wrap at 16 bits; the rendezvous must survive the wrap.
@@ -2636,9 +2838,11 @@ mod tests {
     fn handover_survives_sequence_wraparound() {
         let h = Handover::new();
         h.set_delivered(RtpStamp { seq: 65_535, ts: 1_000 });
-        assert!(!h.observe(RtpStamp { seq: 5, ts: 2_000 }));
-        assert!(h.observe(RtpStamp { seq: 0, ts: 2_100 }));
+        assert_eq!(h.observe(RtpStamp { seq: 5, ts: 2_000 }), Observe::Hold);
+        assert_eq!(h.observe(RtpStamp { seq: 0, ts: 2_100 }), Observe::Take);
         assert!(h.armed() && h.met());
+        h.mark_released();
+        assert!(h.released());
     }
 
     /// A missed rendezvous (the operator stopped before catching up) must be
@@ -2647,11 +2851,12 @@ mod tests {
     fn handover_reports_the_residual_gap_when_forced() {
         let h = Handover::new();
         h.set_delivered(RtpStamp { seq: 1_000, ts: 900_000 });
-        // The multicast is 300 packets (~2.1 s) ahead and stays there.
-        assert!(!h.observe(RtpStamp { seq: 1_300, ts: 900_000 + 270_000 }));
+        // The multicast is 300 packets (~3.3 s) ahead and stays there.
+        assert_eq!(h.observe(RtpStamp { seq: 1_300, ts: 900_000 + 270_000 }), Observe::Hold);
         assert_eq!(h.switch_gap(), Some((300, 3_000)));
         h.force_arm();
         assert!(h.armed());
+        assert!(!h.released(), "the rx thread still has to flush what it buffered");
         assert!(!h.met(), "a deadline release is not a rendezvous");
     }
 

@@ -27,6 +27,13 @@ const GROUP_DEPTH: usize = 2;
 pub struct UnicastSession {
     /// `hls`（播放列表 + 分片）/ `http`（单条 HTTP 流）/ `rtsp`。
     pub kind: &'static str,
+    /// `live`（单播直播）/ `catchup`（回看 / 时移）。
+    ///
+    /// 同一条 `/http/*` 通路既承载直播单播也承载回看（回看只是 query 里多了
+    /// `playseek` / `starttime` 之类的时间参数），面板上必须分得清：判据与
+    /// `seek::is_catchup` 同源（= 引擎真正会改写的那些参数），所以标签不会和
+    /// "引擎到底把它当什么处理"打架。
+    pub mode: &'static str,
     /// 上游 authority（`host:port`）。
     pub authority: String,
     /// 分组前缀（展示用）。
@@ -46,6 +53,7 @@ pub struct UnicastSession {
 #[derive(Debug, Clone)]
 struct Entry {
     kind: &'static str,
+    mode: &'static str,
     authority: String,
     group: String,
     example_path: String,
@@ -69,15 +77,19 @@ impl Registry {
     }
 
     /// 登记或刷新一个会话，返回可在流式响应期间继续记账的句柄。
+    ///
+    /// `mode` 是 `live` / `catchup`（见 [`UnicastSession::mode`]）；它进分组键，
+    /// 因为"看直播"和"回看同一频道"是两次不同的播放，混成一行会让面板误报。
     pub fn begin(
         self: &Arc<Self>,
         kind: &'static str,
+        mode: &'static str,
         authority: &str,
         path: &str,
         peer: &str,
     ) -> Handle {
         let group = group_key(path);
-        let key = format!("{}|{}|{}", kind, authority, group);
+        let key = format!("{}|{}|{}|{}", kind, mode, authority, group);
         let now = Instant::now();
         {
             let mut map = self.sessions.lock().unwrap();
@@ -85,6 +97,7 @@ impl Registry {
             map.retain(|_, e| now.duration_since(e.last_seen) < IDLE_TIMEOUT);
             let entry = map.entry(key.clone()).or_insert_with(|| Entry {
                 kind,
+                mode,
                 authority: authority.to_string(),
                 group: group.clone(),
                 example_path: path.to_string(),
@@ -117,6 +130,7 @@ impl Registry {
             .values()
             .map(|e| UnicastSession {
                 kind: e.kind,
+                mode: e.mode,
                 authority: e.authority.clone(),
                 group: e.group.clone(),
                 example_path: e.example_path.clone(),
@@ -207,25 +221,33 @@ mod tests {
     #[test]
     fn sessions_are_grouped_counted_and_swept() {
         let reg = Registry::new();
-        let h1 = reg.begin("hls", "10.0.0.5:8080", "/p/ch/index.m3u8", "192.168.1.9:5000");
+        let h1 = reg.begin("hls", "live", "10.0.0.5:8080", "/p/ch/index.m3u8", "192.168.1.9:5000");
         h1.status(200);
         h1.add_bytes(354);
         // The segments of the same play land in the same session.
-        let h2 = reg.begin("hls", "10.0.0.5:8080", "/p/ch/1/seg1.ts", "192.168.1.9:5000");
+        let h2 = reg.begin("hls", "live", "10.0.0.5:8080", "/p/ch/1/seg1.ts", "192.168.1.9:5000");
         h2.add_bytes(1000);
         // A different channel or authority is a different session.
-        reg.begin("hls", "10.0.0.5:8080", "/p/other/index.m3u8", "192.168.1.9:5000");
-        reg.begin("rtsp", "10.0.0.6:554", "/live", "192.168.1.9:5000");
+        reg.begin("hls", "live", "10.0.0.5:8080", "/p/other/index.m3u8", "192.168.1.9:5000");
+        reg.begin("rtsp", "live", "10.0.0.6:554", "/live", "192.168.1.9:5000");
+        // Watching the *same* channel as catch-up is a different play: the mode
+        // is part of the identity, so the panel never merges 直播 with 回看.
+        reg.begin("hls", "catchup", "10.0.0.5:8080", "/p/ch/index.m3u8", "192.168.1.9:5000");
 
         let snaps = reg.snapshot();
-        assert_eq!(snaps.len(), 3);
+        assert_eq!(snaps.len(), 4);
         let ours = snaps
             .iter()
-            .find(|s| s.group == "/p/ch")
-            .expect("the channel's session");
+            .find(|s| s.group == "/p/ch" && s.mode == "live")
+            .expect("the channel's live session");
         assert_eq!(ours.requests, 2);
         assert_eq!(ours.bytes, 1354);
         assert_eq!(ours.last_status, 200);
         assert_eq!(ours.peer, "192.168.1.9:5000");
+        let replay = snaps
+            .iter()
+            .find(|s| s.group == "/p/ch" && s.mode == "catchup")
+            .expect("the catch-up session of the same channel");
+        assert_eq!(replay.requests, 1);
     }
 }

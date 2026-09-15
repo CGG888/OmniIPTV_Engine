@@ -1250,9 +1250,15 @@ pub async fn rtsp_proxy(
         .unwrap_or("")
         .to_string();
     let rtsp_path = format!("/{}/{}", host, path);
+    // RTSP carries catch-up too (`?playseek=…`), so it gets the same 单播/回看 label.
+    let rtsp_mode: &'static str = if crate::seek::is_catchup(&query, &seek_config(&state)) {
+        "catchup"
+    } else {
+        "live"
+    };
     let rtsp_session = state
         .unicast_sessions
-        .begin("rtsp", &format!("{}:{}", host, port), &rtsp_path, &rtsp_peer);
+        .begin("rtsp", rtsp_mode, &format!("{}:{}", host, port), &rtsp_path, &rtsp_peer);
 
     let rtsp_iface = state.settings.network.unicast_interface.clone();
     let mut client = upstream::RtspClient::connect(host, port, rtsp_iface.as_deref())
@@ -1641,9 +1647,16 @@ pub async fn http_proxy(
     } else {
         "http"
     };
+    // 单播直播 vs 回看（时移）：面板必须分得清 —— 判据与 seek 改写同源，见
+    // `seek::is_catchup`。回看的 query 里带 `playseek`/`starttime` 之类的时间参数。
+    let session_mode: &'static str = if crate::seek::is_catchup(&query, &seek_config(&state)) {
+        "catchup"
+    } else {
+        "live"
+    };
     let session = state
         .unicast_sessions
-        .begin(session_kind, &host_port, &path, &peer);
+        .begin(session_kind, session_mode, &host_port, &path, &peer);
 
     // The player's own headers are relayed upstream (full passthrough) unless
     // `[network] upstream_user_agent` / `upstream_referer` override them.

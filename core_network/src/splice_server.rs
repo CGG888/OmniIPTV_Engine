@@ -1178,6 +1178,23 @@ fn fcc_handover_wait(
     if handover.armed() {
         return 0;
     }
+    // One line at the critical moment: the burst has stopped (or is trickling)
+    // and this is the difference the rendezvous has to close. Without it a
+    // "NOT seamless" verdict says nothing about *why* (wrong sequence space?
+    // burst never caught up? multicast not flowing?).
+    {
+        let (delivered, last) = handover.progress();
+        info!(
+            "FCC {}:{} handover window opens: burst delivered seq {:?}, multicast at seq {:?}, \
+             first multicast seq {:?}, {} frames held so far",
+            mcast_ip,
+            mcast_port,
+            delivered.map(|s| s.seq),
+            last.map(|s| s.seq),
+            handover.first().map(|s| s.seq),
+            handover.held_drops()
+        );
+    }
     let deadline = Instant::now() + HANDOVER_WAIT;
     let mut buf = vec![0u8; 2048];
     let mut fds = [libc::pollfd {
@@ -1240,9 +1257,17 @@ fn fcc_handover_wait(
             .unwrap_or_else(|| "unknown".to_string());
         handover.force_arm();
         info!(
-            "FCC {}:{} handover deadline after {:?}: releasing the subscriber with a residual gap of {}",
+            "FCC {}:{} handover deadline after {:?}: releasing the subscriber with a residual gap of {} \
+             (the buffered frames still close whatever part of it they cover)",
             mcast_ip, mcast_port, HANDOVER_WAIT, hole
         );
+    }
+    // Give the rx thread a moment to flush its buffered frames and record
+    // whether the handover ended up continuous: the caller's summary line reads
+    // that verdict, and printing it before the flush would misreport it.
+    let settle = Instant::now() + Duration::from_millis(80);
+    while !handover.released() && Instant::now() < settle {
+        std::thread::sleep(Duration::from_millis(2));
     }
     tail_packets
 }
