@@ -1083,6 +1083,10 @@ struct ChannelState {
     /// Frames dropped because a client's backlog hit [`PENDING_FRAMES_MAX`]
     /// (it stopped draining for long enough to fall hopelessly behind).
     pending_drops_total: u64,
+    /// Times a client's socket was full when a frame was due (backpressure
+    /// events). Non-zero with `pending_drops_total == 0` is the healthy case:
+    /// the player hiccuped and the engine absorbed it without losing a frame.
+    pending_stalls_total: u64,
     /// FCC phase of the *client-facing* stream (see [`ChannelSnapshot::fcc`]).
     /// Diagnostics only: it exists so `/status` can show that a zap is being
     /// served from the operator's unicast burst before the multicast takes over.
@@ -1133,6 +1137,11 @@ struct Subscriber {
     /// Frames thrown away because `pending` hit [`PENDING_FRAMES_MAX`]
     /// (a client that far behind is not playing this stream live).
     pending_dropped: u64,
+    /// How many times the backlog drain hit a full socket and had to wait for
+    /// the next batch (i.e. the client pushed back). Non-zero with
+    /// `pending_dropped == 0` is the healthy case: the player hiccuped and the
+    /// engine absorbed it **without losing a frame**.
+    pending_stalls: u64,
 }
 
 /// What happened to one frame handed to [`Subscriber::write_frame`].
@@ -1271,6 +1280,7 @@ impl Subscriber {
                 WriteOutcome::Dropped => {
                     // Still alive, socket full: put it back at the head and stop.
                     self.pending.push_front((stamp, bytes));
+                    self.pending_stalls = self.pending_stalls.saturating_add(1);
                     return true;
                 }
                 WriteOutcome::Dead => return false,
@@ -1429,6 +1439,8 @@ pub struct ChannelSnapshot {
     /// Frames dropped because one client's owed-frame backlog overflowed
     /// (`client too slow to drain`, never the network's fault).
     pub pending_drops_total: u64,
+    /// Backpressure events: the client's socket was full when a frame was due.
+    pub pending_stalls_total: u64,
     /// FCC (fast zapping) phase of this channel:
     /// `"none"` (no `?fcc=`), `"requesting"` (FMT 2 sent), `"unicast"` (the
     /// player is being served the operator's burst), `"multicast"` (switched),
@@ -1661,6 +1673,7 @@ impl ChannelRegistry {
                 reorder_recovered_total: st.reorder_recovered_total,
                 reorder_lost_total: st.reorder_lost_total,
                 pending_drops_total: st.pending_drops_total,
+                pending_stalls_total: st.pending_stalls_total,
                 fcc: match st.fcc_phase {
                     1 => "requesting",
                     2 => "unicast",
@@ -1717,6 +1730,7 @@ impl ChannelRegistry {
                 reorder_recovered_total: 0,
                 reorder_lost_total: 0,
                 pending_drops_total: 0,
+                pending_stalls_total: 0,
                 fcc: if p.phase >= 2 { "unicast" } else { "requesting" },
             });
         }
@@ -1960,6 +1974,7 @@ impl ChannelRegistry {
                 hold_queue: VecDeque::new(),
                 pending: VecDeque::new(),
                 pending_dropped: 0,
+                pending_stalls: 0,
             });
             if direct {
                 info!(
@@ -2285,6 +2300,8 @@ fn channel_rx_loop_inner(channel: &Arc<Channel>) {
     let mut late_drops: u64 = 0;
     // Frames dropped because a client's owed-frame backlog overflowed.
     let mut pending_dropped_batch: u64 = 0;
+    // Times a backlog drain had to wait for the client (backpressure events).
+    let mut pending_stalls_batch: u64 = 0;
     // Stale-join refresh bookkeeping (see JOIN_REFRESH_INTERVAL above).
     let mut refresh_attempts: u32 = 0;
     let mut refresh_deadline = Instant::now() + JOIN_REFRESH_INTERVAL;
@@ -2634,7 +2651,11 @@ fn channel_rx_loop_inner(channel: &Arc<Channel>) {
                 st.pending_drops_total = st
                     .pending_drops_total
                     .saturating_add(pending_dropped_batch);
+                st.pending_stalls_total = st
+                    .pending_stalls_total
+                    .saturating_add(pending_stalls_batch);
                 pending_dropped_batch = 0;
+                pending_stalls_batch = 0;
                 reorder_recovered = 0;
                 late_drops = 0;
                 mode_switches = 0;
@@ -2834,10 +2855,13 @@ fn channel_rx_loop_inner(channel: &Arc<Channel>) {
                             h.set_queue_first(None);
                             sub.hold_queue.shrink_to_fit();
                             h.mark_released();
+                            let stalls_before = sub.pending_stalls;
                             if !sub.drain_pending(now, zombie_after) {
                                 dropped.push(sub.id);
                                 continue;
                             }
+                            pending_stalls_batch = pending_stalls_batch
+                                .saturating_add(sub.pending_stalls - stalls_before);
                             if matches!(verdict, Some(Observe::Caught)) {
                                 // …and this frame is one the client already has.
                                 h.note_held_drop();
@@ -2869,11 +2893,14 @@ fn channel_rx_loop_inner(channel: &Arc<Channel>) {
                             sub.queue_pending(None, frame);
                         }
                         let pending_before = sub.pending_dropped;
+                        let stalls_before = sub.pending_stalls;
                         if !sub.drain_pending(now, zombie_after) {
                             dropped.push(sub.id);
                         }
                         pending_dropped_batch = pending_dropped_batch
                             .saturating_add(sub.pending_dropped - pending_before);
+                        pending_stalls_batch = pending_stalls_batch
+                            .saturating_add(sub.pending_stalls - stalls_before);
                         continue;
                     }
                     // Single-viewer fast path: hand the frame straight to the
@@ -3028,6 +3055,7 @@ impl Channel {
                 reorder_recovered_total: 0,
                 reorder_lost_total: 0,
                 pending_drops_total: 0,
+                pending_stalls_total: 0,
                 fcc_phase: 0,
             }),
             state_cond: Condvar::new(),
@@ -3399,6 +3427,7 @@ mod tests {
             reorder_recovered_total: 0,
             reorder_lost_total: 0,
             pending_drops_total: 0,
+            pending_stalls_total: 0,
             fcc_phase: 0,
         }
     }

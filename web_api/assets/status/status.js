@@ -224,9 +224,11 @@
     }
     // Backlog overflow: the engine dropped frames because *this* client stopped
     // draining (player stalled / too slow), not because the line lost packets.
-    if (ch.pending_drops_total) {
-      head += '<div class="subs">客户端积压丢弃 <b>' + ch.pending_drops_total +
-        "</b> 包（播放器停读太久，非网络丢包）</div>";
+    if (ch.pending_drops_total || ch.client_stalls_total) {
+      head += '<div class="subs">客户端背压: 停读 <b>' + (ch.client_stalls_total || 0) +
+        "</b> 次 · 积压丢弃 <b>" + (ch.pending_drops_total || 0) +
+        "</b> 包" + ((ch.client_stalls_total || 0) && !ch.pending_drops_total
+          ? "（已全部排队补发，未丢帧）" : "（丢弃是播放器停读太久，非网络丢包）") + "</div>";
     }
     if (subs.length === 0) {
       return head + '<div class="subs">客户端：无客户端（等待播放器接入）</div>';

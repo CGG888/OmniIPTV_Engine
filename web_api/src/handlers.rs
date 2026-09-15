@@ -322,6 +322,12 @@ pub(crate) async fn build_diag(state: &Arc<AppState>) -> Value {
                 // problem, never the network's. Distinguishes "my player is too
                 // slow" from "the line is losing packets" without guessing.
                 "pending_drops_total": c.pending_drops_total,
+                // Backpressure events: the client's socket was full when a frame
+                // was due. Non-zero with `pending_drops_total == 0` means the
+                // player stalled and the engine absorbed it without losing a
+                // frame — i.e. the stream is healthy and any *visible* glitch is
+                // downstream of this engine.
+                "client_stalls_total": c.pending_stalls_total,
                 "channel": channel_tag,
                 "viewers": c.subscriber_count,
                 "packets_total": c.packets_total,
