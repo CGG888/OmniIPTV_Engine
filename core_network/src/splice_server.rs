@@ -610,6 +610,27 @@ fn handle_rtp_subscribe(
         }
         if let Some(h) = &handover {
             let term_seqn = h.first().map(|s| s.seq.wrapping_add(2)).unwrap_or(0);
+            // Cross-check the sequence rendezvous against the media clock: the
+            // mechanism assumes both feeds number the **same content timeline**,
+            // and an operator that re-stamps the unicast RTP sequence numbers
+            // would make the arm fire at the wrong content position — bytes stay
+            // "continuous" while the picture jumps (花屏 with no visible gap).
+            // The 90 kHz timestamp is content-derived, so this tells them apart.
+            match h.ts_gap_ms() {
+                Some(ms) if ms.abs() > 200 => warn!(
+                    "FCC {}:{} handover: the sequence rendezvous aligned a DIFFERENT content \
+                     position — burst vs multicast media clock differ by {} ms (expected about one \
+                     frame, ~40 ms); the operator is likely re-stamping the unicast RTP sequence \
+                     numbers, so the switch needs timestamp alignment",
+                    multicast_ip, port, ms
+                ),
+                Some(ms) => info!(
+                    "FCC {}:{} handover: content alignment ok — burst vs multicast media clock \
+                     differ by {} ms",
+                    multicast_ip, port, ms
+                ),
+                None => {}
+            }
             if h.met() {
                 info!(
                     "FCC {}:{} handover: SEAMLESS — the multicast frame right after the burst's last \

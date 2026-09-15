@@ -463,6 +463,14 @@ pub struct Handover {
     last_ts: AtomicU32,
     /// Oldest multicast frame still in the hold queue, +1 (0 = empty).
     queue_first: AtomicU32,
+    /// Its media clock: the frame the flush will actually hand over next (the
+    /// alignment check must compare *that* one, not the newest received frame,
+    /// whose distance is just the buffer depth).
+    queue_first_ts: AtomicU32,
+    /// Media-clock alignment measured **at the flush** (biased by +1 so 0 = unset):
+    /// the queue is empty by the time the session logs its verdict, so the value
+    /// has to be captured while the frame is still known.
+    align_ms_biased: AtomicU32,
     /// Set when the multicast has caught up (`d <= 1`): the session stops the
     /// unicast on this.
     armed: AtomicBool,
@@ -575,10 +583,14 @@ impl Handover {
     }
 
     /// The oldest multicast frame still buffered, +1 (0 = queue empty). Published
-    /// by the rx thread so the session can report the *real* hole.
-    fn set_queue_first(&self, seq: Option<u16>) {
-        match seq {
-            Some(seq) => self.queue_first.store(seq as u32 + 1, Ordering::Release),
+    /// by the rx thread so the session can report the *real* hole and the
+    /// alignment of the frame it is about to hand over.
+    fn set_queue_first(&self, first: Option<RtpStamp>) {
+        match first {
+            Some(s) => {
+                self.queue_first_ts.store(s.ts, Ordering::Relaxed);
+                self.queue_first.store(s.seq as u32 + 1, Ordering::Release);
+            }
             None => self.queue_first.store(0, Ordering::Release),
         }
     }
@@ -599,6 +611,39 @@ impl Handover {
         }
         let gap = (first - 1) as u16;
         Some(gap.wrapping_sub(target).wrapping_add(1) as i16 as i32)
+    }
+
+    /// Record the alignment measured at the flush (rx thread).
+    fn set_alignment_ms(&self, ms: i32) {
+        self.align_ms_biased
+            .store((ms + 32_768 + 1) as u32, Ordering::Release);
+    }
+
+    /// The burst's last delivered media clock (for the alignment measurement).
+    pub fn delivered_ts(&self) -> Option<u32> {
+        self.delivered_raw().map(|(_, ts)| ts)
+    }
+
+    /// Media-clock difference between the burst's last delivered frame and the
+    /// multicast frame the flush is about to hand over, in milliseconds.
+    ///
+    /// This is the cross-check the sequence rendezvous cannot provide: the whole
+    /// mechanism assumes both feeds number the **same content timeline**, and an
+    /// operator that re-stamps the unicast RTP sequence numbers would make the arm
+    /// fire at the wrong content position — the byte stream stays "continuous"
+    /// while the picture jumps, which is exactly 花屏 with no visible gap. The
+    /// 90 kHz timestamp is content-derived, so a small value (about one frame)
+    /// confirms the alignment and a large one exposes the misalignment.
+    ///
+    /// Compare against the **oldest buffered** frame, not the newest received one:
+    /// the newest is simply `buffer depth` ahead, which is what a first version of
+    /// this check got wrong (it reported 308 ms — exactly the 278 held frames —
+    /// and would have sent the field chasing a phantom).
+    pub fn ts_gap_ms(&self) -> Option<i32> {
+        match self.align_ms_biased.load(Ordering::Acquire) {
+            0 => None,
+            v => Some(v as i32 - 32_768 - 1),
+        }
     }
 
     /// `(delivered unicast frame, latest multicast frame)` — both sides of the
@@ -844,7 +889,7 @@ struct Subscriber {
     attached_at: std::time::Instant,
     /// Multicast frames buffered while an FCC handover is pending (see
     /// [`HOLD_QUEUE_FRAMES`]); empty for every ordinary subscriber.
-    hold_queue: VecDeque<(u16, Vec<u8>)>,
+    hold_queue: VecDeque<(RtpStamp, Vec<u8>)>,
 }
 
 /// What happened to one frame handed to [`Subscriber::write_frame`].
@@ -2298,7 +2343,7 @@ fn channel_rx_loop_inner(channel: &Arc<Channel>) {
                             // this fires as soon as the trickle closes the gap.
                             if !h.armed() {
                                 if let (Some(first), Some(delivered)) = (
-                                    sub.hold_queue.front().map(|(s, _)| *s),
+                                    sub.hold_queue.front().map(|(s, _)| s.seq),
                                     h.delivered_seq(),
                                 ) {
                                     if delivered.wrapping_add(1).wrapping_sub(first) as i16 >= 0 {
@@ -2313,7 +2358,7 @@ fn channel_rx_loop_inner(channel: &Arc<Channel>) {
                                     if sub.hold_queue.len() >= HOLD_QUEUE_FRAMES {
                                         sub.hold_queue.pop_front();
                                     }
-                                    sub.hold_queue.push_back((s.seq, frame.to_vec()));
+                                    sub.hold_queue.push_back((s, frame.to_vec()));
                                     h.set_queue_first(sub.hold_queue.front().map(|(s, _)| *s));
                                 }
                                 h.note_held_drop();
@@ -2323,17 +2368,25 @@ fn channel_rx_loop_inner(channel: &Arc<Channel>) {
                             // hand over everything the client still needs, in
                             // sequence order.
                             let target = h.delivered_seq();
-                            let queued: Vec<(u16, Vec<u8>)> = sub.hold_queue.drain(..).collect();
+                            let queued: Vec<(RtpStamp, Vec<u8>)> = sub.hold_queue.drain(..).collect();
                             // If the queue still holds the frame right after the
                             // burst's progress, the client's stream continues
                             // without a hole — that is a seamless handover even
                             // when the session gave up waiting for the exact
                             // rendezvous (the operator's server often stops on
                             // that very frame).
-                            if let (Some(first), Some(t)) = (queued.first().map(|(s, _)| *s), target) {
+                            if let (Some(first), Some(t)) = (queued.first().map(|(s, _)| s.seq), target) {
                                 if first.wrapping_sub(t) as i16 <= 1 {
                                     h.mark_met();
                                 }
+                            }
+                            // Record the media-clock alignment while the queue head
+                            // is still known: this is the cross-check for a
+                            // re-stamped unicast sequence space (see `ts_gap_ms`).
+                            if let (Some(first), Some(dts)) =
+                                (queued.first().map(|(s, _)| *s), h.delivered_ts())
+                            {
+                                h.set_alignment_ms(first.ts.wrapping_sub(dts) as i32 / 90);
                             }
                             let mut died = false;
                             // One line with the exact flush boundaries **and** the
@@ -2344,7 +2397,7 @@ fn channel_rx_loop_inner(channel: &Arc<Channel>) {
                             // same IPTV uplink) — the field's smoking gun for
                             // "花屏 even though the rendezvous fired".
                             let (q_first, q_last) = match (queued.first(), queued.last()) {
-                                (Some((f, _)), Some((l, _))) => (Some(*f), Some(*l)),
+                                (Some((f, _)), Some((l, _))) => (Some(f.seq), Some(l.seq)),
                                 _ => (None, None),
                             };
                             let expected = match (q_first, q_last) {
@@ -2416,10 +2469,11 @@ fn channel_rx_loop_inner(channel: &Arc<Channel>) {
                             // sized for that (field: 1140 frames ≈ 1.5 MB).
                             let flush_deadline = now + Duration::from_millis(3000);
                             let mut lost = 0u64;
-                            for (seq, bytes) in queued {
+                            for (stamp, bytes) in queued {
                                 if died {
                                     break;
                                 }
+                                let seq = stamp.seq;
                                 let needed = target
                                     .map(|t| seq.wrapping_sub(t) as i16 > 0)
                                     .unwrap_or(true);
@@ -3305,11 +3359,28 @@ mod tests {
         assert!(h.released());
     }
 
+    /// The media-clock cross-check: a sequence rendezvous that lands on a
+    /// different content position (an operator re-stamping the unicast sequence
+    /// numbers) must be visible, because the byte stream still looks continuous.
+    #[test]
+    fn handover_reports_the_media_clock_alignment() {
+        let h = Handover::new();
+        assert_eq!(h.ts_gap_ms(), None, "no flush yet");
+        // One frame apart (aligned) …
+        h.set_alignment_ms(40);
+        assert_eq!(h.ts_gap_ms(), Some(40));
+        // … versus a re-stamped sequence space that lands 1.3 s off.
+        h.set_alignment_ms(-1_300);
+        assert_eq!(h.ts_gap_ms(), Some(-1_300));
+        // The published clock is what the measurement reads.
+        h.set_delivered(RtpStamp { seq: 100, ts: 900_000 });
+        assert_eq!(h.delivered_ts(), Some(900_000));
+    }
+
     /// A missed rendezvous (the operator stopped before catching up) must be
     /// reported with the size of the hole the player is about to see.
     #[test]
-    fn handover_reports_the_residual_gap_when_forced() {
-        let h = Handover::new();
+    fn handover_reports_the_residual_gap_when_forced() {        let h = Handover::new();
         h.set_delivered(RtpStamp { seq: 1_000, ts: 900_000 });
         // The multicast is 300 packets (~3.3 s) ahead and stays there.
         assert_eq!(h.observe(RtpStamp { seq: 1_300, ts: 900_000 + 270_000 }), Observe::Hold);
