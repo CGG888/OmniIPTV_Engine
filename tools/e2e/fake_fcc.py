@@ -316,7 +316,7 @@ def classify_psi(pkt: bytes):
     return None
 
 
-def verify(url: str, seconds: float, require_psi_late: bool = False):
+def verify(url: str, seconds: float, require_psi_late: bool = False, read_delay_ms: float = 0.0):
     import urllib.request
 
     print(f"[verify] 连接 {url}", flush=True)
@@ -328,6 +328,7 @@ def verify(url: str, seconds: float, require_psi_late: bool = False):
     received = 0
     missing = 0
     duplicates = 0
+    out_of_place = 0
     gap_at = []  # (内容位置, 缺口)
     first_index = None
     pat_at = []  # 收到 PAT 的时间点（相对开始）
@@ -337,6 +338,9 @@ def verify(url: str, seconds: float, require_psi_late: bool = False):
         if not chunk:
             break
         buf += chunk
+        if read_delay_ms:
+            # 慢读客户端：复现"播放器按 1x 读、引擎瞬间灌 1.5MB 快进"的背压场景
+            time.sleep(read_delay_ms / 1000.0)
         while len(buf) >= TS_SIZE:
             pkt = bytes(buf[:TS_SIZE])
             del buf[:TS_SIZE]
@@ -356,8 +360,11 @@ def verify(url: str, seconds: float, require_psi_late: bool = False):
                 else:
                     pmt_at.append(elapsed)
                 index = int.from_bytes(pkt[TS_SIZE - 8:], "big")
-                if last is not None and index <= last:
-                    continue  # 补发的旧 PSI：既不是缺口也不是重复
+                # PSI 只推进"内容高水位"，不参与重复/缺口记账：引擎补发的副本序号
+                # 可能等于最后收到的媒体包（甚至更旧），那是控制包不是内容重复。
+                if last is None or index > last:
+                    last = index
+                continue
             else:
                 index = int.from_bytes(pkt[4:12], "big")
             received += 1
@@ -370,10 +377,17 @@ def verify(url: str, seconds: float, require_psi_late: bool = False):
                     gap_at.append((last, step - 1))
                 elif step == 0:
                     duplicates += 1
+                elif step < 0:
+                    # 错位的包：引擎在切换点补发的 PAT/PMT 是**缓存副本**，序号来自
+                    # 另一个时间点（可能比当前进度更靠前）。它既不是内容缺口，也不能
+                    # 把"高水位"拉回去 —— 否则一段**连续**的流会被误报成缺口（早期
+                    # 版本正是这样把 0 包洞报成 42~86 包，害我以为引擎还有残洞）。
+                    out_of_place += 1
+                    continue
             last = index
     resp.close()
     print(f"[verify] 收到 {received} 个 TS 包，内容序号 {first_index} → {last}")
-    print(f"[verify] 缺失 {missing} 个包，重复 {duplicates} 个包")
+    print(f"[verify] 缺失 {missing} 个包，重复 {duplicates} 个包，错位（补发副本）{out_of_place} 个")
     if gap_at:
         shown = gap_at[:8]
         print("[verify] 缺口位置：" + ", ".join(f"{pos}+{n}" for pos, n in shown)
@@ -419,12 +433,14 @@ def main():
                     help="细水长流速率（默认实时码率的 0.4 倍，现场实测 ≈0.4×）")
     ap.add_argument("--mcast-no-psi", action="store_true",
                     help="组播流不带 PSI（用于验证引擎在切换点自行补 PAT/PMT）")
+    ap.add_argument("--read-delay-ms", type=float, default=0.0,
+                    help="校验模式：每次读取后 sleep 这么多毫秒（模拟慢读客户端，验证冲刷不丢帧）")
     ap.add_argument("--require-psi-late", action="store_true",
                     help="校验模式：要求后半程仍能收到 PAT/PMT（配合 --mcast-no-psi 验证补发）")
     args = ap.parse_args()
 
     if args.verify:
-        return verify(args.verify, args.seconds, args.require_psi_late)
+        return verify(args.verify, args.seconds, args.require_psi_late, args.read_delay_ms)
 
     if args.ts_pps is None:
         args.ts_pps = args.mbps * 1_000_000 / (TS_SIZE * 8)

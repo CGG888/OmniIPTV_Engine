@@ -591,6 +591,10 @@ fn handle_rtp_subscribe(
         // Tell the operator's FCC server where we are: the reference sends the
         // **first multicast sequence + 2** so the server can stop relaying at
         // exactly that point (seqn 0 = "force" only when it is not observable).
+        // The unicast socket is closed right after this block, which also stops a
+        // server that ignores the message. Both facts are logged: an operator
+        // unicast that keeps running competes with the multicast for the IPTV
+        // uplink, and that shows up as holes in the buffered multicast.
         if sess.should_terminate() {
             let seqn = handover
                 .as_ref()
@@ -598,6 +602,11 @@ fn handle_rtp_subscribe(
                 .map(|s| s.seq.wrapping_add(2))
                 .unwrap_or(0);
             sess.send_term(seqn);
+            info!(
+                "FCC {}:{} termination (FMT5 seqn={}) sent, unicast socket closed — the operator's \
+                 relay should stop here (it would otherwise double-pull with the multicast)",
+                multicast_ip, port, seqn
+            );
         }
         if let Some(h) = &handover {
             let term_seqn = h.first().map(|s| s.seq.wrapping_add(2)).unwrap_or(0);

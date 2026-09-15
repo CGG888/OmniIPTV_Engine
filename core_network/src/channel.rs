@@ -947,10 +947,15 @@ impl Subscriber {
         WriteOutcome::Written
     }
 
-    /// [`write_frame`] with a bounded retry, for the handover flush: it hands the
-    /// client up to a second of buffered content in one go (the fast-forward that
-    /// closes the gap), which will hit the socket buffer's limit — dropping those
-    /// frames would put back exactly the hole the buffer exists to close.
+    /// [`write_frame`] with retries, for the handover flush.
+    ///
+    /// The flush hands the client up to a second or two of buffered content in one
+    /// go (the fast-forward that closes the content gap), which necessarily fills
+    /// the socket buffer: the player reads at ~1× real time, so the burst drains
+    /// over a second or so. **Dropping** the frames that do not fit puts the hole
+    /// straight back — the field did exactly that (64 frames lost, visible as
+    /// 花屏) — so this waits for the client instead, bounded by the flush deadline
+    /// (the pipeline's own socket buffer holds the live stream meanwhile).
     fn write_frame_flush(
         &mut self,
         frame: &[u8],
@@ -959,10 +964,10 @@ impl Subscriber {
         deadline: Instant,
     ) -> WriteOutcome {
         let mut outcome = self.write_frame(frame, now, zombie_after);
-        let mut tries = 0;
-        while outcome == WriteOutcome::Dropped && tries < 40 && Instant::now() < deadline {
-            std::thread::sleep(Duration::from_millis(2));
-            tries += 1;
+        while outcome == WriteOutcome::Dropped && Instant::now() < deadline {
+            // 1 ms: the client is draining a large burst, not idle — a longer
+            // sleep would make the catch-up needlessly slow.
+            std::thread::sleep(Duration::from_millis(1));
             outcome = self.write_frame(frame, Instant::now(), zombie_after);
         }
         outcome
@@ -2331,6 +2336,44 @@ fn channel_rx_loop_inner(channel: &Arc<Channel>) {
                                 }
                             }
                             let mut died = false;
+                            // One line with the exact flush boundaries **and** the
+                            // buffer's continuity: `expected = last - first + 1`
+                            // against what we actually hold. A shortfall is the
+                            // multicast losing packets while the burst was also
+                            // running (the early join pulls both streams over the
+                            // same IPTV uplink) — the field's smoking gun for
+                            // "花屏 even though the rendezvous fired".
+                            let (q_first, q_last) = match (queued.first(), queued.last()) {
+                                (Some((f, _)), Some((l, _))) => (Some(*f), Some(*l)),
+                                _ => (None, None),
+                            };
+                            let expected = match (q_first, q_last) {
+                                (Some(f), Some(l)) => l.wrapping_sub(f) as i32 + 1,
+                                _ => 0,
+                            };
+                            info!(
+                                "handover subscriber #{} flush: target seq {:?}, queue {} frames \
+                                 (first {:?} last {:?}, expected {}), PSI injected, met={}",
+                                sub.id,
+                                target,
+                                queued.len(),
+                                q_first,
+                                q_last,
+                                expected,
+                                h.met()
+                            );
+                            if expected > 0 && (queued.len() as i32) < expected {
+                                warn!(
+                                    "handover subscriber #{}: the buffered multicast is missing {} \
+                                     frames ({} held of {} expected) — the group lost packets while \
+                                     the burst was running (both streams share the IPTV uplink); \
+                                     the flush hands that hole to the decoder",
+                                    sub.id,
+                                    expected - queued.len() as i32,
+                                    queued.len(),
+                                    expected
+                                );
+                            }
                             // PSI first: the switch point is chosen by RTP
                             // sequence, so it can land mid-PSI-interval. When the
                             // window we are about to write carries no PAT/PMT,
@@ -2366,10 +2409,12 @@ fn channel_rx_loop_inner(channel: &Arc<Channel>) {
                                 }
                             }
                             // The flush runs on a deadline: it hands over up to a
-                            // second of buffered content, and a client that stops
-                            // reading must not stall the whole channel (the rx
-                            // thread serves every viewer of it).
-                            let flush_deadline = now + Duration::from_millis(1500);
+                            // second or two of buffered content, and a client that
+                            // stops reading must not stall the whole channel (the
+                            // rx thread serves every viewer of it). A *live* client
+                            // drains the burst at ~1× real time, so the deadline is
+                            // sized for that (field: 1140 frames ≈ 1.5 MB).
+                            let flush_deadline = now + Duration::from_millis(3000);
                             let mut lost = 0u64;
                             for (seq, bytes) in queued {
                                 if died {
