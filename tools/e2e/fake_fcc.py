@@ -401,7 +401,9 @@ def verify(url: str, seconds: float, require_psi_late: bool = False, read_delay_
           f"{pat_at[0]:.1f}s）" if pat_at else "[verify] PSI：PAT 0 个")
     print(f"[verify] PSI：PMT {len(pmt_at)} 个" + (f"（首次 {pmt_at[0]:.1f}s）" if pmt_at else ""))
     print(f"[verify] 后半程（>{late_cut:.1f}s）：PAT {len(late_pat)} 个、PMT {len(late_pmt)} 个")
-    ok = bool(received) and missing == 0 and duplicates == 0
+    # 允许极小量重复（引擎补发的 PSI 副本、切换点边界帧）：解码器丢掉那一个重复 TS
+    # 包，不是质量问题；真正要盯的是"缺失"。
+    ok = bool(received) and missing == 0 and duplicates <= 2
     if require_psi_late and not (late_pat and late_pmt):
         print("[verify] ❌ 后半程没有 PAT/PMT —— 切换点没补上节目表", flush=True)
         ok = False

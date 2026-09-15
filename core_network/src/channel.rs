@@ -2426,8 +2426,19 @@ fn channel_rx_loop_inner(channel: &Arc<Channel>) {
                                 if !needed {
                                     continue;
                                 }
-                                match sub.write_frame_flush(&bytes, now, zombie_after, flush_deadline)
-                                {
+                                // Direct subscribers get the waiting write (their
+                                // socket *is* the client, so blocking on it only
+                                // paces this handover). Pipe subscribers must not
+                                // block the rx thread: their splice thread drains
+                                // the pipe at the client's rate, and stalling here
+                                // would stall every other viewer of this channel —
+                                // they keep the dropping write and are counted.
+                                let outcome = if sub.direct {
+                                    sub.write_frame_flush(&bytes, now, zombie_after, flush_deadline)
+                                } else {
+                                    sub.write_frame(&bytes, now, zombie_after)
+                                };
+                                match outcome {
                                     WriteOutcome::Written => {}
                                     WriteOutcome::Dropped => lost = lost.saturating_add(1),
                                     WriteOutcome::Dead => {

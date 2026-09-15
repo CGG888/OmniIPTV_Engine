@@ -87,6 +87,23 @@ python3 fake_fcc.py --verify "http://127.0.0.1:18099/rtp/239.255.42.42:5140?fcc=
   把靶场的抖动记成引擎丢包）；
 * 组播 group 请用不与现网冲突的地址（脚本里用 `239.255.42.42`），且只在实验网卡上跑。
 
+### 一键回归（四个形态）
+
+```bash
+bash tools/e2e/fcc-regress.sh          # 先重建再跑（在 WSL 内）
+bash tools/e2e/fcc-regress.sh nobuild  # 只跑，用已有二进制
+```
+
+| 形态 | 参数 | 覆盖的风险 |
+|---|---|---|
+| `normal` | 默认 | 两路都带 PSI、突发追平实时 → 会合路径 |
+| `nopsi` | `--mcast-no-psi` | 组播不带 PSI → 引擎在切换点补 PAT/PMT |
+| `field` | `--burst-stop-short-ms 550 --trickle-mbps 2.2` | 现场形态：突发补不完 + 细水长流 → 冻结参照会合 |
+| `slow` | 同上 + `--read-delay-ms 40` | 慢读客户端（≈1.6MB/s）→ 冲刷不丢帧（现场曾丢 64 帧 = 花屏） |
+
+判据：每例 `缺失 0`（允许 ≤2 个重复 = 补发的 PSI 副本/边界帧），且引擎日志里
+`flush: … queue N frames (… expected N)` 的 **N == expected**（缓冲段连续，说明组播在
+缓冲窗口内没丢包）。四个都过 = FCC 切换在本地可复现的范围内无损。
 ## 说明与边界
 
 - 这些脚本产出的是**合成内容**：只保证 TS 结构、同步字、连续计数器、IDR NAL 模式正确，**不含真实可解码视频**。
@@ -94,4 +111,4 @@ python3 fake_fcc.py --verify "http://127.0.0.1:18099/rtp/239.255.42.42:5140?fcc=
 - 不要在公网接口上跑 `send_udp.py`（组播会灌到该网段）；测试请限定在 IPTV 口或 loopback。
 - 脚本不参与 `cargo check`；改动它们不需要 CI，但改动引擎代码仍需走 CI（AGENTS §0.1 禁止本地构建）。
 
-> 最后更新：2026-09-15 22:20
+> 最后更新：2026-09-16 00:10
