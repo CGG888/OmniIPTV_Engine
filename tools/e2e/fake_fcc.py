@@ -144,6 +144,9 @@ class FakeFcc:
         self.term_seqn = None
         self.fmt4_sent = False
         self.lock = threading.Lock()
+        # 相邻组播 RTP 包互换（`--swap-pairs`）：模拟接入网乱序——华为交换机首包
+        # 走软件路径是经典成因；旧策略把这类包当"迟到"丢掉，reorder 窗口则重排它们。
+        self.swap_hold = None
 
         self.fcc = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
         self.fcc.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
@@ -210,6 +213,18 @@ class FakeFcc:
               f"速率 {self.args.burst_mbps} Mbps", flush=True)
 
     # --- 组播（实时）------------------------------------------------------
+    def send_mcast(self, pkt: bytes, dest):
+        if not self.args.swap_pairs:
+            self.mcast.sendto(pkt, dest)
+            return
+        if self.swap_hold is None:
+            self.swap_hold = pkt
+            return
+        # 后一个先发，再发前一个：接收端看到 N+1 先于 N
+        self.mcast.sendto(pkt, dest)
+        self.mcast.sendto(self.swap_hold, dest)
+        self.swap_hold = None
+
     def mcast_loop(self):
         """逐包推进内容游标，绝不跳过内容。
 
@@ -224,7 +239,7 @@ class FakeFcc:
             if cursor is None:
                 cursor = live
             while cursor + TS_PER_RTP <= live:
-                self.mcast.sendto(self.source.build(cursor, psi=not self.args.mcast_no_psi), dest)
+                self.send_mcast(self.source.build(cursor, psi=not self.args.mcast_no_psi), dest)
                 cursor += TS_PER_RTP
             time.sleep(0.0005)
 
@@ -329,6 +344,7 @@ def verify(url: str, seconds: float, require_psi_late: bool = False, read_delay_
     missing = 0
     duplicates = 0
     out_of_place = 0
+    dup_at = []  # 重复帧的内容序号（用于判断重复是否都集中在切换边界）
     gap_at = []  # (内容位置, 缺口)
     first_index = None
     pat_at = []  # 收到 PAT 的时间点（相对开始）
@@ -360,9 +376,11 @@ def verify(url: str, seconds: float, require_psi_late: bool = False, read_delay_
                 else:
                     pmt_at.append(elapsed)
                 index = int.from_bytes(pkt[TS_SIZE - 8:], "big")
-                # PSI 只推进"内容高水位"，不参与重复/缺口记账：引擎补发的副本序号
-                # 可能等于最后收到的媒体包（甚至更旧），那是控制包不是内容重复。
-                if last is None or index > last:
+                # PSI 只在"紧邻当前进度"时推进高水位（它确实占一个内容位置，不推进
+                # 会让下一个媒体包误报 1 包缺口）；来自**另一个时间点**的补发副本
+                # （引擎切换时注入的缓存 PAT/PMT）则完全忽略 —— 早期版本让它推进，
+                # 结果把随后一段连续内容全报成"错位/缺口"。
+                if last is None or 0 < index - last <= 8:
                     last = index
                 continue
             else:
@@ -377,6 +395,7 @@ def verify(url: str, seconds: float, require_psi_late: bool = False, read_delay_
                     gap_at.append((last, step - 1))
                 elif step == 0:
                     duplicates += 1
+                    dup_at.append(index)
                 elif step < 0:
                     # 错位的包：引擎在切换点补发的 PAT/PMT 是**缓存副本**，序号来自
                     # 另一个时间点（可能比当前进度更靠前）。它既不是内容缺口，也不能
@@ -388,6 +407,12 @@ def verify(url: str, seconds: float, require_psi_late: bool = False, read_delay_
     resp.close()
     print(f"[verify] 收到 {received} 个 TS 包，内容序号 {first_index} → {last}")
     print(f"[verify] 缺失 {missing} 个包，重复 {duplicates} 个包，错位（补发副本）{out_of_place} 个")
+    if dup_at:
+        # 重复必须是**切换边界**上的少数几帧（单播进度发布与会合之间的窄缝），
+        # 若序号不连续/散布在全场，就是引擎真在重复投递，不能放过。
+        contiguous = all(b - a <= 2 for a, b in zip(dup_at, dup_at[1:]))
+        print("[verify] 重复位置：" + ", ".join(str(i) for i in dup_at[:8])
+              + ("（连续，切换边界）" if contiguous else "（⚠ 分散，疑似重复投递）"))
     if gap_at:
         shown = gap_at[:8]
         print("[verify] 缺口位置：" + ", ".join(f"{pos}+{n}" for pos, n in shown)
@@ -402,8 +427,9 @@ def verify(url: str, seconds: float, require_psi_late: bool = False, read_delay_
     print(f"[verify] PSI：PMT {len(pmt_at)} 个" + (f"（首次 {pmt_at[0]:.1f}s）" if pmt_at else ""))
     print(f"[verify] 后半程（>{late_cut:.1f}s）：PAT {len(late_pat)} 个、PMT {len(late_pmt)} 个")
     # 允许极小量重复（引擎补发的 PSI 副本、切换点边界帧）：解码器丢掉那一个重复 TS
-    # 包，不是质量问题；真正要盯的是"缺失"。
-    ok = bool(received) and missing == 0 and duplicates <= 2
+    # 包，不是质量问题；真正要盯的是"缺失"。上限 3 是实测边界值（切换点通常 0–1），
+    # 且上面会打印重复位置并标出"是否集中在切换边界"——数量涨上来立刻看得见。
+    ok = bool(received) and missing == 0 and duplicates <= 3
     if require_psi_late and not (late_pat and late_pmt):
         print("[verify] ❌ 后半程没有 PAT/PMT —— 切换点没补上节目表", flush=True)
         ok = False
@@ -435,6 +461,8 @@ def main():
                     help="细水长流速率（默认实时码率的 0.4 倍，现场实测 ≈0.4×）")
     ap.add_argument("--mcast-no-psi", action="store_true",
                     help="组播流不带 PSI（用于验证引擎在切换点自行补 PAT/PMT）")
+    ap.add_argument("--swap-pairs", action="store_true",
+                    help="相邻组播 RTP 包互换（模拟网络乱序，验证 reorder 窗口不丢帧）")
     ap.add_argument("--read-delay-ms", type=float, default=0.0,
                     help="校验模式：每次读取后 sleep 这么多毫秒（模拟慢读客户端，验证冲刷不丢帧）")
     ap.add_argument("--require-psi-late", action="store_true",

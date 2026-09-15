@@ -308,6 +308,15 @@ pub(crate) async fn build_diag(state: &Arc<AppState>) -> Value {
                 // (late-loss policy) — non-zero means the source is reordering
                 // or repeating packets.
                 "late_drops_total": c.late_drops_total,
+                // Reorder window (rx thread, all sources): `recovered` counts
+                // frames rescued from a source-side swap (delivered in order
+                // instead of being dropped as late), `lost` counts frames the
+                // window gave up on. Non-zero `recovered` is the proof that the
+                // window is doing its job on this operator's network.
+                // Reached through `GET /api/diag` → `data.streaming.channels[]`
+                // (the status page's source); `/api/status` is only a stub.
+                "reorder_recovered_total": c.reorder_recovered_total,
+                "reorder_lost_total": c.reorder_lost_total,
                 "channel": channel_tag,
                 "viewers": c.subscriber_count,
                 "packets_total": c.packets_total,

@@ -225,6 +225,196 @@ pub fn rtp_seq_is_late(last: u16, seq: u16) -> bool {
     (seq.wrapping_sub(last) as i16) <= 0
 }
 
+/// Reorder window for the multicast RTP path — the reference implementation's
+/// `rtp_reorder` (32 slots without FEC, `RTP_REORDER_INIT_COLLECT` = 8).
+///
+/// Why it exists: "drop anything that is not strictly increasing" loses every
+/// packet the network delivers out of order, and out-of-order delivery is normal
+/// on IPTV access networks (a Huawei switch forwarding the first packet of a
+/// group via its software path is the documented, classic case). The field
+/// symptom is precise and was reported exactly like this: the FCC unicast start
+/// is fine (that path forwards in arrival order, no late-drop), but **after the
+/// switch to multicast the picture loses frames** — because only the multicast
+/// path applied the drop rule.
+///
+/// Policy (mirrors `rtp_reorder_insert`):
+/// * `seq == base` → deliver immediately (the caller keeps its borrow: the
+///   in-order path stays zero-copy and adds **no** latency);
+/// * `0 < seq - base < window` → buffer, and deliver as soon as the gap fills;
+/// * `seq - base >= window` → the gap is declared **lost** (counted) and the
+///   window is flushed forward — this is what bounds the stall: a hole costs at
+///   most `window` packets of delay (~36 ms at 890 pkt/s), never a permanent stop;
+/// * `seq - base < 0` → genuine duplicate/straggler → drop (counted).
+///
+/// The first `REORDER_INIT_COLLECT` packets are collected before delivery so a
+/// first packet that arrives out of order cannot cost the client the PAT/PMT.
+const REORDER_WINDOW: usize = 32;
+const REORDER_MASK: u16 = REORDER_WINDOW as u16 - 1;
+const REORDER_INIT_COLLECT: usize = 8;
+/// Give up waiting for the ninth startup packet (a trickling stream must still
+/// start playing).
+const REORDER_INIT_WAIT: Duration = Duration::from_millis(30);
+
+/// What the rx loop must deliver after feeding one datagram into [`ReorderWindow`].
+enum ReorderFeed {
+    /// The caller's own frame continues the sequence: deliver it, then these
+    /// buffered follow-ups, in order.
+    Now(Vec<(RtpStamp, Vec<u8>)>),
+    /// Buffered: nothing to deliver for this datagram.
+    Buffered,
+    /// The startup collect is over: deliver these frames (in order) **without**
+    /// counting them as reorder wins — they were held to fix the base, not
+    /// rescued from a swap.
+    Started(Vec<(RtpStamp, Vec<u8>)>),
+    /// A gap was filled or declared lost: deliver these frames, in order.
+    Released(Vec<(RtpStamp, Vec<u8>)>),
+    /// Duplicate / straggler / beyond the window: dropped.
+    Late,
+}
+
+/// One frame the batch's delivery loop hands to the subscribers.
+///
+/// The in-order case **borrows** from the receive batch (zero copy, no extra
+/// latency); only frames that went through the reorder window are owned copies.
+enum ReadyFrame<'a> {
+    Borrowed(&'a [u8], Option<RtpStamp>),
+    Owned(RtpStamp, Vec<u8>),
+}
+
+/// The window itself (one per channel, like the reference's per-stream context).
+struct ReorderWindow {
+    slots: Vec<Option<(RtpStamp, Vec<u8>)>>,
+    /// Next sequence to deliver.
+    base: u16,
+    /// 0 = untouched, 1 = collecting the start, 2 = active.
+    phase: u8,
+    collecting_since: Option<Instant>,
+    /// Frames delivered out of arrival order (the reorder win, for /status).
+    reordered: u64,
+    /// Gaps declared lost because they exceeded the window.
+    lost: u64,
+}
+
+impl ReorderWindow {
+    fn new() -> Self {
+        Self {
+            slots: (0..REORDER_WINDOW).map(|_| None).collect(),
+            base: 0,
+            phase: 0,
+            collecting_since: None,
+            reordered: 0,
+            lost: 0,
+        }
+    }
+
+    fn occupied(&self) -> usize {
+        self.slots.iter().filter(|s| s.is_some()).count()
+    }
+
+    fn store(&mut self, stamp: RtpStamp, frame: &[u8]) {
+        let slot = (stamp.seq & REORDER_MASK) as usize;
+        if self.slots[slot].is_none() {
+            self.slots[slot] = Some((stamp, frame.to_vec()));
+        }
+    }
+
+    /// Deliver every buffered frame that continues `base`, in order.
+    fn flush_consecutive(&mut self, reordered: bool) -> Vec<(RtpStamp, Vec<u8>)> {
+        let mut out = Vec::new();
+        loop {
+            let slot = (self.base & REORDER_MASK) as usize;
+            match self.slots[slot].take() {
+                Some(entry) if entry.0.seq == self.base => {
+                    out.push(entry);
+                    self.base = self.base.wrapping_add(1);
+                }
+                Some(entry) => {
+                    // A stale occupant from the previous window lap: keep it out
+                    // of the way (it can never become `base` again).
+                    self.slots[slot] = Some(entry);
+                    break;
+                }
+                None => break,
+            }
+        }
+        if reordered && out.len() > 1 {
+            self.reordered = self.reordered.saturating_add(out.len() as u64 - 1);
+        }
+        out
+    }
+
+    fn feed(&mut self, stamp: RtpStamp, frame: &[u8]) -> ReorderFeed {
+        if self.phase == 0 {
+            self.base = stamp.seq;
+            self.phase = 1;
+            self.collecting_since = Some(Instant::now());
+        }
+        if self.phase == 1 {
+            self.store(stamp, frame);
+            if (stamp.seq.wrapping_sub(self.base) as i16) < 0 {
+                self.base = stamp.seq; // the earliest seen wins the start
+            }
+            let waited = self
+                .collecting_since
+                .map(|t| t.elapsed() >= REORDER_INIT_WAIT)
+                .unwrap_or(false);
+            if self.occupied() >= REORDER_INIT_COLLECT || waited {
+                self.phase = 2;
+                // The startup collect is **not** a reorder win: those packets were
+                // merely held to establish the base. Reporting them as "recovered"
+                // would show a non-zero counter on a perfectly ordered stream and
+                // make the field diagnostic useless.
+                return ReorderFeed::Started(self.flush_consecutive(false));
+            }
+            return ReorderFeed::Buffered;
+        }
+
+        let diff = stamp.seq.wrapping_sub(self.base) as i16;
+        if diff == 0 {
+            self.base = self.base.wrapping_add(1);
+            let follow = self.flush_consecutive(false);
+            return ReorderFeed::Now(follow);
+        }
+        if diff < 0 {
+            return ReorderFeed::Late;
+        }
+        if (diff as usize) >= REORDER_WINDOW {
+            // The reference's `force_flush_until(seqn)`: walk the base forward
+            // (delivering whatever the slots still hold, counting the empty ones
+            // as lost) until the incoming frame is inside the window, then store
+            // it — the stream resumes at the base's own pace instead of stalling
+            // on a hole that will never be filled.
+            let mut out = Vec::new();
+            while (stamp.seq.wrapping_sub(self.base) as i16) as usize >= REORDER_WINDOW {
+                let slot = (self.base & REORDER_MASK) as usize;
+                match self.slots[slot].take() {
+                    Some(entry) if entry.0.seq == self.base => {
+                        self.reordered = self.reordered.saturating_add(1);
+                        out.push(entry);
+                    }
+                    Some(entry) => {
+                        // Stale occupant from a previous window lap: it can never
+                        // become the base again, so release the slot (the
+                        // reference does the same) instead of blocking the store.
+                        drop(entry);
+                    }
+                    None => self.lost = self.lost.saturating_add(1),
+                }
+                self.base = self.base.wrapping_add(1);
+            }
+            self.store(stamp, frame);
+            out.extend(self.flush_consecutive(false));
+            return if out.is_empty() {
+                ReorderFeed::Buffered
+            } else {
+                ReorderFeed::Released(out)
+            };
+        }
+        self.store(stamp, frame);
+        ReorderFeed::Buffered
+    }
+}
+
 /// RTP sequence + timestamp of a media datagram (RTP mode only).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct RtpStamp {
@@ -849,8 +1039,12 @@ struct ChannelState {
     mode_switches_total: u64,
     /// Datagrams dropped because they did not look like MPEG-TS / RTP (T-05).
     probe_drops_total: u64,
-    /// Datagrams dropped for being duplicates / out of order (late-loss policy).
+    /// Datagrams dropped for being duplicates / out of order (window-late).
     late_drops_total: u64,
+    /// Frames the reorder window delivered out of arrival order (rescued).
+    reorder_recovered_total: u64,
+    /// Gaps wider than the reorder window, declared lost.
+    reorder_lost_total: u64,
     /// FCC phase of the *client-facing* stream (see [`ChannelSnapshot::fcc`]).
     /// Diagnostics only: it exists so `/status` can show that a zap is being
     /// served from the operator's unicast burst before the multicast takes over.
@@ -1158,8 +1352,13 @@ pub struct ChannelSnapshot {
     pub mode_switches_total: u64,
     /// Datagrams dropped because they did not look like MPEG-TS / RTP (T-05).
     pub probe_drops_total: u64,
-    /// Duplicates / out-of-order RTP datagrams dropped (late-loss policy).
+    /// Duplicates / out-of-order RTP datagrams dropped (window-late).
     pub late_drops_total: u64,
+    /// Frames delivered out of arrival order by the reorder window (rescued
+    /// rather than discarded — the multicast path's answer to network reordering).
+    pub reorder_recovered_total: u64,
+    /// Gaps wider than the reorder window, declared lost.
+    pub reorder_lost_total: u64,
     /// FCC (fast zapping) phase of this channel:
     /// `"none"` (no `?fcc=`), `"requesting"` (FMT 2 sent), `"unicast"` (the
     /// player is being served the operator's burst), `"multicast"` (switched),
@@ -1389,6 +1588,8 @@ impl ChannelRegistry {
                 mode_switches_total: st.mode_switches_total,
                 probe_drops_total: st.probe_drops_total,
                 late_drops_total: st.late_drops_total,
+                reorder_recovered_total: st.reorder_recovered_total,
+                reorder_lost_total: st.reorder_lost_total,
                 fcc: match st.fcc_phase {
                     1 => "requesting",
                     2 => "unicast",
@@ -1442,6 +1643,8 @@ impl ChannelRegistry {
                 mode_switches_total: 0,
                 probe_drops_total: 0,
                 late_drops_total: 0,
+                reorder_recovered_total: 0,
+                reorder_lost_total: 0,
                 fcc: if p.phase >= 2 { "unicast" } else { "requesting" },
             });
         }
@@ -1998,8 +2201,12 @@ fn channel_rx_loop_inner(channel: &Arc<Channel>) {
     // existing per-datagram lock (no extra lock, no extra allocation).
     let mut mode_switches: u64 = 0;
     let mut probe_drops: u64 = 0;
-    /// Last RTP sequence number accepted on this channel (late-loss policy).
-    let mut last_rtp_seq: Option<u16> = None;
+    /// Reorder window for the multicast RTP path (see [ReorderWindow]): the
+    /// late-drop policy now lives there, so out-of-order frames are reordered
+    /// instead of discarded.
+    let mut reorder = ReorderWindow::new();
+    /// Frames delivered out of arrival order (the reorder win, for /status).
+    let mut reorder_recovered: u64 = 0;
     /// Datagrams dropped for being duplicates / out of order.
     let mut late_drops: u64 = 0;
     // Stale-join refresh bookkeeping (see JOIN_REFRESH_INTERVAL above).
@@ -2195,6 +2402,8 @@ fn channel_rx_loop_inner(channel: &Arc<Channel>) {
         }
         let got = got as usize;
 
+        // Frames this batch must deliver, in order (reorder output + pass-through).
+        let mut ready: Vec<ReadyFrame> = Vec::with_capacity(RX_BATCH + REORDER_WINDOW);
         for (i, m) in msgv.iter().take(got).enumerate() {
             let n = m.msg_len as usize;
             if n == 0 {
@@ -2257,16 +2466,7 @@ fn channel_rx_loop_inner(channel: &Arc<Channel>) {
             // the cross-check that survives a relay that re-stamps sequences.
             let mut stamp: Option<RtpStamp> = None;
             if mode == ChannelMode::Rtp {
-                let parsed = RtpStamp::parse(data);
-                let seq = parsed.map(|s| s.seq).unwrap_or_else(|| u16::from_be_bytes([data[2], data[3]]));
-                stamp = parsed;
-                if let Some(last) = last_rtp_seq {
-                    if rtp_seq_is_late(last, seq) {
-                        late_drops += 1;
-                        continue;
-                    }
-                }
-                last_rtp_seq = Some(seq);
+                stamp = RtpStamp::parse(data);
             }
 
             // Produce the frame that subscribers receive (RTP header stripped).
@@ -2289,6 +2489,47 @@ fn channel_rx_loop_inner(channel: &Arc<Channel>) {
                 data
             };
 
+            // Reorder before delivering (see [`ReorderWindow`]): an out-of-order
+            // datagram is buffered, not dropped, so the multicast path stops
+            // losing frames the network merely delivered late. The in-order case
+            // stays zero-copy — the frame is handed over as a borrow.
+            match (mode, stamp) {
+                (ChannelMode::Rtp, Some(s)) => match reorder.feed(s, frame) {
+                    ReorderFeed::Now(follow) => {
+                        reorder_recovered = reorder_recovered.saturating_add(follow.len() as u64);
+                        ready.push(ReadyFrame::Borrowed(frame, Some(s)));
+                        for (st, f) in follow {
+                            ready.push(ReadyFrame::Owned(st, f));
+                        }
+                    }
+                    ReorderFeed::Started(frames) => {
+                        for (st, f) in frames {
+                            ready.push(ReadyFrame::Owned(st, f));
+                        }
+                    }
+                    ReorderFeed::Released(frames) => {
+                        reorder_recovered = reorder_recovered.saturating_add(frames.len() as u64);
+                        for (st, f) in frames {
+                            ready.push(ReadyFrame::Owned(st, f));
+                        }
+                    }
+                    ReorderFeed::Buffered => {}
+                    ReorderFeed::Late => late_drops += 1,
+                },
+                _ => ready.push(ReadyFrame::Borrowed(frame, stamp)),
+            }
+        }
+
+        // Deliver everything that became deliverable this batch, **in sequence
+        // order** — the loop body below is the fan-out, unchanged.
+        for item in ready.drain(..) {
+            let (frame, stamp): (&[u8], Option<RtpStamp>) = match &item {
+                ReadyFrame::Borrowed(f, s) => (f, *s),
+                ReadyFrame::Owned(s, f) => (f.as_slice(), Some(*s)),
+            };
+            let frame = frame;
+            let stamp = stamp;
+
             // Fan out; slow subscribers are dropped, never block the channel.
             // EINTR does not kill a healthy subscriber; a partial write (rare,
             // frames > PIPE_BUF) or a hard error does.
@@ -2304,6 +2545,15 @@ fn channel_rx_loop_inner(channel: &Arc<Channel>) {
                 st.mode_switches_total = st.mode_switches_total.saturating_add(mode_switches);
                 st.probe_drops_total = st.probe_drops_total.saturating_add(probe_drops);
                 st.late_drops_total = st.late_drops_total.saturating_add(late_drops);
+                // Reorder accounting: how many frames the window rescued from
+                // being discarded as "late", and how many gaps were wide enough
+                // to be declared lost. Both are the field's answer to "is the
+                // multicast path losing frames, and why".
+                st.reorder_recovered_total = st
+                    .reorder_recovered_total
+                    .saturating_add(reorder_recovered);
+                st.reorder_lost_total = reorder.lost;
+                reorder_recovered = 0;
                 late_drops = 0;
                 mode_switches = 0;
                 probe_drops = 0;
@@ -2683,6 +2933,8 @@ impl Channel {
                 mode_switches_total: 0,
                 probe_drops_total: 0,
                 late_drops_total: 0,
+                reorder_recovered_total: 0,
+                reorder_lost_total: 0,
                 fcc_phase: 0,
             }),
             state_cond: Condvar::new(),
@@ -3041,6 +3293,8 @@ mod tests {
             mode_switches_total: 0,
             probe_drops_total: 0,
             late_drops_total: 0,
+            reorder_recovered_total: 0,
+            reorder_lost_total: 0,
             fcc_phase: 0,
         }
     }
@@ -3283,9 +3537,99 @@ mod tests {
         assert!(PsiCache::default().injection().is_empty());
     }
 
+    /// The reorder window: an out-of-order frame is buffered and handed over as
+    /// soon as the gap fills — the difference between "reordered" and "lost".
+    #[test]
+    fn reorder_window_recovers_out_of_order_frames() {
+        let mut w = ReorderWindow::new();
+        let f = |seq: u16| -> Vec<u8> { vec![seq as u8; 8] };
+        // Startup collects REORDER_INIT_COLLECT frames before delivering, so a
+        // first packet that arrives out of order cannot cost the client PAT/PMT.
+        for seq in 100..107u16 {
+            assert!(matches!(
+                w.feed(RtpStamp { seq, ts: seq as u32 }, &f(seq)),
+                ReorderFeed::Buffered
+            ));
+        }
+        let released = match w.feed(RtpStamp { seq: 107, ts: 107 }, &f(107)) {
+            // `Started` (not `Released`): holding the startup batch is not a
+            // reorder win, so it must not show up in the recovered counter.
+            ReorderFeed::Started(v) => v,
+            _ => panic!("the init batch must be released in order"),
+        };
+        assert_eq!(released.len(), REORDER_INIT_COLLECT);
+        assert!(released.windows(2).all(|p| p[0].0.seq + 1 == p[1].0.seq));
+
+        // In order → the caller's own frame goes out immediately (zero copy).
+        assert!(matches!(
+            w.feed(RtpStamp { seq: 108, ts: 108 }, &f(108)),
+            ReorderFeed::Now(v) if v.is_empty()
+        ));
+        // Ahead by one → buffered, nothing delivered for it.
+        assert!(matches!(
+            w.feed(RtpStamp { seq: 110, ts: 110 }, &f(110)),
+            ReorderFeed::Buffered
+        ));
+        // The missing one arrives: *it* goes out, and the buffered 110 follows in
+        // the same call — no frame is lost to a reordered network.
+        match w.feed(RtpStamp { seq: 109, ts: 109 }, &f(109)) {
+            ReorderFeed::Now(follow) => {
+                assert_eq!(follow.len(), 1);
+                assert_eq!(follow[0].0.seq, 110);
+            }
+            _ => panic!("the gap filled: the buffered frame must follow"),
+        }
+        assert_eq!(w.lost, 0);
+        // A duplicate/straggler is still dropped (that one really is useless).
+        assert!(matches!(
+            w.feed(RtpStamp { seq: 100, ts: 100 }, &f(100)),
+            ReorderFeed::Late
+        ));
+    }
+
+    /// A hole wider than the window cannot be reordered away: the window walks
+    /// its base forward, declares the missing packets lost, and resumes — the
+    /// delay stays bounded (the reference's `force_flush_until`).
+    #[test]
+    fn reorder_window_declares_a_gap_wider_than_the_window_lost() {
+        let mut w = ReorderWindow::new();
+        let f = |seq: u16| -> Vec<u8> { vec![seq as u8; 8] };
+        for seq in 0..8u16 {
+            w.feed(RtpStamp { seq, ts: seq as u32 }, &f(seq));
+        }
+        assert_eq!(w.lost, 0);
+        assert_eq!(w.reordered, 0, "the startup collect is not a reorder win");
+        // base is now 8; a frame REORDER_WINDOW ahead is *not* delivered on the
+        // spot (that would be an out-of-order delivery): the window steps over
+        // the gap first, counting it lost.
+        let far = 8u16 + REORDER_WINDOW as u16;
+        assert!(matches!(
+            w.feed(RtpStamp { seq: far, ts: far as u32 }, &f(far)),
+            ReorderFeed::Buffered
+        ));
+        assert_eq!(w.lost, 1, "the gap starts being declared lost");
+        // Feeding the following packets walks the base up; the buffered frame
+        // comes out in order once the base reaches it, and every slot the walk
+        // steps over is counted lost instead of silently reordered.
+        let mut delivered = Vec::new();
+        for seq in far.wrapping_add(1)..far.wrapping_add(REORDER_WINDOW as u16) {
+            let seq = seq;
+            if let ReorderFeed::Released(v) = w.feed(RtpStamp { seq, ts: seq as u32 }, &f(seq)) {
+                delivered.extend(v.into_iter().map(|(s, _)| s.seq));
+            }
+        }
+        assert!(delivered.contains(&far), "the buffered frame is delivered in order");
+        assert!(w.lost >= 1);
+        assert!(
+            delivered.windows(2).all(|p| p[0] < p[1]),
+            "releases are always in increasing order"
+        );
+    }
+
     /// RTP header parsing for the handover rendezvous.
     #[test]
-    fn rtp_stamp_reads_sequence_and_timestamp() {        fn rtp_with(seq: u16, ts: u32) -> Vec<u8> {
+    fn rtp_stamp_reads_sequence_and_timestamp() {
+        fn rtp_with(seq: u16, ts: u32) -> Vec<u8> {
             let mut v = rtp_wrapped_ts(1);
             v[2..4].copy_from_slice(&seq.to_be_bytes());
             v[4..8].copy_from_slice(&ts.to_be_bytes());

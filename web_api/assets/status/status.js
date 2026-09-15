@@ -213,6 +213,15 @@
       head = '<div class="subs">所属频道: <b>' + esc(ch.channel.name || ("#" + ch.channel.id)) +
         "</b> · " + (ch.channel.role === "active" ? "当前源" : "备份源") + "</div>";
     }
+    // Reorder-window diagnostics: `recovered > 0` means this operator's network
+    // is swapping packets around and the rx-side window rescued them instead of
+    // dropping them as "late" (which looks like frame loss to the decoder).
+    // `lost` counts the frames the window eventually gave up on.
+    if (ch.reorder_recovered_total || ch.reorder_lost_total) {
+      head += '<div class="subs">重排窗口: 乱序救回 <b>' +
+        (ch.reorder_recovered_total || 0) + "</b> 包 · 窗口放弃 " +
+        (ch.reorder_lost_total || 0) + " 包</div>";
+    }
     if (subs.length === 0) {
       return head + '<div class="subs">客户端：无客户端（等待播放器接入）</div>';
     }

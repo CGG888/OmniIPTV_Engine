@@ -87,12 +87,15 @@ python3 fake_fcc.py --verify "http://127.0.0.1:18099/rtp/239.255.42.42:5140?fcc=
   把靶场的抖动记成引擎丢包）；
 * 组播 group 请用不与现网冲突的地址（脚本里用 `239.255.42.42`），且只在实验网卡上跑。
 
-### 一键回归（四个形态）
+### 一键回归（五个形态）
 
 ```bash
 bash tools/e2e/fcc-regress.sh          # 先重建再跑（在 WSL 内）
 bash tools/e2e/fcc-regress.sh nobuild  # 只跑，用已有二进制
 ```
+
+> 在 WSL 里跑要先 `cp` 到 /tmp 并去掉 CR：**不要**经 PowerShell 复制（PS 5.1 按 GBK
+> 读无 BOM 的 UTF-8 再写回，注释里的全角括号尾字节会把换行吃掉，脚本语法直接崩）。
 
 | 形态 | 参数 | 覆盖的风险 |
 |---|---|---|
@@ -100,10 +103,14 @@ bash tools/e2e/fcc-regress.sh nobuild  # 只跑，用已有二进制
 | `nopsi` | `--mcast-no-psi` | 组播不带 PSI → 引擎在切换点补 PAT/PMT |
 | `field` | `--burst-stop-short-ms 550 --trickle-mbps 2.2` | 现场形态：突发补不完 + 细水长流 → 冻结参照会合 |
 | `slow` | 同上 + `--read-delay-ms 40` | 慢读客户端（≈1.6MB/s）→ 冲刷不丢帧（现场曾丢 64 帧 = 花屏） |
+| `reorder` | `--swap-pairs` | 组播源侧**相邻 RTP 包互换**（运营商多路径/整形常见）→ 稳态重排窗口必须救回而不是丢帧 |
 
-判据：每例 `缺失 0`（允许 ≤2 个重复 = 补发的 PSI 副本/边界帧），且引擎日志里
-`flush: … queue N frames (… expected N)` 的 **N == expected**（缓冲段连续，说明组播在
-缓冲窗口内没丢包）。四个都过 = FCC 切换在本地可复现的范围内无损。
+判据：每例 `缺失 0`（允许 ≤3 个重复 = 补发的 PSI 副本/切换边界帧，脚本会打印重复位置并
+标注是否集中在切换边界），引擎日志里 `flush: … queue N frames (… expected N)` 的
+**N == expected**（缓冲段连续，说明组播在缓冲窗口内没丢包），且 `reorder` 例
+`/api/diag` → `data.streaming.channels[].reorder_recovered_total > 0`（证明换序包真的被
+救回；干净形态应为 **0**，因为起播收集不计入）。五个都过 = FCC 切换 + 切换后稳态在本地
+可复现的范围内无损。
 ## 说明与边界
 
 - 这些脚本产出的是**合成内容**：只保证 TS 结构、同步字、连续计数器、IDR NAL 模式正确，**不含真实可解码视频**。
@@ -111,4 +118,4 @@ bash tools/e2e/fcc-regress.sh nobuild  # 只跑，用已有二进制
 - 不要在公网接口上跑 `send_udp.py`（组播会灌到该网段）；测试请限定在 IPTV 口或 loopback。
 - 脚本不参与 `cargo check`；改动它们不需要 CI，但改动引擎代码仍需走 CI（AGENTS §0.1 禁止本地构建）。
 
-> 最后更新：2026-09-16 00:10
+> 最后更新：2026-09-15 23:58
