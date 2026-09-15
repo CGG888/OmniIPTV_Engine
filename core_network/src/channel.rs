@@ -715,6 +715,9 @@ pub struct Handover {
     held_drops: AtomicU64,
     /// Last PAT/PMT seen on either feed (see [`PsiCache`]).
     psi: Mutex<PsiCache>,
+    /// How the handover treats the frames the burst did not deliver
+    /// (`?fcc_handover=live` asks the engine never to make the client catch up).
+    live_jump: bool,
 }
 
 /// Free room in the handover buffer by discarding the frames the unicast burst has
@@ -762,13 +765,13 @@ fn has_random_access(frame: &[u8]) -> bool {
 /// Returns the number of frames to drop from the front (0 = keep everything).
 /// Used when a client has shown it cannot drain the catch-up: it keeps a short
 /// window near live instead of a backlog it will never finish.
-fn catchup_cut(queue: &VecDeque<(RtpStamp, Vec<u8>)>, keep: usize) -> usize {
-    if queue.len() <= keep {
+fn catchup_cut(frames: &[(RtpStamp, Vec<u8>)], keep: usize) -> usize {
+    if frames.len() <= keep {
         return 0;
     }
-    let drop_from = queue.len() - keep;
-    let search_end = (drop_from + HANDOVER_IFRAME_SEARCH).min(queue.len());
-    for (i, (_, bytes)) in queue.iter().enumerate().take(search_end).skip(drop_from) {
+    let drop_from = frames.len() - keep;
+    let search_end = (drop_from + HANDOVER_IFRAME_SEARCH).min(frames.len());
+    for (i, (_, bytes)) in frames.iter().enumerate().take(search_end).skip(drop_from) {
         if has_random_access(bytes) {
             return i;
         }
@@ -779,6 +782,21 @@ fn catchup_cut(queue: &VecDeque<(RtpStamp, Vec<u8>)>, keep: usize) -> usize {
 impl Handover {
     pub fn new() -> Arc<Self> {
         Arc::new(Self::default())
+    }
+
+    /// `live` mode (`?fcc_handover=live`): never make the client catch up — the
+    /// held backlog is trimmed to a short window near the live edge instead.
+    pub fn with_live_jump(live: bool) -> Arc<Self> {
+        Arc::new(Self {
+            live_jump: live,
+            ..Self::default()
+        })
+    }
+
+    /// True when this handover should jump to the live edge instead of handing
+    /// over the whole backlog.
+    pub fn live_jump(&self) -> bool {
+        self.live_jump
     }
 
     fn delivered_raw(&self) -> Option<(u16, u32)> {
@@ -1879,8 +1897,9 @@ impl ChannelRegistry {
         key: &ChannelKey,
         peer: SocketAddr,
         direct_fd: Option<OwnedFd>,
+        live_jump: bool,
     ) -> io::Result<Subscription> {
-        self.subscribe_impl(key, peer, direct_fd, Some(Handover::new()))
+        self.subscribe_impl(key, peer, direct_fd, Some(Handover::with_live_jump(live_jump)))
     }
 
     fn subscribe_impl(
@@ -2935,6 +2954,33 @@ fn channel_rx_loop_inner(channel: &Arc<Channel>) {
                             // interleaved with reception, and the client catches up
                             // as fast as its socket allows.
                             let mut queued_out = 0usize;
+                            let mut queued = queued;
+                            if h.live_jump() {
+                                // `?fcc_handover=live`: never make the client catch
+                                // up. Keep only the newest window (aligned to a
+                                // decodable frame) — one short jump instead of a
+                                // backlog this player may not be able to hold.
+                                let cut = catchup_cut(&queued, HANDOVER_CATCHUP_KEEP);
+                                if cut > 0 {
+                                    let first = queued.first().map(|(s, _)| s.seq);
+                                    let ms = cut as u64 * 1000 / 1100;
+                                    pending_dropped_batch =
+                                        pending_dropped_batch.saturating_add(cut as u64);
+                                    sub.pending_dropped =
+                                        sub.pending_dropped.saturating_add(cut as u64);
+                                    queued.drain(..cut);
+                                    info!(
+                                        "handover subscriber #{}: live mode — skipped {} frames \
+                                         (≈{} ms, from seq {:?}) so the client never has to catch \
+                                         up; keeping the newest {} buffered frames",
+                                        sub.id,
+                                        cut,
+                                        ms,
+                                        first,
+                                        queued.len()
+                                    );
+                                }
+                            }
                             for (stamp, bytes) in queued {
                                 let seq = stamp.seq;
                                 let needed = target
@@ -3032,7 +3078,8 @@ fn channel_rx_loop_inner(channel: &Arc<Channel>) {
                                 let draining = sub.pending.len() * CATCHUP_PROGRESS_DEN
                                     < sub.pending_peak * CATCHUP_PROGRESS_NUM;
                                 if !draining {
-                                    let cut = catchup_cut(&sub.pending, HANDOVER_CATCHUP_KEEP);
+                                    sub.pending.make_contiguous();
+                                    let cut = catchup_cut(sub.pending.as_slices().0, HANDOVER_CATCHUP_KEEP);
                                     if cut > 0 {
                                         let first_seq = sub.pending.front().map(|(s, _)| s.seq);
                                         let ms = cut as u64 * 1000 / 1100;
@@ -3946,13 +3993,13 @@ mod tests {
             (RtpStamp { seq, ts: seq as u32 }, pkt)
         }
         // Within the window: keep everything (the seamless path is untouched).
-        let small: VecDeque<_> = (0..HANDOVER_CATCHUP_KEEP as u16)
+        let small: Vec<_> = (0..HANDOVER_CATCHUP_KEEP as u16)
             .map(|i| frame(i, false))
             .collect();
         assert_eq!(catchup_cut(&small, HANDOVER_CATCHUP_KEEP), 0);
 
         // Larger backlog without a restart point: keep exactly the window.
-        let big: VecDeque<_> = (0..1000u16).map(|i| frame(i, false)).collect();
+        let big: Vec<_> = (0..1000u16).map(|i| frame(i, false)).collect();
         assert_eq!(
             catchup_cut(&big, HANDOVER_CATCHUP_KEEP),
             1000 - HANDOVER_CATCHUP_KEEP

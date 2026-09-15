@@ -436,6 +436,7 @@ fn handle_rtp_subscribe(
     // full streams at once (the burst alone runs above real time) and the IPTV
     // link is the bottleneck on a router.
     let fcc_server = parse_fcc(query);
+    let handover_mode = parse_handover_mode(query);
 
     // Size the client's **send** buffer before anything is written to it: this
     // socket is what the rx thread feeds on the single-viewer direct path, and a
@@ -535,7 +536,12 @@ fn handle_rtp_subscribe(
     // still catching up, and the subscriber is created in "hold" mode so not one
     // multicast frame reaches the client before the burst has caught up with it.
     let subscription = if fcc_session.is_some() {
-        registry.subscribe_direct_hold(&key, peer_addr, duped)
+        registry.subscribe_direct_hold(
+            &key,
+            peer_addr,
+            duped,
+            handover_mode == HandoverMode::Live,
+        )
     } else {
         match duped {
             Some(fd) => registry.subscribe_direct(&key, peer_addr, fd),
@@ -703,6 +709,46 @@ fn handle_rtp_subscribe(
         multicast_ip, port, peer
     );
     result
+}
+
+/// How the handover should treat the frames the burst did not deliver.
+///
+/// Selected per source with `?fcc=<ip>:<port>&fcc_handover=live|full`, so a
+/// single build can compare both behaviours on the same box and channel:
+/// * `full` (default) — hand the whole buffered backlog over: bit-exact when the
+///   player can hold it, with the catch-up watchdog as the safety net;
+/// * `live` — never ask the player to catch up: keep only the newest
+///   [`channel::HANDOVER_CATCHUP_KEEP`] frames (aligned to a decodable frame)
+///   and drop the rest. For this operator the burst always stops 0.4–1.3 s short
+///   of the live edge, so `full` asks the player to absorb >1 MB on every zap;
+///   `live` trades that for one short jump and keeps the stream flowing for
+///   players that cannot buffer it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HandoverMode {
+    /// Buffer everything the multicast holds and hand it over (default).
+    Full,
+    /// Jump straight to the live edge on the first held frame.
+    Live,
+}
+
+/// `?fcc_handover=full|live` (absent or unknown → [`HandoverMode::Full`]).
+fn parse_handover_mode(query: Option<&str>) -> HandoverMode {
+    let Some(query) = query else {
+        return HandoverMode::Full;
+    };
+    for pair in query.split('&') {
+        let Some((key, value)) = pair.split_once('=') else {
+            continue;
+        };
+        if !key.trim().eq_ignore_ascii_case("fcc_handover") {
+            continue;
+        }
+        return match value.trim().to_ascii_lowercase().as_str() {
+            "live" | "jump" => HandoverMode::Live,
+            _ => HandoverMode::Full,
+        };
+    }
+    HandoverMode::Full
 }
 
 /// `?fcc=<ip>:<port>` → the operator's FCC server address.

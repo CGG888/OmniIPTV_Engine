@@ -97,3 +97,23 @@ for c in ch:
         c.get("pending_drops_total"), c.get("packets_total")))'
 kill "$ENGPID2" "$FCCPID2" 2>/dev/null; wait "$ENGPID2" 2>/dev/null
 echo "[pure] exit=$rc2"
+
+# ---- `?fcc_handover=live`：不追平，直接跳到直播边缘（对齐 I 帧） ----------
+GROUP3=239.255.42.92; MPORT3=5192
+python3 "$SRC/tools/e2e/fake_fcc.py" --bind 127.0.0.1 --fcc-port 15972 --media-port 15002 \
+  --group "$GROUP3" --mcast-port "$MPORT3" --iface-addr "$IFIP" --lag-ms 2500 \
+  --burst-mbps 15 --mbps 9.37 --burst-stop-short-ms 1300 --trickle-mbps 3.88 > "$W/fcc3.log" 2>&1 &
+FCCPID3=$!
+sleep 1.2
+"$BIN" --config "$W/config.toml" > "$W/engine3.log" 2>&1 &
+ENGPID3=$!
+for _ in $(seq 1 24); do sleep 0.5; curl -s -m 2 http://127.0.0.1:18099/api/status -o /dev/null && break; done
+echo "===== [live] 同上 + ?fcc_handover=live（不追平）====="
+python3 "$SRC/tools/e2e/fake_fcc.py" --verify \
+  "http://127.0.0.1:18099/rtp/$GROUP3:$MPORT3?fcc=127.0.0.1:15972&fcc_handover=live" \
+  --seconds 20 --stall-every-ms 600 --stall-ms 300 2>&1 | grep -E "^\[verify\]"
+rc3=${PIPESTATUS[0]}
+grep -a -E "live mode|queued .* buffered|jumping" "$W/engine3.log" | tail -3 | \
+  sed -e 's/.*"message":"//' -e 's/","target.*//'
+kill "$ENGPID3" "$FCCPID3" 2>/dev/null; wait "$ENGPID3" 2>/dev/null
+echo "[live] exit=$rc3"
