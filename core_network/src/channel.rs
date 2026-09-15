@@ -470,12 +470,26 @@ enum Observe {
 /// How big the buffer has to be is set by the field: the unicast sits ~1.3 s and
 /// **falling further** behind live (the trickle is slower than the stream), so
 /// the oldest frame we must still hold is ~1.3 s of content ≈ 1150 frames. 2048
-/// frames ≈ 2.7 MB covers that with margin, and it is a **transient** cost: the
-/// queue only exists while a viewer waits for its FCC handover, and it is
-/// released the moment the switch happens. If the unicast ends up even further
-/// behind, the queue slides and the arm rule degrades gracefully into "wait until
-/// the unicast reaches the oldest frame we still hold".
-const HOLD_QUEUE_FRAMES: usize = 2048;
+/// frames ≈ 2.7 MB covered that, but not the *whole* bounded handover window: the
+/// hold lasts up to the session's 3 s deadline plus the burst, i.e. ~4 s ≈ 3800
+/// frames at 9.37 Mbps, and a queue that hits its cap used to **slide its head** —
+/// which is exactly the rendezvous reference, so the arm could never fire again
+/// (reproduced in the e2e range: 3800 frames held, cap 2048, `met=false`,
+/// NOT-seamless release with a real 1104-packet hole). Hence 8192 frames
+/// (≈11 MB at 1350 B/frame, worst case; the field case is ~1.8 MB) and an
+/// overflow policy that never touches the head until it is provably useless
+/// (see [`prune_hold_queue`]).
+///
+/// It is a **transient** cost: the queue only exists while a viewer waits for its
+/// FCC handover, and it is released (`shrink_to_fit`) the moment the switch
+/// happens.
+const HOLD_QUEUE_FRAMES: usize = 8192;
+
+/// Ceiling for [`Subscriber::pending`] (frames owed to a client whose socket is
+/// full). 4096 frames ≈ 5.5 MB at 1350 B/frame — far above the biggest handover
+/// backlog seen in the field (1632 frames) with room for what arrives while it
+/// drains, and low enough that one hopeless client cannot eat a router's RAM.
+const PENDING_FRAMES_MAX: usize = 4096;
 
 /// What a TS packet carries, as far as the handover cares.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -674,6 +688,27 @@ pub struct Handover {
     held_drops: AtomicU64,
     /// Last PAT/PMT seen on either feed (see [`PsiCache`]).
     psi: Mutex<PsiCache>,
+}
+
+/// Free room in the handover buffer by discarding the frames the unicast burst has
+/// **already delivered**: the client has them, so they are duplicates, and this is
+/// the only kind of eviction that is free.
+///
+/// The head of the queue is the rendezvous reference ("the frame that continues
+/// the burst"), so it may only be dropped when it is provably useless
+/// (`seq <= delivered`). Popping it unconditionally — what the first version did
+/// when the queue hit its cap — moves the reference forward, makes
+/// `delivered + 1 >= head` permanently false, and turns a handover that was about
+/// to be seamless into a NOT-seamless release with a real content hole.
+fn prune_hold_queue(queue: &mut VecDeque<(RtpStamp, Vec<u8>)>, delivered: Option<u16>) {
+    let Some(d) = delivered else { return };
+    while let Some((stamp, _)) = queue.front() {
+        if stamp.seq.wrapping_sub(d) as i16 <= 0 {
+            queue.pop_front();
+        } else {
+            break;
+        }
+    }
 }
 
 impl Handover {
@@ -1045,6 +1080,9 @@ struct ChannelState {
     reorder_recovered_total: u64,
     /// Gaps wider than the reorder window, declared lost.
     reorder_lost_total: u64,
+    /// Frames dropped because a client's backlog hit [`PENDING_FRAMES_MAX`]
+    /// (it stopped draining for long enough to fall hopelessly behind).
+    pending_drops_total: u64,
     /// FCC phase of the *client-facing* stream (see [`ChannelSnapshot::fcc`]).
     /// Diagnostics only: it exists so `/status` can show that a zap is being
     /// served from the operator's unicast burst before the multicast takes over.
@@ -1084,6 +1122,17 @@ struct Subscriber {
     /// Multicast frames buffered while an FCC handover is pending (see
     /// [`HOLD_QUEUE_FRAMES`]); empty for every ordinary subscriber.
     hold_queue: VecDeque<(RtpStamp, Vec<u8>)>,
+    /// Frames this client is **owed** but whose socket would not take them right
+    /// now — the handover burst, plus anything it falls behind on afterwards.
+    /// Drained opportunistically (non-blocking) on every batch, so the rx thread
+    /// never blocks on one viewer: a blocked rx thread stops reading the
+    /// multicast socket, and a router's default `rmem_max` caps that receive
+    /// buffer at ~0.3 MB (≈250 ms of a 9 Mbps stream), so blocking drops live
+    /// packets for **every** viewer of the channel.
+    pending: VecDeque<(RtpStamp, Vec<u8>)>,
+    /// Frames thrown away because `pending` hit [`PENDING_FRAMES_MAX`]
+    /// (a client that far behind is not playing this stream live).
+    pending_dropped: u64,
 }
 
 /// What happened to one frame handed to [`Subscriber::write_frame`].
@@ -1186,30 +1235,48 @@ impl Subscriber {
         WriteOutcome::Written
     }
 
-    /// [`write_frame`] with retries, for the handover flush.
+    /// Queue a frame the client is owed but whose socket would not take it.
     ///
-    /// The flush hands the client up to a second or two of buffered content in one
-    /// go (the fast-forward that closes the content gap), which necessarily fills
-    /// the socket buffer: the player reads at ~1× real time, so the burst drains
-    /// over a second or so. **Dropping** the frames that do not fit puts the hole
-    /// straight back — the field did exactly that (64 frames lost, visible as
-    /// 花屏) — so this waits for the client instead, bounded by the flush deadline
-    /// (the pipeline's own socket buffer holds the live stream meanwhile).
-    fn write_frame_flush(
-        &mut self,
-        frame: &[u8],
-        now: Instant,
-        zombie_after: Duration,
-        deadline: Instant,
-    ) -> WriteOutcome {
-        let mut outcome = self.write_frame(frame, now, zombie_after);
-        while outcome == WriteOutcome::Dropped && Instant::now() < deadline {
-            // 1 ms: the client is draining a large burst, not idle — a longer
-            // sleep would make the catch-up needlessly slow.
-            std::thread::sleep(Duration::from_millis(1));
-            outcome = self.write_frame(frame, Instant::now(), zombie_after);
+    /// Bounded by [`PENDING_FRAMES_MAX`]: at the ceiling the **oldest** frame is
+    /// dropped (and counted) — a client that far behind is not playing this
+    /// stream live anyway, and dropping the oldest makes the backlog converge on
+    /// the live edge instead of drifting further behind forever.
+    fn queue_pending(&mut self, stamp: Option<RtpStamp>, frame: &[u8]) {
+        if self.pending.len() >= PENDING_FRAMES_MAX {
+            self.pending.pop_front();
+            self.pending_dropped = self.pending_dropped.saturating_add(1);
+            if self.pending_dropped % 512 == 1 {
+                warn!(
+                    "subscriber #{}: client is {} frames behind and not draining \
+                     (socket buffer full) — dropping the oldest frames to stay near \
+                     the live edge ({} dropped so far)",
+                    self.id,
+                    self.pending.len(),
+                    self.pending_dropped
+                );
+            }
         }
-        outcome
+        self.pending.push_back((stamp.unwrap_or(RtpStamp { seq: 0, ts: 0 }), frame.to_vec()));
+    }
+
+    /// Write as much of the backlog as this client's socket takes **right now**.
+    ///
+    /// Returns `false` when the subscriber is dead. On backpressure it simply
+    /// stops and keeps the rest for the next batch: the rx thread must never
+    /// block on one viewer (see [`Subscriber::pending`]).
+    fn drain_pending(&mut self, now: Instant, zombie_after: Duration) -> bool {
+        while let Some((stamp, bytes)) = self.pending.pop_front() {
+            match self.write_frame(&bytes, now, zombie_after) {
+                WriteOutcome::Written => {}
+                WriteOutcome::Dropped => {
+                    // Still alive, socket full: put it back at the head and stop.
+                    self.pending.push_front((stamp, bytes));
+                    return true;
+                }
+                WriteOutcome::Dead => return false,
+            }
+        }
+        true
     }
 }
 
@@ -1359,6 +1426,9 @@ pub struct ChannelSnapshot {
     pub reorder_recovered_total: u64,
     /// Gaps wider than the reorder window, declared lost.
     pub reorder_lost_total: u64,
+    /// Frames dropped because one client's owed-frame backlog overflowed
+    /// (`client too slow to drain`, never the network's fault).
+    pub pending_drops_total: u64,
     /// FCC (fast zapping) phase of this channel:
     /// `"none"` (no `?fcc=`), `"requesting"` (FMT 2 sent), `"unicast"` (the
     /// player is being served the operator's burst), `"multicast"` (switched),
@@ -1590,6 +1660,7 @@ impl ChannelRegistry {
                 late_drops_total: st.late_drops_total,
                 reorder_recovered_total: st.reorder_recovered_total,
                 reorder_lost_total: st.reorder_lost_total,
+                pending_drops_total: st.pending_drops_total,
                 fcc: match st.fcc_phase {
                     1 => "requesting",
                     2 => "unicast",
@@ -1645,6 +1716,7 @@ impl ChannelRegistry {
                 late_drops_total: 0,
                 reorder_recovered_total: 0,
                 reorder_lost_total: 0,
+                pending_drops_total: 0,
                 fcc: if p.phase >= 2 { "unicast" } else { "requesting" },
             });
         }
@@ -1886,6 +1958,8 @@ impl ChannelRegistry {
                 direct_ready: false,
                 hold: hold.clone(),
                 hold_queue: VecDeque::new(),
+                pending: VecDeque::new(),
+                pending_dropped: 0,
             });
             if direct {
                 info!(
@@ -2201,14 +2275,16 @@ fn channel_rx_loop_inner(channel: &Arc<Channel>) {
     // existing per-datagram lock (no extra lock, no extra allocation).
     let mut mode_switches: u64 = 0;
     let mut probe_drops: u64 = 0;
-    /// Reorder window for the multicast RTP path (see [ReorderWindow]): the
-    /// late-drop policy now lives there, so out-of-order frames are reordered
-    /// instead of discarded.
+    // Reorder window for the multicast RTP path (see [ReorderWindow]): the
+    // late-drop policy now lives there, so out-of-order frames are reordered
+    // instead of discarded.
     let mut reorder = ReorderWindow::new();
-    /// Frames delivered out of arrival order (the reorder win, for /status).
+    // Frames delivered out of arrival order (the reorder win, for /status).
     let mut reorder_recovered: u64 = 0;
-    /// Datagrams dropped for being duplicates / out of order.
+    // Datagrams dropped for being duplicates / out of order.
     let mut late_drops: u64 = 0;
+    // Frames dropped because a client's owed-frame backlog overflowed.
+    let mut pending_dropped_batch: u64 = 0;
     // Stale-join refresh bookkeeping (see JOIN_REFRESH_INTERVAL above).
     let mut refresh_attempts: u32 = 0;
     let mut refresh_deadline = Instant::now() + JOIN_REFRESH_INTERVAL;
@@ -2553,6 +2629,12 @@ fn channel_rx_loop_inner(channel: &Arc<Channel>) {
                     .reorder_recovered_total
                     .saturating_add(reorder_recovered);
                 st.reorder_lost_total = reorder.lost;
+                // Backlog overflow: the engine threw frames away because one
+                // client stopped draining for seconds — never the network's fault.
+                st.pending_drops_total = st
+                    .pending_drops_total
+                    .saturating_add(pending_dropped_batch);
+                pending_dropped_batch = 0;
                 reorder_recovered = 0;
                 late_drops = 0;
                 mode_switches = 0;
@@ -2606,7 +2688,21 @@ fn channel_rx_loop_inner(channel: &Arc<Channel>) {
                                 // needs it if the burst stops first.
                                 if let Some(s) = stamp {
                                     if sub.hold_queue.len() >= HOLD_QUEUE_FRAMES {
-                                        sub.hold_queue.pop_front();
+                                        prune_hold_queue(&mut sub.hold_queue, h.delivered_seq());
+                                    }
+                                    if sub.hold_queue.len() >= HOLD_QUEUE_FRAMES {
+                                        // Full of frames the client still needs:
+                                        // drop **this newest** arrival (a hole at
+                                        // the tail, which the live edge closes after
+                                        // the switch) rather than the head — the
+                                        // head is the rendezvous reference, and
+                                        // popping it made `delivered + 1 >= head`
+                                        // permanently false (observed: the arm
+                                        // never fired again and the handover fell
+                                        // back to a NOT-seamless release with an
+                                        // 1104-packet hole).
+                                        h.note_held_drop();
+                                        continue;
                                     }
                                     sub.hold_queue.push_back((s, frame.to_vec()));
                                     h.set_queue_first(sub.hold_queue.front().map(|(s, _)| *s));
@@ -2638,7 +2734,6 @@ fn channel_rx_loop_inner(channel: &Arc<Channel>) {
                             {
                                 h.set_alignment_ms(first.ts.wrapping_sub(dts) as i32 / 90);
                             }
-                            let mut died = false;
                             // One line with the exact flush boundaries **and** the
                             // buffer's continuity: `expected = last - first + 1`
                             // against what we actually hold. A shortfall is the
@@ -2704,25 +2799,23 @@ fn channel_rx_loop_inner(channel: &Arc<Channel>) {
                                     inject.len()
                                 );
                                 for pkt in inject {
-                                    if sub.write_frame(&pkt, now, zombie_after) == WriteOutcome::Dead {
-                                        dropped.push(sub.id);
-                                        died = true;
-                                        break;
-                                    }
+                                    sub.queue_pending(None, &pkt);
                                 }
                             }
-                            // The flush runs on a deadline: it hands over up to a
-                            // second or two of buffered content, and a client that
-                            // stops reading must not stall the whole channel (the
-                            // rx thread serves every viewer of it). A *live* client
-                            // drains the burst at ~1× real time, so the deadline is
-                            // sized for that (field: 1140 frames ≈ 1.5 MB).
-                            let flush_deadline = now + Duration::from_millis(3000);
-                            let mut lost = 0u64;
+                            // Hand the buffered content over as a **backlog**, not
+                            // as a blocking write. Waiting for the client to drain
+                            // here would stop the rx thread from reading the
+                            // multicast socket for as long as the burst takes to
+                            // drain (field: 1140 frames ≈ 1.5 MB ≈ 1.3 s), and a
+                            // router's default receive buffer only holds ~0.3 MB
+                            // (≈250 ms at 9 Mbps) — everything arriving in the
+                            // meantime would be dropped by the kernel, i.e. a hole
+                            // right after the switch. Instead the backlog is
+                            // drained opportunistically (see `drain_pending`),
+                            // interleaved with reception, and the client catches up
+                            // as fast as its socket allows.
+                            let mut queued_out = 0usize;
                             for (stamp, bytes) in queued {
-                                if died {
-                                    break;
-                                }
                                 let seq = stamp.seq;
                                 let needed = target
                                     .map(|t| seq.wrapping_sub(t) as i16 > 0)
@@ -2730,38 +2823,19 @@ fn channel_rx_loop_inner(channel: &Arc<Channel>) {
                                 if !needed {
                                     continue;
                                 }
-                                // Direct subscribers get the waiting write (their
-                                // socket *is* the client, so blocking on it only
-                                // paces this handover). Pipe subscribers must not
-                                // block the rx thread: their splice thread drains
-                                // the pipe at the client's rate, and stalling here
-                                // would stall every other viewer of this channel —
-                                // they keep the dropping write and are counted.
-                                let outcome = if sub.direct {
-                                    sub.write_frame_flush(&bytes, now, zombie_after, flush_deadline)
-                                } else {
-                                    sub.write_frame(&bytes, now, zombie_after)
-                                };
-                                match outcome {
-                                    WriteOutcome::Written => {}
-                                    WriteOutcome::Dropped => lost = lost.saturating_add(1),
-                                    WriteOutcome::Dead => {
-                                        dropped.push(sub.id);
-                                        died = true;
-                                    }
-                                }
+                                sub.queue_pending(Some(stamp), &bytes);
+                                queued_out += 1;
                             }
-                            if lost > 0 {
-                                warn!(
-                                    "handover flush dropped {} buffered frames for subscriber #{} \
-                                     (client not reading): that is the hole the buffer exists to close",
-                                    lost, sub.id
-                                );
-                            }
+                            info!(
+                                "handover subscriber #{}: queued {} buffered frames for delivery \
+                                 (drained as the client's socket takes them, rx thread never blocks)",
+                                sub.id, queued_out
+                            );
                             h.set_queue_first(None);
                             sub.hold_queue.shrink_to_fit();
                             h.mark_released();
-                            if died {
+                            if !sub.drain_pending(now, zombie_after) {
+                                dropped.push(sub.id);
                                 continue;
                             }
                             if matches!(verdict, Some(Observe::Caught)) {
@@ -2783,6 +2857,24 @@ fn channel_rx_loop_inner(channel: &Arc<Channel>) {
                                 continue;
                             }
                         }
+                    }
+                    // A client that is still owed frames must be served in order:
+                    // new frames join the tail of the backlog instead of
+                    // overtaking it, and the backlog is drained as fast as the
+                    // socket allows (never blocking the rx thread).
+                    if !sub.pending.is_empty() {
+                        if let Some(s) = stamp {
+                            sub.queue_pending(Some(s), frame);
+                        } else {
+                            sub.queue_pending(None, frame);
+                        }
+                        let pending_before = sub.pending_dropped;
+                        if !sub.drain_pending(now, zombie_after) {
+                            dropped.push(sub.id);
+                        }
+                        pending_dropped_batch = pending_dropped_batch
+                            .saturating_add(sub.pending_dropped - pending_before);
+                        continue;
                     }
                     // Single-viewer fast path: hand the frame straight to the
                     // dup'd client socket (one non-blocking send) instead of
@@ -2935,6 +3027,7 @@ impl Channel {
                 late_drops_total: 0,
                 reorder_recovered_total: 0,
                 reorder_lost_total: 0,
+                pending_drops_total: 0,
                 fcc_phase: 0,
             }),
             state_cond: Condvar::new(),
@@ -3084,16 +3177,26 @@ fn join_multicast_raw(
         );
     }
 
-    let rcvbuf: libc::c_int = recv_buffer_size as libc::c_int;
-    unsafe {
-        libc::setsockopt(
-            fd,
-            libc::SOL_SOCKET,
-            libc::SO_RCVBUF,
-            &rcvbuf as *const _ as *const libc::c_void,
-            std::mem::size_of_val(&rcvbuf) as libc::socklen_t,
-        );
-    }
+    // Receive buffer: ask for the configured size **uncapped** and read back what
+    // the kernel actually granted. `net.core.rmem_max` caps a plain `SO_RCVBUF`
+    // at ~208 KB on a stock router (measured 0.31 MB effective for a 16 MB
+    // request on the harness), and this buffer is the only thing absorbing the
+    // time the rx thread is not reading — a 0.3 MB buffer at 9.37 Mbps is 250 ms.
+    let (got, forced) =
+        match crate::iface::set_socket_buffer(fd, crate::iface::BufferKind::Recv, recv_buffer_size) {
+            Ok(v) => v,
+            Err(e) => {
+                warn!("SO_RCVBUF on the multicast socket failed: {}", e);
+                (0, false)
+            }
+        };
+    crate::iface::log_socket_buffer(
+        &format!("multicast {}:{}", multicast_ip, port),
+        crate::iface::BufferKind::Recv,
+        recv_buffer_size,
+        got,
+        forced,
+    );
 
     // Bind to the multicast IP (the classic IPTV idiom — rtp2httpd does it too).
     // Some kernels reject a bind to a multicast address with EADDRNOTAVAIL even
@@ -3295,6 +3398,7 @@ mod tests {
             late_drops_total: 0,
             reorder_recovered_total: 0,
             reorder_lost_total: 0,
+            pending_drops_total: 0,
             fcc_phase: 0,
         }
     }

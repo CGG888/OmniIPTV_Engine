@@ -317,6 +317,11 @@ pub(crate) async fn build_diag(state: &Arc<AppState>) -> Value {
                 // (the status page's source); `/api/status` is only a stub.
                 "reorder_recovered_total": c.reorder_recovered_total,
                 "reorder_lost_total": c.reorder_lost_total,
+                // Frames the engine threw away because this client stopped
+                // draining for seconds (backlog overflow) — a client-side
+                // problem, never the network's. Distinguishes "my player is too
+                // slow" from "the line is losing packets" without guessing.
+                "pending_drops_total": c.pending_drops_total,
                 "channel": channel_tag,
                 "viewers": c.subscriber_count,
                 "packets_total": c.packets_total,

@@ -30,19 +30,23 @@ pub fn create_multicast_socket(config: &MulticastConfig) -> crate::Result<UdpSoc
             return Err(Error::SocketConfig(err.to_string()));
         }
 
-        // 2. Set SO_RCVBUF (receive buffer size)
-        let rcvbuf: libc::c_int = config.recv_buffer_size as libc::c_int;
-        let ret = unsafe {
-            libc::setsockopt(
-                fd,
-                libc::SOL_SOCKET,
-                libc::SO_RCVBUF,
-                &rcvbuf as *const _ as *const libc::c_void,
-                std::mem::size_of_val(&rcvbuf) as libc::socklen_t,
-            )
-        };
-        if ret < 0 {
-            warn!("SO_RCVBUF failed: {}", std::io::Error::last_os_error());
+        // 2. Size SO_RCVBUF (uncapped where possible) and read back what the
+        //    kernel actually granted — a plain request is clamped by
+        //    `net.core.rmem_max` (~208 KB) and the shortfall is invisible
+        //    otherwise.
+        match crate::iface::set_socket_buffer(
+            fd,
+            crate::iface::BufferKind::Recv,
+            config.recv_buffer_size,
+        ) {
+            Ok((got, forced)) => crate::iface::log_socket_buffer(
+                &format!("multicast {}:{}", config.multicast_ip, config.port),
+                crate::iface::BufferKind::Recv,
+                config.recv_buffer_size,
+                got,
+                forced,
+            ),
+            Err(e) => warn!("SO_RCVBUF failed: {}", e),
         }
 
         // 3. Bind to the multicast IP address (NOT INADDR_ANY).

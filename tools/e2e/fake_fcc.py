@@ -162,6 +162,14 @@ class FakeFcc:
         if args.iface_addr:
             self.mcast.setsockopt(socket.IPPROTO_IP, socket.IP_MULTICAST_IF,
                                   socket.inet_aton(args.iface_addr))
+        # **不要**让回环背压替真实网络"兜底"：阻塞式 sendto 在接收端不读时会一直
+        # 等（等于把内容延迟而不是丢弃），于是"引擎堵住不读组播"这种缺陷在环回上
+        # 永远测不出来（实测：客户端停读 2.5s，校验器仍然报缺失 0）。真实网络里
+        # 路由器的接收缓冲满了就是**丢包**，发送端毫不知情 —— 所以这里也用非阻塞
+        # 发送 + 计数丢弃，让靶场具备"网络会丢包"这一真实属性。
+        self.mcast.setblocking(False)
+        self.mcast_dropped = 0
+        self.next_drop_report = 500
 
     # --- 信令 -------------------------------------------------------------
     def serve(self):
@@ -213,16 +221,23 @@ class FakeFcc:
               f"速率 {self.args.burst_mbps} Mbps", flush=True)
 
     # --- 组播（实时）------------------------------------------------------
+    def mcast_send(self, pkt: bytes, dest):
+        """一次非阻塞发送；缓冲满即丢（真实网络语义）并计数。"""
+        try:
+            self.mcast.sendto(pkt, dest)
+        except BlockingIOError:
+            self.mcast_dropped += 1
+
     def send_mcast(self, pkt: bytes, dest):
         if not self.args.swap_pairs:
-            self.mcast.sendto(pkt, dest)
+            self.mcast_send(pkt, dest)
             return
         if self.swap_hold is None:
             self.swap_hold = pkt
             return
         # 后一个先发，再发前一个：接收端看到 N+1 先于 N
-        self.mcast.sendto(pkt, dest)
-        self.mcast.sendto(self.swap_hold, dest)
+        self.mcast_send(pkt, dest)
+        self.mcast_send(self.swap_hold, dest)
         self.swap_hold = None
 
     def mcast_loop(self):
@@ -241,6 +256,10 @@ class FakeFcc:
             while cursor + TS_PER_RTP <= live:
                 self.send_mcast(self.source.build(cursor, psi=not self.args.mcast_no_psi), dest)
                 cursor += TS_PER_RTP
+            if self.mcast_dropped >= self.next_drop_report:
+                print(f"[fcc] 组播发送端已丢弃 {self.mcast_dropped} 个包：接收端没有在读，"
+                      f"内核缓冲满（真实网络里这就是丢包，客户端表现为缺口）", flush=True)
+                self.next_drop_report = self.mcast_dropped + 500
             time.sleep(0.0005)
 
     # --- 单播突发 ---------------------------------------------------------
@@ -331,7 +350,16 @@ def classify_psi(pkt: bytes):
     return None
 
 
-def verify(url: str, seconds: float, require_psi_late: bool = False, read_delay_ms: float = 0.0):
+def verify(
+    url: str,
+    seconds: float,
+    require_psi_late: bool = False,
+    read_delay_ms: float = 0.0,
+    pause_at_ms: float = 0.0,
+    pause_ms: float = 0.0,
+    stall_every_ms: float = 0.0,
+    stall_ms: float = 0.0,
+):
     import urllib.request
 
     print(f"[verify] 连接 {url}", flush=True)
@@ -349,7 +377,25 @@ def verify(url: str, seconds: float, require_psi_late: bool = False, read_delay_
     first_index = None
     pat_at = []  # 收到 PAT 的时间点（相对开始）
     pmt_at = []
+    paused = False
+    next_stall_at = stall_every_ms
+    stall_events = 0
     while time.time() < deadline:
+        elapsed_ms = (time.time() - started) * 1000
+        # 播放器卡住：模拟"客户端一段时间完全不读"（首缓冲、解码卡顿、弱机顶盒）。
+        # 这是**背压**的最坏形态，也正是现场"切到组播后丢帧"的候选成因：
+        # 引擎若在冲刷里阻塞 rx 线程，这几秒的组播包会被内核接收缓冲直接丢掉。
+        if pause_ms and not paused and elapsed_ms >= pause_at_ms:
+            paused = True
+            print(f"[verify] 客户端暂停读取 {pause_ms:.0f} ms（背压测试）", flush=True)
+            time.sleep(pause_ms / 1000.0)
+        # 周期性微停顿：真实播放器每次解码/写盘/网络抖动都会短暂停读，而引擎的
+        # socket 发送缓冲只有 ~0.3MB（内核 wmem_max 默认值）≈250ms@9.4Mbps。
+        # 这一档专门用来分辨"**稳态**丢帧"是引擎在背压时丢帧，还是网络丢包。
+        if stall_ms and elapsed_ms >= next_stall_at:
+            next_stall_at += stall_every_ms
+            stall_events += 1
+            time.sleep(stall_ms / 1000.0)
         chunk = resp.read(64 * 1024)
         if not chunk:
             break
@@ -465,12 +511,29 @@ def main():
                     help="相邻组播 RTP 包互换（模拟网络乱序，验证 reorder 窗口不丢帧）")
     ap.add_argument("--read-delay-ms", type=float, default=0.0,
                     help="校验模式：每次读取后 sleep 这么多毫秒（模拟慢读客户端，验证冲刷不丢帧）")
+    ap.add_argument("--pause-at-ms", type=float, default=0.0,
+                    help="校验模式：从这个时刻起客户端完全不读（背压最坏形态）")
+    ap.add_argument("--pause-ms", type=float, default=0.0,
+                    help="校验模式：暂停读取的时长（配合 --pause-at-ms；验证 rx 线程不被冲刷堵死）")
+    ap.add_argument("--stall-every-ms", type=float, default=0.0,
+                    help="校验模式：每这么多毫秒短暂停读一次（模拟播放器抖动，验证稳态背压不丢帧）")
+    ap.add_argument("--stall-ms", type=float, default=0.0,
+                    help="校验模式：每次微停顿的时长（配合 --stall-every-ms）")
     ap.add_argument("--require-psi-late", action="store_true",
                     help="校验模式：要求后半程仍能收到 PAT/PMT（配合 --mcast-no-psi 验证补发）")
     args = ap.parse_args()
 
     if args.verify:
-        return verify(args.verify, args.seconds, args.require_psi_late, args.read_delay_ms)
+        return verify(
+            args.verify,
+            args.seconds,
+            args.require_psi_late,
+            args.read_delay_ms,
+            args.pause_at_ms,
+            args.pause_ms,
+            args.stall_every_ms,
+            args.stall_ms,
+        )
 
     if args.ts_pps is None:
         args.ts_pps = args.mbps * 1_000_000 / (TS_SIZE * 8)

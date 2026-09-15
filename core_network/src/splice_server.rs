@@ -30,6 +30,7 @@ use tracing::{debug, info, trace, warn};
 
 use crate::channel::{ChannelCfg, ChannelKey, ChannelRegistry};
 use crate::fcc;
+use crate::iface;
 use crate::policy::{Admission, SourceAddr, SourcePolicy};
 
 /// Configuration handed to the front server at startup.
@@ -436,6 +437,29 @@ fn handle_rtp_subscribe(
     // link is the bottleneck on a router.
     let fcc_server = parse_fcc(query);
 
+    // Size the client's **send** buffer before anything is written to it: this
+    // socket is what the rx thread feeds on the single-viewer direct path, and a
+    // full buffer there is what makes the engine drop frames it has already
+    // received. A stock `net.core.wmem_max` caps a plain request at ~208 KB —
+    // about 180 ms of a 9.37 Mbps stream — so a player that stops reading for a
+    // moment longer than that (WiFi jitter, decoder hiccup, its own buffer
+    // refill) used to lose frames; the reference implementation survives because
+    // its per-client buffer is far larger. Read the granted size back and log it.
+    match iface::set_socket_buffer(
+        client.as_raw_fd(),
+        iface::BufferKind::Send,
+        SEND_BUFFER_BYTES,
+    ) {
+        Ok((got, forced)) => iface::log_socket_buffer(
+            &format!("client {}", peer_addr),
+            iface::BufferKind::Send,
+            SEND_BUFFER_BYTES,
+            got,
+            forced,
+        ),
+        Err(e) => warn!("SO_SNDBUF on the client socket failed: {}", e),
+    }
+
     // Frame the streamed TS body as close-delimited (RFC 7230 §3.3.3): a
     // response without Content-Length and without Transfer-Encoding is legal
     // only when the server closes the connection to mark the end of body.
@@ -717,6 +741,15 @@ fn parse_fcc(query: Option<&str>) -> Option<SocketAddr> {
 /// time, so the window is generous — the alternative (giving up early) is exactly
 /// the 花屏 this exists to prevent.
 const HANDOVER_WAIT: Duration = Duration::from_millis(3000);
+
+/// Ask the kernel for this much **send** buffer on every client socket.
+///
+/// This is the buffer that decides whether a momentary player stall costs
+/// frames: the rx thread writes with `MSG_DONTWAIT` and a full buffer used to
+/// mean "drop this frame". 8 MB ≈ 7 s of a 9.37 Mbps stream, i.e. enough that
+/// only a client that has genuinely stopped reading ever forces a drop.
+const SEND_BUFFER_BYTES: u32 = 8 * 1024 * 1024;
+
 /// Consecutive quiet polls (40 ms each) after which the tail counts as exhausted
 /// — waiting longer would only delay the switch without feeding the player.
 /// The field's trickle pauses in bursts, so this is deliberately a few hundred ms.
@@ -724,7 +757,8 @@ const HANDOVER_SILENT_POLLS: u32 = 12;
 
 /// How the FCC unicast phase ended.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum FccOutcome {    /// Unicast phase over (switched, refused or timed out): splice multicast.
+enum FccOutcome {
+    /// Unicast phase over (switched, refused or timed out): splice multicast.
     Multicast,
     /// The player disconnected while the unicast burst was playing.
     ClientGone,
@@ -758,11 +792,11 @@ fn fcc_prelude(
     // channel visibly change (FCC 单播起播 → 已切组播) while it keeps playing.
     registry.set_fcc_phase(key, 1);
     let mut announced_unicast = false;
-    /// Datagrams that looked like media but carried no 188-aligned MPEG-TS.
+    // Datagrams that looked like media but carried no 188-aligned MPEG-TS.
     let mut non_media = 0u64;
-    /// Media datagrams from an FCC node other than the locked one.
+    // Media datagrams from an FCC node other than the locked one.
     let mut foreign = 0u64;
-    /// Frames dropped because the player temporarily stopped reading.
+    // Frames dropped because the player temporarily stopped reading.
     let mut backpressure = 0u64;
     let mut buf = vec![0u8; 2048];
     let devnull = unsafe {
@@ -777,18 +811,18 @@ fn fcc_prelude(
     // packet (a longer window, see MEDIA_WAIT), then the sync notification.
     let mut deadline = started + fcc::SIGNALING_TIMEOUT;
     let mut awaiting_media = false;
-    /// When the last unicast media datagram was forwarded.
+    // When the last unicast media datagram was forwarded.
     let mut last_media_at: Option<Instant> = None;
-    /// When the first media arrived (drives the unicast cap).
+    // When the first media arrived (drives the unicast cap).
     let mut first_media_at: Option<Instant> = None;
-    /// Bytes received from the locked node inside the current rate sample.
+    // Bytes received from the locked node inside the current rate sample.
     let mut sample_start = started;
     let mut sample_bytes = 0u64;
-    /// Why the unicast phase ended (for the summary line).
+    // Why the unicast phase ended (for the summary line).
     let mut end_reason = "phase deadline";
     let mut outcome = FccOutcome::Multicast;
     /// Set the moment the rx thread reports the multicast frame that continues
-    /// the burst's progress (the seamless switch point).
+    // the burst's progress (the seamless switch point).
     let mut handover_armed = false;
 
     loop {
