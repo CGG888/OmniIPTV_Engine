@@ -491,6 +491,26 @@ const HOLD_QUEUE_FRAMES: usize = 8192;
 /// drains, and low enough that one hopeless client cannot eat a router's RAM.
 const PENDING_FRAMES_MAX: usize = 4096;
 
+/// How long a client gets to make progress on a handover backlog before the
+/// engine concludes it cannot drain it and fast-forwards it to the live edge.
+const CATCHUP_GRACE: Duration = Duration::from_secs(2);
+
+/// The client must clear at least this fraction of its backlog peak within
+/// [`CATCHUP_GRACE`], otherwise it is judged unable to catch up.
+const CATCHUP_PROGRESS_NUM: usize = 3; // must drop below peak * 3/4
+const CATCHUP_PROGRESS_DEN: usize = 4;
+
+/// How many frames a fast-forwarded client keeps: 400 frames ≈ 0.43 s ≈ 0.5 MB
+/// at 9.37 Mbps — small enough to fit the kernel send buffer of a router whose
+/// `wmem_max` is the stock ~208 KB, so the picture resumes immediately instead
+/// of stalling on catch-up the player cannot hold.
+const HANDOVER_CATCHUP_KEEP: usize = 400;
+
+/// How far into the kept window the search for a decodable restart point looks
+/// (≈1 GOP at 9 Mbps). A skipped section should end on an I-frame whenever one
+/// is close by, otherwise the decoder would be handed mid-GOP bytes.
+const HANDOVER_IFRAME_SEARCH: usize = 200;
+
 /// What a TS packet carries, as far as the handover cares.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum PsiKind {
@@ -709,6 +729,44 @@ fn prune_hold_queue(queue: &mut VecDeque<(RtpStamp, Vec<u8>)>, delivered: Option
             break;
         }
     }
+}
+
+/// True when the frame carries a TS packet whose adaptation field sets the
+/// `random_access_indicator` — the flag encoders put on the packets that start a
+/// decodable unit (I-frame). Used only to make a deliberate jump land on a
+/// restart point instead of mid-GOP.
+fn has_random_access(frame: &[u8]) -> bool {
+    frame.chunks_exact(TS_PACKET_SIZE).any(|pkt| {
+        if pkt[0] != 0x47 {
+            return false;
+        }
+        let afc = (pkt[3] >> 4) & 0x03;
+        if afc != 2 && afc != 3 {
+            return false;
+        }
+        // adaptation_field_length at [4]; the flags are its first byte.
+        pkt[4] >= 1 && (pkt[5] & 0x40) != 0
+    })
+}
+
+/// How many leading frames of a backlog to **skip** so that at most `keep`
+/// frames remain, preferring to restart on a decodable frame.
+///
+/// Returns the number of frames to drop from the front (0 = keep everything).
+/// Used when a client has shown it cannot drain the catch-up: it keeps a short
+/// window near live instead of a backlog it will never finish.
+fn catchup_cut(queue: &VecDeque<(RtpStamp, Vec<u8>)>, keep: usize) -> usize {
+    if queue.len() <= keep {
+        return 0;
+    }
+    let drop_from = queue.len() - keep;
+    let search_end = (drop_from + HANDOVER_IFRAME_SEARCH).min(queue.len());
+    for (i, (_, bytes)) in queue.iter().enumerate().take(search_end).skip(drop_from) {
+        if has_random_access(bytes) {
+            return i;
+        }
+    }
+    drop_from
 }
 
 impl Handover {
@@ -1142,6 +1200,12 @@ struct Subscriber {
     /// `pending_dropped == 0` is the healthy case: the player hiccuped and the
     /// engine absorbed it **without losing a frame**.
     pending_stalls: u64,
+    /// When the current catch-up backlog started (watchdog, see
+    /// [`CATCHUP_GRACE`]); `None` while nothing is owed.
+    pending_since: Option<Instant>,
+    /// High-water mark of `pending` since `pending_since`, so "no progress at
+    /// all" can be told apart from "draining slowly".
+    pending_peak: usize,
 }
 
 /// What happened to one frame handed to [`Subscriber::write_frame`].
@@ -1975,6 +2039,8 @@ impl ChannelRegistry {
                 pending: VecDeque::new(),
                 pending_dropped: 0,
                 pending_stalls: 0,
+                pending_since: None,
+                pending_peak: 0,
             });
             if direct {
                 info!(
@@ -2847,6 +2913,12 @@ fn channel_rx_loop_inner(channel: &Arc<Channel>) {
                                 sub.queue_pending(Some(stamp), &bytes);
                                 queued_out += 1;
                             }
+                            // Start the catch-up watchdog: a client that cannot
+                            // drain this backlog gets fast-forwarded to the live
+                            // edge instead of being fed a backlog it will never
+                            // finish (see [`CATCHUP_GRACE`]).
+                            sub.pending_since = Some(now);
+                            sub.pending_peak = sub.pending.len();
                             info!(
                                 "handover subscriber #{}: queued {} buffered frames for delivery \
                                  (drained as the client's socket takes them, rx thread never blocks)",
@@ -2901,6 +2973,56 @@ fn channel_rx_loop_inner(channel: &Arc<Channel>) {
                             .saturating_add(sub.pending_dropped - pending_before);
                         pending_stalls_batch = pending_stalls_batch
                             .saturating_add(sub.pending_stalls - stalls_before);
+                        // Catch-up watchdog (see [`CATCHUP_GRACE`]): the field's
+                        // player drained ~500 fps against a ~900-1260 fps stream,
+                        // so the handover backlog never emptied — the engine kept
+                        // dropping for it and the picture stayed stalled. A client
+                        // that shows no progress within the grace window gets the
+                        // live edge instead (a short, decodable jump).
+                        if sub.pending.is_empty() {
+                            sub.pending_since = None;
+                            sub.pending_peak = 0;
+                        } else {
+                            if sub.pending.len() > sub.pending_peak {
+                                sub.pending_peak = sub.pending.len();
+                            }
+                            let since = *sub.pending_since.get_or_insert(now);
+                            if now.duration_since(since) >= CATCHUP_GRACE {
+                                let draining = sub.pending.len() * CATCHUP_PROGRESS_DEN
+                                    < sub.pending_peak * CATCHUP_PROGRESS_NUM;
+                                if !draining {
+                                    let cut = catchup_cut(&sub.pending, HANDOVER_CATCHUP_KEEP);
+                                    if cut > 0 {
+                                        let first_seq = sub.pending.front().map(|(s, _)| s.seq);
+                                        let ms = cut as u64 * 1000 / 1100;
+                                        for _ in 0..cut {
+                                            sub.pending.pop_front();
+                                            sub.pending_dropped =
+                                                sub.pending_dropped.saturating_add(1);
+                                        }
+                                        pending_dropped_batch =
+                                            pending_dropped_batch.saturating_add(cut as u64);
+                                        warn!(
+                                            "subscriber #{}: client did not absorb the catch-up \
+                                             ({} frames left of a {} peak after {} s) — jumping to \
+                                             the live edge: skipped {} frames (≈{} ms, from seq \
+                                             {:?}), keeping {} frames; it now plays ~0.4 s behind \
+                                             live instead of stalling on a backlog it cannot drain",
+                                            sub.id,
+                                            sub.pending.len(),
+                                            sub.pending_peak,
+                                            CATCHUP_GRACE.as_secs(),
+                                            cut,
+                                            ms,
+                                            first_seq,
+                                            sub.pending.len()
+                                        );
+                                    }
+                                }
+                                sub.pending_since = Some(now);
+                                sub.pending_peak = sub.pending.len();
+                            }
+                        }
                         continue;
                     }
                     // Single-viewer fast path: hand the frame straight to the
@@ -3757,6 +3879,47 @@ mod tests {
             delivered.windows(2).all(|p| p[0] < p[1]),
             "releases are always in increasing order"
         );
+    }
+
+    /// The handover catch-up watchdog: a player that cannot drain ~1 MB of
+    /// backlog must be given a small, decodable window near live instead of a
+    /// backlog it will never finish (field: `client is 4095 frames behind and
+    /// not draining … 3585 dropped so far`, picture stalled until the player
+    /// gave up).
+    #[test]
+    fn handover_catchup_keeps_a_small_window_starting_on_a_frame_boundary() {
+        fn frame(seq: u16, random_access: bool) -> (RtpStamp, Vec<u8>) {
+            // The rx loop hands [`has_random_access`] the **TS payload** of the
+            // datagram (RTP header already stripped), so the test frames are
+            // 188-aligned TS packets.
+            let mut pkt = vec![0x47u8; TS_PACKET_SIZE];
+            if random_access {
+                // adaptation field: afc=3, length=1, flags with bit 6 set
+                pkt[3] = (pkt[3] & 0xCF) | 0x30;
+                pkt[4] = 1;
+                pkt[5] = 0x40;
+            }
+            (RtpStamp { seq, ts: seq as u32 }, pkt)
+        }
+        // Within the window: keep everything (the seamless path is untouched).
+        let small: VecDeque<_> = (0..HANDOVER_CATCHUP_KEEP as u16)
+            .map(|i| frame(i, false))
+            .collect();
+        assert_eq!(catchup_cut(&small, HANDOVER_CATCHUP_KEEP), 0);
+
+        // Larger backlog without a restart point: keep exactly the window.
+        let big: VecDeque<_> = (0..1000u16).map(|i| frame(i, false)).collect();
+        assert_eq!(
+            catchup_cut(&big, HANDOVER_CATCHUP_KEEP),
+            1000 - HANDOVER_CATCHUP_KEEP
+        );
+
+        // A restart point inside the search window moves the cut onto it, so the
+        // resumed stream starts decodable rather than mid-GOP.
+        let mut with_idr = big.clone();
+        let idr_at = 1000 - HANDOVER_CATCHUP_KEEP + 10;
+        with_idr[idr_at] = frame(idr_at as u16, true);
+        assert_eq!(catchup_cut(&with_idr, HANDOVER_CATCHUP_KEEP), idr_at);
     }
 
     /// RTP header parsing for the handover rendezvous.

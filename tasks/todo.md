@@ -3937,6 +3937,23 @@ R24 删产物**先整份校验再动手**（过去"删掉前两个再报 400"，
 - [x] 13. [docs] `开发参考.md` §FCC 增「稳态重排窗口」行 + 持帧队列 320→2048 更正；`文档更新日志.md` / `经验与教训.md` 记录"两条通路时序策略不对等"。
 - [~] 14. [git] 门禁（sync → check → test → build mipsel/amd64）已全过（run #9，五阶段 exit=0，`04499ab` 两架构包已拉回 `.tmp/artifacts`，`push-check` = 待实体机验收）→ **等用户实体机验收** → 面板「验收通过」即自动推送。
 
+## 追加：客户端背压不丢帧 + 缓冲区回读（2026-09-16 现场第三轮反馈）
+
+用户第三轮反馈（决定性）：`现在fcc起播应该是没有问题，但是现在单独播放组播还是会丢帧…同样的频道，通过rtp2httpd 代理可以正常播放，不会出现丢帧，纯组播和fcc+组播都正常，但是引擎现在纯组播也会丢帧…测试环境都是一致的`。**同机同源同线路，代理不丢、引擎丢 ⇒ 不是网络**。
+
+- [x] 15. [core_network] `Subscriber::pending` 欠帧队列（`PENDING_FRAMES_MAX = 4096`）：写客户端遇 `EAGAIN` 不再丢帧，改为入队 + 每批 `drain_pending()` 非阻塞排空（**rx 线程永不阻塞在单个客户端上**）；溢出才丢并计数；管道订阅者同样走队列（1MiB 非阻塞管道此前满即丢）。
+- [x] 16. [core_network] `iface::set_socket_buffer()`（`SO_*BUFFFORCE` 优先 → 普通选项回落 → `getsockopt` **回读生效值**）+ `log_socket_buffer()`（不足请求一半打 WARN，含"9Mbps 下能扛多少毫秒"）；客户端 socket 请求 `SO_SNDBUF` 8MB、组播接收 socket 16MB；`channel.rs`/`igmp.rs` 两处接收 socket 接线。
+- [x] 17. [core_network] 握手缓冲修正：`HOLD_QUEUE_FRAMES` 2048 → **8192**；溢出先 `prune_hold_queue()` 丢"单播已投递过"的重复帧、再丢最新到达帧，**绝不滑动队首**（队首 = 会合参照）。
+- [x] 18. [web_api] `/api/diag` + 状态页暴露 `pending_drops_total` 与 `client_stalls_total`（`pending_stalls_total`）：「客户端背压: 停读 N 次 · 积压丢弃 M 包」。
+- [x] 19. [tools] `tools/e2e/fcc-deep.sh`：`deep`（现场量级 + 客户端握手点停读 2.5s）与 `pure`（纯组播 + 每 600ms 抖停 300ms）两档形态；校验器加 `--pause-at-ms/--pause-ms`、`--stall-every-ms/--stall-ms`；假服务器组播发送端改**非阻塞 + 丢包计数**（环回背压会把"引擎不读"变成"内容延迟"，此缺陷此前在本地测不出）。
+- [x] 20. [test] 单测：缓冲区请求+回读（`iface`）；`cargo test -p omni_core_network` 56 passed。
+- [x] 21. [docs] `开发参考.md` §FCC 三行（背压排队 / 缓冲区回读 / 握手缓冲上限）+ 持帧队列 8192；`文档更新日志.md`、`经验与教训.md`（"背压丢帧 + 小缓冲"教训）、`tools/e2e/README.md`（背压形态表）。
+- [~] 22. [git] 门禁 run #11（`0d9b3f6`）→ 出包 → 实体机验收（纯组播 + FCC 两条都试）→ 面板推送。
+
+## Review（背压批）
+
+- 2026-09-16 00:45: **根因（同机对比定案）**：不是网络，是**客户端发送侧**。rx 线程写单一观众走"直通"：`send(MSG_DONTWAIT)` 一遇 `EAGAIN` 就丢帧（管道订阅者同理，1MiB 非阻塞管道满即丢），而内核默认 `wmem_max` 只批 ~208KB ≈ **180ms@9.37Mbps** → 播放器每次解码/写盘/抖动停读都丢几帧，正是"缺帧"；rtp2httpd 有 per-client 环形缓冲，所以同环境不丢。第二个隐藏原因：缓冲区"请求了就以为有了"（`setsockopt(SO_RCVBUF,16MB)` 不回读；实测内核只给 0.31MB）。**落地**：欠帧队列（非阻塞排空，绝不阻塞 rx 线程）+ `SO_*BUFFFORCE`+回读+记录 + 握手缓冲 8192/绝不滑队首 + 两个计数（`pending_drops` / `client_stalls`）。**验证**：`deep` 缺失 9695 → **0**（`met=true`、SEAMLESS、`lost=0`、`pending_drops=0`、3066 帧按序补发）；`pure` 缺失 **0**；五形态回归全过（`reorder recovered=2009`）；单测 56 passed。**过程中的自伤**：① 环回上阻塞式 `sendto` 会替真实网络兜底（客户端停读 2.5s 仍报缺失 0）→ 靶场发送端改非阻塞+计数；② `--amend` 只改文档时间戳后，门禁按 `diff 上次门禁..HEAD` 判成"纯文档"跳过（`watch.lastBuiltSha` 停在被 amend 掉的 sha）→ 追加一个真实产品改动（`client_stalls_total` 计数）使门禁重新判定为 mixed；③ PowerShell 里 `cd` 不影响 `[System.IO.File]` 的相对路径（改绝对路径 / 用 edit 工具）。
+
 ## Review（追加批）
 
 - 2026-09-15 23:55: **根因定位**：不是带宽，是**两条通路的时序策略不对等**——组播 rx 只有"序号倒退即迟到丢弃"（FCC 防倒退加的），单播路径只看到达顺序、不看 RTP 序号。源侧一旦换序，单播阶段无感、切到组播后每个换序包都被当迟到丢掉 = 稳定丢帧；参考实现 `rtp_reorder.h`（窗口 32/512）正是为这个而存在。**落地与验证**：`ReorderWindow` + `/api/diag` 计数 + 靶场第 5 形态；五形态回归全过（`normal=0 nopsi=0 field=0 slow=0 reorder=0`，每例 `缺失 0` + `SEAMLESS` + `content alignment ok (≤1ms)` + `flush: queue N (expected N)`），`reorder` 例 `recovered=2013`（>0，证明窗口真的在救回换序包）而干净形态 `recovered=0`；单测 55 passed。**过程中的自伤（都已修）**：① 靶场构建树只 `cp` 指定文件，漏了 `web_api/src/handlers.rs` → `/status` 新字段恒为默认 0，白跑一轮还以为"窗口没生效"（改为 rsync 整树）；② 取数口径写成 `/api/status`（那是 uptime 桩）和 `data.channels`（逻辑频道表），正确路径是 `/api/diag` → `data.streaming.channels`；③ 起播收集的 8 个包被算成"乱序救回"，让干净流也报 `recovered=8`（改为 `ReorderFeed::Started`，不计数）；④ 用 PowerShell 复制脚本（PS 5.1 按 GBK 读 UTF-8）把注释和下一行命令粘在一起 → bash 语法错（改为 WSL 侧 `cp`）。
