@@ -12,9 +12,15 @@
 //! 读取快照时被清掉。
 
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
+
+// `std::sync::atomic::AtomicU64` does not exist on mipsel (no 64-bit atomics);
+// `omni_compat` supplies the Mutex-backed fallback there. The mips gate caught
+// exactly this (`unresolved import std::sync::atomic::AtomicU64`) — the same
+// shim every other long counter in the engine uses.
+use omni_compat::AtomicU64;
 
 /// Fallback when nothing configured it (matches `[server]
 /// unicast_session_idle_secs`'s default).
