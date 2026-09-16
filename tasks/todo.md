@@ -3967,3 +3967,15 @@ R24 删产物**先整份校验再动手**（过去"删掉前两个再报 400"，
 ## Review（单播/回看批）
 
 - 2026-09-16 02:35: **两项改进落地**。① **空闲保留可配**：`IDLE_TIMEOUT = 30s` 改为 `[server] unicast_session_idle_secs`（默认 30、范围 5–3600），`Registry` 用 `AtomicU64` 承载，控制台服务器/网络表单新增输入框，保存即热生效（与 `igmp_leave_delay_ms` 同一套 runtime-hot 路径）；同时向用户说清：它只管**面板可见性与"断开"按钮的作用对象**，不关连接（真正结束是播放器停止请求）。② **回看误标为单播**：现场 URL 显示回看的**分片**请求只带 ZTE 记账参数（`ztestarttime`/`zteendtime`/`prog_time`），不带 `starttime`/`playseek`，而分片才是跑流量、面板显示成一行的那条请求 → `seek::is_catchup` 增加 `CATCHUP_MARKER_NAMES`（含这三个），直播侧不受影响（直播 URL 用空值 `starttime=`，直播分片无时移标记）。**实测**：`omni_web_api` 63 passed（新增 `catchup_is_recognised_on_zte_segment_urls`）、`omni_core_logic` 39 passed（按门禁 skip 已知 5 例）、workspace check 干净、mipsel release 构建通过。
+## 任务清单（单播/回看批，2026-09-16）
+
+- [x] 1. [core_logic] `[server] unicast_session_idle_secs`（默认 30、范围 5–3600）+ `config.toml.example` 注释。
+- [x] 2. [web_api] `unicast_sessions::Registry` 改用 `omni_compat::AtomicU64` 承载空闲值，`set_idle_secs()`/`idle_secs()`；`state.rs` 启动时从设置播种。
+- [x] 3. [web_api] 结构化设置页（`GET/PUT /api/config/file/fields`）新增 `server.unicast_session_idle_secs`，保存后**热生效**；`/api/diag` → `data.settings.unicast_session_idle_secs` 回读运行中生效值。
+- [x] 4. [console] 设置页「服务器 / 网络参数」新增输入框（含说明：只管面板可见性，不关连接）。
+- [x] 5. [seek] `CATCHUP_MARKER_NAMES` 增加 `ztestarttime`/`zteendtime`/`prog_time`（ZTE 分片 URL 无 `starttime`/`playseek`），补单测覆盖回看分片 / 直播空值 `starttime=` / 直播分片。
+- [x] 6. [web_api] 会话分组键去掉 `kind`：一次 HLS 播放（列表 + 分片）合并为**一行**，行标签出现过播放列表即 `hls`；补单测。
+- [x] 7. [build] mipsel 编译修复：`std::sync::atomic::AtomicU64` 在 MIPS32 不存在 → 改用 `omni_compat::AtomicU64`（门禁 run #16 抓到）。
+- [x] 8. [e2e] 真实引擎 + 假上游端到端验证：字段往返/热生效、回看 vs 直播标记、空闲到期消失（`/tmp/ue.sh`，输出见 Review）。
+- [x] 9. [docs] `开发参考.md`（[server] 表、单播/回看标记、空闲可配、一次播放一行、结构化编辑热生效例外）+ `文档更新日志.md`。
+- [~] 10. [gate] 门禁 run #18 五阶段全过、出包 `c045a72`（mipsel/amd64 已拉回）→ **等实体机验收**（回看徽标 + 空闲秒数热生效）。
