@@ -125,6 +125,24 @@ bash tools/e2e/fcc-regress.sh nobuild  # 只跑，用已有二进制
 把"引擎不读"变成"内容延迟"，测不出缺陷），以及校验器能模拟**停读**（`--pause-at-ms/--pause-ms`）
 与**周期性抖动**（`--stall-every-ms/--stall-ms`）。日志里假服务器的 `组播发送端已丢弃 N 个包`
 说明**靶场自己**丢包了，此时该轮结论不成立，需降码率重跑。
+
+### 单播 / 回看会话（`tools/e2e/unicast-catchup-e2e.sh`）
+
+不断组播，而是打 `/http/*` 单播代理 —— 用假上游（`tools/e2e/fake_upstream.py`，一个播放列表 +
+分片）验证与"单播/回看"面板相关的三件事：
+
+```bash
+bash tools/e2e/unicast-catchup-e2e.sh          # 先重建再跑（WSL 内）
+bash tools/e2e/unicast-catchup-e2e.sh nobuild  # 用已有二进制
+```
+
+| 检查 | 判据 |
+|---|---|
+| `[server] unicast_session_idle_secs` 往返 | 表单（`/api/config/file/fields`）与运行生效值（`/api/diag` → `settings.unicast_session_idle_secs`）一致 |
+| 回看 / 直播标记 + 一次播放一行 | 回看播放列表 + **ZTE 分片**（只有 `ztestarttime`/`zteendtime`/`prog_time`）→ `mode=catchup`；直播（空值 `starttime=`）+ 直播分片 → `mode=live`；每路播放**只有 1 行**且 `requests=2`（列表+分片合并） |
+| 空闲值**热生效** + 真的驱动保留 | `PUT` 改成 120 → 无需重启，`/api/diag` 立刻 120、磁盘同步；改回 5 → 8 秒无请求后会话行消失 |
+
+退出码汇总一行 `会话标记/一行=… 热生效=… 空闲到期=…（0 = 通过）`，可直接进回归脚本。
 ## 说明与边界
 
 - 这些脚本产出的是**合成内容**：只保证 TS 结构、同步字、连续计数器、IDR NAL 模式正确，**不含真实可解码视频**。
