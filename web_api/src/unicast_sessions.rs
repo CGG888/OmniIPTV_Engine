@@ -121,6 +121,11 @@ impl Registry {
     ///
     /// `mode` 是 `live` / `catchup`（见 [`UnicastSession::mode`]）；它进分组键，
     /// 因为"看直播"和"回看同一频道"是两次不同的播放，混成一行会让面板误报。
+    /// `kind` **不进**分组键：一次 HLS 播放 = 播放列表请求 + 一连串分片请求，
+    /// 它们的 `kind` 分别是 `hls` / `http`，但那是**同一次播放**——按 kind 分组会
+    /// 让面板上同一路播放显示成两行（而且字节数被拆开）。`kind` 只作为行标签，
+    /// 且只要这一组里出现过播放列表就标成 `hls`（对"这是一次 HLS 播放"而言，
+    /// 那才是关键信息），与到达顺序无关。
     pub fn begin(
         self: &Arc<Self>,
         kind: &'static str,
@@ -130,7 +135,7 @@ impl Registry {
         peer: &str,
     ) -> Handle {
         let group = group_key(path);
-        let key = format!("{}|{}|{}|{}", kind, mode, authority, group);
+        let key = format!("{}|{}|{}", mode, authority, group);
         let now = Instant::now();
         let idle = self.idle_timeout();
         {
@@ -150,6 +155,9 @@ impl Registry {
                 started: now,
                 last_seen: now,
             });
+            if kind == "hls" {
+                entry.kind = "hls";
+            }
             entry.requests = entry.requests.saturating_add(1);
             entry.last_seen = now;
             entry.example_path = path.to_string();
@@ -292,5 +300,24 @@ mod tests {
             .find(|s| s.group == "/p/ch" && s.mode == "catchup")
             .expect("the catch-up session of the same channel");
         assert_eq!(replay.requests, 1);
+    }
+
+    /// 一次播放一行：播放列表（`hls`）与它的分片（`http`）必须合并，且整行标成
+    /// `hls`（哪怕分片先到），否则面板上同一路播放会显示成两行、字节数还被拆开。
+    #[test]
+    fn a_play_is_one_row_whatever_kind_its_requests_have() {
+        let reg = Registry::new();
+        // 分片先到（播放器可能先请求分片），再取播放列表。
+        let seg = reg.begin("http", "catchup", "10.0.0.5:8080", "/p/ch/1/1000/x.ts", "192.168.1.9:5");
+        seg.add_bytes(7520);
+        let man = reg.begin("hls", "catchup", "10.0.0.5:8080", "/p/ch/index.m3u8", "192.168.1.9:5");
+        man.add_bytes(120);
+
+        let snaps = reg.snapshot();
+        assert_eq!(snaps.len(), 1, "playlist + segments are one play");
+        assert_eq!(snaps[0].mode, "catchup");
+        assert_eq!(snaps[0].kind, "hls", "a play that has a manifest is an HLS play");
+        assert_eq!(snaps[0].requests, 2);
+        assert_eq!(snaps[0].bytes, 7640, "the row counts the whole play");
     }
 }

@@ -535,6 +535,10 @@ pub(crate) async fn build_diag(state: &Arc<AppState>) -> Value {
         "settings": {
             "source_policy_enabled": state.app_settings.is_source_policy_enabled(),
             "import_group_enabled": state.app_settings.is_import_group_enabled(),
+            // Live value of the runtime knob (not the on-disk file): a settings
+            // save applies it immediately, and this is how the panel/user can
+            // see that it did — without restarting the engine.
+            "unicast_session_idle_secs": state.unicast_sessions.idle_secs(),
         },
         "epg": {
             "enabled": state.epg_enabled(),
