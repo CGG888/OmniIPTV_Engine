@@ -126,6 +126,19 @@ bash tools/e2e/fcc-regress.sh nobuild  # 只跑，用已有二进制
 与**周期性抖动**（`--stall-every-ms/--stall-ms`）。日志里假服务器的 `组播发送端已丢弃 N 个包`
 说明**靶场自己**丢包了，此时该轮结论不成立，需降码率重跑。
 
+### 长跑：切换后"中途停摆"（`tools/e2e/fcc-long-run.sh`）
+
+```bash
+bash tools/e2e/fcc-long-run.sh            # 先重建，跑 90 秒
+bash tools/e2e/fcc-long-run.sh nobuild 150
+```
+
+FCC 起播 → 切组播后连续读取 90 秒，判据是**读取期间 0 次停顿**（默认 >1.0s 记一次，
+最长停顿达到 2s 即失败），并打印引擎侧最终 `frames_sent`（应跨过 32767）。
+为什么需要独立一档：曾经有个缺陷只在**切换后 30 秒以上**才出现（冻结参照 + 16 位
+序号比较把直播帧判成"更旧"，见 `经验与教训.md`），21 秒的用例永远绿。读取器
+`tools/e2e/long_reader.py` 也可单独用：`python3 long_reader.py <url> [秒数] [gap秒]`。
+
 ### 单播 / 回看会话（`tools/e2e/unicast-catchup-e2e.sh`）
 
 不断组播，而是打 `/http/*` 单播代理 —— 用假上游（`tools/e2e/fake_upstream.py`，一个播放列表 +

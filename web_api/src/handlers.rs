@@ -360,6 +360,10 @@ pub(crate) async fn build_diag(state: &Arc<AppState>) -> Value {
                             "pending_frames": s.pending_frames,
                             "frames_sent": s.frames_sent,
                             "pending_drops": s.pending_drops,
+                            "frames_dropped": s.frames_dropped,
+                            "handover_held_drops": s.handover_held_drops,
+                            "handover_released": s.handover_released,
+                            "handover_armed": s.handover_armed,
                         })
                     })
                     .collect::<Vec<_>>(),

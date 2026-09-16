@@ -790,6 +790,7 @@ fn catchup_cut(frames: &[(RtpStamp, Vec<u8>)], keep: usize) -> usize {
     drop_from
 }
 
+
 impl Handover {
     pub fn new() -> Arc<Self> {
         Arc::new(Self::default())
@@ -1244,6 +1245,11 @@ struct Subscriber {
     pending_peak: usize,
     /// Frames successfully written to this client (drain-rate diagnostic).
     frames_sent: u64,
+    /// Frames the fan-out handed to this client's socket/pipe and which it would
+    /// not take (`EAGAIN`) — the "backpressure drop" that used to be invisible.
+    /// Distinguishes "we tried and the client is full" from "we never reached the
+    /// write", which is what makes a stalled picture diagnosable.
+    frames_dropped: u64,
     /// Until this instant the catch-up watchdog stays quiet (see
     /// [`CATCHUP_COOLDOWN`]): one fast-forward per cooldown, not one per grace.
     catchup_cooldown_until: Option<Instant>,
@@ -1506,6 +1512,17 @@ pub struct SubscriberInfo {
     pub frames_sent: u64,
     /// Frames dropped for this client (backlog overflow / catch-up cut).
     pub pending_drops: u64,
+    /// Frames this client's socket would not take (`EAGAIN`) — backpressure
+    /// drops. Non-zero with a frozen `frames_sent` is the signature of "we are
+    /// pushing and the client is not consuming"; a frozen `frames_sent` with
+    /// this at 0 means the frame never reached the write at all.
+    pub frames_dropped: u64,
+    /// FCC handover state of this client's stream: frames discarded while the
+    /// handover was still waiting (or filtered as "older than the burst once
+    /// released"), and whether the hold was released.
+    pub handover_held_drops: u64,
+    pub handover_released: bool,
+    pub handover_armed: bool,
 }
 
 /// Diagnostics view of one active (or draining) multicast channel.
@@ -1771,6 +1788,10 @@ impl ChannelRegistry {
                         pending_frames: s.pending.len(),
                         frames_sent: s.frames_sent,
                         pending_drops: s.pending_dropped,
+                        frames_dropped: s.frames_dropped,
+                        handover_held_drops: s.hold.as_ref().map(|h| h.held_drops()).unwrap_or(0),
+                        handover_released: s.hold.as_ref().map(|h| h.released()).unwrap_or(false),
+                        handover_armed: s.hold.as_ref().map(|h| h.armed()).unwrap_or(false),
                     })
                     .collect(),
                 packets_total: st.packets_total,
@@ -1833,6 +1854,10 @@ impl ChannelRegistry {
                     pending_frames: 0,
                     frames_sent: 0,
                     pending_drops: 0,
+                    frames_dropped: 0,
+                    handover_held_drops: 0,
+                    handover_released: false,
+                    handover_armed: false,
                 }],
                 packets_total: 0,
                 bytes_total: 0,
@@ -2103,6 +2128,7 @@ impl ChannelRegistry {
                 pending_since: None,
                 pending_peak: 0,
                 frames_sent: 0,
+                frames_dropped: 0,
                 catchup_cooldown_until: None,
             });
             if direct {
@@ -3075,19 +3101,28 @@ fn channel_rx_loop_inner(channel: &Arc<Channel>) {
                                 continue;
                             }
                         }
-                        // Even after the handover, frames older than what the burst
-                        // already delivered must not be written: the arm fires on
-                        // the *buffered* position, which can sit a few frames
-                        // behind the multicast's live arrival, and a backward step
-                        // is exactly the decoder glitch this whole mechanism
-                        // exists to avoid. The session freezes `delivered` at the
-                        // arm, so it stays the client's true position.
-                        if let (Some(seq), Some(t)) = (stamp.map(|s| s.seq), h.delivered_seq()) {
-                            if seq.wrapping_sub(t) as i16 <= 0 {
-                                h.note_held_drop();
-                                continue;
-                            }
-                        }
+                        // No "older than the burst" filter here any more.
+                        //
+                        // It used to suppress frames whose RTP sequence sat at or
+                        // just behind the burst's progress, to keep the client
+                        // from stepping backwards at the switch. Two things make
+                        // it both unnecessary and harmful now:
+                        //   * the **reorder window** already guarantees monotonic
+                        //     delivery — a straggler is dropped as `Late` and
+                        //     counted, so ordering is handled once, in one place;
+                        //   * the reference is *frozen* at the arm while the live
+                        //     stream keeps advancing, and the comparison was done
+                        //     in 16 bits. Once the gap exceeded 32767 frames
+                        //     (≈30 s at the field's ~1100 frames/s) every arriving
+                        //     frame compared as "older" and was discarded:
+                        //     playback stopped ~40 s after the switch, the player
+                        //     reconnected on its own timeout and the cycle
+                        //     repeated. Bounding the test only moved the failure
+                        //     to a ~5 s stall once per 16-bit lap (≈74 s) — both
+                        //     reproduced locally (`frames_sent` frozen while the
+                        //     channel kept receiving, `held_drops` climbing).
+                        // The flush itself already skips everything `<= target`,
+                        // so the handover boundary stays exact without it.
                     }
                     // A client that is still owed frames must be served in order:
                     // new frames join the tail of the backlog instead of
@@ -3175,8 +3210,12 @@ fn channel_rx_loop_inner(channel: &Arc<Channel>) {
                     // Single-viewer fast path: hand the frame straight to the
                     // dup'd client socket (one non-blocking send) instead of
                     // the pipe, eliminating the per-datagram splice-thread wake.
-                    if sub.write_frame(frame, now, zombie_after) == WriteOutcome::Dead {
-                        dropped.push(sub.id);
+                    match sub.write_frame(frame, now, zombie_after) {
+                        WriteOutcome::Dead => dropped.push(sub.id),
+                        WriteOutcome::Dropped => {
+                            sub.frames_dropped = sub.frames_dropped.saturating_add(1);
+                        }
+                        WriteOutcome::Written => {}
                     }
                 }
                 if !dropped.is_empty() {
