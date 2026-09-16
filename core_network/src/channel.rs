@@ -48,6 +48,17 @@ use tracing::{debug, info, warn};
 /// same group delivers within ~200 ms). The rx thread re-issues the join so
 /// viewers are not stuck on a black screen until they give up and re-zap.
 const JOIN_REFRESH_INTERVAL: Duration = Duration::from_secs(10);
+
+/// How often to re-announce the group with our own IGMPv2 Membership Report.
+///
+/// The kernel reports the memberships it holds, but a switch that prunes groups
+/// quickly only refreshes on the reports it *sees*. The field has exactly that
+/// shape: one environment plays a group for hours, another breaks after ~9-10 s —
+/// and the same channel plays there through rtp2httpd, which sends its own
+/// reports (`--mcast-rejoin-interval`, raw socket + Router Alert). Same cadence
+/// as [`JOIN_REFRESH_INTERVAL`], so a snooping switch sees a report at least as
+/// often as it would ask for one.
+const IGMP_REPORT_INTERVAL: Duration = Duration::from_secs(10);
 /// Upper bound on automatic re-joins before giving up (the client's own
 /// connection timeout / drain eventually cleans the channel up).
 const MAX_JOIN_REFRESHES: u32 = 3;
@@ -2423,6 +2434,11 @@ fn channel_rx_loop_inner(channel: &Arc<Channel>) {
     // Stale-join refresh bookkeeping (see JOIN_REFRESH_INTERVAL above).
     let mut refresh_attempts: u32 = 0;
     let mut refresh_deadline = Instant::now() + JOIN_REFRESH_INTERVAL;
+    // Our own IGMP reports (see IGMP_REPORT_INTERVAL): fire one straight away so
+    // the switch has seen us before the first query, then keep the cadence.
+    let mut igmp_report_deadline = Instant::now();
+    let mut igmp_report_failed = false;
+    let mut igmp_report_logged = false;
     // Orphan-guard bookkeeping: when this channel was last observed `Active`
     // with zero subscribers (see the lifecycle check below). Re-armed as soon
     // as the channel is seen Active with viewers again.
@@ -2518,6 +2534,46 @@ fn channel_rx_loop_inner(channel: &Arc<Channel>) {
                     }
                 }
                 Lifecycle::Joining => empty_since = None,
+            }
+        }
+
+        // Re-announce the group ourselves (see IGMP_REPORT_INTERVAL). Done before
+        // the "no data" branch so a group that a switch pruned is refreshed even
+        // while the socket is delivering nothing.
+        if Instant::now() >= igmp_report_deadline {
+            igmp_report_deadline = Instant::now() + IGMP_REPORT_INTERVAL;
+            match crate::igmp::send_membership_report(
+                key.mcast_ip,
+                channel.cfg.multicast_interface.as_deref(),
+            ) {
+                Ok(()) => {
+                    if !igmp_report_logged {
+                        igmp_report_logged = true;
+                        info!(
+                            "channel {}:{} sending our own IGMPv2 reports every {} s (egress {}) — \
+                             a switch that prunes the group quickly only refreshes on reports it sees",
+                            key.mcast_ip,
+                            key.port,
+                            IGMP_REPORT_INTERVAL.as_secs(),
+                            channel
+                                .cfg
+                                .multicast_interface
+                                .as_deref()
+                                .unwrap_or("default route")
+                        );
+                    }
+                }
+                Err(e) => {
+                    if !igmp_report_failed {
+                        igmp_report_failed = true;
+                        warn!(
+                            "channel {}:{} cannot send our own IGMP reports ({}); relying on the \
+                             kernel's membership — if this network prunes groups after a few seconds, \
+                             run the engine as root so it can use a raw IGMP socket",
+                            key.mcast_ip, key.port, e
+                        );
+                    }
+                }
             }
         }
 
