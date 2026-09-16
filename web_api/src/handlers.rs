@@ -3605,7 +3605,11 @@ pub async fn post_config_default(State(state): State<Arc<AppState>>) -> impl Int
 /// Field set of the structured config editor (whitelisted section/key only).
 /// Values not present in the request are left untouched on disk.
 const FIELD_SECTIONS: [&str; 2] = ["server", "network"];
-const SERVER_FIELD_KEYS: [&str; 2] = ["bind_address", "port"];
+const SERVER_FIELD_KEYS: [&str; 3] = [
+    "bind_address",
+    "port",
+    "unicast_session_idle_secs",
+];
 const NETWORK_FIELD_KEYS: [&str; 10] = [
     "multicast_ttl",
     "multicast_recv_buffer_mb",
@@ -3667,6 +3671,7 @@ pub async fn get_config_file_fields(State(state): State<Arc<AppState>>) -> impl 
         "server": {
             "bind_address": s.server.bind_address,
             "port": s.server.port,
+            "unicast_session_idle_secs": s.server.unicast_session_idle_secs,
         },
         "network": {
             "multicast_ttl": s.network.multicast_ttl,
@@ -3738,6 +3743,8 @@ pub async fn put_config_file_fields(
     // Build raw-TEXT patches (values serialized as TOML) with range checks.
     let mut patches: Vec<config_file::FieldPatch> = Vec::new();
     let mut updated: Vec<String> = Vec::new();
+    // Captured before the patch builders so the server section can fill it in.
+    let mut live_unicast_idle_secs: Option<u64> = None;
 
     // helper to emit a numeric patch after a range check. `$val` is
     // Option<&Value>; present-but-not-an-integer is a client error.
@@ -3822,6 +3829,16 @@ pub async fn put_config_file_fields(
             updated.push("server.bind_address".into());
         }
         push_num!("server", "port", srv.get("port"), 1, 65535);
+        // Unicast / catch-up session retention. Runtime-hot (applied to the live
+        // registry below), so no restart is needed for a timing tweak.
+        live_unicast_idle_secs = srv.get("unicast_session_idle_secs").and_then(|v| v.as_u64());
+        push_num!(
+            "server",
+            "unicast_session_idle_secs",
+            srv.get("unicast_session_idle_secs"),
+            5,
+            3600
+        );
     }
 
     // igmp_leave_delay_ms is runtime-hot: captured below and applied to the
@@ -3896,7 +3913,7 @@ pub async fn put_config_file_fields(
     if patches.is_empty() {
         return ApiResponse::<Value>::error_with_status(
             StatusCode::BAD_REQUEST,
-            "没有可写入的字段（服务器/网络参数表单只接受：server.bind_address/port、network.multicast_ttl/recv_buffer_mb/multicast_interface/unicast_interface/fcc_interface/igmp_leave_delay_ms/max_channels/max_subscriptions/upstream_user_agent/upstream_referer）",
+            "没有可写入的字段（服务器/网络参数表单只接受：server.bind_address/port/unicast_session_idle_secs、network.multicast_ttl/recv_buffer_mb/multicast_interface/unicast_interface/fcc_interface/igmp_leave_delay_ms/max_channels/max_subscriptions/upstream_user_agent/upstream_referer）",
         )
         .into_response();
     }
@@ -3904,13 +3921,18 @@ pub async fn put_config_file_fields(
     let path = state.config_path.clone();
     match config_file::update_fields(&path, &patches) {
         Ok(backup) => {
-            // The leave delay is runtime-hot: apply it immediately so the very
-            // next viewer leave uses the new drain window (no restart).
+            // The leave delay and the unicast session retention are runtime-hot:
+            // apply them immediately so the very next viewer leave / session
+            // refresh uses the new value (no restart).
             if let Some(v) = live_leave_ms {
                 state.streaming_registry.set_leave_delay_ms(v);
             }
-            let note = if live_leave_ms.is_some() {
-                "已写入磁盘；network.igmp_leave_delay_ms 已即时生效，其余字段请重启进程使其生效"
+            if let Some(v) = live_unicast_idle_secs {
+                state.unicast_sessions.set_idle_secs(v);
+            }
+            let hot = live_leave_ms.is_some() || live_unicast_idle_secs.is_some();
+            let note = if hot {
+                "已写入磁盘；网络.igmp_leave_delay_ms 与 server.unicast_session_idle_secs 已即时生效，其余字段请重启进程使其生效"
             } else {
                 "已写入磁盘；请重启进程使其生效"
             };

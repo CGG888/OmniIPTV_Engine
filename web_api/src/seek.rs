@@ -66,6 +66,28 @@ use chrono::{Datelike, NaiveDate, NaiveDateTime, Timelike};
 /// Parameter names probed when `[timeshift] seek_name` is not configured.
 const DEFAULT_SEEK_NAMES: [&str; 2] = ["playseek", "tvdr"];
 
+/// Extra parameter names that mean "this is a replay", used only to **label**
+/// sessions on `/status` (never to rewrite anything).
+///
+/// Why they exist: a catch-up play is an HLS playlist plus its segments, and the
+/// ZTE/电信 spellings differ between the two. The playlist carries the seek
+/// parameters (`starttime` / `endtime`, or `playseek`), but the **segment** URLs
+/// only carry the time-shift bookkeeping — e.g.
+/// `…/20260914T215856-8800-2711413.ts?ts_min=1&zduration=7&zte_bandwidth=1000&prog_time=20260914215856&ztestarttime=20260914215900&zteendtime=20260914225800`.
+/// Segments are where the bytes (and therefore the visible row) are, so without
+/// these the panel labelled a catch-up play as plain unicast.
+///
+/// A *live* unicast URL carries `starttime=` **empty** (that is how the operator
+/// spells "no seek"), and live segments carry none of these, so the empty-value
+/// rule in [`is_catchup`] keeps them out.
+const CATCHUP_MARKER_NAMES: [&str; 5] = [
+    "starttime",
+    "endtime",
+    "ztestarttime",
+    "zteendtime",
+    "prog_time",
+];
+
 /// Engine-only query parameters: they configure *this* rewrite and must never
 /// reach the operator.
 const ENGINE_PARAMS: [&str; 2] = ["seek_name", "seek_offset"];
@@ -337,7 +359,7 @@ pub fn is_catchup(query: &str, cfg: &SeekConfig<'_>) -> bool {
             names.push(end);
         }
     }
-    for extra in ["starttime", "endtime"] {
+    for extra in CATCHUP_MARKER_NAMES {
         if !names.iter().any(|n| n.eq_ignore_ascii_case(extra)) {
             names.push(extra);
         }
@@ -749,6 +771,25 @@ mod tests {
         assert!(!is_catchup("?playseek=20240101120000", &custom));
         // `seek_name` 在 URL 里（引擎私有参数）同样生效。
         assert!(is_catchup("?seek_name=myseek&myseek=20240101120000", &cfg()));
+    }
+
+    /// 现场实测的 ZTE/电信 URL 形态：**分片**只带时移bookkeeping（`ztestarttime`
+    /// / `zteendtime` / `prog_time`），没有 `starttime`/`playseek`。分片是真正在
+    /// 跑流量的那些请求（也是面板上显示成"单播"的那一行），所以必须认得出来。
+    #[test]
+    fn catchup_is_recognised_on_zte_segment_urls() {
+        // 回看分片（现场抓到的原文）。
+        let seg = "ts_min=1&zduration=7&zte_bandwidth=1000&prog_time=20260914215856\
+                   &zteendtime=20260914225800&IASHttpSessionId=RR97&ztestarttime=20260914215900\
+                   &ispcode=3&ztecid=201500000129";
+        assert!(is_catchup(seg, &cfg()));
+        // 单个标记也够（不同版本的分片 URL 会缺其中一两个）。
+        assert!(is_catchup("?ztestarttime=20260914215900", &cfg()));
+        assert!(is_catchup("?prog_time=20260914215856", &cfg()));
+        // 直播：`starttime` 为空（运营商就用这个表示"不要时移"）→ 仍是单播直播。
+        assert!(!is_catchup("?zte_offset=30&ispcode=2&starttime=", &cfg()));
+        // 直播分片：没有任何时移标记 → 单播直播。
+        assert!(!is_catchup("ts_min=1&zduration=7&IASHttpSessionId=RR97&ispcode=2", &cfg()));
     }
 
     /// A config whose offset makes every rewrite visible in the output.

@@ -183,6 +183,16 @@ pub struct ServerSettings {
     /// accepted while the mode is `off`.
     #[serde(default)]
     pub admin_token: Option<String>,
+    /// How long a unicast / catch-up (HTTP, RTSP) session stays on `/status`
+    /// after its last request, in seconds.
+    ///
+    /// HLS segments arrive every few seconds, so 30 s already separates "still
+    /// playing" from "the player left". It is configurable because some players
+    /// pause for longer between segments (or between playlist refreshes) and
+    /// operators want the panel — and the kick button — to keep showing the
+    /// session meanwhile.
+    #[serde(default = "default_unicast_session_idle_secs")]
+    pub unicast_session_idle_secs: u64,
     #[serde(default)]
     pub security: ServerSecuritySettings,
 }
@@ -212,6 +222,12 @@ fn default_admin_token_mode() -> String {
     "off".to_string()
 }
 
+/// `[server] unicast_session_idle_secs` default — the value the panel used
+/// before it became configurable.
+fn default_unicast_session_idle_secs() -> u64 {
+    30
+}
+
 impl Default for ServerSettings {
     fn default() -> Self {
         Self {
@@ -219,6 +235,7 @@ impl Default for ServerSettings {
             port: 8080,
             admin_token_mode: default_admin_token_mode(),
             admin_token: None,
+            unicast_session_idle_secs: default_unicast_session_idle_secs(),
             security: ServerSecuritySettings::default(),
         }
     }

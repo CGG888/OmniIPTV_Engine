@@ -240,6 +240,12 @@ impl AppState {
         // (breaker params + switch cooldown), used by PUT /api/settings.
         let failover_runtime = channel_manager.read().await.runtime_handle();
 
+        // Unicast / catch-up session bookkeeping, seeded from `[server]
+        // unicast_session_idle_secs` (was hard-coded to 30 s) and runtime-hot:
+        // saving the setting applies to the live registry.
+        let unicast_sessions = crate::unicast_sessions::Registry::new();
+        unicast_sessions.set_idle_secs(settings.server.unicast_session_idle_secs);
+
         let state = Self {
             db,
             settings,
@@ -251,7 +257,7 @@ impl AppState {
             timeshift_router,
             streaming_registry,
             source_policy,
-            unicast_sessions: crate::unicast_sessions::Registry::new(),
+            unicast_sessions,
             app_settings,
             watchdog_tunables: Arc::clone(&watchdog_tunables),
             failover_runtime,

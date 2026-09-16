@@ -326,6 +326,14 @@
         </div>
         <div class="setting" style="border-top:1px solid #1e293b">
           <div>
+            <div class="s-name">单播 / 回看会话空闲保留（秒）</div>
+            <div class="note">最后一次请求之后，单播与回看会话在状态页保留多久（5–3600，默认 30）。HLS 分片间隔通常 2–10 秒；播放器取片较慢或会长时间停顿时可调大。保存后<strong>立即生效</strong>，无需重启。</div>
+          </div>
+          <input type="number" id="netUniIdle" min="5" max="3600" placeholder="30"
+            style="width:120px;background:#0b1526;color:#e2e8f0;border:1px solid #334155;border-radius:6px;padding:7px 10px">
+        </div>
+        <div class="setting" style="border-top:1px solid #1e293b">
+          <div>
             <div class="s-name">组播 TTL</div>
             <div class="note">出向组播包的 TTL（1–255，默认 64）。</div>
           </div>

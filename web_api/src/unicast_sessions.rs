@@ -12,11 +12,17 @@
 //! 读取快照时被清掉。
 
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-/// 会话在最后一次请求之后保留多久（HLS 分片间隔通常 2–10s，远小于该值）。
-const IDLE_TIMEOUT: Duration = Duration::from_secs(30);
+/// Fallback when nothing configured it (matches `[server]
+/// unicast_session_idle_secs`'s default).
+const DEFAULT_IDLE_SECS: u64 = 30;
+/// Clamp for the configured value: below a few seconds a slow HLS player would
+/// flicker on the panel, above an hour a dead session lingers forever.
+const MIN_IDLE_SECS: u64 = 5;
+const MAX_IDLE_SECS: u64 = 3600;
 /// 分组用的路径前缀段数：运营商路径是 `/<provider>/<channel>/index.m3u8`，分片是
 /// `/<provider>/<channel>/1/1000/<日期>/<段>.ts`，所以前**两**段就足以把"播放列表 +
 /// 分片"归到一路播放，又不会把不同频道混在一起。
@@ -66,14 +72,43 @@ struct Entry {
 }
 
 /// 单播会话登记表（进程内，无持久化）。
-#[derive(Default)]
 pub struct Registry {
     sessions: Mutex<HashMap<String, Entry>>,
+    /// How long a session survives without requests (`[server]
+    /// unicast_session_idle_secs`). Runtime-updatable: a settings save applies
+    /// immediately, like the IGMP leave delay.
+    idle_secs: AtomicU64,
+}
+
+impl Default for Registry {
+    fn default() -> Self {
+        Self {
+            sessions: Mutex::new(HashMap::new()),
+            idle_secs: AtomicU64::new(DEFAULT_IDLE_SECS),
+        }
+    }
 }
 
 impl Registry {
     pub fn new() -> Arc<Self> {
         Arc::new(Self::default())
+    }
+
+    /// Set the idle retention in seconds (clamped to a sane range).
+    pub fn set_idle_secs(&self, secs: u64) {
+        self.idle_secs.store(
+            secs.clamp(MIN_IDLE_SECS, MAX_IDLE_SECS),
+            Ordering::Relaxed,
+        );
+    }
+
+    /// Current idle retention.
+    pub fn idle_secs(&self) -> u64 {
+        self.idle_secs.load(Ordering::Relaxed)
+    }
+
+    fn idle_timeout(&self) -> Duration {
+        Duration::from_secs(self.idle_secs())
     }
 
     /// 登记或刷新一个会话，返回可在流式响应期间继续记账的句柄。
@@ -91,10 +126,11 @@ impl Registry {
         let group = group_key(path);
         let key = format!("{}|{}|{}|{}", kind, mode, authority, group);
         let now = Instant::now();
+        let idle = self.idle_timeout();
         {
             let mut map = self.sessions.lock().unwrap();
             // 顺手清理过期会话，避免"早已结束的播放"一直挂在面板上。
-            map.retain(|_, e| now.duration_since(e.last_seen) < IDLE_TIMEOUT);
+            map.retain(|_, e| now.duration_since(e.last_seen) < idle);
             let entry = map.entry(key.clone()).or_insert_with(|| Entry {
                 kind,
                 mode,
@@ -124,8 +160,9 @@ impl Registry {
     /// 当前会话快照（按活跃时间倒序）。
     pub fn snapshot(&self) -> Vec<UnicastSession> {
         let now = Instant::now();
+        let idle = self.idle_timeout();
         let mut map = self.sessions.lock().unwrap();
-        map.retain(|_, e| now.duration_since(e.last_seen) < IDLE_TIMEOUT);
+        map.retain(|_, e| now.duration_since(e.last_seen) < idle);
         let mut out: Vec<UnicastSession> = map
             .values()
             .map(|e| UnicastSession {

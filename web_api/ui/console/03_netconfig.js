@@ -88,6 +88,8 @@
         var sv = d.server || {}, nw = d.network || {};
         $("netBind").value = sv.bind_address != null ? sv.bind_address : "";
         $("netPort").value = sv.port != null ? sv.port : "";
+        $("netUniIdle").value =
+          sv.unicast_session_idle_secs != null ? sv.unicast_session_idle_secs : "";
         $("netTtl").value = nw.multicast_ttl != null ? nw.multicast_ttl : "";
         $("netRcv").value = nw.multicast_recv_buffer_mb != null ? nw.multicast_recv_buffer_mb : "";
         netIfaceSet("netIface", nw.multicast_interface || "");
@@ -127,6 +129,7 @@
     var b = $("netBind").value.trim();
     if (b !== "") fields.server.bind_address = b;
     if (!num("netPort", fields.server, "port")) return;
+    if (!num("netUniIdle", fields.server, "unicast_session_idle_secs")) return;
     if (!num("netTtl", fields.network, "multicast_ttl")) return;
     if (!num("netRcv", fields.network, "multicast_recv_buffer_mb")) return;
     if (!num("netLeave", fields.network, "igmp_leave_delay_ms")) return;
