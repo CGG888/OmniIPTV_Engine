@@ -636,13 +636,51 @@ function pushReadinessRange(from, to) {
   if (revs.length > 200) {
     return { ok: false, sha: shaKey(to), state: 'none', reason: `推送范围太大（${revs.length} 个提交）：请分批推（一次 ≤ 200）`, range };
   }
+  // `rev-list` 是**最新在前**：一个提交若被"同一批里更新的、已完全就绪（门禁通过 + 实体机
+  // 验收通过）"的提交覆盖，就不必再单独满足前置 —— 推上去的是最新那棵树，祖先的改动全在里面。
+  // 两类可覆盖（都是实测踩过的）：
+  //   · **待验收 / 验收没过**：用户测的是最新那个包（实测：验收了最新包，却因为中间一个包
+  //     没验收而推不动）；
+  //   · **门禁没过**：规则本身就是"再提一个新提交修正后重推，被修正的那个既不用推也不用验"
+  //     （实测 `fc1c0b3` mipsel 失败 → `a226e94` 修好 → 它却把整批卡住）。
+  // **不可覆盖**：缺归档（没门禁证据）、构建时工作树脏、范围过大 —— 那几类不是"更新的提交"
+  // 能解释的。
+  let newerReady = false;
+  const covered = [];
+  // 可覆盖 = **实体机验收**这一类（待验收 / 验收没过 / 从没验过）、**门禁失败**（已被新提交
+  // 修正）或**构建时工作树脏**（旧记录；推的是提交内容，而末端那个提交是干净树上门禁过 +
+  // 验收过的）。判据写成"原因文本命中"，这样"没有归档记录""还没跑通过门禁"这些**不可**
+  // 覆盖的情形不会被误放行。
+  const coverable = (p) =>
+    /实体机验收/.test(p.reason || '') ||
+    /门禁结论是|已停止/.test(p.reason || '') ||
+    /工作树是脏的/.test(p.reason || '');
   for (const s of revs) {
     const p = pushReadiness(s);
-    if (!p.ok) {
-      return { ok: false, sha: p.sha, kind: p.kind, state: p.state, reason: `${p.sha} 未满足推送前置：${p.reason}`, range };
+    if (p.ok) {
+      // ★ 只有**更新的产物提交**（文档+代码 / 纯代码）才算"覆盖依据"：纯文档/工具提交
+      //   天然 ok，若拿它们当依据，历史上那条"19 个文档 + 1 个没门禁的代码 + 末端文档
+      //   整批过关"的洞就又开了。门禁与验收必须在**同一个代码提交**上都成立。
+      if (p.kind === 'mixed' || p.kind === 'code') newerReady = true;
+      continue;
     }
+    if (newerReady && coverable(p)) {
+      covered.push(p.sha);
+      continue;
+    }
+    return { ok: false, sha: p.sha, kind: p.kind, state: p.state, reason: `${p.sha} 未满足推送前置：${p.reason}`, range };
   }
-  return { ok: true, sha: shaKey(to), state: 'none', reason: `范围内 ${revs.length} 个提交逐个判过（纯文档自动放行）都满足推送前置`, range };
+  const coverage = covered.length
+    ? `；其中 ${covered.join('、')} 由更新的已就绪提交覆盖（推的是最新那棵树）`
+    : '';
+  return {
+    ok: true,
+    sha: shaKey(to),
+    state: 'none',
+    reason: `范围内 ${revs.length} 个提交逐个判过（纯文档自动放行）都满足推送前置${coverage}`,
+    covered,
+    range,
+  };
 }
 
 /** 验收清单 / 部署提示：可配置（插件设置里改），面板拿它渲染勾选项与部署步骤。 */
