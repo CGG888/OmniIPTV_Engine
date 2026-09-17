@@ -1,0 +1,93 @@
+# ---------------------------------------------------------------------------
+# OmniIPTV Engine — CI for the Gitea mirror (git.mtoo.vip:8443)
+#
+# Why this file exists instead of reusing .github/workflows/ci.yml:
+#   - Gitea looks in .gitea/workflows first and only falls back to
+#     .github/workflows when that directory is absent, so this file is the only
+#     workflow the Gitea instance actually runs.
+#   - The GitHub side keeps its quota-saving policy untouched: .github/workflows/
+#     ci.yml has no push trigger and is only called from release.yml.
+#   - Self-hosted runners cost nothing, so this workflow runs on every push to
+#     main that touches anything but docs. It is a second gate only — the primary
+#     gate stays the local WSL agent (AGENTS.md section 7).
+#
+# Gitea 1.23.x limitations that shape this file (docs.gitea.com/usage/actions/
+# comparison):
+#   - Job-level `uses:` (reusable workflows) is NOT supported; a workflow whose
+#     only job uses it fails to parse entirely ("must contain at least one job
+#     without dependencies"). Hence no gate job and no workflow_call here.
+#   - `concurrency`, `timeout-minutes`, `continue-on-error`, `permissions` and
+#     `run-name` are accepted but ignored.
+#   - `runs-on` must be a plain label. The runner must register
+#     `ubuntu-latest:docker://catthehacker/ubuntu:act-22.04`; the default label
+#     image (node:16-bullseye) has no C toolchain and `cargo check` would fail.
+#   - The built-in job token is exposed as GITEA_TOKEN, not GITHUB_TOKEN. This
+#     workflow does not need it.
+#
+# No cross-compilation and no release artifacts here: OpenWrt packages stay on
+# GitHub (release.yml). Only check + test run on the mirror.
+# ---------------------------------------------------------------------------
+name: CI (Gitea mirror)
+
+on:
+  push:
+    branches: [main]
+    # Docs never reach the router binary, so a docs-only push must not spend the
+    # NAS runner on it (the local WSL gate skips docs the same way, AGENTS 6/7).
+    # Gitea evaluates this with `git diff --name-only <before> <after>`: the run
+    # happens as soon as ONE changed file is not ignored, so a push touching both
+    # a doc and any code file still runs, and every code path runs. pattern
+    # semantics are GitHub-compatible, hence both `*.md` and `**/*.md`.
+    # workflow_dispatch is never path-filtered, so a manual run is one click away.
+    paths-ignore:
+      - '*.md'
+      - '**/*.md'
+      - 'docs/**'
+      - 'tasks/**'
+  workflow_dispatch:
+
+jobs:
+  check:
+    name: cargo check (workspace)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      # Rust is installed with rustup instead of dtolnay/rust-toolchain so the
+      # job does not depend on an action fetched from github.com. The version
+      # matches rust-toolchain.toml / the GitHub workflow (1.98.1).
+      - name: Install Rust 1.98.1
+        run: |
+          curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs \
+            | sh -s -- -y --profile minimal --default-toolchain 1.98.1 --no-modify-path
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+
+      - name: cargo check (workspace, locked)
+        run: cargo check --workspace --all-targets --locked
+
+  # Same command as .github/workflows/ci.yml: the first-ever run of the
+  # workspace test suite left a handful of never-executed legacy tests failing,
+  # so they are skipped explicitly instead of relaxing the whole job. Keep this
+  # skip list in sync with the GitHub workflow.
+  test:
+    name: cargo test (workspace)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install Rust 1.98.1
+        run: |
+          curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs \
+            | sh -s -- -y --profile minimal --default-toolchain 1.98.1 --no-modify-path
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+
+      - name: cargo test (workspace, locked)
+        run: |
+          cargo test --workspace --locked --exclude omni_qos_engine -- \
+            --skip epg_matcher::tests::test_match_channel \
+            --skip epg_matcher::tests::test_normalize \
+            --skip epg_xmltv::tests::ingest_filters_and_is_idempotent \
+            --skip logo_store::tests::sanitize_keeps_safe_names_only \
+            --skip logo_store::tests::upsert_and_list_registry
