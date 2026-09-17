@@ -1,0 +1,81 @@
+# ---------------------------------------------------------------------------
+# self-hosted smoke — MANUAL ONLY (workflow_dispatch).
+#
+# Purpose: verify the self-hosted runner (debian-170) end to end without
+# touching the existing automation. It never runs on push or on tags, so it
+# cannot consume quota or delay a release; trigger it from
+# Actions -> "self-hosted smoke" -> Run workflow.
+#
+# What it reports:
+#   - who/where the runner is (user, kernel, cores, RAM, free disk)
+#   - which toolchains are already present (git/gcc/cargo/rustc/zig/docker)
+#   - whether actions/checkout works from this network (the usual first wall
+#     on a China-hosted runner: github.com reachability)
+#   - measured GitHub download speed from this host, direct vs via gh-proxy,
+#     so the release chain can be routed knowingly
+#   - whether the runner can reach the LAN (the engine at 192.168.88.254)
+# ---------------------------------------------------------------------------
+name: self-hosted smoke
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  smoke:
+    name: smoke on self-hosted
+    runs-on: [self-hosted, linux, x64, omni-170]
+    timeout-minutes: 15
+    steps:
+      - name: Who / where / resources
+        run: |
+          echo "=== identity ==="; id; uname -a; hostname -I || true
+          echo "=== cpu / mem / disk ==="
+          nproc; free -h | head -2; df -h / | tail -1
+
+      - name: Checkout (private repo, via the job token)
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+
+      - name: Toolchains present?
+        run: |
+          for t in git curl gcc cc make cargo rustc zig docker; do
+            printf '%-7s ' "$t"
+            if command -v "$t" >/dev/null 2>&1; then "$t" --version 2>/dev/null | head -1; else echo missing; fi
+          done
+
+      - name: GitHub reachability / speed from this host
+        run: |
+          echo '--- small API call ---'
+          curl -s -o /dev/null -w 'api.github.com : %{http_code}  %{time_total}s\n' --max-time 15 https://api.github.com/rate_limit || true
+          echo '--- ~50MB runner tarball: direct vs proxied ---'
+          curl -sL -o /dev/null -w 'direct        : %{http_code}  %{speed_download} B/s\n' --max-time 25 \
+            https://github.com/actions/runner/releases/download/v2.337.0/actions-runner-linux-x64-2.337.0.tar.gz || true
+          curl -sL -o /dev/null -w 'v4.gh-proxy   : %{http_code}  %{speed_download} B/s\n' --max-time 25 \
+            https://v4.gh-proxy.org/https://github.com/actions/runner/releases/download/v2.337.0/actions-runner-linux-x64-2.337.0.tar.gz || true
+
+      - name: LAN reachability (engine host)
+        run: |
+          for target in 192.168.88.254 192.168.88.101; do
+            if timeout 3 bash -c "cat < /dev/null > /dev/tcp/$target/80" 2>/dev/null; then
+              echo "$target:80  reachable"
+            else
+              echo "$target:80  no answer (expected for some hosts)"
+            fi
+          done
+          echo "--- engine /api/diag if it is up ---"
+          curl -s --max-time 5 http://192.168.88.254:8089/api/diag | head -c 200 || true
+          echo
+
+      - name: Summary
+        run: |
+          {
+            echo "### self-hosted smoke"
+            echo ""
+            echo "- runner: $(hostname) / $(nproc) cores"
+            echo "- workspace: $GITHUB_WORKSPACE"
+            echo "- files in checkout: $(ls -1 | wc -l)"
+          } >> "$GITHUB_STEP_SUMMARY"
