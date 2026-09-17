@@ -1214,6 +1214,12 @@ struct ChannelState {
     /// earlier lap). 0 on a healthy feed; a rising value means the window is
     /// being starved by network loss.
     reorder_recycled_total: u64,
+    /// Receive-buffer size the kernel actually granted to this channel's
+    /// multicast socket, read back after the join (`SO_RCVBUF`). Diagnostics —
+    /// and the *only* place the "I asked for 16 MB but got 0.34 MB" class of
+    /// failure is visible without reading the join-time log line: compare it
+    /// with the configured `[network] recv_buffer_size`.
+    recv_buffer_effective: u64,
     /// Frames dropped because a client's backlog hit [`PENDING_FRAMES_MAX`]
     /// (it stopped draining for long enough to fall hopelessly behind).
     pending_drops_total: u64,
@@ -1696,6 +1702,10 @@ pub struct ChannelSnapshot {
     /// Slots recycled because their occupant belonged to an earlier lap. Stays 0
     /// on a healthy feed; a rising value means the window is being starved.
     pub reorder_recycled_total: u64,
+    /// `SO_RCVBUF` the kernel actually granted the multicast socket (bytes).
+    /// Compare with `[network] recv_buffer_size`: a much smaller value means the
+    /// receive buffer cannot absorb a stall and the kernel will drop packets.
+    pub recv_buffer_effective: u64,
     /// Frames dropped because one client's owed-frame backlog overflowed
     /// (`client too slow to drain`, never the network's fault).
     pub pending_drops_total: u64,
@@ -1941,6 +1951,7 @@ impl ChannelRegistry {
                 reorder_recovered_total: st.reorder_recovered_total,
                 reorder_lost_total: st.reorder_lost_total,
                 reorder_recycled_total: st.reorder_recycled_total,
+                recv_buffer_effective: st.recv_buffer_effective,
                 pending_drops_total: st.pending_drops_total,
                 pending_stalls_total: st.pending_stalls_total,
                 fcc: match st.fcc_phase {
@@ -2007,6 +2018,7 @@ impl ChannelRegistry {
                 reorder_recovered_total: 0,
                 reorder_lost_total: 0,
                 reorder_recycled_total: 0,
+                recv_buffer_effective: 0,
                 pending_drops_total: 0,
                 pending_stalls_total: 0,
                 fcc: if p.phase >= 2 { "unicast" } else { "requesting" },
@@ -2296,7 +2308,7 @@ impl ChannelRegistry {
     /// successfully spawned; a spawn failure tears the channel down so
     /// concurrent waiters can never attach to a thread-less zombie.
     fn join_channel(&self, channel: &Arc<Channel>) -> io::Result<()> {
-        let fd = join_multicast_raw(
+        let (fd, recv_effective) = join_multicast_raw(
             channel.key.mcast_ip,
             channel.key.port,
             self.cfg.multicast_interface.clone(),
@@ -2315,6 +2327,10 @@ impl ChannelRegistry {
         {
             let mut st = channel.state.lock().unwrap();
             st.udp_fd = Some(fd);
+            // Publish what the kernel actually granted: the field cannot tell a
+            // working 16 MB buffer from a silently clamped 0.34 MB any other way
+            // (see `iface::set_socket_buffer`).
+            st.recv_buffer_effective = recv_effective;
         }
 
         // Spawn the rx thread first. Dropping the JoinHandle detaches it —
@@ -2763,7 +2779,7 @@ fn channel_rx_loop_inner(channel: &Arc<Channel>) {
                     channel.cfg.recv_buffer_size,
                     channel.cfg.multicast_ttl,
                 ) {
-                    Ok(new_fd) => {
+                    Ok((new_fd, recv_effective)) => {
                         if let Some(reg) = channel.registry.upgrade() {
                             reg.join_refreshes_total.fetch_add(1, Ordering::Relaxed);
                         }
@@ -2774,6 +2790,12 @@ fn channel_rx_loop_inner(channel: &Arc<Channel>) {
                         let old = std::mem::replace(&mut udp_fd, new_fd);
                         udp_raw = udp_fd.as_raw_fd();
                         drop(old); // close stale socket → IGMP leave for it
+                        {
+                            // The fresh socket may have been granted a different
+                            // buffer size: keep the published value honest.
+                            let mut st = channel.state.lock().unwrap();
+                            st.recv_buffer_effective = recv_effective;
+                        }
                     }
                     Err(e) => {
                         if let Some(reg) = channel.registry.upgrade() {
@@ -3584,6 +3606,7 @@ impl Channel {
                 reorder_recovered_total: 0,
                 reorder_lost_total: 0,
                 reorder_recycled_total: 0,
+                recv_buffer_effective: 0,
                 pending_drops_total: 0,
                 pending_stalls_total: 0,
                 fcc_phase: 0,
@@ -3705,7 +3728,8 @@ fn new_pipe() -> io::Result<(OwnedFd, OwnedFd)> {
     ))
 }
 
-/// Join a multicast group; returns a raw **non-blocking** UDP socket fd.
+/// Join a multicast group; returns a raw **non-blocking** UDP socket fd plus the
+/// receive-buffer size the kernel actually granted (for `/api/diag`).
 /// Mirrors the proven v0.1.x semantics (bind multicast IP + ip_mreqn).
 fn join_multicast_raw(
     multicast_ip: Ipv4Addr,
@@ -3713,7 +3737,7 @@ fn join_multicast_raw(
     interface_name: Option<String>,
     recv_buffer_size: u32,
     multicast_ttl: u32,
-) -> io::Result<OwnedFd> {
+) -> io::Result<(OwnedFd, u64)> {
     let fd = unsafe { libc::socket(libc::AF_INET, libc::SOCK_DGRAM, libc::IPPROTO_UDP) };
     if fd < 0 {
         return Err(io::Error::last_os_error());
@@ -3901,7 +3925,7 @@ fn join_multicast_raw(
         unsafe { libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK) };
     }
 
-    Ok(unsafe { OwnedFd::from_raw_fd(fd) })
+    Ok((unsafe { OwnedFd::from_raw_fd(fd) }, got))
 }
 
 #[cfg(test)]
@@ -3957,6 +3981,7 @@ mod tests {
             reorder_recovered_total: 0,
             reorder_lost_total: 0,
             reorder_recycled_total: 0,
+            recv_buffer_effective: 0,
             pending_drops_total: 0,
             pending_stalls_total: 0,
             fcc_phase: 0,

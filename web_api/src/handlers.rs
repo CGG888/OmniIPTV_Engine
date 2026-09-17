@@ -321,6 +321,15 @@ pub(crate) async fn build_diag(state: &Arc<AppState>) -> Value {
                 // earlier lap): 0 on a healthy feed, rising means the window is
                 // starved by network loss.
                 "reorder_recycled_total": c.reorder_recycled_total,
+                // Receive buffer the kernel actually granted the multicast
+                // socket. Compare with `[network] recv_buffer_size`: when this is
+                // far smaller, one scheduling hiccup on the rx thread is enough
+                // for the kernel to drop live packets, and no engine-side queue
+                // can get them back. Before the 2026-09-17 fix this read
+                // ~0.34 MB while the engine had asked for 16 MB, because the
+                // plain `SO_RCVBUF` call silently undid the `SO_RCVBUFFORCE`
+                // that had just succeeded.
+                "recv_buffer_bytes": c.recv_buffer_effective,
                 // Frames the engine threw away because this client stopped
                 // draining for seconds (backlog overflow) — a client-side
                 // problem, never the network's. Distinguishes "my player is too
