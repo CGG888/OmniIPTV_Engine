@@ -24,8 +24,18 @@
 #     image, based on catthehacker/ubuntu:act-24.04) or
 #     `ubuntu-latest:docker://catthehacker/ubuntu:act-22.04`. The default label
 #     image (node:16-bullseye) has no toolchain and `cargo check` would fail.
-#   - The built-in job token is exposed as GITEA_TOKEN, not GITHUB_TOKEN. This
-#     workflow does not need it.
+#   - The built-in job token is exposed as GITEA_TOKEN (GITHUB_TOKEN also works
+#     as a compatibility alias). This workflow only needs it for the clone.
+#
+# Network reality on the NAS runner (measured 2026-09-17/18 — see
+# tasks/docs/文档更新日志.md for the job logs):
+#   - registry-1.docker.io is unreachable: the job image has to come from a
+#     mirror prefix or a manual `docker save` / `docker load`.
+#   - github.com is unreachable too (`git-upload-pack: unexpected EOF`), so this
+#     workflow deliberately does NOT use `actions/checkout` — the repository is
+#     cloned from this Gitea instance with the built-in job token.
+#   - crates are fetched through the rsproxy.cn mirror, and rustup falls back to
+#     the USTC rust-static mirror if sh.rustup.rs cannot be reached.
 #
 # No cross-compilation and no release artifacts here: OpenWrt packages stay on
 # GitHub (release.yml). Only check + test run on the mirror.
@@ -54,17 +64,45 @@ jobs:
     name: cargo check (workspace)
     runs-on: ubuntu-latest
     steps:
-      - name: Checkout
-        uses: actions/checkout@v4
+      # github.com is unreachable from this runner, so actions/checkout cannot be
+      # fetched. Clone from our own Gitea with the built-in job token instead.
+      - name: Checkout (from this Gitea instance)
+        env:
+          TOKEN_GITEA: ${{ secrets.GITEA_TOKEN }}
+          TOKEN_GITHUB: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -eu
+          tok="${TOKEN_GITEA:-${TOKEN_GITHUB:-}}"
+          if [ -z "$tok" ]; then echo "no built-in job token available"; exit 1; fi
+          url="${GITHUB_SERVER_URL:-https://git.mtoo.vip:8443}/${GITHUB_REPOSITORY:-xiaoxiaoxi/OmniIPTV_Engine}.git"
+          host="$(printf '%s' "$url" | sed -e 's#^[a-zA-Z][a-zA-Z]*://##' -e 's#/.*$##')"
+          git config --global credential.helper store
+          printf 'http://oauth2:%s@%s\n' "$tok" "$host" > "$HOME/.git-credentials"
+          chmod 600 "$HOME/.git-credentials"
+          git clone --depth 1 --branch "${GITHUB_REF_NAME:-main}" "$url" .
 
-      # Rust is installed with rustup instead of dtolnay/rust-toolchain so the
-      # job does not depend on an action fetched from github.com. The version
-      # matches rust-toolchain.toml / the GitHub workflow (1.98.1).
+      # Rust comes from rustup rather than dtolnay/rust-toolchain (that action
+      # lives on github.com). Version matches rust-toolchain.toml (1.98.1).
       - name: Install Rust 1.98.1
         run: |
-          curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs \
-            | sh -s -- -y --profile minimal --default-toolchain 1.98.1 --no-modify-path
+          set -eu
+          if curl --proto '=https' --tlsv1.2 -sSfL --max-time 60 -o /tmp/rustup-init.sh https://sh.rustup.rs; then
+            sh /tmp/rustup-init.sh -y --profile minimal --default-toolchain 1.98.1 --no-modify-path
+          else
+            echo "sh.rustup.rs unreachable - falling back to the USTC rust mirror"
+            mirror=https://mirrors.ustc.edu.cn/rust-static
+            curl -sSfL --max-time 180 -o /tmp/rustup-init "$mirror/rustup/dist/x86_64-unknown-linux-gnu/rustup-init"
+            chmod +x /tmp/rustup-init
+            RUSTUP_DIST_SERVER="$mirror" RUSTUP_UPDATE_ROOT="$mirror/rustup" \
+              /tmp/rustup-init -y --profile minimal --default-toolchain 1.98.1 --no-modify-path
+          fi
           echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+
+      - name: Use the rsproxy.cn crates mirror
+        run: |
+          set -eu
+          mkdir -p "$HOME/.cargo"
+          printf '[source.crates-io]\nreplace-with = "rsproxy-sparse"\n[source.rsproxy-sparse]\nregistry = "sparse+https://rsproxy.cn/index/"\n' > "$HOME/.cargo/config.toml"
 
       - name: cargo check (workspace, locked)
         run: cargo check --workspace --all-targets --locked
@@ -77,14 +115,41 @@ jobs:
     name: cargo test (workspace)
     runs-on: ubuntu-latest
     steps:
-      - name: Checkout
-        uses: actions/checkout@v4
+      - name: Checkout (from this Gitea instance)
+        env:
+          TOKEN_GITEA: ${{ secrets.GITEA_TOKEN }}
+          TOKEN_GITHUB: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -eu
+          tok="${TOKEN_GITEA:-${TOKEN_GITHUB:-}}"
+          if [ -z "$tok" ]; then echo "no built-in job token available"; exit 1; fi
+          url="${GITHUB_SERVER_URL:-https://git.mtoo.vip:8443}/${GITHUB_REPOSITORY:-xiaoxiaoxi/OmniIPTV_Engine}.git"
+          host="$(printf '%s' "$url" | sed -e 's#^[a-zA-Z][a-zA-Z]*://##' -e 's#/.*$##')"
+          git config --global credential.helper store
+          printf 'http://oauth2:%s@%s\n' "$tok" "$host" > "$HOME/.git-credentials"
+          chmod 600 "$HOME/.git-credentials"
+          git clone --depth 1 --branch "${GITHUB_REF_NAME:-main}" "$url" .
 
       - name: Install Rust 1.98.1
         run: |
-          curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs \
-            | sh -s -- -y --profile minimal --default-toolchain 1.98.1 --no-modify-path
+          set -eu
+          if curl --proto '=https' --tlsv1.2 -sSfL --max-time 60 -o /tmp/rustup-init.sh https://sh.rustup.rs; then
+            sh /tmp/rustup-init.sh -y --profile minimal --default-toolchain 1.98.1 --no-modify-path
+          else
+            echo "sh.rustup.rs unreachable - falling back to the USTC rust mirror"
+            mirror=https://mirrors.ustc.edu.cn/rust-static
+            curl -sSfL --max-time 180 -o /tmp/rustup-init "$mirror/rustup/dist/x86_64-unknown-linux-gnu/rustup-init"
+            chmod +x /tmp/rustup-init
+            RUSTUP_DIST_SERVER="$mirror" RUSTUP_UPDATE_ROOT="$mirror/rustup" \
+              /tmp/rustup-init -y --profile minimal --default-toolchain 1.98.1 --no-modify-path
+          fi
           echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+
+      - name: Use the rsproxy.cn crates mirror
+        run: |
+          set -eu
+          mkdir -p "$HOME/.cargo"
+          printf '[source.crates-io]\nreplace-with = "rsproxy-sparse"\n[source.rsproxy-sparse]\nregistry = "sparse+https://rsproxy.cn/index/"\n' > "$HOME/.cargo/config.toml"
 
       - name: cargo test (workspace, locked)
         run: |
