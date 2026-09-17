@@ -83,18 +83,21 @@ jobs:
 
       # Rust comes from rustup rather than dtolnay/rust-toolchain (that action
       # lives on github.com). Version matches rust-toolchain.toml (1.98.1).
-      - name: Install Rust 1.98.1
+      # The rsproxy.cn mirror is used first on purpose: the official dist server
+      # measured 27 KB/s from this network while rsproxy served 5.7 MB/s, and a
+      # full toolchain is ~250 MB.
+      - name: Install Rust 1.98.1 (rsproxy mirror first)
         run: |
           set -eu
-          if curl --proto '=https' --tlsv1.2 -sSfL --max-time 60 -o /tmp/rustup-init.sh https://sh.rustup.rs; then
-            sh /tmp/rustup-init.sh -y --profile minimal --default-toolchain 1.98.1 --no-modify-path
-          else
-            echo "sh.rustup.rs unreachable - falling back to the USTC rust mirror"
-            mirror=https://mirrors.ustc.edu.cn/rust-static
-            curl -sSfL --max-time 180 -o /tmp/rustup-init "$mirror/rustup/dist/x86_64-unknown-linux-gnu/rustup-init"
+          mirror=https://rsproxy.cn
+          if curl -sSfL --max-time 300 -o /tmp/rustup-init "$mirror/rustup/dist/x86_64-unknown-linux-gnu/rustup-init"; then
             chmod +x /tmp/rustup-init
             RUSTUP_DIST_SERVER="$mirror" RUSTUP_UPDATE_ROOT="$mirror/rustup" \
               /tmp/rustup-init -y --profile minimal --default-toolchain 1.98.1 --no-modify-path
+          else
+            echo "rsproxy.cn unreachable - falling back to sh.rustup.rs (measured ~27 KB/s here)"
+            curl --proto '=https' --tlsv1.2 -sSfL --max-time 120 -o /tmp/rustup-init.sh https://sh.rustup.rs
+            sh /tmp/rustup-init.sh -y --profile minimal --default-toolchain 1.98.1 --no-modify-path
           fi
           echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
 
