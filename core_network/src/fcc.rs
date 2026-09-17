@@ -701,12 +701,31 @@ impl Session {
 /// Open the FCC UDP socket, pinned to `iface` when given.
 fn open_socket(iface: Option<&str>) -> io::Result<UdpSocket> {
     use socket2::{Domain, Protocol, Socket, Type};
+    use std::os::fd::AsRawFd;
 
     let socket = Socket::new(Domain::IPV4, Type::DGRAM, Some(Protocol::UDP))?;
     socket.set_nonblocking(true)?;
-    // The burst is faster than real time; a default-sized receive buffer would
-    // drop its head. Clamped silently by the kernel when rmem_max is lower.
-    socket.set_recv_buffer_size(RECV_BUFFER_BYTES).ok();
+    // The burst is faster than real time; a default-sized receive buffer drops
+    // its head. `socket2`'s setter is the **plain** option, so the kernel clamps
+    // it to `net.core.rmem_max` (measured on the field device: a 4 MB request
+    // became 0.34 MB ≈ 290 ms of a 9.4 Mbps burst, i.e. loss whenever the burst
+    // arrives in a clump). Go through the engine's helper so `SO_RCVBUFFORCE` is
+    // tried first (it needs CAP_NET_ADMIN, which we have as root) and the
+    // granted size is logged instead of silently ignored.
+    match crate::iface::set_socket_buffer(
+        socket.as_raw_fd(),
+        crate::iface::BufferKind::Recv,
+        RECV_BUFFER_BYTES as u32,
+    ) {
+        Ok((got, forced)) => crate::iface::log_socket_buffer(
+            "FCC burst socket",
+            crate::iface::BufferKind::Recv,
+            RECV_BUFFER_BYTES as u32,
+            got,
+            forced,
+        ),
+        Err(e) => tracing::warn!("FCC burst socket recv buffer failed: {}", e),
+    }
 
     let wildcard = SocketAddr::from(SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, 0));
     match iface.map(str::trim).filter(|s| !s.is_empty()) {

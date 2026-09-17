@@ -3979,3 +3979,32 @@ R24 删产物**先整份校验再动手**（过去"删掉前两个再报 400"，
 - [x] 8. [e2e] 真实引擎 + 假上游端到端验证：字段往返/热生效、回看 vs 直播标记、空闲到期消失（`/tmp/ue.sh`，输出见 Review）。
 - [x] 9. [docs] `开发参考.md`（[server] 表、单播/回看标记、空闲可配、一次播放一行、结构化编辑热生效例外）+ `文档更新日志.md`。
 - [~] 10. [gate] 门禁 run #18 五阶段全过、出包 `c045a72`（mipsel/amd64 已拉回）→ **等实体机验收**（回看徽标 + 空闲秒数热生效）。
+
+# FCC 丢帧第三轮修复（2026-09-17）
+
+## 背景
+
+用户第三轮反馈：`现在的编译的 c045a72 版本存在问题，fcc打开，切换组播后…1分钟左右，往后会时不时的出现丢帧的现象！引擎处理存在问题，认真检查代码问题，彻底解决！`
+（同一反馈链：c045a72 的"约 40 秒画面停住"已由 `a86f560` 删掉冻结参照过滤后解决；本轮是**偶发丢帧**，不是停住。）
+
+## 任务清单
+
+- [x] 1. [core_network/iface] `set_socket_buffer()` 两条路径**互斥**：FORCE 成功即不再调普通 `SO_*BUF`（原先无条件再调一次，把 `SO_*BUFFFORCE` 刚拿到的无上限值按 `net.core.{r,w}mem_max` 当场夹回去 —— 现场日志 `asked 16 MB … only 0.34 MB (forced)` 的自相矛盾即此）；WARN 文案区分"FORCE 被拒（sysctl/权限）"与"FORCE 成功但内核仍只给这么多"。
+- [x] 2. [core_network/fcc] FCC 突发 socket 改用同一 helper：原先 `socket2::set_recv_buffer_size(4MB)` 是**普通选项**，同样被夹到 0.34MB，突发阶段收包缓冲只有 ~290ms。
+- [x] 3. [core_network/channel] `WriteOutcome::Short(usize)`：TCP `send` 只写一半时**不再按丢帧处理**（旧行为：头已上线、尾被扔，缺失字节非 188 整数倍 ⇒ 客户端此后每个 TS 包都错位）；`Subscriber::pending_sent` 记录已发字节数，`drain_pending()` **从第 n 字节续发**。
+- [x] 4. [core_network/channel] 单观众**快路径**背压不再丢帧：`defer_frame()` 把帧排进 `pending` 并当批续发；引擎侧**只剩积压溢出**（`PENDING_FRAMES_MAX = 4096`）一种丢帧。
+- [x] 5. [core_network/channel] 新计数 `frames_deferred`（背压但**已吸收**）与 `frames_dropped`（真丢：积压溢出/追平裁切）分开；`/api/diag` 每订阅者新增 `frames_deferred`。
+- [x] 6. [core_network/channel] `ReorderWindow::store()` 遇"槽里是上一圈（≥32 帧前）旧帧"时**回收该槽**而非拒收新帧（对齐 rtp2httpd `rtp_reorder`），计数 `reorder_recycled_total`（进 `/api/diag`）；`flush_consecutive` 的陈旧槽同步改为释放并计数；新增两个单测。
+- [x] 7. [core_network/channel] **10 秒丢包窗口日志**（`DIAG_INTERVAL`，只在真丢时打印一行）：`recv_loss`（重排窗口判丢 = 引擎之前的内核/网络丢）/ `slot_recycles` / `send_backpressure`（socket 满但已排队未丢）/ `backlog_drops`（引擎真丢）——现场一条日志即可分流"换缓冲 / 换网络 / 看播放器"。
+- [x] 8. [core_network/channel] 追平看门狗跳过"HTTP 响应还没上线"的直通订阅者（此时写不出去**不是**客户端跟不上，裁切会丢掉流开头包括 PSI）。
+- [x] 9. [core_network/channel] `drain_pending()` 对续发偏移做 `min(len)` 兜底（偏移异常不得 panic rx 线程，否则整频道陪葬）。
+- [x] 10. [core_network/splice_server] FCC `write_client` 背压丢帧时**不再** `set_delivered()`：否则会合参照越过客户端没拿到的那一帧，而冲刷只投递参照之后的帧 ⇒ 补洞的帧被跳过。
+- [x] 11. [test] 新增单测 `a_full_client_socket_defers_frames_instead_of_losing_them`：4KB（**收发两端都压**，`AF_UNIX` 的排队上限看对端缓冲）的 socketpair 灌 400×1316B，断言 `frames_deferred > 0`、`frames_dropped == 0`、且排空后**字节流逐字节等于**输入（无截断/无乱序）。
+- [x] 12. [docs] `开发参考.md`（更新"缓冲区请求+回读"与"内核缓冲请求≠生效"两行 + 新增"丢帧三宗罪"一行）、`文档更新日志.md`、`经验与教训.md`（新增一条）、`任务台账.md`。
+- [ ] 13. [e2e] 五形态回归 `tools/e2e/fcc-regress.sh` + 长跑 `tools/e2e/fcc-long-run.sh`（≥90s、0 停顿）。
+- [ ] 14. [gate] 本地门禁 `sync → check → test` + mipsel 出包。
+- [ ] 15. [accept] 实体机验收（重点看新日志 `send_backpressure` 涨而 `backlog_drops` 恒 0，且不再偶发丢帧）+ 推送。
+
+## Review
+
+- 2026-09-17 02:56: **启动**。审计范围＝"组播 socket → 播放器"之间**所有**可能丢帧的路径（不只是上一次修的那条）：`iface::set_socket_buffer` / rx 线程各 `continue` 分支 / 重排窗口 / 订阅者扇出（直通与管道两条）/ `queue_pending` 溢出 / `drain_pending` / FCC `write_client`。结论：**三处独立缺陷 + 两处诊断/一致性缺口**，逐条修（见清单 1–10）。判据设计：把"引擎真丢"（`backlog_drops`/`pending_drops`）与"引擎扛住"（`send_backpressure`/`frames_deferred`）**分成不同计数**，现场才能一句话定位是网络、是缓冲、还是播放器。

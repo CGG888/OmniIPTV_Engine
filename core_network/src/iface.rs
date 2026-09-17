@@ -131,13 +131,17 @@ impl BufferKind {
     }
 }
 
-/// Size a socket buffer, trying `SO_*BUFFORCE` (uncapped) before the plain
-/// option, and **return what the kernel actually granted**.
+/// Size a socket buffer, trying `SO_*BUFFORCE` (uncapped) **instead of** the
+/// plain option, and return what the kernel actually granted.
 ///
 /// Returns `(effective_bytes, forced)`. Callers log the effective value: a
 /// request for 16 MB that silently becomes 0.3 MB is the difference between
 /// "a 300 ms stall costs nothing" and "it drops live packets", and it is
 /// invisible unless it is read back.
+///
+/// The two options are mutually exclusive on purpose: the plain option caps the
+/// request at `net.core.{r,w}mem_max`, so calling it after a successful FORCE
+/// silently throws the uncapped value away.
 #[cfg(target_os = "linux")]
 pub fn set_socket_buffer(
     fd: std::os::fd::RawFd,
@@ -156,16 +160,25 @@ pub fn set_socket_buffer(
         ) == 0
         {
             forced = true;
+        } else {
+            // FORCE was refused (no CAP_NET_ADMIN, or a kernel without
+            // `*BUFFORCE`): the plain option is the only mechanism, and the
+            // kernel clamps it to `net.core.{r,w}mem_max`.
+            //
+            // It must NOT be called after a successful FORCE. Doing so
+            // re-applies the sysctl cap and silently undoes the uncapped
+            // value — which is exactly how the field log came to read
+            // "asked 16 MB … only 0.34 MB (uncapped)", a self-contradicting
+            // line that cost a 0.34 MB receive buffer (≈320 ms at 9.4 Mbps),
+            // i.e. kernel-level loss on every FCC micro-burst.
+            libc::setsockopt(
+                fd,
+                libc::SOL_SOCKET,
+                kind.plain(),
+                &want as *const _ as *const libc::c_void,
+                std::mem::size_of_val(&want) as libc::socklen_t,
+            );
         }
-        // Plain option: either as the only mechanism, or to keep the request on
-        // record when FORCE was refused (the kernel clamps it to the sysctl).
-        libc::setsockopt(
-            fd,
-            libc::SOL_SOCKET,
-            kind.plain(),
-            &want as *const _ as *const libc::c_void,
-            std::mem::size_of_val(&want) as libc::socklen_t,
-        );
         let mut got: libc::c_int = 0;
         let mut len = std::mem::size_of_val(&got) as libc::socklen_t;
         if libc::getsockopt(
@@ -199,18 +212,37 @@ pub fn log_socket_buffer(what: &str, kind: BufferKind, asked: u32, got: u64, for
         // This is the field-relevant case: a small buffer means any stall longer
         // than `buffer / bitrate` throws live packets away.
         let stall_ms = (got as f64 * 8.0 / 9_000_000.0 * 1000.0).round() as u64;
+        // Two distinct failures, two distinct fixes: FORCE accepted means the
+        // sysctl is irrelevant and only a privileged/older kernel (or a
+        // userspace TCP stack such as lxcore) is holding the value down.
+        let (cause, fix) = if forced {
+            (
+                "SO_*BUFFORCE accepted but the kernel still reports this",
+                format!(
+                    "raise net.core.{}_max anyway and check that the process is root \
+                     (a userspace network stack may cap it regardless)",
+                    if kind == BufferKind::Recv { "rmem" } else { "wmem" }
+                ),
+            )
+        } else {
+            (
+                "capped by sysctl",
+                format!(
+                    "raise net.core.{}_max / run as root so SO_*BUFFORCE is permitted",
+                    if kind == BufferKind::Recv { "rmem" } else { "wmem" }
+                ),
+            )
+        };
         tracing::warn!(
-            "{}: {} asked {} MB but the kernel granted only {:.2} MB ({}); a client \
-             stall longer than ~{} ms at 9 Mbps will drop live packets — raise \
-             net.core.{}{} or run as root with CAP_NET_ADMIN",
+            "{}: {} asked {} MB but the kernel granted only {:.2} MB ({}); a stall \
+             longer than ~{} ms at 9 Mbps will drop live packets — {}",
             what,
             kind.name(),
             asked / (1024 * 1024),
             mb(got),
-            if forced { "forced" } else { "capped by sysctl" },
+            cause,
             stall_ms.max(1),
-            if kind == BufferKind::Recv { "rmem" } else { "wmem" },
-            "_max"
+            fix
         );
     }
 }

@@ -1078,33 +1078,46 @@ fn fcc_prelude(
                         deadline = sync_deadline;
                         continue;
                     };
-                    match write_client(tcp_fd, payload) {
-                        Ok(true) => {}
+                    let delivered = match write_client(tcp_fd, payload) {
+                        Ok(true) => true,
                         // The player is not reading this instant: drop the frame,
                         // keep the session (see `write_client`).
-                        Ok(false) => backpressure = backpressure.saturating_add(1),
+                        Ok(false) => {
+                            backpressure = backpressure.saturating_add(1);
+                            false
+                        }
                         Err(e) => {
                             end_reason = "player write failed";
                             debug!("FCC {}:{} client write: {}", mcast_ip, mcast_port, e);
                             outcome = FccOutcome::ClientGone;
                             break;
                         }
-                    }
+                    };
                     // Publish the delivered progress for the handover rendezvous.
                     // The rx thread compares every multicast frame against it and
                     // arms the subscriber on the exact continuation frame.
+                    //
+                    // Only a frame that really reached the client may advance it:
+                    // publishing a **dropped** frame as delivered would make the
+                    // rendezvous arm past content the player never received, and
+                    // the flush (which only hands over sequences after the
+                    // reference) would then skip exactly the frames that filled
+                    // the hole. Anchoring on the last delivered frame lets the
+                    // multicast backlog hand the missing content over instead.
                     if let Some(h) = handover {
                         // PSI travels on both feeds: remember what the burst
                         // carries, so a handover that lands mid-PSI-interval can
                         // still start the client with a program map.
                         h.note_psi(payload);
-                        if let Some(stamp) = crate::channel::RtpStamp::parse(&buf[..n]) {
-                            h.set_delivered(stamp);
-                            if h.armed() {
-                                // The multicast is already at the next frame:
-                                // stop the burst at once, the tail is a duplicate
-                                // of what the multicast will deliver.
-                                handover_armed = true;
+                        if delivered {
+                            if let Some(stamp) = crate::channel::RtpStamp::parse(&buf[..n]) {
+                                h.set_delivered(stamp);
+                                if h.armed() {
+                                    // The multicast is already at the next frame:
+                                    // stop the burst at once, the tail is a
+                                    // duplicate of what the multicast will deliver.
+                                    handover_armed = true;
+                                }
                             }
                         }
                     }

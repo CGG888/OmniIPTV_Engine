@@ -49,6 +49,10 @@ use tracing::{debug, info, warn};
 /// viewers are not stuck on a black screen until they give up and re-zap.
 const JOIN_REFRESH_INTERVAL: Duration = Duration::from_secs(10);
 
+/// How often the rx thread reports a loss window (see the diagnostics in the
+/// fan-out): a line is emitted only when something was lost in that window.
+const DIAG_INTERVAL: Duration = Duration::from_secs(10);
+
 /// How often to re-announce the group with our own IGMPv2 Membership Report.
 ///
 /// The kernel reports the memberships it holds, but a switch that prunes groups
@@ -304,6 +308,12 @@ struct ReorderWindow {
     reordered: u64,
     /// Gaps declared lost because they exceeded the window.
     lost: u64,
+    /// Slots whose occupant had to be recycled because it belonged to an earlier
+    /// lap (its sequence can never become `base` again). The reference does the
+    /// same (`rtp_reorder.c`: "old packet from ring wrap-around, release it");
+    /// it is counted here because a non-zero value means the window is being
+    /// starved (the network is dropping more than the window can absorb).
+    recycled: u64,
 }
 
 impl ReorderWindow {
@@ -315,6 +325,7 @@ impl ReorderWindow {
             collecting_since: None,
             reordered: 0,
             lost: 0,
+            recycled: 0,
         }
     }
 
@@ -322,11 +333,34 @@ impl ReorderWindow {
         self.slots.iter().filter(|s| s.is_some()).count()
     }
 
+    /// Buffer a frame for later delivery, recycling the slot if it still holds a
+    /// frame from an earlier lap.
+    ///
+    /// **Why the recycle matters**: a slot is indexed by `seq & 31`, so a stale
+    /// occupant (a sequence the base has already passed — it can never be
+    /// delivered) would otherwise make `store` drop the *new* frame on every
+    /// later lap. That is one frame silently lost every 32 frames (~29 ms at the
+    /// field's ~1100 frames/s) for the rest of the session, with no counter and
+    /// no log — exactly "occasional frame drops that appear after a while". The
+    /// reference implementation releases the old buffer and reuses the slot
+    /// (`rtp_reorder_insert`, the `r->slots[slot]` branch); we do the same and
+    /// count the recycling so a starved window is visible in `/api/diag`.
     fn store(&mut self, stamp: RtpStamp, frame: &[u8]) {
         let slot = (stamp.seq & REORDER_MASK) as usize;
-        if self.slots[slot].is_none() {
-            self.slots[slot] = Some((stamp, frame.to_vec()));
+        match self.slots[slot].as_ref() {
+            None => {}
+            Some((existing, _)) if existing.seq == stamp.seq => {
+                // Same sequence: a duplicate, the first copy wins.
+                return;
+            }
+            Some(_) => {
+                // Different sequence in the same slot = a leftover from an
+                // earlier lap (>= 32 frames behind). It can never become `base`
+                // again, so recycle the slot instead of dropping the new frame.
+                self.recycled = self.recycled.saturating_add(1);
+            }
         }
+        self.slots[slot] = Some((stamp, frame.to_vec()));
     }
 
     /// Deliver every buffered frame that continues `base`, in order.
@@ -339,10 +373,11 @@ impl ReorderWindow {
                     out.push(entry);
                     self.base = self.base.wrapping_add(1);
                 }
-                Some(entry) => {
-                    // A stale occupant from the previous window lap: keep it out
-                    // of the way (it can never become `base` again).
-                    self.slots[slot] = Some(entry);
+                Some(_) => {
+                    // A stale occupant: release it (keeping it would poison the
+                    // slot for every later lap) and stop — the frame for `base`
+                    // has not arrived.
+                    self.recycled = self.recycled.saturating_add(1);
                     break;
                 }
                 None => break,
@@ -1175,6 +1210,10 @@ struct ChannelState {
     reorder_recovered_total: u64,
     /// Gaps wider than the reorder window, declared lost.
     reorder_lost_total: u64,
+    /// Slots the reorder window had to recycle (their occupant belonged to an
+    /// earlier lap). 0 on a healthy feed; a rising value means the window is
+    /// being starved by network loss.
+    reorder_recycled_total: u64,
     /// Frames dropped because a client's backlog hit [`PENDING_FRAMES_MAX`]
     /// (it stopped draining for long enough to fall hopelessly behind).
     pending_drops_total: u64,
@@ -1229,6 +1268,11 @@ struct Subscriber {
     /// buffer at ~0.3 MB (≈250 ms of a 9 Mbps stream), so blocking drops live
     /// packets for **every** viewer of the channel.
     pending: VecDeque<(RtpStamp, Vec<u8>)>,
+    /// Bytes of `pending.front()` already on the wire (non-zero only after a
+    /// partial write). Kept so a frame the client's socket cut in half is
+    /// **resumed** instead of being truncated — a truncated frame breaks the
+    /// client's 188-byte TS alignment for the rest of the stream.
+    pending_sent: usize,
     /// Frames thrown away because `pending` hit [`PENDING_FRAMES_MAX`]
     /// (a client that far behind is not playing this stream live).
     pending_dropped: u64,
@@ -1245,10 +1289,17 @@ struct Subscriber {
     pending_peak: usize,
     /// Frames successfully written to this client (drain-rate diagnostic).
     frames_sent: u64,
-    /// Frames the fan-out handed to this client's socket/pipe and which it would
-    /// not take (`EAGAIN`) — the "backpressure drop" that used to be invisible.
-    /// Distinguishes "we tried and the client is full" from "we never reached the
-    /// write", which is what makes a stalled picture diagnosable.
+    /// Frames the client's socket would not take **when they were due** — the
+    /// backpressure events. They are *deferred*, not lost: the frame goes to
+    /// [`Subscriber::pending`] and is written as soon as the socket drains. A
+    /// non-zero value with `pending_dropped == 0` is therefore the healthy
+    /// "the player hiccuped and the engine absorbed it" case.
+    frames_deferred: u64,
+    /// Frames the engine genuinely **threw away** for this client: either the
+    /// backlog hit [`PENDING_FRAMES_MAX`] (the oldest frames are discarded to
+    /// stay near the live edge) or a catch-up jump skipped them deliberately.
+    /// Any non-zero value is visible damage in the client's picture — unlike
+    /// `frames_deferred`, which is recovered.
     frames_dropped: u64,
     /// Until this instant the catch-up watchdog stays quiet (see
     /// [`CATCHUP_COOLDOWN`]): one fast-forward per cooldown, not one per grace.
@@ -1260,25 +1311,47 @@ struct Subscriber {
 enum WriteOutcome {
     /// Fully written.
     Written,
-    /// The client's buffer is full: the frame was dropped (a slow-but-alive
-    /// player must never be disconnected).
+    /// The client's buffer filled up mid-frame: `n` bytes are already on the
+    /// wire and the rest must be written later, **in order**.
+    ///
+    /// A TCP `send` that cannot take the whole frame writes as much as it can
+    /// and then reports `EAGAIN`. Treating that as "frame dropped" (what this
+    /// did before) both loses the tail of the frame and desynchronises the
+    /// client's 188-byte TS alignment for everything that follows — the frame
+    /// must be resumed, never truncated.
+    Short(usize),
+    /// The client's buffer is full and nothing was written: the frame must be
+    /// deferred (a slow-but-alive player must never be disconnected).
     Dropped,
     /// The subscriber is gone and must be reaped.
     Dead,
 }
 
 impl Subscriber {
-    /// Write one frame to this client: the dup'd TCP socket when this is the
-    /// channel's sole viewer (single-viewer fast path), else its private pipe.
+    /// Write one frame (or the remainder of one) to this client: the dup'd TCP
+    /// socket when this is the channel's sole viewer (single-viewer fast path),
+    /// else its private pipe.
     ///
-    /// A full pipe or socket buffer only **drops** the frame: a slow-but-alive
+    /// A full pipe or socket buffer only **defers** the frame: a slow-but-alive
     /// player must never be disconnected (that made players zap away
     /// mid-stream), and only a long-idle zombie is reaped.
+    ///
+    /// The write is all-or-nothing *in intent*: when the socket takes only part
+    /// of the frame, the number of bytes already on the wire comes back as
+    /// [`WriteOutcome::Short`] so the caller can resume exactly there. Returning
+    /// a plain drop for that case (the previous behaviour) threw the tail away
+    /// **after** having put the head on the wire, which shifts every following
+    /// TS packet off the 188-byte boundary.
+    ///
+    /// Callers that need the whole frame on the wire pass the slice they still
+    /// owe (see [`Subscriber::drain_pending`]).
     fn write_frame(&mut self, frame: &[u8], now: Instant, zombie_after: Duration) -> WriteOutcome {
         if self.direct {
             if !self.direct_ready {
-                // HTTP headers not yet on the wire — drop rather than let TS
-                // bytes precede the 200 response.
+                // HTTP headers not yet on the wire — not a client problem, and
+                // not a reason to lose the frames: defer them (the queue is
+                // drained once `mark_direct_ready` latches), or TS bytes would
+                // precede the 200 response.
                 return WriteOutcome::Dropped;
             }
             let Some(fd) = self.direct_fd.as_ref().map(|f| f.as_raw_fd()) else {
@@ -1308,23 +1381,25 @@ impl Subscriber {
                 }
                 sent += w as usize;
             }
-            return match err {
-                None => {
-                    self.last_success = now;
-                    self.frames_sent = self.frames_sent.saturating_add(1);
-                    WriteOutcome::Written
-                }
-                Some(e) => match e.kind() {
-                    io::ErrorKind::Interrupted => WriteOutcome::Dropped,
-                    io::ErrorKind::WouldBlock => {
-                        if now.duration_since(self.last_success) > zombie_after {
-                            WriteOutcome::Dead
-                        } else {
-                            WriteOutcome::Dropped
-                        }
+            if err.is_none() {
+                self.last_success = now;
+                self.frames_sent = self.frames_sent.saturating_add(1);
+                return WriteOutcome::Written;
+            }
+            if sent > 0 {
+                // Part of the frame is on the wire: the caller must resume it.
+                return WriteOutcome::Short(sent);
+            }
+            return match err.map(|e| e.kind()).unwrap_or(io::ErrorKind::Other) {
+                io::ErrorKind::Interrupted => WriteOutcome::Dropped,
+                io::ErrorKind::WouldBlock => {
+                    if now.duration_since(self.last_success) > zombie_after {
+                        WriteOutcome::Dead
+                    } else {
+                        WriteOutcome::Dropped
                     }
-                    _ => WriteOutcome::Dead,
-                },
+                }
+                _ => WriteOutcome::Dead,
             };
         }
         let w = unsafe {
@@ -1348,9 +1423,10 @@ impl Subscriber {
             };
         }
         if (w as usize) != frame.len() {
-            // Partial write to a pipe is a real anomaly; drop rather than
-            // splice a torn frame into this client's stream.
-            return WriteOutcome::Dead;
+            // Only possible for a write larger than `PIPE_BUF` (frames are
+            // smaller, so this is unreachable in practice). Resume it like the
+            // socket path rather than splicing a torn frame into the stream.
+            return WriteOutcome::Short(w as usize);
         }
         self.last_success = now;
         self.frames_sent = self.frames_sent.saturating_add(1);
@@ -1366,7 +1442,11 @@ impl Subscriber {
     fn queue_pending(&mut self, stamp: Option<RtpStamp>, frame: &[u8]) {
         if self.pending.len() >= PENDING_FRAMES_MAX {
             self.pending.pop_front();
+            // The frame that was partially on the wire is gone with it: the
+            // next one starts a fresh write.
+            self.pending_sent = 0;
             self.pending_dropped = self.pending_dropped.saturating_add(1);
+            self.frames_dropped = self.frames_dropped.saturating_add(1);
             if self.pending_dropped % 512 == 1 {
                 warn!(
                     "subscriber #{}: client is {} frames behind and not draining \
@@ -1381,19 +1461,56 @@ impl Subscriber {
         self.pending.push_back((stamp.unwrap_or(RtpStamp { seq: 0, ts: 0 }), frame.to_vec()));
     }
 
+    /// Defer a frame the client's socket would not take — whole (`sent` = 0) or
+    /// from `sent` bytes on (a partial write) — and try to drain it again.
+    ///
+    /// Returns `false` when the subscriber turned out to be dead. Only called
+    /// with an **empty** backlog (the fast path), so the frame is always kept.
+    fn defer_frame(
+        &mut self,
+        stamp: Option<RtpStamp>,
+        frame: &[u8],
+        sent: usize,
+        now: Instant,
+        zombie_after: Duration,
+    ) -> bool {
+        self.frames_deferred = self.frames_deferred.saturating_add(1);
+        self.queue_pending(stamp, frame);
+        self.pending_sent = sent;
+        self.drain_pending(now, zombie_after)
+    }
+
     /// Write as much of the backlog as this client's socket takes **right now**.
     ///
     /// Returns `false` when the subscriber is dead. On backpressure it simply
     /// stops and keeps the rest for the next batch: the rx thread must never
     /// block on one viewer (see [`Subscriber::pending`]).
     fn drain_pending(&mut self, now: Instant, zombie_after: Duration) -> bool {
+        // The frame is taken **out** of the queue for the duration of the write:
+        // `write_frame` needs `&mut self`, so holding a `front()` borrow across
+        // the call does not compile. Putting it back on backpressure keeps the
+        // head position (and therefore the byte order) exactly as it was.
         while let Some((stamp, bytes)) = self.pending.pop_front() {
-            match self.write_frame(&bytes, now, zombie_after) {
+            // `pending_sent` can only have been set from a partial write of this
+            // very frame; clamping keeps a logic slip from panicking the rx
+            // thread (which would kill the channel for every viewer).
+            let offset = self.pending_sent.min(bytes.len());
+            match self.write_frame(&bytes[offset..], now, zombie_after) {
                 WriteOutcome::Written => {
                     // `write_frame` already counted it (both paths share it).
+                    self.pending_sent = 0;
+                }
+                WriteOutcome::Short(n) => {
+                    // Still alive, socket filled up mid-frame: resume it exactly
+                    // where it stopped, on the next batch.
+                    self.pending_sent = offset + n;
+                    self.pending.push_front((stamp, bytes));
+                    self.pending_stalls = self.pending_stalls.saturating_add(1);
+                    return true;
                 }
                 WriteOutcome::Dropped => {
-                    // Still alive, socket full: put it back at the head and stop.
+                    // Still alive, socket full: keep the frame at the head and
+                    // stop.
                     self.pending.push_front((stamp, bytes));
                     self.pending_stalls = self.pending_stalls.saturating_add(1);
                     return true;
@@ -1511,11 +1628,16 @@ pub struct SubscriberInfo {
     /// twice to get the client's real drain rate.
     pub frames_sent: u64,
     /// Frames dropped for this client (backlog overflow / catch-up cut).
+    /// **Every** increment is a visible hole in this client's picture.
     pub pending_drops: u64,
-    /// Frames this client's socket would not take (`EAGAIN`) — backpressure
-    /// drops. Non-zero with a frozen `frames_sent` is the signature of "we are
-    /// pushing and the client is not consuming"; a frozen `frames_sent` with
-    /// this at 0 means the frame never reached the write at all.
+    /// Frames the client's socket would not take when they were due. These are
+    /// **deferred, not lost** (they are queued and resumed). Non-zero with
+    /// `frames_sent` still advancing is the healthy "the player hiccuped and the
+    /// engine absorbed it" case; a frozen `frames_sent` with `pending_frames`
+    /// rising means the client stopped reading altogether.
+    pub frames_deferred: u64,
+    /// Frames the engine genuinely threw away for this client (backlog
+    /// overflow / catch-up jump) — the same events as `pending_drops`.
     pub frames_dropped: u64,
     /// FCC handover state of this client's stream: frames discarded while the
     /// handover was still waiting (or filtered as "older than the burst once
@@ -1571,6 +1693,9 @@ pub struct ChannelSnapshot {
     pub reorder_recovered_total: u64,
     /// Gaps wider than the reorder window, declared lost.
     pub reorder_lost_total: u64,
+    /// Slots recycled because their occupant belonged to an earlier lap. Stays 0
+    /// on a healthy feed; a rising value means the window is being starved.
+    pub reorder_recycled_total: u64,
     /// Frames dropped because one client's owed-frame backlog overflowed
     /// (`client too slow to drain`, never the network's fault).
     pub pending_drops_total: u64,
@@ -1788,6 +1913,7 @@ impl ChannelRegistry {
                         pending_frames: s.pending.len(),
                         frames_sent: s.frames_sent,
                         pending_drops: s.pending_dropped,
+                        frames_deferred: s.frames_deferred,
                         frames_dropped: s.frames_dropped,
                         handover_held_drops: s.hold.as_ref().map(|h| h.held_drops()).unwrap_or(0),
                         handover_released: s.hold.as_ref().map(|h| h.released()).unwrap_or(false),
@@ -1814,6 +1940,7 @@ impl ChannelRegistry {
                 late_drops_total: st.late_drops_total,
                 reorder_recovered_total: st.reorder_recovered_total,
                 reorder_lost_total: st.reorder_lost_total,
+                reorder_recycled_total: st.reorder_recycled_total,
                 pending_drops_total: st.pending_drops_total,
                 pending_stalls_total: st.pending_stalls_total,
                 fcc: match st.fcc_phase {
@@ -1854,6 +1981,7 @@ impl ChannelRegistry {
                     pending_frames: 0,
                     frames_sent: 0,
                     pending_drops: 0,
+                    frames_deferred: 0,
                     frames_dropped: 0,
                     handover_held_drops: 0,
                     handover_released: false,
@@ -1878,6 +2006,7 @@ impl ChannelRegistry {
                 late_drops_total: 0,
                 reorder_recovered_total: 0,
                 reorder_lost_total: 0,
+                reorder_recycled_total: 0,
                 pending_drops_total: 0,
                 pending_stalls_total: 0,
                 fcc: if p.phase >= 2 { "unicast" } else { "requesting" },
@@ -2123,11 +2252,13 @@ impl ChannelRegistry {
                 hold: hold.clone(),
                 hold_queue: VecDeque::new(),
                 pending: VecDeque::new(),
+                pending_sent: 0,
                 pending_dropped: 0,
                 pending_stalls: 0,
                 pending_since: None,
                 pending_peak: 0,
                 frames_sent: 0,
+                frames_deferred: 0,
                 frames_dropped: 0,
                 catchup_cooldown_until: None,
             });
@@ -2422,7 +2553,7 @@ fn channel_rx_loop_inner(channel: &Arc<Channel>) {
     // carved from one flat buffer: TS/RTP-over-UDP frames are <= MTU, so a
     // larger datagram (never seen on TS/RTP multicast) is flagged MSG_TRUNC
     // and dropped rather than corrupting the stream.
-    const RX_BATCH: usize = 8;
+    const RX_BATCH: usize = 32;
     const RX_SLOT_LEN: usize = 4096;
     let mut batch_buf = vec![0u8; RX_BATCH * RX_SLOT_LEN];
     let mut iovs: Vec<libc::iovec> = Vec::with_capacity(RX_BATCH);
@@ -2465,6 +2596,14 @@ fn channel_rx_loop_inner(channel: &Arc<Channel>) {
     let mut igmp_report_deadline = Instant::now();
     let mut igmp_report_failed = false;
     let mut igmp_report_logged = false;
+    // Loss-window diagnostics (see [`DIAG_INTERVAL`]).
+    let mut diag_deadline = Instant::now() + DIAG_INTERVAL;
+    let mut diag_recv: u64 = 0;
+    let mut diag_sent: u64 = 0;
+    let mut diag_backpressure: u64 = 0;
+    let mut diag_pending_drops: u64 = 0;
+    let mut diag_lost: u64 = 0;
+    let mut diag_recycled: u64 = 0;
     // Orphan-guard bookkeeping: when this channel was last observed `Active`
     // with zero subscribers (see the lifecycle check below). Re-armed as soon
     // as the channel is seen Active with viewers again.
@@ -2842,15 +2981,59 @@ fn channel_rx_loop_inner(channel: &Arc<Channel>) {
                 // being discarded as "late", and how many gaps were wide enough
                 // to be declared lost. Both are the field's answer to "is the
                 // multicast path losing frames, and why".
+                // Window diagnostics: when something is being lost, say *where* —
+                // receive side (`lost` = gaps the reorder window declared lost,
+                // i.e. the kernel/network dropped datagrams) or send side
+                // (`backlog_drops` = a client stayed behind past the backlog cap,
+                // the only case where the engine itself damages the picture).
+                // `send_backpressure` counts socket-full events that were
+                // **absorbed** (the frame was queued and resumed), so a healthy
+                // feed can show a non-zero value without having lost anything.
+                // One line per window, and only when something actually happened,
+                // so a healthy feed stays silent while a lossy one is
+                // attributable from the log alone.
+                diag_recv = diag_recv.saturating_add(1);
+                if now >= diag_deadline {
+                    let lost = reorder.lost.saturating_sub(diag_lost);
+                    let recycled = reorder.recycled.saturating_sub(diag_recycled);
+                    if diag_recv > 0 && (lost > 0 || diag_backpressure > 0 || diag_pending_drops > 0 || recycled > 0)
+                    {
+                        warn!(
+                            "channel {}:{} last {} s: received {} frames, client took {} — \
+                             recv_loss {} (reorder window gaps: kernel/network drops), \
+                             slot_recycles {}, send_backpressure {} (client socket full; frames \
+                             queued, not lost), backlog_drops {} (engine discarded: a client \
+                             stayed too far behind)",
+                            key.mcast_ip,
+                            key.port,
+                            DIAG_INTERVAL.as_secs(),
+                            diag_recv,
+                            diag_sent,
+                            lost,
+                            recycled,
+                            diag_backpressure,
+                            diag_pending_drops
+                        );
+                    }
+                    diag_recv = 0;
+                    diag_sent = 0;
+                    diag_backpressure = 0;
+                    diag_pending_drops = 0;
+                    diag_lost = reorder.lost;
+                    diag_recycled = reorder.recycled;
+                    diag_deadline = now + DIAG_INTERVAL;
+                }
                 st.reorder_recovered_total = st
                     .reorder_recovered_total
                     .saturating_add(reorder_recovered);
                 st.reorder_lost_total = reorder.lost;
+                st.reorder_recycled_total = reorder.recycled;
                 // Backlog overflow: the engine threw frames away because one
                 // client stopped draining for seconds — never the network's fault.
                 st.pending_drops_total = st
                     .pending_drops_total
                     .saturating_add(pending_dropped_batch);
+                diag_pending_drops = diag_pending_drops.saturating_add(pending_dropped_batch);
                 st.pending_stalls_total = st
                     .pending_stalls_total
                     .saturating_add(pending_stalls_batch);
@@ -3136,9 +3319,11 @@ fn channel_rx_loop_inner(channel: &Arc<Channel>) {
                         }
                         let pending_before = sub.pending_dropped;
                         let stalls_before = sub.pending_stalls;
+                        let sent_before = sub.frames_sent;
                         if !sub.drain_pending(now, zombie_after) {
                             dropped.push(sub.id);
                         }
+                        diag_sent = diag_sent.saturating_add(sub.frames_sent - sent_before);
                         pending_dropped_batch = pending_dropped_batch
                             .saturating_add(sub.pending_dropped - pending_before);
                         pending_stalls_batch = pending_stalls_batch
@@ -3165,7 +3350,13 @@ fn channel_rx_loop_inner(channel: &Arc<Channel>) {
                                 .catchup_cooldown_until
                                 .map(|t| now < t)
                                 .unwrap_or(false);
-                            if !cooling && now.duration_since(since) >= CATCHUP_GRACE {
+                            // A direct subscriber whose HTTP response is not on
+                            // the wire yet cannot take **any** frame — that is not
+                            // a client that failed to keep up, so it must not be
+                            // fast-forwarded (it would lose the very beginning of
+                            // the stream, PSI included).
+                            let writable = sub.direct_ready || !sub.direct;
+                            if writable && !cooling && now.duration_since(since) >= CATCHUP_GRACE {
                                 let draining = sub.pending.len() * CATCHUP_PROGRESS_DEN
                                     < sub.pending_peak * CATCHUP_PROGRESS_NUM;
                                 if !draining {
@@ -3210,12 +3401,42 @@ fn channel_rx_loop_inner(channel: &Arc<Channel>) {
                     // Single-viewer fast path: hand the frame straight to the
                     // dup'd client socket (one non-blocking send) instead of
                     // the pipe, eliminating the per-datagram splice-thread wake.
-                    match sub.write_frame(frame, now, zombie_after) {
+                    //
+                    // Backpressure **defers** the frame (and any partial write is
+                    // resumed from where the wire stopped) instead of discarding
+                    // it: a momentarily full client socket is not a reason to put
+                    // a hole in the viewer's picture, and it is exactly the
+                    // "frames drop every so often, for no visible reason" that a
+                    // 0.34 MB send buffer plus a drop-on-EAGAIN policy produced
+                    // in the field.
+                    let sent_before = sub.frames_sent;
+                    let pending_before = sub.pending_dropped;
+                    let stalls_before = sub.pending_stalls;
+                    let outcome = sub.write_frame(frame, now, zombie_after);
+                    match outcome {
                         WriteOutcome::Dead => dropped.push(sub.id),
-                        WriteOutcome::Dropped => {
-                            sub.frames_dropped = sub.frames_dropped.saturating_add(1);
+                        WriteOutcome::Written => {
+                            diag_sent = diag_sent.saturating_add(1);
                         }
-                        WriteOutcome::Written => {}
+                        WriteOutcome::Dropped | WriteOutcome::Short(_) => {
+                            // `Short(n)`: n bytes are already on the wire and the
+                            // frame continues from there — the rest must go out
+                            // before anything else, or the client's 188-byte TS
+                            // alignment shifts for the remainder of the stream.
+                            let already = match outcome {
+                                WriteOutcome::Short(n) => n,
+                                _ => 0,
+                            };
+                            diag_backpressure = diag_backpressure.saturating_add(1);
+                            if !sub.defer_frame(stamp, frame, already, now, zombie_after) {
+                                dropped.push(sub.id);
+                            }
+                            diag_sent = diag_sent.saturating_add(sub.frames_sent - sent_before);
+                            pending_dropped_batch = pending_dropped_batch
+                                .saturating_add(sub.pending_dropped - pending_before);
+                            pending_stalls_batch = pending_stalls_batch
+                                .saturating_add(sub.pending_stalls - stalls_before);
+                        }
                     }
                 }
                 if !dropped.is_empty() {
@@ -3362,6 +3583,7 @@ impl Channel {
                 late_drops_total: 0,
                 reorder_recovered_total: 0,
                 reorder_lost_total: 0,
+                reorder_recycled_total: 0,
                 pending_drops_total: 0,
                 pending_stalls_total: 0,
                 fcc_phase: 0,
@@ -3734,6 +3956,7 @@ mod tests {
             late_drops_total: 0,
             reorder_recovered_total: 0,
             reorder_lost_total: 0,
+            reorder_recycled_total: 0,
             pending_drops_total: 0,
             pending_stalls_total: 0,
             fcc_phase: 0,
@@ -4028,6 +4251,74 @@ mod tests {
         ));
     }
 
+    /// A slot whose occupant belongs to an earlier lap must be **recycled**, not
+    /// left in place: leaving it poisons the slot, so from then on `store` drops
+    /// the new frame of every later lap — one frame silently lost every 32
+    /// frames (~29 ms at the field's ~1100 frames/s), forever, with no counter.
+    /// That is the "occasional frame drops that start after a while" the field
+    /// reported. The reference releases the old buffer and reuses the slot.
+    #[test]
+    fn a_stale_slot_occupant_is_recycled_instead_of_dropping_new_frames() {
+        let mut w = ReorderWindow::new();
+        let f = |seq: u16| -> Vec<u8> { vec![seq as u8; 8] };
+        for seq in 0..REORDER_INIT_COLLECT as u16 {
+            w.feed(RtpStamp { seq, ts: seq as u32 }, &f(seq));
+        }
+        // A hole wider than the window: the base walks forward while the frames
+        // buffered for the old lap stay behind in their slots.
+        for seq in 100..(100 + REORDER_WINDOW as u16 + 4) {
+            w.feed(RtpStamp { seq, ts: seq as u32 }, &f(seq));
+        }
+
+        // Run two more full laps and collect everything that comes out.
+        let mut delivered: Vec<u16> = Vec::new();
+        let start = 200u16;
+        for seq in start..(start + 2 * REORDER_WINDOW as u16) {
+            let frames = match w.feed(RtpStamp { seq, ts: seq as u32 }, &f(seq)) {
+                ReorderFeed::Now(follow) => {
+                    delivered.push(seq);
+                    follow
+                }
+                ReorderFeed::Released(frames) | ReorderFeed::Started(frames) => frames,
+                ReorderFeed::Buffered | ReorderFeed::Late => Vec::new(),
+            };
+            delivered.extend(frames.into_iter().map(|(s, _)| s.seq));
+        }
+        for seq in start..(start + 2 * REORDER_WINDOW as u16) {
+            assert!(
+                delivered.contains(&seq),
+                "frame {seq} was silently dropped (poisoned slot); got {delivered:?}"
+            );
+        }
+    }
+
+    /// The recycle branch itself: a slot holding a frame from an earlier lap must
+    /// be reused for the new frame (the reference releases the old buffer and
+    /// reuses the slot). Leaving the stale occupant in place made `store` drop one
+    /// frame per later lap — silently, ~29 ms apart, forever.
+    #[test]
+    fn store_recycles_a_slot_that_holds_an_earlier_lap() {
+        let mut w = ReorderWindow::new();
+        let f = |seq: u16| -> Vec<u8> { vec![seq as u8; 8] };
+        let slot_of = |seq: u16| (seq & REORDER_MASK) as usize;
+
+        w.store(RtpStamp { seq: 5, ts: 5 }, &f(5));
+        assert_eq!(w.recycled, 0);
+        // Same slot, one lap later: the old occupant can never become `base`
+        // again, so it is recycled and the new frame is kept.
+        let next_lap = 5 + REORDER_WINDOW as u16;
+        w.store(RtpStamp { seq: next_lap, ts: next_lap as u32 }, &f(next_lap));
+        assert_eq!(w.recycled, 1, "the stale occupant must be recycled");
+        assert_eq!(
+            w.slots[slot_of(next_lap)].as_ref().map(|(s, _)| s.seq),
+            Some(next_lap),
+            "the newer frame must win the slot"
+        );
+        // A duplicate of the same sequence is *not* a recycle: the first wins.
+        w.store(RtpStamp { seq: next_lap, ts: next_lap as u32 }, &f(next_lap));
+        assert_eq!(w.recycled, 1);
+    }
+
     /// A hole wider than the window cannot be reordered away: the window walks
     /// its base forward, declares the missing packets lost, and resumes — the
     /// delay stays bounded (the reference's `force_flush_until`).
@@ -4253,5 +4544,166 @@ mod tests {
         assert_eq!(classify_datagram(&rtp_wrapped_ts(7)).0, ChannelMode::Rtp);
         // Threshold sanity: a couple of contradicting datagrams are not enough.
         assert!(MODE_PROBE_SWITCH_VOTES >= 2 && MODE_PROBE_SWITCH_VOTES <= MODE_PROBE_DATAGRAMS);
+    }
+
+    /// A subscriber wired to `direct_fd` (a socketpair end), ready to write.
+    fn test_subscriber(direct_fd: Option<OwnedFd>) -> Subscriber {
+        let (r, w) = new_pipe().expect("pipe");
+        drop(r);
+        Subscriber {
+            id: 1,
+            pipe_w: w,
+            dead: false,
+            direct: direct_fd.is_some(),
+            direct_fd,
+            direct_ready: true,
+            hold: None,
+            peer: "127.0.0.1:1".parse().unwrap(),
+            last_success: Instant::now(),
+            attached_at: Instant::now(),
+            hold_queue: VecDeque::new(),
+            pending: VecDeque::new(),
+            pending_sent: 0,
+            pending_dropped: 0,
+            pending_stalls: 0,
+            pending_since: None,
+            pending_peak: 0,
+            frames_sent: 0,
+            frames_deferred: 0,
+            frames_dropped: 0,
+            catchup_cooldown_until: None,
+        }
+    }
+
+    /// A TCP-like socketpair with a deliberately tiny pair of buffers.
+    ///
+    /// Both ends must be shrunk: an `AF_UNIX` stream write is limited by the
+    /// peer's receive queue as much as by the sender's own send buffer, so
+    /// sizing only the writer leaves the kernel's ~208 KB default in place and
+    /// the test would never see backpressure.
+    ///
+    /// The writer is also put in non-blocking mode explicitly. Production's
+    /// client fd is non-blocking (the front server's connection), and on WSL1
+    /// `lxcore` does **not** honour `MSG_DONTWAIT` on an `AF_UNIX` socketpair —
+    /// with a blocking writer the test would hang instead of reporting `EAGAIN`.
+    fn small_socketpair(buf: libc::c_int) -> (OwnedFd, OwnedFd) {
+        let mut fds = [0i32; 2];
+        let rc = unsafe { libc::socketpair(libc::AF_UNIX, libc::SOCK_STREAM, 0, fds.as_mut_ptr()) };
+        assert_eq!(rc, 0, "socketpair");
+        for (fd, opt) in [(fds[0], libc::SO_SNDBUF), (fds[1], libc::SO_RCVBUF)] {
+            unsafe {
+                libc::setsockopt(
+                    fd,
+                    libc::SOL_SOCKET,
+                    opt,
+                    &buf as *const _ as *const libc::c_void,
+                    std::mem::size_of_val(&buf) as libc::socklen_t,
+                );
+            }
+        }
+        unsafe {
+            let flags = libc::fcntl(fds[0], libc::F_GETFL);
+            assert!(flags >= 0, "F_GETFL");
+            assert!(
+                libc::fcntl(fds[0], libc::F_SETFL, flags | libc::O_NONBLOCK) == 0,
+                "F_SETFL O_NONBLOCK"
+            );
+        }
+        unsafe { (OwnedFd::from_raw_fd(fds[0]), OwnedFd::from_raw_fd(fds[1])) }
+    }
+
+    fn read_available(fd: libc::c_int, out: &mut Vec<u8>) {
+        let mut buf = [0u8; 4096];
+        loop {
+            let n = unsafe {
+                libc::recv(
+                    fd,
+                    buf.as_mut_ptr() as *mut libc::c_void,
+                    buf.len(),
+                    libc::MSG_DONTWAIT,
+                )
+            };
+            if n <= 0 {
+                return;
+            }
+            out.extend_from_slice(&buf[..n as usize]);
+        }
+    }
+
+    /// **The field's "frames drop every so often" regression.** A client socket
+    /// that is momentarily full must not cost a frame: the frame is deferred and
+    /// a write that only got part of the frame on the wire must be **resumed
+    /// from exactly that byte**, because truncating it shifts every following
+    /// 188-byte TS packet off the boundary.
+    ///
+    /// Before the fix the fan-out dropped the frame (or worse, its tail) on
+    /// `EAGAIN`, so every client hiccup punched a hole in the picture.
+    #[test]
+    fn a_full_client_socket_defers_frames_instead_of_losing_them() {
+        let (writer, reader) = small_socketpair(4096);
+        let reader_fd = reader.as_raw_fd();
+        let mut sub = test_subscriber(Some(writer));
+        let now = Instant::now();
+        let zombie = Duration::from_secs(30);
+
+        // 400 distinct frames (526 KB) against 4 KB buffers on both ends: the
+        // socket **must** push back, otherwise this test proves nothing.
+        let frames: Vec<Vec<u8>> = (0..400u16)
+            .map(|i| vec![(i % 251) as u8 + 1; 1316])
+            .collect();
+        let expected: Vec<u8> = frames.iter().flatten().copied().collect();
+
+        // Hand every frame over without reading anything: exactly what the rx
+        // fan-out does when the client stops draining for a moment. The control
+        // flow mirrors the fan-out itself — while anything is owed, new frames
+        // join the tail of the backlog instead of overtaking it.
+        for (i, frame) in frames.iter().enumerate() {
+            let stamp = RtpStamp { seq: i as u16, ts: i as u32 * 3600 };
+            if !sub.pending.is_empty() {
+                sub.queue_pending(Some(stamp), frame);
+                sub.drain_pending(now, zombie);
+                continue;
+            }
+            let outcome = sub.write_frame(frame, now, zombie);
+            match outcome {
+                WriteOutcome::Written => {}
+                WriteOutcome::Dropped | WriteOutcome::Short(_) => {
+                    let already = match outcome {
+                        WriteOutcome::Short(n) => n,
+                        _ => 0,
+                    };
+                    sub.defer_frame(Some(stamp), frame, already, now, zombie);
+                }
+                WriteOutcome::Dead => panic!("socket must stay alive"),
+            }
+        }
+        assert!(
+            sub.frames_deferred > 0,
+            "the tiny socket buffer must have produced backpressure"
+        );
+        assert_eq!(
+            sub.frames_dropped, 0,
+            "backpressure must never discard a frame"
+        );
+
+        // Let the client drain: everything queued must come out, in order.
+        let mut got: Vec<u8> = Vec::new();
+        for _ in 0..10_000 {
+            if sub.pending.is_empty() {
+                break;
+            }
+            sub.drain_pending(now, zombie);
+            read_available(reader_fd, &mut got);
+        }
+        read_available(reader_fd, &mut got);
+        assert!(sub.pending.is_empty(), "backlog must drain once the client reads");
+        assert_eq!(
+            got.len(),
+            expected.len(),
+            "no byte may be lost or truncated (got {} of {})",
+            got.len(),
+            expected.len()
+        );
+        assert_eq!(got, expected, "the byte stream must arrive verbatim and in order");
     }
 }

@@ -317,6 +317,10 @@ pub(crate) async fn build_diag(state: &Arc<AppState>) -> Value {
                 // (the status page's source); `/api/status` is only a stub.
                 "reorder_recovered_total": c.reorder_recovered_total,
                 "reorder_lost_total": c.reorder_lost_total,
+                // Slots the window had to recycle (a stale occupant from an
+                // earlier lap): 0 on a healthy feed, rising means the window is
+                // starved by network loss.
+                "reorder_recycled_total": c.reorder_recycled_total,
                 // Frames the engine threw away because this client stopped
                 // draining for seconds (backlog overflow) — a client-side
                 // problem, never the network's. Distinguishes "my player is too
@@ -360,6 +364,11 @@ pub(crate) async fn build_diag(state: &Arc<AppState>) -> Value {
                             "pending_frames": s.pending_frames,
                             "frames_sent": s.frames_sent,
                             "pending_drops": s.pending_drops,
+                            // Socket-full events that the engine **absorbed**
+                            // (the frame was queued and resumed). Non-zero with
+                            // `pending_drops == 0` is healthy; only `pending_drops`
+                            // / `frames_dropped` mean the picture lost frames.
+                            "frames_deferred": s.frames_deferred,
                             "frames_dropped": s.frames_dropped,
                             "handover_held_drops": s.handover_held_drops,
                             "handover_released": s.handover_released,
