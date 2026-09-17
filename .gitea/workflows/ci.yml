@@ -84,50 +84,55 @@ jobs:
       # Rust comes from rustup rather than dtolnay/rust-toolchain (that action
       # lives on github.com). Version matches rust-toolchain.toml (1.98.1).
       #
-      # Slow/flaky link hardening (measured 2026-09-18): the official dist server
-      # served 27 KB/s while rsproxy.cn served 5.7 MB/s, and the first rsproxy
-      # attempt still died on a 6-minute rust-std timeout. So: try rsproxy three
-      # times (rustup keeps `.partial` files and resumes), then USTC, then the
-      # official installer. When the runner persists ~/.rustup and ~/.cargo via
-      # container volumes the whole download is skipped on later runs.
-      - name: Install Rust 1.98.1 (mirrors + resume-aware retries)
+      # Where each piece is downloaded from (measured 2026-09-18):
+      #   - the rustup-init.sh installer lives on GitHub raw, so it goes through
+      #     the gh-proxy accelerator (v4 node: 4-5.5 MB/s, vs 0.02 MB/s direct —
+      #     a direct clone of a GitHub action repo took 9 minutes and often died
+      #     with "unexpected EOF"). sh.rustup.rs is only the fallback.
+      #   - the toolchain tarballs are NOT on GitHub: the rust-lang/rust release
+      #     1.98.1 has zero assets (checked through the proxy API), so they come
+      #     from the rsproxy.cn mirror — 5.7 MB/s there vs 27 KB/s on the
+      #     official dist server. rustup keeps `.partial` files, so the retries
+      #     below resume instead of restarting.
+      #   - a global url.insteadOf is installed too, so every later `git` call in
+      #     this job that targets github.com is transparently proxied.
+      - name: Install Rust 1.98.1 (installer via gh-proxy, toolchain via mirror)
         env:
           CARGO_NET_RETRY: '10'
           CARGO_HTTP_TIMEOUT: '120'
           CARGO_HTTP_MULTIPLEXING: 'false'
         run: |
           set -eu
+          proxy=https://v4.gh-proxy.org
+          git config --global "url.$proxy/https://github.com/.insteadOf" "https://github.com/"
           if command -v rustup >/dev/null 2>&1 && rustup toolchain list 2>/dev/null | grep -q '^1\.98\.1'; then
             echo "toolchain 1.98.1 already present (persisted cache) - skipping download"
             echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
             exit 0
           fi
-          # $1 = dist server, $2 = update root (where rustup-init lives)
-          install_from() {
-            curl -sSfL --retry 5 --retry-delay 3 --retry-all-errors --max-time 300 \
-              -o /tmp/rustup-init "$2/dist/x86_64-unknown-linux-gnu/rustup-init" || return 1
-            chmod +x /tmp/rustup-init
-            RUSTUP_DIST_SERVER="$1" RUSTUP_UPDATE_ROOT="$2" \
-              /tmp/rustup-init -y --profile minimal --default-toolchain 1.98.1 --no-modify-path
-          }
+          # installer script: GitHub raw through the accelerator, official URL as fallback
+          if ! curl -sSfL --retry 5 --retry-delay 3 --retry-all-errors --max-time 120 \
+                 -o /tmp/rustup-init.sh \
+                 "$proxy/https://raw.githubusercontent.com/rust-lang/rustup/master/rustup-init.sh"; then
+            echo "gh-proxy unreachable - falling back to sh.rustup.rs"
+            curl --proto '=https' --tlsv1.2 -sSfL --retry 5 --retry-all-errors --max-time 120 \
+              -o /tmp/rustup-init.sh https://sh.rustup.rs
+          fi
           ok=0
           for attempt in 1 2 3; do
-            echo "::group::rustup attempt $attempt via rsproxy.cn"
-            if install_from https://rsproxy.cn https://rsproxy.cn/rustup; then ok=1; echo "::endgroup::"; break; fi
+            echo "::group::rustup attempt $attempt (toolchain from rsproxy.cn)"
+            if RUSTUP_DIST_SERVER=https://rsproxy.cn RUSTUP_UPDATE_ROOT=https://rsproxy.cn/rustup \
+                 sh /tmp/rustup-init.sh -y --profile minimal --default-toolchain 1.98.1 --no-modify-path; then
+              ok=1; echo "::endgroup::"; break
+            fi
             echo "::endgroup::"
             echo "attempt $attempt failed - rustup kept the .partial files, resuming"
             sleep 5
           done
           if [ "$ok" -eq 0 ]; then
-            echo "::group::rustup fallback via USTC"
-            if install_from https://mirrors.ustc.edu.cn/rust-static https://mirrors.ustc.edu.cn/rust-static/rustup; then ok=1; fi
-            echo "::endgroup::"
-          fi
-          if [ "$ok" -eq 0 ]; then
-            echo "::group::rustup fallback via the official installer"
-            if curl --proto '=https' --tlsv1.2 -sSfL --retry 5 --retry-all-errors --max-time 300 -o /tmp/rustup-init.sh https://sh.rustup.rs; then
-              if sh /tmp/rustup-init.sh -y --profile minimal --default-toolchain 1.98.1 --no-modify-path; then ok=1; fi
-            fi
+            echo "::group::toolchain fallback via USTC"
+            if RUSTUP_DIST_SERVER=https://mirrors.ustc.edu.cn/rust-static RUSTUP_UPDATE_ROOT=https://mirrors.ustc.edu.cn/rust-static/rustup \
+                 sh /tmp/rustup-init.sh -y --profile minimal --default-toolchain 1.98.1 --no-modify-path; then ok=1; fi
             echo "::endgroup::"
           fi
           if [ "$ok" -ne 1 ]; then echo "could not install the Rust toolchain from any mirror"; exit 1; fi
