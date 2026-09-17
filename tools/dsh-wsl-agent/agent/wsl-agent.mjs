@@ -414,8 +414,9 @@ function gitRev(ref) {
 const isDocPath = (p) => /\.md$/i.test(p) || /^(docs|tasks)\//i.test(p);
 /** "工具路径"：**不参与产物构建**的开发侧文件。改这些不会让路由器上的二进制变样，
  *  所以跑门禁（证明仓库还能编）就够，**不需要实体机验收** —— 逼人在路由器上重测一遍
- *  与上一版完全相同的二进制没有意义。注意 `packaging/**` 与 Rust 源码**不在此列**（它们进产物）。 */
-const isToolPath = (p) => /^(tools|\.githooks|\.github|\.claude)\//i.test(p) || /^\.git(ignore|attributes)$/i.test(p);
+ *  与上一版完全相同的二进制没有意义。注意 `packaging/**` 与 Rust 源码**不在此列**（它们进产物）。
+ *  `.gitea/**` 与 `.github/**` 同理：Gitea 镜像仓库的 CI 配置，同样不进产物。 */
+const isToolPath = (p) => /^(tools|\.githooks|\.github|\.gitea|\.claude)\//i.test(p) || /^\.git(ignore|attributes)$/i.test(p);
 const KIND_LABEL = { docs: '纯文档', tools: '工具改动', mixed: '文档+代码', code: '纯代码', unknown: '未知' };
 const kindLabel = (k) => KIND_LABEL[k] || KIND_LABEL.unknown;
 
