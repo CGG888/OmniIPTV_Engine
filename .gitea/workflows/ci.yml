@@ -120,10 +120,16 @@ jobs:
             exit 0
           fi
           # Repair a poisoned cache instead of trusting it.
-          if [ -e "$HOME/.cargo/bin/cargo" ]; then
-            echo "existing cargo is present but not runnable - wiping toolchain and shims"
-            ls -l "$HOME/.cargo/bin/cargo" 2>/dev/null || true
-            rm -rf "$HOME/.rustup" "$HOME/.cargo/bin" "$HOME/.cargo/env"
+          # NOTE: ~/.rustup and ~/.cargo are bind-mount points, so delete their
+          # CONTENTS. `rm -rf` on the mount point itself fails with
+          # "Device or resource busy" and, under `set -e`, kills the whole step.
+          if [ -e "$HOME/.cargo/bin/cargo" ] || [ -e "$HOME/.rustup/settings.toml" ]; then
+            echo "existing rust install is not runnable - wiping toolchain and shims"
+            ls -l "$HOME/.cargo/bin/" 2>/dev/null | head -20 || true
+            chmod -R u+rwX "$HOME/.rustup" "$HOME/.cargo" 2>/dev/null || true
+            find "$HOME/.rustup" -mindepth 1 -delete 2>/dev/null || true
+            find "$HOME/.cargo/bin" -mindepth 1 -delete 2>/dev/null || true
+            rm -f "$HOME/.cargo/env" 2>/dev/null || true
           fi
           # installer script: GitHub raw through the accelerator, official URL as fallback
           if ! curl -sSfL --retry 5 --retry-delay 3 --retry-all-errors --max-time 120 \
