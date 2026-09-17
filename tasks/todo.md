@@ -4008,3 +4008,30 @@ R24 删产物**先整份校验再动手**（过去"删掉前两个再报 400"，
 ## Review
 
 - 2026-09-17 02:56: **启动**。审计范围＝"组播 socket → 播放器"之间**所有**可能丢帧的路径（不只是上一次修的那条）：`iface::set_socket_buffer` / rx 线程各 `continue` 分支 / 重排窗口 / 订阅者扇出（直通与管道两条）/ `queue_pending` 溢出 / `drain_pending` / FCC `write_client`。结论：**三处独立缺陷 + 两处诊断/一致性缺口**，逐条修（见清单 1–10）。判据设计：把"引擎真丢"（`backlog_drops`/`pending_drops`）与"引擎扛住"（`send_backpressure`/`frames_deferred`）**分成不同计数**，现场才能一句话定位是网络、是缓冲、还是播放器。
+
+# 持续微跳 + 客户端吞吐判定（2026-09-17 现场第四轮）
+
+## 背景
+
+现场第四轮反馈"FCC 打开、切组播后约 1 分钟起时不时丢帧，要求播放绝不丢帧"。排查（详见 `tasks/docs/经验与教训.md` 同日条目）定案：**客户端链路带宽不足**——该 PC 经 Clash TUN（`et_5_ilbh Tunnel`、MTU 1360、RTT 36 ms）访问引擎，**4 条并发纯静态文件合计 0.91 MB/s（≈7.3 Mbps，不叠加）**，而频道 ~10 Mbps ⇒ 25–30% 缺口物理存在。引擎、播放器、运营商网络都无辜；带宽缺口引擎无解，但**丢法与判定**可以改。
+
+## 任务清单
+
+- [x] 1. [core_network] 新增 live-edge 常量与语义：`LIVE_TARGET_FRAMES = 300`（≈0.36s 低水位）、`LIVE_HIGH_WATER_FRAMES = 900`（≈1.1s 触发）、`LIVE_SKIP_RA_SEARCH = 2400`（找 I 帧的上限）、`LIVE_SKIP_MIN_INTERVAL = 400ms`（防抖）、`DEFICIT_WINDOWS_TO_WARN = 3`；移除 `CATCHUP_COOLDOWN = 10s`（并被前者取代）。
+- [x] 2. [core_network] 两阶段策略取代"10 秒冷却 + 一次大跳"：阶段一 `CATCHUP_GRACE=1s` 只判定"吸不动"→ `Subscriber.live_track = true`（WARN 说明进入 live-edge）；阶段二 backlog 超 `LIVE_HIGH_WATER_FRAMES` 就微跳一次，跳完保留 `LIVE_TARGET_FRAMES`，两次至少隔 `LIVE_SKIP_MIN_INTERVAL`。
+- [x] 3. [core_network] 新 helper `live_skip_len(frames, target, search) -> Option<usize>`：在 `[len-target, len-target+search]` 内找 `random_access_indicator`，**找不到返回 None（等下一个 GOP）**，绝不 mid-GOP 硬切（`catchup_cut` 仍供 `?fcc_handover=live` 使用）。
+- [x] 4. [core_network] 微跳日志：前 3 次与之后每 20 次打一行 `live-edge skip #N — client was X frames behind live, skipped Y frames (≈Z ms, from seq S) onto a decodable frame, keeping K`（永久落后的客户端按小时计，不能每跳一行）。
+- [x] 5. [core_network] 吞吐判定：每诊断窗（10s）用 `packets_total`/`bytes_total` 增量算**流码率**（`ChannelState.stream_kbps`）与每客户端实收码率（`Subscriber.client_fps`/`client_kbps`，由 `frames_sent` 增量 + 窗口平均帧长得出）；连续 3 窗低于流的 90% 打结论行 `client … cannot keep up: the stream delivers X Mbps but this client takes only Y Mbps (Z%) …`。
+- [x] 6. [core_network] `send_backpressure` 修正：同时计入 `drain_pending` 的 EAGAIN（`pending_stalls_batch`），并让窗口日志的 `received N frames` 带上 Mbps。
+- [x] 7. [web_api] `/api/diag`：频道新增 `stream_kbps`；每客户端新增 `client_kbps`/`behind`/`live_skips`/`live_track`（`SubscriberInfo` 同名字段）。
+- [x] 8. [web_api/ui] 状态页客户端行显示 `链路 7.2 Mbps/9.8 Mbps` + 「跟不上」徽标 + `微跳 N 次`（`fmtRate` 复用）。
+- [x] 9. [web_api] `web_api/src/lib.rs` 加 `#![recursion_limit = "256"]`：`/api/diag` 的 `json!` 字面量再加字段就撞上默认 128 层展开（`recursion limit reached while expanding json_internal!`）。
+- [x] 10. [test] 新增 4 条单测：`live_skip_lands_on_a_decodable_frame`、`live_skip_waits_when_no_decodable_frame_is_in_range`、`live_skip_does_nothing_without_a_backlog`、`live_edge_policy_constants_are_ordered`（`cargo test -p omni_core_network` = 65 passed）。
+- [x] 11. [docs] `开发参考.md`（新增"持续微跳 + 客户端吞吐判定"行，并在旧"跳播冷却"行标注已被取代）、`经验与教训.md`（新增"三种误判与一次收敛：别用单流吞吐给链路下结论"）、`文档更新日志.md`、`任务台账.md`、本文件。
+- [ ] 12. [e2e] `fcc-deep`（慢客户端，触发 live-edge）+ 五形态回归 + 90 秒长跑（0 停顿）。
+- [ ] 13. [gate] 本地门禁 `sync → check → test` + 插件门禁出包（mipsel/amd64）。
+- [ ] 14. [accept] 用户实机复测（状态页"链路 x/y Mbps"、微跳观感）+ 推送。
+
+## Review
+
+- 2026-09-17 10:32: **实施完成（待 e2e 与门禁）**。设计取舍：① **不引入"按缺口精确丢"的复杂自适应**——总量由缺口决定，策略只需保证"低水位 + 可解码 + 不抖动"，因此用固定低/高水位 + I 帧搜索即可，参数少、可解释；② **宁可等一个 GOP 也不 mid-GOP 硬切**：切在 GOP 中间会让解码器花掉整个 GOP 才恢复，比多几百毫秒延迟更难看（这也是为什么 `live_skip_len` 返回 `Option`）；③ **判定与策略分离**：阶段一只打标一次，阶段二只做"低水位维护"，避免"每一批都重新判定"造成的反复横跳；④ 保留 `catchup_cut` 给 `?fcc_handover=live`（那条路径是"起播就跳播"，语义不同）。本地：`cargo check --workspace --all-targets` = 0，`cargo test -p omni_core_network` = 65 passed。

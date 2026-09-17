@@ -538,15 +538,53 @@ const HOLD_QUEUE_FRAMES: usize = 8192;
 const PENDING_FRAMES_MAX: usize = 4096;
 
 /// How long a client gets to make progress on a handover backlog before the
-/// engine concludes it cannot drain it and fast-forwards it to the live edge.
+/// engine concludes it cannot drain it and switches it to live-edge tracking.
 const CATCHUP_GRACE: Duration = Duration::from_secs(1);
 
-/// After a fast-forward, leave the client alone for this long: the field player
-/// stalled on the jump itself, and jumping every grace window turned one
-/// discontinuity into a permanent slideshow. One jump, then a long cooldown —
-/// if the client still cannot keep up, its queue is bounded by
-/// [`PENDING_FRAMES_MAX`] and nothing else is thrown at it.
-const CATCHUP_COOLDOWN: Duration = Duration::from_secs(10);
+/// Backlog a client in live-edge tracking is allowed to keep: 300 frames
+/// ≈ 0.36 s at the field's ~836 frames/s. This is a **jitter margin, not a
+/// catch-up buffer** — the whole point of the policy is to keep the client
+/// close to live instead of letting seconds of undeliverable content pile up.
+const LIVE_TARGET_FRAMES: usize = 300;
+
+/// Only beyond this depth (≈1.1 s) does live-edge tracking skip.
+///
+/// The old policy let the backlog grow for a whole 10 s cooldown and then cut
+/// ~1800 frames (≈1.6 s of picture) at once — the field's "每隔一段时间丢一次".
+/// Bounding the depth turns that one big jump into several small ones: the total
+/// skipped content is fixed by the deficit, but each skip is a short, I-frame
+/// aligned hop that keeps the client's latency low and *stable*.
+const LIVE_HIGH_WATER_FRAMES: usize = 900;
+
+/// How far a skip may look forward for a decodable (random-access) frame before
+/// giving up and waiting (≈2.9 s at 836 frames/s).
+///
+/// A skip that lands **mid-GOP** hands the decoder frames whose references are
+/// gone: it shows garbage until the next I-frame, which is far more visible than
+/// the skip itself. So a skip that cannot find a restart point is postponed
+/// until one arrives instead of cutting anyway.
+const LIVE_SKIP_RA_SEARCH: usize = 2400;
+
+/// Minimum spacing between two live-edge skips (thrash guard: never skip more
+/// than once per few hundred ms, whatever the batch cadence happens to be).
+const LIVE_SKIP_MIN_INTERVAL: Duration = Duration::from_millis(400);
+
+/// Consecutive diagnostics windows (see [`DIAG_INTERVAL`]) in which a client may
+/// stay below 90% of the measured stream rate before the engine states the
+/// conclusion in the log. 3 × 10 s: a *sustained* deficit — a link or CPU limit —
+/// rather than a transient hiccup.
+const DEFICIT_WINDOWS_TO_WARN: u8 = 3;
+
+/// Consecutive [`CATCHUP_GRACE`] windows in which a client may make no headway
+/// **while still reading** before it is declared structurally too slow and
+/// switched to live-edge tracking.
+///
+/// Two, not one: a client that has just resumed after a stall needs a full
+/// window to show that it is draining, and classifying it at the resumption
+/// instant would skip content it was about to deliver. A client that is merely
+/// **not reading at all** is never classified this way — see the phase-1 comment
+/// in the rx loop.
+const GRACE_WINDOWS_TO_CLASSIFY: u8 = 2;
 
 /// The client must clear at least this fraction of its backlog peak within
 /// [`CATCHUP_GRACE`], otherwise it is judged unable to catch up.
@@ -823,6 +861,24 @@ fn catchup_cut(frames: &[(RtpStamp, Vec<u8>)], keep: usize) -> usize {
         }
     }
     drop_from
+}
+
+/// How many leading frames of a live-edge backlog to drop so that at most
+/// `target` frames remain **and the client restarts on a decodable frame**.
+///
+/// Returns `None` when no random-access frame exists within `search` frames of
+/// the cut point: the caller then keeps queueing and tries again on a later
+/// batch. This is the difference from [`catchup_cut`], which falls back to an
+/// exact (mid-GOP) cut: for a client that is *permanently* behind, a mid-GOP cut
+/// happens over and over, and each one costs the decoder up to a full GOP of
+/// visible corruption. One more GOP of latency is the cheaper trade.
+fn live_skip_len(frames: &[(RtpStamp, Vec<u8>)], target: usize, search: usize) -> Option<usize> {
+    if frames.len() <= target {
+        return None;
+    }
+    let start = frames.len() - target;
+    let end = start.saturating_add(search).min(frames.len());
+    (start..end).find(|&i| has_random_access(&frames[i].1))
 }
 
 
@@ -1227,6 +1283,9 @@ struct ChannelState {
     /// events). Non-zero with `pending_drops_total == 0` is the healthy case:
     /// the player hiccuped and the engine absorbed it without losing a frame.
     pending_stalls_total: u64,
+    /// Measured payload rate of the stream over the last diagnostics window
+    /// (kbit/s). Compared per client with `SubscriberInfo::client_kbps`.
+    stream_kbps: u32,
     /// FCC phase of the *client-facing* stream (see [`ChannelSnapshot::fcc`]).
     /// Diagnostics only: it exists so `/status` can show that a zap is being
     /// served from the operator's unicast burst before the multicast takes over.
@@ -1307,9 +1366,37 @@ struct Subscriber {
     /// Any non-zero value is visible damage in the client's picture — unlike
     /// `frames_deferred`, which is recovered.
     frames_dropped: u64,
-    /// Until this instant the catch-up watchdog stays quiet (see
-    /// [`CATCHUP_COOLDOWN`]): one fast-forward per cooldown, not one per grace.
-    catchup_cooldown_until: Option<Instant>,
+    /// Set once this client has shown it cannot drain a handover backlog
+    /// (see [`CATCHUP_GRACE`]). From then on the client is in **live-edge
+    /// tracking**: its backlog is kept between [`LIVE_TARGET_FRAMES`] and
+    /// [`LIVE_HIGH_WATER_FRAMES`] by skipping forward onto decodable frames,
+    /// instead of one big jump per [`LIVE_SKIP_MIN_INTERVAL`]-throttled cut.
+    live_track: bool,
+    /// When the last live-edge skip happened (thrash guard).
+    last_skip_at: Option<Instant>,
+    /// Live-edge skips performed for this client (diagnostics).
+    live_skips: u64,
+    /// Last `frames_sent` sampled by the diagnostics window, so the client's
+    /// real drain rate can be derived without a second counter.
+    win_prev_frames_sent: u64,
+    /// Client drain rate measured over the last diagnostics window (frames/s).
+    client_fps: u32,
+    /// Client drain rate in kbit/s, derived from [`Subscriber::client_fps`] and
+    /// the channel's measured average frame size. This is the number to compare
+    /// with the stream's rate: a client below it **cannot** be served without
+    /// dropping content, whatever the engine does.
+    client_kbps: u32,
+    /// Consecutive diagnostics windows in which this client took less than 90%
+    /// of what the stream delivered (a sustained deficit, i.e. a bandwidth- or
+    /// CPU-limited client rather than a transient hiccup).
+    deficit_windows: u8,
+    /// `frames_sent` at the previous [`CATCHUP_GRACE`] check, so phase 1 can tell
+    /// "reading, but never enough" (structurally slow → live-edge tracking) from
+    /// "not reading at all" (stalled → leave it alone, it will catch up).
+    grace_prev_frames_sent: u64,
+    /// Consecutive grace windows that were "reading but not progressing"
+    /// (see [`GRACE_WINDOWS_TO_CLASSIFY`]).
+    slow_windows: u8,
 }
 
 /// What happened to one frame handed to [`Subscriber::write_frame`].
@@ -1645,6 +1732,20 @@ pub struct SubscriberInfo {
     /// Frames the engine genuinely threw away for this client (backlog
     /// overflow / catch-up jump) — the same events as `pending_drops`.
     pub frames_dropped: u64,
+    /// What this client actually took over the last diagnostics window
+    /// (kbit/s of payload), measured from `frames_sent`. Compare with
+    /// [`ChannelSnapshot::stream_kbps`]: a client below the stream rate
+    /// **cannot** be served without dropping content.
+    pub client_kbps: u32,
+    /// `true` when the client took less than 90% of the stream rate in the last
+    /// few diagnostics windows — a sustained deficit (link/CPU), not a hiccup.
+    pub behind: bool,
+    /// Live-edge skips already performed for this client (each one is a short,
+    /// I-frame aligned hop that keeps it near live).
+    pub live_skips: u64,
+    /// Whether the client is in live-edge tracking (it failed to drain a
+    /// hand-over backlog at least once).
+    pub live_track: bool,
     /// FCC handover state of this client's stream: frames discarded while the
     /// handover was still waiting (or filtered as "older than the burst once
     /// released"), and whether the hold was released.
@@ -1711,6 +1812,11 @@ pub struct ChannelSnapshot {
     pub pending_drops_total: u64,
     /// Backpressure events: the client's socket was full when a frame was due.
     pub pending_stalls_total: u64,
+    /// Measured payload rate of this channel's stream over the last diagnostics
+    /// window (kbit/s). The per-client `client_kbps` is what each viewer takes of
+    /// it: `client_kbps < stream_kbps` sustained is a bandwidth/CPU limit on the
+    /// client side, which the engine cannot queue away.
+    pub stream_kbps: u32,
     /// FCC (fast zapping) phase of this channel:
     /// `"none"` (no `?fcc=`), `"requesting"` (FMT 2 sent), `"unicast"` (the
     /// player is being served the operator's burst), `"multicast"` (switched),
@@ -1925,6 +2031,10 @@ impl ChannelRegistry {
                         pending_drops: s.pending_dropped,
                         frames_deferred: s.frames_deferred,
                         frames_dropped: s.frames_dropped,
+                        client_kbps: s.client_kbps,
+                        behind: s.deficit_windows >= DEFICIT_WINDOWS_TO_WARN,
+                        live_skips: s.live_skips,
+                        live_track: s.live_track,
                         handover_held_drops: s.hold.as_ref().map(|h| h.held_drops()).unwrap_or(0),
                         handover_released: s.hold.as_ref().map(|h| h.released()).unwrap_or(false),
                         handover_armed: s.hold.as_ref().map(|h| h.armed()).unwrap_or(false),
@@ -1954,6 +2064,7 @@ impl ChannelRegistry {
                 recv_buffer_effective: st.recv_buffer_effective,
                 pending_drops_total: st.pending_drops_total,
                 pending_stalls_total: st.pending_stalls_total,
+                stream_kbps: st.stream_kbps,
                 fcc: match st.fcc_phase {
                     1 => "requesting",
                     2 => "unicast",
@@ -1994,6 +2105,10 @@ impl ChannelRegistry {
                     pending_drops: 0,
                     frames_deferred: 0,
                     frames_dropped: 0,
+                    client_kbps: 0,
+                    behind: false,
+                    live_skips: 0,
+                    live_track: false,
                     handover_held_drops: 0,
                     handover_released: false,
                     handover_armed: false,
@@ -2021,6 +2136,7 @@ impl ChannelRegistry {
                 recv_buffer_effective: 0,
                 pending_drops_total: 0,
                 pending_stalls_total: 0,
+                stream_kbps: 0,
                 fcc: if p.phase >= 2 { "unicast" } else { "requesting" },
             });
         }
@@ -2272,7 +2388,15 @@ impl ChannelRegistry {
                 frames_sent: 0,
                 frames_deferred: 0,
                 frames_dropped: 0,
-                catchup_cooldown_until: None,
+                live_track: false,
+                last_skip_at: None,
+                live_skips: 0,
+                win_prev_frames_sent: 0,
+                client_fps: 0,
+                client_kbps: 0,
+                deficit_windows: 0,
+                grace_prev_frames_sent: 0,
+                slow_windows: 0,
             });
             if direct {
                 info!(
@@ -2620,6 +2744,11 @@ fn channel_rx_loop_inner(channel: &Arc<Channel>) {
     let mut diag_pending_drops: u64 = 0;
     let mut diag_lost: u64 = 0;
     let mut diag_recycled: u64 = 0;
+    // Last diagnostics sample of the channel's own counters: the delta over a
+    // window is the *measured* stream rate (frames and payload bytes), which the
+    // per-client verdict compares against what that client actually takes.
+    let mut win_prev_packets: u64 = 0;
+    let mut win_prev_bytes: u64 = 0;
     // Orphan-guard bookkeeping: when this channel was last observed `Active`
     // with zero subscribers (see the lifecycle check below). Re-armed as soon
     // as the channel is seen Active with viewers again.
@@ -3018,11 +3147,69 @@ fn channel_rx_loop_inner(channel: &Arc<Channel>) {
                 if now >= diag_deadline {
                     let lost = reorder.lost.saturating_sub(diag_lost);
                     let recycled = reorder.recycled.saturating_sub(diag_recycled);
+                    // A full client socket shows up twice: as a fast-path
+                    // deferral (counted per frame) and as a backlog drain that had
+                    // to wait (`pending_stalls`, counted per attempt). The field is
+                    // about *the socket being full*, so both belong in it.
+                    // Reporting only the first is why the field once read
+                    // `send_backpressure 0` while the watchdog skipped 1800 frames
+                    // every 10 s.
+                    diag_backpressure = diag_backpressure.saturating_add(pending_stalls_batch);
+
+                    // Measured stream rate vs each client's measured drain rate.
+                    // This is the engine's own answer to "why is content being
+                    // dropped": when a client takes less than the stream delivers,
+                    // no amount of engine-side queueing helps — the client's path
+                    // (or its decoder) is the limit, and the only remaining choice
+                    // is *how* the excess is dropped. Published in `/api/diag` and,
+                    // after a sustained deficit, stated once in the log.
+                    let win_frames = st.packets_total.saturating_sub(win_prev_packets);
+                    let win_bytes = st.bytes_total.saturating_sub(win_prev_bytes);
+                    win_prev_packets = st.packets_total;
+                    win_prev_bytes = st.bytes_total;
+                    let avg_frame = if win_frames > 0 {
+                        win_bytes as f64 / win_frames as f64
+                    } else {
+                        0.0
+                    };
+                    let stream_kbps =
+                        (win_bytes as f64 * 8.0 / DIAG_INTERVAL.as_secs_f64() / 1000.0).round() as u32;
+                    st.stream_kbps = stream_kbps;
+                    let behind_below = stream_kbps.saturating_mul(90) / 100;
+                    for sub in st.subscribers.iter_mut() {
+                        let sent = sub.frames_sent;
+                        let dframes = sent.saturating_sub(sub.win_prev_frames_sent);
+                        sub.win_prev_frames_sent = sent;
+                        sub.client_fps =
+                            (dframes as f64 / DIAG_INTERVAL.as_secs_f64()).round() as u32;
+                        sub.client_kbps =
+                            (sub.client_fps as f64 * avg_frame * 8.0 / 1000.0).round() as u32;
+                        if stream_kbps > 0 && sub.client_kbps < behind_below {
+                            sub.deficit_windows = sub.deficit_windows.saturating_add(1);
+                            if sub.deficit_windows == DEFICIT_WINDOWS_TO_WARN {
+                                warn!(
+                                    "channel {}:{} client {} cannot keep up: the stream delivers \
+                                     {:.2} Mbps but this client takes only {:.2} Mbps ({:.0}% of it) \
+                                     — the deficit cannot be queued away, the engine can only drop \
+                                     it in live-edge skips; raise this client's link/CPU or use a \
+                                     lower-bitrate source for this channel",
+                                    key.mcast_ip,
+                                    key.port,
+                                    sub.peer,
+                                    stream_kbps as f64 / 1000.0,
+                                    sub.client_kbps as f64 / 1000.0,
+                                    sub.client_kbps as f64 * 100.0 / stream_kbps as f64
+                                );
+                            }
+                        } else {
+                            sub.deficit_windows = 0;
+                        }
+                    }
                     if diag_recv > 0 && (lost > 0 || diag_backpressure > 0 || diag_pending_drops > 0 || recycled > 0)
                     {
                         warn!(
-                            "channel {}:{} last {} s: received {} frames, client took {} — \
-                             recv_loss {} (reorder window gaps: kernel/network drops), \
+                            "channel {}:{} last {} s: received {} frames ({:.2} Mbps), client took \
+                             {} — recv_loss {} (reorder window gaps: kernel/network drops), \
                              slot_recycles {}, send_backpressure {} (client socket full; frames \
                              queued, not lost), backlog_drops {} (engine discarded: a client \
                              stayed too far behind)",
@@ -3030,6 +3217,7 @@ fn channel_rx_loop_inner(channel: &Arc<Channel>) {
                             key.port,
                             DIAG_INTERVAL.as_secs(),
                             diag_recv,
+                            stream_kbps as f64 / 1000.0,
                             diag_sent,
                             lost,
                             recycled,
@@ -3350,41 +3538,109 @@ fn channel_rx_loop_inner(channel: &Arc<Channel>) {
                             .saturating_add(sub.pending_dropped - pending_before);
                         pending_stalls_batch = pending_stalls_batch
                             .saturating_add(sub.pending_stalls - stalls_before);
-                        // Catch-up watchdog (see [`CATCHUP_GRACE`], [`CATCHUP_COOLDOWN`]):
-                        // when the burst stops short of the live edge (this
-                        // operator: always), the handover has ~1000 frames to make
-                        // up, and a player that cannot hold that never drains it —
-                        // the queue grows to its ceiling and the picture stalls. A
-                        // client that shows no progress within the grace window is
-                        // fast-forwarded to the live edge **once**; the cooldown
-                        // then keeps the engine from turning one discontinuity into
-                        // a slideshow of them.
+                        // Two phases for a client that is behind. Phase 1 only
+                        // *classifies* it: a client that cannot clear 3/4 of a
+                        // hand-over backlog within [`CATCHUP_GRACE`] is switched to
+                        // live-edge tracking. Phase 2 keeps such a client's backlog
+                        // between [`LIVE_TARGET_FRAMES`] and
+                        // [`LIVE_HIGH_WATER_FRAMES`] for the rest of the session.
+                        //
+                        // This replaced "one big jump per 10 s cooldown". With a
+                        // permanent deficit (the field: a ~10 Mbps channel over a
+                        // ~7 Mbps client path) the backlog grew for the whole
+                        // cooldown and then lost ~1.6 s of picture at once. The
+                        // total skipped content is the same — the deficit fixes it —
+                        // but it now leaves in short, decodable hops, and the
+                        // client's latency stays low instead of oscillating between
+                        // ~0.5 s and ~2.6 s behind live.
                         if sub.pending.is_empty() {
                             sub.pending_since = None;
                             sub.pending_peak = 0;
-                            sub.catchup_cooldown_until = None;
                         } else {
                             if sub.pending.len() > sub.pending_peak {
                                 sub.pending_peak = sub.pending.len();
                             }
                             let since = *sub.pending_since.get_or_insert(now);
-                            let cooling = sub
-                                .catchup_cooldown_until
-                                .map(|t| now < t)
-                                .unwrap_or(false);
-                            // A direct subscriber whose HTTP response is not on
-                            // the wire yet cannot take **any** frame — that is not
-                            // a client that failed to keep up, so it must not be
-                            // fast-forwarded (it would lose the very beginning of
-                            // the stream, PSI included).
+                            // A direct subscriber whose HTTP response is not on the
+                            // wire yet cannot take **any** frame — that is not a
+                            // client that failed to keep up, so it must not be
+                            // skipped past (it would lose the very beginning of the
+                            // stream, PSI included).
                             let writable = sub.direct_ready || !sub.direct;
-                            if writable && !cooling && now.duration_since(since) >= CATCHUP_GRACE {
-                                let draining = sub.pending.len() * CATCHUP_PROGRESS_DEN
+
+                            // Phase 1 — classify (runs until it latches).
+                            //
+                            // The distinction that matters: a client that is
+                            // **reading** yet still cannot clear a quarter of its
+                            // backlog peak is structurally too slow and will never
+                            // catch up (the field case: a ~7 Mbps client path for a
+                            // ~10 Mbps channel). A client that is **not reading at
+                            // all** is merely stalled — a player priming its buffer,
+                            // a WiFi gap — and must *not* be skipped past: it will
+                            // drain the backlog itself once it resumes, so it is
+                            // given the benefit of the doubt and bounded only by
+                            // `PENDING_FRAMES_MAX`. Classifying a stalled client is
+                            // what turned "one short stall" into lost content in the
+                            // e2e `deep` shape.
+                            if writable && !sub.live_track && now.duration_since(since) >= CATCHUP_GRACE
+                            {
+                                let progressed = sub.pending.len() * CATCHUP_PROGRESS_DEN
                                     < sub.pending_peak * CATCHUP_PROGRESS_NUM;
-                                if !draining {
+                                let reading = sub.frames_sent > sub.grace_prev_frames_sent;
+                                if progressed || !reading {
+                                    // Catching up, or simply not reading: not a
+                                    // verdict. A just-resumed client needs a full
+                                    // window to show progress, hence the reset.
+                                    sub.slow_windows = 0;
+                                } else {
+                                    sub.slow_windows = sub.slow_windows.saturating_add(1);
+                                    if sub.slow_windows >= GRACE_WINDOWS_TO_CLASSIFY {
+                                        sub.live_track = true;
+                                        warn!(
+                                            "subscriber #{}: client is reading but cannot drain the \
+                                             hand-over backlog ({} frames left of a {} peak after {} \
+                                             windows of {} ms, sent {} frames so far) — switching it \
+                                             to live-edge tracking: the backlog stays near {} frames \
+                                             from now on and the excess is skipped on decodable \
+                                             frames only",
+                                            sub.id,
+                                            sub.pending.len(),
+                                            sub.pending_peak,
+                                            sub.slow_windows,
+                                            CATCHUP_GRACE.as_millis(),
+                                            sub.frames_sent,
+                                            LIVE_TARGET_FRAMES
+                                        );
+                                    }
+                                }
+                                sub.pending_since = Some(now);
+                                sub.pending_peak = sub.pending.len();
+                                sub.grace_prev_frames_sent = sub.frames_sent;
+                            }
+
+                            // Phase 2 — keep a permanently-behind client near live.
+                            if writable && sub.live_track && sub.pending.len() > LIVE_HIGH_WATER_FRAMES {
+                                let throttled = sub
+                                    .last_skip_at
+                                    .map(|t| now.duration_since(t) < LIVE_SKIP_MIN_INTERVAL)
+                                    .unwrap_or(false);
+                                if !throttled {
                                     sub.pending.make_contiguous();
-                                    let cut = catchup_cut(sub.pending.as_slices().0, HANDOVER_CATCHUP_KEEP);
-                                    if cut > 0 {
+                                    let cut = live_skip_len(
+                                        sub.pending.as_slices().0,
+                                        LIVE_TARGET_FRAMES,
+                                        LIVE_SKIP_RA_SEARCH,
+                                    );
+                                    // Rate-limit the **attempt**, not just the success:
+                                    // when no decodable frame is in range the scan
+                                    // would otherwise run again on every received
+                                    // frame (~836/s), walking up to
+                                    // `LIVE_SKIP_RA_SEARCH` frames each time — real
+                                    // CPU on a router, for a result that cannot change
+                                    // until more frames arrive.
+                                    sub.last_skip_at = Some(now);
+                                    if let Some(cut) = cut {
+                                        let behind = sub.pending.len();
                                         let first_seq = sub.pending.front().map(|(s, _)| s.seq);
                                         let ms = cut as u64 * 1000 / 1100;
                                         for _ in 0..cut {
@@ -3394,28 +3650,26 @@ fn channel_rx_loop_inner(channel: &Arc<Channel>) {
                                         }
                                         pending_dropped_batch =
                                             pending_dropped_batch.saturating_add(cut as u64);
-                                        warn!(
-                                            "subscriber #{}: client did not absorb the catch-up \
-                                             ({} frames left of a {} peak within {} ms, sent {} \
-                                             frames so far) — jumping to the live edge once: skipped \
-                                             {} frames (≈{} ms, from seq {:?}), keeping {}; the next \
-                                             jump is at least {} s away",
-                                            sub.id,
-                                            sub.pending.len(),
-                                            sub.pending_peak,
-                                            CATCHUP_GRACE.as_millis(),
-                                            sub.frames_sent,
-                                            cut,
-                                            ms,
-                                            first_seq,
-                                            sub.pending.len(),
-                                            CATCHUP_COOLDOWN.as_secs()
-                                        );
-                                        sub.catchup_cooldown_until = Some(now + CATCHUP_COOLDOWN);
+                                        sub.live_skips = sub.live_skips.saturating_add(1);
+                                        // First few skips, then every 20th: a client
+                                        // that is permanently behind skips for hours,
+                                        // and one line per skip would drown the log.
+                                        if sub.live_skips <= 3 || sub.live_skips % 20 == 0 {
+                                            info!(
+                                                "subscriber #{}: live-edge skip #{} — client was {} \
+                                                 frames behind live, skipped {} frames (≈{} ms, from \
+                                                 seq {:?}) onto a decodable frame, keeping {}",
+                                                sub.id,
+                                                sub.live_skips,
+                                                behind,
+                                                cut,
+                                                ms,
+                                                first_seq,
+                                                sub.pending.len()
+                                            );
+                                        }
                                     }
                                 }
-                                sub.pending_since = Some(now);
-                                sub.pending_peak = sub.pending.len();
                             }
                         }
                         continue;
@@ -3609,6 +3863,7 @@ impl Channel {
                 recv_buffer_effective: 0,
                 pending_drops_total: 0,
                 pending_stalls_total: 0,
+                stream_kbps: 0,
                 fcc_phase: 0,
             }),
             state_cond: Condvar::new(),
@@ -3984,6 +4239,7 @@ mod tests {
             recv_buffer_effective: 0,
             pending_drops_total: 0,
             pending_stalls_total: 0,
+            stream_kbps: 0,
             fcc_phase: 0,
         }
     }
@@ -4596,8 +4852,97 @@ mod tests {
             frames_sent: 0,
             frames_deferred: 0,
             frames_dropped: 0,
-            catchup_cooldown_until: None,
+            live_track: false,
+            last_skip_at: None,
+            live_skips: 0,
+            win_prev_frames_sent: 0,
+            client_fps: 0,
+            client_kbps: 0,
+            deficit_windows: 0,
+            grace_prev_frames_sent: 0,
+            slow_windows: 0,
         }
+    }
+
+    /// A frame that does (or does not) start a decodable unit, as far as
+    /// [`has_random_access`] is concerned: one 188-byte TS packet with the
+    /// adaptation-field `random_access_indicator` set when `key` is true.
+    fn ts_frame(key: bool, fill: u8) -> Vec<u8> {
+        let mut pkt = vec![fill; TS_PACKET_SIZE];
+        pkt[0] = TS_SYNC_BYTE;
+        // adaptation field only (afc = 2) with a 1-byte adaptation field whose
+        // flags byte carries random_access_indicator (0x40).
+        pkt[3] = 0x20;
+        pkt[4] = 1;
+        pkt[5] = if key { 0x40 } else { 0x00 };
+        pkt
+    }
+
+    fn backlog(pattern: &[bool]) -> Vec<(RtpStamp, Vec<u8>)> {
+        pattern
+            .iter()
+            .enumerate()
+            .map(|(i, &key)| {
+                (
+                    RtpStamp { seq: i as u16, ts: i as u32 * 3600 },
+                    ts_frame(key, (i % 251) as u8),
+                )
+            })
+            .collect()
+    }
+
+    /// The live-edge policy must never hand the decoder a mid-GOP start: the cut
+    /// point is the first **decodable** frame at or after the point that keeps
+    /// `target` frames.
+    #[test]
+    fn live_skip_lands_on_a_decodable_frame() {
+        // 1000 frames, key-frames every 250 (a 1 s GOP at ~250 fps here).
+        let pattern: Vec<bool> = (0..1000).map(|i| i % 250 == 0).collect();
+        let frames = backlog(&pattern);
+        let cut = live_skip_len(&frames, LIVE_TARGET_FRAMES, LIVE_SKIP_RA_SEARCH)
+            .expect("a key-frame exists inside the search window");
+        assert!(pattern[cut], "the restart frame must be decodable (got {cut})");
+        assert!(cut >= frames.len() - LIVE_TARGET_FRAMES, "never keep more than the target");
+        let kept = frames.len() - cut;
+        assert!(kept <= LIVE_TARGET_FRAMES + 250, "kept {kept} should stay near the target");
+    }
+
+    /// No decodable frame in range → **postpone** the skip instead of cutting
+    /// mid-GOP (a mid-GOP cut costs the decoder up to a full GOP of corruption).
+    #[test]
+    fn live_skip_waits_when_no_decodable_frame_is_in_range() {
+        let all_p = backlog(&vec![false; 1000]);
+        assert_eq!(live_skip_len(&all_p, LIVE_TARGET_FRAMES, LIVE_SKIP_RA_SEARCH), None);
+        // …and the search window is what bounds it: with one key-frame far beyond
+        // the budget the skip is still postponed…
+        let mut far = vec![false; 1000];
+        far[999] = true;
+        assert_eq!(live_skip_len(&backlog(&far), LIVE_TARGET_FRAMES, 100), None);
+        // …but it is found once the budget covers the distance.
+        assert_eq!(live_skip_len(&backlog(&far), LIVE_TARGET_FRAMES, LIVE_SKIP_RA_SEARCH), Some(999));
+    }
+
+    /// A backlog at or below the target needs no skip at all.
+    #[test]
+    fn live_skip_does_nothing_without_a_backlog() {
+        let frames = backlog(&vec![true; 10]);
+        assert_eq!(live_skip_len(&frames, LIVE_TARGET_FRAMES, LIVE_SKIP_RA_SEARCH), None);
+    }
+
+    /// The policy is "bounded backlog, small hops": the high-water mark must be a
+    /// real backlog (well above the target) so that an occasional jitter burst is
+    /// absorbed without skipping anything.
+    #[test]
+    fn live_edge_policy_constants_are_ordered() {
+        assert!(
+            LIVE_TARGET_FRAMES < LIVE_HIGH_WATER_FRAMES,
+            "the target must sit below the high-water mark"
+        );
+        assert!(
+            LIVE_SKIP_RA_SEARCH >= LIVE_HIGH_WATER_FRAMES,
+            "the key-frame search must at least cover the backlog it is called with"
+        );
+        assert!(LIVE_SKIP_MIN_INTERVAL.as_millis() >= 100, "thrash guard must be meaningful");
     }
 
     /// A TCP-like socketpair with a deliberately tiny pair of buffers.

@@ -244,6 +244,16 @@
         (s.pending_frames ? " · 待发 " + s.pending_frames + " 帧" : "") +
         (s.frames_sent != null ? " · 已发 " + s.frames_sent + " 帧" : "") +
         (s.pending_drops ? " · 丢弃 " + s.pending_drops + " 帧" : "") +
+        // Measured client throughput vs the stream's own rate: a client below it
+        // cannot be served without dropping content (the engine then drops in
+        // short, I-frame aligned live-edge skips — `微跳`). This is the difference
+        // between "my line is losing packets" and "this client cannot take the
+        // channel", visible without reading the log.
+        (s.client_kbps > 0
+          ? " · 链路 " + fmtRate(s.client_kbps) + (ch.stream_kbps ? "/" + fmtRate(ch.stream_kbps) : "") +
+            (s.behind ? ' <span class="badge b-red">跟不上</span>' : "")
+          : "") +
+        (s.live_skips ? " · 微跳 " + s.live_skips + " 次" : "") +
         ' <button class="kickOne" type="button" data-ip="' + esc(ch.multicast_ip) +
         '" data-port="' + esc(String(ch.port)) + '" data-peer="' + esc(s.peer) +
         '" style="margin-left:6px;padding:1px 8px;font-size:11px;color:#fecaca;background:#7f1d1d;border:1px solid #991b1b;border-radius:6px;cursor:pointer">断开</button></div>';

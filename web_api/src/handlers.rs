@@ -335,6 +335,13 @@ pub(crate) async fn build_diag(state: &Arc<AppState>) -> Value {
                 // problem, never the network's. Distinguishes "my player is too
                 // slow" from "the line is losing packets" without guessing.
                 "pending_drops_total": c.pending_drops_total,
+                // The measured rate of this channel's stream (kbit/s). Compare it
+                // with each subscriber's `client_kbps`: a client below it cannot be
+                // served without dropping content, and the engine's only choice is
+                // *how* to drop (it does so in short, I-frame aligned live-edge
+                // skips). This is what turns "why are frames dropping?" into one
+                // number instead of a log dig.
+                "stream_kbps": c.stream_kbps,
                 // Backpressure events: the client's socket was full when a frame
                 // was due. Non-zero with `pending_drops_total == 0` means the
                 // player stalled and the engine absorbed it without losing a
@@ -379,6 +386,15 @@ pub(crate) async fn build_diag(state: &Arc<AppState>) -> Value {
                             // / `frames_dropped` mean the picture lost frames.
                             "frames_deferred": s.frames_deferred,
                             "frames_dropped": s.frames_dropped,
+                            // What this client actually takes (kbit/s) vs the
+                            // channel's `stream_kbps`. `behind` is a *sustained*
+                            // shortfall (link or CPU), not a hiccup; `live_skips`
+                            // counts the short decodable hops the engine used to
+                            // keep it near the live edge.
+                            "client_kbps": s.client_kbps,
+                            "behind": s.behind,
+                            "live_skips": s.live_skips,
+                            "live_track": s.live_track,
                             "handover_held_drops": s.handover_held_drops,
                             "handover_released": s.handover_released,
                             "handover_armed": s.handover_armed,

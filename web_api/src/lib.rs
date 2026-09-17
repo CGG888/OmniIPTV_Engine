@@ -5,6 +5,14 @@
 //! - WebSocket for real-time monitoring
 //! - M3U and XMLTV export
 
+// The `/api/diag` payload is built as one `serde_json::json!` literal and has
+// grown to the point where the macro's default expansion depth (128) is not
+// enough — adding a single field aborted the build with
+// "recursion limit reached while expanding `json_internal!`". Raising the limit
+// for the whole crate is the small, local fix; splitting the literal into a
+// struct with `Serialize` would be the bigger refactor.
+#![recursion_limit = "256"]
+
 pub mod routes;
 pub mod handlers;
 pub mod epg_admin;
