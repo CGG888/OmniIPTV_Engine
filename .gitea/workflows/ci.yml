@@ -18,9 +18,12 @@
 #     without dependencies"). Hence no gate job and no workflow_call here.
 #   - `concurrency`, `timeout-minutes`, `continue-on-error`, `permissions` and
 #     `run-name` are accepted but ignored.
-#   - `runs-on` must be a plain label. The runner must register
-#     `ubuntu-latest:docker://catthehacker/ubuntu:act-22.04`; the default label
-#     image (node:16-bullseye) has no C toolchain and `cargo check` would fail.
+#   - `runs-on` must be a plain label, and the runner has to map `ubuntu-latest`
+#     to an image WITH a C toolchain (gcc / make / pkg-config). Recommended:
+#     `ubuntu-latest:docker://gitea/runner-images:ubuntu-latest` (Gitea's own
+#     image, based on catthehacker/ubuntu:act-24.04) or
+#     `ubuntu-latest:docker://catthehacker/ubuntu:act-22.04`. The default label
+#     image (node:16-bullseye) has no toolchain and `cargo check` would fail.
 #   - The built-in job token is exposed as GITEA_TOKEN, not GITHUB_TOKEN. This
 #     workflow does not need it.
 #
