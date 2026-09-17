@@ -63,6 +63,15 @@ jobs:
   check:
     name: cargo check (workspace)
     runs-on: ubuntu-latest
+    env:
+      # Persisted by the runner's container volumes (see 开发参考.md): the
+      # toolchain, the crate registry and the compiled artifacts survive across
+      # jobs, so only changed crates are rebuilt. Falls back to an ordinary
+      # in-container directory when the volume is absent.
+      CARGO_TARGET_DIR: /cache-target
+      CARGO_NET_RETRY: '10'
+      CARGO_HTTP_TIMEOUT: '120'
+      CARGO_HTTP_MULTIPLEXING: 'false'
     steps:
       # github.com is unreachable from this runner, so actions/checkout cannot be
       # fetched. Clone from our own Gitea with the built-in job token instead.
@@ -97,10 +106,6 @@ jobs:
       #   - a global url.insteadOf is installed too, so every later `git` call in
       #     this job that targets github.com is transparently proxied.
       - name: Install Rust 1.98.1 (installer via gh-proxy, toolchain via mirror)
-        env:
-          CARGO_NET_RETRY: '10'
-          CARGO_HTTP_TIMEOUT: '120'
-          CARGO_HTTP_MULTIPLEXING: 'false'
         run: |
           set -eu
           proxy=https://v4.gh-proxy.org
@@ -154,6 +159,11 @@ jobs:
   test:
     name: cargo test (workspace)
     runs-on: ubuntu-latest
+    env:
+      CARGO_TARGET_DIR: /cache-target
+      CARGO_NET_RETRY: '10'
+      CARGO_HTTP_TIMEOUT: '120'
+      CARGO_HTTP_MULTIPLEXING: 'false'
     steps:
       - name: Checkout (from this Gitea instance)
         env:
