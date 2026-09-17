@@ -14,6 +14,15 @@
 # 技术方案：cargo-zigbuild (zig 作为交叉链接器) + rustup musl 目标，
 #   产物为纯静态二进制（statically linked），OpenWrt 上无需任何依赖。
 #
+# Runner（2026-09-18 起）：全部 job 跑在自托管 `debian-170`
+#   （标签 self-hosted, linux, x64, omni-170；标签匹配大小写不敏感）。三点注意：
+#   - **单台 runner 一次只跑一个 job** ⇒ gate → resolve → build(矩阵) → bloat → release
+#     会串行执行，整体墙钟时间比托管 runner 的并行更长；
+#   - bloat job 需要 musl 交叉编译器：在 debian-170 上已按 root 预装
+#     （`apt-get install -y musl-tools` + `ln -sf "$(command -v musl-gcc)" /usr/local/bin/x86_64-linux-musl-gcc`），
+#     因此自托管上该步骤**不需要 sudo**；托管 runner 上仍会经 sudo 兜底；
+#   - 要切回托管：把各 job 的 runs-on 改回 `ubuntu-latest`（自托管离线时 job 只会排队，不会回落）。
+#
 # 为什么没有 mips/mipsel/mips64：
 #   Rust stable 已不再为 MIPS 目标分发预编译 std（rustup target add
 #   已不提供），需要这些老架构时请改用 OpenWrt SDK + packaging/openwrt/
@@ -84,7 +93,7 @@ jobs:
   # -------------------------------------------------------------------------
   resolve:
     name: Resolve matrix
-    runs-on: ubuntu-latest
+    runs-on: [self-hosted, linux, x64, omni-170]
     outputs:
       matrix: ${{ steps.select.outputs.matrix }}
       version: ${{ steps.select.outputs.version }}
@@ -156,7 +165,7 @@ jobs:
   # -------------------------------------------------------------------------
   build:
     name: build ${{ matrix.label }}
-    runs-on: ubuntu-latest
+    runs-on: [self-hosted, linux, x64, omni-170]
     needs: [gate, resolve]
     if: ${{ needs.resolve.outputs.matrix != '[]' && needs.resolve.outputs.matrix != '' }}
     timeout-minutes: 180
@@ -273,7 +282,7 @@ jobs:
   build-mipsel:
     name: build mipsel (ramips/mt7621)
     needs: [gate, resolve]
-    runs-on: ubuntu-latest
+    runs-on: [self-hosted, linux, x64, omni-170]
     timeout-minutes: 120
     env:
       TRIPLE: mipsel-unknown-linux-musl
@@ -399,7 +408,7 @@ jobs:
   # -------------------------------------------------------------------------
   bloat:
     name: size attribution (cargo bloat)
-    runs-on: ubuntu-latest
+    runs-on: [self-hosted, linux, x64, omni-170]
     needs: [gate, resolve]
     if: ${{ needs.resolve.outputs.matrix != '[]' && needs.resolve.outputs.matrix != '' }}
     timeout-minutes: 120
@@ -441,10 +450,22 @@ jobs:
         # zig-based cross linker used by the build job is not in play here and
         # the C dependencies need a real musl compiler — without it ring aborts
         # with `failed to find tool "x86_64-linux-musl-gcc"`.
+        #
+        # Self-hosted friendly (debian-170): `musl-tools` and the
+        # /usr/local/bin/x86_64-linux-musl-gcc shim are pre-installed as root, so
+        # this step needs no sudo there. A fresh GitHub-hosted runner still has
+        # passwordless sudo, so the apt fallback below covers both.
         run: |
-          sudo apt-get update -qq
-          sudo apt-get install -y -qq musl-tools
-          sudo ln -sf "$(command -v musl-gcc)" /usr/local/bin/x86_64-linux-musl-gcc
+          set -e
+          if command -v x86_64-linux-musl-gcc >/dev/null 2>&1; then
+            echo "already available: $(command -v x86_64-linux-musl-gcc)"
+          else
+            if ! command -v musl-gcc >/dev/null 2>&1; then
+              sudo apt-get update -qq
+              sudo apt-get install -y -qq musl-tools
+            fi
+            sudo ln -sf "$(command -v musl-gcc)" /usr/local/bin/x86_64-linux-musl-gcc
+          fi
           x86_64-linux-musl-gcc --version | head -1
 
       - name: Attribution report
@@ -500,7 +521,7 @@ jobs:
   # -------------------------------------------------------------------------
   release:
     name: Publish GitHub Release
-    runs-on: ubuntu-latest
+    runs-on: [self-hosted, linux, x64, omni-170]
     needs: [resolve, build]
     if: ${{ success() && needs.resolve.outputs.release == 'true' }}
     steps:

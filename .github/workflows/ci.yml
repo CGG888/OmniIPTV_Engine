@@ -9,9 +9,12 @@
 #     （见 AGENTS §0.1 / §7）。
 #   - 保留 workflow_dispatch 仅供人工单独跑一次门禁（不产出任何发布物）。
 #
-# 快速编译门禁：在 Ubuntu (Linux) runner 上对 workspace 做 cargo check。
-#   - 本仓库包含 Linux-only 代码 (nix/splice/IGMP)，Windows 无法编译，
-#     因此这里必须使用 ubuntu-latest。
+# 快速编译门禁：在 Linux runner 上对 workspace 做 cargo check。
+#   - 本仓库包含 Linux-only 代码 (nix/splice/IGMP)，Windows 无法编译。
+#   - runner（2026-09-18 起）：自托管 `debian-170`
+#     （标签 self-hosted, linux, x64, omni-170；GitHub 的标签匹配**大小写不敏感**）。
+#     要临时切回托管 runner：把下面两个 job 的 runs-on 改回 `ubuntu-latest`。
+#     注意 `runs-on` 指向自托管时不会回落 —— runner 离线则 job 一直排队。
 #   - 注意：仓库代码尚未 rustfmt 对齐，所以本流程故意不跑 cargo fmt 门禁。
 #   - Cargo.lock 已同步入库，故 check 传 --locked：lock 与 manifest 不一致时
 #     立即失败（而不是静默重新解析依赖 —— 那会让二进制体积不可复现）。
@@ -41,7 +44,7 @@ concurrency:
 jobs:
   check:
     name: cargo check (workspace)
-    runs-on: ubuntu-latest
+    runs-on: [self-hosted, linux, x64, omni-170]
     timeout-minutes: 60
     steps:
       - name: Checkout
@@ -63,7 +66,7 @@ jobs:
   # 与既有用例都有回归价值。
   test:
     name: cargo test (workspace)
-    runs-on: ubuntu-latest
+    runs-on: [self-hosted, linux, x64, omni-170]
     timeout-minutes: 60
     steps:
       - name: Checkout
