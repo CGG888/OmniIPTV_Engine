@@ -5,8 +5,10 @@
 #       静态二进制，并打包成 tar.gz。
 #
 # 触发方式（2026-09-12 起：**只有发版才运行**）：
-#   - push `v*` tag  ：发版。先跑 CI 门禁（check + test），再交叉编译并创建
-#                     GitHub Release；
+#   - push `v*` tag  ：发版。直接交叉编译并创建 GitHub Release
+#                     （2026-09-18 起**不在发版链路里跑 CI 门禁**：原 `gate` job
+#                       复用 ci.yml 的 cargo check + cargo test，已按用户要求移除；
+#                       编译门禁改由本地 WSL 代理负责，见 AGENTS §0.1/§6/§7）；
 #   - workflow_dispatch（手动发版）：同上，可选架构组合。
 #   - push main / PR：**不再触发**（省 Actions 额度）。日常编译门禁由本地
 #     WSL 代理负责：`node tools/dsh-wsl-agent/agent/wsl-agent.mjs … --auto`（见 AGENTS §0.1/§7）。
@@ -16,7 +18,7 @@
 #
 # Runner（2026-09-18 起）：全部 job 跑在自托管 `debian-170`
 #   （标签 self-hosted, linux, x64, omni-170；标签匹配大小写不敏感）。三点注意：
-#   - **单台 runner 一次只跑一个 job** ⇒ gate → resolve → build(矩阵) → bloat → release
+#   - **单台 runner 一次只跑一个 job** ⇒ resolve → build(矩阵) → bloat → release
 #     会串行执行，整体墙钟时间比托管 runner 的并行更长；
 #   - bloat job 需要 musl 交叉编译器：在 debian-170 上已按 root 预装
 #     （`apt-get install -y musl-tools` + `ln -sf "$(command -v musl-gcc)" /usr/local/bin/x86_64-linux-musl-gcc`），
@@ -79,15 +81,6 @@ env:
   SIZE_BUDGET_BYTES: '12582912'
 
 jobs:
-  # -------------------------------------------------------------------------
-  # gate：发布前门禁 = 复用 ci.yml（cargo check + cargo test）。
-  #   只在发版链路里存在（本流程本身只在 v* tag / 手动发版时运行），
-  #   所以 CI 不再有任何"平时推送就编译"的路径。
-  # -------------------------------------------------------------------------
-  gate:
-    name: Release gate (CI)
-    uses: ./.github/workflows/ci.yml
-
   # -------------------------------------------------------------------------
   # resolve：决定要构建哪些目标、版本号、以及本次是否需要发布 Release
   # -------------------------------------------------------------------------
@@ -166,7 +159,7 @@ jobs:
   build:
     name: build ${{ matrix.label }}
     runs-on: [self-hosted, linux, x64, omni-170]
-    needs: [gate, resolve]
+    needs: [resolve]
     if: ${{ needs.resolve.outputs.matrix != '[]' && needs.resolve.outputs.matrix != '' }}
     timeout-minutes: 180
     strategy:
@@ -281,7 +274,7 @@ jobs:
   # -------------------------------------------------------------------------
   build-mipsel:
     name: build mipsel (ramips/mt7621)
-    needs: [gate, resolve]
+    needs: [resolve]
     runs-on: [self-hosted, linux, x64, omni-170]
     timeout-minutes: 120
     env:
@@ -409,7 +402,7 @@ jobs:
   bloat:
     name: size attribution (cargo bloat)
     runs-on: [self-hosted, linux, x64, omni-170]
-    needs: [gate, resolve]
+    needs: [resolve]
     if: ${{ needs.resolve.outputs.matrix != '[]' && needs.resolve.outputs.matrix != '' }}
     timeout-minutes: 120
     # Diagnostic only: a cargo-bloat/toolchain hiccup must not turn the run red.
