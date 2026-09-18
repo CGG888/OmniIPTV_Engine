@@ -356,6 +356,7 @@ jobs:
           # ld 仍报 "cannot find crt1.o … -lunwind"（OpenWrt 25.12.5 SDK）。
           # 该 SDK 没有 libunwind.a、只有 libgcc_eh.a ⇒ 链接期用 panic=abort 免掉 unwind。
           pick_flags=""
+          pick_raw=""
           select_link_variant() {
             local root="$1"
             local cc="$root/bin/mipsel-openwrt-linux-musl-gcc"
@@ -365,6 +366,7 @@ jobs:
               if "$cc" -static -Os "$@" -o "$RUNNER_TEMP/probe" "$RUNNER_TEMP/probe.c" >/dev/null 2>&1; then
                 echo "C link probe OK: $desc"
                 pick_flags=""
+                pick_raw="$*"
                 local f
                 for f in "$@"; do pick_flags="$pick_flags -C link-arg=$f"; done
                 return 0
@@ -409,20 +411,56 @@ jobs:
 
           # 诊断：运行期文件到底在哪（失败时往上翻这段即可定位）
           echo "--- where the runtime files live ---"
-          for n in crt1.o crti.o crtn.o libc.a libunwind.a libgcc_eh.a; do
+          for n in crt1.o crti.o crtn.o crtbegin.o crtend.o libc.a libunwind.a libgcc_eh.a; do
             printf '%-14s ' "$n"
-            find "$TOOLCHAIN_ROOT" "$S/staging_dir" -maxdepth 4 -name "$n" 2>/dev/null | head -3 | tr '\n' ' '
+            find "$TOOLCHAIN_ROOT" "$S/staging_dir" -name "$n" 2>/dev/null | head -3 | tr '\n' ' '
             echo
           done
+
+          # ------------------------------------------------------------------
+          # ★ 真正的修复：让 rustc 用**绝对路径**传启动文件。
+          #
+          # 实测（run 35319872368）：失败的命令里确实带着我们推导出的
+          # `-B<lib> -L<lib> -B<gcc目录> -L<gcc目录>`，RUSTFLAGS 也生效，但 ld 仍报
+          # `cannot find crt1.o`。原因是 rustc 把 crt1.o/crti.o/crtbegin.o/crtend.o/
+          # crtn.o 以**裸文件名**交给链接器（命令开头就是 "…gcc" "crt1.o" "crti.o" …），
+          # 而 ld 的 -L 只用于搜 -lNAME 库与链接脚本、**不搜裸文件名**（裸名只按当前
+          # 目录找）⇒ 加多少 -B/-L 都没用。C 探针能过是因为那几步的启动文件是 gcc
+          # 自己加的，gcc 会用 -B 去解析。
+          #
+          # 解法：把这些文件放进 rustc 的 self-contained 目录
+          #   $(rustc +nightly --print sysroot)/lib/rustlib/<triple>/lib/self-contained/
+          # 这样 rustc 会传绝对路径；同时补上 libunwind.a（用 SDK 的 libgcc_eh.a，
+          # 提供同一组 _Unwind_* 符号，因为该 SDK 不提供 libunwind.a）。
+          # ------------------------------------------------------------------
+          TRIPLE=mipsel-unknown-linux-musl
+          PLACE="$RUNNER_TEMP/self-contained"
+          rm -rf "$PLACE"; mkdir -p "$PLACE"
+          for n in crt1.o crti.o crtn.o crtbegin.o crtend.o libc.a; do
+            p=$(find "$TOOLCHAIN_ROOT" "$S/staging_dir" -name "$n" 2>/dev/null | head -n1)
+            if [ -n "$p" ]; then cp -f "$p" "$PLACE/$n"; else echo "::warning::$n not found in the SDK"; fi
+          done
+          eh=$(find "$TOOLCHAIN_ROOT" "$S/staging_dir" -name libgcc_eh.a 2>/dev/null | head -n1)
+          [ -n "$eh" ] && cp -f "$eh" "$PLACE/libunwind.a"
+          echo "--- staged self-contained files ---"; ls -l "$PLACE"
+
+          SC="$(rustc +nightly --print sysroot)/lib/rustlib/$TRIPLE/lib/self-contained"
+          mkdir -p "$SC"
+          cp -f "$PLACE"/* "$SC"/ 2>/dev/null || true
+          echo "self-contained dir: $SC"; ls -l "$SC" | head -n 20 || true
 
           {
             echo "STAGING_DIR=$S/staging_dir"
             echo "CC_mipsel_unknown_linux_musl=$TOOLCHAIN_ROOT/bin/mipsel-openwrt-linux-musl-gcc"
             echo "AR_mipsel_unknown_linux_musl=$TOOLCHAIN_ROOT/bin/mipsel-openwrt-linux-musl-ar"
             echo "CARGO_TARGET_MIPSEL_UNKNOWN_LINUX_MUSL_LINKER=$TOOLCHAIN_ROOT/bin/mipsel-openwrt-linux-musl-gcc"
-            echo "RUSTFLAGS=-C target-feature=+crt-static -C panic=abort$pick_flags"
+            # cc crate 的 C 探针（ring / sqlite3-sys 的 build script）也要这些 -B/-L
+            echo "CFLAGS_mipsel_unknown_linux_musl=$pick_raw"
+            # link-self-contained=yes：显式要求 rustc 用 self-contained 目录里的
+            # crt*/libc.a/libunwind.a（没有它，Tier-3 + build-std 会走"裸文件名"那条路）
+            echo "RUSTFLAGS=-C target-feature=+crt-static -C panic=abort -C link-self-contained=yes$pick_flags"
           } >> "$GITHUB_ENV"
-          echo "RUSTFLAGS=-C target-feature=+crt-static -C panic=abort$pick_flags"
+          echo "RUSTFLAGS=-C target-feature=+crt-static -C panic=abort -C link-self-contained=yes$pick_flags"
 
       - name: Build (static musl, std built from source)
         # 根 rust-toolchain.toml 把整个仓库钉在 stable 1.98.1，其优先级高于
