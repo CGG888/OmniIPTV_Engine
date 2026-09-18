@@ -98,8 +98,56 @@ jobs:
       version: ${{ steps.select.outputs.version }}
       release: ${{ steps.select.outputs.release }}
     steps:
-      - name: Checkout
-        uses: actions/checkout@v4
+      - name: Checkout (LAN Gitea mirror first, github.com fallback with retries)
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REF_NAME: ${{ github.ref_name }}
+          SHA: ${{ github.sha }}
+        run: |
+          set -eu
+          # 自托管 runner 到 github.com:443 时通时断（run 35323376839：一次失败要等
+          # 130s × 3 ≈ 7.5 分钟，整个 run 直接死掉；而前一轮同样的 checkout 又是好的）。
+          # 所以：① 先克隆局域网 Gitea 镜像（公开、快、稳）；② 校验 HEAD 是否就是本次
+          # 的目标 commit；③ 不匹配或失败才回落 github.com，并自带 5 次重试 + 短超时。
+          MIRROR='https://git.mtoo.vip:8443/xiaoxiaoxi/OmniIPTV_Engine.git'
+          UPSTREAM="https://github.com/${{ github.repository }}.git"
+          git config --global http.lowSpeedLimit 1000
+          git config --global http.lowSpeedTime 30
+
+          clean_ws() { find . -mindepth 1 -maxdepth 1 -exec rm -rf {} + 2>/dev/null || true; }
+
+          clone_mirror() {
+            clean_ws
+            git clone -q --depth 1 --branch "$REF_NAME" "$MIRROR" . || return 1
+            [ "$(git rev-parse HEAD)" = "$SHA" ]
+          }
+          fetch_upstream() {
+            clean_ws
+            git init -q .
+            git remote add origin "$UPSTREAM"
+            i=1
+            while [ "$i" -le 5 ]; do
+              if git -c "http.extraheader=AUTHORIZATION: bearer $GH_TOKEN" \
+                   fetch -q --depth 1 origin "$SHA"; then
+                git checkout -q FETCH_HEAD
+                return 0
+              fi
+              echo "::warning::github.com fetch attempt $i failed - retrying in 10s"
+              if [ "$i" -lt 5 ]; then sleep 10; fi
+              i=$((i + 1))
+            done
+            return 1
+          }
+
+          if clone_mirror; then
+            echo "checked out from the LAN mirror: $(git rev-parse --short HEAD)"
+          elif fetch_upstream; then
+            echo "checked out from github.com: $(git rev-parse --short HEAD)"
+          else
+            echo "::error::could not check out $SHA from the mirror or github.com"
+            exit 1
+          fi
+          git log --oneline -1
 
       - name: Select targets / version / release flag
         id: select
@@ -176,8 +224,56 @@ jobs:
       TRIPLE: ${{ matrix.triple }}
       LABEL: ${{ matrix.label }}
     steps:
-      - name: Checkout
-        uses: actions/checkout@v4
+      - name: Checkout (LAN Gitea mirror first, github.com fallback with retries)
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REF_NAME: ${{ github.ref_name }}
+          SHA: ${{ github.sha }}
+        run: |
+          set -eu
+          # 自托管 runner 到 github.com:443 时通时断（run 35323376839：一次失败要等
+          # 130s × 3 ≈ 7.5 分钟，整个 run 直接死掉；而前一轮同样的 checkout 又是好的）。
+          # 所以：① 先克隆局域网 Gitea 镜像（公开、快、稳）；② 校验 HEAD 是否就是本次
+          # 的目标 commit；③ 不匹配或失败才回落 github.com，并自带 5 次重试 + 短超时。
+          MIRROR='https://git.mtoo.vip:8443/xiaoxiaoxi/OmniIPTV_Engine.git'
+          UPSTREAM="https://github.com/${{ github.repository }}.git"
+          git config --global http.lowSpeedLimit 1000
+          git config --global http.lowSpeedTime 30
+
+          clean_ws() { find . -mindepth 1 -maxdepth 1 -exec rm -rf {} + 2>/dev/null || true; }
+
+          clone_mirror() {
+            clean_ws
+            git clone -q --depth 1 --branch "$REF_NAME" "$MIRROR" . || return 1
+            [ "$(git rev-parse HEAD)" = "$SHA" ]
+          }
+          fetch_upstream() {
+            clean_ws
+            git init -q .
+            git remote add origin "$UPSTREAM"
+            i=1
+            while [ "$i" -le 5 ]; do
+              if git -c "http.extraheader=AUTHORIZATION: bearer $GH_TOKEN" \
+                   fetch -q --depth 1 origin "$SHA"; then
+                git checkout -q FETCH_HEAD
+                return 0
+              fi
+              echo "::warning::github.com fetch attempt $i failed - retrying in 10s"
+              if [ "$i" -lt 5 ]; then sleep 10; fi
+              i=$((i + 1))
+            done
+            return 1
+          }
+
+          if clone_mirror; then
+            echo "checked out from the LAN mirror: $(git rev-parse --short HEAD)"
+          elif fetch_upstream; then
+            echo "checked out from github.com: $(git rev-parse --short HEAD)"
+          else
+            echo "::error::could not check out $SHA from the mirror or github.com"
+            exit 1
+          fi
+          git log --oneline -1
 
       - name: Install Rust (pinned 1.98.1) + target
         uses: dtolnay/rust-toolchain@master
@@ -287,8 +383,56 @@ jobs:
       TRIPLE: mipsel-unknown-linux-musl
       LABEL: mipsel
     steps:
-      - name: Checkout
-        uses: actions/checkout@v4
+      - name: Checkout (LAN Gitea mirror first, github.com fallback with retries)
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REF_NAME: ${{ github.ref_name }}
+          SHA: ${{ github.sha }}
+        run: |
+          set -eu
+          # 自托管 runner 到 github.com:443 时通时断（run 35323376839：一次失败要等
+          # 130s × 3 ≈ 7.5 分钟，整个 run 直接死掉；而前一轮同样的 checkout 又是好的）。
+          # 所以：① 先克隆局域网 Gitea 镜像（公开、快、稳）；② 校验 HEAD 是否就是本次
+          # 的目标 commit；③ 不匹配或失败才回落 github.com，并自带 5 次重试 + 短超时。
+          MIRROR='https://git.mtoo.vip:8443/xiaoxiaoxi/OmniIPTV_Engine.git'
+          UPSTREAM="https://github.com/${{ github.repository }}.git"
+          git config --global http.lowSpeedLimit 1000
+          git config --global http.lowSpeedTime 30
+
+          clean_ws() { find . -mindepth 1 -maxdepth 1 -exec rm -rf {} + 2>/dev/null || true; }
+
+          clone_mirror() {
+            clean_ws
+            git clone -q --depth 1 --branch "$REF_NAME" "$MIRROR" . || return 1
+            [ "$(git rev-parse HEAD)" = "$SHA" ]
+          }
+          fetch_upstream() {
+            clean_ws
+            git init -q .
+            git remote add origin "$UPSTREAM"
+            i=1
+            while [ "$i" -le 5 ]; do
+              if git -c "http.extraheader=AUTHORIZATION: bearer $GH_TOKEN" \
+                   fetch -q --depth 1 origin "$SHA"; then
+                git checkout -q FETCH_HEAD
+                return 0
+              fi
+              echo "::warning::github.com fetch attempt $i failed - retrying in 10s"
+              if [ "$i" -lt 5 ]; then sleep 10; fi
+              i=$((i + 1))
+            done
+            return 1
+          }
+
+          if clone_mirror; then
+            echo "checked out from the LAN mirror: $(git rev-parse --short HEAD)"
+          elif fetch_upstream; then
+            echo "checked out from github.com: $(git rev-parse --short HEAD)"
+          else
+            echo "::error::could not check out $SHA from the mirror or github.com"
+            exit 1
+          fi
+          git log --oneline -1
 
       # nightly 仅用于该 Tier-3 目标的 std 源码构建。首次跑通后请把 `nightly`
       # 换成日志里的具体版本（nightly-YYYY-MM-DD）以恢复完全可复现。
@@ -537,8 +681,56 @@ jobs:
     env:
       TRIPLE: x86_64-unknown-linux-musl
     steps:
-      - name: Checkout
-        uses: actions/checkout@v4
+      - name: Checkout (LAN Gitea mirror first, github.com fallback with retries)
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REF_NAME: ${{ github.ref_name }}
+          SHA: ${{ github.sha }}
+        run: |
+          set -eu
+          # 自托管 runner 到 github.com:443 时通时断（run 35323376839：一次失败要等
+          # 130s × 3 ≈ 7.5 分钟，整个 run 直接死掉；而前一轮同样的 checkout 又是好的）。
+          # 所以：① 先克隆局域网 Gitea 镜像（公开、快、稳）；② 校验 HEAD 是否就是本次
+          # 的目标 commit；③ 不匹配或失败才回落 github.com，并自带 5 次重试 + 短超时。
+          MIRROR='https://git.mtoo.vip:8443/xiaoxiaoxi/OmniIPTV_Engine.git'
+          UPSTREAM="https://github.com/${{ github.repository }}.git"
+          git config --global http.lowSpeedLimit 1000
+          git config --global http.lowSpeedTime 30
+
+          clean_ws() { find . -mindepth 1 -maxdepth 1 -exec rm -rf {} + 2>/dev/null || true; }
+
+          clone_mirror() {
+            clean_ws
+            git clone -q --depth 1 --branch "$REF_NAME" "$MIRROR" . || return 1
+            [ "$(git rev-parse HEAD)" = "$SHA" ]
+          }
+          fetch_upstream() {
+            clean_ws
+            git init -q .
+            git remote add origin "$UPSTREAM"
+            i=1
+            while [ "$i" -le 5 ]; do
+              if git -c "http.extraheader=AUTHORIZATION: bearer $GH_TOKEN" \
+                   fetch -q --depth 1 origin "$SHA"; then
+                git checkout -q FETCH_HEAD
+                return 0
+              fi
+              echo "::warning::github.com fetch attempt $i failed - retrying in 10s"
+              if [ "$i" -lt 5 ]; then sleep 10; fi
+              i=$((i + 1))
+            done
+            return 1
+          }
+
+          if clone_mirror; then
+            echo "checked out from the LAN mirror: $(git rev-parse --short HEAD)"
+          elif fetch_upstream; then
+            echo "checked out from github.com: $(git rev-parse --short HEAD)"
+          else
+            echo "::error::could not check out $SHA from the mirror or github.com"
+            exit 1
+          fi
+          git log --oneline -1
 
       - name: Install Rust (pinned 1.98.1) + target
         uses: dtolnay/rust-toolchain@master
