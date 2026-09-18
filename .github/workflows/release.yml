@@ -310,31 +310,83 @@ jobs:
           DIR="https://downloads.openwrt.org/releases/${VER}/targets/ramips/mt7621/"
           echo "OpenWrt release: $VER"
           SDK=$(curl -fsSL "$DIR" | grep -o 'openwrt-sdk-[^"]*Linux-x86_64\.tar\.zst' | head -n1)
-          if [ -z "$SDK" ]; then echo "::error::no SDK found at $DIR"; exit 1; fi
+          test -n "$SDK" || { echo "::error::no SDK found at $DIR"; exit 1; }
           echo "SDK: $SDK"
-          curl -fsSL -o "$RUNNER_TEMP/sdk.tar.zst" "${DIR}${SDK}"
-          mkdir -p "$RUNNER_TEMP/sdk"
-          tar --zstd -xf "$RUNNER_TEMP/sdk.tar.zst" -C "$RUNNER_TEMP/sdk" --strip-components=1
-          TOOLCHAIN_BIN=$(echo "$RUNNER_TEMP"/sdk/staging_dir/toolchain-mipsel_24kc_*/bin)
-          test -x "$TOOLCHAIN_BIN/mipsel-openwrt-linux-musl-gcc" \
-            || { echo "::error::gcc not found in $TOOLCHAIN_BIN"; ls -la "$TOOLCHAIN_BIN"; exit 1; }
-          echo "toolchain: $TOOLCHAIN_BIN"
-          # 自检：工具链版本 + crt 起始文件位置（链接失败时一眼可辨）
-          "$TOOLCHAIN_BIN/mipsel-openwrt-linux-musl-gcc" --version | head -n1
-          TOOLCHAIN_ROOT=$(dirname "$TOOLCHAIN_BIN")
-          ls "$TOOLCHAIN_ROOT/lib" | grep -E '^(crt1\.o|crti\.o|crtn\.o|libc\.so|libunwind)' || true
+
+          # SDK 缓存在 _tool 下：_work/_temp 每个 job 都被 runner 清掉、缓存不住，
+          # 而 _tool 会保留 ⇒ 自托管 runner 上可省掉「下载+解压 ≈4 分钟」。
+          S="$RUNNER_TOOL_CACHE/openwrt-sdk/$SDK"
+          ensure_sdk() {
+            if compgen -G "$S/staging_dir/toolchain-mipsel_24kc_*/bin/mipsel-openwrt-linux-musl-gcc" >/dev/null; then
+              echo "SDK cache hit: $S"; return 0
+            fi
+            echo "SDK cache miss - downloading $SDK"
+            rm -rf "$S"; mkdir -p "$S"
+            curl -fsSL -o "$RUNNER_TEMP/sdk.tar.zst" "${DIR}${SDK}"
+            tar --zstd -xf "$RUNNER_TEMP/sdk.tar.zst" -C "$S" --strip-components=1
+            rm -f "$RUNNER_TEMP/sdk.tar.zst"
+          }
+
+          # 链接参数不再靠猜：用 C 探针逐个变体实测，采纳真正能链接的那一组。
+          # 背景（2026-09-18，run 35255653918 / 35262800911）：crt1.o/crti.o/crtn.o
+          # 明明在 <toolchain>/lib 里，且已加 -B<root>/lib 与 --sysroot=<root>，
+          # ld 仍报 "cannot find crt1.o … -lunwind"（OpenWrt 25.12.5 SDK）。
+          # 该 SDK 没有 libunwind.a、只有 libgcc_eh.a ⇒ 链接期用 panic=abort 免掉 unwind。
+          pick_flags=""
+          select_link_variant() {
+            local root="$1"
+            local cc="$root/bin/mipsel-openwrt-linux-musl-gcc"
+            printf 'int main(void){return 0;}\n' > "$RUNNER_TEMP/probe.c"
+            try() {   # $1=描述，其余=额外 CFLAGS
+              local desc="$1"; shift
+              if "$cc" -static -Os "$@" -o "$RUNNER_TEMP/probe" "$RUNNER_TEMP/probe.c" >/dev/null 2>&1; then
+                echo "C link probe OK: $desc"
+                pick_flags=""
+                local f
+                for f in "$@"; do pick_flags="$pick_flags -C link-arg=$f"; done
+                return 0
+              fi
+              echo "C link probe failed: $desc"
+              return 1
+            }
+            if   try "STAGING_DIR only";                                              then return 0
+            elif try "STAGING_DIR + -B<root>/lib" "-B$root/lib";                       then return 0
+            elif try "STAGING_DIR + -B<root>/lib + --sysroot=<root>" \
+                     "-B$root/lib" "--sysroot=$root";                                  then return 0
+            elif try "STAGING_DIR + --sysroot=<root>/mipsel-openwrt-linux-musl" \
+                     "--sysroot=$root/mipsel-openwrt-linux-musl";                      then return 0
+            fi
+            return 1
+          }
+
+          ok=0
+          for attempt in 1 2; do
+            ensure_sdk
+            TOOLCHAIN_ROOT=$(echo "$S"/staging_dir/toolchain-mipsel_24kc_*)
+            export STAGING_DIR="$S/staging_dir"
+            "$TOOLCHAIN_ROOT/bin/mipsel-openwrt-linux-musl-gcc" --version | head -n1
+            if select_link_variant "$TOOLCHAIN_ROOT"; then ok=1; break; fi
+            echo "::warning::all link variants failed with the cached SDK (attempt $attempt) - wiping it and re-downloading"
+            rm -rf "$S"
+          done
+          [ "$ok" -eq 1 ] || { echo "::error::no working link variant for the OpenWrt SDK toolchain"; exit 1; }
+
+          # 诊断：运行期文件到底在哪（失败时往上翻这段即可定位）
+          echo "--- where the runtime files live ---"
+          for n in crt1.o crti.o crtn.o libc.a libunwind.a libgcc_eh.a; do
+            printf '%-14s ' "$n"
+            find "$TOOLCHAIN_ROOT" "$S/staging_dir" -maxdepth 4 -name "$n" 2>/dev/null | head -3 | tr '\n' ' '
+            echo
+          done
+
           {
-            # OpenWrt 的交叉工具链被搬出 buildroot 使用时必须给 STAGING_DIR，
-            # 否则 ld 找不到 crt1.o/crti.o/crtn.o/-lunwind（"cannot find crt1.o"）。
-            echo "STAGING_DIR=$RUNNER_TEMP/sdk/staging_dir"
-            echo "CC_mipsel_unknown_linux_musl=$TOOLCHAIN_BIN/mipsel-openwrt-linux-musl-gcc"
-            echo "AR_mipsel_unknown_linux_musl=$TOOLCHAIN_BIN/mipsel-openwrt-linux-musl-ar"
-            echo "CARGO_TARGET_MIPSEL_UNKNOWN_LINUX_MUSL_LINKER=$TOOLCHAIN_BIN/mipsel-openwrt-linux-musl-gcc"
-            # 仅 STAGING_DIR 还不够：让链接器用 -B 搜到 crt*.o、并用 --sysroot 找到
-            # 目标 libc/libunwind（两者都在 toolchain 根目录下）。
-            TOOLCHAIN_ROOT=$(dirname "$TOOLCHAIN_BIN")
-            echo "RUSTFLAGS=-C target-feature=+crt-static -C link-arg=-B$TOOLCHAIN_ROOT/lib -C link-arg=--sysroot=$TOOLCHAIN_ROOT"
+            echo "STAGING_DIR=$S/staging_dir"
+            echo "CC_mipsel_unknown_linux_musl=$TOOLCHAIN_ROOT/bin/mipsel-openwrt-linux-musl-gcc"
+            echo "AR_mipsel_unknown_linux_musl=$TOOLCHAIN_ROOT/bin/mipsel-openwrt-linux-musl-ar"
+            echo "CARGO_TARGET_MIPSEL_UNKNOWN_LINUX_MUSL_LINKER=$TOOLCHAIN_ROOT/bin/mipsel-openwrt-linux-musl-gcc"
+            echo "RUSTFLAGS=-C target-feature=+crt-static -C panic=abort$pick_flags"
           } >> "$GITHUB_ENV"
+          echo "RUSTFLAGS=-C target-feature=+crt-static -C panic=abort$pick_flags"
 
       - name: Build (static musl, std built from source)
         # 根 rust-toolchain.toml 把整个仓库钉在 stable 1.98.1，其优先级高于
