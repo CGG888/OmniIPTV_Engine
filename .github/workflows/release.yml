@@ -77,6 +77,7 @@ env:
   # 让 rustup 走 rsproxy 镜像（与 Gitea 镜像仓库同一个源，实测可用）。
   RUSTUP_DIST_SERVER: https://rsproxy.cn
   RUSTUP_UPDATE_ROOT: https://rsproxy.cn/rustup
+
   # Binary size budget in bytes. The gate below fails the run when exceeded.
   # Baseline measured 2026-09-10 (commit 96ee5c9e): 10,748,456 B = 10.251 MiB.
   # Observed growth rate: ~+178 KB/day, in feature-batch steps.
@@ -98,29 +99,67 @@ jobs:
       version: ${{ steps.select.outputs.version }}
       release: ${{ steps.select.outputs.release }}
     steps:
-      - name: Checkout (LAN Gitea mirror first, github.com fallback with retries)
+      - name: Checkout (LAN mirror -> API tarball -> github.com git)
         env:
           GH_TOKEN: ${{ github.token }}
           REF_NAME: ${{ github.ref_name }}
           SHA: ${{ github.sha }}
         run: |
           set -eu
-          # 自托管 runner 到 github.com:443 时通时断（run 35323376839：一次失败要等
-          # 130s × 3 ≈ 7.5 分钟，整个 run 直接死掉；而前一轮同样的 checkout 又是好的）。
-          # 所以：① 先克隆局域网 Gitea 镜像（公开、快、稳）；② 校验 HEAD 是否就是本次
-          # 的目标 commit；③ 不匹配或失败才回落 github.com，并自带 5 次重试 + 短超时。
+          # 自托管 runner 的三条网络现实（每条都有 run 记录）：
+          #   ① 到 github.com:443 的 **git 协议**（git-upload-pack）时通时断
+          #      （run 35323376839：一次失败要等 130s × 3 ≈ 7.5 分钟，整个 run 直接死掉，
+          #       而前一轮同样的 checkout 又是好的）；
+          #   ② LAN Gitea 镜像是**拉镜像**、会滞后 —— 旧写法要求镜像 HEAD 逐字符等于本次
+          #      SHA，于是**刚推的 commit 必然拿不到**（run 35494791288，2026-09-20 手动
+          #      dispatch：镜像未同步 + github git fetch 连撞 5 次 ⇒
+          #      `could not check out … from the mirror or github.com`，release 直接失败）；
+          #   ③ **api.github.com / codeload（HTTPS 下载）一直是通的** —— runner 每次取
+          #      workflow 定义与 action 包走的就是这条路。
+          # 所以改成三级兜底：镜像（快）→ API tarball（**不走 git 协议**）→ github git（5 次重试）。
           MIRROR='https://git.mtoo.vip:8443/xiaoxiaoxi/OmniIPTV_Engine.git'
           UPSTREAM="https://github.com/${{ github.repository }}.git"
+          TARBALL="https://api.github.com/repos/${{ github.repository }}/tarball/$SHA"
           git config --global http.lowSpeedLimit 1000
           git config --global http.lowSpeedTime 30
 
+          # 版本串（`<pkg>-g<sha>`）与产物命名都要这个 sha；tarball 路径下没有 .git，
+          # 所以三条路径都显式导出，后续步骤优先用它（见 Select targets 一步）。
+          export OMNI_SRC_SHA="$SHA"
+          export OMNI_SRC_SHORT="${SHA:0:7}"
+          echo "OMNI_SRC_SHA=$OMNI_SRC_SHA"     >> "$GITHUB_ENV"
+          echo "OMNI_SRC_SHORT=$OMNI_SRC_SHORT" >> "$GITHUB_ENV"
+
           clean_ws() { find . -mindepth 1 -maxdepth 1 -exec rm -rf {} + 2>/dev/null || true; }
 
+          # ① 局域网 Gitea 镜像：tip 就是本次 commit 时最快；不是就按 sha 取对象
+          #    （镜像已同步但领先/落后时同样可用）。有些服务端会拒绝 unadvertised
+          #    object —— 失败就把活交给下一级，不算错误。
           clone_mirror() {
             clean_ws
-            git clone -q --depth 1 --branch "$REF_NAME" "$MIRROR" . || return 1
-            [ "$(git rev-parse HEAD)" = "$SHA" ]
+            if git clone -q --depth 1 --branch "$REF_NAME" "$MIRROR" . 2>/dev/null \
+               && [ "$(git rev-parse HEAD)" = "$SHA" ]; then
+              return 0
+            fi
+            clean_ws
+            git init -q .
+            git remote add origin "$MIRROR"
+            git fetch -q --depth 1 origin "$SHA" || return 1
+            git checkout -q FETCH_HEAD
           }
+          # ② GitHub API tarball：**完全不依赖 git 协议**（api.github.com → codeload 的
+          #    HTTPS 下载，与 runner 取 action 包同一条路）。代价是没有 .git —— 已由
+          #    OMNI_SRC_* 补上版本信息，仓库内没有别处需要历史。
+          fetch_tarball() {
+            clean_ws
+            curl -sSL --retry 3 --max-time 300 \
+              -H "Authorization: Bearer $GH_TOKEN" \
+              -H "Accept: application/vnd.github+json" \
+              "$TARBALL" -o /tmp/omni-src.tgz || return 1
+            tar -xzf /tmp/omni-src.tgz --strip-components=1 -C . || return 1
+            [ -f Cargo.toml ]
+          }
+          # ③ github.com 的 git fetch（历史路径，保留 5 次重试 + 低速超时）。
           fetch_upstream() {
             clean_ws
             git init -q .
@@ -141,13 +180,15 @@ jobs:
 
           if clone_mirror; then
             echo "checked out from the LAN mirror: $(git rev-parse --short HEAD)"
+          elif fetch_tarball; then
+            echo "checked out from the API tarball: $OMNI_SRC_SHORT (no .git; sha via OMNI_SRC_SHA)"
           elif fetch_upstream; then
             echo "checked out from github.com: $(git rev-parse --short HEAD)"
           else
-            echo "::error::could not check out $SHA from the mirror or github.com"
+            echo "::error::could not check out $SHA from the mirror, the API tarball or github.com"
             exit 1
           fi
-          git log --oneline -1
+          git log --oneline -1 2>/dev/null || echo "(tarball checkout: no git history)"
 
       - name: Select targets / version / release flag
         id: select
@@ -198,7 +239,9 @@ jobs:
             VER="${GITHUB_REF_NAME#v}"
             RELEASE="true"
           else
-            VER="${PKG_VER:-dev}-g$(git rev-parse --short HEAD)"
+            # 版本串取本次 commit 的短 sha：tarball 检出路径没有 .git，所以优先用
+            # 检出步骤导出的 OMNI_SRC_SHORT（三条路径都会导出，见上）。
+            VER="${PKG_VER:-dev}-g${OMNI_SRC_SHORT:-$(git rev-parse --short HEAD)}"
             RELEASE="false"
           fi
 
@@ -224,29 +267,67 @@ jobs:
       TRIPLE: ${{ matrix.triple }}
       LABEL: ${{ matrix.label }}
     steps:
-      - name: Checkout (LAN Gitea mirror first, github.com fallback with retries)
+      - name: Checkout (LAN mirror -> API tarball -> github.com git)
         env:
           GH_TOKEN: ${{ github.token }}
           REF_NAME: ${{ github.ref_name }}
           SHA: ${{ github.sha }}
         run: |
           set -eu
-          # 自托管 runner 到 github.com:443 时通时断（run 35323376839：一次失败要等
-          # 130s × 3 ≈ 7.5 分钟，整个 run 直接死掉；而前一轮同样的 checkout 又是好的）。
-          # 所以：① 先克隆局域网 Gitea 镜像（公开、快、稳）；② 校验 HEAD 是否就是本次
-          # 的目标 commit；③ 不匹配或失败才回落 github.com，并自带 5 次重试 + 短超时。
+          # 自托管 runner 的三条网络现实（每条都有 run 记录）：
+          #   ① 到 github.com:443 的 **git 协议**（git-upload-pack）时通时断
+          #      （run 35323376839：一次失败要等 130s × 3 ≈ 7.5 分钟，整个 run 直接死掉，
+          #       而前一轮同样的 checkout 又是好的）；
+          #   ② LAN Gitea 镜像是**拉镜像**、会滞后 —— 旧写法要求镜像 HEAD 逐字符等于本次
+          #      SHA，于是**刚推的 commit 必然拿不到**（run 35494791288，2026-09-20 手动
+          #      dispatch：镜像未同步 + github git fetch 连撞 5 次 ⇒
+          #      `could not check out … from the mirror or github.com`，release 直接失败）；
+          #   ③ **api.github.com / codeload（HTTPS 下载）一直是通的** —— runner 每次取
+          #      workflow 定义与 action 包走的就是这条路。
+          # 所以改成三级兜底：镜像（快）→ API tarball（**不走 git 协议**）→ github git（5 次重试）。
           MIRROR='https://git.mtoo.vip:8443/xiaoxiaoxi/OmniIPTV_Engine.git'
           UPSTREAM="https://github.com/${{ github.repository }}.git"
+          TARBALL="https://api.github.com/repos/${{ github.repository }}/tarball/$SHA"
           git config --global http.lowSpeedLimit 1000
           git config --global http.lowSpeedTime 30
 
+          # 版本串（`<pkg>-g<sha>`）与产物命名都要这个 sha；tarball 路径下没有 .git，
+          # 所以三条路径都显式导出，后续步骤优先用它（见 Select targets 一步）。
+          export OMNI_SRC_SHA="$SHA"
+          export OMNI_SRC_SHORT="${SHA:0:7}"
+          echo "OMNI_SRC_SHA=$OMNI_SRC_SHA"     >> "$GITHUB_ENV"
+          echo "OMNI_SRC_SHORT=$OMNI_SRC_SHORT" >> "$GITHUB_ENV"
+
           clean_ws() { find . -mindepth 1 -maxdepth 1 -exec rm -rf {} + 2>/dev/null || true; }
 
+          # ① 局域网 Gitea 镜像：tip 就是本次 commit 时最快；不是就按 sha 取对象
+          #    （镜像已同步但领先/落后时同样可用）。有些服务端会拒绝 unadvertised
+          #    object —— 失败就把活交给下一级，不算错误。
           clone_mirror() {
             clean_ws
-            git clone -q --depth 1 --branch "$REF_NAME" "$MIRROR" . || return 1
-            [ "$(git rev-parse HEAD)" = "$SHA" ]
+            if git clone -q --depth 1 --branch "$REF_NAME" "$MIRROR" . 2>/dev/null \
+               && [ "$(git rev-parse HEAD)" = "$SHA" ]; then
+              return 0
+            fi
+            clean_ws
+            git init -q .
+            git remote add origin "$MIRROR"
+            git fetch -q --depth 1 origin "$SHA" || return 1
+            git checkout -q FETCH_HEAD
           }
+          # ② GitHub API tarball：**完全不依赖 git 协议**（api.github.com → codeload 的
+          #    HTTPS 下载，与 runner 取 action 包同一条路）。代价是没有 .git —— 已由
+          #    OMNI_SRC_* 补上版本信息，仓库内没有别处需要历史。
+          fetch_tarball() {
+            clean_ws
+            curl -sSL --retry 3 --max-time 300 \
+              -H "Authorization: Bearer $GH_TOKEN" \
+              -H "Accept: application/vnd.github+json" \
+              "$TARBALL" -o /tmp/omni-src.tgz || return 1
+            tar -xzf /tmp/omni-src.tgz --strip-components=1 -C . || return 1
+            [ -f Cargo.toml ]
+          }
+          # ③ github.com 的 git fetch（历史路径，保留 5 次重试 + 低速超时）。
           fetch_upstream() {
             clean_ws
             git init -q .
@@ -267,13 +348,15 @@ jobs:
 
           if clone_mirror; then
             echo "checked out from the LAN mirror: $(git rev-parse --short HEAD)"
+          elif fetch_tarball; then
+            echo "checked out from the API tarball: $OMNI_SRC_SHORT (no .git; sha via OMNI_SRC_SHA)"
           elif fetch_upstream; then
             echo "checked out from github.com: $(git rev-parse --short HEAD)"
           else
-            echo "::error::could not check out $SHA from the mirror or github.com"
+            echo "::error::could not check out $SHA from the mirror, the API tarball or github.com"
             exit 1
           fi
-          git log --oneline -1
+          git log --oneline -1 2>/dev/null || echo "(tarball checkout: no git history)"
 
       - name: Install Rust (pinned 1.98.1) + target
         uses: dtolnay/rust-toolchain@master
@@ -383,29 +466,67 @@ jobs:
       TRIPLE: mipsel-unknown-linux-musl
       LABEL: mipsel
     steps:
-      - name: Checkout (LAN Gitea mirror first, github.com fallback with retries)
+      - name: Checkout (LAN mirror -> API tarball -> github.com git)
         env:
           GH_TOKEN: ${{ github.token }}
           REF_NAME: ${{ github.ref_name }}
           SHA: ${{ github.sha }}
         run: |
           set -eu
-          # 自托管 runner 到 github.com:443 时通时断（run 35323376839：一次失败要等
-          # 130s × 3 ≈ 7.5 分钟，整个 run 直接死掉；而前一轮同样的 checkout 又是好的）。
-          # 所以：① 先克隆局域网 Gitea 镜像（公开、快、稳）；② 校验 HEAD 是否就是本次
-          # 的目标 commit；③ 不匹配或失败才回落 github.com，并自带 5 次重试 + 短超时。
+          # 自托管 runner 的三条网络现实（每条都有 run 记录）：
+          #   ① 到 github.com:443 的 **git 协议**（git-upload-pack）时通时断
+          #      （run 35323376839：一次失败要等 130s × 3 ≈ 7.5 分钟，整个 run 直接死掉，
+          #       而前一轮同样的 checkout 又是好的）；
+          #   ② LAN Gitea 镜像是**拉镜像**、会滞后 —— 旧写法要求镜像 HEAD 逐字符等于本次
+          #      SHA，于是**刚推的 commit 必然拿不到**（run 35494791288，2026-09-20 手动
+          #      dispatch：镜像未同步 + github git fetch 连撞 5 次 ⇒
+          #      `could not check out … from the mirror or github.com`，release 直接失败）；
+          #   ③ **api.github.com / codeload（HTTPS 下载）一直是通的** —— runner 每次取
+          #      workflow 定义与 action 包走的就是这条路。
+          # 所以改成三级兜底：镜像（快）→ API tarball（**不走 git 协议**）→ github git（5 次重试）。
           MIRROR='https://git.mtoo.vip:8443/xiaoxiaoxi/OmniIPTV_Engine.git'
           UPSTREAM="https://github.com/${{ github.repository }}.git"
+          TARBALL="https://api.github.com/repos/${{ github.repository }}/tarball/$SHA"
           git config --global http.lowSpeedLimit 1000
           git config --global http.lowSpeedTime 30
 
+          # 版本串（`<pkg>-g<sha>`）与产物命名都要这个 sha；tarball 路径下没有 .git，
+          # 所以三条路径都显式导出，后续步骤优先用它（见 Select targets 一步）。
+          export OMNI_SRC_SHA="$SHA"
+          export OMNI_SRC_SHORT="${SHA:0:7}"
+          echo "OMNI_SRC_SHA=$OMNI_SRC_SHA"     >> "$GITHUB_ENV"
+          echo "OMNI_SRC_SHORT=$OMNI_SRC_SHORT" >> "$GITHUB_ENV"
+
           clean_ws() { find . -mindepth 1 -maxdepth 1 -exec rm -rf {} + 2>/dev/null || true; }
 
+          # ① 局域网 Gitea 镜像：tip 就是本次 commit 时最快；不是就按 sha 取对象
+          #    （镜像已同步但领先/落后时同样可用）。有些服务端会拒绝 unadvertised
+          #    object —— 失败就把活交给下一级，不算错误。
           clone_mirror() {
             clean_ws
-            git clone -q --depth 1 --branch "$REF_NAME" "$MIRROR" . || return 1
-            [ "$(git rev-parse HEAD)" = "$SHA" ]
+            if git clone -q --depth 1 --branch "$REF_NAME" "$MIRROR" . 2>/dev/null \
+               && [ "$(git rev-parse HEAD)" = "$SHA" ]; then
+              return 0
+            fi
+            clean_ws
+            git init -q .
+            git remote add origin "$MIRROR"
+            git fetch -q --depth 1 origin "$SHA" || return 1
+            git checkout -q FETCH_HEAD
           }
+          # ② GitHub API tarball：**完全不依赖 git 协议**（api.github.com → codeload 的
+          #    HTTPS 下载，与 runner 取 action 包同一条路）。代价是没有 .git —— 已由
+          #    OMNI_SRC_* 补上版本信息，仓库内没有别处需要历史。
+          fetch_tarball() {
+            clean_ws
+            curl -sSL --retry 3 --max-time 300 \
+              -H "Authorization: Bearer $GH_TOKEN" \
+              -H "Accept: application/vnd.github+json" \
+              "$TARBALL" -o /tmp/omni-src.tgz || return 1
+            tar -xzf /tmp/omni-src.tgz --strip-components=1 -C . || return 1
+            [ -f Cargo.toml ]
+          }
+          # ③ github.com 的 git fetch（历史路径，保留 5 次重试 + 低速超时）。
           fetch_upstream() {
             clean_ws
             git init -q .
@@ -426,13 +547,15 @@ jobs:
 
           if clone_mirror; then
             echo "checked out from the LAN mirror: $(git rev-parse --short HEAD)"
+          elif fetch_tarball; then
+            echo "checked out from the API tarball: $OMNI_SRC_SHORT (no .git; sha via OMNI_SRC_SHA)"
           elif fetch_upstream; then
             echo "checked out from github.com: $(git rev-parse --short HEAD)"
           else
-            echo "::error::could not check out $SHA from the mirror or github.com"
+            echo "::error::could not check out $SHA from the mirror, the API tarball or github.com"
             exit 1
           fi
-          git log --oneline -1
+          git log --oneline -1 2>/dev/null || echo "(tarball checkout: no git history)"
 
       # nightly 仅用于该 Tier-3 目标的 std 源码构建。首次跑通后请把 `nightly`
       # 换成日志里的具体版本（nightly-YYYY-MM-DD）以恢复完全可复现。
@@ -681,29 +804,67 @@ jobs:
     env:
       TRIPLE: x86_64-unknown-linux-musl
     steps:
-      - name: Checkout (LAN Gitea mirror first, github.com fallback with retries)
+      - name: Checkout (LAN mirror -> API tarball -> github.com git)
         env:
           GH_TOKEN: ${{ github.token }}
           REF_NAME: ${{ github.ref_name }}
           SHA: ${{ github.sha }}
         run: |
           set -eu
-          # 自托管 runner 到 github.com:443 时通时断（run 35323376839：一次失败要等
-          # 130s × 3 ≈ 7.5 分钟，整个 run 直接死掉；而前一轮同样的 checkout 又是好的）。
-          # 所以：① 先克隆局域网 Gitea 镜像（公开、快、稳）；② 校验 HEAD 是否就是本次
-          # 的目标 commit；③ 不匹配或失败才回落 github.com，并自带 5 次重试 + 短超时。
+          # 自托管 runner 的三条网络现实（每条都有 run 记录）：
+          #   ① 到 github.com:443 的 **git 协议**（git-upload-pack）时通时断
+          #      （run 35323376839：一次失败要等 130s × 3 ≈ 7.5 分钟，整个 run 直接死掉，
+          #       而前一轮同样的 checkout 又是好的）；
+          #   ② LAN Gitea 镜像是**拉镜像**、会滞后 —— 旧写法要求镜像 HEAD 逐字符等于本次
+          #      SHA，于是**刚推的 commit 必然拿不到**（run 35494791288，2026-09-20 手动
+          #      dispatch：镜像未同步 + github git fetch 连撞 5 次 ⇒
+          #      `could not check out … from the mirror or github.com`，release 直接失败）；
+          #   ③ **api.github.com / codeload（HTTPS 下载）一直是通的** —— runner 每次取
+          #      workflow 定义与 action 包走的就是这条路。
+          # 所以改成三级兜底：镜像（快）→ API tarball（**不走 git 协议**）→ github git（5 次重试）。
           MIRROR='https://git.mtoo.vip:8443/xiaoxiaoxi/OmniIPTV_Engine.git'
           UPSTREAM="https://github.com/${{ github.repository }}.git"
+          TARBALL="https://api.github.com/repos/${{ github.repository }}/tarball/$SHA"
           git config --global http.lowSpeedLimit 1000
           git config --global http.lowSpeedTime 30
 
+          # 版本串（`<pkg>-g<sha>`）与产物命名都要这个 sha；tarball 路径下没有 .git，
+          # 所以三条路径都显式导出，后续步骤优先用它（见 Select targets 一步）。
+          export OMNI_SRC_SHA="$SHA"
+          export OMNI_SRC_SHORT="${SHA:0:7}"
+          echo "OMNI_SRC_SHA=$OMNI_SRC_SHA"     >> "$GITHUB_ENV"
+          echo "OMNI_SRC_SHORT=$OMNI_SRC_SHORT" >> "$GITHUB_ENV"
+
           clean_ws() { find . -mindepth 1 -maxdepth 1 -exec rm -rf {} + 2>/dev/null || true; }
 
+          # ① 局域网 Gitea 镜像：tip 就是本次 commit 时最快；不是就按 sha 取对象
+          #    （镜像已同步但领先/落后时同样可用）。有些服务端会拒绝 unadvertised
+          #    object —— 失败就把活交给下一级，不算错误。
           clone_mirror() {
             clean_ws
-            git clone -q --depth 1 --branch "$REF_NAME" "$MIRROR" . || return 1
-            [ "$(git rev-parse HEAD)" = "$SHA" ]
+            if git clone -q --depth 1 --branch "$REF_NAME" "$MIRROR" . 2>/dev/null \
+               && [ "$(git rev-parse HEAD)" = "$SHA" ]; then
+              return 0
+            fi
+            clean_ws
+            git init -q .
+            git remote add origin "$MIRROR"
+            git fetch -q --depth 1 origin "$SHA" || return 1
+            git checkout -q FETCH_HEAD
           }
+          # ② GitHub API tarball：**完全不依赖 git 协议**（api.github.com → codeload 的
+          #    HTTPS 下载，与 runner 取 action 包同一条路）。代价是没有 .git —— 已由
+          #    OMNI_SRC_* 补上版本信息，仓库内没有别处需要历史。
+          fetch_tarball() {
+            clean_ws
+            curl -sSL --retry 3 --max-time 300 \
+              -H "Authorization: Bearer $GH_TOKEN" \
+              -H "Accept: application/vnd.github+json" \
+              "$TARBALL" -o /tmp/omni-src.tgz || return 1
+            tar -xzf /tmp/omni-src.tgz --strip-components=1 -C . || return 1
+            [ -f Cargo.toml ]
+          }
+          # ③ github.com 的 git fetch（历史路径，保留 5 次重试 + 低速超时）。
           fetch_upstream() {
             clean_ws
             git init -q .
@@ -724,13 +885,15 @@ jobs:
 
           if clone_mirror; then
             echo "checked out from the LAN mirror: $(git rev-parse --short HEAD)"
+          elif fetch_tarball; then
+            echo "checked out from the API tarball: $OMNI_SRC_SHORT (no .git; sha via OMNI_SRC_SHA)"
           elif fetch_upstream; then
             echo "checked out from github.com: $(git rev-parse --short HEAD)"
           else
-            echo "::error::could not check out $SHA from the mirror or github.com"
+            echo "::error::could not check out $SHA from the mirror, the API tarball or github.com"
             exit 1
           fi
-          git log --oneline -1
+          git log --oneline -1 2>/dev/null || echo "(tarball checkout: no git history)"
 
       - name: Install Rust (pinned 1.98.1) + target
         uses: dtolnay/rust-toolchain@master
