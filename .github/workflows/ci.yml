@@ -70,59 +70,13 @@ jobs:
     runs-on: [self-hosted, linux, x64, omni-170]
     timeout-minutes: 60
     steps:
-      # 检出：与 release.yml **逐字同一套**（LAN Gitea 镜像优先 → 校验 HEAD 就是本次
-      # 目标 sha → 不匹配/失败才回落 github.com，自带 5 次重试 + 低速超时）。
-      # 为什么不用 `actions/checkout`：自托管 runner 到 github.com:443 **时通时断**
-      # （release 侧实测 run 35323376839：一次 checkout 失败要等 130s × 3 ≈ 7.5 分钟，
-      # 整个 run 直接死掉；而前一模一样的 checkout 又是好的）。同一台 runner、同一条线路，
-      # ci.yml 没有理由再赌一次 —— 这一条是用户 2026-09-20 让我"读 release.yml 的错误记录"
-      # 后对齐过来的。
-      - name: Checkout (LAN Gitea mirror first, github.com fallback with retries)
-        env:
-          GH_TOKEN: ${{ github.token }}
-          REF_NAME: ${{ github.ref_name }}
-          SHA: ${{ github.sha }}
-        run: |
-          set -eu
-          MIRROR='https://git.mtoo.vip:8443/xiaoxiaoxi/OmniIPTV_Engine.git'
-          UPSTREAM="https://github.com/${{ github.repository }}.git"
-          git config --global http.lowSpeedLimit 1000
-          git config --global http.lowSpeedTime 30
-
-          clean_ws() { find . -mindepth 1 -maxdepth 1 -exec rm -rf {} + 2>/dev/null || true; }
-
-          clone_mirror() {
-            clean_ws
-            git clone -q --depth 1 --branch "$REF_NAME" "$MIRROR" . || return 1
-            [ "$(git rev-parse HEAD)" = "$SHA" ]
-          }
-          fetch_upstream() {
-            clean_ws
-            git init -q .
-            git remote add origin "$UPSTREAM"
-            i=1
-            while [ "$i" -le 5 ]; do
-              if git -c "http.extraheader=AUTHORIZATION: bearer $GH_TOKEN" \
-                   fetch -q --depth 1 origin "$SHA"; then
-                git checkout -q FETCH_HEAD
-                return 0
-              fi
-              echo "::warning::github.com fetch attempt $i failed - retrying in 10s"
-              if [ "$i" -lt 5 ]; then sleep 10; fi
-              i=$((i + 1))
-            done
-            return 1
-          }
-
-          if clone_mirror; then
-            echo "checked out from the LAN mirror: $(git rev-parse --short HEAD)"
-          elif fetch_upstream; then
-            echo "checked out from github.com: $(git rev-parse --short HEAD)"
-          else
-            echo "::error::could not check out $SHA from the mirror or github.com"
-            exit 1
-          fi
-          git log --oneline -1
+      # 检出用 `actions/checkout`：这个 workflow 的历次 run 里它都成功（2026-09-20 的
+      # run 35493262454 / 35494333810），而 LAN 镜像优先那套（release.yml 用的）在
+      # **刚推的 commit** 上会必然失败（镜像是拉镜像、滞后；见 release.yml 的
+      # run 35494791288），所以 ci.yml 不复制它 —— 那份三级兜底只放在真正需要
+      # "某个刚推的 sha 必须拿到"的 release 链路里。
+      - name: Checkout
+        uses: actions/checkout@v4
 
       - name: Rust 1.98.1 (pinned; no-op when the runner already has it)
         run: |
@@ -176,59 +130,13 @@ jobs:
     runs-on: [self-hosted, linux, x64, omni-170]
     timeout-minutes: 60
     steps:
-      # 检出：与 release.yml **逐字同一套**（LAN Gitea 镜像优先 → 校验 HEAD 就是本次
-      # 目标 sha → 不匹配/失败才回落 github.com，自带 5 次重试 + 低速超时）。
-      # 为什么不用 `actions/checkout`：自托管 runner 到 github.com:443 **时通时断**
-      # （release 侧实测 run 35323376839：一次 checkout 失败要等 130s × 3 ≈ 7.5 分钟，
-      # 整个 run 直接死掉；而前一模一样的 checkout 又是好的）。同一台 runner、同一条线路，
-      # ci.yml 没有理由再赌一次 —— 这一条是用户 2026-09-20 让我"读 release.yml 的错误记录"
-      # 后对齐过来的。
-      - name: Checkout (LAN Gitea mirror first, github.com fallback with retries)
-        env:
-          GH_TOKEN: ${{ github.token }}
-          REF_NAME: ${{ github.ref_name }}
-          SHA: ${{ github.sha }}
-        run: |
-          set -eu
-          MIRROR='https://git.mtoo.vip:8443/xiaoxiaoxi/OmniIPTV_Engine.git'
-          UPSTREAM="https://github.com/${{ github.repository }}.git"
-          git config --global http.lowSpeedLimit 1000
-          git config --global http.lowSpeedTime 30
-
-          clean_ws() { find . -mindepth 1 -maxdepth 1 -exec rm -rf {} + 2>/dev/null || true; }
-
-          clone_mirror() {
-            clean_ws
-            git clone -q --depth 1 --branch "$REF_NAME" "$MIRROR" . || return 1
-            [ "$(git rev-parse HEAD)" = "$SHA" ]
-          }
-          fetch_upstream() {
-            clean_ws
-            git init -q .
-            git remote add origin "$UPSTREAM"
-            i=1
-            while [ "$i" -le 5 ]; do
-              if git -c "http.extraheader=AUTHORIZATION: bearer $GH_TOKEN" \
-                   fetch -q --depth 1 origin "$SHA"; then
-                git checkout -q FETCH_HEAD
-                return 0
-              fi
-              echo "::warning::github.com fetch attempt $i failed - retrying in 10s"
-              if [ "$i" -lt 5 ]; then sleep 10; fi
-              i=$((i + 1))
-            done
-            return 1
-          }
-
-          if clone_mirror; then
-            echo "checked out from the LAN mirror: $(git rev-parse --short HEAD)"
-          elif fetch_upstream; then
-            echo "checked out from github.com: $(git rev-parse --short HEAD)"
-          else
-            echo "::error::could not check out $SHA from the mirror or github.com"
-            exit 1
-          fi
-          git log --oneline -1
+      # 检出用 `actions/checkout`：这个 workflow 的历次 run 里它都成功（2026-09-20 的
+      # run 35493262454 / 35494333810），而 LAN 镜像优先那套（release.yml 用的）在
+      # **刚推的 commit** 上会必然失败（镜像是拉镜像、滞后；见 release.yml 的
+      # run 35494791288），所以 ci.yml 不复制它 —— 那份三级兜底只放在真正需要
+      # "某个刚推的 sha 必须拿到"的 release 链路里。
+      - name: Checkout
+        uses: actions/checkout@v4
 
       - name: Rust 1.98.1 (pinned; no-op when the runner already has it)
         run: |
