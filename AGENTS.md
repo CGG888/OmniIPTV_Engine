@@ -95,6 +95,11 @@ Rust 编写的 IPTV 智能网关（组播→HTTP，splice 半零拷贝）。现�
   交付与验收都在 DSH 左侧栏「WSL 门禁」里完成：门禁链与实时进度、错误分类、产物（出包后自动拉回本地）、实体机验收卡片。
   **不再装载任何 CI 自查技能**：`.claude/skills/github-actions-ci-selfcheck` 已废弃（文件仅作历史留存，不是流程事实源，
   也不要再按它执行）；流程事实源 = 本文件 §6/§7 + `tools/dsh-wsl-agent/README.md`。
+- **更新（2026-09-20，用户指示）**：GitHub 侧已是**自托管 runner**（`[self-hosted, linux, x64, omni-170]`，不吃额度），
+  故 `.github/workflows/ci.yml` 加回 `push: branches: [main]`（`paths-ignore` 忽略纯文档）；**用户明确"本地门禁可以不用走，
+  直接在 GitHub 上进行"**。因此上一条的"推完没有 CI 要等"不再成立：**push 后要读 `check`/`test` 两个 job 的结论**
+  （`GET /gh-log?sha=<sha>`），红了当轮修完再推。本地 WSL 门禁仍可用（含出包与实体机验收卡），但**不再是唯一门禁**；
+  发版链路（`v*` tag → `release.yml` → `gate` 复用 `ci.yml`）不变。
 - **发版（以及任何自动化失败）的 GitHub 运行日志，由 WSL 侧拉取**：打 `v*` tag（或手动 dispatch）触发
   `release.yml`（其 `gate` job 复用 `ci.yml`：`cargo check` + `cargo test`）。查错**不用 gh、不用任何外部工具/技能**：
   完整面板「回查」区每个 run 旁的**「日志」按钮** → `GET /gh-log?run=<id>`（或 `?sha=<sha>`，自动挑该提交的 run；
@@ -190,4 +195,4 @@ Rust 编写的 IPTV 智能网关（组播→HTTP，splice 半零拷贝）。现�
 
 ---
 
-> 最后更新：2026-09-13 06:55
+> 最后更新：2026-09-20 13:58

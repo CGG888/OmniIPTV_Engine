@@ -7,6 +7,13 @@
 //! utilisation without each polling client having to diff cumulative counters
 //! (which would be distorted when several viewers poll at once).
 //!
+//! Network scope (2026-09-18): the network numbers are **not** the whole host.
+//! They cover exactly the interfaces the operator configured as IPTV-related —
+//! `[network] multicast_interface` / `unicast_interface` / `fcc_interface` — so
+//! "下行 RX / 上行 TX 的线路总量" answers "is the IPTV line saturated?" instead
+//! of adding WAN/WiFi/Docker/other-process traffic to it. The playback-scoped
+//! numbers the cards lead with come from `web_api::playback_traffic` instead.
+//!
 //! All reads are best-effort: on failure the sample is skipped and previous
 //! values are kept; the sampler never panics.
 
@@ -28,14 +35,23 @@ pub struct SystemMetrics {
     pub mem_avail_kb: u64,
     /// Engine process resident set size (kB).
     pub proc_rss_kb: u64,
-    /// Aggregate network receive rate (bytes/s, excluding loopback).
+    /// Receive rate **of the configured IPTV interfaces** (bytes/s).
     pub net_rx_bps: u64,
-    /// Aggregate network transmit rate (bytes/s, excluding loopback).
+    /// Transmit rate of those interfaces (bytes/s).
     pub net_tx_bps: u64,
-    /// Cumulative network receive bytes since process start (excl. loopback).
+    /// Cumulative bytes those interfaces received. This is the kernel's own
+    /// counter, i.e. **since boot** (not since the engine started) — see
+    /// [`SystemMetrics::net_scoped`].
     pub net_rx_total: u64,
-    /// Cumulative network transmit bytes since process start (excl. loopback).
+    /// Cumulative bytes those interfaces transmitted (since boot).
     pub net_tx_total: u64,
+    /// `true` when at least one IPTV interface is configured, i.e. the four
+    /// `net_*` values above are meaningful. `false` means "cannot attribute" and
+    /// the panel shows why instead of a number that would be the whole host.
+    pub net_scoped: bool,
+    /// Effective interface set the `net_*` numbers cover (deduped, in config
+    /// order). Shown on the panel so the number is never anonymous.
+    pub net_ifaces: Vec<String>,
 }
 
 impl SystemMetrics {
@@ -144,8 +160,22 @@ fn read_rss_kb() -> Option<u64> {
     })
 }
 
-/// Read aggregate RX/TX bytes from `/proc/net/dev`, excluding loopback.
-fn read_net() -> Option<(u64, u64)> {
+/// Read RX/TX bytes from `/proc/net/dev` for **exactly** the given interfaces.
+///
+/// Why a scope and not "everything except lo": `/proc/net/dev` is per-interface
+/// and carries no address/port information, so summing every interface reports
+/// the whole host (WAN, SSH, EPG fetches, other processes) and — in a bridged or
+/// VLANed topology — counts the same packet once per interface it crosses. The
+/// engine only ever means "the IPTV line", which is what the operator names in
+/// `[network]`.
+///
+/// An interface that is not in `/proc/net/dev` (renamed, down, or not on this
+/// host) contributes 0 rather than failing the whole sample: one stale name must
+/// not blank the panel.
+fn read_net(ifaces: &[String]) -> Option<(u64, u64)> {
+    if ifaces.is_empty() {
+        return Some((0, 0));
+    }
     let text = std::fs::read_to_string("/proc/net/dev").ok()?;
     let mut rx = 0u64;
     let mut tx = 0u64;
@@ -154,7 +184,7 @@ fn read_net() -> Option<(u64, u64)> {
             continue;
         };
         let iface = line[..colon].trim();
-        if iface == "lo" {
+        if !ifaces.iter().any(|n| n == iface) {
             continue;
         }
         let fields: Vec<u64> = line[colon + 1..]
@@ -169,12 +199,63 @@ fn read_net() -> Option<(u64, u64)> {
     Some((rx, tx))
 }
 
-fn read_sample() -> Option<Sample> {
+/// The bridge a named interface is enslaved to, if any (`/sys/class/net/<n>/master`).
+///
+/// Used only to keep a configured bridge + one of its own ports from counting the
+/// same packets twice (see [`effective_ifaces`]).
+fn enslaving_bridge(name: &str) -> Option<String> {
+    let master = std::path::Path::new("/sys/class/net")
+        .join(name)
+        .join("master");
+    let target = std::fs::read_link(master).ok()?;
+    target.file_name()?.to_str().map(|s| s.to_string())
+}
+
+/// Resolve the configured IPTV interface names into the set the line total covers.
+///
+/// Rules, in order:
+/// 1. blank entries are dropped (an unset key is `None`/`""`, not an interface);
+/// 2. duplicates collapse (the common single-IPTV case sets the same NIC for
+///    multicast / unicast / FCC — it must be counted once);
+/// 3. a listed **bridge** whose own port is also listed is dropped: the port is
+///    the narrower, correct scope for "the IPTV line", and summing both would
+///    report the same packets twice (the bridge's counters include its port's).
+///
+/// Returns the effective list plus the names that were dropped for reason 3, so
+/// the caller can log why a configured name is not in the total.
+fn effective_ifaces(configured: &[String]) -> (Vec<String>, Vec<String>) {
+    let mut kept: Vec<String> = Vec::new();
+    for name in configured {
+        let name = name.trim();
+        if name.is_empty() || kept.iter().any(|k| k == name) {
+            continue;
+        }
+        kept.push(name.to_string());
+    }
+    // Drop a bridge only when one of *its own* ports is in the set: then every
+    // packet it reports for that port is already counted, and anything it adds
+    // from other ports is not IPTV traffic.
+    let mut dropped = Vec::new();
+    let mut out = Vec::new();
+    for name in &kept {
+        let has_listed_port = kept.iter().any(|other| {
+            other != name && enslaving_bridge(other).as_deref() == Some(name.as_str())
+        });
+        if has_listed_port {
+            dropped.push(name.clone());
+        } else {
+            out.push(name.clone());
+        }
+    }
+    (out, dropped)
+}
+
+fn read_sample(ifaces: &[String]) -> Option<Sample> {
     let (cpu_total, cpu_idle, ncpu) = read_cpu()?;
     let proc_jiffies = read_proc_jiffies().unwrap_or(0);
     let (mem_total_kb, mem_avail_kb) = read_meminfo().unwrap_or((0, 0));
     let rss_kb = read_rss_kb().unwrap_or(0);
-    let (rx_bytes, tx_bytes) = read_net().unwrap_or((0, 0));
+    let (rx_bytes, tx_bytes) = read_net(ifaces).unwrap_or((0, 0));
     Some(Sample {
         cpu_total,
         cpu_idle,
@@ -196,8 +277,42 @@ pub struct HostStats {
 impl HostStats {
     /// Spawn the 1 s sampler task and return a shared handle. The task lives
     /// for the process lifetime (detached); the handle keeps only metrics.
-    pub fn start() -> Arc<Self> {
-        let inner = Arc::new(Mutex::new(SystemMetrics::default()));
+    ///
+    /// `configured_ifaces` are the raw interface names from `[network]`
+    /// (`multicast_interface` / `unicast_interface` / `fcc_interface`); they are
+    /// resolved once here (see [`effective_ifaces`]) because `[network]` needs a
+    /// restart to change. When none is set the network numbers stay 0 and
+    /// `net_scoped` is false, so the panel says "未配置 IPTV 网卡" instead of
+    /// silently reporting the whole host again.
+    pub fn start(configured_ifaces: Vec<String>) -> Arc<Self> {
+        let (ifaces, dropped) = effective_ifaces(&configured_ifaces);
+        if ifaces.is_empty() {
+            tracing::warn!(
+                "host stats: no [network] IPTV interface configured (multicast_interface / \
+                 unicast_interface / fcc_interface) — /status will not show an IPTV line total \
+                 (playback RX/TX still works: they come from the channel/session registries)"
+            );
+        } else {
+            tracing::info!(
+                "host stats: IPTV line total covers interfaces [{}]{}",
+                ifaces.join(", "),
+                if dropped.is_empty() {
+                    String::new()
+                } else {
+                    format!(
+                        " (dropped {} as a bridge whose own port is also configured — its \
+                         counters would double count that port)",
+                        dropped.join(", ")
+                    )
+                }
+            );
+        }
+        let scoped = !ifaces.is_empty();
+        let inner = Arc::new(Mutex::new(SystemMetrics {
+            net_scoped: scoped,
+            net_ifaces: ifaces.clone(),
+            ..SystemMetrics::default()
+        }));
         let sampler_inner = Arc::clone(&inner);
         tokio::spawn(async move {
             let mut prev: Option<Sample> = None;
@@ -205,7 +320,7 @@ impl HostStats {
             loop {
                 tokio::time::sleep(std::time::Duration::from_millis(1000)).await;
                 let now = std::time::Instant::now();
-                let Some(cur) = read_sample() else {
+                let Some(cur) = read_sample(&ifaces) else {
                     last = now;
                     continue;
                 };
@@ -242,5 +357,35 @@ impl HostStats {
     /// Latest derived metrics.
     pub async fn metrics(&self) -> SystemMetrics {
         self.inner.lock().await.clone()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Blank entries (an unset `[network]` key) must not become an interface, and
+    /// the common "one NIC for everything" setup must count it once — otherwise
+    /// the line total reports 2–3× the real traffic.
+    #[test]
+    fn effective_ifaces_drops_blanks_and_duplicates() {
+        let (kept, dropped) = effective_ifaces(&[
+            "eth2".to_string(),
+            String::new(),
+            "  ".to_string(),
+            "eth2".to_string(),
+            "eth3".to_string(),
+        ]);
+        assert_eq!(kept, vec!["eth2".to_string(), "eth3".to_string()]);
+        assert!(dropped.is_empty());
+    }
+
+    #[test]
+    fn effective_ifaces_of_nothing_is_empty() {
+        let (kept, dropped) = effective_ifaces(&[]);
+        assert!(kept.is_empty());
+        assert!(dropped.is_empty());
+        // An empty scope reads 0 bytes rather than falling back to the whole host.
+        assert_eq!(read_net(&[]), Some((0, 0)));
     }
 }

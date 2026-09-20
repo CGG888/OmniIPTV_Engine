@@ -1290,6 +1290,9 @@ struct ChannelState {
     /// Diagnostics only: it exists so `/status` can show that a zap is being
     /// served from the operator's unicast burst before the multicast takes over.
     fcc_phase: u8,
+    /// FCC burst byte counters (see [`FccTraffic`]) — shared with the front
+    /// server's burst loop through [`ChannelRegistry::fcc_traffic`].
+    fcc: Arc<FccTraffic>,
 }
 
 struct Subscriber {
@@ -1354,6 +1357,12 @@ struct Subscriber {
     pending_peak: usize,
     /// Frames successfully written to this client (drain-rate diagnostic).
     frames_sent: u64,
+    /// Payload bytes handed to this client's sink since it attached: the bytes
+    /// `send()` accepted on the single-viewer direct path, or the bytes written
+    /// into this client's pipe for the shared splice fan-out. Counted at the one
+    /// point both paths pass through, so the panel reports a **measured** 上行 TX
+    /// instead of the old estimate (`frames_sent` × average frame size).
+    bytes_sent: u64,
     /// Frames the client's socket would not take **when they were due** — the
     /// backpressure events. They are *deferred*, not lost: the frame goes to
     /// [`Subscriber::pending`] and is written as soon as the socket drains. A
@@ -1474,6 +1483,10 @@ impl Subscriber {
                 }
                 sent += w as usize;
             }
+            // Count what actually left for this client before deciding the
+            // outcome: a `Short(sent)` frame put `sent` bytes on the wire and the
+            // caller resumes the rest, so those bytes belong in the ledger too.
+            self.bytes_sent = self.bytes_sent.saturating_add(sent as u64);
             if err.is_none() {
                 self.last_success = now;
                 self.frames_sent = self.frames_sent.saturating_add(1);
@@ -1515,6 +1528,10 @@ impl Subscriber {
                 _ => WriteOutcome::Dead,
             };
         }
+        // Bytes that entered this client's pipe are bytes the splice thread will
+        // put on that client's socket (the pipe is a bounded 1 MiB staging
+        // buffer, not a queue we can lose from), so the ledger counts them here.
+        self.bytes_sent = self.bytes_sent.saturating_add(w as u64);
         if (w as usize) != frame.len() {
             // Only possible for a write larger than `PIPE_BUF` (frames are
             // smaller, so this is unreachable in practice). Resume it like the
@@ -1720,6 +1737,11 @@ pub struct SubscriberInfo {
     /// Frames successfully written to this client since it attached. Sample it
     /// twice to get the client's real drain rate.
     pub frames_sent: u64,
+    /// Payload bytes successfully written to this client since it attached —
+    /// the **measured** counterpart of `client_kbps` (which is estimated from
+    /// the average frame size). This is what the playback traffic ledger reports
+    /// as the channel's 上行 TX.
+    pub bytes_sent: u64,
     /// Frames dropped for this client (backlog overflow / catch-up cut).
     /// **Every** increment is a visible hole in this client's picture.
     pub pending_drops: u64,
@@ -1752,6 +1774,75 @@ pub struct SubscriberInfo {
     pub handover_held_drops: u64,
     pub handover_released: bool,
     pub handover_armed: bool,
+}
+
+/// Byte counters of one channel's **FCC unicast burst** (operator fast-start).
+///
+/// Why atomics and not plain fields in [`ChannelState`]: the burst loop runs in
+/// the front server's connection thread while the multicast rx thread already
+/// holds the channel state lock per frame, and the 1 s playback-traffic sampler
+/// reads this from a third thread. Two `Relaxed` adds per burst datagram are
+/// cheap enough to sit in that path; taking the channel lock per datagram would
+/// put the zap-time burst in contention with the fan-out of the very same
+/// channel.
+///
+/// `omni_compat::AtomicU64` (not `std::sync::atomic::AtomicU64`) because mipsel
+/// has no 64-bit atomics — the same shim every other long counter here uses. On
+/// mipsel that shim is a `Mutex<u64>` and its docs steer away from per-packet
+/// use; here the scope is deliberately the FCC burst alone (a zap lasts a couple
+/// of seconds, while the multicast steady state counts under the channel lock it
+/// already holds), where two uncontended locks per datagram cost a few tens of
+/// nanoseconds each (~0.02 % CPU at burst rates) — far less than the contention
+/// the alternative would add.
+///
+/// `rx_bytes` counts what the operator's burst sent us (datagram bytes, RTP
+/// header included), `tx_bytes` what of it reached the player. Both are
+/// cumulative for the channel's lifetime, like `bytes_total`.
+#[derive(Debug, Default)]
+pub struct FccTraffic {
+    rx_bytes: AtomicU64,
+    tx_bytes: AtomicU64,
+}
+
+impl FccTraffic {
+    pub fn add_rx(&self, n: usize) {
+        if n > 0 {
+            self.rx_bytes.fetch_add(n as u64, Ordering::Relaxed);
+        }
+    }
+
+    pub fn add_tx(&self, n: usize) {
+        if n > 0 {
+            self.tx_bytes.fetch_add(n as u64, Ordering::Relaxed);
+        }
+    }
+
+    pub fn snapshot(&self) -> (u64, u64) {
+        (
+            self.rx_bytes.load(Ordering::Relaxed),
+            self.tx_bytes.load(Ordering::Relaxed),
+        )
+    }
+}
+
+/// Playback-traffic view (T-RX/TX) of one live channel: just the counters the
+/// 1 s ledger diffs, without the `/api/diag` payload (subscriber list, strings,
+/// per-client rates). Kept separate so the sampler never clones a full
+/// diagnostics snapshot once per second.
+#[derive(Debug, Clone)]
+pub struct ChannelTraffic {
+    pub multicast_ip: Ipv4Addr,
+    pub port: u16,
+    /// Payload bytes received from the multicast since the channel started
+    /// (same counter `/api/diag` reports as `bytes_total`).
+    pub rx_bytes: u64,
+    /// Payload bytes handed to **all** of this channel's clients
+    /// (`Subscriber::bytes_sent` summed) — the channel's egress.
+    pub tx_bytes: u64,
+    /// FCC unicast burst bytes received from the operator (0 without `?fcc=`).
+    pub fcc_rx_bytes: u64,
+    /// FCC unicast burst bytes delivered to the player.
+    pub fcc_tx_bytes: u64,
 }
 
 /// Diagnostics view of one active (or draining) multicast channel.
@@ -1822,6 +1913,14 @@ pub struct ChannelSnapshot {
     /// player is being served the operator's burst), `"multicast"` (switched),
     /// `"refused"` (server would not serve it — plain multicast from the start).
     pub fcc: &'static str,
+    /// Bytes the operator's FCC unicast burst delivered to us (cumulative; 0
+    /// without `?fcc=` or once the burst ends). Part of the playback RX ledger:
+    /// during a zap the picture comes from this unicast feed, not the multicast,
+    /// so counting only `bytes_total` would under-report playback RX exactly when
+    /// the user is zapping.
+    pub fcc_rx_bytes_total: u64,
+    /// Bytes of that burst handed to the player (cumulative).
+    pub fcc_tx_bytes_total: u64,
 }
 
 /// Diagnostics view of the whole registry.
@@ -1926,6 +2025,49 @@ impl ChannelRegistry {
         self.channels.lock().unwrap().len()
     }
 
+    /// The FCC burst byte counters of one channel, shared with the front
+    /// server's burst loop (see [`FccTraffic`]). `None` once the channel is gone,
+    /// which the front thread treats as "nothing to account for".
+    ///
+    /// Lock order: the channel map is released before the state lock is taken
+    /// (same order as [`ChannelRegistry::snapshot`]), so this cannot deadlock
+    /// against the rx thread.
+    pub fn fcc_traffic(&self, key: &ChannelKey) -> Option<Arc<FccTraffic>> {
+        let channel = self.channels.lock().unwrap().get(key).cloned();
+        let channel = channel?;
+        let fcc = Arc::clone(&channel.state.lock().unwrap().fcc);
+        Some(fcc)
+    }
+
+    /// Playback-traffic counters of every live channel (see [`ChannelTraffic`]).
+    ///
+    /// Deliberately narrower than [`ChannelRegistry::snapshot`]: the 1 s ledger
+    /// only needs four monotonic byte counters per channel, so it must not clone
+    /// every subscriber row (with its peer strings) once per second.
+    pub fn traffic_snapshot(&self) -> Vec<ChannelTraffic> {
+        let channels: Vec<Arc<Channel>> = {
+            let map = self.channels.lock().unwrap();
+            map.values().cloned().collect()
+        };
+        let mut out = Vec::with_capacity(channels.len());
+        for ch in channels {
+            let st = ch.state.lock().unwrap();
+            let (fcc_rx, fcc_tx) = st.fcc.snapshot();
+            out.push(ChannelTraffic {
+                multicast_ip: ch.key.mcast_ip,
+                port: ch.key.port,
+                rx_bytes: st.bytes_total,
+                tx_bytes: st
+                    .subscribers
+                    .iter()
+                    .fold(0u64, |a, s| a.saturating_add(s.bytes_sent)),
+                fcc_rx_bytes: fcc_rx,
+                fcc_tx_bytes: fcc_tx,
+            });
+        }
+        out
+    }
+
     /// Live subscription count (diagnostics).
     pub fn subscription_count(&self) -> usize {
         self.active_subs.load(Ordering::Relaxed)
@@ -2005,6 +2147,7 @@ impl ChannelRegistry {
         let mut snaps = Vec::with_capacity(channel_count);
         for ch in channels {
             let st = ch.state.lock().unwrap();
+            let fcc_totals = st.fcc.snapshot();
             let lifecycle = match st.lifecycle {
                 Lifecycle::Joining => "joining",
                 Lifecycle::Active => "active",
@@ -2028,6 +2171,7 @@ impl ChannelRegistry {
                         idle_secs: now.duration_since(s.last_success).as_secs(),
                         pending_frames: s.pending.len(),
                         frames_sent: s.frames_sent,
+                        bytes_sent: s.bytes_sent,
                         pending_drops: s.pending_dropped,
                         frames_deferred: s.frames_deferred,
                         frames_dropped: s.frames_dropped,
@@ -2072,6 +2216,8 @@ impl ChannelRegistry {
                     4 => "refused",
                     _ => "none",
                 },
+                fcc_rx_bytes_total: fcc_totals.0,
+                fcc_tx_bytes_total: fcc_totals.1,
             });
         }
         // FCC unicast phases (no IGMP join yet): append them as diagnostics-only
@@ -2102,6 +2248,7 @@ impl ChannelRegistry {
                     idle_secs: 0,
                     pending_frames: 0,
                     frames_sent: 0,
+                    bytes_sent: 0,
                     pending_drops: 0,
                     frames_deferred: 0,
                     frames_dropped: 0,
@@ -2138,6 +2285,11 @@ impl ChannelRegistry {
                 pending_stalls_total: 0,
                 stream_kbps: 0,
                 fcc: if p.phase >= 2 { "unicast" } else { "requesting" },
+                // No channel object yet (this row exists precisely because the
+                // multicast join has not happened), so there is nothing to read
+                // the burst counters from; the real row takes over once joined.
+                fcc_rx_bytes_total: 0,
+                fcc_tx_bytes_total: 0,
             });
         }
         RegistrySnapshot {
@@ -2386,6 +2538,7 @@ impl ChannelRegistry {
                 pending_since: None,
                 pending_peak: 0,
                 frames_sent: 0,
+                bytes_sent: 0,
                 frames_deferred: 0,
                 frames_dropped: 0,
                 live_track: false,
@@ -3865,6 +4018,7 @@ impl Channel {
                 pending_stalls_total: 0,
                 stream_kbps: 0,
                 fcc_phase: 0,
+                fcc: Arc::new(FccTraffic::default()),
             }),
             state_cond: Condvar::new(),
             stop: AtomicBool::new(false),
@@ -4241,6 +4395,7 @@ mod tests {
             pending_stalls_total: 0,
             stream_kbps: 0,
             fcc_phase: 0,
+            fcc: Arc::new(FccTraffic::default()),
         }
     }
 
@@ -4850,6 +5005,7 @@ mod tests {
             pending_since: None,
             pending_peak: 0,
             frames_sent: 0,
+            bytes_sent: 0,
             frames_deferred: 0,
             frames_dropped: 0,
             live_track: false,

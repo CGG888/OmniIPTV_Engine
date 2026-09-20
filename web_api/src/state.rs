@@ -168,7 +168,33 @@ pub struct AppState {
     /// Server start time (for uptime calculation)
     pub start_time: std::time::Instant,
     /// Host-level CPU/memory/network metrics (1 s background sampler).
+    ///
+    /// Network = the **IPTV interfaces from `[network]` only** (line total), not
+    /// the whole host — see `host_stats`' module docs.
     pub host_stats: Arc<HostStats>,
+    /// Playback-scoped RX/TX ledger (1 s background sampler, see
+    /// [`crate::playback_traffic`]): the numbers `/status` leads with, matched by
+    /// multicast `ip:port` / unicast upstream `host:port`.
+    pub playback_traffic: Arc<crate::playback_traffic::PlaybackTraffic>,
+}
+
+/// Interface names `[network]` declares as the engine's IPTV line(s).
+///
+/// Order is the declaration order (multicast → unicast → FCC) so the panel's
+/// "IPTV 线路 eth2,eth3" reads the way the file does; blanks are dropped (an
+/// unset key is `None`, and an empty string means "not set" everywhere else in
+/// that section).
+fn iptv_ifaces(settings: &Settings) -> Vec<String> {
+    [
+        settings.network.multicast_interface.as_deref(),
+        settings.network.unicast_interface.as_deref(),
+        settings.network.fcc_interface.as_deref(),
+    ]
+    .into_iter()
+    .flatten()
+    .map(|s| s.trim().to_string())
+    .filter(|s| !s.is_empty())
+    .collect()
 }
 
 impl AppState {
@@ -246,6 +272,20 @@ impl AppState {
         let unicast_sessions = crate::unicast_sessions::Registry::new();
         unicast_sessions.set_idle_secs(settings.server.unicast_session_idle_secs);
 
+        // Resolved before the struct literal: both handles are moved into `Self`
+        // below, and the interface list needs `settings`, which is moved too.
+        //
+        // ① The IPTV interfaces the host line total covers. `[network]` needs a
+        //    restart to change, so resolving once here is exact, not a cache.
+        // ② The playback-scoped traffic ledger (the numbers /status leads with):
+        //    it samples the channel registry + the unicast-session registry, so it
+        //    can only ever see traffic that belongs to a play.
+        let iptv_ifaces = iptv_ifaces(&settings);
+        let playback_traffic = crate::playback_traffic::PlaybackTraffic::start(
+            Arc::clone(&streaming_registry),
+            Arc::clone(&unicast_sessions),
+        );
+
         let state = Self {
             db,
             settings,
@@ -266,7 +306,8 @@ impl AppState {
             public_addr,
             config_path,
             start_time: std::time::Instant::now(),
-            host_stats: HostStats::start(),
+            host_stats: HostStats::start(iptv_ifaces),
+            playback_traffic,
         };
 
         // Start the no-data watchdog (auto source switch + persistence of the

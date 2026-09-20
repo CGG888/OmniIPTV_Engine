@@ -91,6 +91,20 @@
     });
   }
 
+  // 第二行提示：IPTV 线路（整机网卡口径，但**只含 [network] 配置的网卡**）。
+  // 没有配置 IPTV 网卡时不能拿"全机所有网卡"来充数（那正是这次要修的口径问题），
+  // 所以这里明说"未配置"，并指到设置页。
+  function lineHint(s, dir) {
+    if (!s.net_scoped) {
+      return '<div class="src-url">IPTV 线路：未配置 [network] 网卡（设置→服务器/网络参数）</div>';
+    }
+    var ifs = (s.net_ifaces || []).join("+") || "-";
+    var bps = dir === "rx" ? (s.net_rx_bps || 0) : (s.net_tx_bps || 0);
+    var tot = dir === "rx" ? (s.net_rx_total || 0) : (s.net_tx_total || 0);
+    return '<div class="src-url">IPTV 线路 ' + esc(ifs) + " " + fmtBps(bps) +
+      " · 累计 " + fmtGB(tot) + "（网卡开机以来）</div>";
+  }
+
   function renderSys(s) {
     if (!s) return;
     var cpuEl = $("t-cpu"), memEl = $("t-mem"),
@@ -112,11 +126,16 @@
     if (usedPct > 90) memEl.classList.add("bad");
     else if (usedPct > 75) memEl.classList.add("warn2");
 
-    var rx = s.net_rx_bps || 0, tx = s.net_tx_bps || 0;
+    var rx = s.play_rx_bps || 0, tx = s.play_tx_bps || 0;
     rxEl.querySelector(".val").textContent = fmtBps(rx);
     txEl.querySelector(".val").textContent = fmtBps(tx);
-    $("rxHint").textContent = "引擎接收(组播进入) · 累计 " + fmtGB(s.net_rx_total || 0);
-    $("txHint").textContent = "引擎发送(向客户端) · 累计 " + fmtGB(s.net_tx_total || 0);
+    // 主数字 = 播放流量（按正在播的组播 ip:port / 单播上游 host:port 匹配，
+    // 引擎自身账本，进程内累计）。第二行是**只含 [network] 里配的 IPTV 网卡**
+    // 的线路总量 —— 看"线路是否被打满"用后者，看"谁在吃带宽"用前者。
+    $("rxHint").innerHTML = "播放接收(组播组+单播上游) · 累计 " + fmtGB(s.play_rx_total || 0) +
+      lineHint(s, "rx");
+    $("txHint").innerHTML = "播放发送(向播放器) · 累计 " + fmtGB(s.play_tx_total || 0) +
+      lineHint(s, "tx");
 
     // History for the trend canvases.
     var now = Date.now();
@@ -331,6 +350,11 @@
       }
       prev[key] = { ts: now, packets: ch.packets_total, bytes: ch.bytes_total };
 
+      // 该组的 RX/TX 由服务端账本按 `组播 ip:port` 采样（1s），比页面自己差分
+      // 更稳（WS 推送节奏不固定）；字段缺失时才退回本地差分。
+      var kbRx = (ch.rx_bps != null) ? (ch.rx_bps * 8 / 1000) : kbps;
+      var kbTx = (ch.tx_bps != null) ? (ch.tx_bps * 8 / 1000) : 0;
+
       var row = document.createElement("tr");
       row.className = "chan-click";
       var isOpen = !!openKeys[key];
@@ -342,7 +366,8 @@
         "<td>" + modeTxt(ch.mode) + (ch.fcc && ch.fcc !== "none" ? "<div>" + fccTxt(ch.fcc) + "</div>" : "") + "</td>" +
         '<td class="num">' + (ch.viewers || 0) + "</td>" +
         '<td class="num">' + (pps ? pps.toFixed(0) : "-") + "</td>" +
-        '<td class="num">' + (kbps ? fmtRate(kbps) : "-") + "</td>" +
+        '<td class="num">' + (kbRx ? fmtRate(kbRx) : "-") + "</td>" +
+        '<td class="num">' + (kbTx ? fmtRate(kbTx) : "-") + "</td>" +
         '<td class="num">' + (ch.dropped_subs_total || 0) + "</td>" +
         '<td class="num">' + fmtDur(ch.age_secs || 0) + "</td>";
 
@@ -350,7 +375,7 @@
       detail.className = "detail-row";
       detail.style.display = isOpen ? "" : "none";
       var detailCell = document.createElement("td");
-      detailCell.colSpan = 9;
+      detailCell.colSpan = 10;
       detailCell.innerHTML = buildDetail(ch);
       detail.appendChild(detailCell);
 
@@ -537,13 +562,20 @@
         var sess = esc(s.example_path) +
           (s.peer ? '<div class="src-url">peer: ' + esc(s.peer) + "</div>" : "");
         var status = s.last_status ? String(s.last_status) : "-";
+        var rxb = (s.rx_bytes || 0), txb = (s.tx_bytes || 0);
+        // 单播/回看一路既收也发（上游→引擎→播放器），所以收发分两栏：合并成
+        // 一个数就无法和顶部"播放 RX / TX"对上账。
+        var rates = (s.rx_bps != null || s.tx_bps != null)
+          ? '<div class="src-url">' + fmtRate((s.rx_bps || 0) * 8 / 1000) + " / " +
+            fmtRate((s.tx_bps || 0) * 8 / 1000) + "</div>"
+          : "";
         return (
           "<tr><td>" + (kinds[s.kind] || esc(s.kind)) + " " +
           (modes[s.mode] || "") + "</td>" +
           "<td>" + up + "</td>" +
           "<td>" + sess + "</td>" +
           '<td class="num">' + (s.requests || 0) + "</td>" +
-          '<td class="num">' + fmtBytes(s.bytes) + "</td>" +
+          '<td class="num">' + fmtBytes(rxb) + " / " + fmtBytes(txb) + rates + "</td>" +
           '<td class="num">' + fmtDur(s.idle_secs || 0) + "</td>" +
           '<td class="num">' + status + "</td></tr>"
         );

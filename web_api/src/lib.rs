@@ -32,6 +32,7 @@ pub mod error;
 pub mod state;
 pub mod web_assets;
 pub mod host_stats;
+pub mod playback_traffic;
 pub mod log_stream;
 pub mod log_tail;
 pub mod auto_failover;

@@ -4035,3 +4035,37 @@ R24 删产物**先整份校验再动手**（过去"删掉前两个再报 400"，
 ## Review
 
 - 2026-09-17 10:32: **实施完成（待 e2e 与门禁）**。设计取舍：① **不引入"按缺口精确丢"的复杂自适应**——总量由缺口决定，策略只需保证"低水位 + 可解码 + 不抖动"，因此用固定低/高水位 + I 帧搜索即可，参数少、可解释；② **宁可等一个 GOP 也不 mid-GOP 硬切**：切在 GOP 中间会让解码器花掉整个 GOP 才恢复，比多几百毫秒延迟更难看（这也是为什么 `live_skip_len` 返回 `Option`）；③ **判定与策略分离**：阶段一只打标一次，阶段二只做"低水位维护"，避免"每一批都重新判定"造成的反复横跳；④ 保留 `catchup_cut` 给 `?fcc_handover=live`（那条路径是"起播就跳播"，语义不同）。本地：`cargo check --workspace --all-targets` = 0，`cargo test -p omni_core_network` = 65 passed。
+
+---
+
+# RX-TX-SCOPE — /status 下行 RX / 上行 TX 改口径（播放流量账本 + IPTV 线路总量）
+
+## 背景
+
+用户 2026-09-20 反馈：`/status` 两张卡片的 RX/TX "统计了所有的流量"，**只能统计实时播放的相关组播和单播地址的流量**
+（"设置里面设置了相关的端口还要匹配上地址"），并明确"**整机网卡可以保留，但只能是 IPTV 线路的总量，不是所有网卡，
+要根据设置里 IPTV 相关参数处理**"。
+
+现状（分析结论）：`host_stats::read_net` 读 `/proc/net/dev` 时**除 `lo` 外所有接口一律相加**，只有"不是 lo"一个条件；
+`/proc/net/dev` 不带地址/端口，所以"按地址+端口匹配"在该数据源上无法实现。引擎内部其实**已有**按地址+端口记账的
+计数器（频道 `bytes_total`、FCC `unicast_bytes`、单播会话转发字节），缺的只是：组播观众出口的**真实字节数**
+（原先只数帧、按平均帧长估码率）与单播会话 RX/TX 的**拆分**。
+
+## 任务清单
+
+- [x] 1. [core_network] `ChannelState` 增 `fcc: Arc<FccTraffic>`（`omni_compat::AtomicU64` 版 rx/tx，FCC 突发专用）+ `FccTraffic::add_rx/add_tx/snapshot`；`Subscriber` 增 `bytes_sent`，在 `write_frame` 的**两条发送路径**（单观众快路径 socket `send()` 的 `sent`、共享管道 `write()` 的 `w`）累加；`SubscriberInfo`/`ChannelSnapshot` 暴露 `bytes_sent`、`fcc_rx_bytes_total`、`fcc_tx_bytes_total`。
+- [x] 2. [core_network] `ChannelRegistry::fcc_traffic(&key)`（给前置 FCC 突发循环用，锁序与 `snapshot()` 一致）与 `traffic_snapshot()`（只回 4 个字节计数，不克隆订阅者列表）。
+- [x] 3. [core_network] `splice_server`：FCC 突发主循环 + 切组播后的 tail 循环 + `fcc_handover_wait` 三处按"收到数据报"计 RX、按"写进播放器成功"计 TX（调用点传给 `fcc_handover_wait` 一个 `Option<&Arc<FccTraffic>>`）。
+- [x] 4. [web_api] `unicast_sessions`：`bytes` 拆成 `rx_bytes`/`tx_bytes`（`add_rx`/`add_tx`），会话快照同名字段；`/http` 播放列表（`raw.len()`/`bytes.len()`）、`stream_http_body`（上游 `read` n / 发出的 chunk）、`stream_rtsp_interleaved`（上游 `read` n / 去头后的 `ts.len()`）三处分别记账。
+- [x] 5. [web_api] 新增 `playback_traffic.rs`：1s 采样 + **按键差分**（组播 `ip:port` 四元组、单播 `mode|authority|group`）+ 进程内累计 + 方向拆分 + 逐地址明细；`state.rs` 接线（`AppState.playback_traffic`，在结构体字面量之前克隆两个注册表句柄）。
+- [x] 6. [web_api] `host_stats`：`read_net(&ifaces)` 只读**配置的 IPTV 网卡**；`effective_ifaces` 去空/去重/**丢桥保端口**（`/sys/class/net/<n>/master`）；新增 `net_scoped`/`net_ifaces`；修正 `net_*_total` 的 "since process start" 注释（实为网卡开机以来）；`HostStats::start(ifaces)`；`state::iptv_ifaces()` 从 `[network]` 三个键取值。
+- [x] 7. [web_api] `build_diag`：`sys` 新增 `play_*`（速率/进程内累计/方向拆分/`play_samples`）与 `net_scoped`/`net_ifaces`；`streaming.channels[].rx_bps|tx_bps`（按 `ip:port` 匹配）与 `streaming.unicast[].rx_bps|tx_bps`（按 `mode|authority|group` 匹配，避免同上游多路互相串数）。
+- [x] 8. [web_api/ui] `/status`：卡片改「播放下行 RX / 播放上行 TX」（主数字=播放账本；副行=`IPTV 线路 <网卡> x Mbps · 累计 y（网卡开机以来）`，未配置时明说"未配置 [network] 网卡"），趋势标题改"播放带宽"，频道表新增「上行 TX」列（`colSpan` 9→10），单播表「已转发」→「收 / 发」（累计 + 速率两行）。
+- [x] 9. [test] 单测：单播会话 RX/TX 拆分（`ours.rx_bytes==1700 / tx_bytes==1354`、整路 `tx_bytes==7640`）+ `effective_ifaces` 去空/去重 + 空作用域读 0（`read_net(&[]) == Some((0,0))`，不得回退全机）。
+- [x] 10. [docs] `开发参考.md` 新增「播放流量统计口径（下行 RX / 上行 TX，2026-09-18）」一节（含口径说明与两套数字的分工）+ `/api/diag` 行补注；`经验与教训.md` 新增"整机网卡口径冒充播放口径"；`文档更新日志.md` 新增本批条目；`任务台账.md` 登记；本文件。
+- [ ] 11. [gate] **按用户要求改走 GitHub 自托管 runner**：`.github/workflows/ci.yml` 加回 `push: branches: [main]`（+ 文档路径 `paths-ignore`），**不走本地 WSL 门禁**；push 后核对 `check`（`cargo check --workspace --all-targets --locked`）与 `test` 两 job 结论，失败即修。
+- [ ] 12. [accept] 用户实机复测：无播放时两张卡片应≈0（不再跟着 WAN/其它进程跳）；播放一个组播频道后 RX/TX 与该频道码率对得上；频道表「下行 RX / 上行 TX」两列与单播表「收 / 发」可信；副行 IPTV 线路数字只随配置的网卡变化。
+
+## Review
+
+- 2026-09-20 13:58: **实施完成（待 GitHub 门禁与实机复测）**。设计取舍：① **A 方案（引擎侧账本）而非内核 nftables/conntrack**——真实需求是"只统计播放"，而注册表本身就是按 `组播 ip:port` / `上游 host:port` 组织的，天然满足"端口+地址匹配"；内核方案要 root + 动态集合、组播又不经 conntrack，且对"谁在吃带宽"没有帮助。② **出口字节只在两条发送路径的共同点计**（`Subscriber::write_frame`），避免直连/管道各写一套计数；代价是"交给客户端 sink 的字节"而非 ACK 过的字节，已写进文档与 UI 口径说明。③ **FCC 突发单独用 `omni_compat::AtomicU64`**：只有它能同时满足"前置线程逐包加、采样线程 1s 读"且不抢频道状态锁；该 shim 文档不建议逐包使用，故在注释里写明作用域（仅 zap 期几秒）与量级（≈0.02% CPU）。④ **未配置 IPTV 网卡时不给整机数字**：显式 `net_scoped=false` + 面板提示，绝不悄悄退回"全接口求和"（那正是本次要修的错）。⑤ 采样按键差分 + `saturating_sub`：频道/会话消失只损失一拍增量、计数器复位读作 0，不会出现"重组播从 0 重算"的尖峰。门禁：按用户 2026-09-20 指示**跳过本地 WSL 门禁**，改由 GitHub 自托管 runner 跑 `check`/`test`。

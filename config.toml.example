@@ -48,6 +48,13 @@ admin_token_mode = "off"  # off, write, all
 multicast_ttl = 64
 multicast_recv_buffer_mb = 16
 
+# ⚠️ 本节的三个网卡键（multicast_interface / unicast_interface / fcc_interface）除了决定
+# 收发走哪张卡之外，**还决定 /status 上"IPTV 线路"总量的统计范围**：面板顶部卡片的副行
+# 只汇总这里配置的网卡（自动去重），**不会**再把主机上所有网卡（WAN/WiFi/SSH/EPG 抓取/
+# 控制台轮询/其它进程）加在一起。三个键都不配时，副行显示"未配置 [network] 网卡"而不给数字。
+# 注意：卡片的主数字（播放 RX/TX）不依赖本项 —— 它按正在播放的组播 ip:port 与单播上游
+# host:port 从引擎自己的账本统计，只在播放时才有量。
+
 # Network interface for multicast join (default when a channel URL has no "rtp://eth2@..." prefix).
 # Per-channel "rtp://<iface>@<ip>:<port>" URLs override this.
 multicast_interface = "eth2"

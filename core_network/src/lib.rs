@@ -26,6 +26,7 @@ pub use stream_server::{StreamServer, ChannelManager, FccProvider, StreamHealth,
 pub use splice_server::{start_front_server, FrontServerConfig};
 pub use channel::{
     rtp_payload_range, strip_rtp_payload, ChannelCfg, ChannelKey, ChannelMode, ChannelRegistry,
+    ChannelTraffic, FccTraffic,
 };
 pub use capacity::{derive_channel_caps, raise_nofile, resolved_channel_caps};
 pub use iface::{ipv4_of, pin_socket, Pin};

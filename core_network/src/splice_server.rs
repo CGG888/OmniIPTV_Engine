@@ -616,7 +616,14 @@ fn handle_rtp_subscribe(
         // rendezvous: keep feeding its tail until the multicast catches up.
         let mut tail_packets = 0u64;
         if let Some(h) = &handover {
-            tail_packets = fcc_handover_wait(&sess, h, client.as_raw_fd(), multicast_ip, port);
+            tail_packets = fcc_handover_wait(
+                &sess,
+                h,
+                client.as_raw_fd(),
+                multicast_ip,
+                port,
+                registry.fcc_traffic(&key).as_ref(),
+            );
         }
         // Tell the operator's FCC server where we are: the reference sends the
         // **first multicast sequence + 2** so the server can stop relaying at
@@ -837,6 +844,10 @@ fn fcc_prelude(
     // Publish the phase for /status: this is what makes the "stream format" of a
     // channel visibly change (FCC 单播起播 → 已切组播) while it keeps playing.
     registry.set_fcc_phase(key, 1);
+    // Byte counters for the playback-traffic ledger: during a zap the picture
+    // comes from this operator unicast feed, so without these the panel would
+    // report ~0 播放 RX/TX for the very seconds the viewer waits for a picture.
+    let traffic = registry.fcc_traffic(key);
     let mut announced_unicast = false;
     // Datagrams that looked like media but carried no 188-aligned MPEG-TS.
     let mut non_media = 0u64;
@@ -1093,6 +1104,11 @@ fn fcc_prelude(
                             break;
                         }
                     };
+                    if delivered {
+                        if let Some(t) = &traffic {
+                            t.add_tx(payload.len());
+                        }
+                    }
                     // Publish the delivered progress for the handover rendezvous.
                     // The rx thread compares every multicast frame against it and
                     // arms the subscriber on the exact continuation frame.
@@ -1134,6 +1150,9 @@ fn fcc_prelude(
                         sample_bytes = 0;
                     }
                     sample_bytes = sample_bytes.saturating_add(n as u64);
+                    if let Some(t) = &traffic {
+                        t.add_rx(n);
+                    }
                 }
                 fcc::Action::SwitchToMulticast => break,
                 fcc::Action::ResendRequest => {
@@ -1207,8 +1226,15 @@ fn fcc_prelude(
                     }
                     if let Some(payload) = crate::channel::fcc_media_payload(&buf[..n]) {
                         tail_packets += 1;
+                        if let Some(t) = &traffic {
+                            t.add_rx(n);
+                        }
                         match write_client(tcp_fd, payload) {
-                            Ok(true) => {}
+                            Ok(true) => {
+                                if let Some(t) = &traffic {
+                                    t.add_tx(payload.len());
+                                }
+                            }
                             Ok(false) => backpressure = backpressure.saturating_add(1),
                             Err(_) => {
                                 end_reason = "player write failed";
@@ -1307,6 +1333,7 @@ fn fcc_handover_wait(
     tcp_fd: libc::c_int,
     mcast_ip: Ipv4Addr,
     mcast_port: u16,
+    traffic: Option<&Arc<crate::channel::FccTraffic>>,
 ) -> u64 {
     if handover.armed() {
         return 0;
@@ -1365,8 +1392,14 @@ fn fcc_handover_wait(
                     continue;
                 }
                 if let Some(payload) = crate::channel::fcc_media_payload(&buf[..n]) {
+                    if let Some(t) = traffic {
+                        t.add_rx(n);
+                    }
                     if write_client(tcp_fd, payload).is_err() {
                         break;
+                    }
+                    if let Some(t) = traffic {
+                        t.add_tx(payload.len());
                     }
                     tail_packets += 1;
                     handover.note_psi(payload);

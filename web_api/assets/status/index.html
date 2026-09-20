@@ -77,22 +77,22 @@
     <div class="card" id="t-drop"><div class="lbl">慢客户端丢弃</div><div class="val">-</div><div class="hint" id="dropHint">累计 / 近期速率</div></div>
     <div class="card" id="t-cpu"><div class="lbl">CPU 占用</div><div class="val">-</div><div class="hint" id="cpuHint">系统负载</div></div>
     <div class="card" id="t-mem"><div class="lbl">内存占用</div><div class="val">-</div><div class="hint" id="memHint">引擎 RSS / 系统可用</div></div>
-    <div class="card" id="t-rx"><div class="lbl">下行 RX</div><div class="val">-</div><div class="hint" id="rxHint">网卡接收 · 自启动累计</div></div>
-    <div class="card" id="t-tx"><div class="lbl">上行 TX</div><div class="val">-</div><div class="hint" id="txHint">网卡发送 · 自启动累计</div></div>
+    <div class="card" id="t-rx"><div class="lbl">播放下行 RX</div><div class="val">-</div><div class="hint" id="rxHint">正在播放的组播/单播地址</div></div>
+    <div class="card" id="t-tx"><div class="lbl">播放上行 TX</div><div class="val">-</div><div class="hint" id="txHint">发给播放器的字节</div></div>
     <div class="card" id="t-redir"><div class="lbl">源准入重定向</div><div class="val">-</div><div class="hint">备份源 302 累计</div></div>
     <div class="card" id="t-rej"><div class="lbl">无源目标拒绝</div><div class="val">-</div><div class="hint">无 active 组播 503 累计</div></div>
   </section>
 
   <section class="panel">
-    <h2>资源与带宽趋势 <span class="count">CPU · 内存 · 网卡上下行</span>
-      <span class="right">RX = 引擎接收(组播进入) · TX = 引擎发送(向客户端)</span></h2>
+    <h2>资源与带宽趋势 <span class="count">CPU · 内存 · 播放带宽</span>
+      <span class="right">RX = 播放接收(组播组 + 单播上游) · TX = 播放发送(向播放器)；卡片副行是 IPTV 线路网卡（只含设置里配的网卡）</span></h2>
     <div class="trend">
       <div class="trend-box">
         <div class="ttl">CPU <span class="mono">系统</span><span class="now" id="trCpuNow">-</span></div>
         <canvas id="trCpu" class="trend-cv" height="60"></canvas>
       </div>
       <div class="trend-box">
-        <div class="ttl">带宽 <span class="mono">RX 下行 / TX 上行</span><span class="now" id="trNetNow">-</span></div>
+        <div class="ttl">播放带宽 <span class="mono">RX 下行 / TX 上行</span><span class="now" id="trNetNow">-</span></div>
         <canvas id="trNet" class="trend-cv" height="60"></canvas>
       </div>
       <div class="trend-box">
@@ -110,7 +110,8 @@
         <thead>
           <tr>
             <th>组播频道</th><th>所属频道</th><th>状态</th><th>流格式</th>
-            <th class="num">观看</th><th class="num">包/秒</th><th class="num">速率</th>
+            <th class="num">观看</th><th class="num">包/秒</th><th class="num">下行 RX</th>
+            <th class="num">上行 TX</th>
             <th class="num">丢弃</th><th class="num">存活</th>
           </tr>
         </thead>
@@ -136,7 +137,7 @@
         <thead>
           <tr>
             <th>类型</th><th>上游</th><th>最近请求</th>
-            <th class="num">请求</th><th class="num">已转发</th><th class="num">空闲</th><th class="num">上游状态</th>
+            <th class="num">请求</th><th class="num">收 / 发</th><th class="num">空闲</th><th class="num">上游状态</th>
           </tr>
         </thead>
         <tbody id="uniBody"></tbody>

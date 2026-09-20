@@ -55,7 +55,13 @@ pub struct UnicastSession {
     /// 播放器地址（来自前端服务器注入的 `X-Omni-Peer`）。
     pub peer: String,
     pub requests: u64,
-    pub bytes: u64,
+    /// 从上游（运营商单播地址 `authority`）**读入**的字节数 —— 这一路的 RX。
+    /// HLS 一节 = 分片体（chunked 已解码后的载荷）；RTSP = TCP 上读到的交织包
+    /// （含 RTP 头）。
+    pub rx_bytes: u64,
+    /// **写出给播放器**的字节数 —— 这一路的 TX（HLS 分片/播放列表载荷、
+    /// RTSP 去头后的 TS）。
+    pub tx_bytes: u64,
     /// 最近一次上游状态码。
     pub last_status: u16,
     pub age_secs: u64,
@@ -71,7 +77,13 @@ struct Entry {
     example_path: String,
     peer: String,
     requests: u64,
-    bytes: u64,
+    /// Upstream-read bytes (this session's RX) / client-written bytes (its TX).
+    /// Kept apart because a unicast play is **both** directions at once — it
+    /// enters on the IPTV NIC and leaves on the LAN NIC — while the panel used to
+    /// show one merged number, which made "RX vs TX" on the top cards impossible
+    /// to reconcile with this table.
+    rx_bytes: u64,
+    tx_bytes: u64,
     last_status: u16,
     started: Instant,
     last_seen: Instant,
@@ -150,7 +162,8 @@ impl Registry {
                 example_path: path.to_string(),
                 peer: peer.to_string(),
                 requests: 0,
-                bytes: 0,
+                rx_bytes: 0,
+                tx_bytes: 0,
                 last_status: 0,
                 started: now,
                 last_seen: now,
@@ -187,7 +200,8 @@ impl Registry {
                 example_path: e.example_path.clone(),
                 peer: e.peer.clone(),
                 requests: e.requests,
-                bytes: e.bytes,
+                rx_bytes: e.rx_bytes,
+                tx_bytes: e.tx_bytes,
                 last_status: e.last_status,
                 age_secs: now.duration_since(e.started).as_secs(),
                 idle_secs: now.duration_since(e.last_seen).as_secs(),
@@ -223,12 +237,23 @@ impl Handle {
         self.with_entry(|e| e.last_status = code);
     }
 
-    /// 累加已转发的字节数（播放列表整包、流式分片按块）。
-    pub fn add_bytes(&self, n: u64) {
+    /// 累加**从上游读入**的字节数（这一路播放的 RX）。
+    ///
+    /// 与 [`Handle::add_tx`] 分开记：单播/回看同时占用两个方向（上游 → 引擎 →
+    /// 播放器），合并成一个数就无法回答"下行 RX 里有多少是单播来的"。
+    pub fn add_rx(&self, n: u64) {
         if n == 0 {
             return;
         }
-        self.with_entry(|e| e.bytes = e.bytes.saturating_add(n));
+        self.with_entry(|e| e.rx_bytes = e.rx_bytes.saturating_add(n));
+    }
+
+    /// 累加**写出给播放器**的字节数（这一路播放的 TX；播放列表整包、流式分片按块）。
+    pub fn add_tx(&self, n: u64) {
+        if n == 0 {
+            return;
+        }
+        self.with_entry(|e| e.tx_bytes = e.tx_bytes.saturating_add(n));
     }
 }
 
@@ -274,10 +299,12 @@ mod tests {
         let reg = Registry::new();
         let h1 = reg.begin("hls", "live", "10.0.0.5:8080", "/p/ch/index.m3u8", "192.168.1.9:5000");
         h1.status(200);
-        h1.add_bytes(354);
+        h1.add_rx(700);
+        h1.add_tx(354);
         // The segments of the same play land in the same session.
         let h2 = reg.begin("hls", "live", "10.0.0.5:8080", "/p/ch/1/seg1.ts", "192.168.1.9:5000");
-        h2.add_bytes(1000);
+        h2.add_rx(1000);
+        h2.add_tx(1000);
         // A different channel or authority is a different session.
         reg.begin("hls", "live", "10.0.0.5:8080", "/p/other/index.m3u8", "192.168.1.9:5000");
         reg.begin("rtsp", "live", "10.0.0.6:554", "/live", "192.168.1.9:5000");
@@ -292,7 +319,8 @@ mod tests {
             .find(|s| s.group == "/p/ch" && s.mode == "live")
             .expect("the channel's live session");
         assert_eq!(ours.requests, 2);
-        assert_eq!(ours.bytes, 1354);
+        assert_eq!(ours.tx_bytes, 1354);
+        assert_eq!(ours.rx_bytes, 1700);
         assert_eq!(ours.last_status, 200);
         assert_eq!(ours.peer, "192.168.1.9:5000");
         let replay = snaps
@@ -309,15 +337,15 @@ mod tests {
         let reg = Registry::new();
         // 分片先到（播放器可能先请求分片），再取播放列表。
         let seg = reg.begin("http", "catchup", "10.0.0.5:8080", "/p/ch/1/1000/x.ts", "192.168.1.9:5");
-        seg.add_bytes(7520);
+        seg.add_tx(7520);
         let man = reg.begin("hls", "catchup", "10.0.0.5:8080", "/p/ch/index.m3u8", "192.168.1.9:5");
-        man.add_bytes(120);
+        man.add_tx(120);
 
         let snaps = reg.snapshot();
         assert_eq!(snaps.len(), 1, "playlist + segments are one play");
         assert_eq!(snaps[0].mode, "catchup");
         assert_eq!(snaps[0].kind, "hls", "a play that has a manifest is an HLS play");
         assert_eq!(snaps[0].requests, 2);
-        assert_eq!(snaps[0].bytes, 7640, "the row counts the whole play");
+        assert_eq!(snaps[0].tx_bytes, 7640, "the row counts the whole play");
     }
 }

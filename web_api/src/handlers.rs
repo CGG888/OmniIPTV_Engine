@@ -268,6 +268,31 @@ pub(crate) async fn build_diag(state: &Arc<AppState>) -> Value {
         .map(|(cid, idx, st, at)| ((cid, idx), (st, at)))
         .collect();
 
+    // Playback-traffic ledger sample (see `web_api::playback_traffic`). Read
+    // **before** the per-channel rows below, which tag each channel with its own
+    // sampled RX/TX.
+    let play = state.playback_traffic.metrics().await;
+    // Per-address playback rates (multicast `ip:port`), so each channel row in
+    // `streaming.channels[]` can carry its own RX/TX without the page having to
+    // diff counters itself. Keyed exactly like the ledger's rows.
+    let play_by_addr: HashMap<(String, u16), (u64, u64)> = play
+        .channels
+        .iter()
+        .map(|c| ((c.multicast_ip.clone(), c.port), (c.rx_bps, c.tx_bps)))
+        .collect();
+    // Unicast rows keyed by `(mode, upstream host:port, group)` — the session's
+    // own identity, so two plays through one upstream host never share a number.
+    let play_by_upstream: HashMap<(String, String, String), (u64, u64)> = play
+        .unicast
+        .iter()
+        .map(|u| {
+            (
+                (u.mode.to_string(), u.authority.clone(), u.group.clone()),
+                (u.rx_bps, u.tx_bps),
+            )
+        })
+        .collect();
+
     let streaming_channels: Vec<Value> = streaming
         .channels
         .iter()
@@ -297,6 +322,13 @@ pub(crate) async fn build_diag(state: &Arc<AppState>) -> Value {
             json!({
                 "multicast_ip": c.multicast_ip.to_string(),
                 "port": c.port,
+                // Playback traffic of **this** group, sampled by the ledger and
+                // matched by `multicast_ip:port` (0 while the sampler has not
+                // ticked or the channel just started). `rx_bps` = payload received
+                // from the multicast incl. an FCC burst, `tx_bps` = payload handed
+                // to this channel's viewers — the two numbers the top cards sum.
+                "rx_bps": play_by_addr.get(&(c.multicast_ip.to_string(), c.port)).map(|v| v.0).unwrap_or(0),
+                "tx_bps": play_by_addr.get(&(c.multicast_ip.to_string(), c.port)).map(|v| v.1).unwrap_or(0),
                 "interface": c.interface.clone(),
                 "lifecycle": c.lifecycle,
                 "mode": c.mode,
@@ -534,6 +566,35 @@ pub(crate) async fn build_diag(state: &Arc<AppState>) -> Value {
             "mem_avail_kb": host.mem_avail_kb,
             "proc_rss_kb": host.proc_rss_kb,
             "mem_used_pct": host.mem_used_pct(),
+            // --- 播放流量（/status 主数字）------------------------------------
+            // Scoped to what is actually playing and matched by address+port:
+            // multicast groups from the channel registry, unicast/catch-up
+            // upstreams from the session registry, FCC bursts as part of their
+            // channel. Nothing here can see host/WAN/API traffic, which is what
+            // the old `net_*` numbers silently included.
+            "play_rx_bps": play.rx_bps,
+            "play_tx_bps": play.tx_bps,
+            // Process-lifetime playback bytes (immune to host reboots and to NIC
+            // counter resets — unlike `net_*_total` below, which is since boot).
+            "play_rx_total": play.rx_total,
+            "play_tx_total": play.tx_total,
+            "play_rx_multicast_bps": play.rx_multicast_bps,
+            "play_tx_multicast_bps": play.tx_multicast_bps,
+            "play_rx_fcc_bps": play.rx_fcc_bps,
+            "play_tx_fcc_bps": play.tx_fcc_bps,
+            "play_rx_unicast_bps": play.rx_unicast_bps,
+            "play_tx_unicast_bps": play.tx_unicast_bps,
+            // Ledger sample count: 0 bps with `samples > 0` = "nothing is
+            // playing", while `samples == 0` = "the sampler has not ticked yet".
+            "play_samples": play.samples,
+            // --- 整机网卡：**只含 [network] 配的 IPTV 网卡** -------------------
+            // Not "the host": the old implementation summed every interface
+            // except `lo`, which on a gateway reports WAN/SSH/EPG/API traffic and
+            // double counts bridged or VLANed interfaces. `net_scoped=false` means
+            // no IPTV interface is configured, so there is nothing to attribute —
+            // the panel says so instead of showing the whole machine.
+            "net_scoped": host.net_scoped,
+            "net_ifaces": host.net_ifaces.clone(),
             "net_rx_bps": host.net_rx_bps,
             "net_tx_bps": host.net_tx_bps,
             "net_rx_total": host.net_rx_total,
@@ -555,7 +616,25 @@ pub(crate) async fn build_diag(state: &Arc<AppState>) -> Value {
             "channels": streaming_channels,
             // Unicast / catch-up proxy sessions: they never enter the multicast
             // channel registry, so the panel used to show nothing for them.
-            "unicast": state.unicast_sessions.snapshot(),
+            // Matched by upstream `host:port` for the per-session RX/TX rates
+            // (the session struct stays the single source of truth for its own
+            // fields — the rates are the ledger's, so they are merged in here).
+            "unicast": state
+                .unicast_sessions
+                .snapshot()
+                .into_iter()
+                .map(|s| {
+                    let key = (s.mode.to_string(), s.authority.clone(), s.group.clone());
+                    let (rx_bps, tx_bps) =
+                        play_by_upstream.get(&key).copied().unwrap_or((0, 0));
+                    let mut v = serde_json::to_value(&s).unwrap_or_else(|_| json!({}));
+                    if let Some(o) = v.as_object_mut() {
+                        o.insert("rx_bps".to_string(), json!(rx_bps));
+                        o.insert("tx_bps".to_string(), json!(tx_bps));
+                    }
+                    v
+                })
+                .collect::<Vec<Value>>(),
         },
         "ws_console": {
             "connections": state.ws_connection_count(),
@@ -1485,7 +1564,7 @@ fn stream_rtsp_interleaved(
                 if ts.is_empty() {
                     continue;
                 }
-                session.add_bytes(ts.len() as u64);
+                session.add_tx(ts.len() as u64);
                 return Some((
                     Ok::<Bytes, io::Error>(Bytes::copy_from_slice(ts)),
                     (tcp, buf, session),
@@ -1507,6 +1586,10 @@ fn stream_rtsp_interleaved(
             match tcp.read(&mut chunk).await {
                 Ok(0) => return None,
                 Ok(n) => {
+                    // RX: everything the upstream TCP socket hands us (interleaved
+                    // framing and RTP headers included) — the player only ever sees
+                    // the stripped TS counted as TX above.
+                    session.add_rx(n as u64);
                     chunk.truncate(n);
                     buf.extend_from_slice(&chunk);
                 }
@@ -1890,7 +1973,11 @@ pub async fn http_proxy(
         let text = String::from_utf8_lossy(&raw).to_string();
         let rewritten = upstream::rewrite_manifest(&text, &host_port);
         let bytes = Bytes::from(rewritten.into_bytes());
-        session.add_bytes(bytes.len() as u64);
+        // A playlist is read whole, so both directions are known here: RX = the
+        // upstream body (post-dechunk payload), TX = the rewritten body the player
+        // receives (rewritten URLs make it marginally larger).
+        session.add_rx(raw.len() as u64);
+        session.add_tx(bytes.len() as u64);
         tracing::info!(
             "HTTP proxy rewrote playlist {}:{} ({} -> {} bytes)",
             host_port,
@@ -1992,8 +2079,9 @@ fn stream_http_body(
                     }
                     // Keep the /status session alive and count real payload
                     // bytes (this is the only place that sees them for a
-                    // streamed body).
-                    session.add_bytes(chunk.len() as u64);
+                    // streamed body). TX = what the player gets; the upstream
+                    // reads below are this session's RX.
+                    session.add_tx(chunk.len() as u64);
                     return Some((
                         Ok::<Bytes, io::Error>(Bytes::from(chunk)),
                         (tcp, rest, remaining, session),
@@ -2006,6 +2094,10 @@ fn stream_http_body(
                 match tcp.read(&mut chunk).await {
                     Ok(0) => return None,
                     Ok(n) => {
+                        // RX: the bytes this segment cost us upstream (the first
+                        // `pending` chunk was read during the header phase and is
+                        // only counted as TX below — at most one buffer's worth).
+                        session.add_rx(n as u64);
                         chunk.truncate(n);
                         pending = chunk;
                     }
