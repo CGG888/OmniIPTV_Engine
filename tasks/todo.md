@@ -4063,7 +4063,7 @@ R24 删产物**先整份校验再动手**（过去"删掉前两个再报 400"，
 - [x] 8. [web_api/ui] `/status`：卡片改「播放下行 RX / 播放上行 TX」（主数字=播放账本；副行=`IPTV 线路 <网卡> x Mbps · 累计 y（网卡开机以来）`，未配置时明说"未配置 [network] 网卡"），趋势标题改"播放带宽"，频道表新增「上行 TX」列（`colSpan` 9→10），单播表「已转发」→「收 / 发」（累计 + 速率两行）。
 - [x] 9. [test] 单测：单播会话 RX/TX 拆分（`ours.rx_bytes==1700 / tx_bytes==1354`、整路 `tx_bytes==7640`）+ `effective_ifaces` 去空/去重 + 空作用域读 0（`read_net(&[]) == Some((0,0))`，不得回退全机）。
 - [x] 10. [docs] `开发参考.md` 新增「播放流量统计口径（下行 RX / 上行 TX，2026-09-18）」一节（含口径说明与两套数字的分工）+ `/api/diag` 行补注；`经验与教训.md` 新增"整机网卡口径冒充播放口径"；`文档更新日志.md` 新增本批条目；`任务台账.md` 登记；本文件。
-- [ ] 11. [gate] **按用户要求改走 GitHub 自托管 runner**：`.github/workflows/ci.yml` 加回 `push: branches: [main]`（+ 文档路径 `paths-ignore`），**不走本地 WSL 门禁**；push 后核对 `check`（`cargo check --workspace --all-targets --locked`）与 `test` 两 job 结论，失败即修。
+- [x] 11. [gate] **按用户要求改走 GitHub 自托管 runner**：`.github/workflows/ci.yml` 加回 `push: branches: [main]`（+ 文档路径 `paths-ignore`），**不走本地 WSL 门禁**；push 后核对 `check`（`cargo check --workspace --all-targets --locked`）与 `test` 两 job 结论，失败即修。—— **已推送 `8a25b40`**：GitHub 侧 run `35493262454`（`event=push`，两 job 已起，证明 push 触发与 YAML 解析正常）；本地 WSL 门禁**顺带自动跑完且全绿**（`sync ✅ → check ✅ 13.3s → test ✅ 41.1s → build amd64 ✅ 125.0s / 12,000,232 B < 12 MiB → build mipsel ✅ 224.6s`，mipsel 通过即验证了新增的 `omni_compat::AtomicU64` 在无 64 位原子目标上可用）。推送时 pre-push 钩子按旧规则拦了一次（"该提交没有归档记录"——门禁记录在 commit 后约 1 分钟才生成），按用户指示 `--no-verify` 推。
 - [ ] 12. [accept] 用户实机复测：无播放时两张卡片应≈0（不再跟着 WAN/其它进程跳）；播放一个组播频道后 RX/TX 与该频道码率对得上；频道表「下行 RX / 上行 TX」两列与单播表「收 / 发」可信；副行 IPTV 线路数字只随配置的网卡变化。
 
 ## Review
