@@ -99,6 +99,21 @@ jobs:
       version: ${{ steps.select.outputs.version }}
       release: ${{ steps.select.outputs.release }}
     steps:
+      # 自报家门（与 ci.yml 同一行）：两个自托管 runner 共用同一组标签，
+      # 任务落到哪一台由调度决定；出问题时这一屏就能看出是哪台、缺什么工具。
+      - name: Runner identity
+        run: |
+          echo "runner name : ${RUNNER_NAME:-?}"
+          echo "host        : $(hostname) / $(nproc) cores"
+          echo "os          : $(grep -h PRETTY_NAME /etc/os-release 2>/dev/null | cut -d= -f2- | tr -d '"')"
+          echo "install dir : $(dirname "$(dirname "$RUNNER_WORKSPACE")")"
+          for t in rustc cargo zig; do
+            printf '%-11s ' "$t:"
+            if command -v "$t" >/dev/null 2>&1; then "$t" --version 2>/dev/null | head -n1; else echo MISSING; fi
+          done
+          echo "musl shim   : $(command -v x86_64-linux-musl-gcc || echo MISSING)"
+          echo "sdk cache   : $(ls -d "$RUNNER_TOOL_CACHE"/openwrt-sdk/*/ 2>/dev/null | head -n1 || echo MISSING)"
+
       - name: Checkout (LAN mirror -> API tarball -> github.com git)
         env:
           GH_TOKEN: ${{ github.token }}
@@ -267,6 +282,21 @@ jobs:
       TRIPLE: ${{ matrix.triple }}
       LABEL: ${{ matrix.label }}
     steps:
+      # 自报家门（与 ci.yml 同一行）：两个自托管 runner 共用同一组标签，
+      # 任务落到哪一台由调度决定；出问题时这一屏就能看出是哪台、缺什么工具。
+      - name: Runner identity
+        run: |
+          echo "runner name : ${RUNNER_NAME:-?}"
+          echo "host        : $(hostname) / $(nproc) cores"
+          echo "os          : $(grep -h PRETTY_NAME /etc/os-release 2>/dev/null | cut -d= -f2- | tr -d '"')"
+          echo "install dir : $(dirname "$(dirname "$RUNNER_WORKSPACE")")"
+          for t in rustc cargo zig; do
+            printf '%-11s ' "$t:"
+            if command -v "$t" >/dev/null 2>&1; then "$t" --version 2>/dev/null | head -n1; else echo MISSING; fi
+          done
+          echo "musl shim   : $(command -v x86_64-linux-musl-gcc || echo MISSING)"
+          echo "sdk cache   : $(ls -d "$RUNNER_TOOL_CACHE"/openwrt-sdk/*/ 2>/dev/null | head -n1 || echo MISSING)"
+
       - name: Checkout (LAN mirror -> API tarball -> github.com git)
         env:
           GH_TOKEN: ${{ github.token }}
@@ -466,6 +496,21 @@ jobs:
       TRIPLE: mipsel-unknown-linux-musl
       LABEL: mipsel
     steps:
+      # 自报家门（与 ci.yml 同一行）：两个自托管 runner 共用同一组标签，
+      # 任务落到哪一台由调度决定；出问题时这一屏就能看出是哪台、缺什么工具。
+      - name: Runner identity
+        run: |
+          echo "runner name : ${RUNNER_NAME:-?}"
+          echo "host        : $(hostname) / $(nproc) cores"
+          echo "os          : $(grep -h PRETTY_NAME /etc/os-release 2>/dev/null | cut -d= -f2- | tr -d '"')"
+          echo "install dir : $(dirname "$(dirname "$RUNNER_WORKSPACE")")"
+          for t in rustc cargo zig; do
+            printf '%-11s ' "$t:"
+            if command -v "$t" >/dev/null 2>&1; then "$t" --version 2>/dev/null | head -n1; else echo MISSING; fi
+          done
+          echo "musl shim   : $(command -v x86_64-linux-musl-gcc || echo MISSING)"
+          echo "sdk cache   : $(ls -d "$RUNNER_TOOL_CACHE"/openwrt-sdk/*/ 2>/dev/null | head -n1 || echo MISSING)"
+
       - name: Checkout (LAN mirror -> API tarball -> github.com git)
         env:
           GH_TOKEN: ${{ github.token }}
@@ -804,6 +849,21 @@ jobs:
     env:
       TRIPLE: x86_64-unknown-linux-musl
     steps:
+      # 自报家门（与 ci.yml 同一行）：两个自托管 runner 共用同一组标签，
+      # 任务落到哪一台由调度决定；出问题时这一屏就能看出是哪台、缺什么工具。
+      - name: Runner identity
+        run: |
+          echo "runner name : ${RUNNER_NAME:-?}"
+          echo "host        : $(hostname) / $(nproc) cores"
+          echo "os          : $(grep -h PRETTY_NAME /etc/os-release 2>/dev/null | cut -d= -f2- | tr -d '"')"
+          echo "install dir : $(dirname "$(dirname "$RUNNER_WORKSPACE")")"
+          for t in rustc cargo zig; do
+            printf '%-11s ' "$t:"
+            if command -v "$t" >/dev/null 2>&1; then "$t" --version 2>/dev/null | head -n1; else echo MISSING; fi
+          done
+          echo "musl shim   : $(command -v x86_64-linux-musl-gcc || echo MISSING)"
+          echo "sdk cache   : $(ls -d "$RUNNER_TOOL_CACHE"/openwrt-sdk/*/ 2>/dev/null | head -n1 || echo MISSING)"
+
       - name: Checkout (LAN mirror -> API tarball -> github.com git)
         env:
           GH_TOKEN: ${{ github.token }}
@@ -999,6 +1059,12 @@ jobs:
     needs: [resolve, build]
     if: ${{ success() && needs.resolve.outputs.release == 'true' }}
     steps:
+      - name: Runner identity
+        run: |
+          echo "runner name : ${RUNNER_NAME:-?}"
+          echo "host        : $(hostname) / $(nproc) cores"
+          echo "install dir : $(dirname "$(dirname "$RUNNER_WORKSPACE")")"
+
       - name: Download all packages
         uses: actions/download-artifact@v4
         with:

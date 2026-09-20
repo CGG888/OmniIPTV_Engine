@@ -70,6 +70,23 @@ jobs:
     runs-on: [self-hosted, linux, x64, omni-170]
     timeout-minutes: 60
     steps:
+      # 每次 job 先自报家门：两个自托管 runner 共用同一组标签
+      # （self-hosted, linux, x64, omni-170），任务落到哪一台由调度决定 ——
+      # 2026-09-20 排障时"哪个 job 死在 debian-170b 上"只能靠事后翻
+      # /srv/gh-runner2 路径去猜。这一行让它出现在日志第一屏。
+      - name: Runner identity
+        run: |
+          echo "runner name : ${RUNNER_NAME:-?}"
+          echo "host        : $(hostname) / $(nproc) cores"
+          echo "os          : $(grep -h PRETTY_NAME /etc/os-release 2>/dev/null | cut -d= -f2- | tr -d '"')"
+          echo "install dir : $(dirname "$(dirname "$RUNNER_WORKSPACE")")"
+          for t in rustc cargo zig; do
+            printf '%-11s ' "$t:"
+            if command -v "$t" >/dev/null 2>&1; then "$t" --version 2>/dev/null | head -n1; else echo MISSING; fi
+          done
+          echo "musl shim   : $(command -v x86_64-linux-musl-gcc || echo MISSING)"
+          echo "sdk cache   : $(ls -d "$RUNNER_TOOL_CACHE"/openwrt-sdk/*/ 2>/dev/null | head -n1 || echo MISSING)"
+
       # 检出用 `actions/checkout`：这个 workflow 的历次 run 里它都成功（2026-09-20 的
       # run 35493262454 / 35494333810），而 LAN 镜像优先那套（release.yml 用的）在
       # **刚推的 commit** 上会必然失败（镜像是拉镜像、滞后；见 release.yml 的
@@ -130,6 +147,23 @@ jobs:
     runs-on: [self-hosted, linux, x64, omni-170]
     timeout-minutes: 60
     steps:
+      # 每次 job 先自报家门：两个自托管 runner 共用同一组标签
+      # （self-hosted, linux, x64, omni-170），任务落到哪一台由调度决定 ——
+      # 2026-09-20 排障时"哪个 job 死在 debian-170b 上"只能靠事后翻
+      # /srv/gh-runner2 路径去猜。这一行让它出现在日志第一屏。
+      - name: Runner identity
+        run: |
+          echo "runner name : ${RUNNER_NAME:-?}"
+          echo "host        : $(hostname) / $(nproc) cores"
+          echo "os          : $(grep -h PRETTY_NAME /etc/os-release 2>/dev/null | cut -d= -f2- | tr -d '"')"
+          echo "install dir : $(dirname "$(dirname "$RUNNER_WORKSPACE")")"
+          for t in rustc cargo zig; do
+            printf '%-11s ' "$t:"
+            if command -v "$t" >/dev/null 2>&1; then "$t" --version 2>/dev/null | head -n1; else echo MISSING; fi
+          done
+          echo "musl shim   : $(command -v x86_64-linux-musl-gcc || echo MISSING)"
+          echo "sdk cache   : $(ls -d "$RUNNER_TOOL_CACHE"/openwrt-sdk/*/ 2>/dev/null | head -n1 || echo MISSING)"
+
       # 检出用 `actions/checkout`：这个 workflow 的历次 run 里它都成功（2026-09-20 的
       # run 35493262454 / 35494333810），而 LAN 镜像优先那套（release.yml 用的）在
       # **刚推的 commit** 上会必然失败（镜像是拉镜像、滞后；见 release.yml 的
