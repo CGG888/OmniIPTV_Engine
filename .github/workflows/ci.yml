@@ -30,13 +30,16 @@ name: CI
 #     `curl https://sh.rustup.rs | sh`，后者去 static.rust-lang.org 取 rustup-init：
 #     `curl (92) HTTP/2 stream 1 was not closed cleanly: PROTOCOL_ERROR`，卡 ~15 分钟才红
 #     （两个 job 都死在 "Install Rust" 这一步，`cargo check`/`cargo test` 从未开始）。
-#   - sh.rustup.rs 本身可达，所以把 **rustup 分发服务器**指向国内镜像即可（下面的
-#     `RUSTUP_DIST_SERVER` / `RUSTUP_UPDATE_ROOT`）；工具链已装好时整套步骤是空操作。
+#   - sh.rustup.rs 本身可达，所以把 **rustup 分发服务器**指向国内镜像即可。**取值与
+#     release.yml 的 workflow 级 env 逐字一致（rsproxy.cn）** —— 那边同一个 runner 上
+#     已经用这套镜像实测通过（见 release.yml "自托管 runner 到官方 dist 源不稳定…run
+#     35291109096" 的注释），ci.yml 不另选一个未验证的源。
+#   - 工具链已装好时整套步骤是空操作（幂等脚本先探测再装），持久 runner 上零网络。
 #   - crates 下载同样可能慢/断：job 内临时写 `./.cargo/config.toml` 指向 rsproxy.cn
 #     稀疏镜像（不可达则直连），与 Gitea 侧 `.gitea/workflows/ci.yml` 同一套口径。
 env:
-  RUSTUP_DIST_SERVER: https://mirrors.ustc.edu.cn/rust-static
-  RUSTUP_UPDATE_ROOT: https://mirrors.ustc.edu.cn/rust-static/rustup
+  RUSTUP_DIST_SERVER: https://rsproxy.cn
+  RUSTUP_UPDATE_ROOT: https://rsproxy.cn/rustup
 
 on:
   # 被 release.yml 调用（发版前门禁）
