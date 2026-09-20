@@ -107,10 +107,16 @@ jobs:
           echo "host        : $(hostname) / $(nproc) cores"
           echo "os          : $(grep -h PRETTY_NAME /etc/os-release 2>/dev/null | cut -d= -f2- | tr -d '"')"
           echo "install dir : $(dirname "$(dirname "$RUNNER_WORKSPACE")")"
-          for t in rustc cargo zig; do
+          # 工具链目录必须显式进 PATH：`run:` 步骤默认 PATH 里没有 ~/.cargo/bin
+          # （它是在后面的工具链步骤里才经 $GITHUB_PATH 注入的），否则这里的
+          # "rustc: MISSING" 只是 PATH 假象，会被误读成"这台没装 Rust"。
+          export PATH="$HOME/.cargo/bin:$PATH"
+          for t in rustc cargo rustup zig; do
             printf '%-11s ' "$t:"
             if command -v "$t" >/dev/null 2>&1; then "$t" --version 2>/dev/null | head -n1; else echo MISSING; fi
           done
+          echo "toolchains  : $(rustup toolchain list 2>/dev/null | tr '\n' ' ' || echo 'no rustup')"
+          echo "targets     : $(rustup target list --installed 2>/dev/null | tr '\n' ' ' || echo -)"
           echo "musl shim   : $(command -v x86_64-linux-musl-gcc || echo MISSING)"
           echo "sdk cache   : $(ls -d "$RUNNER_TOOL_CACHE"/openwrt-sdk/*/ 2>/dev/null | head -n1 || echo MISSING)"
 
@@ -290,10 +296,16 @@ jobs:
           echo "host        : $(hostname) / $(nproc) cores"
           echo "os          : $(grep -h PRETTY_NAME /etc/os-release 2>/dev/null | cut -d= -f2- | tr -d '"')"
           echo "install dir : $(dirname "$(dirname "$RUNNER_WORKSPACE")")"
-          for t in rustc cargo zig; do
+          # 工具链目录必须显式进 PATH：`run:` 步骤默认 PATH 里没有 ~/.cargo/bin
+          # （它是在后面的工具链步骤里才经 $GITHUB_PATH 注入的），否则这里的
+          # "rustc: MISSING" 只是 PATH 假象，会被误读成"这台没装 Rust"。
+          export PATH="$HOME/.cargo/bin:$PATH"
+          for t in rustc cargo rustup zig; do
             printf '%-11s ' "$t:"
             if command -v "$t" >/dev/null 2>&1; then "$t" --version 2>/dev/null | head -n1; else echo MISSING; fi
           done
+          echo "toolchains  : $(rustup toolchain list 2>/dev/null | tr '\n' ' ' || echo 'no rustup')"
+          echo "targets     : $(rustup target list --installed 2>/dev/null | tr '\n' ' ' || echo -)"
           echo "musl shim   : $(command -v x86_64-linux-musl-gcc || echo MISSING)"
           echo "sdk cache   : $(ls -d "$RUNNER_TOOL_CACHE"/openwrt-sdk/*/ 2>/dev/null | head -n1 || echo MISSING)"
 
@@ -504,10 +516,16 @@ jobs:
           echo "host        : $(hostname) / $(nproc) cores"
           echo "os          : $(grep -h PRETTY_NAME /etc/os-release 2>/dev/null | cut -d= -f2- | tr -d '"')"
           echo "install dir : $(dirname "$(dirname "$RUNNER_WORKSPACE")")"
-          for t in rustc cargo zig; do
+          # 工具链目录必须显式进 PATH：`run:` 步骤默认 PATH 里没有 ~/.cargo/bin
+          # （它是在后面的工具链步骤里才经 $GITHUB_PATH 注入的），否则这里的
+          # "rustc: MISSING" 只是 PATH 假象，会被误读成"这台没装 Rust"。
+          export PATH="$HOME/.cargo/bin:$PATH"
+          for t in rustc cargo rustup zig; do
             printf '%-11s ' "$t:"
             if command -v "$t" >/dev/null 2>&1; then "$t" --version 2>/dev/null | head -n1; else echo MISSING; fi
           done
+          echo "toolchains  : $(rustup toolchain list 2>/dev/null | tr '\n' ' ' || echo 'no rustup')"
+          echo "targets     : $(rustup target list --installed 2>/dev/null | tr '\n' ' ' || echo -)"
           echo "musl shim   : $(command -v x86_64-linux-musl-gcc || echo MISSING)"
           echo "sdk cache   : $(ls -d "$RUNNER_TOOL_CACHE"/openwrt-sdk/*/ 2>/dev/null | head -n1 || echo MISSING)"
 
@@ -857,10 +875,16 @@ jobs:
           echo "host        : $(hostname) / $(nproc) cores"
           echo "os          : $(grep -h PRETTY_NAME /etc/os-release 2>/dev/null | cut -d= -f2- | tr -d '"')"
           echo "install dir : $(dirname "$(dirname "$RUNNER_WORKSPACE")")"
-          for t in rustc cargo zig; do
+          # 工具链目录必须显式进 PATH：`run:` 步骤默认 PATH 里没有 ~/.cargo/bin
+          # （它是在后面的工具链步骤里才经 $GITHUB_PATH 注入的），否则这里的
+          # "rustc: MISSING" 只是 PATH 假象，会被误读成"这台没装 Rust"。
+          export PATH="$HOME/.cargo/bin:$PATH"
+          for t in rustc cargo rustup zig; do
             printf '%-11s ' "$t:"
             if command -v "$t" >/dev/null 2>&1; then "$t" --version 2>/dev/null | head -n1; else echo MISSING; fi
           done
+          echo "toolchains  : $(rustup toolchain list 2>/dev/null | tr '\n' ' ' || echo 'no rustup')"
+          echo "targets     : $(rustup target list --installed 2>/dev/null | tr '\n' ' ' || echo -)"
           echo "musl shim   : $(command -v x86_64-linux-musl-gcc || echo MISSING)"
           echo "sdk cache   : $(ls -d "$RUNNER_TOOL_CACHE"/openwrt-sdk/*/ 2>/dev/null | head -n1 || echo MISSING)"
 
@@ -1064,6 +1088,9 @@ jobs:
           echo "runner name : ${RUNNER_NAME:-?}"
           echo "host        : $(hostname) / $(nproc) cores"
           echo "install dir : $(dirname "$(dirname "$RUNNER_WORKSPACE")")"
+          # release job 只下载/汇总产物，不编译：这里报工具链没有意义，
+          # 只报身份即可（与其它 job 的完整版区分开）。
+          echo "os          : $(grep -h PRETTY_NAME /etc/os-release 2>/dev/null | cut -d= -f2- | tr -d '"')"
 
       - name: Download all packages
         uses: actions/download-artifact@v4
