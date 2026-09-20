@@ -149,6 +149,11 @@ Rust 编写的 IPTV 智能网关（组播→HTTP，splice 半零拷贝）。现�
   **推送由本插件执行**（`POST /push`，先过与 pre-push 同一套判定，再 `git push github <ref>`，token 经一次性 0600 文件、`finally` 删）。
   **红线**：token **永不经过浏览器/`/config`/`/status`/SSE/日志/argv/父进程 env**，对外只给**指纹**（`sha256` 前 8 位）；
   无凭据或**同 host 有多条 host 级凭据（歧义）**时必须 **fail-closed**，绝不拿别的仓库的 token 去推。
+  **PAT 必须有 `workflow` scope（否则任何 workflow 改动都推不上去）**：实测 2026-09-20 —— 插件 `POST /push` 报
+  `! [remote rejected] HEAD -> main (refusing to allow a Personal Access Token to create or update workflow .github/workflows/ci.yml without workflow scope)`；
+  而同一台机器上手工 `git push` 却能过，因为**同 host 有两条 host 级 CGG888 凭据**（指纹 `56d5c24f` / `37221185`：
+  Windows 凭据管理器一条、`~/.git-credentials` 一条）**scope 不同、选中的那条不同**。两条凭据必须一致（同一条带
+  `workflow` 的 PAT），或删掉过期那条；否则"改 `.github/**` 的提交"会出现"手工能推、插件推不了"的诡异分工。
   **验收 → 自动推送 → 删远端包 → 反馈（2026-09-13）**：面板点「验收通过」即视为**同意推送 + 同意回收远端包**
   （设置项 `autoPushOnAccept` 默认开）：agent 自动跑与 `POST /push` 相同的路径（先过 push-check），结果写进 `acceptance.push`；
   随后**把验收快照里的远端包从 WSL `dist/` 删掉**（`acceptance.remoteDeleted`；**本地那份保留**，
@@ -195,4 +200,4 @@ Rust 编写的 IPTV 智能网关（组播→HTTP，splice 半零拷贝）。现�
 
 ---
 
-> 最后更新：2026-09-20 13:58
+> 最后更新：2026-09-20 17:00
