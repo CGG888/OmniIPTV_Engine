@@ -1,13 +1,13 @@
 # ---------------------------------------------------------------------------
 # OmniIPTV Engine — CI (code gate)
 #
-# 触发条件（2026-09-12 起）：**只在发版链路里运行**。
-#   - 唯一入口是 release.yml（打 `v*` tag，或手动 workflow_dispatch 发版）通过
-#     `workflow_call` 调用本流程，作为发布前的编译 + 测试门禁；
-#   - 平时 `push main` / `pull_request` **一律不触发**（省 Actions 额度）。
-#     日常编译门禁由本地 WSL 代理负责：`node tools/dsh-wsl-agent/agent/wsl-agent.mjs … --auto`
-#     （见 AGENTS §0.1 / §7）。
-#   - 保留 workflow_dispatch 仅供人工单独跑一次门禁（不产出任何发布物）。
+# 触发条件（2026-09-20 更新）：**push main 也跑门禁**（用户要求：本地门禁可以不跑，直接在 GitHub 上跑）。
+#   - `push: branches: [main]`（忽略纯文档路径，见下方 `on:`）—— GitHub 侧已是自托管 runner，
+#     不再消耗 Actions 额度，所以 2026-09-12 "省额度所以不触发 push" 的前提已消失；
+#   - `workflow_call`：release.yml（打 `v*` tag / 手动发版）的发布前门禁，保持不变；
+#   - `workflow_dispatch`：人工单独跑一次门禁（不产出任何发布物）。
+#   本地 WSL 门禁（`node tools/dsh-wsl-agent/agent/wsl-agent.mjs … --auto`，AGENTS §7）仍然可用、
+#   仍然优先，但**不再是本仓库唯一的门禁路径**。
 #
 # 快速编译门禁：在 Linux runner 上对 workspace 做 cargo check。
 #   - 本仓库包含 Linux-only 代码 (nix/splice/IGMP)，Windows 无法编译。
@@ -30,12 +30,19 @@ on:
   workflow_call:
   # 人工单独跑门禁（不产发布物）
   workflow_dispatch:
-  # 注：本仓库**没有 push 触发源** —— 推 main 不跑任何 workflow（日常门禁走本地 WSL 代理，AGENTS §7）。
-  # 本地门禁按改动类型分级，若将来恢复 push 触发，**paths-ignore 必须与之一致**（AGENTS §6 推送前置）：
-  #   纯文档（*.md / docs/** / tasks/**）                          → 免门禁
-  #   工具改动（tools/**、.githooks/**、.github/**、.claude/**）    → 只 check，不出包（不进产物）
-  #   进产物的改动（src / packaging / web_api / Cargo.toml）        → check + build + 实体机验收
-  # 也就是说：忽略路径时**别只忽略文档**，工具路径同样不该触发编译门禁。
+  # 2026-09-20：**push main 触发门禁**（用户要求：本地门禁可以不跑，直接在 GitHub 上跑）。
+  # 前提是 GitHub 侧已改用自托管 runner（`[self-hosted, linux, x64, omni-170]`，见下），
+  # 自托管不计 Actions 额度 —— 原先关掉 push 触发就是为了省额度，这条约束已不存在。
+  # paths-ignore 与 AGENTS §6 的改动分级一致：**纯文档不跑**（`*.md` / 任何层的 `*.md` /
+  # `docs/**` / `tasks/**`），其余（代码、工具、workflow 自身）一律跑。工具改动也会跑 test：
+  # 在自托管 runner 上这只是一次多余的回归，比"改了 tools 却没人验证"划算。
+  push:
+    branches: [main]
+    paths-ignore:
+      - '*.md'
+      - '**/*.md'
+      - 'docs/**'
+      - 'tasks/**'
 
 concurrency:
   group: ci-${{ github.workflow }}-${{ github.ref }}
