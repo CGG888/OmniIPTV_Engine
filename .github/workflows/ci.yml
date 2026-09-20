@@ -25,6 +25,19 @@
 # ---------------------------------------------------------------------------
 name: CI
 
+# 自托管 runner 的网络现实（2026-09-20 实测，run 35493262454 的失败点）：
+#   - runner `debian-170` 上**没有 rustup**，`dtolnay/rust-toolchain` 于是走
+#     `curl https://sh.rustup.rs | sh`，后者去 static.rust-lang.org 取 rustup-init：
+#     `curl (92) HTTP/2 stream 1 was not closed cleanly: PROTOCOL_ERROR`，卡 ~15 分钟才红
+#     （两个 job 都死在 "Install Rust" 这一步，`cargo check`/`cargo test` 从未开始）。
+#   - sh.rustup.rs 本身可达，所以把 **rustup 分发服务器**指向国内镜像即可（下面的
+#     `RUSTUP_DIST_SERVER` / `RUSTUP_UPDATE_ROOT`）；工具链已装好时整套步骤是空操作。
+#   - crates 下载同样可能慢/断：job 内临时写 `./.cargo/config.toml` 指向 rsproxy.cn
+#     稀疏镜像（不可达则直连），与 Gitea 侧 `.gitea/workflows/ci.yml` 同一套口径。
+env:
+  RUSTUP_DIST_SERVER: https://mirrors.ustc.edu.cn/rust-static
+  RUSTUP_UPDATE_ROOT: https://mirrors.ustc.edu.cn/rust-static/rustup
+
 on:
   # 被 release.yml 调用（发版前门禁）
   workflow_call:
@@ -57,10 +70,43 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v4
 
-      - name: Install Rust (pinned by rust-toolchain.toml)
-        uses: dtolnay/rust-toolchain@master
-        with:
-          toolchain: 1.98.1
+      - name: Rust 1.98.1 (pinned; no-op when the runner already has it)
+        run: |
+          set -uo pipefail
+          if ! command -v rustup >/dev/null 2>&1; then
+            echo "rustup missing -> install from sh.rustup.rs (dist via $RUSTUP_DIST_SERVER)"
+            curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs \
+              | sh -s -- -y --default-toolchain none --profile minimal --no-modify-path
+          fi
+          export PATH="$HOME/.cargo/bin:$PATH"
+          if ! rustup toolchain list 2>/dev/null | grep -q '^1\.98\.1'; then
+            rustup toolchain install 1.98.1 --profile minimal --no-self-update
+          fi
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+          rustc --version && cargo --version
+
+      # crates 源：只写进**本 job 的检出目录**（`./.cargo/config.toml`，不动 runner
+      # 宿主的 `~/.cargo`），并先探一下镜像是否可达 —— 与 Gitea 侧同一套国内稀疏镜像
+      # （实测比 static.crates.io 快约 6×）。镜像不可达就直连 crates.io，绝不让
+      # "门禁卡在下载" 重演（这正是 run 35493262454 的失败形态）。
+      - name: Cargo source (domestic mirror when reachable)
+        run: |
+          code=$(curl -s --max-time 8 -o /dev/null -w '%{http_code}' https://rsproxy.cn/index/config.json || echo 000)
+          if [ "$code" = "200" ]; then
+            mkdir -p .cargo
+            printf '%s\n' \
+              '[source.crates-io]' \
+              'replace-with = "rsproxy-sparse"' \
+              '' \
+              '[source.rsproxy-sparse]' \
+              'registry = "sparse+https://rsproxy.cn/index/"' \
+              '' \
+              '[net]' \
+              'git-fetch-with-cli = true' > .cargo/config.toml
+            echo "crates -> rsproxy.cn (sparse)"
+          else
+            echo "rsproxy.cn unreachable (HTTP $code) -> plain crates.io"
+          fi
 
       - name: Rust cache
         uses: Swatinem/rust-cache@v2
@@ -79,10 +125,43 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v4
 
-      - name: Install Rust (pinned by rust-toolchain.toml)
-        uses: dtolnay/rust-toolchain@master
-        with:
-          toolchain: 1.98.1
+      - name: Rust 1.98.1 (pinned; no-op when the runner already has it)
+        run: |
+          set -uo pipefail
+          if ! command -v rustup >/dev/null 2>&1; then
+            echo "rustup missing -> install from sh.rustup.rs (dist via $RUSTUP_DIST_SERVER)"
+            curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs \
+              | sh -s -- -y --default-toolchain none --profile minimal --no-modify-path
+          fi
+          export PATH="$HOME/.cargo/bin:$PATH"
+          if ! rustup toolchain list 2>/dev/null | grep -q '^1\.98\.1'; then
+            rustup toolchain install 1.98.1 --profile minimal --no-self-update
+          fi
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+          rustc --version && cargo --version
+
+      # crates 源：只写进**本 job 的检出目录**（`./.cargo/config.toml`，不动 runner
+      # 宿主的 `~/.cargo`），并先探一下镜像是否可达 —— 与 Gitea 侧同一套国内稀疏镜像
+      # （实测比 static.crates.io 快约 6×）。镜像不可达就直连 crates.io，绝不让
+      # "门禁卡在下载" 重演（这正是 run 35493262454 的失败形态）。
+      - name: Cargo source (domestic mirror when reachable)
+        run: |
+          code=$(curl -s --max-time 8 -o /dev/null -w '%{http_code}' https://rsproxy.cn/index/config.json || echo 000)
+          if [ "$code" = "200" ]; then
+            mkdir -p .cargo
+            printf '%s\n' \
+              '[source.crates-io]' \
+              'replace-with = "rsproxy-sparse"' \
+              '' \
+              '[source.rsproxy-sparse]' \
+              'registry = "sparse+https://rsproxy.cn/index/"' \
+              '' \
+              '[net]' \
+              'git-fetch-with-cli = true' > .cargo/config.toml
+            echo "crates -> rsproxy.cn (sparse)"
+          else
+            echo "rsproxy.cn unreachable (HTTP $code) -> plain crates.io"
+          fi
 
       - name: Rust cache
         uses: Swatinem/rust-cache@v2
