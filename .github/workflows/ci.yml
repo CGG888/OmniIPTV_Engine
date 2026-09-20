@@ -90,6 +90,7 @@ jobs:
           done
           echo "toolchains  : $(rustup toolchain list 2>/dev/null | tr '\n' ' ' || echo 'no rustup')"
           echo "targets     : $(rustup target list --installed 2>/dev/null | tr '\n' ' ' || echo -)"
+          echo "disk free   : $(df -Pk . | awk 'NR==2 {print $4}') kB on $(df -Pk . | awk 'NR==2 {print $6}')"
           echo "musl shim   : $(command -v x86_64-linux-musl-gcc || echo MISSING)"
           echo "sdk cache   : $(ls -d "$RUNNER_TOOL_CACHE"/openwrt-sdk/*/ 2>/dev/null | head -n1 || echo MISSING)"
 
@@ -173,6 +174,7 @@ jobs:
           done
           echo "toolchains  : $(rustup toolchain list 2>/dev/null | tr '\n' ' ' || echo 'no rustup')"
           echo "targets     : $(rustup target list --installed 2>/dev/null | tr '\n' ' ' || echo -)"
+          echo "disk free   : $(df -Pk . | awk 'NR==2 {print $4}') kB on $(df -Pk . | awk 'NR==2 {print $6}')"
           echo "musl shim   : $(command -v x86_64-linux-musl-gcc || echo MISSING)"
           echo "sdk cache   : $(ls -d "$RUNNER_TOOL_CACHE"/openwrt-sdk/*/ 2>/dev/null | head -n1 || echo MISSING)"
 

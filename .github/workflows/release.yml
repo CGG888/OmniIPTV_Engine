@@ -117,6 +117,7 @@ jobs:
           done
           echo "toolchains  : $(rustup toolchain list 2>/dev/null | tr '\n' ' ' || echo 'no rustup')"
           echo "targets     : $(rustup target list --installed 2>/dev/null | tr '\n' ' ' || echo -)"
+          echo "disk free   : $(df -Pk . | awk 'NR==2 {print $4}') kB on $(df -Pk . | awk 'NR==2 {print $6}')"
           echo "musl shim   : $(command -v x86_64-linux-musl-gcc || echo MISSING)"
           echo "sdk cache   : $(ls -d "$RUNNER_TOOL_CACHE"/openwrt-sdk/*/ 2>/dev/null | head -n1 || echo MISSING)"
 
@@ -137,9 +138,17 @@ jobs:
           #      `could not check out … from the mirror or github.com`，release 直接失败）；
           #   ③ **api.github.com / codeload（HTTPS 下载）一直是通的** —— runner 每次取
           #      workflow 定义与 action 包走的就是这条路。
-          # 所以改成三级兜底：镜像（快）→ API tarball（**不走 git 协议**）→ github git（5 次重试）。
+          # 所以改成四级兜底：LAN 镜像 git（快）→ **LAN Gitea archive tarball**（同一条
+          # LAN、不走 git 协议、不用凭据）→ GitHub API tarball（HTTPS 下载，流式不落盘）
+          # → github git（5 次重试）。
+          # 2026-09-20 实测补充（run 35498440974 / 35500346703）：mipsel job 在
+          # ① 镜像 by-sha 被拒（`not our ref`，预期）+ ② 旧的 `curl -o /tmp/...` 写盘
+          # 失败（`curl: (23)`）之后落到 ③ github git 连撞 5 次 —— 现在 ② 换成 LAN
+          # archive、③ 换成流式解包，并把各级失败原因（含剩余磁盘）打进日志。
           MIRROR='https://git.mtoo.vip:8443/xiaoxiaoxi/OmniIPTV_Engine.git'
+          MIRROR_HTTP='https://git.mtoo.vip:8443/xiaoxiaoxi/OmniIPTV_Engine'
           UPSTREAM="https://github.com/${{ github.repository }}.git"
+          ARCHIVE="$MIRROR_HTTP/archive/$SHA.tar.gz"
           TARBALL="https://api.github.com/repos/${{ github.repository }}/tarball/$SHA"
           git config --global http.lowSpeedLimit 1000
           git config --global http.lowSpeedTime 30
@@ -154,8 +163,9 @@ jobs:
           clean_ws() { find . -mindepth 1 -maxdepth 1 -exec rm -rf {} + 2>/dev/null || true; }
 
           # ① 局域网 Gitea 镜像：tip 就是本次 commit 时最快；不是就按 sha 取对象
-          #    （镜像已同步但领先/落后时同样可用）。有些服务端会拒绝 unadvertised
-          #    object —— 失败就把活交给下一级，不算错误。
+          #    （镜像已同步但领先/落后时同样可用）。服务端拒绝 unadvertised object
+          #    是**预期**结果（镜像是拉镜像、可能还没同步到本次 commit）—— stderr
+          #    已经静音，别让一行 `upload-pack: not our ref` 看着像故障。
           clone_mirror() {
             clean_ws
             if git clone -q --depth 1 --branch "$REF_NAME" "$MIRROR" . 2>/dev/null \
@@ -165,22 +175,39 @@ jobs:
             clean_ws
             git init -q .
             git remote add origin "$MIRROR"
-            git fetch -q --depth 1 origin "$SHA" || return 1
+            git fetch -q --depth 1 origin "$SHA" 2>/dev/null || return 1
             git checkout -q FETCH_HEAD
           }
-          # ② GitHub API tarball：**完全不依赖 git 协议**（api.github.com → codeload 的
-          #    HTTPS 下载，与 runner 取 action 包同一条路）。代价是没有 .git —— 已由
-          #    OMNI_SRC_* 补上版本信息，仓库内没有别处需要历史。
-          fetch_tarball() {
+          # ② 局域网 Gitea 的 **archive tarball**（同一条 LAN、不走 git 协议、不需要
+          #    凭据）：镜像一旦同步到该 commit 就能取到，比走公网快得多。
+          fetch_lan_archive() {
             clean_ws
-            curl -sSL --retry 3 --max-time 300 \
-              -H "Authorization: Bearer $GH_TOKEN" \
-              -H "Accept: application/vnd.github+json" \
-              "$TARBALL" -o /tmp/omni-src.tgz || return 1
-            tar -xzf /tmp/omni-src.tgz --strip-components=1 -C . || return 1
+            if ! ( set -o pipefail
+                   curl -fsSL --retry 2 --connect-timeout 10 --max-time 300 \
+                     "$ARCHIVE" | tar -xz --strip-components=1 -C . ); then
+              return 1
+            fi
             [ -f Cargo.toml ]
           }
-          # ③ github.com 的 git fetch（历史路径，保留 5 次重试 + 低速超时）。
+          # ③ GitHub API tarball：**不依赖 git 协议**（api.github.com → codeload 的
+          #    HTTPS 下载，与 runner 取 action 包同一条路）。**流式解包、不落 tarball**：
+          #    run 35498440974/35500346703 的 mipsel job 正是在这一级以
+          #    `curl: (23) Failure writing output to destination`（写盘失败）退出的 ——
+          #    少写一份临时文件就少一个失败点，且半截文件不会被误当成功。
+          #    代价是没有 .git —— 由 OMNI_SRC_* 补上版本信息。
+          fetch_tarball() {
+            clean_ws
+            if ! ( set -o pipefail
+                   curl -fsSL --retry 3 --connect-timeout 20 --max-time 300 \
+                     -H "Authorization: Bearer $GH_TOKEN" \
+                     -H "Accept: application/vnd.github+json" \
+                     "$TARBALL" | tar -xz --strip-components=1 -C . ); then
+              echo "::warning::API tarball tier failed (free space here: $(df -Pk . | awk 'NR==2 {print $4}') kB)"
+              return 1
+            fi
+            [ -f Cargo.toml ]
+          }
+          # ④ github.com 的 git fetch（历史路径，保留 5 次重试 + 低速超时）。
           fetch_upstream() {
             clean_ws
             git init -q .
@@ -201,12 +228,15 @@ jobs:
 
           if clone_mirror; then
             echo "checked out from the LAN mirror: $(git rev-parse --short HEAD)"
+          elif fetch_lan_archive; then
+            echo "checked out from the LAN Gitea archive: $OMNI_SRC_SHORT (no .git; sha via OMNI_SRC_SHA)"
           elif fetch_tarball; then
             echo "checked out from the API tarball: $OMNI_SRC_SHORT (no .git; sha via OMNI_SRC_SHA)"
           elif fetch_upstream; then
             echo "checked out from github.com: $(git rev-parse --short HEAD)"
           else
-            echo "::error::could not check out $SHA from the mirror, the API tarball or github.com"
+            echo "::error::could not check out $SHA from the LAN mirror, the LAN archive, the API tarball or github.com"
+            echo "::error::workspace $(pwd) has $(df -Pk . | awk 'NR==2 {print $4}') kB free"
             exit 1
           fi
           git log --oneline -1 2>/dev/null || echo "(tarball checkout: no git history)"
@@ -306,6 +336,7 @@ jobs:
           done
           echo "toolchains  : $(rustup toolchain list 2>/dev/null | tr '\n' ' ' || echo 'no rustup')"
           echo "targets     : $(rustup target list --installed 2>/dev/null | tr '\n' ' ' || echo -)"
+          echo "disk free   : $(df -Pk . | awk 'NR==2 {print $4}') kB on $(df -Pk . | awk 'NR==2 {print $6}')"
           echo "musl shim   : $(command -v x86_64-linux-musl-gcc || echo MISSING)"
           echo "sdk cache   : $(ls -d "$RUNNER_TOOL_CACHE"/openwrt-sdk/*/ 2>/dev/null | head -n1 || echo MISSING)"
 
@@ -326,9 +357,17 @@ jobs:
           #      `could not check out … from the mirror or github.com`，release 直接失败）；
           #   ③ **api.github.com / codeload（HTTPS 下载）一直是通的** —— runner 每次取
           #      workflow 定义与 action 包走的就是这条路。
-          # 所以改成三级兜底：镜像（快）→ API tarball（**不走 git 协议**）→ github git（5 次重试）。
+          # 所以改成四级兜底：LAN 镜像 git（快）→ **LAN Gitea archive tarball**（同一条
+          # LAN、不走 git 协议、不用凭据）→ GitHub API tarball（HTTPS 下载，流式不落盘）
+          # → github git（5 次重试）。
+          # 2026-09-20 实测补充（run 35498440974 / 35500346703）：mipsel job 在
+          # ① 镜像 by-sha 被拒（`not our ref`，预期）+ ② 旧的 `curl -o /tmp/...` 写盘
+          # 失败（`curl: (23)`）之后落到 ③ github git 连撞 5 次 —— 现在 ② 换成 LAN
+          # archive、③ 换成流式解包，并把各级失败原因（含剩余磁盘）打进日志。
           MIRROR='https://git.mtoo.vip:8443/xiaoxiaoxi/OmniIPTV_Engine.git'
+          MIRROR_HTTP='https://git.mtoo.vip:8443/xiaoxiaoxi/OmniIPTV_Engine'
           UPSTREAM="https://github.com/${{ github.repository }}.git"
+          ARCHIVE="$MIRROR_HTTP/archive/$SHA.tar.gz"
           TARBALL="https://api.github.com/repos/${{ github.repository }}/tarball/$SHA"
           git config --global http.lowSpeedLimit 1000
           git config --global http.lowSpeedTime 30
@@ -343,8 +382,9 @@ jobs:
           clean_ws() { find . -mindepth 1 -maxdepth 1 -exec rm -rf {} + 2>/dev/null || true; }
 
           # ① 局域网 Gitea 镜像：tip 就是本次 commit 时最快；不是就按 sha 取对象
-          #    （镜像已同步但领先/落后时同样可用）。有些服务端会拒绝 unadvertised
-          #    object —— 失败就把活交给下一级，不算错误。
+          #    （镜像已同步但领先/落后时同样可用）。服务端拒绝 unadvertised object
+          #    是**预期**结果（镜像是拉镜像、可能还没同步到本次 commit）—— stderr
+          #    已经静音，别让一行 `upload-pack: not our ref` 看着像故障。
           clone_mirror() {
             clean_ws
             if git clone -q --depth 1 --branch "$REF_NAME" "$MIRROR" . 2>/dev/null \
@@ -354,22 +394,39 @@ jobs:
             clean_ws
             git init -q .
             git remote add origin "$MIRROR"
-            git fetch -q --depth 1 origin "$SHA" || return 1
+            git fetch -q --depth 1 origin "$SHA" 2>/dev/null || return 1
             git checkout -q FETCH_HEAD
           }
-          # ② GitHub API tarball：**完全不依赖 git 协议**（api.github.com → codeload 的
-          #    HTTPS 下载，与 runner 取 action 包同一条路）。代价是没有 .git —— 已由
-          #    OMNI_SRC_* 补上版本信息，仓库内没有别处需要历史。
-          fetch_tarball() {
+          # ② 局域网 Gitea 的 **archive tarball**（同一条 LAN、不走 git 协议、不需要
+          #    凭据）：镜像一旦同步到该 commit 就能取到，比走公网快得多。
+          fetch_lan_archive() {
             clean_ws
-            curl -sSL --retry 3 --max-time 300 \
-              -H "Authorization: Bearer $GH_TOKEN" \
-              -H "Accept: application/vnd.github+json" \
-              "$TARBALL" -o /tmp/omni-src.tgz || return 1
-            tar -xzf /tmp/omni-src.tgz --strip-components=1 -C . || return 1
+            if ! ( set -o pipefail
+                   curl -fsSL --retry 2 --connect-timeout 10 --max-time 300 \
+                     "$ARCHIVE" | tar -xz --strip-components=1 -C . ); then
+              return 1
+            fi
             [ -f Cargo.toml ]
           }
-          # ③ github.com 的 git fetch（历史路径，保留 5 次重试 + 低速超时）。
+          # ③ GitHub API tarball：**不依赖 git 协议**（api.github.com → codeload 的
+          #    HTTPS 下载，与 runner 取 action 包同一条路）。**流式解包、不落 tarball**：
+          #    run 35498440974/35500346703 的 mipsel job 正是在这一级以
+          #    `curl: (23) Failure writing output to destination`（写盘失败）退出的 ——
+          #    少写一份临时文件就少一个失败点，且半截文件不会被误当成功。
+          #    代价是没有 .git —— 由 OMNI_SRC_* 补上版本信息。
+          fetch_tarball() {
+            clean_ws
+            if ! ( set -o pipefail
+                   curl -fsSL --retry 3 --connect-timeout 20 --max-time 300 \
+                     -H "Authorization: Bearer $GH_TOKEN" \
+                     -H "Accept: application/vnd.github+json" \
+                     "$TARBALL" | tar -xz --strip-components=1 -C . ); then
+              echo "::warning::API tarball tier failed (free space here: $(df -Pk . | awk 'NR==2 {print $4}') kB)"
+              return 1
+            fi
+            [ -f Cargo.toml ]
+          }
+          # ④ github.com 的 git fetch（历史路径，保留 5 次重试 + 低速超时）。
           fetch_upstream() {
             clean_ws
             git init -q .
@@ -390,12 +447,15 @@ jobs:
 
           if clone_mirror; then
             echo "checked out from the LAN mirror: $(git rev-parse --short HEAD)"
+          elif fetch_lan_archive; then
+            echo "checked out from the LAN Gitea archive: $OMNI_SRC_SHORT (no .git; sha via OMNI_SRC_SHA)"
           elif fetch_tarball; then
             echo "checked out from the API tarball: $OMNI_SRC_SHORT (no .git; sha via OMNI_SRC_SHA)"
           elif fetch_upstream; then
             echo "checked out from github.com: $(git rev-parse --short HEAD)"
           else
-            echo "::error::could not check out $SHA from the mirror, the API tarball or github.com"
+            echo "::error::could not check out $SHA from the LAN mirror, the LAN archive, the API tarball or github.com"
+            echo "::error::workspace $(pwd) has $(df -Pk . | awk 'NR==2 {print $4}') kB free"
             exit 1
           fi
           git log --oneline -1 2>/dev/null || echo "(tarball checkout: no git history)"
@@ -526,6 +586,7 @@ jobs:
           done
           echo "toolchains  : $(rustup toolchain list 2>/dev/null | tr '\n' ' ' || echo 'no rustup')"
           echo "targets     : $(rustup target list --installed 2>/dev/null | tr '\n' ' ' || echo -)"
+          echo "disk free   : $(df -Pk . | awk 'NR==2 {print $4}') kB on $(df -Pk . | awk 'NR==2 {print $6}')"
           echo "musl shim   : $(command -v x86_64-linux-musl-gcc || echo MISSING)"
           echo "sdk cache   : $(ls -d "$RUNNER_TOOL_CACHE"/openwrt-sdk/*/ 2>/dev/null | head -n1 || echo MISSING)"
 
@@ -546,9 +607,17 @@ jobs:
           #      `could not check out … from the mirror or github.com`，release 直接失败）；
           #   ③ **api.github.com / codeload（HTTPS 下载）一直是通的** —— runner 每次取
           #      workflow 定义与 action 包走的就是这条路。
-          # 所以改成三级兜底：镜像（快）→ API tarball（**不走 git 协议**）→ github git（5 次重试）。
+          # 所以改成四级兜底：LAN 镜像 git（快）→ **LAN Gitea archive tarball**（同一条
+          # LAN、不走 git 协议、不用凭据）→ GitHub API tarball（HTTPS 下载，流式不落盘）
+          # → github git（5 次重试）。
+          # 2026-09-20 实测补充（run 35498440974 / 35500346703）：mipsel job 在
+          # ① 镜像 by-sha 被拒（`not our ref`，预期）+ ② 旧的 `curl -o /tmp/...` 写盘
+          # 失败（`curl: (23)`）之后落到 ③ github git 连撞 5 次 —— 现在 ② 换成 LAN
+          # archive、③ 换成流式解包，并把各级失败原因（含剩余磁盘）打进日志。
           MIRROR='https://git.mtoo.vip:8443/xiaoxiaoxi/OmniIPTV_Engine.git'
+          MIRROR_HTTP='https://git.mtoo.vip:8443/xiaoxiaoxi/OmniIPTV_Engine'
           UPSTREAM="https://github.com/${{ github.repository }}.git"
+          ARCHIVE="$MIRROR_HTTP/archive/$SHA.tar.gz"
           TARBALL="https://api.github.com/repos/${{ github.repository }}/tarball/$SHA"
           git config --global http.lowSpeedLimit 1000
           git config --global http.lowSpeedTime 30
@@ -563,8 +632,9 @@ jobs:
           clean_ws() { find . -mindepth 1 -maxdepth 1 -exec rm -rf {} + 2>/dev/null || true; }
 
           # ① 局域网 Gitea 镜像：tip 就是本次 commit 时最快；不是就按 sha 取对象
-          #    （镜像已同步但领先/落后时同样可用）。有些服务端会拒绝 unadvertised
-          #    object —— 失败就把活交给下一级，不算错误。
+          #    （镜像已同步但领先/落后时同样可用）。服务端拒绝 unadvertised object
+          #    是**预期**结果（镜像是拉镜像、可能还没同步到本次 commit）—— stderr
+          #    已经静音，别让一行 `upload-pack: not our ref` 看着像故障。
           clone_mirror() {
             clean_ws
             if git clone -q --depth 1 --branch "$REF_NAME" "$MIRROR" . 2>/dev/null \
@@ -574,22 +644,39 @@ jobs:
             clean_ws
             git init -q .
             git remote add origin "$MIRROR"
-            git fetch -q --depth 1 origin "$SHA" || return 1
+            git fetch -q --depth 1 origin "$SHA" 2>/dev/null || return 1
             git checkout -q FETCH_HEAD
           }
-          # ② GitHub API tarball：**完全不依赖 git 协议**（api.github.com → codeload 的
-          #    HTTPS 下载，与 runner 取 action 包同一条路）。代价是没有 .git —— 已由
-          #    OMNI_SRC_* 补上版本信息，仓库内没有别处需要历史。
-          fetch_tarball() {
+          # ② 局域网 Gitea 的 **archive tarball**（同一条 LAN、不走 git 协议、不需要
+          #    凭据）：镜像一旦同步到该 commit 就能取到，比走公网快得多。
+          fetch_lan_archive() {
             clean_ws
-            curl -sSL --retry 3 --max-time 300 \
-              -H "Authorization: Bearer $GH_TOKEN" \
-              -H "Accept: application/vnd.github+json" \
-              "$TARBALL" -o /tmp/omni-src.tgz || return 1
-            tar -xzf /tmp/omni-src.tgz --strip-components=1 -C . || return 1
+            if ! ( set -o pipefail
+                   curl -fsSL --retry 2 --connect-timeout 10 --max-time 300 \
+                     "$ARCHIVE" | tar -xz --strip-components=1 -C . ); then
+              return 1
+            fi
             [ -f Cargo.toml ]
           }
-          # ③ github.com 的 git fetch（历史路径，保留 5 次重试 + 低速超时）。
+          # ③ GitHub API tarball：**不依赖 git 协议**（api.github.com → codeload 的
+          #    HTTPS 下载，与 runner 取 action 包同一条路）。**流式解包、不落 tarball**：
+          #    run 35498440974/35500346703 的 mipsel job 正是在这一级以
+          #    `curl: (23) Failure writing output to destination`（写盘失败）退出的 ——
+          #    少写一份临时文件就少一个失败点，且半截文件不会被误当成功。
+          #    代价是没有 .git —— 由 OMNI_SRC_* 补上版本信息。
+          fetch_tarball() {
+            clean_ws
+            if ! ( set -o pipefail
+                   curl -fsSL --retry 3 --connect-timeout 20 --max-time 300 \
+                     -H "Authorization: Bearer $GH_TOKEN" \
+                     -H "Accept: application/vnd.github+json" \
+                     "$TARBALL" | tar -xz --strip-components=1 -C . ); then
+              echo "::warning::API tarball tier failed (free space here: $(df -Pk . | awk 'NR==2 {print $4}') kB)"
+              return 1
+            fi
+            [ -f Cargo.toml ]
+          }
+          # ④ github.com 的 git fetch（历史路径，保留 5 次重试 + 低速超时）。
           fetch_upstream() {
             clean_ws
             git init -q .
@@ -610,12 +697,15 @@ jobs:
 
           if clone_mirror; then
             echo "checked out from the LAN mirror: $(git rev-parse --short HEAD)"
+          elif fetch_lan_archive; then
+            echo "checked out from the LAN Gitea archive: $OMNI_SRC_SHORT (no .git; sha via OMNI_SRC_SHA)"
           elif fetch_tarball; then
             echo "checked out from the API tarball: $OMNI_SRC_SHORT (no .git; sha via OMNI_SRC_SHA)"
           elif fetch_upstream; then
             echo "checked out from github.com: $(git rev-parse --short HEAD)"
           else
-            echo "::error::could not check out $SHA from the mirror, the API tarball or github.com"
+            echo "::error::could not check out $SHA from the LAN mirror, the LAN archive, the API tarball or github.com"
+            echo "::error::workspace $(pwd) has $(df -Pk . | awk 'NR==2 {print $4}') kB free"
             exit 1
           fi
           git log --oneline -1 2>/dev/null || echo "(tarball checkout: no git history)"
@@ -885,6 +975,7 @@ jobs:
           done
           echo "toolchains  : $(rustup toolchain list 2>/dev/null | tr '\n' ' ' || echo 'no rustup')"
           echo "targets     : $(rustup target list --installed 2>/dev/null | tr '\n' ' ' || echo -)"
+          echo "disk free   : $(df -Pk . | awk 'NR==2 {print $4}') kB on $(df -Pk . | awk 'NR==2 {print $6}')"
           echo "musl shim   : $(command -v x86_64-linux-musl-gcc || echo MISSING)"
           echo "sdk cache   : $(ls -d "$RUNNER_TOOL_CACHE"/openwrt-sdk/*/ 2>/dev/null | head -n1 || echo MISSING)"
 
@@ -905,9 +996,17 @@ jobs:
           #      `could not check out … from the mirror or github.com`，release 直接失败）；
           #   ③ **api.github.com / codeload（HTTPS 下载）一直是通的** —— runner 每次取
           #      workflow 定义与 action 包走的就是这条路。
-          # 所以改成三级兜底：镜像（快）→ API tarball（**不走 git 协议**）→ github git（5 次重试）。
+          # 所以改成四级兜底：LAN 镜像 git（快）→ **LAN Gitea archive tarball**（同一条
+          # LAN、不走 git 协议、不用凭据）→ GitHub API tarball（HTTPS 下载，流式不落盘）
+          # → github git（5 次重试）。
+          # 2026-09-20 实测补充（run 35498440974 / 35500346703）：mipsel job 在
+          # ① 镜像 by-sha 被拒（`not our ref`，预期）+ ② 旧的 `curl -o /tmp/...` 写盘
+          # 失败（`curl: (23)`）之后落到 ③ github git 连撞 5 次 —— 现在 ② 换成 LAN
+          # archive、③ 换成流式解包，并把各级失败原因（含剩余磁盘）打进日志。
           MIRROR='https://git.mtoo.vip:8443/xiaoxiaoxi/OmniIPTV_Engine.git'
+          MIRROR_HTTP='https://git.mtoo.vip:8443/xiaoxiaoxi/OmniIPTV_Engine'
           UPSTREAM="https://github.com/${{ github.repository }}.git"
+          ARCHIVE="$MIRROR_HTTP/archive/$SHA.tar.gz"
           TARBALL="https://api.github.com/repos/${{ github.repository }}/tarball/$SHA"
           git config --global http.lowSpeedLimit 1000
           git config --global http.lowSpeedTime 30
@@ -922,8 +1021,9 @@ jobs:
           clean_ws() { find . -mindepth 1 -maxdepth 1 -exec rm -rf {} + 2>/dev/null || true; }
 
           # ① 局域网 Gitea 镜像：tip 就是本次 commit 时最快；不是就按 sha 取对象
-          #    （镜像已同步但领先/落后时同样可用）。有些服务端会拒绝 unadvertised
-          #    object —— 失败就把活交给下一级，不算错误。
+          #    （镜像已同步但领先/落后时同样可用）。服务端拒绝 unadvertised object
+          #    是**预期**结果（镜像是拉镜像、可能还没同步到本次 commit）—— stderr
+          #    已经静音，别让一行 `upload-pack: not our ref` 看着像故障。
           clone_mirror() {
             clean_ws
             if git clone -q --depth 1 --branch "$REF_NAME" "$MIRROR" . 2>/dev/null \
@@ -933,22 +1033,39 @@ jobs:
             clean_ws
             git init -q .
             git remote add origin "$MIRROR"
-            git fetch -q --depth 1 origin "$SHA" || return 1
+            git fetch -q --depth 1 origin "$SHA" 2>/dev/null || return 1
             git checkout -q FETCH_HEAD
           }
-          # ② GitHub API tarball：**完全不依赖 git 协议**（api.github.com → codeload 的
-          #    HTTPS 下载，与 runner 取 action 包同一条路）。代价是没有 .git —— 已由
-          #    OMNI_SRC_* 补上版本信息，仓库内没有别处需要历史。
-          fetch_tarball() {
+          # ② 局域网 Gitea 的 **archive tarball**（同一条 LAN、不走 git 协议、不需要
+          #    凭据）：镜像一旦同步到该 commit 就能取到，比走公网快得多。
+          fetch_lan_archive() {
             clean_ws
-            curl -sSL --retry 3 --max-time 300 \
-              -H "Authorization: Bearer $GH_TOKEN" \
-              -H "Accept: application/vnd.github+json" \
-              "$TARBALL" -o /tmp/omni-src.tgz || return 1
-            tar -xzf /tmp/omni-src.tgz --strip-components=1 -C . || return 1
+            if ! ( set -o pipefail
+                   curl -fsSL --retry 2 --connect-timeout 10 --max-time 300 \
+                     "$ARCHIVE" | tar -xz --strip-components=1 -C . ); then
+              return 1
+            fi
             [ -f Cargo.toml ]
           }
-          # ③ github.com 的 git fetch（历史路径，保留 5 次重试 + 低速超时）。
+          # ③ GitHub API tarball：**不依赖 git 协议**（api.github.com → codeload 的
+          #    HTTPS 下载，与 runner 取 action 包同一条路）。**流式解包、不落 tarball**：
+          #    run 35498440974/35500346703 的 mipsel job 正是在这一级以
+          #    `curl: (23) Failure writing output to destination`（写盘失败）退出的 ——
+          #    少写一份临时文件就少一个失败点，且半截文件不会被误当成功。
+          #    代价是没有 .git —— 由 OMNI_SRC_* 补上版本信息。
+          fetch_tarball() {
+            clean_ws
+            if ! ( set -o pipefail
+                   curl -fsSL --retry 3 --connect-timeout 20 --max-time 300 \
+                     -H "Authorization: Bearer $GH_TOKEN" \
+                     -H "Accept: application/vnd.github+json" \
+                     "$TARBALL" | tar -xz --strip-components=1 -C . ); then
+              echo "::warning::API tarball tier failed (free space here: $(df -Pk . | awk 'NR==2 {print $4}') kB)"
+              return 1
+            fi
+            [ -f Cargo.toml ]
+          }
+          # ④ github.com 的 git fetch（历史路径，保留 5 次重试 + 低速超时）。
           fetch_upstream() {
             clean_ws
             git init -q .
@@ -969,12 +1086,15 @@ jobs:
 
           if clone_mirror; then
             echo "checked out from the LAN mirror: $(git rev-parse --short HEAD)"
+          elif fetch_lan_archive; then
+            echo "checked out from the LAN Gitea archive: $OMNI_SRC_SHORT (no .git; sha via OMNI_SRC_SHA)"
           elif fetch_tarball; then
             echo "checked out from the API tarball: $OMNI_SRC_SHORT (no .git; sha via OMNI_SRC_SHA)"
           elif fetch_upstream; then
             echo "checked out from github.com: $(git rev-parse --short HEAD)"
           else
-            echo "::error::could not check out $SHA from the mirror, the API tarball or github.com"
+            echo "::error::could not check out $SHA from the LAN mirror, the LAN archive, the API tarball or github.com"
+            echo "::error::workspace $(pwd) has $(df -Pk . | awk 'NR==2 {print $4}') kB free"
             exit 1
           fi
           git log --oneline -1 2>/dev/null || echo "(tarball checkout: no git history)"
