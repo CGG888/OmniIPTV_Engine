@@ -442,7 +442,7 @@ impl SnapshotHub {
                         blob.len()
                     );
                     return decode_with_ffmpeg(cfg, move |stdin, _done| {
-                        stdin.write_all(&blob).map_err(|e| e.to_string())
+                        stdin.write_all(&blob)
                     });
                 }
                 _ => {
@@ -742,9 +742,13 @@ fn feed_from_fcc(
     iface: Option<&str>,
 ) -> Result<Vec<u8>, String> {
     let started = Instant::now();
+    // The decoder closure must be 'static: own the interface name instead of
+    // borrowing it from the caller's config.
+    let iface_owned: Option<String> = iface.map(|s| s.to_string());
     let res = decode_with_ffmpeg(cfg, move |stdin, done| {
-        let mut sess = crate::fcc::Session::start(mcast_ip, port, server, iface)
-            .map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e.to_string()))?;
+        let mut sess =
+            crate::fcc::Session::start(mcast_ip, port, server, iface_owned.as_deref())
+                .map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e.to_string()))?;
         let mut buf = vec![0u8; 2048];
         let mut written = 0usize;
         let mut last_data = Instant::now();

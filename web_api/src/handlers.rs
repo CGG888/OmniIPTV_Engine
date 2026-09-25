@@ -3895,7 +3895,7 @@ pub async fn put_config_file_fields(
         if !FIELD_SECTIONS.contains(&sec.as_str()) {
             return ApiResponse::<Value>::error_with_status(
                 StatusCode::BAD_REQUEST,
-                format!("不支持的节 \"{}\"（仅支持 server / network）", sec),
+                format!("不支持的节 \"{}\"（仅支持 server / network / snapshot）", sec),
             )
             .into_response();
         }
