@@ -37,7 +37,7 @@
 //! a short result TTL so a channel list asking for 50 previews does not spawn 50
 //! decoders.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::io::{Read, Write};
 use std::net::SocketAddr;
 use std::process::{Command, Stdio};
@@ -182,6 +182,35 @@ const FCC_SHARE_MAX_MS: u64 = 800;
 /// operator's signaling server that playback also depends on).
 const FCC_COOLDOWN: Duration = Duration::from_secs(60);
 
+/// Cap on cached channel entries: a JPEG is tens of KB, so this bounds the hub's
+/// memory on a router while still covering a whole channel list.
+const MAX_CACHE_ENTRIES: usize = 256;
+
+/// How long a produced image stays available as a **stale** fallback.
+///
+/// Returning to a channel the viewer left must not cost another decode: the last
+/// good picture keeps being served past its fresh window (`cache_ttl_ms`), and a
+/// background refresh replaces it. Without this, a channel list that is opened
+/// again after the TTL looks exactly like a wall that has never been rendered.
+fn stale_keep(cfg: &SnapshotCfg) -> Duration {
+    Duration::from_millis(cfg.cache_ttl_ms.saturating_mul(4)).max(Duration::from_secs(600))
+}
+
+/// Drop entries that are past `keep` and then the oldest ones beyond the cap.
+fn prune_cache(cache: &mut HashMap<ChannelKey, CacheEntry>, keep: Duration) {
+    let now = Instant::now();
+    cache.retain(|_, e| now.duration_since(e.at) < keep);
+    while cache.len() > MAX_CACHE_ENTRIES {
+        let oldest = cache.iter().min_by_key(|(_, e)| e.at).map(|(k, _)| k.clone());
+        match oldest {
+            Some(k) => {
+                cache.remove(&k);
+            }
+            None => break,
+        }
+    }
+}
+
 /// How long a snapshot waits for an **active** channel's I-frame cache to open,
 /// when the channel is already being watched but no IDR has been cached yet. The
 /// IDR is at most one GOP away, and waiting costs no extra uplink — unlike
@@ -251,6 +280,8 @@ pub struct SnapshotHub {
     flights: Mutex<HashMap<ChannelKey, Arc<Flight>>>,
     /// `key -> when its FCC attempt last came back with no media at all`.
     fcc_cold: Mutex<HashMap<ChannelKey, Instant>>,
+    /// Channels with a background stale-image refresh in flight.
+    refreshing: Mutex<HashSet<ChannelKey>>,
     /// Occupied decoder slots + condition variable for the cap.
     slots: Mutex<usize>,
     slots_cv: Condvar,
@@ -266,6 +297,7 @@ impl SnapshotHub {
             cache: Mutex::new(HashMap::new()),
             flights: Mutex::new(HashMap::new()),
             fcc_cold: Mutex::new(HashMap::new()),
+            refreshing: Mutex::new(HashSet::new()),
             slots: Mutex::new(0),
             slots_cv: Condvar::new(),
             counters: Counters::default(),
@@ -318,7 +350,7 @@ impl SnapshotHub {
     /// `fcc` is the operator's FCC server from the request's `?fcc=` (only the
     /// player knows it), `fcc_iface` the configured FCC egress interface.
     pub fn snapshot(
-        &self,
+        self: &Arc<Self>,
         registry: &Arc<ChannelRegistry>,
         key: &ChannelKey,
         peer: SocketAddr,
@@ -332,38 +364,64 @@ impl SnapshotHub {
         self.counters.requests.fetch_add(1, Ordering::Relaxed);
         let started = Instant::now();
 
-        // 1. Cache (images for `cache_ttl_ms`, failures for `FAIL_TTL`): a
-        // channel list hits this constantly, and a repeated failure must not cost
-        // another full pipeline.
+        // 1. Cache. Three outcomes:
+        //    * a **fresh** image: answer with it, no work at all;
+        //    * a **stale** image: answer with it *and* refresh in the background,
+        //      so a channel the viewer left and came back to never waits for a
+        //      decode again (the picture is at most one refresh old);
+        //    * a recent failure: answer that failure without another pipeline.
         {
             let mut cache = self.cache.lock().unwrap();
             if let Some(e) = cache.get(key) {
                 let age = started.duration_since(e.at);
-                let fresh = match &e.result {
-                    Ok(_) => age < Duration::from_millis(cfg.cache_ttl_ms),
-                    Err(_) => age < FAIL_TTL,
-                };
-                if fresh {
-                    let result = e.result.clone();
-                    drop(cache);
-                    self.counters.cache_hits.fetch_add(1, Ordering::Relaxed);
-                    return match result {
-                        Ok(bytes) => {
-                            self.counters.ok.fetch_add(1, Ordering::Relaxed);
-                            self.counters
-                                .last_bytes
-                                .store(bytes.len() as u64, Ordering::Relaxed);
-                            debug!(
-                                "snapshot {}:{}: served {} B from cache (age {} ms)",
-                                key.mcast_ip,
-                                key.port,
-                                bytes.len(),
-                                age.as_millis()
-                            );
-                            Ok(bytes)
-                        }
-                        Err(reason) => Err(format!("{} (cached for {} s)", reason, FAIL_TTL.as_secs())),
-                    };
+                match &e.result {
+                    Ok(bytes) if age < Duration::from_millis(cfg.cache_ttl_ms) => {
+                        let bytes = Arc::clone(bytes);
+                        drop(cache);
+                        self.counters.cache_hits.fetch_add(1, Ordering::Relaxed);
+                        self.counters.ok.fetch_add(1, Ordering::Relaxed);
+                        self.counters
+                            .last_bytes
+                            .store(bytes.len() as u64, Ordering::Relaxed);
+                        debug!(
+                            "snapshot {}:{}: {} B from cache (fresh, age {} ms)",
+                            key.mcast_ip,
+                            key.port,
+                            bytes.len(),
+                            age.as_millis()
+                        );
+                        return Ok(bytes);
+                    }
+                    Ok(bytes) => {
+                        let bytes = Arc::clone(bytes);
+                        drop(cache);
+                        self.counters.cache_hits.fetch_add(1, Ordering::Relaxed);
+                        self.counters.ok.fetch_add(1, Ordering::Relaxed);
+                        self.counters
+                            .last_bytes
+                            .store(bytes.len() as u64, Ordering::Relaxed);
+                        info!(
+                            "snapshot {}:{}: {} B from cache (stale, age {} ms) — refreshing in \
+                             the background",
+                            key.mcast_ip,
+                            key.port,
+                            bytes.len(),
+                            age.as_millis()
+                        );
+                        self.spawn_refresh(registry, key, peer, fcc, fcc_iface);
+                        return Ok(bytes);
+                    }
+                    Err(reason) if age < FAIL_TTL => {
+                        let reason = reason.clone();
+                        drop(cache);
+                        self.counters.cache_hits.fetch_add(1, Ordering::Relaxed);
+                        return Err(format!(
+                            "{} (cached for {} s)",
+                            reason,
+                            FAIL_TTL.as_secs()
+                        ));
+                    }
+                    Err(_) => {}
                 }
                 cache.remove(key);
             }
@@ -430,19 +488,7 @@ impl SnapshotHub {
         self.flights.lock().unwrap().remove(key);
         match &mapped {
             Ok(bytes) => {
-                if cfg.cache_ttl_ms > 0 {
-                    let mut cache = self.cache.lock().unwrap();
-                    let keep =
-                        Duration::from_millis(cfg.cache_ttl_ms.max(FAIL_TTL.as_millis() as u64));
-                    cache.retain(|_, e| started.duration_since(e.at) < keep);
-                    cache.insert(
-                        key.clone(),
-                        CacheEntry {
-                            at: Instant::now(),
-                            result: Ok(Arc::clone(bytes)),
-                        },
-                    );
-                }
+                self.store(key.clone(), Ok(Arc::clone(bytes)), &cfg);
                 self.counters.ok.fetch_add(1, Ordering::Relaxed);
                 self.counters
                     .last_bytes
@@ -455,19 +501,7 @@ impl SnapshotHub {
                 self.counters.failed.fetch_add(1, Ordering::Relaxed);
                 // Negative cache: a channel list keeps asking for the same broken
                 // channel, and a repeat must not cost another full pipeline.
-                if cfg.cache_ttl_ms > 0 {
-                    let mut cache = self.cache.lock().unwrap();
-                    let keep =
-                        Duration::from_millis(cfg.cache_ttl_ms.max(FAIL_TTL.as_millis() as u64));
-                    cache.retain(|_, e| started.duration_since(e.at) < keep);
-                    cache.insert(
-                        key.clone(),
-                        CacheEntry {
-                            at: Instant::now(),
-                            result: Err(reason.clone()),
-                        },
-                    );
-                }
+                self.store(key.clone(), Err(reason.clone()), &cfg);
             }
         }
         mapped
@@ -501,6 +535,83 @@ impl SnapshotHub {
             .lock()
             .unwrap()
             .insert(key.clone(), Instant::now());
+    }
+
+    /// Insert a result into the cache (bounded by [`stale_keep`] and
+    /// [`MAX_CACHE_ENTRIES`]). `cache_ttl_ms == 0` disables caching entirely.
+    fn store(&self, key: ChannelKey, result: Result<Arc<Vec<u8>>, String>, cfg: &SnapshotCfg) {
+        if cfg.cache_ttl_ms == 0 {
+            return;
+        }
+        let mut cache = self.cache.lock().unwrap();
+        prune_cache(&mut cache, stale_keep(cfg));
+        cache.insert(
+            key,
+            CacheEntry {
+                at: Instant::now(),
+                result,
+            },
+        );
+    }
+
+    /// Refresh a **stale** image in the background. The caller has already been
+    /// answered from the cache, so this only makes the next visit cheap; at most
+    /// one refresh per channel, and it never blocks a client.
+    fn spawn_refresh(
+        self: &Arc<Self>,
+        registry: &Arc<ChannelRegistry>,
+        key: &ChannelKey,
+        peer: SocketAddr,
+        fcc: Option<SocketAddr>,
+        fcc_iface: Option<&str>,
+    ) {
+        {
+            let mut set = self.refreshing.lock().unwrap();
+            if !set.insert(key.clone()) {
+                return; // a refresh for this channel is already running
+            }
+        }
+        let hub = Arc::clone(self);
+        let registry = Arc::clone(registry);
+        let key = key.clone();
+        let iface = fcc_iface.map(|s| s.to_string());
+        let cfg = self.cfg();
+        thread::spawn(move || {
+            let started = Instant::now();
+            let result = hub.produce(
+                &registry,
+                &key,
+                peer,
+                fcc,
+                iface.as_deref(),
+                &cfg,
+                cfg.timeout_ms,
+            );
+            match result {
+                Ok(bytes) => {
+                    let bytes = Arc::new(bytes);
+                    hub.store(key.clone(), Ok(Arc::clone(&bytes)), &cfg);
+                    hub.counters.ok.fetch_add(1, Ordering::Relaxed);
+                    hub.counters
+                        .last_bytes
+                        .store(bytes.len() as u64, Ordering::Relaxed);
+                    info!(
+                        "snapshot {}:{}: background refresh done in {} ms ({} B)",
+                        key.mcast_ip,
+                        key.port,
+                        started.elapsed().as_millis(),
+                        bytes.len()
+                    );
+                }
+                Err(e) => debug!(
+                    "snapshot {}:{}: background refresh failed ({}), keeping the stale image",
+                    key.mcast_ip,
+                    key.port,
+                    e
+                ),
+            }
+            hub.refreshing.lock().unwrap().remove(&key);
+        });
     }
 
     /// Whether this group's FCC server is still in the "delivered nothing"
@@ -1309,6 +1420,50 @@ mod tests {
         assert!(text.contains("Content-Length: 4"));
         assert!(text.contains("X-Snapshot: supported"));
         assert!(resp.ends_with(&[0xFF, 0xD8, 0xFF, 0xD9]));
+    }
+
+    #[test]
+    fn the_cache_keeps_images_long_enough_and_stays_bounded() {
+        let cfg = SnapshotCfg::default();
+        // A stale image stays servable for at least ten minutes, so returning to
+        // a channel never costs another decode…
+        assert!(stale_keep(&cfg) >= Duration::from_secs(600));
+        // …and follows a longer TTL.
+        assert!(
+            stale_keep(&SnapshotCfg {
+                cache_ttl_ms: 600_000,
+                ..SnapshotCfg::default()
+            }) >= Duration::from_secs(2400)
+        );
+
+        let key = |n: u16| ChannelKey::new(None, std::net::Ipv4Addr::new(239, 77, 0, 1), n);
+        let mut cache: HashMap<ChannelKey, CacheEntry> = HashMap::new();
+        for n in 1..=(MAX_CACHE_ENTRIES as u16 + 10) {
+            cache.insert(
+                key(n),
+                CacheEntry {
+                    at: Instant::now(),
+                    result: Ok(Arc::new(vec![0u8; 16])),
+                },
+            );
+        }
+        prune_cache(&mut cache, Duration::from_secs(600));
+        assert!(
+            cache.len() <= MAX_CACHE_ENTRIES,
+            "the cache must stay bounded on a router"
+        );
+
+        // Anything older than the retention window is dropped.
+        let mut expired: HashMap<ChannelKey, CacheEntry> = HashMap::new();
+        expired.insert(
+            key(1),
+            CacheEntry {
+                at: Instant::now(),
+                result: Err("boom".to_string()),
+            },
+        );
+        prune_cache(&mut expired, Duration::ZERO);
+        assert!(expired.is_empty());
     }
 
     #[test]
