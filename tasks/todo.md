@@ -4112,3 +4112,33 @@ R24 删产物**先整份校验再动手**（过去"删掉前两个再报 400"，
 - 2026-09-25 22:10: **本地 WSL 门禁五阶段全绿**（commit `7d81d19`，`auto(7d81d19)`）：`sync ✅ 0.64s → check ✅ 1.28s（cargo check --workspace --all-targets --locked，exit 0）→ test ✅ 34.3s（core_network lib **68 passed / 0 failed**，含本次新增 3 条：`splice_server::tests::burst_continuity_counts_upstream_loss_duplicates_and_the_first_iframe`、`splice_server::tests::burst_continuity_survives_the_sequence_wrap`、`channel::tests::handover_publishes_the_frame_the_flush_hands_over`）→ build amd64 ✅ 132.4s（12,008,488 B < 12 MiB 预算）→ build mipsel ✅ 242.3s`。产物 `omniiptv-engine-0.1.4-local-7d81d19-openwrt-amd64.tar.gz`（5,504,577 B）/ `…-mipsel.tar.gz`（4,883,618 B）已生成并拉回本地。`GET /push-check?sha=HEAD` = `NO 产物已就绪但还没做实体机验收（面板「验收」卡片）` ⇒ **待实体机验收后推送**；注意推送范围含 `53af558`（改 `.github/workflows/ci.yml`），插件 PAT 缺 `workflow` scope（2026-09-20 已实证），需走手工 `git push github main`（另一条带 scope 的凭据）。
 
 - 2026-09-25 22:20: **推送 + GitHub CI 全绿 + 现场验证**。① 推送：手工 `git push github main` → `5494486..ce50bcf`（pre-push 钩子放行）；插件 `POST /push` 因 PAT 缺 `workflow` scope 被 GitHub 拒（范围含 `53af558` 的 `.github/workflows/ci.yml`），改手工后 `POST /push` 复记 `Everything up-to-date`，`## main...github/main` 无 ahead/behind。② GitHub CI run `36146150212`（sha `ce50bcf`，自托管）**completed/success**：`cargo check (workspace)` ✅（`--workspace --all-targets --locked`）、`cargo test (workspace)` ✅（`39 passed / 5 filtered`、**`68 passed; 0 failed`**、`66 passed`、`1 passed`）—— 新增 3 条用例在 CI 侧同样执行通过。③ 现场（用户实机日志 22:12:39，换台 `239.77.1.159:5146`）：`burst continuity: 2218 media frames forwarded, 0 sequence gaps (0 packets missing), 0 duplicate/out-of-order, first random-access (I-frame) at NONE observed in 2218 frames`；`flush: … window PSI pat=true pmt=true → injecting 0 cached TS packets, met=true`；`termination (FMT5 seqn=22403)`（`target=22402`、持帧 1804、实交 1803 —— 旧算法会报 22404）。**判读**：该次换台 burst + 组播双双零丢包、切点精确 ⇒ 若该路仍花屏，头号嫌疑是"一次性交付 ~2.4 MB backlog 后播放器自己丢包"；"起播是否 I 帧"因该流不设 RA 标志仍未回答（已登记为第 11 项）。
+
+# 视频快照（Channel Snapshot）功能（2026-09-25）
+
+## 背景
+
+用户要求"把视频快照加进引擎，参照 rtp2httpd 实现，设置里可开可关（默认关闭），并评估最快捷的获取方式"。
+先出评估（`docs/视频快照（Snapshot）功能评估.md`，本机不入库），核对到的 rtp2httpd 事实：
+触发为 `X-Request-Snapshot: 1` / `Accept: image/jpeg` / `?snapshot=1`，成功返回 `Content-Type: image/jpeg`；
+**解码依赖外部 FFmpeg**（OpenWrt 官方源缺 h264/hevc）；FCC 下约 0.3s、无 FCC 约 ≤1s；
+配置 `video-snapshot` 默认关闭；已集成播放器含 mytv-android 与 **SrcBox（与本仓库同主）**。
+用户据此拍板：**只做播放器协议兼容**、**不按设备分支（只在文档/UI 说明）**、**加速用 `prefer=auto`（活跃频道优先复用 → 其余走 FCC）**。
+
+## 任务清单
+
+- [x] 1. [core_network/snapshot] 新增 `snapshot.rs`：三种触发识别（`X-Request-Snapshot`（`0`/`false` 视为不请求）、`Accept` 含 `image/jpeg`、query `snapshot`）、`SnapshotCfg`（**默认关闭**）、`jpeg_response`、`SUPPORTED_HEADER`、ffmpeg argv 组装、`run_decoder`（poll 超时 + JPEG EOI 即停 + 杀进程 + stderr 有界收集）、`SnapshotHub`（TTL 缓存 / 同频道单飞 / 全局解码并发 / 计数）。
+- [x] 2. [core_network/snapshot] 取帧来源链（`prefer`）：① 活跃频道 `registry.snapshot_blob()`（GOP 缓存，**零额外上行**）→ ② FCC 突发（`fcc::Session`，拿图后 `send_term(0)`）→ ③ join 组播读 pipe（`registry.subscribe` + poll）。
+- [x] 3. [core_network/channel] `GopCache`（最近 IDR + 其后帧 + PAT/PMT 前置；预算满时**保头丢尾**）+ `PsiCache::observe/injection` 提升 pub；rx 线程每帧喂一次（**仅开关开启时**，关闭时一次 relaxed 读）；`ChannelCfg.snapshot/snapshot_enabled`；注册表 `snapshot_hub/snapshot_enabled/set_snapshot_enabled/set_snapshot_cfg/snapshot_blob/snapshot_stats`。
+- [x] 4. [core_network/splice_server] `FrontServerConfig.snapshot` + `handle_rtp_subscribe` 在**写媒体响应之前**判定快照（失败回落媒体流）；HEAD 探测与普通媒体响应在开启时带 `X-Snapshot: supported`。
+- [x] 5. [core_logic/src] `[snapshot]` 配置节（9 键，默认关闭）+ `to_snapshot_cfg()`（范围夹取）；`src/main.rs` 接线。
+- [x] 6. [web_api] 结构化字段白名单加 `snapshot`（GET/PUT，含范围校验与 `prefer` 取值校验）；保存后 `set_snapshot_cfg()` **即时生效**；`/api/diag` 增 `streaming.snapshot` 计数与 `settings.snapshot_enabled`。
+- [x] 7. [web_api/ui] 控制台「设置 → 视频快照」面板（开关**默认关** + ffmpeg 路径/参数 + prefer/超时/缓存/并发/宽度/I 帧缓存），只提交改动过的字段；`02_settings.js` 载入、`04_configfile.js` 绑定保存按钮。
+- [x] 8. [config] `config.toml.example` 增 `[snapshot]` 节 + 说明（协议、外部 ffmpeg、OpenWrt 官方源缺编解码器、速度取决于设备——**不按设备分支**）。
+- [x] 9. [test] 9 条单测：三种触发拼写、`prefer` 解析、默认关闭与边界、ffmpeg argv 顺序、**替身解码器**（JPEG EOI 结束管道）、缺解码器快速失败、JPEG 响应形状、Hub 开关、`GopCache`（IDR 窗口 / 预算保头 / PSI 前置）。
+- [x] 10. [docs] `开发参考.md` 新增「频道快照」一节、`文档更新日志.md`、`任务台账.md`、本文件。
+- [ ] 11. [gate] 本地 WSL 门禁 `sync → check → test → build amd64 ∥ build mipsel`（第 1 次 `cecc884` 报 2 处编译错误 → `7f45b80` 修正重跑）。
+- [ ] 12. [accept] 实体机验收：`?snapshot=1` / header 能出图、关闭时行为与今天一致、失败回落不影响播放；随后推送。
+
+## Review
+
+- 2026-09-25 23:10: **实施完成，待门禁**。设计取舍：① **解码外包给 ffmpeg**（与 rtp2httpd 同策略）：不新增 Rust 依赖、不碰体积门禁，代价是部署侧要装 ffmpeg（UI/文档里写明并给出 `ffmpeg_args` 透传口）；② **I 帧缓存放频道侧、由 rx 线程喂**（不是每订阅者一份）：活跃频道复用因此**零新增上行、零订阅者影响**（不会把单观众直通路径降级成管道扇出）；③ **失败必须回落媒体流**：判定全部发生在写响应头之前，播放器带 header 的普通播放请求不会被一张图卡住；④ 单飞 + TTL 缓存 + 并发上限：频道列表批量取图不会变成 N 次 ffmpeg；⑤ 设备差异**只写说明不写分支**（按用户口径）。门禁第 1 次红（E0308/E0521，两处均为类型/生命周期），`7f45b80` 修正。
