@@ -4136,9 +4136,11 @@ R24 删产物**先整份校验再动手**（过去"删掉前两个再报 400"，
 - [x] 8. [config] `config.toml.example` 增 `[snapshot]` 节 + 说明（协议、外部 ffmpeg、OpenWrt 官方源缺编解码器、速度取决于设备——**不按设备分支**）。
 - [x] 9. [test] 9 条单测：三种触发拼写、`prefer` 解析、默认关闭与边界、ffmpeg argv 顺序、**替身解码器**（JPEG EOI 结束管道）、缺解码器快速失败、JPEG 响应形状、Hub 开关、`GopCache`（IDR 窗口 / 预算保头 / PSI 前置）。
 - [x] 10. [docs] `开发参考.md` 新增「频道快照」一节、`文档更新日志.md`、`任务台账.md`、本文件。
-- [ ] 11. [gate] 本地 WSL 门禁 `sync → check → test → build amd64 ∥ build mipsel`（第 1 次 `cecc884` 报 2 处编译错误 → `7f45b80` 修正重跑）。
+- [x] 11. [gate] 本地 WSL 门禁 `sync → check → test → build amd64 ∥ build mipsel` —— **五阶段全绿**（`1642d7d`）：`sync ✅0.83s → check ✅5.4s → test ✅13.2s → build amd64 ✅130.9s（12,172,456 B < 12 MiB）→ build mipsel ✅229.7s`；产物 `omniiptv-engine-0.1.4-local-1642d7d-openwrt-{amd64,mipsel}.tar.gz` 已出包并拉回本地。**过程**：`cecc884` 第 1 次红（`E0308` 类型不匹配 + `E0521` 借用数据逃逸，都在新写的 `snapshot.rs`）→ `7f45b80` 修 → 第 2 次仅 mipsel 红（`E0432: std::sync::atomic::AtomicU64` —— MIPS32 没有 64 位原子，项目已有 `omni_compat` shim）→ `1642d7d` 改用 `omni_compat::AtomicU64` → 全绿（这正是项目"mipsel 是硬门禁"的价值）。
 - [ ] 12. [accept] 实体机验收：`?snapshot=1` / header 能出图、关闭时行为与今天一致、失败回落不影响播放；随后推送。
 
 ## Review
 
 - 2026-09-25 23:10: **实施完成，待门禁**。设计取舍：① **解码外包给 ffmpeg**（与 rtp2httpd 同策略）：不新增 Rust 依赖、不碰体积门禁，代价是部署侧要装 ffmpeg（UI/文档里写明并给出 `ffmpeg_args` 透传口）；② **I 帧缓存放频道侧、由 rx 线程喂**（不是每订阅者一份）：活跃频道复用因此**零新增上行、零订阅者影响**（不会把单观众直通路径降级成管道扇出）；③ **失败必须回落媒体流**：判定全部发生在写响应头之前，播放器带 header 的普通播放请求不会被一张图卡住；④ 单飞 + TTL 缓存 + 并发上限：频道列表批量取图不会变成 N 次 ffmpeg；⑤ 设备差异**只写说明不写分支**（按用户口径）。门禁第 1 次红（E0308/E0521，两处均为类型/生命周期），`7f45b80` 修正。
+
+- 2026-09-25 23:20: **本地 WSL 门禁五阶段全绿**（`1642d7d`，`gate(1642d7d) sync→check→test→build amd64 ∥ build mipsel`）：`sync ✅0.83s → check ✅5.4s（cargo check --workspace --all-targets --locked，exit 0）→ test ✅13.2s（含本次新增 9 条快照用例）→ build amd64 ✅130.9s（12,172,456 B < 12 MiB 门禁）→ build mipsel ✅229.7s（产物 4,949,586 B，`omni_compat::AtomicU64` 在该目标上可用）`；两个产物已生成并拉回本地。`GET /push-check?sha=HEAD` = `NO 产物已就绪但还没做实体机验收` ⇒ **待实体机验收**（验收点：① 播放器/`curl -H "X-Request-Snapshot: 1"` 或 `?snapshot=1` 能拿到 `image/jpeg` 预览图；② **关闭开关时行为与今天逐字节一致**（默认关）；③ 解码器缺失/超时时**回落到正常播放**、换台观感不变；④ 活跃频道复用（`prefer=auto`）时不产生额外上行）。
