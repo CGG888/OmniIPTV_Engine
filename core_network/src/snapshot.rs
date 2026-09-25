@@ -165,6 +165,23 @@ const FAIL_TTL: Duration = Duration::from_secs(5);
 /// same way. Waiting here also delays every other channel's preview.
 const SLOT_WAIT: Duration = Duration::from_millis(500);
 
+/// Hard cap on the **unicast** share of a request's budget.
+///
+/// The operator either answers the FCC signaling within tens of milliseconds or
+/// not at all, so a long unicast attempt only steals time from the multicast
+/// join — which is the path that always works, but needs a join plus up to one
+/// GOP before a decodable IDR arrives. Field evidence: a dead FCC server ate a
+/// whole 2 s budget and left the multicast attempt 200 ms, so no snapshot could
+/// ever be produced on those channels.
+const FCC_SHARE_MAX_MS: u64 = 800;
+
+/// How long a group whose FCC attempt delivered **no media at all** is skipped.
+///
+/// A channel wall asks for many previews; without this, every one of them pays
+/// the unicast share against a server that is not answering (and hammers the
+/// operator's signaling server that playback also depends on).
+const FCC_COOLDOWN: Duration = Duration::from_secs(60);
+
 /// How long a snapshot waits for an **active** channel's I-frame cache to open,
 /// when the channel is already being watched but no IDR has been cached yet. The
 /// IDR is at most one GOP away, and waiting costs no extra uplink — unlike
@@ -232,6 +249,8 @@ pub struct SnapshotHub {
     cache: Mutex<HashMap<ChannelKey, CacheEntry>>,
     /// `key -> in-flight decode`.
     flights: Mutex<HashMap<ChannelKey, Arc<Flight>>>,
+    /// `key -> when its FCC attempt last came back with no media at all`.
+    fcc_cold: Mutex<HashMap<ChannelKey, Instant>>,
     /// Occupied decoder slots + condition variable for the cap.
     slots: Mutex<usize>,
     slots_cv: Condvar,
@@ -246,6 +265,7 @@ impl SnapshotHub {
             enabled: AtomicBool::new(enabled),
             cache: Mutex::new(HashMap::new()),
             flights: Mutex::new(HashMap::new()),
+            fcc_cold: Mutex::new(HashMap::new()),
             slots: Mutex::new(0),
             slots_cv: Condvar::new(),
             counters: Counters::default(),
@@ -475,6 +495,28 @@ impl SnapshotHub {
         self.slots_cv.notify_one();
     }
 
+    /// Remember that this group's FCC server delivered nothing at all.
+    fn mark_fcc_cold(&self, key: &ChannelKey) {
+        self.fcc_cold
+            .lock()
+            .unwrap()
+            .insert(key.clone(), Instant::now());
+    }
+
+    /// Whether this group's FCC server is still in the "delivered nothing"
+    /// cooling-down state.
+    fn fcc_is_cold(&self, key: &ChannelKey) -> bool {
+        let mut cold = self.fcc_cold.lock().unwrap();
+        match cold.get(key) {
+            Some(at) if Instant::now().duration_since(*at) < FCC_COOLDOWN => true,
+            Some(_) => {
+                cold.remove(key);
+                false
+            }
+            None => false,
+        }
+    }
+
     /// Run the source chain of `prefer` and decode the first source that
     /// produces bytes.
     fn produce(
@@ -488,12 +530,18 @@ impl SnapshotHub {
         budget_ms: u64,
     ) -> Result<Vec<u8>, String> {
         let started = Instant::now();
-        // One budget for the **whole** request, shared by every source: a failing
-        // FCC attempt must not leave a second full budget for the multicast
-        // attempt, because whatever the player gets instead of a picture is the
-        // media stream — and it only starts once this returns.
-        let deadline = started + Duration::from_millis(budget_ms);
-        let remaining = |d: Instant| {
+        // Split the budget by **phase** instead of letting the first source eat it
+        // all: the cache probe and the unicast attempt get a bounded share each,
+        // and the multicast join — the path that always works — keeps the rest.
+        // (A dead FCC server previously consumed the whole budget and left the
+        // multicast attempt 200 ms, so no snapshot could ever be produced.)
+        let budget = budget_ms.max(600);
+        let deadline = started + Duration::from_millis(budget);
+        let cache_deadline =
+            started + Duration::from_millis((budget / 4).min(GOP_CACHE_WAIT_MS).max(200));
+        let fcc_deadline =
+            started + Duration::from_millis((budget / 4).min(FCC_SHARE_MAX_MS).max(300));
+        let remaining_until = |d: Instant| {
             d.saturating_duration_since(Instant::now())
                 .as_millis()
                 .max(200) as u64
@@ -513,7 +561,7 @@ impl SnapshotHub {
                         blob.len(),
                         started.elapsed().as_millis()
                     );
-                    return decode_with_ffmpeg(cfg, remaining(deadline), move |stdin, _done| {
+                    return decode_with_ffmpeg(cfg, remaining_until(deadline), move |stdin, _done| {
                         stdin.write_all(&blob)
                     });
                 }
@@ -527,8 +575,7 @@ impl SnapshotHub {
                     // promise of `prefer = auto`, and it also avoids demoting the
                     // sole viewer's direct path to the shared pipe fan-out.
                     if matches!(cfg.prefer, Prefer::Auto) && registry.is_active(key) {
-                        let deadline = Instant::now() + Duration::from_millis(GOP_CACHE_WAIT_MS);
-                        while Instant::now() < deadline {
+                        while Instant::now() < cache_deadline {
                             thread::sleep(Duration::from_millis(50));
                             if let Some(blob) = registry.snapshot_blob(key) {
                                 if !blob.is_empty() {
@@ -544,7 +591,7 @@ impl SnapshotHub {
                                     );
                                     return decode_with_ffmpeg(
                                         cfg,
-                                        remaining(deadline),
+                                        remaining_until(deadline),
                                         move |stdin, _done| stdin.write_all(&blob),
                                     );
                                 }
@@ -558,20 +605,33 @@ impl SnapshotHub {
             }
         }
 
-        // (2) The operator's FCC burst, which starts at an I-frame.
+        // (2) The operator's FCC burst, which starts at an I-frame. Bounded: the
+        // multicast join below is the path that always works and must keep the
+        // larger share of the budget.
         if matches!(cfg.prefer, Prefer::Auto | Prefer::Fcc) {
             if let Some(server) = fcc {
-                let iface = fcc_iface.map(|s| s.to_string());
-                match feed_from_fcc(
-                    cfg,
-                    key.mcast_ip,
-                    key.port,
-                    server,
-                    iface.as_deref(),
-                    remaining(deadline),
-                ) {
-                    Ok(jpeg) => return Ok(jpeg),
-                    Err(e) => errors.push(format!("fcc: {}", e)),
+                if self.fcc_is_cold(key) {
+                    errors.push(format!(
+                        "fcc: skipped — the last attempt received no media (cooling down {} s)",
+                        FCC_COOLDOWN.as_secs()
+                    ));
+                } else {
+                    let iface = fcc_iface.map(|s| s.to_string());
+                    let attempt = feed_from_fcc(
+                        cfg,
+                        key.mcast_ip,
+                        key.port,
+                        server,
+                        iface.as_deref(),
+                        remaining_until(fcc_deadline),
+                    );
+                    if attempt.fed == 0 {
+                        self.mark_fcc_cold(key);
+                    }
+                    match attempt.result {
+                        Ok(jpeg) => return Ok(jpeg),
+                        Err(e) => errors.push(format!("fcc: {}", e)),
+                    }
                 }
             } else if cfg.prefer == Prefer::Fcc {
                 errors.push("fcc: no ?fcc=<ip:port> on the request".to_string());
@@ -579,7 +639,7 @@ impl SnapshotHub {
         }
 
         // (3) Join the group and wait for its next IDR.
-        match feed_from_multicast(registry, key, peer, cfg, remaining(deadline)) {
+        match feed_from_multicast(registry, key, peer, cfg, remaining_until(deadline)) {
             Ok(jpeg) => Ok(jpeg),
             Err(e) => {
                 errors.push(format!("multicast: {}", e));
@@ -882,6 +942,14 @@ where
 // Sources
 // ---------------------------------------------------------------------------
 
+/// Outcome of one unicast attempt: the result plus how many bytes actually
+/// reached the decoder (`fed == 0` = the operator never sent media at all, which
+/// puts the group's FCC server into the cooling-down state).
+struct FccAttempt {
+    result: Result<Vec<u8>, String>,
+    fed: usize,
+}
+
 /// Feed the operator's FCC unicast burst: it starts at an I-frame, so the
 /// decoder has a decodable picture after the first few hundred KB. The burst is
 /// stopped (FMT 5) as soon as the JPEG is ready.
@@ -892,7 +960,7 @@ fn feed_from_fcc(
     server: SocketAddr,
     iface: Option<&str>,
     timeout_ms: u64,
-) -> Result<Vec<u8>, String> {
+) -> FccAttempt {
     let started = Instant::now();
     // The decoder closure must be 'static: own the interface name instead of
     // borrowing it from the caller's config.
@@ -979,7 +1047,7 @@ fn feed_from_fcc(
             started.elapsed().as_millis(),
             bytes
         ),
-        Err(e) => debug!(
+        Err(e) => info!(
             "snapshot {}:{}: FCC burst failed after {} ms (fed {} B): {}",
             mcast_ip,
             port,
@@ -988,7 +1056,10 @@ fn feed_from_fcc(
             e
         ),
     }
-    res.map_err(|e| format!("{} [fed {} B]", e, bytes))
+    FccAttempt {
+        result: res.map_err(|e| format!("{} [fed {} B]", e, bytes)),
+        fed: bytes,
+    }
 }
 
 /// Feed the multicast group: reuse the shared receiver when the channel is
