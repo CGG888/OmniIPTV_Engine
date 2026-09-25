@@ -28,7 +28,9 @@ use std::thread;
 use std::time::{Duration, Instant};
 use tracing::{debug, info, trace, warn};
 
-use crate::channel::{ChannelCfg, ChannelKey, ChannelRegistry};
+use crate::channel::{
+    has_random_access, ChannelCfg, ChannelKey, ChannelRegistry, Handover, RtpStamp,
+};
 use crate::fcc;
 use crate::iface;
 use crate::policy::{Admission, SourceAddr, SourcePolicy};
@@ -625,19 +627,17 @@ fn handle_rtp_subscribe(
                 registry.fcc_traffic(&key).as_ref(),
             );
         }
-        // Tell the operator's FCC server where we are: the reference sends the
-        // **first multicast sequence + 2** so the server can stop relaying at
-        // exactly that point (seqn 0 = "force" only when it is not observable).
-        // The unicast socket is closed right after this block, which also stops a
-        // server that ignores the message. Both facts are logged: an operator
-        // unicast that keeps running competes with the multicast for the IPTV
-        // uplink, and that shows up as holes in the buffered multicast.
+        // Tell the operator's FCC server where we are: the sequence the client's
+        // stream **really** continues at — the first frame the hand-off flush
+        // handed over (see [`term_stop_seq`]; the reference's "first multicast
+        // sequence + 2" is only the fallback when no flush was observed). seqn 0 =
+        // "force" only when it is not observable. The unicast socket is closed
+        // right after this block, which also stops a server that ignores the
+        // message. Both facts are logged: an operator unicast that keeps running
+        // competes with the multicast for the IPTV uplink, and that shows up as
+        // holes in the buffered multicast.
         if sess.should_terminate() {
-            let seqn = handover
-                .as_ref()
-                .and_then(|h| h.first())
-                .map(|s| s.seq.wrapping_add(2))
-                .unwrap_or(0);
+            let seqn = handover.as_ref().map(|h| term_stop_seq(h)).unwrap_or(0);
             sess.send_term(seqn);
             info!(
                 "FCC {}:{} termination (FMT5 seqn={}) sent, unicast socket closed — the operator's \
@@ -646,7 +646,7 @@ fn handle_rtp_subscribe(
             );
         }
         if let Some(h) = &handover {
-            let term_seqn = h.first().map(|s| s.seq.wrapping_add(2)).unwrap_or(0);
+            let term_seqn = term_stop_seq(h);
             // Cross-check the sequence rendezvous against the media clock: the
             // mechanism assumes both feeds number the **same content timeline**,
             // and an operator that re-stamps the unicast RTP sequence numbers
@@ -795,6 +795,141 @@ fn parse_fcc(query: Option<&str>) -> Option<SocketAddr> {
 /// the 花屏 this exists to prevent.
 const HANDOVER_WAIT: Duration = Duration::from_millis(3000);
 
+/// How long the session waits for the rx thread to publish the hand-over flush.
+///
+/// The verdict lines and the FMT5 stop sequence are based on the frame the flush
+/// really handed over ([`Handover::flush_first_seq`]); reading that before the
+/// flush ran would silently fall back to a derived guess. The flush itself is
+/// immediate (it only queues frames into `pending`), so this is a race guard,
+/// not a real wait.
+const HANDOVER_RELEASE_SETTLE: Duration = Duration::from_millis(80);
+
+/// How many frames a burst may consume before its first random-access frame and
+/// still count as "starts on an I-frame".
+///
+/// PSI and the tail of the access unit that was already in flight are normal
+/// (about one frame); a burst that starts mid-GOP shows its first
+/// `random_access_indicator` up to a whole GOP later — ~800–1600 frames at the
+/// field's ~820 frames/s — so 20 separates the two cleanly.
+const BURST_IFRAME_GRACE_FRAMES: u64 = 20;
+
+/// Continuity of the FCC unicast burst **as it arrives**, plus where its first
+/// decodable frame is.
+///
+/// The burst is plain UDP with no retransmission and no FEC, and it shares the
+/// IPTV uplink with the multicast join that is being pulled at the same time, so
+/// a packet lost on the way is the one defect that turns into 花屏 at a zap
+/// while leaving no trace anywhere else: every other counter describes what *the
+/// engine* dropped (`non-TS` / `slower-node` / `backpressure`), never what the
+/// network dropped. A gap counted here is content the player never receives.
+///
+/// The random-access position answers the other half of the same question: a
+/// burst that does not start on an I-frame hands the decoder references it never
+/// got, so the picture is garbage for up to one GOP — indistinguishable from
+/// packet loss in a player's own log.
+#[derive(Debug, Default)]
+struct BurstContinuity {
+    /// Media frames that passed the TS gate and were offered to the client.
+    forwarded: u64,
+    /// Highest RTP sequence forwarded so far (`None` before the first frame).
+    last_seq: Option<u16>,
+    /// Jumps forward of more than one sequence number (upstream loss).
+    gaps: u64,
+    /// Packets missing across those gaps (`sum(jump - 1)`).
+    missing: u64,
+    /// Frames that repeated or arrived older than the high-water mark.
+    dups: u64,
+    /// Forwarded-frame index (1-based) and sequence of the first gap.
+    first_gap_at: Option<u64>,
+    first_gap_seq: Option<u16>,
+    /// Forwarded-frame index of the first frame carrying a TS
+    /// `random_access_indicator` (the burst's first I-frame).
+    first_ra_at: Option<u64>,
+}
+
+impl BurstContinuity {
+    /// Record one media frame that passed the TS gate.
+    ///
+    /// Counted **independently of the client write**, so a gap here means "never
+    /// arrived upstream", while a frame a full client socket refused stays
+    /// visible in the separate `backpressure` counter. The high-water mark never
+    /// moves backwards, so a re-ordered datagram cannot turn the next in-order
+    /// frame into a phantom gap.
+    fn note(&mut self, seq: u16, random_access: bool) {
+        self.forwarded = self.forwarded.saturating_add(1);
+        if self.first_ra_at.is_none() && random_access {
+            self.first_ra_at = Some(self.forwarded);
+        }
+        let Some(prev) = self.last_seq else {
+            self.last_seq = Some(seq);
+            return;
+        };
+        match seq.wrapping_sub(prev) as i16 {
+            0 => self.dups = self.dups.saturating_add(1),
+            d if d > 0 => {
+                if d > 1 {
+                    self.gaps = self.gaps.saturating_add(1);
+                    self.missing = self.missing.saturating_add((d - 1) as u64);
+                    if self.first_gap_at.is_none() {
+                        self.first_gap_at = Some(self.forwarded);
+                        self.first_gap_seq = Some(seq);
+                    }
+                }
+                self.last_seq = Some(seq);
+            }
+            // Older than the high-water mark: duplicate or re-ordered, not a
+            // hole — and it must not move the reference backwards.
+            _ => self.dups = self.dups.saturating_add(1),
+        }
+    }
+
+    /// One INFO line (always) plus the WARNs that name the network/operator as
+    /// the cause when there is one. `phase` is `burst` or `burst tail`.
+    fn report(&self, ip: Ipv4Addr, port: u16, phase: &str) {
+        let ra = match self.first_ra_at {
+            Some(at) => format!("frame {} of {}", at, self.forwarded),
+            None if self.forwarded > 0 => format!(
+                "NONE observed in {} frames (this stream may not set the flag)",
+                self.forwarded
+            ),
+            None => "none (no media forwarded)".to_string(),
+        };
+        info!(
+            "FCC {}:{} {} continuity: {} media frames forwarded, {} sequence gaps ({} packets \
+             missing), {} duplicate/out-of-order, first random-access (I-frame) at {}",
+            ip, port, phase, self.forwarded, self.gaps, self.missing, self.dups, ra
+        );
+        if self.gaps > 0 {
+            warn!(
+                "FCC {}:{} {} lost {} packets upstream in {} gap(s) (first at frame {} of {}, seq \
+                 {}): the player receives those holes and shows them as 花屏 until the next \
+                 I-frame — this is the network/operator side, the engine forwarded everything \
+                 that arrived",
+                ip,
+                port,
+                phase,
+                self.missing,
+                self.gaps,
+                self.first_gap_at.unwrap_or(0),
+                self.forwarded,
+                self.first_gap_seq
+                    .map(|s| s.to_string())
+                    .unwrap_or_else(|| "?".to_string())
+            );
+        }
+        if let Some(at) = self.first_ra_at {
+            if at > BURST_IFRAME_GRACE_FRAMES {
+                warn!(
+                    "FCC {}:{} {} did NOT start on an I-frame: the first random-access frame is \
+                     frame {} of {} — the decoder is handed references it never received, so the \
+                     first GOP after the zap is visibly corrupt",
+                    ip, port, phase, at, self.forwarded
+                );
+            }
+        }
+    }
+}
+
 /// Ask the kernel for this much **send** buffer on every client socket.
 ///
 /// This is the buffer that decides whether a momentary player stall costs
@@ -815,6 +950,39 @@ enum FccOutcome {
     Multicast,
     /// The player disconnected while the unicast burst was playing.
     ClientGone,
+}
+
+/// First multicast sequence number the client's stream continues at — the value
+/// the FMT5 termination carries.
+///
+/// The rx thread publishes the frame the hand-off flush really handed over
+/// ([`Handover::flush_first_seq`]); only while that is still unknown (a deadline
+/// release that never flushed, or no multicast frame at all) fall back to the
+/// reference implementation's "first multicast sequence + 2".
+///
+/// `first() + 2` alone is wrong whenever the flush does not skip exactly two
+/// frames: in the field a rendezvous that started **on** the buffered head made
+/// the engine tell the operator to keep relaying two frames past the switch
+/// point (`seqn=52886` while the client's next frame was `52884`).
+fn term_stop_seq(handover: &Handover) -> u16 {
+    handover
+        .flush_first_seq()
+        .or_else(|| handover.first().map(|s| s.seq.wrapping_add(2)))
+        .unwrap_or(0)
+}
+
+/// Wait (bounded) for the rx thread to finish the hand-over flush.
+///
+/// The verdict lines and the FMT5 stop sequence are read after this: the flush
+/// publishes its first frame and only then `released`, and a report written
+/// before the flush ran would silently state a derived guess instead of the real
+/// switch point. The flush only queues frames, so this returns in ~1 ms in
+/// practice — it is a race guard, not a wait for the player.
+fn settle_release(handover: &Arc<Handover>) {
+    let settle = Instant::now() + HANDOVER_RELEASE_SETTLE;
+    while !handover.released() && Instant::now() < settle {
+        thread::sleep(Duration::from_millis(2));
+    }
 }
 
 /// Run the FCC unicast phase, forwarding media to the client until the
@@ -855,6 +1023,9 @@ fn fcc_prelude(
     let mut foreign = 0u64;
     // Frames dropped because the player temporarily stopped reading.
     let mut backpressure = 0u64;
+    // Continuity of the burst as it arrives (upstream loss / duplicated
+    // datagrams) and where its first decodable frame is — see [`BurstContinuity`].
+    let mut continuity = BurstContinuity::default();
     let mut buf = vec![0u8; 2048];
     let devnull = unsafe {
         libc::open(
@@ -1089,6 +1260,13 @@ fn fcc_prelude(
                         deadline = sync_deadline;
                         continue;
                     };
+                    // Continuity of what actually arrived on the burst socket,
+                    // counted before (and independently of) the client write: our
+                    // own drops are the separate `backpressure` counter, so a gap
+                    // here can only mean the network/operator lost the packet.
+                    if let Some(stamp) = RtpStamp::parse(&buf[..n]) {
+                        continuity.note(stamp.seq, has_random_access(payload));
+                    }
                     let delivered = match write_client(tcp_fd, payload) {
                         Ok(true) => true,
                         // The player is not reading this instant: drop the frame,
@@ -1280,6 +1458,9 @@ fn fcc_prelude(
         4
     };
     registry.set_fcc_phase(key, end_phase);
+    // What the burst actually delivered to this socket: upstream gaps (the one
+    // defect no other counter can see) and whether it started on an I-frame.
+    continuity.report(mcast_ip, mcast_port, "burst");
     // One summary line for **every** exit path — including "the player left",
     // which used to be silent and left the FCC outcome (how many packets
     // actually arrived) invisible in the field logs.
@@ -1336,6 +1517,10 @@ fn fcc_handover_wait(
     traffic: Option<&Arc<crate::channel::FccTraffic>>,
 ) -> u64 {
     if handover.armed() {
+        // The rendezvous fired while the burst was still running: the rx thread
+        // is flushing this very instant. Wait for it (bounded) so the caller
+        // reports the real switch point instead of racing the flush.
+        settle_release(handover);
         return 0;
     }
     // One line at the critical moment: the burst has stopped (or is trickling)
@@ -1364,6 +1549,9 @@ fn fcc_handover_wait(
     }];
     let mut tail_packets = 0u64;
     let mut silent_polls = 0u32;
+    // Continuity of the tail frames (same accounting as the main burst loop: the
+    // tail is still the operator's unicast feed, not the multicast).
+    let mut continuity = BurstContinuity::default();
     while Instant::now() < deadline {
         if handover.armed() {
             return tail_packets;
@@ -1394,6 +1582,9 @@ fn fcc_handover_wait(
                 if let Some(payload) = crate::channel::fcc_media_payload(&buf[..n]) {
                     if let Some(t) = traffic {
                         t.add_rx(n);
+                    }
+                    if let Some(stamp) = RtpStamp::parse(&buf[..n]) {
+                        continuity.note(stamp.seq, has_random_access(payload));
                     }
                     if write_client(tcp_fd, payload).is_err() {
                         break;
@@ -1432,9 +1623,9 @@ fn fcc_handover_wait(
     // Give the rx thread a moment to flush its buffered frames and record
     // whether the handover ended up continuous: the caller's summary line reads
     // that verdict, and printing it before the flush would misreport it.
-    let settle = Instant::now() + Duration::from_millis(80);
-    while !handover.released() && Instant::now() < settle {
-        std::thread::sleep(Duration::from_millis(2));
+    settle_release(handover);
+    if continuity.forwarded > 0 {
+        continuity.report(mcast_ip, mcast_port, "burst tail");
     }
     tail_packets
 }
@@ -1813,5 +2004,46 @@ mod tests {
         assert_eq!(parse_fcc(Some("fcc=124.232.149.47:0")), None);
         assert_eq!(parse_fcc(Some("fcc=not-an-ip:15970")), None);
         assert_eq!(parse_fcc(Some("fcc=124.232.149.47:99999")), None);
+    }
+
+    /// Upstream burst loss must be visible: it is the one defect that shows as
+    /// 花屏 at a zap while every other counter (`non-TS` / `slower-node` /
+    /// `backpressure`) still reads clean. A re-ordered datagram must not turn the
+    /// next in-order frame into a phantom gap.
+    #[test]
+    fn burst_continuity_counts_upstream_loss_duplicates_and_the_first_iframe() {
+        let mut c = BurstContinuity::default();
+        c.note(10, false);
+        c.note(11, false);
+        c.note(14, true); // 12 + 13 never arrived
+        c.note(14, false); // duplicated datagram
+        c.note(9, false); // re-ordered/older datagram: not a hole
+        c.note(15, false); // still in order after the duplicate
+        assert_eq!(c.forwarded, 6);
+        assert_eq!(c.gaps, 1);
+        assert_eq!(c.missing, 2);
+        assert_eq!(c.dups, 2);
+        assert_eq!(c.first_gap_at, Some(3));
+        assert_eq!(c.first_gap_seq, Some(14));
+        assert_eq!(c.first_ra_at, Some(3));
+        assert_eq!(c.last_seq, Some(15));
+    }
+
+    /// Sequence numbers wrap at 16 bits and a ~2 s burst crosses the wrap.
+    #[test]
+    fn burst_continuity_survives_the_sequence_wrap() {
+        let mut c = BurstContinuity::default();
+        c.note(65_534, false);
+        c.note(65_535, false);
+        c.note(0, false);
+        c.note(1, false);
+        assert_eq!(c.gaps, 0);
+        assert_eq!(c.missing, 0);
+        assert_eq!(c.dups, 0);
+        assert_eq!(c.last_seq, Some(1));
+        // …and a wrap-around gap is still counted as a gap.
+        c.note(5, false);
+        assert_eq!(c.gaps, 1);
+        assert_eq!(c.missing, 3);
     }
 }

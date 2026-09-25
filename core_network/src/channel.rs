@@ -782,6 +782,13 @@ pub struct Handover {
     /// alignment check must compare *that* one, not the newest received frame,
     /// whose distance is just the buffer depth).
     queue_first_ts: AtomicU32,
+    /// The first frame the flush actually handed over, +1 (0 = unset).
+    ///
+    /// This is what the session reports to the operator as the FMT5 stop
+    /// sequence: it is the real continuation of the client's stream, whereas
+    /// `first()` (the oldest frame *observed*) only equals it while the flush
+    /// happens to skip exactly two frames.
+    flush_first: AtomicU32,
     /// Media-clock alignment measured **at the flush** (biased by +1 so 0 = unset):
     /// the queue is empty by the time the session logs its verdict, so the value
     /// has to be captured while the frame is still known.
@@ -827,9 +834,10 @@ fn prune_hold_queue(queue: &mut VecDeque<(RtpStamp, Vec<u8>)>, delivered: Option
 
 /// True when the frame carries a TS packet whose adaptation field sets the
 /// `random_access_indicator` — the flag encoders put on the packets that start a
-/// decodable unit (I-frame). Used only to make a deliberate jump land on a
-/// restart point instead of mid-GOP.
-fn has_random_access(frame: &[u8]) -> bool {
+/// decodable unit (I-frame). Used to make a deliberate jump land on a restart
+/// point instead of mid-GOP, and by the FCC burst report (public), which states
+/// whether the operator's burst **starts** on such a frame.
+pub fn has_random_access(frame: &[u8]) -> bool {
     frame.chunks_exact(TS_PACKET_SIZE).any(|pkt| {
         if pkt[0] != 0x47 {
             return false;
@@ -1003,6 +1011,24 @@ impl Handover {
                 self.queue_first.store(s.seq as u32 + 1, Ordering::Release);
             }
             None => self.queue_first.store(0, Ordering::Release),
+        }
+    }
+
+    /// Record the first frame the flush handed over (rx thread). Published
+    /// **before** `mark_released`, so the session's bounded wait on `released`
+    /// also waits for the real switch point.
+    fn set_flush_first(&self, stamp: RtpStamp) {
+        self.flush_first.store(stamp.seq as u32 + 1, Ordering::Release);
+    }
+
+    /// The sequence the client's stream continues at — the first frame the flush
+    /// handed over — once the flush has published it.
+    pub fn flush_first_seq(&self) -> Option<u16> {
+        let raw = self.flush_first.load(Ordering::Acquire);
+        if raw == 0 {
+            None
+        } else {
+            Some((raw - 1) as u16)
         }
     }
 
@@ -3516,15 +3542,45 @@ fn channel_rx_loop_inner(channel: &Arc<Channel>) {
                                 (Some(f), Some(l)) => l.wrapping_sub(f) as i32 + 1,
                                 _ => 0,
                             };
+                            // PSI first: the switch point is chosen by RTP
+                            // sequence, so it can land mid-PSI-interval. When the
+                            // window we are about to write carries no PAT/PMT,
+                            // send the remembered pair (continuity counters
+                            // advanced) so the client's decoder has the program
+                            // map from the very first multicast frames.
+                            //
+                            // Decided **before** the line below is logged: that
+                            // line used to claim "PSI injected" unconditionally, so
+                            // it could not be used as evidence (in the field it sat
+                            // right next to "injecting 0 cached TS packets").
+                            let window_has_pat = queued.iter().any(|(_, bytes)| {
+                                bytes
+                                    .chunks_exact(TS_PACKET_SIZE)
+                                    .any(|p| psi_kind(p, None) == Some(PsiKind::Pat))
+                            });
+                            let window_has_pmt = queued.iter().any(|(_, bytes)| {
+                                bytes
+                                    .chunks_exact(TS_PACKET_SIZE)
+                                    .any(|p| psi_kind(p, None) == Some(PsiKind::Pmt))
+                            });
+                            let inject = if window_has_pat && window_has_pmt {
+                                Vec::new()
+                            } else {
+                                h.psi_injection()
+                            };
                             info!(
                                 "handover subscriber #{} flush: target seq {:?}, queue {} frames \
-                                 (first {:?} last {:?}, expected {}), PSI injected, met={}",
+                                 (first {:?} last {:?}, expected {}), window PSI pat={} pmt={} → \
+                                 injecting {} cached TS packets, met={}",
                                 sub.id,
                                 target,
                                 queued.len(),
                                 q_first,
                                 q_last,
                                 expected,
+                                window_has_pat,
+                                window_has_pmt,
+                                inject.len(),
                                 h.met()
                             );
                             if expected > 0 && (queued.len() as i32) < expected {
@@ -3539,35 +3595,8 @@ fn channel_rx_loop_inner(channel: &Arc<Channel>) {
                                     expected
                                 );
                             }
-                            // PSI first: the switch point is chosen by RTP
-                            // sequence, so it can land mid-PSI-interval. When the
-                            // window we are about to write carries no PAT/PMT,
-                            // send the remembered pair (continuity counters
-                            // advanced) so the client's decoder has the program
-                            // map from the very first multicast frames.
-                            let window_has_pat = queued.iter().any(|(_, bytes)| {
-                                bytes
-                                    .chunks_exact(TS_PACKET_SIZE)
-                                    .any(|p| psi_kind(p, None) == Some(PsiKind::Pat))
-                            });
-                            let window_has_pmt = queued.iter().any(|(_, bytes)| {
-                                bytes
-                                    .chunks_exact(TS_PACKET_SIZE)
-                                    .any(|p| psi_kind(p, None) == Some(PsiKind::Pmt))
-                            });
-                            if !(window_has_pat && window_has_pmt) {
-                                let inject = h.psi_injection();
-                                info!(
-                                    "handover subscriber #{}: window PSI pat={} pmt={} → injecting {} \
-                                     cached TS packets so the client gets the program map immediately",
-                                    sub.id,
-                                    window_has_pat,
-                                    window_has_pmt,
-                                    inject.len()
-                                );
-                                for pkt in inject {
-                                    sub.queue_pending(None, &pkt);
-                                }
+                            for pkt in inject {
+                                sub.queue_pending(None, &pkt);
                             }
                             // Hand the buffered content over as a **backlog**, not
                             // as a blocking write. Waiting for the client to drain
@@ -3616,6 +3645,15 @@ fn channel_rx_loop_inner(channel: &Arc<Channel>) {
                                     .unwrap_or(true);
                                 if !needed {
                                     continue;
+                                }
+                                if queued_out == 0 {
+                                    // The real continuation of the client's
+                                    // stream: the session reports this sequence to
+                                    // the operator as the FMT5 stop point, so it
+                                    // has to be the frame the flush really hands
+                                    // over — not `first()` + 2, which only agrees
+                                    // while the flush happens to skip two frames.
+                                    h.set_flush_first(stamp);
                                 }
                                 sub.queue_pending(Some(stamp), &bytes);
                                 queued_out += 1;
@@ -4910,6 +4948,21 @@ mod tests {
         assert!(h.armed() && h.met());
         h.mark_released();
         assert!(h.released());
+    }
+
+    /// The flush publishes the frame the client's stream really continues at: the
+    /// FMT5 stop sequence is built from it, and deriving that from `first() + 2`
+    /// only works while the flush happens to skip exactly two frames.
+    #[test]
+    fn handover_publishes_the_frame_the_flush_hands_over() {
+        let h = Handover::new();
+        assert_eq!(h.flush_first_seq(), None, "nothing flushed yet");
+        h.set_flush_first(RtpStamp { seq: 52_884, ts: 1_000 });
+        assert_eq!(h.flush_first_seq(), Some(52_884));
+        // Sequence 0 is a legal RTP sequence number and must not read as "unset"
+        // (the stored value is biased by +1 for exactly this reason).
+        h.set_flush_first(RtpStamp { seq: 0, ts: 2_000 });
+        assert_eq!(h.flush_first_seq(), Some(0));
     }
 
     /// The media-clock cross-check: a sequence rendezvous that lands on a

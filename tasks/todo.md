@@ -4074,3 +4074,36 @@ R24 删产物**先整份校验再动手**（过去"删掉前两个再报 400"，
 ## Review
 
 - 2026-09-20 13:58: **实施完成（待 GitHub 门禁与实机复测）**。设计取舍：① **A 方案（引擎侧账本）而非内核 nftables/conntrack**——真实需求是"只统计播放"，而注册表本身就是按 `组播 ip:port` / `上游 host:port` 组织的，天然满足"端口+地址匹配"；内核方案要 root + 动态集合、组播又不经 conntrack，且对"谁在吃带宽"没有帮助。② **出口字节只在两条发送路径的共同点计**（`Subscriber::write_frame`），避免直连/管道各写一套计数；代价是"交给客户端 sink 的字节"而非 ACK 过的字节，已写进文档与 UI 口径说明。③ **FCC 突发单独用 `omni_compat::AtomicU64`**：只有它能同时满足"前置线程逐包加、采样线程 1s 读"且不抢频道状态锁；该 shim 文档不建议逐包使用，故在注释里写明作用域（仅 zap 期几秒）与量级（≈0.02% CPU）。④ **未配置 IPTV 网卡时不给整机数字**：显式 `net_scoped=false` + 面板提示，绝不悄悄退回"全接口求和"（那正是本次要修的错）。⑤ 采样按键差分 + `saturating_sub`：频道/会话消失只损失一拍增量、计数器复位读作 0，不会出现"重组播从 0 重算"的尖峰。门禁：按用户 2026-09-20 指示**跳过本地 WSL 门禁**，改由 GitHub 自托管 runner 跑 `check`/`test`。
+
+# FCC-ZAP-DIAG1 — FCC 突发可观测性 + FMT5 终止序号修正（2026-09-25）
+
+## 背景
+
+现场三轮换台日志（21:40 / 21:43 / 21:51）都是"引擎侧判定 `handover: SEAMLESS`、画面仍轻微花屏"。逐行核对代码后确认：
+
+1. 现有计数（`non-TS` / `slower-node` / `backpressure`）**只描述引擎自己丢的**；
+   **单播突发在链路上丢的包完全不可见**（`fcc.rs` 只累加包数/字节，`SourceArbiter` 只比速率），
+   而突发是裸 UDP、无重传无 FEC，又与组播 join 共用同一条 IPTV 上行；
+2. burst **是否从 I 帧起播**（解码器参考帧是否齐）无人校验 —— 它与"丢包"在播放器眼里长得一样；
+3. `handover … flush` 行里的 `PSI injected` 是**写死的字符串**（现场与紧邻的
+   `injecting 0 cached TS packets` 自相矛盾），不能作为证据；
+4. FMT5 终止序号取 `first() + 2`，只在"冲刷恰好跳过 2 帧"时正确。现场第三次换台是**零跳过**
+   （`target = 52883 = 首帧-1`、`queued 1185 == expected 1185`），客户端真正续播帧是 `52884`，
+   报文却报 `52886`（**多 2 帧**）。
+
+## 任务清单
+
+- [x] 1. [core_network/splice_server] 新增 `BurstContinuity`：对**通过 TS 门禁**的每个突发事件帧统计 RTP 序号洞（`gaps`/`missing`/首个洞的帧号+seq）、重复与乱序（`dups`，参照是**高水位**且不后退）、以及**首个 `random_access_indicator` 帧的位置**；每轮输出 `FCC <ip:port> burst continuity: …` 一行，有洞打 WARN（点名网络/运营商侧），起播非 I 帧打 WARN（`> BURST_IFRAME_GRACE_FRAMES = 20`，且仅在确实见过该标志时判）。
+- [x] 2. [core_network/splice_server] 交接窗口（burst 停止后的 tail 转发）同口径统计，日志相位标 `burst tail`。
+- [x] 3. [core_network/channel] `has_random_access()` 提升为 `pub`（突发起播点报告复用同一判据）。
+- [x] 4. [core_network/channel] flush 行改**真实 PSI 状态**：`window_has_pat/pmt` 与注入包数的计算提前到日志之前，输出 `window PSI pat=… pmt=… → injecting N cached TS packets`，删掉那条会说谎的独立行。
+- [x] 5. [core_network/channel] `Handover` 新增 `flush_first`（+1 偏置 / 0=未发布）+ `set_flush_first()`（rx 线程在冲刷循环里对**第一个真正投递的帧**设置，早于 `mark_released`）+ `pub fn flush_first_seq()`。
+- [x] 6. [core_network/splice_server] `term_stop_seq()`：FMT5 停播序号改用 `flush_first_seq()`，仅当冲刷尚未发布时回落 `first() + 2`；`fcc_handover_wait()` 在会合已触发时也 `settle_release()`（≤80ms 有界等待），使判定日志与报文用同一个**真实切换点**。
+- [x] 7. [test] 新增 3 条单测：`burst_continuity_counts_upstream_loss_duplicates_and_the_first_iframe`、`burst_continuity_survives_the_sequence_wrap`、`handover_publishes_the_frame_the_flush_hands_over`（含 seq 0 边界）。
+- [x] 8. [docs] `开发参考.md` FCC 表新增两行、`经验与教训.md` 新增一条、`文档更新日志.md`、`任务台账.md`、本文件。
+- [ ] 9. [gate] 本地 WSL 门禁 `sync → check → test`（+ 按配置出包 amd64/mipsel）。
+- [ ] 10. [accept] 实体机验收：换台日志出现 `burst continuity` 行并能回答"链路是否有洞 / 是否 I 帧起播"，FMT5 `seqn` 与实际续播帧一致；随后推送。
+
+## Review
+
+- 2026-09-25 22:00: **实施完成，待门禁**。设计取舍：① 洞的统计**独立于客户端写入**（自己丢的仍只算 `backpressure`），两个计数互不污染，"洞"唯一指向上游丢包；② 参照用**高水位**而非"上一个包"，乱序/重复不会把后续正常帧误判成洞；③ 起播点只在**确实看到过 RA 标志**且位置 > 20 帧时 WARN，整场没见到只报 INFO（避免对不打该标志的流天天误报）；④ FMT5 序号以 rx 线程发布的**真实冲刷起点**为准，`first() + 2` 降为兜底，并以 ≤80ms 有界 `settle_release()` 消除竞态。
