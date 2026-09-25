@@ -350,7 +350,7 @@ impl SnapshotHub {
         // 3. We own this channel's decode: take a decoder slot (bounded wait).
         let produced = match self.acquire_slot(&cfg) {
             Some(()) => {
-                let r = self.produce(registry, key, peer, fcc, fcc_iface, &cfg);
+                let r = self.produce(registry, key, peer, fcc, fcc_iface, &cfg, cfg.timeout_ms);
                 self.release_slot();
                 r
             }
@@ -433,8 +433,19 @@ impl SnapshotHub {
         fcc: Option<SocketAddr>,
         fcc_iface: Option<&str>,
         cfg: &SnapshotCfg,
+        budget_ms: u64,
     ) -> Result<Vec<u8>, String> {
         let started = Instant::now();
+        // One budget for the **whole** request, shared by every source: a failing
+        // FCC attempt must not leave a second full budget for the multicast
+        // attempt, because whatever the player gets instead of a picture is the
+        // media stream — and it only starts once this returns.
+        let deadline = started + Duration::from_millis(budget_ms);
+        let remaining = |d: Instant| {
+            d.saturating_duration_since(Instant::now())
+                .as_millis()
+                .max(200) as u64
+        };
         let mut errors: Vec<String> = Vec::new();
 
         // (1) Reuse the channel that is already playing: the cached I-frame plus
@@ -449,7 +460,7 @@ impl SnapshotHub {
                         key.port,
                         blob.len()
                     );
-                    return decode_with_ffmpeg(cfg, move |stdin, _done| {
+                    return decode_with_ffmpeg(cfg, remaining(deadline), move |stdin, _done| {
                         stdin.write_all(&blob)
                     });
                 }
@@ -478,9 +489,11 @@ impl SnapshotHub {
                                         started.elapsed().as_millis(),
                                         blob.len()
                                     );
-                                    return decode_with_ffmpeg(cfg, move |stdin, _done| {
-                                        stdin.write_all(&blob)
-                                    });
+                                    return decode_with_ffmpeg(
+                                        cfg,
+                                        remaining(deadline),
+                                        move |stdin, _done| stdin.write_all(&blob),
+                                    );
                                 }
                             }
                         }
@@ -496,7 +509,14 @@ impl SnapshotHub {
         if matches!(cfg.prefer, Prefer::Auto | Prefer::Fcc) {
             if let Some(server) = fcc {
                 let iface = fcc_iface.map(|s| s.to_string());
-                match feed_from_fcc(cfg, key.mcast_ip, key.port, server, iface.as_deref()) {
+                match feed_from_fcc(
+                    cfg,
+                    key.mcast_ip,
+                    key.port,
+                    server,
+                    iface.as_deref(),
+                    remaining(deadline),
+                ) {
                     Ok(jpeg) => return Ok(jpeg),
                     Err(e) => errors.push(format!("fcc: {}", e)),
                 }
@@ -506,7 +526,7 @@ impl SnapshotHub {
         }
 
         // (3) Join the group and wait for its next IDR.
-        match feed_from_multicast(registry, key, peer, cfg) {
+        match feed_from_multicast(registry, key, peer, cfg, remaining(deadline)) {
             Ok(jpeg) => Ok(jpeg),
             Err(e) => {
                 errors.push(format!("multicast: {}", e));
@@ -611,12 +631,6 @@ fn ffmpeg_argv(cfg: &SnapshotCfg) -> Vec<String> {
             // had not produced enough bytes to identify itself yet).
             "-f",
             "mpegts",
-            // A snapshot needs exactly one picture, so decode keyframes only:
-            // the decoder neither waits for references nor spends CPU on P/B
-            // frames (and it works for streams that never set the TS
-            // random-access flag).
-            "-skip_frame",
-            "nokey",
             // Live input: start on the first frame instead of buffering for
             // analysis.
             "-fflags",
@@ -627,6 +641,13 @@ fn ffmpeg_argv(cfg: &SnapshotCfg) -> Vec<String> {
             "32768",
             "-analyzeduration",
             "300000",
+            // NOTE: no `-skip_frame nokey`. It looks attractive ("decode only the
+            // keyframe") but before `-i` ffmpeg resolves it to the *encoder's*
+            // rate-control option and refuses to open the input at all
+            // ("Codec AVOption skip_frame … is not a decoding option"), and after
+            // `-i` it is only an output option. It is also unnecessary: with
+            // `-frames:v 1` the decoder already skips to the first decodable
+            // frame, verified against a real H.264 stream cut mid-GOP.
             "-i",
             "pipe:0",
             // One video stream only: audio/subtitles have no meaning in a JPEG
@@ -652,14 +673,15 @@ fn ffmpeg_argv(cfg: &SnapshotCfg) -> Vec<String> {
 }
 
 /// Feed one TS source into the decoder and return the JPEG as soon as the
-/// decoder emits it (or the source runs dry).
-fn decode_with_ffmpeg<F>(cfg: &SnapshotCfg, feed: F) -> Result<Vec<u8>, String>
+/// decoder emits it (or the source runs dry). `timeout_ms` is the budget shared
+/// with the other sources of the same request.
+fn decode_with_ffmpeg<F>(cfg: &SnapshotCfg, timeout_ms: u64, feed: F) -> Result<Vec<u8>, String>
 where
     F: FnOnce(&mut std::process::ChildStdin, &Arc<AtomicBool>) -> std::io::Result<()>
         + Send
         + 'static,
 {
-    run_decoder(ffmpeg_argv(cfg), cfg.timeout_ms, feed)
+    run_decoder(ffmpeg_argv(cfg), timeout_ms, feed)
 }
 
 /// Spawn `argv`, stream the source into its stdin, and return the first complete
@@ -812,6 +834,7 @@ fn feed_from_fcc(
     port: u16,
     server: SocketAddr,
     iface: Option<&str>,
+    timeout_ms: u64,
 ) -> Result<Vec<u8>, String> {
     let started = Instant::now();
     // The decoder closure must be 'static: own the interface name instead of
@@ -821,11 +844,11 @@ fn feed_from_fcc(
     // "Invalid data" whether the burst never started or the data was wrong.
     let fed = Arc::new(AtomicUsize::new(0));
     let fed_w = Arc::clone(&fed);
-    // Budget the whole window, not `fcc::MEDIA_TIMEOUT`: the operator's flow is
-    // (re)request → redirect → probe → burst, and giving up after one second of
-    // silence loses a burst that was about to start.
-    let window = Duration::from_millis(cfg.timeout_ms.clamp(300, 30_000));
-    let res = decode_with_ffmpeg(cfg, move |stdin, done| {
+    // Spend whatever the request has left, not `fcc::MEDIA_TIMEOUT`: the
+    // operator's flow is (re)request → redirect → probe → burst, and giving up
+    // after one second of silence loses a burst that was about to start.
+    let window = Duration::from_millis(timeout_ms.clamp(300, 30_000));
+    let res = decode_with_ffmpeg(cfg, timeout_ms, move |stdin, done| {
         let mut sess =
             crate::fcc::Session::start(mcast_ip, port, server, iface_owned.as_deref())
                 .map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e.to_string()))?;
@@ -918,6 +941,7 @@ fn feed_from_multicast(
     key: &ChannelKey,
     peer: SocketAddr,
     cfg: &SnapshotCfg,
+    timeout_ms: u64,
 ) -> Result<Vec<u8>, String> {
     let sub = registry
         .subscribe(key, peer)
@@ -926,11 +950,11 @@ fn feed_from_multicast(
     let started = Instant::now();
     let fed = Arc::new(AtomicUsize::new(0));
     let fed_w = Arc::clone(&fed);
-    // Feed for the whole budget: after the join the rx thread needs its reorder
-    // warm-up plus up to one GOP before the first IDR reaches this pipe, and the
-    // decoder's own timeout is the real bound.
-    let window = Duration::from_millis(cfg.timeout_ms.clamp(300, 30_000));
-    let res = decode_with_ffmpeg(cfg, move |stdin, done| {
+    // Feed for whatever the request has left: after the join the rx thread needs
+    // its reorder warm-up plus up to one GOP before the first IDR reaches this
+    // pipe, and the decoder's own timeout is the real bound.
+    let window = Duration::from_millis(timeout_ms.clamp(300, 30_000));
+    let res = decode_with_ffmpeg(cfg, timeout_ms, move |stdin, done| {
         let mut buf = vec![0u8; 64 * 1024];
         let mut written = 0usize;
         let deadline = Instant::now() + window;
@@ -1054,6 +1078,30 @@ mod tests {
         assert_eq!(argv.last().unwrap(), "pipe:1");
     }
 
+    /// Regression, found by validating the argv against a real ffmpeg: an option
+    /// before `-i` that ffmpeg resolves to an *encoder* codec option makes it
+    /// refuse to open the input at all ("Codec AVOption skip_frame … is not a
+    /// decoding option"), so the snapshot could never produce a picture. Only
+    /// options proven to work in that position may sit before `-i`.
+    #[test]
+    fn the_decoder_argv_keeps_codec_options_out_of_the_input_position() {
+        let argv = ffmpeg_argv(&SnapshotCfg::default());
+        let i = argv.iter().position(|a| a == "-i").expect("-i present");
+        assert!(
+            !argv[..i].iter().any(|a| a == "-skip_frame"),
+            "a codec option before -i makes ffmpeg refuse to open the input"
+        );
+        assert!(
+            argv[..i].windows(2).any(|w| w[0] == "-f" && w[1] == "mpegts"),
+            "-f mpegts must be declared before -i"
+        );
+        assert!(
+            argv[i..].windows(2).any(|w| w[0] == "-map" && w[1] == "0:v:0"),
+            "only the video stream may be mapped"
+        );
+        assert_eq!(argv.last().unwrap(), "pipe:1");
+    }
+
     /// The pipeline is exercised end to end with a stand-in decoder: the reader
     /// must stop at the JPEG end-of-image and hand back exactly those bytes.
     #[test]
@@ -1077,6 +1125,7 @@ mod tests {
                 ffmpeg_path: "/nonexistent/ffmpeg-snapshot-test".to_string(),
                 ..SnapshotCfg::default()
             },
+            2000,
             |_, _| Ok(()),
         )
         .expect_err("missing binary");
