@@ -4138,6 +4138,9 @@ R24 删产物**先整份校验再动手**（过去"删掉前两个再报 400"，
 - [x] 10. [docs] `开发参考.md` 新增「频道快照」一节、`文档更新日志.md`、`任务台账.md`、本文件。
 - [x] 11. [gate] 本地 WSL 门禁 `sync → check → test → build amd64 ∥ build mipsel` —— **五阶段全绿**（`1642d7d`）：`sync ✅0.83s → check ✅5.4s → test ✅13.2s → build amd64 ✅130.9s（12,172,456 B < 12 MiB）→ build mipsel ✅229.7s`；产物 `omniiptv-engine-0.1.4-local-1642d7d-openwrt-{amd64,mipsel}.tar.gz` 已出包并拉回本地。**过程**：`cecc884` 第 1 次红（`E0308` 类型不匹配 + `E0521` 借用数据逃逸，都在新写的 `snapshot.rs`）→ `7f45b80` 修 → 第 2 次仅 mipsel 红（`E0432: std::sync::atomic::AtomicU64` —— MIPS32 没有 64 位原子，项目已有 `omni_compat` shim）→ `1642d7d` 改用 `omni_compat::AtomicU64` → 全绿（这正是项目"mipsel 是硬门禁"的价值）。
 - [ ] 12. [accept] 实体机验收：`?snapshot=1` / header 能出图、关闭时行为与今天一致、失败回落不影响播放；随后推送。
+  - **第 1 次实机复测（23:24）失败**：日志 `snapshot 239.77.0.32:5146 unavailable (fcc: decoder: Invalid data found when processing input …; multicast: decoder timeout after 2000 ms), falling back to the media stream` —— 回落正常（播放不受影响），但没出图。
+  - **修正（`f661b91`，门禁五阶段全绿）**：① `-f mpegts`（免探测，直播滴灌管道下探测会吃掉整个预算 ⇒ `Invalid data found` 的真因）+ `-skip_frame nokey`（只解关键帧，不等参考帧，且不依赖 TS 的 RA 标志）+ `-map 0:v:0`（音频/字幕不进 image2pipe）+ `-probesize/-analyzeduration` 收紧；② 三条来源改用**整段预算**（原来 FCC 1s / 组播 1.2s 太短：join 后要等重排预热 + 至多一个 GOP）；③ FCC 路径补 `REPROBE_INTERVAL` **重探**与 `ResendRequest`（与播放路径同款）；④ 活跃频道缓存未开时**有界等待一个 GOP**（零额外拉流、不降级单观众直通）；⑤ 失败信息带 `[fed N B]` + 超时也带解码器 stderr（下次日志可区分"没数据/缺编解码器/解码慢"）。新产物 `…-f661b91-openwrt-{amd64,mipsel}.tar.gz` 已拉回本地。
+  - **待第 2 次实机复测**：同一套四点；若仍不出图，把新日志里的 `snapshot … unavailable (…, [fed N B])` 那行发来即可定位。
 
 ## Review
 
