@@ -4101,9 +4101,11 @@ R24 删产物**先整份校验再动手**（过去"删掉前两个再报 400"，
 - [x] 6. [core_network/splice_server] `term_stop_seq()`：FMT5 停播序号改用 `flush_first_seq()`，仅当冲刷尚未发布时回落 `first() + 2`；`fcc_handover_wait()` 在会合已触发时也 `settle_release()`（≤80ms 有界等待），使判定日志与报文用同一个**真实切换点**。
 - [x] 7. [test] 新增 3 条单测：`burst_continuity_counts_upstream_loss_duplicates_and_the_first_iframe`、`burst_continuity_survives_the_sequence_wrap`、`handover_publishes_the_frame_the_flush_hands_over`（含 seq 0 边界）。
 - [x] 8. [docs] `开发参考.md` FCC 表新增两行、`经验与教训.md` 新增一条、`文档更新日志.md`、`任务台账.md`、本文件。
-- [ ] 9. [gate] 本地 WSL 门禁 `sync → check → test`（+ 按配置出包 amd64/mipsel）。
+- [x] 9. [gate] 本地 WSL 门禁 `sync → check → test`（+ 按配置出包 amd64/mipsel）—— **五阶段全绿**（`7d81d19`，见 Review）。
 - [ ] 10. [accept] 实体机验收：换台日志出现 `burst continuity` 行并能回答"链路是否有洞 / 是否 I 帧起播"，FMT5 `seqn` 与实际续播帧一致；随后推送。
 
 ## Review
 
 - 2026-09-25 22:00: **实施完成，待门禁**。设计取舍：① 洞的统计**独立于客户端写入**（自己丢的仍只算 `backpressure`），两个计数互不污染，"洞"唯一指向上游丢包；② 参照用**高水位**而非"上一个包"，乱序/重复不会把后续正常帧误判成洞；③ 起播点只在**确实看到过 RA 标志**且位置 > 20 帧时 WARN，整场没见到只报 INFO（避免对不打该标志的流天天误报）；④ FMT5 序号以 rx 线程发布的**真实冲刷起点**为准，`first() + 2` 降为兜底，并以 ≤80ms 有界 `settle_release()` 消除竞态。
+
+- 2026-09-25 22:10: **本地 WSL 门禁五阶段全绿**（commit `7d81d19`，`auto(7d81d19)`）：`sync ✅ 0.64s → check ✅ 1.28s（cargo check --workspace --all-targets --locked，exit 0）→ test ✅ 34.3s（core_network lib **68 passed / 0 failed**，含本次新增 3 条：`splice_server::tests::burst_continuity_counts_upstream_loss_duplicates_and_the_first_iframe`、`splice_server::tests::burst_continuity_survives_the_sequence_wrap`、`channel::tests::handover_publishes_the_frame_the_flush_hands_over`）→ build amd64 ✅ 132.4s（12,008,488 B < 12 MiB 预算）→ build mipsel ✅ 242.3s`。产物 `omniiptv-engine-0.1.4-local-7d81d19-openwrt-amd64.tar.gz`（5,504,577 B）/ `…-mipsel.tar.gz`（4,883,618 B）已生成并拉回本地。`GET /push-check?sha=HEAD` = `NO 产物已就绪但还没做实体机验收（面板「验收」卡片）` ⇒ **待实体机验收后推送**；注意推送范围含 `53af558`（改 `.github/workflows/ci.yml`），插件 PAT 缺 `workflow` scope（2026-09-20 已实证），需走手工 `git push github main`（另一条带 scope 的凭据）。
