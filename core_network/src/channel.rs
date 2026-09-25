@@ -2132,6 +2132,20 @@ impl ChannelRegistry {
         ch.and_then(|c| c.state.lock().unwrap().gop.blob())
     }
 
+    /// Is this group joined **with at least one viewer**? The snapshot path uses
+    /// this to prefer waiting for that channel's I-frame cache over pulling a
+    /// second copy of the stream.
+    pub fn is_active(&self, key: &ChannelKey) -> bool {
+        let ch = self.channels.lock().unwrap().get(key).cloned();
+        match ch {
+            Some(c) => {
+                let st = c.state.lock().unwrap();
+                st.lifecycle == Lifecycle::Active && !st.subscribers.is_empty()
+            }
+            None => false,
+        }
+    }
+
     /// Snapshot counters for `/api/diag`.
     pub fn snapshot_stats(&self) -> crate::snapshot::SnapshotStats {
         self.snapshot_hub.stats()

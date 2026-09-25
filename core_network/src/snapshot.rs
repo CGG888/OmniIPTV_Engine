@@ -41,7 +41,7 @@ use std::collections::HashMap;
 use std::io::{Read, Write};
 use std::net::SocketAddr;
 use std::process::{Command, Stdio};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, RwLock};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -147,6 +147,12 @@ const SOURCE_BUDGET_BYTES: usize = 4 << 20;
 /// How long a duplicate request waits for the in-flight snapshot of the same
 /// channel before it gives up and falls through to the media stream.
 const COALESCE_WAIT: Duration = Duration::from_millis(1500);
+
+/// How long a snapshot waits for an **active** channel's I-frame cache to open,
+/// when the channel is already being watched but no IDR has been cached yet. The
+/// IDR is at most one GOP away, and waiting costs no extra uplink — unlike
+/// pulling a second copy of the same group.
+const GOP_CACHE_WAIT_MS: u64 = 1200;
 
 /// Cap on captured decoder stderr (kept for the log/error string).
 const STDERR_CAP: usize = 2048;
@@ -428,6 +434,7 @@ impl SnapshotHub {
         fcc_iface: Option<&str>,
         cfg: &SnapshotCfg,
     ) -> Result<Vec<u8>, String> {
+        let started = Instant::now();
         let mut errors: Vec<String> = Vec::new();
 
         // (1) Reuse the channel that is already playing: the cached I-frame plus
@@ -450,6 +457,34 @@ impl SnapshotHub {
                     self.counters
                         .gop_cache_misses
                         .fetch_add(1, Ordering::Relaxed);
+                    // The group is being watched but its cache has not seen an IDR
+                    // yet (at most one GOP away): wait for it rather than pulling a
+                    // second copy of the stream — this is the "zero extra uplink"
+                    // promise of `prefer = auto`, and it also avoids demoting the
+                    // sole viewer's direct path to the shared pipe fan-out.
+                    if matches!(cfg.prefer, Prefer::Auto) && registry.is_active(key) {
+                        let deadline = Instant::now() + Duration::from_millis(GOP_CACHE_WAIT_MS);
+                        while Instant::now() < deadline {
+                            thread::sleep(Duration::from_millis(50));
+                            if let Some(blob) = registry.snapshot_blob(key) {
+                                if !blob.is_empty() {
+                                    self.counters
+                                        .gop_cache_hits
+                                        .fetch_add(1, Ordering::Relaxed);
+                                    debug!(
+                                        "snapshot {}:{}: I-frame cache opened after {} ms ({} B)",
+                                        key.mcast_ip,
+                                        key.port,
+                                        started.elapsed().as_millis(),
+                                        blob.len()
+                                    );
+                                    return decode_with_ffmpeg(cfg, move |stdin, _done| {
+                                        stdin.write_all(&blob)
+                                    });
+                                }
+                            }
+                        }
+                    }
                     if cfg.prefer == Prefer::Channel {
                         return Err("channel I-frame cache is empty (nobody is watching)".to_string());
                     }
@@ -570,8 +605,34 @@ fn ffmpeg_argv(cfg: &SnapshotCfg) -> Vec<String> {
             "-hide_banner",
             "-loglevel",
             "error",
+            // The pipe carries MPEG-TS and nothing else: say so instead of making
+            // ffmpeg probe for a format. A probe can eat the whole deadline on a
+            // trickling live stream (field: "Invalid data found" on a pipe that
+            // had not produced enough bytes to identify itself yet).
+            "-f",
+            "mpegts",
+            // A snapshot needs exactly one picture, so decode keyframes only:
+            // the decoder neither waits for references nor spends CPU on P/B
+            // frames (and it works for streams that never set the TS
+            // random-access flag).
+            "-skip_frame",
+            "nokey",
+            // Live input: start on the first frame instead of buffering for
+            // analysis.
+            "-fflags",
+            "+nobuffer",
+            "-flags",
+            "low_delay",
+            "-probesize",
+            "32768",
+            "-analyzeduration",
+            "300000",
             "-i",
             "pipe:0",
+            // One video stream only: audio/subtitles have no meaning in a JPEG
+            // and would otherwise be mapped into image2pipe.
+            "-map",
+            "0:v:0",
             "-frames:v",
             "1",
         ]
@@ -719,7 +780,17 @@ where
         return Ok(jpeg);
     }
     if timed_out {
-        return Err(format!("decoder timeout after {} ms", timeout_ms));
+        // Carry the decoder's own words into the log: "timeout" alone cannot be
+        // told apart from "the codec is missing" or "the data never arrived".
+        return Err(format!(
+            "decoder timeout after {} ms{}",
+            timeout_ms,
+            if err_text.is_empty() {
+                String::new()
+            } else {
+                format!(" ({})", err_text)
+            }
+        ));
     }
     if err_text.is_empty() {
         Err("decoder produced no JPEG".to_string())
@@ -746,19 +817,35 @@ fn feed_from_fcc(
     // The decoder closure must be 'static: own the interface name instead of
     // borrowing it from the caller's config.
     let iface_owned: Option<String> = iface.map(|s| s.to_string());
+    // Bytes that actually reached the decoder: without this a failure reads as
+    // "Invalid data" whether the burst never started or the data was wrong.
+    let fed = Arc::new(AtomicUsize::new(0));
+    let fed_w = Arc::clone(&fed);
+    // Budget the whole window, not `fcc::MEDIA_TIMEOUT`: the operator's flow is
+    // (re)request → redirect → probe → burst, and giving up after one second of
+    // silence loses a burst that was about to start.
+    let window = Duration::from_millis(cfg.timeout_ms.clamp(300, 30_000));
     let res = decode_with_ffmpeg(cfg, move |stdin, done| {
         let mut sess =
             crate::fcc::Session::start(mcast_ip, port, server, iface_owned.as_deref())
                 .map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e.to_string()))?;
         let mut buf = vec![0u8; 2048];
         let mut written = 0usize;
-        let mut last_data = Instant::now();
+        let deadline = Instant::now() + window;
+        // The burst needs the same poking as the playback path: the server
+        // accepts and then stays silent until it is probed again (see
+        // `fcc_prelude`), and a redirect has to be re-asked.
+        let mut last_probe = Instant::now();
         loop {
-            if done.load(Ordering::Acquire) || written >= SOURCE_BUDGET_BYTES {
+            if done.load(Ordering::Acquire)
+                || written >= SOURCE_BUDGET_BYTES
+                || Instant::now() >= deadline
+            {
                 break;
             }
-            if last_data.elapsed() >= crate::fcc::MEDIA_TIMEOUT {
-                break; // the burst never started (or stopped)
+            if last_probe.elapsed() >= crate::fcc::REPROBE_INTERVAL {
+                sess.reprobe();
+                last_probe = Instant::now();
             }
             let mut pfd = libc::pollfd {
                 fd: sess.fd(),
@@ -788,27 +875,40 @@ fn feed_from_fcc(
                             break;
                         }
                         written += payload.len();
-                        last_data = Instant::now();
+                        fed_w.fetch_add(payload.len(), Ordering::Relaxed);
                     }
                 }
                 crate::fcc::Action::SwitchToMulticast => break,
+                crate::fcc::Action::ResendRequest => {
+                    let _ = sess.resend_request();
+                    last_probe = Instant::now();
+                }
                 _ => {}
             }
         }
         let _ = sess.send_term(0); // force stop: do not leave the relay running
         Ok(())
     });
+    let bytes = fed.load(Ordering::Relaxed);
     match &res {
-        Ok(bytes) => info!(
-            "snapshot {}:{}: FCC burst gave a {} B image in {} ms",
+        Ok(img) => info!(
+            "snapshot {}:{}: FCC burst gave a {} B image in {} ms (fed {} B)",
             mcast_ip,
             port,
-            bytes.len(),
-            started.elapsed().as_millis()
+            img.len(),
+            started.elapsed().as_millis(),
+            bytes
         ),
-        Err(e) => debug!("snapshot {}:{}: FCC burst failed: {}", mcast_ip, port, e),
+        Err(e) => debug!(
+            "snapshot {}:{}: FCC burst failed after {} ms (fed {} B): {}",
+            mcast_ip,
+            port,
+            started.elapsed().as_millis(),
+            bytes,
+            e
+        ),
     }
-    res
+    res.map_err(|e| format!("{} [fed {} B]", e, bytes))
 }
 
 /// Feed the multicast group: reuse the shared receiver when the channel is
@@ -824,16 +924,20 @@ fn feed_from_multicast(
         .map_err(|e| format!("subscribe failed: {}", e))?;
     let fd = std::os::fd::AsRawFd::as_raw_fd(&sub.rx_pipe_r);
     let started = Instant::now();
+    let fed = Arc::new(AtomicUsize::new(0));
+    let fed_w = Arc::clone(&fed);
+    // Feed for the whole budget: after the join the rx thread needs its reorder
+    // warm-up plus up to one GOP before the first IDR reaches this pipe, and the
+    // decoder's own timeout is the real bound.
+    let window = Duration::from_millis(cfg.timeout_ms.clamp(300, 30_000));
     let res = decode_with_ffmpeg(cfg, move |stdin, done| {
         let mut buf = vec![0u8; 64 * 1024];
         let mut written = 0usize;
-        let mut last_data = Instant::now();
-        while !done.load(Ordering::Acquire) && written < SOURCE_BUDGET_BYTES {
-            // One GOP is ~1 s in the field; give the join a little more before
-            // giving up (the decoder's own timeout is the hard bound).
-            if last_data.elapsed() >= Duration::from_millis(1200) {
-                break;
-            }
+        let deadline = Instant::now() + window;
+        while !done.load(Ordering::Acquire)
+            && written < SOURCE_BUDGET_BYTES
+            && Instant::now() < deadline
+        {
             let mut pfd = libc::pollfd {
                 fd,
                 events: libc::POLLIN,
@@ -858,19 +962,21 @@ fn feed_from_multicast(
                 break;
             }
             written += chunk.len();
-            last_data = Instant::now();
+            fed_w.fetch_add(chunk.len(), Ordering::Relaxed);
         }
         drop(sub);
         Ok(())
     });
+    let bytes = fed.load(Ordering::Relaxed);
     debug!(
-        "snapshot {}:{}: multicast path finished in {} ms ({} ok)",
+        "snapshot {}:{}: multicast path finished in {} ms with {} B fed ({} ok)",
         key.mcast_ip,
         key.port,
         started.elapsed().as_millis(),
+        bytes,
         res.is_ok()
     );
-    res
+    res.map_err(|e| format!("{} [fed {} B]", e, bytes))
 }
 
 #[cfg(test)]
