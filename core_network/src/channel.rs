@@ -818,6 +818,13 @@ impl GopCache {
         self.gop.len()
     }
 
+    /// The remembered PAT/PMT as injectable TS packets (continuity counters
+    /// advanced): the snapshot path prepends them so a feed that starts in the
+    /// middle of the PSI interval still has a program map.
+    pub fn psi_injection(&self) -> Vec<Vec<u8>> {
+        self.psi.injection()
+    }
+
     /// True when there is nothing decodable buffered.
     pub fn is_empty(&self) -> bool {
         !self.have_idr || self.gop.is_empty()
@@ -2149,6 +2156,13 @@ impl ChannelRegistry {
     /// Snapshot counters for `/api/diag`.
     pub fn snapshot_stats(&self) -> crate::snapshot::SnapshotStats {
         self.snapshot_hub.stats()
+    }
+
+    /// The channel's last PAT/PMT as injectable TS packets (empty when unseen).
+    pub fn snapshot_psi(&self, key: &ChannelKey) -> Vec<Vec<u8>> {
+        let ch = self.channels.lock().unwrap().get(key).cloned();
+        ch.map(|c| c.state.lock().unwrap().gop.psi_injection())
+            .unwrap_or_default()
     }
 
     /// Record the FCC phase of a channel for `/status` (diagnostics only; the

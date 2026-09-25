@@ -417,13 +417,13 @@ fn default_snapshot_ffmpeg_args() -> String {
     "-hwaccel none".to_string()
 }
 fn default_snapshot_timeout_ms() -> u64 {
-    2000
+    3500
 }
 fn default_snapshot_cache_ttl_ms() -> u64 {
-    10_000
+    30_000
 }
 fn default_snapshot_max_concurrent() -> usize {
-    2
+    6
 }
 fn default_snapshot_prefer() -> String {
     "auto".to_string()

@@ -122,9 +122,12 @@ impl Default for SnapshotCfg {
             enabled: false,
             ffmpeg_path: "ffmpeg".to_string(),
             ffmpeg_args: "-hwaccel none".to_string(),
-            timeout_ms: 2000,
-            cache_ttl_ms: 10_000,
-            max_concurrent: 2,
+            // Tuned for how players actually use this: a channel list asks for a
+            // whole wall of previews at once, so a single request may wait behind
+            // others — 2 s answered "busy"/"timeout" far too often in the field.
+            timeout_ms: 3500,
+            cache_ttl_ms: 30_000,
+            max_concurrent: 6,
             max_width: 0,
             prefer: Prefer::Auto,
             gop_cache_kb: 2048,
@@ -147,6 +150,20 @@ const SOURCE_BUDGET_BYTES: usize = 4 << 20;
 /// How long a duplicate request waits for the in-flight snapshot of the same
 /// channel before it gives up and falls through to the media stream.
 const COALESCE_WAIT: Duration = Duration::from_millis(1500);
+
+/// How long a **failed** snapshot is remembered per channel. A channel list asks
+/// for the same broken channel repeatedly (scroll, refresh, retry); without this
+/// every one of those starts another failing pipeline and adds latency to the
+/// whole wall.
+const FAIL_TTL: Duration = Duration::from_secs(5);
+
+/// How long a request waits for a free decoder slot before answering "busy".
+///
+/// Deliberately short: the slot is the resource a preview wall competes for, and
+/// a preview that cannot be produced promptly is better answered promptly (the
+/// player falls back to its own decode) than after a long queue that ends the
+/// same way. Waiting here also delays every other channel's preview.
+const SLOT_WAIT: Duration = Duration::from_millis(500);
 
 /// How long a snapshot waits for an **active** channel's I-frame cache to open,
 /// when the channel is already being watched but no IDR has been cached yet. The
@@ -196,7 +213,8 @@ struct Counters {
 
 struct CacheEntry {
     at: Instant,
-    bytes: Arc<Vec<u8>>,
+    /// `Ok` = a produced image; `Err` = why it failed (negative cache).
+    result: Result<Arc<Vec<u8>>, String>,
 }
 
 /// In-flight snapshot of one channel: duplicates wait on `cv` for its result.
@@ -294,19 +312,38 @@ impl SnapshotHub {
         self.counters.requests.fetch_add(1, Ordering::Relaxed);
         let started = Instant::now();
 
-        // 1. TTL cache.
-        if cfg.cache_ttl_ms > 0 {
+        // 1. Cache (images for `cache_ttl_ms`, failures for `FAIL_TTL`): a
+        // channel list hits this constantly, and a repeated failure must not cost
+        // another full pipeline.
+        {
             let mut cache = self.cache.lock().unwrap();
             if let Some(e) = cache.get(key) {
-                if started.duration_since(e.at) < Duration::from_millis(cfg.cache_ttl_ms) {
-                    let bytes = Arc::clone(&e.bytes);
+                let age = started.duration_since(e.at);
+                let fresh = match &e.result {
+                    Ok(_) => age < Duration::from_millis(cfg.cache_ttl_ms),
+                    Err(_) => age < FAIL_TTL,
+                };
+                if fresh {
+                    let result = e.result.clone();
                     drop(cache);
                     self.counters.cache_hits.fetch_add(1, Ordering::Relaxed);
-                    self.counters.ok.fetch_add(1, Ordering::Relaxed);
-                    self.counters
-                        .last_bytes
-                        .store(bytes.len() as u64, Ordering::Relaxed);
-                    return Ok(bytes);
+                    return match result {
+                        Ok(bytes) => {
+                            self.counters.ok.fetch_add(1, Ordering::Relaxed);
+                            self.counters
+                                .last_bytes
+                                .store(bytes.len() as u64, Ordering::Relaxed);
+                            debug!(
+                                "snapshot {}:{}: served {} B from cache (age {} ms)",
+                                key.mcast_ip,
+                                key.port,
+                                bytes.len(),
+                                age.as_millis()
+                            );
+                            Ok(bytes)
+                        }
+                        Err(reason) => Err(format!("{} (cached for {} s)", reason, FAIL_TTL.as_secs())),
+                    };
                 }
                 cache.remove(key);
             }
@@ -375,14 +412,14 @@ impl SnapshotHub {
             Ok(bytes) => {
                 if cfg.cache_ttl_ms > 0 {
                     let mut cache = self.cache.lock().unwrap();
-                    cache.retain(|_, e| {
-                        started.duration_since(e.at) < Duration::from_millis(cfg.cache_ttl_ms)
-                    });
+                    let keep =
+                        Duration::from_millis(cfg.cache_ttl_ms.max(FAIL_TTL.as_millis() as u64));
+                    cache.retain(|_, e| started.duration_since(e.at) < keep);
                     cache.insert(
                         key.clone(),
                         CacheEntry {
                             at: Instant::now(),
-                            bytes: Arc::clone(bytes),
+                            result: Ok(Arc::clone(bytes)),
                         },
                     );
                 }
@@ -394,8 +431,23 @@ impl SnapshotHub {
                     .last_ms
                     .store(started.elapsed().as_millis() as u64, Ordering::Relaxed);
             }
-            Err(_) => {
+            Err(reason) => {
                 self.counters.failed.fetch_add(1, Ordering::Relaxed);
+                // Negative cache: a channel list keeps asking for the same broken
+                // channel, and a repeat must not cost another full pipeline.
+                if cfg.cache_ttl_ms > 0 {
+                    let mut cache = self.cache.lock().unwrap();
+                    let keep =
+                        Duration::from_millis(cfg.cache_ttl_ms.max(FAIL_TTL.as_millis() as u64));
+                    cache.retain(|_, e| started.duration_since(e.at) < keep);
+                    cache.insert(
+                        key.clone(),
+                        CacheEntry {
+                            at: Instant::now(),
+                            result: Err(reason.clone()),
+                        },
+                    );
+                }
             }
         }
         mapped
@@ -403,7 +455,7 @@ impl SnapshotHub {
 
     fn acquire_slot(&self, cfg: &SnapshotCfg) -> Option<()> {
         let cap = cfg.max_concurrent.max(1);
-        let deadline = Instant::now() + Duration::from_millis(cfg.timeout_ms.min(COALESCE_WAIT.as_millis() as u64));
+        let deadline = Instant::now() + SLOT_WAIT;
         let mut busy = self.slots.lock().unwrap();
         while *busy >= cap {
             let left = deadline.saturating_duration_since(Instant::now());
@@ -454,11 +506,12 @@ impl SnapshotHub {
             match registry.snapshot_blob(key) {
                 Some(blob) if !blob.is_empty() => {
                     self.counters.gop_cache_hits.fetch_add(1, Ordering::Relaxed);
-                    debug!(
-                        "snapshot {}:{}: decoding {} B from the channel's I-frame cache",
+                    info!(
+                        "snapshot {}:{}: {} B from the channel's I-frame cache after {} ms",
                         key.mcast_ip,
                         key.port,
-                        blob.len()
+                        blob.len(),
+                        started.elapsed().as_millis()
                     );
                     return decode_with_ffmpeg(cfg, remaining(deadline), move |stdin, _done| {
                         stdin.write_all(&blob)
@@ -482,7 +535,7 @@ impl SnapshotHub {
                                     self.counters
                                         .gop_cache_hits
                                         .fetch_add(1, Ordering::Relaxed);
-                                    debug!(
+                                    info!(
                                         "snapshot {}:{}: I-frame cache opened after {} ms ({} B)",
                                         key.mcast_ip,
                                         key.port,
@@ -637,10 +690,14 @@ fn ffmpeg_argv(cfg: &SnapshotCfg) -> Vec<String> {
             "+nobuffer",
             "-flags",
             "low_delay",
+            // Generous enough to see a PAT/PMT even when the feed starts in the
+            // middle of the PSI interval (32 KB was too small: the tables repeat
+            // every ~100 ms, and ffmpeg gives up when it cannot identify the
+            // program). 256 KB ≈ 0.2 s of a 9 Mbps stream.
             "-probesize",
-            "32768",
+            "262144",
             "-analyzeduration",
-            "300000",
+            "1000000",
             // NOTE: no `-skip_frame nokey`. It looks attractive ("decode only the
             // keyframe") but before `-i` ffmpeg resolves it to the *encoder's*
             // rate-control option and refuses to open the input at all
@@ -950,6 +1007,14 @@ fn feed_from_multicast(
     let started = Instant::now();
     let fed = Arc::new(AtomicUsize::new(0));
     let fed_w = Arc::clone(&fed);
+    // A cold join has no PSI context yet, and the first frames may arrive in the
+    // middle of the PSI interval: hand ffmpeg whatever PAT/PMT the channel has
+    // already seen (if any) so it can identify the program immediately.
+    let psi: Vec<u8> = registry
+        .snapshot_psi(key)
+        .into_iter()
+        .flatten()
+        .collect();
     // Feed for whatever the request has left: after the join the rx thread needs
     // its reorder warm-up plus up to one GOP before the first IDR reaches this
     // pipe, and the decoder's own timeout is the real bound.
@@ -957,6 +1022,12 @@ fn feed_from_multicast(
     let res = decode_with_ffmpeg(cfg, timeout_ms, move |stdin, done| {
         let mut buf = vec![0u8; 64 * 1024];
         let mut written = 0usize;
+        if !psi.is_empty() {
+            if stdin.write_all(&psi).is_ok() {
+                written += psi.len();
+                fed_w.fetch_add(psi.len(), Ordering::Relaxed);
+            }
+        }
         let deadline = Instant::now() + window;
         while !done.load(Ordering::Acquire)
             && written < SOURCE_BUDGET_BYTES
@@ -992,14 +1063,24 @@ fn feed_from_multicast(
         Ok(())
     });
     let bytes = fed.load(Ordering::Relaxed);
-    debug!(
-        "snapshot {}:{}: multicast path finished in {} ms with {} B fed ({} ok)",
-        key.mcast_ip,
-        key.port,
-        started.elapsed().as_millis(),
-        bytes,
-        res.is_ok()
-    );
+    match &res {
+        Ok(img) => info!(
+            "snapshot {}:{}: multicast gave a {} B image in {} ms (fed {} B)",
+            key.mcast_ip,
+            key.port,
+            img.len(),
+            started.elapsed().as_millis(),
+            bytes
+        ),
+        Err(e) => info!(
+            "snapshot {}:{}: multicast failed after {} ms (fed {} B): {}",
+            key.mcast_ip,
+            key.port,
+            started.elapsed().as_millis(),
+            bytes,
+            e
+        ),
+    }
     res.map_err(|e| format!("{} [fed {} B]", e, bytes))
 }
 
@@ -1057,6 +1138,21 @@ mod tests {
         assert_eq!(cfg.prefer, Prefer::Auto);
         assert!(cfg.timeout_ms > 0 && cfg.max_concurrent >= 1);
         assert_eq!(cfg.gop_cap_bytes(), 2048 * 1024);
+        // Defaults tuned for a channel list asking for a wall of previews at
+        // once: too few decoder slots or too short a cache made SrcBox's previews
+        // queue up and fall back to the media stream.
+        assert!(
+            cfg.max_concurrent >= 4,
+            "a preview wall needs more than a couple of decoder slots"
+        );
+        assert!(
+            cfg.cache_ttl_ms >= 30_000,
+            "a second visit to the channel list must be served from cache"
+        );
+        assert!(
+            cfg.timeout_ms >= 3_000,
+            "a cold channel needs room for a join plus one GOP"
+        );
     }
 
     #[test]
