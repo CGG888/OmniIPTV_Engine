@@ -1,0 +1,999 @@
+//! Channel snapshot (still image) — rtp2httpd-compatible player protocol.
+//!
+//! A player asks for a preview image on the **same URL it plays** and decides
+//! what it got from the response `Content-Type`:
+//!
+//! * `X-Request-Snapshot: 1` (request header), or
+//! * `Accept: image/jpeg` (request header), or
+//! * `?snapshot=1` (query parameter)
+//!
+//! Answer with `Content-Type: image/jpeg` + the JPEG body to serve a snapshot;
+//! **any failure must fall through to the normal media stream** on the same
+//! connection — players send the header unconditionally and rely on the content
+//! type to tell "this server does not do snapshots" from "here is an image".
+//! That fallback rule is why nothing is written to the client until a JPEG is in
+//! hand.
+//!
+//! ## How a frame is obtained (fastest first, `prefer = auto`)
+//!
+//! 1. **Reuse the channel that is already playing** (`prefer = channel`): the
+//!    per-channel [`crate::channel::GopCache`] holds the newest
+//!    `random_access_indicator` frame plus the frames after it, so decoding can
+//!    start immediately with **zero extra uplink** — no new join, no new unicast
+//!    burst.
+//! 2. **Operator FCC unicast burst** (`prefer = fcc`): the burst starts at an
+//!    I-frame, so the picture is decodable after a few hundred KB instead of
+//!    waiting for the multicast's next IDR. Costs a second unicast pull while
+//!    the multicast is also running, so it is only used when nobody is watching
+//!    that group (or when the request itself carries `?fcc=`).
+//! 3. **Join the multicast group** and wait for the next IDR (≤1 GOP).
+//!
+//! Decoding is delegated to an **external `ffmpeg`** — rtp2httpd does the same,
+//! and linking a decoder is not an option here (binary size + a codec matrix that
+//! would have to cover H.264 and HEVC). No new Rust dependency is introduced.
+//!
+//! Everything is bounded: total timeout (kills ffmpeg), bytes fed per source,
+//! one ffmpeg per channel at a time (single-flight), a global concurrency cap, and
+//! a short result TTL so a channel list asking for 50 previews does not spawn 50
+//! decoders.
+
+use std::collections::HashMap;
+use std::io::{Read, Write};
+use std::net::SocketAddr;
+use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Condvar, Mutex, RwLock};
+use std::thread;
+use std::time::{Duration, Instant};
+
+use tracing::{debug, info};
+
+use crate::channel::{ChannelKey, ChannelRegistry};
+
+/// Which source to prefer when several could serve a snapshot.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Prefer {
+    /// Reuse an active channel; fall back to FCC, then to a multicast join.
+    Auto,
+    /// Only reuse an active channel (never opens a second pull).
+    Channel,
+    /// Only the operator's FCC burst (falls back to a join when absent).
+    Fcc,
+}
+
+impl Prefer {
+    /// Parse the `[snapshot] prefer` key; unknown values keep `Auto`.
+    pub fn parse(s: &str) -> Self {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "channel" | "active" => Prefer::Channel,
+            "fcc" | "unicast" => Prefer::Fcc,
+            _ => Prefer::Auto,
+        }
+    }
+
+    /// The `[snapshot] prefer` spelling (round-trips with [`Prefer::parse`]).
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Prefer::Auto => "auto",
+            Prefer::Channel => "channel",
+            Prefer::Fcc => "fcc",
+        }
+    }
+}
+
+/// `[snapshot]` tunables. **Disabled by default** — matching rtp2httpd's
+/// `video-snapshot = no`, because decoding needs a capable CPU (or hardware
+/// acceleration) and this engine also runs on small MIPS routers.
+#[derive(Debug, Clone)]
+pub struct SnapshotCfg {
+    /// Master switch. Read live (atomic) so the settings page can toggle it
+    /// without a restart.
+    pub enabled: bool,
+    /// Decoder executable (`ffmpeg` from `PATH` by default). Point it at a
+    /// static build or one with the codecs you need: OpenWrt's official
+    /// `ffmpeg` package has h264/hevc stripped.
+    pub ffmpeg_path: String,
+    /// Extra decoder arguments, inserted **before** `-i` (that is where global
+    /// flags such as `-hwaccel none|auto|vaapi|qsv|v4l2m2m` belong).
+    pub ffmpeg_args: String,
+    /// Total budget for one snapshot (source + decode). On expiry the decoder
+    /// is killed and the request falls through to the media stream.
+    pub timeout_ms: u64,
+    /// How long a produced JPEG may be reused (`0` disables the cache).
+    pub cache_ttl_ms: u64,
+    /// Maximum decoders running at the same time (hardware decoders are usually
+    /// the binding limit, not the CPU).
+    pub max_concurrent: usize,
+    /// Downscale the image to this width (`0` = source resolution). A channel
+    /// wall only needs a thumbnail, and a smaller JPEG encodes faster.
+    pub max_width: u32,
+    /// Source preference (see [`Prefer`]).
+    pub prefer: Prefer,
+    /// Per-channel I-frame cache: how many KB of "newest IDR + following frames"
+    /// to keep for **active** channels (`0` disables the cache, which turns the
+    /// reuse path back into "wait for the next IDR").
+    pub gop_cache_kb: usize,
+}
+
+impl Default for SnapshotCfg {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            ffmpeg_path: "ffmpeg".to_string(),
+            ffmpeg_args: "-hwaccel none".to_string(),
+            timeout_ms: 2000,
+            cache_ttl_ms: 10_000,
+            max_concurrent: 2,
+            max_width: 0,
+            prefer: Prefer::Auto,
+            gop_cache_kb: 2048,
+        }
+    }
+}
+
+impl SnapshotCfg {
+    /// Per-channel cache budget in bytes (`0` = disabled).
+    pub fn gop_cap_bytes(&self) -> usize {
+        self.gop_cache_kb.saturating_mul(1024)
+    }
+}
+
+/// Bytes fed to the decoder before a source gives up (per snapshot). Enough for
+/// a 1080p IDR plus the frames around it; ffmpeg stops reading once it has a
+/// picture, and the snapshot path kills it then.
+const SOURCE_BUDGET_BYTES: usize = 4 << 20;
+
+/// How long a duplicate request waits for the in-flight snapshot of the same
+/// channel before it gives up and falls through to the media stream.
+const COALESCE_WAIT: Duration = Duration::from_millis(1500);
+
+/// Cap on captured decoder stderr (kept for the log/error string).
+const STDERR_CAP: usize = 2048;
+
+/// One immutable snapshot of the counters (safe to serialize into `/api/diag`).
+#[derive(Debug, Clone, Copy, Default)]
+pub struct SnapshotStats {
+    pub requests: u64,
+    /// Served straight from the TTL cache.
+    pub cache_hits: u64,
+    /// Joined an in-flight snapshot of the same channel instead of decoding.
+    pub coalesced: u64,
+    /// JPEGs produced (cache hits included).
+    pub ok: u64,
+    /// Refused because the concurrency cap / another snapshot held the slot.
+    pub busy: u64,
+    /// Failed (decoder missing, no source, timeout, decode error).
+    pub failed: u64,
+    /// Bytes of the most recent image.
+    pub last_bytes: u64,
+    /// Duration of the most recent successful snapshot (ms).
+    pub last_ms: u64,
+    /// Cache hits + produced images, for quick hit-rate math.
+    pub gop_cache_hits: u64,
+    pub gop_cache_misses: u64,
+}
+
+#[derive(Default)]
+struct Counters {
+    requests: AtomicU64,
+    cache_hits: AtomicU64,
+    coalesced: AtomicU64,
+    ok: AtomicU64,
+    busy: AtomicU64,
+    failed: AtomicU64,
+    last_bytes: AtomicU64,
+    last_ms: AtomicU64,
+    gop_cache_hits: AtomicU64,
+    gop_cache_misses: AtomicU64,
+}
+
+struct CacheEntry {
+    at: Instant,
+    bytes: Arc<Vec<u8>>,
+}
+
+/// In-flight snapshot of one channel: duplicates wait on `cv` for its result.
+struct Flight {
+    result: Mutex<Option<Result<Arc<Vec<u8>>, String>>>,
+    cv: Condvar,
+}
+
+/// Shared snapshot engine (one per front server, reachable through the
+/// channel registry so the web API can report its counters).
+pub struct SnapshotHub {
+    cfg: RwLock<SnapshotCfg>,
+    enabled: AtomicBool,
+    /// `key -> (produced_at, jpeg)`.
+    cache: Mutex<HashMap<ChannelKey, CacheEntry>>,
+    /// `key -> in-flight decode`.
+    flights: Mutex<HashMap<ChannelKey, Arc<Flight>>>,
+    /// Occupied decoder slots + condition variable for the cap.
+    slots: Mutex<usize>,
+    slots_cv: Condvar,
+    counters: Counters,
+}
+
+impl SnapshotHub {
+    pub fn new(cfg: SnapshotCfg) -> Arc<Self> {
+        let enabled = cfg.enabled;
+        Arc::new(Self {
+            cfg: RwLock::new(cfg),
+            enabled: AtomicBool::new(enabled),
+            cache: Mutex::new(HashMap::new()),
+            flights: Mutex::new(HashMap::new()),
+            slots: Mutex::new(0),
+            slots_cv: Condvar::new(),
+            counters: Counters::default(),
+        })
+    }
+
+    /// Current configuration (clone; the lock is never held across I/O).
+    pub fn cfg(&self) -> SnapshotCfg {
+        self.cfg.read().unwrap().clone()
+    }
+
+    /// Replace the configuration (settings page save). The master switch is
+    /// applied live; other values take effect for the next snapshot.
+    pub fn set_cfg(&self, cfg: SnapshotCfg) {
+        self.enabled.store(cfg.enabled, Ordering::Release);
+        *self.cfg.write().unwrap() = cfg;
+    }
+
+    /// Is the feature switched on right now?
+    pub fn enabled(&self) -> bool {
+        self.enabled.load(Ordering::Acquire)
+    }
+
+    /// Live toggle (settings page), leaving the other keys untouched.
+    pub fn set_enabled(&self, on: bool) {
+        self.enabled.store(on, Ordering::Release);
+        if let Ok(mut cfg) = self.cfg.write() {
+            cfg.enabled = on;
+        }
+    }
+
+    pub fn stats(&self) -> SnapshotStats {
+        let c = &self.counters;
+        SnapshotStats {
+            requests: c.requests.load(Ordering::Relaxed),
+            cache_hits: c.cache_hits.load(Ordering::Relaxed),
+            coalesced: c.coalesced.load(Ordering::Relaxed),
+            ok: c.ok.load(Ordering::Relaxed),
+            busy: c.busy.load(Ordering::Relaxed),
+            failed: c.failed.load(Ordering::Relaxed),
+            last_bytes: c.last_bytes.load(Ordering::Relaxed),
+            last_ms: c.last_ms.load(Ordering::Relaxed),
+            gop_cache_hits: c.gop_cache_hits.load(Ordering::Relaxed),
+            gop_cache_misses: c.gop_cache_misses.load(Ordering::Relaxed),
+        }
+    }
+
+    /// Produce (or reuse) one JPEG for `key`.
+    ///
+    /// `fcc` is the operator's FCC server from the request's `?fcc=` (only the
+    /// player knows it), `fcc_iface` the configured FCC egress interface.
+    pub fn snapshot(
+        &self,
+        registry: &Arc<ChannelRegistry>,
+        key: &ChannelKey,
+        peer: SocketAddr,
+        fcc: Option<SocketAddr>,
+        fcc_iface: Option<&str>,
+    ) -> Result<Arc<Vec<u8>>, String> {
+        let cfg = self.cfg();
+        if !cfg.enabled {
+            return Err("snapshot disabled".to_string());
+        }
+        self.counters.requests.fetch_add(1, Ordering::Relaxed);
+        let started = Instant::now();
+
+        // 1. TTL cache.
+        if cfg.cache_ttl_ms > 0 {
+            let mut cache = self.cache.lock().unwrap();
+            if let Some(e) = cache.get(key) {
+                if started.duration_since(e.at) < Duration::from_millis(cfg.cache_ttl_ms) {
+                    let bytes = Arc::clone(&e.bytes);
+                    drop(cache);
+                    self.counters.cache_hits.fetch_add(1, Ordering::Relaxed);
+                    self.counters.ok.fetch_add(1, Ordering::Relaxed);
+                    self.counters
+                        .last_bytes
+                        .store(bytes.len() as u64, Ordering::Relaxed);
+                    return Ok(bytes);
+                }
+                cache.remove(key);
+            }
+        }
+
+        // 2. Single-flight: identical concurrent requests share one decode.
+        let (flight, mine) = {
+            let mut flights = self.flights.lock().unwrap();
+            match flights.get(key) {
+                Some(f) => (Arc::clone(f), false),
+                None => {
+                    let f = Arc::new(Flight {
+                        result: Mutex::new(None),
+                        cv: Condvar::new(),
+                    });
+                    flights.insert(key.clone(), Arc::clone(&f));
+                    (f, true)
+                }
+            }
+        };
+        if !mine {
+            let mut guard = flight.result.lock().unwrap();
+            let deadline = Instant::now() + COALESCE_WAIT;
+            while guard.is_none() {
+                let left = deadline.saturating_duration_since(Instant::now());
+                if left.is_zero() {
+                    return Err("snapshot already in flight (wait timed out)".to_string());
+                }
+                let (g, _) = flight.cv.wait_timeout(guard, left).unwrap();
+                guard = g;
+            }
+            let res = guard.clone().unwrap();
+            drop(guard);
+            self.counters.coalesced.fetch_add(1, Ordering::Relaxed);
+            return res.map(|b| {
+                self.counters.ok.fetch_add(1, Ordering::Relaxed);
+                b
+            });
+        }
+
+        // 3. We own this channel's decode: take a decoder slot (bounded wait).
+        let produced = match self.acquire_slot(&cfg) {
+            Some(()) => {
+                let r = self.produce(registry, key, peer, fcc, fcc_iface, &cfg);
+                self.release_slot();
+                r
+            }
+            None => {
+                self.counters.busy.fetch_add(1, Ordering::Relaxed);
+                Err(format!(
+                    "snapshot concurrency cap reached ({} decoders busy)",
+                    cfg.max_concurrent
+                ))
+            }
+        };
+
+        // 4. Publish to waiters, update the cache, clear the flight.
+        let mapped = produced.map(Arc::new);
+        {
+            let mut guard = flight.result.lock().unwrap();
+            *guard = Some(mapped.clone());
+            flight.cv.notify_all();
+        }
+        self.flights.lock().unwrap().remove(key);
+        match &mapped {
+            Ok(bytes) => {
+                if cfg.cache_ttl_ms > 0 {
+                    let mut cache = self.cache.lock().unwrap();
+                    cache.retain(|_, e| {
+                        started.duration_since(e.at) < Duration::from_millis(cfg.cache_ttl_ms)
+                    });
+                    cache.insert(
+                        key.clone(),
+                        CacheEntry {
+                            at: Instant::now(),
+                            bytes: Arc::clone(bytes),
+                        },
+                    );
+                }
+                self.counters.ok.fetch_add(1, Ordering::Relaxed);
+                self.counters
+                    .last_bytes
+                    .store(bytes.len() as u64, Ordering::Relaxed);
+                self.counters
+                    .last_ms
+                    .store(started.elapsed().as_millis() as u64, Ordering::Relaxed);
+            }
+            Err(_) => {
+                self.counters.failed.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+        mapped
+    }
+
+    fn acquire_slot(&self, cfg: &SnapshotCfg) -> Option<()> {
+        let cap = cfg.max_concurrent.max(1);
+        let deadline = Instant::now() + Duration::from_millis(cfg.timeout_ms.min(COALESCE_WAIT.as_millis() as u64));
+        let mut busy = self.slots.lock().unwrap();
+        while *busy >= cap {
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                return None;
+            }
+            let (g, _) = self.slots_cv.wait_timeout(busy, left).unwrap();
+            busy = g;
+        }
+        *busy += 1;
+        Some(())
+    }
+
+    fn release_slot(&self) {
+        let mut busy = self.slots.lock().unwrap();
+        *busy = busy.saturating_sub(1);
+        self.slots_cv.notify_one();
+    }
+
+    /// Run the source chain of `prefer` and decode the first source that
+    /// produces bytes.
+    fn produce(
+        &self,
+        registry: &Arc<ChannelRegistry>,
+        key: &ChannelKey,
+        peer: SocketAddr,
+        fcc: Option<SocketAddr>,
+        fcc_iface: Option<&str>,
+        cfg: &SnapshotCfg,
+    ) -> Result<Vec<u8>, String> {
+        let mut errors: Vec<String> = Vec::new();
+
+        // (1) Reuse the channel that is already playing: the cached I-frame plus
+        // the frames after it — no new join, no new unicast pull.
+        if matches!(cfg.prefer, Prefer::Auto | Prefer::Channel) {
+            match registry.snapshot_blob(key) {
+                Some(blob) if !blob.is_empty() => {
+                    self.counters.gop_cache_hits.fetch_add(1, Ordering::Relaxed);
+                    debug!(
+                        "snapshot {}:{}: decoding {} B from the channel's I-frame cache",
+                        key.mcast_ip,
+                        key.port,
+                        blob.len()
+                    );
+                    return decode_with_ffmpeg(cfg, move |stdin, _done| {
+                        stdin.write_all(&blob).map_err(|e| e.to_string())
+                    });
+                }
+                _ => {
+                    self.counters
+                        .gop_cache_misses
+                        .fetch_add(1, Ordering::Relaxed);
+                    if cfg.prefer == Prefer::Channel {
+                        return Err("channel I-frame cache is empty (nobody is watching)".to_string());
+                    }
+                }
+            }
+        }
+
+        // (2) The operator's FCC burst, which starts at an I-frame.
+        if matches!(cfg.prefer, Prefer::Auto | Prefer::Fcc) {
+            if let Some(server) = fcc {
+                let iface = fcc_iface.map(|s| s.to_string());
+                match feed_from_fcc(cfg, key.mcast_ip, key.port, server, iface.as_deref()) {
+                    Ok(jpeg) => return Ok(jpeg),
+                    Err(e) => errors.push(format!("fcc: {}", e)),
+                }
+            } else if cfg.prefer == Prefer::Fcc {
+                errors.push("fcc: no ?fcc=<ip:port> on the request".to_string());
+            }
+        }
+
+        // (3) Join the group and wait for its next IDR.
+        match feed_from_multicast(registry, key, peer, cfg) {
+            Ok(jpeg) => Ok(jpeg),
+            Err(e) => {
+                errors.push(format!("multicast: {}", e));
+                Err(errors.join("; "))
+            }
+        }
+    }
+}
+
+/// Does this request ask for a snapshot? (`X-Request-Snapshot` / `Accept` /
+/// `?snapshot=1` — the three rtp2httpd spellings.)
+pub fn wants_snapshot(head: &[u8], query: Option<&str>) -> bool {
+    if query_wants_snapshot(query) {
+        return true;
+    }
+    let text = String::from_utf8_lossy(head);
+    for (i, line) in text.split("\r\n").enumerate() {
+        if i == 0 {
+            continue; // request line
+        }
+        let Some((name, value)) = line.split_once(':') else {
+            continue;
+        };
+        let name = name.trim();
+        let value = value.trim();
+        if name.eq_ignore_ascii_case("x-request-snapshot") {
+            // Header present = snapshot requested; `0`/`false` explicitly opts
+            // out (a player probing with a variable value).
+            let v = value.to_ascii_lowercase();
+            if v != "0" && v != "false" {
+                return true;
+            }
+        }
+        if name.eq_ignore_ascii_case("accept") && value.to_ascii_lowercase().contains("image/jpeg") {
+            return true;
+        }
+    }
+    false
+}
+
+/// `?snapshot=1` (also accepts `true`/`yes`), the query spelling.
+pub fn query_wants_snapshot(query: Option<&str>) -> bool {
+    let Some(q) = query else {
+        return false;
+    };
+    q.split('&').any(|pair| {
+        let (k, v) = pair.split_once('=').unwrap_or((pair, ""));
+        k.eq_ignore_ascii_case("snapshot")
+            && matches!(
+                v.trim().to_ascii_lowercase().as_str(),
+                "" | "1" | "true" | "yes" | "on"
+            )
+    })
+}
+
+/// The JPEG response for a successful snapshot.
+pub fn jpeg_response(jpeg: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(jpeg.len() + 192);
+    out.extend_from_slice(
+        format!(
+            "HTTP/1.1 200 OK\r\n\
+             Content-Type: image/jpeg\r\n\
+             Content-Length: {}\r\n\
+             Cache-Control: no-store\r\n\
+             Connection: close\r\n\
+             X-Snapshot: supported\r\n\
+             X-Forwarded-By: OmniIPTV-Engine/1.0\r\n\r\n",
+            jpeg.len()
+        )
+        .as_bytes(),
+    );
+    out.extend_from_slice(jpeg);
+    out
+}
+
+/// Extra argument pair advertised on ordinary media responses (and HEAD probes)
+/// while the feature is on, so a player can discover support without a request.
+pub const SUPPORTED_HEADER: &str = "X-Snapshot: supported\r\n";
+
+// ---------------------------------------------------------------------------
+// Decoder plumbing
+// ---------------------------------------------------------------------------
+
+/// Build the decoder argv: user arguments first (global flags such as
+/// `-hwaccel` belong before `-i`), then the one-image-to-JPEG pipeline.
+fn ffmpeg_argv(cfg: &SnapshotCfg) -> Vec<String> {
+    let mut argv: Vec<String> = vec![cfg.ffmpeg_path.clone()];
+    argv.extend(
+        cfg.ffmpeg_args
+            .split_whitespace()
+            .filter(|s| !s.is_empty())
+            .map(|s| s.to_string()),
+    );
+    argv.extend(
+        [
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-i",
+            "pipe:0",
+            "-frames:v",
+            "1",
+        ]
+        .iter()
+        .map(|s| s.to_string()),
+    );
+    if cfg.max_width > 0 {
+        argv.push("-vf".to_string());
+        argv.push(format!("scale={}:-2", cfg.max_width));
+    }
+    argv.extend(
+        ["-f", "image2pipe", "-c:v", "mjpeg", "pipe:1"]
+            .iter()
+            .map(|s| s.to_string()),
+    );
+    argv
+}
+
+/// Feed one TS source into the decoder and return the JPEG as soon as the
+/// decoder emits it (or the source runs dry).
+fn decode_with_ffmpeg<F>(cfg: &SnapshotCfg, feed: F) -> Result<Vec<u8>, String>
+where
+    F: FnOnce(&mut std::process::ChildStdin, &Arc<AtomicBool>) -> std::io::Result<()>
+        + Send
+        + 'static,
+{
+    run_decoder(ffmpeg_argv(cfg), cfg.timeout_ms, feed)
+}
+
+/// Spawn `argv`, stream the source into its stdin, and return the first complete
+/// JPEG on stdout. The child is killed on timeout **and** as soon as a JPEG is
+/// complete, so a slow source never outlives the picture.
+fn run_decoder<F>(argv: Vec<String>, timeout_ms: u64, feed: F) -> Result<Vec<u8>, String>
+where
+    F: FnOnce(&mut std::process::ChildStdin, &Arc<AtomicBool>) -> std::io::Result<()>
+        + Send
+        + 'static,
+{
+    let Some((program, args)) = argv.split_first() else {
+        return Err("empty decoder command".to_string());
+    };
+    let mut child = Command::new(program)
+        .args(args)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| format!("cannot run {}: {}", program, e))?;
+
+    let stdin = child.stdin.take();
+    let stdout = child.stdout.take();
+    let stderr = child.stderr.take();
+    let done = Arc::new(AtomicBool::new(false));
+
+    // Writer: streams the TS source until the source ends, the budget is spent,
+    // or the reader signals that the JPEG is complete (stdin then breaks).
+    let done_w = Arc::clone(&done);
+    let writer = stdin.map(|mut stdin| {
+        thread::spawn(move || {
+            let _ = feed(&mut stdin, &done_w);
+            let _ = stdin.flush();
+        })
+    });
+
+    // stderr is drained on its own thread (bounded) so a chatty decoder can
+    // never fill the pipe and deadlock the pipeline.
+    let reader_err = stderr.map(|mut err| {
+        thread::spawn(move || {
+            let mut buf = Vec::new();
+            let mut chunk = [0u8; 512];
+            loop {
+                match err.read(&mut chunk) {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => {
+                        if buf.len() < STDERR_CAP {
+                            let take = n.min(STDERR_CAP - buf.len());
+                            buf.extend_from_slice(&chunk[..take]);
+                        }
+                    }
+                }
+            }
+            String::from_utf8_lossy(&buf).trim().to_string()
+        })
+    });
+
+    let Some(mut out) = stdout else {
+        let _ = child.kill();
+        return Err("decoder stdout unavailable".to_string());
+    };
+    let deadline = Instant::now() + Duration::from_millis(timeout_ms);
+    let mut jpeg: Vec<u8> = Vec::with_capacity(64 * 1024);
+    let mut chunk = [0u8; 16 * 1024];
+    let mut timed_out = false;
+    loop {
+        if Instant::now() >= deadline {
+            timed_out = true;
+            break;
+        }
+        // Blocking read on a pipe cannot be timed out portably; bound the read
+        // with poll() so a silent decoder still hits the deadline.
+        let mut pfd = libc::pollfd {
+            fd: std::os::fd::AsRawFd::as_raw_fd(&out),
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        let wait = deadline
+            .saturating_duration_since(Instant::now())
+            .as_millis()
+            .min(200) as libc::c_int;
+        let pr = unsafe { libc::poll(&mut pfd, 1, wait.max(1)) };
+        if pr == 0 {
+            continue; // nothing yet: re-check the deadline
+        }
+        if pr < 0 {
+            let e = std::io::Error::last_os_error();
+            if e.kind() == std::io::ErrorKind::Interrupted {
+                continue;
+            }
+            break;
+        }
+        match out.read(&mut chunk) {
+            Ok(0) => break,
+            Ok(n) => {
+                jpeg.extend_from_slice(&chunk[..n]);
+                if jpeg.len() >= 2 && jpeg[jpeg.len() - 2..] == [0xFF, 0xD9] {
+                    break; // JPEG end-of-image: the picture is complete
+                }
+                if jpeg.len() > 8 << 20 {
+                    break; // runaway decoder output
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(_) => break,
+        }
+    }
+    done.store(true, Ordering::Release);
+    let _ = child.kill();
+    if let Some(h) = writer {
+        let _ = h.join();
+    }
+    let err_text = reader_err.and_then(|h| h.join().ok()).unwrap_or_default();
+    let _ = child.wait();
+
+    if jpeg.len() >= 2 && jpeg[..2] == [0xFF, 0xD8] && jpeg[jpeg.len() - 2..] == [0xFF, 0xD9] {
+        return Ok(jpeg);
+    }
+    if timed_out {
+        return Err(format!("decoder timeout after {} ms", timeout_ms));
+    }
+    if err_text.is_empty() {
+        Err("decoder produced no JPEG".to_string())
+    } else {
+        Err(format!("decoder: {}", err_text))
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Sources
+// ---------------------------------------------------------------------------
+
+/// Feed the operator's FCC unicast burst: it starts at an I-frame, so the
+/// decoder has a decodable picture after the first few hundred KB. The burst is
+/// stopped (FMT 5) as soon as the JPEG is ready.
+fn feed_from_fcc(
+    cfg: &SnapshotCfg,
+    mcast_ip: std::net::Ipv4Addr,
+    port: u16,
+    server: SocketAddr,
+    iface: Option<&str>,
+) -> Result<Vec<u8>, String> {
+    let started = Instant::now();
+    let res = decode_with_ffmpeg(cfg, move |stdin, done| {
+        let mut sess = crate::fcc::Session::start(mcast_ip, port, server, iface)
+            .map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e.to_string()))?;
+        let mut buf = vec![0u8; 2048];
+        let mut written = 0usize;
+        let mut last_data = Instant::now();
+        loop {
+            if done.load(Ordering::Acquire) || written >= SOURCE_BUDGET_BYTES {
+                break;
+            }
+            if last_data.elapsed() >= crate::fcc::MEDIA_TIMEOUT {
+                break; // the burst never started (or stopped)
+            }
+            let mut pfd = libc::pollfd {
+                fd: sess.fd(),
+                events: libc::POLLIN,
+                revents: 0,
+            };
+            let pr = unsafe { libc::poll(&mut pfd, 1, 50) };
+            if pr <= 0 {
+                continue;
+            }
+            let (n, _src) = match sess.recv_from(&mut buf) {
+                Ok(v) => v,
+                Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => continue,
+                Err(_) => break,
+            };
+            match sess.on_datagram(&buf[..n]) {
+                crate::fcc::Action::ForwardMedia => {
+                    let src_ip = match _src.ip() {
+                        std::net::IpAddr::V4(v4) => v4,
+                        _ => continue,
+                    };
+                    if !sess.accept_media(src_ip, n) {
+                        continue;
+                    }
+                    if let Some(payload) = crate::channel::fcc_media_payload(&buf[..n]) {
+                        if stdin.write_all(payload).is_err() {
+                            break;
+                        }
+                        written += payload.len();
+                        last_data = Instant::now();
+                    }
+                }
+                crate::fcc::Action::SwitchToMulticast => break,
+                _ => {}
+            }
+        }
+        let _ = sess.send_term(0); // force stop: do not leave the relay running
+        Ok(())
+    });
+    match &res {
+        Ok(bytes) => info!(
+            "snapshot {}:{}: FCC burst gave a {} B image in {} ms",
+            mcast_ip,
+            port,
+            bytes.len(),
+            started.elapsed().as_millis()
+        ),
+        Err(e) => debug!("snapshot {}:{}: FCC burst failed: {}", mcast_ip, port, e),
+    }
+    res
+}
+
+/// Feed the multicast group: reuse the shared receiver when the channel is
+/// already joined, otherwise this becomes the (short-lived) first viewer.
+fn feed_from_multicast(
+    registry: &Arc<ChannelRegistry>,
+    key: &ChannelKey,
+    peer: SocketAddr,
+    cfg: &SnapshotCfg,
+) -> Result<Vec<u8>, String> {
+    let sub = registry
+        .subscribe(key, peer)
+        .map_err(|e| format!("subscribe failed: {}", e))?;
+    let fd = std::os::fd::AsRawFd::as_raw_fd(&sub.rx_pipe_r);
+    let started = Instant::now();
+    let res = decode_with_ffmpeg(cfg, move |stdin, done| {
+        let mut buf = vec![0u8; 64 * 1024];
+        let mut written = 0usize;
+        let mut last_data = Instant::now();
+        while !done.load(Ordering::Acquire) && written < SOURCE_BUDGET_BYTES {
+            // One GOP is ~1 s in the field; give the join a little more before
+            // giving up (the decoder's own timeout is the hard bound).
+            if last_data.elapsed() >= Duration::from_millis(1200) {
+                break;
+            }
+            let mut pfd = libc::pollfd {
+                fd,
+                events: libc::POLLIN,
+                revents: 0,
+            };
+            let pr = unsafe { libc::poll(&mut pfd, 1, 50) };
+            if pr <= 0 {
+                continue;
+            }
+            let n = unsafe {
+                libc::read(
+                    fd,
+                    buf.as_mut_ptr() as *mut libc::c_void,
+                    buf.len(),
+                )
+            };
+            if n <= 0 {
+                break;
+            }
+            let chunk = &buf[..n as usize];
+            if stdin.write_all(chunk).is_err() {
+                break;
+            }
+            written += chunk.len();
+            last_data = Instant::now();
+        }
+        drop(sub);
+        Ok(())
+    });
+    debug!(
+        "snapshot {}:{}: multicast path finished in {} ms ({} ok)",
+        key.mcast_ip,
+        key.port,
+        started.elapsed().as_millis(),
+        res.is_ok()
+    );
+    res
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn head_with(extra: &str) -> Vec<u8> {
+        format!("GET /rtp/239.77.0.169:5146 HTTP/1.1\r\nHost: engine\r\n{}\r\n", extra).into_bytes()
+    }
+
+    #[test]
+    fn the_snapshot_request_is_recognised_in_all_three_spellings() {
+        // 1. the explicit header
+        assert!(wants_snapshot(&head_with("X-Request-Snapshot: 1\r\n"), None));
+        // …case-insensitive name, and `0`/`false` opt out
+        assert!(wants_snapshot(&head_with("x-request-snapshot: 1\r\n"), None));
+        assert!(!wants_snapshot(&head_with("X-Request-Snapshot: 0\r\n"), None));
+        // 2. content negotiation
+        assert!(wants_snapshot(
+            &head_with("Accept: image/jpeg, */*\r\n"),
+            None
+        ));
+        assert!(!wants_snapshot(
+            &head_with("Accept: video/mp2t, */*\r\n"),
+            None
+        ));
+        // 3. the query parameter (with other parameters around it)
+        assert!(wants_snapshot(
+            &head_with("Accept: */*\r\n"),
+            Some("fcc=1.2.3.4:8027&snapshot=1")
+        ));
+        assert!(query_wants_snapshot(Some("snapshot")));
+        // A normal playback request is untouched.
+        assert!(!wants_snapshot(
+            &head_with("Accept: */*\r\n"),
+            Some("fcc=1.2.3.4:8027")
+        ));
+    }
+
+    #[test]
+    fn prefer_parses_its_spellings_and_defaults_to_auto() {
+        assert_eq!(Prefer::parse("auto"), Prefer::Auto);
+        assert_eq!(Prefer::parse(" CHANNEL "), Prefer::Channel);
+        assert_eq!(Prefer::parse("fcc"), Prefer::Fcc);
+        assert_eq!(Prefer::parse("nonsense"), Prefer::Auto);
+        assert_eq!(Prefer::Auto.as_str(), "auto");
+        assert_eq!(Prefer::Channel.as_str(), "channel");
+    }
+
+    #[test]
+    fn the_feature_is_off_by_default_and_bounded() {
+        let cfg = SnapshotCfg::default();
+        assert!(!cfg.enabled, "snapshot must be opt-in");
+        assert_eq!(cfg.prefer, Prefer::Auto);
+        assert!(cfg.timeout_ms > 0 && cfg.max_concurrent >= 1);
+        assert_eq!(cfg.gop_cap_bytes(), 2048 * 1024);
+    }
+
+    #[test]
+    fn the_decoder_argv_puts_user_flags_before_the_input() {
+        let cfg = SnapshotCfg {
+            ffmpeg_path: "/usr/local/bin/ffmpeg".to_string(),
+            ffmpeg_args: "-hwaccel none".to_string(),
+            max_width: 480,
+            ..SnapshotCfg::default()
+        };
+        let argv = ffmpeg_argv(&cfg);
+        assert_eq!(argv[0], "/usr/local/bin/ffmpeg");
+        assert_eq!(argv[1], "-hwaccel");
+        assert_eq!(argv[2], "none");
+        let i = argv.iter().position(|a| a == "-i").expect("-i present");
+        assert_eq!(argv[i + 1], "pipe:0");
+        let vf = argv.iter().position(|a| a == "-vf").expect("-vf present");
+        assert_eq!(argv[vf + 1], "scale=480:-2");
+        assert_eq!(argv.last().unwrap(), "pipe:1");
+    }
+
+    /// The pipeline is exercised end to end with a stand-in decoder: the reader
+    /// must stop at the JPEG end-of-image and hand back exactly those bytes.
+    #[test]
+    fn a_complete_jpeg_on_stdout_ends_the_pipeline() {
+        let script = "cat >/dev/null; printf '\\377\\330\\377\\331'";
+        let argv: Vec<String> = vec!["/bin/sh".into(), "-c".into(), script.into()];
+        let out = run_decoder(argv, 3000, |stdin, _done| {
+            stdin.write_all(b"ts-bytes")
+        })
+        .expect("stand-in decoder returns a JPEG");
+        assert_eq!(out, vec![0xFF, 0xD8, 0xFF, 0xD9]);
+    }
+
+    /// A missing decoder is a *soft* failure: the caller falls back to the media
+    /// stream, so it must be an `Err`, and it must not hang.
+    #[test]
+    fn a_missing_decoder_fails_fast_without_hanging() {
+        let started = Instant::now();
+        let err = decode_with_ffmpeg(
+            &SnapshotCfg {
+                ffmpeg_path: "/nonexistent/ffmpeg-snapshot-test".to_string(),
+                ..SnapshotCfg::default()
+            },
+            |_, _| Ok(()),
+        )
+        .expect_err("missing binary");
+        assert!(err.contains("cannot run"), "unexpected error: {}", err);
+        assert!(started.elapsed() < Duration::from_secs(2));
+    }
+
+    #[test]
+    fn the_jpeg_response_is_a_complete_image_response() {
+        let resp = jpeg_response(&[0xFF, 0xD8, 0xFF, 0xD9]);
+        let text = String::from_utf8_lossy(&resp[..resp.len() - 4]).to_string();
+        assert!(text.starts_with("HTTP/1.1 200 OK\r\n"));
+        assert!(text.contains("Content-Type: image/jpeg"));
+        assert!(text.contains("Content-Length: 4"));
+        assert!(text.contains("X-Snapshot: supported"));
+        assert!(resp.ends_with(&[0xFF, 0xD8, 0xFF, 0xD9]));
+    }
+
+    #[test]
+    fn the_hub_is_disabled_until_switched_on() {
+        let hub = SnapshotHub::new(SnapshotCfg::default());
+        assert!(!hub.enabled());
+        hub.set_enabled(true);
+        assert!(hub.enabled());
+        assert!(hub.cfg().enabled);
+        let s = hub.stats();
+        assert_eq!(s.requests, 0);
+        hub.set_enabled(false);
+        assert!(!hub.enabled());
+    }
+}

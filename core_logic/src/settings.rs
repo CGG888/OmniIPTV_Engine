@@ -97,6 +97,8 @@ pub struct Settings {
     pub epg: EpgSettings,
     #[serde(default)]
     pub logging: LoggingSettings,
+    #[serde(default)]
+    pub snapshot: SnapshotSettings,
 }
 
 impl Default for Settings {
@@ -111,6 +113,7 @@ impl Default for Settings {
             database: DatabaseSettings::default(),
             epg: EpgSettings::default(),
             logging: LoggingSettings::default(),
+            snapshot: SnapshotSettings::default(),
         }
     }
 }
@@ -353,6 +356,114 @@ impl Default for NetworkSettings {
 /// `[network] strict_ts_probe` default (see the field docs).
 fn default_strict_ts_probe() -> bool {
     true
+}
+
+// =========================================================================
+// [snapshot]
+// =========================================================================
+
+/// `[snapshot]` section — channel snapshots (player preview images).
+///
+/// rtp2httpd-compatible protocol: a player asks for a picture on the **same URL
+/// it plays** (`X-Request-Snapshot: 1`, `Accept: image/jpeg` or `?snapshot=1`)
+/// and decides what it got from the response `Content-Type`. **Off by default**:
+/// producing the JPEG needs an external `ffmpeg`, and decoding a 1080p stream in
+/// software is only comfortable on a fast CPU. A hardware-accelerated `ffmpeg`
+/// (`-hwaccel vaapi|qsv|v4l2m2m`) is the recommended setup; the engine does not
+/// branch on the device model, it only reports what the decoder managed to do.
+#[derive(Debug, Clone, Deserialize)]
+pub struct SnapshotSettings {
+    /// Master switch, **off** by default. Applied live on settings save.
+    #[serde(default)]
+    pub enabled: bool,
+    /// Decoder executable (`ffmpeg` from `PATH` by default). OpenWrt's official
+    /// `ffmpeg` package is built without h264/hevc — point this at a static
+    /// build or one that carries the codecs you need.
+    #[serde(default = "default_snapshot_ffmpeg_path")]
+    pub ffmpeg_path: String,
+    /// Extra decoder arguments, inserted **before** `-i` (where global flags such
+    /// as `-hwaccel none|auto|vaapi|qsv|v4l2m2m` belong).
+    #[serde(default = "default_snapshot_ffmpeg_args")]
+    pub ffmpeg_args: String,
+    /// Total budget for one snapshot in ms (source + decode). On expiry the
+    /// decoder is killed and the request falls back to the media stream.
+    #[serde(default = "default_snapshot_timeout_ms")]
+    pub timeout_ms: u64,
+    /// How long a produced JPEG may be reused (ms; `0` = no cache).
+    #[serde(default = "default_snapshot_cache_ttl_ms")]
+    pub cache_ttl_ms: u64,
+    /// Maximum decoders running at the same time (hardware decoders are usually
+    /// the binding limit, not the CPU).
+    #[serde(default = "default_snapshot_max_concurrent")]
+    pub max_concurrent: usize,
+    /// Downscale the picture to this width (`0` = source resolution). A channel
+    /// list only needs a thumbnail, and a smaller JPEG encodes faster.
+    #[serde(default)]
+    pub max_width: u32,
+    /// Source preference: `auto` (**reuse an active channel**, else the operator's
+    /// FCC burst, else a multicast join) / `channel` / `fcc`.
+    #[serde(default = "default_snapshot_prefer")]
+    pub prefer: String,
+    /// Per-channel I-frame cache budget in KB for **active** channels (`0` =
+    /// disabled, which turns the reuse path back into "wait for the next IDR").
+    #[serde(default = "default_snapshot_gop_cache_kb")]
+    pub gop_cache_kb: usize,
+}
+
+fn default_snapshot_ffmpeg_path() -> String {
+    "ffmpeg".to_string()
+}
+fn default_snapshot_ffmpeg_args() -> String {
+    "-hwaccel none".to_string()
+}
+fn default_snapshot_timeout_ms() -> u64 {
+    2000
+}
+fn default_snapshot_cache_ttl_ms() -> u64 {
+    10_000
+}
+fn default_snapshot_max_concurrent() -> usize {
+    2
+}
+fn default_snapshot_prefer() -> String {
+    "auto".to_string()
+}
+fn default_snapshot_gop_cache_kb() -> usize {
+    2048
+}
+
+impl SnapshotSettings {
+    /// Convert to the front server's snapshot configuration (ranges are clamped
+    /// so a typo in the file can never produce an unbounded decoder run).
+    pub fn to_snapshot_cfg(&self) -> omni_core_network::SnapshotCfg {
+        omni_core_network::SnapshotCfg {
+            enabled: self.enabled,
+            ffmpeg_path: self.ffmpeg_path.clone(),
+            ffmpeg_args: self.ffmpeg_args.clone(),
+            timeout_ms: self.timeout_ms.clamp(200, 30_000),
+            cache_ttl_ms: self.cache_ttl_ms.min(600_000),
+            max_concurrent: self.max_concurrent.clamp(1, 16),
+            max_width: self.max_width.min(4096),
+            prefer: omni_core_network::Prefer::parse(&self.prefer),
+            gop_cache_kb: self.gop_cache_kb.min(64 * 1024),
+        }
+    }
+}
+
+impl Default for SnapshotSettings {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            ffmpeg_path: default_snapshot_ffmpeg_path(),
+            ffmpeg_args: default_snapshot_ffmpeg_args(),
+            timeout_ms: default_snapshot_timeout_ms(),
+            cache_ttl_ms: default_snapshot_cache_ttl_ms(),
+            max_concurrent: default_snapshot_max_concurrent(),
+            max_width: 0,
+            prefer: default_snapshot_prefer(),
+            gop_cache_kb: default_snapshot_gop_cache_kb(),
+        }
+    }
 }
 
 impl NetworkSettings {

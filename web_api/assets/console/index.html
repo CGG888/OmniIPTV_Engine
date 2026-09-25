@@ -422,7 +422,61 @@
         <button class="primary" id="netSave" type="button" style="margin-top:12px">保存服务器/网络参数</button>
         <span id="netEffective" class="note" style="margin-left:10px"></span>
         <div id="netResult" class="result"></div>
-        <p class="note" style="padding:0 2px">只写 [server] / [network] 节（自动备份留 5 份），其它节不动；igmp_leave_delay_ms 保存后即时生效，其余字段重启生效。igmp_version / igmp_join_delay_ms / auto_fallback 仅解析、改了无效。</p>
+        <p class="note" style="padding:0 2px">只写 [server] / [network] / [snapshot] 节（自动备份留 5 份），其它节不动；igmp_leave_delay_ms、unicast_session_idle_secs 与 [snapshot] 保存后即时生效，其余字段重启生效。igmp_version / igmp_join_delay_ms / auto_fallback 仅解析、改了无效。</p>
+      </div>
+    </div>
+    <div class="panel">
+      <h2>视频快照（播放器预览图） <span class="count">写 config.toml [snapshot] · 默认关闭</span></h2>
+      <div style="padding:4px 16px 12px">
+        <div class="setting">
+          <div>
+            <div class="s-name">启用视频快照</div>
+            <div class="note">开启后，播放器在<b>同一个播放地址</b>上带 <code>X-Request-Snapshot: 1</code>（或 <code>Accept: image/jpeg</code>，或 <code>?snapshot=1</code>）请求时，引擎直接回答一张 <code>Content-Type: image/jpeg</code> 预览图；<b>任何失败都回落到正常播放流</b>，不会影响观看（播放器就是靠 Content-Type 判断该不该自己截帧）。默认关闭。保存后<b>立即生效</b>，无需重启。</div>
+          </div>
+          <label class="row" style="gap:8px;align-items:center">
+            <input type="checkbox" id="snapEnabled">
+            <span class="note">开启视频快照</span>
+          </label>
+        </div>
+        <div class="setting" style="border-top:1px solid #1e293b">
+          <div>
+            <div class="s-name">解码器（外部 ffmpeg）</div>
+            <div class="note">快照由<b>外部 ffmpeg</b>解码出图（引擎不内置解码器）。注意 OpenWrt 官方源的 ffmpeg <b>被剥掉了 h264/hevc</b>，请指向静态版或带硬解的版本；<code>ffmpeg_args</code> 插在 <code>-i</code> 之前，常用 <code>-hwaccel none|auto|vaapi|qsv|v4l2m2m</code>。速度由设备决定：x86 / 带硬解最快；低性能小机器上软解 1080p 会明显偏慢，属预期。</div>
+          </div>
+          <div class="row" style="gap:8px;flex-wrap:wrap">
+            <input type="text" id="snapFfmpegPath" spellcheck="false" placeholder="ffmpeg 路径（默认 ffmpeg）"
+              style="width:280px;background:#0b1526;color:#e2e8f0;border:1px solid #334155;border-radius:6px;padding:7px 10px">
+            <input type="text" id="snapFfmpegArgs" spellcheck="false" placeholder="ffmpeg 附加参数（默认 -hwaccel none）"
+              style="width:320px;background:#0b1526;color:#e2e8f0;border:1px solid #334155;border-radius:6px;padding:7px 10px">
+          </div>
+        </div>
+        <div class="setting" style="border-top:1px solid #1e293b">
+          <div>
+            <div class="s-name">取帧优先级 · 缓存 · 并发</div>
+            <div class="note"><b>auto</b>（推荐）= <b>正在播放的频道直接复用</b>（零额外上行、最快）→ 否则走运营商 FCC 单播突发（从 I 帧起，约 0.3s）→ 都没有才 join 组播等下一个 I 帧（≤1s）。<code>channel</code> 只复用活跃频道（不新增任何拉流），<code>fcc</code> 只用运营商单播。超时到点即杀 ffmpeg 并回落；TTL 内重复请求直接命中缓存（频道列表批量取图时尤其重要）。</div>
+          </div>
+          <div class="row" style="gap:8px;flex-wrap:wrap">
+            <select id="snapPrefer" style="background:#0b1526;color:#e2e8f0;border:1px solid #334155;border-radius:6px;padding:7px 10px">
+              <option value="">（保持文件现状）</option>
+              <option value="auto">auto（活跃频道 → FCC → 组播）</option>
+              <option value="channel">channel（只复用活跃频道）</option>
+              <option value="fcc">fcc（只用运营商单播）</option>
+            </select>
+            <input type="number" id="snapTimeout" min="200" max="30000" step="100" placeholder="单张超时 ms（2000）"
+              style="width:190px;background:#0b1526;color:#e2e8f0;border:1px solid #334155;border-radius:6px;padding:7px 10px">
+            <input type="number" id="snapTtl" min="0" max="600000" step="1000" placeholder="缓存 TTL ms（10000）"
+              style="width:190px;background:#0b1526;color:#e2e8f0;border:1px solid #334155;border-radius:6px;padding:7px 10px">
+            <input type="number" id="snapMaxConcurrent" min="1" max="16" placeholder="并发解码数（2）"
+              style="width:160px;background:#0b1526;color:#e2e8f0;border:1px solid #334155;border-radius:6px;padding:7px 10px">
+            <input type="number" id="snapMaxWidth" min="0" max="4096" placeholder="缩放宽度（0=原图）"
+              style="width:170px;background:#0b1526;color:#e2e8f0;border:1px solid #334155;border-radius:6px;padding:7px 10px">
+            <input type="number" id="snapGopKb" min="0" max="65536" step="256" placeholder="I 帧缓存 KB/频道（2048）"
+              style="width:210px;background:#0b1526;color:#e2e8f0;border:1px solid #334155;border-radius:6px;padding:7px 10px">
+          </div>
+        </div>
+        <button class="primary" id="snapSave" type="button" style="margin-top:12px">保存视频快照设置</button>
+        <div id="snapResult" class="result"></div>
+        <p class="note" style="padding:0 2px">协议与 rtp2httpd 一致（三种触发方式 + <code>image/jpeg</code> 响应）；功能开启时普通媒体响应会带上 <code>X-Snapshot: supported</code> 供播放器探测。运行时计数见 <code>/api/diag</code> 的 <code>streaming.snapshot</code>（请求 / 命中缓存 / 出图 / 并发拒绝 / 失败 / 耗时）。</p>
       </div>
     </div>
     <div class="panel">

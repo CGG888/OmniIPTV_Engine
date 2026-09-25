@@ -191,3 +191,91 @@
       .catch(function (e) { el.className = "result err"; el.textContent = "保存失败：" + e.message; });
   }
 
+  // ---------- channel snapshot ([snapshot]) ----------
+  // rtp2httpd-compatible player protocol. Loaded values are remembered so that
+  // saving only writes what the user actually changed (a blank box must never
+  // clear a file value).
+  var snapLoaded = null;
+
+  function loadSnapFields() {
+    fetch("/api/config/file/fields", { cache: "no-store" })
+      .then(function (r) { return r.json(); })
+      .then(function (j) {
+        if (!j || j.success !== true) throw new Error((j && j.error) || "读取失败");
+        var s = (j.data && j.data.snapshot) || {};
+        snapLoaded = s;
+        $("snapEnabled").checked = s.enabled === true;
+        $("snapFfmpegPath").value = s.ffmpeg_path != null ? s.ffmpeg_path : "";
+        $("snapFfmpegArgs").value = s.ffmpeg_args != null ? s.ffmpeg_args : "";
+        $("snapTimeout").value = s.timeout_ms != null ? s.timeout_ms : "";
+        $("snapTtl").value = s.cache_ttl_ms != null ? s.cache_ttl_ms : "";
+        $("snapMaxConcurrent").value = s.max_concurrent != null ? s.max_concurrent : "";
+        $("snapMaxWidth").value = s.max_width != null ? s.max_width : "";
+        $("snapGopKb").value = s.gop_cache_kb != null ? s.gop_cache_kb : "";
+        $("snapPrefer").value = s.prefer || "";
+        var el = $("snapResult");
+        el.className = "result ok";
+        el.textContent = "当前：视频快照" + (s.enabled === true ? "已开启" : "已关闭（默认）") +
+          " · 解码器 " + (s.ffmpeg_path || "ffmpeg") + " " + (s.ffmpeg_args || "") +
+          " · 优先级 " + (s.prefer || "auto") +
+          " · 超时 " + s.timeout_ms + "ms · 缓存 " + s.cache_ttl_ms + "ms · 并发 " + s.max_concurrent;
+      })
+      .catch(function (e) {
+        var el = $("snapResult");
+        el.className = "result err";
+        el.textContent = "读取视频快照设置失败：" + e.message;
+      });
+  }
+
+  function saveSnapFields() {
+    var el = $("snapResult");
+    var sec = {};
+    function changedNum(id, key) {
+      var raw = $(id).value.trim();
+      if (raw === "") return true; // blank = keep the file's value
+      var n = Number(raw);
+      if (isNaN(n)) { alert("字段 " + key + " 必须是数字"); return false; }
+      if (snapLoaded && Number(snapLoaded[key]) === n) return true; // unchanged
+      sec[key] = n;
+      return true;
+    }
+    function changedStr(id, key) {
+      var v = $(id).value.trim();
+      if (snapLoaded && v === (snapLoaded[key] || "")) return;
+      sec[key] = v;
+    }
+    var wantEnabled = $("snapEnabled").checked;
+    if (!snapLoaded || wantEnabled !== (snapLoaded.enabled === true)) sec.enabled = wantEnabled;
+    changedStr("snapFfmpegPath", "ffmpeg_path");
+    changedStr("snapFfmpegArgs", "ffmpeg_args");
+    if (!changedNum("snapTimeout", "timeout_ms")) return;
+    if (!changedNum("snapTtl", "cache_ttl_ms")) return;
+    if (!changedNum("snapMaxConcurrent", "max_concurrent")) return;
+    if (!changedNum("snapMaxWidth", "max_width")) return;
+    if (!changedNum("snapGopKb", "gop_cache_kb")) return;
+    var prefer = $("snapPrefer").value;
+    if (prefer !== "" && (!snapLoaded || prefer !== (snapLoaded.prefer || ""))) sec.prefer = prefer;
+    if (Object.keys(sec).length === 0) {
+      el.className = "result ok";
+      el.textContent = "没有改动，未写入文件。";
+      return;
+    }
+    el.className = "result ok";
+    el.textContent = "校验并保存中…";
+    fetch("/api/config/file/fields", {
+      method: "PUT",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ fields: { snapshot: sec } }),
+    })
+      .then(function (r) { return r.json(); })
+      .then(function (j) {
+        if (!j || j.success !== true) throw new Error((j && j.error) || "保存失败");
+        var d = j.data || {};
+        el.className = "result ok";
+        el.textContent = "已保存（更新：" + (d.fields_updated || []).join("、") +
+          " · 备份：" + (d.backup || "无") + "）。" + (d.note || "");
+        loadSnapFields();
+      })
+      .catch(function (e) { el.className = "result err"; el.textContent = "保存失败：" + e.message; });
+  }
+

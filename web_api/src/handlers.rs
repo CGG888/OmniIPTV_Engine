@@ -227,6 +227,8 @@ pub(crate) async fn build_diag(state: &Arc<AppState>) -> Value {
         .unwrap_or(0);
 
     let streaming = state.streaming_registry.snapshot();
+    // Channel-snapshot counters (live switch, cache hits, produced/refused).
+    let snap = state.streaming_registry.snapshot_stats();
     let channel_status = state.channel_manager.read().await.status_snapshot().await;
 
     // channel id -> display name (used to tag streaming groups with their
@@ -613,6 +615,22 @@ pub(crate) async fn build_diag(state: &Arc<AppState>) -> Value {
                 "join_refresh_failures": streaming.join_refresh_failures,
                 "orphans_reaped_total": streaming.orphans_reaped_total,
             },
+            // Channel snapshots (player preview images). Without these numbers a
+            // slow preview cannot be told apart from "ffmpeg is missing", "the
+            // concurrency cap refused it" or "the channel I-frame cache missed".
+            "snapshot": {
+                "enabled": state.streaming_registry.snapshot_enabled(),
+                "requests": snap.requests,
+                "cache_hits": snap.cache_hits,
+                "coalesced": snap.coalesced,
+                "ok": snap.ok,
+                "busy": snap.busy,
+                "failed": snap.failed,
+                "last_bytes": snap.last_bytes,
+                "last_ms": snap.last_ms,
+                "gop_cache_hits": snap.gop_cache_hits,
+                "gop_cache_misses": snap.gop_cache_misses,
+            },
             "channels": streaming_channels,
             // Unicast / catch-up proxy sessions: they never enter the multicast
             // channel registry, so the panel used to show nothing for them.
@@ -656,6 +674,9 @@ pub(crate) async fn build_diag(state: &Arc<AppState>) -> Value {
             // save applies it immediately, and this is how the panel/user can
             // see that it did — without restarting the engine.
             "unicast_session_idle_secs": state.unicast_sessions.idle_secs(),
+            // Live snapshot switch (the settings page flips it without a restart,
+            // so the panel/tests read the running value, not the file's).
+            "snapshot_enabled": state.streaming_registry.snapshot_enabled(),
         },
         "epg": {
             "enabled": state.epg_enabled(),
@@ -3738,11 +3759,22 @@ pub async fn post_config_default(State(state): State<Arc<AppState>>) -> impl Int
 
 /// Field set of the structured config editor (whitelisted section/key only).
 /// Values not present in the request are left untouched on disk.
-const FIELD_SECTIONS: [&str; 2] = ["server", "network"];
+const FIELD_SECTIONS: [&str; 3] = ["server", "network", "snapshot"];
 const SERVER_FIELD_KEYS: [&str; 3] = [
     "bind_address",
     "port",
     "unicast_session_idle_secs",
+];
+const SNAPSHOT_FIELD_KEYS: [&str; 9] = [
+    "enabled",
+    "ffmpeg_path",
+    "ffmpeg_args",
+    "timeout_ms",
+    "cache_ttl_ms",
+    "max_concurrent",
+    "max_width",
+    "prefer",
+    "gop_cache_kb",
 ];
 const NETWORK_FIELD_KEYS: [&str; 10] = [
     "multicast_ttl",
@@ -3820,6 +3852,19 @@ pub async fn get_config_file_fields(State(state): State<Arc<AppState>>) -> impl 
             "upstream_user_agent": s.network.upstream_user_agent,
             "upstream_referer": s.network.upstream_referer,
         },
+        // Channel snapshots (player preview images; rtp2httpd-compatible). The
+        // file value seeds the form, the live switch is reported by /api/diag.
+        "snapshot": {
+            "enabled": s.snapshot.enabled,
+            "ffmpeg_path": s.snapshot.ffmpeg_path,
+            "ffmpeg_args": s.snapshot.ffmpeg_args,
+            "timeout_ms": s.snapshot.timeout_ms,
+            "cache_ttl_ms": s.snapshot.cache_ttl_ms,
+            "max_concurrent": s.snapshot.max_concurrent,
+            "max_width": s.snapshot.max_width,
+            "prefer": s.snapshot.prefer,
+            "gop_cache_kb": s.snapshot.gop_cache_kb,
+        },
         "source": if exists { "file" } else { "default" },
     }))
     .into_response()
@@ -3862,7 +3907,11 @@ pub async fn put_config_file_fields(
             )
             .into_response();
         };
-        let allowed: &[&str] = if sec == "server" { &SERVER_FIELD_KEYS } else { &NETWORK_FIELD_KEYS };
+        let allowed: &[&str] = match sec.as_str() {
+            "server" => &SERVER_FIELD_KEYS,
+            "snapshot" => &SNAPSHOT_FIELD_KEYS,
+            _ => &NETWORK_FIELD_KEYS,
+        };
         for k in obj.keys() {
             if !allowed.contains(&k.as_str()) {
                 return ApiResponse::<Value>::error_with_status(
@@ -4044,10 +4093,69 @@ pub async fn put_config_file_fields(
         push_str!("network", "upstream_referer", net.get("upstream_referer"));
     }
 
+    // Channel snapshot (`[snapshot]`). The switch is applied live right after a
+    // successful save; the decoder path/args/timeout/cache/concurrency are read
+    // per snapshot, so they take effect immediately as well.
+    if let Some(snap) = fields.get("snapshot").and_then(|v| v.as_object()) {
+        if let Some(raw) = snap.get("enabled") {
+            let on = match raw.as_bool() {
+                Some(b) => b,
+                None => {
+                    return ApiResponse::<Value>::error_with_status(
+                        StatusCode::BAD_REQUEST,
+                        "[snapshot] enabled 必须是 true/false",
+                    )
+                    .into_response()
+                }
+            };
+            patches.push(config_file::FieldPatch {
+                section: "snapshot".into(),
+                key: "enabled".into(),
+                value: if on { "true".into() } else { "false".into() },
+            });
+            updated.push("snapshot.enabled".into());
+        }
+        push_num!("snapshot", "timeout_ms", snap.get("timeout_ms"), 200, 30_000);
+        push_num!(
+            "snapshot",
+            "cache_ttl_ms",
+            snap.get("cache_ttl_ms"),
+            0,
+            600_000
+        );
+        push_num!(
+            "snapshot",
+            "max_concurrent",
+            snap.get("max_concurrent"),
+            1,
+            16
+        );
+        push_num!("snapshot", "max_width", snap.get("max_width"), 0, 4096);
+        push_num!("snapshot", "gop_cache_kb", snap.get("gop_cache_kb"), 0, 65_536);
+        push_str!("snapshot", "ffmpeg_path", snap.get("ffmpeg_path"));
+        push_str!("snapshot", "ffmpeg_args", snap.get("ffmpeg_args"));
+        if let Some(raw) = snap.get("prefer") {
+            let p = raw.as_str().unwrap_or("").trim().to_ascii_lowercase();
+            if !matches!(p.as_str(), "auto" | "channel" | "fcc") {
+                return ApiResponse::<Value>::error_with_status(
+                    StatusCode::BAD_REQUEST,
+                    "[snapshot] prefer 只能是 auto / channel / fcc",
+                )
+                .into_response();
+            }
+            patches.push(config_file::FieldPatch {
+                section: "snapshot".into(),
+                key: "prefer".into(),
+                value: config_file::quoted(&p),
+            });
+            updated.push("snapshot.prefer".into());
+        }
+    }
+
     if patches.is_empty() {
         return ApiResponse::<Value>::error_with_status(
             StatusCode::BAD_REQUEST,
-            "没有可写入的字段（服务器/网络参数表单只接受：server.bind_address/port/unicast_session_idle_secs、network.multicast_ttl/recv_buffer_mb/multicast_interface/unicast_interface/fcc_interface/igmp_leave_delay_ms/max_channels/max_subscriptions/upstream_user_agent/upstream_referer）",
+            "没有可写入的字段（结构化表单只接受：server.bind_address/port/unicast_session_idle_secs、network.multicast_ttl/multicast_recv_buffer_mb/multicast_interface/unicast_interface/fcc_interface/igmp_leave_delay_ms/max_channels/max_subscriptions/upstream_user_agent/upstream_referer、snapshot.enabled/ffmpeg_path/ffmpeg_args/timeout_ms/cache_ttl_ms/max_concurrent/max_width/prefer/gop_cache_kb）",
         )
         .into_response();
     }
@@ -4064,8 +4172,23 @@ pub async fn put_config_file_fields(
             if let Some(v) = live_unicast_idle_secs {
                 state.unicast_sessions.set_idle_secs(v);
             }
-            let hot = live_leave_ms.is_some() || live_unicast_idle_secs.is_some();
-            let note = if hot {
+            // Snapshot settings are live too: re-read what just landed on disk
+            // and push it into the running front server, so the settings page
+            // toggle (and the decoder path/args/timeout) work without a restart.
+            let snapshot_touched = updated.iter().any(|f| f.starts_with("snapshot."));
+            if snapshot_touched {
+                if let Ok(text) = config_file::read(&path) {
+                    if let Ok(s) = Settings::parse(&text) {
+                        state
+                            .streaming_registry
+                            .set_snapshot_cfg(s.snapshot.to_snapshot_cfg());
+                    }
+                }
+            }
+            let hot = live_leave_ms.is_some() || live_unicast_idle_secs.is_some() || snapshot_touched;
+            let note = if snapshot_touched {
+                "已写入磁盘；[snapshot] 已即时生效（开关与解码参数立即生效，gop_cache_kb 对已存在的频道需重启），其余字段请重启进程使其生效"
+            } else if hot {
                 "已写入磁盘；网络.igmp_leave_delay_ms 与 server.unicast_session_idle_secs 已即时生效，其余字段请重启进程使其生效"
             } else {
                 "已写入磁盘；请重启进程使其生效"

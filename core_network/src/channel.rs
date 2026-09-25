@@ -124,6 +124,12 @@ pub struct ChannelCfg {
     /// restores the historical behaviour (first datagram wins, forward
     /// everything) for streams that need it.
     pub strict_ts_probe: bool,
+    /// Channel-snapshot tunables (see [`crate::snapshot::SnapshotCfg`]) and the
+    /// **live** master switch, shared with every channel so the settings page can
+    /// enable/disable the feature without a restart. While disabled the rx loop
+    /// pays one relaxed atomic load per frame.
+    pub snapshot: crate::snapshot::SnapshotCfg,
+    pub snapshot_enabled: Arc<AtomicBool>,
 }
 
 impl ChannelCfg {
@@ -144,6 +150,8 @@ impl ChannelCfg {
             max_channels: 32,
             max_subscriptions: 128,
             strict_ts_probe: true,
+            snapshot: crate::snapshot::SnapshotCfg::default(),
+            snapshot_enabled: Arc::new(AtomicBool::new(false)),
         }
     }
 }
@@ -679,7 +687,7 @@ pub struct PsiCache {
 
 impl PsiCache {
     /// Record any PAT/PMT inside one forwarded frame (RTP-stripped TS).
-    fn observe(&mut self, payload: &[u8]) {
+    pub fn observe(&mut self, payload: &[u8]) {
         let mut off = 0usize;
         while off + TS_PACKET_SIZE <= payload.len() {
             let pkt = &payload[off..off + TS_PACKET_SIZE];
@@ -699,7 +707,7 @@ impl PsiCache {
 
     /// PAT + PMT ready to be written, with continuity counters advanced past
     /// what the client has already seen.
-    fn injection(&self) -> Vec<Vec<u8>> {
+    pub fn injection(&self) -> Vec<Vec<u8>> {
         let mut out = Vec::new();
         for cached in [&self.pat, &self.pmt].into_iter().flatten() {
             let (pkt, cc) = cached;
@@ -734,6 +742,86 @@ fn pat_pmt_pid(pkt: &[u8]) -> Option<u16> {
         p += 4;
     }
     None
+}
+
+/// Per-channel "newest I-frame + the frames after it", for the snapshot feature.
+///
+/// A player asking for a preview of a channel that is **already playing** should
+/// neither wait for the next IDR nor make the engine pull a second copy of the
+/// stream: the rx thread already has every frame, so it keeps the newest
+/// random-access frame (plus the last PAT/PMT for program context) in a small
+/// bounded buffer, and the snapshot path decodes straight from it. With
+/// `cap == 0` (feature off) [`GopCache::feed`] returns after one compare.
+///
+/// Only the **head** is meaningful: once the buffer is full the newest frames are
+/// dropped, never the IDR at the front, because a decoder can produce the first
+/// picture from the IDR alone. The default budget (2 MB) comfortably covers a
+/// 1080p IDR; a budget below the IDR size simply produces no usable blob and the
+/// snapshot path falls through to the next source.
+#[derive(Debug, Default)]
+pub struct GopCache {
+    /// Last PAT/PMT seen (given to the decoder in front of the IDR).
+    psi: PsiCache,
+    /// TS payload from the newest IDR onwards.
+    gop: Vec<u8>,
+    /// Hard cap for `gop` (`0` = cache disabled).
+    cap: usize,
+    /// Whether `gop` currently starts at a random-access frame.
+    have_idr: bool,
+}
+
+impl GopCache {
+    /// New cache with a byte budget (`0` disables it).
+    pub fn new(cap: usize) -> Self {
+        Self {
+            cap,
+            ..Self::default()
+        }
+    }
+
+    /// Feed one forwarded frame (RTP-stripped, 188-aligned TS payload).
+    pub fn feed(&mut self, frame: &[u8]) {
+        if self.cap == 0 {
+            return;
+        }
+        self.psi.observe(frame);
+        if has_random_access(frame) {
+            self.gop.clear();
+            self.gop.extend_from_slice(frame);
+            self.have_idr = true;
+            return;
+        }
+        if !self.have_idr {
+            return; // mid-GOP frames of the previous GOP are not decodable
+        }
+        if self.gop.len() + frame.len() > self.cap {
+            return; // keep the head (the IDR); newer frames are the disposable end
+        }
+        self.gop.extend_from_slice(frame);
+    }
+
+    /// The decodable window (PAT/PMT + newest IDR + following frames), if any.
+    pub fn blob(&self) -> Option<Vec<u8>> {
+        if !self.have_idr || self.gop.is_empty() {
+            return None;
+        }
+        let mut out = Vec::with_capacity(self.gop.len() + 512);
+        for pkt in self.psi.injection() {
+            out.extend_from_slice(&pkt);
+        }
+        out.extend_from_slice(&self.gop);
+        Some(out)
+    }
+
+    /// Bytes currently buffered (diagnostics).
+    pub fn len(&self) -> usize {
+        self.gop.len()
+    }
+
+    /// True when there is nothing decodable buffered.
+    pub fn is_empty(&self) -> bool {
+        !self.have_idr || self.gop.is_empty()
+    }
 }
 
 /// Rendezvous between an FCC unicast burst and the multicast it hands over to.
@@ -1319,6 +1407,8 @@ struct ChannelState {
     /// FCC burst byte counters (see [`FccTraffic`]) — shared with the front
     /// server's burst loop through [`ChannelRegistry::fcc_traffic`].
     fcc: Arc<FccTraffic>,
+    /// Snapshot source: the newest I-frame of this channel (see [`GopCache`]).
+    gop: GopCache,
 }
 
 struct Subscriber {
@@ -1710,6 +1800,9 @@ pub struct ChannelRegistry {
     /// Orphan channels whose join the rx thread released itself (diagnostics;
     /// see [`RegistrySnapshot::orphans_reaped_total`]).
     orphans_reaped_total: AtomicU64,
+    /// Live snapshot engine: JPEG cache, decoder concurrency and counters.
+    /// Shared with the web API (`/api/diag`, settings page toggle).
+    snapshot_hub: Arc<crate::snapshot::SnapshotHub>,
 }
 
 /// A client's handle on a channel.
@@ -1975,6 +2068,7 @@ impl ChannelRegistry {
         let leave_delay_ms = Arc::new(AtomicU64::new(
             cfg.leave_delay.as_millis() as u64,
         ));
+        let snapshot_hub = crate::snapshot::SnapshotHub::new(cfg.snapshot.clone());
         Self {
             channels: Mutex::new(HashMap::new()),
             fcc_pending: Mutex::new(HashMap::new()),
@@ -1986,6 +2080,7 @@ impl ChannelRegistry {
             join_refreshes_total: AtomicU64::new(0),
             join_refresh_failures: AtomicU64::new(0),
             orphans_reaped_total: AtomicU64::new(0),
+            snapshot_hub,
         }
     }
 
@@ -2000,6 +2095,46 @@ impl ChannelRegistry {
     /// Current effective IGMP leave delay (ms).
     pub fn leave_delay_ms(&self) -> u64 {
         self.leave_delay_ms.load(Ordering::Relaxed)
+    }
+
+    /// The snapshot engine (counters, live switch, JPEG cache).
+    pub fn snapshot_hub(&self) -> &Arc<crate::snapshot::SnapshotHub> {
+        &self.snapshot_hub
+    }
+
+    /// Is the channel-snapshot feature on right now?
+    pub fn snapshot_enabled(&self) -> bool {
+        self.snapshot_hub.enabled()
+    }
+
+    /// Apply the settings page's snapshot master switch **live** (shared with
+    /// every channel through [`ChannelCfg::snapshot_enabled`]).
+    pub fn set_snapshot_enabled(&self, on: bool) {
+        self.cfg.snapshot_enabled.store(on, Ordering::Release);
+        self.snapshot_hub.set_enabled(on);
+    }
+
+    /// Apply the whole snapshot configuration live (decoder path, arguments,
+    /// timeout, cache TTL, concurrency and the switch take effect on the next
+    /// snapshot; `gop_cache_kb` sizes channels created afterwards).
+    pub fn set_snapshot_cfg(&self, cfg: crate::snapshot::SnapshotCfg) {
+        self.cfg
+            .snapshot_enabled
+            .store(cfg.enabled, Ordering::Release);
+        self.snapshot_hub.set_cfg(cfg);
+    }
+
+    /// The newest decodable window (PAT/PMT + newest IDR + following frames) of
+    /// an **active** channel — snapshot source 1, which costs no extra uplink.
+    /// `None` when nobody is watching the group or no IDR was seen yet.
+    pub fn snapshot_blob(&self, key: &ChannelKey) -> Option<Vec<u8>> {
+        let ch = self.channels.lock().unwrap().get(key).cloned();
+        ch.and_then(|c| c.state.lock().unwrap().gop.blob())
+    }
+
+    /// Snapshot counters for `/api/diag`.
+    pub fn snapshot_stats(&self) -> crate::snapshot::SnapshotStats {
+        self.snapshot_hub.stats()
     }
 
     /// Record the FCC phase of a channel for `/status` (diagnostics only; the
@@ -3302,6 +3437,12 @@ fn channel_rx_loop_inner(channel: &Arc<Channel>) {
                 let now = std::time::Instant::now();
                 // Diagnostics: expose the observed mode and running counters.
                 st.mode = mode;
+                // Snapshot source: cache this channel's newest I-frame once per
+                // frame (not once per subscriber), and only while the feature is
+                // switched on — one relaxed load when it is off.
+                if channel.cfg.snapshot_enabled.load(Ordering::Relaxed) {
+                    st.gop.feed(frame);
+                }
                 st.packets_total = st.packets_total.saturating_add(1);
                 st.bytes_total = st.bytes_total.saturating_add(frame.len() as u64);
                 st.mode_switches_total = st.mode_switches_total.saturating_add(mode_switches);
@@ -4030,6 +4171,7 @@ impl Channel {
         leave_delay_ms: Arc<AtomicU64>,
         registry: Weak<ChannelRegistry>,
     ) -> Self {
+        let gop_cap = cfg.snapshot.gop_cap_bytes();
         Self {
             key,
             cfg,
@@ -4057,6 +4199,7 @@ impl Channel {
                 stream_kbps: 0,
                 fcc_phase: 0,
                 fcc: Arc::new(FccTraffic::default()),
+                gop: GopCache::new(gop_cap),
             }),
             state_cond: Condvar::new(),
             stop: AtomicBool::new(false),
@@ -4434,7 +4577,68 @@ mod tests {
             stream_kbps: 0,
             fcc_phase: 0,
             fcc: Arc::new(FccTraffic::default()),
+            gop: GopCache::default(),
         }
+    }
+
+    /// The snapshot I-frame cache: opens at a random-access frame, keeps the head
+    /// when the budget is spent, and hands the decoder the PSI it needs in front.
+    #[test]
+    fn gop_cache_keeps_the_newest_iframe_and_prepends_psi() {
+        fn frame(pid: u16, ra: bool, packets: usize) -> Vec<u8> {
+            let mut v = vec![0u8; TS_PACKET_SIZE * packets];
+            for p in v.chunks_exact_mut(TS_PACKET_SIZE) {
+                p[0] = 0x47;
+                p[1] = 0x40 | ((pid >> 8) as u8 & 0x1F); // PUSI + PID high bits
+                p[2] = (pid & 0xFF) as u8;
+                if ra {
+                    p[3] = 0x30; // adaptation field + payload
+                    p[4] = 1; // adaptation_field_length
+                    p[5] = 0x40; // random_access_indicator
+                } else {
+                    p[3] = 0x10; // payload only
+                }
+            }
+            v
+        }
+        // A PAT: PID 0 + section start, i.e. exactly what a decoder needs to find
+        // the program map before the IDR.
+        let mut pat = vec![0u8; TS_PACKET_SIZE];
+        pat[0] = 0x47;
+        pat[1] = 0x40;
+        pat[2] = 0x00;
+        pat[3] = 0x10;
+        pat[4] = 0x00; // pointer_field
+        pat[5] = 0x00; // table_id = PAT
+
+        let mut c = GopCache::new(4 * TS_PACKET_SIZE);
+        // Mid-GOP frames before any IDR are not decodable: nothing is buffered.
+        c.feed(&frame(0x100, false, 2));
+        assert!(c.is_empty() && c.blob().is_none());
+        // The IDR opens the window…
+        c.feed(&frame(0x100, true, 1));
+        assert_eq!(c.len(), TS_PACKET_SIZE);
+        // …following frames join it…
+        c.feed(&frame(0x100, false, 2));
+        assert_eq!(c.len(), 3 * TS_PACKET_SIZE);
+        // …until the budget is spent: the head (the IDR) is kept, the tail dropped.
+        c.feed(&frame(0x100, false, 2));
+        assert_eq!(c.len(), 3 * TS_PACKET_SIZE);
+        // A newer IDR replaces the window.
+        c.feed(&frame(0x100, true, 1));
+        assert_eq!(c.len(), TS_PACKET_SIZE);
+        // PSI is prepended (continuity counter advanced).
+        let mut with_psi = GopCache::new(8 * TS_PACKET_SIZE);
+        with_psi.feed(&pat);
+        with_psi.feed(&frame(0x100, true, 1));
+        let blob = with_psi.blob().expect("a decodable window");
+        assert_eq!(blob.len(), 2 * TS_PACKET_SIZE);
+        assert_eq!(blob[0], 0x47);
+        assert_eq!(blob[5], 0x00, "the injected packet is the PAT");
+        // A disabled cache stays empty and costs nothing.
+        let mut off = GopCache::new(0);
+        off.feed(&frame(0x100, true, 1));
+        assert!(off.is_empty() && off.blob().is_none());
     }
 
     #[test]

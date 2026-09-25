@@ -86,6 +86,8 @@
       .catch(function () { $("netEffective").textContent = "无法获取当前生效值"; });
     // Server/network structured editor seed (from the on-disk file).
     loadNetFields();
+    // Channel snapshot ([snapshot]) editor seed.
+    loadSnapFields();
     // Host interface list for the multicast-interface picker.
     loadNetIfaces();
     // Config file management panel data.

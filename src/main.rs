@@ -370,6 +370,7 @@ async fn run_server(
         max_channels,
         max_subscriptions,
         strict_ts_probe: net.strict_ts_probe,
+        snapshot: settings.snapshot.to_snapshot_cfg(),
     };
     if !net.strict_ts_probe {
         info!("strict_ts_probe disabled: stream mode is decided by the first datagram only");

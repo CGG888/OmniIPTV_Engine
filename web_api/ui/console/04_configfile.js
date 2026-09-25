@@ -119,6 +119,7 @@
   $("wdSave").addEventListener("click", saveWatchdog);
   $("fbSave").addEventListener("click", saveFailover);
   $("netSave").addEventListener("click", saveNetFields);
+  $("snapSave").addEventListener("click", saveSnapFields);
   $("logLevel").addEventListener("change", function () {
     saveLogLevel(this.value);
   });

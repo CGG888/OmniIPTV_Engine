@@ -103,6 +103,37 @@ strict_ts_probe = true
 # max_channels = 256       # each channel: 1 UDP fd + 1 rx thread
 # max_subscriptions = 1024 # each subscription: 1 TCP fd + a 2-fd pipe
 
+# 频道快照（播放器预览图；[snapshot]）—— **默认关闭**
+# 协议与 rtp2httpd 兼容：播放器在**同一个播放地址**上带 `X-Request-Snapshot: 1`
+# （或 `Accept: image/jpeg`，或 `?snapshot=1`）请求时，引擎回答一张 `image/jpeg`
+# 预览图；**任何失败都回落到正常播放流**（播放器就是按 Content-Type 判断是否自己截帧）。
+# 解码必须靠**外部 ffmpeg**（引擎不内置解码器；OpenWrt 官方源的 ffmpeg 被剥掉了
+# h264/hevc，请指向静态版或带硬解的版本）。取帧优先级 `prefer = auto`：
+# **正在播放的频道直接复用**（零额外上行、最快）→ 否则走运营商 FCC 单播突发
+# （突发从 I 帧开始，约 0.3s）→ 都没有才 join 组播等下一个 I 帧（≤1s）。
+# 速度由设备决定：x86 / 带硬解最快；低性能小机器上软解 1080p 会明显偏慢（属预期）。
+# 生效时机：经控制台「设置 → 视频快照」保存后**即时生效**；仅 gop_cache_kb 对
+# 已存在的频道要重启后才生效。
+[snapshot]
+# 总开关（默认 false = 关闭）
+enabled = false
+# 解码器可执行文件（默认从 PATH 找 ffmpeg）
+ffmpeg_path = "ffmpeg"
+# 附加参数，插在 -i 之前（全局参数位置）；常用 -hwaccel none|auto|vaapi|qsv|v4l2m2m
+ffmpeg_args = "-hwaccel none"
+# 单张快照的总预算（毫秒，200..30000）：到点即杀 ffmpeg 并回落播放流
+timeout_ms = 2000
+# 结果缓存 TTL（毫秒，0 = 不缓存）；频道列表批量取图时靠它避免反复解码
+cache_ttl_ms = 10000
+# 同时最多几个解码进程（1..16；硬解并发上限通常比 CPU 更紧）
+max_concurrent = 2
+# 输出缩放宽度（0 = 原分辨率）；缩略图建议 480，越小解码/编码越快
+max_width = 0
+# 取帧优先级：auto（活跃频道 → FCC → 组播）/ channel（只复用活跃频道）/ fcc（只用运营商单播）
+prefer = "auto"
+# 每个活跃频道的 I 帧缓存上限（KB，0 = 关闭）；越大越能覆盖大 I 帧
+gop_cache_kb = 2048
+
 # 上游请求头（播放转发 /http/* 与 /rtsp/*；需重启生效）
 # HTTP 路径默认**全量透传**播放器自己的请求头（User-Agent / Referer / Cookie /
 # Authorization / Range …），只丢弃会破坏转发的头（Host、逐跳头 Connection/TE、

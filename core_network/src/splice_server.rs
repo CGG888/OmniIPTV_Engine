@@ -23,6 +23,7 @@ use std::io::{self, Read, Write};
 use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4, TcpListener, TcpStream};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::ptr;
+use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
@@ -34,6 +35,7 @@ use crate::channel::{
 use crate::fcc;
 use crate::iface;
 use crate::policy::{Admission, SourceAddr, SourcePolicy};
+use crate::snapshot::{self, SnapshotCfg};
 
 /// Configuration handed to the front server at startup.
 #[derive(Debug, Clone)]
@@ -62,6 +64,10 @@ pub struct FrontServerConfig {
     /// first datagrams contradict the initial guess, and drop datagrams that do
     /// not look like MPEG-TS instead of splicing them into the client stream.
     pub strict_ts_probe: bool,
+    /// Channel-snapshot tunables (`[snapshot]`). The feature is **off** by
+    /// default; when on, the front server answers `X-Request-Snapshot: 1` /
+    /// `Accept: image/jpeg` / `?snapshot=1` on the stream URL with a JPEG.
+    pub snapshot: SnapshotCfg,
 }
 
 /// Start the front server on a background thread. Blocks forever on accept.
@@ -84,6 +90,8 @@ pub fn start_front_server(
         max_channels: cfg.max_channels,
         max_subscriptions: cfg.max_subscriptions,
         strict_ts_probe: cfg.strict_ts_probe,
+        snapshot: cfg.snapshot.clone(),
+        snapshot_enabled: Arc::new(AtomicBool::new(cfg.snapshot.enabled)),
     };
     let registry: Arc<ChannelRegistry> = Arc::new(ChannelRegistry::new(channel_cfg));
     let registry_handle = Arc::clone(&registry);
@@ -286,18 +294,28 @@ fn handle_client(
         let method = line.split_whitespace().next().unwrap_or("GET");
         if method.eq_ignore_ascii_case("HEAD") {
             info!("rtp HEAD probe {} (static metadata, no join)", addr_path);
-            let _ = client.write_all(
+            // Advertise snapshot support here too: a player may discover the
+            // feature before it ever asks for a picture.
+            let resp: &[u8] = if registry.snapshot_enabled() {
                 b"HTTP/1.1 200 OK\r\n\
                   Content-Type: video/mp2t\r\n\
                   Cache-Control: no-cache\r\n\
                   Content-Length: 0\r\n\
-                  Connection: close\r\n\r\n",
-            );
+                  X-Snapshot: supported\r\n\
+                  Connection: close\r\n\r\n"
+            } else {
+                b"HTTP/1.1 200 OK\r\n\
+                  Content-Type: video/mp2t\r\n\
+                  Cache-Control: no-cache\r\n\
+                  Content-Length: 0\r\n\
+                  Connection: close\r\n\r\n"
+            };
+            let _ = client.write_all(resp);
             return Ok(());
         }
 
         return handle_rtp_subscribe(
-            client, addr_path, query, miface, fcc_iface, registry, policy,
+            client, &head, addr_path, query, miface, fcc_iface, registry, policy,
         );
     }
 
@@ -338,6 +356,10 @@ fn handle_client(
 /// response, then splice the private pipe ->TCP until the client leaves.
 fn handle_rtp_subscribe(
     mut client: TcpStream,
+    // The full request head: the snapshot protocol is triggered by request
+    // headers (`X-Request-Snapshot` / `Accept`), and it has to be decided before
+    // any part of the media response is written.
+    head: &[u8],
     addr_path: &str,
     query: Option<&str>,
     miface: Option<String>,
@@ -430,6 +452,44 @@ fn handle_rtp_subscribe(
         }
     }
 
+    // --- Channel snapshot (rtp2httpd-compatible player protocol) -------------
+    // A player asks for a preview image on the very URL it plays and decides
+    // what it got from the response `Content-Type`. Nothing is written unless a
+    // JPEG is in hand: **every** failure falls through to the media stream
+    // below, which is what players rely on (they send the header unconditionally).
+    if registry.snapshot_enabled() && snapshot::wants_snapshot(head, query) {
+        let iface = fcc_iface
+            .clone()
+            .or_else(|| key.interface.clone())
+            .filter(|s| !s.trim().is_empty());
+        let started = Instant::now();
+        match registry.snapshot_hub().snapshot(
+            &registry,
+            &key,
+            peer_addr,
+            parse_fcc(query),
+            iface.as_deref(),
+        ) {
+            Ok(jpeg) => {
+                info!(
+                    "snapshot {}:{} → {} B JPEG in {} ms (peer {})",
+                    multicast_ip,
+                    port,
+                    jpeg.len(),
+                    started.elapsed().as_millis(),
+                    peer
+                );
+                let _ = client.write_all(&snapshot::jpeg_response(&jpeg));
+                let _ = client.flush();
+                return Ok(());
+            }
+            Err(e) => info!(
+                "snapshot {}:{} unavailable ({}), falling back to the media stream (peer {})",
+                multicast_ip, port, e, peer
+            ),
+        }
+    }
+
     // --- Order: FCC first, multicast after ----------------------------------
     // The player's URL is the multicast one, but the picture must come from the
     // operator's unicast burst first (it starts at an I-frame, so the viewer gets
@@ -471,18 +531,27 @@ fn handle_rtp_subscribe(
     // reported errors on otherwise healthy /rtp streams). The raw TS keeps
     // flowing until teardown closes the socket, which curl/VLC still read as
     // a normal endless stream.
-    let headers = b"HTTP/1.1 200 OK\r\n\
+    //
+    // While the snapshot feature is on, the media response also advertises it
+    // (`X-Snapshot: supported`) so a player can discover support without paying
+    // for a picture request that this server would refuse.
+    let mut headers: Vec<u8> = b"HTTP/1.1 200 OK\r\n\
                    Content-Type: video/mp2t\r\n\
                    Cache-Control: no-cache\r\n\
                    Connection: close\r\n\
-                   X-Forwarded-By: OmniIPTV-Engine/1.0\r\n\r\n";
+                   X-Forwarded-By: OmniIPTV-Engine/1.0\r\n"
+        .to_vec();
+    if registry.snapshot_enabled() {
+        headers.extend_from_slice(snapshot::SUPPORTED_HEADER.as_bytes());
+    }
+    headers.extend_from_slice(b"\r\n");
 
     // With `?fcc=` the response has to go out before the burst starts. Without
     // it the historical order is kept (join first) so a rejected join can still
     // answer 503 instead of a bare disconnect.
     let mut fcc_session: Option<fcc::Session> = None;
     if fcc_server.is_some() {
-        client.write_all(headers)?;
+        client.write_all(&headers)?;
         let _ = client.flush();
     }
 
@@ -579,7 +648,7 @@ fn handle_rtp_subscribe(
     };
 
     if fcc_server.is_none() {
-        client.write_all(headers)?;
+        client.write_all(&headers)?;
         let _ = client.flush();
     }
 

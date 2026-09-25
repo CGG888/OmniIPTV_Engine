@@ -19,6 +19,7 @@ pub mod stream_server;
 pub mod policy;
 pub mod iface;
 pub mod fcc;
+pub mod snapshot;
 
 pub use error::{Error, Result};
 pub use config::{Config, MulticastConfig};
@@ -29,6 +30,7 @@ pub use channel::{
     ChannelTraffic, FccTraffic,
 };
 pub use capacity::{derive_channel_caps, raise_nofile, resolved_channel_caps};
+pub use snapshot::{Prefer, SnapshotCfg, SnapshotHub, SnapshotStats};
 pub use iface::{ipv4_of, pin_socket, Pin};
 pub use policy::{
     parse_multicast_addr, prefer_source, prefer_source_in, same_source, same_source_in,
