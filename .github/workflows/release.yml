@@ -16,14 +16,26 @@
 # 技术方案：cargo-zigbuild (zig 作为交叉链接器) + rustup musl 目标，
 #   产物为纯静态二进制（statically linked），OpenWrt 上无需任何依赖。
 #
-# Runner（2026-09-18 起）：全部 job 跑在自托管 `debian-170`
-#   （标签 self-hosted, linux, x64, omni-170；标签匹配大小写不敏感）。三点注意：
-#   - **单台 runner 一次只跑一个 job** ⇒ resolve → build(矩阵) → bloat → release
-#     会串行执行，整体墙钟时间比托管 runner 的并行更长；
-#   - bloat job 需要 musl 交叉编译器：在 debian-170 上已按 root 预装
-#     （`apt-get install -y musl-tools` + `ln -sf "$(command -v musl-gcc)" /usr/local/bin/x86_64-linux-musl-gcc`），
-#     因此自托管上该步骤**不需要 sudo**；托管 runner 上仍会经 sudo 兜底；
-#   - 要切回托管：把各 job 的 runs-on 改回 `ubuntu-latest`（自托管离线时 job 只会排队，不会回落）。
+# 发布产物通道（2026-10-03 重写）：**不再依赖 Actions artifact 存储**
+#   run 36146951550（v0.1.4 之后的手动 dispatch）三个 job 同时失败于
+#   `Failed to CreateArtifact: Artifact storage quota has been hit`：私有库免费额度
+#   只有 500 MB，而仓库里已堆了 268 个 artifact / 1064.9 MiB（旧包默认保留 90 天）
+#   ⇒ `actions/upload-artifact` 失败 ⇒ build job 变红 ⇒ release job 被 skip
+#   ⇒ **tag 发版永远发不出去**（编译其实早就成功了）。
+#   现在：resolve 先建好 draft release → 各 build job 把 tar.gz 直接 POST 成
+#   **Release 资产**（Release 资产不占 Actions 存储配额）→ release job 汇总校验和并
+#   PATCH 发布。artifact 只留一份 `retention-days: 1` 的调试副本，且失败不再影响结论。
+#
+# Runner（2026-10-03 起）：全部 job 跑 **GitHub 官方托管 runner**（`ubuntu-latest`）。
+#   在此之前跑的是自托管 `debian-170`（标签 self-hosted, linux, x64, omni-170）。
+#   换回官方 runner 的三个实际影响：
+#   - **job 之间真正并行**（build 矩阵 / build-mipsel / bloat 各占一台 VM），
+#     resolve → build → release 的总墙钟时间比单台自托管串行时短；
+#   - 每台 VM 都是全新的：不再有 debian-170 上预装的 musl 工具链与 OpenWrt SDK 缓存 ——
+#     bloat 的 `x86_64-linux-musl-gcc` 走 apt 兜底（托管 runner 有免密 sudo），
+#     mipsel 的 OpenWrt SDK 每次运行重新下载（镜像顺序已改成官方源优先）；
+#   - 网络是 Azure 出口：直连 github.com / static.rust-lang.org / downloads.openwrt.org，
+#     所以原先为自托管加的 **LAN 镜像 checkout** 与 **rsproxy 镜像**都已移除。
 #
 # 为什么没有 mips/mipsel/mips64：
 #   Rust stable 已不再为 MIPS 目标分发预编译 std（rustup target add
@@ -71,12 +83,9 @@ concurrency:
 env:
   CARGO_TERM_COLOR: always
   RUST_BACKTRACE: '1'
-  # 自托管 runner 到官方 dist 源不稳定：实测 dtolnay/rust-toolchain 下载
-  # https://static.rust-lang.org/dist/channel-rust-1.98.1.toml.sha256 失败 ⇒
-  # amd64 / bloat 两个 job 的「Install Rust」整步失败（run 35291109096）。
-  # 让 rustup 走 rsproxy 镜像（与 Gitea 镜像仓库同一个源，实测可用）。
-  RUSTUP_DIST_SERVER: https://rsproxy.cn
-  RUSTUP_UPDATE_ROOT: https://rsproxy.cn/rustup
+  # 2026-10-03：官方托管 runner 到 static.rust-lang.org 通畅，原先为自托管加的
+  # rsproxy 镜像（RUSTUP_DIST_SERVER / RUSTUP_UPDATE_ROOT）已移除 —— 走官方源，
+  # 少一个第三方依赖点，也避免托管 runner 上绕道国内镜像反而更慢。
 
   # Binary size budget in bytes. The gate below fails the run when exceeded.
   # Baseline measured 2026-09-10 (commit 96ee5c9e): 10,748,456 B = 10.251 MiB.
@@ -93,14 +102,15 @@ jobs:
   # -------------------------------------------------------------------------
   resolve:
     name: Resolve matrix
-    runs-on: [self-hosted, linux, x64, omni-170]
+    runs-on: ubuntu-latest
     outputs:
       matrix: ${{ steps.select.outputs.matrix }}
       version: ${{ steps.select.outputs.version }}
       release: ${{ steps.select.outputs.release }}
+      release_id: ${{ steps.draft.outputs.release_id }}
     steps:
-      # 自报家门（与 ci.yml 同一行）：两个自托管 runner 共用同一组标签，
-      # 任务落到哪一台由调度决定；出问题时这一屏就能看出是哪台、缺什么工具。
+      # 自报家门（与 ci.yml 同一风格）：托管 runner 每次都是全新一台 VM，
+      # 这一屏能看出落到什么镜像、工具链是否就绪，出问题时不用靠猜。
       - name: Runner identity
         run: |
           echo "runner name : ${RUNNER_NAME:-?}"
@@ -121,125 +131,18 @@ jobs:
           echo "musl shim   : $(command -v x86_64-linux-musl-gcc || echo MISSING)"
           echo "sdk cache   : $(ls -d "$RUNNER_TOOL_CACHE"/openwrt-sdk/*/ 2>/dev/null | head -n1 || echo MISSING)"
 
-      - name: Checkout (LAN mirror -> API tarball -> github.com git)
-        env:
-          GH_TOKEN: ${{ github.token }}
-          REF_NAME: ${{ github.ref_name }}
-          SHA: ${{ github.sha }}
+      # 2026-10-03：本 job 改用 GitHub 官方托管 runner（ubuntu-latest）。官方 runner
+      # 直连 github.com，自托管时代那套「LAN Gitea 镜像 → LAN archive → API tarball →
+      # github git」四级兜底（git.mtoo.vip 在托管 runner 上不可达）不再需要。
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      # 版本串（`<pkg>-g<sha>`）与产物命名都要这个 sha。托管 runner 上有 .git，
+      # 但仍显式导出，保持下游（Select targets / 版本串）逐字不变。
+      - name: Export the source SHA
         run: |
-          set -eu
-          # 自托管 runner 的三条网络现实（每条都有 run 记录）：
-          #   ① 到 github.com:443 的 **git 协议**（git-upload-pack）时通时断
-          #      （run 35323376839：一次失败要等 130s × 3 ≈ 7.5 分钟，整个 run 直接死掉，
-          #       而前一轮同样的 checkout 又是好的）；
-          #   ② LAN Gitea 镜像是**拉镜像**、会滞后 —— 旧写法要求镜像 HEAD 逐字符等于本次
-          #      SHA，于是**刚推的 commit 必然拿不到**（run 35494791288，2026-09-20 手动
-          #      dispatch：镜像未同步 + github git fetch 连撞 5 次 ⇒
-          #      `could not check out … from the mirror or github.com`，release 直接失败）；
-          #   ③ **api.github.com / codeload（HTTPS 下载）一直是通的** —— runner 每次取
-          #      workflow 定义与 action 包走的就是这条路。
-          # 所以改成四级兜底：LAN 镜像 git（快）→ **LAN Gitea archive tarball**（同一条
-          # LAN、不走 git 协议、不用凭据）→ GitHub API tarball（HTTPS 下载，流式不落盘）
-          # → github git（5 次重试）。
-          # 2026-09-20 实测补充（run 35498440974 / 35500346703）：mipsel job 在
-          # ① 镜像 by-sha 被拒（`not our ref`，预期）+ ② 旧的 `curl -o /tmp/...` 写盘
-          # 失败（`curl: (23)`）之后落到 ③ github git 连撞 5 次 —— 现在 ② 换成 LAN
-          # archive、③ 换成流式解包，并把各级失败原因（含剩余磁盘）打进日志。
-          MIRROR='https://git.mtoo.vip:8443/xiaoxiaoxi/OmniIPTV_Engine.git'
-          MIRROR_HTTP='https://git.mtoo.vip:8443/xiaoxiaoxi/OmniIPTV_Engine'
-          UPSTREAM="https://github.com/${{ github.repository }}.git"
-          ARCHIVE="$MIRROR_HTTP/archive/$SHA.tar.gz"
-          TARBALL="https://api.github.com/repos/${{ github.repository }}/tarball/$SHA"
-          git config --global http.lowSpeedLimit 1000
-          git config --global http.lowSpeedTime 30
-
-          # 版本串（`<pkg>-g<sha>`）与产物命名都要这个 sha；tarball 路径下没有 .git，
-          # 所以三条路径都显式导出，后续步骤优先用它（见 Select targets 一步）。
-          export OMNI_SRC_SHA="$SHA"
-          export OMNI_SRC_SHORT="${SHA:0:7}"
-          echo "OMNI_SRC_SHA=$OMNI_SRC_SHA"     >> "$GITHUB_ENV"
-          echo "OMNI_SRC_SHORT=$OMNI_SRC_SHORT" >> "$GITHUB_ENV"
-
-          clean_ws() { find . -mindepth 1 -maxdepth 1 -exec rm -rf {} + 2>/dev/null || true; }
-
-          # ① 局域网 Gitea 镜像：tip 就是本次 commit 时最快；不是就按 sha 取对象
-          #    （镜像已同步但领先/落后时同样可用）。服务端拒绝 unadvertised object
-          #    是**预期**结果（镜像是拉镜像、可能还没同步到本次 commit）—— stderr
-          #    已经静音，别让一行 `upload-pack: not our ref` 看着像故障。
-          clone_mirror() {
-            clean_ws
-            if git clone -q --depth 1 --branch "$REF_NAME" "$MIRROR" . 2>/dev/null \
-               && [ "$(git rev-parse HEAD)" = "$SHA" ]; then
-              return 0
-            fi
-            clean_ws
-            git init -q .
-            git remote add origin "$MIRROR"
-            git fetch -q --depth 1 origin "$SHA" 2>/dev/null || return 1
-            git checkout -q FETCH_HEAD
-          }
-          # ② 局域网 Gitea 的 **archive tarball**（同一条 LAN、不走 git 协议、不需要
-          #    凭据）：镜像一旦同步到该 commit 就能取到，比走公网快得多。
-          fetch_lan_archive() {
-            clean_ws
-            if ! ( set -o pipefail
-                   curl -fsSL --retry 2 --connect-timeout 10 --max-time 300 \
-                     "$ARCHIVE" | tar -xz --strip-components=1 -C . ); then
-              return 1
-            fi
-            [ -f Cargo.toml ]
-          }
-          # ③ GitHub API tarball：**不依赖 git 协议**（api.github.com → codeload 的
-          #    HTTPS 下载，与 runner 取 action 包同一条路）。**流式解包、不落 tarball**：
-          #    run 35498440974/35500346703 的 mipsel job 正是在这一级以
-          #    `curl: (23) Failure writing output to destination`（写盘失败）退出的 ——
-          #    少写一份临时文件就少一个失败点，且半截文件不会被误当成功。
-          #    代价是没有 .git —— 由 OMNI_SRC_* 补上版本信息。
-          fetch_tarball() {
-            clean_ws
-            if ! ( set -o pipefail
-                   curl -fsSL --retry 3 --connect-timeout 20 --max-time 300 \
-                     -H "Authorization: Bearer $GH_TOKEN" \
-                     -H "Accept: application/vnd.github+json" \
-                     "$TARBALL" | tar -xz --strip-components=1 -C . ); then
-              echo "::warning::API tarball tier failed (free space here: $(df -Pk . | awk 'NR==2 {print $4}') kB)"
-              return 1
-            fi
-            [ -f Cargo.toml ]
-          }
-          # ④ github.com 的 git fetch（历史路径，保留 5 次重试 + 低速超时）。
-          fetch_upstream() {
-            clean_ws
-            git init -q .
-            git remote add origin "$UPSTREAM"
-            i=1
-            while [ "$i" -le 5 ]; do
-              if git -c "http.extraheader=AUTHORIZATION: bearer $GH_TOKEN" \
-                   fetch -q --depth 1 origin "$SHA"; then
-                git checkout -q FETCH_HEAD
-                return 0
-              fi
-              echo "::warning::github.com fetch attempt $i failed - retrying in 10s"
-              if [ "$i" -lt 5 ]; then sleep 10; fi
-              i=$((i + 1))
-            done
-            return 1
-          }
-
-          if clone_mirror; then
-            echo "checked out from the LAN mirror: $(git rev-parse --short HEAD)"
-          elif fetch_lan_archive; then
-            echo "checked out from the LAN Gitea archive: $OMNI_SRC_SHORT (no .git; sha via OMNI_SRC_SHA)"
-          elif fetch_tarball; then
-            echo "checked out from the API tarball: $OMNI_SRC_SHORT (no .git; sha via OMNI_SRC_SHA)"
-          elif fetch_upstream; then
-            echo "checked out from github.com: $(git rev-parse --short HEAD)"
-          else
-            echo "::error::could not check out $SHA from the LAN mirror, the LAN archive, the API tarball or github.com"
-            echo "::error::workspace $(pwd) has $(df -Pk . | awk 'NR==2 {print $4}') kB free"
-            exit 1
-          fi
-          git log --oneline -1 2>/dev/null || echo "(tarball checkout: no git history)"
+          echo "OMNI_SRC_SHA=${{ github.sha }}"   >> "$GITHUB_ENV"
+          echo "OMNI_SRC_SHORT=${GITHUB_SHA:0:7}" >> "$GITHUB_ENV"
 
       - name: Select targets / version / release flag
         id: select
@@ -290,8 +193,9 @@ jobs:
             VER="${GITHUB_REF_NAME#v}"
             RELEASE="true"
           else
-            # 版本串取本次 commit 的短 sha：tarball 检出路径没有 .git，所以优先用
-            # 检出步骤导出的 OMNI_SRC_SHORT（三条路径都会导出，见上）。
+            # 版本串取本次 commit 的短 sha：优先用检出步骤导出的 OMNI_SRC_SHORT
+            # （tarball 时代没有 .git，才需要显式导出；现在用官方 checkout 有 .git，
+            #  末尾的 git rev-parse 兜底依旧保留）。
             VER="${PKG_VER:-dev}-g${OMNI_SRC_SHORT:-$(git rev-parse --short HEAD)}"
             RELEASE="false"
           fi
@@ -301,12 +205,50 @@ jobs:
           echo "version=$VER"     >> "$GITHUB_OUTPUT"
           echo "release=$RELEASE" >> "$GITHUB_OUTPUT"
 
+      # 发布通道第一步：为本次 tag 准备好 **draft release**，把 id 交给各 build job。
+      # 为什么放在 resolve：三个 job 要往同一个 Release 传资产，Release 只能建一次
+      #   （并发创建会得到多个同 tag 的 Release），所以由这里独占创建。
+      # 为什么用 draft：编译期间对外不可见，等 release job 校验完再 PATCH 发布。
+      # ⚠️ 两个实测结论（2026-10-03，本仓库现网）：
+      #   ① draft **按 tag 查不到**：`GET /releases/tags/<tag>` 对 draft 返回 404，
+      #      `GET /releases` 也不保证列出 ⇒ 只能靠 id 传递，不能靠"按 tag 找回来"；
+      #   ② 同一个 tag **允许存在多个 Release**（重复创建返回 201，不是 already_exists）
+      #      ⇒ 任何"查不到就新建"的收尾方式都会分裂资产。所以：
+      #      收尾**不用** softprops/action-gh-release（它按 tag 查，draft 必 404），
+      #      改为 release job 里直接 PATCH（见文件末尾）。
+      - name: Ensure draft release (tag builds only)
+        id: draft
+        if: steps.select.outputs.release == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+          SHA: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          API="https://api.github.com/repos/${{ github.repository }}"
+          AUTH=(-H "Authorization: Bearer $GH_TOKEN" -H "Accept: application/vnd.github+json")
+
+          # 已经**发布**过的 Release 按 tag 查得到 → 直接复用（重跑同一个 tag 时替换资产，
+          # 不会再造一个 Release）。draft 查不到，所以只有"复用已发布的"或"新建 draft"两种。
+          ID=$(curl -fsS "${AUTH[@]}" "$API/releases/tags/$TAG" 2>/dev/null \
+               | python3 -c 'import json,sys;print(json.load(sys.stdin).get("id",""))' 2>/dev/null || true)
+          if [ -n "$ID" ]; then
+            echo "reusing the published release for $TAG (id=$ID)"
+          else
+            ID=$(curl -fsS -X POST "${AUTH[@]}" -H "Content-Type: application/json" \
+                 --data-binary "{\"tag_name\":\"$TAG\",\"name\":\"$TAG\",\"draft\":true,\"target_commitish\":\"$SHA\"}" \
+                 "$API/releases" \
+                 | python3 -c 'import json,sys;print(json.load(sys.stdin)["id"])')
+            echo "created draft release $TAG (id=$ID)"
+          fi
+          echo "release_id=$ID" >> "$GITHUB_OUTPUT"
+
   # -------------------------------------------------------------------------
-  # build：按矩阵并行交叉编译，验证静态链接，打包 tar.gz 并上传 artifact
+  # build：按矩阵并行交叉编译，验证静态链接，打包 tar.gz 并直传 Release 资产
   # -------------------------------------------------------------------------
   build:
     name: build ${{ matrix.label }}
-    runs-on: [self-hosted, linux, x64, omni-170]
+    runs-on: ubuntu-latest
     needs: [resolve]
     if: ${{ needs.resolve.outputs.matrix != '[]' && needs.resolve.outputs.matrix != '' }}
     timeout-minutes: 180
@@ -318,8 +260,8 @@ jobs:
       TRIPLE: ${{ matrix.triple }}
       LABEL: ${{ matrix.label }}
     steps:
-      # 自报家门（与 ci.yml 同一行）：两个自托管 runner 共用同一组标签，
-      # 任务落到哪一台由调度决定；出问题时这一屏就能看出是哪台、缺什么工具。
+      # 自报家门（与 ci.yml 同一风格）：托管 runner 每次都是全新一台 VM，
+      # 这一屏能看出落到什么镜像、工具链是否就绪，出问题时不用靠猜。
       - name: Runner identity
         run: |
           echo "runner name : ${RUNNER_NAME:-?}"
@@ -340,125 +282,18 @@ jobs:
           echo "musl shim   : $(command -v x86_64-linux-musl-gcc || echo MISSING)"
           echo "sdk cache   : $(ls -d "$RUNNER_TOOL_CACHE"/openwrt-sdk/*/ 2>/dev/null | head -n1 || echo MISSING)"
 
-      - name: Checkout (LAN mirror -> API tarball -> github.com git)
-        env:
-          GH_TOKEN: ${{ github.token }}
-          REF_NAME: ${{ github.ref_name }}
-          SHA: ${{ github.sha }}
+      # 2026-10-03：本 job 改用 GitHub 官方托管 runner（ubuntu-latest）。官方 runner
+      # 直连 github.com，自托管时代那套「LAN Gitea 镜像 → LAN archive → API tarball →
+      # github git」四级兜底（git.mtoo.vip 在托管 runner 上不可达）不再需要。
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      # 版本串（`<pkg>-g<sha>`）与产物命名都要这个 sha。托管 runner 上有 .git，
+      # 但仍显式导出，保持下游（Select targets / 版本串）逐字不变。
+      - name: Export the source SHA
         run: |
-          set -eu
-          # 自托管 runner 的三条网络现实（每条都有 run 记录）：
-          #   ① 到 github.com:443 的 **git 协议**（git-upload-pack）时通时断
-          #      （run 35323376839：一次失败要等 130s × 3 ≈ 7.5 分钟，整个 run 直接死掉，
-          #       而前一轮同样的 checkout 又是好的）；
-          #   ② LAN Gitea 镜像是**拉镜像**、会滞后 —— 旧写法要求镜像 HEAD 逐字符等于本次
-          #      SHA，于是**刚推的 commit 必然拿不到**（run 35494791288，2026-09-20 手动
-          #      dispatch：镜像未同步 + github git fetch 连撞 5 次 ⇒
-          #      `could not check out … from the mirror or github.com`，release 直接失败）；
-          #   ③ **api.github.com / codeload（HTTPS 下载）一直是通的** —— runner 每次取
-          #      workflow 定义与 action 包走的就是这条路。
-          # 所以改成四级兜底：LAN 镜像 git（快）→ **LAN Gitea archive tarball**（同一条
-          # LAN、不走 git 协议、不用凭据）→ GitHub API tarball（HTTPS 下载，流式不落盘）
-          # → github git（5 次重试）。
-          # 2026-09-20 实测补充（run 35498440974 / 35500346703）：mipsel job 在
-          # ① 镜像 by-sha 被拒（`not our ref`，预期）+ ② 旧的 `curl -o /tmp/...` 写盘
-          # 失败（`curl: (23)`）之后落到 ③ github git 连撞 5 次 —— 现在 ② 换成 LAN
-          # archive、③ 换成流式解包，并把各级失败原因（含剩余磁盘）打进日志。
-          MIRROR='https://git.mtoo.vip:8443/xiaoxiaoxi/OmniIPTV_Engine.git'
-          MIRROR_HTTP='https://git.mtoo.vip:8443/xiaoxiaoxi/OmniIPTV_Engine'
-          UPSTREAM="https://github.com/${{ github.repository }}.git"
-          ARCHIVE="$MIRROR_HTTP/archive/$SHA.tar.gz"
-          TARBALL="https://api.github.com/repos/${{ github.repository }}/tarball/$SHA"
-          git config --global http.lowSpeedLimit 1000
-          git config --global http.lowSpeedTime 30
-
-          # 版本串（`<pkg>-g<sha>`）与产物命名都要这个 sha；tarball 路径下没有 .git，
-          # 所以三条路径都显式导出，后续步骤优先用它（见 Select targets 一步）。
-          export OMNI_SRC_SHA="$SHA"
-          export OMNI_SRC_SHORT="${SHA:0:7}"
-          echo "OMNI_SRC_SHA=$OMNI_SRC_SHA"     >> "$GITHUB_ENV"
-          echo "OMNI_SRC_SHORT=$OMNI_SRC_SHORT" >> "$GITHUB_ENV"
-
-          clean_ws() { find . -mindepth 1 -maxdepth 1 -exec rm -rf {} + 2>/dev/null || true; }
-
-          # ① 局域网 Gitea 镜像：tip 就是本次 commit 时最快；不是就按 sha 取对象
-          #    （镜像已同步但领先/落后时同样可用）。服务端拒绝 unadvertised object
-          #    是**预期**结果（镜像是拉镜像、可能还没同步到本次 commit）—— stderr
-          #    已经静音，别让一行 `upload-pack: not our ref` 看着像故障。
-          clone_mirror() {
-            clean_ws
-            if git clone -q --depth 1 --branch "$REF_NAME" "$MIRROR" . 2>/dev/null \
-               && [ "$(git rev-parse HEAD)" = "$SHA" ]; then
-              return 0
-            fi
-            clean_ws
-            git init -q .
-            git remote add origin "$MIRROR"
-            git fetch -q --depth 1 origin "$SHA" 2>/dev/null || return 1
-            git checkout -q FETCH_HEAD
-          }
-          # ② 局域网 Gitea 的 **archive tarball**（同一条 LAN、不走 git 协议、不需要
-          #    凭据）：镜像一旦同步到该 commit 就能取到，比走公网快得多。
-          fetch_lan_archive() {
-            clean_ws
-            if ! ( set -o pipefail
-                   curl -fsSL --retry 2 --connect-timeout 10 --max-time 300 \
-                     "$ARCHIVE" | tar -xz --strip-components=1 -C . ); then
-              return 1
-            fi
-            [ -f Cargo.toml ]
-          }
-          # ③ GitHub API tarball：**不依赖 git 协议**（api.github.com → codeload 的
-          #    HTTPS 下载，与 runner 取 action 包同一条路）。**流式解包、不落 tarball**：
-          #    run 35498440974/35500346703 的 mipsel job 正是在这一级以
-          #    `curl: (23) Failure writing output to destination`（写盘失败）退出的 ——
-          #    少写一份临时文件就少一个失败点，且半截文件不会被误当成功。
-          #    代价是没有 .git —— 由 OMNI_SRC_* 补上版本信息。
-          fetch_tarball() {
-            clean_ws
-            if ! ( set -o pipefail
-                   curl -fsSL --retry 3 --connect-timeout 20 --max-time 300 \
-                     -H "Authorization: Bearer $GH_TOKEN" \
-                     -H "Accept: application/vnd.github+json" \
-                     "$TARBALL" | tar -xz --strip-components=1 -C . ); then
-              echo "::warning::API tarball tier failed (free space here: $(df -Pk . | awk 'NR==2 {print $4}') kB)"
-              return 1
-            fi
-            [ -f Cargo.toml ]
-          }
-          # ④ github.com 的 git fetch（历史路径，保留 5 次重试 + 低速超时）。
-          fetch_upstream() {
-            clean_ws
-            git init -q .
-            git remote add origin "$UPSTREAM"
-            i=1
-            while [ "$i" -le 5 ]; do
-              if git -c "http.extraheader=AUTHORIZATION: bearer $GH_TOKEN" \
-                   fetch -q --depth 1 origin "$SHA"; then
-                git checkout -q FETCH_HEAD
-                return 0
-              fi
-              echo "::warning::github.com fetch attempt $i failed - retrying in 10s"
-              if [ "$i" -lt 5 ]; then sleep 10; fi
-              i=$((i + 1))
-            done
-            return 1
-          }
-
-          if clone_mirror; then
-            echo "checked out from the LAN mirror: $(git rev-parse --short HEAD)"
-          elif fetch_lan_archive; then
-            echo "checked out from the LAN Gitea archive: $OMNI_SRC_SHORT (no .git; sha via OMNI_SRC_SHA)"
-          elif fetch_tarball; then
-            echo "checked out from the API tarball: $OMNI_SRC_SHORT (no .git; sha via OMNI_SRC_SHA)"
-          elif fetch_upstream; then
-            echo "checked out from github.com: $(git rev-parse --short HEAD)"
-          else
-            echo "::error::could not check out $SHA from the LAN mirror, the LAN archive, the API tarball or github.com"
-            echo "::error::workspace $(pwd) has $(df -Pk . | awk 'NR==2 {print $4}') kB free"
-            exit 1
-          fi
-          git log --oneline -1 2>/dev/null || echo "(tarball checkout: no git history)"
+          echo "OMNI_SRC_SHA=${{ github.sha }}"   >> "$GITHUB_ENV"
+          echo "OMNI_SRC_SHORT=${GITHUB_SHA:0:7}" >> "$GITHUB_ENV"
 
       - name: Install Rust (pinned 1.98.1) + target
         uses: dtolnay/rust-toolchain@master
@@ -525,15 +360,59 @@ jobs:
             "target/$TRIPLE/release/omniiptv-engine" \
             "$VER" "$LABEL" "$PWD"
 
-      - name: Upload artifact
+      # 发布产物：**直接传成 Release 资产**（Release 资产不占 Actions 存储配额，
+      # 配额爆了也照样能发版 —— run 36146951550 的教训）。同时传一个 `.sha256` 边车
+      # 文件，release job 只汇总这些几百字节的小文件就能拼出 sha256sums.txt，
+      # 不必把 4 MB 级的 tar.gz 再下载回来。
+      - name: Publish package to the release (tag builds only)
+        if: needs.resolve.outputs.release == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_ID: ${{ needs.resolve.outputs.release_id }}
+        run: |
+          set -euo pipefail
+          API="https://api.github.com/repos/${{ github.repository }}"
+          UPLOADS="https://uploads.github.com/repos/${{ github.repository }}"
+          AUTH=(-H "Authorization: Bearer $GH_TOKEN" -H "Accept: application/vnd.github+json")
+
+          # 同名资产已存在（重跑同一个 tag）必须先删再传：Release 资产名不重复。
+          drop_asset() {
+            local name="$1" old
+            old=$(curl -fsS "${AUTH[@]}" "$API/releases/$RELEASE_ID/assets?per_page=100" \
+                  | NAME="$name" python3 -c 'import json,os,sys;n=os.environ["NAME"];print(next((str(a["id"]) for a in json.load(sys.stdin) if a["name"]==n),""))')
+            if [ -n "$old" ]; then
+              curl -fsS -X DELETE "${AUTH[@]}" "$API/releases/assets/$old"
+              echo "replaced the existing asset $name (id=$old)"
+            fi
+          }
+
+          for f in omniiptv-engine-*.tar.gz; do
+            NAME=$(basename "$f")
+            sha256sum "$f" > "$NAME.sha256"
+            for ASSET in "$NAME" "$NAME.sha256"; do
+              drop_asset "$ASSET"
+              echo "uploading $ASSET ($(stat -c %s "$ASSET") bytes)"
+              CODE=$(curl -fsS --retry 3 --retry-delay 5 --connect-timeout 20 --max-time 900 \
+                       -X POST "${AUTH[@]}" -H "Content-Type: application/octet-stream" \
+                       --data-binary @"$ASSET" "$UPLOADS/releases/$RELEASE_ID/assets?name=$ASSET" \
+                       -o /dev/null -w '%{http_code}')
+              echo "uploaded $ASSET (HTTP $CODE)"
+            done
+          done
+
+      - name: Upload artifact (best-effort debug copy)
         uses: actions/upload-artifact@v4
         if: always()
+        # 调试副本而已：私有库的 Actions 存储配额随时可能被占满，**不允许**再影响发版；
+        # 正式产物走上面的 Release 资产。保留 1 天，免得又攒出 1 GB 旧包。
+        continue-on-error: true
         with:
           name: package-${{ matrix.label }}
           path: omniiptv-engine-*.tar.gz
           if-no-files-found: ignore
+          retention-days: 1
 
-      # Runs LAST on purpose: the artifact is already uploaded, so a size
+      # Runs LAST on purpose: the Release asset is already uploaded, so a size
       # regression still yields a downloadable build for testing while the run
       # fails loudly. Enforces "no silent growth".
       - name: Size budget gate
@@ -562,14 +441,14 @@ jobs:
   build-mipsel:
     name: build mipsel (ramips/mt7621)
     needs: [resolve]
-    runs-on: [self-hosted, linux, x64, omni-170]
+    runs-on: ubuntu-latest
     timeout-minutes: 120
     env:
       TRIPLE: mipsel-unknown-linux-musl
       LABEL: mipsel
     steps:
-      # 自报家门（与 ci.yml 同一行）：两个自托管 runner 共用同一组标签，
-      # 任务落到哪一台由调度决定；出问题时这一屏就能看出是哪台、缺什么工具。
+      # 自报家门（与 ci.yml 同一风格）：托管 runner 每次都是全新一台 VM，
+      # 这一屏能看出落到什么镜像、工具链是否就绪，出问题时不用靠猜。
       - name: Runner identity
         run: |
           echo "runner name : ${RUNNER_NAME:-?}"
@@ -590,125 +469,18 @@ jobs:
           echo "musl shim   : $(command -v x86_64-linux-musl-gcc || echo MISSING)"
           echo "sdk cache   : $(ls -d "$RUNNER_TOOL_CACHE"/openwrt-sdk/*/ 2>/dev/null | head -n1 || echo MISSING)"
 
-      - name: Checkout (LAN mirror -> API tarball -> github.com git)
-        env:
-          GH_TOKEN: ${{ github.token }}
-          REF_NAME: ${{ github.ref_name }}
-          SHA: ${{ github.sha }}
+      # 2026-10-03：本 job 改用 GitHub 官方托管 runner（ubuntu-latest）。官方 runner
+      # 直连 github.com，自托管时代那套「LAN Gitea 镜像 → LAN archive → API tarball →
+      # github git」四级兜底（git.mtoo.vip 在托管 runner 上不可达）不再需要。
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      # 版本串（`<pkg>-g<sha>`）与产物命名都要这个 sha。托管 runner 上有 .git，
+      # 但仍显式导出，保持下游（Select targets / 版本串）逐字不变。
+      - name: Export the source SHA
         run: |
-          set -eu
-          # 自托管 runner 的三条网络现实（每条都有 run 记录）：
-          #   ① 到 github.com:443 的 **git 协议**（git-upload-pack）时通时断
-          #      （run 35323376839：一次失败要等 130s × 3 ≈ 7.5 分钟，整个 run 直接死掉，
-          #       而前一轮同样的 checkout 又是好的）；
-          #   ② LAN Gitea 镜像是**拉镜像**、会滞后 —— 旧写法要求镜像 HEAD 逐字符等于本次
-          #      SHA，于是**刚推的 commit 必然拿不到**（run 35494791288，2026-09-20 手动
-          #      dispatch：镜像未同步 + github git fetch 连撞 5 次 ⇒
-          #      `could not check out … from the mirror or github.com`，release 直接失败）；
-          #   ③ **api.github.com / codeload（HTTPS 下载）一直是通的** —— runner 每次取
-          #      workflow 定义与 action 包走的就是这条路。
-          # 所以改成四级兜底：LAN 镜像 git（快）→ **LAN Gitea archive tarball**（同一条
-          # LAN、不走 git 协议、不用凭据）→ GitHub API tarball（HTTPS 下载，流式不落盘）
-          # → github git（5 次重试）。
-          # 2026-09-20 实测补充（run 35498440974 / 35500346703）：mipsel job 在
-          # ① 镜像 by-sha 被拒（`not our ref`，预期）+ ② 旧的 `curl -o /tmp/...` 写盘
-          # 失败（`curl: (23)`）之后落到 ③ github git 连撞 5 次 —— 现在 ② 换成 LAN
-          # archive、③ 换成流式解包，并把各级失败原因（含剩余磁盘）打进日志。
-          MIRROR='https://git.mtoo.vip:8443/xiaoxiaoxi/OmniIPTV_Engine.git'
-          MIRROR_HTTP='https://git.mtoo.vip:8443/xiaoxiaoxi/OmniIPTV_Engine'
-          UPSTREAM="https://github.com/${{ github.repository }}.git"
-          ARCHIVE="$MIRROR_HTTP/archive/$SHA.tar.gz"
-          TARBALL="https://api.github.com/repos/${{ github.repository }}/tarball/$SHA"
-          git config --global http.lowSpeedLimit 1000
-          git config --global http.lowSpeedTime 30
-
-          # 版本串（`<pkg>-g<sha>`）与产物命名都要这个 sha；tarball 路径下没有 .git，
-          # 所以三条路径都显式导出，后续步骤优先用它（见 Select targets 一步）。
-          export OMNI_SRC_SHA="$SHA"
-          export OMNI_SRC_SHORT="${SHA:0:7}"
-          echo "OMNI_SRC_SHA=$OMNI_SRC_SHA"     >> "$GITHUB_ENV"
-          echo "OMNI_SRC_SHORT=$OMNI_SRC_SHORT" >> "$GITHUB_ENV"
-
-          clean_ws() { find . -mindepth 1 -maxdepth 1 -exec rm -rf {} + 2>/dev/null || true; }
-
-          # ① 局域网 Gitea 镜像：tip 就是本次 commit 时最快；不是就按 sha 取对象
-          #    （镜像已同步但领先/落后时同样可用）。服务端拒绝 unadvertised object
-          #    是**预期**结果（镜像是拉镜像、可能还没同步到本次 commit）—— stderr
-          #    已经静音，别让一行 `upload-pack: not our ref` 看着像故障。
-          clone_mirror() {
-            clean_ws
-            if git clone -q --depth 1 --branch "$REF_NAME" "$MIRROR" . 2>/dev/null \
-               && [ "$(git rev-parse HEAD)" = "$SHA" ]; then
-              return 0
-            fi
-            clean_ws
-            git init -q .
-            git remote add origin "$MIRROR"
-            git fetch -q --depth 1 origin "$SHA" 2>/dev/null || return 1
-            git checkout -q FETCH_HEAD
-          }
-          # ② 局域网 Gitea 的 **archive tarball**（同一条 LAN、不走 git 协议、不需要
-          #    凭据）：镜像一旦同步到该 commit 就能取到，比走公网快得多。
-          fetch_lan_archive() {
-            clean_ws
-            if ! ( set -o pipefail
-                   curl -fsSL --retry 2 --connect-timeout 10 --max-time 300 \
-                     "$ARCHIVE" | tar -xz --strip-components=1 -C . ); then
-              return 1
-            fi
-            [ -f Cargo.toml ]
-          }
-          # ③ GitHub API tarball：**不依赖 git 协议**（api.github.com → codeload 的
-          #    HTTPS 下载，与 runner 取 action 包同一条路）。**流式解包、不落 tarball**：
-          #    run 35498440974/35500346703 的 mipsel job 正是在这一级以
-          #    `curl: (23) Failure writing output to destination`（写盘失败）退出的 ——
-          #    少写一份临时文件就少一个失败点，且半截文件不会被误当成功。
-          #    代价是没有 .git —— 由 OMNI_SRC_* 补上版本信息。
-          fetch_tarball() {
-            clean_ws
-            if ! ( set -o pipefail
-                   curl -fsSL --retry 3 --connect-timeout 20 --max-time 300 \
-                     -H "Authorization: Bearer $GH_TOKEN" \
-                     -H "Accept: application/vnd.github+json" \
-                     "$TARBALL" | tar -xz --strip-components=1 -C . ); then
-              echo "::warning::API tarball tier failed (free space here: $(df -Pk . | awk 'NR==2 {print $4}') kB)"
-              return 1
-            fi
-            [ -f Cargo.toml ]
-          }
-          # ④ github.com 的 git fetch（历史路径，保留 5 次重试 + 低速超时）。
-          fetch_upstream() {
-            clean_ws
-            git init -q .
-            git remote add origin "$UPSTREAM"
-            i=1
-            while [ "$i" -le 5 ]; do
-              if git -c "http.extraheader=AUTHORIZATION: bearer $GH_TOKEN" \
-                   fetch -q --depth 1 origin "$SHA"; then
-                git checkout -q FETCH_HEAD
-                return 0
-              fi
-              echo "::warning::github.com fetch attempt $i failed - retrying in 10s"
-              if [ "$i" -lt 5 ]; then sleep 10; fi
-              i=$((i + 1))
-            done
-            return 1
-          }
-
-          if clone_mirror; then
-            echo "checked out from the LAN mirror: $(git rev-parse --short HEAD)"
-          elif fetch_lan_archive; then
-            echo "checked out from the LAN Gitea archive: $OMNI_SRC_SHORT (no .git; sha via OMNI_SRC_SHA)"
-          elif fetch_tarball; then
-            echo "checked out from the API tarball: $OMNI_SRC_SHORT (no .git; sha via OMNI_SRC_SHA)"
-          elif fetch_upstream; then
-            echo "checked out from github.com: $(git rev-parse --short HEAD)"
-          else
-            echo "::error::could not check out $SHA from the LAN mirror, the LAN archive, the API tarball or github.com"
-            echo "::error::workspace $(pwd) has $(df -Pk . | awk 'NR==2 {print $4}') kB free"
-            exit 1
-          fi
-          git log --oneline -1 2>/dev/null || echo "(tarball checkout: no git history)"
+          echo "OMNI_SRC_SHA=${{ github.sha }}"   >> "$GITHUB_ENV"
+          echo "OMNI_SRC_SHORT=${GITHUB_SHA:0:7}" >> "$GITHUB_ENV"
 
       # nightly 仅用于该 Tier-3 目标的 std 源码构建。首次跑通后请把 `nightly`
       # 换成日志里的具体版本（nightly-YYYY-MM-DD）以恢复完全可复现。
@@ -728,9 +500,10 @@ jobs:
       - name: Install OpenWrt SDK toolchain (ramips/mt7621)
         run: |
           set -euo pipefail
-          # 镜像顺序：自托管 runner 直连 downloads.openwrt.org 实测 5 分钟都下不完
-          # （run 35291109096 的 mipsel job 正是死在这一步）；USTC/SJTU 实测 200 可用。
-          BASES="https://mirrors.ustc.edu.cn/openwrt https://mirror.sjtu.edu.cn/openwrt https://downloads.openwrt.org"
+          # 镜像顺序（2026-10-03 起官方源在前）：托管 runner 在 Azure 出口，
+          # 直连 downloads.openwrt.org 最快；USTC/SJTU 只作兜底。自托管时代顺序相反 ——
+          # 那时直连官方源在 run 35291109096 的 mipsel job 里 5 分钟都下不完。
+          BASES="https://downloads.openwrt.org https://mirrors.ustc.edu.cn/openwrt https://mirror.sjtu.edu.cn/openwrt"
 
           # 版本号：任一镜像的 releases 目录列表即可（不依赖 .versions.json 的字段结构）
           VER=""
@@ -931,13 +704,57 @@ jobs:
             "target/$TRIPLE/release/omniiptv-engine" \
             "$VER" "$LABEL" "$PWD"
 
-      - name: Upload artifact
+      # 发布产物：**直接传成 Release 资产**（Release 资产不占 Actions 存储配额，
+      # 配额爆了也照样能发版 —— run 36146951550 的教训）。同时传一个 `.sha256` 边车
+      # 文件，release job 只汇总这些几百字节的小文件就能拼出 sha256sums.txt，
+      # 不必把 4 MB 级的 tar.gz 再下载回来。
+      - name: Publish package to the release (tag builds only)
+        if: needs.resolve.outputs.release == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_ID: ${{ needs.resolve.outputs.release_id }}
+        run: |
+          set -euo pipefail
+          API="https://api.github.com/repos/${{ github.repository }}"
+          UPLOADS="https://uploads.github.com/repos/${{ github.repository }}"
+          AUTH=(-H "Authorization: Bearer $GH_TOKEN" -H "Accept: application/vnd.github+json")
+
+          # 同名资产已存在（重跑同一个 tag）必须先删再传：Release 资产名不重复。
+          drop_asset() {
+            local name="$1" old
+            old=$(curl -fsS "${AUTH[@]}" "$API/releases/$RELEASE_ID/assets?per_page=100" \
+                  | NAME="$name" python3 -c 'import json,os,sys;n=os.environ["NAME"];print(next((str(a["id"]) for a in json.load(sys.stdin) if a["name"]==n),""))')
+            if [ -n "$old" ]; then
+              curl -fsS -X DELETE "${AUTH[@]}" "$API/releases/assets/$old"
+              echo "replaced the existing asset $name (id=$old)"
+            fi
+          }
+
+          for f in omniiptv-engine-*.tar.gz; do
+            NAME=$(basename "$f")
+            sha256sum "$f" > "$NAME.sha256"
+            for ASSET in "$NAME" "$NAME.sha256"; do
+              drop_asset "$ASSET"
+              echo "uploading $ASSET ($(stat -c %s "$ASSET") bytes)"
+              CODE=$(curl -fsS --retry 3 --retry-delay 5 --connect-timeout 20 --max-time 900 \
+                       -X POST "${AUTH[@]}" -H "Content-Type: application/octet-stream" \
+                       --data-binary @"$ASSET" "$UPLOADS/releases/$RELEASE_ID/assets?name=$ASSET" \
+                       -o /dev/null -w '%{http_code}')
+              echo "uploaded $ASSET (HTTP $CODE)"
+            done
+          done
+
+      - name: Upload artifact (best-effort debug copy)
         uses: actions/upload-artifact@v4
         if: always()
+        # 调试副本而已：私有库的 Actions 存储配额随时可能被占满，**不允许**再影响发版；
+        # 正式产物走上面的 Release 资产。保留 1 天，免得又攒出 1 GB 旧包。
+        continue-on-error: true
         with:
           name: package-${{ env.LABEL }}
           path: omniiptv-engine-*.tar.gz
           if-no-files-found: ignore
+          retention-days: 1
 
   # bloat：体积归因（仅报告，不产出发布物，可失败而不影响 artifact）
   #   正式产物是 strip 过的，无法做符号级归因，所以这里用
@@ -947,7 +764,7 @@ jobs:
   # -------------------------------------------------------------------------
   bloat:
     name: size attribution (cargo bloat)
-    runs-on: [self-hosted, linux, x64, omni-170]
+    runs-on: ubuntu-latest
     needs: [resolve]
     if: ${{ needs.resolve.outputs.matrix != '[]' && needs.resolve.outputs.matrix != '' }}
     timeout-minutes: 120
@@ -957,8 +774,8 @@ jobs:
     env:
       TRIPLE: x86_64-unknown-linux-musl
     steps:
-      # 自报家门（与 ci.yml 同一行）：两个自托管 runner 共用同一组标签，
-      # 任务落到哪一台由调度决定；出问题时这一屏就能看出是哪台、缺什么工具。
+      # 自报家门（与 ci.yml 同一风格）：托管 runner 每次都是全新一台 VM，
+      # 这一屏能看出落到什么镜像、工具链是否就绪，出问题时不用靠猜。
       - name: Runner identity
         run: |
           echo "runner name : ${RUNNER_NAME:-?}"
@@ -979,125 +796,18 @@ jobs:
           echo "musl shim   : $(command -v x86_64-linux-musl-gcc || echo MISSING)"
           echo "sdk cache   : $(ls -d "$RUNNER_TOOL_CACHE"/openwrt-sdk/*/ 2>/dev/null | head -n1 || echo MISSING)"
 
-      - name: Checkout (LAN mirror -> API tarball -> github.com git)
-        env:
-          GH_TOKEN: ${{ github.token }}
-          REF_NAME: ${{ github.ref_name }}
-          SHA: ${{ github.sha }}
+      # 2026-10-03：本 job 改用 GitHub 官方托管 runner（ubuntu-latest）。官方 runner
+      # 直连 github.com，自托管时代那套「LAN Gitea 镜像 → LAN archive → API tarball →
+      # github git」四级兜底（git.mtoo.vip 在托管 runner 上不可达）不再需要。
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      # 版本串（`<pkg>-g<sha>`）与产物命名都要这个 sha。托管 runner 上有 .git，
+      # 但仍显式导出，保持下游（Select targets / 版本串）逐字不变。
+      - name: Export the source SHA
         run: |
-          set -eu
-          # 自托管 runner 的三条网络现实（每条都有 run 记录）：
-          #   ① 到 github.com:443 的 **git 协议**（git-upload-pack）时通时断
-          #      （run 35323376839：一次失败要等 130s × 3 ≈ 7.5 分钟，整个 run 直接死掉，
-          #       而前一轮同样的 checkout 又是好的）；
-          #   ② LAN Gitea 镜像是**拉镜像**、会滞后 —— 旧写法要求镜像 HEAD 逐字符等于本次
-          #      SHA，于是**刚推的 commit 必然拿不到**（run 35494791288，2026-09-20 手动
-          #      dispatch：镜像未同步 + github git fetch 连撞 5 次 ⇒
-          #      `could not check out … from the mirror or github.com`，release 直接失败）；
-          #   ③ **api.github.com / codeload（HTTPS 下载）一直是通的** —— runner 每次取
-          #      workflow 定义与 action 包走的就是这条路。
-          # 所以改成四级兜底：LAN 镜像 git（快）→ **LAN Gitea archive tarball**（同一条
-          # LAN、不走 git 协议、不用凭据）→ GitHub API tarball（HTTPS 下载，流式不落盘）
-          # → github git（5 次重试）。
-          # 2026-09-20 实测补充（run 35498440974 / 35500346703）：mipsel job 在
-          # ① 镜像 by-sha 被拒（`not our ref`，预期）+ ② 旧的 `curl -o /tmp/...` 写盘
-          # 失败（`curl: (23)`）之后落到 ③ github git 连撞 5 次 —— 现在 ② 换成 LAN
-          # archive、③ 换成流式解包，并把各级失败原因（含剩余磁盘）打进日志。
-          MIRROR='https://git.mtoo.vip:8443/xiaoxiaoxi/OmniIPTV_Engine.git'
-          MIRROR_HTTP='https://git.mtoo.vip:8443/xiaoxiaoxi/OmniIPTV_Engine'
-          UPSTREAM="https://github.com/${{ github.repository }}.git"
-          ARCHIVE="$MIRROR_HTTP/archive/$SHA.tar.gz"
-          TARBALL="https://api.github.com/repos/${{ github.repository }}/tarball/$SHA"
-          git config --global http.lowSpeedLimit 1000
-          git config --global http.lowSpeedTime 30
-
-          # 版本串（`<pkg>-g<sha>`）与产物命名都要这个 sha；tarball 路径下没有 .git，
-          # 所以三条路径都显式导出，后续步骤优先用它（见 Select targets 一步）。
-          export OMNI_SRC_SHA="$SHA"
-          export OMNI_SRC_SHORT="${SHA:0:7}"
-          echo "OMNI_SRC_SHA=$OMNI_SRC_SHA"     >> "$GITHUB_ENV"
-          echo "OMNI_SRC_SHORT=$OMNI_SRC_SHORT" >> "$GITHUB_ENV"
-
-          clean_ws() { find . -mindepth 1 -maxdepth 1 -exec rm -rf {} + 2>/dev/null || true; }
-
-          # ① 局域网 Gitea 镜像：tip 就是本次 commit 时最快；不是就按 sha 取对象
-          #    （镜像已同步但领先/落后时同样可用）。服务端拒绝 unadvertised object
-          #    是**预期**结果（镜像是拉镜像、可能还没同步到本次 commit）—— stderr
-          #    已经静音，别让一行 `upload-pack: not our ref` 看着像故障。
-          clone_mirror() {
-            clean_ws
-            if git clone -q --depth 1 --branch "$REF_NAME" "$MIRROR" . 2>/dev/null \
-               && [ "$(git rev-parse HEAD)" = "$SHA" ]; then
-              return 0
-            fi
-            clean_ws
-            git init -q .
-            git remote add origin "$MIRROR"
-            git fetch -q --depth 1 origin "$SHA" 2>/dev/null || return 1
-            git checkout -q FETCH_HEAD
-          }
-          # ② 局域网 Gitea 的 **archive tarball**（同一条 LAN、不走 git 协议、不需要
-          #    凭据）：镜像一旦同步到该 commit 就能取到，比走公网快得多。
-          fetch_lan_archive() {
-            clean_ws
-            if ! ( set -o pipefail
-                   curl -fsSL --retry 2 --connect-timeout 10 --max-time 300 \
-                     "$ARCHIVE" | tar -xz --strip-components=1 -C . ); then
-              return 1
-            fi
-            [ -f Cargo.toml ]
-          }
-          # ③ GitHub API tarball：**不依赖 git 协议**（api.github.com → codeload 的
-          #    HTTPS 下载，与 runner 取 action 包同一条路）。**流式解包、不落 tarball**：
-          #    run 35498440974/35500346703 的 mipsel job 正是在这一级以
-          #    `curl: (23) Failure writing output to destination`（写盘失败）退出的 ——
-          #    少写一份临时文件就少一个失败点，且半截文件不会被误当成功。
-          #    代价是没有 .git —— 由 OMNI_SRC_* 补上版本信息。
-          fetch_tarball() {
-            clean_ws
-            if ! ( set -o pipefail
-                   curl -fsSL --retry 3 --connect-timeout 20 --max-time 300 \
-                     -H "Authorization: Bearer $GH_TOKEN" \
-                     -H "Accept: application/vnd.github+json" \
-                     "$TARBALL" | tar -xz --strip-components=1 -C . ); then
-              echo "::warning::API tarball tier failed (free space here: $(df -Pk . | awk 'NR==2 {print $4}') kB)"
-              return 1
-            fi
-            [ -f Cargo.toml ]
-          }
-          # ④ github.com 的 git fetch（历史路径，保留 5 次重试 + 低速超时）。
-          fetch_upstream() {
-            clean_ws
-            git init -q .
-            git remote add origin "$UPSTREAM"
-            i=1
-            while [ "$i" -le 5 ]; do
-              if git -c "http.extraheader=AUTHORIZATION: bearer $GH_TOKEN" \
-                   fetch -q --depth 1 origin "$SHA"; then
-                git checkout -q FETCH_HEAD
-                return 0
-              fi
-              echo "::warning::github.com fetch attempt $i failed - retrying in 10s"
-              if [ "$i" -lt 5 ]; then sleep 10; fi
-              i=$((i + 1))
-            done
-            return 1
-          }
-
-          if clone_mirror; then
-            echo "checked out from the LAN mirror: $(git rev-parse --short HEAD)"
-          elif fetch_lan_archive; then
-            echo "checked out from the LAN Gitea archive: $OMNI_SRC_SHORT (no .git; sha via OMNI_SRC_SHA)"
-          elif fetch_tarball; then
-            echo "checked out from the API tarball: $OMNI_SRC_SHORT (no .git; sha via OMNI_SRC_SHA)"
-          elif fetch_upstream; then
-            echo "checked out from github.com: $(git rev-parse --short HEAD)"
-          else
-            echo "::error::could not check out $SHA from the LAN mirror, the LAN archive, the API tarball or github.com"
-            echo "::error::workspace $(pwd) has $(df -Pk . | awk 'NR==2 {print $4}') kB free"
-            exit 1
-          fi
-          git log --oneline -1 2>/dev/null || echo "(tarball checkout: no git history)"
+          echo "OMNI_SRC_SHA=${{ github.sha }}"   >> "$GITHUB_ENV"
+          echo "OMNI_SRC_SHORT=${GITHUB_SHA:0:7}" >> "$GITHUB_ENV"
 
       - name: Install Rust (pinned 1.98.1) + target
         uses: dtolnay/rust-toolchain@master
@@ -1129,10 +839,9 @@ jobs:
         # the C dependencies need a real musl compiler — without it ring aborts
         # with `failed to find tool "x86_64-linux-musl-gcc"`.
         #
-        # Self-hosted friendly (debian-170): `musl-tools` and the
-        # /usr/local/bin/x86_64-linux-musl-gcc shim are pre-installed as root, so
-        # this step needs no sudo there. A fresh GitHub-hosted runner still has
-        # passwordless sudo, so the apt fallback below covers both.
+        # GitHub 托管 runner 每次都是干净的 ubuntu-latest：没有预装的 musl 工具链，
+        # 好在托管 runner 有免密 sudo，所以走下面的 apt 兜底即可（这本来就是原设计里
+        # 的 "托管 runner 分支"）。
         run: |
           set -e
           if command -v x86_64-linux-musl-gcc >/dev/null 2>&1; then
@@ -1182,8 +891,11 @@ jobs:
             fi
           } >> "$GITHUB_STEP_SUMMARY"
 
-      - name: Upload attribution report
+      - name: Upload attribution report (best-effort)
         if: always()
+        # 本 job 是**纯诊断**（job 级 continue-on-error 已开），上传失败不该把这一步标红；
+        # 报告正文本来就已经写进 job summary。保留 1 天，避免占满 Actions 存储配额。
+        continue-on-error: true
         uses: actions/upload-artifact@v4
         with:
           name: bloat-report
@@ -1192,42 +904,112 @@ jobs:
             bloat-functions.txt
             bloat-err.txt
           if-no-files-found: ignore
+          retention-days: 1
 
   # -------------------------------------------------------------------------
-  # release：仅 tag push 且全部 core 构建成功后，汇总所有包并创建 GitHub
-  # Release。普通 push / 手动触发不执行本 job（产物仍可下载）。
+  # release：仅 tag push 且全部构建成功后，汇总校验和并**发布** resolve 建好的 draft。
+  #   ① 产物不再走 Actions artifact（配额），所以这里不需要 download-artifact，
+  #      也不再需要等 build 上传完再下载一遍；
+  #   ② ⚠️ 收尾**不用** softprops/action-gh-release：draft 按 tag 查不到（404），
+  #      而本仓库实测同一个 tag **允许存在多个 Release**（重复创建返回 201，不报
+  #      already_exists）⇒ "查不到就新建"会把资产分裂到两个 Release。改为纯 REST：
+  #      PATCH /releases/<id> 把 draft 置为发布（id 由 resolve 一路传下来）。
   # -------------------------------------------------------------------------
   release:
     name: Publish GitHub Release
-    runs-on: [self-hosted, linux, x64, omni-170]
-    needs: [resolve, build]
+    runs-on: ubuntu-latest
+    needs: [resolve, build, build-mipsel]
     if: ${{ success() && needs.resolve.outputs.release == 'true' }}
+    env:
+      GH_TOKEN: ${{ github.token }}
+      REPO: ${{ github.repository }}
+      RELEASE_ID: ${{ needs.resolve.outputs.release_id }}
+      TAG: ${{ github.ref_name }}
+      SHA: ${{ github.sha }}
     steps:
       - name: Runner identity
         run: |
           echo "runner name : ${RUNNER_NAME:-?}"
           echo "host        : $(hostname) / $(nproc) cores"
           echo "install dir : $(dirname "$(dirname "$RUNNER_WORKSPACE")")"
-          # release job 只下载/汇总产物，不编译：这里报工具链没有意义，
-          # 只报身份即可（与其它 job 的完整版区分开）。
+          # release job 只汇总/发布、不编译：这里报工具链没有意义，只报身份即可
+          # （与其它 job 的完整版区分开）。
           echo "os          : $(grep -h PRETTY_NAME /etc/os-release 2>/dev/null | cut -d= -f2- | tr -d '"')"
+          echo "release     : id=$RELEASE_ID tag=$TAG"
 
-      - name: Download all packages
-        uses: actions/download-artifact@v4
-        with:
-          path: dist
-          merge-multiple: true
-
-      - name: Generate combined checksums
+      - name: Combine the per-arch checksums into sha256sums.txt
         run: |
-          cd dist
-          sha256sum omniiptv-engine-*.tar.gz > sha256sums.txt
+          set -euo pipefail
+          API="https://api.github.com/repos/$REPO"
+          AUTH=(-H "Authorization: Bearer $GH_TOKEN" -H "Accept: application/vnd.github+json")
+          mkdir -p dist && cd dist
+          curl -fsS --retry 3 --connect-timeout 20 --max-time 120 "${AUTH[@]}" \
+            "$API/releases/$RELEASE_ID/assets?per_page=100" -o assets.json
+          # 只取 build job 传上来的 *.tar.gz.sha256 边车（几百字节）；tar.gz 本体
+          # （4 MB 级）留在 Release 上，不回下载。
+          # 用**资产 API（按 id + Accept: octet-stream）**而不是 browser_download_url：
+          # 后者是 `/releases/download/<tag>/…`，对**还没发布的 draft** 不可靠。
+          python3 - <<'PY' > sidecars.txt
+          import json
+          for a in json.load(open("assets.json")):
+              if a["name"].endswith(".tar.gz.sha256"):
+                  print(a["name"], a["id"])
+          PY
+          if [ ! -s sidecars.txt ]; then
+            echo "::error::release $RELEASE_ID carries no *.tar.gz.sha256 asset — the build jobs' release-asset upload did not run"
+            exit 1
+          fi
+          while read -r NAME ID; do
+            # `< /dev/null`：别让循环里的命令吃掉 sidecars.txt 的剩余行
+            curl -fsSL --retry 3 --connect-timeout 20 --max-time 300 "${AUTH[@]}" \
+              -H "Accept: application/octet-stream" -o "$NAME" "$API/releases/assets/$ID" < /dev/null
+          done < sidecars.txt
+          cat ./*.tar.gz.sha256 > sha256sums.txt
+          echo "--- sha256sums.txt ---"
           cat sha256sums.txt
+          echo "----------------------"
 
-      - name: Create GitHub Release
-        uses: softprops/action-gh-release@v2
-        with:
-          generate_release_notes: true
-          files: |
-            dist/*.tar.gz
-            dist/sha256sums.txt
+      - name: Publish (upload sha256sums.txt, drop sidecars, draft -> public)
+        run: |
+          set -euo pipefail
+          API="https://api.github.com/repos/$REPO"
+          UPLOADS="https://uploads.github.com/repos/$REPO"
+          AUTH=(-H "Authorization: Bearer $GH_TOKEN" -H "Accept: application/vnd.github+json")
+
+          # 同名资产已存在（重跑同一个 tag）必须先删再传：Release 资产名不重复。
+          # 两处 curl 都带 `< /dev/null`：本函数会被 `while read … < sidecars.txt` 调用，
+          # 不能让子命令吃掉循环的剩余输入。
+          drop_asset() {
+            local name="$1" old
+            old=$(curl -fsS "${AUTH[@]}" "$API/releases/$RELEASE_ID/assets?per_page=100" < /dev/null \
+                  | NAME="$name" python3 -c 'import json,os,sys;n=os.environ["NAME"];print(next((str(a["id"]) for a in json.load(sys.stdin) if a["name"]==n),""))')
+            if [ -n "$old" ]; then
+              curl -fsS -X DELETE "${AUTH[@]}" "$API/releases/assets/$old" < /dev/null
+            fi
+          }
+
+          # 1) 汇总校验和
+          drop_asset sha256sums.txt
+          curl -fsS --retry 3 --connect-timeout 20 --max-time 300 -X POST "${AUTH[@]}" \
+            -H "Content-Type: text/plain" --data-binary @dist/sha256sums.txt \
+            "$UPLOADS/releases/$RELEASE_ID/assets?name=sha256sums.txt" \
+            -o /dev/null -w 'sha256sums.txt -> HTTP %{http_code}\n'
+
+          # 2) 删掉边车文件，让 Release 资产列表与历史版本保持一致
+          #    （只有 omniiptv-engine-*.tar.gz + sha256sums.txt）
+          while read -r NAME _; do drop_asset "$NAME"; done < dist/sidecars.txt
+
+          # 3) 生成发布说明，然后 PATCH draft=false —— 这一步之后 Release 才对外可见
+          curl -fsS -X POST "${AUTH[@]}" -H "Content-Type: application/json" \
+            --data-binary "{\"tag_name\":\"$TAG\",\"target_commitish\":\"$SHA\"}" \
+            "$API/releases/generate-notes" -o notes.json
+          python3 - <<'PY'
+          import json
+          n = json.load(open("notes.json"))
+          json.dump({"draft": False, "name": n.get("name") or "", "body": n.get("body") or ""},
+                    open("patch.json", "w"))
+          PY
+          curl -fsS -X PATCH "${AUTH[@]}" -H "Content-Type: application/json" \
+            --data-binary @patch.json "$API/releases/$RELEASE_ID" \
+            -o /dev/null -w 'publish -> HTTP %{http_code}\n'
+          echo "released: https://github.com/$REPO/releases/tag/$TAG"

@@ -1,9 +1,12 @@
 # ---------------------------------------------------------------------------
 # OmniIPTV Engine — CI (code gate)
 #
-# 触发条件（2026-09-20 更新）：**push main 也跑门禁**（用户要求：本地门禁可以不跑，直接在 GitHub 上跑）。
-#   - `push: branches: [main]`（忽略纯文档路径，见下方 `on:`）—— GitHub 侧已是自托管 runner，
-#     不再消耗 Actions 额度，所以 2026-09-12 "省额度所以不触发 push" 的前提已消失；
+# 触发条件（2026-09-20 更新，2026-10-03 复核）：**push main 也跑门禁**（用户要求：本地门禁
+#   可以不跑，直接在 GitHub 上跑）。
+#   - `push: branches: [main]`（忽略纯文档路径，见下方 `on:`）—— ⚠️ 2026-10-03 起 runner 已从
+#     自托管换回 **GitHub 官方托管**（ubuntu-latest）：**托管 runner 计分钟数**（私有库按额度
+#     计费），所以"push main 就跑"现在真的有成本。想省额度就把这段 `push:` 去掉，只留
+#     `workflow_call` / `workflow_dispatch`；
 #   - `workflow_call`：release.yml（打 `v*` tag / 手动发版）的发布前门禁，保持不变；
 #   - `workflow_dispatch`：人工单独跑一次门禁（不产出任何发布物）。
 #   本地 WSL 门禁（`node tools/dsh-wsl-agent/agent/wsl-agent.mjs … --auto`，AGENTS §7）仍然可用、
@@ -11,10 +14,10 @@
 #
 # 快速编译门禁：在 Linux runner 上对 workspace 做 cargo check。
 #   - 本仓库包含 Linux-only 代码 (nix/splice/IGMP)，Windows 无法编译。
-#   - runner（2026-09-18 起）：自托管 `debian-170`
-#     （标签 self-hosted, linux, x64, omni-170；GitHub 的标签匹配**大小写不敏感**）。
-#     要临时切回托管 runner：把下面两个 job 的 runs-on 改回 `ubuntu-latest`。
-#     注意 `runs-on` 指向自托管时不会回落 —— runner 离线则 job 一直排队。
+#   - runner（2026-10-03 起）：**GitHub 官方托管 `ubuntu-latest`**。此前跑自托管
+#     `debian-170`（标签 self-hosted, linux, x64, omni-170）。换回来后每个 job 都是全新
+#     VM：工具链靠下面的安装步骤 + Swatinem/rust-cache 冷启动，不再有持久 runner 的
+#     "已装好即空操作"红利。
 #   - 注意：仓库代码尚未 rustfmt 对齐，所以本流程故意不跑 cargo fmt 门禁。
 #   - Cargo.lock 已同步入库，故 check 传 --locked：lock 与 manifest 不一致时
 #     立即失败（而不是静默重新解析依赖 —— 那会让二进制体积不可复现）。
@@ -25,21 +28,12 @@
 # ---------------------------------------------------------------------------
 name: CI
 
-# 自托管 runner 的网络现实（2026-09-20 实测，run 35493262454 的失败点）：
-#   - runner `debian-170` 上**没有 rustup**，`dtolnay/rust-toolchain` 于是走
-#     `curl https://sh.rustup.rs | sh`，后者去 static.rust-lang.org 取 rustup-init：
-#     `curl (92) HTTP/2 stream 1 was not closed cleanly: PROTOCOL_ERROR`，卡 ~15 分钟才红
-#     （两个 job 都死在 "Install Rust" 这一步，`cargo check`/`cargo test` 从未开始）。
-#   - sh.rustup.rs 本身可达，所以把 **rustup 分发服务器**指向国内镜像即可。**取值与
-#     release.yml 的 workflow 级 env 逐字一致（rsproxy.cn）** —— 那边同一个 runner 上
-#     已经用这套镜像实测通过（见 release.yml "自托管 runner 到官方 dist 源不稳定…run
-#     35291109096" 的注释），ci.yml 不另选一个未验证的源。
-#   - 工具链已装好时整套步骤是空操作（幂等脚本先探测再装），持久 runner 上零网络。
-#   - crates 下载同样可能慢/断：job 内临时写 `./.cargo/config.toml` 指向 rsproxy.cn
-#     稀疏镜像（不可达则直连），与 Gitea 侧 `.gitea/workflows/ci.yml` 同一套口径。
-env:
-  RUSTUP_DIST_SERVER: https://rsproxy.cn
-  RUSTUP_UPDATE_ROOT: https://rsproxy.cn/rustup
+# 网络前提（2026-10-03）：官方托管 runner 走 Azure 出口，直连 sh.rustup.rs /
+#   static.rust-lang.org / crates.io 都通，因此原先为自托管 `debian-170` 加的两处
+#   国内镜像都已移除：
+#   - 工作流级 `RUSTUP_DIST_SERVER` / `RUSTUP_UPDATE_ROOT`（rsproxy.cn，见 2026-09-20
+#     run 35493262454 的 `PROTOCOL_ERROR`）；
+#   - job 内的 `./.cargo/config.toml` 国内稀疏源步骤（crates 直接走官方 crates.io）。
 
 on:
   # 被 release.yml 调用（发版前门禁）
@@ -47,11 +41,10 @@ on:
   # 人工单独跑门禁（不产发布物）
   workflow_dispatch:
   # 2026-09-20：**push main 触发门禁**（用户要求：本地门禁可以不跑，直接在 GitHub 上跑）。
-  # 前提是 GitHub 侧已改用自托管 runner（`[self-hosted, linux, x64, omni-170]`，见下），
-  # 自托管不计 Actions 额度 —— 原先关掉 push 触发就是为了省额度，这条约束已不存在。
+  # 2026-10-03 换回官方托管 runner 后，这条触发**会消耗 Actions 分钟数**（私有库计额度），
+  # 想省额度就去掉这段 `push:`，只留 workflow_call / workflow_dispatch。
   # paths-ignore 与 AGENTS §6 的改动分级一致：**纯文档不跑**（`*.md` / 任何层的 `*.md` /
-  # `docs/**` / `tasks/**`），其余（代码、工具、workflow 自身）一律跑。工具改动也会跑 test：
-  # 在自托管 runner 上这只是一次多余的回归，比"改了 tools 却没人验证"划算。
+  # `docs/**` / `tasks/**`），其余（代码、工具、workflow 自身）一律跑。
   push:
     branches: [main]
     paths-ignore:
@@ -67,13 +60,11 @@ concurrency:
 jobs:
   check:
     name: cargo check (workspace)
-    runs-on: [self-hosted, linux, x64, omni-170]
+    runs-on: ubuntu-latest
     timeout-minutes: 60
     steps:
-      # 每次 job 先自报家门：两个自托管 runner 共用同一组标签
-      # （self-hosted, linux, x64, omni-170），任务落到哪一台由调度决定 ——
-      # 2026-09-20 排障时"哪个 job 死在 debian-170b 上"只能靠事后翻
-      # /srv/gh-runner2 路径去猜。这一行让它出现在日志第一屏。
+      # 自报家门：托管 runner 每次都是全新一台 VM，这一屏能看出落到什么镜像、
+      # 工具链是否就绪（排障时不用靠猜路径去反推是哪台机器）。
       - name: Runner identity
         run: |
           echo "runner name : ${RUNNER_NAME:-?}"
@@ -94,19 +85,18 @@ jobs:
           echo "musl shim   : $(command -v x86_64-linux-musl-gcc || echo MISSING)"
           echo "sdk cache   : $(ls -d "$RUNNER_TOOL_CACHE"/openwrt-sdk/*/ 2>/dev/null | head -n1 || echo MISSING)"
 
-      # 检出用 `actions/checkout`：这个 workflow 的历次 run 里它都成功（2026-09-20 的
-      # run 35493262454 / 35494333810），而 LAN 镜像优先那套（release.yml 用的）在
-      # **刚推的 commit** 上会必然失败（镜像是拉镜像、滞后；见 release.yml 的
-      # run 35494791288），所以 ci.yml 不复制它 —— 那份三级兜底只放在真正需要
-      # "某个刚推的 sha 必须拿到"的 release 链路里。
+      # 检出用官方 `actions/checkout`（2026-10-03 起 release.yml 也不再走 LAN 镜像兜底，
+      # 同一个原因：托管 runner 直连 github.com）。
       - name: Checkout
         uses: actions/checkout@v4
 
-      - name: Rust 1.98.1 (pinned; no-op when the runner already has it)
+      - name: Rust 1.98.1 (pinned; installs only when missing)
         run: |
           set -uo pipefail
+          # 托管 runner 自带 rustup；这里只保证 rust-toolchain.toml 固定的 1.98.1 就位
+          # （缺就装，从官方 static.rust-lang.org 直连）。
           if ! command -v rustup >/dev/null 2>&1; then
-            echo "rustup missing -> install from sh.rustup.rs (dist via $RUSTUP_DIST_SERVER)"
+            echo "rustup missing -> install from sh.rustup.rs"
             curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs \
               | sh -s -- -y --default-toolchain none --profile minimal --no-modify-path
           fi
@@ -116,29 +106,6 @@ jobs:
           fi
           echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
           rustc --version && cargo --version
-
-      # crates 源：只写进**本 job 的检出目录**（`./.cargo/config.toml`，不动 runner
-      # 宿主的 `~/.cargo`），并先探一下镜像是否可达 —— 与 Gitea 侧同一套国内稀疏镜像
-      # （实测比 static.crates.io 快约 6×）。镜像不可达就直连 crates.io，绝不让
-      # "门禁卡在下载" 重演（这正是 run 35493262454 的失败形态）。
-      - name: Cargo source (domestic mirror when reachable)
-        run: |
-          code=$(curl -s --max-time 8 -o /dev/null -w '%{http_code}' https://rsproxy.cn/index/config.json || echo 000)
-          if [ "$code" = "200" ]; then
-            mkdir -p .cargo
-            printf '%s\n' \
-              '[source.crates-io]' \
-              'replace-with = "rsproxy-sparse"' \
-              '' \
-              '[source.rsproxy-sparse]' \
-              'registry = "sparse+https://rsproxy.cn/index/"' \
-              '' \
-              '[net]' \
-              'git-fetch-with-cli = true' > .cargo/config.toml
-            echo "crates -> rsproxy.cn (sparse)"
-          else
-            echo "rsproxy.cn unreachable (HTTP $code) -> plain crates.io"
-          fi
 
       - name: Rust cache
         uses: Swatinem/rust-cache@v2
@@ -151,13 +118,11 @@ jobs:
   # 与既有用例都有回归价值。
   test:
     name: cargo test (workspace)
-    runs-on: [self-hosted, linux, x64, omni-170]
+    runs-on: ubuntu-latest
     timeout-minutes: 60
     steps:
-      # 每次 job 先自报家门：两个自托管 runner 共用同一组标签
-      # （self-hosted, linux, x64, omni-170），任务落到哪一台由调度决定 ——
-      # 2026-09-20 排障时"哪个 job 死在 debian-170b 上"只能靠事后翻
-      # /srv/gh-runner2 路径去猜。这一行让它出现在日志第一屏。
+      # 自报家门：托管 runner 每次都是全新一台 VM，这一屏能看出落到什么镜像、
+      # 工具链是否就绪（排障时不用靠猜路径去反推是哪台机器）。
       - name: Runner identity
         run: |
           echo "runner name : ${RUNNER_NAME:-?}"
@@ -178,19 +143,18 @@ jobs:
           echo "musl shim   : $(command -v x86_64-linux-musl-gcc || echo MISSING)"
           echo "sdk cache   : $(ls -d "$RUNNER_TOOL_CACHE"/openwrt-sdk/*/ 2>/dev/null | head -n1 || echo MISSING)"
 
-      # 检出用 `actions/checkout`：这个 workflow 的历次 run 里它都成功（2026-09-20 的
-      # run 35493262454 / 35494333810），而 LAN 镜像优先那套（release.yml 用的）在
-      # **刚推的 commit** 上会必然失败（镜像是拉镜像、滞后；见 release.yml 的
-      # run 35494791288），所以 ci.yml 不复制它 —— 那份三级兜底只放在真正需要
-      # "某个刚推的 sha 必须拿到"的 release 链路里。
+      # 检出用官方 `actions/checkout`（2026-10-03 起 release.yml 也不再走 LAN 镜像兜底，
+      # 同一个原因：托管 runner 直连 github.com）。
       - name: Checkout
         uses: actions/checkout@v4
 
-      - name: Rust 1.98.1 (pinned; no-op when the runner already has it)
+      - name: Rust 1.98.1 (pinned; installs only when missing)
         run: |
           set -uo pipefail
+          # 托管 runner 自带 rustup；这里只保证 rust-toolchain.toml 固定的 1.98.1 就位
+          # （缺就装，从官方 static.rust-lang.org 直连）。
           if ! command -v rustup >/dev/null 2>&1; then
-            echo "rustup missing -> install from sh.rustup.rs (dist via $RUSTUP_DIST_SERVER)"
+            echo "rustup missing -> install from sh.rustup.rs"
             curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs \
               | sh -s -- -y --default-toolchain none --profile minimal --no-modify-path
           fi
@@ -200,29 +164,6 @@ jobs:
           fi
           echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
           rustc --version && cargo --version
-
-      # crates 源：只写进**本 job 的检出目录**（`./.cargo/config.toml`，不动 runner
-      # 宿主的 `~/.cargo`），并先探一下镜像是否可达 —— 与 Gitea 侧同一套国内稀疏镜像
-      # （实测比 static.crates.io 快约 6×）。镜像不可达就直连 crates.io，绝不让
-      # "门禁卡在下载" 重演（这正是 run 35493262454 的失败形态）。
-      - name: Cargo source (domestic mirror when reachable)
-        run: |
-          code=$(curl -s --max-time 8 -o /dev/null -w '%{http_code}' https://rsproxy.cn/index/config.json || echo 000)
-          if [ "$code" = "200" ]; then
-            mkdir -p .cargo
-            printf '%s\n' \
-              '[source.crates-io]' \
-              'replace-with = "rsproxy-sparse"' \
-              '' \
-              '[source.rsproxy-sparse]' \
-              'registry = "sparse+https://rsproxy.cn/index/"' \
-              '' \
-              '[net]' \
-              'git-fetch-with-cli = true' > .cargo/config.toml
-            echo "crates -> rsproxy.cn (sparse)"
-          else
-            echo "rsproxy.cn unreachable (HTTP $code) -> plain crates.io"
-          fi
 
       - name: Rust cache
         uses: Swatinem/rust-cache@v2

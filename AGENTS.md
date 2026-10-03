@@ -100,6 +100,20 @@ Rust 编写的 IPTV 智能网关（组播→HTTP，splice 半零拷贝）。现�
   直接在 GitHub 上进行"**。因此上一条的"推完没有 CI 要等"不再成立：**push 后要读 `check`/`test` 两个 job 的结论**
   （`GET /gh-log?sha=<sha>`），红了当轮修完再推。本地 WSL 门禁仍可用（含出包与实体机验收卡），但**不再是唯一门禁**；
   发版链路（`v*` tag → `release.yml` → `gate` 复用 `ci.yml`）不变。
+- **更新（2026-10-03，用户指示）**：**不再使用自托管 runner，全部 job 改用 GitHub 官方托管 `ubuntu-latest`**
+  （`release.yml` 5 个 job + `ci.yml` 2 个 job）。随之移除的自托管适配：LAN Gitea 镜像四级兜底检出（→ `actions/checkout@v4`）、
+  两份 workflow 的 `RUSTUP_DIST_SERVER`/`RUSTUP_UPDATE_ROOT=rsproxy.cn`、`ci.yml` 的 `./.cargo/config.toml` 国内 crates 源
+  （托管 runner 在 Azure 出口，直连 github.com / static.rust-lang.org / crates.io），OpenWrt SDK 镜像顺序改为官方源优先。
+  ⚠️ **托管 runner 计分钟数**（私有库按额度）：`ci.yml` 的 `push: branches: [main]` 现在是**真成本**，要省额度就删掉那段 `push:`。
+  另：`release.yml` 里**已没有 `gate` job**（2026-09-18 按用户要求移除，发版链路不再复用 `ci.yml`），上一条里"gate 复用 ci.yml"是旧事实。
+  `self-hosted-smoke.yml` 仍是自托管冒烟（仅手动触发），与本次切换无关，保留不动。
+- **发布产物红线（2026-10-03 事故：`Failed to CreateArtifact: Artifact storage quota has been hit`）**：
+  **发版产物不得依赖 Actions artifact 存储**。私有库 artifact 额度只有 500 MB，仓库曾堆到 268 个 / 1064.9 MiB ⇒
+  `actions/upload-artifact` 全失败 ⇒ build job 红 ⇒ release job 被 skip ⇒ **tag 发版永远发不出去**（编译其实早已成功）。
+  现行做法：`resolve` 建 **draft release**（id 经 job outputs 传递）→ 各 build job 把 tar.gz 直传成 **Release 资产**（不占 artifact 配额）
+  → `release` job 汇总 `sha256sums.txt` 后 `PATCH draft=false` 发布；artifact 只留 `retention-days: 1` + `continue-on-error: true` 的调试副本。
+  **红线**：收尾**不得**改回 `softprops/action-gh-release` —— draft 按 tag 查不到（404），而同一个 tag **允许存在多个 Release**
+  （重复创建返回 201，不是 `already_exists`）⇒ "查不到就新建"会把资产分裂到两个 Release；必须按 id 直接 `PATCH`。
 - **发版（以及任何自动化失败）的 GitHub 运行日志，由 WSL 侧拉取**：打 `v*` tag（或手动 dispatch）触发
   `release.yml`（其 `gate` job 复用 `ci.yml`：`cargo check` + `cargo test`）。查错**不用 gh、不用任何外部工具/技能**：
   完整面板「回查」区每个 run 旁的**「日志」按钮** → `GET /gh-log?run=<id>`（或 `?sha=<sha>`，自动挑该提交的 run；
@@ -200,4 +214,4 @@ Rust 编写的 IPTV 智能网关（组播→HTTP，splice 半零拷贝）。现�
 
 ---
 
-> 最后更新：2026-09-20 17:00
+> 最后更新：2026-10-03 23:40
