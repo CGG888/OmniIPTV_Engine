@@ -1526,6 +1526,16 @@ struct ChannelState {
     gop: GopCache,
 }
 
+/// A takeover that is **not** the arithmetic continuation is still handed over
+/// when the gap is small: a decoder rides through a few missing frames. Above
+/// this many packets it is a line jump, and a jump must land on a random-access
+/// frame or the decoder shows garbage until the next one (field 2026-10-04:
+/// `NOT seamless — the player loses 6825 packets` after a premature FMT 4 switch).
+const REANCHOR_MIN_HOLE_PACKETS: i32 = 512;
+/// How long a re-anchored subscriber waits for a random-access frame before
+/// taking whatever arrives: a freeze has to end.
+const REANCHOR_WAIT: Duration = Duration::from_secs(3);
+
 struct Subscriber {
     id: u64,
     /// Write end owned by the channel (rx thread writes here).
@@ -1620,6 +1630,11 @@ struct Subscriber {
     /// instead of one big jump per [`LIVE_SKIP_MIN_INTERVAL`]-throttled cut.
     live_track: bool,
     /// When the last live-edge skip happened (thrash guard).
+    /// Set when a hand-over could not continue the client's stream (see the flush
+    /// branch that sets it): every frame is withheld until a random-access frame
+    /// arrives, so the viewer gets a short freeze instead of decoding a mid-GOP
+    /// jump. Holds the deadline — the wait must not last forever.
+    await_restart: Option<Instant>,
     last_skip_at: Option<Instant>,
     /// Live-edge skips performed for this client (diagnostics).
     live_skips: u64,
@@ -2895,6 +2910,7 @@ impl ChannelRegistry {
                 frames_deferred: 0,
                 frames_dropped: 0,
                 live_track: false,
+                await_restart: None,
                 last_skip_at: None,
                 live_skips: 0,
                 win_prev_frames_sent: 0,
@@ -3983,10 +3999,43 @@ fn channel_rx_loop_inner(channel: &Arc<Channel>) {
                             // as fast as its socket allows.
                             let mut queued_out = 0usize;
                             let mut queued = queued;
-                            // This is a **hand-over** backlog, not a slow client:
-                            // the whole window is handed over at once, so it is
-                            // bounded by [`HANDOVER_BACKLOG_MAX`] and not by the live
-                            // ceiling (see `queue_pending`).
+                            // A takeover that is **not** the arithmetic continuation and is
+                            // far off must not reach the decoder as a mid-GOP jump: frames
+                            // whose reference frame the client never received are the 花屏
+                            // the field reports (`NOT seamless — the player loses 6825
+                            // packets` after a premature FMT 4 switch). Drop this window and
+                            // wait for the next random-access frame instead — a short freeze,
+                            // then a clean picture.
+                            sub.await_restart = None;
+                            let off_by = h.hole_packets();
+                            // `None` = the hole could not be measured (no multicast frame
+                            // ever arrived), a negative value = it wrapped: both mean "not
+                            // a continuation", and both re-anchor.
+                            let off_far = match off_by {
+                                Some(p) => p < 0 || p >= REANCHOR_MIN_HOLE_PACKETS,
+                                None => true,
+                            };
+                            if !h.met() && off_far {
+                                info!(
+                                    "handover subscriber #{}: the multicast is {} the client's \
+                                     stream — re-anchoring on the next random-access frame instead \
+                                     of decoding a jump",
+                                    sub.id,
+                                    off_by
+                                        .map(|p| format!("{} packets off", p))
+                                        .unwrap_or_else(|| "an unknown distance off".to_string())
+                                );
+                                queued.clear();
+                                sub.hold_queue.clear();
+                                sub.await_restart = Some(now + REANCHOR_WAIT);
+                                h.set_queue_first(None);
+                                h.mark_released();
+                                continue;
+                            }
+                            // This is a **hand-over** backlog, not a slow client: the
+                            // whole window is handed over at once, so it is bounded by
+                            // [`HANDOVER_BACKLOG_MAX`] and not by the live ceiling (see
+                            // `queue_pending`).
                             sub.handover_backlog = true;
                             if h.live_jump() {
                                 // `?fcc_handover=live`: never make the client catch
@@ -4087,6 +4136,30 @@ fn channel_rx_loop_inner(channel: &Arc<Channel>) {
                     // A client that is still owed frames must be served in order:
                     // new frames join the tail of the backlog instead of
                     // overtaking it, and the backlog is drained as fast as the
+                    // Re-anchoring (see the flush branch that sets it): the client's
+                    // decoder needs a random-access frame first, so nothing may go on
+                    // the wire before one arrives. The deadline ends the wait even on a
+                    // stream that never sets the flag — a freeze must not last forever.
+                    if let Some(until) = sub.await_restart {
+                        let restart = is_restart_frame(frame);
+                        if restart || now >= until {
+                            sub.await_restart = None;
+                            info!(
+                                "subscriber #{}: re-anchored{}",
+                                sub.id,
+                                if restart {
+                                    " on a random-access frame"
+                                } else {
+                                    " on the first frame after the wait (no random-access frame \
+                                     arrived)"
+                                }
+                            );
+                        } else {
+                            sub.pending_dropped = sub.pending_dropped.saturating_add(1);
+                            pending_dropped_batch = pending_dropped_batch.saturating_add(1);
+                            continue;
+                        }
+                    }
                     // socket allows (never blocking the rx thread).
                     if !sub.pending.is_empty() {
                         if let Some(s) = stamp {
