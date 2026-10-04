@@ -1532,6 +1532,16 @@ struct ChannelState {
 /// frame or the decoder shows garbage until the next one (field 2026-10-04:
 /// `NOT seamless — the player loses 6825 packets` after a premature FMT 4 switch).
 const REANCHOR_MIN_HOLE_PACKETS: i32 = 512;
+/// A hand-over window with at least this many missing frames…
+const REANCHOR_MIN_WINDOW_MISSING: i32 = 256;
+/// …or at least this percentage of it is not handed to the decoder at all.
+///
+/// The 2026-10-04 log is the reason: the multicast leg lost 208 frames of a
+/// 1940-frame window (10.7%) **while the same channel's unicast burst lost
+/// none** on the same line at 56% load — the decoder would show that as 花屏 up
+/// to the next random-access frame anyway, so a short freeze is the better
+/// trade. A merely speckled window (1-2%) is still delivered.
+const REANCHOR_WINDOW_MISSING_PCT: i32 = 5;
 /// How long a re-anchored subscriber waits for a random-access frame before
 /// taking whatever arrives: a freeze has to end.
 const REANCHOR_WAIT: Duration = Duration::from_secs(3);
@@ -4015,15 +4025,38 @@ fn channel_rx_loop_inner(channel: &Arc<Channel>) {
                                 Some(p) => p < 0 || p >= REANCHOR_MIN_HOLE_PACKETS,
                                 None => true,
                             };
-                            if !h.met() && off_far {
+                            // A window that is **holey** is the other reason to freeze
+                            // rather than decode: the decoder shows those holes as 花屏
+                            // until the next random-access frame anyway. The field case
+                            // that defines it: the multicast leg lost 208 frames of a
+                            // 1940-frame window while the same channel's unicast burst
+                            // lost none, on the same line, at 56% load.
+                            let missing = if expected > 0 {
+                                (expected - queued.len() as i32).max(0)
+                            } else {
+                                0
+                            };
+                            let holey = expected > 0
+                                && (missing >= REANCHOR_MIN_WINDOW_MISSING
+                                    || missing * 100 >= expected * REANCHOR_WINDOW_MISSING_PCT);
+                            if (!h.met() && off_far) || holey {
+                                let why = if holey {
+                                    format!("the window is missing {} of {} frames", missing, expected)
+                                } else {
+                                    format!(
+                                        "the multicast is {} the client's stream",
+                                        off_by
+                                            .map(|p| format!("{} packets off", p))
+                                            .unwrap_or_else(|| {
+                                                "an unknown distance off".to_string()
+                                            })
+                                    )
+                                };
                                 info!(
-                                    "handover subscriber #{}: the multicast is {} the client's \
-                                     stream — re-anchoring on the next random-access frame instead \
-                                     of decoding a jump",
-                                    sub.id,
-                                    off_by
-                                        .map(|p| format!("{} packets off", p))
-                                        .unwrap_or_else(|| "an unknown distance off".to_string())
+                                    "handover subscriber #{}: {} — re-anchoring on the next \
+                                     random-access frame instead of handing a broken window to \
+                                     the decoder",
+                                    sub.id, why
                                 );
                                 queued.clear();
                                 sub.hold_queue.clear();
