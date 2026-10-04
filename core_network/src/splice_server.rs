@@ -1095,6 +1095,20 @@ fn fcc_prelude(
     // Continuity of the burst as it arrives (upstream loss / duplicated
     // datagrams) and where its first decodable frame is — see [`BurstContinuity`].
     let mut continuity = BurstContinuity::default();
+    // **Order the burst before it reaches the player.** The unicast feed can
+    // deliver a packet *late* (a redirect chain leaves two nodes pushing and the
+    // network can reorder), and writing it in arrival order puts the player's TS
+    // stream out of order — the decoder sees a continuity break and throws the
+    // access unit away: 花屏 until the next I-frame. The multicast path has had
+    // this window from the start; the burst path did not, which is exactly the
+    // "the same streams, only this engine shows it" difference the field
+    // reported — and why only the high-bitrate channels suffer (one late packet
+    // costs a whole, much larger access unit there).
+    // 2026-10-04 field log: every affected hand-over reported `missing N` **equal
+    // to** `duplicate N` (1/1, 3/3, 5/5) — those packets were late, not lost.
+    let mut reorder = crate::channel::ReorderWindow::new();
+    // Frames the window could never place (older than the window).
+    let mut late_dropped = 0u64;
     let mut buf = vec![0u8; 2048];
     let devnull = unsafe {
         libc::open(
@@ -1297,6 +1311,10 @@ fn fcc_prelude(
                             mcast_ip, mcast_port, src
                         );
                     } else if now_source != before {
+                        // A different node's feed can re-stamp the sequence space:
+                        // start the window over instead of calling every one of its
+                        // frames "late" forever.
+                        reorder = crate::channel::ReorderWindow::new();
                         info!(
                             "FCC {}:{} switching feed to {} (source switch #{})",
                             mcast_ip,
@@ -1329,65 +1347,101 @@ fn fcc_prelude(
                         deadline = sync_deadline;
                         continue;
                     };
-                    // Continuity of what actually arrived on the burst socket,
-                    // counted before (and independently of) the client write: our
-                    // own drops are the separate `backpressure` counter, so a gap
-                    // here can only mean the network/operator lost the packet.
-                    if let Some(stamp) = RtpStamp::parse(&buf[..n]) {
-                        // `is_restart_frame`: the TS random-access flag **or** a
-                        // payload IDR. Asking only for the flag made this report say
-                        // "first random-access (I-frame) at NONE observed" for the
-                        // field's operator on 2026-10-04 — a stream that does carry
-                        // IDRs, it just never flags them.
-                        continuity.note(stamp.seq, is_restart_frame(payload));
+                    // Order it before writing it (see `reorder` above). `Now` means
+                    // the arrival was in order: the window does **not** hand the
+                    // current frame back — the caller owns it (zero copy here, as in
+                    // the multicast rx loop) — so it is written first, followed by
+                    // whatever the window had held behind it.
+                    let mut ready: Vec<(Option<RtpStamp>, std::borrow::Cow<'_, [u8]>)> = Vec::new();
+                    match RtpStamp::parse(&buf[..n]) {
+                        Some(stamp) => match reorder.feed(stamp, payload) {
+                            crate::channel::ReorderFeed::Now(follow) => {
+                                ready.push((Some(stamp), std::borrow::Cow::Borrowed(payload)));
+                                ready.extend(
+                                    follow
+                                        .into_iter()
+                                        .map(|(s, b)| (Some(s), std::borrow::Cow::Owned(b))),
+                                );
+                            }
+                            crate::channel::ReorderFeed::Started(v)
+                            | crate::channel::ReorderFeed::Released(v) => ready.extend(
+                                v.into_iter().map(|(s, b)| (Some(s), std::borrow::Cow::Owned(b))),
+                            ),
+                            crate::channel::ReorderFeed::Buffered => {}
+                            crate::channel::ReorderFeed::Late => {
+                                late_dropped = late_dropped.saturating_add(1);
+                            }
+                        },
+                        // No RTP header (bare TS): nothing to order it by.
+                        None => ready.push((None, std::borrow::Cow::Borrowed(payload))),
                     }
-                    let delivered = match write_client(tcp_fd, payload) {
-                        Ok(true) => true,
-                        // The player is not reading this instant: drop the frame,
-                        // keep the session (see `write_client`).
-                        Ok(false) => {
-                            backpressure = backpressure.saturating_add(1);
-                            false
+                    let mut client_gone = false;
+                    for (stamp, bytes) in ready {
+                        let bytes = bytes.as_ref();
+                        // Continuity of what the **player** gets (the window has
+                        // already put it in order): a gap here is real loss, not a
+                        // late packet — the distinction the old arrival-order
+                        // accounting could not make.
+                        if let Some(s) = stamp {
+                            // `is_restart_frame`: the TS random-access flag **or** a
+                            // payload IDR. Asking only for the flag made this report say
+                            // "first random-access (I-frame) at NONE observed" for the
+                            // field's operator on 2026-10-04 — a stream that does carry
+                            // IDRs, it just never flags them.
+                            continuity.note(s.seq, is_restart_frame(bytes));
                         }
-                        Err(e) => {
-                            end_reason = "player write failed";
-                            debug!("FCC {}:{} client write: {}", mcast_ip, mcast_port, e);
-                            outcome = FccOutcome::ClientGone;
-                            break;
-                        }
-                    };
-                    if delivered {
-                        if let Some(t) = &traffic {
-                            t.add_tx(payload.len());
-                        }
-                    }
-                    // Publish the delivered progress for the handover rendezvous.
-                    // The rx thread compares every multicast frame against it and
-                    // arms the subscriber on the exact continuation frame.
-                    //
-                    // Only a frame that really reached the client may advance it:
-                    // publishing a **dropped** frame as delivered would make the
-                    // rendezvous arm past content the player never received, and
-                    // the flush (which only hands over sequences after the
-                    // reference) would then skip exactly the frames that filled
-                    // the hole. Anchoring on the last delivered frame lets the
-                    // multicast backlog hand the missing content over instead.
-                    if let Some(h) = handover {
-                        // PSI travels on both feeds: remember what the burst
-                        // carries, so a handover that lands mid-PSI-interval can
-                        // still start the client with a program map.
-                        h.note_psi(payload);
+                        let delivered = match write_client(tcp_fd, bytes) {
+                            Ok(true) => true,
+                            // The player is not reading this instant: drop the frame,
+                            // keep the session (see `write_client`).
+                            Ok(false) => {
+                                backpressure = backpressure.saturating_add(1);
+                                false
+                            }
+                            Err(e) => {
+                                end_reason = "player write failed";
+                                debug!("FCC {}:{} client write: {}", mcast_ip, mcast_port, e);
+                                outcome = FccOutcome::ClientGone;
+                                client_gone = true;
+                                break;
+                            }
+                        };
                         if delivered {
-                            if let Some(stamp) = crate::channel::RtpStamp::parse(&buf[..n]) {
-                                h.set_delivered(stamp);
-                                if h.armed() {
-                                    // The multicast is already at the next frame:
-                                    // stop the burst at once, the tail is a
-                                    // duplicate of what the multicast will deliver.
-                                    handover_armed = true;
+                            if let Some(t) = &traffic {
+                                t.add_tx(bytes.len());
+                            }
+                        }
+                        // Publish the delivered progress for the handover rendezvous.
+                        // The rx thread compares every multicast frame against it and
+                        // arms the subscriber on the exact continuation frame.
+                        //
+                        // Only a frame that really reached the client may advance it:
+                        // publishing a **dropped** frame as delivered would make the
+                        // rendezvous arm past content the player never received, and
+                        // the flush (which only hands over sequences after the
+                        // reference) would then skip exactly the frames that filled
+                        // the hole. Anchoring on the last delivered frame lets the
+                        // multicast backlog hand the missing content over instead.
+                        if let Some(h) = handover {
+                            // PSI travels on both feeds: remember what the burst
+                            // carries, so a handover that lands mid-PSI-interval can
+                            // still start the client with a program map.
+                            h.note_psi(bytes);
+                            if delivered {
+                                if let Some(s) = stamp {
+                                    h.set_delivered(s);
+                                    if h.armed() {
+                                        // The multicast is already at the next frame:
+                                        // stop the burst at once, the tail is a
+                                        // duplicate of what the multicast will deliver.
+                                        handover_armed = true;
+                                    }
                                 }
                             }
                         }
+                    }
+                    if client_gone {
+                        break;
                     }
                     // Media is flowing: the remaining wait is for the sync
                     // notification (bounded), not for the request/media phases.
@@ -1477,22 +1531,54 @@ fn fcc_prelude(
                         continue;
                     }
                     if let Some(payload) = crate::channel::fcc_media_payload(&buf[..n]) {
-                        tail_packets += 1;
                         if let Some(t) = &traffic {
                             t.add_rx(n);
                         }
-                        match write_client(tcp_fd, payload) {
-                            Ok(true) => {
-                                if let Some(t) = &traffic {
-                                    t.add_tx(payload.len());
+                        // Same ordering step as the main burst loop (and the same
+                        // window: this drain continues that stream).
+                        let mut ready: Vec<(Option<RtpStamp>, std::borrow::Cow<'_, [u8]>)> =
+                            Vec::new();
+                        match RtpStamp::parse(&buf[..n]) {
+                            Some(stamp) => match reorder.feed(stamp, payload) {
+                                crate::channel::ReorderFeed::Now(follow) => {
+                                    ready.push((Some(stamp), std::borrow::Cow::Borrowed(payload)));
+                                    ready.extend(
+                                        follow
+                                            .into_iter()
+                                            .map(|(s, b)| (Some(s), std::borrow::Cow::Owned(b))),
+                                    );
+                                }
+                                crate::channel::ReorderFeed::Started(v)
+                                | crate::channel::ReorderFeed::Released(v) => ready.extend(
+                                    v.into_iter().map(|(s, b)| (Some(s), std::borrow::Cow::Owned(b))),
+                                ),
+                                crate::channel::ReorderFeed::Buffered => {}
+                                crate::channel::ReorderFeed::Late => {
+                                    late_dropped = late_dropped.saturating_add(1);
+                                }
+                            },
+                            None => ready.push((None, std::borrow::Cow::Borrowed(payload))),
+                        }
+                        let mut write_failed = false;
+                        for (_stamp, bytes) in ready {
+                            let bytes = bytes.as_ref();
+                            tail_packets += 1;
+                            if let Some(t) = &traffic {
+                                t.add_tx(bytes.len());
+                            }
+                            match write_client(tcp_fd, bytes) {
+                                Ok(true) => {}
+                                Ok(false) => backpressure = backpressure.saturating_add(1),
+                                Err(_) => {
+                                    end_reason = "player write failed";
+                                    outcome = FccOutcome::ClientGone;
+                                    write_failed = true;
+                                    break;
                                 }
                             }
-                            Ok(false) => backpressure = backpressure.saturating_add(1),
-                            Err(_) => {
-                                end_reason = "player write failed";
-                                outcome = FccOutcome::ClientGone;
-                                break;
-                            }
+                        }
+                        if write_failed {
+                            break;
                         }
                     }
                 }
@@ -1538,10 +1624,12 @@ fn fcc_prelude(
     // One summary line for **every** exit path — including "the player left",
     // which used to be silent and left the FCC outcome (how many packets
     // actually arrived) invisible in the field logs.
+    let (reordered_rescued, window_lost, window_recycled) = reorder.counters();
     info!(
         "FCC {}:{} prelude ended as {:?} ({}) after {:?} ({} unicast packets / {} bytes, {} probes, \
-         {} non-TS dropped, {} slower-node dropped, {} backpressure drops, {} source switches [{}], \
-         media source {:?}, state {:?}, peer {})",
+         {} non-TS dropped, {} slower-node dropped, {} backpressure drops, reorder: {} rescued / {} \
+         late-dropped / {} declared lost / {} slot recycles, {} source switches [{}], media source \
+         {:?}, state {:?}, peer {})",
         mcast_ip,
         mcast_port,
         outcome,
@@ -1553,6 +1641,10 @@ fn fcc_prelude(
         non_media,
         foreign,
         backpressure,
+        reordered_rescued,
+        late_dropped,
+        window_lost,
+        window_recycled,
         sess.source_switches(),
         sess.source_stats(),
         sess.media_source(),
@@ -1624,8 +1716,12 @@ fn fcc_handover_wait(
     let mut tail_packets = 0u64;
     let mut silent_polls = 0u32;
     // Continuity of the tail frames (same accounting as the main burst loop: the
-    // tail is still the operator's unicast feed, not the multicast).
+    // tail is still the operator's unicast feed, not the multicast) — and the
+    // same reorder window, for the same reason (a late tail packet written in
+    // arrival order breaks the player's TS continuity).
     let mut continuity = BurstContinuity::default();
+    let mut reorder = crate::channel::ReorderWindow::new();
+    let mut late_dropped = 0u64;
     while Instant::now() < deadline {
         if handover.armed() {
             return tail_packets;
@@ -1657,24 +1753,54 @@ fn fcc_handover_wait(
                     if let Some(t) = traffic {
                         t.add_rx(n);
                     }
-                    if let Some(stamp) = RtpStamp::parse(&buf[..n]) {
-                        // `is_restart_frame`: the TS random-access flag **or** a
-                        // payload IDR. Asking only for the flag made this report say
-                        // "first random-access (I-frame) at NONE observed" for the
-                        // field's operator on 2026-10-04 — a stream that does carry
-                        // IDRs, it just never flags them.
-                        continuity.note(stamp.seq, is_restart_frame(payload));
+                    // Same ordering step as the main burst loop: `Now` hands back
+                    // only the frames the window had held, the current one is
+                    // written from the receive buffer (zero copy).
+                    let mut ready: Vec<(Option<RtpStamp>, std::borrow::Cow<'_, [u8]>)> = Vec::new();
+                    match RtpStamp::parse(&buf[..n]) {
+                        Some(stamp) => match reorder.feed(stamp, payload) {
+                            crate::channel::ReorderFeed::Now(follow) => {
+                                ready.push((Some(stamp), std::borrow::Cow::Borrowed(payload)));
+                                ready.extend(
+                                    follow
+                                        .into_iter()
+                                        .map(|(s, b)| (Some(s), std::borrow::Cow::Owned(b))),
+                                );
+                            }
+                            crate::channel::ReorderFeed::Started(v)
+                            | crate::channel::ReorderFeed::Released(v) => ready.extend(
+                                v.into_iter().map(|(s, b)| (Some(s), std::borrow::Cow::Owned(b))),
+                            ),
+                            crate::channel::ReorderFeed::Buffered => {}
+                            crate::channel::ReorderFeed::Late => {
+                                late_dropped = late_dropped.saturating_add(1);
+                            }
+                        },
+                        None => ready.push((None, std::borrow::Cow::Borrowed(payload))),
                     }
-                    if write_client(tcp_fd, payload).is_err() {
+                    let mut write_failed = false;
+                    for (stamp, bytes) in ready {
+                        let bytes = bytes.as_ref();
+                        if let Some(s) = stamp {
+                            // `is_restart_frame`: the TS random-access flag **or** a
+                            // payload IDR — see the main burst loop.
+                            continuity.note(s.seq, is_restart_frame(bytes));
+                        }
+                        if write_client(tcp_fd, bytes).is_err() {
+                            write_failed = true;
+                            break;
+                        }
+                        if let Some(t) = traffic {
+                            t.add_tx(bytes.len());
+                        }
+                        tail_packets += 1;
+                        handover.note_psi(bytes);
+                        if let Some(s) = stamp {
+                            handover.set_delivered(s);
+                        }
+                    }
+                    if write_failed {
                         break;
-                    }
-                    if let Some(t) = traffic {
-                        t.add_tx(payload.len());
-                    }
-                    tail_packets += 1;
-                    handover.note_psi(payload);
-                    if let Some(stamp) = crate::channel::RtpStamp::parse(&buf[..n]) {
-                        handover.set_delivered(stamp);
                     }
                 }
             }
@@ -1704,6 +1830,12 @@ fn fcc_handover_wait(
     // that verdict, and printing it before the flush would misreport it.
     settle_release(handover);
     if continuity.forwarded > 0 {
+        let (rescued, lost, recycled) = reorder.counters();
+        info!(
+            "FCC {}:{} burst tail reorder: {} rescued / {} late-dropped / {} declared lost / {} \
+             slot recycles",
+            mcast_ip, mcast_port, rescued, late_dropped, lost, recycled
+        );
         continuity.report(mcast_ip, mcast_port, "burst tail");
     }
     tail_packets

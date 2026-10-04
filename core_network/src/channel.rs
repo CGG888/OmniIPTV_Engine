@@ -279,7 +279,7 @@ const REORDER_INIT_COLLECT: usize = 8;
 const REORDER_INIT_WAIT: Duration = Duration::from_millis(30);
 
 /// What the rx loop must deliver after feeding one datagram into [`ReorderWindow`].
-enum ReorderFeed {
+pub(crate) enum ReorderFeed {
     /// The caller's own frame continues the sequence: deliver it, then these
     /// buffered follow-ups, in order.
     Now(Vec<(RtpStamp, Vec<u8>)>),
@@ -304,8 +304,15 @@ enum ReadyFrame<'a> {
     Owned(RtpStamp, Vec<u8>),
 }
 
-/// The window itself (one per channel, like the reference's per-stream context).
-struct ReorderWindow {
+/// The window itself (one per stream, like the reference's per-stream context).
+///
+/// Used by **both** receive paths: the multicast rx loop here, and the FCC
+/// unicast burst in `splice_server` — the burst needs it for exactly the same
+/// reason (see [`ReorderWindow::feed`]), and leaving it out is what made a
+/// late-arriving burst packet corrupt the player's TS stream on high-bitrate
+/// channels (2026-10-04 field log: `missing N` and `duplicate N` always equal,
+/// i.e. those packets were late, not lost).
+pub(crate) struct ReorderWindow {
     slots: Vec<Option<(RtpStamp, Vec<u8>)>>,
     /// Next sequence to deliver.
     base: u16,
@@ -325,7 +332,7 @@ struct ReorderWindow {
 }
 
 impl ReorderWindow {
-    fn new() -> Self {
+    pub(crate) fn new() -> Self {
         Self {
             slots: (0..REORDER_WINDOW).map(|_| None).collect(),
             base: 0,
@@ -397,7 +404,7 @@ impl ReorderWindow {
         out
     }
 
-    fn feed(&mut self, stamp: RtpStamp, frame: &[u8]) -> ReorderFeed {
+    pub(crate) fn feed(&mut self, stamp: RtpStamp, frame: &[u8]) -> ReorderFeed {
         if self.phase == 0 {
             self.base = stamp.seq;
             self.phase = 1;
@@ -466,6 +473,13 @@ impl ReorderWindow {
         }
         self.store(stamp, frame);
         ReorderFeed::Buffered
+    }
+
+    /// `(reordered, lost, recycled)` for the field report: how many frames the
+    /// window rescued from reordering, how many sequences it had to step over,
+    /// and how many slots it recycled (a starved window).
+    pub(crate) fn counters(&self) -> (u64, u64, u64) {
+        (self.reordered, self.lost, self.recycled)
     }
 }
 
