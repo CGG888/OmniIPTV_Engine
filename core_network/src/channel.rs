@@ -1490,8 +1490,9 @@ struct ChannelState {
     /// failure is visible without reading the join-time log line: compare it
     /// with the configured `[network] recv_buffer_size`.
     recv_buffer_effective: u64,
-    /// Frames dropped because a client's backlog hit [`PENDING_FRAMES_MAX`]
-    /// (it stopped draining for long enough to fall hopelessly behind).
+    /// Frames dropped because a client's backlog hit its ceiling — the live cap
+    /// ([`PENDING_FRAMES_MAX`]), or the bigger hand-over cap
+    /// ([`HANDOVER_BACKLOG_MAX`]) while a hand-over backlog was draining.
     pending_drops_total: u64,
     /// Times a client's socket was full when a frame was due (backpressure
     /// events). Non-zero with `pending_drops_total == 0` is the healthy case:
