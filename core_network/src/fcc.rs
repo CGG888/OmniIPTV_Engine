@@ -198,11 +198,18 @@ pub struct SourceArbiter {
     last_seen: std::collections::HashMap<Ipv4Addr, Instant>,
     switches: u32,
     dropped: u64,
+    /// Distinct nodes that have pushed media (see [`SourceArbiter::accept`]): the
+    /// caller acts on the *first* sign of a second one, which is where the
+    /// double-push starts costing the uplink.
+    nodes: u32,
 }
 
 impl SourceArbiter {
     /// Record one media datagram; `true` = forward it to the client.
     pub fn accept(&mut self, ip: Ipv4Addr, bytes: usize, now: Instant) -> bool {
+        if !self.bytes.contains_key(&ip) {
+            self.nodes = self.nodes.saturating_add(1);
+        }
         *self.bytes.entry(ip).or_insert(0) += bytes as u64;
         self.last_seen.insert(ip, now);
         let started = *self.started.get_or_insert(now);
@@ -259,6 +266,13 @@ impl SourceArbiter {
     /// pushing (and still loading the uplink) until they are told to stop.
     pub fn pushing(&self) -> Vec<Ipv4Addr> {
         self.bytes.keys().copied().collect()
+    }
+
+    /// How many distinct nodes have pushed. Cheap enough to read per datagram,
+    /// which is what lets the caller stop a loser the moment it appears instead of
+    /// on the next sweep.
+    pub fn nodes(&self) -> u32 {
+        self.nodes
     }
 
     /// `10.255.168.35=2.10MiB, 10.255.168.38=0.50MiB` — every node that pushed.
@@ -719,6 +733,11 @@ impl Session {
     /// Every node pushing media into this session (see [`SourceArbiter::pushing`]).
     pub fn pushing_nodes(&self) -> Vec<Ipv4Addr> {
         self.arbiter.pushing()
+    }
+
+    /// How many distinct nodes have pushed (see [`SourceArbiter::nodes`]).
+    pub fn pushing_nodes_count(&self) -> u32 {
+        self.arbiter.nodes()
     }
 
     /// Tell a node that pushed but did **not** win the arbitration to stop.

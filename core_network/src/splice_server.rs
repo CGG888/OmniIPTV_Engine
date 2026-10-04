@@ -97,6 +97,9 @@ pub fn start_front_server(
     let registry_handle = Arc::clone(&registry);
 
     let listener = TcpListener::bind(cfg.public_addr)?;
+    // Size the kernel's pre-socket receive path once, here: the softirq backlog
+    // sits in front of every socket this server uses (see `iface::tune_kernel_rx`).
+    iface::tune_kernel_rx();
     info!(
         "Front server listening on {} (backend: {}, multicast iface: {:?})",
         cfg.public_addr, cfg.backend_addr, cfg.multicast_interface
@@ -1323,7 +1326,10 @@ fn fcc_prelude(
                     // The loser's datagrams are dropped in software anyway; this
                     // also stops them from arriving.
                     since_loser_sweep = since_loser_sweep.saturating_add(1);
-                    if since_loser_sweep >= 512 {
+                    // Act on the **first** sign of a second node — that onset is
+                    // exactly where the multicast lost its frames — and keep a slow
+                    // sweep for one that appears late.
+                    if sess.pushing_nodes_count() > 1 || since_loser_sweep >= 512 {
                         since_loser_sweep = 0;
                         if let Some(locked) = sess.media_source() {
                             for node in sess.pushing_nodes() {

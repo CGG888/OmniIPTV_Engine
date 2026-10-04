@@ -257,6 +257,69 @@ pub fn set_socket_buffer(
     Ok((0, false))
 }
 
+/// Recommended floor for `net.core.netdev_max_backlog` (the per-CPU queue the
+/// softirq fills *before* any socket sees a datagram): 4096 packets ≈ 0.6 s of a
+/// ~7 kpps double-pull, against a stock 1000 ≈ 140 ms.
+#[cfg(target_os = "linux")]
+const RX_BACKLOG_MIN: u32 = 4096;
+/// Recommended floor for `net.core.dev_weight` (how many packets one NAPI poll
+/// may hand up): a single low-weight poll during a rate spike is enough to
+/// overflow the backlog above.
+#[cfg(target_os = "linux")]
+const RX_DEV_WEIGHT_MIN: u32 = 512;
+
+/// Raise the kernel's **pre-socket** receive-path limits (never lowers them).
+///
+/// Field 2026-10-04: once the FCC burst was clean (`burst lost 0`), the
+/// **multicast** prefetch still lost 77–192 frames per affected hand-over, with
+/// the largest hole 2–9 frames into the window — i.e. at the moment the second
+/// stream starts and the packet rate doubles. Both streams share one NIC, so a
+/// loss that hits only the multicast (whose socket buffer is 32 MB and never
+/// filled) points at the per-queue softirq backlog rather than at the sockets:
+/// multicast replication can land on a single RX queue.
+///
+/// Best-effort by design: this is an appliance daemon that already runs as root
+/// on OpenWrt, the values are only ever *raised*, and a read-only `/proc` just
+/// logs and moves on. Both outcomes are logged, so the next field log says what
+/// the receive path was actually configured with.
+#[cfg(target_os = "linux")]
+pub fn tune_kernel_rx() {
+    for (path, name, min) in [
+        ("/proc/sys/net/core/netdev_max_backlog", "netdev_max_backlog", RX_BACKLOG_MIN),
+        ("/proc/sys/net/core/dev_weight", "dev_weight", RX_DEV_WEIGHT_MIN),
+    ] {
+        let current = std::fs::read_to_string(path)
+            .ok()
+            .and_then(|v| v.trim().parse::<u32>().ok());
+        match current {
+            Some(v) if v >= min => tracing::info!("kernel receive path: {} = {} (ok)", name, v),
+            Some(v) => match std::fs::write(path, format!("{}\n", min)) {
+                Ok(()) => tracing::warn!(
+                    "kernel receive path: {} raised {} → {} — this is the per-CPU queue in \
+                     front of the sockets, and the old value drops datagrams before any \
+                     socket buffer can help",
+                    name,
+                    v,
+                    min
+                ),
+                Err(e) => tracing::warn!(
+                    "kernel receive path: {} = {} is below the recommended {} and could not be \
+                     raised ({}); set it in /etc/sysctl.conf",
+                    name,
+                    v,
+                    min,
+                    e
+                ),
+            },
+            None => tracing::debug!("kernel receive path: {} not readable", name),
+        }
+    }
+}
+
+/// Non-Linux stub: the engine only serves on Linux, and nothing calls this there.
+#[cfg(not(target_os = "linux"))]
+pub fn tune_kernel_rx() {}
+
 #[cfg(all(test, target_os = "linux"))]
 mod tests {
     use super::*;
