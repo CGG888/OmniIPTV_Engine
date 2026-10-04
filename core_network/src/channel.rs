@@ -539,11 +539,34 @@ enum Observe {
 /// happens.
 const HOLD_QUEUE_FRAMES: usize = 8192;
 
-/// Ceiling for [`Subscriber::pending`] (frames owed to a client whose socket is
-/// full). 4096 frames ≈ 5.5 MB at 1350 B/frame — far above the biggest handover
-/// backlog seen in the field (1632 frames) with room for what arrives while it
-/// drains, and low enough that one hopeless client cannot eat a router's RAM.
+/// Ceiling for [`Subscriber::pending`] on the **live** path (frames owed to a
+/// client whose socket is full). 4096 frames ≈ 5.5 MB at 1350 B/frame — low
+/// enough that one hopeless client cannot eat a router's RAM.
+///
+/// It is *not* the ceiling for a hand-over backlog: see [`HANDOVER_BACKLOG_MAX`]
+/// for why that distinction is load-bearing.
 const PENDING_FRAMES_MAX: usize = 4096;
+
+/// Ceiling for a **hand-over backlog** — the frames a client is owed at the moment
+/// the unicast burst hands over to the multicast.
+///
+/// The flush moves the whole hold window over in one go, so the destination queue
+/// has to be at least as large as the queue it came from ([`HOLD_QUEUE_FRAMES`]);
+/// otherwise the transfer silently trims its own **head**, which is exactly the
+/// content that continues the client's stream at the switch.
+///
+/// Field evidence (2026-10-04, `omniiptv.log.2026-10-04`, both hand-overs of that
+/// day; the ceiling was `PENDING_FRAMES_MAX` then):
+///   * window 5550 frames → 1454 frames dropped at the rendezvous;
+///   * window 5389 frames → 1293 frames dropped.
+/// The dropped prefix begins **at the switch**, so the decoder was handed a
+/// mid-GOP stream and showed 花屏 until the next I-frame — the "转组播时还是有一点点
+/// 花屏" report — while the log blamed the client ("client is 4095 frames behind
+/// and not draining (socket buffer full)").
+///
+/// Transient by construction: it only applies while a hand-over backlog is
+/// draining, and that queue is released as soon as the client catches up.
+const HANDOVER_BACKLOG_MAX: usize = HOLD_QUEUE_FRAMES;
 
 /// How long a client gets to make progress on a handover backlog before the
 /// engine concludes it cannot drain it and switches it to live-edge tracking.
@@ -946,6 +969,76 @@ pub fn has_random_access(frame: &[u8]) -> bool {
     })
 }
 
+/// True when the frame opens a **video access unit whose first slice is an IDR**.
+///
+/// [`has_random_access`] reads the TS adaptation-field flag, and an operator may
+/// simply never set it: the field log of 2026-10-04 says
+/// `first random-access (I-frame) at NONE observed in 9014 frames` for **both**
+/// hand-overs of that day. Every "restart on a decodable frame" decision then
+/// degenerates to a mid-GOP cut — and a mid-GOP cut *is* 花屏 until the next
+/// I-frame, which is the whole reason the alignment exists.
+///
+/// So look at the payload instead: the first packet of a PES (`PUSI`) whose
+/// `stream_id` is a video stream, then the elementary stream's start codes. H.264
+/// IDR (NAL type 5) and HEVC IDR/CRA (NAL types 19/20/21) both count.
+///
+/// Cheap enough for the paths it is used on: a frame carries a handful of 188-byte
+/// TS packets, and only the `PUSI` packet of an access unit can carry its first
+/// slice, so everything else is skipped by one byte test.
+fn is_idr_access_unit(frame: &[u8]) -> bool {
+    for pkt in frame.chunks_exact(TS_PACKET_SIZE) {
+        // Only the packet that starts the PES can carry the NAL header we want.
+        if pkt[0] != TS_SYNC_BYTE || pkt[1] & 0x40 == 0 {
+            continue;
+        }
+        let afc = (pkt[3] >> 4) & 0x03;
+        if afc == 0 {
+            continue;
+        }
+        // Adaptation field (if any) sits between the header and the payload.
+        let off = if afc == 2 || afc == 3 { 5 + pkt[4] as usize } else { 4 };
+        if off + 9 > pkt.len() || pkt[off] != 0 || pkt[off + 1] != 0 || pkt[off + 2] != 1 {
+            continue;
+        }
+        // PES `stream_id`: 0xE0..=0xEF is video (audio/PSI would otherwise be
+        // scanned for start codes and could match by accident). The range bounds
+        // are spelled `u8` on purpose: `RangeInclusive::contains` is generic over
+        // the item type, so bare literals would fall back to `i32` and not compile.
+        if !(0xE0u8..=0xEFu8).contains(&pkt[off + 3]) {
+            continue;
+        }
+        let es_start = off + 9 + pkt[off + 8] as usize;
+        if es_start >= pkt.len() {
+            continue;
+        }
+        let es = &pkt[es_start..];
+        for i in 0..es.len().saturating_sub(3) {
+            if es[i] != 0 || es[i + 1] != 0 || es[i + 2] != 1 {
+                continue;
+            }
+            let nal = es[i + 3];
+            // H.264: 1-byte NAL header, `nal_unit_type = byte & 0x1F`, IDR = 5.
+            // HEVC: 2-byte NAL header, type = first byte >> 1, IDR_W_RADL/IDR_N_LP/CRA.
+            if (nal & 0x1F) == 5 || matches!(nal >> 1, 19 | 20 | 21) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// "Could the decoder restart here?" — the question every deliberate jump in this
+/// crate asks: the TS random-access flag when the stream sets it, plus the
+/// payload-level IDR for the streams that do not ([`is_idr_access_unit`]).
+///
+/// Public because the FCC burst report asks the same question (whether the burst
+/// starts on a decodable frame), and it must give the same answer there: the
+/// 2026-10-04 field log said `first random-access (I-frame) at NONE observed in
+/// 9014 frames` for a stream that does carry IDRs, just without the flag.
+pub fn is_restart_frame(frame: &[u8]) -> bool {
+    has_random_access(frame) || is_idr_access_unit(frame)
+}
+
 /// How many leading frames of a backlog to **skip** so that at most `keep`
 /// frames remain, preferring to restart on a decodable frame.
 ///
@@ -959,7 +1052,7 @@ fn catchup_cut(frames: &[(RtpStamp, Vec<u8>)], keep: usize) -> usize {
     let drop_from = frames.len() - keep;
     let search_end = (drop_from + HANDOVER_IFRAME_SEARCH).min(frames.len());
     for (i, (_, bytes)) in frames.iter().enumerate().take(search_end).skip(drop_from) {
-        if has_random_access(bytes) {
+        if is_restart_frame(bytes) {
             return i;
         }
     }
@@ -981,7 +1074,7 @@ fn live_skip_len(frames: &[(RtpStamp, Vec<u8>)], target: usize, search: usize) -
     }
     let start = frames.len() - target;
     let end = start.saturating_add(search).min(frames.len());
-    (start..end).find(|&i| has_random_access(&frames[i].1))
+    (start..end).find(|&i| is_restart_frame(&frames[i].1))
 }
 
 
@@ -1464,8 +1557,15 @@ struct Subscriber {
     /// **resumed** instead of being truncated — a truncated frame breaks the
     /// client's 188-byte TS alignment for the rest of the stream.
     pending_sent: usize,
-    /// Frames thrown away because `pending` hit [`PENDING_FRAMES_MAX`]
-    /// (a client that far behind is not playing this stream live).
+    /// True while this subscriber is draining a **hand-over backlog**: the flush
+    /// moved the whole hold window into `pending` at once, so the backlog is
+    /// bounded by [`HANDOVER_BACKLOG_MAX`] instead of [`PENDING_FRAMES_MAX`].
+    /// Cleared lazily (in `queue_pending`) once the backlog is back under the live
+    /// cap, which keeps a slow live client bounded by the live ceiling again.
+    handover_backlog: bool,
+    /// Frames thrown away because `pending` hit its ceiling
+    /// ([`PENDING_FRAMES_MAX`] on the live path, [`HANDOVER_BACKLOG_MAX`] while a
+    /// hand-over backlog is draining).
     pending_dropped: u64,
     /// How many times the backlog drain hit a full socket and had to wait for
     /// the next batch (i.e. the client pushed back). Non-zero with
@@ -1493,8 +1593,8 @@ struct Subscriber {
     /// "the player hiccuped and the engine absorbed it" case.
     frames_deferred: u64,
     /// Frames the engine genuinely **threw away** for this client: either the
-    /// backlog hit [`PENDING_FRAMES_MAX`] (the oldest frames are discarded to
-    /// stay near the live edge) or a catch-up jump skipped them deliberately.
+    /// backlog hit its ceiling (the oldest frames are discarded to stay near the
+    /// live edge) or a catch-up jump skipped them deliberately.
     /// Any non-zero value is visible damage in the client's picture — unlike
     /// `frames_deferred`, which is recovered.
     frames_dropped: u64,
@@ -1668,19 +1768,49 @@ impl Subscriber {
 
     /// Queue a frame the client is owed but whose socket would not take it.
     ///
-    /// Bounded by [`PENDING_FRAMES_MAX`]: at the ceiling the **oldest** frame is
-    /// dropped (and counted) — a client that far behind is not playing this
-    /// stream live anyway, and dropping the oldest makes the backlog converge on
-    /// the live edge instead of drifting further behind forever.
+    /// Bounded by the subscriber's current ceiling — [`PENDING_FRAMES_MAX`] on the
+    /// live path, [`HANDOVER_BACKLOG_MAX`] while a hand-over backlog is draining.
+    /// At the ceiling the **oldest** frame is dropped (and counted): a client that
+    /// far behind is not playing this stream live anyway, and dropping the oldest
+    /// makes the backlog converge on the live edge instead of drifting further
+    /// behind forever.
+    ///
+    /// The two ceilings mean two different things, and the log has to say which one
+    /// was hit: over the **live** cap is a client that cannot drain what it is owed;
+    /// over the **hand-over** cap means even the whole hand-over window did not fit,
+    /// i.e. content is lost at the switch — an engine-side defect, not a slow client
+    /// (the 2026-10-04 field log read the old wording as "the client is too slow"
+    /// while in fact the flush was trimming its own head).
     fn queue_pending(&mut self, stamp: Option<RtpStamp>, frame: &[u8]) {
-        if self.pending.len() >= PENDING_FRAMES_MAX {
+        let ceiling = if self.handover_backlog {
+            HANDOVER_BACKLOG_MAX
+        } else {
+            PENDING_FRAMES_MAX
+        };
+        if self.pending.len() >= ceiling {
+            let over_handover = self.handover_backlog;
+            let head = self.pending.front().map(|(s, _)| s.seq);
             self.pending.pop_front();
             // The frame that was partially on the wire is gone with it: the
             // next one starts a fresh write.
             self.pending_sent = 0;
             self.pending_dropped = self.pending_dropped.saturating_add(1);
             self.frames_dropped = self.frames_dropped.saturating_add(1);
-            if self.pending_dropped % 512 == 1 {
+            if over_handover {
+                if self.pending_dropped % 256 == 1 {
+                    warn!(
+                        "subscriber #{}: hand-over backlog hit its ceiling ({} frames, ceiling \
+                         {}) — dropping the oldest frame (seq {:?}, {} dropped so far): content is \
+                         lost at the switch, and this is the engine running out of backlog room, \
+                         not the client being slow",
+                        self.id,
+                        self.pending.len(),
+                        ceiling,
+                        head,
+                        self.pending_dropped
+                    );
+                }
+            } else if self.pending_dropped % 512 == 1 {
                 warn!(
                     "subscriber #{}: client is {} frames behind and not draining \
                      (socket buffer full) — dropping the oldest frames to stay near \
@@ -1719,6 +1849,24 @@ impl Subscriber {
     /// stops and keeps the rest for the next batch: the rx thread must never
     /// block on one viewer (see [`Subscriber::pending`]).
     fn drain_pending(&mut self, now: Instant, zombie_after: Duration) -> bool {
+        let alive = self.drain_pending_inner(now, zombie_after);
+        // Draining is the only way a backlog shrinks, so this is where a subscriber
+        // goes back to the live ceiling once its hand-over backlog is under it again
+        // (which also hands it back to the rx loop's catch-up watchdog).
+        self.maybe_end_handover_backlog();
+        alive
+    }
+
+    /// A hand-over backlog that has fallen back under the live cap is a live
+    /// backlog again — see [`HANDOVER_BACKLOG_MAX`].
+    fn maybe_end_handover_backlog(&mut self) {
+        if self.handover_backlog && self.pending.len() <= PENDING_FRAMES_MAX {
+            self.handover_backlog = false;
+        }
+    }
+
+    /// [`Subscriber::drain_pending`] without the ceiling bookkeeping.
+    fn drain_pending_inner(&mut self, now: Instant, zombie_after: Duration) -> bool {
         // The frame is taken **out** of the queue for the duration of the write:
         // `write_frame` needs `&mut self`, so holding a `front()` borrow across
         // the call does not compile. Putting it back on backpressure keeps the
@@ -2722,6 +2870,7 @@ impl ChannelRegistry {
                 hold_queue: VecDeque::new(),
                 pending: VecDeque::new(),
                 pending_sent: 0,
+                handover_backlog: false,
                 pending_dropped: 0,
                 pending_stalls: 0,
                 pending_since: None,
@@ -3753,15 +3902,27 @@ fn channel_rx_loop_inner(channel: &Arc<Channel>) {
                                 h.met()
                             );
                             if expected > 0 && (queued.len() as i32) < expected {
+                                // Where the first hole sits decides what the viewer
+                                // sees: an interior hole reaches the decoder mid-GOP
+                                // (花屏 until the next I-frame), while a hole at the
+                                // very head is the switch point itself. Reporting the
+                                // position is what tells the two apart in the field.
+                                let first_hole = queued
+                                    .windows(2)
+                                    .position(|w| w[1].0.seq.wrapping_sub(w[0].0.seq) != 1)
+                                    .map(|i| (i, queued[i].0.seq));
                                 warn!(
                                     "handover subscriber #{}: the buffered multicast is missing {} \
-                                     frames ({} held of {} expected) — the group lost packets while \
-                                     the burst was running (both streams share the IPTV uplink); \
-                                     the flush hands that hole to the decoder",
+                                     frames ({} held of {} expected; first hole at offset {:?}, seq \
+                                     {:?}) — the group lost packets while the burst was also running \
+                                     (both streams share the IPTV uplink); the flush hands that hole \
+                                     to the decoder",
                                     sub.id,
                                     expected - queued.len() as i32,
                                     queued.len(),
-                                    expected
+                                    expected,
+                                    first_hole.map(|(i, _)| i),
+                                    first_hole.map(|(_, s)| s)
                                 );
                             }
                             for pkt in inject {
@@ -3781,6 +3942,11 @@ fn channel_rx_loop_inner(channel: &Arc<Channel>) {
                             // as fast as its socket allows.
                             let mut queued_out = 0usize;
                             let mut queued = queued;
+                            // This is a **hand-over** backlog, not a slow client:
+                            // the whole window is handed over at once, so it is
+                            // bounded by [`HANDOVER_BACKLOG_MAX`] and not by the live
+                            // ceiling (see `queue_pending`).
+                            sub.handover_backlog = true;
                             if h.live_jump() {
                                 // `?fcc_handover=live`: never make the client catch
                                 // up. Keep only the newest window (aligned to a
@@ -5105,6 +5271,116 @@ mod tests {
         assert_eq!(catchup_cut(&with_idr, HANDOVER_CATCHUP_KEEP), idr_at);
     }
 
+    /// The alignment must also work on a stream that carries **no** TS
+    /// random-access flag — the field's operator (2026-10-04 log: `first
+    /// random-access (I-frame) at NONE observed in 9014 frames`, on both hand-overs
+    /// of that day), otherwise every skip lands mid-GOP and 花屏 is the result.
+    #[test]
+    fn idr_is_recognized_without_the_ts_random_access_flag() {
+        let idr = ts_pes_frame(5, true);
+        assert!(!has_random_access(&idr), "the operator's stream sets no RA flag");
+        assert!(is_idr_access_unit(&idr), "the payload IDR must still be found");
+        assert!(is_restart_frame(&idr));
+
+        // A P-slice is not a restart point.
+        let p_slice = ts_pes_frame(1, true);
+        assert!(!is_idr_access_unit(&p_slice));
+        assert!(!is_restart_frame(&p_slice));
+
+        // HEVC IDR_W_RADL (type 19 → 0x26) is recognized through its own header.
+        assert!(is_idr_access_unit(&ts_pes_frame(19, false)));
+
+        // Audio PES (`stream_id` 0xC0) is never scanned for NAL start codes.
+        let mut audio = ts_pes_frame(5, true);
+        audio[7] = 0xC0;
+        assert!(!is_idr_access_unit(&audio));
+
+        // A packet that does not start a PES carries no NAL header to find.
+        let mut mid_au = ts_pes_frame(5, true);
+        mid_au[1] = 0x00;
+        assert!(!is_idr_access_unit(&mid_au));
+    }
+
+    /// …and every deliberate jump must then land on that payload IDR instead of
+    /// cutting mid-GOP.
+    #[test]
+    fn skips_align_on_a_payload_idr_stream() {
+        let p_slice = ts_pes_frame(1, true);
+        let idr = ts_pes_frame(5, true);
+        let mut frames: Vec<(RtpStamp, Vec<u8>)> = (0..1000u16)
+            .map(|i| (RtpStamp { seq: i, ts: i as u32 * 3600 }, p_slice.clone()))
+            .collect();
+        // One IDR sits inside both search windows (live skip: 700..1000; handover
+        // cut: 600..800).
+        frames[720].1 = idr;
+        assert!(!has_random_access(&frames[720].1), "only the payload says so");
+        assert_eq!(
+            live_skip_len(&frames, LIVE_TARGET_FRAMES, LIVE_SKIP_RA_SEARCH),
+            Some(720)
+        );
+        assert_eq!(catchup_cut(&frames, HANDOVER_CATCHUP_KEEP), 720);
+    }
+
+    /// The regression this fix exists for: the field's hand-over windows were 5550
+    /// and 5389 frames, and the live cap (4096) made the flush drop its own **head**
+    /// — exactly the frames that continue the client's stream at the switch
+    /// (2026-10-04: 1454 and 1293 frames dropped, "转组播时还是有一点点花屏").
+    #[test]
+    fn a_handover_backlog_survives_the_flush() {
+        let frame = ts_frame(false, 0x77);
+        let mut sub = test_subscriber(None);
+        sub.handover_backlog = true;
+        for i in 0..5550u16 {
+            sub.queue_pending(Some(RtpStamp { seq: i, ts: i as u32 }), &frame);
+        }
+        assert_eq!(sub.pending.len(), 5550);
+        assert_eq!(sub.pending_dropped, 0, "the whole window must be handed over");
+        assert_eq!(
+            sub.pending.front().map(|(s, _)| s.seq),
+            Some(0),
+            "the frames right after the switch are the ones that must not be dropped"
+        );
+
+        // The live ceiling still bounds a **live** backlog: a fresh subscriber has
+        // no hand-over backlog, so the 4096-frame cap applies unchanged.
+        let mut live = test_subscriber(None);
+        for _ in 0..(PENDING_FRAMES_MAX + 10) {
+            live.queue_pending(Some(RtpStamp { seq: 0, ts: 0 }), &frame);
+        }
+        assert!(live.pending.len() <= PENDING_FRAMES_MAX);
+        assert!(live.pending_dropped > 0);
+    }
+
+    /// The hand-over ceiling is only worth having if it covers the whole window the
+    /// hold queue can collect.
+    #[test]
+    fn the_handover_ceiling_covers_the_hold_window() {
+        assert!(HANDOVER_BACKLOG_MAX >= HOLD_QUEUE_FRAMES);
+        assert!(HANDOVER_BACKLOG_MAX > PENDING_FRAMES_MAX);
+    }
+
+    /// Draining a hand-over backlog back under the live cap must end the hand-over
+    /// regime, or a stuck client could grow to the big ceiling forever.
+    #[test]
+    fn draining_a_handover_backlog_ends_the_handover_regime() {
+        let frame = ts_frame(false, 0x88);
+        let mut sub = test_subscriber(None);
+        sub.handover_backlog = true;
+        sub.pending.push_back((RtpStamp { seq: 0, ts: 0 }, frame.clone()));
+        sub.maybe_end_handover_backlog();
+        assert!(!sub.handover_backlog, "an empty backlog is not a hand-over backlog");
+
+        sub.handover_backlog = true;
+        for i in 0..(PENDING_FRAMES_MAX + 1) as u16 {
+            sub.pending.push_back((RtpStamp { seq: i, ts: 0 }, frame.clone()));
+        }
+        sub.maybe_end_handover_backlog();
+        assert!(
+            sub.handover_backlog,
+            "a backlog over the live cap is still a hand-over backlog"
+        );
+    }
+
     /// RTP header parsing for the handover rendezvous.
     #[test]
     fn rtp_stamp_reads_sequence_and_timestamp() {
@@ -5285,6 +5561,7 @@ mod tests {
             hold_queue: VecDeque::new(),
             pending: VecDeque::new(),
             pending_sent: 0,
+            handover_backlog: false,
             pending_dropped: 0,
             pending_stalls: 0,
             pending_since: None,
@@ -5316,6 +5593,37 @@ mod tests {
         pkt[3] = 0x20;
         pkt[4] = 1;
         pkt[5] = if key { 0x40 } else { 0x00 };
+        pkt
+    }
+
+    /// The **field's** shape: a frame that starts a video PES carrying one NAL of
+    /// `nal_type`, with **no** adaptation-field `random_access_indicator` (the
+    /// operator of 2026-10-04 never sets it — see [`is_idr_access_unit`]).
+    ///
+    /// `h264` picks the one-byte H.264 NAL header; `false` emits the two-byte HEVC
+    /// header for the same type instead.
+    fn ts_pes_frame(nal_type: u8, h264: bool) -> Vec<u8> {
+        let mut pkt = vec![0u8; TS_PACKET_SIZE];
+        pkt[0] = TS_SYNC_BYTE;
+        pkt[1] = 0x40; // payload_unit_start_indicator: the NAL header starts here
+        pkt[2] = 0x21; // PID — irrelevant: the PES stream_id is what identifies video
+        pkt[3] = 0x10; // afc = 1 (payload only, no adaptation field)
+        // PES header at offset 4: start code + video stream_id + length + flags +
+        // `PES_header_data_length = 0`, so the elementary stream starts at 13.
+        pkt[4] = 0x00;
+        pkt[5] = 0x00;
+        pkt[6] = 0x01;
+        pkt[7] = 0xE0;
+        pkt[8] = 0x00;
+        pkt[9] = 0x00;
+        pkt[10] = 0x80;
+        pkt[11] = 0x00;
+        pkt[12] = 0x00;
+        // The elementary stream's first start code, then the NAL header.
+        pkt[13] = 0x00;
+        pkt[14] = 0x00;
+        pkt[15] = 0x01;
+        pkt[16] = if h264 { nal_type & 0x1F } else { nal_type << 1 };
         pkt
     }
 

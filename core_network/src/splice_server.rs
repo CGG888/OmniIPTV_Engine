@@ -30,7 +30,7 @@ use std::time::{Duration, Instant};
 use tracing::{debug, info, trace, warn};
 
 use crate::channel::{
-    has_random_access, ChannelCfg, ChannelKey, ChannelRegistry, Handover, RtpStamp,
+    is_restart_frame, ChannelCfg, ChannelKey, ChannelRegistry, Handover, RtpStamp,
 };
 use crate::fcc;
 use crate::iface;
@@ -1334,7 +1334,12 @@ fn fcc_prelude(
                     // own drops are the separate `backpressure` counter, so a gap
                     // here can only mean the network/operator lost the packet.
                     if let Some(stamp) = RtpStamp::parse(&buf[..n]) {
-                        continuity.note(stamp.seq, has_random_access(payload));
+                        // `is_restart_frame`: the TS random-access flag **or** a
+                        // payload IDR. Asking only for the flag made this report say
+                        // "first random-access (I-frame) at NONE observed" for the
+                        // field's operator on 2026-10-04 — a stream that does carry
+                        // IDRs, it just never flags them.
+                        continuity.note(stamp.seq, is_restart_frame(payload));
                     }
                     let delivered = match write_client(tcp_fd, payload) {
                         Ok(true) => true,
@@ -1653,7 +1658,12 @@ fn fcc_handover_wait(
                         t.add_rx(n);
                     }
                     if let Some(stamp) = RtpStamp::parse(&buf[..n]) {
-                        continuity.note(stamp.seq, has_random_access(payload));
+                        // `is_restart_frame`: the TS random-access flag **or** a
+                        // payload IDR. Asking only for the flag made this report say
+                        // "first random-access (I-frame) at NONE observed" for the
+                        // field's operator on 2026-10-04 — a stream that does carry
+                        // IDRs, it just never flags them.
+                        continuity.note(stamp.seq, is_restart_frame(payload));
                     }
                     if write_client(tcp_fd, payload).is_err() {
                         break;
