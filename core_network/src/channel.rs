@@ -5699,6 +5699,7 @@ mod tests {
             frames_deferred: 0,
             frames_dropped: 0,
             live_track: false,
+            await_restart: None,
             last_skip_at: None,
             live_skips: 0,
             win_prev_frames_sent: 0,
