@@ -3903,27 +3903,53 @@ fn channel_rx_loop_inner(channel: &Arc<Channel>) {
                                 h.met()
                             );
                             if expected > 0 && (queued.len() as i32) < expected {
-                                // Where the first hole sits decides what the viewer
-                                // sees: an interior hole reaches the decoder mid-GOP
-                                // (花屏 until the next I-frame), while a hole at the
-                                // very head is the switch point itself. Reporting the
-                                // position is what tells the two apart in the field.
-                                let first_hole = queued
-                                    .windows(2)
-                                    .position(|w| w[1].0.seq.wrapping_sub(w[0].0.seq) != 1)
-                                    .map(|i| (i, queued[i].0.seq));
+                                // A hole in the window is either a stream that **lost**
+                                // packets or a stream that **restarted** (operator
+                                // source/encoder switch) — and the difference decides
+                                // whether the engine can do anything about it. So report
+                                // what tells them apart, not just "missing N frames":
+                                //   * real loss keeps the RTP timestamp in step with the
+                                //     sequence: `ts_delta / seq_delta` ≈ ticks per frame
+                                //     (3600 at 25 fps, 1500 at 60 fps — any steady frame
+                                //     rate gives a steady ratio);
+                                //   * a restart breaks the ratio (the new source has its
+                                //     own timeline), and the "missing" frames were never
+                                //     sent in the first place.
+                                // 2026-10-04 field log: the missing count alone left both
+                                // explanations open (55 frames in one hand-over, 251 in
+                                // another, no other detail).
+                                let mut gaps = 0usize;
+                                let mut worst: Option<(usize, i32, i64)> = None;
+                                for (i, w) in queued.windows(2).enumerate() {
+                                    let seq_delta = w[1].0.seq.wrapping_sub(w[0].0.seq) as i32;
+                                    if seq_delta == 1 {
+                                        continue;
+                                    }
+                                    gaps += 1;
+                                    let missing = (seq_delta - 1).max(0);
+                                    let ts_delta = w[1].0.ts as i64 - w[0].0.ts as i64;
+                                    if worst.map(|(_, m, _)| missing > m).unwrap_or(true) {
+                                        worst = Some((i, missing, ts_delta));
+                                    }
+                                }
+                                let (worst_off, worst_missing, worst_ts) = worst.unwrap_or((0, 0, 0));
                                 warn!(
                                     "handover subscriber #{}: the buffered multicast is missing {} \
-                                     frames ({} held of {} expected; first hole at offset {:?}, seq \
-                                     {:?}) — the group lost packets while the burst was also running \
-                                     (both streams share the IPTV uplink); the flush hands that hole \
-                                     to the decoder",
+                                     frames in {} gap(s) ({} held of {} expected; largest gap {} \
+                                     frames at offset {} → seq_delta {}, ts_delta {} = {:.0} \
+                                     ticks/frame; ≈ one steady frame rate means a continuous stream \
+                                     that lost packets, a different ratio means the stream itself \
+                                     restarted) — the flush hands those holes to the decoder",
                                     sub.id,
                                     expected - queued.len() as i32,
+                                    gaps,
                                     queued.len(),
                                     expected,
-                                    first_hole.map(|(i, _)| i),
-                                    first_hole.map(|(_, s)| s)
+                                    worst_missing,
+                                    worst_off,
+                                    worst_missing + 1,
+                                    worst_ts,
+                                    worst_ts as f64 / (worst_missing + 1).max(1) as f64
                                 );
                             }
                             for pkt in inject {
@@ -4296,7 +4322,21 @@ fn channel_rx_loop_inner(channel: &Arc<Channel>) {
         }
     }
 
-    info!("channel {}:{} rx thread exiting", key.mcast_ip, key.port);
+    // Per-channel loss attribution at teardown. The periodic `DIAG_INTERVAL` (10 s)
+    // line never fires for a zap-happy session — every channel in the 2026-10-04
+    // field log lived 6–8 s — so the one moment every channel *does* pass through is
+    // where the counters have to be reported. Without this, "the group lost packets"
+    // and "the engine discarded them" stay indistinguishable in the field.
+    info!(
+        "channel {}:{} rx thread exiting — reorder window: loss {} (gaps the window stepped over: \
+         kernel/network drops or a sequence restart), recovered {} (out-of-order rescued), \
+         slot_recycles {}",
+        key.mcast_ip,
+        key.port,
+        reorder.lost,
+        reorder.reordered,
+        reorder.recycled
+    );
 }
 
 /// Parse the RTP payload range (12B header + CSRC + extension + padding).
