@@ -1109,6 +1109,15 @@ fn fcc_prelude(
     let mut reorder = crate::channel::ReorderWindow::new();
     // Frames the window could never place (older than the window).
     let mut late_dropped = 0u64;
+    // Signaling address of every FCC node we have heard from (accept/redirect
+    // datagrams carry it as their source), so a losing node can be told to stop.
+    let mut node_signal: std::collections::HashMap<std::net::Ipv4Addr, std::net::SocketAddr> =
+        std::collections::HashMap::new();
+    // Nodes already terminated (each loser once), and the media-datagram counter
+    // that paces the sweep — the chain can deliver the loser's first datagram a
+    // few hundred packets after the winner's.
+    let mut stopped_nodes: Vec<std::net::Ipv4Addr> = Vec::new();
+    let mut since_loser_sweep = 0u32;
     let mut buf = vec![0u8; 2048];
     let devnull = unsafe {
         libc::open(
@@ -1294,9 +1303,47 @@ fn fcc_prelude(
                 std::net::IpAddr::V4(v4) => v4,
                 _ => continue,
             };
-            match sess.on_datagram(&buf[..n]) {
+            let action = sess.on_datagram(&buf[..n]);
+            // Non-media datagrams (accept / redirect / sync) come **from** the node
+            // that sent them: remember that address, it is where a "stop" for a
+            // losing feed has to go.
+            if !matches!(action, fcc::Action::ForwardMedia) {
+                node_signal.insert(src_ip, src);
+            }
+            match action {
                 fcc::Action::ForwardMedia => {
                     let before = sess.media_source();
+                    // ---- stop a losing node before it costs us the line ----
+                    // A redirect chain can leave two (or three) nodes pushing, and
+                    // their feeds share the uplink: 2 × ~53 Mbps plus the multicast
+                    // is more than the IPTV line carries, so the loss lands in
+                    // **both** streams (2026-10-04: 21% of the burst *and* 22% of
+                    // the multicast prefetch in the same second on a 4K channel —
+                    // the same two-node chain on a 26 Mbps channel lost nothing).
+                    // The loser's datagrams are dropped in software anyway; this
+                    // also stops them from arriving.
+                    since_loser_sweep = since_loser_sweep.saturating_add(1);
+                    if since_loser_sweep >= 512 {
+                        since_loser_sweep = 0;
+                        if let Some(locked) = sess.media_source() {
+                            for node in sess.pushing_nodes() {
+                                if node == locked || stopped_nodes.contains(&node) {
+                                    continue;
+                                }
+                                let Some(addr) = node_signal.get(&node).copied() else {
+                                    continue;
+                                };
+                                sess.send_stop_to(addr, 0);
+                                stopped_nodes.push(node);
+                                info!(
+                                    "FCC {}:{} told the extra feed {} ({}) to stop — it was pushing \
+                                     alongside {} over the same uplink, and two bursts plus the \
+                                     multicast exceed the line",
+                                    mcast_ip, mcast_port, node, addr, locked
+                                );
+                            }
+                        }
+                    }
                     if !sess.accept_media(src_ip, n) {
                         // A slower (or stalled-elsewhere) node's feed: mixing it
                         // with the chosen one is what made decoders give up.

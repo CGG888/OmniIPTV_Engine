@@ -85,7 +85,13 @@ pub const SYNC_TIMEOUT: Duration = Duration::from_secs(15);
 pub const MAX_REDIRECTS: u32 = 5;
 /// UDP receive buffer for the burst (the unicast phase runs slightly faster
 /// than real time, so a small buffer drops the head of the stream).
-const RECV_BUFFER_BYTES: usize = 4 << 20;
+///
+/// 16 MB, the same request the multicast socket makes: the field's preludes run
+/// 1.3–3.1 s, and a redirect chain can have a second node pushing into the same
+/// socket (the arbiter drops its datagrams, but the *kernel* still queues them
+/// first). At 4 MB the socket was the smallest buffer in the path on a 4K
+/// channel (~9 MB/s of arrivals).
+const RECV_BUFFER_BYTES: usize = 16 << 20;
 
 /// Build the FMT 2 request for `mcast`/`mcast_port`, telling the server which
 /// local UDP port will receive the unicast RTP.
@@ -246,6 +252,13 @@ impl SourceArbiter {
 
     pub fn dropped(&self) -> u64 {
         self.dropped
+    }
+
+    /// Every node that has pushed media into this socket. `locked()` names the one
+    /// whose feed is forwarded; the others are the redirect chain's losers, still
+    /// pushing (and still loading the uplink) until they are told to stop.
+    pub fn pushing(&self) -> Vec<Ipv4Addr> {
+        self.bytes.keys().copied().collect()
     }
 
     /// `10.255.168.35=2.10MiB, 10.255.168.38=0.50MiB` — every node that pushed.
@@ -423,8 +436,14 @@ impl Session {
     /// Datagrams sent three times, like the reference implementation: FCC
     /// signaling is a single UDP round trip and must survive a lost packet.
     fn send_reliable(&self, payload: &[u8]) {
+        self.send_reliable_to(self.server, payload);
+    }
+
+    /// [`Session::send_reliable`] to an explicit endpoint (the redirect chain can
+    /// leave several nodes pushing, and the losers have their own addresses).
+    fn send_reliable_to(&self, target: SocketAddr, payload: &[u8]) {
         for _ in 0..3 {
-            if self.sock.send_to(payload, self.server).is_err() {
+            if self.sock.send_to(payload, target).is_err() {
                 break;
             }
         }
@@ -695,6 +714,26 @@ impl Session {
     /// switch, or 0 to set the "force" stop bit when it is not observable.
     pub fn send_term(&self, seqn: u16) {
         self.send_reliable(&build_term(self.mcast, seqn));
+    }
+
+    /// Every node pushing media into this session (see [`SourceArbiter::pushing`]).
+    pub fn pushing_nodes(&self) -> Vec<Ipv4Addr> {
+        self.arbiter.pushing()
+    }
+
+    /// Tell a node that pushed but did **not** win the arbitration to stop.
+    ///
+    /// A redirect chain can leave two (or three) operator nodes streaming at once,
+    /// and they share the same uplink: 2 × 53 Mbps of burst plus the multicast is
+    /// ~146 Mbps on a ~100 Mbps IPTV line, which drops packets in **both** streams
+    /// (field 2026-10-04: 21% burst loss *and* 22% multicast loss in the same
+    /// second on a 4K channel, while the same two-node chain on a 26 Mbps channel
+    /// lost nothing at all). The engine drops a loser's datagrams in software, but
+    /// that does not stop them from arriving — this is the same FMT 5 termination
+    /// it already sends at the hand-off, addressed to the losing node. `seqn` 0
+    /// sets the protocol's "force" stop bit, which is what an unwanted feed needs.
+    pub fn send_stop_to(&self, target: SocketAddr, seqn: u16) {
+        self.send_reliable_to(target, &build_term(self.mcast, seqn));
     }
 }
 
