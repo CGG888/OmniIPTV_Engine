@@ -531,6 +531,36 @@ fn parse_sources_from_json(json: &str) -> Vec<ChannelSource> {
                 .and_then(|x| x.as_str())
                 .map(|d| d.trim().to_ascii_lowercase())
                 .unwrap_or_default();
+            // Catch-up (回看) metadata, as written by the importer. Absent on
+            // every row stored before this landed, which is exactly "no catch-up".
+            let catchup = v
+                .get("catchup")
+                .and_then(|x| x.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string);
+            let catchup_source = v
+                .get("catchup_source")
+                .and_then(|x| x.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string);
+            let catchup_days = v
+                .get("catchup_days")
+                .and_then(|x| x.as_u64())
+                .map(|d| d.min(u32::MAX as u64) as u32);
+            // Attributes this engine does not interpret yet (round-trip safety).
+            let extra = v
+                .get("extra")
+                .and_then(|x| x.as_object())
+                .map(|o| {
+                    o.iter()
+                        .filter_map(|(k, val)| {
+                            val.as_str().map(|s| (k.clone(), s.to_string()))
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
 
             Some(ChannelSource {
                 id,
@@ -538,6 +568,10 @@ fn parse_sources_from_json(json: &str) -> Vec<ChannelSource> {
                 url: url.to_string(),
                 priority,
                 domain,
+                catchup,
+                catchup_source,
+                catchup_days,
+                extra,
                 health: SourceHealth::Healthy,
                 last_check: std::time::Instant::now(),
                 consecutive_failures: 0,

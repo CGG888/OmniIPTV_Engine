@@ -53,13 +53,14 @@ function epgToast(msg, ok) {
   if (!t) {
     t = document.createElement("div");
     t.id = "epgToast";
-    t.style.cssText = "position:fixed;top:14px;right:14px;z-index:999;color:#fff;" +
-      "padding:10px 16px;border-radius:8px;font-size:13px;box-shadow:0 4px 14px rgba(0,0,0,.4);" +
-      "max-width:420px;display:none";
+    t.style.cssText = "position:fixed;top:14px;right:14px;z-index:999;" +
+      "padding:10px 16px;border-radius:var(--r-md);font-size:13px;font-weight:600;" +
+      "box-shadow:var(--up-lg);max-width:420px;display:none";
     document.body.appendChild(t);
   }
   t.textContent = msg || "";
-  t.style.background = ok === false ? "#b91c1c" : "#0f766e";
+  t.style.background = ok === false ? "var(--danger-bg)" : "var(--ok-bg)";
+  t.style.color = ok === false ? "var(--danger)" : "var(--ok)";
   t.style.display = "block";
   if (epgToastTimer) clearTimeout(epgToastTimer);
   epgToastTimer = setTimeout(function () { t.style.display = "none"; }, 2600);
@@ -188,19 +189,18 @@ function epgStatsLoad() {
       : "前 " + (ew.days_before || 0) + " 天 / 后 " + (ew.days_after || 0) + " 天 · 覆盖 " + (ew.distinct_days || 0) + " 天";
     function card(title, main, sub, mainSize) {
       var fs = mainSize || 24;
-      return '<div style="flex:1 1 200px;min-width:190px;background:#0b1526;border:1px solid #1e293b;' +
-        'border-radius:10px;padding:10px 14px">' +
-        '<div style="color:#64748b;font-size:12px;margin-bottom:6px">' + title + "</div>" +
-        '<div style="font-size:' + fs + 'px;font-weight:700;line-height:1.15">' + main + "</div>" +
-        '<div style="color:#94a3b8;font-size:12px;margin-top:4px">' + sub + "</div></div>";
+      return '<div class="epg-card" style="flex:1 1 200px;min-width:190px">' +
+        '<div class="epg-card-t">' + title + "</div>" +
+        '<div class="epg-card-v" style="font-size:' + fs + 'px">' + main + "</div>" +
+        '<div class="epg-card-s">' + sub + "</div></div>";
     }
     var card1 = card("EPG 频道",
-      '<span style="color:#4ade80">' + (ch.with_epg || 0) + "</span>" +
-      ' <span style="color:#475569;font-size:14px">/ 共 ' + (ch.total || 0) + "</span>",
+      '<span style="color:var(--ok)">' + (ch.with_epg || 0) + "</span>" +
+      ' <span style="color:var(--ink-3);font-size:14px">/ 共 ' + (ch.total || 0) + "</span>",
       '<span class="badge b-gray">无EPG ' + (ch.no_epg || 0) + "</span>");
     var card2 = card("台标（本地）",
-      '<span style="color:#4ade80">' + (lg.ok || 0) + "</span>" +
-      ' <span style="color:#475569;font-size:14px">/ 有URL ' + (lg.url_total || 0) + "</span>",
+      '<span style="color:var(--ok)">' + (lg.ok || 0) + "</span>" +
+      ' <span style="color:var(--ink-3);font-size:14px">/ 有URL ' + (lg.url_total || 0) + "</span>",
       '<span class="badge b-amber">待处理 ' + (lg.pending || 0) + "</span> " +
       '<span class="badge b-gray">无URL ' + (lg.no_url || 0) + "</span>");
     var card3 = card("EPG 数据窗口", epgEsc(winMain), epgEsc(winSub), noWin ? 22 : 15);
@@ -246,7 +246,7 @@ function renderEpgUI() {
           function scrollToDebug(pan) {
             if (pan) {
               pan.scrollIntoView({ behavior: "smooth", block: "start" });
-              pan.style.outline = "2px solid #38bdf8";
+              pan.style.outline = "2px solid var(--accent)";
             }
           }
           var pan0 = document.getElementById("epgPanelDebug");
@@ -369,21 +369,21 @@ function epgPanes(st, lg) {
     " · ok " + (counts.ok || 0) + " · 待处理 " + (counts.missing + counts.retry + counts.pending) +
     " · 无URL " + (counts.no_url || 0) + "</p>");
   h.push('<div class="row" style="gap:8px;flex-wrap:wrap;padding-bottom:8px">' +
-    '<label style="color:#94a3b8;font-size:12px">每页 ' +
-    '<select id="epgLogoLimitSel" onchange="epgLogoLimitSet(this.value)" style="background:#0b1526;color:#e2e8f0;border:1px solid #334155;border-radius:6px;padding:4px 6px">' +
+    '<label style="color:var(--ink-2);font-size:12px">每页 ' +
+    '<select id="epgLogoLimitSel" onchange="epgLogoLimitSet(this.value)" style="padding:4px 6px">' +
     '<option value="10"' + (epgLogoLimit === 10 ? " selected" : "") + '>10</option>' +
     '<option value="50"' + (epgLogoLimit === 50 ? " selected" : "") + '>50</option>' +
     '<option value="100"' + (epgLogoLimit === 100 ? " selected" : "") + '>100</option>' +
     '<option value="all"' + (epgLogoLimit >= 1e9 ? " selected" : "") + '>全部</option>' +
     "</select></label>" +
-    '<label style="color:#94a3b8;font-size:12px">状态 ' +
-    '<select id="epgLogoFilterSel" onchange="epgLogoFilterSet(this.value)" style="background:#0b1526;color:#e2e8f0;border:1px solid #334155;border-radius:6px;padding:4px 6px">' +
+    '<label style="color:var(--ink-2);font-size:12px">状态 ' +
+    '<select id="epgLogoFilterSel" onchange="epgLogoFilterSet(this.value)" style="padding:4px 6px">' +
     [['all', '全部'], ['ok', 'ok'], ['missing', 'missing'], ['retry', 'retry'], ['pending', 'pending'], ['no_url', '无URL']].map(function (s) {
       return '<option value="' + s[0] + '"' + (epgLogoFilter === s[0] ? " selected" : "") + ">" + s[1] + "</option>";
     }).join("") +
     "</select></label>" +
     epgAct("补抓缺失", "epgRefetch(false)") + epgAct("全部重抓", "epgRefetch(true)") + "</div>");
-  h.push('<div style="height:340px;overflow:auto;border:1px solid #1e293b;border-radius:8px">' +
+  h.push('<div class="well" style="height:340px;overflow:auto">' +
     '<div id="epgLogoBox"></div></div>');
   h.push('<div id="epgLogoPager" style="padding:8px 2px 0;display:flex;gap:6px;align-items:center;flex-wrap:wrap"></div>');
   h.push("</div></div>");
@@ -397,12 +397,12 @@ function epgPanes(st, lg) {
     '<input id="epgProbeName" placeholder="频道名，如 湖南卫视" style="max-width:200px">' +
     '<input id="epgProbeDate" placeholder="YYYY-MM-DD(空=今天)" style="max-width:160px">' +
     epgAct("匹配/查询", "epgProbeRun()") +
-    '<label style="color:#94a3b8;font-size:12px">绑定源 ' +
-    '<select id="epgProbeProvider" style="background:#0b1526;color:#e2e8f0;border:1px solid #334155;border-radius:6px;padding:6px 8px;max-width:220px">' +
+    '<label style="color:var(--ink-2);font-size:12px">绑定源 ' +
+    '<select id="epgProbeProvider" style="padding:6px 8px;max-width:220px">' +
     '<option value="">选择 provider…</option>' + provOpts +
     "</select></label>" +
     "</div>" +
-    '<div style="height:340px;overflow:auto;border:1px solid #1e293b;border-radius:8px">' +
+    '<div class="well" style="height:340px;overflow:auto">' +
     '<div id="epgProbeOut" style="padding:4px 8px"><p class="note">输入频道名点「匹配/查询」：显示候选 → 「查节目」弹窗看节目时间轴，「绑定tvg-id」把候选写入该频道别名（选上方 provider）。</p></div></div>' +
     "</div></div>");
   // ---- P5 coverage summary (read-only; group-jump lands later) ----
@@ -431,8 +431,8 @@ function epgTest(id) {
 function epgFetchOne(id) {
   epgCall("/api/epg/admin/fetch", "POST", { provider_id: id }, "已发起抓取");
 }
-function epgDel(id) {
-  if (!window.confirm("删除 provider #" + id + "？")) return;
+async function epgDel(id) {
+  if (!(await window.uiConfirm("删除 provider #" + id + "？", { title: "删除 EPG Provider", okText: "删除" }))) return;
   epgCall("/api/epg/admin/providers/" + id, "DELETE", null, "已删除 provider");
 }
 function epgFetchAll() {
@@ -473,7 +473,7 @@ function epgCoverageLoad() {  var box = document.getElementById("epgCov");
       a.no_epg += g.no_epg || 0; a.logo_ok += g.logo_ok || 0; a.logo_url += g.logo_url || 0;
       return a;
     }, { total: 0, with_epg: 0, no_epg: 0, logo_ok: 0, logo_url: 0 });
-    hh.push('<tr style="border-top:2px solid #334155"><td><b>合计</b></td><td><b>' + sum.total +
+    hh.push('<tr style="border-top:1px solid var(--line)"><td><b>合计</b></td><td><b>' + sum.total +
       "</b></td><td><b>" + sum.with_epg + "</b></td><td><b>" + sum.no_epg + "</b></td><td><b>" +
       sum.logo_ok + "</b></td><td><b>" + sum.logo_url + "</b></td><td></td></tr>");
     hh.push("</tbody></table>");
@@ -506,7 +506,7 @@ function epgCapacityLoad() {
     ];
     var hh = ['<table class="tbl"><tbody>'];
     rows.forEach(function (r) {
-      hh.push("<tr><td style='width:120px;color:#94a3b8'>" + r[0] + "</td><td>" + epgEsc(r[1]) + "</td></tr>");
+      hh.push("<tr><td style='width:120px;color:var(--ink-2)'>" + r[0] + "</td><td>" + epgEsc(r[1]) + "</td></tr>");
     });
     hh.push("</tbody></table>");
     hh.push('<div class="row" style="gap:8px;padding-top:10px">' +
@@ -515,12 +515,12 @@ function epgCapacityLoad() {
     box.innerHTML = hh.join("");
   }).catch(function () { box.innerHTML = ""; });
 }
-function epgCapacityCleanup() {
-  if (!window.confirm("立即执行 retention + 孤儿清理？")) return;
+async function epgCapacityCleanup() {
+  if (!(await window.uiConfirm("立即执行 retention + 孤儿清理？", { title: "容量清理", okText: "执行" }))) return;
   epgCall("/api/epg/capacity/cleanup", "POST", {}, "清理完成");
 }
-function epgCapacityVacuum() {
-  if (!window.confirm("执行 VACUUM（压缩 SQLite，期间写操作可能阻塞）？")) return;
+async function epgCapacityVacuum() {
+  if (!(await window.uiConfirm("执行 VACUUM（压缩 SQLite，期间写操作可能阻塞）？", { title: "VACUUM", okText: "执行" }))) return;
   epgCall("/api/epg/capacity/vacuum", "POST", {}, "VACUUM 完成");
 }
 

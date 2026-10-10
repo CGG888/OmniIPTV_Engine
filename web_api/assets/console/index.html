@@ -5,7 +5,12 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>OmniIPTV Engine · 控制台</title>
 <link rel="icon" type="image/x-icon" href="/favicon.ico">
+<link rel="stylesheet" href="/assets/common/theme.css">
 <link rel="stylesheet" href="/assets/console/console.css">
+<!-- Blocking on purpose: it stamps data-mode/data-accent on <html> before the
+     first paint, so a dark-mode user never sees a light flash. -->
+<script src="/assets/common/theme.js"></script>
+<script src="/assets/common/auth.js"></script>
 </head>
 <body>
 <div class="wrap">
@@ -53,8 +58,8 @@
 </svg>OmniIPTV Engine<small>控制台</small></h1>
     <div class="row">
       <span class="conn"><span class="dot" id="connDot"></span><span id="connTxt">连接中…</span></span>
-      <label style="color:#94a3b8;font-size:13px">刷新
-        <select id="refreshSel" title="页面刷新间隔" style="background:#1e293b;color:#e2e8f0;border:1px solid #334155;border-radius:6px;padding:5px 6px;font-size:13px;margin-left:4px">
+      <label style="color:var(--ink-2);font-size:13px">刷新
+        <select id="refreshSel" title="页面刷新间隔" style="padding:5px 6px;font-size:13px;margin-left:4px">
           <option value="1">1秒</option>
           <option value="2">2秒</option>
           <option value="3" selected>3秒</option>
@@ -63,6 +68,10 @@
         </select>
       </label>
       <button id="refreshBtn" type="button">刷新</button>
+      <a class="btn-link" href="/status" title="打开 /status 状态页（逐频道 / 逐客户端连接情况）">状态页</a>
+      <button id="authBtn" type="button" hidden>管理员登录</button>
+      <button id="themeMode" type="button" title="切换到深色外观">深色</button>
+      <button id="themeAccent" type="button" title="切换配色（当前：靛蓝）">配色：靛蓝</button>
     </div>
   </header>
 
@@ -155,48 +164,34 @@
         <div class="flow-out">当前无回看入口</div>
       </div>
     </div>
-    <p class="note">
-      <b>同频道源准入已开启：</b>导入 M3U 后引擎认识每个频道的源地址；播放器并发请求该频道多个源时，
-      只有<b>当前源</b>会被 join，其它备份源请求自动 <b>302 重定向</b>到当前源，避免多路全量组播同时占用带宽。
-      详细逐频道/逐客户端连接情况见 <a href="/status" style="color:#60a5fa">/status</a> 状态页。
-    </p>
-    <p class="note">
-      <b>已接线：FCC 快速换台</b>——频道地址带 <code>?fcc=&lt;ip&gt;:&lt;端口&gt;</code>
-      （运营商 FCC 服务器，如湖南电信 <code>124.232.149.47:15970</code>）时，引擎先播该服务器的单播快刷
-      （从 I 帧起播，立刻出画），收到同步通知后切回组播；出网网卡见「服务器/网络参数 → FCC 接口」。
-    </p>
-    <p class="note">
-      <b>尚未接入流路径的能力（规划中）：</b>RTP Jitter Buffer 乱序重排、SMPTE 2022-1 FEC、本地 GOP 快刷，
-      以及时移回看三模。对应 config.toml 的 <code>[qos]</code> / <code>[timeshift]</code>
-      键当前仅被解析，修改不会改变播放行为；<code>[splice]</code> 与 <code>[server.security]</code> 同理。
-      详见项目分析报告。
-    </p>
   </section>
 
   <!-- ============ Channels ============ -->
   <section class="pane" id="pane-channels">
     <div class="panel">
       <div class="row" style="padding:12px 16px;gap:12px;flex-wrap:wrap">
-        <label title="全选当前页" style="display:inline-flex;align-items:center;color:#94a3b8;font-size:13px;cursor:pointer">
-          <input type="checkbox" id="selAll" style="margin-right:4px;width:15px;height:15px">全选本页
+        <label title="全选当前页" style="display:inline-flex;align-items:center;color:var(--ink-2);font-size:13px;cursor:pointer">
+          <input type="checkbox" id="selAll" style="margin-right:4px">全选本页
         </label>
         <button id="bulkDel" class="danger" type="button" style="display:none">批量删除</button>
         <button id="dedupeSrc" type="button" title="把指向同一路的等价源写法（/rtp/ 与 /udp/、rtp:// 与 udp://、同址网关代理与直连）合并为一条，保留最优写法；先预览确认再执行">合并等价源</button>
         <span class="note" id="selInfo"></span>
         <input type="text" id="chSearch" placeholder="搜索频道名称…" style="max-width:280px">
-        <select id="grpSel" title="按分组过滤" style="background:#0b1526;color:#e2e8f0;border:1px solid #334155;border-radius:6px;padding:8px 10px;font-size:13px;max-width:220px">
+        <select id="grpSel" title="按分组过滤" style="font-size:13px;max-width:220px">
           <option value="__all">全部分组</option>
         </select>
-        <select id="epgFlt" title="按 EPG/台标过滤" style="background:#0b1526;color:#e2e8f0;border:1px solid #334155;border-radius:6px;padding:8px 10px;font-size:13px;max-width:180px">
+        <select id="epgFlt" title="按 EPG / 台标 / 回看过滤" style="font-size:13px;max-width:210px">
           <option value="all">全部</option>
           <option value="no_epg">只看无 EPG</option>
           <option value="no_logo">只看无台标</option>
+          <option value="catchup">只看可回看</option>
+          <option value="no_catchup">只看无回看</option>
         </select>
         <button id="pgPrev" type="button" style="padding:4px 12px">上一页</button>
         <span class="note" id="pgInfo">-</span>
         <button id="pgNext" type="button" style="padding:4px 12px">下一页</button>
-        <label style="display:inline-flex;align-items:center;color:#94a3b8;font-size:13px">每页
-          <select id="pageSel" style="background:#0b1526;color:#e2e8f0;border:1px solid #334155;border-radius:6px;padding:6px;font-size:13px;margin-left:4px">
+        <label style="display:inline-flex;align-items:center;color:var(--ink-2);font-size:13px">每页
+          <select id="pageSel" style="padding:6px;font-size:13px;margin-left:4px">
             <option value="10" selected>10</option>
             <option value="50">50</option>
             <option value="100">100</option>
@@ -214,32 +209,32 @@
   </section>
 
   <!-- Channel metadata editor modal -->
-  <div id="metaModal" style="display:none;position:fixed;inset:0;background:rgba(2,6,23,.72);z-index:50;align-items:center;justify-content:center;overflow:auto">
+  <div id="metaModal" style="display:none;position:fixed;inset:0;background:var(--scrim);z-index:50;align-items:center;justify-content:center;overflow:auto">
     <div class="panel" style="width:min(960px,96vw);margin:auto;display:flex;flex-direction:column">
       <h2>编辑频道信息</h2>
       <div style="flex:0 0 auto;min-height:0;position:relative;padding:10px 16px">
         <div style="width:calc(50% - 11px)">
-          <label style="display:block;color:#94a3b8;font-size:12px;margin:4px 0 2px">频道名称</label>
+          <label style="display:block;color:var(--ink-2);font-size:12px;margin:4px 0 2px">频道名称</label>
           <input type="text" id="mName" style="width:100%">
-          <label style="display:block;color:#94a3b8;font-size:12px;margin:4px 0 2px">分组 (group-title，留空清除)</label>
+          <label style="display:block;color:var(--ink-2);font-size:12px;margin:4px 0 2px">分组 (group-title，留空清除)</label>
           <input type="text" id="mGroup" style="width:100%">
-          <label style="display:block;color:#94a3b8;font-size:12px;margin:4px 0 2px">台标 URL (留空清除)</label>
+          <label style="display:block;color:var(--ink-2);font-size:12px;margin:4px 0 2px">台标 URL (留空清除)</label>
           <input type="text" id="mLogo" style="width:100%">
-          <label style="display:block;color:#94a3b8;font-size:12px;margin:4px 0 2px">tvg-id (留空清除)</label>
+          <label style="display:block;color:var(--ink-2);font-size:12px;margin:4px 0 2px">tvg-id (留空清除)</label>
           <input type="text" id="mTvgId" style="width:100%">
-          <label style="display:block;color:#94a3b8;font-size:12px;margin:6px 0 2px">EPG 别名（provider + key，留空则不修改；manual 覆盖自动）</label>
+          <label style="display:block;color:var(--ink-2);font-size:12px;margin:6px 0 2px">EPG 别名（provider + key，留空则不修改；manual 覆盖自动）</label>
           <div class="row" style="gap:6px;margin:0 0 2px">
             <input type="text" id="mEpgProvider" placeholder="provider 名" style="flex:1;min-width:90px">
             <input type="text" id="mEpgKey" placeholder="EPG key（如 tvg-id）" style="flex:2;min-width:120px">
             <button id="mEpgTest" type="button" onclick="epgTestMatchFromModal()">测试匹配</button>
           </div>
           <div id="mEpgAliasList" class="note" style="margin:2px 0 6px"></div>
-          <label style="display:block;color:#94a3b8;font-size:12px;margin:6px 0 2px">源地址（每行一条，可增删改顺序）</label>
+          <label style="display:block;color:var(--ink-2);font-size:12px;margin:6px 0 2px">源地址（每行一条，可增删改顺序）</label>
           <textarea id="mSources" style="height:150px;font-family:ui-monospace,Menlo,Consolas,monospace;width:100%;resize:vertical"></textarea>
         </div>
         <div style="position:absolute;top:10px;bottom:10px;left:calc(50% + 11px);right:16px;display:flex;flex-direction:column;min-height:0">
-          <label id="mEpgTodayLabel" style="display:block;color:#94a3b8;font-size:12px;margin:4px 0 2px">今日 EPG（+08:00，绑定别名后可见节目）</label>
-          <div id="mEpgToday" style="flex:1 1 0;min-height:0;overflow:auto;border:1px solid #1e293b;border-radius:8px;padding:6px 10px;font-size:13px">
+          <label id="mEpgTodayLabel" style="display:block;color:var(--ink-2);font-size:12px;margin:4px 0 2px">今日 EPG（+08:00，绑定别名后可见节目）</label>
+          <div id="mEpgToday" style="flex:1 1 0;min-height:0;overflow:auto;box-shadow:var(--in-sm);background:var(--bg-sunken);padding:6px 10px;font-size:13px">
             <p class="note">加载中…</p>
           </div>
         </div>
@@ -252,7 +247,7 @@
   </div>
 
   <!-- M3U import modal (opened from 频道管理 → 导入 M3U) -->
-  <div id="importModal" style="display:none;position:fixed;inset:0;background:rgba(2,6,23,.72);z-index:60;align-items:center;justify-content:center">
+  <div id="importModal" style="display:none;position:fixed;inset:0;background:var(--scrim);z-index:60;align-items:center;justify-content:center">
     <div class="panel" style="width:min(680px,94vw);margin:0;display:flex;flex-direction:column;max-height:90vh">
       <h2>导入 M3U <span class="count">URL / 本地文件 / 粘贴 · 每次导入会新增频道</span>
         <button id="impClose" type="button" title="关闭" style="flex:none">✕</button></h2>
@@ -293,12 +288,12 @@
   </div>
 
   <!-- EPG programme timeline modal (opened from P3 节目调试 → 查节目) -->
-  <div id="epgProgModal" style="display:none;position:fixed;inset:0;background:rgba(2,6,23,.72);z-index:70;align-items:center;justify-content:center">
+  <div id="epgProgModal" style="display:none;position:fixed;inset:0;background:var(--scrim);z-index:70;align-items:center;justify-content:center">
     <div class="panel" style="width:min(760px,94vw);margin:0;display:flex;flex-direction:column;height:70vh">
-      <div style="padding:12px 16px;border-bottom:1px solid #1e293b;display:flex;align-items:center">
+      <div style="padding:12px 16px;border-bottom:1px solid var(--line);display:flex;align-items:center">
         <div style="flex:1;text-align:center">
           <div id="epgProgTitle" style="font-size:17px;font-weight:700"></div>
-          <div id="epgProgSub" style="color:#64748b;font-size:12px;margin-top:2px"></div>
+          <div id="epgProgSub" style="color:var(--ink-3);font-size:12px;margin-top:2px"></div>
         </div>
         <button id="epgProgClose" type="button" title="关闭" style="flex:none">✕</button>
       </div>
@@ -318,105 +313,123 @@
           </div>
           <div class="row" style="gap:8px;flex-wrap:wrap">
             <input type="text" id="netBind" spellcheck="false" placeholder="0.0.0.0"
-              style="width:180px;background:#0b1526;color:#e2e8f0;border:1px solid #334155;border-radius:6px;padding:7px 10px">
+              style="width:180px;">
             <input type="number" id="netPort" min="1" max="65535" placeholder="8080"
-              style="width:120px;background:#0b1526;color:#e2e8f0;border:1px solid #334155;border-radius:6px;padding:7px 10px">
+              style="width:120px;">
             <span class="note">地址 : 端口</span>
           </div>
         </div>
-        <div class="setting" style="border-top:1px solid #1e293b">
+        <div class="setting" style="border-top:1px solid var(--line)">
+          <div>
+            <div class="s-name">管理鉴权 [server]</div>
+            <div class="note"><b>关闭</b>（默认）= 局域网内任何人都能改配置、删频道、读日志与诊断。<b>仅写操作</b> = 读接口（频道、EPG、状态、导出）照旧开放，写操作与配置 / 日志 / 诊断 / <code>/ws</code> 需要令牌（<b>推荐</b>）。<b>全部</b> = 所有接口（含读接口）与 <code>/ws</code> 都要令牌；两个页面本身仍可打开，否则一旦登出就再也进不来。播放与导出（<code>/stream/*</code>、<code>/iptv.m3u</code>、<code>/epg.xml</code>、台标）永不需要令牌。令牌只存在本机 Cookie，转发上游前一律剥离。保存后<b>重启生效</b>。</div>
+          </div>
+          <div class="row" style="gap:8px;flex-wrap:wrap">
+            <select id="authMode" title="管理鉴权模式（写 config.toml 的 [server] admin_token_mode）"
+              style="max-width:240px;">
+              <option value="off">关闭（默认）</option>
+              <option value="write">仅写操作（推荐）</option>
+              <option value="all">全部（所有接口）</option>
+            </select>
+            <input type="text" id="authToken" maxlength="128" spellcheck="false" autocomplete="off"
+              placeholder="admin_token（留空 = 保持现有令牌）" style="width:300px;">
+            <button id="authGen" type="button">生成随机令牌</button>
+          </div>
+          <div id="authHint" class="note" style="margin-top:6px"></div>
+        </div>
+        <div class="setting" style="border-top:1px solid var(--line)">
           <div>
             <div class="s-name">单播 / 回看会话空闲保留（秒）</div>
             <div class="note">最后一次请求之后，单播与回看会话在状态页保留多久（5–3600，默认 30）。HLS 分片间隔通常 2–10 秒；播放器取片较慢或会长时间停顿时可调大。保存后<strong>立即生效</strong>，无需重启。</div>
           </div>
           <input type="number" id="netUniIdle" min="5" max="3600" placeholder="30"
-            style="width:120px;background:#0b1526;color:#e2e8f0;border:1px solid #334155;border-radius:6px;padding:7px 10px">
+            style="width:120px;">
         </div>
-        <div class="setting" style="border-top:1px solid #1e293b">
+        <div class="setting" style="border-top:1px solid var(--line)">
           <div>
             <div class="s-name">组播 TTL</div>
             <div class="note">出向组播包的 TTL（1–255，默认 64）。</div>
           </div>
           <input type="number" id="netTtl" min="1" max="255" placeholder="64"
-            style="width:120px;background:#0b1526;color:#e2e8f0;border:1px solid #334155;border-radius:6px;padding:7px 10px">
+            style="width:120px;">
         </div>
-        <div class="setting" style="border-top:1px solid #1e293b">
+        <div class="setting" style="border-top:1px solid var(--line)">
           <div>
             <div class="s-name">组播接收缓冲 (MB)</div>
             <div class="note">每频道 UDP 接收缓冲（1–512，默认 16）；受系统 net.core.rmem_max 上限约束。</div>
           </div>
           <input type="number" id="netRcv" min="1" max="512" placeholder="16"
-            style="width:120px;background:#0b1526;color:#e2e8f0;border:1px solid #334155;border-radius:6px;padding:7px 10px">
+            style="width:120px;">
         </div>
-        <div class="setting" style="border-top:1px solid #1e293b">
+        <div class="setting" style="border-top:1px solid var(--line)">
           <div>
             <div class="s-name">组播接口</div>
             <div class="note">接收组播的网卡（一般选 WAN 上行口）；留空 = 不修改，频道地址 rtp://iface@ 前缀优先。</div>
           </div>
           <div class="row" style="gap:8px;flex-wrap:wrap">
             <select id="netIface" title="选择本机组播入接口；留空 = 保持文件现状"
-              style="max-width:320px;background:#0b1526;color:#e2e8f0;border:1px solid #334155;border-radius:6px;padding:7px 10px">
+              style="max-width:320px;">
               <option value="">（默认 / 不修改）</option>
             </select>
             <span id="netIfaceHint" class="note">接口列表加载中…</span>
           </div>
         </div>
-        <div class="setting" style="border-top:1px solid #1e293b">
+        <div class="setting" style="border-top:1px solid var(--line)">
           <div>
             <div class="s-name">单播接口</div>
             <div class="note">单播 / 回看（HTTP、RTSP 上游）出网用的网卡——一般选 IPTV 专网口。留空 = 按内核路由表走：多网卡环境下请求会从默认路由（WAN）出去，运营商的单播服务器不应答，单播与回看都会连不上。重启生效。</div>
           </div>
           <div class="row" style="gap:8px;flex-wrap:wrap">
             <select id="netIfaceU" title="选择本机单播出网接口；留空 = 保持文件现状"
-              style="max-width:320px;background:#0b1526;color:#e2e8f0;border:1px solid #334155;border-radius:6px;padding:7px 10px">
+              style="max-width:320px;">
               <option value="">（默认 / 不修改）</option>
             </select>
             <span id="netIfaceUHint" class="note">接口列表加载中…</span>
           </div>
         </div>
-        <div class="setting" style="border-top:1px solid #1e293b">
+        <div class="setting" style="border-top:1px solid var(--line)">
           <div>
             <div class="s-name">FCC 接口</div>
             <div class="note">快速换台（FCC）信令与单播快刷走的网卡。频道地址带 <code>?fcc=&lt;ip&gt;:&lt;端口&gt;</code> 时，引擎先向该服务器请求单播流（从 I 帧起播，立刻出画），收到同步通知后切回组播。留空 = 用「组播接口」。重启生效。</div>
           </div>
           <div class="row" style="gap:8px;flex-wrap:wrap">
             <select id="netIfaceF" title="选择本机 FCC 出网接口；留空 = 保持文件现状"
-              style="max-width:320px;background:#0b1526;color:#e2e8f0;border:1px solid #334155;border-radius:6px;padding:7px 10px">
+              style="max-width:320px;">
               <option value="">（默认 / 不修改）</option>
             </select>
             <span id="netIfaceFHint" class="note">接口列表加载中…</span>
           </div>
         </div>
-        <div class="setting" style="border-top:1px solid #1e293b">
+        <div class="setting" style="border-top:1px solid var(--line)">
           <div>
             <div class="s-name">IGMP leave 延迟 (ms)</div>
             <div class="note">观众离开后仍保留组播 join 的时长（100–3600000ms，默认 10000）；保存后即时生效，无需重启。</div>
           </div>
           <input type="number" id="netLeave" min="100" max="3600000" step="100" placeholder="10000"
-            style="width:140px;background:#0b1526;color:#e2e8f0;border:1px solid #334155;border-radius:6px;padding:7px 10px">
+            style="width:140px;">
         </div>
-        <div class="setting" style="border-top:1px solid #1e293b">
+        <div class="setting" style="border-top:1px solid var(--line)">
           <div>
             <div class="s-name">频道 / 订阅上限（可选）</div>
             <div class="note">留空不改（自动推导）；填数 = 固定上限，重启生效。</div>
           </div>
           <div class="row" style="gap:8px;flex-wrap:wrap">
             <input type="number" id="netMaxCh" min="1" max="100000" placeholder="max_channels（留空不改）"
-              style="width:200px;background:#0b1526;color:#e2e8f0;border:1px solid #334155;border-radius:6px;padding:7px 10px">
+              style="width:200px;">
             <input type="number" id="netMaxSub" min="1" max="100000" placeholder="max_subscriptions（留空不改）"
-              style="width:200px;background:#0b1526;color:#e2e8f0;border:1px solid #334155;border-radius:6px;padding:7px 10px">
+              style="width:200px;">
           </div>
         </div>
-        <div class="setting" style="border-top:1px solid #1e293b">
+        <div class="setting" style="border-top:1px solid var(--line)">
           <div>
             <div class="s-name">上游请求头覆盖（可选）</div>
             <div class="note">默认把播放器自己的 UA / Referer 原样转发给上游；此处填写即<b>覆盖</b>它们（HTTP 与 RTSP 的 UA 同时生效，RTSP 不透传播放器 UA）。不改动的框不会被写入；清空一个框并保存 = 取消该项覆盖。</div>
           </div>
           <div class="row" style="gap:8px;flex-wrap:wrap">
             <input type="text" id="netUpUa" maxlength="512" placeholder="upstream_user_agent（默认透传播放器 UA）"
-              style="width:330px;background:#0b1526;color:#e2e8f0;border:1px solid #334155;border-radius:6px;padding:7px 10px">
+              style="width:330px;">
             <input type="text" id="netUpRef" maxlength="512" placeholder="upstream_referer（默认透传播放器 Referer）"
-              style="width:300px;background:#0b1526;color:#e2e8f0;border:1px solid #334155;border-radius:6px;padding:7px 10px">
+              style="width:300px;">
           </div>
         </div>
         <button class="primary" id="netSave" type="button" style="margin-top:12px">保存服务器/网络参数</button>
@@ -438,40 +451,40 @@
             <span class="note">开启视频快照</span>
           </label>
         </div>
-        <div class="setting" style="border-top:1px solid #1e293b">
+        <div class="setting" style="border-top:1px solid var(--line)">
           <div>
             <div class="s-name">解码器（外部 ffmpeg）</div>
             <div class="note">快照由<b>外部 ffmpeg</b>解码出图（引擎不内置解码器）。注意 OpenWrt 官方源的 ffmpeg <b>被剥掉了 h264/hevc</b>，请指向静态版或带硬解的版本；<code>ffmpeg_args</code> 插在 <code>-i</code> 之前，常用 <code>-hwaccel none|auto|vaapi|qsv|v4l2m2m</code>。速度由设备决定：x86 / 带硬解最快；低性能小机器上软解 1080p 会明显偏慢，属预期。</div>
           </div>
           <div class="row" style="gap:8px;flex-wrap:wrap">
             <input type="text" id="snapFfmpegPath" spellcheck="false" placeholder="ffmpeg 路径（默认 ffmpeg）"
-              style="width:280px;background:#0b1526;color:#e2e8f0;border:1px solid #334155;border-radius:6px;padding:7px 10px">
+              style="width:280px;">
             <input type="text" id="snapFfmpegArgs" spellcheck="false" placeholder="ffmpeg 附加参数（默认 -hwaccel none）"
-              style="width:320px;background:#0b1526;color:#e2e8f0;border:1px solid #334155;border-radius:6px;padding:7px 10px">
+              style="width:320px;">
           </div>
         </div>
-        <div class="setting" style="border-top:1px solid #1e293b">
+        <div class="setting" style="border-top:1px solid var(--line)">
           <div>
             <div class="s-name">取帧优先级 · 缓存 · 并发</div>
             <div class="note"><b>auto</b>（推荐）= <b>正在播放的频道直接复用</b>（零额外上行、最快）→ 否则走运营商 FCC 单播突发（从 I 帧起，约 0.3s）→ 都没有才 join 组播等下一个 I 帧（≤1s）。<code>channel</code> 只复用活跃频道（不新增任何拉流），<code>fcc</code> 只用运营商单播。<br><b>频道列表预览（一次要一整屏图）请这样调</b>：并发解码数别低于 <b>4–6</b>（默认 6），失败结果会被负缓存 5 秒、成功结果按 TTL 缓存（默认 30s），所以翻第二遍是秒出；解码慢的机器建议把"缩放宽度"设为 <b>480</b>（图更小、编码更快）。超时到点即杀 ffmpeg 并回落。</div>
           </div>
           <div class="row" style="gap:8px;flex-wrap:wrap">
-            <select id="snapPrefer" style="background:#0b1526;color:#e2e8f0;border:1px solid #334155;border-radius:6px;padding:7px 10px">
+            <select id="snapPrefer" style="">
               <option value="">（保持文件现状）</option>
               <option value="auto">auto（活跃频道 → FCC → 组播）</option>
               <option value="channel">channel（只复用活跃频道）</option>
               <option value="fcc">fcc（只用运营商单播）</option>
             </select>
             <input type="number" id="snapTimeout" min="200" max="30000" step="100" placeholder="单张超时 ms（3500）"
-              style="width:190px;background:#0b1526;color:#e2e8f0;border:1px solid #334155;border-radius:6px;padding:7px 10px">
+              style="width:190px;">
             <input type="number" id="snapTtl" min="0" max="600000" step="1000" placeholder="缓存 TTL ms（30000）"
-              style="width:190px;background:#0b1526;color:#e2e8f0;border:1px solid #334155;border-radius:6px;padding:7px 10px">
+              style="width:190px;">
             <input type="number" id="snapMaxConcurrent" min="1" max="16" placeholder="并发解码数（6）"
-              style="width:160px;background:#0b1526;color:#e2e8f0;border:1px solid #334155;border-radius:6px;padding:7px 10px">
+              style="width:160px;">
             <input type="number" id="snapMaxWidth" min="0" max="4096" placeholder="缩放宽度（0=原图）"
-              style="width:170px;background:#0b1526;color:#e2e8f0;border:1px solid #334155;border-radius:6px;padding:7px 10px">
+              style="width:170px;">
             <input type="number" id="snapGopKb" min="0" max="65536" step="256" placeholder="I 帧缓存 KB/频道（2048）"
-              style="width:210px;background:#0b1526;color:#e2e8f0;border:1px solid #334155;border-radius:6px;padding:7px 10px">
+              style="width:210px;">
           </div>
         </div>
         <button class="primary" id="snapSave" type="button" style="margin-top:12px">保存视频快照设置</button>
@@ -489,46 +502,46 @@
           </div>
           <label class="switch"><input type="checkbox" id="epgEnabled"><span></span></label>
         </div>
-        <div class="setting" style="border-top:1px solid #1e293b">
+        <div class="setting" style="border-top:1px solid var(--line)">
           <div>
             <div class="s-name">每日自动抓取时刻（引擎本地时间）</div>
-            <div class="note">支持一天多次；每次到点抓取全部已启用 provider（ETag/304 未变更自动跳过）。下次定时：<span id="epgNextRun" style="color:#7dd3fc">-</span></div>
+            <div class="note">支持一天多次；每次到点抓取全部已启用 provider（ETag/304 未变更自动跳过）。下次定时：<span id="epgNextRun" style="color:var(--accent-ink)">-</span></div>
           </div>
           <div id="epgTimesList" style="margin:4px 0 8px;display:flex;flex-direction:column;gap:6px;max-width:520px"></div>
           <button id="epgTimeAdd" type="button" style="padding:4px 12px">＋ 增加时刻</button>
         </div>
-        <div class="setting" style="border-top:1px solid #1e293b">
+        <div class="setting" style="border-top:1px solid var(--line)">
           <div>
             <div class="s-name">数据窗口 / 冷却</div>
             <div class="note">预取（前瞻）= /epg.xml 覆盖到今天+N天；保留 = epg_cache 清理窗口（抓取后自动清理）；冷却 = 失败后自动轮跳过该源的分钟数（手动单源重试不受限）。</div>
           </div>
           <div class="row" style="gap:8px;flex-wrap:wrap">
-            <label class="note">预取(天) <input type="number" id="epgPrefetchDays" min="0" max="30" style="width:72px;background:#0b1526;color:#e2e8f0;border:1px solid #334155;border-radius:6px;padding:6px 8px"></label>
-            <label class="note">保留(天) <input type="number" id="epgRetentionDays" min="1" max="365" style="width:78px;background:#0b1526;color:#e2e8f0;border:1px solid #334155;border-radius:6px;padding:6px 8px"></label>
-            <label class="note">冷却(分) <input type="number" id="epgCoolMin" min="1" max="120" style="width:72px;background:#0b1526;color:#e2e8f0;border:1px solid #334155;border-radius:6px;padding:6px 8px"></label>
+            <label class="note">预取(天) <input type="number" id="epgPrefetchDays" min="0" max="30" style="width:72px;"></label>
+            <label class="note">保留(天) <input type="number" id="epgRetentionDays" min="1" max="365" style="width:78px;"></label>
+            <label class="note">冷却(分) <input type="number" id="epgCoolMin" min="1" max="120" style="width:72px;"></label>
           </div>
         </div>
-        <div class="setting" style="border-top:1px solid #1e293b">
+        <div class="setting" style="border-top:1px solid var(--line)">
           <div>
             <div class="s-name">台标</div>
             <div class="note">本地 = 下载到目录并自托管 /logos/；仅 URL = 不透传不落盘（合规）。目录/并发等改动对下次台标补抓生效。</div>
           </div>
           <div class="row" style="gap:8px;flex-wrap:wrap">
-            <select id="epgLogoMode" style="background:#0b1526;color:#e2e8f0;border:1px solid #334155;border-radius:6px;padding:7px 10px">
+            <select id="epgLogoMode" style="">
               <option value="local">本地下载托管</option>
               <option value="url">仅 URL 透传</option>
             </select>
-            <input type="text" id="epgLogoDir" placeholder="/var/lib/omniiptv/logos" spellcheck="false" style="width:280px;background:#0b1526;color:#e2e8f0;border:1px solid #334155;border-radius:6px;padding:7px 10px">
+            <input type="text" id="epgLogoDir" placeholder="/var/lib/omniiptv/logos" spellcheck="false" style="width:280px;">
           </div>
         </div>
-        <div class="setting" style="border-top:1px solid #1e293b">
+        <div class="setting" style="border-top:1px solid var(--line)">
           <div>
             <div class="s-name">EPG 频道匹配</div>
             <div class="note">最大编辑距离（0–20，默认 5）与 FTS5 分词；改动即时重建匹配器，只影响之后的抓取/匹配。</div>
           </div>
           <div class="row" style="gap:8px;flex-wrap:wrap">
-            <input type="number" id="epgLev" min="0" max="20" style="width:72px;background:#0b1526;color:#e2e8f0;border:1px solid #334155;border-radius:6px;padding:7px 10px">
-            <select id="epgTok" style="background:#0b1526;color:#e2e8f0;border:1px solid #334155;border-radius:6px;padding:7px 10px">
+            <input type="number" id="epgLev" min="0" max="20" style="width:72px;">
+            <select id="epgTok" style="">
               <option value="trigram">trigram</option>
               <option value="porter">porter</option>
               <option value="unicode61">unicode61</option>
@@ -556,26 +569,26 @@
           </div>
           <label class="switch"><input type="checkbox" id="setPolicy"><span></span></label>
         </div>
-        <div class="setting" style="border-top:1px solid #1e293b">
+        <div class="setting" style="border-top:1px solid var(--line)">
           <div>
             <div class="s-name">M3U 导入同名聚合</div>
             <div class="note">开 = 同名（tvg-id / tvg-name / 名称）URL 合成一个频道多源；关 = 每行独立成频道。</div>
           </div>
           <label class="switch"><input type="checkbox" id="setGroup"><span></span></label>
         </div>
-        <div class="setting" style="border-top:1px solid #1e293b">
+        <div class="setting" style="border-top:1px solid var(--line)">
           <div>
             <div class="s-name">播放器切源自动跟随</div>
             <div class="note">开 = 播放器连备份源直接放行并提升为新“当前源”，不再弹回第一个源。</div>
           </div>
           <label class="switch"><input type="checkbox" id="setFollow"><span></span></label>
         </div>
-        <div class="setting" style="border-top:1px solid #1e293b">
+        <div class="setting" style="border-top:1px solid var(--line)">
           <div>
             <div class="s-name">日志级别</div>
             <div class="note">即时生效；重启后恢复 config.toml / RUST_LOG。</div>
           </div>
-          <select id="logLevel" style="background:#0b1526;color:#e2e8f0;border:1px solid #334155;border-radius:6px;padding:7px 10px">
+          <select id="logLevel" style="">
             <option value="trace">trace</option>
             <option value="debug">debug</option>
             <option value="info">info</option>
@@ -596,23 +609,23 @@
             <div class="note">检查无数据的最小间隔（≥100ms，越小发现越快）。</div>
           </div>
           <input type="number" id="wdPoll" min="100" step="100" value="2000"
-            style="width:120px;background:#0b1526;color:#e2e8f0;border:1px solid #334155;border-radius:6px;padding:7px 10px">
+            style="width:120px;">
         </div>
-        <div class="setting" style="border-top:1px solid #1e293b">
+        <div class="setting" style="border-top:1px solid var(--line)">
           <div>
             <div class="s-name">无数据判定轮数</div>
             <div class="note">连续几轮无流量即判无数据（1–100，默认 3）。</div>
           </div>
           <input type="number" id="wdPolls" min="1" max="100" value="3"
-            style="width:120px;background:#0b1526;color:#e2e8f0;border:1px solid #334155;border-radius:6px;padding:7px 10px">
+            style="width:120px;">
         </div>
-        <div class="setting" style="border-top:1px solid #1e293b">
+        <div class="setting" style="border-top:1px solid var(--line)">
           <div>
             <div class="s-name">自动切源冷却 (ms)</div>
             <div class="note">自动切源的最小间隔（≥1000ms，默认 30000），防频繁切换。</div>
           </div>
           <input type="number" id="wdCool" min="1000" step="1000" value="30000"
-            style="width:120px;background:#0b1526;color:#e2e8f0;border:1px solid #334155;border-radius:6px;padding:7px 10px">
+            style="width:120px;">
         </div>
         <button class="primary" id="wdSave" type="button" style="margin-top:12px">保存看门狗参数</button>
         <div id="wdResult" class="result"></div>
@@ -627,23 +640,23 @@
             <div class="note">两次切源的最小间隔（默认 200ms），防抖动。</div>
           </div>
           <input type="number" id="fbSwitch" min="100" max="3600000" step="100" value="200"
-            style="width:120px;background:#0b1526;color:#e2e8f0;border:1px solid #334155;border-radius:6px;padding:7px 10px">
+            style="width:120px;">
         </div>
-        <div class="setting" style="border-top:1px solid #1e293b">
+        <div class="setting" style="border-top:1px solid var(--line)">
           <div>
             <div class="s-name">熔断最大失败次数</div>
             <div class="note">连续失败多少次后触发熔断（默认 3）。</div>
           </div>
           <input type="number" id="fbMaxFail" min="1" max="100" value="3"
-            style="width:120px;background:#0b1526;color:#e2e8f0;border:1px solid #334155;border-radius:6px;padding:7px 10px">
+            style="width:120px;">
         </div>
-        <div class="setting" style="border-top:1px solid #1e293b">
+        <div class="setting" style="border-top:1px solid var(--line)">
           <div>
             <div class="s-name">熔断冷却 (秒)</div>
             <div class="note">熔断后等多久才允许重试（秒，默认 300）。</div>
           </div>
           <input type="number" id="fbCoolSec" min="1" max="86400" step="10" value="300"
-            style="width:120px;background:#0b1526;color:#e2e8f0;border:1px solid #334155;border-radius:6px;padding:7px 10px">
+            style="width:120px;">
         </div>
         <button class="primary" id="fbSave" type="button" style="margin-top:12px">保存熔断参数</button>
         <div id="fbResult" class="result"></div>
@@ -655,15 +668,15 @@
       <div style="padding:6px 16px 12px">
         <div id="cfMeta" class="note" style="padding:0;margin-bottom:8px"></div>
         <textarea id="cfContent" spellcheck="false"
-          style="width:100%;min-height:220px;background:#0b1526;color:#cbd5e1;border:1px solid #334155;border-radius:8px;padding:10px;
+          style="width:100%;min-height:220px;;padding:10px;
                  font-family:ui-monospace,Menlo,Consolas,monospace;font-size:12px;line-height:1.6;white-space:pre;resize:vertical"></textarea>
         <div class="row" style="margin-top:10px;gap:8px;flex-wrap:wrap">
           <button class="primary" id="cfSave" type="button">保存并校验</button>
           <button id="cfDownload" type="button">下载</button>
           <span class="note">备份：</span>
-          <select id="cfBakSel" style="max-width:260px;background:#0b1526;color:#e2e8f0;border:1px solid #334155;border-radius:6px;padding:6px 8px"></select>
+          <select id="cfBakSel" style="max-width:260px;"></select>
           <button id="cfRestore" type="button">恢复所选备份</button>
-          <button id="cfDefault" type="button" style="border-color:#7f1d1d">恢复默认模板</button>
+          <button id="cfDefault" class="danger" type="button">恢复默认模板</button>
         </div>
         <div id="cfResult" class="result"></div>
         <p class="note" style="padding:0 2px;margin-top:8px">保存写盘并自动备份（留 5 份），重启后生效；运行时调整请用上方表单。</p>
@@ -672,14 +685,14 @@
   </section>
 
   <!-- Config-file content preview modal (opened from 配置文件管理 → 预览配置) -->
-  <div id="cfgModal" style="display:none;position:fixed;inset:0;background:rgba(2,6,23,.72);z-index:80;align-items:center;justify-content:center">
+  <div id="cfgModal" style="display:none;position:fixed;inset:0;background:var(--scrim);z-index:80;align-items:center;justify-content:center">
     <div class="panel" style="width:min(900px,94vw);margin:0;display:flex;flex-direction:column;max-height:88vh">
       <h2>配置文件内容预览（只读） <span class="count" id="cfgHint"></span>
         <button id="cfgRefresh" type="button" title="重新读取磁盘上的 config.toml" style="flex:none">刷新</button>
         <button id="cfgClose" type="button" title="关闭" style="flex:none">✕</button></h2>
       <div id="cfgBody"
-        style="padding:12px 16px;overflow:auto;flex:1;font-family:ui-monospace,Menlo,Consolas,monospace;font-size:12px;line-height:1.9;color:#cbd5e1;white-space:pre-wrap;word-break:break-all"></div>
-      <p class="note" style="padding:8px 16px;border-top:1px solid #1e293b">内容 = 当前 config.toml（每次打开/刷新实时读取磁盘，保存后即为最新）；igmp_leave_delay_ms 保存后即时生效，其余字段需重启进程后应用。</p>
+        style="padding:12px 16px;overflow:auto;flex:1;font-family:ui-monospace,Menlo,Consolas,monospace;font-size:12px;line-height:1.9;color:var(--ink);white-space:pre-wrap;word-break:break-all"></div>
+      <p class="note" style="padding:8px 16px;border-top:1px solid var(--line)">内容 = 当前 config.toml（每次打开/刷新实时读取磁盘，保存后即为最新）；igmp_leave_delay_ms 保存后即时生效，其余字段需重启进程后应用。</p>
     </div>
   </div>
 
@@ -702,7 +715,12 @@
     <div id="ifResult" class="result" style="margin:0 16px 14px"></div>
   </section>
 
-  <footer>OmniIPTV Engine 控制台 · 数据来自 /api/diag 与 /api/import、/api/channels</footer>
+  <footer>
+    OmniIPTV Engine <span id="ftVer">v-</span>
+    <span class="ft-sep">·</span>控制台
+    <span class="ft-sep">·</span><a href="https://github.com/CGG888/OmniIPTV_Engine" target="_blank" rel="noopener">github.com/CGG888/OmniIPTV_Engine</a>
+    <span class="ft-sub">数据来自 /api/diag、/api/import、/api/channels</span>
+  </footer>
 </div>
 
 <script src="/assets/console/console.js"></script>

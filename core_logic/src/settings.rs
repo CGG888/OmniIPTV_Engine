@@ -589,6 +589,17 @@ pub struct TimeshiftSettings {
     /// `UTC-5`, `UTC+5:30`. `None` (default) = UTC, i.e. no conversion.
     #[serde(default)]
     pub default_timezone: Option<String>,
+    /// Synthesize a catch-up template for **unicast** sources that carry none, so
+    /// a playlist without `catchup-source` still exports replay tags (and the
+    /// console shows the 回看 badge). The template is derived from
+    /// `seek_name` / `seek_end_name` / `default_timezone` above, which keeps the
+    /// guess consistent with what the proxy path already does.
+    ///
+    /// Off by default: the engine cannot know whether the operator accepts that
+    /// parameter, and a badge that cannot play is worse than no badge. Multicast
+    /// sources are never touched (a multicast live stream has no past window).
+    #[serde(default)]
+    pub catchup_fallback: bool,
     #[serde(default)]
     pub local_rolling: LocalRollingSettings,
     #[serde(default)]
@@ -604,6 +615,7 @@ impl Default for TimeshiftSettings {
             seek_end_name: None,
             seek_offset: None,
             default_timezone: None,
+            catchup_fallback: false,
             local_rolling: LocalRollingSettings::default(),
             http_template: HttpTemplateSettings::default(),
         }

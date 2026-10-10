@@ -35,6 +35,26 @@ pub struct ChannelSource {
     /// source identity, so the same address from two operators stays two
     /// sources on a single-interface box (M3 #34).
     pub domain: String,
+    /// Catch-up (回看) capability of **this source**, from the playlist's
+    /// `catchup=` attribute (`default` / `append` / `shift`). It lives on the
+    /// source, not on the channel, because only unicast (HTTP/RTSP) sources can
+    /// replay an operator's past window: one channel may combine a multicast
+    /// live source with a unicast archive one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub catchup: Option<String>,
+    /// The playlist's `catchup-source=` URL template, `${(b)…}`/`${(e)…}`
+    /// placeholders and query kept verbatim. The export maps only its origin
+    /// onto this engine (see `playlist_export::engine_catchup_url`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub catchup_source: Option<String>,
+    /// `catchup-days=` — how far back the operator allows replay.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub catchup_days: Option<u32>,
+    /// `#EXTINF` attributes this engine does not interpret yet, kept so an
+    /// import/export round-trip cannot silently drop them. Empty for every list
+    /// that carries none (so stored JSON stays byte-identical).
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub extra: std::collections::BTreeMap<String, String>,
     pub health: SourceHealth,
     #[serde(skip)]
     pub last_check: Instant,
@@ -50,6 +70,10 @@ impl ChannelSource {
             url,
             priority,
             domain: String::new(),
+            catchup: None,
+            catchup_source: None,
+            catchup_days: None,
+            extra: std::collections::BTreeMap::new(),
             health: SourceHealth::Healthy,
             last_check: Instant::now(),
             consecutive_failures: 0,
@@ -60,6 +84,34 @@ impl ChannelSource {
     pub fn with_domain(mut self, domain: impl Into<String>) -> Self {
         self.domain = domain.into();
         self
+    }
+
+    /// Attach catch-up metadata (see [`Self::catchup_source`]). Blank values are
+    /// ignored, so a playlist that carries no attributes changes nothing.
+    pub fn with_catchup(
+        mut self,
+        mode: Option<String>,
+        source: Option<String>,
+        days: Option<u32>,
+    ) -> Self {
+        self.catchup = mode.filter(|m| !m.trim().is_empty());
+        self.catchup_source = source.filter(|s| !s.trim().is_empty());
+        self.catchup_days = days;
+        self
+    }
+
+    /// Attach the unrecognised `#EXTINF` attributes of this source's line.
+    pub fn with_extra(mut self, extra: std::collections::BTreeMap<String, String>) -> Self {
+        self.extra = extra;
+        self
+    }
+
+    /// Does this source declare an operator catch-up URL template?
+    pub fn has_catchup(&self) -> bool {
+        self.catchup_source
+            .as_deref()
+            .map(|s| !s.trim().is_empty())
+            .unwrap_or(false)
     }
 
     pub fn mark_healthy(&mut self) {

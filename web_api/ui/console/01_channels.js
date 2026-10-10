@@ -74,7 +74,7 @@
     if (!hits.length) return "";
     var parts = hits.map(function (sg) {
       var subs = (sg.subscribers || []).map(function (s) {
-        return '<span style="color:#7dd3fc;font-family:ui-monospace,Menlo,Consolas,monospace">' +
+        return '<span style="color:var(--accent-ink);font-family:var(--mono)">' +
           esc(s.peer) + "</span> (" + fmtDur(s.connected_secs) + ")";
       });
       return esc(sg.multicast_ip) + ":" + sg.port +
@@ -170,9 +170,9 @@
         progs.forEach(function (p) {
           var t = fmtHhmm(p.start_time) + "–" + fmtHhmm(p.end_time);
           var extra = (p.provider ? ' <span class="grp-badge">' + esc(p.provider) + "</span>" : "");
-          hh.push("<tr><td style='padding:3px 6px;white-space:nowrap;color:#7dd3fc'>" + esc(t) +
+          hh.push("<tr><td style='padding:3px 6px;white-space:nowrap;color:var(--accent-ink)'>" + esc(t) +
             "</td><td style='padding:3px 6px'>" + esc(p.program_name) +
-            (p.description ? '<div style="color:#64748b;font-size:12px">' + esc(p.description) + "</div>" : "") +
+            (p.description ? '<div style="color:var(--ink-3);font-size:12px">' + esc(p.description) + "</div>" : "") +
             "</td><td style='padding:3px 6px'>" + extra + "</td></tr>");
         });
         hh.push("</tbody></table>");
@@ -261,11 +261,12 @@
 
   // Remove one source from a channel (channel metadata PATCH). DB play-status
   // for the channel is cleared server-side so indices stay meaningful.
-  function removeSourceFrom(c, idx) {
+  async function removeSourceFrom(c, idx) {
     var srcs = (c.sources || []).slice();
     if (idx < 0 || idx >= srcs.length) return;
     if (srcs.length <= 1) { alert("频道至少需要一个源"); return; }
-    if (!confirm("从频道「" + c.name + "」移除源 #" + (idx + 1) + "？\n" + srcs[idx].url)) return;
+    if (!(await window.uiConfirm("从频道「" + c.name + "」移除源 #" + (idx + 1) + "？\n" + srcs[idx].url,
+      { title: "移除源", okText: "移除" }))) return;
     var urls = srcs.map(function (s) { return s.url; });
     urls.splice(idx, 1);
     fetch("/api/channels/" + c.id + "/meta", {
@@ -285,6 +286,52 @@
         loadDiag(function () { renderChannels(); });
       })
       .catch(function (e) { alert("移除失败: " + e.message); });
+  }
+
+  // Set (or clear) one source's catch-up template. The playlist supplies these
+  // on import (`catchup-source=`); this is the manual path for lists that do not
+  // carry one. Only unicast sources can replay an operator window, so the dialog
+  // says so when the address is multicast.
+  async function editSourceCatchup(c, idx) {
+    var srcs = (c.sources || []).slice();
+    if (idx < 0 || idx >= srcs.length) return;
+    var s = srcs[idx];
+    var unicast = /^(https?|rtsp):\/\//i.test(String(s.url || ""));
+    var tpl = await window.uiPrompt(
+      "为源 #" + (idx + 1) + " 设置回看模板（catchup-source）。\n" +
+        "留空并保存 = 清除该源的回看标记。\n" +
+        "模板里的 ${(b)…} / ${(e)…} 占位符由播放器填充，引擎原样保留。\n" +
+        "也可以只写参数段（如 ?playseek=${(b)yyyyMMddHHmmss}-${(e)yyyyMMddHHmmss}）：\n" +
+        "导出时会标成 catchup=\"append\"，由播放器拼到直播地址后（SrcBox / TiviMate 同规则）。\n" +
+        (unicast ? "" : "⚠ 当前地址不是单播（HTTP/RTSP），组播源无法回看。\n") +
+        s.url,
+      {
+        title: "回看模板",
+        value: s.catchup_source || "",
+        okText: "保存",
+        placeholder: "http://网关/http/host:port/id/index.m3u8?starttime=${(b)yyyyMMddHHmmss}",
+      }
+    );
+    if (tpl === null) return;
+    fetch("/api/channels/" + c.id + "/meta", {
+      method: "PATCH",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        name: c.name || "",
+        group: (c.group != null ? c.group : "") || "",
+        logo: (c.logo != null ? c.logo : "") || "",
+        tvg_id: (c.tvg_id != null ? c.tvg_id : "") || "",
+        sources: srcs.map(function (x) { return x.url; }),
+        // Keyed by URL: the backend keeps every other source's metadata as-is.
+        catchup: [{ url: s.url, source: tpl, days: s.catchup_days || undefined }],
+      }),
+    })
+      .then(function (r) { return r.json(); })
+      .then(function (j) {
+        if (!j || j.success !== true) throw new Error((j && j.error) || "保存失败");
+        loadDiag(function () { renderChannels(); });
+      })
+      .catch(function (e) { alert("保存回看模板失败: " + e.message); });
   }
 
   function renderChannels() {
@@ -313,13 +360,17 @@
     } else if (curGroup !== "__all") {
       base = base.filter(function (c) { return c.group === curGroup; });
     }
-    // EPG/logo filter (badge data from /api/diag per-channel fields).
+    // EPG/logo/catch-up filter (badge data from /api/diag per-channel fields).
     var epgFlt = $("epgFlt");
     var ef = epgFlt ? epgFlt.value : "all";
     if (ef === "no_epg") {
       base = base.filter(function (c) { return !c.has_epg; });
     } else if (ef === "no_logo") {
       base = base.filter(function (c) { return c.logo_status !== "ok"; });
+    } else if (ef === "catchup") {
+      base = base.filter(function (c) { return !!c.catchup; });
+    } else if (ef === "no_catchup") {
+      base = base.filter(function (c) { return !c.catchup; });
     }
     $("chEmpty").style.display = list.length ? "none" : "block";
 
@@ -362,6 +413,12 @@
       var lsCls = ls === "ok" ? "b-green" : (ls === "missing" ? "b-red" : (ls === "pending" || ls === "retry" ? "b-amber" : "b-gray"));
       var lsTxt = ls === "ok" ? "台标✓" : (ls === "none" ? "无台标" : "台标" + ls);
       epgBadges += ' <span class="badge ' + lsCls + '" title="logo_registry: ' + esc(ls) + '">' + lsTxt + "</span>";
+      // Catch-up badge: the diag flag already means "a **unicast** source of this
+      // channel declares a replay window", so it never advertises something the
+      // playlist cannot actually replay (multicast sources are excluded).
+      var catchupBadge = c.catchup
+        ? ' <span class="badge b-amber" title="该频道有单播源可回看（清单声明 catchup-source，或引擎按 [timeshift] 兜底生成）；导出的 /iptv.m3u 会带 catchup 标签。纯组播频道不会有此标记">回看</span>'
+        : "";
       var isExpanded = !!expandedIds[c.id];
 
       var box = document.createElement("div");
@@ -381,6 +438,7 @@
         (c.group ? '<span class="grp-badge">[' + esc(c.group) + "]</span>" : "") +
         epgBadges +
         cbBadge +
+        catchupBadge +
         "</div>" +
         '<div class="chan-meta"><span class="id">#' + (c.id != null ? c.id : "-") + " · " + srcs.length + " 个源</span></div>" +
         "</div>" +
@@ -414,6 +472,12 @@
           "<td>" + healthBadge(s.health) + " " + playBadge(s.play_status) +
             liveBadge(akey) + dataHistBadge(s.data_status) + "</td>" +
           '<td class="src-col"><span class="src-url">' + esc(s.url || "") + "</span>" +
+          (s.catchup_source
+            ? ' <button class="ck-src on" data-idx="' + i + '" type="button" title="该源已声明回看：' +
+              esc(s.catchup_source) +
+              (s.catchup_days ? "（可回看 " + s.catchup_days + " 天）" : "") +
+              ' —— 点击可修改">回看✓</button>'
+            : ' <button class="ck-src" data-idx="' + i + '" type="button" title="为该源设置回看模板（catchup-source，仅单播源有意义）">+回看</button>') +
           (srcs.length > 1
             ? ' <button class="rm-src" data-idx="' + i + '" type="button" title="从该频道移除本源">✕ 删源</button>'
             : "") +
@@ -449,14 +513,26 @@
       head.querySelector(".btnSwitch").addEventListener("click", function () {
         switchSource(c.id, head.querySelector(".btnSwitch"));
       });
-      head.querySelector(".btnDelete").addEventListener("click", function () {
-        if (confirm("确定删除频道「" + c.name + "」？该操作会同时清除内存与数据库记录。")) {
+      head.querySelector(".btnDelete").addEventListener("click", async function () {
+        if (await window.uiConfirm("确定删除频道「" + c.name + "」？该操作会同时清除内存与数据库记录。",
+          { title: "删除频道", okText: "删除" })) {
           deleteChannel(c.id, head.querySelector(".btnDelete"));
         }
       });
       // Play is handled by ONE delegated pointerdown/click pair on #chBody
       // (registered once below) so an open is not lost when a diag-triggered
       // rebuild replaces this row between mousedown and mouseup.
+
+      // Row-level catch-up template editor (per source, kept next to 删源).
+      tbl.addEventListener("click", function (ev) {
+        var t = ev.target;
+        while (t && t !== tbl && !(t.classList && t.classList.contains("ck-src"))) {
+          t = t.parentNode;
+        }
+        if (!t || t === tbl) return;
+        var idx = parseInt(t.getAttribute("data-idx"), 10);
+        if (!isNaN(idx)) editSourceCatchup(c, idx);
+      });
 
       var expBtn = tbl.querySelector(".btnExpand");
       if (expBtn) {
@@ -494,7 +570,7 @@
     $("selAll").checked = pageOk;
   }
 
-  function bulkDelete() {
+  async function bulkDelete() {
     var raw = Object.keys(sel);
     var ids = [];
     raw.forEach(function (k) {
@@ -502,7 +578,8 @@
       if (!isNaN(n) && n > 0) ids.push(n);
     });
     if (!ids.length) return;
-    if (!confirm("确定删除选中的 " + ids.length + " 个频道？该操作会同时清除内存与数据库记录。")) return;
+    if (!(await window.uiConfirm("确定删除选中的 " + ids.length + " 个频道？该操作会同时清除内存与数据库记录。",
+      { title: "批量删除频道", okText: "删除" }))) return;
     var btn = $("bulkDel");
     setBusy(btn, true);
     // One channel -> the plain DELETE endpoint; several -> a single batched
@@ -542,7 +619,7 @@
     setBusy(btn, true);
     fetch("/api/channels/dedupe-sources?dry_run=1", { method: "POST" })
       .then(function (r) { return r.json(); })
-      .then(function (j) {
+      .then(async function (j) {
         if (!j || j.success !== true) { alert("预览失败: " + (j && j.error ? j.error : "未知错误")); return; }
         var d = j.data || {};
         if (!d.channels_changed) {
@@ -553,8 +630,9 @@
           return "  · " + (c.name || ("#" + c.number)) + "：" + c.sources_before + " → " + c.sources_after;
         }).join("\n");
         var more = (d.changes || []).length > 5 ? "\n  · …" : "";
-        if (!confirm("将合并 " + d.channels_changed + " 个频道中的 " + d.removed + " 条等价源（每路只保留最优写法，直连优先于网关代理）：\n" +
-                     sample + more + "\n\n执行前会自动备份到数据库同目录，确定继续？")) return;
+        if (!(await window.uiConfirm("将合并 " + d.channels_changed + " 个频道中的 " + d.removed + " 条等价源（每路只保留最优写法，直连优先于网关代理）：\n" +
+                     sample + more + "\n\n执行前会自动备份到数据库同目录，确定继续？",
+          { title: "合并等价源", okText: "合并" }))) return;
         setBusy(btn, true);
         return fetch("/api/channels/dedupe-sources", { method: "POST" })
           .then(function (r) { return r.json(); })

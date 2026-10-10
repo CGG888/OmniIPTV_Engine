@@ -115,7 +115,10 @@
     var srv = d.server || {}, st = d.streaming || {}, db = d.db || {},
         ws = d.ws_console || {}, pol = d.policy || {}, ctr = st.counters || {};
     $("oUptime").textContent = fmtDur(srv.uptime_seconds || 0);
-    $("oVer").textContent = "v" + (srv.version || "-") + " · " + (srv.public_addr || "");
+    var ver = "v" + (srv.version || "-");
+    $("oVer").textContent = ver + " · " + (srv.public_addr || "");
+    var ftVer = $("ftVer");
+    if (ftVer) ftVer.textContent = ver;
     var chans = d.channels || [];
     $("oCh").textContent = chans.length;
     $("oSub").textContent = st.subscription_count != null ? st.subscription_count : "-";

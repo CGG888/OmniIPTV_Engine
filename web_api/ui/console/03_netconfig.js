@@ -16,6 +16,11 @@
   // untouched box never rewrites (or clears) the file's value.
   var netUpUaLoaded = "";
   var netUpRefLoaded = "";
+  // Admin gate ([server] admin_token_mode / admin_token). The API never sends
+  // the token back — only whether one is set — so a blank box in the form means
+  // "keep whatever is already on disk".
+  var authLoadedMode = "off";
+  var authTokenSet = false;
 
   function ensureNetIfaceOption(selId, name) {
     if (!name) return;
@@ -79,7 +84,43 @@
       });
   }
 
-  function loadNetFields() {
+  // One-line state summary under the admin-gate controls. Also bound as the
+  // `change` listener of #authMode, so the first argument may be an Event.
+  // Kept terse: this sits in the narrow right-hand column, and the mode is
+  // already spelled out in the row's own note.
+  function authHint(prefix) {
+    if (typeof prefix !== "string") prefix = "";
+    var mode = $("authMode").value;
+    var what = mode === "write" ? "仅写操作" : (mode === "all" ? "全部" : "关闭");
+    var tok = authTokenSet ? "令牌已设置（留空 = 保持不变）" : "令牌未设置";
+    $("authHint").textContent = (prefix ? prefix + " · " : "") + "当前 " + what + " · " + tok;
+  }
+
+  // 128-bit token from crypto.getRandomValues. Available on plain HTTP too —
+  // only crypto.subtle needs a secure context. There is deliberately no
+  // Math.random fallback: a guessable admin token is worse than typing one in.
+  function genAuthToken() {
+    var t = "";
+    if (window.crypto && window.crypto.getRandomValues) {
+      var a = new Uint8Array(16);
+      window.crypto.getRandomValues(a);
+      for (var i = 0; i < a.length; i++) t += (a[i] < 16 ? "0" : "") + a[i].toString(16);
+    }
+    if (t === "") {
+      alert("本浏览器不支持安全随机数（crypto.getRandomValues），请手动填写一个至少 8 位的令牌");
+      return;
+    }
+    $("authToken").value = t;
+    $("authToken").focus();
+    $("authToken").select();
+    authHint("已生成，点保存写入");
+  }
+
+  // `keepResult` (optional) is the save confirmation to keep on screen: the
+  // reload that follows a save would otherwise replace "已保存（…）" with the
+  // "表单预填自磁盘配置" line and the operator would never see what changed.
+  function loadNetFields(keepResult) {
+    if (typeof keepResult !== "string") keepResult = "";
     fetch("/api/config/file/fields", { cache: "no-store" })
       .then(function (r) { return r.json(); })
       .then(function (j) {
@@ -103,9 +144,21 @@
         netUpRefLoaded = nw.upstream_referer || "";
         $("netUpUa").value = netUpUaLoaded;
         $("netUpRef").value = netUpRefLoaded;
+        // Admin gate: the token itself is never sent back, only whether one is
+        // set — so the input always starts blank and blank means "keep it".
+        authLoadedMode =
+          sv.admin_token_mode === "write" || sv.admin_token_mode === "all"
+            ? sv.admin_token_mode
+            : "off";
+        authTokenSet = sv.admin_token_set === true;
+        $("authMode").value = authLoadedMode;
+        $("authToken").value = "";
+        authHint();
         var note = $("netResult");
         note.className = "result ok";
-        note.textContent = "表单预填自磁盘配置（" + (d.source === "default" ? "文件不存在，显示引擎默认值；保存将新建" : "config.toml") + "）。";
+        note.textContent = keepResult !== ""
+          ? keepResult
+          : "表单预填自磁盘配置（" + (d.source === "default" ? "文件不存在，显示引擎默认值；保存将新建" : "config.toml") + "）。";
       })
       .catch(function (e) {
         var el = $("netResult");
@@ -166,29 +219,69 @@
     if (upUa !== netUpUaLoaded) fields.network.upstream_user_agent = upUa;
     var upRef = $("netUpRef").value.trim();
     if (upRef !== netUpRefLoaded) fields.network.upstream_referer = upRef;
+    // ---- admin gate ([server] admin_token_mode / admin_token) ----
+    var authMode = $("authMode").value;
+    var newTok = $("authToken").value.trim();
+    if (newTok !== "") {
+      // The same limits the backend enforces, checked here so the answer is
+      // immediate instead of a 400 round trip.
+      if (newTok.length < 8) { alert("[server] admin_token 至少 8 个字符"); return; }
+      if (/\s/.test(newTok)) { alert("[server] admin_token 不能包含空白字符"); return; }
+    }
+    if (authMode !== authLoadedMode) fields.server.admin_token_mode = authMode;
+    if (newTok !== "") fields.server.admin_token = newTok;
+    if (authMode !== "off" && newTok === "" && !authTokenSet) {
+      alert("选择「仅写操作」或「全部」时必须先填写或生成 admin_token（否则进程会拒绝启动）");
+      return;
+    }
+    var turningOn = authLoadedMode === "off" && authMode !== "off";
     var payload = { fields: fields };
-    el.className = "result ok";
-    el.textContent = "校验并保存中…";
-    fetch("/api/config/file/fields", {
-      method: "PUT",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify(payload),
-    })
-      .then(function (r) { return r.json(); })
-      .then(function (j) {
-        if (!j || j.success !== true) throw new Error((j && j.error) || "保存失败");
-        var d = j.data || {};
-        var upd = d.fields_updated || [];
-        var leaveHot = upd.indexOf("network.igmp_leave_delay_ms") >= 0;
-        el.className = "result ok";
-        el.textContent = "已保存（更新：" + upd.join("、") +
-          " · 备份：" + (d.backup || "无") + "）。" +
-          (leaveHot
-            ? "network.igmp_leave_delay_ms 已即时生效，其余字段重启后生效。"
-            : "请重启进程后生效。");
-        loadNetFields();
+    function doSave() {
+      el.className = "result ok";
+      el.textContent = "校验并保存中…";
+      fetch("/api/config/file/fields", {
+        method: "PUT",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(payload),
       })
-      .catch(function (e) { el.className = "result err"; el.textContent = "保存失败：" + e.message; });
+        .then(function (r) { return r.json(); })
+        .then(function (j) {
+          if (!j || j.success !== true) throw new Error((j && j.error) || "保存失败");
+          var d = j.data || {};
+          var upd = d.fields_updated || [];
+          var leaveHot = upd.indexOf("network.igmp_leave_delay_ms") >= 0;
+          var gateOn = authMode !== "off";
+          if (gateOn && newTok !== "" && window.uiAuth && window.uiAuth.setToken) {
+            // The gate only takes effect after a restart — log this browser in
+            // now so enabling it cannot lock the operator out.
+            window.uiAuth.setToken(newTok);
+          }
+          el.className = "result ok";
+          var okMsg = "已保存（更新：" + upd.join("、") +
+            " · 备份：" + (d.backup || "无") + "）。" +
+            (gateOn && newTok !== ""
+              ? "令牌已写入，并已存入本机 Cookie（重启后本页无需重新登录）。"
+              : "") +
+            (!gateOn && newTok !== ""
+              ? "注意：鉴权仍是「关闭」，令牌已写入但不会生效。"
+              : "") +
+            (leaveHot
+              ? "network.igmp_leave_delay_ms 已即时生效，其余字段重启后生效。"
+              : "请重启进程后生效。");
+          el.textContent = okMsg;
+          loadNetFields(okMsg);
+        })
+        .catch(function (e) { el.className = "result err"; el.textContent = "保存失败：" + e.message; });
+    }
+    if (!turningOn) { doSave(); return; }
+    var msg = "开启管理鉴权后，写操作与配置 / 日志 / 诊断 / WS 都需要 admin_token。" +
+      (newTok !== ""
+        ? "本机浏览器会把新令牌存进 Cookie，重启后无需重新登录。"
+        : "本次没有填写新令牌，重启后本页需要用磁盘上已有的那个令牌登录。") +
+      (authMode === "all" ? "「全部」模式下所有接口（含读接口）与 /ws 都需要令牌。" : "") +
+      "重启进程后生效。确定保存？";
+    window.uiConfirm(msg, { title: "开启管理鉴权", okText: "开启并保存", danger: false })
+      .then(function (ok) { if (ok) doSave(); });
   }
 
   // ---------- channel snapshot ([snapshot]) ----------

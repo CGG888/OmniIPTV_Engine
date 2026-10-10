@@ -91,20 +91,6 @@
     });
   }
 
-  // 第二行提示：IPTV 线路（整机网卡口径，但**只含 [network] 配置的网卡**）。
-  // 没有配置 IPTV 网卡时不能拿"全机所有网卡"来充数（那正是这次要修的口径问题），
-  // 所以这里明说"未配置"，并指到设置页。
-  function lineHint(s, dir) {
-    if (!s.net_scoped) {
-      return '<div class="src-url">IPTV 线路：未配置 [network] 网卡（设置→服务器/网络参数）</div>';
-    }
-    var ifs = (s.net_ifaces || []).join("+") || "-";
-    var bps = dir === "rx" ? (s.net_rx_bps || 0) : (s.net_tx_bps || 0);
-    var tot = dir === "rx" ? (s.net_rx_total || 0) : (s.net_tx_total || 0);
-    return '<div class="src-url">IPTV 线路 ' + esc(ifs) + " " + fmtBps(bps) +
-      " · 累计 " + fmtGB(tot) + "（网卡开机以来）</div>";
-  }
-
   function renderSys(s) {
     if (!s) return;
     var cpuEl = $("t-cpu"), memEl = $("t-mem"),
@@ -129,13 +115,12 @@
     var rx = s.play_rx_bps || 0, tx = s.play_tx_bps || 0;
     rxEl.querySelector(".val").textContent = fmtBps(rx);
     txEl.querySelector(".val").textContent = fmtBps(tx);
-    // 主数字 = 播放流量（按正在播的组播 ip:port / 单播上游 host:port 匹配，
-    // 引擎自身账本，进程内累计）。第二行是**只含 [network] 里配的 IPTV 网卡**
-    // 的线路总量 —— 看"线路是否被打满"用后者，看"谁在吃带宽"用前者。
-    $("rxHint").innerHTML = "播放接收(组播组+单播上游) · 累计 " + fmtGB(s.play_rx_total || 0) +
-      lineHint(s, "rx");
-    $("txHint").innerHTML = "播放发送(向播放器) · 累计 " + fmtGB(s.play_tx_total || 0) +
-      lineHint(s, "tx");
+    // Main figure = play traffic (matched by the playing multicast ip:port / unicast
+    // upstream host:port; the engine's own in-process ledger). The per-NIC "IPTV line"
+    // reading that used to sit on a second line was removed on 2026-10-11: it made the
+    // second card row taller than the first.
+    $("rxHint").innerHTML = "播放接收(组播组+单播上游) · 累计 " + fmtGB(s.play_rx_total || 0);
+    $("txHint").innerHTML = "播放发送(向播放器) · 累计 " + fmtGB(s.play_tx_total || 0);
 
     // History for the trend canvases.
     var now = Date.now();
@@ -147,17 +132,33 @@
     if (histRx.length > HIST_MAX) histRx.shift();
     if (histTx.length > HIST_MAX) histTx.shift();
 
-    drawSeries($("trCpu"), [{ data: histCpu, color: "#60a5fa" }], 100);
-    drawSeries($("trNet"), [
-      { data: histRx, color: "#34d399" },
-      { data: histTx, color: "#fbbf24" },
-    ], 0);
-    drawSeries($("trProc"), [{ data: histProc, color: "#c084fc" }], 0);
+    drawTrends();
     $("trCpuNow").textContent = "系统 " + cpu.toFixed(0) + "%";
     $("trNetNow").textContent = fmtBps(rx) + " / " + fmtBps(tx);
     $("trProcNow").textContent = "进程 " + proc.toFixed(0) + "% · " +
       (rss / 1024).toFixed(1) + "MB";
   }
+
+  // A canvas paint cannot read CSS variables, so resolve one to its current
+  // computed value: the trend lines then follow whatever skin is active.
+  function chartVar(name) {
+    var v = (getComputedStyle(document.documentElement).getPropertyValue(name) || "").trim();
+    return v || "#888888"; // theme.css always defines these; this is a fallback
+  }
+
+  function drawTrends() {
+    drawSeries($("trCpu"), [{ data: histCpu, color: chartVar("--chart-cpu") }], 100);
+    drawSeries($("trNet"), [
+      { data: histRx, color: chartVar("--chart-rx") },
+      { data: histTx, color: chartVar("--chart-tx") },
+    ], 0);
+    drawSeries($("trProc"), [{ data: histProc, color: chartVar("--chart-proc") }], 0);
+  }
+
+  // Repaint with the new palette when the user switches skin (same history).
+  // The first uithemechange fires while <head> is parsed - before this file
+  // runs - so it is only missed once, and the next poll paints correctly.
+  document.addEventListener("uithemechange", drawTrends);
 
   function esc(s) {
     return String(s).replace(/[&<>"']/g, function (c) {
@@ -275,7 +276,7 @@
         (s.live_skips ? " · 微跳 " + s.live_skips + " 次" : "") +
         ' <button class="kickOne" type="button" data-ip="' + esc(ch.multicast_ip) +
         '" data-port="' + esc(String(ch.port)) + '" data-peer="' + esc(s.peer) +
-        '" style="margin-left:6px;padding:1px 8px;font-size:11px;color:#fecaca;background:#7f1d1d;border:1px solid #991b1b;border-radius:6px;cursor:pointer">断开</button></div>';
+        '" style="margin-left:6px;padding:1px 8px;font-size:11px;cursor:pointer">断开</button></div>';
     });
     return html;
   }
@@ -379,14 +380,14 @@
       detailCell.innerHTML = buildDetail(ch);
       detail.appendChild(detailCell);
 
-      if (isOpen) row.style.background = "#16233c";
+      if (isOpen) row.style.background = "var(--bg-sunken)";
 
       row.addEventListener("click", function () {
         var show = detail.style.display === "none";
         openKeys[key] = show;
         persistOpenKeys(); // remember the open state across reloads
         detail.style.display = show ? "" : "none";
-        row.style.background = show ? "#16233c" : "";
+        row.style.background = show ? "var(--bg-sunken)" : "";
       });
 
       body.appendChild(row);
@@ -517,6 +518,8 @@
     $("t-redir").querySelector(".val").textContent = pol.redirects_total || 0;
     $("t-rej").querySelector(".val").textContent = pol.rejected_no_target_total || 0;
     $("cUptime").textContent = fmtDur(srv.uptime_seconds || 0);
+    var ftVer = $("ftVer");
+    if (ftVer) ftVer.textContent = "v" + (srv.version || "-");
     document.title = "OmniIPTV Engine · 连接状态 (" + fmtDur(srv.uptime_seconds || 0) + ")";
     renderSys(d.sys);
     renderChannels(st.channels || []);
@@ -584,8 +587,9 @@
   }
 
   // “断开” a single viewer (one client row inside the expanded detail).
-  function kickOne(ip, port, peer, btn) {
-    if (!confirm("确定断开客户端 " + peer + "（组 " + ip + ":" + port + "）？")) return;
+  async function kickOne(ip, port, peer, btn) {
+    if (!(await window.uiConfirm("确定断开客户端 " + peer + "（组 " + ip + ":" + port + "）？",
+      { title: "断开客户端", okText: "断开" }))) return;
     var old = btn.textContent;
     btn.disabled = true;
     btn.textContent = "断开中…";
@@ -829,10 +833,11 @@
   });
   var logDel = $("logDel");
   if (logDel) {
-    logDel.addEventListener("click", function () {
+    logDel.addEventListener("click", async function () {
       if (!logCurFile) { alert("没有可删除的日志文件"); return; }
       var file = logCurFile;
-      if (!window.confirm("删除日志文件 " + logFileLabel(file) + "（" + file + "）？\n当前正在写入的当日文件不可删除。")) return;
+      if (!(await window.uiConfirm("删除日志文件 " + logFileLabel(file) + "（" + file + "）？\n当前正在写入的当日文件不可删除。",
+        { title: "删除日志文件", okText: "删除" }))) return;
       fetch("/api/logs?file=" + encodeURIComponent(file), { method: "DELETE" })
         .then(function (r) { return r.json(); })
         .then(function (j) {

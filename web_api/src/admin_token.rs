@@ -5,14 +5,23 @@
 //! | mode    | what needs the token                                                     |
 //! |---------|--------------------------------------------------------------------------|
 //! | `off`   | nothing (default; exactly the pre-existing behaviour)                     |
-//! | `write` | every mutating method, plus the sensitive reads (`/api/config*`, `/api/logs*`, `/api/diag*`, `/api/status`, `/api/settings`, `/api/plugins*`) |
-//! | `all`   | every route except the public set below                                   |
+//! | `write` | every mutating method, plus the sensitive reads (`/api/config*`, `/api/logs*`, `/api/diag*`, `/api/status`, `/api/settings`, `/api/plugins*`), plus the two GETs that are not harmless (`/api/import*`, `/ws` — see `is_sensitive_read`) |
+//! | `all`   | every route except the public set below, i.e. all API routes and `/ws` (the page shells stay reachable — see below) |
 //!
-//! The **public set** is never gated, whatever the mode: playback and export
-//! routes a player, TV or M3U list depends on (`/stream/*`, `/rtp/*`, `/udp/*`,
-//! `/live/*`, `/rtsp/*`, `/http/*`, `/iptv.m3u`, `/iptv.m3u8`, `/iptv.json`,
-//! `/epg`, `/epg.xml`, `/epg.xml.gz`, `/logos/*`), the embedded assets
-//! (`/assets/*`, `/favicon.ico`) and `/api/health` (deployment probes).
+//! The two page shells (`/console`, `/status`) are **public in every mode**.
+//! Gating them bought nothing — `/assets/*` is public, so the shell itself is
+//! not a secret — and it broke the recovery path: a refused page never runs any
+//! HTML or script, so `auth.js` could not show the login dialog and a cleared
+//! cookie (or a click on "log out") left the operator staring at a bare 401 with
+//! no way back in but a hand-written `?admin_token=...` URL. `all` still gates
+//! every API route and `/ws`, which is where the data and the mutations are.
+//!
+//! The **public set** is never gated, whatever the mode: the two page shells
+//! (`/console`, `/status`), playback and export routes a player, TV or M3U list
+//! depends on (`/stream/*`, `/rtp/*`, `/udp/*`, `/live/*`, `/rtsp/*`, `/http/*`,
+//! `/iptv.m3u`, `/iptv.m3u8`, `/iptv.json`, `/epg`, `/epg.xml`, `/epg.xml.gz`,
+//! `/logos/*`), the embedded assets (`/assets/*`, `/favicon.ico`) and
+//! `/api/health` (deployment probes).
 //!
 //! The token may arrive in any of three places (first hit wins):
 //!
@@ -158,7 +167,11 @@ fn unauthorized(path: &str) -> axum::response::Response {
     }
 }
 
-/// Routes that stay reachable without a token (players, exports, assets).
+/// Routes that stay reachable without a token (the page shells, players,
+/// exports, assets).
+///
+/// The shells are public on purpose: the login dialog lives in the page, so a
+/// gated shell could never ask for the token (see the module docs).
 fn is_public(path: &str) -> bool {
     const PREFIXES: [&str; 12] = [
         "/stream/",
@@ -174,7 +187,7 @@ fn is_public(path: &str) -> bool {
         "/api/health",
         "/favicon.ico",
     ];
-    const EXACT: [&str; 3] = ["/epg", "/rtp", "/udp"];
+    const EXACT: [&str; 5] = ["/epg", "/rtp", "/udp", "/console", "/status"];
     PREFIXES.iter().any(|p| path.starts_with(p)) || EXACT.contains(&path)
 }
 
@@ -185,16 +198,24 @@ fn is_mutating(method: &Method) -> bool {
     )
 }
 
-/// Reads that expose configuration, logs or live viewer data.
+/// Reads that expose configuration, logs or live viewer data, plus the two
+/// endpoints that are dangerous without being method-mutating:
+///   * `GET /api/import/m3u/url` writes channels and makes the engine fetch a
+///     caller-supplied URL (SSRF), so it must be gated even though it is a GET;
+///   * `/ws` pushes the same diag snapshot and log lines as `/api/diag` and
+///     `/api/logs`, so leaving it open would leak what the rest of this list
+///     protects. A browser sends the cookie on the WebSocket handshake, so the
+///     console keeps working once the token is stored.
 fn is_sensitive_read(path: &str) -> bool {
-    const PREFIXES: [&str; 5] = [
+    const PREFIXES: [&str; 6] = [
         "/api/config",
         "/api/logs",
         "/api/diag",
         "/api/settings",
         "/api/plugins",
+        "/api/import",
     ];
-    PREFIXES.iter().any(|p| path.starts_with(p)) || path == "/api/status"
+    PREFIXES.iter().any(|p| path.starts_with(p)) || path == "/api/status" || path == "/ws"
 }
 
 /// `?admin_token=<token>` (case-insensitive parameter name).
@@ -359,6 +380,10 @@ mod tests {
         assert!(gate.gate(&Method::GET, "/api/config"));
         assert!(gate.gate(&Method::GET, "/api/diag"));
         assert!(gate.gate(&Method::GET, "/api/status"));
+        // Endpoints that are not method-mutating yet still change state or leak
+        // the same data as the gated reads above.
+        assert!(gate.gate(&Method::GET, "/api/import/m3u/url"));
+        assert!(gate.gate(&Method::GET, "/ws"));
         // Reads that a player or a monitor needs stay open.
         for path in ["/api/health", "/api/channels", "/api/epg/match", "/api/metrics"] {
             assert!(!gate.gate(&Method::GET, path), "{path} must stay open");
@@ -366,14 +391,22 @@ mod tests {
         for path in ["/iptv.m3u", "/stream/1", "/rtp/239.1.1.1:1234", "/http/a/b.ts"] {
             assert!(!gate.gate(&Method::GET, path), "{path} must stay open");
         }
+        // The page shells are open in every mode, so the login dialog can load
+        // and a cleared cookie is recoverable from inside the UI.
+        assert!(!gate.gate(&Method::GET, "/console"));
+        assert!(!gate.gate(&Method::GET, "/status"));
     }
 
     #[test]
     fn all_mode_gates_everything_but_the_public_set() {
         let gate = AdminToken::new(Mode::All, "s3cret");
         assert!(gate.gate(&Method::GET, "/api/channels"));
-        assert!(gate.gate(&Method::GET, "/console"));
+        assert!(gate.gate(&Method::GET, "/api/diag"));
         assert!(gate.gate(&Method::GET, "/ws"));
+        // The shells stay public even here: refusing them would run no script at
+        // all, which is how a logged-out operator got stuck on a bare 401.
+        assert!(!gate.gate(&Method::GET, "/console"));
+        assert!(!gate.gate(&Method::GET, "/status"));
         for path in [
             "/iptv.m3u8",
             "/iptv.json",

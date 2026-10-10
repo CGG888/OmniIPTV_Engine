@@ -42,6 +42,14 @@
       "，共合并 URL " + (d.total_urls != null ? d.total_urls : d.total) + " 条");
     lines.push("同名频道：导入源自动去重/追加，已有源保留不被删除；编号保留；清单外的频道不动。删除源请在频道内点“删除此源”。");
     lines.push("其中多源频道（同名多 URL 聚合）：" + (d.multi_source_channels != null ? d.multi_source_channels : 0) + " 个");
+    // Catch-up (回看) is carried over from the playlist's `catchup-source=`
+    // attributes; the exported /iptv.m3u re-emits them for unicast sources.
+    if (d.catchup_channels != null) {
+      lines.push("其中带回看的频道（catchup-source，仅单播源可播）：" + d.catchup_channels + " 个" +
+        (d.extra_attributes
+          ? "；另有 " + d.extra_attributes + " 条未识别的 #EXTINF 属性已原样保留（不再静默丢弃）"
+          : ""));
+    }
     if (d.deduped_sources) {
       lines.push("等价源已合并：" + d.deduped_sources + " 条（同一路的 /rtp/ 与 /udp/、rtp:// 与 udp://、网关代理与直连等写法只保留最优一条）");
     }
@@ -96,18 +104,18 @@
     reader.onload = function () {
       var text = String(reader.result || "");
       if (hint && text.indexOf("\uFFFD") >= 0) {
-        hint.style.color = "#f87171";
+        hint.style.color = "var(--danger)";
         hint.textContent = "提示：检测到无法按 UTF-8 解码的字符（文件可能不是 UTF-8 编码），导入后中文可能乱码；建议转存为 UTF-8 后重新导入。";
       }
       if (!(text || "").trim()) {
-        if (hint) { hint.style.color = "#f87171"; hint.textContent = "文件内容为空。"; }
+        if (hint) { hint.style.color = "var(--danger)"; hint.textContent = "文件内容为空。"; }
         setBusy(btn, false);
         return;
       }
       postImportContent(text, btn);
     };
     reader.onerror = function () {
-      if (hint) { hint.style.color = "#f87171"; hint.textContent = "读取文件失败，请重试。"; }
+      if (hint) { hint.style.color = "var(--danger)"; hint.textContent = "读取文件失败，请重试。"; }
       setBusy(btn, false);
     };
     reader.readAsText(file, "utf-8");

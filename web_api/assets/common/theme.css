@@ -1,0 +1,302 @@
+/* OmniIPTV Engine - shared theme sheet (Neumorphism / soft UI).
+ *
+ * Single source of truth for colour, depth and radius on every embedded page.
+ * `/console` and `/status` both link this sheet BEFORE their own stylesheet;
+ * the page sheets keep only page-specific layout and components, so a re-theme
+ * happens here and nowhere else.
+ *
+ * Neumorphism rules this file follows (see tasks/docs/文档更新日志.md):
+ *   - one flat light-grey surface, no gradients, no borders as decoration;
+ *     depth comes from a dual shadow: light from the top-left (-x/-y) and
+ *     shade to the bottom-right (+x/+y) - the light direction is never flipped;
+ *   - raised = lift off the surface, inset = carved into it; pressing a control
+ *     converts raised -> inset and never translates it;
+ *   - hover SHRINKS a shadow, it never grows it;
+ *   - every text colour below is >= 4.5:1 on --bg (WCAG AA), and every
+ *     informational graphic is >= 3:1 - the reference style's own #9ca3af
+ *     (2.01:1) is deliberately not used for text.
+ *
+ * Loaded as a plain <link> before the page sheet; because the page sheets no
+ * longer redefine any selector declared here, this file's position in the CSS
+ * source order does not affect rendering.
+ */
+
+:root {
+  color-scheme: light;
+
+  /* ---- surfaces ---- */
+  --bg: #e0e5ec;          /* the one surface everything is carved from */
+  --bg-soft: #f0f0f3;     /* a slightly lighter surface (dark-on-light blocks) */
+  --bg-sunken: #dde2e9;   /* recessed wells: table bodies, logs, canvas */
+  --shade: #b8bcc2;       /* shade side of the light source (+x/+y) */
+  --shine: #ffffff;       /* light side of the light source (-x/-y) */
+
+  /* ---- ink (all AA on --bg) ---- */
+  --ink: #333333;         /* 9.98:1 - values, headings */
+  --ink-2: #4b5563;       /* 5.97:1 - labels, body */
+  --ink-3: #5b6472;       /* 4.72:1 - hints, tertiary */
+  --ink-4: #8b94a3;       /* decorative only (arrows, rules) - never text */
+
+  /* ---- accent + semantics ---- */
+  --accent: #6d5dfc;      /* fills only: #fff on it = 4.54:1 */
+  --accent-hover: #5b4bf0;
+  --accent-ink: #4338ca;  /* 6.24:1 - accent-coloured TEXT */
+  --ok: #166534;          /* 5.63:1 */
+  --warn: #92400e;        /* 5.60:1 */
+  --danger: #b91c1c;      /* 5.11:1 */
+
+  /* tinted fills: dark same-hue text on them stays >= 4.6:1 */
+  --ok-bg: #cfe6d4;
+  --warn-bg: #f2e5cd;
+  --danger-bg: #f0d3d2;
+  --info-bg: #d5dcf7;
+  --gray-bg: #d7dbe1;
+
+  /* ---- structure ---- */
+  --line: #ccd2da;        /* hairline grooves (never thicker than 1px) */
+  --line-soft: #d8dde4;
+  --scrim: rgba(51, 54, 61, .42);
+
+  /* ---- depth ----
+     4/6/8 px offsets with 2x blur, per the reference recipes. Hover uses the
+     next tier down; nothing here ever grows on hover. */
+  --up-xs: 2px 2px 4px var(--shade), -2px -2px 4px var(--shine);
+  --up-sm: 4px 4px 8px var(--shade), -4px -4px 8px var(--shine);
+  --up: 6px 6px 12px var(--shade), -6px -6px 12px var(--shine);
+  --up-lg: 8px 8px 16px var(--shade), -8px -8px 16px var(--shine);
+  --in-xs: inset 2px 2px 4px var(--shade), inset -2px -2px 4px var(--shine);
+  --in-sm: inset 4px 4px 8px var(--shade), inset -4px -4px 8px var(--shine);
+  --in: inset 6px 6px 12px var(--shade), inset -6px -6px 12px var(--shine);
+  --in-lg: inset 8px 8px 16px var(--shade), inset -8px -8px 16px var(--shine);
+
+  /* ---- radii (12/16-24 px, per the reference) ---- */
+  --r-sm: 8px;
+  --r: 10px;
+  --r-md: 12px;
+  --r-lg: 16px;
+  --r-xl: 20px;
+  --r-pill: 999px;
+
+  /* ---- trend chart series ----
+     Canvas cannot read CSS variables, so status.js pulls these values with
+     getComputedStyle() at draw time. >= 3:1 against --bg-sunken. */
+  --chart-cpu: #4338ca;
+  --chart-rx: #0f766e;
+  --chart-tx: #b45309;
+  --chart-proc: #7c3aed;
+
+  /* ---- type: the platform UI stack, no webfont (the pages ship embedded in
+     the binary and must render on a LAN device with no internet) ---- */
+  --font: ui-sans-serif, system-ui, -apple-system, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif;
+  --mono: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+}
+
+/* ============================== skins ==============================
+   Two independent axes, both set on <html> by /assets/common/theme.js before
+   the first paint: data-mode (light|dark) and data-accent (indigo|teal|
+   magenta|amber). Only tokens are redefined below, so a third skin needs no
+   component change at all. `:root[data-mode=...]` is deliberate: it outranks
+   the plain `:root` block above whatever the source order. */
+:root[data-mode="dark"] {
+  color-scheme: dark;
+
+  --bg: #2e333b;
+  --bg-soft: #343a43;
+  --bg-sunken: #282c33;
+  --shade: #21252b;       /* same light source: shade down-right, shine up-left */
+  --shine: #3b414b;
+
+  --ink: #e9ecf1;         /* 10.7:1 on --bg */
+  --ink-2: #bcc3ce;       /* 7.15:1 */
+  --ink-3: #9aa2af;       /* 4.94:1 */
+  --ink-4: #6f7885;       /* decorative only - never text */
+
+  --ok: #86d9a8;          /* 7.57:1 */
+  --warn: #e8c06a;        /* 7.37:1 */
+  --danger: #f09a9a;      /* 5.92:1 */
+
+  --ok-bg: #2c4234;
+  --warn-bg: #443a24;
+  --danger-bg: #462c2e;
+  --info-bg: #33345c;
+  --gray-bg: #3a4049;
+
+  --line: #3f4750;
+  --line-soft: #383f47;
+  --scrim: rgba(8, 10, 14, .55);
+
+  --chart-cpu: #8ea2ff;
+  --chart-rx: #5eead4;
+  --chart-tx: #fcd34d;
+  --chart-proc: #d8b4fe;
+}
+
+/* Accents. --accent is a FILL (white text on it >= 4.5:1), --accent-ink is
+   accent coloured TEXT (>= 4.5:1 on the surface). A dark surface needs a
+   lighter text value, hence the two blocks per accent. */
+:root[data-accent="teal"] { --accent: #0e7490; --accent-hover: #155e75; --accent-ink: #155e75; }
+:root[data-accent="magenta"] { --accent: #a21caf; --accent-hover: #86198f; --accent-ink: #a21caf; }
+:root[data-accent="amber"] { --accent: #b45309; --accent-hover: #92400e; --accent-ink: #92400e; }
+
+:root[data-mode="dark"][data-accent="indigo"] { --accent-ink: #b3a6ff; }
+:root[data-mode="dark"][data-accent="teal"] { --accent-ink: #67e8f9; }
+:root[data-mode="dark"][data-accent="magenta"] { --accent-ink: #f0abfc; }
+:root[data-mode="dark"][data-accent="amber"] { --accent-ink: #fcd34d; }
+
+* { box-sizing: border-box; margin: 0; padding: 0; }
+
+body {
+  background: var(--bg);
+  color: var(--ink);
+  font-family: var(--font);
+  font-size: 14px;
+  min-height: 100vh;
+}
+
+/* ============================ page shell ============================ */
+.wrap { max-width: 1200px; margin: 0 auto; padding: 20px 16px 60px; }
+header { display: flex; align-items: center; justify-content: space-between;
+  padding-bottom: 16px; margin-bottom: 16px; flex-wrap: wrap; gap: 8px;
+  border-bottom: 1px solid var(--line); }
+h1 { font-size: 20px; font-weight: 700; display: flex; align-items: center; gap: 10px; }
+h1 > svg { width: 32px; height: 32px; flex: none; }
+h1 small { color: var(--ink-2); font-weight: 500; margin-left: 2px; font-size: 13px; }
+.conn { display: inline-flex; align-items: center; gap: 8px; font-size: 13px; color: var(--ink-2); }
+.dot { width: 9px; height: 9px; border-radius: 50%; display: inline-block;
+  background: #dc2626; box-shadow: 0 0 0 3px var(--danger-bg); }
+.dot.ok { background: #16a34a; box-shadow: 0 0 0 3px var(--ok-bg); }
+/* Footer: identity line (product + version + repo) over a muted provenance line.
+   Both lines stay >= 4.5:1: ink-2 for the identity, ink-3 for the provenance. */
+footer { color: var(--ink-2); font-size: 12px; text-align: center; margin-top: 24px; }
+footer .ft-sep { padding: 0 6px; color: var(--ink-3); }
+footer .ft-sub { display: block; margin-top: 4px; color: var(--ink-3); }
+footer a { color: var(--accent-ink); text-decoration: none; }
+footer a:hover { text-decoration: underline; }
+
+/* Confirmation dialog - a shared component, so a destructive click gets the
+   skin instead of the browser's native confirm box, and always lands centred
+   in the viewport. Built and driven by window.uiConfirm() in theme.js. */
+.dlg-scrim {
+  position: fixed; inset: 0; z-index: 1200;
+  display: flex; align-items: center; justify-content: center;
+  padding: 20px; background: var(--scrim);
+}
+.dlg-box {
+  width: min(460px, 100%); max-height: 80vh; overflow: auto;
+  background: var(--bg); border-radius: var(--r-xl); padding: 20px 22px;
+  box-shadow: var(--up-lg), 0 20px 48px rgba(45, 49, 56, .30);
+}
+.dlg-title { color: var(--ink); font-size: 15px; font-weight: 700; margin-bottom: 8px; }
+/* pre-wrap keeps the newlines the native confirm used to show; break-all keeps
+   a long source URL inside the box instead of widening it. */
+.dlg-msg { color: var(--ink-2); font-size: 13px; line-height: 1.65; white-space: pre-wrap; word-break: break-all; }
+/* Text field inside a dialog (admin-token prompt); the sunken look comes from
+   the shared input rule above, this only fixes its place in the box. */
+.dlg-input { display: block; width: 100%; margin-top: 12px; }
+.dlg-actions { display: flex; justify-content: flex-end; gap: 10px; margin-top: 18px; }
+
+/* ============================ controls ============================ */
+button,
+a.btn-link {
+  font-family: inherit;
+  background: var(--bg);
+  color: var(--ink);
+  border: none;
+  border-radius: var(--r-md);
+  padding: 7px 13px;            /* was 6px 12px + 1px border: same box */
+  font-size: 13px;
+  cursor: pointer;
+  white-space: nowrap;          /* a squeezed header wraps the row, not the label */
+  box-shadow: var(--up-sm);
+  transition: box-shadow .2s ease-in-out, background-color .2s ease-in-out, color .2s ease-in-out;
+}
+/* Cross-page navigation link wearing the same raised skin
+   (console header -> /status, status header -> /console). */
+a.btn-link { display: inline-block; text-decoration: none; white-space: nowrap; }
+button:hover,
+a.btn-link:hover { box-shadow: var(--up-xs); }
+button:active,
+a.btn-link:active { box-shadow: var(--in-sm); }
+button:focus-visible,
+a.btn-link:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+button.primary { background: var(--accent); color: #ffffff; font-weight: 600; }
+button.primary:hover { background: var(--accent-hover); }
+button.danger { color: var(--danger); font-weight: 600; }
+button.danger:hover { background: var(--danger-bg); }
+button:disabled { opacity: .5; cursor: not-allowed; box-shadow: var(--up-xs); }
+
+input:not([type="checkbox"]):not([type="radio"]), select, textarea {
+  font-family: inherit;
+  background: var(--bg);
+  color: var(--ink);
+  border: none;
+  border-radius: var(--r-md);
+  padding: 9px 11px;            /* was 8px 10px + 1px border: same box */
+  font-size: 13px;
+  box-shadow: var(--in-sm);
+  outline: none;
+}
+/* a focused field opens up: the carve gets SHALLOWER (never deeper) and gets a
+   visible accent ring so keyboard focus is never invisible */
+input:not([type="checkbox"]):not([type="radio"]):focus, select:focus, textarea:focus {
+  box-shadow: var(--in-xs);
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+input::placeholder, textarea::placeholder { color: var(--ink-4); }
+input:disabled, select:disabled, textarea:disabled { opacity: .5; }
+input[type="text"], input[type="password"], input[type="number"], input[type="search"],
+input[type="url"], input[type="email"], textarea { width: 100%; }
+select { width: auto; }
+input[type="checkbox"], input[type="radio"] { accent-color: var(--accent); width: 15px; height: 15px; }
+textarea { font-family: var(--mono); min-height: 180px; resize: vertical; }
+
+.row { display: flex; gap: 10px; align-items: center; flex-wrap: wrap; }
+.note { color: var(--ink-2); font-size: 12.5px; line-height: 1.7; }
+.note b { color: var(--ink); }
+
+/* one recessed well: table bodies, log panes, scroll areas, chart canvases */
+.well { background: var(--bg-sunken); border-radius: var(--r-md); box-shadow: var(--in-sm); }
+
+/* ============================ surfaces ============================ */
+.grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(150px, 1fr)); gap: 12px; margin-bottom: 16px; }
+.card { background: var(--bg); border-radius: var(--r-lg); padding: 14px 16px; box-shadow: var(--up-lg); }
+.card .lbl { color: var(--ink-2); font-size: 12px; margin-bottom: 6px; }
+.card .val { font-size: 22px; font-weight: 700; color: var(--ink); }
+.card .hint { color: var(--ink-3); font-size: 11px; margin-top: 4px; }
+
+.panel { background: var(--bg); border-radius: var(--r-lg); margin-bottom: 16px;
+  overflow: hidden; box-shadow: var(--up-lg); }
+.panel > h2 { font-size: 15px; font-weight: 600; padding: 12px 16px; color: var(--ink);
+  display: flex; align-items: center; gap: 10px; box-shadow: inset 0 -1px 0 var(--line); }
+.panel > h2 .count { color: var(--ink-3); font-size: 12px; font-weight: 400; margin-left: auto; }
+.panel > h2 .right { margin-left: auto; color: var(--ink-3); font-weight: 400; font-size: 12px; }
+.counters { display: flex; flex-wrap: wrap; gap: 16px; color: var(--ink-2); font-size: 12px;
+  padding: 10px 16px; box-shadow: inset 0 1px 0 var(--line); }
+.counters b { color: var(--ink); font-weight: 600; }
+.empty { color: var(--ink-3); text-align: center; padding: 22px; }
+
+/* ============================ tables ============================ */
+/* Table separators stay 1px hairlines rather than shadows: a 1px rule is below
+   the reference style's "no decorative borders" threshold, it keeps the exact
+   box geometry the pages had before, and box-shadow on collapsed table cells is
+   not reliable across engines. */
+table { width: 100%; border-collapse: collapse; }
+th { text-align: left; color: var(--ink-2); font-size: 12px; font-weight: 600;
+  padding: 8px 16px; border-bottom: 1px solid var(--line); white-space: nowrap; }
+td { padding: 10px 16px; border-bottom: 1px solid var(--line-soft); vertical-align: top; }
+tr:last-child td { border-bottom: none; }
+
+/* ============================ badges ============================ */
+.badge { display: inline-block; padding: 2px 8px; border-radius: var(--r-pill); font-size: 12px; white-space: nowrap; }
+.b-green { background: var(--ok-bg); color: var(--ok); }
+.b-amber { background: var(--warn-bg); color: var(--warn); }
+.b-red { background: var(--danger-bg); color: var(--danger); }
+.b-blue { background: var(--info-bg); color: var(--accent-ink); }
+.b-gray { background: var(--gray-bg); color: var(--ink-2); }
+
+/* ============================ mono text ============================ */
+.mono { font-family: var(--mono); font-size: 12.5px; }
+.src-url { color: var(--ink-3); font-family: var(--mono); font-size: 11.5px; word-break: break-all; }
+.src-line { font-size: 12.5px; color: var(--ink-2); margin: 3px 0; display: flex; gap: 8px;
+  align-items: center; flex-wrap: wrap; }

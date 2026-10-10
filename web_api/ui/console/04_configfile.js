@@ -75,10 +75,10 @@
     setTimeout(function () { URL.revokeObjectURL(a.href); }, 1000);
   }
 
-  function restoreBackup() {
+  async function restoreBackup() {
     var name = $("cfBakSel").value;
     if (!name) { alert("没有可恢复的备份"); return; }
-    if (!confirm("用备份「" + name + "」覆盖当前 config.toml？")) return;
+    if (!(await window.uiConfirm("用备份「" + name + "」覆盖当前 config.toml？", { title: "恢复备份", okText: "覆盖" }))) return;
     cfMsg(true, "恢复中…");
     fetch("/api/config/file/restore", {
       method: "POST",
@@ -94,8 +94,8 @@
       .catch(function (e) { cfMsg(false, "恢复失败：" + e.message); });
   }
 
-  function resetDefaultConfig() {
-    if (!confirm("将 config.toml 重置为示例默认模板（当前内容会先备份）？")) return;
+  async function resetDefaultConfig() {
+    if (!(await window.uiConfirm("将 config.toml 重置为示例默认模板（当前内容会先备份）？", { title: "重置 config.toml", okText: "重置" }))) return;
     cfMsg(true, "恢复默认中…");
     fetch("/api/config/file/default", { method: "POST" })
       .then(function (r) { return r.json(); })
@@ -119,6 +119,8 @@
   $("wdSave").addEventListener("click", saveWatchdog);
   $("fbSave").addEventListener("click", saveFailover);
   $("netSave").addEventListener("click", saveNetFields);
+  $("authGen").addEventListener("click", genAuthToken);
+  $("authMode").addEventListener("change", authHint);
   $("snapSave").addEventListener("click", saveSnapFields);
   $("logLevel").addEventListener("change", function () {
     saveLogLevel(this.value);

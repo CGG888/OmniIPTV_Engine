@@ -461,6 +461,10 @@ pub(crate) async fn build_diag(state: &Arc<AppState>) -> Value {
     .into_iter()
     .collect();
 
+    // The same catch-up rule the playlist export uses, so the console badge and
+    // the exported /iptv.m3u can never disagree (see `source_exports_catchup`).
+    let catchup_cfg =
+        crate::playlist_export::CatchupCfg::from_settings(&state.settings.timeshift);
     let channels_status: Vec<Value> = channel_status
         .iter()
         .map(|(c, cb)| {
@@ -503,6 +507,16 @@ pub(crate) async fn build_diag(state: &Arc<AppState>) -> Value {
                 "tvg_id": meta.and_then(|m| m.2.clone()),
                 "logo_status": logo_status,
                 "has_epg": has_epg,
+                // Catch-up (回看) badge: unicast source with a template — declared
+                // by the playlist, or synthesized when `[timeshift]
+                // catchup_fallback` is on. Multicast-only channels never light up.
+                "catchup": c.sources.iter().any(|s| {
+                    crate::playlist_export::source_exports_catchup(
+                        &s.url,
+                        s.catchup_source.as_deref(),
+                        &catchup_cfg,
+                    )
+                }),
                 "sources": c
                     .sources
                     .iter()
@@ -522,6 +536,11 @@ pub(crate) async fn build_diag(state: &Arc<AppState>) -> Value {
                             "url": s.url.clone(),
                             "priority": s.priority,
                             "domain": s.domain.clone(),
+                            // Catch-up metadata of this source (absent = null),
+                            // so the source editor can show and edit it.
+                            "catchup": s.catchup.clone(),
+                            "catchup_source": s.catchup_source.clone(),
+                            "catchup_days": s.catchup_days,
                             "health": match s.health {
                                 SourceHealth::Healthy => json!("healthy"),
                                 SourceHealth::Failed => json!("failed"),
@@ -2438,13 +2457,133 @@ fn channel_identity(entry: &ParsedM3uEntry) -> String {
 /// One `sources[]` element. `domain` is written **only when non-empty**, so a
 /// default-domain channel's stored JSON stays byte-identical to a pre-domain
 /// engine (no migration churn).
-fn source_json(id: u32, name: String, url: &str, priority: u32, domain: &str) -> Value {
+fn source_json(id: u32, name: String, url: &str, priority: u32, domain: &str, meta: Option<&SourceMeta>) -> Value {
     let mut obj = json!({ "id": id, "name": name, "url": url, "priority": priority });
     let d = domain.trim().to_ascii_lowercase();
     if !d.is_empty() {
         obj["domain"] = json!(d);
     }
+    if let Some(m) = meta {
+        m.write_into(&mut obj);
+    }
     obj
+}
+
+/// Catch-up (回看) + unknown-attribute metadata of one source, carried from the
+/// playlist line to the stored `sources[]` JSON and back again.
+///
+/// It is **source** metadata, not channel metadata: only a unicast (HTTP/RTSP)
+/// source can replay an operator's past window, so a channel that mixes a
+/// multicast live source with a unicast archive one must advertise catch-up on
+/// the latter only.
+#[derive(Debug, Clone, Default)]
+struct SourceMeta {
+    /// `catchup="default" | "append" | "shift"`.
+    catchup: Option<String>,
+    /// `catchup-source="…"` URL template, `${(b)…}`/`${(e)…}` placeholders kept
+    /// verbatim — that syntax belongs to the player, not to this engine.
+    catchup_source: Option<String>,
+    /// `catchup-days=`.
+    catchup_days: Option<u32>,
+    /// Attributes this engine does not interpret yet, kept so a round-trip
+    /// cannot silently drop them.
+    extra: std::collections::BTreeMap<String, String>,
+}
+
+impl SourceMeta {
+    /// Metadata declared on one parsed playlist line.
+    fn from_entry(entry: &ParsedM3uEntry) -> Self {
+        Self {
+            catchup: entry.catchup.clone(),
+            catchup_source: entry.catchup_source.clone(),
+            catchup_days: entry.catchup_days,
+            extra: entry.extra.clone(),
+        }
+    }
+
+    /// Metadata already stored for one `sources[]` element.
+    fn from_json(v: &Value) -> Self {
+        let text = |key: &str| {
+            v.get(key)
+                .and_then(|x| x.as_str())
+                .map(str::trim)
+                .filter(|t| !t.is_empty())
+                .map(str::to_string)
+        };
+        Self {
+            catchup: text("catchup"),
+            catchup_source: text("catchup_source"),
+            catchup_days: v
+                .get("catchup_days")
+                .and_then(|x| x.as_u64())
+                .map(|d| d.min(u32::MAX as u64) as u32),
+            extra: v
+                .get("extra")
+                .and_then(|x| x.as_object())
+                .map(|o| {
+                    o.iter()
+                        .filter_map(|(k, val)| val.as_str().map(|s| (k.clone(), s.to_string())))
+                        .collect()
+                })
+                .unwrap_or_default(),
+        }
+    }
+
+    /// Playlist metadata wins where it carries a value; what is already stored
+    /// is kept otherwise. A re-import must never erase a hand-set template, and
+    /// an operator dropping the attribute is not treated as "delete it".
+    fn absorb(&mut self, other: &Self) {
+        if other.catchup.is_some() {
+            self.catchup = other.catchup.clone();
+        }
+        if other.catchup_source.is_some() {
+            self.catchup_source = other.catchup_source.clone();
+        }
+        if other.catchup_days.is_some() {
+            self.catchup_days = other.catchup_days;
+        }
+        for (k, val) in &other.extra {
+            self.extra.insert(k.clone(), val.clone());
+        }
+    }
+
+    /// Does this source declare an operator catch-up template?
+    fn has_catchup(&self) -> bool {
+        self.catchup_source
+            .as_deref()
+            .map(|s| !s.trim().is_empty())
+            .unwrap_or(false)
+    }
+
+    /// Write only the keys that carry a value, so a playlist without metadata
+    /// leaves the stored JSON byte-identical to what a pre-catch-up engine wrote.
+    fn write_into(&self, obj: &mut Value) {
+        let Some(map) = obj.as_object_mut() else {
+            return;
+        };
+        if let Some(c) = self
+            .catchup
+            .as_deref()
+            .map(str::trim)
+            .filter(|c| !c.is_empty())
+        {
+            map.insert("catchup".to_string(), json!(c));
+        }
+        if let Some(cs) = self
+            .catchup_source
+            .as_deref()
+            .map(str::trim)
+            .filter(|c| !c.is_empty())
+        {
+            map.insert("catchup_source".to_string(), json!(cs));
+        }
+        if let Some(d) = self.catchup_days {
+            map.insert("catchup_days".to_string(), json!(d));
+        }
+        if !self.extra.is_empty() {
+            map.insert("extra".to_string(), json!(self.extra));
+        }
+    }
 }
 
 async fn run_m3u_import(
@@ -2466,7 +2605,7 @@ async fn run_m3u_import(
     let mut tvg_ids: Vec<Option<String>> = Vec::new();
     let mut group_names: Vec<Option<String>> = Vec::new();
     let mut logos: Vec<Option<String>> = Vec::new();
-    let mut url_sets: Vec<Vec<String>> = Vec::new();
+    let mut url_sets: Vec<Vec<(String, SourceMeta)>> = Vec::new();
     let mut index: HashMap<String, usize> = HashMap::new();
     let mut line_seq: usize = 0;
     // Equivalent-source entries dropped by identity dedup (T-32), reported back
@@ -2478,6 +2617,8 @@ async fn run_m3u_import(
         if url.is_empty() {
             continue;
         }
+        // Catch-up metadata of this playlist line travels with its URL.
+        let meta = SourceMeta::from_entry(&entry);
         let key = if grouping {
             channel_identity(&entry)
         } else {
@@ -2504,7 +2645,7 @@ async fn run_m3u_import(
         // join — collapse to a single entry. The best delivery form is kept
         // (direct join beats a gateway HTTP hop) and, at equal form, the variant
         // carrying more parameters (a future `?fcc=`) survives.
-        match url_sets[idx].iter().position(|u| same_source(u, &url)) {
+        match url_sets[idx].iter().position(|(u, _)| same_source(u, &url)) {
             Some(pos) => {
                 deduped += 1;
                 // Never drop a source silently: the two spellings are printed so an
@@ -2515,13 +2656,16 @@ async fn run_m3u_import(
                     "source deduped within playlist ({}): {} == {}",
                     entry.name,
                     url,
-                    url_sets[idx][pos]
+                    url_sets[idx][pos].0
                 );
-                if prefer_source(&url, &url_sets[idx][pos]) {
-                    url_sets[idx][pos] = url;
+                if prefer_source(&url, &url_sets[idx][pos].0) {
+                    url_sets[idx][pos].0 = url;
                 }
+                // The dropped spelling denotes the same stream, so its catch-up
+                // metadata is kept instead of vanishing with the duplicate.
+                url_sets[idx][pos].1.absorb(&meta);
             }
-            None => url_sets[idx].push(url),
+            None => url_sets[idx].push((url, meta)),
         }
     }
     // Snapshot what already exists: (number, name, epg_channel_id, import_key,
@@ -2618,13 +2762,14 @@ async fn run_m3u_import(
             let source_objs: Vec<Value> = urls
                 .iter()
                 .enumerate()
-                .map(|(j, u)| {
+                .map(|(j, (u, meta))| {
                     source_json(
                         j as u32 + 1,
                         format!("源 {}", j + 1),
                         u,
                         j as u32 + 1,
                         &import_domain,
+                        Some(meta),
                     )
                 })
                 .collect();
@@ -2646,7 +2791,7 @@ async fn run_m3u_import(
                 .map(|m| m as u32)
                 .unwrap_or(0)
                 + 1;
-            for u in urls {
+            for (u, meta) in urls {
                 // Same identity-based dedup as within the playlist: an existing
                 // source that denotes the same stream (any spelling) is not
                 // appended again; instead the better spelling replaces it.
@@ -2692,6 +2837,12 @@ async fn run_m3u_import(
                                 obj.insert("url".to_string(), json!(u));
                             }
                         }
+                        // Refresh the stored catch-up metadata from the playlist
+                        // (only keys the line actually carries — an operator
+                        // dropping the attribute never erases what is stored).
+                        let mut stored = SourceMeta::from_json(&merged[pos]);
+                        stored.absorb(meta);
+                        stored.write_into(&mut merged[pos]);
                     }
                     None => {
                         merged.push(source_json(
@@ -2700,6 +2851,7 @@ async fn run_m3u_import(
                             u,
                             next_id,
                             &import_domain,
+                            Some(meta),
                         ));
                         next_id += 1;
                     }
@@ -2783,6 +2935,32 @@ async fn run_m3u_import(
     crate::epg_cleanup::purge_channels(&state, &surplus).await;
 
     let added = todo.iter().filter(|(_, _, n)| *n).count();
+    // Receipt numbers for catch-up: how many channels now advertise an operator
+    // replay window, and how many unknown attributes were kept for a later
+    // version instead of being dropped on the floor. Same rule as the export and
+    // the console badge: a **unicast** source with a template (declared, or
+    // synthesized when `[timeshift] catchup_fallback` is on) — a multicast-only
+    // channel never counts.
+    let catchup_cfg =
+        crate::playlist_export::CatchupCfg::from_settings(&state.settings.timeshift);
+    let catchup_channels = state
+        .channel_manager
+        .read()
+        .await
+        .get_channels()
+        .await
+        .iter()
+        .filter(|c| {
+            c.sources.iter().any(|s| {
+                crate::playlist_export::source_exports_catchup(
+                    &s.url,
+                    s.catchup_source.as_deref(),
+                    &catchup_cfg,
+                )
+            })
+        })
+        .count();
+    let extra_attributes: usize = url_sets.iter().flatten().map(|(_, m)| m.extra.len()).sum();
     Ok(json!({
         "imported": added,
         "channels_imported": added,
@@ -2791,6 +2969,8 @@ async fn run_m3u_import(
         "deduped_sources": deduped,
         "total_urls": total_urls,
         "multi_source_channels": multi_source,
+        "catchup_channels": catchup_channels,
+        "extra_attributes": extra_attributes,
         "errors": [],
     }))
 }
@@ -3342,9 +3522,9 @@ pub async fn update_channel_meta(
             .into_response();
         }
         // Keep the previous active index when possible, and remember each
-        // source's domain so a plain-string rewrite (the console) cannot erase
-        // the operator label (M3 #34).
-        let (old_active, old_domains) = {
+        // source's domain **and catch-up metadata** so a plain-string rewrite
+        // (the console sends URLs only) cannot erase what the playlist declared.
+        let (old_active, old_fields) = {
             let cm = state.channel_manager.read().await;
             let chans = cm.get_channels().await;
             match chans.iter().find(|c| c.id == channel_id) {
@@ -3352,7 +3532,20 @@ pub async fn update_channel_meta(
                     c.active_source,
                     c.sources
                         .iter()
-                        .map(|s| (s.url.clone(), s.domain.clone()))
+                        .map(|s| {
+                            (
+                                s.url.clone(),
+                                (
+                                    s.domain.clone(),
+                                    SourceMeta {
+                                        catchup: s.catchup.clone(),
+                                        catchup_source: s.catchup_source.clone(),
+                                        catchup_days: s.catchup_days,
+                                        extra: s.extra.clone(),
+                                    },
+                                ),
+                            )
+                        })
                         .collect::<std::collections::HashMap<_, _>>(),
                 ),
                 None => (0, std::collections::HashMap::new()),
@@ -3361,8 +3554,64 @@ pub async fn update_channel_meta(
         let domain_of = |u: &str, explicit: &Option<String>| -> String {
             explicit
                 .clone()
-                .or_else(|| old_domains.get(u).cloned())
+                .or_else(|| old_fields.get(u).map(|f| f.0.clone()))
                 .unwrap_or_default()
+        };
+        // Optional per-URL catch-up overrides (the console's per-source editor):
+        // `catchup: [{ url, source, days, catchup }]`. A present-but-empty
+        // `source` clears that source's template on purpose; a URL not listed
+        // keeps whatever the import stored for it.
+        let overrides: std::collections::HashMap<String, (SourceMeta, bool)> = payload
+            .get("catchup")
+            .and_then(|v| v.as_array())
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|x| {
+                        let url = x.get("url").and_then(|u| u.as_str())?.trim().to_string();
+                        if url.is_empty() {
+                            return None;
+                        }
+                        let clearing = x
+                            .get("source")
+                            .map(|s| {
+                                s.as_str().map(|t| t.trim().is_empty()).unwrap_or(false)
+                            })
+                            .unwrap_or(false);
+                        Some((
+                            url,
+                            (
+                                SourceMeta {
+                                    catchup: x
+                                        .get("catchup")
+                                        .and_then(|c| c.as_str())
+                                        .map(str::to_string),
+                                    catchup_source: x
+                                        .get("source")
+                                        .and_then(|c| c.as_str())
+                                        .map(str::to_string),
+                                    catchup_days: x
+                                        .get("days")
+                                        .and_then(|d| d.as_u64())
+                                        .map(|d| d.min(u32::MAX as u64) as u32),
+                                    extra: std::collections::BTreeMap::new(),
+                                },
+                                clearing,
+                            ),
+                        ))
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        let meta_of = |u: &str| -> SourceMeta {
+            let mut m = old_fields.get(u).map(|f| f.1.clone()).unwrap_or_default();
+            if let Some((o, clearing)) = overrides.get(u) {
+                if *clearing {
+                    m = SourceMeta::default();
+                } else {
+                    m.absorb(o);
+                }
+            }
+            m
         };
         let source_objs: Vec<Value> = entries
             .iter()
@@ -3374,6 +3623,7 @@ pub async fn update_channel_meta(
                     u,
                     j as u32 + 1,
                     &domain_of(u, explicit),
+                    Some(&meta_of(u)),
                 )
             })
             .collect();
@@ -3384,6 +3634,7 @@ pub async fn update_channel_meta(
             .iter()
             .enumerate()
             .map(|(j, (u, explicit))| {
+                let meta = meta_of(u);
                 omni_core_logic::channel_manager::ChannelSource::new(
                     j as u32 + 1,
                     format!("源 {}", j + 1),
@@ -3391,6 +3642,12 @@ pub async fn update_channel_meta(
                     j as u8 + 1,
                 )
                 .with_domain(domain_of(u, explicit))
+                .with_catchup(
+                    meta.catchup.clone(),
+                    meta.catchup_source.clone(),
+                    meta.catchup_days,
+                )
+                .with_extra(meta.extra.clone())
             })
             .collect();
 
@@ -3760,10 +4017,14 @@ pub async fn post_config_default(State(state): State<Arc<AppState>>) -> impl Int
 /// Field set of the structured config editor (whitelisted section/key only).
 /// Values not present in the request are left untouched on disk.
 const FIELD_SECTIONS: [&str; 3] = ["server", "network", "snapshot"];
-const SERVER_FIELD_KEYS: [&str; 3] = [
+const SERVER_FIELD_KEYS: [&str; 5] = [
     "bind_address",
     "port",
     "unicast_session_idle_secs",
+    // Admin gate. The mode and the token are always written as a pair — see
+    // `resolve_admin_token` for why they cannot be edited independently.
+    "admin_token_mode",
+    "admin_token",
 ];
 const SNAPSHOT_FIELD_KEYS: [&str; 9] = [
     "enabled",
@@ -3788,6 +4049,58 @@ const NETWORK_FIELD_KEYS: [&str; 10] = [
     "upstream_user_agent",
     "upstream_referer",
 ];
+
+/// Resolve the `[server] admin_token_mode` / `admin_token` pair for the
+/// structured config editor.
+///
+/// The two keys are validated together on purpose: `Settings::validate` refuses
+/// to start when the mode is not `off` and the token is empty
+/// (`ConfigError::MissingAdminToken`), so a form that switched the gate on
+/// without a token would brick the next boot. A mode-only change is therefore
+/// accepted as long as the file already carries a token, and `None` for the
+/// returned token means "leave the one on disk alone" (a blank box must never
+/// clear it).
+///
+/// `Err` carries the operator-facing reason for a 400.
+fn resolve_admin_token(
+    mode: &str,
+    presented: Option<&str>,
+    file_token: Option<&str>,
+) -> Result<(&'static str, Option<String>), String> {
+    let mode = match mode.trim().to_ascii_lowercase().as_str() {
+        "" | "off" => "off",
+        "write" => "write",
+        "all" => "all",
+        other => {
+            return Err(format!(
+                "[server] admin_token_mode 只能是 off / write / all（收到 \"{}\"）",
+                other
+            ))
+        }
+    };
+    let presented = presented.map(str::trim).filter(|t| !t.is_empty());
+    if let Some(t) = presented {
+        if t.len() < 8 {
+            return Err("[server] admin_token 至少 8 个字符".into());
+        }
+        if t.len() > 128 {
+            return Err("[server] admin_token 过长（最多 128 字符）".into());
+        }
+        // The third carrier is `User-Agent: OMNITOKEN/<token>`, which ends the
+        // token at the first whitespace — a blank inside would break it.
+        if t.chars().any(char::is_whitespace) {
+            return Err("[server] admin_token 不能包含空白字符".into());
+        }
+    }
+    let file_has_token = file_token.map(str::trim).is_some_and(|t| !t.is_empty());
+    if mode != "off" && presented.is_none() && !file_has_token {
+        return Err(format!(
+            "[server] admin_token_mode = \"{}\" 时必须同时填写或生成 admin_token（否则进程会拒绝启动）",
+            mode
+        ));
+    }
+    Ok((mode, presented.map(str::to_string)))
+}
 
 /// GET /api/network/interfaces - host network interfaces (Linux sysfs) for the
 /// multicast-interface picker. Read-only; empty list + platform marker on
@@ -3833,11 +4146,20 @@ pub async fn get_config_file_fields(State(state): State<Arc<AppState>>) -> impl 
     } else {
         Settings::default()
     };
+    // The token itself is never echoed: the console only needs to know whether
+    // one is set, so that a blank input can mean "keep the one on disk".
+    let admin_token_set = s
+        .server
+        .admin_token
+        .as_deref()
+        .is_some_and(|t| !t.trim().is_empty());
     ApiResponse::success(json!({
         "server": {
             "bind_address": s.server.bind_address,
             "port": s.server.port,
             "unicast_session_idle_secs": s.server.unicast_session_idle_secs,
+            "admin_token_mode": s.server.admin_token_mode,
+            "admin_token_set": admin_token_set,
         },
         "network": {
             "multicast_ttl": s.network.multicast_ttl,
@@ -4022,6 +4344,48 @@ pub async fn put_config_file_fields(
             5,
             3600
         );
+        // Admin gate: mode and token are resolved as a pair, against the value
+        // already on disk so that flipping the mode alone never leaves a
+        // token-less config behind (which the next boot would refuse).
+        if srv.contains_key("admin_token_mode") || srv.contains_key("admin_token") {
+            let file = config_file::read(&state.config_path)
+                .ok()
+                .and_then(|text| Settings::parse(&text).ok());
+            let mode_raw = srv
+                .get("admin_token_mode")
+                .and_then(|v| v.as_str())
+                .map(str::to_string)
+                .or_else(|| file.as_ref().map(|s| s.server.admin_token_mode.clone()))
+                .unwrap_or_default();
+            let file_token = file.as_ref().and_then(|s| s.server.admin_token.as_deref());
+            match resolve_admin_token(
+                &mode_raw,
+                srv.get("admin_token").and_then(|v| v.as_str()),
+                file_token,
+            ) {
+                Ok((mode, token)) => {
+                    patches.push(config_file::FieldPatch {
+                        section: "server".into(),
+                        key: "admin_token_mode".into(),
+                        value: config_file::quoted(mode),
+                    });
+                    updated.push("server.admin_token_mode".into());
+                    // `None` = keep the token already in the file untouched.
+                    if let Some(t) = token {
+                        patches.push(config_file::FieldPatch {
+                            section: "server".into(),
+                            key: "admin_token".into(),
+                            value: config_file::quoted(&t),
+                        });
+                        updated.push("server.admin_token".into());
+                    }
+                }
+                Err(e) => {
+                    return ApiResponse::<Value>::error_with_status(StatusCode::BAD_REQUEST, e)
+                        .into_response()
+                }
+            }
+        }
     }
 
     // igmp_leave_delay_ms is runtime-hot: captured below and applied to the
@@ -4155,7 +4519,7 @@ pub async fn put_config_file_fields(
     if patches.is_empty() {
         return ApiResponse::<Value>::error_with_status(
             StatusCode::BAD_REQUEST,
-            "没有可写入的字段（结构化表单只接受：server.bind_address/port/unicast_session_idle_secs、network.multicast_ttl/multicast_recv_buffer_mb/multicast_interface/unicast_interface/fcc_interface/igmp_leave_delay_ms/max_channels/max_subscriptions/upstream_user_agent/upstream_referer、snapshot.enabled/ffmpeg_path/ffmpeg_args/timeout_ms/cache_ttl_ms/max_concurrent/max_width/prefer/gop_cache_kb）",
+            "没有可写入的字段（结构化表单只接受：server.bind_address/port/unicast_session_idle_secs/admin_token_mode/admin_token、network.multicast_ttl/multicast_recv_buffer_mb/multicast_interface/unicast_interface/fcc_interface/igmp_leave_delay_ms/max_channels/max_subscriptions/upstream_user_agent/upstream_referer、snapshot.enabled/ffmpeg_path/ffmpeg_args/timeout_ms/cache_ttl_ms/max_concurrent/max_width/prefer/gop_cache_kb）",
         )
         .into_response();
     }
@@ -4687,6 +5051,56 @@ async fn settings_json(state: &Arc<AppState>) -> Value {
             "level": lv,
         },
     })
+}
+
+#[cfg(test)]
+mod admin_token_pair_tests {
+    use super::resolve_admin_token;
+
+    /// `off` is the default and needs no token; a blank mode normalises to it.
+    #[test]
+    fn off_needs_no_token() {
+        let (mode, token) = resolve_admin_token("off", None, None).expect("off is always valid");
+        assert_eq!(mode, "off");
+        assert!(token.is_none());
+        let (mode, _) = resolve_admin_token("", None, None).expect("blank means off");
+        assert_eq!(mode, "off");
+    }
+
+    /// Switching the gate on with no token anywhere is exactly the state that
+    /// makes the next boot fail, so it must be refused — but a token already in
+    /// the file is enough for a mode-only change.
+    #[test]
+    fn switching_on_needs_a_token_from_somewhere() {
+        assert!(resolve_admin_token("write", None, None).is_err());
+        assert!(resolve_admin_token("all", Some("   "), None).is_err());
+        let (mode, token) =
+            resolve_admin_token("write", None, Some("s3cret-1")).expect("file token counts");
+        assert_eq!(mode, "write");
+        assert!(token.is_none(), "an unchanged token must not be rewritten");
+        let (mode, token) =
+            resolve_admin_token("all", Some("newtoken1"), None).expect("presented token counts");
+        assert_eq!(mode, "all");
+        assert_eq!(token.as_deref(), Some("newtoken1"));
+    }
+
+    /// The token is range-checked and trimmed, and must stay free of whitespace
+    /// because the `OMNITOKEN/<token>` carrier ends at the first blank.
+    #[test]
+    fn presented_token_is_checked_and_trimmed() {
+        assert!(resolve_admin_token("write", Some("short"), None).is_err());
+        assert!(resolve_admin_token("write", Some("has space"), None).is_err());
+        let long = "x".repeat(129);
+        assert!(resolve_admin_token("write", Some(&long), None).is_err());
+        let (_, token) = resolve_admin_token("write", Some("  padded-token  "), None)
+            .expect("twelve characters after trimming is fine");
+        assert_eq!(token.as_deref(), Some("padded-token"));
+    }
+
+    #[test]
+    fn unknown_mode_is_rejected() {
+        assert!(resolve_admin_token("sometimes", None, Some("s3cret-1")).is_err());
+    }
 }
 
 #[cfg(test)]

@@ -206,7 +206,7 @@
     inp.type = "time";
     inp.step = "60";
     inp.value = v || "04:00";
-    inp.style.cssText = "width:120px;background:#0b1526;color:#e2e8f0;border:1px solid #334155;border-radius:6px;padding:6px 8px";
+    inp.style.cssText = "width:120px";
     var del = document.createElement("button");
     del.type = "button";
     del.textContent = "✕";

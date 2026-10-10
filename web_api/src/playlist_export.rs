@@ -37,6 +37,16 @@ use crate::state::{
     runtime_bool_setting, AppState, KEY_EXPORT_JSON_ENABLED, KEY_EXPORT_M3U_ENABLED,
 };
 
+/// One stored source resolved for playlist output: its URL plus the catch-up
+/// metadata the playlist declared for it.
+#[derive(Debug, Clone)]
+struct OutSource {
+    url: String,
+    catchup: Option<String>,
+    catchup_source: Option<String>,
+    catchup_days: Option<u32>,
+}
+
 /// One channel row resolved for playlist output (all its sources kept).
 struct OutChannel {
     number: i64,
@@ -44,24 +54,50 @@ struct OutChannel {
     group: Option<String>,
     logo: Option<String>,
     tvg: Option<String>,
-    /// Raw upstream source URLs, current active source first (deduped).
-    urls: Vec<String>,
+    /// Sources, current active source first (deduped by URL).
+    sources: Vec<OutSource>,
 }
 
-/// Read the raw `url` of each entry in a stored `sources` JSON array.
-fn raw_source_urls(sources_json: &str) -> Vec<String> {
+/// Can this source URL carry an operator catch-up request?
+///
+/// Only unicast HTTP/HTTPS/RTSP endpoints accept a time window — a multicast
+/// (`rtp://` / `udp://`) live source cannot replay anything, so a catch-up tag
+/// on it would advertise a capability that does not exist.
+pub fn is_unicast_url(url: &str) -> bool {
+    let u = url.trim().to_ascii_lowercase();
+    u.starts_with("http://") || u.starts_with("https://") || u.starts_with("rtsp://")
+}
+
+/// Read each entry of a stored `sources` JSON array (URL + catch-up metadata).
+fn raw_sources(sources_json: &str) -> Vec<OutSource> {
     let arr: Value = serde_json::from_str(sources_json).unwrap_or(Value::Null);
     let arr = match arr.as_array() {
         Some(a) => a,
         None => return Vec::new(),
     };
-    let mut seen: Vec<String> = Vec::new();
+    let mut seen: Vec<OutSource> = Vec::new();
     for item in arr {
         if let Some(u) = item.get("url").and_then(|v| v.as_str()) {
             let u = u.trim();
-            if !u.is_empty() && !seen.iter().any(|s| s == u) {
-                seen.push(u.to_string());
+            if u.is_empty() || seen.iter().any(|s| s.url == u) {
+                continue;
             }
+            let text = |key: &str| {
+                item.get(key)
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|v| !v.is_empty())
+                    .map(str::to_string)
+            };
+            seen.push(OutSource {
+                url: u.to_string(),
+                catchup: text("catchup"),
+                catchup_source: text("catchup_source"),
+                catchup_days: item
+                    .get("catchup_days")
+                    .and_then(|v| v.as_u64())
+                    .map(|d| d.min(u32::MAX as u64) as u32),
+            });
         }
     }
     seen
@@ -141,7 +177,7 @@ async fn load_channels(state: &AppState) -> Vec<OutChannel> {
     rows.into_iter()
         .filter_map(
             |(number, name, group, logo, tvg, sources, active, reg_status, reg_key, reg_src)| {
-                let mut urls = raw_source_urls(&sources);
+                let mut urls = raw_sources(&sources);
                 if urls.is_empty() {
                     return None;
                 }
@@ -168,7 +204,7 @@ async fn load_channels(state: &AppState) -> Vec<OutChannel> {
                     group: group.filter(|g| !g.trim().is_empty()),
                     logo: logo_abs.filter(|l| !l.trim().is_empty()),
                     tvg: tvg.filter(|t| !t.trim().is_empty()),
-                    urls,
+                    sources: urls,
                 })
             },
         )
@@ -340,6 +376,189 @@ fn engine_url(raw: &str, base: &str) -> String {
     }
 }
 
+/// Map one **catch-up** template onto this engine, placeholders left intact.
+///
+/// Unlike [`engine_url`], this never passes a URL through just because its path
+/// looks engine-shaped. Operator lists write
+/// `catchup-source="http://gw/http/<host>:<port>/<id>/index.m3u8?starttime=…"`,
+/// where that `/http/` prefix belongs to the *operator's* gateway: handing it
+/// through unchanged would take this engine out of the path entirely (no
+/// statistics, no `[timeshift]` rewrite), so the template is wrapped on purpose
+/// — the engine fetches the gateway, the gateway fetches the operator. Only a
+/// template already pointing at this engine's own authority is left alone, and
+/// `https://` passes through as it does everywhere else (no TLS proxy).
+fn engine_catchup_url(raw: &str, base: &str) -> String {
+    let t = raw.trim();
+    let lower = t.to_ascii_lowercase();
+    if t.is_empty() || lower.starts_with("https://") {
+        return t.to_string();
+    }
+    let (scheme_len, default_port, prefix) = if lower.starts_with("rtsp://") {
+        (7usize, 554u16, "/rtsp/")
+    } else if lower.starts_with("http://") {
+        (7usize, 80u16, "/http/")
+    } else {
+        return t.to_string();
+    };
+    if url_authority(base) == url_authority(t) {
+        return t.to_string(); // already this engine's own address
+    }
+    let rest = &t[scheme_len..];
+    let (host_part, path_part) = match rest.find('/') {
+        Some(pos) => (&rest[..pos], &rest[pos..]),
+        None => (rest, "/"),
+    };
+    let host = ensure_host_port(host_part, default_port);
+    abs_url(base, &format!("{}{}{}", prefix, host, path_part))
+}
+
+/// A template that carries no host: `?playseek=…` / `&playseek=…`, or a bare
+/// `playseek=…`. Such a value is **appended to the live URL** instead of being
+/// used as a URL (SrcBox's `ArchiveUrlBuilder.IsParameterOnly` / `appendOnly`).
+fn is_parameter_only(template: &str) -> bool {
+    let t = template.trim();
+    t.starts_with('?') || t.starts_with('&') || !t.contains("://")
+}
+
+/// The `[timeshift]` knobs the export needs to synthesize a catch-up template for
+/// a unicast source that carries none.
+#[derive(Debug, Clone, Copy)]
+pub struct CatchupCfg<'a> {
+    /// `[timeshift] catchup_fallback` — off by default.
+    pub fallback: bool,
+    /// `[timeshift] seek_name` (`None` = auto-detect `playseek`, then `tvdr`).
+    pub seek_name: Option<&'a str>,
+    /// `[timeshift] seek_end_name` (two-parameter operators such as ZTE).
+    pub seek_end_name: Option<&'a str>,
+    /// `[timeshift] default_timezone` — decides whether the placeholder asks the
+    /// player for UTC or for its local time.
+    pub default_timezone: Option<&'a str>,
+}
+
+impl<'a> CatchupCfg<'a> {
+    /// Read the knobs off the live settings.
+    pub fn from_settings(s: &'a omni_core_logic::settings::TimeshiftSettings) -> Self {
+        Self {
+            fallback: s.catchup_fallback,
+            seek_name: s.seek_name.as_deref(),
+            seek_end_name: s.seek_end_name.as_deref(),
+            default_timezone: s.default_timezone.as_deref(),
+        }
+    }
+
+    /// Everything off — the pre-fallback behaviour (unit tests' default).
+    pub fn off() -> Self {
+        Self {
+            fallback: false,
+            seek_name: None,
+            seek_end_name: None,
+            default_timezone: None,
+        }
+    }
+}
+
+/// Parameter segment synthesized for a unicast source without a playlist
+/// template: `?playseek=${(b)yyyyMMddHHmmss}-${(e)yyyyMMddHHmmss}` by default, or
+/// the configured `seek_name` (+ `seek_end_name`) form.
+///
+/// The placeholder asks for UTC (`|UTC`) whenever this engine would also read a
+/// bare time as UTC — i.e. when `default_timezone` is unset or `UTC` — so the
+/// player's local clock and the proxy path's interpretation cannot disagree.
+/// A configured `default_timezone` (say `UTC+8`) switches the placeholder to
+/// local time, which the same setting then re-interprets on the way back.
+pub fn synth_catchup_segment(cfg: &CatchupCfg<'_>) -> String {
+    let utc = cfg
+        .default_timezone
+        .map(|t| {
+            let t = t.trim();
+            t.is_empty() || t.eq_ignore_ascii_case("utc")
+        })
+        .unwrap_or(true);
+    let fmt = if utc {
+        "yyyyMMddHHmmss|UTC"
+    } else {
+        "yyyyMMddHHmmss"
+    };
+    let name = cfg
+        .seek_name
+        .map(str::trim)
+        .filter(|n| !n.is_empty())
+        .unwrap_or("playseek");
+    match cfg.seek_end_name.map(str::trim).filter(|n| !n.is_empty()) {
+        Some(end) => format!("?{name}=${{(b){fmt}}}&{end}=${{(e){fmt}}}"),
+        None => format!("?{name}=${{(b){fmt}}}-${{(e){fmt}}}"),
+    }
+}
+
+/// Would the exported playlist carry catch-up tags for this source?
+///
+/// The single source of truth for **both** the export and the console badge:
+/// the source has to be unicast (a multicast live stream has no past window),
+/// and it needs a template — either the playlist's `catchup-source` or one
+/// synthesized by `[timeshift] catchup_fallback`.
+pub fn source_exports_catchup(
+    url: &str,
+    catchup_source: Option<&str>,
+    cfg: &CatchupCfg<'_>,
+) -> bool {
+    is_unicast_url(url)
+        && (catchup_source
+            .map(|s| !s.trim().is_empty())
+            .unwrap_or(false)
+            || cfg.fallback)
+}
+
+/// Catch-up metadata to export for one source: `(mode, engine template, days)`.
+///
+/// `None` when the live URL is not unicast, or when there is neither a playlist
+/// template nor (with `catchup_fallback`) a synthesized one. A multicast source
+/// therefore never gets tags, and a channel that mixes a multicast live source
+/// with a unicast archive source advertises catch-up on the unicast entry only.
+///
+/// The mode word follows SrcBox (`github.com/CGG888/SrcBox`,
+/// `Services/ArchiveUrlBuilder.cs`): a parameter-only value is appended to the
+/// channel's live URL whatever the playlist declared, and `catchup="append"` is
+/// how that intent is stated for every player; an absolute template is used
+/// as-is, so it keeps the operator's word (`default`/`shift`) or defaults to
+/// `default`.
+pub fn catchup_out_cfg(
+    src: &OutSource,
+    base: &str,
+    cfg: &CatchupCfg<'_>,
+) -> Option<(String, String, Option<u32>)> {
+    if !is_unicast_url(&src.url) {
+        return None;
+    }
+    let stored = src
+        .catchup_source
+        .as_deref()
+        .map(str::trim)
+        .filter(|t| !t.is_empty());
+    let template = match stored {
+        Some(t) => t.to_string(),
+        None if cfg.fallback => synth_catchup_segment(cfg),
+        None => return None,
+    };
+    let mode = if is_parameter_only(&template) {
+        "append".to_string()
+    } else {
+        src.catchup
+            .as_deref()
+            .map(str::trim)
+            .filter(|m| !m.is_empty())
+            .unwrap_or("default")
+            .to_string()
+    };
+    Some((mode, engine_catchup_url(&template, base), src.catchup_days))
+}
+
+/// [`catchup_out_cfg`] with the fallback off — what the tests that only care
+/// about playlist-declared templates call.
+#[cfg(test)]
+fn catchup_out(src: &OutSource, base: &str) -> Option<(String, String, Option<u32>)> {
+    catchup_out_cfg(src, base, &CatchupCfg::off())
+}
+
 /// One playlist entry label; with `indexed` a per-source suffix is appended so
 /// players can tell duplicated channel names apart.
 fn entry_name(name: &str, indexed: bool, pos: usize) -> String {
@@ -373,15 +592,16 @@ async fn build_m3u(
         .map(|s| s == "1" || s == "indexed")
         .unwrap_or(false);
     let channels = load_channels(state).await;
+    let catchup_cfg = CatchupCfg::from_settings(&state.settings.timeshift);
 
     if simple {
         let mut out = String::from("#EXTM3U\n");
         for c in &channels {
-            for (i, url) in c.urls.iter().enumerate() {
+            for (i, src) in c.sources.iter().enumerate() {
                 out.push_str(&format!(
                     "#EXTINF:-1,{}\n{}\n",
                     entry_name(&c.name, indexed, i),
-                    engine_url(url, &base)
+                    engine_url(&src.url, &base)
                 ));
             }
         }
@@ -394,13 +614,23 @@ async fn build_m3u(
         epg_hint, epg_hint
     );
     for c in &channels {
-        for (i, url) in c.urls.iter().enumerate() {
+        for (i, src) in c.sources.iter().enumerate() {
+            // Catch-up tags travel with the entry they describe, mapped onto
+            // this engine so the player's replay request goes through us.
+            let (catchup, catchup_source, catchup_days) =
+                match catchup_out_cfg(src, &base, &catchup_cfg) {
+                Some((mode, template, days)) => (Some(mode), Some(template), days),
+                None => (None, None, None),
+            };
             let entry = M3uEntry {
                 name: entry_name(&c.name, indexed, i),
-                url: engine_url(url, &base),
+                url: engine_url(&src.url, &base),
                 logo: c.logo.as_deref().map(|l| abs_url(&base, l)),
                 group: c.group.clone(),
                 tvg_id: Some(c.tvg.clone().unwrap_or_else(|| c.number.to_string())),
+                catchup,
+                catchup_source,
+                catchup_days,
             };
             out.push_str(&entry.to_extinf());
             out.push('\n');
@@ -439,11 +669,12 @@ pub async fn export_json(
     }
     let base = base_url(&headers, &query, &state);
     let channels = load_channels(&state).await;
+    let catchup_cfg = CatchupCfg::from_settings(&state.settings.timeshift);
     let mut out = Vec::with_capacity(channels.len());
     for c in &channels {
         let mut m = serde_json::Map::new();
         m.insert("name".into(), Value::String(c.name.clone()));
-        let mapped: Vec<String> = c.urls.iter().map(|u| engine_url(u, &base)).collect();
+        let mapped: Vec<String> = c.sources.iter().map(|s| engine_url(&s.url, &base)).collect();
         m.insert(
             "url".into(),
             Value::String(mapped.first().cloned().unwrap_or_default()),
@@ -452,6 +683,19 @@ pub async fn export_json(
             "sources".into(),
             Value::Array(mapped.into_iter().map(Value::String).collect()),
         );
+        // Catch-up of the first source that declares one, under the same rule as
+        // the M3U export (unicast sources only).
+        if let Some((mode, template, days)) = c
+            .sources
+            .iter()
+            .find_map(|s| catchup_out_cfg(s, &base, &catchup_cfg))
+        {
+            m.insert("catchup".into(), Value::String(mode));
+            m.insert("catchup_source".into(), Value::String(template));
+            if let Some(d) = days {
+                m.insert("catchup_days".into(), Value::Number(serde_json::Number::from(d)));
+            }
+        }
         if let Some(l) = &c.logo {
             m.insert("logo".into(), Value::String(abs_url(&base, l)));
         }
@@ -474,9 +718,227 @@ pub async fn export_json(
 
 #[cfg(test)]
 mod tests {
-    use super::engine_url;
+    use super::{
+        catchup_out, catchup_out_cfg, engine_catchup_url, engine_url, is_unicast_url,
+        raw_sources, source_exports_catchup, synth_catchup_segment, CatchupCfg, OutSource,
+    };
 
     const BASE: &str = "http://192.168.1.1:8080";
+
+    /// The stored `sources[]` JSON is the contract between the importer and the
+    /// exporter: catch-up metadata must survive the read back, and a row without
+    /// a URL must still be dropped (that rule predates catch-up).
+    #[test]
+    fn stored_sources_json_keeps_catchup_metadata() {
+        let json = r#"[
+            {"id":1,"name":"源 1","url":"http://10.0.0.5:8080/ch","priority":1,
+             "catchup":"default","catchup_source":"http://10.0.0.5:8080/ch?playseek=${(b)YmdHMS}","catchup_days":7},
+            {"id":2,"name":"源 2","url":"rtp://239.1.1.1:1234","priority":2}
+        ]"#;
+        let srcs = raw_sources(json);
+        assert_eq!(srcs.len(), 2);
+        assert_eq!(srcs[0].catchup.as_deref(), Some("default"));
+        assert_eq!(srcs[0].catchup_days, Some(7));
+        assert!(catchup_out(&srcs[0], BASE).is_some());
+        // The multicast source carries nothing and is never advertised.
+        assert!(srcs[1].catchup_source.is_none());
+        assert!(catchup_out(&srcs[1], BASE).is_none());
+
+        // Missing url → dropped; blank metadata → absent.
+        let srcs = raw_sources(
+            r#"[{"name":"x"},{"url":"  "},{"url":"http://h/a.ts","catchup_source":"  "}]"#,
+        );
+        assert_eq!(srcs.len(), 1);
+        assert!(srcs[0].catchup_source.is_none());
+    }
+
+    /// A catch-up template must go **through** this engine even when its path
+    /// looks engine-shaped (the operator gateway's own `/http/…`), and the
+    /// player's `${(b)…}` / `${(e)…}` placeholders must survive untouched.
+    #[test]
+    fn catchup_template_is_wrapped_with_placeholders_intact() {
+        let tpl = "http://gw/http/10.0.0.5:8080/ch/index.m3u8?starttime=${(b)yyyyMMdd|UTC}T${(b)HHmmss|UTC}&endtime=${(e)yyyyMMdd|UTC}T${(e)HHmmss|UTC}";
+        // The gateway hop is wrapped even though its path starts with `/http/`
+        // (that prefix is the operator's), and the default port is filled in the
+        // same way `engine_url` does it for live URLs.
+        assert_eq!(
+            engine_catchup_url(tpl, BASE),
+            "http://192.168.1.1:8080/http/gw:80/http/10.0.0.5:8080/ch/index.m3u8?starttime=${(b)yyyyMMdd|UTC}T${(b)HHmmss|UTC}&endtime=${(e)yyyyMMdd|UTC}T${(e)HHmmss|UTC}"
+        );
+        // A plain unicast template gets the default port filled in.
+        assert_eq!(
+            engine_catchup_url("http://10.0.0.5/ch?playseek=${(b)YmdHMS}", BASE),
+            "http://192.168.1.1:8080/http/10.0.0.5:80/ch?playseek=${(b)YmdHMS}"
+        );
+        // RTSP keeps its own prefix and port default.
+        assert_eq!(
+            engine_catchup_url("rtsp://10.0.0.5/ch?playseek=1", BASE),
+            "http://192.168.1.1:8080/rtsp/10.0.0.5:554/ch?playseek=1"
+        );
+        // `https://` has no TLS proxy here: handed through as-is.
+        assert_eq!(
+            engine_catchup_url("https://cdn.example/ch?playseek=1", BASE),
+            "https://cdn.example/ch?playseek=1"
+        );
+        // Already pointing at this engine: never double-wrapped.
+        assert_eq!(
+            engine_catchup_url("http://192.168.1.1:8080/http/10.0.0.5:8080/ch?x=1", BASE),
+            "http://192.168.1.1:8080/http/10.0.0.5:8080/ch?x=1"
+        );
+    }
+
+    /// SrcBox resolves a parameter-only `catchup-source` by appending it to the
+    /// live URL, and `catchup="append"` is what states that intent for the other
+    /// players too - so the export has to switch the mode word accordingly.
+    #[test]
+    fn parameter_only_template_is_marked_append() {
+        let src = OutSource {
+            url: "http://10.0.0.5:8080/ch".into(),
+            catchup: Some("default".into()),
+            catchup_source: Some("?playseek=${(b)yyyyMMddHHmmss}-${(e)yyyyMMddHHmmss}".into()),
+            catchup_days: None,
+        };
+        let (mode, tpl, _) = catchup_out(&src, BASE).expect("parameter-only is still catch-up");
+        assert_eq!(mode, "append");
+        // A parameter segment stays a parameter segment: prefixing it would make
+        // the player append an absolute URL to another absolute URL.
+        assert_eq!(tpl, "?playseek=${(b)yyyyMMddHHmmss}-${(e)yyyyMMddHHmmss}");
+
+        // A full URL keeps the operator's own mode word and gets the engine origin.
+        let full = OutSource {
+            catchup: Some("shift".into()),
+            catchup_source: Some("http://10.0.0.5:8080/ch?playseek=${(b)YmdHMS}".into()),
+            ..src
+        };
+        let (mode, tpl, _) = catchup_out(&full, BASE).expect("absolute template is catch-up");
+        assert_eq!(mode, "shift");
+        assert!(tpl.starts_with("http://192.168.1.1:8080/http/"), "{tpl}");
+    }
+
+    /// With `catchup_fallback` on, a unicast source without a template gets a
+    /// synthesized parameter segment — while a **multicast** source still gets
+    /// nothing, because a multicast live stream has no past window at all.
+    #[test]
+    fn fallback_synthesizes_only_for_unicast_sources() {
+        let cfg = CatchupCfg {
+            fallback: true,
+            seek_name: None,
+            seek_end_name: None,
+            default_timezone: None,
+        };
+        let multicast = OutSource {
+            url: "rtp://239.76.253.150:9000".into(),
+            catchup: None,
+            catchup_source: None,
+            catchup_days: None,
+        };
+        assert!(catchup_out_cfg(&multicast, BASE, &cfg).is_none());
+        assert!(!source_exports_catchup(&multicast.url, None, &cfg));
+
+        let unicast = OutSource {
+            url: "http://10.0.0.5:8080/ch".into(),
+            catchup: None,
+            catchup_source: None,
+            catchup_days: None,
+        };
+        // Off by default: nothing is invented.
+        assert!(catchup_out_cfg(&unicast, BASE, &CatchupCfg::off()).is_none());
+        assert!(!source_exports_catchup(&unicast.url, None, &CatchupCfg::off()));
+
+        let (mode, tpl, _) = catchup_out_cfg(&unicast, BASE, &cfg).expect("fallback synthesizes");
+        assert_eq!(mode, "append");
+        assert_eq!(
+            tpl,
+            "?playseek=${(b)yyyyMMddHHmmss|UTC}-${(e)yyyyMMddHHmmss|UTC}"
+        );
+        assert!(source_exports_catchup(&unicast.url, None, &cfg));
+
+        // A playlist template always wins over the fallback.
+        let declared = OutSource {
+            catchup_source: Some("http://gw/ch?playseek=${(b)YmdHMS}".into()),
+            ..unicast
+        };
+        let (mode, tpl, _) = catchup_out_cfg(&declared, BASE, &cfg).expect("declared template");
+        assert_eq!(mode, "default");
+        assert!(tpl.starts_with("http://192.168.1.1:8080/http/gw:80/ch?playseek="), "{tpl}");
+    }
+
+    /// The synthesized segment follows `[timeshift]`: parameter names, the
+    /// two-parameter (ZTE) form, and the UTC/local choice that keeps the player's
+    /// clock and this engine's own interpretation consistent.
+    #[test]
+    fn synth_segment_follows_the_timeshift_settings() {
+        let base = CatchupCfg {
+            fallback: true,
+            seek_name: None,
+            seek_end_name: None,
+            default_timezone: None,
+        };
+        // Default: playseek, begin-end, UTC (this engine reads a bare time as UTC).
+        assert_eq!(
+            synth_catchup_segment(&base),
+            "?playseek=${(b)yyyyMMddHHmmss|UTC}-${(e)yyyyMMddHHmmss|UTC}"
+        );
+        // ZTE style: two parameters, still UTC.
+        let two = CatchupCfg {
+            seek_name: Some("starttime"),
+            seek_end_name: Some("endtime"),
+            ..base
+        };
+        assert_eq!(
+            synth_catchup_segment(&two),
+            "?starttime=${(b)yyyyMMddHHmmss|UTC}&endtime=${(e)yyyyMMddHHmmss|UTC}"
+        );
+        // A non-UTC default_timezone means the engine re-interprets local time,
+        // so the placeholder must not force UTC.
+        let local = CatchupCfg {
+            default_timezone: Some("UTC+8"),
+            ..base
+        };
+        assert_eq!(
+            synth_catchup_segment(&local),
+            "?playseek=${(b)yyyyMMddHHmmss}-${(e)yyyyMMddHHmmss}"
+        );
+        assert!(synth_catchup_segment(&CatchupCfg {
+            default_timezone: Some("UTC"),
+            ..base
+        })
+        .contains("|UTC"));
+    }
+
+    /// Only unicast sources can replay an operator window, so a multicast source
+    /// must never be advertised as catch-up capable.
+    #[test]
+    fn catchup_is_unicast_only() {
+        let unicast = OutSource {
+            url: "http://10.0.0.5:8080/ch".into(),
+            catchup: Some("default".into()),
+            catchup_source: Some("http://10.0.0.5:8080/ch?playseek=${(b)YmdHMS}".into()),
+            catchup_days: Some(7),
+        };
+        let (mode, tpl, days) = catchup_out(&unicast, BASE).expect("unicast source exports catch-up");
+        assert_eq!(mode, "default");
+        assert!(tpl.starts_with("http://192.168.1.1:8080/http/"), "{tpl}");
+        assert_eq!(days, Some(7));
+
+        // The same metadata on a multicast source produces no tags at all.
+        let multicast = OutSource {
+            url: "rtp://239.76.253.150:9000".into(),
+            ..unicast
+        };
+        assert!(catchup_out(&multicast, BASE).is_none());
+        assert!(!is_unicast_url("rtp://239.76.253.150:9000"));
+        assert!(is_unicast_url("HTTP://host/a.ts"));
+
+        // A unicast source without a template stays untagged too.
+        let no_template = OutSource {
+            url: "http://10.0.0.5:8080/ch".into(),
+            catchup: None,
+            catchup_source: None,
+            catchup_days: None,
+        };
+        assert!(catchup_out(&no_template, BASE).is_none());
+    }
 
     #[test]
     fn multicast_source_maps_to_the_engine_proxy() {

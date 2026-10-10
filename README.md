@@ -22,6 +22,7 @@
 | Web 控制台 / 状态页 / REST / WebSocket | ✅ 已接线：编译期内嵌 `/console`、`/status`、`/ws` |
 | EPG（抓取、XMLTV 导出、台标本地托管） | ✅ 已接线，由 `[epg].enabled` 总开关门控（默认关） |
 | M3U 导入 / 导出（`/iptv.m3u`、`/iptv.json`） | ✅ 已接线 |
+| 回看标签（导入 / 导出） | ✅ 已接线：M3U 的 `catchup` / `catchup-source` / `catchup-days` 导入时保留（不再丢弃），控制台频道列表显示「回看」徽章，`/iptv.m3u`、`/iptv.json` 对**单播**源重新生成这些标签；模板只把 origin 换成引擎，播放器占位符 `${(b)…}`/`${(e)…}` 原样保留。其它未识别的 `#EXTINF` 属性也一并保留。**纯组播频道不生成任何回放标签**；清单没给模板时可选 `[timeshift] catchup_fallback`（默认关）按 `seek_name`/`seek_end_name` 给单播源自动合成 |
 | 本地 GOP 快刷、RTP Jitter Buffer、SMPTE 2022-1 FEC | ⚠️ 仅 `qos_engine` 库代码，**不是主二进制依赖、不在发布产物内**，未接入取流路径 |
 | 时移三模 Router、本地滚动录制 | ⚠️ 库实现未接线（回看 seek 参数重写已接线） |
 
@@ -108,7 +109,7 @@ systemctl daemon-reload && systemctl enable --now omniiptv-engine
 - **网卡**：`multicast_interface` 走组播；`unicast_interface` 决定单播 / 回看的出网网卡（多网卡网关必须指向 IPTV 专网口，否则上游只应答专网源 IP）；`fcc_interface` 供运营商 FCC 使用。
 - **生效时机**：直接改 `config.toml` 需**重启进程**（唯一例外：`igmp_leave_delay_ms` 经控制台保存后即时热更新）。
 - **在线调整**：控制台「设置」页可改自动切源看门狗、熔断、日志级别（进程内即时生效，重启回退），以及若干开关与 EPG 总开关（持久化到数据库）。
-- **管理鉴权**：`[server.security] admin_token_mode = off | write | all`（默认 `off`）。播放与导出接口始终免 token。
+- **管理鉴权**：`[server] admin_token_mode = off | write | all`（默认 `off`；**键在 `[server]`，不在 `[server.security]`**）。`write` 拦所有写方法与敏感读（`/api/config*`、`/api/logs*`、`/api/diag*`、`/api/status`、`/api/settings`、`/api/plugins*`，外加两个非写方法但不安全的入口 `GET /api/import*` 与 `/ws`）；`all` 再加拦其余读接口（频道、接口列表、metrics、EPG 查询等）。**两个页面本身（`/console`、`/status`）在任何模式下都免 token**：登录弹窗就在页面里，拦掉页面会让登出后再也进不来（真实踩过的坑）。token 三载体：`?admin_token=`、Cookie `omniiptv_admin_token`、UA `OMNITOKEN/<token>`；控制台 / 状态页右上角「管理员登录」会把它写进本机 Cookie。播放与导出接口始终免 token。控制台「设置 → 服务器 / 网络参数 → 管理鉴权」可直接切换模式、填写或**一键生成**随机 token（令牌不回显；开启时会先确认并把新令牌存进当前浏览器 Cookie，保存后仍需重启进程生效）。
 - **未接线小节**：`[splice]`、`[qos]`、`[server.security]` 的 CORS / 限流、`[timeshift]` 三模 Router、`[epg]` 部分键 —— 改了不会改变行为，勿按“配了就生效”预期。
 
 ## 接口一览
@@ -146,4 +147,4 @@ systemctl daemon-reload && systemctl enable --now omniiptv-engine
 
 ---
 
-> 最后更新：2026-09-17 12:22
+> 最后更新：2026-10-15 17:51

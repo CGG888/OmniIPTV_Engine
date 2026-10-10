@@ -2,7 +2,7 @@
 //!
 //! Generates M3U8 playlists for IPTV clients and imports playlists.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 
 /// M3U8 playlist entry
 #[derive(Debug, Clone)]
@@ -12,6 +12,13 @@ pub struct M3uEntry {
     pub logo: Option<String>,
     pub group: Option<String>,
     pub tvg_id: Option<String>,
+    /// Catch-up (回看) mode word for this entry (`catchup="default"`), already
+    /// mapped onto this engine by the caller. `None` = no catch-up tags at all.
+    pub catchup: Option<String>,
+    /// `catchup-source="…"` template, already mapped onto this engine.
+    pub catchup_source: Option<String>,
+    /// `catchup-days="…"`.
+    pub catchup_days: Option<u32>,
 }
 
 impl M3uEntry {
@@ -27,6 +34,26 @@ impl M3uEntry {
         }
         if let Some(group) = &self.group {
             attrs.push(format!("group-title=\"{}\"", group));
+        }
+        // Catch-up tags close the attribute list, so a playlist without them
+        // keeps exactly the attribute order it had before they existed.
+        if let Some(src) = self
+            .catchup_source
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            let mode = self
+                .catchup
+                .as_deref()
+                .map(str::trim)
+                .filter(|m| !m.is_empty())
+                .unwrap_or("default");
+            attrs.push(format!("catchup=\"{}\"", mode));
+            attrs.push(format!("catchup-source=\"{}\"", src));
+            if let Some(days) = self.catchup_days {
+                attrs.push(format!("catchup-days=\"{}\"", days));
+            }
         }
 
         if attrs.is_empty() {
@@ -63,6 +90,13 @@ pub fn export_json(entries: &[M3uEntry]) -> Vec<HashMap<String, serde_json::Valu
             if let Some(group) = &e.group {
                 map.insert("group".to_string(), serde_json::json!(group));
             }
+            if let Some(src) = &e.catchup_source {
+                map.insert("catchup".to_string(), serde_json::json!(e.catchup));
+                map.insert("catchup_source".to_string(), serde_json::json!(src));
+                if let Some(days) = e.catchup_days {
+                    map.insert("catchup_days".to_string(), serde_json::json!(days));
+                }
+            }
             map
         })
         .collect()
@@ -81,6 +115,42 @@ pub struct ParsedM3uEntry {
     pub group: Option<String>,
     pub tvg_id: Option<String>,
     pub tvg_name: Option<String>,
+    /// `catchup=` mode word (TiviMate / OTT Navigator convention).
+    pub catchup: Option<String>,
+    /// `catchup-source=` URL template, kept verbatim: the `${(b)…}` / `${(e)…}`
+    /// placeholders are the **player's** syntax, not ours.
+    pub catchup_source: Option<String>,
+    /// `catchup-days=`.
+    pub catchup_days: Option<u32>,
+    /// Every other `#EXTINF` attribute, lower-cased key → raw value. Kept so an
+    /// import cannot silently drop what it does not understand yet (`tv_archive`,
+    /// operator-private keys, …); empty for lists that carry none.
+    pub extra: BTreeMap<String, String>,
+}
+
+impl ParsedM3uEntry {
+    fn new(name: String) -> Self {
+        Self {
+            name,
+            url: String::new(),
+            logo: None,
+            group: None,
+            tvg_id: None,
+            tvg_name: None,
+            catchup: None,
+            catchup_source: None,
+            catchup_days: None,
+            extra: BTreeMap::new(),
+        }
+    }
+
+    /// Does this playlist line declare a catch-up URL template?
+    pub fn has_catchup(&self) -> bool {
+        self.catchup_source
+            .as_deref()
+            .map(|s| !s.trim().is_empty())
+            .unwrap_or(false)
+    }
 }
 
 /// Import result
@@ -132,15 +202,7 @@ pub fn parse_m3u(content: &str) -> Result<Vec<ParsedM3uEntry>, String> {
             continue;
         } else if !line.is_empty() {
             // This is a URL
-            let mut entry = current_extinf.take()
-                .unwrap_or(ParsedM3uEntry {
-                    name: "Unknown".to_string(),
-                    url: String::new(),
-                    logo: None,
-                    group: None,
-                    tvg_id: None,
-                    tvg_name: None,
-                });
+            let mut entry = current_extinf.take().unwrap_or_else(|| ParsedM3uEntry::new("Unknown".to_string()));
 
             entry.url = line.to_string();
 
@@ -163,56 +225,129 @@ fn parse_extinf(line: &str) -> Option<ParsedM3uEntry> {
 
     let line = line.strip_prefix("#EXTINF:")?;
 
-    // Find the comma before the name
-    let (attrs_part, name) = if let Some(pos) = line.rfind(',') {
-        let name = line[pos + 1..].trim().to_string();
-        (line[..pos].trim(), name)
-    } else {
-        (line.trim(), "Unknown".to_string())
+    // The name starts after the **last comma outside quotes**. A plain
+    // `rfind(',')` truncated the line inside quoted attribute values — operator
+    // lists do carry commas there (`catchup-source="…?a=1,2"`).
+    let (attrs_part, name) = match split_extinf_payload(line) {
+        Some((attrs, name)) => (attrs, name),
+        None => (line.trim(), "Unknown".to_string()),
     };
 
-    let mut entry = ParsedM3uEntry {
-        name,
-        url: String::new(),
-        logo: None,
-        group: None,
-        tvg_id: None,
-        tvg_name: None,
-    };
+    let mut entry = ParsedM3uEntry::new(name);
 
-    // Parse attributes (they come before the name, so in attrs_part)
-    // Attributes format: tvg-id="xxx" tvg-name="xxx" tvg-logo="xxx" group-title="xxx"
-    for attr in attrs_part.split_whitespace() {
-        if attr.starts_with("tvg-id=") {
-            entry.tvg_id = extract_quoted_value(attr, "tvg-id=");
-        } else if attr.starts_with("tvg-name=") {
-            entry.tvg_name = extract_quoted_value(attr, "tvg-name=");
-            // Use tvg-name as name if name is "Unknown"
-            if entry.name == "Unknown" {
-                if let Some(ref n) = entry.tvg_name {
-                    entry.name = n.clone();
-                }
-            }
-        } else if attr.starts_with("tvg-logo=") {
-            entry.logo = extract_quoted_value(attr, "tvg-logo=");
-        } else if attr.starts_with("group-title=") {
-            entry.group = extract_quoted_value(attr, "group-title=");
-        }
+    // Quote-aware scan: handles `key="v"`, `key='v'` and bare `key=v`, values
+    // containing spaces or `=`, and ignores the leading duration token (`-1`).
+    for (key, value) in parse_extinf_attrs(attrs_part) {
+        apply_extinf_attr(&mut entry, &key, &value);
     }
 
     Some(entry)
 }
 
-/// Extract quoted value from attribute
-fn extract_quoted_value(attr: &str, prefix: &str) -> Option<String> {
-    let val = attr.strip_prefix(prefix)?;
-    if val.starts_with('"') && val.ends_with('"') && val.len() >= 2 {
-        Some(val[1..val.len() - 1].to_string())
-    } else if val.starts_with('"') {
-        // Handle unclosed quote
-        Some(val[1..].to_string())
-    } else {
-        None
+/// Split the `#EXTINF:` payload into `(attributes, name)` at the last comma
+/// that is **not** inside a quoted value. `None` when the payload has no comma
+/// at all (no name part).
+fn split_extinf_payload(line: &str) -> Option<(&str, String)> {
+    let mut quote: Option<char> = None;
+    let mut last_comma: Option<usize> = None;
+    for (i, c) in line.char_indices() {
+        match quote {
+            Some(q) => {
+                if c == q {
+                    quote = None;
+                }
+            }
+            None => match c {
+                '"' | '\'' => quote = Some(c),
+                ',' => last_comma = Some(i),
+                _ => {}
+            },
+        }
+    }
+    let pos = last_comma?;
+    Some((line[..pos].trim(), line[pos + 1..].trim().to_string()))
+}
+
+/// Quote-aware `key=value` scanner for an `#EXTINF` attribute list.
+///
+/// Returns pairs in source order, keys lower-cased. Tokens without `=` (the
+/// leading duration `-1`, stray words) are skipped.
+fn parse_extinf_attrs(attrs: &str) -> Vec<(String, String)> {
+    let mut out = Vec::new();
+    let bytes: Vec<char> = attrs.chars().collect();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        // Skip separators.
+        while i < bytes.len() && bytes[i].is_whitespace() {
+            i += 1;
+        }
+        if i >= bytes.len() {
+            break;
+        }
+        // Key: up to `=` or whitespace.
+        let key_start = i;
+        while i < bytes.len() && bytes[i] != '=' && !bytes[i].is_whitespace() {
+            i += 1;
+        }
+        let key: String = bytes[key_start..i].iter().collect();
+        let mut j = i;
+        while j < bytes.len() && bytes[j].is_whitespace() {
+            j += 1;
+        }
+        if j >= bytes.len() || bytes[j] != '=' || key.is_empty() {
+            // Not a `key=value` token: skip it (and whatever follows on this
+            // token) and continue after the next whitespace.
+            while i < bytes.len() && !bytes[i].is_whitespace() {
+                i += 1;
+            }
+            continue;
+        }
+        i = j + 1; // step over '='
+        // Value: quoted (spaces/`=` allowed inside) or bare.
+        let value = if i < bytes.len() && (bytes[i] == '"' || bytes[i] == '\'') {
+            let q = bytes[i];
+            i += 1;
+            let v_start = i;
+            while i < bytes.len() && bytes[i] != q {
+                i += 1;
+            }
+            let v: String = bytes[v_start..i].iter().collect();
+            if i < bytes.len() {
+                i += 1; // closing quote
+            }
+            v
+        } else {
+            let v_start = i;
+            while i < bytes.len() && !bytes[i].is_whitespace() {
+                i += 1;
+            }
+            bytes[v_start..i].iter().collect()
+        };
+        out.push((key.to_ascii_lowercase(), value));
+    }
+    out
+}
+
+/// Store one recognised `#EXTINF` attribute, keeping everything else in
+/// [`ParsedM3uEntry::extra`].
+fn apply_extinf_attr(entry: &mut ParsedM3uEntry, key: &str, value: &str) {
+    match key {
+        "tvg-id" => entry.tvg_id = Some(value.to_string()),
+        "tvg-name" => {
+            entry.tvg_name = Some(value.to_string());
+            // Use tvg-name as name if name is "Unknown"
+            if entry.name == "Unknown" {
+                entry.name = value.to_string();
+            }
+        }
+        "tvg-logo" => entry.logo = Some(value.to_string()),
+        "group-title" => entry.group = Some(value.to_string()),
+        "catchup" => entry.catchup = Some(value.to_string()),
+        "catchup-source" => entry.catchup_source = Some(value.to_string()),
+        "catchup-days" => entry.catchup_days = value.trim().parse::<u32>().ok(),
+        other => {
+            entry.extra.insert(other.to_string(), value.to_string());
+        }
     }
 }
 
@@ -263,6 +398,9 @@ pub fn to_m3u_entries(parsed: &[ParsedM3uEntry]) -> Vec<M3uEntry> {
             logo: p.logo.clone(),
             group: p.group.clone(),
             tvg_id: p.tvg_id.clone(),
+            catchup: p.catchup.clone(),
+            catchup_source: p.catchup_source.clone(),
+            catchup_days: p.catchup_days,
         })
         .collect()
 }
@@ -288,6 +426,7 @@ http://example.com/test
         assert_eq!(entries[0].tvg_id, Some("CCTV1".to_string()));
         assert_eq!(entries[0].logo, Some("http://logo.com/cctv1.png".to_string()));
         assert_eq!(entries[0].group, Some("央视频道".to_string()));
+        assert!(!entries[0].has_catchup());
 
         assert_eq!(entries[1].name, "测试频道");
         assert_eq!(entries[1].url, "http://example.com/test");
@@ -321,5 +460,93 @@ http://example.com/test
         assert_eq!(entries[0].name, "CCTV-1");
         assert_eq!(entries[0].url, "http://host/a.ts");
         assert_eq!(entries[0].logo, Some("http://logo/x.png".to_string()));
+    }
+
+    /// The whole point of this module's rewrite: the catch-up trio survives.
+    #[test]
+    fn catchup_attributes_are_kept() {
+        let content = concat!(
+            "#EXTM3U\n",
+            "#EXTINF:-1 tvg-id=\"cctv1\" catchup=\"default\" ",
+            "catchup-source=\"http://gw/http/10.0.0.5:8080/ch/index.m3u8",
+            "?starttime=${(b)yyyyMMdd|UTC}T${(b)HHmmss|UTC}",
+            "&endtime=${(e)yyyyMMdd|UTC}T${(e)HHmmss|UTC}\" catchup-days=\"7\",CCTV-1\n",
+            "http://gw/http/10.0.0.5:8080/ch/index.m3u8?zte_offset=30\n"
+        );
+        let entries = parse_m3u(content).unwrap();
+        assert_eq!(entries.len(), 1);
+        let e = &entries[0];
+        assert_eq!(e.name, "CCTV-1");
+        assert_eq!(e.catchup.as_deref(), Some("default"));
+        assert_eq!(e.catchup_days, Some(7));
+        assert!(e.has_catchup());
+        // Placeholders and query are untouched, byte for byte.
+        let src = e.catchup_source.as_deref().unwrap();
+        assert!(src.contains("starttime=${(b)yyyyMMdd|UTC}T${(b)HHmmss|UTC}"), "{src}");
+        assert!(src.contains("&endtime=${(e)yyyyMMdd|UTC}T${(e)HHmmss|UTC}"), "{src}");
+        // The live URL line is unaffected by the attributes above.
+        assert_eq!(e.url, "http://gw/http/10.0.0.5:8080/ch/index.m3u8?zte_offset=30");
+    }
+
+    /// A comma inside a quoted value must not truncate the name.
+    #[test]
+    fn comma_inside_a_quoted_value_does_not_cut_the_name() {
+        let line = "#EXTINF:-1 tvg-logo=\"http://logo/x.png\" catchup-source=\"http://gw/a.ts?a=1,2\",频道 A";
+        let e = parse_extinf(line).unwrap();
+        assert_eq!(e.name, "频道 A");
+        assert_eq!(e.logo.as_deref(), Some("http://logo/x.png"));
+        assert_eq!(e.catchup_source.as_deref(), Some("http://gw/a.ts?a=1,2"));
+    }
+
+    /// Unquoted values and unknown attributes.
+    #[test]
+    fn unquoted_values_and_unknown_attributes_are_kept() {
+        let line = "#EXTINF:-1 catchup=append tv_archive=1 ispcode=2,频道 B";
+        let e = parse_extinf(line).unwrap();
+        assert_eq!(e.name, "频道 B");
+        assert_eq!(e.catchup.as_deref(), Some("append"));
+        assert_eq!(e.extra.get("tv_archive").map(String::as_str), Some("1"));
+        assert_eq!(e.extra.get("ispcode").map(String::as_str), Some("2"));
+        // The plain duration token is not stored as an attribute.
+        assert!(!e.extra.contains_key("-1"));
+    }
+
+    #[test]
+    fn export_emits_catchup_tags_only_when_a_template_is_set() {
+        let plain = M3uEntry {
+            name: "CCTV-1".into(),
+            url: "http://engine/http/10.0.0.5:8080/a.ts".into(),
+            logo: None,
+            group: Some("央视".into()),
+            tvg_id: Some("cctv1".into()),
+            catchup: None,
+            catchup_source: None,
+            catchup_days: None,
+        };
+        let no_tag = plain.to_extinf();
+        assert!(!no_tag.contains("catchup"), "{no_tag}");
+        assert!(no_tag.contains("group-title=\"央视\""), "{no_tag}");
+
+        let with_tag = M3uEntry {
+            catchup: Some("default".into()),
+            catchup_source: Some("http://engine/http/gw/a.ts?starttime=${(b)YmdHMS}".into()),
+            catchup_days: Some(7),
+            ..plain.clone()
+        };
+        let out = with_tag.to_extinf();
+        assert!(out.contains("catchup=\"default\""), "{out}");
+        assert!(out.contains("catchup-days=\"7\""), "{out}");
+        assert!(out.contains("${(b)YmdHMS}"), "{out}");
+
+        // A template without an explicit mode still exports `catchup="default"`.
+        let defaulted = M3uEntry {
+            catchup: None,
+            catchup_source: Some("http://engine/http/gw/a.ts?x=1".into()),
+            catchup_days: None,
+            ..plain
+        };
+        let out = defaulted.to_extinf();
+        assert!(out.contains("catchup=\"default\""), "{out}");
+        assert!(!out.contains("catchup-days"), "{out}");
     }
 }

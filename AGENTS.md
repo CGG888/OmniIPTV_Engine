@@ -201,7 +201,7 @@ Rust 编写的 IPTV 智能网关（组播→HTTP，splice 半零拷贝）。现�
 ## 8. 常见陷阱速记（细节以 docs 为准）
 
 - 配置热重载未启动：改 config.toml 需重启进程，勿承诺"自动热加载"。
-- `[splice]`、`[server.security]`、`[qos]` 未接线；`[timeshift]` 的**三模 Router**（`default_mode`/`local_rolling`/`http_template`）、
+- `[splice]`、`[server.security]`（仅指它自己的 `cors_enabled`/`allowed_origins`/`rate_limit_rpm`；**管理鉴权的 `admin_token_mode`/`admin_token` 在 `[server]`，已接线**）、`[qos]` 未接线；`[timeshift]` 的**三模 Router**（`default_mode`/`local_rolling`/`http_template`）、
   `[epg]`、部分 `[logging]`、`igmp_version / igmp_join_delay_ms / auto_fallback` 仅解析
   （`[timeshift]` 的 **seek 侧已接线**：`seek_name/seek_end_name/seek_offset/default_timezone`，见下条）。
 - **运营商 FCC（`/rtp/…?fcc=<ip>:<port>`，电信制式）已接线**（2026-09-12，见 `开发参考.md` §FCC）；
@@ -214,4 +214,4 @@ Rust 编写的 IPTV 智能网关（组播→HTTP，splice 半零拷贝）。现�
 
 ---
 
-> 最后更新：2026-10-03 23:40
+> 最后更新：2026-10-11 20:04

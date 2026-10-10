@@ -18,6 +18,34 @@ port = 8080
 # 保存后立即生效（无需重启）——控制台「设置 → 服务器 / 网络参数」里可直接改。
 unicast_session_idle_secs = 30
 
+# ── 管理鉴权（admin_token，M1-18；改后需重启生效）────────────────────────────
+# ⚠️ 本键属于 **[server]**（就是本小节）。放到 [server.security] 会被**静默忽略**
+#    （那边没有这两个字段，且解析不拒绝未知键）——这是曾经踩过的坑。
+# off（默认）= 完全不鉴权，行为与之前一致；write = 所有写操作（POST/PUT/PATCH/DELETE）
+#   + 敏感读（/api/config*、/api/logs*、/api/diag*、/api/status、/api/settings、
+#     /api/plugins*）+ 两个“非写方法但不安全”的入口（GET /api/import*、/ws ——
+#     前者会让引擎抓取并导入任意 URL，后者推送与 /api/diag 相同的诊断数据）；
+# all = 所有接口（含读接口）与 /ws 都要 token（即除“公开集”外的全部路由）。
+# **公开集永不需要 token**（保证播放器/M3U/导出照旧可用，且页面壳必须可打开——登录
+#   弹窗就在页面里，把页面本身拦掉会导致登出后再也进不来）：/console、/status、
+#   /stream/*、/rtp/*、/udp/*、/live/*、/rtsp/*、/http/*、/iptv.m3u|m3u8|json、
+#   /epg、/epg.xml(.gz)、/logos/*、/assets/*、/favicon.ico、/api/health。
+# token 三来源（任一命中即通过）：query `?admin_token=<token>`、Cookie
+#   `omniiptv_admin_token=<token>`、User-Agent `OMNITOKEN/<token>`；比较为恒定时间。
+# **转发上游前一律剥离**（query 参数与 UA 标记都会被去掉），运营商不会看到本 token。
+# 注意：mode 非 off 时 admin_token 不能为空（否则进程拒绝启动，配置校验兜底）。
+# 控制台 / 状态页已接线：右上角会出现「管理员登录」按钮，输入 token 后写入本机
+#   Cookie（web_api/assets/common/auth.js），之后 fetch 与 /ws 自动携带；页面本身在
+#   任何模式下都能打开，所以登出只会重新弹登录框。也可用
+#   `http://<host>/console?admin_token=<token>` 首次进入（该参数会被写进 Cookie 并从
+#   地址栏抹掉）。
+# **可在控制台改**：「设置 → 服务器 / 网络参数 → 管理鉴权」能切换模式、填写或一键
+#   生成 token（PUT /api/config/file/fields；令牌不回显，只回 admin_token_set）。
+#   开启时会先弹确认，并把新令牌存进当前浏览器 Cookie，避免重启后把自己锁在门外；
+#   保存后仍须**重启进程**才生效。
+admin_token_mode = "off"  # off, write, all
+# admin_token = "换成你自己的随机串"
+
 [server.security]
 # NOTE（未接线）：本小节当前版本仅“可解析”，未实现 CORS 中间件与限流
 # 中间件；修改 cors_enabled / allowed_origins / rate_limit_rpm 不会改变行为。
@@ -27,21 +55,8 @@ allowed_origins = ["*"]
 
 # Rate limiting (requests per minute per IP)
 rate_limit_rpm = 100
-
-# 管理鉴权（admin_token，M1-18；需重启生效）
-# off（默认）= 完全不鉴权，行为与之前一致；write = 所有写操作（POST/PUT/PATCH/DELETE）
-#   + 敏感读（/api/config*、/api/logs*、/api/diag*、/api/status、/api/settings、/api/plugins*）；
-# all = 除"公开集"外全部需要 token。
-# **公开集永不需要 token**（保证播放器/M3U/导出照旧可用）：/stream/*、/rtp/*、/udp/*、
-#   /live/*、/rtsp/*、/http/*、/iptv.m3u|m3u8|json、/epg、/epg.xml(.gz)、/logos/*、
-#   /assets/*、/favicon.ico、/api/health。
-# token 三来源（任一命中即通过）：query `?admin_token=<token>`、Cookie
-#   `omniiptv_admin_token=<token>`、User-Agent `OMNITOKEN/<token>`；比较为恒定时间。
-# **转发上游前一律剥离**（query 参数与 UA 标记都会被去掉），运营商不会看到本 token。
-# 注意：mode 非 off 时 admin_token 不能为空（否则进程拒绝启动，配置校验兜底）。
-# 控制台设置表单（含 Cookie 载体）待下一批接入，当前请直接编辑本文件。
-admin_token_mode = "off"  # off, write, all
-# admin_token = "换成你自己的随机串"
+# ⚠️ 管理鉴权（admin_token_mode / admin_token）**不在本小节**，在 [server]（见上文）。
+#    写在这里会被静默忽略（本结构体没有这两个字段，解析也不拒绝未知键）。
 
 [network]
 # Multicast settings
@@ -200,7 +215,7 @@ default_mode = "local_rolling"  # http_template, rtsp_bridge, local_rolling
 # seek_end_name（可选）：**两参数制**运营商（中兴/电信清单用 `starttime`+`endtime`
 #   两个独立参数，而不是单参数 `begin-end`）的结束时间参数名；留空时若
 #   seek_name = "starttime" 会自动推导为 "endtime"。此时 begin/end 偏移分别作用。
-# ---- 湖南电信（中兴 ZTE）实测推荐（2026-09-12 用户样例）------------------
+# ---- 湖南电信（中兴 ZTE）实测推荐（2026-09-12 用户样例；2026-10-15 起端到端可用）--
 # 清单形如：
 #   #EXTINF:… catchup="default" catchup-source="http://网关/http/<host>:<port>/<id>/index.m3u8
 #     ?starttime=${(b)yyyyMMdd|UTC}T${(b)HHmmss|UTC}&endtime=${(e)yyyyMMdd|UTC}T${(e)HHmmss|UTC}",频道名
@@ -210,6 +225,12 @@ default_mode = "local_rolling"  # http_template, rtsp_bridge, local_rolling
 #      ③ 模板里的 `|UTC` 表明时间本身是 UTC → **default_timezone 留空即可**
 #         （留空=UTC=原样透传）；只有当播放器发本地时间时才需设 "UTC+8"；
 #      ④ zte_offset / ispcode 等运营商私有参数引擎不碰、原样转发。
+# ⑤ **catchup 三件套现在会被保留**：导入进 `sources[]`（catchup / catchup_source /
+#    catchup_days），控制台频道列表显示「回看」徽章，导出的 /iptv.m3u 会对**单播**源
+#    重新生成 catchup="default" + catchup-source="…"（模板只把 origin 换成引擎，
+#    ${(b)…}/${(e)…} 与运营商 query 原样保留）⇒ 播放器（TiviMate / OTT Navigator 等）
+#    才会显示回看入口。**组播源不生成这些标签**：只有单播端点能回放过去时段。
+#    未识别的 #EXTINF 属性（tv_archive、ispcode…）也会保留，可在源编辑器里查看。
 # seek_name = "starttime"
 # seek_end_name = "endtime"
 # seek_offset（可选）：转发前给时间值叠加的秒数，可负。
@@ -225,6 +246,20 @@ default_mode = "local_rolling"  # http_template, rtsp_bridge, local_rolling
 # seek_name = "playseek"
 # seek_offset = "0"
 # default_timezone = "UTC+8"
+# catchup_fallback（默认 false）：清单**没给** catchup-source 时，是否给**单播**源自动
+#   合成回看模板（作用于导出的 /iptv.m3u 与控制台「回看」徽章）。模板按上面的
+#   seek_name / seek_end_name 生成，并按 default_timezone 决定占位符取 UTC 还是本地时间：
+#     默认（seek_name 留空、default_timezone 空/UTC）
+#       → catchup="append" catchup-source="?playseek=${(b)yyyyMMddHHmmss|UTC}-${(e)yyyyMMddHHmmss|UTC}"
+#     配了 seek_name + seek_end_name（中兴/电信两参数制），如 starttime/endtime
+#       → catchup-source="?starttime=${(b)yyyyMMddHHmmss|UTC}&endtime=${(e)yyyyMMddHHmmss|UTC}"
+#     配了非 UTC 的 default_timezone（如 "UTC+8"）→ 占位符不带 |UTC（播放器给本地时间，
+#       引擎再按同一项解释，两边不会错位）
+#   ⚠️ **纯组播频道永远不生成**（组播没有"过去时段"），只有单播（HTTP/RTSP）源才可能带标签；
+#      同一频道里组播源照旧不带、单播源才带。
+#   ⚠️ 默认关：引擎无法知道运营商是否接受该参数，猜错会"徽章亮了却播不出来"。
+#      先用清单自带的 catchup-source 最稳，等验证过再打开本项。
+# catchup_fallback = false
 
 [timeshift.local_rolling]
 storage_path = "/mnt/nvme_ssd/timeshift"
