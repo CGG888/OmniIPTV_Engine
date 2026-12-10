@@ -1380,10 +1380,22 @@ pub async fn match_epg(
     }
 }
 
+/// How many `3xx` redirects the RTSP relay follows before giving up.
+///
+/// The carrier's unicast/回看 edge answers DESCRIBE with a `302` to the
+/// session's real edge; the observed chains are a single hop, and three leaves
+/// slack for regional/failover layers without risking a redirect loop.
+const RTSP_MAX_REDIRECTS: usize = 3;
+
 /// GET /rtsp/:addr - RTSP proxy (e.g. `/rtsp/192.168.1.100:554/stream`).
 ///
 /// The addr format is `host:port[/path]`; the caller's query string is appended
 /// verbatim (operator catch-up URLs carry `playseek=`/`tvdr=` there — T-09).
+///
+/// Redirects: a `3xx` DESCRIBE reply is followed through its `Location` (up to
+/// [`RTSP_MAX_REDIRECTS`] hops, reconnecting when the host/port changes) before
+/// OPTIONS/SETUP/PLAY are issued, because the operator's first address is an
+/// entry point, not the media edge.
 ///
 /// Transport: `SETUP` asks for **TCP interleaved** (`RTP/AVP/TCP;unicast;
 /// interleaved=0-1`), which is the only transport this HTTP relay can carry.
@@ -1449,50 +1461,116 @@ pub async fn rtsp_proxy(
         .begin("rtsp", rtsp_mode, &format!("{}:{}", host, port), &rtsp_path, &rtsp_peer);
 
     let rtsp_iface = state.settings.network.unicast_interface.clone();
-    let mut client = upstream::RtspClient::connect(host, port, rtsp_iface.as_deref())
-        .await
-        .map_err(|e| {
-            ApiResponse::<Value>::error_with_status(
-                StatusCode::BAD_GATEWAY,
-                format!(
-                    "Failed to connect to RTSP server {}:{} (egress {}): {}",
-                    host,
-                    port,
-                    rtsp_iface.as_deref().unwrap_or("default route"),
-                    e
-                ),
-            )
-        })?;
+    let upstream_ua = state.settings.network.upstream_user_agent.clone();
 
-    // RTSP keeps a fixed UA (`OmniIPTV-Engine/1.0`) unless
-    // `[network] upstream_user_agent` overrides it: unlike HTTP, the player's
-    // own UA is never relayed (M1-10).
-    if let Some(ua) = state.settings.network.upstream_user_agent.as_deref() {
-        client.set_user_agent(ua);
+    // Follow the operator's DESCRIBE redirects: the address the playlist hands
+    // us is the carrier's *entry* point, and its `302 Location` leads to the
+    // session's real edge (a different host and port, usually with a signed
+    // query). Each hop needs its own TCP connection, so the client is rebuilt
+    // and OPTIONS/SETUP/PLAY continue on the final target.
+    let mut target = upstream::parse_rtsp_url(&url).ok_or_else(|| {
+        ApiResponse::<Value>::error_with_status(
+            StatusCode::BAD_REQUEST,
+            format!("Invalid RTSP URL {:?}", url),
+        )
+    })?;
+    let mut client: Option<upstream::RtspClient> = None;
+    let mut describe = None;
+    for hop in 0..=RTSP_MAX_REDIRECTS {
+        let mut candidate =
+            upstream::RtspClient::connect(&target.host, target.port, rtsp_iface.as_deref())
+                .await
+                .map_err(|e| {
+                    ApiResponse::<Value>::error_with_status(
+                        StatusCode::BAD_GATEWAY,
+                        format!(
+                            "Failed to connect to RTSP server {}:{} (egress {}): {}",
+                            target.host,
+                            target.port,
+                            rtsp_iface.as_deref().unwrap_or("default route"),
+                            e
+                        ),
+                    )
+                })?;
+
+        // RTSP keeps a fixed UA (`OmniIPTV-Engine/1.0`) unless
+        // `[network] upstream_user_agent` overrides it: unlike HTTP, the
+        // player's own UA is never relayed (M1-10).
+        if let Some(ua) = upstream_ua.as_deref() {
+            candidate.set_user_agent(ua);
+        }
+
+        // DESCRIBE (SDP is not parsed yet — see the v10 backlog T-14 for track
+        // selection; today the request URL itself is used for SETUP/PLAY, which
+        // is what operator catch-up URLs and simple servers expect).
+        let reply = candidate
+            .request(
+                "DESCRIBE",
+                &target.url(),
+                None,
+                &[("Accept", "application/sdp")],
+            )
+            .await
+            .map_err(|e| {
+                ApiResponse::<Value>::error_with_status(
+                    StatusCode::BAD_GATEWAY,
+                    format!("RTSP DESCRIBE failed: {}", e),
+                )
+            })?;
+
+        if (300..400).contains(&reply.status) {
+            let location = reply.header("location").map(str::to_string).ok_or_else(|| {
+                ApiResponse::<Value>::error_with_status(
+                    StatusCode::BAD_GATEWAY,
+                    format!(
+                        "RTSP DESCRIBE redirected with status {} but no Location header",
+                        reply.status
+                    ),
+                )
+            })?;
+            if hop == RTSP_MAX_REDIRECTS {
+                return Err(ApiResponse::<Value>::error_with_status(
+                    StatusCode::BAD_GATEWAY,
+                    format!(
+                        "RTSP DESCRIBE still redirected after {} hops (last Location: {})",
+                        RTSP_MAX_REDIRECTS, location
+                    ),
+                ));
+            }
+            tracing::info!(
+                "RTSP DESCRIBE redirected ({}) {} -> {}",
+                reply.status,
+                target.url(),
+                location
+            );
+            target = upstream::resolve_rtsp_redirect(&target, &location).map_err(|e| {
+                ApiResponse::<Value>::error_with_status(StatusCode::BAD_GATEWAY, e)
+            })?;
+            continue;
+        }
+
+        describe = Some(reply);
+        client = Some(candidate);
+        break;
     }
-
-    // DESCRIBE (SDP is not parsed yet — see the v10 backlog T-14 for track
-    // selection; today the request URL itself is used for SETUP/PLAY, which is
-    // what operator catch-up URLs and simple servers expect).
-    let describe = client
-        .request("DESCRIBE", &url, None, &[("Accept", "application/sdp")])
-        .await
-        .map_err(|e| {
-            ApiResponse::<Value>::error_with_status(
-                StatusCode::BAD_GATEWAY,
-                format!("RTSP DESCRIBE failed: {}", e),
-            )
-        })?;
+    let describe = describe.ok_or_else(|| {
+        ApiResponse::<Value>::error_with_status(
+            StatusCode::BAD_GATEWAY,
+            "RTSP DESCRIBE redirect chain did not reach a final target",
+        )
+    })?;
+    let mut client = client.expect("RTSP client is set whenever DESCRIBE returned a reply");
     if !(200..300).contains(&describe.status) {
         return Err(ApiResponse::<Value>::error_with_status(
             StatusCode::BAD_GATEWAY,
             format!("RTSP DESCRIBE rejected with status {}", describe.status),
         ));
     }
+    let target_url = target.url();
 
     // OPTIONS is advisory: a server that does not answer it must not break the
     // stream, so its outcome is only logged.
-    match client.request("OPTIONS", &url, None, &[]).await {
+    match client.request("OPTIONS", &target_url, None, &[]).await {
         Ok(reply) if !(200..300).contains(&reply.status) => {
             tracing::debug!("RTSP OPTIONS returned {}", reply.status)
         }
@@ -1504,7 +1582,7 @@ pub async fn rtsp_proxy(
     let setup = client
         .request(
             "SETUP",
-            &url,
+            &target_url,
             None,
             &[("Transport", "RTP/AVP/TCP;unicast;interleaved=0-1")],
         )
@@ -1542,7 +1620,7 @@ pub async fn rtsp_proxy(
     let play = client
         .request(
             "PLAY",
-            &url,
+            &target_url,
             session.as_deref(),
             &[("Range", "npt=0.000-")],
         )

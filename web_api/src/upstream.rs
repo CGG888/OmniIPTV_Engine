@@ -362,6 +362,89 @@ pub fn parse_interleaved(buf: &[u8]) -> Option<(u8, usize, usize)> {
     Some((channel, len, 4 + len))
 }
 
+/// One absolute RTSP target (`rtsp://host:port/path?query`).
+///
+/// Kept as parsed pieces instead of only the URL string because an operator
+/// redirect (`3xx` + `Location`, what a carrier's catch-up edge answers a
+/// DESCRIBE with) may point at a **different host and port**: following it
+/// means reconnecting, not just re-addressing the request line.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RtspTarget {
+    pub host: String,
+    pub port: u16,
+    /// Path plus query, always starting with `/` (RTSP request-line form).
+    pub target: String,
+}
+
+impl RtspTarget {
+    /// `rtsp://host:port/path?query` form used on the request line.
+    pub fn url(&self) -> String {
+        format!("rtsp://{}:{}{}", self.host, self.port, self.target)
+    }
+}
+
+/// Parse an absolute `rtsp://` URL. `None` for every other scheme (HTTP URLs
+/// and bare relative references are rejected by the `/rtsp/*` caller with an
+/// explicit error instead of being guessed at).
+pub fn parse_rtsp_url(url: &str) -> Option<RtspTarget> {
+    if url.len() < 7 || !url[..7].eq_ignore_ascii_case("rtsp://") {
+        return None;
+    }
+    let rest = &url[7..];
+    let (authority, target) = match rest.find(['/', '?']) {
+        Some(pos) => (&rest[..pos], &rest[pos..]),
+        None => (rest, ""),
+    };
+    // Drop userinfo (`user:pass@`): the relay never logs in at connect time.
+    let authority = authority.rsplit('@').next().unwrap_or(authority);
+    let (host, port) = match authority.rsplit_once(':') {
+        Some((host, port)) if !host.is_empty() => (host, port.parse().ok()?),
+        _ => (authority, 554),
+    };
+    if host.is_empty() {
+        return None;
+    }
+    let target = if target.is_empty() {
+        "/".to_string()
+    } else if target.starts_with('?') {
+        format!("/{target}")
+    } else {
+        target.to_string()
+    };
+    Some(RtspTarget {
+        host: host.to_string(),
+        port,
+        target,
+    })
+}
+
+/// Resolve a `Location` value from an RTSP `3xx` reply against the URL that was
+/// requested (`base`).
+///
+/// Absolute `rtsp://` URLs are followed as-is; root-relative paths keep the
+/// current authority (some edges redirect `/a` → `/b`). Anything else (HTTP
+/// URL, opaque value) becomes an error string that the route turns into a 502,
+/// so the caller can still see why the hop was refused.
+pub fn resolve_rtsp_redirect(base: &RtspTarget, location: &str) -> Result<RtspTarget, String> {
+    let location = location.trim();
+    if location.is_empty() {
+        return Err("empty Location header".to_string());
+    }
+    if let Some(abs) = parse_rtsp_url(location) {
+        return Ok(abs);
+    }
+    if location.starts_with('/') {
+        return Ok(RtspTarget {
+            host: base.host.clone(),
+            port: base.port,
+            target: location.to_string(),
+        });
+    }
+    Err(format!(
+        "unsupported RTSP redirect target {location:?} (only rtsp:// and root-relative paths are followed)"
+    ))
+}
+
 /// A minimal RTSP/1.0 client.
 pub struct RtspClient {
     tcp: TcpStream,
@@ -674,5 +757,46 @@ mod tests {
         assert!(is_manifest("/live", Some("audio/x-mpegurl")));
         assert!(!is_manifest("/live/seg1.ts", Some("video/mp2t")));
         assert!(!is_manifest("/live/stream", None));
+    }
+
+    #[test]
+    fn parses_absolute_rtsp_urls() {
+        let t = parse_rtsp_url("rtsp://125.88.104.40:554/PLTV/1/index.m3u8?token=abc").unwrap();
+        assert_eq!(t.host, "125.88.104.40");
+        assert_eq!(t.port, 554);
+        assert_eq!(t.target, "/PLTV/1/index.m3u8?token=abc");
+        assert_eq!(t.url(), "rtsp://125.88.104.40:554/PLTV/1/index.m3u8?token=abc");
+
+        // Port defaults to 554; userinfo is dropped.
+        let t = parse_rtsp_url("RTSP://user:pass@10.0.0.1/live").unwrap();
+        assert_eq!((t.host.as_str(), t.port, t.target.as_str()), ("10.0.0.1", 554, "/live"));
+
+        // Query without a path still gets the mandatory leading slash.
+        let t = parse_rtsp_url("rtsp://10.0.0.1:8554?playseek=1").unwrap();
+        assert_eq!(t.target, "/?playseek=1");
+
+        // Non-RTSP schemes and relative references are not parsed.
+        assert!(parse_rtsp_url("http://10.0.0.1/live").is_none());
+        assert!(parse_rtsp_url("/live").is_none());
+    }
+
+    #[test]
+    fn resolves_rtsp_redirects() {
+        let base = RtspTarget {
+            host: "183.59.168.166".to_string(),
+            port: 554,
+            target: "/PLTV/1/index.m3u8".to_string(),
+        };
+        // Absolute Location: a different edge host wins.
+        let next = resolve_rtsp_redirect(&base, "rtsp://125.88.104.40:554/PLTV/9/index.m3u8?tk=x").unwrap();
+        assert_eq!((next.host.as_str(), next.port), ("125.88.104.40", 554));
+        assert_eq!(next.target, "/PLTV/9/index.m3u8?tk=x");
+        // Root-relative Location keeps the current authority.
+        let next = resolve_rtsp_redirect(&base, "/PLTV/2/index.m3u8").unwrap();
+        assert_eq!((next.host.as_str(), next.port), ("183.59.168.166", 554));
+        assert_eq!(next.target, "/PLTV/2/index.m3u8");
+        // Opaque / HTTP locations are refused with a reason.
+        assert!(resolve_rtsp_redirect(&base, "http://edge.example/x").is_err());
+        assert!(resolve_rtsp_redirect(&base, "   ").is_err());
     }
 }

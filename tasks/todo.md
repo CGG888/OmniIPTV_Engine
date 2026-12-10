@@ -4147,3 +4147,21 @@ R24 删产物**先整份校验再动手**（过去"删掉前两个再报 400"，
 - 2026-09-25 23:10: **实施完成，待门禁**。设计取舍：① **解码外包给 ffmpeg**（与 rtp2httpd 同策略）：不新增 Rust 依赖、不碰体积门禁，代价是部署侧要装 ffmpeg（UI/文档里写明并给出 `ffmpeg_args` 透传口）；② **I 帧缓存放频道侧、由 rx 线程喂**（不是每订阅者一份）：活跃频道复用因此**零新增上行、零订阅者影响**（不会把单观众直通路径降级成管道扇出）；③ **失败必须回落媒体流**：判定全部发生在写响应头之前，播放器带 header 的普通播放请求不会被一张图卡住；④ 单飞 + TTL 缓存 + 并发上限：频道列表批量取图不会变成 N 次 ffmpeg；⑤ 设备差异**只写说明不写分支**（按用户口径）。门禁第 1 次红（E0308/E0521，两处均为类型/生命周期），`7f45b80` 修正。
 
 - 2026-09-25 23:20: **本地 WSL 门禁五阶段全绿**（`1642d7d`，`gate(1642d7d) sync→check→test→build amd64 ∥ build mipsel`）：`sync ✅0.83s → check ✅5.4s（cargo check --workspace --all-targets --locked，exit 0）→ test ✅13.2s（含本次新增 9 条快照用例）→ build amd64 ✅130.9s（12,172,456 B < 12 MiB 门禁）→ build mipsel ✅229.7s（产物 4,949,586 B，`omni_compat::AtomicU64` 在该目标上可用）`；两个产物已生成并拉回本地。`GET /push-check?sha=HEAD` = `NO 产物已就绪但还没做实体机验收` ⇒ **待实体机验收**（验收点：① 播放器/`curl -H "X-Request-Snapshot: 1"` 或 `?snapshot=1` 能拿到 `image/jpeg` 预览图；② **关闭开关时行为与今天逐字节一致**（默认关）；③ 解码器缺失/超时时**回落到正常播放**、换台观感不变；④ 活跃频道复用（`prefer=auto`）时不产生额外上行）。
+
+# 2026-12-10 Engine 单播/回看 302 跟随（RTSP-302）
+
+背景：用户要求"Engine 单播/回看 302 补丁 把这个功能先处理完"。广东电信运营商 RTSP `DESCRIBE` 恒返回 302（`Location` 指向另一台边缘机 `183.59.32.20:554`），Engine 旧实现直接 502 `RTSP DESCRIBE rejected with status 302`，单播与回看不可用。
+
+## 任务清单
+
+- [x] 1. [web_api/upstream] 新增 `RtspTarget`/`parse_rtsp_url`/`resolve_rtsp_redirect` 与 2 条单测（绝对/根相对/非法）。
+- [x] 2. [web_api/handlers] `rtsp_proxy` 跟随 302（`RTSP_MAX_REDIRECTS=3`，每跳重建连接），`OPTIONS`/`SETUP`/`PLAY` 使用跳转后 URL，`playseek` 原样保留。
+- [x] 3. [gate] WSL musl release 构建成功（12,381,760 B，md5 `4f72a00aa06d53ddabd3fa592eb5103d`）+ `cargo test … upstream::tests` **7 passed**。
+- [x] 4. [deploy] 路由器替换二进制并实测：直播 200（15,273,308 B/14 s）、回看 200（15,199,612 B/14 s），日志确认 302 → `183.59.32.20:554` 后 `RTSP PLAY started`。
+- [x] 5. [docs] `开发参考.md` 单播代理语义加「上游 RTSP 302 跟随」行、`文档更新日志.md`、`经验与教训.md`、`任务台账.md`、本文件。
+- [x] 6. [list] `make_m3u_v4.py` Engine 版补单播条目并重生成桌面两份 m3u（rtp2httpd 440,699 B / Engine 404,607 B）。
+- [ ] 7. [push] 英文 commit + push `github main`，读 CI check/test 结论后回填 hash。
+
+## Review
+
+- 2026-12-10 23:12: 实施与实机实测完成（本机路由器部署验证），待 commit/push；列表侧 Engine 版已从"仅组播"改为"组播+单播"。
