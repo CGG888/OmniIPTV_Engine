@@ -328,10 +328,11 @@
       ? '<div style="font-weight:600">' + esc(c.name || ("#" + c.id)) + "</div>" +
         '<span class="badge b-blue">源' + (c.index != null ? c.index : "?") + "</span>"
       : '<span class="badge b-gray">未登记频道</span>';
+    var peer = s.peer ? ' · peer <span class="mono">' + esc(s.peer) + "</span>" : "";
+    var path = s.example_path || "";
     return head +
-      '<div class="src-url"><b>' + esc(s.authority || "-") + "</b></div>" +
-      '<div class="src-url">' + esc(s.example_path || "/") + "</div>" +
-      (s.peer ? '<div class="src-url">peer: ' + esc(s.peer) + "</div>" : "");
+      '<div class="up-main"><b class="mono">' + esc(s.authority || "-") + "</b>" + peer + "</div>" +
+      (path ? '<div class="up-path" title="' + esc(path) + '">' + esc(path) + "</div>" : "");
   }
 
   // Fixed-height panels: budget VISIBLE_ROWS table rows and scroll the rest
@@ -404,7 +405,7 @@
       row.innerHTML =
         '<td><span class="badge b-gray">组播</span></td>' +
         "<td>" + chanNameCell(ch.channel) +
-        '<div class="src-url"><b>' + esc(ch.multicast_ip) + ":" + ch.port + "</b>" +
+        '<div class="up-main"><b class="mono">' + esc(ch.multicast_ip) + ":" + ch.port + "</b>" +
         (ch.interface ? " · iface " + esc(ch.interface) : "") + "</div></td>" +
         "<td>" + playState("live") + "</td>" +
         "<td>" + modeTxt(ch.mode) +
@@ -588,10 +589,10 @@
     if (!list.length) return;
     var body = $("clientBody");
     // 单播的两条链路（用户口径）：rtsp（引擎 RTSP 桥）与 http（HLS 清单 / 直取 TS）。
-    var kinds = { hls: "HTTP · HLS", http: "HTTP", rtsp: "RTSP" };
+    // 链路类型（RTSP / HTTP / HLS）统一放在「流格式」列；首列只给一个徽标，
+    // 这样单播行与组播行的首列宽度、行高完全对齐（用户 2026-12-11）。
     list.forEach(function (s) {
-      var kind = '<span class="badge b-gray">单播</span> ' +
-        '<span class="src-url">' + (kinds[s.kind] || esc(s.kind)) + "</span>";
+      var kind = '<span class="badge b-gray">单播</span>';
       var code = s.last_status ? String(s.last_status) : "-";
       var rxb = s.rx_bytes || 0, txb = s.tx_bytes || 0;
       // 单播/回看一路既收也发（上游→引擎→播放器），所以收发分两栏：合并成
