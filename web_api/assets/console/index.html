@@ -303,6 +303,15 @@
 
   <!-- ============ Settings ============ -->
   <section class="pane" id="pane-settings">
+    <div class="subtabs" role="tablist" aria-label="设置分区">
+      <button class="subtab active" data-subtab="net" type="button" role="tab" aria-selected="true">服务器 / 网络</button>
+      <button class="subtab" data-subtab="snapshot" type="button" role="tab" aria-selected="false">视频快照</button>
+      <button class="subtab" data-subtab="epg" type="button" role="tab" aria-selected="false">EPG / 台标</button>
+      <button class="subtab" data-subtab="runtime" type="button" role="tab" aria-selected="false">运行开关</button>
+      <button class="subtab" data-subtab="watchdog" type="button" role="tab" aria-selected="false">看门狗 / 熔断</button>
+      <button class="subtab" data-subtab="config" type="button" role="tab" aria-selected="false">配置文件</button>
+    </div>
+    <div class="subpane active" data-subpane="net">
     <div class="panel">
       <h2>服务器 / 网络参数 <span class="count">写 config.toml · 重启后生效</span></h2>
       <div style="padding:4px 16px 12px">
@@ -438,6 +447,8 @@
         <p class="note" style="padding:0 2px">只写 [server] / [network] / [snapshot] 节（自动备份留 5 份），其它节不动；igmp_leave_delay_ms、unicast_session_idle_secs 与 [snapshot] 保存后即时生效，其余字段重启生效。igmp_version / igmp_join_delay_ms / auto_fallback 仅解析、改了无效。</p>
       </div>
     </div>
+    </div>
+    <div class="subpane" data-subpane="snapshot">
     <div class="panel">
       <h2>视频快照（播放器预览图） <span class="count">写 config.toml [snapshot] · 默认关闭</span></h2>
       <div style="padding:4px 16px 12px">
@@ -492,6 +503,8 @@
         <p class="note" style="padding:0 2px">协议与 rtp2httpd 一致（三种触发方式 + <code>image/jpeg</code> 响应）；功能开启时普通媒体响应会带上 <code>X-Snapshot: supported</code> 供播放器探测。运行时计数见 <code>/api/diag</code> 的 <code>streaming.snapshot</code>（请求 / 命中缓存 / 出图 / 并发拒绝 / 失败 / 耗时）。</p>
       </div>
     </div>
+    </div>
+    <div class="subpane" data-subpane="epg">
     <div class="panel">
       <h2>EPG / 台标 <span class="count">运行时即时生效 · 保存到 settings 表，重启保留</span></h2>
       <div style="padding:4px 16px 12px">
@@ -559,6 +572,8 @@
         <p class="note" style="padding:0 2px;margin-top:6px">Provider 增删/停用、节目调试、容量清理与 VACUUM 仍在「EPG / 台标」Tab；台标并发/超时/大小上限等高级参数见底部「配置文件管理」。</p>
       </div>
     </div>
+    </div>
+    <div class="subpane" data-subpane="runtime">
     <div class="panel">
       <h2>运行开关 <span class="count" id="setHint"></span></h2>
       <div style="padding:6px 16px 14px">
@@ -600,6 +615,8 @@
     </div>
     <div id="setResult" class="result"></div>
     <p class="note" style="padding:0 4px">开关即时保存并保留；其余配置来自 config.toml，改后需重启；部分键仅解析不生效（见总览说明）。</p>
+    </div>
+    <div class="subpane" data-subpane="watchdog">
     <div class="panel">
       <h2>自动切源看门狗 <span class="count">在线调整 · 重启后以 config.toml 为准</span></h2>
       <div style="padding:4px 16px 12px">
@@ -662,6 +679,8 @@
         <div id="fbResult" class="result"></div>
       </div>
     </div>
+    </div>
+    <div class="subpane" data-subpane="config">
     <div class="panel">
       <h2>配置文件管理 <span class="count">config.toml · igmp_leave_delay_ms 保存后即时生效，其余字段重启生效</span>
         <button id="cfgPreview" type="button" title="预览 config.toml 最新内容（只读，实时读取磁盘文件）">预览配置</button></h2>
@@ -681,6 +700,7 @@
         <div id="cfResult" class="result"></div>
         <p class="note" style="padding:0 2px;margin-top:8px">保存写盘并自动备份（留 5 份），重启后生效；运行时调整请用上方表单。</p>
       </div>
+    </div>
     </div>
   </section>
 

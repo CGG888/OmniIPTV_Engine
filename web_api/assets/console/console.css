@@ -31,6 +31,24 @@
 .pane { display: none; }
 .pane.active { display: block; }
 
+/* ---------- settings sub-tabs: same recessed track idiom as .tabs, one step
+   smaller, so the long settings page can be split by theme instead of being
+   one endless scroll. The bar lives inside #pane-settings and switches the
+   sibling .subpane blocks only. ---------- */
+.subtabs { display: flex; flex-wrap: wrap; gap: 4px; padding: 4px; margin-bottom: 16px;
+  width: fit-content; max-width: 100%;
+  border-radius: var(--r-lg); box-shadow: var(--in-sm); }
+.subtab { background: transparent; box-shadow: none; border: none; cursor: pointer;
+  color: var(--ink-2); padding: 7px 14px; font-size: 13px; border-radius: var(--r);
+  transition: box-shadow .2s ease-in-out, background-color .2s ease-in-out, color .2s ease-in-out; }
+.subtab:hover { box-shadow: none; color: var(--ink); }
+.subtab:active { box-shadow: var(--in-xs); }
+.subtab.active { background: var(--bg); color: var(--accent-ink); font-weight: 600; box-shadow: var(--up-sm); }
+.subtab.active:hover { box-shadow: var(--up-xs); }
+
+.subpane { display: none; }
+.subpane.active { display: block; }
+
 /* ---------- result / import feedback: a carved tray, not a filled box ---------- */
 .result { display: none; border-radius: var(--r-md); padding: 12px 14px; margin-top: 12px;
   font-size: 13px; line-height: 1.8; box-shadow: var(--in-sm); }

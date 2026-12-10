@@ -4160,8 +4160,22 @@ R24 删产物**先整份校验再动手**（过去"删掉前两个再报 400"，
 - [x] 4. [deploy] 路由器替换二进制并实测：直播 200（15,273,308 B/14 s）、回看 200（15,199,612 B/14 s），日志确认 302 → `183.59.32.20:554` 后 `RTSP PLAY started`。
 - [x] 5. [docs] `开发参考.md` 单播代理语义加「上游 RTSP 302 跟随」行、`文档更新日志.md`、`经验与教训.md`、`任务台账.md`、本文件。
 - [x] 6. [list] `make_m3u_v4.py` Engine 版补单播条目并重生成桌面两份 m3u（rtp2httpd 440,699 B / Engine 404,607 B）。
-- [ ] 7. [push] 英文 commit + push `github main`，读 CI check/test 结论后回填 hash。
+- [x] 7. [push] 英文 commit + push `github main`，读 CI check/test 结论后回填 hash。
+  - `c8aa3f9` `feat(rtsp): follow operator 302 edge redirects for unicast and catch-up`；本地 WSL 门禁五阶段全绿（896.6 s）+ 实体机验收（直播/回看各 14 s 200）后推 `github/main`（`bf61f2b..c8aa3f9`）；CI run `48579576766` 的 `cargo check` / `cargo test` 均 `completed/success`。
 
 ## Review
 
 - 2026-12-10 23:12: 实施与实机实测完成（本机路由器部署验证），待 commit/push；列表侧 Engine 版已从"仅组播"改为"组播+单播"。
+- 2026-12-10 23:26: 门禁五阶段全绿（896.6 s）+ 实体机验收通过后自动推送成功；GitHub CI run `48579576766` 两个 job 全绿，任务完成。
+
+# 2026-12-10 Console 设置页子 Tab 化（CONSOLE-SUBTABS）
+
+背景：用户要求"设置里面的各种设备按 tab 页面进行排列，这样更加直观"。原设置页 8 个面板串成一条长滚动页。
+
+## 任务清单
+
+- [x] 1. [console.css] 新增 `.subtabs / .subtab / .subpane` 样式（复用主 Tab 的凹槽 + 凸起 idiom，字号小一档）。
+- [x] 2. [index.html] 设置页顶部加 6 个 `.subtab`（服务器/网络、视频快照、EPG/台标、运行开关、看门狗/熔断、配置文件），原面板包进 6 个 `.subpane`；元素 id 全部不变。
+- [x] 3. [00_core.js] 通用子 Tab 逻辑：点击切换同 pane 内 `.subpane`，`aria-selected` 同步，选择存 `localStorage["omniiptv.console.settingsSubtab"]` 并在打开"设置"时恢复。
+- [x] 4. [verify] headless Edge 逐子 Tab 截图（1440px 桌面 + 430px 手机，条可换行）+ `node --check` 拼接后的 `console.js` 通过。
+- [ ] 5. [gate+accept] 本地 WSL 门禁 + 实体机验收（换二进制后确认 `/console` 资源 200 且子 Tab 正常）→ push，回填 hash 与 CI 结论。

@@ -105,6 +105,37 @@
       catch (e) { location.hash = name; }
     });
   });
+
+  // ---------- settings sub-tabs ----------
+  // #pane-settings bundles network, snapshot, EPG, runtime switches, watchdog,
+  // breaker and the raw config editor: one endless scroll. Split it by theme;
+  // the chosen sub-tab is remembered in localStorage and restored on reopen.
+  var SUBTAB_LS_KEY = "omniiptv.console.settingsSubtab";
+  function activateSubtab(bar, name, remember) {
+    var pane = bar.parentNode;
+    var found = false;
+    bar.querySelectorAll(".subtab").forEach(function (b) {
+      var on = b.dataset.subtab === name;
+      if (on) found = true;
+      b.classList.toggle("active", on);
+      b.setAttribute("aria-selected", on ? "true" : "false");
+    });
+    if (!found) return;
+    pane.querySelectorAll(".subpane").forEach(function (p) {
+      p.classList.toggle("active", p.dataset.subpane === name);
+    });
+    if (remember) { try { localStorage.setItem(SUBTAB_LS_KEY, name); } catch (e) {} }
+  }
+  document.querySelectorAll(".subtabs").forEach(function (bar) {
+    var saved = "";
+    try { saved = localStorage.getItem(SUBTAB_LS_KEY) || ""; } catch (e) {}
+    bar.querySelectorAll(".subtab").forEach(function (b) {
+      b.addEventListener("click", function () { activateSubtab(bar, b.dataset.subtab, true); });
+    });
+    var first = bar.querySelector(".subtab");
+    activateSubtab(bar, saved || (first ? first.dataset.subtab : ""), false);
+  });
+
   window.addEventListener("hashchange", function () {
     activateTab(readActiveTab() || "overview");
   });
