@@ -54,6 +54,18 @@ canvas.trend-cv { width: 100%; height: 60px; display: block; background: var(--b
 .tblwrap { overflow-y: auto; overflow-x: auto; }
 .tblwrap thead th { position: sticky; top: 0; background: var(--bg); z-index: 1; }
 
+/* The merged client table: keep the short categorical columns on one line so
+   a badge never breaks mid-word (e.g. 单播 / RTSP); only the URL and the RX/TX
+   columns are allowed to wrap. */
+#clientTblWrap th,
+#clientTblWrap td:nth-child(1),
+#clientTblWrap td:nth-child(3),
+#clientTblWrap td:nth-child(4),
+#clientTblWrap td:nth-child(5),
+#clientTblWrap td:nth-child(6),
+#clientTblWrap td:nth-child(9),
+#clientTblWrap td:nth-child(10) { white-space: nowrap; }
+
 /* ---------- sub-sections inside one merged panel (播放客户端订阅) ---------- */
 .subhead { display: flex; align-items: center; gap: 8px; flex-wrap: wrap;
   padding: 6px 16px 8px; font-size: 12.5px; font-weight: 700; color: var(--ink-2); }
