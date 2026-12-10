@@ -4255,7 +4255,11 @@ RTSP、HTTP 三种链路。要求整表口径统一。
       下行 RX | 上行 TX | 丢弃/空闲 | 存活」：状态只用 直播/时移/回看（组播=直播），
       生命期徽标下移到流格式副行；单播流格式 = RTSP/RTP-over-TCP、TS-over-HTTP、
       HLS（TS-over-HTTP）。
-- [ ] 4. [verify] WSL 门禁 sync→check→test→build，部署路由器，实机 `/status` 截图
+- [x] 4. [verify] WSL 门禁 sync→check→test→build，部署路由器，实机 `/status` 截图
       （组播=直播、单播含源序号/上游、时移与回看可分辨）。
 - [x] 5. [docs] 开发参考（状态页段）、文档更新日志、经验与教训、任务台账、本文件勾选。
-- [ ] 6. [ship] commit → 实体机验收 → push → 向用户汇报。
+- [x] 6. [ship] commit → 实体机验收 → push → 向用户汇报。
+
+## Review
+
+2026-12-11 04:06: 三态/源序号/流格式 + 组播回看标识已上线（commit `951bca0` 功能、`a5957f2` 样式；门禁 check/test/build amd64+mipsel 全 exit 0，test 108 passed；部署 pid 9700 后 `/iptv.m3u` 组播回看 173/176，`/api/diag` 实测 live/timeshift/catchup 与 CCTV-1 #2 / #7；实体机验收通过并推送 `2ddf16f..a5957f2`，CI run 48634861695 全绿）。
