@@ -4178,4 +4178,10 @@ R24 删产物**先整份校验再动手**（过去"删掉前两个再报 400"，
 - [x] 2. [index.html] 设置页顶部加 6 个 `.subtab`（服务器/网络、视频快照、EPG/台标、运行开关、看门狗/熔断、配置文件），原面板包进 6 个 `.subpane`；元素 id 全部不变。
 - [x] 3. [00_core.js] 通用子 Tab 逻辑：点击切换同 pane 内 `.subpane`，`aria-selected` 同步，选择存 `localStorage["omniiptv.console.settingsSubtab"]` 并在打开"设置"时恢复。
 - [x] 4. [verify] headless Edge 逐子 Tab 截图（1440px 桌面 + 430px 手机，条可换行）+ `node --check` 拼接后的 `console.js` 通过。
-- [ ] 5. [gate+accept] 本地 WSL 门禁 + 实体机验收（换二进制后确认 `/console` 资源 200 且子 Tab 正常）→ push，回填 hash 与 CI 结论。
+- [x] 5. [gate+accept] 本地 WSL 门禁 + 实体机验收（换二进制后确认 `/console` 资源 200 且子 Tab 正常）→ push，回填 hash 与 CI 结论。
+  - `4aa0c9e` `feat(console): split settings page into six themed sub-tabs`（7 files, +95/−8）；本地 WSL 门禁五阶段全绿（sync→check→test→build amd64/mipsel）+ 实体机验收（`/console` 200、console.js/index.html/console.css 带子 Tab 结构、直播 200/6 s、回看 200/25 s）后自动推 `github/main`（`c8aa3f9..4aa0c9e`）；GitHub CI run `48582224580` 两个 job 全绿。
+
+## Review
+
+- 2026-12-10 23:32: 三个前端文件改完，独立预览 + headless Edge 截图（桌面/手机）验证通过，待门禁。
+- 2026-12-10 23:37: 门禁全绿 + 实体机验收通过后推送；路由器已换新二进制并实测；CI `48582224580` 全绿，任务完成。
