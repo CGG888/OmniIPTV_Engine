@@ -63,6 +63,10 @@
       logo_template: blank(el("iptvLogoTpl").value),
       catchup_template: blank(el("iptvCatchupTpl").value),
       fcc_server: blank(el("iptvFcc").value),
+      label_template: blank(el("iptvLabelTpl").value),
+      fps_hd: num("iptvFpsHd", 50),
+      fps_sd: num("iptvFpsSd", 25),
+      replace_sources: !!el("iptvReplace").checked,
     };
   }
 
@@ -110,6 +114,10 @@
     el("iptvLogoTpl").value = it.logo_template || "";
     el("iptvCatchupTpl").value = it.catchup_template || "";
     el("iptvFcc").value = it.fcc_server || "";
+    el("iptvLabelTpl").value = it.label_template || "";
+    el("iptvFpsHd").value = it.fps_hd || 50;
+    el("iptvFpsSd").value = it.fps_sd || 25;
+    el("iptvReplace").checked = it.replace_sources !== false;
     syncAuthMode();
   }
 
@@ -142,12 +150,13 @@
         ? " · 每 " + it.interval_min + " 分钟自动抓取"
         : " · 仅手动抓取";
       var mode = it.auth_mode === "eds" ? "运营商鉴权" : "直接抓取";
+      var merge = it.replace_sources === false ? "追加源" : "替换旧源";
       var target = it.auth_mode === "eds"
         ? "账号 " + esc(it.account || "?") + " · MAC " + esc(it.stb_mac || "?")
         : esc(it.url);
       html += '<div class="setting"' + (idx ? ' style="border-top:1px solid var(--line)"' : "") + ">" +
         '<div><div class="s-name">' + esc(it.name || it.url) +
-        ' <span class="count">' + (it.enabled ? "启用" : "停用") + " · " + mode + " · " + status + detail + "</span></div>" +
+        ' <span class="count">' + (it.enabled ? "启用" : "停用") + " · " + mode + " · " + merge + " · " + status + detail + "</span></div>" +
         '<div class="note" style="word-break:break-all">' + target + esc(cadence) + "</div></div>" +
         '<div class="row" style="gap:8px;flex-wrap:wrap">' +
         '<button type="button" data-iptv-act="fetch" data-id="' + it.id + '">抓取并导入</button>' +
@@ -176,6 +185,7 @@
     if (d.base_url) out.push("门户 " + d.base_url);
     if (d.final_url && d.final_url !== d.url) out.push("实际请求 " + d.final_url);
     if (d.fcc_server) out.push("FCC " + d.fcc_server);
+    if (d.replace === true) out.push("替换旧源" + (d.domain ? "（域 " + d.domain + "）" : ""));
     if (d.import) out.push("导入结果 " + JSON.stringify(d.import));
     else out.push("仅预览，未写入频道库");
     return out.join(" · ");
@@ -262,9 +272,18 @@
         if (!j || j.success !== true) throw new Error((j && j.error) || "抓取失败");
         result(true, describe(j));
         var pre = ((j.data && j.data.preview) || []).slice(0, 5).map(function (row) {
-          return row.name + " ← " + (row.sources && row.sources.length ? row.sources.join(" | ") : "");
+          var tags = (row.source_tags || []).join(" / ");
+          return row.name + "（" + (row.quality || "?") + (tags ? "：" + tags : "") + "）← " +
+            (row.sources && row.sources.length ? row.sources.join(" | ") : "");
         });
         if (pre.length) result(true, describe(j) + " · 示例：" + pre.join(" · "));
+        // The raw M3U is what the channel library / player will actually see;
+        // show it verbatim so it can be inspected, copied or downloaded.
+        var raw = (j.data && j.data.m3u_text) || "";
+        if (raw && window.omniRawPreview) {
+          window.omniRawPreview("抓取预览 · 生成的原始 M3U", raw, "iptv-capture.m3u");
+          result(true, describe(j) + " · 原始 M3U 已在预览窗口显示（可复制/下载）");
+        }
       })
       .catch(function (e) { result(false, "抓取失败：" + e.message); });
   }

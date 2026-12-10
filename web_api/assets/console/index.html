@@ -783,7 +783,7 @@
         <div class="setting" style="border-top:1px solid var(--line)">
           <div>
             <div class="s-name">列表生成规则</div>
-            <div class="note"><b>融合方式 / tvg-id</b>：<b>智能融合</b>（默认）= 频道名规范化（去「高清/超高清/标清」、统一 <code>CCTV-</code> 前缀）后再压成与运营商 EPG 相同的 <code>CCTV1</code> / <code>CCTV5+</code> / <code>CCTV4K</code> 形式；已有频道库有同名频道时直接复用它的 <b>EPG 频道号</b>与台标，所以抓取、手工导入、EPG/台标三条链路会收敛到同一个频道。分组 auto 按频道名归类，fixed 统一用组名；台标模板留空 = 复用频道库已有台标，回看模板留空 = 回退门户 TimeShiftURL。</div>
+            <div class="note"><b>融合方式 / tvg-id</b>：<b>智能融合</b>（默认）= 频道名规范化（去「高清/超高清/标清」、统一 <code>CCTV-</code> 前缀）后再压成与运营商 EPG 相同的 <code>CCTV1</code> / <code>CCTV5+</code> / <code>CCTV4K</code> 形式；已有频道库有同名频道时直接复用它的 <b>EPG 频道号</b>与台标，所以抓取、手工导入、EPG/台标三条链路会收敛到同一个频道。分组 auto 按频道名归类，fixed 统一用组名；台标模板留空 = 复用频道库已有台标，回看模板留空 = 回退门户 TimeShiftURL。<br><b>质量标签</b>：门户清单只有 <code>IsHDChannel</code>、没有分辨率/帧率，所以 4K/超高清 → <code>UHD</code>、高清 → <code>HD</code>、其余 <code>SD</code>；帧率按 HD/UHD、SD 两档配置（广东电信：1080i/4K=50，标清=25）。标签以 <code>tag="…"</code> 写进生成的 M3U，导入后随源保存，对外 <code>/iptv.m3u</code> 导出时拼在 URL 行尾部（<code>$组播-HD-50fps</code>）。<br><b>替换旧源</b>：每次抓取导入前先删除本接口域之前导入的全部源（单播 <code>accountinfo</code> 会过期，组播也可能换地址），再写入本次抓到的源；其他域与手工导入的源不受影响。</div>
           </div>
           <div class="row" style="gap:8px;flex-wrap:wrap">
             <select id="iptvTvgField" title="tvg-id 取值来源 / 融合方式">
@@ -797,6 +797,11 @@
               <option value="fixed">分组 fixed（统一组名）</option>
             </select>
             <input type="text" id="iptvGroupTitle" spellcheck="false" placeholder="固定分组名（fixed 时必填）" style="width:220px;">
+            <input type="text" id="iptvLabelTpl" spellcheck="false" placeholder="质量标签模板（默认 {mode}-{quality}-{fps}fps → 组播-HD-50fps）" style="width:340px;">
+            <label class="note">HD/UHD fps <input type="number" id="iptvFpsHd" min="1" max="240" placeholder="50" style="width:78px;"></label>
+            <label class="note">SD fps <input type="number" id="iptvFpsSd" min="1" max="240" placeholder="25" style="width:78px;"></label>
+            <label class="switch" title="抓取并导入时，先删掉本接口域之前导入的源再合并（单播 accountinfo 会过期，必须替换）"><input type="checkbox" id="iptvReplace" checked><span></span></label>
+            <span class="note">替换旧源</span>
             <input type="text" id="iptvLogoTpl" spellcheck="false" placeholder="台标模板（留空=复用频道库已有台标；{key}=规范化台标名如 CCTV1/北京卫视4K，{id}=EPG 号，{name}=显示名）" style="width:420px;">
             <input type="text" id="iptvCatchupTpl" spellcheck="false" placeholder="回看模板（可空，如 {url}&playseek={b}-{e}）" style="width:330px;">
             <input type="text" id="iptvFcc" spellcheck="false" placeholder="FCC 服务器 ip:port（可空，留空用网关自动探测）" style="width:330px;">
@@ -823,6 +828,18 @@
       <div id="cfgBody"
         style="padding:12px 16px;overflow:auto;flex:1;font-family:ui-monospace,Menlo,Consolas,monospace;font-size:12px;line-height:1.9;color:var(--ink);white-space:pre-wrap;word-break:break-all"></div>
       <p class="note" style="padding:8px 16px;border-top:1px solid var(--line)">内容 = 当前 config.toml（每次打开/刷新实时读取磁盘，保存后即为最新）；igmp_leave_delay_ms 保存后即时生效，其余字段需重启进程后应用。</p>
+    </div>
+  </div>
+
+  <!-- Raw text preview modal (opened from 对外接口 → 预览原始列表 / IPTV 接口 → 预览抓取) -->
+  <div id="rawModal" style="display:none;position:fixed;inset:0;background:var(--scrim);z-index:85;align-items:center;justify-content:center">
+    <div class="panel" style="width:min(1000px,95vw);margin:0;display:flex;flex-direction:column;max-height:90vh">
+      <h2 id="rawTitle">原始内容预览 <span class="count" id="rawHint"></span>
+        <button id="rawCopy" type="button" title="复制全文" style="flex:none">复制</button>
+        <button id="rawDownload" type="button" title="下载为文件" style="flex:none">下载</button>
+        <button id="rawClose" type="button" title="关闭" style="flex:none">✕</button></h2>
+      <textarea id="rawText" readonly spellcheck="false"
+        style="flex:1;min-height:420px;margin:0 16px 12px;padding:10px 12px;border:1px solid var(--line);border-radius:8px;background:var(--bg);color:var(--ink);font-family:ui-monospace,Menlo,Consolas,monospace;font-size:12px;line-height:1.6;resize:vertical"></textarea>
     </div>
   </div>
 

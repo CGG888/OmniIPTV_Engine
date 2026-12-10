@@ -54,6 +54,13 @@ canvas.trend-cv { width: 100%; height: 60px; display: block; background: var(--b
 .tblwrap { overflow-y: auto; overflow-x: auto; }
 .tblwrap thead th { position: sticky; top: 0; background: var(--bg); z-index: 1; }
 
+/* ---------- sub-sections inside one merged panel (播放客户端订阅) ---------- */
+.subhead { display: flex; align-items: center; gap: 8px; flex-wrap: wrap;
+  padding: 6px 16px 8px; font-size: 12.5px; font-weight: 700; color: var(--ink-2); }
+.subhead.sep { margin-top: 10px; padding-top: 14px; border-top: 1px solid var(--line); }
+.subhead .sub-note { font-weight: 400; font-size: 11.5px; color: var(--ink-3); }
+.subhead .count { font-weight: 400; }
+
 /* ---------- log panel ---------- */
 .logbar { display: flex; flex-wrap: wrap; gap: 8px; align-items: center;
   padding: 8px 16px; border-bottom: 1px solid var(--line); }

@@ -43,10 +43,16 @@ use super::state::AppState;
 
 /// Background loop poll interval (cheap: one SQLite query).
 const SCHED_POLL_MS: u64 = 60_000;
-/// Default catch-up days when the portal announces timeshift but no length.
-const DEFAULT_CATCHUP_DAYS: i64 = 3;
+/// Catch-up window in days. The operator's TimeShiftLength is usually 3 days,
+/// but the catch-up list should cover a full week (user requirement), so the
+/// shorter portal window never wins.
+const DEFAULT_CATCHUP_DAYS: i64 = 7;
 /// Catch-up placeholder understood by the engine (`seek.rs`).
 const SEEK_TEMPLATE: &str = "${(b)yyyyMMddHHmmss}-${(e)yyyyMMddHHmmss}";
+/// Default quality label stamped on every captured source. The placeholder
+/// `{mode}` expands to 组播/单播, `{quality}` to HD/UHD/SD, `{fps}` to the
+/// configured frame rate; the legacy `{qname}` alias expands to 高清/超高清/标清.
+const DEFAULT_LABEL_TEMPLATE: &str = "{mode}-{quality}-{fps}fps";
 
 // ============================================================================
 // Data model
@@ -82,6 +88,16 @@ pub struct IptvInterface {
     pub catchup_template: String,
     /// Optional operator FCC server (`ip:port`), appended to multicast URLs.
     pub fcc_server: String,
+    /// Quality label template stamped on every generated URL line.
+    pub label_template: String,
+    /// Frame rate used for HD/UHD sources (Guangdong Telecom: 1080i/4K → 50).
+    pub fps_hd: i64,
+    /// Frame rate used for SD sources.
+    pub fps_sd: i64,
+    /// Replace this interface's previously imported sources instead of appending
+    /// (mandatory for expiring unicast `accountinfo` URLs; multicast is refreshed
+    /// in place too).
+    pub replace_sources: bool,
     /// `simple` (direct portal page GET) | `eds` (China Telecom EDS/OAuth chain).
     pub auth_mode: String,
     /// IPTV account (the operator `UserID` / PPPoE account name).
@@ -122,6 +138,15 @@ impl IptvInterface {
             logo_template: row.try_get("logo_template").map_err(|e| e.to_string())?,
             catchup_template: row.try_get("catchup_template").map_err(|e| e.to_string())?,
             fcc_server: row.try_get("fcc_server").map_err(|e| e.to_string())?,
+            label_template: row
+                .try_get::<String, _>("label_template")
+                .unwrap_or_else(|_| DEFAULT_LABEL_TEMPLATE.to_string()),
+            fps_hd: row.try_get::<i64, _>("fps_hd").unwrap_or(50),
+            fps_sd: row.try_get::<i64, _>("fps_sd").unwrap_or(25),
+            replace_sources: row
+                .try_get::<i64, _>("replace_sources")
+                .map(|v| v != 0)
+                .unwrap_or(true),
             auth_mode: row
                 .try_get::<String, _>("auth_mode")
                 .unwrap_or_else(|_| "simple".to_string()),
@@ -170,6 +195,10 @@ impl IptvInterface {
             "logo_template": self.logo_template,
             "catchup_template": self.catchup_template,
             "fcc_server": self.fcc_server,
+            "label_template": self.label_template,
+            "fps_hd": self.fps_hd,
+            "fps_sd": self.fps_sd,
+            "replace_sources": self.replace_sources,
             "auth_mode": self.auth_mode,
             "account": self.account,
             "has_password": !self.password.is_empty(),
@@ -205,6 +234,10 @@ pub struct InterfaceInput {
     pub logo_template: Option<String>,
     pub catchup_template: Option<String>,
     pub fcc_server: Option<String>,
+    pub label_template: Option<String>,
+    pub fps_hd: Option<i64>,
+    pub fps_sd: Option<i64>,
+    pub replace_sources: Option<bool>,
     pub auth_mode: Option<String>,
     pub account: Option<String>,
     pub password: Option<String>,
@@ -230,6 +263,10 @@ struct Draft {
     logo_template: String,
     catchup_template: String,
     fcc_server: String,
+    label_template: String,
+    fps_hd: i64,
+    fps_sd: i64,
+    replace_sources: bool,
     auth_mode: String,
     account: String,
     password: String,
@@ -258,6 +295,14 @@ impl Draft {
             logo_template: input.logo_template.clone().unwrap_or_default(),
             catchup_template: input.catchup_template.clone().unwrap_or_default(),
             fcc_server: input.fcc_server.clone().unwrap_or_default(),
+            label_template: input
+                .label_template
+                .clone()
+                .filter(|v| !v.trim().is_empty())
+                .unwrap_or_else(|| DEFAULT_LABEL_TEMPLATE.to_string()),
+            fps_hd: input.fps_hd.unwrap_or(50),
+            fps_sd: input.fps_sd.unwrap_or(25),
+            replace_sources: input.replace_sources.unwrap_or(true),
             auth_mode: input
                 .auth_mode
                 .clone()
@@ -286,6 +331,14 @@ impl Draft {
             logo_template: m.logo_template.clone(),
             catchup_template: m.catchup_template.clone(),
             fcc_server: m.fcc_server.clone(),
+            label_template: if m.label_template.trim().is_empty() {
+                DEFAULT_LABEL_TEMPLATE.to_string()
+            } else {
+                m.label_template.clone()
+            },
+            fps_hd: if m.fps_hd > 0 { m.fps_hd } else { 50 },
+            fps_sd: if m.fps_sd > 0 { m.fps_sd } else { 25 },
+            replace_sources: m.replace_sources,
             auth_mode: m.auth_mode.clone(),
             account: m.account.clone(),
             password: m.password.clone(),
@@ -365,6 +418,12 @@ impl Draft {
         if self.group_rule == "fixed" && self.group_title.trim().is_empty() {
             return Err("group_title is required when group_rule = fixed".into());
         }
+        if !(1..=240).contains(&self.fps_hd) || !(1..=240).contains(&self.fps_sd) {
+            return Err("fps_hd / fps_sd must be within 1..=240".into());
+        }
+        if !self.label_template.trim().is_empty() && !self.label_template.contains("{quality}") {
+            return Err("label_template 必须包含 {quality} 占位符".into());
+        }
         Ok(())
     }
 }
@@ -401,10 +460,11 @@ async fn insert_interface(db: &sqlx::SqlitePool, d: &Draft) -> Result<i64, Strin
         "INSERT INTO iptv_interfaces
            (name, url, headers, encoding, timeout_secs, interval_min, enabled,
             import_domain, tvg_id_field, group_rule, group_title, logo_template,
-            catchup_template, fcc_server, auth_mode, account, password, stb_mac,
+            catchup_template, fcc_server, label_template, fps_hd, fps_sd,
+            replace_sources, auth_mode, account, password, stb_mac,
             eds_url, bind_interface, created_at_ms, updated_at_ms,
             last_fetch_error, last_fetch_summary, last_fetch_channels)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '', '', 0)",
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '', '', 0)",
     )
     .bind(d.name.trim())
     .bind(d.url.trim())
@@ -420,6 +480,10 @@ async fn insert_interface(db: &sqlx::SqlitePool, d: &Draft) -> Result<i64, Strin
     .bind(&d.logo_template)
     .bind(&d.catchup_template)
     .bind(&d.fcc_server)
+    .bind(&d.label_template)
+    .bind(d.fps_hd)
+    .bind(d.fps_sd)
+    .bind(if d.replace_sources { 1i64 } else { 0i64 })
     .bind(&d.auth_mode)
     .bind(&d.account)
     .bind(&d.password)
@@ -440,6 +504,7 @@ async fn update_interface(db: &sqlx::SqlitePool, id: i64, d: &Draft) -> Result<(
            name = ?, url = ?, headers = ?, encoding = ?, timeout_secs = ?,
            interval_min = ?, import_domain = ?, tvg_id_field = ?, group_rule = ?,
            group_title = ?, logo_template = ?, catchup_template = ?, fcc_server = ?,
+           label_template = ?, fps_hd = ?, fps_sd = ?, replace_sources = ?,
            auth_mode = ?, account = ?, password = ?, stb_mac = ?, eds_url = ?,
            bind_interface = ?, updated_at_ms = ?
          WHERE id = ?",
@@ -457,6 +522,10 @@ async fn update_interface(db: &sqlx::SqlitePool, id: i64, d: &Draft) -> Result<(
     .bind(&d.logo_template)
     .bind(&d.catchup_template)
     .bind(&d.fcc_server)
+    .bind(&d.label_template)
+    .bind(d.fps_hd)
+    .bind(d.fps_sd)
+    .bind(if d.replace_sources { 1i64 } else { 0i64 })
     .bind(&d.auth_mode)
     .bind(&d.account)
     .bind(&d.password)
@@ -826,6 +895,84 @@ pub fn auto_group(name: &str) -> String {
     "其他".into()
 }
 
+/// Quality class of one portal channel. The console inventory only carries
+/// `IsHDChannel` (no resolution / frame rate), so a 4K marker in the name wins,
+/// then HD, then SD; frame rates come from the interface config (Guangdong
+/// Telecom: 1080i and 4K are 50 fps, SD is 25 fps).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Quality {
+    Uhd,
+    Hd,
+    Sd,
+}
+
+fn portal_quality(attrs: &ChannelAttrs) -> Quality {
+    let name = attrs.get("ChannelName").map(|s| s.as_str()).unwrap_or("");
+    let lower = name.to_ascii_lowercase();
+    let uhd_marked = attrs
+        .get("IsUHDChannel")
+        .map(|v| v.trim() == "1")
+        .unwrap_or(false);
+    if uhd_marked
+        || lower.contains("4k")
+        || name.contains("超高清")
+        || name.contains("2160")
+    {
+        Quality::Uhd
+    } else if attrs
+        .get("IsHDChannel")
+        .map(|v| v.trim() == "1")
+        .unwrap_or(false)
+        // Operators are inconsistent with `IsHDChannel` (the Guangdong portal
+        // reports 0 for channels whose names clearly say 高清), so the name is
+        // a fallback signal rather than a tiebreaker.
+        || lower.contains("hd")
+        || name.contains("高清")
+        || name.contains("超清")
+        || name.contains("1080")
+    {
+        Quality::Hd
+    } else {
+        Quality::Sd
+    }
+}
+
+fn quality_label(q: Quality) -> &'static str {
+    match q {
+        Quality::Uhd => "UHD",
+        Quality::Hd => "HD",
+        Quality::Sd => "SD",
+    }
+}
+
+fn quality_zh(q: Quality) -> &'static str {
+    match q {
+        Quality::Uhd => "超高清",
+        Quality::Hd => "高清",
+        Quality::Sd => "标清",
+    }
+}
+
+/// Render the per-source quality tag (e.g. `组播-HD-50fps`). Placeholders:
+/// `{mode}` 组播/单播, `{quality}` UHD/HD/SD, `{qname}` 超高清/高清/标清,
+/// `{fps}` the configured frame rate for that quality class.
+fn render_quality_tag(draft: &Draft, unicast: bool, quality: Quality) -> String {
+    let tpl = if draft.label_template.trim().is_empty() {
+        DEFAULT_LABEL_TEMPLATE
+    } else {
+        draft.label_template.trim()
+    };
+    let fps = if quality == Quality::Sd {
+        draft.fps_sd
+    } else {
+        draft.fps_hd
+    };
+    tpl.replace("{mode}", if unicast { "单播" } else { "组播" })
+        .replace("{quality}", quality_label(quality))
+        .replace("{qname}", quality_zh(quality))
+        .replace("{fps}", &fps.to_string())
+}
+
 /// Normalise one portal URL for the engine export path:
 /// `igmp://ip:port` → `rtp://ip:port`, and append the operator FCC server when
 /// the interface configures one (the engine keeps that query parameter when it
@@ -857,12 +1004,15 @@ fn catchup_source_for(
         .get("TimeShift")
         .map(|v| v.trim() == "1")
         .unwrap_or(false);
-    let days = attrs
+    let portal_days = attrs
         .get("TimeShiftLength")
         .and_then(|v| v.trim().parse::<i64>().ok())
         .map(|secs| secs / 86400)
         .filter(|d| *d > 0)
         .or_else(|| if timeshift { Some(DEFAULT_CATCHUP_DAYS) } else { None })?;
+    // The list must offer a full week of catch-up: keep the operator's window
+    // when it is longer, never let its usual 3 days shorten ours.
+    let days = portal_days.max(DEFAULT_CATCHUP_DAYS);
     let template = if !draft.catchup_template.trim().is_empty() {
         draft
             .catchup_template
@@ -1162,8 +1312,10 @@ fn build_playlist(
                 .replace("{name}", &display_name)
         };
         let mut row_sources: Vec<String> = Vec::new();
+        let mut row_tags: Vec<String> = Vec::new();
         let mut catchup_days: Option<i64> = None;
         let mut catchup_source: Option<String> = None;
+        let quality = portal_quality(attrs);
         for url in &sources {
             let unicast = !url.to_ascii_lowercase().starts_with("rtp://");
             let mut extra = String::new();
@@ -1178,17 +1330,23 @@ fn build_playlist(
                     catchup_source = Some(tmpl);
                 }
             }
+            // The quality tag rides along as an EXTINF attribute so the importer
+            // keeps it on the source (`extra.tag`) and the exporter can stamp it
+            // back onto the URL line as `$组播-HD-50fps`.
+            let tag = render_quality_tag(draft, unicast, quality);
             out.push_str(&format!(
-                "#EXTINF:-1 tvg-id=\"{}\" tvg-name=\"{}\" tvg-logo=\"{}\" group-title=\"{}\"{},{}\n{}\n",
+                "#EXTINF:-1 tvg-id=\"{}\" tvg-name=\"{}\" tvg-logo=\"{}\" group-title=\"{}\" tag=\"{}\"{},{}\n{}\n",
                 attr_escape(&tvg_id),
                 attr_escape(&display_name),
                 attr_escape(&logo),
                 attr_escape(&group),
+                attr_escape(&tag),
                 extra,
                 display_name,
                 url
             ));
             row_sources.push(url.clone());
+            row_tags.push(tag);
         }
         rows.push(json!({
             "name": display_name,
@@ -1196,7 +1354,9 @@ fn build_playlist(
             "tvg_id": tvg_id,
             "group": group,
             "logo": logo,
+            "quality": quality_label(quality),
             "sources": row_sources,
+            "source_tags": row_tags,
             "catchup_days": catchup_days,
             "catchup_source": catchup_source,
         }));
@@ -1266,17 +1426,33 @@ async fn capture(state: &Arc<AppState>, draft: &Draft) -> Result<CaptureResult, 
     })
 }
 
+/// Domain stamped on every source of one interface capture. It tags the origin
+/// of each captured URL (so a manual import and a capture never dedupe into
+/// each other); with `replace_sources` on, the whole source list of every
+/// channel listed by the capture is rebuilt from it, so expiring unicast
+/// `accountinfo` URLs never pile up. Falls back to the interface id, which
+/// stays stable when the interface is renamed.
+fn effective_domain(draft: &Draft, interface_id: i64) -> String {
+    let custom = draft.import_domain.trim();
+    if custom.is_empty() {
+        format!("iptv-{}", interface_id)
+    } else {
+        custom.to_string()
+    }
+}
+
 /// Import a generated M3U through the same path as a manual import.
 async fn apply_playlist(
     state: &Arc<AppState>,
     m3u: &str,
-    domain: Option<&str>,
+    domain: &str,
+    replace: bool,
 ) -> Result<Value, String> {
     let parsed = parse_m3u(m3u)?;
     if parsed.is_empty() {
         return Err("generated playlist has no playable entries".into());
     }
-    super::handlers::run_m3u_import(state, parsed, domain, true).await
+    super::handlers::run_m3u_import(state, parsed, Some(domain), true, replace).await
 }
 
 // ============================================================================
@@ -1370,6 +1546,18 @@ pub async fn update(
     }
     if let Some(v) = input.fcc_server.as_ref() {
         merged.fcc_server = v.clone();
+    }
+    if let Some(v) = input.label_template.as_ref() {
+        merged.label_template = v.clone();
+    }
+    if let Some(v) = input.fps_hd {
+        merged.fps_hd = v;
+    }
+    if let Some(v) = input.fps_sd {
+        merged.fps_sd = v;
+    }
+    if let Some(v) = input.replace_sources {
+        merged.replace_sources = v;
     }
     if let Some(v) = input.auth_mode.as_ref() {
         merged.auth_mode = v.clone();
@@ -1526,6 +1714,13 @@ pub async fn fetch_one(
         }
     };
     let apply = matches!(q.get("apply").map(|s| s.as_str()), Some("1") | Some("true"));
+    // `replace=0` keeps the legacy append-only merge (useful for debugging);
+    // the default follows the interface setting.
+    let replace = match q.get("replace").map(|s| s.as_str()) {
+        Some("1") | Some("true") => true,
+        Some("0") | Some("false") => false,
+        _ => model.replace_sources,
+    };
     let draft = Draft::from_model(&model);
     let cap = match capture(&state, &draft).await {
         Ok(c) => c,
@@ -1549,17 +1744,15 @@ pub async fn fetch_one(
         }))
         .into_response();
     }
-    let domain = if draft.import_domain.trim().is_empty() {
-        None
-    } else {
-        Some(draft.import_domain.trim())
-    };
-    match apply_playlist(&state, &cap.m3u, domain).await {
+    let domain = effective_domain(&draft, id);
+    match apply_playlist(&state, &cap.m3u, &domain, replace).await {
         Ok(import_result) => {
             let summary = truncate(&format!("import: {}", import_result), 2000);
             let _ = update_fetch_result(&state.db, id, true, "", &summary, cap.rows.len() as i64).await;
             ApiResponse::success(json!({
                 "applied": true,
+                "replace": replace,
+                "domain": domain,
                 "codec": cap.codec,
                 "final_url": cap.final_url,
                 "fcc_server": cap.fcc_server,
@@ -1632,12 +1825,8 @@ async fn run_due(state: &Arc<AppState>) -> Result<(), String> {
                 continue;
             }
         };
-        let domain = if draft.import_domain.trim().is_empty() {
-            None
-        } else {
-            Some(draft.import_domain.trim())
-        };
-        match apply_playlist(state, &cap.m3u, domain).await {
+        let domain = effective_domain(&draft, item.id);
+        match apply_playlist(state, &cap.m3u, &domain, draft.replace_sources).await {
             Ok(import_result) => {
                 let summary = truncate(&format!("auto: {}", import_result), 2000);
                 let _ = update_fetch_result(
@@ -1699,6 +1888,10 @@ mod tests {
             stb_mac: String::new(),
             eds_url: String::new(),
             bind_interface: String::new(),
+            label_template: DEFAULT_LABEL_TEMPLATE.into(),
+            fps_hd: 50,
+            fps_sd: 25,
+            replace_sources: true,
         }
     }
 
@@ -1729,7 +1922,7 @@ mod tests {
         assert!(m3u.contains("group-title=\"央视\""));
         assert!(m3u.contains("group-title=\"卫视\""));
         assert!(m3u.contains("catchup=\"default\""));
-        assert!(m3u.contains("catchup-days=\"3\""));
+        assert!(m3u.contains("catchup-days=\"7\""));
         assert!(m3u.contains("rtp://239.77.0.86:5146"));
         // CCTV-1 has two sources, 广东卫视 one.
         assert_eq!(m3u.matches("#EXTINF").count(), 3);
@@ -1750,6 +1943,43 @@ mod tests {
             .lines()
             .filter(|l| l.starts_with("#EXTINF") && l.contains("catchup"));
         assert_eq!(extinf_with_catchup.count(), 1);
+    }
+
+    /// Every generated line carries a quality tag: `组播-HD-50fps` for the
+    /// multicast source of an HD channel, `单播-HD-50fps` for its unicast twin;
+    /// 4K names classify as UHD and SD as 25 fps.
+    #[test]
+    fn quality_tags_ride_on_every_generated_line() {
+        let channels = parse_portal_channels(SAMPLE);
+        let (m3u, rows) = build_playlist(&channels, &draft(), &HashMap::new());
+        // CCTV-1综合: multicast + unicast, both HD/50.
+        assert!(m3u.contains("tag=\"组播-HD-50fps\""), "{m3u}");
+        assert!(m3u.contains("tag=\"单播-HD-50fps\""), "{m3u}");
+        assert_eq!(rows[0]["quality"], "HD");
+        assert_eq!(rows[0]["source_tags"][0], "组播-HD-50fps");
+        assert_eq!(rows[0]["source_tags"][1], "单播-HD-50fps");
+        // Two source rows: every source line is tagged.
+        assert_eq!(m3u.matches(" tag=\"").count(), 3);
+
+        // 4K → UHD; a custom template and fps values are honoured.
+        let mut d = draft();
+        d.label_template = "{qname}-{fps}".into();
+        d.fps_hd = 60;
+        d.fps_sd = 30;
+        let mut ch = ChannelAttrs::new();
+        ch.insert("ChannelName".into(), "CCTV-4K超高清".into());
+        ch.insert("ChannelURL".into(), "igmp://239.77.0.174:5146".into());
+        ch.insert("IsHDChannel".into(), "1".into());
+        let (m3u, rows) = build_playlist(&[ch], &d, &HashMap::new());
+        assert!(m3u.contains("tag=\"超高清-60\""), "{m3u}");
+        assert_eq!(rows[0]["quality"], "UHD");
+
+        let mut sd = ChannelAttrs::new();
+        sd.insert("ChannelName".into(), "CCTV-7军事农业".into());
+        sd.insert("ChannelURL".into(), "igmp://239.0.1.7:5146".into());
+        sd.insert("IsHDChannel".into(), "0".into());
+        let (m3u, _) = build_playlist(&[sd], &d, &HashMap::new());
+        assert!(m3u.contains("tag=\"标清-30\""), "{m3u}");
     }
 
     #[test]

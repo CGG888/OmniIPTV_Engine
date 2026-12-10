@@ -111,11 +111,11 @@ function ifRow(name, path, desc, badgeHtml, actionsHtml) {
     "<td class='note' style='vertical-align:top'>" + desc + "</td>" +
     "<td style='vertical-align:top;text-align:right'>" + ifRightBlock(badgeHtml || "", actionsHtml || "") + "</td></tr>";
 }
-function ifToggleRow(name, on, key, path, desc, note) {
+function ifToggleRow(name, on, key, path, desc, note, extra) {
   var sw = '<label class="switch" title="开/关"><input type="checkbox" data-key="' + key + '"' +
     (on ? " checked" : "") + "><span></span></label>";
   var bottom = on
-    ? ifBtn("copy", ifUrl(path)) + ifBtn("open", ifUrl(path))
+    ? ifBtn("copy", ifUrl(path)) + ifBtn("open", ifUrl(path)) + (extra || "")
     : '<span class="note">已停用 · 该地址 404</span>';
   return "<tr><td style='white-space:nowrap;vertical-align:top'>" + name +
     "<div class='note' style='margin-top:4px;white-space:normal'>" + ifEsc(path) + "</div></td>" +
@@ -160,9 +160,11 @@ function ifBuild(cfg, set, logos, epgOn, lgOn) {
   out.push('<table class="tbl"><tbody>');
   out.push(ifToggleRow("M3U 播放列表", m3u, "export_m3u_enabled", "/iptv.m3u",
     "EXTM3U 完整版：每频道全部源各一条（当前源在前），地址为网关等价出口（组播 rtp→/rtp/、http/rtsp→引擎代理）；含 分组 / tvg-id / 本地台标，文件头 url-tvg→/epg.xml；别名 /iptv.m3u8；?simple=1 简版、?name=indexed 给同名源加序号",
-    "开关即时生效并持久化（settings 表，缺省开）"));
+    "开关即时生效并持久化（settings 表，缺省开）",
+    ifBtn("view", ifUrl("/iptv.m3u"), "预览原始列表")));
   out.push(ifToggleRow("JSON 频道列表", json, "export_json_enabled", "/iptv.json",
-    "TVBox/影视类壳订阅：name / url（当前源）/ logo / group / tvg / sources[]（全部源）", "开关即时生效并持久化（settings 表，缺省开）"));
+    "TVBox/影视类壳订阅：name / url（当前源）/ logo / group / tvg / sources[]（全部源）", "开关即时生效并持久化（settings 表，缺省开）",
+    ifBtn("view", ifUrl("/iptv.json"), "预览原始 JSON")));
   out.push("</tbody></table>");
   out.push('<p class="note" style="padding:10px 16px 14px">生成地址以打开本页的主机为前缀；如需对外域名，可用 ' +
     ifEsc("?base=http://公网域名:端口") + " 覆盖。播放列表引用本页主机的 /epg.xml 与 /logos/。</p></div>");
@@ -186,6 +188,7 @@ function ifBindActions(root) {
     var url = el.getAttribute("data-url");
     if (act === "copy") ifCopyText(url);
     else if (act === "open") window.open(url, "_blank");
+    else if (act === "view") ifPreviewRaw(url);
   });
 }
 function ifBindToggles(root) {
@@ -215,3 +218,63 @@ function ifBindToggles(root) {
     });
   });
 }
+
+// ---------- Raw text preview (对外接口 → 预览原始列表 / IPTV 接口 → 预览抓取) ----------
+// Shows the untouched M3U / JSON / capture text in a modal so it can be read,
+// copied and downloaded verbatim — this is what players actually consume.
+function ifPreviewRaw(url) {
+  ifToast("读取原始内容…", true);
+  fetch(url, { cache: "no-store" })
+    .then(function (r) {
+      if (!r.ok) throw new Error("HTTP " + r.status);
+      return r.text();
+    })
+    .then(function (t) {
+      var name = url.split("/").pop().replace(/[?#].*$/, "") || "preview.txt";
+      window.omniRawPreview("原始内容预览 · " + name, t, name);
+    })
+    .catch(function (e) { ifToast("读取失败：" + e.message, false); });
+}
+
+(function () {
+  var modal = document.getElementById("rawModal");
+  if (!modal) return;
+  var ta = document.getElementById("rawText");
+  var head = document.getElementById("rawTitle");
+  var hint = document.getElementById("rawHint");
+  var dlName = "preview.txt";
+  function close() { modal.style.display = "none"; }
+  function download() {
+    var blob = new Blob([ta.value], { type: "text/plain;charset=utf-8" });
+    var a = document.createElement("a");
+    a.href = URL.createObjectURL(blob);
+    a.download = dlName;
+    document.body.appendChild(a);
+    a.click();
+    document.body.removeChild(a);
+    setTimeout(function () { URL.revokeObjectURL(a.href); }, 5000);
+  }
+  document.getElementById("rawClose").addEventListener("click", close);
+  document.getElementById("rawDownload").addEventListener("click", download);
+  document.getElementById("rawCopy").addEventListener("click", function () {
+    if (navigator.clipboard && navigator.clipboard.writeText) {
+      navigator.clipboard.writeText(ta.value).then(
+        function () { ifToast("已复制全文（" + ta.value.length + " 字符）", true); },
+        function () { ta.select(); document.execCommand("copy"); }
+      );
+    } else {
+      ta.select();
+      document.execCommand("copy");
+      ifToast("已复制全文（" + ta.value.length + " 字符）", true);
+    }
+  });
+  modal.addEventListener("click", function (ev) { if (ev.target === modal) close(); });
+  window.omniRawPreview = function (title, text, name) {
+    var label = head.firstChild;
+    if (label) label.nodeValue = (title || "原始内容预览") + " ";
+    hint.textContent = (text || "").split(/\r?\n/).length + " 行 · " + (text || "").length + " 字符";
+    ta.value = text || "";
+    dlName = name || "preview.txt";
+    modal.style.display = "flex";
+  };
+})();

@@ -4199,7 +4199,25 @@ R24 删产物**先整份校验再动手**（过去"删掉前两个再报 400"，
 - [x] 6. [verify-ui] `.tmp/make-console-preview.mjs` 生成静态快照，headless Edge 截图确认表单布局（`.tmp/ui-preview/shot-iptv2.png`），`node --check` 通过。
 - [x] 7. [gate] WSL 门禁代理 `check` 通过（秒级、无新增依赖）；`test` **101 passed / 0 failed**（含新增 crypto/handshake/logo 单测）。
 - [x] 8. [build+deploy] 代理出 amd64 产物 → 路由器换二进制 → 用真实账号/密码/MAC 跑 `/auth-test`（拿到 181 频道、rtsp 源为 `183.59.168.166`）→ `preview`/`apply` 验证频道库（152 频道、EPG 100% 覆盖）与 M3U。
-- [ ] 9. [docs+push] `开发参考.md` API 表补 `/api/iptv/interfaces*` 与 `{key}` 台标占位符；`文档更新日志.md`、`经验与教训.md`、`任务台账.md`；英文 commit + push（门禁 + 实体机验收）→ 回填 hash 与 CI。
-- [ ] 10. [report] 向用户汇报：文案重写点、鉴权链路、实机验证数据、后续注意（token 24 h 刷新）。
+- [x] 9. [docs+push] `开发参考.md` API 表补 `/api/iptv/interfaces*` 与 `{key}` 台标占位符；`文档更新日志.md`、`经验与教训.md`、`任务台账.md`；英文 commit + push（门禁 + 实体机验收）→ 回填 hash 与 CI。
+- [x] 10. [report] 向用户汇报：文案重写点、鉴权链路、实机验证数据、后续注意（token 24 h 刷新）。
+
+## Review
+- 2026-12-11 02:05: `a18854d` 去掉 `regex` 依赖（musl 12,873,384 → 11,300,488 B 回到预算内），并修台标 `IPTV` 大写前缀（ok 131 → 135/152）；实机复验 auth-test 181 频道 / apply 152 频道（357 源）/ EPG 152/152，`/iptv.m3u` 1,074 行（tvg-id 对齐平台 EPG、单播带 catchup-source），组播 200（1 MB/292 ms）与回看 200（79 ms）；文档 4 处补齐，门禁全绿（test 102 passed）后实体机验收 + 推送（`d796397..bdce57e`），CI run `48612921181` 两 job 全绿。
+
+
+# 2026-12-11 抓取标签 + 对外 M3U 规范化（IPTV-M3U-V5）
+
+背景：用户 m05044/m05114 指出：①抓取后 `/iptv.m3u` 的央视没有按台号排列；②抓取输出没有 `$组播-HD-50fps` / `$单播-HD-50fps` 质量标签；③每次重抓会追加新的单播（旧单播鉴权失效仍滞留，实测 152 频道却有 357 条条目）；④对外 M3U 要按桌面 `广东电信IPTV_OmniIPTV.m3u` 的格式生成：EPG 用本机 `/epg.xml`、台标走引擎 `/logos` 托管、URL 尾带质量标签；并要求「单播替换全部、组播替换全部」。
+
+## 任务清单
+
+- [x] 1. [web_api/playlist_export.rs] 导出排序：组序（央视→卫视→广东本地→其他→4K频道）+ 央视按 CCTV 数字序（5+ 紧跟 5），并给源行追加 `$<标签>`；EPG 头保持本机 `/epg.xml`。
+- [x] 2. [web_api/iptv_interface.rs] 抓取解析补 `IsHDChannel`/4K 判定 → 生成源标签（模式+质量+帧率，模板可配，默认 `{mode}-{quality}-{fps}fps`）；EXTINF 写入 `tag=` 属性供导入落库。
+- [x] 3. [web_api/handlers.rs] `run_m3u_import` 增加 `replace_domain` 模式：命中频道的本接口域旧源先全部删除再写入（单播+组播都替换），手工导入路径不启用。
+- [x] 4. [db+UI] `iptv_interfaces` 加 `label_template/fps_hd/fps_sd/replace_sources` 列（幂等 ALTER）；设置页 IPTV 子 Tab 加标签模板、帧率、替换开关，`11_iptv.js` 读写。
+- [x] 5. [tests] 排序/标签/替换的单测；`cargo check` + `cargo test` 经 WSL 门禁代理通过（check 0 错；test 105 passed / 0 failed）。
+- [x] 6. [deploy+verify] 出 amd64 产物（5,372,858 B）→ 部署 192.168.88.254（pid 22742，md5 20f3a2fd…）→ PATCH 接口 3 补 `fcc_server=183.59.168.166:8027` → 重抓 `apply=1&replace=1`（181 频道 / updated 152 / replaced_domain `iptv-3`）。实测 `/iptv.m3u` 357 行 EXTINF / 357 URL（152 频道：176 组播 + 181 单播，5 个频道无组播源）：组播 176 行全带 `?fcc=`、357 行全带 `$组播|单播-HD|SD-50|25fps`、178 行带 `catchup-days="7"`、表头 EPG 指向 `http://192.168.88.254:8089/epg.xml`、CCTV 顺序正确；旧格式残留 0（标签已统一）。**播放器兼容实测**：从导出文件原样取行请求——组播（带 `$组播-HD-50fps`）200 / 单播（带 `$单播-HD-50fps`）200；修复前带标签一律 400。EPG `with_epg=152/152`；台标 `/logos/cctv-1综合.png` 200（76,351 B），注册表 135/152 ok、17 个为图标库缺名（PPTV/百视通/爱* 等）。
+- [ ] 7. [docs+push] `开发参考.md`、`文档更新日志.md`、`经验与教训.md`、`任务台账.md`；英文 commit → 门禁 + 实体机验收 → push → CI 结论 → 汇报。
 
 ## Review

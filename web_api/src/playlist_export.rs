@@ -42,6 +42,10 @@ use crate::state::{
 #[derive(Debug, Clone)]
 struct OutSource {
     url: String,
+    /// `$`-suffix the export appends to the URL line (`组播-HD-50fps`,
+    /// `单播-UHD-50fps`, …). Written by the IPTV-interface capture; absent on
+    /// manually imported sources, which therefore keep a bare URL.
+    tag: Option<String>,
     catchup: Option<String>,
     catchup_source: Option<String>,
     catchup_days: Option<u32>,
@@ -91,6 +95,17 @@ fn raw_sources(sources_json: &str) -> Vec<OutSource> {
             };
             seen.push(OutSource {
                 url: u.to_string(),
+                // The capture stores the quality tag under `extra.tag` (it
+                // travels as a `tag=` EXTINF attribute through the importer);
+                // accept a flat `tag` too so hand-written sources keep working.
+                tag: item
+                    .get("extra")
+                    .and_then(|e| e.get("tag"))
+                    .and_then(|v| v.as_str())
+                    .or_else(|| item.get("tag").and_then(|v| v.as_str()))
+                    .map(str::trim)
+                    .filter(|v| !v.is_empty())
+                    .map(str::to_string),
                 catchup: text("catchup"),
                 catchup_source: text("catchup_source"),
                 catchup_days: item
@@ -142,6 +157,58 @@ fn out_logo(
     Some(t.to_string())
 }
 
+/// Group priority of the canonical playlist order. Mirrors the operator
+/// reference list: 央视 → 卫视 → 广东本地 → 其他 → 4K频道 (4K last so the UHD
+/// block stays at the bottom for players that show groups in file order).
+fn group_rank(group: Option<&str>) -> u8 {
+    match group.unwrap_or("").trim() {
+        "央视" => 0,
+        "卫视" => 1,
+        "广东本地" => 2,
+        "4K频道" => 4,
+        _ => 3,
+    }
+}
+
+/// `(channel number, sub order)` of a `CCTV-N` name: `CCTV-5` → `(5, 0)`,
+/// `CCTV-5+` → `(5, 1)`, `CCTV-4K` → `(4, 2)`; `None` for non-CCTV names.
+/// The suffix after the digits is ignored, so `CCTV-4中文国际欧洲` sorts as 4.
+fn cctv_key(name: &str) -> Option<(u32, u8)> {
+    let rest = name.trim().strip_prefix("CCTV-")?;
+    let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
+    if digits.is_empty() {
+        return None;
+    }
+    let num: u32 = digits.parse().ok()?;
+    let tail = rest[digits.len()..].trim();
+    let sub = if tail.starts_with('+') {
+        1
+    } else if tail.starts_with(['K', 'k']) {
+        2
+    } else {
+        0
+    };
+    Some((num, sub))
+}
+
+/// Canonical playlist order: group rank first, then the CCTV channel number,
+/// then the stored channel number (first-seen order, which keeps the operator's
+/// ordering inside every other group stable).
+fn sort_channels(channels: &mut [OutChannel]) {
+    channels.sort_by(|a, b| {
+        group_rank(a.group.as_deref())
+            .cmp(&group_rank(b.group.as_deref()))
+            .then_with(|| match (cctv_key(&a.name), cctv_key(&b.name)) {
+                (Some(x), Some(y)) => x.cmp(&y),
+                (Some(_), None) => std::cmp::Ordering::Less,
+                (None, Some(_)) => std::cmp::Ordering::Greater,
+                (None, None) => a.number.cmp(&b.number),
+            })
+            .then_with(|| a.number.cmp(&b.number))
+            .then_with(|| a.name.cmp(&b.name))
+    });
+}
+
 /// Load all logical channels (number order) with at least one source URL.
 async fn load_channels(state: &AppState) -> Vec<OutChannel> {
     let mode_local = state.epg_runtime_cfg().logo.mode == "local";
@@ -174,7 +241,7 @@ async fn load_channels(state: &AppState) -> Vec<OutChannel> {
         }
     };
 
-    rows.into_iter()
+    let mut channels: Vec<OutChannel> = rows.into_iter()
         .filter_map(
             |(number, name, group, logo, tvg, sources, active, reg_status, reg_key, reg_src)| {
                 let mut urls = raw_sources(&sources);
@@ -208,7 +275,9 @@ async fn load_channels(state: &AppState) -> Vec<OutChannel> {
                 })
             },
         )
-        .collect()
+        .collect();
+    sort_channels(&mut channels);
+    channels
 }
 
 /// Base URL for absolute links: `?base=` wins, else the request Host header,
@@ -559,6 +628,16 @@ fn catchup_out(src: &OutSource, base: &str) -> Option<(String, String, Option<u3
     catchup_out_cfg(src, base, &CatchupCfg::off())
 }
 
+/// Append the quality tag (`$组播-HD-50fps`) to an exported URL line. The tag is
+/// player-side metadata only — every player strips everything after `$` — so a
+/// bare URL never carries it into the engine's own request path.
+fn url_with_tag(url: &str, tag: Option<&str>) -> String {
+    match tag.map(str::trim).filter(|t| !t.is_empty()) {
+        Some(t) => format!("{}${}", url, t),
+        None => url.to_string(),
+    }
+}
+
 /// One playlist entry label; with `indexed` a per-source suffix is appended so
 /// players can tell duplicated channel names apart.
 fn entry_name(name: &str, indexed: bool, pos: usize) -> String {
@@ -624,7 +703,7 @@ async fn build_m3u(
             };
             let entry = M3uEntry {
                 name: entry_name(&c.name, indexed, i),
-                url: engine_url(&src.url, &base),
+                url: url_with_tag(&engine_url(&src.url, &base), src.tag.as_deref()),
                 logo: c.logo.as_deref().map(|l| abs_url(&base, l)),
                 group: c.group.clone(),
                 tvg_id: Some(c.tvg.clone().unwrap_or_else(|| c.number.to_string())),
@@ -719,11 +798,85 @@ pub async fn export_json(
 #[cfg(test)]
 mod tests {
     use super::{
-        catchup_out, catchup_out_cfg, engine_catchup_url, engine_url, is_unicast_url,
-        raw_sources, source_exports_catchup, synth_catchup_segment, CatchupCfg, OutSource,
+        cctv_key, catchup_out, catchup_out_cfg, engine_catchup_url, engine_url, group_rank,
+        is_unicast_url, raw_sources, sort_channels, source_exports_catchup, synth_catchup_segment,
+        url_with_tag, CatchupCfg, OutChannel, OutSource,
     };
 
     const BASE: &str = "http://192.168.1.1:8080";
+
+    fn ch(name: &str, group: &str, number: i64) -> OutChannel {
+        OutChannel {
+            number,
+            name: name.to_string(),
+            group: Some(group.to_string()),
+            logo: None,
+            tvg: None,
+            sources: vec![OutSource {
+                url: "rtp://239.1.1.1:1234".to_string(),
+                tag: None,
+                catchup: None,
+                catchup_source: None,
+                catchup_days: None,
+            }],
+        }
+    }
+
+    /// Exported order: group rank first (央视 → 卫视 → 广东本地 → 其他 → 4K频道),
+    /// then the CCTV channel number inside 央视, then the stored number.
+    #[test]
+    fn channels_sort_by_group_then_cctv_number() {
+        let mut list = vec![
+            ch("CCTV-13新闻", "央视", 4),
+            ch("4K测试频道", "4K频道", 1),
+            ch("广东卫视", "广东本地", 2),
+            ch("CCTV-1综合", "央视", 9),
+            ch("湖南卫视", "卫视", 3),
+            ch("CCTV-5+体育", "央视", 7),
+            ch("CCTV-5体育", "央视", 8),
+            ch("其他频道", "其他", 5),
+        ];
+        sort_channels(&mut list);
+        let order: Vec<&str> = list.iter().map(|c| c.name.as_str()).collect();
+        assert_eq!(
+            order,
+            vec![
+                "CCTV-1综合",
+                "CCTV-5体育",
+                "CCTV-5+体育",
+                "CCTV-13新闻",
+                "湖南卫视",
+                "广东卫视",
+                "其他频道",
+                "4K测试频道",
+            ]
+        );
+        assert_eq!(group_rank(Some("央视")), 0);
+        assert!(group_rank(Some("4K频道")) > group_rank(Some("其他")));
+        assert_eq!(cctv_key("CCTV-5+体育"), Some((5, 1)));
+        assert_eq!(cctv_key("CCTV-4K超高清"), Some((4, 2)));
+        assert_eq!(cctv_key("CCTV-4中文国际欧洲"), Some((4, 0)));
+        assert_eq!(cctv_key("广东卫视"), None);
+    }
+
+    /// The quality tag rides on the URL line only (`$组播-HD-50fps`), never in
+    /// the engine URL itself.
+    #[test]
+    fn quality_tag_is_appended_to_url_line() {
+        assert_eq!(
+            url_with_tag("http://h/rtp/239.1.1.1:1234", Some("组播-HD-50fps")),
+            "http://h/rtp/239.1.1.1:1234$组播-HD-50fps"
+        );
+        assert_eq!(url_with_tag("http://h/a", None), "http://h/a");
+        assert_eq!(url_with_tag("http://h/a", Some("   ")), "http://h/a");
+
+        let srcs = raw_sources(
+            r#"[{"url":"rtp://239.1.1.1:1234","extra":{"tag":"组播-HD-50fps"}},
+                {"url":"rtsp://h/x","tag":"单播-UHD-50fps"}]"#,
+        );
+        assert_eq!(srcs[0].tag.as_deref(), Some("组播-HD-50fps"));
+        assert_eq!(srcs[1].tag.as_deref(), Some("单播-UHD-50fps"));
+    }
 
     /// The stored `sources[]` JSON is the contract between the importer and the
     /// exporter: catch-up metadata must survive the read back, and a row without
@@ -794,6 +947,7 @@ mod tests {
     fn parameter_only_template_is_marked_append() {
         let src = OutSource {
             url: "http://10.0.0.5:8080/ch".into(),
+            tag: None,
             catchup: Some("default".into()),
             catchup_source: Some("?playseek=${(b)yyyyMMddHHmmss}-${(e)yyyyMMddHHmmss}".into()),
             catchup_days: None,
@@ -828,6 +982,7 @@ mod tests {
         };
         let multicast = OutSource {
             url: "rtp://239.76.253.150:9000".into(),
+            tag: None,
             catchup: None,
             catchup_source: None,
             catchup_days: None,
@@ -837,6 +992,7 @@ mod tests {
 
         let unicast = OutSource {
             url: "http://10.0.0.5:8080/ch".into(),
+            tag: None,
             catchup: None,
             catchup_source: None,
             catchup_days: None,
@@ -912,6 +1068,7 @@ mod tests {
     fn catchup_is_unicast_only() {
         let unicast = OutSource {
             url: "http://10.0.0.5:8080/ch".into(),
+            tag: None,
             catchup: Some("default".into()),
             catchup_source: Some("http://10.0.0.5:8080/ch?playseek=${(b)YmdHMS}".into()),
             catchup_days: Some(7),
@@ -933,6 +1090,7 @@ mod tests {
         // A unicast source without a template stays untagged too.
         let no_template = OutSource {
             url: "http://10.0.0.5:8080/ch".into(),
+            tag: None,
             catchup: None,
             catchup_source: None,
             catchup_days: None,

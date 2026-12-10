@@ -114,6 +114,7 @@
   <section class="panel">
     <h2>播放客户端订阅 <span class="count" id="subCount"></span>
       <span class="right">容量: <span id="capTxt">-</span></span></h2>
+    <div class="subhead">组播订阅 <span class="sub-note">组播频道播放会话（同一频道多人观看算一条）</span></div>
     <div class="tblwrap" id="chTblWrap">
       <table>
         <thead>
@@ -136,11 +137,9 @@
       <span>无源目标拒绝: <b id="cReject">0</b></span>
       <span>运行时长: <b id="cUptime">-</b></span>
     </div>
-  </section>
 
-  <section class="panel">
-    <h2>单播 / 回看会话 <span class="count" id="uniCount"></span>
-      <span class="right">HTTP / HLS / RTSP 代理</span></h2>
+    <div class="subhead sep">单播 / 回看会话 <span class="count" id="uniCount"></span>
+      <span class="sub-note">HTTP / HLS / RTSP 代理：播放单播源或回看时在此出现</span></div>
     <div class="tblwrap" id="uniTblWrap">
       <table>
         <thead>

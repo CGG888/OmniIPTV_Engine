@@ -417,6 +417,10 @@ pub async fn run_migrations(pool: &Pool<Sqlite>) -> Result<(), sqlx::Error> {
             logo_template TEXT NOT NULL DEFAULT '',
             catchup_template TEXT NOT NULL DEFAULT '',
             fcc_server TEXT NOT NULL DEFAULT '',
+            label_template TEXT NOT NULL DEFAULT '{mode}-{quality}-{fps}fps',
+            fps_hd INTEGER NOT NULL DEFAULT 50,
+            fps_sd INTEGER NOT NULL DEFAULT 25,
+            replace_sources INTEGER NOT NULL DEFAULT 1,
             auth_mode TEXT NOT NULL DEFAULT 'simple',
             account TEXT NOT NULL DEFAULT '',
             password TEXT NOT NULL DEFAULT '',
@@ -445,6 +449,13 @@ pub async fn run_migrations(pool: &Pool<Sqlite>) -> Result<(), sqlx::Error> {
         ("stb_mac", "TEXT NOT NULL DEFAULT ''"),
         ("eds_url", "TEXT NOT NULL DEFAULT ''"),
         ("bind_interface", "TEXT NOT NULL DEFAULT ''"),
+        (
+            "label_template",
+            "TEXT NOT NULL DEFAULT '{mode}-{quality}-{fps}fps'",
+        ),
+        ("fps_hd", "INTEGER NOT NULL DEFAULT 50"),
+        ("fps_sd", "INTEGER NOT NULL DEFAULT 25"),
+        ("replace_sources", "INTEGER NOT NULL DEFAULT 1"),
     ] {
         let exists: i64 = sqlx::query_scalar(
             "SELECT COUNT(*) FROM pragma_table_info('iptv_interfaces') WHERE name = ?",

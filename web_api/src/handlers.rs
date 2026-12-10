@@ -1184,6 +1184,24 @@ pub async fn stream_channel(
     }
 }
 
+/// Strip the quality tag some playlists append to the URL line.
+///
+/// The standard convention for "list with quality labels" is
+/// `http://engine/rtp/239.77.0.86:5146$组播-HD-50fps`: the `$…` tail is a
+/// display hint meant for the player, not part of the URL. Players that do not
+/// know the convention send it verbatim (it lands in the path or the query), so
+/// every inbound proxy route strips it before parsing — otherwise any exported
+/// `/iptv.m3u` is unplayable in those players (they see HTTP 400).
+///
+/// A `$` followed by a `/` is left alone: that pattern is a legitimate path
+/// character, not a tag.
+fn strip_quality_suffix(value: &str) -> &str {
+    match value.rfind('$') {
+        Some(pos) if !value[pos + 1..].contains('/') => &value[..pos],
+        _ => value,
+    }
+}
+
 /// GET /rtp/*addr - Direct RTP proxy fallback for requests the front server
 /// could not classify (absolute-form or otherwise exotic request lines that
 /// still reach axum). Streams through the shared front ChannelRegistry so the
@@ -1195,7 +1213,8 @@ pub async fn rtp_proxy_fallback(
     State(state): State<Arc<AppState>>,
     Path(addr): Path<String>,
 ) -> Result<axum::response::Response, ApiResponse<Value>> {
-    // Parse addr like "239.77.0.119:5146"
+    // Parse addr like "239.77.0.119:5146" (a `$quality-tag` tail may be present).
+    let addr = strip_quality_suffix(&addr);
     let (ip_str, port_str) = addr
         .split_once(':')
         .ok_or_else(|| ApiResponse::<Value>::error_with_status(StatusCode::BAD_REQUEST, "Invalid format, use IP:PORT"))?;
@@ -1413,7 +1432,13 @@ pub async fn rtsp_proxy(
     RawQuery(raw_query): RawQuery,
     headers: HeaderMap,
 ) -> Result<axum::response::Response, ApiResponse<Value>> {
-    // Parse RTSP address: "host:port[/path]".
+    // Parse RTSP address: "host:port[/path]". A `$quality-tag` tail from an
+    // exported playlist may sit in the path or the query; drop it first.
+    let addr = strip_quality_suffix(&addr).to_string();
+    let raw_query = raw_query
+        .as_deref()
+        .map(strip_quality_suffix)
+        .map(str::to_string);
     let (host_port, rtsp_path) = if let Some(pos) = addr.find('/') {
         (&addr[..pos], Some(&addr[pos + 1..]))
     } else {
@@ -1878,7 +1903,13 @@ pub async fn http_proxy(
     RawQuery(raw_query): RawQuery,
     headers: HeaderMap,
 ) -> Result<axum::response::Response, ApiResponse<Value>> {
-    // Parse HTTP address: "host:port[/path]" (port defaults to 80).
+    // Parse HTTP address: "host:port[/path]" (port defaults to 80). A
+    // `$quality-tag` tail from an exported playlist may sit in path or query.
+    let addr = strip_quality_suffix(&addr).to_string();
+    let raw_query = raw_query
+        .as_deref()
+        .map(strip_quality_suffix)
+        .map(str::to_string);
     let (host_port, http_path) = if let Some(pos) = addr.find('/') {
         (&addr[..pos], Some(&addr[pos + 1..]))
     } else {
@@ -2450,6 +2481,7 @@ pub async fn import_m3u(
         parsed,
         import_domain.as_deref(),
         state.app_settings.is_import_group_enabled(),
+        false,
     )
     .await
     {
@@ -2495,6 +2527,7 @@ pub async fn import_m3u_from_url(
         parsed,
         import_domain.as_deref(),
         state.app_settings.is_import_group_enabled(),
+        false,
     )
     .await
     {
@@ -2685,6 +2718,7 @@ pub(crate) async fn run_m3u_import(
     entries: Vec<ParsedM3uEntry>,
     domain: Option<&str>,
     grouping: bool,
+    replace_domain: bool,
 ) -> Result<Value, String> {
     // Operator/domain label applied to every source this import adds (M3 #34).
     // Empty = the default domain → byte-identical behaviour to before.
@@ -2780,8 +2814,15 @@ pub(crate) async fn run_m3u_import(
         .iter()
         .map(|(n, _, _, _, src, act)| (*n, (src.clone(), *act)))
         .collect();
-
-    let max_existing = rows.iter().map(|(n, _, _, _, _, _)| *n).max().unwrap_or(0);
+    // Replace-sources mode ('IPTV 接口' capture with replace_sources): every
+    // channel this playlist matches gets its previous source list dropped and
+    // rebuilt from the capture, so expiring unicast ccountinfo URLs, moved
+    // multicast addresses and duplicate spellings are refreshed in place instead
+    // of piling up. Channels absent from the playlist keep their sources (a
+    // capture never deletes channels implicitly - deletion stays an explicit
+    // console action).
+    let mut emptied: Vec<i64> = Vec::new();
+    let existing_by_number: HashMap<i64, (String, i64)> = existing_by_number;    let max_existing = rows.iter().map(|(n, _, _, _, _, _)| *n).max().unwrap_or(0);
     let mut next_new: i64 = max_existing + 1;
 
     // Plan per aggregate channel: (primary number, url-set index, is_new).
@@ -2794,13 +2835,15 @@ pub(crate) async fn run_m3u_import(
     for (i, key) in keys.iter().enumerate() {
         let mut candidates: Vec<i64> = rows
             .iter()
-            .filter(|(_, name, epg, import_key, _, _)| match import_key {
-                Some(k) => *k == *key,
-                None => {
-                    epg.as_deref().map(|e| e.trim().to_lowercase())
+            .filter(|(_, name, epg, import_key, _, _)| {
+                // Import key is the strongest signal, but a channel captured by
+                // the IPTV-interface flow keyed on its EPG id must still find the
+                // row a manual M3U import created (and vice versa): the same
+                // channel must converge instead of being inserted a second time.
+                import_key.as_deref() == Some(key.as_str())
+                    || epg.as_deref().map(|e| e.trim().to_lowercase())
                         == Some(key.to_string())
-                        || name.trim().to_lowercase() == *key
-                }
+                    || name.trim().to_lowercase() == *key
             })
             .map(|(n, _, _, _, _, _)| *n)
             .collect();
@@ -2875,10 +2918,19 @@ pub(crate) async fn run_m3u_import(
                 0,
             )
         } else {
-            let (old_json, old_active) = existing_by_number
-                .get(&number)
-                .cloned()
-                .unwrap_or_else(|| ("[]".to_string(), 0i64));
+            let (old_json, old_active) = if replace_domain {
+                // Replace mode: rebuild this channel's sources from the capture
+                // alone (the old list is dropped), and remember the number so an
+                // all-empty channel is not pruned on the way out - it is listed
+                // by this very playlist.
+                emptied.push(number);
+                ("[]".to_string(), 0i64)
+            } else {
+                existing_by_number
+                    .get(&number)
+                    .cloned()
+                    .unwrap_or_else(|| ("[]".to_string(), 0i64))
+            };
             let mut merged: Vec<Value> =
                 serde_json::from_str(&old_json).unwrap_or_default();
             let mut next_id: u32 = merged
@@ -3016,6 +3068,28 @@ pub(crate) async fn run_m3u_import(
             .execute(&mut *tx)
             .await;
     }
+
+    // Replace mode: drop channels whose sources were all owned by this domain
+    // and that the current capture no longer lists (removed/renamed channels).
+    let mut stale_removed: Vec<i64> = Vec::new();
+    if replace_domain && !emptied.is_empty() {
+        let live: HashSet<i64> = todo.iter().map(|(n, _, _)| *n).collect();
+        for &number in &emptied {
+            if live.contains(&number) {
+                continue;
+            }
+            sqlx::query("DELETE FROM logical_channels WHERE number = ?")
+                .bind(number)
+                .execute(&mut *tx)
+                .await
+                .map_err(|e| format!("Replace remove failed for channel {}: {}", number, e))?;
+            let _ = sqlx::query("DELETE FROM channel_source_status WHERE channel_id = ?")
+                .bind(number)
+                .execute(&mut *tx)
+                .await;
+            stale_removed.push(number);
+        }
+    }
     tx.commit()
         .await
         .map_err(|e| format!("Failed to commit import: {}", e))?;
@@ -3030,6 +3104,9 @@ pub(crate) async fn run_m3u_import(
     crate::logo_download::backfill_after_import(state.clone());
     // Cascade-clean collapsed duplicate copies (aliases/registry/logo files).
     crate::epg_cleanup::purge_channels(&state, &surplus).await;
+    if !stale_removed.is_empty() {
+        crate::epg_cleanup::purge_channels(&state, &stale_removed).await;
+    }
 
     let added = todo.iter().filter(|(_, _, n)| *n).count();
     // Receipt numbers for catch-up: how many channels now advertise an operator
@@ -3068,6 +3145,8 @@ pub(crate) async fn run_m3u_import(
         "multi_source_channels": multi_source,
         "catchup_channels": catchup_channels,
         "extra_attributes": extra_attributes,
+        "replaced_domain": if replace_domain { import_domain.clone() } else { String::new() },
+        "stale_channels_removed": stale_removed.len(),
         "errors": [],
     }))
 }
