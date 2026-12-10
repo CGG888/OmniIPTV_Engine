@@ -369,6 +369,81 @@ pub fn is_catchup(query: &str, cfg: &SeekConfig<'_>) -> bool {
         .any(|p| !p.value.is_empty() && names.iter().any(|n| p.key.eq_ignore_ascii_case(n)))
 }
 
+/// Which kind of replay this request is, for the `/status` label.
+///
+/// `None` = 直播, `Some("timeshift")` = 时移, `Some("catchup")` = 回看.
+///
+/// The operator protocol does not name the two: both are plain unicast URLs
+/// carrying a seek window (`playseek=…`, or ZTE-style `starttime`/`endtime`).
+/// What separates them in practice is *where the window starts*: a 时移 play
+/// chases the live edge, so its window starts **today** (China wall clock),
+/// while 回看 reaches back into previous days. A window that is announced but
+/// cannot be parsed is still labelled 回看 — hiding the badge would claim the
+/// session is live, which is exactly the bug this label exists to fix.
+pub fn replay_kind(query: &str, cfg: &SeekConfig<'_>) -> Option<&'static str> {
+    replay_kind_at(query, cfg, chrono::Utc::now().timestamp())
+}
+
+/// [`replay_kind`] with an explicit clock (tests pin it).
+fn replay_kind_at(query: &str, cfg: &SeekConfig<'_>, now_epoch: i64) -> Option<&'static str> {
+    const CHINA_OFFSET_SECS: i64 = 8 * 3600;
+    let query = query.strip_prefix('?').unwrap_or(query);
+    if query.is_empty() {
+        return None;
+    }
+    let params = split_params(query);
+    let url_name = param_value(&params, "seek_name");
+    let mut names: Vec<&str> = match url_name
+        .as_deref()
+        .or(cfg.name)
+        .map(str::trim)
+        .filter(|n| !n.is_empty())
+    {
+        Some(name) => vec![name],
+        None => DEFAULT_SEEK_NAMES.to_vec(),
+    };
+    if let Some(end) = cfg.end_name.as_deref().map(str::trim).filter(|n| !n.is_empty()) {
+        if !names.iter().any(|n| n.eq_ignore_ascii_case(end)) {
+            names.push(end);
+        }
+    }
+    for extra in CATCHUP_MARKER_NAMES {
+        if !names.iter().any(|n| n.eq_ignore_ascii_case(extra)) {
+            names.push(extra);
+        }
+    }
+    // A parameter that is *present but empty* means "no seek" (`starttime=`), so
+    // it must not turn a live play into a replay; only a non-empty window can.
+    let windows: Vec<&str> = params
+        .iter()
+        .filter(|p| !p.value.is_empty() && names.iter().any(|n| p.key.eq_ignore_ascii_case(n)))
+        .map(|p| p.value.as_str())
+        .collect();
+    if windows.is_empty() {
+        return None;
+    }
+    let begin = windows.iter().find_map(|raw| {
+        let value = percent_decode(raw)?;
+        if value.len() > MAX_VALUE_LEN {
+            return None;
+        }
+        parse_value(&value).map(|v| v.begin)
+    });
+    let Some(begin) = begin else {
+        return Some("catchup");
+    };
+    // Values without a zone marker are wall-clock readings (China), so their
+    // `base` already *is* local time; values carrying a zone are real instants.
+    let begin_local = if begin.shape.carries_zone() {
+        begin.base + CHINA_OFFSET_SECS
+    } else {
+        begin.base
+    };
+    let start_day = begin_local.div_euclid(86_400);
+    let now_day = (now_epoch + CHINA_OFFSET_SECS).div_euclid(86_400);
+    Some(if start_day >= now_day { "timeshift" } else { "catchup" })
+}
+
 /// Locate the catch-up parameter: `(index, name, decoded value)`.
 ///
 /// `playseek` is probed before `tvdr` when no name is configured. Within one
@@ -790,6 +865,40 @@ mod tests {
         assert!(!is_catchup("?zte_offset=30&ispcode=2&starttime=", &cfg()));
         // 直播分片：没有任何时移标记 → 单播直播。
         assert!(!is_catchup("ts_min=1&zduration=7&IASHttpSessionId=RR97&ispcode=2", &cfg()));
+    }
+
+    /// 直播 / 时移 / 回看 三态：窗口起点落在"今天（北京墙钟）"就是追赶直播边沿的
+    /// 时移，更早的日期才是回看。现场两种真实 URL 都覆盖（见 m06094 的日志样本）。
+    #[test]
+    fn replay_kind_separates_timeshift_from_catchup() {
+        // 现场时钟：2026-12-11 03:40 +08:00（epoch）。
+        let now = chrono::NaiveDate::from_ymd_opt(2026, 12, 11)
+            .unwrap()
+            .and_hms_opt(3, 40, 0)
+            .unwrap()
+            .and_utc()
+            .timestamp()
+            - 8 * 3600;
+        // 直播：没有任何时间参数。
+        assert_eq!(replay_kind_at("?ispcode=2&starttime=", &cfg(), now), None);
+        assert_eq!(replay_kind_at("", &cfg(), now), None);
+        // 时移：窗口起点是今天（03:31），终点在未来（04:20）。
+        let timeshift = "playseek=20261211033144-20261211042000";
+        assert_eq!(replay_kind_at(timeshift, &cfg(), now), Some("timeshift"));
+        // 回看：窗口从两天前开始。
+        let catchup = "playseek=20261209030455-20261211032503";
+        assert_eq!(replay_kind_at(catchup, &cfg(), now), Some("catchup"));
+        // ZTE 分片：prog_time 是今天的 → 时移；是前天的 → 回看。
+        assert_eq!(
+            replay_kind_at("?prog_time=20261211034000&ztestarttime=20261211034100", &cfg(), now),
+            Some("timeshift")
+        );
+        assert_eq!(
+            replay_kind_at("?prog_time=20261209034000&ztestarttime=20261209034100", &cfg(), now),
+            Some("catchup")
+        );
+        // 宣布了窗口却解析不出来：仍算回看（不能冒充直播）。
+        assert_eq!(replay_kind_at("?playseek=not-a-time", &cfg(), now), Some("catchup"));
     }
 
     /// A config whose offset makes every rewrite visible in the output.

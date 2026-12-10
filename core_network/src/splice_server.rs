@@ -354,6 +354,31 @@ fn handle_client(
     tunnel_to_backend(client, backend, &head, &peer, !ws_upgrade)
 }
 
+/// Strip the `$quality-tag` tail some playlists append to a media URL
+/// (`/rtp/239.77.0.86:5146$组播-HD-50fps`).
+///
+/// The tag is a display hint for the player (our `/iptv.m3u` writes it and the
+/// desktop reference list does the same). Players that do not understand the
+/// convention send it verbatim, so it lands in the request path — here it used
+/// to be glued to the port, which failed `parse::<u16>()` and answered
+/// `400 Bad Request`, making the exported list unplayable for those players.
+/// Both the literal `$` and a percent-encoded `%24` are accepted; a `$`
+/// followed by a `/` is left alone (legitimate path character, not a tag).
+fn strip_quality_tag(value: &str) -> &str {
+    let literal = value.find('$');
+    let encoded = value.to_ascii_lowercase().find("%24");
+    let cut = match (literal, encoded) {
+        (Some(a), Some(b)) => Some(a.min(b)),
+        (Some(a), None) => Some(a),
+        (None, Some(b)) => Some(b),
+        (None, None) => None,
+    };
+    match cut {
+        Some(pos) if !value[pos + 1..].contains('/') => &value[..pos],
+        _ => value,
+    }
+}
+
 /// Stream `/rtp/<ip:port>` via the per-channel registry: subscribe (reusing
 /// the channel's single IGMP join when others watch it too), write the HTTP
 /// response, then splice the private pipe ->TCP until the client leaves.
@@ -370,7 +395,10 @@ fn handle_rtp_subscribe(
     registry: Arc<ChannelRegistry>,
     policy: Arc<SourcePolicy>,
 ) -> io::Result<()> {
-    // Parse "<ip>:<port>".
+    // Parse "<ip>:<port>". The request may still carry the `$quality-tag` tail
+    // from `/iptv.m3u` (players that do not know the convention send it as-is),
+    // so strip it before the port is parsed — otherwise it fails and we 400.
+    let addr_path = strip_quality_tag(addr_path);
     let (ip_str, port_str) = match addr_path.split_once(':') {
         Some((ip, p)) => (ip, p.split_whitespace().next().unwrap_or(p)),
         None => {
@@ -2268,6 +2296,24 @@ mod tests {
         assert_eq!(parse_fcc(Some("fcc=124.232.149.47:0")), None);
         assert_eq!(parse_fcc(Some("fcc=not-an-ip:15970")), None);
         assert_eq!(parse_fcc(Some("fcc=124.232.149.47:99999")), None);
+    }
+
+    /// `/iptv.m3u` tags every media URL with `$<mode>-<quality>-<fps>fps`, and
+    /// players that do not understand the convention send the tag verbatim, so
+    /// it must not break the address parse (it used to 400 as a bad port).
+    #[test]
+    fn strips_the_quality_tag_from_the_request_path() {
+        assert_eq!(
+            strip_quality_tag("239.77.0.86:5146$组播-HD-50fps"),
+            "239.77.0.86:5146"
+        );
+        assert_eq!(
+            strip_quality_tag("239.77.0.86:5146%24%E7%BB%84%E6%92%AD-HD-50fps"),
+            "239.77.0.86:5146"
+        );
+        // No tag, and a genuine `$` before a slash, are left untouched.
+        assert_eq!(strip_quality_tag("239.77.0.86:5146"), "239.77.0.86:5146");
+        assert_eq!(strip_quality_tag("a$b/c"), "a$b/c");
     }
 
     /// Upstream burst loss must be visible: it is the one defect that shows as

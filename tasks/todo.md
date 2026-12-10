@@ -4221,3 +4221,41 @@ R24 删产物**先整份校验再动手**（过去"删掉前两个再报 400"，
 - [ ] 7. [docs+push] `开发参考.md`、`文档更新日志.md`、`经验与教训.md`、`任务台账.md`；英文 commit → 门禁 + 实体机验收 → push → CI 结论 → 汇报。
 
 ## Review
+
+# 2026-12-11 组播回看标识 + 播放会话表合并（IPTV-M3U-V6）
+
+背景：用户 m06094/m06107 指出「组播条目没有回看标识」——播放器按 EXTINF 读 catchup、同 tvg-id 取第一条，导出组播排在最前会丢回看；且回看链接必须选**效果最好**的单播源。用户 m06184 要求状态页把「组播订阅 / 单播·回看会话」两块显示合并成一张表。
+
+## 任务清单
+
+- [x] 1. [web_api/playlist_export.rs] 新增 `channel_catchup()`：按频道挑**质量最高**的单播源（UHD>HD>SD，平级取存储顺序）作为回看链接，并把 `catchup/catchup-source/catchup-days` 写进该频道**所有**条目（组播行也写）；`export_json` 同步；补 2 条单测（组播行也带、UHD 优先）。
+- [x] 2. [status] 状态页「播放客户端订阅」合并为单表：类型 / 频道·上游 / 状态 / 流格式·请求 / 观看·请求 / 包/秒 / 下行 RX / 上行 TX / 丢弃·空闲 / 存活；`renderChannels` + `renderUnicast` 写同一 `#clientBody`，`finishClients()` 收尾空态/计数/固定行高；`status.js` syntax OK。
+- [x] 3. [gate] WSL 门禁 sync/check/test/build amd64 全绿（`cc0aa60` 基线 + 未提交改动：check 0 错、test 105 passed、amd64 产物 5,374,004 B）。
+- [x] 4. [deploy+verify] 部署 `d7bcb235…`（11,345,544 B，pid 8751）→ 重抓 `apply=1&replace=1`：`/iptv.m3u` 357 条目 = 176 组播 + 181 单播，**351 条带 `catchup-days="7"`**（组播 173/176，剩 3 个频道门户无时移地址故不写）、按 tvg-id 每组 catchup-source 唯一、组播行与单播行完全一致；`CCTV1` 11 条（5 组播 + 6 单播）全部指向同一 HD 单播回看地址（`…/PLTV/88888888/224/3221229774/100001…_0.smil`，"最佳单播"生效）。
+- [ ] 5. [docs+push] 开发参考/更新日志/经验教训/台账 + 英文 commit + 实体机验收 + push + CI 结论。
+- [x] 6. [core_network/splice_server.rs] 发现并修复：`/rtp/<ip:port>$标签`（无 `?fcc` 时标签落在**路径**里）被 front server 当端口解析 → `400 Bad Request`；新增 `strip_quality_tag()`（字面 `$` 与 `%24` 均支持，`$/` 不误伤）+ `handle_rtp_subscribe` 解析前剥离 + 1 条单测。修复后需重新门禁 + 部署 + 复验（plain / tagged / tagged+fcc 均应 200）。
+
+## Review
+
+
+# 2026-12-11 播放会话表三态 + 源序号 + 流格式一致性（IPTV-M3U-V7）
+
+背景：用户 m07186 —— 播放客户端订阅里的组播/单播两行语义不一致：状态列混了会话生命期
+（播放中/排空），没体现 直播/时移/回看；频道/上游没给源序号；流格式没区分 TS-over-RTP、
+RTSP、HTTP 三种链路。要求整表口径统一。
+
+## 任务清单
+
+- [x] 1. [web_api] `seek.rs` 新增 `replay_kind`（回看窗口起点=今天→时移，更早→回看），
+      单测覆盖现场两种真实 playseek 与 ZTE 分片；`handlers.rs` 两个代理共用
+      `replay_session_mode`（live/timeshift/catchup）写进会话。
+- [x] 2. [web_api] `/api/diag` 给单播会话补 `channel {id,name,index}`：按 authority +
+      请求路径把会话匹配回频道源（RTSP 的 `/host/path` 前缀先剥掉，最长路径优先）。
+- [x] 3. [status] 两行统一为「类型 | 频道/上游 | 状态 | 流格式 | 观看/请求 | 包/秒 |
+      下行 RX | 上行 TX | 丢弃/空闲 | 存活」：状态只用 直播/时移/回看（组播=直播），
+      生命期徽标下移到流格式副行；单播流格式 = RTSP/RTP-over-TCP、TS-over-HTTP、
+      HLS（TS-over-HTTP）。
+- [ ] 4. [verify] WSL 门禁 sync→check→test→build，部署路由器，实机 `/status` 截图
+      （组播=直播、单播含源序号/上游、时移与回看可分辨）。
+- [x] 5. [docs] 开发参考（状态页段）、文档更新日志、经验与教训、任务台账、本文件勾选。
+- [ ] 6. [ship] commit → 实体机验收 → push → 向用户汇报。

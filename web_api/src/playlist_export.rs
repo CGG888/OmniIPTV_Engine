@@ -628,6 +628,54 @@ fn catchup_out(src: &OutSource, base: &str) -> Option<(String, String, Option<u3
     catchup_out_cfg(src, base, &CatchupCfg::off())
 }
 
+/// Quality tier of an exported source: 3 = UHD, 2 = HD, 1 = SD, 0 = unknown.
+///
+/// The tag word is written by the IPTV-interface capture (`组播-HD-50fps`), so the
+/// tier is read from it; a source without a tag never outranks a tagged one.
+fn source_quality_rank(src: &OutSource) -> u8 {
+    let tag = src.tag.as_deref().unwrap_or("");
+    let lower = tag.to_ascii_lowercase();
+    if tag.contains("超高清") || lower.contains("uhd") {
+        3
+    } else if tag.contains("高清") || lower.contains("hd") {
+        2
+    } else if tag.contains("标清") || lower.contains("sd") {
+        1
+    } else {
+        0
+    }
+}
+
+/// Catch-up metadata to export for **every entry of one channel**: the channel's
+/// best unicast source supplies the replay URL.
+///
+/// "Best" = highest quality tier ([`source_quality_rank`]); ties keep the stored
+/// source order, i.e. the operator priority the list was imported with. Players
+/// read `catchup*` per EXTINF entry and keep the first entry of a channel, so a
+/// multicast-first list (our ordering) would otherwise lose replay entirely:
+/// writing the same channel-level trio onto all entries keeps it whichever entry
+/// the player picks. The multicast stream itself cannot be time-shifted — only
+/// the replay request resolves to the unicast archive URL.
+pub fn channel_catchup(
+    c: &OutChannel,
+    base: &str,
+    cfg: &CatchupCfg<'_>,
+) -> Option<(String, String, Option<u32>)> {
+    let mut best: Option<(u8, (String, String, Option<u32>))> = None;
+    for src in &c.sources {
+        if !is_unicast_url(&src.url) {
+            continue;
+        }
+        if let Some(out) = catchup_out_cfg(src, base, cfg) {
+            let rank = source_quality_rank(src);
+            if best.as_ref().map(|(r, _)| rank > *r).unwrap_or(true) {
+                best = Some((rank, out));
+            }
+        }
+    }
+    best.map(|(_, out)| out)
+}
+
 /// Append the quality tag (`$组播-HD-50fps`) to an exported URL line. The tag is
 /// player-side metadata only — every player strips everything after `$` — so a
 /// bare URL never carries it into the engine's own request path.
@@ -693,12 +741,15 @@ async fn build_m3u(
         epg_hint, epg_hint
     );
     for c in &channels {
+        // Catch-up travels with the channel, not the individual source: the best
+        // unicast source feeds the replay URL of every entry (multicast included),
+        // so a player that keeps the first entry of a channel still sees replay.
+        let channel_catchup_cfg = channel_catchup(c, &base, &catchup_cfg);
         for (i, src) in c.sources.iter().enumerate() {
-            // Catch-up tags travel with the entry they describe, mapped onto
-            // this engine so the player's replay request goes through us.
-            let (catchup, catchup_source, catchup_days) =
-                match catchup_out_cfg(src, &base, &catchup_cfg) {
-                Some((mode, template, days)) => (Some(mode), Some(template), days),
+            let (catchup, catchup_source, catchup_days) = match &channel_catchup_cfg {
+                Some((mode, template, days)) => {
+                    (Some(mode.clone()), Some(template.clone()), *days)
+                }
                 None => (None, None, None),
             };
             let entry = M3uEntry {
@@ -762,13 +813,9 @@ pub async fn export_json(
             "sources".into(),
             Value::Array(mapped.into_iter().map(Value::String).collect()),
         );
-        // Catch-up of the first source that declares one, under the same rule as
-        // the M3U export (unicast sources only).
-        if let Some((mode, template, days)) = c
-            .sources
-            .iter()
-            .find_map(|s| catchup_out_cfg(s, &base, &catchup_cfg))
-        {
+        // Catch-up of the channel's best unicast source, under the same rule as
+        // the M3U export (the multicast entries advertise it too).
+        if let Some((mode, template, days)) = channel_catchup(c, &base, &catchup_cfg) {
             m.insert("catchup".into(), Value::String(mode));
             m.insert("catchup_source".into(), Value::String(template));
             if let Some(d) = days {
@@ -798,9 +845,9 @@ pub async fn export_json(
 #[cfg(test)]
 mod tests {
     use super::{
-        cctv_key, catchup_out, catchup_out_cfg, engine_catchup_url, engine_url, group_rank,
-        is_unicast_url, raw_sources, sort_channels, source_exports_catchup, synth_catchup_segment,
-        url_with_tag, CatchupCfg, OutChannel, OutSource,
+        cctv_key, catchup_out, catchup_out_cfg, channel_catchup, engine_catchup_url, engine_url,
+        group_rank, is_unicast_url, raw_sources, sort_channels, source_exports_catchup,
+        synth_catchup_segment, url_with_tag, CatchupCfg, OutChannel, OutSource,
     };
 
     const BASE: &str = "http://192.168.1.1:8080";
@@ -1149,5 +1196,96 @@ mod tests {
         assert_eq!(engine_url(already, BASE), already);
         let upstream_proxy = "http://12.12.12.254:8090/rtp/239.76.253.150:9000?fcc=1.2.3.4:9";
         assert_eq!(engine_url(upstream_proxy, BASE), upstream_proxy);
+    }
+
+    fn tagged(url: &str, tag: &str, template: Option<&str>) -> OutSource {
+        OutSource {
+            url: url.to_string(),
+            tag: Some(tag.to_string()),
+            catchup: Some("default".to_string()),
+            catchup_source: template.map(str::to_string),
+            catchup_days: Some(7),
+        }
+    }
+
+    fn channel_with(sources: Vec<OutSource>) -> OutChannel {
+        OutChannel {
+            number: 1,
+            name: "CCTV-1综合".to_string(),
+            group: Some("央视".to_string()),
+            logo: None,
+            tvg: None,
+            sources,
+        }
+    }
+
+    /// A multicast entry cannot be time-shifted, yet it must still advertise the
+    /// channel's replay: players keep the first entry of a channel, and our list
+    /// is multicast-first.
+    #[test]
+    fn channel_catchup_covers_multicast_only_channel_entries() {
+        let c = channel_with(vec![
+            tagged("rtp://239.1.1.1:1234", "组播-HD-50fps", None),
+            tagged(
+                "rtsp://183.59.168.166/PLTV/x.smil",
+                "单播-HD-50fps",
+                Some("rtsp://183.59.168.166/PLTV/x.smil?playseek=${(b)YmdHMS}-${(e)YmdHMS}"),
+            ),
+        ]);
+        let (mode, template, days) =
+            channel_catchup(&c, BASE, &CatchupCfg::off()).expect("channel has replay");
+        assert_eq!(mode, "default");
+        assert!(template.contains("/rtsp/"));
+        assert!(template.contains("playseek=${(b)YmdHMS}-${(e)YmdHMS}"));
+        assert_eq!(days, Some(7));
+
+        // A multicast-only channel has nothing to replay through.
+        let mut live_only = channel_with(vec![tagged("rtp://239.1.1.2:1234", "组播-HD-50fps", None)]);
+        live_only.sources[0].catchup = None;
+        assert!(channel_catchup(&live_only, BASE, &CatchupCfg::off()).is_none());
+    }
+
+    /// The replay URL comes from the best-quality unicast source, not merely the
+    /// first one; equal tiers keep the stored (operator priority) order.
+    #[test]
+    fn channel_catchup_prefers_best_unicast_source() {
+        let c = channel_with(vec![
+            tagged("rtp://239.1.1.1:1234", "组播-HD-50fps", None),
+            tagged(
+                "rtsp://h/sd.smil",
+                "单播-SD-25fps",
+                Some("rtsp://h/sd.smil?playseek=${(b)YmdHMS}-${(e)YmdHMS}"),
+            ),
+            tagged(
+                "rtsp://h/uhd.smil",
+                "单播-UHD-50fps",
+                Some("rtsp://h/uhd.smil?playseek=${(b)YmdHMS}-${(e)YmdHMS}"),
+            ),
+            tagged(
+                "rtsp://h/hd.smil",
+                "单播-HD-50fps",
+                Some("rtsp://h/hd.smil?playseek=${(b)YmdHMS}-${(e)YmdHMS}"),
+            ),
+        ]);
+        let (_, template, _) =
+            channel_catchup(&c, BASE, &CatchupCfg::off()).expect("channel has replay");
+        assert!(template.contains("uhd.smil"), "UHD wins: {template}");
+
+        // Two HD sources: the first stored one (operator order) wins.
+        let c = channel_with(vec![
+            tagged(
+                "rtsp://h/hd-a.smil",
+                "单播-HD-50fps",
+                Some("rtsp://h/hd-a.smil?playseek=${(b)YmdHMS}"),
+            ),
+            tagged(
+                "rtsp://h/hd-b.smil",
+                "单播-HD-50fps",
+                Some("rtsp://h/hd-b.smil?playseek=${(b)YmdHMS}"),
+            ),
+        ]);
+        let (_, template, _) =
+            channel_catchup(&c, BASE, &CatchupCfg::off()).expect("channel has replay");
+        assert!(template.contains("hd-a.smil"), "stored order decides: {template}");
     }
 }

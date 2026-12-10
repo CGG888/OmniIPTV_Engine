@@ -560,6 +560,39 @@ pub(crate) async fn build_diag(state: &Arc<AppState>) -> Value {
         })
         .collect();
 
+    // Unicast rows must name their channel and source ordinal too — the panel
+    // shows `频道 / 源序号` for both kinds. A session knows `host:port` plus the
+    // request path, the registry keeps full source URLs, so both sides are
+    // reduced to `host:port` + path (query and `$quality-tag` dropped) first.
+    let unicast_index: Vec<(String, String, u32, String, u32)> = channel_status
+        .iter()
+        .flat_map(|(c, _)| {
+            c.sources
+                .iter()
+                .enumerate()
+                .filter_map(move |(i, s)| {
+                    let (scheme, rest) = s.url.split_once("://")?;
+                    let default_port = match scheme {
+                        "rtsp" => 554,
+                        "http" => 80,
+                        "https" => 443,
+                        _ => return None,
+                    };
+                    let (authority, path) = match rest.find('/') {
+                        Some(pos) => (&rest[..pos], &rest[pos..]),
+                        None => (rest, "/"),
+                    };
+                    let authority = if authority.contains(':') {
+                        authority.to_string()
+                    } else {
+                        format!("{}:{}", authority, default_port)
+                    };
+                    let path = path.split('?').next().unwrap_or("/").to_string();
+                    Some((authority, path, c.id, c.name.clone(), i as u32 + 1))
+                })
+        })
+        .collect();
+
     let db_open = state.db.size();
     let db_idle = state.db.num_idle();
 
@@ -668,6 +701,18 @@ pub(crate) async fn build_diag(state: &Arc<AppState>) -> Value {
                     if let Some(o) = v.as_object_mut() {
                         o.insert("rx_bps".to_string(), json!(rx_bps));
                         o.insert("tx_bps".to_string(), json!(tx_bps));
+                        // Channel + 1-based source ordinal, same shape as the
+                        // multicast rows (`channel.id/name/index`) so the panel
+                        // renders both kinds identically. `null` = a unicast
+                        // URL that no channel owns (e.g. a hand-typed proxy URL).
+                        o.insert(
+                            "channel".to_string(),
+                            match_unicast_channel(&s, &unicast_index)
+                                .map(|(id, name, index)| {
+                                    json!({ "id": id, "name": name, "index": index })
+                                })
+                                .unwrap_or(Value::Null),
+                        );
                     }
                     v
                 })
@@ -1475,12 +1520,9 @@ pub async fn rtsp_proxy(
         .unwrap_or("")
         .to_string();
     let rtsp_path = format!("/{}/{}", host, path);
-    // RTSP carries catch-up too (`?playseek=…`), so it gets the same 单播/回看 label.
-    let rtsp_mode: &'static str = if crate::seek::is_catchup(&query, &seek_config(&state)) {
-        "catchup"
-    } else {
-        "live"
-    };
+    // RTSP carries catch-up too (`?playseek=…`), so it gets the same
+    // 单播直播 / 时移 / 回看 label as the HTTP proxy.
+    let rtsp_mode: &'static str = replay_session_mode(&query, &seek_config(&state));
     let rtsp_session = state
         .unicast_sessions
         .begin("rtsp", rtsp_mode, &format!("{}:{}", host, port), &rtsp_path, &rtsp_peer);
@@ -1754,6 +1796,55 @@ fn seek_config(state: &AppState) -> seek::SeekConfig<'_> {
     }
 }
 
+/// `/status` label for a proxied unicast session: `live` / `timeshift` / `catchup`.
+///
+/// The three states the panel shows (直播 / 时移 / 回看) must all come from the
+/// same seek judgement the rewriter uses, otherwise a row could say 直播 while
+/// the engine is rewriting its time window.
+fn replay_session_mode(query: &str, cfg: &seek::SeekConfig<'_>) -> &'static str {
+    if !seek::is_catchup(query, cfg) {
+        "live"
+    } else {
+        seek::replay_kind(query, cfg).unwrap_or("catchup")
+    }
+}
+
+/// Match one proxied unicast session back to `(channel id, name, source
+/// ordinal)` using the reduced index built in [`build_diag`].
+///
+/// RTSP sessions record `example_path` as `/host/<operator path>` while HTTP
+/// sessions record just `<operator path>`, so the host prefix is stripped before
+/// comparing. Sources of one channel may nest (an HLS playlist path is a prefix
+/// of its segments, a `…/index.smil` source of a range of segment URLs), so the
+/// **longest** matching path wins.
+fn match_unicast_channel(
+    session: &crate::unicast_sessions::UnicastSession,
+    index: &[(String, String, u32, String, u32)],
+) -> Option<(u32, String, u32)> {
+    let raw = session.example_path.as_str();
+    let host = session.authority.split(':').next().unwrap_or("");
+    let rtsp_prefix = format!("/{}/", host);
+    let path = match raw.strip_prefix(&rtsp_prefix) {
+        Some(rest) => format!("/{}", rest),
+        None => raw.to_string(),
+    };
+    let mut best: Option<&(String, String, u32, String, u32)> = None;
+    for row in index {
+        if row.0 != session.authority {
+            continue;
+        }
+        // Exact path, a playlist that prefixes its segments, or a session path
+        // that is a prefix of the source (truncated request path).
+        let matched = row.1 == path
+            || path.starts_with(row.1.as_str())
+            || row.1.starts_with(path.as_str());
+        if matched && best.map(|b| row.1.len() > b.1.len()).unwrap_or(true) {
+            best = Some(row);
+        }
+    }
+    best.map(|row| (row.2, row.3.clone(), row.4))
+}
+
 /// The query string to put on the upstream URL (leading `?` included, empty
 /// when the caller sent none).
 ///
@@ -1949,12 +2040,8 @@ pub async fn http_proxy(
         "http"
     };
     // 单播直播 vs 回看（时移）：面板必须分得清 —— 判据与 seek 改写同源，见
-    // `seek::is_catchup`。回看的 query 里带 `playseek`/`starttime` 之类的时间参数。
-    let session_mode: &'static str = if crate::seek::is_catchup(&query, &seek_config(&state)) {
-        "catchup"
-    } else {
-        "live"
-    };
+    // `replay_session_mode`（回看的 query 里带 `playseek`/`starttime` 之类的时间参数）。
+    let session_mode: &'static str = replay_session_mode(&query, &seek_config(&state));
     let session = state
         .unicast_sessions
         .begin(session_kind, session_mode, &host_port, &path, &peer);

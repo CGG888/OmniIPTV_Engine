@@ -43,6 +43,10 @@
   var HIST_MAX = 120;
   var lastPollAt = 0;
   var prevDropSum = null;
+  // 合并后的「播放客户端订阅」表：组播行由 renderChannels 写、单播/回看行由
+  // renderUnicast 追加，最后 finishClients 统一收尾（空态/标题/行高）。
+  var lastClientStats = { viewers: 0, activeGroups: 0 };
+  var lastUnicastCount = 0;
 
   function fmtBps(v) {
     v = v || 0;
@@ -190,6 +194,29 @@
     var map = { raw_ts: "Raw TS", rtp: "TS-over-RTP", unknown: "未知" };
     return map[mode] || mode;
   }
+  // 播放状态三态（用户口径 m07186）：直播 / 时移 / 回看。组播永远是直播；单播由
+  // 后端按回看时间窗起点打 `mode`（live / timeshift / catchup），前端只做映射，
+  // 不再把 lifecycle（播放中/排空）混进这一列 —— 那是会话生命期，属于流格式侧的副行。
+  function playState(mode) {
+    var map = {
+      live: ["b-green", "直播"],
+      timeshift: ["b-amber", "时移"],
+      catchup: ["b-blue", "回看"]
+    };
+    var m = map[mode] || map.live;
+    return '<span class="badge ' + m[0] + '">' + m[1] + "</span>";
+  }
+  // 流格式（链路封装）：组播是运营商送到网卡的 TS over RTP；RTSP 桥是引擎自己发
+  // DESCRIBE/SETUP，媒体走 TCP 交织（RTP-over-TCP）；http 直取是 TS-over-HTTP；
+  // HLS 是 HTTP 上的分片播放列表（TS 分片，HLS 只是多一层清单）。
+  function streamFormat(s) {
+    var map = {
+      rtsp: "RTSP / RTP-over-TCP",
+      http: "TS-over-HTTP",
+      hls: "HLS（TS-over-HTTP）"
+    };
+    return map[s.kind] || esc(s.kind || "-");
+  }
   // FCC phase of the client-facing stream: a zap is served from the operator's
   // unicast burst first and switches to multicast when the server says so, so
   // this cell changes while the channel keeps playing.
@@ -292,6 +319,21 @@
       '<span class="badge ' + cls + '">' + txt + num + "</span>";
   }
 
+  // 单播行的"频道 / 上游"：与组播同样先给频道名 + 1-based 源序号（后端按请求
+  // host:port + path 匹配回频道源；未登记时给灰色徽标），再给上游 authority 与
+  // 请求路径。这样两种播放的同一列读法完全一致。
+  function unicastChannelCell(s) {
+    var c = s.channel;
+    var head = c
+      ? '<div style="font-weight:600">' + esc(c.name || ("#" + c.id)) + "</div>" +
+        '<span class="badge b-blue">源' + (c.index != null ? c.index : "?") + "</span>"
+      : '<span class="badge b-gray">未登记频道</span>';
+    return head +
+      '<div class="src-url"><b>' + esc(s.authority || "-") + "</b></div>" +
+      '<div class="src-url">' + esc(s.example_path || "/") + "</div>" +
+      (s.peer ? '<div class="src-url">peer: ' + esc(s.peer) + "</div>" : "");
+  }
+
   // Fixed-height panels: budget VISIBLE_ROWS table rows and scroll the rest
   // inside the wrapper. With `force`, the wrapper height is ALWAYS the 5-row
   // budget (rows < 5 keep the panel height stable, top-aligned); otherwise the
@@ -328,7 +370,7 @@
   }
 
   function renderChannels(list) {
-    var body = $("chanBody");
+    var body = $("clientBody");
     body.innerHTML = "";
     var now = Date.now();
     var newRows = {};
@@ -360,11 +402,14 @@
       row.className = "chan-click";
       var isOpen = !!openKeys[key];
       row.innerHTML =
-        "<td><b>" + esc(ch.multicast_ip) + ":" + ch.port + "</b>" +
-        (ch.interface ? '<div class="src-url">iface: ' + esc(ch.interface) + "</div>" : "") + "</td>" +
-        "<td>" + chanNameCell(ch.channel) + "</td>" +
-        "<td>" + badge(ch.lifecycle) + "</td>" +
-        "<td>" + modeTxt(ch.mode) + (ch.fcc && ch.fcc !== "none" ? "<div>" + fccTxt(ch.fcc) + "</div>" : "") + "</td>" +
+        '<td><span class="badge b-gray">组播</span></td>' +
+        "<td>" + chanNameCell(ch.channel) +
+        '<div class="src-url"><b>' + esc(ch.multicast_ip) + ":" + ch.port + "</b>" +
+        (ch.interface ? " · iface " + esc(ch.interface) : "") + "</div></td>" +
+        "<td>" + playState("live") + "</td>" +
+        "<td>" + modeTxt(ch.mode) +
+        '<div class="src-url">' + badge(ch.lifecycle) +
+        (ch.fcc && ch.fcc !== "none" ? " " + fccTxt(ch.fcc) : "") + "</div></td>" +
         '<td class="num">' + (ch.viewers || 0) + "</td>" +
         '<td class="num">' + (pps ? pps.toFixed(0) : "-") + "</td>" +
         '<td class="num">' + (kbRx ? fmtRate(kbRx) : "-") + "</td>" +
@@ -403,7 +448,8 @@
     });
     if (droppedOpen) persistOpenKeys();
 
-    $("subCount").textContent = "共 " + viewers + " 个播放客户端 / " + activeGroups + " 个活动频道";
+    lastClientStats.viewers = viewers;
+    lastClientStats.activeGroups = activeGroups;
     $("t-sub").querySelector(".val").textContent = viewers;
     $("t-sub").classList.toggle("warn", viewers >= 0 && list.length > 0 && viewers === 0);
   }
@@ -525,8 +571,7 @@
     renderChannels(st.channels || []);
     renderUnicast(st.unicast || []);
     renderSources(d.channels || []);
-    capRows("chTblWrap", true); // 播放客户端订阅：恒按 5 行固定高度
-    capRows("uniTblWrap", true);
+    finishClients();
     capRows("srcTblWrap");
   }
 
@@ -539,51 +584,58 @@
     return v + " B";
   }
   function renderUnicast(list) {
-    var body = $("uniBody");
-    var empty = $("uniEmpty");
-    var wrap = $("uniTblWrap");
-    var cnt = $("uniCount");
-    if (cnt) cnt.textContent = list.length ? "(" + list.length + ")" : "";
-    if (!list.length) {
-      body.innerHTML = "";
+    lastUnicastCount = list.length;
+    if (!list.length) return;
+    var body = $("clientBody");
+    // 单播的两条链路（用户口径）：rtsp（引擎 RTSP 桥）与 http（HLS 清单 / 直取 TS）。
+    var kinds = { hls: "HTTP · HLS", http: "HTTP", rtsp: "RTSP" };
+    list.forEach(function (s) {
+      var kind = '<span class="badge b-gray">单播</span> ' +
+        '<span class="src-url">' + (kinds[s.kind] || esc(s.kind)) + "</span>";
+      var code = s.last_status ? String(s.last_status) : "-";
+      var rxb = s.rx_bytes || 0, txb = s.tx_bytes || 0;
+      // 单播/回看一路既收也发（上游→引擎→播放器），所以收发分两栏：合并成
+      // 一个数就无法和顶部"播放 RX / TX"对上账。
+      var rxRate = s.rx_bps != null
+        ? '<div class="src-url">' + fmtRate((s.rx_bps || 0) * 8 / 1000) + "</div>" : "";
+      var txRate = s.tx_bps != null
+        ? '<div class="src-url">' + fmtRate((s.tx_bps || 0) * 8 / 1000) + "</div>" : "";
+      var row = document.createElement("tr");
+      row.innerHTML =
+        "<td>" + kind + "</td>" +
+        "<td>" + unicastChannelCell(s) + "</td>" +
+        "<td>" + playState(s.mode) + "</td>" +
+        "<td>" + streamFormat(s) +
+        '<div class="src-url">应答 ' + esc(code) + "</div></td>" +
+        '<td class="num">' + (s.requests || 0) + "</td>" +
+        '<td class="num">-</td>' +
+        '<td class="num">' + fmtBytes(rxb) + rxRate + "</td>" +
+        '<td class="num">' + fmtBytes(txb) + txRate + "</td>" +
+        '<td class="num">' + fmtDur(s.idle_secs || 0) + "</td>" +
+        '<td class="num">' + fmtDur(s.age_secs || 0) + "</td>";
+      body.appendChild(row);
+    });
+  }
+
+  // 合并表的收尾：空态、标题计数、5 行固定高度。组播行由 renderChannels 写、
+  // 单播/回看行由 renderUnicast 追加，两者共用同一个 tbody，不再分两块。
+  function finishClients() {
+    var body = $("clientBody");
+    var empty = $("clientEmpty");
+    var wrap = $("clientTblWrap");
+    var rows = body.querySelectorAll("tr:not(.detail-row)");
+    if (rows.length) {
+      empty.style.display = "none";
+      wrap.style.display = "";
+    } else {
       empty.style.display = "";
       wrap.style.display = "none";
-      return;
     }
-    empty.style.display = "none";
-    wrap.style.display = "";
-    var kinds = { hls: "HLS 单播/回看", http: "HTTP 单播", rtsp: "RTSP 桥接" };
-    // 单播直播 vs 回看（时移）：同一条 /http/* 通路两者都走，只有 query 里带
-    // 时间参数（playseek/starttime…）才是回看 —— 后端按同一判据打 `mode` 标记。
-    var modes = {
-      live: '<span class="badge b-green">单播直播</span>',
-      catchup: '<span class="badge b-amber">回看</span>'
-    };
-    body.innerHTML = list
-      .map(function (s) {
-        var up = esc(s.authority) + '<div class="src-url">' + esc(s.group) + "</div>";
-        var sess = esc(s.example_path) +
-          (s.peer ? '<div class="src-url">peer: ' + esc(s.peer) + "</div>" : "");
-        var status = s.last_status ? String(s.last_status) : "-";
-        var rxb = (s.rx_bytes || 0), txb = (s.tx_bytes || 0);
-        // 单播/回看一路既收也发（上游→引擎→播放器），所以收发分两栏：合并成
-        // 一个数就无法和顶部"播放 RX / TX"对上账。
-        var rates = (s.rx_bps != null || s.tx_bps != null)
-          ? '<div class="src-url">' + fmtRate((s.rx_bps || 0) * 8 / 1000) + " / " +
-            fmtRate((s.tx_bps || 0) * 8 / 1000) + "</div>"
-          : "";
-        return (
-          "<tr><td>" + (kinds[s.kind] || esc(s.kind)) + " " +
-          (modes[s.mode] || "") + "</td>" +
-          "<td>" + up + "</td>" +
-          "<td>" + sess + "</td>" +
-          '<td class="num">' + (s.requests || 0) + "</td>" +
-          '<td class="num">' + fmtBytes(rxb) + " / " + fmtBytes(txb) + rates + "</td>" +
-          '<td class="num">' + fmtDur(s.idle_secs || 0) + "</td>" +
-          '<td class="num">' + status + "</td></tr>"
-        );
-      })
-      .join("");
+    var s = lastClientStats;
+    $("subCount").textContent = "共 " + s.viewers + " 个播放客户端 / " +
+      s.activeGroups + " 个活动频道" +
+      (lastUnicastCount ? " · 单播代理 " + lastUnicastCount + " 路" : "");
+    capRows("clientTblWrap", true);
   }
 
   // “断开” a single viewer (one client row inside the expanded detail).
@@ -856,12 +908,12 @@
   }
   // Delegated handler for per-client “断开” buttons inside expanded details
   // (the detail rows are recreated every poll, so we bind once on the tbody).
-  $("chanBody").addEventListener("click", function (ev) {
+  $("clientBody").addEventListener("click", function (ev) {
     var t = ev.target;
-    while (t && t !== $("chanBody") && !(t.classList && t.classList.contains("kickOne"))) {
+    while (t && t !== $("clientBody") && !(t.classList && t.classList.contains("kickOne"))) {
       t = t.parentNode;
     }
-    if (!t || t === $("chanBody")) return;
+    if (!t || t === $("clientBody")) return;
     ev.stopPropagation();
     kickOne(t.getAttribute("data-ip"), t.getAttribute("data-port"),
       t.getAttribute("data-peer"), t);
