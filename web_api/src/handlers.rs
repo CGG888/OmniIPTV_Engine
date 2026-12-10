@@ -2445,7 +2445,14 @@ pub async fn import_m3u(
         return ApiResponse::<Value>::error_with_status(StatusCode::BAD_REQUEST, "No entries found in M3U playlist").into_response();
     }
 
-    match run_m3u_import(&state, parsed, import_domain.as_deref()).await {
+    match run_m3u_import(
+        &state,
+        parsed,
+        import_domain.as_deref(),
+        state.app_settings.is_import_group_enabled(),
+    )
+    .await
+    {
         Ok(v) => ApiResponse::success(v).into_response(),
         Err(e) => ApiResponse::<Value>::error(e).into_response(),
     }
@@ -2483,7 +2490,14 @@ pub async fn import_m3u_from_url(
         return ApiResponse::<Value>::error_with_status(StatusCode::BAD_REQUEST, "No entries found in M3U playlist").into_response();
     }
 
-    match run_m3u_import(&state, parsed, import_domain.as_deref()).await {
+    match run_m3u_import(
+        &state,
+        parsed,
+        import_domain.as_deref(),
+        state.app_settings.is_import_group_enabled(),
+    )
+    .await
+    {
         Ok(v) => ApiResponse::success(v).into_response(),
         Err(e) => ApiResponse::<Value>::error(e).into_response(),
     }
@@ -2664,10 +2678,13 @@ impl SourceMeta {
     }
 }
 
-async fn run_m3u_import(
+/// Shared with `iptv_interface`: both the manual import and a portal capture
+/// converge on this one upsert path.
+pub(crate) async fn run_m3u_import(
     state: &Arc<AppState>,
     entries: Vec<ParsedM3uEntry>,
     domain: Option<&str>,
+    grouping: bool,
 ) -> Result<Value, String> {
     // Operator/domain label applied to every source this import adds (M3 #34).
     // Empty = the default domain → byte-identical behaviour to before.
@@ -2675,7 +2692,9 @@ async fn run_m3u_import(
     use sqlx::Acquire; // for `state.db.begin()`
     use std::collections::{HashMap, HashSet};
 
-    let grouping = state.app_settings.is_import_group_enabled();
+    // `grouping` is a parameter: the interactive import passes the runtime
+    // `import_group_enabled` knob, IPTV interface capture always groups by
+    // identity (one portal channel = one logical channel).
 
     // Group URL lines by channel identity (first-seen order preserved).
     let mut names: Vec<String> = Vec::new();

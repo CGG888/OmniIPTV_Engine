@@ -10,37 +10,68 @@
 //! - Levenshtein distance ≤ 5 for fuzzy matching
 //! - Pre-computed offline calculation for production
 
-use regex::Regex;
 use std::collections::HashMap;
 use tracing::debug;
 
 /// Text normalization rules from documentation
+///
+/// Previously implemented with the `regex` crate, but every rule here is either
+/// a literal substring replacement, a whitespace collapse or a "drop what is
+/// inside a bracket pair" scan — the regex engine cost ~0.3 MB of binary for no
+/// extra expressiveness (and the size budget is tight). The order of the rules
+/// is significant and kept identical.
 pub fn normalize_text(name: &str) -> String {
     let mut result = name.to_string();
 
     // Remove common suffixes (order matters - longer patterns first)
-    let patterns = [
-        (r"高清", ""),
-        (r"超高清", ""),
-        (r"4K", ""),
-        (r"标清", ""),
-        (r"数字", ""),
-        (r"广播", ""),
-        (r"测试版", ""),
-        (r"广播电", ""),
-        (r"\s+", " "),  // Collapse multiple spaces
-        (r"（[^）]*）", ""),  // Chinese parentheses
-        (r"\([^)]*\)", ""),   // Regular parentheses
-        (r"\[[^\]]*\]", ""),  // Brackets
-    ];
-
-    for (pattern, replacement) in patterns {
-        if let Ok(re) = Regex::new(pattern) {
-            result = re.replace_all(&result, replacement).to_string();
-        }
+    for literal in ["高清", "超高清", "4K", "标清", "数字", "广播", "测试版", "广播电"] {
+        result = result.replace(literal, "");
     }
+    // Collapse multiple whitespace into one space (regex `\s+` -> " ").
+    result = collapse_whitespace(&result);
+    // Chinese parentheses, then regular parentheses, then brackets.
+    result = strip_delimited(&result, '（', '）');
+    result = strip_delimited(&result, '(', ')');
+    result = strip_delimited(&result, '[', ']');
 
     result.trim().to_string()
+}
+
+/// Replace every run of whitespace characters with a single ASCII space.
+fn collapse_whitespace(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut in_run = false;
+    for ch in input.chars() {
+        if ch.is_whitespace() {
+            if !in_run {
+                out.push(' ');
+            }
+            in_run = true;
+        } else {
+            out.push(ch);
+            in_run = false;
+        }
+    }
+    out
+}
+
+/// Drop `open ... close` spans (shortest match, like `open[^close]*close`).
+/// An unmatched opener is left untouched.
+fn strip_delimited(input: &str, open: char, close: char) -> String {
+    let chars: Vec<char> = input.chars().collect();
+    let mut out = String::with_capacity(input.len());
+    let mut i = 0;
+    while i < chars.len() {
+        if chars[i] == open {
+            if let Some(rel) = chars[i + 1..].iter().position(|&c| c == close) {
+                i += rel + 2;
+                continue;
+            }
+        }
+        out.push(chars[i]);
+        i += 1;
+    }
+    out
 }
 
 /// Calculate Levenshtein distance

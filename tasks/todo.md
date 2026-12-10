@@ -4185,3 +4185,21 @@ R24 删产物**先整份校验再动手**（过去"删掉前两个再报 400"，
 
 - 2026-12-10 23:32: 三个前端文件改完，独立预览 + headless Edge 截图（桌面/手机）验证通过，待门禁。
 - 2026-12-10 23:37: 门禁全绿 + 实体机验收通过后推送；路由器已换新二进制并实测；CI `48582224580` 全绿，任务完成。
+# 2026-12-11 IPTV 接口运营商 EDS 鉴权抓取（IPTV-EDS）
+
+背景：用户指出设置页「IPTV 接口」表述不可理解、且现有实现只是"直连抓取网页"，与真实取流流程不符：运营商侧必须是 **EDS 重定向 → OAuth authorize(EncryToken) → DES3-ECB authinfo → token 换会话 → getchannellistHWCTC.jsp 拿频道清单（igmp+rtsp 双源）**，才能得到本账号线路的频道参数。要求 Engine 内置复刻该流程（不装软件、不改光猫/宽带），并重写设置页文案与表单。
+
+## 任务清单
+
+- [x] 1. [web_api/auth.rs] 新增 EDS 握手模块：EDS 302 取 EPG 节点 base、`/EPG/oauth/v2/authorize` 取 EncryToken、`md5(pass)[:24]` 派生 key + DES-3/ECB/PKCS#7 authinfo、`/EPG/oauth/v2/token` 换会话（JSESSIONID）、`POST /EPG/jsp/getchannellistHWCTC.jsp` 取清单；`reqwest::ClientBuilder::interface()` 绑定 `pppoe-IPTV`。
+- [x] 2. [web_api/auth.rs] MD5 与 DES-3 改为**仓内纯 Rust 实现**（不新增 crates），用 openssl 生成的已知向量做单测（md5、单 DES、3DES、authinfo 80 字节）。
+- [x] 3. [web_api/iptv_interface.rs] `IptvInterface`/`InterfaceInput`/`Draft` 增加 `auth_mode/account/password/stb_mac/eds_url/bind_interface`；`validate()` 分 `eds|simple`；`capture()` 按模式分流；新增 `POST /api/iptv/interfaces/auth-test`（返回握手轨迹 + 频道数 + 示例）。
+- [x] 4. [db+routes] `iptv_interfaces` DDL 加 6 列 + `pragma_table_info` 幂等 `ALTER TABLE` 迁移；`routes.rs` 挂 auth-test；`lib.rs` 声明 `auth`/`iptv_interface`。
+- [x] 5. [console] 设置页「IPTV 接口」子面板重写：获取方式 `eds|simple`、账号/密码/STB MAC/EDS 地址/绑定网卡、测试鉴权按钮、URL 行按模式启停；`11_iptv.js` 读写新字段 + `authTest()` + 列表展示模式。
+- [x] 6. [verify-ui] `.tmp/make-console-preview.mjs` 生成静态快照，headless Edge 截图确认表单布局（`.tmp/ui-preview/shot-iptv2.png`），`node --check` 通过。
+- [x] 7. [gate] WSL 门禁代理 `check` 通过（秒级、无新增依赖）；`test` **101 passed / 0 failed**（含新增 crypto/handshake/logo 单测）。
+- [x] 8. [build+deploy] 代理出 amd64 产物 → 路由器换二进制 → 用真实账号/密码/MAC 跑 `/auth-test`（拿到 181 频道、rtsp 源为 `183.59.168.166`）→ `preview`/`apply` 验证频道库（152 频道、EPG 100% 覆盖）与 M3U。
+- [ ] 9. [docs+push] `开发参考.md` API 表补 `/api/iptv/interfaces*` 与 `{key}` 台标占位符；`文档更新日志.md`、`经验与教训.md`、`任务台账.md`；英文 commit + push（门禁 + 实体机验收）→ 回填 hash 与 CI。
+- [ ] 10. [report] 向用户汇报：文案重写点、鉴权链路、实机验证数据、后续注意（token 24 h 刷新）。
+
+## Review

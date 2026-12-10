@@ -85,11 +85,11 @@ rust-embed = "8.5"
 # Lazy static
 lazy_static = "1.5"
 
-# Regex
-regex = "1.11"
-
 # Levenshtein distance (for EPG matching)
 levenshtein = "1.0"
+
+# Charset decoding (operator portals are often GBK/GB2312; IPTV interface capture)
+encoding_rs = "0.8"
 
 # HTTP client for M3U import from URL (use rustls to avoid OpenSSL cross-compilation issues)
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }

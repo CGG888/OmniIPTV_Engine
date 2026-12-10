@@ -43,6 +43,8 @@ pub mod seek;
 pub mod admin_token;
 pub mod upstream;
 pub mod unicast_sessions;
+pub mod iptv_interface;
+pub mod auth;
 
 pub use error::{Error, Result};
 pub use state::AppState;

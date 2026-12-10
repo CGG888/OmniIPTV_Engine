@@ -42,6 +42,8 @@ pub const CONSOLE_JS: &str = concat!(
     include_str!("../ui/console/09_epg.js"),
     // 对外接口 pane helpers - same top-level scope, after 09.
     include_str!("../ui/console/10_interfaces.js"),
+    // IPTV interface capture (settings sub-tab) - same top-level scope, after 10.
+    include_str!("../ui/console/11_iptv.js"),
 );
 
 /// Serve one embedded asset (or the assembled console script), or 404 when the

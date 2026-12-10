@@ -1,0 +1,339 @@
+// OmniIPTV Engine console page - assembly fragment (top-level scope, after 10).
+// 11_iptv.js - Settings sub-tab "IPTV 接口": configure operator portal capture
+// endpoints, preview a capture and import the generated M3U into the channel
+// library. The backend merges through the very same path as a manual M3U import,
+// so existing channels keep their manual metadata and out-of-list channels stay.
+
+(function () {
+  "use strict";
+
+  var API = "/api/iptv/interfaces";
+  var items = [];
+  var editingId = 0;
+
+  function el(id) { return document.getElementById(id); }
+
+  function esc(s) {
+    return String(s == null ? "" : s).replace(/[&<>"']/g, function (c) {
+      return { "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c];
+    });
+  }
+
+  function result(ok, msg) {
+    var r = el("iptvResult");
+    if (!r) return;
+    r.className = "result " + (ok ? "ok" : "err");
+    r.textContent = msg;
+  }
+
+  function fmtTime(ms) {
+    if (!ms) return "从未";
+    var d = new Date(Number(ms));
+    if (isNaN(d.getTime())) return "未知";
+    function p(n) { return (n < 10 ? "0" : "") + n; }
+    return d.getFullYear() + "-" + p(d.getMonth() + 1) + "-" + p(d.getDate()) + " " +
+      p(d.getHours()) + ":" + p(d.getMinutes());
+  }
+
+  function blank(v) { return (v == null ? "" : String(v)).trim(); }
+  function num(id, dflt) {
+    var v = parseInt(el(id).value, 10);
+    return isNaN(v) ? dflt : v;
+  }
+
+  function readForm() {
+    return {
+      name: blank(el("iptvName").value),
+      auth_mode: el("iptvAuthMode").value,
+      account: blank(el("iptvAccount").value),
+      password: el("iptvPassword").value,
+      stb_mac: blank(el("iptvStbMac").value),
+      eds_url: blank(el("iptvEdsUrl").value),
+      bind_interface: blank(el("iptvBindInterface").value),
+      url: blank(el("iptvUrl").value),
+      headers: el("iptvHeaders").value,
+      encoding: el("iptvEncoding").value,
+      timeout_secs: num("iptvTimeout", 30),
+      interval_min: num("iptvInterval", 0),
+      enabled: !!el("iptvEnabled").checked,
+      import_domain: blank(el("iptvDomain").value),
+      tvg_id_field: el("iptvTvgField").value,
+      group_rule: el("iptvGroupRule").value,
+      group_title: blank(el("iptvGroupTitle").value),
+      logo_template: blank(el("iptvLogoTpl").value),
+      catchup_template: blank(el("iptvCatchupTpl").value),
+      fcc_server: blank(el("iptvFcc").value),
+    };
+  }
+
+  function syncAuthMode() {
+    var eds = el("iptvAuthMode").value === "eds";
+    var url = el("iptvUrl");
+    if (url) {
+      url.disabled = eds;
+      url.style.opacity = eds ? "0.45" : "1";
+      url.placeholder = eds
+        ? "运营商鉴权模式下不需要门户地址"
+        : "门户页地址（直接抓取时必填：http(s)://…）";
+    }
+    ["iptvAccount", "iptvPassword", "iptvStbMac", "iptvEdsUrl", "iptvBindInterface"].forEach(function (id) {
+      var n = el(id);
+      if (n) n.style.opacity = eds ? "1" : "0.5";
+    });
+  }
+
+  function fillForm(it) {
+    editingId = it.id || 0;
+    el("iptvFormTitle").textContent = editingId
+      ? "编辑 IPTV 接口（#" + editingId + "）"
+      : "新增 IPTV 接口";
+    el("iptvName").value = it.name || "";
+    el("iptvAuthMode").value = it.auth_mode || "eds";
+    el("iptvAccount").value = it.account || "";
+    el("iptvPassword").value = "";
+    el("iptvPassword").placeholder = it.id && it.has_password
+      ? "IPTV 密码（留空 = 保持已存）"
+      : "IPTV 密码";
+    el("iptvStbMac").value = it.stb_mac || "";
+    el("iptvEdsUrl").value = it.eds_url || "";
+    el("iptvBindInterface").value = it.bind_interface || "";
+    el("iptvUrl").value = it.url || "";
+    el("iptvHeaders").value = it.headers || "";
+    el("iptvEncoding").value = it.encoding || "auto";
+    el("iptvTimeout").value = it.timeout_secs || 30;
+    el("iptvInterval").value = it.interval_min || 0;
+    el("iptvEnabled").checked = it.enabled !== false;
+    el("iptvDomain").value = it.import_domain || "";
+    el("iptvTvgField").value = it.tvg_id_field || "auto";
+    el("iptvGroupRule").value = it.group_rule || "auto";
+    el("iptvGroupTitle").value = it.group_title || "";
+    el("iptvLogoTpl").value = it.logo_template || "";
+    el("iptvCatchupTpl").value = it.catchup_template || "";
+    el("iptvFcc").value = it.fcc_server || "";
+    syncAuthMode();
+  }
+
+  function resetForm() {
+    fillForm({});
+    el("iptvEnabled").checked = true;
+    if (el("iptvList")) el("iptvList").scrollIntoView({ block: "nearest" });
+  }
+
+  function renderList() {
+    var box = el("iptvList");
+    var empty = el("iptvEmpty");
+    if (!box) return;
+    if (!items.length) {
+      box.innerHTML = "";
+      if (empty) empty.style.display = "block";
+      return;
+    }
+    if (empty) empty.style.display = "none";
+    var html = "";
+    items.forEach(function (it, idx) {
+      var status = it.last_fetch_ok == null
+        ? "未抓取"
+        : (it.last_fetch_ok ? "上次成功" : "上次失败");
+      var detail = " · " + fmtTime(it.last_fetch_at_ms);
+      if (it.last_fetch_channels) detail += " · " + it.last_fetch_channels + " 个频道";
+      if (it.last_fetch_error) detail += " · " + esc(it.last_fetch_error);
+      else if (it.last_fetch_summary) detail += " · " + esc(it.last_fetch_summary);
+      var cadence = it.interval_min
+        ? " · 每 " + it.interval_min + " 分钟自动抓取"
+        : " · 仅手动抓取";
+      var mode = it.auth_mode === "eds" ? "运营商鉴权" : "直接抓取";
+      var target = it.auth_mode === "eds"
+        ? "账号 " + esc(it.account || "?") + " · MAC " + esc(it.stb_mac || "?")
+        : esc(it.url);
+      html += '<div class="setting"' + (idx ? ' style="border-top:1px solid var(--line)"' : "") + ">" +
+        '<div><div class="s-name">' + esc(it.name || it.url) +
+        ' <span class="count">' + (it.enabled ? "启用" : "停用") + " · " + mode + " · " + status + detail + "</span></div>" +
+        '<div class="note" style="word-break:break-all">' + target + esc(cadence) + "</div></div>" +
+        '<div class="row" style="gap:8px;flex-wrap:wrap">' +
+        '<button type="button" data-iptv-act="fetch" data-id="' + it.id + '">抓取并导入</button>' +
+        '<button type="button" data-iptv-act="preview" data-id="' + it.id + '">预览</button>' +
+        '<button type="button" data-iptv-act="edit" data-id="' + it.id + '">编辑</button>' +
+        '<button type="button" class="danger" data-iptv-act="del" data-id="' + it.id + '">删除</button>' +
+        "</div></div>";
+    });
+    box.innerHTML = html;
+  }
+
+  function load() {
+    fetch(API, { cache: "no-store" })
+      .then(function (r) { return r.json(); })
+      .then(function (j) {
+        if (!j || j.success !== true) throw new Error((j && j.error) || "读取失败");
+        items = (j.data && j.data.interfaces) || [];
+        renderList();
+      })
+      .catch(function (e) { result(false, "读取接口列表失败：" + e.message); });
+  }
+
+  function describe(j) {
+    var d = j.data || {};
+    var out = ["编码 " + (d.codec || "?") + " · 频道 " + (d.channels || 0) + " 个"];
+    if (d.base_url) out.push("门户 " + d.base_url);
+    if (d.final_url && d.final_url !== d.url) out.push("实际请求 " + d.final_url);
+    if (d.fcc_server) out.push("FCC " + d.fcc_server);
+    if (d.import) out.push("导入结果 " + JSON.stringify(d.import));
+    else out.push("仅预览，未写入频道库");
+    return out.join(" · ");
+  }
+
+  function authTest() {
+    var body = readForm();
+    if (body.auth_mode !== "eds") {
+      result(false, "「直接抓取」模式不需要测试鉴权：直接点「预览抓取」即可");
+      return;
+    }
+    if (!body.account || !body.stb_mac) {
+      result(false, "请先填写 IPTV 账号与机顶盒 MAC");
+      return;
+    }
+    result(true, "鉴权测试中…（EDS 跳转 → OAuth authorize → EncryToken → getchannellistHWCTC）");
+    fetch(API + "/auth-test", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(body),
+    })
+      .then(function (r) { return r.json(); })
+      .then(function (j) {
+        if (!j || j.success !== true) throw new Error((j && j.error) || "鉴权失败");
+        var d = j.data || {};
+        var parts = [
+          d.ok ? "鉴权成功" : "鉴权失败",
+          "耗时 " + (d.elapsed_ms || 0) + " ms",
+          "频道 " + (d.channels || 0) + " 个",
+        ];
+        if (d.base_url) parts.push("门户 " + d.base_url);
+        if (d.codec) parts.push("编码 " + d.codec);
+        if (d.sample && d.sample.length) parts.push("示例 " + d.sample.slice(0, 4).join(" / "));
+        if (d.notes && d.notes.length) parts.push("链路 " + d.notes.join(" → "));
+        result(!!d.ok, parts.join(" · "));
+      })
+      .catch(function (e) { result(false, "鉴权失败：" + e.message); });
+  }
+
+  function save() {
+    var body = readForm();
+    if (body.auth_mode === "eds") {
+      if (!body.account) { result(false, "运营商鉴权需要填写 IPTV 账号"); return; }
+      if (!body.stb_mac) { result(false, "运营商鉴权需要填写机顶盒 MAC"); return; }
+      if (!editingId && !body.password) {
+        result(false, "首次创建需要填写 IPTV 密码（之后留空 = 保持已存）");
+        return;
+      }
+    } else if (!body.url) {
+      result(false, "「直接抓取」模式需要填写门户页地址");
+      return;
+    }
+    if (body.group_rule === "fixed" && !body.group_title) {
+      result(false, "分组 fixed 时必须填写固定的分组名");
+      return;
+    }
+    var editing = editingId;
+    result(true, editing ? "保存中…" : "创建中…");
+    fetch(editing ? API + "/" + editing : API, {
+      method: editing ? "PATCH" : "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(body),
+    })
+      .then(function (r) { return r.json(); })
+      .then(function (j) {
+        if (!j || j.success !== true) throw new Error((j && j.error) || "保存失败");
+        result(true, editing ? "已保存接口 #" + editing + "（点列表「抓取并导入」执行）"
+          : "已创建接口（点列表「抓取并导入」执行）");
+        editingId = (j.data && j.data.id) || editingId;
+        load();
+      })
+      .catch(function (e) { result(false, "保存失败：" + e.message); });
+  }
+
+  function previewDraft(body) {
+    result(true, "抓取中…");
+    fetch(API + "/preview", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(body || readForm()),
+    })
+      .then(function (r) { return r.json(); })
+      .then(function (j) {
+        if (!j || j.success !== true) throw new Error((j && j.error) || "抓取失败");
+        result(true, describe(j));
+        var pre = ((j.data && j.data.preview) || []).slice(0, 5).map(function (row) {
+          return row.name + " ← " + (row.sources && row.sources.length ? row.sources.join(" | ") : "");
+        });
+        if (pre.length) result(true, describe(j) + " · 示例：" + pre.join(" · "));
+      })
+      .catch(function (e) { result(false, "抓取失败：" + e.message); });
+  }
+
+  function fetchOne(id, apply) {
+    result(true, apply ? "抓取并导入中…" : "抓取中…");
+    fetch(API + "/" + id + "/fetch?apply=" + (apply ? "1" : "0"), { method: "POST" })
+      .then(function (r) { return r.json(); })
+      .then(function (j) {
+        if (!j || j.success !== true) throw new Error((j && j.error) || "抓取失败");
+        result(true, describe(j));
+        load();
+      })
+      .catch(function (e) { result(false, "抓取失败：" + e.message); });
+  }
+
+  function remove(id) {
+    var it = null;
+    items.forEach(function (x) { if (x.id === id) it = x; });
+    var label = it ? (it.name || it.url) : ("#" + id);
+    if (!window.confirm("删除接口「" + label + "」？已有频道不会删除。")) return;
+    fetch(API + "/" + id, { method: "DELETE" })
+      .then(function (r) { return r.json(); })
+      .then(function (j) {
+        if (!j || j.success !== true) throw new Error((j && j.error) || "删除失败");
+        result(true, "已删除接口 #" + id);
+        if (editingId === id) resetForm();
+        load();
+      })
+      .catch(function (e) { result(false, "删除失败：" + e.message); });
+  }
+
+  function edit(id) {
+    var it = null;
+    items.forEach(function (x) { if (x.id === id) it = x; });
+    if (!it) return;
+    fillForm(it);
+    if (el("iptvUrl")) el("iptvUrl").scrollIntoView({ block: "center" });
+    result(true, "编辑接口 #" + id + "；(保存接口) 写回，(预览抓取) 按表单预览。");
+  }
+
+  function onListClick(ev) {
+    var btn = ev.target && ev.target.closest ? ev.target.closest("button[data-iptv-act]") : null;
+    if (!btn) return;
+    var id = parseInt(btn.getAttribute("data-id"), 10) || 0;
+    var act = btn.getAttribute("data-iptv-act");
+    if (act === "fetch") fetchOne(id, true);
+    else if (act === "preview") fetchOne(id, false);
+    else if (act === "edit") edit(id);
+    else if (act === "del") remove(id);
+  }
+
+  function wire() {
+    if (!el("iptvSave")) return; // pane absent (older asset bundle)
+    el("iptvSave").addEventListener("click", save);
+    el("iptvPreview").addEventListener("click", function () { previewDraft(null); });
+    el("iptvCancelEdit").addEventListener("click", resetForm);
+    el("iptvReload").addEventListener("click", load);
+    el("iptvList").addEventListener("click", onListClick);
+    if (el("iptvAuthTest")) el("iptvAuthTest").addEventListener("click", authTest);
+    if (el("iptvAuthMode")) el("iptvAuthMode").addEventListener("change", syncAuthMode);
+    el("iptvGroupRule").addEventListener("change", function () {
+      var fixed = el("iptvGroupRule").value === "fixed";
+      el("iptvGroupTitle").style.opacity = fixed ? "1" : "0.5";
+    });
+    syncAuthMode();
+  }
+
+  wire();
+  window.omniiptvSubtabHooks = window.omniiptvSubtabHooks || {};
+  window.omniiptvSubtabHooks.iptv = load;
+})();

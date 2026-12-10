@@ -125,6 +125,12 @@
       p.classList.toggle("active", p.dataset.subpane === name);
     });
     if (remember) { try { localStorage.setItem(SUBTAB_LS_KEY, name); } catch (e) {} }
+    // Per-sub-tab lazy hooks (top-level shards 09+, e.g. the IPTV interface
+    // form) so a sub-tab can load its own data only when it becomes visible.
+    var hooks = window.omniiptvSubtabHooks;
+    if (hooks && typeof hooks[name] === "function") {
+      try { hooks[name](); } catch (e) { /* hook failures must not break tabs */ }
+    }
   }
   document.querySelectorAll(".subtabs").forEach(function (bar) {
     var saved = "";

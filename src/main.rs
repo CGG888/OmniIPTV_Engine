@@ -407,6 +407,9 @@ async fn run_server(
     // Resident EPG scheduler (dormant while the runtime switch is off; runs
     // rounds at the configured daily times once enabled at runtime).
     omni_web_api::epg_scheduler::start(state.clone());
+    // IPTV interface capture scheduler: re-captures enabled interfaces whose
+    // `interval_min` elapsed (no-op when none is configured).
+    omni_web_api::iptv_interface::start(state.clone());
     let app = create_router(state.clone())
         // Handlers that stream from the shared ChannelRegistry resolve the
         // viewer's real address from the front-injected X-Omni-Peer header and

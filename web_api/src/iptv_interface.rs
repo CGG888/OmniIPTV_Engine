@@ -1,0 +1,1878 @@
+//! IPTV interface capture (operator portal → standard M3U → channel library).
+//!
+//! Chinese telecom IPTV portals expose the account's channel inventory through a
+//! private page (the `iptv` account page, e.g. `/iptvepg/frame205/...`) whose
+//! body carries `CTCSetConfig('Channel', 'ChannelID="…",ChannelName="…",…')`
+//! lines. Every line holds the multicast URL, the unicast/RTSP URL, the
+//! timeshift parameters (7-day catch-up) and the HD flag. This module turns one
+//! such page into an ordinary M3U playlist (tvg-id / tvg-name / tvg-logo /
+//! group-title / catchup / catchup-source / catchup-days) and feeds it through
+//! the same `run_m3u_import` path the manual import uses — so an interface and
+//! a hand-imported playlist converge on the same channel rows, the same source
+//! list and the same EPG/logo wiring.
+//!
+//! Design rules:
+//! - Capture is read-only: no channel row is deleted and no hand-edited
+//!   metadata is overwritten beyond what a normal import already does.
+//! - The generated playlist always groups lines by channel identity
+//!   (`tvg-id`/`tvg-name`), regardless of the global `import_group_enabled`
+//!   knob: one logical channel per portal channel, multicast first, then
+//!   unicast.
+//! - `tvg-id` defaults to the channel **name** because the operator EPG feed
+//!   (XMLTV from the IPTV EPG gateway) keys channels by name; it is configurable
+//!   (`name` / `channel_id` / `user_channel_id`) for operators that key by id.
+//! - Optional auto-refresh: `interval_min` > 0 makes a background loop re-fetch
+//!   and re-apply the interface, so a rotated account/channel list keeps flowing.
+
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+use std::time::Duration;
+
+use axum::extract::{Path, State};
+use axum::http::StatusCode;
+use axum::response::IntoResponse;
+use axum::Json;
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use sqlx::Row;
+
+use super::handlers::ApiResponse;
+use super::m3u_exporter::parse_m3u;
+use super::state::AppState;
+
+/// Background loop poll interval (cheap: one SQLite query).
+const SCHED_POLL_MS: u64 = 60_000;
+/// Default catch-up days when the portal announces timeshift but no length.
+const DEFAULT_CATCHUP_DAYS: i64 = 3;
+/// Catch-up placeholder understood by the engine (`seek.rs`).
+const SEEK_TEMPLATE: &str = "${(b)yyyyMMddHHmmss}-${(e)yyyyMMddHHmmss}";
+
+// ============================================================================
+// Data model
+// ============================================================================
+
+/// One configured IPTV interface (operator portal capture endpoint).
+#[derive(Debug, Clone, Serialize)]
+pub struct IptvInterface {
+    pub id: i64,
+    pub name: String,
+    /// Portal page URL that returns the `CTCSetConfig` channel inventory.
+    pub url: String,
+    /// Extra request headers, one `Name: value` per line.
+    pub headers: String,
+    /// `auto` | `utf-8` | `gbk`.
+    pub encoding: String,
+    pub timeout_secs: i64,
+    /// Auto-refresh interval; `0` = manual only.
+    pub interval_min: i64,
+    pub enabled: bool,
+    /// Operator label stamped on every imported source (`""` = default domain).
+    pub import_domain: String,
+    /// `name` | `channel_id` | `user_channel_id` → `tvg-id`.
+    pub tvg_id_field: String,
+    /// `auto` (heuristic 央视/卫视/广东本地/其他/4K) | `fixed`.
+    pub group_rule: String,
+    /// Group used when `group_rule = "fixed"`.
+    pub group_title: String,
+    /// Optional logo template; `{name}` is replaced by the channel name.
+    pub logo_template: String,
+    /// Optional catch-up template; `{url}` = live URL, `{b}`/`{e}` time
+    /// placeholders; empty = derive from the portal's `TimeShiftURL`.
+    pub catchup_template: String,
+    /// Optional operator FCC server (`ip:port`), appended to multicast URLs.
+    pub fcc_server: String,
+    /// `simple` (direct portal page GET) | `eds` (China Telecom EDS/OAuth chain).
+    pub auth_mode: String,
+    /// IPTV account (the operator `UserID` / PPPoE account name).
+    pub account: String,
+    /// IPTV account password; never serialized back to the console.
+    #[serde(skip)]
+    pub password: String,
+    /// STB MAC the portal binds the session to (`50:01:6B:DC:AB:7E`).
+    pub stb_mac: String,
+    /// EDS entry URL (empty = the Guangdong Telecom default in `auth.rs`).
+    pub eds_url: String,
+    /// Optional egress interface for portal traffic (`pppoe-IPTV`, …).
+    pub bind_interface: String,
+    pub created_at_ms: i64,
+    pub updated_at_ms: i64,
+    pub last_fetch_at_ms: Option<i64>,
+    pub last_fetch_ok: Option<bool>,
+    pub last_fetch_error: String,
+    pub last_fetch_summary: String,
+    pub last_fetch_channels: i64,
+}
+
+impl IptvInterface {
+    fn from_row(row: &sqlx::sqlite::SqliteRow) -> Result<Self, String> {
+        Ok(Self {
+            id: row.try_get("id").map_err(|e| e.to_string())?,
+            name: row.try_get("name").map_err(|e| e.to_string())?,
+            url: row.try_get("url").map_err(|e| e.to_string())?,
+            headers: row.try_get("headers").map_err(|e| e.to_string())?,
+            encoding: row.try_get("encoding").map_err(|e| e.to_string())?,
+            timeout_secs: row.try_get("timeout_secs").map_err(|e| e.to_string())?,
+            interval_min: row.try_get("interval_min").map_err(|e| e.to_string())?,
+            enabled: row.try_get::<i64, _>("enabled").map_err(|e| e.to_string())? != 0,
+            import_domain: row.try_get("import_domain").map_err(|e| e.to_string())?,
+            tvg_id_field: row.try_get("tvg_id_field").map_err(|e| e.to_string())?,
+            group_rule: row.try_get("group_rule").map_err(|e| e.to_string())?,
+            group_title: row.try_get("group_title").map_err(|e| e.to_string())?,
+            logo_template: row.try_get("logo_template").map_err(|e| e.to_string())?,
+            catchup_template: row.try_get("catchup_template").map_err(|e| e.to_string())?,
+            fcc_server: row.try_get("fcc_server").map_err(|e| e.to_string())?,
+            auth_mode: row
+                .try_get::<String, _>("auth_mode")
+                .unwrap_or_else(|_| "simple".to_string()),
+            account: row
+                .try_get::<String, _>("account")
+                .unwrap_or_default(),
+            password: row
+                .try_get::<String, _>("password")
+                .unwrap_or_default(),
+            stb_mac: row
+                .try_get::<String, _>("stb_mac")
+                .unwrap_or_default(),
+            eds_url: row
+                .try_get::<String, _>("eds_url")
+                .unwrap_or_default(),
+            bind_interface: row
+                .try_get::<String, _>("bind_interface")
+                .unwrap_or_default(),
+            created_at_ms: row.try_get("created_at_ms").map_err(|e| e.to_string())?,
+            updated_at_ms: row.try_get("updated_at_ms").map_err(|e| e.to_string())?,
+            last_fetch_at_ms: row.try_get("last_fetch_at_ms").map_err(|e| e.to_string())?,
+            last_fetch_ok: row
+                .try_get::<Option<i64>, _>("last_fetch_ok")
+                .map_err(|e| e.to_string())?
+                .map(|v| v != 0),
+            last_fetch_error: row.try_get("last_fetch_error").map_err(|e| e.to_string())?,
+            last_fetch_summary: row.try_get("last_fetch_summary").map_err(|e| e.to_string())?,
+            last_fetch_channels: row.try_get("last_fetch_channels").map_err(|e| e.to_string())?,
+        })
+    }
+
+    fn to_json(&self) -> Value {
+        json!({
+            "id": self.id,
+            "name": self.name,
+            "url": self.url,
+            "headers": self.headers,
+            "encoding": self.encoding,
+            "timeout_secs": self.timeout_secs,
+            "interval_min": self.interval_min,
+            "enabled": self.enabled,
+            "import_domain": self.import_domain,
+            "tvg_id_field": self.tvg_id_field,
+            "group_rule": self.group_rule,
+            "group_title": self.group_title,
+            "logo_template": self.logo_template,
+            "catchup_template": self.catchup_template,
+            "fcc_server": self.fcc_server,
+            "auth_mode": self.auth_mode,
+            "account": self.account,
+            "has_password": !self.password.is_empty(),
+            "stb_mac": self.stb_mac,
+            "eds_url": self.eds_url,
+            "bind_interface": self.bind_interface,
+            "created_at_ms": self.created_at_ms,
+            "updated_at_ms": self.updated_at_ms,
+            "last_fetch_at_ms": self.last_fetch_at_ms,
+            "last_fetch_ok": self.last_fetch_ok,
+            "last_fetch_error": self.last_fetch_error,
+            "last_fetch_summary": self.last_fetch_summary,
+            "last_fetch_channels": self.last_fetch_channels,
+        })
+    }
+}
+
+/// Partial body accepted by create/update/preview (all optional).
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default)]
+pub struct InterfaceInput {
+    pub name: Option<String>,
+    pub url: Option<String>,
+    pub headers: Option<String>,
+    pub encoding: Option<String>,
+    pub timeout_secs: Option<i64>,
+    pub interval_min: Option<i64>,
+    pub enabled: Option<bool>,
+    pub import_domain: Option<String>,
+    pub tvg_id_field: Option<String>,
+    pub group_rule: Option<String>,
+    pub group_title: Option<String>,
+    pub logo_template: Option<String>,
+    pub catchup_template: Option<String>,
+    pub fcc_server: Option<String>,
+    pub auth_mode: Option<String>,
+    pub account: Option<String>,
+    pub password: Option<String>,
+    pub stb_mac: Option<String>,
+    pub eds_url: Option<String>,
+    pub bind_interface: Option<String>,
+}
+
+/// Draft used to build a playlist before (or without) persisting it.
+#[derive(Debug, Clone)]
+struct Draft {
+    name: String,
+    url: String,
+    headers: String,
+    encoding: String,
+    timeout_secs: i64,
+    interval_min: i64,
+    enabled: bool,
+    import_domain: String,
+    tvg_id_field: String,
+    group_rule: String,
+    group_title: String,
+    logo_template: String,
+    catchup_template: String,
+    fcc_server: String,
+    auth_mode: String,
+    account: String,
+    password: String,
+    stb_mac: String,
+    eds_url: String,
+    bind_interface: String,
+}
+
+impl Draft {
+    fn from_input(input: &InterfaceInput) -> Self {
+        Self {
+            name: input.name.clone().unwrap_or_default(),
+            url: input.url.clone().unwrap_or_default(),
+            headers: input.headers.clone().unwrap_or_default(),
+            encoding: input.encoding.clone().unwrap_or_else(|| "auto".into()),
+            timeout_secs: input.timeout_secs.unwrap_or(30),
+            interval_min: input.interval_min.unwrap_or(0),
+            enabled: input.enabled.unwrap_or(true),
+            import_domain: input.import_domain.clone().unwrap_or_default(),
+            tvg_id_field: input
+                .tvg_id_field
+                .clone()
+                .unwrap_or_else(|| "auto".into()),
+            group_rule: input.group_rule.clone().unwrap_or_else(|| "auto".into()),
+            group_title: input.group_title.clone().unwrap_or_default(),
+            logo_template: input.logo_template.clone().unwrap_or_default(),
+            catchup_template: input.catchup_template.clone().unwrap_or_default(),
+            fcc_server: input.fcc_server.clone().unwrap_or_default(),
+            auth_mode: input
+                .auth_mode
+                .clone()
+                .unwrap_or_else(|| "simple".into()),
+            account: input.account.clone().unwrap_or_default(),
+            password: input.password.clone().unwrap_or_default(),
+            stb_mac: input.stb_mac.clone().unwrap_or_default(),
+            eds_url: input.eds_url.clone().unwrap_or_default(),
+            bind_interface: input.bind_interface.clone().unwrap_or_default(),
+        }
+    }
+
+    fn from_model(m: &IptvInterface) -> Self {
+        Self {
+            name: m.name.clone(),
+            url: m.url.clone(),
+            headers: m.headers.clone(),
+            encoding: m.encoding.clone(),
+            timeout_secs: m.timeout_secs,
+            interval_min: m.interval_min,
+            enabled: m.enabled,
+            import_domain: m.import_domain.clone(),
+            tvg_id_field: m.tvg_id_field.clone(),
+            group_rule: m.group_rule.clone(),
+            group_title: m.group_title.clone(),
+            logo_template: m.logo_template.clone(),
+            catchup_template: m.catchup_template.clone(),
+            fcc_server: m.fcc_server.clone(),
+            auth_mode: m.auth_mode.clone(),
+            account: m.account.clone(),
+            password: m.password.clone(),
+            stb_mac: m.stb_mac.clone(),
+            eds_url: m.eds_url.clone(),
+            bind_interface: m.bind_interface.clone(),
+        }
+    }
+
+    /// Handshake configuration for the EDS auth chain (`capture` uses this when
+    /// `auth_mode = "eds"`).
+    fn auth_config(&self) -> super::auth::EdsAuthConfig {
+        super::auth::EdsAuthConfig {
+            eds_url: self.eds_url.trim().to_string(),
+            account: self.account.trim().to_string(),
+            password: self.password.clone(),
+            stb_mac: self.stb_mac.trim().to_string(),
+            bind_interface: self.bind_interface.trim().to_string(),
+            headers: self.headers.clone(),
+            timeout_secs: self.timeout_secs.clamp(1, 300) as u64,
+        }
+    }
+
+    fn validate(&self) -> Result<(), String> {
+        if !matches!(self.auth_mode.as_str(), "simple" | "eds") {
+            return Err("auth_mode must be simple | eds".into());
+        }
+        if self.auth_mode == "eds" {
+            if self.account.trim().is_empty() {
+                return Err("IPTV 账号必填（运营商鉴权模式）".into());
+            }
+            if self.password.is_empty() {
+                return Err("IPTV 密码必填（运营商鉴权模式）".into());
+            }
+            if self.stb_mac.trim().is_empty() {
+                return Err("STB MAC 必填（运营商鉴权模式）".into());
+            }
+            if !self.eds_url.trim().is_empty()
+                && !(self.eds_url.trim().starts_with("http://")
+                    || self.eds_url.trim().starts_with("https://"))
+            {
+                return Err("EDS 地址必须以 http:// 或 https:// 开头".into());
+            }
+            if !self.bind_interface.trim().is_empty()
+                && !self
+                    .bind_interface
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-' | '@' | ':'))
+            {
+                return Err("绑定网卡名称包含非法字符".into());
+            }
+        } else {
+            if self.url.trim().is_empty() {
+                return Err("url is required".into());
+            }
+            if !(self.url.trim().starts_with("http://")
+                || self.url.trim().starts_with("https://"))
+            {
+                return Err("url must start with http:// or https://".into());
+            }
+        }
+        if self.timeout_secs < 1 || self.timeout_secs > 300 {
+            return Err("timeout_secs must be within 1..=300".into());
+        }
+        if !matches!(self.encoding.as_str(), "auto" | "utf-8" | "gbk") {
+            return Err("encoding must be auto | utf-8 | gbk".into());
+        }
+        if !matches!(
+            self.tvg_id_field.as_str(),
+            "auto" | "name" | "channel_id" | "user_channel_id"
+        ) {
+            return Err("tvg_id_field must be auto | name | channel_id | user_channel_id".into());
+        }
+        if !matches!(self.group_rule.as_str(), "auto" | "fixed") {
+            return Err("group_rule must be auto | fixed".into());
+        }
+        if self.group_rule == "fixed" && self.group_title.trim().is_empty() {
+            return Err("group_title is required when group_rule = fixed".into());
+        }
+        Ok(())
+    }
+}
+
+// ============================================================================
+// Storage
+// ============================================================================
+
+fn now_ms() -> i64 {
+    chrono::Utc::now().timestamp_millis()
+}
+
+async fn list_interfaces(db: &sqlx::SqlitePool) -> Result<Vec<IptvInterface>, String> {
+    let rows = sqlx::query("SELECT * FROM iptv_interfaces ORDER BY id ASC")
+        .fetch_all(db)
+        .await
+        .map_err(|e| e.to_string())?;
+    rows.iter().map(IptvInterface::from_row).collect()
+}
+
+async fn get_interface(db: &sqlx::SqlitePool, id: i64) -> Result<IptvInterface, String> {
+    let row = sqlx::query("SELECT * FROM iptv_interfaces WHERE id = ?")
+        .bind(id)
+        .fetch_optional(db)
+        .await
+        .map_err(|e| e.to_string())?
+        .ok_or_else(|| format!("IPTV interface {} not found", id))?;
+    IptvInterface::from_row(&row)
+}
+
+async fn insert_interface(db: &sqlx::SqlitePool, d: &Draft) -> Result<i64, String> {
+    let ts = now_ms();
+    let res = sqlx::query(
+        "INSERT INTO iptv_interfaces
+           (name, url, headers, encoding, timeout_secs, interval_min, enabled,
+            import_domain, tvg_id_field, group_rule, group_title, logo_template,
+            catchup_template, fcc_server, auth_mode, account, password, stb_mac,
+            eds_url, bind_interface, created_at_ms, updated_at_ms,
+            last_fetch_error, last_fetch_summary, last_fetch_channels)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '', '', 0)",
+    )
+    .bind(d.name.trim())
+    .bind(d.url.trim())
+    .bind(&d.headers)
+    .bind(&d.encoding)
+    .bind(d.timeout_secs)
+    .bind(d.interval_min)
+    .bind(if d.enabled { 1i64 } else { 0i64 })
+    .bind(&d.import_domain)
+    .bind(&d.tvg_id_field)
+    .bind(&d.group_rule)
+    .bind(&d.group_title)
+    .bind(&d.logo_template)
+    .bind(&d.catchup_template)
+    .bind(&d.fcc_server)
+    .bind(&d.auth_mode)
+    .bind(&d.account)
+    .bind(&d.password)
+    .bind(&d.stb_mac)
+    .bind(&d.eds_url)
+    .bind(&d.bind_interface)
+    .bind(ts)
+    .bind(ts)
+    .execute(db)
+    .await
+    .map_err(|e| e.to_string())?;
+    Ok(res.last_insert_rowid())
+}
+
+async fn update_interface(db: &sqlx::SqlitePool, id: i64, d: &Draft) -> Result<(), String> {
+    sqlx::query(
+        "UPDATE iptv_interfaces SET
+           name = ?, url = ?, headers = ?, encoding = ?, timeout_secs = ?,
+           interval_min = ?, import_domain = ?, tvg_id_field = ?, group_rule = ?,
+           group_title = ?, logo_template = ?, catchup_template = ?, fcc_server = ?,
+           auth_mode = ?, account = ?, password = ?, stb_mac = ?, eds_url = ?,
+           bind_interface = ?, updated_at_ms = ?
+         WHERE id = ?",
+    )
+    .bind(d.name.trim())
+    .bind(d.url.trim())
+    .bind(&d.headers)
+    .bind(&d.encoding)
+    .bind(d.timeout_secs)
+    .bind(d.interval_min)
+    .bind(&d.import_domain)
+    .bind(&d.tvg_id_field)
+    .bind(&d.group_rule)
+    .bind(&d.group_title)
+    .bind(&d.logo_template)
+    .bind(&d.catchup_template)
+    .bind(&d.fcc_server)
+    .bind(&d.auth_mode)
+    .bind(&d.account)
+    .bind(&d.password)
+    .bind(&d.stb_mac)
+    .bind(&d.eds_url)
+    .bind(&d.bind_interface)
+    .bind(now_ms())
+    .bind(id)
+    .execute(db)
+    .await
+    .map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+async fn update_fetch_result(
+    db: &sqlx::SqlitePool,
+    id: i64,
+    ok: bool,
+    error: &str,
+    summary: &str,
+    channels: i64,
+) -> Result<(), String> {
+    sqlx::query(
+        "UPDATE iptv_interfaces SET last_fetch_at_ms = ?, last_fetch_ok = ?,
+           last_fetch_error = ?, last_fetch_summary = ?, last_fetch_channels = ?
+         WHERE id = ?",
+    )
+    .bind(now_ms())
+    .bind(if ok { 1i64 } else { 0i64 })
+    .bind(truncate(error, 1000))
+    .bind(truncate(summary, 4000))
+    .bind(channels)
+    .bind(id)
+    .execute(db)
+    .await
+    .map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+fn truncate(s: &str, max: usize) -> String {
+    if s.chars().count() <= max {
+        s.to_string()
+    } else {
+        s.chars().take(max).collect()
+    }
+}
+
+// ============================================================================
+// Portal parsing: CTCSetConfig('Channel', 'K="v",K="v",…')
+// ============================================================================
+
+/// One portal channel entry: attribute name → value.
+type ChannelAttrs = HashMap<String, String>;
+
+/// Find where the single-quoted payload of a `CTCSetConfig(...)` call ends.
+///
+/// The payload itself may contain `')` (attribute values such as
+/// `"http://…/index.m3u8')"`), so a plain `rfind("')")` would overshoot into the
+/// next channel. Scan forward instead, skipping double-quoted spans: the payload
+/// terminates at the first single quote immediately followed by `)`.
+fn block_end(after: &str) -> Option<usize> {
+    let chars: Vec<(usize, char)> = after.char_indices().collect();
+    let mut in_double = false;
+    let mut i = 0usize;
+    while i < chars.len() {
+        let (idx, ch) = chars[i];
+        match ch {
+            '\\' => {
+                i += 2;
+                continue;
+            }
+            '"' => in_double = !in_double,
+            '\'' if !in_double => {
+                if let Some((_, next)) = chars.get(i + 1) {
+                    if *next == ')' {
+                        return Some(idx);
+                    }
+                }
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    None
+}
+
+/// Extract the raw argument of every `CTCSetConfig('Channel', …)` call.
+fn portal_channel_blocks(body: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut rest = body;
+    let mut after_names: Vec<String> = Vec::new();
+    for needle in ["'Channel'", "'FCCServer'"] {
+        let mut r = rest;
+        while let Some(pos) = r.find(needle) {
+            r = &r[pos + needle.len()..];
+            let after = r.trim_start();
+            let after = after.strip_prefix(',').unwrap_or(after).trim_start();
+            let Some(after) = after.strip_prefix('\'') else {
+                continue;
+            };
+            let end = block_end(after).unwrap_or(after.len());
+            after_names.push(after[..end].to_string());
+            r = &after[end..];
+        }
+    }
+    out.extend(after_names);
+    let _ = rest;
+    out
+}
+
+/// Parse one `K="v",K="v",…` argument into an attribute map.
+///
+/// Values may be quoted (quotes removed, `\"` unescaped) or bare up to the next
+/// comma; unknown shapes are skipped instead of failing the whole capture.
+fn parse_attrs(block: &str) -> ChannelAttrs {
+    let mut map = HashMap::new();
+    let chars: Vec<char> = block.chars().collect();
+    let mut i = 0usize;
+    while i < chars.len() {
+        while i < chars.len() && !(chars[i].is_ascii_alphanumeric() || chars[i] == '_') {
+            i += 1;
+        }
+        let key_start = i;
+        while i < chars.len() && (chars[i].is_ascii_alphanumeric() || chars[i] == '_') {
+            i += 1;
+        }
+        if i == key_start {
+            break;
+        }
+        let key: String = chars[key_start..i].iter().collect();
+        while i < chars.len() && (chars[i] == ' ' || chars[i] == '\t') {
+            i += 1;
+        }
+        if i >= chars.len() || chars[i] != '=' {
+            continue;
+        }
+        i += 1;
+        while i < chars.len() && (chars[i] == ' ' || chars[i] == '\t') {
+            i += 1;
+        }
+        let mut value = String::new();
+        if i < chars.len() && chars[i] == '"' {
+            i += 1;
+            while i < chars.len() {
+                match chars[i] {
+                    '\\' if i + 1 < chars.len() => {
+                        value.push(chars[i + 1]);
+                        i += 2;
+                    }
+                    '"' => {
+                        i += 1;
+                        break;
+                    }
+                    c => {
+                        value.push(c);
+                        i += 1;
+                    }
+                }
+            }
+        } else {
+            while i < chars.len() && chars[i] != ',' {
+                value.push(chars[i]);
+                i += 1;
+            }
+            value = value.trim().to_string();
+        }
+        if !key.is_empty() {
+            map.insert(key, value);
+        }
+    }
+    map
+}
+
+/// Parse a portal page body into per-channel attribute maps (portal order kept).
+fn parse_portal_channels(body: &str) -> Vec<ChannelAttrs> {
+    portal_channel_blocks(body)
+        .into_iter()
+        .map(|b| parse_attrs(&b))
+        .filter(|a| a.contains_key("ChannelName") || a.contains_key("ChannelURL"))
+        .collect()
+}
+
+/// Look for the operator FCC server announced by `CTCSetConfig('FCCServer', …)`
+/// (or a bare `FCCServerIP=`/`FCCServerPort=` pair) anywhere in the body.
+fn parse_portal_fcc_server(body: &str) -> Option<String> {
+    for block in portal_channel_blocks(body) {
+        let a = parse_attrs(&block);
+        if let (Some(ip), Some(port)) = (a.get("FCCServerIP"), a.get("FCCServerPort")) {
+            let ip = ip.trim();
+            let port = port.trim();
+            if !ip.is_empty() && !port.is_empty() {
+                return Some(format!("{}:{}", ip, port));
+            }
+        }
+    }
+    let mut ip: Option<&str> = None;
+    let mut port: Option<&str> = None;
+    for token in body.split(|c: char| c == ',' || c == ';' || c == '&' || c == '\'' || c == '"') {
+        let t = token.trim();
+        if let Some(v) = t.strip_prefix("FCCServerIP=") {
+            ip = Some(v.trim());
+        } else if let Some(v) = t.strip_prefix("FCCServerPort=") {
+            port = Some(v.trim());
+        }
+    }
+    match (ip, port) {
+        (Some(i), Some(p)) if !i.is_empty() && !p.is_empty() => Some(format!("{}:{}", i, p)),
+        _ => None,
+    }
+}
+
+// ============================================================================
+// HTTP fetch + charset decode
+// ============================================================================
+
+fn build_client(d: &Draft) -> Result<reqwest::Client, String> {
+    let mut builder = reqwest::Client::builder()
+        .timeout(Duration::from_secs(d.timeout_secs.clamp(1, 300) as u64))
+        .redirect(reqwest::redirect::Policy::limited(5))
+        .user_agent(format!(
+            "OmniIPTV/{} (IPTV interface capture)",
+            env!("CARGO_PKG_VERSION")
+        ));
+    let mut headers = reqwest::header::HeaderMap::new();
+    for line in d.headers.lines() {
+        let line = line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let Some((name, value)) = line.split_once(':') else {
+            return Err(format!(
+                "invalid header line (expected `Name: value`): {}",
+                line
+            ));
+        };
+        let name = reqwest::header::HeaderName::from_bytes(name.trim().as_bytes())
+            .map_err(|e| format!("invalid header name `{}`: {}", name.trim(), e))?;
+        let value = reqwest::header::HeaderValue::from_str(value.trim())
+            .map_err(|e| format!("invalid header value for `{}`: {}", name, e))?;
+        headers.insert(name, value);
+    }
+    if !headers.is_empty() {
+        builder = builder.default_headers(headers);
+    }
+    builder.build().map_err(|e| e.to_string())
+}
+
+/// Decode the portal body honouring (in order): forced encoding, the
+/// `Content-Type` charset, a `<meta charset>`/`charset=` declaration in the
+/// first 2 KiB, then UTF-8 validity with a GBK fallback.
+fn decode_body(bytes: &[u8], content_type: Option<&str>, forced: &str) -> (String, String) {
+    let bytes = bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(bytes);
+    let mut charset = String::new();
+    if forced == "utf-8" {
+        charset = "utf-8".into();
+    } else if forced == "gbk" {
+        charset = "gbk".into();
+    }
+    if charset.is_empty() {
+        if let Some(ct) = content_type {
+            for part in ct.split(';') {
+                let part = part.trim();
+                if let Some(v) = part
+                    .strip_prefix("charset=")
+                    .or_else(|| part.strip_prefix("Charset="))
+                {
+                    charset = v.trim_matches('"').trim().to_ascii_lowercase();
+                    break;
+                }
+            }
+        }
+    }
+    if charset.is_empty() {
+        let head = String::from_utf8_lossy(&bytes[..bytes.len().min(2048)]).to_ascii_lowercase();
+        if let Some(pos) = head.find("charset=") {
+            let rest = &head[pos + 8..];
+            let v: String = rest
+                .chars()
+                .take_while(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
+                .collect();
+            if !v.is_empty() {
+                charset = v;
+            }
+        }
+    }
+    let gbk_like = |c: &str| matches!(c, "gbk" | "gb2312" | "gb18030" | "gb-2312" | "x-gbk");
+    if charset.is_empty() {
+        if std::str::from_utf8(bytes).is_ok() {
+            charset = "utf-8".into();
+        } else {
+            charset = "gbk".into();
+        }
+    }
+    if gbk_like(&charset) {
+        let (text, _, _) = encoding_rs::GBK.decode(bytes);
+        (text.into_owned(), "gbk".into())
+    } else {
+        let (text, _, had_errors) = encoding_rs::UTF_8.decode(bytes);
+        if had_errors {
+            // Declared UTF-8 but the bytes are not: fall back to GBK rather than
+            // emitting replacement characters into channel names.
+            let (text, _, _) = encoding_rs::GBK.decode(bytes);
+            (text.into_owned(), "gbk".into())
+        } else {
+            (text.into_owned(), "utf-8".into())
+        }
+    }
+}
+
+/// Fetch a portal page and decode it. Returns `(text, codec, final_url)`.
+async fn fetch_portal(d: &Draft) -> Result<(String, String, String), String> {
+    let client = build_client(d)?;
+    let resp = client
+        .get(d.url.trim())
+        .send()
+        .await
+        .map_err(|e| format!("request failed: {}", e))?;
+    let status = resp.status();
+    let content_type = resp
+        .headers()
+        .get(reqwest::header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .map(|s| s.to_string());
+    let final_url = resp.url().to_string();
+    let bytes = resp
+        .bytes()
+        .await
+        .map_err(|e| format!("read body failed: {}", e))?;
+    if !status.is_success() {
+        return Err(format!(
+            "portal returned HTTP {} ({} bytes)",
+            status.as_u16(),
+            bytes.len()
+        ));
+    }
+    if bytes.is_empty() {
+        return Err("portal returned an empty body".into());
+    }
+    let (text, codec) = decode_body(&bytes, content_type.as_deref(), &d.encoding);
+    Ok((text, codec, final_url))
+}
+
+// ============================================================================
+// M3U generation
+// ============================================================================
+
+/// Heuristic group used when `group_rule = "auto"` (matches the ordering the
+/// user asked for: 央视 → 卫视 → 广东本地 → 其他, 4K separate).
+pub fn auto_group(name: &str) -> String {
+    let n = name.trim();
+    if n.contains("4K") || n.contains("4k") {
+        return "4K频道".into();
+    }
+    if n.starts_with("CCTV") || n.starts_with("cctv") || n.contains("央视") {
+        return "央视".into();
+    }
+    if n.contains("卫视") {
+        return "卫视".into();
+    }
+    const GD: [&str; 21] = [
+        "广东", "广州", "深圳", "东莞", "佛山", "珠海", "中山", "惠州", "江门", "汕头", "湛江",
+        "肇庆", "清远", "韶关", "梅州", "揭阳", "潮州", "茂名", "阳江", "云浮", "汕尾",
+    ];
+    if GD.iter().any(|k| n.contains(k)) {
+        return "广东本地".into();
+    }
+    "其他".into()
+}
+
+/// Normalise one portal URL for the engine export path:
+/// `igmp://ip:port` → `rtp://ip:port`, and append the operator FCC server when
+/// the interface configures one (the engine keeps that query parameter when it
+/// rewrites `rtp://` to `/rtp/…`, which is what enables FCC fast start).
+fn normalize_source_url(raw: &str, fcc_server: &str) -> String {
+    let mut url = raw.trim().to_string();
+    if url.to_ascii_lowercase().starts_with("igmp://") {
+        url = format!("rtp://{}", &url[7..]);
+    }
+    if fcc_server.trim().is_empty() || !url.starts_with("rtp://") || url.contains("fcc=") {
+        return url;
+    }
+    if url.contains('?') {
+        url.push('&');
+    } else {
+        url.push('?');
+    }
+    url.push_str(&format!("fcc={}", fcc_server.trim()));
+    url
+}
+
+/// Build the catch-up template for a channel (only meaningful on unicast).
+fn catchup_source_for(
+    attrs: &ChannelAttrs,
+    draft: &Draft,
+    live_url: &str,
+) -> Option<(String, i64)> {
+    let timeshift = attrs
+        .get("TimeShift")
+        .map(|v| v.trim() == "1")
+        .unwrap_or(false);
+    let days = attrs
+        .get("TimeShiftLength")
+        .and_then(|v| v.trim().parse::<i64>().ok())
+        .map(|secs| secs / 86400)
+        .filter(|d| *d > 0)
+        .or_else(|| if timeshift { Some(DEFAULT_CATCHUP_DAYS) } else { None })?;
+    let template = if !draft.catchup_template.trim().is_empty() {
+        draft
+            .catchup_template
+            .replace("{url}", live_url)
+            .replace("{b}", "${(b)yyyyMMddHHmmss}")
+            .replace("{e}", "${(e)yyyyMMddHHmmss}")
+    } else if let Some(ts) = attrs
+        .get("TimeShiftURL")
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+    {
+        ts.to_string()
+    } else {
+        return None;
+    };
+    // The engine's `[timeshift]` router appends `?playseek=` / `&playseek=` for
+    // parameter-only templates; a full-URL template needs the placeholder to be
+    // present, so add it when the operator did not supply one.
+    let out = if template.contains("playseek=") || template.contains("${") {
+        template
+    } else {
+        let sep = if template.contains('?') { '&' } else { '?' };
+        format!("{}{}playseek={}", template, sep, SEEK_TEMPLATE)
+    };
+    Some((out, days))
+}
+
+/// Canonicalize a portal channel name for stable identity matching.
+///
+/// The operator portal spells channels like `CCTV -1综合高清`, while an imported
+/// list may call the same channel `CCTV-1综合`. Stripping the quality suffix and
+/// normalizing the `CCTV` prefix gives both spellings one identity key, so a
+/// capture merges into the existing channel instead of duplicating it.
+fn normalize_channel_name(raw: &str) -> String {
+    let mut name = raw.trim().to_string();
+    // `CCTV -1…` / `cctv 1…` -> `CCTV-1…` (keep the rest untouched).
+    if let Some(prefix) = name.get(..4) {
+        if prefix.eq_ignore_ascii_case("cctv") {
+            let rest = name[4..].trim_start_matches(|c: char| c == '-' || c == ' ' || c == '\t');
+            name = format!("CCTV-{}", rest);
+        }
+    }
+    // Drop quality suffixes twice: `…超高清` -> `…` and `…高清测试` -> `…`.
+    for _ in 0..2 {
+        let mut hit = false;
+        for sfx in ["超高清", "高清测试", "高清", "标清", "HD", "hd", "SD", "sd"] {
+            if let Some(stripped) = name.strip_suffix(sfx) {
+                let stripped = stripped.trim_end().to_string();
+                if !stripped.is_empty() {
+                    name = stripped;
+                    hit = true;
+                    break;
+                }
+            }
+        }
+        if !hit {
+            break;
+        }
+    }
+    name.trim().to_string()
+}
+
+/// Compact identity key used to match captured channels against the library.
+///
+/// `CCTV1`, `CCTV-1综合`, `cctv 1 高清` all collapse to `CCTV1`; variants that
+/// are separate channels keep a marker (`CCTV5+`, `CCTV4K`, `CCTV4欧洲`, …).
+/// The upper-case form is deliberate: the operator EPG publishes channel ids as
+/// `CCTV1` / `CCTV5+` / `CCTV4K`, so the emitted tvg-id matches the EPG feed
+/// without an alias table. Non-CCTV names fall back to the lowercase name.
+fn channel_match_key(raw: &str) -> String {
+    let norm = normalize_channel_name(raw);
+    let lower = norm.to_lowercase();
+    let Some(rest) = lower.strip_prefix("cctv") else {
+        return lower;
+    };
+    let rest = rest.trim_start_matches('-');
+    let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
+    if digits.is_empty() {
+        return lower;
+    }
+    let tail = &rest[digits.len()..];
+    let mut key = format!("CCTV{}", digits);
+    if tail.starts_with('+') {
+        key.push('+');
+    } else if tail.starts_with('k') {
+        // `CCTV4K` / `CCTV8K`: the digit is part of the UHD channel's name.
+        key.push('K');
+    } else {
+        for (needle, suffix) in [
+            ("4k", "4K"),
+            ("8k", "8K"),
+            ("欧洲", "欧洲"),
+            ("美洲", "美洲"),
+        ] {
+            if tail.contains(needle) {
+                key.push_str(suffix);
+            }
+        }
+    }
+    key
+}
+
+/// Short canonical key used by public icon sets (e.g. `taksssss/tv`).
+///
+/// The operator portal names channels verbosely (`广东4K超高清 窄色域 30`,
+/// `广东卫视4k超高清25p`, `广东卫视时移专用`) while icon sets are keyed by short
+/// canonical names (`广东4K`, `广东卫视4K`, `广东卫视`).  Only the noise that the
+/// operator list actually carries is stripped here; everything else is left to
+/// the template, so a future icon set with a different naming scheme only needs
+/// a different template.
+fn logo_key(tvg_id: &str, raw_name: &str) -> String {
+    let mut key = tvg_id.trim().to_string();
+    if key.is_empty() {
+        key = normalize_channel_name(raw_name);
+    }
+    if key.is_empty() {
+        return key;
+    }
+    // UHD variants: keep the stem up to the marker, normalize the marker case and
+    // drop the quality / colour-gamut noise the portal appends after it.
+    let lower = key.to_lowercase();
+    if let Some(idx) = lower.find("4k") {
+        let mut stem = key[..idx].to_string();
+        stem.push_str("4K");
+        key = stem;
+    }
+    for suffix in ["时移专用", "超高清", "超清", "高清测试", "高清", "标清"] {
+        while key.ends_with(suffix) {
+            key.truncate(key.len() - suffix.len());
+        }
+    }
+    let lower = key.to_lowercase();
+    if lower.starts_with("cgtn") {
+        return "CGTN".to_string();
+    }
+    // The icon set spells the operator's IPTV-only channels with an uppercase
+    // prefix (`IPTV法治.png`), while identity keys are lowercased.
+    if lower.starts_with("iptv") {
+        if let Some(rest) = key.get(4..) {
+            if !rest.is_empty() {
+                return format!("IPTV{}", rest);
+            }
+        }
+    }
+    if lower.starts_with("cetv") {
+        let digits: String = lower.chars().filter(|c| c.is_ascii_digit()).collect();
+        if !digits.is_empty() {
+            return format!("CETV{}", digits);
+        }
+    }
+    for (from, to) in [
+        ("东莞综合", "东莞新闻综合"),
+        ("经济科教", "广东经济科教"),
+        ("南方购物-精选", "南方购物精选"),
+    ] {
+        if key == from {
+            return to.to_string();
+        }
+    }
+    key
+}
+
+/// Identity + artwork of an already stored channel, reused by a capture.
+struct ExistingChannel {
+    tvg_id: String,
+    logo: String,
+}
+
+/// Map normalized channel name → stored identity key (+ logo URL).
+///
+/// The emitted id must make the import hit the existing row: prefer its
+/// `epg_channel_id` (keeps the EPG binding intact), then its `import_key`
+/// (what a previous import used as identity), then the compact match key.
+/// The stored logo is carried over so a re-capture does not throw away artwork
+/// that the EPG/logo pipeline already resolved.
+async fn existing_identity_index(
+    db: &sqlx::SqlitePool,
+) -> Result<HashMap<String, ExistingChannel>, String> {
+    let rows: Vec<(String, Option<String>, Option<String>, Option<String>)> = sqlx::query_as(
+        "SELECT name, import_key, epg_channel_id, logo FROM logical_channels",
+    )
+    .fetch_all(db)
+    .await
+    .map_err(|e| format!("Failed to read channels: {}", e))?;
+    let mut map: HashMap<String, ExistingChannel> = HashMap::new();
+    for (name, import_key, epg, logo) in rows {
+        let key = channel_match_key(&name);
+        if key.is_empty() {
+            continue;
+        }
+        let tvg_id = epg
+            .filter(|e| !e.trim().is_empty())
+            .or_else(|| import_key.filter(|k| !k.trim().is_empty()))
+            .unwrap_or_else(|| key.clone());
+        map.entry(key).or_insert(ExistingChannel {
+            tvg_id,
+            logo: logo.unwrap_or_default(),
+        });
+    }
+    Ok(map)
+}
+
+/// Convert portal channels into a standard M3U body + preview rows.
+///
+/// Every source becomes its own EXTINF+URL pair sharing one tvg-id, which the
+/// import groups into one logical channel with one source per address (the
+/// catch-up attributes are emitted on the unicast pair only).
+///
+/// `existing` maps normalized names to stored identity keys: in the default
+/// `auto` mode a captured channel reuses that key, so captures and manual
+/// imports converge on the same logical channels.
+fn build_playlist(
+    channels: &[ChannelAttrs],
+    draft: &Draft,
+    existing: &HashMap<String, ExistingChannel>,
+) -> (String, Vec<Value>) {
+    let mut out = String::from(
+        "#EXTM3U\n# Generated by OmniIPTV Engine — IPTV interface capture\n",
+    );
+    let mut rows: Vec<Value> = Vec::new();
+    for attrs in channels {
+        let name = attrs.get("ChannelName").map(|s| s.trim()).unwrap_or("");
+        if name.is_empty() {
+            continue;
+        }
+        // FCC server resolution: the configured value wins; otherwise the
+        // portal-wide `CTCSetConfig('FCCServer', …)`; finally the per-channel
+        // FCCIP/FCCPort pair (only when the channel marks FCC as enabled).
+        let mut fcc = draft.fcc_server.trim().to_string();
+        if fcc.is_empty()
+            && attrs
+                .get("FCCEnable")
+                .map(|v| v.trim() == "1")
+                .unwrap_or(false)
+        {
+            let ip = attrs.get("FCCIP").map(|s| s.trim()).unwrap_or("");
+            let port = attrs.get("FCCPort").map(|s| s.trim()).unwrap_or("");
+            if !ip.is_empty() && !port.is_empty() {
+                fcc = format!("{}:{}", ip, port);
+            }
+        }
+        let sources: Vec<String> = attrs
+            .get("ChannelURL")
+            .map(|s| s.as_str())
+            .unwrap_or("")
+            .split('|')
+            .map(|u| u.trim())
+            .filter(|u| !u.is_empty())
+            .map(|u| normalize_source_url(u, &fcc))
+            .collect();
+        if sources.is_empty() {
+            continue;
+        }
+        let display_name = if draft.tvg_id_field == "auto" {
+            let norm = normalize_channel_name(name);
+            if norm.is_empty() {
+                name.to_string()
+            } else {
+                norm
+            }
+        } else {
+            name.to_string()
+        };
+        let mut reused_logo = String::new();
+        let tvg_id = match draft.tvg_id_field.as_str() {
+            "auto" => {
+                let key = channel_match_key(name);
+                match existing.get(&key) {
+                    Some(found) => {
+                        reused_logo = found.logo.trim().to_string();
+                        found.tvg_id.clone()
+                    }
+                    None => key,
+                }
+            }
+            "channel_id" => attrs.get("ChannelID").cloned().unwrap_or_default(),
+            "user_channel_id" => attrs.get("UserChannelID").cloned().unwrap_or_default(),
+            _ => name.to_string(),
+        };
+        let group = if draft.group_rule == "fixed" {
+            draft.group_title.trim().to_string()
+        } else {
+            auto_group(&display_name)
+        };
+        let logo = if draft.logo_template.trim().is_empty() {
+            reused_logo
+        } else {
+            // `{key}` expands to the canonical icon key (`CCTV1`, `北京卫视4K`, …),
+            // `{id}` to the emitted tvg-id (the operator/EPG channel id) and
+            // `{name}` to the normalized display name.
+            let key = logo_key(&tvg_id, name);
+            draft
+                .logo_template
+                .trim()
+                .replace("{key}", &key)
+                .replace("{id}", &tvg_id)
+                .replace("{name}", &display_name)
+        };
+        let mut row_sources: Vec<String> = Vec::new();
+        let mut catchup_days: Option<i64> = None;
+        let mut catchup_source: Option<String> = None;
+        for url in &sources {
+            let unicast = !url.to_ascii_lowercase().starts_with("rtp://");
+            let mut extra = String::new();
+            if unicast {
+                if let Some((tmpl, days)) = catchup_source_for(attrs, draft, url) {
+                    extra = format!(
+                        " catchup=\"default\" catchup-days=\"{}\" catchup-source=\"{}\"",
+                        days,
+                        attr_escape(&tmpl)
+                    );
+                    catchup_days = Some(days);
+                    catchup_source = Some(tmpl);
+                }
+            }
+            out.push_str(&format!(
+                "#EXTINF:-1 tvg-id=\"{}\" tvg-name=\"{}\" tvg-logo=\"{}\" group-title=\"{}\"{},{}\n{}\n",
+                attr_escape(&tvg_id),
+                attr_escape(&display_name),
+                attr_escape(&logo),
+                attr_escape(&group),
+                extra,
+                display_name,
+                url
+            ));
+            row_sources.push(url.clone());
+        }
+        rows.push(json!({
+            "name": display_name,
+            "raw_name": name,
+            "tvg_id": tvg_id,
+            "group": group,
+            "logo": logo,
+            "sources": row_sources,
+            "catchup_days": catchup_days,
+            "catchup_source": catchup_source,
+        }));
+    }
+    (out, rows)
+}
+
+/// Escape one attribute value for the `key="value"` EXTINF syntax.
+fn attr_escape(v: &str) -> String {
+    v.replace('"', "'")
+        .replace(['\r', '\n'], " ")
+        .trim()
+        .to_string()
+}
+
+// ============================================================================
+// Capture pipeline
+// ============================================================================
+
+struct CaptureResult {
+    m3u: String,
+    rows: Vec<Value>,
+    codec: String,
+    final_url: String,
+    fcc_server: Option<String>,
+}
+
+/// Fetch + parse + generate: no database writes, no channel mutation.
+async fn capture(state: &Arc<AppState>, draft: &Draft) -> Result<CaptureResult, String> {
+    draft.validate()?;
+    let (body, codec, final_url) = if draft.auth_mode == "eds" {
+        // Operator mode: replay the EDS/OAuth handshake, then treat the returned
+        // inventory page exactly like a directly fetched portal page.
+        let page = super::auth::fetch_channel_page(&draft.auth_config()).await?;
+        let (text, codec) = decode_body(&page.body, page.content_type.as_deref(), &draft.encoding);
+        (text, codec, page.final_url)
+    } else {
+        fetch_portal(draft).await?
+    };
+    let channels = parse_portal_channels(&body);
+    if channels.is_empty() {
+        return Err(format!(
+            "no CTCSetConfig('Channel') rows found in the portal page ({} bytes, {}); \
+             check the URL / request headers / account login",
+            body.len(),
+            codec
+        ));
+    }
+    let mut effective = draft.clone();
+    let mut fcc_server = None;
+    if effective.fcc_server.trim().is_empty() {
+        if let Some(f) = parse_portal_fcc_server(&body) {
+            effective.fcc_server = f.clone();
+            fcc_server = Some(f);
+        }
+    } else {
+        fcc_server = Some(effective.fcc_server.clone());
+    }
+    let existing = existing_identity_index(&state.db).await?;
+    let (m3u, rows) = build_playlist(&channels, &effective, &existing);
+    Ok(CaptureResult {
+        m3u,
+        rows,
+        codec,
+        final_url,
+        fcc_server,
+    })
+}
+
+/// Import a generated M3U through the same path as a manual import.
+async fn apply_playlist(
+    state: &Arc<AppState>,
+    m3u: &str,
+    domain: Option<&str>,
+) -> Result<Value, String> {
+    let parsed = parse_m3u(m3u)?;
+    if parsed.is_empty() {
+        return Err("generated playlist has no playable entries".into());
+    }
+    super::handlers::run_m3u_import(state, parsed, domain, true).await
+}
+
+// ============================================================================
+// HTTP handlers
+// ============================================================================
+
+/// GET /api/iptv/interfaces — list configured interfaces + scheduler state.
+pub async fn list(State(state): State<Arc<AppState>>) -> impl IntoResponse {
+    match list_interfaces(&state.db).await {
+        Ok(items) => ApiResponse::success(json!({
+            "interfaces": items.iter().map(|i| i.to_json()).collect::<Vec<_>>(),
+            "poll_secs": SCHED_POLL_MS / 1000,
+            "now_ms": now_ms(),
+        }))
+        .into_response(),
+        Err(e) => ApiResponse::<Value>::error(e).into_response(),
+    }
+}
+
+/// POST /api/iptv/interfaces — create one interface.
+pub async fn create(
+    State(state): State<Arc<AppState>>,
+    Json(input): Json<InterfaceInput>,
+) -> impl IntoResponse {
+    let mut draft = Draft::from_input(&input);
+    draft.name = if draft.name.trim().is_empty() {
+        draft.url.trim().to_string()
+    } else {
+        draft.name.trim().to_string()
+    };
+    if let Err(e) = draft.validate() {
+        return ApiResponse::<Value>::error_with_status(StatusCode::BAD_REQUEST, e).into_response();
+    }
+    match insert_interface(&state.db, &draft).await {
+        Ok(id) => match get_interface(&state.db, id).await {
+            Ok(item) => ApiResponse::success(item.to_json()).into_response(),
+            Err(e) => ApiResponse::<Value>::error(e).into_response(),
+        },
+        Err(e) => ApiResponse::<Value>::error(e).into_response(),
+    }
+}
+
+/// PATCH /api/iptv/interfaces/:id — update one interface (partial body).
+pub async fn update(
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<i64>,
+    Json(input): Json<InterfaceInput>,
+) -> impl IntoResponse {
+    let current = match get_interface(&state.db, id).await {
+        Ok(v) => v,
+        Err(e) => {
+            return ApiResponse::<Value>::error_with_status(StatusCode::NOT_FOUND, e).into_response()
+        }
+    };
+    let mut merged = Draft::from_model(&current);
+    if let Some(v) = input.name.as_ref() {
+        merged.name = v.clone();
+    }
+    if let Some(v) = input.url.as_ref() {
+        merged.url = v.clone();
+    }
+    if let Some(v) = input.headers.as_ref() {
+        merged.headers = v.clone();
+    }
+    if let Some(v) = input.encoding.as_ref() {
+        merged.encoding = v.clone();
+    }
+    if let Some(v) = input.timeout_secs {
+        merged.timeout_secs = v;
+    }
+    if let Some(v) = input.interval_min {
+        merged.interval_min = v;
+    }
+    if let Some(v) = input.import_domain.as_ref() {
+        merged.import_domain = v.clone();
+    }
+    if let Some(v) = input.tvg_id_field.as_ref() {
+        merged.tvg_id_field = v.clone();
+    }
+    if let Some(v) = input.group_rule.as_ref() {
+        merged.group_rule = v.clone();
+    }
+    if let Some(v) = input.group_title.as_ref() {
+        merged.group_title = v.clone();
+    }
+    if let Some(v) = input.logo_template.as_ref() {
+        merged.logo_template = v.clone();
+    }
+    if let Some(v) = input.catchup_template.as_ref() {
+        merged.catchup_template = v.clone();
+    }
+    if let Some(v) = input.fcc_server.as_ref() {
+        merged.fcc_server = v.clone();
+    }
+    if let Some(v) = input.auth_mode.as_ref() {
+        merged.auth_mode = v.clone();
+    }
+    if let Some(v) = input.account.as_ref() {
+        merged.account = v.clone();
+    }
+    // An empty password means "keep the stored one" so the console never has to
+    // echo the secret back to the browser.
+    if let Some(v) = input.password.as_ref() {
+        if !v.is_empty() {
+            merged.password = v.clone();
+        }
+    }
+    if let Some(v) = input.stb_mac.as_ref() {
+        merged.stb_mac = v.clone();
+    }
+    if let Some(v) = input.eds_url.as_ref() {
+        merged.eds_url = v.clone();
+    }
+    if let Some(v) = input.bind_interface.as_ref() {
+        merged.bind_interface = v.clone();
+    }
+    if let Err(e) = merged.validate() {
+        return ApiResponse::<Value>::error_with_status(StatusCode::BAD_REQUEST, e).into_response();
+    }
+    if let Err(e) = update_interface(&state.db, id, &merged).await {
+        return ApiResponse::<Value>::error(e).into_response();
+    }
+    if let Some(enabled) = input.enabled {
+        let _ = sqlx::query("UPDATE iptv_interfaces SET enabled = ?, updated_at_ms = ? WHERE id = ?")
+            .bind(if enabled { 1i64 } else { 0i64 })
+            .bind(now_ms())
+            .bind(id)
+            .execute(&state.db)
+            .await;
+    }
+    match get_interface(&state.db, id).await {
+        Ok(item) => ApiResponse::success(item.to_json()).into_response(),
+        Err(e) => ApiResponse::<Value>::error(e).into_response(),
+    }
+}
+
+/// DELETE /api/iptv/interfaces/:id
+pub async fn delete(State(state): State<Arc<AppState>>, Path(id): Path<i64>) -> impl IntoResponse {
+    if get_interface(&state.db, id).await.is_err() {
+        return ApiResponse::<Value>::error_with_status(
+            StatusCode::NOT_FOUND,
+            format!("IPTV interface {} not found", id),
+        )
+        .into_response();
+    }
+    match sqlx::query("DELETE FROM iptv_interfaces WHERE id = ?")
+        .bind(id)
+        .execute(&state.db)
+        .await
+    {
+        Ok(_) => ApiResponse::success(json!({"deleted": id})).into_response(),
+        Err(e) => ApiResponse::<Value>::error(e.to_string()).into_response(),
+    }
+}
+
+/// POST /api/iptv/interfaces/preview — capture without saving/binding.
+pub async fn preview_draft(
+    State(state): State<Arc<AppState>>,
+    Json(input): Json<InterfaceInput>,
+) -> impl IntoResponse {
+    let draft = Draft::from_input(&input);
+    match capture(&state, &draft).await {
+        Ok(cap) => ApiResponse::success(json!({
+            "codec": cap.codec,
+            "final_url": cap.final_url,
+            "fcc_server": cap.fcc_server,
+            "channels": cap.rows.len(),
+            "preview": cap.rows.iter().take(200).collect::<Vec<_>>(),
+            "m3u_text": cap.m3u,
+        }))
+        .into_response(),
+        Err(e) => ApiResponse::<Value>::error_with_status(StatusCode::BAD_REQUEST, e).into_response(),
+    }
+}
+
+/// POST /api/iptv/interfaces/auth-test — run only the operator EDS handshake.
+///
+/// The console "测试鉴权" button uses this to verify account/password/MAC, the
+/// EDS address and the egress interface before saving the interface: it returns
+/// the handshake trace, the discovered EPG node and a channel sample.
+pub async fn auth_test(Json(input): Json<InterfaceInput>) -> impl IntoResponse {
+    let draft = Draft::from_input(&input);
+    if draft.auth_mode != "eds" {
+        return ApiResponse::<Value>::error_with_status(
+            StatusCode::BAD_REQUEST,
+            "auth-test 只适用于运营商鉴权（auth_mode = eds）",
+        )
+        .into_response();
+    }
+    if draft.account.trim().is_empty() || draft.password.is_empty() || draft.stb_mac.trim().is_empty()
+    {
+        return ApiResponse::<Value>::error_with_status(
+            StatusCode::BAD_REQUEST,
+            "IPTV 账号 / 密码 / STB MAC 均必填",
+        )
+        .into_response();
+    }
+    let started = std::time::Instant::now();
+    match super::auth::fetch_channel_page(&draft.auth_config()).await {
+        Ok(page) => {
+            let (text, codec) =
+                decode_body(&page.body, page.content_type.as_deref(), &draft.encoding);
+            let channels = parse_portal_channels(&text);
+            let sample: Vec<Value> = channels
+                .iter()
+                .take(10)
+                .map(|attrs| {
+                    json!({
+                        "name": attrs.get("ChannelName"),
+                        "channel_id": attrs.get("ChannelID"),
+                        "urls": attrs
+                            .get("ChannelURL")
+                            .map(|u| u.split('|').filter(|s| !s.trim().is_empty()).count())
+                            .unwrap_or(0),
+                    })
+                })
+                .collect();
+            ApiResponse::success(json!({
+                "ok": true,
+                "elapsed_ms": started.elapsed().as_millis() as u64,
+                "base_url": page.base_url,
+                "final_url": page.final_url,
+                "codec": codec,
+                "bytes": page.body.len(),
+                "channels": channels.len(),
+                "sample": sample,
+                "notes": page.notes,
+            }))
+            .into_response()
+        }
+        Err(e) => {
+            ApiResponse::<Value>::error_with_status(StatusCode::BAD_REQUEST, e).into_response()
+        }
+    }
+}
+
+/// POST /api/iptv/interfaces/:id/fetch?apply=1 — capture (and optionally import).
+pub async fn fetch_one(
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<i64>,
+    axum::extract::Query(q): axum::extract::Query<HashMap<String, String>>,
+) -> impl IntoResponse {
+    let model = match get_interface(&state.db, id).await {
+        Ok(v) => v,
+        Err(e) => {
+            return ApiResponse::<Value>::error_with_status(StatusCode::NOT_FOUND, e).into_response()
+        }
+    };
+    let apply = matches!(q.get("apply").map(|s| s.as_str()), Some("1") | Some("true"));
+    let draft = Draft::from_model(&model);
+    let cap = match capture(&state, &draft).await {
+        Ok(c) => c,
+        Err(e) => {
+            let _ = update_fetch_result(&state.db, id, false, &e, "", 0).await;
+            return ApiResponse::<Value>::error_with_status(StatusCode::BAD_REQUEST, e)
+                .into_response();
+        }
+    };
+    if !apply {
+        let summary = format!("captured {} channels", cap.rows.len());
+        let _ = update_fetch_result(&state.db, id, true, "", &summary, cap.rows.len() as i64).await;
+        return ApiResponse::success(json!({
+            "applied": false,
+            "codec": cap.codec,
+            "final_url": cap.final_url,
+            "fcc_server": cap.fcc_server,
+            "channels": cap.rows.len(),
+            "preview": cap.rows.iter().take(200).collect::<Vec<_>>(),
+            "m3u_text": cap.m3u,
+        }))
+        .into_response();
+    }
+    let domain = if draft.import_domain.trim().is_empty() {
+        None
+    } else {
+        Some(draft.import_domain.trim())
+    };
+    match apply_playlist(&state, &cap.m3u, domain).await {
+        Ok(import_result) => {
+            let summary = truncate(&format!("import: {}", import_result), 2000);
+            let _ = update_fetch_result(&state.db, id, true, "", &summary, cap.rows.len() as i64).await;
+            ApiResponse::success(json!({
+                "applied": true,
+                "codec": cap.codec,
+                "final_url": cap.final_url,
+                "fcc_server": cap.fcc_server,
+                "channels": cap.rows.len(),
+                "preview": cap.rows.iter().take(200).collect::<Vec<_>>(),
+                "import": import_result,
+            }))
+            .into_response()
+        }
+        Err(e) => {
+            let _ = update_fetch_result(&state.db, id, false, &e, "", 0).await;
+            ApiResponse::<Value>::error(e).into_response()
+        }
+    }
+}
+
+// ============================================================================
+// Background auto-refresh
+// ============================================================================
+
+static SCHED_RUNNING: AtomicBool = AtomicBool::new(false);
+
+/// Spawn the auto-refresh loop (called once from `main.rs`, like the EPG
+/// scheduler). Every poll it checks each enabled interface whose
+/// `interval_min` has elapsed and re-captures + re-imports it.
+pub fn start(state: Arc<AppState>) {
+    tokio::spawn(async move {
+        tracing::info!(
+            "iptv interface capture scheduler started (poll {}s)",
+            SCHED_POLL_MS / 1000
+        );
+        loop {
+            sleep_ms(SCHED_POLL_MS).await;
+            if SCHED_RUNNING.swap(true, Ordering::Relaxed) {
+                continue;
+            }
+            let result = run_due(&state).await;
+            SCHED_RUNNING.store(false, Ordering::Relaxed);
+            if let Err(e) = result {
+                tracing::warn!("iptv interface capture poll failed: {}", e);
+            }
+        }
+    });
+}
+
+async fn sleep_ms(ms: u64) {
+    tokio::time::sleep(Duration::from_millis(ms)).await;
+}
+
+async fn run_due(state: &Arc<AppState>) -> Result<(), String> {
+    let items = list_interfaces(&state.db).await?;
+    for item in items {
+        if !item.enabled || item.interval_min <= 0 {
+            continue;
+        }
+        let due = match item.last_fetch_at_ms {
+            None => true,
+            Some(last) => now_ms() - last >= item.interval_min.saturating_mul(60_000),
+        };
+        if !due {
+            continue;
+        }
+        let draft = Draft::from_model(&item);
+        tracing::info!("iptv interface {} ({}) auto-refresh", item.id, item.name);
+        let cap = match capture(&state, &draft).await {
+            Ok(c) => c,
+            Err(e) => {
+                tracing::warn!("iptv interface {} capture failed: {}", item.id, e);
+                let _ = update_fetch_result(&state.db, item.id, false, &e, "", 0).await;
+                continue;
+            }
+        };
+        let domain = if draft.import_domain.trim().is_empty() {
+            None
+        } else {
+            Some(draft.import_domain.trim())
+        };
+        match apply_playlist(state, &cap.m3u, domain).await {
+            Ok(import_result) => {
+                let summary = truncate(&format!("auto: {}", import_result), 2000);
+                let _ = update_fetch_result(
+                    &state.db,
+                    item.id,
+                    true,
+                    "",
+                    &summary,
+                    cap.rows.len() as i64,
+                )
+                .await;
+            }
+            Err(e) => {
+                tracing::warn!("iptv interface {} import failed: {}", item.id, e);
+                let _ = update_fetch_result(&state.db, item.id, false, &e, "", 0).await;
+            }
+        }
+    }
+    Ok(())
+}
+
+// ============================================================================
+// Tests
+// ============================================================================
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const SAMPLE: &str = concat!(
+        "Authentication.CTCSetConfig('Channel','ChannelID=\"1\",ChannelName=\"CCTV-1综合\",",
+        "UserChannelID=\"1\",ChannelURL=\"igmp://239.77.0.86:5146|rtsp://183.59.168.166/PLTV/88/1.smil\",",
+        "TimeShift=\"1\",TimeShiftLength=\"259200\",TimeShiftURL=\"rtsp://183.59.168.166/PLTV/88/1.smil?mode=1\",",
+        "ChannelType=\"1\",IsHDChannel=\"1\",FCCEnable=\"0\",FCCIP=\"\",FCCPort=\"\",FCCType=\"\"');\n",
+        "Authentication.CTCSetConfig('Channel','ChannelID=\"2\",ChannelName=\"广东卫视\",",
+        "ChannelURL=\"igmp://239.77.0.90:5146\",TimeShift=\"0\",IsHDChannel=\"1\"');\n",
+        "Authentication.CTCSetConfig('FCCServer','FCCServerIP=\"183.59.168.166\",FCCServerPort=\"8027\"');\n"
+    );
+
+    fn draft() -> Draft {
+        Draft {
+            name: "test".into(),
+            url: "http://portal.example/getchannellist".into(),
+            headers: String::new(),
+            encoding: "auto".into(),
+            timeout_secs: 10,
+            interval_min: 0,
+            enabled: true,
+            import_domain: String::new(),
+            tvg_id_field: "name".into(),
+            group_rule: "auto".into(),
+            group_title: String::new(),
+            logo_template: String::new(),
+            catchup_template: String::new(),
+            fcc_server: String::new(),
+            auth_mode: "simple".into(),
+            account: String::new(),
+            password: String::new(),
+            stb_mac: String::new(),
+            eds_url: String::new(),
+            bind_interface: String::new(),
+        }
+    }
+
+    #[test]
+    fn parses_portal_channels_and_fcc() {
+        let channels = parse_portal_channels(SAMPLE);
+        assert_eq!(channels.len(), 2);
+        assert_eq!(
+            channels[0].get("ChannelName").map(|s| s.as_str()),
+            Some("CCTV-1综合")
+        );
+        assert_eq!(
+            channels[0].get("IsHDChannel").map(|s| s.as_str()),
+            Some("1")
+        );
+        assert_eq!(
+            parse_portal_fcc_server(SAMPLE).as_deref(),
+            Some("183.59.168.166:8027")
+        );
+    }
+
+    #[test]
+    fn builds_grouped_playlist_with_catchup() {
+        let channels = parse_portal_channels(SAMPLE);
+        let (m3u, rows) = build_playlist(&channels, &draft(), &HashMap::new());
+        assert_eq!(rows.len(), 2);
+        assert!(m3u.starts_with("#EXTM3U"));
+        assert!(m3u.contains("group-title=\"央视\""));
+        assert!(m3u.contains("group-title=\"卫视\""));
+        assert!(m3u.contains("catchup=\"default\""));
+        assert!(m3u.contains("catchup-days=\"3\""));
+        assert!(m3u.contains("rtp://239.77.0.86:5146"));
+        // CCTV-1 has two sources, 广东卫视 one.
+        assert_eq!(m3u.matches("#EXTINF").count(), 3);
+    }
+
+    #[test]
+    fn catchup_goes_on_unicast_and_fcc_is_appended() {
+        let channels = parse_portal_channels(SAMPLE);
+        let mut d = draft();
+        d.fcc_server = "183.59.168.166:8027".into();
+        let (m3u, _) = build_playlist(&channels, &d, &HashMap::new());
+        let rtp_line = m3u
+            .lines()
+            .find(|l| l.contains("rtp://239.77.0.86:5146"))
+            .unwrap();
+        assert!(rtp_line.ends_with("?fcc=183.59.168.166:8027"));
+        let extinf_with_catchup = m3u
+            .lines()
+            .filter(|l| l.starts_with("#EXTINF") && l.contains("catchup"));
+        assert_eq!(extinf_with_catchup.count(), 1);
+    }
+
+    #[test]
+    fn decodes_gbk_body() {
+        // "频道" in GBK.
+        let bytes = [0xC6, 0xB5, 0xB5, 0xC0];
+        let (text, codec) = decode_body(&bytes, None, "gbk");
+        assert_eq!(text, "频道");
+        assert_eq!(codec, "gbk");
+        let (utf8, _) = decode_body("频道".as_bytes(), Some("text/html; charset=UTF-8"), "auto");
+        assert_eq!(utf8, "频道");
+    }
+
+    #[test]
+    fn auto_group_heuristic() {
+        assert_eq!(auto_group("CCTV-1综合"), "央视");
+        assert_eq!(auto_group("湖南卫视"), "卫视");
+        assert_eq!(auto_group("广州综合"), "广东本地");
+        assert_eq!(auto_group("北京卫视4K"), "4K频道");
+        assert_eq!(auto_group("PPTV-1"), "其他");
+    }
+
+    #[test]
+    fn draft_validation_rejects_bad_values() {
+        let mut d = draft();
+        d.url = "ftp://x".into();
+        assert!(d.validate().is_err());
+        d.url = "http://x".into();
+        d.encoding = "big5".into();
+        assert!(d.validate().is_err());
+        d.encoding = "auto".into();
+        d.group_rule = "fixed".into();
+        assert!(d.validate().is_err());
+        d.group_title = "自定".into();
+        assert!(d.validate().is_ok());
+    }
+
+    #[test]
+    fn normalizes_portal_names_for_stable_identity() {
+        assert_eq!(normalize_channel_name("CCTV -1综合高清"), "CCTV-1综合");
+        assert_eq!(normalize_channel_name("CCTV-1超高清"), "CCTV-1");
+        assert_eq!(normalize_channel_name("广东卫视高清"), "广东卫视");
+        assert_eq!(normalize_channel_name("北京卫视4K超高清"), "北京卫视4K");
+        assert_eq!(normalize_channel_name(" 湖南卫视 HD "), "湖南卫视");
+        assert_eq!(normalize_channel_name("广州综合"), "广州综合");
+    }
+
+    #[test]
+    fn auto_mode_reuses_existing_identity() {
+        let channels = parse_portal_channels(SAMPLE);
+        let mut d = draft();
+        d.tvg_id_field = "auto".into();
+        let mut existing = HashMap::new();
+        // The library already knows the channel under the id its previous
+        // import stored; a capture must reuse that key instead of duplicating.
+        existing.insert(
+            "CCTV1".to_string(),
+            ExistingChannel {
+                tvg_id: "CCTV1".to_string(),
+                logo: "http://192.168.88.254:8089/logos/cctv1.png".to_string(),
+            },
+        );
+        let (m3u, rows) = build_playlist(&channels, &d, &existing);
+        assert_eq!(rows[0]["name"], "CCTV-1综合");
+        assert_eq!(rows[0]["raw_name"], "CCTV-1综合");
+        assert_eq!(rows[0]["tvg_id"], "CCTV1");
+        // Artwork already resolved for the library is carried over.
+        assert_eq!(
+            rows[0]["logo"],
+            "http://192.168.88.254:8089/logos/cctv1.png"
+        );
+        assert!(m3u.contains("tvg-id=\"CCTV1\""));
+        // Unmatched channels get the compact match key as identity.
+        assert_eq!(rows[1]["tvg_id"], "广东卫视");
+    }
+
+    #[test]
+    fn match_key_collapses_cctv_variants() {
+        assert_eq!(channel_match_key("CCTV1"), "CCTV1");
+        assert_eq!(channel_match_key("CCTV -1综合高清"), "CCTV1");
+        assert_eq!(channel_match_key("CCTV-5+体育"), "CCTV5+");
+        assert_eq!(channel_match_key("CCTV-4K超高清"), "CCTV4K");
+        assert_eq!(channel_match_key("CCTV-4欧洲"), "CCTV4欧洲");
+        assert_eq!(channel_match_key("CCTV-16奥林匹克4K"), "CCTV164K");
+        assert_eq!(channel_match_key("广东卫视高清"), "广东卫视");
+    }
+
+    #[test]
+    fn logo_template_expands_id_and_name() {
+        let channels = parse_portal_channels(SAMPLE);
+        let mut d = draft();
+        d.tvg_id_field = "auto".into();
+        d.logo_template = "https://icons.example/{id}.png".into();
+        let (_, rows) = build_playlist(&channels, &d, &HashMap::new());
+        assert_eq!(rows[0]["logo"], "https://icons.example/CCTV1.png");
+        assert_eq!(rows[1]["logo"], "https://icons.example/广东卫视.png");
+        d.logo_template = "https://icons.example/{key}.png".into();
+        let (_, rows) = build_playlist(&channels, &d, &HashMap::new());
+        assert_eq!(rows[0]["logo"], "https://icons.example/CCTV1.png");
+        assert_eq!(rows[1]["logo"], "https://icons.example/广东卫视.png");
+        d.logo_template = "https://icons.example/{name}.png".into();
+        let (_, rows) = build_playlist(&channels, &d, &HashMap::new());
+        assert_eq!(rows[0]["logo"], "https://icons.example/CCTV-1综合.png");
+    }
+
+    #[test]
+    fn logo_key_maps_operator_names_to_icon_set_keys() {
+        assert_eq!(logo_key("CCTV1", "CCTV -1综合高清"), "CCTV1");
+        assert_eq!(logo_key("CCTV4K", "CCTV-4K超高清"), "CCTV4K");
+        assert_eq!(logo_key("北京卫视4k", "北京卫视4k超高清"), "北京卫视4K");
+        assert_eq!(
+            logo_key("广东4k超高清 窄色域 30", "广东4K超高清 窄色域 30"),
+            "广东4K"
+        );
+        assert_eq!(logo_key("广东卫视4k超高清25p", "广东卫视4k超高清25p"), "广东卫视4K");
+        assert_eq!(logo_key("广东卫视时移专用", "广东卫视时移专用"), "广东卫视");
+        assert_eq!(logo_key("广东体育超清", "广东体育超清"), "广东体育");
+        assert_eq!(logo_key("cetv-1", "CETV-1"), "CETV1");
+        assert_eq!(logo_key("cgtn英语", "CGTN英语"), "CGTN");
+        assert_eq!(logo_key("东莞综合", "东莞综合"), "东莞新闻综合");
+        assert_eq!(logo_key("经济科教", "经济科教"), "广东经济科教");
+        assert_eq!(logo_key("南方购物-精选", "南方购物-精选"), "南方购物精选");
+        assert_eq!(logo_key("iptv法治", "IPTV法治"), "IPTV法治");
+        assert_eq!(logo_key("IPTV谍战剧场", "IPTV谍战剧场"), "IPTV谍战剧场");
+    }
+}

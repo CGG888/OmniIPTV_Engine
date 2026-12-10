@@ -395,6 +395,73 @@ pub async fn run_migrations(pool: &Pool<Sqlite>) -> Result<(), sqlx::Error> {
     .execute(pool)
     .await?;
 
+    // Configured IPTV interfaces (operator portal capture endpoints). One row
+    // per portal page the engine can pull the account's `CTCSetConfig` channel
+    // inventory from; the capture result is converted to M3U and merged through
+    // the normal import path, never stored here.
+    sqlx::query(
+        r#"
+        CREATE TABLE IF NOT EXISTS iptv_interfaces (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            name TEXT NOT NULL DEFAULT '',
+            url TEXT NOT NULL DEFAULT '',
+            headers TEXT NOT NULL DEFAULT '',
+            encoding TEXT NOT NULL DEFAULT 'auto',
+            timeout_secs INTEGER NOT NULL DEFAULT 30,
+            interval_min INTEGER NOT NULL DEFAULT 0,
+            enabled INTEGER NOT NULL DEFAULT 1,
+            import_domain TEXT NOT NULL DEFAULT '',
+            tvg_id_field TEXT NOT NULL DEFAULT 'auto',
+            group_rule TEXT NOT NULL DEFAULT 'auto',
+            group_title TEXT NOT NULL DEFAULT '',
+            logo_template TEXT NOT NULL DEFAULT '',
+            catchup_template TEXT NOT NULL DEFAULT '',
+            fcc_server TEXT NOT NULL DEFAULT '',
+            auth_mode TEXT NOT NULL DEFAULT 'simple',
+            account TEXT NOT NULL DEFAULT '',
+            password TEXT NOT NULL DEFAULT '',
+            stb_mac TEXT NOT NULL DEFAULT '',
+            eds_url TEXT NOT NULL DEFAULT '',
+            bind_interface TEXT NOT NULL DEFAULT '',
+            created_at_ms INTEGER NOT NULL DEFAULT 0,
+            updated_at_ms INTEGER NOT NULL DEFAULT 0,
+            last_fetch_at_ms INTEGER,
+            last_fetch_ok INTEGER,
+            last_fetch_error TEXT NOT NULL DEFAULT '',
+            last_fetch_summary TEXT NOT NULL DEFAULT '',
+            last_fetch_channels INTEGER NOT NULL DEFAULT 0
+        )
+        "#,
+    )
+    .execute(pool)
+    .await?;
+
+    // Older builds created `iptv_interfaces` without the operator-auth columns;
+    // SQLite has no `ADD COLUMN IF NOT EXISTS`, so migrate them in place.
+    for (column, ddl) in [
+        ("auth_mode", "TEXT NOT NULL DEFAULT 'simple'"),
+        ("account", "TEXT NOT NULL DEFAULT ''"),
+        ("password", "TEXT NOT NULL DEFAULT ''"),
+        ("stb_mac", "TEXT NOT NULL DEFAULT ''"),
+        ("eds_url", "TEXT NOT NULL DEFAULT ''"),
+        ("bind_interface", "TEXT NOT NULL DEFAULT ''"),
+    ] {
+        let exists: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM pragma_table_info('iptv_interfaces') WHERE name = ?",
+        )
+        .bind(column)
+        .fetch_one(pool)
+        .await?;
+        if exists == 0 {
+            sqlx::query(&format!(
+                "ALTER TABLE iptv_interfaces ADD COLUMN {} {}",
+                column, ddl
+            ))
+            .execute(pool)
+            .await?;
+        }
+    }
+
     // Create timeshift_records table
     sqlx::query(
         r#"

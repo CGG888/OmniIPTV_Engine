@@ -1627,7 +1627,6 @@ dependencies = [
  "omni_compat",
  "omni_core_network",
  "quick-xml",
- "regex",
  "serde",
  "serde_json",
  "sqlx",
@@ -1682,6 +1681,7 @@ dependencies = [
  "chrono",
  "clap",
  "config",
+ "encoding_rs",
  "flate2",
  "futures",
  "futures-util",
@@ -2075,18 +2075,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d678d17679829e73d371e96880897e98fee2ded7acc0a50bdf8af2affa4b2fe5"
 dependencies = [
  "bitflags 2.13.1",
-]
-
-[[package]]
-name = "regex"
-version = "1.13.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f020237b6c8eed93db2e2cb53c00c60a8e1bc73da7d073199a1180401450218d"
-dependencies = [
- "aho-corasick",
- "memchr",
- "regex-automata",
- "regex-syntax",
 ]
 
 [[package]]

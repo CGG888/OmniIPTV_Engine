@@ -20,7 +20,6 @@ omni_compat = { path = "../compat" }
 async-trait.workspace = true
 futures.workspace = true
 notify.workspace = true
-regex.workspace = true
 levenshtein.workspace = true
 lazy_static.workspace = true
 quick-xml.workspace = true

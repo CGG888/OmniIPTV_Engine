@@ -17,6 +17,7 @@ use super::epg_admin;
 use super::epg_capacity;
 use super::epg_xmltv_export;
 use super::handlers;
+use super::iptv_interface;
 use super::playlist_export;
 use super::state::AppState;
 use super::ws_console::ws_handler;
@@ -129,6 +130,28 @@ pub fn create_router(state: Arc<AppState>) -> Router {
         // M3U Import
         .route("/import/m3u", post(handlers::import_m3u))
         .route("/import/m3u/url", get(handlers::import_m3u_from_url))
+        // IPTV interface capture (console settings sub-tab): operator portal →
+        // standard M3U → the same channel-library upsert as a manual import
+        .route(
+            "/iptv/interfaces",
+            get(iptv_interface::list).post(iptv_interface::create),
+        )
+        .route(
+            "/iptv/interfaces/preview",
+            post(iptv_interface::preview_draft),
+        )
+        .route(
+            "/iptv/interfaces/auth-test",
+            post(iptv_interface::auth_test),
+        )
+        .route(
+            "/iptv/interfaces/:id",
+            patch(iptv_interface::update).delete(iptv_interface::delete),
+        )
+        .route(
+            "/iptv/interfaces/:id/fetch",
+            post(iptv_interface::fetch_one),
+        )
         // Runtime settings
         .route(
             "/settings",
