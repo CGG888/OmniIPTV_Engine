@@ -23,6 +23,11 @@ pub struct EpgRunResult {
     pub kept: usize,
     pub changed: usize,
     pub error: Option<String>,
+    /// HTTP revalidation answered 304 / the body equaled the stored copy, so
+    /// nothing was parsed. Kept explicit so the console can show "未变化"
+    /// instead of a confusing `read 0 / changed 0` row.
+    #[serde(default)]
+    pub not_modified: bool,
     pub at_ms: i64,
 }
 
@@ -111,9 +116,21 @@ impl EpgRuntime {
     /// an aborted run (kept so UIs can show it explicitly).
     pub async fn finish(&self, results: Vec<EpgRunResult>, cancelled: bool) {
         let mut s = self.state.write().await;
-        let mut merged = results;
-        merged.extend(s.last_results.iter().cloned());
-        merged.truncate(MAX_RESULTS);
+        // Newest first, one row per provider: a daily pass over ten providers used
+        // to append ten more rows to the panel, so the same provider kept piling up
+        // ("每次抓取都新建一个任务"). Keep the latest outcome per provider id.
+        let mut merged: Vec<EpgRunResult> = Vec::new();
+        let mut seen: Vec<i64> = Vec::new();
+        for r in results.iter().chain(s.last_results.iter()) {
+            if seen.contains(&r.provider_id) {
+                continue;
+            }
+            seen.push(r.provider_id);
+            merged.push(r.clone());
+            if merged.len() >= MAX_RESULTS {
+                break;
+            }
+        }
         s.last_results = merged;
         s.state = "idle".to_string();
         s.running_provider_id = None;
@@ -172,6 +189,7 @@ mod tests {
                 kept: 2,
                 changed: 2,
                 error: None,
+                not_modified: false,
                 at_ms: 1,
             }],
             true,
@@ -183,5 +201,39 @@ mod tests {
         assert_eq!(snap.last_results.len(), 1);
         // Idle again: a new run may start.
         assert!(rt.begin(None).await.is_ok());
+    }
+
+    /// The status panel used to append every provider round, so one provider kept
+    /// piling up rows ("每次抓取都会新建一个任务"). Only the latest one is kept.
+    #[tokio::test]
+    async fn finish_keeps_one_row_per_provider_newest_first() {
+        let rt = EpgRuntime::new(true);
+        let mut first = mk_result(1, "a", 1);
+        first.changed = 1;
+        let other = mk_result(2, "b", 2);
+        rt.finish(vec![first, other], false).await;
+        // A second round for provider 1 must replace its row, not add a new one.
+        let newer = mk_result(1, "a", 3);
+        rt.finish(vec![newer], false).await;
+        let snap = rt.snapshot().await;
+        assert_eq!(snap.last_results.len(), 2, "{:?}", snap.last_results);
+        assert_eq!(snap.last_results[0].provider_id, 1);
+        assert_eq!(snap.last_results[0].at_ms, 3);
+        assert_eq!(snap.last_results[1].provider_id, 2);
+    }
+
+    fn mk_result(provider_id: i64, name: &str, at_ms: i64) -> EpgRunResult {
+        EpgRunResult {
+            provider_id,
+            provider_name: name.to_string(),
+            kind: "xmltv".to_string(),
+            ok: true,
+            read: 1,
+            kept: 1,
+            changed: 0,
+            error: None,
+            not_modified: false,
+            at_ms,
+        }
     }
 }

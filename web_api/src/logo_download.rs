@@ -20,11 +20,11 @@ use omni_core_logic::logo_store::{self, sanitize_std_key};
 
 use super::state::AppState;
 
-/// Request an async logo pass (single-flight). No-op unless the EPG/logos
-/// feature is enabled in `local` mode.
+/// Request an async logo pass (single-flight). No-op unless the logo pipeline
+/// is enabled in `local` mode (the logo switch is independent from the EPG one).
 pub fn request_refetch(state: Arc<AppState>, refresh_all: bool) -> bool {
     let cfg = state.epg_runtime_cfg();
-    if !cfg.enabled || cfg.logo.mode != "local" {
+    if !cfg.logo.enabled || cfg.logo.mode != "local" {
         return false;
     }
     if state.logo_busy.swap(true, Ordering::Relaxed) {
@@ -42,7 +42,7 @@ pub fn request_refetch(state: Arc<AppState>, refresh_all: bool) -> bool {
 /// Fire-and-forget backfill after an M3U import (never blocks the response).
 pub fn backfill_after_import(state: Arc<AppState>) {
     let cfg = state.epg_runtime_cfg();
-    if cfg.enabled && cfg.logo.mode == "local" {
+    if cfg.logo.enabled && cfg.logo.mode == "local" {
         request_refetch(state, false);
     }
 }

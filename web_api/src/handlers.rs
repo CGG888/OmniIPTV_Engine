@@ -3981,7 +3981,7 @@ pub async fn logo_file(
             .unwrap()
     }
     let cfg = state.epg_runtime_cfg();
-    if !cfg.enabled || cfg.logo.mode != "local" {
+    if !cfg.logo.enabled || cfg.logo.mode != "local" {
         return done(StatusCode::NOT_FOUND);
     }
     match omni_core_logic::logo_store::sanitize_std_key(&name) {
@@ -5134,6 +5134,10 @@ pub async fn update_settings(
             touched = true;
         }
         if let Some(lo) = obj.get("logo").and_then(|x| x.as_object()) {
+            if let Some(v) = lo.get("enabled").and_then(|x| x.as_bool()) {
+                next.logo.enabled = v;
+                touched = true;
+            }
             if let Some(v) = lo.get("mode").and_then(|x| x.as_str()) {
                 next.logo.mode = v.trim().to_ascii_lowercase();
                 touched = true;
@@ -5310,6 +5314,8 @@ async fn settings_json(state: &Arc<AppState>) -> Value {
             "max_levenshtein_distance": epg_cfg.max_levenshtein_distance,
             "fts5_tokenizer": epg_cfg.fts5_tokenizer,
             "logo": {
+                // Independent from `enabled`: the console shows two switches.
+                "enabled": epg_cfg.logo.enabled,
                 "mode": epg_cfg.logo.mode,
                 "dir": epg_cfg.logo.dir,
                 "batch_concurrency": epg_cfg.logo.batch_concurrency,

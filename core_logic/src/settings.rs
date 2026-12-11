@@ -791,6 +791,10 @@ fn default_past_days() -> u32 {
     7
 }
 
+fn logo_enabled_default() -> bool {
+    true
+}
+
 fn logo_mode_default() -> String {
     "local".to_string()
 }
@@ -802,6 +806,12 @@ fn logo_dir_default() -> String {
 /// `[epg.logo]` section: local hosting of channel logos.
 #[derive(Debug, Clone, Deserialize)]
 pub struct EpgLogoSettings {
+    /// Independent master switch for the logo pipeline (download worker +
+    /// `/logos/*` hosting + admin logo routes). Separate from `[epg].enabled`
+    /// so an operator can keep the EPG timeline while turning logo downloads
+    /// off (or the other way round).
+    #[serde(default = "logo_enabled_default")]
+    pub enabled: bool,
     /// `local` = download into `dir` and serve from `/logos/...` (default);
     /// `url` = compliance switch: keep URLs only, never download/store files.
     #[serde(default = "logo_mode_default")]
@@ -839,6 +849,7 @@ fn logo_max_bytes_default() -> u64 {
 impl Default for EpgLogoSettings {
     fn default() -> Self {
         Self {
+            enabled: logo_enabled_default(),
             mode: logo_mode_default(),
             dir: logo_dir_default(),
             batch_concurrency: logo_concurrency_default(),

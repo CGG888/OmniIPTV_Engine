@@ -211,7 +211,10 @@ fn sort_channels(channels: &mut [OutChannel]) {
 
 /// Load all logical channels (number order) with at least one source URL.
 async fn load_channels(state: &AppState) -> Vec<OutChannel> {
-    let mode_local = state.epg_runtime_cfg().logo.mode == "local";
+    // Local hosting is only advertised while the logo pipeline is switched on:
+    // with the logo master switch off `/logos/*` returns 404, so playlists fall
+    // back to the upstream logo URL kept in the registry instead of a dead link.
+    let mode_local = state.logos_enabled() && state.epg_runtime_cfg().logo.mode == "local";
     let rows: Vec<(
         i64,
         String,
@@ -318,6 +321,20 @@ fn abs_url(base: &str, p: &str) -> String {
     } else {
         format!("{}{}", base, p)
     }
+}
+
+/// EPG hint advertised in the M3U header (`url-tvg` / `x-tvg-url`).
+///
+/// The query carries an hour-resolution build stamp in China time (the
+/// timezone our exported programme times use). Players cache XMLTV documents by
+/// URL and do not revalidate (SrcBox: 12 h temp cache), so a static
+/// `/epg.xml` kept serving yesterday's one-day window after the export learned
+/// to cover a whole past week. A stamp that changes every hour makes every
+/// player pick the fresh document up within an hour, while playback URLs stay
+/// untouched.
+fn epg_hint_url(base: &str) -> String {
+    let stamp = (chrono::Utc::now() + chrono::Duration::hours(8)).format("%Y%m%d%H");
+    abs_url(base, &format!("/epg.xml?v={}", stamp))
 }
 
 fn ensure_host_port(host_part: &str, default_port: u16) -> String {
@@ -735,7 +752,7 @@ async fn build_m3u(
         return out;
     }
 
-    let epg_hint = abs_url(&base, "/epg.xml");
+    let epg_hint = epg_hint_url(&base);
     let mut out = format!(
         "#EXTM3U url-tvg=\"{}\" x-tvg-url=\"{}\"\n\n",
         epg_hint, epg_hint
@@ -846,8 +863,9 @@ pub async fn export_json(
 mod tests {
     use super::{
         cctv_key, catchup_out, catchup_out_cfg, channel_catchup, engine_catchup_url, engine_url,
-        group_rank, is_unicast_url, raw_sources, sort_channels, source_exports_catchup,
-        synth_catchup_segment, url_with_tag, CatchupCfg, OutChannel, OutSource,
+        epg_hint_url, group_rank, is_unicast_url, raw_sources, sort_channels,
+        source_exports_catchup, synth_catchup_segment, url_with_tag, CatchupCfg, OutChannel,
+        OutSource,
     };
 
     const BASE: &str = "http://192.168.1.1:8080";
@@ -1287,5 +1305,19 @@ mod tests {
         let (_, template, _) =
             channel_catchup(&c, BASE, &CatchupCfg::off()).expect("channel has replay");
         assert!(template.contains("hd-a.smil"), "stored order decides: {template}");
+    }
+
+    /// The EPG hint must be cache-busted: players key their XMLTV cache by URL and
+    /// some (SrcBox) never revalidate, so a static `/epg.xml` would keep feeding a
+    /// stale window for hours after the export changed.
+    #[test]
+    fn epg_hint_carries_an_hourly_cache_busting_stamp() {
+        let hint = epg_hint_url("http://192.168.88.254:8089");
+        assert!(hint.starts_with("http://192.168.88.254:8089/epg.xml?v="), "{hint}");
+        let stamp = hint.rsplit("?v=").next().unwrap();
+        assert_eq!(stamp.len(), 10, "YYYYMMDDHH in China time: {stamp}");
+        assert!(stamp.chars().all(|c| c.is_ascii_digit()), "{stamp}");
+        // The base is honoured (no hard-coded host) and a path-only base works too.
+        assert!(epg_hint_url("").starts_with("/epg.xml?v="));
     }
 }

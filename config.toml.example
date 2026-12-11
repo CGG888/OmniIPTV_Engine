@@ -336,8 +336,12 @@ past_days = 7               # /epg.xml 已过日期窗口（天，下限 7）：
 retention_days = 10         # epg_cache 保留天数（清理任务接线，目前仅解析；必须 > past_days）
 
 [epg.logo]
-# NOTE（接线，enabled=true 且 mode=local 时生效）：台标下载/本地托管参数；
+# NOTE（接线，logo.enabled=true 且 mode=local 时生效）：台标下载/本地托管参数；
 # mode=url 为合规开关（纯引用、不下载不落盘，/logos 与下载队列停用）。
+# enabled：台标总开关，与 [epg].enabled **相互独立**（控制台「设置 → EPG / 台标」
+# 有两个开关）。关闭后停止下载/迁移与 /logos 自托管，播放列表回退到注册表里的
+# 上游台标 URL；EPG 节目单不受影响。
+enabled = true
 mode = "local"
 dir = "/var/lib/omniiptv/logos"   # 数据目录，勿落 NAND flash
 batch_concurrency = 4

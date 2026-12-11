@@ -242,6 +242,7 @@
   function epgCfgFill(e) {
     e = e || {};
     $("epgEnabled").checked = !!e.enabled;
+    $("epgLogosEnabled").checked = !(e.logo && e.logo.enabled === false);
     epgTimesSet(e.fetch_times);
     $("epgPrefetchDays").value = e.prefetch_days != null ? e.prefetch_days : 3;
     $("epgPastDays").value = e.past_days != null ? e.past_days : 7;
@@ -255,7 +256,8 @@
     if (["trigram", "porter", "unicode61", "off"].indexOf(tok) < 0) tok = "trigram";
     sel.value = tok;
     $("epgNextRun").textContent = epgNextText(e.next_run_ms);
-    $("epgEffective").textContent = e.enabled ? "自动抓取已启用" : "自动抓取已停用";
+    $("epgEffective").textContent = (e.enabled ? "自动抓取已启用" : "自动抓取已停用") +
+      " · 台标 " + ((e.logo && e.logo.enabled === false) ? "已关闭" : "已启用");
   }
   function saveEpgSettings() {
     var num = function (id, dflt) {
@@ -273,6 +275,7 @@
         max_levenshtein_distance: num("epgLev", 5),
         fts5_tokenizer: $("epgTok").value,
         logo: {
+          enabled: $("epgLogosEnabled").checked,
           mode: $("epgLogoMode").value,
           dir: ($("epgLogoDir").value || "").trim(),
         },
@@ -294,7 +297,8 @@
         el.textContent = "已保存（即时生效，重启保留）：自动抓取 " + (e.enabled ? "开" : "关") +
           " · 时刻 " + (((e.fetch_times || []).length ? e.fetch_times.join(" / ") : "未配置")) +
           " · 预取 " + e.prefetch_days + " 天 · 回看 " + e.past_days + " 天 · 保留 " + e.retention_days + " 天 · 台标 " +
-          ((e.logo && e.logo.mode === "local") ? "本地" : "仅URL");
+          ((e.logo && e.logo.enabled === false) ? "总开关关闭" :
+            ((e.logo && e.logo.mode === "local") ? "本地托管" : "仅URL"));
       })
       .catch(function (err) {
         el.className = "result err";

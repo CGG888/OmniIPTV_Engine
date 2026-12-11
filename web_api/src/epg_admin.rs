@@ -581,7 +581,9 @@ pub async fn logos_status(State(state): State<Arc<AppState>>) -> impl IntoRespon
     }
     match logo_store::registry_rows(&state.db).await {
         Ok(rows) => ApiResponse::success(json!({
-            "enabled": state.epg_enabled(),
+            // The logo switch is separate from the EPG master switch; `enabled`
+            // reflects the logo pipeline so the console can grey the section out.
+            "enabled": state.logos_enabled(),
             "mode": state.epg_runtime_cfg().logo.mode,
             "dir": state.epg_runtime_cfg().logo.dir,
             "rows": rows,
@@ -596,7 +598,7 @@ pub async fn logos_refetch(
     State(state): State<Arc<AppState>>,
     Json(payload): Json<Value>,
 ) -> impl IntoResponse {
-    if !state.epg_enabled() || state.epg_runtime_cfg().logo.mode != "local" {
+    if !state.logos_enabled() || state.epg_runtime_cfg().logo.mode != "local" {
         return disabled::<Value>().into_response();
     }
     let refresh_all = payload.get("refresh_all").and_then(|v| v.as_bool()).unwrap_or(false);

@@ -354,6 +354,14 @@ impl AppState {
         self.epg_runtime_cfg().enabled
     }
 
+    /// Runtime logo-pipeline switch. Independent from [`Self::epg_enabled`]: the
+    /// settings page exposes both separately, so the EPG timeline can stay on
+    /// while logo download/hosting is off (and the other way round). Nothing in
+    /// the logo pipeline depends on the EPG timeline being enabled.
+    pub fn logos_enabled(&self) -> bool {
+        self.epg_runtime_cfg().logo.enabled
+    }
+
     /// Replace the runtime EPG/logos configuration (settings-page save).
     pub fn set_epg_runtime_cfg(&self, cfg: EpgRuntimeCfg) {
         *self.epg_cfg.write().unwrap_or_else(|e| e.into_inner()) = cfg;

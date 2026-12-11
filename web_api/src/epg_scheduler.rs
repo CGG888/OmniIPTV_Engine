@@ -242,6 +242,7 @@ fn fail_result(p: &EpgProvider, error: String) -> EpgRunResult {
         kept: 0,
         changed: 0,
         error: Some(error),
+        not_modified: false,
         at_ms: now_ms(),
     }
 }
@@ -257,6 +258,7 @@ fn unchanged_result(p: &EpgProvider) -> EpgRunResult {
         kept: 0,
         changed: 0,
         error: None,
+        not_modified: true,
         at_ms: now_ms(),
     }
 }
@@ -343,6 +345,7 @@ async fn fetch_provider(state: &Arc<AppState>, p: &EpgProvider) -> EpgRunResult 
                 kept: stats.kept,
                 changed: stats.changed,
                 error: None,
+                not_modified: false,
                 at_ms: now_ms(),
             }
         }

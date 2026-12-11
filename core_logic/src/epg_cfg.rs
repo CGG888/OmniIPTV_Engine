@@ -18,6 +18,10 @@ use crate::settings::{EpgLogoSettings, EpgSettings};
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct EpgLogoCfg {
+    /// Independent master switch for the logo pipeline (download worker,
+    /// `/logos/*` hosting and the admin logo routes), so operators can keep the
+    /// EPG timeline while logos are off.
+    pub enabled: bool,
     /// `local` = download into `dir` and serve from `/logos/...`;
     /// `url` = keep URLs only (compliance switch, worker inert).
     pub mode: String,
@@ -39,6 +43,7 @@ impl Default for EpgLogoCfg {
 impl From<&EpgLogoSettings> for EpgLogoCfg {
     fn from(s: &EpgLogoSettings) -> Self {
         Self {
+            enabled: s.enabled,
             mode: s.mode.clone(),
             dir: s.dir.clone(),
             batch_concurrency: s.batch_concurrency,

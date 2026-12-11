@@ -88,6 +88,7 @@ function epgCloseProg() {
 
 // ---- P4 logo list client state (kept across re-renders) ----
 var epgLogosAll = [];      // full row snapshot (refreshed on each pane render)
+var epgProviders = [];     // provider snapshot (used by the edit dialog)
 var epgLogoLimit = 10;     // rows per page: 10 | 50 | 100 | 1e9 ("all")
 var epgLogoFilter = "all"; // status filter: all | ok | missing | retry | pending | no_url
 var epgLogoPage = 1;       // 1-based page of the filtered list
@@ -276,11 +277,16 @@ function epgJobBodyHtml(job) {
   if (last.length) {
     s.push('<table class="tbl"><thead><tr><th>时间</th><th>Provider</th><th>结果</th><th>read/kept/changed</th><th>错误</th></tr></thead><tbody>');
     last.forEach(function (r) {
-      var okTxt = r.ok ? '<span class="badge b-green">ok</span>' : '<span class="badge b-red">fail</span>';
+      var okTxt = r.ok
+        ? (r.not_modified
+          ? '<span class="badge b-gray" title="条件 GET 命中 304：源文件未变化，未重新解析导入">未变化</span>'
+          : '<span class="badge b-green">ok</span>')
+        : '<span class="badge b-red">fail</span>';
       var at = r.at_ms ? new Date(r.at_ms).toTimeString().slice(0, 8) : "-";
+      var counts = r.not_modified ? "—" : ((r.read || 0) + "/" + (r.kept || 0) + "/" + (r.changed || 0));
       s.push("<tr><td>" + epgEsc(at) + "</td><td>" + epgEsc(r.provider_name || r.provider_id) +
         "</td><td>" + okTxt +
-        "</td><td>" + (r.read || 0) + "/" + (r.kept || 0) + "/" + (r.changed || 0) +
+        "</td><td>" + counts +
         "</td><td>" + epgEsc(r.error || "") + "</td></tr>");
     });
     s.push("</tbody></table>");
@@ -326,6 +332,7 @@ function epgPanes(st, lg) {
 
   // ---- P2 providers ----
   var provs = st.providers || [];
+  epgProviders = provs;
   h.push('<div class="panel"><h2>数据源 (Provider)</h2><div style="padding:10px 16px">');
   h.push('<div class="row" style="gap:6px;flex-wrap:wrap;padding-bottom:8px">' +
     '<input id="epgNewName" placeholder="名称，如 51zmt" style="max-width:140px">' +
@@ -343,6 +350,7 @@ function epgPanes(st, lg) {
         ? ' <span class="badge b-amber" title="失败冷却至 ' + new Date(cd).toLocaleTimeString() + '，自动抓取轮会跳过">冷却中</span>'
         : "";
       var acts = "";
+      acts += epgAct("编辑", "epgEditProvider(" + p.id + ")");
       acts += epgAct(p.enabled ? "停用" : "启用", "epgToggle(" + p.id + "," + (p.enabled ? "false" : "true") + ")");
       acts += epgAct("测试", "epgTest(" + p.id + ")");
       acts += epgAct("抓取", "epgFetchOne(" + p.id + ")");
@@ -365,6 +373,10 @@ function epgPanes(st, lg) {
   });
   h.push('<div class="panel"><h2>台标（本地 ' + epgEsc(lg.dir || "-") + "，模式 " + epgEsc(lg.mode || "local") +
     "）</h2><div style='padding:10px 16px'>");
+  if (lg.enabled === false) {
+    h.push('<p class="note">台标总开关已关闭（设置 → EPG / 台标 → 台标总开关）：不再下载/迁移台标，"补抓"接口返回未启用；' +
+      "下面的注册表仍可查看历史结果。</p>");
+  }
   h.push("<p>共 " + rows.length + " 频道 · 台标URL " + (counts.ok + counts.missing + counts.retry + counts.pending) +
     " · ok " + (counts.ok || 0) + " · 待处理 " + (counts.missing + counts.retry + counts.pending) +
     " · 无URL " + (counts.no_url || 0) + "</p>");
@@ -382,7 +394,7 @@ function epgPanes(st, lg) {
       return '<option value="' + s[0] + '"' + (epgLogoFilter === s[0] ? " selected" : "") + ">" + s[1] + "</option>";
     }).join("") +
     "</select></label>" +
-    epgAct("补抓缺失", "epgRefetch(false)") + epgAct("全部重抓", "epgRefetch(true)") + "</div>");
+    (lg.enabled === false ? "" : (epgAct("补抓缺失", "epgRefetch(false)") + epgAct("全部重抓", "epgRefetch(true)"))) + "</div>");
   h.push('<div class="well" style="height:340px;overflow:auto">' +
     '<div id="epgLogoBox"></div></div>');
   h.push('<div id="epgLogoPager" style="padding:8px 2px 0;display:flex;gap:6px;align-items:center;flex-wrap:wrap"></div>');
@@ -424,6 +436,37 @@ function epgAddProvider() {
 }
 function epgToggle(id, on) {
   epgCall("/api/epg/admin/providers/" + id, "PATCH", { enabled: on });
+}
+// Edit a provider in place (PATCH /api/epg/admin/providers/:id). Collect every
+// field first and send one PATCH, so cancelling at any prompt leaves it untouched.
+async function epgEditProvider(id) {
+  var p = null;
+  epgProviders.forEach(function (x) { if (Number(x.id) === Number(id)) p = x; });
+  if (!p) { epgToast("provider #" + id + " 不在当前列表里，请刷新", false); return; }
+  var tag = "编辑 Provider #" + id;
+  var name = await window.uiPrompt("名称", { title: tag, value: p.name || "", okText: "下一步" });
+  if (name === null) return;
+  if (!name) { epgToast("名称不能为空", false); return; }
+  var url = await window.uiPrompt("XMLTV / DIYP 地址（http(s)://…）", {
+    title: tag + " · URL", value: p.url || "", okText: "下一步",
+  });
+  if (url === null) return;
+  if (!/^https?:\/\//i.test(url)) { epgToast("URL 必须以 http:// 或 https:// 开头", false); return; }
+  var kind = await window.uiPrompt("类型：xmltv 或 diyp", {
+    title: tag + " · 类型", value: p.kind || "xmltv", okText: "下一步",
+  });
+  if (kind === null) return;
+  kind = String(kind).toLowerCase();
+  if (kind !== "xmltv" && kind !== "diyp") { epgToast("类型只能是 xmltv 或 diyp", false); return; }
+  var prioRaw = await window.uiPrompt("优先级（数字，越小越优先）", {
+    title: tag + " · 优先级", value: String(p.priority == null ? 0 : p.priority), okText: "保存",
+  });
+  if (prioRaw === null) return;
+  var prio = parseInt(prioRaw, 10);
+  if (isNaN(prio)) { epgToast("优先级必须是数字", false); return; }
+  epgCall("/api/epg/admin/providers/" + id, "PATCH", {
+    name: name, kind: kind, url: url, priority: prio,
+  }, "已更新 provider #" + id);
 }
 function epgTest(id) {
   epgCall("/api/epg/admin/providers/" + id + "/test", "POST", {}, "已发起单源测试抓取");
