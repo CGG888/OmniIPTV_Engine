@@ -390,9 +390,18 @@
   // panel only scrolls once it exceeds the budget. Detail rows (expandable
   // subscriber lists) are never counted toward the row budget.
   var VISIBLE_ROWS = 5;
+  // The three detail blocks live in one fixed-height tab box (2026-12-12), so a
+  // per-table row budget would fight the pane's flex height: let CSS own the
+  // height and keep every table scrolling inside the pane instead.
+  var TABBED = true;
   function capRows(wrapId, force) {
     var wrap = document.getElementById(wrapId);
     if (!wrap) return;
+    if (TABBED) {
+      wrap.style.height = "";
+      wrap.style.maxHeight = "";
+      return;
+    }
     var rows = [];
     var trs = wrap.querySelectorAll("tbody > tr");
     for (var i = 0; i < trs.length; i++) {
@@ -1222,6 +1231,46 @@
   });
 
   loadOpenKeys(); // restore previously expanded 播放客户端订阅 rows
+  // Tabs for the three lower blocks. The panes keep a fixed height declared in
+  // status.css, so switching never reflows the page; anything that measures the
+  // DOM (log auto-scroll) is re-run when its pane becomes visible.
+  var TAB_KEY = "omniStatusTab";
+  function initTabs() {
+    var bar = document.querySelector(".tabs");
+    if (!bar) return;
+    var tabs = Array.prototype.slice.call(bar.querySelectorAll(".tab"));
+    var panes = { clients: $("paneClients"), sources: $("paneSources"), log: $("paneLog") };
+    function activate(name, focus) {
+      if (!panes[name]) name = "clients";
+      var i;
+      for (i = 0; i < tabs.length; i++) {
+        var on = tabs[i].getAttribute("data-tab") === name;
+        tabs[i].classList.toggle("active", on);
+        tabs[i].setAttribute("aria-selected", on ? "true" : "false");
+      }
+      for (var k in panes) if (panes[k]) panes[k].classList.toggle("active", k === name);
+      try { localStorage.setItem(TAB_KEY, name); } catch (e) {}
+      if (name === "log") {
+        var bx = $("logBox");
+        if (bx && $("logFollow").checked) bx.scrollTop = bx.scrollHeight;
+      }
+      if (focus) {
+        var btn = bar.querySelector('[data-tab="' + name + '"]');
+        if (btn) btn.focus();
+      }
+    }
+    for (var t = 0; t < tabs.length; t++) {
+      (function (tab) {
+        tab.addEventListener("click", function () { activate(tab.getAttribute("data-tab"), false); });
+      })(tabs[t]);
+    }
+    var saved = null;
+    try { saved = localStorage.getItem(TAB_KEY); } catch (e) {}
+    activate(saved || "clients", false);
+    window.omniStatusTab = activate;
+  }
+
+  initTabs();
   initRefreshSelect();
   wsConnect();
   load();

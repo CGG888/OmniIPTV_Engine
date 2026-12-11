@@ -551,7 +551,13 @@ enum Observe {
 /// It is a **transient** cost: the queue only exists while a viewer waits for its
 /// FCC handover, and it is released (`shrink_to_fit`) the moment the switch
 /// happens.
-const HOLD_QUEUE_FRAMES: usize = 8192;
+///
+/// 2026-12-12: 8192 → 16384. The 4K channels burst much longer than the HD ones
+/// (field: 6,894–10,059 held frames for CCTV-4K / 广东卫视4K against ~1,800 for
+/// HD), and at 8192 the cap was one long burst away from dropping the newest
+/// arrivals (a hole at the live edge right at the switch). 16384 frames ≈ 21 MB
+/// at 1350 B/frame, and only while a 4K viewer waits for its hand-over.
+const HOLD_QUEUE_FRAMES: usize = 16384;
 
 /// Ceiling for [`Subscriber::pending`] on the **live** path (frames owed to a
 /// client whose socket is full). 4096 frames ≈ 5.5 MB at 1350 B/frame — low
@@ -645,6 +651,11 @@ const HANDOVER_CATCHUP_KEEP: usize = 400;
 /// How far into the kept window the search for a decodable restart point looks
 /// (≈1 GOP at 9 Mbps). A skipped section should end on an I-frame whenever one
 /// is close by, otherwise the decoder would be handed mid-GOP bytes.
+///
+/// Only the tests use it now: the live path goes through [`live_skip_len`],
+/// which searches the whole window and refuses to cut at all when no
+/// random-access frame is found (2026-12-12).
+#[cfg(test)]
 const HANDOVER_IFRAME_SEARCH: usize = 200;
 
 /// What a TS packet carries, as far as the handover cares.
@@ -1059,6 +1070,11 @@ pub fn is_restart_frame(frame: &[u8]) -> bool {
 /// Returns the number of frames to drop from the front (0 = keep everything).
 /// Used when a client has shown it cannot drain the catch-up: it keeps a short
 /// window near live instead of a backlog it will never finish.
+///
+/// Test-only since 2026-12-12: the live hand-over path uses [`live_skip_len`],
+/// which never falls back to an exact (mid-GOP) cut. This one stays as the
+/// reference for the old policy and as the fixture the restart-point tests use.
+#[cfg(test)]
 fn catchup_cut(frames: &[(RtpStamp, Vec<u8>)], keep: usize) -> usize {
     if frames.len() <= keep {
         return 0;
@@ -1089,6 +1105,17 @@ fn live_skip_len(frames: &[(RtpStamp, Vec<u8>)], target: usize, search: usize) -
     let start = frames.len() - target;
     let end = start.saturating_add(search).min(frames.len());
     (start..end).find(|&i| is_restart_frame(&frames[i].1))
+}
+
+/// True when a held multicast window must **not** be handed to the decoder.
+///
+/// 2026-12-12: any missing frame counts. The old rule was "≥256 frames or ≥5% of
+/// the window", so smaller holes were delivered — and a decoder shows a hole as
+/// 花屏 until the next random-access frame. The 4K field capture of that day had
+/// 1–47 missing TS packets at the seam and the picture stayed broken to the next
+/// IDR (≈1 s). A short freeze is the cheaper trade.
+fn handover_window_is_holey(expected: i32, held: usize) -> bool {
+    expected > 0 && (held as i32) < expected
 }
 
 
@@ -1532,16 +1559,14 @@ struct ChannelState {
 /// frame or the decoder shows garbage until the next one (field 2026-10-04:
 /// `NOT seamless — the player loses 6825 packets` after a premature FMT 4 switch).
 const REANCHOR_MIN_HOLE_PACKETS: i32 = 512;
-/// A hand-over window with at least this many missing frames…
-const REANCHOR_MIN_WINDOW_MISSING: i32 = 256;
-/// …or at least this percentage of it is not handed to the decoder at all.
+/// Any hole in the held multicast window is now a reason to re-anchor instead of
+/// handing the window over (2026-12-12). The thresholds used to be "≥256 frames
+/// or ≥5% of the window"; anything smaller was delivered, and the decoder showed
+/// it as 花屏 until the next random-access frame. The 4K capture of 2026-12-12 is
+/// the field case: a switch left 1–47 missing TS packets at the seam, the frame
+/// straddling it broke, and the picture stayed corrupted until the next IDR
+/// (≈1 s of 4K). A short freeze is the cheaper trade.
 ///
-/// The 2026-10-04 log is the reason: the multicast leg lost 208 frames of a
-/// 1940-frame window (10.7%) **while the same channel's unicast burst lost
-/// none** on the same line at 56% load — the decoder would show that as 花屏 up
-/// to the next random-access frame anyway, so a short freeze is the better
-/// trade. A merely speckled window (1-2%) is still delivered.
-const REANCHOR_WINDOW_MISSING_PCT: i32 = 5;
 /// How long a re-anchored subscriber waits for a random-access frame before
 /// taking whatever arrives: a freeze has to end.
 const REANCHOR_WAIT: Duration = Duration::from_secs(3);
@@ -3979,7 +4004,9 @@ fn channel_rx_loop_inner(channel: &Arc<Channel>) {
                                      frames at offset {} → seq_delta {}, ts_delta {} = {:.0} \
                                      ticks/frame; ≈ one steady frame rate means a continuous stream \
                                      that lost packets, a different ratio means the stream itself \
-                                     restarted) — the flush hands those holes to the decoder",
+                                     restarted) — so this subscriber re-anchors on the next \
+                                     random-access frame instead of handing a broken window to \
+                                     the decoder",
                                     sub.id,
                                     expected - queued.len() as i32,
                                     gaps,
@@ -4025,20 +4052,20 @@ fn channel_rx_loop_inner(channel: &Arc<Channel>) {
                                 Some(p) => p < 0 || p >= REANCHOR_MIN_HOLE_PACKETS,
                                 None => true,
                             };
-                            // A window that is **holey** is the other reason to freeze
-                            // rather than decode: the decoder shows those holes as 花屏
-                            // until the next random-access frame anyway. The field case
-                            // that defines it: the multicast leg lost 208 frames of a
-                            // 1940-frame window while the same channel's unicast burst
-                            // lost none, on the same line, at 56% load.
+                            // A window with **any** hole is not handed over: the
+                            // decoder shows a gap as 花屏 until the next
+                            // random-access frame. The thresholds used to be "≥256
+                            // frames or ≥5% of the window", so a few lost packets
+                            // were delivered anyway — the 4K capture of 2026-12-12
+                            // had 1–47 missing TS packets at the seam and the
+                            // picture stayed broken until the next IDR. A short
+                            // freeze is the cheaper trade.
                             let missing = if expected > 0 {
                                 (expected - queued.len() as i32).max(0)
                             } else {
                                 0
                             };
-                            let holey = expected > 0
-                                && (missing >= REANCHOR_MIN_WINDOW_MISSING
-                                    || missing * 100 >= expected * REANCHOR_WINDOW_MISSING_PCT);
+                            let holey = handover_window_is_holey(expected, queued.len());
                             if (!h.met() && off_far) || holey {
                                 let why = if holey {
                                     format!("the window is missing {} of {} frames", missing, expected)
@@ -4072,10 +4099,16 @@ fn channel_rx_loop_inner(channel: &Arc<Channel>) {
                             sub.handover_backlog = true;
                             if h.live_jump() {
                                 // `?fcc_handover=live`: never make the client catch
-                                // up. Keep only the newest window (aligned to a
-                                // decodable frame) — one short jump instead of a
-                                // backlog this player may not be able to hold.
-                                let cut = catchup_cut(&queued, HANDOVER_CATCHUP_KEEP);
+                                // up. Keep only the newest window, and only when it
+                                // can start on a random-access frame: a mid-GOP cut is
+                                // 花屏 until the next I-frame (the 2026-12-12 4K
+                                // capture started on a TRAIL_N and stayed broken for
+                                // ≈1 s). When no such frame exists nearby, the whole
+                                // backlog is handed over instead — one GOP of extra
+                                // latency beats corruption.
+                                let cut =
+                                    live_skip_len(&queued, HANDOVER_CATCHUP_KEEP, queued.len())
+                                        .unwrap_or(0);
                                 if cut > 0 {
                                     let first = queued.first().map(|(s, _)| s.seq);
                                     let ms = cut as u64 * 1000 / 1100;
@@ -4092,6 +4125,14 @@ fn channel_rx_loop_inner(channel: &Arc<Channel>) {
                                         cut,
                                         ms,
                                         first,
+                                        queued.len()
+                                    );
+                                } else if queued.len() > HANDOVER_CATCHUP_KEEP {
+                                    info!(
+                                        "handover subscriber #{}: live mode — no random-access \
+                                         frame to cut on in the newest {} buffered frames; handing \
+                                         the backlog over instead of a mid-GOP cut",
+                                        sub.id,
                                         queued.len()
                                     );
                                 }
@@ -5480,6 +5521,47 @@ mod tests {
             Some(720)
         );
         assert_eq!(catchup_cut(&frames, HANDOVER_CATCHUP_KEEP), 720);
+    }
+
+    /// 2026-12-12: a held window with **any** hole is re-anchored instead of handed
+    /// over — 1–47 missing TS packets were enough to corrupt a 4K frame at the
+    /// seam and keep the picture broken until the next IDR.
+    #[test]
+    fn any_hole_makes_a_handover_window_unreachable_to_the_decoder() {
+        assert!(!handover_window_is_holey(0, 0), "an unmeasured window is not a hole");
+        assert!(!handover_window_is_holey(1000, 1000));
+        assert!(handover_window_is_holey(1000, 999));
+        assert!(handover_window_is_holey(1000, 0));
+    }
+
+    /// `?fcc_handover=live` must not cut mid-GOP: with no random-access frame in
+    /// the window the backlog is handed over whole. The old `catchup_cut` fallback
+    /// is exactly what produced the TRAIL_N start in the 2026-12-12 capture.
+    #[test]
+    fn live_mode_refuses_a_mid_gop_cut() {
+        let p_slice = ts_pes_frame(1, true);
+        let frames: Vec<(RtpStamp, Vec<u8>)> = (0..2000u16)
+            .map(|i| {
+                (
+                    RtpStamp {
+                        seq: i,
+                        ts: i as u32 * 3600,
+                    },
+                    p_slice.clone(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            live_skip_len(&frames, HANDOVER_CATCHUP_KEEP, frames.len()),
+            None,
+            "no restart point ⇒ keep the whole backlog instead of a mid-GOP cut"
+        );
+        let mut with_idr = frames.clone();
+        with_idr[1800].1 = ts_pes_frame(5, true);
+        assert_eq!(
+            live_skip_len(&with_idr, HANDOVER_CATCHUP_KEEP, with_idr.len()),
+            Some(1800)
+        );
     }
 
     /// The regression this fix exists for: the field's hand-over windows were 5550

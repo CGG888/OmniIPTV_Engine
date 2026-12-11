@@ -4303,3 +4303,40 @@ RTSP、HTTP 三种链路。要求整表口径统一。
 
 ## Review
 2026-12-11 13:36：功能、门禁、实机验证全部通过（commit 806c565 / docs 88cf7a9）；已验收并推送，CI run 48721671085 的 cargo check 与 cargo test 双 success。
+
+# 2026-12-11 单播源健康 / 切台会话残留 / FCC 花屏（IPTV-SESSION-V11）
+
+背景：用户 m09263 反馈——①单播播放后频道管理里的对应单播没有标记为正常（能播应标正常、不能播标失败），现在健康/播放状态一直是「未播放」；②播放器 CCTV-1 切到 CCTV-2 时，CCTV-1 的所有单播行都会留在「播放客户端订阅」里；③组播 FCC 单播阶段太短，FCC→组播切换时轻微花屏，希望延长 FCC 读取。
+
+## 任务清单
+
+- [x] 1. [web_api] 引擎回写单播源结果：http_proxy / rtsp_proxy 首次握手成功按（频道, 源序号）写 channel_source_status ok=1，失败写 ok=0+err（不再依赖控制台上报）
+- [x] 2. [web_api] 切台清理：unicast_sessions 记录会话所属频道，同一客户端 IP 切换频道时取消旧频道会话行
+- [x] 3. [core_network] FCC 单播阶段可配置延长 + 切换更稳（handover 相关常量入配置）
+- [x] 4. [gate] WSL 门禁 sync→check→test 通过（check #650 exit=0 6.3s；test #651 exit=0 26.6s，web_api 114 passed 含 `zapping_cancels_the_previous_channel_of_the_same_player`）
+- [x] 5. [deploy+verify] 部署路由器，实机验证通过（1ceea08，md5 508f2c17…，DB 备份 20261211233918）：CCTV-1 源 #2 播放后 `/api/diag` → `play_status={ok:true,at_ms:1797003568061}`；再播 CCTV-2 源 #2 → `{ok:true,at_ms:1797003660952}`；切台后 `streaming.unicast` 始终 1 行（旧频道行立即消失）；FCC 日志 SEAMLESS 335 / 上限命中 0
+- [x] 6. [docs] 开发参考 / 文档更新日志 / 经验与教训 / 任务台账
+- [x] 7. [ship] commit → 门禁出包 → 实体机验收 → push → CI
+- [x] 8. [report] 汇报用户 m09263
+
+## Review
+
+2026-12-11 23:43: V11 完成并推送 `1ceea08`（feat(session): record unicast source health and drop the previous channel on zap）+ 文档 `c63975d`；本地门禁 check #650 / test #651（114 passed），干净包 11,423,400 B 部署路由器，验收通过后自动推送；CI run 48816476079（check/test 双绿）。FCC 实证：交接通常 1.5–1.9 s 会合结束，`UNICAST_MAX` 3s→6s、`HANDOVER_WAIT` 3s→4s 仅为余量；花屏嫌疑为交接时 1258–1533 帧 backlog，可用 `?fcc_handover=live` A/B。
+
+# 2026-12-12 FCC 交接零花屏 + 状态页 Tab（IPTV-FCC-SEAM）
+
+背景：用户 m10002 批准 A+B+C——①FCC 转组播花屏（4K 必现、其他频道概率性）；②把 /status 的「播放客户端订阅」「逻辑频道·源健康与熔断器」「运行日志」三块合并成 Tab。
+
+## 任务清单
+
+- [x] 1. [core] 交接窗口“任意缺失即 re-anchor”：新增 handover_window_is_holey，删除 256 帧/5% 阈值，REANCHOR_WAIT 3s
+- [x] 2. [core] live 模式禁止 mid-GOP 切：live_skip_len(..., queued.len())，无随机访问帧则整窗交接；catchup_cut/HANDOVER_IFRAME_SEARCH 降为 #[cfg(test)]
+- [x] 3. [core] HOLD_QUEUE_FRAMES 8192→16384（4K held 6,894–10,059 帧）
+- [x] 4. [test] 单测 any_hole_makes_a_handover_window_unreachable_to_the_decoder、live_mode_refuses_a_mid_gop_cut（core_network 87 passed）
+- [x] 5. [status] 三块合一 Tab（.tabs/.tabpanels、capRows 回归 flex、localStorage omniStatusTab、旧 id 保留）
+- [x] 6. [docs] 开发参考（FCC 表 + /status Tab + HOLD_QUEUE_FRAMES）、文档更新日志、经验与教训、任务台账
+- [x] 7. [gate] check #659 exit 0（6.5s）、test #660 exit 0（24.6s，web_api 114 / core_network 87）
+- [ ] 8. [deploy+verify] 部署路由器：≥6 次 4K + ≥6 次 HD 换台抓包，解码级错误行数对比、首个切换帧是否 IDR、/status Tab 截图
+- [ ] 9. [ship] commit → 自动门禁出包 → 实体机验收 → push → CI
+
+## Review

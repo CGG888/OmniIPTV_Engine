@@ -76,12 +76,9 @@ canvas.trend-cv { width: 100%; height: 60px; display: block; background: var(--b
   font-size: 10.5px; line-height: 1.55; overflow: hidden; white-space: nowrap;
   text-overflow: ellipsis; }
 
-/* ---------- sub-sections inside one merged panel (播放客户端订阅) ---------- */
-.subhead { display: flex; align-items: center; gap: 8px; flex-wrap: wrap;
-  padding: 6px 16px 8px; font-size: 12.5px; font-weight: 700; color: var(--ink-2); }
-.subhead.sep { margin-top: 10px; padding-top: 14px; border-top: 1px solid var(--line); }
-.subhead .sub-note { font-weight: 400; font-size: 11.5px; color: var(--ink-3); }
-.subhead .count { font-weight: 400; }
+/* ---------- (removed) sub-sections inside one merged panel ----------
+ * 2026-12-12: the three lower blocks are now separate tabs, so the subhead
+ * divider/heading rules are gone; each tab keeps its own .pane-head. */
 
 /* ---------- log panel ---------- */
 .logbar { display: flex; flex-wrap: wrap; gap: 8px; align-items: center;
@@ -111,3 +108,32 @@ canvas.trend-cv { width: 100%; height: 60px; display: block; background: var(--b
 .lg-trace .lg-badge { background: var(--gray-bg); color: var(--ink-2); }
 .logmeta { color: var(--ink-3); font-size: 11px; padding: 6px 16px; border-top: 1px solid var(--line);
   word-break: break-all; }
+
+/* Lower half as tabs (user request, 2026-12-12): the three detail blocks share
+ * ONE fixed-height box, so switching tabs never changes the page length. Each
+ * pane is a flex column; the scrolling child (table wrap / log box) absorbs the
+ * spare height and the header/counters stay pinned. */
+.tabs { display: flex; gap: 4px; align-items: flex-end; padding: 10px 16px 0;
+  border-bottom: 1px solid var(--line); }
+.tab { appearance: none; border: 1px solid transparent; border-bottom: none; background: transparent;
+  color: var(--ink-3); font: inherit; font-size: 13px; line-height: 1; padding: 9px 14px;
+  border-radius: 8px 8px 0 0; cursor: pointer; }
+.tab:hover { color: var(--ink); background: var(--bg-soft); }
+.tab.active { color: var(--ink); background: var(--bg-sunken); border-color: var(--line); font-weight: 600; }
+.tab:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
+.tabpanels { position: relative; height: 560px; }
+.tabpane { position: absolute; inset: 0; display: none; flex-direction: column; min-height: 0;
+  padding: 10px 16px 12px; }
+.tabpane.active { display: flex; }
+.pane-head { display: flex; align-items: baseline; gap: 10px; margin-bottom: 6px; }
+.pane-title { font-size: 14px; font-weight: 600; color: var(--ink); }
+.pane-meta { color: var(--ink-3); font-size: 12px; }
+.pane-meta.right { margin-left: auto; }
+.pane-note { color: var(--ink-3); font-size: 12px; line-height: 1.5; margin-bottom: 8px; }
+.pane-head .pane-note { margin-bottom: 0; }
+.tabpane .tblwrap { flex: 1 1 auto; min-height: 0; }
+.tabpane .counters { flex: 0 0 auto; }
+.tabpane .logbar { flex: 0 0 auto; }
+.tabpane #logBox { flex: 1 1 auto; min-height: 0; max-height: none; }
+.tabpane .logmeta { flex: 0 0 auto; }
+@media (max-width: 900px) { .tabpanels { height: 640px; } }
