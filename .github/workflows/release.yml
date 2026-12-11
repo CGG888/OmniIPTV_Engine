@@ -63,15 +63,15 @@ on:
   workflow_dispatch:
     inputs:
       profile:
-        description: '架构组合（⚠️ 当前 ALL_TARGETS 仅启用 amd64，其他组合暂等同 amd64）'
+        description: '架构组合（tag 发版默认 core；包管理器产物见 packaging/openwrt/install.sh）'
         type: choice
         required: true
-        default: amd64
+        default: core
         options:
-          - amd64    # 当前唯一启用
-          - core     # amd64 + x86_32 + arm64 + armv7 + armv6（恢复中）
-          - full     # core + armv5（恢复中）
-          - ci       # amd64 + arm64 + armv7（恢复中）
+          - amd64    # x86_64 only (fastest smoke build)
+          - core     # amd64 + x86_32 + arm64 + armv7（tag 发版默认）
+          - full     # core + armv6 + armv5（老设备，只有 tar.gz）
+          - ci       # amd64 + arm64 + armv7
 
 permissions:
   contents: write
@@ -149,15 +149,18 @@ jobs:
         run: |
           set -euo pipefail
 
-          # ⚠️ 临时状态：先只编译 amd64。验证通过后把下方注释掉的条目
-          #    移回 ALL_TARGETS 数组即可恢复对应架构（注意保持 JSON 逗号）。
-          #   {"label":"x86_32","triple":"i686-unknown-linux-musl"},
-          #   {"label":"arm64","triple":"aarch64-unknown-linux-musl"},
-          #   {"label":"armv7","triple":"armv7-unknown-linux-musleabihf"},
-          #   {"label":"armv6","triple":"arm-unknown-linux-musleabihf"},
-          #   {"label":"armv5","triple":"armv5te-unknown-linux-musleabi"},
+          # `owrt` is the OpenWrt package arch written into the .ipk/.apk control
+          # data (what opkg/apk compare against /etc/openwrt_release DISTRIB_ARCH);
+          # `pkg` says whether this build publishes .ipk/.apk assets, or only the
+          # portable tar.gz. Package archs are the families the installer script
+          # maps device arches to (see packaging/openwrt/install.sh).
           ALL_TARGETS='[
-            {"label":"amd64","triple":"x86_64-unknown-linux-musl"}
+            {"label":"amd64",  "triple":"x86_64-unknown-linux-musl",      "owrt":"x86_64",                       "pkg":"true"},
+            {"label":"x86_32", "triple":"i686-unknown-linux-musl",        "owrt":"i386_pentium4",                "pkg":"true"},
+            {"label":"arm64",  "triple":"aarch64-unknown-linux-musl",     "owrt":"aarch64_cortex-a53",           "pkg":"true"},
+            {"label":"armv7",  "triple":"armv7-unknown-linux-musleabihf", "owrt":"arm_cortex-a7_neon-vfpv4",     "pkg":"true"},
+            {"label":"armv6",  "triple":"arm-unknown-linux-musleabihf",   "owrt":"arm_arm1176jzf-s_vfp",         "pkg":"false"},
+            {"label":"armv5",  "triple":"armv5te-unknown-linux-musleabi", "owrt":"arm_arm926ej-s",               "pkg":"false"}
           ]'
 
           PROFILE_IN="${{ inputs.profile }}"
@@ -173,8 +176,8 @@ jobs:
           case "$PROFILE" in
             amd64) KEEP="amd64" ;;
             ci)    KEEP="amd64 arm64 armv7" ;;
+            core)  KEEP="amd64 x86_32 arm64 armv7" ;;
             full)  KEEP="amd64 x86_32 arm64 armv7 armv6 armv5" ;;
-            core)  KEEP="amd64 x86_32 arm64 armv7 armv6" ;;
             *)     echo "unknown profile: $PROFILE" >&2; exit 1 ;;
           esac
 
@@ -360,11 +363,32 @@ jobs:
             "target/$TRIPLE/release/omniiptv-engine" \
             "$VER" "$LABEL" "$PWD"
 
+      # .ipk (opkg ≤ 24.10) + .apk (apk-tools 3, ≥ 25.12) from the same binary.
+      # apk-tools 3 is not shipped by the runner image, so fetch Alpine's static
+      # build and let make-ipks.sh use it (`.ipk` needs no tooling).
+      - name: Package OpenWrt packages (.ipk / .apk)
+        if: matrix.pkg == 'true'
+        env:
+          VER: ${{ needs.resolve.outputs.version }}
+          OWRT: ${{ matrix.owrt }}
+        run: |
+          set -eu
+          BASE=https://dl-cdn.alpinelinux.org/alpine/latest-stable/main/x86_64
+          F=$(curl -fsSL "$BASE/" | grep -o 'apk-tools-static-[0-9][^"]*\.apk' | head -n1)
+          test -n "$F" || { echo "::error::apk-tools-static not listed at $BASE"; exit 1; }
+          mkdir -p apk-tools && curl -fsSL -o apk-tools.apk "$BASE/$F"
+          tar -xzf apk-tools.apk -C apk-tools 2>/dev/null || true
+          APK=$(find apk-tools -name apk.static -type f | head -n1)
+          chmod +x "$APK"; "$APK" --version
+          APK_TOOLS="$PWD/$APK" bash packaging/openwrt/make-ipks.sh \
+            "target/$TRIPLE/release/omniiptv-engine" "$VER" "$OWRT" "$PWD"
+          ls -l ./*.ipk ./*.apk
+
       # 发布产物：**直接传成 Release 资产**（Release 资产不占 Actions 存储配额，
       # 配额爆了也照样能发版 —— run 36146951550 的教训）。同时传一个 `.sha256` 边车
       # 文件，release job 只汇总这些几百字节的小文件就能拼出 sha256sums.txt，
       # 不必把 4 MB 级的 tar.gz 再下载回来。
-      - name: Publish package to the release (tag builds only)
+      - name: Publish packages to the release (tag builds only)
         if: needs.resolve.outputs.release == 'true'
         env:
           GH_TOKEN: ${{ github.token }}
@@ -386,7 +410,10 @@ jobs:
             fi
           }
 
-          for f in omniiptv-engine-*.tar.gz; do
+          FILES=$(ls -1 omniiptv-engine-*.tar.gz omniiptv-engine_*.ipk omniiptv-engine_*.apk \
+                    luci-app-omniiptv_*.ipk luci-app-omniiptv_*.apk 2>/dev/null || true)
+          [ -n "$FILES" ] || { echo "::error::no assets to publish"; exit 1; }
+          for f in $FILES; do
             NAME=$(basename "$f")
             sha256sum "$f" > "$NAME.sha256"
             for ASSET in "$NAME" "$NAME.sha256"; do
@@ -704,11 +731,32 @@ jobs:
             "target/$TRIPLE/release/omniiptv-engine" \
             "$VER" "$LABEL" "$PWD"
 
+      # .ipk (opkg ≤ 24.10) + .apk (apk-tools 3, ≥ 25.12) from the same binary.
+      # apk-tools 3 is not shipped by the runner image, so fetch Alpine's static
+      # build and let make-ipks.sh use it (`.ipk` needs no tooling).
+      # This job is not in the matrix, so its package arch is hardcoded here.
+      - name: Package OpenWrt packages (.ipk / .apk)
+        env:
+          VER: ${{ needs.resolve.outputs.version }}
+          OWRT: mipsel_24kc
+        run: |
+          set -eu
+          BASE=https://dl-cdn.alpinelinux.org/alpine/latest-stable/main/x86_64
+          F=$(curl -fsSL "$BASE/" | grep -o 'apk-tools-static-[0-9][^"]*\.apk' | head -n1)
+          test -n "$F" || { echo "::error::apk-tools-static not listed at $BASE"; exit 1; }
+          mkdir -p apk-tools && curl -fsSL -o apk-tools.apk "$BASE/$F"
+          tar -xzf apk-tools.apk -C apk-tools 2>/dev/null || true
+          APK=$(find apk-tools -name apk.static -type f | head -n1)
+          chmod +x "$APK"; "$APK" --version
+          APK_TOOLS="$PWD/$APK" bash packaging/openwrt/make-ipks.sh \
+            "target/$TRIPLE/release/omniiptv-engine" "$VER" "$OWRT" "$PWD"
+          ls -l ./*.ipk ./*.apk
+
       # 发布产物：**直接传成 Release 资产**（Release 资产不占 Actions 存储配额，
       # 配额爆了也照样能发版 —— run 36146951550 的教训）。同时传一个 `.sha256` 边车
       # 文件，release job 只汇总这些几百字节的小文件就能拼出 sha256sums.txt，
       # 不必把 4 MB 级的 tar.gz 再下载回来。
-      - name: Publish package to the release (tag builds only)
+      - name: Publish packages to the release (tag builds only)
         if: needs.resolve.outputs.release == 'true'
         env:
           GH_TOKEN: ${{ github.token }}
@@ -730,7 +778,10 @@ jobs:
             fi
           }
 
-          for f in omniiptv-engine-*.tar.gz; do
+          FILES=$(ls -1 omniiptv-engine-*.tar.gz omniiptv-engine_*.ipk omniiptv-engine_*.apk \
+                    luci-app-omniiptv_*.ipk luci-app-omniiptv_*.apk 2>/dev/null || true)
+          [ -n "$FILES" ] || { echo "::error::no assets to publish"; exit 1; }
+          for f in $FILES; do
             NAME=$(basename "$f")
             sha256sum "$f" > "$NAME.sha256"
             for ASSET in "$NAME" "$NAME.sha256"; do
@@ -937,6 +988,11 @@ jobs:
           echo "os          : $(grep -h PRETTY_NAME /etc/os-release 2>/dev/null | cut -d= -f2- | tr -d '"')"
           echo "release     : id=$RELEASE_ID tag=$TAG"
 
+      # The installer script is published as a release asset so the copy-paste
+      # one-liner `releases/latest/download/install.sh` always matches this tag.
+      - name: Checkout (for install.sh)
+        uses: actions/checkout@v4
+
       - name: Combine the per-arch checksums into sha256sums.txt
         run: |
           set -euo pipefail
@@ -952,11 +1008,11 @@ jobs:
           python3 - <<'PY' > sidecars.txt
           import json
           for a in json.load(open("assets.json")):
-              if a["name"].endswith(".tar.gz.sha256"):
+              if a["name"].endswith(".sha256"):
                   print(a["name"], a["id"])
           PY
           if [ ! -s sidecars.txt ]; then
-            echo "::error::release $RELEASE_ID carries no *.tar.gz.sha256 asset — the build jobs' release-asset upload did not run"
+            echo "::error::release $RELEASE_ID carries no *.sha256 asset — the build jobs' release-asset upload did not run"
             exit 1
           fi
           while read -r NAME ID; do
@@ -964,7 +1020,7 @@ jobs:
             curl -fsSL --retry 3 --connect-timeout 20 --max-time 300 "${AUTH[@]}" \
               -H "Accept: application/octet-stream" -o "$NAME" "$API/releases/assets/$ID" < /dev/null
           done < sidecars.txt
-          cat ./*.tar.gz.sha256 > sha256sums.txt
+          cat ./*.sha256 > sha256sums.txt
           echo "--- sha256sums.txt ---"
           cat sha256sums.txt
           echo "----------------------"
@@ -988,12 +1044,18 @@ jobs:
             fi
           }
 
-          # 1) 汇总校验和
+          # 1) 汇总校验和 + 一键安装脚本
           drop_asset sha256sums.txt
           curl -fsS --retry 3 --connect-timeout 20 --max-time 300 -X POST "${AUTH[@]}" \
             -H "Content-Type: text/plain" --data-binary @dist/sha256sums.txt \
             "$UPLOADS/releases/$RELEASE_ID/assets?name=sha256sums.txt" \
             -o /dev/null -w 'sha256sums.txt -> HTTP %{http_code}\n'
+
+          drop_asset install.sh
+          curl -fsS --retry 3 --connect-timeout 20 --max-time 300 -X POST "${AUTH[@]}" \
+            -H "Content-Type: text/x-shellscript" --data-binary @packaging/openwrt/install.sh \
+            "$UPLOADS/releases/$RELEASE_ID/assets?name=install.sh" \
+            -o /dev/null -w 'install.sh -> HTTP %{http_code}\n'
 
           # 2) 删掉边车文件，让 Release 资产列表与历史版本保持一致
           #    （只有 omniiptv-engine-*.tar.gz + sha256sums.txt）

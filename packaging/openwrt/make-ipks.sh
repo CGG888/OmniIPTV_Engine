@@ -1,16 +1,20 @@
 #!/bin/sh
-# Build the OpenWrt .ipk packages for OmniIPTV Engine from a **prebuilt static
-# binary** — no OpenWrt SDK, no cross toolchain, no network.
+# Build OpenWrt packages for OmniIPTV Engine from a **prebuilt static binary**
+# — no OpenWrt SDK, no cross toolchain, no network, no app signing.
 #
-# An OpenWrt .ipk is a **gzipped tar** holding three members: `debian-binary`,
-# `control.tar.gz` and `data.tar.gz` (not a Debian `ar` archive — opkg rejects
-# `ar` with "Malformed package file"), so any host with tar/gzip can produce
-# one. This is the packaging path used
-# by CI/release and by developers; `packaging/openwrt/Makefile` remains for
-# SDK/userspace builds.
+# Package managers on the target (OpenWrt switched from opkg to apk-tools 3 in
+# 25.12, so both are shipped):
+#   * `.ipk` — opkg (OpenWrt ≤ 24.10 / iStoreOS): a **gzipped tar** holding
+#     `debian-binary`, `control.tar.gz` and `data.tar.gz` (not a Debian `ar`
+#     archive — opkg rejects that with "Malformed package file").
+#   * `.apk` — apk-tools 3 (OpenWrt 25.12+, Alpine): produced by `apk mkpkg`
+#     from the same staged tree. Unsigned on purpose: install with
+#     `apk add --allow-untrusted ./pkg.apk` (OpenWrt images have no package key
+#     installed for a third-party repository, so signing adds no trust).
 #
 # usage: make-ipks.sh <path-to-static-binary> <version> <arch> <outdir>
 #        arch: x86_64 | aarch64_cortex-a53 | mipsel_24kc | arm_cortex-a7 | ...
+#        env:  APK_TOOLS=/path/to/apk  (static apk-tools; omitted => skip .apk)
 set -eu
 
 BIN=${1:?usage: make-ipks.sh <binary> <version> <arch> <outdir>}
@@ -25,33 +29,42 @@ OUT=$(cd "$OUT" && pwd)
 WORK=$(mktemp -d)
 trap 'rm -rf "$WORK"' EXIT
 
-# gzip -n: no timestamp/name in the header, so rebuilds are byte-identical.
+# apk-tools 3 creates packages from a staged tree:
+#   apk mkpkg --info key:value … --files <dir> [--script post-install:<file>]
+# The working host/CI image rarely has it, so callers may pass a downloaded
+# static build. Missing apk => the .ipk path still works, only .apk is skipped.
+APK_BIN=""
+if [ -n "${APK_TOOLS:-}" ]; then
+    APK_BIN=$APK_TOOLS
+elif command -v apk >/dev/null 2>&1; then
+    APK_BIN=$(command -v apk)
+fi
+APK_VER="$VER-r0"
 
+# The source tree may live on a Windows mount (everything 0777) and rpcd refuses
+# to exec world-writable commands, so pin the usual OpenWrt layout: dirs 0755,
+# files 0644, scripts under the known bin dirs 0755.
+normalise_tree() {
+    find "$1" -type d -exec chmod 0755 {} +
+    find "$1" -type f -exec chmod 0644 {} +
+    for d in usr/libexec etc/init.d usr/local/bin; do
+        if [ -d "$1/$d" ]; then
+            find "$1/$d" -type f -exec chmod 0755 {} +
+        fi
+    done
+}
+
+# gzip -n: no timestamp/name in the header, so rebuilds are byte-identical.
 pack_ipk() {
     # $1 = package dir with control/ (+ optional conffiles, scripts, root/)
-    # $2 = extra data tree merged into the package root
+    # $2 = data tree for the package root
     pkgdir=$1
-    extra=$2
+    data=$2
     name=$(sed -n 's/^Package:[[:space:]]*//p' "$pkgdir/control")
-    staging="$WORK/$name"
-    data="$staging/data"
+    staging="$WORK/ipk-$name"
     ctrl="$staging/control"
-    mkdir -p "$data" "$ctrl"
+    mkdir -p "$staging" "$ctrl"
 
-    [ -d "$pkgdir/root" ] && cp -a "$pkgdir/root/." "$data/"
-    [ -n "$extra" ] && cp -a "$extra/." "$data/"
-
-    # Normalise modes. The source tree may live on a Windows mount (everything
-    # 0777) and rpcd refuses to exec world-writable commands, so pin the usual
-    # OpenWrt layout: dirs 0755, files 0644, scripts under the known bin dirs 0755.
-    find "$data" -type d -exec chmod 0755 {} +
-    find "$data" -type f -exec chmod 0644 {} +
-    for d in usr/libexec etc/init.d usr/local/bin; do
-        [ -d "$data/$d" ] && find "$data/$d" -type f -exec chmod 0755 {} +
-    done
-
-    # Control fields: @VERSION@ / @ARCH@ / @SIZE@ / @DEPENDS@ placeholders.
-    # `depends` (one file per package) keeps the control file readable.
     size=$(du -sk "$data" | cut -f1)
     dep=""
     [ -f "$pkgdir/depends" ] && dep=$(tr -d "\n" < "$pkgdir/depends")
@@ -63,9 +76,7 @@ pack_ipk() {
     # An empty `Depends:` line crashes some opkg builds (iStoreOS 24.10 segfaults
     # while parsing the stanza) — drop it when there is nothing to depend on.
     [ -n "$dep" ] || sed -i '/^Depends:[[:space:]]*$/d' "$ctrl/control"
-    if [ -f "$pkgdir/conffiles" ]; then
-        cp "$pkgdir/conffiles" "$ctrl/conffiles"
-    fi
+    [ -f "$pkgdir/conffiles" ] && cp "$pkgdir/conffiles" "$ctrl/conffiles"
     for s in preinst postinst prerm postrm; do
         if [ -f "$pkgdir/$s" ]; then
             cp "$pkgdir/$s" "$ctrl/$s"
@@ -85,22 +96,59 @@ pack_ipk() {
     echo "built $OUT/${name}_${VER}_${file_arch}.ipk"
 }
 
+pack_apk() {
+    # $1 = package name, $2 = apk arch (OpenWrt arch name or noarch),
+    # $3 = data tree, $4 = literal one-line description, $5 = post-install script
+    name=$1
+    apk_arch=$2
+    data=$3
+    desc=$4
+    script=${5:-}
+    [ -n "$APK_BIN" ] || { echo "skip ${name}.apk (no apk-tools: set APK_TOOLS)"; return 0; }
+    if [ -n "$script" ]; then
+        set -- --info name:"$name" --info version:"$APK_VER" \
+            --info description:"$desc" --info arch:"$apk_arch" \
+            --info origin:"$name" --info license:GPL-2.0-only \
+            --info url:"https://github.com/CGG888/OmniIPTV_Engine" \
+            --files "$data" --script post-install:"$script" \
+            --output "$OUT/${name}_${VER}_${apk_arch}.apk"
+    else
+        set -- --info name:"$name" --info version:"$APK_VER" \
+            --info description:"$desc" --info arch:"$apk_arch" \
+            --info origin:"$name" --info license:GPL-2.0-only \
+            --info url:"https://github.com/CGG888/OmniIPTV_Engine" \
+            --files "$data" \
+            --output "$OUT/${name}_${VER}_${apk_arch}.apk"
+    fi
+    "$APK_BIN" mkpkg "$@"
+    echo "built $OUT/${name}_${VER}_${apk_arch}.apk"
+}
+
 # ---------------------------------------------------------------------------
 # 1. omniiptv-engine: the binary + init script. The config file is NOT shipped:
-#    the postinst renders it with the engine itself (`--config-export`), so it
-#    is always in the schema of the installed binary (no stale template).
+#    postinst renders it with the engine itself (`--config-export`), so it is
+#    always in the schema of the installed binary (no stale template).
 # ---------------------------------------------------------------------------
 eng="$WORK/engine-root"
-mkdir -p "$eng/usr/local/bin" "$eng/etc/init.d" "$eng/etc/omniiptv"
+mkdir -p "$eng/usr/local/bin" "$eng/etc/init.d"
 cp "$BIN" "$eng/usr/local/bin/omniiptv-engine"
-chmod 0755 "$eng/usr/local/bin/omniiptv-engine"
 cp "$HERE/omniiptv-engine.init" "$eng/etc/init.d/omniiptv-engine"
-chmod 0755 "$eng/etc/init.d/omniiptv-engine"
+normalise_tree "$eng"
 pack_ipk "$HERE/pkg/omniiptv-engine" "$eng"
+pack_apk omniiptv-engine "$ARCH" "$eng" \
+    "OmniIPTV Engine - IPTV gateway (static musl build)" \
+    "$HERE/pkg/omniiptv-engine/postinst"
 
 # ---------------------------------------------------------------------------
 # 2. luci-app-omniiptv: the LuCI shell (menu, ACL, view, helper script).
+#    Architecture independent => `all` in the ipk control, `noarch` in apk.
 # ---------------------------------------------------------------------------
-pack_ipk "$HERE/pkg/luci-app-omniiptv" ""
+luci="$WORK/luci-root"
+mkdir -p "$luci"
+cp -a "$HERE/pkg/luci-app-omniiptv/root/." "$luci/"
+normalise_tree "$luci"
+pack_ipk "$HERE/pkg/luci-app-omniiptv" "$luci"
+pack_apk luci-app-omniiptv noarch "$luci" "LuCI shell for the OmniIPTV Engine" \
+    "$HERE/pkg/luci-app-omniiptv/postinst"
 
 echo "done: $(ls -1 "$OUT" | tr '\n' ' ')"
