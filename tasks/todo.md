@@ -4336,7 +4336,9 @@ RTSP、HTTP 三种链路。要求整表口径统一。
 - [x] 5. [status] 三块合一 Tab（.tabs/.tabpanels、capRows 回归 flex、localStorage omniStatusTab、旧 id 保留）
 - [x] 6. [docs] 开发参考（FCC 表 + /status Tab + HOLD_QUEUE_FRAMES）、文档更新日志、经验与教训、任务台账
 - [x] 7. [gate] check #659 exit 0（6.5s）、test #660 exit 0（24.6s，web_api 114 / core_network 87）
-- [ ] 8. [deploy+verify] 部署路由器：≥6 次 4K + ≥6 次 HD 换台抓包，解码级错误行数对比、首个切换帧是否 IDR、/status Tab 截图
-- [ ] 9. [ship] commit → 自动门禁出包 → 实体机验收 → push → CI
+- [x] 8. [deploy+verify] 部署路由器（5c23c04，11,427,496 B，md5 0205313a…，pid 22411）：4K 6×12 s 解码错误行 6/6/7/6/4/6（修复前 110/65），8 次 re-anchor 全成功、0 次 mid-GOP 回退；HD 各 1 行；/status 三 Tab 截图 .tmp/ui-preview/shot-status-tabs.png
+- [x] 9. [ship] commit 5c23c04 → 干净出包 5,407,961 B（dirtyAtStart=false）→ 实体机验收通过（2026-12-12 00:59）→ 自动 push（c63975d..5c23c04）
 
 ## Review
+
+2026-12-12 01:02: FCC 交接零花屏落地并实机验证（commit 5c23c04）。根因：单播突发与组播是同一条编码流（570 个 PES 载荷哈希全同），旧逻辑按 RTP 序号对齐后直接把窗口交出去，而窗口会缺 1–47 个包（切点落在 PES 内）且下一包可能是 TRAIL_N → 解码器只能等下一个 IDR，表现为花屏。修法：任意缺失 re-anchor、live 模式禁止 mid-GOP 切、持帧 8192→16384。实机 4K 解码错误行 110/65 → 4–7，8/8 re-anchor；HD 无回归。代价是 4K 每次交接约 2 s 冻结，后续若要压到 <1 s 需在突发侧把交接点对齐到帧边界（另立任务）。
