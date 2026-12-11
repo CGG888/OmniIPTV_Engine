@@ -1,0 +1,206 @@
+#!/bin/sh
+# OmniIPTV Engine lifecycle helper for the LuCI shell.
+#
+# One subcommand per action; every line of output is `key=value` (or a raw
+# log line for the upgrade commands), so the LuCI view can parse it without
+# JSON tooling. All paths are fixed: the ACL grants exec on this script only.
+set -eu
+
+CONF=/etc/omniiptv/config.toml
+INIT=/etc/init.d/omniiptv-engine
+PROG=/usr/local/bin/omniiptv-engine
+TMPDIR=${TMPDIR:-/tmp}
+
+# ---------------------------------------------------------------------------
+# config access (read-only here; writes go through the engine's own migration)
+# ---------------------------------------------------------------------------
+
+# conf_get <section> <key>: the effective value from config.toml
+conf_get() {
+	[ -r "$CONF" ] || return 1
+	awk -v s="[$1]" -v k="$2" '
+		/^[[:space:]]*\[/ { cur=$0; gsub(/^[[:space:]]+|[[:space:]]+$/, "", cur); next }
+		cur==s && $1==k {
+			sub(/^[^=]*=[[:space:]]*/, "")
+			gsub(/^"|"[[:space:]]*$/, "")
+			print
+			exit
+		}
+	' "$CONF"
+}
+
+service_running() {
+	pidof omniiptv-engine >/dev/null 2>&1 && echo 1 || echo 0
+}
+
+service_enabled() {
+	ls /etc/rc.d/S*omniiptv-engine >/dev/null 2>&1 && echo 1 || echo 0
+}
+
+lan_ip() {
+	ip=$(ip -4 addr show br-lan 2>/dev/null | awk '/inet /{print $2}' | cut -d/ -f1 | head -n1)
+	[ -n "$ip" ] || ip=$(uci -q get network.lan.ipaddr 2>/dev/null || true)
+	[ -n "$ip" ] || ip=$(hostname -i 2>/dev/null | awk '{print $1}')
+	echo "${ip:-127.0.0.1}"
+}
+
+cmd_status() {
+	echo "running=$(service_running)"
+	echo "enabled=$(service_enabled)"
+	echo "version=$("$PROG" --version 2>/dev/null | head -n1 | awk '{print $2}')"
+	echo "bind=$(conf_get server bind_address)"
+	echo "port=$(conf_get server port)"
+	echo "token_mode=$(conf_get server admin_token_mode)"
+	echo "host=$(lan_ip)"
+	echo "config=$CONF"
+}
+
+cmd_token() {
+	mode=$(conf_get server admin_token_mode)
+	if [ "$mode" = "off" ]; then
+		echo "token_mode=off"
+		return 0
+	fi
+	echo "token_mode=$mode"
+	echo "token=$(conf_get server admin_token)"
+}
+
+cmd_url() {
+	echo "port=$(conf_get server port)"
+	echo "host=$(lan_ip)"
+}
+
+# set-port <port>: rewrite the `port = N` line inside [server] only.
+cmd_set_port() {
+	new=$1
+	case $new in
+		''|*[!0-9]*) echo "error=port must be a number"; return 1 ;;
+	esac
+	[ "$new" -ge 1 ] && [ "$new" -le 65535 ] || { echo "error=port out of range (1-65535)"; return 1; }
+	[ -f "$CONF" ] || { echo "error=$CONF missing"; return 1; }
+	tmp="$CONF.tmp.$$"
+	awk -v p="$new" '
+		/^[[:space:]]*\[/ { cur=$0; gsub(/^[[:space:]]+|[[:space:]]+$/, "", cur) }
+		cur=="[server]" && /^[[:space:]]*port[[:space:]]*=/ { sub(/=.*/, "= " p); print; done=1; next }
+		{ print }
+		END { if (!done) exit 3 }
+	' "$CONF" > "$tmp" || { rm -f "$tmp"; echo "error=no [server] port line"; return 1; }
+	"$PROG" --config "$tmp" --config-migrate >/dev/null 2>&1 || { rm -f "$tmp"; echo "error=port change rejected by config check"; return 1; }
+	mv "$tmp" "$CONF"
+	"$INIT" restart >/dev/null 2>&1 || true
+	echo "port=$new"
+}
+
+# ---------------------------------------------------------------------------
+# upgrade: download a release tarball (or an .ipk), verify, replace, restart
+# ---------------------------------------------------------------------------
+
+http_get() { # http_get <url> <out>
+	if command -v curl >/dev/null 2>&1; then
+		curl -fsSL --connect-timeout 8 "$1" -o "$2"
+	elif command -v wget >/dev/null 2>&1; then
+		wget -q -O "$2" "$1"
+	else
+		echo "error=neither curl nor wget is installed" >&2
+		return 1
+	fi
+}
+
+# Target-arch suffix used in the release asset names.
+arch_suffix() {
+	if [ -n "${OMNI_RELEASE_ARCH:-}" ]; then
+		echo "$OMNI_RELEASE_ARCH"
+		return
+	fi
+	case "$(uname -m)" in
+		x86_64) echo x86_64 ;;
+		aarch64) echo aarch64_cortex-a53 ;;
+		armv7l) echo arm_cortex-a7 ;;
+		mips) echo mipsel_24kc ;;
+		*) uname -m ;;
+	esac
+}
+
+# resolve the latest release through the direct API, then a public mirror.
+gh_latest_json() {
+	for prefix in "" "https://ghproxy.com/"; do
+		if http_get "${prefix}https://api.github.com/repos/CGG888/OmniIPTV_Engine/releases/latest" "$TMPDIR/omniiptv-release.json" 2>/dev/null; then
+			[ -s "$TMPDIR/omniiptv-release.json" ] && { echo "$prefix"; return 0; }
+		fi
+	done
+	return 1
+}
+
+cmd_upgrade_check() {
+	arch=$(arch_suffix)
+	prefix=$(gh_latest_json) || { echo "error=cannot reach the release API"; return 1; }
+	tag=$(sed -n 's/.*"tag_name"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' "$TMPDIR/omniiptv-release.json" | head -n1)
+	url=$(sed -n "s|.*\"browser_download_url\"[[:space:]]*:[[:space:]]*\"\([^\"]*openwrt-$arch\.tar\.gz\)\".*|\1|p" "$TMPDIR/omniiptv-release.json" | head -n1)
+	sha_url=$(sed -n "s|.*\"browser_download_url\"[[:space:]]*:[[:space:]]*\"\([^\"]*openwrt-$arch\.tar\.gz\.sha256\)\".*|\1|p" "$TMPDIR/omniiptv-release.json" | head -n1)
+	echo "tag=${tag:-}"
+	echo "current=$("$PROG" --version 2>/dev/null | head -n1 | awk '{print $2}')"
+	echo "arch=$arch"
+	echo "url=$url"
+	echo "sha_url=$sha_url"
+	sha=""
+	if [ -n "$sha_url" ] && http_get "${prefix:-}$sha_url" "$TMPDIR/omniiptv-release.sha256" 2>/dev/null; then
+		sha=$(awk '{print $1}' "$TMPDIR/omniiptv-release.sha256" | head -n1)
+	fi
+	echo "sha=$sha"
+	echo "channel=${prefix:-github}"
+}
+
+# cmd_upgrade <tarball-url> <sha256|"">
+cmd_upgrade() {
+	url=$1
+	want=$2
+	[ -n "$url" ] || { echo "error=no download url"; return 1; }
+	pkg="$TMPDIR/omniiptv-upgrade.tar.gz"
+	if ! http_get "$url" "$pkg"; then
+		echo "error=download failed: $url"
+		return 1
+	fi
+	if [ -n "$want" ]; then
+		got=$(sha256sum "$pkg" | awk '{print $1}')
+		[ "$got" = "$want" ] || { rm -f "$pkg"; echo "error=sha256 mismatch (got $got)"; return 1; }
+		echo "sha256=ok"
+	fi
+	dir="$TMPDIR/omniiptv-upgrade.$$"
+	mkdir -p "$dir"
+	tar -xzf "$pkg" -C "$dir" || { rm -rf "$dir"; echo "error=tarball is not a valid archive"; return 1; }
+	newbin=$(find "$dir" -type f -name omniiptv-engine | head -n1)
+	[ -n "$newbin" ] || { rm -rf "$dir" "$pkg"; echo "error=tarball has no omniiptv-engine binary"; return 1; }
+	chmod 0755 "$newbin"
+	cp "$PROG" "$PROG.prev" 2>/dev/null || true
+	mv "$newbin" "$PROG"
+	"$PROG" --config "$CONF" --config-migrate >/dev/null 2>&1 || echo "warning=config migration failed"
+	"$INIT" restart >/dev/null 2>&1 || true
+	rm -rf "$dir" "$pkg"
+	echo "version=$("$PROG" --version 2>/dev/null | head -n1 | awk '{print $2}')"
+	echo "ok=1"
+}
+
+# ---------------------------------------------------------------------------
+# dispatch
+# ---------------------------------------------------------------------------
+case "${1:-status}" in
+	status) cmd_status ;;
+	start) "$INIT" start >/dev/null 2>&1; echo ok=1 ;;
+	stop) "$INIT" stop >/dev/null 2>&1; echo ok=1 ;;
+	restart) "$INIT" restart >/dev/null 2>&1; echo ok=1 ;;
+	enable) "$INIT" enable >/dev/null 2>&1; echo ok=1 ;;
+	disable) "$INIT" disable >/dev/null 2>&1; echo ok=1 ;;
+	version) "$PROG" --version 2>/dev/null | head -n1 | awk '{print $2}' ;;
+	token) cmd_token ;;
+	url) cmd_url ;;
+	set-port) cmd_set_port "${2:-}" ;;
+	check) "$PROG" --config "$CONF" --config-check ;;
+	migrate) "$PROG" --config "$CONF" --config-migrate ;;
+	upgrade-check) cmd_upgrade_check ;;
+	upgrade) cmd_upgrade "${2:-}" "${3:-}" ;;
+	uninstall)
+		opkg remove luci-app-omniiptv >/dev/null 2>&1 || true
+		opkg remove omniiptv-engine 2>&1 | sed 's/^/opkg=/' || true
+		;;
+	*) echo "error=unknown action: ${1:-}"; exit 1 ;;
+esac

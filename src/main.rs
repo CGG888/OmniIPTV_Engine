@@ -34,12 +34,28 @@ mod log_local;
 
 /// CLI arguments
 #[derive(Parser, Debug)]
-#[command(name = "omniiptv-engine")]
+#[command(name = "omniiptv-engine", version)]
 #[command(about = "OmniIPTV Engine - Next Generation IPTV Gateway", long_about = None)]
 struct Args {
     /// Configuration file path
     #[arg(short, long, default_value = "config.toml")]
     config: String,
+
+    /// Print a schema/drift report for the config file, then exit (0 = clean).
+    #[arg(long = "config-check")]
+    config_check: bool,
+
+    /// Upgrade the config file to the current schema version in place, then exit.
+    #[arg(long = "config-migrate")]
+    config_migrate: bool,
+
+    /// Write the canonical default config to PATH, then exit.
+    #[arg(long = "config-export", value_name = "PATH")]
+    config_export: Option<String>,
+
+    /// Do not keep a `.bak-*` copy when --config-migrate rewrites the file.
+    #[arg(long = "no-backup")]
+    no_backup: bool,
 
     /// Server bind address, e.g. "0.0.0.0:8080" (overrides `[server]` in config)
     #[arg(short, long)]
@@ -79,6 +95,26 @@ fn load_settings(path: &str) -> Result<Settings, Box<dyn std::error::Error>> {
             Ok(settings)
         }
         Err(e) => Err(format!("Failed to load config '{}': {}", path, e).into()),
+    }
+}
+
+/// Report config-file drift (old schema / missing keys / unknown keys) once at
+/// startup. The file is **never** rewritten here: an operator may have added
+/// keys on purpose, so upgrading stays an explicit action
+/// (`--config-migrate`, the console, or the package postinst).
+fn warn_on_config_drift(path: &str) {
+    if !std::path::Path::new(path).is_file() {
+        return;
+    }
+    let report = omni_core_logic::config_tools::check_file(path);
+    if report.drifted() {
+        warn!(
+            "config '{}' drifted from schema v{}: {}; upgrade with `omniiptv-engine -c {} --config-migrate`",
+            path,
+            report.expected_version,
+            report.summary(),
+            path
+        );
     }
 }
 
@@ -268,6 +304,40 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // Parse CLI arguments
     let args = Args::parse();
 
+    // Schema tooling exits before the server starts. The package postinst, ops
+    // scripts and the LuCI shell all call these modes.
+    if args.config_check {
+        let report = omni_core_logic::config_tools::check_file(&args.config);
+        println!("config: {}", args.config);
+        println!("{}", report.summary());
+        for key in &report.missing {
+            println!("missing: {}", key);
+        }
+        for key in &report.unknown {
+            println!("unknown: {}", key);
+        }
+        if report.drifted() {
+            std::process::exit(1);
+        }
+        return Ok(());
+    }
+    if args.config_migrate {
+        let report = omni_core_logic::config_tools::migrate_file(&args.config, None, !args.no_backup)
+            .map_err(|e| -> Box<dyn std::error::Error> { e.into() })?;
+        println!("{}", report.summary());
+        if let Some(backup) = &report.backup {
+            println!("backup: {}", backup);
+        }
+        return Ok(());
+    }
+    if let Some(out) = &args.config_export {
+        let text = omni_core_logic::config_tools::canonical_toml(&Settings::default())
+            .map_err(|e| -> Box<dyn std::error::Error> { e.into() })?;
+        std::fs::write(out, text)?;
+        println!("wrote canonical defaults to {}", out);
+        return Ok(());
+    }
+
     // Load configuration (missing file => documented defaults + warning)
     let config_path = args.config.clone();
     let settings = load_settings(&args.config)?;
@@ -281,6 +351,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let (_log_guard, log_filter) = init_tracing(&settings, args.debug);
 
     info!("OmniIPTV Engine v{}", env!("CARGO_PKG_VERSION"));
+    warn_on_config_drift(&args.config);
 
     // Resolve bind address: --bind overrides [server] bind_address:port.
     let bind_addr: SocketAddr = match args.bind {

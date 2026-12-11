@@ -198,6 +198,23 @@ pub fn restore(path: &str, name: Option<&str>) -> Result<(), String> {
         }
     };
     let content = fs::read_to_string(&chosen).map_err(|e| format!("读取备份失败：{}", e))?;
+    // Restoring a backup written by an older engine: upgrade it to the current
+    // schema *before* validating. New keys get their defaults and unknown keys
+    // stay as they are, so a restore is never "shorter" than the live schema.
+    let content = match omni_core_logic::config_tools::migrate(&content) {
+        Ok((migrated, report)) => {
+            if report.from < report.to || !report.added.is_empty() {
+                tracing::info!(
+                    "restore: {} ({} key(s) added, {} unknown kept)",
+                    report.summary(),
+                    report.added.len(),
+                    report.unknown.len()
+                );
+            }
+            migrated
+        }
+        Err(e) => return Err(format!("备份无法迁移：{}", e)),
+    };
     validate(&content)?;
     // Back up the (possibly broken) current file before replacing it, then
     // replace via the same atomic path.
@@ -470,5 +487,33 @@ mod tests {
     fn quoted_escapes_backslash_and_quote() {
         assert_eq!(quoted("eth2"), "\"eth2\"");
         assert_eq!(quoted("a\"b\\c"), "\"a\\\"b\\\\c\"");
+    }
+
+    #[test]
+    fn restoring_an_old_backup_upgrades_it_to_the_current_schema() {
+        let dir = std::env::temp_dir().join(format!("omni-restore-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("config.toml");
+        // Pre-versioning backup: no [meta], no [network], one operator key.
+        let old = "[server]\nbind_address = \"127.0.0.1\"\nport = 8081\nadmin_token_mode = \"off\"\nlegacy = 1\n";
+        let backup_name = "config.toml.bak-20260101000000";
+        fs::write(dir.join(backup_name), old).unwrap();
+        fs::write(&path, old).unwrap();
+        let path_str = path.to_str().unwrap();
+
+        restore(path_str, Some(backup_name)).expect("restore an old backup");
+
+        let live = fs::read_to_string(&path).unwrap();
+        let report = omni_core_logic::config_tools::check(&live);
+        assert_eq!(
+            report.schema_version,
+            Some(omni_core_logic::settings::SCHEMA_VERSION),
+            "restored file must carry the current schema version"
+        );
+        assert!(report.missing.is_empty(), "missing: {:?}", report.missing);
+        assert!(live.contains("legacy = 1"), "unknown key kept:\n{live}");
+        assert!(live.contains("port = 8081"), "explicit value kept:\n{live}");
+        let _ = fs::remove_dir_all(&dir);
     }
 }

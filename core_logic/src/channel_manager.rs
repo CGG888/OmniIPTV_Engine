@@ -309,7 +309,7 @@ impl CircuitBreaker {
 }
 
 /// Failover configuration
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct FailoverConfig {
     /// Watchdog monitoring interval (ms)
     pub watchdog_interval_ms: u64,
@@ -344,7 +344,7 @@ impl Default for FailoverConfig {
 /// the previously hard-coded constants. Defaults preserve current behaviour:
 /// poll every 2000 ms, declare no-data after 3 consecutive no-growth polls
 /// (≈6 s), and keep 30 s between automatic source switches.
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct WatchdogTunables {
     /// Poll interval (ms)
     pub poll_interval_ms: u64,

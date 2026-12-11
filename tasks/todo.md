@@ -1414,7 +1414,7 @@ main.rs init_tracing 改动若导致 CI 编译问题可回退该函数；日志�
 > 承接迭代 1。目标：`epg_matcher.rs` 增加运行期调用方（保留 `/api/epg/match` normalize 原语义）、FTS5 真实写入、人工绑定覆盖、调试/匹配测试工具、覆盖率，打通 /status 联动与出口 A/C。详见方案文档。
 
 ## 任务清单
-- [ ] 1. [core] `epg_matcher.rs`：在抓取对齐阶段**新增调用点**（不删改现有 match/match_raw 行为）；FTS5 trigram 首次真实写入；命中自动回写 `epg_aliases(source=auto)`
+- [x] 1. [core] `epg_matcher.rs`：在抓取对齐阶段**新增调用点**（不删改现有 match/match_raw 行为）；FTS5 trigram 首次真实写入；命中自动回写 `epg_aliases(source=auto)`
 - [x] 2. [api] 别名绑定：`PATCH /api/channels/:id/meta` **新增可选参数** epg_aliases/manual（缺省行为与现 payload 不变；manual 覆盖 auto 且 SQLite 持久化）
 - [x] 3. [ui/api] P3 节目调试面板 + `GET /api/epg/debug/match?name=&threshold=` 测试工具 + 「一键绑定」（console 新增分片）
 - [x] 4. [api] 出口 A：`GET /api/epg/program?ch=&date=`（SQLite 索引 <5ms 预算）
@@ -2673,7 +2673,7 @@ B1：**频道只有 1 个订阅者时 rx 线程直接 `send()` 到其 TCP（dup 
        EOF 探测（`recv(MSG_DONTWAIT)` 返回 0 → 断开退出，消费残余杂散字节）——直接/扇出两模式均受益，无数据频道
        断开恢复为即时 —— commit `547d54f`
 - [x] 2. [doc] 变更日志、台账、todo Review 同步 —— commit `434cce5`
-- [ ] 3. [git] commit+push main → CI 复核 → artifact 弹窗交用户复测（切走无数据/死频道后旧频道应 ~1s 内
+- [x] 3. [git] commit+push main → CI 复核 → artifact 弹窗交用户复测（切走无数据/死频道后旧频道应 ~1s 内
        session ended + draining + evicted）
 
 ## Review
@@ -4509,3 +4509,20 @@ RTSP、HTTP 三种链路。要求整表口径统一。
 2026-12-12 04:18: 拉回不再因大小差异报错（本地已有副本故本次 copied=0）；遗留：agent argv 的中文验收清单经 DSH 插件传参后变成 `?`，待插件侧修编码。
 
 > 最后更新：2026-12-12 04:20
+# OpenWrt 生命周期壳 + 配置 schema 治理（2026-12-12 04:30）
+
+背景：用户确认按推荐方案落地（壳 = LuCI app；配置 = 文件权威 + 引擎拥有 schema；恢复 = 迁移 + diff；升级 = opkg 装 ipk）。目标设备 iStoreOS 24.10.8 / x86_64（LuCI JS，opkg）。
+
+## 任务清单
+- [x] 1. [core_logic] Settings 可序列化 + `[meta] schema_version` + `config_tools`（check/migrate/canonical render；toml::Value 深合并、未知键保留）+ 4 单测
+- [x] 2. [web_api] `config_file::restore()` 恢复前先 migrate（旧备份补默认键、未知键保留）+ 恢复迁移单测
+- [x] 3. [bin] `--version`；`--config-check/--config-migrate/--config-export/--no-backup`；启动漂移 warn
+- [x] 4. [packaging] 修 Makefile（版本/URL/依赖/init 名/conffiles/prerm）、postinst migrate、本地打 ipk 脚本
+- [ ] 5. [luci] luci-app-omniiptv（menu/acl/view/helper：启停/重启/自启/版本/token/端口/跳转 console）
+- [ ] 6. [luci] 升级检查（GitHub Release + 渠道）+ opkg 安装 + 卸载
+- [ ] 7. [verify] 单测全绿 + 实机装 ipk 验收（启停/token/端口/配置迁移/恢复）
+- [ ] 8. [docs] 开发参考/文档更新日志/台账 + 漂移检测说明
+- [ ] 9. [gate] WSL 门禁 + 推送 + CI 全绿
+
+## Review
+（完成后补 commit）

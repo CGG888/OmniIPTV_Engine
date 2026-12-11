@@ -1,0 +1,13 @@
+Package: luci-app-omniiptv
+Version: @VERSION@
+Depends: @DEPENDS@
+Section: luci
+Priority: optional
+Architecture: all
+Installed-Size: @SIZE@
+Maintainer: OmniIPTV Team <dev@omniiptv.invalid>
+License: GPL-2.0-only
+Description: LuCI shell for the OmniIPTV Engine
+ A small LuCI page that starts/stops/restarts the engine, toggles
+ autostart, shows the admin token and access URL, edits the port,
+ upgrades from GitHub Release assets and uninstalls the engine.

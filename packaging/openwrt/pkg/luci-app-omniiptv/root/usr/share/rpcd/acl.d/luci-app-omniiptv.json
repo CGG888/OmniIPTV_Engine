@@ -1,0 +1,18 @@
+{
+	"luci-app-omniiptv": {
+		"description": "OmniIPTV Engine lifecycle shell",
+		"read": {
+			"file": {
+				"/etc/omniiptv/config.toml": [ "read" ]
+			}
+		},
+		"write": {
+			"exec": {
+				"/usr/libexec/omniiptvctl": [ "*" ]
+			},
+			"file": {
+				"/etc/omniiptv/*": [ "read", "write" ]
+			}
+		}
+	}
+}

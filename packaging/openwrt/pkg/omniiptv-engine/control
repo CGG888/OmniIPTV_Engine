@@ -1,0 +1,15 @@
+Package: omniiptv-engine
+Version: @VERSION@
+Depends: @DEPENDS@
+Section: net
+Priority: optional
+Architecture: @ARCH@
+Installed-Size: @SIZE@
+Maintainer: OmniIPTV Team <dev@omniiptv.invalid>
+License: GPL-2.0-only
+Description: OmniIPTV Engine - IPTV gateway (static musl build)
+ Multicast->HTTP IPTV gateway with splice() zero-copy forwarding,
+ operator FCC fast channel change, multi-source failover, EPG and a
+ built-in console (/console) and status page (/status).
+ .
+ Static binary: no shared-library dependencies on the target.

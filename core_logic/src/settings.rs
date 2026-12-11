@@ -20,7 +20,7 @@
 
 use std::net::SocketAddr;
 
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 use crate::channel_manager::FailoverConfig;
@@ -73,12 +73,44 @@ pub enum ConfigError {
 }
 
 // =========================================================================
+// [meta] — configuration schema version
+// =========================================================================
+
+/// Current schema version of `config.toml`.
+///
+/// Bump this when a key is added, removed or re-typed, and add the matching
+/// upgrade step to `config_tools::migrate` so that old files keep working.
+pub const SCHEMA_VERSION: u32 = 1;
+
+/// `[meta]` section: engine-owned bookkeeping (written, never edited by hand).
+#[derive(Debug, Clone, Deserialize, Serialize)]
+pub struct MetaSettings {
+    /// Schema version this file targets; absent/0 means "before versioning".
+    #[serde(default = "default_schema_version")]
+    pub schema_version: u32,
+}
+
+fn default_schema_version() -> u32 {
+    SCHEMA_VERSION
+}
+
+impl Default for MetaSettings {
+    fn default() -> Self {
+        Self {
+            schema_version: SCHEMA_VERSION,
+        }
+    }
+}
+
+// =========================================================================
 // Root settings
 // =========================================================================
 
 /// Root configuration, mirroring `config.toml`.
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct Settings {
+    #[serde(default)]
+    pub meta: MetaSettings,
     #[serde(default)]
     pub server: ServerSettings,
     #[serde(default)]
@@ -104,6 +136,7 @@ pub struct Settings {
 impl Default for Settings {
     fn default() -> Self {
         Self {
+            meta: MetaSettings::default(),
             server: ServerSettings::default(),
             network: NetworkSettings::default(),
             splice: SpliceSettings::default(),
@@ -173,7 +206,7 @@ impl Settings {
 // =========================================================================
 
 /// `[server]` section.
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct ServerSettings {
     pub bind_address: String,
     pub port: u16,
@@ -248,7 +281,7 @@ impl Default for ServerSettings {
 ///
 /// Mirrored only; CORS/rate-limit middleware is not wired in this task
 /// (it isn't wired today either).
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct ServerSecuritySettings {
     pub cors_enabled: bool,
     pub allowed_origins: Vec<String>,
@@ -270,7 +303,7 @@ impl Default for ServerSecuritySettings {
 // =========================================================================
 
 /// `[network]` section.
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct NetworkSettings {
     pub multicast_ttl: u32,
     pub multicast_recv_buffer_mb: u32,
@@ -371,7 +404,7 @@ fn default_strict_ts_probe() -> bool {
 /// software is only comfortable on a fast CPU. A hardware-accelerated `ffmpeg`
 /// (`-hwaccel vaapi|qsv|v4l2m2m`) is the recommended setup; the engine does not
 /// branch on the device model, it only reports what the decoder managed to do.
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct SnapshotSettings {
     /// Master switch, **off** by default. Applied live on settings save.
     #[serde(default)]
@@ -479,7 +512,7 @@ impl NetworkSettings {
 }
 
 /// `[network.igmp]` section.
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct IgmpSettings {
     pub auto_fallback: bool,
 }
@@ -504,7 +537,7 @@ fn parse_igmp_version(v: &str) -> Result<u8, ConfigError> {
 // =========================================================================
 
 /// `[splice]` section.
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct SpliceSettings {
     pub pipe_capacity_kb: u32,
     pub write_buffer_size_kb: u32,
@@ -524,7 +557,7 @@ impl Default for SpliceSettings {
 // =========================================================================
 
 /// `[qos]` section.
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct QosSettings {
     pub jitter_buffer_max: u32,
     pub jitter_buffer_watchdog_ms: u64,
@@ -561,7 +594,7 @@ impl Default for QosSettings {
 /// path (`/http/*`, `/rtsp/*`) rewrites the catch-up time value the player sent
 /// before forwarding it upstream (`web_api::seek`). `default_mode` and the
 /// sub-sections still only describe the (unwired) `TimeshiftRouter`.
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct TimeshiftSettings {
     /// Master switch for catch-up seek handling on the proxy path. `false`
     /// forwards the player's query byte-for-byte, which is also what happens
@@ -653,7 +686,7 @@ impl TimeshiftSettings {
 }
 
 /// `[timeshift.local_rolling]` section.
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct LocalRollingSettings {
     pub storage_path: String,
     pub chunk_size_mb: u32,
@@ -673,7 +706,7 @@ impl Default for LocalRollingSettings {
 }
 
 /// `[timeshift.http_template]` section.
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct HttpTemplateSettings {
     pub template: String,
 }
@@ -693,7 +726,7 @@ impl Default for HttpTemplateSettings {
 // =========================================================================
 
 /// `[database]` section.
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct DatabaseSettings {
     pub backend: String,
     pub path: String,
@@ -741,7 +774,7 @@ impl DatabaseSettings {
 // =========================================================================
 
 /// `[epg]` section.
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct EpgSettings {
     /// Master switch for the EPG/logos pipeline (additive feature gate from the
     /// EPG-localization plan). Defaults to `false` so new tables/tasks/routes
@@ -804,7 +837,7 @@ fn logo_dir_default() -> String {
 }
 
 /// `[epg.logo]` section: local hosting of channel logos.
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct EpgLogoSettings {
     /// Independent master switch for the logo pipeline (download worker +
     /// `/logos/*` hosting + admin logo routes). Separate from `[epg].enabled`
@@ -892,7 +925,7 @@ impl EpgSettings {
 // =========================================================================
 
 /// `[logging]` section.
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct LoggingSettings {
     pub level: String,
     pub format: String,

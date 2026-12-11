@@ -17,6 +17,7 @@ pub mod timeshift;
 pub mod database;
 pub mod error;
 pub mod settings;
+pub mod config_tools;
 pub mod config_hot_reload;
 pub mod monitoring;
 

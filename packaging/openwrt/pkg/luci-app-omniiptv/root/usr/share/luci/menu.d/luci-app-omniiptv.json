@@ -1,0 +1,10 @@
+{
+	"admin/services/omniiptv": {
+		"title": "OmniIPTV",
+		"order": 60,
+		"action": {
+			"type": "view",
+			"path": "omniiptv/overview"
+		}
+	}
+}

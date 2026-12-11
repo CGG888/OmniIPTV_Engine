@@ -1,0 +1,11 @@
+#!/bin/sh
+# Stop the service on remove, but leave it alone on upgrade (the new version
+# restarts it in postinst).
+case "$1" in
+	upgrade) ;;
+	*)
+		/etc/init.d/omniiptv-engine stop >/dev/null 2>&1 || true
+		/etc/init.d/omniiptv-engine disable >/dev/null 2>&1 || true
+		;;
+esac
+exit 0
