@@ -7,10 +7,8 @@
 			}
 		},
 		"write": {
-			"exec": {
-				"/usr/libexec/omniiptvctl": [ "*" ]
-			},
 			"file": {
+				"/usr/libexec/omniiptvctl": [ "exec" ],
 				"/etc/omniiptv/*": [ "read", "write" ]
 			}
 		}

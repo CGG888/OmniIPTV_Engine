@@ -41,6 +41,15 @@ pack_ipk() {
     [ -d "$pkgdir/root" ] && cp -a "$pkgdir/root/." "$data/"
     [ -n "$extra" ] && cp -a "$extra/." "$data/"
 
+    # Normalise modes. The source tree may live on a Windows mount (everything
+    # 0777) and rpcd refuses to exec world-writable commands, so pin the usual
+    # OpenWrt layout: dirs 0755, files 0644, scripts under the known bin dirs 0755.
+    find "$data" -type d -exec chmod 0755 {} +
+    find "$data" -type f -exec chmod 0644 {} +
+    for d in usr/libexec etc/init.d usr/local/bin; do
+        [ -d "$data/$d" ] && find "$data/$d" -type f -exec chmod 0755 {} +
+    done
+
     # Control fields: @VERSION@ / @ARCH@ / @SIZE@ / @DEPENDS@ placeholders.
     # `depends` (one file per package) keeps the control file readable.
     size=$(du -sk "$data" | cut -f1)
