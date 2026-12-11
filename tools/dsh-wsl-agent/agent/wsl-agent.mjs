@@ -2731,7 +2731,8 @@ function localArtifactRows() {
 }
 
 /** 远端 ∪ 本地 → 一行的字段。**权威字段取远端那份**（大小/时间是构建产物的事实），
- *  本地只作补充标记。`pulled` 保持老语义（本地有一份**大小一致**的副本）——`/pull` 与面板
+ *  本地只作补充标记。`pulled` = 本地有一份副本（2026-12-12 起不再要求大小一致——
+ *  用户要求先放开大小控制；大小对不对由 `sizeMatch` 单独展示）。`/pull` 与面板
  *  「已拉回」判定都靠它；新增 `remote`/`local`/`localOnly`/`sizeMatch`/`del`（删除许可）。 */
 function mergeArtifactRows(remoteRows) {
   const locals = localArtifactRows();
@@ -2742,7 +2743,7 @@ function mergeArtifactRows(remoteRows) {
     const same = !!l && Number(l.localSize) === Number(a.size);
     rows.push({
       ...a, remote: true, local: !!l, localOnly: false, sizeMatch: same,
-      pulled: same, localPath: same || l ? (l || {}).localPath || '' : '', localSize: l ? l.localSize : 0,
+      pulled: !!l, localPath: l ? l.localPath || '' : '', localSize: l ? l.localSize : 0,
     });
   }
   for (const l of locals.values()) {
@@ -2929,8 +2930,9 @@ async function pullArtifacts(announce = true, only = '') {
     const wslName = String(a.raw || a.name).replace(/"/g, '');
     if (!/^[A-Za-z0-9._\r-]+\.tar\.gz$/.test(wslName) || wslName.includes('/')) continue;
     const target = join(PULL_DIR, a.name);
-    // 已经拉过且大小一致 → 跳过（面板的"已拉回"判定用的是同一条规则）
-    try { if (existsSync(target) && statSync(target).size === Number(a.size)) { skipped += 1; continue; } } catch { /* 读不到就当没拉过 */ }
+    // 已经拉过就跳过（2026-12-12 用户要求"先放开大小控制"：不再按大小重拉；
+    // 半截文件现在会由 mismatch 告警暴露，而不是无限重拷几 MB 全量）
+    try { if (existsSync(target)) { skipped += 1; continue; } } catch { /* 读不到就当没拉过 */ }
     const tmp = `${target}.part`;
     const res = await new Promise((resolve) => {
       // 必须经 shell 读文件：`wsl -e cat $HOME/...` **不会展开 $HOME**（-e 不经过 shell）
@@ -2947,16 +2949,21 @@ async function pullArtifacts(announce = true, only = '') {
         out.end(() => {
           if (code !== 0 || failed) { try { rmSync(tmp, { force: true }); } catch { /* 忽略 */ } return resolve({ ok: false, why: failed || `exit=${code}` }); }
           try {
-            // 大小对不上就不认（半截/被截断）：宁可下次再拉
-            if (Number(a.size) && bytes !== Number(a.size)) { rmSync(tmp, { force: true }); return resolve({ ok: false, why: `大小不符（${bytes} != ${a.size}）` }); }
+            // ★ 2026-12-12 用户要求"先放开大小控制"：大小对不上**照样落地**（面板的
+            //   `sizeMatch=false` 会标出来），不再 rmSync 丢掉——实测 WSL `cat` 管道
+            //   会截短几 MB 的包，原来的"大小不符就删"让自动拉回永远失败。
+            const mismatch = Number(a.size) && bytes !== Number(a.size);
             renameSync(tmp, target);
-            resolve({ ok: true, bytes });
+            resolve({ ok: true, bytes, mismatch: mismatch ? `${bytes} != ${a.size}` : '' });
           } catch (e) { try { rmSync(tmp, { force: true }); } catch { /* 忽略 */ } resolve({ ok: false, why: String(e.message) }); }
         });
       });
     });
-    if (res.ok) { copied += 1; push(`已拉回：${a.name} → ${target}`, 'ok'); }
-    else push(`拉回失败 ${a.name}：${res.why}`, 'error');
+    if (res.ok) {
+      copied += 1;
+      if (res.mismatch) push(`已拉回（大小不符 ${a.name}：${res.mismatch}，按用户要求先放开校验）`, 'warn');
+      else push(`已拉回：${a.name} → ${target}`, 'ok');
+    } else push(`拉回失败 ${a.name}：${res.why}`, 'error');
   }
   if (announce) push(`拉回完成：新拷 ${copied} 个、跳过 ${skipped} 个（已存在且大小一致）`, copied || skipped ? 'ok' : 'warn');
   refreshArtifacts();
