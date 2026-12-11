@@ -332,7 +332,8 @@ fts5_tokenizer = "trigram"
 # 调度参数（迭代 1 接线；enabled=false 时调度器不启动）
 fetch_hour = 4              # 每日抓取小时（引擎本地时间，0-23）
 prefetch_days = 3           # 预取天数（随抓取窗口接线，目前仅解析）
-retention_days = 10         # epg_cache 保留天数（清理任务接线，目前仅解析）
+past_days = 7               # /epg.xml 已过日期窗口（天，下限 7）：播放器靠它列出回看/时移节目
+retention_days = 10         # epg_cache 保留天数（清理任务接线，目前仅解析；必须 > past_days）
 
 [epg.logo]
 # NOTE（接线，enabled=true 且 mode=local 时生效）：台标下载/本地托管参数；

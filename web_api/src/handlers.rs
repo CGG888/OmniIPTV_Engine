@@ -5080,7 +5080,7 @@ pub async fn update_settings(
             None => {
                 return ApiResponse::<Value>::error_with_status(
                     StatusCode::BAD_REQUEST,
-                    "\"epg\" must be an object (enabled / fetch_times / prefetch_days / retention_days / failure_cooldown_min / max_levenshtein_distance / fts5_tokenizer / logo)",
+                    "\"epg\" must be an object (enabled / fetch_times / prefetch_days / retention_days / past_days / failure_cooldown_min / max_levenshtein_distance / fts5_tokenizer / logo)",
                 )
                 .into_response();
             }
@@ -5115,6 +5115,10 @@ pub async fn update_settings(
         }
         if let Some(v) = obj.get("retention_days").and_then(|x| x.as_u64()) {
             next.retention_days = v as u32;
+            touched = true;
+        }
+        if let Some(v) = obj.get("past_days").and_then(|x| x.as_u64()) {
+            next.past_days = v as u32;
             touched = true;
         }
         if let Some(v) = obj.get("failure_cooldown_min").and_then(|x| x.as_u64()) {
@@ -5183,7 +5187,10 @@ pub async fn update_settings(
             drop(m);
         }
         // The export window / gating changed -> export B rebuilds once.
-        if prev.enabled != next.enabled || prev.prefetch_days != next.prefetch_days {
+        if prev.enabled != next.enabled
+            || prev.prefetch_days != next.prefetch_days
+            || prev.past_days != next.past_days
+        {
             super::epg_xmltv_export::mark_dirty();
         }
 
@@ -5298,6 +5305,7 @@ async fn settings_json(state: &Arc<AppState>) -> Value {
             "next_run_ms": epg_next_run,
             "prefetch_days": epg_cfg.prefetch_days,
             "retention_days": epg_cfg.retention_days,
+            "past_days": epg_cfg.past_days,
             "failure_cooldown_min": epg_cfg.failure_cooldown_min,
             "max_levenshtein_distance": epg_cfg.max_levenshtein_distance,
             "fts5_tokenizer": epg_cfg.fts5_tokenizer,

@@ -95,6 +95,7 @@ pub async fn epg_capacity(State(state): State<Arc<AppState>>) -> impl IntoRespon
         "enabled": true,
         "retention_days": cfg.retention_days,
         "prefetch_days": cfg.prefetch_days,
+        "past_days": cfg.past_days,
         "epg_cache": {
             "rows": cache_rows,
             "keys": cache_keys,

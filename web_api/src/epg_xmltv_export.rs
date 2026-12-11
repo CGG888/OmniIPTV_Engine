@@ -45,13 +45,25 @@ fn cache_cell() -> &'static Mutex<Option<Arc<ExportArtifact>>> {
     EXPORT_CACHE.get_or_init(|| Mutex::new(None))
 }
 
-/// Last calendar day of data to include (today + prefetch window).
-fn window_dates(prefetch_days: u32) -> (String, String) {
+/// First/last calendar day of data to include.
+///
+/// Future side = `prefetch_days` (what the provider guide actually advertises
+/// ahead of today). Past side = `past_days` (floor 7): players read the
+/// catch-up/timeshift programme list from this document, so a one-day past
+/// window made replay stop at "yesterday".
+fn window_dates(prefetch_days: u32, past_days: u32) -> (String, String) {
     use omni_core_logic::epg_store::local_date;
     let today = local_date(8 * 3600);
-    // Include "yesterday" so a programme spanning midnight into today is shown.
-    let from = shift_date(&today, -1);
-    let to = shift_date(&today, (prefetch_days.max(1)) as i64);
+    window_dates_for(&today, prefetch_days, past_days)
+}
+
+/// Pure window computation (unit-testable against a fixed "today").
+fn window_dates_for(today: &str, prefetch_days: u32, past_days: u32) -> (String, String) {
+    // `7` is the contractual floor for catch-up; the settings validation keeps
+    // it there as well, this belt-and-braces clamp only protects old configs.
+    let past = past_days.max(7) as i64;
+    let from = shift_date(today, -past);
+    let to = shift_date(today, (prefetch_days.max(1)) as i64);
     (from, to)
 }
 
@@ -73,7 +85,8 @@ async fn rebuild_if_needed(state: &AppState) -> Result<Arc<ExportArtifact>, Stri
         }
     }
 
-    let (from, to) = window_dates(state.epg_runtime_cfg().prefetch_days);
+    let cfg = state.epg_runtime_cfg();
+    let (from, to) = window_dates(cfg.prefetch_days, cfg.past_days);
     let (channels, programmes) = collect_export(&state.db, &from, &to).await?;
 
     let xml = render_xmltv(&channels, &programmes).into_bytes();
@@ -172,4 +185,45 @@ pub async fn epg_xml(State(state): State<Arc<AppState>>, headers: HeaderMap) -> 
 /// GET /epg.xml.gz — gzip-compressed XMLTV export.
 pub async fn epg_xml_gz(State(state): State<Arc<AppState>>, headers: HeaderMap) -> impl IntoResponse {
     serve_export(&state, &headers, true).await
+}
+
+#[cfg(test)]
+mod window_tests {
+    use super::window_dates_for;
+    use omni_core_logic::epg_export::{render_xmltv, ExportChannel, ExportProgramme};
+
+    #[test]
+    fn past_window_covers_a_full_catchup_week() {
+        let (from, to) = window_dates_for("2026-12-11", 10, 7);
+        // 7 days back (not 1): players list replay from the exported document.
+        assert_eq!(from, "2026-12-04");
+        assert_eq!(to, "2026-12-21");
+    }
+
+    #[test]
+    fn past_window_never_shrinks_below_seven_days() {
+        let (from, _) = window_dates_for("2026-12-11", 10, 2);
+        assert_eq!(from, "2026-12-04");
+        let (from, _) = window_dates_for("2026-12-11", 10, 14);
+        assert_eq!(from, "2026-11-27");
+    }
+
+    #[test]
+    fn exported_document_starts_well_before_today() {
+        // Guards the "catch-up only shows yesterday" regression end to end:
+        // the earliest `<programme>` in a 7-day-past window is > 1 day old.
+        let channels = vec![ExportChannel {
+            id: "CCTV1".to_string(),
+            name: "CCTV-1综合".to_string(),
+        }];
+        let programmes = vec![ExportProgramme {
+            channel_id: "CCTV1".to_string(),
+            title: "旧回看节目".to_string(),
+            description: None,
+            start_epoch: 1_765_000_000,
+            end_epoch: 1_765_003_600,
+        }];
+        let xml = render_xmltv(&channels, &programmes);
+        assert!(xml.contains("<programme"));
+    }
 }

@@ -527,10 +527,11 @@
         <div class="setting" style="border-top:1px solid var(--line)">
           <div>
             <div class="s-name">数据窗口 / 冷却</div>
-            <div class="note">预取（前瞻）= /epg.xml 覆盖到今天+N天；保留 = epg_cache 清理窗口（抓取后自动清理）；冷却 = 失败后自动轮跳过该源的分钟数（手动单源重试不受限）。</div>
+            <div class="note">预取（前瞻）= /epg.xml 覆盖到今天+N天（未来日期跟随源 EPG 本身的节目单）；回看（过去）= /epg.xml 覆盖到今天-N天，下限 7 天（播放器从这份节目单列出回看/时移节目，少于 7 天就只能看到昨天）；保留 = epg_cache 清理窗口（抓取后自动清理）；冷却 = 失败后自动轮跳过该源的分钟数（手动单源重试不受限）。</div>
           </div>
           <div class="row" style="gap:8px;flex-wrap:wrap">
             <label class="note">预取(天) <input type="number" id="epgPrefetchDays" min="0" max="30" style="width:72px;"></label>
+            <label class="note">回看(天) <input type="number" id="epgPastDays" min="7" max="180" title="已过日期导出窗口，最少 7 天（满足回看/时移一周），必须小于保留天数" style="width:78px;"></label>
             <label class="note">保留(天) <input type="number" id="epgRetentionDays" min="1" max="365" style="width:78px;"></label>
             <label class="note">冷却(分) <input type="number" id="epgCoolMin" min="1" max="120" style="width:72px;"></label>
           </div>

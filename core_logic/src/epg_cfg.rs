@@ -66,6 +66,9 @@ pub struct EpgRuntimeCfg {
     pub prefetch_days: u32,
     /// `epg_cache` retention window in days.
     pub retention_days: u32,
+    /// Past window exported to `/epg.xml` in days (≥ 7 by validation) so
+    /// players can list catch-up/timeshift programmes for a full week.
+    pub past_days: u32,
     /// Failure cooldown applied between auto rounds (minutes; manual
     /// single-provider requests always ignore the cooldown).
     pub failure_cooldown_min: u32,
@@ -96,6 +99,7 @@ impl From<&EpgSettings> for EpgRuntimeCfg {
             fetch_times: times,
             prefetch_days: s.prefetch_days,
             retention_days: s.retention_days,
+            past_days: s.past_days,
             failure_cooldown_min: 5,
             max_levenshtein_distance: s.max_levenshtein_distance,
             fts5_tokenizer: s.fts5_tokenizer.clone(),
@@ -155,6 +159,17 @@ impl EpgRuntimeCfg {
         if !(1..=365).contains(&self.retention_days) {
             return Err("epg.retention_days must be between 1 and 365".to_string());
         }
+        // Catch-up needs the past week in the export, so 7 is a floor, not a
+        // suggestion: players list replay programmes from `/epg.xml`.
+        if !(7..=180).contains(&self.past_days) {
+            return Err("epg.past_days must be between 7 and 180".to_string());
+        }
+        if self.retention_days <= self.past_days {
+            return Err(
+                "epg.retention_days must be greater than epg.past_days (the past window must still exist in epg_cache)"
+                    .to_string(),
+            );
+        }
         if !(1..=120).contains(&self.failure_cooldown_min) {
             return Err("epg.failure_cooldown_min must be between 1 and 120".to_string());
         }
@@ -208,6 +223,7 @@ mod tests {
         assert_eq!(cfg.fetch_times, vec!["04:00".to_string()]);
         assert_eq!(cfg.prefetch_days, 3);
         assert_eq!(cfg.retention_days, 10);
+        assert_eq!(cfg.past_days, 7);
         assert_eq!(cfg.failure_cooldown_min, 5);
         assert_eq!(cfg.logo.mode, "local");
         assert_eq!(cfg.logo.dir, "/var/lib/omniiptv/logos");
@@ -258,5 +274,12 @@ mod tests {
         cfg.retention_days = 10;
         cfg.logo.mode = "proxy".to_string();
         assert!(cfg.validate().is_err());
+        cfg.logo.mode = "local".to_string();
+        // Catch-up demands at least a full past week in the export.
+        cfg.past_days = 3;
+        assert!(cfg.validate().is_err());
+        cfg.past_days = 7;
+        cfg.retention_days = 7;
+        assert!(cfg.validate().is_err(), "retention must exceed the past window");
     }
 }

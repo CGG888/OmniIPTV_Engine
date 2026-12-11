@@ -244,6 +244,7 @@
     $("epgEnabled").checked = !!e.enabled;
     epgTimesSet(e.fetch_times);
     $("epgPrefetchDays").value = e.prefetch_days != null ? e.prefetch_days : 3;
+    $("epgPastDays").value = e.past_days != null ? e.past_days : 7;
     $("epgRetentionDays").value = e.retention_days != null ? e.retention_days : 10;
     $("epgCoolMin").value = e.failure_cooldown_min != null ? e.failure_cooldown_min : 5;
     $("epgLogoMode").value = (e.logo && e.logo.mode) || "local";
@@ -266,6 +267,7 @@
         enabled: $("epgEnabled").checked,
         fetch_times: epgTimesRead(),
         prefetch_days: num("epgPrefetchDays", 3),
+        past_days: Math.max(7, num("epgPastDays", 7)),
         retention_days: num("epgRetentionDays", 10),
         failure_cooldown_min: num("epgCoolMin", 5),
         max_levenshtein_distance: num("epgLev", 5),
@@ -291,7 +293,7 @@
         epgCfgFill(e);
         el.textContent = "已保存（即时生效，重启保留）：自动抓取 " + (e.enabled ? "开" : "关") +
           " · 时刻 " + (((e.fetch_times || []).length ? e.fetch_times.join(" / ") : "未配置")) +
-          " · 预取 " + e.prefetch_days + " 天 · 保留 " + e.retention_days + " 天 · 台标 " +
+          " · 预取 " + e.prefetch_days + " 天 · 回看 " + e.past_days + " 天 · 保留 " + e.retention_days + " 天 · 台标 " +
           ((e.logo && e.logo.mode === "local") ? "本地" : "仅URL");
       })
       .catch(function (err) {

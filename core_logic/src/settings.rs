@@ -765,6 +765,11 @@ pub struct EpgSettings {
     /// task in iteration 3).
     #[serde(default = "default_retention_days")]
     pub retention_days: u32,
+    /// Past window exported to `/epg.xml` (days before today, floor 7) so
+    /// players can list catch-up/timeshift programmes; must stay below
+    /// `retention_days` so the rows still exist in `epg_cache`.
+    #[serde(default = "default_past_days")]
+    pub past_days: u32,
     /// Logo download/store settings (`[epg.logo]`).
     #[serde(default)]
     pub logo: EpgLogoSettings,
@@ -780,6 +785,10 @@ fn default_prefetch_days() -> u32 {
 
 fn default_retention_days() -> u32 {
     10
+}
+
+fn default_past_days() -> u32 {
+    7
 }
 
 fn logo_mode_default() -> String {
@@ -849,6 +858,7 @@ impl Default for EpgSettings {
             fetch_hour: default_fetch_hour(),
             prefetch_days: default_prefetch_days(),
             retention_days: default_retention_days(),
+            past_days: default_past_days(),
             logo: EpgLogoSettings::default(),
         }
     }
