@@ -4298,8 +4298,8 @@ RTSP、HTTP 三种链路。要求整表口径统一。
 - [x] 4. [ui]：Provider 行新增「编辑」（`epgEditProvider` 连续 uiPrompt 收 名称→URL→类型→优先级，单次 `PATCH /api/epg/admin/providers/:id`）
 - [x] 5. [gate]：check exit 0 / test 112 passed / auto 门禁五阶段全绿，产物 amd64 5.2 MB、mipsel 4.6 MB
 - [x] 6. [deploy+verify]：部署 `806c565`（11,366,024 B、md5 `0eb09bc5207076055fdb58af7f1864f9`、pid 17491）；m3u 表头 `?v=2026121113`；`prefetch_days` 恢复 10 后 `/epg.xml` 5,726,969 B / 41,564 条 / 12-04…12-17；台标开关关→`/logos` 404 且列表回退上游、开→200；连抓两轮 `last_results` 仅 1 行 `not_modified=true`
-- [ ] 7. [docs]：开发参考（已改）+ 文档更新日志 + 经验与教训 + 任务台账 + 本清单
-- [ ] 8. [push]：docs commit → `POST /accept`（806c565，实体机验收）→ 自动推送 → 读 CI
+- [x] 7. [docs]：开发参考（已改）+ 文档更新日志 + 经验与教训 + 任务台账 + 本清单（commit 88cf7a9）
+- [x] 8. [push]：docs commit → `POST /accept`（806c565，实体机验收通过）→ 自动推送 `0c870d7..88cf7a9` → CI run `48721671085` 双 job success
 
 ## Review
-2026-12-11 13:35：功能、门禁、实机验证全部通过（commit 806c565）；待文档提交、验收、推送与 CI。
+2026-12-11 13:36：功能、门禁、实机验证全部通过（commit 806c565 / docs 88cf7a9）；已验收并推送，CI run 48721671085 的 cargo check 与 cargo test 双 success。
