@@ -4596,3 +4596,30 @@ RTSP、HTTP 三种链路。要求整表口径统一。
 ## Review
 
 2026-12-12 06:30: P1 代码完成（`cargo check -p omni_web_api` 通过、`restart` 3 单测、`node --check` 三处前端通过）。
+
+## Review P1（续）
+
+2026-12-12 06:35: gate run 对 4eeeb42 全阶段通过（sync/check/test/build amd64/build mipsel），产物在 dist/；
+实机按钮与设置页重启等待用户验收后勾 5–7。
+
+# OmniIPTV Engine — OpenWrt 壳 P2/P3：.apk 打包 + 一键安装脚本 + 发版矩阵/体积收敛（2026-12-12 06:35）
+
+## 背景
+
+用户 m03469：确认 P1 → P2 → P3 顺序；并要求统计 OpenWrt 相关版本，主程序过大时评估"哪些版本可以不发布"。
+P2 = 包管理器产物（.ipk 已有，补 .apk）+ 一键安装脚本；P3 = release.yml 多架构矩阵（tag 默认只发常用架构）+ 体积口径。
+
+## 任务清单
+
+- [x] 1. [packaging] `make-ipks.sh` 重构为"数据树 → 容器"：`pack_ipk`（gzip-tar）+ `pack_apk`（`apk mkpkg`，`APK_TOOLS` 指静态 apk-tools，缺省跳过）；四个包实测（engine ipk 5,634,102 / apk 5,608,732；luci ipk 9,790 / apk 9,152）
+- [x] 2. [packaging] 新增 `install.sh`：`DISTRIB_ARCH` + `apk`/`opkg` 选包、aria2c>curl>wget、校验 sha256sums、回退 tar.gz、`--check`；设备 `sh install.sh --check -v 0.1.4` 输出正确
+- [x] 3. [release] `ALL_TARGETS` 6 架构（owrt/pkg 字段），dispatch 默认 `core`；build/mipsel 都产 .ipk/.apk；release job 汇总全部 `*.sha256` + 上传 `install.sh` 资产
+- [x] 4. [docs] 开发参考打包段重写（两格式 + 安装脚本 + 矩阵/体积）；更新日志；台账
+- [ ] 5. [gate] 本地门禁（`cargo check/test` + 出包）
+- [ ] 6. [verify] 用新脚本从当前二进制重打 4 个包并 `opkg install`/`sh install.sh --check` 复验
+- [ ] 7. [gate] 验收 + 推送 + CI；tag 发版验证（资产齐全、install.sh 可下载）
+
+## Review
+
+2026-12-12 06:35: P2/P3 落地（`f22894e`）；release.yml 经 `yaml.safe_load` 校验，行尾归一 LF。体积口径：7 个 tar.gz ≈38 MB、4 架构 ×2 格式 ≈45 MB，故 armv6/armv5 只发 tar.gz。
+2026-12-12 06:40: 实机 `sh install.sh --check` 输出正确（opkg → `_x86_64.ipk` + `luci-app-omniiptv_0.1.4_all.ipk`）；从 870cdd2 的 amd64 产物重建 4 个包（ipk 5,634,092 / apk 5,608,731 / luci ipk 9,790 / luci apk 9,152），`apk --usermode add` 装进 fake root 验证文件与元数据正确（post-install 在 WSL1 因 unshare 报 127，属预期）；修 apk 系统 LuCI 资产名（`870cdd2`）。
