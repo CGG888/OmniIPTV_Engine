@@ -1,4 +1,4 @@
-﻿<details>
+<details>
 <summary>📂 OmniIPTV Engine — 连接状态观测页 (Connection Status Page)（已完成 · 点击展开）</summary>
 # OmniIPTV Engine — 连接状态观测页 (Connection Status Page)
 
@@ -4424,10 +4424,29 @@ RTSP、HTTP 三种链路。要求整表口径统一。
 - [x] 6. [docs] `开发参考.md` §IPTV 接口补 `dns_server` 键；文档更新日志 / 任务台账 / 本清单
 - [x] 7. [gate] cargo check `omni_web_api` 通过 + `portal_dns` 6 单测通过；`cargo test --workspace` 全量
 - [x] 8. [deploy+verify] 出 x86_64 musl 包 → 部署路由器 → 反向验证：resolv.conf 仍坏、接口配 `dns_server=202.96.128.166` 后抓取 181 频道；不配则仍失败（错误里出现「域名解析失败」提示）
-- [ ] 9. [ship] commit → push → CI 两 job 全绿
+- [x] 9. [ship] commit → push → CI 两 job 全绿（`003f7b5`；门禁 auto 五阶段全绿、验收 03:34:01 通过并自动推送 `da4950f..003f7b5`、CI run `48859562074` check/test 双 success）
 
 ## Review
 
 2026-12-12 03:19: 根因 = 路由器 DNS 被 Tailscale 接管（`nameserver 100.100.100.100`），引擎侧补可配 DNS 与可诊断错误。代码/UI/文档已就绪，等待门禁与实机反向验证。
 2026-12-12 03:36: 门禁按 CI 口径（`cargo test --workspace --exclude omni_qos_engine -- --skip` 5 个 stale 用例）0 failed；omni_core_logic 那 5 个失败属既有 stale（干净 HEAD 同样失败、`ci.yml` 已 `--skip`，已登记）。amd64 musl 包 11,476,712 B（INTERP=0 NEEDED=0）部署 `/root/om`，pid 24060、8089 在听；接口 3 `dns_server=202.96.128.166`（IPTV PVC DHCP 下发值）→ `POST /api/iptv/interfaces/3/fetch` 返回 181 频道、`fcc_server=183.59.168.166:8027`；反向验证＝`223.5.5.5`（`pppoe-IPTV` 不可达）时错误直指 `dns 223.5.5.5:53 … 3s 内无应答`+域名解析失败提示；线上 `/console`、`console.js` 均含 `iptvDnsServer`。
+2026-12-12 03:36: 本任务第 9 项完成（commit `003f7b5`，11 files +497/−35）。收尾链路：门禁 auto(003f7b5) sync/check/test/build amd64∥mipsel 全 pass（test 24.1 s；产物 5,432,077 B md5 `b65254…`，包内二进制 md5 `1b07997…` 与设备在跑的 11,476,712 B 一致）；实机探测组播 200（6.5 MB / 6 s）、回看按 `catchup-source` 原串展开 200（27.3 MB / 25 s）、`/iptv.m3u` 411,985 B；agent `/accept` 验收 03:34:01 通过并自动推送 `da4950f..003f7b5`（指纹 37221185），CI run `48859562074` 的 check（03:34:42）与 test（03:35:17）均 success。遗留：`omni_core_logic` 5 条 stale 用例（CI 已 `--skip`）待单独清理。
 
+# 2026-12-12 对外接口与 EPG 子 Tab + 设置页控件右对齐（CONSOLE-UI-V2）
+
+背景：用户 m11374 要求把「对外接口」的 EPG 节目单 / 台标 / 频道播放列表改成子 Tab，把「EPG / 台标」页拆成 EPG 与台标两个子 Tab；设置页的下拉框与输入框统一靠右对齐；说明文字精简但可读。用户 m11441 要求「新增 IPTV 接口」里的账号与 MAC 示例改为随机；m11467 反馈刷新后配置的接口列表不显示、需再点一次子 Tab。
+
+## 任务清单
+
+- [x] 1. [console-ui] 共享子 Tab 机制泛化：`00_core.js` 按 `.pane` 作用域 + `data-subtab-key` 分别记忆；新增 `window.omniSubtabName(bar)` 与 `window.omniSubtabHooksReady()`
+- [x] 2. [console-ui] 对外接口拆 3 个子 Tab（EPG 节目单 / 台标 / 频道播放列表），`10_interfaces.js` 用 `.subpane` 包裹并精简文案
+- [x] 3. [console-ui] EPG / 台标页拆 2 个子 Tab（EPG / 台标），统计卡按 Tab 归属（`#epgStats` 与 `#epgLogoStats`），`09_epg.js` 输出两个子 pane
+- [x] 4. [console] 设置页控件统一样式：`.setting` 两列 grid（说明列 + 最长 420px 控件列、`justify-self:end`），≤820px 单列；「IPTV 接口」子 Tab 的账号/MAC 示例随机生成并加宽
+- [x] 5. [console] 修复子 Tab 记忆导致「接口列表刷新后不显示、需再点一次」：恢复时对每个子 Tab 栏重放 `omniSubtabHooksReady()`
+- [x] 6. [review] 独立评审一轮（只诊断）：按钮墙/刷新入口重复/勾选列错位/760 列宽/对比度，按结论修正
+- [ ] 7. [gate] `cargo check` + `cargo test` 通过，干净树出包
+- [ ] 8. [ship] 部署路由器实机核验（三页截图）→ 实体机验收 → push → CI 两个 job 全绿
+
+## Review
+
+2026-12-12 03:15: 子 Tab 与设置对齐落地；check #720 / test #721 全绿；正文 13px、次要文字提到 `--ink-2`。待干净树出包与实机核验。
