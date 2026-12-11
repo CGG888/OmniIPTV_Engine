@@ -4444,9 +4444,10 @@ RTSP、HTTP 三种链路。要求整表口径统一。
 - [x] 4. [console] 设置页控件统一样式：`.setting` 两列 grid（说明列 + 最长 420px 控件列、`justify-self:end`），≤820px 单列；「IPTV 接口」子 Tab 的账号/MAC 示例随机生成并加宽
 - [x] 5. [console] 修复子 Tab 记忆导致「接口列表刷新后不显示、需再点一次」：恢复时对每个子 Tab 栏重放 `omniSubtabHooksReady()`
 - [x] 6. [review] 独立评审一轮（只诊断）：按钮墙/刷新入口重复/勾选列错位/760 列宽/对比度，按结论修正
-- [ ] 7. [gate] `cargo check` + `cargo test` 通过，干净树出包
-- [ ] 8. [ship] 部署路由器实机核验（三页截图）→ 实体机验收 → push → CI 两个 job 全绿
+- [x] 7. [gate] `cargo check` + `cargo test` 通过，干净树出包
+- [x] 8. [ship] 部署路由器实机核验（三页截图）→ 实体机验收 → push → CI 两个 job 全绿
 
 ## Review
 
 2026-12-12 03:15: 子 Tab 与设置对齐落地；check #720 / test #721 全绿；正文 13px、次要文字提到 `--ink-2`。待干净树出包与实机核验。
+2026-12-12 03:44: 干净树出包 11,443,880 B（md5 94f42023…、pid 19912），实机三页核验通过，验收推送 `da4950f`，CI run 48857833119 双 job success。
