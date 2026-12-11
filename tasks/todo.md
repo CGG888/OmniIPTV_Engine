@@ -4520,10 +4520,35 @@ RTSP、HTTP 三种链路。要求整表口径统一。
 - [x] 4. [packaging] 修 Makefile（版本/URL/依赖/init 名/conffiles/prerm）、postinst migrate、本地打 ipk 脚本
 - [x] 5. [luci] luci-app-omniiptv（menu/acl/view/helper：启停/重启/自启/版本/token/端口/跳转 console）
 - [x] 6. [luci] 升级检查（GitHub Release + 渠道）+ opkg 安装 + 卸载
-- [ ] 7. [verify] 单测全绿 + 实机装 ipk 验收（启停/token/端口/配置迁移/恢复）
+- [x] 7. [verify] 单测全绿 + 实机装 ipk 验收（启停/token/端口/配置迁移/恢复）
 - [x] 8. [docs] 开发参考/文档更新日志/台账 + 漂移检测说明
-- [ ] 9. [gate] WSL 门禁 + 推送 + CI 全绿
+- [x] 9. [gate] WSL 门禁 + 推送 + CI 全绿
 
 ## Review
 
 2026-12-12 04:55: 修 ipk 兼容（opkg 只吃 gzip-tar、空 Depends 会段错误）+ 未知键判定改 serde_ignored；实机装 ipk 已验证 postinst 迁移/启停/端口改写，待新二进制复验 --config-check。
+
+2026-12-12 05:10: set-port 不再留 `config.toml.tmp.<pid>.bak-*`（`--no-backup` + 显式 `.bak-port`，commit b66126d）；b66126d 产物重装实机复验：`--config-check` 无 unknown（exit 0）、端口往返干净、`/api/health` ok；门禁 run 五阶段全 pass，验收通过自动推送 `d513090..b66126d`，CI check/test 通过（commit b66126d）。
+
+# OmniIPTV Engine — OpenWrt 壳 LuCI 页面：修 PermissionError + 重设计（2026-12-12）
+
+## 背景
+
+用户实机打开 OpenWrt 的 OmniIPTV 服务页报「PermissionError 没有权限」；同时要求页面更美观，并把控制台
+`/console` 与状态页 `/status` 做成点击后**新标签页打开**的链接按钮。
+
+## 任务清单
+
+- [x] 1. [luci/acl] 定位 PermissionError：ACL 误写 `write.exec`（rpcd 只认 `write.file.<path>`）+ helper world-writable
+- [x] 2. [packaging] `make-ipks.sh` 打包时归一权限（目录 0755 / 文件 0644 / 三处可执行位 0755）
+- [x] 3. [luci/ui] `overview.js` 重写：hero 状态行 + 快速入口链接按钮 + 按状态禁用的服务控制 + 令牌/端口/升级/卸载分区
+- [x] 4. [preview] `docs/openwrt-shell-preview/build.mjs` 加载真实视图 JS + stub 渲染，`shoot.mjs` 出 1440/390 截图
+- [x] 5. [deploy] 重打 LuCI ipk → 实机 `opkg install --force-reinstall` → rpcd restart → `ubus call file exec` 验证
+- [x] 6. [docs] 开发参考 / 文档更新日志 / 任务台账
+- [x] 7. [verify] 实机探针验证（ipk 安装后视图 200 OK、helper exec 通过）；待用户浏览器复验
+- [ ] 8. [gate] 门禁 + 验收 + 推送 + CI 全绿
+
+## Review
+
+2026-12-12 05:14: 修 ACL `write.exec`→`write.file` + 打包权限归一（helper 曾 0777，rpcd 拒绝 world-writable），实机 `ubus call file exec` 通过（commit 04348a2）。
+2026-12-12 05:20: 页面重设计完成（hero/快速入口/禁用态/令牌/端口/升级/卸载，样式限 `.omni-shell`），实机重装后视图 200 OK（commit 281a366）。

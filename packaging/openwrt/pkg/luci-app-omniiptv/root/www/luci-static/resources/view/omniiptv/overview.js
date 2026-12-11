@@ -7,7 +7,7 @@
 /*
  * OmniIPTV lifecycle shell.
  *
- * The page is deliberately thin: everything goes through
+ * The page is deliberately thin: every fact and every action goes through
  * /usr/libexec/omniiptvctl (one `key=value` line per fact), which owns the
  * init.d calls, the config file and the upgrade download. That keeps the
  * privileged surface small and testable from the command line.
@@ -36,74 +36,201 @@ function kv(text) {
 	return out;
 }
 
-function badge(ok, text) {
-	return E('span', {
-		class: 'omni-badge ' + (ok ? 'omni-ok' : 'omni-off')
-	}, [ '● ' + text ]);
+function base() {
+	return 'http://' + (st.host || window.location.hostname) + ':' + (st.port || '8089');
 }
 
-function actionButton(label, action, extraClass) {
+function consoleUrl() { return base() + '/console'; }
+function statusUrl() { return base() + '/status'; }
+
+function tokenModeText() {
+	var mode = st.token_mode || 'off';
+	return mode === 'off' ? _('关闭') : _('令牌（%s）').format(mode);
+}
+
+function actionButton(label, action, kind, id) {
 	return E('button', {
-		class: 'btn cbi-button ' + (extraClass || 'cbi-button-action'),
+		id: id,
+		class: 'omni-btn ' + (kind || ''),
 		click: ui.createHandlerFn(null, function () {
 			this.disabled = true;
 			return run([ action ])
-				.then(function () { ui.addNotification(null, E('p', _('%s: done').format(label)), 'info'); })
+				.then(function () { ui.addNotification(null, E('p', _('%s：完成').format(label)), 'info'); })
 				.catch(function (e) { ui.addNotification(null, E('p', e.message), 'danger'); })
 				.finally(function () { this.disabled = false; return refresh(); }.bind(this));
 		})
 	}, [ label ]);
 }
 
+function linkButton(label, href, id, solid) {
+	return E('a', {
+		id: id,
+		class: 'omni-linkbtn' + (solid ? ' is-solid' : ''),
+		href: href,
+		target: '_blank',
+		rel: 'noopener noreferrer'
+	}, [ label, E('span', { class: 'omni-linkbtn-arrow' }, '↗') ]);
+}
+
 function refresh() {
 	return run([ 'status' ]).then(function (out) {
 		st = kv(out);
-		var running = st.running === '1';
-		var enabled = st.enabled === '1';
-		var r = document.getElementById('omni-state-badge');
-		var e = document.getElementById('omni-enabled-badge');
-		if (r) { r.textContent = '● ' + (running ? _('运行中') : _('已停止')); r.className = 'omni-badge ' + (running ? 'omni-ok' : 'omni-off'); }
-		if (e) { e.textContent = '● ' + (enabled ? _('开机自启开') : _('开机自启关')); e.className = 'omni-badge ' + (enabled ? 'omni-ok' : 'omni-off'); }
-	}).catch(function () { /* the engine package may be removed mid-session */ });
+		applyState();
+	}).catch(function () { /* engine package may be removed mid-session */ });
+}
+
+function applyState() {
+	var running = st.running === '1';
+	var enabled = st.enabled === '1';
+
+	var dot = document.getElementById('omni-dot');
+	if (dot) dot.className = 'omni-dot ' + (running ? 'is-ok' : 'is-off');
+
+	var txt = document.getElementById('omni-state-text');
+	if (txt) txt.textContent = running ? _('运行中') : _('已停止');
+
+	var meta = document.getElementById('omni-state-meta');
+	if (meta) meta.textContent = enabled ? _('开机自启 · 已开启') : _('开机自启 · 已关闭');
+
+	var link = document.getElementById('omni-addr');
+	if (link) {
+		link.href = consoleUrl();
+		link.textContent = (st.host || '?') + ':' + (st.port || '?');
+	}
+
+	var c = document.getElementById('omni-console-link');
+	if (c) c.href = consoleUrl();
+	var s = document.getElementById('omni-status-link');
+	if (s) s.href = statusUrl();
+
+	var toggle = document.getElementById('omni-toggle');
+	if (toggle) toggle.textContent = enabled ? _('关闭自启') : _('开启自启');
+
+	var startBtn = document.getElementById('omni-btn-start');
+	if (startBtn) startBtn.disabled = running;
+	var stopBtn = document.getElementById('omni-btn-stop');
+	if (stopBtn) stopBtn.disabled = !running;
+	var restartBtn = document.getElementById('omni-btn-restart');
+	if (restartBtn) restartBtn.disabled = !running;
+
+	var port = document.getElementById('omni-port');
+	if (port && document.activeElement !== port) port.value = st.port || '8089';
+}
+
+function headerCard() {
+	var running = st.running === '1';
+	var enabled = st.enabled === '1';
+
+	return E('section', { class: 'omni-card omni-hero' }, [
+		E('div', { class: 'omni-hero-state' }, [
+			E('span', { id: 'omni-dot', class: 'omni-dot ' + (running ? 'is-ok' : 'is-off') }),
+			E('div', {}, [
+				E('div', { id: 'omni-state-text', class: 'omni-state-text' }, running ? _('运行中') : _('已停止')),
+				E('div', { id: 'omni-state-meta', class: 'omni-state-meta' }, enabled ? _('开机自启 · 已开启') : _('开机自启 · 已关闭'))
+			])
+		]),
+		E('div', { class: 'omni-hero-facts' }, [
+			E('div', { class: 'omni-fact' }, [
+				E('span', { class: 'omni-k' }, _('访问地址')),
+				E('span', { class: 'omni-v' }, [
+					E('a', { id: 'omni-addr', href: consoleUrl(), target: '_blank', rel: 'noopener noreferrer' },
+						[ (st.host || '?') + ':' + (st.port || '?') ])
+				])
+			]),
+			E('div', { class: 'omni-fact' }, [
+				E('span', { class: 'omni-k' }, _('鉴权模式')),
+				E('span', { class: 'omni-v' }, tokenModeText())
+			]),
+			E('div', { class: 'omni-fact omni-fact-wide' }, [
+				E('span', { class: 'omni-k' }, _('配置文件')),
+				E('span', { class: 'omni-v omni-mono' }, st.config || '/etc/omniiptv/config.toml')
+			])
+		])
+	]);
+}
+
+function controlCard() {
+	var enabled = st.enabled === '1';
+
+	return E('section', { class: 'omni-card' }, [
+		E('div', { class: 'omni-card-head' }, [
+			E('h3', _('服务控制')),
+			E('span', { class: 'omni-muted' }, _('启动、停止或重启引擎进程，自启由 procd 管理。'))
+		]),
+		E('div', { class: 'omni-actions' }, [
+			actionButton(_('启动'), 'start', 'is-primary', 'omni-btn-start'),
+			actionButton(_('停止'), 'stop', 'is-danger', 'omni-btn-stop'),
+			actionButton(_('重启'), 'restart', '', 'omni-btn-restart'),
+			E('button', {
+				id: 'omni-toggle',
+				class: 'omni-btn',
+				click: ui.createHandlerFn(null, function () {
+					var next = document.getElementById('omni-toggle').textContent === _('关闭自启') ? 'disable' : 'enable';
+					return run([ next ])
+						.then(function () { ui.addNotification(null, E('p', _('开机自启已更新')), 'info'); })
+						.catch(function (e) { ui.addNotification(null, E('p', e.message), 'danger'); })
+						.finally(function () { return refresh(); });
+				})
+			}, [ enabled ? _('关闭自启') : _('开启自启') ])
+		])
+	]);
+}
+
+function linksCard() {
+	return E('section', { class: 'omni-card' }, [
+		E('div', { class: 'omni-card-head' }, [
+			E('h3', _('快速入口')),
+			E('span', { class: 'omni-muted' }, _('在新标签页打开，不打断当前配置。'))
+		]),
+		E('div', { class: 'omni-links' }, [
+			linkButton(_('打开控制台'), consoleUrl(), 'omni-console-link', true),
+			linkButton(_('状态页'), statusUrl(), 'omni-status-link', false)
+		]),
+		E('p', { class: 'omni-muted' }, _('控制台管理频道、接口与播放源；状态页展示实时播放与资源占用。'))
+	]);
 }
 
 function tokenCard() {
-	return E('div', { class: 'cbi-section omni-card' }, [
-		E('h3', _('管理令牌')),
-		E('p', { class: 'omni-muted' }, _('令牌保存在 /etc/omniiptv/config.toml 的 [server] admin_token，仅本地登录后可查看。')),
+	return E('section', { class: 'omni-card' }, [
+		E('div', { class: 'omni-card-head' }, [
+			E('h3', _('管理令牌')),
+			E('span', { class: 'omni-muted' }, _('来自 [server] admin_token，仅本地登录后可查看。'))
+		]),
 		E('div', { class: 'omni-token-row' }, [
-			E('code', { id: 'omni-token' }, '••••••••'),
+			E('code', { id: 'omni-token', class: 'omni-token' }, '••••••••••••'),
 			E('button', {
-				class: 'btn cbi-button',
+				class: 'omni-btn omni-btn-sm',
 				click: ui.createHandlerFn(null, function (ev) {
 					var code = document.getElementById('omni-token');
 					if (code.dataset.shown === '1') {
-						code.textContent = '••••••••';
+						code.textContent = '••••••••••••';
 						code.dataset.shown = '0';
 						ev.target.textContent = _('查看');
 						return;
 					}
 					return run([ 'token' ]).then(function (out) {
 						var t = kv(out);
-						code.textContent = t.token || '（未设置）';
+						code.textContent = t.token || _('（未设置）');
 						code.dataset.shown = '1';
 						ev.target.textContent = _('隐藏');
 					});
 				})
-			}, [ '查看' ])
-		])
+			}, [ _('查看') ])
+		]),
+		E('p', { class: 'omni-hint' }, _('控制台与 API 请求需要此令牌（admin_token）。'))
 	]);
 }
 
 function portCard() {
-	return E('div', { class: 'cbi-section omni-card' }, [
-		E('h3', _('访问地址与端口')),
-		E('p', { class: 'omni-muted', id: 'omni-url' }, ''),
-		E('div', { class: 'omni-row' }, [
-			E('label', { for: 'omni-port' }, _('端口')),
-			E('input', { id: 'omni-port', type: 'number', min: 1, max: 65535, value: st.port || '8089' }),
+	return E('section', { class: 'omni-card' }, [
+		E('div', { class: 'omni-card-head' }, [
+			E('h3', _('访问端口')),
+			E('span', { class: 'omni-muted' }, _('修改后引擎会自动重启。'))
+		]),
+		E('div', { class: 'omni-port-row' }, [
+			E('input', { id: 'omni-port', class: 'omni-input', type: 'number', min: 1, max: 65535, value: st.port || '8089' }),
 			E('button', {
-				class: 'btn cbi-button cbi-button-apply',
+				class: 'omni-btn is-primary',
 				click: ui.createHandlerFn(null, function () {
 					var v = document.getElementById('omni-port').value;
 					return run([ 'set-port', v ])
@@ -121,58 +248,132 @@ function portCard() {
 }
 
 function upgradeCard() {
-	return E('div', { class: 'cbi-section omni-card' }, [
-		E('h3', _('升级')),
-		E('p', { class: 'omni-muted' }, _('从 GitHub Release 下载与当前架构匹配的 tar.gz，校验 sha256 后替换二进制并迁移配置。')),
-		E('div', { id: 'omni-upgrade-info', class: 'omni-muted' }, ''),
-		E('div', { class: 'omni-row' }, [
+	return E('section', { class: 'omni-card' }, [
+		E('div', { class: 'omni-card-head' }, [
+			E('h3', _('升级')),
+			E('span', { class: 'omni-muted' }, _('从 GitHub Release 取与当前架构匹配的包，校验 sha256 后替换并迁移配置。'))
+		]),
+		E('div', { id: 'omni-upgrade-info', class: 'omni-upgrade-info' }, _('尚未检查更新')),
+		E('div', { class: 'omni-actions' }, [
 			E('button', {
-				class: 'btn cbi-button',
+				class: 'omni-btn',
 				click: ui.createHandlerFn(null, function () {
 					var info = document.getElementById('omni-upgrade-info');
+					info.className = 'omni-upgrade-info is-busy';
 					info.textContent = _('检查中…');
 					return run([ 'upgrade-check' ]).then(function (out) {
 						var r = kv(out);
-						if (r.error) { info.textContent = r.error; return; }
+						if (r.error) { info.className = 'omni-upgrade-info is-error'; info.textContent = r.error; return; }
 						window.__omniRelease = r;
-						if (r.tag && r.current && r.tag.replace(/^v/, '') === r.current)
+						if (r.tag && r.current && r.tag.replace(/^v/, '') === r.current) {
+							info.className = 'omni-upgrade-info is-ok';
 							info.textContent = _('已是最新版本 %s（渠道 %s）').format(r.current, r.channel);
-						else
+						} else {
+							info.className = 'omni-upgrade-info';
 							info.textContent = _('发现新版本 %s（当前 %s，渠道 %s）').format(r.tag || '?', r.current || '?', r.channel);
-					}).catch(function (e) { info.textContent = e.message; });
+						}
+					}).catch(function (e) { info.className = 'omni-upgrade-info is-error'; info.textContent = e.message; });
 				})
 			}, [ _('检查更新') ]),
 			E('button', {
-				class: 'btn cbi-button cbi-button-apply',
+				class: 'omni-btn is-primary',
 				click: ui.createHandlerFn(null, function () {
 					var r = window.__omniRelease || {};
 					var info = document.getElementById('omni-upgrade-info');
-					if (!r.url) { info.textContent = _('先点“检查更新”'); return; }
-					info.textContent = _('下载并安装 %s …').format(r.tag);
+					if (!r.url) { info.className = 'omni-upgrade-info is-error'; info.textContent = _('请先检查更新'); return; }
+					info.className = 'omni-upgrade-info is-busy';
+					info.textContent = _('正在下载并安装 %s …').format(r.tag);
 					return run([ 'upgrade', r.url, r.sha || '' ])
 						.then(function (out) {
 							var x = kv(out);
 							if (x.error) throw new Error(x.error);
+							info.className = 'omni-upgrade-info is-ok';
 							info.textContent = _('升级完成，当前版本 %s').format(x.version || '?');
 							setTimeout(function () { location.reload(); }, 800);
 						})
-						.catch(function (e) { info.textContent = e.message; });
+						.catch(function (e) { info.className = 'omni-upgrade-info is-error'; info.textContent = e.message; });
 				})
 			}, [ _('安装更新') ])
 		]),
-		E('hr'),
-		E('button', {
-			class: 'btn cbi-button cbi-button-remove',
-			click: ui.createHandlerFn(null, function () {
-				if (!confirm(_('卸载 OmniIPTV 引擎与 LuCI 页面？配置文件 /etc/omniiptv/config.toml 会被保留备份。')))
-					return;
-				return run([ 'uninstall' ]).then(function () {
-					alert(_('已卸载，页面即将失效'));
-					location.href = '/cgi-bin/luci/admin';
-				});
-			})
-		}, [ _('卸载') ])
+		E('div', { class: 'omni-danger-zone' }, [
+			E('span', { class: 'omni-muted' }, _('卸载会保留 /etc/omniiptv/config.toml 备份。')),
+			E('button', {
+				class: 'omni-btn is-danger omni-btn-sm',
+				click: ui.createHandlerFn(null, function () {
+					if (!confirm(_('卸载 OmniIPTV 引擎与 LuCI 页面？配置文件会被保留备份。')))
+						return;
+					return run([ 'uninstall' ]).then(function () {
+						alert(_('已卸载，页面即将失效'));
+						location.href = '/cgi-bin/luci/admin';
+					});
+				})
+			}, [ _('卸载') ])
+		])
 	]);
+}
+
+function shellCss() {
+	return [
+		'.omni-shell{--omni-bg:#f5f6f8;--omni-card:#fff;--omni-line:#e6e8ee;--omni-text:#1f2329;--omni-muted:#6b7280;--omni-accent:#1668dc;--omni-ok:#159a52;--omni-danger:#d4380d;' +
+			'font-size:14px;color:var(--omni-text);max-width:980px}',
+		'.omni-shell *{box-sizing:border-box}',
+		'.omni-shell .omni-pagehead{display:flex;align-items:baseline;gap:10px;flex-wrap:wrap;margin:2px 0 14px}',
+		'.omni-shell .omni-pagehead h2{font-size:20px;font-weight:650;margin:0;letter-spacing:.2px}',
+		'.omni-shell .omni-chip{font-size:12px;padding:1px 8px;border-radius:999px;background:#eef3ff;color:#1a55c0;border:1px solid #dbe4ff}',
+		'.omni-shell .omni-pagehead .omni-sub{font-size:13px;color:var(--omni-muted);margin-left:auto;width:100%}',
+		'.omni-shell .omni-card{background:var(--omni-card);border:1px solid var(--omni-line);border-radius:12px;padding:16px 18px;margin:0 0 14px}',
+		'.omni-shell .omni-hero{display:flex;gap:28px;align-items:center;flex-wrap:wrap}',
+		'.omni-shell .omni-hero-state{display:flex;align-items:center;gap:12px;min-width:190px}',
+		'.omni-shell .omni-dot{width:10px;height:10px;border-radius:50%;box-shadow:0 0 0 4px rgba(21,154,82,.14)}',
+		'.omni-shell .omni-dot.is-ok{background:var(--omni-ok)}',
+		'.omni-shell .omni-dot.is-off{background:#b0b6c0;box-shadow:0 0 0 4px rgba(107,114,128,.14)}',
+		'.omni-shell .omni-state-text{font-size:18px;font-weight:650;line-height:1.2}',
+		'.omni-shell .omni-state-meta{font-size:12px;color:var(--omni-muted);margin-top:3px}',
+		'.omni-shell .omni-hero-facts{display:grid;grid-template-columns:repeat(2,minmax(150px,1fr));gap:10px 28px;flex:1 1 380px}',
+		'.omni-shell .omni-fact{display:flex;flex-direction:column;gap:2px;min-width:0}',
+		'.omni-shell .omni-fact-wide{grid-column:1/-1}',
+		'.omni-shell .omni-k{font-size:12px;color:var(--omni-muted)}',
+		'.omni-shell .omni-v{font-size:14px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}',
+		'.omni-shell .omni-v a{color:var(--omni-accent);text-decoration:none;border-bottom:1px dashed currentColor}',
+		'.omni-shell .omni-mono{font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-size:12.5px;color:#3c4350}',
+		'.omni-shell .omni-card-head{display:flex;align-items:baseline;justify-content:space-between;gap:12px;flex-wrap:wrap;margin-bottom:12px}',
+		'.omni-shell h3{font-size:15px;font-weight:620;margin:0}',
+		'.omni-shell .omni-muted{font-size:12.5px;color:var(--omni-muted);margin:0;line-height:1.65}',
+		'.omni-shell .omni-actions{display:flex;gap:10px;flex-wrap:wrap;align-items:center;margin-top:12px}',
+		'.omni-shell .omni-card-head .omni-muted{font-size:12.5px}',
+		'.omni-shell .omni-btn{appearance:none;border:1px solid #d4d8e0;background:#fff;color:#2b3038;font-size:13px;line-height:1;padding:9px 16px;border-radius:8px;cursor:pointer;transition:border-color .15s,background .15s,box-shadow .15s}',
+		'.omni-shell .omni-btn:hover{border-color:#b9bfcb;background:#fafbfc}',
+		'.omni-shell .omni-btn:focus-visible{outline:none;box-shadow:0 0 0 3px rgba(22,104,220,.22);border-color:var(--omni-accent)}',
+		'.omni-shell .omni-btn:disabled{opacity:.55;cursor:progress}',
+		'.omni-shell .omni-btn.is-primary:disabled{background:#eef1f5;border-color:#e2e5ea;color:#9aa1ad;opacity:1;cursor:not-allowed}',
+		'.omni-shell .omni-btn.is-danger:disabled{background:#fff;border-color:#eceef2;color:#b6bcc6;opacity:1;cursor:not-allowed}',
+		'.omni-shell .omni-btn-sm{padding:6px 12px;font-size:12.5px}',
+		'.omni-shell .omni-btn.is-primary{background:var(--omni-accent);border-color:var(--omni-accent);color:#fff}',
+		'.omni-shell .omni-btn.is-primary:hover{background:#1157bb;border-color:#1157bb}',
+		'.omni-shell .omni-btn.is-danger{color:var(--omni-danger);border-color:#f0c3b6;background:#fff}',
+		'.omni-shell .omni-btn.is-danger:hover{background:#fff4f0;border-color:#e5a390}',
+		'.omni-shell .omni-links{display:flex;gap:10px;flex-wrap:wrap;margin-bottom:10px}',
+		'.omni-shell .omni-linkbtn{display:inline-flex;align-items:center;gap:8px;padding:10px 16px;border-radius:8px;background:#f2f6ff;border:1px solid #d6e2ff;color:#1652bd;font-size:13.5px;font-weight:550;text-decoration:none;transition:background .15s,border-color .15s}',
+		'.omni-shell .omni-linkbtn:hover{background:#e8f0ff;border-color:#b9cdff;color:#0f439c}',
+		'.omni-shell .omni-linkbtn.is-solid{background:var(--omni-accent);border-color:var(--omni-accent);color:#fff}',
+		'.omni-shell .omni-linkbtn.is-solid:hover{background:#1157bb;border-color:#1157bb;color:#fff}',
+		'.omni-shell .omni-linkbtn:focus-visible{outline:none;box-shadow:0 0 0 3px rgba(22,104,220,.22)}',
+		'.omni-shell .omni-linkbtn-arrow{font-size:13px;opacity:.75}',
+		'.omni-shell .omni-token-row{display:flex;align-items:center;gap:10px;flex-wrap:wrap}',
+		'.omni-shell .omni-token{background:#f3f4f6;border:1px solid #e5e7eb;border-radius:8px;padding:7px 12px;font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-size:12.5px;color:#374151;max-width:70%;overflow:auto;white-space:nowrap}',
+		'.omni-shell .omni-hint{font-size:12px;color:var(--omni-muted);margin:8px 0 0}',
+		'.omni-shell .omni-port-row{display:flex;gap:10px;align-items:center;flex-wrap:wrap}',
+		'.omni-shell .omni-input{width:110px;padding:8px 10px;border:1px solid #d4d8e0;border-radius:8px;font-size:13px;color:var(--omni-text)}',
+		'.omni-shell .omni-input:focus{outline:none;border-color:var(--omni-accent);box-shadow:0 0 0 3px rgba(22,104,220,.18)}',
+		'.omni-shell .omni-upgrade-info{font-size:13px;color:var(--omni-muted);background:#f7f8fa;border:1px solid #eceef2;border-radius:8px;padding:9px 12px;margin:2px 0 2px}',
+		'.omni-shell .omni-upgrade-info.is-busy{color:#1652bd;background:#f2f6ff;border-color:#d6e2ff}',
+		'.omni-shell .omni-upgrade-info.is-ok{color:#157347;background:#f0f9f3;border-color:#cfe9d8}',
+		'.omni-shell .omni-upgrade-info.is-error{color:#b42318;background:#fef3f2;border-color:#f5d3cf}',
+		'.omni-shell .omni-danger-zone{display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap;border-top:1px dashed #e3e6ec;margin-top:16px;padding-top:12px}',
+		'.omni-shell .omni-foot{font-size:12px;color:#5b636f;margin-top:16px}',
+		'.omni-shell .omni-foot code{background:#f3f4f6;border-radius:6px;padding:2px 6px;font-size:11.5px;color:#4a525e}',
+		'@media (max-width:720px){.omni-shell .omni-hero{gap:16px}.omni-shell .omni-hero-facts{grid-template-columns:1fr}.omni-shell .omni-card-head{flex-direction:column;gap:4px}.omni-shell .omni-links{flex-direction:column}.omni-shell .omni-linkbtn{justify-content:center}.omni-shell .omni-danger-zone{flex-direction:column;align-items:flex-start}}'
+	].join('\n');
 }
 
 return view.extend({
@@ -182,51 +383,27 @@ return view.extend({
 
 	render: function (data) {
 		st = data || {};
-		var running = st.running === '1';
-		var enabled = st.enabled === '1';
-		var self = this;
 
 		poll.add(function () { return refresh(); }, 5);
+		setTimeout(applyState, 0);
 
-		var urlText = 'http://' + (st.host || '?') + ':' + (st.port || '?') + '/console';
-		setTimeout(function () {
-			var el = document.getElementById('omni-url');
-			if (el) el.textContent = _('控制台：%s　状态页：http://%s:%s/status').format(urlText, st.host || '?', st.port || '?');
-		}, 0);
-
-		return E('div', { class: 'cbi-map omni-shell' }, [
-			E('style', {}, [
-				'.omni-shell .omni-card{margin-bottom:16px;padding:14px 16px;border:1px solid #d6d9de;border-radius:10px;background:#fff}' +
-				'.omni-shell h3{margin:0 0 10px;font-size:15px}' +
-				'.omni-shell .omni-muted{color:#6b7280;font-size:12px;margin:4px 0 10px}' +
-				'.omni-shell .omni-row{display:flex;align-items:center;gap:8px;flex-wrap:wrap}' +
-				'.omni-shell .omni-row input{width:110px;padding:4px 6px}' +
-				'.omni-shell .omni-badge{display:inline-block;padding:2px 10px;border-radius:10px;font-size:12px;margin-right:8px}' +
-				'.omni-shell .omni-ok{background:#e7f6ec;color:#1b7f3b;border:1px solid #bfe5cc}' +
-				'.omni-shell .omni-off{background:#fdeceb;color:#b3261e;border:1px solid #f6cfcb}' +
-				'.omni-shell .omni-token-row{display:flex;align-items:center;gap:8px}' +
-				'.omni-shell .omni-token-row code{background:#f4f5f7;padding:3px 8px;border-radius:6px;font-size:12px;max-width:60%;overflow:auto}' +
-				'.omni-shell .omni-actions{display:flex;gap:8px;flex-wrap:wrap;margin-top:10px}' +
-				'.omni-shell .omni-version{color:#6b7280;font-size:12px;margin-left:auto}' +
-				'.omni-shell .cbi-section{box-shadow:none}'
-			].join('\n')),
-			E('div', { class: 'omni-card' }, [
-				E('h3', [ _('OmniIPTV 引擎'), E('span', { class: 'omni-version' }, 'v' + (st.version || '?')) ]),
-				E('div', { class: 'omni-row' }, [
-					E('span', { id: 'omni-state-badge', class: 'omni-badge ' + (running ? 'omni-ok' : 'omni-off') }, '● ' + (running ? _('运行中') : _('已停止'))),
-					E('span', { id: 'omni-enabled-badge', class: 'omni-badge ' + (enabled ? 'omni-ok' : 'omni-off') }, '● ' + (enabled ? _('开机自启开') : _('开机自启关')))
-				]),
-				E('div', { class: 'omni-actions' }, [
-					E('button', { class: 'btn cbi-button cbi-button-action', click: ui.createHandlerFn(null, function () { return run([ 'start' ]).then(refresh); }) }, [ _('启动') ]),
-					E('button', { class: 'btn cbi-button cbi-button-reset', click: ui.createHandlerFn(null, function () { return run([ 'stop' ]).then(refresh); }) }, [ _('停止') ]),
-					E('button', { class: 'btn cbi-button', click: ui.createHandlerFn(null, function () { return run([ 'restart' ]).then(refresh); }) }, [ _('重启') ]),
-					E('button', { class: 'btn cbi-button', click: ui.createHandlerFn(null, function () { return run([ enabled ? 'disable' : 'enable' ]).then(refresh); }) }, [ enabled ? _('关闭自启') : _('开启自启') ])
-				])
+		return E('div', { class: 'omni-shell' }, [
+			E('style', {}, [ shellCss() ]),
+			E('div', { class: 'omni-pagehead' }, [
+				E('h2', [ 'OmniIPTV 引擎' ]),
+				E('span', { class: 'omni-chip' }, 'v' + (st.version || '?')),
+				E('span', { class: 'omni-sub' }, _('IPTV 组播网关 · 本地服务控制'))
 			]),
-			portCard(),
+			headerCard(),
+			linksCard(),
+			controlCard(),
 			tokenCard(),
+			portCard(),
 			upgradeCard(),
-			E('p', { class: 'omni-muted' }, _('命令行等价入口：/usr/libexec/omniiptvctl status | start | stop | restart | enable | disable | set-port <port> | check | migrate | upgrade-check | upgrade <url> <sha256>'))
+			E('p', { class: 'omni-foot' }, [
+				_('命令行等价入口：'),
+				E('code', {}, '/usr/libexec/omniiptvctl status | start | stop | restart | enable | set-port | check | migrate | upgrade')
+			])
 		]);
 	},
 
