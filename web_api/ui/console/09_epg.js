@@ -175,12 +175,21 @@ function epgLogoBindPager() {
 }
 
 // ---- P0 top stats (from /api/epg/summary) ----
+// ---- top stats (from /api/epg/summary) ----
+// The EPG tab shows channel coverage and the data window; the 台标 tab shows
+// the logo registry card. Both are filled from one request.
 function epgStatsLoad() {
   var box = document.getElementById("epgStats");
-  if (!box) return;
-  box.innerHTML = '<p class="note">加载中…</p>';
+  var logoBox = document.getElementById("epgLogoStats");
+  if (!box && !logoBox) return;
+  if (box) box.innerHTML = '<p class="note">加载中…</p>';
+  if (logoBox) logoBox.innerHTML = '<p class="note">加载中…</p>';
   epgGet("/api/epg/summary").then(function (j) {
-    if (!j || j.success !== true) { box.innerHTML = ""; return; }
+    if (!j || j.success !== true) {
+      if (box) box.innerHTML = "";
+      if (logoBox) logoBox.innerHTML = "";
+      return;
+    }
     var d = j.data || {};
     var ch = d.channels || {}, lg = d.logos || {}, ew = d.epg || {};
     var noWin = !(ew.min_date && ew.max_date);
@@ -190,7 +199,7 @@ function epgStatsLoad() {
       : "前 " + (ew.days_before || 0) + " 天 / 后 " + (ew.days_after || 0) + " 天 · 覆盖 " + (ew.distinct_days || 0) + " 天";
     function card(title, main, sub, mainSize) {
       var fs = mainSize || 24;
-      return '<div class="epg-card" style="flex:1 1 200px;min-width:190px">' +
+      return '<div class="epg-card">' +
         '<div class="epg-card-t">' + title + "</div>" +
         '<div class="epg-card-v" style="font-size:' + fs + 'px">' + main + "</div>" +
         '<div class="epg-card-s">' + sub + "</div></div>";
@@ -205,10 +214,14 @@ function epgStatsLoad() {
       '<span class="badge b-amber">待处理 ' + (lg.pending || 0) + "</span> " +
       '<span class="badge b-gray">无URL ' + (lg.no_url || 0) + "</span>");
     var card3 = card("EPG 数据窗口", epgEsc(winMain), epgEsc(winSub), noWin ? 22 : 15);
-    box.innerHTML = '<div style="display:flex;gap:12px;flex-wrap:wrap;align-items:stretch">' +
-      card1 + card2 + card3 + "</div>";
-  }).catch(function () { box.innerHTML = ""; });
+    if (box) box.innerHTML = '<div class="epg-cards">' + card1 + card3 + "</div>";
+    if (logoBox) logoBox.innerHTML = '<div class="epg-cards">' + card2 + "</div>";
+  }).catch(function () {
+    if (box) box.innerHTML = "";
+    if (logoBox) logoBox.innerHTML = "";
+  });
 }
+
 
 function renderEpgUI() {
   var body = document.getElementById("epgBody");
@@ -323,9 +336,15 @@ function epgJobAutoRefresh(job) {
 
 function epgPanes(st, lg) {
   var h = [];
-  // ---- P0 top stats (filled by epgStatsLoad from /api/epg/summary) ----
-  h.push('<div class="panel"><h2>统计概览 <span class="count">频道 EPG / 台标 / 数据窗口</span></h2>' +
-    '<div id="epgStats" style="padding:10px 16px"><p class="note">加载中…</p></div></div>');
+  var bar = document.querySelector("#pane-epg .subtabs");
+  var active = (window.omniSubtabName && window.omniSubtabName(bar)) || "epg";
+  function pane(name, html) {
+    return '<div class="subpane' + (name === active ? " active" : "") +
+      '" data-subpane="' + name + '">' + html + "</div>";
+  }
+  // ---- EPG tab: P0 top stats (filled by epgStatsLoad from /api/epg/summary) ----
+  h.push('<div class="panel"><h2>统计概览 <span class="count">频道 EPG / 数据窗口</span></h2>' +
+    '<div id="epgStats" style="padding:12px 16px"><p class="note">加载中…</p></div></div>');
   // ---- P1 job state ----
   h.push('<div class="panel" id="epgPanelJob"><h2>运行状态</h2><div style="padding:10px 16px" id="epgJobBody">' +
     epgJobBodyHtml(st.job || {}) + "</div></div>");
@@ -363,7 +382,8 @@ function epgPanes(st, lg) {
   }
   h.push("</div></div>");
 
-  // ---- P4 logos ----
+  // ---- Logos tab: registry panel is collected separately ----
+  var logoStart = h.length;
   var rows = lg.rows || [];
   epgLogosAll = rows;
   var counts = { ok: 0, missing: 0, retry: 0, pending: 0, no_url: 0 };
@@ -399,6 +419,7 @@ function epgPanes(st, lg) {
     '<div id="epgLogoBox"></div></div>');
   h.push('<div id="epgLogoPager" style="padding:8px 2px 0;display:flex;gap:6px;align-items:center;flex-wrap:wrap"></div>');
   h.push("</div></div>");
+  var logoHtml = h.splice(logoStart).join("");
   // ---- P3 programme debug / match-test / one-click bind ----
   var provOpts = (st.providers || []).map(function (p) {
     return '<option value="' + epgEsc(p.name) + '">' + epgEsc(p.name) +
@@ -424,7 +445,10 @@ function epgPanes(st, lg) {
   // ---- P6 capacity / maintenance ----
   h.push('<div class="panel" id="epgPanelCap"><h2>容量 / 维护</h2>' +
     '<div id="epgCap" style="padding:10px 16px"><p class="note">加载中…</p></div></div>');
-  return h.join("");
+  // The logo registry gets its own tab; its stats card is filled by epgStatsLoad.
+  var logoStats = '<div class="panel"><h2>统计概览 <span class="count">台标</span></h2>' +
+    '<div id="epgLogoStats" style="padding:12px 16px"><p class="note">加载中…</p></div></div>';
+  return pane("epg", h.join("")) + pane("logos", logoStats + logoHtml);
 }
 // ---- P2 actions ----
 function epgAddProvider() {

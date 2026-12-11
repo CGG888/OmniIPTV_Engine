@@ -78,7 +78,22 @@ td.src-col { min-width: 220px; max-width: 380px; }
 .grp-badge { color: var(--accent-ink); font-size: 12px; margin-left: 6px; }
 
 /* ---------- settings ---------- */
-.setting { display: flex; align-items: flex-start; justify-content: space-between; gap: 16px; padding: 14px 0; }
+.setting { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 420px);
+  column-gap: 24px; align-items: center; padding: 14px 0; }
+.setting > :nth-child(2) { justify-self: end; min-width: 0; max-width: 100%; }
+.setting > :nth-child(2) .row { max-width: 100%; }
+.setting > :nth-child(2).row,
+.setting > :nth-child(2) .row { justify-content: flex-end; }
+/* Rows with a trailing hint (e.g. #authHint) keep it under both columns. */
+.setting > :nth-child(3) { grid-column: 1 / -1; }
+.setting input[type="text"], .setting input[type="number"],
+.setting input[type="password"], .setting select { max-width: 100%; }
+@media (max-width: 820px) {
+  .setting { grid-template-columns: minmax(0, 1fr); row-gap: 8px; }
+  .setting > :nth-child(2) { justify-self: stretch; justify-content: flex-start; }
+  .setting > :nth-child(2).row,
+  .setting > :nth-child(2) .row { justify-content: flex-start; }
+}
 .s-name { color: var(--ink); font-weight: 600; margin-bottom: 4px; }
 /* the one intentional transform on the page: the knob slides, nothing else moves */
 .switch { position: relative; display: inline-block; width: 44px; height: 24px;
@@ -250,15 +265,17 @@ tr.src-fail td { background: var(--danger-bg); }
 #epgBody .well { height: auto !important; max-height: 260px; min-height: 96px; overflow: auto; }
 #epgBody .well > div { padding: 4px 10px; }
 #epgBody .panel > div > table { margin-top: 4px; }
-#epgStats { display: flex; gap: 12px; flex-wrap: wrap; align-items: stretch; }
-#epgStats .epg-card { flex: 1 1 240px; min-width: 180px; padding: 10px 12px;
-  box-shadow: var(--up-sm); display: flex; flex-direction: column; }
-#epgStats .epg-card-t { font-size: 11.5px; margin-bottom: 4px; }
-/* The date-range tile ("2026-11-28 ~ 2026-12-17") wraps at the shared value size
-   while its two neighbours stay one line, so the row ends up ragged. One size
-   for all three, kept on a single line. */
-#epgStats .epg-card-v { font-size: 19px !important; line-height: 1.25; white-space: nowrap; }
-#epgStats .epg-card-s { font-size: 11.5px; margin-top: auto; padding-top: 3px; }
+#epgStats, #epgLogoStats { display: block; width: 100%; }
+.epg-cards { display: grid; grid-template-columns: repeat(auto-fit, minmax(210px, 1fr));
+  gap: 12px; width: 100%; align-items: stretch; }
+.epg-cards .epg-card { min-width: 0; padding: 10px 12px; box-shadow: var(--up-sm); grid-column: auto;
+  display: flex; flex-direction: column; }
+.epg-cards .epg-card-t { font-size: 11.5px; margin-bottom: 4px; }
+/* One size for every tile, kept on a single line so the row never goes ragged. */
+.epg-cards .epg-card-v { font-size: 19px !important; line-height: 1.25; white-space: nowrap; }
+.epg-cards .epg-card-s { font-size: 11.5px; margin-top: auto; padding-top: 3px; }
+.epg-cards .epg-card:only-child { grid-column: 1 / -1; }
+@media (max-width: 760px) { .epg-cards { grid-template-columns: 1fr; } }
 
 /* Provider add form + logo tools: inputs should line up as one control row
    instead of each field sizing itself by its placeholder. */
@@ -299,17 +316,6 @@ tr.src-fail td { background: var(--danger-bg); }
 .pane-sub { color: var(--ink-2); }
 #chBody .chan-meta, #chBody .counters, #chBody th, #epgBody .panel > div > p:first-child,
 #epgBody table th, .pane-head-actions .note { color: var(--ink-2); }
-
-/* Three summary tiles: equal width, flush with the panel edges. The cards sit
-   in a JS-emitted flex wrapper, so target that wrapper and lay it out as an
-   equal-column grid (its inline flex-basis is what left the row short). */
-#epgStats { display: block !important; width: 100%; }
-#epgStats > div { display: grid !important; grid-template-columns: repeat(3, minmax(0, 1fr));
-  gap: 12px; width: 100%; }
-#epgStats .epg-card { min-width: 0 !important; max-width: none; }
-@media (max-width: 760px) {
-  #epgStats > div { grid-template-columns: 1fr; }
-}
 
 /* ---------- narrow screens ----------
    The three-column flow explainer and the tab strip used to be cut off / broken

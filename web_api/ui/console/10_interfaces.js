@@ -95,7 +95,9 @@ function renderInterfacesUI() {
 // action buttons below it, with even spacing in both directions (status ↔
 // buttons 8px, button ↔ button 6px) and both groups right-aligned.
 function ifRightBlock(topHtml, bottomHtml) {
-  var h = '<div style="display:inline-flex;flex-direction:column;align-items:flex-end;gap:8px">';
+  // One control row: status badge / switch on the left, actions on the right.
+  // Stacking them vertically made every row two lines tall.
+  var h = '<div style="display:inline-flex;flex-direction:row;align-items:center;flex-wrap:wrap;justify-content:flex-end;gap:8px">';
   if (topHtml) {
     h += '<div style="display:inline-flex;align-items:center;flex-wrap:wrap;justify-content:flex-end;gap:8px">' + topHtml + "</div>";
   }
@@ -130,45 +132,52 @@ function ifBuild(cfg, set, logos, epgOn, lgOn) {
   var m3u = set.export_m3u_enabled !== false;
   var json = set.export_json_enabled !== false;
   var epgBadge = ifBadge(epgOn, "已开启", "已关闭（运行时开关 off → 404）");
-  var out = [];
-
-  out.push('<div class="panel"><h2>EPG 节目单 <span class="count">XMLTV / gzip / DIYP · 数据来自 [epg] 抓取窗口</span></h2>');
-  out.push('<table class="tbl"><tbody>');
-  out.push(ifRow("XMLTV", "/epg.xml", "标准 XMLTV 全量节目单（产物缓存 + 304）", epgBadge,
-    ifBtn("copy", ifUrl("/epg.xml")) + ifBtn("open", ifUrl("/epg.xml"))));
-  out.push(ifRow("XMLTV Gzip", "/epg.xml.gz", "gzip 压缩的 XMLTV，弱设备更省流量", epgBadge,
-    ifBtn("copy", ifUrl("/epg.xml.gz")) + ifBtn("open", ifUrl("/epg.xml.gz"))));
-  out.push(ifRow("DIYP 节目查询", "/epg?ch=频道名&date=YYYY-MM-DD", "DIYP/百川 逐频道取当日节目（date 可省=今天，+08:00）；<b>超级直播类</b>用 ?channel=频道名；<b>TVBox 类</b>填模板 …/epg?ch={name}&date={date}", epgBadge,
-    ifBtn("copy", ifUrl("/epg?ch=频道名&date=YYYY-MM-DD"), "复制 ch") + ifBtn("copy", ifUrl("/epg?channel=频道名"), "复制 channel")));
-  out.push("</tbody></table>");
-  out.push('<p class="note" style="padding:10px 16px 14px">DIYP/百川/DIYP影音：EPG 地址填 ' + ifEsc("/epg") + '（客户端自动逐频道加 ?ch=&date=）；超级直播：填带 ' + ifEsc("?channel=") +
-    ' 的地址；TVBox/影视壳：epg 字段填 ' + ifEsc("/epg?ch={name}&date={date}") + '；标准播放器走 /epg.xml(.gz)。抓取数据为空/未启用时返回 404。</p></div>');
-
-  out.push('<div class="panel"><h2>台标（本地托管） <span class="count">M3U 完整版的 tvg-logo 自动引用</span></h2>');
-  out.push('<table class="tbl"><tbody>');
-  out.push(ifRow("本地台标", "/logos/{频道key}", "本地模式下载的台标文件（文件名 = 频道规范化 key），随 M3U/JSON 输出为 tvg-logo / logo",
-    ifBadge(lgOn, "本地模式", "关闭（需 EPG 总开关开启且台标=本地）"), ""));
-  out.push("</tbody></table>");
-  if (logos && (logos.mode || lg.mode)) {
-    var regTxt = (logos.registry && logos.registry.length) ? "已登记 " + logos.registry.length + " 个" : "";
-    out.push('<p class="note" style="padding:10px 16px 12px">模式 ' + ifEsc(logsOkMode(logos, lg)) +
-      " · 目录 " + ifEsc(logsDir(logos, lg)) + (regTxt ? " · " + regTxt : "") + "</p>");
+  var bar = document.querySelector("#pane-interfaces .subtabs");
+  var active = (window.omniSubtabName && window.omniSubtabName(bar)) || "epg";
+  function pane(name, html) {
+    return '<div class="subpane' + (name === active ? " active" : "") +
+      '" data-subpane="' + name + '">' + html + "</div>";
   }
-  out.push("</div>");
 
-  out.push('<div class="panel"><h2>频道播放列表 <span class="count">播放地址经网关 /stream/频道号</span></h2>');
+  var out = [];
+  out.push('<div class="panel"><h2>节目单地址 <span class="count">XMLTV · gzip · DIYP</span></h2>');
   out.push('<table class="tbl"><tbody>');
-  out.push(ifToggleRow("M3U 播放列表", m3u, "export_m3u_enabled", "/iptv.m3u",
-    "EXTM3U 完整版：每频道全部源各一条（当前源在前），地址为网关等价出口（组播 rtp→/rtp/、http/rtsp→引擎代理）；含 分组 / tvg-id / 本地台标，文件头 url-tvg→/epg.xml；别名 /iptv.m3u8；?simple=1 简版、?name=indexed 给同名源加序号",
-    "开关即时生效并持久化（settings 表，缺省开）",
-    ifBtn("view", ifUrl("/iptv.m3u"), "预览原始列表")));
-  out.push(ifToggleRow("JSON 频道列表", json, "export_json_enabled", "/iptv.json",
-    "TVBox/影视类壳订阅：name / url（当前源）/ logo / group / tvg / sources[]（全部源）", "开关即时生效并持久化（settings 表，缺省开）",
-    ifBtn("view", ifUrl("/iptv.json"), "预览原始 JSON")));
+  out.push(ifRow("XMLTV", "/epg.xml", "标准 XMLTV 全量节目单", epgBadge,
+    ifBtn("copy", ifUrl("/epg.xml")) + ifBtn("open", ifUrl("/epg.xml"))));
+  out.push(ifRow("XMLTV gzip", "/epg.xml.gz", "gzip 压缩，弱设备省流量", epgBadge,
+    ifBtn("copy", ifUrl("/epg.xml.gz")) + ifBtn("open", ifUrl("/epg.xml.gz"))));
+  out.push(ifRow("DIYP 查询", "/epg?ch=频道&date=YYYY-MM-DD", "逐频道取当日节目（date 省 = 今天）", epgBadge,
+    ifBtn("copy", ifUrl("/epg?ch=频道名&date=YYYY-MM-DD"), "复制 ch") +
+    ifBtn("copy", ifUrl("/epg?channel=频道名"), "复制 channel")));
   out.push("</tbody></table>");
-  out.push('<p class="note" style="padding:10px 16px 14px">生成地址以打开本页的主机为前缀；如需对外域名，可用 ' +
-    ifEsc("?base=http://公网域名:端口") + " 覆盖。播放列表引用本页主机的 /epg.xml 与 /logos/。</p></div>");
-  return out.join("\n");
+  out.push('<p class="note" style="padding:10px 16px 14px">DIYP / 百川 填 <code>/epg</code>；超级直播填 <code>?channel=</code>；TVBox 填 <code>/epg?ch={name}&date={date}</code>；标准播放器用 /epg.xml(.gz)。未启用或数据为空返回 404。</p></div>');
+
+  var logoHtml = [];
+  logoHtml.push('<div class="panel"><h2>本地台标 <span class="count">列表里的 tvg-logo 自动引用</span></h2>');
+  logoHtml.push('<table class="tbl"><tbody>');
+  logoHtml.push(ifRow("台标文件", "/logos/{频道key}", "本地模式下载；文件名 = 频道规范化 key，随列表输出",
+    ifBadge(lgOn, "本地模式", "关闭（需 EPG 总开关开启且台标 = 本地）"), ""));
+  logoHtml.push("</tbody></table>");
+  if (logos && (logos.mode || lg.mode)) {
+    var regTxt = (logos.registry && logos.registry.length) ? " · 已登记 " + logos.registry.length + " 个" : "";
+    logoHtml.push('<p class="note" style="padding:10px 16px 12px">模式 ' + ifEsc(logsOkMode(logos, lg)) +
+      " · 目录 " + ifEsc(logsDir(logos, lg)) + regTxt + "</p>");
+  }
+  logoHtml.push("</div>");
+
+  var listHtml = [];
+  listHtml.push('<div class="panel"><h2>订阅地址 <span class="count">播放地址经网关 /stream/频道号</span></h2>');
+  listHtml.push('<table class="tbl"><tbody>');
+  listHtml.push(ifToggleRow("M3U 播放列表", m3u, "export_m3u_enabled", "/iptv.m3u",
+    "每频道全部源各一条（当前源在前）；含分组 / tvg-id / 本地台标，头部 url-tvg → /epg.xml",
+    "开关即时生效并持久化（缺省开）", ifBtn("view", ifUrl("/iptv.m3u"), "预览原始列表")));
+  listHtml.push(ifToggleRow("JSON 频道列表", json, "export_json_enabled", "/iptv.json",
+    "TVBox / 影视壳订阅：name / url / logo / group / tvg / sources[]",
+    "开关即时生效并持久化（缺省开）", ifBtn("view", ifUrl("/iptv.json"), "预览原始 JSON")));
+  listHtml.push("</tbody></table>");
+  listHtml.push('<p class="note" style="padding:10px 16px 14px">地址以打开本页的主机为前缀，可用 <code>?base=http://公网域名:端口</code> 覆盖；列表引用本机的 /epg.xml 与 /logos/。</p></div>');
+
+  return pane("epg", out.join("\n")) + pane("logos", logoHtml.join("\n")) + pane("playlist", listHtml.join("\n"));
 }
 function logsOkMode(logos, lg) {
   return logos.mode || lg.mode || "-";

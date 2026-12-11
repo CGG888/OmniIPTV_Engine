@@ -106,13 +106,27 @@
     });
   });
 
-  // ---------- settings sub-tabs ----------
-  // #pane-settings bundles network, snapshot, EPG, runtime switches, watchdog,
-  // breaker and the raw config editor: one endless scroll. Split it by theme;
-  // the chosen sub-tab is remembered in localStorage and restored on reopen.
+  // ---------- in-pane sub-tabs ----------
+  // #pane-settings (network/snapshot/EPG/runtime/watchdog/breaker/config),
+  // #pane-epg (programme guide vs logo registry) and #pane-interfaces (EPG
+  // feed / logos / playlists) each split one endless scroll by theme. Every bar
+  // remembers its own choice; a bar without data-subtab-key keeps the legacy
+  // settings key so previously stored preferences still restore.
   var SUBTAB_LS_KEY = "omniiptv.console.settingsSubtab";
+  function subtabKey(bar) {
+    return bar.getAttribute("data-subtab-key") || SUBTAB_LS_KEY;
+  }
+  function subtabPane(bar) {
+    return bar.closest(".pane") || bar.parentNode;
+  }
+  // Name of the sub-tab currently selected in `bar` (or "" when none yet).
+  window.omniSubtabName = function (bar) {
+    if (!bar) return "";
+    var b = bar.querySelector(".subtab.active");
+    return b ? (b.dataset.subtab || "") : "";
+  };
   function activateSubtab(bar, name, remember) {
-    var pane = bar.parentNode;
+    var pane = subtabPane(bar);
     var found = false;
     bar.querySelectorAll(".subtab").forEach(function (b) {
       var on = b.dataset.subtab === name;
@@ -124,7 +138,7 @@
     pane.querySelectorAll(".subpane").forEach(function (p) {
       p.classList.toggle("active", p.dataset.subpane === name);
     });
-    if (remember) { try { localStorage.setItem(SUBTAB_LS_KEY, name); } catch (e) {} }
+    if (remember) { try { localStorage.setItem(subtabKey(bar), name); } catch (e) {} }
     // Per-sub-tab lazy hooks (top-level shards 09+, e.g. the IPTV interface
     // form) so a sub-tab can load its own data only when it becomes visible.
     var hooks = window.omniiptvSubtabHooks;
@@ -134,13 +148,29 @@
   }
   document.querySelectorAll(".subtabs").forEach(function (bar) {
     var saved = "";
-    try { saved = localStorage.getItem(SUBTAB_LS_KEY) || ""; } catch (e) {}
+    try { saved = localStorage.getItem(subtabKey(bar)) || ""; } catch (e) {}
     bar.querySelectorAll(".subtab").forEach(function (b) {
       b.addEventListener("click", function () { activateSubtab(bar, b.dataset.subtab, true); });
     });
     var first = bar.querySelector(".subtab");
     activateSubtab(bar, saved || (first ? first.dataset.subtab : ""), false);
   });
+  // Shards load after this file and register their sub-tab loaders on
+  // window.omniiptvSubtabHooks. A pane restored from localStorage is already
+  // active by then, so it would stay empty until the user re-clicks the tab;
+  // each shard calls this once after registering to let that pane load.
+  window.omniSubtabHooksReady = function () {
+    var hooks = window.omniiptvSubtabHooks;
+    if (!hooks) return;
+    document.querySelectorAll(".subtabs").forEach(function (bar) {
+      var b = bar.querySelector(".subtab.active");
+      if (!b) return;
+      var fn = hooks[b.dataset.subtab];
+      if (typeof fn === "function") {
+        try { fn(); } catch (e) { /* a failing loader must not break boot */ }
+      }
+    });
+  };
 
   window.addEventListener("hashchange", function () {
     activateTab(readActiveTab() || "overview");

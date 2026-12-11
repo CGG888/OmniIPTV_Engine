@@ -356,7 +356,7 @@
               <option value="all">全部（所有接口）</option>
             </select>
             <input type="text" id="authToken" maxlength="128" spellcheck="false" autocomplete="off"
-              placeholder="admin_token（留空 = 保持现有令牌）" style="width:300px;">
+              placeholder="admin_token（留空 = 保持）" style="width:300px;">
             <button id="authGen" type="button">生成随机令牌</button>
           </div>
           <div id="authHint" class="note" style="margin-top:6px"></div>
@@ -438,9 +438,9 @@
             <div class="note">留空不改（自动推导）；填数 = 固定上限，重启生效。</div>
           </div>
           <div class="row" style="gap:8px;flex-wrap:wrap">
-            <input type="number" id="netMaxCh" min="1" max="100000" placeholder="max_channels（留空不改）"
+            <input type="number" id="netMaxCh" min="1" max="100000" placeholder="max_channels"
               style="width:200px;">
-            <input type="number" id="netMaxSub" min="1" max="100000" placeholder="max_subscriptions（留空不改）"
+            <input type="number" id="netMaxSub" min="1" max="100000" placeholder="max_subscriptions"
               style="width:200px;">
           </div>
         </div>
@@ -760,9 +760,9 @@
               <option value="eds">运营商鉴权（EDS / OAuth，推荐）</option>
               <option value="simple">直接抓取门户页</option>
             </select>
-            <input type="text" id="iptvAccount" spellcheck="false" placeholder="IPTV 账号（如 076944638117）" style="width:200px;">
+            <input type="text" id="iptvAccount" spellcheck="false" placeholder="IPTV 账号（12 位数字）" style="width:240px;">
             <input type="password" id="iptvPassword" spellcheck="false" autocomplete="new-password" placeholder="IPTV 密码（留空 = 保持已存）" style="width:210px;">
-            <input type="text" id="iptvStbMac" spellcheck="false" placeholder="机顶盒 MAC（如 50:01:6B:DC:AB:7E）" style="width:250px;">
+            <input type="text" id="iptvStbMac" spellcheck="false" placeholder="机顶盒 MAC（六组十六进制）" style="width:270px;">
           </div>
           <div class="row" style="gap:8px;flex-wrap:wrap;margin-top:8px">
             <input type="text" id="iptvEdsUrl" spellcheck="false" placeholder="EDS 地址（留空 = 广东电信默认 eds.iptv.gd.cn:8082）" style="width:400px;">
@@ -876,6 +876,10 @@
         <button id="epgRefresh" type="button" title="重新拉取 EPG 状态与台标列表">重新载入</button>
       </div>
     </div>
+    <div class="subtabs" role="tablist" aria-label="EPG 分区" data-subtab-key="omniiptv.console.epgSubtab">
+      <button class="subtab active" data-subtab="epg" type="button" role="tab" aria-selected="true">EPG</button>
+      <button class="subtab" data-subtab="logos" type="button" role="tab" aria-selected="false">台标</button>
+    </div>
     <div id="epgBody"><p class="note">加载中…</p></div>
   </section>
 
@@ -887,8 +891,13 @@
         <p class="pane-sub">EPG 节目单、本地台标、频道播放列表（M3U / JSON）——把完整订阅地址填进播放器即可使用。</p>
       </div>
       <div class="pane-head-actions">
-        <button id="ifRefresh" type="button">刷新</button>
+        <button id="ifRefresh" type="button" title="重新拉取对外接口状态">重新载入</button>
       </div>
+    </div>
+    <div class="subtabs" role="tablist" aria-label="对外接口分区" data-subtab-key="omniiptv.console.interfacesSubtab">
+      <button class="subtab active" data-subtab="epg" type="button" role="tab" aria-selected="true">EPG 节目单</button>
+      <button class="subtab" data-subtab="logos" type="button" role="tab" aria-selected="false">台标</button>
+      <button class="subtab" data-subtab="playlist" type="button" role="tab" aria-selected="false">频道播放列表</button>
     </div>
     <div id="ifBody"><p class="note">加载中…</p></div>
     <div id="ifResult" class="result" style="margin:0 16px 14px"></div>

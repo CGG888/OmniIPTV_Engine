@@ -121,9 +121,33 @@
     syncAuthMode();
   }
 
+  // Placeholder examples are generated on every form (re)fill. They must never
+  // be a real subscriber's account or set-top-box MAC: the placeholder is a
+  // format hint only, so we mint a random 12-digit account and a random
+  // locally-administered MAC each time.
+  function randomAccountExample() {
+    var s = "0";
+    for (var i = 0; i < 11; i++) s += String(Math.floor(Math.random() * 10));
+    return s;
+  }
+  function randomMacExample() {
+    var parts = ["02"];
+    for (var i = 1; i < 6; i++) {
+      parts.push(("0" + Math.floor(Math.random() * 256).toString(16).toUpperCase()).slice(-2));
+    }
+    return parts.join(":");
+  }
+  function refreshPlaceholders() {
+    var acc = el("iptvAccount");
+    if (acc) acc.placeholder = "IPTV 账号（示例 " + randomAccountExample() + "）";
+    var mac = el("iptvStbMac");
+    if (mac) mac.placeholder = "机顶盒 MAC（示例 " + randomMacExample() + "）";
+  }
+
   function resetForm() {
     fillForm({});
     el("iptvEnabled").checked = true;
+    refreshPlaceholders();
     if (el("iptvList")) el("iptvList").scrollIntoView({ block: "nearest" });
   }
 
@@ -353,6 +377,10 @@
   }
 
   wire();
+  refreshPlaceholders();
   window.omniiptvSubtabHooks = window.omniiptvSubtabHooks || {};
   window.omniiptvSubtabHooks.iptv = load;
+  // The IPTV sub-tab may already be the restored one, in which case 00_core's
+  // boot pass ran before this hook existed; run it now so the form is filled.
+  if (window.omniSubtabHooksReady) window.omniSubtabHooksReady();
 })();
