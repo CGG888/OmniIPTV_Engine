@@ -12,7 +12,7 @@
 //! 读取快照时被清掉。
 
 use std::collections::HashMap;
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -29,6 +29,13 @@ const DEFAULT_IDLE_SECS: u64 = 30;
 /// flicker on the panel, above an hour a dead session lingers forever.
 const MIN_IDLE_SECS: u64 = 5;
 const MAX_IDLE_SECS: u64 = 3600;
+/// How long a kicked player is refused on the same upstream after the panel's
+/// `断开` action. An HLS player reconnects within one segment interval, so
+/// merely dropping the current socket would look like a hiccup, not a stop;
+/// refusing it for a minute makes the stop stick (and the player reports an
+/// error instead of silently resuming). One minute also expires before the
+/// operator's own catch-up session windows rotate.
+const KICK_BLOCK_SECS: u64 = 60;
 /// 分组用的路径前缀段数：运营商路径是 `/<provider>/<channel>/index.m3u8`，分片是
 /// `/<provider>/<channel>/1/1000/<日期>/<段>.ts`，所以前**两**段就足以把"播放列表 +
 /// 分片"归到一路播放，又不会把不同频道混在一起。
@@ -87,11 +94,18 @@ struct Entry {
     last_status: u16,
     started: Instant,
     last_seen: Instant,
+    /// Set by [`Registry::cancel`] so an in-flight response body / RTSP pump can
+    /// stop mid-stream instead of serving the killer's peer until EOF.
+    cancel: Arc<AtomicBool>,
 }
 
 /// 单播会话登记表（进程内，无持久化）。
 pub struct Registry {
     sessions: Mutex<HashMap<String, Entry>>,
+    /// `peer|authority` → refuse-until. Populated by [`Registry::cancel`] so a
+    /// stopped player cannot reconnect its manifest/segments immediately (HLS
+    /// playlists are re-requested every few seconds).
+    blocked: Mutex<HashMap<String, Instant>>,
     /// How long a session survives without requests (`[server]
     /// unicast_session_idle_secs`). Runtime-updatable: a settings save applies
     /// immediately, like the IGMP leave delay.
@@ -102,6 +116,7 @@ impl Default for Registry {
     fn default() -> Self {
         Self {
             sessions: Mutex::new(HashMap::new()),
+            blocked: Mutex::new(HashMap::new()),
             idle_secs: AtomicU64::new(DEFAULT_IDLE_SECS),
         }
     }
@@ -138,6 +153,11 @@ impl Registry {
     /// 让面板上同一路播放显示成两行（而且字节数被拆开）。`kind` 只作为行标签，
     /// 且只要这一组里出现过播放列表就标成 `hls`（对"这是一次 HLS 播放"而言，
     /// 那才是关键信息），与到达顺序无关。
+    ///
+    /// `peer` **进**分组键（只取 IP，见 [`peer_ip`]）：单播 / 回看是"每个播放器
+    /// 一路"（各自一套 `accountinfo`），合并成一行就没法单独断开某个客户端，也
+    /// 说不清"谁在播"；但端口不能进键——播放列表、分片、seek 各自开连接，端口
+    /// 每次都可能不同。组播表保持按频道聚合（多个观众一条，明细里逐个踢）。
     pub fn begin(
         self: &Arc<Self>,
         kind: &'static str,
@@ -147,9 +167,10 @@ impl Registry {
         peer: &str,
     ) -> Handle {
         let group = group_key(path);
-        let key = format!("{}|{}|{}", mode, authority, group);
+        let key = format!("{}|{}|{}|{}", mode, authority, group, peer_ip(peer));
         let now = Instant::now();
         let idle = self.idle_timeout();
+        let cancel = Arc::new(AtomicBool::new(false));
         {
             let mut map = self.sessions.lock().unwrap();
             // 顺手清理过期会话，避免"早已结束的播放"一直挂在面板上。
@@ -167,6 +188,7 @@ impl Registry {
                 last_status: 0,
                 started: now,
                 last_seen: now,
+                cancel: Arc::clone(&cancel),
             });
             if kind == "hls" {
                 entry.kind = "hls";
@@ -181,6 +203,7 @@ impl Registry {
         Handle {
             registry: Arc::clone(self),
             key,
+            cancel,
         }
     }
 
@@ -215,6 +238,77 @@ impl Registry {
     pub fn active_count(&self) -> usize {
         self.snapshot().len()
     }
+
+    /// 断开一个播放器在某条上游上的单播 / 回看会话（面板的「断开」按钮）。
+    ///
+    /// 两件事一起做，缺一不可：①把在途响应体/RTSP 泵的取消位打开，让正在传输的
+    /// 连接立刻收尾（HLS 分片、RTSP 交织流都走 [`Handle::cancelled`]）；②按
+    /// `peer IP|authority` 封禁 [`KICK_BLOCK_SECS`]，否则 HLS 播放器几秒后就会重新
+    /// 请求播放列表，面板上看起来"断开无效"。返回被移除的会话数。
+    pub fn cancel(&self, peer: &str, authority: &str) -> usize {
+        let ip = peer_ip(peer);
+        let mut map = self.sessions.lock().unwrap();
+        let keys: Vec<String> = map
+            .iter()
+            .filter(|(_, e)| e.authority.eq_ignore_ascii_case(authority) && peer_ip(&e.peer) == ip)
+            .map(|(k, _)| k.clone())
+            .collect();
+        for key in &keys {
+            if let Some(entry) = map.remove(key) {
+                entry.cancel.store(true, Ordering::Relaxed);
+            }
+        }
+        drop(map);
+        if !peer.is_empty() && !authority.is_empty() {
+            let until = Instant::now() + Duration::from_secs(KICK_BLOCK_SECS);
+            self.blocked
+                .lock()
+                .unwrap()
+                .insert(block_key(peer, authority), until);
+        }
+        keys.len()
+    }
+
+    /// 这个播放器是否还在「断开」后的封禁期内（`http_proxy` / `rtsp_proxy`
+    /// 入口据此直接回 403，不再建会话）。
+    pub fn is_blocked(&self, peer: &str, authority: &str) -> bool {
+        if peer.is_empty() || authority.is_empty() {
+            return false;
+        }
+        let key = block_key(peer, authority);
+        let now = Instant::now();
+        let mut map = self.blocked.lock().unwrap();
+        map.retain(|_, until| *until > now);
+        map.contains_key(&key)
+    }
+}
+
+/// 封禁键：播放器 **IP** + 上游 authority（同一播放器看不同频道互不影响）。
+///
+/// 只取 IP、不带端口：HTTP / HLS 播放器每取一个分片都可能开新连接（源端口随之
+/// 变化），按 `ip:port` 封禁会让"断开"只挡住旧端口那一瞬间、下个分片照样进来。
+fn block_key(peer: &str, authority: &str) -> String {
+    format!("{}|{}", peer_ip(peer), authority.to_ascii_lowercase())
+}
+
+/// `192.168.1.9:5000` → `192.168.1.9`；`[::1]:5000` → `[::1]`。
+///
+/// 端口不是播放器身份的一部分：同一个播放器为播放列表、分片、seek 会开多条 TCP
+/// 连接，端口每次都可能不同；按端口分组会让面板上同一路播放裂成好几行，也没法
+/// 做"踢了它一分钟内别回来"。
+fn peer_ip(peer: &str) -> &str {
+    let peer = peer.trim();
+    if peer.starts_with('[') {
+        // IPv6 literal with a port: return the bracketed address as-is.
+        return match peer.find("]:") {
+            Some(i) => &peer[..=i],
+            None => peer,
+        };
+    }
+    match peer.rsplit_once(':') {
+        Some((ip, port)) if !ip.is_empty() && port.chars().all(|c| c.is_ascii_digit()) => ip,
+        _ => peer,
+    }
 }
 
 /// 会话句柄：`http_proxy` / `rtsp_proxy` 持有它，流式响应期间继续累加字节数。
@@ -222,9 +316,17 @@ impl Registry {
 pub struct Handle {
     registry: Arc<Registry>,
     key: String,
+    /// Shared with the session entry; flipped by [`Registry::cancel`].
+    cancel: Arc<AtomicBool>,
 }
 
 impl Handle {
+    /// Whether the panel kicked this play. The streaming loops check it per
+    /// chunk / per interleaved frame so a kick ends the response immediately.
+    pub fn cancelled(&self) -> bool {
+        self.cancel.load(Ordering::Relaxed)
+    }
+
     fn with_entry<F: FnOnce(&mut Entry)>(&self, f: F) {
         if let Some(e) = self.registry.sessions.lock().unwrap().get_mut(&self.key) {
             f(e);
@@ -332,13 +434,14 @@ mod tests {
 
     /// 一次播放一行：播放列表（`hls`）与它的分片（`http`）必须合并，且整行标成
     /// `hls`（哪怕分片先到），否则面板上同一路播放会显示成两行、字节数还被拆开。
+    /// 播放器为分片另开连接时源端口会变，但那仍是同一路播放（端口不进分组键）。
     #[test]
     fn a_play_is_one_row_whatever_kind_its_requests_have() {
         let reg = Registry::new();
-        // 分片先到（播放器可能先请求分片），再取播放列表。
+        // 分片先到（播放器可能先请求分片），再取播放列表；两次的源端口不同。
         let seg = reg.begin("http", "catchup", "10.0.0.5:8080", "/p/ch/1/1000/x.ts", "192.168.1.9:5");
         seg.add_tx(7520);
-        let man = reg.begin("hls", "catchup", "10.0.0.5:8080", "/p/ch/index.m3u8", "192.168.1.9:5");
+        let man = reg.begin("hls", "catchup", "10.0.0.5:8080", "/p/ch/index.m3u8", "192.168.1.9:6");
         man.add_tx(120);
 
         let snaps = reg.snapshot();
@@ -347,5 +450,48 @@ mod tests {
         assert_eq!(snaps[0].kind, "hls", "a play that has a manifest is an HLS play");
         assert_eq!(snaps[0].requests, 2);
         assert_eq!(snaps[0].tx_bytes, 7640, "the row counts the whole play");
+    }
+
+    /// 面板「断开」：只干掉这个播放器在**这条上游**上的会话，在途响应体通过
+    /// `cancelled()` 立刻收尾，并在封禁窗口内拒绝同一组合重连；别的播放器、
+    /// 别的上游都不受影响。
+    #[test]
+    fn cancel_kicks_one_peer_and_blocks_its_reconnect() {
+        let reg = Registry::new();
+        let h = reg.begin(
+            "hls",
+            "live",
+            "10.0.0.5:8080",
+            "/p/ch/index.m3u8",
+            "192.168.1.9:5000",
+        );
+        reg.begin(
+            "hls",
+            "live",
+            "10.0.0.5:8080",
+            "/p/ch/index.m3u8",
+            "192.168.1.20:6000",
+        );
+
+        assert_eq!(reg.cancel("192.168.1.9:5000", "10.0.0.5:8080"), 1);
+        assert!(h.cancelled(), "the in-flight body must see the kick");
+        assert_eq!(reg.snapshot().len(), 1, "only the kicked play is gone");
+        assert!(reg.is_blocked("192.168.1.9:5000", "10.0.0.5:8080"));
+        // 播放器重连会换源端口（分片、seek 各自开连接），封禁必须按 IP 生效。
+        assert!(
+            reg.is_blocked("192.168.1.9:7777", "10.0.0.5:8080"),
+            "the ban follows the player, not the TCP source port"
+        );
+        assert!(
+            !reg.is_blocked("192.168.1.20:6000", "10.0.0.5:8080"),
+            "another viewer keeps playing"
+        );
+        assert!(
+            !reg.is_blocked("192.168.1.9:5000", "10.0.0.6:8080"),
+            "the same viewer may still play another upstream"
+        );
+        // A second kick with nothing left to remove still (re)arms the block.
+        assert_eq!(reg.cancel("192.168.1.9:5000", "10.0.0.5:8080"), 0);
+        assert!(reg.is_blocked("192.168.1.9:5000", "10.0.0.5:8080"));
     }
 }

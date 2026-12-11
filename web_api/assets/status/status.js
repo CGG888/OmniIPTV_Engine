@@ -47,6 +47,9 @@
   // renderUnicast 追加，最后 finishClients 统一收尾（空态/标题/行高）。
   var lastClientStats = { viewers: 0, activeGroups: 0 };
   var lastUnicastCount = 0;
+  // 单播详情行的展开键（`u|…`）由 renderUnicast 自己维护：组播行的清理循环只看
+  // 组播组键，不能把单播的展开状态误删（否则每 2s 轮询都会把它折回去）。
+  var lastUniKeys = {};
 
   function fmtBps(v) {
     v = v || 0;
@@ -308,6 +311,41 @@
     return html;
   }
 
+  // 单播 / 回看行的展开明细：与组播 detail 同排版 —— 所属频道与源序号、完整上游
+  // 地址与请求路径、客户端连接信息（peer / 接入 / 空闲 / 请求次数 / 上游应答），
+  // 以及「断开」按钮（POST /api/stream/disconnect-unicast）。组播的断开作用于
+  // IGMP 组/订阅者，单播的断开必须按 `peer + authority` 停掉代理并在封禁窗口内
+  // 拒绝重连，所以用独立端点。
+  function buildUnicastDetail(s) {
+    var where = s.channel
+      ? "所属频道: <b>" + esc(s.channel.name || ("#" + s.channel.id)) +
+        "</b> · 源" + (s.channel.index != null ? s.channel.index : "?")
+      : '所属频道: <span class="badge b-gray">未登记频道</span>';
+    var html = '<div class="subs">' + where +
+      " · 上游 <span class=\"mono\">" + esc(s.authority || "-") + "</span>" +
+      " · " + streamFormat(s) +
+      " · " + esc(s.mode === "live" ? "直播" : s.mode === "timeshift" ? "时移" : "回看") +
+      "</div>";
+    var path = s.example_path || "";
+    if (path) {
+      html += '<div class="subs">完整路径: <span class="mono" style="word-break:break-all">' +
+        esc(path) + "</span></div>";
+    }
+    html += '<div class="subs" style="margin-top:6px;font-weight:600">客户端（1）：</div>';
+    html += '<div class="subs" style="padding-left:12px"><span class="peer">' +
+      esc(s.peer || "-") + "</span> · 接入 " + fmtDur(s.age_secs || 0) +
+      (s.idle_secs > 3 ? " · 空闲 " + fmtDur(s.idle_secs) : "") +
+      " · 请求 " + (s.requests || 0) + " 次" +
+      (s.last_status ? " · 上游应答 " + esc(String(s.last_status)) : "");
+    if (s.peer && s.authority) {
+      html += ' <button class="kickUni" type="button" data-peer="' + esc(s.peer) +
+        '" data-authority="' + esc(s.authority) +
+        '" data-label="' + esc(s.channel ? (s.channel.name || ("#" + s.channel.id)) : s.authority) +
+        '" style="margin-left:6px;padding:1px 8px;font-size:11px;cursor:pointer">断开</button>';
+    }
+    return html + "</div>";
+  }
+
   // 所属频道 cell: logical channel name + current/backup source badge with the
   // 1-based source number (当前源1 / 备份源2), or 未登记 for unbound addresses.
   function chanNameCell(t) {
@@ -322,17 +360,28 @@
   // 单播行的"频道 / 上游"：与组播同样先给频道名 + 1-based 源序号（后端按请求
   // host:port + path 匹配回频道源；未登记时给灰色徽标），再给上游 authority 与
   // 请求路径。这样两种播放的同一列读法完全一致。
+  //
+  // 地址压缩（用户 2026-12-11 反馈「不需要全部显示，否者会挤压表单」）：运营商
+  // PLTV 路径有 120+ 字符，整条铺开会把行高撑到 4~5 行、把后面的数字列挤窄。
+  // 这里只保留头 34 + 尾 20 字符（完整值放 title 与展开明细里），CSS 再兜一层
+  // ellipsis；同一行的高度因此与组播行一致。
+  function shortPath(p) {
+    var s = String(p || "");
+    if (s.length <= 56) return s;
+    return s.slice(0, 34) + "…" + s.slice(-20);
+  }
+
   function unicastChannelCell(s) {
     var c = s.channel;
     var head = c
       ? '<div style="font-weight:600">' + esc(c.name || ("#" + c.id)) + "</div>" +
         '<span class="badge b-blue">源' + (c.index != null ? c.index : "?") + "</span>"
       : '<span class="badge b-gray">未登记频道</span>';
-    var peer = s.peer ? ' · peer <span class="mono">' + esc(s.peer) + "</span>" : "";
     var path = s.example_path || "";
     return head +
-      '<div class="up-main"><b class="mono">' + esc(s.authority || "-") + "</b>" + peer + "</div>" +
-      (path ? '<div class="up-path" title="' + esc(path) + '">' + esc(path) + "</div>" : "");
+      '<div class="up-main" title="' + esc(s.authority || "-") + '">' +
+      '<b class="mono">' + esc(s.authority || "-") + "</b></div>" +
+      (path ? '<div class="up-path" title="' + esc(path) + '">' + esc(shortPath(path)) + "</div>" : "");
   }
 
   // Fixed-height panels: budget VISIBLE_ROWS table rows and scroll the rest
@@ -445,7 +494,8 @@
     Object.keys(prev).forEach(function (k) { if (!newRows[k]) delete prev[k]; });
     var droppedOpen = false;
     Object.keys(openKeys).forEach(function (k) {
-      if (!newRows[k]) { delete openKeys[k]; droppedOpen = true; }
+      // 单播详情键（`u|…`）归 renderUnicast / finishClients 管，这里不能碰。
+      if (!newRows[k] && k.indexOf("u|") !== 0) { delete openKeys[k]; droppedOpen = true; }
     });
     if (droppedOpen) persistOpenKeys();
 
@@ -584,16 +634,20 @@
     if (v >= 1024) return (v / 1024).toFixed(1) + " KiB";
     return v + " B";
   }
+  // 单播 / 回看行：结构、列宽、展开明细都与组播行同构（用户 2026-12-11 要求
+  // 「让单播和组播的样式布局都一致」）。差异只在"这是一路上游单播"：观看数固定
+  // 1（一个 peer），请求次数、链路与断开按钮放进展开明细（与组播的客户端列表同
+  // 位置），这样主行不会被长地址和多余字段撑高。
   function renderUnicast(list) {
     lastUnicastCount = list.length;
     if (!list.length) return;
     var body = $("clientBody");
-    // 单播的两条链路（用户口径）：rtsp（引擎 RTSP 桥）与 http（HLS 清单 / 直取 TS）。
-    // 链路类型（RTSP / HTTP / HLS）统一放在「流格式」列；首列只给一个徽标，
-    // 这样单播行与组播行的首列宽度、行高完全对齐（用户 2026-12-11）。
+    var seen = {};
     list.forEach(function (s) {
-      var kind = '<span class="badge b-gray">单播</span>';
-      var code = s.last_status ? String(s.last_status) : "-";
+      var key = "u|" + (s.authority || "") + "|" + (s.group || "") + "|" +
+        (s.mode || "") + "|" + (s.peer || "");
+      seen[key] = true;
+      var isOpen = !!openKeys[key];
       var rxb = s.rx_bytes || 0, txb = s.tx_bytes || 0;
       // 单播/回看一路既收也发（上游→引擎→播放器），所以收发分两栏：合并成
       // 一个数就无法和顶部"播放 RX / TX"对上账。
@@ -601,21 +655,43 @@
         ? '<div class="src-url">' + fmtRate((s.rx_bps || 0) * 8 / 1000) + "</div>" : "";
       var txRate = s.tx_bps != null
         ? '<div class="src-url">' + fmtRate((s.tx_bps || 0) * 8 / 1000) + "</div>" : "";
+      // 「应答」只在真有上游状态码时显示：RTSP 桥不落 `last_status`（=0），以前
+      // 恒显示"应答 -"，看起来像失败（用户反馈）。
+      var statusLine = s.last_status
+        ? '<div class="src-url">应答 ' + esc(String(s.last_status)) + "</div>" : "";
       var row = document.createElement("tr");
+      row.className = "chan-click";
       row.innerHTML =
-        "<td>" + kind + "</td>" +
+        '<td><span class="badge b-gray">单播</span></td>' +
         "<td>" + unicastChannelCell(s) + "</td>" +
         "<td>" + playState(s.mode) + "</td>" +
-        "<td>" + streamFormat(s) +
-        '<div class="src-url">应答 ' + esc(code) + "</div></td>" +
-        '<td class="num">' + (s.requests || 0) + "</td>" +
+        "<td>" + streamFormat(s) + statusLine + "</td>" +
+        '<td class="num">1</td>' +
         '<td class="num">-</td>' +
         '<td class="num">' + fmtBytes(rxb) + rxRate + "</td>" +
         '<td class="num">' + fmtBytes(txb) + txRate + "</td>" +
         '<td class="num">' + fmtDur(s.idle_secs || 0) + "</td>" +
         '<td class="num">' + fmtDur(s.age_secs || 0) + "</td>";
+
+      var detail = document.createElement("tr");
+      detail.className = "detail-row";
+      detail.style.display = isOpen ? "" : "none";
+      var detailCell = document.createElement("td");
+      detailCell.colSpan = 10;
+      detailCell.innerHTML = buildUnicastDetail(s);
+      detail.appendChild(detailCell);
+      if (isOpen) row.style.background = "var(--bg-sunken)";
+      row.addEventListener("click", function () {
+        var show = detail.style.display === "none";
+        openKeys[key] = show;
+        persistOpenKeys();
+        detail.style.display = show ? "" : "none";
+        row.style.background = show ? "var(--bg-sunken)" : "";
+      });
       body.appendChild(row);
+      body.appendChild(detail);
     });
+    lastUniKeys = seen;
   }
 
   // 合并表的收尾：空态、标题计数、5 行固定高度。组播行由 renderChannels 写、
@@ -633,10 +709,35 @@
       wrap.style.display = "none";
     }
     var s = lastClientStats;
+    // 清掉已消失的单播详情展开键（页面每 2s 重建行）。
+    var droppedUni = false;
+    Object.keys(openKeys).forEach(function (k) {
+      if (k.indexOf("u|") === 0 && !lastUniKeys[k]) { delete openKeys[k]; droppedUni = true; }
+    });
+    if (droppedUni) persistOpenKeys();
     $("subCount").textContent = "共 " + s.viewers + " 个播放客户端 / " +
       s.activeGroups + " 个活动频道" +
       (lastUnicastCount ? " · 单播代理 " + lastUnicastCount + " 路" : "");
     capRows("clientTblWrap", true);
+  }
+
+  // 单播 / 回看行的「断开」：按 peer + authority 停掉代理转发，并在封禁窗口内
+  // 拒绝它重连（HLS 播放器会很快重试，见 unicast_sessions::cancel）。
+  async function kickUnicast(peer, authority, label, btn) {
+    if (!(await window.uiConfirm("确定断开 " + (label || authority) + " 的播放（" + peer + "）？",
+      { title: "断开播放", okText: "断开" }))) return;
+    var old = btn.textContent;
+    btn.disabled = true;
+    btn.textContent = "断开中…";
+    fetch("/api/stream/disconnect-unicast?peer=" + encodeURIComponent(peer) +
+      "&authority=" + encodeURIComponent(authority), { method: "POST" })
+      .then(function (r) { return r.json(); })
+      .then(function (j) {
+        if (!j || j.success !== true) throw new Error((j && j.error) || "操作失败");
+        load();
+      })
+      .catch(function (e) { alert("断开失败: " + e.message); })
+      .finally(function () { btn.disabled = false; btn.textContent = old; });
   }
 
   // “断开” a single viewer (one client row inside the expanded detail).
@@ -909,13 +1010,21 @@
   }
   // Delegated handler for per-client “断开” buttons inside expanded details
   // (the detail rows are recreated every poll, so we bind once on the tbody).
+  // Two flavours: multicast viewers (kickOne: ip/port/peer) and unicast / catch-up
+  // plays (kickUnicast: peer/authority).
   $("clientBody").addEventListener("click", function (ev) {
     var t = ev.target;
-    while (t && t !== $("clientBody") && !(t.classList && t.classList.contains("kickOne"))) {
+    while (t && t !== $("clientBody") &&
+      !(t.classList && (t.classList.contains("kickOne") || t.classList.contains("kickUni")))) {
       t = t.parentNode;
     }
     if (!t || t === $("clientBody")) return;
     ev.stopPropagation();
+    if (t.classList.contains("kickUni")) {
+      kickUnicast(t.getAttribute("data-peer"), t.getAttribute("data-authority"),
+        t.getAttribute("data-label"), t);
+      return;
+    }
     kickOne(t.getAttribute("data-ip"), t.getAttribute("data-port"),
       t.getAttribute("data-peer"), t);
   });

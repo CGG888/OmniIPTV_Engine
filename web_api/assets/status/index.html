@@ -114,7 +114,7 @@
   <section class="panel">
     <h2>播放客户端订阅 <span class="count" id="subCount"></span>
       <span class="right">容量: <span id="capTxt">-</span></span></h2>
-    <div class="subhead">播放会话 <span class="sub-note">组播订阅与单播代理合并一张表：状态=直播 / 时移 / 回看，「频道 / 上游」点名频道与 1-based 源序号，流格式区分 TS-over-RTP、RTSP/RTP-over-TCP 与 TS-over-HTTP；同一频道多人观看算一条，空闲 30 秒后自动消失</span></div>
+    <div class="subhead">播放会话 <span class="sub-note">组播订阅与单播代理合并一张表：状态=直播 / 时移 / 回看，「频道 / 上游」点名频道与 1-based 源序号，流格式区分 TS-over-RTP、RTSP/RTP-over-TCP 与 TS-over-HTTP；组播按频道聚一条（明细里逐个踢观众），单播按客户端一行并可单独断开，空闲 30 秒后自动消失</span></div>
     <div class="tblwrap" id="clientTblWrap">
       <table>
         <thead>

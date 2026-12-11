@@ -69,9 +69,10 @@ canvas.trend-cv { width: 100%; height: 60px; display: block; background: var(--b
 /* ---------- 播放会话表：组播行 / 单播行同构 ---------- */
 /* 频道/上游列统一为「名称+源序号 / 上游地址·peer / 请求路径」三段；路径只占一行
    并在溢出时省略（完整值放 title），否则一条 PLTV 长 URL 会把行高撑到 4~5 行。 */
-.up-main { color: var(--ink-2); font-size: 11.5px; line-height: 1.6; }
+.up-main { color: var(--ink-2); font-size: 11.5px; line-height: 1.6;
+  max-width: 360px; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
 .up-main b, .up-main .mono { color: var(--ink); font-weight: 600; }
-.up-path { display: block; max-width: 380px; color: var(--ink-3); font-family: var(--mono);
+.up-path { display: block; max-width: 360px; color: var(--ink-3); font-family: var(--mono);
   font-size: 10.5px; line-height: 1.55; overflow: hidden; white-space: nowrap;
   text-overflow: ellipsis; }
 

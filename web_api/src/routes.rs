@@ -98,6 +98,11 @@ pub fn create_router(state: Arc<AppState>) -> Router {
         )
         // Stream control (console "断开")
         .route("/stream/disconnect", post(handlers::disconnect_group))
+        // Unicast / catch-up session control (/status raw rows)
+        .route(
+            "/stream/disconnect-unicast",
+            post(handlers::disconnect_unicast),
+        )
         // EPG
         .route("/epg/match", get(handlers::match_epg))
         // Export A: programme timeline (gated by [epg].enabled)

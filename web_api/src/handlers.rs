@@ -949,6 +949,42 @@ pub async fn disconnect_group(
     .into_response()
 }
 
+/// POST /api/stream/disconnect-unicast?peer=<ip:port>&authority=<host:port>
+///
+/// `/status` 单播 / 回看行的「断开」动作：停掉这个播放器在这条上游上的转发（在途
+/// 响应体 / RTSP 泵按取消位收尾），并在 [`crate::unicast_sessions`] 的封禁窗口内
+/// 拒绝它重连；组播仍走 `/api/stream/disconnect`。
+pub async fn disconnect_unicast(
+    State(state): State<Arc<AppState>>,
+    Query(params): Query<HashMap<String, String>>,
+) -> impl IntoResponse {
+    let peer = params
+        .get("peer")
+        .map(|v| v.trim().to_string())
+        .filter(|v| !v.is_empty());
+    let authority = params
+        .get("authority")
+        .map(|v| v.trim().to_string())
+        .filter(|v| !v.is_empty());
+    let (peer, authority) = match (peer, authority) {
+        (Some(p), Some(a)) => (p, a),
+        _ => {
+            return ApiResponse::<Value>::error_with_status(
+                StatusCode::BAD_REQUEST,
+                "Missing 'peer' or 'authority' parameter",
+            )
+            .into_response()
+        }
+    };
+    let kicked = state.unicast_sessions.cancel(&peer, &authority);
+    ApiResponse::success(json!({
+        "kicked": kicked,
+        "peer": peer,
+        "authority": authority,
+    }))
+    .into_response()
+}
+
 /// GET /api/channels - List all channels
 /// GET /api/channels - list logical channels.
 ///
@@ -1523,9 +1559,21 @@ pub async fn rtsp_proxy(
     // RTSP carries catch-up too (`?playseek=…`), so it gets the same
     // 单播直播 / 时移 / 回看 label as the HTTP proxy.
     let rtsp_mode: &'static str = replay_session_mode(&query, &seek_config(&state));
-    let rtsp_session = state
-        .unicast_sessions
-        .begin("rtsp", rtsp_mode, &format!("{}:{}", host, port), &rtsp_path, &rtsp_peer);
+    let rtsp_authority = format!("{}:{}", host, port);
+    // 与 http_proxy 同样的「断开」封禁期（见 unicast_sessions::cancel）。
+    if state.unicast_sessions.is_blocked(&rtsp_peer, &rtsp_authority) {
+        return Err(ApiResponse::<Value>::error_with_status(
+            StatusCode::FORBIDDEN,
+            "Playback was disconnected from /status; retry in a minute",
+        ));
+    }
+    let rtsp_session = state.unicast_sessions.begin(
+        "rtsp",
+        rtsp_mode,
+        &rtsp_authority,
+        &rtsp_path,
+        &rtsp_peer,
+    );
 
     let rtsp_iface = state.settings.network.unicast_interface.clone();
     let upstream_ua = state.settings.network.upstream_user_agent.clone();
@@ -1738,6 +1786,10 @@ fn stream_rtsp_interleaved(
         move |(mut tcp, buf, session)| async move {
         let mut buf = buf;
         loop {
+            // 面板「断开」：正在泵的 RTSP 交织流立刻收尾，播放器看到 EOF。
+            if session.cancelled() {
+                return None;
+            }
             // Emit every complete media frame already buffered.
             if let Some((channel, len, total)) = upstream::parse_interleaved(&buf) {
                 let payload = buf[4..4 + len].to_vec();
@@ -2034,6 +2086,14 @@ pub async fn http_proxy(
         .and_then(|v| v.to_str().ok())
         .unwrap_or("")
         .to_string();
+    // 面板「断开」之后的封禁期：HLS 播放器几秒内就会重新请求播放列表/分片，
+    // 只有直接回 403 才能让"断开"看起来真的停了（见 unicast_sessions::cancel）。
+    if state.unicast_sessions.is_blocked(&peer, host_port) {
+        return Err(ApiResponse::<Value>::error_with_status(
+            StatusCode::FORBIDDEN,
+            "Playback was disconnected from /status; retry in a minute",
+        ));
+    }
     let session_kind: &'static str = if upstream::is_manifest(&path, None) {
         "hls"
     } else {
@@ -2299,6 +2359,10 @@ fn stream_http_body(
             let mut pending = pending;
             let mut remaining = remaining;
             loop {
+                // 面板「断开」：正在转发的主体立刻收尾（连接随流结束关闭）。
+                if session.cancelled() {
+                    return None;
+                }
                 if !pending.is_empty() {
                     let (chunk, rest) = match remaining {
                         Some(rem) => {

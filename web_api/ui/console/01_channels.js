@@ -24,6 +24,11 @@
   // implementations.
   var livePrev = {};
   var liveNow = {}; // "ip:port" -> { v, grew, pps, kbps }
+  // 单播 / 回看会话索引（diag 已把每个会话匹配到频道 + 1-based 源序号）：
+  // uniBySource["<chId>#<源序号>"]、uniByChannel[chId]，供源表格与频道卡片标注
+  // "谁正在播这一条"，与组播的观看徽标/在线观看行对齐（用户 2026-12-11 反馈）。
+  var uniBySource = {};
+  var uniByChannel = {};
 
   function refreshLive() {
     var groups = (diag && diag.streaming && diag.streaming.channels) || [];
@@ -48,6 +53,29 @@
       }
     });
     Object.keys(livePrev).forEach(function (k) { if (!seen[k]) delete livePrev[k]; });
+
+    // 单播 / 回看：与组播同样的"这些源正在被播"视图。后端把会话匹配回
+    // 「频道 id + 1-based 源序号」（见 handlers::match_unicast_channel），
+    // 这里按频道与源各建索引；未登记频道的会话只在 /status 出现。
+    uniBySource = {};
+    uniByChannel = {};
+    ((diag && diag.streaming && diag.streaming.unicast) || []).forEach(function (u) {
+      var c = u.channel;
+      if (!c || c.id == null) return;
+      var rec = {
+        peer: u.peer || "-",
+        mode: u.mode || "live",
+        modeTxt: u.mode === "live" ? "直播" : (u.mode === "timeshift" ? "时移" : "回看"),
+        kind: u.kind || "",
+        index: c.index,
+        age_secs: u.age_secs || 0,
+      };
+      (uniByChannel[c.id] = uniByChannel[c.id] || []).push(rec);
+      if (c.index != null) {
+        var sk = c.id + "#" + c.index;
+        (uniBySource[sk] = uniBySource[sk] || []).push(rec);
+      }
+    });
   }
 
   function fmtRateKbps(k) {
@@ -65,13 +93,13 @@
   }
 
   // Live viewing sessions that belong to logical channel `chId`, matched via
-  // the /api/diag channel tag on each active multicast group.
+  // the /api/diag channel tag. 单播 / 回看走的是代理会话表（不是组播注册表），
+  // 但后端同样把会话匹配回频道，所以这里把两类合并成同一行"在线观看"。
   function sessionInfo(chId) {
     var st = (diag && diag.streaming && diag.streaming.channels) || [];
     var hits = st.filter(function (sg) {
       return sg.channel && sg.channel.id === chId && (sg.subscribers || []).length > 0;
     });
-    if (!hits.length) return "";
     var parts = hits.map(function (sg) {
       var subs = (sg.subscribers || []).map(function (s) {
         return '<span style="color:var(--accent-ink);font-family:var(--mono)">' +
@@ -81,6 +109,12 @@
         " · " + (sg.lifecycle === "active" ? "播放中" : sg.lifecycle) +
         " · " + subs.join(", ");
     });
+    (uniByChannel[chId] || []).forEach(function (u) {
+      parts.push('<span style="color:var(--accent-ink);font-family:var(--mono)">' +
+        esc(u.peer) + "</span> · 单播" + (u.index != null ? " 源" + u.index : "") +
+        " · " + u.modeTxt + " (" + fmtDur(u.age_secs) + ")");
+    });
+    if (!parts.length) return "";
     return "在线观看: " + parts.join("　|　");
   }
 
@@ -419,6 +453,11 @@
       var catchupBadge = c.catchup
         ? ' <span class="badge b-amber" title="该频道有单播源可回看（清单声明 catchup-source，或引擎按 [timeshift] 兜底生成）；导出的 /iptv.m3u 会带 catchup 标签。纯组播频道不会有此标记">回看</span>'
         : "";
+      // 该频道此刻有单播 / 回看代理会话在播（与组播的"观看"徽标同一数据源：
+      // /api/diag 的 streaming.unicast[].channel）。
+      var uniPlayBadge = (uniByChannel[c.id] || []).length
+        ? ' <span class="badge b-blue" title="单播 / 回看代理会话正在播放该频道">单播播放中</span>'
+        : "";
       var isExpanded = !!expandedIds[c.id];
 
       var box = document.createElement("div");
@@ -439,6 +478,7 @@
         epgBadges +
         cbBadge +
         catchupBadge +
+        uniPlayBadge +
         "</div>" +
         '<div class="chan-meta"><span class="id">#' + (c.id != null ? c.id : "-") + " · " + srcs.length + " 个源</span></div>" +
         "</div>" +
@@ -465,10 +505,21 @@
         var watch = akey && online[akey]
           ? ' <span class="badge b-green">观看 ' + online[akey] + "</span>"
           : "";
+        // 单播 / 回看：这一条源上是否有代理会话正在播（后端按 host:port+path
+        // 匹配回本频道本源序号）。与组播的"观看 N"徽标并排，读法一致。
+        var uni = uniBySource[c.id + "#" + (i + 1)] || [];
+        var uniWatch = "";
+        if (uni.length) {
+          var uniModes = {};
+          uni.forEach(function (u) { uniModes[u.modeTxt] = true; });
+          var uniTip = uni.map(function (u) { return u.peer + " · " + u.modeTxt; }).join("\n");
+          uniWatch = ' <span class="badge b-blue" title="单播 / 回看代理会话&#10;' +
+            esc(uniTip) + '">单播·' + Object.keys(uniModes).join("/") + " " + uni.length + "</span>";
+        }
         html += '<tr data-src="' + i + '"' +
           (s.play_status && s.play_status.ok === false ? ' class="src-fail"' : "") +
           ' style="display:' + (show ? "" : "none") + '">' +
-          "<td>" + (active ? '<span class="badge b-blue">当前源 ' + (i + 1) + "</span>" : "源 " + (i + 1)) + watch + "</td>" +
+          "<td>" + (active ? '<span class="badge b-blue">当前源 ' + (i + 1) + "</span>" : "源 " + (i + 1)) + watch + uniWatch + "</td>" +
           "<td>" + healthBadge(s.health) + " " + playBadge(s.play_status) +
             liveBadge(akey) + dataHistBadge(s.data_status) + "</td>" +
           '<td class="src-col"><span class="src-url">' + esc(s.url || "") + "</span>" +
