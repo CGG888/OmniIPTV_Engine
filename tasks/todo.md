@@ -4385,9 +4385,11 @@ RTSP、HTTP 三种链路。要求整表口径统一。
 - [x] 2. [console] 频道页：工具栏拆两行（筛选 / 动作+分页），频道卡操作移到名称行右端，源表与列宽收紧
 - [x] 3. [console] EPG 页：面板间距与 `h2` 统一、统计卡等高单行、Provider 表单行对齐、表格 hover、well 自适应高度
 - [x] 4. [preview] 新增 mock 预览（`make-console-mock.mjs`），留基线截图与改版截图（1440 / 760）
-- [ ] 5. [review] 独立评审一轮（只诊断不改码），按结论修正
-- [ ] 6. [gate] WSL 门禁 sync→check→test 通过
-- [ ] 7. [deploy+verify] 部署路由器后实机截图（频道页 + EPG 页），确认交互未变
-- [ ] 8. [ship] commit → 门禁出包 → 实机验收 → push → CI
+- [x] 5. [review] 独立评审一轮（只诊断不改码）：ui-reviewer 结论 3 项全部落地（操作区降噪/删除隔离、刷新入口去重 + 统计卡等宽、760 工具条与源表列宽 + 长 URL 截断），另补次要文字对比度
+- [x] 6. [gate] WSL 门禁 sync→check→test：check #707 / test #708 / build amd64 #709 全绿
+- [x] 7. [deploy+verify] 部署路由器 58311b2（md5 a5f9735d…，pid 31785），实机截图 live-channels.png / live-epg.png / live-channels-narrow.png，数据与交互不变
+- [x] 8. [ship] commit 58311b2 → 实体机验收通过自动推送 4b4e421..58311b2 → CI run 48848766469 双 job success
 
 ## Review
+
+2026-12-12 02:50: 频道管理 / EPG 页存量美化完成。两页套用同一套页头（标题 + 一句说明 + 右侧计数/主操作）与双行工具条；频道卡把操作移回标题行、源表定宽并省略长地址，「展开全部」保留；EPG 面板收紧、well 改为 min/max 自适应、统计三卡等宽铺满。JS 零改动（全部元素 id 与 handler 保留），门禁 check/test/build 全绿，实机 1440/760 截图核验后验收推送 `58311b2`。
