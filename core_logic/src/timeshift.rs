@@ -42,7 +42,7 @@ pub enum TimeshiftMode {
 impl Default for TimeshiftMode {
     fn default() -> Self {
         TimeshiftMode::LocalRolling {
-            storage_path: "/mnt/nvme_ssd/timeshift".to_string(),
+            storage_path: "/var/lib/omniiptv/timeshift".to_string(),
             chunk_size_mb: 128,
             retention_hours: 72,
             write_buffer_kb: 4096,  // 4MB buffer per documentation
@@ -164,7 +164,7 @@ impl TimeshiftRouter {
 
         // In a full implementation, this would look up the actual segment file
         Some(TimeshiftRoute::LocalFile(PathBuf::from(format!(
-            "/mnt/nvme_ssd/timeshift/{}/{}/{}",
+            "/var/lib/omniiptv/timeshift/{}/{}/{}",
             channel_id, date_dir, filename
         ))))
     }
@@ -315,7 +315,7 @@ impl LocalRollingRecorder {
                 write_buffer_kb,
                 ..
             } => (storage_path.clone(), *write_buffer_kb),
-            _ => ("/mnt/nvme_ssd/timeshift".to_string(), 4096),
+            _ => ("/var/lib/omniiptv/timeshift".to_string(), 4096),
         };
 
         Self {

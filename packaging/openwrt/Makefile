@@ -69,7 +69,23 @@ define Package/omniiptv-engine/postinst
   [ -n "$${IPKG_INSTROOT}" ] && exit 0
   CONF=/etc/omniiptv/config.toml
   PROG=/usr/local/bin/omniiptv-engine
-  mkdir -p /etc/omniiptv
+  DATA_ROOT=/overlay/omniiptv
+  LEGACY=/root/om
+  mkdir -p /etc/omniiptv "$$DATA_ROOT/lib/logos" "$$DATA_ROOT/logs" /var/lib /var/log
+  /etc/init.d/omniiptv-engine stop >/dev/null 2>&1 || true
+  if [ ! -L /var/lib/omniiptv ] && [ ! -e /var/lib/omniiptv ]; then ln -s "$$DATA_ROOT/lib" /var/lib/omniiptv; fi
+  if [ ! -L /var/log/omniiptv ] && [ ! -e /var/log/omniiptv ]; then ln -s "$$DATA_ROOT/logs" /var/log/omniiptv; fi
+  if [ -d "$$LEGACY" ]; then
+    if [ -f "$$LEGACY/omniiptv.db" ] && [ ! -f "$$DATA_ROOT/lib/omniiptv.db" ]; then mv "$$LEGACY"/omniiptv.db* "$$DATA_ROOT/lib/" 2>/dev/null || true; fi
+    if [ -d "$$LEGACY/logo" ]; then cp -a "$$LEGACY/logo/." "$$DATA_ROOT/lib/logos/" 2>/dev/null || true; fi
+    if [ -d "$$LEGACY/log" ]; then mv "$$LEGACY"/log/* "$$DATA_ROOT/logs/" 2>/dev/null || true; fi
+  fi
+  if [ -f "$$CONF" ] && grep -qE '^path = "/root/om/omniiptv\.db"$$' "$$CONF"; then
+    cp "$$CONF" "$$CONF.bak-datadir"
+    sed -i -e 's|^path = "/root/om/omniiptv\.db"$$|path = "/var/lib/omniiptv/omniiptv.db"|' \
+           -e 's|^dir = "/root/om/logo"$$|dir = "/var/lib/omniiptv/logos"|' \
+           -e 's|^dir = "/root/om/log"$$|dir = "/var/log/omniiptv"|' "$$CONF"
+  fi
   if [ ! -f "$$CONF" ]; then
     "$$PROG" --config "$$CONF" --config-export "$$CONF" >/dev/null 2>&1 || true
   else

@@ -697,7 +697,7 @@ pub struct LocalRollingSettings {
 impl Default for LocalRollingSettings {
     fn default() -> Self {
         Self {
-            storage_path: "/mnt/nvme_ssd/timeshift".to_string(),
+            storage_path: "/var/lib/omniiptv/timeshift".to_string(),
             chunk_size_mb: 128,
             retention_hours: 72,
             write_buffer_kb: 4096,

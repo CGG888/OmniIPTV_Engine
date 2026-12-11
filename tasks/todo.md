@@ -4552,3 +4552,24 @@ RTSP、HTTP 三种链路。要求整表口径统一。
 
 2026-12-12 05:14: 修 ACL `write.exec`→`write.file` + 打包权限归一（helper 曾 0777，rpcd 拒绝 world-writable），实机 `ubus call file exec` 通过（commit 04348a2）。
 2026-12-12 05:20: 页面重设计完成（hero/快速入口/禁用态/令牌/端口/升级/卸载，样式限 `.omni-shell`），实机重装后视图 200 OK（commit 281a366）。
+
+# OmniIPTV Engine — 运行时数据目录统一到配置默认值（2026-12-12）
+
+## 背景
+
+用户要求把 `[database]`、`[epg.logo]`、`[logging]` 的目录改成配置文件里的默认位置，并把现有环境里的文件迁过去；
+同时排查还有哪些目录没有按默认配置处理。实机 iStoreOS 24.10.8 上三项仍指 `/root/om/*`，且 OpenWrt 的 `/var` 是 tmpfs。
+
+## 任务清单
+
+- [x] 1. [packaging] init 脚本启动前建 `/overlay/omniiptv/{lib,logs}` 并软链 `/var/lib/omniiptv`、`/var/log/omniiptv`
+- [x] 2. [packaging] postinst：先停服务 → 搬旧 `/root/om` 数据 → 改写三行路径（`.bak-datadir`）→ 迁移 schema → 重启
+- [x] 3. [docs] 开发参考补数据目录约定；同步 Makefile 内嵌 postinst
+- [x] 4. [core_logic] `[timeshift.local_rolling] storage_path` 默认值 `/mnt/nvme_ssd/timeshift`→`/var/lib/omniiptv/timeshift`
+- [x] 5. [audit] 排查其余路径键：配置备份跟随配置文件目录、`/etc/config/system` 为系统时区读取，无其它硬编码数据目录
+- [x] 6. [verify] 实机迁移验证：DB md5 一致、135 logo、`/logos/` 200、`/api/channels` 正常、`--config-check` exit 0
+- [ ] 7. [gate] 门禁 + 验收 + 推送 + CI 全绿
+
+## Review
+
+2026-12-12 05:48: 实机迁移完成，`/var/lib/omniiptv`、`/var/log/omniiptv` 为 overlay 背书软链，DB md5 前后一致 `1a64cb00ce17e4b7218fdedd5203a603`，`--config-check` 无 unknown。

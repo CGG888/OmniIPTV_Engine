@@ -10,8 +10,27 @@ USE_PROCD=1
 
 PROG=/usr/local/bin/omniiptv-engine
 CONF=/etc/omniiptv/config.toml
+# /var is a tmpfs on OpenWrt, so the config's default data dirs
+# (/var/lib/omniiptv, /var/log/omniiptv) would live in RAM and lose the
+# database and logos on reboot. Keep the documented default paths but back
+# them with the overlay and re-create the links on every boot.
+DATA_ROOT=/overlay/omniiptv
+
+ensure_data_dirs() {
+	mkdir -p "$DATA_ROOT/lib/logos" "$DATA_ROOT/logs"
+	mkdir -p /var/lib /var/log
+	# -L first: a dangling link left by an older image must not block the fix.
+	if [ ! -L /var/lib/omniiptv ] && [ ! -e /var/lib/omniiptv ]; then
+		ln -s "$DATA_ROOT/lib" /var/lib/omniiptv
+	fi
+	if [ ! -L /var/log/omniiptv ] && [ ! -e /var/log/omniiptv ]; then
+		ln -s "$DATA_ROOT/logs" /var/log/omniiptv
+	fi
+}
 
 start_service() {
+	ensure_data_dirs
+
 	# First boot after install: render the canonical config with this very
 	# binary (postinst normally does it; this is the fallback when the
 	# config was deleted or an image shipped without it).
@@ -22,7 +41,7 @@ start_service() {
 
 	procd_open_instance
 	procd_set_param command "$PROG" --config "$CONF"
-	# respawn <threshold s> <timeout s> <max restarts> — restart forever, keep
+	# respawn <threshold s> <timeout s> <max restarts> - restart forever, keep
 	# the service up after a crash without hammering a broken binary.
 	procd_set_param respawn 3600 5 5
 	procd_set_param limits nofile=8192
