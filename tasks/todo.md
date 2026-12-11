@@ -4518,11 +4518,12 @@ RTSP、HTTP 三种链路。要求整表口径统一。
 - [x] 2. [web_api] `config_file::restore()` 恢复前先 migrate（旧备份补默认键、未知键保留）+ 恢复迁移单测
 - [x] 3. [bin] `--version`；`--config-check/--config-migrate/--config-export/--no-backup`；启动漂移 warn
 - [x] 4. [packaging] 修 Makefile（版本/URL/依赖/init 名/conffiles/prerm）、postinst migrate、本地打 ipk 脚本
-- [ ] 5. [luci] luci-app-omniiptv（menu/acl/view/helper：启停/重启/自启/版本/token/端口/跳转 console）
-- [ ] 6. [luci] 升级检查（GitHub Release + 渠道）+ opkg 安装 + 卸载
+- [x] 5. [luci] luci-app-omniiptv（menu/acl/view/helper：启停/重启/自启/版本/token/端口/跳转 console）
+- [x] 6. [luci] 升级检查（GitHub Release + 渠道）+ opkg 安装 + 卸载
 - [ ] 7. [verify] 单测全绿 + 实机装 ipk 验收（启停/token/端口/配置迁移/恢复）
-- [ ] 8. [docs] 开发参考/文档更新日志/台账 + 漂移检测说明
+- [x] 8. [docs] 开发参考/文档更新日志/台账 + 漂移检测说明
 - [ ] 9. [gate] WSL 门禁 + 推送 + CI 全绿
 
 ## Review
-（完成后补 commit）
+
+2026-12-12 04:55: 修 ipk 兼容（opkg 只吃 gzip-tar、空 Depends 会段错误）+ 未知键判定改 serde_ignored；实机装 ipk 已验证 postinst 迁移/启停/端口改写，待新二进制复验 --config-check。

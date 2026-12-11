@@ -2,8 +2,10 @@
 # Build the OpenWrt .ipk packages for OmniIPTV Engine from a **prebuilt static
 # binary** — no OpenWrt SDK, no cross toolchain, no network.
 #
-# An .ipk is `ar` + `debian-binary` + `control.tar.gz` + `data.tar.gz`, so any
-# host with binutils/tar/gzip can produce one. This is the packaging path used
+# An OpenWrt .ipk is a **gzipped tar** holding three members: `debian-binary`,
+# `control.tar.gz` and `data.tar.gz` (not a Debian `ar` archive — opkg rejects
+# `ar` with "Malformed package file"), so any host with tar/gzip can produce
+# one. This is the packaging path used
 # by CI/release and by developers; `packaging/openwrt/Makefile` remains for
 # SDK/userspace builds.
 #
@@ -49,6 +51,9 @@ pack_ipk() {
         -e "s|@ARCH@|$ARCH|g" \
         -e "s|@SIZE@|$size|g" \
         "$pkgdir/control" > "$ctrl/control"
+    # An empty `Depends:` line crashes some opkg builds (iStoreOS 24.10 segfaults
+    # while parsing the stanza) — drop it when there is nothing to depend on.
+    [ -n "$dep" ] || sed -i '/^Depends:[[:space:]]*$/d' "$ctrl/control"
     if [ -f "$pkgdir/conffiles" ]; then
         cp "$pkgdir/conffiles" "$ctrl/conffiles"
     fi
@@ -65,8 +70,9 @@ pack_ipk() {
 
     file_arch=$ARCH
     grep -qi "^Architecture:[[:space:]]*all" "$ctrl/control" && file_arch=all
-    ( cd "$staging" && ar rc "$OUT/${name}_${VER}_${file_arch}.ipk" \
-        debian-binary control.tar.gz data.tar.gz )
+    # opkg reads the package as a gzipped tar: pack the three members into one.
+    ( cd "$staging" && tar --owner=0 --group=0 --numeric-owner -cf - \
+        ./debian-binary ./control.tar.gz ./data.tar.gz | gzip -n > "$OUT/${name}_${VER}_${file_arch}.ipk" )
     echo "built $OUT/${name}_${VER}_${file_arch}.ipk"
 }
 

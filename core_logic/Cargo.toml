@@ -24,6 +24,7 @@ levenshtein.workspace = true
 lazy_static.workspace = true
 quick-xml.workspace = true
 omni_core_network = { path = "../core_network" }
+serde_ignored = "0.1"
 
 [dev-dependencies]
 tokio-test = "0.4"

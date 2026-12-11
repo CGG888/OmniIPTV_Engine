@@ -149,9 +149,7 @@ pub fn check(content: &str) -> CheckReport {
     let mut missing = Vec::new();
     collect_missing(&defaults, &file, "", &mut missing);
     report.missing = missing;
-    let mut unknown = Vec::new();
-    collect_unknown(&file, &defaults, "", &mut unknown);
-    report.unknown = unknown;
+    report.unknown = ignored_keys(content);
     report
 }
 
@@ -188,12 +186,10 @@ pub fn migrate(content: &str) -> Result<(String, MigrateReport), String> {
     let mut added = Vec::new();
     fill_missing(&mut file, &defaults, "", &mut added);
     report.added = added;
-    let mut unknown = Vec::new();
-    collect_unknown(&file, &defaults, "", &mut unknown);
-    report.unknown = unknown;
     stamp_schema_version(&mut file);
     let text =
         toml::to_string_pretty(&file).map_err(|e| format!("cannot render migrated config: {}", e))?;
+    report.unknown = ignored_keys(&text);
     Ok((text, report))
 }
 
@@ -288,21 +284,14 @@ fn collect_missing(defaults: &Value, file: &Value, prefix: &str, out: &mut Vec<S
     }
 }
 
-/// Collect file keys the defaults do not know (kept by [`migrate`]).
-fn collect_unknown(file: &Value, defaults: &Value, prefix: &str, out: &mut Vec<String>) {
-    let Some(file_table) = file.as_table() else {
-        return;
-    };
-    for (key, value) in file_table {
-        let path = join(prefix, key);
-        match defaults.get(key) {
-            None => out.push(path),
-            Some(def) if def.is_table() && value.is_table() => {
-                collect_unknown(value, def, &path, out)
-            }
-            _ => {}
-        }
-    }
+/// Dotted paths the typed [`Settings`] parser ignored in `content`.
+pub fn ignored_keys(content: &str) -> Vec<String> {
+    let mut ignored = Vec::new();
+    let de = toml::Deserializer::new(content);
+    let _ = serde_ignored::deserialize::<_, _, Settings>(de, |path| {
+        ignored.push(path.to_string())
+    });
+    ignored
 }
 
 fn join(prefix: &str, key: &str) -> String {
@@ -377,6 +366,24 @@ mod tests {
         assert!(migrated.contains("future_section"));
         // The engine still parses the file (unknown keys are ignored by serde).
         Settings::parse(&migrated).expect("file with extra keys parses");
+    }
+
+    #[test]
+    fn option_keys_are_wired_even_when_the_default_render_omits_them() {
+        // `None` options are skipped by serde's rendering, so these keys are
+        // absent from the canonical defaults yet fully wired. They must not be
+        // reported as unknown (iStoreOS surfaced exactly this false positive).
+        let file = format!(
+            "[server]\nadmin_token = \"tok\"\n\n[network]\nfcc_interface = \"\"\n\n\
+             [logging]\ndir = \"/var/log/omniiptv\"\n\n[meta]\nschema_version = {}\n",
+            SCHEMA_VERSION
+        );
+        let report = check(&file);
+        assert!(
+            report.unknown.is_empty(),
+            "wired Option keys reported as unknown: {:?}",
+            report.unknown
+        );
     }
 
     #[test]
