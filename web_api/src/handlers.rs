@@ -818,6 +818,67 @@ pub async fn delete_log(
     }
 }
 
+/// Record the outcome of a real play attempt for one source into
+/// `channel_source_status` — the table `/api/channels` reads `play_status` from.
+///
+/// Two producers share it: the console player (`POST
+/// /api/channels/:id/play-result`, a user play it can actually observe) and the
+/// proxies themselves. The engine-side producer matters because external players
+/// (SrcBox, TVH, ffmpeg…) never call our API: without it a source that was
+/// playing stayed 「未播放」 forever, which users read as "the engine thinks this
+/// source is broken". A successful upstream handshake *is* proof of
+/// playability, and the failure paths record the reason instead.
+pub async fn record_source_result(
+    state: &AppState,
+    channel_id: u32,
+    index: u32,
+    ok: bool,
+    err: Option<&str>,
+) {
+    let at_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0);
+    let res = sqlx::query(
+        "INSERT INTO channel_source_status (channel_id, source_index, ok, err, at_ms)
+         VALUES (?1, ?2, ?3, ?4, ?5)
+         ON CONFLICT(channel_id, source_index)
+         DO UPDATE SET ok = excluded.ok, err = excluded.err, at_ms = excluded.at_ms",
+    )
+    .bind(channel_id as i64)
+    .bind(index as i64)
+    .bind(if ok { 1i64 } else { 0i64 })
+    .bind(err)
+    .bind(at_ms)
+    .execute(&state.db)
+    .await;
+    if let Err(e) = res {
+        tracing::warn!(
+            "record source result (channel {} source {}): {}",
+            channel_id,
+            index,
+            e
+        );
+    }
+}
+
+/// [`record_source_result`] in the background: a bookkeeping write must never
+/// delay or fail the player's stream (and the SQLite pool is small).
+fn record_source_result_later(
+    state: &Arc<AppState>,
+    target: Option<(u32, u32)>,
+    ok: bool,
+    err: Option<String>,
+) {
+    let Some((channel_id, index)) = target else {
+        return;
+    };
+    let st = Arc::clone(state);
+    tokio::spawn(async move {
+        record_source_result(&st, channel_id, index, ok, err.as_deref()).await;
+    });
+}
+
 /// POST /api/channels/:id/play-result — record the outcome of an actual
 /// play attempt for one source (recorded by the console player; a probe would
 /// not prove playability).
@@ -863,29 +924,8 @@ pub async fn post_play_result(
         .into_response();
     }
 
-    let at_ms = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_millis() as i64)
-        .unwrap_or(0);
-
-    let res = sqlx::query(
-        "INSERT INTO channel_source_status (channel_id, source_index, ok, err, at_ms)
-         VALUES (?1, ?2, ?3, ?4, ?5)
-         ON CONFLICT(channel_id, source_index)
-         DO UPDATE SET ok = excluded.ok, err = excluded.err, at_ms = excluded.at_ms",
-    )
-    .bind(channel_id as i64)
-    .bind(index as i64)
-    .bind(if ok { 1i64 } else { 0i64 })
-    .bind(err.as_deref())
-    .bind(at_ms)
-    .execute(&state.db)
-    .await;
-
-    match res {
-        Ok(_) => ApiResponse::success(json!({ "recorded": true })).into_response(),
-        Err(e) => ApiResponse::<Value>::error(format!("DB error: {}", e)).into_response(),
-    }
+    record_source_result(&state, channel_id, index, ok, err.as_deref()).await;
+    ApiResponse::success(json!({ "recorded": true })).into_response()
 }
 
 /// POST /api/stream/disconnect?ip=<mcast>&port=<udp>
@@ -1567,13 +1607,27 @@ pub async fn rtsp_proxy(
             "Playback was disconnected from /status; retry in a minute",
         ));
     }
-    let rtsp_session = state.unicast_sessions.begin(
+    let (rtsp_session, rtsp_new) = state.unicast_sessions.begin(
         "rtsp",
         rtsp_mode,
         &rtsp_authority,
         &rtsp_path,
         &rtsp_peer,
     );
+    // Same per-play binding as `http_proxy`: RTSP sessions record
+    // `example_path` as `/host/<operator path>`, so resolve the raw operator path.
+    let op_path = format!("/{}", path);
+    let mut source_target: Option<(u32, u32)> = None;
+    if rtsp_new {
+        if let Some((channel_id, index)) =
+            resolve_unicast_source(&state, &rtsp_authority, &op_path).await
+        {
+            state
+                .unicast_sessions
+                .note_channel(&rtsp_session, channel_id, index);
+            source_target = Some((channel_id, index));
+        }
+    }
 
     let rtsp_iface = state.settings.network.unicast_interface.clone();
     let upstream_ua = state.settings.network.upstream_user_agent.clone();
@@ -1596,6 +1650,12 @@ pub async fn rtsp_proxy(
             upstream::RtspClient::connect(&target.host, target.port, rtsp_iface.as_deref())
                 .await
                 .map_err(|e| {
+                    record_source_result_later(
+                        &state,
+                        source_target,
+                        false,
+                        Some(format!("connect {}:{} failed: {}", target.host, target.port, e)),
+                    );
                     ApiResponse::<Value>::error_with_status(
                         StatusCode::BAD_GATEWAY,
                         format!(
@@ -1627,6 +1687,12 @@ pub async fn rtsp_proxy(
             )
             .await
             .map_err(|e| {
+                record_source_result_later(
+                    &state,
+                    source_target,
+                    false,
+                    Some(format!("DESCRIBE failed: {}", e)),
+                );
                 ApiResponse::<Value>::error_with_status(
                     StatusCode::BAD_GATEWAY,
                     format!("RTSP DESCRIBE failed: {}", e),
@@ -1676,6 +1742,12 @@ pub async fn rtsp_proxy(
     })?;
     let mut client = client.expect("RTSP client is set whenever DESCRIBE returned a reply");
     if !(200..300).contains(&describe.status) {
+        record_source_result_later(
+            &state,
+            source_target,
+            false,
+            Some(format!("DESCRIBE {}", describe.status)),
+        );
         return Err(ApiResponse::<Value>::error_with_status(
             StatusCode::BAD_GATEWAY,
             format!("RTSP DESCRIBE rejected with status {}", describe.status),
@@ -1709,6 +1781,12 @@ pub async fn rtsp_proxy(
             )
         })?;
     if !(200..300).contains(&setup.status) {
+        record_source_result_later(
+            &state,
+            source_target,
+            false,
+            Some(format!("SETUP {}", setup.status)),
+        );
         return Err(ApiResponse::<Value>::error_with_status(
             StatusCode::BAD_GATEWAY,
             format!(
@@ -1758,6 +1836,10 @@ pub async fn rtsp_proxy(
         rtp_channel,
         session.as_deref().unwrap_or("-")
     );
+
+    // PLAY accepted: the RTSP source plays. Record it before pumping the body so
+    // the channel list reflects the play the moment it starts.
+    record_source_result_later(&state, source_target, true, None);
 
     let (tcp, leftover) = client.into_parts();
     let body = stream_rtsp_interleaved(tcp, leftover, rtp_channel, rtsp_session);
@@ -1895,6 +1977,67 @@ fn match_unicast_channel(
         }
     }
     best.map(|row| (row.2, row.3.clone(), row.4))
+}
+
+/// Resolve one proxied unicast request (`authority` + operator path) back to the
+/// channel library row and its **0-based** source ordinal.
+///
+/// Used by the proxies for two things that are per *play*, not per request:
+/// attaching the session to its channel (so a zap can retire the previous
+/// channel's row at once) and writing the source's play result. Matching mirrors
+/// [`match_unicast_channel`]: both sides are reduced to `host:port` + path
+/// (query dropped), RTSP's `/host/` prefix is stripped, and the longest matching
+/// path wins (an HLS playlist path prefixes its segments).
+///
+/// Cost: one channel-list read per **new** play (callers check `session_new`);
+/// it must not run per HLS segment.
+async fn resolve_unicast_source(
+    state: &Arc<AppState>,
+    authority: &str,
+    path: &str,
+) -> Option<(u32, u32)> {
+    let channels = state.channel_manager.read().await.get_channels().await;
+    let host = authority.split(':').next().unwrap_or("");
+    let rtsp_prefix = format!("/{}/", host);
+    let want = match path.strip_prefix(&rtsp_prefix) {
+        Some(rest) => format!("/{}", rest),
+        None => path.to_string(),
+    };
+    let want = want.split('?').next().unwrap_or("/");
+    let mut best: Option<(usize, u32, u32)> = None;
+    for c in &channels {
+        for (i, src) in c.sources.iter().enumerate() {
+            let Some((scheme, rest)) = src.url.split_once("://") else {
+                continue;
+            };
+            let default_port = match scheme {
+                "rtsp" => 554,
+                "http" => 80,
+                "https" => 443,
+                _ => continue,
+            };
+            let (auth, src_path) = match rest.find('/') {
+                Some(pos) => (&rest[..pos], &rest[pos..]),
+                None => (rest, "/"),
+            };
+            let auth = if auth.contains(':') {
+                auth.to_string()
+            } else {
+                format!("{}:{}", auth, default_port)
+            };
+            if !auth.eq_ignore_ascii_case(authority) {
+                continue;
+            }
+            let src_path = src_path.split('?').next().unwrap_or("/");
+            let matched = src_path == want
+                || want.starts_with(src_path)
+                || src_path.starts_with(want);
+            if matched && best.map(|(len, _, _)| src_path.len() > len).unwrap_or(true) {
+                best = Some((src_path.len(), c.id, i as u32));
+            }
+        }
+    }
+    best.map(|(_, id, index)| (id, index))
 }
 
 /// The query string to put on the upstream URL (leading `?` included, empty
@@ -2102,9 +2245,19 @@ pub async fn http_proxy(
     // 单播直播 vs 回看（时移）：面板必须分得清 —— 判据与 seek 改写同源，见
     // `replay_session_mode`（回看的 query 里带 `playseek`/`starttime` 之类的时间参数）。
     let session_mode: &'static str = replay_session_mode(&query, &seek_config(&state));
-    let session = state
+    let (session, session_new) = state
         .unicast_sessions
         .begin(session_kind, session_mode, &host_port, &path, &peer);
+    // First request of this play: bind the session to its channel-library source
+    // (so a zap retires the previous channel's row immediately) and remember the
+    // target for the health marker written after the upstream handshake.
+    let mut target: Option<(u32, u32)> = None;
+    if session_new {
+        if let Some((channel_id, index)) = resolve_unicast_source(&state, &host_port, &path).await {
+            state.unicast_sessions.note_channel(&session, channel_id, index);
+            target = Some((channel_id, index));
+        }
+    }
 
     // The player's own headers are relayed upstream (full passthrough) unless
     // `[network] upstream_user_agent` / `upstream_referer` override them.
@@ -2143,6 +2296,12 @@ pub async fn http_proxy(
                     egress,
                     e
                 );
+                record_source_result_later(
+                    &state,
+                    target,
+                    false,
+                    Some(format!("connect {}:{} failed: {}", host, port, e)),
+                );
                 return Err(ApiResponse::<Value>::error_with_status(
                     StatusCode::BAD_GATEWAY,
                     format!(
@@ -2158,6 +2317,12 @@ pub async fn http_proxy(
                     port,
                     egress,
                     CONNECT_TIMEOUT
+                );
+                record_source_result_later(
+                    &state,
+                    target,
+                    false,
+                    Some(format!("connect {}:{} timed out", host, port)),
                 );
                 return Err(ApiResponse::<Value>::error_with_status(
                     StatusCode::GATEWAY_TIMEOUT,
@@ -2185,6 +2350,12 @@ pub async fn http_proxy(
                 egress,
                 e
             );
+            record_source_result_later(
+                &state,
+                target,
+                false,
+                Some(format!("request failed: {}", e)),
+            );
             return Err(ApiResponse::<Value>::error_with_status(
                 StatusCode::BAD_GATEWAY,
                 format!("Upstream request failed: {}", e),
@@ -2199,6 +2370,12 @@ pub async fn http_proxy(
                 path_query,
                 egress
             );
+            record_source_result_later(
+                &state,
+                target,
+                false,
+                Some(format!("no response within {:?}", RESPONSE_TIMEOUT)),
+            );
             return Err(ApiResponse::<Value>::error_with_status(
                 StatusCode::GATEWAY_TIMEOUT,
                 format!(
@@ -2211,6 +2388,19 @@ pub async fn http_proxy(
 
     let content_type = head.content_type().map(|s| s.to_string());
     session.status(head.status);
+    // Upstream answered: this is the play outcome of that source. A 4xx/5xx is a
+    // real failure (and belongs in the channel list, not only in the log); a 2xx
+    // or a redirect proves the source responds, which is what the marker means.
+    if head.status >= 400 {
+        record_source_result_later(
+            &state,
+            target,
+            false,
+            Some(format!("HTTP {}", head.status)),
+        );
+    } else {
+        record_source_result_later(&state, target, true, None);
+    }
     // One line per upstream answer: without it a failing channel is a silent
     // black box (the old log printed only the outgoing URL).
     tracing::info!(

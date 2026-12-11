@@ -893,7 +893,11 @@ fn parse_fcc(query: Option<&str>) -> Option<SocketAddr> {
 /// trickle or a deeper start needs more, and the client is being fed the whole
 /// time, so the window is generous — the alternative (giving up early) is exactly
 /// the 花屏 this exists to prevent.
-const HANDOVER_WAIT: Duration = Duration::from_millis(3000);
+///
+/// 2026-12-11 (field feedback): raised from 3 s — the residual-hole line fired on
+/// several channels and showed as light 花屏 right after the handover, so give a
+/// slow trickle more room to close the gap (the FMT4 sync path exits earlier).
+const HANDOVER_WAIT: Duration = Duration::from_millis(4000);
 
 /// How long the session waits for the rx thread to publish the hand-over flush.
 ///

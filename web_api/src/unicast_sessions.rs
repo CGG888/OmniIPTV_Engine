@@ -92,6 +92,19 @@ struct Entry {
     rx_bytes: u64,
     tx_bytes: u64,
     last_status: u16,
+    /// Channel this play resolved to (`ctc` channel row id) and the 0-based
+    /// source ordinal inside it. Filled by [`Registry::note_channel`] from the
+    /// upstream path; `None` until resolved (or when the URL belongs to no
+    /// channel in the library, e.g. a hand-written playlist entry).
+    ///
+    /// Why the registry needs it: (a) the panel's 「断开」 and the row itself are
+    /// per *play*, but the channel library's health markers are per *source*, and
+    /// (b) when a player zaps to another channel its old play must disappear at
+    /// once — a 30 s idle sweep is far too slow to look like "switching
+    /// channels", and the old rows made the panel read as if several sources of
+    /// the previous channel were still being watched.
+    channel_id: Option<u32>,
+    source_index: Option<u32>,
     started: Instant,
     last_seen: Instant,
     /// Set by [`Registry::cancel`] so an in-flight response body / RTSP pump can
@@ -158,6 +171,11 @@ impl Registry {
     /// 一路"（各自一套 `accountinfo`），合并成一行就没法单独断开某个客户端，也
     /// 说不清"谁在播"；但端口不能进键——播放列表、分片、seek 各自开连接，端口
     /// 每次都可能不同。组播表保持按频道聚合（多个观众一条，明细里逐个踢）。
+    /// Returns the streaming handle plus `true` when this call **created** the
+    /// session (first request of a play). Callers use that to run one-off work
+    /// per play instead of per request: resolving the channel source for the
+    /// health marker and pruning the player's previous channel would otherwise
+    /// hit the database on every HLS segment.
     pub fn begin(
         self: &Arc<Self>,
         kind: &'static str,
@@ -165,16 +183,18 @@ impl Registry {
         authority: &str,
         path: &str,
         peer: &str,
-    ) -> Handle {
+    ) -> (Handle, bool) {
         let group = group_key(path);
         let key = format!("{}|{}|{}|{}", mode, authority, group, peer_ip(peer));
         let now = Instant::now();
         let idle = self.idle_timeout();
-        let cancel = Arc::new(AtomicBool::new(false));
+        let created;
+        let cancel;
         {
             let mut map = self.sessions.lock().unwrap();
             // 顺手清理过期会话，避免"早已结束的播放"一直挂在面板上。
             map.retain(|_, e| now.duration_since(e.last_seen) < idle);
+            created = !map.contains_key(&key);
             let entry = map.entry(key.clone()).or_insert_with(|| Entry {
                 kind,
                 mode,
@@ -186,10 +206,17 @@ impl Registry {
                 rx_bytes: 0,
                 tx_bytes: 0,
                 last_status: 0,
+                channel_id: None,
+                source_index: None,
                 started: now,
                 last_seen: now,
-                cancel: Arc::clone(&cancel),
+                cancel: Arc::new(AtomicBool::new(false)),
             });
+            // The handle must share the entry's cancel flag, not a new one: a
+            // segment request that refreshes an existing play used to get a fresh
+            // `Arc`, so a 「断开」 flipped the entry's flag but the in-flight body
+            // kept streaming.
+            cancel = Arc::clone(&entry.cancel);
             if kind == "hls" {
                 entry.kind = "hls";
             }
@@ -200,10 +227,49 @@ impl Registry {
                 entry.peer = peer.to_string();
             }
         }
-        Handle {
-            registry: Arc::clone(self),
-            key,
-            cancel,
+        (
+            Handle {
+                registry: Arc::clone(self),
+                key,
+                cancel,
+            },
+            created,
+        )
+    }
+
+    /// Attach the channel library identity to a play, and make the player's
+    /// **previous channel** disappear in the same step.
+    ///
+    /// A player can only watch one channel at a time; when it zaps, the new
+    /// play's first request carries a different channel id, so every other play
+    /// of the same player IP that belongs to a different channel is cancelled
+    /// immediately (its in-flight body sees [`Handle::cancelled`] and stops).
+    /// Rows without a resolved channel (`channel_id: None`) are left alone: the
+    /// path may simply not be in the library, and sweeping it could hide a
+    /// legitimate second stream.
+    pub fn note_channel(&self, handle: &Handle, channel_id: u32, source_index: u32) {
+        let mut map = self.sessions.lock().unwrap();
+        let want_ip = match map.get(&handle.key) {
+            Some(entry) => peer_ip(&entry.peer).to_string(),
+            None => return,
+        };
+        let mut stale: Vec<String> = Vec::new();
+        for (key, entry) in map.iter() {
+            if key == &handle.key || peer_ip(&entry.peer) != want_ip {
+                continue;
+            }
+            if matches!(entry.channel_id, Some(id) if id != channel_id) {
+                stale.push(key.clone());
+            }
+        }
+        for key in stale {
+            if let Some(entry) = map.remove(&key) {
+                entry.cancel.store(true, Ordering::Relaxed);
+            }
+        }
+        if let Some(entry) = map.get_mut(&handle.key) {
+            entry.channel_id = Some(channel_id);
+            entry.source_index = Some(source_index);
         }
     }
 
@@ -399,12 +465,12 @@ mod tests {
     #[test]
     fn sessions_are_grouped_counted_and_swept() {
         let reg = Registry::new();
-        let h1 = reg.begin("hls", "live", "10.0.0.5:8080", "/p/ch/index.m3u8", "192.168.1.9:5000");
+        let (h1, _) = reg.begin("hls", "live", "10.0.0.5:8080", "/p/ch/index.m3u8", "192.168.1.9:5000");
         h1.status(200);
         h1.add_rx(700);
         h1.add_tx(354);
         // The segments of the same play land in the same session.
-        let h2 = reg.begin("hls", "live", "10.0.0.5:8080", "/p/ch/1/seg1.ts", "192.168.1.9:5000");
+        let (h2, _) = reg.begin("hls", "live", "10.0.0.5:8080", "/p/ch/1/seg1.ts", "192.168.1.9:5000");
         h2.add_rx(1000);
         h2.add_tx(1000);
         // A different channel or authority is a different session.
@@ -439,9 +505,9 @@ mod tests {
     fn a_play_is_one_row_whatever_kind_its_requests_have() {
         let reg = Registry::new();
         // 分片先到（播放器可能先请求分片），再取播放列表；两次的源端口不同。
-        let seg = reg.begin("http", "catchup", "10.0.0.5:8080", "/p/ch/1/1000/x.ts", "192.168.1.9:5");
+        let (seg, _) = reg.begin("http", "catchup", "10.0.0.5:8080", "/p/ch/1/1000/x.ts", "192.168.1.9:5");
         seg.add_tx(7520);
-        let man = reg.begin("hls", "catchup", "10.0.0.5:8080", "/p/ch/index.m3u8", "192.168.1.9:6");
+        let (man, _) = reg.begin("hls", "catchup", "10.0.0.5:8080", "/p/ch/index.m3u8", "192.168.1.9:6");
         man.add_tx(120);
 
         let snaps = reg.snapshot();
@@ -458,7 +524,7 @@ mod tests {
     #[test]
     fn cancel_kicks_one_peer_and_blocks_its_reconnect() {
         let reg = Registry::new();
-        let h = reg.begin(
+        let (h, _) = reg.begin(
             "hls",
             "live",
             "10.0.0.5:8080",
@@ -493,5 +559,53 @@ mod tests {
         // A second kick with nothing left to remove still (re)arms the block.
         assert_eq!(reg.cancel("192.168.1.9:5000", "10.0.0.5:8080"), 0);
         assert!(reg.is_blocked("192.168.1.9:5000", "10.0.0.5:8080"));
+    }
+
+    /// 切台：同一个播放器开始看另一个频道时，旧频道的单播行必须**立刻**消失
+    /// （30 s 空闲清扫太慢，看起来像"旧频道的所有单播还在播"），而别的播放器、
+    /// 以及还没解析出频道的会话都不受影响。
+    #[test]
+    fn zapping_cancels_the_previous_channel_of_the_same_player() {
+        let reg = Registry::new();
+        let (old, _) = reg.begin(
+            "hls",
+            "live",
+            "10.0.0.5:8080",
+            "/p/cctv1/index.m3u8",
+            "192.168.1.9:5000",
+        );
+        reg.note_channel(&old, 1, 2);
+        // 另一个播放器看同一频道：切台与它无关。
+        let (other, _) = reg.begin(
+            "hls",
+            "live",
+            "10.0.0.5:8080",
+            "/p/cctv1/index.m3u8",
+            "192.168.1.20:6000",
+        );
+        reg.note_channel(&other, 1, 2);
+        // 没有解析出频道的会话（路径不在频道库里）：不能被误杀。
+        let (loose, _) = reg.begin("http", "live", "10.0.0.9:80", "/misc/clip.ts", "192.168.1.9:5002");
+
+        // 同一个播放器切到 CCTV-2（新源端口也一样）。
+        let (new, created) = reg.begin(
+            "hls",
+            "live",
+            "10.0.0.5:8080",
+            "/p/cctv2/index.m3u8",
+            "192.168.1.9:5001",
+        );
+        assert!(created, "a different channel is a different session");
+        reg.note_channel(&new, 2, 1);
+
+        assert!(old.cancelled(), "the old channel's in-flight body stops");
+        assert!(!other.cancelled(), "another viewer is untouched");
+        assert!(!loose.cancelled(), "a session outside the library is untouched");
+        let rows = reg.snapshot();
+        assert_eq!(rows.len(), 3, "CCTV-1 row of the zapper is gone");
+        assert!(
+            !rows.iter().any(|r| r.group == "/p/cctv1" && r.peer.starts_with("192.168.1.9")),
+            "the zapper's CCTV-1 row disappeared"
+        );
     }
 }

@@ -78,7 +78,14 @@ pub const RATE_MIN_RATIO: f64 = 0.6;
 /// player starved. FCC is a startup accelerator — a couple of seconds of unicast
 /// is all it is for; the multicast is live and already joined, so switching after
 /// the cap is always safe.
-pub const UNICAST_MAX: Duration = Duration::from_secs(3);
+///
+/// 2026-12-11 (field feedback): 3 s made the burst→multicast handover land while
+/// the player had barely buffered, and the switch showed as a light 花屏 on many
+/// channels. The cap only bounds a *healthy* unicast that never publishes its
+/// sync notification — a trickling server is still caught by the delivery-rate
+/// check ([`RATE_MIN_RATIO`]) long before the cap — so 6 s just keeps the smooth
+/// unicast riding a little longer before the rendezvous.
+pub const UNICAST_MAX: Duration = Duration::from_secs(6);
 /// Max wait for the FMT 4 sync notification before switching anyway.
 pub const SYNC_TIMEOUT: Duration = Duration::from_secs(15);
 /// Redirects followed before falling back to plain multicast.
