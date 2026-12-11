@@ -85,7 +85,11 @@ cmd_set_port() {
 		{ print }
 		END { if (!done) exit 3 }
 	' "$CONF" > "$tmp" || { rm -f "$tmp"; echo "error=no [server] port line"; return 1; }
-	"$PROG" --config "$tmp" --config-migrate >/dev/null 2>&1 || { rm -f "$tmp"; echo "error=port change rejected by config check"; return 1; }
+	# Validate + normalise on a temp copy. `--no-backup`: the temp file is not
+	# the operator's file, and the `.bak-*` it would leave is named after the
+	# temp (`config.toml.tmp.<pid>.bak-*`) — one stray file per port change.
+	"$PROG" --config "$tmp" --config-migrate --no-backup >/dev/null 2>&1 || { rm -f "$tmp"; echo "error=port change rejected by config check"; return 1; }
+	cp "$CONF" "$CONF.bak-port" 2>/dev/null || true
 	mv "$tmp" "$CONF"
 	"$INIT" restart >/dev/null 2>&1 || true
 	echo "port=$new"
