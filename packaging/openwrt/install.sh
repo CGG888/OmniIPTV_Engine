@@ -71,6 +71,8 @@ else
     PKG_MGR=none
 fi
 PKG_EXT=$([ "$PKG_MGR" = apk ] && echo apk || echo ipk)
+# The LuCI shell has no architecture: .ipk uses `all`, .apk uses `noarch`.
+LUCI_ARCH=$([ "$PKG_EXT" = apk ] && echo noarch || echo all)
 
 # Device arch -> the package arch we publish (only arches with prebuilt
 # packages), plus the portable tarball label ("amd64", "mipsel", …).
@@ -146,7 +148,7 @@ fi
 
 say "version: v$VERSION"
 if [ "$PKG_PLAN" = package ]; then
-    say "assets : omniiptv-engine_${VERSION}_${PKG_ARCH}.${PKG_EXT}${WANT_LUCI:+ + luci-app-omniiptv_${VERSION}_all.${PKG_EXT}}"
+    say "assets : omniiptv-engine_${VERSION}_${PKG_ARCH}.${PKG_EXT}${WANT_LUCI:+ + luci-app-omniiptv_${VERSION}_${LUCI_ARCH}.${PKG_EXT}}"
 else
     say "assets : omniiptv-engine-${VERSION}-openwrt-${TAR_LABEL}.tar.gz (portable)"
 fi
@@ -209,7 +211,7 @@ install_tarball() {
 INSTALLED="tar.gz"
 if [ "$PKG_PLAN" = package ]; then
     ENGINE_ASSET="omniiptv-engine_${VERSION}_${PKG_ARCH}.${PKG_EXT}"
-    LUCI_ASSET="luci-app-omniiptv_${VERSION}_all.${PKG_EXT}"
+    LUCI_ASSET="luci-app-omniiptv_${VERSION}_${LUCI_ARCH}.${PKG_EXT}"
     say "downloading $ENGINE_ASSET …"
     if download "$BASE/$ENGINE_ASSET" "$DL_DIR/$ENGINE_ASSET"; then
         verify "$ENGINE_ASSET"
