@@ -4353,7 +4353,41 @@ RTSP、HTTP 三种链路。要求整表口径统一。
 - [x] 1. README：修正「纯组播频道不生成任何回放标签」（现为每频道每条条目都写模板）；能力表补「IPTV 接口（EDS 鉴权抓取）」「状态页播放会话」；FCC 行补「缺帧 re-anchor，宁可约 2 s 冻结也不花屏」
 - [x] 2. README：新增「回看与时移」7 条机制说明 + 「常见问题」排查表 + 「快速开始」运营商账号 4 步 + 接口一览补 `/api/iptv/interfaces*`、`POST /api/stream/disconnect-unicast`
 - [x] 3. console#overview：时移回看列从「未启用 / 规划中」改为运营商时移链路 3 步 + 限制提示（7 天窗口、accountinfo 时效、VLC 不读回看属性、本地录制未接线）
-- [ ] 4. [gate] WSL 门禁 check / test 通过
-- [ ] 5. [ship] commit → 出包 → 部署路由器 → 实体机验收 → push → CI
+- [x] 4. [gate] WSL 门禁 check / test 通过（check #680 / #683、test #681 / #684 exit 0）
+- [x] 5. [ship] commit d171080 → 部署路由器（其余同批随 UI-SESSION-V14 推送）
+
+## Review
+
+# 2026-12-12 播放会话行运营商化对齐（UI-SESSION-V14）
+
+背景：用户 m10394（README/总览补运营商回看说明）、m10512（单播上下行只要实时速率）、m10537（组播/单播/RTP/RTSP/HTTP 用彩色徽标，单播行仍有轻微挤压）。
+
+## 任务清单
+
+- [x] 1. [status] 单播行 RX/TX 只显示实时速率（累计字节留在展开明细），删除 fmtBytes
+- [x] 2. [status] 类型列彩色徽标：填充「组播/单播」+ 描边「RTP/RTSP/HTTP/HLS」；流格式列改短写法
+- [x] 3. [status] 请求路径移入展开明细、本表 padding 收紧 8×10、频道/上游列 340 px 上限 ⇒ 1440 宽 10 列全可见
+- [x] 4. [docs/console] README 与总览页「回看 / 时移」运营商链路说明
+- [x] 5. [gate+deploy] 门禁 d171080 / d19f3a0 / 6a75c2f 全绿；部署 6a75c2f（11,427,496 B / md5 0302e4f0… / pid 4304）实机截图 .tmp/ui-preview/shot-status-v17.png（组播 + 单播直播 + 时移三类行，10 列全可见）
+- [x] 6. [ship] 实体机验收 + push + CI（验收 6a75c2f 通过 → push cd5d80b..4b4e421；CI run 48838120788 `cargo check` / `cargo test` 双 job success，test 合计 40/87/114/1 passed）
+
+## Review
+
+2026-12-12 01:39: UI-SESSION-V14 完成并推送。d171080（README 回看/时移 + 常见问题 + 总览页运营商链路）、d19f3a0（单播行只显实时速率、类型列彩色徽标：组播蓝/单播绿 + RTP/RTSP/HTTP/HLS 描边、流格式短写法、请求路径入明细）、6a75c2f（本表 padding 8×10 + 频道列 340 px 上限）。干净包部署路由器（11,427,496 B / md5 0302e4f0… / pid 4304），实机造 组播 + 单播直播 + 时移 三类会话，/status 10 列全部可见、无挤压（截图 .tmp/ui-preview/shot-status-v17.png）；纯文档/嵌入页改动无需额外出包。CI run 48838120788 双 job success。
+
+# 2026-12-12 控制台频道管理 / EPG 页存量美化（CONSOLE-UI-V1）
+
+背景：用户 m10679 要求用 oil-ui 把 `/console#channels` 与 `/console#epg` 美化、让布局合理，不得影响现有功能。存量优化范围（不探索视觉方向），保留 Neumorphism 主题与既有组件。
+
+## 任务清单
+
+- [x] 1. [console] 页面骨架：新增共享 `.pane-head`（标题 + 说明 + 页级动作），频道/EPG/对外接口三页套用
+- [x] 2. [console] 频道页：工具栏拆两行（筛选 / 动作+分页），频道卡操作移到名称行右端，源表与列宽收紧
+- [x] 3. [console] EPG 页：面板间距与 `h2` 统一、统计卡等高单行、Provider 表单行对齐、表格 hover、well 自适应高度
+- [x] 4. [preview] 新增 mock 预览（`make-console-mock.mjs`），留基线截图与改版截图（1440 / 760）
+- [ ] 5. [review] 独立评审一轮（只诊断不改码），按结论修正
+- [ ] 6. [gate] WSL 门禁 sync→check→test 通过
+- [ ] 7. [deploy+verify] 部署路由器后实机截图（频道页 + EPG 页），确认交互未变
+- [ ] 8. [ship] commit → 门禁出包 → 实机验收 → push → CI
 
 ## Review

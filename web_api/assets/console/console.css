@@ -174,12 +174,155 @@ tr.src-fail td { background: var(--danger-bg); }
 .ck-src:active { box-shadow: var(--in-xs); }
 .ck-src.on { background: var(--warn-bg); color: var(--warn); }
 
+/* ---------- pane head: every data page opens the same way ----------
+   A leaf page needs a title and one sentence of orientation before the panels;
+   the action that belongs to the page as a whole (导入 M3U / 刷新) sits at the
+   far right of that same line. Panels below it then carry only their own
+   content, so the page stops starting with a bare toolbar. */
+.pane-head { display: flex; align-items: flex-end; justify-content: space-between;
+  gap: 16px; flex-wrap: wrap; margin: 4px 2px 14px; }
+.pane-title-wrap { flex: 1 1 420px; min-width: 0; }
+.pane-title { font-size: 18px; font-weight: 700; color: var(--ink); letter-spacing: .01em; }
+/* `ch` measures the Latin zero, which is far narrower than a CJK glyph: 64ch
+   wrapped this line at ~400px. The wrap is driven by the flex basis instead. */
+.pane-sub { color: var(--ink-3); font-size: 12.5px; line-height: 1.6; margin-top: 4px; max-width: 100%; }
+.pane-head-actions { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
+
+/* ---------- channels: filters on one line, selection/pagination on the next ----------
+   The old single wrapped row mixed search, filters, pager and the bulk-action
+   buttons, so at 1200px the items overlapped each other. Two rows: what narrows
+   the list above, what acts on the list below. */
+.ch-toolbar { padding: 12px 14px; display: flex; flex-direction: column; gap: 10px; }
+.ch-filters { display: grid; grid-template-columns: minmax(200px, 1fr) 200px 200px; gap: 10px; }
+.ch-filters input[type="search"] { width: 100%; }
+.ch-filters select { width: 100%; }
+.ch-actions { display: flex; align-items: center; gap: 10px; flex-wrap: wrap;
+  padding-top: 10px; border-top: 1px solid var(--line-soft); }
+.chk-all { display: inline-flex; align-items: center; gap: 7px; color: var(--ink-2);
+  font-size: 13px; cursor: pointer; white-space: nowrap; }
+.ch-pager { margin-left: auto; display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
+.ch-pager button { padding: 5px 11px; }
+.ch-pager select { padding: 6px 9px; }
+
+/* ---------- channel cards: one header line, then the source table ----------
+   Play/edit/EPG/switch/delete used to sit on their own row under the name,
+   which roughly doubled the height of all 152 cards. They move to the right end
+   of the header line; the source table keeps the full width underneath. */
+#chBody .panel { margin-bottom: 10px; }
+#chBody .panel > div:first-child { display: flex; align-items: center; gap: 12px;
+  padding: 10px 14px 8px; }
+#chBody .chan-row-main { flex: 1 1 auto; min-width: 0; padding: 0; }
+#chBody .chan-ops { margin-left: auto; padding: 0; border-top: none; flex-wrap: wrap;
+  justify-content: flex-end; }
+#chBody .chan-ops button { padding: 5px 10px; font-size: 12px; }
+#chBody .logo-box { width: 46px; height: 28px; }
+#chBody .chan-name-row .name { font-size: 13.5px; }
+#chBody .chan-meta { margin-top: 1px; font-size: 11.5px; }
+#chBody .grp-badge { margin-left: 0; font-size: 11.5px; }
+#chBody .panel > table { box-shadow: inset 0 1px 0 var(--line); }
+/* Keep the three source columns from each sizing themselves by content: the
+   address column is the one that should take the spare width. */
+#chBody th:nth-child(1) { width: 128px; }
+#chBody th:nth-child(2) { width: 220px; }
+#chBody th { padding: 6px 14px; font-size: 11.5px; font-weight: 500; color: var(--ink-3); }
+#chBody td { padding: 7px 14px; font-size: 12.5px; }
+#chBody .badge { font-size: 11px; padding: 1px 7px; }
+#chBody .src-url { font-size: 11px; }
+#chBody td.src-col { min-width: 0; max-width: none; }
+#chBody .ck-src, #chBody .rm-src { margin-left: 4px; padding: 1px 7px; }
+#chBody .counters { padding: 6px 14px 8px; font-size: 11.5px; }
+/* The "展开全部 N 个源" row is a control for the table, not another record. */
+#chBody table tr:last-child td { color: var(--ink-3); padding-top: 4px; padding-bottom: 6px; }
+
+/* ---------- EPG / 台标 density ----------
+   Seven stacked panels with 340px wells made the page ~2600px tall while most
+   wells are empty until you query. Tighten headers/padding, keep one well
+   height for the browsing panes, and turn the top summary into one row. */
+#epgBody .panel { margin-bottom: 12px; }
+#epgBody .panel > h2 { padding: 10px 14px; font-size: 14px; }
+#epgBody .panel > div { padding: 12px 14px !important; }
+#epgBody .panel > div > p:first-child { color: var(--ink-2); font-size: 12.5px; }
+#epgBody table th { padding: 7px 14px; font-size: 11.5px; }
+#epgBody table td { padding: 7px 14px; font-size: 12.5px; }
+#epgBody .badge { font-size: 11px; }
+/* Query/result wells: size to their content up to a cap. A fixed 340px well
+   read as a big empty box before anything was queried. */
+#epgBody .well { height: auto !important; max-height: 260px; min-height: 96px; overflow: auto; }
+#epgBody .well > div { padding: 4px 10px; }
+#epgBody .panel > div > table { margin-top: 4px; }
+#epgStats { display: flex; gap: 12px; flex-wrap: wrap; align-items: stretch; }
+#epgStats .epg-card { flex: 1 1 240px; min-width: 180px; padding: 10px 12px;
+  box-shadow: var(--up-sm); display: flex; flex-direction: column; }
+#epgStats .epg-card-t { font-size: 11.5px; margin-bottom: 4px; }
+/* The date-range tile ("2026-11-28 ~ 2026-12-17") wraps at the shared value size
+   while its two neighbours stay one line, so the row ends up ragged. One size
+   for all three, kept on a single line. */
+#epgStats .epg-card-v { font-size: 19px !important; line-height: 1.25; white-space: nowrap; }
+#epgStats .epg-card-s { font-size: 11.5px; margin-top: auto; padding-top: 3px; }
+
+/* Provider add form + logo tools: inputs should line up as one control row
+   instead of each field sizing itself by its placeholder. */
+#epgNewName { max-width: 170px; }
+#epgNewKind { width: auto; }
+#epgNewUrl { flex: 1 1 320px; min-width: 220px; }
+#epgBody .row > button { flex: 0 0 auto; }
+#epgBody table tbody tr:hover td { background: var(--bg-sunken); }
+#epgBody table td { vertical-align: middle; }
+
+/* ---------- review pass 1 (2026-12-12) ----------
+   Fixes from the independent review: the card action strip read as a button
+   wall with the danger action buried in it, the summary tiles stopped short of
+   the panel edge, and the source table's address column had no clamping. */
+#chBody .panel > div:first-child { align-items: flex-start; }
+#chBody .chan-ops { padding-top: 1px; }
+#chBody .chan-ops .btnDelete { margin-left: 10px; color: var(--danger, #c0392b);
+  box-shadow: inset 0 0 0 1px rgba(192, 57, 43, 0.3); }
+#chBody .chan-ops .btnDelete:hover { background: rgba(192, 57, 43, 0.08); }
+
+/* Fixed layout so the address column is the only one that grows; the URL is
+   clamped with an ellipsis and the row actions stay on the same line. */
+#chBody table { table-layout: fixed; }
+#chBody .src-url, #chBody .src-col .mono { display: inline-block; max-width: 100%;
+  overflow: hidden; text-overflow: ellipsis; white-space: nowrap; vertical-align: middle; }
+#chBody .ck-src, #chBody .rm-src { vertical-align: middle; }
+/* Reserve room for the two row actions so a long URL cannot push them onto a
+   second line at narrow widths. */
+#chBody td.src-col { white-space: nowrap; }
+#chBody td.src-col .src-url { max-width: calc(100% - 132px); }
+
+@media (max-width: 900px) {
+  #epgBody table th, #epgBody table td { padding: 6px 8px; }
+  #epgBody .panel > h2 { padding: 9px 12px; }
+}
+
+/* Secondary text was 11-12px at ~3.5:1; lift the small labels one step. */
+.pane-sub { color: var(--ink-2); }
+#chBody .chan-meta, #chBody .counters, #chBody th, #epgBody .panel > div > p:first-child,
+#epgBody table th, .pane-head-actions .note { color: var(--ink-2); }
+
+/* Three summary tiles: equal width, flush with the panel edges. The cards sit
+   in a JS-emitted flex wrapper, so target that wrapper and lay it out as an
+   equal-column grid (its inline flex-basis is what left the row short). */
+#epgStats { display: block !important; width: 100%; }
+#epgStats > div { display: grid !important; grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 12px; width: 100%; }
+#epgStats .epg-card { min-width: 0 !important; max-width: none; }
+@media (max-width: 760px) {
+  #epgStats > div { grid-template-columns: 1fr; }
+}
+
 /* ---------- narrow screens ----------
    The three-column flow explainer and the tab strip used to be cut off / broken
    in half at phone widths; stack the flow and let the tabs wrap inside the track. */
+@media (max-width: 900px) {
+  .ch-filters { grid-template-columns: 1fr; }
+  #chBody .panel > div:first-child { flex-wrap: wrap; }
+  #chBody .chan-ops { margin-left: 0; justify-content: flex-start; }
+}
 @media (max-width: 820px) {
   .flow { grid-template-columns: 1fr; }
   .tabs { border-radius: var(--r-md); }
+  .pane-head { align-items: flex-start; }
 }
 @media (max-width: 520px) {
   .tab { padding: 8px 12px; font-size: 13px; }

@@ -58,7 +58,7 @@
 </svg>OmniIPTV Engine<small>控制台</small></h1>
     <div class="row">
       <span class="conn"><span class="dot" id="connDot"></span><span id="connTxt">连接中…</span></span>
-      <label style="color:var(--ink-2);font-size:13px">刷新
+      <label style="color:var(--ink-2);font-size:13px" title="页面自动刷新间隔；右侧「刷新」按钮立即刷新一次">自动刷新
         <select id="refreshSel" title="页面刷新间隔" style="padding:5px 6px;font-size:13px;margin-left:4px">
           <option value="1">1秒</option>
           <option value="2">2秒</option>
@@ -170,43 +170,55 @@
 
   <!-- ============ Channels ============ -->
   <section class="pane" id="pane-channels">
-    <div class="panel">
-      <div class="row" style="padding:12px 16px;gap:12px;flex-wrap:wrap">
-        <label title="全选当前页" style="display:inline-flex;align-items:center;color:var(--ink-2);font-size:13px;cursor:pointer">
-          <input type="checkbox" id="selAll" style="margin-right:4px">全选本页
-        </label>
-        <button id="bulkDel" class="danger" type="button" style="display:none">批量删除</button>
-        <button id="dedupeSrc" type="button" title="把指向同一路的等价源写法（/rtp/ 与 /udp/、rtp:// 与 udp://、同址网关代理与直连）合并为一条，保留最优写法；先预览确认再执行">合并等价源</button>
-        <span class="note" id="selInfo"></span>
-        <input type="text" id="chSearch" placeholder="搜索频道名称…" style="max-width:280px">
-        <select id="grpSel" title="按分组过滤" style="font-size:13px;max-width:220px">
+    <div class="pane-head">
+      <div class="pane-title-wrap">
+        <h2 class="pane-title">频道管理</h2>
+        <p class="pane-sub">频道按分组与 EPG / 台标 / 回看状态筛选；点 ▶ 播放，源表里可切换源、设回看、删源。</p>
+      </div>
+      <div class="pane-head-actions">
+        <span class="note" id="chStat"></span>
+        <button class="primary" id="chImportBtn" type="button" title="从 URL / 粘贴 / 本地 .m3u 文件导入播放列表">导入 M3U</button>
+      </div>
+    </div>
+    <div class="panel ch-toolbar">
+      <div class="ch-filters">
+        <input type="search" id="chSearch" placeholder="搜索频道名称…">
+        <select id="grpSel" title="按分组过滤">
           <option value="__all">全部分组</option>
         </select>
-        <select id="epgFlt" title="按 EPG / 台标 / 回看过滤" style="font-size:13px;max-width:210px">
-          <option value="all">全部</option>
+        <select id="epgFlt" title="按 EPG / 台标 / 回看过滤">
+          <option value="all">全部状态</option>
           <option value="no_epg">只看无 EPG</option>
           <option value="no_logo">只看无台标</option>
           <option value="catchup">只看可回看</option>
           <option value="no_catchup">只看无回看</option>
         </select>
-        <button id="pgPrev" type="button" style="padding:4px 12px">上一页</button>
-        <span class="note" id="pgInfo">-</span>
-        <button id="pgNext" type="button" style="padding:4px 12px">下一页</button>
-        <label style="display:inline-flex;align-items:center;color:var(--ink-2);font-size:13px">每页
-          <select id="pageSel" style="padding:6px;font-size:13px;margin-left:4px">
-            <option value="10" selected>10</option>
-            <option value="50">50</option>
-            <option value="100">100</option>
-            <option value="200">200</option>
-          </select>
+      </div>
+      <div class="ch-actions">
+        <label class="chk-all" title="全选当前页">
+          <input type="checkbox" id="selAll">全选本页
         </label>
-        <button class="primary" id="chImportBtn" type="button" title="从 URL / 粘贴 / 本地 .m3u 文件导入播放列表">导入 M3U</button>
-        <span class="note" id="chStat" style="margin-left:auto"></span>
+        <button id="bulkDel" class="danger" type="button" style="display:none">批量删除</button>
+        <button id="dedupeSrc" type="button" title="把指向同一路的等价源写法（/rtp/ 与 /udp/、rtp:// 与 udp://、同址网关代理与直连）合并为一条，保留最优写法；先预览确认再执行">合并等价源</button>
+        <span class="note" id="selInfo"></span>
+        <div class="ch-pager">
+          <button id="pgPrev" type="button">上一页</button>
+          <span class="note" id="pgInfo">-</span>
+          <button id="pgNext" type="button">下一页</button>
+          <label class="chk-all">每页
+            <select id="pageSel">
+              <option value="10" selected>10</option>
+              <option value="50">50</option>
+              <option value="100">100</option>
+              <option value="200">200</option>
+            </select>
+          </label>
+        </div>
       </div>
-      <div id="chBody"></div>
-      <div id="chEmpty" class="empty" style="display:none">暂无频道 —— 点击「导入 M3U」按钮，从 URL / 粘贴 / 本地 .m3u 文件导入播放列表<br>
-        <button id="chEmptyImport" class="primary" type="button" style="margin-top:12px">导入 M3U</button>
-      </div>
+    </div>
+    <div id="chBody"></div>
+    <div id="chEmpty" class="empty" style="display:none">暂无频道 —— 点击「导入 M3U」按钮，从 URL / 粘贴 / 本地 .m3u 文件导入播放列表<br>
+      <button id="chEmptyImport" class="primary" type="button" style="margin-top:12px">导入 M3U</button>
     </div>
   </section>
 
@@ -855,18 +867,28 @@
 
   <!-- ============ EPG / Logos ============ -->
   <section class="pane" id="pane-epg">
-    <div class="row" style="padding:12px 16px;gap:12px;flex-wrap:wrap">
-      <span class="note">EPG 抓取 / Provider / 台标状态（运行时总开关门控，见设置 → EPG/台标）</span>
-      <button id="epgRefresh" type="button">刷新</button>
+    <div class="pane-head">
+      <div class="pane-title-wrap">
+        <h2 class="pane-title">EPG / 台标</h2>
+        <p class="pane-sub">运营商节目单抓取、Provider 管理与本地台标注册表；运行时总开关在「设置 → EPG / 台标」。</p>
+      </div>
+      <div class="pane-head-actions">
+        <button id="epgRefresh" type="button" title="重新拉取 EPG 状态与台标列表">重新载入</button>
+      </div>
     </div>
     <div id="epgBody"><p class="note">加载中…</p></div>
   </section>
 
   <!-- ============ Outward interfaces (对外接口) ============ -->
   <section class="pane" id="pane-interfaces">
-    <div class="row" style="padding:12px 16px;gap:12px;flex-wrap:wrap">
-      <span class="note">系统对外接口：EPG 节目单、本地台标、频道播放列表（M3U / JSON）——把完整订阅地址填进播放器即可使用。</span>
-      <button id="ifRefresh" type="button">刷新</button>
+    <div class="pane-head">
+      <div class="pane-title-wrap">
+        <h2 class="pane-title">对外接口</h2>
+        <p class="pane-sub">EPG 节目单、本地台标、频道播放列表（M3U / JSON）——把完整订阅地址填进播放器即可使用。</p>
+      </div>
+      <div class="pane-head-actions">
+        <button id="ifRefresh" type="button">刷新</button>
+      </div>
     </div>
     <div id="ifBody"><p class="note">加载中…</p></div>
     <div id="ifResult" class="result" style="margin:0 16px 14px"></div>
