@@ -220,6 +220,37 @@
     };
     return map[s.kind] || esc(s.kind || "-");
   }
+  // 表内用的短写法：协议本身已经由「类型」列的彩色微标表达（RTP / RTSP / HTTP /
+  // HLS），这一列只留链路封装，避免同一行里重复同一个词、把列宽撑开。
+  function formatShort(s) {
+    var map = {
+      rtp: "TS-over-RTP",
+      rtsp: "RTP-over-TCP",
+      http: "TS-over-HTTP",
+      hls: "HLS"
+    };
+    return map[s.kind] || esc(s.kind || "-");
+  }
+  // 类型 / 协议的彩色微标（用户 2026-12-12 要求）：组播蓝、单播绿为实底；协议用
+  // 描边小胶囊区分 RTP（灰）/ RTSP（主题色）/ HTTP（绿）/ HLS（琥珀），这样一眼能
+  // 分出「这是组播还是单播、走的什么协议」，又不和「状态」列的直播/时移/回看撞色。
+  function kindBadge(multicast) {
+    return multicast
+      ? '<span class="badge pill-kind pill-mc">组播</span>'
+      : '<span class="badge pill-kind pill-uc">单播</span>';
+  }
+  function protoBadge(s) {
+    var map = {
+      rtp: ["proto-rtp", "RTP"],
+      rtsp: ["proto-rtsp", "RTSP"],
+      http: ["proto-http", "HTTP"],
+      hls: ["proto-hls", "HLS"]
+    };
+    var k = (s && s.kind) || "rtp";
+    var m = map[k] || ["proto-rtp", String(k).toUpperCase()];
+    return '<span class="badge pill-proto ' + m[0] + '" title="' +
+      esc(streamFormat(s || { kind: k })) + '">' + m[1] + "</span>";
+  }
   // FCC phase of the client-facing stream: a zap is served from the operator's
   // unicast burst first and switches to multicast when the server says so, so
   // this cell changes while the channel keeps playing.
@@ -359,29 +390,18 @@
 
   // 单播行的"频道 / 上游"：与组播同样先给频道名 + 1-based 源序号（后端按请求
   // host:port + path 匹配回频道源；未登记时给灰色徽标），再给上游 authority 与
-  // 请求路径。这样两种播放的同一列读法完全一致。
-  //
-  // 地址压缩（用户 2026-12-11 反馈「不需要全部显示，否者会挤压表单」）：运营商
-  // PLTV 路径有 120+ 字符，整条铺开会把行高撑到 4~5 行、把后面的数字列挤窄。
-  // 这里只保留头 34 + 尾 20 字符（完整值放 title 与展开明细里），CSS 再兜一层
-  // ellipsis；同一行的高度因此与组播行一致。
-  function shortPath(p) {
-    var s = String(p || "");
-    if (s.length <= 56) return s;
-    return s.slice(0, 34) + "…" + s.slice(-20);
-  }
-
+  // 客户端 peer。**完整请求路径只在展开明细里**（用户 2026-12-12 反馈：单播行仍
+  // 有轻微挤压）—— 运营商 PLTV 路径 120+ 字符，留在主行会把数字列挤窄。
   function unicastChannelCell(s) {
     var c = s.channel;
     var head = c
       ? '<div style="font-weight:600">' + esc(c.name || ("#" + c.id)) + "</div>" +
         '<span class="badge b-blue">源' + (c.index != null ? c.index : "?") + "</span>"
       : '<span class="badge b-gray">未登记频道</span>';
-    var path = s.example_path || "";
+    var peer = s.peer ? ' · peer <span class="mono">' + esc(s.peer) + "</span>" : "";
     return head +
       '<div class="up-main" title="' + esc(s.authority || "-") + '">' +
-      '<b class="mono">' + esc(s.authority || "-") + "</b></div>" +
-      (path ? '<div class="up-path" title="' + esc(path) + '">' + esc(shortPath(path)) + "</div>" : "");
+      '<b class="mono">' + esc(s.authority || "-") + "</b>" + peer + "</div>";
   }
 
   // Fixed-height panels: budget VISIBLE_ROWS table rows and scroll the rest
@@ -461,7 +481,7 @@
       row.className = "chan-click";
       var isOpen = !!openKeys[key];
       row.innerHTML =
-        '<td><span class="badge b-gray">组播</span></td>' +
+        '<td>' + kindBadge(true) + " " + protoBadge({ kind: "rtp" }) + "</td>" +
         "<td>" + chanNameCell(ch.channel) +
         '<div class="up-main"><b class="mono">' + esc(ch.multicast_ip) + ":" + ch.port + "</b>" +
         (ch.interface ? " · iface " + esc(ch.interface) : "") + "</div></td>" +
@@ -637,12 +657,6 @@
 
   // 单播 / 回看会话（HTTP、HLS、RTSP 代理）。频道表只看得见组播 join，所以这些
   // 走代理的播放以前在面板上完全不可见 —— 明明在取流，却像"没工作"。
-  function fmtBytes(v) {
-    if (!v) return "-";
-    if (v >= 1048576) return (v / 1048576).toFixed(2) + " MiB";
-    if (v >= 1024) return (v / 1024).toFixed(1) + " KiB";
-    return v + " B";
-  }
   // 单播 / 回看行：结构、列宽、展开明细都与组播行同构（用户 2026-12-11 要求
   // 「让单播和组播的样式布局都一致」）。差异只在"这是一路上游单播"：观看数固定
   // 1（一个 peer），请求次数、链路与断开按钮放进展开明细（与组播的客户端列表同
@@ -657,13 +671,11 @@
         (s.mode || "") + "|" + (s.peer || "");
       seen[key] = true;
       var isOpen = !!openKeys[key];
-      var rxb = s.rx_bytes || 0, txb = s.tx_bytes || 0;
-      // 单播/回看一路既收也发（上游→引擎→播放器），所以收发分两栏：合并成
-      // 一个数就无法和顶部"播放 RX / TX"对上账。
-      var rxRate = s.rx_bps != null
-        ? '<div class="src-url">' + fmtRate((s.rx_bps || 0) * 8 / 1000) + "</div>" : "";
-      var txRate = s.tx_bps != null
-        ? '<div class="src-url">' + fmtRate((s.tx_bps || 0) * 8 / 1000) + "</div>" : "";
+      // 单播行与组播行同口径：主行只显示实时速率，不显示累计流量（用户
+      // 2026-12-11 要求"单播上下行只要实时数据"）；累计字节数留在展开明细里，
+      // 需要看总量时点开行即可。
+      var rxRate = (s.rx_bps != null) ? fmtRate((s.rx_bps || 0) * 8 / 1000) : "-";
+      var txRate = (s.tx_bps != null) ? fmtRate((s.tx_bps || 0) * 8 / 1000) : "-";
       // 「应答」只在真有上游状态码时显示：RTSP 桥不落 `last_status`（=0），以前
       // 恒显示"应答 -"，看起来像失败（用户反馈）。
       var statusLine = s.last_status
@@ -671,14 +683,14 @@
       var row = document.createElement("tr");
       row.className = "chan-click";
       row.innerHTML =
-        '<td><span class="badge b-gray">单播</span></td>' +
+        '<td>' + kindBadge(false) + " " + protoBadge(s) + "</td>" +
         "<td>" + unicastChannelCell(s) + "</td>" +
         "<td>" + playState(s.mode) + "</td>" +
-        "<td>" + streamFormat(s) + statusLine + "</td>" +
+        "<td>" + formatShort(s) + statusLine + "</td>" +
         '<td class="num">1</td>' +
         '<td class="num">-</td>' +
-        '<td class="num">' + fmtBytes(rxb) + rxRate + "</td>" +
-        '<td class="num">' + fmtBytes(txb) + txRate + "</td>" +
+        '<td class="num">' + rxRate + "</td>" +
+        '<td class="num">' + txRate + "</td>" +
         '<td class="num">' + fmtDur(s.idle_secs || 0) + "</td>" +
         '<td class="num">' + fmtDur(s.age_secs || 0) + "</td>";
 

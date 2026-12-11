@@ -65,6 +65,21 @@ canvas.trend-cv { width: 100%; height: 60px; display: block; background: var(--b
 #clientTblWrap td:nth-child(6),
 #clientTblWrap td:nth-child(9),
 #clientTblWrap td:nth-child(10) { white-space: nowrap; }
+#clientTblWrap td:nth-child(7),
+#clientTblWrap td:nth-child(8) { white-space: nowrap; }
+
+/* 类型列的彩色微标（2026-12-12 用户要求）：实底 = 组播 / 单播，描边 = 协议
+   RTP / RTSP / HTTP / HLS。协议色故意不和「状态」列的绿/琥珀/蓝实底复用，
+   这样一行里既能分出播放类型，也能分出链路协议。 */
+#clientTblWrap .pill-kind { font-weight: 700; }
+#clientTblWrap .pill-mc { background: var(--info-bg); color: var(--accent-ink); }
+#clientTblWrap .pill-uc { background: var(--ok-bg); color: var(--ok); }
+#clientTblWrap .pill-proto { background: transparent; border: 1px solid currentColor;
+  font-weight: 600; padding: 1px 6px; }
+#clientTblWrap .proto-rtp { color: var(--ink-2); }
+#clientTblWrap .proto-rtsp { color: var(--accent-ink); }
+#clientTblWrap .proto-http { color: var(--ok); }
+#clientTblWrap .proto-hls { color: var(--warn); }
 
 /* ---------- 播放会话表：组播行 / 单播行同构 ---------- */
 /* 频道/上游列统一为「名称+源序号 / 上游地址·peer / 请求路径」三段；路径只占一行
