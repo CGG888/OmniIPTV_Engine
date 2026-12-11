@@ -4466,12 +4466,13 @@ RTSP、HTTP 三种链路。要求整表口径统一。
 - [x] 4. [web_api] `/api/channels` 列表/详情 meta 暴露 `fcc_server`；PATCH meta 校验并重盖组播源 `?fcc=`
 - [x] 5. [console] 频道编辑框新增 FCC 字段（未加载完成时保存不误清空）；接口列表与抓取详情显示 FCC 及其来源
 - [x] 6. [docs] 开发参考 §FCC / §IPTV 接口 / 数据表同步
-- [ ] 7. [gate] sync→check→test→build 全绿；实机核验（181 频道带 fcc、抓取落库、编辑覆盖、导出）
-- [ ] 8. [ship] push + CI 双 job 绿
+- [x] 7. [gate] sync→check→test→build 全绿；实机核验（181 频道带 fcc、抓取落库、编辑覆盖、导出）
+- [x] 8. [ship] push + CI 双 job 绿
 
 ## Review
 
 2026-12-12 03:54: fcc_server 全链路落地，web_api 124 单测通过；待门禁与实机。
+2026-12-12 04:03: 门禁 auto(5fd0c57) 五阶段全绿（build amd64 120 s / mipsel 130 s）；部署 amd64 包到设备（x86_64！mipsel 包 ENOEXEC），pid 9380、152 频道；实机 181 频道 `fcc_server=183.59.168.166:8027` 落库、详情 meta 有值、`/rtp/…?fcc=…` 8 s 收 10,741,192 B 且 `handover: SEAMLESS`；验收通过自动推送 `4ac5b9e..5fd0c57`（commit 5fd0c57 / fb8b92a）。
 
 # IPTV 频道分组：CGTN 排央视之后 + 新增少儿分组（2026-12-12）
 
@@ -4484,4 +4485,27 @@ RTSP、HTTP 三种链路。要求整表口径统一。
 - [x] 1. [web_api] `auto_group` 增 KIDS 关键词 → `少儿`（少儿/卡通/动漫/儿童/亲子/动画，先于 CCTV 判定，CCTV-14少儿 归少儿）；CGTN → 央视
 - [x] 2. [web_api] `group_rank`：央视 0 / 卫视 1 / 少儿 2 / 广东本地 3 / 其他 4 / 4K 5；CGTN 无 `CCTV-N` 键自然排央视块末
 - [x] 3. [test] 排序用例补 CGTN/CGTN英语/卡酷少儿/CCTV-14少儿，124 passed
-- [ ] 4. [gate+ship] 与 FCC 同一提交门禁/实机/推送
+- [x] 4. [gate+ship] 与 FCC 同一提交门禁/实机/推送
+
+## Review
+
+2026-12-12 03:47: `auto_group` 先判少儿、CGTN 归央视、`group_rank` 新增少儿档；web_api 124 单测通过，fcc 改造后顺带把 IPTV 抓取 181 频道的清单按新口径落库（少儿 4 条）。
+2026-12-12 04:03: 用户确认**保持现状**（CGTN 留在央视组尾部、不单列 CGTN 组），故不做追加改动；与 FCC 同批 ship（`4ac5b9e..5fd0c57`）。
+
+# WSL 门禁产物拉回：放开大小校验（2026-12-12）
+
+## 背景
+
+用户要求（m01730）「wsl的大小控制先放开」：自动拉回一直因"大小不符"失败（WSL `cat` 管道把 tar 截短），门禁产物到不了本机。
+
+## 任务清单
+
+- [x] 1. [tools] `pullArtifacts()` 去大小拦截：落盘后 `sizeMatch` 仅展示、不再删临时文件；`mergeArtifactRows` 以"本地有副本"为已拉回
+- [x] 2. [gate] tools 类门禁 sync/check pass（`e6a08a6`），`/push-check` 返回「工具改动免验收」
+- [x] 3. [ship] 重启 agent 使改动生效（pid 36640 监听 18783），`POST /pull` 返回 `{"ok":true,"copied":0,"skipped":52}`
+
+## Review
+
+2026-12-12 04:18: 拉回不再因大小差异报错（本地已有副本故本次 copied=0）；遗留：agent argv 的中文验收清单经 DSH 插件传参后变成 `?`，待插件侧修编码。
+
+> 最后更新：2026-12-12 04:20
