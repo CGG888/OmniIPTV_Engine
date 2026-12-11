@@ -4263,3 +4263,23 @@ RTSP、HTTP 三种链路。要求整表口径统一。
 ## Review
 
 2026-12-11 04:06: 三态/源序号/流格式 + 组播回看标识已上线（commit `951bca0` 功能、`a5957f2` 样式；门禁 check/test/build amd64+mipsel 全 exit 0，test 108 passed；部署 pid 9700 后 `/iptv.m3u` 组播回看 173/176，`/api/diag` 实测 live/timeshift/catchup 与 CCTV-1 #2 / #7；实体机验收通过并推送 `2ddf16f..a5957f2`，CI run 48634861695 全绿）。
+# 2026-12-11 EPG 导出过去窗口（回看/时移 7 天）
+
+## 背景
+
+用户 m07883：`/epg.xml` 的「已过日期」只到昨天，播放器（SrcBox）回看/时移只能列出到昨天，要求
+**过去窗口最少覆盖今天向前 7 天**，未来侧仍按源 EPG 的预取天数处理。根因：`epg_xmltv_export::window_dates`
+过去侧写死 `today - 1`，而 `epg_cache` 实际已有 `retention_days` 天的历史行（实测缓存 2026-12-01..12-17）。
+
+## 任务清单
+
+- [x] 1. [core_logic] `EpgSettings` / `EpgRuntimeCfg` 新增 `past_days`（默认 7，校验 7–180 且必须 < `retention_days`）。
+- [x] 2. [web_api] `/epg.xml` 导出窗口改为 `today-past_days` .. `today+prefetch_days`（纯函数 + 单测）。
+- [x] 3. [web_api] `/api/settings` PUT/GET 与 `/api/epg/capacity` 输出 `past_days`，窗口变化置 export dirty。
+- [x] 4. [ui] 设置页「数据窗口 / 冷却」note 与 `回看(天)` 输入框；config.toml.example 同步说明。
+- [x] 5. [verify] 门禁 check/test；部署路由器后 `/epg.xml` 最早日期 = 今天-7，节目数显著增加。
+- [x] 6. [docs] 开发参考 / 文档更新日志 / 任务台账 / 本文件。
+- [x] 7. [ship] commit → 实体机验收 → push → CI → 汇报用户。
+
+## Review
+2026-12-11 12:55: EPG 导出过去窗口 past_days 上线（commit d40390；check exit 0、test 111 passed / 0 failed；部署路由器 11,361,928 B / md5 8d1677f040baeab462242ecfdd6f24e3 / pid 12691；/epg.xml 1,750,075 → 6,596,263 B、152 频道 / 41,564 节目、日期 2026-12-04..2026-12-17，历史段 29,361 条；/api/settings 回显 past=7）。用户要求的"过去侧至少今天向前 7 天"已满足。
