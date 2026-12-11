@@ -4393,3 +4393,20 @@ RTSP、HTTP 三种链路。要求整表口径统一。
 ## Review
 
 2026-12-12 02:50: 频道管理 / EPG 页存量美化完成。两页套用同一套页头（标题 + 一句说明 + 右侧计数/主操作）与双行工具条；频道卡把操作移回标题行、源表定宽并省略长地址，「展开全部」保留；EPG 面板收紧、well 改为 min/max 自适应、统计三卡等宽铺满。JS 零改动（全部元素 id 与 handler 保留），门禁 check/test/build 全绿，实机 1440/760 截图核验后验收推送 `58311b2`。
+
+# 2026-12-12 修复频道管理页 rtsp 单播源播放（mse 播放错误）（CONSOLE-RTSP-PLAY）
+
+背景：用户 m11193 —— 频道管理页点「播放」时 rtsp 源报 mse 播放错误（组播正常）。根因：`07_player.js::buildPlayUrl` 对 `rtsp://host/path` 只做字符串替换，拼成 `/rtsp/host/path`；引擎 `rtsp_proxy` 要求 `host:port`，返回 400 → 前端显示为 mse 错误。
+
+## 任务清单
+
+- [x] 1. [console] `buildPlayUrl` rtsp 分支补默认 554、去 userinfo、保留显式端口与 query；`node .tmp/test-playurl.js` 6 例通过
+- [x] 2. [verify] 引擎实证：坏形态 400（application/json）、修好形态 200 video/mp2t
+- [x] 3. [gate] WSL 门禁 sync→check→test→build amd64：手工 #710-#713 全 exit 0；commit 后自动流水线 #2（sync/check/test/build amd64+mipsel）全 pass（107.1 s）
+- [x] 4. [deploy+verify] 部署 033f723（二进制 11,439,784 B md5 aa4b3a1993ccc2f10499142bcc36bf74，pid 16502，152 频道）；线上 console.js 167,694 B 含 rtsp 默认 554 映射；引擎实证 400→200 video/mp2t
+- [x] 5. [docs] 文档更新日志（03:05 行）/ 经验与教训（地址契约）/ 任务台账（CONSOLE-RTSP-PLAY）/ 本清单
+- [x] 6. [ship] commit 033f723 → 实体机验收通过自动推送 f62e8e6..033f723 → CI run 48851644373 的 cargo check / cargo test 均 success
+
+## Review
+
+2026-12-12 02:55: 频道页 rtsp 播放报「mse播放错误」已修。根因是 07_player.js::buildPlayUrl 的 rtsp 分支只做字符串替换、丢掉端口，引擎 rtsp_proxy 按要求 host:port 解析直接 400（前端显示成 MSE 错误）。改为去 scheme/userinfo、拆 authority 与 path/query、缺端口补 554、保留显式端口。实证：坏形态 400 application/json 89 B vs 修好形态 200 video/mp2t；.tmp/test-playurl.js 6 例通过。门禁全绿，干净包部署（md5 aa4b3a19…，pid 16502），线上 console.js 含新映射，验收通过自动推送。
