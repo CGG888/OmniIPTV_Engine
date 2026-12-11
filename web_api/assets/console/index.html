@@ -156,12 +156,14 @@
           </div>
         </div>
         <div class="flow-steps">
-          <div class="flow-step">⏸️ <b>未启用</b> — 时移三模组件在库（HTTP 模板 / RTSP 桥接 / SSD 本地滚动）</div>
+          <div class="flow-step">🏷️ <b>模板来自运营商</b> — catchup-source 随源保存，导出写进该频道每条条目（含组播行）</div>
           <div class="flow-arrow">↓</div>
-          <div class="flow-step">💡 <b>规划中</b> — 尚未接入任何拉流 / 回看入口</div>
+          <div class="flow-step">⏱️ <b>播放器展开模板</b> — 把 b/e 占位符换成起止时间，请求 /rtsp/ 或 /http/</div>
+          <div class="flow-arrow">↓</div>
+          <div class="flow-step">🔁 <b>引擎原样代理</b> — 转发运营商时移服务器（不录制），/status 标 时移 / 回看</div>
         </div>
-        <div class="flow-hint">已入库的时移配置暂不生效</div>
-        <div class="flow-out">当前无回看入口</div>
+        <div class="flow-hint">窗口取门户 TimeShiftLength 与 7 天较大值 · accountinfo 约 1 天时效，过期重抓 · VLC 不读回看属性 · 本地录制未接线</div>
+        <div class="flow-out">输出 → <span>/rtsp/*</span> 或 <span>/http/*</span>（与直播同路径，靠时间参数区分）</div>
       </div>
     </div>
   </section>

@@ -18,16 +18,40 @@
 | 组播转 HTTP（`/rtp/`、`/udp/`、`/live/`） | ✅ 已接线：公网单端口（front server）；入向用户态收包 → 每订阅者管道 → 出向 `splice()` 到 TCP（半零拷贝） |
 | 单播 / 回看代理（`/http/*`、`/rtsp/*`） | ✅ 已接线：播放器请求头全量透传；回看时间参数可按配置重写 |
 | 多源容错 | ✅ 已接线：no-data 看门狗自动切源 + 熔断 / 防抖 |
-| 运营商 FCC 快速换台（`?fcc=<ip>:<port>`） | ✅ 已接线（电信 / 中兴制式） |
+| 运营商 FCC 快速换台（`?fcc=<ip>:<port>`） | ✅ 已接线（电信 / 中兴制式）；单播突发与组播是同一路编码流，交接窗口只要缺帧就丢弃并等下一个随机访问帧（宁可一次约 2 秒冻结，也不把坏窗口交给解码器）；`?fcc_handover=live` 为不追平模式 |
 | Web 控制台 / 状态页 / REST / WebSocket | ✅ 已接线：编译期内嵌 `/console`、`/status`、`/ws` |
 | EPG（抓取、XMLTV 导出、台标本地托管） | ✅ 已接线，由 `[epg].enabled` 总开关门控（默认关） |
 | M3U 导入 / 导出（`/iptv.m3u`、`/iptv.json`） | ✅ 已接线 |
-| 回看标签（导入 / 导出） | ✅ 已接线：M3U 的 `catchup` / `catchup-source` / `catchup-days` 导入时保留（不再丢弃），控制台频道列表显示「回看」徽章，`/iptv.m3u`、`/iptv.json` 对**单播**源重新生成这些标签；模板只把 origin 换成引擎，播放器占位符 `${(b)…}`/`${(e)…}` 原样保留。其它未识别的 `#EXTINF` 属性也一并保留。**纯组播频道不生成任何回放标签**；清单没给模板时可选 `[timeshift] catchup_fallback`（默认关）按 `seek_name`/`seek_end_name` 给单播源自动合成 |
+| 回看标签（导入 / 导出） | ✅ 已接线：`catchup` / `catchup-source` / `catchup-days` 随源保存，`/iptv.m3u`、`/iptv.json` 原样输出；模板只把 origin 换成引擎，播放器占位符 `${(b)…}`/`${(e)…}` 保留。**回看能力来自运营商**：引擎只解析、生成与代理，不录制历史节目。同一频道的**每条条目（含组播行）都写同一份回看模板**，`catchup-days` 取门户值与 **7 天**的较大值；多单播源时按质量（UHD → HD → SD，同级取存储顺序第一条）选回看链接。清单没给模板时可选 `[timeshift] catchup_fallback`（默认关）给单播源合成参数段 |
+| IPTV 接口（运营商 EDS 鉴权抓取） | ✅ 已接线：EDS 302 → OAuth `authorize`（EncryToken）→ `token` 交换 → `getchannellistHWCTC.jsp`，用运营商账号 + 机顶盒 MAC 直取门户频道清单（实机 181 条）；解析组播/单播源与质量标签、生成标准 M3U、`fetch?apply=1` 整域替换入库 |
+| 状态页播放会话 | ✅ 已接线：组播订阅与单播/回看合并成一张表，**直播 / 时移 / 回看**三态、1-based 源序号、流格式（TS-over-RTP / RTSP·RTP-over-TCP / TS-over-HTTP），可按客户端断开单播会话 |
 | 本地 GOP 快刷、RTP Jitter Buffer、SMPTE 2022-1 FEC | ⚠️ 仅 `qos_engine` 库代码，**不是主二进制依赖、不在发布产物内**，未接入取流路径 |
 | 时移三模 Router、本地滚动录制 | ⚠️ 库实现未接线（回看 seek 参数重写已接线） |
 
 > 逐配置键的“已接线 / 仅解析”真值见 `config.toml.example` 内的 NOTE 标注。
 > 现役 Web UI 是引擎内嵌页；`frontend/`（Vue 3 骨架）不参与构建，改动不进产物。
+
+## 回看与时移
+
+回看 / 时移的能力**来自运营商门户**，引擎不录制、不存储历史节目，只做解析、生成与代理：
+
+1. **抓取 / 导入时拿到模板**：门户页 `CTCSetConfig('Channel', …)` 里的时段回看地址解析成源级 `catchup` / `catchup-source` / `catchup-days`；手动导入的 M3U 也保留这些属性（其它未识别的 `#EXTINF` 属性一并保留）。
+2. **导出的列表让播放器知道怎么回看**：`/iptv.m3u` 给同一频道的**每条条目**（组播行也写）输出 `catchup="default"` + `catchup-source="<引擎地址>/rtsp/…&playseek=${(b)yyyyMMddHHmmss}-${(e)yyyyMMddHHmmss}"` + `catchup-days="7"`。模板只把 origin 换成引擎，播放器占位符原样保留；同一频道有多个单播源时按质量（UHD → HD → SD，同级取存储顺序第一条）挑一条作回看链接。
+3. **播放时**：播放器把 `${(b)…}` / `${(e)…}` 换成正起止时间，请求 `/rtsp/…` 或 `/http/…`；引擎按普通单播代理转发到运营商时移服务器（`[timeshift] seek_*` 仅在需要改写参数时介入）。`/status` 按时间参数判定：起点是今天 → **时移**，起点早于今天 → **回看**。
+4. **窗口**：`catchup-days` 取门户 `TimeShiftLength` 与 **7 天**的较大值；超出运营商实际保留期的请求会被上游拒绝 —— 这是运营商策略，引擎补不了。
+5. **时效**：单播 / 回看地址里的 `accountinfo`（含抓取时刻与本机出口 IP）会过期，通常按天失效；因此 IPTV 接口的 apply 采用**整域替换**（先删本接口域旧源再写入）。组播地址长期不变，过期只会影响单播，重新抓取一次即可。
+6. **播放器要求**：需要支持 `catchup` / `catchup-source` 模板的 IPTV 播放器（SrcBox、Televizo 等）；VLC 一类普通播放器不读这两个属性，只能直播。播放器自己也会缓存 EPG（SrcBox 约 12 小时、缓存里不含过期判断），换了 EPG 或看不到回看列表时先清播放器缓存。
+7. **未接线**：`[timeshift]` 三模（HTTP 模板 / RTSP 桥接 / SSD 本地滚动）与本地录制仍是库实现 —— 引擎不能“自己录、自己回看”。
+
+## 常见问题
+
+| 现象 | 排查顺序 |
+|------|----------|
+| 列表里没有回看徽标 / 播放器不给回看 | ① 该频道门户是否提供时移（`TimeShiftLength`>0）；② 播放器是否支持 `catchup-source`；③ 播放器 EPG 缓存是否是旧的 |
+| 回看点了没反应 / 报错 | ① 时段是否超出运营商保留期；② `accountinfo` 是否过期（重抓接口即可）；③ `/status` 里该请求是否出现在“单播 / 回看”表 |
+| 单播 / 回看突然全部失效 | 单播地址带时效，重抓该 IPTV 接口（整域替换会清掉旧源） |
+| 4K 频道 FCC 换台时卡一下 | 修好花屏后的预期代价：等下一个 IDR（约 2 秒）；要更短的冻结需要另做“交接点对齐到帧边界” |
+| EPG 空 / 台标缺失 | ① EPG 总开关与抓取任务；② 台标模板 `{key}` 是否命中图标库命名；③ 播放器缓存 |
 
 ## 架构
 
@@ -65,6 +89,13 @@ cp config.toml.example config.toml
 
 - 控制台 `http://<主机>:8080/console` —— 导入 M3U、管理频道、看设置
 - 播放器直接用 `http://<主机>:8080/rtp/239.77.0.119:5146`（`/udp/` 为 udpxy 兼容写法）
+
+**用运营商 IPTV 账号从零跑通（推荐路径）**
+
+1. 控制台「对外接口」→ 新建接口：获取方式选**运营商鉴权**，填账号、密码、机顶盒 MAC，绑定网卡填 IPTV 专网口（如 `pppoe-IPTV`），先点「测试鉴权」确认链路（应返回门户地址、频道数）。
+2. 「保存并抓取」→ 得到标准 M3U 预览（可「预览原始列表」复制）；确认频道数、质量标签（`组播-HD-50fps` 一类）与回看字段。
+3. 「导入频道库」→ 到「频道管理」核对频道、多源、回看徽章；到「EPG / 台标」打开 EPG 并选台标模板（如 `https://gcore.jsdelivr.net/gh/taksssss/tv/icon/{key}.png`）。
+4. 播放器订阅 `http://<主机>:8080/iptv.m3u`：EPG 头已指向 `/epg.xml`，台标走 `/logos`。IPTV 接口可设置定时抓取（默认按天），单播 `accountinfo` 过期后重抓即恢复。
 
 **命令行参数**
 
@@ -119,6 +150,8 @@ systemctl daemon-reload && systemctl enable --now omniiptv-engine
 | 页面 | `/console`（控制台）、`/status`（连接状态）、`/ws`（WebSocket 推送） |
 | 播放 | `/stream/:id`、`/rtp/:addr`、`/udp/:addr`、`/live/:addr`、`/http/*addr`、`/rtsp/*addr` |
 | 导出 | `/iptv.m3u`、`/iptv.m3u8`、`/iptv.json`、`/epg.xml(.gz)`、`/epg`(DIYP)、`/logos/*` |
+| 对外接口（运营商抓取） | `/api/iptv/interfaces`(+CRUD)、`/api/iptv/interfaces/preview`、`/api/iptv/interfaces/auth-test`、`/api/iptv/interfaces/:id/fetch?apply=1&replace=1` |
+| 播放会话 | `POST /api/stream/disconnect-unicast`（按客户端断开单播 / 回看） |
 | 健康与状态 | `/api/health`、`/api/status`、`/api/diag`、`/api/metrics`（Prometheus） |
 | 频道 | `/api/channels`(+CRUD、`/switch`、`/stream`、`/dedupe-sources`)、`/api/import/m3u` |
 | 配置 | `/api/config`、`/api/config/file`(+`backups`/`restore`/`default`/`fields`)、`/api/settings`、`/api/network/interfaces` |
@@ -147,4 +180,4 @@ systemctl daemon-reload && systemctl enable --now omniiptv-engine
 
 ---
 
-> 最后更新：2026-10-15 17:51
+> 最后更新：2026-12-12 01:20
