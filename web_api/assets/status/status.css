@@ -68,6 +68,13 @@ canvas.trend-cv { width: 100%; height: 60px; display: block; background: var(--b
 #clientTblWrap td:nth-child(7),
 #clientTblWrap td:nth-child(8) { white-space: nowrap; }
 
+/* 10 列 + 两个徽标列在 1440 宽度下要放得下（用户 2026-12-12 反馈仍有挤压）：
+   这张表单独收紧单元格内边距，并给「频道 / 上游」列一个上限，避免长上游地址
+   把右侧数字列顶出可视区。 */
+#clientTblWrap th,
+#clientTblWrap td { padding: 8px 10px; }
+#clientTblWrap td:nth-child(2) { max-width: 340px; }
+
 /* 类型列的彩色微标（2026-12-12 用户要求）：实底 = 组播 / 单播，描边 = 协议
    RTP / RTSP / HTTP / HLS。协议色故意不和「状态」列的绿/琥珀/蓝实底复用，
    这样一行里既能分出播放类型，也能分出链路协议。 */
