@@ -171,7 +171,22 @@
       return base + "/rtp/" + addr;
     }
     if (/^rtsp:\/\//i.test(src)) {
-      return base + "/rtsp/" + src.replace(/^rtsp:\/\//i, "");
+      // The engine's RTSP bridge expects "/rtsp/<host>:<port>/<path>" and
+      // answers 400 "Invalid RTSP address format, use host:port[/path]" when
+      // the port is missing. Operator RTSP sources usually omit ":554", so
+      // default it here — same shape the exported playlist uses.
+      var rest = src.replace(/^rtsp:\/\//i, "").replace(/^[^@\/]*@/, "");
+      var slash = rest.search(/[\/?#]/);
+      var auth = slash >= 0 ? rest.slice(0, slash) : rest;
+      var tail = slash >= 0 ? rest.slice(slash) : "";
+      var host = auth;
+      var port = "554";
+      var colon = auth.lastIndexOf(":");
+      if (colon > 0) {
+        host = auth.slice(0, colon);
+        port = auth.slice(colon + 1) || "554";
+      }
+      return base + "/rtsp/" + host + ":" + port + tail;
     }
     if (/^https:\/\//i.test(src)) {
       // No engine TLS proxy exists; play HTTPS media feeds directly.
