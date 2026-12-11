@@ -160,6 +160,33 @@ systemctl daemon-reload && systemctl enable --now omniiptv-engine
 
 > 完整字段与调用方式见 [`tasks/docs/开发参考.md`](tasks/docs/开发参考.md)（开发期权威文档）。
 
+## 播放器接入方式
+
+播放器只需要下面这些**只读、免令牌**的地址（控制台与状态页是给人看的，不需要给播放器）：
+
+| 接法 | 地址 | 说明 |
+|------|------|------|
+| **M3U 订阅（推荐）** | `http://<主机>:8080/iptv.m3u` | 一个频道多条源（组播在前、单播在后），带 `tvg-id` / `tvg-logo` / `group-title`、质量标签与回看标签；`/iptv.m3u8` 同义 |
+| M3U 变体 | `/iptv.m3u?simple=1`、`/iptv.m3u?name=indexed` | 精简属性 / 同名源追加序号 |
+| JSON 列表 | `/iptv.json` | TVBox、影视壳风格：`name` / `url` / `logo` / `group` / `tvg` / `sources[]` |
+| EPG | `/epg.xml`（或 `/epg.xml.gz`） | XMLTV；M3U 头里已写 `x-tvg-url`，多数播放器会自动取；DIYP 类播放器用 `/epg?ch=频道&date=YYYY-MM-DD` |
+| 台标 | `/logos/<key>` | 本地托管（`[epg.logo] mode = "local"` 时），M3U 的 `tvg-logo` 直接指向这里 |
+
+回看 / 时移：列表里同一频道的**每条条目**（含组播行）都写了 `catchup="default"` + `catchup-source` + `catchup-days`（窗口取运营商 `TimeShiftLength` 与 7 天较大值），播放器按 `catchup-source` 的 `${(b)…}` / `${(e)…}` 模板展开时间后走引擎的 `/rtsp/*` 或 `/http/*`。
+
+### XTream Codes 兼容（方案，尚未实现）
+
+不少播放器（TiviMate、IPTV Pro、Sparkle 等）更习惯"Xtream Codes 账号"接法：只填服务器地址 + 用户名 + 密码。标准协议要求四个入口：
+
+| 入口 | 用途 | 计划映射 |
+|------|------|----------|
+| `/player_api.php?username=&password=` | 认证 + `get_live_categories` / `get_live_streams`（含 `get_short_epg`） | `stream_id` = 频道 id，`category_id` = 频道分组，`epg_channel_id` = `tvg-id`，`tv_archive` / `tv_archive_duration` 由该频道的回看源推导 |
+| `/get.php?username=&password=&type=m3u_plus&output=ts` | 生成 M3U（同上字段） | 复用现有 M3U 导出，只把播放地址换成 `/live/{user}/{pass}/{id}.ts` |
+| `/xmltv.php?username=&password=` | XMLTV EPG | 直接复用 `/epg.xml`（可选 `prev_days` / `next_days`） |
+| `/live/{user}/{pass}/{id}.ts` | 播放地址 | 302 到 `/stream/{id}`（个别播放器不跟 302 时再改为反代） |
+
+> 现状：**未实现**。落地前需要先确认三件事：①凭据来源（控制台生成一对随机只读账号，还是复用 `admin_token`？）；②播放地址用 302 还是反代；③是否要一并支持 `m3u.json` / `txt` 这两种非标准列表（我们已有 `/iptv.json`，纯文本列表可以加 `?format=txt`）。
+
 ## 文档
 
 | 文档 | 内容 |
@@ -180,4 +207,4 @@ systemctl daemon-reload && systemctl enable --now omniiptv-engine
 
 ---
 
-> 最后更新：2026-12-12 01:20
+> 最后更新：2026-12-12 03:52
