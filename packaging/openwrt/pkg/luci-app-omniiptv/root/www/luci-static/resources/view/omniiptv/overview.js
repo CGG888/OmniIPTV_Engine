@@ -52,12 +52,15 @@ function actionButton(label, action, kind, id) {
 	return E('button', {
 		id: id,
 		class: 'omni-btn ' + (kind || ''),
-		click: ui.createHandlerFn(null, function () {
-			this.disabled = true;
+		click: ui.createHandlerFn(null, function (ev) {
+			// LuCI binds `this` to the handler's first argument (null here),
+			// never to the DOM node, so reach the button through the event.
+			var btn = ev.currentTarget;
+			btn.disabled = true;
 			return run([ action ])
 				.then(function () { ui.addNotification(null, E('p', _('%s：完成').format(label)), 'info'); })
 				.catch(function (e) { ui.addNotification(null, E('p', e.message), 'danger'); })
-				.finally(function () { this.disabled = false; return refresh(); }.bind(this));
+				.finally(function () { btn.disabled = false; return refresh(); });
 		})
 	}, [ label ]);
 }
@@ -107,11 +110,20 @@ function applyState() {
 	if (toggle) toggle.textContent = enabled ? _('关闭自启') : _('开启自启');
 
 	var startBtn = document.getElementById('omni-btn-start');
-	if (startBtn) startBtn.disabled = running;
+	if (startBtn) {
+		startBtn.disabled = running;
+		startBtn.title = running ? _('服务已在运行') : '';
+	}
 	var stopBtn = document.getElementById('omni-btn-stop');
-	if (stopBtn) stopBtn.disabled = !running;
+	if (stopBtn) {
+		stopBtn.disabled = !running;
+		stopBtn.title = running ? '' : _('服务已停止');
+	}
 	var restartBtn = document.getElementById('omni-btn-restart');
-	if (restartBtn) restartBtn.disabled = !running;
+	if (restartBtn) {
+		restartBtn.disabled = !running;
+		restartBtn.title = running ? '' : _('服务已停止，无需重启');
+	}
 
 	var port = document.getElementById('omni-port');
 	if (port && document.activeElement !== port) port.value = st.port || '8089';

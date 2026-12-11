@@ -22,6 +22,49 @@
   var authLoadedMode = "off";
   var authTokenSet = false;
 
+  // Fields the running process re-reads without a restart (see
+  // `put_config_file_fields`: leave delay is hot-applied, unicast idle is per
+  // new session, snapshot live). Everything else needs a process restart.
+  function isHotNetField(name) {
+    return name === "network.igmp_leave_delay_ms" ||
+      name === "server.unicast_session_idle_secs" ||
+      name.indexOf("snapshot.") === 0;
+  }
+
+  // Restart the engine and reload the console once it answers again. Any HTTP
+  // reply counts as "back": with the admin gate in `all` mode a fresh open tab
+  // may get 401 before the cookie is replayed, and that still means the socket
+  // is listening.
+  function restartEngine(message) {
+    var el = $("netResult");
+    if (el) { el.className = "result ok"; el.textContent = message || "正在重启引擎…控制台会在几秒内自动重连。"; }
+    fetch("/api/admin/restart", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: "{}",
+    })
+      .then(function (r) { return r.json(); })
+      .then(function (j) {
+        if (!j || j.success !== true) throw new Error((j && j.error) || "重启请求被拒绝");
+        return new Promise(function (resolve, reject) {
+          var started = Date.now();
+          (function tick() {
+            if (Date.now() - started > 90000) {
+              reject(new Error("90 秒内没有恢复，请查看日志或手动重启"));
+              return;
+            }
+            fetch("/api/health", { cache: "no-store" })
+              .then(function () { resolve(); })
+              .catch(function () { setTimeout(tick, 1000); });
+          })();
+        });
+      })
+      .then(function () { window.location.reload(); })
+      .catch(function (e) {
+        if (el) { el.className = "result err"; el.textContent = "重启失败：" + e.message; }
+      });
+  }
+
   function ensureNetIfaceOption(selId, name) {
     if (!name) return;
     var sel = $(selId);
@@ -249,7 +292,6 @@
           if (!j || j.success !== true) throw new Error((j && j.error) || "保存失败");
           var d = j.data || {};
           var upd = d.fields_updated || [];
-          var leaveHot = upd.indexOf("network.igmp_leave_delay_ms") >= 0;
           var gateOn = authMode !== "off";
           if (gateOn && newTok !== "" && window.uiAuth && window.uiAuth.setToken) {
             // The gate only takes effect after a restart — log this browser in
@@ -264,12 +306,18 @@
               : "") +
             (!gateOn && newTok !== ""
               ? "注意：鉴权仍是「关闭」，令牌已写入但不会生效。"
-              : "") +
-            (leaveHot
-              ? "network.igmp_leave_delay_ms 已即时生效，其余字段重启后生效。"
-              : "请重启进程后生效。");
-          el.textContent = okMsg;
-          loadNetFields(okMsg);
+              : "");
+          // Fields outside the hot set (bind address, TLS, logging, …) are read
+          // once at startup, so saving them means restarting: do it right here
+          // instead of asking the operator to come back after a manual restart.
+          if (upd.length > 0 && !upd.every(isHotNetField)) {
+            restartEngine(okMsg + "正在重启引擎使新值生效…");
+            return;
+          }
+          el.textContent = okMsg + (upd.length > 0
+            ? "这些字段即时生效，无需重启。"
+            : "没有字段变化。");
+          loadNetFields(el.textContent);
         })
         .catch(function (e) { el.className = "result err"; el.textContent = "保存失败：" + e.message; });
     }

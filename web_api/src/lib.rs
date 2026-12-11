@@ -45,6 +45,7 @@ pub mod upstream;
 pub mod unicast_sessions;
 pub mod iptv_interface;
 pub mod auth;
+pub mod restart;
 pub mod portal_dns;
 
 pub use error::{Error, Result};

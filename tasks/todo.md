@@ -4574,3 +4574,25 @@ RTSP、HTTP 三种链路。要求整表口径统一。
 
 2026-12-12 05:48: 实机迁移完成，`/var/lib/omniiptv`、`/var/log/omniiptv` 为 overlay 背书软链，DB md5 前后一致 `1a64cb00ce17e4b7218fdedd5203a603`，`--config-check` 无 unknown。
 2026-12-12 06:06: 门禁 5 阶段（sync/check/test/build amd64/build mipsel）全绿，验收 passed 并自动推送 `c90636a..a5d308c`（commit a5d308c）。
+
+# OmniIPTV Engine — OpenWrt 壳 P1：服务控制修复 + 重启接口 + 设置页保存即重启（2026-12-12）
+
+## 背景
+
+用户报 LuCI「服务控制」的启动/停止/重启点击无反应（关闭自启正常、保存并重启正常），并要求
+控制台 `#settings` 保存后直接重启、在保存按钮旁加「重启」按钮；随后确认按 P1 → P2 → P3 推进
+（P2 = `.ipk`/`.apk` + 一键安装脚本，P3 = `release.yml` 多架构产物 + 体积评估决定发布矩阵）。
+
+## 任务清单
+
+- [x] 1. [luci/ui] `overview.js` 的 `actionButton` 改用 `ev.currentTarget`（LuCI 把 handler 的 `this` 绑到首参 null，`this.disabled` 抛错导致 `run()` 不执行）；禁用态补 `title`
+- [x] 2. [web_api] 新增 `POST /api/admin/restart`（`web_api/src/restart.rs`：init 脚本优先、否则同 argv 重执行；1.5 s 后退、2 s 后替换；`claim()` 去重；3 单测）
+- [x] 3. [console] `#settings` 服务器/网络参数保存成功后：非热字段自动重启 + 轮询 `/api/health` 重载；热字段只提示即时生效；`#netSave` 旁加「重启引擎」按钮（二次确认）
+- [x] 4. [docs] 开发参考 API 表 + 设置面板说明；文档更新日志（重写被编码损坏的文件）；任务台账
+- [ ] 5. [build] 门禁出 amd64/mipsel 包 → 重打 ipk → 实机重装
+- [ ] 6. [verify] 实机：LuCI 三个按钮、设置页保存即重启、`omniiptvctl restart`、`/api/admin/restart` 各自生效
+- [ ] 7. [gate] 验收 + 推送 + CI 全绿
+
+## Review
+
+2026-12-12 06:30: P1 代码完成（`cargo check -p omni_web_api` 通过、`restart` 3 单测、`node --check` 三处前端通过）。

@@ -4605,6 +4605,36 @@ pub async fn post_config_default(State(state): State<Arc<AppState>>) -> impl Int
     }
 }
 
+/// `POST /api/admin/restart` — restart the engine after a settings save.
+///
+/// Only startup-read fields (bind address, TLS paths, log rotation, …) need
+/// this; the settings page calls it right after a successful save so the
+/// operator does not have to leave the console. The reply is sent *before* the
+/// process exits: a detached shell replaces it ~2 s later, which gives the
+/// client time to poll `/api/health` and reload.
+pub async fn post_admin_restart() -> impl IntoResponse {
+    if !crate::restart::claim() {
+        return ApiResponse::success(json!({
+            "restarting": true,
+            "already": true,
+            "note": "重启已在进行中，控制台会自动重连",
+        }))
+        .into_response();
+    }
+    let (plan, via_init_script, spawned) = crate::restart::schedule();
+    tracing::info!(
+        target: "omniiptv",
+        "restart requested through the console (init_script={via_init_script}, spawned={spawned}): {plan}"
+    );
+    ApiResponse::success(json!({
+        "restarting": true,
+        "strategy": if via_init_script { "init-script" } else { "re-exec" },
+        "delay_secs": 2,
+        "note": "引擎将在约 2 秒后重启，控制台会自动重连",
+    }))
+    .into_response()
+}
+
 /// Field set of the structured config editor (whitelisted section/key only).
 /// Values not present in the request are left untouched on disk.
 const FIELD_SECTIONS: [&str; 3] = ["server", "network", "snapshot"];

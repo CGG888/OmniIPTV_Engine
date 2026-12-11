@@ -70,6 +70,7 @@ pub fn create_router(state: Arc<AppState>) -> Router {
             "/config/file/fields",
             get(handlers::get_config_file_fields).put(handlers::put_config_file_fields),
         )
+        .route("/admin/restart", post(handlers::post_admin_restart))
         .route(
             "/logs",
             get(handlers::get_logs).delete(handlers::delete_log),

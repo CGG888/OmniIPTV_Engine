@@ -119,6 +119,13 @@
   $("wdSave").addEventListener("click", saveWatchdog);
   $("fbSave").addEventListener("click", saveFailover);
   $("netSave").addEventListener("click", saveNetFields);
+  $("netRestart").addEventListener("click", function () {
+    window.uiConfirm("重启会断开正在播放的流（约 3 秒），确定重启引擎？", {
+      title: "重启引擎",
+      okText: "重启",
+      danger: false,
+    }).then(function (ok) { if (ok) restartEngine(); });
+  });
   $("authGen").addEventListener("click", genAuthToken);
   $("authMode").addEventListener("change", authHint);
   $("snapSave").addEventListener("click", saveSnapFields);

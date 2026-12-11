@@ -459,9 +459,10 @@
           </div>
         </div>
         <button class="primary" id="netSave" type="button" style="margin-top:12px">保存服务器/网络参数</button>
+        <button id="netRestart" type="button" style="margin-top:12px">重启引擎</button>
         <span id="netEffective" class="note" style="margin-left:10px"></span>
         <div id="netResult" class="result"></div>
-        <p class="note" style="padding:0 2px">只写 [server] / [network] / [snapshot] 节（自动备份留 5 份），其它节不动；igmp_leave_delay_ms、unicast_session_idle_secs 与 [snapshot] 保存后即时生效，其余字段重启生效。igmp_version / igmp_join_delay_ms / auto_fallback 仅解析、改了无效。</p>
+        <p class="note" style="padding:0 2px">只写 [server] / [network] / [snapshot] 节（自动备份留 5 份），其它节不动；igmp_leave_delay_ms、unicast_session_idle_secs 与 [snapshot] 保存后即时生效；其余字段保存后自动重启生效。</p>
       </div>
     </div>
     </div>
