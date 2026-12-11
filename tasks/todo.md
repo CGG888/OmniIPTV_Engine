@@ -4285,3 +4285,21 @@ RTSP、HTTP 三种链路。要求整表口径统一。
 2026-12-11 12:55: EPG 导出过去窗口 past_days 上线（commit d40390；check exit 0、test 111 passed / 0 failed；部署路由器 11,361,928 B / md5 8d1677f040baeab462242ecfdd6f24e3 / pid 12691；/epg.xml 1,750,075 → 6,596,263 B、152 频道 / 41,564 节目、日期 2026-12-04..2026-12-17，历史段 29,361 条；/api/settings 回显 past=7）。用户要求的"过去侧至少今天向前 7 天"已满足。
 
 2026-12-11 13:00: 已推送 5604283（d43b7db..5604283），CI run 48716431362 两 job 全绿；用户侧只需等 SrcBox 的 12h EPG 缓存过期或清缓存，回看/时移即可看到 7 天历史。
+
+# 2026-12-11 对外 EPG 缓存穿透 + 台标总开关 + 运行状态去重 + Provider 编辑（EPG-CACHE-BUST）
+
+## 背景
+用户 m08200 反馈六件事：①`/iptv.m3u` 里挂的 `/epg.xml` 在 SrcBox 里回看仍只到昨天（换别人的 `http://192.168.88.101:5688/t.xml.gz` 就正常）；②抓取"不能成功"；③对外 EPG 窗口要和设置一致；④每次抓取都在「运行状态」新增一条任务；⑤Provider 添加后不能修改；⑥EPG 与台标总开关要分开。
+
+## 任务清单
+- [x] 1. [web_api]：`playlist_export::epg_hint_url()` 给 M3U 表头 `url-tvg`/`x-tvg-url` 加 `?v=YYYYMMDDHH`（小时戳），穿透 SrcBox 12h XMLTV 缓存；单测 `epg_hint_carries_an_hourly_cache_busting_stamp`
+- [x] 2. [core_logic/web_api]：`EpgRunResult.not_modified` + `EpgRuntime::finish` 每个 provider 只留最新一条（≤20），304 标记「未变化」；`epg_scheduler` 成功/304/失败三路分别置位
+- [x] 3. [core_logic/web_api/ui]：`[epg.logo].enabled` 独立开关（`state::logos_enabled()`）门控下载/迁移/`/logos/*`/状态接口，关闭时播放列表回退上游台标 URL；控制台新增「台标总开关」
+- [x] 4. [ui]：Provider 行新增「编辑」（`epgEditProvider` 连续 uiPrompt 收 名称→URL→类型→优先级，单次 `PATCH /api/epg/admin/providers/:id`）
+- [x] 5. [gate]：check exit 0 / test 112 passed / auto 门禁五阶段全绿，产物 amd64 5.2 MB、mipsel 4.6 MB
+- [x] 6. [deploy+verify]：部署 `806c565`（11,366,024 B、md5 `0eb09bc5207076055fdb58af7f1864f9`、pid 17491）；m3u 表头 `?v=2026121113`；`prefetch_days` 恢复 10 后 `/epg.xml` 5,726,969 B / 41,564 条 / 12-04…12-17；台标开关关→`/logos` 404 且列表回退上游、开→200；连抓两轮 `last_results` 仅 1 行 `not_modified=true`
+- [ ] 7. [docs]：开发参考（已改）+ 文档更新日志 + 经验与教训 + 任务台账 + 本清单
+- [ ] 8. [push]：docs commit → `POST /accept`（806c565，实体机验收）→ 自动推送 → 读 CI
+
+## Review
+2026-12-11 13:35：功能、门禁、实机验证全部通过（commit 806c565）；待文档提交、验收、推送与 CI。
