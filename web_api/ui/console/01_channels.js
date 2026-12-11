@@ -164,6 +164,27 @@
     $("mGroup").value = c.group || "";
     $("mLogo").value = c.logo || "";
     $("mTvgId").value = c.tvg_id || "";
+    $("mFcc").value = c.fcc_server || "";
+    // `0` = the stored value is still being fetched; save must not send an
+    // empty fcc_server in that window (it would clear the channel's ?fcc=).
+    $("mFcc").dataset.loaded = c.fcc_server === undefined ? "0" : "1";
+    if (c.fcc_server === undefined) {
+      // The list payload is the cheap view; pull full meta so the dialog shows
+      // the stored FCC server even when the list endpoint was loaded without
+      // `meta=1`.
+      fetch("/api/channels/" + c.id + "?meta=1", { cache: "no-store" })
+        .then(function (r) { return r.json(); })
+        .then(function (j) {
+          if (j && j.success === true && editCid === c.id && j.data) {
+            $("mFcc").value = j.data.fcc_server || "";
+            $("mFcc").dataset.loaded = "1";
+            $("mGroup").value = j.data.group || $("mGroup").value;
+            $("mLogo").value = j.data.logo || $("mLogo").value;
+            $("mTvgId").value = j.data.tvg_id || $("mTvgId").value;
+          }
+        })
+        .catch(function () {});
+    }
     var urls = (c.sources || []).map(function (s) { return s.url || ""; });
     $("mSources").value = urls.join("\n");
     var pa = $("mEpgProvider"), pk = $("mEpgKey");
@@ -274,6 +295,12 @@
       tvg_id: $("mTvgId").value.trim(),
       sources: sources,
     };
+    // Only send the FCC field once the stored value is known (or the user typed
+    // one): an early save must not clear a channel's ?fcc= by sending "".
+    var fccEl = $("mFcc");
+    if (fccEl && (fccEl.dataset.loaded === "1" || fccEl.value.trim())) {
+      payload.fcc_server = fccEl.value.trim();
+    }
     var paEl = $("mEpgProvider"), pkEl = $("mEpgKey");
     var pa = paEl ? (paEl.value || "").trim() : "";
     var pk = pkEl ? (pkEl.value || "").trim() : "";

@@ -1044,19 +1044,23 @@ pub async fn list_channels(
 
     // EPG/logos meta maps (only loaded when requested): number -> meta tuple,
     // number -> logo_registry status.
-    let mut meta_by_number: HashMap<i64, (Option<String>, Option<String>, Option<String>)> =
-        HashMap::new();
+    let mut meta_by_number: HashMap<
+        i64,
+        (Option<String>, Option<String>, Option<String>, String),
+    > = HashMap::new();
     let mut logo_status_by_number: HashMap<i64, String> = HashMap::new();
     let mut alias_pks: HashSet<i64> = HashSet::new();
     if include_meta {
-        let rows: Vec<(i64, Option<String>, Option<String>, Option<String>)> = sqlx::query_as(
-            "SELECT number, group_name, logo, epg_channel_id FROM logical_channels",
-        )
-        .fetch_all(&state.db)
-        .await
-        .unwrap_or_default();
-        for (number, group, logo, tvg) in rows {
-            meta_by_number.insert(number, (group, logo, tvg));
+        let rows: Vec<(i64, Option<String>, Option<String>, Option<String>, String)> =
+            sqlx::query_as(
+                "SELECT number, group_name, logo, epg_channel_id, COALESCE(fcc_server, '') \
+                 FROM logical_channels",
+            )
+            .fetch_all(&state.db)
+            .await
+            .unwrap_or_default();
+        for (number, group, logo, tvg, fcc) in rows {
+            meta_by_number.insert(number, (group, logo, tvg, fcc));
         }
         let logos: Vec<(i64, String)> =
             sqlx::query_as("SELECT channel_pk, status FROM logo_registry")
@@ -1085,10 +1089,10 @@ pub async fn list_channels(
             map.insert("name".to_string(), json!(c.name));
             map.insert("active_source".to_string(), json!(c.active_source));
             if include_meta {
-                let (group, logo, tvg) = meta_by_number
+                let (group, logo, tvg, fcc) = meta_by_number
                     .get(&(c.id as i64))
                     .cloned()
-                    .unwrap_or((None, None, None));
+                    .unwrap_or((None, None, None, String::new()));
                 let has_epg = (tvg
                     .as_deref()
                     .map(|t| !t.trim().is_empty())
@@ -1102,6 +1106,7 @@ pub async fn list_channels(
                 map.insert("group".to_string(), json!(group));
                 map.insert("logo".to_string(), json!(logo));
                 map.insert("tvg_id".to_string(), json!(tvg));
+                map.insert("fcc_server".to_string(), json!(fcc));
                 map.insert("logo_status".to_string(), json!(logo_status));
                 map.insert("has_epg".to_string(), json!(has_epg));
             }
@@ -1140,15 +1145,33 @@ pub async fn get_channel(
             "active_source": channel.active_source,
             "active_url": active_url,
         });
-        // Additive EPG meta for the edit modal (only when requested).
+        // Additive meta for the edit modal (only when requested). The FCC
+        // server is independent of EPG, so it is read even when EPG is off.
+        if include_meta {
+            let num = channel_id as i64;
+            let fcc = sqlx::query_scalar::<_, String>(
+                "SELECT COALESCE(fcc_server, '') FROM logical_channels WHERE number = ?",
+            )
+            .bind(num)
+            .fetch_optional(&state.db)
+            .await
+            .unwrap_or(None)
+            .unwrap_or_default();
+            body["fcc_server"] = json!(fcc);
+        }
         if include_meta && state.epg_enabled() {
             let num = channel_id as i64;
-            let meta: Option<(Option<String>, Option<String>, Option<String>)> =
-                sqlx::query_as("SELECT group_name, logo, epg_channel_id FROM logical_channels WHERE number = ?")
-                    .bind(num)
-                    .fetch_optional(&state.db)
-                    .await
-                    .unwrap_or(None);
+            let meta: Option<(
+                Option<String>,
+                Option<String>,
+                Option<String>,
+            )> = sqlx::query_as(
+                "SELECT group_name, logo, epg_channel_id FROM logical_channels WHERE number = ?",
+            )
+            .bind(num)
+            .fetch_optional(&state.db)
+            .await
+            .unwrap_or(None);
             if let Some((group, logo, tvg)) = meta {
                 body["group"] = json!(group);
                 body["logo"] = json!(logo);
@@ -3359,12 +3382,22 @@ pub(crate) async fn run_m3u_import(
         let group = group_names[i].clone();
         let logo = logos[i].clone();
         let key = keys[i].clone();
+        // Channel-level FCC server: the capture appends `?fcc=<ip:port>` to
+        // every multicast URL it stamps, so the value is recovered from the
+        // merged sources. An import that carries no fcc leaves a console-set
+        // value alone (see the UPDATE below).
+        let fcc = serde_json::from_str::<Vec<Value>>(&sources_json)
+            .unwrap_or_default()
+            .iter()
+            .filter_map(|s| s.get("url").and_then(|v| v.as_str()))
+            .find_map(super::iptv_interface::fcc_from_url)
+            .unwrap_or_default();
 
         if is_new {
             sqlx::query(
                 r#"INSERT INTO logical_channels
-                   (channel_id, name, number, epg_channel_id, sources, active_source, group_name, logo, import_key)
-                   VALUES (?, ?, ?, ?, ?, 0, ?, ?, ?)"#,
+                   (channel_id, name, number, epg_channel_id, sources, active_source, group_name, logo, import_key, fcc_server)
+                   VALUES (?, ?, ?, ?, ?, 0, ?, ?, ?, ?)"#,
             )
             .bind(&channel_id)
             .bind(&name)
@@ -3374,6 +3407,7 @@ pub(crate) async fn run_m3u_import(
             .bind(group)
             .bind(logo)
             .bind(Some(key))
+            .bind(&fcc)
             .execute(&mut *tx)
             .await
             .map_err(|e| format!("Insert failed for '{}': {}", name, e))?;
@@ -3381,7 +3415,8 @@ pub(crate) async fn run_m3u_import(
             sqlx::query(
                 r#"UPDATE logical_channels SET
                    name = ?, epg_channel_id = ?, sources = ?, active_source = ?,
-                   group_name = ?, logo = ?, import_key = ?
+                   group_name = ?, logo = ?, import_key = ?,
+                   fcc_server = CASE WHEN ? <> '' THEN ? ELSE fcc_server END
                    WHERE number = ?"#,
             )
             .bind(&name)
@@ -3391,6 +3426,8 @@ pub(crate) async fn run_m3u_import(
             .bind(group)
             .bind(logo)
             .bind(Some(key))
+            .bind(&fcc)
+            .bind(&fcc)
             .bind(number)
             .execute(&mut *tx)
             .await
@@ -3898,6 +3935,20 @@ pub async fn update_channel_meta(
     let num = channel_id as i64;
     let mut ok_name = true;
 
+    // Channel-level FCC server (`<ip:port>`, empty = off). It is the single
+    // source of truth for multicast URLs: a save that carries it restamps every
+    // stored `?fcc=` parameter, even when the dialog sends no source list.
+    let fcc_new: Option<String> = match payload.get("fcc_server").and_then(|v| v.as_str()) {
+        Some(raw) => match super::iptv_interface::normalize_fcc_label(raw) {
+            Ok(v) => Some(v),
+            Err(e) => {
+                return ApiResponse::<Value>::error_with_status(StatusCode::BAD_REQUEST, e)
+                    .into_response()
+            }
+        },
+        None => None,
+    };
+
     if let Some(name) = payload.get("name").and_then(|v| v.as_str()) {
         let name = name.trim();
         if name.is_empty() {
@@ -4009,26 +4060,36 @@ pub async fn update_channel_meta(
     // Sources are renumbered in list order; the old active index is kept when
     // it still points at an existing source (otherwise clamped to the first).
     let mut ok_sources = true;
-    if let Some(arr) = payload.get("sources").and_then(|v| v.as_array()) {
+    // A payload `sources` array rewrites the list; an fcc-only save rebuilds it
+    // from the current channel so the multicast URLs get restamped in place.
+    if payload.get("sources").is_some() || fcc_new.is_some() {
         // Accept both shapes: a plain URL string (what the console sends today)
         // and `{ "url": …, "domain": … }` (API callers can set the label).
         let mut entries: Vec<(String, Option<String>)> = Vec::new();
-        for x in arr {
-            if let Some(s) = x.as_str() {
-                let u = s.trim();
-                if !u.is_empty() {
-                    entries.push((u.to_string(), None));
+        if let Some(arr) = payload.get("sources").and_then(|v| v.as_array()) {
+            for x in arr {
+                if let Some(s) = x.as_str() {
+                    let u = s.trim();
+                    if !u.is_empty() {
+                        entries.push((u.to_string(), None));
+                    }
+                } else if let Some(u) = x.get("url").and_then(|v| v.as_str()) {
+                    let u = u.trim();
+                    if !u.is_empty() {
+                        entries.push((
+                            u.to_string(),
+                            x.get("domain")
+                                .and_then(|d| d.as_str())
+                                .map(|d| d.trim().to_ascii_lowercase()),
+                        ));
+                    }
                 }
-            } else if let Some(u) = x.get("url").and_then(|v| v.as_str()) {
-                let u = u.trim();
-                if !u.is_empty() {
-                    entries.push((
-                        u.to_string(),
-                        x.get("domain")
-                            .and_then(|d| d.as_str())
-                            .map(|d| d.trim().to_ascii_lowercase()),
-                    ));
-                }
+            }
+        } else {
+            let cm = state.channel_manager.read().await;
+            let chans = cm.get_channels().await;
+            if let Some(c) = chans.iter().find(|c| c.id == channel_id) {
+                entries = c.sources.iter().map(|s| (s.url.clone(), None)).collect();
             }
         }
         if entries.is_empty() {
@@ -4038,6 +4099,18 @@ pub async fn update_channel_meta(
             )
             .into_response();
         }
+        // Effective FCC label: the new value, or what the channel already has
+        // (so a plain source-list edit never silently drops the parameter).
+        let fcc_label = match &fcc_new {
+            Some(v) => v.clone(),
+            None => sqlx::query_scalar::<_, String>(
+                "SELECT COALESCE(fcc_server, '') FROM logical_channels WHERE number = ?",
+            )
+            .bind(num)
+            .fetch_one(&state.db)
+            .await
+            .unwrap_or_default(),
+        };
         // Keep the previous active index when possible, and remember each
         // source's domain **and catch-up metadata** so a plain-string rewrite
         // (the console sends URLs only) cannot erase what the playlist declared.
@@ -4137,7 +4210,7 @@ pub async fn update_channel_meta(
                 source_json(
                     j as u32 + 1,
                     format!("源 {}", j + 1),
-                    u,
+                    &super::iptv_interface::stamp_fcc_in_url(u, &fcc_label),
                     j as u32 + 1,
                     &domain_of(u, explicit),
                     Some(&meta_of(u)),
@@ -4155,7 +4228,7 @@ pub async fn update_channel_meta(
                 omni_core_logic::channel_manager::ChannelSource::new(
                     j as u32 + 1,
                     format!("源 {}", j + 1),
-                    u.clone(),
+                    super::iptv_interface::stamp_fcc_in_url(u, &fcc_label),
                     j as u8 + 1,
                 )
                 .with_domain(domain_of(u, explicit))
@@ -4169,10 +4242,11 @@ pub async fn update_channel_meta(
             .collect();
 
         let up = sqlx::query(
-            "UPDATE logical_channels SET sources = ?, active_source = ? WHERE number = ?",
+            "UPDATE logical_channels SET sources = ?, active_source = ?, fcc_server = ? WHERE number = ?",
         )
         .bind(&sources_json)
         .bind(old_active as i64)
+        .bind(&fcc_label)
         .bind(num)
         .execute(&state.db)
         .await

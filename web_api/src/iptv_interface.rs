@@ -725,33 +725,206 @@ fn parse_portal_channels(body: &str) -> Vec<ChannelAttrs> {
         .collect()
 }
 
+/// Default FCC port for Guangdong Telecom's media servers (`183.59.x.x:8027`).
+/// Used only by the media-host derivation below; a portal announcement always
+/// wins.
+const FALLBACK_FCC_PORT: u16 = 8027;
+
+/// Normalize a channel/interface FCC label. Empty means "FCC disabled" and is
+/// accepted; anything else must be `ip:port`.
+pub fn normalize_fcc_label(raw: &str) -> Result<String, String> {
+    let s = raw.trim();
+    if s.is_empty() {
+        return Ok(String::new());
+    }
+    if s.chars()
+        .any(|c| c.is_whitespace() || matches!(c, '/' | '?' | '&' | '#'))
+    {
+        return Err(format!("fcc_server must be ip:port (got \"{}\")", s));
+    }
+    let Some((ip, port)) = s.rsplit_once(':') else {
+        return Err(format!("fcc_server must be ip:port (got \"{}\")", s));
+    };
+    let port_ok = !port.is_empty()
+        && port.chars().all(|c| c.is_ascii_digit())
+        && port.parse::<u16>().map(|p| p > 0).unwrap_or(false);
+    if ip.trim().is_empty() || !port_ok {
+        return Err(format!("fcc_server must be ip:port (got \"{}\")", s));
+    }
+    Ok(format!("{}:{}", ip.trim(), port))
+}
+
+/// `fcc` value carried by one source URL (`None` when absent or blank).
+pub fn fcc_from_url(url: &str) -> Option<String> {
+    let (_, query) = url.split_once('?')?;
+    query.split('&').find_map(|pair| {
+        let (k, v) = pair.split_once('=')?;
+        (k == "fcc" && !v.trim().is_empty()).then(|| v.trim().to_string())
+    })
+}
+
+/// Stamp `fcc=<label>` onto a multicast URL: an existing value is replaced, a
+/// missing parameter is added, and an empty label drops the parameter. Unicast
+/// URLs (`rtsp://`, `http://`) are returned untouched — FCC is multicast-only.
+pub fn stamp_fcc_in_url(url: &str, label: &str) -> String {
+    let label = label.trim();
+    if !(url.starts_with("rtp://") || url.starts_with("udp://") || url.starts_with("igmp://")) {
+        return url.to_string();
+    }
+    let (base, fragment) = match url.split_once('#') {
+        Some((b, f)) => (b, Some(f)),
+        None => (url, None),
+    };
+    let (path, query) = match base.split_once('?') {
+        Some((p, q)) => (p, Some(q)),
+        None => (base, None),
+    };
+    let mut pairs: Vec<&str> = Vec::new();
+    if let Some(q) = query {
+        pairs = q
+            .split('&')
+            .filter(|p| !p.is_empty())
+            .filter(|p| !matches!(p.split_once('='), Some((k, _)) if k == "fcc"))
+            .collect();
+    }
+    let mut out = path.to_string();
+    let keep: Vec<String> = pairs
+        .iter()
+        .map(|p| p.to_string())
+        .chain(if label.is_empty() { None } else { Some(format!("fcc={}", label)) })
+        .collect();
+    if !keep.is_empty() {
+        out.push('?');
+        out.push_str(&keep.join("&"));
+    }
+    if let Some(f) = fragment {
+        out.push('#');
+        out.push_str(f);
+    }
+    out
+}
+
+/// Look up `key=value` anywhere in a portal body (`=`/quotes/spaces tolerated)
+/// and return the first non-empty value. The left boundary is enforced so
+/// `FCCIP` does not match inside `ChannelFCCIP`.
+fn find_portal_value(body: &str, key: &str) -> Option<String> {
+    let mut from = 0usize;
+    while let Some(pos) = body[from..].find(key) {
+        let abs = from + pos;
+        let boundary = abs == 0
+            || !(body.as_bytes()[abs - 1].is_ascii_alphanumeric() || body.as_bytes()[abs - 1] == b'_');
+        from = abs + key.len();
+        if !boundary {
+            continue;
+        }
+        let Some(rest) = body[abs + key.len()..].trim_start().strip_prefix('=') else {
+            continue;
+        };
+        let value: String = rest
+            .trim_start()
+            .trim_start_matches(['"', '\''])
+            .chars()
+            .take_while(|c| !matches!(c, ',' | ';' | '&' | '"' | '\'' | ')' | '\n' | '\r' | ' '))
+            .collect();
+        let value = value.trim().to_string();
+        if !value.is_empty() {
+            return Some(value);
+        }
+    }
+    None
+}
+
+/// Values of `CTCSetConfig('<key>', '<value>')` calls for one config key.
+fn ctc_config_values(body: &str, key: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    for part in body.split("CTCSetConfig(").skip(1) {
+        let Some(close) = part.find(')') else {
+            continue;
+        };
+        let mut args = part[..close].split(',');
+        let Some(name) = args.next() else { continue };
+        let name = name.trim().trim_matches(['\'', '"']).trim();
+        if name != key {
+            continue;
+        }
+        let Some(value) = args.next() else { continue };
+        let value = value.trim().trim_matches(['\'', '"']).trim();
+        if !value.is_empty() {
+            out.push(value.to_string());
+        }
+    }
+    out
+}
+
 /// Look for the operator FCC server announced by `CTCSetConfig('FCCServer', …)`
 /// (or a bare `FCCServerIP=`/`FCCServerPort=` pair) anywhere in the body.
+///
+/// Guangdong-class portals publish the pair as STB inventory attributes
+/// (`ChannelFCCIP`/`ChannelFCCPort`) or portal-wide (`FCCServerIP`/
+/// `FCCServerPort`, sometimes as one `FCCServer` value). Quoted and unquoted
+/// spellings are both accepted.
 fn parse_portal_fcc_server(body: &str) -> Option<String> {
-    for block in portal_channel_blocks(body) {
-        let a = parse_attrs(&block);
-        if let (Some(ip), Some(port)) = (a.get("FCCServerIP"), a.get("FCCServerPort")) {
-            let ip = ip.trim();
-            let port = port.trim();
-            if !ip.is_empty() && !port.is_empty() {
-                return Some(format!("{}:{}", ip, port));
+    let pairs: [(&str, &str); 3] = [
+        ("FCCServerIP", "FCCServerPort"),
+        ("ChannelFCCIP", "ChannelFCCPort"),
+        ("FCCIP", "FCCPort"),
+    ];
+    for (ip_key, port_key) in pairs {
+        if let (Some(ip), Some(port)) = (find_portal_value(body, ip_key), find_portal_value(body, port_key)) {
+            if let Ok(fcc) = normalize_fcc_label(&format!("{}:{}", ip, port)) {
+                if !fcc.is_empty() {
+                    return Some(fcc);
+                }
             }
         }
     }
-    let mut ip: Option<&str> = None;
-    let mut port: Option<&str> = None;
-    for token in body.split(|c: char| c == ',' || c == ';' || c == '&' || c == '\'' || c == '"') {
-        let t = token.trim();
-        if let Some(v) = t.strip_prefix("FCCServerIP=") {
-            ip = Some(v.trim());
-        } else if let Some(v) = t.strip_prefix("FCCServerPort=") {
-            port = Some(v.trim());
+    for value in ctc_config_values(body, "FCCServer") {
+        if value.contains('=') {
+            continue; // `FCCServerIP=…` is covered by the key scan above.
+        }
+        if let Ok(fcc) = normalize_fcc_label(&value) {
+            if !fcc.is_empty() {
+                return Some(fcc);
+            }
         }
     }
-    match (ip, port) {
-        (Some(i), Some(p)) if !i.is_empty() && !p.is_empty() => Some(format!("{}:{}", i, p)),
-        _ => None,
+    None
+}
+
+/// Host part of one `scheme://host[:port]/path` URL.
+fn url_host(url: &str) -> Option<&str> {
+    let rest = url.split_once("://")?.1;
+    let host = rest.split(['/', '?', '#']).next()?.trim();
+    if host.is_empty() {
+        return None;
     }
+    Some(match host.rsplit_once(':') {
+        Some((h, p)) if !p.is_empty() && p.chars().all(|c| c.is_ascii_digit()) => h,
+        _ => host,
+    })
+}
+
+/// Derive an FCC server when the portal announces none: every Guangdong
+/// Telecom `ChannelURL` points at the same media server (`rtsp://183.59.168.166/
+/// PLTV/…`) and the FCC service listens on that host at [`FALLBACK_FCC_PORT`].
+/// The dialect is a fallback only — an announcement always wins, and the
+/// operator/console can override the stored value.
+fn derive_fcc_from_media_host(channels: &[ChannelAttrs]) -> Option<String> {
+    for attrs in channels {
+        let urls = attrs.get("ChannelURL").map(|s| s.as_str()).unwrap_or("");
+        for url in urls.split('|') {
+            let url = url.trim();
+            if !url.starts_with("rtsp://") {
+                continue;
+            }
+            if let Some(host) = url_host(url) {
+                if !host.is_empty() {
+                    return Some(format!("{}:{}", host, FALLBACK_FCC_PORT));
+                }
+            }
+        }
+    }
+    None
 }
 
 // ============================================================================
@@ -897,13 +1070,24 @@ async fn fetch_portal(d: &Draft) -> Result<(String, String, String), String> {
 // ============================================================================
 
 /// Heuristic group used when `group_rule = "auto"` (matches the ordering the
-/// user asked for: 央视 → 卫视 → 广东本地 → 其他, 4K separate).
+/// user asked for: 央视（CGTN 收尾）→ 卫视 → 少儿 → 广东本地 → 其他, 4K separate).
 pub fn auto_group(name: &str) -> String {
     let n = name.trim();
     if n.contains("4K") || n.contains("4k") {
         return "4K频道".into();
     }
+    // Kids first: `CCTV-14少儿` also starts with `CCTV`, but the user keeps the
+    // children's block separate from 央视 (嘉佳卡通/卡酷少儿/优漫卡通/少儿动画…).
+    const KIDS: [&str; 6] = ["少儿", "卡通", "动漫", "儿童", "亲子", "动画"];
+    if KIDS.iter().any(|k| n.contains(k)) {
+        return "少儿".into();
+    }
     if n.starts_with("CCTV") || n.starts_with("cctv") || n.contains("央视") {
+        return "央视".into();
+    }
+    // CGTN is part of the 央视 block; `sort_channels` puts it after the last
+    // CCTV channel (no `CCTV-N` numeric key), matching the user's ask.
+    if n.to_ascii_uppercase().contains("CGTN") {
         return "央视".into();
     }
     if n.contains("卫视") {
@@ -1406,6 +1590,9 @@ struct CaptureResult {
     codec: String,
     final_url: String,
     fcc_server: Option<String>,
+    /// Where `fcc_server` came from: `manual` | `portal` | `derived` (empty when
+    /// nothing was found).
+    fcc_source: &'static str,
 }
 
 /// Fetch + parse + generate: no database writes, no channel mutation.
@@ -1431,13 +1618,28 @@ async fn capture(state: &Arc<AppState>, draft: &Draft) -> Result<CaptureResult, 
     }
     let mut effective = draft.clone();
     let mut fcc_server = None;
-    if effective.fcc_server.trim().is_empty() {
-        if let Some(f) = parse_portal_fcc_server(&body) {
-            effective.fcc_server = f.clone();
-            fcc_server = Some(f);
-        }
-    } else {
+    let mut fcc_source = "";
+    if !effective.fcc_server.trim().is_empty() {
         fcc_server = Some(effective.fcc_server.clone());
+        fcc_source = "manual";
+    } else if let Some(f) = parse_portal_fcc_server(&body) {
+        // Announcement beats the media-host guess.
+        effective.fcc_server = f.clone();
+        fcc_server = Some(f);
+        fcc_source = "portal";
+    } else if let Some(f) = derive_fcc_from_media_host(&channels) {
+        // Guangdong Telecom publishes no FCC server at all; the FCC service is
+        // the unicast media host on :8027, which is what the community setup
+        // guides use for this province.
+        effective.fcc_server = f.clone();
+        fcc_server = Some(f);
+        fcc_source = "derived";
+    }
+    if fcc_source == "derived" {
+        tracing::info!(
+            "iptv interface FCC server not announced by the portal; derived {} from the media server host",
+            effective.fcc_server
+        );
     }
     let existing = existing_identity_index(&state.db).await?;
     let (m3u, rows) = build_playlist(&channels, &effective, &existing);
@@ -1447,7 +1649,47 @@ async fn capture(state: &Arc<AppState>, draft: &Draft) -> Result<CaptureResult, 
         codec,
         final_url,
         fcc_server,
+        fcc_source,
     })
+}
+
+/// Persist a captured FCC server when the interface has none configured yet.
+/// The `WHERE trim(fcc_server) = ''` guard keeps a value the operator typed in
+/// while the capture was running (`manual` never reaches here). Detections that
+/// came from the announcement or the media-host derivation are both stored —
+/// the response/`fcc_source` tells the console where the value came from.
+async fn persist_detected_fcc(
+    db: &sqlx::SqlitePool,
+    id: i64,
+    fcc: &Option<String>,
+    source: &str,
+) -> bool {
+    if source == "manual" {
+        return false;
+    }
+    let Some(fcc) = fcc.as_deref().map(str::trim).filter(|s| !s.is_empty()) else {
+        return false;
+    };
+    match sqlx::query(
+        "UPDATE iptv_interfaces SET fcc_server = ?, updated_at_ms = ? \
+         WHERE id = ? AND trim(fcc_server) = ''",
+    )
+    .bind(fcc)
+    .bind(now_ms())
+    .bind(id)
+    .execute(db)
+    .await
+    {
+        Ok(r) if r.rows_affected() > 0 => {
+            tracing::info!("iptv interface {} stored detected FCC server {}", id, fcc);
+            true
+        }
+        Ok(_) => false,
+        Err(e) => {
+            tracing::warn!("iptv interface {} FCC server persistence failed: {}", id, e);
+            false
+        }
+    }
 }
 
 /// Domain stamped on every source of one interface capture. It tags the origin
@@ -1658,6 +1900,7 @@ pub async fn preview_draft(
             "codec": cap.codec,
             "final_url": cap.final_url,
             "fcc_server": cap.fcc_server,
+            "fcc_server_source": cap.fcc_source,
             "channels": cap.rows.len(),
             "preview": cap.rows.iter().take(200).collect::<Vec<_>>(),
             "m3u_text": cap.m3u,
@@ -1761,6 +2004,9 @@ pub async fn fetch_one(
                 .into_response();
         }
     };
+    // Persist the detected FCC server so the console can show/edit it and the
+    // next playback needs no re-detection. `manual` interfaces keep their value.
+    let stored_fcc = persist_detected_fcc(&state.db, id, &cap.fcc_server, cap.fcc_source).await;
     if !apply {
         let summary = format!("captured {} channels", cap.rows.len());
         let _ = update_fetch_result(&state.db, id, true, "", &summary, cap.rows.len() as i64).await;
@@ -1769,6 +2015,8 @@ pub async fn fetch_one(
             "codec": cap.codec,
             "final_url": cap.final_url,
             "fcc_server": cap.fcc_server,
+            "fcc_server_source": cap.fcc_source,
+            "fcc_server_stored": stored_fcc,
             "channels": cap.rows.len(),
             "preview": cap.rows.iter().take(200).collect::<Vec<_>>(),
             "m3u_text": cap.m3u,
@@ -1787,6 +2035,8 @@ pub async fn fetch_one(
                 "codec": cap.codec,
                 "final_url": cap.final_url,
                 "fcc_server": cap.fcc_server,
+                "fcc_server_source": cap.fcc_source,
+                "fcc_server_stored": stored_fcc,
                 "channels": cap.rows.len(),
                 "preview": cap.rows.iter().take(200).collect::<Vec<_>>(),
                 "import": import_result,
@@ -1857,6 +2107,7 @@ async fn run_due(state: &Arc<AppState>) -> Result<(), String> {
             }
         };
         let domain = effective_domain(&draft, item.id);
+        let _ = persist_detected_fcc(&state.db, item.id, &cap.fcc_server, cap.fcc_source).await;
         match apply_playlist(state, &cap.m3u, &domain, draft.replace_sources).await {
             Ok(import_result) => {
                 let summary = truncate(&format!("auto: {}", import_result), 2000);
@@ -1945,6 +2196,103 @@ mod tests {
         );
     }
 
+    /// Guangdong-class portals spell the FCC server three different ways; all
+    /// of them must be recognised, and an empty pair must not produce ":".
+    #[test]
+    fn detects_fcc_server_in_every_portal_dialect() {
+        // Huawei STB inventory: per-channel `ChannelFCCIP`/`ChannelFCCPort`.
+        let inventory = "Authentication.CTCSetConfig('Channel','ChannelName=\"x\",\
+             ChannelURL=\"igmp://239.1.1.1:1\",ChannelFCCIP=\"10.1.1.1\",ChannelFCCPort=\"9000\"');";
+        assert_eq!(
+            parse_portal_fcc_server(inventory).as_deref(),
+            Some("10.1.1.1:9000")
+        );
+        // Portal-wide pair, quoted with spaces around `=`.
+        assert_eq!(
+            parse_portal_fcc_server(r#"x.FCCServerIP = "1.2.3.4"; x.FCCServerPort="8027";"#)
+                .as_deref(),
+            Some("1.2.3.4:8027")
+        );
+        // Whole thing as one CTCSetConfig value.
+        assert_eq!(
+            parse_portal_fcc_server("CTCSetConfig('FCCServer','183.59.168.166:8027');")
+                .as_deref(),
+            Some("183.59.168.166:8027")
+        );
+        // Nothing announced / blank pairs.
+        assert_eq!(parse_portal_fcc_server("no fcc here"), None);
+        assert_eq!(
+            parse_portal_fcc_server("FCCServerIP=\"\";FCCServerPort=\"\";"),
+            None
+        );
+        // The real Guangdong dialect: FCC fields exist but are all empty.
+        let guangdong = SAMPLE.replace("FCCEnable=\"0\",FCCIP=\"\",FCCPort=\"\"", "FCCEnable=\"\",FCCIP=\"\",FCCPort=\"\"");
+        assert_eq!(parse_portal_fcc_server(&guangdong).as_deref(), Some("183.59.168.166:8027"));
+    }
+
+    /// No announcement at all: derive the FCC host from the unicast media
+    /// server (`rtsp://183.59.168.166/…` → `183.59.168.166:8027`), which is the
+    /// fallback that makes Guangdong capture produce FCC URLs.
+    #[test]
+    fn derives_fcc_from_the_media_host_when_not_announced() {
+        let channels = vec![
+            HashMap::from([
+                ("ChannelName".to_string(), "A".to_string()),
+                (
+                    "ChannelURL".to_string(),
+                    "igmp://239.1.1.1:5146|rtsp://183.59.168.166/PLTV/1.smil".to_string(),
+                ),
+            ]),
+            HashMap::from([
+                ("ChannelName".to_string(), "B".to_string()),
+                ("ChannelURL".to_string(), "rtsp://10.2.3.4:5548/PLTV/2.smil".to_string()),
+            ]),
+        ];
+        assert_eq!(
+            derive_fcc_from_media_host(&channels).as_deref(),
+            Some("183.59.168.166:8027")
+        );
+        // No rtsp source at all → nothing to derive.
+        let multicast_only = vec![HashMap::from([(
+            "ChannelURL".to_string(),
+            "igmp://239.1.1.1:5146".to_string(),
+        )])];
+        assert_eq!(derive_fcc_from_media_host(&multicast_only), None);
+    }
+
+    #[test]
+    fn fcc_labels_are_validated_and_stamped_onto_multicast_urls() {
+        assert_eq!(normalize_fcc_label(" 183.59.168.166:8027 ").unwrap(), "183.59.168.166:8027");
+        assert_eq!(normalize_fcc_label("").unwrap(), "");
+        assert!(normalize_fcc_label("183.59.168.166").is_err());
+        assert!(normalize_fcc_label("183.59.168.166:0").is_err());
+        assert!(normalize_fcc_label("183.59.168.166:8027/x").is_err());
+
+        // Append when missing, replace when present, drop when cleared.
+        assert_eq!(
+            stamp_fcc_in_url("rtp://239.77.0.86:5146", "183.59.168.166:8027"),
+            "rtp://239.77.0.86:5146?fcc=183.59.168.166:8027"
+        );
+        assert_eq!(
+            stamp_fcc_in_url("rtp://239.77.0.86:5146?fcc=1.2.3.4:8027&x=1", "183.59.168.166:8027"),
+            "rtp://239.77.0.86:5146?x=1&fcc=183.59.168.166:8027"
+        );
+        assert_eq!(
+            stamp_fcc_in_url("rtp://239.77.0.86:5146?fcc=1.2.3.4:8027", ""),
+            "rtp://239.77.0.86:5146"
+        );
+        // Unicast URLs are never touched.
+        assert_eq!(
+            stamp_fcc_in_url("rtsp://183.59.168.166/PLTV/1.smil", "1.2.3.4:8027"),
+            "rtsp://183.59.168.166/PLTV/1.smil"
+        );
+        assert_eq!(
+            fcc_from_url("rtp://239.77.0.86:5146?fcc=183.59.168.166:8027").as_deref(),
+            Some("183.59.168.166:8027")
+        );
+        assert_eq!(fcc_from_url("rtp://239.77.0.86:5146"), None);
+    }
+
     #[test]
     fn builds_grouped_playlist_with_catchup() {
         let channels = parse_portal_channels(SAMPLE);
@@ -2028,7 +2376,16 @@ mod tests {
     #[test]
     fn auto_group_heuristic() {
         assert_eq!(auto_group("CCTV-1综合"), "央视");
+        // CGTN joins the 央视 block and `sort_channels` appends it after CCTV.
+        assert_eq!(auto_group("CGTN"), "央视");
+        assert_eq!(auto_group("CGTN英语"), "央视");
         assert_eq!(auto_group("湖南卫视"), "卫视");
+        // Kids keywords win over the `CCTV` prefix (CCTV-14少儿 belongs to 少儿).
+        assert_eq!(auto_group("CCTV-14少儿"), "少儿");
+        assert_eq!(auto_group("卡酷少儿"), "少儿");
+        assert_eq!(auto_group("嘉佳卡通"), "少儿");
+        assert_eq!(auto_group("优漫卡通"), "少儿");
+        assert_eq!(auto_group("少儿动画"), "少儿");
         assert_eq!(auto_group("广州综合"), "广东本地");
         assert_eq!(auto_group("北京卫视4K"), "4K频道");
         assert_eq!(auto_group("PPTV-1"), "其他");

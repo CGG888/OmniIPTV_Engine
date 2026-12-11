@@ -158,15 +158,16 @@ fn out_logo(
 }
 
 /// Group priority of the canonical playlist order. Mirrors the operator
-/// reference list: 央视 → 卫视 → 广东本地 → 其他 → 4K频道 (4K last so the UHD
-/// block stays at the bottom for players that show groups in file order).
+/// reference list: 央视 → 卫视 → 少儿 → 广东本地 → 其他 → 4K频道 (4K last so the
+/// UHD block stays at the bottom for players that show groups in file order).
 fn group_rank(group: Option<&str>) -> u8 {
     match group.unwrap_or("").trim() {
         "央视" => 0,
         "卫视" => 1,
-        "广东本地" => 2,
-        "4K频道" => 4,
-        _ => 3,
+        "少儿" => 2,
+        "广东本地" => 3,
+        "4K频道" => 5,
+        _ => 4,
     }
 }
 
@@ -887,8 +888,9 @@ mod tests {
         }
     }
 
-    /// Exported order: group rank first (央视 → 卫视 → 广东本地 → 其他 → 4K频道),
-    /// then the CCTV channel number inside 央视, then the stored number.
+    /// Exported order: group rank first (央视（CGTN 收尾）→ 卫视 → 少儿 → 广东本地
+    /// → 其他 → 4K频道), then the CCTV channel number inside 央视, then the stored
+    /// number.
     #[test]
     fn channels_sort_by_group_then_cctv_number() {
         let mut list = vec![
@@ -900,6 +902,10 @@ mod tests {
             ch("CCTV-5+体育", "央视", 7),
             ch("CCTV-5体育", "央视", 8),
             ch("其他频道", "其他", 5),
+            ch("CGTN英语", "央视", 12),
+            ch("CGTN", "央视", 11),
+            ch("卡酷少儿", "少儿", 13),
+            ch("CCTV-14少儿", "少儿", 14),
         ];
         sort_channels(&mut list);
         let order: Vec<&str> = list.iter().map(|c| c.name.as_str()).collect();
@@ -910,18 +916,26 @@ mod tests {
                 "CCTV-5体育",
                 "CCTV-5+体育",
                 "CCTV-13新闻",
+                "CGTN",
+                "CGTN英语",
                 "湖南卫视",
+                "CCTV-14少儿",
+                "卡酷少儿",
                 "广东卫视",
                 "其他频道",
                 "4K测试频道",
             ]
         );
         assert_eq!(group_rank(Some("央视")), 0);
+        assert_eq!(group_rank(Some("少儿")), 2);
+        assert!(group_rank(Some("少儿")) > group_rank(Some("卫视")));
+        assert!(group_rank(Some("广东本地")) > group_rank(Some("少儿")));
         assert!(group_rank(Some("4K频道")) > group_rank(Some("其他")));
         assert_eq!(cctv_key("CCTV-5+体育"), Some((5, 1)));
         assert_eq!(cctv_key("CCTV-4K超高清"), Some((4, 2)));
         assert_eq!(cctv_key("CCTV-4中文国际欧洲"), Some((4, 0)));
         assert_eq!(cctv_key("广东卫视"), None);
+        assert_eq!(cctv_key("CGTN"), None);
     }
 
     /// The quality tag rides on the URL line only (`$组播-HD-50fps`), never in

@@ -170,6 +170,7 @@
         : (it.last_fetch_ok ? "上次成功" : "上次失败");
       var detail = " · " + fmtTime(it.last_fetch_at_ms);
       if (it.last_fetch_channels) detail += " · " + it.last_fetch_channels + " 个频道";
+      if (it.fcc_server) detail += " · FCC " + esc(it.fcc_server);
       if (it.last_fetch_error) detail += " · " + esc(it.last_fetch_error);
       else if (it.last_fetch_summary) detail += " · " + esc(it.last_fetch_summary);
       var cadence = it.interval_min
@@ -210,7 +211,10 @@
     var out = ["编码 " + (d.codec || "?") + " · 频道 " + (d.channels || 0) + " 个"];
     if (d.base_url) out.push("门户 " + d.base_url);
     if (d.final_url && d.final_url !== d.url) out.push("实际请求 " + d.final_url);
-    if (d.fcc_server) out.push("FCC " + d.fcc_server);
+    if (d.fcc_server) {
+      var fccSrc = { manual: "手填", portal: "门户公告", derived: "由媒体服务器推导" }[d.fcc_server_source] || "";
+      out.push("FCC " + d.fcc_server + (fccSrc ? "（" + fccSrc + "）" : ""));
+    }
     if (d.replace === true) out.push("替换旧源" + (d.domain ? "（域 " + d.domain + "）" : ""));
     if (d.import) out.push("导入结果 " + JSON.stringify(d.import));
     else out.push("仅预览，未写入频道库");

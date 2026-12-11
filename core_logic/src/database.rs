@@ -461,6 +461,10 @@ pub async fn run_migrations(pool: &Pool<Sqlite>) -> Result<(), sqlx::Error> {
         ("fps_hd", "INTEGER NOT NULL DEFAULT 50"),
         ("fps_sd", "INTEGER NOT NULL DEFAULT 25"),
         ("replace_sources", "INTEGER NOT NULL DEFAULT 1"),
+        // FCC server for multicast playback (`?fcc=<ip:port>`). Present in the
+        // CREATE above, but databases created before the column existed need it
+        // backfilled too or every interface read fails on the missing column.
+        ("fcc_server", "TEXT NOT NULL DEFAULT ''"),
     ] {
         let exists: i64 = sqlx::query_scalar(
             "SELECT COUNT(*) FROM pragma_table_info('iptv_interfaces') WHERE name = ?",
@@ -649,6 +653,14 @@ pub async fn run_migrations(pool: &Pool<Sqlite>) -> Result<(), sqlx::Error> {
     // instead of appending duplicates. NULL = legacy row (pre-column import).
     if !cols.iter().any(|c| c == "import_key") {
         sqlx::query("ALTER TABLE logical_channels ADD COLUMN import_key TEXT")
+            .execute(pool)
+            .await?;
+    }
+    // Per-channel FCC server for multicast playback (`?fcc=<ip:port>`). The
+    // import/re-import path derives it from the captured URLs; the console edit
+    // dialog can override it, which restamps the stored sources.
+    if !cols.iter().any(|c| c == "fcc_server") {
+        sqlx::query("ALTER TABLE logical_channels ADD COLUMN fcc_server TEXT NOT NULL DEFAULT ''")
             .execute(pool)
             .await?;
     }
