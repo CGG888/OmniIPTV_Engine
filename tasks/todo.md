@@ -4451,3 +4451,37 @@ RTSP、HTTP 三种链路。要求整表口径统一。
 
 2026-12-12 03:15: 子 Tab 与设置对齐落地；check #720 / test #721 全绿；正文 13px、次要文字提到 `--ink-2`。待干净树出包与实机核验。
 2026-12-12 03:44: 干净树出包 11,443,880 B（md5 94f42023…、pid 19912），实机三页核验通过，验收推送 `da4950f`，CI run 48857833119 双 job success。
+
+# IPTV 频道 FCC 服务器全链路（2026-12-12）
+
+## 背景
+
+用户反馈（m01190）：IPTV 接口抓取/导入后频道的 fcc 服务器是空的，无法自动获取；频道管理编辑框需要能填写 fcc 服务器；抓取时应从接口拿到 fcc 并落库；涉及很多联动点。
+
+## 任务清单
+
+- [x] 1. [web_api] 门户方言检测补全：`ChannelFCCIP`/`ChannelFCCPort`、`FCCServerIP`/`FCCServerPort`、`CTCSetConfig('FCCServer')`；无公告时按媒体服务器 host 兜底 `:8027`（eds 抓取同走 capture）
+- [x] 2. [web_api/db] `iptv_interfaces` + `logical_channels` 增 `fcc_server` 列与迁移；预览/抓取/定时抓取检测后落库（manual 不回写）
+- [x] 3. [web_api] M3U 导入从带 `?fcc=` 的组播源恢复频道级 fcc；不带 fcc 的导入不覆盖控制台手填值
+- [x] 4. [web_api] `/api/channels` 列表/详情 meta 暴露 `fcc_server`；PATCH meta 校验并重盖组播源 `?fcc=`
+- [x] 5. [console] 频道编辑框新增 FCC 字段（未加载完成时保存不误清空）；接口列表与抓取详情显示 FCC 及其来源
+- [x] 6. [docs] 开发参考 §FCC / §IPTV 接口 / 数据表同步
+- [ ] 7. [gate] sync→check→test→build 全绿；实机核验（181 频道带 fcc、抓取落库、编辑覆盖、导出）
+- [ ] 8. [ship] push + CI 双 job 绿
+
+## Review
+
+2026-12-12 03:54: fcc_server 全链路落地，web_api 124 单测通过；待门禁与实机。
+
+# IPTV 频道分组：CGTN 排央视之后 + 新增少儿分组（2026-12-12）
+
+## 背景
+
+用户要求（m01192）：CGTN 频道排到央视频道分组后面；新增少儿频道分组（抓取导入数据相关）。
+
+## 任务清单
+
+- [x] 1. [web_api] `auto_group` 增 KIDS 关键词 → `少儿`（少儿/卡通/动漫/儿童/亲子/动画，先于 CCTV 判定，CCTV-14少儿 归少儿）；CGTN → 央视
+- [x] 2. [web_api] `group_rank`：央视 0 / 卫视 1 / 少儿 2 / 广东本地 3 / 其他 4 / 4K 5；CGTN 无 `CCTV-N` 键自然排央视块末
+- [x] 3. [test] 排序用例补 CGTN/CGTN英语/卡酷少儿/CCTV-14少儿，124 passed
+- [ ] 4. [gate+ship] 与 FCC 同一提交门禁/实机/推送
