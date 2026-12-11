@@ -111,6 +111,9 @@ pub struct IptvInterface {
     pub eds_url: String,
     /// Optional egress interface for portal traffic (`pppoe-IPTV`, …).
     pub bind_interface: String,
+    /// Optional resolver for the portal hostnames (`ip` / `ip:port`); empty =
+    /// the router's own `/etc/resolv.conf`.
+    pub dns_server: String,
     pub created_at_ms: i64,
     pub updated_at_ms: i64,
     pub last_fetch_at_ms: Option<i64>,
@@ -165,6 +168,9 @@ impl IptvInterface {
             bind_interface: row
                 .try_get::<String, _>("bind_interface")
                 .unwrap_or_default(),
+            dns_server: row
+                .try_get::<String, _>("dns_server")
+                .unwrap_or_default(),
             created_at_ms: row.try_get("created_at_ms").map_err(|e| e.to_string())?,
             updated_at_ms: row.try_get("updated_at_ms").map_err(|e| e.to_string())?,
             last_fetch_at_ms: row.try_get("last_fetch_at_ms").map_err(|e| e.to_string())?,
@@ -205,6 +211,7 @@ impl IptvInterface {
             "stb_mac": self.stb_mac,
             "eds_url": self.eds_url,
             "bind_interface": self.bind_interface,
+            "dns_server": self.dns_server,
             "created_at_ms": self.created_at_ms,
             "updated_at_ms": self.updated_at_ms,
             "last_fetch_at_ms": self.last_fetch_at_ms,
@@ -244,6 +251,7 @@ pub struct InterfaceInput {
     pub stb_mac: Option<String>,
     pub eds_url: Option<String>,
     pub bind_interface: Option<String>,
+    pub dns_server: Option<String>,
 }
 
 /// Draft used to build a playlist before (or without) persisting it.
@@ -273,6 +281,7 @@ struct Draft {
     stb_mac: String,
     eds_url: String,
     bind_interface: String,
+    dns_server: String,
 }
 
 impl Draft {
@@ -312,6 +321,7 @@ impl Draft {
             stb_mac: input.stb_mac.clone().unwrap_or_default(),
             eds_url: input.eds_url.clone().unwrap_or_default(),
             bind_interface: input.bind_interface.clone().unwrap_or_default(),
+            dns_server: input.dns_server.clone().unwrap_or_default(),
         }
     }
 
@@ -345,6 +355,7 @@ impl Draft {
             stb_mac: m.stb_mac.clone(),
             eds_url: m.eds_url.clone(),
             bind_interface: m.bind_interface.clone(),
+            dns_server: m.dns_server.clone(),
         }
     }
 
@@ -357,6 +368,7 @@ impl Draft {
             password: self.password.clone(),
             stb_mac: self.stb_mac.trim().to_string(),
             bind_interface: self.bind_interface.trim().to_string(),
+            dns_server: self.dns_server.trim().to_string(),
             headers: self.headers.clone(),
             timeout_secs: self.timeout_secs.clamp(1, 300) as u64,
         }
@@ -399,6 +411,9 @@ impl Draft {
             {
                 return Err("url must start with http:// or https://".into());
             }
+        }
+        if !self.dns_server.trim().is_empty() {
+            super::portal_dns::parse_server(self.dns_server.trim())?;
         }
         if self.timeout_secs < 1 || self.timeout_secs > 300 {
             return Err("timeout_secs must be within 1..=300".into());
@@ -462,7 +477,7 @@ async fn insert_interface(db: &sqlx::SqlitePool, d: &Draft) -> Result<i64, Strin
             import_domain, tvg_id_field, group_rule, group_title, logo_template,
             catchup_template, fcc_server, label_template, fps_hd, fps_sd,
             replace_sources, auth_mode, account, password, stb_mac,
-            eds_url, bind_interface, created_at_ms, updated_at_ms,
+            eds_url, bind_interface, dns_server, created_at_ms, updated_at_ms,
             last_fetch_error, last_fetch_summary, last_fetch_channels)
          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '', '', 0)",
     )
@@ -490,6 +505,7 @@ async fn insert_interface(db: &sqlx::SqlitePool, d: &Draft) -> Result<i64, Strin
     .bind(&d.stb_mac)
     .bind(&d.eds_url)
     .bind(&d.bind_interface)
+    .bind(&d.dns_server)
     .bind(ts)
     .bind(ts)
     .execute(db)
@@ -506,7 +522,7 @@ async fn update_interface(db: &sqlx::SqlitePool, id: i64, d: &Draft) -> Result<(
            group_title = ?, logo_template = ?, catchup_template = ?, fcc_server = ?,
            label_template = ?, fps_hd = ?, fps_sd = ?, replace_sources = ?,
            auth_mode = ?, account = ?, password = ?, stb_mac = ?, eds_url = ?,
-           bind_interface = ?, updated_at_ms = ?
+           bind_interface = ?, dns_server = ?, updated_at_ms = ?
          WHERE id = ?",
     )
     .bind(d.name.trim())
@@ -532,6 +548,7 @@ async fn update_interface(db: &sqlx::SqlitePool, id: i64, d: &Draft) -> Result<(
     .bind(&d.stb_mac)
     .bind(&d.eds_url)
     .bind(&d.bind_interface)
+    .bind(&d.dns_server)
     .bind(now_ms())
     .bind(id)
     .execute(db)
@@ -770,6 +787,13 @@ fn build_client(d: &Draft) -> Result<reqwest::Client, String> {
     if !headers.is_empty() {
         builder = builder.default_headers(headers);
     }
+    if !d.dns_server.trim().is_empty() {
+        let resolver = std::sync::Arc::new(super::portal_dns::PortalDns::new(
+            d.dns_server.trim(),
+            d.bind_interface.trim(),
+        )?);
+        builder = builder.dns_resolver(resolver);
+    }
     builder.build().map_err(|e| e.to_string())
 }
 
@@ -842,7 +866,7 @@ async fn fetch_portal(d: &Draft) -> Result<(String, String, String), String> {
         .get(d.url.trim())
         .send()
         .await
-        .map_err(|e| format!("request failed: {}", e))?;
+        .map_err(|e| format!("request failed: {}", super::auth::describe_http_error(&e)))?;
     let status = resp.status();
     let content_type = resp
         .headers()
@@ -1581,6 +1605,9 @@ pub async fn update(
     if let Some(v) = input.bind_interface.as_ref() {
         merged.bind_interface = v.clone();
     }
+    if let Some(v) = input.dns_server.as_ref() {
+        merged.dns_server = v.clone();
+    }
     if let Err(e) = merged.validate() {
         return ApiResponse::<Value>::error_with_status(StatusCode::BAD_REQUEST, e).into_response();
     }
@@ -1696,6 +1723,7 @@ pub async fn auth_test(Json(input): Json<InterfaceInput>) -> impl IntoResponse {
             .into_response()
         }
         Err(e) => {
+            tracing::warn!("iptv interface auth-test failed: {}", e);
             ApiResponse::<Value>::error_with_status(StatusCode::BAD_REQUEST, e).into_response()
         }
     }
@@ -1725,6 +1753,9 @@ pub async fn fetch_one(
     let cap = match capture(&state, &draft).await {
         Ok(c) => c,
         Err(e) => {
+            // The console shows the error inline, but a failure that only ever
+            // lived in a 5-minute API response cannot be reconstructed later.
+            tracing::warn!("iptv interface {} ({}) capture failed: {}", id, model.name, e);
             let _ = update_fetch_result(&state.db, id, false, &e, "", 0).await;
             return ApiResponse::<Value>::error_with_status(StatusCode::BAD_REQUEST, e)
                 .into_response();
@@ -1888,6 +1919,7 @@ mod tests {
             stb_mac: String::new(),
             eds_url: String::new(),
             bind_interface: String::new(),
+            dns_server: String::new(),
             label_template: DEFAULT_LABEL_TEMPLATE.into(),
             fps_hd: 50,
             fps_sd: 25,

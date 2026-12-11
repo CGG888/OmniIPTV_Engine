@@ -753,7 +753,8 @@
             <b>运营商鉴权（推荐）</b>：填 IPTV 账号 / 密码 / 机顶盒 MAC，OmniIPTV 自动完成
             <code>EDS 跳转 → OAuth authorize → EncryToken → token 换会话 → getchannellistHWCTC.jsp</code>，
             拿回本账号的频道清单（组播 + 单播 + 回看参数），<b>不用手工找门户地址</b>。<br>
-            <b>直接抓取</b>：已有可访问的门户页地址（或带登录 Cookie 的页面）时，直连该地址取 <code>CTCSetConfig</code> 清单。
+            <b>直接抓取</b>：已有可访问的门户页地址（或带登录 Cookie 的页面）时，直连该地址取 <code>CTCSetConfig</code> 清单。<br>
+            取流失败报 <code>error sending request</code> 且日志显示域名解析失败时，在 <b>DNS 服务器</b> 里填运营商 DNS（如 <code>202.96.128.166</code>），避免路由器自身的 DNS 被其它服务改坏。
           </div>
           <div class="row" style="gap:8px;flex-wrap:wrap">
             <select id="iptvAuthMode" title="获取方式">
@@ -767,6 +768,7 @@
           <div class="row" style="gap:8px;flex-wrap:wrap;margin-top:8px">
             <input type="text" id="iptvEdsUrl" spellcheck="false" placeholder="EDS 地址（留空 = 广东电信默认 eds.iptv.gd.cn:8082）" style="width:400px;">
             <input type="text" id="iptvBindInterface" spellcheck="false" placeholder="绑定网卡（如 pppoe-IPTV，可空）" style="width:230px;">
+            <input type="text" id="iptvDnsServer" spellcheck="false" placeholder="DNS 服务器（如 202.96.128.166，可空）" style="width:260px;">
             <button id="iptvAuthTest" type="button" title="只跑鉴权链，确认账号/MAC/EDS 可用，不抓取、不入库">测试鉴权</button>
           </div>
           <div class="row" style="gap:8px;flex-wrap:wrap;margin-top:8px">

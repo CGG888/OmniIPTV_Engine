@@ -1,4 +1,4 @@
-<details>
+﻿<details>
 <summary>📂 OmniIPTV Engine — 连接状态观测页 (Connection Status Page)（已完成 · 点击展开）</summary>
 # OmniIPTV Engine — 连接状态观测页 (Connection Status Page)
 
@@ -4410,3 +4410,24 @@ RTSP、HTTP 三种链路。要求整表口径统一。
 ## Review
 
 2026-12-12 02:55: 频道页 rtsp 播放报「mse播放错误」已修。根因是 07_player.js::buildPlayUrl 的 rtsp 分支只做字符串替换、丢掉端口，引擎 rtsp_proxy 按要求 host:port 解析直接 400（前端显示成 MSE 错误）。改为去 scheme/userinfo、拆 authority 与 path/query、缺端口补 554、保留显式端口。实证：坏形态 400 application/json 89 B vs 修好形态 200 video/mp2t；.tmp/test-playurl.js 6 例通过。门禁全绿，干净包部署（md5 aa4b3a19…，pid 16502），线上 console.js 含新映射，验收通过自动推送。
+
+# 2026-12-12 IPTV 抓取失败根因定位与「可配 DNS / 错误链 / 失败日志」（IPTV-DNS）
+
+背景：用户贴出 IPTV 接口面板「上次失败 2026-12-12 03:05 · 请求 `http://eds.iptv.gd.cn:8082/EDS/jsp/AuthenticationURL?UserID=076944638117&Action=Login` 失败：error sending request for url (…)」。现场取证（路由器 192.168.88.254:2222）：`/etc/resolv.conf` 只剩 `nameserver 100.100.100.100`（Tailscale MagicDNS），公共 DNS 不解析运营商内网域名 → 引擎用系统解析器时失败；dnsmasq 与 EDS 链路本身正常（用 `202.96.128.166` 解析后 `auth-test`/`fetch` 实测 181 频道、0.7 s）。
+
+## 任务清单
+- [x] 1. [diagnose] 设备取证：resolv.conf / dnsmasq 上游 / tailscale status / 路由 / 引擎日志与库（`last_fetch_error`）
+- [x] 2. [engine] 新增 `web_api/src/portal_dns.rs`（最小 UDP DNS 客户端 + `reqwest::dns::Resolve`，A/AAAA/CNAME/TC/NXDOMAIN，UDP 走 `bind_interface`，6 单测）
+- [x] 3. [engine] `iptv_interfaces.dns_server`（DDL + 迁移）、`build_client`（eds/simple 两模式）挂 `dns_resolver`、校验 `ip[:port]`
+- [x] 4. [engine] `auth::describe_http_error` 展开 source 链 + DNS 措辞提示；`fetch_portal` 改用它；`fetch_one`/`auth_test` 失败 `tracing::warn!`
+- [x] 5. [console] 设置页「IPTV 接口」新增「DNS 服务器」输入框 + 说明（`index.html` / `11_iptv.js`）
+- [x] 6. [docs] `开发参考.md` §IPTV 接口补 `dns_server` 键；文档更新日志 / 任务台账 / 本清单
+- [x] 7. [gate] cargo check `omni_web_api` 通过 + `portal_dns` 6 单测通过；`cargo test --workspace` 全量
+- [x] 8. [deploy+verify] 出 x86_64 musl 包 → 部署路由器 → 反向验证：resolv.conf 仍坏、接口配 `dns_server=202.96.128.166` 后抓取 181 频道；不配则仍失败（错误里出现「域名解析失败」提示）
+- [ ] 9. [ship] commit → push → CI 两 job 全绿
+
+## Review
+
+2026-12-12 03:19: 根因 = 路由器 DNS 被 Tailscale 接管（`nameserver 100.100.100.100`），引擎侧补可配 DNS 与可诊断错误。代码/UI/文档已就绪，等待门禁与实机反向验证。
+2026-12-12 03:36: 门禁按 CI 口径（`cargo test --workspace --exclude omni_qos_engine -- --skip` 5 个 stale 用例）0 failed；omni_core_logic 那 5 个失败属既有 stale（干净 HEAD 同样失败、`ci.yml` 已 `--skip`，已登记）。amd64 musl 包 11,476,712 B（INTERP=0 NEEDED=0）部署 `/root/om`，pid 24060、8089 在听；接口 3 `dns_server=202.96.128.166`（IPTV PVC DHCP 下发值）→ `POST /api/iptv/interfaces/3/fetch` 返回 181 频道、`fcc_server=183.59.168.166:8027`；反向验证＝`223.5.5.5`（`pppoe-IPTV` 不可达）时错误直指 `dns 223.5.5.5:53 … 3s 内无应答`+域名解析失败提示；线上 `/console`、`console.js` 均含 `iptvDnsServer`。
+

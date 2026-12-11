@@ -427,6 +427,7 @@ pub async fn run_migrations(pool: &Pool<Sqlite>) -> Result<(), sqlx::Error> {
             stb_mac TEXT NOT NULL DEFAULT '',
             eds_url TEXT NOT NULL DEFAULT '',
             bind_interface TEXT NOT NULL DEFAULT '',
+            dns_server TEXT NOT NULL DEFAULT '',
             created_at_ms INTEGER NOT NULL DEFAULT 0,
             updated_at_ms INTEGER NOT NULL DEFAULT 0,
             last_fetch_at_ms INTEGER,
@@ -449,6 +450,10 @@ pub async fn run_migrations(pool: &Pool<Sqlite>) -> Result<(), sqlx::Error> {
         ("stb_mac", "TEXT NOT NULL DEFAULT ''"),
         ("eds_url", "TEXT NOT NULL DEFAULT ''"),
         ("bind_interface", "TEXT NOT NULL DEFAULT ''"),
+        // Portal hostname resolver: the router's own /etc/resolv.conf is owned by
+        // other daemons (dnsmasq / Tailscale / VPN) and a broken one fails the
+        // capture with an opaque "error sending request".
+        ("dns_server", "TEXT NOT NULL DEFAULT ''"),
         (
             "label_template",
             "TEXT NOT NULL DEFAULT '{mode}-{quality}-{fps}fps'",

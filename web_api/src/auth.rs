@@ -47,6 +47,11 @@ pub struct EdsAuthConfig {
     /// Linux egress interface for portal traffic (`pppoe-IPTV` when the portal is
     /// only reachable over the IPTV PVC); empty = default route.
     pub bind_interface: String,
+    /// Optional `dns_server` (`ip` or `ip:port`) used to resolve the portal
+    /// hostnames. Empty = the router's own resolver (`/etc/resolv.conf`), which
+    /// other daemons own and can leave pointing at an unreachable address — the
+    /// failure that produces the opaque `error sending request for url (…)`.
+    pub dns_server: String,
     /// Extra request headers, one `Name: value` per line.
     pub headers: String,
     pub timeout_secs: u64,
@@ -74,6 +79,17 @@ fn build_client(cfg: &EdsAuthConfig) -> Result<reqwest::Client, String> {
     #[cfg(any(target_os = "linux", target_os = "android", target_os = "fuchsia"))]
     if !cfg.bind_interface.trim().is_empty() {
         builder = builder.interface(cfg.bind_interface.trim());
+    }
+    // Resolve the portal hostnames through the interface's own resolver when one
+    // is configured: the router's `/etc/resolv.conf` belongs to other daemons
+    // (dnsmasq / Tailscale / VPN) and its breakage must not fail a capture that
+    // has a perfectly good ISP DNS available on the IPTV PVC.
+    if !cfg.dns_server.trim().is_empty() {
+        let resolver = std::sync::Arc::new(super::portal_dns::PortalDns::new(
+            cfg.dns_server.trim(),
+            cfg.bind_interface.trim(),
+        )?);
+        builder = builder.dns_resolver(resolver);
     }
     let mut headers = HeaderMap::new();
     for line in cfg.headers.lines() {
@@ -141,6 +157,50 @@ impl CookieJar {
     }
 }
 
+/// Human readable cause chain of a transport failure.
+///
+/// `reqwest::Error`'s own `Display` is only `error sending request for url (…)`,
+/// which is what the console used to show: it cannot tell a dead DNS resolver
+/// from a refused connection or a filtered route, so an operator has no lead.
+/// Walking `source()` surfaces the layer that actually failed
+/// (`dns error`, `failed to lookup address information`, `connection refused`,
+/// `timed out` …), and a DNS-shaped failure gets an explicit hint.
+pub(crate) fn describe_http_error(e: &reqwest::Error) -> String {
+    let mut chain: Vec<String> = Vec::new();
+    let mut cursor: Option<&(dyn std::error::Error + 'static)> = Some(e);
+    while let Some(err) = cursor {
+        let text = err.to_string();
+        if !text.is_empty() && !chain.iter().any(|seen| seen == &text) {
+            chain.push(text);
+        }
+        cursor = err.source();
+    }
+    let joined = chain.join(" ← ");
+    if is_dns_failure(&joined) {
+        return format!(
+            "{joined}（域名解析失败：本机 DNS 不可用或解析不了该域名，\n\
+             可在接口设置里填写 dns_server 指定运营商 DNS，例如 202.96.128.166）"
+        );
+    }
+    joined
+}
+
+/// Does this error chain look like a name-resolution failure?
+fn is_dns_failure(text: &str) -> bool {
+    let lower = text.to_ascii_lowercase();
+    [
+        "dns error",
+        "lookup address",
+        "name or service not known",
+        "temporary failure in name resolution",
+        "nodename nor servname",
+        "no addresses to connect to",
+        "failed to resolve",
+    ]
+    .iter()
+    .any(|needle| lower.contains(needle))
+}
+
 /// GET helper carrying the current cookies.
 async fn jar_get(
     client: &reqwest::Client,
@@ -157,7 +217,7 @@ async fn jar_get(
     }
     req.send()
         .await
-        .map_err(|e| format!("请求 {} 失败：{}", url, e))
+        .map_err(|e| format!("请求 {} 失败：{}", url, describe_http_error(&e)))
 }
 
 fn snippet(body: &str) -> String {
@@ -380,7 +440,7 @@ pub async fn fetch_channel_page(cfg: &EdsAuthConfig) -> Result<EdsChannelPage, S
     let response = request
         .send()
         .await
-        .map_err(|e| format!("请求频道列表页失败：{}", e))?;
+        .map_err(|e| format!("请求频道列表页失败：{}", describe_http_error(&e)))?;
     let status = response.status();
     let content_type = response
         .headers()
@@ -760,5 +820,19 @@ mod tests {
     fn json_extraction_handles_wrapping_object() {
         let body = r#"{"data":{"EncryToken":"ABC123"}}"#;
         assert_eq!(extract_json_str(body, "EncryToken").as_deref(), Some("ABC123"));
+    }
+
+    #[test]
+    fn dns_failure_detection_covers_platform_wording() {
+        // glibc wording (the router itself): resolver unreachable.
+        assert!(is_dns_failure(
+            "error sending request for url (http://eds.iptv.gd.cn:8082/…) \
+             ← dns error: failed to lookup address information: Name or service not known"
+        ));
+        assert!(is_dns_failure("Temporary failure in name resolution"));
+        assert!(is_dns_failure("No addresses to connect to"));
+        // Transport failures must not be reported as DNS.
+        assert!(!is_dns_failure("connection refused"));
+        assert!(!is_dns_failure("operation timed out"));
     }
 }

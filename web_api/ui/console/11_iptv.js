@@ -50,6 +50,7 @@
       stb_mac: blank(el("iptvStbMac").value),
       eds_url: blank(el("iptvEdsUrl").value),
       bind_interface: blank(el("iptvBindInterface").value),
+      dns_server: blank(el("iptvDnsServer").value),
       url: blank(el("iptvUrl").value),
       headers: el("iptvHeaders").value,
       encoding: el("iptvEncoding").value,
@@ -80,7 +81,7 @@
         ? "运营商鉴权模式下不需要门户地址"
         : "门户页地址（直接抓取时必填：http(s)://…）";
     }
-    ["iptvAccount", "iptvPassword", "iptvStbMac", "iptvEdsUrl", "iptvBindInterface"].forEach(function (id) {
+    ["iptvAccount", "iptvPassword", "iptvStbMac", "iptvEdsUrl", "iptvBindInterface", "iptvDnsServer"].forEach(function (id) {
       var n = el(id);
       if (n) n.style.opacity = eds ? "1" : "0.5";
     });
@@ -101,6 +102,7 @@
     el("iptvStbMac").value = it.stb_mac || "";
     el("iptvEdsUrl").value = it.eds_url || "";
     el("iptvBindInterface").value = it.bind_interface || "";
+    el("iptvDnsServer").value = it.dns_server || "";
     el("iptvUrl").value = it.url || "";
     el("iptvHeaders").value = it.headers || "";
     el("iptvEncoding").value = it.encoding || "auto";
