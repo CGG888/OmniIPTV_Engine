@@ -4568,8 +4568,9 @@ RTSP、HTTP 三种链路。要求整表口径统一。
 - [x] 4. [core_logic] `[timeshift.local_rolling] storage_path` 默认值 `/mnt/nvme_ssd/timeshift`→`/var/lib/omniiptv/timeshift`
 - [x] 5. [audit] 排查其余路径键：配置备份跟随配置文件目录、`/etc/config/system` 为系统时区读取，无其它硬编码数据目录
 - [x] 6. [verify] 实机迁移验证：DB md5 一致、135 logo、`/logos/` 200、`/api/channels` 正常、`--config-check` exit 0
-- [ ] 7. [gate] 门禁 + 验收 + 推送 + CI 全绿
+- [x] 7. [gate] 门禁 + 验收 + 推送 + CI 全绿
 
 ## Review
 
 2026-12-12 05:48: 实机迁移完成，`/var/lib/omniiptv`、`/var/log/omniiptv` 为 overlay 背书软链，DB md5 前后一致 `1a64cb00ce17e4b7218fdedd5203a603`，`--config-check` 无 unknown。
+2026-12-12 06:06: 门禁 5 阶段（sync/check/test/build amd64/build mipsel）全绿，验收 passed 并自动推送 `c90636a..a5d308c`（commit a5d308c）。
