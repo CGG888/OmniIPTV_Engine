@@ -485,6 +485,12 @@
       var uniPlayBadge = (uniByChannel[c.id] || []).length
         ? ' <span class="badge b-blue" title="单播 / 回看代理会话正在播放该频道">单播播放中</span>'
         : "";
+      // FCC badge: this channel's multicast sources carry the operator FCC
+      // server (`?fcc=<ip:port>`), so the player can fast-zap from the unicast
+      // burst instead of waiting for the next multicast I-frame.
+      var fccBadge = c.fcc_server
+        ? ' <span class="badge b-blue" title="FCC 服务器 ' + esc(c.fcc_server) + '：组播源带 ?fcc=，起播先走加速">FCC</span>'
+        : "";
       var isExpanded = !!expandedIds[c.id];
 
       var box = document.createElement("div");
@@ -505,6 +511,7 @@
         epgBadges +
         cbBadge +
         catchupBadge +
+        fccBadge +
         uniPlayBadge +
         "</div>" +
         '<div class="chan-meta"><span class="id">#' + (c.id != null ? c.id : "-") + " · " + srcs.length + " 个源</span></div>" +
