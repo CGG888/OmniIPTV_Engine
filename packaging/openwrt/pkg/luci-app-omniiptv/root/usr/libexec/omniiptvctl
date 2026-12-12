@@ -130,7 +130,10 @@ http_get() { # http_get <url> <out> [<accept>]
 	fi
 	chmod 600 "$_cfg" 2>/dev/null || true
 	if command -v curl >/dev/null 2>&1; then
-		curl -fsSL --connect-timeout 10 -K "$_cfg" "$_url" -o "$_out"
+		# HTTP/2 resets (curl 92 PROTOCOL_ERROR) are common on the routers we
+		# target; HTTP/1.1 plus retries gets the asset through a flaky link.
+		curl -fsSL --http1.1 --connect-timeout 10 --retry 3 --retry-delay 2 \
+			--retry-all-errors -K "$_cfg" "$_url" -o "$_out"
 	elif command -v wget >/dev/null 2>&1; then
 		[ -z "$TOKEN" ] || { echo "error=private repo needs curl (wget cannot carry the token)" >&2; return 1; }
 		wget -q -O "$_out" "$_url"
