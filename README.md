@@ -108,7 +108,41 @@ cp config.toml.example config.toml
 
 ## 部署
 
-### OpenWrt（预编译包）
+### OpenWrt 一键安装（推荐）
+
+安装脚本**放在仓库里**：[`packaging/openwrt/install.sh`](packaging/openwrt/install.sh)。它是唯一真源——不作为 Release 资产，也不由 Actions 生成，所以一次失败的发版不会留下过期脚本。脚本会自己判断包管理器（`opkg` / `apk`）、设备架构与是否需要 LuCI，下载后按 `sha256sums.txt` 校验，装包、迁移配置并拉起服务。
+
+**仓库公开后（公网一行命令）**
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/CGG888/OmniIPTV_Engine/main/packaging/openwrt/install.sh \
+  -o /tmp/omniiptv-install.sh && sh /tmp/omniiptv-install.sh
+```
+
+**私有仓库（当前状态）**：取脚本和控制台升级都需要一个带 `repo` 读权限的 PAT，且只走请求头：
+
+```sh
+export OMNI_TOKEN=<your-pat>
+curl -fsSL -H "Authorization: Bearer $OMNI_TOKEN" -H "Accept: application/vnd.github.raw" \
+  "https://api.github.com/repos/CGG888/OmniIPTV_Engine/contents/packaging/openwrt/install.sh?ref=main" \
+  -o /tmp/omniiptv-install.sh
+sh /tmp/omniiptv-install.sh            # 装最新版（engine + LuCI）
+```
+
+**路由器连不上 GitHub（国内线路最稳）**：在任一台机器上把 Release 资产（`*.ipk`/`*.apk` 与 `sha256sums.txt`）放进一个目录，起个 HTTP 服务，让路由器从镜像装：
+
+```sh
+# 那台机器
+python3 -m http.server 8099
+# 路由器（脚本已按上面取到 /tmp）
+sh /tmp/omniiptv-install.sh -b http://<那台机器>:8099 -v 0.1.6
+```
+
+常用参数：`--no-luci`（只装引擎）、`-v <版本>`（锁定版本）、`--check`（只列出会装哪些资产）、`--allow-unverified`（清单缺 sha256 时放行）。
+
+装好之后，LuCI 的「服务 → OmniIPTV」可以直接检查更新并升级：API 依次尝试**直连 → `ghfast.top` → `gh-proxy.com` → `ghproxy.com`**；私有仓库把带 `repo` 权限的 PAT 写进 `/etc/omniiptv/update.token`（`chmod 600`），否则匿名请求会 404。升级会校验 Release 资产的 sha256 `digest`，再替换二进制、迁移配置并重启服务。
+
+### OpenWrt 手动安装
 
 产物是 musl 静态二进制，解压即用，配置在 `/etc/omniiptv/config.toml`：
 
@@ -118,31 +152,7 @@ tar -C / -xzf omniiptv-engine-<版本>-openwrt-<架构>.tar.gz
 /etc/init.d/omniiptv-engine start
 ```
 
-更省事的一键安装（自动挑 `.ipk`/`.apk`、校验 sha256、迁移配置、拉起服务）：
-
-```sh
-sh packaging/openwrt/install.sh -v <版本>
-```
-
-安装脚本**就是仓库里的 `packaging/openwrt/install.sh`**，不由发版流水线生成（发版失败也不会留下旧脚本）：
-
-- 设备能直连 GitHub：`sh install.sh -v 0.1.5`；本仓库是私有的，脚本会提示用 `OMNI_TOKEN=<有 repo 权限的 PAT>` 传令牌（令牌只作为请求头，不进命令行参数、不落盘）。
-- 设备连不上 GitHub：在任一机器上把 Release 资产（`*.ipk`/`*.apk` 与 `sha256sums.txt`）放进一个目录，`python3 -m http.server 8099`，设备执行 `sh install.sh -b http://<那台机器>:8099 -v 0.1.5`。
-
-装好之后，LuCI 的「服务 → OmniIPTV」页面能直接检查更新并升级：API 依次尝试**直连 →
-`ghfast.top` → `gh-proxy.com` → `ghproxy.com`**；私有仓库要把带 `repo` 权限的 PAT 写进
-`/etc/omniiptv/update.token`（`chmod 600`），否则匿名请求会 404。升级会校验 Release 资产里的
-sha256 `digest`，再替换二进制、迁移配置并重启服务。
-
-### OpenWrt（预编译包）
-
-产物是 musl 静态二进制，解压即用，配置在 `/etc/omniiptv/config.toml`：
-
-```sh
-tar -C / -xzf omniiptv-engine-<版本>-openwrt-<架构>.tar.gz
-/etc/init.d/omniiptv-engine enable
-/etc/init.d/omniiptv-engine start
-```
+也可以用包管理器装 `.ipk`（opkg）或 `.apk`（apk-tools 3，OpenWrt 25.12+），版本号与 Release 一致。
 
 - 预编译包由 GitHub Actions 输出，见 [Releases](https://github.com/CGG888/OmniIPTV_Engine/releases)；
   `release.yml` 的 `ALL_TARGETS` 覆盖 `amd64 / x86_32 / arm64 / armv7 / armv6 / armv5`（MIPS 24kec 由独立 job 出包），

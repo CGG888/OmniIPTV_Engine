@@ -1086,16 +1086,26 @@ jobs:
                 curl -fsS -X DELETE "${AUTH[@]}" "$API/releases/assets/$ID" < /dev/null
               done
 
-          # 3) 生成发布说明，然后 PATCH draft=false —— 这一步之后 Release 才对外可见
-          curl -fsS -X POST "${AUTH[@]}" -H "Content-Type: application/json" \
-            --data-binary "{\"tag_name\":\"$TAG\",\"target_commitish\":\"$SHA\"}" \
-            "$API/releases/generate-notes" -o notes.json
-          python3 - <<'PY'
-          import json
-          n = json.load(open("notes.json"))
-          json.dump({"draft": False, "name": n.get("name") or "", "body": n.get("body") or ""},
-                    open("patch.json", "w"))
+          # 3) 发布说明来自仓库里的 CHANGELOG.md（tools/release-notes.py 渲染），
+          #    这样版本说明与代码同源、可 review，也不需要在 GitHub UI 里手填。
+          #    该 tag 在 CHANGELOG 里没有段落时，才退回 GitHub 自动生成的 notes。
+          if python3 tools/release-notes.py "$TAG" > body.md 2>/dev/null && [ -s body.md ]; then
+            echo "release notes: CHANGELOG.md"
+          else
+            echo "release notes: no CHANGELOG section for $TAG, using generated notes"
+            curl -fsS -X POST "${AUTH[@]}" -H "Content-Type: application/json" \
+              --data-binary "{\"tag_name\":\"$TAG\",\"target_commitish\":\"$SHA\"}" \
+              "$API/releases/generate-notes" -o notes.json
+            python3 -c 'import json;print(json.load(open("notes.json")).get("body",""))' > body.md
+          fi
+          python3 - "$TAG" <<'PY'
+          import json, sys
+          tag = sys.argv[1]
+          body = open("body.md", encoding="utf-8").read()
+          json.dump({"draft": False, "name": "OmniIPTV Engine " + tag, "body": body},
+                    open("patch.json", "w"), ensure_ascii=False)
           PY
+          # 4) PATCH draft=false —— 这一步之后 Release 才对外可见
           curl -fsS -X PATCH "${AUTH[@]}" -H "Content-Type: application/json" \
             --data-binary @patch.json "$API/releases/$RELEASE_ID" \
             -o /dev/null -w 'publish -> HTTP %{http_code}\n'

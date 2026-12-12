@@ -2,24 +2,41 @@
 # ===========================================================================
 # OmniIPTV Engine — one-shot installer for OpenWrt (opkg *and* apk-tools 3)
 #
-#   wget -qO- https://github.com/CGG888/OmniIPTV_Engine/releases/latest/download/install.sh | sh
+# The script lives in the repository, not in the release assets:
 #
-# or, when the file is already on the router:
+#   packaging/openwrt/install.sh
+#
+# Public repository:
+#
+#   curl -fsSL https://raw.githubusercontent.com/CGG888/OmniIPTV_Engine/main/packaging/openwrt/install.sh \\
+#     -o /tmp/omniiptv-install.sh && sh /tmp/omniiptv-install.sh
+#
+# Private repository (the current state): fetch it through the contents API,
+# then install. The token only travels in a request header.
+#
+#   OMNI_TOKEN=<pat> curl -fsSL \
+#     -H "Authorization: Bearer $OMNI_TOKEN" \
+#     -H "Accept: application/vnd.github.raw" \\
+#     "https://api.github.com/repos/CGG888/OmniIPTV_Engine/contents/packaging/openwrt/install.sh?ref=main" \\
+#     -o /tmp/omniiptv-install.sh
+#   OMNI_TOKEN=<pat> sh /tmp/omniiptv-install.sh
+#
+# Already on the router:
 #
 #   sh install.sh              # engine + LuCI shell, latest release
 #   sh install.sh --no-luci    # engine only
-#   sh install.sh -v 0.1.5     # pin a release
+#   sh install.sh -v 0.1.6     # pin a release
 #   sh install.sh --check      # print the assets it would install, then stop
 #
 # Private repository or a mirror. A private repo answers 404 to anonymous
 # requests and GitHub only streams its assets through the release API, so a
 # token switches the download path to `<api>/releases/assets/<id>`:
 #
-#   OMNI_TOKEN=<pat> sh install.sh -v 0.1.5   # token for a private repo
-#   sh install.sh -b <url> -v 0.1.5           # mirror holding /sha256sums.txt, assets
+#   OMNI_TOKEN=<pat> sh install.sh -v 0.1.6   # token for a private repo
+#   sh install.sh -b <url> -v 0.1.6           # mirror holding /sha256sums.txt, assets
 #
 # Packages (preferred) are selected by the running system:
-#   package manager   apk (OpenWrt 25.12+) / opkg (≤ 24.10, iStoreOS)
+#   package manager   apk (OpenWrt 25.12+) / opkg (<= 24.10, iStoreOS)
 #   arch              /etc/openwrt_release DISTRIB_ARCH
 #   asset             omniiptv-engine_<VER>_<arch>.apk|.ipk (+ luci-app-omniiptv all)
 # When no package exists for the device arch it falls back to the portable
@@ -48,7 +65,20 @@ API_MODE=0
 REL_JSON=""
 ACCEPT=""
 
-usage() { sed -n '2,33p' "$0" | sed 's/^# \{0,1\}//'; exit "${1:-0}"; }
+usage() {
+	cat <<'USAGE'
+OmniIPTV Engine installer
+
+usage: sh install.sh [options]
+  -v, --version <ver>   release to install (default: latest)
+      --no-luci         install the engine package only
+      --check           list the assets for this device, install nothing
+  -b, --base <url>      read assets from a mirror instead of GitHub
+      --allow-unverified  accept a download without a sha256 entry
+  -h, --help            this help
+USAGE
+	exit "${1:-0}"
+}
 
 say()  { printf '%s\n' "$*"; }
 warn() { printf 'warning: %s\n' "$*" >&2; }
