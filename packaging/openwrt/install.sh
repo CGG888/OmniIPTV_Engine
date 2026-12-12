@@ -8,7 +8,7 @@
 #
 #   sh install.sh              # engine + LuCI shell, latest release
 #   sh install.sh --no-luci    # engine only
-#   sh install.sh -v 0.1.4     # pin a release
+#   sh install.sh -v 0.1.5     # pin a release
 #   sh install.sh --check      # print the assets it would install, then stop
 #
 # Packages (preferred) are selected by the running system:

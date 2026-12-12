@@ -45,7 +45,7 @@ SHA="${OMNI_BUILD_COMMIT:-}"
 if [ -z "$SHA" ]; then
   SHA=$(git rev-parse --short HEAD 2>/dev/null | tr -d '\r' || true)
 fi
-VER="${VER:-0.1.4}-local-${SHA:-dev}"
+VER="${VER:-0.1.5}-local-${SHA:-dev}"
 
 PACKED=""
 if [ -f "$ROOT/packaging/openwrt/package-static.sh" ]; then
