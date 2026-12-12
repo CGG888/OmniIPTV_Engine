@@ -1,53 +1,77 @@
-﻿# ---------------------------------------------------------------------------
-# OmniIPTV Engine 鈥?OpenWrt 浜ゅ弶缂栬瘧 / 鍙戝竷
+# ---------------------------------------------------------------------------
+# OmniIPTV Engine — OpenWrt 交叉编译 / 发布
 #
-# 鐩爣锛氭妸 Rust workspace 浜ゅ弶缂栬瘧鎴?OpenWrt (musl libc) 鍙繍琛岀殑
-#       闈欐€佷簩杩涘埗锛屽苟鎵撳寘鎴?tar.gz銆?#
-# 瑙﹀彂鏂瑰紡锛?026-09-12 璧凤細**鍙湁鍙戠増鎵嶈繍琛?*锛夛細
-#   - push `v*` tag  锛氬彂鐗堛€傜洿鎺ヤ氦鍙夌紪璇戝苟鍒涘缓 GitHub Release
-#                     锛?026-09-18 璧?*涓嶅湪鍙戠増閾捐矾閲岃窇 CI 闂ㄧ**锛氬師 `gate` job
-#                       澶嶇敤 ci.yml 鐨?cargo check + cargo test锛屽凡鎸夌敤鎴疯姹傜Щ闄わ紱
-#                       缂栬瘧闂ㄧ鏀圭敱鏈湴 WSL 浠ｇ悊璐熻矗锛岃 AGENTS 搂0.1/搂6/搂7锛夛紱
-#   - workflow_dispatch锛堟墜鍔ㄥ彂鐗堬級锛氬悓涓婏紝鍙€夋灦鏋勭粍鍚堛€?#   - push main / PR锛?*涓嶅啀瑙﹀彂**锛堢渷 Actions 棰濆害锛夈€傛棩甯哥紪璇戦棬绂佺敱鏈湴
-#     WSL 浠ｇ悊璐熻矗锛歚node tools/dsh-wsl-agent/agent/wsl-agent.mjs 鈥?--auto`锛堣 AGENTS 搂0.1/搂7锛夈€?#
-# 鎶€鏈柟妗堬細cargo-zigbuild (zig 浣滀负浜ゅ弶閾炬帴鍣? + rustup musl 鐩爣锛?#   浜х墿涓虹函闈欐€佷簩杩涘埗锛坰tatically linked锛夛紝OpenWrt 涓婃棤闇€浠讳綍渚濊禆銆?#
-# 鍙戝竷浜х墿閫氶亾锛?026-10-03 閲嶅啓锛夛細**涓嶅啀渚濊禆 Actions artifact 瀛樺偍**
-#   run 36146951550锛坴0.1.4 涔嬪悗鐨勬墜鍔?dispatch锛変笁涓?job 鍚屾椂澶辫触浜?#   `Failed to CreateArtifact: Artifact storage quota has been hit`锛氱鏈夊簱鍏嶈垂棰濆害
-#   鍙湁 500 MB锛岃€屼粨搴撻噷宸插爢浜?268 涓?artifact / 1064.9 MiB锛堟棫鍖呴粯璁や繚鐣?90 澶╋級
-#   鈬?`actions/upload-artifact` 澶辫触 鈬?build job 鍙樼孩 鈬?release job 琚?skip
-#   鈬?**tag 鍙戠増姘歌繙鍙戜笉鍑哄幓**锛堢紪璇戝叾瀹炴棭灏辨垚鍔熶簡锛夈€?#   鐜板湪锛歳esolve 鍏堝缓濂?draft release 鈫?鍚?build job 鎶?tar.gz 鐩存帴 POST 鎴?#   **Release 璧勪骇**锛圧elease 璧勪骇涓嶅崰 Actions 瀛樺偍閰嶉锛夆啋 release job 姹囨€绘牎楠屽拰骞?#   PATCH 鍙戝竷銆俛rtifact 鍙暀涓€浠?`retention-days: 1` 鐨勮皟璇曞壇鏈紝涓斿け璐ヤ笉鍐嶅奖鍝嶇粨璁恒€?#
-# Runner锛?026-10-03 璧凤級锛氬叏閮?job 璺?**GitHub 瀹樻柟鎵樼 runner**锛坄ubuntu-latest`锛夈€?#   鍦ㄦ涔嬪墠璺戠殑鏄嚜鎵樼 `debian-170`锛堟爣绛?self-hosted, linux, x64, omni-170锛夈€?#   鎹㈠洖瀹樻柟 runner 鐨勪笁涓疄闄呭奖鍝嶏細
-#   - **job 涔嬮棿鐪熸骞惰**锛坆uild 鐭╅樀 / build-mipsel / bloat 鍚勫崰涓€鍙?VM锛夛紝
-#     resolve 鈫?build 鈫?release 鐨勬€诲閽熸椂闂存瘮鍗曞彴鑷墭绠′覆琛屾椂鐭紱
-#   - 姣忓彴 VM 閮芥槸鍏ㄦ柊鐨勶細涓嶅啀鏈?debian-170 涓婇瑁呯殑 musl 宸ュ叿閾句笌 OpenWrt SDK 缂撳瓨 鈥斺€?#     bloat 鐨?`x86_64-linux-musl-gcc` 璧?apt 鍏滃簳锛堟墭绠?runner 鏈夊厤瀵?sudo锛夛紝
-#     mipsel 鐨?OpenWrt SDK 姣忔杩愯閲嶆柊涓嬭浇锛堥暅鍍忛『搴忓凡鏀规垚瀹樻柟婧愪紭鍏堬級锛?#   - 缃戠粶鏄?Azure 鍑哄彛锛氱洿杩?github.com / static.rust-lang.org / downloads.openwrt.org锛?#     鎵€浠ュ師鍏堜负鑷墭绠″姞鐨?**LAN 闀滃儚 checkout** 涓?**rsproxy 闀滃儚**閮藉凡绉婚櫎銆?#
-# 涓轰粈涔堟病鏈?mips/mipsel/mips64锛?#   Rust stable 宸蹭笉鍐嶄负 MIPS 鐩爣鍒嗗彂棰勭紪璇?std锛坮ustup target add
-#   宸蹭笉鎻愪緵锛夛紝闇€瑕佽繖浜涜€佹灦鏋勬椂璇锋敼鐢?OpenWrt SDK + packaging/openwrt/
-#   Makefile 鍦ㄦ簮鐮佹爲鍐呯紪璇戯紙瑙?README锛夈€?#
-# 鏋舵瀯闆嗭紙stable Rust 鍧囨湁 musl std 棰勭紪璇戯級锛?#   amd64  x86_64-unknown-linux-musl        OpenWrt x86/64
-#   x86_32 i686-unknown-linux-musl          OpenWrt x86 (32 浣?
+# 目标：把 Rust workspace 交叉编译成 OpenWrt (musl libc) 可运行的
+#       静态二进制，并打包成 tar.gz。
+#
+# 触发方式（2026-09-12 起：**只有发版才运行**）：
+#   - push `v*` tag  ：发版。直接交叉编译并创建 GitHub Release
+#                     （2026-09-18 起**不在发版链路里跑 CI 门禁**：原 `gate` job
+#                       复用 ci.yml 的 cargo check + cargo test，已按用户要求移除；
+#                       编译门禁改由本地 WSL 代理负责，见 AGENTS §0.1/§6/§7）；
+#   - workflow_dispatch（手动发版）：同上，可选架构组合。
+#   - push main / PR：**不再触发**（省 Actions 额度）。日常编译门禁由本地
+#     WSL 代理负责：`node tools/dsh-wsl-agent/agent/wsl-agent.mjs … --auto`（见 AGENTS §0.1/§7）。
+#
+# 技术方案：cargo-zigbuild (zig 作为交叉链接器) + rustup musl 目标，
+#   产物为纯静态二进制（statically linked），OpenWrt 上无需任何依赖。
+#
+# 发布产物通道（2026-10-03 重写）：**不再依赖 Actions artifact 存储**
+#   run 36146951550（v0.1.4 之后的手动 dispatch）三个 job 同时失败于
+#   `Failed to CreateArtifact: Artifact storage quota has been hit`：私有库免费额度
+#   只有 500 MB，而仓库里已堆了 268 个 artifact / 1064.9 MiB（旧包默认保留 90 天）
+#   ⇒ `actions/upload-artifact` 失败 ⇒ build job 变红 ⇒ release job 被 skip
+#   ⇒ **tag 发版永远发不出去**（编译其实早就成功了）。
+#   现在：resolve 先建好 draft release → 各 build job 把 tar.gz 直接 POST 成
+#   **Release 资产**（Release 资产不占 Actions 存储配额）→ release job 汇总校验和并
+#   PATCH 发布。artifact 只留一份 `retention-days: 1` 的调试副本，且失败不再影响结论。
+#
+# Runner（2026-10-03 起）：全部 job 跑 **GitHub 官方托管 runner**（`ubuntu-latest`）。
+#   在此之前跑的是自托管 `debian-170`（标签 self-hosted, linux, x64, omni-170）。
+#   换回官方 runner 的三个实际影响：
+#   - **job 之间真正并行**（build 矩阵 / build-mipsel / bloat 各占一台 VM），
+#     resolve → build → release 的总墙钟时间比单台自托管串行时短；
+#   - 每台 VM 都是全新的：不再有 debian-170 上预装的 musl 工具链与 OpenWrt SDK 缓存 ——
+#     bloat 的 `x86_64-linux-musl-gcc` 走 apt 兜底（托管 runner 有免密 sudo），
+#     mipsel 的 OpenWrt SDK 每次运行重新下载（镜像顺序已改成官方源优先）；
+#   - 网络是 Azure 出口：直连 github.com / static.rust-lang.org / downloads.openwrt.org，
+#     所以原先为自托管加的 **LAN 镜像 checkout** 与 **rsproxy 镜像**都已移除。
+#
+# 为什么没有 mips/mipsel/mips64：
+#   Rust stable 已不再为 MIPS 目标分发预编译 std（rustup target add
+#   已不提供），需要这些老架构时请改用 OpenWrt SDK + packaging/openwrt/
+#   Makefile 在源码树内编译（见 README）。
+#
+# 架构集（stable Rust 均有 musl std 预编译）：
+#   amd64  x86_64-unknown-linux-musl        OpenWrt x86/64
+#   x86_32 i686-unknown-linux-musl          OpenWrt x86 (32 位)
 #   arm64  aarch64-unknown-linux-musl       OpenWrt aarch64 (ARMv8)
-#   armv7  armv7-unknown-linux-musleabihf   ARMv7 纭诞鐐?(cortex-a7/a9/a15)
-#   armv6  arm-unknown-linux-musleabihf     ARMv6 纭诞鐐?(鑰佹 ARM)
-#   armv5  armv5te-unknown-linux-musleabi   ARMv5 杞诞鐐?(鏈€鑰佹)
+#   armv7  armv7-unknown-linux-musleabihf   ARMv7 硬浮点 (cortex-a7/a9/a15)
+#   armv6  arm-unknown-linux-musleabihf     ARMv6 硬浮点 (老款 ARM)
+#   armv5  armv5te-unknown-linux-musleabi   ARMv5 软浮点 (最老款)
 # ---------------------------------------------------------------------------
 name: Build OpenWrt Binaries
 
 on:
-  # 鍙湁鍙戠増鎵嶈繍琛岋細鎵撶増鏈?tag锛坴0.1.4 / v0.2.0 鈥︼級
-  # 娉細tag 鏄?*鏄惧紡鍙戠増鍔ㄤ綔**锛屾墍浠ヨ繖閲?*鏁呮剰涓嶅姞 paths-ignore** 鈥斺€?鏃犺 tag 鎸囧悜鐨勬彁浜ゆ敼浜嗕粈涔?  # 锛堝摢鎬曞彧鍔?tools/ 鎴栧彧鍔ㄦ枃妗ｏ級锛屽彂鐗堥兘搴斿綋鑳戒粠璇?tag 鍘熸牱閲嶅缓浜х墿銆?  # 鏃ュ父"鏀瑰姩绫诲瀷 鈫?瑕佷笉瑕侀棬绂?鍑哄寘/瀹炰綋鏈洪獙鏀?鐨勫垎绾у彧鍦ㄦ湰鍦扮敓鏁堬紙AGENTS 搂6锛夈€?  push:
+  # 只有发版才运行：打版本 tag（v0.1.4 / v0.2.0 …）
+  # 注：tag 是**显式发版动作**，所以这里**故意不加 paths-ignore** —— 无论 tag 指向的提交改了什么
+  # （哪怕只动 tools/ 或只动文档），发版都应当能从该 tag 原样重建产物。
+  # 日常"改动类型 → 要不要门禁/出包/实体机验收"的分级只在本地生效（AGENTS §6）。
+  push:
     tags: ['v*']
-  # 鎵嬪姩鍙戠増锛堝彲閫夋灦鏋勭粍鍚堬級
+  # 手动发版（可选架构组合）
   workflow_dispatch:
     inputs:
       profile:
-        description: '鏋舵瀯缁勫悎锛坱ag 鍙戠増榛樿 core锛涘寘绠＄悊鍣ㄤ骇鐗╄ packaging/openwrt/install.sh锛?
+        description: '架构组合（tag 发版默认 core；包管理器产物见 packaging/openwrt/install.sh）'
         type: choice
         required: true
         default: core
         options:
           - amd64    # x86_64 only (fastest smoke build)
-          - core     # amd64 + x86_32 + arm64 + armv7锛坱ag 鍙戠増榛樿锛?          - full     # core + armv6 + armv5锛堣€佽澶囷紝鍙湁 tar.gz锛?          - ci       # amd64 + arm64 + armv7
+          - core     # amd64 + x86_32 + arm64 + armv7（tag 发版默认）
+          - full     # core + armv6 + armv5（老设备，只有 tar.gz）
+          - ci       # amd64 + arm64 + armv7
 
 permissions:
   contents: write
@@ -59,7 +83,10 @@ concurrency:
 env:
   CARGO_TERM_COLOR: always
   RUST_BACKTRACE: '1'
-  # 2026-10-03锛氬畼鏂规墭绠?runner 鍒?static.rust-lang.org 閫氱晠锛屽師鍏堜负鑷墭绠″姞鐨?  # rsproxy 闀滃儚锛圧USTUP_DIST_SERVER / RUSTUP_UPDATE_ROOT锛夊凡绉婚櫎 鈥斺€?璧板畼鏂规簮锛?  # 灏戜竴涓涓夋柟渚濊禆鐐癸紝涔熼伩鍏嶆墭绠?runner 涓婄粫閬撳浗鍐呴暅鍍忓弽鑰屾洿鎱€?
+  # 2026-10-03：官方托管 runner 到 static.rust-lang.org 通畅，原先为自托管加的
+  # rsproxy 镜像（RUSTUP_DIST_SERVER / RUSTUP_UPDATE_ROOT）已移除 —— 走官方源，
+  # 少一个第三方依赖点，也避免托管 runner 上绕道国内镜像反而更慢。
+
   # Binary size budget in bytes. The gate below fails the run when exceeded.
   # Baseline measured 2026-09-10 (commit 96ee5c9e): 10,748,456 B = 10.251 MiB.
   # Observed growth rate: ~+178 KB/day, in feature-batch steps.
@@ -71,7 +98,7 @@ env:
 
 jobs:
   # -------------------------------------------------------------------------
-  # resolve锛氬喅瀹氳鏋勫缓鍝簺鐩爣銆佺増鏈彿銆佷互鍙婃湰娆℃槸鍚﹂渶瑕佸彂甯?Release
+  # resolve：决定要构建哪些目标、版本号、以及本次是否需要发布 Release
   # -------------------------------------------------------------------------
   resolve:
     name: Resolve matrix
@@ -82,15 +109,18 @@ jobs:
       release: ${{ steps.select.outputs.release }}
       release_id: ${{ steps.draft.outputs.release_id }}
     steps:
-      # 鑷姤瀹堕棬锛堜笌 ci.yml 鍚屼竴椋庢牸锛夛細鎵樼 runner 姣忔閮芥槸鍏ㄦ柊涓€鍙?VM锛?      # 杩欎竴灞忚兘鐪嬪嚭钀藉埌浠€涔堥暅鍍忋€佸伐鍏烽摼鏄惁灏辩华锛屽嚭闂鏃朵笉鐢ㄩ潬鐚溿€?      - name: Runner identity
+      # 自报家门（与 ci.yml 同一风格）：托管 runner 每次都是全新一台 VM，
+      # 这一屏能看出落到什么镜像、工具链是否就绪，出问题时不用靠猜。
+      - name: Runner identity
         run: |
           echo "runner name : ${RUNNER_NAME:-?}"
           echo "host        : $(hostname) / $(nproc) cores"
           echo "os          : $(grep -h PRETTY_NAME /etc/os-release 2>/dev/null | cut -d= -f2- | tr -d '"')"
           echo "install dir : $(dirname "$(dirname "$RUNNER_WORKSPACE")")"
-          # 宸ュ叿閾剧洰褰曞繀椤绘樉寮忚繘 PATH锛歚run:` 姝ラ榛樿 PATH 閲屾病鏈?~/.cargo/bin
-          # 锛堝畠鏄湪鍚庨潰鐨勫伐鍏烽摼姝ラ閲屾墠缁?$GITHUB_PATH 娉ㄥ叆鐨勶級锛屽惁鍒欒繖閲岀殑
-          # "rustc: MISSING" 鍙槸 PATH 鍋囪薄锛屼細琚璇绘垚"杩欏彴娌¤ Rust"銆?          export PATH="$HOME/.cargo/bin:$PATH"
+          # 工具链目录必须显式进 PATH：`run:` 步骤默认 PATH 里没有 ~/.cargo/bin
+          # （它是在后面的工具链步骤里才经 $GITHUB_PATH 注入的），否则这里的
+          # "rustc: MISSING" 只是 PATH 假象，会被误读成"这台没装 Rust"。
+          export PATH="$HOME/.cargo/bin:$PATH"
           for t in rustc cargo rustup zig; do
             printf '%-11s ' "$t:"
             if command -v "$t" >/dev/null 2>&1; then "$t" --version 2>/dev/null | head -n1; else echo MISSING; fi
@@ -101,11 +131,15 @@ jobs:
           echo "musl shim   : $(command -v x86_64-linux-musl-gcc || echo MISSING)"
           echo "sdk cache   : $(ls -d "$RUNNER_TOOL_CACHE"/openwrt-sdk/*/ 2>/dev/null | head -n1 || echo MISSING)"
 
-      # 2026-10-03锛氭湰 job 鏀圭敤 GitHub 瀹樻柟鎵樼 runner锛坲buntu-latest锛夈€傚畼鏂?runner
-      # 鐩磋繛 github.com锛岃嚜鎵樼鏃朵唬閭ｅ銆孡AN Gitea 闀滃儚 鈫?LAN archive 鈫?API tarball 鈫?      # github git銆嶅洓绾у厹搴曪紙git.mtoo.vip 鍦ㄦ墭绠?runner 涓婁笉鍙揪锛変笉鍐嶉渶瑕併€?      - name: Checkout
+      # 2026-10-03：本 job 改用 GitHub 官方托管 runner（ubuntu-latest）。官方 runner
+      # 直连 github.com，自托管时代那套「LAN Gitea 镜像 → LAN archive → API tarball →
+      # github git」四级兜底（git.mtoo.vip 在托管 runner 上不可达）不再需要。
+      - name: Checkout
         uses: actions/checkout@v4
 
-      # 鐗堟湰涓诧紙`<pkg>-g<sha>`锛変笌浜х墿鍛藉悕閮借杩欎釜 sha銆傛墭绠?runner 涓婃湁 .git锛?      # 浣嗕粛鏄惧紡瀵煎嚭锛屼繚鎸佷笅娓革紙Select targets / 鐗堟湰涓诧級閫愬瓧涓嶅彉銆?      - name: Export the source SHA
+      # 版本串（`<pkg>-g<sha>`）与产物命名都要这个 sha。托管 runner 上有 .git，
+      # 但仍显式导出，保持下游（Select targets / 版本串）逐字不变。
+      - name: Export the source SHA
         run: |
           echo "OMNI_SRC_SHA=${{ github.sha }}"   >> "$GITHUB_ENV"
           echo "OMNI_SRC_SHORT=${GITHUB_SHA:0:7}" >> "$GITHUB_ENV"
@@ -135,7 +169,7 @@ jobs:
           elif [[ "$GITHUB_REF" == refs/tags/v* ]]; then
             PROFILE="core"
           else
-            # 鍏滃簳锛氬彧鏈?鎵嬪姩鍙戠増鍗存病閫夌粍鍚?鎵嶄細璧板埌杩欓噷锛屾寜鏈€淇濆畧鐨?amd64 澶勭悊
+            # 兜底：只有"手动发版却没选组合"才会走到这里，按最保守的 amd64 处理
             PROFILE="amd64"
           fi
 
@@ -156,14 +190,16 @@ jobs:
           PY
           )
 
-          # 鐗堟湰锛歵ag 鐢?v0.1.0 -> 0.1.0锛涢潪 tag 鐢?Cargo.toml 鐗堟湰 + commit sha
+          # 版本：tag 用 v0.1.0 -> 0.1.0；非 tag 用 Cargo.toml 版本 + commit sha
           PKG_VER=$(sed -n 's/^version = "\([^"]*\)"/\1/p' Cargo.toml | head -n1)
           if [[ "$GITHUB_REF" == refs/tags/v* ]]; then
             VER="${GITHUB_REF_NAME#v}"
             RELEASE="true"
           else
-            # 鐗堟湰涓插彇鏈 commit 鐨勭煭 sha锛氫紭鍏堢敤妫€鍑烘楠ゅ鍑虹殑 OMNI_SRC_SHORT
-            # 锛坱arball 鏃朵唬娌℃湁 .git锛屾墠闇€瑕佹樉寮忓鍑猴紱鐜板湪鐢ㄥ畼鏂?checkout 鏈?.git锛?            #  鏈熬鐨?git rev-parse 鍏滃簳渚濇棫淇濈暀锛夈€?            VER="${PKG_VER:-dev}-g${OMNI_SRC_SHORT:-$(git rev-parse --short HEAD)}"
+            # 版本串取本次 commit 的短 sha：优先用检出步骤导出的 OMNI_SRC_SHORT
+            # （tarball 时代没有 .git，才需要显式导出；现在用官方 checkout 有 .git，
+            #  末尾的 git rev-parse 兜底依旧保留）。
+            VER="${PKG_VER:-dev}-g${OMNI_SRC_SHORT:-$(git rev-parse --short HEAD)}"
             RELEASE="false"
           fi
 
@@ -172,10 +208,18 @@ jobs:
           echo "version=$VER"     >> "$GITHUB_OUTPUT"
           echo "release=$RELEASE" >> "$GITHUB_OUTPUT"
 
-      # 鍙戝竷閫氶亾绗竴姝ワ細涓烘湰娆?tag 鍑嗗濂?**draft release**锛屾妸 id 浜ょ粰鍚?build job銆?      # 涓轰粈涔堟斁鍦?resolve锛氫笁涓?job 瑕佸線鍚屼竴涓?Release 浼犺祫浜э紝Release 鍙兘寤轰竴娆?      #   锛堝苟鍙戝垱寤轰細寰楀埌澶氫釜鍚?tag 鐨?Release锛夛紝鎵€浠ョ敱杩欓噷鐙崰鍒涘缓銆?      # 涓轰粈涔堢敤 draft锛氱紪璇戞湡闂村澶栦笉鍙锛岀瓑 release job 鏍￠獙瀹屽啀 PATCH 鍙戝竷銆?      # 鈿狅笍 涓や釜瀹炴祴缁撹锛?026-10-03锛屾湰浠撳簱鐜扮綉锛夛細
-      #   鈶?draft **鎸?tag 鏌ヤ笉鍒?*锛歚GET /releases/tags/<tag>` 瀵?draft 杩斿洖 404锛?      #      `GET /releases` 涔熶笉淇濊瘉鍒楀嚭 鈬?鍙兘闈?id 浼犻€掞紝涓嶈兘闈?鎸?tag 鎵惧洖鏉?锛?      #   鈶?鍚屼竴涓?tag **鍏佽瀛樺湪澶氫釜 Release**锛堥噸澶嶅垱寤鸿繑鍥?201锛屼笉鏄?already_exists锛?      #      鈬?浠讳綍"鏌ヤ笉鍒板氨鏂板缓"鐨勬敹灏炬柟寮忛兘浼氬垎瑁傝祫浜с€傛墍浠ワ細
-      #      鏀跺熬**涓嶇敤** softprops/action-gh-release锛堝畠鎸?tag 鏌ワ紝draft 蹇?404锛夛紝
-      #      鏀逛负 release job 閲岀洿鎺?PATCH锛堣鏂囦欢鏈熬锛夈€?      - name: Ensure draft release (tag builds only)
+      # 发布通道第一步：为本次 tag 准备好 **draft release**，把 id 交给各 build job。
+      # 为什么放在 resolve：三个 job 要往同一个 Release 传资产，Release 只能建一次
+      #   （并发创建会得到多个同 tag 的 Release），所以由这里独占创建。
+      # 为什么用 draft：编译期间对外不可见，等 release job 校验完再 PATCH 发布。
+      # ⚠️ 两个实测结论（2026-10-03，本仓库现网）：
+      #   ① draft **按 tag 查不到**：`GET /releases/tags/<tag>` 对 draft 返回 404，
+      #      `GET /releases` 也不保证列出 ⇒ 只能靠 id 传递，不能靠"按 tag 找回来"；
+      #   ② 同一个 tag **允许存在多个 Release**（重复创建返回 201，不是 already_exists）
+      #      ⇒ 任何"查不到就新建"的收尾方式都会分裂资产。所以：
+      #      收尾**不用** softprops/action-gh-release（它按 tag 查，draft 必 404），
+      #      改为 release job 里直接 PATCH（见文件末尾）。
+      - name: Ensure draft release (tag builds only)
         id: draft
         if: steps.select.outputs.release == 'true'
         env:
@@ -187,8 +231,9 @@ jobs:
           API="https://api.github.com/repos/${{ github.repository }}"
           AUTH=(-H "Authorization: Bearer $GH_TOKEN" -H "Accept: application/vnd.github+json")
 
-          # 宸茬粡**鍙戝竷**杩囩殑 Release 鎸?tag 鏌ュ緱鍒?鈫?鐩存帴澶嶇敤锛堥噸璺戝悓涓€涓?tag 鏃舵浛鎹㈣祫浜э紝
-          # 涓嶄細鍐嶉€犱竴涓?Release锛夈€俤raft 鏌ヤ笉鍒帮紝鎵€浠ュ彧鏈?澶嶇敤宸插彂甯冪殑"鎴?鏂板缓 draft"涓ょ銆?          ID=$(curl -fsS "${AUTH[@]}" "$API/releases/tags/$TAG" 2>/dev/null \
+          # 已经**发布**过的 Release 按 tag 查得到 → 直接复用（重跑同一个 tag 时替换资产，
+          # 不会再造一个 Release）。draft 查不到，所以只有"复用已发布的"或"新建 draft"两种。
+          ID=$(curl -fsS "${AUTH[@]}" "$API/releases/tags/$TAG" 2>/dev/null \
                | python3 -c 'import json,sys;print(json.load(sys.stdin).get("id",""))' 2>/dev/null || true)
           if [ -n "$ID" ]; then
             echo "reusing the published release for $TAG (id=$ID)"
@@ -202,7 +247,7 @@ jobs:
           echo "release_id=$ID" >> "$GITHUB_OUTPUT"
 
   # -------------------------------------------------------------------------
-  # build锛氭寜鐭╅樀骞惰浜ゅ弶缂栬瘧锛岄獙璇侀潤鎬侀摼鎺ワ紝鎵撳寘 tar.gz 骞剁洿浼?Release 璧勪骇
+  # build：按矩阵并行交叉编译，验证静态链接，打包 tar.gz 并直传 Release 资产
   # -------------------------------------------------------------------------
   build:
     name: build ${{ matrix.label }}
@@ -218,15 +263,18 @@ jobs:
       TRIPLE: ${{ matrix.triple }}
       LABEL: ${{ matrix.label }}
     steps:
-      # 鑷姤瀹堕棬锛堜笌 ci.yml 鍚屼竴椋庢牸锛夛細鎵樼 runner 姣忔閮芥槸鍏ㄦ柊涓€鍙?VM锛?      # 杩欎竴灞忚兘鐪嬪嚭钀藉埌浠€涔堥暅鍍忋€佸伐鍏烽摼鏄惁灏辩华锛屽嚭闂鏃朵笉鐢ㄩ潬鐚溿€?      - name: Runner identity
+      # 自报家门（与 ci.yml 同一风格）：托管 runner 每次都是全新一台 VM，
+      # 这一屏能看出落到什么镜像、工具链是否就绪，出问题时不用靠猜。
+      - name: Runner identity
         run: |
           echo "runner name : ${RUNNER_NAME:-?}"
           echo "host        : $(hostname) / $(nproc) cores"
           echo "os          : $(grep -h PRETTY_NAME /etc/os-release 2>/dev/null | cut -d= -f2- | tr -d '"')"
           echo "install dir : $(dirname "$(dirname "$RUNNER_WORKSPACE")")"
-          # 宸ュ叿閾剧洰褰曞繀椤绘樉寮忚繘 PATH锛歚run:` 姝ラ榛樿 PATH 閲屾病鏈?~/.cargo/bin
-          # 锛堝畠鏄湪鍚庨潰鐨勫伐鍏烽摼姝ラ閲屾墠缁?$GITHUB_PATH 娉ㄥ叆鐨勶級锛屽惁鍒欒繖閲岀殑
-          # "rustc: MISSING" 鍙槸 PATH 鍋囪薄锛屼細琚璇绘垚"杩欏彴娌¤ Rust"銆?          export PATH="$HOME/.cargo/bin:$PATH"
+          # 工具链目录必须显式进 PATH：`run:` 步骤默认 PATH 里没有 ~/.cargo/bin
+          # （它是在后面的工具链步骤里才经 $GITHUB_PATH 注入的），否则这里的
+          # "rustc: MISSING" 只是 PATH 假象，会被误读成"这台没装 Rust"。
+          export PATH="$HOME/.cargo/bin:$PATH"
           for t in rustc cargo rustup zig; do
             printf '%-11s ' "$t:"
             if command -v "$t" >/dev/null 2>&1; then "$t" --version 2>/dev/null | head -n1; else echo MISSING; fi
@@ -237,11 +285,15 @@ jobs:
           echo "musl shim   : $(command -v x86_64-linux-musl-gcc || echo MISSING)"
           echo "sdk cache   : $(ls -d "$RUNNER_TOOL_CACHE"/openwrt-sdk/*/ 2>/dev/null | head -n1 || echo MISSING)"
 
-      # 2026-10-03锛氭湰 job 鏀圭敤 GitHub 瀹樻柟鎵樼 runner锛坲buntu-latest锛夈€傚畼鏂?runner
-      # 鐩磋繛 github.com锛岃嚜鎵樼鏃朵唬閭ｅ銆孡AN Gitea 闀滃儚 鈫?LAN archive 鈫?API tarball 鈫?      # github git銆嶅洓绾у厹搴曪紙git.mtoo.vip 鍦ㄦ墭绠?runner 涓婁笉鍙揪锛変笉鍐嶉渶瑕併€?      - name: Checkout
+      # 2026-10-03：本 job 改用 GitHub 官方托管 runner（ubuntu-latest）。官方 runner
+      # 直连 github.com，自托管时代那套「LAN Gitea 镜像 → LAN archive → API tarball →
+      # github git」四级兜底（git.mtoo.vip 在托管 runner 上不可达）不再需要。
+      - name: Checkout
         uses: actions/checkout@v4
 
-      # 鐗堟湰涓诧紙`<pkg>-g<sha>`锛変笌浜х墿鍛藉悕閮借杩欎釜 sha銆傛墭绠?runner 涓婃湁 .git锛?      # 浣嗕粛鏄惧紡瀵煎嚭锛屼繚鎸佷笅娓革紙Select targets / 鐗堟湰涓诧級閫愬瓧涓嶅彉銆?      - name: Export the source SHA
+      # 版本串（`<pkg>-g<sha>`）与产物命名都要这个 sha。托管 runner 上有 .git，
+      # 但仍显式导出，保持下游（Select targets / 版本串）逐字不变。
+      - name: Export the source SHA
         run: |
           echo "OMNI_SRC_SHA=${{ github.sha }}"   >> "$GITHUB_ENV"
           echo "OMNI_SRC_SHORT=${GITHUB_SHA:0:7}" >> "$GITHUB_ENV"
@@ -268,10 +320,13 @@ jobs:
       - name: Build (static musl)
         run: |
           if [ "$TRIPLE" = "aarch64-unknown-linux-musl" ]; then
-            # rustc 1.98.1 涓?aarch64 musl 鐩爣榛樿甯︿笂 --fix-cortex-a53-843419锛圙NU ld 涓撶敤锛夛紝
-            # zig 鑷甫鐨?clang 椹卞姩浼氱洿鎺?"unsupported linker arg" 鎷掔粷閾炬帴銆傝繖閲岀敓鎴愪竴涓灚鐗囷細
-            # 涓㈡帀璇ラ€夐」鍚庤浆浜?zig cc锛屽苟鎶婂畠璁句负 cargo-zigbuild 鐨?linker锛圕C/AR 浠嶇敱
-            # cargo-zigbuild 瀵煎嚭锛宺ing 杩欑被甯?C 渚濊禆鐨?crate 鎵嶈兘缂栬繃锛夈€?            # 鍙﹀杩欎釜 target 鐨?crt 瀵硅薄鐢?rustc 鑷甫銆亃ig 鍙堜細閾炬帴鑷繁鐨?musl crt锛岀洿鎺ヨ繛浼?            # 鎶?duplicate symbol: _start / _start_c锛屾墍浠ラ摼鎺ユ椂鍔?-nostartfiles銆?            cat > "$RUNNER_TEMP/zigcc-arm64.sh" <<'SHIM'
+            # rustc 1.98.1 为 aarch64 musl 目标默认带上 --fix-cortex-a53-843419（GNU ld 专用），
+            # zig 自带的 clang 驱动会直接 "unsupported linker arg" 拒绝链接。这里生成一个垫片：
+            # 丢掉该选项后转交 zig cc，并把它设为 cargo-zigbuild 的 linker（CC/AR 仍由
+            # cargo-zigbuild 导出，ring 这类带 C 依赖的 crate 才能编过）。
+            # 另外这个 target 的 crt 对象由 rustc 自带、zig 又会链接自己的 musl crt，直接连会
+            # 报 duplicate symbol: _start / _start_c，所以链接时加 -nostartfiles。
+            cat > "$RUNNER_TEMP/zigcc-arm64.sh" <<'SHIM'
           #!/bin/bash
           set -euo pipefail
           args=()
@@ -281,11 +336,14 @@ jobs:
               *) args+=("$a") ;;
             esac
           done
-          printf '%s\n' "ZIGCC:$*" >&2
+          printf 'ZIGCC_ARGS: %s\n' "$*" >&2
           exec zig cc -target aarch64-linux-musl -nostartfiles "${args[@]}"
           SHIM
             chmod +x "$RUNNER_TEMP/zigcc-arm64.sh"
             export CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_LINKER="$RUNNER_TEMP/zigcc-arm64.sh"
+            # 让 rustc 别再自己带 crt 对象（zig 已经链了它自己的 musl crt），
+            # 否则两个 crt1.o 同时进链接，lld 报 duplicate symbol: _start。
+            export RUSTFLAGS="${RUSTFLAGS:-} -C link-self-contained=no"
           fi
           cargo zigbuild --release --locked \
             --target "$TRIPLE" \
@@ -296,7 +354,7 @@ jobs:
           BIN="target/$TRIPLE/release/omniiptv-engine"
           file "$BIN"
           if ! file "$BIN" | grep -q 'statically linked'; then
-            echo "::error::binary is NOT statically linked 鈥?won't run on OpenWrt"
+            echo "::error::binary is NOT statically linked — won't run on OpenWrt"
             exit 1
           fi
 
@@ -307,7 +365,7 @@ jobs:
           MIB=$(awk -v b="$BYTES" 'BEGIN{printf "%.3f", b/1048576}')
           BUDGET_MIB=$(awk -v b="$SIZE_BUDGET_BYTES" 'BEGIN{printf "%.2f", b/1048576}')
           {
-            echo "### Binary size 鈥?$LABEL"
+            echo "### Binary size — $LABEL"
             echo ""
             echo "| metric | value |"
             echo "|---|---|"
@@ -331,7 +389,7 @@ jobs:
             "target/$TRIPLE/release/omniiptv-engine" \
             "$VER" "$LABEL" "$PWD"
 
-      # .ipk (opkg 鈮?24.10) + .apk (apk-tools 3, 鈮?25.12) from the same binary.
+      # .ipk (opkg ≤ 24.10) + .apk (apk-tools 3, ≥ 25.12) from the same binary.
       # apk-tools 3 is not shipped by the runner image, so fetch Alpine's static
       # build and let make-ipks.sh use it (`.ipk` needs no tooling).
       - name: Package OpenWrt packages (.ipk / .apk)
@@ -352,8 +410,11 @@ jobs:
             "target/$TRIPLE/release/omniiptv-engine" "$VER" "$OWRT" "$PWD"
           ls -l ./*.ipk ./*.apk
 
-      # 鍙戝竷浜х墿锛?*鐩存帴浼犳垚 Release 璧勪骇**锛圧elease 璧勪骇涓嶅崰 Actions 瀛樺偍閰嶉锛?      # 閰嶉鐖嗕簡涔熺収鏍疯兘鍙戠増 鈥斺€?run 36146951550 鐨勬暀璁級銆傚悓鏃朵紶涓€涓?`.sha256` 杈硅溅
-      # 鏂囦欢锛宺elease job 鍙眹鎬昏繖浜涘嚑鐧惧瓧鑺傜殑灏忔枃浠跺氨鑳芥嫾鍑?sha256sums.txt锛?      # 涓嶅繀鎶?4 MB 绾х殑 tar.gz 鍐嶄笅杞藉洖鏉ャ€?      - name: Publish packages to the release (tag builds only)
+      # 发布产物：**直接传成 Release 资产**（Release 资产不占 Actions 存储配额，
+      # 配额爆了也照样能发版 —— run 36146951550 的教训）。同时传一个 `.sha256` 边车
+      # 文件，release job 只汇总这些几百字节的小文件就能拼出 sha256sums.txt，
+      # 不必把 4 MB 级的 tar.gz 再下载回来。
+      - name: Publish packages to the release (tag builds only)
         if: needs.resolve.outputs.release == 'true'
         env:
           GH_TOKEN: ${{ github.token }}
@@ -364,7 +425,8 @@ jobs:
           UPLOADS="https://uploads.github.com/repos/${{ github.repository }}"
           AUTH=(-H "Authorization: Bearer $GH_TOKEN" -H "Accept: application/vnd.github+json")
 
-          # 鍚屽悕璧勪骇宸插瓨鍦紙閲嶈窇鍚屼竴涓?tag锛夊繀椤诲厛鍒犲啀浼狅細Release 璧勪骇鍚嶄笉閲嶅銆?          drop_asset() {
+          # 同名资产已存在（重跑同一个 tag）必须先删再传：Release 资产名不重复。
+          drop_asset() {
             local name="$1" old
             old=$(curl -fsS "${AUTH[@]}" "$API/releases/$RELEASE_ID/assets?per_page=100" \
                   | NAME="$name" python3 -c 'import json,os,sys;n=os.environ["NAME"];print(next((str(a["id"]) for a in json.load(sys.stdin) if a["name"]==n),""))')
@@ -394,8 +456,9 @@ jobs:
       - name: Upload artifact (best-effort debug copy)
         uses: actions/upload-artifact@v4
         if: always()
-        # 璋冭瘯鍓湰鑰屽凡锛氱鏈夊簱鐨?Actions 瀛樺偍閰嶉闅忔椂鍙兘琚崰婊★紝**涓嶅厑璁?*鍐嶅奖鍝嶅彂鐗堬紱
-        # 姝ｅ紡浜х墿璧颁笂闈㈢殑 Release 璧勪骇銆備繚鐣?1 澶╋紝鍏嶅緱鍙堟敀鍑?1 GB 鏃у寘銆?        continue-on-error: true
+        # 调试副本而已：私有库的 Actions 存储配额随时可能被占满，**不允许**再影响发版；
+        # 正式产物走上面的 Release 资产。保留 1 天，免得又攒出 1 GB 旧包。
+        continue-on-error: true
         with:
           name: package-${{ matrix.label }}
           path: omniiptv-engine-*.tar.gz
@@ -410,7 +473,7 @@ jobs:
           BIN="target/$TRIPLE/release/omniiptv-engine"
           BYTES=$(stat -c %s "$BIN")
           if [ "$BYTES" -gt "$SIZE_BUDGET_BYTES" ]; then
-            echo "::error::binary size $BYTES B exceeds budget $SIZE_BUDGET_BYTES B 鈥?see the step summary for the crate-level attribution"
+            echo "::error::binary size $BYTES B exceeds budget $SIZE_BUDGET_BYTES B — see the step summary for the crate-level attribution"
             echo "Growth is ~+178 KB/day in feature-batch steps; if this increase is intended, raise SIZE_BUDGET_BYTES in .github/workflows/release.yml in the SAME change and state why. Otherwise find the regression via the cargo bloat job."
             exit 1
           fi
@@ -418,9 +481,16 @@ jobs:
 
   # -------------------------------------------------------------------------
   # -------------------------------------------------------------------------
-  # build-mipsel锛歳amips/mt7621 绛夛紙MediaTek MT7621锛孧IPS 24KEc锛?*灏忕 + 杞诞鐐?*锛?  #   鍏稿瀷鍥轰欢 Kwrt/OpenWrt 25.x 鈫?target `ramips/mt7621`, subtarget mipsel_24kc锛?  #
-  # 涓轰粈涔堝崟鐙竴涓?job锛歚mipsel-unknown-linux-musl` 鏄?Rust **Tier 3** 鐩爣锛?  #   rustup 涓嶆彁渚涢缂栬瘧 std锛堣鏈枃浠堕《閮?NOTE锛夛紝蹇呴』鐢?nightly 鐨?  #   `-Z build-std=std,panic_abort` 浠庢簮鐮佹瀯寤?std锛涗富鐭╅樀缁х画鍥哄畾 stable
-  #   1.98.1锛屼綋绉彲澶嶇幇鎬т笉鍙楀奖鍝嶃€?  #   鍔熻兘涓嶈鍓細ring(TLS) 鐨?C 浠ｇ爜鍦?include/ring-core/target.h 涓樉寮忔敮鎸?  #   `__MIPSEL__`锛堣蛋绾?C 瀹炵幇锛屾棤姹囩紪锛夛紝SQLite 涔熺敱 zig 浜ゅ弶缂栬瘧銆?  # -------------------------------------------------------------------------
+  # build-mipsel：ramips/mt7621 等（MediaTek MT7621，MIPS 24KEc，**小端 + 软浮点**，
+  #   典型固件 Kwrt/OpenWrt 25.x → target `ramips/mt7621`, subtarget mipsel_24kc）
+  #
+  # 为什么单独一个 job：`mipsel-unknown-linux-musl` 是 Rust **Tier 3** 目标，
+  #   rustup 不提供预编译 std（见本文件顶部 NOTE），必须用 nightly 的
+  #   `-Z build-std=std,panic_abort` 从源码构建 std；主矩阵继续固定 stable
+  #   1.98.1，体积可复现性不受影响。
+  #   功能不裁剪：ring(TLS) 的 C 代码在 include/ring-core/target.h 中显式支持
+  #   `__MIPSEL__`（走纯 C 实现，无汇编），SQLite 也由 zig 交叉编译。
+  # -------------------------------------------------------------------------
   build-mipsel:
     name: build mipsel (ramips/mt7621)
     needs: [resolve]
@@ -430,15 +500,18 @@ jobs:
       TRIPLE: mipsel-unknown-linux-musl
       LABEL: mipsel
     steps:
-      # 鑷姤瀹堕棬锛堜笌 ci.yml 鍚屼竴椋庢牸锛夛細鎵樼 runner 姣忔閮芥槸鍏ㄦ柊涓€鍙?VM锛?      # 杩欎竴灞忚兘鐪嬪嚭钀藉埌浠€涔堥暅鍍忋€佸伐鍏烽摼鏄惁灏辩华锛屽嚭闂鏃朵笉鐢ㄩ潬鐚溿€?      - name: Runner identity
+      # 自报家门（与 ci.yml 同一风格）：托管 runner 每次都是全新一台 VM，
+      # 这一屏能看出落到什么镜像、工具链是否就绪，出问题时不用靠猜。
+      - name: Runner identity
         run: |
           echo "runner name : ${RUNNER_NAME:-?}"
           echo "host        : $(hostname) / $(nproc) cores"
           echo "os          : $(grep -h PRETTY_NAME /etc/os-release 2>/dev/null | cut -d= -f2- | tr -d '"')"
           echo "install dir : $(dirname "$(dirname "$RUNNER_WORKSPACE")")"
-          # 宸ュ叿閾剧洰褰曞繀椤绘樉寮忚繘 PATH锛歚run:` 姝ラ榛樿 PATH 閲屾病鏈?~/.cargo/bin
-          # 锛堝畠鏄湪鍚庨潰鐨勫伐鍏烽摼姝ラ閲屾墠缁?$GITHUB_PATH 娉ㄥ叆鐨勶級锛屽惁鍒欒繖閲岀殑
-          # "rustc: MISSING" 鍙槸 PATH 鍋囪薄锛屼細琚璇绘垚"杩欏彴娌¤ Rust"銆?          export PATH="$HOME/.cargo/bin:$PATH"
+          # 工具链目录必须显式进 PATH：`run:` 步骤默认 PATH 里没有 ~/.cargo/bin
+          # （它是在后面的工具链步骤里才经 $GITHUB_PATH 注入的），否则这里的
+          # "rustc: MISSING" 只是 PATH 假象，会被误读成"这台没装 Rust"。
+          export PATH="$HOME/.cargo/bin:$PATH"
           for t in rustc cargo rustup zig; do
             printf '%-11s ' "$t:"
             if command -v "$t" >/dev/null 2>&1; then "$t" --version 2>/dev/null | head -n1; else echo MISSING; fi
@@ -449,17 +522,22 @@ jobs:
           echo "musl shim   : $(command -v x86_64-linux-musl-gcc || echo MISSING)"
           echo "sdk cache   : $(ls -d "$RUNNER_TOOL_CACHE"/openwrt-sdk/*/ 2>/dev/null | head -n1 || echo MISSING)"
 
-      # 2026-10-03锛氭湰 job 鏀圭敤 GitHub 瀹樻柟鎵樼 runner锛坲buntu-latest锛夈€傚畼鏂?runner
-      # 鐩磋繛 github.com锛岃嚜鎵樼鏃朵唬閭ｅ銆孡AN Gitea 闀滃儚 鈫?LAN archive 鈫?API tarball 鈫?      # github git銆嶅洓绾у厹搴曪紙git.mtoo.vip 鍦ㄦ墭绠?runner 涓婁笉鍙揪锛変笉鍐嶉渶瑕併€?      - name: Checkout
+      # 2026-10-03：本 job 改用 GitHub 官方托管 runner（ubuntu-latest）。官方 runner
+      # 直连 github.com，自托管时代那套「LAN Gitea 镜像 → LAN archive → API tarball →
+      # github git」四级兜底（git.mtoo.vip 在托管 runner 上不可达）不再需要。
+      - name: Checkout
         uses: actions/checkout@v4
 
-      # 鐗堟湰涓诧紙`<pkg>-g<sha>`锛変笌浜х墿鍛藉悕閮借杩欎釜 sha銆傛墭绠?runner 涓婃湁 .git锛?      # 浣嗕粛鏄惧紡瀵煎嚭锛屼繚鎸佷笅娓革紙Select targets / 鐗堟湰涓诧級閫愬瓧涓嶅彉銆?      - name: Export the source SHA
+      # 版本串（`<pkg>-g<sha>`）与产物命名都要这个 sha。托管 runner 上有 .git，
+      # 但仍显式导出，保持下游（Select targets / 版本串）逐字不变。
+      - name: Export the source SHA
         run: |
           echo "OMNI_SRC_SHA=${{ github.sha }}"   >> "$GITHUB_ENV"
           echo "OMNI_SRC_SHORT=${GITHUB_SHA:0:7}" >> "$GITHUB_ENV"
 
-      # nightly 浠呯敤浜庤 Tier-3 鐩爣鐨?std 婧愮爜鏋勫缓銆傞娆¤窇閫氬悗璇锋妸 `nightly`
-      # 鎹㈡垚鏃ュ織閲岀殑鍏蜂綋鐗堟湰锛坣ightly-YYYY-MM-DD锛変互鎭㈠瀹屽叏鍙鐜般€?      - name: Install Rust nightly + rust-src (Tier-3 std from source)
+      # nightly 仅用于该 Tier-3 目标的 std 源码构建。首次跑通后请把 `nightly`
+      # 换成日志里的具体版本（nightly-YYYY-MM-DD）以恢复完全可复现。
+      - name: Install Rust nightly + rust-src (Tier-3 std from source)
         uses: dtolnay/rust-toolchain@nightly
         with:
           components: rust-src
@@ -469,12 +547,18 @@ jobs:
         with:
           key: openwrt-mipsel
 
-      # OpenWrt 瀹樻柟璺嚎锛氱敤 ramips/mt7621 鐨?SDK 浜ゅ弶宸ュ叿閾撅紙mipsel_24kc + musl锛?      # 涓庣洰鏍囧浐浠跺悓婧愶級缂?C 渚э紙ring / SQLite锛夊苟瀹屾垚閾炬帴銆傝繖鏍?ABI锛堝皬绔€?      # 杞诞鐐广€乵usl锛変笌璁惧鍥轰欢澶╃劧涓€鑷达紝涔熶笉鍐嶆湁 zig 澶存枃浠惰矾寰勯棶棰樸€?      - name: Install OpenWrt SDK toolchain (ramips/mt7621)
+      # OpenWrt 官方路线：用 ramips/mt7621 的 SDK 交叉工具链（mipsel_24kc + musl，
+      # 与目标固件同源）编 C 侧（ring / SQLite）并完成链接。这样 ABI（小端、
+      # 软浮点、musl）与设备固件天然一致，也不再有 zig 头文件路径问题。
+      - name: Install OpenWrt SDK toolchain (ramips/mt7621)
         run: |
           set -euo pipefail
-          # 闀滃儚椤哄簭锛?026-10-03 璧峰畼鏂规簮鍦ㄥ墠锛夛細鎵樼 runner 鍦?Azure 鍑哄彛锛?          # 鐩磋繛 downloads.openwrt.org 鏈€蹇紱USTC/SJTU 鍙綔鍏滃簳銆傝嚜鎵樼鏃朵唬椤哄簭鐩稿弽 鈥斺€?          # 閭ｆ椂鐩磋繛瀹樻柟婧愬湪 run 35291109096 鐨?mipsel job 閲?5 鍒嗛挓閮戒笅涓嶅畬銆?          BASES="https://downloads.openwrt.org https://mirrors.ustc.edu.cn/openwrt https://mirror.sjtu.edu.cn/openwrt"
+          # 镜像顺序（2026-10-03 起官方源在前）：托管 runner 在 Azure 出口，
+          # 直连 downloads.openwrt.org 最快；USTC/SJTU 只作兜底。自托管时代顺序相反 ——
+          # 那时直连官方源在 run 35291109096 的 mipsel job 里 5 分钟都下不完。
+          BASES="https://downloads.openwrt.org https://mirrors.ustc.edu.cn/openwrt https://mirror.sjtu.edu.cn/openwrt"
 
-          # 鐗堟湰鍙凤細浠讳竴闀滃儚鐨?releases 鐩綍鍒楄〃鍗冲彲锛堜笉渚濊禆 .versions.json 鐨勫瓧娈电粨鏋勶級
+          # 版本号：任一镜像的 releases 目录列表即可（不依赖 .versions.json 的字段结构）
           VER=""
           for b in $BASES; do
             VER=$(curl -fsSL --max-time 60 "$b/releases/" 2>/dev/null | grep -oE '[0-9]+\.[0-9]+\.[0-9]+' | sort -uV | tail -n1 || true)
@@ -490,7 +574,7 @@ jobs:
           done
           test -n "$SDK" || { echo "::error::no SDK found under $REL"; exit 1; }
 
-          # SDK 缂撳瓨鍦?_tool 涓嬶紙_work/_temp 姣忎釜 job 閮借 runner 娓呮帀銆佺紦瀛樹笉浣忥級
+          # SDK 缓存在 _tool 下（_work/_temp 每个 job 都被 runner 清掉、缓存不住）
           S="$RUNNER_TOOL_CACHE/openwrt-sdk/$SDK"
           ensure_sdk() {
             if compgen -G "$S/staging_dir/toolchain-mipsel_24kc_*/bin/mipsel-openwrt-linux-musl-gcc" >/dev/null; then
@@ -512,14 +596,18 @@ jobs:
             return 1
           }
 
-          # 閾炬帴鍙傛暟涓嶅啀闈犵寽锛氱敤 C 鎺㈤拡閫愪釜鍙樹綋瀹炴祴锛岄噰绾崇湡姝ｈ兘閾炬帴鐨勯偅涓€缁勩€?          # 鑳屾櫙锛?026-09-18锛宺un 35255653918 / 35262800911锛夛細crt1.o/crti.o/crtn.o
-          # 鏄庢槑鍦?<toolchain>/lib 閲岋紝涓斿凡鍔?-B<root>/lib 涓?--sysroot=<root>锛?          # ld 浠嶆姤 "cannot find crt1.o 鈥?-lunwind"锛圤penWrt 25.12.5 SDK锛夈€?          # 璇?SDK 娌℃湁 libunwind.a銆佸彧鏈?libgcc_eh.a 鈬?閾炬帴鏈熺敤 panic=abort 鍏嶆帀 unwind銆?          pick_flags=""
+          # 链接参数不再靠猜：用 C 探针逐个变体实测，采纳真正能链接的那一组。
+          # 背景（2026-09-18，run 35255653918 / 35262800911）：crt1.o/crti.o/crtn.o
+          # 明明在 <toolchain>/lib 里，且已加 -B<root>/lib 与 --sysroot=<root>，
+          # ld 仍报 "cannot find crt1.o … -lunwind"（OpenWrt 25.12.5 SDK）。
+          # 该 SDK 没有 libunwind.a、只有 libgcc_eh.a ⇒ 链接期用 panic=abort 免掉 unwind。
+          pick_flags=""
           pick_raw=""
           select_link_variant() {
             local root="$1"
             local cc="$root/bin/mipsel-openwrt-linux-musl-gcc"
             printf 'int main(void){return 0;}\n' > "$RUNNER_TEMP/probe.c"
-            try() {   # $1=鎻忚堪锛屽叾浣?棰濆 CFLAGS
+            try() {   # $1=描述，其余=额外 CFLAGS
               local desc="$1"; shift
               if "$cc" -static -Os "$@" -o "$RUNNER_TEMP/probe" "$RUNNER_TEMP/probe.c" >/dev/null 2>&1; then
                 echo "C link probe OK: $desc"
@@ -532,8 +620,8 @@ jobs:
               echo "C link probe failed: $desc"
               return 1
             }
-            # 浠庢枃浠剁湡瀹炰綅缃帹瀵?flag锛坈rt1.o/crtbegin.o/libc.a 鍙兘涓嶅湪
-            # <toolchain>/lib锛岃€屽湪 staging_dir 鐨勫叾瀹冨瓙鐩綍閲岋級
+            # 从文件真实位置推导 flag（crt1.o/crtbegin.o/libc.a 可能不在
+            # <toolchain>/lib，而在 staging_dir 的其它子目录里）
             local d_crt d_gcc d_libc d_eh derived=""
             d_crt=$(find "$S/staging_dir" -maxdepth 6 -name crt1.o 2>/dev/null | head -n1);   d_crt=${d_crt%/*}
             d_gcc=$(find "$S/staging_dir" -maxdepth 8 -name crtbegin.o 2>/dev/null | head -n1); d_gcc=${d_gcc%/*}
@@ -567,7 +655,8 @@ jobs:
           done
           [ "$ok" -eq 1 ] || { echo "::error::no working link variant for the OpenWrt SDK toolchain"; exit 1; }
 
-          # 璇婃柇锛氳繍琛屾湡鏂囦欢鍒板簳鍦ㄥ摢锛堝け璐ユ椂寰€涓婄炕杩欐鍗冲彲瀹氫綅锛?          echo "--- where the runtime files live ---"
+          # 诊断：运行期文件到底在哪（失败时往上翻这段即可定位）
+          echo "--- where the runtime files live ---"
           for n in crt1.o crti.o crtn.o crtbegin.o crtend.o libc.a libunwind.a libgcc_eh.a; do
             printf '%-14s ' "$n"
             find "$TOOLCHAIN_ROOT" "$S/staging_dir" -name "$n" 2>/dev/null | head -3 | tr '\n' ' '
@@ -575,15 +664,21 @@ jobs:
           done
 
           # ------------------------------------------------------------------
-          # 鈽?鐪熸鐨勪慨澶嶏細璁?rustc 鐢?*缁濆璺緞**浼犲惎鍔ㄦ枃浠躲€?          #
-          # 瀹炴祴锛坮un 35319872368锛夛細澶辫触鐨勫懡浠ら噷纭疄甯︾潃鎴戜滑鎺ㄥ鍑虹殑
-          # `-B<lib> -L<lib> -B<gcc鐩綍> -L<gcc鐩綍>`锛孯USTFLAGS 涔熺敓鏁堬紝浣?ld 浠嶆姤
-          # `cannot find crt1.o`銆傚師鍥犳槸 rustc 鎶?crt1.o/crti.o/crtbegin.o/crtend.o/
-          # crtn.o 浠?*瑁告枃浠跺悕**浜ょ粰閾炬帴鍣紙鍛戒护寮€澶村氨鏄?"鈥cc" "crt1.o" "crti.o" 鈥︼級锛?          # 鑰?ld 鐨?-L 鍙敤浜庢悳 -lNAME 搴撲笌閾炬帴鑴氭湰銆?*涓嶆悳瑁告枃浠跺悕**锛堣８鍚嶅彧鎸夊綋鍓?          # 鐩綍鎵撅級鈬?鍔犲灏?-B/-L 閮芥病鐢ㄣ€侰 鎺㈤拡鑳借繃鏄洜涓洪偅鍑犳鐨勫惎鍔ㄦ枃浠舵槸 gcc
-          # 鑷繁鍔犵殑锛実cc 浼氱敤 -B 鍘昏В鏋愩€?          #
-          # 瑙ｆ硶锛氭妸杩欎簺鏂囦欢鏀捐繘 rustc 鐨?self-contained 鐩綍
+          # ★ 真正的修复：让 rustc 用**绝对路径**传启动文件。
+          #
+          # 实测（run 35319872368）：失败的命令里确实带着我们推导出的
+          # `-B<lib> -L<lib> -B<gcc目录> -L<gcc目录>`，RUSTFLAGS 也生效，但 ld 仍报
+          # `cannot find crt1.o`。原因是 rustc 把 crt1.o/crti.o/crtbegin.o/crtend.o/
+          # crtn.o 以**裸文件名**交给链接器（命令开头就是 "…gcc" "crt1.o" "crti.o" …），
+          # 而 ld 的 -L 只用于搜 -lNAME 库与链接脚本、**不搜裸文件名**（裸名只按当前
+          # 目录找）⇒ 加多少 -B/-L 都没用。C 探针能过是因为那几步的启动文件是 gcc
+          # 自己加的，gcc 会用 -B 去解析。
+          #
+          # 解法：把这些文件放进 rustc 的 self-contained 目录
           #   $(rustc +nightly --print sysroot)/lib/rustlib/<triple>/lib/self-contained/
-          # 杩欐牱 rustc 浼氫紶缁濆璺緞锛涘悓鏃惰ˉ涓?libunwind.a锛堢敤 SDK 鐨?libgcc_eh.a锛?          # 鎻愪緵鍚屼竴缁?_Unwind_* 绗﹀彿锛屽洜涓鸿 SDK 涓嶆彁渚?libunwind.a锛夈€?          # ------------------------------------------------------------------
+          # 这样 rustc 会传绝对路径；同时补上 libunwind.a（用 SDK 的 libgcc_eh.a，
+          # 提供同一组 _Unwind_* 符号，因为该 SDK 不提供 libunwind.a）。
+          # ------------------------------------------------------------------
           TRIPLE=mipsel-unknown-linux-musl
           PLACE="$RUNNER_TEMP/self-contained"
           rm -rf "$PLACE"; mkdir -p "$PLACE"
@@ -605,18 +700,21 @@ jobs:
             echo "CC_mipsel_unknown_linux_musl=$TOOLCHAIN_ROOT/bin/mipsel-openwrt-linux-musl-gcc"
             echo "AR_mipsel_unknown_linux_musl=$TOOLCHAIN_ROOT/bin/mipsel-openwrt-linux-musl-ar"
             echo "CARGO_TARGET_MIPSEL_UNKNOWN_LINUX_MUSL_LINKER=$TOOLCHAIN_ROOT/bin/mipsel-openwrt-linux-musl-gcc"
-            # cc crate 鐨?C 鎺㈤拡锛坮ing / sqlite3-sys 鐨?build script锛変篃瑕佽繖浜?-B/-L
+            # cc crate 的 C 探针（ring / sqlite3-sys 的 build script）也要这些 -B/-L
             echo "CFLAGS_mipsel_unknown_linux_musl=$pick_raw"
-            # link-self-contained=yes锛氭樉寮忚姹?rustc 鐢?self-contained 鐩綍閲岀殑
-            # crt*/libc.a/libunwind.a锛堟病鏈夊畠锛孴ier-3 + build-std 浼氳蛋"瑁告枃浠跺悕"閭ｆ潯璺級
+            # link-self-contained=yes：显式要求 rustc 用 self-contained 目录里的
+            # crt*/libc.a/libunwind.a（没有它，Tier-3 + build-std 会走"裸文件名"那条路）
             echo "RUSTFLAGS=-C target-feature=+crt-static -C panic=abort -C link-self-contained=yes$pick_flags"
           } >> "$GITHUB_ENV"
           echo "RUSTFLAGS=-C target-feature=+crt-static -C panic=abort -C link-self-contained=yes$pick_flags"
 
       - name: Build (static musl, std built from source)
-        # 鏍?rust-toolchain.toml 鎶婃暣涓粨搴撻拤鍦?stable 1.98.1锛屽叾浼樺厛绾ч珮浜?        # `dtolnay/rust-toolchain@nightly` 璁剧殑榛樿宸ュ叿閾撅紝鑰?`-Z` 鍙湪 nightly
-        # 琚帴鍙?鈫?鐢?RUSTUP_TOOLCHAIN 瑕嗙洊锛堜紭鍏堢骇锛?toolchain 鍙傛暟 >
-        # RUSTUP_TOOLCHAIN > rust-toolchain.toml > 榛樿锛夈€?        # C 渚т笌閾炬帴浜ょ粰 OpenWrt SDK 鐨?GCC锛堜笂涓€姝ユ敞鍏?CC/AR/LINKER锛夈€?        env:
+        # 根 rust-toolchain.toml 把整个仓库钉在 stable 1.98.1，其优先级高于
+        # `dtolnay/rust-toolchain@nightly` 设的默认工具链，而 `-Z` 只在 nightly
+        # 被接受 → 用 RUSTUP_TOOLCHAIN 覆盖（优先级：+toolchain 参数 >
+        # RUSTUP_TOOLCHAIN > rust-toolchain.toml > 默认）。
+        # C 侧与链接交给 OpenWrt SDK 的 GCC（上一步注入 CC/AR/LINKER）。
+        env:
           RUSTUP_TOOLCHAIN: nightly
         run: |
           cargo build --release --locked \
@@ -629,7 +727,7 @@ jobs:
           BIN="target/$TRIPLE/release/omniiptv-engine"
           file "$BIN"
           if ! file "$BIN" | grep -q 'statically linked'; then
-            echo "::error::binary is NOT statically linked 鈥?won't run on OpenWrt"
+            echo "::error::binary is NOT statically linked — won't run on OpenWrt"
             exit 1
           fi
 
@@ -639,7 +737,7 @@ jobs:
           BYTES=$(stat -c %s "$BIN")
           MIB=$(awk -v b="$BYTES" 'BEGIN{printf "%.3f", b/1048576}')
           {
-            echo "### Binary size 鈥?$LABEL"
+            echo "### Binary size — $LABEL"
             echo ""
             echo "| metric | value |"
             echo "|---|---|"
@@ -659,7 +757,7 @@ jobs:
             "target/$TRIPLE/release/omniiptv-engine" \
             "$VER" "$LABEL" "$PWD"
 
-      # .ipk (opkg 鈮?24.10) + .apk (apk-tools 3, 鈮?25.12) from the same binary.
+      # .ipk (opkg ≤ 24.10) + .apk (apk-tools 3, ≥ 25.12) from the same binary.
       # apk-tools 3 is not shipped by the runner image, so fetch Alpine's static
       # build and let make-ipks.sh use it (`.ipk` needs no tooling).
       # This job is not in the matrix, so its package arch is hardcoded here.
@@ -680,8 +778,11 @@ jobs:
             "target/$TRIPLE/release/omniiptv-engine" "$VER" "$OWRT" "$PWD"
           ls -l ./*.ipk ./*.apk
 
-      # 鍙戝竷浜х墿锛?*鐩存帴浼犳垚 Release 璧勪骇**锛圧elease 璧勪骇涓嶅崰 Actions 瀛樺偍閰嶉锛?      # 閰嶉鐖嗕簡涔熺収鏍疯兘鍙戠増 鈥斺€?run 36146951550 鐨勬暀璁級銆傚悓鏃朵紶涓€涓?`.sha256` 杈硅溅
-      # 鏂囦欢锛宺elease job 鍙眹鎬昏繖浜涘嚑鐧惧瓧鑺傜殑灏忔枃浠跺氨鑳芥嫾鍑?sha256sums.txt锛?      # 涓嶅繀鎶?4 MB 绾х殑 tar.gz 鍐嶄笅杞藉洖鏉ャ€?      - name: Publish packages to the release (tag builds only)
+      # 发布产物：**直接传成 Release 资产**（Release 资产不占 Actions 存储配额，
+      # 配额爆了也照样能发版 —— run 36146951550 的教训）。同时传一个 `.sha256` 边车
+      # 文件，release job 只汇总这些几百字节的小文件就能拼出 sha256sums.txt，
+      # 不必把 4 MB 级的 tar.gz 再下载回来。
+      - name: Publish packages to the release (tag builds only)
         if: needs.resolve.outputs.release == 'true'
         env:
           GH_TOKEN: ${{ github.token }}
@@ -692,7 +793,8 @@ jobs:
           UPLOADS="https://uploads.github.com/repos/${{ github.repository }}"
           AUTH=(-H "Authorization: Bearer $GH_TOKEN" -H "Accept: application/vnd.github+json")
 
-          # 鍚屽悕璧勪骇宸插瓨鍦紙閲嶈窇鍚屼竴涓?tag锛夊繀椤诲厛鍒犲啀浼狅細Release 璧勪骇鍚嶄笉閲嶅銆?          drop_asset() {
+          # 同名资产已存在（重跑同一个 tag）必须先删再传：Release 资产名不重复。
+          drop_asset() {
             local name="$1" old
             old=$(curl -fsS "${AUTH[@]}" "$API/releases/$RELEASE_ID/assets?per_page=100" \
                   | NAME="$name" python3 -c 'import json,os,sys;n=os.environ["NAME"];print(next((str(a["id"]) for a in json.load(sys.stdin) if a["name"]==n),""))')
@@ -722,16 +824,21 @@ jobs:
       - name: Upload artifact (best-effort debug copy)
         uses: actions/upload-artifact@v4
         if: always()
-        # 璋冭瘯鍓湰鑰屽凡锛氱鏈夊簱鐨?Actions 瀛樺偍閰嶉闅忔椂鍙兘琚崰婊★紝**涓嶅厑璁?*鍐嶅奖鍝嶅彂鐗堬紱
-        # 姝ｅ紡浜х墿璧颁笂闈㈢殑 Release 璧勪骇銆備繚鐣?1 澶╋紝鍏嶅緱鍙堟敀鍑?1 GB 鏃у寘銆?        continue-on-error: true
+        # 调试副本而已：私有库的 Actions 存储配额随时可能被占满，**不允许**再影响发版；
+        # 正式产物走上面的 Release 资产。保留 1 天，免得又攒出 1 GB 旧包。
+        continue-on-error: true
         with:
           name: package-${{ env.LABEL }}
           path: omniiptv-engine-*.tar.gz
           if-no-files-found: ignore
           retention-days: 1
 
-  # bloat锛氫綋绉綊鍥狅紙浠呮姤鍛婏紝涓嶄骇鍑哄彂甯冪墿锛屽彲澶辫触鑰屼笉褰卞搷 artifact锛?  #   姝ｅ紡浜х墿鏄?strip 杩囩殑锛屾棤娉曞仛绗﹀彿绾у綊鍥狅紝鎵€浠ヨ繖閲岀敤
-  #   CARGO_PROFILE_RELEASE_STRIP=false 鍙﹀缓涓€浠藉甫绗﹀彿鐨勪簩杩涘埗锛?  #   鍐嶈窇 cargo bloat --crates 寰楀埌"姣忎釜 crate 鍗犲灏?.text"銆?  #   鐩殑锛氭妸浣撶Н浼扮畻鍙樻垚纭畾鏁板瓧锛堣繖鏄悗缁墍鏈夌槮韬彇鑸嶇殑渚濇嵁锛夈€?  # -------------------------------------------------------------------------
+  # bloat：体积归因（仅报告，不产出发布物，可失败而不影响 artifact）
+  #   正式产物是 strip 过的，无法做符号级归因，所以这里用
+  #   CARGO_PROFILE_RELEASE_STRIP=false 另建一份带符号的二进制，
+  #   再跑 cargo bloat --crates 得到"每个 crate 占多少 .text"。
+  #   目的：把体积估算变成确定数字（这是后续所有瘦身取舍的依据）。
+  # -------------------------------------------------------------------------
   bloat:
     name: size attribution (cargo bloat)
     runs-on: ubuntu-latest
@@ -744,15 +851,18 @@ jobs:
     env:
       TRIPLE: x86_64-unknown-linux-musl
     steps:
-      # 鑷姤瀹堕棬锛堜笌 ci.yml 鍚屼竴椋庢牸锛夛細鎵樼 runner 姣忔閮芥槸鍏ㄦ柊涓€鍙?VM锛?      # 杩欎竴灞忚兘鐪嬪嚭钀藉埌浠€涔堥暅鍍忋€佸伐鍏烽摼鏄惁灏辩华锛屽嚭闂鏃朵笉鐢ㄩ潬鐚溿€?      - name: Runner identity
+      # 自报家门（与 ci.yml 同一风格）：托管 runner 每次都是全新一台 VM，
+      # 这一屏能看出落到什么镜像、工具链是否就绪，出问题时不用靠猜。
+      - name: Runner identity
         run: |
           echo "runner name : ${RUNNER_NAME:-?}"
           echo "host        : $(hostname) / $(nproc) cores"
           echo "os          : $(grep -h PRETTY_NAME /etc/os-release 2>/dev/null | cut -d= -f2- | tr -d '"')"
           echo "install dir : $(dirname "$(dirname "$RUNNER_WORKSPACE")")"
-          # 宸ュ叿閾剧洰褰曞繀椤绘樉寮忚繘 PATH锛歚run:` 姝ラ榛樿 PATH 閲屾病鏈?~/.cargo/bin
-          # 锛堝畠鏄湪鍚庨潰鐨勫伐鍏烽摼姝ラ閲屾墠缁?$GITHUB_PATH 娉ㄥ叆鐨勶級锛屽惁鍒欒繖閲岀殑
-          # "rustc: MISSING" 鍙槸 PATH 鍋囪薄锛屼細琚璇绘垚"杩欏彴娌¤ Rust"銆?          export PATH="$HOME/.cargo/bin:$PATH"
+          # 工具链目录必须显式进 PATH：`run:` 步骤默认 PATH 里没有 ~/.cargo/bin
+          # （它是在后面的工具链步骤里才经 $GITHUB_PATH 注入的），否则这里的
+          # "rustc: MISSING" 只是 PATH 假象，会被误读成"这台没装 Rust"。
+          export PATH="$HOME/.cargo/bin:$PATH"
           for t in rustc cargo rustup zig; do
             printf '%-11s ' "$t:"
             if command -v "$t" >/dev/null 2>&1; then "$t" --version 2>/dev/null | head -n1; else echo MISSING; fi
@@ -763,11 +873,15 @@ jobs:
           echo "musl shim   : $(command -v x86_64-linux-musl-gcc || echo MISSING)"
           echo "sdk cache   : $(ls -d "$RUNNER_TOOL_CACHE"/openwrt-sdk/*/ 2>/dev/null | head -n1 || echo MISSING)"
 
-      # 2026-10-03锛氭湰 job 鏀圭敤 GitHub 瀹樻柟鎵樼 runner锛坲buntu-latest锛夈€傚畼鏂?runner
-      # 鐩磋繛 github.com锛岃嚜鎵樼鏃朵唬閭ｅ銆孡AN Gitea 闀滃儚 鈫?LAN archive 鈫?API tarball 鈫?      # github git銆嶅洓绾у厹搴曪紙git.mtoo.vip 鍦ㄦ墭绠?runner 涓婁笉鍙揪锛変笉鍐嶉渶瑕併€?      - name: Checkout
+      # 2026-10-03：本 job 改用 GitHub 官方托管 runner（ubuntu-latest）。官方 runner
+      # 直连 github.com，自托管时代那套「LAN Gitea 镜像 → LAN archive → API tarball →
+      # github git」四级兜底（git.mtoo.vip 在托管 runner 上不可达）不再需要。
+      - name: Checkout
         uses: actions/checkout@v4
 
-      # 鐗堟湰涓诧紙`<pkg>-g<sha>`锛変笌浜х墿鍛藉悕閮借杩欎釜 sha銆傛墭绠?runner 涓婃湁 .git锛?      # 浣嗕粛鏄惧紡瀵煎嚭锛屼繚鎸佷笅娓革紙Select targets / 鐗堟湰涓诧級閫愬瓧涓嶅彉銆?      - name: Export the source SHA
+      # 版本串（`<pkg>-g<sha>`）与产物命名都要这个 sha。托管 runner 上有 .git，
+      # 但仍显式导出，保持下游（Select targets / 版本串）逐字不变。
+      - name: Export the source SHA
         run: |
           echo "OMNI_SRC_SHA=${{ github.sha }}"   >> "$GITHUB_ENV"
           echo "OMNI_SRC_SHORT=${GITHUB_SHA:0:7}" >> "$GITHUB_ENV"
@@ -799,12 +913,13 @@ jobs:
       - name: 'Install musl cross toolchain (for the C parts: ring, SQLite)'
         # cargo bloat drives `cargo build` itself (NOT `cargo zigbuild`), so the
         # zig-based cross linker used by the build job is not in play here and
-        # the C dependencies need a real musl compiler 鈥?without it ring aborts
+        # the C dependencies need a real musl compiler — without it ring aborts
         # with `failed to find tool "x86_64-linux-musl-gcc"`.
         #
-        # GitHub 鎵樼 runner 姣忔閮芥槸骞插噣鐨?ubuntu-latest锛氭病鏈夐瑁呯殑 musl 宸ュ叿閾撅紝
-        # 濂藉湪鎵樼 runner 鏈夊厤瀵?sudo锛屾墍浠ヨ蛋涓嬮潰鐨?apt 鍏滃簳鍗冲彲锛堣繖鏈潵灏辨槸鍘熻璁￠噷
-        # 鐨?"鎵樼 runner 鍒嗘敮"锛夈€?        run: |
+        # GitHub 托管 runner 每次都是干净的 ubuntu-latest：没有预装的 musl 工具链，
+        # 好在托管 runner 有免密 sudo，所以走下面的 apt 兜底即可（这本来就是原设计里
+        # 的 "托管 runner 分支"）。
+        run: |
           set -e
           if command -v x86_64-linux-musl-gcc >/dev/null 2>&1; then
             echo "already available: $(command -v x86_64-linux-musl-gcc)"
@@ -833,20 +948,20 @@ jobs:
         if: always()
         run: |
           {
-            echo "### Size attribution 鈥?by crate (unstripped build)"
+            echo "### Size attribution — by crate (unstripped build)"
             echo ""
             echo '```'
             cat bloat-crates.txt 2>/dev/null || echo "(no report)"
             echo '```'
             echo ""
-            echo "### Size attribution 鈥?top functions"
+            echo "### Size attribution — top functions"
             echo ""
             echo '```'
             cat bloat-functions.txt 2>/dev/null || echo "(no report)"
             echo '```'
             if [ -s bloat-err.txt ]; then
               echo ""
-              echo "### stderr (last 40 lines 鈥?read this first when the table is empty)"
+              echo "### stderr (last 40 lines — read this first when the table is empty)"
               echo '```'
               tail -40 bloat-err.txt
               echo '```'
@@ -855,8 +970,9 @@ jobs:
 
       - name: Upload attribution report (best-effort)
         if: always()
-        # 鏈?job 鏄?*绾瘖鏂?*锛坖ob 绾?continue-on-error 宸插紑锛夛紝涓婁紶澶辫触涓嶈鎶婅繖涓€姝ユ爣绾紱
-        # 鎶ュ憡姝ｆ枃鏈潵灏卞凡缁忓啓杩?job summary銆備繚鐣?1 澶╋紝閬垮厤鍗犳弧 Actions 瀛樺偍閰嶉銆?        continue-on-error: true
+        # 本 job 是**纯诊断**（job 级 continue-on-error 已开），上传失败不该把这一步标红；
+        # 报告正文本来就已经写进 job summary。保留 1 天，避免占满 Actions 存储配额。
+        continue-on-error: true
         uses: actions/upload-artifact@v4
         with:
           name: bloat-report
@@ -868,9 +984,14 @@ jobs:
           retention-days: 1
 
   # -------------------------------------------------------------------------
-  # release锛氫粎 tag push 涓斿叏閮ㄦ瀯寤烘垚鍔熷悗锛屾眹鎬绘牎楠屽拰骞?*鍙戝竷** resolve 寤哄ソ鐨?draft銆?  #   鈶?浜х墿涓嶅啀璧?Actions artifact锛堥厤棰濓級锛屾墍浠ヨ繖閲屼笉闇€瑕?download-artifact锛?  #      涔熶笉鍐嶉渶瑕佺瓑 build 涓婁紶瀹屽啀涓嬭浇涓€閬嶏紱
-  #   鈶?鈿狅笍 鏀跺熬**涓嶇敤** softprops/action-gh-release锛歞raft 鎸?tag 鏌ヤ笉鍒帮紙404锛夛紝
-  #      鑰屾湰浠撳簱瀹炴祴鍚屼竴涓?tag **鍏佽瀛樺湪澶氫釜 Release**锛堥噸澶嶅垱寤鸿繑鍥?201锛屼笉鎶?  #      already_exists锛夆噿 "鏌ヤ笉鍒板氨鏂板缓"浼氭妸璧勪骇鍒嗚鍒颁袱涓?Release銆傛敼涓虹函 REST锛?  #      PATCH /releases/<id> 鎶?draft 缃负鍙戝竷锛坕d 鐢?resolve 涓€璺紶涓嬫潵锛夈€?  # -------------------------------------------------------------------------
+  # release：仅 tag push 且全部构建成功后，汇总校验和并**发布** resolve 建好的 draft。
+  #   ① 产物不再走 Actions artifact（配额），所以这里不需要 download-artifact，
+  #      也不再需要等 build 上传完再下载一遍；
+  #   ② ⚠️ 收尾**不用** softprops/action-gh-release：draft 按 tag 查不到（404），
+  #      而本仓库实测同一个 tag **允许存在多个 Release**（重复创建返回 201，不报
+  #      already_exists）⇒ "查不到就新建"会把资产分裂到两个 Release。改为纯 REST：
+  #      PATCH /releases/<id> 把 draft 置为发布（id 由 resolve 一路传下来）。
+  # -------------------------------------------------------------------------
   release:
     name: Publish GitHub Release
     runs-on: ubuntu-latest
@@ -888,8 +1009,9 @@ jobs:
           echo "runner name : ${RUNNER_NAME:-?}"
           echo "host        : $(hostname) / $(nproc) cores"
           echo "install dir : $(dirname "$(dirname "$RUNNER_WORKSPACE")")"
-          # release job 鍙眹鎬?鍙戝竷銆佷笉缂栬瘧锛氳繖閲屾姤宸ュ叿閾炬病鏈夋剰涔夛紝鍙姤韬唤鍗冲彲
-          # 锛堜笌鍏跺畠 job 鐨勫畬鏁寸増鍖哄垎寮€锛夈€?          echo "os          : $(grep -h PRETTY_NAME /etc/os-release 2>/dev/null | cut -d= -f2- | tr -d '"')"
+          # release job 只汇总/发布、不编译：这里报工具链没有意义，只报身份即可
+          # （与其它 job 的完整版区分开）。
+          echo "os          : $(grep -h PRETTY_NAME /etc/os-release 2>/dev/null | cut -d= -f2- | tr -d '"')"
           echo "release     : id=$RELEASE_ID tag=$TAG"
 
       # The installer script is published as a release asset so the copy-paste
@@ -905,19 +1027,22 @@ jobs:
           mkdir -p dist && cd dist
           curl -fsS --retry 3 --connect-timeout 20 --max-time 120 "${AUTH[@]}" \
             "$API/releases/$RELEASE_ID/assets?per_page=100" -o assets.json
-          # 鍙彇 build job 浼犱笂鏉ョ殑 *.tar.gz.sha256 杈硅溅锛堝嚑鐧惧瓧鑺傦級锛泃ar.gz 鏈綋
-          # 锛? MB 绾э級鐣欏湪 Release 涓婏紝涓嶅洖涓嬭浇銆?          # 鐢?*璧勪骇 API锛堟寜 id + Accept: octet-stream锛?*鑰屼笉鏄?browser_download_url锛?          # 鍚庤€呮槸 `/releases/download/<tag>/鈥锛屽**杩樻病鍙戝竷鐨?draft** 涓嶅彲闈犮€?          python3 - <<'PY' > sidecars.txt
+          # 只取 build job 传上来的 *.tar.gz.sha256 边车（几百字节）；tar.gz 本体
+          # （4 MB 级）留在 Release 上，不回下载。
+          # 用**资产 API（按 id + Accept: octet-stream）**而不是 browser_download_url：
+          # 后者是 `/releases/download/<tag>/…`，对**还没发布的 draft** 不可靠。
+          python3 - <<'PY' > sidecars.txt
           import json
           for a in json.load(open("assets.json")):
               if a["name"].endswith(".sha256"):
                   print(a["name"], a["id"])
           PY
           if [ ! -s sidecars.txt ]; then
-            echo "::error::release $RELEASE_ID carries no *.sha256 asset 鈥?the build jobs' release-asset upload did not run"
+            echo "::error::release $RELEASE_ID carries no *.sha256 asset — the build jobs' release-asset upload did not run"
             exit 1
           fi
           while read -r NAME ID; do
-            # `< /dev/null`锛氬埆璁╁惊鐜噷鐨勫懡浠ゅ悆鎺?sidecars.txt 鐨勫墿浣欒
+            # `< /dev/null`：别让循环里的命令吃掉 sidecars.txt 的剩余行
             curl -fsSL --retry 3 --connect-timeout 20 --max-time 300 "${AUTH[@]}" \
               -H "Accept: application/octet-stream" -o "$NAME" "$API/releases/assets/$ID" < /dev/null
           done < sidecars.txt
@@ -933,7 +1058,10 @@ jobs:
           UPLOADS="https://uploads.github.com/repos/$REPO"
           AUTH=(-H "Authorization: Bearer $GH_TOKEN" -H "Accept: application/vnd.github+json")
 
-          # 鍚屽悕璧勪骇宸插瓨鍦紙閲嶈窇鍚屼竴涓?tag锛夊繀椤诲厛鍒犲啀浼狅細Release 璧勪骇鍚嶄笉閲嶅銆?          # 涓ゅ curl 閮藉甫 `< /dev/null`锛氭湰鍑芥暟浼氳 `while read 鈥?< sidecars.txt` 璋冪敤锛?          # 涓嶈兘璁╁瓙鍛戒护鍚冩帀寰幆鐨勫墿浣欒緭鍏ャ€?          drop_asset() {
+          # 同名资产已存在（重跑同一个 tag）必须先删再传：Release 资产名不重复。
+          # 两处 curl 都带 `< /dev/null`：本函数会被 `while read … < sidecars.txt` 调用，
+          # 不能让子命令吃掉循环的剩余输入。
+          drop_asset() {
             local name="$1" old
             old=$(curl -fsS "${AUTH[@]}" "$API/releases/$RELEASE_ID/assets?per_page=100" < /dev/null \
                   | NAME="$name" python3 -c 'import json,os,sys;n=os.environ["NAME"];print(next((str(a["id"]) for a in json.load(sys.stdin) if a["name"]==n),""))')
@@ -942,7 +1070,8 @@ jobs:
             fi
           }
 
-          # 1) 姹囨€绘牎楠屽拰 + 涓€閿畨瑁呰剼鏈?          drop_asset sha256sums.txt
+          # 1) 汇总校验和 + 一键安装脚本
+          drop_asset sha256sums.txt
           curl -fsS --retry 3 --connect-timeout 20 --max-time 300 -X POST "${AUTH[@]}" \
             -H "Content-Type: text/plain" --data-binary @dist/sha256sums.txt \
             "$UPLOADS/releases/$RELEASE_ID/assets?name=sha256sums.txt" \
@@ -954,9 +1083,12 @@ jobs:
             "$UPLOADS/releases/$RELEASE_ID/assets?name=install.sh" \
             -o /dev/null -w 'install.sh -> HTTP %{http_code}\n'
 
-          # 2) 鍒犳帀杈硅溅鏂囦欢锛岃 Release 璧勪骇鍒楄〃涓庡巻鍙茬増鏈繚鎸佷竴鑷?          #    锛堝彧鏈?omniiptv-engine-*.tar.gz + sha256sums.txt锛?          while read -r NAME _; do drop_asset "$NAME"; done < dist/sidecars.txt
+          # 2) 删掉边车文件，让 Release 资产列表与历史版本保持一致
+          #    （只有 omniiptv-engine-*.tar.gz + sha256sums.txt）
+          while read -r NAME _; do drop_asset "$NAME"; done < dist/sidecars.txt
 
-          # 3) 鐢熸垚鍙戝竷璇存槑锛岀劧鍚?PATCH draft=false 鈥斺€?杩欎竴姝ヤ箣鍚?Release 鎵嶅澶栧彲瑙?          curl -fsS -X POST "${AUTH[@]}" -H "Content-Type: application/json" \
+          # 3) 生成发布说明，然后 PATCH draft=false —— 这一步之后 Release 才对外可见
+          curl -fsS -X POST "${AUTH[@]}" -H "Content-Type: application/json" \
             --data-binary "{\"tag_name\":\"$TAG\",\"target_commitish\":\"$SHA\"}" \
             "$API/releases/generate-notes" -o notes.json
           python3 - <<'PY'
