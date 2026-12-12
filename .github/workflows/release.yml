@@ -322,8 +322,10 @@ jobs:
           if [ "$TRIPLE" = "aarch64-unknown-linux-musl" ]; then
             # rustc 1.98.1 为 aarch64 musl 目标默认带上 --fix-cortex-a53-843419（GNU ld 专用），
             # zig 自带的 clang 驱动会直接 "unsupported linker arg" 拒绝链接。这里生成一个垫片：
-            # 丢掉该选项后原样转交 zig cc，并把它设为 cargo-zigbuild 的 linker（CC/AR 仍由
+            # 丢掉该选项后转交 zig cc，并把它设为 cargo-zigbuild 的 linker（CC/AR 仍由
             # cargo-zigbuild 导出，ring 这类带 C 依赖的 crate 才能编过）。
+            # 另外这个 target 的 crt 对象由 rustc 自带、zig 又会链接自己的 musl crt，直接连会
+            # 报 duplicate symbol: _start / _start_c，所以链接时加 -nostartfiles。
             cat > "$RUNNER_TEMP/zigcc-arm64.sh" <<'SHIM'
           #!/bin/bash
           set -euo pipefail
@@ -334,7 +336,7 @@ jobs:
               *) args+=("$a") ;;
             esac
           done
-          exec zig cc -target aarch64-linux-musl "${args[@]}"
+          exec zig cc -target aarch64-linux-musl -nostartfiles "${args[@]}"
           SHIM
             chmod +x "$RUNNER_TEMP/zigcc-arm64.sh"
             export CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_LINKER="$RUNNER_TEMP/zigcc-arm64.sh"
