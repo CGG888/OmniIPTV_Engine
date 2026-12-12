@@ -1,27 +1,62 @@
 <p align="center">
-  <img src="logo-horizontal.svg" alt="OmniIPTV Engine" width="420">
+  <img src="logo-horizontal.svg" alt="OmniIPTV Engine" width="400">
 </p>
 
-# OmniIPTV Engine
+<p align="center">
+  <b>把运营商 IPTV 的组播和单播，变成任何播放器都能直接打开的 HTTP 流</b><br>
+  <sub>一个静态二进制 · 一个端口 · OpenWrt 与 Linux 通用</sub>
+</p>
 
-**家庭 / 小型场景的 IPTV 智能网关**：把运营商的组播与单播（含回看）转成普通 HTTP，供 VLC、电视、手机直接播放；自带 Web 控制台与状态页，一条命令装进 OpenWrt 路由。
+<p align="center">
+  <a href="https://github.com/CGG888/OmniIPTV_Engine/releases/latest"><img src="https://img.shields.io/github/v/release/CGG888/OmniIPTV_Engine?style=flat-square&label=release" alt="release"></a>
+  <a href="LICENSE"><img src="https://img.shields.io/badge/license-GPL--2.0-blue?style=flat-square" alt="license"></a>
+  <a href="rust-toolchain.toml"><img src="https://img.shields.io/badge/rust-1.98.1-orange?style=flat-square" alt="rust"></a>
+  <img src="https://img.shields.io/badge/openwrt-opkg%20%7C%20apk-1f8f3a?style=flat-square" alt="openwrt">
+  <img src="https://img.shields.io/badge/arch-amd64%20%C2%B7%20x86__32%20%C2%B7%20arm64%20%C2%B7%20armv7%20%C2%B7%20mipsel-6e7681?style=flat-square" alt="arch">
+</p>
 
-[![License: GPL v2](https://img.shields.io/badge/License-GPL--2.0-blue.svg)](LICENSE)
-[![Rust](https://img.shields.io/badge/Rust-1.98.1-orange.svg)](rust-toolchain.toml)
-[![Releases](https://img.shields.io/github/v/release/CGG888/OmniIPTV_Engine?label=release)](https://github.com/CGG888/OmniIPTV_Engine/releases)
+<p align="center">
+  <a href="tasks/docs/使用参考.md">使用参考</a> ·
+  <a href="tasks/docs/开发参考.md">开发参考</a> ·
+  <a href="CHANGELOG.md">更新日志</a> ·
+  <a href="https://github.com/CGG888/OmniIPTV_Engine/issues">问题反馈</a>
+</p>
 
-## ✨ 核心功能
+家庭 / 小型场景的 IPTV 智能网关。它站在**机顶盒的位置**登录运营商门户、拿到频道与回看地址，
+再把组播和单播统一转成普通 HTTP，VLC、电视、手机、TVBox 直接就能看。
 
-- 📡 **组播转 HTTP**：`/rtp/`、`/udp/`、`/live/`（兼容 udpxy 写法）。入向用户态收包 → 每订阅者管道 → 出向 `splice()`（半零拷贝），公网只暴露一个端口。
-- 🔁 **单播 / 回看代理**：`/http/*`、`/rtsp/*`，播放器请求头全量透传；回看时间参数可按配置重写；`/status` 区分直播 / 时移 / 回看。
-- 🛡️ **多源容错**：no-data 看门狗自动切源 + 熔断 / 防抖；一个频道可挂多条源（组播在前、单播在后）。
-- ⚡ **运营商 FCC 快速换台**：`/rtp/…?fcc=<ip>:<port>`（电信 / 中兴制式，实机验证）。交接窗口缺帧就丢弃等下一个 IDR —— 宁可一次约 2 秒冻结，也不把坏窗口交给解码器。
-- 🏢 **运营商门户抓取**：EDS 鉴权（账号 + 机顶盒 MAC）→ `getchannellistHWCTC` 频道清单（实机 181 条）→ 标准 M3U，含质量标签、多源与回看模板。
-- 🖥️ **Web 控制台 / 状态页 / REST / WebSocket**：编译期内嵌，`/console` 管频道、接口与播放源，`/status` 看实时播放会话与资源占用。
-- 📺 **播放列表与 EPG**：`/iptv.m3u`、`/iptv.json`、`/epg.xml`（XMLTV）、`/epg`（DIYP）、台标本地托管（`/logos`）。
-- 🔒 **管理鉴权**：`off | write | all` 三档，`?admin_token=` / Cookie / UA 三种载体；页面本身免 token。
+## ✨ 功能一览
 
-> 逐配置键的"已接线 / 仅解析"以 `config.toml.example` 的 NOTE 为准。
+| | 能力 | 说明 |
+|---|------|------|
+| 📡 | **组播转 HTTP** | `/rtp/` `/udp/` `/live/`（兼容 udpxy 写法）：用户态收包 → 每订阅者管道 → 出向 `splice()` 半零拷贝，对外只开一个端口 |
+| 🔁 | **单播 / 回看代理** | `/http/*` `/rtsp/*` 全量透传播放器请求头；回看参数按配置重写，`/status` 区分直播 / 时移 / 回看 |
+| 🛡️ | **多源容错** | no-data 看门狗自动切源 + 熔断 / 防抖；一个频道可挂多条源（组播在前、单播在后） |
+| ⚡ | **运营商 FCC 快速换台** | `/rtp/…?fcc=<ip>:<port>`（电信 / 中兴制式）：交接窗口缺帧就丢弃等下一个 IDR——宁可一次约 2 秒冻结，也不把坏窗口交给解码器 |
+| 🏢 | **运营商门户抓取** | EDS 鉴权（账号 + 机顶盒 MAC）→ `getchannellistHWCTC` 频道清单 → 标准 M3U；支持**按间隔自动重抓并替换频道库** |
+| 🖥️ | **控制台 / 状态页** | `/console` 管频道、接口与播放源，`/status` 看实时会话与资源占用，二者编译期内嵌 |
+| 📺 | **播放列表与 EPG** | `/iptv.m3u`、`/iptv.json`、`/epg.xml`（XMLTV）、`/epg`（DIYP 兼容）、台标本地托管 `/logos` |
+| 🔒 | **管理鉴权** | `off` / `write` / `all` 三档，`?admin_token=` / Cookie / UA 三种载体；页面本身免 token |
+| 🧩 | **OpenWrt 集成** | LuCI「服务 → OmniIPTV」壳：起停、自启、改端口、看 token、检查更新与升级；`.ipk` / `.apk` 双格式 |
+
+## 🧪 实测环境
+
+| 地区 / 运营商 | 已验证 | 备注 |
+|---|---|---|
+| **广东东莞电信** | 运营商鉴权抓取（181 频道）、**频道库自动更新**、组播 + FCC 起播、回看 / 时移、EPG 与台标 | 主测试线路。自动更新按接口的 `interval_min` 到点重抓并应用，`0` 表示只手动；手动「抓取」= 抓取后直接应用 |
+| **湖南常德电信** | 组播播放、FCC 快速起播、回看 / 时移 | 该线路未涉及运营商鉴权抓取与自动更新 |
+
+> 可用能力随地区、机顶盒制式与运营商策略而异；华为制式 FCC、时移三模路由等尚未接线，见下节。
+
+## ⚠️ 能力边界
+
+不说"支持一切"，这里写清楚哪些是真正接进数据通路的：
+
+| 已接线 | 仅解析 / 库实现，未接线 |
+|---|---|
+| 组播 / 单播 / 回看代理、FCC（电信·中兴制式）、EDS 鉴权抓取与自动刷新、EPG 导出与台标本地托管、多源自动切换、管理鉴权、控制台与状态页、LuCI 壳与安装/升级脚本 | 华为制式 FCC、时移三模 Router（`default_mode` / `local_rolling` / `http_template`）、QoS（FEC / Jitter）、`[splice]` 调参、CORS 与限流、部分 `[logging]` 键、`igmp_version` 等 IGMP 调参 |
+
+逐键口径以 `config.toml.example` 的 NOTE 与 [开发参考](tasks/docs/开发参考.md) 为准。
 
 ## 🚀 快速开始
 
@@ -31,27 +66,27 @@
 uclient-fetch -q -O - https://raw.githubusercontent.com/CGG888/OmniIPTV_Engine/refs/heads/main/packaging/openwrt/install.sh | sh
 ```
 
-脚本是交互式的，依次问：
+脚本是交互式的，依次会问：
 
-1. **GitHub 访问方式**：1) 直连 2) `gh-proxy.com` 3) `ghfast.top`（国内建议 2 或 3）；
+1. **GitHub 访问方式**：1) 直连 2) `gh-proxy.com` 3) `ghfast.top`（国内通常选 2 或 3）；
 2. 自动检查 `opkg` / `apk`、设备架构与下载工具；
-3. 已安装过时提示当前版本，确认后按更新处理（配置与数据库保留）；
+3. 已安装过时提示当前版本，确认后按**更新**处理（配置与数据库保留）；
 4. 取最新版本（也可指定版本号）→ 列资产 → 下载 → 校验 `sha256` → 装包 → 迁移配置 → 重启服务。
 
-非交互（脚本 / 自动化）：
+非交互（脚本 / 自动化）与预演：
 
 ```sh
 uclient-fetch -q -O /tmp/omniiptv-install.sh https://raw.githubusercontent.com/CGG888/OmniIPTV_Engine/refs/heads/main/packaging/openwrt/install.sh
 sh /tmp/omniiptv-install.sh -y -m ghfast -v 0.1.6    # 免交互、走镜像、锁版本
-sh /tmp/omniiptv-install.sh --check -m ghfast        # 只列出会装哪些资产
+sh /tmp/omniiptv-install.sh --check -m ghfast        # 只列出会装哪些资产，不安装
 ```
 
 参数：`-m direct|ghproxy|ghfast`、`-v <版本>`、`--check`、`--no-luci`、`-y`、`--allow-unverified`、`-b <url>`（局域网镜像，路由器完全连不上 GitHub 时用）。
-装好后 LuCI 的「服务 → OmniIPTV」也能检查更新并升级（API 依次尝试直连 → ghfast.top → gh-proxy.com → ghproxy.com）。
+无终端（cron / CI）时脚本不会提问，直接走 GitHub 官方源装最新版。装好后 LuCI 的「服务 → OmniIPTV」也能检查更新并升级（API 依次尝试直连 → ghfast.top → gh-proxy.com → ghproxy.com）。
 
 ### 手动安装
 
-产物是 musl 静态二进制 / 标准包，版本号与 [Releases](https://github.com/CGG888/OmniIPTV_Engine/releases) 一致：
+产物是 musl 静态二进制与标准包，版本号与 [Releases](https://github.com/CGG888/OmniIPTV_Engine/releases) 一致：
 
 ```sh
 # tar.gz（配置在 /etc/omniiptv/config.toml）
@@ -63,7 +98,7 @@ tar -C / -xzf omniiptv-engine-<版本>-openwrt-<架构>.tar.gz
 opkg install omniiptv-engine_<版本>_<架构>.ipk luci-app-omniiptv_<版本>_all.ipk
 ```
 
-发版矩阵默认 `core`（amd64 / x86_32 / arm64 / armv7 出 tar.gz + ipk/apk）与独立 MIPS job；MIPS 需自行用 OpenWrt SDK 编译（`packaging/openwrt/`）。
+发版矩阵默认 `core`（amd64 / x86_32 / arm64 / armv7 出 tar.gz + ipk/apk）与独立 MIPS job；MIPS 用 OpenWrt SDK 自行编译（`packaging/openwrt/`）。
 
 ### Linux（systemd）与源码构建
 
@@ -75,7 +110,7 @@ install -d /etc/omniiptv && install -m644 config.toml /etc/omniiptv/config.toml
 systemctl daemon-reload && systemctl enable --now omniiptv-engine
 ```
 
-源码构建依赖 Linux（`splice()`、IGMP 等）与 `rust-toolchain.toml` 固定的 Rust 版本：`cargo build --release`，然后 `cp config.toml.example config.toml` 并改网卡。
+源码构建依赖 Linux（`splice()`、IGMP）与 `rust-toolchain.toml` 固定的 Rust 版本：`cargo build --release`，再把 `config.toml.example` 复制为 `config.toml` 并改网卡。
 
 ## 📺 播放器接入
 
@@ -85,16 +120,16 @@ systemctl daemon-reload && systemctl enable --now omniiptv-engine
 | JSON 列表 | `/iptv.json` | TVBox / 影视壳风格 |
 | EPG | `/epg.xml`（或 `/epg.xml.gz`） | XMLTV；M3U 头里已写 `x-tvg-url` |
 
-回看需要支持 `catchup` / `catchup-source` 模板的播放器（SrcBox、Televizo 等），细节见 [使用参考](tasks/docs/使用参考.md)。
+回看需要播放器支持 `catchup` / `catchup-source` 模板（SrcBox、Televizo 等），细节见 [使用参考](tasks/docs/使用参考.md)。
 
 ## ⚙️ 配置要点
 
-- 配置 `config.toml`（打包版 `/etc/omniiptv/config.toml`），数据目录 `/var/lib/omniiptv`（勿用 NAND），日志 `/var/log/omniiptv`。
+- 配置 `config.toml`（打包版 `/etc/omniiptv/config.toml`），数据目录 `/var/lib/omniiptv`（勿放 NAND），日志 `/var/log/omniiptv`。
 - 多网卡网关必须设 `unicast_interface`（指向 IPTV 专网口），组播走 `multicast_interface`。
-- 改 `config.toml` 后需**重启进程**；控制台「设置」页的若干项可即时生效。
-- 管理鉴权在 `[server] admin_token_mode`（`off` / `write` / `all`），控制台「设置 → 服务器 / 网络参数」可切换与一键生成 token。
+- 改 `config.toml` 后需**重启进程**；控制台「设置」页里的网络热参数与端口可即时生效（保存后按提示重启）。
+- 管理鉴权在 `[server] admin_token_mode`（`off` / `write` / `all`），控制台「设置 → 服务器 / 网络参数」可切换并一键生成 token。
 
-完整说明（回看 / 时移、常见问题、接口一览、架构、鉴权细节）见 [使用参考](tasks/docs/使用参考.md)。
+回看 / 时移、常见问题、接口一览、架构与鉴权细节见 [使用参考](tasks/docs/使用参考.md)。
 
 ## 📖 文档
 
@@ -111,4 +146,4 @@ systemctl daemon-reload && systemctl enable --now omniiptv-engine
 
 ---
 
-> 最后更新：2026-12-13 00:30
+> 最后更新：2026-12-13 00:45
