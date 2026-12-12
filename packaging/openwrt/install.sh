@@ -174,6 +174,10 @@ build_header_config() {
         ARIA_HDRS="$ARIA_HDRS --header=Accept:application/octet-stream"
     fi
 }
+# Create the (possibly empty) header files before the first curl call: the
+# version resolution below already passes -K "$CURL_CFG", and curl refuses a
+# config file that does not exist yet. The later call adds the binary Accept.
+build_header_config
 
 download() { # $1 = url, $2 = output file
     url=$1; out=$2
@@ -214,18 +218,38 @@ fetch_text() { # $1 = url
 # ---------------------------------------------------------------------------
 # 3. Resolve the release version
 # ---------------------------------------------------------------------------
+# GitHub throttles anonymous API calls (shared NATs get `403 rate limit
+# exceeded`), and a private repo hides the redirect behind a login. So the
+# newest tag is read from the *page* redirect first — it uses no API quota —
+# and the API JSON is kept for what only it can do (asset ids, digests).
+latest_tag_from_redirect() {
+    u="https://github.com/$REPO/releases/latest"
+    if have curl; then
+        eff=$(curl -fsSL -o /dev/null -w '%{url_effective}' "$u" 2>/dev/null || true)
+    elif have wget; then
+        eff=$(wget -q -S -O /dev/null "$u" 2>&1 | sed -n 's/.*[Ll]ocation: *//p' | head -n1 | tr -d '\r')
+    else
+        eff=""
+    fi
+    case "$eff" in
+        */releases/tag/*) printf '%s\n' "${eff##*/}" | sed 's/^v//' ;;
+    esac
+}
+
 if [ -n "$BASE_OVERRIDE" ]; then
     [ -n "$VERSION" ] || die "-b <base> needs an explicit -v <version> (the release API is bypassed)"
     BASE="${BASE_OVERRIDE%/}"
 elif [ -z "$VERSION" ]; then
     say "release: resolving the latest tag …"
-    REL_JSON=$(fetch_text "https://api.github.com/repos/$REPO/releases/latest" || true)
-    if [ -z "$REL_JSON" ]; then
-        [ -n "$TOKEN" ] && die "could not reach the GitHub API even with a token; pass -v <version>"
-        die "could not reach the GitHub API (private repo? set OMNI_TOKEN=<pat>); or pass -v <version>"
-    fi
+    API_ERR="$DL_DIR/api.err"
+    REL_JSON=$(fetch_text "https://api.github.com/repos/$REPO/releases/latest" 2>"$API_ERR" || true)
     VERSION=$(printf '%s' "$REL_JSON" | sed -n 's/.*"tag_name"[[:space:]]*:[[:space:]]*"v\{0,1\}\([^"]*\)".*/\1/p' | head -n1)
-    [ -n "$VERSION" ] || die "could not parse the latest version (pass -v <version>)"
+    if [ -z "$VERSION" ]; then
+        VERSION=$(latest_tag_from_redirect || true)
+    fi
+    [ -n "$VERSION" ] || { [ -s "$API_ERR" ] && sed 's/^/  api: /' "$API_ERR" >&2;
+        [ -n "$TOKEN" ] && die "could not resolve the latest version even with a token; pass -v <version>"
+        die "could not resolve the latest version (private repo? set OMNI_TOKEN=<pat>); or pass -v <version>"; }
 fi
 [ -n "$BASE" ] || BASE="https://github.com/$REPO/releases/download/v$VERSION"
 
@@ -235,8 +259,7 @@ fi
 # asset by id; anonymous/public mirrors keep using the plain download URLs.
 if [ -n "$TOKEN" ] && [ -z "$BASE_OVERRIDE" ]; then
     API_MODE=1
-    build_header_config
-    [ -n "$REL_JSON" ] || REL_JSON=$(fetch_text "https://api.github.com/repos/$REPO/releases/tags/v$VERSION" || true)
+    [ -n "$REL_JSON" ] || REL_JSON=$(fetch_text "https://api.github.com/repos/$REPO/releases/tags/v$VERSION" 2>/dev/null || true)
     [ -n "$REL_JSON" ] || die "token set but the release API is unreachable for v$VERSION"
     ACCEPT="Accept: application/octet-stream"
 fi
