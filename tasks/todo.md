@@ -4633,10 +4633,12 @@ P2 = 包管理器产物（.ipk 已有，补 .apk）+ 一键安装脚本；P3 = r
 - [x] 2. [gate] 本地门禁（sync → check → test → build amd64 ∥ build mipsel）全阶段 pass
 - [x] 3. [verify] 设备换装 0.1.5 二进制并验收（running/enabled、--version、--config-check、FCC/组播实测）
 - [x] 4. [release] preflight 绿 → 打 tag v0.1.5 并推送
-- [ ] 5. [release] 核对 Release 资产（tar.gz/ipk/apk/sha256sums/install.sh）与 run 结论
-- [ ] 6. [docs] 更新日志/台账/本清单 Review 收尾
+- [x] 5. [release] 核对 Release 资产（tar.gz/ipk/apk/sha256sums/install.sh）与 run 结论
+- [x] 6. [docs] 更新日志/台账/本清单 Review 收尾
 
 ## Review
 
 2026-12-12 13:24: 版本号提交 1a4648f；门禁 run 6 五阶段 pass；设备换装 1a4648f amd64（v0.1.5、schema v1、m3u 176 条 fcc、FCC 8s 11.4MB）后验收通过。
 2026-12-12 13:25: tag v0.1.5 推送成功（pre-push 对新 tag 只校验末端提交），GitHub release run 48936143229 启动。
+2026-12-12 14:20: arm64 三次修链失败链：`unsupported linker arg: --fix-cortex-a53-843419`（c99846e 垫片过滤）→ `ring` 找不到 `aarch64-linux-musl-gcc`（07b76ab 保留 cargo-zigbuild）→ `duplicate symbol: _start/_start_c`（f0cedc8 加 `-nostartfiles` 仍复现）。中间 89e6a81 的调试垫片提交被 PowerShell 的 `Get-Content/Set-Content` 写坏（BOM + 中文乱码、`on:` 丢失），改用 `f0cedc8` 版本恢复，并由 `-C link-self-contained=no` 把 crt 交给 zig（8670e49）。
+2026-12-12 14:47: run 48942666316 全绿（Resolve / 6 架构 build / Publish GitHub Release 均 success）；`v0.1.5` Release 已发布，19 个资产：amd64·x86_32·arm64·armv7·mipsel 五个 tar.gz、五组 ipk/apk、luci 双格式、`install.sh`、`sha256sums.txt`（arm64 tar.gz 5,135,199 B）。
