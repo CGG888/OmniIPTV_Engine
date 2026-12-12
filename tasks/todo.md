@@ -4623,3 +4623,20 @@ P2 = 包管理器产物（.ipk 已有，补 .apk）+ 一键安装脚本；P3 = r
 
 2026-12-12 06:35: P2/P3 落地（`f22894e`）；release.yml 经 `yaml.safe_load` 校验，行尾归一 LF。体积口径：7 个 tar.gz ≈38 MB、4 架构 ×2 格式 ≈45 MB，故 armv6/armv5 只发 tar.gz。
 2026-12-12 06:40: 实机 `sh install.sh --check` 输出正确（opkg → `_x86_64.ipk` + `luci-app-omniiptv_0.1.4_all.ipk`）；从 870cdd2 的 amd64 产物重建 4 个包（ipk 5,634,092 / apk 5,608,731 / luci ipk 9,790 / luci apk 9,152），`apk --usermode add` 装进 fake root 验证文件与元数据正确（post-install 在 WSL1 因 unshare 报 127，属预期）；修 apk 系统 LuCI 资产名（`870cdd2`）。
+
+# v0.1.5 发版
+
+背景：用户要求发布 v0.1.5。版本号（根 Cargo.toml / Cargo.lock / packaging 的 Makefile·pack-one·install.sh 注释）统一到 0.1.5，实机换装 1a4648f amd64 二进制后验收通过，打 v0.1.5 tag 触发 release.yml 多架构构建与 Release 发布。
+
+## 任务清单
+- [x] 1. [version] 版本号 0.1.4 → 0.1.5（Cargo.toml/lock、packaging）
+- [x] 2. [gate] 本地门禁（sync → check → test → build amd64 ∥ build mipsel）全阶段 pass
+- [x] 3. [verify] 设备换装 0.1.5 二进制并验收（running/enabled、--version、--config-check、FCC/组播实测）
+- [x] 4. [release] preflight 绿 → 打 tag v0.1.5 并推送
+- [ ] 5. [release] 核对 Release 资产（tar.gz/ipk/apk/sha256sums/install.sh）与 run 结论
+- [ ] 6. [docs] 更新日志/台账/本清单 Review 收尾
+
+## Review
+
+2026-12-12 13:24: 版本号提交 1a4648f；门禁 run 6 五阶段 pass；设备换装 1a4648f amd64（v0.1.5、schema v1、m3u 176 条 fcc、FCC 8s 11.4MB）后验收通过。
+2026-12-12 13:25: tag v0.1.5 推送成功（pre-push 对新 tag 只校验末端提交），GitHub release run 48936143229 启动。

@@ -319,9 +319,31 @@ jobs:
 
       - name: Build (static musl)
         run: |
-          cargo zigbuild --release --locked \
-            --target "$TRIPLE" \
-            -p omniiptv-engine --bin omniiptv-engine
+          if [ "$TRIPLE" = "aarch64-unknown-linux-musl" ]; then
+            # rustc 1.98.1 为 aarch64 musl 目标默认带上 --fix-cortex-a53-843419（GNU ld 专用），
+            # zig 自带的 clang 驱动会直接 "unsupported linker arg" 拒绝链接。这里生成一个垫片：
+            # 丢掉该选项后原样转交 zig cc；其它架构仍走 cargo zigbuild。
+            cat > "$RUNNER_TEMP/zigcc-arm64.sh" <<'SHIM'
+          #!/bin/bash
+          set -euo pipefail
+          args=()
+          for a in "$@"; do
+            case "$a" in
+              --fix-cortex-a53-843419|-Wl,--fix-cortex-a53-843419|-Wl,-fix-cortex-a53-843419) continue ;;
+              *) args+=("$a") ;;
+            esac
+          done
+          exec zig cc -target aarch64-linux-musl "${args[@]}"
+          SHIM
+            chmod +x "$RUNNER_TEMP/zigcc-arm64.sh"
+            RUSTFLAGS="-C linker=$RUNNER_TEMP/zigcc-arm64.sh" \
+              cargo build --release --locked --target "$TRIPLE" \
+              -p omniiptv-engine --bin omniiptv-engine
+          else
+            cargo zigbuild --release --locked \
+              --target "$TRIPLE" \
+              -p omniiptv-engine --bin omniiptv-engine
+          fi
 
       - name: Verify binary is statically linked
         run: |
