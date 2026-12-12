@@ -268,13 +268,32 @@ cmd_upgrade() {
 	dir="$TMPDIR/omniiptv-upgrade.$$"
 	mkdir -p "$dir"
 	tar -xzf "$pkg" -C "$dir" || { rm -rf "$dir"; echo "error=tarball is not a valid archive"; return 1; }
-	newbin=$(find "$dir" -type f -name omniiptv-engine | head -n1)
+	# The tarball also carries /etc/init.d/omniiptv-engine, and `find | head -n1`
+	# used to pick *that* shell script over the ELF (it sorts first) - a router
+	# upgraded with v0.1.5 ended up with the init script installed as the engine.
+	# Prefer the documented path and refuse anything that is not an ELF.
+	newbin="$dir/usr/local/bin/omniiptv-engine"
+	if [ ! -s "$newbin" ]; then
+		newbin=$(find "$dir" -type f -name omniiptv-engine | head -n1)
+	fi
 	[ -n "$newbin" ] || { rm -rf "$dir" "$pkg"; echo "error=tarball has no omniiptv-engine binary"; return 1; }
+	if ! head -c 4 "$newbin" | grep -q "ELF"; then
+		rm -rf "$dir" "$pkg"
+		echo "error=the archive does not carry a runnable engine binary ($newbin)"
+		return 1
+	fi
 	chmod 0755 "$newbin"
 	cp "$PROG" "$PROG.prev" 2>/dev/null || true
 	mv "$newbin" "$PROG"
 	"$PROG" --config "$CONF" --config-migrate >/dev/null 2>&1 || echo "warning=config migration failed"
 	"$INIT" restart >/dev/null 2>&1 || true
+	if ! "$PROG" --version >/dev/null 2>&1; then
+		[ -s "$PROG.prev" ] && mv -f "$PROG.prev" "$PROG"
+		"$INIT" restart >/dev/null 2>&1 || true
+		rm -rf "$dir" "$pkg"
+		echo "error=the new binary does not run; rolled back"
+		return 1
+	fi
 	rm -rf "$dir" "$pkg"
 	echo "version=$("$PROG" --version 2>/dev/null | head -n1 | awk '{print $2}')"
 	echo "ok=1"
