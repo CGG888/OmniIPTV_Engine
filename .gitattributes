@@ -10,4 +10,6 @@
 *.yaml text eol=lf
 
 # OpenWrt packaging assets (init scripts etc.) must be LF.
-packaging/openwrt/* text eol=lf
+packaging/openwrt/** text eol=lf
+# The LuCI shell files are executed by /bin/sh and by rpcd on OpenWrt.
+packaging/openwrt/pkg/**/usr/libexec/* text eol=lf

@@ -129,6 +129,11 @@ sh packaging/openwrt/install.sh -v <版本>
 - 设备能直连 GitHub：`sh install.sh -v 0.1.5`；本仓库是私有的，脚本会提示用 `OMNI_TOKEN=<有 repo 权限的 PAT>` 传令牌（令牌只作为请求头，不进命令行参数、不落盘）。
 - 设备连不上 GitHub：在任一机器上把 Release 资产（`*.ipk`/`*.apk` 与 `sha256sums.txt`）放进一个目录，`python3 -m http.server 8099`，设备执行 `sh install.sh -b http://<那台机器>:8099 -v 0.1.5`。
 
+装好之后，LuCI 的「服务 → OmniIPTV」页面能直接检查更新并升级：API 依次尝试**直连 →
+`ghfast.top` → `gh-proxy.com` → `ghproxy.com`**；私有仓库要把带 `repo` 权限的 PAT 写进
+`/etc/omniiptv/update.token`（`chmod 600`），否则匿名请求会 404。升级会校验 Release 资产里的
+sha256 `digest`，再替换二进制、迁移配置并重启服务。
+
 ### OpenWrt（预编译包）
 
 产物是 musl 静态二进制，解压即用，配置在 `/etc/omniiptv/config.toml`：

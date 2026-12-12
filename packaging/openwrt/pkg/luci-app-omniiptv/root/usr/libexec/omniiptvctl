@@ -96,62 +96,136 @@ cmd_set_port() {
 }
 
 # ---------------------------------------------------------------------------
-# upgrade: download a release tarball (or an .ipk), verify, replace, restart
+# upgrade: resolve the latest release through GitHub or a public mirror
 # ---------------------------------------------------------------------------
+#
+# Private repos need a token: anonymous `api.github.com` answers 404 and the
+# public mirrors refuse the request as well. Put a PAT with `repo` scope into
+# UPDATE_TOKEN (mode 0600) and every request here is authorised. On a public
+# repo the file is optional and the mirrors are pure fallbacks (they are tried
+# when the direct connection is unreachable; the token is never sent to them).
+UPDATE_TOKEN=${OMNI_UPDATE_TOKEN:-/etc/omniiptv/update.token}
+GH_REPO=${OMNI_GH_REPO:-CGG888/OmniIPTV_Engine}
+# Ordered fallbacks. `direct` means no prefix; a bare empty word would be
+# swallowed by word splitting, so the first entry is named explicitly.
+GH_CHANNELS="direct https://ghfast.top/ https://gh-proxy.com/ https://ghproxy.com/"
 
-http_get() { # http_get <url> <out>
+# channel_prefix <name>: the URL prefix of a channel ("direct" -> none).
+channel_prefix() { [ "$1" = direct ] && echo "" || echo "$1"; }
+
+release_token() { [ -s "$UPDATE_TOKEN" ] && tr -d "\r\n" < "$UPDATE_TOKEN" || true; }
+
+http_get() { # http_get <url> <out> [<accept>]
+	_url=$1
+	_out=$2
+	_accept=${3:-}
+	_cfg="$TMPDIR/omniiptv-http.cfg"
+	: > "$_cfg"
+	TOKEN=$(release_token)
+	if [ -n "$TOKEN" ]; then
+		printf 'header = "Authorization: Bearer %s"\n' "$TOKEN" >> "$_cfg"
+	fi
+	if [ -n "$_accept" ]; then
+		printf 'header = "Accept: %s"\n' "$_accept" >> "$_cfg"
+	fi
+	chmod 600 "$_cfg" 2>/dev/null || true
 	if command -v curl >/dev/null 2>&1; then
-		curl -fsSL --connect-timeout 8 "$1" -o "$2"
+		curl -fsSL --connect-timeout 10 -K "$_cfg" "$_url" -o "$_out"
 	elif command -v wget >/dev/null 2>&1; then
-		wget -q -O "$2" "$1"
+		[ -z "$TOKEN" ] || { echo "error=private repo needs curl (wget cannot carry the token)" >&2; return 1; }
+		wget -q -O "$_out" "$_url"
 	else
 		echo "error=neither curl nor wget is installed" >&2
 		return 1
 	fi
 }
 
-# Target-arch suffix used in the release asset names.
-arch_suffix() {
+# Asset names come from release.yml: <product>-<version>-<label>.tar.gz.
+release_label() {
 	if [ -n "${OMNI_RELEASE_ARCH:-}" ]; then
 		echo "$OMNI_RELEASE_ARCH"
 		return
 	fi
 	case "$(uname -m)" in
-		x86_64) echo x86_64 ;;
-		aarch64) echo aarch64_cortex-a53 ;;
-		armv7l) echo arm_cortex-a7 ;;
-		mips) echo mipsel_24kc ;;
+		x86_64|amd64) echo amd64 ;;
+		i386|i486|i586|i686) echo x86_32 ;;
+		aarch64) echo arm64 ;;
+		armv7l) echo armv7 ;;
+		armv6l) echo armv6 ;;
+		armv5*) echo armv5 ;;
+		mips) echo mipsel ;;
 		*) uname -m ;;
 	esac
 }
 
-# resolve the latest release through the direct API, then a public mirror.
+# The release body is one long line; `},{` only ever separates two array items
+# (nested objects such as `uploader` start with `:{`), so one asset per line.
+asset_record() { # asset_record <json-file> <asset-name>
+	# Pretty-printed JSON separates array items with `},<indent>{`; nested
+	# objects (e.g. `uploader`) start with `:{`, so this split is unambiguous.
+	tr -d '\n' < "$1" | sed 's/": *"/":"/g' | sed 's/},[ 	]*{/}\n{/g' | grep -F "\"name\":\"$2\"" | head -n1
+}
+
+asset_id() { # asset_id <asset-record>
+	printf '%s' "$1" | sed -n 's|.*"url":"https://api.github.com/repos/[^"]*/releases/assets/\([0-9][0-9]*\)".*|\1|p' | head -n1
+}
+
+asset_browser_url() {
+	printf '%s' "$1" | sed -n 's|.*"browser_download_url":"\([^"]*\)".*|\1|p' | head -n1
+}
+
+asset_digest() {
+	printf '%s' "$1" | sed -n 's/.*"digest":"sha256:\([0-9a-f][0-9a-f]*\)".*/\1/p' | head -n1
+}
+
+# Resolve <base>/releases/latest; echoes the prefix that worked.
 gh_latest_json() {
-	for prefix in "" "https://ghproxy.com/"; do
-		if http_get "${prefix}https://api.github.com/repos/CGG888/OmniIPTV_Engine/releases/latest" "$TMPDIR/omniiptv-release.json" 2>/dev/null; then
-			[ -s "$TMPDIR/omniiptv-release.json" ] && { echo "$prefix"; return 0; }
+	for ch in $GH_CHANNELS; do
+		prefix=$(channel_prefix "$ch")
+		url="${prefix}https://api.github.com/repos/$GH_REPO/releases/latest"
+		if http_get "$url" "$TMPDIR/omniiptv-release.json" "application/vnd.github+json" 2>/dev/null &&
+			grep -q '"tag_name"' "$TMPDIR/omniiptv-release.json" 2>/dev/null; then
+			echo "$prefix"
+			return 0
 		fi
 	done
 	return 1
 }
 
 cmd_upgrade_check() {
-	arch=$(arch_suffix)
-	prefix=$(gh_latest_json) || { echo "error=cannot reach the release API"; return 1; }
-	tag=$(sed -n 's/.*"tag_name"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' "$TMPDIR/omniiptv-release.json" | head -n1)
-	url=$(sed -n "s|.*\"browser_download_url\"[[:space:]]*:[[:space:]]*\"\([^\"]*openwrt-$arch\.tar\.gz\)\".*|\1|p" "$TMPDIR/omniiptv-release.json" | head -n1)
-	sha_url=$(sed -n "s|.*\"browser_download_url\"[[:space:]]*:[[:space:]]*\"\([^\"]*openwrt-$arch\.tar\.gz\.sha256\)\".*|\1|p" "$TMPDIR/omniiptv-release.json" | head -n1)
+	prefix=$(gh_latest_json) || {
+		echo "error=cannot reach the release API (private repo? write a PAT into $UPDATE_TOKEN; ghfast.top / gh-proxy.com fallbacks were tried)"
+		return 1
+	}
+	json="$TMPDIR/omniiptv-release.json"
+	label=$(release_label)
+	tag=$(sed -n 's/.*"tag_name"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' "$json" | head -n1)
+	name=$(tr -d '\n' < "$json" | grep -o "omniiptv-engine-[^\"]*-$label\\.tar\\.gz" | head -n1)
+	rec=""
+	[ -n "$name" ] && rec=$(asset_record "$json" "$name")
+	url=""
+	sha=""
+	id=""
+	if [ -n "$rec" ]; then
+		url=$(asset_browser_url "$rec")
+		sha=$(asset_digest "$rec")
+		id=$(asset_id "$rec")
+	fi
+	# With a token, the API asset endpoint is the only reliable private-repo
+	# download (browser_download_url answers 404 there).
+	if [ -n "$(release_token)" ] && [ -n "$id" ]; then
+		url="https://api.github.com/repos/$GH_REPO/releases/assets/$id"
+	fi
 	echo "tag=${tag:-}"
 	echo "current=$("$PROG" --version 2>/dev/null | head -n1 | awk '{print $2}')"
-	echo "arch=$arch"
+	echo "arch=$label"
 	echo "url=$url"
-	echo "sha_url=$sha_url"
-	sha=""
-	if [ -n "$sha_url" ] && http_get "${prefix:-}$sha_url" "$TMPDIR/omniiptv-release.sha256" 2>/dev/null; then
-		sha=$(awk '{print $1}' "$TMPDIR/omniiptv-release.sha256" | head -n1)
-	fi
-	echo "sha=$sha"
+	echo "sha_url="
+	echo "sha=${sha:-}"
+	echo "asset=$name"
 	echo "channel=${prefix:-github}"
+	[ -n "$url" ] || { echo "error=this release has no $label tarball"; return 1; }
+	[ -n "$sha" ] || echo "warn=this release carries no digest; the download cannot be verified"
 }
 
 # cmd_upgrade <tarball-url> <sha256|"">
@@ -160,10 +234,28 @@ cmd_upgrade() {
 	want=$2
 	[ -n "$url" ] || { echo "error=no download url"; return 1; }
 	pkg="$TMPDIR/omniiptv-upgrade.tar.gz"
-	if ! http_get "$url" "$pkg"; then
-		echo "error=download failed: $url"
-		return 1
-	fi
+	ok=0
+	for ch in $GH_CHANNELS; do
+		prefix=$(channel_prefix "$ch")
+		case $url in
+		https://api.github.com/*)
+			# Never forward the token to a public mirror.
+			[ -z "$prefix" ] || continue
+			u=$url
+			accept="application/octet-stream"
+			;;
+		*)
+			u="${prefix}${url}"
+			accept=""
+			;;
+		esac
+		if http_get "$u" "$pkg" "$accept"; then
+			ok=1
+			break
+		fi
+		echo "note=mirror failed: ${prefix:-direct}"
+	done
+	[ "$ok" = 1 ] || { rm -f "$pkg"; echo "error=download failed: $url"; return 1; }
 	if [ -n "$want" ]; then
 		got=$(sha256sum "$pkg" | awk '{print $1}')
 		[ "$got" = "$want" ] || { rm -f "$pkg"; echo "error=sha256 mismatch (got $got)"; return 1; }

@@ -263,7 +263,7 @@ function upgradeCard() {
 	return E('section', { class: 'omni-card' }, [
 		E('div', { class: 'omni-card-head' }, [
 			E('h3', _('升级')),
-			E('span', { class: 'omni-muted' }, _('从 GitHub Release 取与当前架构匹配的包，校验 sha256 后替换并迁移配置。'))
+			E('span', { class: 'omni-muted' }, _('从 GitHub Release 取与当前架构匹配的包；直连不可达时自动改走 ghfast.top / gh-proxy.com 镜像，校验 sha256 后替换并迁移配置。'))
 		]),
 		E('div', { id: 'omni-upgrade-info', class: 'omni-upgrade-info' }, _('尚未检查更新')),
 		E('div', { class: 'omni-actions' }, [
@@ -283,6 +283,7 @@ function upgradeCard() {
 						} else {
 							info.className = 'omni-upgrade-info';
 							info.textContent = _('发现新版本 %s（当前 %s，渠道 %s）').format(r.tag || '?', r.current || '?', r.channel);
+							if (r.warn) info.textContent += ' · ' + r.warn;
 						}
 					}).catch(function (e) { info.className = 'omni-upgrade-info is-error'; info.textContent = e.message; });
 				})

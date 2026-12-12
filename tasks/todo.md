@@ -4659,3 +4659,18 @@ P2 = 包管理器产物（.ipk 已有，补 .apk）+ 一键安装脚本；P3 = r
 
 ## Review
 2026-12-12 15:19: 修正三处并提交 `3c2e35e`（install.sh / release.yml / README）；门禁五阶段 pass；实机 `-b http://192.168.88.108:8099 -v 0.1.5` 复装成功（sha256 OK、opkg 重装、服务 running、`console : http://192.168.88.254:8089/console`）；已推送，CI `48946167638` 的 check 已绿、test 进行中。
+
+# LuCI 检查更新接镜像与私有仓库 token（2026-12-12）
+
+## 背景
+用户反馈 LuCI「检查更新」报 `error=cannot reach the release API`，要求接 ghfast.top 与 gh-proxy.com 两个镜像。
+
+## 任务清单
+- [x] 1. [壳] `omniiptvctl` 通道列表改为 direct → ghfast.top → gh-proxy.com → ghproxy.com（空前缀用 direct 名，避免被分词吞掉）
+- [x] 2. [壳] 私有仓库 token：`/etc/omniiptv/update.token`（0600）+ Bearer 头 + API 资产端点（Accept octet-stream）
+- [x] 3. [壳] sha256 改取 Release 资产 `digest`；资产名匹配补 `openwrt-` 段；LuCI 卡片补镜像说明与 warn 行
+- [x] 4. [文档] `开发参考.md` 升级段、README 升级说明、`文档更新日志.md`、`任务台账.md`
+- [x] 5. [实机] 设备装 token 文件后 `upgrade-check` 直连出 tag/sha；按该 sha 下载 5.48 MB 校验一致
+- [ ] 6. [实机] `omniiptvctl upgrade` 全链路（换二进制 + migrate + 重启）
+- [ ] 7. [门禁/验收] 重建 luci ipk → 设备复装 → 本地门禁 → 验收 → 推送 → CI
+
