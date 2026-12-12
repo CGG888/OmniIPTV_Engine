@@ -4671,6 +4671,8 @@ P2 = 包管理器产物（.ipk 已有，补 .apk）+ 一键安装脚本；P3 = r
 - [x] 3. [壳] sha256 改取 Release 资产 `digest`；资产名匹配补 `openwrt-` 段；LuCI 卡片补镜像说明与 warn 行
 - [x] 4. [文档] `开发参考.md` 升级段、README 升级说明、`文档更新日志.md`、`任务台账.md`
 - [x] 5. [实机] 设备装 token 文件后 `upgrade-check` 直连出 tag/sha；按该 sha 下载 5.48 MB 校验一致
-- [ ] 6. [实机] `omniiptvctl upgrade` 全链路（换二进制 + migrate + 重启）
-- [ ] 7. [门禁/验收] 重建 luci ipk → 设备复装 → 本地门禁 → 验收 → 推送 → CI
+- [x] 6. [实机] `omniiptvctl upgrade` 全链路（换二进制 + migrate + 重启）
+- [x] 7. [门禁/验收] 重建 luci ipk → 设备复装 → 本地门禁 → 验收 → 推送 → CI
 
+## Review
+- 2026-12-12 16:45: 通道（direct/ghfast.top/gh-proxy.com/ghproxy.com，空前缀分词 bug 已修）、私有仓 token（`/etc/omniiptv/update.token`，header 去换行）、资产匹配 + digest（`asset_record` 压空格、按 `},<空格>{` 切分，避开嵌套 uploader 拆记录）、curl `--http1.1 --retry 3 --retry-all-errors`（914 s 后 `HTTP/2 stream 1 reset` 解决）、`grep` 无匹配不再被 `set -e` 中止。**实机致命 bug**：发布 tar.gz 里 `/etc/init.d/omniiptv-engine` 与 `/usr/local/bin/omniiptv-engine` 同名，`find|head -n1` 选中 init 脚本 ⇒ 升级后服务起不来；改为固定路径 + ELF 魔数 + `--version` 冒烟 + 失败回滚 `.prev`。整包升级实测：5.48 MB/931 s、sha256 通过、换入 12,021,672 B 引擎、status=running、version=0.1.5；ipk 重打包（engine+luci 0.1.5）回装实机。门禁 `a883188` pass，验收 passed，已推 `github/main`，CI run 48952492025 success。(commit a883188)
