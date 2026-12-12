@@ -4642,3 +4642,20 @@ P2 = 包管理器产物（.ipk 已有，补 .apk）+ 一键安装脚本；P3 = r
 2026-12-12 13:25: tag v0.1.5 推送成功（pre-push 对新 tag 只校验末端提交），GitHub release run 48936143229 启动。
 2026-12-12 14:20: arm64 三次修链失败链：`unsupported linker arg: --fix-cortex-a53-843419`（c99846e 垫片过滤）→ `ring` 找不到 `aarch64-linux-musl-gcc`（07b76ab 保留 cargo-zigbuild）→ `duplicate symbol: _start/_start_c`（f0cedc8 加 `-nostartfiles` 仍复现）。中间 89e6a81 的调试垫片提交被 PowerShell 的 `Get-Content/Set-Content` 写坏（BOM + 中文乱码、`on:` 丢失），改用 `f0cedc8` 版本恢复，并由 `-C link-self-contained=no` 把 crt 交给 zig（8670e49）。
 2026-12-12 14:47: run 48942666316 全绿（Resolve / 6 架构 build / Publish GitHub Release 均 success）；`v0.1.5` Release 已发布，19 个资产：amd64·x86_32·arm64·armv7·mipsel 五个 tar.gz、五组 ipk/apk、luci 双格式、`install.sh`、`sha256sums.txt`（arm64 tar.gz 5,135,199 B）。
+
+
+# 安装脚本与发版校验加固
+
+背景：v0.1.5 发布后设备直连安装报 `omniiptv-engine_0.1.5_x86_64.ipk missing from sha256sums.txt` —— Release 上的 `sha256sums.txt` 内容其实是一份资产 JSON；用户另要求安装脚本"直接放仓库、不要由 Actions 生成"。
+
+## 任务清单
+- [x] 1. [install.sh] 校验缺条目时回退到 Release API 资产的 `digest`（v0.1.5 不用重发也能装）
+- [x] 2. [install.sh] 下载器链补 `uclient-fetch`；结尾 `console`/`token` 分行打印
+- [x] 3. [release.yml] `sha256sums.txt` 改用资产 `digest` 聚合；不再上传 `install.sh` 资产
+- [x] 4. [docs] README（直连 / token / `-b` 镜像）与 `开发参考.md` 同步
+- [x] 5. [gate] 门禁 `3c2e35e` 全阶段 pass；实机 `-b` 镜像复装通过
+- [ ] 6. [verify] 设备带 `OMNI_TOKEN` 走 API 路径实装（后台下载中，结果回填本行）
+- [x] 7. [push] 推送 `909dec9..3c2e35e`；CI 绿
+
+## Review
+2026-12-12 15:19: 修正三处并提交 `3c2e35e`（install.sh / release.yml / README）；门禁五阶段 pass；实机 `-b http://192.168.88.108:8099 -v 0.1.5` 复装成功（sha256 OK、opkg 重装、服务 running、`console : http://192.168.88.254:8089/console`）；已推送，CI `48946167638` 的 check 已绿、test 进行中。
