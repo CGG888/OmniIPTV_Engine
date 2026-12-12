@@ -4701,3 +4701,14 @@ P2 = 包管理器产物（.ipk 已有，补 .apk）+ 一键安装脚本；P3 = r
 
 ## Review
 2026-12-12 21:20: 用户 Kwrt 25.12.0-rc3（mipsel_24kc）跑 `./install.sh` 选 gh-proxy 后报"无法解析最新版本（私有仓库？…）"。根因：脚本只认 `releases/latest` 的 HEAD 302，而 gh-proxy 这类镜像自己跟随 302 回 200 不带 Location；加上该网络 `curl: (7)` 连不上 api.github.com，两条通道全断。修复为三级兜底（HEAD 302 → releases 页面 → CHANGELOG on main），并把提示改成网络口径。设备实测：把 API_BASE 换成 `http://127.0.0.1:9` 后三条通道均解析出 v0.1.6。commit 0528f09。
+
+# README 精简（2026-12-13）
+
+## 任务清单
+- [x] 1. [docs]：当前 README 全文备份到 tasks/README.full-2026-12-13.md（逐字节 UTF-8 副本）
+- [x] 2. [docs]：README 参考 rtp2httpd 结构精简（20.3 KB → 6.6 KB）
+- [x] 3. [docs]：用户向细节（回看时移 / 常见问题 / 接口一览 / 架构 / 配置详解 / 播放器接法）收进 tasks/docs/使用参考.md 并从 README 链接
+- [x] 4. [docs]：更新日志 + 台账登记
+
+## Review
+2026-12-13 00:30: 用户要求备份 README 后参考 rtp2httpd 精简。备份用 node copyFileSync 逐字节复制（避免 PowerShell 重定向写成 UTF-16）；新版按「核心功能 / 快速开始 / 播放器接入 / 配置要点 / 文档 / 许可」组织，安装段保留交互菜单与非交互参数，深度内容迁到 tasks/docs/使用参考.md。
