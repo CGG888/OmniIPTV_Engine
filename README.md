@@ -118,8 +118,30 @@ tar -C / -xzf omniiptv-engine-<版本>-openwrt-<架构>.tar.gz
 /etc/init.d/omniiptv-engine start
 ```
 
-- 预编译包由 GitHub Actions 输出，见 [Releases](https://github.com/CGG888/OmniIPTV_Engine/releases)。
-  **当前 `release.yml` 仅启用 `amd64`**，其余架构（x86_32 / arm64 / armv7 / armv6 / armv5）已在 `ALL_TARGETS` 中注释，验证通过后取消注释即可恢复。
+更省事的一键安装（自动挑 `.ipk`/`.apk`、校验 sha256、迁移配置、拉起服务）：
+
+```sh
+sh packaging/openwrt/install.sh -v <版本>
+```
+
+安装脚本**就是仓库里的 `packaging/openwrt/install.sh`**，不由发版流水线生成（发版失败也不会留下旧脚本）：
+
+- 设备能直连 GitHub：`sh install.sh -v 0.1.5`；本仓库是私有的，脚本会提示用 `OMNI_TOKEN=<有 repo 权限的 PAT>` 传令牌（令牌只作为请求头，不进命令行参数、不落盘）。
+- 设备连不上 GitHub：在任一机器上把 Release 资产（`*.ipk`/`*.apk` 与 `sha256sums.txt`）放进一个目录，`python3 -m http.server 8099`，设备执行 `sh install.sh -b http://<那台机器>:8099 -v 0.1.5`。
+
+### OpenWrt（预编译包）
+
+产物是 musl 静态二进制，解压即用，配置在 `/etc/omniiptv/config.toml`：
+
+```sh
+tar -C / -xzf omniiptv-engine-<版本>-openwrt-<架构>.tar.gz
+/etc/init.d/omniiptv-engine enable
+/etc/init.d/omniiptv-engine start
+```
+
+- 预编译包由 GitHub Actions 输出，见 [Releases](https://github.com/CGG888/OmniIPTV_Engine/releases)；
+  `release.yml` 的 `ALL_TARGETS` 覆盖 `amd64 / x86_32 / arm64 / armv7 / armv6 / armv5`（MIPS 24kec 由独立 job 出包），
+  发版时按 `targets` 输入选择 `core`（默认）或 `full`。
 - **MIPS（ramips / ath79 等）**：Rust stable 不再提供 MIPS 预编译 std，自动化无法出包。请用 OpenWrt SDK 源码编译 —— 把 `packaging/openwrt/` 下的 `Makefile` 与 `omniiptv-engine.init` 放入 SDK 的 `package/omniiptv-engine/`，执行 `make package/omniiptv-engine/compile`；打包细节见 `packaging/openwrt/package-static.sh`。
 
 ### Linux（systemd）

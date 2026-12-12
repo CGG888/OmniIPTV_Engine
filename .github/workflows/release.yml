@@ -1014,9 +1014,10 @@ jobs:
           echo "os          : $(grep -h PRETTY_NAME /etc/os-release 2>/dev/null | cut -d= -f2- | tr -d '"')"
           echo "release     : id=$RELEASE_ID tag=$TAG"
 
-      # The installer script is published as a release asset so the copy-paste
-      # one-liner `releases/latest/download/install.sh` always matches this tag.
-      - name: Checkout (for install.sh)
+      # install.sh is *not* produced here: the repo copy
+      # `packaging/openwrt/install.sh` is the only source of truth, so a broken
+      # release run can never leave a stale installer behind.
+      - name: Checkout (for release notes)
         uses: actions/checkout@v4
 
       - name: Combine the per-arch checksums into sha256sums.txt
@@ -1027,26 +1028,24 @@ jobs:
           mkdir -p dist && cd dist
           curl -fsS --retry 3 --connect-timeout 20 --max-time 120 "${AUTH[@]}" \
             "$API/releases/$RELEASE_ID/assets?per_page=100" -o assets.json
-          # 只取 build job 传上来的 *.tar.gz.sha256 边车（几百字节）；tar.gz 本体
-          # （4 MB 级）留在 Release 上，不回下载。
-          # 用**资产 API（按 id + Accept: octet-stream）**而不是 browser_download_url：
-          # 后者是 `/releases/download/<tag>/…`，对**还没发布的 draft** 不可靠。
-          python3 - <<'PY' > sidecars.txt
+          # 校验和直接取资产元数据里的 `digest`（GitHub 对每个上传资产都算 sha256），
+          # 不再回下载边车文件——更短的链、更少失败点，也不会出现“清单内容其实是
+          # 资产 JSON”的事故（v0.1.5：sha256sums.txt 里装的是 assets.json）。
+          python3 - <<'PY' > sha256sums.txt
           import json
-          for a in json.load(open("assets.json")):
+          with open("assets.json") as fh:
+              assets = json.load(fh)
+          for a in assets:
+              digest = a.get("digest") or ""
               if a["name"].endswith(".sha256"):
-                  print(a["name"], a["id"])
+                  continue
+              if digest.startswith("sha256:"):
+                  print(f"{digest[7:]}  {a['name']}")
           PY
-          if [ ! -s sidecars.txt ]; then
-            echo "::error::release $RELEASE_ID carries no *.sha256 asset — the build jobs' release-asset upload did not run"
+          if [ ! -s sha256sums.txt ]; then
+            echo "::error::release $RELEASE_ID exposes no sha256 digest — asset upload did not run"
             exit 1
           fi
-          while read -r NAME ID; do
-            # `< /dev/null`：别让循环里的命令吃掉 sidecars.txt 的剩余行
-            curl -fsSL --retry 3 --connect-timeout 20 --max-time 300 "${AUTH[@]}" \
-              -H "Accept: application/octet-stream" -o "$NAME" "$API/releases/assets/$ID" < /dev/null
-          done < sidecars.txt
-          cat ./*.sha256 > sha256sums.txt
           echo "--- sha256sums.txt ---"
           cat sha256sums.txt
           echo "----------------------"
@@ -1070,22 +1069,22 @@ jobs:
             fi
           }
 
-          # 1) 汇总校验和 + 一键安装脚本
+          # 1) 汇总校验和
           drop_asset sha256sums.txt
           curl -fsS --retry 3 --connect-timeout 20 --max-time 300 -X POST "${AUTH[@]}" \
             -H "Content-Type: text/plain" --data-binary @dist/sha256sums.txt \
             "$UPLOADS/releases/$RELEASE_ID/assets?name=sha256sums.txt" \
             -o /dev/null -w 'sha256sums.txt -> HTTP %{http_code}\n'
 
-          drop_asset install.sh
-          curl -fsS --retry 3 --connect-timeout 20 --max-time 300 -X POST "${AUTH[@]}" \
-            -H "Content-Type: text/x-shellscript" --data-binary @packaging/openwrt/install.sh \
-            "$UPLOADS/releases/$RELEASE_ID/assets?name=install.sh" \
-            -o /dev/null -w 'install.sh -> HTTP %{http_code}\n'
-
-          # 2) 删掉边车文件，让 Release 资产列表与历史版本保持一致
-          #    （只有 omniiptv-engine-*.tar.gz + sha256sums.txt）
-          while read -r NAME _; do drop_asset "$NAME"; done < dist/sidecars.txt
+          # 2) 删掉构建 job 传上来的 *.sha256 边车，让资产列表与历史版本一致
+          #    （只有 omniiptv-engine-*.tar.gz / *.ipk / *.apk + sha256sums.txt）。
+          #    install.sh 不再作为 Release 资产：仓库里的
+          #    `packaging/openwrt/install.sh` 是唯一真源。
+          curl -fsS "${AUTH[@]}" "$API/releases/$RELEASE_ID/assets?per_page=100" \
+            | python3 -c 'import json,sys;[print(a["id"]) for a in json.load(sys.stdin) if a["name"].endswith(".sha256")]' \
+            | while read -r ID; do
+                curl -fsS -X DELETE "${AUTH[@]}" "$API/releases/assets/$ID" < /dev/null
+              done
 
           # 3) 生成发布说明，然后 PATCH draft=false —— 这一步之后 Release 才对外可见
           curl -fsS -X POST "${AUTH[@]}" -H "Content-Type: application/json" \
