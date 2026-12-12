@@ -4688,3 +4688,16 @@ P2 = 包管理器产物（.ipk 已有，补 .apk）+ 一键安装脚本；P3 = r
 
 ## Review
 2026-12-12 20:12: 用户要求按 rtp2httpd 流程重写安装脚本、仓库公开后改 README 部署段。交互入口为 /dev/tty（无 tty 自动降级），镜像菜单 1/2/3 对应直连/gh-proxy.com/ghfast.top；匿名 API 403 时靠 HEAD 302 解析最新 tag。设备实测：\uclient-fetch -q -O - <raw>/install.sh | sh -s -- -y --check -m ghfast\ 输出资产计划；\-m ghfast -v 0.1.6\ 全流程装成功（sha256/opkg/重启/--version）。commit 531cd72 + 6c26db1。
+
+# 安装脚本版本解析三级兜底（2026-12-12 21:0x）
+
+## 任务清单
+- [x] 1. [packaging]：`resolve_latest_tag` 三级兜底——`releases/latest` HEAD 302 → 镜像下 releases 页面 grep `/releases/tag/v*` → 镜像下 `main` 分支 `CHANGELOG.md` 首行
+- [x] 2. [packaging]：失败提示按访问方式分别给下一步（直连→`-m ghfast`；镜像→换通道），不再说"私有仓库？"
+- [x] 3. [packaging]：`fetch_text` 加 `--max-time 30`；`asset_digest` 懒取 tags JSON
+- [x] 4. [qa]：设备（iStoreOS 24.10.8）把 `API_BASE` 指到不可达地址模拟用户网络，ghfast / gh-proxy / direct 三通道都用 `--check` 解析出 v0.1.6
+- [x] 5. [docs]：开发参考安装段改写兜底链；更新日志 21:20 行；台账 INSTALLER-RESOLVE
+- [x] 6. [release]：commit 0528f09（门禁 pass、验收 passed、自动推送 main）；CI run 48978030347 check/test 双绿
+
+## Review
+2026-12-12 21:20: 用户 Kwrt 25.12.0-rc3（mipsel_24kc）跑 `./install.sh` 选 gh-proxy 后报"无法解析最新版本（私有仓库？…）"。根因：脚本只认 `releases/latest` 的 HEAD 302，而 gh-proxy 这类镜像自己跟随 302 回 200 不带 Location；加上该网络 `curl: (7)` 连不上 api.github.com，两条通道全断。修复为三级兜底（HEAD 302 → releases 页面 → CHANGELOG on main），并把提示改成网络口径。设备实测：把 API_BASE 换成 `http://127.0.0.1:9` 后三条通道均解析出 v0.1.6。commit 0528f09。
