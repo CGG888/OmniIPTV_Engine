@@ -200,7 +200,8 @@ cmd_upgrade_check() {
 	json="$TMPDIR/omniiptv-release.json"
 	label=$(release_label)
 	tag=$(sed -n 's/.*"tag_name"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' "$json" | head -n1)
-	name=$(tr -d '\n' < "$json" | grep -o "omniiptv-engine-[^\"]*-$label\\.tar\\.gz" | head -n1)
+	# `grep` returning nothing would abort the whole helper under `set -e`.
+	name=$(tr -d '\n' < "$json" | grep -o "omniiptv-engine-[^\"]*-$label\\.tar\\.gz" | head -n1 || true)
 	rec=""
 	[ -n "$name" ] && rec=$(asset_record "$json" "$name")
 	url=""
