@@ -198,7 +198,7 @@ download() { # $1 = url, $2 = output file
 fetch_text() { # $1 = url
     local tmp
     if have curl; then
-        curl -fsSL --connect-timeout 15 --http1.1 -K "$CURL_CFG" "$1"
+        curl -fsSL --http1.1 --connect-timeout 10 --max-time 30 -K "$CURL_CFG" "$1"
     elif have wget; then
         WGETRC="$WGET_RC" wget -q -T 15 -O - "$1"
     elif have uclient-fetch; then
@@ -327,21 +327,50 @@ latest_tag_from_redirect() {
 tag_from_json() {
     printf '%s' "$1" | sed -n 's/.*"tag_name"[[:space:]]*:[[:space:]]*"v\{0,1\}\([^"]*\)".*/\1/p' | head -n1
 }
+# Some networks cannot reach api.github.com at all, and mirrors answer the
+# `releases/latest` request themselves (HTTP 200, no Location header), so the
+# redirect trick alone is not enough. The releases page and the CHANGELOG on
+# `main` both name the newest tag and are plain files behind the same mirror.
+latest_tag_from_page() {
+    local html
+    html=$(fetch_text "$(gh "$REPO/releases")" 2>/dev/null || true)
+    printf '%s' "$html" | sed -n 's|.*/releases/tag/v\([0-9][0-9.]*\).*|\1|p' | head -n1
+}
+latest_tag_from_changelog() {
+    local md
+    md=$(fetch_text "${MIRROR_PREFIX}https://raw.githubusercontent.com/$REPO/refs/heads/main/CHANGELOG.md" 2>/dev/null || true)
+    printf '%s' "$md" | sed -n 's/^## \[\([0-9][0-9.]*\)\].*/\1/p' | head -n1
+}
+resolve_latest_tag() {
+    local t
+    t=$(latest_tag_from_redirect || true); [ -n "$t" ] && { printf '%s' "$t"; return 0; }
+    t=$(latest_tag_from_page || true);     [ -n "$t" ] && { printf '%s' "$t"; return 0; }
+    t=$(latest_tag_from_changelog || true);[ -n "$t" ] && { printf '%s' "$t"; return 0; }
+    return 1
+}
 
 info "获取最新版本信息..."
 API_ERR="$DL_DIR/api.err"
-REL_JSON=$(fetch_text "$API_BASE/releases/latest" 2>"$API_ERR" || true)
-if [ -z "$VERSION" ]; then
+REL_JSON=""
+if [ -n "$VERSION" ]; then
+    info "使用指定版本: v$VERSION"
+elif [ -n "$TOKEN" ]; then
+    # Token holders can always use the API: that is the only way to stream a
+    # private repository's assets.
+    REL_JSON=$(fetch_text "$API_BASE/releases/latest" 2>"$API_ERR" || true)
     VERSION=$(tag_from_json "$REL_JSON")
-    [ -n "$VERSION" ] || VERSION=$(latest_tag_from_redirect || true)
-    if [ -z "$VERSION" ]; then
-        [ -s "$API_ERR" ] && sed 's/^/  api: /' "$API_ERR" >&2
-        [ -n "$TOKEN" ] && die "无法解析最新版本（已设置 token），请用 -v <版本> 指定"
-        die "无法解析最新版本（私有仓库？设置 OMNI_TOKEN=<pat>），或用 -v <版本> 指定"
-    fi
+    [ -n "$VERSION" ] || die "已设置 token 但读不到 release API（网络或 token 权限问题）"
     info "最新版本: v$VERSION"
 else
-    info "使用指定版本: v$VERSION"
+    VERSION=$(resolve_latest_tag || true)
+    if [ -z "$VERSION" ]; then
+        [ -s "$API_ERR" ] && sed 's/^/  api: /' "$API_ERR" >&2
+        case "$MIRROR" in
+            direct|"") die "无法解析最新版本（直连 GitHub 失败）。国内网络请改用镜像：-m ghfast，或用 -v <版本> 指定" ;;
+            *)         die "无法解析最新版本（$MIRROR 通道访问 GitHub 失败），请换一个访问方式（-m direct / -m ghfast），或用 -v <版本> 指定" ;;
+        esac
+    fi
+    info "最新版本: v$VERSION"
 fi
 
 # Let the user pin another version.
@@ -351,7 +380,7 @@ if [ -n "$TTY" ] && [ "$ASSUME_YES" -eq 0 ]; then
     if [ -n "$pick" ] && [ "$pick" != "$VERSION" ]; then
         info "验证版本 v$pick 是否存在..."
         chk=$(fetch_text "$API_BASE/releases/tags/v$pick" 2>/dev/null | tag_from_json || true)
-        if [ -z "$chk" ] && [ "$pick" != "$(latest_tag_from_redirect || true)" ]; then
+        if [ -z "$chk" ] && [ "$pick" != "$(resolve_latest_tag || true)" ]; then
             die "版本 v$pick 不存在，请到 https://github.com/$REPO/releases 查看"
         fi
         VERSION="$pick"
@@ -468,6 +497,7 @@ fi
 asset_digest() { # $1 = asset file name -> hex sha256 from the release API, if any
     # The API JSON nests objects (`uploader`, `reactions`…), so `RS = "{"` splits
     # an asset into several records. Flatten first, then look *after* the name.
+    [ -n "$REL_JSON" ] || REL_JSON=$(fetch_text "$API_BASE/releases/tags/v$VERSION" 2>/dev/null || true)
     printf '%s' "$REL_JSON" | tr -d '\n' | awk -v n="$1" '{
         i = index($0, "\"name\":\"" n "\"")
         if (i && match(substr($0, i), /"digest":"sha256:[0-9a-f]+/)) {

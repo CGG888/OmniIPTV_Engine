@@ -4676,3 +4676,15 @@ P2 = 包管理器产物（.ipk 已有，补 .apk）+ 一键安装脚本；P3 = r
 
 ## Review
 - 2026-12-12 16:45: 通道（direct/ghfast.top/gh-proxy.com/ghproxy.com，空前缀分词 bug 已修）、私有仓 token（`/etc/omniiptv/update.token`，header 去换行）、资产匹配 + digest（`asset_record` 压空格、按 `},<空格>{` 切分，避开嵌套 uploader 拆记录）、curl `--http1.1 --retry 3 --retry-all-errors`（914 s 后 `HTTP/2 stream 1 reset` 解决）、`grep` 无匹配不再被 `set -e` 中止。**实机致命 bug**：发布 tar.gz 里 `/etc/init.d/omniiptv-engine` 与 `/usr/local/bin/omniiptv-engine` 同名，`find|head -n1` 选中 init 脚本 ⇒ 升级后服务起不来；改为固定路径 + ELF 魔数 + `--version` 冒烟 + 失败回滚 `.prev`。整包升级实测：5.48 MB/931 s、sha256 通过、换入 12,021,672 B 引擎、status=running、version=0.1.5；ipk 重打包（engine+luci 0.1.5）回装实机。门禁 `a883188` pass，验收 passed，已推 `github/main`，CI run 48952492025 success。(commit a883188)
+
+# 安装脚本交互化 + 公开仓库部署段（2026-12-12）
+
+## 任务清单
+- [x] 1. [packaging]：install.sh 改为 rtp2httpd 式交互流程（方式菜单/环境检查/已装确认/版本筛选/资产计划/确认/校验/装包/重启）
+- [x] 2. [packaging]：最新版本改读 releases/latest 的 HEAD 302；修 fetch_asset 未 local 的变量覆盖 bug
+- [x] 3. [docs]：README 部署段按公开仓库重写（raw 一行命令 + 交互菜单 + 非交互参数）
+- [x] 4. [qa]：设备实测（iStoreOS 24.10.8）：ghfast 镜像全流程 + 公网 raw 匿名取脚本 --check 通过
+- [x] 5. [release]：commit 531cd72（门禁 pass、验收 passed、自动推送）、文档 6c26db1 已推送
+
+## Review
+2026-12-12 20:12: 用户要求按 rtp2httpd 流程重写安装脚本、仓库公开后改 README 部署段。交互入口为 /dev/tty（无 tty 自动降级），镜像菜单 1/2/3 对应直连/gh-proxy.com/ghfast.top；匿名 API 403 时靠 HEAD 302 解析最新 tag。设备实测：\uclient-fetch -q -O - <raw>/install.sh | sh -s -- -y --check -m ghfast\ 输出资产计划；\-m ghfast -v 0.1.6\ 全流程装成功（sha256/opkg/重启/--version）。commit 531cd72 + 6c26db1。
