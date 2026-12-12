@@ -173,6 +173,7 @@ build_header_config() {
 build_header_config # curl needs -K to exist before the first request
 
 download() { # $1 = url, $2 = output file
+    local url out
     url=$1
     out=$2
     mkdir -p "$(dirname "$out")"
@@ -195,6 +196,7 @@ download() { # $1 = url, $2 = output file
 }
 
 fetch_text() { # $1 = url
+    local tmp
     if have curl; then
         curl -fsSL --connect-timeout 15 --http1.1 -K "$CURL_CFG" "$1"
     elif have wget; then
@@ -275,6 +277,7 @@ PKG_PLAN=package
 # 5. Existing installation
 # ---------------------------------------------------------------------------
 installed_version() {
+    local ver
     if [ "$PKG_MGR" = apk ]; then
         apk info -e omniiptv-engine >/dev/null 2>&1 || return 1
         apk info omniiptv-engine 2>/dev/null | sed -n 's/^omniiptv-engine-\([^ ]*\).*/\1/p' | head -n1
@@ -305,6 +308,7 @@ printf '\n' >&2
 # exceeded`), so the newest tag is read from the releases page redirect first;
 # the API JSON is kept for what only it can do (asset ids, digests).
 latest_tag_from_redirect() {
+    local u eff
     u=$(gh "$REPO/releases/latest")
     # A HEAD request is answered from the edge in milliseconds; a GET with -L
     # can hang for minutes on throttled routes, so prefer it and keep a short
@@ -380,6 +384,7 @@ LUCI_ASSET="luci-app-omniiptv_${VERSION}_${LUCI_ARCH}.${PKG_EXT}"
 TAR_ASSET="omniiptv-engine-${VERSION}-openwrt-${TAR_LABEL}.tar.gz"
 
 asset_url() { # $1 = asset file name -> a downloadable URL
+    local id
     if [ "$API_MODE" -eq 1 ]; then
         id=$(printf '%s' "$REL_JSON" | awk -v n="$1" 'BEGIN { RS = "{" }
             $0 ~ "\"name\":[ ]*\"" n "\"" {
@@ -472,6 +477,7 @@ asset_digest() { # $1 = asset file name -> hex sha256 from the release API, if a
 }
 
 verify() { # $1 = asset name, $2 = local file
+    local want got
     want=""
     if [ -n "$SUMS" ]; then
         want=$(awk -v n="$1" '{ f = $2; sub(/^\*/, "", f) } f == n { print $1; exit }' "$SUMS")
@@ -493,6 +499,7 @@ verify() { # $1 = asset name, $2 = local file
 }
 
 fetch_asset() { # $1 = asset name -> "$DL_DIR/<name>"
+    local name out url
     name=$1
     out="$DL_DIR/$name"
     url=$(asset_url "$name") || die "release v$VERSION 中没有 $name"
@@ -562,6 +569,6 @@ info "已安装版本: v$VERSION"
 VER_OUT=$(/usr/local/bin/omniiptv-engine --version 2>/dev/null || true)
 [ -n "$VER_OUT" ] && info "引擎自报: $VER_OUT"
 if [ "$PKG_PLAN" = package ]; then
-    info "LuCI: 服务 → OmniIPTV ($(awk -F= '$1=="DISTRIB_RELEASE"{print $2}' /etc/openwrt_release))"
-    info "控制台: http://<路由器IP>:8089/console   （admin token 在 LuCI 页面可查看）"
+    info "LuCI: 服务 → OmniIPTV（引擎版本与 LuCI 页面一致）"
+    info "控制台: http://<路由器IP>:8089/console（admin token 在 LuCI 页面可查看）"
 fi
