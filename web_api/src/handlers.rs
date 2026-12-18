@@ -2954,36 +2954,115 @@ fn channel_identity(entry: &ParsedM3uEntry) -> String {
     }
 }
 
-/// Conservative aliases for explicitly scoped local supplements. Only spelling
-/// noise already understood by the portal matcher and the structured
-/// "city TV station … channel" form are folded. No edit-distance or fuzzy
-/// guessing is involved; unrelated names such as "惠州市综合" stay distinct.
+/// Conservative aliases used to compare a supplementary playlist with the
+/// official library. They fold display-only spelling noise (spacing, harmless
+/// parentheses, the operator's `IPTV` prefix and CETV punctuation), never
+/// channel-defining markers. CCTV keys keep their established family/episode
+/// identity unchanged, so `CCTV5`, `CCTV5+`, `CCTV4K` and `CCTV16 4K` remain
+/// distinct. No edit-distance or fuzzy guessing is involved.
 fn supplement_name_aliases(raw: &str) -> Vec<String> {
     let base = crate::iptv_interface::channel_match_key(raw);
     if base.is_empty() {
         return Vec::new();
     }
+    // CCTV identity is already normalized by the portal matcher. Do not strip
+    // spacing or punctuation from these keys: `+`, `K` and episode markers are
+    // part of the channel name (`CCTV5+` must never become `CCTV5`).
+    if base.to_ascii_uppercase().starts_with("CCTV") {
+        return vec![base];
+    }
     let mut canonical = base.clone();
-    if !base.starts_with("cctv") {
-        for marker in ["广播电视台", "电视台"] {
-            if let Some((city, rest)) = base.split_once(marker) {
-                if !city.is_empty() && !rest.is_empty() {
-                    canonical = format!("{}{}", city, rest);
-                    break;
+    for marker in ["广播电视台", "电视台"] {
+        if let Some((city, rest)) = base.split_once(marker) {
+            if !city.is_empty() && !rest.is_empty() {
+                canonical = format!("{}{}", city, rest);
+                break;
+            }
+        }
+    }
+    if let Some(stripped) = canonical.strip_suffix("频道") {
+        if stripped.chars().count() >= 2 {
+            canonical = stripped.to_string();
+        }
+    }
+    // The first alias is also the aggregation key for new imports. Removing
+    // display whitespace here merges `深圳卫视 4K` with `深圳卫视4K`.
+    canonical = canonical
+        .chars()
+        .filter(|c| !c.is_whitespace())
+        .flat_map(char::to_lowercase)
+        .collect();
+
+    // Keep the canonical key first: it is the import identity used to aggregate
+    // duplicate lines. The remaining entries are comparison-only aliases.
+    let mut aliases: Vec<String> = Vec::new();
+    let mut push = |value: String| {
+        if !value.is_empty() && !aliases.contains(&value) {
+            aliases.push(value);
+        }
+    };
+    push(canonical.clone());
+    push(base.clone());
+    for value in [canonical, base] {
+        let compacted: String = value
+            .chars()
+            .filter(|c| !c.is_whitespace())
+            .flat_map(char::to_lowercase)
+            .collect();
+        if compacted.is_empty() {
+            continue;
+        }
+        push(compacted.clone());
+        // The operator appends a redundant station name in parentheses, e.g.
+        // `广东卫视时移专用(广东卫视)`. Drop it only when it repeats the
+        // prefix, which keeps meaningful qualifiers such as `广东体育（深圳）`.
+        for (opening, closing) in [('(', ')'), ('（', '）')] {
+            if let Some(before_close) = compacted.strip_suffix(closing) {
+                if let Some(at) = before_close.rfind(opening) {
+                    let outer = &before_close[..at];
+                    let inner = &before_close[at + opening.len_utf8()..];
+                    if !outer.is_empty() && !inner.is_empty() && outer.starts_with(inner) {
+                        push(outer.to_string());
+                    }
                 }
             }
         }
-        if let Some(stripped) = canonical.strip_suffix("频道") {
-            if stripped.chars().count() >= 2 {
-                canonical = stripped.to_string();
+        // `金鹰纪实超清测试`: the trailing word is a test-line marker, not part
+        // of the channel name. `超清` alone stays significant (it denotes a
+        // real quality variant the official list may not carry).
+        if let Some(stripped) = compacted.strip_suffix("超清测试") {
+            let stripped = stripped.trim_end_matches([' ', '-', '_']);
+            if !stripped.is_empty() {
+                push(stripped.to_string());
+            }
+        }
+        // Community lists brand the operator's IPTV-only channels with an
+        // `IPTV` prefix (`IPTV魅力时尚`), while the official row omits it.
+        // Never strip it from numbered slots like `IPTV1`/`IPTV2`.
+        if let Some(rest) = compacted.strip_prefix("iptv") {
+            let rest = rest.trim_start_matches(['-', '_', ' ']);
+            if rest.chars().next().is_some_and(|c| !c.is_ascii_digit()) {
+                push(rest.to_string());
+            }
+        }
+        // The official portal spells these `CETV4`, community lists `CETV-4`.
+        if compacted.starts_with("cetv") {
+            let cleaned: String = compacted
+                .chars()
+                .filter(|c| *c != '-' && *c != '_')
+                .collect();
+            push(cleaned);
+        }
+        // `山东教育卫视` is the same station the official EPG names
+        // `山东教育`. Other satellite names map to a stem that is not an
+        // official row, so they remain distinct new channels.
+        if let Some(stem) = compacted.strip_suffix("卫视") {
+            if stem.chars().count() >= 2 {
+                push(stem.to_string());
             }
         }
     }
-    if canonical == base {
-        vec![base]
-    } else {
-        vec![canonical, base]
-    }
+    aliases
 }
 
 fn supplement_row_matches(
@@ -6685,6 +6764,29 @@ mod import_scope_tests {
         assert_eq!(canonical("深圳公共频道"), "深圳公共");
         // CCTV keys retain their established family/episode identity.
         assert_eq!(supplement_name_aliases("CCTV-1综合高清"), vec!["CCTV1".to_string()]);
+        assert_eq!(supplement_name_aliases("CCTV-5高清"), vec!["CCTV5".to_string()]);
+        assert_eq!(supplement_name_aliases("CCTV-5+高清"), vec!["CCTV5+".to_string()]);
+        assert!(!supplement_name_aliases("CCTV-5+高清").contains(&"CCTV5".to_string()));
+        assert_eq!(canonical("CCTV-16 4K"), "CCTV164K");
+
+        // Display-only differences are folded for comparison with the official
+        // list, without removing meaningful variant qualifiers.
+        assert_eq!(canonical("深圳卫视 4K"), "深圳卫视4k");
+        assert_eq!(canonical("深圳卫视4k超高清"), "深圳卫视4k");
+        for raw in [
+            "北京卫视 4K",
+            "广东卫视时移专用(广东卫视)",
+            "IPTV魅力时尚",
+            "CETV-4高清",
+            "山东教育卫视",
+            "金鹰纪实超清测试",
+        ] {
+            assert!(supplement_name_aliases(raw).len() > 1, "{raw}");
+        }
+        assert!(!supplement_name_aliases("IPTV1高清").contains(&"1".to_string()));
+        assert_eq!(canonical("广东4K 宽色域AVS2(4k)"), "广东4k宽色域avs2(4k)");
+        assert!(supplement_name_aliases("广东体育（深圳）").contains(&"广东体育（深圳）".to_string()));
+        assert!(!supplement_name_aliases("广东体育（深圳）").contains(&"广东体育".to_string()));
     }
 
     #[test]
@@ -6694,6 +6796,19 @@ mod import_scope_tests {
         assert!(supplement_row_matches("广电地方台", None, Some("惠州公共频道"), "惠州公共"));
         assert!(!supplement_row_matches("深圳综合", Some("szzh"), Some("szzh"), "惠州综合"));
         assert!(!supplement_row_matches("惠州教育", None, None, "惠州综合"));
+
+        // Official rows with concise names match the community list's display
+        // variants, while plus-numbered CCTV channels always stay separate.
+        assert!(supplement_row_matches("北京卫视4K", None, Some("北京卫视4k"), "北京卫视 4k"));
+        assert!(supplement_row_matches("广东卫视时移专用", None, Some("广东卫视时移专用"), "广东卫视时移专用(广东卫视)"));
+        assert!(supplement_row_matches("魅力时尚", None, Some("魅力时尚"), "iptv魅力时尚"));
+        assert!(supplement_row_matches("CETV4", None, Some("cetv4"), "cetv-4"));
+        assert!(supplement_row_matches("山东教育", None, Some("山东教育"), "山东教育卫视"));
+        assert!(supplement_row_matches("金鹰纪实", None, Some("金鹰纪实"), "金鹰纪实超清测试"));
+        assert!(!supplement_row_matches("CCTV-5体育", Some("CCTV5"), Some("CCTV5"), "CCTV5+"));
+        assert!(!supplement_row_matches("CCTV-5+", Some("CCTV5+"), Some("CCTV5+"), "CCTV5"));
+        assert!(!supplement_row_matches("广东体育", None, Some("广东体育"), "广东体育（深圳）"));
+        assert!(!supplement_row_matches("广东4K", None, Some("广东4k"), "广东4K 宽色域AVS2(4k)"));
     }
 
     #[test]

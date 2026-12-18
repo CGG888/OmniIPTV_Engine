@@ -765,12 +765,12 @@
         <div class="setting">
           <div>
             <div class="s-name">接口类型与地址</div>
-            <div class="note" id="iptvAddressHint">官方源使用运营商账号（EDS 鉴权）或门户页地址；地方补全源只需填写 M3U 地址，系统只取其 <code>IPTV-广东地方台</code>，其余频道全部忽略。</div>
+            <div class="note" id="iptvAddressHint">官方源使用运营商账号（EDS 鉴权）或门户页地址；地方补全源只需填写 M3U 地址，系统读取所有带分组的频道，按名称重分类并与官方源比对，仅补全欠缺的频道与源。</div>
           </div>
           <div class="row" style="grid-column:1/-1;max-width:none;justify-content:flex-start;gap:8px;flex-wrap:wrap;align-items:center">
             <select id="iptvRole" title="接口角色：官方源与地方补全源独立归属、独立刷新">
               <option value="official">官方源（运营商账号 / 门户）</option>
-              <option value="supplement">地方补全源（仅广东地方台 M3U）</option>
+              <option value="supplement">地方补全源（按频道名分类补全）</option>
             </select>
             <input type="text" id="iptvUrl" spellcheck="false" placeholder="门户页地址（直接抓取时必填：http(s)://…）" style="width:560px;">
           </div>

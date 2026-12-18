@@ -1773,11 +1773,6 @@ struct CaptureResult {
     fcc_source: &'static str,
 }
 
-/// Source group kept by URL-only supplementary interfaces. The rest of the
-/// community playlist (satellite, CCTV, paid and other Guangdong city feeds)
-/// is deliberately discarded.
-const SUPPLEMENT_SOURCE_GROUP: &str = "IPTV-广东地方台";
-
 /// Replace only the quoted `group-title` value on an original `#EXTINF` line.
 /// All other bytes (vendor attributes, spacing, title) stay untouched.
 fn rewrite_group_title(line: &str, group: &str) -> Result<String, String> {
@@ -1785,10 +1780,10 @@ fn rewrite_group_title(line: &str, group: &str) -> Result<String, String> {
     let value_start = line
         .find(needle)
         .map(|start| start + needle.len())
-        .ok_or_else(|| format!("广东地方台条目缺少可改写的 group-title：{line}"))?;
+        .ok_or_else(|| format!("补全条目缺少可改写的 group-title：{line}"))?;
     let value_len = line[value_start..]
         .find('"')
-        .ok_or_else(|| format!("广东地方台条目的 group-title 未闭合：{line}"))?;
+        .ok_or_else(|| format!("补全条目的 group-title 未闭合：{line}"))?;
     let mut out = String::with_capacity(line.len() + group.len());
     out.push_str(&line[..value_start]);
     out.push_str(group);
@@ -1797,14 +1792,15 @@ fn rewrite_group_title(line: &str, group: &str) -> Result<String, String> {
     Ok(out)
 }
 
-/// Filter a supplementary URL playlist to `IPTV-广东地方台` and regroup those
-/// rows with [`auto_group`]. Selected entries keep their vendor attributes
-/// (catchup, archive, private keys), and URLs that already carry `fcc=` stay
-/// untouched. When `fcc_server` is available (explicitly configured or
-/// inherited from an operator interface), only multicast URLs without an FCC
-/// parameter receive `fcc=<server>`. Non-local entries are excluded from both
-/// the generated M3U and the preview rows. Provenance is added by the importer
-/// at apply time.
+/// Regroup an entire grouped supplementary URL playlist with [`auto_group`].
+/// Every entry with a non-empty `group-title` is kept, regardless of its
+/// original group (including CCTV and other Guangdong city feeds). Entries
+/// without a group are ignored, along with group-less seed/ad lines. Selected
+/// entries keep their vendor attributes (catchup, archive, private keys), and
+/// URLs that already carry `fcc=` stay untouched. When `fcc_server` is
+/// available (explicitly configured or inherited from an operator interface),
+/// only multicast URLs without an FCC parameter receive `fcc=<server>`.
+/// Provenance is added by the importer at apply time.
 fn supplement_capture(
     body: String,
     codec: String,
@@ -1843,7 +1839,7 @@ fn supplement_capture(
         let block = &lines[i..end];
         let parsed = parse_m3u(&block.join("\n"))?;
         if let Some(entry) = parsed.into_iter().next() {
-            if entry.group.as_deref().map(str::trim) == Some(SUPPLEMENT_SOURCE_GROUP) {
+            if entry.group.as_deref().is_some_and(|group| !group.trim().is_empty()) {
                 let group = auto_group(&entry.name);
                 let extinf = rewrite_group_title(block[0], &group)?;
                 // The raw M3U is usually an ordinary `rtp://` list without an
@@ -1891,7 +1887,7 @@ fn supplement_capture(
     }
     if rows.is_empty() {
         return Err(format!(
-            "supplement playlist has no {SUPPLEMENT_SOURCE_GROUP} entries"
+            "supplement playlist has no entries with a non-empty group-title"
         ));
     }
     Ok(CaptureResult {
@@ -3043,6 +3039,11 @@ mod tests {
         );
         let expected = concat!(
             "#EXTM3U x-tvg-url=\"http://epg.example/e.xml\"\n",
+            "#EXTINF:-1 tvg-id=\"gz\" tvg-name=\"广州综合\" group-title=\"广州频道\" ",
+            "tvg-logo=\"http://logo.example/gz.png\" catchup=\"append\" ",
+            "catchup-source=\"http://cdn.example/play?start={b},end={e}\" catchup-days=\"7\" ",
+            "vendor-private=\"keep me\",广州综合\n",
+            "http://cdn.example/live/gz?token=a%20b&quality=hd\n",
             "#EXTINF:-1 tvg-id=\"hz\" tvg-name=\"惠州综合\" group-title=\"地方频道\" ",
             "tvg-logo=\"http://logo.example/hz.png\" catchup=\"append\" ",
             "catchup-source=\"http://cdn.example/play?start={b},end={e}\" catchup-days=\"7\" ",
@@ -3050,7 +3051,9 @@ mod tests {
             "rtp://239.1.2.3:5146?fcc=203.0.113.9:8027\n"
             ,
             "#EXTINF:-1 tvg-id=\"dg\" group-title=\"地方频道\",东莞新闻综合高清\n",
-            "http://cdn.example/live/dg?token=x%20y\n"
+            "http://cdn.example/live/dg?token=x%20y\n",
+            "#EXTINF:-1 tvg-id=\"cctv1\" group-title=\"央视\",CCTV-1综合\n",
+            "rtp://239.1.2.4:5146\n"
         );
         let captured = supplement_capture(
             raw.to_string(),
@@ -3062,22 +3065,30 @@ mod tests {
         .unwrap();
         assert_eq!(captured.m3u, expected);
         assert!(captured.m3u.contains("vendor-private=\"keep me\""));
-        assert_eq!(captured.rows.len(), 2);
-        assert_eq!(captured.rows[0]["name"], "惠州综合");
-        assert_eq!(captured.rows[0]["tvg_id"], "hz");
-        assert_eq!(captured.rows[0]["group"], "地方频道");
-        assert_eq!(captured.rows[0]["logo"], "http://logo.example/hz.png");
-        assert_eq!(captured.rows[0]["sources"][0], "rtp://239.1.2.3:5146?fcc=203.0.113.9:8027");
+        assert_eq!(captured.rows.len(), 4);
+        assert_eq!(captured.rows[0]["name"], "广州综合");
+        assert_eq!(captured.rows[0]["tvg_id"], "gz");
+        assert_eq!(captured.rows[0]["group"], "广州频道");
+        assert_eq!(captured.rows[0]["logo"], "http://logo.example/gz.png");
+        assert_eq!(captured.rows[0]["sources"][0], "http://cdn.example/live/gz?token=a%20b&quality=hd");
+        assert_eq!(captured.rows[1]["name"], "惠州综合");
+        assert_eq!(captured.rows[1]["tvg_id"], "hz");
+        assert_eq!(captured.rows[1]["group"], "地方频道");
+        assert_eq!(captured.rows[1]["logo"], "http://logo.example/hz.png");
+        assert_eq!(captured.rows[1]["sources"][0], "rtp://239.1.2.3:5146?fcc=203.0.113.9:8027");
         assert_eq!(
-            captured.rows[0]["catchup_source"],
+            captured.rows[1]["catchup_source"],
             "http://cdn.example/play?start={b},end={e}"
         );
-        assert_eq!(captured.rows[0]["catchup_days"], 7);
-        assert_eq!(captured.rows[1]["name"], "东莞新闻综合高清");
-        assert_eq!(captured.rows[1]["group"], "地方频道");
-        assert_eq!(captured.rows[1]["sources"][0], "http://cdn.example/live/dg?token=x%20y");
-        assert!(!captured.m3u.contains("广州综合"));
-        assert!(!captured.m3u.contains("CCTV-1综合"));
+        assert_eq!(captured.rows[1]["catchup_days"], 7);
+        assert_eq!(captured.rows[2]["name"], "东莞新闻综合高清");
+        assert_eq!(captured.rows[2]["group"], "地方频道");
+        assert_eq!(captured.rows[2]["sources"][0], "http://cdn.example/live/dg?token=x%20y");
+        assert_eq!(captured.rows[3]["name"], "CCTV-1综合");
+        assert_eq!(captured.rows[3]["group"], "央视");
+        assert_eq!(captured.rows[3]["sources"][0], "rtp://239.1.2.4:5146");
+        assert!(captured.m3u.contains("广州综合"));
+        assert!(captured.m3u.contains("CCTV-1综合"));
         assert!(captured.m3u.contains("vendor-private=\"keep me\""));
         assert!(captured.fcc_server.is_none());
         assert!(captured.fcc_source.is_empty());
@@ -3098,14 +3109,41 @@ mod tests {
             "",
         );
         assert!(empty.unwrap_err().contains("no playable entries"));
-        let only_other_groups = supplement_capture(
-            "#EXTM3U\n#EXTINF:-1 group-title=\"IPTV-卫视\",湖南卫视\nhttp://example/hn\n".into(),
+        let only_ungrouped = supplement_capture(
+            "#EXTM3U\n#EXTINF:-1 group-title=\"\",广东IPTV广告\nhttp://example/ad\n#EXTINF:-1,无分组推广\nhttp://example/promo\n".into(),
             "utf-8".into(),
             String::new(),
             "",
             "",
         );
-        assert!(only_other_groups.unwrap_err().contains(SUPPLEMENT_SOURCE_GROUP));
+        assert!(only_ungrouped.unwrap_err().contains("non-empty group-title"));
+    }
+
+    #[test]
+    fn supplement_capture_regroups_all_categorized_sources_without_a_group_whitelist() {
+        let raw = concat!(
+            "#EXTM3U\n",
+            "#EXTINF:-1 group-title=\"IPTV-广州电视台\",广州综合高清\nhttp://example/gz\n",
+            "#EXTINF:-1 group-title=\"IPTV-深圳电视台\",深圳都市频道高清\nrtp://239.1.2.5:5146\n",
+            "#EXTINF:-1 group-title=\"IPTV-卫视\",湖南卫视\nhttp://example/hn\n",
+            "#EXTINF:-1 group-title=\"IPTV-央视\",CCTV-5\nhttp://example/cctv5\n",
+            "#EXTINF:-1 group-title=\"IPTV-央视\",CCTV-5+\nhttp://example/cctv5plus\n",
+            "#EXTINF:-1 group-title=\"IPTV-付费频道\",睛彩竞技高清\nhttp://example/sports\n",
+            "#EXTINF:-1 group-title=\"IPTV-高清频道\",广东4K宽色域\nhttp://example/4k\n",
+            "#EXTINF:-1 group-title=\"\",广东IPTV广告\nhttp://example/ad\n",
+            "#EXTINF:-1,无分组推广\nhttp://example/promo\n"
+        );
+        let captured = supplement_capture(raw.into(), "utf-8".into(), String::new(), "", "").unwrap();
+        let groups: Vec<&str> = captured.rows.iter().map(|row| row["group"].as_str().unwrap()).collect();
+        assert_eq!(
+            groups,
+            ["广州频道", "深圳频道", "卫视", "央视", "央视", "付费频道", "4K频道"]
+        );
+        assert_eq!(captured.rows.len(), 7);
+        assert!(captured.rows.iter().any(|row| row["name"] == "CCTV-5"));
+        assert!(captured.rows.iter().any(|row| row["name"] == "CCTV-5+"));
+        assert!(!captured.m3u.contains("广东IPTV广告"));
+        assert!(!captured.m3u.contains("无分组推广"));
     }
 
     #[test]
