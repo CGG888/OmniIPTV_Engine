@@ -4214,6 +4214,70 @@ pub async fn delete_channels_batch(
     .into_response()
 }
 
+/// Carry logical source identity across an editor rewrite. URLs are the
+/// surviving identity here because the editor submits the complete list; a
+/// repeated URL consumes a distinct old id, and only genuinely new entries get
+/// fresh ids. `old_active` is a zero-based position.
+fn plan_rewritten_source_identity(
+    old_sources: &[omni_core_logic::channel_manager::ChannelSource],
+    old_active: usize,
+    new_urls: &[String],
+) -> (Vec<u32>, usize) {
+    let mut used = vec![false; old_sources.len()];
+    let mut next_id = old_sources
+        .iter()
+        .map(|s| s.id)
+        .max()
+        .unwrap_or(0)
+        .saturating_add(1)
+        .max(1);
+    let new_ids: Vec<u32> = new_urls
+        .iter()
+        .map(|url| {
+            if let Some(pos) = old_sources
+                .iter()
+                .enumerate()
+                .position(|(idx, s)| !used[idx] && &s.url == url)
+            {
+                used[pos] = true;
+                old_sources[pos].id
+            } else {
+                let id = next_id;
+                next_id = next_id.saturating_add(1);
+                id
+            }
+        })
+        .collect();
+    let active = old_sources
+        .get(old_active)
+        .and_then(|old| new_ids.iter().position(|id| *id == old.id))
+        .unwrap_or_else(|| old_active.min(new_ids.len().saturating_sub(1)));
+    (new_ids, active)
+}
+
+/// A surviving explicitly tagged source keeps its provenance. Newly added
+/// entries are manual. Legacy untagged rows stay untagged rather than being
+/// silently relabelled by an unrelated editor operation.
+fn rewritten_source_scope(
+    old: Option<&omni_core_logic::channel_manager::ChannelSource>,
+) -> Option<ImportScope> {
+    match old {
+        Some(s) if !s.role.is_empty() || !s.owner.is_empty() || !s.region.is_empty() => {
+            Some(ImportScope {
+                role: s.role.clone(),
+                owner: s.owner.clone(),
+                region: s.region.clone(),
+            })
+        }
+        Some(_) => None,
+        None => Some(ImportScope {
+            role: "manual".into(),
+            owner: "manual".into(),
+            region: String::new(),
+        }),
+    }
+}
+
 /// PATCH /api/channels/:id/meta - edit channel display metadata
 ///
 /// JSON fields (all optional): `name` (non-empty), `group` (string or null to
@@ -4349,8 +4413,8 @@ pub async fn update_channel_meta(
     }
 
     // Optional full source-list rewrite: `sources` is an array of URL strings.
-    // Sources are renumbered in list order; the old active index is kept when
-    // it still points at an existing source (otherwise clamped to the first).
+    // Runtime priorities follow list order, but a surviving URL keeps its
+    // stable source id and, if it was active, remains active at its new index.
     let mut ok_sources = true;
     // A payload `sources` array rewrites the list; an fcc-only save rebuilds it
     // from the current channel so the multicast URLs get restamped in place.
@@ -4406,7 +4470,7 @@ pub async fn update_channel_meta(
         // Keep the previous active index when possible, and remember each
         // source's domain **and catch-up metadata** so a plain-string rewrite
         // (the console sends URLs only) cannot erase what the playlist declared.
-        let (old_active, old_fields) = {
+        let (old_active, old_fields, old_ids_by_index, old_sources) = {
             let cm = state.channel_manager.read().await;
             let chans = cm.get_channels().await;
             match chans.iter().find(|c| c.id == channel_id) {
@@ -4425,14 +4489,27 @@ pub async fn update_channel_meta(
                                         catchup_days: s.catchup_days,
                                         extra: s.extra.clone(),
                                     },
+                                    // Identity and provenance belong to the
+                                    // logical source, not to its list position.
+                                    s.id,
+                                    s.role.clone(),
+                                    s.owner.clone(),
+                                    s.region.clone(),
                                 ),
                             )
                         })
                         .collect::<std::collections::HashMap<_, _>>(),
+                    c.sources.iter().map(|s| s.id).collect::<Vec<_>>(),
+                    c.sources.clone(),
                 ),
-                None => (0, std::collections::HashMap::new()),
+                None => (0, std::collections::HashMap::new(), Vec::new(), Vec::new()),
             }
         };
+        let provenance_of =
+            |u: &str| -> Option<ImportScope> { rewritten_source_scope(old_sources.iter().find(|s| s.url == u)) };
+        let urls: Vec<String> = entries.iter().map(|(u, _)| u.clone()).collect();
+        let (new_ids, retained_active) =
+            plan_rewritten_source_identity(&old_sources, old_active, &urls);
         let domain_of = |u: &str, explicit: &Option<String>| -> String {
             explicit
                 .clone()
@@ -4500,13 +4577,13 @@ pub async fn update_channel_meta(
             .enumerate()
             .map(|(j, (u, explicit))| {
                 source_json(
-                    j as u32 + 1,
+                    new_ids[j],
                     format!("源 {}", j + 1),
                     &super::iptv_interface::stamp_fcc_in_url(u, &fcc_label),
                     j as u32 + 1,
                     &domain_of(u, explicit),
                     Some(&meta_of(u)),
-                    None,
+                    provenance_of(u).as_ref(),
                 )
             })
             .collect();
@@ -4518,8 +4595,9 @@ pub async fn update_channel_meta(
             .enumerate()
             .map(|(j, (u, explicit))| {
                 let meta = meta_of(u);
-                omni_core_logic::channel_manager::ChannelSource::new(
-                    j as u32 + 1,
+                let provenance = provenance_of(u);
+                let mut source = omni_core_logic::channel_manager::ChannelSource::new(
+                    new_ids[j],
                     format!("源 {}", j + 1),
                     super::iptv_interface::stamp_fcc_in_url(u, &fcc_label),
                     j as u8 + 1,
@@ -4530,7 +4608,13 @@ pub async fn update_channel_meta(
                     meta.catchup_source.clone(),
                     meta.catchup_days,
                 )
-                .with_extra(meta.extra.clone())
+                .with_extra(meta.extra.clone());
+                if let Some(scope) = provenance {
+                    source.role = scope.role;
+                    source.owner = scope.owner;
+                    source.region = scope.region;
+                }
+                source
             })
             .collect();
 
@@ -4538,7 +4622,7 @@ pub async fn update_channel_meta(
             "UPDATE logical_channels SET sources = ?, active_source = ?, fcc_server = ? WHERE number = ?",
         )
         .bind(&sources_json)
-        .bind(old_active as i64)
+        .bind(retained_active as i64)
         .bind(&fcc_label)
         .bind(num)
         .execute(&state.db)
@@ -4547,20 +4631,50 @@ pub async fn update_channel_meta(
         .unwrap_or(false);
 
         if up {
+            let new_index_by_id: HashMap<u32, i64> = source_vec
+                .iter()
+                .enumerate()
+                .map(|(idx, s)| (s.id, idx as i64))
+                .collect();
             state
                 .channel_manager
                 .write()
                 .await
-                .replace_channel_sources(channel_id, source_vec, old_active)
+                .replace_channel_sources(channel_id, source_vec, retained_active)
                 .await;
             state.refresh_policy().await;
             crate::diag_push::poke(); // sources changed → push diag promptly
-            // Sources were renumbered — stale per-index play markers would no
-            // longer describe the same URLs, so clear them for this channel.
+            // Positions changed but surviving URLs kept their stable source id.
+            // Follow those ids to the new indices; removed sources' markers are
+            // deliberately dropped with the old rows below.
+            let statuses: Vec<(i64, i64, Option<String>, i64, Option<String>, Option<i64>)> =
+                sqlx::query_as("SELECT source_index, ok, err, at_ms, data_state, data_at_ms FROM channel_source_status WHERE channel_id = ?")
+                    .bind(num)
+                    .fetch_all(&state.db)
+                    .await
+                    .unwrap_or_default();
             let _ = sqlx::query("DELETE FROM channel_source_status WHERE channel_id = ?")
                 .bind(num)
                 .execute(&state.db)
                 .await;
+            for (old_idx, ok, err, at_ms, data_state, data_at_ms) in statuses {
+                let Some(new_idx) = old_ids_by_index
+                    .get(old_idx.max(0) as usize)
+                    .and_then(|id| new_index_by_id.get(id))
+                else {
+                    continue;
+                };
+                let _ = sqlx::query("INSERT INTO channel_source_status (channel_id, source_index, ok, err, at_ms, data_state, data_at_ms) VALUES (?, ?, ?, ?, ?, ?, ?)")
+                    .bind(num)
+                    .bind(*new_idx)
+                    .bind(ok)
+                    .bind(err)
+                    .bind(at_ms)
+                    .bind(data_state)
+                    .bind(data_at_ms)
+                    .execute(&state.db)
+                    .await;
+            }
         } else {
             ok_sources = false;
         }
@@ -6293,5 +6407,81 @@ mod failover_policy_settings_tests {
             &mut cfg,
             invalid.as_object().unwrap()
         ));
+    }
+}
+
+#[cfg(test)]
+mod source_rewrite_identity_tests {
+    use super::*;
+    use omni_core_logic::channel_manager::ChannelSource;
+
+    fn source(id: u32, url: &str, role: &str, owner: &str, region: &str) -> ChannelSource {
+        let mut s = ChannelSource::new(id, format!("source-{id}"), url.into(), id as u8);
+        s.role = role.into();
+        s.owner = owner.into();
+        s.region = region.into();
+        s
+    }
+
+    #[test]
+    fn surviving_urls_keep_ids_and_active_identity_when_reordered() {
+        let old = vec![
+            source(7, "rtp://239.1.1.1:5140", "official", "interface:one", "HZ"),
+            source(4, "rtp://239.1.1.2:5140", "supplement", "manual:hz", "HZ"),
+        ];
+        let urls = vec![
+            "rtp://239.1.1.2:5140".to_string(),
+            "rtp://239.1.1.9:5140".to_string(),
+            "rtp://239.1.1.1:5140".to_string(),
+        ];
+        let (ids, active) = plan_rewritten_source_identity(&old, 0, &urls);
+        assert_eq!(ids, vec![4, 8, 7], "fresh ids never collide with surviving ids");
+        assert_eq!(active, 2, "the active URL moved to position two");
+    }
+
+    #[test]
+    fn removed_active_falls_back_without_inheriting_another_sources_health() {
+        let old = vec![
+            source(7, "rtp://239.1.1.1:5140", "official", "interface:one", "HZ"),
+            source(4, "rtp://239.1.1.2:5140", "manual", "manual", ""),
+        ];
+        let (ids, active) = plan_rewritten_source_identity(
+            &old,
+            1,
+            &["rtp://239.1.1.1:5140".to_string()],
+        );
+        assert_eq!(ids, vec![7]);
+        assert_eq!(active, 0);
+
+        let (duplicate_ids, _) = plan_rewritten_source_identity(
+            &old,
+            0,
+            &[
+                "rtp://239.1.1.1:5140".to_string(),
+                "rtp://239.1.1.1:5140".to_string(),
+            ],
+        );
+        assert_eq!(duplicate_ids, vec![7, 8], "duplicate URLs are distinct sources");
+    }
+
+    #[test]
+    fn editorial_rewrite_preserves_provenance_and_labels_only_new_entries_manual() {
+        let official = source(1, "rtp://239.1.1.1:5140", "official", "interface:iptv-1", "HZ");
+        let scope = rewritten_source_scope(Some(&official)).unwrap();
+        assert_eq!(
+            (scope.role.as_str(), scope.owner.as_str(), scope.region.as_str()),
+            ("official", "interface:iptv-1", "HZ")
+        );
+
+        let legacy = ChannelSource::new(2, "legacy".into(), "rtp://239.1.1.2:5140".into(), 2);
+        assert!(
+            rewritten_source_scope(Some(&legacy)).is_none(),
+            "legacy remains untagged instead of being reassigned"
+        );
+        let added = rewritten_source_scope(None).unwrap();
+        assert_eq!(
+            (added.role.as_str(), added.owner.as_str(), added.region.as_str()),
+            ("manual", "manual", "")
+        );
     }
 }
