@@ -60,6 +60,7 @@ const DEFAULT_LABEL_TEMPLATE: &str = "{mode}-{quality}-{fps}fps";
 
 /// One configured IPTV interface (operator portal capture endpoint).
 #[derive(Debug, Clone, Serialize)]
+#[cfg_attr(test, derive(Default))]
 pub struct IptvInterface {
     pub id: i64,
     pub name: String,
@@ -259,6 +260,26 @@ impl IptvInterface {
             "last_success_summary": self.last_success_summary,
             "last_success_channels": self.last_success_channels,
         })
+    }
+
+    /// API representation with the effective FCC for the console. `fcc_server`
+    /// remains the stored/manual value; a supplement's inherited operator value
+    /// is computed on every read so it follows the official interface instead
+    /// of being frozen into its own row.
+    fn to_api_json(&self, items: &[IptvInterface]) -> Value {
+        let mut value = self.to_json();
+        let (effective, source) = if self.role.eq_ignore_ascii_case("supplement") {
+            supplement_fcc(&Draft::from_model(self), items)
+        } else {
+            (
+                (!self.fcc_server.trim().is_empty())
+                    .then(|| self.fcc_server.trim().to_string()),
+                "",
+            )
+        };
+        value["effective_fcc_server"] = json!(effective.unwrap_or_default());
+        value["fcc_server_source"] = json!(source);
+        value
     }
 }
 
@@ -560,6 +581,17 @@ async fn get_interface(db: &sqlx::SqlitePool, id: i64) -> Result<IptvInterface, 
         .map_err(|e| e.to_string())?
         .ok_or_else(|| format!("IPTV interface {} not found", id))?;
     IptvInterface::from_row(&row)
+}
+
+/// Serialize one interface after resolving values that follow other rows (the
+/// supplementary FCC policy). Reads and write responses must use the same view.
+async fn interface_api_json(db: &sqlx::SqlitePool, id: i64) -> Result<Value, String> {
+    let items = list_interfaces(db).await?;
+    items
+        .iter()
+        .find(|item| item.id == id)
+        .map(|item| item.to_api_json(&items))
+        .ok_or_else(|| format!("IPTV interface {} not found", id))
 }
 
 async fn insert_interface(db: &sqlx::SqlitePool, d: &Draft) -> Result<i64, String> {
@@ -1735,8 +1767,9 @@ struct CaptureResult {
     codec: String,
     final_url: String,
     fcc_server: Option<String>,
-    /// Where `fcc_server` came from: `manual` | `portal` | `derived` (empty when
-    /// nothing was found).
+    /// Where `fcc_server` came from: `manual` | `portal` | `derived` | `official`
+    /// (empty when nothing was found). `official` is a supplementary interface
+    /// following the operator interface in the same service region.
     fcc_source: &'static str,
 }
 
@@ -1765,16 +1798,21 @@ fn rewrite_group_title(line: &str, group: &str) -> Result<String, String> {
 }
 
 /// Filter a supplementary URL playlist to `IPTV-广东地方台` and regroup those
-/// rows with [`auto_group`]. Unlike the operator portal path, every selected
-/// entry keeps its vendor attributes (catchup, archive, private keys) and URL
-/// byte-for-byte apart from the group value; non-local entries are excluded
-/// from both the generated M3U and the preview rows. Provenance is added by
-/// the importer at apply time.
+/// rows with [`auto_group`]. Selected entries keep their vendor attributes
+/// (catchup, archive, private keys), and URLs that already carry `fcc=` stay
+/// untouched. When `fcc_server` is available (explicitly configured or
+/// inherited from an operator interface), only multicast URLs without an FCC
+/// parameter receive `fcc=<server>`. Non-local entries are excluded from both
+/// the generated M3U and the preview rows. Provenance is added by the importer
+/// at apply time.
 fn supplement_capture(
     body: String,
     codec: String,
     final_url: String,
+    fcc_server: &str,
+    fcc_source: &'static str,
 ) -> Result<CaptureResult, String> {
+    let fcc_server = normalize_fcc_label(fcc_server)?;
     let m3u = body.trim_start_matches('\u{feff}').to_string();
     if !m3u.trim_start().starts_with("#EXTM3U") {
         return Err("supplement playlist does not start with #EXTM3U".into());
@@ -1808,10 +1846,31 @@ fn supplement_capture(
             if entry.group.as_deref().map(str::trim) == Some(SUPPLEMENT_SOURCE_GROUP) {
                 let group = auto_group(&entry.name);
                 let extinf = rewrite_group_title(block[0], &group)?;
+                // The raw M3U is usually an ordinary `rtp://` list without an
+                // FCC query. Only fill that missing parameter: an explicit
+                // source-specific server always wins, and unicast URLs are
+                // never modified by `stamp_fcc_in_url`.
+                let source_url = if fcc_server.is_empty()
+                    || fcc_from_url(&entry.url).is_some()
+                {
+                    entry.url.clone()
+                } else {
+                    stamp_fcc_in_url(&entry.url, &fcc_server)
+                };
                 out.push_str(&extinf);
                 out.push('\n');
                 for line in &block[1..] {
-                    out.push_str(line);
+                    if source_url != entry.url && line.trim() == entry.url {
+                        if let Some(pos) = line.find(entry.url.as_str()) {
+                            out.push_str(&line[..pos]);
+                            out.push_str(&source_url);
+                            out.push_str(&line[pos + entry.url.len()..]);
+                        } else {
+                            out.push_str(&source_url);
+                        }
+                    } else {
+                        out.push_str(line);
+                    }
                     out.push('\n');
                 }
                 rows.push(json!({
@@ -1821,7 +1880,7 @@ fn supplement_capture(
                     "group": group,
                     "logo": entry.logo,
                     "quality": "",
-                    "sources": [entry.url],
+                    "sources": [source_url],
                     "source_tags": [],
                     "catchup_days": entry.catchup_days,
                     "catchup_source": entry.catchup_source,
@@ -1840,8 +1899,8 @@ fn supplement_capture(
         rows,
         codec,
         final_url,
-        fcc_server: None,
-        fcc_source: "",
+        fcc_server: (!fcc_server.is_empty()).then_some(fcc_server),
+        fcc_source: if fcc_source.is_empty() { "" } else { fcc_source },
     })
 }
 
@@ -1849,8 +1908,16 @@ fn supplement_capture(
 async fn capture(state: &Arc<AppState>, draft: &Draft) -> Result<CaptureResult, String> {
     draft.validate()?;
     if draft.role == "supplement" {
+        let items = list_interfaces(&state.db).await?;
+        let (fcc_server, fcc_source) = supplement_fcc(draft, &items);
         let (body, codec, final_url) = fetch_portal(draft).await?;
-        return supplement_capture(body, codec, final_url);
+        return supplement_capture(
+            body,
+            codec,
+            final_url,
+            fcc_server.as_deref().unwrap_or(""),
+            fcc_source,
+        );
     }
     let (body, codec, final_url) = if draft.auth_mode == "eds" {
         // Operator mode: replay the EDS/OAuth handshake, then treat the returned
@@ -1918,7 +1985,10 @@ async fn persist_detected_fcc(
     fcc: &Option<String>,
     source: &str,
 ) -> bool {
-    if source == "manual" {
+    // `official` means "follow the operator interface at playback/refresh time".
+    // Copying that value into this row would freeze the inheritance and turn it
+    // into a manual-looking override when the official account later changes.
+    if source == "manual" || source == "official" {
         return false;
     }
     let Some(fcc) = fcc.as_deref().map(str::trim).filter(|s| !s.is_empty()) else {
@@ -1980,6 +2050,66 @@ fn inherited_official_service_region(items: &[IptvInterface]) -> Option<String> 
     inherited
 }
 
+/// FCC policy for a supplementary interface. An explicitly configured server
+/// wins; otherwise follow the enabled official interface(s) serving the same
+/// non-empty service region. Several official accounts announcing the same
+/// server are unambiguous; conflicting servers or a global supplement yield no
+/// inherited value rather than crossing account boundaries or guessing.
+fn supplement_fcc(draft: &Draft, items: &[IptvInterface]) -> (Option<String>, &'static str) {
+    let manual = draft.fcc_server.trim();
+    if !manual.is_empty() {
+        return (Some(manual.to_string()), "manual");
+    }
+    let region = draft.effective_service_region();
+    if region.is_empty() {
+        return (None, "");
+    }
+    let mut inherited: Option<String> = None;
+    for item in items
+        .iter()
+        .filter(|item| item.enabled && item.role.eq_ignore_ascii_case("official"))
+    {
+        let official = Draft::from_model(item);
+        if official.effective_service_region() != region {
+            continue;
+        }
+        let Ok(fcc) = normalize_fcc_label(&official.fcc_server) else {
+            continue;
+        };
+        if fcc.is_empty() {
+            continue;
+        }
+        match &inherited {
+            Some(existing) if existing != &fcc => return (None, ""),
+            Some(_) => {}
+            None => inherited = Some(fcc),
+        }
+    }
+    match inherited {
+        Some(fcc) => (Some(fcc), "official"),
+        None => (None, ""),
+    }
+}
+
+/// URL-only supplements created before or after the role split inherit the
+/// sole official account's service region. Preview follows the same rule as
+/// create so an unsaved address preview also resolves its inherited FCC.
+async fn inherit_url_only_supplement_region(
+    db: &sqlx::SqlitePool,
+    draft: &mut Draft,
+) -> Result<(), String> {
+    if draft.role == "supplement"
+        && draft.region.trim().is_empty()
+        && draft.service_region.trim().is_empty()
+    {
+        let items = list_interfaces(db).await?;
+        if let Some(region) = inherited_official_service_region(&items) {
+            draft.service_region = region;
+        }
+    }
+    Ok(())
+}
+
 /// Import a generated M3U through the same path as a manual import.
 async fn apply_playlist(
     state: &Arc<AppState>,
@@ -2012,7 +2142,7 @@ async fn apply_playlist(
 pub async fn list(State(state): State<Arc<AppState>>) -> impl IntoResponse {
     match list_interfaces(&state.db).await {
         Ok(items) => ApiResponse::success(json!({
-            "interfaces": items.iter().map(|i| i.to_json()).collect::<Vec<_>>(),
+            "interfaces": items.iter().map(|i| i.to_api_json(&items)).collect::<Vec<_>>(),
             "poll_secs": SCHED_POLL_MS / 1000,
             "now_ms": now_ms(),
         }))
@@ -2035,25 +2165,15 @@ pub async fn create(
     // A supplement URL no longer asks for a region: inherit the sole official
     // account's service region so its sources stay inside that account's
     // exports. Explicit region/service_region values remain supported by the API.
-    if draft.role == "supplement"
-        && draft.region.is_empty()
-        && draft.service_region.is_empty()
-    {
-        match list_interfaces(&state.db).await {
-            Ok(items) => {
-                if let Some(region) = inherited_official_service_region(&items) {
-                    draft.service_region = region;
-                }
-            }
-            Err(e) => return ApiResponse::<Value>::error(e).into_response(),
-        }
+    if let Err(e) = inherit_url_only_supplement_region(&state.db, &mut draft).await {
+        return ApiResponse::<Value>::error(e).into_response();
     }
     if let Err(e) = draft.validate() {
         return ApiResponse::<Value>::error_with_status(StatusCode::BAD_REQUEST, e).into_response();
     }
     match insert_interface(&state.db, &draft).await {
-        Ok(id) => match get_interface(&state.db, id).await {
-            Ok(item) => ApiResponse::success(item.to_json()).into_response(),
+        Ok(id) => match interface_api_json(&state.db, id).await {
+            Ok(item) => ApiResponse::success(item).into_response(),
             Err(e) => ApiResponse::<Value>::error(e).into_response(),
         },
         Err(e) => ApiResponse::<Value>::error(e).into_response(),
@@ -2160,6 +2280,12 @@ pub async fn update(
     if let Some(v) = input.dns_server.as_ref() {
         merged.dns_server = v.clone();
     }
+    // Older URL-only supplements may still have a blank service region. Treat
+    // an update the same as creation so they join the account before FCC and
+    // export selection are evaluated.
+    if let Err(e) = inherit_url_only_supplement_region(&state.db, &mut merged).await {
+        return ApiResponse::<Value>::error(e).into_response();
+    }
     if let Err(e) = merged.validate() {
         return ApiResponse::<Value>::error_with_status(StatusCode::BAD_REQUEST, e).into_response();
     }
@@ -2202,8 +2328,8 @@ pub async fn update(
             .into_response();
         }
     }
-    match get_interface(&state.db, id).await {
-        Ok(item) => ApiResponse::success(item.to_json()).into_response(),
+    match interface_api_json(&state.db, id).await {
+        Ok(item) => ApiResponse::success(item).into_response(),
         Err(e) => ApiResponse::<Value>::error(e).into_response(),
     }
 }
@@ -2252,7 +2378,10 @@ pub async fn preview_draft(
     State(state): State<Arc<AppState>>,
     Json(input): Json<InterfaceInput>,
 ) -> impl IntoResponse {
-    let draft = Draft::from_input(&input);
+    let mut draft = Draft::from_input(&input);
+    if let Err(e) = inherit_url_only_supplement_region(&state.db, &mut draft).await {
+        return ApiResponse::<Value>::error(e).into_response();
+    }
     match capture(&state, &draft).await {
         Ok(cap) => ApiResponse::success(json!({
             "codec": cap.codec,
@@ -2927,6 +3056,8 @@ mod tests {
             raw.to_string(),
             "utf-8".into(),
             "http://lists.example/hz.m3u".into(),
+            "",
+            "",
         )
         .unwrap();
         assert_eq!(captured.m3u, expected);
@@ -2951,16 +3082,132 @@ mod tests {
         assert!(captured.fcc_server.is_none());
         assert!(captured.fcc_source.is_empty());
 
-        let html = supplement_capture("<html>not a playlist</html>".into(), "utf-8".into(), String::new());
+        let html = supplement_capture(
+            "<html>not a playlist</html>".into(),
+            "utf-8".into(),
+            String::new(),
+            "",
+            "",
+        );
         assert!(html.unwrap_err().contains("#EXTM3U"));
-        let empty = supplement_capture("#EXTM3U\n".into(), "utf-8".into(), String::new());
+        let empty = supplement_capture(
+            "#EXTM3U\n".into(),
+            "utf-8".into(),
+            String::new(),
+            "",
+            "",
+        );
         assert!(empty.unwrap_err().contains("no playable entries"));
         let only_other_groups = supplement_capture(
             "#EXTM3U\n#EXTINF:-1 group-title=\"IPTV-卫视\",湖南卫视\nhttp://example/hn\n".into(),
             "utf-8".into(),
             String::new(),
+            "",
+            "",
         );
         assert!(only_other_groups.unwrap_err().contains(SUPPLEMENT_SOURCE_GROUP));
+    }
+
+    #[test]
+    fn supplement_capture_stamps_only_multicast_urls_without_an_explicit_fcc() {
+        let raw = concat!(
+            "#EXTM3U\n",
+            "#EXTINF:-1 group-title=\"IPTV-广东地方台\",惠州综合\n",
+            "rtp://239.1.2.3:5146\n",
+            "#EXTINF:-1 group-title=\"IPTV-广东地方台\",广州综合\n",
+            "rtp://239.1.2.4:5146?fcc=203.0.113.9:8027&quality=hd\n",
+            "#EXTINF:-1 group-title=\"IPTV-广东地方台\",东莞综合\n",
+            "http://cdn.example/live/dg?token=x%20y&quality=hd\n",
+            "#EXTINF:-1 group-title=\"IPTV-广东地方台\",深圳都市\n",
+            "http://cdn.example/live/sz?fcc=198.51.100.7:8027&token=z\n"
+        );
+        let inherited = supplement_capture(
+            raw.to_string(),
+            "utf-8".into(),
+            String::new(),
+            "183.59.168.166:8027",
+            "official",
+        )
+        .unwrap();
+        assert_eq!(inherited.fcc_server.as_deref(), Some("183.59.168.166:8027"));
+        assert_eq!(inherited.fcc_source, "official");
+        assert_eq!(
+            inherited.rows[0]["sources"][0],
+            "rtp://239.1.2.3:5146?fcc=183.59.168.166:8027"
+        );
+        // A source-specific FCC parameter wins over the inherited operator one.
+        assert_eq!(
+            inherited.rows[1]["sources"][0],
+            "rtp://239.1.2.4:5146?fcc=203.0.113.9:8027&quality=hd"
+        );
+        // HTTP unicast URLs never get an FCC parameter, even when they already
+        // contain an fcc query item and were therefore also not rewritten.
+        assert_eq!(
+            inherited.rows[2]["sources"][0],
+            "http://cdn.example/live/dg?token=x%20y&quality=hd"
+        );
+        assert_eq!(
+            inherited.rows[3]["sources"][0],
+            "http://cdn.example/live/sz?fcc=198.51.100.7:8027&token=z"
+        );
+        assert!(inherited.m3u.contains("rtp://239.1.2.3:5146?fcc=183.59.168.166:8027"));
+        assert!(inherited.m3u.contains("http://cdn.example/live/dg?token=x%20y&quality=hd"));
+
+        // An explicitly configured supplement server is stamped as manual, not
+        // labelled as inherited from the operator source.
+        let manual = supplement_capture(
+            "#EXTM3U\n#EXTINF:-1 group-title=\"IPTV-广东地方台\",惠州综合\nrtp://239.1.2.3:5146\n".into(),
+            "utf-8".into(),
+            String::new(),
+            "203.0.113.1:8027",
+            "manual",
+        )
+        .unwrap();
+        assert_eq!(manual.fcc_server.as_deref(), Some("203.0.113.1:8027"));
+        assert_eq!(manual.fcc_source, "manual");
+        assert_eq!(manual.rows[0]["sources"][0], "rtp://239.1.2.3:5146?fcc=203.0.113.1:8027");
+    }
+
+    #[test]
+    fn supplement_fcc_follows_only_unambiguous_enabled_officials_in_the_same_service_region() {
+        let official = |enabled: bool, service_region: &str, fcc: &str| IptvInterface {
+            enabled,
+            role: "official".into(),
+            service_region: service_region.into(),
+            fcc_server: fcc.into(),
+            ..Default::default()
+        };
+        let draft = |fcc: &str, service_region: &str| Draft {
+            role: "supplement".into(),
+            fcc_server: fcc.into(),
+            service_region: service_region.into(),
+            ..Draft::from_model(&IptvInterface::default())
+        };
+        let dg = official(true, "DG", "183.59.168.166:8027");
+        let other_region = official(true, "SZ", "198.51.100.7:8027");
+        let disabled = official(false, "DG", "203.0.113.9:8027");
+
+        let (fcc, source) = supplement_fcc(&draft("", "DG"), &[dg.clone(), other_region.clone(), disabled.clone()]);
+        assert_eq!(fcc.as_deref(), Some("183.59.168.166:8027"));
+        assert_eq!(source, "official");
+
+        // Explicit manual configuration wins without consulting another account.
+        let (fcc, source) = supplement_fcc(&draft("203.0.113.1:8027", "DG"), &[dg.clone()]);
+        assert_eq!(fcc.as_deref(), Some("203.0.113.1:8027"));
+        assert_eq!(source, "manual");
+
+        // Missing/global region, no matching official, and conflicting operator
+        // announcements never guess an FCC endpoint.
+        for (manual, region, items) in [
+            ("", "", vec![dg.clone()]),
+            ("", "HZ", vec![dg.clone(), other_region.clone()]),
+            ("", "DG", vec![dg.clone(), disabled, other_region.clone()]),
+            ("", "DG", vec![dg.clone(), official(true, "DG", "203.0.113.9:8027")]),
+        ] {
+            let (fcc, source) = supplement_fcc(&draft(manual, region), &items);
+            assert_eq!(fcc, None, "region={region}, manual={manual}");
+            assert!(source.is_empty());
+        }
     }
 
     #[tokio::test]

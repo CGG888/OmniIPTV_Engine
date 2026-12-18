@@ -223,7 +223,10 @@
       } else {
         detail += " · 尚无成功应用记录";
       }
-      if (it.fcc_server) detail += " · FCC " + esc(it.fcc_server);
+      if (it.effective_fcc_server) {
+        detail += " · FCC " + esc(it.effective_fcc_server) +
+          (it.fcc_server_source === "official" ? "（跟随官方源）" : "");
+      }
       var serviceRegion = it.service_region || it.region || "全局";
       detail += " · 来源地区 " + esc(it.region || "全局") + " · 服务地区 " + esc(serviceRegion);
       if (it.last_fetch_error) detail += " · " + esc(it.last_fetch_error);
@@ -268,7 +271,12 @@
     if (d.base_url) out.push("门户 " + d.base_url);
     if (d.final_url && d.final_url !== d.url) out.push("实际请求 " + d.final_url);
     if (d.fcc_server) {
-      var fccSrc = { manual: "手填", portal: "门户公告", derived: "由媒体服务器推导" }[d.fcc_server_source] || "";
+      var fccSrc = {
+        manual: "手填",
+        portal: "门户公告",
+        derived: "由媒体服务器推导",
+        official: "跟随官方源"
+      }[d.fcc_server_source] || "";
       out.push("FCC " + d.fcc_server + (fccSrc ? "（" + fccSrc + "）" : ""));
     }
     if (d.replace === true) out.push("替换旧源" + (d.domain ? "（域 " + d.domain + "）" : ""));
