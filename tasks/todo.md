@@ -4857,11 +4857,13 @@ P2 = 包管理器产物（.ipk 已有，补 .apk）+ 一键安装脚本；P3 = r
 ## 任务清单
 - [x] 1. [fcc/api]：仅地址补全继承唯一官方账号服务地区；组播源按同地区以启用官方账号的 FCC 填充，已有源级 fcc、单播、其他归属保持原样，API/控制台回显只读的有效 FCC 与来源。
 - [x] 2. [export]：恢复频道级回看元数据，所有导出条目（含官方组播）共享该频道最佳可回看单播源的标签；M3U/JSON 一致，保留 FCC 导出透传，新增 SrcBox 回归测试。
-- [ ] 3. [verify]：WSL 全量 check/test、JS/diff 校验，提交推送并核对 CI；部署到 x86_64 路由器并用导出与源验证两项修复。
-- [ ] 4. [record]：更新开发参考、changelog/经验教训与台账并收尾。
+- [x] 3. [verify]：WSL 全量 check/test、JS/diff 校验，提交推送并核对 CI；部署到 x86_64 路由器并用导出与源验证两项修复。
+- [x] 4. [record]：更新开发参考、changelog/经验教训与台账并收尾。
 
 ## Review
 2026-12-19 02:08：代码阶段——已恢复频道级回看投影并抽出可测试的 M3U 条目构造；FCC 继承/有效值接口与控制台显示已写入，待最终审查、WSL 门禁与实机验证。
 2026-12-19 02:15：清单 1–2 完成；首次门禁 ef7f1c1 新单测两处断言不符（RTSP 引擎 URL 补 :554、FCC 无冲突用例误放同地区官方源），修正测试并复核 PATCH 继承后 WSL sync id=931、test id=932 exit 0（core_logic 49、core_network 87、web_api 160、主程序 1），待提交构建与实机验证；清单 3–4 未完成。
+2026-12-19 02:16：测试修正提交 `9b0e618`；干净 HEAD WSL 门禁 id=936 全阶段 exit 0（sync/check/test/build mipsel）。已推送 `3ced201..9b0e618` 到 github/main；CI run 50358855285 已触发，amd64 构建 job 937 进行中，待实机验证。
+2026-12-19 02:24：清单 3 完成。手动 WSL `build amd64` job 937 exit 0（commit `9b0e618`，dirtyAtStart=false，134392 ms）；产物 5,737,348 B，SHA256 `f06ec8a8f92c66c57105aa88b3b9c89df5e39381d9f6ca5a3e3e17a608b67d5e`，归档内二进制 12,238,856 B，SHA256 `4449bb825c4934ecb126db332f77ba2438d75bdc4d8eece719bbd658246352e0`。CI run 50358855285 completed/success，check 与 test 两 job 均 success。备份旧二进制、config、init 及停机后的 DB/WAL/SHM 到 `/root/omni-backups/pre-9b0e618-20261219-022154`，校验暂存哈希后同盘原子替换并启动；旧 PID 15651 → 新 PID 25990，磁盘哈希与解包一致，`/api/status` version 0.1.6、健康正常。仅地址补全接口 5 的 `fcc_server` 为空、`fcc_server_source=official`、`effective_fcc_server=183.59.168.166:8027`（跟随官方接口 3）。刷新接口 5 后 `applied=true`、`fcc_server=183.59.168.166:8027`、来源 `official`、`fcc_server_stored=false`；导出 392 条中 349 条 `catchup="default"` 且均带 `playseek`，212 条组播 URL 全部带 FCC（刷新前 175/212，缺失的 37 条正是补全源）。清单 4 文档已更新。
 
-> 最后更新：2026-12-19 02:15
+> 最后更新：2026-12-19 02:24
