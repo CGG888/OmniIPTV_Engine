@@ -3059,6 +3059,21 @@ pub(crate) fn interface_import_scope(interface_id: i64, region: &str) -> ImportS
     ImportScope::normalized("official", &format!("interface:{}", interface_id), region)
 }
 
+/// The interface row supplies both the durable owner and its source role. The
+/// role is validated again here so a bad caller can never mint `official`.
+pub(crate) fn interface_import_scope_for_role(
+    interface_id: i64,
+    role: &str,
+    region: &str,
+) -> ImportScope {
+    let role = if role.eq_ignore_ascii_case("supplement") {
+        "supplement"
+    } else {
+        "official"
+    };
+    ImportScope::normalized(role, &format!("interface:{}", interface_id), region)
+}
+
 /// Opt-in scope for a manual region supplement. Plain imports remain untagged;
 /// only the interface importer can claim the privileged `official` role.
 fn manual_import_scope(role: Option<&str>, domain: Option<&str>, region: Option<&str>) -> Result<Option<ImportScope>, String> {
@@ -4039,7 +4054,20 @@ pub(crate) async fn release_interface_sources(
     interface_id: i64,
     domain: &str,
 ) -> Result<Value, String> {
-    let scope = interface_import_scope(interface_id, "");
+    release_interface_sources_for_role(state, interface_id, "official", domain).await
+}
+
+/// Release only the sources owned by one interface in its current role. Used
+/// when a supplementary playlist is deleted/repointed or an interface changes
+/// role: an official snapshot and a supplement snapshot must not erase each
+/// other even when both were imported through the same interface id.
+pub(crate) async fn release_interface_sources_for_role(
+    state: &Arc<AppState>,
+    interface_id: i64,
+    role: &str,
+    domain: &str,
+) -> Result<Value, String> {
+    let scope = interface_import_scope_for_role(interface_id, role, "");
     run_m3u_import(state, Vec::new(), Some(domain), true, true, Some(&scope)).await
 }
 
@@ -6755,6 +6783,25 @@ mod import_scope_tests {
         )
         .await
         .unwrap();
+        // The same interface id in the supplement role owns a separate source
+        // on the same channel. It must survive an official release, and its own
+        // release must leave the foreign manual source untouched.
+        let own_supplement = interface_import_scope_for_role(7, "supplement", "HZ");
+        run_m3u_import(
+            &state,
+            parse_m3u(concat!(
+                "#EXTM3U\n",
+                "#EXTINF:-1 tvg-id=\"cctv1\" tvg-name=\"CCTV1\",CCTV1\n",
+                "rtp://239.9.9.8:5140\n"
+            ))
+            .unwrap(),
+            Some("iptv-7"),
+            true,
+            true,
+            Some(&own_supplement),
+        )
+        .await
+        .unwrap();
         let rows: Vec<(i64, String)> =
             sqlx::query_as("SELECT number, sources FROM logical_channels ORDER BY number")
                 .fetch_all(&state.db)
@@ -6762,9 +6809,12 @@ mod import_scope_tests {
                 .unwrap();
         assert_eq!(rows.len(), 2);
         let shared: Vec<Value> = serde_json::from_str(&rows[0].1).unwrap();
-        assert_eq!(shared.len(), 2);
+        assert_eq!(shared.len(), 3);
         assert_eq!(shared[0]["owner"], "interface:7");
         let supplement_id = shared[1]["id"].as_u64().unwrap() as i64;
+        let own_supplement_id = shared[2]["id"].as_u64().unwrap() as i64;
+        assert_eq!(shared[2]["role"], "supplement");
+        assert_eq!(shared[2]["owner"], "interface:7");
         sqlx::query(
             "INSERT INTO channel_source_status (channel_id, source_index, ok, err, at_ms, data_state, data_at_ms) VALUES (?, 0, 0, 'old failure', 10, 'healthy', 20)",
         )
@@ -6788,10 +6838,14 @@ mod import_scope_tests {
                 .unwrap();
         assert_eq!(remaining.len(), 1, "the interface-only channel is removed");
         let kept: Vec<Value> = serde_json::from_str(&remaining[0].1).unwrap();
-        assert_eq!(kept.len(), 1);
+        assert_eq!(kept.len(), 2);
         assert_eq!(kept[0]["url"], "rtp://239.9.9.9:5140");
         assert_eq!(kept[0]["role"], "supplement");
         assert_eq!(kept[0]["id"].as_i64().unwrap(), supplement_id);
+        assert_eq!(kept[1]["url"], "rtp://239.9.9.8:5140");
+        assert_eq!(kept[1]["role"], "supplement");
+        assert_eq!(kept[1]["owner"], "interface:7");
+        assert_eq!(kept[1]["id"].as_i64().unwrap(), own_supplement_id);
         assert_eq!(remaining[0].2, 0, "the surviving supplement becomes active");
         let health: Vec<(i64, i64, i64, Option<String>, Option<String>)> =
             sqlx::query_as("SELECT channel_id, source_index, ok, err, data_state FROM channel_source_status")
@@ -6812,6 +6866,18 @@ mod import_scope_tests {
             .await
             .unwrap();
         assert_eq!(count, 1);
+        release_interface_sources_for_role(&state, 7, "supplement", "iptv-7")
+            .await
+            .unwrap();
+        let remaining: Vec<(String,)> = sqlx::query_as("SELECT sources FROM logical_channels")
+            .fetch_all(&state.db)
+            .await
+            .unwrap();
+        assert_eq!(remaining.len(), 1);
+        let kept: Vec<Value> = serde_json::from_str(&remaining[0].0).unwrap();
+        assert_eq!(kept.len(), 1);
+        assert_eq!(kept[0]["id"].as_i64().unwrap(), supplement_id);
+        assert_eq!(kept[0]["url"], "rtp://239.9.9.9:5140");
         drop(state);
         let _ = std::fs::remove_file(path);
     }

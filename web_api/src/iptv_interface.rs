@@ -90,6 +90,8 @@ pub struct IptvInterface {
     pub fcc_server: String,
     /// Optional region of this interface's lineup (uppercase code, empty = global).
     pub region: String,
+    /// `official` (operator portal account) | `supplement` (regional M3U snapshot).
+    pub role: String,
     /// Quality label template stamped on every generated URL line.
     pub label_template: String,
     /// Frame rate used for HD/UHD sources (Guangdong Telecom: 1080i/4K → 50).
@@ -149,6 +151,14 @@ impl IptvInterface {
             catchup_template: row.try_get("catchup_template").map_err(|e| e.to_string())?,
             fcc_server: row.try_get("fcc_server").map_err(|e| e.to_string())?,
             region: row.try_get::<String, _>("region").unwrap_or_default(),
+            role: {
+                let role = row.try_get::<String, _>("role").unwrap_or_default();
+                if role.eq_ignore_ascii_case("supplement") {
+                    "supplement".to_string()
+                } else {
+                    "official".to_string()
+                }
+            },
             label_template: row
                 .try_get::<String, _>("label_template")
                 .unwrap_or_else(|_| DEFAULT_LABEL_TEMPLATE.to_string()),
@@ -219,6 +229,7 @@ impl IptvInterface {
             "catchup_template": self.catchup_template,
             "fcc_server": self.fcc_server,
             "region": self.region,
+            "role": self.role,
             "label_template": self.label_template,
             "fps_hd": self.fps_hd,
             "fps_sd": self.fps_sd,
@@ -263,6 +274,7 @@ pub struct InterfaceInput {
     pub catchup_template: Option<String>,
     pub fcc_server: Option<String>,
     pub region: Option<String>,
+    pub role: Option<String>,
     pub label_template: Option<String>,
     pub fps_hd: Option<i64>,
     pub fps_sd: Option<i64>,
@@ -294,6 +306,7 @@ struct Draft {
     catchup_template: String,
     fcc_server: String,
     region: String,
+    role: String,
     label_template: String,
     fps_hd: i64,
     fps_sd: i64,
@@ -328,6 +341,7 @@ impl Draft {
             catchup_template: input.catchup_template.clone().unwrap_or_default(),
             fcc_server: input.fcc_server.clone().unwrap_or_default(),
             region: input.region.clone().unwrap_or_default().trim().to_ascii_uppercase(),
+            role: input.role.as_deref().unwrap_or("official").trim().to_ascii_lowercase(),
             label_template: input
                 .label_template
                 .clone()
@@ -366,6 +380,11 @@ impl Draft {
             catchup_template: m.catchup_template.clone(),
             fcc_server: m.fcc_server.clone(),
             region: m.region.trim().to_ascii_uppercase(),
+            role: if m.role.eq_ignore_ascii_case("supplement") {
+                "supplement".to_string()
+            } else {
+                "official".to_string()
+            },
             label_template: if m.label_template.trim().is_empty() {
                 DEFAULT_LABEL_TEMPLATE.to_string()
             } else {
@@ -400,8 +419,14 @@ impl Draft {
     }
 
     fn validate(&self) -> Result<(), String> {
+        if !matches!(self.role.as_str(), "official" | "supplement") {
+            return Err("role must be official | supplement".into());
+        }
         if !matches!(self.auth_mode.as_str(), "simple" | "eds") {
             return Err("auth_mode must be simple | eds".into());
+        }
+        if self.role == "supplement" && self.auth_mode != "simple" {
+            return Err("supplement interface requires auth_mode = simple and an M3U URL".into());
         }
         if self.auth_mode == "eds" {
             if self.account.trim().is_empty() {
@@ -442,6 +467,14 @@ impl Draft {
         }
         if self.region.chars().count() > 64 || self.region.chars().any(|c| c.is_whitespace() || c.is_control()) {
             return Err("region must be at most 64 non-whitespace characters".into());
+        }
+        if self.role == "supplement" {
+            if self.region.is_empty() {
+                return Err("supplement interface requires a region".into());
+            }
+            if !self.replace_sources {
+                return Err("supplement interface must replace its own sources on refresh".into());
+            }
         }
         if self.timeout_secs < 1 || self.timeout_secs > 300 {
             return Err("timeout_secs must be within 1..=300".into());
@@ -504,11 +537,11 @@ async fn insert_interface(db: &sqlx::SqlitePool, d: &Draft) -> Result<i64, Strin
         "INSERT INTO iptv_interfaces
            (name, url, headers, encoding, timeout_secs, interval_min, enabled,
             import_domain, tvg_id_field, group_rule, group_title, logo_template,
-            catchup_template, fcc_server, region, label_template, fps_hd, fps_sd,
+            catchup_template, fcc_server, region, role, label_template, fps_hd, fps_sd,
             replace_sources, auth_mode, account, password, stb_mac,
             eds_url, bind_interface, dns_server, created_at_ms, updated_at_ms,
             last_fetch_error, last_fetch_summary, last_fetch_channels)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '', '', 0)",
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '', '', 0)",
     )
     .bind(d.name.trim())
     .bind(d.url.trim())
@@ -525,6 +558,7 @@ async fn insert_interface(db: &sqlx::SqlitePool, d: &Draft) -> Result<i64, Strin
     .bind(&d.catchup_template)
     .bind(&d.fcc_server)
     .bind(&region)
+    .bind(&d.role)
     .bind(&d.label_template)
     .bind(d.fps_hd)
     .bind(d.fps_sd)
@@ -550,7 +584,7 @@ async fn update_interface(db: &sqlx::SqlitePool, id: i64, d: &Draft) -> Result<(
         "UPDATE iptv_interfaces SET
            name = ?, url = ?, headers = ?, encoding = ?, timeout_secs = ?,
            interval_min = ?, import_domain = ?, tvg_id_field = ?, group_rule = ?,
-           group_title = ?, logo_template = ?, catchup_template = ?, fcc_server = ?, region = ?,
+           group_title = ?, logo_template = ?, catchup_template = ?, fcc_server = ?, region = ?, role = ?,
            label_template = ?, fps_hd = ?, fps_sd = ?, replace_sources = ?,
            auth_mode = ?, account = ?, password = ?, stb_mac = ?, eds_url = ?,
            bind_interface = ?, dns_server = ?, updated_at_ms = ?
@@ -570,6 +604,7 @@ async fn update_interface(db: &sqlx::SqlitePool, id: i64, d: &Draft) -> Result<(
     .bind(&d.catchup_template)
     .bind(&d.fcc_server)
     .bind(&region)
+    .bind(&d.role)
     .bind(&d.label_template)
     .bind(d.fps_hd)
     .bind(d.fps_sd)
@@ -1631,6 +1666,7 @@ fn attr_escape(v: &str) -> String {
 // Capture pipeline
 // ============================================================================
 
+#[derive(Debug)]
 struct CaptureResult {
     m3u: String,
     rows: Vec<Value>,
@@ -1642,9 +1678,56 @@ struct CaptureResult {
     fcc_source: &'static str,
 }
 
+/// Validate a supplementary regional playlist without rewriting it. Unlike the
+/// operator portal path this preserves vendor attributes (catchup, archive,
+/// private keys) and every URL verbatim; provenance is added at import time.
+fn supplement_capture(
+    body: String,
+    codec: String,
+    final_url: String,
+) -> Result<CaptureResult, String> {
+    let m3u = body.trim_start_matches('\u{feff}').to_string();
+    if !m3u.trim_start().starts_with("#EXTM3U") {
+        return Err("supplement playlist does not start with #EXTM3U".into());
+    }
+    let entries = parse_m3u(&m3u)?;
+    if entries.is_empty() {
+        return Err("supplement playlist has no playable entries".into());
+    }
+    let rows = entries
+        .iter()
+        .map(|entry| {
+            json!({
+                "name": entry.name,
+                "raw_name": entry.name,
+                "tvg_id": entry.tvg_id,
+                "group": entry.group,
+                "logo": entry.logo,
+                "quality": "",
+                "sources": [entry.url],
+                "source_tags": [],
+                "catchup_days": entry.catchup_days,
+                "catchup_source": entry.catchup_source,
+            })
+        })
+        .collect();
+    Ok(CaptureResult {
+        m3u,
+        rows,
+        codec,
+        final_url,
+        fcc_server: None,
+        fcc_source: "",
+    })
+}
+
 /// Fetch + parse + generate: no database writes, no channel mutation.
 async fn capture(state: &Arc<AppState>, draft: &Draft) -> Result<CaptureResult, String> {
     draft.validate()?;
+    if draft.role == "supplement" {
+        let (body, codec, final_url) = fetch_portal(draft).await?;
+        return supplement_capture(body, codec, final_url);
+    }
     let (body, codec, final_url) = if draft.auth_mode == "eds" {
         // Operator mode: replay the EDS/OAuth handshake, then treat the returned
         // inventory page exactly like a directly fetched portal page.
@@ -1762,12 +1845,13 @@ async fn apply_playlist(
     domain: &str,
     replace: bool,
     region: &str,
+    role: &str,
 ) -> Result<Value, String> {
     let parsed = parse_m3u(m3u)?;
     if parsed.is_empty() {
         return Err("generated playlist has no playable entries".into());
     }
-    let scope = super::handlers::interface_import_scope(interface_id, region);
+    let scope = super::handlers::interface_import_scope_for_role(interface_id, role, region);
     super::handlers::run_m3u_import(state, parsed, Some(domain), true, replace, Some(&scope)).await
 }
 
@@ -1868,6 +1952,9 @@ pub async fn update(
     if let Some(v) = input.region.as_ref() {
         merged.region = v.trim().to_ascii_uppercase();
     }
+    if let Some(v) = input.role.as_ref() {
+        merged.role = v.trim().to_ascii_lowercase();
+    }
     if let Some(v) = input.label_template.as_ref() {
         merged.label_template = v.clone();
     }
@@ -1923,8 +2010,16 @@ pub async fn update(
     let domain_changed = old_domain.trim().to_ascii_lowercase()
         != effective_domain(&merged, id).trim().to_ascii_lowercase();
     let region_changed = !before.region.trim().eq_ignore_ascii_case(merged.region.trim());
-    if (current.enabled && !enabled_now) || domain_changed || region_changed {
-        if let Err(e) = super::handlers::release_interface_sources(&state, id, &old_domain).await {
+    let role_changed = !before.role.eq_ignore_ascii_case(&merged.role);
+    if (current.enabled && !enabled_now) || domain_changed || region_changed || role_changed {
+        if let Err(e) = super::handlers::release_interface_sources_for_role(
+            &state,
+            id,
+            &before.role,
+            &old_domain,
+        )
+        .await
+        {
             return ApiResponse::<Value>::error(format!(
                 "Interface updated but releasing its previous sources failed: {}",
                 e
@@ -1957,7 +2052,14 @@ pub async fn delete(State(state): State<Arc<AppState>>, Path(id): Path<i64>) -> 
         .await
     {
         Ok(_) => {
-            if let Err(e) = super::handlers::release_interface_sources(&state, id, &domain).await {
+            if let Err(e) = super::handlers::release_interface_sources_for_role(
+                &state,
+                id,
+                &current.role,
+                &domain,
+            )
+            .await
+            {
                 return ApiResponse::<Value>::error(format!(
                     "Interface deleted but releasing its sources failed: {}",
                     e
@@ -2112,6 +2214,9 @@ pub async fn fetch_one(
         _ => model.replace_sources,
     };
     let draft = Draft::from_model(&model);
+    // A supplementary snapshot is always replaced as a unit on apply; the
+    // debugging `replace=0` override belongs to generated official playlists.
+    let replace = replace || draft.role == "supplement";
     let cap = match capture(&state, &draft).await {
         Ok(c) => c,
         Err(e) => {
@@ -2152,7 +2257,7 @@ pub async fn fetch_one(
         .into_response();
     }
     let domain = effective_domain(&draft, id);
-    match apply_playlist(&state, &cap.m3u, id, &domain, replace, &draft.region).await {
+    match apply_playlist(&state, &cap.m3u, id, &domain, replace, &draft.region, &draft.role).await {
         Ok(import_result) => {
             let summary = truncate(&format!("import: {}", import_result), 2000);
             let _ = update_fetch_result(
@@ -2249,7 +2354,17 @@ async fn run_due(state: &Arc<AppState>) -> Result<(), String> {
         };
         let domain = effective_domain(&draft, item.id);
         let _ = persist_detected_fcc(&state.db, item.id, &cap.fcc_server, cap.fcc_source).await;
-        match apply_playlist(state, &cap.m3u, item.id, &domain, draft.replace_sources, &draft.region).await {
+        match apply_playlist(
+            state,
+            &cap.m3u,
+            item.id,
+            &domain,
+            draft.replace_sources,
+            &draft.region,
+            &draft.role,
+        )
+        .await
+        {
             Ok(import_result) => {
                 let summary = truncate(&format!("auto: {}", import_result), 2000);
                 let _ = update_fetch_result(
@@ -2307,6 +2422,7 @@ mod tests {
             catchup_template: String::new(),
             fcc_server: String::new(),
             region: String::new(),
+            role: "official".into(),
             auth_mode: "simple".into(),
             account: String::new(),
             password: String::new(),
@@ -2336,12 +2452,92 @@ mod tests {
         let id = insert_interface(&pool, &d).await.unwrap();
         let stored = get_interface(&pool, id).await.unwrap();
         assert_eq!(stored.region, "HZ");
+        assert_eq!(stored.role, "official");
         assert_eq!(stored.to_json()["region"], "HZ");
+        assert_eq!(stored.to_json()["role"], "official");
+        d.role = "supplement".into();
         d.region = "sz".into();
         update_interface(&pool, id, &d).await.unwrap();
-        assert_eq!(get_interface(&pool, id).await.unwrap().region, "SZ");
+        let stored = get_interface(&pool, id).await.unwrap();
+        assert_eq!(stored.region, "SZ");
+        assert_eq!(stored.role, "supplement");
         pool.close().await;
         let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn supplement_interface_is_a_regional_m3u_snapshot() {
+        let default = Draft::from_input(&InterfaceInput::default());
+        assert_eq!(default.role, "official");
+
+        let input: InterfaceInput = serde_json::from_value(json!({
+            "role": " Supplement ",
+            "region": "hz",
+            "url": "http://lists.example/huizhou.m3u",
+            "auth_mode": "simple",
+            "replace_sources": true
+        }))
+        .unwrap();
+        let draft = Draft::from_input(&input);
+        assert_eq!(draft.role, "supplement");
+        assert_eq!(draft.region, "HZ");
+        assert!(draft.validate().is_ok());
+
+        let mut eds = draft.clone();
+        eds.auth_mode = "eds".into();
+        assert!(eds.validate().unwrap_err().contains("simple"));
+        let mut global = draft.clone();
+        global.region.clear();
+        assert!(global.validate().unwrap_err().contains("region"));
+        let mut append = draft.clone();
+        append.replace_sources = false;
+        assert!(append.validate().unwrap_err().contains("replace"));
+        let unknown = Draft::from_input(&InterfaceInput {
+            role: Some("admin".into()),
+            ..InterfaceInput::default()
+        });
+        assert!(unknown.validate().unwrap_err().contains("role"));
+    }
+
+    #[test]
+    fn supplement_capture_preserves_original_urls_attributes_and_fcc() {
+        let raw = concat!(
+            "\u{feff}#EXTM3U x-tvg-url=\"http://epg.example/e.xml\"\n",
+            "#EXTINF:-1 tvg-id=\"gz\" tvg-name=\"广州综合\" group-title=\"广州\" ",
+            "tvg-logo=\"http://logo.example/gz.png\" catchup=\"append\" ",
+            "catchup-source=\"http://cdn.example/play?start={b}&end={e}\" catchup-days=\"7\" ",
+            "vendor-private=\"keep me\",广州综合\n",
+            "http://cdn.example/live/gz?token=a%20b&quality=hd\n",
+            "#EXTINF:-1 tvg-id=\"hz\",惠州综合\n",
+            "rtp://239.1.2.3:5146?fcc=203.0.113.9:8027\n"
+        );
+        let captured = supplement_capture(
+            raw.to_string(),
+            "utf-8".into(),
+            "http://lists.example/hz.m3u".into(),
+        )
+        .unwrap();
+        assert_eq!(captured.m3u, raw.trim_start_matches('\u{feff}'));
+        assert!(captured.m3u.contains("vendor-private=\"keep me\""));
+        assert_eq!(captured.rows.len(), 2);
+        assert_eq!(captured.rows[0]["name"], "广州综合");
+        assert_eq!(captured.rows[0]["tvg_id"], "gz");
+        assert_eq!(captured.rows[0]["group"], "广州");
+        assert_eq!(captured.rows[0]["logo"], "http://logo.example/gz.png");
+        assert_eq!(captured.rows[0]["sources"][0], "http://cdn.example/live/gz?token=a%20b&quality=hd");
+        assert_eq!(captured.rows[0]["catchup_days"], 7);
+        assert_eq!(
+            captured.rows[0]["catchup_source"],
+            "http://cdn.example/play?start={b}&end={e}"
+        );
+        assert_eq!(captured.rows[1]["sources"][0], "rtp://239.1.2.3:5146?fcc=203.0.113.9:8027");
+        assert!(captured.fcc_server.is_none());
+        assert!(captured.fcc_source.is_empty());
+
+        let html = supplement_capture("<html>not a playlist</html>".into(), "utf-8".into(), String::new());
+        assert!(html.unwrap_err().contains("#EXTM3U"));
+        let empty = supplement_capture("#EXTM3U\n".into(), "utf-8".into(), String::new());
+        assert!(empty.unwrap_err().contains("no playable entries"));
     }
 
     #[tokio::test]

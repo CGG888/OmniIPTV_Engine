@@ -59,6 +59,7 @@
       enabled: !!el("iptvEnabled").checked,
       import_domain: blank(el("iptvDomain").value),
       region: blank(el("iptvRegion").value),
+      role: el("iptvRole").value,
       tvg_id_field: el("iptvTvgField").value,
       group_rule: el("iptvGroupRule").value,
       group_title: blank(el("iptvGroupTitle").value),
@@ -73,6 +74,8 @@
   }
 
   function syncAuthMode() {
+    var supplement = el("iptvRole").value === "supplement";
+    if (supplement) el("iptvAuthMode").value = "simple";
     var eds = el("iptvAuthMode").value === "eds";
     var url = el("iptvUrl");
     if (url) {
@@ -86,6 +89,19 @@
       var n = el(id);
       if (n) n.style.opacity = eds ? "1" : "0.5";
     });
+    var region = el("iptvRegion");
+    if (region) {
+      region.required = supplement;
+      region.placeholder = supplement ? "地区码（补全必填，如 HZ）" : "地区码（可空 = 全局）";
+    }
+    var replace = el("iptvReplace");
+    if (replace) {
+      if (supplement) replace.checked = true;
+      replace.disabled = supplement;
+      replace.title = supplement
+        ? "地方补全接口固定按自己的快照替换，不影响官方源"
+        : "抓取并导入时，先删掉本接口自己的旧源再合并（单播 accountinfo 会过期，必须替换）";
+    }
   }
 
   function fillForm(it) {
@@ -112,6 +128,7 @@
     el("iptvEnabled").checked = it.enabled !== false;
     el("iptvDomain").value = it.import_domain || "";
     el("iptvRegion").value = it.region || "";
+    el("iptvRole").value = it.role === "supplement" ? "supplement" : "official";
     el("iptvTvgField").value = it.tvg_id_field || "auto";
     el("iptvGroupRule").value = it.group_rule || "auto";
     el("iptvGroupTitle").value = it.group_title || "";
@@ -186,13 +203,14 @@
         ? " · 每 " + it.interval_min + " 分钟自动抓取"
         : " · 仅手动抓取";
       var mode = it.auth_mode === "eds" ? "运营商鉴权" : "直接抓取";
+      var role = it.role === "supplement" ? "地方补全源" : "官方源";
       var merge = it.replace_sources === false ? "追加源" : "替换旧源";
       var target = it.auth_mode === "eds"
         ? "账号 " + esc(it.account || "?") + " · MAC " + esc(it.stb_mac || "?")
         : esc(it.url);
       html += '<div class="setting"' + (idx ? ' style="border-top:1px solid var(--line)"' : "") + ">" +
         '<div><div class="s-name">' + esc(it.name || it.url) +
-        ' <span class="count">' + (it.enabled ? "启用" : "停用") + " · " + mode + " · " + merge + " · " + status + detail + "</span></div>" +
+        ' <span class="count">' + (it.enabled ? "启用" : "停用") + " · " + role + " · " + mode + " · " + merge + " · " + status + detail + "</span></div>" +
         '<div class="note" style="word-break:break-all">' + target + esc(cadence) + "</div></div>" +
         '<div class="row" style="gap:8px;flex-wrap:wrap">' +
         '<button type="button" data-iptv-act="fetch" data-id="' + it.id + '">抓取并导入</button>' +
@@ -266,6 +284,11 @@
 
   function save() {
     var body = readForm();
+    if (body.role === "supplement") {
+      if (body.auth_mode !== "simple") { result(false, "地方补全源只支持直接抓取 M3U"); return; }
+      if (!body.region) { result(false, "地方补全源必须填写地区码"); return; }
+      body.replace_sources = true;
+    }
     if (body.auth_mode === "eds") {
       if (!body.account) { result(false, "运营商鉴权需要填写 IPTV 账号"); return; }
       if (!body.stb_mac) { result(false, "运营商鉴权需要填写机顶盒 MAC"); return; }
@@ -343,7 +366,7 @@
     var it = null;
     items.forEach(function (x) { if (x.id === id) it = x; });
     var label = it ? (it.name || it.url) : ("#" + id);
-    if (!window.confirm("删除接口「" + label + "」？已有频道不会删除。")) return;
+    if (!window.confirm("删除接口「" + label + "」？只撤下这个接口自己的源，共享频道会保留其他来源。")) return;
     fetch(API + "/" + id, { method: "DELETE" })
       .then(function (r) { return r.json(); })
       .then(function (j) {
@@ -384,6 +407,7 @@
     el("iptvList").addEventListener("click", onListClick);
     if (el("iptvAuthTest")) el("iptvAuthTest").addEventListener("click", authTest);
     if (el("iptvAuthMode")) el("iptvAuthMode").addEventListener("change", syncAuthMode);
+    if (el("iptvRole")) el("iptvRole").addEventListener("change", syncAuthMode);
     el("iptvGroupRule").addEventListener("change", function () {
       var fixed = el("iptvGroupRule").value === "fixed";
       el("iptvGroupTitle").style.opacity = fixed ? "1" : "0.5";

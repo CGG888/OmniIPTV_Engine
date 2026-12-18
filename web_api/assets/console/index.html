@@ -819,12 +819,16 @@
         <div class="setting" style="border-top:1px solid var(--line)">
           <div>
             <div class="s-name">自动抓取与导入</div>
-            <div class="note">周期 0 = 只手动抓取；导入域用于区分运营商（空 = 默认域）；启用 = 参与定时抓取。</div>
+            <div class="note">周期 0 = 只手动抓取；导入域用于区分来源（空 = 默认域）；启用 = 参与定时抓取。<b>官方源</b>使用运营商账号或门户页；<b>地方补全源</b>直接抓取指定地区的 M3U，只替换本接口自己的源，不改动官方源，地区必填。</div>
           </div>
           <div class="row" style="gap:8px;flex-wrap:wrap;align-items:center">
+            <select id="iptvRole" title="接口角色：官方源与地方补全源独立归属、独立刷新">
+              <option value="official">官方源</option>
+              <option value="supplement">地方补全源（地区 M3U）</option>
+            </select>
             <label class="note">周期(分) <input type="number" id="iptvInterval" min="0" max="10080" placeholder="0" style="width:90px;"></label>
             <input type="text" id="iptvDomain" spellcheck="false" placeholder="导入域（可空）" style="width:150px;">
-            <input type="text" id="iptvRegion" spellcheck="false" placeholder="地区码（可空 = 全局）" title="官方源归属地区，如 HZ/SZ；留空保持全局官方源。按地区导出仅显示本地区及全局官方源。" style="width:170px;">
+            <input type="text" id="iptvRegion" spellcheck="false" placeholder="地区码（可空 = 全局）" title="官方源可留空保持全局；地方补全源必填，如 HZ/SZ。按地区导出仅显示本地区及全局源。" style="width:170px;">
             <label class="switch"><input type="checkbox" id="iptvEnabled" checked><span></span></label>
             <span class="note">启用</span>
           </div>

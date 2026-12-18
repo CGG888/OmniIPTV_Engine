@@ -418,6 +418,7 @@ pub async fn run_migrations(pool: &Pool<Sqlite>) -> Result<(), sqlx::Error> {
             catchup_template TEXT NOT NULL DEFAULT '',
             fcc_server TEXT NOT NULL DEFAULT '',
             region TEXT NOT NULL DEFAULT '',
+            role TEXT NOT NULL DEFAULT 'official',
             label_template TEXT NOT NULL DEFAULT '{mode}-{quality}-{fps}fps',
             fps_hd INTEGER NOT NULL DEFAULT 50,
             fps_sd INTEGER NOT NULL DEFAULT 25,
@@ -472,6 +473,9 @@ pub async fn run_migrations(pool: &Pool<Sqlite>) -> Result<(), sqlx::Error> {
         // Optional broadcast region of the captured lineup. Empty keeps the
         // historical global/official behaviour; scoped imports are additive.
         ("region", "TEXT NOT NULL DEFAULT ''"),
+        // An interface is either an official portal account or a supplementary
+        // regional playlist. The role determines source ownership during import.
+        ("role", "TEXT NOT NULL DEFAULT 'official'"),
         // Refresh attempts can fail or be previews only; the last successful
         // applied snapshot must survive both without being overwritten.
         ("last_success_at_ms", "INTEGER"),
