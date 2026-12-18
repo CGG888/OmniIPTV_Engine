@@ -4865,5 +4865,6 @@ P2 = 包管理器产物（.ipk 已有，补 .apk）+ 一键安装脚本；P3 = r
 2026-12-19 02:15：清单 1–2 完成；首次门禁 ef7f1c1 新单测两处断言不符（RTSP 引擎 URL 补 :554、FCC 无冲突用例误放同地区官方源），修正测试并复核 PATCH 继承后 WSL sync id=931、test id=932 exit 0（core_logic 49、core_network 87、web_api 160、主程序 1），待提交构建与实机验证；清单 3–4 未完成。
 2026-12-19 02:16：测试修正提交 `9b0e618`；干净 HEAD WSL 门禁 id=936 全阶段 exit 0（sync/check/test/build mipsel）。已推送 `3ced201..9b0e618` 到 github/main；CI run 50358855285 已触发，amd64 构建 job 937 进行中，待实机验证。
 2026-12-19 02:24：清单 3 完成。手动 WSL `build amd64` job 937 exit 0（commit `9b0e618`，dirtyAtStart=false，134392 ms）；产物 5,737,348 B，SHA256 `f06ec8a8f92c66c57105aa88b3b9c89df5e39381d9f6ca5a3e3e17a608b67d5e`，归档内二进制 12,238,856 B，SHA256 `4449bb825c4934ecb126db332f77ba2438d75bdc4d8eece719bbd658246352e0`。CI run 50358855285 completed/success，check 与 test 两 job 均 success。备份旧二进制、config、init 及停机后的 DB/WAL/SHM 到 `/root/omni-backups/pre-9b0e618-20261219-022154`，校验暂存哈希后同盘原子替换并启动；旧 PID 15651 → 新 PID 25990，磁盘哈希与解包一致，`/api/status` version 0.1.6、健康正常。仅地址补全接口 5 的 `fcc_server` 为空、`fcc_server_source=official`、`effective_fcc_server=183.59.168.166:8027`（跟随官方接口 3）。刷新接口 5 后 `applied=true`、`fcc_server=183.59.168.166:8027`、来源 `official`、`fcc_server_stored=false`；导出 392 条中 349 条 `catchup="default"` 且均带 `playseek`，212 条组播 URL 全部带 FCC（刷新前 175/212，缺失的 37 条正是补全源）。清单 4 文档已更新。
+2026-12-19 02:25：文档提交 `beecef4` 已推 `github/main`（`9b0e618..beecef4`），工作树干净；纯文档不改产物。复核路由器健康 HTTP 200、PID 25990 存活、运行二进制哈希未变。清单 1–4 全部完成。
 
-> 最后更新：2026-12-19 02:24
+> 最后更新：2026-12-19 02:25
