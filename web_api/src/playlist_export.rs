@@ -10,7 +10,9 @@
 //!   apart.
 //! - `GET /iptv.m3u8` — alias of `/iptv.m3u` (some players only trust .m3u8).
 //! - `GET /iptv.json` — JSON channel list (`name` / `url` / `logo` / `group`
-//!   / `tvg` / `sources[]`), TVBox-style shells accept this shape.
+//!   / `tvg` / `sources[]` plus parallel per-source `source_details[]`).
+//!   TVBox-style shells still accept the legacy URL strings; catch-up metadata
+//!   is never projected from one source onto another.
 //!
 //! Source URLs are mapped to their engine-equivalent outbound address so every
 //! exported entry works from any client that can reach this gateway:
@@ -696,16 +698,9 @@ fn source_quality_rank(src: &OutSource) -> u8 {
     }
 }
 
-/// Catch-up metadata to export for **every entry of one channel**: the channel's
-/// best unicast source supplies the replay URL.
-///
-/// "Best" = highest quality tier ([`source_quality_rank`]); ties keep the stored
-/// source order, i.e. the operator priority the list was imported with. Players
-/// read `catchup*` per EXTINF entry and keep the first entry of a channel, so a
-/// multicast-first list (our ordering) would otherwise lose replay entirely:
-/// writing the same channel-level trio onto all entries keeps it whichever entry
-/// the player picks. The multicast stream itself cannot be time-shifted — only
-/// the replay request resolves to the unicast archive URL.
+/// Legacy channel-level selection, kept for callers that only need a display
+/// summary. Exports deliberately do **not** use this: one source's replay URL
+/// must never be advertised on another source's entry.
 pub fn channel_catchup(
     c: &OutChannel,
     base: &str,
@@ -724,6 +719,69 @@ pub fn channel_catchup(
         }
     }
     best.map(|(_, out)| out)
+}
+
+type ExportedCatchup = (String, String, Option<u32>);
+
+/// One full M3U entry, with catch-up metadata from that same source only.
+fn m3u_entry_for_source(
+    c: &OutChannel,
+    src: &OutSource,
+    pos: usize,
+    indexed: bool,
+    base: &str,
+    cfg: &CatchupCfg<'_>,
+) -> M3uEntry {
+    let (catchup, catchup_source, catchup_days) = match catchup_out_cfg(src, base, cfg) {
+        Some((mode, template, days)) => (Some(mode), Some(template), days),
+        None => (None, None, None),
+    };
+    M3uEntry {
+        name: entry_name(&c.name, indexed, pos),
+        url: url_with_tag(&engine_url(&src.url, base), src.tag.as_deref()),
+        logo: c.logo.as_deref().map(|l| abs_url(base, l)),
+        group: c.group.clone(),
+        tvg_id: Some(c.tvg.clone().unwrap_or_else(|| c.number.to_string())),
+        catchup,
+        catchup_source,
+        catchup_days,
+    }
+}
+
+/// JSON source details stay in the same order as the legacy `sources` URL
+/// strings. The second value is exactly the catch-up tuple advertised for that
+/// source, or `None` for a live-only entry.
+fn json_source_detail(
+    mapped_url: &str,
+    src: &OutSource,
+    base: &str,
+    cfg: &CatchupCfg<'_>,
+) -> (Value, Option<ExportedCatchup>) {
+    let mut detail = serde_json::Map::new();
+    detail.insert("url".into(), Value::String(mapped_url.to_string()));
+    let catchup = catchup_out_cfg(src, base, cfg);
+    if let Some((mode, template, days)) = &catchup {
+        detail.insert("catchup".into(), Value::String(mode.clone()));
+        detail.insert("catchup_source".into(), Value::String(template.clone()));
+        if let Some(d) = days {
+            detail.insert(
+                "catchup_days".into(),
+                Value::Number(serde_json::Number::from(*d)),
+            );
+        }
+    }
+    (Value::Object(detail), catchup)
+}
+
+/// Top-level JSON catch-up fields are a backward-compatible summary only when
+/// every source has the same replay tuple. A mixed channel must not receive one
+/// source's tuple at channel level; its details live in `source_details[]`.
+fn shared_json_catchup(details: &[Option<ExportedCatchup>]) -> Option<&ExportedCatchup> {
+    let first = details.first()?.as_ref()?;
+    details
+        .iter()
+        .all(|entry| entry.as_ref() == Some(first))
+        .then_some(first)
 }
 
 /// Append the quality tag (`$组播-HD-50fps`) to an exported URL line. The tag is
@@ -792,27 +850,8 @@ async fn build_m3u(
         epg_hint, epg_hint
     );
     for c in &channels {
-        // Catch-up travels with the channel, not the individual source: the best
-        // unicast source feeds the replay URL of every entry (multicast included),
-        // so a player that keeps the first entry of a channel still sees replay.
-        let channel_catchup_cfg = channel_catchup(c, &base, &catchup_cfg);
         for (i, src) in c.sources.iter().enumerate() {
-            let (catchup, catchup_source, catchup_days) = match &channel_catchup_cfg {
-                Some((mode, template, days)) => {
-                    (Some(mode.clone()), Some(template.clone()), *days)
-                }
-                None => (None, None, None),
-            };
-            let entry = M3uEntry {
-                name: entry_name(&c.name, indexed, i),
-                url: url_with_tag(&engine_url(&src.url, &base), src.tag.as_deref()),
-                logo: c.logo.as_deref().map(|l| abs_url(&base, l)),
-                group: c.group.clone(),
-                tvg_id: Some(c.tvg.clone().unwrap_or_else(|| c.number.to_string())),
-                catchup,
-                catchup_source,
-                catchup_days,
-            };
+            let entry = m3u_entry_for_source(c, src, i, indexed, &base, &catchup_cfg);
             out.push_str(&entry.to_extinf());
             out.push('\n');
         }
@@ -857,6 +896,12 @@ pub async fn export_json(
         let mut m = serde_json::Map::new();
         m.insert("name".into(), Value::String(c.name.clone()));
         let mapped: Vec<String> = c.sources.iter().map(|s| engine_url(&s.url, &base)).collect();
+        let (details, catchups): (Vec<Value>, Vec<Option<ExportedCatchup>>) = c
+            .sources
+            .iter()
+            .enumerate()
+            .map(|(i, src)| json_source_detail(&mapped[i], src, &base, &catchup_cfg))
+            .unzip();
         m.insert(
             "url".into(),
             Value::String(mapped.first().cloned().unwrap_or_default()),
@@ -865,13 +910,12 @@ pub async fn export_json(
             "sources".into(),
             Value::Array(mapped.into_iter().map(Value::String).collect()),
         );
-        // Catch-up of the channel's best unicast source, under the same rule as
-        // the M3U export (the multicast entries advertise it too).
-        if let Some((mode, template, days)) = channel_catchup(c, &base, &catchup_cfg) {
-            m.insert("catchup".into(), Value::String(mode));
-            m.insert("catchup_source".into(), Value::String(template));
+        m.insert("source_details".into(), Value::Array(details));
+        if let Some((mode, template, days)) = shared_json_catchup(&catchups) {
+            m.insert("catchup".into(), Value::String(mode.clone()));
+            m.insert("catchup_source".into(), Value::String(template.clone()));
             if let Some(d) = days {
-                m.insert("catchup_days".into(), Value::Number(serde_json::Number::from(d)));
+                m.insert("catchup_days".into(), Value::Number(serde_json::Number::from(*d)));
             }
         }
         if let Some(l) = &c.logo {
@@ -898,9 +942,9 @@ pub async fn export_json(
 mod tests {
     use super::{
         cctv_key, catchup_out, catchup_out_cfg, channel_catchup, engine_catchup_url, engine_url,
-        epg_hint_url, group_rank, is_unicast_url, playlist_sources, raw_sources, sort_channels,
-        source_exports_catchup, synth_catchup_segment, url_with_tag, CatchupCfg, OutChannel,
-        OutSource,
+        epg_hint_url, group_rank, is_unicast_url, json_source_detail, m3u_entry_for_source,
+        playlist_sources, raw_sources, shared_json_catchup, sort_channels, source_exports_catchup,
+        synth_catchup_segment, url_with_tag, CatchupCfg, OutChannel, OutSource,
     };
 
     const BASE: &str = "http://192.168.1.1:8080";
@@ -1353,6 +1397,127 @@ mod tests {
         let (_, template, _) =
             channel_catchup(&c, BASE, &CatchupCfg::off()).expect("channel has replay");
         assert!(template.contains("hd-a.smil"), "stored order decides: {template}");
+    }
+
+    /// Exports carry only the declaring source's replay attributes. A lower
+    /// quality official source must not inherit a supplement's template, and a
+    /// multicast entry must not borrow any unicast source's archive URL.
+    #[test]
+    fn m3u_entry_keeps_catchup_attached_to_its_own_source() {
+        let official_mcast = tagged("rtp://239.1.1.1:1234", "组播-HD-50fps", None);
+        let official_unicast = tagged(
+            "rtsp://h/official-hd.smil",
+            "单播-HD-50fps",
+            Some("rtsp://h/official-hd.smil?playseek=${(b)YmdHMS}-${(e)YmdHMS}"),
+        );
+        let mut supplement_unicast = tagged(
+            "rtsp://h/supplement-sd.smil",
+            "单播-SD-25fps",
+            Some("rtsp://h/supplement-sd.smil?starttime=${(b)YmdHMS}"),
+        );
+        supplement_unicast.catchup = Some("shift".into());
+        supplement_unicast.catchup_days = Some(3);
+        let c = channel_with(vec![
+            official_mcast,
+            official_unicast,
+            supplement_unicast,
+        ]);
+        let cfg = CatchupCfg::off();
+
+        let live = m3u_entry_for_source(&c, &c.sources[0], 0, false, BASE, &cfg);
+        assert!(live.url.contains("/rtp/239.1.1.1:1234"));
+        assert!(live.catchup.is_none() && live.catchup_source.is_none());
+        assert!(!live.to_extinf().contains("official-hd.smil"));
+        assert!(!live.to_extinf().contains("supplement-sd.smil"));
+
+        let official = m3u_entry_for_source(&c, &c.sources[1], 1, false, BASE, &cfg);
+        assert_eq!(official.catchup.as_deref(), Some("default"));
+        assert_eq!(official.catchup_days, Some(7));
+        let official_tags = official.to_extinf();
+        assert!(official_tags.contains("official-hd.smil?playseek=${(b)YmdHMS}-${(e)YmdHMS}"));
+        assert!(!official_tags.contains("supplement-sd.smil"));
+        assert!(!official_tags.contains("starttime="));
+
+        let supplement = m3u_entry_for_source(&c, &c.sources[2], 2, false, BASE, &cfg);
+        assert_eq!(supplement.catchup.as_deref(), Some("shift"));
+        assert_eq!(supplement.catchup_days, Some(3));
+        let supplement_tags = supplement.to_extinf();
+        assert!(supplement_tags.contains("supplement-sd.smil?starttime=${(b)YmdHMS}"));
+        assert!(!supplement_tags.contains("official-hd.smil"));
+        assert!(!supplement_tags.contains("playseek="));
+    }
+
+    #[test]
+    fn json_details_are_per_source_and_legacy_summary_requires_unanimity() {
+        let official = tagged(
+            "rtsp://h/official.smil",
+            "单播-HD-50fps",
+            Some("rtsp://h/official.smil?playseek=${(b)YmdHMS}"),
+        );
+        let mut supplement = tagged(
+            "rtsp://h/supplement.smil",
+            "单播-SD-25fps",
+            Some("rtsp://h/supplement.smil?starttime=${(b)YmdHMS}"),
+        );
+        supplement.catchup = Some("shift".into());
+        supplement.catchup_days = Some(3);
+        let live = tagged("rtp://239.1.1.1:1234", "组播-HD-50fps", None);
+        let c = channel_with(vec![live.clone(), official.clone(), supplement]);
+        let mapped: Vec<String> = c.sources.iter().map(|s| engine_url(&s.url, BASE)).collect();
+        let cfg = CatchupCfg::off();
+        let (details, tuples): (Vec<serde_json::Value>, Vec<_>) = c
+            .sources
+            .iter()
+            .enumerate()
+            .map(|(i, src)| json_source_detail(&mapped[i], src, BASE, &cfg))
+            .unzip();
+        assert_eq!(details[0]["url"], mapped[0]);
+        assert!(details[0].get("catchup").is_none());
+        assert_eq!(details[1]["url"], mapped[1]);
+        assert_eq!(details[1]["catchup"], "default");
+        assert!(details[1]["catchup_source"]
+            .as_str()
+            .unwrap()
+            .contains("official.smil?playseek=${(b)YmdHMS}"));
+        assert_eq!(details[1]["catchup_days"], 7);
+        assert_eq!(details[2]["url"], mapped[2]);
+        assert_eq!(details[2]["catchup"], "shift");
+        assert_eq!(details[2]["catchup_days"], 3);
+        assert!(details[2]["catchup_source"]
+            .as_str()
+            .unwrap()
+            .contains("supplement.smil?starttime=${(b)YmdHMS}"));
+        assert!(
+            shared_json_catchup(&tuples).is_none(),
+            "a mixed channel must not advertise one source's tuple globally"
+        );
+
+        let same_a = tagged(
+            "rtsp://h/a.smil",
+            "单播-HD-50fps",
+            Some("rtsp://h/a.smil?playseek=${(b)YmdHMS}"),
+        );
+        let same_b = tagged(
+            "rtsp://h/b.smil",
+            "单播-HD-50fps",
+            Some("rtsp://h/b.smil?playseek=${(b)YmdHMS}"),
+        );
+        let single = channel_with(vec![official.clone()]);
+        let one = json_source_detail(BASE, &single.sources[0], BASE, &cfg);
+        assert!(shared_json_catchup(&[one.1]).is_some(), "single source keeps legacy JSON");
+        let different = channel_with(vec![same_a, same_b]);
+        let tuples: Vec<_> = different
+            .sources
+            .iter()
+            .map(|s| json_source_detail(&engine_url(&s.url, BASE), s, BASE, &cfg).1)
+            .collect();
+        assert!(
+            shared_json_catchup(&tuples).is_none(),
+            "different source templates are never collapsed to a channel summary"
+        );
+        let unicast_only_live = channel_with(vec![live]);
+        let no = json_source_detail(BASE, &unicast_only_live.sources[0], BASE, &cfg);
+        assert!(shared_json_catchup(&[no.1]).is_none());
     }
 
     /// The EPG hint must be cache-busted: players key their XMLTV cache by URL and
