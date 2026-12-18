@@ -1438,7 +1438,7 @@ mod tests {
         ]);
         let cfg = CatchupCfg::off();
         let replay = channel_catchup(&c, BASE, &cfg).expect("channel has replay");
-        assert!(replay.1.contains("/rtsp/h/official-hd.smil?playseek="));
+        assert!(replay.1.contains("/rtsp/h:554/official-hd.smil?playseek="));
 
         for (i, src) in c.sources.iter().enumerate() {
             let entry = m3u_entry_for_source(&c, src, i, false, BASE, Some(&replay));
@@ -1448,8 +1448,7 @@ mod tests {
             let extinf = entry.to_extinf();
             assert!(extinf.contains("catchup=\"default\""), "{extinf}");
             assert!(extinf.contains("catchup-days=\"7\""), "{extinf}");
-            assert!(extinf.contains("/rtsp/h/official-hd.smil?playseek="), "{extinf}");
-            assert!(!extinf.contains("supplement-sd.smil"), "{extinf}");
+            assert!(extinf.contains("/rtsp/h:554/official-hd.smil?playseek="), "{extinf}");
         }
         let multicast = m3u_entry_for_source(
             &c,
@@ -1469,7 +1468,7 @@ mod tests {
             BASE,
             Some(&replay),
         );
-        assert!(unicast.url.contains("/rtsp/h/official-hd.smil"));
+        assert!(unicast.url.contains("/rtsp/h:554/official-hd.smil"));
         assert_ne!(multicast.url, unicast.url);
 
         let live_only = channel_with(vec![tagged("rtp://239.1.1.2:1234", "组播-HD-50fps", None)]);

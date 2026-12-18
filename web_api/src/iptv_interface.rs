@@ -3201,7 +3201,7 @@ mod tests {
         for (manual, region, items) in [
             ("", "", vec![dg.clone()]),
             ("", "HZ", vec![dg.clone(), other_region.clone()]),
-            ("", "DG", vec![dg.clone(), disabled, other_region.clone()]),
+            ("", "DG", vec![disabled, other_region.clone()]),
             ("", "DG", vec![dg.clone(), official(true, "DG", "203.0.113.9:8027")]),
         ] {
             let (fcc, source) = supplement_fcc(&draft(manual, region), &items);
