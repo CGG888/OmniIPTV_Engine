@@ -39,6 +39,10 @@ ROOT="${4:-$(pwd)}"
 OUT_NAME="omniiptv-engine-${VER}-openwrt-${ARCH}.tar.gz"
 STAGE="$(mktemp -d)"
 trap 'rm -rf "$STAGE"' EXIT
+# mktemp creates 0700 directories. The archive's leading "./" entry inherits
+# that mode, so extracting as root on OpenWrt would make "/" inaccessible to
+# non-root users. Make the stage traversable and archive stable root ownership.
+chmod 0755 "$STAGE"
 
 install -d "$STAGE/usr/local/bin" "$STAGE/etc/omniiptv" "$STAGE/etc/init.d"
 
@@ -69,8 +73,9 @@ documented defaults, so the daemon will boot even without edits).
 
 No libc / runtime dependencies are required: the binary is statically linked.
 EOF
+chmod 0644 "$STAGE/README-install.txt"
 
-tar -C "$STAGE" -czf "$OUT_NAME" .
+tar -C "$STAGE" --owner=0 --group=0 --numeric-owner -czf "$OUT_NAME" .
 
 echo "artifact: $OUT_NAME"
 sha256sum "$OUT_NAME"
