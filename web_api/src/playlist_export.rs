@@ -159,17 +159,21 @@ fn out_logo(
     Some(t.to_string())
 }
 
-/// Group priority of the canonical playlist order. Mirrors the operator
-/// reference list: 央视 → 卫视 → 少儿 → 广东本地 → 其他 → 4K频道 (4K last so the
-/// UHD block stays at the bottom for players that show groups in file order).
+/// Group priority of the canonical playlist order requested for the console:
+/// 央视 → 卫视 → 4K频道 → 地方频道 → 付费频道 → 少儿频道 → 广州频道 → 深圳频道.
+/// Legacy labels from earlier auto-group versions are mapped into the nearest
+/// new block so hand-imported channels keep a sensible position.
 fn group_rank(group: Option<&str>) -> u8 {
     match group.unwrap_or("").trim() {
         "央视" => 0,
         "卫视" => 1,
-        "少儿" => 2,
-        "广东本地" => 3,
-        "4K频道" => 5,
-        _ => 4,
+        "4K频道" => 2,
+        "地方频道" | "广东本地" => 3,
+        "付费频道" => 4,
+        "少儿频道" | "少儿" => 5,
+        "广州频道" => 6,
+        "深圳频道" => 7,
+        _ => 8,
     }
 }
 
@@ -974,24 +978,27 @@ mod tests {
         }
     }
 
-    /// Exported order: group rank first (央视（CGTN 收尾）→ 卫视 → 少儿 → 广东本地
-    /// → 其他 → 4K频道), then the CCTV channel number inside 央视, then the stored
-    /// number.
+    /// Exported order: group rank first (央视（CGTN 收尾）→ 卫视 → 4K频道 → 地方频道
+    /// → 付费频道 → 少儿频道 → 广州频道 → 深圳频道), then the CCTV channel number
+    /// inside 央视, then the stored number. CCTV-5 and CCTV-5+ stay separate.
     #[test]
     fn channels_sort_by_group_then_cctv_number() {
         let mut list = vec![
             ch("CCTV-13新闻", "央视", 4),
             ch("4K测试频道", "4K频道", 1),
-            ch("广东卫视", "广东本地", 2),
+            ch("广东卫视", "卫视", 2),
             ch("CCTV-1综合", "央视", 9),
             ch("湖南卫视", "卫视", 3),
             ch("CCTV-5+体育", "央视", 7),
             ch("CCTV-5体育", "央视", 8),
-            ch("其他频道", "其他", 5),
+            ch("广东珠江", "地方频道", 5),
             ch("CGTN英语", "央视", 12),
             ch("CGTN", "央视", 11),
-            ch("卡酷少儿", "少儿", 13),
-            ch("CCTV-14少儿", "少儿", 14),
+            ch("卡酷少儿", "少儿频道", 13),
+            ch("CCTV-14少儿", "少儿频道", 14),
+            ch("百度付费", "付费频道", 15),
+            ch("广州综合", "广州频道", 16),
+            ch("深圳都市", "深圳频道", 17),
         ];
         sort_channels(&mut list);
         let order: Vec<&str> = list.iter().map(|c| c.name.as_str()).collect();
@@ -1004,20 +1011,32 @@ mod tests {
                 "CCTV-13新闻",
                 "CGTN",
                 "CGTN英语",
+                "广东卫视",
                 "湖南卫视",
+                "4K测试频道",
+                "广东珠江",
+                "百度付费",
                 "CCTV-14少儿",
                 "卡酷少儿",
-                "广东卫视",
-                "其他频道",
-                "4K测试频道",
+                "广州综合",
+                "深圳都市",
             ]
         );
         assert_eq!(group_rank(Some("央视")), 0);
-        assert_eq!(group_rank(Some("少儿")), 2);
-        assert!(group_rank(Some("少儿")) > group_rank(Some("卫视")));
-        assert!(group_rank(Some("广东本地")) > group_rank(Some("少儿")));
-        assert!(group_rank(Some("4K频道")) > group_rank(Some("其他")));
+        assert_eq!(group_rank(Some("卫视")), 1);
+        assert_eq!(group_rank(Some("4K频道")), 2);
+        assert_eq!(group_rank(Some("地方频道")), 3);
+        assert_eq!(group_rank(Some("付费频道")), 4);
+        assert_eq!(group_rank(Some("少儿频道")), 5);
+        assert_eq!(group_rank(Some("广州频道")), 6);
+        assert_eq!(group_rank(Some("深圳频道")), 7);
+        assert!(group_rank(Some("深圳频道")) > group_rank(Some("广州频道")));
+        assert_eq!(group_rank(Some("广东本地")), group_rank(Some("地方频道")));
+        assert_eq!(group_rank(Some("少儿")), group_rank(Some("少儿频道")));
+        assert!(group_rank(Some("其他")) > group_rank(Some("深圳频道")));
         assert_eq!(cctv_key("CCTV-5+体育"), Some((5, 1)));
+        assert_eq!(cctv_key("CCTV-5体育"), Some((5, 0)));
+        assert_ne!(cctv_key("CCTV-5+体育"), cctv_key("CCTV-5体育"));
         assert_eq!(cctv_key("CCTV-4K超高清"), Some((4, 2)));
         assert_eq!(cctv_key("CCTV-4中文国际欧洲"), Some((4, 0)));
         assert_eq!(cctv_key("广东卫视"), None);

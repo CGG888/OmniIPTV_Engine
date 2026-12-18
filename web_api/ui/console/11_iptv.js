@@ -42,6 +42,20 @@
   }
 
   function readForm() {
+    var role = el("iptvRole").value;
+    var name = blank(el("iptvName").value);
+    if (role === "supplement") {
+      // A local supplement has exactly one input: the M3U URL. Keep only the
+      // hidden display name while editing; POST lets the server default it.
+      return {
+        role: "supplement",
+        name: name,
+        url: blank(el("iptvUrl").value),
+        auth_mode: "simple",
+        enabled: !!el("iptvEnabled").checked,
+        replace_sources: true,
+      };
+    }
     return {
       name: blank(el("iptvName").value),
       auth_mode: el("iptvAuthMode").value,
@@ -60,7 +74,7 @@
       import_domain: blank(el("iptvDomain").value),
       region: blank(el("iptvRegion").value),
       service_region: blank(el("iptvServiceRegion").value),
-      role: el("iptvRole").value,
+      role: role,
       tvg_id_field: el("iptvTvgField").value,
       group_rule: el("iptvGroupRule").value,
       group_title: blank(el("iptvGroupTitle").value),
@@ -76,15 +90,27 @@
 
   function syncAuthMode() {
     var supplement = el("iptvRole").value === "supplement";
-    if (supplement) el("iptvAuthMode").value = "simple";
+    if (supplement) {
+      el("iptvAuthMode").value = "simple";
+      el("iptvReplace").checked = true;
+    }
+    Array.prototype.forEach.call(document.querySelectorAll("[data-iptv-official-only]"), function (n) {
+      n.style.display = supplement ? "none" : (n.getAttribute("data-iptv-display") || "");
+    });
     var eds = el("iptvAuthMode").value === "eds";
     var url = el("iptvUrl");
     if (url) {
-      url.disabled = eds;
-      url.style.opacity = eds ? "0.45" : "1";
-      url.placeholder = eds
-        ? "运营商鉴权模式下不需要门户地址"
-        : "门户页地址（直接抓取时必填：http(s)://…）";
+      url.disabled = !supplement && eds;
+      url.style.opacity = url.disabled ? "0.45" : "1";
+      url.placeholder = supplement
+        ? "广东地方台 M3U 地址（http(s)://…）"
+        : (eds ? "运营商鉴权模式下不需要门户地址" : "门户页地址（直接抓取时必填：http(s)://…）");
+    }
+    var hint = el("iptvAddressHint");
+    if (hint) {
+      hint.innerHTML = supplement
+        ? "地方补全源只需填写广东地方台 M3U 地址；系统只读取其中的 <code>IPTV-广东地方台</code>，其余频道全部忽略，其他设置也无需填写。"
+        : "官方源使用运营商账号（EDS 鉴权）或门户页地址；地方补全源只需填写 M3U 地址，系统只取其 <code>IPTV-广东地方台</code>，其余频道全部忽略。";
     }
     ["iptvAccount", "iptvPassword", "iptvStbMac", "iptvEdsUrl", "iptvBindInterface", "iptvDnsServer"].forEach(function (id) {
       var n = el(id);
@@ -92,8 +118,8 @@
     });
     var region = el("iptvRegion");
     if (region) {
-      region.required = supplement;
-      region.placeholder = supplement ? "来源地区（补全必填，如 GZ/HZ）" : "来源地区（可空 = 全局）";
+      region.required = false;
+      region.placeholder = "来源地区（可空 = 全局）";
     }
     var replace = el("iptvReplace");
     if (replace) {
@@ -289,7 +315,6 @@
     var body = readForm();
     if (body.role === "supplement") {
       if (body.auth_mode !== "simple") { result(false, "地方补全源只支持直接抓取 M3U"); return; }
-      if (!body.region) { result(false, "地方补全源必须填写地区码"); return; }
       body.replace_sources = true;
     }
     if (body.auth_mode === "eds") {
@@ -300,7 +325,7 @@
         return;
       }
     } else if (!body.url) {
-      result(false, "「直接抓取」模式需要填写门户页地址");
+      result(false, body.role === "supplement" ? "请填写广东地方台 M3U 地址" : "「直接抓取」模式需要填写门户页地址");
       return;
     }
     if (body.group_rule === "fixed" && !body.group_title) {

@@ -504,9 +504,6 @@ impl Draft {
             return Err("service_region must be at most 64 non-whitespace characters".into());
         }
         if self.role == "supplement" {
-            if self.region.is_empty() {
-                return Err("supplement interface requires a region".into());
-            }
             if !self.replace_sources {
                 return Err("supplement interface must replace its own sources on refresh".into());
             }
@@ -1190,38 +1187,64 @@ async fn fetch_portal(d: &Draft) -> Result<(String, String, String), String> {
 // M3U generation
 // ============================================================================
 
-/// Heuristic group used when `group_rule = "auto"` (matches the ordering the
-/// user asked for: 央视（CGTN 收尾）→ 卫视 → 少儿 → 广东本地 → 其他, 4K separate).
+/// Whether a channel name belongs to the operator's paid/value-added lineup.
+/// Names are compared case-insensitively; every entry is a full distinctive
+/// word so ordinary local stations never get caught by a one-character match.
+fn is_paid_channel(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    const PAID: &[&str] = &[
+        // IPTV interactive / value-added channels.
+        "爱大剧", "爱电影", "爱体育", "爱综艺", "爱动漫", "谍战剧场", "相声小品", "魅力时尚",
+        "经典电影", "热播剧场", "野外", "iptv法治", "收视指南", "百视通", "pptv-", "精选频道",
+        "九频同播",
+        // Paid digital channels, including the CCTV.com subscription lineup.
+        "cetv", "早期教育", "山东教育", "财富天下", "中国天气", "快乐垂钓", "金鹰纪实",
+        "环球奇观", "书画频道", "求索纪录", "国学", "汽摩", "天元围棋", "睛彩", "中学生",
+        "发现之旅", "兵器科技", "电视指南", "风云足球", "风云剧场", "风云音乐", "央视台球",
+        "央视精品", "高尔夫网球", "第一剧场", "怀旧剧场", "卫生健康", "女性时尚", "世界地理",
+        "老故事",
+    ];
+    PAID.iter().any(|keyword| lower.contains(keyword))
+}
+
+/// Heuristic group used when `group_rule = "auto"`. The eight output names are
+/// the console's canonical groups: 央视, 卫视, 4K频道, 地方频道, 付费频道,
+/// 少儿频道, 广州频道, 深圳频道. Unknown local stations fall back to 地方频道
+/// rather than an open-ended "other" bucket.
 pub fn auto_group(name: &str) -> String {
     let n = name.trim();
-    if n.contains("4K") || n.contains("4k") {
+    let lower = n.to_ascii_lowercase();
+    if lower.contains("4k") || n.contains("超高清") || n.contains("2160") {
         return "4K频道".into();
     }
-    // Kids first: `CCTV-14少儿` also starts with `CCTV`, but the user keeps the
-    // children's block separate from 央视 (嘉佳卡通/卡酷少儿/优漫卡通/少儿动画…).
-    const KIDS: [&str; 6] = ["少儿", "卡通", "动漫", "儿童", "亲子", "动画"];
+    // Kids first: `CCTV-14少儿` also starts with `CCTV`, but the children's
+    // block stays separate from 央视 (嘉佳卡通/卡酷少儿/优漫卡通/少儿动画…).
+    const KIDS: [&str; 8] = [
+        "少儿", "卡通", "动漫", "儿童", "亲子", "动画", "青少", "炫动",
+    ];
     if KIDS.iter().any(|k| n.contains(k)) {
-        return "少儿".into();
+        return "少儿频道".into();
     }
-    if n.starts_with("CCTV") || n.starts_with("cctv") || n.contains("央视") {
+    // Digital pay channels such as 央视台球 and 央视精品 are named after the
+    // broadcaster too, so recognize the distinctive paid lineup before the
+    // broad CCTV/央视频道 match.
+    if is_paid_channel(n) {
+        return "付费频道".into();
+    }
+    if lower.starts_with("cctv") || n.contains("央视") || lower.contains("cgtn") {
         return "央视".into();
     }
-    // CGTN is part of the 央视 block; `sort_channels` puts it after the last
-    // CCTV channel (no `CCTV-N` numeric key), matching the user's ask.
-    if n.to_ascii_uppercase().contains("CGTN") {
-        return "央视".into();
-    }
+    // Satellite stations stay in 卫视 even when their city is 广州/深圳.
     if n.contains("卫视") {
         return "卫视".into();
     }
-    const GD: [&str; 21] = [
-        "广东", "广州", "深圳", "东莞", "佛山", "珠海", "中山", "惠州", "江门", "汕头", "湛江",
-        "肇庆", "清远", "韶关", "梅州", "揭阳", "潮州", "茂名", "阳江", "云浮", "汕尾",
-    ];
-    if GD.iter().any(|k| n.contains(k)) {
-        return "广东本地".into();
+    if n.contains("广州") {
+        return "广州频道".into();
     }
-    "其他".into()
+    if n.contains("深圳") {
+        return "深圳频道".into();
+    }
+    "地方频道".into()
 }
 
 /// Quality class of one portal channel. The console inventory only carries
@@ -1717,9 +1740,36 @@ struct CaptureResult {
     fcc_source: &'static str,
 }
 
-/// Validate a supplementary regional playlist without rewriting it. Unlike the
-/// operator portal path this preserves vendor attributes (catchup, archive,
-/// private keys) and every URL verbatim; provenance is added at import time.
+/// Source group kept by URL-only supplementary interfaces. The rest of the
+/// community playlist (satellite, CCTV, paid and other Guangdong city feeds)
+/// is deliberately discarded.
+const SUPPLEMENT_SOURCE_GROUP: &str = "IPTV-广东地方台";
+
+/// Replace only the quoted `group-title` value on an original `#EXTINF` line.
+/// All other bytes (vendor attributes, spacing, title) stay untouched.
+fn rewrite_group_title(line: &str, group: &str) -> Result<String, String> {
+    let needle = "group-title=\"";
+    let value_start = line
+        .find(needle)
+        .map(|start| start + needle.len())
+        .ok_or_else(|| format!("广东地方台条目缺少可改写的 group-title：{line}"))?;
+    let value_len = line[value_start..]
+        .find('"')
+        .ok_or_else(|| format!("广东地方台条目的 group-title 未闭合：{line}"))?;
+    let mut out = String::with_capacity(line.len() + group.len());
+    out.push_str(&line[..value_start]);
+    out.push_str(group);
+    out.push('"');
+    out.push_str(&line[value_start + value_len + 1..]);
+    Ok(out)
+}
+
+/// Filter a supplementary URL playlist to `IPTV-广东地方台` and regroup those
+/// rows with [`auto_group`]. Unlike the operator portal path, every selected
+/// entry keeps its vendor attributes (catchup, archive, private keys) and URL
+/// byte-for-byte apart from the group value; non-local entries are excluded
+/// from both the generated M3U and the preview rows. Provenance is added by
+/// the importer at apply time.
 fn supplement_capture(
     body: String,
     codec: String,
@@ -1733,25 +1783,60 @@ fn supplement_capture(
     if entries.is_empty() {
         return Err("supplement playlist has no playable entries".into());
     }
-    let rows = entries
-        .iter()
-        .map(|entry| {
-            json!({
-                "name": entry.name,
-                "raw_name": entry.name,
-                "tvg_id": entry.tvg_id,
-                "group": entry.group,
-                "logo": entry.logo,
-                "quality": "",
-                "sources": [entry.url],
-                "source_tags": [],
-                "catchup_days": entry.catchup_days,
-                "catchup_source": entry.catchup_source,
-            })
-        })
-        .collect();
+    let lines: Vec<&str> = m3u.lines().collect();
+    let mut out = String::new();
+    let mut rows = Vec::new();
+    let mut i = 0;
+    while i < lines.len() {
+        if !lines[i].trim_start().starts_with("#EXTINF:") {
+            // Keep the header/preamble, but drop loose directives outside a
+            // selected entry so excluded channels cannot leave trailing state.
+            if rows.is_empty() && out.is_empty() {
+                out.push_str(lines[i]);
+                out.push('\n');
+            }
+            i += 1;
+            continue;
+        }
+        let mut end = i + 1;
+        while end < lines.len() && !lines[end].trim_start().starts_with("#EXTINF:") {
+            end += 1;
+        }
+        let block = &lines[i..end];
+        let parsed = parse_m3u(&block.join("\n"))?;
+        if let Some(entry) = parsed.into_iter().next() {
+            if entry.group.as_deref().map(str::trim) == Some(SUPPLEMENT_SOURCE_GROUP) {
+                let group = auto_group(&entry.name);
+                let extinf = rewrite_group_title(block[0], &group)?;
+                out.push_str(&extinf);
+                out.push('\n');
+                for line in &block[1..] {
+                    out.push_str(line);
+                    out.push('\n');
+                }
+                rows.push(json!({
+                    "name": entry.name,
+                    "raw_name": entry.name,
+                    "tvg_id": entry.tvg_id,
+                    "group": group,
+                    "logo": entry.logo,
+                    "quality": "",
+                    "sources": [entry.url],
+                    "source_tags": [],
+                    "catchup_days": entry.catchup_days,
+                    "catchup_source": entry.catchup_source,
+                }));
+            }
+        }
+        i = end;
+    }
+    if rows.is_empty() {
+        return Err(format!(
+            "supplement playlist has no {SUPPLEMENT_SOURCE_GROUP} entries"
+        ));
+    }
     Ok(CaptureResult {
-        m3u,
+        m3u: out,
         rows,
         codec,
         final_url,
@@ -1876,6 +1961,25 @@ fn effective_domain(draft: &Draft, interface_id: i64) -> String {
     }
 }
 
+/// URL-only supplements belong to the account that already serves this
+/// deployment. When all official interfaces agree on one effective service
+/// region, inherit it; no official account or conflicting regions leave the
+/// supplement untagged (global), never guessing one customer's region.
+fn inherited_official_service_region(items: &[IptvInterface]) -> Option<String> {
+    let mut inherited: Option<String> = None;
+    for item in items.iter().filter(|item| item.role.eq_ignore_ascii_case("official")) {
+        let region = Draft::from_model(item).effective_service_region();
+        if region.is_empty() {
+            continue;
+        }
+        match &inherited {
+            Some(existing) if existing != &region => return None,
+            _ => inherited = Some(region),
+        }
+    }
+    inherited
+}
+
 /// Import a generated M3U through the same path as a manual import.
 async fn apply_playlist(
     state: &Arc<AppState>,
@@ -1928,6 +2032,22 @@ pub async fn create(
     } else {
         draft.name.trim().to_string()
     };
+    // A supplement URL no longer asks for a region: inherit the sole official
+    // account's service region so its sources stay inside that account's
+    // exports. Explicit region/service_region values remain supported by the API.
+    if draft.role == "supplement"
+        && draft.region.is_empty()
+        && draft.service_region.is_empty()
+    {
+        match list_interfaces(&state.db).await {
+            Ok(items) => {
+                if let Some(region) = inherited_official_service_region(&items) {
+                    draft.service_region = region;
+                }
+            }
+            Err(e) => return ApiResponse::<Value>::error(e).into_response(),
+        }
+    }
     if let Err(e) = draft.validate() {
         return ApiResponse::<Value>::error_with_status(StatusCode::BAD_REQUEST, e).into_response();
     }
@@ -2543,6 +2663,58 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn url_only_supplement_inherits_only_an_unambiguous_official_service_region() {
+        let path = std::env::temp_dir().join(format!(
+            "omni-inherit-region-{}-{}.db",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let cfg = omni_core_logic::database::DatabaseConfig::sqlite(path.to_str().unwrap());
+        let pool = omni_core_logic::database::create_pool(&cfg).await.unwrap();
+        omni_core_logic::database::run_migrations(&pool).await.unwrap();
+
+        let mut official = draft();
+        official.service_region = "dg".into();
+        let official_id = insert_interface(&pool, &official).await.unwrap();
+        let official = get_interface(&pool, official_id).await.unwrap();
+
+        let mut supplement = draft();
+        supplement.role = "supplement".into();
+        supplement.url = "http://lists.example/guangdong-local.m3u".into();
+        insert_interface(&pool, &supplement).await.unwrap();
+        assert!(supplement.validate().is_ok());
+        assert_eq!(supplement.effective_service_region(), "");
+
+        let items = list_interfaces(&pool).await.unwrap();
+        assert_eq!(
+            inherited_official_service_region(&items).as_deref(),
+            Some("DG")
+        );
+
+        // A second account with a different service region makes inheritance
+        // ambiguous; a global/untagged official account is simply ignored.
+        let mut other = draft();
+        other.service_region = "SZ".into();
+        let other_id = insert_interface(&pool, &other).await.unwrap();
+        let mut items = list_interfaces(&pool).await.unwrap();
+        assert_eq!(inherited_official_service_region(&items), None);
+        let mut untagged = draft();
+        untagged.service_region.clear();
+        insert_interface(&pool, &untagged).await.unwrap();
+        items = list_interfaces(&pool).await.unwrap();
+        assert_eq!(inherited_official_service_region(&items), None);
+        // Keep the official account in the check above relevant to this test.
+        assert!(items.iter().any(|i| i.id == other_id));
+        assert!(items.iter().any(|i| i.id == official_id));
+
+        pool.close().await;
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[tokio::test]
     async fn changing_service_region_releases_account_sources() {
         use omni_core_logic::settings::Settings;
 
@@ -2706,7 +2878,11 @@ mod tests {
         assert!(eds.validate().unwrap_err().contains("simple"));
         let mut global = draft.clone();
         global.region.clear();
-        assert!(global.validate().unwrap_err().contains("region"));
+        global.service_region.clear();
+        // URL-only supplements need no region: they inherit a sole official
+        // account's service region on create, or stay global when ambiguous.
+        assert!(global.validate().is_ok());
+        assert_eq!(global.effective_service_region(), "");
         let mut append = draft.clone();
         append.replace_sources = false;
         assert!(append.validate().unwrap_err().contains("replace"));
@@ -2723,11 +2899,29 @@ mod tests {
             "\u{feff}#EXTM3U x-tvg-url=\"http://epg.example/e.xml\"\n",
             "#EXTINF:-1 tvg-id=\"gz\" tvg-name=\"广州综合\" group-title=\"广州\" ",
             "tvg-logo=\"http://logo.example/gz.png\" catchup=\"append\" ",
-            "catchup-source=\"http://cdn.example/play?start={b}&end={e}\" catchup-days=\"7\" ",
+            "catchup-source=\"http://cdn.example/play?start={b},end={e}\" catchup-days=\"7\" ",
             "vendor-private=\"keep me\",广州综合\n",
             "http://cdn.example/live/gz?token=a%20b&quality=hd\n",
-            "#EXTINF:-1 tvg-id=\"hz\",惠州综合\n",
+            "#EXTINF:-1 tvg-id=\"hz\" tvg-name=\"惠州综合\" group-title=\"IPTV-广东地方台\" ",
+            "tvg-logo=\"http://logo.example/hz.png\" catchup=\"append\" ",
+            "catchup-source=\"http://cdn.example/play?start={b},end={e}\" catchup-days=\"7\" ",
+            "vendor-private=\"keep me\",惠州综合\n",
+            "rtp://239.1.2.3:5146?fcc=203.0.113.9:8027\n",
+            "#EXTINF:-1 tvg-id=\"dg\" group-title=\"IPTV-广东地方台\",东莞新闻综合高清\n",
+            "http://cdn.example/live/dg?token=x%20y\n",
+            "#EXTINF:-1 tvg-id=\"cctv1\" group-title=\"IPTV-央视\",CCTV-1综合\n",
+            "rtp://239.1.2.4:5146\n"
+        );
+        let expected = concat!(
+            "#EXTM3U x-tvg-url=\"http://epg.example/e.xml\"\n",
+            "#EXTINF:-1 tvg-id=\"hz\" tvg-name=\"惠州综合\" group-title=\"地方频道\" ",
+            "tvg-logo=\"http://logo.example/hz.png\" catchup=\"append\" ",
+            "catchup-source=\"http://cdn.example/play?start={b},end={e}\" catchup-days=\"7\" ",
+            "vendor-private=\"keep me\",惠州综合\n",
             "rtp://239.1.2.3:5146?fcc=203.0.113.9:8027\n"
+            ,
+            "#EXTINF:-1 tvg-id=\"dg\" group-title=\"地方频道\",东莞新闻综合高清\n",
+            "http://cdn.example/live/dg?token=x%20y\n"
         );
         let captured = supplement_capture(
             raw.to_string(),
@@ -2735,20 +2929,25 @@ mod tests {
             "http://lists.example/hz.m3u".into(),
         )
         .unwrap();
-        assert_eq!(captured.m3u, raw.trim_start_matches('\u{feff}'));
+        assert_eq!(captured.m3u, expected);
         assert!(captured.m3u.contains("vendor-private=\"keep me\""));
         assert_eq!(captured.rows.len(), 2);
-        assert_eq!(captured.rows[0]["name"], "广州综合");
-        assert_eq!(captured.rows[0]["tvg_id"], "gz");
-        assert_eq!(captured.rows[0]["group"], "广州");
-        assert_eq!(captured.rows[0]["logo"], "http://logo.example/gz.png");
-        assert_eq!(captured.rows[0]["sources"][0], "http://cdn.example/live/gz?token=a%20b&quality=hd");
-        assert_eq!(captured.rows[0]["catchup_days"], 7);
+        assert_eq!(captured.rows[0]["name"], "惠州综合");
+        assert_eq!(captured.rows[0]["tvg_id"], "hz");
+        assert_eq!(captured.rows[0]["group"], "地方频道");
+        assert_eq!(captured.rows[0]["logo"], "http://logo.example/hz.png");
+        assert_eq!(captured.rows[0]["sources"][0], "rtp://239.1.2.3:5146?fcc=203.0.113.9:8027");
         assert_eq!(
             captured.rows[0]["catchup_source"],
-            "http://cdn.example/play?start={b}&end={e}"
+            "http://cdn.example/play?start={b},end={e}"
         );
-        assert_eq!(captured.rows[1]["sources"][0], "rtp://239.1.2.3:5146?fcc=203.0.113.9:8027");
+        assert_eq!(captured.rows[0]["catchup_days"], 7);
+        assert_eq!(captured.rows[1]["name"], "东莞新闻综合高清");
+        assert_eq!(captured.rows[1]["group"], "地方频道");
+        assert_eq!(captured.rows[1]["sources"][0], "http://cdn.example/live/dg?token=x%20y");
+        assert!(!captured.m3u.contains("广州综合"));
+        assert!(!captured.m3u.contains("CCTV-1综合"));
+        assert!(captured.m3u.contains("vendor-private=\"keep me\""));
         assert!(captured.fcc_server.is_none());
         assert!(captured.fcc_source.is_empty());
 
@@ -2756,6 +2955,12 @@ mod tests {
         assert!(html.unwrap_err().contains("#EXTM3U"));
         let empty = supplement_capture("#EXTM3U\n".into(), "utf-8".into(), String::new());
         assert!(empty.unwrap_err().contains("no playable entries"));
+        let only_other_groups = supplement_capture(
+            "#EXTM3U\n#EXTINF:-1 group-title=\"IPTV-卫视\",湖南卫视\nhttp://example/hn\n".into(),
+            "utf-8".into(),
+            String::new(),
+        );
+        assert!(only_other_groups.unwrap_err().contains(SUPPLEMENT_SOURCE_GROUP));
     }
 
     #[tokio::test]
@@ -3055,15 +3260,37 @@ mod tests {
         assert_eq!(auto_group("CGTN"), "央视");
         assert_eq!(auto_group("CGTN英语"), "央视");
         assert_eq!(auto_group("湖南卫视"), "卫视");
+        assert_eq!(auto_group("广东卫视4K"), "4K频道");
+        assert_eq!(auto_group("CCTV-16 4K"), "4K频道");
+        assert_eq!(auto_group("CCTV-4K"), "4K频道");
         // Kids keywords win over the `CCTV` prefix (CCTV-14少儿 belongs to 少儿).
-        assert_eq!(auto_group("CCTV-14少儿"), "少儿");
-        assert_eq!(auto_group("卡酷少儿"), "少儿");
-        assert_eq!(auto_group("嘉佳卡通"), "少儿");
-        assert_eq!(auto_group("优漫卡通"), "少儿");
-        assert_eq!(auto_group("少儿动画"), "少儿");
-        assert_eq!(auto_group("广州综合"), "广东本地");
+        assert_eq!(auto_group("CCTV-14少儿"), "少儿频道");
+        assert_eq!(auto_group("卡酷少儿"), "少儿频道");
+        assert_eq!(auto_group("嘉佳卡通"), "少儿频道");
+        assert_eq!(auto_group("优漫卡通"), "少儿频道");
+        assert_eq!(auto_group("少儿动画"), "少儿频道");
+        assert_eq!(auto_group("广州综合"), "广州频道");
+        assert_eq!(auto_group("深圳都市"), "深圳频道");
+        assert_eq!(auto_group("深圳卫视"), "卫视");
+        assert_eq!(auto_group("广东珠江"), "地方频道");
+        assert_eq!(auto_group("HZTV-1高清"), "地方频道");
+        assert_eq!(auto_group("东莞新闻综合高清"), "地方频道");
+        assert_eq!(auto_group("CETV-1"), "付费频道");
+        assert_eq!(auto_group("PPTV-1"), "付费频道");
+        assert_eq!(auto_group("百视通体育直播室1"), "付费频道");
+        assert_eq!(auto_group("兵器科技"), "付费频道");
+        assert_eq!(auto_group("快乐垂钓"), "付费频道");
+        assert_eq!(auto_group("求索纪录"), "付费频道");
+        // Pay channels whose names start with 央视 must not fall into 央视.
+        assert_eq!(auto_group("央视台球"), "付费频道");
+        assert_eq!(auto_group("央视精品"), "付费频道");
+        assert_eq!(auto_group("高尔夫网球"), "付费频道");
+        assert_eq!(auto_group("经济科教"), "地方频道");
+        assert_eq!(auto_group("南方购物"), "地方频道");
         assert_eq!(auto_group("北京卫视4K"), "4K频道");
-        assert_eq!(auto_group("PPTV-1"), "其他");
+        // Two distinct channels: the plus sign must never be normalized away.
+        assert_eq!(auto_group("CCTV-5体育"), "央视");
+        assert_eq!(auto_group("CCTV-5+体育"), "央视");
     }
 
     #[test]
