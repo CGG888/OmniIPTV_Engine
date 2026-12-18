@@ -1718,7 +1718,12 @@ async fn apply_playlist(
     if parsed.is_empty() {
         return Err("generated playlist has no playable entries".into());
     }
-    super::handlers::run_m3u_import(state, parsed, Some(domain), true, replace).await
+    let scope = super::handlers::ImportScope {
+        role: "official".into(),
+        owner: format!("interface:{}", domain.trim().to_ascii_lowercase()),
+        region: String::new(),
+    };
+    super::handlers::run_m3u_import(state, parsed, Some(domain), true, replace, Some(&scope)).await
 }
 
 // ============================================================================

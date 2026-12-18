@@ -35,6 +35,17 @@ pub struct ChannelSource {
     /// source identity, so the same address from two operators stays two
     /// sources on a single-interface box (M3 #34).
     pub domain: String,
+    /// Ownership of this source. Legacy untagged rows are manual. Portal
+    /// captures use `official` and separately supplied regional lists use
+    /// `supplement`; an import may refresh only sources of its own role.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub role: String,
+    /// Stable identity of the importer/interface snapshot that owns the source.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub owner: String,
+    /// Effective region code, if the source is region-scoped.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub region: String,
     /// Catch-up (回看) capability of **this source**, from the playlist's
     /// `catchup=` attribute (`default` / `append` / `shift`). It lives on the
     /// source, not on the channel, because only unicast (HTTP/RTSP) sources can
@@ -70,6 +81,9 @@ impl ChannelSource {
             url,
             priority,
             domain: String::new(),
+            role: String::new(),
+            owner: String::new(),
+            region: String::new(),
             catchup: None,
             catchup_source: None,
             catchup_days: None,

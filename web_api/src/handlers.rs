@@ -2846,6 +2846,7 @@ pub async fn import_m3u(
         import_domain.as_deref(),
         state.app_settings.is_import_group_enabled(),
         false,
+        None,
     )
     .await
     {
@@ -2892,6 +2893,7 @@ pub async fn import_m3u_from_url(
         import_domain.as_deref(),
         state.app_settings.is_import_group_enabled(),
         false,
+        None,
     )
     .await
     {
@@ -2943,14 +2945,66 @@ fn channel_identity(entry: &ParsedM3uEntry) -> String {
 ///    append-every-time importer) collapse into the updated channel.
 /// Channels that do not appear in this playlist are left untouched, so a
 /// re-import never loses manual edits or channels from other lists.
+/// Who owns an import. Untagged legacy rows mean manual ownership. A scoped
+/// import may refresh or remove only sources with the same owner and role;
+/// sources supplied by another interface or by the user are never collateral.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct ImportScope {
+    pub role: String,
+    pub owner: String,
+    pub region: String,
+}
+
+impl ImportScope {
+    fn normalized(role: &str, owner: &str, region: &str) -> Self {
+        Self {
+            role: role.trim().to_ascii_lowercase(),
+            owner: owner.trim().to_ascii_lowercase(),
+            region: region.trim().to_ascii_uppercase(),
+        }
+    }
+}
+
+/// Whether an existing stored source belongs to this import. Old portal rows
+/// predate provenance tags: an untagged source on the same non-empty domain is
+/// treated as owned by the official importer so the first refresh upgrades it
+/// in place instead of duplicating every address.
+fn owned_by_scope(v: &Value, scope: &ImportScope, import_domain: &str) -> bool {
+    let text = |key: &str| v.get(key).and_then(|x| x.as_str()).unwrap_or("").trim();
+    let role = text("role").to_ascii_lowercase();
+    let owner = text("owner").to_ascii_lowercase();
+    let domain = text("domain").to_ascii_lowercase();
+    if role.is_empty() && owner.is_empty() {
+        return scope.role == "official" && !import_domain.is_empty() && domain == import_domain;
+    }
+    role == scope.role
+        && owner == scope.owner
+        && (!scope.owner.is_empty() || domain == import_domain)
+}
+
+fn source_role_rank(v: &Value) -> u8 {
+    match v.get("role").and_then(|x| x.as_str()).unwrap_or("").trim().to_ascii_lowercase().as_str() {
+        "official" => 0,
+        "supplement" => 1,
+        _ => 2,
+    }
+}
+
 /// One `sources[]` element. `domain` is written **only when non-empty**, so a
 /// default-domain channel's stored JSON stays byte-identical to a pre-domain
 /// engine (no migration churn).
-fn source_json(id: u32, name: String, url: &str, priority: u32, domain: &str, meta: Option<&SourceMeta>) -> Value {
+fn source_json(id: u32, name: String, url: &str, priority: u32, domain: &str, meta: Option<&SourceMeta>, scope: Option<&ImportScope>) -> Value {
     let mut obj = json!({ "id": id, "name": name, "url": url, "priority": priority });
     let d = domain.trim().to_ascii_lowercase();
     if !d.is_empty() {
         obj["domain"] = json!(d);
+    }
+    if let Some(scope) = scope {
+        for (key, value) in [("role", &scope.role), ("owner", &scope.owner), ("region", &scope.region)] {
+            if !value.is_empty() {
+                obj[key] = json!(value);
+            }
+        }
     }
     if let Some(m) = meta {
         m.write_into(&mut obj);
@@ -3083,10 +3137,14 @@ pub(crate) async fn run_m3u_import(
     domain: Option<&str>,
     grouping: bool,
     replace_domain: bool,
+    scope: Option<&ImportScope>,
 ) -> Result<Value, String> {
     // Operator/domain label applied to every source this import adds (M3 #34).
     // Empty = the default domain → byte-identical behaviour to before.
     let import_domain = domain.unwrap_or("").trim().to_ascii_lowercase();
+    let scoped_replace = replace_domain && scope.is_some();
+    let official_import = scope.map(|s| s.role == "official").unwrap_or(false);
+    let supplement_import = scope.map(|s| s.role == "supplement").unwrap_or(false);
     use sqlx::Acquire; // for `state.db.begin()`
     use std::collections::{HashMap, HashSet};
 
@@ -3186,7 +3244,28 @@ pub(crate) async fn run_m3u_import(
     // capture never deletes channels implicitly - deletion stays an explicit
     // console action).
     let mut emptied: Vec<i64> = Vec::new();
-    let existing_by_number: HashMap<i64, (String, i64)> = existing_by_number;    let max_existing = rows.iter().map(|(n, _, _, _, _, _)| *n).max().unwrap_or(0);
+    let existing_by_number: HashMap<i64, (String, i64)> = existing_by_number;
+    // Which channels held sources owned by this importer before the update?
+    // This is the candidate set for stale cleanup; it cannot be empty merely
+    // because none of those old channels happened to appear in the new list.
+    let owned_before: HashSet<i64> = if scoped_replace {
+        if let Some(scope) = scope {
+            rows.iter()
+                .filter(|(_, _, _, _, src, _)| {
+                    serde_json::from_str::<Vec<Value>>(src)
+                        .unwrap_or_default()
+                        .iter()
+                        .any(|v| owned_by_scope(v, scope, &import_domain))
+                })
+                .map(|(n, _, _, _, _, _)| *n)
+                .collect()
+        } else {
+            HashSet::new()
+        }
+    } else {
+        HashSet::new()
+    };
+    let max_existing = rows.iter().map(|(n, _, _, _, _, _)| *n).max().unwrap_or(0);
     let mut next_new: i64 = max_existing + 1;
 
     // Plan per aggregate channel: (primary number, url-set index, is_new).
@@ -3274,6 +3353,7 @@ pub(crate) async fn run_m3u_import(
                         j as u32 + 1,
                         &import_domain,
                         Some(meta),
+                        scope,
                     )
                 })
                 .collect();
@@ -3282,11 +3362,17 @@ pub(crate) async fn run_m3u_import(
                 0,
             )
         } else {
-            let (old_json, old_active) = if replace_domain {
+            let (old_json, old_active) = if scoped_replace {
                 // Replace mode: rebuild this channel's sources from the capture
                 // alone (the old list is dropped), and remember the number so an
                 // all-empty channel is not pruned on the way out - it is listed
                 // by this very playlist.
+                emptied.push(number);
+                existing_by_number
+                    .get(&number)
+                    .cloned()
+                    .unwrap_or_else(|| ("[]".to_string(), 0i64))
+            } else if replace_domain && scope.is_none() {
                 emptied.push(number);
                 ("[]".to_string(), 0i64)
             } else {
@@ -3297,6 +3383,17 @@ pub(crate) async fn run_m3u_import(
             };
             let mut merged: Vec<Value> =
                 serde_json::from_str(&old_json).unwrap_or_default();
+            let before_merge = merged.clone();
+            let old_active_id = before_merge
+                .get(old_active.max(0) as usize)
+                .and_then(|v| v.get("id"))
+                .and_then(|x| x.as_u64())
+                .map(|x| x as u32);
+            if scoped_replace {
+                if let Some(scope) = scope {
+                    merged.retain(|v| !owned_by_scope(v, scope, &import_domain));
+                }
+            }
             let mut next_id: u32 = merged
                 .iter()
                 .filter_map(|v| v.get("id").and_then(|x| x.as_u64()))
@@ -3311,7 +3408,8 @@ pub(crate) async fn run_m3u_import(
                 // Domain-aware (M3 #34): the same address from a *different*
                 // operator is a different source → appended, not dropped.
                 let existing = merged.iter().position(|v| {
-                    v.get("url")
+                    let owned = scope.map(|s| owned_by_scope(v, s, &import_domain)).unwrap_or(true);
+                    owned && v.get("url")
                         .and_then(|x| x.as_str())
                         .map(|old| {
                             same_source_in(
@@ -3365,13 +3463,77 @@ pub(crate) async fn run_m3u_import(
                             next_id,
                             &import_domain,
                             Some(meta),
+                            scope,
                         ));
                         next_id += 1;
                     }
                 }
             }
-            let active =
-                if (old_active as usize) < merged.len() { old_active } else { 0 };
+            let active = if scope.is_some() {
+                // Portal captures lead; regional supplements and manual sources
+                // remain available but never take over an official stream.
+                merged.sort_by_key(|v| source_role_rank(v));
+                let surviving_id = old_active_id.and_then(|id| {
+                    merged.iter().position(|v| v.get("id").and_then(|x| x.as_u64()) == Some(id as u64))
+                });
+                if official_import {
+                    0i64
+                } else if let Some(idx) = merged.iter().position(|v| source_role_rank(v) == 0) {
+                    idx as i64
+                } else if let Some(idx) = surviving_id {
+                    idx as i64
+                } else {
+                    0
+                }
+            } else if (old_active as usize) < merged.len() {
+                old_active
+            } else {
+                0
+            };
+            // Status is keyed by source position. Preserve the observation for
+            // every surviving source when an ownership-scoped import removes,
+            // appends or reorders entries. Never copy one role's health onto
+            // another role that happens to occupy the same index afterwards.
+            if scope.is_some() {
+                let old_ids: Vec<u32> = before_merge
+                    .iter()
+                    .filter_map(|v| v.get("id").and_then(|x| x.as_u64()).map(|x| x as u32))
+                    .collect();
+                let new_positions: HashMap<u32, i64> = merged
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(idx, v)| v.get("id").and_then(|x| x.as_u64()).map(|id| (id as u32, idx as i64)))
+                    .collect();
+                let statuses: Vec<(i64, i64, Option<String>, i64, Option<String>, Option<i64>)> =
+                    sqlx::query_as("SELECT source_index, ok, err, at_ms, data_state, data_at_ms FROM channel_source_status WHERE channel_id = ?")
+                        .bind(number)
+                        .fetch_all(&mut *tx)
+                        .await
+                        .unwrap_or_default();
+                if !statuses.is_empty() {
+                    sqlx::query("DELETE FROM channel_source_status WHERE channel_id = ?")
+                        .bind(number)
+                        .execute(&mut *tx)
+                        .await
+                        .map_err(|e| format!("Failed to remap source status: {}", e))?;
+                    for (old_idx, ok, err, at_ms, data_state, data_at_ms) in statuses {
+                        let Some(new_idx) = old_ids.get(old_idx.max(0) as usize).and_then(|id| new_positions.get(id)) else {
+                            continue;
+                        };
+                        sqlx::query("INSERT INTO channel_source_status (channel_id, source_index, ok, err, at_ms, data_state, data_at_ms) VALUES (?, ?, ?, ?, ?, ?, ?)")
+                            .bind(number)
+                            .bind(*new_idx)
+                            .bind(ok)
+                            .bind(err)
+                            .bind(at_ms)
+                            .bind(data_state)
+                            .bind(data_at_ms)
+                            .execute(&mut *tx)
+                            .await
+                            .map_err(|e| format!("Failed to restore source status: {}", e))?;
+                    }
+                }
+            }
             (
                 serde_json::to_string(&merged).unwrap_or_else(|_| "[]".to_string()),
                 active,
@@ -3411,6 +3573,32 @@ pub(crate) async fn run_m3u_import(
             .execute(&mut *tx)
             .await
             .map_err(|e| format!("Insert failed for '{}': {}", name, e))?;
+        } else if supplement_import {
+            // A supplement fills gaps but never renames the operator channel,
+            // replaces its icon/EPG identity, or steals its default source.
+            sqlx::query(
+                r#"UPDATE logical_channels SET
+                   name = CASE WHEN name IS NULL OR trim(name) = '' THEN ? ELSE name END,
+                   epg_channel_id = CASE WHEN epg_channel_id IS NULL OR trim(epg_channel_id) = '' THEN ? ELSE epg_channel_id END,
+                   sources = ?, active_source = ?,
+                   group_name = CASE WHEN group_name IS NULL OR trim(group_name) = '' THEN ? ELSE group_name END,
+                   logo = CASE WHEN logo IS NULL OR trim(logo) = '' THEN ? ELSE logo END,
+                   import_key = CASE WHEN import_key IS NULL OR trim(import_key) = '' THEN ? ELSE import_key END,
+                   fcc_server = CASE WHEN fcc_server IS NULL OR trim(fcc_server) = '' THEN ? ELSE fcc_server END
+                   WHERE number = ?"#,
+            )
+            .bind(&name)
+            .bind(epg)
+            .bind(&sources_json)
+            .bind(active_source)
+            .bind(group)
+            .bind(logo)
+            .bind(Some(key))
+            .bind(&fcc)
+            .bind(number)
+            .execute(&mut *tx)
+            .await
+            .map_err(|e| format!("Supplement update failed for '{}': {}", name, e))?;
         } else {
             sqlx::query(
                 r#"UPDATE logical_channels SET
@@ -3466,6 +3654,55 @@ pub(crate) async fn run_m3u_import(
                 .execute(&mut *tx)
                 .await;
             stale_removed.push(number);
+        }
+    }
+    // A full snapshot is authoritative only for sources it owns. Channels
+    // absent from the new snapshot lose those owned sources; a channel with
+    // surviving user/supplement sources stays, and only an otherwise empty
+    // channel is deleted. This is also what makes stale removal reachable for
+    // channels that disappeared from the playlist entirely.
+    if scoped_replace {
+        if let Some(scope) = scope {
+            let live: HashSet<i64> = todo.iter().map(|(n, _, _)| *n).collect();
+            let mut stale_owned: Vec<i64> = owned_before.difference(&live).copied().collect();
+            stale_owned.sort_unstable();
+            for number in stale_owned {
+                let Some((src, old_active)) = existing_by_number.get(&number) else { continue };
+                let before: Vec<Value> = serde_json::from_str(src).unwrap_or_default();
+                if before.is_empty() { continue; }
+                let mut kept: Vec<Value> = before.iter().filter(|v| !owned_by_scope(v, scope, &import_domain)).cloned().collect();
+                if kept.is_empty() {
+                    sqlx::query("DELETE FROM logical_channels WHERE number = ?")
+                        .bind(number)
+                        .execute(&mut *tx)
+                        .await
+                        .map_err(|e| format!("Scoped stale remove failed for channel {}: {}", number, e))?;
+                    let _ = sqlx::query("DELETE FROM channel_source_status WHERE channel_id = ?")
+                        .bind(number)
+                        .execute(&mut *tx)
+                        .await;
+                    stale_removed.push(number);
+                    continue;
+                }
+                let old_active_id = before.get(*old_active as usize).and_then(|v| v.get("id")).and_then(|x| x.as_u64()).map(|x| x as u32);
+                let active = old_active_id.and_then(|id| kept.iter().position(|v| v.get("id").and_then(|x| x.as_u64()) == Some(id as u64))).unwrap_or(0) as i64;
+                let old_ids: Vec<u32> = before.iter().filter_map(|v| v.get("id").and_then(|x| x.as_u64()).map(|x| x as u32)).collect();
+                let new_pos: HashMap<u32, i64> = kept.iter().enumerate().filter_map(|(idx, v)| v.get("id").and_then(|x| x.as_u64()).map(|id| (id as u32, idx as i64))).collect();
+                let statuses: Vec<(i64, i64, Option<String>, i64, Option<String>, Option<i64>)> =
+                    sqlx::query_as("SELECT source_index, ok, err, at_ms, data_state, data_at_ms FROM channel_source_status WHERE channel_id = ?")
+                        .bind(number).fetch_all(&mut *tx).await.unwrap_or_default();
+                sqlx::query("DELETE FROM channel_source_status WHERE channel_id = ?").bind(number).execute(&mut *tx).await.map_err(|e| format!("Failed to remap pruned sources: {}", e))?;
+                for (old_idx, ok, err, at_ms, data_state, data_at_ms) in statuses {
+                    let Some(new_idx) = old_ids.get(old_idx.max(0) as usize).and_then(|id| new_pos.get(id)) else { continue };
+                    sqlx::query("INSERT INTO channel_source_status (channel_id, source_index, ok, err, at_ms, data_state, data_at_ms) VALUES (?, ?, ?, ?, ?, ?, ?)")
+                        .bind(number).bind(*new_idx).bind(ok).bind(err).bind(at_ms).bind(data_state).bind(data_at_ms)
+                        .execute(&mut *tx).await.map_err(|e| format!("Failed to restore pruned source status: {}", e))?;
+                }
+                sqlx::query("UPDATE logical_channels SET sources = ?, active_source = ? WHERE number = ?")
+                    .bind(serde_json::to_string(&kept).unwrap_or_else(|_| "[]".to_string()))
+                    .bind(active).bind(number).execute(&mut *tx).await
+                    .map_err(|e| format!("Failed to prune stale sources for channel {}: {}", number, e))?;
+            }
         }
     }
     tx.commit()
@@ -4214,6 +4451,7 @@ pub async fn update_channel_meta(
                     j as u32 + 1,
                     &domain_of(u, explicit),
                     Some(&meta_of(u)),
+                    None,
                 )
             })
             .collect();
@@ -5866,5 +6104,45 @@ mod upstream_forward_headers_tests {
             rewrite_redirect_location("segment1.ts", "10.0.0.5:8080"),
             "segment1.ts"
         );
+    }
+}
+
+#[cfg(test)]
+mod import_scope_tests {
+    use super::*;
+
+    #[test]
+    fn only_the_owning_snapshot_may_refresh_a_source() {
+        let official = ImportScope::normalized("Official", "Interface:One", "sz");
+        let source = |domain: &str, role: &str, owner: &str| {
+            json!({"id": 1, "url": "rtp://239.253.43.71:5146", "domain": domain, "role": role, "owner": owner})
+        };
+        let owned = source("iptv-one", "official", "interface:one");
+        assert!(owned_by_scope(&owned, &official, "iptv-one"));
+        // Same owner survives a domain rename: ownership is the stable
+        // interface snapshot, not the mutable display label.
+        assert!(owned_by_scope(&owned, &official, "iptv-two"));
+        assert!(!owned_by_scope(&source("iptv-one", "supplement", "region-sz"), &official, "iptv-one"));
+        assert!(!owned_by_scope(&source("iptv-one", "official", "interface:two"), &official, "iptv-one"));
+        // Untagged captures from older releases are adopted only by the
+        // official importer on the very same non-empty domain.
+        assert!(owned_by_scope(&json!({"domain": "iptv-one"}), &official, "iptv-one"));
+        assert!(!owned_by_scope(&json!({"domain": "iptv-two"}), &official, "iptv-one"));
+        assert!(!owned_by_scope(&json!({}), &official, ""));
+    }
+
+    #[test]
+    fn provenance_is_emitted_and_official_precedes_supplement_and_manual() {
+        let scope = ImportScope::normalized("official", "interface:one", "sz");
+        let value = source_json(1, "source".into(), "rtp://239.1.1.1:5140", 1, "IPTV-One", None, Some(&scope));
+        assert_eq!(value["domain"], "iptv-one");
+        assert_eq!(value["role"], "official");
+        assert_eq!(value["owner"], "interface:one");
+        assert_eq!(value["region"], "SZ");
+        let mut list = vec![json!({"role": "manual"}), json!({"role": "supplement"}), value];
+        list.sort_by_key(|v| source_role_rank(v));
+        assert_eq!(source_role_rank(&list[0]), 0);
+        assert_eq!(source_role_rank(&list[1]), 1);
+        assert_eq!(source_role_rank(&list[2]), 2);
     }
 }
