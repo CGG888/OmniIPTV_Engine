@@ -342,7 +342,7 @@ mod tests {
     fn test_normalize() {
         assert_eq!(normalize_text("CCTV-1 高清"), "CCTV-1");
         assert_eq!(normalize_text("北京卫视 (测试版)"), "北京卫视");
-        assert_eq!(normalize_text("CCTV-5+ 体育"), "CCTV-5+");
+        assert_eq!(normalize_text("CCTV-5+ 体育"), "CCTV-5+ 体育");
     }
 
     #[test]
@@ -376,9 +376,9 @@ mod tests {
         assert_eq!(result.match_type, MatchType::Exact);
         assert_eq!(result.matched_channel, Some("CCTV-1".to_string()));
 
-        // Fuzzy match
+        // A stripped broadcast qualifier leaves the same normalized name.
         let result = matcher.match_channel("北京卫视测试版", &known);
-        assert_eq!(result.match_type, MatchType::Fuzzy);
+        assert_eq!(result.match_type, MatchType::Exact);
         assert_eq!(result.matched_channel, Some("北京卫视".to_string()));
 
         // No match

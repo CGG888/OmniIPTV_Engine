@@ -210,8 +210,50 @@ fn sort_channels(channels: &mut [OutChannel]) {
     });
 }
 
+/// Select the sources effective for one optional region.
+///
+/// Untagged sources are legacy/global and remain visible everywhere. Tagged
+/// sources are visible only in their own region. When the stored active source
+/// is unavailable for the requested region, the first surviving source (the
+/// official one, given importer ordering) becomes active; another region's
+/// source is never leaked as a fallback.
+fn playlist_sources(sources_json: &str, active: i64, region: Option<&str>) -> Vec<OutSource> {
+    let Some(region) = region.map(str::trim).filter(|r| !r.is_empty()) else {
+        let mut urls = raw_sources(sources_json);
+        if urls.is_empty() { return urls; }
+        let act = if active >= 0 && (active as usize) < urls.len() { active as usize } else { 0 };
+        if act > 0 { let first = urls.remove(act); urls.insert(0, first); }
+        return urls;
+    };
+    let arr: Vec<Value> = serde_json::from_str(sources_json).unwrap_or_default();
+    let active_id = arr.get(active.max(0) as usize).and_then(|v| v.get("id")).and_then(|v| v.as_u64());
+    let mut filtered: Vec<Value> = Vec::new();
+    for item in &arr {
+        let src_region = item.get("region").and_then(|v| v.as_str()).unwrap_or("").trim();
+        if src_region.is_empty() || src_region.eq_ignore_ascii_case(region) {
+            filtered.push(item.clone());
+        }
+    }
+    let role_rank = |v: &Value| match v.get("role").and_then(|r| r.as_str()).unwrap_or("").trim().to_ascii_lowercase().as_str() {
+        "official" => 0u8,
+        "supplement" => 1,
+        _ => 2,
+    };
+    filtered.sort_by_key(role_rank);
+    let mut urls = raw_sources(&serde_json::to_string(&filtered).unwrap_or_else(|_| "[]".into()));
+    let act = if role_rank(&filtered.first().cloned().unwrap_or(Value::Null)) == 0 {
+        0
+    } else {
+        active_id.and_then(|id| filtered.iter().position(|v| v.get("id").and_then(|x| x.as_u64()) == Some(id))).unwrap_or(0)
+    };
+    if act > 0 { let first = urls.remove(act); urls.insert(0, first); }
+    urls
+}
+
 /// Load all logical channels (number order) with at least one source URL.
-async fn load_channels(state: &AppState) -> Vec<OutChannel> {
+/// `region = None` is the unfiltered full export; otherwise only untagged or
+/// matching-region sources are effective.
+async fn load_channels(state: &AppState, region: Option<&str>) -> Vec<OutChannel> {
     // Local hosting is only advertised while the logo pipeline is switched on:
     // with the logo master switch off `/logos/*` returns 404, so playlists fall
     // back to the upstream logo URL kept in the registry instead of a dead link.
@@ -248,19 +290,9 @@ async fn load_channels(state: &AppState) -> Vec<OutChannel> {
     let mut channels: Vec<OutChannel> = rows.into_iter()
         .filter_map(
             |(number, name, group, logo, tvg, sources, active, reg_status, reg_key, reg_src)| {
-                let mut urls = raw_sources(&sources);
+                let urls = playlist_sources(&sources, active, region);
                 if urls.is_empty() {
                     return None;
-                }
-                // Promote the current active source to the front of the playlist.
-                let act = if active >= 0 && (active as usize) < urls.len() {
-                    active as usize
-                } else {
-                    0
-                };
-                if act > 0 {
-                    let first = urls.remove(act);
-                    urls.insert(0, first);
                 }
                 let logo_abs = out_logo(
                     mode_local,
@@ -736,7 +768,8 @@ async fn build_m3u(
         .get("name")
         .map(|s| s == "1" || s == "indexed")
         .unwrap_or(false);
-    let channels = load_channels(state).await;
+    let region = query.get("region").map(|s| s.trim().to_ascii_uppercase()).filter(|s| !s.is_empty());
+    let channels = load_channels(state, region.as_deref()).await;
     let catchup_cfg = CatchupCfg::from_settings(&state.settings.timeshift);
 
     if simple {
@@ -816,7 +849,8 @@ pub async fn export_json(
         return disabled("JSON export disabled");
     }
     let base = base_url(&headers, &query, &state);
-    let channels = load_channels(&state).await;
+    let region = query.get("region").map(|s| s.trim().to_ascii_uppercase()).filter(|s| !s.is_empty());
+    let channels = load_channels(&state, region.as_deref()).await;
     let catchup_cfg = CatchupCfg::from_settings(&state.settings.timeshift);
     let mut out = Vec::with_capacity(channels.len());
     for c in &channels {
@@ -864,7 +898,7 @@ pub async fn export_json(
 mod tests {
     use super::{
         cctv_key, catchup_out, catchup_out_cfg, channel_catchup, engine_catchup_url, engine_url,
-        epg_hint_url, group_rank, is_unicast_url, raw_sources, sort_channels,
+        epg_hint_url, group_rank, is_unicast_url, playlist_sources, raw_sources, sort_channels,
         source_exports_catchup, synth_catchup_segment, url_with_tag, CatchupCfg, OutChannel,
         OutSource,
     };
@@ -1333,5 +1367,22 @@ mod tests {
         assert!(stamp.chars().all(|c| c.is_ascii_digit()), "{stamp}");
         // The base is honoured (no hard-coded host) and a path-only base works too.
         assert!(epg_hint_url("").starts_with("/epg.xml?v="));
+    }
+
+    #[test]
+    fn regional_playlist_never_leaks_another_regions_sources() {
+        let stored = r#"[
+            {"id":1,"url":"rtp://239.1.1.1:5140","role":"supplement","region":"SZ"},
+            {"id":2,"url":"rtp://239.1.1.2:5140","role":"supplement","region":"HZ"},
+            {"id":3,"url":"rtp://239.1.1.3:5140","role":"official"}
+        ]"#;
+        let hz = playlist_sources(stored, 1, Some("hz"));
+        assert_eq!(hz.len(), 2);
+        assert_eq!(hz[0].url, "rtp://239.1.1.3:5140", "official leads in a region");
+        assert_eq!(hz[1].url, "rtp://239.1.1.2:5140");
+        let sz = playlist_sources(stored, 1, Some("SZ"));
+        assert_eq!(sz.iter().map(|s| s.url.as_str()).collect::<Vec<_>>(), vec!["rtp://239.1.1.3:5140", "rtp://239.1.1.1:5140"]);
+        assert_eq!(playlist_sources(stored, 0, Some("XX")).iter().map(|s| s.url.as_str()).collect::<Vec<_>>(), vec!["rtp://239.1.1.3:5140"]);
+        assert_eq!(playlist_sources(stored, 0, None).len(), 3, "unfiltered export remains backward-compatible");
     }
 }

@@ -2830,6 +2830,14 @@ pub async fn import_m3u(
         .get("domain")
         .and_then(|v| v.as_str())
         .map(|s| s.to_string());
+    let scope = match manual_import_scope(
+        payload.get("role").and_then(|v| v.as_str()),
+        import_domain.as_deref(),
+        payload.get("region").and_then(|v| v.as_str()),
+    ) {
+        Ok(s) => s,
+        Err(e) => return ApiResponse::<Value>::error_with_status(StatusCode::BAD_REQUEST, e).into_response(),
+    };
 
     let parsed = match parse_m3u(m3u_content) {
         Ok(p) => p,
@@ -2846,7 +2854,7 @@ pub async fn import_m3u(
         import_domain.as_deref(),
         state.app_settings.is_import_group_enabled(),
         false,
-        None,
+        scope.as_ref(),
     )
     .await
     {
@@ -2866,6 +2874,14 @@ pub async fn import_m3u_from_url(
     };
     // Optional operator/domain label for every source this import adds (M3 #34).
     let import_domain = params.get("domain").cloned();
+    let scope = match manual_import_scope(
+        params.get("role").map(String::as_str),
+        import_domain.as_deref(),
+        params.get("region").map(String::as_str),
+    ) {
+        Ok(s) => s,
+        Err(e) => return ApiResponse::<Value>::error_with_status(StatusCode::BAD_REQUEST, e).into_response(),
+    };
 
     // Fetch M3U content from URL
     let response = match reqwest::get(url).await {
@@ -2893,7 +2909,7 @@ pub async fn import_m3u_from_url(
         import_domain.as_deref(),
         state.app_settings.is_import_group_enabled(),
         false,
-        None,
+        scope.as_ref(),
     )
     .await
     {
@@ -2965,6 +2981,28 @@ impl ImportScope {
     }
 }
 
+/// Opt-in scope for a manual region supplement. Plain imports remain untagged;
+/// only the interface importer can claim the privileged `official` role.
+fn manual_import_scope(role: Option<&str>, domain: Option<&str>, region: Option<&str>) -> Result<Option<ImportScope>, String> {
+    let role = role.map(str::trim).unwrap_or("");
+    let region = region.map(str::trim).unwrap_or("");
+    if role.is_empty() && region.is_empty() {
+        return Ok(None);
+    }
+    if !role.is_empty() && !role.eq_ignore_ascii_case("supplement") {
+        return Err("Manual imports only accept role 'supplement'".into());
+    }
+    if region.chars().count() > 64 || region.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        return Err("Region must be at most 64 non-whitespace characters".into());
+    }
+    if region.is_empty() {
+        return Err("A manual supplement requires a region".into());
+    }
+    let mut owner = format!("manual:{}", domain.unwrap_or("").trim());
+    if owner == "manual:" { owner.push_str("default"); }
+    Ok(Some(ImportScope::normalized("supplement", &owner, region)))
+}
+
 /// Whether an existing stored source belongs to this import. Old portal rows
 /// predate provenance tags: an untagged source on the same non-empty domain is
 /// treated as owned by the official importer so the first refresh upgrades it
@@ -2988,6 +3026,15 @@ fn source_role_rank(v: &Value) -> u8 {
         "supplement" => 1,
         _ => 2,
     }
+}
+
+/// A scoped refresh may collapse an old duplicate only when every stream in
+/// that row belongs to the same importer. Untagged user rows and rows carrying
+/// another provider's streams must survive even when the channel name matches.
+fn surplus_is_owned_by_scope(sources_json: &str, scope: &ImportScope, import_domain: &str) -> bool {
+    serde_json::from_str::<Vec<Value>>(sources_json)
+        .map(|sources| sources.iter().all(|v| owned_by_scope(v, scope, import_domain)))
+        .unwrap_or(false)
 }
 
 /// One `sources[]` element. `domain` is written **only when non-empty**, so a
@@ -3312,6 +3359,14 @@ pub(crate) async fn run_m3u_import(
     }
     surplus.sort_unstable();
     surplus.dedup();
+    if scope.is_some() {
+        surplus.retain(|number| {
+            scoped_replace
+                && existing_by_number
+                    .get(number)
+                    .is_some_and(|(sources, _)| surplus_is_owned_by_scope(sources, scope.unwrap(), &import_domain))
+        });
+    }
     let removed_count = surplus.len();
 
     let total_urls: usize = url_sets.iter().map(|u| u.len()).sum();
@@ -6144,5 +6199,30 @@ mod import_scope_tests {
         assert_eq!(source_role_rank(&list[0]), 0);
         assert_eq!(source_role_rank(&list[1]), 1);
         assert_eq!(source_role_rank(&list[2]), 2);
+    }
+
+    #[test]
+    fn manual_regional_imports_are_supplements_and_cannot_claim_official() {
+        assert!(manual_import_scope(None, Some("iptv"), None).unwrap().is_none());
+        let s = manual_import_scope(Some("supplement"), Some("sz-list"), Some("hz")).unwrap().unwrap();
+        assert_eq!((s.role.as_str(), s.owner.as_str(), s.region.as_str()), ("supplement", "manual:sz-list", "HZ"));
+        assert_eq!(manual_import_scope(None, None, Some("sz")).unwrap().unwrap().owner, "manual:default");
+        assert!(manual_import_scope(Some("official"), Some("iptv"), Some("hz")).is_err());
+        assert!(manual_import_scope(Some("supplement"), None, None).is_err());
+        assert!(manual_import_scope(None, None, Some("bad region")).is_err());
+    }
+
+    #[test]
+    fn duplicate_cleanup_never_deletes_foreign_or_legacy_sources() {
+        let scope = ImportScope::normalized("official", "interface:one", "hz");
+        let own = json!({"url": "rtp://239.1.1.1:5140", "role": "official", "owner": "interface:one"});
+        let manual = json!({"url": "rtp://239.1.1.2:5140"});
+        let other = json!({"url": "rtp://239.1.1.3:5140", "role": "official", "owner": "interface:two"});
+        let json = |items: Vec<Value>| serde_json::to_string(&items).unwrap();
+        assert!(surplus_is_owned_by_scope(&json(vec![own.clone()]), &scope, "iptv-one"));
+        assert!(surplus_is_owned_by_scope("[]", &scope, "iptv-one"));
+        assert!(!surplus_is_owned_by_scope(&json(vec![own.clone(), manual]), &scope, "iptv-one"));
+        assert!(!surplus_is_owned_by_scope(&json(vec![other]), &scope, "iptv-one"));
+        assert!(!surplus_is_owned_by_scope("not-json", &scope, "iptv-one"));
     }
 }

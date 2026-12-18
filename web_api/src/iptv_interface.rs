@@ -88,6 +88,8 @@ pub struct IptvInterface {
     pub catchup_template: String,
     /// Optional operator FCC server (`ip:port`), appended to multicast URLs.
     pub fcc_server: String,
+    /// Optional region of this interface's lineup (uppercase code, empty = global).
+    pub region: String,
     /// Quality label template stamped on every generated URL line.
     pub label_template: String,
     /// Frame rate used for HD/UHD sources (Guangdong Telecom: 1080i/4K → 50).
@@ -141,6 +143,7 @@ impl IptvInterface {
             logo_template: row.try_get("logo_template").map_err(|e| e.to_string())?,
             catchup_template: row.try_get("catchup_template").map_err(|e| e.to_string())?,
             fcc_server: row.try_get("fcc_server").map_err(|e| e.to_string())?,
+            region: row.try_get::<String, _>("region").unwrap_or_default(),
             label_template: row
                 .try_get::<String, _>("label_template")
                 .unwrap_or_else(|_| DEFAULT_LABEL_TEMPLATE.to_string()),
@@ -201,6 +204,7 @@ impl IptvInterface {
             "logo_template": self.logo_template,
             "catchup_template": self.catchup_template,
             "fcc_server": self.fcc_server,
+            "region": self.region,
             "label_template": self.label_template,
             "fps_hd": self.fps_hd,
             "fps_sd": self.fps_sd,
@@ -241,6 +245,7 @@ pub struct InterfaceInput {
     pub logo_template: Option<String>,
     pub catchup_template: Option<String>,
     pub fcc_server: Option<String>,
+    pub region: Option<String>,
     pub label_template: Option<String>,
     pub fps_hd: Option<i64>,
     pub fps_sd: Option<i64>,
@@ -271,6 +276,7 @@ struct Draft {
     logo_template: String,
     catchup_template: String,
     fcc_server: String,
+    region: String,
     label_template: String,
     fps_hd: i64,
     fps_sd: i64,
@@ -304,6 +310,7 @@ impl Draft {
             logo_template: input.logo_template.clone().unwrap_or_default(),
             catchup_template: input.catchup_template.clone().unwrap_or_default(),
             fcc_server: input.fcc_server.clone().unwrap_or_default(),
+            region: input.region.clone().unwrap_or_default().trim().to_ascii_uppercase(),
             label_template: input
                 .label_template
                 .clone()
@@ -341,6 +348,7 @@ impl Draft {
             logo_template: m.logo_template.clone(),
             catchup_template: m.catchup_template.clone(),
             fcc_server: m.fcc_server.clone(),
+            region: m.region.trim().to_ascii_uppercase(),
             label_template: if m.label_template.trim().is_empty() {
                 DEFAULT_LABEL_TEMPLATE.to_string()
             } else {
@@ -415,6 +423,9 @@ impl Draft {
         if !self.dns_server.trim().is_empty() {
             super::portal_dns::parse_server(self.dns_server.trim())?;
         }
+        if self.region.chars().count() > 64 || self.region.chars().any(|c| c.is_whitespace() || c.is_control()) {
+            return Err("region must be at most 64 non-whitespace characters".into());
+        }
         if self.timeout_secs < 1 || self.timeout_secs > 300 {
             return Err("timeout_secs must be within 1..=300".into());
         }
@@ -471,15 +482,16 @@ async fn get_interface(db: &sqlx::SqlitePool, id: i64) -> Result<IptvInterface, 
 
 async fn insert_interface(db: &sqlx::SqlitePool, d: &Draft) -> Result<i64, String> {
     let ts = now_ms();
+    let region = d.region.trim().to_ascii_uppercase();
     let res = sqlx::query(
         "INSERT INTO iptv_interfaces
            (name, url, headers, encoding, timeout_secs, interval_min, enabled,
             import_domain, tvg_id_field, group_rule, group_title, logo_template,
-            catchup_template, fcc_server, label_template, fps_hd, fps_sd,
+            catchup_template, fcc_server, region, label_template, fps_hd, fps_sd,
             replace_sources, auth_mode, account, password, stb_mac,
             eds_url, bind_interface, dns_server, created_at_ms, updated_at_ms,
             last_fetch_error, last_fetch_summary, last_fetch_channels)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '', '', 0)",
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '', '', 0)",
     )
     .bind(d.name.trim())
     .bind(d.url.trim())
@@ -495,6 +507,7 @@ async fn insert_interface(db: &sqlx::SqlitePool, d: &Draft) -> Result<i64, Strin
     .bind(&d.logo_template)
     .bind(&d.catchup_template)
     .bind(&d.fcc_server)
+    .bind(&region)
     .bind(&d.label_template)
     .bind(d.fps_hd)
     .bind(d.fps_sd)
@@ -515,11 +528,12 @@ async fn insert_interface(db: &sqlx::SqlitePool, d: &Draft) -> Result<i64, Strin
 }
 
 async fn update_interface(db: &sqlx::SqlitePool, id: i64, d: &Draft) -> Result<(), String> {
+    let region = d.region.trim().to_ascii_uppercase();
     sqlx::query(
         "UPDATE iptv_interfaces SET
            name = ?, url = ?, headers = ?, encoding = ?, timeout_secs = ?,
            interval_min = ?, import_domain = ?, tvg_id_field = ?, group_rule = ?,
-           group_title = ?, logo_template = ?, catchup_template = ?, fcc_server = ?,
+           group_title = ?, logo_template = ?, catchup_template = ?, fcc_server = ?, region = ?,
            label_template = ?, fps_hd = ?, fps_sd = ?, replace_sources = ?,
            auth_mode = ?, account = ?, password = ?, stb_mac = ?, eds_url = ?,
            bind_interface = ?, dns_server = ?, updated_at_ms = ?
@@ -538,6 +552,7 @@ async fn update_interface(db: &sqlx::SqlitePool, id: i64, d: &Draft) -> Result<(
     .bind(&d.logo_template)
     .bind(&d.catchup_template)
     .bind(&d.fcc_server)
+    .bind(&region)
     .bind(&d.label_template)
     .bind(d.fps_hd)
     .bind(d.fps_sd)
@@ -1713,6 +1728,7 @@ async fn apply_playlist(
     m3u: &str,
     domain: &str,
     replace: bool,
+    region: &str,
 ) -> Result<Value, String> {
     let parsed = parse_m3u(m3u)?;
     if parsed.is_empty() {
@@ -1721,7 +1737,7 @@ async fn apply_playlist(
     let scope = super::handlers::ImportScope {
         role: "official".into(),
         owner: format!("interface:{}", domain.trim().to_ascii_lowercase()),
-        region: String::new(),
+        region: region.trim().to_ascii_uppercase(),
     };
     super::handlers::run_m3u_import(state, parsed, Some(domain), true, replace, Some(&scope)).await
 }
@@ -1817,6 +1833,9 @@ pub async fn update(
     }
     if let Some(v) = input.fcc_server.as_ref() {
         merged.fcc_server = v.clone();
+    }
+    if let Some(v) = input.region.as_ref() {
+        merged.region = v.trim().to_ascii_uppercase();
     }
     if let Some(v) = input.label_template.as_ref() {
         merged.label_template = v.clone();
@@ -2029,7 +2048,7 @@ pub async fn fetch_one(
         .into_response();
     }
     let domain = effective_domain(&draft, id);
-    match apply_playlist(&state, &cap.m3u, &domain, replace).await {
+    match apply_playlist(&state, &cap.m3u, &domain, replace, &draft.region).await {
         Ok(import_result) => {
             let summary = truncate(&format!("import: {}", import_result), 2000);
             let _ = update_fetch_result(&state.db, id, true, "", &summary, cap.rows.len() as i64).await;
@@ -2113,7 +2132,7 @@ async fn run_due(state: &Arc<AppState>) -> Result<(), String> {
         };
         let domain = effective_domain(&draft, item.id);
         let _ = persist_detected_fcc(&state.db, item.id, &cap.fcc_server, cap.fcc_source).await;
-        match apply_playlist(state, &cap.m3u, &domain, draft.replace_sources).await {
+        match apply_playlist(state, &cap.m3u, &domain, draft.replace_sources, &draft.region).await {
             Ok(import_result) => {
                 let summary = truncate(&format!("auto: {}", import_result), 2000);
                 let _ = update_fetch_result(
@@ -2169,6 +2188,7 @@ mod tests {
             logo_template: String::new(),
             catchup_template: String::new(),
             fcc_server: String::new(),
+            region: String::new(),
             auth_mode: "simple".into(),
             account: String::new(),
             password: String::new(),
@@ -2181,6 +2201,29 @@ mod tests {
             fps_sd: 25,
             replace_sources: true,
         }
+    }
+
+    #[tokio::test]
+    async fn regional_interface_roundtrips_through_additive_schema() {
+        let path = std::env::temp_dir().join(format!(
+            "omni-region-{}-{}.db",
+            std::process::id(),
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()
+        ));
+        let cfg = omni_core_logic::database::DatabaseConfig::sqlite(path.to_str().unwrap());
+        let pool = omni_core_logic::database::create_pool(&cfg).await.unwrap();
+        omni_core_logic::database::run_migrations(&pool).await.unwrap();
+        let mut d = draft();
+        d.region = "hz".into();
+        let id = insert_interface(&pool, &d).await.unwrap();
+        let stored = get_interface(&pool, id).await.unwrap();
+        assert_eq!(stored.region, "HZ");
+        assert_eq!(stored.to_json()["region"], "HZ");
+        d.region = "sz".into();
+        update_interface(&pool, id, &d).await.unwrap();
+        assert_eq!(get_interface(&pool, id).await.unwrap().region, "SZ");
+        pool.close().await;
+        let _ = std::fs::remove_file(path);
     }
 
     #[test]

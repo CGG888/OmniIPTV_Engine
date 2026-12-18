@@ -95,6 +95,8 @@ pub struct JitterBuffer {
     buffer: BTreeMap<u16, RtpPacket>,
     /// Next expected sequence number
     expected_seq: u16,
+    /// Whether a stream has established its first sequence number
+    initialized: bool,
     /// Buffer configuration
     config: JitterBufferConfig,
     /// Last output time for watchdog
@@ -119,6 +121,7 @@ impl JitterBuffer {
         Self {
             buffer: BTreeMap::new(),
             expected_seq: 0,
+            initialized: false,
             config,
             last_output_time: Instant::now(),
             stats: JitterBufferStats::default(),
@@ -132,8 +135,9 @@ impl JitterBuffer {
         self.stats.packets_received += 1;
 
         // Initialize expected_seq on first packet
-        if self.buffer.is_empty() {
+        if !self.initialized {
             self.expected_seq = seq;
+            self.initialized = true;
         }
 
         // Check if this packet is too old (RFC 1982: more than half the sequence space behind)
@@ -179,14 +183,7 @@ impl JitterBuffer {
     /// A sequence is "too old" if it's more than 32768 behind expected,
     /// or if it's more than max_seq_gap behind even if within half-ring
     fn is_too_old(&self, seq: u16) -> bool {
-        let diff = (self.expected_seq as i32).wrapping_sub(seq as i32);
-
-        // More than half the sequence space behind = definitely too old
-        if diff > 32768 {
-            return true;
-        }
-
-        // Within half-ring but too large gap
+        let diff = self.expected_seq.wrapping_sub(seq) as i16;
         if diff > 0 && diff as usize > self.config.max_seq_gap {
             return true;
         }
@@ -266,6 +263,7 @@ impl JitterBuffer {
     pub fn reset(&mut self) {
         self.buffer.clear();
         self.expected_seq = 0;
+        self.initialized = false;
         self.last_output_time = Instant::now();
     }
 }
@@ -320,9 +318,10 @@ mod tests {
         // Packet 2 arrives
         let p2 = RtpPacket::new(Bytes::from_static(&[4, 5, 6]), 2, 1001);
         let out = buffer.push(p2);
-        assert_eq!(out.len(), 2); // Now we can output 1, 2, 3
-        assert_eq!(out[0].seq, 1);
-        assert_eq!(out[1].seq, 2);
+        // Packet 1 was already released; now 2 unblocks 3 and releases both.
+        assert_eq!(out.len(), 2);
+        assert_eq!(out[0].seq, 2);
+        assert_eq!(out[1].seq, 3);
     }
 
     #[test]
@@ -330,14 +329,12 @@ mod tests {
         let config = JitterBufferConfig::default();
         let mut buffer = JitterBuffer::new(config);
 
-        // Initialize with packet near 65534
-        let p65534 = RtpPacket::new(Bytes::from_static(&[1]), 65534, 1000);
-        buffer.push(p65534);
-
-        // Packet 0 arrives after 65534 (wraparound)
-        let p0 = RtpPacket::new(Bytes::from_static(&[2]), 0, 1001);
-        let out = buffer.push(p0);
-        assert_eq!(out.len(), 2); // Should handle wraparound correctly
+        // Packets on both sides of the wraparound are reordered together.
+        buffer.push(RtpPacket::new(Bytes::from_static(&[1]), 65534, 1000));
+        let out = buffer.push(RtpPacket::new(Bytes::from_static(&[2]), 0, 1001));
+        assert!(out.is_empty());
+        let out = buffer.push(RtpPacket::new(Bytes::from_static(&[3]), 65535, 1002));
+        assert_eq!(out.iter().map(|p| p.seq).collect::<Vec<_>>(), vec![65535, 0]);
     }
 
     #[test]
@@ -360,8 +357,9 @@ mod tests {
         config.max_size = 5; // Small buffer for testing
         let mut buffer = JitterBuffer::new(config);
 
-        // Fill buffer with gap in middle (simulating packet loss)
-        for seq in [1, 2, 3, 4, 5] {
+        // Seq 2 is missing, so the following packets wait in the buffer.
+        buffer.push(RtpPacket::new(Bytes::from_static(&[1]), 1, 1001));
+        for seq in [3, 4, 5, 6, 7] {
             let p = RtpPacket::new(Bytes::from(vec![seq as u8]), seq, 1000 + seq as u32);
             buffer.push(p);
         }

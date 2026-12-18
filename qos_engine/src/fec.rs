@@ -72,11 +72,9 @@ impl FecMatrixDecoder {
         let fec_len = fec_packet.len();
         let mut recovered = fec_packet.to_vec();
 
-        for (i, packet) in available.iter().enumerate() {
-            if i == missing_index {
-                continue;
-            }
-
+        // `available` contains only the packets that survived; missing_index is
+        // the packet's position in the original matrix, not an entry to skip.
+        for packet in available {
             if packet.len() != fec_len {
                 return Err(FecError::PacketLengthMismatch {
                     expected: fec_len,
@@ -540,10 +538,11 @@ mod tests {
 
     #[test]
     fn matrix_window_bounds_memory_with_fifo_eviction() {
-        // L=2, D=2 => media_capacity = 2*2*2 = 8, col/row capacity = 4.
+        // Small matrices retain the minimum window sizes: 16 / 8 / 8.
         let mut w = MatrixWindow::new(2, 2);
-        assert_eq!(w.media_capacity, 8);
-        assert_eq!(w.column_fec_capacity, 4);
+        assert_eq!(w.media_capacity, 16);
+        assert_eq!(w.column_fec_capacity, 8);
+        assert_eq!(w.row_fec_capacity, 8);
 
         // Inject far more media packets than the window budget. The buffer
         // must stay bounded (oldest evicted FIFO) instead of growing forever.

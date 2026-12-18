@@ -417,6 +417,7 @@ pub async fn run_migrations(pool: &Pool<Sqlite>) -> Result<(), sqlx::Error> {
             logo_template TEXT NOT NULL DEFAULT '',
             catchup_template TEXT NOT NULL DEFAULT '',
             fcc_server TEXT NOT NULL DEFAULT '',
+            region TEXT NOT NULL DEFAULT '',
             label_template TEXT NOT NULL DEFAULT '{mode}-{quality}-{fps}fps',
             fps_hd INTEGER NOT NULL DEFAULT 50,
             fps_sd INTEGER NOT NULL DEFAULT 25,
@@ -465,6 +466,9 @@ pub async fn run_migrations(pool: &Pool<Sqlite>) -> Result<(), sqlx::Error> {
         // CREATE above, but databases created before the column existed need it
         // backfilled too or every interface read fails on the missing column.
         ("fcc_server", "TEXT NOT NULL DEFAULT ''"),
+        // Optional broadcast region of the captured lineup. Empty keeps the
+        // historical global/official behaviour; scoped imports are additive.
+        ("region", "TEXT NOT NULL DEFAULT ''"),
     ] {
         let exists: i64 = sqlx::query_scalar(
             "SELECT COUNT(*) FROM pragma_table_info('iptv_interfaces') WHERE name = ?",

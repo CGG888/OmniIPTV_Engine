@@ -58,6 +58,7 @@
       interval_min: num("iptvInterval", 0),
       enabled: !!el("iptvEnabled").checked,
       import_domain: blank(el("iptvDomain").value),
+      region: blank(el("iptvRegion").value),
       tvg_id_field: el("iptvTvgField").value,
       group_rule: el("iptvGroupRule").value,
       group_title: blank(el("iptvGroupTitle").value),
@@ -110,6 +111,7 @@
     el("iptvInterval").value = it.interval_min || 0;
     el("iptvEnabled").checked = it.enabled !== false;
     el("iptvDomain").value = it.import_domain || "";
+    el("iptvRegion").value = it.region || "";
     el("iptvTvgField").value = it.tvg_id_field || "auto";
     el("iptvGroupRule").value = it.group_rule || "auto";
     el("iptvGroupTitle").value = it.group_title || "";
@@ -171,6 +173,7 @@
       var detail = " · " + fmtTime(it.last_fetch_at_ms);
       if (it.last_fetch_channels) detail += " · " + it.last_fetch_channels + " 个频道";
       if (it.fcc_server) detail += " · FCC " + esc(it.fcc_server);
+      if (it.region) detail += " · 地区 " + esc(it.region);
       if (it.last_fetch_error) detail += " · " + esc(it.last_fetch_error);
       else if (it.last_fetch_summary) detail += " · " + esc(it.last_fetch_summary);
       var cadence = it.interval_min

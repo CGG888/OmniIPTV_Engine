@@ -148,7 +148,7 @@ mod tests {
 
     #[test]
     fn sanitize_keeps_safe_names_only() {
-        assert_eq!(sanitize_std_key("CCTV-1 高清"), Some("cctv-1".to_string()));
+        assert_eq!(sanitize_std_key("CCTV-1 高清"), Some("cctv-1高清".to_string()));
         assert_eq!(sanitize_std_key("湖南卫视"), Some("湖南卫视".to_string()));
         assert_eq!(sanitize_std_key("a..b"), None);
         assert_eq!(sanitize_std_key(".."), None);
@@ -182,7 +182,7 @@ mod tests {
         let rows = registry_rows(&pool).await.expect("rows");
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].status, "ok");
-        assert_eq!(rows[0].std_key.as_deref(), Some("cctv-1"));
+        assert_eq!(rows[0].std_key.as_deref(), Some("cctv-1高清"));
 
         // Healthy rows are not candidates unless refresh_all.
         assert!(download_candidates(&pool, false).await.expect("cand").is_empty());

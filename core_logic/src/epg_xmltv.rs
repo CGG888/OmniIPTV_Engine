@@ -482,7 +482,8 @@ mod tests {
         let stats = ingest_xmltv(&pool, "t1", SAMPLE.as_bytes(), &own, 8 * 3600)
             .await
             .expect("ingest");
-        assert_eq!(stats.read, 4);
+        // The backwards programme is rejected by the parser and is not counted.
+        assert_eq!(stats.read, 3);
         // Only the two CCTV-1 programmes with valid ranges are kept.
         assert_eq!(stats.kept, 2);
         assert_eq!(stats.changed, 2);
