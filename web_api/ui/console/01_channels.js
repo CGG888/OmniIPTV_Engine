@@ -165,6 +165,23 @@
     $("mLockLogo").checked = set.indexOf("logo") >= 0;
     $("mLockTvg").checked = set.indexOf("tvg_id") >= 0;
   }
+  // Ownership, not address family, decides who may use the legacy channel-wide
+  // FCC write. Historical untagged manual rows share the default manual scope.
+  function hasMixedSourceOwners(sources) {
+    var first = null;
+    for (var i = 0; i < sources.length; i++) {
+      var s = sources[i] || {};
+      var role = String(s.role || "").trim().toLowerCase();
+      var owner = String(s.owner || "").trim().toLowerCase();
+      var region = String(s.region || "").trim().toLowerCase();
+      var key = (!role && !owner && !region)
+        ? "manual\u0000manual\u0000"
+        : role + "\u0000" + owner + "\u0000" + region;
+      if (first === null) first = key;
+      else if (first !== key) return true;
+    }
+    return false;
+  }
   function openMeta(c) {
     editCid = c.id;
     $("mName").value = c.name || "";
@@ -172,10 +189,18 @@
     $("mLogo").value = c.logo || "";
     $("mTvgId").value = c.tvg_id || "";
     setMetaLockBoxes(c.meta_locks || []);
-    $("mFcc").value = c.fcc_server || "";
+    var fccEl = $("mFcc");
+    var mixedOwners = hasMixedSourceOwners(c.sources || []);
+    var fccShown = mixedOwners ? "" : (c.fcc_server || "");
+    fccEl.value = fccShown;
+    fccEl.disabled = mixedOwners;
+    fccEl.dataset.mixed = mixedOwners ? "1" : "0";
+    // Save only an explicit edit of the legacy field. Unchanged sources keep
+    // their own ?fcc= even when several sources disagree and the summary is "".
+    fccEl.dataset.initial = fccShown;
     // `0` = the stored value is still being fetched; save must not send an
     // empty fcc_server in that window (it would clear the channel's ?fcc=).
-    $("mFcc").dataset.loaded = c.fcc_server === undefined ? "0" : "1";
+    fccEl.dataset.loaded = c.fcc_server === undefined ? "0" : "1";
     if (c.fcc_server === undefined) {
       // The list payload is the cheap view; pull full meta so the dialog shows
       // the stored FCC server even when the list endpoint was loaded without
@@ -184,8 +209,11 @@
         .then(function (r) { return r.json(); })
         .then(function (j) {
           if (j && j.success === true && editCid === c.id && j.data) {
-            $("mFcc").value = j.data.fcc_server || "";
-            $("mFcc").dataset.loaded = "1";
+            if (fccEl.dataset.mixed !== "1") {
+              fccEl.value = j.data.fcc_server || "";
+              fccEl.dataset.initial = fccEl.value;
+            }
+            fccEl.dataset.loaded = "1";
             $("mGroup").value = j.data.group || $("mGroup").value;
             $("mLogo").value = j.data.logo || $("mLogo").value;
             $("mTvgId").value = j.data.tvg_id || $("mTvgId").value;
@@ -312,10 +340,12 @@
       .forEach(function (pair) {
         payload[$(pair[1]).checked ? "lock_meta" : "unlock_meta"].push(pair[0]);
       });
-    // Only send the FCC field once the stored value is known (or the user typed
-    // one): an early save must not clear a channel's ?fcc= by sending "".
+    // Mixed-owner channels edit FCC in each source URL. For single-owner ones,
+    // send only an explicit change so a plain save never restamps stale values.
     var fccEl = $("mFcc");
-    if (fccEl && (fccEl.dataset.loaded === "1" || fccEl.value.trim())) {
+    if (fccEl && fccEl.dataset.mixed !== "1"
+        && ((fccEl.dataset.loaded === "1" && fccEl.value.trim() !== (fccEl.dataset.initial || ""))
+          || (fccEl.dataset.loaded !== "1" && fccEl.value.trim()))) {
       payload.fcc_server = fccEl.value.trim();
     }
     var paEl = $("mEpgProvider"), pkEl = $("mEpgKey");

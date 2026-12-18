@@ -3262,6 +3262,44 @@ impl SourceMeta {
     }
 }
 
+/// Compatibility summary for the legacy channel-level FCC field.
+///
+/// FCC is carried by each multicast URL (`?fcc=ip:port`), so a channel-wide
+/// value is truthful only while every source that declares one agrees. A mixed
+/// official/supplement channel with different FCC servers has no shared value;
+/// callers must inspect each source URL instead.
+fn shared_multicast_fcc_label<'a>(urls: impl IntoIterator<Item = &'a str>) -> String {
+    let labels: std::collections::BTreeSet<String> = urls
+        .into_iter()
+        .filter(|u| {
+            let u = u.trim().to_ascii_lowercase();
+            u.starts_with("rtp://") || u.starts_with("udp://") || u.starts_with("igmp://")
+        })
+        .filter_map(super::iptv_interface::fcc_from_url)
+        .collect();
+    if labels.len() == 1 {
+        labels.into_iter().next().unwrap_or_default()
+    } else {
+        String::new()
+    }
+}
+
+/// Ownership key for deciding whether the legacy channel-wide FCC write is
+/// unambiguous. Untagged historical manual rows and explicitly tagged manual
+/// rows are the same owner scope. Different snapshots/roles are not.
+fn source_fcc_owner_scope(
+    source: &omni_core_logic::channel_manager::ChannelSource,
+) -> (String, String, String) {
+    let role = source.role.trim().to_ascii_lowercase();
+    let owner = source.owner.trim().to_ascii_lowercase();
+    let region = source.region.trim().to_ascii_lowercase();
+    if role.is_empty() && owner.is_empty() && region.is_empty() {
+        ("manual".into(), "manual".into(), String::new())
+    } else {
+        (role, owner, region)
+    }
+}
+
 const LOCKABLE_META_FIELDS: [&str; 4] = ["name", "group", "logo", "tvg_id"];
 
 /// Decode the user-protection set. Unknown names and malformed historical
@@ -3732,16 +3770,16 @@ pub(crate) async fn run_m3u_import(
         let group = group_names[i].clone();
         let logo = logos[i].clone();
         let key = keys[i].clone();
-        // Channel-level FCC server: the capture appends `?fcc=<ip:port>` to
-        // every multicast URL it stamps, so the value is recovered from the
-        // merged sources. An import that carries no fcc leaves a console-set
-        // value alone (see the UPDATE below).
-        let fcc = serde_json::from_str::<Vec<Value>>(&sources_json)
-            .unwrap_or_default()
-            .iter()
-            .filter_map(|s| s.get("url").and_then(|v| v.as_str()))
-            .find_map(super::iptv_interface::fcc_from_url)
-            .unwrap_or_default();
+        // The source URLs are authoritative for FCC. Keep the legacy channel
+        // column only as a summary shared by every declaring multicast source;
+        // never resurrect a previous value after its URL was refreshed away.
+        let merged_values: Vec<Value> =
+            serde_json::from_str(&sources_json).unwrap_or_default();
+        let fcc = shared_multicast_fcc_label(
+            merged_values
+                .iter()
+                .filter_map(|s| s.get("url").and_then(|v| v.as_str())),
+        );
 
         if is_new {
             sqlx::query(
@@ -3772,7 +3810,7 @@ pub(crate) async fn run_m3u_import(
                    group_name = CASE WHEN group_name IS NULL OR trim(group_name) = '' THEN ? ELSE group_name END,
                    logo = CASE WHEN logo IS NULL OR trim(logo) = '' THEN ? ELSE logo END,
                    import_key = CASE WHEN import_key IS NULL OR trim(import_key) = '' THEN ? ELSE import_key END,
-                   fcc_server = CASE WHEN fcc_server IS NULL OR trim(fcc_server) = '' THEN ? ELSE fcc_server END
+                   fcc_server = ?
                    WHERE number = ?"#,
             )
             .bind(&name)
@@ -3809,7 +3847,7 @@ pub(crate) async fn run_m3u_import(
                    group_name = CASE WHEN ? THEN group_name ELSE ? END,
                    logo = CASE WHEN ? THEN logo ELSE ? END,
                    import_key = ?,
-                   fcc_server = CASE WHEN ? <> '' THEN ? ELSE fcc_server END
+                   fcc_server = ?
                    WHERE number = ?"#,
             )
             .bind(lock_name)
@@ -3823,7 +3861,6 @@ pub(crate) async fn run_m3u_import(
             .bind(lock_logo)
             .bind(logo)
             .bind(Some(key))
-            .bind(&fcc)
             .bind(&fcc)
             .bind(number)
             .execute(&mut *tx)
@@ -4457,9 +4494,9 @@ pub async fn update_channel_meta(
     let num = channel_id as i64;
     let mut ok_name = true;
 
-    // Channel-level FCC server (`<ip:port>`, empty = off). It is the single
-    // source of truth for multicast URLs: a save that carries it restamps every
-    // stored `?fcc=` parameter, even when the dialog sends no source list.
+    // Legacy channel-wide FCC write (`<ip:port>`, empty = off). Only a channel
+    // whose current sources all belong to one ownership scope may use it; a
+    // merged channel is edited through each source URL's own `?fcc=` instead.
     let fcc_new: Option<String> = match payload.get("fcc_server").and_then(|v| v.as_str()) {
         Some(raw) => match super::iptv_interface::normalize_fcc_label(raw) {
             Ok(v) => Some(v),
@@ -4470,6 +4507,29 @@ pub async fn update_channel_meta(
         },
         None => None,
     };
+    if fcc_new.is_some() {
+        let mixed_owners = {
+            let cm = state.channel_manager.read().await;
+            let chans = cm.get_channels().await;
+            let Some(ch) = chans.iter().find(|c| c.id == channel_id) else {
+                return ApiResponse::<Value>::error_with_status(
+                    StatusCode::NOT_FOUND,
+                    format!("channel {} not found", channel_id),
+                )
+                .into_response();
+            };
+            let scopes: std::collections::BTreeSet<_> =
+                ch.sources.iter().map(source_fcc_owner_scope).collect();
+            scopes.len() > 1
+        };
+        if mixed_owners {
+            return ApiResponse::<Value>::error_with_status(
+                StatusCode::BAD_REQUEST,
+                "fcc_server cannot restamp a channel with multiple source owners; edit the ?fcc= parameter in each source URL instead",
+            )
+            .into_response();
+        }
+    }
 
     // Metadata protection is explicit: many PATCH callers resend the full
     // metadata block while only editing sources, so the mere presence of a
@@ -4673,18 +4733,11 @@ pub async fn update_channel_meta(
             )
             .into_response();
         }
-        // Effective FCC label: the new value, or what the channel already has
-        // (so a plain source-list edit never silently drops the parameter).
-        let fcc_label = match &fcc_new {
-            Some(v) => v.clone(),
-            None => sqlx::query_scalar::<_, String>(
-                "SELECT COALESCE(fcc_server, '') FROM logical_channels WHERE number = ?",
-            )
-            .bind(num)
-            .fetch_one(&state.db)
-            .await
-            .unwrap_or_default(),
-        };
+        // Only an explicit legacy write restamps multicast sources. A plain
+        // source/meta save keeps every URL's own `?fcc=`: deriving a label from
+        // one source or the old channel column would leak it onto other sources.
+        let restamp_fcc = fcc_new.is_some();
+        let fcc_label = fcc_new.clone().unwrap_or_default();
         // Keep the previous active index when possible, and remember each
         // source's domain **and catch-up metadata** so a plain-string rewrite
         // (the console sends URLs only) cannot erase what the playlist declared.
@@ -4790,6 +4843,18 @@ pub async fn update_channel_meta(
             }
             m
         };
+        let final_urls: Vec<String> = entries
+            .iter()
+            .map(|(u, _)| {
+                if restamp_fcc {
+                    super::iptv_interface::stamp_fcc_in_url(u, &fcc_label)
+                } else {
+                    u.clone()
+                }
+            })
+            .collect();
+        let fcc_summary =
+            shared_multicast_fcc_label(final_urls.iter().map(String::as_str));
         let source_objs: Vec<Value> = entries
             .iter()
             .enumerate()
@@ -4797,7 +4862,7 @@ pub async fn update_channel_meta(
                 source_json(
                     new_ids[j],
                     format!("源 {}", j + 1),
-                    &super::iptv_interface::stamp_fcc_in_url(u, &fcc_label),
+                    &final_urls[j],
                     j as u32 + 1,
                     &domain_of(u, explicit),
                     Some(&meta_of(u)),
@@ -4817,7 +4882,7 @@ pub async fn update_channel_meta(
                 let mut source = omni_core_logic::channel_manager::ChannelSource::new(
                     new_ids[j],
                     format!("源 {}", j + 1),
-                    super::iptv_interface::stamp_fcc_in_url(u, &fcc_label),
+                    final_urls[j].clone(),
                     j as u8 + 1,
                 )
                 .with_domain(domain_of(u, explicit))
@@ -4841,7 +4906,7 @@ pub async fn update_channel_meta(
         )
         .bind(&sources_json)
         .bind(retained_active as i64)
-        .bind(&fcc_label)
+        .bind(&fcc_summary)
         .bind(num)
         .execute(&state.db)
         .await
@@ -7180,5 +7245,218 @@ mod source_rewrite_identity_tests {
         assert!(decode_meta_locks("[42]").is_empty(), "a malformed old value must not block refreshes");
         assert!(decode_meta_locks("not json").is_empty());
         assert_eq!(encode_meta_locks(&["tvg_id".into(), "name".into(), "tvg_id".into()]), "[\"name\",\"tvg_id\"]");
+    }
+
+    #[test]
+    fn fcc_summary_and_legacy_owner_are_scoped_per_source() {
+        let a = "rtp://239.1.1.1:5140?fcc=183.59.168.166:8027";
+        let b = "rtp://239.2.1.1:5140?fcc=183.59.174.45:8128";
+        let plain = "rtp://239.3.1.1:5140";
+        assert_eq!(shared_multicast_fcc_label([a, a]), "183.59.168.166:8027");
+        assert_eq!(shared_multicast_fcc_label([a, b]), "", "different servers have no shared summary");
+        assert_eq!(shared_multicast_fcc_label([a, plain]), "183.59.168.166:8027");
+        assert_eq!(shared_multicast_fcc_label([plain]), "");
+        assert_eq!(
+            shared_multicast_fcc_label(["http://example/a?fcc=1.2.3.4:5140"]),
+            "",
+            "a unicast HTTP query is not a multicast FCC summary"
+        );
+        let source = |role: &str, owner: &str, region: &str| {
+            let mut source =
+                omni_core_logic::channel_manager::ChannelSource::new(1, "x".into(), a.into(), 0);
+            source.role = role.into();
+            source.owner = owner.into();
+            source.region = region.into();
+            source
+        };
+        assert_eq!(
+            source_fcc_owner_scope(&source("official", "interface:7", "HZ")),
+            ("official".into(), "interface:7".into(), "hz".into())
+        );
+        assert_eq!(
+            source_fcc_owner_scope(&source("supplement", "manual:hz-list", "HZ")),
+            ("supplement".into(), "manual:hz-list".into(), "hz".into())
+        );
+        assert_eq!(
+            source_fcc_owner_scope(&source("", "", "")),
+            ("manual".into(), "manual".into(), String::new()),
+            "legacy untagged manual sources share the explicit manual owner"
+        );
+    }
+
+    #[tokio::test]
+    async fn fcc_stays_on_each_source_and_legacy_restamp_rejects_mixed_owners() {
+        use axum::response::IntoResponse;
+        use omni_core_logic::settings::Settings;
+
+        let path = std::env::temp_dir().join(format!(
+            "omni-fcc-sources-{}-{}.db",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let cfg = omni_core_logic::database::DatabaseConfig::sqlite(path.to_str().unwrap());
+        let pool = omni_core_logic::database::create_pool(&cfg).await.unwrap();
+        omni_core_logic::database::run_migrations(&pool).await.unwrap();
+        let state = Arc::new(
+            AppState::new(
+                pool,
+                Arc::new(Settings::default()),
+                "127.0.0.1:0".into(),
+                Arc::new(omni_core_network::ChannelRegistry::new(
+                    omni_core_network::ChannelCfg::new(None, 0, 0, 0),
+                )),
+                Arc::new(omni_core_network::SourcePolicy::new()),
+                crate::log_filter::DynLevelFilter::new("error"),
+                String::new(),
+            )
+            .await,
+        );
+        let fcc_a = "183.59.168.166:8027";
+        let fcc_b = "183.59.174.45:8128";
+        let official = interface_import_scope(7, "HZ");
+        run_m3u_import(
+            &state,
+            parse_m3u(&format!(
+                "#EXTM3U\n#EXTINF:-1 tvg-id=\"hzzh\",惠州综合\nrtp://239.1.1.1:5140?fcc={fcc_a}\n"
+            ))
+            .unwrap(),
+            Some("iptv-7"),
+            true,
+            true,
+            Some(&official),
+        )
+        .await
+        .unwrap();
+        let supplement = manual_import_scope(Some("supplement"), Some("hz-list"), Some("hz"))
+            .unwrap()
+            .unwrap();
+        run_m3u_import(
+            &state,
+            parse_m3u(&format!(
+                "#EXTM3U\n#EXTINF:-1 tvg-id=\"1001\",惠州综合高清\nrtp://239.2.1.1:5140?fcc={fcc_b}\n"
+            ))
+            .unwrap(),
+            Some("hz-list"),
+            true,
+            true,
+            Some(&supplement),
+        )
+        .await
+        .unwrap();
+        let id: i64 = sqlx::query_scalar("SELECT number FROM logical_channels WHERE name = '惠州综合'")
+            .fetch_one(&state.db)
+            .await
+            .unwrap();
+        let stored = || async {
+            sqlx::query_as::<_, (Option<String>, String)>(
+                "SELECT fcc_server, sources FROM logical_channels WHERE number = ?",
+            )
+            .bind(id)
+            .fetch_one(&state.db)
+            .await
+            .unwrap()
+        };
+        let source_urls = |raw: &str| -> Vec<String> {
+            serde_json::from_str::<Vec<Value>>(raw)
+                .unwrap()
+                .into_iter()
+                .map(|v| v["url"].as_str().unwrap().to_string())
+                .collect()
+        };
+        let (summary, raw) = stored().await;
+        assert_eq!(summary.as_deref(), Some(""), "different source FCCs cannot share a channel summary");
+        assert_eq!(
+            source_urls(&raw).iter().filter_map(|u| super::super::iptv_interface::fcc_from_url(u)).collect::<Vec<_>>(),
+            vec![fcc_a, fcc_b]
+        );
+
+        let response = update_channel_meta(
+            State(state.clone()),
+            Path(id as u32),
+            Json(json!({ "group": "刷新后的分组" })),
+        )
+        .await
+        .into_response();
+        assert_eq!(response.status(), StatusCode::OK);
+        let (summary, raw) = stored().await;
+        assert_eq!(summary.as_deref(), Some(""));
+        assert_eq!(
+            source_urls(&raw).iter().filter_map(|u| super::super::iptv_interface::fcc_from_url(u)).collect::<Vec<_>>(),
+            vec![fcc_a, fcc_b],
+            "an ordinary PATCH must leave each source's own FCC untouched"
+        );
+
+        let response = update_channel_meta(
+            State(state.clone()),
+            Path(id as u32),
+            Json(json!({ "fcc_server": "203.0.113.9:8027" })),
+        )
+        .await
+        .into_response();
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        let (summary, raw) = stored().await;
+        assert_eq!(summary.as_deref(), Some(""), "a rejected legacy write must not change the summary");
+        assert_eq!(
+            source_urls(&raw).iter().filter_map(|u| super::super::iptv_interface::fcc_from_url(u)).collect::<Vec<_>>(),
+            vec![fcc_a, fcc_b],
+            "a rejected legacy write must not restamp either owner"
+        );
+
+        // Legacy single-owner manual channels keep the explicit write contract,
+        // including clearing every multicast fcc when the user sends "".
+        let plain = ImportScope::normalized("manual", "manual:single", "");
+        run_m3u_import(
+            &state,
+            parse_m3u("#EXTM3U\n#EXTINF:-1 tvg-id=\"manual-one\",单来源频道\nrtp://239.3.1.1:5140\n")
+                .unwrap(),
+            Some("manual-one"),
+            true,
+            true,
+            Some(&plain),
+        )
+        .await
+        .unwrap();
+        let plain_id: i64 = sqlx::query_scalar("SELECT number FROM logical_channels WHERE name = '单来源频道'")
+            .fetch_one(&state.db)
+            .await
+            .unwrap();
+        let response = update_channel_meta(
+            State(state.clone()),
+            Path(plain_id as u32),
+            Json(json!({ "fcc_server": "203.0.113.10:8027" })),
+        )
+        .await
+        .into_response();
+        assert_eq!(response.status(), StatusCode::OK);
+        let plain_row: (Option<String>, String) =
+            sqlx::query_as("SELECT fcc_server, sources FROM logical_channels WHERE number = ?")
+                .bind(plain_id)
+                .fetch_one(&state.db)
+                .await
+                .unwrap();
+        assert_eq!(plain_row.0.as_deref(), Some("203.0.113.10:8027"));
+        assert_eq!(source_urls(&plain_row.1), vec!["rtp://239.3.1.1:5140?fcc=203.0.113.10:8027"]);
+        let response = update_channel_meta(
+            State(state.clone()),
+            Path(plain_id as u32),
+            Json(json!({ "fcc_server": "" })),
+        )
+        .await
+        .into_response();
+        assert_eq!(response.status(), StatusCode::OK);
+        let plain_row: (Option<String>, String) =
+            sqlx::query_as("SELECT fcc_server, sources FROM logical_channels WHERE number = ?")
+                .bind(plain_id)
+                .fetch_one(&state.db)
+                .await
+                .unwrap();
+        assert_eq!(plain_row.0.as_deref().unwrap_or(""), "");
+        assert_eq!(source_urls(&plain_row.1), vec!["rtp://239.3.1.1:5140"]);
+
+        drop(state);
+        let _ = std::fs::remove_file(path);
     }
 }
