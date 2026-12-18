@@ -24,9 +24,9 @@
 //! - Optional auto-refresh: `interval_min` > 0 makes a background loop re-fetch
 //!   and re-apply the interface, so a rotated account/channel list keeps flowing.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
 use axum::extract::{Path, State};
@@ -123,6 +123,11 @@ pub struct IptvInterface {
     pub last_fetch_error: String,
     pub last_fetch_summary: String,
     pub last_fetch_channels: i64,
+    /// When an applied refresh last committed successfully. Failed attempts and
+    /// successful previews must not move this timestamp.
+    pub last_success_at_ms: Option<i64>,
+    pub last_success_summary: String,
+    pub last_success_channels: i64,
 }
 
 impl IptvInterface {
@@ -184,6 +189,15 @@ impl IptvInterface {
             last_fetch_error: row.try_get("last_fetch_error").map_err(|e| e.to_string())?,
             last_fetch_summary: row.try_get("last_fetch_summary").map_err(|e| e.to_string())?,
             last_fetch_channels: row.try_get("last_fetch_channels").map_err(|e| e.to_string())?,
+            last_success_at_ms: row
+                .try_get("last_success_at_ms")
+                .map_err(|e| e.to_string())?,
+            last_success_summary: row
+                .try_get("last_success_summary")
+                .map_err(|e| e.to_string())?,
+            last_success_channels: row
+                .try_get("last_success_channels")
+                .map_err(|e| e.to_string())?,
         })
     }
 
@@ -223,6 +237,9 @@ impl IptvInterface {
             "last_fetch_error": self.last_fetch_error,
             "last_fetch_summary": self.last_fetch_summary,
             "last_fetch_channels": self.last_fetch_channels,
+            "last_success_at_ms": self.last_success_at_ms,
+            "last_success_summary": self.last_success_summary,
+            "last_success_channels": self.last_success_channels,
         })
     }
 }
@@ -576,19 +593,34 @@ async fn update_fetch_result(
     db: &sqlx::SqlitePool,
     id: i64,
     ok: bool,
+    applied: bool,
     error: &str,
     summary: &str,
     channels: i64,
 ) -> Result<(), String> {
+    debug_assert!(!applied || ok, "an applied result must be successful");
+    let now = now_ms();
+    let publish = ok && applied;
+    let error = truncate(error, 1000);
+    let summary = truncate(summary, 4000);
     sqlx::query(
         "UPDATE iptv_interfaces SET last_fetch_at_ms = ?, last_fetch_ok = ?,
-           last_fetch_error = ?, last_fetch_summary = ?, last_fetch_channels = ?
+           last_fetch_error = ?, last_fetch_summary = ?, last_fetch_channels = ?,
+           last_success_at_ms = CASE WHEN ? THEN ? ELSE last_success_at_ms END,
+           last_success_summary = CASE WHEN ? THEN ? ELSE last_success_summary END,
+           last_success_channels = CASE WHEN ? THEN ? ELSE last_success_channels END
          WHERE id = ?",
     )
-    .bind(now_ms())
+    .bind(now)
     .bind(if ok { 1i64 } else { 0i64 })
-    .bind(truncate(error, 1000))
-    .bind(truncate(summary, 4000))
+    .bind(&error)
+    .bind(&summary)
+    .bind(channels)
+    .bind(publish)
+    .bind(now)
+    .bind(publish)
+    .bind(&summary)
+    .bind(publish)
     .bind(channels)
     .bind(id)
     .execute(db)
@@ -2021,6 +2053,34 @@ pub async fn auth_test(Json(input): Json<InterfaceInput>) -> impl IntoResponse {
     }
 }
 
+/// Manual capture/preview and the scheduler share this per-interface claim so
+/// two snapshots for one owner can never interleave their apply/status writes.
+static REFRESHES_IN_FLIGHT: OnceLock<Mutex<HashSet<i64>>> = OnceLock::new();
+
+struct RefreshClaim {
+    id: i64,
+}
+
+impl Drop for RefreshClaim {
+    fn drop(&mut self) {
+        if let Some(active) = REFRESHES_IN_FLIGHT.get() {
+            if let Ok(mut active) = active.lock() {
+                active.remove(&self.id);
+            }
+        }
+    }
+}
+
+fn claim_refresh(id: i64) -> Option<RefreshClaim> {
+    let active = REFRESHES_IN_FLIGHT.get_or_init(|| Mutex::new(HashSet::new()));
+    let mut active = active.lock().ok()?;
+    if active.insert(id) {
+        Some(RefreshClaim { id })
+    } else {
+        None
+    }
+}
+
 /// POST /api/iptv/interfaces/:id/fetch?apply=1 — capture (and optionally import).
 pub async fn fetch_one(
     State(state): State<Arc<AppState>>,
@@ -2031,6 +2091,16 @@ pub async fn fetch_one(
         Ok(v) => v,
         Err(e) => {
             return ApiResponse::<Value>::error_with_status(StatusCode::NOT_FOUND, e).into_response()
+        }
+    };
+    let _refresh_claim = match claim_refresh(id) {
+        Some(claim) => claim,
+        None => {
+            return ApiResponse::<Value>::error_with_status(
+                StatusCode::CONFLICT,
+                "interface refresh already in progress".to_string(),
+            )
+            .into_response()
         }
     };
     let apply = matches!(q.get("apply").map(|s| s.as_str()), Some("1") | Some("true"));
@@ -2048,7 +2118,7 @@ pub async fn fetch_one(
             // The console shows the error inline, but a failure that only ever
             // lived in a 5-minute API response cannot be reconstructed later.
             tracing::warn!("iptv interface {} ({}) capture failed: {}", id, model.name, e);
-            let _ = update_fetch_result(&state.db, id, false, &e, "", 0).await;
+            let _ = update_fetch_result(&state.db, id, false, false, &e, "", 0).await;
             return ApiResponse::<Value>::error_with_status(StatusCode::BAD_REQUEST, e)
                 .into_response();
         }
@@ -2058,7 +2128,16 @@ pub async fn fetch_one(
     let stored_fcc = persist_detected_fcc(&state.db, id, &cap.fcc_server, cap.fcc_source).await;
     if !apply {
         let summary = format!("captured {} channels", cap.rows.len());
-        let _ = update_fetch_result(&state.db, id, true, "", &summary, cap.rows.len() as i64).await;
+        let _ = update_fetch_result(
+            &state.db,
+            id,
+            true,
+            false,
+            "",
+            &summary,
+            cap.rows.len() as i64,
+        )
+        .await;
         return ApiResponse::success(json!({
             "applied": false,
             "codec": cap.codec,
@@ -2076,7 +2155,16 @@ pub async fn fetch_one(
     match apply_playlist(&state, &cap.m3u, id, &domain, replace, &draft.region).await {
         Ok(import_result) => {
             let summary = truncate(&format!("import: {}", import_result), 2000);
-            let _ = update_fetch_result(&state.db, id, true, "", &summary, cap.rows.len() as i64).await;
+            let _ = update_fetch_result(
+                &state.db,
+                id,
+                true,
+                true,
+                "",
+                &summary,
+                cap.rows.len() as i64,
+            )
+            .await;
             ApiResponse::success(json!({
                 "applied": true,
                 "replace": replace,
@@ -2093,7 +2181,7 @@ pub async fn fetch_one(
             .into_response()
         }
         Err(e) => {
-            let _ = update_fetch_result(&state.db, id, false, &e, "", 0).await;
+            let _ = update_fetch_result(&state.db, id, false, false, &e, "", 0).await;
             ApiResponse::<Value>::error(e).into_response()
         }
     }
@@ -2145,13 +2233,17 @@ async fn run_due(state: &Arc<AppState>) -> Result<(), String> {
         if !due {
             continue;
         }
+        let Some(_refresh_claim) = claim_refresh(item.id) else {
+            tracing::info!("iptv interface {} refresh already in progress; skipping", item.id);
+            continue;
+        };
         let draft = Draft::from_model(&item);
         tracing::info!("iptv interface {} ({}) auto-refresh", item.id, item.name);
         let cap = match capture(&state, &draft).await {
             Ok(c) => c,
             Err(e) => {
                 tracing::warn!("iptv interface {} capture failed: {}", item.id, e);
-                let _ = update_fetch_result(&state.db, item.id, false, &e, "", 0).await;
+                let _ = update_fetch_result(&state.db, item.id, false, false, &e, "", 0).await;
                 continue;
             }
         };
@@ -2164,6 +2256,7 @@ async fn run_due(state: &Arc<AppState>) -> Result<(), String> {
                     &state.db,
                     item.id,
                     true,
+                    true,
                     "",
                     &summary,
                     cap.rows.len() as i64,
@@ -2172,7 +2265,7 @@ async fn run_due(state: &Arc<AppState>) -> Result<(), String> {
             }
             Err(e) => {
                 tracing::warn!("iptv interface {} import failed: {}", item.id, e);
-                let _ = update_fetch_result(&state.db, item.id, false, &e, "", 0).await;
+                let _ = update_fetch_result(&state.db, item.id, false, false, &e, "", 0).await;
             }
         }
     }
@@ -2249,6 +2342,101 @@ mod tests {
         assert_eq!(get_interface(&pool, id).await.unwrap().region, "SZ");
         pool.close().await;
         let _ = std::fs::remove_file(path);
+    }
+
+    #[tokio::test]
+    async fn refresh_status_keeps_last_applied_snapshot_across_failures_and_previews() {
+        let path = std::env::temp_dir().join(format!(
+            "omni-refresh-status-{}-{}.db",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let cfg = omni_core_logic::database::DatabaseConfig::sqlite(path.to_str().unwrap());
+        let pool = omni_core_logic::database::create_pool(&cfg).await.unwrap();
+        omni_core_logic::database::run_migrations(&pool).await.unwrap();
+        let id = insert_interface(&pool, &draft()).await.unwrap();
+
+        // A preview updates only the latest-attempt fields.
+        update_fetch_result(&pool, id, true, false, "", "captured 2 channels", 2)
+            .await
+            .unwrap();
+        let preview = get_interface(&pool, id).await.unwrap();
+        assert_eq!(preview.last_fetch_ok, Some(true));
+        assert_eq!(preview.last_fetch_summary, "captured 2 channels");
+        assert_eq!(preview.last_fetch_channels, 2);
+        assert_eq!(preview.last_success_at_ms, None);
+        assert!(preview.last_success_summary.is_empty());
+        assert_eq!(preview.last_success_channels, 0);
+
+        update_fetch_result(
+            &pool,
+            id,
+            true,
+            true,
+            "",
+            "import: added 2 channels",
+            2,
+        )
+        .await
+        .unwrap();
+        let applied = get_interface(&pool, id).await.unwrap();
+        let published_at = applied.last_success_at_ms.expect("applied import timestamp");
+        assert_eq!(applied.last_fetch_ok, Some(true));
+        assert_eq!(applied.last_success_summary, "import: added 2 channels");
+        assert_eq!(applied.last_success_channels, 2);
+
+        // A later failure is visible as the latest attempt, but the committed
+        // snapshot metadata remains intact.
+        update_fetch_result(&pool, id, false, false, "portal unavailable", "", 0)
+            .await
+            .unwrap();
+        let failed = get_interface(&pool, id).await.unwrap();
+        assert_eq!(failed.last_fetch_ok, Some(false));
+        assert_eq!(failed.last_fetch_error, "portal unavailable");
+        assert_eq!(failed.last_fetch_channels, 0);
+        assert_eq!(failed.last_success_at_ms, Some(published_at));
+        assert_eq!(failed.last_success_summary, "import: added 2 channels");
+        assert_eq!(failed.last_success_channels, 2);
+        assert_eq!(
+            failed.to_json()["last_success_at_ms"],
+            serde_json::json!(published_at)
+        );
+
+        // A successful preview after a failure still must not rewrite the
+        // last-applied snapshot.
+        update_fetch_result(&pool, id, true, false, "", "captured 5 channels", 5)
+            .await
+            .unwrap();
+        let preview_again = get_interface(&pool, id).await.unwrap();
+        assert_eq!(preview_again.last_fetch_summary, "captured 5 channels");
+        assert_eq!(preview_again.last_success_at_ms, Some(published_at));
+        assert_eq!(preview_again.last_success_channels, 2);
+
+        tokio::time::sleep(Duration::from_millis(2)).await;
+        update_fetch_result(&pool, id, true, true, "", "auto: replaced channels", 5)
+            .await
+            .unwrap();
+        let applied_again = get_interface(&pool, id).await.unwrap();
+        assert!(applied_again.last_success_at_ms.unwrap() > published_at);
+        assert_eq!(applied_again.last_success_summary, "auto: replaced channels");
+        assert_eq!(applied_again.last_success_channels, 5);
+        pool.close().await;
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn refresh_claim_is_exclusive_per_interface_and_released_on_drop() {
+        let id = i64::MAX - 7;
+        let first = claim_refresh(id).expect("first refresh should start");
+        assert!(claim_refresh(id).is_none());
+        let other = claim_refresh(id - 1).expect("another interface is independent");
+        drop(first);
+        let again = claim_refresh(id).expect("claim should be released with its guard");
+        drop(other);
+        drop(again);
     }
 
     #[test]

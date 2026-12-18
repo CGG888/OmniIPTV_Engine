@@ -435,7 +435,10 @@ pub async fn run_migrations(pool: &Pool<Sqlite>) -> Result<(), sqlx::Error> {
             last_fetch_ok INTEGER,
             last_fetch_error TEXT NOT NULL DEFAULT '',
             last_fetch_summary TEXT NOT NULL DEFAULT '',
-            last_fetch_channels INTEGER NOT NULL DEFAULT 0
+            last_fetch_channels INTEGER NOT NULL DEFAULT 0,
+            last_success_at_ms INTEGER,
+            last_success_summary TEXT NOT NULL DEFAULT '',
+            last_success_channels INTEGER NOT NULL DEFAULT 0
         )
         "#,
     )
@@ -469,6 +472,11 @@ pub async fn run_migrations(pool: &Pool<Sqlite>) -> Result<(), sqlx::Error> {
         // Optional broadcast region of the captured lineup. Empty keeps the
         // historical global/official behaviour; scoped imports are additive.
         ("region", "TEXT NOT NULL DEFAULT ''"),
+        // Refresh attempts can fail or be previews only; the last successful
+        // applied snapshot must survive both without being overwritten.
+        ("last_success_at_ms", "INTEGER"),
+        ("last_success_summary", "TEXT NOT NULL DEFAULT ''"),
+        ("last_success_channels", "INTEGER NOT NULL DEFAULT 0"),
     ] {
         let exists: i64 = sqlx::query_scalar(
             "SELECT COUNT(*) FROM pragma_table_info('iptv_interfaces') WHERE name = ?",
@@ -485,6 +493,19 @@ pub async fn run_migrations(pool: &Pool<Sqlite>) -> Result<(), sqlx::Error> {
             .await?;
         }
     }
+    // Earlier builds recorded both previews and applied imports as a successful
+    // fetch. Only the summaries below prove that an import was committed.
+    sqlx::query(
+        "UPDATE iptv_interfaces
+            SET last_success_at_ms = last_fetch_at_ms,
+                last_success_summary = last_fetch_summary,
+                last_success_channels = last_fetch_channels
+          WHERE last_fetch_ok = 1
+            AND last_success_at_ms IS NULL
+            AND (last_fetch_summary LIKE 'import:%' OR last_fetch_summary LIKE 'auto:%')",
+    )
+    .execute(pool)
+    .await?;
 
     // Create timeshift_records table
     sqlx::query(
@@ -707,6 +728,62 @@ mod tests {
             .await
             .expect("Failed to create test pool");
         run_migrations(&pool).await.expect("Migration failed");
+    }
+
+    #[tokio::test]
+    async fn refresh_history_migration_backfills_only_applied_successes() {
+        let pool = create_pool(&DatabaseConfig::sqlite(":memory:"))
+            .await
+            .expect("Failed to create test pool");
+        sqlx::query(
+            "CREATE TABLE iptv_interfaces (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                last_fetch_at_ms INTEGER,
+                last_fetch_ok INTEGER,
+                last_fetch_error TEXT NOT NULL DEFAULT '',
+                last_fetch_summary TEXT NOT NULL DEFAULT '',
+                last_fetch_channels INTEGER NOT NULL DEFAULT 0
+            )",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        for (at, ok, summary, channels) in [
+            (1_000i64, 1i64, "import: added two channels", 2i64),
+            (2_000, 1, "captured three channels", 3),
+            (3_000, 0, "", 0),
+        ] {
+            sqlx::query(
+                "INSERT INTO iptv_interfaces
+                    (last_fetch_at_ms, last_fetch_ok, last_fetch_summary, last_fetch_channels)
+                 VALUES (?, ?, ?, ?)",
+            )
+            .bind(at)
+            .bind(ok)
+            .bind(summary)
+            .bind(channels)
+            .execute(&pool)
+            .await
+            .unwrap();
+        }
+
+        run_migrations(&pool).await.unwrap();
+        run_migrations(&pool).await.unwrap();
+        let rows = sqlx::query_as::<_, (i64, Option<i64>, String, i64)>(
+            "SELECT id, last_success_at_ms, last_success_summary, last_success_channels
+               FROM iptv_interfaces ORDER BY id",
+        )
+        .fetch_all(&pool)
+        .await
+        .unwrap();
+        assert_eq!(
+            rows,
+            vec![
+                (1, Some(1_000), "import: added two channels".into(), 2),
+                (2, None, String::new(), 0),
+                (3, None, String::new(), 0),
+            ]
+        );
     }
 
     #[test]

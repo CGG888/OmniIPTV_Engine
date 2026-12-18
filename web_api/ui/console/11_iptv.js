@@ -169,9 +169,15 @@
     items.forEach(function (it, idx) {
       var status = it.last_fetch_ok == null
         ? "未抓取"
-        : (it.last_fetch_ok ? "上次成功" : "上次失败");
-      var detail = " · " + fmtTime(it.last_fetch_at_ms);
+        : (it.last_fetch_ok ? "最近抓取成功" : "最近抓取失败");
+      var detail = " · 最近尝试 " + fmtTime(it.last_fetch_at_ms);
       if (it.last_fetch_channels) detail += " · " + it.last_fetch_channels + " 个频道";
+      if (it.last_success_at_ms != null) {
+        detail += " · 上次成功应用 " + fmtTime(it.last_success_at_ms) +
+          " · " + (it.last_success_channels || 0) + " 个频道";
+      } else {
+        detail += " · 尚无成功应用记录";
+      }
       if (it.fcc_server) detail += " · FCC " + esc(it.fcc_server);
       if (it.region) detail += " · 地区 " + esc(it.region);
       if (it.last_fetch_error) detail += " · " + esc(it.last_fetch_error);
