@@ -3802,22 +3802,41 @@ pub(crate) async fn run_m3u_import(
         } else if supplement_import {
             // A supplement fills gaps but never renames the operator channel,
             // replaces its icon/EPG identity, or steals its default source.
+            // Explicit locks protect even an intentionally empty field from
+            // being filled by a later regional supplement.
+            let lock_raw: String = sqlx::query_scalar(
+                "SELECT COALESCE(meta_locks, '[]') FROM logical_channels WHERE number = ?",
+            )
+            .bind(number)
+            .fetch_optional(&mut *tx)
+            .await
+            .map_err(|e| format!("Failed to read metadata locks for '{}': {}", name, e))?
+            .unwrap_or_else(|| "[]".to_string());
+            let locks = decode_meta_locks(&lock_raw);
+            let lock_name = locks.iter().any(|field| field == "name");
+            let lock_group = locks.iter().any(|field| field == "group");
+            let lock_logo = locks.iter().any(|field| field == "logo");
+            let lock_epg = locks.iter().any(|field| field == "tvg_id");
             sqlx::query(
                 r#"UPDATE logical_channels SET
-                   name = CASE WHEN name IS NULL OR trim(name) = '' THEN ? ELSE name END,
-                   epg_channel_id = CASE WHEN epg_channel_id IS NULL OR trim(epg_channel_id) = '' THEN ? ELSE epg_channel_id END,
+                   name = CASE WHEN ? OR (name IS NOT NULL AND trim(name) != '') THEN name ELSE ? END,
+                   epg_channel_id = CASE WHEN ? OR (epg_channel_id IS NOT NULL AND trim(epg_channel_id) != '') THEN epg_channel_id ELSE ? END,
                    sources = ?, active_source = ?,
-                   group_name = CASE WHEN group_name IS NULL OR trim(group_name) = '' THEN ? ELSE group_name END,
-                   logo = CASE WHEN logo IS NULL OR trim(logo) = '' THEN ? ELSE logo END,
+                   group_name = CASE WHEN ? OR (group_name IS NOT NULL AND trim(group_name) != '') THEN group_name ELSE ? END,
+                   logo = CASE WHEN ? OR (logo IS NOT NULL AND trim(logo) != '') THEN logo ELSE ? END,
                    import_key = CASE WHEN import_key IS NULL OR trim(import_key) = '' THEN ? ELSE import_key END,
                    fcc_server = ?
                    WHERE number = ?"#,
             )
+            .bind(lock_name)
             .bind(&name)
+            .bind(lock_epg)
             .bind(epg)
             .bind(&sources_json)
             .bind(active_source)
+            .bind(lock_group)
             .bind(group)
+            .bind(lock_logo)
             .bind(logo)
             .bind(Some(key))
             .bind(&fcc)
@@ -7234,6 +7253,134 @@ mod source_rewrite_identity_tests {
         assert_eq!(row.2.as_deref(), Some("http://custom/logo.png"));
         assert_eq!(row.3.as_deref(), Some("custom.epg"));
         assert_eq!(row.4, "[\"logo\",\"tvg_id\"]");
+
+        drop(state);
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[tokio::test]
+    async fn supplement_respects_metadata_locks_even_when_fields_are_empty() {
+        use axum::response::IntoResponse;
+        use omni_core_logic::settings::Settings;
+
+        let path = std::env::temp_dir().join(format!(
+            "omni-supplement-meta-locks-{}-{}.db",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let cfg = omni_core_logic::database::DatabaseConfig::sqlite(path.to_str().unwrap());
+        let pool = omni_core_logic::database::create_pool(&cfg).await.unwrap();
+        omni_core_logic::database::run_migrations(&pool).await.unwrap();
+        let state = Arc::new(
+            AppState::new(
+                pool,
+                Arc::new(Settings::default()),
+                "127.0.0.1:0".into(),
+                Arc::new(omni_core_network::ChannelRegistry::new(
+                    omni_core_network::ChannelCfg::new(None, 0, 0, 0),
+                )),
+                Arc::new(omni_core_network::SourcePolicy::new()),
+                crate::log_filter::DynLevelFilter::new("error"),
+                String::new(),
+            )
+            .await,
+        );
+        let official = interface_import_scope(7, "HZ");
+        run_m3u_import(
+            &state,
+            parse_m3u(concat!(
+                "#EXTM3U\n",
+                "#EXTINF:-1 tvg-name=\"惠州综合\" tvg-logo=\"http://official/hz.png\" group-title=\"官方组\",惠州综合\n",
+                "rtp://239.1.1.1:5140\n"
+            ))
+            .unwrap(),
+            Some("iptv-7"),
+            true,
+            true,
+            Some(&official),
+        )
+        .await
+        .unwrap();
+        let id: i64 = sqlx::query_scalar("SELECT number FROM logical_channels WHERE name = '惠州综合'")
+            .fetch_one(&state.db)
+            .await
+            .unwrap();
+        // The user deliberately cleared optional fields and locked them. An
+        // explicit lock must protect the empty value just like a custom value.
+        sqlx::query(
+            "UPDATE logical_channels SET group_name = NULL, logo = NULL, epg_channel_id = NULL, meta_locks = '[\"group\",\"logo\",\"tvg_id\"]' WHERE number = ?",
+        )
+        .bind(id)
+        .execute(&state.db)
+        .await
+        .unwrap();
+        let supplement = manual_import_scope(Some("supplement"), Some("hz-list"), Some("hz"))
+            .unwrap()
+            .unwrap();
+        let playlist = concat!(
+            "#EXTM3U\n",
+            "#EXTINF:-1 tvg-id=\"1001\" tvg-logo=\"http://supp/logo.png\" group-title=\"补全组\",惠州综合高清\n",
+            "rtp://239.9.1.1:5140\n"
+        );
+        run_m3u_import(
+            &state,
+            parse_m3u(playlist).unwrap(),
+            Some("hz-list"),
+            true,
+            true,
+            Some(&supplement),
+        )
+        .await
+        .unwrap();
+        let row: (String, Option<String>, Option<String>, Option<String>, String, String) = sqlx::query_as(
+            "SELECT name, group_name, logo, epg_channel_id, meta_locks, sources FROM logical_channels WHERE number = ?",
+        )
+        .bind(id)
+        .fetch_one(&state.db)
+        .await
+        .unwrap();
+        assert_eq!(row.0, "惠州综合", "the official name was non-empty and stays");
+        assert_eq!(row.1, None, "a locked empty group is not filled by a supplement");
+        assert_eq!(row.2, None, "a locked empty logo is not filled by a supplement");
+        assert_eq!(row.3, None, "a locked empty EPG id is not filled by a supplement");
+        let sources: Vec<Value> = serde_json::from_str(&row.5).unwrap();
+        assert_eq!(sources.len(), 2, "the supplement still contributes its stream");
+        assert_eq!(sources[1]["role"], "supplement");
+        assert_eq!(sources[1]["url"], "rtp://239.9.1.1:5140");
+
+        let response = update_channel_meta(
+            State(state.clone()),
+            Path(id as u32),
+            Json(json!({ "unlock_meta": ["group", "logo", "tvg_id"] })),
+        )
+        .await
+        .into_response();
+        assert_eq!(response.status(), StatusCode::OK);
+        run_m3u_import(
+            &state,
+            parse_m3u(playlist).unwrap(),
+            Some("hz-list"),
+            true,
+            true,
+            Some(&supplement),
+        )
+        .await
+        .unwrap();
+        let row: (String, Option<String>, Option<String>, Option<String>, String) = sqlx::query_as(
+            "SELECT name, group_name, logo, epg_channel_id, meta_locks FROM logical_channels WHERE number = ?",
+        )
+        .bind(id)
+        .fetch_one(&state.db)
+        .await
+        .unwrap();
+        assert_eq!(row.0, "惠州综合");
+        assert_eq!(row.1.as_deref(), Some("补全组"), "released empty fields can be filled");
+        assert_eq!(row.2.as_deref(), Some("http://supp/logo.png"));
+        assert_eq!(row.3.as_deref(), Some("惠州综合"), "a supplement still uses its canonical EPG identity");
+        assert_eq!(row.4, "[]");
 
         drop(state);
         let _ = std::fs::remove_file(path);
