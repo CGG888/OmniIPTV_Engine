@@ -3001,18 +3001,22 @@ fn supplement_row_matches(
         .any(|alias| incoming_aliases.contains(&alias))
 }
 
-/// A row already carrying sources from another region must not receive this
-/// region's supplement just because a generic local name happens to match.
-/// Untagged/global rows remain eligible so pre-regional libraries still merge.
+/// A row already carrying sources for another account service region must not
+/// receive this account's supplement just because a generic local name happens
+/// to match. Compare the effective service region, not the lineup's origin;
+/// rows with only untagged/global sources remain eligible for legacy merge.
 fn supplement_row_region_compatible(sources_json: &str, region: &str) -> bool {
     let Ok(sources) = serde_json::from_str::<Vec<Value>>(sources_json) else {
         return false;
     };
     let regions: HashSet<String> = sources
         .iter()
-        .filter_map(|source| source.get("region").and_then(Value::as_str))
-        .map(|value| value.trim().to_ascii_uppercase())
-        .filter(|value| !value.is_empty())
+        .filter_map(|source| {
+            let service = source.get("service_region").and_then(Value::as_str).unwrap_or("").trim();
+            let origin = source.get("region").and_then(Value::as_str).unwrap_or("").trim();
+            let effective = if service.is_empty() { origin } else { service };
+            (!effective.is_empty()).then(|| effective.to_ascii_uppercase())
+        })
         .collect();
     regions.is_empty() || regions.iter().any(|value| value == region)
 }
@@ -3042,14 +3046,17 @@ pub(crate) struct ImportScope {
     pub role: String,
     pub owner: String,
     pub region: String,
+    pub service_region: String,
 }
 
 impl ImportScope {
     pub(crate) fn normalized(role: &str, owner: &str, region: &str) -> Self {
+        let region = region.trim().to_ascii_uppercase();
         Self {
             role: role.trim().to_ascii_lowercase(),
             owner: owner.trim().to_ascii_lowercase(),
-            region: region.trim().to_ascii_uppercase(),
+            service_region: region.clone(),
+            region,
         }
     }
 }
@@ -3066,12 +3073,28 @@ pub(crate) fn interface_import_scope_for_role(
     role: &str,
     region: &str,
 ) -> ImportScope {
+    interface_import_scope_for_service(interface_id, role, region, "")
+}
+
+/// Like [`interface_import_scope_for_role`], with the account's service region
+/// recorded separately from the captured lineup's origin region.
+pub(crate) fn interface_import_scope_for_service(
+    interface_id: i64,
+    role: &str,
+    region: &str,
+    service_region: &str,
+) -> ImportScope {
     let role = if role.eq_ignore_ascii_case("supplement") {
         "supplement"
     } else {
         "official"
     };
-    ImportScope::normalized(role, &format!("interface:{}", interface_id), region)
+    let mut scope = ImportScope::normalized(role, &format!("interface:{}", interface_id), region);
+    let service_region = service_region.trim().to_ascii_uppercase();
+    if !service_region.is_empty() {
+        scope.service_region = service_region;
+    }
+    scope
 }
 
 /// Opt-in scope for a manual region supplement. Plain imports remain untagged;
@@ -3148,7 +3171,12 @@ fn source_json(id: u32, name: String, url: &str, priority: u32, domain: &str, me
         obj["domain"] = json!(d);
     }
     if let Some(scope) = scope {
-        for (key, value) in [("role", &scope.role), ("owner", &scope.owner), ("region", &scope.region)] {
+        for (key, value) in [
+            ("role", &scope.role),
+            ("owner", &scope.owner),
+            ("region", &scope.region),
+            ("service_region", &scope.service_region),
+        ] {
             if !value.is_empty() {
                 obj[key] = json!(value);
             }
@@ -3493,7 +3521,7 @@ pub(crate) async fn run_m3u_import(
             .iter()
             .filter(|(_, name, epg, import_key, sources, _)| {
                 if supplement_import {
-                    let region = scope.map(|s| s.region.as_str()).unwrap_or("");
+                    let region = scope.map(|s| s.service_region.as_str()).unwrap_or("");
                     return supplement_row_matches(
                         name,
                         epg.as_deref(),
@@ -4512,11 +4540,17 @@ fn rewritten_source_scope(
     old: Option<&omni_core_logic::channel_manager::ChannelSource>,
 ) -> Option<ImportScope> {
     match old {
-        Some(s) if !s.role.is_empty() || !s.owner.is_empty() || !s.region.is_empty() => {
+        Some(s)
+            if !s.role.is_empty()
+                || !s.owner.is_empty()
+                || !s.region.is_empty()
+                || !s.service_region.is_empty() =>
+        {
             Some(ImportScope {
                 role: s.role.clone(),
                 owner: s.owner.clone(),
                 region: s.region.clone(),
+                service_region: s.service_region.clone(),
             })
         }
         Some(_) => None,
@@ -4524,6 +4558,7 @@ fn rewritten_source_scope(
             role: "manual".into(),
             owner: "manual".into(),
             region: String::new(),
+            service_region: String::new(),
         }),
     }
 }
@@ -4943,6 +4978,7 @@ pub async fn update_channel_meta(
                     source.role = scope.role;
                     source.owner = scope.owner;
                     source.region = scope.region;
+                    source.service_region = scope.service_region;
                 }
                 source
             })
@@ -6747,7 +6783,7 @@ mod import_scope_tests {
             )
             .await,
         );
-        let official = interface_import_scope(7, "HZ");
+        let official = interface_import_scope_for_service(7, "official", "DG", "DG");
         let playlist = concat!(
             "#EXTM3U\n",
             "#EXTINF:-1 tvg-id=\"cctv1\" tvg-name=\"CCTV1\",CCTV1\n",
@@ -6765,7 +6801,7 @@ mod import_scope_tests {
         )
         .await
         .unwrap();
-        let supplement = manual_import_scope(Some("supplement"), Some("hz-list"), Some("hz"))
+        let supplement = manual_import_scope(Some("supplement"), Some("dg-list"), Some("dg"))
             .unwrap()
             .unwrap();
         run_m3u_import(
@@ -6786,7 +6822,8 @@ mod import_scope_tests {
         // The same interface id in the supplement role owns a separate source
         // on the same channel. It must survive an official release, and its own
         // release must leave the foreign manual source untouched.
-        let own_supplement = interface_import_scope_for_role(7, "supplement", "HZ");
+        let own_supplement =
+            interface_import_scope_for_service(7, "supplement", "GZ", "DG");
         run_m3u_import(
             &state,
             parse_m3u(concat!(
@@ -6811,10 +6848,19 @@ mod import_scope_tests {
         let shared: Vec<Value> = serde_json::from_str(&rows[0].1).unwrap();
         assert_eq!(shared.len(), 3);
         assert_eq!(shared[0]["owner"], "interface:7");
-        let supplement_id = shared[1]["id"].as_u64().unwrap() as i64;
+        assert_eq!(shared[0]["region"], "DG");
+        assert_eq!(shared[0]["service_region"], "DG");
+        assert_eq!(shared[1]["region"], "DG");
+        assert_eq!(shared[1]["service_region"], "DG");
         let own_supplement_id = shared[2]["id"].as_u64().unwrap() as i64;
+        let supplement_id = shared[1]["id"].as_u64().unwrap() as i64;
         assert_eq!(shared[2]["role"], "supplement");
         assert_eq!(shared[2]["owner"], "interface:7");
+        assert_eq!(shared[2]["region"], "GZ");
+        assert_eq!(
+            shared[2]["service_region"], "DG",
+            "a regional supplement records its origin separately from the account's service region"
+        );
         sqlx::query(
             "INSERT INTO channel_source_status (channel_id, source_index, ok, err, at_ms, data_state, data_at_ms) VALUES (?, 0, 0, 'old failure', 10, 'healthy', 20)",
         )
@@ -7064,6 +7110,11 @@ mod import_scope_tests {
         assert_eq!(value["role"], "official");
         assert_eq!(value["owner"], "interface:one");
         assert_eq!(value["region"], "SZ");
+        assert_eq!(value["service_region"], "SZ");
+        let account = interface_import_scope_for_service(9, "official", "gz", "dg");
+        let value = source_json(1, "source".into(), "rtp://239.1.1.2:5140", 1, "IPTV-One", None, Some(&account));
+        assert_eq!(value["region"], "GZ");
+        assert_eq!(value["service_region"], "DG");
         let mut list = vec![json!({"role": "manual"}), json!({"role": "supplement"}), value];
         list.sort_by_key(|v| source_role_rank(v));
         assert_eq!(source_role_rank(&list[0]), 0);
@@ -7076,6 +7127,7 @@ mod import_scope_tests {
         assert!(manual_import_scope(None, Some("iptv"), None).unwrap().is_none());
         let s = manual_import_scope(Some("supplement"), Some("sz-list"), Some("hz")).unwrap().unwrap();
         assert_eq!((s.role.as_str(), s.owner.as_str(), s.region.as_str()), ("supplement", "manual:sz-list", "HZ"));
+        assert_eq!(s.service_region, "HZ", "manual supplements default to their own origin region");
         assert_eq!(manual_import_scope(None, None, Some("sz")).unwrap().unwrap().owner, "manual:default");
         assert!(manual_import_scope(Some("official"), Some("iptv"), Some("hz")).is_err());
         assert!(manual_import_scope(Some("supplement"), None, None).is_err());
@@ -7198,11 +7250,17 @@ mod source_rewrite_identity_tests {
     #[test]
     fn editorial_rewrite_preserves_provenance_and_labels_only_new_entries_manual() {
         let official = source(1, "rtp://239.1.1.1:5140", "official", "interface:iptv-1", "HZ");
+        let mut official = official;
+        official.service_region = "DG".into();
         let scope = rewritten_source_scope(Some(&official)).unwrap();
         assert_eq!(
             (scope.role.as_str(), scope.owner.as_str(), scope.region.as_str()),
             ("official", "interface:iptv-1", "HZ")
         );
+        assert_eq!(scope.service_region, "DG");
+        let mut legacy_region = ChannelSource::new(3, "legacy-region".into(), "rtp://239.1.1.3:5140".into(), 3);
+        legacy_region.service_region = "DG".into();
+        assert_eq!(rewritten_source_scope(Some(&legacy_region)).unwrap().service_region, "DG");
 
         let legacy = ChannelSource::new(2, "legacy".into(), "rtp://239.1.1.2:5140".into(), 2);
         assert!(

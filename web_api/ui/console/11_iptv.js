@@ -59,6 +59,7 @@
       enabled: !!el("iptvEnabled").checked,
       import_domain: blank(el("iptvDomain").value),
       region: blank(el("iptvRegion").value),
+      service_region: blank(el("iptvServiceRegion").value),
       role: el("iptvRole").value,
       tvg_id_field: el("iptvTvgField").value,
       group_rule: el("iptvGroupRule").value,
@@ -92,7 +93,7 @@
     var region = el("iptvRegion");
     if (region) {
       region.required = supplement;
-      region.placeholder = supplement ? "地区码（补全必填，如 HZ）" : "地区码（可空 = 全局）";
+      region.placeholder = supplement ? "来源地区（补全必填，如 GZ/HZ）" : "来源地区（可空 = 全局）";
     }
     var replace = el("iptvReplace");
     if (replace) {
@@ -128,6 +129,7 @@
     el("iptvEnabled").checked = it.enabled !== false;
     el("iptvDomain").value = it.import_domain || "";
     el("iptvRegion").value = it.region || "";
+    if (el("iptvServiceRegion")) el("iptvServiceRegion").value = it.service_region || "";
     el("iptvRole").value = it.role === "supplement" ? "supplement" : "official";
     el("iptvTvgField").value = it.tvg_id_field || "auto";
     el("iptvGroupRule").value = it.group_rule || "auto";
@@ -196,7 +198,8 @@
         detail += " · 尚无成功应用记录";
       }
       if (it.fcc_server) detail += " · FCC " + esc(it.fcc_server);
-      if (it.region) detail += " · 地区 " + esc(it.region);
+      var serviceRegion = it.service_region || it.region || "全局";
+      detail += " · 来源地区 " + esc(it.region || "全局") + " · 服务地区 " + esc(serviceRegion);
       if (it.last_fetch_error) detail += " · " + esc(it.last_fetch_error);
       else if (it.last_fetch_summary) detail += " · " + esc(it.last_fetch_summary);
       var cadence = it.interval_min

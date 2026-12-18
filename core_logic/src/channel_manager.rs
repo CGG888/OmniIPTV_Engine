@@ -43,9 +43,16 @@ pub struct ChannelSource {
     /// Stable identity of the importer/interface snapshot that owns the source.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub owner: String,
-    /// Effective region code, if the source is region-scoped.
+    /// Origin region of this source's playlist/lineup, if known. Kept for
+    /// provenance; selection falls back to it only when `service_region` is
+    /// empty on legacy rows.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub region: String,
+    /// Service region of the account that supplied this source (empty = global).
+    /// Supplement matching and playlist exports use it; legacy rows fall back
+    /// to `region`.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub service_region: String,
     /// Catch-up (回看) capability of **this source**, from the playlist's
     /// `catchup=` attribute (`default` / `append` / `shift`). It lives on the
     /// source, not on the channel, because only unicast (HTTP/RTSP) sources can
@@ -84,6 +91,7 @@ impl ChannelSource {
             role: String::new(),
             owner: String::new(),
             region: String::new(),
+            service_region: String::new(),
             catchup: None,
             catchup_source: None,
             catchup_days: None,

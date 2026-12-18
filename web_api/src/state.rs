@@ -579,6 +579,7 @@ fn parse_sources_from_json(json: &str) -> Vec<ChannelSource> {
                 role: v.get("role").and_then(|x| x.as_str()).unwrap_or_default().to_string(),
                 owner: v.get("owner").and_then(|x| x.as_str()).unwrap_or_default().to_string(),
                 region: v.get("region").and_then(|x| x.as_str()).unwrap_or_default().to_string(),
+                service_region: v.get("service_region").and_then(|x| x.as_str()).unwrap_or_default().to_string(),
                 catchup,
                 catchup_source,
                 catchup_days,

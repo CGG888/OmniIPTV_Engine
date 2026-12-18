@@ -819,7 +819,7 @@
         <div class="setting" style="border-top:1px solid var(--line)">
           <div>
             <div class="s-name">自动抓取与导入</div>
-            <div class="note">周期 0 = 只手动抓取；导入域用于区分来源（空 = 默认域）；启用 = 参与定时抓取。<b>官方源</b>使用运营商账号或门户页；<b>地方补全源</b>直接抓取指定地区的 M3U，只替换本接口自己的源，不改动官方源，地区必填。</div>
+            <div class="note">周期 0 = 只手动抓取；导入域用于区分来源（空 = 默认域）；启用 = 参与定时抓取。<b>官方源</b>使用运营商账号或门户页；<b>地方补全源</b>直接抓取指定地区的 M3U，只替换本接口自己的源，不改动官方源，来源地区必填。<br><b>来源地区</b>是清单的出产地，用于标识来源与兼容旧数据；<b>服务地区</b>是账号级的补全归属与导出归属，例如东莞账号的广州、惠州补全源都把服务地区填 <code>DG</code>，其来源地区仍分别填 <code>GZ</code>、<code>HZ</code>。服务地区留空跟随来源地区；补全只并入同服务地区或全局频道，渠道导出 <code>/iptv.m3u?region=DG</code>、<code>/iptv.json?region=DG</code> 只按服务地区选择来源（无归属的全局源仍保留）。修改服务地区会撤下该接口的旧来源，保存后需重新抓取并导入。</div>
           </div>
           <div class="row" style="gap:8px;flex-wrap:wrap;align-items:center">
             <select id="iptvRole" title="接口角色：官方源与地方补全源独立归属、独立刷新">
@@ -828,7 +828,8 @@
             </select>
             <label class="note">周期(分) <input type="number" id="iptvInterval" min="0" max="10080" placeholder="0" style="width:90px;"></label>
             <input type="text" id="iptvDomain" spellcheck="false" placeholder="导入域（可空）" style="width:150px;">
-            <input type="text" id="iptvRegion" spellcheck="false" placeholder="地区码（可空 = 全局）" title="官方源可留空保持全局；地方补全源必填，如 HZ/SZ。按地区导出仅显示本地区及全局源。" style="width:170px;">
+            <input type="text" id="iptvRegion" spellcheck="false" placeholder="来源地区（补全必填）" title="来源地区 = 清单的出产地，用于标识来源与兼容旧数据；官方源可留空保持全局，地方补全源必填，如 GZ/HZ。" style="width:190px;">
+            <input type="text" id="iptvServiceRegion" spellcheck="false" placeholder="服务地区（留空跟随来源地区）" title="服务地区 = 账号级的导出归属。东莞账号的广州/惠州补全源也填 DG；/iptv.m3u?region=DG 与 /iptv.json?region=DG 按此选择来源。" style="width:240px;">
             <label class="switch"><input type="checkbox" id="iptvEnabled" checked><span></span></label>
             <span class="note">启用</span>
           </div>

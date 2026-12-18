@@ -90,6 +90,11 @@ pub struct IptvInterface {
     pub fcc_server: String,
     /// Optional region of this interface's lineup (uppercase code, empty = global).
     pub region: String,
+    /// Optional service region of the account (uppercase code). Blank inherits
+    /// `region`; this is what decides which regional playlist exports receive
+    /// the captured sources, regardless of the lineup's origin region.
+    #[serde(default)]
+    pub service_region: String,
     /// `official` (operator portal account) | `supplement` (regional M3U snapshot).
     pub role: String,
     /// Quality label template stamped on every generated URL line.
@@ -151,6 +156,7 @@ impl IptvInterface {
             catchup_template: row.try_get("catchup_template").map_err(|e| e.to_string())?,
             fcc_server: row.try_get("fcc_server").map_err(|e| e.to_string())?,
             region: row.try_get::<String, _>("region").unwrap_or_default(),
+            service_region: row.try_get::<String, _>("service_region").unwrap_or_default(),
             role: {
                 let role = row.try_get::<String, _>("role").unwrap_or_default();
                 if role.eq_ignore_ascii_case("supplement") {
@@ -229,6 +235,7 @@ impl IptvInterface {
             "catchup_template": self.catchup_template,
             "fcc_server": self.fcc_server,
             "region": self.region,
+            "service_region": self.service_region,
             "role": self.role,
             "label_template": self.label_template,
             "fps_hd": self.fps_hd,
@@ -274,6 +281,7 @@ pub struct InterfaceInput {
     pub catchup_template: Option<String>,
     pub fcc_server: Option<String>,
     pub region: Option<String>,
+    pub service_region: Option<String>,
     pub role: Option<String>,
     pub label_template: Option<String>,
     pub fps_hd: Option<i64>,
@@ -306,6 +314,7 @@ struct Draft {
     catchup_template: String,
     fcc_server: String,
     region: String,
+    service_region: String,
     role: String,
     label_template: String,
     fps_hd: i64,
@@ -341,6 +350,12 @@ impl Draft {
             catchup_template: input.catchup_template.clone().unwrap_or_default(),
             fcc_server: input.fcc_server.clone().unwrap_or_default(),
             region: input.region.clone().unwrap_or_default().trim().to_ascii_uppercase(),
+            service_region: input
+                .service_region
+                .clone()
+                .unwrap_or_default()
+                .trim()
+                .to_ascii_uppercase(),
             role: input.role.as_deref().unwrap_or("official").trim().to_ascii_lowercase(),
             label_template: input
                 .label_template
@@ -380,6 +395,7 @@ impl Draft {
             catchup_template: m.catchup_template.clone(),
             fcc_server: m.fcc_server.clone(),
             region: m.region.trim().to_ascii_uppercase(),
+            service_region: m.service_region.trim().to_ascii_uppercase(),
             role: if m.role.eq_ignore_ascii_case("supplement") {
                 "supplement".to_string()
             } else {
@@ -400,6 +416,17 @@ impl Draft {
             eds_url: m.eds_url.clone(),
             bind_interface: m.bind_interface.clone(),
             dns_server: m.dns_server.clone(),
+        }
+    }
+
+    /// Effective service region for exports/imports: explicit account value,
+    /// otherwise inherit the lineup's origin region.
+    fn effective_service_region(&self) -> String {
+        let explicit = self.service_region.trim().to_ascii_uppercase();
+        if explicit.is_empty() {
+            self.region.trim().to_ascii_uppercase()
+        } else {
+            explicit
         }
     }
 
@@ -468,6 +495,14 @@ impl Draft {
         if self.region.chars().count() > 64 || self.region.chars().any(|c| c.is_whitespace() || c.is_control()) {
             return Err("region must be at most 64 non-whitespace characters".into());
         }
+        if self.service_region.chars().count() > 64
+            || self
+                .service_region
+                .chars()
+                .any(|c| c.is_whitespace() || c.is_control())
+        {
+            return Err("service_region must be at most 64 non-whitespace characters".into());
+        }
         if self.role == "supplement" {
             if self.region.is_empty() {
                 return Err("supplement interface requires a region".into());
@@ -533,15 +568,16 @@ async fn get_interface(db: &sqlx::SqlitePool, id: i64) -> Result<IptvInterface, 
 async fn insert_interface(db: &sqlx::SqlitePool, d: &Draft) -> Result<i64, String> {
     let ts = now_ms();
     let region = d.region.trim().to_ascii_uppercase();
+    let service_region = d.service_region.trim().to_ascii_uppercase();
     let res = sqlx::query(
         "INSERT INTO iptv_interfaces
            (name, url, headers, encoding, timeout_secs, interval_min, enabled,
             import_domain, tvg_id_field, group_rule, group_title, logo_template,
-            catchup_template, fcc_server, region, role, label_template, fps_hd, fps_sd,
+            catchup_template, fcc_server, region, service_region, role, label_template, fps_hd, fps_sd,
             replace_sources, auth_mode, account, password, stb_mac,
             eds_url, bind_interface, dns_server, created_at_ms, updated_at_ms,
             last_fetch_error, last_fetch_summary, last_fetch_channels)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '', '', 0)",
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '', '', 0)",
     )
     .bind(d.name.trim())
     .bind(d.url.trim())
@@ -558,6 +594,7 @@ async fn insert_interface(db: &sqlx::SqlitePool, d: &Draft) -> Result<i64, Strin
     .bind(&d.catchup_template)
     .bind(&d.fcc_server)
     .bind(&region)
+    .bind(&service_region)
     .bind(&d.role)
     .bind(&d.label_template)
     .bind(d.fps_hd)
@@ -580,11 +617,12 @@ async fn insert_interface(db: &sqlx::SqlitePool, d: &Draft) -> Result<i64, Strin
 
 async fn update_interface(db: &sqlx::SqlitePool, id: i64, d: &Draft) -> Result<(), String> {
     let region = d.region.trim().to_ascii_uppercase();
+    let service_region = d.service_region.trim().to_ascii_uppercase();
     sqlx::query(
         "UPDATE iptv_interfaces SET
            name = ?, url = ?, headers = ?, encoding = ?, timeout_secs = ?,
            interval_min = ?, import_domain = ?, tvg_id_field = ?, group_rule = ?,
-           group_title = ?, logo_template = ?, catchup_template = ?, fcc_server = ?, region = ?, role = ?,
+           group_title = ?, logo_template = ?, catchup_template = ?, fcc_server = ?, region = ?, service_region = ?, role = ?,
            label_template = ?, fps_hd = ?, fps_sd = ?, replace_sources = ?,
            auth_mode = ?, account = ?, password = ?, stb_mac = ?, eds_url = ?,
            bind_interface = ?, dns_server = ?, updated_at_ms = ?
@@ -604,6 +642,7 @@ async fn update_interface(db: &sqlx::SqlitePool, id: i64, d: &Draft) -> Result<(
     .bind(&d.catchup_template)
     .bind(&d.fcc_server)
     .bind(&region)
+    .bind(&service_region)
     .bind(&d.role)
     .bind(&d.label_template)
     .bind(d.fps_hd)
@@ -1845,13 +1884,19 @@ async fn apply_playlist(
     domain: &str,
     replace: bool,
     region: &str,
+    service_region: &str,
     role: &str,
 ) -> Result<Value, String> {
     let parsed = parse_m3u(m3u)?;
     if parsed.is_empty() {
         return Err("generated playlist has no playable entries".into());
     }
-    let scope = super::handlers::interface_import_scope_for_role(interface_id, role, region);
+    let scope = super::handlers::interface_import_scope_for_service(
+        interface_id,
+        role,
+        region,
+        service_region,
+    );
     super::handlers::run_m3u_import(state, parsed, Some(domain), true, replace, Some(&scope)).await
 }
 
@@ -1952,6 +1997,9 @@ pub async fn update(
     if let Some(v) = input.region.as_ref() {
         merged.region = v.trim().to_ascii_uppercase();
     }
+    if let Some(v) = input.service_region.as_ref() {
+        merged.service_region = v.trim().to_ascii_uppercase();
+    }
     if let Some(v) = input.role.as_ref() {
         merged.role = v.trim().to_ascii_lowercase();
     }
@@ -2010,8 +2058,15 @@ pub async fn update(
     let domain_changed = old_domain.trim().to_ascii_lowercase()
         != effective_domain(&merged, id).trim().to_ascii_lowercase();
     let region_changed = !before.region.trim().eq_ignore_ascii_case(merged.region.trim());
+    let service_region_changed = before.effective_service_region()
+        != merged.effective_service_region();
     let role_changed = !before.role.eq_ignore_ascii_case(&merged.role);
-    if (current.enabled && !enabled_now) || domain_changed || region_changed || role_changed {
+    if (current.enabled && !enabled_now)
+        || domain_changed
+        || region_changed
+        || service_region_changed
+        || role_changed
+    {
         if let Err(e) = super::handlers::release_interface_sources_for_role(
             &state,
             id,
@@ -2257,7 +2312,19 @@ pub async fn fetch_one(
         .into_response();
     }
     let domain = effective_domain(&draft, id);
-    match apply_playlist(&state, &cap.m3u, id, &domain, replace, &draft.region, &draft.role).await {
+    let service_region = draft.effective_service_region();
+    match apply_playlist(
+        &state,
+        &cap.m3u,
+        id,
+        &domain,
+        replace,
+        &draft.region,
+        &service_region,
+        &draft.role,
+    )
+    .await
+    {
         Ok(import_result) => {
             let summary = truncate(&format!("import: {}", import_result), 2000);
             let _ = update_fetch_result(
@@ -2353,6 +2420,7 @@ async fn run_due(state: &Arc<AppState>) -> Result<(), String> {
             }
         };
         let domain = effective_domain(&draft, item.id);
+        let service_region = draft.effective_service_region();
         let _ = persist_detected_fcc(&state.db, item.id, &cap.fcc_server, cap.fcc_source).await;
         match apply_playlist(
             state,
@@ -2361,6 +2429,7 @@ async fn run_due(state: &Arc<AppState>) -> Result<(), String> {
             &domain,
             draft.replace_sources,
             &draft.region,
+            &service_region,
             &draft.role,
         )
         .await
@@ -2422,6 +2491,7 @@ mod tests {
             catchup_template: String::new(),
             fcc_server: String::new(),
             region: String::new(),
+            service_region: String::new(),
             role: "official".into(),
             auth_mode: "simple".into(),
             account: String::new(),
@@ -2449,19 +2519,155 @@ mod tests {
         omni_core_logic::database::run_migrations(&pool).await.unwrap();
         let mut d = draft();
         d.region = "hz".into();
+        d.service_region = "dg".into();
         let id = insert_interface(&pool, &d).await.unwrap();
         let stored = get_interface(&pool, id).await.unwrap();
         assert_eq!(stored.region, "HZ");
+        assert_eq!(stored.service_region, "DG");
         assert_eq!(stored.role, "official");
         assert_eq!(stored.to_json()["region"], "HZ");
+        assert_eq!(stored.to_json()["service_region"], "DG");
         assert_eq!(stored.to_json()["role"], "official");
         d.role = "supplement".into();
         d.region = "sz".into();
+        d.service_region = String::new();
         update_interface(&pool, id, &d).await.unwrap();
         let stored = get_interface(&pool, id).await.unwrap();
         assert_eq!(stored.region, "SZ");
+        assert_eq!(stored.service_region, "");
+        assert_eq!(stored.to_json()["service_region"], "");
+        assert_eq!(Draft::from_model(&stored).effective_service_region(), "SZ");
         assert_eq!(stored.role, "supplement");
         pool.close().await;
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[tokio::test]
+    async fn changing_service_region_releases_account_sources() {
+        use omni_core_logic::settings::Settings;
+
+        let path = std::env::temp_dir().join(format!(
+            "omni-service-region-{}-{}.db",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let cfg = omni_core_logic::database::DatabaseConfig::sqlite(path.to_str().unwrap());
+        let pool = omni_core_logic::database::create_pool(&cfg).await.unwrap();
+        omni_core_logic::database::run_migrations(&pool).await.unwrap();
+        let state = Arc::new(
+            AppState::new(
+                pool,
+                Arc::new(Settings::default()),
+                "127.0.0.1:0".into(),
+                Arc::new(omni_core_network::ChannelRegistry::new(
+                    omni_core_network::ChannelCfg::new(None, 0, 0, 0),
+                )),
+                Arc::new(omni_core_network::SourcePolicy::new()),
+                crate::log_filter::DynLevelFilter::new("error"),
+                String::new(),
+            )
+            .await,
+        );
+        let mut account = draft();
+        account.role = "supplement".into();
+        account.region = "hz".into();
+        account.service_region = "dg".into();
+        let id = insert_interface(&state.db, &account).await.unwrap();
+        let playlist =
+            "#EXTM3U\n#EXTINF:-1 tvg-id=\"cctv1\" tvg-name=\"CCTV1\",CCTV1\nrtp://239.1.1.1:5140\n";
+        apply_playlist(
+            &state,
+            playlist,
+            id,
+            &effective_domain(&account, id),
+            true,
+            &account.region,
+            &account.effective_service_region(),
+            &account.role,
+        )
+        .await
+        .unwrap();
+        let sources: Vec<(String,)> = sqlx::query_as("SELECT sources FROM logical_channels")
+            .fetch_all(&state.db)
+            .await
+            .unwrap();
+        let saved: Value = serde_json::from_str(&sources[0].0).unwrap();
+        assert_eq!(saved[0]["owner"], format!("interface:{id}"));
+        assert_eq!(saved[0]["region"], "HZ");
+        assert_eq!(saved[0]["service_region"], "DG");
+
+        let response = update(
+            State(state.clone()),
+            Path(id),
+            Json(InterfaceInput {
+                service_region: Some("fs".into()),
+                ..InterfaceInput::default()
+            }),
+        )
+        .await
+        .into_response();
+        assert_eq!(response.status(), StatusCode::OK);
+        let stored = get_interface(&state.db, id).await.unwrap();
+        assert_eq!(stored.service_region, "FS");
+        assert_eq!(stored.region, "HZ");
+        let remaining: Vec<(String,)> = sqlx::query_as("SELECT sources FROM logical_channels")
+            .fetch_all(&state.db)
+            .await
+            .unwrap();
+        assert!(
+            remaining.iter().all(|(json,)| serde_json::from_str::<Vec<Value>>(json).unwrap().is_empty()),
+            "changing the account's exports retracts its old sources until the next import"
+        );
+
+        let updated = Draft::from_model(&stored);
+        apply_playlist(
+            &state,
+            playlist,
+            id,
+            &effective_domain(&updated, id),
+            true,
+            &updated.region,
+            &updated.effective_service_region(),
+            &updated.role,
+        )
+        .await
+        .unwrap();
+        let sources: Vec<(String,)> = sqlx::query_as("SELECT sources FROM logical_channels")
+            .fetch_all(&state.db)
+            .await
+            .unwrap();
+        let saved: Value = serde_json::from_str(&sources[0].0).unwrap();
+        assert_eq!(saved[0]["region"], "HZ");
+        assert_eq!(saved[0]["service_region"], "FS");
+
+        let response = update(
+            State(state.clone()),
+            Path(id),
+            Json(InterfaceInput {
+                name: Some("renamed".into()),
+                ..InterfaceInput::default()
+            }),
+        )
+        .await
+        .into_response();
+        assert_eq!(response.status(), StatusCode::OK);
+        let stored = get_interface(&state.db, id).await.unwrap();
+        assert_eq!(stored.service_region, "FS");
+        assert_eq!(stored.name, "renamed");
+        let sources: Vec<(String,)> = sqlx::query_as("SELECT sources FROM logical_channels")
+            .fetch_all(&state.db)
+            .await
+            .unwrap();
+        assert_eq!(
+            serde_json::from_str::<Vec<Value>>(&sources[0].0).unwrap().len(),
+            1,
+            "an unrelated PATCH keeps the account's imported sources"
+        );
+
+        state.db.close().await;
         let _ = std::fs::remove_file(path);
     }
 
@@ -2473,6 +2679,7 @@ mod tests {
         let input: InterfaceInput = serde_json::from_value(json!({
             "role": " Supplement ",
             "region": "hz",
+            "service_region": "dg",
             "url": "http://lists.example/huizhou.m3u",
             "auth_mode": "simple",
             "replace_sources": true
@@ -2481,7 +2688,18 @@ mod tests {
         let draft = Draft::from_input(&input);
         assert_eq!(draft.role, "supplement");
         assert_eq!(draft.region, "HZ");
+        assert_eq!(draft.service_region, "DG");
+        assert_eq!(draft.effective_service_region(), "DG");
         assert!(draft.validate().is_ok());
+        let mut inherited = draft.clone();
+        inherited.service_region.clear();
+        assert_eq!(inherited.effective_service_region(), "HZ");
+        let mut bad_service_region = draft.clone();
+        bad_service_region.service_region = "bad region".into();
+        assert!(bad_service_region
+            .validate()
+            .unwrap_err()
+            .contains("service_region"));
 
         let mut eds = draft.clone();
         eds.auth_mode = "eds".into();

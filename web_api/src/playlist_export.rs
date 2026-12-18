@@ -214,8 +214,10 @@ fn sort_channels(channels: &mut [OutChannel]) {
 
 /// Select the sources effective for one optional region.
 ///
-/// Untagged sources are legacy/global and remain visible everywhere. Tagged
-/// sources are visible only in their own region. When the stored active source
+/// Untagged sources are legacy/global and remain visible everywhere. Scoped
+/// sources are selected by the service region of the account that supplied
+/// them, not by the playlist's origin region; rows stored before service
+/// regions existed fall back to `region`. When the stored active source
 /// is unavailable for the requested region, the first surviving source (the
 /// official one, given importer ordering) becomes active; another region's
 /// source is never leaked as a fallback.
@@ -231,8 +233,14 @@ fn playlist_sources(sources_json: &str, active: i64, region: Option<&str>) -> Ve
     let active_id = arr.get(active.max(0) as usize).and_then(|v| v.get("id")).and_then(|v| v.as_u64());
     let mut filtered: Vec<Value> = Vec::new();
     for item in &arr {
-        let src_region = item.get("region").and_then(|v| v.as_str()).unwrap_or("").trim();
-        if src_region.is_empty() || src_region.eq_ignore_ascii_case(region) {
+        let service_region = item
+            .get("service_region")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|v| !v.is_empty())
+            .or_else(|| item.get("region").and_then(|v| v.as_str()).map(str::trim))
+            .unwrap_or("");
+        if service_region.is_empty() || service_region.eq_ignore_ascii_case(region) {
             filtered.push(item.clone());
         }
     }
@@ -254,7 +262,7 @@ fn playlist_sources(sources_json: &str, active: i64, region: Option<&str>) -> Ve
 
 /// Load all logical channels (number order) with at least one source URL.
 /// `region = None` is the unfiltered full export; otherwise only untagged or
-/// matching-region sources are effective.
+/// matching service-region sources are effective.
 async fn load_channels(state: &AppState, region: Option<&str>) -> Vec<OutChannel> {
     // Local hosting is only advertised while the logo pipeline is switched on:
     // with the logo master switch off `/logos/*` returns 404, so playlists fall
@@ -1549,5 +1557,155 @@ mod tests {
         assert_eq!(sz.iter().map(|s| s.url.as_str()).collect::<Vec<_>>(), vec!["rtp://239.1.1.3:5140", "rtp://239.1.1.1:5140"]);
         assert_eq!(playlist_sources(stored, 0, Some("XX")).iter().map(|s| s.url.as_str()).collect::<Vec<_>>(), vec!["rtp://239.1.1.3:5140"]);
         assert_eq!(playlist_sources(stored, 0, None).len(), 3, "unfiltered export remains backward-compatible");
+    }
+
+    #[test]
+    fn playlist_selects_account_service_region_not_lineup_origin() {
+        let stored = r#"[
+            {"id":1,"url":"rtp://239.1.1.1:5140","role":"official","region":"DG","service_region":"DG"},
+            {"id":2,"url":"rtp://239.1.1.2:5140","role":"supplement","region":"GZ","service_region":"DG"},
+            {"id":3,"url":"rtp://239.1.1.3:5140","role":"supplement","region":"HZ","service_region":"DG"},
+            {"id":4,"url":"rtp://239.1.1.4:5140","role":"supplement","region":"FS","service_region":"FS"},
+            {"id":5,"url":"rtp://239.1.1.5:5140","role":"supplement"}
+        ]"#;
+        let dg = playlist_sources(stored, 2, Some(" dg "));
+        assert_eq!(
+            dg.iter().map(|s| s.url.as_str()).collect::<Vec<_>>(),
+            vec![
+                "rtp://239.1.1.1:5140",
+                "rtp://239.1.1.2:5140",
+                "rtp://239.1.1.3:5140",
+                "rtp://239.1.1.5:5140"
+            ],
+            "Dongguan exports include its Guangzhou/Huizhou supplements and global sources"
+        );
+        let gz = playlist_sources(stored, 0, Some("GZ"));
+        assert_eq!(
+            gz.iter().map(|s| s.url.as_str()).collect::<Vec<_>>(),
+            vec!["rtp://239.1.1.5:5140"],
+            "a supplement's origin region does not leak it into that region's export"
+        );
+        let fs = playlist_sources(stored, 1, Some("FS"));
+        assert_eq!(
+            fs.iter().map(|s| s.url.as_str()).collect::<Vec<_>>(),
+            vec!["rtp://239.1.1.4:5140", "rtp://239.1.1.5:5140"]
+        );
+        assert_eq!(playlist_sources(stored, 2, None).len(), 5);
+    }
+
+    #[tokio::test]
+    async fn persisted_interface_sources_are_exported_by_account_service_region() {
+        use super::{load_channels, Value};
+        use crate::handlers::{interface_import_scope_for_service, run_m3u_import};
+        use crate::m3u_exporter::parse_m3u;
+        use crate::state::AppState;
+        use omni_core_logic::settings::Settings;
+        use std::sync::Arc;
+
+        let path = std::env::temp_dir().join(format!(
+            "omni-service-export-{}-{}.db",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let cfg = omni_core_logic::database::DatabaseConfig::sqlite(path.to_str().unwrap());
+        let pool = omni_core_logic::database::create_pool(&cfg).await.unwrap();
+        omni_core_logic::database::run_migrations(&pool).await.unwrap();
+        let state = Arc::new(
+            AppState::new(
+                pool,
+                Arc::new(Settings::default()),
+                "127.0.0.1:0".into(),
+                Arc::new(omni_core_network::ChannelRegistry::new(
+                    omni_core_network::ChannelCfg::new(None, 0, 0, 0),
+                )),
+                Arc::new(omni_core_network::SourcePolicy::new()),
+                crate::log_filter::DynLevelFilter::new("error"),
+                String::new(),
+            )
+            .await,
+        );
+        let accounts = [
+            (101, "supplement", "HZ", "DG", "rtp://239.1.1.1:5140"),
+            (102, "supplement", "GZ", "DG", "rtp://239.1.1.2:5140"),
+            (103, "supplement", "FS", "fs", "rtp://239.1.1.3:5140"),
+            (104, "official", "HZ", "DG", "rtp://239.1.1.4:5140"),
+        ];
+        for (id, role, origin, service, url) in accounts {
+            let scope = interface_import_scope_for_service(id, role, origin, service);
+            let playlist =
+                format!("#EXTM3U\n#EXTINF:-1 tvg-id=\"cctv1\" tvg-name=\"CCTV1\",CCTV1\n{url}\n");
+            run_m3u_import(
+                &state,
+                parse_m3u(&playlist).unwrap(),
+                Some(&format!("service-account-{id}")),
+                true,
+                true,
+                Some(&scope),
+            )
+            .await
+            .unwrap();
+        }
+
+        let rows: Vec<(String,)> = sqlx::query_as("SELECT sources FROM logical_channels")
+            .fetch_all(&state.db)
+            .await
+            .unwrap();
+        assert_eq!(
+            rows.len(),
+            2,
+            "same-service accounts share a channel; a separate-region account stays isolated"
+        );
+        let stored: Vec<Value> = rows
+            .iter()
+            .flat_map(|(sources,)| serde_json::from_str::<Vec<Value>>(sources).unwrap())
+            .collect();
+        assert_eq!(stored.len(), 4);
+        let saved = |url: &str| {
+            stored
+                .iter()
+                .find(|source| source["url"] == url)
+                .unwrap_or_else(|| panic!("missing saved source {url}"))
+        };
+        assert_eq!(saved("rtp://239.1.1.1:5140")["region"], "HZ");
+        assert_eq!(saved("rtp://239.1.1.1:5140")["service_region"], "DG");
+        assert_eq!(saved("rtp://239.1.1.2:5140")["region"], "GZ");
+        assert_eq!(saved("rtp://239.1.1.2:5140")["service_region"], "DG");
+        assert_eq!(saved("rtp://239.1.1.3:5140")["region"], "FS");
+        assert_eq!(saved("rtp://239.1.1.3:5140")["service_region"], "FS");
+        assert_eq!(saved("rtp://239.1.1.4:5140")["region"], "HZ");
+        assert_eq!(saved("rtp://239.1.1.4:5140")["service_region"], "DG");
+
+        let dg = load_channels(&state, Some("DG")).await;
+        assert_eq!(dg.len(), 1);
+        let mut dg_urls: Vec<_> = dg[0].sources.iter().map(|s| s.url.as_str()).collect();
+        dg_urls.sort_unstable();
+        assert_eq!(
+            dg_urls,
+            vec![
+                "rtp://239.1.1.1:5140",
+                "rtp://239.1.1.2:5140",
+                "rtp://239.1.1.4:5140"
+            ],
+            "Dongguan exports both Huizhou/Guangzhou-origin supplements plus its official source"
+        );
+        let fs = load_channels(&state, Some("FS")).await;
+        assert_eq!(fs.len(), 1);
+        assert_eq!(
+            fs[0].sources.iter().map(|s| s.url.as_str()).collect::<Vec<_>>(),
+            vec!["rtp://239.1.1.3:5140"]
+        );
+        assert!(
+            load_channels(&state, Some("HZ")).await.is_empty(),
+            "a lineup origin region must not export sources whose account serves another region"
+        );
+        let all = load_channels(&state, None).await;
+        assert_eq!(all.len(), 2);
+        assert_eq!(all.iter().map(|c| c.sources.len()).sum::<usize>(), 4);
+
+        state.db.close().await;
+        let _ = std::fs::remove_file(path);
     }
 }
