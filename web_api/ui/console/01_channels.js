@@ -158,12 +158,20 @@
       '<span class="logo-letter" style="display:none">' + letter + "</span></span>";
   }
 
+  function setMetaLockBoxes(locks) {
+    var set = Array.isArray(locks) ? locks : [];
+    $("mLockName").checked = set.indexOf("name") >= 0;
+    $("mLockGroup").checked = set.indexOf("group") >= 0;
+    $("mLockLogo").checked = set.indexOf("logo") >= 0;
+    $("mLockTvg").checked = set.indexOf("tvg_id") >= 0;
+  }
   function openMeta(c) {
     editCid = c.id;
     $("mName").value = c.name || "";
     $("mGroup").value = c.group || "";
     $("mLogo").value = c.logo || "";
     $("mTvgId").value = c.tvg_id || "";
+    setMetaLockBoxes(c.meta_locks || []);
     $("mFcc").value = c.fcc_server || "";
     // `0` = the stored value is still being fetched; save must not send an
     // empty fcc_server in that window (it would clear the channel's ?fcc=).
@@ -240,6 +248,9 @@
       .then(function (r) { return r.json(); })
       .then(function (j) {
         if (j && j.success === true) {
+          if (editCid === cid && j.data && Array.isArray(j.data.meta_locks)) {
+            setMetaLockBoxes(j.data.meta_locks);
+          }
           renderEpgAliasList(cid, (j.data && j.data.aliases) || []);
         }
       })
@@ -294,7 +305,13 @@
       logo: $("mLogo").value.trim(),
       tvg_id: $("mTvgId").value.trim(),
       sources: sources,
+      lock_meta: [],
+      unlock_meta: [],
     };
+    [["name", "mLockName"], ["group", "mLockGroup"], ["logo", "mLockLogo"], ["tvg_id", "mLockTvg"]]
+      .forEach(function (pair) {
+        payload[$(pair[1]).checked ? "lock_meta" : "unlock_meta"].push(pair[0]);
+      });
     // Only send the FCC field once the stored value is known (or the user typed
     // one): an early save must not clear a channel's ?fcc= by sending "".
     var fccEl = $("mFcc");
@@ -845,4 +862,3 @@
     if (diag) renderChannels();
   });
   $("pageSel").value = String(pageSize);
-

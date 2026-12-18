@@ -668,6 +668,14 @@ pub async fn run_migrations(pool: &Pool<Sqlite>) -> Result<(), sqlx::Error> {
             .execute(pool)
             .await?;
     }
+    // User-protected channel metadata: a JSON array of canonical field names
+    // (name/group/logo/tvg_id). Unlocked fields keep the historical refresh
+    // semantics; locked fields survive official and manual playlist imports.
+    if !cols.iter().any(|c| c == "meta_locks") {
+        sqlx::query("ALTER TABLE logical_channels ADD COLUMN meta_locks TEXT NOT NULL DEFAULT '[]'")
+            .execute(pool)
+            .await?;
+    }
 
     // Deletes target `number` (see delete_channel / delete_channels_batch);
     // index it so removal is a point lookup instead of a full table scan.

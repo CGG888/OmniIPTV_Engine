@@ -236,6 +236,13 @@
           <input type="text" id="mLogo" style="width:100%">
           <label style="display:block;color:var(--ink-2);font-size:12px;margin:4px 0 2px">tvg-id (留空清除)</label>
           <input type="text" id="mTvgId" style="width:100%">
+          <div class="note" style="margin:6px 0 2px">刷新保护（勾选后官方抓取/重新导入不会覆盖此字段）</div>
+          <div style="display:flex;flex-wrap:wrap;gap:4px 12px;font-size:12px;margin-bottom:4px">
+            <label><input type="checkbox" id="mLockName"> 名称</label>
+            <label><input type="checkbox" id="mLockGroup"> 分组</label>
+            <label><input type="checkbox" id="mLockLogo"> 台标</label>
+            <label><input type="checkbox" id="mLockTvg"> tvg-id</label>
+          </div>
           <label style="display:block;color:var(--ink-2);font-size:12px;margin:4px 0 2px">FCC 服务器 (ip:port，留空关闭；组播源自动带 ?fcc=)</label>
           <input type="text" id="mFcc" spellcheck="false" placeholder="如 183.59.168.166:8027" style="width:100%">
           <label style="display:block;color:var(--ink-2);font-size:12px;margin:6px 0 2px">EPG 别名（provider + key，留空则不修改；manual 覆盖自动）</label>

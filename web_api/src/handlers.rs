@@ -1046,21 +1046,21 @@ pub async fn list_channels(
     // number -> logo_registry status.
     let mut meta_by_number: HashMap<
         i64,
-        (Option<String>, Option<String>, Option<String>, String),
+        (Option<String>, Option<String>, Option<String>, String, String),
     > = HashMap::new();
     let mut logo_status_by_number: HashMap<i64, String> = HashMap::new();
     let mut alias_pks: HashSet<i64> = HashSet::new();
     if include_meta {
-        let rows: Vec<(i64, Option<String>, Option<String>, Option<String>, String)> =
+        let rows: Vec<(i64, Option<String>, Option<String>, Option<String>, String, String)> =
             sqlx::query_as(
-                "SELECT number, group_name, logo, epg_channel_id, COALESCE(fcc_server, '') \
+                "SELECT number, group_name, logo, epg_channel_id, COALESCE(fcc_server, ''), COALESCE(meta_locks, '[]') \
                  FROM logical_channels",
             )
             .fetch_all(&state.db)
             .await
             .unwrap_or_default();
-        for (number, group, logo, tvg, fcc) in rows {
-            meta_by_number.insert(number, (group, logo, tvg, fcc));
+        for (number, group, logo, tvg, fcc, locks) in rows {
+            meta_by_number.insert(number, (group, logo, tvg, fcc, locks));
         }
         let logos: Vec<(i64, String)> =
             sqlx::query_as("SELECT channel_pk, status FROM logo_registry")
@@ -1089,10 +1089,10 @@ pub async fn list_channels(
             map.insert("name".to_string(), json!(c.name));
             map.insert("active_source".to_string(), json!(c.active_source));
             if include_meta {
-                let (group, logo, tvg, fcc) = meta_by_number
+                let (group, logo, tvg, fcc, locks) = meta_by_number
                     .get(&(c.id as i64))
                     .cloned()
-                    .unwrap_or((None, None, None, String::new()));
+                    .unwrap_or((None, None, None, String::new(), "[]".to_string()));
                 let has_epg = (tvg
                     .as_deref()
                     .map(|t| !t.trim().is_empty())
@@ -1107,6 +1107,7 @@ pub async fn list_channels(
                 map.insert("logo".to_string(), json!(logo));
                 map.insert("tvg_id".to_string(), json!(tvg));
                 map.insert("fcc_server".to_string(), json!(fcc));
+                map.insert("meta_locks".to_string(), json!(decode_meta_locks(&locks)));
                 map.insert("logo_status".to_string(), json!(logo_status));
                 map.insert("has_epg".to_string(), json!(has_epg));
             }
@@ -1158,6 +1159,15 @@ pub async fn get_channel(
             .unwrap_or(None)
             .unwrap_or_default();
             body["fcc_server"] = json!(fcc);
+            let locks = sqlx::query_scalar::<_, String>(
+                "SELECT COALESCE(meta_locks, '[]') FROM logical_channels WHERE number = ?",
+            )
+            .bind(num)
+            .fetch_optional(&state.db)
+            .await
+            .unwrap_or(None)
+            .unwrap_or_else(|| "[]".to_string());
+            body["meta_locks"] = json!(decode_meta_locks(&locks));
         }
         if include_meta && state.epg_enabled() {
             let num = channel_id as i64;
@@ -3189,6 +3199,28 @@ impl SourceMeta {
     }
 }
 
+const LOCKABLE_META_FIELDS: [&str; 4] = ["name", "group", "logo", "tvg_id"];
+
+/// Decode the user-protection set. Unknown names and malformed historical
+/// values are ignored rather than making a channel impossible to refresh.
+fn decode_meta_locks(raw: &str) -> Vec<String> {
+    let mut locks: Vec<String> = serde_json::from_str::<Vec<String>>(raw)
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|field| LOCKABLE_META_FIELDS.contains(&field.as_str()))
+        .collect();
+    locks.sort();
+    locks.dedup();
+    locks
+}
+
+fn encode_meta_locks(locks: &[String]) -> String {
+    let mut locks = locks.to_vec();
+    locks.sort();
+    locks.dedup();
+    serde_json::to_string(&locks).unwrap_or_else(|_| "[]".to_string())
+}
+
 /// Shared with `iptv_interface`: both the manual import and a portal capture
 /// converge on this one upsert path.
 pub(crate) async fn run_m3u_import(
@@ -3668,18 +3700,39 @@ pub(crate) async fn run_m3u_import(
             .await
             .map_err(|e| format!("Supplement update failed for '{}': {}", name, e))?;
         } else {
+            let lock_raw: String = sqlx::query_scalar(
+                "SELECT COALESCE(meta_locks, '[]') FROM logical_channels WHERE number = ?",
+            )
+            .bind(number)
+            .fetch_optional(&mut *tx)
+            .await
+            .map_err(|e| format!("Failed to read metadata locks for '{}': {}", name, e))?
+            .unwrap_or_else(|| "[]".to_string());
+            let locks = decode_meta_locks(&lock_raw);
+            let lock_name = locks.iter().any(|field| field == "name");
+            let lock_group = locks.iter().any(|field| field == "group");
+            let lock_logo = locks.iter().any(|field| field == "logo");
+            let lock_epg = locks.iter().any(|field| field == "tvg_id");
             sqlx::query(
                 r#"UPDATE logical_channels SET
-                   name = ?, epg_channel_id = ?, sources = ?, active_source = ?,
-                   group_name = ?, logo = ?, import_key = ?,
+                   name = CASE WHEN ? THEN name ELSE ? END,
+                   epg_channel_id = CASE WHEN ? THEN epg_channel_id ELSE ? END,
+                   sources = ?, active_source = ?,
+                   group_name = CASE WHEN ? THEN group_name ELSE ? END,
+                   logo = CASE WHEN ? THEN logo ELSE ? END,
+                   import_key = ?,
                    fcc_server = CASE WHEN ? <> '' THEN ? ELSE fcc_server END
                    WHERE number = ?"#,
             )
+            .bind(lock_name)
             .bind(&name)
+            .bind(lock_epg)
             .bind(epg)
             .bind(&sources_json)
             .bind(active_source)
+            .bind(lock_group)
             .bind(group)
+            .bind(lock_logo)
             .bind(logo)
             .bind(Some(key))
             .bind(&fcc)
@@ -4330,6 +4383,50 @@ pub async fn update_channel_meta(
         None => None,
     };
 
+    // Metadata protection is explicit: many PATCH callers resend the full
+    // metadata block while only editing sources, so the mere presence of a
+    // field is not consent to lock it. The edit dialog opts in via lock_meta
+    // and can release fields via unlock_meta.
+    let mut lock_change: Option<Vec<String>> = None;
+    if payload.get("lock_meta").is_some() || payload.get("unlock_meta").is_some() {
+        let raw: String =
+            sqlx::query_scalar("SELECT COALESCE(meta_locks, '[]') FROM logical_channels WHERE number = ?")
+                .bind(num)
+                .fetch_optional(&state.db)
+                .await
+                .unwrap_or(None)
+                .unwrap_or_else(|| "[]".to_string());
+        let mut locks = decode_meta_locks(&raw);
+        for (key, add) in [("lock_meta", true), ("unlock_meta", false)] {
+            if let Some(value) = payload.get(key) {
+                let Some(items) = value.as_array() else {
+                    return ApiResponse::<Value>::error_with_status(
+                        StatusCode::BAD_REQUEST,
+                        format!("{} must be an array of field names", key),
+                    )
+                    .into_response();
+                };
+                for item in items {
+                    let Some(field) = item.as_str().filter(|f| LOCKABLE_META_FIELDS.contains(f)) else {
+                        return ApiResponse::<Value>::error_with_status(
+                            StatusCode::BAD_REQUEST,
+                            format!("{} accepts only name, group, logo, tvg_id", key),
+                        )
+                        .into_response();
+                    };
+                    if add {
+                        if !locks.iter().any(|v| v == field) {
+                            locks.push(field.to_string());
+                        }
+                    } else {
+                        locks.retain(|v| v != field);
+                    }
+                }
+            }
+        }
+        lock_change = Some(locks);
+    }
+
     if let Some(name) = payload.get("name").and_then(|v| v.as_str()) {
         let name = name.trim();
         if name.is_empty() {
@@ -4385,6 +4482,14 @@ pub async fn update_channel_meta(
                 ok_meta = false;
             }
         }
+    }
+
+    if let Some(locks) = lock_change {
+        let _ = sqlx::query("UPDATE logical_channels SET meta_locks = ? WHERE number = ?")
+            .bind(encode_meta_locks(&locks))
+            .bind(num)
+            .execute(&state.db)
+            .await;
     }
 
     // EPG alias binding (additive; ignored while the runtime EPG switch is
@@ -6657,5 +6762,121 @@ mod source_rewrite_identity_tests {
             (added.role.as_str(), added.owner.as_str(), added.region.as_str()),
             ("manual", "manual", "")
         );
+    }
+
+    #[tokio::test]
+    async fn metadata_locks_survive_official_refresh_until_explicitly_released() {
+        use axum::response::IntoResponse;
+        use omni_core_logic::settings::Settings;
+
+        let path = std::env::temp_dir().join(format!(
+            "omni-meta-locks-{}-{}.db",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let cfg = omni_core_logic::database::DatabaseConfig::sqlite(path.to_str().unwrap());
+        let pool = omni_core_logic::database::create_pool(&cfg).await.unwrap();
+        omni_core_logic::database::run_migrations(&pool).await.unwrap();
+        let state = Arc::new(
+            AppState::new(
+                pool,
+                Arc::new(Settings::default()),
+                "127.0.0.1:0".into(),
+                Arc::new(omni_core_network::ChannelRegistry::new(
+                    omni_core_network::ChannelCfg::new(None, 0, 0, 0),
+                )),
+                Arc::new(omni_core_network::SourcePolicy::new()),
+                crate::log_filter::DynLevelFilter::new("error"),
+                String::new(),
+            )
+            .await,
+        );
+        let official = interface_import_scope(7, "HZ");
+        let import = |playlist: String| {
+            let state = state.clone();
+            let official = official.clone();
+            async move {
+                run_m3u_import(&state, parse_m3u(&playlist).unwrap(), Some("iptv-7"), true, true, Some(&official))
+                    .await
+                    .unwrap();
+            }
+        };
+        import(concat!(
+            "#EXTM3U\n",
+            "#EXTINF:-1 tvg-id=\"cctv1\" tvg-logo=\"http://official/old.png\" group-title=\"官方组\",官方频道\n",
+            "rtp://239.1.1.1:5140\n"
+        ).to_string()).await;
+        let id: i64 = sqlx::query_scalar("SELECT number FROM logical_channels WHERE name = '官方频道'")
+            .fetch_one(&state.db)
+            .await
+            .unwrap();
+        sqlx::query(
+            "UPDATE logical_channels SET name = '我的频道', group_name = '旧分组', logo = 'http://custom/logo.png', epg_channel_id = 'custom.epg', meta_locks = '[\"logo\",\"name\",\"tvg_id\"]' WHERE number = ?",
+        )
+        .bind(id)
+        .execute(&state.db)
+        .await
+        .unwrap();
+
+        import(concat!(
+            "#EXTM3U\n",
+            "#EXTINF:-1 tvg-id=\"cctv1\" tvg-logo=\"http://official/new.png\" group-title=\"新官方组\",新官方名\n",
+            "rtp://239.1.1.2:5140\n"
+        ).to_string()).await;
+        let row: (String, Option<String>, Option<String>, Option<String>, String, String) = sqlx::query_as(
+            "SELECT name, group_name, logo, epg_channel_id, meta_locks, sources FROM logical_channels WHERE number = ?",
+        )
+        .bind(id)
+        .fetch_one(&state.db)
+        .await
+        .unwrap();
+        assert_eq!(row.0, "我的频道");
+        assert_eq!(row.1.as_deref(), Some("新官方组"), "an unlocked group is still refreshed");
+        assert_eq!(row.2.as_deref(), Some("http://custom/logo.png"));
+        assert_eq!(row.3.as_deref(), Some("custom.epg"));
+        assert_eq!(row.4, "[\"logo\",\"name\",\"tvg_id\"]");
+        let sources: Vec<Value> = serde_json::from_str(&row.5).unwrap();
+        assert_eq!(sources[0]["url"], "rtp://239.1.1.2:5140", "official source transport still refreshes");
+
+        let response = update_channel_meta(
+            State(state.clone()),
+            Path(id as u32),
+            Json(json!({ "unlock_meta": ["name"] })),
+        )
+        .await
+        .into_response();
+        assert_eq!(response.status(), StatusCode::OK);
+
+        import(concat!(
+            "#EXTM3U\n",
+            "#EXTINF:-1 tvg-id=\"cctv1\" tvg-logo=\"http://official/newer.png\" group-title=\"更新官方组\",更新官方名\n",
+            "rtp://239.1.1.3:5140\n"
+        ).to_string()).await;
+        let row: (String, Option<String>, Option<String>, Option<String>, String) = sqlx::query_as(
+            "SELECT name, group_name, logo, epg_channel_id, meta_locks FROM logical_channels WHERE number = ?",
+        )
+        .bind(id)
+        .fetch_one(&state.db)
+        .await
+        .unwrap();
+        assert_eq!(row.0, "更新官方名", "released name follows the official snapshot again");
+        assert_eq!(row.1.as_deref(), Some("更新官方组"));
+        assert_eq!(row.2.as_deref(), Some("http://custom/logo.png"));
+        assert_eq!(row.3.as_deref(), Some("custom.epg"));
+        assert_eq!(row.4, "[\"logo\",\"tvg_id\"]");
+
+        drop(state);
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn metadata_lock_wire_format_accepts_only_known_fields() {
+        assert_eq!(decode_meta_locks("[\"tvg_id\",\"bogus\",\"name\",\"name\"]"), vec!["name", "tvg_id"]);
+        assert!(decode_meta_locks("[42]").is_empty(), "a malformed old value must not block refreshes");
+        assert!(decode_meta_locks("not json").is_empty());
+        assert_eq!(encode_meta_locks(&["tvg_id".into(), "name".into(), "tvg_id".into()]), "[\"name\",\"tvg_id\"]");
     }
 }
