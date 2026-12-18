@@ -62,6 +62,8 @@
         $("fbSwitch").value = fo.switch_cooldown_ms != null ? fo.switch_cooldown_ms : 200;
         $("fbMaxFail").value = fo.circuit_breaker_max_failures != null ? fo.circuit_breaker_max_failures : 3;
         $("fbCoolSec").value = fo.circuit_breaker_cooldown_secs != null ? fo.circuit_breaker_cooldown_secs : 300;
+        $("fbAllowSupplement").checked = !!fo.allow_supplement_failover;
+        $("fbAllowCrossOperator").checked = !!fo.allow_cross_operator_failover;
         $("logLevel").value = (d.logging && d.logging.level) || "info";
         $("setHint").textContent = "设置来自引擎";
         epgCfgFill(d.epg || {});
@@ -151,6 +153,8 @@
     var sw = parseInt($("fbSwitch").value, 10);
     var mf = parseInt($("fbMaxFail").value, 10);
     var cs = parseInt($("fbCoolSec").value, 10);
+    var allowSupplement = !!$("fbAllowSupplement").checked;
+    var allowCrossOperator = !!$("fbAllowCrossOperator").checked;
     if (isNaN(sw) || sw < 100 || sw > 3600000) { alert("切源防抖需在 100–3600000ms"); return; }
     if (isNaN(mf) || mf < 1 || mf > 100) { alert("熔断最大失败次数需在 1–100"); return; }
     if (isNaN(cs) || cs < 1 || cs > 86400) { alert("熔断冷却需在 1–86400 秒"); return; }
@@ -160,7 +164,13 @@
     fetch("/api/settings", {
       method: "PUT",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ failover: { switch_cooldown_ms: sw, circuit_breaker_max_failures: mf, circuit_breaker_cooldown_secs: cs } }),
+      body: JSON.stringify({ failover: {
+        switch_cooldown_ms: sw,
+        circuit_breaker_max_failures: mf,
+        circuit_breaker_cooldown_secs: cs,
+        allow_supplement_failover: allowSupplement,
+        allow_cross_operator_failover: allowCrossOperator,
+      } }),
     })
       .then(function (r) { return r.json(); })
       .then(function (j) {
@@ -169,9 +179,13 @@
         $("fbSwitch").value = fo.switch_cooldown_ms;
         $("fbMaxFail").value = fo.circuit_breaker_max_failures;
         $("fbCoolSec").value = fo.circuit_breaker_cooldown_secs;
+        $("fbAllowSupplement").checked = !!fo.allow_supplement_failover;
+        $("fbAllowCrossOperator").checked = !!fo.allow_cross_operator_failover;
         el.textContent = "已保存（即时生效，含已注册频道；重启后恢复 config.toml 的 [failover] 值）：防抖 " +
           fo.switch_cooldown_ms + "ms · 熔断 " + fo.circuit_breaker_max_failures + " 次 / 冷却 " +
-          fo.circuit_breaker_cooldown_secs + "s";
+          fo.circuit_breaker_cooldown_secs + "s · 补全源回退 " +
+          (fo.allow_supplement_failover ? "允许" : "禁止") + " · 跨运营商接口 " +
+          (fo.allow_cross_operator_failover ? "允许" : "禁止");
       })
       .catch(function (e) { el.className = "result err"; el.textContent = "保存失败：" + e.message; });
   }
@@ -305,4 +319,3 @@
         el.textContent = "保存失败：" + err.message;
       });
   }
-

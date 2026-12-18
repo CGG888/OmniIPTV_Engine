@@ -224,6 +224,86 @@ impl Channel {
             false
         }
     }
+
+    /// Automatic failover with source-ownership guard rails.
+    ///
+    /// Candidates are ranked by role (official, supplement, manual), then by
+    /// their stored order instead of blindly walking array positions. A
+    /// supplement is never entered unless explicitly allowed. Official sources
+    /// from another operator/interface are only eligible with the cross-operator
+    /// opt-in; legacy rows without an owner remain usable as manual backups.
+    /// Recovery *towards* an official source is always allowed.
+    pub fn switch_to_policy_backup(
+        &mut self,
+        allow_supplement_failover: bool,
+        allow_cross_operator_failover: bool,
+    ) -> bool {
+        let Some(active) = self.sources.get(self.active_source) else {
+            return false;
+        };
+        let active_role = source_role(active).to_string();
+        let active_owner = active.owner.trim().to_ascii_lowercase();
+        let mut best: Option<(u8, usize)> = None;
+
+        for (index, candidate) in self.sources.iter().enumerate() {
+            if index == self.active_source || !candidate.is_available() {
+                continue;
+            }
+            let role = source_role(candidate);
+            if role == "supplement" && !allow_supplement_failover {
+                continue;
+            }
+            if role == "official" && active_role == "official" && !allow_cross_operator_failover {
+                let owner = candidate.owner.trim().to_ascii_lowercase();
+                if owner.is_empty() || owner != active_owner {
+                    continue;
+                }
+            }
+            let rank = match role {
+                "official" => 0,
+                _ if role == "supplement" => 1,
+                _ => 2,
+            };
+            if best.map(|(r, _)| rank < r).unwrap_or(true) {
+                best = Some((rank, index));
+            }
+        }
+        let Some((_, index)) = best else {
+            return false;
+        };
+        let to_role = source_role(&self.sources[index]).to_string();
+        let to_owner = self.sources[index].owner.clone();
+        let from_name = self.sources[self.active_source].name.clone();
+        let to_name = self.sources[index].name.clone();
+        if self.switch_to_source(index) {
+            info!(
+                "Channel {} policy failover: '{}' ({}/{}) -> '{}' ({}/{}); allow_supplement={}, allow_cross_operator={}",
+                self.id,
+                from_name,
+                active_role,
+                active_owner,
+                to_name,
+                to_role,
+                to_owner,
+                allow_supplement_failover,
+                allow_cross_operator_failover
+            );
+            true
+        } else {
+            false
+        }
+    }
+}
+
+fn source_role(source: &ChannelSource) -> &'static str {
+    let role = source.role.trim();
+    if role.eq_ignore_ascii_case("official") {
+        "official"
+    } else if role.eq_ignore_ascii_case("supplement") {
+        "supplement"
+    } else {
+        "manual"
+    }
 }
 
 /// Circuit breaker state
@@ -333,6 +413,16 @@ pub struct FailoverConfig {
     pub circuit_breaker_max_failures: u32,
     /// Circuit breaker cooldown (seconds)
     pub circuit_breaker_cooldown_secs: u64,
+    /// Let the no-data watchdog fall back from an official source to a
+    /// `supplement` source. Defaults to false: a regional list is a gap filler,
+    /// not an operator-equivalent replacement for the official stream.
+    #[serde(default)]
+    pub allow_supplement_failover: bool,
+    /// Let automatic failover move between official sources owned by different
+    /// operators/interfaces. Defaults to false so distinct operator profiles
+    /// are never silently mixed; an explicit console switch is still allowed.
+    #[serde(default)]
+    pub allow_cross_operator_failover: bool,
     /// Tunables for the *running* no-data watchdog (`web_api::auto_failover`).
     /// Absent `[failover.watchdog]` subsection => [`WatchdogTunables::default`]
     /// (which equals the previously hard-coded 2000 ms / 3 polls / 30 s).
@@ -347,6 +437,8 @@ impl Default for FailoverConfig {
             switch_cooldown_ms: 200,
             circuit_breaker_max_failures: 3,
             circuit_breaker_cooldown_secs: 300,
+            allow_supplement_failover: false,
+            allow_cross_operator_failover: false,
             watchdog: WatchdogTunables::default(),
         }
     }
@@ -523,10 +615,24 @@ impl FailoverOrchestrator {
 
     /// Switch to next available source
     pub async fn switch_to_next_backup(&self, channel_id: u32) -> Option<bool> {
+        self.switch_with_policy(channel_id, false).await
+    }
+
+    /// No-data watchdog entry point: select an eligible backup according to
+    /// source role/ownership policy, not merely the next array position.
+    pub async fn switch_to_next_fallback(&self, channel_id: u32) -> Option<bool> {
+        self.switch_with_policy(channel_id, true).await
+    }
+
+    async fn switch_with_policy(&self, channel_id: u32, use_role_policy: bool) -> Option<bool> {
         // Live switch-cooldown (runtime adjustable, not held across awaits).
-        let switch_cooldown_ms = {
+        let (switch_cooldown_ms, allow_supplement_failover, allow_cross_operator_failover) = {
             let g = self.config.read().unwrap_or_else(|e| e.into_inner());
-            g.switch_cooldown_ms
+            (
+                g.switch_cooldown_ms,
+                g.allow_supplement_failover,
+                g.allow_cross_operator_failover,
+            )
         };
 
         // Check circuit breaker
@@ -547,7 +653,14 @@ impl FailoverOrchestrator {
                 if channel.last_switch.elapsed() < Duration::from_millis(switch_cooldown_ms) {
                     return None;
                 }
-                Some(channel.switch_to_next_available())
+                Some(if use_role_policy {
+                    channel.switch_to_policy_backup(
+                        allow_supplement_failover,
+                        allow_cross_operator_failover,
+                    )
+                } else {
+                    channel.switch_to_next_available()
+                })
             } else {
                 return None;
             }
@@ -733,5 +846,101 @@ mod tests {
         assert_eq!(config.switch_cooldown_ms, 200);
         assert_eq!(config.circuit_breaker_max_failures, 3);
         assert_eq!(config.circuit_breaker_cooldown_secs, 300);
+        assert!(!config.allow_supplement_failover);
+        assert!(!config.allow_cross_operator_failover);
+    }
+
+    fn tagged_channel(active: usize, tagged: &[(&str, &str)]) -> Channel {
+        let mut channel = Channel::new(7, "本地综合".to_string());
+        for (index, (role, owner)) in tagged.iter().enumerate() {
+            let mut source = ChannelSource::new(
+                index as u32 + 1,
+                format!("source-{}", index),
+                format!("rtp://239.0.0.{}:5140", index + 1),
+                index as u8 + 1,
+            );
+            source.role = (*role).to_string();
+            source.owner = (*owner).to_string();
+            channel.sources.push(source);
+        }
+        channel.active_source = active;
+        channel
+    }
+
+    #[test]
+    fn automatic_failover_does_not_enter_supplement_by_default() {
+        let mut channel = tagged_channel(
+            0,
+            &[
+                ("official", "interface:a"),
+                ("supplement", "manual:list"),
+                ("", ""),
+            ],
+        );
+        assert!(channel.switch_to_policy_backup(false, false));
+        assert_eq!(channel.active_source, 2);
+
+        let mut allowed = tagged_channel(
+            0,
+            &[
+                ("official", "interface:a"),
+                ("supplement", "manual:list"),
+                ("", ""),
+            ],
+        );
+        assert!(allowed.switch_to_policy_backup(true, false));
+        assert_eq!(allowed.active_source, 1);
+    }
+
+    #[test]
+    fn automatic_failover_stays_with_same_operator_official_by_default() {
+        let mut channel = tagged_channel(
+            0,
+            &[
+                ("official", "interface:a"),
+                ("official", "interface:b"),
+                ("official", "interface:a"),
+            ],
+        );
+        assert!(channel.switch_to_policy_backup(false, false));
+        assert_eq!(channel.active_source, 2);
+        channel.sources[0].health = SourceHealth::Failed;
+        channel.sources[0].consecutive_failures = 3;
+        assert!(!channel.switch_to_policy_backup(false, false));
+        assert_eq!(channel.active_source, 2);
+
+        let mut cross = tagged_channel(
+            0,
+            &[
+                ("official", "interface:a"),
+                ("official", "interface:b"),
+            ],
+        );
+        assert!(cross.switch_to_policy_backup(false, true));
+        assert_eq!(cross.active_source, 1);
+    }
+
+    #[test]
+    fn automatic_failover_prefers_official_over_manual_and_supplement() {
+        let mut channel = tagged_channel(
+            2,
+            &[
+                ("manual", ""),
+                ("official", "interface:a"),
+                ("manual", ""),
+            ],
+        );
+        assert!(channel.switch_to_policy_backup(false, false));
+        assert_eq!(channel.active_source, 1);
+
+        let mut all_unavailable = tagged_channel(
+            0,
+            &[
+                ("official", "interface:a"),
+                ("supplement", "manual:list"),
+            ],
+        );
+        assert!(!all_unavailable.switch_to_policy_backup(false, false));
+        assert_eq!(all_unavailable.active_source, 0);
     }
 }

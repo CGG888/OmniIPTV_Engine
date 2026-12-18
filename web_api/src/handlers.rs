@@ -20,7 +20,7 @@ use std::{
 };
 use tokio::io::AsyncReadExt;
 
-use omni_core_logic::channel_manager::{SourceHealth, WatchdogTunables};
+use omni_core_logic::channel_manager::{FailoverConfig, SourceHealth, WatchdogTunables};
 use omni_core_logic::settings::Settings;
 use omni_core_network::{
     parse_multicast_addr, prefer_source, prefer_source_in, same_source, same_source_in,
@@ -4702,6 +4702,8 @@ pub async fn get_config(State(state): State<Arc<AppState>>) -> impl IntoResponse
             "switch_cooldown_ms": s.failover.switch_cooldown_ms,
             "circuit_breaker_max_failures": s.failover.circuit_breaker_max_failures,
             "circuit_breaker_cooldown_secs": s.failover.circuit_breaker_cooldown_secs,
+            "allow_supplement_failover": s.failover.allow_supplement_failover,
+            "allow_cross_operator_failover": s.failover.allow_cross_operator_failover,
             "wired": true,
             "deprecated": ["watchdog_interval_ms"],
         },
@@ -5491,6 +5493,24 @@ pub async fn put_config_file_fields(
     }
 }
 
+/// Apply the opt-in automatic-failover policy flags. Wrong JSON types are
+/// ignored consistently with the existing numeric failover tunables.
+fn apply_failover_policy_flags(
+    next: &mut FailoverConfig,
+    obj: &serde_json::Map<String, Value>,
+) -> bool {
+    let mut touched = false;
+    if let Some(v) = obj.get("allow_supplement_failover").and_then(|x| x.as_bool()) {
+        next.allow_supplement_failover = v;
+        touched = true;
+    }
+    if let Some(v) = obj.get("allow_cross_operator_failover").and_then(|x| x.as_bool()) {
+        next.allow_cross_operator_failover = v;
+        touched = true;
+    }
+    touched
+}
+
 /// GET /api/settings - Current runtime settings
 pub async fn get_settings(State(state): State<Arc<AppState>>) -> impl IntoResponse {
     ApiResponse::success(settings_json(&state).await)
@@ -5696,6 +5716,7 @@ pub async fn update_settings(
             next.circuit_breaker_cooldown_secs = v;
             touched = true;
         }
+        touched |= apply_failover_policy_flags(&mut next, obj);
 
         if touched {
             *state
@@ -5911,7 +5932,7 @@ async fn settings_json(state: &Arc<AppState>) -> Value {
         let g = state.watchdog_tunables.read().await;
         (g.poll_interval_ms, g.no_data_polls, g.switch_cooldown_ms)
     };
-    let (fb_switch, fb_max, fb_cool) = {
+    let (fb_switch, fb_max, fb_cool, fb_allow_supplement, fb_allow_cross_operator) = {
         let g = state
             .failover_runtime
             .read()
@@ -5920,6 +5941,8 @@ async fn settings_json(state: &Arc<AppState>) -> Value {
             g.switch_cooldown_ms,
             g.circuit_breaker_max_failures,
             g.circuit_breaker_cooldown_secs,
+            g.allow_supplement_failover,
+            g.allow_cross_operator_failover,
         )
     };
     let lv = state.log_filter.name();
@@ -5953,6 +5976,8 @@ async fn settings_json(state: &Arc<AppState>) -> Value {
             "switch_cooldown_ms": fb_switch,
             "circuit_breaker_max_failures": fb_max,
             "circuit_breaker_cooldown_secs": fb_cool,
+            "allow_supplement_failover": fb_allow_supplement,
+            "allow_cross_operator_failover": fb_allow_cross_operator,
         },
         "epg": {
             "enabled": epg_cfg.enabled,
@@ -6224,5 +6249,49 @@ mod import_scope_tests {
         assert!(!surplus_is_owned_by_scope(&json(vec![own.clone(), manual]), &scope, "iptv-one"));
         assert!(!surplus_is_owned_by_scope(&json(vec![other]), &scope, "iptv-one"));
         assert!(!surplus_is_owned_by_scope("not-json", &scope, "iptv-one"));
+    }
+}
+
+#[cfg(test)]
+mod failover_policy_settings_tests {
+    use super::{apply_failover_policy_flags, FailoverConfig, Value};
+
+    #[test]
+    fn policy_flags_default_off_and_round_trip_independently() {
+        let mut cfg = FailoverConfig::default();
+        assert!(!cfg.allow_supplement_failover);
+        assert!(!cfg.allow_cross_operator_failover);
+
+        let only_supplement: Value =
+            serde_json::from_str(r#"{"allow_supplement_failover":true}"#).unwrap();
+        assert!(apply_failover_policy_flags(
+            &mut cfg,
+            only_supplement.as_object().unwrap()
+        ));
+        assert!(cfg.allow_supplement_failover);
+        assert!(!cfg.allow_cross_operator_failover);
+
+        let only_cross: Value =
+            serde_json::from_str(r#"{"allow_cross_operator_failover":true}"#).unwrap();
+        assert!(apply_failover_policy_flags(
+            &mut cfg,
+            only_cross.as_object().unwrap()
+        ));
+        assert!(cfg.allow_supplement_failover);
+        assert!(cfg.allow_cross_operator_failover);
+
+        let disabled: Value = serde_json::from_str(r#"{"allow_supplement_failover":false}"#).unwrap();
+        assert!(apply_failover_policy_flags(
+            &mut cfg,
+            disabled.as_object().unwrap()
+        ));
+        assert!(!cfg.allow_supplement_failover);
+        assert!(cfg.allow_cross_operator_failover);
+
+        let invalid: Value = serde_json::from_str(r#"{"allow_supplement_failover":"yes"}"#).unwrap();
+        assert!(!apply_failover_policy_flags(
+            &mut cfg,
+            invalid.as_object().unwrap()
+        ));
     }
 }

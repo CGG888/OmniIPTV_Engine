@@ -10,7 +10,10 @@
 //!   `channel_source_status.data_state` so it survives the channel draining or
 //!   an engine restart (the console can still show "this source had no data");
 //! * the engine then automatically switches that channel to its next available
-//!   source (circuit breaker respected; per-channel auto-switch cooldown
+//!   eligible source according to the role/ownership policy (official sources
+//!   first, same operator by default; supplemental and cross-operator fallback
+//!   require explicit opt-in). Manual console switches keep their next-source
+//!   semantics. Both paths respect the circuit breaker; per-channel auto-switch cooldown
 //!   `switch_cooldown_ms`, default 30 s) and kicks viewers of the dead group —
 //!   the console player auto-retries the channel's *current* active source on
 //!   EOF/error.
@@ -217,7 +220,7 @@ async fn tick(
                 }
             }
             Action::Switch { cid, old } => {
-                let switched = cm.write().await.switch_to_next_backup(cid).await;
+                let switched = cm.write().await.switch_to_next_fallback(cid).await;
                 if switched == Some(true) {
                     crate::state::refresh_policy_from(cm, policy).await;
                     if let Some(o) = old {

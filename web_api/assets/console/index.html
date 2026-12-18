@@ -701,6 +701,20 @@
           <input type="number" id="fbCoolSec" min="1" max="86400" step="10" value="300"
             style="width:120px;">
         </div>
+        <div class="setting" style="border-top:1px solid var(--line)">
+          <div>
+            <div class="s-name">允许自动回退到地方补全源</div>
+            <div class="note">默认关闭。地方补全源仅填补官方清单缺漏，不默认顶替官方线路。</div>
+          </div>
+          <input type="checkbox" id="fbAllowSupplement">
+        </div>
+        <div class="setting" style="border-top:1px solid var(--line)">
+          <div>
+            <div class="s-name">允许自动跨运营商接口切源</div>
+            <div class="note">默认关闭。开启后才允许自动切到其他接口/运营商的官方源；手动切源不受此限制。</div>
+          </div>
+          <input type="checkbox" id="fbAllowCrossOperator">
+        </div>
         <button class="primary" id="fbSave" type="button" style="margin-top:12px">保存熔断参数</button>
         <div id="fbResult" class="result"></div>
       </div>

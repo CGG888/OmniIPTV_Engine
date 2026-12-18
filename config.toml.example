@@ -282,6 +282,11 @@ watchdog_interval_ms = 500
 switch_cooldown_ms = 200
 circuit_breaker_max_failures = 3
 circuit_breaker_cooldown_secs = 300
+# 无数据看门狗自动切源策略（手动切源始终可选任意可用源）：
+# 默认 False：不自动入口地方补全源；官方源只自动切到同一接口/owner 的官方源。
+# True 分别放开 supplement 回退与跨接口/跨运营商官方源；恢复回官方源始终允许。
+allow_supplement_failover = false
+allow_cross_operator_failover = false
 
 [failover.watchdog]
 # 服务端 no-data watchdog（web_api/auto_failover.rs）参数 —— 本子节已接线，
