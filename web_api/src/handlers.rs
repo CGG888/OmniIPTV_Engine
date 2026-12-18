@@ -2954,6 +2954,69 @@ fn channel_identity(entry: &ParsedM3uEntry) -> String {
     }
 }
 
+/// Conservative aliases for explicitly scoped local supplements. Only spelling
+/// noise already understood by the portal matcher and the structured
+/// "city TV station … channel" form are folded. No edit-distance or fuzzy
+/// guessing is involved; unrelated names such as "惠州市综合" stay distinct.
+fn supplement_name_aliases(raw: &str) -> Vec<String> {
+    let base = crate::iptv_interface::channel_match_key(raw);
+    if base.is_empty() {
+        return Vec::new();
+    }
+    let mut canonical = base.clone();
+    if !base.starts_with("cctv") {
+        for marker in ["广播电视台", "电视台"] {
+            if let Some((city, rest)) = base.split_once(marker) {
+                if !city.is_empty() && !rest.is_empty() {
+                    canonical = format!("{}{}", city, rest);
+                    break;
+                }
+            }
+        }
+        if let Some(stripped) = canonical.strip_suffix("频道") {
+            if stripped.chars().count() >= 2 {
+                canonical = stripped.to_string();
+            }
+        }
+    }
+    if canonical == base {
+        vec![base]
+    } else {
+        vec![canonical, base]
+    }
+}
+
+fn supplement_row_matches(
+    name: &str,
+    epg: Option<&str>,
+    import_key: Option<&str>,
+    incoming: &str,
+) -> bool {
+    let incoming_aliases = supplement_name_aliases(incoming);
+    [Some(name), epg, import_key]
+        .into_iter()
+        .flatten()
+        .filter(|value| !value.trim().is_empty())
+        .flat_map(supplement_name_aliases)
+        .any(|alias| incoming_aliases.contains(&alias))
+}
+
+/// A row already carrying sources from another region must not receive this
+/// region's supplement just because a generic local name happens to match.
+/// Untagged/global rows remain eligible so pre-regional libraries still merge.
+fn supplement_row_region_compatible(sources_json: &str, region: &str) -> bool {
+    let Ok(sources) = serde_json::from_str::<Vec<Value>>(sources_json) else {
+        return false;
+    };
+    let regions: HashSet<String> = sources
+        .iter()
+        .filter_map(|source| source.get("region").and_then(Value::as_str))
+        .map(|value| value.trim().to_ascii_uppercase())
+        .filter(|value| !value.is_empty())
+        .collect();
+    regions.is_empty() || regions.iter().any(|value| value == region)
+}
+
 /// Merge parsed M3U entries into the database + channel manager.
 ///
 /// **Incremental sync (same-name merge, everything else kept)**:
@@ -3264,11 +3327,16 @@ pub(crate) async fn run_m3u_import(
         }
         // Catch-up metadata of this playlist line travels with its URL.
         let meta = SourceMeta::from_entry(&entry);
-        let key = if grouping {
-            channel_identity(&entry)
+        let (key, supplement_tvg) = if grouping && supplement_import {
+            match supplement_name_aliases(&entry.name).into_iter().next() {
+                Some(canonical) => (canonical.clone(), Some(canonical)),
+                None => (channel_identity(&entry), None),
+            }
+        } else if grouping {
+            (channel_identity(&entry), None)
         } else {
             // Grouping disabled: keep every URL line as its own channel.
-            format!("__line_{}", line_seq)
+            (format!("__line_{}", line_seq), None)
         };
         line_seq += 1;
 
@@ -3278,7 +3346,7 @@ pub(crate) async fn run_m3u_import(
                 index.insert(key.clone(), names.len());
                 names.push(entry.name.clone());
                 keys.push(key.clone());
-                tvg_ids.push(entry.tvg_id.clone());
+                tvg_ids.push(supplement_tvg.or_else(|| entry.tvg_id.clone()));
                 group_names.push(entry.group.clone());
                 logos.push(entry.logo.clone());
                 url_sets.push(Vec::new());
@@ -3370,7 +3438,16 @@ pub(crate) async fn run_m3u_import(
     for (i, key) in keys.iter().enumerate() {
         let mut candidates: Vec<i64> = rows
             .iter()
-            .filter(|(_, name, epg, import_key, _, _)| {
+            .filter(|(_, name, epg, import_key, sources, _)| {
+                if supplement_import {
+                    let region = scope.map(|s| s.region.as_str()).unwrap_or("");
+                    return supplement_row_matches(
+                        name,
+                        epg.as_deref(),
+                        import_key.as_deref(),
+                        key,
+                    ) && supplement_row_region_compatible(sources, region);
+                }
                 // Import key is the strongest signal, but a channel captured by
                 // the IPTV-interface flow keyed on its EPG id must still find the
                 // row a manual M3U import created (and vice versa): the same
@@ -3383,6 +3460,17 @@ pub(crate) async fn run_m3u_import(
             .map(|(n, _, _, _, _, _)| *n)
             .collect();
         candidates.sort_unstable();
+        if supplement_import && candidates.len() > 1 {
+            let numbers = candidates
+                .iter()
+                .map(|number| format!("#{}", number))
+                .collect::<Vec<_>>()
+                .join(", ");
+            return Err(format!(
+                "Ambiguous supplement channel '{}': matches existing channels {}; resolve the ambiguity before importing",
+                names[i], numbers
+            ));
+        }
 
         let mut primary: Option<i64> = None;
         for n in candidates {
@@ -6436,6 +6524,46 @@ mod import_scope_tests {
     use super::*;
 
     #[test]
+    fn supplement_aliases_are_conservative_and_never_guess_similar_names() {
+        let canonical = |raw: &str| supplement_name_aliases(raw).into_iter().next().unwrap();
+        for raw in ["惠州综合", "惠州综合高清", "惠州电视台综合频道", "惠州广播电视台综合频道高清"] {
+            assert_eq!(canonical(raw), "惠州综合", "{raw}");
+        }
+        assert_eq!(canonical("惠州公共频道"), "惠州公共");
+        assert_eq!(canonical("惠州新闻综合频道"), "惠州新闻综合");
+        // Spelling noise already understood by the engine does not merge a
+        // different city or a different station.
+        assert_eq!(canonical("惠州市综合"), "惠州市综合");
+        assert_eq!(canonical("深圳公共频道"), "深圳公共");
+        // CCTV keys retain their established family/episode identity.
+        assert_eq!(supplement_name_aliases("CCTV-1综合高清"), vec!["CCTV1".to_string()]);
+    }
+
+    #[test]
+    fn supplement_row_matching_checks_name_epg_and_import_key() {
+        assert!(supplement_row_matches("惠州综合", Some("hzzh"), Some("hzzh"), "惠州电视台综合频道"));
+        assert!(supplement_row_matches("广电地方台", Some("惠州综合高清"), None, "惠州电视台综合频道"));
+        assert!(supplement_row_matches("广电地方台", None, Some("惠州公共频道"), "惠州公共"));
+        assert!(!supplement_row_matches("深圳综合", Some("szzh"), Some("szzh"), "惠州综合"));
+        assert!(!supplement_row_matches("惠州教育", None, None, "惠州综合"));
+    }
+
+    #[test]
+    fn supplement_region_gate_excludes_another_regions_exclusive_source() {
+        let json = |items: Vec<Value>| serde_json::to_string(&items).unwrap();
+        assert!(supplement_row_region_compatible(&json(vec![json!({})]), "HZ"));
+        assert!(supplement_row_region_compatible(
+            &json(vec![json!({"region": "global"}), json!({"region": "hz"})]),
+            "HZ"
+        ));
+        assert!(!supplement_row_region_compatible(
+            &json(vec![json!({"region": "FS"}), json!({"region": "GZ"})]),
+            "HZ"
+        ));
+        assert!(!supplement_row_region_compatible("not-json", "HZ"));
+    }
+
+    #[test]
     fn only_the_owning_snapshot_may_refresh_a_source() {
         let official = ImportScope::normalized("Official", "Interface:One", "sz");
         let source = |domain: &str, role: &str, owner: &str| {
@@ -6600,6 +6728,180 @@ mod import_scope_tests {
             .await
             .unwrap();
         assert_eq!(count, 1);
+        drop(state);
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[tokio::test]
+    async fn supplement_matching_folds_aliases_but_respects_sources_regions_and_ambiguity() {
+        use omni_core_logic::settings::Settings;
+
+        let path = std::env::temp_dir().join(format!(
+            "omni-supplement-match-{}-{}.db",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let cfg = omni_core_logic::database::DatabaseConfig::sqlite(path.to_str().unwrap());
+        let pool = omni_core_logic::database::create_pool(&cfg).await.unwrap();
+        omni_core_logic::database::run_migrations(&pool).await.unwrap();
+        let state = Arc::new(
+            AppState::new(
+                pool,
+                Arc::new(Settings::default()),
+                "127.0.0.1:0".into(),
+                Arc::new(omni_core_network::ChannelRegistry::new(
+                    omni_core_network::ChannelCfg::new(None, 0, 0, 0),
+                )),
+                Arc::new(omni_core_network::SourcePolicy::new()),
+                crate::log_filter::DynLevelFilter::new("error"),
+                String::new(),
+            )
+            .await,
+        );
+        let official_hz = interface_import_scope(7, "HZ");
+        run_m3u_import(
+            &state,
+            parse_m3u(concat!(
+                "#EXTM3U\n",
+                "#EXTINF:-1 tvg-id=\"hzzh\" tvg-name=\"惠州综合\",惠州综合\n",
+                "rtp://239.1.1.1:5140\n",
+                "#EXTINF:-1 tvg-id=\"gdtv\" tvg-name=\"广东卫视\",广东卫视\n",
+                "rtp://239.1.1.2:5140\n"
+            ))
+            .unwrap(),
+            Some("iptv-7"),
+            true,
+            true,
+            Some(&official_hz),
+        )
+        .await
+        .unwrap();
+        let official_fs = interface_import_scope(8, "FS");
+        run_m3u_import(
+            &state,
+            parse_m3u(concat!(
+                "#EXTM3U\n",
+                "#EXTINF:-1 tvg-id=\"fs-public\",公共频道\n",
+                "rtp://239.1.1.3:5140\n"
+            ))
+            .unwrap(),
+            Some("iptv-8"),
+            true,
+            true,
+            Some(&official_fs),
+        )
+        .await
+        .unwrap();
+        let supplement = manual_import_scope(Some("supplement"), Some("hz-list"), Some("hz"))
+            .unwrap()
+            .unwrap();
+        run_m3u_import(
+            &state,
+            parse_m3u(concat!(
+                "#EXTM3U\n",
+                "#EXTINF:-1 tvg-id=\"1001\" tvg-name=\"惠州综合高清\",惠州综合高清\n",
+                "rtp://239.2.1.1:5140\n",
+                "#EXTINF:-1 tvg-id=\"1002\" tvg-name=\"惠州电视台综合频道\",惠州电视台综合频道\n",
+                "rtp://239.2.1.2:5140\n",
+                "#EXTINF:-1 tvg-id=\"1003\",惠州公共频道\n",
+                "rtp://239.2.1.3:5140\n"
+            ))
+            .unwrap(),
+            Some("hz-list"),
+            true,
+            true,
+            Some(&supplement),
+        )
+        .await
+        .unwrap();
+        let rows: Vec<(String, Option<String>, Option<String>, String, i64)> = sqlx::query_as(
+            "SELECT name, import_key, epg_channel_id, sources, active_source FROM logical_channels ORDER BY number",
+        )
+        .fetch_all(&state.db)
+        .await
+        .unwrap();
+        // Two HZ official channels, one FS-only generic name, and one new HZ
+        // supplement. The FS channel must not absorb the HZ supplement.
+        assert_eq!(rows.len(), 4);
+        let (_, _, _, mixed_json, active) = rows.iter().find(|row| row.0 == "惠州综合").unwrap();
+        let mixed: Vec<Value> = serde_json::from_str(mixed_json).unwrap();
+        assert_eq!(mixed.len(), 3, "two supplement variants merge into one official channel");
+        assert_eq!(mixed[0]["role"], "official");
+        assert_eq!(mixed[0]["url"], "rtp://239.1.1.1:5140");
+        assert!(mixed[1..].iter().all(|source| source["role"] == "supplement"
+            && source["region"] == "HZ"
+            && source["owner"] == "manual:hz-list"));
+        assert_eq!(*active, 0, "a supplement never displaces the official source");
+        let (_, import_key, epg, _, _) = rows.iter().find(|row| row.0 == "惠州公共频道").unwrap();
+        assert_eq!(import_key.as_deref(), Some("惠州公共"));
+        assert_eq!(epg.as_deref(), Some("惠州公共"), "new supplements use the canonical identity, not tvg-id 1003");
+        let (_, _, _, fs_json, _) = rows.iter().find(|row| row.0 == "公共频道").unwrap();
+        let fs: Vec<Value> = serde_json::from_str(fs_json).unwrap();
+        assert_eq!(fs.len(), 1);
+        assert_eq!(fs[0]["region"], "FS");
+
+        // Ordinary unscoped imports still group by tvg-id/name exactly as
+        // before. Two deliberately different spellings remain two rows.
+        let plain = ImportScope::normalized("manual", "manual:ambiguous", "");
+        run_m3u_import(
+            &state,
+            parse_m3u(concat!(
+                "#EXTM3U\n",
+                "#EXTINF:-1 tvg-id=\"1101\",惠州教育综合频道\n",
+                "rtp://239.3.1.1:5140\n",
+                "#EXTINF:-1 tvg-id=\"1102\",惠州教育综合\n",
+                "rtp://239.3.1.2:5140\n"
+            ))
+            .unwrap(),
+            Some("plain-list"),
+            true,
+            true,
+            Some(&plain),
+        )
+        .await
+        .unwrap();
+        let before: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM logical_channels")
+            .fetch_one(&state.db)
+            .await
+            .unwrap();
+        assert_eq!(before, 6);
+        let ambiguous = manual_import_scope(Some("supplement"), Some("hz-ambiguous"), Some("hz"))
+            .unwrap()
+            .unwrap();
+        let error = run_m3u_import(
+            &state,
+            parse_m3u(concat!(
+                "#EXTM3U\n",
+                "#EXTINF:-1 tvg-id=\"1201\",惠州少儿高清\n",
+                "rtp://239.4.1.1:5140\n",
+                "#EXTINF:-1 tvg-id=\"1202\",惠州教育综合高清\n",
+                "rtp://239.4.1.2:5140\n"
+            ))
+            .unwrap(),
+            Some("hz-ambiguous"),
+            true,
+            true,
+            Some(&ambiguous),
+        )
+        .await
+        .unwrap_err();
+        assert!(error.contains("Ambiguous supplement channel '惠州教育综合高清'"), "{error}");
+        assert!(error.contains("resolve the ambiguity"), "{error}");
+        let after: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM logical_channels")
+            .fetch_one(&state.db)
+            .await
+            .unwrap();
+        assert_eq!(after, before, "ambiguity rejects the whole import before writing any channel");
+        let leaked: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM logical_channels WHERE sources LIKE '%239.4.%'",
+        )
+        .fetch_one(&state.db)
+        .await
+        .unwrap();
+        assert_eq!(leaked, 0);
         drop(state);
         let _ = std::fs::remove_file(path);
     }

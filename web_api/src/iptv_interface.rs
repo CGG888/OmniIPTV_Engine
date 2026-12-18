@@ -1337,7 +1337,7 @@ fn normalize_channel_name(raw: &str) -> String {
 /// The upper-case form is deliberate: the operator EPG publishes channel ids as
 /// `CCTV1` / `CCTV5+` / `CCTV4K`, so the emitted tvg-id matches the EPG feed
 /// without an alias table. Non-CCTV names fall back to the lowercase name.
-fn channel_match_key(raw: &str) -> String {
+pub(crate) fn channel_match_key(raw: &str) -> String {
     let norm = normalize_channel_name(raw);
     let lower = norm.to_lowercase();
     let Some(rest) = lower.strip_prefix("cctv") else {
