@@ -2972,13 +2972,18 @@ pub(crate) struct ImportScope {
 }
 
 impl ImportScope {
-    fn normalized(role: &str, owner: &str, region: &str) -> Self {
+    pub(crate) fn normalized(role: &str, owner: &str, region: &str) -> Self {
         Self {
             role: role.trim().to_ascii_lowercase(),
             owner: owner.trim().to_ascii_lowercase(),
             region: region.trim().to_ascii_uppercase(),
         }
     }
+}
+
+/// Ownership follows the durable interface row, not the editable import label.
+pub(crate) fn interface_import_scope(interface_id: i64, region: &str) -> ImportScope {
+    ImportScope::normalized("official", &format!("interface:{}", interface_id), region)
 }
 
 /// Opt-in scope for a manual region supplement. Plain imports remain untagged;
@@ -3015,9 +3020,17 @@ fn owned_by_scope(v: &Value, scope: &ImportScope, import_domain: &str) -> bool {
     if role.is_empty() && owner.is_empty() {
         return scope.role == "official" && !import_domain.is_empty() && domain == import_domain;
     }
-    role == scope.role
-        && owner == scope.owner
-        && (!scope.owner.is_empty() || domain == import_domain)
+    if role == scope.role && owner == scope.owner {
+        return true;
+    }
+    // Releases before stable interface ids tagged rows with the current import
+    // label. Adopt those rows during refresh/release so upgrading never strands
+    // or duplicates an interface's old official sources.
+    scope.role == "official"
+        && role == "official"
+        && !import_domain.is_empty()
+        && domain == import_domain
+        && owner == format!("interface:{}", domain)
 }
 
 fn source_role_rank(v: &Value) -> u8 {
@@ -3819,6 +3832,18 @@ pub(crate) async fn run_m3u_import(
         "stale_channels_removed": stale_removed.len(),
         "errors": [],
     }))
+}
+
+/// Withdraw only the official streams owned by one interface snapshot. Shared
+/// channels keep foreign/manual/supplement sources and surviving health rows;
+/// channels left with no sources are removed inside the same import transaction.
+pub(crate) async fn release_interface_sources(
+    state: &Arc<AppState>,
+    interface_id: i64,
+    domain: &str,
+) -> Result<Value, String> {
+    let scope = interface_import_scope(interface_id, "");
+    run_m3u_import(state, Vec::new(), Some(domain), true, true, Some(&scope)).await
 }
 
 /// POST /api/channels/dedupe-sources - collapse equivalent spellings of the
@@ -6323,6 +6348,155 @@ mod import_scope_tests {
         assert!(owned_by_scope(&json!({"domain": "iptv-one"}), &official, "iptv-one"));
         assert!(!owned_by_scope(&json!({"domain": "iptv-two"}), &official, "iptv-one"));
         assert!(!owned_by_scope(&json!({}), &official, ""));
+    }
+
+    #[test]
+    fn durable_interface_owner_survives_label_changes_and_adopts_legacy_domain_owner() {
+        let official = interface_import_scope(7, "hz");
+        assert_eq!(official.owner, "interface:7");
+        let canonical = json!({
+            "domain": "old-label", "role": "official", "owner": "interface:7"
+        });
+        assert!(owned_by_scope(&canonical, &official, "renamed-label"));
+
+        // Rows written before owners became stable used the mutable domain.
+        let legacy = json!({
+            "domain": "renamed-label", "role": "official", "owner": "interface:renamed-label"
+        });
+        assert!(owned_by_scope(&legacy, &official, "renamed-label"));
+        assert!(!owned_by_scope(&legacy, &interface_import_scope(8, "hz"), "other-label"));
+        assert!(!owned_by_scope(
+            &json!({"domain": "renamed-label", "role": "official", "owner": "interface:other"}),
+            &official,
+            "renamed-label"
+        ));
+        assert!(!owned_by_scope(&legacy, &ImportScope::normalized("supplement", "manual:legacy", "HZ"), "renamed-label"));
+    }
+
+    #[tokio::test]
+    async fn releasing_an_interface_prunes_only_its_sources_and_migrants_health() {
+        use omni_core_logic::settings::Settings;
+
+        let path = std::env::temp_dir().join(format!(
+            "omni-interface-release-{}-{}.db",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let cfg = omni_core_logic::database::DatabaseConfig::sqlite(path.to_str().unwrap());
+        let pool = omni_core_logic::database::create_pool(&cfg).await.unwrap();
+        omni_core_logic::database::run_migrations(&pool).await.unwrap();
+        let state = Arc::new(
+            AppState::new(
+                pool,
+                Arc::new(Settings::default()),
+                "127.0.0.1:0".into(),
+                Arc::new(omni_core_network::ChannelRegistry::new(
+                    omni_core_network::ChannelCfg::new(None, 0, 0, 0),
+                )),
+                Arc::new(omni_core_network::SourcePolicy::new()),
+                crate::log_filter::DynLevelFilter::new("error"),
+                String::new(),
+            )
+            .await,
+        );
+        let official = interface_import_scope(7, "HZ");
+        let playlist = concat!(
+            "#EXTM3U\n",
+            "#EXTINF:-1 tvg-id=\"cctv1\" tvg-name=\"CCTV1\",CCTV1\n",
+            "rtp://239.1.1.1:5140\n",
+            "#EXTINF:-1 tvg-id=\"gdtv\" tvg-name=\"广东卫视\",广东卫视\n",
+            "rtp://239.1.1.2:5140\n"
+        );
+        run_m3u_import(
+            &state,
+            parse_m3u(playlist).unwrap(),
+            Some("iptv-7"),
+            true,
+            true,
+            Some(&official),
+        )
+        .await
+        .unwrap();
+        let supplement = manual_import_scope(Some("supplement"), Some("hz-list"), Some("hz"))
+            .unwrap()
+            .unwrap();
+        run_m3u_import(
+            &state,
+            parse_m3u(concat!(
+                "#EXTM3U\n",
+                "#EXTINF:-1 tvg-id=\"cctv1\" tvg-name=\"CCTV1\",CCTV1\n",
+                "rtp://239.9.9.9:5140\n"
+            ))
+            .unwrap(),
+            Some("iptv-7"),
+            true,
+            true,
+            Some(&supplement),
+        )
+        .await
+        .unwrap();
+        let rows: Vec<(i64, String)> =
+            sqlx::query_as("SELECT number, sources FROM logical_channels ORDER BY number")
+                .fetch_all(&state.db)
+                .await
+                .unwrap();
+        assert_eq!(rows.len(), 2);
+        let shared: Vec<Value> = serde_json::from_str(&rows[0].1).unwrap();
+        assert_eq!(shared.len(), 2);
+        assert_eq!(shared[0]["owner"], "interface:7");
+        let supplement_id = shared[1]["id"].as_u64().unwrap() as i64;
+        sqlx::query(
+            "INSERT INTO channel_source_status (channel_id, source_index, ok, err, at_ms, data_state, data_at_ms) VALUES (?, 0, 0, 'old failure', 10, 'healthy', 20)",
+        )
+        .bind(rows[0].0)
+        .execute(&state.db)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO channel_source_status (channel_id, source_index, ok, err, at_ms, data_state, data_at_ms) VALUES (?, 1, 1, NULL, 30, 'stale', 40)",
+        )
+        .bind(rows[0].0)
+        .execute(&state.db)
+        .await
+        .unwrap();
+
+        release_interface_sources(&state, 7, "iptv-7").await.unwrap();
+        let remaining: Vec<(i64, String, i64)> =
+            sqlx::query_as("SELECT number, sources, active_source FROM logical_channels")
+                .fetch_all(&state.db)
+                .await
+                .unwrap();
+        assert_eq!(remaining.len(), 1, "the interface-only channel is removed");
+        let kept: Vec<Value> = serde_json::from_str(&remaining[0].1).unwrap();
+        assert_eq!(kept.len(), 1);
+        assert_eq!(kept[0]["url"], "rtp://239.9.9.9:5140");
+        assert_eq!(kept[0]["role"], "supplement");
+        assert_eq!(kept[0]["id"].as_i64().unwrap(), supplement_id);
+        assert_eq!(remaining[0].2, 0, "the surviving supplement becomes active");
+        let health: Vec<(i64, i64, i64, Option<String>, Option<String>)> =
+            sqlx::query_as("SELECT channel_id, source_index, ok, err, data_state FROM channel_source_status")
+                .fetch_all(&state.db)
+                .await
+                .unwrap();
+        assert_eq!(health.len(), 1);
+        assert_eq!(health[0].0, rows[0].0);
+        assert_eq!(health[0].1, 0, "health follows the surviving source id");
+        assert_eq!(health[0].2, 1, "the removed interface failure is not inherited");
+        assert!(health[0].3.is_none());
+        assert_eq!(health[0].4.as_deref(), Some("stale"));
+
+        // Repeating release is harmless; re-enabling can never revive old rows.
+        release_interface_sources(&state, 7, "iptv-7").await.unwrap();
+        let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM logical_channels")
+            .fetch_one(&state.db)
+            .await
+            .unwrap();
+        assert_eq!(count, 1);
+        drop(state);
+        let _ = std::fs::remove_file(path);
     }
 
     #[test]

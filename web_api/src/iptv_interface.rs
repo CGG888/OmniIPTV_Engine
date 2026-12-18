@@ -1726,6 +1726,7 @@ fn effective_domain(draft: &Draft, interface_id: i64) -> String {
 async fn apply_playlist(
     state: &Arc<AppState>,
     m3u: &str,
+    interface_id: i64,
     domain: &str,
     replace: bool,
     region: &str,
@@ -1734,11 +1735,7 @@ async fn apply_playlist(
     if parsed.is_empty() {
         return Err("generated playlist has no playable entries".into());
     }
-    let scope = super::handlers::ImportScope {
-        role: "official".into(),
-        owner: format!("interface:{}", domain.trim().to_ascii_lowercase()),
-        region: region.trim().to_ascii_uppercase(),
-    };
+    let scope = super::handlers::interface_import_scope(interface_id, region);
     super::handlers::run_m3u_import(state, parsed, Some(domain), true, replace, Some(&scope)).await
 }
 
@@ -1794,6 +1791,8 @@ pub async fn update(
             return ApiResponse::<Value>::error_with_status(StatusCode::NOT_FOUND, e).into_response()
         }
     };
+    let before = Draft::from_model(&current);
+    let old_domain = effective_domain(&before, id);
     let mut merged = Draft::from_model(&current);
     if let Some(v) = input.name.as_ref() {
         merged.name = v.clone();
@@ -1888,6 +1887,19 @@ pub async fn update(
             .execute(&state.db)
             .await;
     }
+    let enabled_now = input.enabled.unwrap_or(current.enabled);
+    let domain_changed = old_domain.trim().to_ascii_lowercase()
+        != effective_domain(&merged, id).trim().to_ascii_lowercase();
+    let region_changed = !before.region.trim().eq_ignore_ascii_case(merged.region.trim());
+    if (current.enabled && !enabled_now) || domain_changed || region_changed {
+        if let Err(e) = super::handlers::release_interface_sources(&state, id, &old_domain).await {
+            return ApiResponse::<Value>::error(format!(
+                "Interface updated but releasing its previous sources failed: {}",
+                e
+            ))
+            .into_response();
+        }
+    }
     match get_interface(&state.db, id).await {
         Ok(item) => ApiResponse::success(item.to_json()).into_response(),
         Err(e) => ApiResponse::<Value>::error(e).into_response(),
@@ -1896,19 +1908,32 @@ pub async fn update(
 
 /// DELETE /api/iptv/interfaces/:id
 pub async fn delete(State(state): State<Arc<AppState>>, Path(id): Path<i64>) -> impl IntoResponse {
-    if get_interface(&state.db, id).await.is_err() {
-        return ApiResponse::<Value>::error_with_status(
-            StatusCode::NOT_FOUND,
-            format!("IPTV interface {} not found", id),
-        )
-        .into_response();
-    }
+    let current = match get_interface(&state.db, id).await {
+        Ok(v) => v,
+        Err(_) => {
+            return ApiResponse::<Value>::error_with_status(
+                StatusCode::NOT_FOUND,
+                format!("IPTV interface {} not found", id),
+            )
+            .into_response()
+        }
+    };
+    let domain = effective_domain(&Draft::from_model(&current), id);
     match sqlx::query("DELETE FROM iptv_interfaces WHERE id = ?")
         .bind(id)
         .execute(&state.db)
         .await
     {
-        Ok(_) => ApiResponse::success(json!({"deleted": id})).into_response(),
+        Ok(_) => {
+            if let Err(e) = super::handlers::release_interface_sources(&state, id, &domain).await {
+                return ApiResponse::<Value>::error(format!(
+                    "Interface deleted but releasing its sources failed: {}",
+                    e
+                ))
+                .into_response();
+            }
+            ApiResponse::success(json!({"deleted": id})).into_response()
+        }
         Err(e) => ApiResponse::<Value>::error(e.to_string()).into_response(),
     }
 }
@@ -2048,7 +2073,7 @@ pub async fn fetch_one(
         .into_response();
     }
     let domain = effective_domain(&draft, id);
-    match apply_playlist(&state, &cap.m3u, &domain, replace, &draft.region).await {
+    match apply_playlist(&state, &cap.m3u, id, &domain, replace, &draft.region).await {
         Ok(import_result) => {
             let summary = truncate(&format!("import: {}", import_result), 2000);
             let _ = update_fetch_result(&state.db, id, true, "", &summary, cap.rows.len() as i64).await;
@@ -2132,7 +2157,7 @@ async fn run_due(state: &Arc<AppState>) -> Result<(), String> {
         };
         let domain = effective_domain(&draft, item.id);
         let _ = persist_detected_fcc(&state.db, item.id, &cap.fcc_server, cap.fcc_source).await;
-        match apply_playlist(state, &cap.m3u, &domain, draft.replace_sources, &draft.region).await {
+        match apply_playlist(state, &cap.m3u, item.id, &domain, draft.replace_sources, &draft.region).await {
             Ok(import_result) => {
                 let summary = truncate(&format!("auto: {}", import_result), 2000);
                 let _ = update_fetch_result(
