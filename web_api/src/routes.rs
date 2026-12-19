@@ -87,6 +87,13 @@ pub fn create_router(state: Arc<AppState>) -> Router {
                 .delete(handlers::delete_channel)
                 .patch(handlers::update_channel_meta),
         )
+        // The console and the public API documentation both address metadata
+        // edits as /channels/:id/meta. Keep the original collection-item PATCH
+        // as well so existing callers on either spelling keep working.
+        .route(
+            "/channels/:id/meta",
+            patch(handlers::update_channel_meta),
+        )
         .route("/channels/:id/stream", get(handlers::get_stream_url))
         .route("/channels/:id/switch", post(handlers::switch_source))
         .route("/channels/:id/play-result", post(handlers::post_play_result))
@@ -205,4 +212,124 @@ pub fn create_router(state: Arc<AppState>) -> Router {
 /// Fallback handler for unknown routes
 async fn fallback_handler() -> impl IntoResponse {
     (StatusCode::NOT_FOUND, "{\"error\":\"Not found\"}").into_response()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::body::Body;
+    use axum::http::{header, Method, Request, StatusCode};
+    use serde_json::{json, Value};
+    use tower::Service;
+
+    async fn test_state() -> (Arc<AppState>, std::path::PathBuf) {
+        let path = std::env::temp_dir().join(format!(
+            "omni-meta-route-{}-{}.db",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let cfg = omni_core_logic::database::DatabaseConfig::sqlite(path.to_str().unwrap());
+        let pool = omni_core_logic::database::create_pool(&cfg).await.unwrap();
+        omni_core_logic::database::run_migrations(&pool).await.unwrap();
+        sqlx::query(
+            "INSERT INTO logical_channels (channel_id, name, number, sources) \
+             VALUES ('meta-route-test', 'Old name', 67, '[]')",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        let state = Arc::new(
+            AppState::new(
+                pool,
+                Arc::new(omni_core_logic::settings::Settings::default()),
+                "127.0.0.1:0".into(),
+                Arc::new(omni_core_network::ChannelRegistry::new(
+                    omni_core_network::ChannelCfg::new(None, 0, 0, 0),
+                )),
+                Arc::new(omni_core_network::SourcePolicy::new()),
+                crate::log_filter::DynLevelFilter::new("error"),
+                String::new(),
+            )
+            .await,
+        );
+        (state, path)
+    }
+
+    async fn patch_json(app: &Router, uri: &str, body: Value) -> (StatusCode, Value) {
+        let request = Request::builder()
+            .method(Method::PATCH)
+            .uri(uri)
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(body.to_string()))
+            .unwrap();
+        let mut app = app.clone();
+        let response = app.call(request).await.unwrap();
+        let status = response.status();
+        let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        (status, serde_json::from_slice(&bytes).unwrap_or(Value::Null))
+    }
+
+    /// The console and docs use PATCH /api/channels/:id/meta, while older
+    /// callers use PATCH /api/channels/:id. Both must reach the same handler.
+    #[tokio::test]
+    async fn patch_channel_meta_accepts_both_spellings_and_unknown_routes_stay_404() {
+        let (state, path) = test_state().await;
+        let app = create_router(state.clone());
+
+        let (status, body) = patch_json(
+            &app,
+            "/api/channels/67/meta",
+            json!({ "name": "New name", "group": "New group" }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "body: {body}");
+        assert_eq!(body["success"], true, "body: {body}");
+        assert_eq!(body["data"]["updated"], true, "body: {body}");
+        let row: (String, Option<String>) =
+            sqlx::query_as("SELECT name, group_name FROM logical_channels WHERE number = 67")
+                .fetch_one(&state.db)
+                .await
+                .unwrap();
+        assert_eq!(row.0, "New name");
+        assert_eq!(row.1.as_deref(), Some("New group"));
+
+        let (status, body) = patch_json(
+            &app,
+            "/api/channels/67",
+            json!({ "tvg_id": "new.epg" }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "body: {body}");
+        assert_eq!(body["success"], true, "body: {body}");
+        let tvg_id: Option<String> =
+            sqlx::query_scalar("SELECT epg_channel_id FROM logical_channels WHERE number = 67")
+                .fetch_one(&state.db)
+                .await
+                .unwrap();
+        assert_eq!(tvg_id.as_deref(), Some("new.epg"));
+
+        let (status, body) = patch_json(
+            &app,
+            "/api/channels/67/metadata",
+            json!({ "name": "Must not apply" }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        assert_eq!(body["error"], "Not found");
+        let name: String =
+            sqlx::query_scalar("SELECT name FROM logical_channels WHERE number = 67")
+                .fetch_one(&state.db)
+                .await
+                .unwrap();
+        assert_eq!(name, "New name");
+
+        drop(app);
+        drop(state);
+        let _ = std::fs::remove_file(path);
+    }
 }

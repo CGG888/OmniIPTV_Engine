@@ -320,6 +320,26 @@ mod tests {
     }
 
     #[test]
+    fn shipped_example_does_not_drift_from_defaults() {
+        // The example is copied verbatim into release packages and offered as
+        // the console's default template. Parsing alone is not enough: serde
+        // fills omitted defaults, so only a full drift check catches missing
+        // schema keys such as [meta] or commented-out defaults.
+        let report = check(include_str!("../../config.toml.example"));
+        assert!(
+            !report.drifted(),
+            "config.toml.example drifted: missing={:?}, unknown={:?}, schema={:?}, parse_error={:?}",
+            report.missing,
+            report.unknown,
+            report.schema_version,
+            report.parse_error
+        );
+        assert!(report.missing.is_empty(), "missing: {:?}", report.missing);
+        assert!(report.unknown.is_empty(), "unknown: {:?}", report.unknown);
+        assert_eq!(report.schema_version, Some(SCHEMA_VERSION));
+    }
+
+    #[test]
     fn a_minimal_old_file_is_upgraded_not_blindly_copied() {
         let old = "[server]\nbind_address = \"0.0.0.0\"\nport = 8080\nadmin_token_mode = \"off\"\n";
         let report_before = check(old);

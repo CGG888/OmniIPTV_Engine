@@ -7,6 +7,11 @@
 # 假象。逐节用 NOTE 标注了当前真实接线状态，完整对照见
 # docs/配置文件与已实现功能对照分析报告.md。
 
+# Configuration schema metadata. `--config-check` / `--config-migrate` use it
+# to detect missing or unknown keys.
+[meta]
+schema_version = 1
+
 [server]
 # Server binding
 bind_address = "0.0.0.0"
@@ -259,7 +264,7 @@ default_mode = "local_rolling"  # http_template, rtsp_bridge, local_rolling
 #      同一频道里组播源照旧不带、单播源才带。
 #   ⚠️ 默认关：引擎无法知道运营商是否接受该参数，猜错会"徽章亮了却播不出来"。
 #      先用清单自带的 catchup-source 最稳，等验证过再打开本项。
-# catchup_fallback = false
+catchup_fallback = false
 
 [timeshift.local_rolling]
 storage_path = "/mnt/nvme_ssd/timeshift"

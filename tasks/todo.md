@@ -4889,3 +4889,19 @@ P2 = 包管理器产物（.ipk 已有，补 .apk）+ 一键安装脚本；P3 = r
 2026-12-19 03:01：验证记录与台账已通过文档提交 `348b3bb` 推送 `github/main`，工作树干净。
 
 > 最后更新：2026-12-19 03:01
+
+# 修复 0.1.6 反馈 P0（/meta 路由、config schema drift）并调查 FCC 单播切组播（2026-12-19）
+
+## 背景
+用户要求先落实 2026-12-19 反馈文档的两个未解决问题并测试：控制台 PATCH `/api/channels/:id/meta` 404；`config.toml.example` 缺少 schema v1 键导致启动 drift WARN。随后重点调查并优化 FCC 单播切组播：25/50fps 花屏、100fps 画面定住、切换不够顺滑，需要结合本地 SrcBox 播放器与引擎日志，目标是在 25/50/100fps 下切播无花屏、卡顿或定住。
+
+## 任务清单
+- [x] 1. [api]：注册 `/channels/:id/meta` 兼容 PATCH 路由，保留 `/channels/:id`，补 Router 级回归测试。
+- [x] 2. [config]：补齐 `config.toml.example` 的 `[meta] schema_version` 与 `timeshift.catchup_fallback`，补示例与默认 schema 一致性测试。
+- [ ] 3. [verify]：WSL 本地测试/检查全部通过，提交并推送 P0 修复，核对 CI。
+- [ ] 4. [fcc/logs]：收集本地 SrcBox 播放器日志与路由器/引擎日志，复现并定位 FCC 单播切组播在 25/50/100fps 的差异。
+- [ ] 5. [fcc/fix]：实现优化并补回归测试，WSL 门禁、构建/部署和实机播放验证，提交推送并记录。
+
+## Review
+2026-12-19 21:45：已按静态核对落代码：routes 增加 `/channels/:id/meta` PATCH 路由与 Router 级测试；config 示例补 `[meta]`/`catchup_fallback` 并在 config_tools 增加 shipped example 不漂移测试。待 WSL 编译测试与审查。
+2026-12-19 21:55：WSL `cargo fmt --all -- --check` 通过；`cargo test --workspace` 通过（core_logic 55、web_api 162，其余 0，共 217 项，0 failed）；Router 测试实际 PATCH `/api/channels/67/meta`、旧 `/api/channels/67` 均 200 并落库，草稿 `/metadata` 仍 404。P0 代码与回归测试已提交（待补 commit）。
