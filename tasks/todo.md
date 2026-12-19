@@ -4905,3 +4905,20 @@ P2 = 包管理器产物（.ipk 已有，补 .apk）+ 一键安装脚本；P3 = r
 ## Review
 2026-12-19 21:45：已按静态核对落代码：routes 增加 `/channels/:id/meta` PATCH 路由与 Router 级测试；config 示例补 `[meta]`/`catchup_fallback` 并在 config_tools 增加 shipped example 不漂移测试。待 WSL 编译测试与审查。
 2026-12-19 21:55：WSL `cargo fmt --all -- --check` 通过；`cargo test --workspace` 通过（core_logic 55、web_api 162，其余 0，共 217 项，0 failed）；Router 测试实际 PATCH `/api/channels/67/meta`、旧 `/api/channels/67` 均 200 并落库，草稿 `/metadata` 仍 404。P0 代码与回归测试已提交（待补 commit）。
+
+# 发布 OmniIPTV 0.1.7 修复版并回复 GitHub issues（2026-12-20）
+
+## 背景
+
+用户确认按前述顺序推进 0.1.7 相关文档并回复 issues，明确要求利用 GitHub 上的自动发布流程。0.1.7 汇总 v0.1.6 之后的 FCC 切播、地区补全、来源隔离、元数据与安装修复。
+
+## 任务清单
+- [ ] 1. [release]：核对发版工作流，升级工作区版本号与锁文件，更新 CHANGELOG、README 与安装脚本示例。
+- [ ] 2. [verify]：核对发布说明渲染、版本一致性与差异检查，提交修复版并推送 `github/main`，核对 main 的 CI。
+- [ ] 3. [release]：创建并推送 `v0.1.7` 标签，等待 GitHub 自动发布工作流，核对 Release 状态、说明与资产。
+- [ ] 4. [issues/docs]：回复已修复的 issues，核对仓库反馈归档并按实际结果更新文档和台账。
+
+## Review
+2026-12-20 01:24：已升级 `Cargo.toml`/`Cargo.lock` 至 0.1.7，补 CHANGELOG 0.1.7、更新 README 与安装脚本示例；待网关验证、提交推送与自动发布。
+
+> 最后更新：2026-12-20 01:24

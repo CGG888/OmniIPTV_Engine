@@ -9,7 +9,7 @@
 # Usage (on the router):
 #   uclient-fetch -q -O - https://raw.githubusercontent.com/CGG888/OmniIPTV_Engine/refs/heads/main/packaging/openwrt/install.sh | sh
 #   sh install.sh                     # interactive
-#   sh install.sh -v 0.1.6 --check    # list what would be installed
+#   sh install.sh -v 0.1.7 --check    # list what would be installed
 #   OMNI_TOKEN=<pat> sh install.sh    # private repo / higher API quota
 #
 # Downloads are checked against the release's sha256sums.txt; an unverifiable
