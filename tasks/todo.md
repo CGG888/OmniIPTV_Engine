@@ -4924,5 +4924,6 @@ P2 = 包管理器产物（.ipk 已有，补 .apk）+ 一键安装脚本；P3 = r
 2026-12-20 01:32：清单 3 完成。annotated tag `v0.1.7`（tag 对象 `b3a0714`）指向 `2c3bc7d`；[自动发布 run 50517139146](https://github.com/CGG888/OmniIPTV_Engine/actions/runs/50517139146) 全绿（Resolve、x86_32/arm64/armv7/amd64/mipsel 构建、bloat、Publish）。[Release v0.1.7](https://github.com/CGG888/OmniIPTV_Engine/releases/tag/v0.1.7) 已公开，说明由 CHANGELOG 渲染（2278 字符、无页脚），共 18 项：17 个下载资产 + `sha256sums.txt`。
 2026-12-20 01:33：发布后实查：下载的 amd64 tar.gz SHA-256 `8fd23e64f0b8146f67533ed38349817a25ff89fa43fe4eec3de09c696e93b8bb` 与资产 digest 及 `sha256sums.txt` 一致；归档顶层 `./`、`./etc`、`/usr/local/bin` 均 `0755 0/0`，二进制 `0755 0/0`、配置 `0644 0/0`；解包二进制 `--version` 输出 `omniiptv-engine 0.1.7`，示例配置 `schema_version = 1`。
 2026-12-20 01:34：清单 4 完成。在 #1 评论 7871575957、#2 评论 7871576540 说明正式版本、发版核验和旧 0.1.6 资产限制，均按 `completed` 关闭；两 issue 此前均 open 且只有旧评论。文档与台账随本次文档提交同步，无需重建或移动公开 tag。
+2026-12-20 01:36：验证记录由文档提交 `cbdc194` 推送至 `github/main`，远端与本地同步，工作树干净。
 
-> 最后更新：2026-12-20 01:34
+> 最后更新：2026-12-20 01:36
