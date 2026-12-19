@@ -5,7 +5,7 @@
 
 use std::net::Ipv4Addr;
 use tokio::net::UdpSocket;
-use tracing::{info, warn, error};
+use tracing::{error, info, warn};
 
 use crate::config::MulticastConfig;
 use crate::Error;
@@ -192,7 +192,10 @@ pub fn create_multicast_socket(config: &MulticastConfig) -> crate::Result<UdpSoc
         };
         if ret < 0 {
             let err = std::io::Error::last_os_error();
-            error!("bind to {}:{} failed: {}", config.multicast_ip, config.port, err);
+            error!(
+                "bind to {}:{} failed: {}",
+                config.multicast_ip, config.port, err
+            );
             return Err(Error::SocketConfig(err.to_string()));
         }
 
@@ -228,7 +231,9 @@ pub fn create_multicast_socket(config: &MulticastConfig) -> crate::Result<UdpSoc
             imr_multiaddr: libc::in_addr {
                 s_addr: u32::from(config.multicast_ip).to_be(),
             },
-            imr_address: libc::in_addr { s_addr: libc::INADDR_ANY },
+            imr_address: libc::in_addr {
+                s_addr: libc::INADDR_ANY,
+            },
             imr_ifindex: iface_index as libc::c_int,
         };
 
@@ -273,7 +278,10 @@ pub fn create_multicast_socket(config: &MulticastConfig) -> crate::Result<UdpSoc
             )
         };
         if ret < 0 {
-            warn!("IP_MULTICAST_TTL failed: {}", std::io::Error::last_os_error());
+            warn!(
+                "IP_MULTICAST_TTL failed: {}",
+                std::io::Error::last_os_error()
+            );
         }
 
         // 6. Disable multicast loopback
@@ -288,7 +296,10 @@ pub fn create_multicast_socket(config: &MulticastConfig) -> crate::Result<UdpSoc
             )
         };
         if ret < 0 {
-            warn!("IP_MULTICAST_LOOP failed: {}", std::io::Error::last_os_error());
+            warn!(
+                "IP_MULTICAST_LOOP failed: {}",
+                std::io::Error::last_os_error()
+            );
         }
 
         // 7. Set non-blocking for tokio compatibility
@@ -308,8 +319,8 @@ pub fn create_multicast_socket(config: &MulticastConfig) -> crate::Result<UdpSoc
 
         // 8. Transfer to tokio
         let std_socket = unsafe { std::net::UdpSocket::from_raw_fd(fd) };
-        let tokio_socket = UdpSocket::from_std(std_socket)
-            .map_err(|e| Error::SocketConfig(e.to_string()))?;
+        let tokio_socket =
+            UdpSocket::from_std(std_socket).map_err(|e| Error::SocketConfig(e.to_string()))?;
 
         Ok(tokio_socket)
     }
@@ -323,15 +334,16 @@ pub fn create_multicast_socket(config: &MulticastConfig) -> crate::Result<UdpSoc
         let socket = Socket::new(Domain::IPV4, Type::DGRAM, Some(Protocol::UDP))
             .map_err(|e| Error::SocketConfig(e.to_string()))?;
         socket.set_reuse_address(true)?;
-        socket.bind(&SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), config.port).into())
+        socket
+            .bind(&SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), config.port).into())
             .map_err(|e| Error::SocketConfig(e.to_string()))?;
-        socket.join_multicast_v4(&config.multicast_ip, &config.interface_ip)
+        socket
+            .join_multicast_v4(&config.multicast_ip, &config.interface_ip)
             .map_err(|e| Error::MulticastJoin(e.to_string()))?;
         socket.set_multicast_ttl_v4(config.multicast_ttl)?;
         socket.set_nonblocking(true)?;
         let std_socket: std::net::UdpSocket = socket.into();
-        UdpSocket::from_std(std_socket)
-            .map_err(|e| Error::SocketConfig(e.to_string()))
+        UdpSocket::from_std(std_socket).map_err(|e| Error::SocketConfig(e.to_string()))
     }
 }
 

@@ -118,7 +118,11 @@ fn gzip_body(xml: &[u8]) -> Result<Vec<u8>, String> {
 }
 
 /// Shared logic for `/epg.xml` and `/epg.xml.gz`.
-async fn serve_export(state: &AppState, headers: &HeaderMap, gzip: bool) -> axum::http::Response<axum::body::Body> {
+async fn serve_export(
+    state: &AppState,
+    headers: &HeaderMap,
+    gzip: bool,
+) -> axum::http::Response<axum::body::Body> {
     if !state.epg_enabled() {
         return ApiResponse::<serde_json::Value>::error_with_status(
             StatusCode::NOT_FOUND,
@@ -183,7 +187,10 @@ pub async fn epg_xml(State(state): State<Arc<AppState>>, headers: HeaderMap) -> 
 }
 
 /// GET /epg.xml.gz — gzip-compressed XMLTV export.
-pub async fn epg_xml_gz(State(state): State<Arc<AppState>>, headers: HeaderMap) -> impl IntoResponse {
+pub async fn epg_xml_gz(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+) -> impl IntoResponse {
     serve_export(&state, &headers, true).await
 }
 

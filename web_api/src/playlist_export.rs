@@ -226,13 +226,25 @@ fn sort_channels(channels: &mut [OutChannel]) {
 fn playlist_sources(sources_json: &str, active: i64, region: Option<&str>) -> Vec<OutSource> {
     let Some(region) = region.map(str::trim).filter(|r| !r.is_empty()) else {
         let mut urls = raw_sources(sources_json);
-        if urls.is_empty() { return urls; }
-        let act = if active >= 0 && (active as usize) < urls.len() { active as usize } else { 0 };
-        if act > 0 { let first = urls.remove(act); urls.insert(0, first); }
+        if urls.is_empty() {
+            return urls;
+        }
+        let act = if active >= 0 && (active as usize) < urls.len() {
+            active as usize
+        } else {
+            0
+        };
+        if act > 0 {
+            let first = urls.remove(act);
+            urls.insert(0, first);
+        }
         return urls;
     };
     let arr: Vec<Value> = serde_json::from_str(sources_json).unwrap_or_default();
-    let active_id = arr.get(active.max(0) as usize).and_then(|v| v.get("id")).and_then(|v| v.as_u64());
+    let active_id = arr
+        .get(active.max(0) as usize)
+        .and_then(|v| v.get("id"))
+        .and_then(|v| v.as_u64());
     let mut filtered: Vec<Value> = Vec::new();
     for item in &arr {
         let service_region = item
@@ -246,7 +258,14 @@ fn playlist_sources(sources_json: &str, active: i64, region: Option<&str>) -> Ve
             filtered.push(item.clone());
         }
     }
-    let role_rank = |v: &Value| match v.get("role").and_then(|r| r.as_str()).unwrap_or("").trim().to_ascii_lowercase().as_str() {
+    let role_rank = |v: &Value| match v
+        .get("role")
+        .and_then(|r| r.as_str())
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase()
+        .as_str()
+    {
         "official" => 0u8,
         "supplement" => 1,
         _ => 2,
@@ -256,9 +275,18 @@ fn playlist_sources(sources_json: &str, active: i64, region: Option<&str>) -> Ve
     let act = if role_rank(&filtered.first().cloned().unwrap_or(Value::Null)) == 0 {
         0
     } else {
-        active_id.and_then(|id| filtered.iter().position(|v| v.get("id").and_then(|x| x.as_u64()) == Some(id))).unwrap_or(0)
+        active_id
+            .and_then(|id| {
+                filtered
+                    .iter()
+                    .position(|v| v.get("id").and_then(|x| x.as_u64()) == Some(id))
+            })
+            .unwrap_or(0)
     };
-    if act > 0 { let first = urls.remove(act); urls.insert(0, first); }
+    if act > 0 {
+        let first = urls.remove(act);
+        urls.insert(0, first);
+    }
     urls
 }
 
@@ -299,7 +327,8 @@ async fn load_channels(state: &AppState, region: Option<&str>) -> Vec<OutChannel
         }
     };
 
-    let mut channels: Vec<OutChannel> = rows.into_iter()
+    let mut channels: Vec<OutChannel> = rows
+        .into_iter()
         .filter_map(
             |(number, name, group, logo, tvg, sources, active, reg_status, reg_key, reg_src)| {
                 let urls = playlist_sources(&sources, active, region);
@@ -360,7 +389,11 @@ fn abs_url(base: &str, p: &str) -> String {
     if p.starts_with("http://") || p.starts_with("https://") || p.starts_with("//") {
         return p.to_string();
     }
-    let p = if p.starts_with('/') { p.to_string() } else { format!("/{}", p) };
+    let p = if p.starts_with('/') {
+        p.to_string()
+    } else {
+        format!("/{}", p)
+    };
     if base.is_empty() {
         p
     } else {
@@ -490,13 +523,21 @@ fn engine_url(raw: &str, base: &str) -> String {
         }
         // Same path shape /stream/:id 302s to (unicast_proxy_location).
         let rest = &t[7..];
-        let default_port: u16 = if lower.starts_with("rtsp://") { 554 } else { 80 };
+        let default_port: u16 = if lower.starts_with("rtsp://") {
+            554
+        } else {
+            80
+        };
         let (host_part, path_part) = match rest.find('/') {
             Some(pos) => (&rest[..pos], &rest[pos..]),
             None => (rest, "/"),
         };
         let host = ensure_host_port(host_part, default_port);
-        let prefix = if lower.starts_with("rtsp://") { "/rtsp/" } else { "/http/" };
+        let prefix = if lower.starts_with("rtsp://") {
+            "/rtsp/"
+        } else {
+            "/http/"
+        };
         return abs_url(base, &format!("{}{}{}", prefix, host, path_part));
     }
     // Unknown/odd shapes: keep the original URL rather than dropping the row.
@@ -757,9 +798,7 @@ fn m3u_entry_for_source(
     channel_catchup_cfg: Option<&(String, String, Option<u32>)>,
 ) -> M3uEntry {
     let (catchup, catchup_source, catchup_days) = match channel_catchup_cfg {
-        Some((mode, template, days)) => {
-            (Some(mode.clone()), Some(template.clone()), *days)
-        }
+        Some((mode, template, days)) => (Some(mode.clone()), Some(template.clone()), *days),
         None => (None, None, None),
     };
     M3uEntry {
@@ -816,7 +855,10 @@ async fn build_m3u(
         .get("name")
         .map(|s| s == "1" || s == "indexed")
         .unwrap_or(false);
-    let region = query.get("region").map(|s| s.trim().to_ascii_uppercase()).filter(|s| !s.is_empty());
+    let region = query
+        .get("region")
+        .map(|s| s.trim().to_ascii_uppercase())
+        .filter(|s| !s.is_empty());
     let channels = load_channels(state, region.as_deref()).await;
     let catchup_cfg = CatchupCfg::from_settings(&state.settings.timeshift);
 
@@ -845,14 +887,8 @@ async fn build_m3u(
         // so a player that keeps the first entry of a channel still sees replay.
         let channel_catchup_cfg = channel_catchup(c, &base, &catchup_cfg);
         for (i, src) in c.sources.iter().enumerate() {
-            let entry = m3u_entry_for_source(
-                c,
-                src,
-                i,
-                indexed,
-                &base,
-                channel_catchup_cfg.as_ref(),
-            );
+            let entry =
+                m3u_entry_for_source(c, src, i, indexed, &base, channel_catchup_cfg.as_ref());
             out.push_str(&entry.to_extinf());
             out.push('\n');
         }
@@ -889,14 +925,21 @@ pub async fn export_json(
         return disabled("JSON export disabled");
     }
     let base = base_url(&headers, &query, &state);
-    let region = query.get("region").map(|s| s.trim().to_ascii_uppercase()).filter(|s| !s.is_empty());
+    let region = query
+        .get("region")
+        .map(|s| s.trim().to_ascii_uppercase())
+        .filter(|s| !s.is_empty());
     let channels = load_channels(&state, region.as_deref()).await;
     let catchup_cfg = CatchupCfg::from_settings(&state.settings.timeshift);
     let mut out = Vec::with_capacity(channels.len());
     for c in &channels {
         let mut m = serde_json::Map::new();
         m.insert("name".into(), Value::String(c.name.clone()));
-        let mapped: Vec<String> = c.sources.iter().map(|s| engine_url(&s.url, &base)).collect();
+        let mapped: Vec<String> = c
+            .sources
+            .iter()
+            .map(|s| engine_url(&s.url, &base))
+            .collect();
         m.insert(
             "url".into(),
             Value::String(mapped.first().cloned().unwrap_or_default()),
@@ -911,7 +954,10 @@ pub async fn export_json(
             m.insert("catchup".into(), Value::String(mode));
             m.insert("catchup_source".into(), Value::String(template));
             if let Some(d) = days {
-                m.insert("catchup_days".into(), Value::Number(serde_json::Number::from(d)));
+                m.insert(
+                    "catchup_days".into(),
+                    Value::Number(serde_json::Number::from(d)),
+                );
             }
         }
         if let Some(l) = &c.logo {
@@ -930,14 +976,16 @@ pub async fn export_json(
         .status(StatusCode::OK)
         .header(header::CONTENT_TYPE, "application/json; charset=utf-8")
         .header(header::CACHE_CONTROL, "no-store")
-        .body(axum::body::Body::from(serde_json::to_string_pretty(&out).unwrap_or_else(|_| "[]".into())))
+        .body(axum::body::Body::from(
+            serde_json::to_string_pretty(&out).unwrap_or_else(|_| "[]".into()),
+        ))
         .unwrap()
 }
 
 #[cfg(test)]
 mod tests {
     use super::{
-        cctv_key, catchup_out, catchup_out_cfg, channel_catchup, engine_catchup_url, engine_url,
+        catchup_out, catchup_out_cfg, cctv_key, channel_catchup, engine_catchup_url, engine_url,
         epg_hint_url, group_rank, is_unicast_url, m3u_entry_for_source, playlist_sources,
         raw_sources, sort_channels, source_exports_catchup, synth_catchup_segment, url_with_tag,
         CatchupCfg, OutChannel, OutSource,
@@ -1167,7 +1215,11 @@ mod tests {
         };
         // Off by default: nothing is invented.
         assert!(catchup_out_cfg(&unicast, BASE, &CatchupCfg::off()).is_none());
-        assert!(!source_exports_catchup(&unicast.url, None, &CatchupCfg::off()));
+        assert!(!source_exports_catchup(
+            &unicast.url,
+            None,
+            &CatchupCfg::off()
+        ));
 
         let (mode, tpl, _) = catchup_out_cfg(&unicast, BASE, &cfg).expect("fallback synthesizes");
         assert_eq!(mode, "append");
@@ -1184,7 +1236,10 @@ mod tests {
         };
         let (mode, tpl, _) = catchup_out_cfg(&declared, BASE, &cfg).expect("declared template");
         assert_eq!(mode, "default");
-        assert!(tpl.starts_with("http://192.168.1.1:8080/http/gw:80/ch?playseek="), "{tpl}");
+        assert!(
+            tpl.starts_with("http://192.168.1.1:8080/http/gw:80/ch?playseek="),
+            "{tpl}"
+        );
     }
 
     /// The synthesized segment follows `[timeshift]`: parameter names, the
@@ -1241,7 +1296,8 @@ mod tests {
             catchup_source: Some("http://10.0.0.5:8080/ch?playseek=${(b)YmdHMS}".into()),
             catchup_days: Some(7),
         };
-        let (mode, tpl, days) = catchup_out(&unicast, BASE).expect("unicast source exports catch-up");
+        let (mode, tpl, days) =
+            catchup_out(&unicast, BASE).expect("unicast source exports catch-up");
         assert_eq!(mode, "default");
         assert!(tpl.starts_with("http://192.168.1.1:8080/http/"), "{tpl}");
         assert_eq!(days, Some(7));
@@ -1361,7 +1417,8 @@ mod tests {
         assert_eq!(days, Some(7));
 
         // A multicast-only channel has nothing to replay through.
-        let mut live_only = channel_with(vec![tagged("rtp://239.1.1.2:1234", "组播-HD-50fps", None)]);
+        let mut live_only =
+            channel_with(vec![tagged("rtp://239.1.1.2:1234", "组播-HD-50fps", None)]);
         live_only.sources[0].catchup = None;
         assert!(channel_catchup(&live_only, BASE, &CatchupCfg::off()).is_none());
     }
@@ -1407,7 +1464,10 @@ mod tests {
         ]);
         let (_, template, _) =
             channel_catchup(&c, BASE, &CatchupCfg::off()).expect("channel has replay");
-        assert!(template.contains("hd-a.smil"), "stored order decides: {template}");
+        assert!(
+            template.contains("hd-a.smil"),
+            "stored order decides: {template}"
+        );
     }
 
     /// Regression: SrcBox imported the exported playlist as one channel per
@@ -1431,11 +1491,7 @@ mod tests {
         );
         supplement_unicast.catchup = Some("shift".into());
         supplement_unicast.catchup_days = Some(3);
-        let c = channel_with(vec![
-            official_mcast,
-            official_unicast,
-            supplement_unicast,
-        ]);
+        let c = channel_with(vec![official_mcast, official_unicast, supplement_unicast]);
         let cfg = CatchupCfg::off();
         let replay = channel_catchup(&c, BASE, &cfg).expect("channel has replay");
         assert!(replay.1.contains("/rtsp/h:554/official-hd.smil?playseek="));
@@ -1448,26 +1504,15 @@ mod tests {
             let extinf = entry.to_extinf();
             assert!(extinf.contains("catchup=\"default\""), "{extinf}");
             assert!(extinf.contains("catchup-days=\"7\""), "{extinf}");
-            assert!(extinf.contains("/rtsp/h:554/official-hd.smil?playseek="), "{extinf}");
+            assert!(
+                extinf.contains("/rtsp/h:554/official-hd.smil?playseek="),
+                "{extinf}"
+            );
         }
-        let multicast = m3u_entry_for_source(
-            &c,
-            &c.sources[0],
-            0,
-            false,
-            BASE,
-            Some(&replay),
-        );
+        let multicast = m3u_entry_for_source(&c, &c.sources[0], 0, false, BASE, Some(&replay));
         assert!(multicast.url.contains("/rtp/239.1.1.1:1234"));
         assert!(multicast.url.contains("$组播-HD-50fps"));
-        let unicast = m3u_entry_for_source(
-            &c,
-            &c.sources[1],
-            1,
-            false,
-            BASE,
-            Some(&replay),
-        );
+        let unicast = m3u_entry_for_source(&c, &c.sources[1], 1, false, BASE, Some(&replay));
         assert!(unicast.url.contains("/rtsp/h:554/official-hd.smil"));
         assert_ne!(multicast.url, unicast.url);
 
@@ -1492,7 +1537,10 @@ mod tests {
     #[test]
     fn epg_hint_carries_an_hourly_cache_busting_stamp() {
         let hint = epg_hint_url("http://192.168.88.254:8089");
-        assert!(hint.starts_with("http://192.168.88.254:8089/epg.xml?v="), "{hint}");
+        assert!(
+            hint.starts_with("http://192.168.88.254:8089/epg.xml?v="),
+            "{hint}"
+        );
         let stamp = hint.rsplit("?v=").next().unwrap();
         assert_eq!(stamp.len(), 10, "YYYYMMDDHH in China time: {stamp}");
         assert!(stamp.chars().all(|c| c.is_ascii_digit()), "{stamp}");
@@ -1509,12 +1557,28 @@ mod tests {
         ]"#;
         let hz = playlist_sources(stored, 1, Some("hz"));
         assert_eq!(hz.len(), 2);
-        assert_eq!(hz[0].url, "rtp://239.1.1.3:5140", "official leads in a region");
+        assert_eq!(
+            hz[0].url, "rtp://239.1.1.3:5140",
+            "official leads in a region"
+        );
         assert_eq!(hz[1].url, "rtp://239.1.1.2:5140");
         let sz = playlist_sources(stored, 1, Some("SZ"));
-        assert_eq!(sz.iter().map(|s| s.url.as_str()).collect::<Vec<_>>(), vec!["rtp://239.1.1.3:5140", "rtp://239.1.1.1:5140"]);
-        assert_eq!(playlist_sources(stored, 0, Some("XX")).iter().map(|s| s.url.as_str()).collect::<Vec<_>>(), vec!["rtp://239.1.1.3:5140"]);
-        assert_eq!(playlist_sources(stored, 0, None).len(), 3, "unfiltered export remains backward-compatible");
+        assert_eq!(
+            sz.iter().map(|s| s.url.as_str()).collect::<Vec<_>>(),
+            vec!["rtp://239.1.1.3:5140", "rtp://239.1.1.1:5140"]
+        );
+        assert_eq!(
+            playlist_sources(stored, 0, Some("XX"))
+                .iter()
+                .map(|s| s.url.as_str())
+                .collect::<Vec<_>>(),
+            vec!["rtp://239.1.1.3:5140"]
+        );
+        assert_eq!(
+            playlist_sources(stored, 0, None).len(),
+            3,
+            "unfiltered export remains backward-compatible"
+        );
     }
 
     #[test]
@@ -1570,7 +1634,9 @@ mod tests {
         ));
         let cfg = omni_core_logic::database::DatabaseConfig::sqlite(path.to_str().unwrap());
         let pool = omni_core_logic::database::create_pool(&cfg).await.unwrap();
-        omni_core_logic::database::run_migrations(&pool).await.unwrap();
+        omni_core_logic::database::run_migrations(&pool)
+            .await
+            .unwrap();
         let state = Arc::new(
             AppState::new(
                 pool,
@@ -1652,7 +1718,11 @@ mod tests {
         let fs = load_channels(&state, Some("FS")).await;
         assert_eq!(fs.len(), 1);
         assert_eq!(
-            fs[0].sources.iter().map(|s| s.url.as_str()).collect::<Vec<_>>(),
+            fs[0]
+                .sources
+                .iter()
+                .map(|s| s.url.as_str())
+                .collect::<Vec<_>>(),
             vec!["rtp://239.1.1.3:5140"]
         );
         assert!(

@@ -193,9 +193,7 @@ impl Settings {
                 let settings = Self::parse(&content)?;
                 Ok((settings, true))
             }
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                Ok((Self::default(), false))
-            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok((Self::default(), false)),
             Err(e) => Err(e.into()),
         }
     }
@@ -519,7 +517,9 @@ pub struct IgmpSettings {
 
 impl Default for IgmpSettings {
     fn default() -> Self {
-        Self { auto_fallback: true }
+        Self {
+            auto_fallback: true,
+        }
     }
 }
 
@@ -714,9 +714,8 @@ pub struct HttpTemplateSettings {
 impl Default for HttpTemplateSettings {
     fn default() -> Self {
         Self {
-            template:
-                "http://replay.example.com/channel/{channel}?btime={btime}&etime={etime}"
-                    .to_string(),
+            template: "http://replay.example.com/channel/{channel}?btime={btime}&etime={etime}"
+                .to_string(),
         }
     }
 }
@@ -978,7 +977,10 @@ mod tests {
         assert_eq!(settings.network.multicast_ttl, 64);
         assert_eq!(settings.network.multicast_recv_buffer_mb, 16);
         assert_eq!(settings.network.recv_buffer_size_bytes(), 16 * 1024 * 1024);
-        assert_eq!(settings.network.multicast_interface.as_deref(), Some("eth2"));
+        assert_eq!(
+            settings.network.multicast_interface.as_deref(),
+            Some("eth2")
+        );
         assert_eq!(settings.network.igmp_version_u8().unwrap(), 3);
 
         // [database]
@@ -1045,7 +1047,10 @@ mod tests {
         s.timeshift.default_mode = "http_template".to_string();
         s.timeshift.http_template.template = "http://x/{channel}".to_string();
         let cfg = s.timeshift.to_timeshift_config().unwrap();
-        assert!(matches!(cfg.default_mode, TimeshiftMode::HttpTemplate { .. }));
+        assert!(matches!(
+            cfg.default_mode,
+            TimeshiftMode::HttpTemplate { .. }
+        ));
     }
 
     #[test]

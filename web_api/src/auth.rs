@@ -33,7 +33,8 @@ use reqwest::redirect::Policy;
 pub const DEFAULT_EDS_URL: &str = "http://eds.iptv.gd.cn:8082/EDS/jsp/AuthenticationURL";
 
 /// Portal UA the settop box sends; some portal nodes reject empty/bot UAs.
-const PORTAL_UA: &str = "Mozilla/5.0 (X11; U; Linux i686; en-US) AppleWebKit/534.0 (KHTML, like Gecko)";
+const PORTAL_UA: &str =
+    "Mozilla/5.0 (X11; U; Linux i686; en-US) AppleWebKit/534.0 (KHTML, like Gecko)";
 
 /// One operator handshake configuration (built from an `iptv_interfaces` row).
 #[derive(Debug, Clone, Default)]
@@ -98,10 +99,7 @@ fn build_client(cfg: &EdsAuthConfig) -> Result<reqwest::Client, String> {
             continue;
         }
         let Some((name, value)) = line.split_once(':') else {
-            return Err(format!(
-                "请求头格式错误（应为 `Name: value`）：{}",
-                line
-            ));
+            return Err(format!("请求头格式错误（应为 `Name: value`）：{}", line));
         };
         let name = reqwest::header::HeaderName::from_bytes(name.trim().as_bytes())
             .map_err(|e| format!("请求头名称非法 `{}`：{}", name.trim(), e))?;
@@ -112,7 +110,9 @@ fn build_client(cfg: &EdsAuthConfig) -> Result<reqwest::Client, String> {
     if !headers.is_empty() {
         builder = builder.default_headers(headers);
     }
-    builder.build().map_err(|e| format!("HTTP 客户端初始化失败：{}", e))
+    builder
+        .build()
+        .map_err(|e| format!("HTTP 客户端初始化失败：{}", e))
 }
 
 /// Minimal cookie jar: enough for the portal's own session pairs.
@@ -221,11 +221,7 @@ async fn jar_get(
 }
 
 fn snippet(body: &str) -> String {
-    let cleaned: String = body
-        .chars()
-        .filter(|c| !c.is_control())
-        .take(240)
-        .collect();
+    let cleaned: String = body.chars().filter(|c| !c.is_control()).take(240).collect();
     cleaned.trim().to_string()
 }
 
@@ -308,7 +304,10 @@ fn build_authinfo(password: &str, token: &str, account: &str, mac: &str) -> Stri
     let plain = format!("{rnd}${token}${account}$$${mac}$$CTC");
     let mut key_bytes = [0u8; 24];
     key_bytes.copy_from_slice(key.as_bytes());
-    hex_upper(&des_impl::des3_ecb_pkcs7_encrypt(&key_bytes, plain.as_bytes()))
+    hex_upper(&des_impl::des3_ecb_pkcs7_encrypt(
+        &key_bytes,
+        plain.as_bytes(),
+    ))
 }
 
 /// Run the whole handshake and return the channel inventory page.
@@ -389,7 +388,12 @@ pub async fn fetch_channel_page(cfg: &EdsAuthConfig) -> Result<EdsChannelPage, S
     notes.push(format!("已取得 EncryToken（{} 字节）", token.len()));
 
     // 3. authinfo (DES-3) + session token exchange.
-    let authinfo = build_authinfo(&cfg.password, &token, cfg.account.trim(), cfg.stb_mac.trim());
+    let authinfo = build_authinfo(
+        &cfg.password,
+        &token,
+        cfg.account.trim(),
+        cfg.stb_mac.trim(),
+    );
     let token_url = format!("{}/EPG/oauth/v2/token", base_url);
     let response = jar_get(
         &client,
@@ -516,8 +520,7 @@ mod des_impl {
                     chunk[i * 4 + 3],
                 ]);
             }
-            let (mut a, mut b, mut c, mut d) =
-                (state[0], state[1], state[2], state[3]);
+            let (mut a, mut b, mut c, mut d) = (state[0], state[1], state[2], state[3]);
             for i in 0..64 {
                 let (f, g) = match i {
                     0..=15 => ((b & c) | (!b & d), i),
@@ -550,8 +553,8 @@ mod des_impl {
 
     const IP: [u8; 64] = [
         58, 50, 42, 34, 26, 18, 10, 2, 60, 52, 44, 36, 28, 20, 12, 4, 62, 54, 46, 38, 30, 22, 14,
-        6, 64, 56, 48, 40, 32, 24, 16, 8, 57, 49, 41, 33, 25, 17, 9, 1, 59, 51, 43, 35, 27, 19,
-        11, 3, 61, 53, 45, 37, 29, 21, 13, 5, 63, 55, 47, 39, 31, 23, 15, 7,
+        6, 64, 56, 48, 40, 32, 24, 16, 8, 57, 49, 41, 33, 25, 17, 9, 1, 59, 51, 43, 35, 27, 19, 11,
+        3, 61, 53, 45, 37, 29, 21, 13, 5, 63, 55, 47, 39, 31, 23, 15, 7,
     ];
     const FP: [u8; 64] = [
         40, 8, 48, 16, 56, 24, 64, 32, 39, 7, 47, 15, 55, 23, 63, 31, 38, 6, 46, 14, 54, 22, 62,
@@ -567,26 +570,25 @@ mod des_impl {
         19, 13, 30, 6, 22, 11, 4, 25,
     ];
     const PC1: [u8; 56] = [
-        57, 49, 41, 33, 25, 17, 9, 1, 58, 50, 42, 34, 26, 18, 10, 2, 59, 51, 43, 35, 27, 19, 11,
-        3, 60, 52, 44, 36, 63, 55, 47, 39, 31, 23, 15, 7, 62, 54, 46, 38, 30, 22, 14, 6, 61, 53,
-        45, 37, 29, 21, 13, 5, 28, 20, 12, 4,
+        57, 49, 41, 33, 25, 17, 9, 1, 58, 50, 42, 34, 26, 18, 10, 2, 59, 51, 43, 35, 27, 19, 11, 3,
+        60, 52, 44, 36, 63, 55, 47, 39, 31, 23, 15, 7, 62, 54, 46, 38, 30, 22, 14, 6, 61, 53, 45,
+        37, 29, 21, 13, 5, 28, 20, 12, 4,
     ];
     const PC2: [u8; 48] = [
-        14, 17, 11, 24, 1, 5, 3, 28, 15, 6, 21, 10, 23, 19, 12, 4, 26, 8, 16, 7, 27, 20, 13, 2,
-        41, 52, 31, 37, 47, 55, 30, 40, 51, 45, 33, 48, 44, 49, 39, 56, 34, 53, 46, 42, 50, 36,
-        29, 32,
+        14, 17, 11, 24, 1, 5, 3, 28, 15, 6, 21, 10, 23, 19, 12, 4, 26, 8, 16, 7, 27, 20, 13, 2, 41,
+        52, 31, 37, 47, 55, 30, 40, 51, 45, 33, 48, 44, 49, 39, 56, 34, 53, 46, 42, 50, 36, 29, 32,
     ];
     const SHIFTS: [u32; 16] = [1, 1, 2, 2, 2, 2, 2, 2, 1, 2, 2, 2, 2, 2, 2, 1];
     const SBOX: [[u8; 64]; 8] = [
         [
-            14, 4, 13, 1, 2, 15, 11, 8, 3, 10, 6, 12, 5, 9, 0, 7, 0, 15, 7, 4, 14, 2, 13, 1, 10,
-            6, 12, 11, 9, 5, 3, 8, 4, 1, 14, 8, 13, 6, 2, 11, 15, 12, 9, 7, 3, 10, 5, 0, 15, 12,
-            8, 2, 4, 9, 1, 7, 5, 11, 3, 14, 10, 0, 6, 13,
+            14, 4, 13, 1, 2, 15, 11, 8, 3, 10, 6, 12, 5, 9, 0, 7, 0, 15, 7, 4, 14, 2, 13, 1, 10, 6,
+            12, 11, 9, 5, 3, 8, 4, 1, 14, 8, 13, 6, 2, 11, 15, 12, 9, 7, 3, 10, 5, 0, 15, 12, 8, 2,
+            4, 9, 1, 7, 5, 11, 3, 14, 10, 0, 6, 13,
         ],
         [
-            15, 1, 8, 14, 6, 11, 3, 4, 9, 7, 2, 13, 12, 0, 5, 10, 3, 13, 4, 7, 15, 2, 8, 14, 12,
-            0, 1, 10, 6, 9, 11, 5, 0, 14, 7, 11, 10, 4, 13, 1, 5, 8, 12, 6, 9, 3, 2, 15, 13, 8, 10,
-            1, 3, 15, 4, 2, 11, 6, 7, 12, 0, 5, 14, 9,
+            15, 1, 8, 14, 6, 11, 3, 4, 9, 7, 2, 13, 12, 0, 5, 10, 3, 13, 4, 7, 15, 2, 8, 14, 12, 0,
+            1, 10, 6, 9, 11, 5, 0, 14, 7, 11, 10, 4, 13, 1, 5, 8, 12, 6, 9, 3, 2, 15, 13, 8, 10, 1,
+            3, 15, 4, 2, 11, 6, 7, 12, 0, 5, 14, 9,
         ],
         [
             10, 0, 9, 14, 6, 3, 15, 5, 1, 13, 12, 7, 11, 4, 2, 8, 13, 7, 0, 9, 3, 4, 6, 10, 2, 8,
@@ -599,9 +601,9 @@ mod des_impl {
             10, 1, 13, 8, 9, 4, 5, 11, 12, 7, 2, 14,
         ],
         [
-            2, 12, 4, 1, 7, 10, 11, 6, 8, 5, 3, 15, 13, 0, 14, 9, 14, 11, 2, 12, 4, 7, 13, 1, 5,
-            0, 15, 10, 3, 9, 8, 6, 4, 2, 1, 11, 10, 13, 7, 8, 15, 9, 12, 5, 6, 3, 0, 14, 11, 8, 12,
-            7, 1, 14, 2, 13, 6, 15, 0, 9, 10, 4, 5, 3,
+            2, 12, 4, 1, 7, 10, 11, 6, 8, 5, 3, 15, 13, 0, 14, 9, 14, 11, 2, 12, 4, 7, 13, 1, 5, 0,
+            15, 10, 3, 9, 8, 6, 4, 2, 1, 11, 10, 13, 7, 8, 15, 9, 12, 5, 6, 3, 0, 14, 11, 8, 12, 7,
+            1, 14, 2, 13, 6, 15, 0, 9, 10, 4, 5, 3,
         ],
         [
             12, 1, 10, 15, 9, 2, 6, 8, 0, 13, 3, 4, 14, 7, 5, 11, 10, 15, 4, 2, 7, 12, 9, 5, 6, 1,
@@ -609,14 +611,14 @@ mod des_impl {
             9, 5, 15, 10, 11, 14, 1, 7, 6, 0, 8, 13,
         ],
         [
-            4, 11, 2, 14, 15, 0, 8, 13, 3, 12, 9, 7, 5, 10, 6, 1, 13, 0, 11, 7, 4, 9, 1, 10, 14,
-            3, 5, 12, 2, 15, 8, 6, 1, 4, 11, 13, 12, 3, 7, 14, 10, 15, 6, 8, 0, 5, 9, 2, 6, 11, 13,
-            8, 1, 4, 10, 7, 9, 5, 0, 15, 14, 2, 3, 12,
+            4, 11, 2, 14, 15, 0, 8, 13, 3, 12, 9, 7, 5, 10, 6, 1, 13, 0, 11, 7, 4, 9, 1, 10, 14, 3,
+            5, 12, 2, 15, 8, 6, 1, 4, 11, 13, 12, 3, 7, 14, 10, 15, 6, 8, 0, 5, 9, 2, 6, 11, 13, 8,
+            1, 4, 10, 7, 9, 5, 0, 15, 14, 2, 3, 12,
         ],
         [
-            13, 2, 8, 4, 6, 15, 11, 1, 10, 9, 3, 14, 5, 0, 12, 7, 1, 15, 13, 8, 10, 3, 7, 4, 12,
-            5, 6, 11, 0, 14, 9, 2, 7, 11, 4, 1, 9, 12, 14, 2, 0, 6, 10, 13, 15, 3, 5, 8, 2, 1, 14,
-            7, 4, 10, 8, 13, 15, 12, 9, 0, 3, 5, 6, 11,
+            13, 2, 8, 4, 6, 15, 11, 1, 10, 9, 3, 14, 5, 0, 12, 7, 1, 15, 13, 8, 10, 3, 7, 4, 12, 5,
+            6, 11, 0, 14, 9, 2, 7, 11, 4, 1, 9, 12, 14, 2, 0, 6, 10, 13, 15, 3, 5, 8, 2, 1, 14, 7,
+            4, 10, 8, 13, 15, 12, 9, 0, 3, 5, 6, 11,
         ],
     ];
 
@@ -751,7 +753,10 @@ mod tests {
     #[test]
     fn md5_matches_openssl_vector() {
         let digest = des_impl::md5(b"13145200");
-        assert_eq!(hex_upper(&digest).to_lowercase(), "9a30c64b7a24aa724a8be975e291b1ce");
+        assert_eq!(
+            hex_upper(&digest).to_lowercase(),
+            "9a30c64b7a24aa724a8be975e291b1ce"
+        );
     }
 
     #[test]
@@ -760,14 +765,18 @@ mod tests {
         let key: [u8; 8] = hex_bytes("133457799BBCDFF1").try_into().unwrap();
         let schedule = des_impl::key_schedule(&key);
         let block: [u8; 8] = hex_bytes("0123456789ABCDEF").try_into().unwrap();
-        assert_eq!(hex_upper(&des_impl::block_op(&schedule, &block, false)), "85E813540F0AB405");
+        assert_eq!(
+            hex_upper(&des_impl::block_op(&schedule, &block, false)),
+            "85E813540F0AB405"
+        );
     }
 
     #[test]
     fn des3_matches_openssl_vector() {
         // key 0123456789ABCDEF23456789ABCDEF01456789ABCDEF0123 pt 0123456789ABCDEF
-        let key: [u8; 24] =
-            hex_bytes("0123456789ABCDEF23456789ABCDEF01456789ABCDEF0123").try_into().unwrap();
+        let key: [u8; 24] = hex_bytes("0123456789ABCDEF23456789ABCDEF01456789ABCDEF0123")
+            .try_into()
+            .unwrap();
         let out = des_impl::des3_ecb_pkcs7_encrypt(&key, &hex_bytes("0123456789ABCDEF"));
         assert_eq!(hex_upper(&out[..8]), "F2AFD84EE809E2B5");
     }
@@ -794,7 +803,9 @@ mod tests {
     fn authinfo_is_hex_and_block_aligned() {
         let value = build_authinfo("13145200", "ABC", "076944638117", "50:01:6B:DC:AB:7E");
         assert!(value.len() % 16 == 0);
-        assert!(value.chars().all(|c| c.is_ascii_hexdigit() && !c.is_ascii_lowercase()));
+        assert!(value
+            .chars()
+            .all(|c| c.is_ascii_hexdigit() && !c.is_ascii_lowercase()));
         // `rnd$token$user$$$mac$$CTC` is longer than 8 bytes, so at least 2 blocks.
         assert!(value.len() / 16 >= 2);
     }
@@ -802,14 +813,18 @@ mod tests {
     #[test]
     fn origin_of_keeps_authority_only() {
         assert_eq!(
-            origin_of("http://183.59.173.135:8082/EPG/jsp/AuthenticationURL?Action=Login").as_deref(),
+            origin_of("http://183.59.173.135:8082/EPG/jsp/AuthenticationURL?Action=Login")
+                .as_deref(),
             Some("http://183.59.173.135:8082")
         );
     }
 
     #[test]
     fn eds_entry_url_appends_action() {
-        let url = eds_entry_url("http://eds.iptv.gd.cn:8082/EDS/jsp/AuthenticationURL", "076944638117");
+        let url = eds_entry_url(
+            "http://eds.iptv.gd.cn:8082/EDS/jsp/AuthenticationURL",
+            "076944638117",
+        );
         assert_eq!(
             url,
             "http://eds.iptv.gd.cn:8082/EDS/jsp/AuthenticationURL?UserID=076944638117&Action=Login"
@@ -819,7 +834,10 @@ mod tests {
     #[test]
     fn json_extraction_handles_wrapping_object() {
         let body = r#"{"data":{"EncryToken":"ABC123"}}"#;
-        assert_eq!(extract_json_str(body, "EncryToken").as_deref(), Some("ABC123"));
+        assert_eq!(
+            extract_json_str(body, "EncryToken").as_deref(),
+            Some("ABC123")
+        );
     }
 
     #[test]

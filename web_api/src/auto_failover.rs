@@ -30,7 +30,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use omni_core_logic::channel_manager::{FailoverOrchestrator, WatchdogTunables};
-use omni_core_network::{ChannelRegistry, SourceAddr, SourcePolicy, parse_multicast_addr};
+use omni_core_network::{parse_multicast_addr, ChannelRegistry, SourceAddr, SourcePolicy};
 use sqlx::{Pool, Sqlite};
 use tokio::sync::RwLock;
 
@@ -65,7 +65,11 @@ pub struct TunablesSnapshot {
 /// What the watchdog decided during phase 1 (no awaits allowed there).
 enum Action {
     /// Persist a bad verdict for (channel, source index). idx resolved later.
-    PersistBad { cid: u32, addr: SourceAddr, kind: &'static str },
+    PersistBad {
+        cid: u32,
+        addr: SourceAddr,
+        kind: &'static str,
+    },
     /// Real data is flowing again (or for the first time this session):
     /// write/refresh the ok marker (clears any previous bad verdict too).
     MarkOk { cid: u32, addr: SourceAddr },
@@ -144,9 +148,7 @@ async fn tick(
             let pk = ch.packets_total;
             let bt = ch.bytes_total;
 
-            let entry = prev_map
-                .entry(key.clone())
-                .or_insert_with(Prev::default);
+            let entry = prev_map.entry(key.clone()).or_insert_with(Prev::default);
             let grew = pk > entry.packets || bt > entry.bytes;
             let had_data = bt > 0 || pk > 0 || entry.bytes > 0 || entry.packets > 0;
             entry.packets = pk;
@@ -176,7 +178,9 @@ async fn tick(
                 continue;
             }
 
-            let Some((cid, is_active)) = resolved else { continue };
+            let Some((cid, is_active)) = resolved else {
+                continue;
+            };
             if !is_active {
                 continue; // only auto-switch the channel's ACTIVE multicast
             }

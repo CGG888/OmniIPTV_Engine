@@ -23,18 +23,17 @@ use tokio::io::AsyncReadExt;
 use omni_core_logic::channel_manager::{FailoverConfig, SourceHealth, WatchdogTunables};
 use omni_core_logic::settings::Settings;
 use omni_core_network::{
-    parse_multicast_addr, prefer_source, prefer_source_in, same_source, same_source_in,
-    Admission, ChannelKey, SourceAddr,
-    SourcePolicy,
+    parse_multicast_addr, prefer_source, prefer_source_in, same_source, same_source_in, Admission,
+    ChannelKey, SourceAddr, SourcePolicy,
 };
 
-use super::state::AppState;
-use crate::upstream;
-use crate::seek;
-use super::m3u_exporter::{parse_m3u, ParsedM3uEntry};
-use super::web_assets;
 use super::config_file;
+use super::m3u_exporter::{parse_m3u, ParsedM3uEntry};
 use super::net_ifaces;
+use super::state::AppState;
+use super::web_assets;
+use crate::seek;
+use crate::upstream;
 
 /// API response wrapper
 ///
@@ -99,7 +98,13 @@ pub async fn health_check() -> impl IntoResponse {
 
 /// GET /api/status - Server status
 pub async fn get_status(State(state): State<Arc<AppState>>) -> impl IntoResponse {
-    let channel_count = state.channel_manager.read().await.get_channels().await.len() as u32;
+    let channel_count = state
+        .channel_manager
+        .read()
+        .await
+        .get_channels()
+        .await
+        .len() as u32;
     let uptime = state.uptime_secs();
 
     ApiResponse::success(json!({
@@ -118,8 +123,13 @@ pub async fn get_status(State(state): State<Arc<AppState>>) -> impl IntoResponse
 pub async fn get_metrics(State(state): State<Arc<AppState>>) -> impl IntoResponse {
     use omni_core_logic::METRICS;
 
-    let channel_count =
-        state.channel_manager.read().await.get_channels().await.len() as u64;
+    let channel_count = state
+        .channel_manager
+        .read()
+        .await
+        .get_channels()
+        .await
+        .len() as u64;
     METRICS.uptime_seconds.set(state.uptime_secs());
     METRICS.active_channels.set(channel_count);
 
@@ -164,8 +174,9 @@ struct DiagDbSnapshot {
     at: std::time::Instant,
 }
 
-static DIAG_DB_SNAPSHOT: std::sync::OnceLock<std::sync::Mutex<Option<std::sync::Arc<DiagDbSnapshot>>>> =
-    std::sync::OnceLock::new();
+static DIAG_DB_SNAPSHOT: std::sync::OnceLock<
+    std::sync::Mutex<Option<std::sync::Arc<DiagDbSnapshot>>>,
+> = std::sync::OnceLock::new();
 
 /// Row-set snapshot TTL for [`DiagDbSnapshot`].
 const DIAG_DB_SNAPSHOT_TTL: std::time::Duration = std::time::Duration::from_secs(1);
@@ -174,9 +185,7 @@ const DIAG_DB_SNAPSHOT_TTL: std::time::Duration = std::time::Duration::from_secs
 ///
 /// The mutex is only ever held for the short cache-hit check, never across an
 /// `.await`, so a plain `std::sync::Mutex` is safe here.
-async fn diag_db_snapshot(
-    db: &sqlx::Pool<sqlx::Sqlite>,
-) -> std::sync::Arc<DiagDbSnapshot> {
+async fn diag_db_snapshot(db: &sqlx::Pool<sqlx::Sqlite>) -> std::sync::Arc<DiagDbSnapshot> {
     let cache = DIAG_DB_SNAPSHOT.get_or_init(|| std::sync::Mutex::new(None));
     {
         let guard = cache.lock().unwrap();
@@ -243,23 +252,25 @@ pub(crate) async fn build_diag(state: &Arc<AppState>) -> Value {
 
     // channel number -> (group, logo, tvg_id) metadata from the DB.
     let db_rows = diag_db_snapshot(&state.db).await;
-    let meta_by_number:
-        std::collections::HashMap<i64, (Option<String>, Option<String>, Option<String>)> =
-        db_rows
-            .meta
-            .iter()
-            .cloned()
-            .map(|(n, g, l, t)| (n, (g, l, t)))
-            .collect();
+    let meta_by_number: std::collections::HashMap<
+        i64,
+        (Option<String>, Option<String>, Option<String>),
+    > = db_rows
+        .meta
+        .iter()
+        .cloned()
+        .map(|(n, g, l, t)| (n, (g, l, t)))
+        .collect();
 
     // Per-source play results (recorded when a user actually plays a channel
     // from the console). Key: (channel_id, source_index) → (ok, err, at_ms).
-    let play_by_source: std::collections::HashMap<(i64, i64), (bool, Option<String>, i64)> = db_rows
-        .play
-        .iter()
-        .cloned()
-        .map(|(cid, idx, ok, err, at)| ((cid, idx), (ok != 0, err, at)))
-        .collect();
+    let play_by_source: std::collections::HashMap<(i64, i64), (bool, Option<String>, i64)> =
+        db_rows
+            .play
+            .iter()
+            .cloned()
+            .map(|(cid, idx, ok, err, at)| ((cid, idx), (ok != 0, err, at)))
+            .collect();
 
     // Persisted no-data/stalled verdicts (server watchdog). Key: (channel, idx)
     // → (state, at_ms). Survives channel drain / restart.
@@ -452,19 +463,17 @@ pub(crate) async fn build_diag(state: &Arc<AppState>) -> Value {
     // channel "has EPG" when it declares a tvg-id (`epg_channel_id`) OR owns
     // an alias row; association writes aliases, not epg_channel_id, so the
     // list badge must not depend on the M3U tvg-id alone.
-    let alias_pks: HashSet<i64> = sqlx::query_scalar::<_, i64>(
-        "SELECT DISTINCT channel_pk FROM epg_aliases",
-    )
-    .fetch_all(&state.db)
-    .await
-    .unwrap_or_default()
-    .into_iter()
-    .collect();
+    let alias_pks: HashSet<i64> =
+        sqlx::query_scalar::<_, i64>("SELECT DISTINCT channel_pk FROM epg_aliases")
+            .fetch_all(&state.db)
+            .await
+            .unwrap_or_default()
+            .into_iter()
+            .collect();
 
     // The same catch-up rule the playlist export uses, so the console badge and
     // the exported /iptv.m3u can never disagree (see `source_exports_catchup`).
-    let catchup_cfg =
-        crate::playlist_export::CatchupCfg::from_settings(&state.settings.timeshift);
+    let catchup_cfg = crate::playlist_export::CatchupCfg::from_settings(&state.settings.timeshift);
     let channels_status: Vec<Value> = channel_status
         .iter()
         .map(|(c, cb)| {
@@ -475,9 +484,9 @@ pub(crate) async fn build_diag(state: &Arc<AppState>) -> Value {
                 .source_policy
                 .active_of(c.id)
                 .and_then(|a| {
-                    c.sources.iter().position(|s| {
-                        omni_core_network::parse_multicast_addr(&s.url) == Some(a)
-                    })
+                    c.sources
+                        .iter()
+                        .position(|s| omni_core_network::parse_multicast_addr(&s.url) == Some(a))
                 })
                 .unwrap_or(c.active_source);
             let meta = meta_by_number.get(&(c.id as i64));
@@ -567,29 +576,26 @@ pub(crate) async fn build_diag(state: &Arc<AppState>) -> Value {
     let unicast_index: Vec<(String, String, u32, String, u32)> = channel_status
         .iter()
         .flat_map(|(c, _)| {
-            c.sources
-                .iter()
-                .enumerate()
-                .filter_map(move |(i, s)| {
-                    let (scheme, rest) = s.url.split_once("://")?;
-                    let default_port = match scheme {
-                        "rtsp" => 554,
-                        "http" => 80,
-                        "https" => 443,
-                        _ => return None,
-                    };
-                    let (authority, path) = match rest.find('/') {
-                        Some(pos) => (&rest[..pos], &rest[pos..]),
-                        None => (rest, "/"),
-                    };
-                    let authority = if authority.contains(':') {
-                        authority.to_string()
-                    } else {
-                        format!("{}:{}", authority, default_port)
-                    };
-                    let path = path.split('?').next().unwrap_or("/").to_string();
-                    Some((authority, path, c.id, c.name.clone(), i as u32 + 1))
-                })
+            c.sources.iter().enumerate().filter_map(move |(i, s)| {
+                let (scheme, rest) = s.url.split_once("://")?;
+                let default_port = match scheme {
+                    "rtsp" => 554,
+                    "http" => 80,
+                    "https" => 443,
+                    _ => return None,
+                };
+                let (authority, path) = match rest.find('/') {
+                    Some(pos) => (&rest[..pos], &rest[pos..]),
+                    None => (rest, "/"),
+                };
+                let authority = if authority.contains(':') {
+                    authority.to_string()
+                } else {
+                    format!("{}:{}", authority, default_port)
+                };
+                let path = path.split('?').next().unwrap_or("/").to_string();
+                Some((authority, path, c.id, c.name.clone(), i as u32 + 1))
+            })
         })
         .collect();
 
@@ -808,13 +814,12 @@ pub async fn delete_log(
     let dir = state.settings.logging.dir.clone();
     match crate::log_tail::delete_log_file(dir.as_deref(), file) {
         Ok(()) => ApiResponse::<Value>::success(json!({ "deleted": file })).into_response(),
-        Err(e) if e.contains("正在写入") => ApiResponse::<Value>::error_with_status(
-            StatusCode::CONFLICT,
-            e,
-        )
-        .into_response(),
-        Err(e) => ApiResponse::<Value>::error_with_status(StatusCode::BAD_REQUEST, e)
-            .into_response(),
+        Err(e) if e.contains("正在写入") => {
+            ApiResponse::<Value>::error_with_status(StatusCode::CONFLICT, e).into_response()
+        }
+        Err(e) => {
+            ApiResponse::<Value>::error_with_status(StatusCode::BAD_REQUEST, e).into_response()
+        }
     }
 }
 
@@ -1046,7 +1051,13 @@ pub async fn list_channels(
     // number -> logo_registry status.
     let mut meta_by_number: HashMap<
         i64,
-        (Option<String>, Option<String>, Option<String>, String, String),
+        (
+            Option<String>,
+            Option<String>,
+            Option<String>,
+            String,
+            String,
+        ),
     > = HashMap::new();
     let mut logo_status_by_number: HashMap<i64, String> = HashMap::new();
     let mut alias_pks: HashSet<i64> = HashSet::new();
@@ -1071,14 +1082,12 @@ pub async fn list_channels(
             logo_status_by_number.insert(number, status);
         }
         // Alias-bound channels also count as having EPG (see diag).
-        alias_pks = sqlx::query_scalar::<_, i64>(
-            "SELECT DISTINCT channel_pk FROM epg_aliases",
-        )
-        .fetch_all(&state.db)
-        .await
-        .unwrap_or_default()
-        .into_iter()
-        .collect();
+        alias_pks = sqlx::query_scalar::<_, i64>("SELECT DISTINCT channel_pk FROM epg_aliases")
+            .fetch_all(&state.db)
+            .await
+            .unwrap_or_default()
+            .into_iter()
+            .collect();
     }
 
     let channel_list: Vec<HashMap<String, Value>> = channels
@@ -1171,11 +1180,7 @@ pub async fn get_channel(
         }
         if include_meta && state.epg_enabled() {
             let num = channel_id as i64;
-            let meta: Option<(
-                Option<String>,
-                Option<String>,
-                Option<String>,
-            )> = sqlx::query_as(
+            let meta: Option<(Option<String>, Option<String>, Option<String>)> = sqlx::query_as(
                 "SELECT group_name, logo, epg_channel_id FROM logical_channels WHERE number = ?",
             )
             .bind(num)
@@ -1212,7 +1217,12 @@ pub async fn get_stream_url(
     State(state): State<Arc<AppState>>,
     Path(channel_id): Path<u32>,
 ) -> impl IntoResponse {
-    let url = state.channel_manager.read().await.get_active_url(channel_id).await;
+    let url = state
+        .channel_manager
+        .read()
+        .await
+        .get_active_url(channel_id)
+        .await;
     match url {
         Some(url) => ApiResponse::success(json!({ "url": url })),
         None => ApiResponse::<Value>::error_with_status(
@@ -1240,9 +1250,14 @@ pub async fn stream_channel(
         let channel = channels
             .iter()
             .find(|c| c.id == channel_id)
-            .ok_or_else(|| ApiResponse::<Value>::error_with_status(StatusCode::NOT_FOUND, "Channel not found"))?;
+            .ok_or_else(|| {
+                ApiResponse::<Value>::error_with_status(StatusCode::NOT_FOUND, "Channel not found")
+            })?;
         let url = channel.get_active_url().ok_or_else(|| {
-            ApiResponse::<Value>::error_with_status(StatusCode::NOT_FOUND, "Channel has no active source")
+            ApiResponse::<Value>::error_with_status(
+                StatusCode::NOT_FOUND,
+                "Channel has no active source",
+            )
         })?;
         (channel.clone(), url)
     };
@@ -1295,7 +1310,10 @@ pub async fn stream_channel(
         // source URL's own query is kept by `unicast_proxy_location`.
         "rtsp" | "http" => {
             let mut location = unicast_proxy_location(&active_url).ok_or_else(|| {
-                ApiResponse::<Value>::error_with_status(StatusCode::BAD_REQUEST, "Unsupported source URL")
+                ApiResponse::<Value>::error_with_status(
+                    StatusCode::BAD_REQUEST,
+                    "Unsupported source URL",
+                )
             })?;
             if let Some(q) = raw_query.as_deref() {
                 if !q.trim().is_empty() {
@@ -1305,10 +1323,7 @@ pub async fn stream_channel(
             }
             Ok(axum::response::Response::builder()
                 .status(StatusCode::FOUND)
-                .header(
-                    "Location",
-                    absolute_redirect(&headers, &state, &location),
-                )
+                .header("Location", absolute_redirect(&headers, &state, &location))
                 .body(axum::body::Body::from(""))
                 .unwrap())
         }
@@ -1369,15 +1384,18 @@ pub async fn rtp_proxy_fallback(
 ) -> Result<axum::response::Response, ApiResponse<Value>> {
     // Parse addr like "239.77.0.119:5146" (a `$quality-tag` tail may be present).
     let addr = strip_quality_suffix(&addr);
-    let (ip_str, port_str) = addr
-        .split_once(':')
-        .ok_or_else(|| ApiResponse::<Value>::error_with_status(StatusCode::BAD_REQUEST, "Invalid format, use IP:PORT"))?;
-    let multicast_ip: Ipv4Addr = ip_str
-        .parse()
-        .map_err(|_| ApiResponse::<Value>::error_with_status(StatusCode::BAD_REQUEST, "Invalid IP address"))?;
-    let port: u16 = port_str
-        .parse()
-        .map_err(|_| ApiResponse::<Value>::error_with_status(StatusCode::BAD_REQUEST, "Invalid port"))?;
+    let (ip_str, port_str) = addr.split_once(':').ok_or_else(|| {
+        ApiResponse::<Value>::error_with_status(
+            StatusCode::BAD_REQUEST,
+            "Invalid format, use IP:PORT",
+        )
+    })?;
+    let multicast_ip: Ipv4Addr = ip_str.parse().map_err(|_| {
+        ApiResponse::<Value>::error_with_status(StatusCode::BAD_REQUEST, "Invalid IP address")
+    })?;
+    let port: u16 = port_str.parse().map_err(|_| {
+        ApiResponse::<Value>::error_with_status(StatusCode::BAD_REQUEST, "Invalid port")
+    })?;
 
     let source = SourceAddr::new(multicast_ip, port);
     // Same join-admission rule as the front server: unmanaged/active addresses
@@ -1458,9 +1476,7 @@ fn unicast_proxy_location(url: &str) -> Option<String> {
     };
     let default_port: u16 = if prefix == "/rtsp/" { 554 } else { 80 };
     // The authority ends at the first '/'… and at a '?' when the URL has no path.
-    let authority_end = rest
-        .find(|c| c == '/' || c == '?')
-        .unwrap_or(rest.len());
+    let authority_end = rest.find(|c| c == '/' || c == '?').unwrap_or(rest.len());
     let host_part = &rest[..authority_end];
     let tail = &rest[authority_end..];
     let path_part = if tail.starts_with('?') || tail.is_empty() {
@@ -1505,7 +1521,9 @@ pub async fn switch_source(
         state.refresh_policy().await;
         crate::diag_push::poke(); // active source changed → push diag promptly
         if let Some(old) = old_active {
-            let kicked = state.streaming_registry.kick_addr(old.multicast_ip, old.port);
+            let kicked = state
+                .streaming_registry
+                .kick_addr(old.multicast_ip, old.port);
             if kicked > 0 {
                 tracing::info!(
                     "channel {} switched; disconnected {} group(s) still on old source {}:{}",
@@ -1546,10 +1564,7 @@ pub async fn match_epg(
             "normalized": normalized,
         }))
     } else {
-        ApiResponse::<Value>::error_with_status(
-            StatusCode::BAD_REQUEST,
-            "Missing 'name' parameter",
-        )
+        ApiResponse::<Value>::error_with_status(StatusCode::BAD_REQUEST, "Missing 'name' parameter")
     }
 }
 
@@ -1605,9 +1620,9 @@ pub async fn rtsp_proxy(
             "Invalid RTSP address format, use host:port[/path]",
         )
     })?;
-    let port: u16 = port_str
-        .parse()
-        .map_err(|_| ApiResponse::<Value>::error_with_status(StatusCode::BAD_REQUEST, "Invalid port"))?;
+    let port: u16 = port_str.parse().map_err(|_| {
+        ApiResponse::<Value>::error_with_status(StatusCode::BAD_REQUEST, "Invalid port")
+    })?;
 
     // Build the upstream URL: path (may be empty) + the caller's query with the
     // catch-up time rewritten (`[timeshift]`) when one is present.
@@ -1634,19 +1649,19 @@ pub async fn rtsp_proxy(
     let rtsp_mode: &'static str = replay_session_mode(&query, &seek_config(&state));
     let rtsp_authority = format!("{}:{}", host, port);
     // 与 http_proxy 同样的「断开」封禁期（见 unicast_sessions::cancel）。
-    if state.unicast_sessions.is_blocked(&rtsp_peer, &rtsp_authority) {
+    if state
+        .unicast_sessions
+        .is_blocked(&rtsp_peer, &rtsp_authority)
+    {
         return Err(ApiResponse::<Value>::error_with_status(
             StatusCode::FORBIDDEN,
             "Playback was disconnected from /status; retry in a minute",
         ));
     }
-    let (rtsp_session, rtsp_new) = state.unicast_sessions.begin(
-        "rtsp",
-        rtsp_mode,
-        &rtsp_authority,
-        &rtsp_path,
-        &rtsp_peer,
-    );
+    let (rtsp_session, rtsp_new) =
+        state
+            .unicast_sessions
+            .begin("rtsp", rtsp_mode, &rtsp_authority, &rtsp_path, &rtsp_peer);
     // Same per-play binding as `http_proxy`: RTSP sessions record
     // `example_path` as `/host/<operator path>`, so resolve the raw operator path.
     let op_path = format!("/{}", path);
@@ -1687,7 +1702,10 @@ pub async fn rtsp_proxy(
                         &state,
                         source_target,
                         false,
-                        Some(format!("connect {}:{} failed: {}", target.host, target.port, e)),
+                        Some(format!(
+                            "connect {}:{} failed: {}",
+                            target.host, target.port, e
+                        )),
                     );
                     ApiResponse::<Value>::error_with_status(
                         StatusCode::BAD_GATEWAY,
@@ -1733,15 +1751,18 @@ pub async fn rtsp_proxy(
             })?;
 
         if (300..400).contains(&reply.status) {
-            let location = reply.header("location").map(str::to_string).ok_or_else(|| {
-                ApiResponse::<Value>::error_with_status(
-                    StatusCode::BAD_GATEWAY,
-                    format!(
-                        "RTSP DESCRIBE redirected with status {} but no Location header",
-                        reply.status
-                    ),
-                )
-            })?;
+            let location = reply
+                .header("location")
+                .map(str::to_string)
+                .ok_or_else(|| {
+                    ApiResponse::<Value>::error_with_status(
+                        StatusCode::BAD_GATEWAY,
+                        format!(
+                            "RTSP DESCRIBE redirected with status {} but no Location header",
+                            reply.status
+                        ),
+                    )
+                })?;
             if hop == RTSP_MAX_REDIRECTS {
                 return Err(ApiResponse::<Value>::error_with_status(
                     StatusCode::BAD_GATEWAY,
@@ -1757,9 +1778,8 @@ pub async fn rtsp_proxy(
                 target.url(),
                 location
             );
-            target = upstream::resolve_rtsp_redirect(&target, &location).map_err(|e| {
-                ApiResponse::<Value>::error_with_status(StatusCode::BAD_GATEWAY, e)
-            })?;
+            target = upstream::resolve_rtsp_redirect(&target, &location)
+                .map_err(|e| ApiResponse::<Value>::error_with_status(StatusCode::BAD_GATEWAY, e))?;
             continue;
         }
 
@@ -1899,56 +1919,57 @@ fn stream_rtsp_interleaved(
     axum::body::Body::from_stream(stream::unfold(
         (tcp, first, session),
         move |(mut tcp, buf, session)| async move {
-        let mut buf = buf;
-        loop {
-            // 面板「断开」：正在泵的 RTSP 交织流立刻收尾，播放器看到 EOF。
-            if session.cancelled() {
-                return None;
+            let mut buf = buf;
+            loop {
+                // 面板「断开」：正在泵的 RTSP 交织流立刻收尾，播放器看到 EOF。
+                if session.cancelled() {
+                    return None;
+                }
+                // Emit every complete media frame already buffered.
+                if let Some((channel, len, total)) = upstream::parse_interleaved(&buf) {
+                    let payload = buf[4..4 + len].to_vec();
+                    buf.drain(..total);
+                    if channel != rtp_channel {
+                        continue; // RTCP / control channel
+                    }
+                    let ts = omni_core_network::strip_rtp_payload(&payload);
+                    if ts.is_empty() {
+                        continue;
+                    }
+                    session.add_tx(ts.len() as u64);
+                    return Some((
+                        Ok::<Bytes, io::Error>(Bytes::copy_from_slice(ts)),
+                        (tcp, buf, session),
+                    ));
+                }
+                // Drop non-framed bytes up to the next frame marker, keeping a few
+                // bytes in case a frame header straddles the read boundary.
+                match buf.iter().position(|b| *b == 0x24) {
+                    Some(0) => {}
+                    Some(pos) => {
+                        buf.drain(..pos);
+                    }
+                    None => {
+                        let keep = buf.len().saturating_sub(3);
+                        buf.drain(..keep);
+                    }
+                }
+                let mut chunk = vec![0u8; 64 * 1024];
+                match tcp.read(&mut chunk).await {
+                    Ok(0) => return None,
+                    Ok(n) => {
+                        // RX: everything the upstream TCP socket hands us (interleaved
+                        // framing and RTP headers included) — the player only ever sees
+                        // the stripped TS counted as TX above.
+                        session.add_rx(n as u64);
+                        chunk.truncate(n);
+                        buf.extend_from_slice(&chunk);
+                    }
+                    Err(e) => return Some((Err(e), (tcp, Vec::new(), session))),
+                }
             }
-            // Emit every complete media frame already buffered.
-            if let Some((channel, len, total)) = upstream::parse_interleaved(&buf) {
-                let payload = buf[4..4 + len].to_vec();
-                buf.drain(..total);
-                if channel != rtp_channel {
-                    continue; // RTCP / control channel
-                }
-                let ts = omni_core_network::strip_rtp_payload(&payload);
-                if ts.is_empty() {
-                    continue;
-                }
-                session.add_tx(ts.len() as u64);
-                return Some((
-                    Ok::<Bytes, io::Error>(Bytes::copy_from_slice(ts)),
-                    (tcp, buf, session),
-                ));
-            }
-            // Drop non-framed bytes up to the next frame marker, keeping a few
-            // bytes in case a frame header straddles the read boundary.
-            match buf.iter().position(|b| *b == 0x24) {
-                Some(0) => {}
-                Some(pos) => {
-                    buf.drain(..pos);
-                }
-                None => {
-                    let keep = buf.len().saturating_sub(3);
-                    buf.drain(..keep);
-                }
-            }
-            let mut chunk = vec![0u8; 64 * 1024];
-            match tcp.read(&mut chunk).await {
-                Ok(0) => return None,
-                Ok(n) => {
-                    // RX: everything the upstream TCP socket hands us (interleaved
-                    // framing and RTP headers included) — the player only ever sees
-                    // the stripped TS counted as TX above.
-                    session.add_rx(n as u64);
-                    chunk.truncate(n);
-                    buf.extend_from_slice(&chunk);
-                }
-                Err(e) => return Some((Err(e), (tcp, Vec::new(), session))),
-            }
-        }
-    }))
+        },
+    ))
 }
 
 /// Catch-up (`[timeshift]`) rewrite settings of the running engine.
@@ -2002,9 +2023,8 @@ fn match_unicast_channel(
         }
         // Exact path, a playlist that prefixes its segments, or a session path
         // that is a prefix of the source (truncated request path).
-        let matched = row.1 == path
-            || path.starts_with(row.1.as_str())
-            || row.1.starts_with(path.as_str());
+        let matched =
+            row.1 == path || path.starts_with(row.1.as_str()) || row.1.starts_with(path.as_str());
         if matched && best.map(|b| row.1.len() > b.1.len()).unwrap_or(true) {
             best = Some(row);
         }
@@ -2062,9 +2082,8 @@ async fn resolve_unicast_source(
                 continue;
             }
             let src_path = src_path.split('?').next().unwrap_or("/");
-            let matched = src_path == want
-                || want.starts_with(src_path)
-                || src_path.starts_with(want);
+            let matched =
+                src_path == want || want.starts_with(src_path) || src_path.starts_with(want);
             if matched && best.map(|(len, _, _)| src_path.len() > len).unwrap_or(true) {
                 best = Some((src_path.len(), c.id, i as u32));
             }
@@ -2278,16 +2297,19 @@ pub async fn http_proxy(
     // 单播直播 vs 回看（时移）：面板必须分得清 —— 判据与 seek 改写同源，见
     // `replay_session_mode`（回看的 query 里带 `playseek`/`starttime` 之类的时间参数）。
     let session_mode: &'static str = replay_session_mode(&query, &seek_config(&state));
-    let (session, session_new) = state
-        .unicast_sessions
-        .begin(session_kind, session_mode, &host_port, &path, &peer);
+    let (session, session_new) =
+        state
+            .unicast_sessions
+            .begin(session_kind, session_mode, &host_port, &path, &peer);
     // First request of this play: bind the session to its channel-library source
     // (so a zap retires the previous channel's row immediately) and remember the
     // target for the health marker written after the upstream handshake.
     let mut target: Option<(u32, u32)> = None;
     if session_new {
         if let Some((channel_id, index)) = resolve_unicast_source(&state, &host_port, &path).await {
-            state.unicast_sessions.note_channel(&session, channel_id, index);
+            state
+                .unicast_sessions
+                .note_channel(&session, channel_id, index);
             target = Some((channel_id, index));
         }
     }
@@ -2313,59 +2335,58 @@ pub async fn http_proxy(
     const CONNECT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(8);
     const RESPONSE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(15);
 
-    let mut origin =
-        match tokio::time::timeout(
-            CONNECT_TIMEOUT,
-            upstream::HttpOrigin::connect(host, port, http_iface.as_deref()),
-        )
-        .await
-        {
-            Ok(Ok(o)) => o,
-            Ok(Err(e)) => {
-                tracing::warn!(
-                    "HTTP proxy connect failed {}:{} (egress {}): {}",
-                    host,
-                    port,
-                    egress,
-                    e
-                );
-                record_source_result_later(
-                    &state,
-                    target,
-                    false,
-                    Some(format!("connect {}:{} failed: {}", host, port, e)),
-                );
-                return Err(ApiResponse::<Value>::error_with_status(
-                    StatusCode::BAD_GATEWAY,
-                    format!(
-                        "Failed to connect to HTTP upstream {}:{} (egress {}): {}",
-                        host, port, egress, e
-                    ),
-                ));
-            }
-            Err(_) => {
-                tracing::warn!(
-                    "HTTP proxy connect timeout {}:{} (egress {}, {:?})",
-                    host,
-                    port,
-                    egress,
-                    CONNECT_TIMEOUT
-                );
-                record_source_result_later(
-                    &state,
-                    target,
-                    false,
-                    Some(format!("connect {}:{} timed out", host, port)),
-                );
-                return Err(ApiResponse::<Value>::error_with_status(
-                    StatusCode::GATEWAY_TIMEOUT,
-                    format!(
-                        "HTTP upstream {}:{} did not accept a connection within {:?} (egress {})",
-                        host, port, CONNECT_TIMEOUT, egress
-                    ),
-                ));
-            }
-        };
+    let mut origin = match tokio::time::timeout(
+        CONNECT_TIMEOUT,
+        upstream::HttpOrigin::connect(host, port, http_iface.as_deref()),
+    )
+    .await
+    {
+        Ok(Ok(o)) => o,
+        Ok(Err(e)) => {
+            tracing::warn!(
+                "HTTP proxy connect failed {}:{} (egress {}): {}",
+                host,
+                port,
+                egress,
+                e
+            );
+            record_source_result_later(
+                &state,
+                target,
+                false,
+                Some(format!("connect {}:{} failed: {}", host, port, e)),
+            );
+            return Err(ApiResponse::<Value>::error_with_status(
+                StatusCode::BAD_GATEWAY,
+                format!(
+                    "Failed to connect to HTTP upstream {}:{} (egress {}): {}",
+                    host, port, egress, e
+                ),
+            ));
+        }
+        Err(_) => {
+            tracing::warn!(
+                "HTTP proxy connect timeout {}:{} (egress {}, {:?})",
+                host,
+                port,
+                egress,
+                CONNECT_TIMEOUT
+            );
+            record_source_result_later(
+                &state,
+                target,
+                false,
+                Some(format!("connect {}:{} timed out", host, port)),
+            );
+            return Err(ApiResponse::<Value>::error_with_status(
+                StatusCode::GATEWAY_TIMEOUT,
+                format!(
+                    "HTTP upstream {}:{} did not accept a connection within {:?} (egress {})",
+                    host, port, CONNECT_TIMEOUT, egress
+                ),
+            ));
+        }
+    };
 
     let head = match tokio::time::timeout(
         RESPONSE_TIMEOUT,
@@ -2425,12 +2446,7 @@ pub async fn http_proxy(
     // real failure (and belongs in the channel list, not only in the log); a 2xx
     // or a redirect proves the source responds, which is what the marker means.
     if head.status >= 400 {
-        record_source_result_later(
-            &state,
-            target,
-            false,
-            Some(format!("HTTP {}", head.status)),
-        );
+        record_source_result_later(&state, target, false, Some(format!("HTTP {}", head.status)));
     } else {
         record_source_result_later(&state, target, true, None);
     }
@@ -2473,7 +2489,13 @@ pub async fn http_proxy(
     // --- HLS playlist: buffer, de-chunk, rewrite ---------------------------
     if upstream::is_manifest(&path, content_type.as_deref()) {
         let raw = origin.read_body(&head).await.map_err(|e| {
-            tracing::warn!("HTTP proxy playlist read failed {}:{}{}: {}", host, port, path_query, e);
+            tracing::warn!(
+                "HTTP proxy playlist read failed {}:{}{}: {}",
+                host,
+                port,
+                path_query,
+                e
+            );
             ApiResponse::<Value>::error_with_status(
                 StatusCode::BAD_GATEWAY,
                 format!("Failed to read upstream playlist: {}", e),
@@ -2556,10 +2578,7 @@ pub async fn http_proxy(
 fn rewrite_redirect_location(location: &str, upstream_authority: &str) -> String {
     let t = location.trim();
     let lower = t.to_ascii_lowercase();
-    if let Some(rest) = lower
-        .starts_with("http://")
-        .then(|| &t["http://".len()..])
-    {
+    if let Some(rest) = lower.starts_with("http://").then(|| &t["http://".len()..]) {
         return format!("/http/{}", rest);
     }
     if t.starts_with('/') {
@@ -2664,19 +2683,13 @@ fn multicast_admission_response(
                 );
                 None
             } else {
-                match policy
-                    .active_of(channel_id)
-                    .filter(|a| *a != addr)
-                {
+                match policy.active_of(channel_id).filter(|a| *a != addr) {
                     Some(a) => {
                         policy.inc_redirect();
                         Some(
                             axum::response::Response::builder()
                                 .status(StatusCode::FOUND)
-                                .header(
-                                    "Location",
-                                    format!("/rtp/{}:{}", a.multicast_ip, a.port),
-                                )
+                                .header("Location", format!("/rtp/{}:{}", a.multicast_ip, a.port))
                                 .body(axum::body::Body::from(""))
                                 .unwrap(),
                         )
@@ -2778,9 +2791,8 @@ async fn registry_multicast_body(
             if ev & (libc::POLLIN | libc::POLLHUP) != 0 {
                 let mut eof = false;
                 loop {
-                    let n = unsafe {
-                        libc::read(fd, buf.as_mut_ptr() as *mut libc::c_void, buf.len())
-                    };
+                    let n =
+                        unsafe { libc::read(fd, buf.as_mut_ptr() as *mut libc::c_void, buf.len()) };
                     if n > 0 {
                         if tx
                             .blocking_send(Ok(Bytes::copy_from_slice(&buf[..n as usize])))
@@ -2831,7 +2843,13 @@ pub async fn import_m3u(
 ) -> impl IntoResponse {
     let m3u_content = match payload.get("content").and_then(|v| v.as_str()) {
         Some(s) => s,
-        None => return ApiResponse::<Value>::error_with_status(StatusCode::BAD_REQUEST, "Missing 'content' field with M3U playlist").into_response(),
+        None => {
+            return ApiResponse::<Value>::error_with_status(
+                StatusCode::BAD_REQUEST,
+                "Missing 'content' field with M3U playlist",
+            )
+            .into_response()
+        }
     };
 
     // Optional operator/domain label for every source this import adds (M3 #34);
@@ -2846,16 +2864,29 @@ pub async fn import_m3u(
         payload.get("region").and_then(|v| v.as_str()),
     ) {
         Ok(s) => s,
-        Err(e) => return ApiResponse::<Value>::error_with_status(StatusCode::BAD_REQUEST, e).into_response(),
+        Err(e) => {
+            return ApiResponse::<Value>::error_with_status(StatusCode::BAD_REQUEST, e)
+                .into_response()
+        }
     };
 
     let parsed = match parse_m3u(m3u_content) {
         Ok(p) => p,
-        Err(e) => return ApiResponse::<Value>::error_with_status(StatusCode::BAD_REQUEST, format!("Failed to parse M3U: {}", e)).into_response(),
+        Err(e) => {
+            return ApiResponse::<Value>::error_with_status(
+                StatusCode::BAD_REQUEST,
+                format!("Failed to parse M3U: {}", e),
+            )
+            .into_response()
+        }
     };
 
     if parsed.is_empty() {
-        return ApiResponse::<Value>::error_with_status(StatusCode::BAD_REQUEST, "No entries found in M3U playlist").into_response();
+        return ApiResponse::<Value>::error_with_status(
+            StatusCode::BAD_REQUEST,
+            "No entries found in M3U playlist",
+        )
+        .into_response();
     }
 
     match run_m3u_import(
@@ -2880,7 +2911,13 @@ pub async fn import_m3u_from_url(
 ) -> impl IntoResponse {
     let url = match params.get("url") {
         Some(s) => s,
-        None => return ApiResponse::<Value>::error_with_status(StatusCode::BAD_REQUEST, "Missing 'url' parameter").into_response(),
+        None => {
+            return ApiResponse::<Value>::error_with_status(
+                StatusCode::BAD_REQUEST,
+                "Missing 'url' parameter",
+            )
+            .into_response()
+        }
     };
     // Optional operator/domain label for every source this import adds (M3 #34).
     let import_domain = params.get("domain").cloned();
@@ -2890,27 +2927,52 @@ pub async fn import_m3u_from_url(
         params.get("region").map(String::as_str),
     ) {
         Ok(s) => s,
-        Err(e) => return ApiResponse::<Value>::error_with_status(StatusCode::BAD_REQUEST, e).into_response(),
+        Err(e) => {
+            return ApiResponse::<Value>::error_with_status(StatusCode::BAD_REQUEST, e)
+                .into_response()
+        }
     };
 
     // Fetch M3U content from URL
     let response = match reqwest::get(url).await {
         Ok(r) => r,
-        Err(e) => return ApiResponse::<Value>::error_with_status(StatusCode::BAD_REQUEST, format!("Failed to fetch M3U: {}", e)).into_response(),
+        Err(e) => {
+            return ApiResponse::<Value>::error_with_status(
+                StatusCode::BAD_REQUEST,
+                format!("Failed to fetch M3U: {}", e),
+            )
+            .into_response()
+        }
     };
 
     let content = match response.text().await {
         Ok(c) => c,
-        Err(e) => return ApiResponse::<Value>::error_with_status(StatusCode::BAD_REQUEST, format!("Failed to read M3U content: {}", e)).into_response(),
+        Err(e) => {
+            return ApiResponse::<Value>::error_with_status(
+                StatusCode::BAD_REQUEST,
+                format!("Failed to read M3U content: {}", e),
+            )
+            .into_response()
+        }
     };
 
     let parsed = match parse_m3u(&content) {
         Ok(p) => p,
-        Err(e) => return ApiResponse::<Value>::error_with_status(StatusCode::BAD_REQUEST, format!("Failed to parse M3U: {}", e)).into_response(),
+        Err(e) => {
+            return ApiResponse::<Value>::error_with_status(
+                StatusCode::BAD_REQUEST,
+                format!("Failed to parse M3U: {}", e),
+            )
+            .into_response()
+        }
     };
 
     if parsed.is_empty() {
-        return ApiResponse::<Value>::error_with_status(StatusCode::BAD_REQUEST, "No entries found in M3U playlist").into_response();
+        return ApiResponse::<Value>::error_with_status(
+            StatusCode::BAD_REQUEST,
+            "No entries found in M3U playlist",
+        )
+        .into_response();
     }
 
     match run_m3u_import(
@@ -2938,7 +3000,13 @@ fn channel_identity(entry: &ParsedM3uEntry) -> String {
         .as_ref()
         .map(|s| s.trim())
         .filter(|s| !s.is_empty())
-        .or_else(|| entry.tvg_name.as_ref().map(|s| s.trim()).filter(|s| !s.is_empty()))
+        .or_else(|| {
+            entry
+                .tvg_name
+                .as_ref()
+                .map(|s| s.trim())
+                .filter(|s| !s.is_empty())
+        })
         .or_else(|| {
             let n = entry.name.trim();
             if n.is_empty() {
@@ -3091,8 +3159,16 @@ fn supplement_row_region_compatible(sources_json: &str, region: &str) -> bool {
     let regions: HashSet<String> = sources
         .iter()
         .filter_map(|source| {
-            let service = source.get("service_region").and_then(Value::as_str).unwrap_or("").trim();
-            let origin = source.get("region").and_then(Value::as_str).unwrap_or("").trim();
+            let service = source
+                .get("service_region")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .trim();
+            let origin = source
+                .get("region")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .trim();
             let effective = if service.is_empty() { origin } else { service };
             (!effective.is_empty()).then(|| effective.to_ascii_uppercase())
         })
@@ -3178,7 +3254,11 @@ pub(crate) fn interface_import_scope_for_service(
 
 /// Opt-in scope for a manual region supplement. Plain imports remain untagged;
 /// only the interface importer can claim the privileged `official` role.
-fn manual_import_scope(role: Option<&str>, domain: Option<&str>, region: Option<&str>) -> Result<Option<ImportScope>, String> {
+fn manual_import_scope(
+    role: Option<&str>,
+    domain: Option<&str>,
+    region: Option<&str>,
+) -> Result<Option<ImportScope>, String> {
     let role = role.map(str::trim).unwrap_or("");
     let region = region.map(str::trim).unwrap_or("");
     if role.is_empty() && region.is_empty() {
@@ -3194,7 +3274,9 @@ fn manual_import_scope(role: Option<&str>, domain: Option<&str>, region: Option<
         return Err("A manual supplement requires a region".into());
     }
     let mut owner = format!("manual:{}", domain.unwrap_or("").trim());
-    if owner == "manual:" { owner.push_str("default"); }
+    if owner == "manual:" {
+        owner.push_str("default");
+    }
     Ok(Some(ImportScope::normalized("supplement", &owner, region)))
 }
 
@@ -3224,7 +3306,14 @@ fn owned_by_scope(v: &Value, scope: &ImportScope, import_domain: &str) -> bool {
 }
 
 fn source_role_rank(v: &Value) -> u8 {
-    match v.get("role").and_then(|x| x.as_str()).unwrap_or("").trim().to_ascii_lowercase().as_str() {
+    match v
+        .get("role")
+        .and_then(|x| x.as_str())
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase()
+        .as_str()
+    {
         "official" => 0,
         "supplement" => 1,
         _ => 2,
@@ -3236,14 +3325,26 @@ fn source_role_rank(v: &Value) -> u8 {
 /// another provider's streams must survive even when the channel name matches.
 fn surplus_is_owned_by_scope(sources_json: &str, scope: &ImportScope, import_domain: &str) -> bool {
     serde_json::from_str::<Vec<Value>>(sources_json)
-        .map(|sources| sources.iter().all(|v| owned_by_scope(v, scope, import_domain)))
+        .map(|sources| {
+            sources
+                .iter()
+                .all(|v| owned_by_scope(v, scope, import_domain))
+        })
         .unwrap_or(false)
 }
 
 /// One `sources[]` element. `domain` is written **only when non-empty**, so a
 /// default-domain channel's stored JSON stays byte-identical to a pre-domain
 /// engine (no migration churn).
-fn source_json(id: u32, name: String, url: &str, priority: u32, domain: &str, meta: Option<&SourceMeta>, scope: Option<&ImportScope>) -> Value {
+fn source_json(
+    id: u32,
+    name: String,
+    url: &str,
+    priority: u32,
+    domain: &str,
+    meta: Option<&SourceMeta>,
+    scope: Option<&ImportScope>,
+) -> Value {
     let mut obj = json!({ "id": id, "name": name, "url": url, "priority": priority });
     let d = domain.trim().to_ascii_lowercase();
     if !d.is_empty() {
@@ -3613,8 +3714,7 @@ pub(crate) async fn run_m3u_import(
                 // row a manual M3U import created (and vice versa): the same
                 // channel must converge instead of being inserted a second time.
                 import_key.as_deref() == Some(key.as_str())
-                    || epg.as_deref().map(|e| e.trim().to_lowercase())
-                        == Some(key.to_string())
+                    || epg.as_deref().map(|e| e.trim().to_lowercase()) == Some(key.to_string())
                     || name.trim().to_lowercase() == *key
             })
             .map(|(n, _, _, _, _, _)| *n)
@@ -3655,9 +3755,9 @@ pub(crate) async fn run_m3u_import(
     if scope.is_some() {
         surplus.retain(|number| {
             scoped_replace
-                && existing_by_number
-                    .get(number)
-                    .is_some_and(|(sources, _)| surplus_is_owned_by_scope(sources, scope.unwrap(), &import_domain))
+                && existing_by_number.get(number).is_some_and(|(sources, _)| {
+                    surplus_is_owned_by_scope(sources, scope.unwrap(), &import_domain)
+                })
         });
     }
     let removed_count = surplus.len();
@@ -3729,8 +3829,7 @@ pub(crate) async fn run_m3u_import(
                     .cloned()
                     .unwrap_or_else(|| ("[]".to_string(), 0i64))
             };
-            let mut merged: Vec<Value> =
-                serde_json::from_str(&old_json).unwrap_or_default();
+            let mut merged: Vec<Value> = serde_json::from_str(&old_json).unwrap_or_default();
             let before_merge = merged.clone();
             let old_active_id = before_merge
                 .get(old_active.max(0) as usize)
@@ -3756,18 +3855,21 @@ pub(crate) async fn run_m3u_import(
                 // Domain-aware (M3 #34): the same address from a *different*
                 // operator is a different source → appended, not dropped.
                 let existing = merged.iter().position(|v| {
-                    let owned = scope.map(|s| owned_by_scope(v, s, &import_domain)).unwrap_or(true);
-                    owned && v.get("url")
-                        .and_then(|x| x.as_str())
-                        .map(|old| {
-                            same_source_in(
-                                old,
-                                v.get("domain").and_then(|d| d.as_str()).unwrap_or(""),
-                                u,
-                                &import_domain,
-                            )
-                        })
-                        .unwrap_or(false)
+                    let owned = scope
+                        .map(|s| owned_by_scope(v, s, &import_domain))
+                        .unwrap_or(true);
+                    owned
+                        && v.get("url")
+                            .and_then(|x| x.as_str())
+                            .map(|old| {
+                                same_source_in(
+                                    old,
+                                    v.get("domain").and_then(|d| d.as_str()).unwrap_or(""),
+                                    u,
+                                    &import_domain,
+                                )
+                            })
+                            .unwrap_or(false)
                 });
                 match existing {
                     Some(pos) => {
@@ -3822,7 +3924,9 @@ pub(crate) async fn run_m3u_import(
                 // remain available but never take over an official stream.
                 merged.sort_by_key(|v| source_role_rank(v));
                 let surviving_id = old_active_id.and_then(|id| {
-                    merged.iter().position(|v| v.get("id").and_then(|x| x.as_u64()) == Some(id as u64))
+                    merged
+                        .iter()
+                        .position(|v| v.get("id").and_then(|x| x.as_u64()) == Some(id as u64))
                 });
                 if official_import {
                     0i64
@@ -3850,7 +3954,11 @@ pub(crate) async fn run_m3u_import(
                 let new_positions: HashMap<u32, i64> = merged
                     .iter()
                     .enumerate()
-                    .filter_map(|(idx, v)| v.get("id").and_then(|x| x.as_u64()).map(|id| (id as u32, idx as i64)))
+                    .filter_map(|(idx, v)| {
+                        v.get("id")
+                            .and_then(|x| x.as_u64())
+                            .map(|id| (id as u32, idx as i64))
+                    })
                     .collect();
                 let statuses: Vec<(i64, i64, Option<String>, i64, Option<String>, Option<i64>)> =
                     sqlx::query_as("SELECT source_index, ok, err, at_ms, data_state, data_at_ms FROM channel_source_status WHERE channel_id = ?")
@@ -3865,7 +3973,10 @@ pub(crate) async fn run_m3u_import(
                         .await
                         .map_err(|e| format!("Failed to remap source status: {}", e))?;
                     for (old_idx, ok, err, at_ms, data_state, data_at_ms) in statuses {
-                        let Some(new_idx) = old_ids.get(old_idx.max(0) as usize).and_then(|id| new_positions.get(id)) else {
+                        let Some(new_idx) = old_ids
+                            .get(old_idx.max(0) as usize)
+                            .and_then(|id| new_positions.get(id))
+                        else {
                             continue;
                         };
                         sqlx::query("INSERT INTO channel_source_status (channel_id, source_index, ok, err, at_ms, data_state, data_at_ms) VALUES (?, ?, ?, ?, ?, ?, ?)")
@@ -3895,8 +4006,7 @@ pub(crate) async fn run_m3u_import(
         // The source URLs are authoritative for FCC. Keep the legacy channel
         // column only as a summary shared by every declaring multicast source;
         // never resurrect a previous value after its URL was refreshed away.
-        let merged_values: Vec<Value> =
-            serde_json::from_str(&sources_json).unwrap_or_default();
+        let merged_values: Vec<Value> = serde_json::from_str(&sources_json).unwrap_or_default();
         let fcc = shared_multicast_fcc_label(
             merged_values
                 .iter()
@@ -4054,16 +4164,26 @@ pub(crate) async fn run_m3u_import(
             let mut stale_owned: Vec<i64> = owned_before.difference(&live).copied().collect();
             stale_owned.sort_unstable();
             for number in stale_owned {
-                let Some((src, old_active)) = existing_by_number.get(&number) else { continue };
+                let Some((src, old_active)) = existing_by_number.get(&number) else {
+                    continue;
+                };
                 let before: Vec<Value> = serde_json::from_str(src).unwrap_or_default();
-                if before.is_empty() { continue; }
-                let mut kept: Vec<Value> = before.iter().filter(|v| !owned_by_scope(v, scope, &import_domain)).cloned().collect();
+                if before.is_empty() {
+                    continue;
+                }
+                let mut kept: Vec<Value> = before
+                    .iter()
+                    .filter(|v| !owned_by_scope(v, scope, &import_domain))
+                    .cloned()
+                    .collect();
                 if kept.is_empty() {
                     sqlx::query("DELETE FROM logical_channels WHERE number = ?")
                         .bind(number)
                         .execute(&mut *tx)
                         .await
-                        .map_err(|e| format!("Scoped stale remove failed for channel {}: {}", number, e))?;
+                        .map_err(|e| {
+                            format!("Scoped stale remove failed for channel {}: {}", number, e)
+                        })?;
                     let _ = sqlx::query("DELETE FROM channel_source_status WHERE channel_id = ?")
                         .bind(number)
                         .execute(&mut *tx)
@@ -4071,24 +4191,63 @@ pub(crate) async fn run_m3u_import(
                     stale_removed.push(number);
                     continue;
                 }
-                let old_active_id = before.get(*old_active as usize).and_then(|v| v.get("id")).and_then(|x| x.as_u64()).map(|x| x as u32);
-                let active = old_active_id.and_then(|id| kept.iter().position(|v| v.get("id").and_then(|x| x.as_u64()) == Some(id as u64))).unwrap_or(0) as i64;
-                let old_ids: Vec<u32> = before.iter().filter_map(|v| v.get("id").and_then(|x| x.as_u64()).map(|x| x as u32)).collect();
-                let new_pos: HashMap<u32, i64> = kept.iter().enumerate().filter_map(|(idx, v)| v.get("id").and_then(|x| x.as_u64()).map(|id| (id as u32, idx as i64))).collect();
+                let old_active_id = before
+                    .get(*old_active as usize)
+                    .and_then(|v| v.get("id"))
+                    .and_then(|x| x.as_u64())
+                    .map(|x| x as u32);
+                let active = old_active_id
+                    .and_then(|id| {
+                        kept.iter()
+                            .position(|v| v.get("id").and_then(|x| x.as_u64()) == Some(id as u64))
+                    })
+                    .unwrap_or(0) as i64;
+                let old_ids: Vec<u32> = before
+                    .iter()
+                    .filter_map(|v| v.get("id").and_then(|x| x.as_u64()).map(|x| x as u32))
+                    .collect();
+                let new_pos: HashMap<u32, i64> = kept
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(idx, v)| {
+                        v.get("id")
+                            .and_then(|x| x.as_u64())
+                            .map(|id| (id as u32, idx as i64))
+                    })
+                    .collect();
                 let statuses: Vec<(i64, i64, Option<String>, i64, Option<String>, Option<i64>)> =
                     sqlx::query_as("SELECT source_index, ok, err, at_ms, data_state, data_at_ms FROM channel_source_status WHERE channel_id = ?")
                         .bind(number).fetch_all(&mut *tx).await.unwrap_or_default();
-                sqlx::query("DELETE FROM channel_source_status WHERE channel_id = ?").bind(number).execute(&mut *tx).await.map_err(|e| format!("Failed to remap pruned sources: {}", e))?;
+                sqlx::query("DELETE FROM channel_source_status WHERE channel_id = ?")
+                    .bind(number)
+                    .execute(&mut *tx)
+                    .await
+                    .map_err(|e| format!("Failed to remap pruned sources: {}", e))?;
                 for (old_idx, ok, err, at_ms, data_state, data_at_ms) in statuses {
-                    let Some(new_idx) = old_ids.get(old_idx.max(0) as usize).and_then(|id| new_pos.get(id)) else { continue };
+                    let Some(new_idx) = old_ids
+                        .get(old_idx.max(0) as usize)
+                        .and_then(|id| new_pos.get(id))
+                    else {
+                        continue;
+                    };
                     sqlx::query("INSERT INTO channel_source_status (channel_id, source_index, ok, err, at_ms, data_state, data_at_ms) VALUES (?, ?, ?, ?, ?, ?, ?)")
                         .bind(number).bind(*new_idx).bind(ok).bind(err).bind(at_ms).bind(data_state).bind(data_at_ms)
                         .execute(&mut *tx).await.map_err(|e| format!("Failed to restore pruned source status: {}", e))?;
                 }
-                sqlx::query("UPDATE logical_channels SET sources = ?, active_source = ? WHERE number = ?")
-                    .bind(serde_json::to_string(&kept).unwrap_or_else(|_| "[]".to_string()))
-                    .bind(active).bind(number).execute(&mut *tx).await
-                    .map_err(|e| format!("Failed to prune stale sources for channel {}: {}", number, e))?;
+                sqlx::query(
+                    "UPDATE logical_channels SET sources = ?, active_source = ? WHERE number = ?",
+                )
+                .bind(serde_json::to_string(&kept).unwrap_or_else(|_| "[]".to_string()))
+                .bind(active)
+                .bind(number)
+                .execute(&mut *tx)
+                .await
+                .map_err(|e| {
+                    format!(
+                        "Failed to prune stale sources for channel {}: {}",
+                        number, e
+                    )
+                })?;
             }
         }
     }
@@ -4117,8 +4276,7 @@ pub(crate) async fn run_m3u_import(
     // the console badge: a **unicast** source with a template (declared, or
     // synthesized when `[timeshift] catchup_fallback` is on) — a multicast-only
     // channel never counts.
-    let catchup_cfg =
-        crate::playlist_export::CatchupCfg::from_settings(&state.settings.timeshift);
+    let catchup_cfg = crate::playlist_export::CatchupCfg::from_settings(&state.settings.timeshift);
     let catchup_channels = state
         .channel_manager
         .read()
@@ -4358,13 +4516,14 @@ pub async fn dedupe_channel_sources(
         }
     };
     for (number, sources_json, active) in &plan {
-        if let Err(e) =
-            sqlx::query("UPDATE logical_channels SET sources = ?, active_source = ? WHERE number = ?")
-                .bind(sources_json)
-                .bind(active)
-                .bind(number)
-                .execute(&mut *tx)
-                .await
+        if let Err(e) = sqlx::query(
+            "UPDATE logical_channels SET sources = ?, active_source = ? WHERE number = ?",
+        )
+        .bind(sources_json)
+        .bind(active)
+        .bind(number)
+        .execute(&mut *tx)
+        .await
         {
             return ApiResponse::<Value>::error(format!(
                 "Dedupe update failed for {}: {}",
@@ -4482,10 +4641,7 @@ pub async fn delete_channel(
             crate::diag_push::poke(); // channel deleted → push diag promptly
             ApiResponse::success(json!({ "deleted": true, "id": channel_id }))
         }
-        _ => ApiResponse::<Value>::error_with_status(
-            StatusCode::NOT_FOUND,
-            "Channel not found",
-        ),
+        _ => ApiResponse::<Value>::error_with_status(StatusCode::NOT_FOUND, "Channel not found"),
     }
 }
 
@@ -4533,7 +4689,12 @@ pub async fn delete_channels_batch(
     let mut removed: u32 = 0;
     for id in &ids {
         // Remove from the in-memory manager first (id == channel number).
-        state.channel_manager.write().await.remove_channel(*id).await;
+        state
+            .channel_manager
+            .write()
+            .await
+            .remove_channel(*id)
+            .await;
         match sqlx::query("DELETE FROM logical_channels WHERE number = ?")
             .bind(*id as i64)
             .execute(&mut *tx)
@@ -4698,13 +4859,14 @@ pub async fn update_channel_meta(
     // and can release fields via unlock_meta.
     let mut lock_change: Option<Vec<String>> = None;
     if payload.get("lock_meta").is_some() || payload.get("unlock_meta").is_some() {
-        let raw: String =
-            sqlx::query_scalar("SELECT COALESCE(meta_locks, '[]') FROM logical_channels WHERE number = ?")
-                .bind(num)
-                .fetch_optional(&state.db)
-                .await
-                .unwrap_or(None)
-                .unwrap_or_else(|| "[]".to_string());
+        let raw: String = sqlx::query_scalar(
+            "SELECT COALESCE(meta_locks, '[]') FROM logical_channels WHERE number = ?",
+        )
+        .bind(num)
+        .fetch_optional(&state.db)
+        .await
+        .unwrap_or(None)
+        .unwrap_or_else(|| "[]".to_string());
         let mut locks = decode_meta_locks(&raw);
         for (key, add) in [("lock_meta", true), ("unlock_meta", false)] {
             if let Some(value) = payload.get(key) {
@@ -4716,7 +4878,8 @@ pub async fn update_channel_meta(
                     .into_response();
                 };
                 for item in items {
-                    let Some(field) = item.as_str().filter(|f| LOCKABLE_META_FIELDS.contains(f)) else {
+                    let Some(field) = item.as_str().filter(|f| LOCKABLE_META_FIELDS.contains(f))
+                    else {
                         return ApiResponse::<Value>::error_with_status(
                             StatusCode::BAD_REQUEST,
                             format!("{} accepts only name, group, logo, tvg_id", key),
@@ -4776,10 +4939,7 @@ pub async fn update_channel_meta(
                 .and_then(|v| v.as_str())
                 .map(|s| s.trim().to_string())
                 .filter(|s| !s.is_empty());
-            let q = format!(
-                "UPDATE logical_channels SET {} = ? WHERE number = ?",
-                dbcol
-            );
+            let q = format!("UPDATE logical_channels SET {} = ? WHERE number = ?", dbcol);
             if !sqlx::query(&q)
                 .bind(val)
                 .bind(num)
@@ -4835,12 +4995,7 @@ pub async fn update_channel_meta(
                         .await;
                     } else {
                         let _ = omni_core_logic::epg_store::upsert_alias(
-                            &state.db,
-                            num,
-                            provider,
-                            epg_key,
-                            "manual",
-                            1.0,
+                            &state.db, num, provider, epg_key, "manual", 1.0,
                         )
                         .await;
                     }
@@ -4937,8 +5092,9 @@ pub async fn update_channel_meta(
                 None => (0, std::collections::HashMap::new(), Vec::new(), Vec::new()),
             }
         };
-        let provenance_of =
-            |u: &str| -> Option<ImportScope> { rewritten_source_scope(old_sources.iter().find(|s| s.url == u)) };
+        let provenance_of = |u: &str| -> Option<ImportScope> {
+            rewritten_source_scope(old_sources.iter().find(|s| s.url == u))
+        };
         let urls: Vec<String> = entries.iter().map(|(u, _)| u.clone()).collect();
         let (new_ids, retained_active) =
             plan_rewritten_source_identity(&old_sources, old_active, &urls);
@@ -4964,9 +5120,7 @@ pub async fn update_channel_meta(
                         }
                         let clearing = x
                             .get("source")
-                            .map(|s| {
-                                s.as_str().map(|t| t.trim().is_empty()).unwrap_or(false)
-                            })
+                            .map(|s| s.as_str().map(|t| t.trim().is_empty()).unwrap_or(false))
                             .unwrap_or(false);
                         Some((
                             url,
@@ -5014,8 +5168,7 @@ pub async fn update_channel_meta(
                 }
             })
             .collect();
-        let fcc_summary =
-            shared_multicast_fcc_label(final_urls.iter().map(String::as_str));
+        let fcc_summary = shared_multicast_fcc_label(final_urls.iter().map(String::as_str));
         let source_objs: Vec<Value> = entries
             .iter()
             .enumerate()
@@ -5031,8 +5184,7 @@ pub async fn update_channel_meta(
                 )
             })
             .collect();
-        let sources_json = serde_json::to_string(&source_objs)
-            .unwrap_or_else(|_| "[]".to_string());
+        let sources_json = serde_json::to_string(&source_objs).unwrap_or_else(|_| "[]".to_string());
 
         let source_vec: Vec<omni_core_logic::channel_manager::ChannelSource> = entries
             .iter()
@@ -5089,9 +5241,9 @@ pub async fn update_channel_meta(
                 .await;
             state.refresh_policy().await;
             crate::diag_push::poke(); // sources changed → push diag promptly
-            // Positions changed but surviving URLs kept their stable source id.
-            // Follow those ids to the new indices; removed sources' markers are
-            // deliberately dropped with the old rows below.
+                                      // Positions changed but surviving URLs kept their stable source id.
+                                      // Follow those ids to the new indices; removed sources' markers are
+                                      // deliberately dropped with the old rows below.
             let statuses: Vec<(i64, i64, Option<String>, i64, Option<String>, Option<i64>)> =
                 sqlx::query_as("SELECT source_index, ok, err, at_ms, data_state, data_at_ms FROM channel_source_status WHERE channel_id = ?")
                     .bind(num)
@@ -5126,11 +5278,8 @@ pub async fn update_channel_meta(
     }
 
     if !ok_name || !ok_meta || !ok_sources {
-        return ApiResponse::<Value>::error_with_status(
-            StatusCode::NOT_FOUND,
-            "Channel not found",
-        )
-        .into_response();
+        return ApiResponse::<Value>::error_with_status(StatusCode::NOT_FOUND, "Channel not found")
+            .into_response();
     }
 
     crate::diag_push::poke(); // channel metadata edited → push diag promptly
@@ -5173,7 +5322,8 @@ pub async fn logo_file(
         Ok(b) => b,
         Err(_) => return done(StatusCode::NOT_FOUND),
     };
-    let ctype = super::logo_download::sniff_content_type(&bytes).unwrap_or("application/octet-stream");
+    let ctype =
+        super::logo_download::sniff_content_type(&bytes).unwrap_or("application/octet-stream");
     axum::http::Response::builder()
         .status(StatusCode::OK)
         .header("Content-Type", ctype)
@@ -5363,7 +5513,7 @@ pub async fn put_config_file(
                 "note": "已写入磁盘；igmp_leave_delay_ms 已即时生效，其余字段请重启进程使其生效",
             }))
             .into_response()
-        },
+        }
         Err(e) => {
             let status = if e.starts_with("配置校验失败") {
                 StatusCode::BAD_REQUEST
@@ -5380,9 +5530,7 @@ pub async fn get_config_backups(State(state): State<Arc<AppState>>) -> impl Into
     let path = state.config_path.clone();
     let backups: Vec<Value> = config_file::list_backups(&path)
         .into_iter()
-        .map(|(name, size, mtime)| {
-            json!({ "name": name, "size": size, "mtime": mtime })
-        })
+        .map(|(name, size, mtime)| json!({ "name": name, "size": size, "mtime": mtime }))
         .collect();
     ApiResponse::success(json!({ "path": path, "backups": backups }))
 }
@@ -5414,7 +5562,7 @@ pub async fn post_config_restore(
                 "note": "已恢复并写入磁盘；igmp_leave_delay_ms 已即时生效，其余字段请重启进程使其生效",
             }))
             .into_response()
-        },
+        }
         Err(e) => {
             let status = if e.starts_with("配置校验失败") {
                 StatusCode::BAD_REQUEST
@@ -5447,7 +5595,7 @@ pub async fn post_config_default(State(state): State<Arc<AppState>>) -> impl Int
                 "note": "已恢复为示例默认并写入磁盘；igmp_leave_delay_ms 已即时生效，其余字段请重启进程使其生效",
             }))
             .into_response()
-        },
+        }
         Err(e) => {
             let status = if e.starts_with("配置校验失败") {
                 StatusCode::BAD_REQUEST
@@ -5608,7 +5756,8 @@ pub async fn get_config_file_fields(State(state): State<Arc<AppState>>) -> impl 
     // Parse the live file when present; otherwise the engine defaults (which
     // is what a missing-file boot uses).
     let s = if exists {
-        match config_file::read(&path).and_then(|c| Settings::parse(&c).map_err(|e| e.to_string())) {
+        match config_file::read(&path).and_then(|c| Settings::parse(&c).map_err(|e| e.to_string()))
+        {
             Ok(s) => s,
             Err(e) => {
                 return ApiResponse::<Value>::error_with_status(
@@ -5692,7 +5841,10 @@ pub async fn put_config_file_fields(
         if !FIELD_SECTIONS.contains(&sec.as_str()) {
             return ApiResponse::<Value>::error_with_status(
                 StatusCode::BAD_REQUEST,
-                format!("不支持的节 \"{}\"（仅支持 server / network / snapshot）", sec),
+                format!(
+                    "不支持的节 \"{}\"（仅支持 server / network / snapshot）",
+                    sec
+                ),
             )
             .into_response();
         }
@@ -5700,7 +5852,10 @@ pub async fn put_config_file_fields(
         let Some(obj) = secval.as_object() else {
             return ApiResponse::<Value>::error_with_status(
                 StatusCode::BAD_REQUEST,
-                format!("节 [{}] 的值必须是对象（示例：fields.server.port = 8080）", sec),
+                format!(
+                    "节 [{}] 的值必须是对象（示例：fields.server.port = 8080）",
+                    sec
+                ),
             )
             .into_response();
         };
@@ -5811,7 +5966,9 @@ pub async fn put_config_file_fields(
         push_num!("server", "port", srv.get("port"), 1, 65535);
         // Unicast / catch-up session retention. Runtime-hot (applied to the live
         // registry below), so no restart is needed for a timing tweak.
-        live_unicast_idle_secs = srv.get("unicast_session_idle_secs").and_then(|v| v.as_u64());
+        live_unicast_idle_secs = srv
+            .get("unicast_session_idle_secs")
+            .and_then(|v| v.as_u64());
         push_num!(
             "server",
             "unicast_session_idle_secs",
@@ -5884,7 +6041,13 @@ pub async fn put_config_file_fields(
             100,
             3_600_000
         );
-        push_num!("network", "max_channels", net.get("max_channels"), 1, 100_000);
+        push_num!(
+            "network",
+            "max_channels",
+            net.get("max_channels"),
+            1,
+            100_000
+        );
         push_num!(
             "network",
             "max_subscriptions",
@@ -5928,7 +6091,11 @@ pub async fn put_config_file_fields(
         }
         // Upstream request-header overrides (M1-10). An empty string is stored
         // as `""` and read back as "no override" (see NetworkSettings docs).
-        push_str!("network", "upstream_user_agent", net.get("upstream_user_agent"));
+        push_str!(
+            "network",
+            "upstream_user_agent",
+            net.get("upstream_user_agent")
+        );
         push_str!("network", "upstream_referer", net.get("upstream_referer"));
     }
 
@@ -5954,7 +6121,13 @@ pub async fn put_config_file_fields(
             });
             updated.push("snapshot.enabled".into());
         }
-        push_num!("snapshot", "timeout_ms", snap.get("timeout_ms"), 200, 30_000);
+        push_num!(
+            "snapshot",
+            "timeout_ms",
+            snap.get("timeout_ms"),
+            200,
+            30_000
+        );
         push_num!(
             "snapshot",
             "cache_ttl_ms",
@@ -5970,7 +6143,13 @@ pub async fn put_config_file_fields(
             16
         );
         push_num!("snapshot", "max_width", snap.get("max_width"), 0, 4096);
-        push_num!("snapshot", "gop_cache_kb", snap.get("gop_cache_kb"), 0, 65_536);
+        push_num!(
+            "snapshot",
+            "gop_cache_kb",
+            snap.get("gop_cache_kb"),
+            0,
+            65_536
+        );
         push_str!("snapshot", "ffmpeg_path", snap.get("ffmpeg_path"));
         push_str!("snapshot", "ffmpeg_args", snap.get("ffmpeg_args"));
         if let Some(raw) = snap.get("prefer") {
@@ -6024,7 +6203,8 @@ pub async fn put_config_file_fields(
                     }
                 }
             }
-            let hot = live_leave_ms.is_some() || live_unicast_idle_secs.is_some() || snapshot_touched;
+            let hot =
+                live_leave_ms.is_some() || live_unicast_idle_secs.is_some() || snapshot_touched;
             let note = if snapshot_touched {
                 "已写入磁盘；[snapshot] 已即时生效（开关与解码参数立即生效，gop_cache_kb 对已存在的频道需重启），其余字段请重启进程使其生效"
             } else if hot {
@@ -6040,7 +6220,7 @@ pub async fn put_config_file_fields(
                 "note": note,
             }))
             .into_response()
-        },
+        }
         Err(e) => {
             let status = if e.starts_with("配置校验失败") || e.contains("没有 [") {
                 StatusCode::BAD_REQUEST
@@ -6059,11 +6239,17 @@ fn apply_failover_policy_flags(
     obj: &serde_json::Map<String, Value>,
 ) -> bool {
     let mut touched = false;
-    if let Some(v) = obj.get("allow_supplement_failover").and_then(|x| x.as_bool()) {
+    if let Some(v) = obj
+        .get("allow_supplement_failover")
+        .and_then(|x| x.as_bool())
+    {
         next.allow_supplement_failover = v;
         touched = true;
     }
-    if let Some(v) = obj.get("allow_cross_operator_failover").and_then(|x| x.as_bool()) {
+    if let Some(v) = obj
+        .get("allow_cross_operator_failover")
+        .and_then(|x| x.as_bool())
+    {
         next.allow_cross_operator_failover = v;
         touched = true;
     }
@@ -6095,7 +6281,10 @@ pub async fn update_settings(
 ) -> impl IntoResponse {
     let mut changed = false;
 
-    if let Some(v) = payload.get("source_policy_enabled").and_then(|x| x.as_bool()) {
+    if let Some(v) = payload
+        .get("source_policy_enabled")
+        .and_then(|x| x.as_bool())
+    {
         // Mirrors into the hot path used by the front server on every join.
         state.source_policy.set_enabled(v);
         state.app_settings.set_source_policy_enabled(v);
@@ -6108,7 +6297,10 @@ pub async fn update_settings(
         changed = true;
     }
 
-    if let Some(v) = payload.get("import_group_enabled").and_then(|x| x.as_bool()) {
+    if let Some(v) = payload
+        .get("import_group_enabled")
+        .and_then(|x| x.as_bool())
+    {
         state.app_settings.set_import_group_enabled(v);
         super::state::persist_setting(
             &state.db,
@@ -6119,7 +6311,10 @@ pub async fn update_settings(
         changed = true;
     }
 
-    if let Some(v) = payload.get("source_follow_enabled").and_then(|x| x.as_bool()) {
+    if let Some(v) = payload
+        .get("source_follow_enabled")
+        .and_then(|x| x.as_bool())
+    {
         // Follow mode mirrors into the front-server join hot path.
         state.source_policy.set_follow_enabled(v);
         state.app_settings.set_source_follow_enabled(v);
@@ -6505,18 +6700,12 @@ async fn settings_json(state: &Arc<AppState>) -> Value {
         )
     };
     let lv = state.log_filter.name();
-    let export_m3u = super::state::runtime_bool_setting(
-        &state.db,
-        super::state::KEY_EXPORT_M3U_ENABLED,
-        true,
-    )
-    .await;
-    let export_json = super::state::runtime_bool_setting(
-        &state.db,
-        super::state::KEY_EXPORT_JSON_ENABLED,
-        true,
-    )
-    .await;
+    let export_m3u =
+        super::state::runtime_bool_setting(&state.db, super::state::KEY_EXPORT_M3U_ENABLED, true)
+            .await;
+    let export_json =
+        super::state::runtime_bool_setting(&state.db, super::state::KEY_EXPORT_JSON_ENABLED, true)
+            .await;
     // EPG/logos runtime config + next scheduled fetch preview.
     let epg_cfg = state.epg_runtime_cfg();
     let epg_next_run = crate::epg_scheduler::next_run_ms(&epg_cfg);
@@ -6679,11 +6868,7 @@ mod upstream_forward_headers_tests {
 
     #[test]
     fn blank_overrides_count_as_unset() {
-        let hs = upstream_forward_headers(
-            &hm(&[("user-agent", "VLC/3.0")]),
-            Some("   "),
-            Some(""),
-        );
+        let hs = upstream_forward_headers(&hm(&[("user-agent", "VLC/3.0")]), Some("   "), Some(""));
         assert_eq!(get(&hs, "user-agent"), Some("VLC/3.0"));
         assert!(get(&hs, "referer").is_none());
     }
@@ -6753,7 +6938,12 @@ mod import_scope_tests {
     #[test]
     fn supplement_aliases_are_conservative_and_never_guess_similar_names() {
         let canonical = |raw: &str| supplement_name_aliases(raw).into_iter().next().unwrap();
-        for raw in ["惠州综合", "惠州综合高清", "惠州电视台综合频道", "惠州广播电视台综合频道高清"] {
+        for raw in [
+            "惠州综合",
+            "惠州综合高清",
+            "惠州电视台综合频道",
+            "惠州广播电视台综合频道高清",
+        ] {
             assert_eq!(canonical(raw), "惠州综合", "{raw}");
         }
         assert_eq!(canonical("惠州公共频道"), "惠州公共");
@@ -6763,9 +6953,18 @@ mod import_scope_tests {
         assert_eq!(canonical("惠州市综合"), "惠州市综合");
         assert_eq!(canonical("深圳公共频道"), "深圳公共");
         // CCTV keys retain their established family/episode identity.
-        assert_eq!(supplement_name_aliases("CCTV-1综合高清"), vec!["CCTV1".to_string()]);
-        assert_eq!(supplement_name_aliases("CCTV-5高清"), vec!["CCTV5".to_string()]);
-        assert_eq!(supplement_name_aliases("CCTV-5+高清"), vec!["CCTV5+".to_string()]);
+        assert_eq!(
+            supplement_name_aliases("CCTV-1综合高清"),
+            vec!["CCTV1".to_string()]
+        );
+        assert_eq!(
+            supplement_name_aliases("CCTV-5高清"),
+            vec!["CCTV5".to_string()]
+        );
+        assert_eq!(
+            supplement_name_aliases("CCTV-5+高清"),
+            vec!["CCTV5+".to_string()]
+        );
         assert!(!supplement_name_aliases("CCTV-5+高清").contains(&"CCTV5".to_string()));
         assert_eq!(canonical("CCTV-16 4K"), "CCTV164K");
 
@@ -6785,36 +6984,111 @@ mod import_scope_tests {
         }
         assert!(!supplement_name_aliases("IPTV1高清").contains(&"1".to_string()));
         assert_eq!(canonical("广东4K 宽色域AVS2(4k)"), "广东4k宽色域avs2(4k)");
-        assert!(supplement_name_aliases("广东体育（深圳）").contains(&"广东体育（深圳）".to_string()));
+        assert!(
+            supplement_name_aliases("广东体育（深圳）").contains(&"广东体育（深圳）".to_string())
+        );
         assert!(!supplement_name_aliases("广东体育（深圳）").contains(&"广东体育".to_string()));
     }
 
     #[test]
     fn supplement_row_matching_checks_name_epg_and_import_key() {
-        assert!(supplement_row_matches("惠州综合", Some("hzzh"), Some("hzzh"), "惠州电视台综合频道"));
-        assert!(supplement_row_matches("广电地方台", Some("惠州综合高清"), None, "惠州电视台综合频道"));
-        assert!(supplement_row_matches("广电地方台", None, Some("惠州公共频道"), "惠州公共"));
-        assert!(!supplement_row_matches("深圳综合", Some("szzh"), Some("szzh"), "惠州综合"));
+        assert!(supplement_row_matches(
+            "惠州综合",
+            Some("hzzh"),
+            Some("hzzh"),
+            "惠州电视台综合频道"
+        ));
+        assert!(supplement_row_matches(
+            "广电地方台",
+            Some("惠州综合高清"),
+            None,
+            "惠州电视台综合频道"
+        ));
+        assert!(supplement_row_matches(
+            "广电地方台",
+            None,
+            Some("惠州公共频道"),
+            "惠州公共"
+        ));
+        assert!(!supplement_row_matches(
+            "深圳综合",
+            Some("szzh"),
+            Some("szzh"),
+            "惠州综合"
+        ));
         assert!(!supplement_row_matches("惠州教育", None, None, "惠州综合"));
 
         // Official rows with concise names match the community list's display
         // variants, while plus-numbered CCTV channels always stay separate.
-        assert!(supplement_row_matches("北京卫视4K", None, Some("北京卫视4k"), "北京卫视 4k"));
-        assert!(supplement_row_matches("广东卫视时移专用", None, Some("广东卫视时移专用"), "广东卫视时移专用(广东卫视)"));
-        assert!(supplement_row_matches("魅力时尚", None, Some("魅力时尚"), "iptv魅力时尚"));
-        assert!(supplement_row_matches("CETV4", None, Some("cetv4"), "cetv-4"));
-        assert!(supplement_row_matches("山东教育", None, Some("山东教育"), "山东教育卫视"));
-        assert!(supplement_row_matches("金鹰纪实", None, Some("金鹰纪实"), "金鹰纪实超清测试"));
-        assert!(!supplement_row_matches("CCTV-5体育", Some("CCTV5"), Some("CCTV5"), "CCTV5+"));
-        assert!(!supplement_row_matches("CCTV-5+", Some("CCTV5+"), Some("CCTV5+"), "CCTV5"));
-        assert!(!supplement_row_matches("广东体育", None, Some("广东体育"), "广东体育（深圳）"));
-        assert!(!supplement_row_matches("广东4K", None, Some("广东4k"), "广东4K 宽色域AVS2(4k)"));
+        assert!(supplement_row_matches(
+            "北京卫视4K",
+            None,
+            Some("北京卫视4k"),
+            "北京卫视 4k"
+        ));
+        assert!(supplement_row_matches(
+            "广东卫视时移专用",
+            None,
+            Some("广东卫视时移专用"),
+            "广东卫视时移专用(广东卫视)"
+        ));
+        assert!(supplement_row_matches(
+            "魅力时尚",
+            None,
+            Some("魅力时尚"),
+            "iptv魅力时尚"
+        ));
+        assert!(supplement_row_matches(
+            "CETV4",
+            None,
+            Some("cetv4"),
+            "cetv-4"
+        ));
+        assert!(supplement_row_matches(
+            "山东教育",
+            None,
+            Some("山东教育"),
+            "山东教育卫视"
+        ));
+        assert!(supplement_row_matches(
+            "金鹰纪实",
+            None,
+            Some("金鹰纪实"),
+            "金鹰纪实超清测试"
+        ));
+        assert!(!supplement_row_matches(
+            "CCTV-5体育",
+            Some("CCTV5"),
+            Some("CCTV5"),
+            "CCTV5+"
+        ));
+        assert!(!supplement_row_matches(
+            "CCTV-5+",
+            Some("CCTV5+"),
+            Some("CCTV5+"),
+            "CCTV5"
+        ));
+        assert!(!supplement_row_matches(
+            "广东体育",
+            None,
+            Some("广东体育"),
+            "广东体育（深圳）"
+        ));
+        assert!(!supplement_row_matches(
+            "广东4K",
+            None,
+            Some("广东4k"),
+            "广东4K 宽色域AVS2(4k)"
+        ));
     }
 
     #[test]
     fn supplement_region_gate_excludes_another_regions_exclusive_source() {
         let json = |items: Vec<Value>| serde_json::to_string(&items).unwrap();
-        assert!(supplement_row_region_compatible(&json(vec![json!({})]), "HZ"));
+        assert!(supplement_row_region_compatible(
+            &json(vec![json!({})]),
+            "HZ"
+        ));
         assert!(supplement_row_region_compatible(
             &json(vec![json!({"region": "global"}), json!({"region": "hz"})]),
             "HZ"
@@ -6829,20 +7103,34 @@ mod import_scope_tests {
     #[test]
     fn only_the_owning_snapshot_may_refresh_a_source() {
         let official = ImportScope::normalized("Official", "Interface:One", "sz");
-        let source = |domain: &str, role: &str, owner: &str| {
-            json!({"id": 1, "url": "rtp://239.253.43.71:5146", "domain": domain, "role": role, "owner": owner})
-        };
+        let source = |domain: &str, role: &str, owner: &str| json!({"id": 1, "url": "rtp://239.253.43.71:5146", "domain": domain, "role": role, "owner": owner});
         let owned = source("iptv-one", "official", "interface:one");
         assert!(owned_by_scope(&owned, &official, "iptv-one"));
         // Same owner survives a domain rename: ownership is the stable
         // interface snapshot, not the mutable display label.
         assert!(owned_by_scope(&owned, &official, "iptv-two"));
-        assert!(!owned_by_scope(&source("iptv-one", "supplement", "region-sz"), &official, "iptv-one"));
-        assert!(!owned_by_scope(&source("iptv-one", "official", "interface:two"), &official, "iptv-one"));
+        assert!(!owned_by_scope(
+            &source("iptv-one", "supplement", "region-sz"),
+            &official,
+            "iptv-one"
+        ));
+        assert!(!owned_by_scope(
+            &source("iptv-one", "official", "interface:two"),
+            &official,
+            "iptv-one"
+        ));
         // Untagged captures from older releases are adopted only by the
         // official importer on the very same non-empty domain.
-        assert!(owned_by_scope(&json!({"domain": "iptv-one"}), &official, "iptv-one"));
-        assert!(!owned_by_scope(&json!({"domain": "iptv-two"}), &official, "iptv-one"));
+        assert!(owned_by_scope(
+            &json!({"domain": "iptv-one"}),
+            &official,
+            "iptv-one"
+        ));
+        assert!(!owned_by_scope(
+            &json!({"domain": "iptv-two"}),
+            &official,
+            "iptv-one"
+        ));
         assert!(!owned_by_scope(&json!({}), &official, ""));
     }
 
@@ -6860,13 +7148,21 @@ mod import_scope_tests {
             "domain": "renamed-label", "role": "official", "owner": "interface:renamed-label"
         });
         assert!(owned_by_scope(&legacy, &official, "renamed-label"));
-        assert!(!owned_by_scope(&legacy, &interface_import_scope(8, "hz"), "other-label"));
+        assert!(!owned_by_scope(
+            &legacy,
+            &interface_import_scope(8, "hz"),
+            "other-label"
+        ));
         assert!(!owned_by_scope(
             &json!({"domain": "renamed-label", "role": "official", "owner": "interface:other"}),
             &official,
             "renamed-label"
         ));
-        assert!(!owned_by_scope(&legacy, &ImportScope::normalized("supplement", "manual:legacy", "HZ"), "renamed-label"));
+        assert!(!owned_by_scope(
+            &legacy,
+            &ImportScope::normalized("supplement", "manual:legacy", "HZ"),
+            "renamed-label"
+        ));
     }
 
     #[tokio::test]
@@ -6883,7 +7179,9 @@ mod import_scope_tests {
         ));
         let cfg = omni_core_logic::database::DatabaseConfig::sqlite(path.to_str().unwrap());
         let pool = omni_core_logic::database::create_pool(&cfg).await.unwrap();
-        omni_core_logic::database::run_migrations(&pool).await.unwrap();
+        omni_core_logic::database::run_migrations(&pool)
+            .await
+            .unwrap();
         let state = Arc::new(
             AppState::new(
                 pool,
@@ -6937,8 +7235,7 @@ mod import_scope_tests {
         // The same interface id in the supplement role owns a separate source
         // on the same channel. It must survive an official release, and its own
         // release must leave the foreign manual source untouched.
-        let own_supplement =
-            interface_import_scope_for_service(7, "supplement", "GZ", "DG");
+        let own_supplement = interface_import_scope_for_service(7, "supplement", "GZ", "DG");
         run_m3u_import(
             &state,
             parse_m3u(concat!(
@@ -6991,7 +7288,9 @@ mod import_scope_tests {
         .await
         .unwrap();
 
-        release_interface_sources(&state, 7, "iptv-7").await.unwrap();
+        release_interface_sources(&state, 7, "iptv-7")
+            .await
+            .unwrap();
         let remaining: Vec<(i64, String, i64)> =
             sqlx::query_as("SELECT number, sources, active_source FROM logical_channels")
                 .fetch_all(&state.db)
@@ -7008,20 +7307,26 @@ mod import_scope_tests {
         assert_eq!(kept[1]["owner"], "interface:7");
         assert_eq!(kept[1]["id"].as_i64().unwrap(), own_supplement_id);
         assert_eq!(remaining[0].2, 0, "the surviving supplement becomes active");
-        let health: Vec<(i64, i64, i64, Option<String>, Option<String>)> =
-            sqlx::query_as("SELECT channel_id, source_index, ok, err, data_state FROM channel_source_status")
-                .fetch_all(&state.db)
-                .await
-                .unwrap();
+        let health: Vec<(i64, i64, i64, Option<String>, Option<String>)> = sqlx::query_as(
+            "SELECT channel_id, source_index, ok, err, data_state FROM channel_source_status",
+        )
+        .fetch_all(&state.db)
+        .await
+        .unwrap();
         assert_eq!(health.len(), 1);
         assert_eq!(health[0].0, rows[0].0);
         assert_eq!(health[0].1, 0, "health follows the surviving source id");
-        assert_eq!(health[0].2, 1, "the removed interface failure is not inherited");
+        assert_eq!(
+            health[0].2, 1,
+            "the removed interface failure is not inherited"
+        );
         assert!(health[0].3.is_none());
         assert_eq!(health[0].4.as_deref(), Some("stale"));
 
         // Repeating release is harmless; re-enabling can never revive old rows.
-        release_interface_sources(&state, 7, "iptv-7").await.unwrap();
+        release_interface_sources(&state, 7, "iptv-7")
+            .await
+            .unwrap();
         let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM logical_channels")
             .fetch_one(&state.db)
             .await
@@ -7057,7 +7362,9 @@ mod import_scope_tests {
         ));
         let cfg = omni_core_logic::database::DatabaseConfig::sqlite(path.to_str().unwrap());
         let pool = omni_core_logic::database::create_pool(&cfg).await.unwrap();
-        omni_core_logic::database::run_migrations(&pool).await.unwrap();
+        omni_core_logic::database::run_migrations(&pool)
+            .await
+            .unwrap();
         let state = Arc::new(
             AppState::new(
                 pool,
@@ -7139,16 +7446,29 @@ mod import_scope_tests {
         assert_eq!(rows.len(), 4);
         let (_, _, _, mixed_json, active) = rows.iter().find(|row| row.0 == "惠州综合").unwrap();
         let mixed: Vec<Value> = serde_json::from_str(mixed_json).unwrap();
-        assert_eq!(mixed.len(), 3, "two supplement variants merge into one official channel");
+        assert_eq!(
+            mixed.len(),
+            3,
+            "two supplement variants merge into one official channel"
+        );
         assert_eq!(mixed[0]["role"], "official");
         assert_eq!(mixed[0]["url"], "rtp://239.1.1.1:5140");
-        assert!(mixed[1..].iter().all(|source| source["role"] == "supplement"
-            && source["region"] == "HZ"
-            && source["owner"] == "manual:hz-list"));
-        assert_eq!(*active, 0, "a supplement never displaces the official source");
+        assert!(mixed[1..]
+            .iter()
+            .all(|source| source["role"] == "supplement"
+                && source["region"] == "HZ"
+                && source["owner"] == "manual:hz-list"));
+        assert_eq!(
+            *active, 0,
+            "a supplement never displaces the official source"
+        );
         let (_, import_key, epg, _, _) = rows.iter().find(|row| row.0 == "惠州公共频道").unwrap();
         assert_eq!(import_key.as_deref(), Some("惠州公共"));
-        assert_eq!(epg.as_deref(), Some("惠州公共"), "new supplements use the canonical identity, not tvg-id 1003");
+        assert_eq!(
+            epg.as_deref(),
+            Some("惠州公共"),
+            "new supplements use the canonical identity, not tvg-id 1003"
+        );
         let (_, _, _, fs_json, _) = rows.iter().find(|row| row.0 == "公共频道").unwrap();
         let fs: Vec<Value> = serde_json::from_str(fs_json).unwrap();
         assert_eq!(fs.len(), 1);
@@ -7199,13 +7519,19 @@ mod import_scope_tests {
         )
         .await
         .unwrap_err();
-        assert!(error.contains("Ambiguous supplement channel '惠州教育综合高清'"), "{error}");
+        assert!(
+            error.contains("Ambiguous supplement channel '惠州教育综合高清'"),
+            "{error}"
+        );
         assert!(error.contains("resolve the ambiguity"), "{error}");
         let after: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM logical_channels")
             .fetch_one(&state.db)
             .await
             .unwrap();
-        assert_eq!(after, before, "ambiguity rejects the whole import before writing any channel");
+        assert_eq!(
+            after, before,
+            "ambiguity rejects the whole import before writing any channel"
+        );
         let leaked: i64 = sqlx::query_scalar(
             "SELECT COUNT(*) FROM logical_channels WHERE sources LIKE '%239.4.%'",
         )
@@ -7220,17 +7546,37 @@ mod import_scope_tests {
     #[test]
     fn provenance_is_emitted_and_official_precedes_supplement_and_manual() {
         let scope = ImportScope::normalized("official", "interface:one", "sz");
-        let value = source_json(1, "source".into(), "rtp://239.1.1.1:5140", 1, "IPTV-One", None, Some(&scope));
+        let value = source_json(
+            1,
+            "source".into(),
+            "rtp://239.1.1.1:5140",
+            1,
+            "IPTV-One",
+            None,
+            Some(&scope),
+        );
         assert_eq!(value["domain"], "iptv-one");
         assert_eq!(value["role"], "official");
         assert_eq!(value["owner"], "interface:one");
         assert_eq!(value["region"], "SZ");
         assert_eq!(value["service_region"], "SZ");
         let account = interface_import_scope_for_service(9, "official", "gz", "dg");
-        let value = source_json(1, "source".into(), "rtp://239.1.1.2:5140", 1, "IPTV-One", None, Some(&account));
+        let value = source_json(
+            1,
+            "source".into(),
+            "rtp://239.1.1.2:5140",
+            1,
+            "IPTV-One",
+            None,
+            Some(&account),
+        );
         assert_eq!(value["region"], "GZ");
         assert_eq!(value["service_region"], "DG");
-        let mut list = vec![json!({"role": "manual"}), json!({"role": "supplement"}), value];
+        let mut list = vec![
+            json!({"role": "manual"}),
+            json!({"role": "supplement"}),
+            value,
+        ];
         list.sort_by_key(|v| source_role_rank(v));
         assert_eq!(source_role_rank(&list[0]), 0);
         assert_eq!(source_role_rank(&list[1]), 1);
@@ -7239,11 +7585,27 @@ mod import_scope_tests {
 
     #[test]
     fn manual_regional_imports_are_supplements_and_cannot_claim_official() {
-        assert!(manual_import_scope(None, Some("iptv"), None).unwrap().is_none());
-        let s = manual_import_scope(Some("supplement"), Some("sz-list"), Some("hz")).unwrap().unwrap();
-        assert_eq!((s.role.as_str(), s.owner.as_str(), s.region.as_str()), ("supplement", "manual:sz-list", "HZ"));
-        assert_eq!(s.service_region, "HZ", "manual supplements default to their own origin region");
-        assert_eq!(manual_import_scope(None, None, Some("sz")).unwrap().unwrap().owner, "manual:default");
+        assert!(manual_import_scope(None, Some("iptv"), None)
+            .unwrap()
+            .is_none());
+        let s = manual_import_scope(Some("supplement"), Some("sz-list"), Some("hz"))
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            (s.role.as_str(), s.owner.as_str(), s.region.as_str()),
+            ("supplement", "manual:sz-list", "HZ")
+        );
+        assert_eq!(
+            s.service_region, "HZ",
+            "manual supplements default to their own origin region"
+        );
+        assert_eq!(
+            manual_import_scope(None, None, Some("sz"))
+                .unwrap()
+                .unwrap()
+                .owner,
+            "manual:default"
+        );
         assert!(manual_import_scope(Some("official"), Some("iptv"), Some("hz")).is_err());
         assert!(manual_import_scope(Some("supplement"), None, None).is_err());
         assert!(manual_import_scope(None, None, Some("bad region")).is_err());
@@ -7252,14 +7614,28 @@ mod import_scope_tests {
     #[test]
     fn duplicate_cleanup_never_deletes_foreign_or_legacy_sources() {
         let scope = ImportScope::normalized("official", "interface:one", "hz");
-        let own = json!({"url": "rtp://239.1.1.1:5140", "role": "official", "owner": "interface:one"});
+        let own =
+            json!({"url": "rtp://239.1.1.1:5140", "role": "official", "owner": "interface:one"});
         let manual = json!({"url": "rtp://239.1.1.2:5140"});
-        let other = json!({"url": "rtp://239.1.1.3:5140", "role": "official", "owner": "interface:two"});
+        let other =
+            json!({"url": "rtp://239.1.1.3:5140", "role": "official", "owner": "interface:two"});
         let json = |items: Vec<Value>| serde_json::to_string(&items).unwrap();
-        assert!(surplus_is_owned_by_scope(&json(vec![own.clone()]), &scope, "iptv-one"));
+        assert!(surplus_is_owned_by_scope(
+            &json(vec![own.clone()]),
+            &scope,
+            "iptv-one"
+        ));
         assert!(surplus_is_owned_by_scope("[]", &scope, "iptv-one"));
-        assert!(!surplus_is_owned_by_scope(&json(vec![own.clone(), manual]), &scope, "iptv-one"));
-        assert!(!surplus_is_owned_by_scope(&json(vec![other]), &scope, "iptv-one"));
+        assert!(!surplus_is_owned_by_scope(
+            &json(vec![own.clone(), manual]),
+            &scope,
+            "iptv-one"
+        ));
+        assert!(!surplus_is_owned_by_scope(
+            &json(vec![other]),
+            &scope,
+            "iptv-one"
+        ));
         assert!(!surplus_is_owned_by_scope("not-json", &scope, "iptv-one"));
     }
 }
@@ -7292,7 +7668,8 @@ mod failover_policy_settings_tests {
         assert!(cfg.allow_supplement_failover);
         assert!(cfg.allow_cross_operator_failover);
 
-        let disabled: Value = serde_json::from_str(r#"{"allow_supplement_failover":false}"#).unwrap();
+        let disabled: Value =
+            serde_json::from_str(r#"{"allow_supplement_failover":false}"#).unwrap();
         assert!(apply_failover_policy_flags(
             &mut cfg,
             disabled.as_object().unwrap()
@@ -7300,7 +7677,8 @@ mod failover_policy_settings_tests {
         assert!(!cfg.allow_supplement_failover);
         assert!(cfg.allow_cross_operator_failover);
 
-        let invalid: Value = serde_json::from_str(r#"{"allow_supplement_failover":"yes"}"#).unwrap();
+        let invalid: Value =
+            serde_json::from_str(r#"{"allow_supplement_failover":"yes"}"#).unwrap();
         assert!(!apply_failover_policy_flags(
             &mut cfg,
             invalid.as_object().unwrap()
@@ -7333,7 +7711,11 @@ mod source_rewrite_identity_tests {
             "rtp://239.1.1.1:5140".to_string(),
         ];
         let (ids, active) = plan_rewritten_source_identity(&old, 0, &urls);
-        assert_eq!(ids, vec![4, 8, 7], "fresh ids never collide with surviving ids");
+        assert_eq!(
+            ids,
+            vec![4, 8, 7],
+            "fresh ids never collide with surviving ids"
+        );
         assert_eq!(active, 2, "the active URL moved to position two");
     }
 
@@ -7343,11 +7725,8 @@ mod source_rewrite_identity_tests {
             source(7, "rtp://239.1.1.1:5140", "official", "interface:one", "HZ"),
             source(4, "rtp://239.1.1.2:5140", "manual", "manual", ""),
         ];
-        let (ids, active) = plan_rewritten_source_identity(
-            &old,
-            1,
-            &["rtp://239.1.1.1:5140".to_string()],
-        );
+        let (ids, active) =
+            plan_rewritten_source_identity(&old, 1, &["rtp://239.1.1.1:5140".to_string()]);
         assert_eq!(ids, vec![7]);
         assert_eq!(active, 0);
 
@@ -7359,23 +7738,43 @@ mod source_rewrite_identity_tests {
                 "rtp://239.1.1.1:5140".to_string(),
             ],
         );
-        assert_eq!(duplicate_ids, vec![7, 8], "duplicate URLs are distinct sources");
+        assert_eq!(
+            duplicate_ids,
+            vec![7, 8],
+            "duplicate URLs are distinct sources"
+        );
     }
 
     #[test]
     fn editorial_rewrite_preserves_provenance_and_labels_only_new_entries_manual() {
-        let official = source(1, "rtp://239.1.1.1:5140", "official", "interface:iptv-1", "HZ");
+        let official = source(
+            1,
+            "rtp://239.1.1.1:5140",
+            "official",
+            "interface:iptv-1",
+            "HZ",
+        );
         let mut official = official;
         official.service_region = "DG".into();
         let scope = rewritten_source_scope(Some(&official)).unwrap();
         assert_eq!(
-            (scope.role.as_str(), scope.owner.as_str(), scope.region.as_str()),
+            (
+                scope.role.as_str(),
+                scope.owner.as_str(),
+                scope.region.as_str()
+            ),
             ("official", "interface:iptv-1", "HZ")
         );
         assert_eq!(scope.service_region, "DG");
-        let mut legacy_region = ChannelSource::new(3, "legacy-region".into(), "rtp://239.1.1.3:5140".into(), 3);
+        let mut legacy_region =
+            ChannelSource::new(3, "legacy-region".into(), "rtp://239.1.1.3:5140".into(), 3);
         legacy_region.service_region = "DG".into();
-        assert_eq!(rewritten_source_scope(Some(&legacy_region)).unwrap().service_region, "DG");
+        assert_eq!(
+            rewritten_source_scope(Some(&legacy_region))
+                .unwrap()
+                .service_region,
+            "DG"
+        );
 
         let legacy = ChannelSource::new(2, "legacy".into(), "rtp://239.1.1.2:5140".into(), 2);
         assert!(
@@ -7384,7 +7783,11 @@ mod source_rewrite_identity_tests {
         );
         let added = rewritten_source_scope(None).unwrap();
         assert_eq!(
-            (added.role.as_str(), added.owner.as_str(), added.region.as_str()),
+            (
+                added.role.as_str(),
+                added.owner.as_str(),
+                added.region.as_str()
+            ),
             ("manual", "manual", "")
         );
     }
@@ -7404,7 +7807,9 @@ mod source_rewrite_identity_tests {
         ));
         let cfg = omni_core_logic::database::DatabaseConfig::sqlite(path.to_str().unwrap());
         let pool = omni_core_logic::database::create_pool(&cfg).await.unwrap();
-        omni_core_logic::database::run_migrations(&pool).await.unwrap();
+        omni_core_logic::database::run_migrations(&pool)
+            .await
+            .unwrap();
         let state = Arc::new(
             AppState::new(
                 pool,
@@ -7424,9 +7829,16 @@ mod source_rewrite_identity_tests {
             let state = state.clone();
             let official = official.clone();
             async move {
-                run_m3u_import(&state, parse_m3u(&playlist).unwrap(), Some("iptv-7"), true, true, Some(&official))
-                    .await
-                    .unwrap();
+                run_m3u_import(
+                    &state,
+                    parse_m3u(&playlist).unwrap(),
+                    Some("iptv-7"),
+                    true,
+                    true,
+                    Some(&official),
+                )
+                .await
+                .unwrap();
             }
         };
         import(concat!(
@@ -7434,10 +7846,11 @@ mod source_rewrite_identity_tests {
             "#EXTINF:-1 tvg-id=\"cctv1\" tvg-logo=\"http://official/old.png\" group-title=\"官方组\",官方频道\n",
             "rtp://239.1.1.1:5140\n"
         ).to_string()).await;
-        let id: i64 = sqlx::query_scalar("SELECT number FROM logical_channels WHERE name = '官方频道'")
-            .fetch_one(&state.db)
-            .await
-            .unwrap();
+        let id: i64 =
+            sqlx::query_scalar("SELECT number FROM logical_channels WHERE name = '官方频道'")
+                .fetch_one(&state.db)
+                .await
+                .unwrap();
         sqlx::query(
             "UPDATE logical_channels SET name = '我的频道', group_name = '旧分组', logo = 'http://custom/logo.png', epg_channel_id = 'custom.epg', meta_locks = '[\"logo\",\"name\",\"tvg_id\"]' WHERE number = ?",
         )
@@ -7459,12 +7872,19 @@ mod source_rewrite_identity_tests {
         .await
         .unwrap();
         assert_eq!(row.0, "我的频道");
-        assert_eq!(row.1.as_deref(), Some("新官方组"), "an unlocked group is still refreshed");
+        assert_eq!(
+            row.1.as_deref(),
+            Some("新官方组"),
+            "an unlocked group is still refreshed"
+        );
         assert_eq!(row.2.as_deref(), Some("http://custom/logo.png"));
         assert_eq!(row.3.as_deref(), Some("custom.epg"));
         assert_eq!(row.4, "[\"logo\",\"name\",\"tvg_id\"]");
         let sources: Vec<Value> = serde_json::from_str(&row.5).unwrap();
-        assert_eq!(sources[0]["url"], "rtp://239.1.1.2:5140", "official source transport still refreshes");
+        assert_eq!(
+            sources[0]["url"], "rtp://239.1.1.2:5140",
+            "official source transport still refreshes"
+        );
 
         let response = update_channel_meta(
             State(state.clone()),
@@ -7487,7 +7907,10 @@ mod source_rewrite_identity_tests {
         .fetch_one(&state.db)
         .await
         .unwrap();
-        assert_eq!(row.0, "更新官方名", "released name follows the official snapshot again");
+        assert_eq!(
+            row.0, "更新官方名",
+            "released name follows the official snapshot again"
+        );
         assert_eq!(row.1.as_deref(), Some("更新官方组"));
         assert_eq!(row.2.as_deref(), Some("http://custom/logo.png"));
         assert_eq!(row.3.as_deref(), Some("custom.epg"));
@@ -7512,7 +7935,9 @@ mod source_rewrite_identity_tests {
         ));
         let cfg = omni_core_logic::database::DatabaseConfig::sqlite(path.to_str().unwrap());
         let pool = omni_core_logic::database::create_pool(&cfg).await.unwrap();
-        omni_core_logic::database::run_migrations(&pool).await.unwrap();
+        omni_core_logic::database::run_migrations(&pool)
+            .await
+            .unwrap();
         let state = Arc::new(
             AppState::new(
                 pool,
@@ -7543,10 +7968,11 @@ mod source_rewrite_identity_tests {
         )
         .await
         .unwrap();
-        let id: i64 = sqlx::query_scalar("SELECT number FROM logical_channels WHERE name = '惠州综合'")
-            .fetch_one(&state.db)
-            .await
-            .unwrap();
+        let id: i64 =
+            sqlx::query_scalar("SELECT number FROM logical_channels WHERE name = '惠州综合'")
+                .fetch_one(&state.db)
+                .await
+                .unwrap();
         // The user deliberately cleared optional fields and locked them. An
         // explicit lock must protect the empty value just like a custom value.
         sqlx::query(
@@ -7581,12 +8007,28 @@ mod source_rewrite_identity_tests {
         .fetch_one(&state.db)
         .await
         .unwrap();
-        assert_eq!(row.0, "惠州综合", "the official name was non-empty and stays");
-        assert_eq!(row.1, None, "a locked empty group is not filled by a supplement");
-        assert_eq!(row.2, None, "a locked empty logo is not filled by a supplement");
-        assert_eq!(row.3, None, "a locked empty EPG id is not filled by a supplement");
+        assert_eq!(
+            row.0, "惠州综合",
+            "the official name was non-empty and stays"
+        );
+        assert_eq!(
+            row.1, None,
+            "a locked empty group is not filled by a supplement"
+        );
+        assert_eq!(
+            row.2, None,
+            "a locked empty logo is not filled by a supplement"
+        );
+        assert_eq!(
+            row.3, None,
+            "a locked empty EPG id is not filled by a supplement"
+        );
         let sources: Vec<Value> = serde_json::from_str(&row.5).unwrap();
-        assert_eq!(sources.len(), 2, "the supplement still contributes its stream");
+        assert_eq!(
+            sources.len(),
+            2,
+            "the supplement still contributes its stream"
+        );
         assert_eq!(sources[1]["role"], "supplement");
         assert_eq!(sources[1]["url"], "rtp://239.9.1.1:5140");
 
@@ -7616,9 +8058,17 @@ mod source_rewrite_identity_tests {
         .await
         .unwrap();
         assert_eq!(row.0, "惠州综合");
-        assert_eq!(row.1.as_deref(), Some("补全组"), "released empty fields can be filled");
+        assert_eq!(
+            row.1.as_deref(),
+            Some("补全组"),
+            "released empty fields can be filled"
+        );
         assert_eq!(row.2.as_deref(), Some("http://supp/logo.png"));
-        assert_eq!(row.3.as_deref(), Some("惠州综合"), "a supplement still uses its canonical EPG identity");
+        assert_eq!(
+            row.3.as_deref(),
+            Some("惠州综合"),
+            "a supplement still uses its canonical EPG identity"
+        );
         assert_eq!(row.4, "[]");
 
         drop(state);
@@ -7627,10 +8077,19 @@ mod source_rewrite_identity_tests {
 
     #[test]
     fn metadata_lock_wire_format_accepts_only_known_fields() {
-        assert_eq!(decode_meta_locks("[\"tvg_id\",\"bogus\",\"name\",\"name\"]"), vec!["name", "tvg_id"]);
-        assert!(decode_meta_locks("[42]").is_empty(), "a malformed old value must not block refreshes");
+        assert_eq!(
+            decode_meta_locks("[\"tvg_id\",\"bogus\",\"name\",\"name\"]"),
+            vec!["name", "tvg_id"]
+        );
+        assert!(
+            decode_meta_locks("[42]").is_empty(),
+            "a malformed old value must not block refreshes"
+        );
         assert!(decode_meta_locks("not json").is_empty());
-        assert_eq!(encode_meta_locks(&["tvg_id".into(), "name".into(), "tvg_id".into()]), "[\"name\",\"tvg_id\"]");
+        assert_eq!(
+            encode_meta_locks(&["tvg_id".into(), "name".into(), "tvg_id".into()]),
+            "[\"name\",\"tvg_id\"]"
+        );
     }
 
     #[test]
@@ -7639,8 +8098,15 @@ mod source_rewrite_identity_tests {
         let b = "rtp://239.2.1.1:5140?fcc=183.59.174.45:8128";
         let plain = "rtp://239.3.1.1:5140";
         assert_eq!(shared_multicast_fcc_label([a, a]), "183.59.168.166:8027");
-        assert_eq!(shared_multicast_fcc_label([a, b]), "", "different servers have no shared summary");
-        assert_eq!(shared_multicast_fcc_label([a, plain]), "183.59.168.166:8027");
+        assert_eq!(
+            shared_multicast_fcc_label([a, b]),
+            "",
+            "different servers have no shared summary"
+        );
+        assert_eq!(
+            shared_multicast_fcc_label([a, plain]),
+            "183.59.168.166:8027"
+        );
         assert_eq!(shared_multicast_fcc_label([plain]), "");
         assert_eq!(
             shared_multicast_fcc_label(["http://example/a?fcc=1.2.3.4:5140"]),
@@ -7685,7 +8151,9 @@ mod source_rewrite_identity_tests {
         ));
         let cfg = omni_core_logic::database::DatabaseConfig::sqlite(path.to_str().unwrap());
         let pool = omni_core_logic::database::create_pool(&cfg).await.unwrap();
-        omni_core_logic::database::run_migrations(&pool).await.unwrap();
+        omni_core_logic::database::run_migrations(&pool)
+            .await
+            .unwrap();
         let state = Arc::new(
             AppState::new(
                 pool,
@@ -7732,10 +8200,11 @@ mod source_rewrite_identity_tests {
         )
         .await
         .unwrap();
-        let id: i64 = sqlx::query_scalar("SELECT number FROM logical_channels WHERE name = '惠州综合'")
-            .fetch_one(&state.db)
-            .await
-            .unwrap();
+        let id: i64 =
+            sqlx::query_scalar("SELECT number FROM logical_channels WHERE name = '惠州综合'")
+                .fetch_one(&state.db)
+                .await
+                .unwrap();
         let stored = || async {
             sqlx::query_as::<_, (Option<String>, String)>(
                 "SELECT fcc_server, sources FROM logical_channels WHERE number = ?",
@@ -7753,9 +8222,16 @@ mod source_rewrite_identity_tests {
                 .collect()
         };
         let (summary, raw) = stored().await;
-        assert_eq!(summary.as_deref(), Some(""), "different source FCCs cannot share a channel summary");
         assert_eq!(
-            source_urls(&raw).iter().filter_map(|u| super::super::iptv_interface::fcc_from_url(u)).collect::<Vec<_>>(),
+            summary.as_deref(),
+            Some(""),
+            "different source FCCs cannot share a channel summary"
+        );
+        assert_eq!(
+            source_urls(&raw)
+                .iter()
+                .filter_map(|u| super::super::iptv_interface::fcc_from_url(u))
+                .collect::<Vec<_>>(),
             vec![fcc_a, fcc_b]
         );
 
@@ -7770,7 +8246,10 @@ mod source_rewrite_identity_tests {
         let (summary, raw) = stored().await;
         assert_eq!(summary.as_deref(), Some(""));
         assert_eq!(
-            source_urls(&raw).iter().filter_map(|u| super::super::iptv_interface::fcc_from_url(u)).collect::<Vec<_>>(),
+            source_urls(&raw)
+                .iter()
+                .filter_map(|u| super::super::iptv_interface::fcc_from_url(u))
+                .collect::<Vec<_>>(),
             vec![fcc_a, fcc_b],
             "an ordinary PATCH must leave each source's own FCC untouched"
         );
@@ -7784,9 +8263,16 @@ mod source_rewrite_identity_tests {
         .into_response();
         assert_eq!(response.status(), StatusCode::BAD_REQUEST);
         let (summary, raw) = stored().await;
-        assert_eq!(summary.as_deref(), Some(""), "a rejected legacy write must not change the summary");
         assert_eq!(
-            source_urls(&raw).iter().filter_map(|u| super::super::iptv_interface::fcc_from_url(u)).collect::<Vec<_>>(),
+            summary.as_deref(),
+            Some(""),
+            "a rejected legacy write must not change the summary"
+        );
+        assert_eq!(
+            source_urls(&raw)
+                .iter()
+                .filter_map(|u| super::super::iptv_interface::fcc_from_url(u))
+                .collect::<Vec<_>>(),
             vec![fcc_a, fcc_b],
             "a rejected legacy write must not restamp either owner"
         );
@@ -7796,8 +8282,10 @@ mod source_rewrite_identity_tests {
         let plain = ImportScope::normalized("manual", "manual:single", "");
         run_m3u_import(
             &state,
-            parse_m3u("#EXTM3U\n#EXTINF:-1 tvg-id=\"manual-one\",单来源频道\nrtp://239.3.1.1:5140\n")
-                .unwrap(),
+            parse_m3u(
+                "#EXTM3U\n#EXTINF:-1 tvg-id=\"manual-one\",单来源频道\nrtp://239.3.1.1:5140\n",
+            )
+            .unwrap(),
             Some("manual-one"),
             true,
             true,
@@ -7805,10 +8293,11 @@ mod source_rewrite_identity_tests {
         )
         .await
         .unwrap();
-        let plain_id: i64 = sqlx::query_scalar("SELECT number FROM logical_channels WHERE name = '单来源频道'")
-            .fetch_one(&state.db)
-            .await
-            .unwrap();
+        let plain_id: i64 =
+            sqlx::query_scalar("SELECT number FROM logical_channels WHERE name = '单来源频道'")
+                .fetch_one(&state.db)
+                .await
+                .unwrap();
         let response = update_channel_meta(
             State(state.clone()),
             Path(plain_id as u32),
@@ -7824,7 +8313,10 @@ mod source_rewrite_identity_tests {
                 .await
                 .unwrap();
         assert_eq!(plain_row.0.as_deref(), Some("203.0.113.10:8027"));
-        assert_eq!(source_urls(&plain_row.1), vec!["rtp://239.3.1.1:5140?fcc=203.0.113.10:8027"]);
+        assert_eq!(
+            source_urls(&plain_row.1),
+            vec!["rtp://239.3.1.1:5140?fcc=203.0.113.10:8027"]
+        );
         let response = update_channel_meta(
             State(state.clone()),
             Path(plain_id as u32),

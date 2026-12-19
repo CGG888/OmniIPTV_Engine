@@ -153,10 +153,7 @@ impl MetricsRegistry {
                 "omniiptv_active_connections",
                 "Number of active stream connections",
             ),
-            stream_bytes_total: Counter::new(
-                "omniiptv_stream_bytes_total",
-                "Total bytes streamed",
-            ),
+            stream_bytes_total: Counter::new("omniiptv_stream_bytes_total", "Total bytes streamed"),
             stream_packets_total: Counter::new(
                 "omniiptv_stream_packets_total",
                 "Total packets streamed",
@@ -167,10 +164,7 @@ impl MetricsRegistry {
             ),
 
             // Channel metrics
-            active_channels: Gauge::new(
-                "omniiptv_active_channels",
-                "Number of active channels",
-            ),
+            active_channels: Gauge::new("omniiptv_active_channels", "Number of active channels"),
             channel_switches_total: Counter::new(
                 "omniiptv_channel_switches_total",
                 "Total channel switches",
@@ -215,14 +209,8 @@ impl MetricsRegistry {
             ),
 
             // System metrics
-            memory_usage_bytes: Gauge::new(
-                "omniiptv_memory_usage_bytes",
-                "Memory usage in bytes",
-            ),
-            uptime_seconds: Gauge::new(
-                "omniiptv_uptime_seconds",
-                "Server uptime in seconds",
-            ),
+            memory_usage_bytes: Gauge::new("omniiptv_memory_usage_bytes", "Memory usage in bytes"),
+            uptime_seconds: Gauge::new("omniiptv_uptime_seconds", "Server uptime in seconds"),
         }
     }
 

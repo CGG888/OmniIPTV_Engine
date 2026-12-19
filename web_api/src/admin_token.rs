@@ -132,7 +132,10 @@ pub fn from_settings(state: &AppState) -> AdminToken {
 }
 
 /// Middleware body: `Some(response)` when the request must be refused.
-pub fn reject(state: &AppState, req: &axum::http::Request<axum::body::Body>) -> Option<axum::response::Response> {
+pub fn reject(
+    state: &AppState,
+    req: &axum::http::Request<axum::body::Body>,
+) -> Option<axum::response::Response> {
     let gate = from_settings(state);
     let path = req.uri().path();
     if !gate.gate(req.method(), path) {
@@ -161,7 +164,8 @@ fn unauthorized(path: &str) -> axum::response::Response {
         );
         response
     } else {
-        let mut response = axum::response::Response::new(axum::body::Body::from(format!("{hint}\n")));
+        let mut response =
+            axum::response::Response::new(axum::body::Body::from(format!("{hint}\n")));
         *response.status_mut() = StatusCode::UNAUTHORIZED;
         response
     }
@@ -273,10 +277,10 @@ pub fn strip_query_token(query: &str) -> Option<String> {
         Some(body) => ("?", body),
         None => ("", query),
     };
-    if !body
-        .split('&')
-        .any(|pair| pair.split_once('=').is_some_and(|(k, _)| k.eq_ignore_ascii_case(QUERY_PARAM)))
-    {
+    if !body.split('&').any(|pair| {
+        pair.split_once('=')
+            .is_some_and(|(k, _)| k.eq_ignore_ascii_case(QUERY_PARAM))
+    }) {
         return None;
     }
     let kept: Vec<&str> = body
@@ -353,7 +357,10 @@ mod tests {
         let mut map = HeaderMap::new();
         for (name, value) in pairs {
             let name = axum::http::HeaderName::from_bytes(name.as_bytes()).expect("name");
-            map.insert(name, axum::http::HeaderValue::from_str(value).expect("value"));
+            map.insert(
+                name,
+                axum::http::HeaderValue::from_str(value).expect("value"),
+            );
         }
         map
     }
@@ -385,10 +392,20 @@ mod tests {
         assert!(gate.gate(&Method::GET, "/api/import/m3u/url"));
         assert!(gate.gate(&Method::GET, "/ws"));
         // Reads that a player or a monitor needs stay open.
-        for path in ["/api/health", "/api/channels", "/api/epg/match", "/api/metrics"] {
+        for path in [
+            "/api/health",
+            "/api/channels",
+            "/api/epg/match",
+            "/api/metrics",
+        ] {
             assert!(!gate.gate(&Method::GET, path), "{path} must stay open");
         }
-        for path in ["/iptv.m3u", "/stream/1", "/rtp/239.1.1.1:1234", "/http/a/b.ts"] {
+        for path in [
+            "/iptv.m3u",
+            "/stream/1",
+            "/rtp/239.1.1.1:1234",
+            "/http/a/b.ts",
+        ] {
             assert!(!gate.gate(&Method::GET, path), "{path} must stay open");
         }
         // The page shells are open in every mode, so the login dialog can load
@@ -445,10 +462,7 @@ mod tests {
             Some("?playseek=1&x=2")
         );
         assert_eq!(strip_query_token("a=1"), None);
-        assert_eq!(
-            strip_query_token("admin_token=s3cret").as_deref(),
-            Some("")
-        );
+        assert_eq!(strip_query_token("admin_token=s3cret").as_deref(), Some(""));
         assert_eq!(
             strip_user_agent_token("VLC/3.0 OMNITOKEN/s3cret TZ/UTC+8"),
             "VLC/3.0 TZ/UTC+8"

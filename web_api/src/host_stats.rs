@@ -96,7 +96,11 @@ fn read_cpu() -> Option<(u64, u64, u32)> {
         }
         // Aggregate line: "cpu  user nice sys idle iowait irq softirq steal ..."
         // (rest begins with spaces) vs per-core "cpu0 ..." (rest starts digit).
-        let is_aggregate = rest.chars().next().map(|c| c.is_whitespace()).unwrap_or(false);
+        let is_aggregate = rest
+            .chars()
+            .next()
+            .map(|c| c.is_whitespace())
+            .unwrap_or(false);
         if is_aggregate {
             let fields: Vec<u64> = line
                 .split_whitespace()
@@ -138,9 +142,17 @@ fn read_meminfo() -> Option<(u64, u64)> {
     let mut avail = 0u64;
     for line in text.lines() {
         if let Some(rest) = line.strip_prefix("MemTotal:") {
-            total = rest.split_whitespace().next().and_then(|v| v.parse().ok()).unwrap_or(0);
+            total = rest
+                .split_whitespace()
+                .next()
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(0);
         } else if let Some(rest) = line.strip_prefix("MemAvailable:") {
-            avail = rest.split_whitespace().next().and_then(|v| v.parse().ok()).unwrap_or(0);
+            avail = rest
+                .split_whitespace()
+                .next()
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(0);
         }
     }
     if total == 0 {
@@ -340,7 +352,8 @@ impl HostStats {
                             m.cpu_pct = (100.0 * (1.0 - idle_delta / cpu_delta)).clamp(0.0, 100.0);
                             let per_core = cpu_delta / cur.ncpu.max(1) as f64;
                             m.proc_cpu_pct =
-                                (cur.proc_jiffies.saturating_sub(p.proc_jiffies) as f64 / per_core * 100.0)
+                                (cur.proc_jiffies.saturating_sub(p.proc_jiffies) as f64 / per_core
+                                    * 100.0)
                                     .clamp(0.0, 100.0 * cur.ncpu.max(1) as f64);
                         }
                         m.net_rx_bps = (cur.rx_bytes.saturating_sub(p.rx_bytes) as f64 / dt) as u64;

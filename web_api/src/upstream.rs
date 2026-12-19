@@ -59,7 +59,8 @@ impl HttpReply {
     }
 
     pub fn content_length(&self) -> Option<usize> {
-        self.header("content-length").and_then(|v| v.trim().parse().ok())
+        self.header("content-length")
+            .and_then(|v| v.trim().parse().ok())
     }
 
     pub fn content_type(&self) -> Option<&str> {
@@ -183,8 +184,9 @@ impl HttpOrigin {
                 let head = String::from_utf8_lossy(&self.buf[..pos]).to_string();
                 let leftover = self.buf[pos + 4..].to_vec();
                 self.buf.clear();
-                let (status, headers) = parse_http_head(&head)
-                    .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "malformed HTTP status line"))?;
+                let (status, headers) = parse_http_head(&head).ok_or_else(|| {
+                    io::Error::new(io::ErrorKind::InvalidData, "malformed HTTP status line")
+                })?;
                 return Ok(HttpReply {
                     status,
                     headers,
@@ -343,7 +345,12 @@ pub fn interleaved_channels(transport: &str) -> Option<(u8, u8)> {
     if !lower.contains("tcp") {
         return None;
     }
-    let spec = lower.split("interleaved=").nth(1)?.split(';').next()?.trim();
+    let spec = lower
+        .split("interleaved=")
+        .nth(1)?
+        .split(';')
+        .next()?
+        .trim();
     let (a, b) = spec.split_once('-')?;
     Some((a.trim().parse().ok()?, b.trim().parse().ok()?))
 }
@@ -698,7 +705,10 @@ mod tests {
         let body = b"5\r\nhello\r\n6\r\n world\r\n0\r\n\r\n";
         assert_eq!(decode_chunked(body).unwrap(), b"hello world");
         // Size tokens may carry chunk extensions.
-        assert_eq!(decode_chunked(b"3;a=b\r\nabc\r\n0\r\n\r\n").unwrap(), b"abc");
+        assert_eq!(
+            decode_chunked(b"3;a=b\r\nabc\r\n0\r\n\r\n").unwrap(),
+            b"abc"
+        );
         // Truncated input is an error, never a silent partial body.
         assert!(decode_chunked(b"9\r\nabc").is_err());
     }
@@ -765,11 +775,17 @@ mod tests {
         assert_eq!(t.host, "125.88.104.40");
         assert_eq!(t.port, 554);
         assert_eq!(t.target, "/PLTV/1/index.m3u8?token=abc");
-        assert_eq!(t.url(), "rtsp://125.88.104.40:554/PLTV/1/index.m3u8?token=abc");
+        assert_eq!(
+            t.url(),
+            "rtsp://125.88.104.40:554/PLTV/1/index.m3u8?token=abc"
+        );
 
         // Port defaults to 554; userinfo is dropped.
         let t = parse_rtsp_url("RTSP://user:pass@10.0.0.1/live").unwrap();
-        assert_eq!((t.host.as_str(), t.port, t.target.as_str()), ("10.0.0.1", 554, "/live"));
+        assert_eq!(
+            (t.host.as_str(), t.port, t.target.as_str()),
+            ("10.0.0.1", 554, "/live")
+        );
 
         // Query without a path still gets the mandatory leading slash.
         let t = parse_rtsp_url("rtsp://10.0.0.1:8554?playseek=1").unwrap();
@@ -788,7 +804,8 @@ mod tests {
             target: "/PLTV/1/index.m3u8".to_string(),
         };
         // Absolute Location: a different edge host wins.
-        let next = resolve_rtsp_redirect(&base, "rtsp://125.88.104.40:554/PLTV/9/index.m3u8?tk=x").unwrap();
+        let next = resolve_rtsp_redirect(&base, "rtsp://125.88.104.40:554/PLTV/9/index.m3u8?tk=x")
+            .unwrap();
         assert_eq!((next.host.as_str(), next.port), ("125.88.104.40", 554));
         assert_eq!(next.target, "/PLTV/9/index.m3u8?tk=x");
         // Root-relative Location keeps the current authority.

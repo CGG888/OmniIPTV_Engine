@@ -38,7 +38,7 @@ impl Default for ApiConfig {
 }
 
 /// Security headers applied to all responses
-pub fn security_headers() -> [( &'static str, &'static str); 4] {
+pub fn security_headers() -> [(&'static str, &'static str); 4] {
     [
         ("X-Content-Type-Options", "nosniff"),
         ("X-Frame-Options", "DENY"),

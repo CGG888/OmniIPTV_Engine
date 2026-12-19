@@ -6,34 +6,34 @@
 //! - Multicast probe for source discovery
 //! - HTTP streaming server
 
-pub mod igmp;
-pub mod live_rev;
-pub mod splice;
-pub mod splice_server;
-pub mod channel;
 pub mod capacity;
-pub mod probe;
+pub mod channel;
 pub mod config;
 pub mod error;
-pub mod stream_server;
-pub mod policy;
-pub mod iface;
 pub mod fcc;
+pub mod iface;
+pub mod igmp;
+pub mod live_rev;
+pub mod policy;
+pub mod probe;
 pub mod snapshot;
+pub mod splice;
+pub mod splice_server;
+pub mod stream_server;
 
-pub use error::{Error, Result};
-pub use config::{Config, MulticastConfig};
-pub use stream_server::{StreamServer, ChannelManager, FccProvider, StreamHealth, StreamStats};
-pub use splice_server::{start_front_server, FrontServerConfig};
+pub use capacity::{derive_channel_caps, raise_nofile, resolved_channel_caps};
 pub use channel::{
     rtp_payload_range, strip_rtp_payload, ChannelCfg, ChannelKey, ChannelMode, ChannelRegistry,
     ChannelTraffic, FccTraffic,
 };
-pub use capacity::{derive_channel_caps, raise_nofile, resolved_channel_caps};
-pub use snapshot::{Prefer, SnapshotCfg, SnapshotHub, SnapshotStats};
+pub use config::{Config, MulticastConfig};
+pub use error::{Error, Result};
 pub use iface::{ipv4_of, pin_socket, Pin};
 pub use policy::{
     parse_multicast_addr, prefer_source, prefer_source_in, same_source, same_source_in,
-    source_identity, source_identity_in, Admission, PolicyChannel,
-    SourceAddr, SourceForm, SourceIdentity, SourcePolicy,
+    source_identity, source_identity_in, Admission, PolicyChannel, SourceAddr, SourceForm,
+    SourceIdentity, SourcePolicy,
 };
+pub use snapshot::{Prefer, SnapshotCfg, SnapshotHub, SnapshotStats};
+pub use splice_server::{start_front_server, FrontServerConfig};
+pub use stream_server::{ChannelManager, FccProvider, StreamHealth, StreamServer, StreamStats};

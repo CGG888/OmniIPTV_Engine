@@ -24,7 +24,16 @@ pub fn normalize_text(name: &str) -> String {
     let mut result = name.to_string();
 
     // Remove common suffixes (order matters - longer patterns first)
-    for literal in ["高清", "超高清", "4K", "标清", "数字", "广播", "测试版", "广播电"] {
+    for literal in [
+        "高清",
+        "超高清",
+        "4K",
+        "标清",
+        "数字",
+        "广播",
+        "测试版",
+        "广播电",
+    ] {
         result = result.replace(literal, "");
     }
     // Collapse multiple whitespace into one space (regex `\s+` -> " ").
@@ -105,7 +114,11 @@ pub fn levenshtein_distance(s1: &str, s2: &str) -> usize {
 
     for i in 1..=m {
         for j in 1..=n {
-            let cost = if s1_chars[i - 1] == s2_chars[j - 1] { 0 } else { 1 };
+            let cost = if s1_chars[i - 1] == s2_chars[j - 1] {
+                0
+            } else {
+                1
+            };
             matrix[i][j] = (matrix[i - 1][j] + 1)
                 .min(matrix[i][j - 1] + 1)
                 .min(matrix[i - 1][j - 1] + cost);
@@ -181,7 +194,8 @@ impl EpgMatcher {
         }
 
         let normalized = normalize_text(name);
-        self.normalized_cache.insert(name.to_string(), normalized.clone());
+        self.normalized_cache
+            .insert(name.to_string(), normalized.clone());
         debug!("Normalized '{}' -> '{}'", name, normalized);
         normalized
     }
@@ -207,7 +221,8 @@ impl EpgMatcher {
                     match_type: MatchType::Exact,
                     confidence: 1.0,
                 };
-                self.match_cache.insert(raw_name.to_string(), result.clone());
+                self.match_cache
+                    .insert(raw_name.to_string(), result.clone());
                 return result;
             }
         }
@@ -231,7 +246,8 @@ impl EpgMatcher {
 
         let result = if let Some(channel) = best_match {
             if best_distance <= self.config.max_levenshtein_distance {
-                let confidence = 1.0 - (best_distance as f32 / (self.config.max_levenshtein_distance as f32 + 1.0));
+                let confidence = 1.0
+                    - (best_distance as f32 / (self.config.max_levenshtein_distance as f32 + 1.0));
                 MatchResult {
                     original: raw_name.to_string(),
                     normalized,
@@ -258,7 +274,8 @@ impl EpgMatcher {
             }
         };
 
-        self.match_cache.insert(raw_name.to_string(), result.clone());
+        self.match_cache
+            .insert(raw_name.to_string(), result.clone());
         result
     }
 
@@ -321,7 +338,9 @@ impl Fts5Query {
     pub fn insert_sql(&self, channel_id: i64, channel_name: &str) -> String {
         format!(
             "INSERT INTO {} (rowid, channel_name) VALUES ({}, '{}')",
-            self.table_name, channel_id, channel_name.replace("'", "''")
+            self.table_name,
+            channel_id,
+            channel_name.replace("'", "''")
         )
     }
 
@@ -329,7 +348,8 @@ impl Fts5Query {
     pub fn search_sql(&self, query: &str) -> String {
         format!(
             "SELECT rowid, channel_name FROM {} WHERE channel_name MATCH '{}'",
-            self.table_name, query.replace("'", "''")
+            self.table_name,
+            query.replace("'", "''")
         )
     }
 }

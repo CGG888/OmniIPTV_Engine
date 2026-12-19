@@ -148,7 +148,10 @@ impl IptvInterface {
             encoding: row.try_get("encoding").map_err(|e| e.to_string())?,
             timeout_secs: row.try_get("timeout_secs").map_err(|e| e.to_string())?,
             interval_min: row.try_get("interval_min").map_err(|e| e.to_string())?,
-            enabled: row.try_get::<i64, _>("enabled").map_err(|e| e.to_string())? != 0,
+            enabled: row
+                .try_get::<i64, _>("enabled")
+                .map_err(|e| e.to_string())?
+                != 0,
             import_domain: row.try_get("import_domain").map_err(|e| e.to_string())?,
             tvg_id_field: row.try_get("tvg_id_field").map_err(|e| e.to_string())?,
             group_rule: row.try_get("group_rule").map_err(|e| e.to_string())?,
@@ -157,7 +160,9 @@ impl IptvInterface {
             catchup_template: row.try_get("catchup_template").map_err(|e| e.to_string())?,
             fcc_server: row.try_get("fcc_server").map_err(|e| e.to_string())?,
             region: row.try_get::<String, _>("region").unwrap_or_default(),
-            service_region: row.try_get::<String, _>("service_region").unwrap_or_default(),
+            service_region: row
+                .try_get::<String, _>("service_region")
+                .unwrap_or_default(),
             role: {
                 let role = row.try_get::<String, _>("role").unwrap_or_default();
                 if role.eq_ignore_ascii_case("supplement") {
@@ -178,24 +183,14 @@ impl IptvInterface {
             auth_mode: row
                 .try_get::<String, _>("auth_mode")
                 .unwrap_or_else(|_| "simple".to_string()),
-            account: row
-                .try_get::<String, _>("account")
-                .unwrap_or_default(),
-            password: row
-                .try_get::<String, _>("password")
-                .unwrap_or_default(),
-            stb_mac: row
-                .try_get::<String, _>("stb_mac")
-                .unwrap_or_default(),
-            eds_url: row
-                .try_get::<String, _>("eds_url")
-                .unwrap_or_default(),
+            account: row.try_get::<String, _>("account").unwrap_or_default(),
+            password: row.try_get::<String, _>("password").unwrap_or_default(),
+            stb_mac: row.try_get::<String, _>("stb_mac").unwrap_or_default(),
+            eds_url: row.try_get::<String, _>("eds_url").unwrap_or_default(),
             bind_interface: row
                 .try_get::<String, _>("bind_interface")
                 .unwrap_or_default(),
-            dns_server: row
-                .try_get::<String, _>("dns_server")
-                .unwrap_or_default(),
+            dns_server: row.try_get::<String, _>("dns_server").unwrap_or_default(),
             created_at_ms: row.try_get("created_at_ms").map_err(|e| e.to_string())?,
             updated_at_ms: row.try_get("updated_at_ms").map_err(|e| e.to_string())?,
             last_fetch_at_ms: row.try_get("last_fetch_at_ms").map_err(|e| e.to_string())?,
@@ -204,8 +199,12 @@ impl IptvInterface {
                 .map_err(|e| e.to_string())?
                 .map(|v| v != 0),
             last_fetch_error: row.try_get("last_fetch_error").map_err(|e| e.to_string())?,
-            last_fetch_summary: row.try_get("last_fetch_summary").map_err(|e| e.to_string())?,
-            last_fetch_channels: row.try_get("last_fetch_channels").map_err(|e| e.to_string())?,
+            last_fetch_summary: row
+                .try_get("last_fetch_summary")
+                .map_err(|e| e.to_string())?,
+            last_fetch_channels: row
+                .try_get("last_fetch_channels")
+                .map_err(|e| e.to_string())?,
             last_success_at_ms: row
                 .try_get("last_success_at_ms")
                 .map_err(|e| e.to_string())?,
@@ -272,8 +271,7 @@ impl IptvInterface {
             supplement_fcc(&Draft::from_model(self), items)
         } else {
             (
-                (!self.fcc_server.trim().is_empty())
-                    .then(|| self.fcc_server.trim().to_string()),
+                (!self.fcc_server.trim().is_empty()).then(|| self.fcc_server.trim().to_string()),
                 "",
             )
         };
@@ -361,23 +359,30 @@ impl Draft {
             interval_min: input.interval_min.unwrap_or(0),
             enabled: input.enabled.unwrap_or(true),
             import_domain: input.import_domain.clone().unwrap_or_default(),
-            tvg_id_field: input
-                .tvg_id_field
-                .clone()
-                .unwrap_or_else(|| "auto".into()),
+            tvg_id_field: input.tvg_id_field.clone().unwrap_or_else(|| "auto".into()),
             group_rule: input.group_rule.clone().unwrap_or_else(|| "auto".into()),
             group_title: input.group_title.clone().unwrap_or_default(),
             logo_template: input.logo_template.clone().unwrap_or_default(),
             catchup_template: input.catchup_template.clone().unwrap_or_default(),
             fcc_server: input.fcc_server.clone().unwrap_or_default(),
-            region: input.region.clone().unwrap_or_default().trim().to_ascii_uppercase(),
+            region: input
+                .region
+                .clone()
+                .unwrap_or_default()
+                .trim()
+                .to_ascii_uppercase(),
             service_region: input
                 .service_region
                 .clone()
                 .unwrap_or_default()
                 .trim()
                 .to_ascii_uppercase(),
-            role: input.role.as_deref().unwrap_or("official").trim().to_ascii_lowercase(),
+            role: input
+                .role
+                .as_deref()
+                .unwrap_or("official")
+                .trim()
+                .to_ascii_lowercase(),
             label_template: input
                 .label_template
                 .clone()
@@ -386,10 +391,7 @@ impl Draft {
             fps_hd: input.fps_hd.unwrap_or(50),
             fps_sd: input.fps_sd.unwrap_or(25),
             replace_sources: input.replace_sources.unwrap_or(true),
-            auth_mode: input
-                .auth_mode
-                .clone()
-                .unwrap_or_else(|| "simple".into()),
+            auth_mode: input.auth_mode.clone().unwrap_or_else(|| "simple".into()),
             account: input.account.clone().unwrap_or_default(),
             password: input.password.clone().unwrap_or_default(),
             stb_mac: input.stb_mac.clone().unwrap_or_default(),
@@ -504,8 +506,7 @@ impl Draft {
             if self.url.trim().is_empty() {
                 return Err("url is required".into());
             }
-            if !(self.url.trim().starts_with("http://")
-                || self.url.trim().starts_with("https://"))
+            if !(self.url.trim().starts_with("http://") || self.url.trim().starts_with("https://"))
             {
                 return Err("url must start with http:// or https://".into());
             }
@@ -513,7 +514,12 @@ impl Draft {
         if !self.dns_server.trim().is_empty() {
             super::portal_dns::parse_server(self.dns_server.trim())?;
         }
-        if self.region.chars().count() > 64 || self.region.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        if self.region.chars().count() > 64
+            || self
+                .region
+                .chars()
+                .any(|c| c.is_whitespace() || c.is_control())
+        {
             return Err("region must be at most 64 non-whitespace characters".into());
         }
         if self.service_region.chars().count() > 64
@@ -941,7 +947,11 @@ pub fn stamp_fcc_in_url(url: &str, label: &str) -> String {
     let keep: Vec<String> = pairs
         .iter()
         .map(|p| p.to_string())
-        .chain(if label.is_empty() { None } else { Some(format!("fcc={}", label)) })
+        .chain(if label.is_empty() {
+            None
+        } else {
+            Some(format!("fcc={}", label))
+        })
         .collect();
     if !keep.is_empty() {
         out.push('?');
@@ -962,7 +972,8 @@ fn find_portal_value(body: &str, key: &str) -> Option<String> {
     while let Some(pos) = body[from..].find(key) {
         let abs = from + pos;
         let boundary = abs == 0
-            || !(body.as_bytes()[abs - 1].is_ascii_alphanumeric() || body.as_bytes()[abs - 1] == b'_');
+            || !(body.as_bytes()[abs - 1].is_ascii_alphanumeric()
+                || body.as_bytes()[abs - 1] == b'_');
         from = abs + key.len();
         if !boundary {
             continue;
@@ -1020,7 +1031,10 @@ fn parse_portal_fcc_server(body: &str) -> Option<String> {
         ("FCCIP", "FCCPort"),
     ];
     for (ip_key, port_key) in pairs {
-        if let (Some(ip), Some(port)) = (find_portal_value(body, ip_key), find_portal_value(body, port_key)) {
+        if let (Some(ip), Some(port)) = (
+            find_portal_value(body, ip_key),
+            find_portal_value(body, port_key),
+        ) {
             if let Ok(fcc) = normalize_fcc_label(&format!("{}:{}", ip, port)) {
                 if !fcc.is_empty() {
                     return Some(fcc);
@@ -1226,14 +1240,53 @@ fn is_paid_channel(name: &str) -> bool {
     let lower = name.to_ascii_lowercase();
     const PAID: &[&str] = &[
         // IPTV interactive / value-added channels.
-        "爱大剧", "爱电影", "爱体育", "爱综艺", "爱动漫", "谍战剧场", "相声小品", "魅力时尚",
-        "经典电影", "热播剧场", "野外", "iptv法治", "收视指南", "百视通", "pptv-", "精选频道",
+        "爱大剧",
+        "爱电影",
+        "爱体育",
+        "爱综艺",
+        "爱动漫",
+        "谍战剧场",
+        "相声小品",
+        "魅力时尚",
+        "经典电影",
+        "热播剧场",
+        "野外",
+        "iptv法治",
+        "收视指南",
+        "百视通",
+        "pptv-",
+        "精选频道",
         "九频同播",
         // Paid digital channels, including the CCTV.com subscription lineup.
-        "cetv", "早期教育", "山东教育", "财富天下", "中国天气", "快乐垂钓", "金鹰纪实",
-        "环球奇观", "书画频道", "求索纪录", "国学", "汽摩", "天元围棋", "睛彩", "中学生",
-        "发现之旅", "兵器科技", "电视指南", "风云足球", "风云剧场", "风云音乐", "央视台球",
-        "央视精品", "高尔夫网球", "第一剧场", "怀旧剧场", "卫生健康", "女性时尚", "世界地理",
+        "cetv",
+        "早期教育",
+        "山东教育",
+        "财富天下",
+        "中国天气",
+        "快乐垂钓",
+        "金鹰纪实",
+        "环球奇观",
+        "书画频道",
+        "求索纪录",
+        "国学",
+        "汽摩",
+        "天元围棋",
+        "睛彩",
+        "中学生",
+        "发现之旅",
+        "兵器科技",
+        "电视指南",
+        "风云足球",
+        "风云剧场",
+        "风云音乐",
+        "央视台球",
+        "央视精品",
+        "高尔夫网球",
+        "第一剧场",
+        "怀旧剧场",
+        "卫生健康",
+        "女性时尚",
+        "世界地理",
         "老故事",
     ];
     PAID.iter().any(|keyword| lower.contains(keyword))
@@ -1297,11 +1350,7 @@ fn portal_quality(attrs: &ChannelAttrs) -> Quality {
         .get("IsUHDChannel")
         .map(|v| v.trim() == "1")
         .unwrap_or(false);
-    if uhd_marked
-        || lower.contains("4k")
-        || name.contains("超高清")
-        || name.contains("2160")
-    {
+    if uhd_marked || lower.contains("4k") || name.contains("超高清") || name.contains("2160") {
         Quality::Uhd
     } else if attrs
         .get("IsHDChannel")
@@ -1393,7 +1442,13 @@ fn catchup_source_for(
         .and_then(|v| v.trim().parse::<i64>().ok())
         .map(|secs| secs / 86400)
         .filter(|d| *d > 0)
-        .or_else(|| if timeshift { Some(DEFAULT_CATCHUP_DAYS) } else { None })?;
+        .or_else(|| {
+            if timeshift {
+                Some(DEFAULT_CATCHUP_DAYS)
+            } else {
+                None
+            }
+        })?;
     // The list must offer a full week of catch-up: keep the operator's window
     // when it is longer, never let its usual 3 days shorten ours.
     let days = portal_days.max(DEFAULT_CATCHUP_DAYS);
@@ -1575,12 +1630,11 @@ struct ExistingChannel {
 async fn existing_identity_index(
     db: &sqlx::SqlitePool,
 ) -> Result<HashMap<String, ExistingChannel>, String> {
-    let rows: Vec<(String, Option<String>, Option<String>, Option<String>)> = sqlx::query_as(
-        "SELECT name, import_key, epg_channel_id, logo FROM logical_channels",
-    )
-    .fetch_all(db)
-    .await
-    .map_err(|e| format!("Failed to read channels: {}", e))?;
+    let rows: Vec<(String, Option<String>, Option<String>, Option<String>)> =
+        sqlx::query_as("SELECT name, import_key, epg_channel_id, logo FROM logical_channels")
+            .fetch_all(db)
+            .await
+            .map_err(|e| format!("Failed to read channels: {}", e))?;
     let mut map: HashMap<String, ExistingChannel> = HashMap::new();
     for (name, import_key, epg, logo) in rows {
         let key = channel_match_key(&name);
@@ -1613,9 +1667,8 @@ fn build_playlist(
     draft: &Draft,
     existing: &HashMap<String, ExistingChannel>,
 ) -> (String, Vec<Value>) {
-    let mut out = String::from(
-        "#EXTM3U\n# Generated by OmniIPTV Engine — IPTV interface capture\n",
-    );
+    let mut out =
+        String::from("#EXTM3U\n# Generated by OmniIPTV Engine — IPTV interface capture\n");
     let mut rows: Vec<Value> = Vec::new();
     for attrs in channels {
         let name = attrs.get("ChannelName").map(|s| s.trim()).unwrap_or("");
@@ -1839,16 +1892,18 @@ fn supplement_capture(
         let block = &lines[i..end];
         let parsed = parse_m3u(&block.join("\n"))?;
         if let Some(entry) = parsed.into_iter().next() {
-            if entry.group.as_deref().is_some_and(|group| !group.trim().is_empty()) {
+            if entry
+                .group
+                .as_deref()
+                .is_some_and(|group| !group.trim().is_empty())
+            {
                 let group = auto_group(&entry.name);
                 let extinf = rewrite_group_title(block[0], &group)?;
                 // The raw M3U is usually an ordinary `rtp://` list without an
                 // FCC query. Only fill that missing parameter: an explicit
                 // source-specific server always wins, and unicast URLs are
                 // never modified by `stamp_fcc_in_url`.
-                let source_url = if fcc_server.is_empty()
-                    || fcc_from_url(&entry.url).is_some()
-                {
+                let source_url = if fcc_server.is_empty() || fcc_from_url(&entry.url).is_some() {
                     entry.url.clone()
                 } else {
                     stamp_fcc_in_url(&entry.url, &fcc_server)
@@ -1896,7 +1951,11 @@ fn supplement_capture(
         codec,
         final_url,
         fcc_server: (!fcc_server.is_empty()).then_some(fcc_server),
-        fcc_source: if fcc_source.is_empty() { "" } else { fcc_source },
+        fcc_source: if fcc_source.is_empty() {
+            ""
+        } else {
+            fcc_source
+        },
     })
 }
 
@@ -2033,7 +2092,10 @@ fn effective_domain(draft: &Draft, interface_id: i64) -> String {
 /// supplement untagged (global), never guessing one customer's region.
 fn inherited_official_service_region(items: &[IptvInterface]) -> Option<String> {
     let mut inherited: Option<String> = None;
-    for item in items.iter().filter(|item| item.role.eq_ignore_ascii_case("official")) {
+    for item in items
+        .iter()
+        .filter(|item| item.role.eq_ignore_ascii_case("official"))
+    {
         let region = Draft::from_model(item).effective_service_region();
         if region.is_empty() {
             continue;
@@ -2185,7 +2247,8 @@ pub async fn update(
     let current = match get_interface(&state.db, id).await {
         Ok(v) => v,
         Err(e) => {
-            return ApiResponse::<Value>::error_with_status(StatusCode::NOT_FOUND, e).into_response()
+            return ApiResponse::<Value>::error_with_status(StatusCode::NOT_FOUND, e)
+                .into_response()
         }
     };
     let before = Draft::from_model(&current);
@@ -2289,19 +2352,23 @@ pub async fn update(
         return ApiResponse::<Value>::error(e).into_response();
     }
     if let Some(enabled) = input.enabled {
-        let _ = sqlx::query("UPDATE iptv_interfaces SET enabled = ?, updated_at_ms = ? WHERE id = ?")
-            .bind(if enabled { 1i64 } else { 0i64 })
-            .bind(now_ms())
-            .bind(id)
-            .execute(&state.db)
-            .await;
+        let _ =
+            sqlx::query("UPDATE iptv_interfaces SET enabled = ?, updated_at_ms = ? WHERE id = ?")
+                .bind(if enabled { 1i64 } else { 0i64 })
+                .bind(now_ms())
+                .bind(id)
+                .execute(&state.db)
+                .await;
     }
     let enabled_now = input.enabled.unwrap_or(current.enabled);
     let domain_changed = old_domain.trim().to_ascii_lowercase()
         != effective_domain(&merged, id).trim().to_ascii_lowercase();
-    let region_changed = !before.region.trim().eq_ignore_ascii_case(merged.region.trim());
-    let service_region_changed = before.effective_service_region()
-        != merged.effective_service_region();
+    let region_changed = !before
+        .region
+        .trim()
+        .eq_ignore_ascii_case(merged.region.trim());
+    let service_region_changed =
+        before.effective_service_region() != merged.effective_service_region();
     let role_changed = !before.role.eq_ignore_ascii_case(&merged.role);
     if (current.enabled && !enabled_now)
         || domain_changed
@@ -2389,7 +2456,9 @@ pub async fn preview_draft(
             "m3u_text": cap.m3u,
         }))
         .into_response(),
-        Err(e) => ApiResponse::<Value>::error_with_status(StatusCode::BAD_REQUEST, e).into_response(),
+        Err(e) => {
+            ApiResponse::<Value>::error_with_status(StatusCode::BAD_REQUEST, e).into_response()
+        }
     }
 }
 
@@ -2407,7 +2476,9 @@ pub async fn auth_test(Json(input): Json<InterfaceInput>) -> impl IntoResponse {
         )
         .into_response();
     }
-    if draft.account.trim().is_empty() || draft.password.is_empty() || draft.stb_mac.trim().is_empty()
+    if draft.account.trim().is_empty()
+        || draft.password.is_empty()
+        || draft.stb_mac.trim().is_empty()
     {
         return ApiResponse::<Value>::error_with_status(
             StatusCode::BAD_REQUEST,
@@ -2492,7 +2563,8 @@ pub async fn fetch_one(
     let model = match get_interface(&state.db, id).await {
         Ok(v) => v,
         Err(e) => {
-            return ApiResponse::<Value>::error_with_status(StatusCode::NOT_FOUND, e).into_response()
+            return ApiResponse::<Value>::error_with_status(StatusCode::NOT_FOUND, e)
+                .into_response()
         }
     };
     let _refresh_claim = match claim_refresh(id) {
@@ -2522,7 +2594,12 @@ pub async fn fetch_one(
         Err(e) => {
             // The console shows the error inline, but a failure that only ever
             // lived in a 5-minute API response cannot be reconstructed later.
-            tracing::warn!("iptv interface {} ({}) capture failed: {}", id, model.name, e);
+            tracing::warn!(
+                "iptv interface {} ({}) capture failed: {}",
+                id,
+                model.name,
+                e
+            );
             let _ = update_fetch_result(&state.db, id, false, false, &e, "", 0).await;
             return ApiResponse::<Value>::error_with_status(StatusCode::BAD_REQUEST, e)
                 .into_response();
@@ -2651,7 +2728,10 @@ async fn run_due(state: &Arc<AppState>) -> Result<(), String> {
             continue;
         }
         let Some(_refresh_claim) = claim_refresh(item.id) else {
-            tracing::info!("iptv interface {} refresh already in progress; skipping", item.id);
+            tracing::info!(
+                "iptv interface {} refresh already in progress; skipping",
+                item.id
+            );
             continue;
         };
         let draft = Draft::from_model(&item);
@@ -2757,11 +2837,16 @@ mod tests {
         let path = std::env::temp_dir().join(format!(
             "omni-region-{}-{}.db",
             std::process::id(),
-            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
         ));
         let cfg = omni_core_logic::database::DatabaseConfig::sqlite(path.to_str().unwrap());
         let pool = omni_core_logic::database::create_pool(&cfg).await.unwrap();
-        omni_core_logic::database::run_migrations(&pool).await.unwrap();
+        omni_core_logic::database::run_migrations(&pool)
+            .await
+            .unwrap();
         let mut d = draft();
         d.region = "hz".into();
         d.service_region = "dg".into();
@@ -2799,7 +2884,9 @@ mod tests {
         ));
         let cfg = omni_core_logic::database::DatabaseConfig::sqlite(path.to_str().unwrap());
         let pool = omni_core_logic::database::create_pool(&cfg).await.unwrap();
-        omni_core_logic::database::run_migrations(&pool).await.unwrap();
+        omni_core_logic::database::run_migrations(&pool)
+            .await
+            .unwrap();
 
         let mut official = draft();
         official.service_region = "dg".into();
@@ -2853,7 +2940,9 @@ mod tests {
         ));
         let cfg = omni_core_logic::database::DatabaseConfig::sqlite(path.to_str().unwrap());
         let pool = omni_core_logic::database::create_pool(&cfg).await.unwrap();
-        omni_core_logic::database::run_migrations(&pool).await.unwrap();
+        omni_core_logic::database::run_migrations(&pool)
+            .await
+            .unwrap();
         let state = Arc::new(
             AppState::new(
                 pool,
@@ -2915,7 +3004,9 @@ mod tests {
             .await
             .unwrap();
         assert!(
-            remaining.iter().all(|(json,)| serde_json::from_str::<Vec<Value>>(json).unwrap().is_empty()),
+            remaining
+                .iter()
+                .all(|(json,)| serde_json::from_str::<Vec<Value>>(json).unwrap().is_empty()),
             "changing the account's exports retracts its old sources until the next import"
         );
 
@@ -2959,7 +3050,9 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(
-            serde_json::from_str::<Vec<Value>>(&sources[0].0).unwrap().len(),
+            serde_json::from_str::<Vec<Value>>(&sources[0].0)
+                .unwrap()
+                .len(),
             1,
             "an unrelated PATCH keeps the account's imported sources"
         );
@@ -3048,8 +3141,7 @@ mod tests {
             "tvg-logo=\"http://logo.example/hz.png\" catchup=\"append\" ",
             "catchup-source=\"http://cdn.example/play?start={b},end={e}\" catchup-days=\"7\" ",
             "vendor-private=\"keep me\",惠州综合\n",
-            "rtp://239.1.2.3:5146?fcc=203.0.113.9:8027\n"
-            ,
+            "rtp://239.1.2.3:5146?fcc=203.0.113.9:8027\n",
             "#EXTINF:-1 tvg-id=\"dg\" group-title=\"地方频道\",东莞新闻综合高清\n",
             "http://cdn.example/live/dg?token=x%20y\n",
             "#EXTINF:-1 tvg-id=\"cctv1\" group-title=\"央视\",CCTV-1综合\n",
@@ -3070,12 +3162,18 @@ mod tests {
         assert_eq!(captured.rows[0]["tvg_id"], "gz");
         assert_eq!(captured.rows[0]["group"], "广州频道");
         assert_eq!(captured.rows[0]["logo"], "http://logo.example/gz.png");
-        assert_eq!(captured.rows[0]["sources"][0], "http://cdn.example/live/gz?token=a%20b&quality=hd");
+        assert_eq!(
+            captured.rows[0]["sources"][0],
+            "http://cdn.example/live/gz?token=a%20b&quality=hd"
+        );
         assert_eq!(captured.rows[1]["name"], "惠州综合");
         assert_eq!(captured.rows[1]["tvg_id"], "hz");
         assert_eq!(captured.rows[1]["group"], "地方频道");
         assert_eq!(captured.rows[1]["logo"], "http://logo.example/hz.png");
-        assert_eq!(captured.rows[1]["sources"][0], "rtp://239.1.2.3:5146?fcc=203.0.113.9:8027");
+        assert_eq!(
+            captured.rows[1]["sources"][0],
+            "rtp://239.1.2.3:5146?fcc=203.0.113.9:8027"
+        );
         assert_eq!(
             captured.rows[1]["catchup_source"],
             "http://cdn.example/play?start={b},end={e}"
@@ -3083,7 +3181,10 @@ mod tests {
         assert_eq!(captured.rows[1]["catchup_days"], 7);
         assert_eq!(captured.rows[2]["name"], "东莞新闻综合高清");
         assert_eq!(captured.rows[2]["group"], "地方频道");
-        assert_eq!(captured.rows[2]["sources"][0], "http://cdn.example/live/dg?token=x%20y");
+        assert_eq!(
+            captured.rows[2]["sources"][0],
+            "http://cdn.example/live/dg?token=x%20y"
+        );
         assert_eq!(captured.rows[3]["name"], "CCTV-1综合");
         assert_eq!(captured.rows[3]["group"], "央视");
         assert_eq!(captured.rows[3]["sources"][0], "rtp://239.1.2.4:5146");
@@ -3101,13 +3202,7 @@ mod tests {
             "",
         );
         assert!(html.unwrap_err().contains("#EXTM3U"));
-        let empty = supplement_capture(
-            "#EXTM3U\n".into(),
-            "utf-8".into(),
-            String::new(),
-            "",
-            "",
-        );
+        let empty = supplement_capture("#EXTM3U\n".into(), "utf-8".into(), String::new(), "", "");
         assert!(empty.unwrap_err().contains("no playable entries"));
         let only_ungrouped = supplement_capture(
             "#EXTM3U\n#EXTINF:-1 group-title=\"\",广东IPTV广告\nhttp://example/ad\n#EXTINF:-1,无分组推广\nhttp://example/promo\n".into(),
@@ -3116,7 +3211,9 @@ mod tests {
             "",
             "",
         );
-        assert!(only_ungrouped.unwrap_err().contains("non-empty group-title"));
+        assert!(only_ungrouped
+            .unwrap_err()
+            .contains("non-empty group-title"));
     }
 
     #[test]
@@ -3133,11 +3230,24 @@ mod tests {
             "#EXTINF:-1 group-title=\"\",广东IPTV广告\nhttp://example/ad\n",
             "#EXTINF:-1,无分组推广\nhttp://example/promo\n"
         );
-        let captured = supplement_capture(raw.into(), "utf-8".into(), String::new(), "", "").unwrap();
-        let groups: Vec<&str> = captured.rows.iter().map(|row| row["group"].as_str().unwrap()).collect();
+        let captured =
+            supplement_capture(raw.into(), "utf-8".into(), String::new(), "", "").unwrap();
+        let groups: Vec<&str> = captured
+            .rows
+            .iter()
+            .map(|row| row["group"].as_str().unwrap())
+            .collect();
         assert_eq!(
             groups,
-            ["广州频道", "深圳频道", "卫视", "央视", "央视", "付费频道", "4K频道"]
+            [
+                "广州频道",
+                "深圳频道",
+                "卫视",
+                "央视",
+                "央视",
+                "付费频道",
+                "4K频道"
+            ]
         );
         assert_eq!(captured.rows.len(), 7);
         assert!(captured.rows.iter().any(|row| row["name"] == "CCTV-5"));
@@ -3188,13 +3298,18 @@ mod tests {
             inherited.rows[3]["sources"][0],
             "http://cdn.example/live/sz?fcc=198.51.100.7:8027&token=z"
         );
-        assert!(inherited.m3u.contains("rtp://239.1.2.3:5146?fcc=183.59.168.166:8027"));
-        assert!(inherited.m3u.contains("http://cdn.example/live/dg?token=x%20y&quality=hd"));
+        assert!(inherited
+            .m3u
+            .contains("rtp://239.1.2.3:5146?fcc=183.59.168.166:8027"));
+        assert!(inherited
+            .m3u
+            .contains("http://cdn.example/live/dg?token=x%20y&quality=hd"));
 
         // An explicitly configured supplement server is stamped as manual, not
         // labelled as inherited from the operator source.
         let manual = supplement_capture(
-            "#EXTM3U\n#EXTINF:-1 group-title=\"IPTV-广东地方台\",惠州综合\nrtp://239.1.2.3:5146\n".into(),
+            "#EXTM3U\n#EXTINF:-1 group-title=\"IPTV-广东地方台\",惠州综合\nrtp://239.1.2.3:5146\n"
+                .into(),
             "utf-8".into(),
             String::new(),
             "203.0.113.1:8027",
@@ -3203,7 +3318,10 @@ mod tests {
         .unwrap();
         assert_eq!(manual.fcc_server.as_deref(), Some("203.0.113.1:8027"));
         assert_eq!(manual.fcc_source, "manual");
-        assert_eq!(manual.rows[0]["sources"][0], "rtp://239.1.2.3:5146?fcc=203.0.113.1:8027");
+        assert_eq!(
+            manual.rows[0]["sources"][0],
+            "rtp://239.1.2.3:5146?fcc=203.0.113.1:8027"
+        );
     }
 
     #[test]
@@ -3225,7 +3343,10 @@ mod tests {
         let other_region = official(true, "SZ", "198.51.100.7:8027");
         let disabled = official(false, "DG", "203.0.113.9:8027");
 
-        let (fcc, source) = supplement_fcc(&draft("", "DG"), &[dg.clone(), other_region.clone(), disabled.clone()]);
+        let (fcc, source) = supplement_fcc(
+            &draft("", "DG"),
+            &[dg.clone(), other_region.clone(), disabled.clone()],
+        );
         assert_eq!(fcc.as_deref(), Some("183.59.168.166:8027"));
         assert_eq!(source, "official");
 
@@ -3240,7 +3361,11 @@ mod tests {
             ("", "", vec![dg.clone()]),
             ("", "HZ", vec![dg.clone(), other_region.clone()]),
             ("", "DG", vec![disabled, other_region.clone()]),
-            ("", "DG", vec![dg.clone(), official(true, "DG", "203.0.113.9:8027")]),
+            (
+                "",
+                "DG",
+                vec![dg.clone(), official(true, "DG", "203.0.113.9:8027")],
+            ),
         ] {
             let (fcc, source) = supplement_fcc(&draft(manual, region), &items);
             assert_eq!(fcc, None, "region={region}, manual={manual}");
@@ -3260,7 +3385,9 @@ mod tests {
         ));
         let cfg = omni_core_logic::database::DatabaseConfig::sqlite(path.to_str().unwrap());
         let pool = omni_core_logic::database::create_pool(&cfg).await.unwrap();
-        omni_core_logic::database::run_migrations(&pool).await.unwrap();
+        omni_core_logic::database::run_migrations(&pool)
+            .await
+            .unwrap();
         let id = insert_interface(&pool, &draft()).await.unwrap();
 
         // A preview updates only the latest-attempt fields.
@@ -3275,19 +3402,13 @@ mod tests {
         assert!(preview.last_success_summary.is_empty());
         assert_eq!(preview.last_success_channels, 0);
 
-        update_fetch_result(
-            &pool,
-            id,
-            true,
-            true,
-            "",
-            "import: added 2 channels",
-            2,
-        )
-        .await
-        .unwrap();
+        update_fetch_result(&pool, id, true, true, "", "import: added 2 channels", 2)
+            .await
+            .unwrap();
         let applied = get_interface(&pool, id).await.unwrap();
-        let published_at = applied.last_success_at_ms.expect("applied import timestamp");
+        let published_at = applied
+            .last_success_at_ms
+            .expect("applied import timestamp");
         assert_eq!(applied.last_fetch_ok, Some(true));
         assert_eq!(applied.last_success_summary, "import: added 2 channels");
         assert_eq!(applied.last_success_channels, 2);
@@ -3325,7 +3446,10 @@ mod tests {
             .unwrap();
         let applied_again = get_interface(&pool, id).await.unwrap();
         assert!(applied_again.last_success_at_ms.unwrap() > published_at);
-        assert_eq!(applied_again.last_success_summary, "auto: replaced channels");
+        assert_eq!(
+            applied_again.last_success_summary,
+            "auto: replaced channels"
+        );
         assert_eq!(applied_again.last_success_channels, 5);
         pool.close().await;
         let _ = std::fs::remove_file(path);
@@ -3380,8 +3504,7 @@ mod tests {
         );
         // Whole thing as one CTCSetConfig value.
         assert_eq!(
-            parse_portal_fcc_server("CTCSetConfig('FCCServer','183.59.168.166:8027');")
-                .as_deref(),
+            parse_portal_fcc_server("CTCSetConfig('FCCServer','183.59.168.166:8027');").as_deref(),
             Some("183.59.168.166:8027")
         );
         // Nothing announced / blank pairs.
@@ -3391,8 +3514,14 @@ mod tests {
             None
         );
         // The real Guangdong dialect: FCC fields exist but are all empty.
-        let guangdong = SAMPLE.replace("FCCEnable=\"0\",FCCIP=\"\",FCCPort=\"\"", "FCCEnable=\"\",FCCIP=\"\",FCCPort=\"\"");
-        assert_eq!(parse_portal_fcc_server(&guangdong).as_deref(), Some("183.59.168.166:8027"));
+        let guangdong = SAMPLE.replace(
+            "FCCEnable=\"0\",FCCIP=\"\",FCCPort=\"\"",
+            "FCCEnable=\"\",FCCIP=\"\",FCCPort=\"\"",
+        );
+        assert_eq!(
+            parse_portal_fcc_server(&guangdong).as_deref(),
+            Some("183.59.168.166:8027")
+        );
     }
 
     /// No announcement at all: derive the FCC host from the unicast media
@@ -3410,7 +3539,10 @@ mod tests {
             ]),
             HashMap::from([
                 ("ChannelName".to_string(), "B".to_string()),
-                ("ChannelURL".to_string(), "rtsp://10.2.3.4:5548/PLTV/2.smil".to_string()),
+                (
+                    "ChannelURL".to_string(),
+                    "rtsp://10.2.3.4:5548/PLTV/2.smil".to_string(),
+                ),
             ]),
         ];
         assert_eq!(
@@ -3427,7 +3559,10 @@ mod tests {
 
     #[test]
     fn fcc_labels_are_validated_and_stamped_onto_multicast_urls() {
-        assert_eq!(normalize_fcc_label(" 183.59.168.166:8027 ").unwrap(), "183.59.168.166:8027");
+        assert_eq!(
+            normalize_fcc_label(" 183.59.168.166:8027 ").unwrap(),
+            "183.59.168.166:8027"
+        );
         assert_eq!(normalize_fcc_label("").unwrap(), "");
         assert!(normalize_fcc_label("183.59.168.166").is_err());
         assert!(normalize_fcc_label("183.59.168.166:0").is_err());
@@ -3439,7 +3574,10 @@ mod tests {
             "rtp://239.77.0.86:5146?fcc=183.59.168.166:8027"
         );
         assert_eq!(
-            stamp_fcc_in_url("rtp://239.77.0.86:5146?fcc=1.2.3.4:8027&x=1", "183.59.168.166:8027"),
+            stamp_fcc_in_url(
+                "rtp://239.77.0.86:5146?fcc=1.2.3.4:8027&x=1",
+                "183.59.168.166:8027"
+            ),
             "rtp://239.77.0.86:5146?x=1&fcc=183.59.168.166:8027"
         );
         assert_eq!(
@@ -3670,7 +3808,10 @@ mod tests {
             logo_key("广东4k超高清 窄色域 30", "广东4K超高清 窄色域 30"),
             "广东4K"
         );
-        assert_eq!(logo_key("广东卫视4k超高清25p", "广东卫视4k超高清25p"), "广东卫视4K");
+        assert_eq!(
+            logo_key("广东卫视4k超高清25p", "广东卫视4k超高清25p"),
+            "广东卫视4K"
+        );
         assert_eq!(logo_key("广东卫视时移专用", "广东卫视时移专用"), "广东卫视");
         assert_eq!(logo_key("广东体育超清", "广东体育超清"), "广东体育");
         assert_eq!(logo_key("cetv-1", "CETV-1"), "CETV1");

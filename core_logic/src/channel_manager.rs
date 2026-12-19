@@ -8,18 +8,18 @@
 //! - 200ms switch cooldown (debounce)
 //! - Circuit breaker: 3 failures / 5 minutes cooldown
 
+use serde::{Deserialize, Serialize};
 use std::net::Ipv4Addr;
 use std::sync::{Arc, RwLock as StdRwLock};
 use std::time::{Duration, Instant};
 use tokio::sync::{watch, RwLock};
-use tracing::{info, warn, error};
-use serde::{Serialize, Deserialize};
+use tracing::{error, info, warn};
 
 /// Source health status
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub enum SourceHealth {
     Healthy,
-    Degraded(f32),    // Packet loss percentage
+    Degraded(f32), // Packet loss percentage
     Failed,
 }
 
@@ -181,7 +181,8 @@ impl Channel {
 
     pub fn add_source(&mut self, name: String, url: String, priority: u8) {
         let id = self.sources.len() as u32 + 1;
-        self.sources.push(ChannelSource::new(id, name, url, priority));
+        self.sources
+            .push(ChannelSource::new(id, name, url, priority));
         self.sources.sort_by_key(|s| s.priority);
     }
 
@@ -204,7 +205,10 @@ impl Channel {
             let old_source = self.active_source;
             self.active_source = index;
             self.last_switch = Instant::now();
-            info!("Channel {} switched from source {} to {}", self.id, old_source, index);
+            info!(
+                "Channel {} switched from source {} to {}",
+                self.id, old_source, index
+            );
             true
         } else {
             false
@@ -346,7 +350,10 @@ impl CircuitBreaker {
 
         if self.failure_count >= self.max_failures {
             self.is_open = true;
-            warn!("Circuit breaker opened after {} failures", self.failure_count);
+            warn!(
+                "Circuit breaker opened after {} failures",
+                self.failure_count
+            );
         }
     }
 
@@ -549,14 +556,20 @@ impl FailoverOrchestrator {
         let mut breakers = self.circuit_breakers.write().await;
         breakers.clear();
         for id in ids {
-            breakers.insert(id, CircuitBreaker::new(breaker_cooldown_secs, breaker_max_failures));
+            breakers.insert(
+                id,
+                CircuitBreaker::new(breaker_cooldown_secs, breaker_max_failures),
+            );
         }
     }
 
     /// Get active URL for a channel
     pub async fn get_active_url(&self, channel_id: u32) -> Option<String> {
         let channels = self.channels.read().await;
-        channels.iter().find(|c| c.id == channel_id).and_then(|c| c.get_active_url())
+        channels
+            .iter()
+            .find(|c| c.id == channel_id)
+            .and_then(|c| c.get_active_url())
     }
 
     /// Get all channels (for web API)
@@ -648,7 +661,10 @@ impl FailoverOrchestrator {
             let cbs = self.circuit_breakers.read().await;
             if let Some(cb) = cbs.get(&channel_id) {
                 if cb.is_open() {
-                    warn!("Channel {} circuit breaker is open, skipping switch", channel_id);
+                    warn!(
+                        "Channel {} circuit breaker is open, skipping switch",
+                        channel_id
+                    );
                     return None;
                 }
             }
@@ -721,7 +737,12 @@ impl FailoverOrchestrator {
 
     /// Get channel by ID
     pub async fn get_channel(&self, channel_id: u32) -> Option<Channel> {
-        self.channels.read().await.iter().find(|c| c.id == channel_id).cloned()
+        self.channels
+            .read()
+            .await
+            .iter()
+            .find(|c| c.id == channel_id)
+            .cloned()
     }
 
     /// Start watchdog monitoring task
@@ -765,7 +786,7 @@ fn parse_rtp_url(url: &str) -> Option<omni_core_network::MulticastConfig> {
 
     // Check for interface prefix (e.g. "eth2@239.77.0.119:5146")
     let (interface_name, addr_part) = if let Some(idx) = url.find('@') {
-        (Some(url[..idx].to_string()), &url[idx+1..])
+        (Some(url[..idx].to_string()), &url[idx + 1..])
     } else {
         (None, url)
     };
@@ -919,10 +940,7 @@ mod tests {
 
         let mut cross = tagged_channel(
             0,
-            &[
-                ("official", "interface:a"),
-                ("official", "interface:b"),
-            ],
+            &[("official", "interface:a"), ("official", "interface:b")],
         );
         assert!(cross.switch_to_policy_backup(false, true));
         assert_eq!(cross.active_source, 1);
@@ -932,21 +950,14 @@ mod tests {
     fn automatic_failover_prefers_official_over_manual_and_supplement() {
         let mut channel = tagged_channel(
             2,
-            &[
-                ("manual", ""),
-                ("official", "interface:a"),
-                ("manual", ""),
-            ],
+            &[("manual", ""), ("official", "interface:a"), ("manual", "")],
         );
         assert!(channel.switch_to_policy_backup(false, false));
         assert_eq!(channel.active_source, 1);
 
         let mut all_unavailable = tagged_channel(
             0,
-            &[
-                ("official", "interface:a"),
-                ("supplement", "manual:list"),
-            ],
+            &[("official", "interface:a"), ("supplement", "manual:list")],
         );
         assert!(!all_unavailable.switch_to_policy_backup(false, false));
         assert_eq!(all_unavailable.active_source, 0);

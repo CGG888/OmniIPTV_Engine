@@ -121,31 +121,24 @@ pub async fn get(db: &Pool<Sqlite>, id: i64) -> Result<Option<EpgProvider>, sqlx
 async fn name_taken(db: &Pool<Sqlite>, name: &str, except_id: Option<i64>) -> bool {
     let exists: Option<i64> = match except_id {
         Some(id) => {
-            sqlx::query_scalar(
-                "SELECT id FROM epg_providers WHERE name = ? AND id <> ? LIMIT 1",
-            )
-            .bind(name)
-            .bind(id)
-            .fetch_optional(db)
-            .await
-            .unwrap_or(None)
-        }
-        None => {
-            sqlx::query_scalar("SELECT id FROM epg_providers WHERE name = ? LIMIT 1")
+            sqlx::query_scalar("SELECT id FROM epg_providers WHERE name = ? AND id <> ? LIMIT 1")
                 .bind(name)
+                .bind(id)
                 .fetch_optional(db)
                 .await
                 .unwrap_or(None)
         }
+        None => sqlx::query_scalar("SELECT id FROM epg_providers WHERE name = ? LIMIT 1")
+            .bind(name)
+            .fetch_optional(db)
+            .await
+            .unwrap_or(None),
     };
     exists.is_some()
 }
 
 /// Create a provider (name must be unique).
-pub async fn insert(
-    db: &Pool<Sqlite>,
-    input: &EpgProviderInput,
-) -> Result<EpgProvider, String> {
+pub async fn insert(db: &Pool<Sqlite>, input: &EpgProviderInput) -> Result<EpgProvider, String> {
     validate(input)?;
     let name = input.name.trim().to_string();
     if name_taken(db, &name, None).await {
@@ -198,7 +191,9 @@ pub async fn update(
     if res.rows_affected() == 0 {
         return Ok(None);
     }
-    get(db, id).await.map_err(|e| format!("failed to reload provider: {}", e))
+    get(db, id)
+        .await
+        .map_err(|e| format!("failed to reload provider: {}", e))
 }
 
 /// Flip only the enabled flag (mirror停用/启用 without rewriting the row).
@@ -229,10 +224,7 @@ pub async fn delete(db: &Pool<Sqlite>, id: i64) -> Result<bool, String> {
 /// `channel_pk` still points at a live channel (aliases with `provider = '*'
 /// apply to every source; otherwise only to the given provider). Ingestion
 /// filters XMLTV `channel` attributes against this set ("own-channel only").
-pub async fn own_epg_keys(
-    db: &Pool<Sqlite>,
-    provider: &str,
-) -> Result<HashSet<String>, String> {
+pub async fn own_epg_keys(db: &Pool<Sqlite>, provider: &str) -> Result<HashSet<String>, String> {
     let mut keys: HashSet<String> = HashSet::new();
 
     let channel_ids: Vec<String> = sqlx::query_scalar(
@@ -284,15 +276,12 @@ pub async fn own_epg_keys(
 
 /// Engine channel identity rows used for feed association at ingest time:
 /// `(number, name, epg_channel_id)`.
-pub async fn own_channels(
-    db: &Pool<Sqlite>,
-) -> Result<Vec<(i64, String, Option<String>)>, String> {
-    let rows: Vec<(i64, String, Option<String>)> = sqlx::query_as(
-        "SELECT number, name, epg_channel_id FROM logical_channels ORDER BY number",
-    )
-    .fetch_all(db)
-    .await
-    .map_err(|e| format!("failed to load own channels: {}", e))?;
+pub async fn own_channels(db: &Pool<Sqlite>) -> Result<Vec<(i64, String, Option<String>)>, String> {
+    let rows: Vec<(i64, String, Option<String>)> =
+        sqlx::query_as("SELECT number, name, epg_channel_id FROM logical_channels ORDER BY number")
+            .fetch_all(db)
+            .await
+            .map_err(|e| format!("failed to load own channels: {}", e))?;
     Ok(rows)
 }
 
@@ -391,13 +380,12 @@ pub async fn provider_http_state(
     db: &Pool<Sqlite>,
     id: i64,
 ) -> Result<(Option<String>, Option<String>), String> {
-    let row: Option<(Option<String>, Option<String>)> = sqlx::query_as(
-        "SELECT etag, last_modified FROM epg_providers WHERE id = ?",
-    )
-    .bind(id)
-    .fetch_optional(db)
-    .await
-    .map_err(|e| format!("failed to read provider http state: {}", e))?;
+    let row: Option<(Option<String>, Option<String>)> =
+        sqlx::query_as("SELECT etag, last_modified FROM epg_providers WHERE id = ?")
+            .bind(id)
+            .fetch_optional(db)
+            .await
+            .map_err(|e| format!("failed to read provider http state: {}", e))?;
     Ok(row.unwrap_or((None, None)))
 }
 
@@ -470,7 +458,10 @@ mod tests {
 
         let mut changed = input("51zmt");
         changed.enabled = false;
-        let u = update(&pool, p.id, &changed).await.expect("update").expect("row");
+        let u = update(&pool, p.id, &changed)
+            .await
+            .expect("update")
+            .expect("row");
         assert!(!u.enabled);
 
         assert!(set_enabled(&pool, p.id, true).await.expect("toggle"));

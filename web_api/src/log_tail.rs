@@ -66,9 +66,13 @@ fn prune_old_logs(dir: &str) {
     drop(guard);
 
     let cutoff = now - Duration::from_secs(RETENTION_DAYS as u64 * 86400);
-    let Ok(entries) = fs::read_dir(dir) else { return };
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
     for entry in entries.flatten() {
-        let Some(name) = entry.file_name().into_string().ok() else { continue };
+        let Some(name) = entry.file_name().into_string().ok() else {
+            continue;
+        };
         if !name.starts_with(PREFIX) {
             continue;
         }
@@ -119,7 +123,8 @@ pub fn delete_log_file(dir: Option<&str>, name: &str) -> Result<(), String> {
     let today = chrono::Local::now().format("%Y-%m-%d").to_string();
     if name == PREFIX || name == format!("{PREFIX}.{today}") {
         return Err(
-            "不能删除正在写入的当前日志文件；如需清空当前日志请重启引擎，或删除历史文件".to_string(),
+            "不能删除正在写入的当前日志文件；如需清空当前日志请重启引擎，或删除历史文件"
+                .to_string(),
         );
     }
     let path = std::path::Path::new(dir).join(name);
@@ -148,7 +153,10 @@ pub fn collect(
     let max_lines = max_lines.clamp(1, 2000);
     let tail_bytes = tail_bytes.clamp(4096, 1 << 20);
 
-    let dir = dir.map(str::trim).filter(|d| !d.is_empty()).map(String::from);
+    let dir = dir
+        .map(str::trim)
+        .filter(|d| !d.is_empty())
+        .map(String::from);
     let Some(dir) = dir else {
         return LogTail {
             enabled: false,

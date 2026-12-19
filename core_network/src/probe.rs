@@ -52,7 +52,10 @@ impl MulticastProbe {
         let socket = match crate::igmp::create_multicast_socket(&config) {
             Ok(s) => s,
             Err(e) => {
-                warn!("Failed to create socket for {}:{}: {}", multicast_ip, port, e);
+                warn!(
+                    "Failed to create socket for {}:{}: {}",
+                    multicast_ip, port, e
+                );
                 return Ok(None);
             }
         };

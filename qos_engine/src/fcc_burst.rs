@@ -27,9 +27,9 @@ const ADAPTATION_FIELD_SIZE: usize = 1;
 const ADAPTATION_FIELD_EXISTS: u8 = 0x20;
 
 /// NALU types for H.264/H.265
-const NALU_IDR: u8 = 0x65;      // H.264 IDR slice
+const NALU_IDR: u8 = 0x65; // H.264 IDR slice
 const NALU_IDR_W_TILE: u8 = 0x26; // H.264 IDR_W_TILE
-const NALU_NON_IDR: u8 = 0x41;   // H.264 non-IDR slice
+const NALU_NON_IDR: u8 = 0x41; // H.264 non-IDR slice
 
 /// FCC Ring Buffer configuration
 #[derive(Debug, Clone)]
@@ -40,9 +40,7 @@ pub struct FccConfig {
 
 impl Default for FccConfig {
     fn default() -> Self {
-        Self {
-            buffer_size_mb: 4,
-        }
+        Self { buffer_size_mb: 4 }
     }
 }
 
@@ -50,7 +48,7 @@ impl Default for FccConfig {
 #[derive(Debug, Clone)]
 pub struct PatInfo {
     /// Program number -> PMT PID mapping
-    pub programs: Vec<(u16, u16)>,  // (program_number, pmt_pid)
+    pub programs: Vec<(u16, u16)>, // (program_number, pmt_pid)
     /// Version number for updates
     pub version: u8,
 }
@@ -195,7 +193,8 @@ impl FccRingBuffer {
         let program_loop_end = 9 + section_length as usize - 4; // -4 for CRC
         while offset + 4 < program_loop_end && offset + 4 < packet.len() {
             let program_num = (u16::from(packet[offset]) << 8) | u16::from(packet[offset + 1]);
-            let pmt_pid = ((u16::from(packet[offset + 2]) << 8) | u16::from(packet[offset + 3])) & 0x1FFF;
+            let pmt_pid =
+                ((u16::from(packet[offset + 2]) << 8) | u16::from(packet[offset + 3])) & 0x1FFF;
 
             if program_num != 0 {
                 // Program 0 is for NIT, skip it
@@ -206,7 +205,11 @@ impl FccRingBuffer {
         }
 
         self.pat_info = Some(PatInfo { programs, version });
-        debug!("PAT parsed: {:?}, version {}", self.pat_info.as_ref().unwrap().programs, version);
+        debug!(
+            "PAT parsed: {:?}, version {}",
+            self.pat_info.as_ref().unwrap().programs,
+            version
+        );
 
         // Auto-detect PMT PID if we have exactly one program
         if let Some(ref pat) = self.pat_info {
@@ -248,8 +251,10 @@ impl FccRingBuffer {
         let es_loop_end = 9 + section_length as usize - 4; // -4 for CRC
         while offset + 5 < es_loop_end && offset + 5 < packet.len() {
             let stream_type = packet[offset];
-            let elementary_pid = ((u16::from(packet[offset + 1]) << 8) | u16::from(packet[offset + 2])) & 0x1FFF;
-            let es_info_len = ((u16::from(packet[offset + 3]) << 8) | u16::from(packet[offset + 4])) & 0x03FF;
+            let elementary_pid =
+                ((u16::from(packet[offset + 1]) << 8) | u16::from(packet[offset + 2])) & 0x1FFF;
+            let es_info_len =
+                ((u16::from(packet[offset + 3]) << 8) | u16::from(packet[offset + 4])) & 0x03FF;
 
             es_info.push(EsInfo {
                 stream_type,
@@ -272,7 +277,8 @@ impl FccRingBuffer {
             });
         }
 
-        debug!("PMT parsed: pid={}, pcr_pid={}, version={}",
+        debug!(
+            "PMT parsed: pid={}, pcr_pid={}, version={}",
             self.pmt_info.as_ref().map(|p| p.pid).unwrap_or(0),
             pcr_pid,
             version
@@ -320,8 +326,7 @@ impl FccRingBuffer {
         // Look for NALU start code + type
         // Search for 0x000001 followed by NALU type
         for i in (offset)..(TS_PACKET_SIZE - 5) {
-            if packet[i] == 0x00 && packet[i + 1] == 0x00 &&
-               packet[i + 2] == 0x01 {
+            if packet[i] == 0x00 && packet[i + 1] == 0x00 && packet[i + 2] == 0x01 {
                 let nalu_type = packet[i + 3] & 0x1F;
                 if nalu_type == 5 || nalu_type == 19 || nalu_type == 20 {
                     // IDR NALU or WEBP NALU
@@ -344,8 +349,7 @@ impl FccRingBuffer {
             // Wrap around
             let first_part = self.capacity - start;
             self.buffer[start..].copy_from_slice(&packet[..first_part]);
-            self.buffer[..TS_PACKET_SIZE - first_part]
-                .copy_from_slice(&packet[first_part..]);
+            self.buffer[..TS_PACKET_SIZE - first_part].copy_from_slice(&packet[first_part..]);
         }
 
         self.write_pos = end % self.capacity;
@@ -447,9 +451,7 @@ impl FccManager {
         let mut buffers = self.buffers.lock().unwrap();
         buffers
             .entry(channel_id)
-            .or_insert_with(|| {
-                Arc::new(Mutex::new(FccRingBuffer::new(&self.config)))
-            })
+            .or_insert_with(|| Arc::new(Mutex::new(FccRingBuffer::new(&self.config))))
             .clone()
     }
 

@@ -59,7 +59,12 @@ impl M3uEntry {
         if attrs.is_empty() {
             format!("#EXTINF:-1,{}\n{}\n", self.name, self.url)
         } else {
-            format!("#EXTINF:-1 {},{}\n{}\n", attrs.join(" "), self.name, self.url)
+            format!(
+                "#EXTINF:-1 {},{}\n{}\n",
+                attrs.join(" "),
+                self.name,
+                self.url
+            )
         }
     }
 }
@@ -202,7 +207,9 @@ pub fn parse_m3u(content: &str) -> Result<Vec<ParsedM3uEntry>, String> {
             continue;
         } else if !line.is_empty() {
             // This is a URL
-            let mut entry = current_extinf.take().unwrap_or_else(|| ParsedM3uEntry::new("Unknown".to_string()));
+            let mut entry = current_extinf
+                .take()
+                .unwrap_or_else(|| ParsedM3uEntry::new("Unknown".to_string()));
 
             entry.url = line.to_string();
 
@@ -303,7 +310,7 @@ fn parse_extinf_attrs(attrs: &str) -> Vec<(String, String)> {
             continue;
         }
         i = j + 1; // step over '='
-        // Value: quoted (spaces/`=` allowed inside) or bare.
+                   // Value: quoted (spaces/`=` allowed inside) or bare.
         let value = if i < bytes.len() && (bytes[i] == '"' || bytes[i] == '\'') {
             let q = bytes[i];
             i += 1;
@@ -424,7 +431,10 @@ http://example.com/test
         assert_eq!(entries[0].name, "CCTV-1 综合");
         assert_eq!(entries[0].url, "http://example.com/cctv1");
         assert_eq!(entries[0].tvg_id, Some("CCTV1".to_string()));
-        assert_eq!(entries[0].logo, Some("http://logo.com/cctv1.png".to_string()));
+        assert_eq!(
+            entries[0].logo,
+            Some("http://logo.com/cctv1.png".to_string())
+        );
         assert_eq!(entries[0].group, Some("央视频道".to_string()));
         assert!(!entries[0].has_catchup());
 
@@ -454,7 +464,8 @@ http://example.com/test
         assert_eq!(entries[0].url, "http://example.com/live/a.ts");
 
         // A `tvg-logo` attribute is not mistaken for a stream URL.
-        let content = "#EXTM3U\n#EXTINF:-1 tvg-logo=\"http://logo/x.png\",CCTV-1\nhttp://host/a.ts\n";
+        let content =
+            "#EXTM3U\n#EXTINF:-1 tvg-logo=\"http://logo/x.png\",CCTV-1\nhttp://host/a.ts\n";
         let entries = parse_m3u(content).unwrap();
         assert_eq!(entries.len(), 1);
         assert_eq!(entries[0].name, "CCTV-1");
@@ -482,10 +493,19 @@ http://example.com/test
         assert!(e.has_catchup());
         // Placeholders and query are untouched, byte for byte.
         let src = e.catchup_source.as_deref().unwrap();
-        assert!(src.contains("starttime=${(b)yyyyMMdd|UTC}T${(b)HHmmss|UTC}"), "{src}");
-        assert!(src.contains("&endtime=${(e)yyyyMMdd|UTC}T${(e)HHmmss|UTC}"), "{src}");
+        assert!(
+            src.contains("starttime=${(b)yyyyMMdd|UTC}T${(b)HHmmss|UTC}"),
+            "{src}"
+        );
+        assert!(
+            src.contains("&endtime=${(e)yyyyMMdd|UTC}T${(e)HHmmss|UTC}"),
+            "{src}"
+        );
         // The live URL line is unaffected by the attributes above.
-        assert_eq!(e.url, "http://gw/http/10.0.0.5:8080/ch/index.m3u8?zte_offset=30");
+        assert_eq!(
+            e.url,
+            "http://gw/http/10.0.0.5:8080/ch/index.m3u8?zte_offset=30"
+        );
     }
 
     /// A comma inside a quoted value must not truncate the name.

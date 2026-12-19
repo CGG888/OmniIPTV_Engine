@@ -2,9 +2,6 @@
 //!
 //! Uses Arc<RwLock<>> for thread-safe concurrent access.
 
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::Arc;
-use tokio::sync::RwLock;
 use omni_core_logic::channel_manager::{
     Channel, ChannelSource, FailoverConfig, FailoverOrchestrator, SourceHealth, WatchdogTunables,
 };
@@ -14,9 +11,12 @@ use omni_core_logic::epg_matcher::EpgMatcher;
 use omni_core_logic::settings::Settings;
 use omni_core_logic::timeshift::TimeshiftRouter;
 use omni_core_network::{
-    ChannelRegistry, PolicyChannel, SourceAddr, SourcePolicy, parse_multicast_addr,
+    parse_multicast_addr, ChannelRegistry, PolicyChannel, SourceAddr, SourcePolicy,
 };
-use sqlx::{Sqlite, Pool};
+use sqlx::{Pool, Sqlite};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::Arc;
+use tokio::sync::RwLock;
 
 use crate::host_stats::HostStats;
 use crate::log_filter::DynLevelFilter;
@@ -110,7 +110,10 @@ pub async fn persist_setting(pool: &Pool<Sqlite>, key: &str, value: &str) {
 /// Read a persisted runtime boolean setting; `dflt` applies when the row is
 /// absent or unreadable. "0" is the only false value (any other content = true).
 pub async fn runtime_bool_setting(pool: &Pool<Sqlite>, key: &str, dflt: bool) -> bool {
-    db_setting(pool, key).await.map(|v| v != "0").unwrap_or(dflt)
+    db_setting(pool, key)
+        .await
+        .map(|v| v != "0")
+        .unwrap_or(dflt)
 }
 
 /// Application shared state
@@ -471,7 +474,10 @@ fn clamp_active_source(stored: i64, len: usize) -> usize {
 }
 
 /// Load channels from database into channel manager (boot path).
-async fn load_channels_from_db(db: &Pool<Sqlite>, channel_manager: &Arc<RwLock<FailoverOrchestrator>>) {
+async fn load_channels_from_db(
+    db: &Pool<Sqlite>,
+    channel_manager: &Arc<RwLock<FailoverOrchestrator>>,
+) {
     let channels = fetch_channels_from_db(db).await;
     let count = channels.len();
     for channel in channels {
@@ -518,7 +524,11 @@ fn parse_sources_from_json(json: &str) -> Vec<ChannelSource> {
                 .and_then(|x| x.as_u64())
                 .map(|x| x as u32)
                 .unwrap_or(index as u32 + 1); // import writes 1-based ids
-            let name = match v.get("name").and_then(|x| x.as_str()).filter(|s| !s.is_empty()) {
+            let name = match v
+                .get("name")
+                .and_then(|x| x.as_str())
+                .filter(|s| !s.is_empty())
+            {
                 Some(n) => n.to_string(),
                 None => {
                     defaulted += 1;
@@ -563,9 +573,7 @@ fn parse_sources_from_json(json: &str) -> Vec<ChannelSource> {
                 .and_then(|x| x.as_object())
                 .map(|o| {
                     o.iter()
-                        .filter_map(|(k, val)| {
-                            val.as_str().map(|s| (k.clone(), s.to_string()))
-                        })
+                        .filter_map(|(k, val)| val.as_str().map(|s| (k.clone(), s.to_string())))
                         .collect()
                 })
                 .unwrap_or_default();
@@ -576,10 +584,26 @@ fn parse_sources_from_json(json: &str) -> Vec<ChannelSource> {
                 url: url.to_string(),
                 priority,
                 domain,
-                role: v.get("role").and_then(|x| x.as_str()).unwrap_or_default().to_string(),
-                owner: v.get("owner").and_then(|x| x.as_str()).unwrap_or_default().to_string(),
-                region: v.get("region").and_then(|x| x.as_str()).unwrap_or_default().to_string(),
-                service_region: v.get("service_region").and_then(|x| x.as_str()).unwrap_or_default().to_string(),
+                role: v
+                    .get("role")
+                    .and_then(|x| x.as_str())
+                    .unwrap_or_default()
+                    .to_string(),
+                owner: v
+                    .get("owner")
+                    .and_then(|x| x.as_str())
+                    .unwrap_or_default()
+                    .to_string(),
+                region: v
+                    .get("region")
+                    .and_then(|x| x.as_str())
+                    .unwrap_or_default()
+                    .to_string(),
+                service_region: v
+                    .get("service_region")
+                    .and_then(|x| x.as_str())
+                    .unwrap_or_default()
+                    .to_string(),
                 catchup,
                 catchup_source,
                 catchup_days,
@@ -628,7 +652,11 @@ mod tests {
     fn sources_missing_optional_fields_are_kept() {
         // `name` and `priority` absent (the reported silent-loss case).
         let parsed = parse_sources_from_json(r#"[{"id":1,"url":"rtp://239.1.1.1:5146"}]"#);
-        assert_eq!(parsed.len(), 1, "a source without name/priority must survive");
+        assert_eq!(
+            parsed.len(),
+            1,
+            "a source without name/priority must survive"
+        );
         assert_eq!(parsed[0].name, "rtp://239.1.1.1:5146");
         assert_eq!(parsed[0].priority, 1);
         assert_eq!(parsed[0].id, 1);

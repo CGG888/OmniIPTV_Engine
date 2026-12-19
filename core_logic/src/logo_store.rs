@@ -87,7 +87,20 @@ pub async fn upsert_registry(
 
 /// All channels with their registry state, in channel-number order.
 pub async fn registry_rows(db: &Pool<Sqlite>) -> Result<Vec<LogoRow>, String> {
-    let rows = sqlx::query_as::<_, (i64, String, Option<String>, String, bool, Option<String>, Option<i64>, Option<String>, Option<i64>)>(
+    let rows = sqlx::query_as::<
+        _,
+        (
+            i64,
+            String,
+            Option<String>,
+            String,
+            bool,
+            Option<String>,
+            Option<i64>,
+            Option<String>,
+            Option<i64>,
+        ),
+    >(
         "SELECT c.number, c.name, r.std_key,
                 COALESCE(r.status, 'pending'),
                 (c.logo IS NOT NULL AND length(trim(c.logo)) > 0),
@@ -101,17 +114,19 @@ pub async fn registry_rows(db: &Pool<Sqlite>) -> Result<Vec<LogoRow>, String> {
     .map_err(|e| format!("failed to load logo registry: {}", e))?;
     Ok(rows
         .into_iter()
-        .map(|(number, name, std_key, status, has_url, src_url, bytes, err, at_ms)| LogoRow {
-            number,
-            name,
-            std_key,
-            status,
-            has_url,
-            src_url,
-            bytes,
-            err,
-            at_ms,
-        })
+        .map(
+            |(number, name, std_key, status, has_url, src_url, bytes, err, at_ms)| LogoRow {
+                number,
+                name,
+                std_key,
+                status,
+                has_url,
+                src_url,
+                bytes,
+                err,
+                at_ms,
+            },
+        )
         .collect())
 }
 
@@ -136,7 +151,9 @@ pub async fn download_candidates(
                 OR r.src_url IS NULL OR r.src_url != c.logo)
          ORDER BY c.number"
     };
-    let rows: Vec<(i64, String, String)> = sqlx::query_as(sql).fetch_all(db).await
+    let rows: Vec<(i64, String, String)> = sqlx::query_as(sql)
+        .fetch_all(db)
+        .await
         .map_err(|e| format!("failed to load logo candidates: {}", e))?;
     Ok(rows)
 }
@@ -148,7 +165,10 @@ mod tests {
 
     #[test]
     fn sanitize_keeps_safe_names_only() {
-        assert_eq!(sanitize_std_key("CCTV-1 高清"), Some("cctv-1高清".to_string()));
+        assert_eq!(
+            sanitize_std_key("CCTV-1 高清"),
+            Some("cctv-1高清".to_string())
+        );
         assert_eq!(sanitize_std_key("湖南卫视"), Some("湖南卫视".to_string()));
         assert_eq!(sanitize_std_key("a..b"), None);
         assert_eq!(sanitize_std_key(".."), None);
@@ -175,9 +195,17 @@ mod tests {
         .expect("seed");
 
         let key = sanitize_std_key("CCTV-1 高清").expect("key");
-        upsert_registry(&pool, 1, Some(&key), "ok", Some("http://x/cctv1.png"), Some(1234), None)
-            .await
-            .expect("upsert");
+        upsert_registry(
+            &pool,
+            1,
+            Some(&key),
+            "ok",
+            Some("http://x/cctv1.png"),
+            Some(1234),
+            None,
+        )
+        .await
+        .expect("upsert");
 
         let rows = registry_rows(&pool).await.expect("rows");
         assert_eq!(rows.len(), 1);
@@ -185,7 +213,10 @@ mod tests {
         assert_eq!(rows[0].std_key.as_deref(), Some("cctv-1高清"));
 
         // Healthy rows are not candidates unless refresh_all.
-        assert!(download_candidates(&pool, false).await.expect("cand").is_empty());
+        assert!(download_candidates(&pool, false)
+            .await
+            .expect("cand")
+            .is_empty());
         let all = download_candidates(&pool, true).await.expect("all");
         assert_eq!(all.len(), 1);
         assert_eq!(all[0].1, "CCTV-1 高清");

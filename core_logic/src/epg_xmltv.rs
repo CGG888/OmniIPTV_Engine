@@ -210,7 +210,9 @@ pub fn parse_xmltv_full(xml: &[u8]) -> Result<XmltvFeed, String> {
                 b"programme" if in_programme => {
                     in_programme = false;
                     in_desc = false;
-                    if let (Some(ch), Some(s), Some(raw)) = (channel.take(), start_epoch.take(), raw_end.take()) {
+                    if let (Some(ch), Some(s), Some(raw)) =
+                        (channel.take(), start_epoch.take(), raw_end.take())
+                    {
                         if let Some(ed) = parse_tv_time(&raw) {
                             if ed > s {
                                 out.push(XmltvProgram {
@@ -218,7 +220,11 @@ pub fn parse_xmltv_full(xml: &[u8]) -> Result<XmltvFeed, String> {
                                     title: title.trim().to_string(),
                                     description: {
                                         let d = desc.trim().to_string();
-                                        if d.is_empty() { None } else { Some(d) }
+                                        if d.is_empty() {
+                                            None
+                                        } else {
+                                            Some(d)
+                                        }
                                     },
                                     start_epoch: s,
                                     end_epoch: ed,
@@ -488,13 +494,11 @@ mod tests {
         assert_eq!(stats.kept, 2);
         assert_eq!(stats.changed, 2);
 
-        let count: i64 = sqlx::query_scalar(
-            "SELECT COUNT(*) FROM epg_cache WHERE provider = ?",
-        )
-        .bind("t1")
-        .fetch_one(&pool)
-        .await
-        .expect("count");
+        let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM epg_cache WHERE provider = ?")
+            .bind("t1")
+            .fetch_one(&pool)
+            .await
+            .expect("count");
         assert_eq!(count, 2);
 
         // Local date column is +0800-derived for the first programme.
@@ -513,12 +517,11 @@ mod tests {
             .await
             .expect("re-ingest");
         assert_eq!(again.kept, 2);
-        let count2: i64 =
-            sqlx::query_scalar("SELECT COUNT(*) FROM epg_cache WHERE provider = ?")
-                .bind("t1")
-                .fetch_one(&pool)
-                .await
-                .expect("count2");
+        let count2: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM epg_cache WHERE provider = ?")
+            .bind("t1")
+            .fetch_one(&pool)
+            .await
+            .expect("count2");
         assert_eq!(count2, 2);
     }
 
@@ -554,17 +557,15 @@ mod tests {
     #[test]
     fn associate_matches_tvg_and_display_name() {
         let mut feed = HashMap::new();
-        feed.insert(
-            "cctv1.cntv.cn".to_string(),
-            vec!["CCTV-1 综合".to_string()],
-        );
-        feed.insert(
-            "hunantv".to_string(),
-            vec!["湖南卫视".to_string()],
-        );
+        feed.insert("cctv1.cntv.cn".to_string(), vec!["CCTV-1 综合".to_string()]);
+        feed.insert("hunantv".to_string(), vec!["湖南卫视".to_string()]);
         let own = vec![
             // tvg-id match
-            (1i64, "CCTV-1 综合".to_string(), Some("cctv1.cntv.cn".to_string())),
+            (
+                1i64,
+                "CCTV-1 综合".to_string(),
+                Some("cctv1.cntv.cn".to_string()),
+            ),
             // display-name match only (no tvg-id)
             (2i64, "湖南卫视 高清".to_string(), None),
             // no match at all

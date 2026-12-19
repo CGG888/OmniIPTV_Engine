@@ -19,13 +19,12 @@ pub async fn purge_channels(state: &Arc<AppState>, numbers: &[i64]) {
 
 async fn purge_channel(state: &Arc<AppState>, number: i64) {
     // Capture the file key before the registry row is deleted.
-    let key: Option<String> = sqlx::query_scalar(
-        "SELECT std_key FROM logo_registry WHERE channel_pk = ?",
-    )
-    .bind(number)
-    .fetch_optional(&state.db)
-    .await
-    .unwrap_or(None);
+    let key: Option<String> =
+        sqlx::query_scalar("SELECT std_key FROM logo_registry WHERE channel_pk = ?")
+            .bind(number)
+            .fetch_optional(&state.db)
+            .await
+            .unwrap_or(None);
 
     let _ = sqlx::query("DELETE FROM epg_aliases WHERE channel_pk = ?")
         .bind(number)

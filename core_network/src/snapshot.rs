@@ -201,7 +201,10 @@ fn prune_cache(cache: &mut HashMap<ChannelKey, CacheEntry>, keep: Duration) {
     let now = Instant::now();
     cache.retain(|_, e| now.duration_since(e.at) < keep);
     while cache.len() > MAX_CACHE_ENTRIES {
-        let oldest = cache.iter().min_by_key(|(_, e)| e.at).map(|(k, _)| k.clone());
+        let oldest = cache
+            .iter()
+            .min_by_key(|(_, e)| e.at)
+            .map(|(k, _)| k.clone());
         match oldest {
             Some(k) => {
                 cache.remove(&k);
@@ -415,11 +418,7 @@ impl SnapshotHub {
                         let reason = reason.clone();
                         drop(cache);
                         self.counters.cache_hits.fetch_add(1, Ordering::Relaxed);
-                        return Err(format!(
-                            "{} (cached for {} s)",
-                            reason,
-                            FAIL_TTL.as_secs()
-                        ));
+                        return Err(format!("{} (cached for {} s)", reason, FAIL_TTL.as_secs()));
                     }
                     Err(_) => {}
                 }
@@ -605,9 +604,7 @@ impl SnapshotHub {
                 }
                 Err(e) => debug!(
                     "snapshot {}:{}: background refresh failed ({}), keeping the stale image",
-                    key.mcast_ip,
-                    key.port,
-                    e
+                    key.mcast_ip, key.port, e
                 ),
             }
             hub.refreshing.lock().unwrap().remove(&key);
@@ -672,9 +669,11 @@ impl SnapshotHub {
                         blob.len(),
                         started.elapsed().as_millis()
                     );
-                    return decode_with_ffmpeg(cfg, remaining_until(deadline), move |stdin, _done| {
-                        stdin.write_all(&blob)
-                    });
+                    return decode_with_ffmpeg(
+                        cfg,
+                        remaining_until(deadline),
+                        move |stdin, _done| stdin.write_all(&blob),
+                    );
                 }
                 _ => {
                     self.counters
@@ -690,9 +689,7 @@ impl SnapshotHub {
                             thread::sleep(Duration::from_millis(50));
                             if let Some(blob) = registry.snapshot_blob(key) {
                                 if !blob.is_empty() {
-                                    self.counters
-                                        .gop_cache_hits
-                                        .fetch_add(1, Ordering::Relaxed);
+                                    self.counters.gop_cache_hits.fetch_add(1, Ordering::Relaxed);
                                     info!(
                                         "snapshot {}:{}: I-frame cache opened after {} ms ({} B)",
                                         key.mcast_ip,
@@ -710,7 +707,9 @@ impl SnapshotHub {
                         }
                     }
                     if cfg.prefer == Prefer::Channel {
-                        return Err("channel I-frame cache is empty (nobody is watching)".to_string());
+                        return Err(
+                            "channel I-frame cache is empty (nobody is watching)".to_string()
+                        );
                     }
                 }
             }
@@ -784,7 +783,8 @@ pub fn wants_snapshot(head: &[u8], query: Option<&str>) -> bool {
                 return true;
             }
         }
-        if name.eq_ignore_ascii_case("accept") && value.to_ascii_lowercase().contains("image/jpeg") {
+        if name.eq_ignore_ascii_case("accept") && value.to_ascii_lowercase().contains("image/jpeg")
+        {
             return true;
         }
     }
@@ -1192,11 +1192,7 @@ fn feed_from_multicast(
     // A cold join has no PSI context yet, and the first frames may arrive in the
     // middle of the PSI interval: hand ffmpeg whatever PAT/PMT the channel has
     // already seen (if any) so it can identify the program immediately.
-    let psi: Vec<u8> = registry
-        .snapshot_psi(key)
-        .into_iter()
-        .flatten()
-        .collect();
+    let psi: Vec<u8> = registry.snapshot_psi(key).into_iter().flatten().collect();
     // Feed for whatever the request has left: after the join the rx thread needs
     // its reorder warm-up plus up to one GOP before the first IDR reaches this
     // pipe, and the decoder's own timeout is the real bound.
@@ -1224,13 +1220,7 @@ fn feed_from_multicast(
             if pr <= 0 {
                 continue;
             }
-            let n = unsafe {
-                libc::read(
-                    fd,
-                    buf.as_mut_ptr() as *mut libc::c_void,
-                    buf.len(),
-                )
-            };
+            let n = unsafe { libc::read(fd, buf.as_mut_ptr() as *mut libc::c_void, buf.len()) };
             if n <= 0 {
                 break;
             }
@@ -1271,16 +1261,29 @@ mod tests {
     use super::*;
 
     fn head_with(extra: &str) -> Vec<u8> {
-        format!("GET /rtp/239.77.0.169:5146 HTTP/1.1\r\nHost: engine\r\n{}\r\n", extra).into_bytes()
+        format!(
+            "GET /rtp/239.77.0.169:5146 HTTP/1.1\r\nHost: engine\r\n{}\r\n",
+            extra
+        )
+        .into_bytes()
     }
 
     #[test]
     fn the_snapshot_request_is_recognised_in_all_three_spellings() {
         // 1. the explicit header
-        assert!(wants_snapshot(&head_with("X-Request-Snapshot: 1\r\n"), None));
+        assert!(wants_snapshot(
+            &head_with("X-Request-Snapshot: 1\r\n"),
+            None
+        ));
         // …case-insensitive name, and `0`/`false` opt out
-        assert!(wants_snapshot(&head_with("x-request-snapshot: 1\r\n"), None));
-        assert!(!wants_snapshot(&head_with("X-Request-Snapshot: 0\r\n"), None));
+        assert!(wants_snapshot(
+            &head_with("x-request-snapshot: 1\r\n"),
+            None
+        ));
+        assert!(!wants_snapshot(
+            &head_with("X-Request-Snapshot: 0\r\n"),
+            None
+        ));
         // 2. content negotiation
         assert!(wants_snapshot(
             &head_with("Accept: image/jpeg, */*\r\n"),
@@ -1370,11 +1373,15 @@ mod tests {
             "a codec option before -i makes ffmpeg refuse to open the input"
         );
         assert!(
-            argv[..i].windows(2).any(|w| w[0] == "-f" && w[1] == "mpegts"),
+            argv[..i]
+                .windows(2)
+                .any(|w| w[0] == "-f" && w[1] == "mpegts"),
             "-f mpegts must be declared before -i"
         );
         assert!(
-            argv[i..].windows(2).any(|w| w[0] == "-map" && w[1] == "0:v:0"),
+            argv[i..]
+                .windows(2)
+                .any(|w| w[0] == "-map" && w[1] == "0:v:0"),
             "only the video stream may be mapped"
         );
         assert_eq!(argv.last().unwrap(), "pipe:1");
@@ -1386,10 +1393,8 @@ mod tests {
     fn a_complete_jpeg_on_stdout_ends_the_pipeline() {
         let script = "cat >/dev/null; printf '\\377\\330\\377\\331'";
         let argv: Vec<String> = vec!["/bin/sh".into(), "-c".into(), script.into()];
-        let out = run_decoder(argv, 3000, |stdin, _done| {
-            stdin.write_all(b"ts-bytes")
-        })
-        .expect("stand-in decoder returns a JPEG");
+        let out = run_decoder(argv, 3000, |stdin, _done| stdin.write_all(b"ts-bytes"))
+            .expect("stand-in decoder returns a JPEG");
         assert_eq!(out, vec![0xFF, 0xD8, 0xFF, 0xD9]);
     }
 

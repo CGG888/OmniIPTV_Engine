@@ -70,11 +70,7 @@ async fn run_once(state: &Arc<AppState>, refresh_all: bool) -> usize {
         .collect()
         .await;
     let ok = results.iter().filter(|x| **x).count();
-    tracing::info!(
-        "logo pass finished: {}/{} ok",
-        ok,
-        results.len()
-    );
+    tracing::info!("logo pass finished: {}/{} ok", ok, results.len());
     ok
 }
 
@@ -98,17 +94,18 @@ async fn fetch_one(state: &Arc<AppState>, number: i64, name: String, url: String
 
     // Existing file identity (if any): a failed attempt must not un-map the
     // last good file — exports would then fall back and audits could orphan it.
-    let prev_key: Option<String> = match sqlx::query_scalar(
-        "SELECT std_key FROM logo_registry WHERE channel_pk = ?",
-    )
-    .bind(number)
-    .fetch_optional(&state.db)
-    .await
-    {
-        Ok(v) => v.flatten(),
-        Err(_) => None,
-    };
-    let fail_key: String = prev_key.filter(|k| !k.is_empty()).unwrap_or_else(|| key.clone());
+    let prev_key: Option<String> =
+        match sqlx::query_scalar("SELECT std_key FROM logo_registry WHERE channel_pk = ?")
+            .bind(number)
+            .fetch_optional(&state.db)
+            .await
+        {
+            Ok(v) => v.flatten(),
+            Err(_) => None,
+        };
+    let fail_key: String = prev_key
+        .filter(|k| !k.is_empty())
+        .unwrap_or_else(|| key.clone());
 
     let settings = state.epg_runtime_cfg().logo;
     let timeout = Duration::from_millis(settings.request_timeout_ms.max(1000));
@@ -263,8 +260,12 @@ pub async fn migrate_legacy_files(state: &Arc<AppState>) -> u64 {
     };
     for (number, old_key) in extless {
         let src = std::path::Path::new(&dir).join(&old_key);
-        let Ok(bytes) = std::fs::read(&src) else { continue };
-        let Some(ext) = sniff_extension(&bytes) else { continue };
+        let Ok(bytes) = std::fs::read(&src) else {
+            continue;
+        };
+        let Some(ext) = sniff_extension(&bytes) else {
+            continue;
+        };
         let new_key = format!("{}.{}", old_key, ext);
         let dst = std::path::Path::new(&dir).join(&new_key);
         if std::fs::rename(&src, &dst).is_err() {
@@ -291,13 +292,7 @@ pub async fn migrate_legacy_files(state: &Arc<AppState>) -> u64 {
     changed
 }
 
-async fn save_file(
-    state: &Arc<AppState>,
-    number: i64,
-    key: &str,
-    url: &str,
-    bytes: &[u8],
-) -> bool {
+async fn save_file(state: &Arc<AppState>, number: i64, key: &str, url: &str, bytes: &[u8]) -> bool {
     let dir = state.epg_runtime_cfg().logo.dir.clone();
     if let Err(e) = std::fs::create_dir_all(&dir) {
         return record_fail(state, number, key, url, &format!("mkdir: {}", e)).await;

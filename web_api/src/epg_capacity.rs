@@ -53,7 +53,9 @@ fn dir_size_bytes(dir: &str) -> u64 {
 }
 
 fn dir_file_count(dir: &str) -> u64 {
-    std::fs::read_dir(dir).map(|e| e.count() as u64).unwrap_or(0)
+    std::fs::read_dir(dir)
+        .map(|e| e.count() as u64)
+        .unwrap_or(0)
 }
 
 /// GET /api/epg/capacity — capacity & maintenance summary.
@@ -67,20 +69,31 @@ pub async fn epg_capacity(State(state): State<Arc<AppState>>) -> impl IntoRespon
     }
     let db = &state.db;
 
-    let cache_rows: i64 =
-        sqlx::query_scalar("SELECT COUNT(*) FROM epg_cache").fetch_one(db).await.unwrap_or(0);
+    let cache_rows: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM epg_cache")
+        .fetch_one(db)
+        .await
+        .unwrap_or(0);
     let cache_keys: i64 = sqlx::query_scalar("SELECT COUNT(DISTINCT channel_id) FROM epg_cache")
-        .fetch_one(db).await.unwrap_or(0);
-    let cache_min: Option<String> =
-        sqlx::query_scalar("SELECT MIN(date) FROM epg_cache").fetch_one(db).await.unwrap_or(None);
-    let cache_max: Option<String> =
-        sqlx::query_scalar("SELECT MAX(date) FROM epg_cache").fetch_one(db).await.unwrap_or(None);
+        .fetch_one(db)
+        .await
+        .unwrap_or(0);
+    let cache_min: Option<String> = sqlx::query_scalar("SELECT MIN(date) FROM epg_cache")
+        .fetch_one(db)
+        .await
+        .unwrap_or(None);
+    let cache_max: Option<String> = sqlx::query_scalar("SELECT MAX(date) FROM epg_cache")
+        .fetch_one(db)
+        .await
+        .unwrap_or(None);
 
     let reg_total: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM logo_registry")
-        .fetch_one(db).await.unwrap_or(0);
-    let reg_ok: i64 = sqlx::query_scalar(
-        "SELECT COUNT(*) FROM logo_registry WHERE status = 'ok'",
-    ).fetch_one(db).await.unwrap_or(0);
+        .fetch_one(db)
+        .await
+        .unwrap_or(0);
+    let reg_ok: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM logo_registry WHERE status = 'ok'")
+        .fetch_one(db)
+        .await
+        .unwrap_or(0);
 
     let cfg = state.epg_runtime_cfg();
     let logo_dir = cfg.logo.dir.clone();

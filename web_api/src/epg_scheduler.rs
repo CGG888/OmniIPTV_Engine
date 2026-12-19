@@ -175,18 +175,17 @@ async fn run_locked(state: Arc<AppState>, only: Option<i64>) {
     let cooldown_ms = (state.epg_runtime_cfg().failure_cooldown_min as i64)
         .max(1)
         .saturating_mul(60_000);
-    let cooldown_until: std::collections::HashMap<i64, i64> = match sqlx::query_as(
-        "SELECT id, COALESCE(cooldown_until_ms, 0) FROM epg_providers",
-    )
-    .fetch_all(&state.db)
-    .await
-    {
-        Ok(rows) => rows.into_iter().collect(),
-        Err(e) => {
-            tracing::warn!("epg round cooldown query failed: {}", e);
-            std::collections::HashMap::new()
-        }
-    };
+    let cooldown_until: std::collections::HashMap<i64, i64> =
+        match sqlx::query_as("SELECT id, COALESCE(cooldown_until_ms, 0) FROM epg_providers")
+            .fetch_all(&state.db)
+            .await
+        {
+            Ok(rows) => rows.into_iter().collect(),
+            Err(e) => {
+                tracing::warn!("epg round cooldown query failed: {}", e);
+                std::collections::HashMap::new()
+            }
+        };
 
     let mut results: Vec<EpgRunResult> = Vec::new();
     for p in &providers {
@@ -201,11 +200,7 @@ async fn run_locked(state: Arc<AppState>, only: Option<i64>) {
                 continue;
             }
         } else if cooldown_until.get(&p.id).copied().unwrap_or(0) > now {
-            tracing::info!(
-                "epg: provider #{} ({}) in cooldown, skipped",
-                p.id,
-                p.name
-            );
+            tracing::info!("epg: provider #{} ({}) in cooldown, skipped", p.id, p.name);
             continue;
         }
 
@@ -214,19 +209,17 @@ async fn run_locked(state: Arc<AppState>, only: Option<i64>) {
             // Success (or 304 unchanged): clear any prior cooldown.
             let _ = epg_store::set_provider_cooldown(&state.db, p.id, 0).await;
         } else {
-            let _ = epg_store::set_provider_cooldown(
-                &state.db,
-                p.id,
-                now + cooldown_ms,
-            )
-            .await;
+            let _ = epg_store::set_provider_cooldown(&state.db, p.id, now + cooldown_ms).await;
         }
         results.push(r);
     }
     let cancelled = state.epg_runtime.is_cancelled().await;
     // A provider round wrote (or refreshed) rows: the next /epg.xml[.gz]
     // request must rebuild the export document once (iteration-3 export B).
-    if results.iter().any(|r| r.ok && (r.kept > 0 || r.changed > 0)) {
+    if results
+        .iter()
+        .any(|r| r.ok && (r.kept > 0 || r.changed > 0))
+    {
         super::epg_xmltv_export::mark_dirty();
     }
     state.epg_runtime.finish(results, cancelled).await;
@@ -334,7 +327,15 @@ async fn fetch_provider(state: &Arc<AppState>, p: &EpgProvider) -> EpgRunResult 
             // can resolve this provider's key per channel (manual wins).
             for m in &matches {
                 let conf = if m.by_tvg { 1.0 } else { 0.95 };
-                let _ = epg_store::upsert_alias(&state.db, m.channel_pk, &p.name, &m.epg_key, "auto", conf).await;
+                let _ = epg_store::upsert_alias(
+                    &state.db,
+                    m.channel_pk,
+                    &p.name,
+                    &m.epg_key,
+                    "auto",
+                    conf,
+                )
+                .await;
             }
             EpgRunResult {
                 provider_id: p.id,
@@ -408,7 +409,10 @@ async fn fetch_body(
         .get(reqwest::header::LAST_MODIFIED)
         .and_then(|v| v.to_str().ok())
         .map(|v| v.to_string());
-    let bytes = resp.bytes().await.map_err(|e| format!("read body: {}", e))?;
+    let bytes = resp
+        .bytes()
+        .await
+        .map_err(|e| format!("read body: {}", e))?;
     if bytes.len() as u64 > MAX_BODY_BYTES {
         return Err("body too large".to_string());
     }

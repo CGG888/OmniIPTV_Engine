@@ -142,10 +142,8 @@ impl Registry {
 
     /// Set the idle retention in seconds (clamped to a sane range).
     pub fn set_idle_secs(&self, secs: u64) {
-        self.idle_secs.store(
-            secs.clamp(MIN_IDLE_SECS, MAX_IDLE_SECS),
-            Ordering::Relaxed,
-        );
+        self.idle_secs
+            .store(secs.clamp(MIN_IDLE_SECS, MAX_IDLE_SECS), Ordering::Relaxed);
     }
 
     /// Current idle retention.
@@ -465,20 +463,44 @@ mod tests {
     #[test]
     fn sessions_are_grouped_counted_and_swept() {
         let reg = Registry::new();
-        let (h1, _) = reg.begin("hls", "live", "10.0.0.5:8080", "/p/ch/index.m3u8", "192.168.1.9:5000");
+        let (h1, _) = reg.begin(
+            "hls",
+            "live",
+            "10.0.0.5:8080",
+            "/p/ch/index.m3u8",
+            "192.168.1.9:5000",
+        );
         h1.status(200);
         h1.add_rx(700);
         h1.add_tx(354);
         // The segments of the same play land in the same session.
-        let (h2, _) = reg.begin("hls", "live", "10.0.0.5:8080", "/p/ch/1/seg1.ts", "192.168.1.9:5000");
+        let (h2, _) = reg.begin(
+            "hls",
+            "live",
+            "10.0.0.5:8080",
+            "/p/ch/1/seg1.ts",
+            "192.168.1.9:5000",
+        );
         h2.add_rx(1000);
         h2.add_tx(1000);
         // A different channel or authority is a different session.
-        reg.begin("hls", "live", "10.0.0.5:8080", "/p/other/index.m3u8", "192.168.1.9:5000");
+        reg.begin(
+            "hls",
+            "live",
+            "10.0.0.5:8080",
+            "/p/other/index.m3u8",
+            "192.168.1.9:5000",
+        );
         reg.begin("rtsp", "live", "10.0.0.6:554", "/live", "192.168.1.9:5000");
         // Watching the *same* channel as catch-up is a different play: the mode
         // is part of the identity, so the panel never merges 直播 with 回看.
-        reg.begin("hls", "catchup", "10.0.0.5:8080", "/p/ch/index.m3u8", "192.168.1.9:5000");
+        reg.begin(
+            "hls",
+            "catchup",
+            "10.0.0.5:8080",
+            "/p/ch/index.m3u8",
+            "192.168.1.9:5000",
+        );
 
         let snaps = reg.snapshot();
         assert_eq!(snaps.len(), 4);
@@ -505,15 +527,30 @@ mod tests {
     fn a_play_is_one_row_whatever_kind_its_requests_have() {
         let reg = Registry::new();
         // 分片先到（播放器可能先请求分片），再取播放列表；两次的源端口不同。
-        let (seg, _) = reg.begin("http", "catchup", "10.0.0.5:8080", "/p/ch/1/1000/x.ts", "192.168.1.9:5");
+        let (seg, _) = reg.begin(
+            "http",
+            "catchup",
+            "10.0.0.5:8080",
+            "/p/ch/1/1000/x.ts",
+            "192.168.1.9:5",
+        );
         seg.add_tx(7520);
-        let (man, _) = reg.begin("hls", "catchup", "10.0.0.5:8080", "/p/ch/index.m3u8", "192.168.1.9:6");
+        let (man, _) = reg.begin(
+            "hls",
+            "catchup",
+            "10.0.0.5:8080",
+            "/p/ch/index.m3u8",
+            "192.168.1.9:6",
+        );
         man.add_tx(120);
 
         let snaps = reg.snapshot();
         assert_eq!(snaps.len(), 1, "playlist + segments are one play");
         assert_eq!(snaps[0].mode, "catchup");
-        assert_eq!(snaps[0].kind, "hls", "a play that has a manifest is an HLS play");
+        assert_eq!(
+            snaps[0].kind, "hls",
+            "a play that has a manifest is an HLS play"
+        );
         assert_eq!(snaps[0].requests, 2);
         assert_eq!(snaps[0].tx_bytes, 7640, "the row counts the whole play");
     }
@@ -585,7 +622,13 @@ mod tests {
         );
         reg.note_channel(&other, 1, 2);
         // 没有解析出频道的会话（路径不在频道库里）：不能被误杀。
-        let (loose, _) = reg.begin("http", "live", "10.0.0.9:80", "/misc/clip.ts", "192.168.1.9:5002");
+        let (loose, _) = reg.begin(
+            "http",
+            "live",
+            "10.0.0.9:80",
+            "/misc/clip.ts",
+            "192.168.1.9:5002",
+        );
 
         // 同一个播放器切到 CCTV-2（新源端口也一样）。
         let (new, created) = reg.begin(
@@ -600,11 +643,16 @@ mod tests {
 
         assert!(old.cancelled(), "the old channel's in-flight body stops");
         assert!(!other.cancelled(), "another viewer is untouched");
-        assert!(!loose.cancelled(), "a session outside the library is untouched");
+        assert!(
+            !loose.cancelled(),
+            "a session outside the library is untouched"
+        );
         let rows = reg.snapshot();
         assert_eq!(rows.len(), 3, "CCTV-1 row of the zapper is gone");
         assert!(
-            !rows.iter().any(|r| r.group == "/p/cctv1" && r.peer.starts_with("192.168.1.9")),
+            !rows
+                .iter()
+                .any(|r| r.group == "/p/cctv1" && r.peer.starts_with("192.168.1.9")),
             "the zapper's CCTV-1 row disappeared"
         );
     }

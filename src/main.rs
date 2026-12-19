@@ -9,16 +9,12 @@
 //! Startup order: parse CLI → load `config.toml` → init tracing from `[logging]`
 //! → resolve bind address (`--bind` overrides `[server]`) → run server.
 
+use clap::Parser;
 use std::net::SocketAddr;
 use std::sync::Arc;
-use clap::Parser;
 use tracing::{info, warn};
 use tracing_subscriber::{
-    fmt,
-    fmt::format::FmtSpan,
-    layer::SubscriberExt,
-    util::SubscriberInitExt,
-    Layer as _,
+    fmt, fmt::format::FmtSpan, layer::SubscriberExt, util::SubscriberInitExt, Layer as _,
 };
 
 use omni_web_api::log_filter::DynLevelFilter;
@@ -322,8 +318,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         return Ok(());
     }
     if args.config_migrate {
-        let report = omni_core_logic::config_tools::migrate_file(&args.config, None, !args.no_backup)
-            .map_err(|e| -> Box<dyn std::error::Error> { e.into() })?;
+        let report =
+            omni_core_logic::config_tools::migrate_file(&args.config, None, !args.no_backup)
+                .map_err(|e| -> Box<dyn std::error::Error> { e.into() })?;
         println!("{}", report.summary());
         if let Some(backup) = &report.backup {
             println!("backup: {}", backup);
@@ -364,7 +361,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let settings = Arc::new(settings);
     info!("Starting web API server on {}", bind_addr);
 
-    run_server(bind_addr, settings.clone(), log_filter, config_path, args.db_repair).await?;
+    run_server(
+        bind_addr,
+        settings.clone(),
+        log_filter,
+        config_path,
+        args.db_repair,
+    )
+    .await?;
 
     Ok(())
 }
@@ -401,13 +405,13 @@ async fn run_server(
         }
     }
 
-    let pool = create_pool(&db_config).await.map_err(|e| {
-        omni_core_logic::database::startup_error_message(&e, &db_config.path)
-    })?;
+    let pool = create_pool(&db_config)
+        .await
+        .map_err(|e| omni_core_logic::database::startup_error_message(&e, &db_config.path))?;
 
-    run_migrations(&pool).await.map_err(|e| {
-        omni_core_logic::database::startup_error_message(&e, &db_config.path)
-    })?;
+    run_migrations(&pool)
+        .await
+        .map_err(|e| omni_core_logic::database::startup_error_message(&e, &db_config.path))?;
 
     // axum binds on loopback with an OS-assigned port (internal only).
     let internal_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
@@ -421,7 +425,10 @@ async fn run_server(
     // fixed caps (64 chans / 256 subs) saturated under full channel-list
     // scans and silently refused live zaps with 503s.
     let (auto_channels, auto_subs, nofile) = omni_core_network::resolved_channel_caps();
-    let max_channels = net.max_channels.map(|v| v as usize).unwrap_or(auto_channels);
+    let max_channels = net
+        .max_channels
+        .map(|v| v as usize)
+        .unwrap_or(auto_channels);
     let max_subscriptions = net
         .max_subscriptions
         .map(|v| v as usize)
@@ -454,11 +461,9 @@ async fn run_server(
     // The accept loop runs on a detached thread; the shared registry handle is
     // kept alive below through AppState so REST handlers can report live
     // channel/subscription diagnostics.
-    let (front_handle, streaming_registry) = start_front_server(
-        front_cfg,
-        Arc::clone(&source_policy),
-    )
-    .map_err(|e| format!("Failed to start front server on {}: {}", bind_addr, e))?;
+    let (front_handle, streaming_registry) =
+        start_front_server(front_cfg, Arc::clone(&source_policy))
+            .map_err(|e| format!("Failed to start front server on {}: {}", bind_addr, e))?;
     drop(front_handle);
 
     info!("Server listening on {}", bind_addr);

@@ -250,13 +250,19 @@ mod tests {
     #[test]
     fn time_token_uses_offset() {
         // 2026-09-08 06:00:00 UTC == 2026-09-08 14:00:00 +0800.
-        assert_eq!(xmltv_time(utc_ts("20260908060000"), 8 * 3600), "20260908140000 +0800");
+        assert_eq!(
+            xmltv_time(utc_ts("20260908060000"), 8 * 3600),
+            "20260908140000 +0800"
+        );
     }
 
     #[test]
     fn escapes_text_nodes() {
         let doc = render_xmltv(
-            &[ExportChannel { id: "cctv1".into(), name: "CCTV-1 & <综合>".into() }],
+            &[ExportChannel {
+                id: "cctv1".into(),
+                name: "CCTV-1 & <综合>".into(),
+            }],
             &[ExportProgramme {
                 channel_id: "cctv1".into(),
                 title: "A <B> & C".into(),
@@ -274,7 +280,10 @@ mod tests {
     #[test]
     fn skips_bad_times() {
         let doc = render_xmltv(
-            &[ExportChannel { id: "x".into(), name: "X".into() }],
+            &[ExportChannel {
+                id: "x".into(),
+                name: "X".into(),
+            }],
             &[ExportProgramme {
                 channel_id: "x".into(),
                 title: "bad".into(),
@@ -332,8 +341,9 @@ mod tests {
         .await
         .expect("seed cache");
 
-        let (channels, programmes) =
-            collect_export(&pool, "2026-09-08", "2026-09-08").await.expect("collect");
+        let (channels, programmes) = collect_export(&pool, "2026-09-08", "2026-09-08")
+            .await
+            .expect("collect");
         assert_eq!(channels.len(), 2); // cctv-a + c-international, not ch_b
         let ids: Vec<&str> = channels.iter().map(|c| c.id.as_str()).collect();
         assert!(ids.contains(&"cctv-a"));
@@ -341,7 +351,9 @@ mod tests {
         assert_eq!(programmes.len(), 2); // foreign dropped
 
         let doc = render_xmltv(&channels, &programmes);
-        assert!(doc.contains("<channel id=\"cctv-a\"><display-name>CCTV-A</display-name></channel>"));
+        assert!(
+            doc.contains("<channel id=\"cctv-a\"><display-name>CCTV-A</display-name></channel>")
+        );
         assert!(doc.contains("<title>News</title>"));
         assert!(doc.contains("<title>Global</title>"));
         assert!(!doc.contains("Other"));

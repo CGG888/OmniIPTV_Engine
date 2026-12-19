@@ -195,8 +195,11 @@ impl JitterBuffer {
     fn force_advance(&mut self) {
         if let Some((oldest_seq, _)) = self.buffer.first_key_value() {
             let oldest_seq = *oldest_seq;
-            warn!("Buffer full, forcing advance from {} to {}",
-                  self.expected_seq, oldest_seq.wrapping_add(1));
+            warn!(
+                "Buffer full, forcing advance from {} to {}",
+                self.expected_seq,
+                oldest_seq.wrapping_add(1)
+            );
             self.buffer.remove(&oldest_seq);
             self.expected_seq = oldest_seq.wrapping_add(1);
             self.stats.packets_dropped += 1;
@@ -334,7 +337,10 @@ mod tests {
         let out = buffer.push(RtpPacket::new(Bytes::from_static(&[2]), 0, 1001));
         assert!(out.is_empty());
         let out = buffer.push(RtpPacket::new(Bytes::from_static(&[3]), 65535, 1002));
-        assert_eq!(out.iter().map(|p| p.seq).collect::<Vec<_>>(), vec![65535, 0]);
+        assert_eq!(
+            out.iter().map(|p| p.seq).collect::<Vec<_>>(),
+            vec![65535, 0]
+        );
     }
 
     #[test]

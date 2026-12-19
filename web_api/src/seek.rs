@@ -128,10 +128,7 @@ enum TimeShape {
     /// `yyyyMMddTHHMMSS` plus an optional `Z` / `±HH:MM` suffix.
     BasicIso { suffix: String },
     /// `yyyy-MM-ddTHH:MM:SS` plus optional `.mmm` and `Z` / `±HH:MM`.
-    FullIso {
-        millis: Option<u32>,
-        suffix: String,
-    },
+    FullIso { millis: Option<u32>, suffix: String },
 }
 
 /// A parsed time value: the wall-clock reading plus the shape it came in.
@@ -147,7 +144,9 @@ impl TimeShape {
     fn carries_zone(&self) -> bool {
         match self {
             TimeShape::Unix | TimeShape::CompactGmt => true,
-            TimeShape::BasicIso { suffix } | TimeShape::FullIso { suffix, .. } => !suffix.is_empty(),
+            TimeShape::BasicIso { suffix } | TimeShape::FullIso { suffix, .. } => {
+                !suffix.is_empty()
+            }
             TimeShape::Compact => false,
         }
     }
@@ -181,7 +180,11 @@ pub struct Rewrite {
 /// disabled, or there is neither a usable catch-up value nor an engine-only
 /// parameter to strip. When the only change is the removal of engine-only
 /// parameters, [`Rewrite::parameter`] is empty.
-pub fn rewrite_query(query: &str, cfg: &SeekConfig<'_>, user_agent: Option<&str>) -> Option<Rewrite> {
+pub fn rewrite_query(
+    query: &str,
+    cfg: &SeekConfig<'_>,
+    user_agent: Option<&str>,
+) -> Option<Rewrite> {
     if !cfg.enabled {
         return None;
     }
@@ -245,12 +248,8 @@ pub fn rewrite_query(query: &str, cfg: &SeekConfig<'_>, user_agent: Option<&str>
         })
     });
 
-    let value_changed = hit
-        .as_ref()
-        .is_some_and(|(_, _, from, to)| from != to)
-        || end_hit
-            .as_ref()
-            .is_some_and(|(_, _, from, to)| from != to);
+    let value_changed = hit.as_ref().is_some_and(|(_, _, from, to)| from != to)
+        || end_hit.as_ref().is_some_and(|(_, _, from, to)| from != to);
     if !value_changed && !strip_engine_params {
         return None; // nothing to change: keep the client's bytes
     }
@@ -258,7 +257,10 @@ pub fn rewrite_query(query: &str, cfg: &SeekConfig<'_>, user_agent: Option<&str>
     let mut out: Vec<String> = Vec::with_capacity(params.len() + 1);
     for (i, param) in params.iter().enumerate() {
         // Engine-only parameters are never forwarded upstream.
-        if ENGINE_PARAMS.iter().any(|n| param.key.eq_ignore_ascii_case(n)) {
+        if ENGINE_PARAMS
+            .iter()
+            .any(|n| param.key.eq_ignore_ascii_case(n))
+        {
             continue;
         }
         // Only a value that actually changed is re-emitted decoded; an
@@ -268,9 +270,7 @@ pub fn rewrite_query(query: &str, cfg: &SeekConfig<'_>, user_agent: Option<&str>
             .filter(|(idx, _, _, _)| *idx == i)
             .or_else(|| end_hit.as_ref().filter(|(idx, _, _, _)| *idx == i));
         match rewritten {
-            Some((_, _, from, to)) if from != to => {
-                out.push(format!("{}={}", param.key, to))
-            }
+            Some((_, _, from, to)) if from != to => out.push(format!("{}={}", param.key, to)),
             _ => out.push(param.raw.clone()),
         }
     }
@@ -354,7 +354,12 @@ pub fn is_catchup(query: &str, cfg: &SeekConfig<'_>) -> bool {
         Some(name) => vec![name],
         None => DEFAULT_SEEK_NAMES.to_vec(),
     };
-    if let Some(end) = cfg.end_name.as_deref().map(str::trim).filter(|n| !n.is_empty()) {
+    if let Some(end) = cfg
+        .end_name
+        .as_deref()
+        .map(str::trim)
+        .filter(|n| !n.is_empty())
+    {
         if !names.iter().any(|n| n.eq_ignore_ascii_case(end)) {
             names.push(end);
         }
@@ -402,7 +407,12 @@ fn replay_kind_at(query: &str, cfg: &SeekConfig<'_>, now_epoch: i64) -> Option<&
         Some(name) => vec![name],
         None => DEFAULT_SEEK_NAMES.to_vec(),
     };
-    if let Some(end) = cfg.end_name.as_deref().map(str::trim).filter(|n| !n.is_empty()) {
+    if let Some(end) = cfg
+        .end_name
+        .as_deref()
+        .map(str::trim)
+        .filter(|n| !n.is_empty())
+    {
         if !names.iter().any(|n| n.eq_ignore_ascii_case(end)) {
             names.push(end);
         }
@@ -441,7 +451,11 @@ fn replay_kind_at(query: &str, cfg: &SeekConfig<'_>, now_epoch: i64) -> Option<&
     };
     let start_day = begin_local.div_euclid(86_400);
     let now_day = (now_epoch + CHINA_OFFSET_SECS).div_euclid(86_400);
-    Some(if start_day >= now_day { "timeshift" } else { "catchup" })
+    Some(if start_day >= now_day {
+        "timeshift"
+    } else {
+        "catchup"
+    })
 }
 
 /// Locate the catch-up parameter: `(index, name, decoded value)`.
@@ -502,7 +516,9 @@ fn percent_decode(raw: &str) -> Option<String> {
 /// Parse `UTC`, `UTC+8`, `UTC-5`, `UTC+5:30` into seconds east of UTC.
 pub fn parse_utc_offset(spec: &str) -> Option<i32> {
     let spec = spec.trim();
-    let rest = spec.strip_prefix("UTC").or_else(|| spec.strip_prefix("utc"))?;
+    let rest = spec
+        .strip_prefix("UTC")
+        .or_else(|| spec.strip_prefix("utc"))?;
     if rest.is_empty() {
         return Some(0);
     }
@@ -553,10 +569,7 @@ fn parse_seek_offset(spec: Option<&str>) -> (i64, i64) {
         return (0, 0);
     };
     match spec.split_once(',') {
-        Some((a, b)) => (
-            a.trim().parse().unwrap_or(0),
-            b.trim().parse().unwrap_or(0),
-        ),
+        Some((a, b)) => (a.trim().parse().unwrap_or(0), b.trim().parse().unwrap_or(0)),
         None => {
             let v = spec.parse().unwrap_or(0);
             (v, v)
@@ -755,7 +768,10 @@ fn split_suffix(rest: &str) -> Option<(String, String)> {
 /// Split `.mmm` and a `Z` / `±HH:MM` suffix off a full ISO time.
 fn split_millis_suffix(rest: &str) -> Option<(Option<u32>, String)> {
     let (millis, rest) = if let Some(after_dot) = rest.strip_prefix('.') {
-        let digits: String = after_dot.chars().take_while(|c| c.is_ascii_digit()).collect();
+        let digits: String = after_dot
+            .chars()
+            .take_while(|c| c.is_ascii_digit())
+            .collect();
         if digits.is_empty() || digits.len() > 3 {
             return None;
         }
@@ -830,12 +846,18 @@ mod tests {
         assert!(!is_catchup("playseek=", &cfg()));
         // 回看：默认名（playseek / tvdr）两种写法都算。
         assert!(is_catchup("?playseek=20240101120000", &cfg()));
-        assert!(is_catchup("playseek=20240101120000-20240101130000&x=1", &cfg()));
+        assert!(is_catchup(
+            "playseek=20240101120000-20240101130000&x=1",
+            &cfg()
+        ));
         assert!(is_catchup("?tvdr=1704096000", &cfg()));
         // 值不可解析也算回看：播放器明确要的是回看，面板就该这么显示。
         assert!(is_catchup("?playseek=not-a-time", &cfg()));
         // ZTE/电信两参数形式（starttime / endtime）。
-        assert!(is_catchup("?starttime=20240101T120000&endtime=20240101T130000", &cfg()));
+        assert!(is_catchup(
+            "?starttime=20240101T120000&endtime=20240101T130000",
+            &cfg()
+        ));
         // 配置了自有参数名时以配置为准；未配置的名字不再算（运营商改名场景）。
         let custom = SeekConfig {
             enabled: true,
@@ -845,7 +867,10 @@ mod tests {
         assert!(is_catchup("?myseek=20240101120000", &custom));
         assert!(!is_catchup("?playseek=20240101120000", &custom));
         // `seek_name` 在 URL 里（引擎私有参数）同样生效。
-        assert!(is_catchup("?seek_name=myseek&myseek=20240101120000", &cfg()));
+        assert!(is_catchup(
+            "?seek_name=myseek&myseek=20240101120000",
+            &cfg()
+        ));
     }
 
     /// 现场实测的 ZTE/电信 URL 形态：**分片**只带时移bookkeeping（`ztestarttime`
@@ -864,7 +889,10 @@ mod tests {
         // 直播：`starttime` 为空（运营商就用这个表示"不要时移"）→ 仍是单播直播。
         assert!(!is_catchup("?zte_offset=30&ispcode=2&starttime=", &cfg()));
         // 直播分片：没有任何时移标记 → 单播直播。
-        assert!(!is_catchup("ts_min=1&zduration=7&IASHttpSessionId=RR97&ispcode=2", &cfg()));
+        assert!(!is_catchup(
+            "ts_min=1&zduration=7&IASHttpSessionId=RR97&ispcode=2",
+            &cfg()
+        ));
     }
 
     /// 直播 / 时移 / 回看 三态：窗口起点落在"今天（北京墙钟）"就是追赶直播边沿的
@@ -890,15 +918,26 @@ mod tests {
         assert_eq!(replay_kind_at(catchup, &cfg(), now), Some("catchup"));
         // ZTE 分片：prog_time 是今天的 → 时移；是前天的 → 回看。
         assert_eq!(
-            replay_kind_at("?prog_time=20261211034000&ztestarttime=20261211034100", &cfg(), now),
+            replay_kind_at(
+                "?prog_time=20261211034000&ztestarttime=20261211034100",
+                &cfg(),
+                now
+            ),
             Some("timeshift")
         );
         assert_eq!(
-            replay_kind_at("?prog_time=20261209034000&ztestarttime=20261209034100", &cfg(), now),
+            replay_kind_at(
+                "?prog_time=20261209034000&ztestarttime=20261209034100",
+                &cfg(),
+                now
+            ),
             Some("catchup")
         );
         // 宣布了窗口却解析不出来：仍算回看（不能冒充直播）。
-        assert_eq!(replay_kind_at("?playseek=not-a-time", &cfg(), now), Some("catchup"));
+        assert_eq!(
+            replay_kind_at("?playseek=not-a-time", &cfg(), now),
+            Some("catchup")
+        );
     }
 
     /// A config whose offset makes every rewrite visible in the output.
@@ -960,7 +999,8 @@ mod tests {
         let out = rewrite_query("playseek=20240101120000", &cfg, None).unwrap();
         assert_eq!(out.to, "20240101040000");
         // ...and the range keeps both bounds, in place.
-        let out = rewrite_query("a=1&playseek=20240101120000-20240101130000&b=2", &cfg, None).unwrap();
+        let out =
+            rewrite_query("a=1&playseek=20240101120000-20240101130000&b=2", &cfg, None).unwrap();
         assert_eq!(out.query, "a=1&playseek=20240101040000-20240101050000&b=2");
     }
 
@@ -1029,7 +1069,12 @@ mod tests {
             offset: Some("0"),
             ..cfg()
         };
-        let out = rewrite_query("playseek=20240101120000&seek_offset=-60&seek_name=playseek", &cfg, None).unwrap();
+        let out = rewrite_query(
+            "playseek=20240101120000&seek_offset=-60&seek_name=playseek",
+            &cfg,
+            None,
+        )
+        .unwrap();
         assert_eq!(out.query, "playseek=20240101115900");
     }
 
@@ -1078,8 +1123,12 @@ mod tests {
         let out = rewrite_query("playseek=not-a-time&seek_offset=-60", &cfg(), None).unwrap();
         assert_eq!(out.query, "playseek=not-a-time");
         // Untouched pairs keep their own encoding.
-        let out = rewrite_query("playseek=20240101120000%2D20240101130000&seek_offset=0", &cfg(), None)
-            .unwrap();
+        let out = rewrite_query(
+            "playseek=20240101120000%2D20240101130000&seek_offset=0",
+            &cfg(),
+            None,
+        )
+        .unwrap();
         assert_eq!(out.from, "20240101120000-20240101130000");
         assert_eq!(out.to, out.from);
         assert_eq!(out.query, "playseek=20240101120000%2D20240101130000");
@@ -1087,7 +1136,12 @@ mod tests {
 
     #[test]
     fn tvdr_still_wins_when_playseek_is_unusable() {
-        let out = rewrite_query("playseek=garbage&tvdr=20240101120000", &cfg_offset("60"), None).unwrap();
+        let out = rewrite_query(
+            "playseek=garbage&tvdr=20240101120000",
+            &cfg_offset("60"),
+            None,
+        )
+        .unwrap();
         assert_eq!(out.parameter, "tvdr");
         assert_eq!(out.query, "playseek=garbage&tvdr=20240101120100");
     }
@@ -1127,10 +1181,17 @@ mod tests {
             offset: Some("60"),
             ..cfg()
         };
-        let out = rewrite_query("starttime=20240101T120000&endtime=20240101T130000", &cfg, None)
-            .unwrap();
+        let out = rewrite_query(
+            "starttime=20240101T120000&endtime=20240101T130000",
+            &cfg,
+            None,
+        )
+        .unwrap();
         // The single offset moves both; a range-style `starttime` still works.
-        assert_eq!(out.query, "starttime=20240101T120100&endtime=20240101T130100");
+        assert_eq!(
+            out.query,
+            "starttime=20240101T120100&endtime=20240101T130100"
+        );
     }
 
     #[test]
@@ -1151,7 +1212,10 @@ mod tests {
             "playseek=2024010112000",
             "foo=bar",
         ] {
-            assert!(rewrite_query(q, &cfg(), None).is_none(), "{q} must pass through");
+            assert!(
+                rewrite_query(q, &cfg(), None).is_none(),
+                "{q} must pass through"
+            );
         }
     }
 
@@ -1175,7 +1239,10 @@ mod tests {
         assert_eq!(parse_utc_offset("GMT+8"), None);
         assert_eq!(parse_tz_from_user_agent("VLC/3.0 TZ/UTC+8"), Some(8 * 3600));
         assert_eq!(parse_tz_from_user_agent("VLC/3.0"), None);
-        assert_eq!(parse_tz_from_user_agent("Player TZ/UTC-3.5"), Some(-3 * 3600));
+        assert_eq!(
+            parse_tz_from_user_agent("Player TZ/UTC-3.5"),
+            Some(-3 * 3600)
+        );
     }
 
     #[test]

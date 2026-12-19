@@ -111,7 +111,11 @@ pub async fn forward_udp_to_tcp(
 
             // Write payload (after RTP header) to pipe — splice will forward it to TCP
             let written = unsafe {
-                libc::write(write_fd, rtp_buf[header_len..].as_ptr() as *const libc::c_void, payload_len)
+                libc::write(
+                    write_fd,
+                    rtp_buf[header_len..].as_ptr() as *const libc::c_void,
+                    payload_len,
+                )
             };
             if written < 0 {
                 let e = io::Error::last_os_error();
@@ -141,7 +145,11 @@ pub async fn forward_udp_to_tcp(
                     // No data available right now, retry
                     continue;
                 }
-                error!("splice udp→pipe error: {} (errno={})", e, e.raw_os_error().unwrap_or(-1));
+                error!(
+                    "splice udp→pipe error: {} (errno={})",
+                    e,
+                    e.raw_os_error().unwrap_or(-1)
+                );
                 break;
             }
             if n == 0 {
@@ -206,8 +214,12 @@ pub async fn forward_udp_to_tcp_spawn(
     strip_rtp: bool,
 ) {
     // Convert tokio sockets to std equivalents — into_std() returns Result
-    let udp_std = udp_socket.into_std().expect("failed to convert UDP socket to std");
-    let tcp_std = tcp_stream.into_std().expect("failed to convert TCP socket to std");
+    let udp_std = udp_socket
+        .into_std()
+        .expect("failed to convert UDP socket to std");
+    let tcp_std = tcp_stream
+        .into_std()
+        .expect("failed to convert TCP socket to std");
 
     // Run blocking splice in thread pool — this won't block the tokio reactor
     let _ = tokio::task::spawn_blocking(move || {
@@ -218,7 +230,8 @@ pub async fn forward_udp_to_tcp_spawn(
         let _ = tcp.flush();
 
         let _ = run_splice_forward(udp_std, tcp, strip_rtp);
-    }).await;
+    })
+    .await;
 }
 
 /// Inner blocking splice forwarder — called from a blocking thread.
@@ -281,7 +294,11 @@ fn run_splice_forward(
 
             // write payload to pipe (for splice to TCP)
             let written = unsafe {
-                libc::write(write_fd, payload.as_ptr() as *const libc::c_void, payload.len())
+                libc::write(
+                    write_fd,
+                    payload.as_ptr() as *const libc::c_void,
+                    payload.len(),
+                )
             };
             if written < 0 {
                 let e = io::Error::last_os_error();

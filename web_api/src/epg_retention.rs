@@ -60,11 +60,7 @@ fn disk_ok(state: &AppState) -> bool {
         None => true, // cannot measure (non-unix / exotic): proceed
         Some(free) => {
             if free < MIN_FREE_BYTES {
-                tracing::warn!(
-                    "epg retention skipped: only {} bytes free on {}",
-                    free,
-                    dir
-                );
+                tracing::warn!("epg retention skipped: only {} bytes free on {}", free, dir);
                 return false;
             }
             true
@@ -88,11 +84,7 @@ pub async fn purge_expired(state: &Arc<AppState>) -> u64 {
         Ok(r) => {
             let n = r.rows_affected();
             if n > 0 {
-                tracing::info!(
-                    "epg retention: purged {} rows older than {}",
-                    n,
-                    cutoff
-                );
+                tracing::info!("epg retention: purged {} rows older than {}", n, cutoff);
             }
             n
         }
@@ -120,9 +112,18 @@ mod tests {
 
     #[test]
     fn db_path_parsing() {
-        assert_eq!(db_dir_of("/var/lib/omniiptv/omniiptv.db"), "/var/lib/omniiptv");
-        assert_eq!(db_dir_of("sqlite:///var/lib/omniiptv/omniiptv.db?mode=rwc"), "/var/lib/omniiptv");
-        assert_eq!(db_dir_of("sqlite:/var/lib/omniiptv/omniiptv.db"), "/var/lib/omniiptv");
+        assert_eq!(
+            db_dir_of("/var/lib/omniiptv/omniiptv.db"),
+            "/var/lib/omniiptv"
+        );
+        assert_eq!(
+            db_dir_of("sqlite:///var/lib/omniiptv/omniiptv.db?mode=rwc"),
+            "/var/lib/omniiptv"
+        );
+        assert_eq!(
+            db_dir_of("sqlite:/var/lib/omniiptv/omniiptv.db"),
+            "/var/lib/omniiptv"
+        );
         assert_eq!(db_dir_of("omniiptv.db"), "/");
         assert_eq!(db_dir_of(":memory:"), "/");
     }

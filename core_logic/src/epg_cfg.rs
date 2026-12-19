@@ -247,7 +247,10 @@ mod tests {
             ..Default::default()
         };
         cfg.normalize_fetch_times();
-        assert_eq!(cfg.fetch_times, vec!["04:00".to_string(), "16:00".to_string()]);
+        assert_eq!(
+            cfg.fetch_times,
+            vec!["04:00".to_string(), "16:00".to_string()]
+        );
         assert_eq!(cfg.fetch_times_minutes(), vec![240, 960]);
     }
 
@@ -285,6 +288,9 @@ mod tests {
         assert!(cfg.validate().is_err());
         cfg.past_days = 7;
         cfg.retention_days = 7;
-        assert!(cfg.validate().is_err(), "retention must exceed the past window");
+        assert!(
+            cfg.validate().is_err(),
+            "retention must exceed the past window"
+        );
     }
 }

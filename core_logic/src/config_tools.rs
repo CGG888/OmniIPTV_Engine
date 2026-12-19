@@ -187,19 +187,15 @@ pub fn migrate(content: &str) -> Result<(String, MigrateReport), String> {
     fill_missing(&mut file, &defaults, "", &mut added);
     report.added = added;
     stamp_schema_version(&mut file);
-    let text =
-        toml::to_string_pretty(&file).map_err(|e| format!("cannot render migrated config: {}", e))?;
+    let text = toml::to_string_pretty(&file)
+        .map_err(|e| format!("cannot render migrated config: {}", e))?;
     report.unknown = ignored_keys(&text);
     Ok((text, report))
 }
 
 /// Migrate a file in place (or to `out`), keeping a timestamped backup by
 /// default. The write is atomic (temp file + rename).
-pub fn migrate_file(
-    path: &str,
-    out: Option<&str>,
-    backup: bool,
-) -> Result<MigrateReport, String> {
+pub fn migrate_file(path: &str, out: Option<&str>, backup: bool) -> Result<MigrateReport, String> {
     let content =
         std::fs::read_to_string(path).map_err(|e| format!("cannot read {}: {}", path, e))?;
     let (text, mut report) = migrate(&content)?;
@@ -288,9 +284,7 @@ fn collect_missing(defaults: &Value, file: &Value, prefix: &str, out: &mut Vec<S
 pub fn ignored_keys(content: &str) -> Vec<String> {
     let mut ignored = Vec::new();
     let de = toml::Deserializer::new(content);
-    let _ = serde_ignored::deserialize::<_, _, Settings>(de, |path| {
-        ignored.push(path.to_string())
-    });
+    let _ = serde_ignored::deserialize::<_, _, Settings>(de, |path| ignored.push(path.to_string()));
     ignored
 }
 
@@ -311,7 +305,10 @@ mod tests {
         let text = canonical_toml(&Settings::default()).expect("render");
         let parsed: Value = toml::from_str(&text).expect("parse rendered defaults");
         let defaults = default_value().expect("defaults value");
-        assert_eq!(parsed, defaults, "rendered defaults must equal the baseline");
+        assert_eq!(
+            parsed, defaults,
+            "rendered defaults must equal the baseline"
+        );
 
         let settings = Settings::parse(&text).expect("rendered defaults must parse");
         assert_eq!(settings.meta.schema_version, SCHEMA_VERSION);

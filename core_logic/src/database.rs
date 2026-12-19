@@ -4,10 +4,8 @@
 //! PostgreSQL/MySQL support can be added later with separate compilation.
 
 use serde::Deserialize;
-use sqlx::{Sqlite, Pool};
-use sqlx::sqlite::{
-    SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions, SqliteSynchronous,
-};
+use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions, SqliteSynchronous};
+use sqlx::{Pool, Sqlite};
 use tracing::{info, warn};
 
 use crate::settings::ConfigError;
@@ -94,7 +92,9 @@ impl DatabaseConfig {
     /// Validate the backend. Non-SQLite backends are rejected loudly.
     pub fn validate(&self) -> Result<(), ConfigError> {
         if !self.backend.eq_ignore_ascii_case("sqlite") {
-            return Err(ConfigError::UnsupportedDatabaseBackend(self.backend.clone()));
+            return Err(ConfigError::UnsupportedDatabaseBackend(
+                self.backend.clone(),
+            ));
         }
         // A typo'd journal mode would silently fall back to WAL — exactly the
         // setting a JFFS2 user is trying to get away from — so reject it.
@@ -202,12 +202,20 @@ async fn file_is_sound(path: &str) -> bool {
         .filename(path)
         .create_if_missing(false)
         .read_only(true);
-    let Ok(pool) = SqlitePoolOptions::new().max_connections(1).connect_with(opts).await else {
+    let Ok(pool) = SqlitePoolOptions::new()
+        .max_connections(1)
+        .connect_with(opts)
+        .await
+    else {
         return false;
     };
-    let verdict: Result<String, _> = sqlx::query_scalar("PRAGMA quick_check").fetch_one(&pool).await;
+    let verdict: Result<String, _> = sqlx::query_scalar("PRAGMA quick_check")
+        .fetch_one(&pool)
+        .await;
     pool.close().await;
-    verdict.map(|v| v.eq_ignore_ascii_case("ok")).unwrap_or(false)
+    verdict
+        .map(|v| v.eq_ignore_ascii_case("ok"))
+        .unwrap_or(false)
 }
 
 /// Repair a corrupt SQLite file **without discarding it**.
@@ -237,7 +245,11 @@ pub async fn recover_corrupt_file(path: &str) -> Result<Recovery, sqlx::Error> {
     let source = SqliteConnectOptions::new()
         .filename(path)
         .create_if_missing(false);
-    match SqlitePoolOptions::new().max_connections(1).connect_with(source).await {
+    match SqlitePoolOptions::new()
+        .max_connections(1)
+        .connect_with(source)
+        .await
+    {
         Ok(pool) => {
             let target = salvaged_path.replace('\'', "''");
             let vacuum = sqlx::query(&format!("VACUUM INTO '{target}'"))
@@ -249,7 +261,10 @@ pub async fn recover_corrupt_file(path: &str) -> Result<Recovery, sqlx::Error> {
                 Err(e) => warn!("VACUUM INTO failed ({}), nothing could be salvaged", e),
             }
         }
-        Err(e) => warn!("could not open the damaged database ({}), quarantining it", e),
+        Err(e) => warn!(
+            "could not open the damaged database ({}), quarantining it",
+            e
+        ),
     }
     if !salvaged {
         let _ = std::fs::remove_file(&salvaged_path);
@@ -361,12 +376,11 @@ pub async fn run_migrations(pool: &Pool<Sqlite>) -> Result<(), sqlx::Error> {
     .await?;
     // Backfill the two data columns on databases created before this column
     // existed (idempotent: pragma_table_info is authoritative).
-    let cols: Vec<String> = sqlx::query_scalar(
-        "SELECT name FROM pragma_table_info('channel_source_status')",
-    )
-    .fetch_all(pool)
-    .await
-    .unwrap_or_default();
+    let cols: Vec<String> =
+        sqlx::query_scalar("SELECT name FROM pragma_table_info('channel_source_status')")
+            .fetch_all(pool)
+            .await
+            .unwrap_or_default();
     for (col, decl) in [("data_state", "TEXT"), ("data_at_ms", "INTEGER")] {
         if !cols.iter().any(|c| c == col) {
             let _ = sqlx::query(&format!(
@@ -534,7 +548,7 @@ pub async fn run_migrations(pool: &Pool<Sqlite>) -> Result<(), sqlx::Error> {
 
     // Create index for faster EPG lookups
     sqlx::query(
-        "CREATE INDEX IF NOT EXISTS idx_epg_channel_time ON epg_cache(channel_id, start_time)"
+        "CREATE INDEX IF NOT EXISTS idx_epg_channel_time ON epg_cache(channel_id, start_time)",
     )
     .execute(pool)
     .await?;
@@ -546,12 +560,11 @@ pub async fn run_migrations(pool: &Pool<Sqlite>) -> Result<(), sqlx::Error> {
     // provider registry, the manual/auto alias table and the logo registry.
     // Guarded ALTERs keep pre-existing databases booting (epg_cache is never
     // written today, so the unique index cannot hit legacy duplicates).
-    let epg_cols: Vec<String> = sqlx::query_scalar::<_, String>(
-        "SELECT name FROM pragma_table_info('epg_cache')",
-    )
-    .fetch_all(pool)
-    .await
-    .unwrap_or_default();
+    let epg_cols: Vec<String> =
+        sqlx::query_scalar::<_, String>("SELECT name FROM pragma_table_info('epg_cache')")
+            .fetch_all(pool)
+            .await
+            .unwrap_or_default();
     for (col, decl) in [("provider", "TEXT"), ("date", "TEXT")] {
         if !epg_cols.iter().any(|c| c == col) {
             let _ = sqlx::query(&format!(
@@ -564,7 +577,7 @@ pub async fn run_migrations(pool: &Pool<Sqlite>) -> Result<(), sqlx::Error> {
     }
     sqlx::query(
         "CREATE UNIQUE INDEX IF NOT EXISTS idx_epg_cache_dedup
-         ON epg_cache(channel_id, provider, start_time)"
+         ON epg_cache(channel_id, provider, start_time)",
     )
     .execute(pool)
     .await?;
@@ -590,12 +603,11 @@ pub async fn run_migrations(pool: &Pool<Sqlite>) -> Result<(), sqlx::Error> {
 
     // Conditional-request state per provider (iteration-1 close): last ETag /
     // Last-Modified from the upstream feed so a 304 short-circuits re-ingest.
-    let prov_cols: Vec<String> = sqlx::query_scalar::<_, String>(
-        "SELECT name FROM pragma_table_info('epg_providers')",
-    )
-    .fetch_all(pool)
-    .await
-    .unwrap_or_default();
+    let prov_cols: Vec<String> =
+        sqlx::query_scalar::<_, String>("SELECT name FROM pragma_table_info('epg_providers')")
+            .fetch_all(pool)
+            .await
+            .unwrap_or_default();
     for (col, decl) in [
         ("etag", "TEXT"),
         ("last_modified", "TEXT"),
@@ -665,12 +677,11 @@ pub async fn run_migrations(pool: &Pool<Sqlite>) -> Result<(), sqlx::Error> {
 
     // Channel metadata for the console: display group and logo URL.
     // SQLite has no "ADD COLUMN IF NOT EXISTS", so inspect the table first.
-    let cols: Vec<String> = sqlx::query_scalar::<_, String>(
-        "SELECT name FROM pragma_table_info('logical_channels')",
-    )
-    .fetch_all(pool)
-    .await
-    .unwrap_or_default();
+    let cols: Vec<String> =
+        sqlx::query_scalar::<_, String>("SELECT name FROM pragma_table_info('logical_channels')")
+            .fetch_all(pool)
+            .await
+            .unwrap_or_default();
     if !cols.iter().any(|c| c == "group_name") {
         sqlx::query("ALTER TABLE logical_channels ADD COLUMN group_name TEXT")
             .execute(pool)
@@ -701,9 +712,11 @@ pub async fn run_migrations(pool: &Pool<Sqlite>) -> Result<(), sqlx::Error> {
     // (name/group/logo/tvg_id). Unlocked fields keep the historical refresh
     // semantics; locked fields survive official and manual playlist imports.
     if !cols.iter().any(|c| c == "meta_locks") {
-        sqlx::query("ALTER TABLE logical_channels ADD COLUMN meta_locks TEXT NOT NULL DEFAULT '[]'")
-            .execute(pool)
-            .await?;
+        sqlx::query(
+            "ALTER TABLE logical_channels ADD COLUMN meta_locks TEXT NOT NULL DEFAULT '[]'",
+        )
+        .execute(pool)
+        .await?;
     }
 
     // Deletes target `number` (see delete_channel / delete_channels_batch);

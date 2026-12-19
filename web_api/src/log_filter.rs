@@ -95,8 +95,7 @@ impl DynLevelFilter {
     pub fn set(&self, name: &str) -> Result<(), String> {
         match canonical_level(name) {
             Some(c) => {
-                self.state
-                    .store(index_of(c), Ordering::Relaxed);
+                self.state.store(index_of(c), Ordering::Relaxed);
                 Ok(())
             }
             None => Err(format!(

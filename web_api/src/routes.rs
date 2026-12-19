@@ -2,14 +2,14 @@
 //!
 //! Defines all REST and WebSocket endpoints.
 
+use axum::http::StatusCode;
+use axum::response::IntoResponse;
 use axum::{
     extract::State,
     middleware,
     routing::{get, patch, post},
     Router,
 };
-use axum::http::StatusCode;
-use axum::response::IntoResponse;
 use std::sync::Arc;
 
 use super::admin_token;
@@ -90,13 +90,13 @@ pub fn create_router(state: Arc<AppState>) -> Router {
         // The console and the public API documentation both address metadata
         // edits as /channels/:id/meta. Keep the original collection-item PATCH
         // as well so existing callers on either spelling keep working.
-        .route(
-            "/channels/:id/meta",
-            patch(handlers::update_channel_meta),
-        )
+        .route("/channels/:id/meta", patch(handlers::update_channel_meta))
         .route("/channels/:id/stream", get(handlers::get_stream_url))
         .route("/channels/:id/switch", post(handlers::switch_source))
-        .route("/channels/:id/play-result", post(handlers::post_play_result))
+        .route(
+            "/channels/:id/play-result",
+            post(handlers::post_play_result),
+        )
         // Manual maintenance: collapse equivalent spellings of one source
         // (`/rtp/` vs `/udp/`, `rtp://` vs `udp://`, gateway hop vs direct join)
         // inside every channel. `?dry_run=1` previews. (T-32)
@@ -116,7 +116,10 @@ pub fn create_router(state: Arc<AppState>) -> Router {
         // Export A: programme timeline (gated by [epg].enabled)
         .route("/epg/program", get(epg_admin::epg_program))
         // Edit-modal "today" timeline for one logical channel (gated)
-        .route("/epg/channel/:number/programs", get(epg_admin::epg_channel_programs))
+        .route(
+            "/epg/channel/:number/programs",
+            get(epg_admin::epg_channel_programs),
+        )
         .route("/epg/coverage", get(epg_admin::epg_coverage))
         // Top-of-page summary (channels/logos/date window; gated)
         .route("/epg/summary", get(epg_admin::epg_summary))
@@ -131,15 +134,24 @@ pub fn create_router(state: Arc<AppState>) -> Router {
             "/epg/admin/providers/:id",
             patch(epg_admin::provider_update).delete(epg_admin::provider_delete),
         )
-        .route("/epg/admin/providers/:id/test", post(epg_admin::provider_test))
+        .route(
+            "/epg/admin/providers/:id/test",
+            post(epg_admin::provider_test),
+        )
         .route("/epg/admin/fetch", post(epg_admin::fetch_start))
         .route("/epg/admin/fetch/cancel", post(epg_admin::fetch_cancel))
         .route("/epg/logos/status", get(epg_admin::logos_status))
         .route("/epg/logos/refetch", post(epg_admin::logos_refetch))
         // P6 capacity/cleanup (gated by [epg].enabled)
         .route("/epg/capacity", get(epg_capacity::epg_capacity))
-        .route("/epg/capacity/cleanup", post(epg_capacity::epg_capacity_cleanup))
-        .route("/epg/capacity/vacuum", post(epg_capacity::epg_capacity_vacuum))
+        .route(
+            "/epg/capacity/cleanup",
+            post(epg_capacity::epg_capacity_cleanup),
+        )
+        .route(
+            "/epg/capacity/vacuum",
+            post(epg_capacity::epg_capacity_vacuum),
+        )
         // M3U Import
         .route("/import/m3u", post(handlers::import_m3u))
         .route("/import/m3u/url", get(handlers::import_m3u_from_url))
@@ -233,7 +245,9 @@ mod tests {
         ));
         let cfg = omni_core_logic::database::DatabaseConfig::sqlite(path.to_str().unwrap());
         let pool = omni_core_logic::database::create_pool(&cfg).await.unwrap();
-        omni_core_logic::database::run_migrations(&pool).await.unwrap();
+        omni_core_logic::database::run_migrations(&pool)
+            .await
+            .unwrap();
         sqlx::query(
             "INSERT INTO logical_channels (channel_id, name, number, sources) \
              VALUES ('meta-route-test', 'Old name', 67, '[]')",
@@ -271,7 +285,10 @@ mod tests {
         let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
             .await
             .unwrap();
-        (status, serde_json::from_slice(&bytes).unwrap_or(Value::Null))
+        (
+            status,
+            serde_json::from_slice(&bytes).unwrap_or(Value::Null),
+        )
     }
 
     /// The console and docs use PATCH /api/channels/:id/meta, while older
@@ -298,12 +315,8 @@ mod tests {
         assert_eq!(row.0, "New name");
         assert_eq!(row.1.as_deref(), Some("New group"));
 
-        let (status, body) = patch_json(
-            &app,
-            "/api/channels/67",
-            json!({ "tvg_id": "new.epg" }),
-        )
-        .await;
+        let (status, body) =
+            patch_json(&app, "/api/channels/67", json!({ "tvg_id": "new.epg" })).await;
         assert_eq!(status, StatusCode::OK, "body: {body}");
         assert_eq!(body["success"], true, "body: {body}");
         let tvg_id: Option<String> =

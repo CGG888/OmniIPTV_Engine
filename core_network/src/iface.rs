@@ -221,7 +221,11 @@ pub fn log_socket_buffer(what: &str, kind: BufferKind, asked: u32, got: u64, for
                 format!(
                     "raise net.core.{}_max anyway and check that the process is root \
                      (a userspace network stack may cap it regardless)",
-                    if kind == BufferKind::Recv { "rmem" } else { "wmem" }
+                    if kind == BufferKind::Recv {
+                        "rmem"
+                    } else {
+                        "wmem"
+                    }
                 ),
             )
         } else {
@@ -229,7 +233,11 @@ pub fn log_socket_buffer(what: &str, kind: BufferKind, asked: u32, got: u64, for
                 "capped by sysctl",
                 format!(
                     "raise net.core.{}_max / run as root so SO_*BUFFORCE is permitted",
-                    if kind == BufferKind::Recv { "rmem" } else { "wmem" }
+                    if kind == BufferKind::Recv {
+                        "rmem"
+                    } else {
+                        "wmem"
+                    }
                 ),
             )
         };
@@ -285,8 +293,16 @@ const RX_DEV_WEIGHT_MIN: u32 = 512;
 #[cfg(target_os = "linux")]
 pub fn tune_kernel_rx() {
     for (path, name, min) in [
-        ("/proc/sys/net/core/netdev_max_backlog", "netdev_max_backlog", RX_BACKLOG_MIN),
-        ("/proc/sys/net/core/dev_weight", "dev_weight", RX_DEV_WEIGHT_MIN),
+        (
+            "/proc/sys/net/core/netdev_max_backlog",
+            "netdev_max_backlog",
+            RX_BACKLOG_MIN,
+        ),
+        (
+            "/proc/sys/net/core/dev_weight",
+            "dev_weight",
+            RX_DEV_WEIGHT_MIN,
+        ),
     ] {
         let current = std::fs::read_to_string(path)
             .ok()

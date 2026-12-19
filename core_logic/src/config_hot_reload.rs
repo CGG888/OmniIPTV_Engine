@@ -3,11 +3,11 @@
 //! Uses the `notify` crate to watch config files and automatically
 //! reload configuration without restarting the server.
 
-use notify::{Config, RecommendedWatcher, RecursiveMode, Watcher, Event};
+use notify::{Config, Event, RecommendedWatcher, RecursiveMode, Watcher};
 use std::path::Path;
 use std::sync::mpsc::{channel, Receiver};
 use std::time::Duration;
-use tracing::{info, warn, error};
+use tracing::{error, info, warn};
 
 /// Configuration file watcher
 pub struct ConfigWatcher {
@@ -25,8 +25,7 @@ impl ConfigWatcher {
             move |res| {
                 tx.send(res).ok();
             },
-            Config::default()
-                .with_poll_interval(Duration::from_secs(2)),
+            Config::default().with_poll_interval(Duration::from_secs(2)),
         )?;
 
         Ok(Self {
@@ -97,26 +96,17 @@ pub struct ConfigChange {
 impl ConfigChange {
     /// Check if this is a modify event
     pub fn is_modify(&self) -> bool {
-        matches!(
-            self.kind,
-            notify::EventKind::Modify(_)
-        )
+        matches!(self.kind, notify::EventKind::Modify(_))
     }
 
     /// Check if this is a create event
     pub fn is_create(&self) -> bool {
-        matches!(
-            self.kind,
-            notify::EventKind::Create(_)
-        )
+        matches!(self.kind, notify::EventKind::Create(_))
     }
 
     /// Check if this is a remove event
     pub fn is_remove(&self) -> bool {
-        matches!(
-            self.kind,
-            notify::EventKind::Remove(_)
-        )
+        matches!(self.kind, notify::EventKind::Remove(_))
     }
 }
 

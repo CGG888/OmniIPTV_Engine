@@ -20,7 +20,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
 use chrono::Local;
-use omni_core_logic::settings::{EXAMPLE_CONFIG, Settings};
+use omni_core_logic::settings::{Settings, EXAMPLE_CONFIG};
 
 /// How many timestamped backups are kept next to the config file.
 pub const MAX_BACKUPS: usize = 5;
@@ -85,7 +85,9 @@ fn prune_backups(path: &str) {
     };
     let prefix = format!("{}.bak-", name);
     let Some(dir) = p.parent() else { return };
-    let Ok(entries) = fs::read_dir(dir) else { return };
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
 
     let mut backups: Vec<(PathBuf, std::time::SystemTime)> = entries
         .filter_map(|e| e.ok())
@@ -116,8 +118,12 @@ pub fn list_backups(path: &str) -> Vec<(String, u64, i64)> {
         return Vec::new();
     };
     let prefix = format!("{}.bak-", name);
-    let Some(dir) = p.parent() else { return Vec::new() };
-    let Ok(entries) = fs::read_dir(dir) else { return Vec::new() };
+    let Some(dir) = p.parent() else {
+        return Vec::new();
+    };
+    let Ok(entries) = fs::read_dir(dir) else {
+        return Vec::new();
+    };
 
     let mut out: Vec<(String, u64, i64)> = entries
         .filter_map(|e| e.ok())
@@ -150,7 +156,12 @@ fn write_validated_locked(path: &str, content: &str) -> Result<Option<String>, S
     let backup = if file_exists(path) {
         let target = backup_name_for(path).ok_or("无法生成备份名")?;
         fs::copy(path, &target).map_err(|e| format!("备份当前配置失败：{}", e))?;
-        Some(target.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default())
+        Some(
+            target
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_default(),
+        )
     } else {
         None
     };
@@ -414,7 +425,7 @@ pub fn update_fields(path: &str, patches: &[FieldPatch]) -> Result<Option<String
 #[cfg(test)]
 mod tests {
     use super::*;
-    use omni_core_logic::settings::{EXAMPLE_CONFIG as CFG_EXAMPLE, Settings};
+    use omni_core_logic::settings::{Settings, EXAMPLE_CONFIG as CFG_EXAMPLE};
 
     fn patch(section: &str, key: &str, value: &str) -> FieldPatch {
         FieldPatch {
@@ -448,8 +459,10 @@ mod tests {
 
     #[test]
     fn missing_key_is_appended_inside_its_section() {
-        let base = "[server]\nbind_address = \"0.0.0.0\"\nport = 8080\n\n[network]\nmulticast_ttl = 64\n";
-        let out = apply_field_patches(base, &[patch("network", "igmp_leave_delay_ms", "5000")]).unwrap();
+        let base =
+            "[server]\nbind_address = \"0.0.0.0\"\nport = 8080\n\n[network]\nmulticast_ttl = 64\n";
+        let out =
+            apply_field_patches(base, &[patch("network", "igmp_leave_delay_ms", "5000")]).unwrap();
         assert!(out.contains("multicast_ttl = 64"));
         // appended after the last key of [network], before the following content
         let net = out.split("[network]").nth(1).unwrap();

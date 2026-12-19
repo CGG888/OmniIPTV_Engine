@@ -11,31 +11,29 @@
 //! - 4MB SSD write buffer protection
 //! - China timezone (UTC+8) handling
 
+use chrono::{DateTime, Datelike, FixedOffset, NaiveDate, Timelike};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use tokio::sync::RwLock;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tracing::{info, warn, error};
-use chrono::{DateTime, FixedOffset, Datelike, NaiveDate, Timelike};
+use tokio::sync::RwLock;
+use tracing::{error, info, warn};
 
 /// Timeshift mode configuration
 #[derive(Debug, Clone)]
 pub enum TimeshiftMode {
     /// Operator provides HTTP replay URL template
     HttpTemplate {
-        template: String,  // e.g., "http://source?btime={btime}&etime={etime}"
+        template: String, // e.g., "http://source?btime={btime}&etime={etime}"
     },
     /// Operator uses RTSP replay protocol
-    RtspBridge {
-        rtsp_url: String,
-    },
+    RtspBridge { rtsp_url: String },
     /// Local SSD rolling recording
     LocalRolling {
         storage_path: String,
         chunk_size_mb: u32,
         retention_hours: u32,
-        write_buffer_kb: u32,  // SSD write protection: buffer 4MB before write
-        max_storage_gb: u32,   // Storage quota (default 20GB)
+        write_buffer_kb: u32, // SSD write protection: buffer 4MB before write
+        max_storage_gb: u32,  // Storage quota (default 20GB)
     },
 }
 
@@ -45,7 +43,7 @@ impl Default for TimeshiftMode {
             storage_path: "/var/lib/omniiptv/timeshift".to_string(),
             chunk_size_mb: 128,
             retention_hours: 72,
-            write_buffer_kb: 4096,  // 4MB buffer per documentation
+            write_buffer_kb: 4096, // 4MB buffer per documentation
             max_storage_gb: 20,
         }
     }
@@ -133,14 +131,17 @@ impl TimeshiftRouter {
             TimeshiftMode::RtspBridge { rtsp_url } => {
                 Some(TimeshiftRoute::RtspBridge(rtsp_url.clone()))
             }
-            TimeshiftMode::LocalRolling { .. } => {
-                self.route_local_rolling(channel_id, playseek)
-            }
+            TimeshiftMode::LocalRolling { .. } => self.route_local_rolling(channel_id, playseek),
         }
     }
 
     /// Route to HTTP template mode
-    fn route_http_template(&self, channel_id: u32, playseek: &str, template: &str) -> Option<TimeshiftRoute> {
+    fn route_http_template(
+        &self,
+        channel_id: u32,
+        playseek: &str,
+        template: &str,
+    ) -> Option<TimeshiftRoute> {
         let (start, end) = parse_playseek(playseek)?;
         let btime = unix_to_china_time(start.timestamp());
         let etime = unix_to_china_time(end.timestamp());
@@ -353,8 +354,12 @@ impl LocalRollingRecorder {
         self.storage_used_bytes = used;
 
         if used > max_storage_bytes {
-            warn!("Storage quota exceeded ({} > {}), evicting old files", used, max_storage_bytes);
-            self.evict_oldest_files((used - max_storage_bytes) * 2).await?;
+            warn!(
+                "Storage quota exceeded ({} > {}), evicting old files",
+                used, max_storage_bytes
+            );
+            self.evict_oldest_files((used - max_storage_bytes) * 2)
+                .await?;
         }
 
         Ok(())
@@ -385,7 +390,12 @@ impl LocalRollingRecorder {
     async fn evict_oldest_files(&mut self, bytes_to_free: u64) -> std::io::Result<()> {
         let mut freed = 0u64;
 
-        if let TimeshiftMode::LocalRolling { storage_path, retention_hours, .. } = &self.config {
+        if let TimeshiftMode::LocalRolling {
+            storage_path,
+            retention_hours,
+            ..
+        } = &self.config
+        {
             let mut entries = tokio::fs::read_dir(storage_path).await?;
 
             // Collect files with their modification times

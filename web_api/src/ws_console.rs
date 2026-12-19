@@ -37,14 +37,9 @@ pub enum WsMessage {
         status: String,
     },
     /// Stream health alert
-    Alert {
-        level: String,
-        message: String,
-    },
+    Alert { level: String, message: String },
     /// EPG fetch job state change (change-granularity push; additive type).
-    EpgJob {
-        snapshot: EpgJobSnapshot,
-    },
+    EpgJob { snapshot: EpgJobSnapshot },
     /// Pong response
     Pong,
 }
@@ -105,12 +100,20 @@ async fn ws_console_inner(socket: WebSocket, state: Arc<AppState>) {
     // Send initial stats (legacy message type kept).
     let initial_stats = WsMessage::Stats {
         uptime_secs: state.uptime_secs(),
-        channel_count: state.channel_manager.read().await.get_channels().await.len() as u32,
+        channel_count: state
+            .channel_manager
+            .read()
+            .await
+            .get_channels()
+            .await
+            .len() as u32,
         memory_mb: 0, // Would get from sysinfo
     };
 
     if sender
-        .send(Message::Text(serde_json::to_string(&initial_stats).unwrap()))
+        .send(Message::Text(
+            serde_json::to_string(&initial_stats).unwrap(),
+        ))
         .await
         .is_err()
     {
@@ -239,10 +242,7 @@ fn log_lines_frame(file: &str, lines: &[String]) -> String {
 
 /// Bridge the broadcast log bus into a connection's unbounded queue. Ends when
 /// the queue is dropped or the bus closes; lagging readers simply skip ahead.
-async fn forward_log_lines(
-    mut rx: broadcast::Receiver<String>,
-    tx: mpsc::UnboundedSender<String>,
-) {
+async fn forward_log_lines(mut rx: broadcast::Receiver<String>, tx: mpsc::UnboundedSender<String>) {
     loop {
         match rx.recv().await {
             Ok(line) => {
@@ -261,9 +261,7 @@ type EpgChangeKey = (String, Option<i64>, i64, bool, usize);
 
 /// Snapshot the EPG runtime; `Some((key, message))` when there is state to
 /// push (initial connect included).
-async fn epg_change_message(
-    state: &Arc<AppState>,
-) -> Option<(EpgChangeKey, WsMessage)> {
+async fn epg_change_message(state: &Arc<AppState>) -> Option<(EpgChangeKey, WsMessage)> {
     let snap = state.epg_runtime.snapshot().await;
     let key: EpgChangeKey = (
         snap.state.clone(),

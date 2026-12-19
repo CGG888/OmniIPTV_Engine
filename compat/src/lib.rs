@@ -40,7 +40,10 @@ impl AtomicU64 {
     }
 
     pub fn swap(&self, value: u64, _order: std::sync::atomic::Ordering) -> u64 {
-        std::mem::replace(&mut *self.0.lock().unwrap_or_else(|e| e.into_inner()), value)
+        std::mem::replace(
+            &mut *self.0.lock().unwrap_or_else(|e| e.into_inner()),
+            value,
+        )
     }
 
     pub fn fetch_add(&self, value: u64, _order: std::sync::atomic::Ordering) -> u64 {
@@ -119,7 +122,10 @@ impl AtomicI64 {
     }
 
     pub fn swap(&self, value: i64, _order: std::sync::atomic::Ordering) -> i64 {
-        std::mem::replace(&mut *self.0.lock().unwrap_or_else(|e| e.into_inner()), value)
+        std::mem::replace(
+            &mut *self.0.lock().unwrap_or_else(|e| e.into_inner()),
+            value,
+        )
     }
 
     pub fn fetch_add(&self, value: i64, _order: std::sync::atomic::Ordering) -> i64 {

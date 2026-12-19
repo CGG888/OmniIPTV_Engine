@@ -1,7 +1,7 @@
 //! Error types for qos_engine module
 
-use thiserror::Error;
 use std::io;
+use thiserror::Error;
 
 #[derive(Error, Debug)]
 pub enum Error {

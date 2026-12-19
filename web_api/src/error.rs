@@ -1,9 +1,9 @@
 //! Error types for web_api module
 
-use thiserror::Error;
-use std::io;
 use axum::{http::StatusCode, response::IntoResponse, response::Response, Json};
 use serde_json::json;
+use std::io;
+use thiserror::Error;
 
 #[derive(Error, Debug)]
 pub enum Error {

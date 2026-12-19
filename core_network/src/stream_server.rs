@@ -11,16 +11,16 @@
 //! **Note:** forwarding is user-space (see `splice` module docs); the kernel
 //! `splice()` zero-copy path is a documented, not-yet-implemented Linux task.
 
+use bytes::Bytes;
 use std::net::SocketAddr;
 use std::sync::Arc;
-use tokio::net::{TcpListener, TcpStream};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tracing::{info, error, debug};
-use bytes::Bytes;
+use tokio::net::{TcpListener, TcpStream};
+use tracing::{debug, error, info};
 
+use crate::config::MulticastConfig;
 use crate::igmp::create_multicast_socket;
 use crate::splice::forward_udp_to_tcp;
-use crate::config::MulticastConfig;
 use crate::Error;
 
 /// HTTP streaming server
@@ -49,10 +49,7 @@ pub trait FccProvider: Send + Sync {
 
 impl StreamServer {
     /// Create a new streaming server
-    pub fn new(
-        bind_addr: SocketAddr,
-        channel_manager: Arc<dyn ChannelManager>,
-    ) -> Self {
+    pub fn new(bind_addr: SocketAddr, channel_manager: Arc<dyn ChannelManager>) -> Self {
         Self {
             bind_addr,
             channel_manager,
@@ -68,9 +65,9 @@ impl StreamServer {
 
     /// Start the streaming server
     pub async fn serve(self) -> Result<(), Error> {
-        let listener = TcpListener::bind(&self.bind_addr).await.map_err(|e| {
-            Error::Io(e)
-        })?;
+        let listener = TcpListener::bind(&self.bind_addr)
+            .await
+            .map_err(|e| Error::Io(e))?;
 
         let channel_manager = Arc::clone(&self.channel_manager);
         let fcc_manager = self.fcc_manager.clone();
@@ -115,7 +112,11 @@ async fn handle_client_impl(
 
     // Parse HTTP request
     let request = String::from_utf8_lossy(&buf[..n]);
-    debug!("Request from {}: {}", peer_addr, request.lines().next().unwrap_or(""));
+    debug!(
+        "Request from {}: {}",
+        peer_addr,
+        request.lines().next().unwrap_or("")
+    );
 
     // Extract channel ID from URL (format: /stream/{channel_id})
     let channel_id = match parse_stream_path(&request) {
@@ -194,26 +195,36 @@ impl StreamHealth {
     }
 
     pub fn inc_connections(&self) {
-        self.active_connections.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        self.active_connections
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     }
 
     pub fn dec_connections(&self) {
-        self.active_connections.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
+        self.active_connections
+            .fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
     }
 
     pub fn add_bytes(&self, bytes: u64) {
-        self.bytes_forwarded.fetch_add(bytes, std::sync::atomic::Ordering::Relaxed);
+        self.bytes_forwarded
+            .fetch_add(bytes, std::sync::atomic::Ordering::Relaxed);
     }
 
     pub fn inc_failed(&self) {
-        self.failed_connections.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        self.failed_connections
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     }
 
     pub fn stats(&self) -> StreamStats {
         StreamStats {
-            active_connections: self.active_connections.load(std::sync::atomic::Ordering::Relaxed),
-            bytes_forwarded: self.bytes_forwarded.load(std::sync::atomic::Ordering::Relaxed),
-            failed_connections: self.failed_connections.load(std::sync::atomic::Ordering::Relaxed),
+            active_connections: self
+                .active_connections
+                .load(std::sync::atomic::Ordering::Relaxed),
+            bytes_forwarded: self
+                .bytes_forwarded
+                .load(std::sync::atomic::Ordering::Relaxed),
+            failed_connections: self
+                .failed_connections
+                .load(std::sync::atomic::Ordering::Relaxed),
         }
     }
 }

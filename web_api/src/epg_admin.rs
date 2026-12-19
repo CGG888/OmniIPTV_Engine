@@ -96,8 +96,9 @@ pub async fn provider_create(
     }
     match epg_store::insert(&state.db, &input).await {
         Ok(p) => ApiResponse::success(p).into_response(),
-        Err(e) => ApiResponse::<EpgProvider>::error_with_status(StatusCode::CONFLICT, e)
-            .into_response(),
+        Err(e) => {
+            ApiResponse::<EpgProvider>::error_with_status(StatusCode::CONFLICT, e).into_response()
+        }
     }
 }
 
@@ -151,7 +152,10 @@ pub async fn provider_update(
             .and_then(|v| v.as_bool())
             .unwrap_or(current.enabled),
         timezone: match payload.get("timezone") {
-            Some(v) => v.as_str().map(|s| s.trim().to_string()).filter(|s| !s.is_empty()),
+            Some(v) => v
+                .as_str()
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty()),
             None => current.timezone.clone(),
         },
     };
@@ -163,8 +167,9 @@ pub async fn provider_update(
             "provider not found",
         )
         .into_response(),
-        Err(e) => ApiResponse::<EpgProvider>::error_with_status(StatusCode::CONFLICT, e)
-            .into_response(),
+        Err(e) => {
+            ApiResponse::<EpgProvider>::error_with_status(StatusCode::CONFLICT, e).into_response()
+        }
     }
 }
 
@@ -178,11 +183,10 @@ pub async fn provider_delete(
     }
     match epg_store::delete(&state.db, id).await {
         Ok(true) => ApiResponse::success(json!({ "deleted": id })).into_response(),
-        Ok(false) => ApiResponse::<Value>::error_with_status(
-            StatusCode::NOT_FOUND,
-            "provider not found",
-        )
-        .into_response(),
+        Ok(false) => {
+            ApiResponse::<Value>::error_with_status(StatusCode::NOT_FOUND, "provider not found")
+                .into_response()
+        }
         Err(e) => ApiResponse::<Value>::error(e.to_string()).into_response(),
     }
 }
@@ -209,8 +213,9 @@ pub async fn provider_test(
         Err(e) => return ApiResponse::<Value>::error(e.to_string()).into_response(),
     }
     match epg_scheduler::request_fetch(state, Some(id)).await {
-        Ok(()) => ApiResponse::success(json!({ "started": true, "provider_id": id }))
-            .into_response(),
+        Ok(()) => {
+            ApiResponse::success(json!({ "started": true, "provider_id": id })).into_response()
+        }
         Err(e) if e.contains("already running") => {
             ApiResponse::<Value>::error_with_status(StatusCode::CONFLICT, e).into_response()
         }
@@ -230,8 +235,9 @@ pub async fn fetch_start(
     }
     let only = payload.get("provider_id").and_then(|v| v.as_i64());
     match epg_scheduler::request_fetch(state, only).await {
-        Ok(()) => ApiResponse::success(json!({ "started": true, "provider_id": only }))
-            .into_response(),
+        Ok(()) => {
+            ApiResponse::success(json!({ "started": true, "provider_id": only })).into_response()
+        }
         Err(e) if e.contains("already running") => {
             ApiResponse::<Value>::error_with_status(StatusCode::CONFLICT, e).into_response()
         }
@@ -303,40 +309,35 @@ pub async fn epg_channel_programs(
         .filter(|s| !s.is_empty())
         .unwrap_or_else(|| omni_core_logic::epg_store::local_date(8 * 3600));
 
-    let name_row: Option<String> = match sqlx::query_scalar(
-        "SELECT name FROM logical_channels WHERE number = ?",
-    )
-    .bind(number)
-    .fetch_optional(&state.db)
-    .await
-    {
-        Ok(v) => v,
-        Err(e) => {
-            return ApiResponse::<Value>::error(format!("channel query failed: {}", e))
-                .into_response()
-        }
-    };
+    let name_row: Option<String> =
+        match sqlx::query_scalar("SELECT name FROM logical_channels WHERE number = ?")
+            .bind(number)
+            .fetch_optional(&state.db)
+            .await
+        {
+            Ok(v) => v,
+            Err(e) => {
+                return ApiResponse::<Value>::error(format!("channel query failed: {}", e))
+                    .into_response()
+            }
+        };
     let Some(name) = name_row else {
-        return ApiResponse::<Value>::error_with_status(
-            StatusCode::NOT_FOUND,
-            "channel not found",
-        )
-        .into_response();
+        return ApiResponse::<Value>::error_with_status(StatusCode::NOT_FOUND, "channel not found")
+            .into_response();
     };
 
     // All EPG keys this channel can resolve to: its own tvg-id plus every
     // alias row bound to it (manual + auto).
     let mut keys: Vec<String> = Vec::new();
-    let own_id: Option<String> = match sqlx::query_scalar(
-        "SELECT epg_channel_id FROM logical_channels WHERE number = ?",
-    )
-    .bind(number)
-    .fetch_optional(&state.db)
-    .await
-    {
-        Ok(v) => v.flatten(),
-        Err(_) => None,
-    };
+    let own_id: Option<String> =
+        match sqlx::query_scalar("SELECT epg_channel_id FROM logical_channels WHERE number = ?")
+            .bind(number)
+            .fetch_optional(&state.db)
+            .await
+        {
+            Ok(v) => v.flatten(),
+            Err(_) => None,
+        };
     if let Some(id) = own_id {
         if !id.trim().is_empty() {
             keys.push(id);
@@ -387,7 +388,11 @@ pub async fn epg_debug_match(
     if !state.epg_enabled() {
         return disabled::<Value>().into_response();
     }
-    let name = match params.get("name").map(|s| s.trim()).filter(|s| !s.is_empty()) {
+    let name = match params
+        .get("name")
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+    {
         Some(n) => n.to_string(),
         None => {
             return ApiResponse::<Value>::error_with_status(
@@ -466,8 +471,12 @@ pub async fn epg_export_c(
         .get("ch")
         .map(|s| s.trim())
         .filter(|s| !s.is_empty())
-        .or_else(|| params.get("channel").map(|s| s.trim()).filter(|s| !s.is_empty()))
-    {
+        .or_else(|| {
+            params
+                .get("channel")
+                .map(|s| s.trim())
+                .filter(|s| !s.is_empty())
+        }) {
         Some(c) => c.to_string(),
         None => {
             return ApiResponse::<Value>::error_with_status(
@@ -551,7 +560,12 @@ pub async fn epg_export_c(
             }
         }
     }
-    epg.sort_by_key(|v| v.get("start").and_then(|s| s.as_str()).unwrap_or("").to_string());
+    epg.sort_by_key(|v| {
+        v.get("start")
+            .and_then(|s| s.as_str())
+            .unwrap_or("")
+            .to_string()
+    });
 
     ApiResponse::success(json!({
         "channel_name": ch,
@@ -601,10 +615,12 @@ pub async fn logos_refetch(
     if !state.logos_enabled() || state.epg_runtime_cfg().logo.mode != "local" {
         return disabled::<Value>().into_response();
     }
-    let refresh_all = payload.get("refresh_all").and_then(|v| v.as_bool()).unwrap_or(false);
+    let refresh_all = payload
+        .get("refresh_all")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
     let started = logo_download::request_refetch(state, refresh_all);
-    ApiResponse::success(json!({ "started": started, "refresh_all": refresh_all }))
-        .into_response()
+    ApiResponse::success(json!({ "started": started, "refresh_all": refresh_all })).into_response()
 }
 
 /// GET /api/epg/coverage - per-group EPG/logo coverage (channels that carry a

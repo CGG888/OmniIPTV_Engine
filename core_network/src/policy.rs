@@ -17,9 +17,9 @@
 //! channel stay unmanaged — the raw `/rtp/<ip:port>` direct-proxy mode keeps
 //! working for database-less setups.
 
+use omni_compat::AtomicU64;
 use std::collections::HashMap;
 use std::net::Ipv4Addr;
-use omni_compat::AtomicU64;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
 
@@ -67,7 +67,10 @@ pub fn parse_multicast_addr(url: &str) -> Option<SourceAddr> {
         &url[pos + len..]
     } else {
         // Native rtp:// / udp:// with an optional interface prefix.
-        let lower = url.get(..7.min(url.len())).unwrap_or(url).to_ascii_lowercase();
+        let lower = url
+            .get(..7.min(url.len()))
+            .unwrap_or(url)
+            .to_ascii_lowercase();
         if lower.starts_with("rtp://") || lower.starts_with("udp://") {
             let rest = &url[6..];
             rest.rsplit('@').next().unwrap_or(rest)
@@ -118,9 +121,7 @@ fn explicit_iface(url: &str) -> Option<String> {
     }
     let rest = url.get(6..)?;
     match rest.rsplit_once('@') {
-        Some((iface, _)) if !iface.trim().is_empty() => {
-            Some(iface.trim().to_ascii_lowercase())
-        }
+        Some((iface, _)) if !iface.trim().is_empty() => Some(iface.trim().to_ascii_lowercase()),
         _ => None,
     }
 }
@@ -260,7 +261,8 @@ pub enum Admission {
     /// Address not referenced by any logical channel → allow as-is.
     Unmanaged,
     /// Address is the current active source of a channel → allow.
-    Active,    /// Address is a backup source of channel `0` → refuse/redirect.
+    Active,
+    /// Address is a backup source of channel `0` → refuse/redirect.
     Backup(u32),
 }
 
@@ -421,7 +423,8 @@ impl SourcePolicy {
 
     /// Record one backup-source request rejected (no multicast active target).
     pub fn inc_rejected(&self) {
-        self.rejected_no_target_total.fetch_add(1, Ordering::Relaxed);
+        self.rejected_no_target_total
+            .fetch_add(1, Ordering::Relaxed);
     }
 
     /// `(managed_channels, managed_sources, redirects, no_target_rejects)`
@@ -485,9 +488,18 @@ mod tests {
     /// An explicit interface is a different source (multi-operator domains).
     #[test]
     fn explicit_interface_is_part_of_the_identity() {
-        assert!(!same_source("rtp://eth2@239.77.0.98:5146", "rtp://239.77.0.98:5146"));
-        assert!(same_source("rtp://eth2@239.77.0.98:5146", "udp://eth2@239.77.0.98:5146"));
-        assert!(same_source("rtp://eth2@239.77.0.98:5146", "rtp://ETH2@239.77.0.98:5146"));
+        assert!(!same_source(
+            "rtp://eth2@239.77.0.98:5146",
+            "rtp://239.77.0.98:5146"
+        ));
+        assert!(same_source(
+            "rtp://eth2@239.77.0.98:5146",
+            "udp://eth2@239.77.0.98:5146"
+        ));
+        assert!(same_source(
+            "rtp://eth2@239.77.0.98:5146",
+            "rtp://ETH2@239.77.0.98:5146"
+        ));
     }
 
     /// M3 #34：同一地址被两家运营商同时使用（单接口，URL 分不出来）必须是两个源 ——
@@ -526,8 +538,14 @@ mod tests {
         ));
         // 空域不得污染旧键。
         assert_eq!(source_identity_in(addr, "").key, source_identity(addr).key);
-        assert_eq!(source_identity_in(addr, "  ").key, source_identity(addr).key);
-        assert_ne!(source_identity_in(addr, "ct").key, source_identity(addr).key);
+        assert_eq!(
+            source_identity_in(addr, "  ").key,
+            source_identity(addr).key
+        );
+        assert_ne!(
+            source_identity_in(addr, "ct").key,
+            source_identity(addr).key
+        );
     }
 
     /// M3 #34：同一地址被两家运营商同时使用（单接口，URL 分不出来）必须是两个源 ——
@@ -537,8 +555,14 @@ mod tests {
     /// Distinct addresses / ports / unicast URLs must never be merged.
     #[test]
     fn distinct_sources_keep_distinct_identities() {
-        assert!(!same_source("rtp://239.77.0.98:5146", "rtp://239.77.0.99:5146"));
-        assert!(!same_source("rtp://239.77.0.98:5146", "rtp://239.77.0.98:5147"));
+        assert!(!same_source(
+            "rtp://239.77.0.98:5146",
+            "rtp://239.77.0.99:5146"
+        ));
+        assert!(!same_source(
+            "rtp://239.77.0.98:5146",
+            "rtp://239.77.0.98:5147"
+        ));
         assert!(!same_source(
             "rtsp://10.0.0.1:554/live?playseek=1",
             "rtsp://10.0.0.1:554/live?playseek=2"
@@ -549,12 +573,27 @@ mod tests {
     /// equivalent spellings collapse while real differences stay apart.
     #[test]
     fn unicast_urls_normalise_scheme_host_and_default_port() {
-        assert!(same_source("HTTP://Example.COM/live/a.ts", "http://example.com:80/live/a.ts"));
-        assert!(same_source("RTSP://10.0.0.1/live", "rtsp://10.0.0.1:554/live"));
-        assert!(!same_source("http://example.com/live/a.ts", "https://example.com/live/a.ts"));
-        assert!(!same_source("http://example.com/live/a.ts", "http://example.com/live/b.ts"));
+        assert!(same_source(
+            "HTTP://Example.COM/live/a.ts",
+            "http://example.com:80/live/a.ts"
+        ));
+        assert!(same_source(
+            "RTSP://10.0.0.1/live",
+            "rtsp://10.0.0.1:554/live"
+        ));
+        assert!(!same_source(
+            "http://example.com/live/a.ts",
+            "https://example.com/live/a.ts"
+        ));
+        assert!(!same_source(
+            "http://example.com/live/a.ts",
+            "http://example.com/live/b.ts"
+        ));
         // Path/query stay case-sensitive (they identify the upstream resource).
-        assert!(!same_source("http://example.com/Live/a.ts", "http://example.com/live/a.ts"));
+        assert!(!same_source(
+            "http://example.com/Live/a.ts",
+            "http://example.com/live/a.ts"
+        ));
         // A gateway path form must not be mistaken for a unicast URL.
         assert_eq!(
             source_identity("http://192.168.88.254:8089/udp/239.77.0.98:5146").form,

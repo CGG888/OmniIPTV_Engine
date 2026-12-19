@@ -27,7 +27,10 @@ const MAX_CHANNELS: u64 = 1024;
 const MAX_SUBSCRIPTIONS: u64 = 4096;
 
 fn rlimit_nofile() -> Option<libc::rlimit> {
-    let mut lim = libc::rlimit { rlim_cur: 0, rlim_max: 0 };
+    let mut lim = libc::rlimit {
+        rlim_cur: 0,
+        rlim_max: 0,
+    };
     let ret = unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut lim) };
     if ret != 0 {
         return None;
@@ -47,9 +50,15 @@ pub fn raise_nofile(floor: u64) -> u64 {
     if target_cur > lim.rlim_cur || target_max > lim.rlim_max {
         // First try raising both (needs CAP_SYS_RESOURCE when the hard limit
         // is below the floor); fall back to raising only the soft limit.
-        let both = libc::rlimit { rlim_cur: target_cur, rlim_max: target_max };
+        let both = libc::rlimit {
+            rlim_cur: target_cur,
+            rlim_max: target_max,
+        };
         if unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &both) } != 0 {
-            let soft_only = libc::rlimit { rlim_cur: target_cur, rlim_max: lim.rlim_max };
+            let soft_only = libc::rlimit {
+                rlim_cur: target_cur,
+                rlim_max: lim.rlim_max,
+            };
             if target_cur > lim.rlim_cur {
                 let _ = unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &soft_only) };
             }
@@ -90,7 +99,10 @@ mod tests {
         // 1024-fd box without permission to raise: stay inside the budget.
         let (ch, subs) = derive_channel_caps(1024);
         // Worst case: ch * 1 + subs * 3 + reserve <= 1024
-        assert!(ch + subs * 3 + FD_RESERVE as usize <= 1024, "caps exceed fd budget");
+        assert!(
+            ch + subs * 3 + FD_RESERVE as usize <= 1024,
+            "caps exceed fd budget"
+        );
         assert!(ch >= 64, "1024-fd box should still fit a 64-channel player");
     }
 
@@ -98,7 +110,10 @@ mod tests {
     fn derives_generous_caps_at_high_limits() {
         // A 16k-fd box (root-raised floor) must fit a channel wall.
         let (ch, subs) = derive_channel_caps(16 * 1024);
-        assert!(ch >= 512, "16k-fd box should allow 500+ concurrent channels");
+        assert!(
+            ch >= 512,
+            "16k-fd box should allow 500+ concurrent channels"
+        );
         assert!(subs >= 1024, "16k-fd box should allow 1000+ subscriptions");
         // Worst-case fd use still inside budget.
         assert!(ch + subs * 3 + FD_RESERVE as usize <= 16 * 1024);

@@ -13,7 +13,7 @@
 use bytes::Bytes;
 use std::collections::{HashMap, VecDeque};
 use std::time::{Duration, Instant};
-use tracing::{debug, warn, error};
+use tracing::{debug, error, warn};
 
 /// FEC matrix decoder for SMPTE 2022-1
 pub struct FecMatrixDecoder {
@@ -145,8 +145,8 @@ pub struct FecStats {
 /// - 30ms timeout to prevent indefinite waiting
 struct MatrixWindow {
     /// Matrix dimensions
-    l: usize,  // rows
-    d: usize,  // columns
+    l: usize, // rows
+    d: usize, // columns
     /// Window timeout (30ms as per documentation)
     window_timeout_ms: u64,
     /// Media packet buffer: seq_num -> (data, arrival_time)
@@ -215,7 +215,11 @@ impl MatrixWindow {
 
         if is_new {
             self.media_order.push_back(seq_num);
-            Self::evict_oldest(&mut self.media_buffer, &mut self.media_order, self.media_capacity);
+            Self::evict_oldest(
+                &mut self.media_buffer,
+                &mut self.media_order,
+                self.media_capacity,
+            );
         }
 
         // Check if we can recover any packets now
@@ -246,18 +250,18 @@ impl MatrixWindow {
 
         if is_new {
             self.row_fec_order.push_back(sn);
-            Self::evict_oldest(&mut self.row_fec_buffer, &mut self.row_fec_order, self.row_fec_capacity);
+            Self::evict_oldest(
+                &mut self.row_fec_buffer,
+                &mut self.row_fec_order,
+                self.row_fec_capacity,
+            );
         }
     }
 
     /// Drop oldest entries (FIFO) until `buf` holds at most `capacity`.
     /// Guards against unbounded growth; the recovery logic itself is
     /// unchanged — only entries past the window budget are discarded.
-    fn evict_oldest<T>(
-        buf: &mut HashMap<u16, T>,
-        order: &mut VecDeque<u16>,
-        capacity: usize,
-    ) {
+    fn evict_oldest<T>(buf: &mut HashMap<u16, T>, order: &mut VecDeque<u16>, capacity: usize) {
         while buf.len() > capacity {
             match order.pop_front() {
                 Some(oldest) => {

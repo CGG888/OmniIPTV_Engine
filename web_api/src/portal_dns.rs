@@ -264,7 +264,10 @@ fn parse_response(buf: &[u8], id: u16) -> io::Result<Vec<SocketAddr>> {
     }
     let flags = u16_at(buf, 2).unwrap_or(0);
     if flags & 0x8000 == 0 {
-        return Err(io::Error::new(io::ErrorKind::InvalidData, "DNS 应答未置 QR 位"));
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "DNS 应答未置 QR 位",
+        ));
     }
     if flags & 0x0200 != 0 {
         return Err(io::Error::new(
@@ -405,10 +408,7 @@ mod tests {
             parse_server("202.96.128.166").unwrap().to_string(),
             "202.96.128.166:53"
         );
-        assert_eq!(
-            parse_server("202.96.128.166:5353").unwrap().port(),
-            5353
-        );
+        assert_eq!(parse_server("202.96.128.166:5353").unwrap().port(), 5353);
         assert!(parse_server("dns.example.com").is_err());
         assert!(parse_server("  ").is_err());
     }
