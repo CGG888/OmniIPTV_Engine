@@ -1,0 +1,4 @@
+User-agent: *
+Allow: /
+
+Sitemap: https://cgg888.github.io/OmniIPTV_Engine/sitemap.xml

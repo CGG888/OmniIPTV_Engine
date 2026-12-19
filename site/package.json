@@ -1,0 +1,11 @@
+{
+  "name": "omniiptv-engine-website",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Dependency-free static website for OmniIPTV Engine",
+  "type": "module",
+  "scripts": {
+    "test": "node --test tests/core.test.mjs",
+    "check": "node --check assets/core.js && node --check assets/app.js && node --check assets/toolkit.js"
+  }
+}

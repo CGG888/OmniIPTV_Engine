@@ -16,6 +16,7 @@
 </p>
 
 <p align="center">
+  <a href="https://cgg888.github.io/OmniIPTV_Engine/">官网与部署指南</a> ·
   <a href="tasks/docs/使用参考.md">使用参考</a> ·
   <a href="tasks/docs/开发参考.md">开发参考</a> ·
   <a href="CHANGELOG.md">更新日志</a> ·
@@ -146,4 +147,4 @@ systemctl daemon-reload && systemctl enable --now omniiptv-engine
 
 ---
 
-> 最后更新：2026-12-13 00:45
+> 最后更新：2026-12-20 02:25

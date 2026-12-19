@@ -1,0 +1,250 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="theme-color" content="#080b1a">
+  <title>部署指南 — OmniIPTV Engine</title>
+  <meta name="description" content="从安装、双网卡配置到播放与排查：OmniIPTV Engine 部署指南，说明组播转 HTTP、FCC 单播切组播、回看与 OpenWrt 集成。">
+  <meta property="og:type" content="article">
+  <meta property="og:title" content="部署指南 — OmniIPTV Engine">
+  <meta property="og:description" content="从网关到屏幕，四步接通。附能力边界与常见问题。">
+  <meta property="og:url" content="https://cgg888.github.io/OmniIPTV_Engine/guide.html">
+  <meta property="og:image" content="https://cgg888.github.io/OmniIPTV_Engine/assets/icon.png">
+  <meta name="twitter:card" content="summary">
+  <link rel="canonical" href="https://cgg888.github.io/OmniIPTV_Engine/guide.html">
+  <link rel="icon" href="./assets/favicon.ico" sizes="any">
+  <link rel="icon" href="./assets/icon.png" type="image/png">
+  <link rel="stylesheet" href="./assets/site.css">
+  <script type="module" src="./assets/app.js"></script>
+</head>
+<body id="top">
+  <a class="skip-link" href="#main">跳到主要内容</a>
+  <header class="site-header" data-header>
+    <div class="nav-shell">
+      <a class="brand" href="./index.html" aria-label="OmniIPTV Engine 首页">
+        <img src="./assets/logo-icon.svg" width="38" height="38" alt="">
+        <span class="brand-copy"><span class="brand-name">Omni<em>IPTV</em></span><span class="brand-sub">ENGINE</span></span>
+      </a>
+      <nav class="site-nav" id="mobile-nav" aria-label="主导航">
+        <a href="./index.html">总览</a>
+        <a href="./index.html#signal">信号链路</a>
+        <a href="./index.html#capabilities">能力图谱</a>
+        <a href="./toolkit.html">运维工具箱</a>
+        <a href="./guide.html" aria-current="page">部署指南</a>
+      </nav>
+      <div class="nav-actions">
+        <a class="nav-github" href="https://github.com/CGG888/OmniIPTV_Engine" target="_blank" rel="noopener noreferrer" aria-label="在 GitHub 查看 OmniIPTV Engine">
+          <svg class="icon" aria-hidden="true"><use href="./assets/icons.svg#i-github"></use></svg><span>GitHub</span>
+        </a>
+        <button class="nav-toggle" type="button" data-nav-toggle aria-expanded="false" aria-controls="mobile-nav" aria-label="打开导航菜单">
+          <svg class="icon when-closed" aria-hidden="true"><use href="./assets/icons.svg#i-menu"></use></svg>
+          <svg class="icon when-open" aria-hidden="true"><use href="./assets/icons.svg#i-close"></use></svg>
+        </button>
+      </div>
+    </div>
+  </header>
+
+  <main id="main">
+    <section class="page-hero">
+      <div class="wrap">
+        <nav class="crumbs" aria-label="面包屑"><a href="./index.html">首页</a><span aria-hidden="true">/</span><span>部署指南</span></nav>
+        <span class="eyebrow">FIELD MANUAL · 部署手册</span>
+        <h1>从网关到屏幕，<span class="gradient-text">四步接通。</span></h1>
+        <p>先把引擎装进网络，再把信号交给播放器。这一页只讲已经接线的能力，也会诚实标出还不能用的部分。</p>
+        <div class="guide-meta">
+          <span><svg class="icon" aria-hidden="true"><use href="./assets/icons.svg#i-package"></use></svg>当前稳定版 <b data-latest-version>0.1.8</b></span>
+          <span><svg class="icon" aria-hidden="true"><use href="./assets/icons.svg#i-shield"></use></svg>GPLv2 · 开源</span>
+          <span><svg class="icon" aria-hidden="true"><use href="./assets/icons.svg#i-broadcast"></use></svg>OpenWrt / Linux</span>
+        </div>
+      </div>
+    </section>
+
+    <div class="wrap guide-layout">
+      <aside class="guide-aside">
+        <nav class="guide-toc" aria-label="本页目录">
+          <p>本页目录</p>
+          <a href="#before"><span>先确认三个前提</span></a>
+          <a href="#install"><span>安装与升级</span></a>
+          <a href="#configure"><span>配置网络接口</span></a>
+          <a href="#play"><span>打开播放地址</span></a>
+          <a href="#admin"><span>控制台与观测</span></a>
+          <a href="#boundaries"><span>能力边界</span></a>
+          <a href="#faq"><span>常见问题</span></a>
+        </nav>
+        <a class="aside-card" href="./toolkit.html">
+          <span class="aside-card-icon"><svg class="icon" aria-hidden="true"><use href="./assets/icons.svg#i-terminal"></use></svg></span>
+          <b>不想手拼地址？</b>
+          <small>用运维工具箱生成播放 URL 和安装命令。</small>
+          <span class="aside-card-link">打开工具箱 <svg class="icon" aria-hidden="true"><use href="./assets/icons.svg#i-arrow"></use></svg></span>
+        </a>
+      </aside>
+
+      <article class="guide-main">
+        <section class="guide-section" id="before">
+          <h2>先确认：谁在网络里，谁在屏幕前</h2>
+          <p>OmniIPTV Engine 不是直播源，也不提供订阅内容。它是一台放在局域网里的<strong>信号翻译网关</strong>：站在机顶盒的位置，接住运营商网络里的组播、单播与回看流，再转换成播放器能直接打开的 HTTP 流。开始之前，先确认三件事：</p>
+          <div class="prereq-grid">
+            <div><span>01</span><b>可用的运营商线路</b><p>能正常访问 IPTV 组播/单播的宽带或专线，以及已经开通的频道权限。</p></div>
+            <div><span>02</span><b>一台常开的 Linux 主机</b><p>OpenWrt 路由器或 Linux 盒子；至少有一张能收到组播的网卡，单臂或双臂均可按环境配置。</p></div>
+            <div><span>03</span><b>同网段的播放终端</b><p>电视、手机、VLC 或影视壳，只要支持 HTTP 播放或订阅 M3U，不必安装客户端。</p></div>
+          </div>
+          <div class="callout callout--amber">
+            <svg class="icon" aria-hidden="true"><use href="./assets/icons.svg#i-shield"></use></svg>
+            <div><b>合法信号，本地处理。</b><p>项目不托管任何直播源、订阅列表或运营商凭据。需要自行拥有合法的 IPTV 账号与网络接入，并遵守当地法律与运营商服务条款。</p></div>
+          </div>
+        </section>
+
+        <section class="guide-section" id="install">
+          <h2>安装：推荐交互脚本</h2>
+          <p>在目标网关的终端执行。安装器会检查设备的包管理器与 CPU 架构，按提示选择；脚本会自动下载对应版本、校验 SHA-256，并安装引擎与 LuCI 界面。</p>
+          <div class="terminal-copy terminal-copy--guide">
+            <div class="terminal-head"><span class="window-dots" aria-hidden="true"><i></i><i></i><i></i></span><span class="terminal-title">OpenWrt · 交互安装</span><button class="copy-button" type="button" data-copy-target="guide-install-interactive" aria-label="复制交互安装命令"><svg class="icon" aria-hidden="true"><use href="./assets/icons.svg#i-copy"></use></svg><span data-copy-label>复制</span></button></div>
+            <div class="terminal-body"><code id="guide-install-interactive">uclient-fetch -q -O - https://raw.githubusercontent.com/CGG888/OmniIPTV_Engine/refs/heads/main/packaging/openwrt/install.sh | sh</code></div>
+          </div>
+          <h3>非交互安装或升级</h3>
+          <p>已经知道版本与下载通道时，可以固定参数一次完成。下面以 <code>ghfast</code> 为例；需要最新版时去掉 <code>-v</code> 后的版本值即可。</p>
+          <div class="terminal-copy terminal-copy--guide">
+            <div class="terminal-head"><span class="window-dots" aria-hidden="true"><i></i><i></i><i></i></span><span class="terminal-title">OpenWrt · 非交互升级</span><button class="copy-button" type="button" data-copy-target="guide-install-direct" aria-label="复制非交互安装命令"><svg class="icon" aria-hidden="true"><use href="./assets/icons.svg#i-copy"></use></svg><span data-copy-label>复制</span></button></div>
+            <div class="terminal-body"><code id="guide-install-direct">uclient-fetch -q -O /tmp/omniiptv-install.sh https://raw.githubusercontent.com/CGG888/OmniIPTV_Engine/refs/heads/main/packaging/openwrt/install.sh &amp;&amp; sh /tmp/omniiptv-install.sh -y -m ghfast -v <span data-latest-version>0.1.8</span></code></div>
+          </div>
+          <p>支持 <code>direct</code>、<code>ghproxy</code>、<code>ghfast</code> 等下载通道；也可以到 <a href="https://github.com/CGG888/OmniIPTV_Engine/releases/latest" target="_blank" rel="noopener noreferrer">Releases <svg class="icon" aria-hidden="true"><use href="./assets/icons.svg#i-external"></use></svg></a> 手动下载 <code>tar.gz</code>、<code>.ipk</code> 或 <code>.apk</code>。运行环境与可用架构以发布说明为准。</p>
+          <div class="callout callout--violet">
+            <svg class="icon" aria-hidden="true"><use href="./assets/icons.svg#i-spark"></use></svg>
+            <div><b>从 0.1.6 / 0.1.7 升级？请用脚本或手动更新。</b><p>旧版 LuCI 的“检查更新”在大包体上会触发 XHR 超时，下载可能只留下半截文件。这是已修复的旧版前端问题：0.1.8 改为后台执行并轮询进度，也可以通过脚本一步升级到当前稳定版。</p></div>
+          </div>
+          <p class="guide-small">安装脚本会读取目标版本、选择对应包并校验哈希；升级前建议先备份配置。需要按版本、通道生成命令，可到<a href="./toolkit.html#installer">运维工具箱</a>。</p>
+        </section>
+
+        <section class="guide-section" id="configure">
+          <h2>配置：把三张网卡的角色分清</h2>
+          <p>典型 IPTV 家庭里有两张网卡：一张连接路由器和局域网，另一张接入运营商 IPTV 口（常见为桥接或独立 ONU LAN）。在 OpenWrt 中先确认 WAN 口 tag 与 IPTV 口 tag，再在 <code>/etc/omniiptv/config.toml</code> 配置监听、组播接收与单播回看出口。</p>
+          <pre class="snippet" aria-label="配置片段示意"><code><span class="comment"># /etc/omniiptv/config.toml · 关键字段示意，不是完整配置</span>
+<span class="key">[server]</span>
+<span class="key">port</span> = <span class="val">8080</span>
+
+<span class="key">[network]</span>
+<span class="comment"># 接收运营商组播的接口（上联/IPTV 口）</span>
+<span class="key">multicast_interface</span> = <span class="val">"eth2"</span>
+<span class="comment"># 回看、时移等单播流的出口</span>
+<span class="key">unicast_interface</span> = <span class="val">"eth3"</span>
+<span class="comment"># FCC 单播快速起播的接口</span>
+<span class="key">fcc_interface</span> = <span class="val">"eth2"</span></code></pre>
+          <p>字段名与分网段示例来自仓库的 <a href="https://github.com/CGG888/OmniIPTV_Engine/blob/main/config.toml.example" target="_blank" rel="noopener noreferrer">config.toml.example <svg class="icon" aria-hidden="true"><use href="./assets/icons.svg#i-external"></use></svg></a>。实际接口名可能是 <code>eth0.2</code>、<code>br-lan</code> 等，以设备为准；单网卡环境可先使用同一接口，但回看与组播争用同一出口时更易丢包。</p>
+          <div class="callout callout--aqua">
+            <svg class="icon" aria-hidden="true"><use href="./assets/icons.svg#i-terminal"></use></svg>
+            <div><b>改完文件要重启进程。</b><p>配置文件不会自动热加载：<code>/etc/init.d/omniiptv-engine restart</code> 后再检查日志。控制台中的网络热参数按其保存提示生效；不要用“保存并应用”去期待手改 config.toml 自动生效。</p></div>
+          </div>
+          <p>启动后检查服务状态与日志目录 <code>/var/log/omniiptv</code>。如果访问不到播放地址，先确认引擎已启动、端口未被防火墙拦截，再确认播放器与网关在同一可达网段。</p>
+        </section>
+
+        <section class="guide-section" id="play">
+          <h2>播放：一个端口，多种入口</h2>
+          <p>引擎启动后，默认 HTTP 服务监听 <code>8080</code>。所有地址都以 <code>http://&lt;网关IP&gt;:&lt;端口&gt;</code> 开头；把下面示例里的网关换成本机实际地址即可。</p>
+          <div class="endpoint-grid">
+            <div class="endpoint-card"><span class="endpoint-tag">订阅 · 最常用</span><code>/iptv.m3u</code><b>播放列表</b><p>把这个地址填进支持 M3U 的电视、手机或影视壳，作为 IPTV 订阅源；频道由网关侧的播放列表提供。</p></div>
+            <div class="endpoint-card"><span class="endpoint-tag">配置同步</span><code>/iptv.json</code><b>JSON 频道源</b><p>适合支持 JSON 源或自定义订阅的应用；按网关输出格式导入。</p></div>
+            <div class="endpoint-card"><span class="endpoint-tag">EPG</span><code>/epg.xml</code><b>XMLTV 节目单</b><p>把同一网关的节目单地址填进播放器的 EPG 设置，与 M3U 配套使用。</p></div>
+            <div class="endpoint-card"><span class="endpoint-tag">单条直播</span><code>/rtp/239.1.2.3:5146</code><b>组播 → HTTP</b><p><code>/rtp/</code>、<code>/udp/</code>、<code>/live/</code> 是同一转码路径的别名；把示例地址替换为实际组播地址与端口。</p></div>
+            <div class="endpoint-card"><span class="endpoint-tag">FCC 快速起播</span><code>/rtp/239.1.2.3:5146?fcc=192.0.2.10:8027</code><b>先单播，再切组播</b><p>FCC 参数只对已支持的运营商制式有效；不支持 FCC 的线路请使用不带 <code>?fcc=</code> 的普通地址。</p></div>
+            <div class="endpoint-card"><span class="endpoint-tag">回看 / 时移</span><code>/rtsp/… · /http/… · /rtp/…</code><b>单播代理</b><p>回看走单播出口；<code>seek</code> 侧的时间参数已接线，适用于单播与回看流。</p></div>
+          </div>
+          <p>组播地址是运营商内部分配的，不同地区、不同账号不同；本页示例仅用于展示 URL 形态，不是可用频道。VLC 可以直接打开播放地址；电视、手机与影视壳通常导入 M3U 订阅，或在“添加直播源”里粘贴地址。</p>
+          <div class="callout callout--violet">
+            <svg class="icon" aria-hidden="true"><use href="./assets/icons.svg#i-bolt"></use></svg>
+            <div><b>FCC 是什么，不是什么？</b><p>已支持的是<strong>电信制式 FCC</strong>：先接收单播快速起播，同时预热组播，待信号连续且时钟对齐后切换。0.1.7 起会先观察稳定窗口，再在健康前置条件满足时切换。</p></div>
+          </div>
+          <p>不想手动拼地址？到<a href="./toolkit.html#gateway">运维工具箱</a>输入一次网关地址，就能复制控制台、状态页、播放列表与直接播放地址。工具箱全部在你浏览器里计算，不会替你请求网关。</p>
+        </section>
+
+        <section class="guide-section" id="admin">
+          <h2>控制台与观测：先看状态，再改参数</h2>
+          <p>引擎自带两个独立的 Web 页面：<code>/console</code> 用于配置频道源、网络、日志与更新；<code>/status</code> 用于查看运行状态与各频道输出。它们与播放服务复用同一个端口。</p>
+          <div class="endpoint-grid endpoint-grid--compact">
+            <div class="endpoint-card"><code>/console</code><b>控制台</b><p>配置与日常管理入口。</p></div>
+            <div class="endpoint-card"><code>/status</code><b>状态页</b><p>实时频道、延迟与健康度。</p></div>
+            <div class="endpoint-card"><code>/api/health</code><b>健康检查</b><p>适合脚本或监控探活。</p></div>
+            <div class="endpoint-card"><code>/api/metrics</code><b>运行指标</b><p>用于排障与趋势观察。</p></div>
+          </div>
+          <p>控制台支持 <code>off</code>、<code>write</code>、<code>all</code> 三档鉴权（示例配置默认为 <code>off</code>，内网也建议切到 <code>all</code>）。令牌保存在本机，不需要也不应该写进公开网页。为降低暴露面，不要把控制台或管理 API 直接映射到公网；需要远程访问时请走可信内网、VPN 或反向代理，并限制来源。</p>
+        </section>
+
+        <section class="guide-section" id="boundaries">
+          <h2>能力边界：哪些今天能用，哪些还没接线</h2>
+          <p>项目把“有库代码”和“已经接入数据通路”分开记录。下表是使用前最值得知道的边界；判断一个功能是否可用，以这一条为准，而不是以配置项是否存在为准。</p>
+          <div class="table-wrap">
+            <table class="capability-table">
+              <thead><tr><th scope="col">能力</th><th scope="col">状态</th><th scope="col">说明</th></tr></thead>
+              <tbody>
+                <tr><td>组播转 HTTP</td><td><span class="state state--ok">已接线</span></td><td>rtp/udp 接收，splice 零拷贝发送，/rtp /udp /live 别名。</td></tr>
+                <tr><td>单播与回看代理</td><td><span class="state state--ok">已接线</span></td><td>HTTP、RTSP 单播流；seek 侧时间参数参与请求重写。</td></tr>
+                <tr><td>FCC 单播快启与切组播</td><td><span class="state state--ok">已接线</span></td><td>支持电信制式（含中兴）。0.1.7 起带预读对齐、缺包修复、PES/时钟连续性处理与健康观察窗口。</td></tr>
+                <tr><td>EDS 频道自动抓取</td><td><span class="state state--ok">已接线</span></td><td>仅适用于部署了 EDS 接口的运营商，通过登录获取频道清单。</td></tr>
+                <tr><td>M3U / JSON / EPG / 台标</td><td><span class="state state--ok">已接线</span></td><td>提供订阅、节目单与台标资源；EPG 深度能力见下方说明。</td></tr>
+                <tr><td>控制台、状态页、指标</td><td><span class="state state--ok">已接线</span></td><td>编译期内嵌页面，管理鉴权与基础排障可用。</td></tr>
+                <tr><td>OpenWrt LuCI 集成</td><td><span class="state state--ok">已接线</span></td><td>0.1.8 支持后台升级与进度回传；升级旧版推荐走脚本或手动安装。</td></tr>
+                <tr><td>华为制式 FCC</td><td><span class="state state--partial">未接入</span></td><td>协议适配尚未接入数据通路；不要把它当成可用能力。</td></tr>
+                <tr><td>时移三模 Router</td><td><span class="state state--partial">未接入</span></td><td><code>default_mode</code>、<code>local_rolling</code>、<code>http_template</code> 仍为库实现；seek 参数已接线不等于三模 Router 可用。</td></tr>
+                <tr><td>QoS FEC / Jitter</td><td><span class="state state--partial">未接入</span></td><td><code>qos_engine</code> 为库实现，尚未进入数据转发路径。</td></tr>
+                <tr><td>部分高级调参项</td><td><span class="state state--muted">仅解析</span></td><td><code>[splice]</code>、部分 <code>[logging]</code>、IGMP 版本/加入间隔/自动回退、部分 <code>[server.security]</code> 限流项未全部接线；以仓库配置对照文档为准。</td></tr>
+              </tbody>
+            </table>
+          </div>
+          <div class="callout callout--amber">
+            <svg class="icon" aria-hidden="true"><use href="./assets/icons.svg#i-book"></use></svg>
+            <div><b>FCC 稳定不是所有网络都成立的承诺。</b><p>快速起播、切播是否顺滑，取决于运营商 FCC 服务、上行可用带宽和组播质量。0.1.7 的修复减少了切换时的缺口与花屏，不代表任何网络、任何频道都不会丢包。遇到问题时先看引擎日志与状态，而不是反复换播放器。</p></div>
+          </div>
+        </section>
+
+        <section class="guide-section" id="faq">
+          <h2>常见问题</h2>
+          <div class="faq-list">
+            <details open><summary>为什么从旧版 LuCI 点升级会 XHR timeout？<svg class="icon" aria-hidden="true"><use href="./assets/icons.svg#i-arrow"></use></svg></summary><div class="faq-answer"><p>旧版（0.1.6 及 0.1.7 的 LuCI 壳）在前端用单个 XHR 等待整个下载与大包体安装过程，遇到网关 <code>uhttpd</code> 的请求超时便中断，后台可能只留下半截下载文件。升级到 OmniIPTV Engine 0.1.8 后，升级请求只负责启动后台任务，随后轮询进度，避免再被前端超时打断。已经卡在旧版的，请用本文的安装脚本，或在 LuCI 手动上传新版包。</p></div></details>
+            <details><summary>0.1.6 或 0.1.7 的配置升级会丢吗？<svg class="icon" aria-hidden="true"><use href="./assets/icons.svg#i-arrow"></use></svg></summary><div class="faq-answer"><p>正常升级只替换程序与 LuCI 资源，不改写你的配置、播放列表与数据；升级前仍建议备份 <code>/etc/omniiptv/config.toml</code> 与频道数据。如果失败过多次，先检查磁盘和残留文件再重试。</p></div></details>
+            <details><summary>FCC 不稳定，能不能只延长单播观察时间？<svg class="icon" aria-hidden="true"><use href="./assets/icons.svg#i-arrow"></use></svg></summary><div class="faq-answer"><p>延长健康观察只对“单播确实持续供流、组播也已健康预热”的情况有意义。如果 FCC 单播本身很快停止或降速，盲目等得更久只会延迟切播。0.1.7 的实现把健康检查、组播时钟对齐与切播安全点结合；是否成功以日志中的交接记录与客户端播放结果为准。</p></div></details>
+            <details><summary>为什么填了播放地址却打不开？<svg class="icon" aria-hidden="true"><use href="./assets/icons.svg#i-arrow"></use></svg></summary><div class="faq-answer"><p>按顺序排查：① 网关服务是否运行、端口是否可达；② 播放器与网关是否在同一局域网；③ 频道地址是运营商实际可用的组播/单播地址；④ 接口名是否填写正确；⑤ 查看日志是否在入流阶段就失败。先用一条普通的 <code>/rtp/…</code> 地址排除 FCC 与播放器编码问题。</p></div></details>
+            <details><summary>能部署到公网给所有人用吗？<svg class="icon" aria-hidden="true"><use href="./assets/icons.svg#i-arrow"></use></svg></summary><div class="faq-answer"><p>不建议。OmniIPTV Engine 面向家庭与小型内网，默认没有为公网暴露加固，也不提供云端托管。远程访问应使用 VPN 等可信通道；播放源合规与运营商账号安全由部署者负责。</p></div></details>
+          </div>
+        </section>
+
+        <div class="guide-next">
+          <div><span class="eyebrow">READY TO TUNE</span><h2>下一步，把地址拼好。</h2><p>用工具箱生成网关快捷入口、带 FCC 的播放地址与适合你的 OpenWrt 安装命令。</p></div>
+          <a class="btn btn--primary" href="./toolkit.html">打开运维工具箱 <svg class="icon" aria-hidden="true"><use href="./assets/icons.svg#i-arrow"></use></svg></a>
+        </div>
+      </article>
+    </div>
+  </main>
+
+  <footer class="site-footer">
+    <div class="wrap">
+      <div class="footer-grid">
+        <div>
+          <a class="brand footer-brand" href="./index.html" aria-label="返回 OmniIPTV Engine 首页">
+            <img src="./assets/logo-icon.svg" width="38" height="38" alt=""><span class="brand-copy"><span class="brand-name">Omni<em>IPTV</em></span><span class="brand-sub">ENGINE</span></span>
+          </a>
+          <p class="footer-about">把运营商 IPTV 的组播和单播，变成任何播放器都能直接打开的 HTTP 流。本站是项目官网，不托管任何直播源、订阅列表或运营商凭据。</p>
+        </div>
+        <div class="footer-col">
+          <h3>Explore</h3>
+          <ul class="footer-links">
+            <li><a href="./index.html#signal">信号链路演示</a></li>
+            <li><a href="./toolkit.html">运维工具箱</a></li>
+            <li><a href="./guide.html">部署指南</a></li>
+            <li><a href="#boundaries">能力边界</a></li>
+          </ul>
+        </div>
+        <div class="footer-col">
+          <h3>Project</h3>
+          <ul class="footer-links">
+            <li><a href="https://github.com/CGG888/OmniIPTV_Engine" target="_blank" rel="noopener noreferrer">GitHub 源码</a></li>
+            <li><a href="https://github.com/CGG888/OmniIPTV_Engine/releases" target="_blank" rel="noopener noreferrer">全部版本与校验和</a></li>
+            <li><a href="https://github.com/CGG888/OmniIPTV_Engine/blob/main/tasks/docs/使用参考.md" target="_blank" rel="noopener noreferrer">使用参考</a></li>
+            <li><a href="https://github.com/CGG888/OmniIPTV_Engine/blob/main/LICENSE" target="_blank" rel="noopener noreferrer">GPLv2 许可证</a></li>
+          </ul>
+        </div>
+      </div>
+      <div class="footer-bottom"><span>© <span data-year>2026</span> OmniIPTV Engine · GPLv2</span><span>BUILT FOR THE EDGE · SERVED FROM GITHUB PAGES</span></div>
+    </div>
+  </footer>
+</body>
+</html>
