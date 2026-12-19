@@ -4926,4 +4926,21 @@ P2 = 包管理器产物（.ipk 已有，补 .apk）+ 一键安装脚本；P3 = r
 2026-12-20 01:34：清单 4 完成。在 #1 评论 7871575957、#2 评论 7871576540 说明正式版本、发版核验和旧 0.1.6 资产限制，均按 `completed` 关闭；两 issue 此前均 open 且只有旧评论。文档与台账随本次文档提交同步，无需重建或移动公开 tag。
 2026-12-20 01:36：验证记录由文档提交 `cbdc194` 推送至 `github/main`，远端与本地同步，工作树干净。
 
-> 最后更新：2026-12-20 01:36
+# 修复 LuCI 一键升级 XHR request timed out（2026-12-20）
+
+## 背景
+
+本地路由器 iStoreOS 192.168.88.254 在 LuCI 服务 → OmniIPTV → 升级点击安装后报 `XHR request timed out`。
+现场发现 rpcd `-t 30`，旧 `omniiptvctl upgrade` 在单次同步 fs.exec 内下载数 MB，请求超时后 curl 与父 ctl 已退出但升级子流程仍存活。
+
+## 任务清单
+- [x] 1. [diagnose]：只读检查路由器与源码，确认超时点、残留进程与同步阻塞根因。
+- [x] 2. [fix]：升级改为立即返回的后台 worker + 可轮询状态文件，LuCI 显示各阶段/下载量并处理派发 XHR 假超时；清理含令牌临时配置。
+- [x] 3. [verify]：真机走真实 0.1.7 升级验证快速派发、进度、校验、安装、重启；失败路径/并发防护与单元测试，更新版本与文档。
+- [ ] 4. [release]：本地门禁/CI 通过，提交推送 main，发布 0.1.8 并核对资产与说明。
+
+## Review
+2026-12-20 01:43：现场 01:37 抓到旧版 curl PID 1631 已无父进程，仍以约十几 KB/s 下载 `/tmp/omniiptv-upgrade.tar.gz`；rpcd 30 秒，LuCI fs.exec 同步等待故界面超时。已手动终止孤儿下载（未安装）。候选 ctl/overview 已备份并铺到路由器；01:41 派发真实升级耗时 <1s，返回 started=1，2 秒后 worker 存活且 bytes 增长，重复点击返回 started=0/busy=1。WSL 工作区测试与版本/文档校验进行中。
+2026-12-20 01:46：清单 1–3 完成。真机 01:41 派发的真实升级在 01:44:59 到达 `done`，引擎重启为 `0.1.7`（running、enabled）；期间页面轮询看到下载字节持续增长，重复点击被 busy 拒绝。隔离 TMPDIR 验证非 HTTPS 立即拒绝、下载失败进入 `failed` 且不留锁/包/令牌配置；生产状态保持 `done`。`sh -n`、`node --check`、`git diff --check` 通过；WSL `cargo metadata --locked --no-deps` 六个包均 `0.1.8`，`cargo test --workspace --locked` 六组 324 项通过、0 失败。开始提交、推送与发布。
+
+> 最后更新：2026-12-20 01:46

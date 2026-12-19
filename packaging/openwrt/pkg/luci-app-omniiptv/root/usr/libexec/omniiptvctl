@@ -10,6 +10,10 @@ CONF=/etc/omniiptv/config.toml
 INIT=/etc/init.d/omniiptv-engine
 PROG=/usr/local/bin/omniiptv-engine
 TMPDIR=${TMPDIR:-/tmp}
+UPGRADE_STATE="$TMPDIR/omniiptv-upgrade.state"
+UPGRADE_LOCK="$TMPDIR/omniiptv-upgrade.lock"
+UPGRADE_PKG="$TMPDIR/omniiptv-upgrade.tar.gz"
+UPGRADE_HTTP="$TMPDIR/omniiptv-http.cfg"
 
 # ---------------------------------------------------------------------------
 # config access (read-only here; writes go through the engine's own migration)
@@ -119,7 +123,7 @@ http_get() { # http_get <url> <out> [<accept>]
 	_url=$1
 	_out=$2
 	_accept=${3:-}
-	_cfg="$TMPDIR/omniiptv-http.cfg"
+	_cfg="$UPGRADE_HTTP"
 	: > "$_cfg"
 	TOKEN=$(release_token)
 	if [ -n "$TOKEN" ]; then
@@ -129,18 +133,27 @@ http_get() { # http_get <url> <out> [<accept>]
 		printf 'header = "Accept: %s"\n' "$_accept" >> "$_cfg"
 	fi
 	chmod 600 "$_cfg" 2>/dev/null || true
+	_rc=0
 	if command -v curl >/dev/null 2>&1; then
 		# HTTP/2 resets (curl 92 PROTOCOL_ERROR) are common on the routers we
 		# target; HTTP/1.1 plus retries gets the asset through a flaky link.
 		curl -fsSL --http1.1 --connect-timeout 10 --retry 3 --retry-delay 2 \
-			--retry-all-errors -K "$_cfg" "$_url" -o "$_out"
+			--retry-all-errors -K "$_cfg" "$_url" -o "$_out" || _rc=$?
 	elif command -v wget >/dev/null 2>&1; then
-		[ -z "$TOKEN" ] || { echo "error=private repo needs curl (wget cannot carry the token)" >&2; return 1; }
-		wget -q -O "$_out" "$_url"
+		if [ -n "$TOKEN" ]; then
+			echo "error=private repo needs curl (wget cannot carry the token)" >&2
+			_rc=1
+		else
+			wget -q -O "$_out" "$_url" || _rc=$?
+		fi
 	else
 		echo "error=neither curl nor wget is installed" >&2
-		return 1
+		_rc=1
 	fi
+	# The header file carries the PAT. Never leave it behind after a request,
+	# including a failed or interrupted download.
+	rm -f "$_cfg"
+	return "$_rc"
 }
 
 # Asset names come from release.yml: <product>-<version>-<label>.tar.gz.
@@ -232,12 +245,50 @@ cmd_upgrade_check() {
 	[ -n "$sha" ] || echo "warn=this release carries no digest; the download cannot be verified"
 }
 
-# cmd_upgrade <tarball-url> <sha256|"">
-cmd_upgrade() {
+# ---------------------------------------------------------------------------
+# LuCI's fs.exec is a synchronous rpcd call with a short request timeout. A
+# release tarball is several MB and a flaky CDN can take minutes, so upgrade
+# is a detached worker plus a tiny, pollable state file. The dispatch request
+# only records the initial state and starts that worker; it never waits on the
+# network. Only rpcd's timeout is relevant here, not the HTTP request speed.
+# ---------------------------------------------------------------------------
+
+upgrade_state_write() {
+	_up_tmp="$UPGRADE_STATE.new"
+	printf '%s\n' "$@" > "$_up_tmp" 2>/dev/null || true
+	chmod 600 "$_up_tmp" 2>/dev/null || true
+	mv -f "$_up_tmp" "$UPGRADE_STATE" 2>/dev/null || true
+}
+
+upgrade_active() {
+	[ -d "$UPGRADE_LOCK" ] || return 1
+	_up_pid=$(cat "$UPGRADE_LOCK/pid" 2>/dev/null || true)
+	[ -n "$_up_pid" ] && kill -0 "$_up_pid" 2>/dev/null
+}
+
+upgrade_cleanup() {
+	_up_rc=$?
+	rm -rf "$UPGRADE_LOCK" "$UPGRADE_PKG" "$UPGRADE_HTTP"
+	[ -z "${_up_dir:-}" ] || rm -rf "$_up_dir"
+	if [ "$_up_rc" -ne 0 ] && ! grep -q '^state=failed$' "$UPGRADE_STATE" 2>/dev/null; then
+		upgrade_state_write state=failed "error=upgrade worker interrupted (code $_up_rc)"
+	fi
+}
+
+upgrade_fail() {
+	upgrade_state_write state=failed "error=$1"
+	exit 1
+}
+
+cmd_upgrade_worker() {
 	url=$1
 	want=$2
-	[ -n "$url" ] || { echo "error=no download url"; return 1; }
-	pkg="$TMPDIR/omniiptv-upgrade.tar.gz"
+	echo $$ > "$UPGRADE_LOCK/pid"
+	trap upgrade_cleanup EXIT
+	trap 'exit 130' INT
+	trap 'exit 143' TERM
+	trap 'exit 129' HUP
+	upgrade_state_write state=downloading error=
 	ok=0
 	for ch in $GH_CHANNELS; do
 		prefix=$(channel_prefix "$ch")
@@ -253,50 +304,93 @@ cmd_upgrade() {
 			accept=""
 			;;
 		esac
-		if http_get "$u" "$pkg" "$accept"; then
+		[ -z "$prefix" ] || upgrade_state_write state=downloading "channel=$prefix" error=
+		if http_get "$u" "$UPGRADE_PKG" "$accept"; then
 			ok=1
 			break
 		fi
-		echo "note=mirror failed: ${prefix:-direct}"
 	done
-	[ "$ok" = 1 ] || { rm -f "$pkg"; echo "error=download failed: $url"; return 1; }
+	[ "$ok" = 1 ] || upgrade_fail "download failed: $url"
+	upgrade_state_write state=verifying error=
 	if [ -n "$want" ]; then
-		got=$(sha256sum "$pkg" | awk '{print $1}')
-		[ "$got" = "$want" ] || { rm -f "$pkg"; echo "error=sha256 mismatch (got $got)"; return 1; }
-		echo "sha256=ok"
+		got=$(sha256sum "$UPGRADE_PKG" | awk '{print $1}')
+		[ "$got" = "$want" ] || upgrade_fail "sha256 mismatch (got $got)"
 	fi
-	dir="$TMPDIR/omniiptv-upgrade.$$"
-	mkdir -p "$dir"
-	tar -xzf "$pkg" -C "$dir" || { rm -rf "$dir"; echo "error=tarball is not a valid archive"; return 1; }
+	_up_dir="$TMPDIR/omniiptv-upgrade.$$"
+	mkdir -p "$_up_dir" || upgrade_fail "cannot create extraction directory"
+	tar -xzf "$UPGRADE_PKG" -C "$_up_dir" || upgrade_fail "tarball is not a valid archive"
 	# The tarball also carries /etc/init.d/omniiptv-engine, and `find | head -n1`
 	# used to pick *that* shell script over the ELF (it sorts first) - a router
 	# upgraded with v0.1.5 ended up with the init script installed as the engine.
 	# Prefer the documented path and refuse anything that is not an ELF.
-	newbin="$dir/usr/local/bin/omniiptv-engine"
+	newbin="$_up_dir/usr/local/bin/omniiptv-engine"
 	if [ ! -s "$newbin" ]; then
-		newbin=$(find "$dir" -type f -name omniiptv-engine | head -n1)
+		newbin=$(find "$_up_dir" -type f -name omniiptv-engine | head -n1)
 	fi
-	[ -n "$newbin" ] || { rm -rf "$dir" "$pkg"; echo "error=tarball has no omniiptv-engine binary"; return 1; }
+	[ -n "$newbin" ] || upgrade_fail "tarball has no omniiptv-engine binary"
 	if ! head -c 4 "$newbin" | grep -q "ELF"; then
-		rm -rf "$dir" "$pkg"
-		echo "error=the archive does not carry a runnable engine binary ($newbin)"
-		return 1
+		upgrade_fail "the archive does not carry a runnable engine binary ($newbin)"
 	fi
 	chmod 0755 "$newbin"
+	upgrade_state_write state=installing error=
 	cp "$PROG" "$PROG.prev" 2>/dev/null || true
-	mv "$newbin" "$PROG"
+	if ! mv "$newbin" "$PROG"; then
+		upgrade_fail "cannot replace $PROG"
+	fi
 	"$PROG" --config "$CONF" --config-migrate >/dev/null 2>&1 || echo "warning=config migration failed"
+	upgrade_state_write state=restarting error=
 	"$INIT" restart >/dev/null 2>&1 || true
 	if ! "$PROG" --version >/dev/null 2>&1; then
 		[ -s "$PROG.prev" ] && mv -f "$PROG.prev" "$PROG"
 		"$INIT" restart >/dev/null 2>&1 || true
-		rm -rf "$dir" "$pkg"
-		echo "error=the new binary does not run; rolled back"
-		return 1
+		upgrade_fail "the new binary does not run; rolled back"
 	fi
-	rm -rf "$dir" "$pkg"
-	echo "version=$("$PROG" --version 2>/dev/null | head -n1 | awk '{print $2}')"
-	echo "ok=1"
+	upgrade_state_write state=done "version=$("$PROG" --version 2>/dev/null | head -n1 | awk '{print $2}')" error=
+}
+
+# cmd_upgrade <tarball-url> <sha256|"">: dispatch only, return immediately.
+cmd_upgrade() {
+	url=${1:-}
+	want=${2:-}
+	[ -n "$url" ] || { echo "error=no download url"; return 1; }
+	case $url in
+		https://*) ;;
+		*) echo "error=download url must use https"; return 1 ;;
+	esac
+	if [ -n "$want" ]; then
+		case $want in
+			*[!0-9a-f]*) echo "error=invalid sha256"; return 1 ;;
+		esac
+		[ "${#want}" -eq 64 ] || { echo "error=invalid sha256"; return 1; }
+	fi
+	if ! mkdir "$UPGRADE_LOCK" 2>/dev/null; then
+		if upgrade_active; then
+			echo "started=0"
+			echo "busy=1"
+			return 0
+		fi
+		rm -rf "$UPGRADE_LOCK"
+		mkdir "$UPGRADE_LOCK" 2>/dev/null || { echo "started=0"; echo "busy=1"; return 0; }
+	fi
+	rm -f "$UPGRADE_PKG" "$UPGRADE_HTTP"
+	upgrade_state_write state=downloading error=
+	# The intermediate subshell closes all inherited descriptors: otherwise
+	# rpcd keeps waiting for the worker to close stdout/stderr and fs.exec
+	# still times out even though the dispatcher itself returned.
+	( "$0" __upgrade-worker "$url" "$want" </dev/null >/dev/null 2>&1 & )
+	echo "started=1"
+	echo "state=downloading"
+}
+
+cmd_upgrade_status() {
+	if [ -r "$UPGRADE_STATE" ]; then
+		cat "$UPGRADE_STATE"
+	else
+		echo "state=idle"
+	fi
+	_bytes=0
+	[ ! -f "$UPGRADE_PKG" ] || _bytes=$(wc -c < "$UPGRADE_PKG" 2>/dev/null | awk '{print $1}')
+	echo "bytes=${_bytes:-0}"
 }
 
 # ---------------------------------------------------------------------------
@@ -317,6 +411,8 @@ case "${1:-status}" in
 	migrate) "$PROG" --config "$CONF" --config-migrate ;;
 	upgrade-check) cmd_upgrade_check ;;
 	upgrade) cmd_upgrade "${2:-}" "${3:-}" ;;
+	upgrade-status) cmd_upgrade_status ;;
+	__upgrade-worker) cmd_upgrade_worker "${2:-}" "${3:-}" ;;
 	uninstall)
 		opkg remove luci-app-omniiptv >/dev/null 2>&1 || true
 		opkg remove omniiptv-engine 2>&1 | sed 's/^/opkg=/' || true
