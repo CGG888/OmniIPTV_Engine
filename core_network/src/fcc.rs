@@ -85,7 +85,17 @@ pub const RATE_MIN_RATIO: f64 = 0.6;
 /// sync notification — a trickling server is still caught by the delivery-rate
 /// check ([`RATE_MIN_RATIO`]) long before the cap — so 6 s just keeps the smooth
 /// unicast riding a little longer before the rendezvous.
-pub const UNICAST_MAX: Duration = Duration::from_secs(6);
+pub const UNICAST_MAX: Duration = Duration::from_secs(12);
+/// Minimum healthy unicast dwell before a production hand-over is allowed.
+///
+/// A finite burst that merely outruns the encoder by a small margin can reach
+/// the rendezvous within a second or two and then hand over just as the player
+/// has built its first tiny buffer. Keeping a genuinely full-rate unicast in
+/// charge for longer gives the decoder time to settle and avoids gambling the
+/// picture on a multicast window that was lossy while both feeds competed for
+/// the same uplink. A fading/trickling burst still trips the delivery-rate or
+/// idle checks above, which open the gate immediately.
+pub const UNICAST_SOAK: Duration = Duration::from_secs(8);
 /// Max wait for the FMT 4 sync notification before switching anyway.
 pub const SYNC_TIMEOUT: Duration = Duration::from_secs(15);
 /// Redirects followed before falling back to plain multicast.
@@ -109,7 +119,7 @@ pub fn build_request(mcast: Ipv4Addr, mcast_port: u16, client_port: u16) -> [u8;
     pk[2..4].copy_from_slice(&((PK_LEN_REQ / 4 - 1) as u16).to_be_bytes());
     // pk[4..8] sender SSRC = 0
     pk[8..12].copy_from_slice(&mcast.octets()); // media source SSRC = group IP
-    // pk[12..16] FCI version 0 + reserved
+                                                // pk[12..16] FCI version 0 + reserved
     pk[16..18].copy_from_slice(&client_port.to_be_bytes());
     pk[18..20].copy_from_slice(&mcast_port.to_be_bytes());
     pk[20..24].copy_from_slice(&mcast.octets());
@@ -608,7 +618,11 @@ impl Session {
 
         // A server that "redirects" to where we already are is a loop: ignore it
         // instead of spending the whole redirect budget on it.
-        if r.kind == 3 && self.redirects > 0 && target_ip == current_ip && target_port == self.server.port() {
+        if r.kind == 3
+            && self.redirects > 0
+            && target_ip == current_ip
+            && target_port == self.server.port()
+        {
             return Action::Ignore;
         }
 
@@ -676,7 +690,11 @@ impl Session {
                     r.valid_time,
                     r.speed_bps,
                     r.speed_after_sync_bps,
-                    if media_moved { ", media port probed" } else { "" }
+                    if media_moved {
+                        ", media port probed"
+                    } else {
+                        ""
+                    }
                 );
                 if self.state != State::UnicastActive {
                     self.state = State::UnicastPending;
@@ -890,7 +908,10 @@ mod tests {
         // FMT 3 but truncated below the FCI layout.
         assert_eq!(parse(&[0x83, PT_RTPFB, 0, 0]), Packet::Ignored);
         // FMT 4 only needs the RTCP header.
-        assert_eq!(parse(&[0x84, PT_RTPFB, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]), Packet::Sync);
+        assert_eq!(
+            parse(&[0x84, PT_RTPFB, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]),
+            Packet::Sync
+        );
     }
 
     #[test]
@@ -971,7 +992,9 @@ mod tests {
 
     #[test]
     fn the_first_datagram_description_names_the_fields() {
-        let mut dg = vec![0x80u8, 33, 0x04, 0xD2, 0, 0, 0x64, 0, 0xEF, 0x4C, 0xFD, 0x96];
+        let mut dg = vec![
+            0x80u8, 33, 0x04, 0xD2, 0, 0, 0x64, 0, 0xEF, 0x4C, 0xFD, 0x96,
+        ];
         dg.extend(std::iter::repeat(0x47).take(188)); // one TS packet
         let text = describe_datagram(&dg);
         assert!(text.contains("pt=33"), "{text}");

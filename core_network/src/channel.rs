@@ -943,6 +943,12 @@ pub struct Handover {
     /// Set when the multicast has caught up (`d <= 1`): the session stops the
     /// unicast on this.
     armed: AtomicBool,
+    /// Production FCC hand-overs require the unicast to prove it can carry the
+    /// channel for a minimum dwell before the multicast is allowed to take over.
+    soak_required: AtomicBool,
+    /// Set by the unicast supervisor once that dwell is satisfied (or its
+    /// fallback triggered), so the rx side may arm the rendezvous.
+    soak_ready: AtomicBool,
     /// Set when the frame that actually continues the stream has been handed
     /// over (`d == 1`): only then does the subscriber take every following frame.
     released: AtomicBool,
@@ -1616,10 +1622,33 @@ impl Handover {
     /// `live` mode (`?fcc_handover=live`): never make the client catch up — the
     /// held backlog is trimmed to a short window near the live edge instead.
     pub fn with_live_jump(live: bool) -> Arc<Self> {
+        Self::with_policy(live, false)
+    }
+
+    /// Production hand-over: keep the healthy unicast in charge for a minimum
+    /// dwell while multicast is held. Unit tests keep the immediate rendezvous
+    /// via [`Self::new`].
+    pub(crate) fn with_policy(live: bool, soak_required: bool) -> Arc<Self> {
         Arc::new(Self {
             live_jump: live,
+            soak_required: AtomicBool::new(soak_required),
             ..Self::default()
         })
+    }
+
+    fn handover_permitted(&self) -> bool {
+        !self.soak_required.load(Ordering::Acquire) || self.soak_ready.load(Ordering::Acquire)
+    }
+
+    /// True once the dwell requirement has been lifted (or was never set).
+    pub fn soak_ready(&self) -> bool {
+        self.handover_permitted()
+    }
+
+    /// Lift the dwell gate: the healthy soak elapsed, or unicast is ending and
+    /// the normal rendezvous/fallback must be allowed to take over.
+    pub fn open_handover_gate(&self) {
+        self.soak_ready.store(true, Ordering::Release);
     }
 
     /// True when this handover should jump to the live edge instead of handing
@@ -1743,7 +1772,9 @@ impl Handover {
     /// reference implementation's `mcast_first_seq + 2` rule, adapted to a
     /// sliding buffer (the "first" is what we still hold).
     fn arm_from_queue(&self) {
-        self.armed.store(true, Ordering::Release);
+        if self.handover_permitted() {
+            self.armed.store(true, Ordering::Release);
+        }
     }
 
     /// The oldest multicast frame still buffered, +1 (0 = queue empty). Published
@@ -1875,6 +1906,17 @@ impl Handover {
             // The burst has not delivered anything yet: nothing to rendezvous with.
             return Observe::Hold;
         };
+        if !self.handover_permitted() {
+            // Soaking: multicast that is level with or behind the unicast is
+            // content the burst already carried (or is about to). Never arm
+            // early; let the rx side discard duplicates while it keeps holding
+            // only genuinely future frames.
+            return if stamp.seq.wrapping_sub(target) as i16 <= 1 {
+                Observe::Caught
+            } else {
+                Observe::Hold
+            };
+        }
         match stamp.seq.wrapping_sub(target) as i16 {
             // Exactly the next frame: the continuation. This is the seamless
             // switch — the burst ends here and the multicast carries on.
@@ -3296,7 +3338,7 @@ impl ChannelRegistry {
             key,
             peer,
             direct_fd,
-            Some(Handover::with_live_jump(live_jump)),
+            Some(Handover::with_policy(live_jump, true)),
         )
     }
 
@@ -4403,13 +4445,28 @@ fn channel_rx_loop_inner(channel: &Arc<Channel>) {
                             // side too — the burst may end before the first PSI
                             // of the group arrives.
                             h.note_psi(frame);
+                            // The unicast dwell gate keeps the rendezvous closed.
+                            // Multicast already covered by the healthy burst is
+                            // duplicate content: retain only what is still ahead
+                            // for a later continuation/fallback, never arm early.
+                            if matches!(verdict, Some(Observe::Caught)) && !h.armed() {
+                                prune_hold_queue(&mut sub.hold_queue, h.delivered_seq());
+                                h.note_held_drop();
+                                continue;
+                            }
                             // Reference-based rendezvous (rtp2httpd's rule): the
                             // unicast only has to catch up with the *oldest frame
                             // we still hold*. The field's server stops its burst
                             // ~1.3 s before live, so waiting for the live frame
                             // (what `observe` tests) can never succeed, while
                             // this fires as soon as the trickle closes the gap.
-                            if !h.armed() {
+                            if !h.armed() && h.soak_ready() {
+                                // The long dwell lets the queue span content the
+                                // unicast has since delivered. Those entries are
+                                // duplicates, not a rendezvous reference; prune
+                                // them before asking whether the held head is the
+                                // real continuation.
+                                prune_hold_queue(&mut sub.hold_queue, h.delivered_seq());
                                 if let (Some(first), Some(delivered)) = (
                                     sub.hold_queue.front().map(|(s, _)| s.seq),
                                     h.delivered_seq(),
@@ -7066,6 +7123,77 @@ mod tests {
         assert!(!h.released());
         h.mark_released();
         assert!(h.released());
+    }
+
+    #[test]
+    fn healthy_unicast_soak_holds_the_rendezvous_until_released() {
+        let h = Handover::with_policy(false, true);
+        h.set_delivered(RtpStamp {
+            seq: 100,
+            ts: 90_000,
+        });
+        assert!(!h.soak_ready());
+        // Even the perfect continuation (or a duplicate already behind the
+        // burst) is not allowed to arm the hand-over during the dwell.
+        assert_eq!(
+            h.observe(RtpStamp {
+                seq: 101,
+                ts: 90_900
+            }),
+            Observe::Caught
+        );
+        assert_eq!(
+            h.observe(RtpStamp {
+                seq: 100,
+                ts: 90_000
+            }),
+            Observe::Caught
+        );
+        // A genuinely future multicast frame is held for a later fallback.
+        assert_eq!(
+            h.observe(RtpStamp {
+                seq: 180,
+                ts: 162_000
+            }),
+            Observe::Hold
+        );
+        assert!(!h.armed() && !h.soak_ready());
+
+        h.set_delivered(RtpStamp {
+            seq: 131,
+            ts: 117_900,
+        });
+        h.open_handover_gate();
+        assert!(h.soak_ready() && !h.armed());
+        // The normal rendezvous still chooses the exact frame after the gate.
+        assert_eq!(
+            h.observe(RtpStamp {
+                seq: 132,
+                ts: 118_800
+            }),
+            Observe::Take
+        );
+        assert!(h.armed() && h.met());
+    }
+
+    #[test]
+    fn buffered_reference_rendezvous_also_waits_for_the_dwell_gate() {
+        let h = Handover::with_policy(false, true);
+        h.set_delivered(RtpStamp {
+            seq: 100,
+            ts: 90_000,
+        });
+        h.arm_from_queue();
+        assert!(
+            !h.armed(),
+            "the held queue must not cut the unicast dwell short"
+        );
+        h.open_handover_gate();
+        h.arm_from_queue();
+        assert!(
+            h.armed(),
+            "a ready held continuation may finish the hand-over"
+        );
     }
 
     /// Field/e2e case: the burst runs ~2× real time, so the difference shrinks

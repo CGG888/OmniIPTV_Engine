@@ -1225,6 +1225,22 @@ fn fcc_prelude(
         // gap in the media means "switch now" — otherwise we sit here until the
         // sync deadline while the player starves and disconnects.
         if sess.state() == fcc::State::UnicastActive {
+            // Production hand-overs keep a genuinely healthy unicast in charge
+            // for a minimum dwell. Before this gate opens the multicast feed is
+            // held (covered duplicates are discarded); once it opens the normal
+            // sequence rendezvous decides the exact switch frame.
+            if let (Some(first), Some(h)) = (first_media_at, handover) {
+                if !h.soak_ready() && now.duration_since(first) >= fcc::UNICAST_SOAK {
+                    h.open_handover_gate();
+                    info!(
+                        "FCC {}:{} unicast healthy for {:?} — hand-over gate open, \
+                         waiting for the multicast rendezvous",
+                        mcast_ip,
+                        mcast_port,
+                        now.duration_since(first)
+                    );
+                }
+            }
             // Delivery-rate check: the burst is over when the server stops
             // feeding us at burst speed. Field log: after ~2 s it keeps
             // *trickling* (~3 Mbps against a 9.2 Mbps stream) instead of
@@ -1622,6 +1638,19 @@ fn fcc_prelude(
                 started.elapsed()
             );
             break;
+        }
+    }
+
+    // Whatever ended unicast (healthy cap, falling rate, idle burst, FMT 4,
+    // socket error), the hand-over must never stay gated: release the rx side
+    // so the buffered continuation or the existing forced fallback can finish.
+    if let Some(h) = handover {
+        if !h.soak_ready() {
+            h.open_handover_gate();
+            info!(
+                "FCC {}:{} unicast phase ended ({}), handing over: dwell gate released",
+                mcast_ip, mcast_port, end_reason
+            );
         }
     }
 
