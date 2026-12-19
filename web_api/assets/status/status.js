@@ -257,8 +257,8 @@
   function fccTxt(fcc) {
     var map = {
       requesting: '<span class="badge b-blue">FCC 请求中</span>',
-      unicast: '<span class="badge b-amber">FCC 单播起播</span>',
-      multicast: '<span class="badge b-green">FCC 已切组播</span>',
+      unicast: '<span class="badge b-amber">FCC 单播活跃</span>',
+      multicast: '<span class="badge b-green">组播活跃</span>',
       refused: '<span class="badge b-gray">FCC 不支持</span>',
     };
     return map[fcc] || "";
