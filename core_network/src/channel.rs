@@ -30,12 +30,12 @@
 //! - each subscriber owns a pipe; rx writes it, client thread splices
 //!   pipe→TCP (kernel zero-copy on the delivery side)
 
+use omni_compat::AtomicU64;
 use std::collections::{HashMap, VecDeque};
 use std::io;
 use std::net::{Ipv4Addr, SocketAddr};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::ptr;
-use omni_compat::AtomicU64;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, Weak};
 use std::time::{Duration, Instant};
@@ -775,9 +775,8 @@ fn pat_pmt_pid(pkt: &[u8]) -> Option<u16> {
         off += 1 + pkt[4] as usize;
     }
     let table_off = off + 1 + pkt[off] as usize;
-    let section_len = (((pkt[table_off + 1] as usize & 0x0F) << 8) | pkt[table_off + 2] as usize).min(
-        TS_PACKET_SIZE - table_off - 4,
-    );
+    let section_len = (((pkt[table_off + 1] as usize & 0x0F) << 8) | pkt[table_off + 2] as usize)
+        .min(TS_PACKET_SIZE - table_off - 4);
     // 3-byte header + 5 bytes of table fields, then 4-byte program entries.
     let mut p = table_off + 8;
     let end = table_off + 3 + section_len;
@@ -912,6 +911,11 @@ pub struct Handover {
     delivered: AtomicU32,
     /// Timestamp published together with `delivered` (valid once it is non-zero).
     delivered_ts: AtomicU32,
+    /// Highest presentation timestamp (MPEG-TS PTS) of a video access unit
+    /// actually written by the unicast burst. The RTP timestamp is only a
+    /// packet sampling clock and cannot measure the amount of missing picture
+    /// time; this is the real presentation anchor for clock repair.
+    delivered_video_pts: AtomicU64,
     /// First multicast frame seen after the join, +1 (diagnostics).
     first_seq: AtomicU32,
     first_ts: AtomicU32,
@@ -947,6 +951,13 @@ pub struct Handover {
     met: AtomicBool,
     /// Multicast frames dropped while waiting for the burst to catch up.
     held_drops: AtomicU64,
+    /// Serialises the two writers of the client socket at the hand-over.
+    ///
+    /// The unicast session writes + publishes progress under this gate; the
+    /// multicast rx thread takes the same gate before flushing. Without it the
+    /// rx could flush from a stale `delivered` while the session was still
+    /// sending the same final RTP frame, duplicating it on the wire.
+    write_gate: Mutex<()>,
     /// Last PAT/PMT seen on either feed (see [`PsiCache`]).
     psi: Mutex<PsiCache>,
     /// How the handover treats the frames the burst did not deliver
@@ -1021,7 +1032,11 @@ fn is_idr_access_unit(frame: &[u8]) -> bool {
             continue;
         }
         // Adaptation field (if any) sits between the header and the payload.
-        let off = if afc == 2 || afc == 3 { 5 + pkt[4] as usize } else { 4 };
+        let off = if afc == 2 || afc == 3 {
+            5 + pkt[4] as usize
+        } else {
+            4
+        };
         if off + 9 > pkt.len() || pkt[off] != 0 || pkt[off + 1] != 0 || pkt[off + 2] != 1 {
             continue;
         }
@@ -1064,6 +1079,137 @@ pub fn is_restart_frame(frame: &[u8]) -> bool {
     has_random_access(frame) || is_idr_access_unit(frame)
 }
 
+/// Finds the RTP datagrams that open a video access unit containing an IDR.
+///
+/// [`is_restart_frame`] deliberately looks only inside one datagram. That is
+/// enough for fixtures with a tiny PES, but a real HEVC access unit starts with
+/// AUD/VPS/SPS/PPS and several prefix SEI NALs, and its IDR slice can begin in a
+/// later RTP datagram. The operator's 50 fps 4K stream (`239.77.0.244:5146`) is
+/// exactly that shape: no TS random-access flag and the IDR is hundreds of
+/// bytes into the PES. A stateless per-datagram check therefore reports no
+/// restart point for the whole stream.
+///
+/// This scanner follows the video PES across datagrams. It remembers the frame
+/// that opened the access unit and reports that frame once an IDR/CRA NAL is
+/// found, so a jump lands on the AUD/VPS/SPS/PPS prefix as well. Start codes may
+/// straddle RTP or TS boundaries; the rolling three-byte window handles both.
+fn video_access_unit_scan(frames: &[(RtpStamp, Vec<u8>)]) -> (Vec<usize>, Vec<usize>) {
+    fn scan(
+        bytes: &[u8],
+        tail: &mut u32,
+        want_nal: &mut bool,
+        candidate: Option<usize>,
+        restarts: &mut Vec<usize>,
+    ) {
+        for &b in bytes {
+            if *want_nal {
+                *want_nal = false;
+                let nal = b;
+                if (nal & 0x1f) == 5 || matches!(nal >> 1, 19 | 20 | 21) {
+                    if let Some(frame) = candidate {
+                        if restarts.last() != Some(&frame) {
+                            restarts.push(frame);
+                        }
+                    }
+                }
+            }
+            *tail = (*tail << 8 | b as u32) & 0x00ff_ffff;
+            if *tail == 0x0000_0001 {
+                *want_nal = true;
+            }
+        }
+    }
+    let mut starts = Vec::new();
+    let mut restarts = Vec::new();
+    let mut candidate = None;
+    let mut video_pid = None;
+    let mut tail = 0u32;
+    let mut want_nal = false;
+    for (index, (_, bytes)) in frames.iter().enumerate() {
+        for pkt in bytes.chunks_exact(TS_PACKET_SIZE) {
+            if pkt[0] != TS_SYNC_BYTE {
+                continue;
+            }
+            let pid = ((pkt[1] & 0x1f) as u16) << 8 | pkt[2] as u16;
+            let pusi = pkt[1] & 0x40 != 0;
+            let afc = (pkt[3] >> 4) & 0x03;
+            if afc == 0 || afc == 2 {
+                continue;
+            }
+            if pusi {
+                // Every PES start begins a new access unit. Only a video PES
+                // is scanned; PSI/audio payloads must not contribute NAL bytes.
+                let off = if afc == 3 { 5 + pkt[4] as usize } else { 4 };
+                let video = off + 9 <= pkt.len()
+                    && pkt[off] == 0
+                    && pkt[off + 1] == 0
+                    && pkt[off + 2] == 1
+                    && (0xE0u8..=0xEFu8).contains(&pkt[off + 3]);
+                if !video {
+                    // Audio/PSI PES starts are multiplexed between the video
+                    // packets of the same access unit. They contribute no NAL
+                    // bytes, but must not forget which PID we are following.
+                    continue;
+                }
+                video_pid = Some(pid);
+                if starts.last() != Some(&index) {
+                    starts.push(index);
+                }
+                candidate = Some(index);
+                tail = 0;
+                want_nal = false;
+                let es_start = off + 9 + pkt[off + 8] as usize;
+                if es_start >= pkt.len() {
+                    continue;
+                }
+                scan(
+                    &pkt[es_start..],
+                    &mut tail,
+                    &mut want_nal,
+                    candidate,
+                    &mut restarts,
+                );
+            } else if video_pid == Some(pid) {
+                let off = if afc == 3 { 5 + pkt[4] as usize } else { 4 };
+                if off >= pkt.len() {
+                    continue;
+                }
+                scan(
+                    &pkt[off..],
+                    &mut tail,
+                    &mut want_nal,
+                    candidate,
+                    &mut restarts,
+                );
+            }
+        }
+    }
+    (starts, restarts)
+}
+
+fn restart_frame_indices(frames: &[(RtpStamp, Vec<u8>)]) -> Vec<usize> {
+    let (_, scanned) = video_access_unit_scan(frames);
+    let mut scanned = scanned.into_iter().peekable();
+    let mut restarts = Vec::new();
+    for (index, (_, bytes)) in frames.iter().enumerate() {
+        while scanned.peek().is_some_and(|&frame| frame <= index) {
+            let frame = scanned.next().expect("peeked");
+            if restarts.last() != Some(&frame) {
+                restarts.push(frame);
+            }
+        }
+        if has_random_access(bytes) && restarts.last() != Some(&index) {
+            restarts.push(index);
+        }
+    }
+    for frame in scanned {
+        if restarts.last() != Some(&frame) {
+            restarts.push(frame);
+        }
+    }
+    restarts
+}
+
 /// How many leading frames of a backlog to **skip** so that at most `keep`
 /// frames remain, preferring to restart on a decodable frame.
 ///
@@ -1104,7 +1250,21 @@ fn live_skip_len(frames: &[(RtpStamp, Vec<u8>)], target: usize, search: usize) -
     }
     let start = frames.len() - target;
     let end = start.saturating_add(search).min(frames.len());
-    (start..end).find(|&i| is_restart_frame(&frames[i].1))
+    restart_frame_indices(frames)
+        .into_iter()
+        .find(|&i| i >= start && i < end)
+}
+
+/// The first datagram of the newest decodable video access unit in `frames`.
+///
+/// Handing the complete multicast hold queue to the socket is not a hand-over:
+/// the multicast keeps running while the unicast burst catches up, so by the
+/// rendezvous that queue is already several seconds ahead of the burst. Writing
+/// all of it at once overflows the client's player buffer and the engine's
+/// pending queue, after which dropped reference frames show up as decoder
+/// errors. Jump to the newest IDR instead and keep only its (short) GOP.
+fn latest_decodable_cut(frames: &[(RtpStamp, Vec<u8>)]) -> Option<usize> {
+    restart_frame_indices(frames).into_iter().last()
 }
 
 /// True when a held multicast window must **not** be handed to the decoder.
@@ -1118,6 +1278,335 @@ fn handover_window_is_holey(expected: i32, held: usize) -> bool {
     expected > 0 && (held as i32) < expected
 }
 
+/// What can be rescued from a multicast hold window that has RTP holes.
+///
+/// `prefix_end` is exclusive; `[start, prefix_end)` starts at the exact
+/// datagram after the unicast hand-over point and ends on a complete video
+/// access-unit boundary before the first hole. `tail_start` is a payload IDR
+/// after the last hole, so everything from it to the end of `frames` is a
+/// contiguous, independently decodable suffix.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct HandoverSalvage {
+    prefix_end: usize,
+    tail_start: Option<usize>,
+}
+
+/// MPEG-TS timestamps use 33-bit 90 kHz clocks.
+const TS_CLOCK_MODULUS: i128 = 1_i128 << 33;
+const TS_CLOCK_MASK: u64 = (TS_CLOCK_MODULUS as u64) - 1;
+
+fn parse_ts_timestamp(bytes: &[u8]) -> Option<u64> {
+    if bytes.len() < 5 || bytes[0] & 1 == 0 || bytes[2] & 1 == 0 || bytes[4] & 1 == 0 {
+        return None;
+    }
+    Some(
+        (((bytes[0] >> 1) as u64 & 0x07) << 30)
+            | ((bytes[1] as u64) << 22)
+            | (((bytes[2] >> 1) as u64 & 0x7f) << 15)
+            | ((bytes[3] as u64) << 7)
+            | ((bytes[4] >> 1) as u64 & 0x7f),
+    )
+}
+
+fn write_ts_timestamp(bytes: &mut [u8], value: u64) {
+    let value = value & ((1_u64 << 33) - 1);
+    // Keep the original four-bit prefix (PTS-only/PTS+DTS variants) and the
+    // marker bits; only the 33 payload bits change.
+    bytes[0] = (bytes[0] & 0xf0) | (((value >> 30) as u8 & 0x07) << 1) | 1;
+    bytes[1] = (value >> 22) as u8;
+    bytes[2] = (((value >> 15) as u8 & 0x7f) << 1) | 1;
+    bytes[3] = (value >> 7) as u8;
+    bytes[4] = (((value as u8) & 0x7f) << 1) | 1;
+}
+
+fn subtract_ts_clock(value: u64, shift: i64) -> u64 {
+    ((value as i128 - shift as i128).rem_euclid(TS_CLOCK_MODULUS)) as u64
+}
+
+/// Move a subscriber's PES clocks and PCR forward-compressed after a salvage
+/// skips lost multicast time.
+///
+/// The first complete prefix and the buffered IDR suffix are byte-for-byte
+/// decodable, but their original PTS values are separated by the hole (for
+/// example 0.88 s). A player obeys that jump by holding the last picture until
+/// the new clock arrives. Shifting every suffix packet (audio and video PTS/DTS
+/// plus PCR) by the same amount preserves their relative timing and makes the
+/// IDR follow the prefix at the stream's normal frame interval, turning a long
+/// freeze into a short content skip.
+fn shift_ts_timestamps(frame: &[u8], shift: i64) -> Vec<u8> {
+    let mut out = frame.to_vec();
+    if shift == 0 {
+        return out;
+    }
+    for pkt in out.chunks_exact_mut(TS_PACKET_SIZE) {
+        if pkt[0] != TS_SYNC_BYTE {
+            continue;
+        }
+        let afc = (pkt[3] >> 4) & 0x03;
+        if afc & 0x02 != 0 {
+            let adaptation_len = pkt[4] as usize;
+            if adaptation_len >= 7 && pkt[5] & 0x10 != 0 {
+                let pcr = &mut pkt[6..12];
+                // 33-bit base: 7+8+8+8+2 bits, with a reserved bit between
+                // the first seven and the next byte, plus the 9-bit extension.
+                let base = (((pcr[0] >> 1) as u64) << 26)
+                    | ((pcr[1] as u64) << 18)
+                    | ((pcr[2] as u64) << 10)
+                    | ((pcr[3] as u64) << 2)
+                    | ((pcr[4] as u64) >> 7);
+                let ext = (((pcr[4] & 1) as u64) << 8) | pcr[5] as u64;
+                let modulus = TS_CLOCK_MODULUS as u64 * 300;
+                let total = (base * 300 + ext) as i128;
+                let shifted = (total - (shift as i128) * 300).rem_euclid(modulus as i128) as u64;
+                let new_base = shifted / 300;
+                let new_ext = shifted % 300;
+                pcr[0] = (((new_base >> 26) as u8) << 1) | (pcr[0] & 1);
+                pcr[1] = (new_base >> 18) as u8;
+                pcr[2] = (new_base >> 10) as u8;
+                pcr[3] = (new_base >> 2) as u8;
+                pcr[4] = (((new_base as u8) & 0x03) << 6) | 0x7e | ((new_ext >> 8) as u8 & 1);
+                pcr[5] = new_ext as u8;
+            }
+        }
+        if afc & 0x01 == 0 || pkt[1] & 0x40 == 0 {
+            continue;
+        }
+        let off = if afc & 0x02 != 0 {
+            5 + pkt[4] as usize
+        } else {
+            4
+        };
+        if off + 9 > TS_PACKET_SIZE || pkt[off] != 0 || pkt[off + 1] != 0 || pkt[off + 2] != 1 {
+            continue;
+        }
+        let flags = pkt[off + 7];
+        let header_len = pkt[off + 8] as usize;
+        let stamps = off + 9;
+        if flags & 0xc0 == 0 || stamps + header_len > TS_PACKET_SIZE {
+            continue;
+        }
+        if flags & 0x80 != 0 {
+            if let Some(old) = parse_ts_timestamp(&pkt[stamps..stamps + 5]) {
+                let new = subtract_ts_clock(old, shift);
+                write_ts_timestamp(&mut pkt[stamps..stamps + 5], new);
+            }
+        }
+        if flags & 0x40 != 0 && stamps + 10 <= TS_PACKET_SIZE {
+            if let Some(old) = parse_ts_timestamp(&pkt[stamps + 5..stamps + 10]) {
+                let new = subtract_ts_clock(old, shift);
+                write_ts_timestamp(&mut pkt[stamps + 5..stamps + 10], new);
+            }
+        }
+    }
+    out
+}
+
+/// Output continuity state for a subscriber whose stream has been spliced.
+///
+/// A salvage drops the RTP datagrams between the prefix and suffix, so their
+/// MPEG-TS continuity counters no longer meet at the seam even though the
+/// video access units are complete. Rewriting only the four-bit counter (the
+/// payload is untouched) keeps strict demuxers from classifying the new IDR as
+/// a corrupt continuation. The offset is re-anchored once per PID at a splice;
+/// discontinuities inside a contiguous source range remain visible.
+#[derive(Debug, Default)]
+struct TsContinuity {
+    generation: u64,
+    pids: HashMap<u16, CcCursor>,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct CcCursor {
+    delta: u8,
+    last_out: u8,
+    generation: u64,
+}
+
+impl TsContinuity {
+    /// The next payload packet of every PID must follow the last output packet
+    /// of that PID, irrespective of how many source datagrams the splice skipped.
+    fn begin_splice(&mut self) {
+        self.generation = self.generation.wrapping_add(1);
+    }
+
+    fn repair(&mut self, frame: &mut [u8]) {
+        let generation = self.generation;
+        for pkt in frame.chunks_exact_mut(TS_PACKET_SIZE) {
+            if pkt[0] != TS_SYNC_BYTE {
+                continue;
+            }
+            let pid = ((pkt[1] & 0x1f) as u16) << 8 | pkt[2] as u16;
+            if pid == 0x1fff {
+                continue;
+            }
+            let afc = (pkt[3] >> 4) & 0x03;
+            if afc & 0x01 == 0 {
+                // Adaptation-only packets carry no payload. Once a PID is known,
+                // repeat its last payload counter instead of preserving an old
+                // value from before the splice.
+                if let Some(cursor) = self.pids.get(&pid) {
+                    pkt[3] = (pkt[3] & 0xf0) | cursor.last_out;
+                }
+                continue;
+            }
+            let original = pkt[3] & 0x0f;
+            let cursor = self.pids.entry(pid).or_insert(CcCursor {
+                delta: 0,
+                last_out: original,
+                generation,
+            });
+            if cursor.generation != generation {
+                let next = cursor.last_out.wrapping_add(1) & 0x0f;
+                cursor.delta = next.wrapping_sub(original) & 0x0f;
+                cursor.last_out = next;
+                cursor.generation = generation;
+            } else {
+                cursor.last_out = original.wrapping_add(cursor.delta) & 0x0f;
+            }
+            pkt[3] = (pkt[3] & 0xf0) | cursor.last_out;
+        }
+    }
+}
+
+/// Video PES presentation clocks, in transport order, for a frame range.
+fn video_presentation_clocks(
+    frames: &[(RtpStamp, Vec<u8>)],
+    range: std::ops::Range<usize>,
+) -> Vec<u64> {
+    let mut values = Vec::new();
+    for (_, bytes) in &frames[range] {
+        collect_video_presentation_clocks(bytes, &mut values);
+    }
+    values
+}
+
+fn collect_video_presentation_clocks(bytes: &[u8], values: &mut Vec<u64>) {
+    for pkt in bytes.chunks_exact(TS_PACKET_SIZE) {
+        if pkt[0] != TS_SYNC_BYTE || pkt[1] & 0x40 == 0 {
+            continue;
+        }
+        let afc = (pkt[3] >> 4) & 0x03;
+        if afc == 0 {
+            continue;
+        }
+        let off = if afc & 0x02 != 0 {
+            5 + pkt[4] as usize
+        } else {
+            4
+        };
+        if off + 14 > TS_PACKET_SIZE
+            || pkt[off] != 0
+            || pkt[off + 1] != 0
+            || pkt[off + 2] != 1
+            || !(0xe0u8..=0xefu8).contains(&pkt[off + 3])
+            || pkt[off + 7] & 0x80 == 0
+        {
+            continue;
+        }
+        if let Some(pts) = parse_ts_timestamp(&pkt[off + 9..off + 14]) {
+            values.push(pts);
+        }
+    }
+}
+
+/// Nominal display interval from consecutive video PES clocks. Sorting removes
+/// reorder effects; the median ignores the occasional encoder timestamp jitter.
+fn nominal_frame_ticks(frames: &[(RtpStamp, Vec<u8>)]) -> Option<i64> {
+    let mut pts = video_presentation_clocks(frames, 0..frames.len());
+    pts.sort_unstable();
+    pts.dedup();
+    let mut deltas: Vec<i64> = pts
+        .windows(2)
+        .filter_map(|w| {
+            let d = w[1].checked_sub(w[0])? as i64;
+            (300..=18_000).contains(&d).then_some(d)
+        })
+        .collect();
+    if deltas.is_empty() {
+        return None;
+    }
+    deltas.sort_unstable();
+    Some(deltas[deltas.len() / 2])
+}
+
+/// How much to subtract from the suffix clocks so the rescued IDR follows the
+/// last picture the client already has at one normal frame interval.
+fn salvage_clock_shift(
+    frames: &[(RtpStamp, Vec<u8>)],
+    start: usize,
+    prefix_end: usize,
+    tail_start: usize,
+    delivered_video_pts: Option<u64>,
+) -> Option<i64> {
+    let tick = nominal_frame_ticks(frames)?;
+    let tail_pts = *video_presentation_clocks(frames, tail_start..frames.len()).first()? as i64;
+    let anchor = if prefix_end > start {
+        // Transport order is not presentation order (B-frames carry earlier
+        // PTS values after later ones). Anchor on the newest picture time
+        // actually queued, not on the last PES header encountered.
+        let prefix_pts = *video_presentation_clocks(frames, start..prefix_end)
+            .iter()
+            .max()? as i64;
+        prefix_pts.checked_add(tick)?
+    } else {
+        // No usable video prefix: the last picture is the tail of the unicast
+        // burst. Use the real presentation clock the burst delivered; the RTP
+        // sampling timestamp is not wall-clock and made the repaired gap
+        // 165–680 ms instead of one frame on the field streams.
+        delivered_video_pts? as i64 + tick
+    };
+    // Only forward jumps are salvageable. Ignore implausible clocks (a source
+    // reset may make PTS and RTP disagree by hours rather than one hole).
+    let shift = tail_pts.checked_sub(anchor)?;
+    (shift > 0 && shift <= 90_000 * 60).then_some(shift)
+}
+
+fn salvage_handover_window(
+    frames: &[(RtpStamp, Vec<u8>)],
+    start: usize,
+    seam_ok: bool,
+) -> Option<HandoverSalvage> {
+    if frames.len().saturating_sub(start) < 2 {
+        return None;
+    }
+    let mut first_gap_end = None;
+    let mut last_gap_end = None;
+    for i in start..frames.len() - 1 {
+        if frames[i + 1].0.seq != frames[i].0.seq.wrapping_add(1) {
+            first_gap_end.get_or_insert(i);
+            last_gap_end = Some(i);
+        }
+    }
+    let last_gap_end = last_gap_end?;
+
+    // Never finish the prefix mid-access-unit: feeding only the start of an AU
+    // is just as corrupt as the hole. The byte before a later PES start is the
+    // last safe cut. A PES start *after* a hole cannot certify the preceding
+    // AU: the missing datagrams may have carried that AU's trailing slices.
+    // A missing seam packet means the unicast tail is already incomplete, so
+    // only the clean suffix may be rescued in that case.
+    let prefix_end = if seam_ok {
+        let (starts, _) = video_access_unit_scan(frames);
+        starts
+            .into_iter()
+            .filter(|&s| s > start && s <= first_gap_end.expect("a gap exists"))
+            .max()
+            .unwrap_or(start)
+    } else {
+        start
+    };
+    let tail_offset = last_gap_end + 1;
+    // Only the payload scanner can certify a decodable restart. The transport
+    // random-access flag is advisory and can sit on a non-IDR or mid-AU
+    // datagram; trusting it here handed the decoder a broken suffix.
+    let (_, restarts) = video_access_unit_scan(&frames[tail_offset..]);
+    let tail_start = restarts.into_iter().next().map(|i| i + tail_offset);
+    let result = HandoverSalvage {
+        prefix_end,
+        tail_start,
+    };
+    (result.prefix_end > start || result.tail_start.is_some()).then_some(result)
+}
 
 impl Handover {
     pub fn new() -> Arc<Self> {
@@ -1147,11 +1636,38 @@ impl Handover {
         Some(((raw - 1) as u16, self.delivered_ts.load(Ordering::Relaxed)))
     }
 
+    /// Hold the unicast/multicast write hand-over gate.
+    ///
+    /// The unicast side checks [`Self::armed`] after entering the gate and
+    /// publishes [`Self::set_delivered`] before leaving it. The rx side only
+    /// enters to flush after arming, so the delivered sequence it reads is the
+    /// final one the client actually received.
+    pub fn lock_write(&self) -> std::sync::MutexGuard<'_, ()> {
+        self.write_gate.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
     /// Publish the last unicast frame handed to the client (session side).
     pub fn set_delivered(&self, stamp: RtpStamp) {
         self.delivered_ts.store(stamp.ts, Ordering::Relaxed);
         self.delivered
             .store(stamp.seq as u32 + 1, Ordering::Release);
+    }
+
+    /// Record the presentation clock carried by a delivered burst packet.
+    pub fn note_delivered_video_clock(&self, bytes: &[u8]) {
+        let mut pts = Vec::new();
+        collect_video_presentation_clocks(bytes, &mut pts);
+        for value in pts {
+            // Bias by one so the zero-initialised atomic can represent "unset".
+            self.delivered_video_pts
+                .fetch_max(value + 1, Ordering::Relaxed);
+        }
+    }
+
+    pub fn delivered_video_pts(&self) -> Option<u64> {
+        self.delivered_video_pts
+            .load(Ordering::Relaxed)
+            .checked_sub(1)
     }
 
     /// True once the multicast has taken over (rendezvous or fallback).
@@ -1247,7 +1763,8 @@ impl Handover {
     /// **before** `mark_released`, so the session's bounded wait on `released`
     /// also waits for the real switch point.
     fn set_flush_first(&self, stamp: RtpStamp) {
-        self.flush_first.store(stamp.seq as u32 + 1, Ordering::Release);
+        self.flush_first
+            .store(stamp.seq as u32 + 1, Ordering::Release);
     }
 
     /// The sequence the client's stream continues at — the first frame the flush
@@ -1570,6 +2087,12 @@ const REANCHOR_MIN_HOLE_PACKETS: i32 = 512;
 /// How long a re-anchored subscriber waits for a random-access frame before
 /// taking whatever arrives: a freeze has to end.
 const REANCHOR_WAIT: Duration = Duration::from_secs(3);
+/// How many recently arrived datagrams are retained while waiting for a
+/// decodable restart. An IDR's NAL header can follow its AUD/parameter-set
+/// prefix in a later RTP datagram, so the prefix has to stay available until
+/// the slice is confirmed. 300 frames covers three seconds at 100 fps; the
+/// normal wait is at most one GOP.
+const REANCHOR_PROBE_FRAMES: usize = 300;
 
 struct Subscriber {
     id: u64,
@@ -1617,6 +2140,12 @@ struct Subscriber {
     /// **resumed** instead of being truncated — a truncated frame breaks the
     /// client's 188-byte TS alignment for the rest of the stream.
     pending_sent: usize,
+    /// PTS/DTS/PCR offset applied to every frame written to this subscriber
+    /// after a holey hand-over is salvaged. Zero until that splice.
+    ts_shift: i64,
+    /// Continuity-counter repair, enabled at the same salvage. `None` on the
+    /// ordinary path keeps the per-packet hot path free of counter bookkeeping.
+    continuity: Option<TsContinuity>,
     /// True while this subscriber is draining a **hand-over backlog**: the flush
     /// moved the whole hold window into `pending` at once, so the backlog is
     /// bounded by [`HANDOVER_BACKLOG_MAX`] instead of [`PENDING_FRAMES_MAX`].
@@ -1670,6 +2199,10 @@ struct Subscriber {
     /// arrives, so the viewer gets a short freeze instead of decoding a mid-GOP
     /// jump. Holds the deadline — the wait must not last forever.
     await_restart: Option<Instant>,
+    /// Recent frames retained while `await_restart` is active, so a restart
+    /// found across RTP datagrams can be replayed from its very first frame
+    /// (including AUD/VPS/SPS/PPS) instead of starting mid-access-unit.
+    reanchor_probe: VecDeque<(RtpStamp, Vec<u8>)>,
     last_skip_at: Option<Instant>,
     /// Live-edge skips performed for this client (diagnostics).
     live_skips: u64,
@@ -1847,6 +2380,19 @@ impl Subscriber {
     /// (the 2026-10-04 field log read the old wording as "the client is too slow"
     /// while in fact the flush was trimming its own head).
     fn queue_pending(&mut self, stamp: Option<RtpStamp>, frame: &[u8]) {
+        if self.ts_shift != 0 || self.continuity.is_some() {
+            let mut outbound = shift_ts_timestamps(frame, self.ts_shift);
+            if let Some(continuity) = self.continuity.as_mut() {
+                continuity.repair(&mut outbound);
+            }
+            self.queue_pending_raw(stamp, &outbound);
+        } else {
+            self.queue_pending_raw(stamp, frame);
+        }
+    }
+
+    /// Store a frame whose clocks are already on this subscriber's timeline.
+    fn queue_pending_raw(&mut self, stamp: Option<RtpStamp>, frame: &[u8]) {
         let ceiling = if self.handover_backlog {
             HANDOVER_BACKLOG_MAX
         } else {
@@ -1886,7 +2432,8 @@ impl Subscriber {
                 );
             }
         }
-        self.pending.push_back((stamp.unwrap_or(RtpStamp { seq: 0, ts: 0 }), frame.to_vec()));
+        self.pending
+            .push_back((stamp.unwrap_or(RtpStamp { seq: 0, ts: 0 }), frame.to_vec()));
     }
 
     /// Defer a frame the client's socket would not take — whole (`sent` = 0) or
@@ -1903,7 +2450,7 @@ impl Subscriber {
         zombie_after: Duration,
     ) -> bool {
         self.frames_deferred = self.frames_deferred.saturating_add(1);
-        self.queue_pending(stamp, frame);
+        self.queue_pending_raw(stamp, frame);
         self.pending_sent = sent;
         self.drain_pending(now, zombie_after)
     }
@@ -2285,9 +2832,7 @@ pub struct RegistrySnapshot {
 
 impl ChannelRegistry {
     pub fn new(cfg: ChannelCfg) -> Self {
-        let leave_delay_ms = Arc::new(AtomicU64::new(
-            cfg.leave_delay.as_millis() as u64,
-        ));
+        let leave_delay_ms = Arc::new(AtomicU64::new(cfg.leave_delay.as_millis() as u64));
         let snapshot_hub = crate::snapshot::SnapshotHub::new(cfg.snapshot.clone());
         Self {
             channels: Mutex::new(HashMap::new()),
@@ -2525,8 +3070,7 @@ impl ChannelRegistry {
         };
         if after != before {
             if let Some(reg) = ch.registry.upgrade() {
-                reg.active_subs
-                    .fetch_sub(before - after, Ordering::Relaxed);
+                reg.active_subs.fetch_sub(before - after, Ordering::Relaxed);
             }
             return true;
         }
@@ -2597,9 +3141,7 @@ impl ChannelRegistry {
                 position: POSITION_LIVE.to_string(),
                 verdict: verdict_of(st.lifecycle, st.last_data_at, now),
                 upstream_sessions: upstream_sessions_of(st.lifecycle, st.udp_fd.is_some()),
-                last_data_secs_ago: st
-                    .last_data_at
-                    .map(|at| now.duration_since(at).as_secs()),
+                last_data_secs_ago: st.last_data_at.map(|at| now.duration_since(at).as_secs()),
                 last_reason: st.last_reason.clone(),
                 mode_switches_total: st.mode_switches_total,
                 probe_drops_total: st.probe_drops_total,
@@ -2686,7 +3228,11 @@ impl ChannelRegistry {
                 pending_drops_total: 0,
                 pending_stalls_total: 0,
                 stream_kbps: 0,
-                fcc: if p.phase >= 2 { "unicast" } else { "requesting" },
+                fcc: if p.phase >= 2 {
+                    "unicast"
+                } else {
+                    "requesting"
+                },
                 // No channel object yet (this row exists precisely because the
                 // multicast join has not happened), so there is nothing to read
                 // the burst counters from; the real row takes over once joined.
@@ -2746,7 +3292,12 @@ impl ChannelRegistry {
         direct_fd: Option<OwnedFd>,
         live_jump: bool,
     ) -> io::Result<Subscription> {
-        self.subscribe_impl(key, peer, direct_fd, Some(Handover::with_live_jump(live_jump)))
+        self.subscribe_impl(
+            key,
+            peer,
+            direct_fd,
+            Some(Handover::with_live_jump(live_jump)),
+        )
     }
 
     fn subscribe_impl(
@@ -2935,6 +3486,8 @@ impl ChannelRegistry {
                 hold_queue: VecDeque::new(),
                 pending: VecDeque::new(),
                 pending_sent: 0,
+                ts_shift: 0,
+                continuity: None,
                 handover_backlog: false,
                 pending_dropped: 0,
                 pending_stalls: 0,
@@ -2946,6 +3499,7 @@ impl ChannelRegistry {
                 frames_dropped: 0,
                 live_track: false,
                 await_restart: None,
+                reanchor_probe: VecDeque::new(),
                 last_skip_at: None,
                 live_skips: 0,
                 win_prev_frames_sent: 0,
@@ -3124,7 +3678,10 @@ fn evict_and_finish(channel: &Arc<Channel>, reason: &str) {
     // re-resolves instead of hanging.
     channel.state_cond.notify_all();
 
-    debug!("channel {}:{} finishing: {}", channel.key.mcast_ip, channel.key.port, reason);
+    debug!(
+        "channel {}:{} finishing: {}",
+        channel.key.mcast_ip, channel.key.port, reason
+    );
 
     if let Some(reg) = channel.registry.upgrade() {
         reg.evict_if_present(channel);
@@ -3267,7 +3824,11 @@ fn channel_rx_loop_inner(channel: &Arc<Channel>) {
     // Mode-probe bookkeeping (T-05): while `probe_left > 0` contradicting
     // datagrams can still re-decide the mode; after that it is frozen.
     let strict_ts_probe = channel.cfg.strict_ts_probe;
-    let mut probe_left: u32 = if strict_ts_probe { MODE_PROBE_DATAGRAMS } else { 0 };
+    let mut probe_left: u32 = if strict_ts_probe {
+        MODE_PROBE_DATAGRAMS
+    } else {
+        0
+    };
     let mut probe_votes: u32 = 0;
     // Diagnostics accumulated locally, folded into the channel state under the
     // existing per-datagram lock (no extra lock, no extra allocation).
@@ -3346,10 +3907,7 @@ fn channel_rx_loop_inner(channel: &Arc<Channel>) {
                 Lifecycle::Draining => {
                     // drain_until is the absolute release deadline (probe
                     // connections get 1 s, real viewers the full leave_delay).
-                    let expired = st
-                        .drain_until
-                        .map(|t| Instant::now() >= t)
-                        .unwrap_or(true);
+                    let expired = st.drain_until.map(|t| Instant::now() >= t).unwrap_or(true);
                     if expired {
                         st.lifecycle = Lifecycle::Dying;
                         st.subscribers.clear(); // close write ends → EOF
@@ -3386,8 +3944,7 @@ fn channel_rx_loop_inner(channel: &Arc<Channel>) {
                             st.lifecycle = Lifecycle::Draining;
                             st.drain_until = Some(Instant::now() + PROBE_DRAIN);
                             if let Some(reg) = channel.registry.upgrade() {
-                                reg.orphans_reaped_total
-                                    .fetch_add(1, Ordering::Relaxed);
+                                reg.orphans_reaped_total.fetch_add(1, Ordering::Relaxed);
                             }
                             drop(st);
                             channel.state_cond.notify_all();
@@ -3736,7 +4293,8 @@ fn channel_rx_loop_inner(channel: &Arc<Channel>) {
                         0.0
                     };
                     let stream_kbps =
-                        (win_bytes as f64 * 8.0 / DIAG_INTERVAL.as_secs_f64() / 1000.0).round() as u32;
+                        (win_bytes as f64 * 8.0 / DIAG_INTERVAL.as_secs_f64() / 1000.0).round()
+                            as u32;
                     st.stream_kbps = stream_kbps;
                     let behind_below = stream_kbps.saturating_mul(90) / 100;
                     for sub in st.subscribers.iter_mut() {
@@ -3768,7 +4326,11 @@ fn channel_rx_loop_inner(channel: &Arc<Channel>) {
                             sub.deficit_windows = 0;
                         }
                     }
-                    if diag_recv > 0 && (lost > 0 || diag_backpressure > 0 || diag_pending_drops > 0 || recycled > 0)
+                    if diag_recv > 0
+                        && (lost > 0
+                            || diag_backpressure > 0
+                            || diag_pending_drops > 0
+                            || recycled > 0)
                     {
                         warn!(
                             "channel {}:{} last {} s: received {} frames ({:.2} Mbps), client took \
@@ -3796,20 +4358,17 @@ fn channel_rx_loop_inner(channel: &Arc<Channel>) {
                     diag_recycled = reorder.recycled;
                     diag_deadline = now + DIAG_INTERVAL;
                 }
-                st.reorder_recovered_total = st
-                    .reorder_recovered_total
-                    .saturating_add(reorder_recovered);
+                st.reorder_recovered_total =
+                    st.reorder_recovered_total.saturating_add(reorder_recovered);
                 st.reorder_lost_total = reorder.lost;
                 st.reorder_recycled_total = reorder.recycled;
                 // Backlog overflow: the engine threw frames away because one
                 // client stopped draining for seconds — never the network's fault.
-                st.pending_drops_total = st
-                    .pending_drops_total
-                    .saturating_add(pending_dropped_batch);
+                st.pending_drops_total =
+                    st.pending_drops_total.saturating_add(pending_dropped_batch);
                 diag_pending_drops = diag_pending_drops.saturating_add(pending_dropped_batch);
-                st.pending_stalls_total = st
-                    .pending_stalls_total
-                    .saturating_add(pending_stalls_batch);
+                st.pending_stalls_total =
+                    st.pending_stalls_total.saturating_add(pending_stalls_batch);
                 pending_dropped_batch = 0;
                 pending_stalls_batch = 0;
                 reorder_recovered = 0;
@@ -3890,15 +4449,23 @@ fn channel_rx_loop_inner(channel: &Arc<Channel>) {
                             // Armed (the rendezvous, or the session's deadline):
                             // hand over everything the client still needs, in
                             // sequence order.
+                            // Wait for any in-flight unicast write to publish its
+                            // final sequence before taking the boundary snapshot.
+                            // An armed unicast session stops at that write, so no
+                            // later frame can interleave with this flush.
+                            let _write_gate = h.lock_write();
                             let target = h.delivered_seq();
-                            let queued: Vec<(RtpStamp, Vec<u8>)> = sub.hold_queue.drain(..).collect();
+                            let queued: Vec<(RtpStamp, Vec<u8>)> =
+                                sub.hold_queue.drain(..).collect();
                             // If the queue still holds the frame right after the
                             // burst's progress, the client's stream continues
                             // without a hole — that is a seamless handover even
                             // when the session gave up waiting for the exact
                             // rendezvous (the operator's server often stops on
                             // that very frame).
-                            if let (Some(first), Some(t)) = (queued.first().map(|(s, _)| s.seq), target) {
+                            if let (Some(first), Some(t)) =
+                                (queued.first().map(|(s, _)| s.seq), target)
+                            {
                                 if first.wrapping_sub(t) as i16 <= 1 {
                                     h.mark_met();
                                 }
@@ -3997,7 +4564,8 @@ fn channel_rx_loop_inner(channel: &Arc<Channel>) {
                                         worst = Some((i, missing, ts_delta));
                                     }
                                 }
-                                let (worst_off, worst_missing, worst_ts) = worst.unwrap_or((0, 0, 0));
+                                let (worst_off, worst_missing, worst_ts) =
+                                    worst.unwrap_or((0, 0, 0));
                                 warn!(
                                     "handover subscriber #{}: the buffered multicast is missing {} \
                                      frames in {} gap(s) ({} held of {} expected; largest gap {} \
@@ -4019,6 +4587,7 @@ fn channel_rx_loop_inner(channel: &Arc<Channel>) {
                                     worst_ts as f64 / (worst_missing + 1).max(1) as f64
                                 );
                             }
+                            let injected_cached = !inject.is_empty();
                             for pkt in inject {
                                 sub.queue_pending(None, &pkt);
                             }
@@ -4044,6 +4613,7 @@ fn channel_rx_loop_inner(channel: &Arc<Channel>) {
                             // wait for the next random-access frame instead — a short freeze,
                             // then a clean picture.
                             sub.await_restart = None;
+                            sub.reanchor_probe.clear();
                             let off_by = h.hole_packets();
                             // `None` = the hole could not be measured (no multicast frame
                             // ever arrived), a negative value = it wrapped: both mean "not
@@ -4060,15 +4630,34 @@ fn channel_rx_loop_inner(channel: &Arc<Channel>) {
                             // had 1–47 missing TS packets at the seam and the
                             // picture stayed broken until the next IDR. A short
                             // freeze is the cheaper trade.
-                            let missing = if expected > 0 {
+                            let mut missing = if expected > 0 {
                                 (expected - queued.len() as i32).max(0)
                             } else {
                                 0
                             };
-                            let holey = handover_window_is_holey(expected, queued.len());
+                            let needed_start = queued
+                                .iter()
+                                .position(|(s, _)| {
+                                    target
+                                        .map(|t| s.seq.wrapping_sub(t) as i16 > 0)
+                                        .unwrap_or(true)
+                                })
+                                .unwrap_or(queued.len());
+                            let seam_missing = target.is_some()
+                                && needed_start < queued.len()
+                                && queued[needed_start].0.seq
+                                    != target.expect("checked").wrapping_add(1);
+                            if seam_missing {
+                                missing = missing.saturating_add(1);
+                            }
+                            let holey =
+                                handover_window_is_holey(expected, queued.len()) || seam_missing;
                             if (!h.met() && off_far) || holey {
                                 let why = if holey {
-                                    format!("the window is missing {} of {} frames", missing, expected)
+                                    format!(
+                                        "the window is missing {} of {} frames",
+                                        missing, expected
+                                    )
                                 } else {
                                     format!(
                                         "the multicast is {} the client's stream",
@@ -4085,8 +4674,152 @@ fn channel_rx_loop_inner(channel: &Arc<Channel>) {
                                      the decoder",
                                     sub.id, why
                                 );
+                                let seam_ok = target.is_none()
+                                    || (needed_start < queued.len()
+                                        && queued[needed_start].0.seq
+                                            == target.expect("checked").wrapping_add(1));
+                                // A hole used to discard the whole window and freeze
+                                // the picture until a new IDR arrived from the live
+                                // socket (up to several seconds). Keep the complete
+                                // AU prefix before the first hole for continuity, and
+                                // jump straight to an already-buffered IDR after the
+                                // last hole. Only a contiguous decodable suffix is
+                                // eligible; partial AUs and mid-GOP frames are never
+                                // handed to the decoder.
+                                let salvage = holey
+                                    .then(|| {
+                                        salvage_handover_window(&queued, needed_start, seam_ok)
+                                    })
+                                    .flatten()
+                                    .filter(|p| p.tail_start.is_some());
+                                if let Some(plan) = salvage {
+                                    let tail_start = plan.tail_start.expect("filtered");
+                                    let prefix_out = plan.prefix_end.saturating_sub(needed_start);
+                                    let tail_out = queued.len().saturating_sub(tail_start);
+                                    let clock_shift = salvage_clock_shift(
+                                        &queued,
+                                        needed_start,
+                                        plan.prefix_end,
+                                        tail_start,
+                                        h.delivered_video_pts(),
+                                    );
+                                    info!(
+                                        "handover subscriber #{}: salvaging {} contiguous prefix \
+                                         frame(s) before the first hole + {} cached decodable \
+                                         frames from the IDR suffix after the last hole \
+                                         (seq {:?}), avoiding the re-anchor freeze",
+                                        sub.id,
+                                        prefix_out,
+                                        tail_out,
+                                        queued.get(tail_start).map(|(s, _)| s.seq)
+                                    );
+                                    sub.hold_queue.clear();
+                                    sub.reanchor_probe.clear();
+                                    sub.await_restart = None;
+                                    sub.handover_backlog = true;
+                                    h.set_queue_first(None);
+                                    if !injected_cached {
+                                        let mut has_pat = false;
+                                        let mut has_pmt = false;
+                                        for idx in (needed_start..plan.prefix_end)
+                                            .chain(tail_start..queued.len())
+                                        {
+                                            for p in queued[idx].1.chunks_exact(TS_PACKET_SIZE) {
+                                                match psi_kind(p, None) {
+                                                    Some(PsiKind::Pat) => has_pat = true,
+                                                    Some(PsiKind::Pmt) => has_pmt = true,
+                                                    _ => {}
+                                                }
+                                            }
+                                        }
+                                        if !(has_pat && has_pmt) {
+                                            for pkt in h.psi_injection() {
+                                                sub.queue_pending(None, &pkt);
+                                            }
+                                        }
+                                    }
+                                    let mut queued_out = 0usize;
+                                    // From here on every emitted packet passes the
+                                    // same continuity state: prefix first, then the
+                                    // re-anchored suffix and all subsequent live data.
+                                    sub.continuity = Some(TsContinuity::default());
+                                    for idx in needed_start..plan.prefix_end {
+                                        let (entry_stamp, bytes) = &queued[idx];
+                                        if queued_out == 0 {
+                                            h.set_flush_first(*entry_stamp);
+                                        }
+                                        sub.queue_pending(Some(*entry_stamp), bytes);
+                                        queued_out += 1;
+                                    }
+                                    if let Some(shift) = clock_shift {
+                                        sub.ts_shift = shift;
+                                        info!(
+                                            "handover subscriber #{}: closing the lost-time clock \
+                                             gap by subtracting {} ticks from the rescued suffix \
+                                             and all following PTS/DTS/PCR ({} ms)",
+                                            sub.id,
+                                            shift,
+                                            shift / 90
+                                        );
+                                    }
+                                    if let Some(continuity) = sub.continuity.as_mut() {
+                                        continuity.begin_splice();
+                                    }
+                                    // From the IDR onward every frame carries the
+                                    // subscriber's compressed timeline (including
+                                    // audio and PCR, so A/V sync is preserved).
+                                    for idx in tail_start..queued.len() {
+                                        let (entry_stamp, bytes) = &queued[idx];
+                                        if queued_out == 0 {
+                                            h.set_flush_first(*entry_stamp);
+                                        }
+                                        sub.queue_pending(Some(*entry_stamp), bytes);
+                                        queued_out += 1;
+                                    }
+                                    // The frame that triggered this flush is not in
+                                    // the hold snapshot yet. Append it after the
+                                    // rescued suffix unless the client already has
+                                    // it; dropping it would create a fresh seam hole.
+                                    let already_delivered = stamp.is_some_and(|s| {
+                                        target.is_some_and(|t| s.seq.wrapping_sub(t) as i16 <= 0)
+                                    });
+                                    if !matches!(verdict, Some(Observe::Caught))
+                                        && !already_delivered
+                                    {
+                                        if let Some(s) = stamp {
+                                            sub.queue_pending(Some(s), frame);
+                                        } else {
+                                            sub.queue_pending(None, frame);
+                                        }
+                                        queued_out += 1;
+                                    }
+                                    sub.pending_since = Some(now);
+                                    sub.pending_peak = sub.pending.len();
+                                    h.mark_released();
+                                    let pending_before = sub.pending_dropped;
+                                    let stalls_before = sub.pending_stalls;
+                                    let sent_before = sub.frames_sent;
+                                    let alive = sub.drain_pending(now, zombie_after);
+                                    diag_sent = diag_sent.saturating_add(
+                                        sub.frames_sent.saturating_sub(sent_before),
+                                    );
+                                    pending_dropped_batch = pending_dropped_batch
+                                        .saturating_add(sub.pending_dropped - pending_before);
+                                    pending_stalls_batch = pending_stalls_batch
+                                        .saturating_add(sub.pending_stalls - stalls_before);
+                                    if !alive {
+                                        dropped.push(sub.id);
+                                    }
+                                    info!(
+                                        "handover subscriber #{}: salvaged {} buffered frame(s) \
+                                         for immediate delivery (no decoder wait)",
+                                        sub.id, queued_out
+                                    );
+                                    continue;
+                                }
                                 queued.clear();
                                 sub.hold_queue.clear();
+                                sub.reanchor_probe.clear();
                                 sub.await_restart = Some(now + REANCHOR_WAIT);
                                 h.set_queue_first(None);
                                 h.mark_released();
@@ -4097,45 +4830,92 @@ fn channel_rx_loop_inner(channel: &Arc<Channel>) {
                             // [`HANDOVER_BACKLOG_MAX`] and not by the live ceiling (see
                             // `queue_pending`).
                             sub.handover_backlog = true;
-                            if h.live_jump() {
-                                // `?fcc_handover=live`: never make the client catch
-                                // up. Keep only the newest window, and only when it
-                                // can start on a random-access frame: a mid-GOP cut is
-                                // 花屏 until the next I-frame (the 2026-12-12 4K
-                                // capture started on a TRAIL_N and stayed broken for
-                                // ≈1 s). When no such frame exists nearby, the whole
-                                // backlog is handed over instead — one GOP of extra
-                                // latency beats corruption.
-                                let cut =
-                                    live_skip_len(&queued, HANDOVER_CATCHUP_KEEP, queued.len())
-                                        .unwrap_or(0);
-                                if cut > 0 {
-                                    let first = queued.first().map(|(s, _)| s.seq);
-                                    let ms = cut as u64 * 1000 / 1100;
-                                    pending_dropped_batch =
-                                        pending_dropped_batch.saturating_add(cut as u64);
-                                    sub.pending_dropped =
-                                        sub.pending_dropped.saturating_add(cut as u64);
-                                    queued.drain(..cut);
-                                    info!(
-                                        "handover subscriber #{}: live mode — skipped {} frames \
-                                         (≈{} ms, from seq {:?}) so the client never has to catch \
-                                         up; keeping the newest {} buffered frames",
-                                        sub.id,
-                                        cut,
-                                        ms,
-                                        first,
-                                        queued.len()
-                                    );
-                                } else if queued.len() > HANDOVER_CATCHUP_KEEP {
-                                    info!(
-                                        "handover subscriber #{}: live mode — no random-access \
-                                         frame to cut on in the newest {} buffered frames; handing \
-                                         the backlog over instead of a mid-GOP cut",
-                                        sub.id,
-                                        queued.len()
-                                    );
+                            // The rendezvous proves the *media clocks* line up, not
+                            // that the held queue is safe to write at once. The
+                            // multicast kept advancing while the unicast burst was
+                            // arriving faster than real time, so by this point the
+                            // queue can be many seconds ahead of the burst's last
+                            // frame. Flushing all of it to the player produces a
+                            // multi-second burst; its demux/decode buffers fill, the
+                            // engine's pending queue drops arbitrary (reference)
+                            // frames, and the decoder reports missing references.
+                            //
+                            // Default mode: hand the complete continuation over.
+                            // The unicast burst stops at an arbitrary RTP datagram,
+                            // not necessarily at a PES/access-unit boundary. Cutting
+                            // the multicast side to a newer IDR removes the rest of
+                            // the burst's final PES too: FFmpeg then reports
+                            // "Packet corrupt" at the burst's last DTS and the HEVC
+                            // decoder skips an undecodable NAL before reaching the
+                            // new IDR. A clean IDR cannot repair a truncated AU
+                            // that was already put on the wire.
+                            //
+                            // The hold queue is therefore replayed contiguously from
+                            // `delivered + 1`; pending is allowed to hold the whole
+                            // hand-over window (HANDOVER_BACKLOG_MAX). The scanner
+                            // below is only used by the explicit live mode, which
+                            // trades that catch-up latency for a short GOP.
+                            let cut = if h.live_jump() {
+                                live_skip_len(&queued, HANDOVER_CATCHUP_KEEP, queued.len())
+                                    .or_else(|| latest_decodable_cut(&queued))
+                                    .unwrap_or(0)
+                            } else {
+                                0
+                            };
+                            if cut > 0 {
+                                let first = queued.first().map(|(s, _)| s.seq);
+                                let skipped_ms = queued
+                                    .get(cut)
+                                    .zip(queued.first())
+                                    .map(|(next, first)| {
+                                        next.0.ts.wrapping_sub(first.0.ts) as i32 / 90
+                                    })
+                                    .unwrap_or(0);
+                                pending_dropped_batch =
+                                    pending_dropped_batch.saturating_add(cut as u64);
+                                sub.pending_dropped =
+                                    sub.pending_dropped.saturating_add(cut as u64);
+                                queued.drain(..cut);
+                                info!(
+                                    "handover subscriber #{}: live-edge hand-over — skipped {} \
+                                     stale multicast frames (≈{} ms, from seq {:?}) up to the \
+                                     newest decodable access unit; keeping {} buffered frames",
+                                    sub.id,
+                                    cut,
+                                    skipped_ms,
+                                    first,
+                                    queued.len()
+                                );
+                                // The cut can remove the only PAT/PMT that the kept
+                                // tail carried. If the full queue already needed
+                                // cached PSI it was queued above; otherwise inject
+                                // the remembered pair now so the new IDR starts with
+                                // a program map.
+                                if !injected_cached {
+                                    let has_pat = queued.iter().any(|(_, bytes)| {
+                                        bytes
+                                            .chunks_exact(TS_PACKET_SIZE)
+                                            .any(|p| psi_kind(p, None) == Some(PsiKind::Pat))
+                                    });
+                                    let has_pmt = queued.iter().any(|(_, bytes)| {
+                                        bytes
+                                            .chunks_exact(TS_PACKET_SIZE)
+                                            .any(|p| psi_kind(p, None) == Some(PsiKind::Pmt))
+                                    });
+                                    if !(has_pat && has_pmt) {
+                                        for pkt in h.psi_injection() {
+                                            sub.queue_pending(None, &pkt);
+                                        }
+                                    }
                                 }
+                            } else if queued.len() > HANDOVER_CATCHUP_KEEP {
+                                info!(
+                                    "handover subscriber #{}: {} buffered frames and no complete \
+                                     decodable access unit found — handing the backlog over \
+                                     instead of cutting mid-GOP",
+                                    sub.id,
+                                    queued.len()
+                                );
                             }
                             for (stamp, bytes) in queued {
                                 let seq = stamp.seq;
@@ -4178,7 +4958,10 @@ fn channel_rx_loop_inner(channel: &Arc<Channel>) {
                             }
                             pending_stalls_batch = pending_stalls_batch
                                 .saturating_add(sub.pending_stalls - stalls_before);
-                            if matches!(verdict, Some(Observe::Caught)) {
+                            let already_delivered = stamp.is_some_and(|s| {
+                                target.is_some_and(|t| s.seq.wrapping_sub(t) as i16 <= 0)
+                            });
+                            if matches!(verdict, Some(Observe::Caught)) || already_delivered {
                                 // …and this frame is one the client already has.
                                 h.note_held_drop();
                                 continue;
@@ -4215,6 +4998,68 @@ fn channel_rx_loop_inner(channel: &Arc<Channel>) {
                     // the wire before one arrives. The deadline ends the wait even on a
                     // stream that never sets the flag — a freeze must not last forever.
                     if let Some(until) = sub.await_restart {
+                        if let Some(s) = stamp {
+                            sub.reanchor_probe.push_back((s, frame.to_vec()));
+                            let restart_at =
+                                restart_frame_indices(sub.reanchor_probe.make_contiguous())
+                                    .into_iter()
+                                    .next();
+                            if let Some(start) = restart_at {
+                                let first = sub.reanchor_probe.get(start).map(|(s, _)| s.seq);
+                                for _ in 0..start {
+                                    sub.reanchor_probe.pop_front();
+                                    sub.pending_dropped = sub.pending_dropped.saturating_add(1);
+                                    pending_dropped_batch = pending_dropped_batch.saturating_add(1);
+                                }
+                                sub.await_restart = None;
+                                info!(
+                                    "subscriber #{}: re-anchored on a decodable video access unit \
+                                     (seq {:?}) after discarding {} earlier probe frames",
+                                    sub.id, first, start
+                                );
+                            } else if now >= until {
+                                // No decodable start arrived within the deadline. Preserve the
+                                // old bounded-freeze fallback, but deliver only the newest frame
+                                // rather than replaying a mid-GOP probe as a burst.
+                                let drop = sub.reanchor_probe.len().saturating_sub(1);
+                                for _ in 0..drop {
+                                    sub.reanchor_probe.pop_front();
+                                    sub.pending_dropped = sub.pending_dropped.saturating_add(1);
+                                    pending_dropped_batch = pending_dropped_batch.saturating_add(1);
+                                }
+                                sub.await_restart = None;
+                                info!(
+                                    "subscriber #{}: re-anchored on the first frame after the wait \
+                                     (no decodable video access unit arrived)",
+                                    sub.id
+                                );
+                            } else {
+                                while sub.reanchor_probe.len() > REANCHOR_PROBE_FRAMES {
+                                    sub.reanchor_probe.pop_front();
+                                    sub.pending_dropped = sub.pending_dropped.saturating_add(1);
+                                    pending_dropped_batch = pending_dropped_batch.saturating_add(1);
+                                }
+                                continue;
+                            }
+                            let pending_before = sub.pending_dropped;
+                            let stalls_before = sub.pending_stalls;
+                            let sent_before = sub.frames_sent;
+                            let probe_frames: Vec<_> = sub.reanchor_probe.drain(..).collect();
+                            for (probe_stamp, probe_frame) in probe_frames {
+                                sub.queue_pending(Some(probe_stamp), &probe_frame);
+                            }
+                            if !sub.drain_pending(now, zombie_after) {
+                                dropped.push(sub.id);
+                                continue;
+                            }
+                            diag_sent = diag_sent
+                                .saturating_add(sub.frames_sent.saturating_sub(sent_before));
+                            pending_dropped_batch = pending_dropped_batch
+                                .saturating_add(sub.pending_dropped.saturating_sub(pending_before));
+                            pending_stalls_batch = pending_stalls_batch
+                                .saturating_add(sub.pending_stalls.saturating_sub(stalls_before));
+                            continue;
+                        }
                         let restart = is_restart_frame(frame);
                         if restart || now >= until {
                             sub.await_restart = None;
@@ -4250,8 +5095,8 @@ fn channel_rx_loop_inner(channel: &Arc<Channel>) {
                         diag_sent = diag_sent.saturating_add(sub.frames_sent - sent_before);
                         pending_dropped_batch = pending_dropped_batch
                             .saturating_add(sub.pending_dropped - pending_before);
-                        pending_stalls_batch = pending_stalls_batch
-                            .saturating_add(sub.pending_stalls - stalls_before);
+                        pending_stalls_batch =
+                            pending_stalls_batch.saturating_add(sub.pending_stalls - stalls_before);
                         // Two phases for a client that is behind. Phase 1 only
                         // *classifies* it: a client that cannot clear 3/4 of a
                         // hand-over backlog within [`CATCHUP_GRACE`] is switched to
@@ -4296,7 +5141,9 @@ fn channel_rx_loop_inner(channel: &Arc<Channel>) {
                             // `PENDING_FRAMES_MAX`. Classifying a stalled client is
                             // what turned "one short stall" into lost content in the
                             // e2e `deep` shape.
-                            if writable && !sub.live_track && now.duration_since(since) >= CATCHUP_GRACE
+                            if writable
+                                && !sub.live_track
+                                && now.duration_since(since) >= CATCHUP_GRACE
                             {
                                 let progressed = sub.pending.len() * CATCHUP_PROGRESS_DEN
                                     < sub.pending_peak * CATCHUP_PROGRESS_NUM;
@@ -4333,7 +5180,10 @@ fn channel_rx_loop_inner(channel: &Arc<Channel>) {
                             }
 
                             // Phase 2 — keep a permanently-behind client near live.
-                            if writable && sub.live_track && sub.pending.len() > LIVE_HIGH_WATER_FRAMES {
+                            if writable
+                                && sub.live_track
+                                && sub.pending.len() > LIVE_HIGH_WATER_FRAMES
+                            {
                                 let throttled = sub
                                     .last_skip_at
                                     .map(|t| now.duration_since(t) < LIVE_SKIP_MIN_INTERVAL)
@@ -4402,7 +5252,15 @@ fn channel_rx_loop_inner(channel: &Arc<Channel>) {
                     let sent_before = sub.frames_sent;
                     let pending_before = sub.pending_dropped;
                     let stalls_before = sub.pending_stalls;
-                    let outcome = sub.write_frame(frame, now, zombie_after);
+                    let rewritten = (sub.ts_shift != 0 || sub.continuity.is_some()).then(|| {
+                        let mut outbound = shift_ts_timestamps(frame, sub.ts_shift);
+                        if let Some(continuity) = sub.continuity.as_mut() {
+                            continuity.repair(&mut outbound);
+                        }
+                        outbound
+                    });
+                    let outbound = rewritten.as_deref().unwrap_or(frame);
+                    let outcome = sub.write_frame(outbound, now, zombie_after);
                     match outcome {
                         WriteOutcome::Dead => dropped.push(sub.id),
                         WriteOutcome::Written => {
@@ -4418,7 +5276,7 @@ fn channel_rx_loop_inner(channel: &Arc<Channel>) {
                                 _ => 0,
                             };
                             diag_backpressure = diag_backpressure.saturating_add(1);
-                            if !sub.defer_frame(stamp, frame, already, now, zombie_after) {
+                            if !sub.defer_frame(stamp, outbound, already, now, zombie_after) {
                                 dropped.push(sub.id);
                             }
                             diag_sent = diag_sent.saturating_add(sub.frames_sent - sent_before);
@@ -4458,12 +5316,15 @@ fn channel_rx_loop_inner(channel: &Arc<Channel>) {
                     drop(st);
                     // Release the global subscription counter for each reaped sub.
                     if let Some(reg) = channel.registry.upgrade() {
-                        reg.active_subs
-                            .fetch_sub(before - after, Ordering::Relaxed);
+                        reg.active_subs.fetch_sub(before - after, Ordering::Relaxed);
                     }
                     warn!(
                         "channel {}:{} dropped {} slow/dead subscriber(s) ({} → {})",
-                        key.mcast_ip, key.port, dropped.len(), before, after
+                        key.mcast_ip,
+                        key.port,
+                        dropped.len(),
+                        before,
+                        after
                     );
                     if drain_started {
                         info!(
@@ -4492,11 +5353,7 @@ fn channel_rx_loop_inner(channel: &Arc<Channel>) {
         "channel {}:{} rx thread exiting — reorder window: loss {} (gaps the window stepped over: \
          kernel/network drops or a sequence restart), recovered {} (out-of-order rescued), \
          slot_recycles {}",
-        key.mcast_ip,
-        key.port,
-        reorder.lost,
-        reorder.reordered,
-        reorder.recycled
+        key.mcast_ip, key.port, reorder.lost, reorder.reordered, reorder.recycled
     );
 }
 
@@ -4708,10 +5565,9 @@ fn new_pipe() -> io::Result<(OwnedFd, OwnedFd)> {
         libc::fcntl(r, libc::F_SETFL, libc::O_NONBLOCK);
         libc::fcntl(w, libc::F_SETFL, libc::O_NONBLOCK);
     }
-    Ok((
-        unsafe { OwnedFd::from_raw_fd(r) },
-        unsafe { OwnedFd::from_raw_fd(w) },
-    ))
+    Ok((unsafe { OwnedFd::from_raw_fd(r) }, unsafe {
+        OwnedFd::from_raw_fd(w)
+    }))
 }
 
 /// Join a multicast group; returns a raw **non-blocking** UDP socket fd plus the
@@ -4751,7 +5607,8 @@ fn join_multicast_raw(
     // request on the harness), and this buffer is the only thing absorbing the
     // time the rx thread is not reading — a 0.3 MB buffer at 9.37 Mbps is 250 ms.
     let (got, forced) =
-        match crate::iface::set_socket_buffer(fd, crate::iface::BufferKind::Recv, recv_buffer_size) {
+        match crate::iface::set_socket_buffer(fd, crate::iface::BufferKind::Recv, recv_buffer_size)
+        {
             Ok(v) => v,
             Err(e) => {
                 warn!("SO_RCVBUF on the multicast socket failed: {}", e);
@@ -4825,7 +5682,9 @@ fn join_multicast_raw(
         imr_multiaddr: libc::in_addr {
             s_addr: u32::from(multicast_ip).to_be(),
         },
-        imr_address: libc::in_addr { s_addr: libc::INADDR_ANY },
+        imr_address: libc::in_addr {
+            s_addr: libc::INADDR_ANY,
+        },
         imr_ifindex: iface_index,
     };
     let ret = unsafe {
@@ -5039,11 +5898,7 @@ mod tests {
 
     #[test]
     fn drain_starts_only_from_active_with_no_viewers() {
-        for lifecycle in [
-            Lifecycle::Joining,
-            Lifecycle::Draining,
-            Lifecycle::Dying,
-        ] {
+        for lifecycle in [Lifecycle::Joining, Lifecycle::Draining, Lifecycle::Dying] {
             let mut st = empty_state(lifecycle);
             assert!(
                 !start_drain_if_last_viewer_left(&mut st, 10_000, false),
@@ -5057,7 +5912,10 @@ mod tests {
         let mut st = empty_state(Lifecycle::Active);
         assert!(start_drain_if_last_viewer_left(&mut st, 10_000, false));
         assert_eq!(st.lifecycle, Lifecycle::Draining);
-        let window = st.drain_until.unwrap().saturating_duration_since(Instant::now());
+        let window = st
+            .drain_until
+            .unwrap()
+            .saturating_duration_since(Instant::now());
         assert!(window > Duration::from_secs(9) && window <= Duration::from_secs(10));
     }
 
@@ -5065,7 +5923,10 @@ mod tests {
     fn drain_window_is_short_for_probe_connections() {
         let mut st = empty_state(Lifecycle::Active);
         assert!(start_drain_if_last_viewer_left(&mut st, 10_000, true));
-        let window = st.drain_until.unwrap().saturating_duration_since(Instant::now());
+        let window = st
+            .drain_until
+            .unwrap()
+            .saturating_duration_since(Instant::now());
         assert!(
             window <= PROBE_DRAIN,
             "probe drain must stay short ({} ms), got {:?}",
@@ -5151,7 +6012,8 @@ mod tests {
     }
 
     #[test]
-    fn looks_like_mpegts_checks_alignment_and_sync_bytes() {        assert!(looks_like_mpegts(&bare_ts(7)));
+    fn looks_like_mpegts_checks_alignment_and_sync_bytes() {
+        assert!(looks_like_mpegts(&bare_ts(7)));
         assert!(looks_like_mpegts(&bare_ts(1)));
         // Not 188-aligned → reject (a player's demuxer would desync).
         let mut short = bare_ts(2);
@@ -5285,7 +6147,13 @@ mod tests {
         // first packet that arrives out of order cannot cost the client PAT/PMT.
         for seq in 100..107u16 {
             assert!(matches!(
-                w.feed(RtpStamp { seq, ts: seq as u32 }, &f(seq)),
+                w.feed(
+                    RtpStamp {
+                        seq,
+                        ts: seq as u32
+                    },
+                    &f(seq)
+                ),
                 ReorderFeed::Buffered
             ));
         }
@@ -5336,19 +6204,37 @@ mod tests {
         let mut w = ReorderWindow::new();
         let f = |seq: u16| -> Vec<u8> { vec![seq as u8; 8] };
         for seq in 0..REORDER_INIT_COLLECT as u16 {
-            w.feed(RtpStamp { seq, ts: seq as u32 }, &f(seq));
+            w.feed(
+                RtpStamp {
+                    seq,
+                    ts: seq as u32,
+                },
+                &f(seq),
+            );
         }
         // A hole wider than the window: the base walks forward while the frames
         // buffered for the old lap stay behind in their slots.
         for seq in 100..(100 + REORDER_WINDOW as u16 + 4) {
-            w.feed(RtpStamp { seq, ts: seq as u32 }, &f(seq));
+            w.feed(
+                RtpStamp {
+                    seq,
+                    ts: seq as u32,
+                },
+                &f(seq),
+            );
         }
 
         // Run two more full laps and collect everything that comes out.
         let mut delivered: Vec<u16> = Vec::new();
         let start = 200u16;
         for seq in start..(start + 2 * REORDER_WINDOW as u16) {
-            let frames = match w.feed(RtpStamp { seq, ts: seq as u32 }, &f(seq)) {
+            let frames = match w.feed(
+                RtpStamp {
+                    seq,
+                    ts: seq as u32,
+                },
+                &f(seq),
+            ) {
                 ReorderFeed::Now(follow) => {
                     delivered.push(seq);
                     follow
@@ -5381,7 +6267,13 @@ mod tests {
         // Same slot, one lap later: the old occupant can never become `base`
         // again, so it is recycled and the new frame is kept.
         let next_lap = 5 + REORDER_WINDOW as u16;
-        w.store(RtpStamp { seq: next_lap, ts: next_lap as u32 }, &f(next_lap));
+        w.store(
+            RtpStamp {
+                seq: next_lap,
+                ts: next_lap as u32,
+            },
+            &f(next_lap),
+        );
         assert_eq!(w.recycled, 1, "the stale occupant must be recycled");
         assert_eq!(
             w.slots[slot_of(next_lap)].as_ref().map(|(s, _)| s.seq),
@@ -5389,7 +6281,13 @@ mod tests {
             "the newer frame must win the slot"
         );
         // A duplicate of the same sequence is *not* a recycle: the first wins.
-        w.store(RtpStamp { seq: next_lap, ts: next_lap as u32 }, &f(next_lap));
+        w.store(
+            RtpStamp {
+                seq: next_lap,
+                ts: next_lap as u32,
+            },
+            &f(next_lap),
+        );
         assert_eq!(w.recycled, 1);
     }
 
@@ -5401,7 +6299,13 @@ mod tests {
         let mut w = ReorderWindow::new();
         let f = |seq: u16| -> Vec<u8> { vec![seq as u8; 8] };
         for seq in 0..8u16 {
-            w.feed(RtpStamp { seq, ts: seq as u32 }, &f(seq));
+            w.feed(
+                RtpStamp {
+                    seq,
+                    ts: seq as u32,
+                },
+                &f(seq),
+            );
         }
         assert_eq!(w.lost, 0);
         assert_eq!(w.reordered, 0, "the startup collect is not a reorder win");
@@ -5410,7 +6314,13 @@ mod tests {
         // the gap first, counting it lost.
         let far = 8u16 + REORDER_WINDOW as u16;
         assert!(matches!(
-            w.feed(RtpStamp { seq: far, ts: far as u32 }, &f(far)),
+            w.feed(
+                RtpStamp {
+                    seq: far,
+                    ts: far as u32
+                },
+                &f(far)
+            ),
             ReorderFeed::Buffered
         ));
         assert_eq!(w.lost, 1, "the gap starts being declared lost");
@@ -5420,11 +6330,20 @@ mod tests {
         let mut delivered = Vec::new();
         for seq in far.wrapping_add(1)..far.wrapping_add(REORDER_WINDOW as u16) {
             let seq = seq;
-            if let ReorderFeed::Released(v) = w.feed(RtpStamp { seq, ts: seq as u32 }, &f(seq)) {
+            if let ReorderFeed::Released(v) = w.feed(
+                RtpStamp {
+                    seq,
+                    ts: seq as u32,
+                },
+                &f(seq),
+            ) {
                 delivered.extend(v.into_iter().map(|(s, _)| s.seq));
             }
         }
-        assert!(delivered.contains(&far), "the buffered frame is delivered in order");
+        assert!(
+            delivered.contains(&far),
+            "the buffered frame is delivered in order"
+        );
         assert!(w.lost >= 1);
         assert!(
             delivered.windows(2).all(|p| p[0] < p[1]),
@@ -5450,7 +6369,13 @@ mod tests {
                 pkt[4] = 1;
                 pkt[5] = 0x40;
             }
-            (RtpStamp { seq, ts: seq as u32 }, pkt)
+            (
+                RtpStamp {
+                    seq,
+                    ts: seq as u32,
+                },
+                pkt,
+            )
         }
         // Within the window: keep everything (the seamless path is untouched).
         let small: Vec<_> = (0..HANDOVER_CATCHUP_KEEP as u16)
@@ -5480,8 +6405,14 @@ mod tests {
     #[test]
     fn idr_is_recognized_without_the_ts_random_access_flag() {
         let idr = ts_pes_frame(5, true);
-        assert!(!has_random_access(&idr), "the operator's stream sets no RA flag");
-        assert!(is_idr_access_unit(&idr), "the payload IDR must still be found");
+        assert!(
+            !has_random_access(&idr),
+            "the operator's stream sets no RA flag"
+        );
+        assert!(
+            is_idr_access_unit(&idr),
+            "the payload IDR must still be found"
+        );
         assert!(is_restart_frame(&idr));
 
         // A P-slice is not a restart point.
@@ -5503,6 +6434,57 @@ mod tests {
         assert!(!is_idr_access_unit(&mid_au));
     }
 
+    /// Field shape of the operator's 50 fps HEVC 4K bouquet: the PES opens
+    /// with AUD/VPS/SPS/PPS/prefix-SEI in the first RTP datagram and the IDR
+    /// NAL header only appears in a later datagram. The old per-datagram test
+    /// sees neither half as a restart point.
+    #[test]
+    fn idr_split_across_the_pes_payload_is_reported_at_its_first_datagram() {
+        let prefix = ts_pes_frame(39, false); // prefix SEI, no IDR yet
+        let mut continuation = vec![0u8; TS_PACKET_SIZE];
+        continuation[0] = TS_SYNC_BYTE;
+        continuation[1] = 0x00; // same PID 0x21, payload only, no PUSI
+        continuation[2] = 0x21;
+        continuation[3] = 0x10;
+        continuation[4..8].copy_from_slice(&[0, 0, 1, 0x26]); // HEVC IDR_W_RADL
+        assert!(!is_restart_frame(&prefix), "IDR is beyond this datagram");
+        assert!(
+            !is_restart_frame(&continuation),
+            "continuation is not a PES start"
+        );
+
+        let p = ts_pes_frame(1, true);
+        // A real transport stream interleaves audio PES starts with the video
+        // continuation packets. The audio start must not reset the video scan.
+        let mut audio = ts_pes_frame(39, false);
+        audio[7] = 0xC0; // audio stream id; the payload is irrelevant to the scanner
+        let mut mixed = Vec::with_capacity(TS_PACKET_SIZE * 2);
+        mixed.extend_from_slice(&audio);
+        mixed.extend_from_slice(&continuation);
+        let mut frames: Vec<(RtpStamp, Vec<u8>)> = (0..22u16)
+            .map(|i| {
+                (
+                    RtpStamp {
+                        seq: i,
+                        ts: i as u32 * 1800,
+                    },
+                    p.clone(),
+                )
+            })
+            .collect();
+        frames[10].1 = prefix.clone();
+        frames[11].1 = mixed;
+        frames[20].1 = prefix;
+        frames[21].1 = continuation;
+        assert_eq!(restart_frame_indices(&frames), vec![10, 20]);
+        assert_eq!(latest_decodable_cut(&frames), Some(20));
+        assert_eq!(
+            live_skip_len(&frames, 12, frames.len()),
+            Some(10),
+            "the cut must keep the AUD/VPS/SPS/PPS prefix, not start at the slice"
+        );
+    }
+
     /// …and every deliberate jump must then land on that payload IDR instead of
     /// cutting mid-GOP.
     #[test]
@@ -5510,12 +6492,23 @@ mod tests {
         let p_slice = ts_pes_frame(1, true);
         let idr = ts_pes_frame(5, true);
         let mut frames: Vec<(RtpStamp, Vec<u8>)> = (0..1000u16)
-            .map(|i| (RtpStamp { seq: i, ts: i as u32 * 3600 }, p_slice.clone()))
+            .map(|i| {
+                (
+                    RtpStamp {
+                        seq: i,
+                        ts: i as u32 * 3600,
+                    },
+                    p_slice.clone(),
+                )
+            })
             .collect();
         // One IDR sits inside both search windows (live skip: 700..1000; handover
         // cut: 600..800).
         frames[720].1 = idr;
-        assert!(!has_random_access(&frames[720].1), "only the payload says so");
+        assert!(
+            !has_random_access(&frames[720].1),
+            "only the payload says so"
+        );
         assert_eq!(
             live_skip_len(&frames, LIVE_TARGET_FRAMES, LIVE_SKIP_RA_SEARCH),
             Some(720)
@@ -5528,10 +6521,384 @@ mod tests {
     /// seam and keep the picture broken until the next IDR.
     #[test]
     fn any_hole_makes_a_handover_window_unreachable_to_the_decoder() {
-        assert!(!handover_window_is_holey(0, 0), "an unmeasured window is not a hole");
+        assert!(
+            !handover_window_is_holey(0, 0),
+            "an unmeasured window is not a hole"
+        );
         assert!(!handover_window_is_holey(1000, 1000));
         assert!(handover_window_is_holey(1000, 999));
         assert!(handover_window_is_holey(1000, 0));
+    }
+
+    #[test]
+    fn salvage_keeps_only_a_complete_prefix_and_the_cached_idr_suffix() {
+        let p_slice = ts_pes_frame(1, true);
+        let idr = ts_pes_frame(5, true);
+        let mut frames: Vec<_> = (0..40u16)
+            .filter(|seq| *seq != 4 && *seq != 17)
+            .map(|seq| {
+                (
+                    RtpStamp {
+                        seq,
+                        ts: seq as u32 * 3600,
+                    },
+                    p_slice.clone(),
+                )
+            })
+            .collect();
+        for (stamp, bytes) in &mut frames {
+            if stamp.seq == 25 {
+                *bytes = idr.clone();
+            }
+        }
+        let plan = salvage_handover_window(&frames, 0, true).expect("holes are salvageable");
+        // Original seq 0..3 precede the first hole. Seq 3 opens an AU whose
+        // missing continuation may have been seq 4, so only seq 0..2 are
+        // provably complete and safe to release before jumping to the IDR.
+        assert_eq!(plan.prefix_end, 3);
+        assert_eq!(
+            frames[plan.tail_start.expect("IDR after last hole")].0.seq,
+            25
+        );
+        let tail = &frames[plan.tail_start.unwrap()..];
+        assert!(tail
+            .windows(2)
+            .all(|w| w[1].0.seq == w[0].0.seq.wrapping_add(1)));
+        assert!(is_idr_access_unit(&tail[0].1));
+
+        // A discontinuous seam invalidates the prefix but not the clean suffix.
+        let seam = salvage_handover_window(&frames, 0, false).unwrap();
+        assert_eq!(seam.prefix_end, 0);
+        assert_eq!(seam.tail_start, plan.tail_start);
+
+        // With no IDR after the last hole, no tail may be handed to the decoder.
+        let mut no_idr = frames.clone();
+        for (_, bytes) in &mut no_idr {
+            *bytes = p_slice.clone();
+        }
+        let plan = salvage_handover_window(&no_idr, 0, true).unwrap();
+        assert_eq!(plan.prefix_end, 3);
+        assert_eq!(plan.tail_start, None);
+
+        // A completely contiguous window needs no rescue.
+        let contiguous: Vec<_> = (0..20u16)
+            .map(|seq| {
+                (
+                    RtpStamp {
+                        seq,
+                        ts: seq as u32 * 3600,
+                    },
+                    p_slice.clone(),
+                )
+            })
+            .collect();
+        assert_eq!(salvage_handover_window(&contiguous, 0, true), None);
+    }
+
+    #[test]
+    fn salvage_never_ends_the_prefix_mid_access_unit() {
+        let start = ts_pes_frame(1, true);
+        let mut continuation = start.clone();
+        continuation[1] &= !0x40; // same PID, no PES start
+        let frames: Vec<_> = (0..40u16)
+            .filter(|seq| *seq != 8)
+            .map(|seq| {
+                let bytes = if seq % 3 == 0 {
+                    if seq == 12 {
+                        ts_pes_frame(5, true)
+                    } else {
+                        start.clone()
+                    }
+                } else {
+                    continuation.clone()
+                };
+                (
+                    RtpStamp {
+                        seq,
+                        ts: seq as u32 * 3600,
+                    },
+                    bytes,
+                )
+            })
+            .collect();
+        let plan = salvage_handover_window(&frames, 0, true).unwrap();
+        // The missing seq 8 may be the tail of the AU opened by seq 6.
+        // Sending that AU's first two datagrams would present a truncated
+        // frame to FFmpeg, so the safe prefix ends after the seq 3..5 AU.
+        assert_eq!(frames[plan.prefix_end - 1].0.seq, 5);
+        assert_eq!(frames[plan.tail_start.unwrap()].0.seq, 12);
+        assert!(is_idr_access_unit(&frames[plan.tail_start.unwrap()].1));
+    }
+
+    /// The transport random-access flag is advisory. A mid-stream operator can
+    /// set it on a non-IDR frame, and trusting it as the salvage tail hands the
+    /// decoder a mid-GOP suffix. Only a payload-verified restart may be chosen.
+    #[test]
+    fn salvage_tail_ignores_an_advisory_flag_on_a_non_idr_frame() {
+        let p_slice = ts_pes_frame(1, true);
+        let idr = ts_pes_frame(5, true);
+        let mut advisory = p_slice.clone();
+        advisory[3] = (advisory[3] & 0xcf) | 0x30;
+        advisory[4] = 1;
+        advisory[5] = 0x40;
+        assert!(has_random_access(&advisory));
+        assert!(!is_idr_access_unit(&advisory));
+
+        let mut frames: Vec<_> = (0..30u16)
+            .filter(|seq| *seq != 10)
+            .map(|seq| {
+                (
+                    RtpStamp {
+                        seq,
+                        ts: seq as u32 * 3600,
+                    },
+                    p_slice.clone(),
+                )
+            })
+            .collect();
+        for (stamp, bytes) in &mut frames {
+            match stamp.seq {
+                11 => *bytes = advisory.clone(),
+                15 => *bytes = idr.clone(),
+                _ => {}
+            }
+        }
+        assert_eq!(
+            restart_frame_indices(&frames[10..]).into_iter().next(),
+            Some(0),
+            "the loose advisory index is what the old selection used"
+        );
+        let plan = salvage_handover_window(&frames, 0, true).expect("hole and real IDR");
+        assert_eq!(frames[plan.tail_start.expect("payload IDR")].0.seq, 15);
+    }
+
+    /// A single transport datagram that opens a video (0xE0) or audio (0xC0)
+    /// PES with real PTS/DTS fields; `nal` is placed after the optional header.
+    fn ts_clock_pes_frame(stream_id: u8, nal: Option<u8>, pts: u64, dts: Option<u64>) -> Vec<u8> {
+        let mut pkt = vec![0u8; TS_PACKET_SIZE];
+        pkt[0] = TS_SYNC_BYTE;
+        pkt[1] = 0x40;
+        pkt[2] = 0x21;
+        pkt[3] = 0x10;
+        pkt[4..10].copy_from_slice(&[0x00, 0x00, 0x01, stream_id, 0x00, 0x00]);
+        pkt[10] = 0x80;
+        pkt[11] = if dts.is_some() { 0xc0 } else { 0x80 };
+        let header_len = if dts.is_some() { 10 } else { 5 };
+        pkt[12] = header_len;
+        write_ts_timestamp(&mut pkt[13..18], pts);
+        if let Some(dts) = dts {
+            write_ts_timestamp(&mut pkt[18..23], dts);
+        }
+        let es = 13 + header_len as usize;
+        if let Some(nal) = nal {
+            pkt[es..es + 4].copy_from_slice(&[0x00, 0x00, 0x01, nal]);
+        }
+        pkt
+    }
+
+    /// Adaptation-only packet carrying a 42-bit PCR (33-bit base + 9-bit ext).
+    fn ts_pcr_packet(base: u64, ext: u16) -> Vec<u8> {
+        let mut pkt = vec![0xffu8; TS_PACKET_SIZE];
+        pkt[0] = TS_SYNC_BYTE;
+        pkt[1] = 0x01;
+        pkt[2] = 0x23;
+        pkt[3] = 0x20;
+        pkt[4] = 183;
+        pkt[5] = 0x10;
+        pkt[6] = ((base >> 26) as u8) << 1;
+        pkt[7] = (base >> 18) as u8;
+        pkt[8] = (base >> 10) as u8;
+        pkt[9] = (base >> 2) as u8;
+        pkt[10] = (((base as u8) & 0x03) << 6) | 0x7e | ((ext >> 8) as u8 & 1);
+        pkt[11] = ext as u8;
+        pkt
+    }
+
+    fn read_pcr_base(pkt: &[u8]) -> u64 {
+        let pcr = &pkt[6..12];
+        (((pcr[0] >> 1) as u64) << 26)
+            | ((pcr[1] as u64) << 18)
+            | ((pcr[2] as u64) << 10)
+            | ((pcr[3] as u64) << 2)
+            | ((pcr[4] as u64) >> 7)
+    }
+
+    fn read_pcr_ext(pkt: &[u8]) -> u16 {
+        (((pkt[10] & 1) as u16) << 8) | pkt[11] as u16
+    }
+
+    /// 2026-12-19: a salvaged suffix is decodable byte-wise, but its original
+    /// PTS sits behind the last prefix picture by the whole lost interval. The
+    /// player waits for that clock and freezes. Compress video PTS/DTS, audio
+    /// PTS and PCR by the same offset; keep NAL bytes and marker prefixes intact.
+    #[test]
+    fn salvage_retimes_the_suffix_and_all_following_clocks() {
+        let shift = 75_600i64;
+        let pts = 7_784_540_498u64;
+        let dts = pts - 3_600;
+        let mut video = ts_clock_pes_frame(0xe0, Some(5), pts, Some(dts));
+        let old_prefix = video[13] & 0xf0;
+        let shifted_video = shift_ts_timestamps(&video, shift);
+        assert_eq!(shifted_video.len(), video.len());
+        assert_eq!(
+            parse_ts_timestamp(&shifted_video[13..18]),
+            Some(pts - 75_600)
+        );
+        assert_eq!(
+            parse_ts_timestamp(&shifted_video[18..23]),
+            Some(dts - 75_600)
+        );
+        assert_eq!(shifted_video[13] & 0xf0, old_prefix);
+        assert_eq!(&shifted_video[23..27], &[0, 0, 1, 5]);
+
+        let audio_pts = 7_784_541_505u64;
+        let audio = ts_clock_pes_frame(0xc0, None, audio_pts, None);
+        let shifted_audio = shift_ts_timestamps(&audio, shift);
+        assert_eq!(
+            parse_ts_timestamp(&shifted_audio[13..18]),
+            Some(audio_pts - 75_600)
+        );
+        assert_eq!(&shifted_audio[18..], &audio[18..]);
+
+        let pcr_base = 7_000_000_000u64;
+        let pcr_ext = 123u16;
+        let pcr = ts_pcr_packet(pcr_base, pcr_ext);
+        let shifted_pcr = shift_ts_timestamps(&pcr, shift);
+        assert_eq!(read_pcr_base(&shifted_pcr), pcr_base - 75_600);
+        assert_eq!(read_pcr_ext(&shifted_pcr), pcr_ext);
+        assert_eq!(read_pcr_base(&ts_pcr_packet(pcr_base, pcr_ext)), pcr_base);
+
+        // A zero shift is a byte-for-byte pass-through, and clock subtraction
+        // wraps in the 33-bit domain rather than underflowing.
+        assert_eq!(shift_ts_timestamps(&video, 0), video);
+        assert_eq!(subtract_ts_clock(50, 100), (1u64 << 33) - 50);
+        video.truncate(video.len() - 1);
+        assert_eq!(shift_ts_timestamps(&video, shift).len(), video.len());
+    }
+
+    fn ts_cc_packet(pid: u16, cc: u8, payload: bool) -> Vec<u8> {
+        let mut pkt = vec![0xffu8; TS_PACKET_SIZE];
+        pkt[0] = TS_SYNC_BYTE;
+        pkt[1] = (((pid >> 8) & 0x1f) as u8) | if payload { 0x40 } else { 0 };
+        pkt[2] = pid as u8;
+        pkt[3] = if payload { 0x10 } else { 0x20 } | (cc & 0x0f);
+        pkt
+    }
+
+    /// RTP loss leaves a hole in the source counters. After a salvage the
+    /// suffix must continue the prefix's counters, while an untouched source
+    /// stream keeps its original counters byte for byte.
+    #[test]
+    fn salvage_repairs_continuity_at_the_splice_and_keeps_tracking_live() {
+        let video = 0x0100u16;
+        let audio = 0x1100u16;
+        let mut cc = TsContinuity::default();
+
+        let mut first = ts_cc_packet(video, 0, true);
+        cc.repair(&mut first);
+        assert_eq!(first[3] & 0x0f, 0, "ordinary startup is not shifted");
+        let mut second = ts_cc_packet(video, 1, true);
+        cc.repair(&mut second);
+        assert_eq!(second[3] & 0x0f, 1);
+        let mut audio_first = ts_cc_packet(audio, 15, true);
+        cc.repair(&mut audio_first);
+        assert_eq!(audio_first[3] & 0x0f, 15);
+
+        cc.begin_splice();
+        // The source skipped packets 3..=8 during the hold hole.
+        let source_after_hole = ts_cc_packet(video, 9, true);
+        let mut tail = source_after_hole.clone();
+        cc.repair(&mut tail);
+        assert_eq!(
+            tail[3] & 0x0f,
+            2,
+            "the new IDR continues at the old next CC"
+        );
+        assert_eq!(
+            &tail[4..],
+            &source_after_hole[4..],
+            "only the CC nibble changes"
+        );
+        assert_eq!(source_after_hole[3] & 0x0f, 9, "input frame is not mutated");
+        let mut live = ts_cc_packet(video, 10, true);
+        cc.repair(&mut live);
+        assert_eq!(live[3] & 0x0f, 3);
+        let mut audio_tail = ts_cc_packet(audio, 6, true);
+        cc.repair(&mut audio_tail);
+        assert_eq!(
+            audio_tail[3] & 0x0f,
+            0,
+            "each PID is re-anchored independently"
+        );
+        let mut adaptation_only = ts_cc_packet(video, 14, false);
+        cc.repair(&mut adaptation_only);
+        assert_eq!(
+            adaptation_only[3] & 0x0f,
+            3,
+            "no payload means no CC advance"
+        );
+        assert_eq!(adaptation_only[3] & 0x10, 0, "AF-only marker is preserved");
+
+        cc.begin_splice();
+        let mut second_tail = ts_cc_packet(video, 0, true);
+        cc.repair(&mut second_tail);
+        assert_eq!(second_tail[3] & 0x0f, 4, "a later salvage re-anchors again");
+        let mut second_live = ts_cc_packet(video, 1, true);
+        cc.repair(&mut second_live);
+        assert_eq!(second_live[3] & 0x0f, 5);
+    }
+
+    /// Real loss keeps both clocks advancing across the hole. With a complete
+    /// video prefix, its newest presentation time is the anchor; without one,
+    /// the newest video PES clock delivered by the unicast burst is.
+    #[test]
+    fn salvage_clock_shift_lands_the_idr_one_frame_after_the_last_picture() {
+        let seqs = [10u16, 11, 12, 15, 16, 17];
+        // PTS arrive out of presentation order (B-frame reordering): the last
+        // transport header in the prefix is not its newest picture time.
+        let pts = [107_200u64, 100_000, 103_600, 200_000, 203_600, 207_200];
+        let frames: Vec<_> = seqs
+            .into_iter()
+            .zip(pts)
+            .map(|(seq, pts)| {
+                let nal = if seq == 15 { 5 } else { 1 };
+                (
+                    RtpStamp {
+                        seq,
+                        ts: seq as u32 * 3_600,
+                    },
+                    ts_clock_pes_frame(0xe0, Some(nal), pts, None),
+                )
+            })
+            .collect();
+        let plan = salvage_handover_window(&frames, 0, true).expect("two holes");
+        let tail_start = plan.tail_start.expect("an IDR suffix");
+        assert_eq!(frames[tail_start].0.seq, 15);
+        assert_eq!(nominal_frame_ticks(&frames), Some(3_600));
+        let shift = salvage_clock_shift(&frames, 0, plan.prefix_end, tail_start, None)
+            .expect("forward clock gap");
+        let prefix_last = *video_presentation_clocks(&frames, 0..plan.prefix_end)
+            .iter()
+            .max()
+            .unwrap();
+        assert_eq!(prefix_last, 107_200);
+        assert_eq!(
+            parse_ts_timestamp(&frames[plan.prefix_end - 1].1[13..18]),
+            Some(100_000),
+            "the last transport entry carries the earlier B-frame PTS"
+        );
+        let tail_first = parse_ts_timestamp(&frames[tail_start].1[13..18]).unwrap();
+        assert_eq!(tail_first as i64 - shift, prefix_last as i64 + 3_600);
+        assert_eq!(shift, 89_200);
+
+        // Empty prefix: the burst delivered a picture at PTS 120_800. Rebase
+        // the IDR to one frame after that last picture, not on the RTP packet
+        // sampling clock.
+        let suffix: Vec<_> = frames[3..].to_vec();
+        let shift = salvage_clock_shift(&suffix, 0, 0, 0, Some(124_400)).expect("burst anchor");
+        assert_eq!(shift, 72_000);
+        assert_eq!(tail_first as i64 - shift, 124_400 + 3_600);
+        assert_eq!(salvage_clock_shift(&suffix, 0, 0, 0, None), None);
     }
 
     /// `?fcc_handover=live` must not cut mid-GOP: with no random-access frame in
@@ -5574,10 +6941,19 @@ mod tests {
         let mut sub = test_subscriber(None);
         sub.handover_backlog = true;
         for i in 0..5550u16 {
-            sub.queue_pending(Some(RtpStamp { seq: i, ts: i as u32 }), &frame);
+            sub.queue_pending(
+                Some(RtpStamp {
+                    seq: i,
+                    ts: i as u32,
+                }),
+                &frame,
+            );
         }
         assert_eq!(sub.pending.len(), 5550);
-        assert_eq!(sub.pending_dropped, 0, "the whole window must be handed over");
+        assert_eq!(
+            sub.pending_dropped, 0,
+            "the whole window must be handed over"
+        );
         assert_eq!(
             sub.pending.front().map(|(s, _)| s.seq),
             Some(0),
@@ -5609,13 +6985,18 @@ mod tests {
         let frame = ts_frame(false, 0x88);
         let mut sub = test_subscriber(None);
         sub.handover_backlog = true;
-        sub.pending.push_back((RtpStamp { seq: 0, ts: 0 }, frame.clone()));
+        sub.pending
+            .push_back((RtpStamp { seq: 0, ts: 0 }, frame.clone()));
         sub.maybe_end_handover_backlog();
-        assert!(!sub.handover_backlog, "an empty backlog is not a hand-over backlog");
+        assert!(
+            !sub.handover_backlog,
+            "an empty backlog is not a hand-over backlog"
+        );
 
         sub.handover_backlog = true;
         for i in 0..(PENDING_FRAMES_MAX + 1) as u16 {
-            sub.pending.push_back((RtpStamp { seq: i, ts: 0 }, frame.clone()));
+            sub.pending
+                .push_back((RtpStamp { seq: i, ts: 0 }, frame.clone()));
         }
         sub.maybe_end_handover_backlog();
         assert!(
@@ -5652,13 +7033,34 @@ mod tests {
         assert_eq!(h.observe(RtpStamp { seq: 10, ts: 0 }), Observe::Hold);
         assert!(!h.armed() && !h.released());
 
-        h.set_delivered(RtpStamp { seq: 100, ts: 90_000 });
+        h.set_delivered(RtpStamp {
+            seq: 100,
+            ts: 90_000,
+        });
         // The multicast is still ahead (the burst has not caught up): held.
-        assert_eq!(h.observe(RtpStamp { seq: 180, ts: 162_000 }), Observe::Hold);
-        assert_eq!(h.observe(RtpStamp { seq: 102, ts: 91_800 }), Observe::Hold);
+        assert_eq!(
+            h.observe(RtpStamp {
+                seq: 180,
+                ts: 162_000
+            }),
+            Observe::Hold
+        );
+        assert_eq!(
+            h.observe(RtpStamp {
+                seq: 102,
+                ts: 91_800
+            }),
+            Observe::Hold
+        );
         assert!(!h.armed() && !h.released());
         // …and the exact continuation is taken.
-        assert_eq!(h.observe(RtpStamp { seq: 101, ts: 90_900 }), Observe::Take);
+        assert_eq!(
+            h.observe(RtpStamp {
+                seq: 101,
+                ts: 90_900
+            }),
+            Observe::Take
+        );
         assert!(h.armed() && h.met());
         // `released` is the rx thread's verdict *after* it flushed the buffer.
         assert!(!h.released());
@@ -5674,16 +7076,46 @@ mod tests {
     #[test]
     fn handover_steps_over_the_exact_frame_without_duplicating_it() {
         let h = Handover::new();
-        h.set_delivered(RtpStamp { seq: 100, ts: 90_000 });
-        assert_eq!(h.observe(RtpStamp { seq: 104, ts: 93_600 }), Observe::Hold);
-        assert_eq!(h.observe(RtpStamp { seq: 102, ts: 91_800 }), Observe::Hold);
+        h.set_delivered(RtpStamp {
+            seq: 100,
+            ts: 90_000,
+        });
+        assert_eq!(
+            h.observe(RtpStamp {
+                seq: 104,
+                ts: 93_600
+            }),
+            Observe::Hold
+        );
+        assert_eq!(
+            h.observe(RtpStamp {
+                seq: 102,
+                ts: 91_800
+            }),
+            Observe::Hold
+        );
         // Landed on what the client already has: stop the burst, drop this one.
-        assert_eq!(h.observe(RtpStamp { seq: 100, ts: 90_000 }), Observe::Caught);
+        assert_eq!(
+            h.observe(RtpStamp {
+                seq: 100,
+                ts: 90_000
+            }),
+            Observe::Caught
+        );
         assert!(h.armed(), "the session must stop the unicast here");
-        assert!(!h.released(), "…but this frame is a duplicate, not the switch");
+        assert!(
+            !h.released(),
+            "…but this frame is a duplicate, not the switch"
+        );
         assert!(!h.met(), "a duplicate is not a seamless rendezvous");
         // The very next frame continues the stream.
-        assert_eq!(h.observe(RtpStamp { seq: 101, ts: 90_900 }), Observe::Take);
+        assert_eq!(
+            h.observe(RtpStamp {
+                seq: 101,
+                ts: 90_900
+            }),
+            Observe::Take
+        );
         assert!(h.met());
         h.mark_released();
         assert!(h.released());
@@ -5693,7 +7125,10 @@ mod tests {
     #[test]
     fn handover_survives_sequence_wraparound() {
         let h = Handover::new();
-        h.set_delivered(RtpStamp { seq: 65_535, ts: 1_000 });
+        h.set_delivered(RtpStamp {
+            seq: 65_535,
+            ts: 1_000,
+        });
         assert_eq!(h.observe(RtpStamp { seq: 5, ts: 2_000 }), Observe::Hold);
         assert_eq!(h.observe(RtpStamp { seq: 0, ts: 2_100 }), Observe::Take);
         assert!(h.armed() && h.met());
@@ -5708,7 +7143,10 @@ mod tests {
     fn handover_publishes_the_frame_the_flush_hands_over() {
         let h = Handover::new();
         assert_eq!(h.flush_first_seq(), None, "nothing flushed yet");
-        h.set_flush_first(RtpStamp { seq: 52_884, ts: 1_000 });
+        h.set_flush_first(RtpStamp {
+            seq: 52_884,
+            ts: 1_000,
+        });
         assert_eq!(h.flush_first_seq(), Some(52_884));
         // Sequence 0 is a legal RTP sequence number and must not read as "unset"
         // (the stored value is biased by +1 for exactly this reason).
@@ -5730,26 +7168,53 @@ mod tests {
         h.set_alignment_ms(-1_300);
         assert_eq!(h.ts_gap_ms(), Some(-1_300));
         // The published clock is what the measurement reads.
-        h.set_delivered(RtpStamp { seq: 100, ts: 900_000 });
+        h.set_delivered(RtpStamp {
+            seq: 100,
+            ts: 900_000,
+        });
         assert_eq!(h.delivered_ts(), Some(900_000));
+        // Presentation time is recorded from delivered media, keeps the newest
+        // PTS despite transport reordering, and stays unset until a video PES
+        // actually reaches the client.
+        assert_eq!(h.delivered_video_pts(), None);
+        assert_eq!(h.delivered_video_pts(), None);
+        h.note_delivered_video_clock(&ts_clock_pes_frame(0xe0, Some(5), 100_000, None));
+        h.note_delivered_video_clock(&ts_clock_pes_frame(0xc0, None, 900_000, None));
+        h.note_delivered_video_clock(&ts_clock_pes_frame(0xe0, Some(1), 107_200, None));
+        h.note_delivered_video_clock(&ts_clock_pes_frame(0xe0, Some(1), 103_600, None));
+        assert_eq!(h.delivered_video_pts(), Some(107_200));
     }
 
     /// A missed rendezvous (the operator stopped before catching up) must be
     /// reported with the size of the hole the player is about to see.
     #[test]
-    fn handover_reports_the_residual_gap_when_forced() {        let h = Handover::new();
-        h.set_delivered(RtpStamp { seq: 1_000, ts: 900_000 });
+    fn handover_reports_the_residual_gap_when_forced() {
+        let h = Handover::new();
+        h.set_delivered(RtpStamp {
+            seq: 1_000,
+            ts: 900_000,
+        });
         // The multicast is 300 packets (~3.3 s) ahead and stays there.
-        assert_eq!(h.observe(RtpStamp { seq: 1_300, ts: 900_000 + 270_000 }), Observe::Hold);
+        assert_eq!(
+            h.observe(RtpStamp {
+                seq: 1_300,
+                ts: 900_000 + 270_000
+            }),
+            Observe::Hold
+        );
         assert_eq!(h.switch_gap(), Some((300, 3_000)));
         h.force_arm();
         assert!(h.armed());
-        assert!(!h.released(), "the rx thread still has to flush what it buffered");
+        assert!(
+            !h.released(),
+            "the rx thread still has to flush what it buffered"
+        );
         assert!(!h.met(), "a deadline release is not a rendezvous");
     }
 
     #[test]
-    fn fcc_media_payload_only_passes_ts() {        // RTP wrapping TS → the TS payload after the 12-byte header.
+    fn fcc_media_payload_only_passes_ts() {
+        // RTP wrapping TS → the TS payload after the 12-byte header.
         let pkt = rtp_wrapped_ts(4);
         let payload = fcc_media_payload(&pkt).expect("RTP+TS is media");
         assert_eq!(payload.len(), pkt.len() - 12);
@@ -5804,6 +7269,8 @@ mod tests {
             hold_queue: VecDeque::new(),
             pending: VecDeque::new(),
             pending_sent: 0,
+            ts_shift: 0,
+            continuity: None,
             handover_backlog: false,
             pending_dropped: 0,
             pending_stalls: 0,
@@ -5815,6 +7282,7 @@ mod tests {
             frames_dropped: 0,
             live_track: false,
             await_restart: None,
+            reanchor_probe: VecDeque::new(),
             last_skip_at: None,
             live_skips: 0,
             win_prev_frames_sent: 0,
@@ -5852,8 +7320,8 @@ mod tests {
         pkt[1] = 0x40; // payload_unit_start_indicator: the NAL header starts here
         pkt[2] = 0x21; // PID — irrelevant: the PES stream_id is what identifies video
         pkt[3] = 0x10; // afc = 1 (payload only, no adaptation field)
-        // PES header at offset 4: start code + video stream_id + length + flags +
-        // `PES_header_data_length = 0`, so the elementary stream starts at 13.
+                       // PES header at offset 4: start code + video stream_id + length + flags +
+                       // `PES_header_data_length = 0`, so the elementary stream starts at 13.
         pkt[4] = 0x00;
         pkt[5] = 0x00;
         pkt[6] = 0x01;
@@ -5877,7 +7345,10 @@ mod tests {
             .enumerate()
             .map(|(i, &key)| {
                 (
-                    RtpStamp { seq: i as u16, ts: i as u32 * 3600 },
+                    RtpStamp {
+                        seq: i as u16,
+                        ts: i as u32 * 3600,
+                    },
                     ts_frame(key, (i % 251) as u8),
                 )
             })
@@ -5894,10 +7365,19 @@ mod tests {
         let frames = backlog(&pattern);
         let cut = live_skip_len(&frames, LIVE_TARGET_FRAMES, LIVE_SKIP_RA_SEARCH)
             .expect("a key-frame exists inside the search window");
-        assert!(pattern[cut], "the restart frame must be decodable (got {cut})");
-        assert!(cut >= frames.len() - LIVE_TARGET_FRAMES, "never keep more than the target");
+        assert!(
+            pattern[cut],
+            "the restart frame must be decodable (got {cut})"
+        );
+        assert!(
+            cut >= frames.len() - LIVE_TARGET_FRAMES,
+            "never keep more than the target"
+        );
         let kept = frames.len() - cut;
-        assert!(kept <= LIVE_TARGET_FRAMES + 250, "kept {kept} should stay near the target");
+        assert!(
+            kept <= LIVE_TARGET_FRAMES + 250,
+            "kept {kept} should stay near the target"
+        );
     }
 
     /// No decodable frame in range → **postpone** the skip instead of cutting
@@ -5905,21 +7385,30 @@ mod tests {
     #[test]
     fn live_skip_waits_when_no_decodable_frame_is_in_range() {
         let all_p = backlog(&vec![false; 1000]);
-        assert_eq!(live_skip_len(&all_p, LIVE_TARGET_FRAMES, LIVE_SKIP_RA_SEARCH), None);
+        assert_eq!(
+            live_skip_len(&all_p, LIVE_TARGET_FRAMES, LIVE_SKIP_RA_SEARCH),
+            None
+        );
         // …and the search window is what bounds it: with one key-frame far beyond
         // the budget the skip is still postponed…
         let mut far = vec![false; 1000];
         far[999] = true;
         assert_eq!(live_skip_len(&backlog(&far), LIVE_TARGET_FRAMES, 100), None);
         // …but it is found once the budget covers the distance.
-        assert_eq!(live_skip_len(&backlog(&far), LIVE_TARGET_FRAMES, LIVE_SKIP_RA_SEARCH), Some(999));
+        assert_eq!(
+            live_skip_len(&backlog(&far), LIVE_TARGET_FRAMES, LIVE_SKIP_RA_SEARCH),
+            Some(999)
+        );
     }
 
     /// A backlog at or below the target needs no skip at all.
     #[test]
     fn live_skip_does_nothing_without_a_backlog() {
         let frames = backlog(&vec![true; 10]);
-        assert_eq!(live_skip_len(&frames, LIVE_TARGET_FRAMES, LIVE_SKIP_RA_SEARCH), None);
+        assert_eq!(
+            live_skip_len(&frames, LIVE_TARGET_FRAMES, LIVE_SKIP_RA_SEARCH),
+            None
+        );
     }
 
     /// The policy is "bounded backlog, small hops": the high-water mark must be a
@@ -5935,7 +7424,10 @@ mod tests {
             LIVE_SKIP_RA_SEARCH >= LIVE_HIGH_WATER_FRAMES,
             "the key-frame search must at least cover the backlog it is called with"
         );
-        assert!(LIVE_SKIP_MIN_INTERVAL.as_millis() >= 100, "thrash guard must be meaningful");
+        assert!(
+            LIVE_SKIP_MIN_INTERVAL.as_millis() >= 100,
+            "thrash guard must be meaningful"
+        );
     }
 
     /// A TCP-like socketpair with a deliberately tiny pair of buffers.
@@ -6021,7 +7513,10 @@ mod tests {
         // flow mirrors the fan-out itself — while anything is owed, new frames
         // join the tail of the backlog instead of overtaking it.
         for (i, frame) in frames.iter().enumerate() {
-            let stamp = RtpStamp { seq: i as u16, ts: i as u32 * 3600 };
+            let stamp = RtpStamp {
+                seq: i as u16,
+                ts: i as u32 * 3600,
+            };
             if !sub.pending.is_empty() {
                 sub.queue_pending(Some(stamp), frame);
                 sub.drain_pending(now, zombie);
@@ -6059,7 +7554,10 @@ mod tests {
             read_available(reader_fd, &mut got);
         }
         read_available(reader_fd, &mut got);
-        assert!(sub.pending.is_empty(), "backlog must drain once the client reads");
+        assert!(
+            sub.pending.is_empty(),
+            "backlog must drain once the client reads"
+        );
         assert_eq!(
             got.len(),
             expected.len(),
@@ -6067,6 +7565,9 @@ mod tests {
             got.len(),
             expected.len()
         );
-        assert_eq!(got, expected, "the byte stream must arrive verbatim and in order");
+        assert_eq!(
+            got, expected,
+            "the byte stream must arrive verbatim and in order"
+        );
     }
 }

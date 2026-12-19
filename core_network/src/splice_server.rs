@@ -111,7 +111,7 @@ pub fn start_front_server(
             match client {
                 Ok(stream) => {
                     backoff = Duration::from_millis(5); // reset on success
-                    // One thread per client -matches rtp2httpd; blocking IO.
+                                                        // One thread per client -matches rtp2httpd; blocking IO.
                     let backend = cfg.backend_addr;
                     let miface = cfg.multicast_interface.clone();
                     let fcc_iface = cfg.fcc_interface.clone();
@@ -165,7 +165,10 @@ fn read_request_head(client: &mut TcpStream) -> io::Result<Vec<u8>> {
         let n = client.read(&mut chunk)?;
         if n == 0 {
             if buf.is_empty() {
-                return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "empty request"));
+                return Err(io::Error::new(
+                    io::ErrorKind::UnexpectedEof,
+                    "empty request",
+                ));
             }
             break;
         }
@@ -638,12 +641,7 @@ fn handle_rtp_subscribe(
     // still catching up, and the subscriber is created in "hold" mode so not one
     // multicast frame reaches the client before the burst has caught up with it.
     let subscription = if fcc_session.is_some() {
-        registry.subscribe_direct_hold(
-            &key,
-            peer_addr,
-            duped,
-            handover_mode == HandoverMode::Live,
-        )
+        registry.subscribe_direct_hold(&key, peer_addr, duped, handover_mode == HandoverMode::Live)
     } else {
         match duped {
             Some(fd) => registry.subscribe_direct(&key, peer_addr, fd),
@@ -672,7 +670,10 @@ fn handle_rtp_subscribe(
                 let _ = client.shutdown(std::net::Shutdown::Both);
                 return Ok(());
             }
-            let msg = format!("HTTP/1.1 503 Service Unavailable\r\n\r\nIGMP join failed: {}", e);
+            let msg = format!(
+                "HTTP/1.1 503 Service Unavailable\r\n\r\nIGMP join failed: {}",
+                e
+            );
             let _ = client.write_all(msg.as_bytes());
             return Ok(());
         }
@@ -711,7 +712,10 @@ fn handle_rtp_subscribe(
         );
         if outcome == FccOutcome::ClientGone {
             registry.clear_fcc_pending(&key);
-            info!("stream {}:{} client {} left during FCC", multicast_ip, port, peer);
+            info!(
+                "stream {}:{} client {} left during FCC",
+                multicast_ip, port, peer
+            );
             return Ok(());
         }
         // The burst may have ended (server stopped / rate collapsed) before the
@@ -1186,7 +1190,10 @@ fn fcc_prelude(
             match sess.state() {
                 fcc::State::Requested => info!(
                     "FCC {}:{} no response from {} within {:?}, using multicast",
-                    mcast_ip, mcast_port, sess.server(), fcc::SIGNALING_TIMEOUT
+                    mcast_ip,
+                    mcast_port,
+                    sess.server(),
+                    fcc::SIGNALING_TIMEOUT
                 ),
                 fcc::State::UnicastPending => warn!(
                     "FCC {}:{} accepted by {} but no unicast media within {:?} \
@@ -1284,10 +1291,18 @@ fn fcc_prelude(
             wait_ms
         };
         let mut fds = [
-            libc::pollfd { fd: sess.fd(), events: libc::POLLIN, revents: 0 },
+            libc::pollfd {
+                fd: sess.fd(),
+                events: libc::POLLIN,
+                revents: 0,
+            },
             // The FCC path joins the multicast *after* the burst, so there may be
             // no pipe to drain at all (poll ignores negative fds).
-            libc::pollfd { fd: pipe_r.unwrap_or(-1), events: libc::POLLIN, revents: 0 },
+            libc::pollfd {
+                fd: pipe_r.unwrap_or(-1),
+                events: libc::POLLIN,
+                revents: 0,
+            },
             libc::pollfd {
                 fd: tcp_fd,
                 events: libc::POLLIN | libc::POLLHUP | libc::POLLERR,
@@ -1305,7 +1320,8 @@ fn fcc_prelude(
 
         // Player gone? Video clients send nothing during playback, so a
         // readable client socket almost always means EOF.
-        if fds[2].revents & (libc::POLLIN | libc::POLLHUP | libc::POLLERR) != 0 && client_gone(tcp_fd)
+        if fds[2].revents & (libc::POLLIN | libc::POLLHUP | libc::POLLERR) != 0
+            && client_gone(tcp_fd)
         {
             end_reason = "player closed";
             outcome = FccOutcome::ClientGone;
@@ -1450,7 +1466,8 @@ fn fcc_prelude(
                             }
                             crate::channel::ReorderFeed::Started(v)
                             | crate::channel::ReorderFeed::Released(v) => ready.extend(
-                                v.into_iter().map(|(s, b)| (Some(s), std::borrow::Cow::Owned(b))),
+                                v.into_iter()
+                                    .map(|(s, b)| (Some(s), std::borrow::Cow::Owned(b))),
                             ),
                             crate::channel::ReorderFeed::Buffered => {}
                             crate::channel::ReorderFeed::Late => {
@@ -1463,6 +1480,17 @@ fn fcc_prelude(
                     let mut client_gone = false;
                     for (stamp, bytes) in ready {
                         let bytes = bytes.as_ref();
+                        // Hold the hand-over gate across write + progress
+                        // publication. The rx thread takes the same gate before
+                        // flushing, so it can only snapshot `delivered` after
+                        // this write has finished and become visible.
+                        let write_guard = handover.map(|h| h.lock_write());
+                        if handover.is_some_and(|h| h.armed()) {
+                            // The rx thread already armed: this frame belongs to
+                            // the multicast hand-over, never write it twice.
+                            handover_armed = true;
+                            break;
+                        }
                         // Continuity of what the **player** gets (the window has
                         // already put it in order): a gap here is real loss, not a
                         // late packet — the distinction the old arrival-order
@@ -1515,17 +1543,21 @@ fn fcc_prelude(
                             if delivered {
                                 if let Some(s) = stamp {
                                     h.set_delivered(s);
-                                    if h.armed() {
-                                        // The multicast is already at the next frame:
-                                        // stop the burst at once, the tail is a
-                                        // duplicate of what the multicast will deliver.
-                                        handover_armed = true;
-                                    }
+                                    h.note_delivered_video_clock(bytes);
                                 }
                             }
                         }
+                        let armed_now = handover.is_some_and(|h| h.armed());
+                        drop(write_guard);
+                        if armed_now {
+                            // The multicast reached the continuation while this
+                            // frame was in flight. It is now published as
+                            // delivered; stop before offering the next one.
+                            handover_armed = true;
+                            break;
+                        }
                     }
-                    if client_gone {
+                    if client_gone || handover_armed {
                         break;
                     }
                     // Media is flowing: the remaining wait is for the sync
@@ -1635,7 +1667,8 @@ fn fcc_prelude(
                                 }
                                 crate::channel::ReorderFeed::Started(v)
                                 | crate::channel::ReorderFeed::Released(v) => ready.extend(
-                                    v.into_iter().map(|(s, b)| (Some(s), std::borrow::Cow::Owned(b))),
+                                    v.into_iter()
+                                        .map(|(s, b)| (Some(s), std::borrow::Cow::Owned(b))),
                                 ),
                                 crate::channel::ReorderFeed::Buffered => {}
                                 crate::channel::ReorderFeed::Late => {
@@ -1645,21 +1678,45 @@ fn fcc_prelude(
                             None => ready.push((None, std::borrow::Cow::Borrowed(payload))),
                         }
                         let mut write_failed = false;
-                        for (_stamp, bytes) in ready {
+                        for (stamp, bytes) in ready {
                             let bytes = bytes.as_ref();
-                            tail_packets += 1;
-                            if let Some(t) = &traffic {
-                                t.add_tx(bytes.len());
+                            let write_guard = handover.map(|h| h.lock_write());
+                            if handover.is_some_and(|h| h.armed()) {
+                                // The multicast flush owns the socket now.
+                                write_failed = true;
+                                break;
                             }
-                            match write_client(tcp_fd, bytes) {
-                                Ok(true) => {}
-                                Ok(false) => backpressure = backpressure.saturating_add(1),
+                            tail_packets += 1;
+                            let delivered = match write_client(tcp_fd, bytes) {
+                                Ok(true) => true,
+                                Ok(false) => {
+                                    backpressure = backpressure.saturating_add(1);
+                                    false
+                                }
                                 Err(_) => {
                                     end_reason = "player write failed";
                                     outcome = FccOutcome::ClientGone;
                                     write_failed = true;
                                     break;
                                 }
+                            };
+                            if delivered {
+                                if let Some(t) = &traffic {
+                                    t.add_tx(bytes.len());
+                                }
+                                if let Some(h) = handover {
+                                    h.note_psi(bytes);
+                                    if let Some(s) = stamp {
+                                        h.set_delivered(s);
+                                        h.note_delivered_video_clock(bytes);
+                                    }
+                                }
+                            }
+                            let armed_now = handover.is_some_and(|h| h.armed());
+                            drop(write_guard);
+                            if armed_now {
+                                write_failed = true;
+                                break;
                             }
                         }
                         if write_failed {
@@ -1809,7 +1866,7 @@ fn fcc_handover_wait(
     let mut late_dropped = 0u64;
     while Instant::now() < deadline {
         if handover.armed() {
-            return tail_packets;
+            break;
         }
         if sess.state() != fcc::State::UnicastActive && silent_polls > 0 {
             break; // nothing left to forward
@@ -1854,7 +1911,8 @@ fn fcc_handover_wait(
                             }
                             crate::channel::ReorderFeed::Started(v)
                             | crate::channel::ReorderFeed::Released(v) => ready.extend(
-                                v.into_iter().map(|(s, b)| (Some(s), std::borrow::Cow::Owned(b))),
+                                v.into_iter()
+                                    .map(|(s, b)| (Some(s), std::borrow::Cow::Owned(b))),
                             ),
                             crate::channel::ReorderFeed::Buffered => {}
                             crate::channel::ReorderFeed::Late => {
@@ -1866,22 +1924,39 @@ fn fcc_handover_wait(
                     let mut write_failed = false;
                     for (stamp, bytes) in ready {
                         let bytes = bytes.as_ref();
+                        let write_guard = handover.lock_write();
+                        if handover.armed() {
+                            write_failed = true;
+                            break;
+                        }
                         if let Some(s) = stamp {
                             // `is_restart_frame`: the TS random-access flag **or** a
                             // payload IDR — see the main burst loop.
                             continuity.note(s.seq, is_restart_frame(bytes));
                         }
-                        if write_client(tcp_fd, bytes).is_err() {
+                        let delivered = match write_client(tcp_fd, bytes) {
+                            Ok(v) => v,
+                            Err(_) => {
+                                write_failed = true;
+                                break;
+                            }
+                        };
+                        if delivered {
+                            if let Some(t) = traffic {
+                                t.add_tx(bytes.len());
+                            }
+                            tail_packets += 1;
+                            handover.note_psi(bytes);
+                            if let Some(s) = stamp {
+                                handover.set_delivered(s);
+                                handover.note_delivered_video_clock(bytes);
+                            }
+                        }
+                        let armed_now = handover.armed();
+                        drop(write_guard);
+                        if armed_now {
                             write_failed = true;
                             break;
-                        }
-                        if let Some(t) = traffic {
-                            t.add_tx(bytes.len());
-                        }
-                        tail_packets += 1;
-                        handover.note_psi(bytes);
-                        if let Some(s) = stamp {
-                            handover.set_delivered(s);
                         }
                     }
                     if write_failed {
@@ -1927,7 +2002,8 @@ fn fcc_handover_wait(
 }
 
 /// EOF probe on the client socket (see [`splice_pipe_to_tcp`]).
-fn client_gone(tcp_fd: libc::c_int) -> bool {    let mut probe = [0u8; 256];
+fn client_gone(tcp_fd: libc::c_int) -> bool {
+    let mut probe = [0u8; 256];
     let pr = unsafe {
         libc::recv(
             tcp_fd,
@@ -1996,7 +2072,10 @@ fn write_client(tcp_fd: libc::c_int, data: &[u8]) -> io::Result<bool> {
             continue;
         }
         if n == 0 {
-            return Err(io::Error::new(io::ErrorKind::WriteZero, "send() returned 0"));
+            return Err(io::Error::new(
+                io::ErrorKind::WriteZero,
+                "send() returned 0",
+            ));
         }
         let e = io::Error::last_os_error();
         match e.kind() {
@@ -2040,8 +2119,16 @@ fn splice_pipe_to_tcp(pipe_r: libc::c_int, tcp_fd: libc::c_int) -> io::Result<()
     let tick_ms: libc::c_int = 5000;
     loop {
         let mut fds = [
-            libc::pollfd { fd: pipe_r, events: libc::POLLIN, revents: 0 },
-            libc::pollfd { fd: tcp_fd, events: libc::POLLIN | libc::POLLHUP | libc::POLLERR, revents: 0 },
+            libc::pollfd {
+                fd: pipe_r,
+                events: libc::POLLIN,
+                revents: 0,
+            },
+            libc::pollfd {
+                fd: tcp_fd,
+                events: libc::POLLIN | libc::POLLHUP | libc::POLLERR,
+                revents: 0,
+            },
         ];
         let r = unsafe { libc::poll(fds.as_mut_ptr(), 2, tick_ms) };
         if r < 0 {
@@ -2075,9 +2162,7 @@ fn splice_pipe_to_tcp(pipe_r: libc::c_int, tcp_fd: libc::c_int) -> io::Result<()
             }
             if pr < 0 {
                 let e = io::Error::last_os_error();
-                if e.kind() != io::ErrorKind::WouldBlock
-                    && e.kind() != io::ErrorKind::Interrupted
-                {
+                if e.kind() != io::ErrorKind::WouldBlock && e.kind() != io::ErrorKind::Interrupted {
                     return Ok(());
                 }
             }
