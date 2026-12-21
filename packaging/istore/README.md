@@ -99,10 +99,12 @@ apk 的版本带 `-r0`（现有 OpenWrt 构建口径），ipk 的版本不带包
 构建端对应改动在 `packaging/openwrt/make-ipks.sh`（新的规范 APK 文件名与架构声明）、
 `packaging/openwrt/install.sh`（Release 资产选择，新命名优先、旧资产兜底）和 `release.yml` 的两个 publish
 步骤。iStoreOS 24.10 的 opkg 继续走 ipk；OpenWrt 25.12+ 的 apk-tools 走 apk；两者互不替代。
+LuCI 包与架构无关，发版时只由 `amd64` job 打包；其余矩阵 job 与独立的 mipsel job 设置
+`PACKAGE_LUCI=0`，避免并发删除、上传同一 Release 资产。直接在本机运行脚本时默认仍同时生成 LuCI 包。
 
-> 已公开的历史版本 `v0.1.8` 及更早资产**未重写**。它们的旧文件名不满足 `prepare` 的六项输入要求，
-> 因此联动从包含本改动的新 tag 开始；不要在旧 tag 上直接重跑并期待补交成功。需要补旧版本时另行人工整理，
-> 不复用旧 Release 资产名做静默覆盖。
+> 2026-12-21 经维护者明确授权，`v0.1.8` 的旧公开 Release/tag 已删除，并用新流程从修复后的提交重新发布。
+> 这是对同一版本的明确重发，不是脚本静默覆盖；初次实际运行还暴露并修复了多 job 并发上传共享 LuCI 资产的
+> 竞态。更早版本保持原样，其旧文件名不满足 `prepare` 的六项输入要求；需要补旧版本时另行人工整理。
 
 ## 4. 主仓里的元数据真源
 
