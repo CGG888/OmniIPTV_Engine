@@ -15,12 +15,28 @@
 # usage: make-ipks.sh <path-to-static-binary> <version> <arch> <outdir>
 #        arch: x86_64 | aarch64_cortex-a53 | mipsel_24kc | arm_cortex-a7 | ...
 #        env:  APK_TOOLS=/path/to/apk  (static apk-tools; omitted => skip .apk)
+#              APK_ARCH=...           (optional apk arch; defaults below)
+#
+# apk filenames keep the architecture suffix because several builds share one
+# flat GitHub Release namespace. iStore's per-arch repo drops that suffix when
+# publishing the same package (see tools/istore-sync.py).
 set -eu
 
 BIN=${1:?usage: make-ipks.sh <binary> <version> <arch> <outdir>}
 VER=${2:?version}
 ARCH=${3:?arch}
 OUT=${4:?outdir}
+
+# OpenWrt's opkg arch and apk-tools' architecture are not the same vocabulary.
+# iStore publishes arch-specific apk files under e.g. bin/apks/aarch64_generic;
+# an apk declaring aarch64_cortex-a53 is rejected there even though the ipk
+# using that arch is valid.  Keep the explicit override for non-iStore targets.
+case "${APK_ARCH:-}" in
+    "") case "$ARCH" in
+            aarch64_cortex-a53) APK_ARCH=aarch64_generic ;;
+            *) APK_ARCH=$ARCH ;;
+        esac ;;
+esac
 
 HERE=$(cd "$(dirname "$0")" && pwd)
 BIN=$(cd "$(dirname "$BIN")" && pwd)/$(basename "$BIN")
@@ -111,17 +127,17 @@ pack_apk() {
             --info origin:"$name" --info license:GPL-2.0-only \
             --info url:"https://github.com/CGG888/OmniIPTV_Engine" \
             --files "$data" --script post-install:"$script" \
-            --output "$OUT/${name}_${VER}_${apk_arch}.apk"
+            --output "$OUT/${name}-${APK_VER}-${apk_arch}.apk"
     else
         set -- --info name:"$name" --info version:"$APK_VER" \
             --info description:"$desc" --info arch:"$apk_arch" \
             --info origin:"$name" --info license:GPL-2.0-only \
             --info url:"https://github.com/CGG888/OmniIPTV_Engine" \
             --files "$data" \
-            --output "$OUT/${name}_${VER}_${apk_arch}.apk"
+            --output "$OUT/${name}-${APK_VER}-${apk_arch}.apk"
     fi
     "$APK_BIN" mkpkg "$@"
-    echo "built $OUT/${name}_${VER}_${apk_arch}.apk"
+    echo "built $OUT/${name}-${APK_VER}-${apk_arch}.apk"
 }
 
 # ---------------------------------------------------------------------------
@@ -135,7 +151,7 @@ cp "$BIN" "$eng/usr/local/bin/omniiptv-engine"
 cp "$HERE/omniiptv-engine.init" "$eng/etc/init.d/omniiptv-engine"
 normalise_tree "$eng"
 pack_ipk "$HERE/pkg/omniiptv-engine" "$eng"
-pack_apk omniiptv-engine "$ARCH" "$eng" \
+pack_apk omniiptv-engine "$APK_ARCH" "$eng" \
     "OmniIPTV Engine - IPTV gateway (static musl build)" \
     "$HERE/pkg/omniiptv-engine/postinst"
 

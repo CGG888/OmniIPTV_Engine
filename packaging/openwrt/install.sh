@@ -1,8 +1,11 @@
 #!/bin/sh
 # OmniIPTV Engine quick install script for OpenWrt (opkg / apk)
 # Installs the latest (or a chosen) GitHub release:
-#   - engine package  omniiptv-engine_<ver>_<arch>.ipk|.apk
-#   - LuCI app        luci-app-omniiptv_<ver>_all.ipk|_noarch.apk
+#   - engine package  omniiptv-engine_<ver>_<arch>.ipk
+#                     omniiptv-engine-<ver>-r0-<apk-arch>.apk
+#   - LuCI app        luci-app-omniiptv_<ver>_all.ipk
+#                     luci-app-omniiptv-<ver>-r0-noarch.apk
+#     Old underscore-named apk assets (through v0.1.8) remain selectable.
 #   - portable tarball omniiptv-engine-<ver>-openwrt-<arch>.tar.gz when no
 #     package exists for the device architecture (static musl binary)
 #
@@ -408,8 +411,22 @@ else
     RELEASES_BASE=$(gh "$REPO/releases/download/v$VERSION")
 fi
 
-ENGINE_ASSET="omniiptv-engine_${VERSION}_${PKG_ARCH}.${PKG_EXT}"
-LUCI_ASSET="luci-app-omniiptv_${VERSION}_${LUCI_ARCH}.${PKG_EXT}"
+# Canonical names (new releases) use apk-tools' hyphenated version-release and
+# keep the architecture suffix so multiple builds can share the flat Release.
+# Releases up to v0.1.8 used underscore names: keep those as read-only fallback.
+if [ "$PKG_EXT" = apk ]; then
+    PKG_APK_ARCH=$PKG_ARCH
+    case "$PKG_ARCH" in aarch64_cortex-a53) PKG_APK_ARCH=aarch64_generic ;; esac
+    ENGINE_ASSET="omniiptv-engine-${VERSION}-r0-${PKG_APK_ARCH}.apk"
+    LUCI_ASSET="luci-app-omniiptv-${VERSION}-r0-noarch.apk"
+    ENGINE_LEGACY="omniiptv-engine_${VERSION}_${PKG_ARCH}.apk"
+    LUCI_LEGACY="luci-app-omniiptv_${VERSION}_${LUCI_ARCH}.apk"
+else
+    ENGINE_ASSET="omniiptv-engine_${VERSION}_${PKG_ARCH}.${PKG_EXT}"
+    LUCI_ASSET="luci-app-omniiptv_${VERSION}_${LUCI_ARCH}.${PKG_EXT}"
+    ENGINE_LEGACY="$ENGINE_ASSET"
+    LUCI_LEGACY="$LUCI_ASSET"
+fi
 TAR_ASSET="omniiptv-engine-${VERSION}-openwrt-${TAR_LABEL}.tar.gz"
 
 asset_url() { # $1 = asset file name -> a downloadable URL
@@ -447,6 +464,16 @@ asset_exists() { # $1 = asset file name
     fi
     return 0
 }
+
+# Prefer the canonical asset; fall back to the legacy name on old releases.
+if ! asset_exists "$ENGINE_ASSET" && [ "$ENGINE_LEGACY" != "$ENGINE_ASSET" ] \
+        && asset_exists "$ENGINE_LEGACY"; then
+    ENGINE_ASSET=$ENGINE_LEGACY
+fi
+if ! asset_exists "$LUCI_ASSET" && [ "$LUCI_LEGACY" != "$LUCI_ASSET" ] \
+        && asset_exists "$LUCI_LEGACY"; then
+    LUCI_ASSET=$LUCI_LEGACY
+fi
 
 info ""
 if [ "$PKG_PLAN" = package ]; then

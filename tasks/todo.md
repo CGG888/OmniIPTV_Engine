@@ -4945,3 +4945,26 @@ P2 = 包管理器产物（.ipk 已有，补 .apk）+ 一键安装脚本；P3 = r
 2026-12-20 01:57：清单 4 完成。`565ef90` 推送 `github/main`，CI run `50519298705` 的 check/test 均 success；annotated tag `v0.1.8`（对象 `18be5eb6de12d57271ecf591cd396512daf743e0`）指向该提交，[release run `50519419478`](https://github.com/CGG888/OmniIPTV_Engine/actions/runs/50519419478) 全绿（Resolve、5 架构构建、bloat、Publish）。[Release v0.1.8](https://github.com/CGG888/OmniIPTV_Engine/releases/tag/v0.1.8) 已公开，18 项资产 = 17 下载项 + `sha256sums.txt`，说明 1489 字符由 CHANGELOG 渲染、无页脚。发布后下载 amd64 tar.gz、x86_64 engine ipk、luci-app ipk 与校验清单，SHA-256 同时匹配 GitHub digest 与清单；amd64 归档解包二进制 `--version` 为 `omniiptv-engine 0.1.8`。路由器安装官方两份 ipk 后 opkg 记录 luci-app-omniiptv/omniiptv-engine 均 `0.1.8`，服务 running/enabled、版本 0.1.8；`upgrade-check` 1 秒返回 tag/current=0.1.8，`upgrade-status` 为 idle，升级临时文件全部清理。
 
 > 最后更新：2026-12-20 01:57
+
+# iStore 发版联动与发布包规范化（2026-12-21）
+
+## 背景
+
+用户要求先把 `CGG888/openwrt-app-meta`、`CGG888/istore-repo` 的提交规则分析清楚，再在主仓
+`OmniIPTV_Engine` 补齐包、元数据和自动联动，而不是只在本机拼临时提交；不得向对应资源库推送，
+需审核清楚、不要有错漏。结论：主仓是包/元数据真源，正式 tag 的 Release 公开后自动生成并提交两仓的
+独立分支 PR；上游合入前不能宣称已上架。
+
+## 任务清单
+- [x] 1. [audit]：核对两上游 README/PR 模板/实际落盘样本与工作流，确认真实 base、架构、依赖、命名与审批边界。
+- [x] 2. [packaging]：统一 apk-tools 包内版本/架构与规范 Release 资产名；安装脚本优先新名并兼容历史资产。
+- [x] 3. [automation]：主仓保存 app-meta/图标真源；实现两阶段校验与 fork 分支 PR 提交，Release 成功后自动联动、幂等且冲突 fail-closed。
+- [x] 4. [verify]：完成脚本单测、安装脚本资产选择测试、workflow/YAML/bash 语法检查、真实上游 apk 架构核对及多轮反查；同步维护者文档。
+
+## Review
+2026-12-21 22:24：本地实现完成。单测最终 6/6；WSL 实际生成的 x86/aarch64 ipk/apk 与旧资产回退均通过隔离的安装脚本选择测试，
+工作流 YAML 及全部 bash run 步骤语法通过。反查发现并修正两处容易埋雷的问题：包仓库目标文件名应与 fork 的 Release 扁平名区分
+（仓库目录已区分架构，落盘按上游习惯不带架构后缀）；上游已有同路径但内容不同必须拒绝，不得覆盖。所有真实 GitHub 写入仅以
+fake API 测试，未配置 secret、未推远端、未执行真实 Actions，上架效果须以后续实网运行及上游审核为准。
+
+> 最后更新：2026-12-21 22:24

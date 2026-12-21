@@ -436,8 +436,11 @@ jobs:
             fi
           }
 
+          # apk-tools 3 packages use a hyphen before the version (and keep the
+          # apk arch suffix in the flat Release); opkg packages keep underscores.
           FILES=$(ls -1 omniiptv-engine-*.tar.gz omniiptv-engine_*.ipk omniiptv-engine_*.apk \
-                    luci-app-omniiptv_*.ipk luci-app-omniiptv_*.apk 2>/dev/null || true)
+                    omniiptv-engine-*.apk luci-app-omniiptv_*.ipk luci-app-omniiptv-*.apk \
+                    2>/dev/null || true)
           [ -n "$FILES" ] || { echo "::error::no assets to publish"; exit 1; }
           for f in $FILES; do
             NAME=$(basename "$f")
@@ -804,8 +807,11 @@ jobs:
             fi
           }
 
+          # Same canonical naming as the main matrix: apk archives use hyphens,
+          # while opkg archives keep underscores.
           FILES=$(ls -1 omniiptv-engine-*.tar.gz omniiptv-engine_*.ipk omniiptv-engine_*.apk \
-                    luci-app-omniiptv_*.ipk luci-app-omniiptv_*.apk 2>/dev/null || true)
+                    omniiptv-engine-*.apk luci-app-omniiptv_*.ipk luci-app-omniiptv-*.apk \
+                    2>/dev/null || true)
           [ -n "$FILES" ] || { echo "::error::no assets to publish"; exit 1; }
           for f in $FILES; do
             NAME=$(basename "$f")
@@ -1110,3 +1116,90 @@ jobs:
             --data-binary @patch.json "$API/releases/$RELEASE_ID" \
             -o /dev/null -w 'publish -> HTTP %{http_code}\n'
           echo "released: https://github.com/$REPO/releases/tag/$TAG"
+
+  # -------------------------------------------------------------------------
+  # istore-sync：Release 真正公开以后，沿**独立的分支 → PR**链路提交 iStore。
+  #   - 绝不向 istoreos 上游直接 push；只在已存在的 CGG888 fork 中建版本分支；
+  #   - 先提交软件包 PR（base=pending），再提交元数据 PR（base=main）并互链；
+  #   - 使用 fine-grained/classic PAT secret ISTORE_SYNC_TOKEN，不复用本仓库
+  #     的 GITHUB_TOKEN（它无权写另一个仓库的 fork）；
+  #   - 与发版解耦：这里失败不会撤销已公开的 Release；修复后可重跑本 job，
+  #     tools/istore-sync.py 对同一版本/同一分支是幂等的。
+  # -------------------------------------------------------------------------
+  istore-sync:
+    name: Submit release to iStore
+    runs-on: ubuntu-latest
+    needs: [resolve, release]
+    if: ${{ needs.resolve.outputs.release == 'true' }}
+    timeout-minutes: 20
+    permissions:
+      contents: read
+    env:
+      GH_TOKEN: ${{ github.token }}
+      VERSION: ${{ needs.resolve.outputs.version }}
+      TAG: ${{ github.ref_name }}
+      FORK_OWNER: ${{ github.repository_owner }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Download release packages
+        run: |
+          set -euo pipefail
+          mkdir -p .istore-sync/assets
+          gh release download "$TAG" --repo "$GITHUB_REPOSITORY" --dir .istore-sync/assets \
+            --pattern '*.ipk' --pattern '*.apk' --clobber
+          ls -lh .istore-sync/assets
+
+      # Same upstream static apk-tools 3 used by the build matrix. Only its
+      # adbdump subcommand is used here to inspect package headers without
+      # executing or installing the target packages.
+      - name: Fetch apk-tools for package validation
+        run: |
+          set -euo pipefail
+          BASE=https://dl-cdn.alpinelinux.org/alpine/latest-stable/main/x86_64
+          F=$(curl -fsSL --retry 3 --retry-delay 2 "$BASE/" | grep -o 'apk-tools-static-[0-9][^"]*\.apk' | head -n1)
+          test -n "$F"
+          curl -fsSL --retry 5 --retry-delay 3 -o .istore-sync/apk-tools.apk "$BASE/$F"
+          mkdir -p .istore-sync/apk-tools
+          tar -xzf .istore-sync/apk-tools.apk -C .istore-sync/apk-tools
+          APK=$(find .istore-sync/apk-tools -name apk.static -type f | head -n1)
+          test -n "$APK"
+          chmod +x "$APK"
+          "$APK" --version
+          echo "APK_TOOLS_PATH=$PWD/$APK" >> "$GITHUB_ENV"
+
+      - name: Validate packages and render metadata
+        run: |
+          set -euo pipefail
+          python3 tools/istore-sync.py prepare \
+            --version "$VERSION" \
+            --assets .istore-sync/assets \
+            --output .istore-sync/prepared \
+            --apk-tools "$APK_TOOLS_PATH" \
+            --release-url "https://github.com/$GITHUB_REPOSITORY/releases/tag/$TAG"
+
+      - name: Submit package PR (istoreos/istore-repo, base pending)
+        env:
+          ISTORE_SYNC_TOKEN: ${{ secrets.ISTORE_SYNC_TOKEN }}
+        run: |
+          set -euo pipefail
+          python3 tools/istore-sync.py submit \
+            --prepared .istore-sync/prepared --target istore-repo \
+            --fork "$FORK_OWNER/istore-repo" \
+            --result-file .istore-sync/package-pr.json
+
+      - name: Submit app metadata PR (istoreos/openwrt-app-meta, base main)
+        env:
+          ISTORE_SYNC_TOKEN: ${{ secrets.ISTORE_SYNC_TOKEN }}
+        run: |
+          set -euo pipefail
+          PKG_PR=$(python3 -c 'import json; print(json.load(open(".istore-sync/package-pr.json")).get("pr_url") or "")')
+          EXTRA=()
+          if [ -n "$PKG_PR" ]; then EXTRA+=(--package-pr-url "$PKG_PR"); fi
+          python3 tools/istore-sync.py submit \
+            --prepared .istore-sync/prepared --target openwrt-app-meta \
+            --fork "$FORK_OWNER/openwrt-app-meta" "${EXTRA[@]}" \
+            --result-file .istore-sync/meta-pr.json
