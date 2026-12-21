@@ -405,7 +405,7 @@
       <button class="subtab active" data-subtab="net" type="button" role="tab" aria-selected="true">服务器 / 网络</button>
       <button class="subtab" data-subtab="snapshot" type="button" role="tab" aria-selected="false">视频快照</button>
       <button class="subtab" data-subtab="epg" type="button" role="tab" aria-selected="false">EPG / 台标</button>
-      <button class="subtab" data-subtab="iptv" type="button" role="tab" aria-selected="false">IPTV 接口</button>
+      <button class="subtab" data-subtab="iptv" type="button" role="tab" aria-selected="false">运营商鉴权</button>
       <button class="subtab" data-subtab="runtime" type="button" role="tab" aria-selected="false">运行开关</button>
       <button class="subtab" data-subtab="watchdog" type="button" role="tab" aria-selected="false">看门狗 / 熔断</button>
       <button class="subtab" data-subtab="config" type="button" role="tab" aria-selected="false">配置文件</button>
@@ -565,7 +565,7 @@
         <div class="setting" style="border-top:1px solid var(--line)">
           <div>
             <div class="s-name">解码器（外部 ffmpeg）</div>
-            <div class="note">快照由<b>外部 ffmpeg</b>解码出图（引擎不内置解码器）。注意 OpenWrt 官方源的 ffmpeg <b>被剥掉了 h264/hevc</b>，请指向静态版或带硬解的版本；<code>ffmpeg_args</code> 插在 <code>-i</code> 之前（输入侧全局参数），常用 <code>-hwaccel none|auto|vaapi|qsv|v4l2m2m</code>。速度由设备决定：x86 / 带硬解最快；低性能小机器上软解 1080p 会明显偏慢，属预期。<br><b>内置色彩修正（针对部分 4K 10-bit HDR 频道截图失败）</b>：滤镜链固定为 <code>-vf "setparams=color_primaries=bt709:color_trc=bt709:colorspace=bt709[,scale=宽度:-2]"</code>，<code>setparams</code> <b>始终在 <code>scale</code> 之前</b>。部分 4K 源是 p010le、VUI 把 transfer_characteristics 标成保留值，较新的 FFmpeg（7.x/8.x）swscale 会拒绝转成 JPEG 的 yuv420p；先把颜色标签重标为 BT.709 再缩放即可正常出图（参考 <a href="https://github.com/stackia/rtp2httpd/issues/814" target="_blank" rel="noopener noreferrer">rtp2httpd#814</a>）。这组参数由引擎自动加入，<b>不要</b>在 <code>ffmpeg_args</code> 里再写 <code>-vf</code> / <code>-filter_complex</code>，以免与内置滤镜冲突。</div>
+            <div class="note">快照由<b>外部 ffmpeg</b>解码出图（引擎不内置解码器）。注意 OpenWrt 官方源的 ffmpeg <b>被剥掉了 h264/hevc</b>，请指向静态版或带硬解的版本；<code>ffmpeg_args</code> 插在 <code>-i</code> 之前（输入侧全局参数），常用 <code>-hwaccel none|auto|vaapi|qsv|v4l2m2m</code>。速度由设备决定：x86 / 带硬解最快；低性能小机器上软解 1080p 会明显偏慢，属预期。<br><b>内置色彩修正（针对部分 4K 10-bit HDR 频道截图失败）</b>：滤镜链固定为 <code>-vf "setparams=color_primaries=bt709:color_trc=bt709:colorspace=bt709[,scale=宽度:-2]"</code>，<code>setparams</code> <b>始终在 <code>scale</code> 之前</b>。部分 4K 源是 p010le、VUI 把 transfer_characteristics 标成保留值，较新的 FFmpeg（7.x/8.x）swscale 会拒绝转成 JPEG 的 yuv420p；先把颜色标签重标为 BT.709 再缩放即可正常出图。这组参数由引擎自动加入，<b>不要</b>在 <code>ffmpeg_args</code> 里再写 <code>-vf</code> / <code>-filter_complex</code>，以免与内置滤镜冲突。</div>
           </div>
           <div class="row" style="gap:8px;flex-wrap:wrap">
             <input type="text" id="snapFfmpegPath" spellcheck="false" placeholder="ffmpeg 路径（默认 ffmpeg）"
@@ -825,127 +825,221 @@
     </div>
     </div>
     <div class="subpane" data-subpane="iptv">
-    <div class="panel">
-      <h2>已配置的 IPTV 接口 <span class="count">运营商门户 → 标准 M3U → 频道库合并</span>
-        <button id="iptvReload" type="button" title="重新读取接口列表与抓取状态">刷新</button></h2>
-      <div style="padding:4px 16px 12px">
-        <p class="note" style="margin:0 0 10px"><b>官方源统一使用运营商鉴权</b>：填 IPTV 账号 / 密码 / 机顶盒 MAC，自动走 EDS → OAuth → <code>getchannellistHWCTC.jsp</code> 拿本账号的完整频道清单，无需手工寻找门户地址。<b>地方补全源</b>用于补充地方台与备用线路，请填写带分组的 M3U 地址。抓取结果转成标准 M3U 后走<b>与手工导入完全相同</b>的合并通道：频道管理里已有频道按 <code>tvg-id → tvg-name → 名称</code> 合并源、清单外频道保留；EPG/台标沿用「EPG / 台标」页的 provider 抓取，<code>tvg-id</code> 填平台节目单的频道 id 即可直接关联。</p>
-        <div id="iptvList" style="display:flex;flex-direction:column;gap:0"></div>
-        <div id="iptvEmpty" class="note" style="display:none;padding:6px 0">还没有配置接口：填写下方表单并保存，即可预览与抓取。</div>
-      </div>
-    </div>
-    <div class="panel">
-      <h2><span id="iptvFormTitle">新增 IPTV 接口</span> <span class="count">抓取结果只进频道库，不落接口表</span></h2>
-      <div style="padding:4px 16px 12px">
-        <div class="setting">
-          <div>
-            <div class="s-name">接口类型<span id="iptvAddressKind">与 M3U 地址</span></div>
-            <div class="note" id="iptvAddressHint">官方源只支持运营商账号鉴权（EDS / OAuth）；地方补全源只需填写 M3U 地址，系统读取所有带分组的频道，按名称重分类并与官方源比对，仅补全欠缺的频道与源。</div>
+    <div class="iptv-page">
+      <section class="panel iptv-overview">
+        <div class="iptv-hero">
+          <div class="iptv-hero-main">
+            <span class="iptv-eyebrow">官方源接入</span>
+            <h2 class="iptv-title">运营商鉴权</h2>
+            <p class="iptv-lede">使用运营商 IPTV 账号、密码与机顶盒 MAC 接入，无需查找门户地址；地方台与备用线路可用 M3U 补全。</p>
           </div>
-          <div class="row" style="grid-column:1/-1;max-width:none;justify-content:flex-start;gap:8px;flex-wrap:wrap;align-items:center">
-            <select id="iptvRole" title="接口角色：官方源与地方补全源独立归属、独立刷新">
-              <option value="official">官方源（运营商账号鉴权）</option>
-              <option value="supplement">地方补全源（按频道名分类补全）</option>
+          <button id="iptvReload" type="button" title="重新读取来源列表与抓取状态">刷新列表</button>
+        </div>
+        <div class="iptv-section-head">
+          <h3 class="iptv-section-title">已配置来源 <span class="iptv-count" id="iptvCount"></span></h3>
+          <span class="iptv-section-meta">抓取结果只写入频道库，不写入来源表</span>
+        </div>
+        <div id="iptvList" class="iptv-list"></div>
+        <div id="iptvEmpty" class="iptv-empty" style="display:none">还没有配置来源：请在下方新增运营商来源，或选择“地方补全源”填写 M3U 地址。</div>
+      </section>
+
+      <section class="panel iptv-editor" id="iptvFormPanel">
+        <div class="iptv-editor-head">
+          <div class="iptv-editor-heading">
+            <h2 class="iptv-editor-title" id="iptvFormTitle">新增运营商来源</h2>
+            <p class="iptv-editor-lede" id="iptvFormLede">填写运营商提供的 IPTV 账号、密码与机顶盒 MAC。</p>
+          </div>
+          <span class="iptv-editor-note">保存后，请在来源列表点“抓取并导入”</span>
+        </div>
+        <div class="iptv-form">
+          <div class="iptv-role-row">
+            <label class="iptv-label" for="iptvRole">来源类型</label>
+            <select id="iptvRole" title="官方源与地方补全源独立归属、独立刷新">
+              <option value="official">运营商鉴权（官方源）</option>
+              <option value="supplement">地方补全源（M3U）</option>
             </select>
-            <input type="text" id="iptvUrl" spellcheck="false" placeholder="M3U 地址（地方补全源必填：http(s)://…）" style="width:560px;">
+            <p class="iptv-hint" id="iptvAddressHint"></p>
           </div>
+
+          <div class="iptv-field iptv-url-field" id="iptvUrlField">
+            <label class="iptv-label" for="iptvUrl" id="iptvAddressKind">M3U 地址</label>
+            <input type="text" id="iptvUrl" spellcheck="false" placeholder="http(s)://… 带分组的 M3U 地址">
+          </div>
+
+          <div class="iptv-official-core" data-iptv-official-only>
+            <div class="iptv-grid iptv-grid-core">
+              <div class="iptv-field">
+                <label class="iptv-label" for="iptvName">来源名称 <span class="iptv-optional">用于列表展示</span></label>
+                <input type="text" id="iptvName" spellcheck="false" placeholder="例如：广东电信 IPTV">
+              </div>
+              <div class="iptv-field">
+                <label class="iptv-label" for="iptvAccount">IPTV 账号 <span class="iptv-required" title="必填">*</span></label>
+                <input type="text" id="iptvAccount" spellcheck="false" placeholder="运营商提供的宽带账号">
+              </div>
+              <div class="iptv-field">
+                <label class="iptv-label" for="iptvPassword">IPTV 密码</label>
+                <input type="password" id="iptvPassword" spellcheck="false" autocomplete="new-password" placeholder="留空表示保持已保存的密码">
+              </div>
+              <div class="iptv-field">
+                <label class="iptv-label" for="iptvStbMac">机顶盒 MAC <span class="iptv-required" title="必填">*</span></label>
+                <input type="text" id="iptvStbMac" spellcheck="false" placeholder="六组十六进制，如 00:1A:2B:3C:4D:5E">
+              </div>
+            </div>
+            <p id="iptvLegacyNote" class="iptv-notice is-warn" style="display:none">该来源是旧版“直接抓取门户页”数据。官方源已统一为运营商鉴权：请填写 IPTV 账号、密码与机顶盒 MAC 后保存，系统会切换到运营商鉴权。</p>
+          </div>
+
+          <div class="iptv-legacy-fields" data-iptv-official-only data-iptv-simple-only style="display:none">
+            <div class="iptv-legacy-title">旧版直连兼容项（仅旧接口保留）</div>
+            <p class="iptv-hint">仅用于保留旧版直连数据；切换到运营商鉴权后，以账号、密码和机顶盒 MAC 为准。</p>
+            <div class="iptv-legacy-controls">
+              <textarea id="iptvHeaders" spellcheck="false" rows="3" placeholder="Cookie: …&#10;User-Agent: …"></textarea>
+              <select id="iptvEncoding" title="响应编码">
+                <option value="auto">编码 auto</option>
+                <option value="utf-8">UTF-8</option>
+                <option value="gbk">GBK</option>
+              </select>
+              <input type="number" id="iptvTimeout" min="1" max="300" placeholder="超时 30s">
+            </div>
+          </div>
+
+          <details class="iptv-fold" data-iptv-official-only>
+            <summary>
+              <span class="iptv-fold-title">连接与鉴权</span>
+              <span class="iptv-fold-hint">EDS 地址、绑定网卡、DNS、测试鉴权</span>
+              <span class="iptv-fold-caret" aria-hidden="true">▾</span>
+            </summary>
+            <div class="iptv-fold-body">
+              <div class="iptv-grid iptv-grid-3">
+                <div class="iptv-field iptv-span-2">
+                  <label class="iptv-label" for="iptvEdsUrl">EDS 地址 <span class="iptv-optional">留空使用默认值</span></label>
+                  <input type="text" id="iptvEdsUrl" spellcheck="false" placeholder="默认：eds.iptv.gd.cn:8082">
+                </div>
+                <div class="iptv-field">
+                  <label class="iptv-label" for="iptvBindInterface">绑定网卡 <span class="iptv-optional">可选</span></label>
+                  <input type="text" id="iptvBindInterface" spellcheck="false" placeholder="如 pppoe-IPTV">
+                </div>
+                <div class="iptv-field iptv-span-2">
+                  <label class="iptv-label" for="iptvDnsServer">DNS 服务器 <span class="iptv-optional">可选</span></label>
+                  <input type="text" id="iptvDnsServer" spellcheck="false" placeholder="如 202.96.128.166">
+                </div>
+              </div>
+              <div class="iptv-inline-actions">
+                <button id="iptvAuthTest" type="button" title="只跑鉴权链，确认账号、MAC 与 EDS 可用，不抓取、不入库">测试鉴权</button>
+                <span class="iptv-hint">只验证鉴权链，不抓取、不写入频道库。取流报 <code>error sending request</code> 且日志提示域名解析失败时，可填写运营商 DNS。</span>
+              </div>
+            </div>
+          </details>
+
+          <details class="iptv-fold" data-iptv-official-only>
+            <summary>
+              <span class="iptv-fold-title">自动抓取与导入</span>
+              <span class="iptv-fold-hint">周期、导入域、地区、启用状态</span>
+              <span class="iptv-fold-caret" aria-hidden="true">▾</span>
+            </summary>
+            <div class="iptv-fold-body">
+              <div class="iptv-grid iptv-grid-2">
+                <div class="iptv-field">
+                  <label class="iptv-label" for="iptvInterval">自动抓取周期 <span class="iptv-optional">分钟</span></label>
+                  <input type="number" id="iptvInterval" min="0" max="10080" placeholder="0 表示仅手动抓取">
+                </div>
+                <div class="iptv-field">
+                  <label class="iptv-label" for="iptvDomain">导入域 <span class="iptv-optional">可选</span></label>
+                  <input type="text" id="iptvDomain" spellcheck="false" placeholder="留空使用默认域；用于区分来源">
+                </div>
+                <div class="iptv-field">
+                  <label class="iptv-label" for="iptvRegion">来源地区 <span class="iptv-optional">可选</span></label>
+                  <input type="text" id="iptvRegion" spellcheck="false" placeholder="官方清单的出产地，如 DG" title="来源地区 = 官方清单的出产地，用于标识来源与兼容旧数据；可留空保持全局。">
+                </div>
+                <div class="iptv-field">
+                  <label class="iptv-label" for="iptvServiceRegion">服务地区 <span class="iptv-optional">可选</span></label>
+                  <input type="text" id="iptvServiceRegion" spellcheck="false" placeholder="账号导出归属，如 DG" title="服务地区 = 账号级的导出归属，/iptv.m3u?region=DG 与 /iptv.json?region=DG 按此选择来源。">
+                </div>
+              </div>
+              <div class="iptv-switch-row">
+                <label class="switch" title="启用后参与定时抓取"><input type="checkbox" id="iptvEnabled" checked><span></span></label>
+                <div><b>启用来源</b><span>启用后参与定时抓取；关闭后保留配置，但不自动更新。</span></div>
+              </div>
+              <p class="iptv-hint">周期填 0 表示只手动抓取。修改服务地区会撤下该来源此前导入的旧来源，保存后需重新抓取并导入。</p>
+            </div>
+          </details>
+
+          <details class="iptv-fold" data-iptv-official-only>
+            <summary>
+              <span class="iptv-fold-title">列表生成规则</span>
+              <span class="iptv-fold-hint">融合方式、分组、质量标签、台标、回看、FCC</span>
+              <span class="iptv-fold-caret" aria-hidden="true">▾</span>
+            </summary>
+            <div class="iptv-fold-body iptv-rules-body">
+              <div class="iptv-rule-notes">
+                <p><b>融合方式 / tvg-id：</b>“智能融合”会归一同名频道（如 CCTV1、CCTV5+），并复用频道库已有的 EPG 频道号与台标。</p>
+                <p><b>质量标签与帧率：</b>4K / 超高清 → UHD、高清 → HD、其余 → SD；模板默认 <code>{mode}-{quality}-{fps}fps</code>（如“组播-HD-50fps”）。</p>
+                <p><b>分组与模板：</b>分组 auto 按频道名归类，fixed 统一使用固定组名。台标模板留空时复用频道库已有台标；回看模板留空时回退门户 TimeShiftURL。</p>
+              </div>
+              <div class="iptv-grid iptv-grid-2">
+                <div class="iptv-field">
+                  <label class="iptv-label" for="iptvTvgField">融合方式 / tvg-id</label>
+                  <select id="iptvTvgField" title="tvg-id 取值来源 / 融合方式">
+                    <option value="auto">智能融合（复用已有 EPG / 台标）</option>
+                    <option value="name">tvg-id ← name（原始名）</option>
+                    <option value="channel_id">tvg-id ← ChannelID</option>
+                    <option value="user_channel_id">tvg-id ← UserChannelID</option>
+                  </select>
+                </div>
+                <div class="iptv-field">
+                  <label class="iptv-label" for="iptvGroupRule">分组规则</label>
+                  <select id="iptvGroupRule" title="分组规则">
+                    <option value="auto">auto（按频道名归类）</option>
+                    <option value="fixed">fixed（统一使用固定组名）</option>
+                  </select>
+                </div>
+                <div class="iptv-field">
+                  <label class="iptv-label" for="iptvGroupTitle">固定分组名 <span class="iptv-optional">fixed 时必填</span></label>
+                  <input type="text" id="iptvGroupTitle" spellcheck="false" placeholder="例如：央视频道">
+                </div>
+                <div class="iptv-field">
+                  <label class="iptv-label" for="iptvLabelTpl">质量标签模板</label>
+                  <input type="text" id="iptvLabelTpl" spellcheck="false" placeholder="默认 {mode}-{quality}-{fps}fps">
+                </div>
+                <div class="iptv-field">
+                  <label class="iptv-label" for="iptvFpsHd">高清 / 超高清帧率（fps）</label>
+                  <input type="number" id="iptvFpsHd" min="1" max="240" placeholder="默认 50">
+                </div>
+                <div class="iptv-field">
+                  <label class="iptv-label" for="iptvFpsSd">标清帧率（fps）</label>
+                  <input type="number" id="iptvFpsSd" min="1" max="240" placeholder="默认 25">
+                </div>
+                <div class="iptv-field iptv-span-2">
+                  <label class="iptv-label" for="iptvLogoTpl">台标模板 <span class="iptv-optional">留空 = 复用频道库已有台标</span></label>
+                  <input type="text" id="iptvLogoTpl" spellcheck="false" placeholder="可用变量：{key}=规范化台标名，{id}=EPG 号，{name}=显示名">
+                </div>
+                <div class="iptv-field">
+                  <label class="iptv-label" for="iptvCatchupTpl">回看模板 <span class="iptv-optional">可选</span></label>
+                  <input type="text" id="iptvCatchupTpl" spellcheck="false" placeholder="如 {url}&playseek={b}-{e}">
+                </div>
+                <div class="iptv-field">
+                  <label class="iptv-label" for="iptvFcc">FCC 服务器 <span class="iptv-optional">可选</span></label>
+                  <input type="text" id="iptvFcc" spellcheck="false" placeholder="ip:port；留空由网关自动探测">
+                </div>
+              </div>
+              <div class="iptv-switch-row">
+                <label class="switch" title="抓取并导入时，先删掉本接口域之前导入的源再合并（单播 accountinfo 会过期，必须替换）"><input type="checkbox" id="iptvReplace" checked><span></span></label>
+                <div><b>替换旧源</b><span>每次抓取导入前先删除本接口域此前导入的源，再写入本次结果；其他域与手工导入的源不受影响。</span></div>
+              </div>
+              <p class="iptv-hint">抓取结果会转成标准 M3U，并与手工导入走同一套合并流程：按 <code>tvg-id → tvg-name → 名称</code> 合并，清单外频道保留。</p>
+            </div>
+          </details>
+
+          <div class="iptv-form-actions">
+            <div class="iptv-form-buttons">
+              <button class="primary" id="iptvSave" type="button">保存来源</button>
+              <button id="iptvPreview" type="button" title="按当前表单抓取并只预览，不写频道库">预览抓取</button>
+              <button id="iptvCancelEdit" type="button" title="清空表单并回到新增来源">取消编辑</button>
+            </div>
+            <span class="iptv-hint">预览只显示解析结果（频道数 / M3U 片段 / FCC），不改动频道库。</span>
+          </div>
+          <div id="iptvResult" class="result"></div>
         </div>
-        <div class="setting" data-iptv-official-only>
-          <div>
-            <div class="s-name">接口名称</div>
-            <div class="note">仅用于本页列表展示，随便起（如「广东电信 IPTV」）。</div>
-          </div>
-          <div class="row" style="gap:8px;flex-wrap:wrap">
-            <input type="text" id="iptvName" spellcheck="false" placeholder="名称（如：广东电信 IPTV）" style="width:260px;">
-          </div>
-        </div>
-        <div class="setting" data-iptv-official-only data-iptv-display="block" style="border-top:1px solid var(--line);display:block">
-          <div class="s-name">获取方式</div>
-          <div class="note" style="margin:4px 0 10px">
-            <b>运营商鉴权</b>（官方源唯一获取方式）：填 IPTV 账号 / 密码 / 机顶盒 MAC，OmniIPTV 自动完成
-            <code>EDS 跳转 → OAuth authorize → EncryToken → token 换会话 → getchannellistHWCTC.jsp</code>，
-            拿回本账号的频道清单（组播 + 单播 + 回看参数），<b>不用手工找门户地址</b>。<br>
-            取流失败报 <code>error sending request</code> 且日志显示域名解析失败时，在 <b>DNS 服务器</b> 里填运营商 DNS（如 <code>202.96.128.166</code>），避免路由器自身的 DNS 被其它服务改坏。
-          </div>
-          <div class="row" style="gap:8px;flex-wrap:wrap">
-            <input type="text" id="iptvAccount" spellcheck="false" placeholder="IPTV 账号（12 位数字）" style="width:240px;">
-            <input type="password" id="iptvPassword" spellcheck="false" autocomplete="new-password" placeholder="IPTV 密码（留空 = 保持已存）" style="width:210px;">
-            <input type="text" id="iptvStbMac" spellcheck="false" placeholder="机顶盒 MAC（六组十六进制）" style="width:270px;">
-          </div>
-          <div id="iptvLegacyNote" class="note" style="display:none;margin-top:8px;color:var(--warn)">该接口是旧版「直接抓取门户页」数据。官方源已统一为运营商鉴权：请填写 IPTV 账号、密码与机顶盒 MAC 后保存，系统会切换到运营商鉴权；旧的门户地址不再作为官方源抓取方式。</div>
-          <div class="row" style="gap:8px;flex-wrap:wrap;margin-top:8px">
-            <input type="text" id="iptvEdsUrl" spellcheck="false" placeholder="EDS 地址（留空 = 广东电信默认 eds.iptv.gd.cn:8082）" style="width:400px;">
-            <input type="text" id="iptvBindInterface" spellcheck="false" placeholder="绑定网卡（如 pppoe-IPTV，可空）" style="width:230px;">
-            <input type="text" id="iptvDnsServer" spellcheck="false" placeholder="DNS 服务器（如 202.96.128.166，可空）" style="width:260px;">
-            <button id="iptvAuthTest" type="button" title="只跑鉴权链，确认账号/MAC/EDS 可用，不抓取、不入库">测试鉴权</button>
-          </div>
-        </div>
-        <div class="setting" data-iptv-official-only data-iptv-simple-only style="border-top:1px solid var(--line)">
-          <div>
-            <div class="s-name">旧版直连兼容项（仅旧接口保留）</div>
-            <div class="note">官方源已不提供「直接抓取」。以下请求头 / 编码 / 超时 / 周期字段只用于保留旧版直连数据或兼容原有配置；切换到运营商鉴权后请以账号、密码、机顶盒 MAC 为准。</div>
-          </div>
-          <div class="row" style="gap:8px;flex-wrap:wrap;align-items:flex-start">
-            <textarea id="iptvHeaders" spellcheck="false" rows="3"
-              style="width:340px;font-family:ui-monospace,Menlo,Consolas,monospace;font-size:12px"
-              placeholder="Cookie: …&#10;User-Agent: …"></textarea>
-            <select id="iptvEncoding" title="响应编码">
-              <option value="auto">编码 auto</option>
-              <option value="utf-8">UTF-8</option>
-              <option value="gbk">GBK</option>
-            </select>
-            <input type="number" id="iptvTimeout" min="1" max="300" placeholder="超时 30s" style="width:120px;">
-          </div>
-        </div>
-        <div class="setting" data-iptv-official-only style="border-top:1px solid var(--line)">
-          <div>
-            <div class="s-name">自动抓取与导入</div>
-            <div class="note">周期 0 = 只手动抓取；导入域用于区分来源（空 = 默认域）；启用 = 参与定时抓取。<br><b>来源地区</b>是官方清单的出产地，用于标识来源与兼容旧数据，可留空；<b>服务地区</b>是账号级的导出归属。修改服务地区会撤下该接口的旧来源，保存后需重新抓取并导入。</div>
-          </div>
-          <div class="row" style="gap:8px;flex-wrap:wrap;align-items:center">
-            <label class="note">周期(分) <input type="number" id="iptvInterval" min="0" max="10080" placeholder="0" style="width:90px;"></label>
-            <input type="text" id="iptvDomain" spellcheck="false" placeholder="导入域（可空）" style="width:150px;">
-            <input type="text" id="iptvRegion" spellcheck="false" placeholder="来源地区（官方源可空）" title="来源地区 = 官方清单的出产地，用于标识来源与兼容旧数据；可留空保持全局。" style="width:220px;">
-            <input type="text" id="iptvServiceRegion" spellcheck="false" placeholder="服务地区（导出归属，可空）" title="服务地区 = 账号级的导出归属，/iptv.m3u?region=DG 与 /iptv.json?region=DG 按此选择来源。地方补全源无需填写：保存时自动继承唯一官方账号的服务地区。" style="width:280px;">
-            <label class="switch"><input type="checkbox" id="iptvEnabled" checked><span></span></label>
-            <span class="note">启用</span>
-          </div>
-        </div>
-        <div class="setting" data-iptv-official-only style="border-top:1px solid var(--line)">
-          <div>
-            <div class="s-name">列表生成规则</div>
-            <div class="note"><b>融合方式 / tvg-id</b>：<b>智能融合</b>（默认）= 频道名规范化（去「高清/超高清/标清」、统一 <code>CCTV-</code> 前缀）后再压成与运营商 EPG 相同的 <code>CCTV1</code> / <code>CCTV5+</code> / <code>CCTV4K</code> 形式；已有频道库有同名频道时直接复用它的 <b>EPG 频道号</b>与台标，所以抓取、手工导入、EPG/台标三条链路会收敛到同一个频道。分组 auto 按频道名归类，fixed 统一用组名；台标模板留空 = 复用频道库已有台标，回看模板留空 = 回退门户 TimeShiftURL。<br><b>质量标签</b>：门户清单只有 <code>IsHDChannel</code>、没有分辨率/帧率，所以 4K/超高清 → <code>UHD</code>、高清 → <code>HD</code>、其余 <code>SD</code>；帧率按 HD/UHD、SD 两档配置（广东电信：1080i/4K=50，标清=25）。标签以 <code>tag="…"</code> 写进生成的 M3U，导入后随源保存，对外 <code>/iptv.m3u</code> 导出时拼在 URL 行尾部（<code>$组播-HD-50fps</code>）。<br><b>替换旧源</b>：每次抓取导入前先删除本接口域之前导入的全部源（单播 <code>accountinfo</code> 会过期，组播也可能换地址），再写入本次抓到的源；其他域与手工导入的源不受影响。</div>
-          </div>
-          <div class="row" style="gap:8px;flex-wrap:wrap">
-            <select id="iptvTvgField" title="tvg-id 取值来源 / 融合方式">
-              <option value="auto">智能融合（CCTV1/CCTV5+ 风格 + 复用已有 EPG/台标）</option>
-              <option value="name">tvg-id ← name（原始名）</option>
-              <option value="channel_id">tvg-id ← ChannelID</option>
-              <option value="user_channel_id">tvg-id ← UserChannelID</option>
-            </select>
-            <select id="iptvGroupRule" title="分组规则">
-              <option value="auto">分组 auto（按名归类）</option>
-              <option value="fixed">分组 fixed（统一组名）</option>
-            </select>
-            <input type="text" id="iptvGroupTitle" spellcheck="false" placeholder="固定分组名（fixed 时必填）" style="width:220px;">
-            <input type="text" id="iptvLabelTpl" spellcheck="false" placeholder="质量标签模板（默认 {mode}-{quality}-{fps}fps → 组播-HD-50fps）" style="width:340px;">
-            <label class="note">HD/UHD fps <input type="number" id="iptvFpsHd" min="1" max="240" placeholder="50" style="width:78px;"></label>
-            <label class="note">SD fps <input type="number" id="iptvFpsSd" min="1" max="240" placeholder="25" style="width:78px;"></label>
-            <label class="switch" title="抓取并导入时，先删掉本接口域之前导入的源再合并（单播 accountinfo 会过期，必须替换）"><input type="checkbox" id="iptvReplace" checked><span></span></label>
-            <span class="note">替换旧源</span>
-            <input type="text" id="iptvLogoTpl" spellcheck="false" placeholder="台标模板（留空=复用频道库已有台标；{key}=规范化台标名如 CCTV1/北京卫视4K，{id}=EPG 号，{name}=显示名）" style="width:420px;">
-            <input type="text" id="iptvCatchupTpl" spellcheck="false" placeholder="回看模板（可空，如 {url}&playseek={b}-{e}）" style="width:330px;">
-            <input type="text" id="iptvFcc" spellcheck="false" placeholder="FCC 服务器 ip:port（可空，留空用网关自动探测）" style="width:330px;">
-          </div>
-        </div>
-        <div class="row" style="margin-top:12px;gap:8px;flex-wrap:wrap">
-          <button class="primary" id="iptvSave" type="button">保存接口</button>
-          <button id="iptvPreview" type="button" title="按当前表单抓取并只预览，不写频道库">预览抓取</button>
-          <button id="iptvCancelEdit" type="button" title="清空表单，回到新增">取消编辑</button>
-        </div>
-        <div id="iptvResult" class="result"></div>
-        <p class="note" style="padding:0 2px;margin-top:8px">保存成功后点列表里的「抓取」执行一次导入；「预览抓取」只显示解析结果（频道数 / M3U 片段 / FCC），不改动频道库。</p>
-      </div>
+      </section>
     </div>
     </div>
   </section>

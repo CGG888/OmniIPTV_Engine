@@ -13,6 +13,9 @@
   var curPage = 1;
   var pageSize = 10;
   var editCid = null;
+  // Keep the open "更多" menu attached to its channel while diag snapshots
+  // rebuild the cards every few seconds.
+  var openMoreId = null;
   var sel = {};         // channel id -> 1 (checked)
   var curPageIds = [];  // channel ids rendered on the current page
 
@@ -240,7 +243,12 @@
     var n = String(ta.value || "").split(/\r?\n/).filter(function (s) { return s.trim().length > 0; }).length;
     el.textContent = n + " 条源";
   }
+  function closeOpenMore() {
+    openMoreId = null;
+    document.querySelectorAll("#chBody .chan-more[open]").forEach(function (d) { d.open = false; });
+  }
   function openMeta(c, focusField) {
+    closeOpenMore();
     editCid = c.id;
     $("mName").value = c.name || "";
     $("mGroup").value = c.group || "";
@@ -698,7 +706,7 @@
         '<div class="chan-actions">' +
         '<button class="btn-play primary" type="button" data-id="' + c.id + '">▶ 播放</button>' +
         '<button class="btnEdit" type="button">编辑</button>' +
-        '<details class="chan-more">' +
+        '<details class="chan-more"' + (openMoreId != null && String(openMoreId) === String(c.id) ? " open" : "") + '>' +
         '<summary title="更多操作">更多<span class="more-caret" aria-hidden="true">▾</span></summary>' +
         '<div class="chan-more-menu">' +
         '<button class="btnEpg" type="button" title="该频道 EPG：探测/绑定">EPG 匹配</button>' +
@@ -784,21 +792,30 @@
         openMeta(c);
       });
       var more = head.querySelector(".chan-more");
+      if (more) {
+        // The card DOM is replaced by every diag refresh. Remember the open
+        // menu by channel id so the next snapshot restores it open.
+        more.addEventListener("toggle", function () {
+          if (!more.isConnected) return;
+          if (more.open) openMoreId = String(c.id);
+          else if (String(openMoreId) === String(c.id)) openMoreId = null;
+        });
+      }
       var epgRowBtn = head.querySelector(".btnEpg");
       if (epgRowBtn) {
         epgRowBtn.addEventListener("click", function () {
-          if (more) more.open = false;
+          closeOpenMore();
           if (window.epgProbeChannel) window.epgProbeChannel(c.name);
         });
       }
       var switchBtn = head.querySelector(".btnSwitch");
       switchBtn.addEventListener("click", function () {
-        if (more) more.open = false;
+        closeOpenMore();
         switchSource(c.id, switchBtn);
       });
       var deleteBtn = head.querySelector(".btnDelete");
       deleteBtn.addEventListener("click", async function () {
-        if (more) more.open = false;
+        closeOpenMore();
         if (await window.uiConfirm("确定删除频道「" + c.name + "」？该操作会同时清除内存与数据库记录。",
           { title: "删除频道", okText: "删除" })) {
           deleteChannel(c.id, deleteBtn);
@@ -984,6 +1001,7 @@
     renderChannels();
   });
   $("mCancel").addEventListener("click", closeMeta);
+  $("mClose").addEventListener("click", closeMeta);
   $("metaModal").addEventListener("click", function (ev) {
     if (ev.target === $("metaModal")) closeMeta();
   });
@@ -1011,9 +1029,13 @@
   document.addEventListener("click", function (ev) {
     // Close any open "更多" menus after choosing elsewhere on the page.
     var menus = document.querySelectorAll("#chBody .chan-more[open]");
+    var closedOutside = false;
     menus.forEach(function (d) {
-      if (!d.contains(ev.target)) d.open = false;
+      if (!d.contains(ev.target)) { d.open = false; closedOutside = true; }
     });
+    // Clear immediately: the async toggle event must not race a diag rebuild
+    // that would otherwise restore the menu open.
+    if (closedOutside) openMoreId = null;
   });
 
   // Row selection (delegated - cards are recreated on every refresh).

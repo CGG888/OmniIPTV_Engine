@@ -36,6 +36,65 @@
   }
 
   function blank(v) { return (v == null ? "" : String(v)).trim(); }
+  function clipText(s, max) {
+    s = blank(s);
+    return s.length > max ? s.slice(0, max - 1) + "…" : s;
+  }
+  function friendlyName(it) {
+    var name = blank(it.name);
+    if (it.role === "supplement" && it.url &&
+        (!name || name === it.url || /^https?:\/\//i.test(name))) {
+      try {
+        var u = new URL(it.url);
+        var seg = u.pathname.split("/").filter(Boolean).pop() || u.hostname;
+        try { seg = decodeURIComponent(seg); } catch (e) { /* keep raw path segment */ }
+        if (seg) return seg;
+      } catch (e) { /* fall back to the stored name or URL */ }
+    }
+    return name || (it.auth_mode === "eds" ? "运营商来源" : "未命名来源");
+  }
+  function hostOf(url) {
+    try { return new URL(url).hostname || ""; } catch (e) { return ""; }
+  }
+  function maskAccount(v) {
+    var s = blank(v);
+    if (!s) return "未填写";
+    return s.length <= 4 ? s : s.slice(0, 2) + "••••" + s.slice(-2);
+  }
+  function maskMac(v) {
+    var s = blank(v).toUpperCase();
+    if (!s) return "未填写";
+    var p = s.split(/[:-]/).filter(Boolean);
+    return p.length === 6 ? p[0] + ":••:••:••:••:" + p[5]
+      : (s.length > 5 ? "••••" + s.slice(-5) : s);
+  }
+  function parseImportSummary(text) {
+    var s = blank(text);
+    if (!s) return null;
+    var m = /^import:\s*(\{[\s\S]*\})\s*$/.exec(s);
+    var raw = m ? m[1] : (s.charAt(0) === "{" ? s : "");
+    if (!raw) return null;
+    try {
+      var d = JSON.parse(raw);
+      return d && typeof d === "object" && !Array.isArray(d) ? d : null;
+    } catch (e) { return null; }
+  }
+  function importMetricList(d) {
+    var out = [];
+    function push(label, key) {
+      if (d[key] != null && d[key] !== "") out.push({ label: label, value: String(d[key]) });
+    }
+    push("新增频道", "channels_imported");
+    push("更新频道", "updated");
+    push("处理源地址", "total_urls");
+    push("多源频道", "multi_source_channels");
+    if (Number(d.deduped_sources) > 0) push("去重源", "deduped_sources");
+    if (Number(d.duplicates_removed) > 0) push("移除重复", "duplicates_removed");
+    if (Number(d.stale_channels_removed) > 0) push("清理失效频道", "stale_channels_removed");
+    if (Number(d.catchup_channels) > 0) push("库内回看频道", "catchup_channels");
+    if (Array.isArray(d.errors) && d.errors.length) out.push({ label: "错误", value: d.errors.length + " 项", tone: "danger" });
+    return out;
+  }
   function num(id, dflt) {
     var v = parseInt(el(id).value, 10);
     return isNaN(v) ? dflt : v;
@@ -104,20 +163,31 @@
     });
     var eds = !supplement;
     var url = el("iptvUrl");
+    var urlField = el("iptvUrlField");
+    if (urlField) urlField.style.display = supplement ? "" : "none";
     if (url) {
-      url.disabled = eds;
-      url.style.opacity = url.disabled ? "0.45" : "1";
-      url.placeholder = supplement
-        ? "地方补全 M3U 地址（http(s)://…）"
-        : "官方源已改为运营商鉴权，无需填写门户地址";
+      url.disabled = !supplement;
+      url.style.opacity = "1";
+      url.placeholder = "http(s)://… 带分组的 M3U 地址";
     }
     var kind = el("iptvAddressKind");
-    if (kind) kind.textContent = supplement ? "与 M3U 地址" : "（运营商鉴权）";
+    if (kind) kind.textContent = "M3U 地址";
     var hint = el("iptvAddressHint");
     if (hint) {
-      hint.innerHTML = supplement
-        ? "地方补全源只需填写 M3U 地址；系统读取所有带分组的频道，按名称重分八组并与官方源比对，仅补全欠缺的频道与源，其他设置也无需填写。"
-        : "官方源只支持运营商账号鉴权（EDS / OAuth）；无需填写门户地址，填写下方 IPTV 账号、密码与机顶盒 MAC 即可。";
+      hint.textContent = supplement
+        ? "只填写带分组的 M3U 地址；系统按频道名分类，仅补全官方源欠缺的频道与备用线路。"
+        : "使用运营商提供的 IPTV 账号、密码与机顶盒 MAC，无需查找门户地址。";
+    }
+    var title = el("iptvFormTitle");
+    if (title) {
+      title.textContent = (editingId ? "编辑" : "新增") +
+        (supplement ? "地方补全源" : "运营商来源") + (editingId ? " #" + editingId : "");
+    }
+    var lede = el("iptvFormLede");
+    if (lede) {
+      lede.textContent = supplement
+        ? "地方补全源只需要一个 M3U 地址，用于补全地方台与备用线路。"
+        : "填写运营商提供的 IPTV 账号、密码与机顶盒 MAC。";
     }
     ["iptvAccount", "iptvPassword", "iptvStbMac", "iptvEdsUrl", "iptvBindInterface", "iptvDnsServer"].forEach(function (id) {
       var n = el(id);
@@ -126,7 +196,7 @@
     var region = el("iptvRegion");
     if (region) {
       region.required = false;
-      region.placeholder = "来源地区（可空 = 全局）";
+      region.placeholder = "官方清单的出产地，如 DG";
     }
     var replace = el("iptvReplace");
     if (replace) {
@@ -140,9 +210,6 @@
 
   function fillForm(it) {
     editingId = it.id || 0;
-    el("iptvFormTitle").textContent = editingId
-      ? "编辑 IPTV 接口（#" + editingId + "）"
-      : "新增 IPTV 接口";
     el("iptvName").value = it.name || "";
     var legacySimple = it.role !== "supplement" && it.auth_mode === "simple";
     var legacyNote = el("iptvLegacyNote");
@@ -199,9 +266,9 @@
   }
   function refreshPlaceholders() {
     var acc = el("iptvAccount");
-    if (acc) acc.placeholder = "IPTV 账号（示例 " + randomAccountExample() + "）";
+    if (acc) acc.placeholder = "示例 " + randomAccountExample();
     var mac = el("iptvStbMac");
-    if (mac) mac.placeholder = "机顶盒 MAC（示例 " + randomMacExample() + "）";
+    if (mac) mac.placeholder = "示例 " + randomMacExample();
   }
 
   function resetForm() {
@@ -214,53 +281,145 @@
   function renderList() {
     var box = el("iptvList");
     var empty = el("iptvEmpty");
+    var count = el("iptvCount");
     if (!box) return;
     if (!items.length) {
       box.innerHTML = "";
+      if (count) count.textContent = "";
       if (empty) empty.style.display = "block";
       return;
     }
     if (empty) empty.style.display = "none";
+    var enabledCount = items.filter(function (x) { return x.enabled !== false; }).length;
+    if (count) count.textContent = items.length + " 个来源" + (enabledCount !== items.length ? " · " + enabledCount + " 个启用" : "");
     var html = "";
-    items.forEach(function (it, idx) {
-      var status = it.last_fetch_ok == null
-        ? "未抓取"
-        : (it.last_fetch_ok ? "最近抓取成功" : "最近抓取失败");
-      var detail = " · 最近尝试 " + fmtTime(it.last_fetch_at_ms);
-      if (it.last_fetch_channels) detail += " · " + it.last_fetch_channels + " 个频道";
-      if (it.last_success_at_ms != null) {
-        detail += " · 上次成功应用 " + fmtTime(it.last_success_at_ms) +
-          " · " + (it.last_success_channels || 0) + " 个频道";
+    items.forEach(function (it) {
+      var isSupplement = it.role === "supplement";
+      var isEds = !isSupplement && it.auth_mode === "eds";
+      var legacyOfficial = !isSupplement && it.auth_mode !== "eds";
+      var displayName = friendlyName(it);
+      var roleChip = '<span class="iptv-chip is-role">' + (isSupplement ? "地方补全源" : "官方源") + "</span>";
+      var authChip = isSupplement
+        ? '<span class="iptv-chip is-plain">M3U 补全</span>'
+        : (isEds ? '<span class="iptv-chip is-ok">运营商鉴权</span>'
+                 : '<span class="iptv-chip is-warn">旧版直连</span>');
+      var subline;
+      if (isSupplement) {
+        var host = hostOf(it.url);
+        subline = "M3U 补全 · 仅补充欠缺频道与备用线路" + (host ? " · 来自 " + esc(host) : "");
+      } else if (isEds) {
+        subline = "IPTV 账号 " + esc(maskAccount(it.account)) + " · 机顶盒 MAC " + esc(maskMac(it.stb_mac));
       } else {
-        detail += " · 尚无成功应用记录";
+        subline = "当前保存的是旧版直连数据，编辑保存后将切换为运营商鉴权";
       }
-      if (it.effective_fcc_server) {
-        detail += " · FCC " + esc(it.effective_fcc_server) +
-          (it.fcc_server_source === "official" ? "（跟随官方源）" : "");
+      var statusClass = it.last_fetch_ok === true ? "is-ok"
+        : (it.last_fetch_ok === false ? "is-err" : "is-idle");
+      var statusText = it.last_fetch_ok == null ? "尚未抓取"
+        : (it.last_fetch_ok ? "最近抓取成功" : "最近抓取失败");
+      var statusMeta = "";
+      if (it.last_fetch_ok != null) {
+        if (it.last_fetch_channels != null) statusMeta += " · " + it.last_fetch_channels + " 个频道";
+        statusMeta += " · " + fmtTime(it.last_fetch_at_ms);
       }
-      var serviceRegion = it.service_region || it.region || "全局";
-      detail += " · 来源地区 " + esc(it.region || "全局") + " · 服务地区 " + esc(serviceRegion);
-      if (it.last_fetch_error) detail += " · " + esc(it.last_fetch_error);
-      else if (it.last_fetch_summary) detail += " · " + esc(it.last_fetch_summary);
-      var cadence = it.interval_min
-        ? " · 每 " + it.interval_min + " 分钟自动抓取"
-        : " · 仅手动抓取";
-      var mode = it.auth_mode === "eds" ? "运营商鉴权" : "旧版直连（需改为运营商鉴权）";
-      var role = it.role === "supplement" ? "地方补全源" : "官方源";
-      var merge = it.replace_sources === false ? "追加源" : "替换旧源";
-      var target = it.auth_mode === "eds"
-        ? "账号 " + esc(it.account || "?") + " · MAC " + esc(it.stb_mac || "?")
-        : esc(it.url);
-      html += '<div class="setting"' + (idx ? ' style="border-top:1px solid var(--line)"' : "") + ">" +
-        '<div><div class="s-name">' + esc(it.name || it.url) +
-        ' <span class="count">' + (it.enabled ? "启用" : "停用") + " · " + role + " · " + mode + " · " + merge + " · " + status + detail + "</span></div>" +
-        '<div class="note" style="word-break:break-all">' + target + esc(cadence) + "</div></div>" +
-        '<div class="row" style="gap:8px;flex-wrap:wrap">' +
-        '<button type="button" data-iptv-act="fetch" data-id="' + it.id + '">抓取并导入</button>' +
-        '<button type="button" data-iptv-act="preview" data-id="' + it.id + '">预览</button>' +
-        '<button type="button" data-iptv-act="edit" data-id="' + it.id + '">编辑</button>' +
-        '<button type="button" class="danger" data-iptv-act="del" data-id="' + it.id + '">删除</button>' +
-        "</div></div>";
+      var statusTitle = it.last_fetch_ok === false && it.last_fetch_error
+        ? ' title="' + esc(clipText(it.last_fetch_error, 180)) + '"' : "";
+
+      var facts = [];
+      function fact(label, value, cls) {
+        var v = blank(value);
+        if (v) facts.push({ label: label, value: v, cls: cls || "" });
+      }
+      if (isSupplement) {
+        fact("接入方式", "M3U 地方补全");
+        fact("M3U 地址", it.url, "is-code");
+        if (blank(it.service_region) || blank(it.region)) fact("服务地区", it.service_region || it.region);
+      } else {
+        fact("接入方式", isEds ? "运营商鉴权（EDS / OAuth）" : "旧版直连（兼容保留）");
+        fact("IPTV 账号", blank(it.account) || "未填写");
+        fact("机顶盒 MAC", blank(it.stb_mac) || "未填写");
+        if (isEds) fact("EDS 地址", blank(it.eds_url) || "默认地址");
+        if (blank(it.bind_interface)) fact("绑定网卡", it.bind_interface);
+        if (blank(it.dns_server)) fact("DNS 服务器", it.dns_server);
+        if (blank(it.import_domain)) fact("导入域", it.import_domain);
+        fact("来源地区", it.region || "全局");
+        fact("服务地区", it.service_region || it.region || "全局");
+        fact("抓取周期", it.interval_min ? "每 " + it.interval_min + " 分钟" : "仅手动抓取");
+        fact("导入策略", it.replace_sources === false ? "追加源" : "替换旧源");
+        fact("分组规则", it.group_rule === "fixed"
+          ? "固定分组：" + (it.group_title || "未填写") : "按频道名自动归类");
+        if (it.effective_fcc_server) {
+          fact("FCC 服务器", it.effective_fcc_server +
+            (it.fcc_server_source === "official" ? "（跟随官方源）" : ""));
+        }
+      }
+      fact("最近尝试", fmtTime(it.last_fetch_at_ms));
+      if (it.last_success_at_ms != null) {
+        fact("上次成功应用", fmtTime(it.last_success_at_ms) + " · " + (it.last_success_channels || 0) + " 个频道");
+      } else if (!isSupplement) {
+        fact("上次成功应用", "尚无成功记录");
+      }
+      var factsHtml = facts.map(function (f) {
+        return '<div class="iptv-fact"><dt>' + esc(f.label) + '</dt><dd' +
+          (f.cls ? ' class="' + f.cls + '"' : "") + ">" + esc(f.value) + "</dd></div>";
+      }).join("");
+
+      var summaryRaw = blank(it.last_fetch_summary);
+      var importData = parseImportSummary(summaryRaw);
+      var metrics = importData ? importMetricList(importData) : [];
+      var metricsHtml = "";
+      if (metrics.length) {
+        metricsHtml = '<div class="iptv-detail-block"><div class="iptv-detail-label">最近导入摘要</div>' +
+          '<div class="iptv-metrics">' + metrics.map(function (m) {
+            return '<div class="iptv-metric' + (m.tone === "danger" ? " is-danger" : "") + '">' +
+              '<span class="iptv-metric-label">' + esc(m.label) + '</span>' +
+              '<span class="iptv-metric-value">' + esc(m.value) + "</span></div>";
+          }).join("") + "</div></div>";
+      } else if (summaryRaw) {
+        metricsHtml = '<div class="iptv-detail-block"><div class="iptv-detail-label">最近导入摘要</div>' +
+          '<p class="iptv-detail-text">' + esc(clipText(summaryRaw, 400)) + "</p></div>";
+      }
+      var errorHtml = it.last_fetch_error
+        ? '<div class="iptv-notice is-danger"><b>最近抓取失败</b><span>' +
+          esc(clipText(it.last_fetch_error, 600)) + "</span></div>" : "";
+      var legacyNotice = legacyOfficial
+        ? '<p class="iptv-card-warn">旧版直连已停止作为官方源抓取方式。点“编辑”补全 IPTV 账号、密码和机顶盒 MAC 后保存，即可切换为运营商鉴权。</p>'
+        : "";
+
+      html += '<article class="iptv-card' + (it.enabled === false ? " is-disabled" : "") +
+        (legacyOfficial ? " is-legacy" : "") + '" data-iptv-id="' + esc(it.id) + '">' +
+        '<div class="iptv-card-top">' +
+          '<div class="iptv-card-main">' +
+            '<span class="iptv-source-mark' + (isSupplement ? " is-supplement" : "") + '" aria-hidden="true">' +
+              (isSupplement ? "补" : "官") + "</span>" +
+            '<div class="iptv-card-copy">' +
+              '<div class="iptv-card-name-row">' +
+                '<h4 class="iptv-card-name" title="' + esc(displayName) + '">' + esc(displayName) + "</h4>" +
+                roleChip + authChip +
+                (it.enabled === false ? '<span class="iptv-chip is-muted">已停用</span>' : "") +
+              "</div>" +
+              '<p class="iptv-card-sub">' + subline + "</p>" +
+              '<div class="iptv-card-status ' + statusClass + '"' + statusTitle + ">" +
+                '<span class="iptv-status-dot ' + statusClass + '"></span>' +
+                "<span>" + statusText + esc(statusMeta) + "</span>" +
+              "</div>" +
+            "</div>" +
+          "</div>" +
+          '<div class="iptv-card-actions">' +
+            '<button type="button" class="iptv-fetch" data-iptv-act="fetch" data-id="' + esc(it.id) + '">抓取并导入</button>' +
+            '<button type="button" data-iptv-act="preview" data-id="' + esc(it.id) + '">预览</button>' +
+            '<button type="button" data-iptv-act="edit" data-id="' + esc(it.id) + '">编辑</button>' +
+            '<button type="button" class="danger" data-iptv-act="del" data-id="' + esc(it.id) + '">删除</button>' +
+          "</div>" +
+        "</div>" +
+        legacyNotice +
+        '<details class="iptv-card-details">' +
+          '<summary><span>配置与导入记录</span><span class="iptv-fold-caret" aria-hidden="true">▾</span></summary>' +
+          '<div class="iptv-card-detail-body">' + errorHtml + metricsHtml +
+            '<div class="iptv-detail-block"><div class="iptv-detail-label">来源配置</div>' +
+              '<dl class="iptv-facts">' + factsHtml + "</dl></div>" +
+          "</div>" +
+        "</details>" +
+        "</article>";
     });
     box.innerHTML = html;
   }
@@ -299,7 +458,7 @@
   function authTest() {
     var body = readForm();
     if (body.auth_mode !== "eds") {
-      result(false, "「直接抓取」模式不需要测试鉴权：直接点「预览抓取」即可");
+      result(false, "运营商来源才需要测试鉴权；地方补全源直接填写 M3U 地址即可");
       return;
     }
     if (!body.account || !body.stb_mac) {
@@ -344,7 +503,7 @@
         return;
       }
     } else if (!body.url) {
-      result(false, body.role === "supplement" ? "请填写地方补全 M3U 地址" : "「直接抓取」模式需要填写门户页地址");
+      result(false, body.role === "supplement" ? "请填写地方补全 M3U 地址" : "请填写运营商提供的 IPTV 认证信息");
       return;
     }
     if (body.group_rule === "fixed" && !body.group_title) {
@@ -361,8 +520,8 @@
       .then(function (r) { return r.json(); })
       .then(function (j) {
         if (!j || j.success !== true) throw new Error((j && j.error) || "保存失败");
-        result(true, editing ? "已保存接口 #" + editing + "（点列表「抓取并导入」执行）"
-          : "已创建接口（点列表「抓取并导入」执行）");
+        result(true, editing ? "已保存来源 #" + editing + "（点“抓取并导入”执行）"
+          : "已保存新来源（点“抓取并导入”执行）");
         editingId = (j.data && j.data.id) || editingId;
         load();
       })
@@ -412,13 +571,13 @@
   function remove(id) {
     var it = null;
     items.forEach(function (x) { if (x.id === id) it = x; });
-    var label = it ? (it.name || it.url) : ("#" + id);
-    if (!window.confirm("删除接口「" + label + "」？只撤下这个接口自己的源，共享频道会保留其他来源。")) return;
+    var label = it ? friendlyName(it) : ("#" + id);
+    if (!window.confirm("删除来源「" + label + "」？只撤下这个来源自己的源，共享频道会保留其他来源。")) return;
     fetch(API + "/" + id, { method: "DELETE" })
       .then(function (r) { return r.json(); })
       .then(function (j) {
         if (!j || j.success !== true) throw new Error((j && j.error) || "删除失败");
-        result(true, "已删除接口 #" + id);
+        result(true, "已删除来源 #" + id);
         if (editingId === id) resetForm();
         load();
       })
@@ -430,8 +589,8 @@
     items.forEach(function (x) { if (x.id === id) it = x; });
     if (!it) return;
     fillForm(it);
-    if (el("iptvUrl")) el("iptvUrl").scrollIntoView({ block: "center" });
-    result(true, "编辑接口 #" + id + "；(保存接口) 写回，(预览抓取) 按表单预览。");
+    if (el("iptvFormPanel")) el("iptvFormPanel").scrollIntoView({ block: "start" });
+    result(true, "已载入来源 #" + id + "：点“保存来源”写回修改，或点“预览抓取”按当前表单预览。");
   }
 
   function onListClick(ev) {
