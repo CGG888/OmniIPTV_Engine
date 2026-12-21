@@ -3,7 +3,7 @@
  * Nothing here performs a network request or persists user input.
  */
 
-export const FALLBACK_VERSION = "0.1.8";
+export const FALLBACK_VERSION = "0.1.9";
 export const REPO_URL = "https://github.com/CGG888/OmniIPTV_Engine";
 export const SITE_URL = "https://cgg888.github.io/OmniIPTV_Engine/";
 export const INSTALLER_URL =

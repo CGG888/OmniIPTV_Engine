@@ -80,7 +80,7 @@ uclient-fetch -q -O - https://raw.githubusercontent.com/CGG888/OmniIPTV_Engine/r
 
 ```sh
 uclient-fetch -q -O /tmp/omniiptv-install.sh https://raw.githubusercontent.com/CGG888/OmniIPTV_Engine/refs/heads/main/packaging/openwrt/install.sh
-sh /tmp/omniiptv-install.sh -y -m ghfast -v 0.1.8    # 免交互、走镜像、锁版本
+sh /tmp/omniiptv-install.sh -y -m ghfast -v 0.1.9    # 免交互、走镜像、锁版本
 sh /tmp/omniiptv-install.sh --check -m ghfast        # 只列出会装哪些资产，不安装
 ```
 
@@ -106,10 +106,12 @@ apk add --allow-untrusted ./omniiptv-engine-<版本>-r0-<架构>.apk ./luci-app-
 
 发版矩阵默认 `core`（amd64 / x86_32 / arm64 / armv7 出 tar.gz + ipk/apk）与独立 MIPS job；MIPS 用 OpenWrt SDK 自行编译（`packaging/openwrt/`）。
 
-iStore 上架也已接入发版：tag 的 Release 公开后，`istore-sync` 会校验 x86_64、aarch64 的 ipk/apk 与图标、元数据，
-再以独立分支 PR 分别提交到 `istoreos/istore-repo`（软件包，目标 `pending`）和 `istoreos/openwrt-app-meta`
-（应用元数据，目标 `main`）。自动化只写 fork 分支、不直推上游也不自动合并；上游审核合并后才在 iStore 上架。
-历史上已发布的旧资产不改名。维护者配置、产物映射和重跑说明见 [iStore 上架与发版联动](packaging/istore/README.md)。
+普通 tag 发版只发布本仓库的 GitHub Release，不再自动向 iStore 或其他仓库提交。iStore 同步保留为
+**手动、显式选择加入**：由维护者在 Actions 手动触发工作流并勾选 `sync_istore` 后，才校验 x86_64、aarch64 的
+ipk/apk 与图标、元数据，再以独立分支 PR 分别提交到 `istoreos/istore-repo`（软件包，目标 `pending`）和
+`istoreos/openwrt-app-meta`（应用元数据，目标 `main`）。自动化只写 fork 分支、不直推上游也不自动合并；
+上游审核合并后才在 iStore 上架。历史上已发布的旧资产不改名。维护者配置、产物映射和手动提交说明见
+[iStore 上架与发版联动](packaging/istore/README.md)。
 
 ### Linux（systemd）与源码构建
 
@@ -152,7 +154,7 @@ systemctl daemon-reload && systemctl enable --now omniiptv-engine
 | [安全政策](SECURITY.md) | 支持版本、私下报告漏洞、研究边界、部署加固建议 |
 | [使用参考](tasks/docs/使用参考.md) | 回看 / 时移、常见问题、接口一览、架构、配置详解 |
 | [开发参考](tasks/docs/开发参考.md) | API 全清单、config 结构、CLI、代码地图 |
-| [iStore 上架与发版联动](packaging/istore/README.md) | 发版自动提交包/元数据 PR、PAT 配置、包名架构与故障处理 |
+| [iStore 上架与发版联动](packaging/istore/README.md) | 手动勾选 `sync_istore` 后提交包/元数据 PR、PAT 配置、包名架构与故障处理 |
 | [CHANGELOG](CHANGELOG.md) | 版本变更 |
 | [Releases](https://github.com/CGG888/OmniIPTV_Engine/releases) | 各架构产物与 sha256 清单 |
 
@@ -162,4 +164,4 @@ systemctl daemon-reload && systemctl enable --now omniiptv-engine
 
 ---
 
-> 最后更新：2026-12-21 22:51
+> 最后更新：2026-12-22 04:48

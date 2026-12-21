@@ -1,8 +1,9 @@
 # iStore 上架与发版联动
 
-本仓库是 OmniIPTV Engine 的包、图标、iStore 元数据的唯一真源。正式发新版时，主仓的
-[`release.yml`](../../.github/workflows/release.yml) 在 Release **公开之后**执行 `istore-sync`，
-再由 [`tools/istore-sync.py`](../../tools/istore-sync.py) 向两个上游资源库提交 PR。
+本仓库是 OmniIPTV Engine 的包、图标、iStore 元数据的唯一真源。普通 tag 发版只发布本仓库的
+GitHub Release，**不会**执行 `istore-sync`。如需同步，维护者在 Actions 中**手动触发**主仓的
+[`release.yml`](../../.github/workflows/release.yml)，并显式勾选 `sync_istore`；在 Release **公开之后**
+才由 [`tools/istore-sync.py`](../../tools/istore-sync.py) 向两个上游资源库提交 PR。
 
 这里的“联动发布”是**自动准备并提交符合上游规则的分支 PR**，不是把文件直接推入资源库，也不是自动合并。
 两个上游仓库仍由维护者审核；合并并完成其索引/构建后，用户才能在 iStore 看到或升级新版本。
@@ -10,7 +11,7 @@
 ## 1. 一次发版的完整链路
 
 ```text
-主仓推 v<version> tag
+维护者手动触发 release.yml 并勾选 sync_istore
   -> release.yml / resolve -> 多架构构建 -> Release 公开
   -> istore-sync / prepare
        下载 Release 资产，核对 6 个包的包内名称、版本、架构
@@ -23,7 +24,8 @@
        向上游 istoreos/openwrt-app-meta 的 base=main 开 PR，并互链软件包 PR
 ```
 
-- `istore-sync` 依赖 `resolve` 与 `release` 成功，且只对 tag 发版运行；普通 `main` 提交不会提交资源库 PR。
+- `istore-sync` 依赖 `resolve` 与 `release` 成功，且仅在 `workflow_dispatch` 手动触发、`sync_istore=true` 时运行；
+  普通 tag 发版（push tag）与普通 `main` 提交都不会运行该 job，不提交资源库 PR。
 - 两仓是两个独立 PR，不能合成一个 PR。元数据 PR 会引用本次软件包 PR，便于上游核对。
 - 本仓不直接写 `istoreos/*` 的 `main`、`pending` 或任何分支。脚本只写自己 fork 里的提交，再通过 GitHub API
   开 PR；不创建 Release、不合并 PR、不改上游旧文件。
@@ -226,6 +228,6 @@ python3 tools/istore-sync.py submit --prepared .istore-sync/prepared \
 
 上游 `pending` 是临时集成分支，可能更新或重写；脚本每次读它的当前提交再派生，不把旧 fork 的分支强推到新的
 `pending`。`force:false` 保护已有提交；发现分叉/权限冲突会报错而不是覆盖。整个机制不自动“修复”上游冲突，
-更不保证 PR 会被合并：它保证的是**每个正式新版本都被校验后，以可审核的分支 PR 形式送达正确体系**。
+更不保证 PR 会被合并：它保证的是**维护者显式选择加入时，版本会被校验后，以可审核的分支 PR 形式送达正确体系**。
 
-> 最后更新：2026-12-21 23:21
+> 最后更新：2026-12-22 04:48

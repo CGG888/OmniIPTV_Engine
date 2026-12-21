@@ -44,7 +44,8 @@ ASSETS = """## 资产说明
 sha256sum -c sha256sums.txt
 ```
 
-> 架构：`amd64` `x86_32` `arm64` `armv7` `armv6` `armv5` `mipsel_24kc`。
+> v0.1.9 默认 `core` + MIPS 发布：便携包与引擎 ipk/apk 覆盖 `amd64`、`x86_32`、`arm64`、`armv7`、`mipsel_24kc`；LuCI 插件包架构为 `all`。
+> `armv6` / `armv5` 仅在维护者手动选择 `full` 配置时额外提供便携包。
 > 已装 0.1.5+ 的设备可直接在 LuCI「服务 → OmniIPTV → 升级」里在线更新。
 """
 

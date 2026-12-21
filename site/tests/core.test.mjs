@@ -123,7 +123,7 @@ test("installer command pins a validated version and mirror", () => {
 
 test("blank version follows latest and uses the fallback copy when omitted", () => {
   const omitted = buildInstallCommand();
-  assert.match(omitted.value, / -v 0\.1\.8$/);
+  assert.equal(omitted.value.endsWith(` -v ${FALLBACK_VERSION}`), true);
   const blank = buildInstallCommand({ version: "  ", mirror: "ghproxy" });
   assert.equal(blank.ok, true);
   assert.match(blank.value, /-m ghproxy$/);

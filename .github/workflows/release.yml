@@ -72,6 +72,11 @@ on:
           - core     # amd64 + x86_32 + arm64 + armv7（tag 发版默认）
           - full     # core + armv6 + armv5（老设备，只有 tar.gz）
           - ci       # amd64 + arm64 + armv7
+      sync_istore:
+        description: 'Release 公开后同步提交到 iStore 外部仓库（默认关闭；仅手动触发时可选）'
+        type: boolean
+        required: false
+        default: false
 
 permissions:
   contents: write
@@ -1123,7 +1128,10 @@ jobs:
           echo "released: https://github.com/$REPO/releases/tag/$TAG"
 
   # -------------------------------------------------------------------------
-  # istore-sync：Release 真正公开以后，沿**独立的分支 → PR**链路提交 iStore。
+  # istore-sync：可选的外部体系同步。2026-12-22 起默认**不随发版运行**：
+  #   - push tag 只发布本仓库的 GitHub Release，不向 iStore 或其他仓库提交；
+  #   - 只有手动 workflow_dispatch 且显式勾选 sync_istore 时才执行本 job。
+  #   - 沿**独立的分支 → PR**链路提交 iStore。
   #   - 绝不向 istoreos 上游直接 push；只在已存在的 CGG888 fork 中建版本分支；
   #   - 先提交软件包 PR（base=pending），再提交元数据 PR（base=main）并互链；
   #   - 使用 fine-grained/classic PAT secret ISTORE_SYNC_TOKEN，不复用本仓库
@@ -1135,7 +1143,7 @@ jobs:
     name: Submit release to iStore
     runs-on: ubuntu-latest
     needs: [resolve, release]
-    if: ${{ needs.resolve.outputs.release == 'true' }}
+    if: ${{ github.event_name == 'workflow_dispatch' && inputs.sync_istore == true && needs.resolve.outputs.release == 'true' }}
     timeout-minutes: 20
     permissions:
       contents: read
