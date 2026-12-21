@@ -155,13 +155,33 @@ function ifBuild(cfg, set, logos, epgOn, lgOn) {
   var logoHtml = [];
   logoHtml.push('<div class="panel"><h2>本地台标 <span class="count">列表里的 tvg-logo 自动引用</span></h2>');
   logoHtml.push('<table class="tbl"><tbody>');
-  logoHtml.push(ifRow("台标文件", "/logos/{频道key}", "本地模式下载；文件名 = 频道规范化 key，随列表输出",
-    ifBadge(lgOn, "本地模式", "关闭（需 EPG 总开关开启且台标 = 本地）"), ""));
+  // Show the real public route and, when a download has succeeded, a complete
+  // copy/open example. std_key already includes the detected image extension.
+  var logoRows = (logos && (logos.rows || logos.registry)) || [];
+  var logoOk = false, logoKey = "";
+  logoRows.forEach(function (r) {
+    if (!r || !r.std_key || r.status !== "ok") return;
+    if (!logoOk) logoKey = r.std_key;
+    logoOk = true;
+  });
+  var logoUrl = logoOk ? ifUrl("/logos/" + encodeURIComponent(logoKey)) : "";
+  var logoActions = (lgOn && logoUrl)
+    ? ifBtn("copy", logoUrl, "复制示例") + ifBtn("open", logoUrl)
+    : "";
+  logoHtml.push(ifRow("台标文件", "/logos/<std_key>",
+    ifEsc("对外 GET 路径 = <网关地址>/logos/<std_key>；<std_key> 是托管文件名（规范化频道名 + 真实扩展名，如 cctv1.png），从「EPG / 台标」清单可查；仅本地模式且文件下载成功可访问"),
+    ifBadge(lgOn, "本地模式", "关闭（需 EPG 总开关开启且台标 = 本地）"), logoActions));
   logoHtml.push("</tbody></table>");
   if (logos && (logos.mode || lg.mode)) {
-    var regTxt = (logos.registry && logos.registry.length) ? " · 已登记 " + logos.registry.length + " 个" : "";
-    logoHtml.push('<p class="note" style="padding:10px 16px 12px">模式 ' + ifEsc(logsOkMode(logos, lg)) +
-      " · 目录 " + ifEsc(logsDir(logos, lg)) + regTxt + "</p>");
+    var regTxt = logoRows.length ? " · 已登记 " + logoRows.length + " 个频道" : "";
+    logoHtml.push('<p class="note" style="padding:10px 16px 12px">当前模式 ' + ifEsc(logsOkMode(logos, lg)) +
+      " · 托管目录 " + ifEsc(logsDir(logos, lg)) + regTxt + "</p>");
+  }
+  if (lgOn && logoUrl) {
+    logoHtml.push('<p class="note" style="padding:0 16px 12px">可用台标示例：<code>' + ifEsc(logoUrl) +
+      "</code>（复制/打开使用这台网关地址；换频道只需替换 std_key）</p>");
+  } else if (lgOn) {
+    logoHtml.push('<p class="note" style="padding:0 16px 12px">尚无下载成功的台标文件；补全后这里会出现可直接复制/打开的完整示例地址。</p>');
   }
   logoHtml.push("</div>");
 

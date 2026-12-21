@@ -136,6 +136,12 @@ pub struct AppState {
     pub epg_cfg: Arc<std::sync::RwLock<EpgRuntimeCfg>>,
     /// Logo download pass single-flight flag (fire-and-forget worker).
     pub logo_busy: Arc<AtomicBool>,
+    /// Another logo pass was requested while `logo_busy` was held (for example
+    /// right after a channel logo edit). The running pass loops once more so
+    /// the edited URL is picked up even if its candidate query already ran.
+    pub logo_refetch_pending: Arc<AtomicBool>,
+    /// The next queued pass should also refresh already-healthy logos.
+    pub logo_refetch_all: Arc<AtomicBool>,
     /// Timeshift router
     pub timeshift_router: Arc<RwLock<TimeshiftRouter>>,
     /// Live multicast channel registry owned by the front streaming server
@@ -297,6 +303,8 @@ impl AppState {
             epg_runtime,
             epg_cfg: Arc::new(std::sync::RwLock::new(epg_cfg_loaded)),
             logo_busy: Arc::new(AtomicBool::new(false)),
+            logo_refetch_pending: Arc::new(AtomicBool::new(false)),
+            logo_refetch_all: Arc::new(AtomicBool::new(false)),
             timeshift_router,
             streaming_registry,
             source_policy,

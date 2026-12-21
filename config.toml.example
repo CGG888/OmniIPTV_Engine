@@ -140,6 +140,12 @@ enabled = false
 # 解码器可执行文件（默认从 PATH 找 ffmpeg）
 ffmpeg_path = "ffmpeg"
 # 附加参数，插在 -i 之前（全局参数位置）；常用 -hwaccel none|auto|vaapi|qsv|v4l2m2m
+# 注意：下面这组色彩标签修正由引擎固化在 -vf 滤镜链内，始终位于 scale 之前：
+#   setparams=color_primaries=bt709:color_trc=bt709:colorspace=bt709
+# 部分 4K 10-bit HDR 源是 p010le / bt2020nc / bt2020，且 VUI 的 transfer_characteristics
+# 为保留值；FFmpeg 7.x/8.x 的 swscale 会拒绝转为 JPEG 所需的 yuv420p。先重标为 BT.709 即可
+# 正常出图（参考 https://github.com/stackia/rtp2httpd/issues/814）。因此请勿在
+# ffmpeg_args 里再传 -vf / -filter_complex，否则会与内置 -vf 冲突；这里只放输入侧参数。
 ffmpeg_args = "-hwaccel none"
 # 单张快照的总预算（毫秒，200..30000）：到点即杀 ffmpeg 并回落播放流。
 # 整次请求（三条来源串起来）共享这一个预算。
@@ -323,27 +329,30 @@ journal_mode = "wal"
 synchronous = "normal"
 
 [epg]
-# NOTE（部分接线）：max_levenshtein_distance 进入 EpgMatcher 配置，但
+# NOTE（部分接线）：max_levenshtein_distance 进入 EpgMatcher 配置/显示，但
 # EpgMatcher 的模糊匹配（match_channel，含 FTS5）当前没有运行期调用方
-# （/api/epg/match 仅返回名称归一化结果；抓取关联用归一化精确匹配，见迭代 2）。
-# 迭代 1/2 已接线（见 AGENTS/台账）：enabled 门控、fetch_hour 调度、[epg.logo] 台标本地
+# （/api/epg/match 仅返回名称归一化结果；实时频道关联仍用归一化精确匹配）。
+# 已接线（见 AGENTS/台账）：enabled 门控、fetch_hour 调度、[epg.logo] 台标本地
 # 托管、XMLTV 关联层（display-name/tvg-id → epg_aliases auto）、出口 A/C、
-# debug/match、coverage、编辑弹窗别名与今日 EPG；prefetch_days/retention_days 由抓取
-# 窗口/清理任务接线（迭代 3 前仅解析）。
+# debug/match、coverage、编辑弹窗别名与今日 EPG。
+# 抓取/导出/清理窗口均已接线：prefetch_days 是 /epg.xml[.gz] 的未来窗口（0–30），
+# past_days 是导出过去窗口（7–180），retention_days 是 epg_cache 清理窗口
+# （1–365，必须 > past_days）；fetch_hour 驱动每日抓取。failure_cooldown_min
+# （1–120，默认 5，手动单源不受限）只在控制台运行时设置，不是本文件的键。
 # EPG matcher settings
 # enabled：EPG/台标本机化迭代总开关（additive 门控，默认关 = 解析但功能不启用；
 # 随迭代接线：关闭时新表可有、抓取任务不跑、新 REST 404/空态提示）。
 enabled = false
 max_levenshtein_distance = 5
 
-# FTS5 tokenizer (for Chinese: trigram, english, unicode61)
+# FTS5 tokenizer (for Chinese: trigram, english, unicode61; "off" disables FTS5 — only decides enable_fts5)
 fts5_tokenizer = "trigram"
 
-# 调度参数（迭代 1 接线；enabled=false 时调度器不启动）
-fetch_hour = 4              # 每日抓取小时（引擎本地时间，0-23）
-prefetch_days = 3           # 预取天数（随抓取窗口接线，目前仅解析）
-past_days = 7               # /epg.xml 已过日期窗口（天，下限 7）：播放器靠它列出回看/时移节目
-retention_days = 10         # epg_cache 保留天数（清理任务接线，目前仅解析；必须 > past_days）
+# 调度参数（已接线；enabled=false 时调度器不启动、抓取任务不跑）
+fetch_hour = 4              # 每日抓取小时（引擎本地时间，0-23；调度用）
+prefetch_days = 3           # /epg.xml[.gz] 未来导出窗口（天，0-30；已接线）
+past_days = 7               # /epg.xml 已过日期窗口（天，7-180）：播放器靠它列出回看/时移节目；必须 < retention_days
+retention_days = 10         # epg_cache 保留/清理窗口（天，1-365，已接线；必须 > past_days）
 
 [epg.logo]
 # NOTE（接线，logo.enabled=true 且 mode=local 时生效）：台标下载/本地托管参数；

@@ -148,7 +148,7 @@ test("displayVersion strips a leading v and rejects unrelated tags", () => {
   assert.match(FALLBACK_VERSION, /^\d+\.\d+\.\d+$/);
 });
 
-const pages = ["index.html", "toolkit.html", "guide.html"];
+const pages = ["index.html", "toolkit.html", "guide.html", "config.html"];
 const documentedPages = [...pages, "404.html"];
 
 test("all pages are Chinese, responsive, self-canonical, and load local assets", () => {
@@ -220,6 +220,89 @@ test("guide covers install, playback, admin caution, honest gaps, and the old Lu
   const guide = readSite("guide.html");
   for (const phrase of ["管理鉴权", "示例配置默认为 <code>off</code>", "华为制式 FCC", "时移三模 Router", "QoS FEC / Jitter", "0.1.6", "0.1.8", "不会自动热加载", "/iptv.m3u", "?fcc="]) {
     assert.equal(guide.includes(phrase), true, `guide must explain: ${phrase}`);
+  }
+});
+
+test("config page is wired into every primary navigation, footer, and the sitemap", () => {
+  const currentTargets = { "index.html": "./index.html", "toolkit.html": "./toolkit.html", "guide.html": "./guide.html", "config.html": "./config.html" };
+  for (const page of pages) {
+    const html = readSite(page);
+    const nav = html.match(/<nav class="site-nav"[^>]*>([\s\S]*?)<\/nav>/);
+    assert.ok(nav, `${page}: primary navigation exists`);
+    const current = [...nav[1].matchAll(/<a href="([^"]+)" aria-current="page">([^<]+)<\/a>/g)];
+    assert.equal(current.length, 1, `${page}: exactly one current navigation item`);
+    assert.equal(current[0][1], currentTargets[page], `${page}: current item preserved`);
+    if (page === "config.html") assert.equal(current[0][2], "配置文件");
+    else assert.ok(nav[1].includes('<a href="./config.html">配置文件</a>'), `${page}: links to the config page`);
+    if (page === "config.html") {
+      assert.match(nav[1], /<a href="\.\/config\.html" aria-current="page">配置文件<\/a>/);
+      assert.match(html, /<link rel="canonical" href="https:\/\/cgg888\.github\.io\/OmniIPTV_Engine\/config\.html">/);
+      assert.match(html, /<meta property="og:url" content="https:\/\/cgg888\.github\.io\/OmniIPTV_Engine\/config\.html">/);
+      assert.match(html, /<script type="module" src="\.\/assets\/app\.js"><\/script>/);
+    }
+    const footer = html.match(/<footer class="site-footer">([\s\S]*?)<\/footer>/);
+    assert.ok(footer, `${page}: footer exists`);
+    assert.ok(footer[1].includes('<a href="./config.html">配置文件</a>'), `${page}: footer Explore links to the config page`);
+    assert.match(footer[1], /data-year>2026<\/span>/);
+  }
+  const sitemap = readSite("sitemap.xml");
+  assert.match(sitemap, /<loc>https:\/\/cgg888\.github\.io\/OmniIPTV_Engine\/config\.html<\/loc>\s*<lastmod>2026-12-22<\/lastmod>/);
+});
+
+test("config reference has a table of contents for every section and lists the real TOML keys", () => {
+  const config = readSite("config.html");
+  const toc = config.match(/<nav class="guide-toc[^"]*"[^>]*>([\s\S]*?)<\/nav>/);
+  assert.ok(toc, "table of contents exists");
+  const expectedIds = ["overview", "wiring", "meta", "server", "network", "splice", "qos", "timeshift", "failover", "database", "epg", "epg-logo", "snapshot", "logging", "example", "security", "related"];
+  assert.deepEqual([...toc[1].matchAll(/<a href="#([^"]+)">/g)].map((match) => match[1]), expectedIds);
+  const sectionIds = [...config.matchAll(/<section class="guide-section" id="([^"]+)">/g)].map((match) => match[1]);
+  assert.deepEqual(sectionIds, expectedIds);
+  for (const id of expectedIds) assert.ok(toc[1].includes(`<a href="#${id}">`), `toc link #${id}`);
+  for (const section of ["meta", "server", "network", "splice", "qos", "timeshift", "failover", "database", "epg", "epg.logo", "snapshot", "logging"]) {
+    assert.ok(config.includes(`<span>[${section}]</span>`), `toc names [${section}]`);
+  }
+  for (const key of [
+    "schema_version", "bind_address", "port", "admin_token_mode", "admin_token", "unicast_session_idle_secs", "cors_enabled", "allowed_origins", "rate_limit_rpm",
+    "multicast_ttl", "multicast_recv_buffer_mb", "unicast_interface", "fcc_interface", "igmp_leave_delay_ms", "igmp_join_delay_ms", "strict_ts_probe", "upstream_user_agent", "upstream_referer", "auto_fallback",
+    "pipe_capacity_kb", "write_buffer_size_kb", "jitter_buffer_max", "jitter_buffer_watchdog_ms", "fec_enabled", "fec_primary_port", "fec_secondary_port", "fec_matrix_rows", "fec_matrix_cols", "fec_window_ms",
+    "enabled", "default_mode", "seek_name", "seek_end_name", "seek_offset", "default_timezone", "catchup_fallback", "local_rolling", "storage_path", "chunk_size_mb", "retention_hours", "write_buffer_kb", "template",
+    "watchdog_interval_ms", "switch_cooldown_ms", "circuit_breaker_max_failures", "circuit_breaker_cooldown_secs", "allow_supplement_failover", "allow_cross_operator_failover", "poll_interval_ms", "no_data_polls",
+    "backend", "max_connections", "journal_mode", "synchronous", "fetch_hour", "prefetch_days", "past_days", "retention_days", "max_levenshtein_distance", "fts5_tokenizer", "failure_cooldown_min",
+    "mode", "batch_concurrency", "request_timeout_ms", "retry_times", "max_bytes", "ffmpeg_path", "ffmpeg_args", "timeout_ms", "cache_ttl_ms", "max_concurrent", "max_width", "prefer", "gop_cache_kb",
+    "level", "format", "max_file_size_mb", "max_files",
+  ]) {
+    assert.ok(config.includes(key), `config reference documents key ${key}`);
+  }
+});
+
+test("config reference explains the fixed snapshot colour filter and forbids user filters", () => {
+  const config = readSite("config.html");
+  assert.ok(config.includes("setparams=color_primaries=bt709:color_trc=bt709:colorspace=bt709"));
+  assert.ok(config.includes("setparams=color_primaries=bt709:color_trc=bt709:colorspace=bt709,scale=&lt;max_width&gt;:-2"));
+  assert.match(config, /href="https:\/\/github\.com\/stackia\/rtp2httpd\/issues\/814"[^>]*>stackia\/rtp2httpd issue #814<\/a>/);
+  for (const phrase of ["p010le", "FFmpeg 7.x / 8.x", "swscale", "yuv420p", "setparams</code> 必须放在 <code>scale</code> 之前", "C ABI 与 CLI", "不要写 <code>-vf</code>、<code>-filter_complex</code>"]) {
+    assert.ok(config.includes(phrase), `snapshot explanation: ${phrase}`);
+  }
+  const assignments = [...config.matchAll(/ffmpeg_args\s*=\s*"([^"]*)"/g)];
+  assert.ok(assignments.length >= 2, "snapshot / example snippets show ffmpeg_args");
+  for (const assignment of assignments) {
+    assert.equal(/-(?:vf|filter_complex)\b/.test(assignment[1]), false, `ffmpeg_args must not set filters: ${assignment[1]}`);
+  }
+});
+
+test("config reference keeps wiring, EPG windows, reload, and recovery claims honest", () => {
+  const config = readSite("config.html");
+  for (const phrase of [
+    "没有文件监听或热重载", "未接线键总览：写了不等于生效", "仅解析未消费", "已弃用",
+    "<code>[server.security]</code> 整节（CORS、来源白名单、限流）<strong>仅解析，未接线</strong>",
+    "schema_version", "--config-check", "--config-migrate", "--db-repair", "--config-export", "--no-backup",
+    "database disk image is malformed", ".corrupt-&lt;时间戳&gt;",
+    "必须严格大于 past_days", "epg.retention_days must be greater than epg.past_days (the past window must still exist in epg_cache)",
+    "prefetch_days", "0–30", "7–180", "1–365", "实时频道与节目的关联仍然只做名称归一化后的精确匹配",
+    "与 <code>[epg].enabled</code> 相互独立", "不下载、不落盘", "不会自动清理旧日志", "不会按文件大小切分或轮转",
+    "管理员鉴权不是播放鉴权", "不会因为管理员登录而被保护", "旧键，已弃用", "[failover.watchdog]", "数据库覆盖层优先于",
+  ]) {
+    assert.ok(config.includes(phrase), `config reference must state: ${phrase}`);
   }
 });
 

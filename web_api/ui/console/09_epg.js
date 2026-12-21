@@ -134,14 +134,16 @@ function epgLogosRender() {
     if (epgLogoPagerSync) epgLogoPagerSync(0, 1);
     return;
   }
-  var hh = ['<table class="tbl"><thead><tr><th>#</th><th>频道</th><th>key</th><th>状态</th><th>大小</th><th>错误</th></tr></thead><tbody>'];
+  var hh = ['<table class="tbl"><thead><tr><th>#</th><th>频道</th><th>key</th><th>状态</th><th>大小</th><th>错误</th><th>操作</th></tr></thead><tbody>'];
   shown.forEach(function (r) {
     var st = !r.has_url
       ? '<span class="badge b-gray">无URL</span>'
       : epgStatusBadge(r.status);
     hh.push("<tr><td>" + r.number + "</td><td>" + epgEsc(r.name) + "</td><td>" + epgEsc(r.std_key || "-") +
       "</td><td>" + st + "</td><td>" + (r.bytes != null ? r.bytes : "-") +
-      "</td><td>" + epgEsc(r.err || "") + "</td></tr>");
+      "</td><td>" + epgEsc(r.err || "") + "</td><td>" +
+      epgAct(r.has_url ? "编辑台标" : "补全台标", "epgEditChannelLogo(" + r.number + ")") +
+      "</td></tr>");
   });
   hh.push("</tbody></table>");
   box.innerHTML = hh.join("");
@@ -400,6 +402,8 @@ function epgPanes(st, lg) {
   h.push("<p>共 " + rows.length + " 频道 · 台标URL " + (counts.ok + counts.missing + counts.retry + counts.pending) +
     " · ok " + (counts.ok || 0) + " · 待处理 " + (counts.missing + counts.retry + counts.pending) +
     " · 无URL " + (counts.no_url || 0) + "</p>");
+  h.push('<p class="note">台标缺失或下载失败？点击某行的「补全台标 / 编辑台标」会打开该频道的编辑面板并定位到台标输入框；' +
+    "在频道管理列表中也可以随时点「编辑」补全。</p>");
   h.push('<div class="row" style="gap:8px;flex-wrap:wrap;padding-bottom:8px">' +
     '<label style="color:var(--ink-2);font-size:12px">每页 ' +
     '<select id="epgLogoLimitSel" onchange="epgLogoLimitSet(this.value)" style="padding:4px 6px">' +
@@ -519,6 +523,14 @@ function epgJumpGroup(i) {
   var g = (epgCovGroups[i] || {}).group || "";
   if (!g) return;
   window.__epgJumpGroup = g;
+  location.hash = "#channels";
+}
+// Open a channel's editor in the channel manager with the logo field focused.
+// Used by the logo registry rows so missing / failed logos can be completed
+// right where the gap is noticed.
+function epgEditChannelLogo(id) {
+  if (id == null) return;
+  window.__channelEditTarget = { id: id, ts: Date.now(), focus: "logo" };
   location.hash = "#channels";
 }
 function epgCoverageLoad() {  var box = document.getElementById("epgCov");

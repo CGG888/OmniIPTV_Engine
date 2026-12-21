@@ -888,10 +888,21 @@ fn ffmpeg_argv(cfg: &SnapshotCfg) -> Vec<String> {
         .iter()
         .map(|s| s.to_string()),
     );
+    // Normalize the colour description before swscale touches the frame.
+    // Some 10-bit HDR 4K feeds are p010le / bt2020nc / bt2020 with a reserved
+    // transfer characteristic in their VUI. Newer FFmpeg (7.x/8.x) refuses the
+    // p010le -> yuv420p conversion for that combination, so the JPEG pipeline
+    // fails and the player only sees the TS fallback. Relabelling to BT.709
+    // here makes the conversion legal; doing it before scale is essential
+    // (see stackia/rtp2httpd#814). This is a fixed, always-present filter, so
+    // ffmpeg_args must stay before -i and cannot override it via -vf.
+    let mut video_filter =
+        String::from("setparams=color_primaries=bt709:color_trc=bt709:colorspace=bt709");
     if cfg.max_width > 0 {
-        argv.push("-vf".to_string());
-        argv.push(format!("scale={}:-2", cfg.max_width));
+        video_filter.push_str(&format!(",scale={}:-2", cfg.max_width));
     }
+    argv.push("-vf".to_string());
+    argv.push(video_filter);
     argv.extend(
         ["-f", "image2pipe", "-c:v", "mjpeg", "pipe:1"]
             .iter()
@@ -1355,7 +1366,25 @@ mod tests {
         let i = argv.iter().position(|a| a == "-i").expect("-i present");
         assert_eq!(argv[i + 1], "pipe:0");
         let vf = argv.iter().position(|a| a == "-vf").expect("-vf present");
-        assert_eq!(argv[vf + 1], "scale=480:-2");
+        assert_eq!(
+            argv[vf + 1],
+            "setparams=color_primaries=bt709:color_trc=bt709:colorspace=bt709,scale=480:-2"
+        );
+        assert_eq!(argv.last().unwrap(), "pipe:1");
+    }
+
+    #[test]
+    fn the_decoder_argv_normalizes_hdr_colour_even_without_scaling() {
+        let cfg = SnapshotCfg {
+            max_width: 0,
+            ..SnapshotCfg::default()
+        };
+        let argv = ffmpeg_argv(&cfg);
+        let vf = argv.iter().position(|a| a == "-vf").expect("-vf present");
+        assert_eq!(
+            argv[vf + 1],
+            "setparams=color_primaries=bt709:color_trc=bt709:colorspace=bt709"
+        );
         assert_eq!(argv.last().unwrap(), "pipe:1");
     }
 

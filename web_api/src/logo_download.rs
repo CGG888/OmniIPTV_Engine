@@ -22,19 +22,51 @@ use super::state::AppState;
 
 /// Request an async logo pass (single-flight). No-op unless the logo pipeline
 /// is enabled in `local` mode (the logo switch is independent from the EPG one).
+///
+/// A request that arrives while a pass is running coalesces into one follow-up
+/// pass instead of being dropped. Channel metadata edits rely on that: their
+/// registry row is cleared immediately, and the follow-up candidate query must
+/// observe the new intent URL.
 pub fn request_refetch(state: Arc<AppState>, refresh_all: bool) -> bool {
     let cfg = state.epg_runtime_cfg();
     if !cfg.logo.enabled || cfg.logo.mode != "local" {
         return false;
     }
-    if state.logo_busy.swap(true, Ordering::Relaxed) {
-        return false; // another pass is already running
+    if refresh_all {
+        state.logo_refetch_all.store(true, Ordering::Release);
+    }
+    if state.logo_busy.swap(true, Ordering::AcqRel) {
+        // Another pass owns the busy flag; it will run one more iteration
+        // before releasing it.
+        state.logo_refetch_pending.store(true, Ordering::Release);
+        return false;
     }
     let worker = state.clone();
-    let busy = Arc::clone(&state.logo_busy);
     tokio::spawn(async move {
-        run_once(&worker, refresh_all).await;
-        busy.store(false, Ordering::Relaxed);
+        loop {
+            let refresh = worker.logo_refetch_all.swap(false, Ordering::AcqRel);
+            run_once(&worker, refresh).await;
+            // Consume any request that arrived during the pass before checking
+            // whether it is safe to release the busy flag.
+            if worker.logo_refetch_pending.swap(false, Ordering::AcqRel) {
+                continue;
+            }
+            worker.logo_busy.store(false, Ordering::Release);
+            // Close the race with a request landing between the check above
+            // and releasing busy: reacquire and loop, or leave the pending flag
+            // for the worker that just took ownership.
+            if worker.logo_refetch_pending.swap(false, Ordering::AcqRel) {
+                if worker
+                    .logo_busy
+                    .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+                    .is_ok()
+                {
+                    continue;
+                }
+                worker.logo_refetch_pending.store(true, Ordering::Release);
+            }
+            break;
+        }
     });
     true
 }

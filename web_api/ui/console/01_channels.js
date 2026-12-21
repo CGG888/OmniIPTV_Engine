@@ -182,15 +182,86 @@
     }
     return false;
   }
-  function openMeta(c) {
+  // Human-readable logo registry state for the edit modal (status comes from
+  // /api/diag: ok / pending / missing / none).
+  function logoStatusMeta(status, hasLogo) {
+    if (!hasLogo) return { cls: "b-gray", txt: "未设置", tip: "该频道当前没有台标，可在下方填入图片地址补全" };
+    if (status === "ok") return { cls: "b-green", txt: "已就绪", tip: "台标已就绪，列表中可直接显示" };
+    if (status === "pending") return { cls: "b-amber", txt: "等待下载", tip: "保存后由引擎在后台下载并转为本地托管" };
+    if (status === "retry") return { cls: "b-amber", txt: "等待重试", tip: "上次下载未完成，引擎会自动重试" };
+    if (status === "missing") return { cls: "b-red", txt: "下载失败", tip: "上次下载失败：可检查图片地址，或直接保存新地址后重新尝试" };
+    return { cls: "b-gray", txt: "已设置", tip: "台标地址已填写" };
+  }
+  function refreshLogoEditorStatus() {
+    var badge = $("mLogoStatus"), input = $("mLogo");
+    if (!badge || !input) return;
+    var cur = (input.value || "").trim();
+    var initial = (input.dataset.initial || "").trim();
+    if (cur !== initial) {
+      badge.className = "badge b-blue";
+      badge.textContent = cur ? "修改待保存" : "将移除台标";
+      badge.title = "保存后生效";
+      return;
+    }
+    var info = logoStatusMeta(input.dataset.status, !!cur);
+    badge.className = "badge " + info.cls;
+    badge.textContent = info.txt;
+    badge.title = info.tip;
+  }
+  function updateLogoPreview() {
+    var box = $("mLogoPreview"), input = $("mLogo");
+    if (!box || !input) return;
+    var url = (input.value || "").trim();
+    box.innerHTML = "";
+    if (!url) {
+      var empty = document.createElement("div");
+      empty.className = "logo-preview-empty";
+      var letter = document.createElement("span");
+      letter.className = "logo-preview-letter";
+      letter.textContent = String($("mName").value || "?").trim().charAt(0) || "?";
+      var cap = document.createElement("small");
+      cap.textContent = "暂无台标";
+      empty.appendChild(letter);
+      empty.appendChild(cap);
+      box.appendChild(empty);
+      return;
+    }
+    var img = document.createElement("img");
+    img.alt = "台标预览";
+    img.onerror = function () {
+      box.innerHTML = '<div class="logo-preview-fail"><span>暂时无法预览</span><small>保存后由引擎尝试下载</small></div>';
+    };
+    img.src = url;
+    box.appendChild(img);
+  }
+  function updateSourcesCount() {
+    var el = $("mSourcesCount"), ta = $("mSources");
+    if (!el || !ta) return;
+    var n = String(ta.value || "").split(/\r?\n/).filter(function (s) { return s.trim().length > 0; }).length;
+    el.textContent = n + " 条源";
+  }
+  function openMeta(c, focusField) {
     editCid = c.id;
     $("mName").value = c.name || "";
     $("mGroup").value = c.group || "";
-    $("mLogo").value = c.logo || "";
+    var logo = c.logo || "";
+    var logoInput = $("mLogo");
+    logoInput.value = logo;
+    logoInput.dataset.initial = logo;
+    logoInput.dataset.status = c.logo_status || (logo ? "pending" : "none");
+    logoInput.dataset.dirty = "0";
     $("mTvgId").value = c.tvg_id || "";
     setMetaLockBoxes(c.meta_locks || []);
     var fccEl = $("mFcc");
     var mixedOwners = hasMixedSourceOwners(c.sources || []);
+    var fccHint = $("mFccHint");
+    if (fccHint) {
+      if (mixedOwners) {
+        fccHint.textContent = "该频道包含多个来源归属，无法统一改写：请在各条源地址里分别修改 ?fcc= 参数。";
+      } else {
+        fccHint.innerHTML = "单归属频道修改时重盖组播源；多来源请在各自的源地址里改 <code>?fcc=</code>";
+      }
+    }
     var fccShown = mixedOwners ? "" : (c.fcc_server || "");
     fccEl.value = fccShown;
     fccEl.disabled = mixedOwners;
@@ -215,7 +286,14 @@
             }
             fccEl.dataset.loaded = "1";
             $("mGroup").value = j.data.group || $("mGroup").value;
-            $("mLogo").value = j.data.logo || $("mLogo").value;
+            if (logoInput.dataset.dirty !== "1") {
+              var serverLogo = j.data.logo || "";
+              logoInput.value = serverLogo;
+              logoInput.dataset.initial = serverLogo;
+              logoInput.dataset.status = j.data.logo_status || c.logo_status || (serverLogo ? "pending" : "none");
+              refreshLogoEditorStatus();
+              updateLogoPreview();
+            }
             $("mTvgId").value = j.data.tvg_id || $("mTvgId").value;
           }
         })
@@ -223,12 +301,31 @@
     }
     var urls = (c.sources || []).map(function (s) { return s.url || ""; });
     $("mSources").value = urls.join("\n");
+    updateSourcesCount();
     var pa = $("mEpgProvider"), pk = $("mEpgKey");
     if (pa) pa.value = "";
     if (pk) pk.value = "";
+    $("metaSub").textContent = "频道 #" + c.id + " · " + (c.sources || []).length +
+      " 个源 · " + (c.group ? c.group : "未分组") + " · 在此补全台标并维护频道信息";
+    var mb = $("metaModal").querySelector(".meta-body");
+    if (mb) mb.scrollTop = 0;
+    refreshLogoEditorStatus();
+    updateLogoPreview();
     $("metaModal").style.display = "flex";
     loadAliases(c.id);
     loadEpgToday(c.id);
+    if (focusField === "logo") {
+      // Entered from the EPG / logo management view: bring the logo editor
+      // into view and put the caret in the URL field so a missing logo can
+      // be completed immediately without hunting through the form.
+      setTimeout(function () {
+        if (editCid !== c.id) return;
+        var section = $("metaModal").querySelector(".meta-logo-section");
+        if (section && section.scrollIntoView) section.scrollIntoView({ block: "center" });
+        var input = $("mLogo");
+        if (input) { input.focus(); input.select(); }
+      }, 80);
+    }
   }
   // Today EPG of a logical channel (right column of the edit modal). Resolves
   // every key (tvg-id + aliases) server-side via /api/epg/channel/:id/programs.
@@ -327,6 +424,7 @@
     if (!sources.length) { alert("源地址至少需要一行"); return; }
     var btn = $("mSave");
     btn.disabled = true;
+    var oldLogo = ($("mLogo").dataset.initial || "").trim();
     var payload = {
       name: name,
       group: $("mGroup").value.trim(),
@@ -362,6 +460,16 @@
         if (!j || j.success !== true) throw new Error((j && j.error) || "保存失败");
         closeMeta();
         loadDiag(function () { renderChannels(); });
+        // In local logo mode the engine downloads the new image in the
+        // background. Re-poll shortly after so the card badge switches from
+        // pending to ok without requiring a manual refresh.
+        if (payload.logo !== oldLogo && payload.logo) {
+          [1200, 3200, 6500].forEach(function (ms) {
+            setTimeout(function () {
+              if (diag) loadDiag(function () { renderChannels(); });
+            }, ms);
+          });
+        }
       })
       .catch(function (e) { alert("保存失败: " + e.message); })
       .finally(function () { btn.disabled = false; });
@@ -448,6 +556,31 @@
     body.innerHTML = "";
     var list = (diag && diag.channels) || [];
     buildGroupOptions(list);
+    // Deep link from the EPG / logo registry: open the channel editor on the
+    // logo field. Reset list filters so the target is visible behind the modal;
+    // if it is not in the cached snapshot, pull diag once and retry.
+    var pendingEdit = window.__channelEditTarget;
+    var pendingOpen = null;
+    if (pendingEdit && pendingEdit.id != null) {
+      var target = null;
+      list.forEach(function (c) { if (String(c.id) === String(pendingEdit.id)) target = c; });
+      if (!target) {
+        if (!pendingEdit.refreshRequested) {
+          pendingEdit.refreshRequested = true;
+          loadDiag(function () { if (isPaneActive("channels")) renderChannels(); });
+          return;
+        }
+        window.__channelEditTarget = null;
+        pendingEdit = null;
+      } else {
+        pendingOpen = target;
+        pendingEdit.target = target;
+        $("chSearch").value = "";
+        curGroup = "__all";
+        $("grpSel").value = "__all";
+        if ($("epgFlt")) $("epgFlt").value = "all";
+      }
+    }
     // Group jump requested from the EPG tab coverage panel.
     var jg = window.__epgJumpGroup;
     if (jg) {
@@ -479,6 +612,10 @@
       base = base.filter(function (c) { return !!c.catchup; });
     } else if (ef === "no_catchup") {
       base = base.filter(function (c) { return !c.catchup; });
+    }
+    if (pendingEdit && pendingEdit.target) {
+      var targetIdx = base.indexOf(pendingEdit.target);
+      if (targetIdx >= 0) curPage = Math.floor(targetIdx / pageSize) + 1;
     }
     $("chEmpty").style.display = list.length ? "none" : "block";
 
@@ -517,10 +654,10 @@
       var epgBadges = c.has_epg
         ? '<span class="badge b-green" title="该频道有 EPG 节目">EPG</span>'
         : '<span class="badge b-gray" title="无 EPG 节目">无EPG</span>';
-      var ls = c.logo_status || "none";
+      var ls = c.logo_status || (c.logo ? "pending" : "none");
       var lsCls = ls === "ok" ? "b-green" : (ls === "missing" ? "b-red" : (ls === "pending" || ls === "retry" ? "b-amber" : "b-gray"));
-      var lsTxt = ls === "ok" ? "台标✓" : (ls === "none" ? "无台标" : "台标" + ls);
-      epgBadges += ' <span class="badge ' + lsCls + '" title="logo_registry: ' + esc(ls) + '">' + lsTxt + "</span>";
+      var lsTxt = ls === "ok" ? "台标✓" : (ls === "none" ? "无台标" : (ls === "missing" ? "台标失败" : "台标" + ls));
+      var logoBadge = '<span class="badge ' + lsCls + '" title="logo_registry: ' + esc(ls) + '">' + lsTxt + "</span>";
       // Catch-up badge: the diag flag already means "a **unicast** source of this
       // channel declares a replay window", so it never advertises something the
       // playlist cannot actually replay (multicast sources are excluded).
@@ -540,48 +677,46 @@
         : "";
       var isExpanded = !!expandedIds[c.id];
 
-      var box = document.createElement("div");
-      box.className = "panel";
-      box.style.marginBottom = "10px";
+      var box = document.createElement("article");
+      box.className = "chan-card" + (isExpanded ? " is-open" : "");
+      box.setAttribute("data-id", c.id);
 
       var head = document.createElement("div");
-      head.style.padding = "0";
+      head.className = "chan-main";
       head.innerHTML =
-        '<div class="chan-row-main">' +
-        '<label class="chk" title="选择" style="display:inline-flex;align-items:center;margin-right:2px">' +
-        '<input type="checkbox" class="chkSel" data-id="' + c.id + '" style="width:15px;height:15px"></label>' +
-        logoHtml(c.name, c.logo) +
+        '<label class="chk chan-check" title="选择频道">' +
+        '<input type="checkbox" class="chkSel" data-id="' + c.id + '"></label>' +
+        '<div class="chan-logo">' + logoHtml(c.name, c.logo) + "</div>" +
         '<div class="chan-info">' +
-        '<div class="chan-name-row">' +
-        '<span class="name">' + esc(c.name) + "</span>" +
-        (c.group ? '<span class="grp-badge">[' + esc(c.group) + "]</span>" : "") +
-        epgBadges +
-        cbBadge +
-        catchupBadge +
-        fccBadge +
-        uniPlayBadge +
+        '<div class="chan-title-row">' +
+        '<span class="chan-name" title="' + esc(c.name) + '">' + esc(c.name) + "</span>" +
+        (c.group ? '<span class="grp-badge chan-group">' + esc(c.group) + "</span>" : "") +
+        '<span class="chan-id">#' + (c.id != null ? c.id : "-") + "</span>" +
         "</div>" +
-        '<div class="chan-meta"><span class="id">#' + (c.id != null ? c.id : "-") + " · " + srcs.length + " 个源</span></div>" +
+        '<div class="chan-badges">' + epgBadges + logoBadge + cbBadge + catchupBadge + fccBadge + uniPlayBadge + "</div>" +
         "</div>" +
-        "</div>" +
-        '<div class="chan-ops">' +
-        '<button class="btn-play" type="button" data-id="' + c.id + '">▶ 播放</button>' +
+        '<div class="chan-actions">' +
+        '<button class="btn-play primary" type="button" data-id="' + c.id + '">▶ 播放</button>' +
         '<button class="btnEdit" type="button">编辑</button>' +
-        '<button class="btnEpg" type="button" title="该频道 EPG：探测/绑定">EPG</button>' +
-        '<button class="btnSwitch" type="button">切换源</button>' +
-        '<button class="btnDelete danger" type="button">删除</button>' +
-        "</div>";
-      box.appendChild(head);
+        '<details class="chan-more">' +
+        '<summary title="更多操作">更多<span class="more-caret" aria-hidden="true">▾</span></summary>' +
+        '<div class="chan-more-menu">' +
+        '<button class="btnEpg" type="button" title="该频道 EPG：探测/绑定">EPG 匹配</button>' +
+        '<button class="btnSwitch" type="button">切换当前源</button>' +
+        '<button class="btnDelete danger" type="button">删除频道</button>' +
+        "</div></details></div>";
       var ck = head.querySelector(".chkSel");
       if (ck) ck.checked = !!sel[c.id];
 
-      // Source table: only the current (active) source row is visible by
-      // default; the rest stay folded behind an expand button.
+      // Source details stay folded by default so the list scans as compact
+      // channel cards. The summary strip always shows the active source health
+      // and address; expanding reveals every source with per-source actions.
       var tbl = document.createElement("table");
-      var html = "<tr><th>源</th><th>健康</th><th>地址</th></tr>";
+      tbl.className = "chan-src-table";
+      var html = "<thead><tr><th>源</th><th>健康</th><th>地址</th></tr></thead><tbody>";
+      var brief = "";
       srcs.forEach(function (s, i) {
         var active = i === activeIdx;
-        var show = srcs.length <= 1 || isExpanded || i === activeIdx;
         var akey = srcAddr(s.url);
         var watch = akey && online[akey]
           ? ' <span class="badge b-green">观看 ' + online[akey] + "</span>"
@@ -597,12 +732,16 @@
           uniWatch = ' <span class="badge b-blue" title="单播 / 回看代理会话&#10;' +
             esc(uniTip) + '">单播·' + Object.keys(uniModes).join("/") + " " + uni.length + "</span>";
         }
-        html += '<tr data-src="' + i + '"' +
-          (s.play_status && s.play_status.ok === false ? ' class="src-fail"' : "") +
-          ' style="display:' + (show ? "" : "none") + '">' +
-          "<td>" + (active ? '<span class="badge b-blue">当前源 ' + (i + 1) + "</span>" : "源 " + (i + 1)) + watch + uniWatch + "</td>" +
+        if (active) {
+          brief = watch + uniWatch + " " + healthBadge(s.health) + " " + playBadge(s.play_status) +
+            liveBadge(akey) + dataHistBadge(s.data_status);
+        }
+        var rowCls = (active ? "src-active" : "") +
+          (s.play_status && s.play_status.ok === false ? " src-fail" : "");
+        html += '<tr data-src="' + i + '"' + (rowCls ? ' class="' + rowCls.trim() + '"' : "") + ">" +
+          "<td>" + (active ? '<span class="badge b-blue">当前源 ' + (i + 1) + "</span>" : '<span class="src-index">源 ' + (i + 1) + "</span>") + watch + uniWatch + "</td>" +
           "<td>" + healthBadge(s.health) + " " + playBadge(s.play_status) +
-            liveBadge(akey) + dataHistBadge(s.data_status) + "</td>" +
+          liveBadge(akey) + dataHistBadge(s.data_status) + "</td>" +
           '<td class="src-col"><span class="src-url">' + esc(s.url || "") + "</span>" +
           (s.catchup_source
             ? ' <button class="ck-src on" data-idx="' + i + '" type="button" title="该源已声明回看：' +
@@ -615,45 +754,70 @@
             : "") +
           "</td></tr>";
       });
-      if (srcs.length > 1) {
-        html += '<tr><td colspan="3" style="text-align:right">' +
-          '<button class="btnExpand" type="button">' +
-          (isExpanded ? "收起其他源" : "展开全部 " + srcs.length + " 个源") +
-          "</button></td></tr>";
-      }
+      html += "</tbody>";
       tbl.innerHTML = html;
-      box.appendChild(tbl);
+
       var sess = sessionInfo(c.id);
-      if (sess) {
-        var sdiv = document.createElement("div");
-        sdiv.className = "counters";
-        sdiv.style.cssText = "border-top:none;padding:2px 16px 10px;font-size:12px;";
-        sdiv.innerHTML = sess;
-        box.appendChild(sdiv);
-      }
+      var bar = document.createElement("div");
+      bar.className = "chan-source-bar";
+      bar.innerHTML =
+        '<button class="btnExpand chan-src-toggle" type="button" aria-expanded="' + (isExpanded ? "true" : "false") + '" title="展开或收起源列表">' +
+        '<span class="src-toggle-arrow" aria-hidden="true">▸</span>' +
+        '<span class="src-toggle-title">源列表</span>' +
+        '<span class="src-count">' + srcs.length + "</span>" +
+        '<span class="src-brief">' + (brief || '<span class="note">暂无源状态</span>') +
+        '<span class="src-brief-url">' + esc((srcs[activeIdx] && srcs[activeIdx].url) || "无地址") + "</span></span>" +
+        "</button>" +
+        (sess ? '<div class="chan-session">' + sess + "</div>" : "");
+
+      var srcWrap = document.createElement("div");
+      srcWrap.className = "chan-src-wrap";
+      srcWrap.hidden = !isExpanded;
+      srcWrap.appendChild(tbl);
+
+      box.appendChild(head);
+      box.appendChild(bar);
+      box.appendChild(srcWrap);
       body.appendChild(box);
 
       head.querySelector(".btnEdit").addEventListener("click", function () {
         openMeta(c);
       });
+      var more = head.querySelector(".chan-more");
       var epgRowBtn = head.querySelector(".btnEpg");
       if (epgRowBtn) {
         epgRowBtn.addEventListener("click", function () {
+          if (more) more.open = false;
           if (window.epgProbeChannel) window.epgProbeChannel(c.name);
         });
       }
-      head.querySelector(".btnSwitch").addEventListener("click", function () {
-        switchSource(c.id, head.querySelector(".btnSwitch"));
+      var switchBtn = head.querySelector(".btnSwitch");
+      switchBtn.addEventListener("click", function () {
+        if (more) more.open = false;
+        switchSource(c.id, switchBtn);
       });
-      head.querySelector(".btnDelete").addEventListener("click", async function () {
+      var deleteBtn = head.querySelector(".btnDelete");
+      deleteBtn.addEventListener("click", async function () {
+        if (more) more.open = false;
         if (await window.uiConfirm("确定删除频道「" + c.name + "」？该操作会同时清除内存与数据库记录。",
           { title: "删除频道", okText: "删除" })) {
-          deleteChannel(c.id, head.querySelector(".btnDelete"));
+          deleteChannel(c.id, deleteBtn);
         }
       });
       // Play is handled by ONE delegated pointerdown/click pair on #chBody
       // (registered once below) so an open is not lost when a diag-triggered
       // rebuild replaces this row between mousedown and mouseup.
+
+      var expBtn = bar.querySelector(".btnExpand");
+      if (expBtn) {
+        expBtn.addEventListener("click", function () {
+          expandedIds[c.id] = !expandedIds[c.id];
+          var open = !!expandedIds[c.id];
+          srcWrap.hidden = !open;
+          box.classList.toggle("is-open", open);
+          expBtn.setAttribute("aria-expanded", open ? "true" : "false");
+        });
+      }
 
       // Row-level catch-up template editor (per source, kept next to 删源).
       tbl.addEventListener("click", function (ev) {
@@ -666,20 +830,6 @@
         if (!isNaN(idx)) editSourceCatchup(c, idx);
       });
 
-      var expBtn = tbl.querySelector(".btnExpand");
-      if (expBtn) {
-        expBtn.addEventListener("click", function () {
-          expandedIds[c.id] = !expandedIds[c.id];
-          tbl.querySelectorAll("tr[data-src]").forEach(function (tr) {
-            var idx = parseInt(tr.getAttribute("data-src"), 10);
-            tr.style.display = expandedIds[c.id] || idx === activeIdx ? "" : "none";
-          });
-          expBtn.textContent = expandedIds[c.id]
-            ? "收起其他源"
-            : "展开全部 " + srcs.length + " 个源";
-        });
-      }
-
       // Row-level "删除此源" (keeps the channel, removes one source).
       tbl.addEventListener("click", function (ev) {
         var t = ev.target;
@@ -691,6 +841,10 @@
         if (!isNaN(idx)) removeSourceFrom(c, idx);
       });
     });
+    if (pendingOpen) {
+      window.__channelEditTarget = null;
+      openMeta(pendingOpen, "logo");
+    }
     syncSelUI();
   }
 
@@ -834,6 +988,33 @@
     if (ev.target === $("metaModal")) closeMeta();
   });
   $("mSave").addEventListener("click", saveMeta);
+  // Logo editor: live preview, dirty marker and the automatic refresh-protect
+  // lock (editing a logo opts out of the scraper overwriting the manual value).
+  $("mLogo").addEventListener("input", function () {
+    this.dataset.dirty = "1";
+    var initial = (this.dataset.initial || "").trim();
+    if (this.value.trim() !== initial) $("mLockLogo").checked = true;
+    refreshLogoEditorStatus();
+    updateLogoPreview();
+  });
+  $("mLogoClear").addEventListener("click", function () {
+    var input = $("mLogo");
+    input.value = "";
+    input.dataset.dirty = "1";
+    $("mLockLogo").checked = true;
+    refreshLogoEditorStatus();
+    updateLogoPreview();
+    input.focus();
+  });
+  $("mName").addEventListener("input", updateLogoPreview);
+  $("mSources").addEventListener("input", updateSourcesCount);
+  document.addEventListener("click", function (ev) {
+    // Close any open "更多" menus after choosing elsewhere on the page.
+    var menus = document.querySelectorAll("#chBody .chan-more[open]");
+    menus.forEach(function (d) {
+      if (!d.contains(ev.target)) d.open = false;
+    });
+  });
 
   // Row selection (delegated - cards are recreated on every refresh).
   $("chBody").addEventListener("change", function (ev) {

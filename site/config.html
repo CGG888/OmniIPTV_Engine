@@ -1,0 +1,876 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="theme-color" content="#080b1a">
+  <title>配置文件 — OmniIPTV Engine</title>
+  <meta name="description" content="OmniIPTV Engine 配置文件详解：TOML 键名、示例值、接线状态与生效时机，覆盖 server、network、timeshift、failover、database、EPG、台标、视频快照与日志，并列出仅解析未接线的键。">
+  <meta property="og:type" content="article">
+  <meta property="og:title" content="配置文件 — OmniIPTV Engine">
+  <meta property="og:description" content="逐键读懂 config.toml：哪些真的生效、什么时候生效、哪里仍是仅解析。">
+  <meta property="og:url" content="https://cgg888.github.io/OmniIPTV_Engine/config.html">
+  <meta property="og:image" content="https://cgg888.github.io/OmniIPTV_Engine/assets/icon.png">
+  <meta name="twitter:card" content="summary">
+  <link rel="canonical" href="https://cgg888.github.io/OmniIPTV_Engine/config.html">
+  <link rel="icon" href="./assets/favicon.ico" sizes="any">
+  <link rel="icon" href="./assets/icon.png" type="image/png">
+  <link rel="stylesheet" href="./assets/site.css">
+  <script type="module" src="./assets/app.js"></script>
+</head>
+<body id="top">
+  <a class="skip-link" href="#main">跳到主要内容</a>
+  <header class="site-header" data-header>
+    <div class="nav-shell">
+      <a class="brand" href="./index.html" aria-label="OmniIPTV Engine 首页">
+        <img src="./assets/logo-icon.svg" width="38" height="38" alt="">
+        <span class="brand-copy"><span class="brand-name">Omni<em>IPTV</em></span><span class="brand-sub">ENGINE</span></span>
+      </a>
+      <nav class="site-nav" id="mobile-nav" aria-label="主导航">
+        <a href="./index.html">总览</a>
+        <a href="./index.html#signal">信号链路</a>
+        <a href="./index.html#capabilities">能力图谱</a>
+        <a href="./toolkit.html">运维工具箱</a>
+        <a href="./guide.html">部署指南</a>
+        <a href="./config.html" aria-current="page">配置文件</a>
+      </nav>
+      <div class="nav-actions">
+        <a class="nav-github" href="https://github.com/CGG888/OmniIPTV_Engine" target="_blank" rel="noopener noreferrer" aria-label="在 GitHub 查看 OmniIPTV Engine">
+          <svg class="icon" aria-hidden="true"><use href="./assets/icons.svg#i-github"></use></svg><span>GitHub</span>
+        </a>
+        <button class="nav-toggle" type="button" data-nav-toggle aria-expanded="false" aria-controls="mobile-nav" aria-label="打开导航菜单">
+          <svg class="icon when-closed" aria-hidden="true"><use href="./assets/icons.svg#i-menu"></use></svg>
+          <svg class="icon when-open" aria-hidden="true"><use href="./assets/icons.svg#i-close"></use></svg>
+        </button>
+      </div>
+    </div>
+  </header>
+
+  <main id="main">
+    <section class="page-hero">
+      <div class="wrap">
+        <nav class="crumbs" aria-label="面包屑"><a href="./index.html">首页</a><span aria-hidden="true">/</span><span>配置文件</span></nav>
+        <span class="eyebrow">FIELD MANUAL · 配置手册</span>
+        <h1>配置写得对，<span class="gradient-text">还要真的生效。</span></h1>
+        <p>一份 <code>config.toml</code> 管住绑定地址、网卡、回看改写、数据库、EPG、台标、视频快照与日志。这一页逐键说明用途、示例值与接线状态；<strong>仅解析、未接线</strong>的部分会明确标出，不让你改了半天却什么都没变。</p>
+        <div class="guide-meta">
+          <span><svg class="icon" aria-hidden="true"><use href="./assets/icons.svg#i-package"></use></svg>TOML · schema v1</span>
+          <span><svg class="icon" aria-hidden="true"><use href="./assets/icons.svg#i-shield"></use></svg>启动时读取 · 无热重载</span>
+          <span><svg class="icon" aria-hidden="true"><use href="./assets/icons.svg#i-broadcast"></use></svg>逐键标注接线状态</span>
+        </div>
+      </div>
+    </section>
+
+    <div class="wrap guide-layout">
+      <aside class="guide-aside">
+        <nav class="guide-toc guide-toc--long" aria-label="本页目录">
+          <p>本页目录</p>
+          <a href="#overview"><span>先读：生效规则</span></a>
+          <a href="#wiring"><span>未接线键总览</span></a>
+          <a href="#meta"><span>[meta]</span></a>
+          <a href="#server"><span>[server]</span></a>
+          <a href="#network"><span>[network]</span></a>
+          <a href="#splice"><span>[splice]</span></a>
+          <a href="#qos"><span>[qos]</span></a>
+          <a href="#timeshift"><span>[timeshift]</span></a>
+          <a href="#failover"><span>[failover]</span></a>
+          <a href="#database"><span>[database]</span></a>
+          <a href="#epg"><span>[epg]</span></a>
+          <a href="#epg-logo"><span>[epg.logo]</span></a>
+          <a href="#snapshot"><span>[snapshot]</span></a>
+          <a href="#logging"><span>[logging]</span></a>
+          <a href="#example"><span>有效配置示例</span></a>
+          <a href="#security"><span>安全与恢复</span></a>
+          <a href="#related"><span>相关链接与排障</span></a>
+        </nav>
+        <a class="aside-card" href="./toolkit.html">
+          <span class="aside-card-icon"><svg class="icon" aria-hidden="true"><use href="./assets/icons.svg#i-terminal"></use></svg></span>
+          <b>改完配置想验证？</b>
+          <small>用运维工具箱生成播放地址、构造网关入口，再按部署指南重启并观测。</small>
+          <span class="aside-card-link">打开工具箱 <svg class="icon" aria-hidden="true"><use href="./assets/icons.svg#i-arrow"></use></svg></span>
+        </a>
+      </aside>
+
+      <article class="guide-main">
+        <section class="guide-section" id="overview">
+          <h2>先读这一节：从写下配置到真正生效</h2>
+          <p>引擎使用 <strong>TOML</strong> 格式，仓库根目录的 <code>config.toml.example</code> 是逐行注释的完整示例（约 380 行），本页所有键名、默认值与示例值都以它和对应源码为准。实际运行读取的是你部署位置的 <code>config.toml</code>，它不是示例文件本身。</p>
+
+          <h3>配置文件在哪、怎么指定</h3>
+          <div class="table-wrap">
+            <table class="capability-table config-table">
+              <thead><tr><th>场景</th><th>位置 / 命令</th><th>说明</th></tr></thead>
+              <tbody>
+                <tr><td>OpenWrt 安装包</td><td><code>/etc/omniiptv/config.toml</code></td><td>首次安装由 <code>--config-export</code> 生成默认配置（或从示例复制后编辑）；procd 以 <code>--config /etc/omniiptv/config.toml</code> 启动引擎。重启：<code>/etc/init.d/omniiptv-engine restart</code>。</td></tr>
+                <tr><td>源码构建 / 手工运行</td><td><code>./omniiptv-engine -c ./config.toml</code></td><td><code>-c</code> / <code>--config</code> 缺省是当前目录下的 <code>config.toml</code>。把 <code>config.toml.example</code> 复制为 <code>config.toml</code> 再改网卡等字段；不指定且文件不存在时用内置默认值启动，仅告警不退出。</td></tr>
+                <tr><td>临时改监听地址</td><td><code>--bind 0.0.0.0:8080</code></td><td>命令行 <code>-b</code> / <code>--bind</code> 覆盖 <code>[server]</code> 的 <code>bind_address:port</code>，不写回文件。</td></tr>
+                <tr><td>生成默认配置</td><td><code>--config-export &lt;PATH&gt;</code></td><td>写出当前 schema 的 canonical 默认配置后退出，不读取 <code>--config</code>，适合作为新文件的起点。</td></tr>
+              </tbody>
+            </table>
+          </div>
+          <pre class="snippet"><code><span class="comment"># 手工运行；改完任何手写字段都需要重启进程</span>
+omniiptv-engine --config /etc/omniiptv/config.toml
+<span class="comment"># OpenWrt 安装包的标准重启方式</span>
+/etc/init.d/omniiptv-engine restart</code></pre>
+
+          <h3>启动时发生什么</h3>
+          <p>进程启动时依次解析命令行、读取并校验配置文件、初始化日志、决定监听地址，然后才启动服务。配置文件<strong>只在启动时读取一次，没有文件监听或热重载</strong>：手改文件后，正在运行的进程仍使用旧值，必须重启。</p>
+          <ul>
+            <li><strong>文件缺失不致命</strong>：stderr 会提示 <code>omniiptv: config file '&lt;path&gt;' not found; starting with default settings</code>，随后使用内置默认值。内置默认和示例文件并不完全相同（例如无配置时 <code>[logging]</code> 为 <code>format = "full"</code>、只写 stderr）。</li>
+            <li><strong>文件损坏或取值非法会致命</strong>：TOML 语法错误、该有的键缺失、<code>backend = "postgres"</code>、<code>admin_token_mode = "write"</code> 却没有 token 等，进程直接拒绝启动，不会带着半份配置继续跑。</li>
+            <li><strong>未知键不报错但也不生效</strong>：解析器会忽略认不出的键（例如把 <code>admin_token</code> 误写进 <code>[server.security]</code>）。启动时可能有漂移告警，但引擎从不自动改写你的文件；请用 <code>--config-check</code> 把它们找出来。</li>
+          </ul>
+
+          <h3>文件、控制台与重启：谁覆盖谁</h3>
+          <p>控制台的「设置」不是另一个配置文件，而是分几种方式落到不同位置。只看文件容易被“我明明改了却没用”误导，请按这张表判断：</p>
+          <div class="table-wrap">
+            <table class="capability-table config-table">
+              <thead><tr><th>修改途径</th><th>写到哪</th><th>何时生效</th><th>重启后</th></tr></thead>
+              <tbody>
+                <tr><td>手工编辑 <code>config.toml</code></td><td>配置文件</td><td><span class="state state--muted">不热加载</span> 必须重启进程；其中 <code>server.unicast_session_idle_secs</code>、<code>network.igmp_leave_delay_ms</code> 只有在经控制台保存/写盘接口时才会被即时应用</td><td>读取文件新值</td></tr>
+                <tr><td>控制台「设置 → 服务器 / 网络参数」</td><td>同一份 <code>config.toml</code> 的受支持字段（保留注释与其它节，先备份再原子写）</td><td>仅 <code>igmp_leave_delay_ms</code> 与 <code>unicast_session_idle_secs</code> 保存后即时热生效；其余提示重启并走一键/自动重启</td><td>磁盘上的新值生效</td></tr>
+                <tr><td>控制台「设置 → 视频快照」</td><td>同一份 <code>config.toml</code> 的 <code>[snapshot]</code></td><td>保存后即时生效；仅 <code>gop_cache_kb</code> 对已存在频道需重启</td><td>磁盘上的新值生效</td></tr>
+                <tr><td>控制台「设置 → EPG / 台标」</td><td>SQLite 的 <code>settings</code> 表，键 <code>epg_cfg</code>（整个 EPG 配置对象的覆盖层）</td><td>即时生效并持久化：抓取门禁、调度、台标任务、导出窗口、匹配器读取运行时值</td><td><strong>数据库覆盖层优先于</strong> <code>config.toml</code> 的 <code>[epg]</code>/<code>[epg.logo]</code>；没有该行时才回落到配置文件</td></tr>
+                <tr><td>控制台看门狗 / 熔断 / 日志级别</td><td>仅进程内存，不写盘</td><td>即时调整运行值</td><td><strong>不保留</strong>：重启后回到 <code>config.toml</code>（日志级别回到配置或 <code>RUST_LOG</code>）</td></tr>
+                <tr><td>控制台「设置 → 配置文件」原文编辑 / 恢复</td><td>同一份 <code>config.toml</code></td><td>保存前先留备份并完整校验；恢复前校验并迁移。仍按字段规则，只有个别热字段即时，其余重启</td><td>磁盘上的新值生效</td></tr>
+                <tr><td>控制台运行开关（源策略、导入分组、源跟随等）</td><td>SQLite <code>settings</code> 表，不是 <code>config.toml</code> 的键</td><td>即时生效并持久化</td><td>保留；不要在 <code>config.toml</code> 里找这些开关</td></tr>
+              </tbody>
+            </table>
+          </div>
+          <div class="callout callout--amber">
+            <svg class="icon" aria-hidden="true"><use href="./assets/icons.svg#i-shield"></use></svg>
+            <div><b>一句话记住优先级。</b><p>手写文件只在进程启动时读；控制台结构化保存是「写同一份 <code>config.toml</code> + 按字段热应用或重启」；EPG / 台标的控制台保存是数据库覆盖层，重启后仍压过配置文件；看门狗、熔断、日志级别的控制台调整只在本次进程内有效。改完想确认运行值，先后台看控制台，再决定是否重启。</p></div>
+          </div>
+
+          <h3>修改流程（推荐顺序）</h3>
+          <ol>
+            <li><strong>备份</strong>：手工复制一份当前 <code>config.toml</code>；控制台每次写盘也会自动留 <code>&lt;name&gt;.bak-YYYYmmddHHmmSS</code>，并只保留最近 5 份。</li>
+            <li><strong>小幅编辑</strong>：只改需要的键；不确定取值时先看本页对应小节，不要把未接线键当成调优手段。</li>
+            <li><strong>启动前校验</strong>：<code>omniiptv-engine --config &lt;file&gt; --config-check</code>。报告会列出缺失键（<code>missing:</code>）、未知键（<code>unknown:</code>）与旧 schema；退出码 0 表示干净，1 表示有漂移。它只检查文件，不启动服务。</li>
+            <li><strong>重启进程</strong>：<code>/etc/init.d/omniiptv-engine restart</code>（或停止后重新运行你的命令）。手改文件不会自动生效。</li>
+            <li><strong>验证</strong>：查看服务是否正常启动与日志输出；打开 <code>/status</code> 或控制台确认参数。/status 的「IPTV 线路」只统计你在 <code>[network]</code> 指定的网卡，未配置时显示“未配置 [network] 网卡”而不是错误。</li>
+          </ol>
+
+          <h3><code>schema_version</code> 与迁移工具</h3>
+          <p><code>[meta].schema_version</code> 是引擎写给你的配置文件做版本记账用的，当前值为 <strong>1</strong>；缺省或 0 相当于版本化之前的旧文件，引擎不会因为你手改这个数字而开启任何功能。</p>
+          <pre class="snippet"><code><span class="comment"># 只检查漂移，不启动服务、不改文件</span>
+omniiptv-engine --config /etc/omniiptv/config.toml --config-check
+<span class="comment"># 原地升级到当前 schema：先在文件同目录留 &lt;file&gt;.bak-&lt;unix秒&gt;，再写回</span>
+omniiptv-engine --config /etc/omniiptv/config.toml --config-migrate
+<span class="comment"># 不想留备份时追加 --no-backup；从旧备份恢复时同样会先校验并迁移</span></code></pre>
+          <p><code>--config-migrate</code> 会把当前 schema 深度合并进你的文件：缺少的键补上默认值，你已经写的值原样保留，认不出的未知键也原样保留，最后更新 <code>meta.schema_version</code>。升级后旧二进制忽略它不认识的键、降级后 <code>--config-check</code> 报 <code>unknown</code> 都属正常，再升级时用 <code>--config-migrate</code> 补齐即可。</p>
+          <div class="callout callout--violet">
+            <svg class="icon" aria-hidden="true"><use href="./assets/icons.svg#i-spark"></use></svg>
+            <div><b>节缺失与键缺失不是一回事。</b><p>整个节不写，该节走内置默认值；但只要你写了这个节，就要把该节里<strong>没有默认值的键</strong>写全，否则反序列化失败、启动报错。例：只写 <code>[server]</code> 而只给 <code>port</code> 会缺 <code>bind_address</code>；只想调 <code>[qos]</code> 的某个键，也得把 8 个键都写齐（虽然它整节都不接线）。每节表格的「接线与生效时机」已标出默认值情况，最稳妥的做法是从 <code>config.toml.example</code> 或 <code>--config-export</code> 的完整节复制后再改。</p></div>
+          </div>
+        </section>
+
+        <section class="guide-section" id="wiring">
+          <h2>未接线键总览：写了不等于生效</h2>
+          <p>项目坚持不把“库里有实现”“配置能解析”说成“已接线”。下表按节汇总当前真实接线状态；后文每一节还会逐键再标一遍。</p>
+          <div class="table-wrap">
+            <table class="capability-table config-table">
+              <thead><tr><th>节</th><th>总体状态</th><th>关键结论</th></tr></thead>
+              <tbody>
+                <tr><td><code>[meta]</code></td><td><span class="state state--muted">仅工具</span></td><td><code>schema_version</code> 只用于漂移检查与迁移记账，不影响运行行为。</td></tr>
+                <tr><td><code>[server]</code></td><td><span class="state state--ok">已接线</span> + <span class="state state--muted">子节未接线</span></td><td>绑定地址、端口、管理员鉴权、单播会话保留时长已接线；<code>[server.security]</code> 整节（CORS、来源白名单、限流）<strong>仅解析，未接线</strong>。</td></tr>
+                <tr><td><code>[network]</code></td><td><span class="state state--partial">部分接线</span></td><td>TTL、接收缓冲、三张网卡、<code>igmp_leave_delay_ms</code>、<code>strict_ts_probe</code>、上游 UA / Referer 等已接线；<code>igmp_version</code> <strong>仅校验合法性</strong>，<code>igmp_join_delay_ms</code> 与 <code>[network.igmp].auto_fallback</code> <strong>未接线</strong>。</td></tr>
+                <tr><td><code>[splice]</code></td><td><span class="state state--muted">整节未接线</span></td><td>两个键只解析；实际半零拷贝管道的缓冲固定，不受这里控制。</td></tr>
+                <tr><td><code>[qos]</code></td><td><span class="state state--muted">整节未接线</span></td><td>抖动缓冲与 FEC 均为库实现，未进入拉流数据通路。</td></tr>
+                <tr><td><code>[timeshift]</code></td><td><span class="state state--partial">部分接线</span></td><td><code>enabled</code>（回看参数改写门控）、<code>seek_name</code> / <code>seek_end_name</code> / <code>seek_offset</code> / <code>default_timezone</code>、导出徽章的 <code>catchup_fallback</code> 已接线；三模 Router 的 <code>default_mode</code>、<code>[timeshift.local_rolling]</code>、<code>[timeshift.http_template]</code> <strong>未接线</strong>。</td></tr>
+                <tr><td><code>[failover]</code></td><td><span class="state state--ok">已接线</span> <span class="state state--muted">含已弃用键</span></td><td>冷却、熔断、两类自动切源策略、<code>[failover.watchdog]</code> 三个键已接线；<code>watchdog_interval_ms</code> 是旧键，已弃用、不要依赖。</td></tr>
+                <tr><td><code>[database]</code></td><td><span class="state state--ok">已接线</span></td><td>只支持 <code>sqlite</code>；日志模式、同步级别已接线；损坏时用 <code>--db-repair</code> 抢救。</td></tr>
+                <tr><td><code>[epg]</code></td><td><span class="state state--partial">部分接线</span></td><td><code>enabled</code>、<code>fetch_hour</code>、<code>prefetch_days</code>、<code>past_days</code>、<code>retention_days</code> 已接线；<code>max_levenshtein_distance</code> 只进入匹配器配置/显示，实时频道关联仍用归一化精确匹配；<code>fts5_tokenizer</code> 仅决定 FTS5 开关；<code>failure_cooldown_min</code> 是控制台运行期字段，不在 TOML 里。</td></tr>
+                <tr><td><code>[epg.logo]</code></td><td><span class="state state--ok">已接线</span></td><td><code>enabled = true</code> 且 <code>mode = "local"</code> 时下载并本地托管；<code>mode = "url"</code> 只用上游 URL、不下载，<code>/logos</code> 与下载队列停用。台标开关与 EPG 总开关相互独立。</td></tr>
+                <tr><td><code>[snapshot]</code></td><td><span class="state state--ok">已接线</span></td><td>视频快照默认关闭，全部键已接线；解码依赖外部 <code>ffmpeg</code>。引擎固定追加色彩归一滤镜，<code>ffmpeg_args</code> 里不要再写 <code>-vf</code> 或 <code>-filter_complex</code>。</td></tr>
+                <tr><td><code>[logging]</code></td><td><span class="state state--partial">部分接线</span></td><td><code>level</code>、<code>format</code>、<code>dir</code> 已接线；<code>max_file_size_mb</code>、<code>max_files</code> <strong>仅解析未消费</strong>，不会按大小切、也不会自动清理旧日志。</td></tr>
+              </tbody>
+            </table>
+          </div>
+          <div class="callout callout--aqua">
+            <svg class="icon" aria-hidden="true"><use href="./assets/icons.svg#i-broadcast"></use></svg>
+            <div><b>排查“改了没效果”的三步。</b><p>先看该键是不是<strong>仅解析 / 未接线</strong>；再看是不是被<strong>控制台运行值或数据库覆盖层</strong>压住（EPG、看门狗、熔断、日志级别）；最后确认<strong>是否重启了进程</strong>（手改文件没有热重载）。</p></div>
+          </div>
+        </section>
+
+        <section class="guide-section" id="meta">
+          <h2>[meta] 元数据与 schema 版本</h2>
+          <p><span class="state state--muted">仅工具</span> <code>[meta]</code> 不控制任何运行功能，只供引擎和迁移工具判断配置文件的版本。</p>
+          <div class="table-wrap">
+            <table class="capability-table config-table">
+              <thead><tr><th>键</th><th>示例 / 默认值</th><th>说明</th><th>接线与生效时机</th></tr></thead>
+              <tbody>
+                <tr><td><code>schema_version</code></td><td>示例 <code>1</code>；内置默认 <code>1</code></td><td>配置文件 schema 版本。当前 <code>SCHEMA_VERSION = 1</code>；缺省或 <code>0</code> 视为版本化之前的旧文件。由 <code>--config-migrate</code> / <code>--config-export</code> 维护，<strong>不要手改成一个你以为存在的版本号</strong>。</td><td><span class="state state--muted">仅工具</span> 被 <code>--config-check</code>（报旧 schema）、<code>--config-migrate</code>（升级并写回）和 <code>--config-export</code> 使用；不改变任何转发行为。手改后需重启才被重新读取，但重启本身不会触发迁移。</td></tr>
+              </tbody>
+            </table>
+          </div>
+          <pre class="snippet"><code>[meta]
+schema_version = 1</code></pre>
+          <p>升级引擎后若怀疑配置漂移，先跑 <code>--config-check</code>，再按需 <code>--config-migrate</code>。普通使用中你不需要为了改网卡、开 EPG 而去动这一节。</p>
+        </section>
+
+        <section class="guide-section" id="server">
+          <h2>[server] 监听、管理员鉴权与会话</h2>
+          <p><span class="state state--ok">已接线</span> <code>[server]</code> 决定引擎在哪个端口接待控制台、状态页、导出、播放与 REST；其中的 <code>admin_token_mode</code> / <code>admin_token</code> 是<strong>真正生效</strong>的管理员鉴权所在。<code>[server.security]</code> 是另一个未接线子节，别把 token 写错地方。</p>
+          <div class="table-wrap">
+            <table class="capability-table config-table">
+              <thead><tr><th>键</th><th>示例 / 默认值</th><th>说明</th><th>接线与生效时机</th></tr></thead>
+              <tbody>
+                <tr><td><code>bind_address</code></td><td>示例与内置默认均为 <code>"0.0.0.0"</code></td><td>监听地址。所有角色（控制台、状态页、导出、播放、REST）共用同一监听。只允许本机访问可改 <code>"127.0.0.1"</code>；要让局域网播放器访问则用实际网卡地址或 <code>0.0.0.0</code>。非法地址启动报 <code>invalid bind address</code>。</td><td><span class="state state--ok">已接线</span> 重启进程生效；命令行 <code>--bind</code> 可覆盖它。本键无默认值，写了 <code>[server]</code> 就必须给出。</td></tr>
+                <tr><td><code>port</code></td><td>示例与内置默认均为 <code>8080</code></td><td>唯一对外 HTTP 端口（u16）。不要在别处再找播放端口、控制台端口或导出端口——它们都在这里。</td><td><span class="state state--ok">已接线</span> 重启生效；<code>--bind</code> 可覆盖。写了 <code>[server]</code> 就必须给出。</td></tr>
+                <tr><td><code>admin_token_mode</code></td><td>示例与内置默认均为 <code>"off"</code></td><td>管理员鉴权模式：<code>"off"</code> 不鉴权；<code>"write"</code> 保护所有写操作与敏感读；<code>"all"</code> 除公开端点外全部要求 token。可接受空串归一为 <code>off</code>，其它值启动报 <code>invalid admin_token_mode</code>。非 <code>off</code> 时必须有非空 <code>admin_token</code>，否则启动报错。</td><td><span class="state state--ok">已接线</span> 重启生效。控制台「服务器 / 网络参数」可改，保存后重启生效。不写时默认 <code>off</code>。</td></tr>
+                <tr><td><code>admin_token</code></td><td>示例注释掉；不写则无 token</td><td>管理员共享密钥（也是重载/重启、登录控制台用的凭据）。<strong>不要写进仓库、示例文件、截图或公开日志。</strong>控制台从不回显它，只告诉你是否已设置（<code>admin_token_set</code>）；在控制台内新建时它会生成一个 128 位随机 token，经字段接口保存时要求 8–128 个字符、不含空白。非 <code>off</code> 时为空串或只写空白都会被拒绝启动。</td><td><span class="state state--ok">已接线</span> 重启生效；重启后旧 Cookie / 旧 token 链接随即失效。格式非法由启动校验/保存校验拒绝。</td></tr>
+                <tr><td><code>unicast_session_idle_secs</code></td><td>示例与内置默认均为 <code>30</code>；范围 5–3600</td><td>单播/回看会话在<strong>最后一次请求之后</strong>还在 /status 中保留多久。它决定面板上会话行何时消失、以及“断开”按钮作用在谁身上，<strong>不会</strong>因为计时到期就切断播放器连接。HLS 取片间隔常见 2–10 秒，播放器取片慢或长时间暂停缓冲时可调大；调小能让已停下的会话更快从面板消失。</td><td><span class="state state--ok">已接线（可热生效）</span> 经控制台「服务器 / 网络参数」保存或写盘接口更新后立即热应用（<code>Registry::set_idle_secs</code>），运行值可在 <code>/api/diag</code> 回读；<strong>直接手改文件仍需重启</strong>。</td></tr>
+              </tbody>
+            </table>
+          </div>
+
+          <h3>鉴权边界：管管理，不管播放与导出</h3>
+          <ul>
+            <li><code>off</code>：完全不校验 token。</li>
+            <li><code>write</code>：拦截所有写方法（POST / PUT / PATCH / DELETE）以及敏感读取 <code>/api/config*</code>、<code>/api/logs*</code>、<code>/api/diag*</code>、<code>/api/status</code>、<code>/api/settings</code>、<code>/api/plugins*</code>；另外两个“非写但不安全”的入口 <code>GET /api/import*</code> 与 <code>/ws</code> 也要求 token。</li>
+            <li><code>all</code>：除下列公开集合之外的端点全部要求 token。</li>
+            <li><strong>公开集合永远不要求 token</strong>：<code>/console</code>、<code>/status</code>、<code>/stream/*</code>、<code>/rtp/*</code>、<code>/udp/*</code>、<code>/live/*</code>、<code>/rtsp/*</code>、<code>/http/*</code>、<code>/iptv.m3u</code> / <code>.m3u8</code> / <code>.json</code>、<code>/epg</code>、<code>/epg.xml</code>（含 <code>.gz</code>）、<code>/logos/*</code>、<code>/assets/*</code>、<code>/favicon.ico</code>、<code>/api/health</code>。页面壳必须能打开，登录弹窗在页面内出现。</li>
+          </ul>
+          <p><strong>所以管理员鉴权不是播放鉴权，也不是订阅列表的访问控制。</strong>即使设成 <code>all</code>，播放、M3U / JSON 导出、EPG 与台标仍是公开可取的（在能访问该端口的网络内）。不要把引擎端口直接暴露到公网；应放在可信局域网或用防火墙 / VPN 限制来源。</p>
+
+          <h3>token 怎么带、怎么登录</h3>
+          <p>三种来源任一即可：查询参数 <code>?admin_token=&lt;token&gt;</code>、Cookie <code>omniiptv_admin_token=&lt;token&gt;</code>、或 User-Agent <code>OMNITOKEN/&lt;token&gt;</code>。比较采用恒定时间实现；在转发给上游运营商之前，引擎会剥离 <code>admin_token</code> 查询参数与 UA 中的 token 标记，不会把它们带给上游。</p>
+          <ul>
+            <li>控制台右上角有「管理员登录」；打开 <code>http://&lt;网关&gt;/console?admin_token=&lt;token&gt;</code> 首次进入会写入 Cookie 并从地址栏抹掉。</li>
+            <li>开启鉴权前先手动确认 token 没错：控制台在开启时会先把新 token 写进<strong>当前浏览器</strong>的 Cookie，再要求重启，避免重启后把自己锁在门外。换浏览器/清 Cookie 后需要重新登录。</li>
+          </ul>
+
+          <h3>[server.security]：整节仅解析、未接线</h3>
+          <div class="table-wrap">
+            <table class="capability-table config-table">
+              <thead><tr><th>键</th><th>示例值</th><th>说明</th><th>接线与生效时机</th></tr></thead>
+              <tbody>
+                <tr><td><code>cors_enabled</code></td><td><code>true</code></td><td>注释写作 “Enable CORS for web console”。</td><td><span class="state state--muted">未接线（仅解析）</span> 引擎没有 CORS 中间件，改 true/false 都不改变响应头。</td></tr>
+                <tr><td><code>allowed_origins</code></td><td><code>["*"]</code></td><td>预期的跨域来源白名单。</td><td><span class="state state--muted">未接线（仅解析）</span> 不限制也不放行任何来源。</td></tr>
+                <tr><td><code>rate_limit_rpm</code></td><td><code>100</code></td><td>注释写作每 IP 每分钟请求上限。</td><td><span class="state state--muted">未接线（仅解析）</span> 没有限流中间件，不产生限流。</td></tr>
+              </tbody>
+            </table>
+          </div>
+          <div class="callout callout--rose">
+            <svg class="icon" aria-hidden="true"><use href="./assets/icons.svg#i-shield"></use></svg>
+            <div><b><code>admin_token</code> 不在 <code>[server.security]</code>。</b><p>把 <code>admin_token_mode</code> / <code>admin_token</code> 写进 <code>[server.security]</code> 不会报错，但也不会生效：该子节没有这两个字段，解析器静默忽略未知键，只有 <code>--config-check</code> 会把它们报成 <code>unknown</code>。请写在 <code>[server]</code> 下面。另外，<code>[server.security]</code> 只要出现，三个键都要写（没有默认值）。</p></div>
+          </div>
+          <pre class="snippet"><code><span class="comment"># 只监听局域网内可访问的地址，并启用完整管理员鉴权</span>
+[server]
+bind_address = "0.0.0.0"
+port = 8080
+admin_token_mode = "all"
+admin_token = "在此填入你自己的长随机串，不要照抄"
+unicast_session_idle_secs = 30</code></pre>
+        </section>
+
+        <section class="guide-section" id="network">
+          <h2>[network] 组播、单播、FCC 与上游请求头</h2>
+          <p><span class="state state--partial">部分接线</span> 这是部署时最常改的一节，也是接线状态最需要拆开看的一节。网卡选择、TTL、接收缓冲、离组延迟、严格 TS 探测和上游请求头覆盖都已接线；<code>igmp_version</code> 只做合法性校验，<code>igmp_join_delay_ms</code> 与自动回退没有消费点。</p>
+          <div class="table-wrap">
+            <table class="capability-table config-table">
+              <thead><tr><th>键</th><th>示例 / 默认值</th><th>说明</th><th>接线与生效时机</th></tr></thead>
+              <tbody>
+                <tr><td><code>multicast_ttl</code></td><td>示例 <code>64</code></td><td>组播转发 TTL（<code>IP_MULTICAST_TTL</code>）。在运营商专网网卡上发组播时使用。</td><td><span class="state state--ok">已接线</span> 重启生效。写了 <code>[network]</code> 就必须给出。</td></tr>
+                <tr><td><code>multicast_recv_buffer_mb</code></td><td>示例 <code>16</code></td><td>组播接收缓冲区大小，单位 MiB（内部换算为字节设置 <code>SO_RCVBUF</code>）。</td><td><span class="state state--ok">已接线</span> 重启生效。写了 <code>[network]</code> 就必须给出。</td></tr>
+                <tr><td><code>multicast_interface</code></td><td>示例 <code>"eth2"</code>；可省略（None）</td><td>组播 join 的默认网卡。不写时由操作系统按路由选择；频道 URL 写成 <code>rtp://&lt;iface&gt;@&lt;ip&gt;:&lt;port&gt;</code> 时，该条 URL 的接口覆盖这个默认值。</td><td><span class="state state--ok">已接线</span> 重启生效。不写时为 None。</td></tr>
+                <tr><td><code>unicast_interface</code></td><td>示例 <code>"eth3"</code>；可省略（None）</td><td><strong>单播与回看出网网卡</strong>：引擎发起的单播 HTTP、RTSP 连接都从这里走（包括单播直播与 <code>/http/*</code>、<code>/rtsp/*</code> 回看上游）。多网卡环境必填 IPTV 专网口：不填就按内核路由表走，可能从 WAN 出去，而运营商只应答专网源 IP，表现为单播直播打不开、回看连不上。留空或不写则按内核路由。</td><td><span class="state state--ok">已接线</span> 重启生效。控制台「服务器 / 网络参数」可改，保存时会校验接口在当前系统 <code>/sys/class/net</code> 中存在。</td></tr>
+                <tr><td><code>fcc_interface</code></td><td>示例 <code>"eth2"</code>；可省略（None）</td><td><strong>FCC 快速换台信令与单播快刷的出网网卡</strong>。当组播 M3U 地址带 <code>?fcc=&lt;ip&gt;:&lt;port&gt;</code> 时，引擎先向 FCC 服务器请求单播流，从 I 帧起播；同步通知追平后切到组播。留空或不写时先回落 <code>multicast_interface</code>，再按内核路由。这里说的是已接线的运营商 FCC（电信制式）；华为制式 FCC 仍未接线。</td><td><span class="state state--ok">已接线</span> 重启生效。控制台可改。</td></tr>
+                <tr><td><code>max_channels</code></td><td>示例中注释掉；可省略（None）</td><td>组播频道总上限。<strong>留空时按进程可打开的 fd 上限自动推导</strong>（引擎会尽量提升 fd 上限）。每个频道占 1 个 UDP fd + 1 个 rx 线程；每个订阅占 1 个 TCP fd + 2 个 pipe fd。写死一个偏小的值会让全频道列表扫描同时建管道时饱和，之后直播 zap 可能被拒成静默 503，所以建议保持注释、交给自动推导。</td><td><span class="state state--ok">已接线</span> 重启生效。控制台可改；不写为 None。</td></tr>
+                <tr><td><code>max_subscriptions</code></td><td>示例中注释掉；可省略（None）</td><td>同时观看订阅数上限；与 <code>max_channels</code> 一样省略时按 fd 自动推导。只有 fd 上限（例如容器或旧设备限制）紧张时才考虑显式设置，并给它留足余量。</td><td><span class="state state--ok">已接线</span> 重启生效。控制台可改；不写为 None。</td></tr>
+                <tr><td><code>strict_ts_probe</code></td><td>示例与内置默认均为 <code>true</code></td><td>严格 TS 探测。开启时，前 16 个数据报内允许按内容重新判定源是 RTP 还是裸 TS，内容不是 MPEG-TS 的数据报会被丢弃，而不是拼进客户端导致 188 字节对齐被破坏。关闭则退回旧行为：首包定终身，之后所有数据全部转发；遇到异常源可尝试关掉排查。</td><td><span class="state state--ok">已接线</span> 重启生效（示例行内注明 restart 生效）。不写默认 <code>true</code>。</td></tr>
+                <tr><td><code>upstream_user_agent</code></td><td>示例注释（如 <code>"Mozilla/5.0 (Linux; Android 11) AppleWebKit/537.36 (KHTML, like Gecko)"</code>）；不写（None）</td><td>上游 User-Agent 覆盖值。设置后是<strong>覆盖而不是追加</strong>；HTTP 与 RTSP 上游同时生效。HTTP 默认完整透传播放器的请求头（UA、Referer、Cookie、Authorization、Range 等），只丢弃 <code>Host</code>、逐跳 <code>Connection</code>/<code>TE</code>、<code>Accept-Encoding</code> 与内部 <code>X-Omni-*</code> 头；播放器没带 UA 时用引擎默认 <code>OmniIPTV-Engine/1.0</code>。RTSP 不传播放器 UA，固定用本项或默认 UA。</td><td><span class="state state--ok">已接线</span> 重启生效。控制台可填写，清空即取消覆盖。不写为 None。</td></tr>
+                <tr><td><code>upstream_referer</code></td><td>示例注释（如 <code>"http://10.0.0.1/"</code>）；不写（None）</td><td>上游 HTTP Referer 覆盖值，覆盖播放器带来的 Referer；只作用于 HTTP 上游，不影响 RTSP。</td><td><span class="state state--ok">已接线</span> 重启生效。控制台可填写，清空即取消覆盖。不写为 None。</td></tr>
+                <tr><td><code>igmp_version</code></td><td>示例 <code>"v3"</code></td><td>只校验取值是否为 <code>v2</code> / <code>v3</code>（<code>2</code> / <code>3</code> 也可）；非法值启动报 <code>invalid igmp_version</code>。当前只有 IGMPv2 classic join，<strong>没有 IGMPv3 专属 join 实现</strong>，实际使用的 IGMP 版本由宿主机内核默认值与系统参数决定，也不存在“v3 失败自动回退 v2”的引擎逻辑——示例里 “v3 first, fallback to v2” 是旧说明。</td><td><span class="state state--muted">仅校验</span> 不改变加入行为，改值不会升级或降级 IGMP；重启生效但无实际效果。写了 <code>[network]</code> 就必须给出。</td></tr>
+                <tr><td><code>igmp_join_delay_ms</code></td><td>示例 <code>10000</code></td><td>加入延迟的预留项。</td><td><span class="state state--muted">未接线（仅解析）</span> 没有消费点，改值不产生等待或延迟加入。写了 <code>[network]</code> 就必须给出。不在控制台表单中。</td></tr>
+                <tr><td><code>igmp_leave_delay_ms</code></td><td>示例 <code>10000</code></td><td>最后一个观看者离开后，频道保留组播 join 的 drain（排空）窗口，单位毫秒；避免刚切走又立刻切回时重新 join 和等待关键帧。它只影响离组时机，不是加入延迟。</td><td><span class="state state--ok">已接线（可热生效）</span> 经控制台「服务器 / 网络参数」保存或写盘接口更新后即时热应用（<code>ChannelRegistry::set_leave_delay_ms</code>）；<strong>手改文件仍需重启</strong>。写了 <code>[network]</code> 就必须给出。</td></tr>
+              </tbody>
+            </table>
+          </div>
+
+          <h3>[network.igmp]：自动回退未接线</h3>
+          <div class="table-wrap">
+            <table class="capability-table config-table">
+              <thead><tr><th>键</th><th>示例值</th><th>说明</th><th>接线与生效时机</th></tr></thead>
+              <tbody>
+                <tr><td><code>[network.igmp].auto_fallback</code></td><td><code>true</code></td><td>预期的 “IGMPv3 失败后回退 v2” 开关。</td><td><span class="state state--muted">未接线（仅解析）</span> 没有消费点，引擎也没有 v3→v2 回退实现。该子节只要出现就必须写这个键。</td></tr>
+              </tbody>
+            </table>
+          </div>
+
+          <h3>最小 TOML 片段与网卡边界</h3>
+          <pre class="snippet"><code><span class="comment"># 双臂 OpenWrt 网关：eth2 接运营商组播/快速换台，eth3 走单播与回看</span>
+[network]
+multicast_ttl = 64                 <span class="comment"># 组播 TTL</span>
+multicast_recv_buffer_mb = 16      <span class="comment"># 组播接收缓冲区 16 MiB</span>
+multicast_interface = "eth2"
+unicast_interface = "eth3"
+fcc_interface = "eth2"
+igmp_version = "v3"                <span class="comment"># 目前仅校验；实际 join 版本由内核决定</span>
+igmp_join_delay_ms = 10000         <span class="comment"># 仅解析，未接线</span>
+igmp_leave_delay_ms = 10000        <span class="comment"># 已接线：离组保留窗口，经控制台保存可热更新</span>
+strict_ts_probe = true
+<span class="comment"># max_channels / max_subscriptions 故意留空：按 fd 自动推导，避免饱和后 503</span>
+<span class="comment"># upstream_user_agent = "Mozilla/5.0 (Linux; Android 11) AppleWebKit/537.36 (KHTML, like Gecko)"</span>
+<span class="comment"># upstream_referer = "http://10.0.0.1/"</span>
+<span class="comment"># [network.igmp]</span>
+<span class="comment"># auto_fallback = true            # 仅解析，未接线</span></code></pre>
+          <div class="callout callout--amber">
+            <svg class="icon" aria-hidden="true"><use href="./assets/icons.svg#i-shield"></use></svg>
+            <div><b>这一节里只有两个键能“保存即生效”。</b><p><code>igmp_leave_delay_ms</code> 已在写盘后热更新；同样地，<code>[server].unicast_session_idle_secs</code> 也可以热更新。其余 <code>[network]</code> 字段——网卡、TTL、缓冲、严格探测、上游头、<code>max_channels</code>/<code>max_subscriptions</code>——都必须重启进程。控制台没开放 <code>igmp_version</code>、<code>igmp_join_delay_ms</code>、<code>auto_fallback</code>，请直接编辑文件后重启；它们也不会产生预期效果。</p></div>
+          </div>
+          <p><strong>网卡配置还影响 /status 的统计口径。</strong>「IPTV 线路」总览只汇总你在 <code>[network]</code> 配置的这些网卡的收发字节并去重，不会把 WAN、WiFi、SSH、EPG 抓取、控制台轮询或其它进程的流量算进来；三个网卡键都未配置时该卡片副行显示“未配置 [network] 网卡”、不给数字。主数字的播放 RX/TX 不依赖网卡统计，它按正在播放的组播 <code>ip:port</code> 与单播上游 <code>host:port</code> 的引擎账本计算，只有播放时才有量。</p>
+        </section>
+
+        <section class="guide-section" id="splice">
+          <h2>[splice] 零拷贝管道参数</h2>
+          <p><span class="state state--muted">整节未接线（仅解析）</span> 这两个键可以写、格式正确就能启动，但当前代码没有任何转发路径读取它们来配置管道。不要用它们排查卡顿、调吞吐或规划内存。</p>
+          <div class="table-wrap">
+            <table class="capability-table config-table">
+              <thead><tr><th>键</th><th>示例值</th><th>说明</th><th>接线与生效时机</th></tr></thead>
+              <tbody>
+                <tr><td><code>pipe_capacity_kb</code></td><td><code>1024</code></td><td>示例注释为 “1MB pipe capacity”，预期的管道容量。</td><td><span class="state state--muted">未接线（仅解析）</span> 改了不改变现役管道的容量。</td></tr>
+                <tr><td><code>write_buffer_size_kb</code></td><td><code>4096</code></td><td>示例注释为 “4MB write buffer”，预期的写入缓冲。</td><td><span class="state state--muted">未接线（仅解析）</span> 改了不改变写缓冲行为。</td></tr>
+              </tbody>
+            </table>
+          </div>
+          <p><strong>实际在跑的是什么：</strong>现役转发是“半零拷贝”管道。入向从 UDP 由用户态读出，再写给每个订阅者的管道——每订阅者管道的容量<strong>固定为 1 MiB</strong>，并不读取 <code>pipe_capacity_kb</code>；出向才是从管道到 TCP 的内核 <code>splice()</code> 零拷贝。因此示例里的 1024 恰好与现役固定值相同只是巧合，<code>write_buffer_size_kb</code> 更不参与这条路径。整节保留在示例里，是为将来的完全零拷贝实现预留。</p>
+        </section>
+
+        <section class="guide-section" id="qos">
+          <h2>[qos] 抖动缓冲与 FEC（库实现）</h2>
+          <p><span class="state state--muted">整节未接线（库实现，仅解析）</span> <code>qos_engine</code> 目前没有任何依赖或调用点，不进入拉流数据通路。这里的抖动缓冲、SMPTE 2022-1 FEC 参数都只是库代码的能力，对正在直播、回看或快照的流没有作用。</p>
+          <div class="table-wrap">
+            <table class="capability-table config-table">
+              <thead><tr><th>键</th><th>示例值</th><th>含义（库侧）</th><th>接线与生效时机</th></tr></thead>
+              <tbody>
+                <tr><td><code>jitter_buffer_max</code></td><td><code>32</code></td><td>抖动缓冲包数上限；示例注释建议 packets 16–64。</td><td rowspan="8"><span class="state state--muted">未接线（仅解析）</span> 整节 8 个键仅用于反序列化；任何改动都不会开启抖动缓冲、FEC 或改变转发行为。节只要出现，8 个键必须全部写出（都没有默认值）。</td></tr>
+                <tr><td><code>jitter_buffer_watchdog_ms</code></td><td><code>40</code></td><td>抖动缓冲 watchdog 周期，毫秒。</td></tr>
+                <tr><td><code>fec_enabled</code></td><td><code>true</code></td><td>是否启用 FEC（前向纠错）的库配置。</td></tr>
+                <tr><td><code>fec_primary_port</code></td><td><code>8002</code></td><td>FEC 主端口。</td></tr>
+                <tr><td><code>fec_secondary_port</code></td><td><code>8004</code></td><td>FEC 备端口。</td></tr>
+                <tr><td><code>fec_matrix_rows</code></td><td><code>4</code></td><td>FEC 矩阵行数。</td></tr>
+                <tr><td><code>fec_matrix_cols</code></td><td><code>20</code></td><td>FEC 矩阵列数。</td></tr>
+                <tr><td><code>fec_window_ms</code></td><td><code>30</code></td><td>FEC 窗口，毫秒。</td></tr>
+              </tbody>
+            </table>
+          </div>
+          <div class="callout callout--aqua">
+            <svg class="icon" aria-hidden="true"><use href="./assets/icons.svg#i-broadcast"></use></svg>
+            <div><b>看到 FEC 端口在监听，不代表 FEC 已启用。</b><p>这一节不是网络端口的开关，改它不会开放或关闭任何 UDP 端口，也不能用来抵抗运营商侧的丢包。同样的提醒也适用于 <code>[splice]</code>：两者都只是把示例结构保留下来，当前能力边界以部署指南的「能力边界」为准。</p></div>
+          </div>
+        </section>
+
+        <section class="guide-section" id="timeshift">
+          <h2>[timeshift] 回看时间改写与（未接线的）时移存储</h2>
+          <p><span class="state state--partial">部分接线</span> 这一节要拆成两半看。<strong>回看参数改写</strong>已经接在代理路径上：对 <code>/http/*</code> 与 <code>/rtsp/*</code> 转发上游之前的回看时间参数做解析、时区转换与偏移，并可为导出清单合成回看徽章；<strong>三模时移 Router 与本地录制</strong>没有接入任何取流入口，<code>default_mode</code> 写什么都不改变行为。</p>
+          <div class="table-wrap">
+            <table class="capability-table config-table">
+              <thead><tr><th>键</th><th>示例 / 默认值</th><th>说明</th><th>接线与生效时机</th></tr></thead>
+              <tbody>
+                <tr><td><code>enabled</code></td><td>示例 <code>true</code></td><td>回看参数改写的总开关（<code>SeekConfig.enabled</code>）。<code>false</code> 时整个改写直接返回原样，播放器的回看 query 字节级透传；<code>true</code> 才会按下面的 <code>seek_*</code> 配置处理。<strong>它不会启用三模 Router，也不代表引擎开始录制。</strong></td><td><span class="state state--ok">已接线</span> 作为 seek 改写门控生效；手改文件需重启。写了 <code>[timeshift]</code> 就必须给出（即使你只想改 seek 参数）。</td></tr>
+                <tr><td><code>default_mode</code></td><td>示例 <code>"local_rolling"</code></td><td>预期的时移路由模式：<code>"local_rolling"</code> 本地滚动录制、<code>"http_template"</code> HTTP 模板回源、<code>"rtsp_bridge"</code> RTSP 桥接。非法值启动报 <code>invalid timeshift default_mode</code>。当前只有配置与校验，没有路由调用点。</td><td><span class="state state--muted">未接线（仅解析）</span> 改值不会切换时移模式，也不会录制。写了 <code>[timeshift]</code> 就必须给出。</td></tr>
+                <tr><td><code>seek_name</code></td><td>示例中注释；默认不写（None）</td><td>回看开始时间参数名。留空/不写时引擎自动识别：先找 <code>playseek</code>，没有再看 <code>tvdr</code>（大小写不敏感、整名匹配）。运营商的参数名不标准时（如 <code>starttime</code>）填在这里。</td><td><span class="state state--ok">已接线</span> 作用于 <code>/http/*</code>、<code>/rtsp/*</code> 转发上游前的 query 重写；手改文件需重启。三者都不配时保持字节级原样透传，签名 URL 不受影响。</td></tr>
+                <tr><td><code>seek_end_name</code></td><td>示例 <code>"endtime"</code>；可省略（None）</td><td>两参数制的结束时间参数名。<code>seek_name</code> 是单参数制（如只给 <code>playseek</code> 一个起始值）时不需要它；若 <code>seek_name = "starttime"</code> 且留空，引擎自动推导结束名为 <code>"endtime"</code>。起止偏移分别作用到这两个参数。</td><td><span class="state state--ok">已接线</span> 同 <code>seek_name</code>，重启生效。</td></tr>
+                <tr><td><code>seek_offset</code></td><td>示例中注释 <code>"0"</code>；可省略（None）</td><td>转发前给回看时间值叠加的偏移秒数，可为负。单值对起止时间同时平移；写 <code>"a,b"</code> 则分别作用于开始与结束。偏移<strong>总是叠加</strong>，即使时间自带时区（<code>Z</code>、<code>GMT</code>、<code>±HH:MM</code>）也照加；<code>"0"</code> 表示不偏移。运营商服务器时钟偏快/偏慢时用它校正。</td><td><span class="state state--ok">已接线</span> 同 <code>seek_name</code>，重启生效。可省略；示例里被注释掉的 <code>"0"</code> 等价于不写。</td></tr>
+                <tr><td><code>default_timezone</code></td><td>示例中注释 <code>"UTC+8"</code>；可省略（None）</td><td>当播放器 UA 里没有时区标记、而回看时间值自身也没带时区时，用这个时区来解释它。支持 <code>UTC</code>、<code>UTC+8</code>、<code>UTC-5</code>、<code>UTC+5:30</code> 这类写法。留空等价 UTC，不做转换、原样透传。设置后引擎按该时区理解时间，并以 UTC 转发（例如 UTC+8 会把 <code>20240101120000</code> 转发成 <code>20240101040000</code>）。</td><td><span class="state state--ok">已接线</span> 同 <code>seek_name</code>，重启生效。可省略。中国运营商回看 URL 通常就吃本地时间，<strong>保持留空才对</strong>；只有上游明确要求 UTC、而播放器/清单发出本地时间时才设置，否则会把时间整体偏移。</td></tr>
+                <tr><td><code>catchup_fallback</code></td><td>示例 <code>false</code></td><td>给导出清单补回看徽章的开关。开启后，运营商清单某频道没有给 <code>catchup-source</code> 时，引擎给<strong>单播 HTTP / RTSP 源</strong>合成回看模板，用于导出的 <code>/iptv.m3u</code> 与控制台频道列表的「回看」徽章；纯组播频道永不生成。模板随 <code>seek_name</code>/<code>seek_end_name</code>/<code>default_timezone</code> 生成。默认关闭，因为猜错时会出现“徽章能点但播不出来”。</td><td><span class="state state--ok">已接线（导出与徽章）</span> 只影响导出清单与徽章显示，不改写正在转发的视频流；手改文件需重启。可省略，默认 <code>false</code>。</td></tr>
+              </tbody>
+            </table>
+          </div>
+
+          <h3>[timeshift.local_rolling] 与 [timeshift.http_template]：均未接线</h3>
+          <div class="table-wrap">
+            <table class="capability-table config-table">
+              <thead><tr><th>键</th><th>示例值</th><th>说明</th><th>接线与生效时机</th></tr></thead>
+              <tbody>
+                <tr><td><code>[timeshift.local_rolling].storage_path</code></td><td>示例 <code>"/mnt/nvme_ssd/timeshift"</code>（内置默认 <code>"/var/lib/omniiptv/timeshift"</code>）</td><td>本地滚动录制的存储目录。即便将来接线，示例里的路径也只是示例；当前 Router 的本地滚动分支若被调用会忽略此项并硬编码 <code>/mnt/nvme_ssd/timeshift</code>，不过它根本没有被调用。</td><td rowspan="4"><span class="state state--muted">未接线（库实现）</span> <code>TimeshiftRouter</code> 与 <code>LocalRollingRecorder</code> 只有库内代码，没有取流入口；引擎当前不录制、不提供自己的回看存储，回看依赖运营商时移服务器。子节只要出现，4 个键都必须写。</td></tr>
+                <tr><td><code>[timeshift.local_rolling].chunk_size_mb</code></td><td><code>128</code></td><td>滚动录制分片大小，MiB。</td></tr>
+                <tr><td><code>[timeshift.local_rolling].retention_hours</code></td><td><code>72</code></td><td>本地录制保留小时数。</td></tr>
+                <tr><td><code>[timeshift.local_rolling].write_buffer_kb</code></td><td><code>4096</code></td><td>示例注释为 4MB SSD protection buffer，写缓冲。</td></tr>
+                <tr><td><code>[timeshift.http_template].template</code></td><td><code>"http://replay.example.com/channel/{channel}?btime={btime}&amp;etime={etime}"</code></td><td>HTTP 模板回源 URL 模板，占位符如 <code>{channel}</code>、<code>{btime}</code>、<code>{etime}</code>。路由未接线；子节出现时这个键必须写。</td><td><span class="state state--muted">未接线（仅解析）</span> 不会向模板地址请求回看。</td></tr>
+              </tbody>
+            </table>
+          </div>
+          <p><code>rtsp_bridge</code> 只是 <code>default_mode</code> 接受的一个模式名，既未接线，也没有 <code>rtsp_url</code> 之类的配置项可填。另请注意：本地滚动录制示例提到的 <code>max_storage_gb</code> 并不存在于配置文件中，库侧是硬编码上限（20 GB），不要把它写进 TOML 指望生效。时移相关目前可调的是 <code>seek_*</code> 与 <code>default_timezone</code>（代理改写）和 <code>catchup_fallback</code>（导出徽章）。</p>
+
+          <h3>最小可用示例与模板对照</h3>
+          <p>下面是一个运营商回看可用的起点。注意：因为写了 <code>[timeshift]</code>，<code>enabled</code> 与未接线的 <code>default_mode</code> 也都要写出来，否则启动缺字段；真正干活的是 <code>seek_name</code> / <code>seek_end_name</code>。</p>
+          <pre class="snippet"><code><span class="comment"># 中兴 / 湖南电信类两参数制回看；其余运营商请按实际参数名修改</span>
+[timeshift]
+enabled = true
+default_mode = "local_rolling"       <span class="comment"># 仅解析未接线，但写了这一节就必须存在</span>
+seek_name = "starttime"
+seek_end_name = "endtime"
+<span class="comment"># default_timezone 留空：模板里的 |UTC 表示时间本身是 UTC，原样透传即可</span>
+<span class="comment"># seek_offset = "0"</span>
+catchup_fallback = false</code></pre>
+          <div class="table-wrap">
+            <table class="capability-table config-table">
+              <thead><tr><th>你的配置</th><th>导出清单里合成的回看属性（示意）</th></tr></thead>
+              <tbody>
+                <tr><td><code>seek_name</code> 留空、<code>default_timezone</code> 留空或 UTC</td><td><code>catchup="append" catchup-source="?playseek=${(b)yyyyMMddHHmmss|UTC}-${(e)yyyyMMddHHmmss|UTC}"</code></td></tr>
+                <tr><td><code>seek_name = "starttime"</code>、<code>seek_end_name = "endtime"</code>、时区留空或 UTC</td><td><code>catchup="append" catchup-source="?starttime=${(b)yyyyMMddHHmmss|UTC}&amp;endtime=${(e)yyyyMMddHHmmss|UTC}"</code></td></tr>
+                <tr><td>同上，但 <code>default_timezone</code> 设为非 UTC（如 <code>"UTC+8"</code>）</td><td>同样两个参数，但占位符<strong>不带</strong> <code>|UTC</code>：播放器发的是该本地时区时间，引擎在转发前按同一项解释。</td></tr>
+              </tbody>
+            </table>
+          </div>
+          <p>回看模板是给播放器用的：<code>${(b)…}</code> / <code>${(e)…}</code> 由播放器按开始/结束时间展开；引擎转发时不会再对播放器发来的参数名做猜测（已配置 <code>seek_name</code> 时按配置识别）。中兴类清单的原始签名带 <code>starttime=…&amp;endtime=…</code>（值可能是紧凑 ISO <code>20240101T120000</code>）以及 <code>zte_offset</code>、<code>ispcode</code> 等私有参数；代理路径只做配置要求的时间改写，私有参数原样转发。启用 <code>catchup_fallback</code> 后导出的 <code>/iptv.m3u</code> 只对单播源重新生成 <code>catchup="default"</code> 与 <code>catchup-source</code>——把 <code>catchup-source</code> 的 origin 换成引擎自己，路径、占位符与运营商 query 原样保留；组播源与原本没带回看信息的频道不会被猜测。控制台频道列表里的「回看」徽章与导出同源，能亮不代表源站一定可播。</p>
+          <div class="callout callout--amber">
+            <svg class="icon" aria-hidden="true"><use href="./assets/icons.svg#i-shield"></use></svg>
+            <div><b>先确认上游支持回看，再谈参数。</b><p>引擎不提供节目存储。运营商没有为你的线路开时移、或者回看 URL 已经过期，改 <code>seek_name</code> 并不能凭空产生回看。正确的顺序是：先用运营商原厂机顶盒/原始回看 URL 验证可用，再把参数名抄到 <code>[timeshift]</code>，最后才考虑是否打开 <code>catchup_fallback</code>。</p></div>
+          </div>
+        </section>
+
+        <section class="guide-section" id="failover">
+          <h2>[failover] 切源冷却、熔断与无数据看门狗</h2>
+          <p><span class="state state--ok">已接线</span> 这一节全部与“播放源不行了怎么办”有关：<code>[failover]</code> 管手动/自动切源的防抖与熔断，以及自动切源可以切到哪些角色；<code>[failover.watchdog]</code> 才是正在使用的<strong>无数据自动切源</strong>参数。两者里各有一个 <code>switch_cooldown_ms</code>，不是同一个键。</p>
+          <div class="table-wrap">
+            <table class="capability-table config-table">
+              <thead><tr><th>键</th><th>示例 / 内置默认</th><th>说明</th><th>接线与生效时机</th></tr></thead>
+              <tbody>
+                <tr><td><code>watchdog_interval_ms</code></td><td>示例与内置默认均为 <code>500</code></td><td><strong>旧键，已弃用。</strong>只被从未启动的旧 <code>FailoverOrchestrator::start_watchdog</code> 读取，不要用它调整无数据检测频率，也不要以为改小就能更快自动切源。实际参数见 <code>[failover.watchdog]</code>。</td><td><span class="state state--muted">已弃用</span> 当前看门狗不依赖它。但它在结构里没有默认值：写了 <code>[failover]</code> 就必须带这一行（可照抄示例 500），否则启动缺字段。</td></tr>
+                <tr><td><code>switch_cooldown_ms</code></td><td>示例与内置默认均为 <code>200</code></td><td>切源冷却（防抖/熔断路径，经 <code>FailoverOrchestrator</code> 生效）：手动或自动切源后短时间内不重复触发切换。与子节里 30000 ms 的同名键用途不同，注意区分。</td><td><span class="state state--ok">已接线</span> 手改文件重启生效；控制台/运行时接口可即时调整本进程（范围 100–3600000 ms），不持久化，重启回退配置。</td></tr>
+                <tr><td><code>circuit_breaker_max_failures</code></td><td>示例与内置默认均为 <code>3</code></td><td>熔断阈值：连续失败达到该次数后触发熔断，暂时不再尝试切到该源。</td><td><span class="state state--ok">已接线</span> 同 <code>switch_cooldown_ms</code>；运行时范围 1–100。写了 <code>[failover]</code> 就必须给出。</td></tr>
+                <tr><td><code>circuit_breaker_cooldown_secs</code></td><td>示例与内置默认均为 <code>300</code></td><td>熔断冷却前时长，单位秒；冷却期过后才允许再次尝试。调太小会在坏源上反复抖动。</td><td><span class="state state--ok">已接线</span> 重启生效；控制台/运行时接口可即时调整本进程（范围 1–86400 s），不持久化。写了 <code>[failover]</code> 就必须给出。</td></tr>
+                <tr><td><code>allow_supplement_failover</code></td><td>示例与内置默认均为 <code>false</code></td><td>是否允许无数据看门狗自动切到 <code>supplement</code>（补全/备用）源。默认不开：官方源失败时不会自动退到补全源。</td><td><span class="state state--ok">已接线</span> 重启生效；可在控制台运行时即时修改，不持久化。可省略，默认 <code>false</code>。</td></tr>
+                <tr><td><code>allow_cross_operator_failover</code></td><td>示例与内置默认均为 <code>false</code></td><td>是否允许自动切到跨接口/跨运营商的官方源。默认只允许从官方源切到<strong>同一接口、同一 owner</strong> 的另一个官方源（空 owner 不算同源）；设为 <code>true</code> 才放开。恢复回官方源始终允许。这些限制只约束无数据看门狗的自动切源，<strong>手动切源始终可以选择任意可用源</strong>；候选顺序按角色 official → supplement → manual，再按原顺序。</td><td><span class="state state--ok">已接线</span> 重启生效；可在控制台运行时即时修改，不持久化。可省略，默认 <code>false</code>。</td></tr>
+              </tbody>
+            </table>
+          </div>
+
+          <h3>[failover.watchdog]：实际生效的无数据自动切源参数</h3>
+          <p>该子表由服务端 no-data watchdog（<code>web_api/auto_failover.rs</code>）读取，只对<strong>正在播放</strong>的源生效：连续若干轮没有数据增长就判定为 no-data，并按策略切到候选源。候选源前后位置决定备选顺序，例如源列表里组播在前、单播在后时，组播断流可切到单播，反之亦然。</p>
+          <div class="table-wrap">
+            <table class="capability-table config-table">
+              <thead><tr><th>键</th><th>示例 / 内置默认</th><th>说明</th><th>接线与生效时机</th></tr></thead>
+              <tbody>
+                <tr><td><code>[failover.watchdog].poll_interval_ms</code></td><td>示例与内置默认均为 <code>2000</code></td><td>看门狗轮询注册表的间隔，毫秒。它决定“多久看一次有没有数据增长”，不是检测到断流的总时长。</td><td><span class="state state--ok">已接线</span> 手改重启生效；控制台运行时窗口可调（最小 100 ms），进程内即时、不持久化。子表只要出现，三个键都必须写出。</td></tr>
+                <tr><td><code>[failover.watchdog].no_data_polls</code></td><td>示例与内置默认均为 <code>3</code></td><td>连续多少轮无增长就判定 no-data。与轮询间隔相乘约等于发现时间：默认 3 × 2 s ≈ 6 秒。调小更快切、但更容易把短暂停顿误判为断流。</td><td><span class="state state--ok">已接线</span> 重启生效；控制台运行时范围 1–100，即时生效不持久化。</td></tr>
+                <tr><td><code>[failover.watchdog].switch_cooldown_ms</code></td><td>示例与内置默认均为 <code>30000</code></td><td>同一频道两次自动切源之间的最小间隔，防止在几个都不稳定的源之间来回跳。与顶层 <code>[failover].switch_cooldown_ms</code>（200 ms）不是同一个参数。</td><td><span class="state state--ok">已接线</span> 重启生效；控制台运行时最小 1000 ms，即时生效不持久化。</td></tr>
+              </tbody>
+            </table>
+          </div>
+          <pre class="snippet"><code><span class="comment"># 想用默认值可整节省略；若要写 [failover]，请把必填键带全</span>
+[failover]
+watchdog_interval_ms = 500          <span class="comment"># 旧键/已弃用；因无默认值仍需照抄</span>
+switch_cooldown_ms = 200            <span class="comment"># 切源防抖（与子节同名键不同）</span>
+circuit_breaker_max_failures = 3
+circuit_breaker_cooldown_secs = 300
+allow_supplement_failover = false
+allow_cross_operator_failover = false
+
+[failover.watchdog]                  <span class="comment"># 服务端无数据看门狗实际读取的参数</span>
+poll_interval_ms = 2000             <span class="comment"># 每 2 秒检查一次</span>
+no_data_polls = 3                   <span class="comment"># 连续 3 次无增长 ≈ 6 秒判定 no-data</span>
+switch_cooldown_ms = 30000          <span class="comment"># 同频道自动切源至少间隔 30 秒</span></code></pre>
+          <div class="callout callout--aqua">
+            <svg class="icon" aria-hidden="true"><use href="./assets/icons.svg#i-broadcast"></use></svg>
+            <div><b>控制台里的即时调整，重启就还原。</b><p>在控制台修改看门狗/熔断并在运行时接口保存，会立刻影响本进程的切源判定，但不会写进 <code>config.toml</code>；重启后回到文件里的值。想长期保留，请把最终值写进文件并重启。反过来，手改文件不会即时生效。</p></div>
+          </div>
+        </section>
+
+        <section class="guide-section" id="database">
+          <h2>[database] SQLite 存储与损坏恢复</h2>
+          <p><span class="state state--ok">已接线</span> 频道源、导入分组、EPG 缓存、控制台覆盖设置等都存在这个 SQLite 数据库里。它是运行数据，不是你手改的配置；这里只决定引擎如何打开它。</p>
+          <div class="table-wrap">
+            <table class="capability-table config-table">
+              <thead><tr><th>键</th><th>示例 / 内置默认</th><th>说明</th><th>接线与生效时机</th></tr></thead>
+              <tbody>
+                <tr><td><code>backend</code></td><td>示例 <code>"sqlite"</code></td><td>数据库后端。<strong>唯一合法值是 <code>"sqlite"</code></strong>（大小写不敏感）。写 <code>"postgres"</code>、<code>"mysql"</code> 或其他值会在启动校验时报 <code>unsupported database backend: … (only 'sqlite' is supported)</code> 并退出，不会自动降级到 SQLite。</td><td><span class="state state--ok">已接线</span> 启动时校验；修改需重启。写了 <code>[database]</code> 就必须给出。</td></tr>
+                <tr><td><code>path</code></td><td>示例 <code>"/var/lib/omniiptv/omniiptv.db"</code></td><td>数据库文件路径。安装包中这个路径实际指向 overlay 下的持久目录（<code>/overlay/omniiptv/lib</code>），避免重启丢数据；自行部署时请确保所在分区可写且能承受频繁写入。</td><td><span class="state state--ok">已接线</span> 重启生效。写了 <code>[database]</code> 就必须给出。</td></tr>
+                <tr><td><code>max_connections</code></td><td>示例 <code>10</code></td><td>应用侧连接池上限。嵌入式设备不必刻意调大。</td><td><span class="state state--ok">已接线</span> 重启生效。写了 <code>[database]</code> 就必须给出。</td></tr>
+                <tr><td><code>journal_mode</code></td><td>示例 <code>"wal"</code>；内置默认 <code>"wal"</code></td><td>SQLite 日志模式，可选 <code>wal</code>、<code>truncate</code>、<code>delete</code>、<code>persist</code>、<code>memory</code>、<code>off</code>；非法值在启动校验中报错，不会静默回落到 WAL。<strong>闪存设备选 <code>truncate</code>，普通磁盘可用 <code>wal</code></strong>：WAL 依赖 <code>-shm</code> 共享内存文件，而 JFFS2 / 部分 overlay 闪存（OpenWrt 的 <code>/root</code>、<code>/var/lib</code> 常落在这里）对 mmap 共享内存支持不完整，是已知的数据库损坏诱因。</td><td><span class="state state--ok">已接线</span> 重启生效。可省略，默认 <code>"wal"</code>。</td></tr>
+                <tr><td><code>synchronous</code></td><td>示例 <code>"normal"</code>；内置默认 <code>"normal"</code></td><td>SQLite 同步级别，可选 <code>normal</code>、<code>full</code>、<code>extra</code>、<code>off</code>；非法值启动报错。闪存设备若担心掉电或写中断，可用 <code>"full"</code>：每次提交做更多 fsync，掉电时更稳但写入更慢；<code>"off"</code> 对长期运行的网关绝不合适。</td><td><span class="state state--ok">已接线</span> 重启生效。可省略，默认 <code>"normal"</code>。</td></tr>
+              </tbody>
+            </table>
+          </div>
+
+          <h3>闪存路由器推荐写法</h3>
+          <pre class="snippet"><code><span class="comment"># OpenWrt / overlay / JFFS2 / NAND 闪存：用 rollback journal，不用 WAL 共享内存</span>
+[database]
+backend = "sqlite"
+path = "/var/lib/omniiptv/omniiptv.db"
+max_connections = 10
+journal_mode = "truncate"          <span class="comment"># 每次提交多一次 fsync，但避开 -shm mmap 的损坏风险</span>
+synchronous = "full"               <span class="comment"># 怕掉电/写中断时更稳；普通 x86 磁盘可保留 normal</span></code></pre>
+          <p>普通 x86 盒子、SSD 或 ext4 数据盘保留示例的 <code>journal_mode = "wal"</code>、<code>synchronous = "normal"</code> 即可。若日志里出现 <code>database disk image is malformed</code>（SQLite 的 <code>SQLITE_CORRUPT</code>，错误码 11），先改为闪存友好的组合，再按下面的流程修复。</p>
+
+          <h3>数据库损坏：用 <code>--db-repair</code> 恢复</h3>
+          <ol>
+            <li><strong>先停引擎</strong>：<code>/etc/init.d/omniiptv-engine stop</code>，避免写入中的文件被同时复制。</li>
+            <li><strong>执行修复</strong>：<code>omniiptv-engine --config /etc/omniiptv/config.toml --db-repair</code>。它使用配置里的 <code>[database].path</code>，在打开数据库前尝试抢救损坏文件。</li>
+            <li><strong>看日志确认结果</strong>：引擎不会覆盖掉原件。损坏文件被改名为同目录的 <code>&lt;原文件名&gt;.corrupt-&lt;时间戳&gt;</code> 保留下来；能从可读页里抢救出的数据通过 <code>VACUUM INTO</code> 写入一个全新的数据库，然后继续正常启动。若损坏得连可读页都没有，则新建一个空库并继续启动，此时频道源、导入分组、EPG 等需要重新导入或重抓，控制台里保存在数据库的覆盖设置也会回到默认。</li>
+            <li><strong>可选：进一步用 sqlite3 抢救</strong>：引擎的恢复只读取可读页；若还想要更多数据，可在保留的 <code>.corrupt-…</code> 备份上用 SQLite 官方的 <code>.recover</code> 导出后导入新库：<code>sqlite3 &lt;path&gt;.corrupt-… .recover | sqlite3 fixed.db</code>。</li>
+          </ol>
+          <div class="callout callout--rose">
+            <svg class="icon" aria-hidden="true"><use href="./assets/icons.svg#i-shield"></use></svg>
+            <div><b>预防比抢救省事。</b><p>在闪存上把 <code>journal_mode</code> 改为 <code>truncate</code>、<code>synchronous</code> 提高到 <code>full</code>；升级、改配置前先留一份配置备份；数据库则在停引擎后再复制文件，不要直接拷贝正在运行中的 SQLite 主文件当作热备份。<code>--db-repair</code> 只修复数据库文件，不会重建你的运营商账号权限或上游直播源。</p></div>
+          </div>
+        </section>
+
+        <section class="guide-section" id="epg">
+          <h2>[epg] 电子节目单：开关、调度、窗口与匹配</h2>
+          <p><span class="state state--partial">部分接线</span> EPG 默认是关闭的（<code>enabled = false</code>）。打开后，抓取调度、<code>/epg.xml[.gz]</code> 的未来与过去导出窗口、<code>epg_cache</code> 清理都已接线；但节目单与频道的模糊关联、FTS5 检索仍未接入抓取链路，这一点必须说清楚。另外，EPG 与台标有一个<strong>持久化的控制台覆盖层</strong>：一旦在控制台「设置 → EPG / 台标」保存过，重启后数据库里的值仍优先于本文件的 <code>[epg]</code> / <code>[epg.logo]</code>。</p>
+          <div class="table-wrap">
+            <table class="capability-table config-table">
+              <thead><tr><th>键</th><th>示例 / 内置默认</th><th>说明</th><th>接线与生效时机</th></tr></thead>
+              <tbody>
+                <tr><td><code>enabled</code></td><td>示例与内置默认均为 <code>false</code></td><td>EPG 本地化总开关。关闭时抓取任务不运行，EPG 相关新接口返回空态/404 类响应；即使库表已存在也不抓。看不到 EPG 时先看这里，而不是先怪上游。</td><td><span class="state state--ok">已接线</span> 作为抓取调度与运行期门控；可在控制台即时开关并持久化到覆盖层。手改文件需重启，且若已有覆盖层会被盖住。不写默认 <code>false</code>。</td></tr>
+                <tr><td><code>fetch_hour</code></td><td>示例 <code>4</code>；内置默认 <code>4</code></td><td>每日自动抓取的小时，使用<strong>引擎所在主机的本地时间</strong>，取值 0–23。示例 4 表示凌晨 04:00 左右那一轮。它只是调度时刻，不决定抓几天。</td><td><span class="state state--ok">已接线</span> 供调度器使用；文件值只生成单条时刻 <code>["HH:MM"]</code>（4 → <code>"04:00"</code>）。控制台可改为多个时刻（去重排序）并持久化。手改需重启。</td></tr>
+                <tr><td><code>prefetch_days</code></td><td>示例 <code>3</code>；内置默认 <code>3</code>；范围 0–30</td><td><code>/epg.xml</code> 与 <code>/epg.xml.gz</code> 的<strong>未来</strong>导出窗口：从今天起向后取多少天节目。设 0 表示未来窗口收紧到当天边界（不是关闭 EPG）。控制台运行期校验范围为 0–30。</td><td><span class="state state--ok">已接线</span> 影响导出给播放器的未来节目范围；控制台可即时修改并持久化。手改需重启。旧示例注释“仅解析”已过时。</td></tr>
+                <tr><td><code>past_days</code></td><td>示例 <code>7</code>；内置默认 <code>7</code>；范围 7–180</td><td><code>/epg.xml</code> 的<strong>过去</strong>导出窗口：向前包含多少天的节目。播放器靠这部分列出回看/时移节目，所以它有下限 7，不建议也不能低于 7。它必须与 <code>retention_days</code> 配合。</td><td><span class="state state--ok">已接线</span> 影响导出给播放器的过去窗口；控制台可改并持久化。手改需重启。</td></tr>
+                <tr><td><code>retention_days</code></td><td>示例 <code>10</code>；内置默认 <code>10</code>；范围 1–365</td><td><code>epg_cache</code> 的保留/清理窗口：缓存里的节目在多久之后可被清理任务删除。它必须<strong>严格大于</strong> <code>past_days</code>，否则你告诉播放器有过去 7 天的节目可看，缓存却已经把其中部分清掉了。</td><td><span class="state state--ok">已接线</span> 供缓存清理任务使用；控制台可改并持久化。手改需重启。旧示例注释“仅解析”已过时。</td></tr>
+                <tr><td><code>max_levenshtein_distance</code></td><td>示例 <code>5</code></td><td>EPG 名称匹配的最大编辑距离。它确实会被读入 <code>EpgMatcher</code> 的配置并显示，但<strong>实时频道与节目的关联仍然只做名称归一化后的精确匹配</strong>；带编辑距离容忍的模糊匹配（<code>match_channel</code>，包括 FTS5 的旧调用链）没有接入抓取/关联流程，<code>/api/epg/match</code> 也只返回名称归一化结果。XMLTV 的 <code>display-name</code>/<code>tvg-id</code> 关联（<code>epg_aliases auto</code>）已接线。</td><td><span class="state state--partial">部分接线</span> 进入匹配器设置与展示；调大它不会让“相似但不完全相同”的频道自动匹配上节目。运行时范围 0–20。手改需重启。</td></tr>
+                <tr><td><code>fts5_tokenizer</code></td><td>示例 <code>"trigram"</code>；注释 for Chinese: trigram, english, unicode61</td><td>FTS5 分词器设置项。<strong>目前它只决定 <code>enable_fts5</code> 是否开启：值为 <code>"off"</code>（大小写不敏感）时关闭 FTS5，其它任何值都视为开启。</strong>分词器名字本身没有用于 CREATE 虚表，写 <code>english</code> 并不会把索引切成英文分词；FTS5 搜索也没有接入抓取调用链，所以不要期待改它就能改善中文检索。</td><td><span class="state state--partial">部分接线</span> 仅决定 FTS5 开关；要关闭填 <code>"off"</code>。控制台运行期可选 trigram / porter / unicode61 / off。手改需重启。</td></tr>
+              </tbody>
+            </table>
+          </div>
+
+          <h3>写在控制台运行时、<strong>不是</strong> <code>config.toml</code> 键的 EPG 字段</h3>
+          <div class="table-wrap">
+            <table class="capability-table config-table">
+              <thead><tr><th>字段</th><th>默认 / 范围</th><th>说明与接线</th></tr></thead>
+              <tbody>
+                <tr><td><code>fetch_times</code>（运行期）</td><td>由 <code>fetch_hour</code> 派生的单条 <code>["HH:MM"]</code>；控制台可设多条</td><td>控制台保存后替代 <code>fetch_hour</code> 成为调度器实际读取的时刻表（去重排序）。<strong>不要试图在 <code>config.toml</code> 里写 <code>fetch_times</code></strong>，它不是文件键，写了也只会被当作未知键忽略。</td></tr>
+                <tr><td><code>failure_cooldown_min</code>（运行期）</td><td>默认 <code>5</code>；范围 1–120（分钟）</td><td>连续自动抓取轮次之间，失败后的冷却时间，只可在控制台「设置 → EPG / 台标」里修改并随覆盖层持久化；<strong>手动针对单个源的抓取请求不受此冷却限制</strong>。它不是 <code>config.toml</code> 的 <code>[epg]</code> 键，不用在示例文件里找。</td></tr>
+              </tbody>
+            </table>
+          </div>
+
+          <h3>窗口约束与推荐写法</h3>
+          <pre class="snippet"><code><span class="comment"># EPG 默认关闭；要启用改 enabled = true</span>
+[epg]
+enabled = true
+max_levenshtein_distance = 5        <span class="comment"># 进入 matcher 配置/显示；实时关联仍为归一化精确匹配</span>
+fts5_tokenizer = "trigram"          <span class="comment"># 仅决定 FTS5 开关；"off" 为关闭</span>
+
+fetch_hour = 4                      <span class="comment"># 每日抓取小时（引擎本地时间，0–23；调度用，已接线）</span>
+prefetch_days = 3                   <span class="comment"># /epg.xml[.gz] 未来导出窗口（天，0–30；已接线）</span>
+past_days = 7                       <span class="comment"># /epg.xml 过去导出窗口（天，7–180；已接线）</span>
+retention_days = 10                 <span class="comment"># epg_cache 清理窗口（天，1–365；已接线，必须严格大于 past_days）</span></code></pre>
+          <div class="table-wrap">
+            <table class="capability-table config-table">
+              <thead><tr><th>配置组合</th><th>是否合法</th><th>原因</th></tr></thead>
+              <tbody>
+                <tr><td><code>past_days = 7</code>、<code>retention_days = 10</code></td><td><span class="state state--ok">合法</span></td><td>缓存保留 10 天，足以覆盖导出过去 7 天。</td></tr>
+                <tr><td><code>past_days = 7</code>、<code>retention_days = 7</code></td><td><span class="state state--muted">非法</span></td><td>校验要求 <code>retention_days</code> 必须<strong>大于</strong> <code>past_days</code>，相等也不行；错误信息：<code>epg.retention_days must be greater than epg.past_days (the past window must still exist in epg_cache)</code>。</td></tr>
+                <tr><td><code>past_days = 3</code>、<code>retention_days = 10</code></td><td><span class="state state--muted">非法</span></td><td><code>past_days</code> 下限为 7，运行期校验会拒绝。</td></tr>
+                <tr><td><code>prefetch_days = 31</code> 或 <code>retention_days = 400</code></td><td><span class="state state--muted">非法</span></td><td>分别超出 0–30 与 1–365 的范围。</td></tr>
+              </tbody>
+            </table>
+          </div>
+
+          <h3>控制台覆盖层与排查顺序</h3>
+          <p>EPG 的运行配置是一整个对象：控制台保存时把 <code>enabled</code>、多个抓取时刻、四个窗口（<code>prefetch_days</code> / <code>past_days</code> / <code>retention_days</code> 及匹配器参数）、<code>failure_cooldown_min</code>、<code>fts5_tokenizer</code> 与整个 <code>logo</code> 子对象一起持久化到 SQLite 的 <code>settings.epg_cfg</code>。此后重启引擎，运行时仍优先读取这行记录；没有这行记录时才用 <code>config.toml</code> 的 <code>[epg]</code> / <code>[epg.logo]</code> 作为种子。因此：<strong>如果你在控制台动过 EPG/台标，再去改 <code>config.toml</code> 的 <code>[epg]</code> 并重启，通常看不到变化</strong>——请回到控制台修改，或确认覆盖层已被重置。控制台保存的 EPG 配置即时生效：关闭 <code>enabled</code> 会取消正在进行的抓取轮次；调度器常驻，会结合实际时刻重新计算下一次触发。</p>
+
+          <h3>EPG 与 FTS5 的边界</h3>
+          <ul>
+            <li><strong>节目单能抓能导出，不等于模糊匹配能用。</strong>频道关联以规范化名称精确匹配为准；<code>max_levenshtein_distance</code> 与 FTS5 相关的实时关联旧链路未接入抓取。发现某个频道没有 EPG，优先检查 XMLTV 里的 <code>display-name</code>/<code>tvg-id</code> 与频道名是否规范化后完全一致，或在控制台维护频道别名，而不是猛调编辑距离。</li>
+            <li><strong>调度按引擎本地时间。</strong>如果主机时区不对（例如 OpenWrt 未设置时区导致本地时间不是你的期望），<code>fetch_hour = 4</code> 会在你意想不到的时刻跑；部署指南里配置系统时区是前提。</li>
+            <li><strong>缓存容量与清理。</strong>控制台 EPG 页面/接口提供缓存容量查询、清理与 vacuum 能力，属于运维动作；<code>retention_days</code> 是自动清理的窗口，不是立即清空。</li>
+            <li><strong>关闭 EPG 不影响台标开关，反过来的关系见下一节：</strong>台标子表有自己独立的 <code>enabled</code>。</li>
+          </ul>
+        </section>
+
+        <section class="guide-section" id="epg-logo">
+          <h2>[epg.logo] 频道台标：本地托管与仅用上游 URL</h2>
+          <p><span class="state state--ok">已接线</span> 台标本机化在 <strong><code>logo.enabled = true</code> 且 <code>mode = "local"</code></strong> 时工作：按频道台标地址下载到本地数据目录，并通过 <code>/logos/*</code> 自托管，导出清单里也使用本地地址。它的 <code>enabled</code> <strong>与 <code>[epg].enabled</code> 相互独立</strong>——控制台「设置 → EPG / 台标」里它们是两个开关；关闭台标只会影响台标下载与托管，不会停掉 EPG 节目单，也不会让节目单里的台标信息消失到影响收看。</p>
+          <div class="table-wrap">
+            <table class="capability-table config-table">
+              <thead><tr><th>键</th><th>示例 / 内置默认</th><th>说明</th><th>接线与生效时机</th></tr></thead>
+              <tbody>
+                <tr><td><code>enabled</code></td><td>示例与内置默认均为 <code>true</code></td><td>台标下载/本地托管的总开关。关闭后停止下载与迁移，<code>/logos</code> 不再提供自托管台标，播放列表回退到注册表里的上游台标 URL；EPG 节目单不受影响。</td><td><span class="state state--ok">已接线</span> 控制台可即时开关并持久化到 <code>epg_cfg</code> 覆盖层；手改文件需重启且可能被覆盖层压住。不写默认 <code>true</code>。</td></tr>
+                <tr><td><code>mode</code></td><td>示例与内置默认均为 <code>"local"</code></td><td><code>"local"</code>：本地模式——下载台标、落盘、本地托管。示例中注释掉的 <code>"url"</code>：合规开关，只用上游 URL，不下载、不落盘，<code>/logos</code> 与下载队列停用；适合不允许缓存第三方台标或存储极小的场景。</td><td><span class="state state--ok">已接线</span> 控制台可改并持久化；手改需重启。不写默认 <code>"local"</code>。</td></tr>
+                <tr><td><code>dir</code></td><td>示例与内置默认均为 <code>"/var/lib/omniiptv/logos"</code></td><td>台标本地存储目录。属于数据目录，安装包会映射到 overlay 持久区，不要指向 NAND 上频繁写入的小分区；改目录前确认磁盘余量。</td><td><span class="state state--ok">已接线</span> 控制台可改并持久化；手改需重启。不写取默认。</td></tr>
+                <tr><td><code>batch_concurrency</code></td><td>示例与内置默认均为 <code>4</code>；范围 1–32</td><td>批量下载台标的并发数。上游限速或设备弱时可调低；太低会拖慢首次下载。</td><td><span class="state state--ok">已接线</span> 控制台运行期校验 1–32，可改并持久化；手改需重启。不写默认 <code>4</code>。</td></tr>
+                <tr><td><code>request_timeout_ms</code></td><td>示例与内置默认均为 <code>8000</code>；范围 1000–120000</td><td>单个台标 HTTP 请求超时，毫秒。</td><td><span class="state state--ok">已接线</span> 控制台运行期校验 1000–120000；手改需重启。不写默认 <code>8000</code>。</td></tr>
+                <tr><td><code>retry_times</code></td><td>示例与内置默认均为 <code>2</code>；范围 0–10</td><td>单个台标请求失败后的重试次数（不含首次尝试）。</td><td><span class="state state--ok">已接线</span> 控制台运行期校验 0–10；手改需重启。不写默认 <code>2</code>。</td></tr>
+                <tr><td><code>max_bytes</code></td><td>示例与内置默认均为 <code>262144</code>；即 256 KiB；范围 1024–64 MiB</td><td>单个台标文件大小上限，字节。超过上限的响应不会当作台标保存，避免异常大文件写满磁盘；正常台标远小于 256 KiB，一般不需要调大。</td><td><span class="state state--ok">已接线</span> 下载/接收时执行上限；控制台运行期校验 1024–67108864；手改需重启。不写默认 <code>262144</code>。</td></tr>
+              </tbody>
+            </table>
+          </div>
+          <pre class="snippet"><code><span class="comment"># 推荐：本地托管台标（需要可写的持久数据目录）</span>
+[epg.logo]
+enabled = true
+mode = "local"
+dir = "/var/lib/omniiptv/logos"
+batch_concurrency = 4
+request_timeout_ms = 8000
+retry_times = 2
+max_bytes = 262144                  <span class="comment"># 单文件上限 256 KiB</span>
+
+<span class="comment"># 合规/极小存储场景：只用上游 URL，不下载、不落盘，/logos 与下载队列停用</span>
+<span class="comment"># mode = "url"</span></code></pre>
+          <p>这一节是 <code>[epg]</code> 的子表，但仍写在文件靠后的 <code>[epg.logo]</code> 表头下（不是行内的点号键）。只要出现了该子表就可以只写想改的字段，其余取默认；不想启用台标又暂时不想删配置，可先 <code>enabled = false</code> 或 <code>mode = "url"</code>。若 EPG 总开关关闭而台标仍启用，台标流程由其自身开关与 <code>mode</code> 决定，两者不互相代替。控制台保存的是整个 EPG/台标对象，对本节的修改同样会被覆盖层持久化并压过文件。</p>
+        </section>
+
+        <section class="guide-section" id="snapshot">
+          <h2>[snapshot] 视频快照：外部 ffmpeg 与固定色彩归一</h2>
+          <p><span class="state state--ok">已接线</span> 视频快照默认关闭（<code>enabled = false</code>）。开启后，播放器向<strong>同一个播放地址</strong>发附带请求头的请求，引擎抓一帧交给外部 <code>ffmpeg</code> 解码，返回 JPEG 预览图；任何一步失败（没有 ffmpeg、超时、并发占满、源不出帧）都会回落到正常的播放流，不会让原本能看的频道打不开。快照依赖外部可执行文件，引擎本身不内置解码器。</p>
+          <div class="table-wrap">
+            <table class="capability-table config-table">
+              <thead><tr><th>键</th><th>示例 / 内置默认</th><th>说明</th><th>接线与生效时机</th></tr></thead>
+              <tbody>
+                <tr><td><code>enabled</code></td><td>示例与内置默认均为 <code>false</code></td><td>视频快照总开关。关闭后带快照请求头的请求不会出图，直接按普通播放处理。</td><td><span class="state state--ok">已接线</span> 控制台「设置 → 视频快照」保存后即时生效；文件手改需重启。不写默认 <code>false</code>。</td></tr>
+                <tr><td><code>ffmpeg_path</code></td><td>示例 <code>"ffmpeg"</code>（在 PATH 中查找）</td><td>外部 ffmpeg 可执行文件路径。OpenWrt 官方源的 ffmpeg 包常被裁剪掉 h264/hevc 解码，需要指向自带的静态版 ffmpeg，或带硬件解码支持的版本；也可以写绝对路径。</td><td><span class="state state--ok">已接线</span> 控制台保存即时生效；文件手改需重启。不写默认 <code>"ffmpeg"</code>。</td></tr>
+                <tr><td><code>ffmpeg_args</code></td><td>示例 <code>"-hwaccel none"</code></td><td>给 ffmpeg 的<strong>用户附加参数</strong>，按空白拆成 argv 后插入 <code>-i</code> 之前的输入/全局参数位置，因此只适合放 <code>-hwaccel none</code>、<code>-hwaccel vaapi</code>、<code>-hwaccel qsv</code>、<code>-hwaccel auto</code>、<code>-hwaccel v4l2m2m</code> 这类选项。设备不支持硬解就保持 <code>-hwaccel none</code>。<strong>不要在这里写 <code>-vf</code> 或 <code>-filter_complex</code>，也不要在 <code>[snapshot]</code> 其他位置另写滤镜</strong>：引擎已经固定追加色彩归一滤镜，重复/冲突会出问题，详见下文。</td><td><span class="state state--ok">已接线</span> 控制台保存即时生效；文件手改需重启。不写默认 <code>"-hwaccel none"</code>。</td></tr>
+                <tr><td><code>timeout_ms</code></td><td>示例与内置默认均为 <code>3500</code>；运行期 200–30000</td><td>单张快照的总时间预算（毫秒），包含找源与解码；一次请求里依次尝试活跃频道、FCC、组播三种来源时<strong>共享同一个预算</strong>。到点会杀掉 ffmpeg 并回落播放流。低性能设备给太短会一直回落，给太长会让取快照的请求等很久。</td><td><span class="state state--ok">已接线</span> 控制台保存即时生效；文件手改需重启。不写默认 <code>3500</code>。</td></tr>
+                <tr><td><code>cache_ttl_ms</code></td><td>示例与内置默认均为 <code>30000</code>；<code>0</code> = 不缓存</td><td>成功快照的结果缓存有效期（毫秒）。失败另走约 5 秒的短负缓存，避免对坏源疯狂重试；过期后采用 stale-while-revalidate：先返回旧图、后台刷新，旧图至少保留约 10 分钟，因此离开频道再回来或频道列表翻第二遍通常秒出。上限被夹到 600000 ms。</td><td><span class="state state--ok">已接线</span> 控制台保存即时生效；文件手改需重启。不写默认 <code>30000</code>。</td></tr>
+                <tr><td><code>max_concurrent</code></td><td>示例与内置默认均为 <code>6</code>；运行期 1–16</td><td>同时运行的最多 ffmpeg 解码进程数。频道列表/换台预览会同时要很多张图，建议别低于 4：并发占满后排队的请求拿不到预算就回落为媒体流，播放器侧表现为缩略图一直加载不出来。低功耗设备也别盲目调大，每个解码都要 CPU/内存。</td><td><span class="state state--ok">已接线</span> 控制台保存即时生效；文件手改需重启。不写默认 <code>6</code>。</td></tr>
+                <tr><td><code>max_width</code></td><td>示例与内置默认均为 <code>0</code>（原分辨率）；上限 4096</td><td>输出缩略图的缩放宽度，<code>0</code> 表示不缩放、保持源分辨率。缩略图建议设 <code>480</code> 左右：越小，解码后的缩放与 JPEG 编码越快、图也越小。设为大于 0 时固定滤镜链末尾才会追加 <code>scale=&lt;max_width&gt;:-2</code>（保持宽高比、高度取偶数）。</td><td><span class="state state--ok">已接线</span> 控制台保存即时生效；文件手改需重启。不写默认 <code>0</code>。</td></tr>
+                <tr><td><code>prefer</code></td><td>示例与内置默认均为 <code>"auto"</code></td><td>优先从哪里取快照来源。<code>"auto"</code>：正在播放该频道的活跃会话直接复用（零额外上行、最快）→ 其次运营商 FCC 单播突发（从 I 帧起，约 0.3 秒）→ 都没有才 join 组播等下一个 I 帧（通常 ≤1 秒）。<code>"channel"</code>：只复用活跃频道，不另取源。<code>"fcc"</code>：只用运营商 FCC 单播。“FCC”这里指已接线的电信制式单播快刷，不是未接线的华为制式 FCC。</td><td><span class="state state--ok">已接线</span> 控制台保存即时生效；文件手改需重启。不写默认 <code>"auto"</code>。</td></tr>
+                <tr><td><code>gop_cache_kb</code></td><td>示例与内置默认均为 <code>2048</code>；<code>0</code> = 关闭，上限 <code>65536</code>（64 MiB）</td><td>每个活跃频道的 I 帧（关键帧）缓存预算，单位 KiB。缓存关键帧后，活跃频道再要快照能更快出图；设 <code>0</code> 关闭缓存，回退为等下一个 IDR 帧。内存紧张的设备可调小。</td><td><span class="state state--ok">已接线</span> 控制台保存即时生效，<strong>但仅 <code>gop_cache_kb</code> 对已存在的频道需要重启后才生效</strong>（新建频道不受影响）；文件手改需重启。不写默认 <code>2048</code>。</td></tr>
+              </tbody>
+            </table>
+          </div>
+
+          <h3>引擎固定追加的滤镜：为什么不能再写 <code>-vf</code></h3>
+          <p>最终拼给 ffmpeg 的参数里，你的 <code>ffmpeg_args</code> 先放在 <code>-i</code> 之前；引擎在输入之后<strong>固定追加</strong>一项输出滤镜 <code>-vf</code>，值为：</p>
+          <pre class="snippet"><code>setparams=color_primaries=bt709:color_trc=bt709:colorspace=bt709
+<span class="comment"># max_width &gt; 0 时在同一滤镜链末尾再接 scale（整体等价于）：</span>
+setparams=color_primaries=bt709:color_trc=bt709:colorspace=bt709,scale=&lt;max_width&gt;:-2</code></pre>
+          <p>引擎实际调用 ffmpeg 的形态大致是：<code>-hide_banner -loglevel error -f mpegts -fflags +nobuffer -flags low_delay -probesize 262144 -analyzeduration 1000000 -i pipe:0 -map 0:v:0 -frames:v 1</code>（以及你提供的、位于 <code>-i</code> 之前的全局参数），然后是指向 MJPEG 输出的参数与上述固定 <code>-vf</code> 链。也就是说，<strong><code>ffmpeg_args</code> 不是你接管 ffmpeg 输出参数的入口</strong>，只应放输入侧或全局选项。</p>
+          <h3>原理：10-bit HDR 帧为何转不成 JPEG</h3>
+          <p>部分 4K 10-bit HDR 源的视频帧是 <code>p010le</code>（10-bit 平面 YUV），色彩标记为 BT.2020（<code>bt2020nc</code> / <code>bt2020</code>），并且 VUI 的 <code>transfer_characteristics</code> 是保留值。FFmpeg 7.x / 8.x 的 swscale 在做该色彩空间到普通 8-bit YUV 的转换时，会因这个不合法的“保留传输特性”而拒绝转换；而 JPEG 输出需要转成 <code>yuv420p</code>，于是 ffmpeg 报错退出，引擎只能回落为正常播放流——表现就是“能看但就是没有缩略图”。</p>
+          <p>解决办法是在缩放/像素格式转换<strong>之前</strong>，先用 <code>setparams</code> 把 <code>color_primaries</code>、<code>color_trc</code>、<code>colorspace</code> 三个标签重新标注为 BT.709：这只是修正色彩标签，不改变像素数据本身；标签合法后 swscale 才愿意继续转换。这个顺序是硬性的：<code>setparams</code> 必须放在 <code>scale</code> 之前，否则缩放发生后再改标签也已经晚了，色彩矩阵/标记仍然不对。该问题的背景可参考 <a href="https://github.com/stackia/rtp2httpd/issues/814" target="_blank" rel="noopener noreferrer">stackia/rtp2httpd issue #814</a>（<code>https://github.com/stackia/rtp2httpd/issues/814</code>）。</p>
+          <p>引擎把这条固定滤镜链同时应用于 C ABI 与 CLI 两条 ffmpeg 解码路径（两条路径都走同一份参数构造），所以无论你以哪种方式部署，都不需要、也不应该自己在 <code>ffmpeg_args</code> 或 <code>[snapshot]</code> 里再写 <code>-vf</code> 或 <code>-filter_complex</code>：那会造成重复的 <code>-vf</code> 选项或滤镜图冲突，覆盖/破坏引擎内置的色彩归一链，反而回到“出不了图”。你只需要通过 <code>max_width</code> 控制是否缩放、通过 <code>ffmpeg_args</code> 选择硬件加速。</p>
+          <div class="callout callout--amber">
+            <svg class="icon" aria-hidden="true"><use href="./assets/icons.svg#i-shield"></use></svg>
+            <div><b>写 <code>ffmpeg_args</code> 的三条规矩。</b><p>① 只写 <code>-i</code> 之前的输入/全局选项（典型就是 <code>-hwaccel</code>）；② <strong>不要写 <code>-vf</code>、<code>-filter_complex</code></strong>，也不要写输出侧参数试图覆盖引擎的固定滤镜；③ 参数按空白拆分，不要把带空格的一个参数值当作整体传入。改完不确定时先把 <code>ffmpeg_path</code> 指向能手动执行 <code>-version</code> 的二进制，观察快照请求是否返回 <code>image/jpeg</code>；若返回的是视频流，说明快照失败已回落，检查引擎日志与 ffmpeg 是否具备对应解码器。</p></div>
+          </div>
+
+          <h3>推荐的 [snapshot] 配置与调用方式</h3>
+          <pre class="snippet"><code><span class="comment"># 开启视频快照；只在 ffmpeg_args 放硬件加速，滤镜交给引擎内置链</span>
+[snapshot]
+enabled = true
+ffmpeg_path = "/usr/local/bin/ffmpeg"   <span class="comment"># 或 "ffmpeg" 走 PATH；确保具备 h264/hevc 解码</span>
+ffmpeg_args = "-hwaccel none"           <span class="comment"># 低功耗设备保守起点；可用 "vaapi"/"qsv" 等；不要写 -vf / -filter_complex</span>
+timeout_ms = 3500
+cache_ttl_ms = 30000
+max_concurrent = 6                      <span class="comment"># 频道列表预览多时不要低于 4</span>
+max_width = 480                         <span class="comment"># 0 = 原分辨率；480 生成小缩略图更省解码/编码时间</span>
+prefer = "auto"
+gop_cache_kb = 2048                     <span class="comment"># 0 = 不用 I 帧缓存</span></code></pre>
+          <pre class="snippet"><code><span class="comment"># 播放器对同一播放 URL 发起快照请求（三选一即可），成功时响应 Content-Type: image/jpeg</span>
+curl -H "X-Request-Snapshot: 1" "http://&lt;网关&gt;:8080/rtp/239.0.0.1:8000" -o snapshot.jpg
+<span class="comment"># 也可以带 Accept: image/jpeg 或查询参数 ?snapshot=1；失败时返回的是正常播放流</span></code></pre>
+          <p>速度取决于来源与设备：活跃频道直接复用最快；FCC 单播不必等组播下一个 I 帧；纯组播首次快照通常要等一个 GOP 的关键帧。x86 或带硬件解码的设备出图最快，低端设备用软件解码 1080p 时每张慢一些属正常，可适当增大 <code>timeout_ms</code>、降低 <code>max_width</code>、减少并发，或选择可用的硬解；同时频道列表一次只请求可见区域内的缩略图能明显减轻排队。</p>
+        </section>
+
+        <section class="guide-section" id="logging">
+          <h2>[logging] 日志级别、格式与按日切分</h2>
+          <p><span class="state state--partial">部分接线</span> 级别、格式和输出目录已接线；文件大小与保留份数两个键<strong>仅解析、未消费</strong>。说白了：引擎会按本地午夜每天切文件，但不会因为单个文件写到 100 MB 就切，也不会只留 5 个文件替你删旧的——长期运行请自行配置 logrotate 或定时清理。</p>
+          <div class="table-wrap">
+            <table class="capability-table config-table">
+              <thead><tr><th>键</th><th>示例 / 内置默认</th><th>说明</th><th>接线与生效时机</th></tr></thead>
+              <tbody>
+                <tr><td><code>level</code></td><td>示例与内置默认均为 <code>"info"</code></td><td>默认日志级别：<code>trace</code>、<code>debug</code>、<code>info</code>、<code>warn</code>、<code>error</code>。排查问题时临时用 <code>debug</code>；<code>trace</code> 量很大，只建议短时开启。环境变量 <code>RUST_LOG</code> 的第一个级别标记在启动时优先于本项；不带 <code>RUST_LOG</code> 时用配置值。</td><td><span class="state state--ok">已接线</span> 启动初始化日志时读取；可在控制台「设置」或运行时接口 <code>PUT /api/settings</code> 的 <code>logging.level</code> 即时调整级别，但<strong>不持久化</strong>，重启回退到 <code>config.toml</code>（或 <code>RUST_LOG</code>）。手改文件需重启。写了 <code>[logging]</code> 就必须给出。</td></tr>
+                <tr><td><code>format</code></td><td>示例 <code>"json"</code>；内置默认（无配置文件时）为 “full”/紧凑风格</td><td>日志格式。示例文件默认 <code>"json"</code>；也支持 <code>"compact"</code> 与 <code>"pretty"</code>。引擎对 <code>json</code> 使用 JSON 输出、对 <code>pretty</code> 使用多行美化；其它值（包括 <code>compact</code>）走紧凑格式。注意：不加载任何配置文件时内置 <code>Settings::default()</code> 与示例文件不同，是单行紧凑风格且仅 stderr。</td><td><span class="state state--ok">已接线</span> 启动时决定输出格式，进程生命周期内固定；手改需重启。写了 <code>[logging]</code> 就必须给出。</td></tr>
+                <tr><td><code>dir</code></td><td>示例 <code>"/var/log/omniiptv"</code>；内置默认不设置（None）</td><td>日志目录。设置后：按<strong>本地午夜</strong>切分文件（DailyLocal），并同时双写到 stderr（同时镜像到 /ws 日志总线）。不设或设为空串：只写 stderr，不落文件。安装包中此路径实际映射到 <code>/overlay/omniiptv/logs</code>。日志目录与格式在启动时固定，不在运行时切换。</td><td><span class="state state--ok">已接线</span> 启动时初始化，手改需重启。可省略，默认 None。</td></tr>
+                <tr><td><code>max_file_size_mb</code></td><td>示例 <code>100</code></td><td>示例注释写按大小轮转的阈值（MB）。</td><td><span class="state state--muted">仅解析未消费</span> 不会按文件大小切分或轮转。但 <code>[logging]</code> 出现时它是必填项，需要照抄示例；改了无效果。</td></tr>
+                <tr><td><code>max_files</code></td><td>示例 <code>5</code></td><td>示例注释写保留的日志文件份数。</td><td><span class="state state--muted">仅解析未消费</span> 不会自动清理旧日志、没有保留份数上限，磁盘可能被历史日志占满，需要自行处理。写了 <code>[logging]</code> 就必须给出。</td></tr>
+              </tbody>
+            </table>
+          </div>
+          <pre class="snippet"><code><span class="comment"># 按本地午夜切分并双写 stderr；后两项目前仅解析，不会按大小切/自动清理</span>
+[logging]
+level = "info"                      <span class="comment"># trace | debug | info | warn | error</span>
+format = "json"                     <span class="comment"># json | compact | pretty</span>
+dir = "/var/log/omniiptv"           <span class="comment"># 不写或留空 = 仅 stderr</span>
+max_file_size_mb = 100              <span class="comment"># 仅解析未消费：不会按大小切</span>
+max_files = 5                       <span class="comment"># 仅解析未消费：不会自动清理旧日志</span></code></pre>
+          <div class="callout callout--aqua">
+            <svg class="icon" aria-hidden="true"><use href="./assets/icons.svg#i-broadcast"></use></svg>
+            <div><b>日志级别临时调高，不用改文件。</b><p>在控制台把日志级别调到 <code>debug</code> 会在当前进程立即生效；排查完记得改回或重启——因为它不落盘，重启就自动回到 <code>config.toml</code> / <code>RUST_LOG</code> 指定的级别。反之，想长期保留某个级别，就写进文件并重启。<code>format</code> 与 <code>dir</code> 则是启动时固定的，控制台即时调整对它们不适用。</p></div>
+          </div>
+        </section>
+
+        <section class="guide-section" id="example">
+          <h2>一份可启动的有效配置示例</h2>
+          <p>下面是一份按实际 schema 写的、完整的双臂 OpenWrt 起点：<strong>每个出现的节都带齐了无默认值的必填键</strong>，未写的节整节省略走默认值。它不能直接复制到任何设备就上线——网卡名、目录、是否启用 EPG/快照、鉴权方式都要按你的环境改。完整全量参考仍是仓库的 <code>config.toml.example</code>。</p>
+          <pre class="snippet"><code><span class="comment"># config.toml —— 示例起点：x86/ARM Linux 或 OpenWrt 双臂网关（请按环境修改）</span>
+[meta]
+schema_version = 1
+
+[server]
+bind_address = "0.0.0.0"            <span class="comment"># 仅本机访问可改 "127.0.0.1"</span>
+port = 8080
+admin_token_mode = "off"            <span class="comment"># 内网也建议改 "all" 并补 admin_token，见下</span>
+unicast_session_idle_secs = 30
+<span class="comment"># admin_token_mode = "all" 时必须同时写非空 admin_token，例如：</span>
+<span class="comment"># admin_token_mode = "all"</span>
+<span class="comment"># admin_token = "请填入你自己生成的长随机串"   # 秘密，不入库/不公开</span>
+
+[network]
+multicast_ttl = 64
+multicast_recv_buffer_mb = 16
+multicast_interface = "eth2"        <span class="comment"># 运营商组播/快速换台网卡</span>
+unicast_interface = "eth3"          <span class="comment"># 单播直播与回看必须走这张专网口</span>
+fcc_interface = "eth2"
+igmp_version = "v3"                 <span class="comment"># 仅校验；实际 join 版本由内核决定</span>
+igmp_join_delay_ms = 10000          <span class="comment"># 仅解析未接线</span>
+igmp_leave_delay_ms = 10000         <span class="comment"># 已接线：离组保留窗口</span>
+strict_ts_probe = true
+<span class="comment"># max_channels / max_subscriptions 留空：按 fd 自动推导</span>
+<span class="comment"># upstream_user_agent / upstream_referer 不改则保持注释</span>
+
+[timeshift]                         <span class="comment"># 只启用回看参数改写；不启用未接线的时移 Router</span>
+enabled = true
+default_mode = "local_rolling"      <span class="comment"># 必填但仅解析未接线，不会真的录制</span>
+seek_name = "starttime"
+seek_end_name = "endtime"
+<span class="comment"># default_timezone 留空 = UTC/原样；seek_offset 不写 = 不偏移</span>
+catchup_fallback = false            <span class="comment"># 确认运营商回看可用后再考虑开启</span>
+
+[database]
+backend = "sqlite"                  <span class="comment"># 唯一合法值；postgres/mysql 启动报错</span>
+path = "/var/lib/omniiptv/omniiptv.db"
+max_connections = 10
+journal_mode = "truncate"           <span class="comment"># JFFS2/overlay/NAND 闪存用 truncate；普通磁盘可改回 wal</span>
+synchronous = "full"                <span class="comment"># 闪存怕掉电用 full；普通磁盘可保留 normal</span>
+
+[snapshot]
+enabled = true
+ffmpeg_path = "/usr/local/bin/ffmpeg"   <span class="comment"># 也可 "ffmpeg"；确认含 h264/hevc 解码器</span>
+ffmpeg_args = "-hwaccel none"       <span class="comment"># 不要写 -vf / -filter_complex；滤镜由引擎固定追加</span>
+timeout_ms = 3500
+cache_ttl_ms = 30000
+max_concurrent = 6
+max_width = 480
+prefer = "auto"
+gop_cache_kb = 2048
+
+[epg]
+enabled = true                      <span class="comment"># 默认 false；要 EPG 才开</span>
+max_levenshtein_distance = 5        <span class="comment"># 进入 matcher 配置/显示；实时关联仍为归一化精确匹配</span>
+fts5_tokenizer = "trigram"          <span class="comment"># 仅决定 FTS5 开关；"off" 关闭</span>
+fetch_hour = 4                      <span class="comment"># 引擎本地时间 0–23</span>
+prefetch_days = 3                   <span class="comment"># /epg.xml[.gz] 未来窗口 0–30</span>
+past_days = 7                       <span class="comment"># 导出过去窗口 7–180</span>
+retention_days = 10                 <span class="comment"># epg_cache 清理窗口 1–365，必须严格大于 past_days</span>
+
+[epg.logo]                          <span class="comment"># 与 EPG 总开关相互独立；全键有默认，可只写需要的</span>
+enabled = true
+mode = "local"                      <span class="comment"># 只用上游 URL 不下载则改 "url"</span>
+dir = "/var/lib/omniiptv/logos"
+batch_concurrency = 4
+request_timeout_ms = 8000
+retry_times = 2
+max_bytes = 262144                  <span class="comment"># 单文件上限 256 KiB</span>
+
+[logging]
+level = "info"
+format = "json"
+dir = "/var/log/omniiptv"
+max_file_size_mb = 100              <span class="comment"># 仅解析未消费：不会按大小切</span>
+max_files = 5                       <span class="comment"># 仅解析未消费：不会自动清理旧日志</span></code></pre>
+          <p>这份示例故意<strong>没有写</strong> <code>[server.security]</code>、<code>[splice]</code>、<code>[qos]</code>、<code>[failover]</code>、<code>[network.igmp]</code>、<code>[timeshift.local_rolling]</code>、<code>[timeshift.http_template]</code>：它们要么未接线，要么不写时取安全的默认值。想显式保留它们，请直接从 <code>config.toml.example</code> 复制整节（含必填键）再改，不要只写其中一行。</p>
+        </section>
+
+        <section class="guide-section" id="security">
+          <h2>安全提醒与备份恢复</h2>
+          <p><code>config.toml</code> 不是纯功能清单，它可能包含能登录管理控制台的凭据，以及运营商网络与内网布局。把下面几件事当作硬规矩。</p>
+          <h3>密钥不入库、不出现在公开场合</h3>
+          <ul>
+            <li><strong><code>admin_token</code> 是秘密。</strong>真实的 <code>config.toml</code>（或任何包含 token 的覆盖配置）不要 <code>git add</code>、不要提交到公开仓库，不要贴到 issue、论坛、聊天群、截图或在线配置生成器。本页与示例中的 token 都是占位文字。仓库里只应出现不含真实密钥的模板。</li>
+            <li><strong>用足够长的随机值。</strong>控制台开启鉴权时可一键生成 128 位随机 token；通过字段接口保存要求 8–128 个字符且不含空白。不要用生日、端口号或 <code>admin123</code>。怀疑泄露就立即在控制台换新 token 并重启；旧 token、旧 Cookie 随即失效，同时别忘了更新你保存它的密码管理器。</li>
+            <li><strong>控制台不会回显 token。</strong>它只告诉你是否已设置（<code>admin_token_set</code>），不会通过配置读取接口把明文吐回来——所以别指望在控制台“查看”忘记的 token，只能重置。备份文件 <code>*.bak-*</code>、你手工另存的副本同样含有旧秘密，分享排障日志或备份前要清理。</li>
+            <li><strong>其它敏感信息同理。</strong>配置/数据库/日志里可能含运营商回看 URL（有些带账号或签名参数）、内网网段与网卡布局、频道源。公开求助前先脱敏；项目站不托管任何直播源或运营商凭据。</li>
+            <li><strong>权限收紧。</strong>建议让配置文件只对运行引擎的用户/root 可读（例如 <code>chmod 600</code>），并确认自动备份目录不会暴露给 Web 服务器或局域网共享。</li>
+          </ul>
+          <h3>管理员鉴权不等于播放鉴权</h3>
+          <ul>
+            <li>无论 <code>admin_token_mode</code> 是 <code>off</code>、<code>write</code> 还是 <code>all</code>，播放地址、<code>/iptv.m3u</code>/<code>.json</code> 导出、EPG、台标都属于公开集合，<strong>不会因为管理员登录而被保护</strong>。不要把引擎端口直接映射到公网，也不要用它当作对外订阅服务。</li>
+            <li>推荐的暴露面是：只在可信局域网监听，或用防火墙只允许指定子网/设备访问端口，远程管理走 VPN / 内网穿透的受控通道，而不是开放端口。</li>
+            <li><code>[server.security]</code> 里的 CORS、来源白名单、限流<strong>当前均不生效</strong>，不要把它当作安全边界；真正的保护来自你的网络位置、防火墙与管理员 token（只保护管理面）。</li>
+          </ul>
+          <h3>改坏了怎么退回去</h3>
+          <ol>
+            <li><strong>先判断是语法/校验问题还是运行值问题：</strong>启动失败先跑 <code>--config-check</code> 看缺键、未知键或枚举错误；能启动但行为没变，先查「仅解析/未接线」「控制台覆盖层」「是否重启」三件事。</li>
+            <li><strong>回滚配置：</strong>控制台「设置 → 配置文件」每次写盘前自动保留 <code>&lt;name&gt;.bak-YYYYmmddHHMMSS</code>（只留最近 5 份），可在那里恢复或恢复默认；手工修改前自己留的副本也可以复制回来。恢复时同样会做校验与迁移，恢复后按提示重启。</li>
+            <li><strong>数据库问题：</strong>停引擎后 <code>--db-repair</code>，原损坏文件会保留为 <code>.corrupt-…</code>，详见 <a href="#database">[database] 数据库损坏恢复</a>。配置问题不要用删库解决；反过来数据库损坏也不能靠改 <code>config.toml</code> 修好。</li>
+            <li><strong>版本升级后的漂移：</strong><code>--config-check</code> → <code>--config-migrate</code>（自动留 <code>.bak-&lt;unix秒&gt;</code>），不要手工猜新键格式。</li>
+          </ol>
+        </section>
+
+        <section class="guide-section" id="related">
+          <h2>相关链接与按症状排障</h2>
+          <p>配置只是部署的一环。第一次部署、网卡选择、播放器地址与能力边界，请看部署指南；需要生成播放地址、构造网关入口或看日志，请用运维工具箱。</p>
+          <div class="table-wrap">
+            <table class="capability-table config-table">
+              <thead><tr><th>症状</th><th>先查什么</th></tr></thead>
+              <tbody>
+                <tr><td>改完 <code>config.toml</code>，行为完全没变</td><td>手改文件没有热重载——重启 <code>/etc/init.d/omniiptv-engine restart</code>。若改的是 EPG/台标且曾在控制台保存过，检查是不是被数据库 <code>epg_cfg</code> 覆盖层压住；若改的是看门狗/熔断/日志级别，确认是否只在控制台运行值里改过，重启会回退文件。</td></tr>
+                <tr><td>改 <code>[server.security]</code> 的 CORS 或限流没用</td><td>整节仅解析未接线，不会生效。管理鉴权请用 <code>[server]</code> 的 <code>admin_token_mode</code> 与 <code>admin_token</code>。</td></tr>
+                <tr><td>进程起不来 / 直接退出</td><td>跑 <code>--config-check</code> 看缺键、未知键、旧 schema。常见：写了某节却漏必填键；<code>backend</code> 不是 sqlite；<code>default_mode</code>、<code>igmp_version</code>、<code>journal_mode</code> 等枚举写错；<code>admin_token_mode</code> 非 <code>off</code> 但 token 为空。</td></tr>
+                <tr><td>局域网里单播直播或回看连不上，组播正常</td><td>多网卡时检查 <code>unicast_interface</code> 是否指向 IPTV 专网口，以及 <code>fcc_interface</code> / <code>multicast_interface</code> 是否正确；接口名要在系统的 <code>/sys/class/net</code> 中存在。不要把 <code>igmp_version = "v3"</code> 当成修复手段——它只校验不改变 join。</td></tr>
+                <tr><td>管理员登录后仍无法播放或导出</td><td>设计如此：管理员鉴权只管管理与敏感接口；播放、M3U/JSON 导出、EPG、台标公开。需要限制访问请用防火墙 / 可信局域网，而不是调 admin token。</td></tr>
+                <tr><td>会显示回看徽章，但点开播不出</td><td>先验证上游是否真支持回看、时间参数名是否写对（<code>seek_name</code> / <code>seek_end_name</code>）；<code>default_timezone</code> 对中国运营商通常应留空。若是 <code>catchup_fallback</code> 推测出来的徽章，关掉它并改回使用清单自带 catchup-source 最稳。</td></tr>
+                <tr><td>EPG 报错或过去节目缺失</td><td>确认 <code>enabled = true</code>；检查 <code>past_days</code>（7–180）与 <code>retention_days</code>（1–365）且后者严格大于前者；确认 <code>prefetch_days</code> 在 0–30。若改文件无效，检查控制台覆盖层。频道匹配只认归一化精确名称，调大编辑距离不会带来模糊匹配。</td></tr>
+                <tr><td>打开快照只看到视频流，没有缩略图</td><td>确认 <code>enabled = true</code>、<code>ffmpeg_path</code> 可执行且带所需解码器；调大 <code>timeout_ms</code> 或 <code>max_concurrent</code>（列表预览建议 ≥4）、降低 <code>max_width</code>；移除你在 <code>ffmpeg_args</code> 里写的 <code>-vf</code> / <code>-filter_complex</code>，让引擎固定滤镜链工作。</td></tr>
+                <tr><td>日志不按 100 MB 切、旧文件不自动删</td><td><code>max_file_size_mb</code> 与 <code>max_files</code> 仅解析未消费；只按本地午夜切分并双写 stderr。请自行配置 logrotate 或定时清理。</td></tr>
+                <tr><td>启动日志出现 <code>database disk image is malformed</code></td><td>停引擎后运行 <code>omniiptv-engine --config &lt;file&gt; --db-repair</code>，原文件保留为 <code>.corrupt-&lt;时间戳&gt;</code>；之后在闪存设备上把 <code>journal_mode</code> 改 <code>truncate</code>、必要时 <code>synchronous = "full"</code>。详见 <a href="#database">[database]</a>。</td></tr>
+              </tbody>
+            </table>
+          </div>
+          <h3>继续阅读</h3>
+          <ul>
+            <li><a href="./guide.html">部署指南</a>：安装、系统时区、网卡配置、播放地址、控制台与观测、能力边界。</li>
+            <li><a href="./toolkit.html">运维工具箱</a>：生成播放 URL、网关快捷入口、安装与诊断命令。</li>
+            <li><a href="./guide.html#boundaries">能力边界</a>：哪些是引擎核心已接线功能，哪些仍是库实现或实验。</li>
+            <li><a href="https://github.com/CGG888/OmniIPTV_Engine/blob/main/config.toml.example" target="_blank" rel="noopener noreferrer">config.toml.example（GitHub）</a>：约 380 行的全量注释示例，最终以它和源码为准。</li>
+            <li><a href="https://github.com/CGG888/OmniIPTV_Engine/blob/main/tasks/docs/使用参考.md" target="_blank" rel="noopener noreferrer">使用参考（GitHub）</a>：CLI 参数、配置文件备份/恢复/默认、控制台运行期设置范围与 EPG 说明。</li>
+            <li><a href="https://github.com/CGG888/OmniIPTV_Engine/issues" target="_blank" rel="noopener noreferrer">问题反馈（GitHub Issues）</a>：附版本号、<code>--config-check</code> 结果（请先脱敏 token、内网地址与源 URL）。</li>
+            <li><a href="https://github.com/stackia/rtp2httpd/issues/814" target="_blank" rel="noopener noreferrer">rtp2httpd #814</a>：FFmpeg 7/8 下 10-bit HDR 源转 JPEG 时色彩标记问题的背景。</li>
+          </ul>
+        </section>
+
+        <div class="guide-next">
+          <div>
+            <span class="eyebrow">NEXT · 下一步</span>
+            <h2>把配置变成能播放的地址。</h2>
+            <p>配置校验通过、进程重启完成之后，到部署指南确认网卡、时区与播放器接入；或者直接打开运维工具箱生成播放 URL。</p>
+          </div>
+          <a class="btn btn--primary" href="./guide.html">阅读部署指南 <svg class="icon" aria-hidden="true"><use href="./assets/icons.svg#i-arrow"></use></svg></a>
+        </div>
+
+      </article>
+    </div>
+  </main>
+
+  <footer class="site-footer">
+    <div class="wrap">
+      <div class="footer-grid">
+        <div>
+          <a class="brand footer-brand" href="./index.html" aria-label="返回 OmniIPTV Engine 首页">
+            <img src="./assets/logo-icon.svg" width="38" height="38" alt=""><span class="brand-copy"><span class="brand-name">Omni<em>IPTV</em></span><span class="brand-sub">ENGINE</span></span>
+          </a>
+          <p class="footer-about">把运营商 IPTV 的组播和单播，变成任何播放器都能直接打开的 HTTP 流。本站是项目官网，不托管任何直播源、订阅列表或运营商凭据。</p>
+        </div>
+        <div class="footer-col">
+          <h3>Explore</h3>
+          <ul class="footer-links">
+            <li><a href="./index.html#signal">信号链路演示</a></li>
+            <li><a href="./toolkit.html">运维工具箱</a></li>
+            <li><a href="./guide.html">部署指南</a></li>
+            <li><a href="./config.html">配置文件</a></li>
+            <li><a href="./guide.html#boundaries">能力边界</a></li>
+          </ul>
+        </div>
+        <div class="footer-col">
+          <h3>Project</h3>
+          <ul class="footer-links">
+            <li><a href="https://github.com/CGG888/OmniIPTV_Engine" target="_blank" rel="noopener noreferrer">GitHub 源码</a></li>
+            <li><a href="https://github.com/CGG888/OmniIPTV_Engine/releases" target="_blank" rel="noopener noreferrer">全部版本与校验和</a></li>
+            <li><a href="https://github.com/CGG888/OmniIPTV_Engine/blob/main/tasks/docs/使用参考.md" target="_blank" rel="noopener noreferrer">使用参考</a></li>
+            <li><a href="https://github.com/CGG888/OmniIPTV_Engine/blob/main/LICENSE" target="_blank" rel="noopener noreferrer">GPLv2 许可证</a></li>
+          </ul>
+        </div>
+      </div>
+      <div class="footer-bottom"><span>© <span data-year>2026</span> OmniIPTV Engine · GPLv2</span><span>BUILT FOR THE EDGE · SERVED FROM GITHUB PAGES</span></div>
+    </div>
+  </footer>
+</body>
+</html>

@@ -58,7 +58,9 @@
     }
     return {
       name: blank(el("iptvName").value),
-      auth_mode: el("iptvAuthMode").value,
+      // Official interfaces only support carrier authentication. Portal-page
+      // direct fetch stays as a legacy server-side format, not a UI choice.
+      auth_mode: "eds",
       account: blank(el("iptvAccount").value),
       password: el("iptvPassword").value,
       stb_mac: blank(el("iptvStbMac").value),
@@ -90,27 +92,32 @@
 
   function syncAuthMode() {
     var supplement = el("iptvRole").value === "supplement";
-    if (supplement) {
-      el("iptvAuthMode").value = "simple";
-      el("iptvReplace").checked = true;
-    }
+    if (supplement) el("iptvReplace").checked = true;
     Array.prototype.forEach.call(document.querySelectorAll("[data-iptv-official-only]"), function (n) {
       n.style.display = supplement ? "none" : (n.getAttribute("data-iptv-display") || "");
+      // A bare data-iptv-official-only setting has no inline display value;
+      // restore CSS-driven display instead of leaving the previous inline style.
+      if (!supplement && !n.getAttribute("data-iptv-display")) n.style.display = "";
     });
-    var eds = el("iptvAuthMode").value === "eds";
+    Array.prototype.forEach.call(document.querySelectorAll("[data-iptv-simple-only]"), function (n) {
+      n.style.display = "none";
+    });
+    var eds = !supplement;
     var url = el("iptvUrl");
     if (url) {
-      url.disabled = !supplement && eds;
+      url.disabled = eds;
       url.style.opacity = url.disabled ? "0.45" : "1";
       url.placeholder = supplement
         ? "地方补全 M3U 地址（http(s)://…）"
-        : (eds ? "运营商鉴权模式下不需要门户地址" : "门户页地址（直接抓取时必填：http(s)://…）");
+        : "官方源已改为运营商鉴权，无需填写门户地址";
     }
+    var kind = el("iptvAddressKind");
+    if (kind) kind.textContent = supplement ? "与 M3U 地址" : "（运营商鉴权）";
     var hint = el("iptvAddressHint");
     if (hint) {
       hint.innerHTML = supplement
         ? "地方补全源只需填写 M3U 地址；系统读取所有带分组的频道，按名称重分八组并与官方源比对，仅补全欠缺的频道与源，其他设置也无需填写。"
-        : "官方源使用运营商账号（EDS 鉴权）或门户页地址；地方补全源只需填写 M3U 地址，系统读取所有带分组的频道，按名称重分八组并与官方源比对，仅补全欠缺的频道与源。";
+        : "官方源只支持运营商账号鉴权（EDS / OAuth）；无需填写门户地址，填写下方 IPTV 账号、密码与机顶盒 MAC 即可。";
     }
     ["iptvAccount", "iptvPassword", "iptvStbMac", "iptvEdsUrl", "iptvBindInterface", "iptvDnsServer"].forEach(function (id) {
       var n = el(id);
@@ -137,7 +144,11 @@
       ? "编辑 IPTV 接口（#" + editingId + "）"
       : "新增 IPTV 接口";
     el("iptvName").value = it.name || "";
-    el("iptvAuthMode").value = it.auth_mode || "eds";
+    var legacySimple = it.role !== "supplement" && it.auth_mode === "simple";
+    var legacyNote = el("iptvLegacyNote");
+    if (legacyNote) legacyNote.style.display = legacySimple ? "block" : "none";
+    // Server-side legacy simple stays readable; editing official interfaces
+    // always submits carrier authentication (see readForm).
     el("iptvAccount").value = it.account || "";
     el("iptvPassword").value = "";
     el("iptvPassword").placeholder = it.id && it.has_password
@@ -234,7 +245,7 @@
       var cadence = it.interval_min
         ? " · 每 " + it.interval_min + " 分钟自动抓取"
         : " · 仅手动抓取";
-      var mode = it.auth_mode === "eds" ? "运营商鉴权" : "直接抓取";
+      var mode = it.auth_mode === "eds" ? "运营商鉴权" : "旧版直连（需改为运营商鉴权）";
       var role = it.role === "supplement" ? "地方补全源" : "官方源";
       var merge = it.replace_sources === false ? "追加源" : "替换旧源";
       var target = it.auth_mode === "eds"
@@ -442,7 +453,6 @@
     el("iptvReload").addEventListener("click", load);
     el("iptvList").addEventListener("click", onListClick);
     if (el("iptvAuthTest")) el("iptvAuthTest").addEventListener("click", authTest);
-    if (el("iptvAuthMode")) el("iptvAuthMode").addEventListener("change", syncAuthMode);
     if (el("iptvRole")) el("iptvRole").addEventListener("change", syncAuthMode);
     el("iptvGroupRule").addEventListener("change", function () {
       var fixed = el("iptvGroupRule").value === "fixed";

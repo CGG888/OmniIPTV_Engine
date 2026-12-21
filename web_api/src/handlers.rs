@@ -4927,6 +4927,26 @@ pub async fn update_channel_meta(
         }
     }
 
+    // A manual logo edit invalidates the derived registry row (cache status,
+    // local download path) so a previously "ok" logo can be completed or
+    // replaced. Only an actual logo value change triggers the invalidation:
+    // callers often resend the whole metadata block while editing sources.
+    let old_logo: Option<String> = if payload.get("logo").is_some() {
+        sqlx::query_scalar::<_, Option<String>>(
+            "SELECT logo FROM logical_channels WHERE number = ?",
+        )
+        .bind(num)
+        .fetch_optional(&state.db)
+        .await
+        .ok()
+        .flatten()
+        .flatten()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+    } else {
+        None
+    };
+    let mut logo_changed = false;
     let mut ok_meta = true;
     for (field, dbcol) in [
         ("group", "group_name"),
@@ -4939,6 +4959,9 @@ pub async fn update_channel_meta(
                 .and_then(|v| v.as_str())
                 .map(|s| s.trim().to_string())
                 .filter(|s| !s.is_empty());
+            if field == "logo" && val != old_logo {
+                logo_changed = true;
+            }
             let q = format!("UPDATE logical_channels SET {} = ? WHERE number = ?", dbcol);
             if !sqlx::query(&q)
                 .bind(val)
@@ -4951,6 +4974,17 @@ pub async fn update_channel_meta(
                 ok_meta = false;
             }
         }
+    }
+
+    if logo_changed && ok_meta {
+        if let Err(e) = sqlx::query("DELETE FROM logo_registry WHERE channel_pk = ?")
+            .bind(num)
+            .execute(&state.db)
+            .await
+        {
+            tracing::warn!("logo_registry cleanup after manual logo edit failed: {e}");
+        }
+        crate::logo_download::request_refetch(Arc::clone(&state), false);
     }
 
     if let Some(locks) = lock_change {
@@ -8333,6 +8367,132 @@ mod source_rewrite_identity_tests {
                 .unwrap();
         assert_eq!(plain_row.0.as_deref().unwrap_or(""), "");
         assert_eq!(source_urls(&plain_row.1), vec!["rtp://239.3.1.1:5140"]);
+
+        drop(state);
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[tokio::test]
+    async fn manual_logo_edit_invalidates_only_a_changed_logo_registry_row() {
+        use axum::response::IntoResponse;
+        use omni_core_logic::settings::Settings;
+
+        let path = std::env::temp_dir().join(format!(
+            "omni-logo-edit-{}-{}.db",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let cfg = omni_core_logic::database::DatabaseConfig::sqlite(path.to_str().unwrap());
+        let pool = omni_core_logic::database::create_pool(&cfg).await.unwrap();
+        omni_core_logic::database::run_migrations(&pool)
+            .await
+            .unwrap();
+        let state = Arc::new(
+            AppState::new(
+                pool,
+                Arc::new(Settings::default()),
+                "127.0.0.1:0".into(),
+                Arc::new(omni_core_network::ChannelRegistry::new(
+                    omni_core_network::ChannelCfg::new(None, 0, 0, 0),
+                )),
+                Arc::new(omni_core_network::SourcePolicy::new()),
+                crate::log_filter::DynLevelFilter::new("error"),
+                String::new(),
+            )
+            .await,
+        );
+        let id = 42_i64;
+        let old_logo = "http://provider.example/old.png";
+        let new_logo = "http://manual.example/new.png";
+        sqlx::query(
+            "INSERT INTO logical_channels (channel_id, name, number, logo) VALUES ('ch_42', '测试频道', ?, ?)",
+        )
+        .bind(id)
+        .bind(old_logo)
+        .execute(&state.db)
+        .await
+        .unwrap();
+
+        let seed_registry = || async {
+            sqlx::query(
+                "INSERT OR REPLACE INTO logo_registry (channel_pk, std_key, status, src_url, bytes) \
+                 VALUES (?, '测试频道', 'ok', ?, 123)",
+            )
+            .bind(id)
+            .bind(old_logo)
+            .execute(&state.db)
+            .await
+            .unwrap();
+        };
+        let registry_rows = || async {
+            sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM logo_registry WHERE channel_pk = ?")
+                .bind(id)
+                .fetch_one(&state.db)
+                .await
+                .unwrap()
+        };
+        let logo_column = || async {
+            sqlx::query_scalar::<_, Option<String>>(
+                "SELECT logo FROM logical_channels WHERE number = ?",
+            )
+            .bind(id)
+            .fetch_one(&state.db)
+            .await
+            .unwrap()
+        };
+
+        // Editing another field must not throw away a healthy registry row.
+        seed_registry().await;
+        let response = update_channel_meta(
+            State(state.clone()),
+            Path(id as u32),
+            Json(json!({ "group": "测试分组" })),
+        )
+        .await
+        .into_response();
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(registry_rows().await, 1);
+
+        // Resending the same logo (as the full metadata form does) is not a change.
+        let response = update_channel_meta(
+            State(state.clone()),
+            Path(id as u32),
+            Json(json!({ "logo": old_logo })),
+        )
+        .await
+        .into_response();
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(registry_rows().await, 1);
+        assert_eq!(logo_column().await.as_deref(), Some(old_logo));
+
+        // A real logo edit clears the stale derived row so the next logo pass
+        // re-evaluates the new URL (even when the old row said "ok").
+        let response = update_channel_meta(
+            State(state.clone()),
+            Path(id as u32),
+            Json(json!({ "logo": new_logo })),
+        )
+        .await
+        .into_response();
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(logo_column().await.as_deref(), Some(new_logo));
+        assert_eq!(registry_rows().await, 0);
+
+        // Clearing a previously healthy logo also drops its registry row.
+        seed_registry().await;
+        let response = update_channel_meta(
+            State(state.clone()),
+            Path(id as u32),
+            Json(json!({ "logo": "" })),
+        )
+        .await
+        .into_response();
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(logo_column().await, None);
+        assert_eq!(registry_rows().await, 0);
 
         drop(state);
         let _ = std::fs::remove_file(path);

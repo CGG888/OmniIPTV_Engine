@@ -2305,6 +2305,25 @@ code, pre, kbd {
   .notfound-actions { width: 100%; }
 }
 
+/* ---------- config manual ---------- */
+
+.guide-toc--long { max-height: calc(100vh - var(--header-h) - 40px); overflow-y: auto; scrollbar-width: thin; }
+.config-table { min-width: 760px; }
+.config-table td { vertical-align: top; }
+.config-table td:first-child, .config-table td:nth-child(2) { white-space: normal; }
+.config-table td:first-child { width: 23%; color: var(--text-strong, #fff); font-weight: 600; }
+.config-table td:nth-child(2) { width: 24%; }
+.config-table td:nth-child(1):nth-last-child(4) { width: 21%; }
+.config-table td:nth-child(2):nth-last-child(3) { width: 19%; }
+.config-table td:nth-child(3):nth-last-child(2) { width: 34%; }
+.config-table td:nth-child(4):nth-last-child(1) { width: 26%; }
+.config-table code { white-space: normal; overflow-wrap: anywhere; }
+.guide-section .snippet { tab-size: 2; }
+
+@media (max-width: 900px) {
+  .guide-toc--long { max-height: none; overflow: visible; }
+}
+
 @media (prefers-reduced-motion: reduce) {
   html { scroll-behavior: auto; }
   *, *::before, *::after {
