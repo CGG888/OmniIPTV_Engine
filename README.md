@@ -17,6 +17,8 @@
 
 <p align="center">
   <a href="https://cgg888.github.io/OmniIPTV_Engine/">官网与部署指南</a> ·
+  <a href="DISCLAIMER.md">使用须知</a> ·
+  <a href="CONTRIBUTING.md">参与贡献</a> ·
   <a href="tasks/docs/使用参考.md">使用参考</a> ·
   <a href="tasks/docs/开发参考.md">开发参考</a> ·
   <a href="CHANGELOG.md">更新日志</a> ·
@@ -144,6 +146,10 @@ systemctl daemon-reload && systemctl enable --now omniiptv-engine
 
 | 文档 | 内容 |
 |------|------|
+| [使用须知与免责声明](DISCLAIMER.md) | 合法授权边界、部署安全、AI 辅助排障须知、风险与责任限制 |
+| [贡献指南](CONTRIBUTING.md) | 开发环境、构建与测试、提交 / PR 规范、脱敏清单 |
+| [行为准则](CODE_OF_CONDUCT.md) | 社区期望、不可接受的行为、举报与处理 |
+| [安全政策](SECURITY.md) | 支持版本、私下报告漏洞、研究边界、部署加固建议 |
 | [使用参考](tasks/docs/使用参考.md) | 回看 / 时移、常见问题、接口一览、架构、配置详解 |
 | [开发参考](tasks/docs/开发参考.md) | API 全清单、config 结构、CLI、代码地图 |
 | [iStore 上架与发版联动](packaging/istore/README.md) | 发版自动提交包/元数据 PR、PAT 配置、包名架构与故障处理 |
@@ -156,4 +162,4 @@ systemctl daemon-reload && systemctl enable --now omniiptv-engine
 
 ---
 
-> 最后更新：2026-12-21 22:24
+> 最后更新：2026-12-21 22:51
