@@ -201,6 +201,7 @@
   <section class="pane" id="pane-channels">
     <div class="pane-head">
       <div class="pane-title-wrap">
+        <div class="pane-eyebrow">播放内容</div>
         <h2 class="pane-title">频道管理</h2>
         <p class="pane-sub">频道按分组与 EPG / 台标 / 回看状态筛选；点 ▶ 播放，源表里可切换源、设回看、删源。</p>
       </div>
@@ -430,6 +431,13 @@
 
   <!-- ============ Settings ============ -->
   <section class="pane" id="pane-settings">
+    <div class="pane-head settings-head">
+      <div class="pane-title-wrap">
+        <div class="pane-eyebrow">引擎配置</div>
+        <h2 class="pane-title">设置</h2>
+        <p class="pane-sub">按主题管理服务器、节目单、运营商来源与运行策略。每项保存后的生效范围见对应说明。</p>
+      </div>
+    </div>
     <div class="subtabs" role="tablist" aria-label="设置分区">
       <button class="subtab active" data-subtab="net" type="button" role="tab" aria-selected="true">服务器 / 网络</button>
       <button class="subtab" data-subtab="snapshot" type="button" role="tab" aria-selected="false">视频快照</button>
@@ -456,7 +464,7 @@
             <span class="note">地址 : 端口</span>
           </div>
         </div>
-        <div class="setting" style="border-top:1px solid var(--line)">
+        <div class="setting setting-stack" style="border-top:1px solid var(--line)">
           <div>
             <div class="s-name">管理鉴权 [server]</div>
             <div class="note"><b>关闭</b>（默认）= 局域网内任何人都能改配置、删频道、读日志与诊断。<b>仅写操作</b> = 读接口（频道、EPG、状态、导出）照旧开放，写操作与配置 / 日志 / 诊断 / <code>/ws</code> 需要令牌（<b>推荐</b>）。<b>全部</b> = 所有接口（含读接口）与 <code>/ws</code> 都要令牌；两个页面本身仍可打开，否则一旦登出就再也进不来。播放与导出（<code>/stream/*</code>、<code>/iptv.m3u</code>、<code>/epg.xml</code>、台标）永不需要令牌。令牌只存在本机 Cookie，转发上游前一律剥离。保存后<b>重启生效</b>。</div>
@@ -586,45 +594,51 @@
             <div class="s-name">启用视频快照</div>
             <div class="note">开启后，播放器在<b>同一个播放地址</b>上带 <code>X-Request-Snapshot: 1</code>（或 <code>Accept: image/jpeg</code>，或 <code>?snapshot=1</code>）请求时，引擎直接回答一张 <code>Content-Type: image/jpeg</code> 预览图；<b>任何失败都回落到正常播放流</b>，不会影响观看（播放器就是靠 Content-Type 判断该不该自己截帧）。默认关闭。保存后<b>立即生效</b>，无需重启。</div>
           </div>
-          <label class="row" style="gap:8px;align-items:center">
-            <input type="checkbox" id="snapEnabled">
-            <span class="note">开启视频快照</span>
-          </label>
+          <label class="switch"><input type="checkbox" id="snapEnabled"><span></span></label>
         </div>
-        <div class="setting" style="border-top:1px solid var(--line)">
+        <div class="setting setting-stack" style="border-top:1px solid var(--line)">
           <div>
             <div class="s-name">解码器（外部 ffmpeg）</div>
-            <div class="note">快照由<b>外部 ffmpeg</b>解码出图（引擎不内置解码器）。注意 OpenWrt 官方源的 ffmpeg <b>被剥掉了 h264/hevc</b>，请指向静态版或带硬解的版本；<code>ffmpeg_args</code> 插在 <code>-i</code> 之前（输入侧全局参数），常用 <code>-hwaccel none|auto|vaapi|qsv|v4l2m2m</code>。速度由设备决定：x86 / 带硬解最快；低性能小机器上软解 1080p 会明显偏慢，属预期。<br><b>内置色彩修正（针对部分 4K 10-bit HDR 频道截图失败）</b>：滤镜链固定为 <code>-vf "setparams=color_primaries=bt709:color_trc=bt709:colorspace=bt709[,scale=宽度:-2]"</code>，<code>setparams</code> <b>始终在 <code>scale</code> 之前</b>。部分 4K 源是 p010le、VUI 把 transfer_characteristics 标成保留值，较新的 FFmpeg（7.x/8.x）swscale 会拒绝转成 JPEG 的 yuv420p；先把颜色标签重标为 BT.709 再缩放即可正常出图。这组参数由引擎自动加入，<b>不要</b>在 <code>ffmpeg_args</code> 里再写 <code>-vf</code> / <code>-filter_complex</code>，以免与内置滤镜冲突。</div>
+            <div class="note">快照由<b>外部 ffmpeg</b>解码出图（引擎不内置解码器）。注意 OpenWrt 官方源的 ffmpeg <b>被剥掉了 h264/hevc</b>，请指向静态版或带硬解的版本；<code>ffmpeg_args</code> 插在 <code>-i</code> 之前（输入侧全局参数），常用 <code>-hwaccel none|auto|vaapi|qsv|v4l2m2m</code>。速度由设备决定：x86 / 带硬解最快；低性能小机器上软解 1080p 会明显偏慢，属预期。<br><b>内置色彩修正（针对部分 4K 10-bit HDR 频道截图失败）</b>：滤镜链固定为 <code class="code-wrap">-vf "setparams=color_primaries=bt709:color_trc=bt709:colorspace=bt709[,scale=宽度:-2]"</code>，<code>setparams</code> <b>始终在 <code>scale</code> 之前</b>。部分 4K 源是 p010le、VUI 把 transfer_characteristics 标成保留值，较新的 FFmpeg（7.x/8.x）swscale 会拒绝转成 JPEG 的 yuv420p；先把颜色标签重标为 BT.709 再缩放即可正常出图。这组参数由引擎自动加入，<b>不要</b>在 <code>ffmpeg_args</code> 里再写 <code>-vf</code> / <code>-filter_complex</code>，以免与内置滤镜冲突。</div>
           </div>
-          <div class="row" style="gap:8px;flex-wrap:wrap">
-            <input type="text" id="snapFfmpegPath" spellcheck="false" placeholder="ffmpeg 路径（默认 ffmpeg）"
-              style="width:280px;">
-            <input type="text" id="snapFfmpegArgs" spellcheck="false" placeholder="ffmpeg 附加参数（默认 -hwaccel none）"
-              style="width:320px;">
+          <div class="row setting-fields" style="gap:10px;flex-wrap:wrap">
+            <label class="field"><span>解码器路径</span>
+              <input type="text" id="snapFfmpegPath" spellcheck="false" placeholder="ffmpeg 路径（默认 ffmpeg）">
+            </label>
+            <label class="field"><span>附加参数 ffmpeg_args</span>
+              <input type="text" id="snapFfmpegArgs" spellcheck="false" placeholder="ffmpeg 附加参数（默认 -hwaccel none）">
+            </label>
           </div>
         </div>
-        <div class="setting" style="border-top:1px solid var(--line)">
+        <div class="setting setting-stack" style="border-top:1px solid var(--line)">
           <div>
             <div class="s-name">取帧优先级 · 缓存 · 并发</div>
             <div class="note"><b>auto</b>（推荐）= <b>正在播放的频道直接复用</b>（零额外上行、最快）→ 否则走运营商 FCC 单播突发（从 I 帧起，约 0.3s）→ 都没有才 join 组播等下一个 I 帧（≤1s）。<code>channel</code> 只复用活跃频道（不新增任何拉流），<code>fcc</code> 只用运营商单播。<br><b>频道列表预览（一次要一整屏图）请这样调</b>：并发解码数别低于 <b>4–6</b>（默认 6），失败结果会被负缓存 5 秒、成功结果按 TTL 缓存（默认 30s），所以翻第二遍是秒出；解码慢的机器建议把"缩放宽度"设为 <b>480</b>（图更小、编码更快）。超时到点即杀 ffmpeg 并回落。</div>
           </div>
-          <div class="row" style="gap:8px;flex-wrap:wrap">
-            <select id="snapPrefer" style="">
-              <option value="">（保持文件现状）</option>
-              <option value="auto">auto（活跃频道 → FCC → 组播）</option>
-              <option value="channel">channel（只复用活跃频道）</option>
-              <option value="fcc">fcc（只用运营商单播）</option>
-            </select>
-            <input type="number" id="snapTimeout" min="200" max="30000" step="100" placeholder="单张超时 ms（3500）"
-              style="width:190px;">
-            <input type="number" id="snapTtl" min="0" max="600000" step="1000" placeholder="缓存 TTL ms（30000）"
-              style="width:190px;">
-            <input type="number" id="snapMaxConcurrent" min="1" max="16" placeholder="并发解码数（6）"
-              style="width:160px;">
-            <input type="number" id="snapMaxWidth" min="0" max="4096" placeholder="缩放宽度（0=原图）"
-              style="width:170px;">
-            <input type="number" id="snapGopKb" min="0" max="65536" step="256" placeholder="I 帧缓存 KB/频道（2048）"
-              style="width:210px;">
+          <div class="row setting-fields" style="gap:10px;flex-wrap:wrap">
+            <label class="field field-wide"><span>取帧优先级</span>
+              <select id="snapPrefer" style="">
+                <option value="">（保持文件现状）</option>
+                <option value="auto">auto（活跃频道 → FCC → 组播）</option>
+                <option value="channel">channel（只复用活跃频道）</option>
+                <option value="fcc">fcc（只用运营商单播）</option>
+              </select>
+            </label>
+            <label class="field"><span>单张超时（ms）</span>
+              <input type="number" id="snapTimeout" min="200" max="30000" step="100" placeholder="3500">
+            </label>
+            <label class="field"><span>缓存 TTL（ms）</span>
+              <input type="number" id="snapTtl" min="0" max="600000" step="1000" placeholder="30000">
+            </label>
+            <label class="field"><span>并发解码数</span>
+              <input type="number" id="snapMaxConcurrent" min="1" max="16" placeholder="6">
+            </label>
+            <label class="field"><span>缩放宽度（0 = 原图）</span>
+              <input type="number" id="snapMaxWidth" min="0" max="4096" placeholder="0">
+            </label>
+            <label class="field"><span>I 帧缓存（KB / 频道）</span>
+              <input type="number" id="snapGopKb" min="0" max="65536" step="256" placeholder="2048">
+            </label>
           </div>
         </div>
         <button class="primary" id="snapSave" type="button" style="margin-top:12px">保存视频快照设置</button>
@@ -817,14 +831,14 @@
             <div class="s-name">允许自动回退到地方补全源</div>
             <div class="note">默认关闭。地方补全源仅填补官方清单缺漏，不默认顶替官方线路。</div>
           </div>
-          <input type="checkbox" id="fbAllowSupplement">
+          <label class="switch"><input type="checkbox" id="fbAllowSupplement"><span></span></label>
         </div>
         <div class="setting" style="border-top:1px solid var(--line)">
           <div>
             <div class="s-name">允许自动跨运营商接口切源</div>
             <div class="note">默认关闭。开启后才允许自动切到其他接口/运营商的官方源；手动切源不受此限制。</div>
           </div>
-          <input type="checkbox" id="fbAllowCrossOperator">
+          <label class="switch"><input type="checkbox" id="fbAllowCrossOperator"><span></span></label>
         </div>
         <button class="primary" id="fbSave" type="button" style="margin-top:12px">保存熔断参数</button>
         <div id="fbResult" class="result"></div>
@@ -1113,6 +1127,7 @@
   <section class="pane" id="pane-epg">
     <div class="pane-head">
       <div class="pane-title-wrap">
+        <div class="pane-eyebrow">节目单与台标</div>
         <h2 class="pane-title">EPG / 台标</h2>
         <p class="pane-sub">运营商节目单抓取、Provider 管理与本地台标注册表；运行时总开关在「设置 → EPG / 台标」。</p>
       </div>
@@ -1131,6 +1146,7 @@
   <section class="pane" id="pane-interfaces">
     <div class="pane-head">
       <div class="pane-title-wrap">
+        <div class="pane-eyebrow">订阅与发现</div>
         <h2 class="pane-title">对外接口</h2>
         <p class="pane-sub">EPG 节目单、本地台标、频道播放列表（M3U / JSON）——把完整订阅地址填进播放器即可使用。</p>
       </div>

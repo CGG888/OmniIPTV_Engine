@@ -3,7 +3,7 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <meta name="theme-color" content="#080b1a">
+  <meta name="theme-color" content="#e0e5ec">
   <title>部署指南 — OmniIPTV Engine</title>
   <meta name="description" content="从安装、双网卡配置到播放与排查：OmniIPTV Engine 部署指南，说明组播转 HTTP、FCC 单播切组播、回看与 OpenWrt 集成。">
   <meta property="og:type" content="article">
@@ -15,6 +15,8 @@
   <link rel="canonical" href="https://cgg888.github.io/OmniIPTV_Engine/guide.html">
   <link rel="icon" href="./assets/favicon.ico" sizes="any">
   <link rel="icon" href="./assets/icon.png" type="image/png">
+  <script>(()=>{try{const m=localStorage.getItem("omniiptv_ui_mode");const a=localStorage.getItem("omniiptv_ui_accent");const d=document.documentElement;d.dataset.mode=m==="light"||m==="dark"?m:(matchMedia("(prefers-color-scheme: dark)").matches?"dark":"light");d.dataset.accent=["indigo","teal","magenta","amber"].includes(a)?a:"indigo";const t=document.querySelector('meta[name="theme-color"]');if(t)t.content=d.dataset.mode==="dark"?"#2e333b":"#e0e5ec";}catch(e){document.documentElement.dataset.mode="light";document.documentElement.dataset.accent="indigo";}})();</script>
+
   <link rel="stylesheet" href="./assets/site.css">
   <script type="module" src="./assets/app.js"></script>
 </head>
@@ -35,6 +37,8 @@
         <a href="./config.html">配置文件</a>
       </nav>
       <div class="nav-actions">
+        <button class="nav-tool" type="button" data-theme-toggle aria-label="切换到深色主题" title="切换到深色主题"><svg class="icon-when-dark" viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M20.5 14.2A8.5 8.5 0 1 1 9.8 3.5a6.8 6.8 0 0 0 10.7 10.7Z"/></svg><svg class="icon-when-light" viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="4"/><path d="M12 2.5v2.2M12 19.3v2.2M4.6 4.6l1.6 1.6M17.8 17.8l1.6 1.6M2.5 12h2.2M19.3 12h2.2M4.6 19.4l1.6-1.6M17.8 6.2l1.6-1.6"/></svg><span data-theme-label>深色</span></button>
+        <button class="nav-tool" type="button" data-accent-toggle aria-label="切换配色，当前靛蓝" title="切换配色：靛蓝 / 青蓝 / 品红 / 琥珀"><span class="accent-dot" aria-hidden="true"></span><span data-accent-label>靛蓝</span></button>
         <a class="nav-github" href="https://github.com/CGG888/OmniIPTV_Engine" target="_blank" rel="noopener noreferrer" aria-label="在 GitHub 查看 OmniIPTV Engine">
           <svg class="icon" aria-hidden="true"><use href="./assets/icons.svg#i-github"></use></svg><span>GitHub</span>
         </a>

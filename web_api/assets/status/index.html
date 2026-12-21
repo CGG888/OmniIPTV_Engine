@@ -13,9 +13,9 @@
 <script src="/assets/common/auth.js"></script>
 </head>
 <body>
-<div class="wrap">
-  <header>
-    <h1><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512">
+<div class="wrap status-page">
+  <header class="topbar">
+    <h1 class="brand"><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" aria-hidden="true" focusable="false">
   <defs>
     <!-- Brand chip gradient: indigo -> violet (kept from the original ring identity) -->
     <linearGradient id="chip" x1="12%" y1="10%" x2="88%" y2="90%">
@@ -53,13 +53,10 @@
 
   <!-- IPTV engine core: play triangle -->
   <polygon points="224,208 224,304 316,256" fill="#FFFFFF"/>
-</svg>
-</svg>
-</svg>OmniIPTV Engine<small>连接状态 / 实时诊断</small></h1>
-    <div class="controls">
-      <span id="conn" class="conn"><span class="dot"></span><span id="connTxt">连接中…</span></span>
-      <label style="color:var(--ink-2);font-size:13px">刷新
-        <select id="refreshSel" title="页面刷新间隔" style="padding:5px 6px;font-size:13px;margin-left:4px">
+</svg><span class="brand-name">OmniIPTV Engine</span><small>状态页</small></h1>
+    <div class="controls" role="group" aria-label="刷新与外观">
+      <label class="refresh-field" for="refreshSel"><span>刷新</span>
+        <select id="refreshSel" title="页面刷新间隔">
           <option value="1">1秒</option>
           <option value="2" selected>2秒</option>
           <option value="3">3秒</option>
@@ -67,7 +64,7 @@
           <option value="10">10秒</option>
         </select>
       </label>
-      <button id="pauseBtn" type="button">暂停刷新</button>
+      <button id="pauseBtn" type="button" aria-pressed="false">暂停刷新</button>
       <a class="btn-link" href="/console" title="打开 /console 控制台（完整频道与源管理）">控制台</a>
       <button id="authBtn" type="button" hidden>管理员登录</button>
       <button id="themeMode" type="button" title="切换到深色外观">深色</button>
@@ -75,129 +72,152 @@
     </div>
   </header>
 
-  <div id="err" class="err"></div>
+  <div id="err" class="err" role="alert"></div>
 
-  <section class="grid">
-    <div class="card" id="t-sub"><div class="lbl">播放订阅连接</div><div class="val">-</div><div class="hint">所有频道观看客户端总数</div></div>
-    <div class="card" id="t-ch"><div class="lbl">已加入组播组</div><div class="val">-</div><div class="hint">IGMP 上游通道（含 draining）</div></div>
-    <div class="card" id="t-ws"><div class="lbl">WebSocket 控制台</div><div class="val">-</div><div class="hint">/api/ws 客户端数</div></div>
-    <div class="card" id="t-db"><div class="lbl">数据库连接池</div><div class="val">-</div><div class="hint" id="dbHint">open / idle</div></div>
-    <div class="card" id="t-src"><div class="lbl">逻辑频道</div><div class="val">-</div><div class="hint">含源的频道总数</div></div>
-    <div class="card" id="t-drop"><div class="lbl">慢客户端丢弃</div><div class="val">-</div><div class="hint" id="dropHint">累计 / 近期速率</div></div>
-    <div class="card" id="t-cpu"><div class="lbl">CPU 占用</div><div class="val">-</div><div class="hint" id="cpuHint">系统负载</div></div>
-    <div class="card" id="t-mem"><div class="lbl">内存占用</div><div class="val">-</div><div class="hint" id="memHint">引擎 RSS / 系统可用</div></div>
-    <div class="card" id="t-rx"><div class="lbl">播放下行 RX</div><div class="val">-</div><div class="hint" id="rxHint">正在播放的组播/单播地址</div></div>
-    <div class="card" id="t-tx"><div class="lbl">播放上行 TX</div><div class="val">-</div><div class="hint" id="txHint">发给播放器的字节</div></div>
-    <div class="card" id="t-redir"><div class="lbl">源准入重定向</div><div class="val">-</div><div class="hint">备份源 302 累计</div></div>
-    <div class="card" id="t-rej"><div class="lbl">无源目标拒绝</div><div class="val">-</div><div class="hint">无 active 组播 503 累计</div></div>
-  </section>
+  <main class="status-main">
+    <!-- Masthead: one calm status statement, with the live connection pill as
+         the only coloured element. Mirrors the console overview masthead. -->
+    <section class="hero" aria-labelledby="heroTitle">
+      <div class="hero-copy">
+        <div class="hero-eyebrow">连接状态</div>
+        <h2 class="hero-title" id="heroTitle">实时诊断</h2>
+        <p class="hero-lede">实时汇总引擎负载、播放带宽、客户端会话与源健康状态。</p>
+      </div>
+      <span id="conn" class="conn" data-state="loading" role="status" aria-live="polite"><span class="dot" aria-hidden="true"></span><span id="connTxt">连接中…</span></span>
+    </section>
 
-  <section class="panel">
-    <h2>资源与带宽趋势 <span class="count">CPU · 内存 · 播放带宽</span>
-      <span class="right">RX = 播放接收(组播组 + 单播上游) · TX = 播放发送(向播放器)</span></h2>
-    <div class="trend">
-      <div class="trend-box">
-        <div class="ttl">CPU <span class="mono">系统</span><span class="now" id="trCpuNow">-</span></div>
-        <canvas id="trCpu" class="trend-cv" height="60"></canvas>
-      </div>
-      <div class="trend-box">
-        <div class="ttl">播放带宽 <span class="mono">RX 下行 / TX 上行</span><span class="now" id="trNetNow">-</span></div>
-        <canvas id="trNet" class="trend-cv" height="60"></canvas>
-      </div>
-      <div class="trend-box">
-        <div class="ttl">引擎进程 <span class="mono">CPU vs RSS</span><span class="now" id="trProcNow">-</span></div>
-        <canvas id="trProc" class="trend-cv" height="60"></canvas>
-      </div>
-    </div>
-  </section>
+    <!-- All twelve live figures, re-grouped into three calm rows: playback,
+         engine resources, then protection / database counters. Every tile
+         keeps its original id so the polling script owns the values. -->
+    <section class="kpi-grid" aria-label="核心运行指标">
+      <article class="card kpi" id="t-sub"><div class="lbl">播放订阅连接</div><div class="val">-</div><div class="hint">所有频道观看客户端总数</div></article>
+      <article class="card kpi" id="t-ch"><div class="lbl">已加入组播组</div><div class="val">-</div><div class="hint">IGMP 上游通道（含 draining）</div></article>
+      <article class="card kpi" id="t-src"><div class="lbl">逻辑频道</div><div class="val">-</div><div class="hint">含源的频道总数</div></article>
+      <article class="card kpi" id="t-ws"><div class="lbl">WebSocket 控制台</div><div class="val">-</div><div class="hint">/api/ws 客户端数</div></article>
 
-  <section class="panel">
-    <div class="tabs" role="tablist" aria-label="状态详情的分区">
-      <button class="tab active" type="button" role="tab" aria-selected="true" data-tab="clients">播放客户端订阅</button>
-      <button class="tab" type="button" role="tab" aria-selected="false" data-tab="sources">逻辑频道 · 源健康与熔断器</button>
-      <button class="tab" type="button" role="tab" aria-selected="false" data-tab="log">运行日志</button>
-    </div>
-    <div class="tabpanels">
-      <div class="tabpane active" id="paneClients" role="tabpanel">
-        <div class="pane-head">
-          <span class="pane-title">播放会话</span>
-          <span class="pane-meta" id="subCount"></span>
-          <span class="pane-meta right">容量: <span id="capTxt">-</span></span>
-        </div>
-        <div class="pane-note">组播订阅与单播代理合并一张表：状态=直播 / 时移 / 回看，「频道 / 上游」点名频道与 1-based 源序号，流格式区分 TS-over-RTP、RTSP/RTP-over-TCP 与 TS-over-HTTP；组播按频道聚一条（明细里逐个踢观众），单播按客户端一行并可单独断开，空闲 30 秒后自动消失</div>
-        <div class="tblwrap" id="clientTblWrap">
-      <table>
-        <thead>
-          <tr>
-            <th>类型</th><th>频道 / 上游</th><th>状态</th><th>流格式</th>
-            <th class="num">观看 / 请求</th><th class="num">包/秒</th>
-            <th class="num">下行 RX</th><th class="num">上行 TX</th>
-            <th class="num">丢弃 / 空闲</th><th class="num">存活</th>
-          </tr>
-        </thead>
-        <tbody id="clientBody"></tbody>
-      </table>
-    </div>
-    <div id="clientEmpty" class="empty" style="display:none">暂无播放会话（组播播放或单播 / 回看时在此出现）</div>
-        <div class="counters">
-          <span>累计驱逐(drain shed): <b id="cShed">0</b></span>
-          <span>IGMP 续订: <b id="cRefresh">0</b></span>
-          <span>续订失败: <b id="cRefreshFail">0</b></span>
-          <span title="频道无人观看却没有正常开始 drain、由 rx 线程兜底释放 IGMP 的次数（期望恒为 0；持续增长说明有订阅者回收路径漏了 drain）">孤儿回收: <b id="cOrphan">0</b></span>
-          <span>同频道源重定向: <b id="cRedirect">0</b></span>
-          <span>无源目标拒绝: <b id="cReject">0</b></span>
-          <span>运行时长: <b id="cUptime">-</b></span>
-        </div>
-      </div>
+      <article class="card kpi" id="t-cpu"><div class="lbl">CPU 占用</div><div class="val">-</div><div class="hint" id="cpuHint">系统负载</div></article>
+      <article class="card kpi" id="t-mem"><div class="lbl">内存占用</div><div class="val">-</div><div class="hint" id="memHint">引擎 RSS / 系统可用</div></article>
+      <article class="card kpi" id="t-rx"><div class="lbl">播放下行 RX</div><div class="val">-</div><div class="hint" id="rxHint">正在播放的组播/单播地址</div></article>
+      <article class="card kpi" id="t-tx"><div class="lbl">播放上行 TX</div><div class="val">-</div><div class="hint" id="txHint">发给播放器的字节</div></article>
 
-      <div class="tabpane" id="paneSources" role="tabpanel">
-        <div class="pane-head">
-          <span class="pane-title">逻辑频道 · 源健康与熔断器</span>
-          <span class="pane-meta" id="srcCount"></span>
-        </div>
-        <div class="tblwrap" id="srcTblWrap">
-          <table>
-            <thead>
-              <tr><th>频道</th><th>异常源 / 状态</th><th>熔断器</th></tr>
-            </thead>
-            <tbody id="srcBody"></tbody>
-          </table>
-        </div>
-        <div id="srcEmpty" class="empty" style="display:none">暂无频道数据（可先通过 /console 导入 M3U）</div>
-      </div>
+      <article class="card kpi" id="t-drop"><div class="lbl">慢客户端丢弃</div><div class="val">-</div><div class="hint" id="dropHint">累计 / 近期速率</div></article>
+      <article class="card kpi" id="t-db"><div class="lbl">数据库连接池</div><div class="val">-</div><div class="hint" id="dbHint">open / idle</div></article>
+      <article class="card kpi" id="t-redir"><div class="lbl">源准入重定向</div><div class="val">-</div><div class="hint">备份源 302 累计</div></article>
+      <article class="card kpi" id="t-rej"><div class="lbl">无源目标拒绝</div><div class="val">-</div><div class="hint">无 active 组播 503 累计</div></article>
+    </section>
 
-      <div class="tabpane" id="paneLog" role="tabpanel">
-        <div class="pane-head">
-          <span class="pane-title">运行日志</span>
-          <span class="pane-note">tail [logging].dir · 等级为显示过滤 · 捕获级别取决于 config.toml [logging].level</span>
+    <section class="panel trend-panel" aria-labelledby="trendTitle">
+      <div class="panel-head">
+        <div class="panel-heading">
+          <h2 class="panel-title" id="trendTitle">资源与带宽趋势</h2>
+          <p class="panel-sub">CPU · 内存 · 播放带宽</p>
         </div>
-        <div class="logbar">
-          <select id="logFile" title="日志文件（默认最新）"></select>
-          <button id="logDel" type="button" title="删除所选的历史（非当日）日志文件">删除所选</button>
-          <select id="logLevel" title="只显示 ≥ 该级别">
-            <option value="all">全部级别</option>
-            <option value="trace">TRACE</option>
-            <option value="debug">DEBUG</option>
-            <option value="info" selected>INFO</option>
-            <option value="warn">WARN</option>
-            <option value="error">ERROR</option>
-          </select>
-          <input type="text" id="logQ" placeholder="关键字过滤…" style="width:150px">
-          <button id="logClear" type="button">清屏</button>
-          <label class="chkLbl"><input type="checkbox" id="logFollow" checked> 自动滚动</label>
-          <button id="logBottom" type="button">回到底部</button>
-        </div>
-        <div id="logBox" class="logbox"><div class="empty">日志加载中…</div></div>
-        <div id="logMeta" class="logmeta"></div>
+        <p class="panel-note trend-note"><span class="trend-key key-rx" aria-hidden="true"></span>RX = 播放接收(组播组 + 单播上游)<span class="key-sep">·</span><span class="trend-key key-tx" aria-hidden="true"></span>TX = 播放发送(向播放器)</p>
       </div>
-    </div>
-  </section>
+      <div class="trend">
+        <div class="trend-box trend-cpu">
+          <div class="ttl"><span class="trend-name"><span class="trend-key key-cpu" aria-hidden="true"></span>CPU <span class="mono">系统</span></span><span class="now" id="trCpuNow">-</span></div>
+          <canvas id="trCpu" class="trend-cv" height="116" role="img" aria-label="CPU 系统占用历史趋势">CPU 系统占用历史趋势图</canvas>
+        </div>
+        <div class="trend-box trend-net">
+          <div class="ttl"><span class="trend-name"><span class="trend-key key-net" aria-hidden="true"></span>播放带宽 <span class="mono">RX 下行 / TX 上行</span></span><span class="now" id="trNetNow">-</span></div>
+          <canvas id="trNet" class="trend-cv" height="116" role="img" aria-label="播放带宽 RX 下行与 TX 上行历史趋势">播放带宽历史趋势图</canvas>
+        </div>
+        <div class="trend-box trend-proc">
+          <div class="ttl"><span class="trend-name"><span class="trend-key key-proc" aria-hidden="true"></span>引擎进程 <span class="mono">CPU vs RSS</span></span><span class="now" id="trProcNow">-</span></div>
+          <canvas id="trProc" class="trend-cv" height="116" role="img" aria-label="引擎进程 CPU 与常驻内存历史趋势">引擎进程历史趋势图</canvas>
+        </div>
+      </div>
+    </section>
+
+    <section class="panel diag-panel" aria-label="实时明细">
+      <div class="diag-bar">
+        <div class="tabs" role="tablist" aria-label="状态详情的分区">
+          <button class="tab active" type="button" role="tab" id="tabClients" aria-controls="paneClients" aria-selected="true" aria-label="播放客户端订阅" data-tab="clients"><span class="tab-wide">播放客户端订阅</span><span class="tab-compact" aria-hidden="true">播放订阅</span></button>
+          <button class="tab" type="button" role="tab" id="tabSources" aria-controls="paneSources" aria-selected="false" aria-label="逻辑频道 · 源健康与熔断器" data-tab="sources"><span class="tab-wide">逻辑频道 · 源健康与熔断器</span><span class="tab-compact" aria-hidden="true">源健康与熔断器</span></button>
+          <button class="tab" type="button" role="tab" id="tabLog" aria-controls="paneLog" aria-selected="false" aria-label="运行日志" data-tab="log">运行日志</button>
+        </div>
+      </div>
+      <div class="tabpanels">
+        <div class="tabpane active" id="paneClients" role="tabpanel" aria-labelledby="tabClients">
+          <div class="pane-head">
+            <span class="pane-title">播放会话</span>
+            <span class="pane-meta" id="subCount"></span>
+            <span class="pane-meta right">容量: <span id="capTxt">-</span></span>
+          </div>
+          <p class="pane-note">组播订阅与单播代理合并一张表：状态=直播 / 时移 / 回看，「频道 / 上游」点名频道与 1-based 源序号，流格式区分 TS-over-RTP、RTSP/RTP-over-TCP 与 TS-over-HTTP；组播按频道聚一条（明细里逐个踢观众），单播按客户端一行并可单独断开，空闲 30 秒后自动消失</p>
+          <div class="tblwrap" id="clientTblWrap">
+            <table>
+              <thead>
+                <tr>
+                  <th>类型</th><th>频道 / 上游</th><th>状态</th><th>流格式</th>
+                  <th class="num">观看 / 请求</th><th class="num">包/秒</th>
+                  <th class="num">下行 RX</th><th class="num">上行 TX</th>
+                  <th class="num">丢弃 / 空闲</th><th class="num">存活</th>
+                </tr>
+              </thead>
+              <tbody id="clientBody"></tbody>
+            </table>
+          </div>
+          <div id="clientEmpty" class="empty" style="display:none">暂无播放会话（组播播放或单播 / 回看时在此出现）</div>
+          <div class="counters">
+            <span>累计驱逐(drain shed): <b id="cShed">0</b></span>
+            <span>IGMP 续订: <b id="cRefresh">0</b></span>
+            <span>续订失败: <b id="cRefreshFail">0</b></span>
+            <span title="频道无人观看却没有正常开始 drain、由 rx 线程兜底释放 IGMP 的次数（期望恒为 0；持续增长说明有订阅者回收路径漏了 drain）">孤儿回收: <b id="cOrphan">0</b></span>
+            <span>同频道源重定向: <b id="cRedirect">0</b></span>
+            <span>无源目标拒绝: <b id="cReject">0</b></span>
+            <span>运行时长: <b id="cUptime">-</b></span>
+          </div>
+        </div>
+
+        <div class="tabpane" id="paneSources" role="tabpanel" aria-labelledby="tabSources">
+          <div class="pane-head">
+            <span class="pane-title">逻辑频道 · 源健康与熔断器</span>
+            <span class="pane-meta" id="srcCount"></span>
+          </div>
+          <div class="tblwrap" id="srcTblWrap">
+            <table>
+              <thead>
+                <tr><th>频道</th><th>异常源 / 状态</th><th>熔断器</th></tr>
+              </thead>
+              <tbody id="srcBody"></tbody>
+            </table>
+          </div>
+          <div id="srcEmpty" class="empty" style="display:none">暂无频道数据（可先通过 /console 导入 M3U）</div>
+        </div>
+
+        <div class="tabpane" id="paneLog" role="tabpanel" aria-labelledby="tabLog">
+          <div class="pane-head">
+            <span class="pane-title">运行日志</span>
+          </div>
+          <p class="pane-note">tail [logging].dir · 等级为显示过滤 · 捕获级别取决于 config.toml [logging].level</p>
+          <div class="logbar">
+            <select id="logFile" title="日志文件（默认最新）" aria-label="日志文件"></select>
+            <button id="logDel" type="button" title="删除所选的历史（非当日）日志文件">删除所选</button>
+            <select id="logLevel" title="只显示 ≥ 该级别" aria-label="日志等级过滤">
+              <option value="all">全部级别</option>
+              <option value="trace">TRACE</option>
+              <option value="debug">DEBUG</option>
+              <option value="info" selected>INFO</option>
+              <option value="warn">WARN</option>
+              <option value="error">ERROR</option>
+            </select>
+            <input type="text" id="logQ" placeholder="关键字过滤…" aria-label="日志关键字过滤">
+            <button id="logClear" type="button">清屏</button>
+            <label class="chkLbl"><input type="checkbox" id="logFollow" checked> 自动滚动</label>
+            <button id="logBottom" type="button">回到底部</button>
+          </div>
+          <div id="logBox" class="logbox"><div class="empty">日志加载中…</div></div>
+          <div id="logMeta" class="logmeta"></div>
+        </div>
+      </div>
+    </section>
+  </main>
 
   <footer>
-    OmniIPTV Engine <span id="ftVer">v-</span>
-    <span class="ft-sep">·</span>状态页
-    <span class="ft-sep">·</span><a href="https://github.com/CGG888/OmniIPTV_Engine" target="_blank" rel="noopener">github.com/CGG888/OmniIPTV_Engine</a>
-    <span class="ft-sub">数据每 2 秒刷新 · 实时诊断 /api/diag</span>
+    <span class="ft-main">OmniIPTV Engine <span id="ftVer">v-</span><span class="ft-sep">·</span>状态页<span class="ft-sep">·</span><a href="https://github.com/CGG888/OmniIPTV_Engine" target="_blank" rel="noopener">github.com/CGG888/OmniIPTV_Engine</a></span>
+    <span class="ft-sub">数据每 <span id="ftRefresh">2</span> 秒刷新 · 实时诊断 /api/diag</span>
   </footer>
 </div>
 

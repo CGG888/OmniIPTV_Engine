@@ -134,7 +134,7 @@ function epgLogosRender() {
     if (epgLogoPagerSync) epgLogoPagerSync(0, 1);
     return;
   }
-  var hh = ['<table class="tbl"><thead><tr><th>#</th><th>频道</th><th>key</th><th>状态</th><th>大小</th><th>错误</th><th>操作</th></tr></thead><tbody>'];
+  var hh = ['<table class="tbl epg-logo-table"><thead><tr><th>#</th><th>频道</th><th>key</th><th>状态</th><th>大小</th><th>错误</th><th>操作</th></tr></thead><tbody>'];
   shown.forEach(function (r) {
     var st = !r.has_url
       ? '<span class="badge b-gray">无URL</span>'
@@ -225,6 +225,33 @@ function epgStatsLoad() {
 }
 
 
+// Copy column headings onto each cell so narrow screens can lay the same
+// table out as labelled cards without changing the data or desktop columns.
+function epgLabelTables(root) {
+  if (!root || !root.querySelectorAll) return;
+  Array.prototype.forEach.call(root.querySelectorAll("table.tbl"), function (tbl) {
+    var heads = tbl.querySelectorAll("thead th");
+    if (!heads.length) return;
+    Array.prototype.forEach.call(tbl.querySelectorAll("tbody tr"), function (tr) {
+      Array.prototype.forEach.call(tr.children, function (td, i) {
+        if (td.tagName === "TD" && heads[i]) {
+          td.setAttribute("data-label", heads[i].textContent.trim());
+        }
+      });
+    });
+    tbl.setAttribute("data-label-ready", "1");
+  });
+}
+
+// Tables are rendered asynchronously in several places; one observer keeps
+// labels in sync for the whole pane, including job rows refreshed every 3 s.
+function epgWatchTables(root) {
+  epgLabelTables(root);
+  if (!root || !window.MutationObserver || root._epgTableWatch) return;
+  root._epgTableWatch = new MutationObserver(function () { epgLabelTables(root); });
+  root._epgTableWatch.observe(root, { childList: true, subtree: true });
+}
+
 function renderEpgUI() {
   var body = document.getElementById("epgBody");
   if (!body) return;
@@ -245,6 +272,7 @@ function renderEpgUI() {
         return;
       }
       body.innerHTML = epgPanes(st.data || {}, lg.data || {});
+      epgWatchTables(body);
       epgJobAutoRefresh((st.data && st.data.job) || {});
       epgStatsLoad();
       epgLogoBindPager();
@@ -290,7 +318,7 @@ function epgJobBodyHtml(job) {
     (job.daily_last_ms ? " · 最近定时 " + new Date(job.daily_last_ms).toLocaleTimeString() : "") +
     "</p>");
   if (last.length) {
-    s.push('<table class="tbl"><thead><tr><th>时间</th><th>Provider</th><th>结果</th><th>read/kept/changed</th><th>错误</th></tr></thead><tbody>');
+    s.push('<table class="tbl epg-job-table"><thead><tr><th>时间</th><th>Provider</th><th>结果</th><th>read/kept/changed</th><th>错误</th></tr></thead><tbody>');
     last.forEach(function (r) {
       var okTxt = r.ok
         ? (r.not_modified
@@ -363,7 +391,7 @@ function epgPanes(st, lg) {
   if (!provs.length) {
     h.push('<p class="note">暂无 provider —— 添加一个 XMLTV 源后点「立即抓取全部」。</p>');
   } else {
-    h.push('<table class="tbl"><thead><tr><th>#</th><th>名称</th><th>类型</th><th>URL</th><th>优先级</th><th>启用</th><th>操作</th></tr></thead><tbody>');
+    h.push('<table class="tbl epg-provider-table"><thead><tr><th>#</th><th>名称</th><th>类型</th><th>URL</th><th>优先级</th><th>启用</th><th>操作</th></tr></thead><tbody>');
     provs.forEach(function (p) {
       var stb = p.enabled ? '<span class="badge b-green">on</span>' : '<span class="badge b-gray">off</span>';
       var cd = p.cooldown_until_ms || 0;
@@ -540,7 +568,7 @@ function epgCoverageLoad() {  var box = document.getElementById("epgCov");
     var groups = j.data.groups || [];
     epgCovGroups = groups;
     if (!groups.length) { box.innerHTML = '<p class="note">暂无频道分组数据。</p>'; return; }
-    var hh = ['<table class="tbl"><thead><tr><th>分组</th><th>频道</th><th>有EPG</th><th>无EPG</th><th>台标ok</th><th>有台标URL</th><th></th></tr></thead><tbody>'];
+    var hh = ['<table class="tbl epg-cov-table"><thead><tr><th>分组</th><th>频道</th><th>有EPG</th><th>无EPG</th><th>台标ok</th><th>有台标URL</th><th></th></tr></thead><tbody>'];
     groups.forEach(function (g, idx) {
       var jump = g.group ? epgAct("跳转", "epgJumpGroup(" + idx + ")") : "";
       hh.push("<tr><td>" + epgEsc(g.group || "(未分组)") + "</td><td>" + g.total + "</td><td>" +
@@ -636,7 +664,7 @@ function epgProbeRun() {
     var cands = j.data.candidates || [];
     epgProbeCands = cands;
     if (!cands.length) { out.innerHTML = '<p class="note">无候选（阈值 ' + j.data.threshold + '）。</p>'; return; }
-    var hh = ['<table class="tbl"><thead><tr><th>#</th><th>频道</th><th>tvg-id</th><th>距离</th><th>置信度</th><th>操作</th></tr></thead><tbody>'];
+    var hh = ['<table class="tbl epg-probe-table"><thead><tr><th>#</th><th>频道</th><th>tvg-id</th><th>距离</th><th>置信度</th><th>操作</th></tr></thead><tbody>'];
     cands.forEach(function (c) {
       var acts = epgAct("查节目", "epgShowProgram(" + c.number + ")");
       if (c.tvg_id) acts += epgAct("绑定tvg-id", "epgBind(" + c.number + ")");
@@ -670,13 +698,14 @@ function epgShowProgram(number) {
       body.innerHTML = '<p class="note">该 key 当日无节目（可能未抓取/未绑定，先「绑定tvg-id」再触发抓取）。</p>';
       return;
     }
-    var hh = ['<table class="tbl"><thead><tr><th>时间</th><th>节目</th><th>描述</th></tr></thead><tbody>'];
+    var hh = ['<table class="tbl epg-program-table"><thead><tr><th>时间</th><th>节目</th><th>描述</th></tr></thead><tbody>'];
     prog.forEach(function (p) {
       var t = epgHm(p.start_time) + "–" + epgHm(p.end_time);
       hh.push("<tr><td>" + epgEsc(t) + "</td><td>" + epgEsc(p.program_name) + "</td><td>" + epgEsc(p.description || "") + "</td></tr>");
     });
     hh.push("</tbody></table>");
     body.innerHTML = hh.join("");
+    epgLabelTables(body);
   }).catch(function () { if (body) body.innerHTML = epgDisabledPane("网络错误"); });
 }
 function epgBind(number) {

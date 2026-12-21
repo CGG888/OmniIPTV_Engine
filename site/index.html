@@ -3,7 +3,7 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <meta name="theme-color" content="#080b1a">
+  <meta name="theme-color" content="#e0e5ec">
   <title>OmniIPTV Engine — 把运营商组播与单播变成 HTTP 流</title>
   <meta name="description" content="OmniIPTV Engine 是面向家庭与小型场景的 IPTV 智能网关：Rust 编写，支持组播转 HTTP、FCC 快速换台、回看代理、EPG 与 OpenWrt 集成。">
   <meta property="og:type" content="website">
@@ -15,6 +15,8 @@
   <link rel="canonical" href="https://cgg888.github.io/OmniIPTV_Engine/">
   <link rel="icon" href="./assets/favicon.ico" sizes="any">
   <link rel="icon" href="./assets/icon.png" type="image/png">
+  <script>(()=>{try{const m=localStorage.getItem("omniiptv_ui_mode");const a=localStorage.getItem("omniiptv_ui_accent");const d=document.documentElement;d.dataset.mode=m==="light"||m==="dark"?m:(matchMedia("(prefers-color-scheme: dark)").matches?"dark":"light");d.dataset.accent=["indigo","teal","magenta","amber"].includes(a)?a:"indigo";const t=document.querySelector('meta[name="theme-color"]');if(t)t.content=d.dataset.mode==="dark"?"#2e333b":"#e0e5ec";}catch(e){document.documentElement.dataset.mode="light";document.documentElement.dataset.accent="indigo";}})();</script>
+
   <link rel="stylesheet" href="./assets/site.css">
   <script type="module" src="./assets/app.js"></script>
 </head>
@@ -35,6 +37,8 @@
         <a href="./config.html">配置文件</a>
       </nav>
       <div class="nav-actions">
+        <button class="nav-tool" type="button" data-theme-toggle aria-label="切换到深色主题" title="切换到深色主题"><svg class="icon-when-dark" viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M20.5 14.2A8.5 8.5 0 1 1 9.8 3.5a6.8 6.8 0 0 0 10.7 10.7Z"/></svg><svg class="icon-when-light" viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="4"/><path d="M12 2.5v2.2M12 19.3v2.2M4.6 4.6l1.6 1.6M17.8 17.8l1.6 1.6M2.5 12h2.2M19.3 12h2.2M4.6 19.4l1.6-1.6M17.8 6.2l1.6-1.6"/></svg><span data-theme-label>深色</span></button>
+        <button class="nav-tool" type="button" data-accent-toggle aria-label="切换配色，当前靛蓝" title="切换配色：靛蓝 / 青蓝 / 品红 / 琥珀"><span class="accent-dot" aria-hidden="true"></span><span data-accent-label>靛蓝</span></button>
         <a class="nav-github" href="https://github.com/CGG888/OmniIPTV_Engine" target="_blank" rel="noopener noreferrer" aria-label="在 GitHub 查看 OmniIPTV Engine">
           <svg class="icon" aria-hidden="true"><use href="./assets/icons.svg#i-github"></use></svg><span>GitHub</span>
         </a>
@@ -73,42 +77,37 @@
               <span class="deck-live">FLOW</span>
             </div>
             <div class="deck-screen">
-              <svg class="signal-svg" viewBox="0 0 400 192" role="img" aria-label="FCC 单播与运营商组播两路信号汇入 OmniIPTV Engine，再由 HTTP 统一输出到电视、手机与机顶盒">
-                <defs>
-                  <linearGradient id="hub-grad" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#332a8a"/><stop offset="1" stop-color="#162c56"/></linearGradient>
-                  <radialGradient id="hub-glow"><stop offset="0" stop-color="#8e7bff" stop-opacity=".5"/><stop offset="1" stop-color="#8e7bff" stop-opacity="0"/></radialGradient>
-                </defs>
-                <circle cx="205" cy="96" r="68" fill="url(#hub-glow)" opacity=".55"/>
-                <path class="wire wire--fcc" d="M134 36 C160 36 161 62 181 73"/>
-                <path class="wire wire--mcast" d="M134 150 C161 150 161 132 181 120"/>
-                <path class="wire wire--out" d="M241 96 H270"/>
+              <svg class="signal-svg" viewBox="0 0 420 208" role="img" aria-label="FCC 单播与运营商组播两路信号汇入 OmniIPTV Engine，再由 HTTP 统一输出到电视、手机与机顶盒">
+                <path class="wire wire--fcc" d="M154 38 C186 38 182 66 199 79"/>
+                <path class="wire wire--mcast" d="M154 170 C186 170 182 142 199 129"/>
+                <path class="wire wire--out" d="M258 104 H272"/>
                 <g>
-                  <rect class="node-bg" x="2" y="14" width="132" height="44" rx="12"/>
-                  <circle cx="23" cy="36" r="8" fill="rgba(255,182,92,.12)" stroke="#ffb65c" stroke-width="1.2"/>
-                  <path d="M23 31v10M20 36h6" stroke="#ffb65c" stroke-width="1.4" stroke-linecap="round"/>
-                  <text class="lane-label" x="40" y="34">FCC 单播</text>
-                  <text x="40" y="48">第一帧 · 低延迟起播</text>
+                  <rect class="node-bg" x="4" y="12" width="150" height="52" rx="14"/>
+                  <circle cx="27" cy="38" r="9" class="glyph-dot-fcc"/>
+                  <path class="glyph-fcc" d="M27 33v10M22 38h10" fill="none" stroke-width="1.5" stroke-linecap="round"/>
+                  <text class="lane-label" x="44" y="34">FCC 单播</text>
+                  <text x="44" y="50">第一帧 · 低延迟起播</text>
                 </g>
                 <g>
-                  <rect class="node-bg" x="2" y="128" width="132" height="44" rx="12"/>
-                  <circle cx="23" cy="150" r="8" fill="rgba(142,123,255,.15)" stroke="#a79aff" stroke-width="1.2"/>
-                  <circle cx="23" cy="150" r="2.4" fill="#a79aff"/>
-                  <path d="M18 146c.8-.9 1.9-1.5 3.1-1.8M27 142.7c1.2.3 2.3.9 3.1 1.8M16 143.4c1.8-1.8 4.2-2.7 6.7-2.7M28.2 140.7c2.5 0 4.9.9 6.7 2.7" fill="none" stroke="#a79aff" stroke-width="1.1" stroke-linecap="round"/>
-                  <text class="lane-label" x="40" y="148">运营商组播</text>
-                  <text x="40" y="162">持续供流 · 稳定接管</text>
+                  <rect class="node-bg" x="4" y="144" width="150" height="52" rx="14"/>
+                  <circle cx="27" cy="170" r="9" class="glyph-dot-fcc"/>
+                  <circle cx="27" cy="170" r="2.4" class="glyph-dot"/>
+                  <path class="glyph-mcast" d="M22 166c.8-.9 1.9-1.5 3.1-1.8M31 162.7c1.2.3 2.3.9 3.1 1.8M20 163.4c1.8-1.8 4.2-2.7 6.7-2.7M32.2 160.7c2.5 0 4.9.9 6.7 2.7" fill="none" stroke-width="1.1" stroke-linecap="round"/>
+                  <text class="lane-label" x="44" y="157">运营商组播</text>
+                  <text x="44" y="173">持续供流 · 稳定接管</text>
                 </g>
                 <g>
-                  <circle cx="205" cy="96" r="38" fill="url(#hub-grad)" stroke="rgba(194,185,255,.62)" stroke-width="1.3"/>
-                  <circle cx="205" cy="96" r="29" fill="none" stroke="rgba(220,227,255,.16)" stroke-width="1"/>
-                  <path d="M198 84.5v23l19-11.5z" fill="#fff"/>
-                  <circle class="beacon" cx="205" cy="58" r="3"/>
+                  <circle class="hub-core" cx="216" cy="104" r="42"/>
+                  <circle class="hub-inner" cx="216" cy="104" r="32"/>
+                  <path d="M208 91.5 v25 l21-12.5 z" fill="#fff"/>
+                  <circle class="beacon" cx="216" cy="62" r="3.5"/>
                 </g>
                 <g>
-                  <rect class="node-bg" x="270" y="63" width="125" height="66" rx="15" stroke="rgba(76,227,194,.32)"/>
-                  <rect x="285" y="77" width="24" height="17" rx="3" fill="rgba(76,227,194,.1)" stroke="#4ce3c2" stroke-width="1.2"/>
-                  <path d="M291 99h12M297 94v5" stroke="#4ce3c2" stroke-width="1.2" stroke-linecap="round"/>
-                  <text class="lane-label" x="319" y="86">HTTP</text>
-                  <text x="285" y="116">电视 · 手机 · 影视壳</text>
+                  <rect class="node-bg" x="272" y="68" width="140" height="72" rx="16"/>
+                  <rect class="glyph-tv" x="288" y="82" width="26" height="18" rx="4"/>
+                  <path class="glyph-tv-line" d="M295 107h12M301 100v7" fill="none" stroke-width="1.5" stroke-linecap="round"/>
+                  <text class="lane-label" x="324" y="92">HTTP</text>
+                  <text x="288" y="122">电视 · 手机 · 影视壳</text>
                 </g>
               </svg>
               <div class="deck-readout">
@@ -327,7 +326,7 @@
     <section class="section" aria-labelledby="cta-title">
       <div class="wrap">
         <div class="cta">
-          <span class="eyebrow eyebrow--aqua" style="justify-content:center">Open source · GPLv2</span>
+          <span class="eyebrow eyebrow--aqua">Open source · GPLv2</span>
           <h2 id="cta-title">让下一块屏幕，接上信号。</h2>
           <p>查看源码、下载适合你设备架构的安装包，或者先亲手试一下地址构造与安装命令。</p>
           <div class="cta-actions">

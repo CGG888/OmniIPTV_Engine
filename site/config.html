@@ -3,7 +3,7 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <meta name="theme-color" content="#080b1a">
+  <meta name="theme-color" content="#e0e5ec">
   <title>配置文件 — OmniIPTV Engine</title>
   <meta name="description" content="OmniIPTV Engine 配置文件详解：TOML 键名、示例值、接线状态与生效时机，覆盖 server、network、timeshift、failover、database、EPG、台标、视频快照与日志，并列出仅解析未接线的键。">
   <meta property="og:type" content="article">
@@ -15,6 +15,8 @@
   <link rel="canonical" href="https://cgg888.github.io/OmniIPTV_Engine/config.html">
   <link rel="icon" href="./assets/favicon.ico" sizes="any">
   <link rel="icon" href="./assets/icon.png" type="image/png">
+  <script>(()=>{try{const m=localStorage.getItem("omniiptv_ui_mode");const a=localStorage.getItem("omniiptv_ui_accent");const d=document.documentElement;d.dataset.mode=m==="light"||m==="dark"?m:(matchMedia("(prefers-color-scheme: dark)").matches?"dark":"light");d.dataset.accent=["indigo","teal","magenta","amber"].includes(a)?a:"indigo";const t=document.querySelector('meta[name="theme-color"]');if(t)t.content=d.dataset.mode==="dark"?"#2e333b":"#e0e5ec";}catch(e){document.documentElement.dataset.mode="light";document.documentElement.dataset.accent="indigo";}})();</script>
+
   <link rel="stylesheet" href="./assets/site.css">
   <script type="module" src="./assets/app.js"></script>
 </head>
@@ -35,6 +37,8 @@
         <a href="./config.html" aria-current="page">配置文件</a>
       </nav>
       <div class="nav-actions">
+        <button class="nav-tool" type="button" data-theme-toggle aria-label="切换到深色主题" title="切换到深色主题"><svg class="icon-when-dark" viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M20.5 14.2A8.5 8.5 0 1 1 9.8 3.5a6.8 6.8 0 0 0 10.7 10.7Z"/></svg><svg class="icon-when-light" viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="4"/><path d="M12 2.5v2.2M12 19.3v2.2M4.6 4.6l1.6 1.6M17.8 17.8l1.6 1.6M2.5 12h2.2M19.3 12h2.2M4.6 19.4l1.6-1.6M17.8 6.2l1.6-1.6"/></svg><span data-theme-label>深色</span></button>
+        <button class="nav-tool" type="button" data-accent-toggle aria-label="切换配色，当前靛蓝" title="切换配色：靛蓝 / 青蓝 / 品红 / 琥珀"><span class="accent-dot" aria-hidden="true"></span><span data-accent-label>靛蓝</span></button>
         <a class="nav-github" href="https://github.com/CGG888/OmniIPTV_Engine" target="_blank" rel="noopener noreferrer" aria-label="在 GitHub 查看 OmniIPTV Engine">
           <svg class="icon" aria-hidden="true"><use href="./assets/icons.svg#i-github"></use></svg><span>GitHub</span>
         </a>
@@ -57,6 +61,10 @@
           <span><svg class="icon" aria-hidden="true"><use href="./assets/icons.svg#i-package"></use></svg>TOML · schema v1</span>
           <span><svg class="icon" aria-hidden="true"><use href="./assets/icons.svg#i-shield"></use></svg>启动时读取 · 无热重载</span>
           <span><svg class="icon" aria-hidden="true"><use href="./assets/icons.svg#i-broadcast"></use></svg>逐键标注接线状态</span>
+        </div>
+        <div class="config-filter" role="search">
+          <label for="config-filter"><svg class="icon" aria-hidden="true"><use href="./assets/icons.svg#i-grid"></use></svg><input id="config-filter" type="search" data-config-filter placeholder="搜索配置键或说明，例如 epg、fcc、热重载" autocomplete="off" spellcheck="false" aria-describedby="config-filter-count"></label>
+          <span class="filter-count" id="config-filter-count" role="status" aria-live="polite">共 <b data-filter-count>17</b> 节 · 输入关键词筛选</span>
         </div>
       </div>
     </section>
@@ -92,6 +100,7 @@
       </aside>
 
       <article class="guide-main">
+      <p class="config-empty" data-config-empty role="status" hidden>没有匹配的配置小节。请换一个关键词，或清空搜索查看全部内容。</p>
         <section class="guide-section" id="overview">
           <h2>先读这一节：从写下配置到真正生效</h2>
           <p>引擎使用 <strong>TOML</strong> 格式，仓库根目录的 <code>config.toml.example</code> 是逐行注释的完整示例（约 380 行），本页所有键名、默认值与示例值都以它和对应源码为准。实际运行读取的是你部署位置的 <code>config.toml</code>，它不是示例文件本身。</p>

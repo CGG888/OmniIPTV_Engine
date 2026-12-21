@@ -25,6 +25,35 @@
 
   var $ = function (id) { return document.getElementById(id); };
 
+  // Render one headline figure as a large tabular number + a quiet unit, so
+  // "41.1 MB" reads as one calm metric instead of a line of body text.
+  // Only presentation changes: callers still pass the exact measured value.
+  function setMetric(id, value) {
+    var el = $(id);
+    if (!el) return;
+    var box = el.querySelector(".val");
+    if (!box) return;
+    var txt = String(value == null ? "-" : value).trim();
+    var m = /^([-+]?\d[\d,]*(?:\.\d+)?)(.*)$/.exec(txt);
+    box.innerHTML = "";
+    var num = document.createElement("span");
+    num.className = "kpi-num";
+    var unitTxt = "";
+    if (m) {
+      num.textContent = m[1] + (m[2] === "%" ? "%" : "");
+      unitTxt = m[2] === "%" ? "" : m[2].trim();
+    } else {
+      num.textContent = txt;
+    }
+    box.appendChild(num);
+    if (unitTxt) {
+      var unit = document.createElement("span");
+      unit.className = "kpi-unit";
+      unit.textContent = unitTxt;
+      box.appendChild(unit);
+    }
+  }
+
   // ---- log viewer state ----
   var logFiles = [];
   var logCurFile = "";
@@ -60,7 +89,9 @@
   }
   function fmtGB(v) { return (v / 1e9).toFixed(2) + " GB"; }
 
-  // Draw one or two series as a line chart on the given canvas.
+  // Draw one or two series as a soft line chart on the given canvas: three
+  // hairline guides, rounded 2px strokes and an optional translucent area for
+  // the primary series. Colours always come from the active theme tokens.
   function drawSeries(canvas, series, fixedMax) {
     if (!canvas) return;
     var ctx = canvas.getContext("2d");
@@ -83,18 +114,58 @@
     var n = 0;
     series.forEach(function (s) { n = Math.max(n, s.data.length); });
     if (n < 2) return;
-    var pad = 2;
+    var pad = 3;
+    var plotH = ch - pad * 2;
+    // Horizontal guides only — they orient the eye without becoming chart junk.
+    ctx.save();
+    ctx.strokeStyle = chartVar("--line-soft", "rgba(128,128,128,.22)");
+    ctx.lineWidth = 1;
+    ctx.beginPath();
+    for (var g = 0; g <= 2; g++) {
+      var gy = Math.round(pad + plotH * g / 2) + 0.5;
+      ctx.moveTo(pad, gy);
+      ctx.lineTo(cw - pad, gy);
+    }
+    ctx.stroke();
+    ctx.restore();
     series.forEach(function (s) {
       var pts = s.data.length;
-      ctx.strokeStyle = s.color;
-      ctx.lineWidth = 1.5;
-      ctx.beginPath();
-      for (var i = 0; i < pts; i++) {
-        var x = pad + (i / (n - 1)) * (cw - pad * 2);
-        var y = ch - pad - (Math.max(0, Math.min(s.data[i], max)) / max) * (ch - pad * 2);
-        if (i === 0) ctx.moveTo(x, y); else ctx.lineTo(x, y);
+      if (!pts) return;
+      function trace() {
+        for (var i = 0; i < pts; i++) {
+          var x = pad + (i / (n - 1)) * (cw - pad * 2);
+          var y = ch - pad - (Math.max(0, Math.min(s.data[i], max)) / max) * plotH;
+          if (i === 0) ctx.moveTo(x, y); else ctx.lineTo(x, y);
+        }
       }
+      if (s.fill && n > 1) {
+        ctx.save();
+        ctx.beginPath();
+        trace();
+        ctx.lineTo(cw - pad, ch - pad);
+        ctx.lineTo(pad, ch - pad);
+        ctx.closePath();
+        ctx.globalAlpha = 0.10;
+        ctx.fillStyle = s.color;
+        ctx.fill();
+        ctx.restore();
+      }
+      ctx.save();
+      ctx.strokeStyle = s.color;
+      ctx.lineWidth = 2;
+      ctx.lineJoin = "round";
+      ctx.lineCap = "round";
+      ctx.beginPath();
+      trace();
       ctx.stroke();
+      // A small endpoint marks the newest sample.
+      var lx = pad + ((pts - 1) / (n - 1)) * (cw - pad * 2);
+      var ly = ch - pad - (Math.max(0, Math.min(s.data[pts - 1], max)) / max) * plotH;
+      ctx.fillStyle = s.color;
+      ctx.beginPath();
+      ctx.arc(lx, ly, 2.4, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.restore();
     });
   }
 
@@ -104,14 +175,14 @@
         rxEl = $("t-rx"), txEl = $("t-tx");
 
     var cpu = s.cpu_pct || 0, proc = s.proc_cpu_pct || 0;
-    cpuEl.querySelector(".val").textContent = cpu.toFixed(0) + "%";
+    setMetric("t-cpu", cpu.toFixed(0) + "%");
     $("cpuHint").textContent = "系统负载 · 引擎进程 " + proc.toFixed(0) + "% / " + (s.ncpu || 1) + " 核";
     cpuEl.classList.remove("warn", "bad", "warn2");
     if (cpu > 90) cpuEl.classList.add("bad");
     else if (cpu > 70) cpuEl.classList.add("warn2");
 
     var rss = s.proc_rss_kb || 0, mt = s.mem_total_kb || 0, ma = s.mem_avail_kb || 0;
-    memEl.querySelector(".val").textContent = (rss / 1024).toFixed(1) + " MB";
+    setMetric("t-mem", (rss / 1024).toFixed(1) + " MB");
     var usedPct = mt ? (100 * (mt - ma) / mt) : 0;
     $("memHint").textContent = "引擎 RSS · 系统已用 " + usedPct.toFixed(0) + "% (可用 " +
       (ma / 1048576).toFixed(1) + "G / " + (mt / 1048576).toFixed(1) + "G)";
@@ -120,8 +191,8 @@
     else if (usedPct > 75) memEl.classList.add("warn2");
 
     var rx = s.play_rx_bps || 0, tx = s.play_tx_bps || 0;
-    rxEl.querySelector(".val").textContent = fmtBps(rx);
-    txEl.querySelector(".val").textContent = fmtBps(tx);
+    setMetric("t-rx", fmtBps(rx));
+    setMetric("t-tx", fmtBps(tx));
     // Main figure = play traffic (matched by the playing multicast ip:port / unicast
     // upstream host:port; the engine's own in-process ledger). The per-NIC "IPTV line"
     // reading that used to sit on a second line was removed on 2026-10-11: it made the
@@ -148,24 +219,30 @@
 
   // A canvas paint cannot read CSS variables, so resolve one to its current
   // computed value: the trend lines then follow whatever skin is active.
-  function chartVar(name) {
+  function chartVar(name, fallback) {
     var v = (getComputedStyle(document.documentElement).getPropertyValue(name) || "").trim();
-    return v || "#888888"; // theme.css always defines these; this is a fallback
+    return v || fallback || "#888888"; // theme.css always defines these; this is a fallback
   }
 
   function drawTrends() {
-    drawSeries($("trCpu"), [{ data: histCpu, color: chartVar("--chart-cpu") }], 100);
+    drawSeries($("trCpu"), [{ data: histCpu, color: chartVar("--chart-cpu"), fill: true }], 100);
     drawSeries($("trNet"), [
-      { data: histRx, color: chartVar("--chart-rx") },
+      { data: histRx, color: chartVar("--chart-rx"), fill: true },
       { data: histTx, color: chartVar("--chart-tx") },
     ], 0);
-    drawSeries($("trProc"), [{ data: histProc, color: chartVar("--chart-proc") }], 0);
+    drawSeries($("trProc"), [{ data: histProc, color: chartVar("--chart-proc"), fill: true }], 0);
   }
 
   // Repaint with the new palette when the user switches skin (same history).
   // The first uithemechange fires while <head> is parsed - before this file
   // runs - so it is only missed once, and the next poll paints correctly.
   document.addEventListener("uithemechange", drawTrends);
+  // Canvas bitmaps do not follow CSS layout; redraw once the new width settles.
+  var trendResizeTimer = null;
+  window.addEventListener("resize", function () {
+    if (trendResizeTimer) clearTimeout(trendResizeTimer);
+    trendResizeTimer = setTimeout(drawTrends, 120);
+  });
 
   function esc(s) {
     return String(s).replace(/[&<>"']/g, function (c) {
@@ -270,19 +347,24 @@
       return '<span class="badge b-amber">Degraded ' + (h.degraded * 100).toFixed(1) + "%</span>";
     return '<span class="badge b-gray">?</span>';
   }
-  function setConn(ok) {    var el = $("conn");
+  function setConn(ok) {
+    var el = $("conn");
+    if (!el) return;
     var dot = el.querySelector(".dot");
     var txt = $("connTxt");
+    el.classList.remove("paused");
     if (paused) {
       el.classList.add("paused");
+      el.dataset.state = "paused";
+      if (dot) dot.classList.remove("ok");
       txt.textContent = "已暂停";
     } else if (ok) {
-      el.classList.remove("paused");
-      dot.classList.add("ok");
+      el.dataset.state = "ok";
+      if (dot) dot.classList.add("ok");
       txt.textContent = "实时连接正常";
     } else {
-      el.classList.remove("paused");
-      dot.classList.remove("ok");
+      el.dataset.state = "error";
+      if (dot) dot.classList.remove("ok");
       txt.textContent = "引擎不可达";
     }
   }
@@ -314,10 +396,10 @@
     if (subs.length === 0) {
       return head + '<div class="subs">客户端：无客户端（等待播放器接入）</div>';
     }
-    var html = head + '<div class="subs" style="margin-top:6px;font-weight:600">客户端（' +
+    var html = head + '<div class="subs detail-title">客户端（' +
       subs.length + "）：</div>";
     subs.forEach(function (s) {
-      html += '<div class="subs" style="padding-left:12px"><span class="peer">' + esc(s.peer) +
+      html += '<div class="subs detail-client"><span class="peer">' + esc(s.peer) +
         "</span> · 接入 " + fmtDur(s.connected_secs) +
         (s.idle_secs > 3 ? " · 空闲 " + fmtDur(s.idle_secs) : "") +
         // Client-side health: a rising queue means this player drains slower
@@ -337,7 +419,7 @@
         (s.live_skips ? " · 微跳 " + s.live_skips + " 次" : "") +
         ' <button class="kickOne" type="button" data-ip="' + esc(ch.multicast_ip) +
         '" data-port="' + esc(String(ch.port)) + '" data-peer="' + esc(s.peer) +
-        '" style="margin-left:6px;padding:1px 8px;font-size:11px;cursor:pointer">断开</button></div>';
+        '">断开</button></div>';
     });
     return html;
   }
@@ -359,11 +441,11 @@
       "</div>";
     var path = s.example_path || "";
     if (path) {
-      html += '<div class="subs">完整路径: <span class="mono" style="word-break:break-all">' +
+      html += '<div class="subs">完整路径: <span class="mono detail-path">' +
         esc(path) + "</span></div>";
     }
-    html += '<div class="subs" style="margin-top:6px;font-weight:600">客户端（1）：</div>';
-    html += '<div class="subs" style="padding-left:12px"><span class="peer">' +
+    html += '<div class="subs detail-title">客户端（1）：</div>';
+    html += '<div class="subs detail-client"><span class="peer">' +
       esc(s.peer || "-") + "</span> · 接入 " + fmtDur(s.age_secs || 0) +
       (s.idle_secs > 3 ? " · 空闲 " + fmtDur(s.idle_secs) : "") +
       " · 请求 " + (s.requests || 0) + " 次" +
@@ -372,7 +454,7 @@
       html += ' <button class="kickUni" type="button" data-peer="' + esc(s.peer) +
         '" data-authority="' + esc(s.authority) +
         '" data-label="' + esc(s.channel ? (s.channel.name || ("#" + s.channel.id)) : s.authority) +
-        '" style="margin-left:6px;padding:1px 8px;font-size:11px;cursor:pointer">断开</button>';
+        '">断开</button>';
     }
     return html + "</div>";
   }
@@ -384,7 +466,7 @@
     var num = (t.index != null && t.index > 0) ? String(t.index) : "";
     var txt = t.role === "active" ? "当前源" : "备份源";
     var cls = t.role === "active" ? "b-blue" : "b-amber";
-    return '<div style="font-weight:600">' + esc(t.name || ("#" + t.id)) + "</div>" +
+    return '<div class="chan-name">' + esc(t.name || ("#" + t.id)) + "</div>" +
       '<span class="badge ' + cls + '">' + txt + num + "</span>";
   }
 
@@ -395,7 +477,7 @@
   function unicastChannelCell(s) {
     var c = s.channel;
     var head = c
-      ? '<div style="font-weight:600">' + esc(c.name || ("#" + c.id)) + "</div>" +
+      ? '<div class="chan-name">' + esc(c.name || ("#" + c.id)) + "</div>" +
         '<span class="badge b-blue">源' + (c.index != null ? c.index : "?") + "</span>"
       : '<span class="badge b-gray">未登记频道</span>';
     var peer = s.peer ? ' · peer <span class="mono">' + esc(s.peer) + "</span>" : "";
@@ -448,6 +530,31 @@
     }
   }
 
+  // Shared expand/collapse behaviour for multicast and unicast client rows.
+  // The highlight is a class now (no inline colours), and rows are reachable
+  // from the keyboard just like any other disclosure control.
+  function setRowOpen(row, detail, key, show) {
+    openKeys[key] = show;
+    persistOpenKeys(); // remember the open state across reloads
+    detail.style.display = show ? "" : "none";
+    row.classList.toggle("is-open", !!show);
+    row.setAttribute("aria-expanded", show ? "true" : "false");
+  }
+  function bindRowToggle(row, detail, key, isOpen) {
+    row.classList.toggle("is-open", isOpen);
+    row.setAttribute("aria-expanded", isOpen ? "true" : "false");
+    row.addEventListener("click", function () {
+      setRowOpen(row, detail, key, detail.style.display === "none");
+    });
+    row.addEventListener("keydown", function (ev) {
+      if (ev.target !== row) return;
+      if (ev.key === "Enter" || ev.key === " ") {
+        ev.preventDefault();
+        setRowOpen(row, detail, key, detail.style.display === "none");
+      }
+    });
+  }
+
   function renderChannels(list) {
     var body = $("clientBody");
     body.innerHTML = "";
@@ -479,22 +586,23 @@
 
       var row = document.createElement("tr");
       row.className = "chan-click";
+      row.tabIndex = 0;
       var isOpen = !!openKeys[key];
       row.innerHTML =
-        '<td>' + kindBadge(true) + " " + protoBadge({ kind: "rtp" }) + "</td>" +
-        "<td>" + chanNameCell(ch.channel) +
+        '<td data-label="类型">' + kindBadge(true) + " " + protoBadge({ kind: "rtp" }) + "</td>" +
+        '<td data-label="频道 / 上游">' + chanNameCell(ch.channel) +
         '<div class="up-main"><b class="mono">' + esc(ch.multicast_ip) + ":" + ch.port + "</b>" +
         (ch.interface ? " · iface " + esc(ch.interface) : "") + "</div></td>" +
-        "<td>" + playState("live") + "</td>" +
-        "<td>" + modeTxt(ch.mode) +
+        '<td data-label="状态">' + playState("live") + "</td>" +
+        '<td data-label="流格式">' + modeTxt(ch.mode) +
         '<div class="src-url">' + badge(ch.lifecycle) +
         (ch.fcc && ch.fcc !== "none" ? " " + fccTxt(ch.fcc) : "") + "</div></td>" +
-        '<td class="num">' + (ch.viewers || 0) + "</td>" +
-        '<td class="num">' + (pps ? pps.toFixed(0) : "-") + "</td>" +
-        '<td class="num">' + (kbRx ? fmtRate(kbRx) : "-") + "</td>" +
-        '<td class="num">' + (kbTx ? fmtRate(kbTx) : "-") + "</td>" +
-        '<td class="num">' + (ch.dropped_subs_total || 0) + "</td>" +
-        '<td class="num">' + fmtDur(ch.age_secs || 0) + "</td>";
+        '<td data-label="观看 / 请求" class="num">' + (ch.viewers || 0) + "</td>" +
+        '<td data-label="包/秒" class="num">' + (pps ? pps.toFixed(0) : "-") + "</td>" +
+        '<td data-label="下行 RX" class="num">' + (kbRx ? fmtRate(kbRx) : "-") + "</td>" +
+        '<td data-label="上行 TX" class="num">' + (kbTx ? fmtRate(kbTx) : "-") + "</td>" +
+        '<td data-label="丢弃 / 空闲" class="num">' + (ch.dropped_subs_total || 0) + "</td>" +
+        '<td data-label="存活" class="num">' + fmtDur(ch.age_secs || 0) + "</td>";
 
       var detail = document.createElement("tr");
       detail.className = "detail-row";
@@ -504,15 +612,7 @@
       detailCell.innerHTML = buildDetail(ch);
       detail.appendChild(detailCell);
 
-      if (isOpen) row.style.background = "var(--bg-sunken)";
-
-      row.addEventListener("click", function () {
-        var show = detail.style.display === "none";
-        openKeys[key] = show;
-        persistOpenKeys(); // remember the open state across reloads
-        detail.style.display = show ? "" : "none";
-        row.style.background = show ? "var(--bg-sunken)" : "";
-      });
+      bindRowToggle(row, detail, key, isOpen);
 
       body.appendChild(row);
       body.appendChild(detail);
@@ -530,7 +630,7 @@
 
     lastClientStats.viewers = viewers;
     lastClientStats.activeGroups = activeGroups;
-    $("t-sub").querySelector(".val").textContent = viewers;
+    setMetric("t-sub", viewers);
     $("t-sub").classList.toggle("warn", viewers >= 0 && list.length > 0 && viewers === 0);
   }
 
@@ -593,10 +693,10 @@
             ? '<span class="badge b-amber">失败 ' + it.cb.failures + "</span>"
             : '<span class="badge b-green">正常</span>');
       row.innerHTML =
-        "<td><b>" + esc(c.name) + "</b> <span class='badge b-gray'>#" +
+        '<td data-label="频道"><b>' + esc(c.name) + "</b> <span class='badge b-gray'>#" +
           (c.id != null ? c.id : "-") + "</span></td>" +
-        "<td>" + cells + "</td>" +
-        "<td>" + cbHtml + "</td>";
+        '<td data-label="异常源 / 状态">' + cells + "</td>" +
+        '<td data-label="熔断器">' + cbHtml + "</td>";
       body.appendChild(row);
     });
     if (issues.length > MAX_ROWS) {
@@ -611,21 +711,21 @@
     if (!d) return;
     var srv = d.server || {};
     var st = d.streaming || {};
-    $("t-ch").querySelector(".val").textContent = st.channel_count != null ? st.channel_count : "-";
-    $("t-ws").querySelector(".val").textContent = (d.ws_console && d.ws_console.connections != null)
-      ? d.ws_console.connections : "-";
+    setMetric("t-ch", st.channel_count != null ? st.channel_count : "-");
+    setMetric("t-ws", (d.ws_console && d.ws_console.connections != null)
+      ? d.ws_console.connections : "-");
     var db = d.db || {};
-    $("t-db").querySelector(".val").textContent = db.open != null ? db.open : "-";
+    setMetric("t-db", db.open != null ? db.open : "-");
     $("dbHint").textContent = "open " + (db.open != null ? db.open : "-") +
       " / idle " + (db.idle != null ? db.idle : "-");
-    $("t-src").querySelector(".val").textContent = (d.channels || []).length;
+    setMetric("t-src", (d.channels || []).length);
     var caps = st.caps || {};
     $("capTxt").textContent = "组播 " + caps.max_channels + " · 订阅 " + caps.max_subscriptions;
     var counters = st.counters || {};
 
     // Slow-subscriber drop total + recent per-second rate.
     var dropSum = (st.channels || []).reduce(function (a, c) { return a + (c.dropped_subs_total || 0); }, 0);
-    $("t-drop").querySelector(".val").textContent = dropSum;
+    setMetric("t-drop", dropSum);
     var dropRate = 0;
     if (prevDropSum != null && lastPollAt > 0) {
       var dSec = (Date.now() - lastPollAt) / 1000;
@@ -641,8 +741,8 @@
     var pol = d.policy || {};
     $("cRedirect").textContent = pol.redirects_total || 0;
     $("cReject").textContent = pol.rejected_no_target_total || 0;
-    $("t-redir").querySelector(".val").textContent = pol.redirects_total || 0;
-    $("t-rej").querySelector(".val").textContent = pol.rejected_no_target_total || 0;
+    setMetric("t-redir", pol.redirects_total || 0);
+    setMetric("t-rej", pol.rejected_no_target_total || 0);
     $("cUptime").textContent = fmtDur(srv.uptime_seconds || 0);
     var ftVer = $("ftVer");
     if (ftVer) ftVer.textContent = "v" + (srv.version || "-");
@@ -682,17 +782,18 @@
         ? '<div class="src-url">应答 ' + esc(String(s.last_status)) + "</div>" : "";
       var row = document.createElement("tr");
       row.className = "chan-click";
+      row.tabIndex = 0;
       row.innerHTML =
-        '<td>' + kindBadge(false) + " " + protoBadge(s) + "</td>" +
-        "<td>" + unicastChannelCell(s) + "</td>" +
-        "<td>" + playState(s.mode) + "</td>" +
-        "<td>" + formatShort(s) + statusLine + "</td>" +
-        '<td class="num">1</td>' +
-        '<td class="num">-</td>' +
-        '<td class="num">' + rxRate + "</td>" +
-        '<td class="num">' + txRate + "</td>" +
-        '<td class="num">' + fmtDur(s.idle_secs || 0) + "</td>" +
-        '<td class="num">' + fmtDur(s.age_secs || 0) + "</td>";
+        '<td data-label="类型">' + kindBadge(false) + " " + protoBadge(s) + "</td>" +
+        '<td data-label="频道 / 上游">' + unicastChannelCell(s) + "</td>" +
+        '<td data-label="状态">' + playState(s.mode) + "</td>" +
+        '<td data-label="流格式">' + formatShort(s) + statusLine + "</td>" +
+        '<td data-label="观看 / 请求" class="num">1</td>' +
+        '<td data-label="包/秒" class="num">-</td>' +
+        '<td data-label="下行 RX" class="num">' + rxRate + "</td>" +
+        '<td data-label="上行 TX" class="num">' + txRate + "</td>" +
+        '<td data-label="丢弃 / 空闲" class="num">' + fmtDur(s.idle_secs || 0) + "</td>" +
+        '<td data-label="存活" class="num">' + fmtDur(s.age_secs || 0) + "</td>";
 
       var detail = document.createElement("tr");
       detail.className = "detail-row";
@@ -701,14 +802,7 @@
       detailCell.colSpan = 10;
       detailCell.innerHTML = buildUnicastDetail(s);
       detail.appendChild(detailCell);
-      if (isOpen) row.style.background = "var(--bg-sunken)";
-      row.addEventListener("click", function () {
-        var show = detail.style.display === "none";
-        openKeys[key] = show;
-        persistOpenKeys();
-        detail.style.display = show ? "" : "none";
-        row.style.background = show ? "var(--bg-sunken)" : "";
-      });
+      bindRowToggle(row, detail, key, isOpen);
       body.appendChild(row);
       body.appendChild(detail);
     });
@@ -1172,6 +1266,8 @@
 
   function applyRefreshInterval(sec) {
     refreshSec = sec;
+    var label = $("ftRefresh");
+    if (label) label.textContent = String(sec);
     if (timer) clearInterval(timer);
     timer = setInterval(pollTick, Math.round(parseFloat(sec) * 1000));
   }
@@ -1233,10 +1329,14 @@
   $("pauseBtn").addEventListener("click", function () {
     paused = !paused;
     this.textContent = paused ? "继续刷新" : "暂停刷新";
+    this.setAttribute("aria-pressed", paused ? "true" : "false");
     wsSubState(); // mirror the pause to the server (stops diag pushes)
     if (paused) {
       setConn(false); // reflects the paused state
     } else {
+      var conn = $("conn");
+      if (conn) conn.dataset.state = "loading";
+      if (conn) $("connTxt").textContent = "正在刷新…";
       load();     // next poll outcome decides the real status
       fetchLogs();
     }

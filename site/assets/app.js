@@ -1,4 +1,5 @@
 import { FALLBACK_VERSION, displayVersion } from "./core.js";
+import "./theme.js";
 
 /* --------------------------------------------------------------------------
    Shared interactions: navigation, copy buttons, release badge, signal demo.
@@ -332,9 +333,84 @@ function initSignalDemo() {
   setPlaying(false);
 }
 
+
+function initTocSpy() {
+  const main = document.querySelector(".guide-main");
+  const links = [...document.querySelectorAll('.guide-toc a[href^="#"]')];
+  if (!main || !links.length) return;
+  const sections = links
+    .map((link) => document.getElementById(decodeURIComponent(link.getAttribute("href").slice(1))))
+    .filter(Boolean);
+  let queued = false;
+
+  const update = () => {
+    queued = false;
+    const header = document.querySelector("[data-header]");
+    const offset = header ? header.getBoundingClientRect().height : 0;
+    const threshold = offset + 120;
+    const visible = sections.filter((section) => !section.classList.contains("is-filtered-out"));
+    let current = visible[0] || null;
+    for (const section of visible) {
+      if (section.getBoundingClientRect().top <= threshold) current = section;
+    }
+    const atBottom = window.innerHeight + window.scrollY >= document.documentElement.scrollHeight - 4;
+    if (atBottom && visible.length) current = visible[visible.length - 1];
+    links.forEach((link) => {
+      if (current && link.getAttribute("href") === "#" + current.id) link.setAttribute("aria-current", "location");
+      else link.removeAttribute("aria-current");
+    });
+  };
+  const request = () => {
+    if (queued) return;
+    queued = true;
+    requestAnimationFrame(update);
+  };
+  window.addEventListener("scroll", request, { passive: true });
+  window.addEventListener("resize", request);
+  links.forEach((link) => link.addEventListener("click", request));
+  document.addEventListener("omniiptv:filter", request);
+  update();
+}
+
+function initConfigFilter() {
+  const input = document.querySelector("[data-config-filter]");
+  const main = document.querySelector(".guide-main");
+  if (!input || !main) return;
+  const sections = [...main.querySelectorAll(".guide-section")];
+  const count = document.querySelector("[data-filter-count]");
+  const empty = document.querySelector("[data-config-empty]");
+
+  const apply = () => {
+    // Multiple words narrow the result: every word must appear in a section.
+    const words = input.value.trim().toLowerCase().split(/\s+/).filter(Boolean);
+    let shown = 0;
+    sections.forEach((section) => {
+      const text = section.textContent.toLowerCase();
+      const match = words.every((word) => text.includes(word));
+      section.classList.toggle("is-filtered-out", !match);
+      if (match) shown += 1;
+    });
+    if (count) count.textContent = String(shown);
+    if (empty) empty.hidden = shown !== 0;
+    document.dispatchEvent(new CustomEvent("omniiptv:filter"));
+  };
+
+  input.addEventListener("input", apply);
+  input.addEventListener("search", apply);
+  input.addEventListener("keydown", (event) => {
+    if (event.key === "Escape" && input.value) {
+      input.value = "";
+      apply();
+    }
+  });
+  apply();
+}
+
 initNavigation();
 initCopyButtons();
 initReleaseBadge();
 initSignalDemo();
+initTocSpy();
+initConfigFilter();
 
 export { DEMO_PHASES, FALLBACK_VERSION };

@@ -3,16 +3,23 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <meta name="theme-color" content="#080b1a">
+  <meta name="theme-color" content="#e0e5ec">
   <title>信号丢失 — OmniIPTV Engine</title>
   <meta name="robots" content="noindex">
   <link rel="icon" href="/OmniIPTV_Engine/assets/favicon.ico" sizes="any">
   <link rel="icon" href="/OmniIPTV_Engine/assets/icon.png" type="image/png">
+  <script>(()=>{try{const m=localStorage.getItem("omniiptv_ui_mode");const a=localStorage.getItem("omniiptv_ui_accent");const d=document.documentElement;d.dataset.mode=m==="light"||m==="dark"?m:(matchMedia("(prefers-color-scheme: dark)").matches?"dark":"light");d.dataset.accent=["indigo","teal","magenta","amber"].includes(a)?a:"indigo";const t=document.querySelector('meta[name="theme-color"]');if(t)t.content=d.dataset.mode==="dark"?"#2e333b":"#e0e5ec";}catch(e){document.documentElement.dataset.mode="light";document.documentElement.dataset.accent="indigo";}})();</script>
+
   <link rel="stylesheet" href="/OmniIPTV_Engine/assets/site.css">
+  <script type="module" src="/OmniIPTV_Engine/assets/app.js"></script>
 </head>
 <body id="top">
   <main id="main">
     <section class="notfound">
+      <div class="notfound-tools">
+        <button class="nav-tool" type="button" data-theme-toggle aria-label="切换到深色主题" title="切换到深色主题"><svg class="icon-when-dark" viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M20.5 14.2A8.5 8.5 0 1 1 9.8 3.5a6.8 6.8 0 0 0 10.7 10.7Z"/></svg><svg class="icon-when-light" viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="4"/><path d="M12 2.5v2.2M12 19.3v2.2M4.6 4.6l1.6 1.6M17.8 17.8l1.6 1.6M2.5 12h2.2M19.3 12h2.2M4.6 19.4l1.6-1.6M17.8 6.2l1.6-1.6"/></svg><span data-theme-label>深色</span></button>
+        <button class="nav-tool" type="button" data-accent-toggle aria-label="切换配色，当前靛蓝" title="切换配色：靛蓝 / 青蓝 / 品红 / 琥珀"><span class="accent-dot" aria-hidden="true"></span><span data-accent-label>靛蓝</span></button>
+      </div>
       <div class="wrap">
         <a class="brand notfound-brand" href="/OmniIPTV_Engine/" aria-label="OmniIPTV Engine 首页">
           <img src="/OmniIPTV_Engine/assets/logo-icon.svg" width="42" height="42" alt="">
