@@ -1503,12 +1503,10 @@ tr.src-fail td { background: var(--danger-bg); }
 .ov-kpi-value.is-pair { font-size: 24px; }
 .ov-kpi-hint { margin-top: 3px; color: var(--ink-3); font-size: 11.5px; line-height: 1.55; overflow-wrap: anywhere; }
 
-.ov-main { display: grid; grid-template-columns: minmax(0, 1.38fr) minmax(0, 1fr); grid-template-areas: "players traffic" "load ."; gap: 14px; align-items: start; }
-.ov-side { display: contents; }
+.ov-main { display: grid; grid-template-columns: minmax(0, 1fr); gap: 14px; align-items: stretch; }
+.ov-side { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 14px; align-items: stretch; min-width: 0; }
 .ov-panel { min-width: 0; padding: 16px 18px 15px; border-radius: var(--r-lg); background: var(--bg); box-shadow: var(--up); }
-.ov-players-panel { grid-area: players; display: flex; flex-direction: column; }
-.ov-traffic-panel { grid-area: traffic; }
-.ov-load-panel { grid-area: load; }
+.ov-players-panel, .ov-traffic-panel, .ov-load-panel { display: flex; flex-direction: column; }
 .ov-panel-head { display: flex; align-items: flex-start; justify-content: space-between; gap: 10px; margin-bottom: 11px; }
 .ov-panel-title { margin: 0; color: var(--ink); font-size: 15px; font-weight: 700; line-height: 1.45; }
 .ov-panel-sub { margin: 2px 0 0; color: var(--ink-3); font-size: 11.5px; line-height: 1.55; }
@@ -1546,7 +1544,7 @@ tr.src-fail td { background: var(--danger-bg); }
 .ov-state.is-warn { color: var(--warn); }
 
 .ov-empty {
-  flex: 1; display: flex; align-items: center; gap: 14px; min-height: 150px; padding: 20px 16px;
+  flex: 1; display: flex; align-items: center; gap: 14px; min-height: 132px; padding: 18px 16px;
   border-radius: var(--r-md); background: var(--bg-sunken); box-shadow: var(--in-xs);
 }
 .ov-empty-mark {
@@ -1583,16 +1581,17 @@ tr.src-fail td { background: var(--danger-bg); }
 .ov-net-values { display: flex; flex-wrap: wrap; gap: 3px 14px; color: var(--ink-2); font-size: 12px; font-weight: 500; line-height: 1.55; font-variant-numeric: tabular-nums; }
 .ov-footnote { margin-top: 8px; color: var(--ink-3); font-size: 10.5px; line-height: 1.55; }
 
-.ov-load { display: flex; flex-direction: column; gap: 11px; }
+.ov-load { display: flex; flex-direction: column; gap: 10px; flex: 1; }
+.ov-meter { flex: 1 1 0; display: flex; flex-direction: column; justify-content: center; min-height: 64px; padding: 10px 12px; border-radius: var(--r-md); background: var(--bg-sunken); box-shadow: var(--in-xs); }
 .ov-meter-head { display: flex; align-items: baseline; justify-content: space-between; gap: 10px; margin-bottom: 4px; }
 .ov-meter-head span { color: var(--ink-2); font-size: 12px; font-weight: 600; line-height: 1.5; }
 .ov-meter-head b { color: var(--ink); font-size: 12px; font-weight: 600; line-height: 1.5; font-variant-numeric: tabular-nums; }
-.ov-meter-bar { height: 7px; border-radius: var(--r-pill); background: var(--bg-sunken); box-shadow: var(--in-xs); overflow: hidden; }
+.ov-meter-bar { height: 7px; border-radius: var(--r-pill); background: var(--bg); box-shadow: var(--in-xs); overflow: hidden; }
 .ov-meter-bar i { display: block; height: 100%; border-radius: var(--r-pill); }
 .ov-meter-sub { margin-top: 4px; color: var(--ink-3); font-size: 10.5px; line-height: 1.5; font-variant-numeric: tabular-nums; overflow-wrap: anywhere; }
 
 .ov-stamp { flex: 0 1 auto; max-width: 48%; color: var(--ink-3); font-size: 11px; line-height: 1.6; text-align: right; overflow-wrap: anywhere; font-variant-numeric: tabular-nums; }
-.ov-update-grid { display: grid; grid-template-columns: minmax(0, 1.28fr) minmax(0, 1fr) minmax(0, 1fr); align-items: stretch; }
+.ov-update-grid { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); align-items: stretch; }
 .ov-update-col { min-width: 0; padding: 0 18px; border-left: 1px solid var(--line-soft); }
 .ov-update-col:first-child { padding-left: 0; border-left: none; }
 .ov-update-col:last-child { padding-right: 0; }
@@ -1645,9 +1644,6 @@ tr.src-fail td { background: var(--danger-bg); }
 .ov-tech-notes span { color: var(--ink-3); font-size: 11.5px; line-height: 1.65; }
 
 @media (max-width: 1020px) {
-  .ov-main { grid-template-columns: minmax(0, 1fr); grid-template-areas: none; }
-  .ov-players-panel, .ov-traffic-panel, .ov-load-panel { grid-area: auto; }
-  .ov-side { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); align-items: start; }
   .ov-update-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 16px 0; }
   .ov-update-sources { grid-column: 1 / -1; padding: 0 0 16px; border-left: none; border-bottom: 1px solid var(--line-soft); }
   .ov-source-list { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px; }
@@ -1657,6 +1653,7 @@ tr.src-fail td { background: var(--danger-bg); }
 @media (max-width: 820px) {
   .ov-kpis { grid-template-columns: repeat(2, minmax(0, 1fr)); }
   .ov-side { grid-template-columns: minmax(0, 1fr); }
+  .ov-load, .ov-meter { flex: 0 0 auto; }
   .ov-tech-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
 }
 @media (max-width: 640px) {
