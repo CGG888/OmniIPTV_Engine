@@ -397,6 +397,9 @@ jobs:
         env:
           VER: ${{ needs.resolve.outputs.version }}
           OWRT: ${{ matrix.owrt }}
+          # LuCI is architecture-independent. Package it once, or every matrix
+          # job races to delete/upload the same release asset.
+          PACKAGE_LUCI: ${{ matrix.label == 'amd64' && '1' || '0' }}
         run: |
           set -eu
           BASE=https://dl-cdn.alpinelinux.org/alpine/latest-stable/main/x86_64
@@ -768,6 +771,8 @@ jobs:
         env:
           VER: ${{ needs.resolve.outputs.version }}
           OWRT: mipsel_24kc
+          # The amd64 job owns the shared LuCI release assets.
+          PACKAGE_LUCI: '0'
         run: |
           set -eu
           BASE=https://dl-cdn.alpinelinux.org/alpine/latest-stable/main/x86_64

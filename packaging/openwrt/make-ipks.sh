@@ -16,6 +16,7 @@
 #        arch: x86_64 | aarch64_cortex-a53 | mipsel_24kc | arm_cortex-a7 | ...
 #        env:  APK_TOOLS=/path/to/apk  (static apk-tools; omitted => skip .apk)
 #              APK_ARCH=...           (optional apk arch; defaults below)
+#              PACKAGE_LUCI=0         (optional: skip the shared LuCI package)
 #
 # apk filenames keep the architecture suffix because several builds share one
 # flat GitHub Release namespace. iStore's per-arch repo drops that suffix when
@@ -158,13 +159,17 @@ pack_apk omniiptv-engine "$APK_ARCH" "$eng" \
 # ---------------------------------------------------------------------------
 # 2. luci-app-omniiptv: the LuCI shell (menu, ACL, view, helper script).
 #    Architecture independent => `all` in the ipk control, `noarch` in apk.
+#    Release builds package it once (amd64): every matrix job otherwise tries
+#    to replace/upload the same release asset concurrently.
 # ---------------------------------------------------------------------------
-luci="$WORK/luci-root"
-mkdir -p "$luci"
-cp -a "$HERE/pkg/luci-app-omniiptv/root/." "$luci/"
-normalise_tree "$luci"
-pack_ipk "$HERE/pkg/luci-app-omniiptv" "$luci"
-pack_apk luci-app-omniiptv noarch "$luci" "LuCI shell for the OmniIPTV Engine" \
-    "$HERE/pkg/luci-app-omniiptv/postinst"
+if [ "${PACKAGE_LUCI:-1}" = "1" ]; then
+    luci="$WORK/luci-root"
+    mkdir -p "$luci"
+    cp -a "$HERE/pkg/luci-app-omniiptv/root/." "$luci/"
+    normalise_tree "$luci"
+    pack_ipk "$HERE/pkg/luci-app-omniiptv" "$luci"
+    pack_apk luci-app-omniiptv noarch "$luci" "LuCI shell for the OmniIPTV Engine" \
+        "$HERE/pkg/luci-app-omniiptv/postinst"
+fi
 
 echo "done: $(ls -1 "$OUT" | tr '\n' ' ')"
