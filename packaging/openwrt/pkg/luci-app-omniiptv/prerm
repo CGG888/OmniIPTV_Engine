@@ -1,0 +1,4 @@
+#!/bin/sh
+root="${IPKG_INSTROOT:-}"
+"$root/usr/share/omniiptv/register-desktop.sh" remove || exit $?
+exit 0

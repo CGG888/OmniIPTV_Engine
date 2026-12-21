@@ -124,7 +124,36 @@ LuCI 包与架构无关，发版时只由 `amd64` job 打包；其余矩阵 job 
 修正，才把元数据修订号加一，例如用 `prepare --metadata-revision 2` 生成 r2；这会得到新分支
 `app-meta-omniiptv-<version>-r2`，不是覆盖已提交的 r1。纯元数据修订不会改变软件包版本或已发布 Release。
 
-## 5. 本地检查、演练与人工提交
+## 5. 运行包里的 LinkEase 桌面注册
+
+iStore 元数据只负责商店条目、图标和安装依赖；LinkEaseFull 桌面能发现应用，还要求**运行包**提供自己的
+注册清单。`luci-app-omniiptv` 的数据根为
+[`packaging/openwrt/pkg/luci-app-omniiptv/root/`](../openwrt/pkg/luci-app-omniiptv/root/)，其中包含：
+
+| 运行包内路径 | 作用 |
+|---|---|
+| `/usr/share/omniiptv/omniiptv-plugin.json` | 应用清单：`id=omniiptv`、名称、清单同目录的 `logo.png`、`staticRoot=/usr/share/omniiptv/www`、`LuciContainer` 的 LuCI 入口、`scoped-dom-css` 隔离与 embed 预载资源 |
+| `/usr/share/omniiptv/www/logo.png` | 指向 app-meta 包安装的 `/www/luci-static/resources/app-icons/omniiptv.png` 的绝对符号链接；共享图标仍只由元数据包提供 |
+| `/usr/share/linkease/apps.d/20-omniiptv.json` | 当前桌面新规的标准入口，打包时链接到 `/usr/share/omniiptv/omniiptv-plugin.json` |
+| `/usr/share/omniiptv/register-desktop.sh` | 安装、升级、卸载时的注册维护脚本；只处理本包拥有的链接，不覆盖其他文件 |
+
+标准入口与图标链接在**打包阶段**写入数据树，由包管理器记录为包文件；不是安装后从网络下载，也不依赖
+Windows 源码树支持符号链接。`make-ipks.sh` 在生成 `.ipk` / `.apk` 时保留链接的设备绝对目标。
+
+兼容旧桌面的 `/usr/share/linkeasefull/desktop-apps.d/20-omniiptv.json` 是共享目录，可能同时有其他应用的条目：
+
+- 安装或升级完成后，`register-desktop.sh register` 仅在清单已随包落盘、且兼容路径不存在（包括悬空链接）时
+  创建指向本包清单的链接；目录已存在时不会删除或覆盖目录中的其他文件。
+- 升级或卸载前，`register-desktop.sh remove` 只删除仍指向本包清单的兼容链接与标准链接；被其他包替换的链接、
+  普通文件、目录或悬空链接均保留。兼容目录只有在为空时才尝试删除。
+- `.ipk` 用 `postinst` / `prerm` 触发；`.apk` 将脚本同时挂到
+  `post-install`、`post-upgrade`、`pre-upgrade`、`pre-deinstall`。因此升级不只是替换文件，旧桌面入口也会先清理再注册。
+- `IPKG_INSTROOT` 指向镜像根时也会注册链接，但不清理宿主 LuCI 缓存或重载宿主 `uhttpd`；正常安装才做缓存刷新。
+
+以上是主仓打包、上游清单格式和安装生命周期职责；它不会在发版时修改桌面插件，也不代表已经在真实
+iStoreOS 的 LinkEaseFull 桌面上完成显示、启动与卸载验收。
+
+## 6. 本地检查、演练与人工提交
 
 Windows 原生 PowerShell 的 `python`/`python3` 不一定存在；可在 WSL 或任意 Python 3.8+ 主机运行。脚本只依赖
 Python 标准库；`prepare` 额外需要能执行 `adbdump` 的 apk-tools 3 静态二进制。不需要 Rust 工具链、OpenWrt SDK
@@ -133,6 +162,8 @@ Python 标准库；`prepare` 额外需要能执行 `adbdump` 的 apk-tools 3 静
 ```sh
 # 纯逻辑：用内存里的假 GitHub API 验证两个目标的分支、PR、重试与拒绝路径
 python3 tools/tests/test_istore_sync.py -v
+# POSIX 临时根目录验证运行包注册/升级/卸载清理（Windows 原生会跳过）
+python3 tools/tests/test_istore_registration.py -v
 python3 -m py_compile tools/istore-sync.py
 bash -n packaging/openwrt/make-ipks.sh
 sh -n packaging/openwrt/install.sh
@@ -166,7 +197,7 @@ python3 tools/istore-sync.py submit --prepared .istore-sync/prepared \
 `existing`，或某目标已完全合入时的 `already_merged`。`submit --help` 可查看参数。`.istore-sync/` 是本地临时输出，
 不入库。
 
-## 6. 重跑、幂等与失败处理
+## 7. 重跑、幂等与失败处理
 
 | 情况 | 脚本行为 / 处理 |
 |---|---|
@@ -187,3 +218,5 @@ python3 tools/istore-sync.py submit --prepared .istore-sync/prepared \
 上游 `pending` 是临时集成分支，可能更新或重写；脚本每次读它的当前提交再派生，不把旧 fork 的分支强推到新的
 `pending`。`force:false` 保护已有提交；发现分叉/权限冲突会报错而不是覆盖。整个机制不自动“修复”上游冲突，
 更不保证 PR 会被合并：它保证的是**每个正式新版本都被校验后，以可审核的分支 PR 形式送达正确体系**。
+
+> 最后更新：2026-12-21 22:58

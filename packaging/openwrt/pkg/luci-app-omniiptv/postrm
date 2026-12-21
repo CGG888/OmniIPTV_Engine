@@ -1,5 +1,6 @@
 #!/bin/sh
-[ -n "${IPKG_INSTROOT}" ] && exit 0
+root="${IPKG_INSTROOT:-}"
+[ -n "$root" ] && exit 0
 rm -f /tmp/luci-indexcache /tmp/luci-indexcache.* 2>/dev/null
 [ -x /etc/init.d/uhttpd ] && /etc/init.d/uhttpd reload >/dev/null 2>&1
 rm -f /usr/libexec/omniiptvctl /usr/share/luci/menu.d/luci-app-omniiptv.json \

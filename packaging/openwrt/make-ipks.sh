@@ -115,12 +115,14 @@ pack_ipk() {
 
 pack_apk() {
     # $1 = package name, $2 = apk arch (OpenWrt arch name or noarch),
-    # $3 = data tree, $4 = literal one-line description, $5 = post-install script
+    # $3 = data tree, $4 = literal one-line description,
+    # $5 = install/upgrade script, $6 = optional deinstall/upgrade cleanup script
     name=$1
     apk_arch=$2
     data=$3
     desc=$4
     script=${5:-}
+    prerm=${6:-}
     [ -n "$APK_BIN" ] || { echo "skip ${name}.apk (no apk-tools: set APK_TOOLS)"; return 0; }
     if [ -n "$script" ]; then
         set -- --info name:"$name" --info version:"$APK_VER" \
@@ -128,6 +130,7 @@ pack_apk() {
             --info origin:"$name" --info license:GPL-2.0-only \
             --info url:"https://github.com/CGG888/OmniIPTV_Engine" \
             --files "$data" --script post-install:"$script" \
+            --script post-upgrade:"$script" \
             --output "$OUT/${name}-${APK_VER}-${apk_arch}.apk"
     else
         set -- --info name:"$name" --info version:"$APK_VER" \
@@ -136,6 +139,9 @@ pack_apk() {
             --info url:"https://github.com/CGG888/OmniIPTV_Engine" \
             --files "$data" \
             --output "$OUT/${name}-${APK_VER}-${apk_arch}.apk"
+    fi
+    if [ -n "$prerm" ]; then
+        set -- "$@" --script pre-deinstall:"$prerm" --script pre-upgrade:"$prerm"
     fi
     "$APK_BIN" mkpkg "$@"
     echo "built $OUT/${name}-${APK_VER}-${apk_arch}.apk"
@@ -166,10 +172,18 @@ if [ "${PACKAGE_LUCI:-1}" = "1" ]; then
     luci="$WORK/luci-root"
     mkdir -p "$luci"
     cp -a "$HERE/pkg/luci-app-omniiptv/root/." "$luci/"
+    # LinkEaseFull reads device-absolute links. Keep the shared icon owned by
+    # app-meta and stage links here so a Windows checkout needs no symlinks.
+    mkdir -p "$luci/usr/share/linkease/apps.d" "$luci/usr/share/omniiptv/www"
+    ln -sf /usr/share/omniiptv/omniiptv-plugin.json \
+        "$luci/usr/share/linkease/apps.d/20-omniiptv.json"
+    ln -sf /www/luci-static/resources/app-icons/omniiptv.png \
+        "$luci/usr/share/omniiptv/www/logo.png"
     normalise_tree "$luci"
+    chmod 0755 "$luci/usr/share/omniiptv/register-desktop.sh"
     pack_ipk "$HERE/pkg/luci-app-omniiptv" "$luci"
     pack_apk luci-app-omniiptv noarch "$luci" "LuCI shell for the OmniIPTV Engine" \
-        "$HERE/pkg/luci-app-omniiptv/postinst"
+        "$HERE/pkg/luci-app-omniiptv/postinst" "$HERE/pkg/luci-app-omniiptv/prerm"
 fi
 
 echo "done: $(ls -1 "$OUT" | tr '\n' ' ')"
