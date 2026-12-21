@@ -244,7 +244,19 @@
     return { text: ovFmtTime(next), cls: "is-ok" };
   }
   function ovFriendlyName(it) {
-    if (it && it.name) return it.name;
+    if (!it) return "";
+    var name = String(it.name == null ? "" : it.name).trim();
+    // Legacy supplement rows may store the whole M3U address as their name.
+    // Prefer the playlist filename, matching the source cards on the IPTV tab.
+    if (it.role === "supplement" && it.url && (!name || name === it.url || /^https?:\/\//i.test(name))) {
+      try {
+        var u = new URL(it.url);
+        var seg = u.pathname.split("/").filter(Boolean).pop() || u.hostname;
+        try { seg = decodeURIComponent(seg); } catch (e) { /* keep the raw path segment */ }
+        if (seg) return seg;
+      } catch (e) { /* fall back to the stored name */ }
+    }
+    if (name) return name;
     return ((it && it.role === "supplement") ? "地方补全源 #" : "运营商来源 #") + (it && it.id != null ? it.id : "");
   }
   function ovIsActiveMc(c) {
