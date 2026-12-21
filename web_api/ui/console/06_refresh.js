@@ -5,7 +5,28 @@
 // 06_refresh.js - Refresh controls: manual refresh button, interval picker, localStorage memory.
 
   // ---------- refresh loop ----------
-  $("refreshBtn").addEventListener("click", function () { loadDiag(function () { renderChannels(); }); });
+  $("refreshBtn").addEventListener("click", function () {
+    ovMeta.nextAt = 0; // force the slower overview metadata to refresh with diag
+    loadDiag(function () { renderChannels(); });
+  });
+  // Overview shortcuts reuse the existing tab / subtab activation paths.
+  var ovRoot = document.getElementById("pane-overview");
+  if (ovRoot) {
+    ovRoot.addEventListener("click", function (ev) {
+      var btn = ev.target && ev.target.closest ? ev.target.closest("[data-ov-tab]") : null;
+      if (!btn) return;
+      var tab = btn.getAttribute("data-ov-tab");
+      var mainTab = document.querySelector('.tab[data-tab="' + tab + '"]');
+      if (!mainTab) return;
+      mainTab.click();
+      var sub = btn.getAttribute("data-ov-sub");
+      if (sub) {
+        var subTab = document.querySelector('#pane-settings .subtab[data-subtab="' + sub + '"]');
+        if (subTab) subTab.click();
+      }
+      window.scrollTo({ top: 0, behavior: "auto" });
+    });
+  }
 
   // ---- WS live push (Diag frames) with HTTP-poll fallback ----
   // While a Diag frame is flowing the periodic REST poll is skipped and the
@@ -119,4 +140,3 @@
       loadDiag(function () { renderChannels(); });
     }
   });
-

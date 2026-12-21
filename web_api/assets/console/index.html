@@ -85,86 +85,115 @@
 
   <!-- ============ Overview ============ -->
   <section class="pane active" id="pane-overview">
-    <div class="grid">
-      <div class="card"><div class="lbl">运行时长</div><div class="val" id="oUptime">-</div><div class="hint" id="oVer">-</div></div>
-      <div class="card"><div class="lbl">逻辑频道</div><div class="val" id="oCh">-</div><div class="hint">已入库并受准入管理</div></div>
-      <div class="card"><div class="lbl">播放订阅</div><div class="val" id="oSub">-</div><div class="hint">所有观看客户端</div></div>
-      <div class="card"><div class="lbl">已加入组播</div><div class="val" id="oMc">-</div><div class="hint">IGMP 上游通道</div></div>
-      <div class="card"><div class="lbl">WS 控制台 / DB</div><div class="val" id="oWs">-</div><div class="hint" id="oDb">-</div></div>
-      <div class="card"><div class="lbl">源准入重定向</div><div class="val" id="oPol">-</div><div class="hint" id="oPolHint">备份源被302到当前源</div></div>
-      <div class="card"><div class="lbl">无数据源</div><div class="val" id="oNoData">0</div><div class="hint">服务端判定：观看中无流量</div></div>
-    </div>
-    <div class="panel">
-      <div class="counters">
-        <span>受管频道: <b id="oPolCh">0</b></span>
-        <span>受管组播源: <b id="oPolSrc">0</b></span>
-        <span>无源目标拒绝: <b id="oPolRej">0</b></span>
-        <span>慢客户端丢弃: <b id="oDrop">0</b></span>
-        <span>IGMP 续订: <b id="oRefresh">0</b></span>
+    <div class="ov">
+      <header class="ov-head">
+        <div class="ov-heading">
+          <div class="ov-eyebrow">实时态势</div>
+          <h2 class="ov-title">运行总览</h2>
+          <p class="ov-lede" id="ovGreeting">正在读取运行状态…</p>
+        </div>
+        <div class="ov-health is-loading" id="ovHealth" role="status"><i></i><span id="ovHealthText">状态同步中</span></div>
+      </header>
+      <div class="ov-alerts" id="ovAlerts" hidden></div>
+
+      <div class="ov-kpis">
+        <div class="ov-kpi">
+          <div class="ov-kpi-label">正在播放</div>
+          <div class="ov-kpi-value"><span id="ovKpiViewers">—</span><small>路</small></div>
+          <div class="ov-kpi-hint" id="ovKpiViewersHint">组播与单播活跃会话</div>
+        </div>
+        <div class="ov-kpi">
+          <div class="ov-kpi-label">实时输出</div>
+          <div class="ov-kpi-value is-rate" id="ovKpiRate">—</div>
+          <div class="ov-kpi-hint" id="ovKpiRateHint">当前播放发送速率</div>
+        </div>
+        <div class="ov-kpi">
+          <div class="ov-kpi-label">已加入组播</div>
+          <div class="ov-kpi-value"><span id="ovKpiMc">—</span><small>路</small></div>
+          <div class="ov-kpi-hint" id="ovKpiMcHint">IGMP 上游通道</div>
+        </div>
+        <div class="ov-kpi">
+          <div class="ov-kpi-label">EPG 覆盖</div>
+          <div class="ov-kpi-value is-pair"><span id="ovKpiGuide">—</span><small>频道</small></div>
+          <div class="ov-kpi-hint" id="ovKpiGuideHint">节目单与台标准备进度</div>
+        </div>
       </div>
-    </div>
-    <div class="flow">
-      <!-- 组播列 -->
-      <div class="flow-col">
-        <div class="flow-head">
-          <div class="flow-icon mc">📡</div>
+
+      <div class="ov-main">
+        <section class="ov-panel ov-players-panel">
+          <div class="ov-panel-head">
+            <div>
+              <h3 class="ov-panel-title">当前播放</h3>
+              <p class="ov-panel-sub">谁在看、看什么、是否流畅</p>
+            </div>
+            <span class="ov-pill" id="ovPlayersCount">0 路</span>
+          </div>
+          <div class="ov-players" id="ovPlayers"></div>
+          <div class="ov-players-foot" id="ovPlayersFoot"></div>
+        </section>
+        <div class="ov-side">
+          <section class="ov-panel ov-traffic-panel">
+            <div class="ov-panel-head">
+              <div>
+                <h3 class="ov-panel-title">实时流量</h3>
+                <p class="ov-panel-sub">播放收发与来源类型</p>
+              </div>
+            </div>
+            <div class="ov-traffic" id="ovTraffic"></div>
+          </section>
+          <section class="ov-panel ov-load-panel">
+            <div class="ov-panel-head">
+              <div>
+                <h3 class="ov-panel-title">设备负载</h3>
+                <p class="ov-panel-sub" id="ovLoadSub">CPU、内存与进程占用</p>
+              </div>
+            </div>
+            <div class="ov-load" id="ovLoad"></div>
+          </section>
+        </div>
+      </div>
+
+      <section class="ov-panel ov-updates">
+        <div class="ov-panel-head">
           <div>
-            <div class="flow-title">组播 UDP</div>
-            <div class="flow-sub">RTP/UDP Multicast</div>
+            <h3 class="ov-panel-title">内容与自动更新</h3>
+            <p class="ov-panel-sub">来源抓取计划、节目单覆盖与台标补全</p>
+          </div>
+          <span class="ov-stamp" id="ovMetaStamp"></span>
+        </div>
+        <div class="ov-update-grid">
+          <div class="ov-update-col ov-update-sources">
+            <div class="ov-update-head">
+              <h4>来源抓取</h4>
+              <button type="button" class="ov-link" data-ov-tab="settings" data-ov-sub="iptv">管理来源</button>
+            </div>
+            <div class="ov-source-list" id="ovSources"></div>
+          </div>
+          <div class="ov-update-col ov-update-epg">
+            <div class="ov-update-head">
+              <h4>EPG 节目单</h4>
+              <button type="button" class="ov-link" data-ov-tab="epg">查看节目单</button>
+            </div>
+            <div id="ovEpg"></div>
+          </div>
+          <div class="ov-update-col ov-update-logos">
+            <div class="ov-update-head">
+              <h4>台标缓存</h4>
+              <button type="button" class="ov-link" data-ov-tab="channels">补全台标</button>
+            </div>
+            <div id="ovLogos"></div>
           </div>
         </div>
-        <div class="flow-steps">
-          <div class="flow-step">🚪 <b>Source Policy</b> — 同频道准入（当前源放行 / 备份源 302 / follow 提升）</div>
-          <div class="flow-arrow">↓</div>
-          <div class="flow-step">📥 <b>IGMP Join</b> — 加入组播组（同频道共享 1 个 join + rx 线程）</div>
-          <div class="flow-arrow">↓</div>
-          <div class="flow-step">📦 <b>RTP 剥离</b> — 自动识别 raw TS / RTP 并去头</div>
-          <div class="flow-arrow">↓</div>
-          <div class="flow-step">🔄 <b>共享扇出</b> — 每订阅者独立管道；慢客户端丢弃不阻塞</div>
-          <div class="flow-arrow">↓</div>
-          <div class="flow-step">⚙️ <b>splice()</b> — 管道 → TCP 内核零拷贝出向</div>
-        </div>
-        <div class="flow-hint">无数据自动续订 IGMP · 无数据自动切源（服务端 watchdog）· drain 窗口保留 join</div>
-        <div class="flow-out">输出 → <span>/rtp/IP:PORT</span></div>
-      </div>
-      <!-- 单播列 -->
-      <div class="flow-col">
-        <div class="flow-head">
-          <div class="flow-icon uc">🌐</div>
-          <div>
-            <div class="flow-title">单播代理</div>
-            <div class="flow-sub">HTTP / RTSP / HTTP</div>
-          </div>
-        </div>
-        <div class="flow-steps">
-          <div class="flow-step">📥 <b>HTTP Proxy</b> — 直连转发 HTTP 上游</div>
-          <div class="flow-arrow">↓</div>
-          <div class="flow-step">📥 <b>RTSP Proxy</b> — 直连透传 RTSP 流</div>
-          <div class="flow-arrow">↓</div>
-          <div class="flow-step">ℹ️ <b>直连透传</b> — 不经准入/熔断；切源走频道管理</div>
-        </div>
-        <div class="flow-hint">无需 IGMP · 频道级切源/熔断请用 /api/channels/:id/switch</div>
-        <div class="flow-out">输出 → <span>/http/*</span> 或 <span>/rtsp/*</span></div>
-      </div>
-      <!-- 时移列 -->
-      <div class="flow-col">
-        <div class="flow-head">
-          <div class="flow-icon ts">⏪</div>
-          <div>
-            <div class="flow-title">时移回看</div>
-            <div class="flow-sub">Time-Shift Replay</div>
-          </div>
-        </div>
-        <div class="flow-steps">
-          <div class="flow-step">🏷️ <b>模板来自运营商</b> — catchup-source 随源保存，导出写进该频道每条条目（含组播行）</div>
-          <div class="flow-arrow">↓</div>
-          <div class="flow-step">⏱️ <b>播放器展开模板</b> — 把 b/e 占位符换成起止时间，请求 /rtsp/ 或 /http/</div>
-          <div class="flow-arrow">↓</div>
-          <div class="flow-step">🔁 <b>引擎原样代理</b> — 转发运营商时移服务器（不录制），/status 标 时移 / 回看</div>
-        </div>
-        <div class="flow-hint">窗口取门户 TimeShiftLength 与 7 天较大值 · accountinfo 约 1 天时效，过期重抓 · VLC 不读回看属性 · 本地录制未接线</div>
-        <div class="flow-out">输出 → <span>/rtsp/*</span> 或 <span>/http/*</span>（与直播同路径，靠时间参数区分）</div>
-      </div>
+      </section>
+
+      <details class="ov-panel ov-debug" id="ovDetails">
+        <summary>
+          <span class="ov-debug-title">运行细节</span>
+          <span class="ov-debug-sub">连接、资源计数与三路播放机制</span>
+          <span class="ov-debug-chevron" aria-hidden="true"></span>
+        </summary>
+        <div class="ov-tech" id="ovTech"></div>
+      </details>
     </div>
   </section>
 
@@ -901,6 +930,27 @@
             </div>
           </div>
 
+          <!-- Shared by official and supplement sources: the scheduler already
+               accepts enabled + interval_min for both roles. -->
+          <div class="iptv-auto" id="iptvScheduleEditor">
+            <div class="iptv-auto-lead">
+              <div class="iptv-auto-title">定时抓取</div>
+              <p class="iptv-hint">启用后，官方源与地方补全源都按间隔自动抓取；0 = 仅手动。</p>
+            </div>
+            <div class="iptv-auto-controls">
+              <label class="iptv-auto-switch" title="启用后参与定时抓取；关闭后保留配置，但不再自动抓取">
+                <span class="switch"><input type="checkbox" id="iptvEnabled" checked><span></span></span>
+                <span>启用</span>
+              </label>
+              <label class="iptv-auto-interval" for="iptvInterval">
+                <span>每隔</span>
+                <input type="number" id="iptvInterval" min="0" max="10080" step="1" inputmode="numeric" placeholder="0" value="0">
+                <span>分钟</span>
+              </label>
+              <span class="iptv-auto-preview" id="iptvIntervalPreview">仅手动抓取</span>
+            </div>
+          </div>
+
           <details class="iptv-fold" data-iptv-official-only>
             <summary>
               <span class="iptv-fold-title">连接与鉴权</span>
@@ -931,16 +981,12 @@
 
           <details class="iptv-fold" data-iptv-official-only>
             <summary>
-              <span class="iptv-fold-title">自动抓取与导入</span>
-              <span class="iptv-fold-hint">周期、导入域、地区、启用状态</span>
+              <span class="iptv-fold-title">导入地区与范围</span>
+              <span class="iptv-fold-hint">导入域、来源地区、服务地区</span>
               <span class="iptv-fold-caret" aria-hidden="true">▾</span>
             </summary>
             <div class="iptv-fold-body">
               <div class="iptv-grid iptv-grid-2">
-                <div class="iptv-field">
-                  <label class="iptv-label" for="iptvInterval">自动抓取间隔 <span class="iptv-optional">分钟</span></label>
-                  <input type="number" id="iptvInterval" min="0" max="10080" placeholder="0 = 仅手动；如 1440 = 1 天">
-                </div>
                 <div class="iptv-field">
                   <label class="iptv-label" for="iptvDomain">导入域 <span class="iptv-optional">可选</span></label>
                   <input type="text" id="iptvDomain" spellcheck="false" placeholder="留空使用默认域；用于区分来源">
@@ -954,11 +1000,7 @@
                   <input type="text" id="iptvServiceRegion" spellcheck="false" placeholder="账号导出归属，如 DG" title="服务地区 = 账号级的导出归属，/iptv.m3u?region=DG 与 /iptv.json?region=DG 按此选择来源。">
                 </div>
               </div>
-              <div class="iptv-switch-row">
-                <label class="switch" title="启用后参与定时抓取"><input type="checkbox" id="iptvEnabled" checked><span></span></label>
-                <div><b>启用来源</b><span>启用后参与定时抓取；关闭后保留配置，但不自动更新。</span></div>
-              </div>
-              <p class="iptv-hint">间隔填 0 表示只手动抓取；例如 1440 分钟 = 1 天（24 小时）。下次自动抓取按上次抓取时间加间隔估算，后台每分钟检查一次到期任务；停用来源不会自动抓取。修改服务地区会撤下该来源此前导入的旧来源，保存后需重新抓取并导入。</p>
+              <p class="iptv-hint">导入域与地区只影响运营商官方源。修改服务地区会撤下该来源此前导入的旧来源，保存后需重新抓取并导入。</p>
             </div>
           </details>
 

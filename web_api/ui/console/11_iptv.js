@@ -167,14 +167,17 @@
   function readForm() {
     var role = el("iptvRole").value;
     var name = blank(el("iptvName").value);
+    var interval = parseInt(el("iptvInterval").value, 10);
+    interval = isNaN(interval) ? 0 : Math.min(10080, Math.max(0, interval));
     if (role === "supplement") {
-      // A local supplement has exactly one input: the M3U URL. Keep only the
-      // hidden display name while editing; POST lets the server default it.
+      // A supplement only needs its M3U URL plus the shared schedule. Region,
+      // auth and list-generation fields stay hidden and keep server defaults.
       return {
         role: "supplement",
         name: name,
         url: blank(el("iptvUrl").value),
         auth_mode: "simple",
+        interval_min: interval,
         enabled: !!el("iptvEnabled").checked,
         replace_sources: true,
       };
@@ -194,7 +197,7 @@
       headers: el("iptvHeaders").value,
       encoding: el("iptvEncoding").value,
       timeout_secs: num("iptvTimeout", 30),
-      interval_min: num("iptvInterval", 0),
+      interval_min: interval,
       enabled: !!el("iptvEnabled").checked,
       import_domain: blank(el("iptvDomain").value),
       region: blank(el("iptvRegion").value),
@@ -250,7 +253,7 @@
     var lede = el("iptvFormLede");
     if (lede) {
       lede.textContent = supplement
-        ? "地方补全源只需要一个 M3U 地址，用于补全地方台与备用线路。"
+        ? "地方补全源只需要一个 M3U 地址，用于补全地方台与备用线路；也可以启用定时抓取。"
         : "填写运营商提供的 IPTV 账号、密码与机顶盒 MAC。";
     }
     ["iptvAccount", "iptvPassword", "iptvStbMac", "iptvEdsUrl", "iptvBindInterface", "iptvDnsServer"].forEach(function (id) {
@@ -270,6 +273,25 @@
         ? "地方补全接口固定按自己的快照替换，不影响官方源"
         : "抓取并导入时，先删掉本接口自己的旧源再合并（单播 accountinfo 会过期，必须替换）";
     }
+    updateIntervalPreview();
+  }
+
+  // Show the configured minutes together with a readable duration. Keep the
+  // same wording as the source cards so the form and the saved schedule agree.
+  function updateIntervalPreview() {
+    var preview = el("iptvIntervalPreview");
+    var input = el("iptvInterval");
+    if (!preview || !input) return;
+    var minutes = parseInt(input.value, 10);
+    if (isNaN(minutes) || minutes < 0 || minutes > 10080) {
+      preview.textContent = "请输入 0–10080 分钟";
+      preview.classList.add("is-invalid");
+      return;
+    }
+    preview.classList.remove("is-invalid");
+    var text = minutes === 0 ? "仅手动抓取" : "≈ " + intervalLabel(minutes);
+    if (el("iptvEnabled") && !el("iptvEnabled").checked) text += " · 已停用，不自动抓取";
+    preview.textContent = text;
   }
 
   function fillForm(it) {
@@ -698,7 +720,10 @@
       var fixed = el("iptvGroupRule").value === "fixed";
       el("iptvGroupTitle").style.opacity = fixed ? "1" : "0.5";
     });
+    if (el("iptvInterval")) el("iptvInterval").addEventListener("input", updateIntervalPreview);
+    if (el("iptvEnabled")) el("iptvEnabled").addEventListener("change", updateIntervalPreview);
     syncAuthMode();
+    updateIntervalPreview();
   }
 
   wire();
