@@ -80,12 +80,14 @@ uclient-fetch -q -O - https://raw.githubusercontent.com/CGG888/OmniIPTV_Engine/r
 
 ```sh
 uclient-fetch -q -O /tmp/omniiptv-install.sh https://raw.githubusercontent.com/CGG888/OmniIPTV_Engine/refs/heads/main/packaging/openwrt/install.sh
-sh /tmp/omniiptv-install.sh -y -m ghfast -v 0.1.9    # 免交互、走镜像、锁版本
+sh /tmp/omniiptv-install.sh -y -m ghfast -v 0.1.10   # 免交互、走镜像、锁版本
 sh /tmp/omniiptv-install.sh --check -m ghfast        # 只列出会装哪些资产，不安装
 ```
 
 参数：`-m direct|ghproxy|ghfast`、`-v <版本>`、`--check`、`--no-luci`、`-y`、`--allow-unverified`、`-b <url>`（局域网镜像，路由器完全连不上 GitHub 时用）。
 无终端（cron / CI）时脚本不会提问，直接走 GitHub 官方源装最新版。装好后 LuCI 的「服务 → OmniIPTV」也能检查更新并升级（API 依次尝试直连 → ghfast.top → gh-proxy.com → ghproxy.com）。
+
+如果当前版本的 LuCI「检查更新 / 安装更新」无法完成升级（仍显示旧版本的升级成功提示、最新版下安装按钮仍可点击、点击无响应或请求超时），请直接运行本脚本并用 `-v <版本>` 指定目标版本。脚本会按设备架构下载引擎与 LuCI 包、校验 SHA-256 后更新，保留配置与数据库；升级到 `v0.1.10` 或更高版本后再使用 LuCI 页面的一键升级。
 
 ### 手动安装
 
@@ -164,4 +166,4 @@ systemctl daemon-reload && systemctl enable --now omniiptv-engine
 
 ---
 
-> 最后更新：2026-12-22 04:48
+> 最后更新：2026-12-22 06:03

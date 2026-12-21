@@ -3,6 +3,9 @@
 Tag releases publish only to this repository by default. External iStore
 submission must stay behind an explicit manual dispatch opt-in.
 """
+import os
+import subprocess
+import sys
 import unittest
 from pathlib import Path
 
@@ -49,6 +52,28 @@ class ReleaseWorkflowPolicyTests(unittest.TestCase):
         self.assertIn("tools/release-notes.py", text)
         self.assertIn("PATCH", text)
         self.assertEqual(self.jobs["release"]["needs"], ["resolve", "build", "build-mipsel"])
+
+    def test_v0110_release_notes_explain_script_fallback_when_luci_cannot_upgrade(self):
+        env = dict(os.environ, PYTHONIOENCODING="utf-8")
+        result = subprocess.run(
+            [sys.executable, str(ROOT / "tools/release-notes.py"), "v0.1.10"],
+            cwd=ROOT,
+            env=env,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            check=False,
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        notes = result.stdout
+        self.assertIn("## 本次更新", notes)
+        self.assertIn("修复 LuCI 长期显示旧的升级成功提示", notes)
+        self.assertIn("LuCI 无法升级时，请使用脚本升级", notes)
+        self.assertIn("sh /tmp/omniiptv-install.sh -v 0.1.10", notes)
+        self.assertIn("sh /tmp/omniiptv-install.sh -m ghfast -v 0.1.10", notes)
+        self.assertIn("校验 SHA-256", notes)
+        self.assertIn("v0.1.10 默认", notes)
+        self.assertNotIn("v0.1.9 默认", notes)
 
 
 if __name__ == "__main__":

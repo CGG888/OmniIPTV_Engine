@@ -13,7 +13,7 @@ import os
 import re
 import sys
 
-INSTALL = """## 安装
+INSTALL = """## 安装与脚本升级
 
 OpenWrt 一键安装（脚本在仓库里，`packaging/openwrt/install.sh`，不随 Release 资产分发）：
 
@@ -21,6 +21,16 @@ OpenWrt 一键安装（脚本在仓库里，`packaging/openwrt/install.sh`，不
 curl -fsSL https://raw.githubusercontent.com/{repo}/main/packaging/openwrt/install.sh \\
   -o /tmp/omniiptv-install.sh && sh /tmp/omniiptv-install.sh -v {version}
 ```
+
+### LuCI 无法升级时，请使用脚本升级
+
+如果当前 LuCI 的“检查更新 / 安装更新”无法完成升级——例如一直显示旧版本的升级成功提示、
+已是最新版本但“安装更新”仍可点击、点击无响应或请求超时——请不要反复点击页面按钮，
+直接在路由器 SSH 中执行上面的脚本，并用 `-v {version}` 指定目标版本。脚本会按当前设备架构
+从本仓库 Release 下载引擎与 LuCI 包，校验 SHA-256 后更新，已安装时保留 `/etc/omniiptv/config.toml`
+与数据库。升级完成后重新打开 LuCI 的“服务 → OmniIPTV → 升级”检查，再使用页面一键更新。
+
+国内网络可改用镜像：`sh /tmp/omniiptv-install.sh -m ghfast -v {version}`。
 
 仓库私有或路由器连不上 GitHub 时，按
 [README 的部署一节](https://github.com/{repo}#部署) 用 PAT 取脚本，或把资产放到本地
@@ -44,9 +54,9 @@ ASSETS = """## 资产说明
 sha256sum -c sha256sums.txt
 ```
 
-> v0.1.9 默认 `core` + MIPS 发布：便携包与引擎 ipk/apk 覆盖 `amd64`、`x86_32`、`arm64`、`armv7`、`mipsel_24kc`；LuCI 插件包架构为 `all`。
+> v{version} 默认 `core` + MIPS 发布：便携包与引擎 ipk/apk 覆盖 `amd64`、`x86_32`、`arm64`、`armv7`、`mipsel_24kc`；LuCI 插件包架构为 `all`。
 > `armv6` / `armv5` 仅在维护者手动选择 `full` 配置时额外提供便携包。
-> 已装 0.1.5+ 的设备可直接在 LuCI「服务 → OmniIPTV → 升级」里在线更新。
+> LuCI 在线更新不可用时，请直接使用上方的脚本升级；升级到 v{version} 后再使用页面一键更新。
 """
 
 
