@@ -1017,57 +1017,29 @@ tr.src-fail td { background: var(--danger-bg); }
 .iptv-overview { padding: 18px 20px 16px; }
 .iptv-hero {
   display: flex;
-  align-items: flex-start;
+  align-items: flex-end;
   justify-content: space-between;
   gap: 16px;
-  margin: -18px -20px 14px;
-  padding: 20px 22px 18px;
-  color: #ffffff;
-  background: linear-gradient(125deg, #303b9e 0%, #4e46d4 58%, #5b4bf0 100%);
+  margin: 0 0 14px;
+  color: var(--ink);
 }
 .iptv-hero-main { min-width: 0; }
-.iptv-eyebrow {
-  display: block;
-  margin-bottom: 4px;
-  font-size: 11px;
-  font-weight: 600;
-  line-height: 1.5;
-  letter-spacing: .1em;
-  color: rgba(255, 255, 255, .78);
-}
 .iptv-title {
   margin: 0;
-  font-size: 24px;
+  font-size: 18px;
   font-weight: 700;
-  line-height: 1.3;
+  line-height: 1.45;
   letter-spacing: .01em;
-  color: #ffffff;
+  color: var(--ink);
 }
 .iptv-lede {
   max-width: 760px;
-  margin: 6px 0 0;
-  font-size: 13px;
-  line-height: 1.7;
-  color: rgba(255, 255, 255, .88);
-}
-.iptv-hero button {
-  flex: 0 0 auto;
-  padding: 8px 15px;
+  margin: 4px 0 0;
   font-size: 12.5px;
-  font-weight: 600;
-  color: #ffffff;
-  background: rgba(255, 255, 255, .12);
-  box-shadow: inset 0 0 0 1px rgba(255, 255, 255, .30), 0 2px 5px rgba(18, 20, 72, .18);
+  line-height: 1.6;
+  color: var(--ink-3);
 }
-.iptv-hero button:hover {
-  background: rgba(255, 255, 255, .20);
-  box-shadow: inset 0 0 0 1px rgba(255, 255, 255, .42), 0 3px 8px rgba(18, 20, 72, .24);
-}
-.iptv-hero button:active {
-  background: rgba(255, 255, 255, .16);
-  box-shadow: inset 0 0 0 1px rgba(255, 255, 255, .36);
-}
-.iptv-hero button:focus-visible { outline-color: #ffffff; }
+.iptv-hero button { flex: 0 0 auto; }
 
 .iptv-section-head {
   display: flex;
@@ -1191,6 +1163,23 @@ tr.src-fail td { background: var(--danger-bg); }
 .iptv-status-dot.is-ok { background: var(--ok); }
 .iptv-status-dot.is-err { background: var(--danger); }
 .iptv-status-dot.is-idle { background: var(--ink-4); }
+/* Always-visible capture plan: the interval and both timestamps sit in one
+ * recessed tray. Times use the same theme ink as other facts; pending states
+ * only use the shared muted ink so this pane does not invent a palette. */
+.iptv-schedule {
+  display: grid;
+  grid-template-columns: minmax(0, 1.15fr) minmax(0, 1fr) minmax(0, 1.25fr);
+  gap: 6px 18px;
+  margin-top: 10px;
+  padding: 9px 12px;
+  border-radius: var(--r-sm);
+  background: var(--bg-sunken);
+  box-shadow: var(--in-xs);
+}
+.iptv-schedule-item { display: flex; flex-direction: column; gap: 1px; min-width: 0; }
+.iptv-schedule-label { color: var(--ink-3); font-size: 11px; font-weight: 600; line-height: 1.5; letter-spacing: .02em; }
+.iptv-schedule-value { color: var(--ink); font-size: 12.5px; font-weight: 500; line-height: 1.6; font-variant-numeric: tabular-nums; overflow-wrap: anywhere; }
+.iptv-schedule-value.is-muted { color: var(--ink-3); font-weight: 400; }
 .iptv-card-actions { display: flex; align-items: center; justify-content: flex-end; flex: 0 1 auto; flex-wrap: wrap; gap: 6px; margin-left: auto; }
 .iptv-card-actions button { padding: 6px 11px; font-size: 12.5px; line-height: 1.5; }
 .iptv-card-actions button.iptv-fetch { color: #ffffff; background: var(--accent); font-weight: 600; }
@@ -1396,9 +1385,7 @@ tr.src-fail td { background: var(--danger-bg); }
 }
 @media (max-width: 760px) {
   .iptv-overview { padding: 16px 16px 14px; }
-  .iptv-hero { margin: -16px -16px 12px; padding: 17px 16px 16px; }
-  .iptv-title { font-size: 22px; }
-  .iptv-lede { font-size: 12.5px; }
+  .iptv-hero { margin-bottom: 12px; }
   .iptv-section-meta { margin-left: 0; }
   .iptv-editor-head { padding: 15px 16px 12px; }
   .iptv-editor-note { display: none; }
@@ -1414,10 +1401,12 @@ tr.src-fail td { background: var(--danger-bg); }
   .iptv-card-actions { padding-left: 0; }
   .iptv-card-warn { margin-left: 0; }
   .iptv-fact { grid-template-columns: 88px minmax(0, 1fr); }
+  .iptv-schedule { grid-template-columns: 1fr; gap: 3px; padding: 8px 10px; }
+  .iptv-schedule-item { flex-direction: row; align-items: baseline; gap: 8px; }
+  .iptv-schedule-label { flex: 0 0 62px; white-space: nowrap; }
 }
 @media (max-width: 480px) {
   .iptv-hero { flex-wrap: wrap; gap: 10px; }
-  .iptv-hero button { padding: 7px 12px; }
   .iptv-card-main { align-items: flex-start; gap: 10px; }
   .iptv-source-mark { width: 34px; height: 34px; border-radius: 10px; font-size: 13px; }
   .iptv-card-actions { padding-left: 44px; }

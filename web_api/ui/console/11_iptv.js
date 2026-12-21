@@ -35,6 +35,70 @@
       p(d.getHours()) + ":" + p(d.getMinutes());
   }
 
+  // The scheduler stores whole minutes (0 = manual). Keep the configured minute
+  // value visible and add the equivalent duration so 1440 is easy to read.
+  function intervalLabel(min) {
+    var left = Math.round(Number(min) || 0);
+    if (left <= 0) return "仅手动";
+    var parts = [];
+    if (left >= 1440) {
+      parts.push(Math.floor(left / 1440) + " 天");
+      left %= 1440;
+    }
+    if (left >= 60) {
+      parts.push(Math.floor(left / 60) + " 小时");
+      left %= 60;
+    }
+    if (left > 0) parts.push(left + " 分钟");
+    return parts.join(" ");
+  }
+
+  // Mirror the backend scheduler in run_due(): enabled sources with a positive
+  // interval are due when last_fetch_at_ms is missing or interval_min has
+  // elapsed. The loop polls once a minute, so an elapsed timestamp means
+  // "waiting for the next poll", never a promise of an exact second.
+  function fetchSchedule(it, nowMs) {
+    var interval = Math.max(0, Math.round(Number(it.interval_min) || 0));
+    var enabled = it.enabled !== false;
+    var last = Number(it.last_fetch_at_ms);
+    var hasLast = it.last_fetch_at_ms != null && isFinite(last) && last > 0;
+    var frequency = "仅手动";
+    if (interval > 0) {
+      var duration = intervalLabel(interval);
+      frequency = "每 " + interval + " 分钟" +
+        (duration === interval + " 分钟" ? "" : "（" + duration + "）");
+    }
+    var next = "";
+    var state = "manual";
+    var nextAt = 0;
+    if (!enabled) {
+      state = "disabled";
+      next = "已停用，不会自动抓取";
+    } else if (interval <= 0) {
+      state = "manual";
+      next = "未启用自动抓取";
+    } else if (!hasLast) {
+      state = "pending";
+      next = "等待首次抓取（下一轮调度）";
+    } else {
+      nextAt = last + interval * 60000;
+      if (nextAt <= nowMs) {
+        state = "due";
+        next = "已到期，等待下一轮调度";
+      } else {
+        state = "scheduled";
+        next = fmtTime(nextAt);
+      }
+    }
+    return {
+      frequency: frequency,
+      last: hasLast ? fmtTime(last) : "从未",
+      next: next,
+      state: state,
+      nextAt: nextAt
+    };
+  }
+
   function blank(v) { return (v == null ? "" : String(v)).trim(); }
   function clipText(s, max) {
     s = blank(s);
@@ -319,10 +383,26 @@
       var statusMeta = "";
       if (it.last_fetch_ok != null) {
         if (it.last_fetch_channels != null) statusMeta += " · " + it.last_fetch_channels + " 个频道";
-        statusMeta += " · " + fmtTime(it.last_fetch_at_ms);
       }
       var statusTitle = it.last_fetch_ok === false && it.last_fetch_error
         ? ' title="' + esc(clipText(it.last_fetch_error, 180)) + '"' : "";
+      var schedule = fetchSchedule(it, Date.now());
+      var nextTitle = "依据实际调度规则：按上次抓取时间加抓取间隔计算；后台每分钟检查一次到期任务。";
+      var scheduleHtml = '<div class="iptv-schedule" data-schedule-state="' + schedule.state + '"' +
+        (schedule.nextAt ? ' data-next-at-ms="' + schedule.nextAt + '"' : "") + ">" +
+        '<div class="iptv-schedule-item" data-schedule="frequency">' +
+          '<span class="iptv-schedule-label">抓取频率</span>' +
+          '<span class="iptv-schedule-value' + (schedule.state === "manual" ? " is-muted" : "") + '">' +
+            esc(schedule.frequency) + "</span></div>" +
+        '<div class="iptv-schedule-item" data-schedule="last">' +
+          '<span class="iptv-schedule-label">上次抓取</span>' +
+          '<span class="iptv-schedule-value' + (schedule.last === "从未" ? " is-muted" : "") + '">' +
+            esc(schedule.last) + "</span></div>" +
+        '<div class="iptv-schedule-item" data-schedule="next">' +
+          '<span class="iptv-schedule-label">下次抓取</span>' +
+          '<span class="iptv-schedule-value' + (schedule.state === "scheduled" ? "" : " is-muted") +
+            '" title="' + esc(nextTitle) + '">' + esc(schedule.next) + "</span></div>" +
+      "</div>";
 
       var facts = [];
       function fact(label, value, cls) {
@@ -343,7 +423,7 @@
         if (blank(it.import_domain)) fact("导入域", it.import_domain);
         fact("来源地区", it.region || "全局");
         fact("服务地区", it.service_region || it.region || "全局");
-        fact("抓取周期", it.interval_min ? "每 " + it.interval_min + " 分钟" : "仅手动抓取");
+        fact("抓取周期", schedule.frequency === "仅手动" ? "仅手动抓取" : schedule.frequency);
         fact("导入策略", it.replace_sources === false ? "追加源" : "替换旧源");
         fact("分组规则", it.group_rule === "fixed"
           ? "固定分组：" + (it.group_title || "未填写") : "按频道名自动归类");
@@ -411,6 +491,7 @@
             '<button type="button" class="danger" data-iptv-act="del" data-id="' + esc(it.id) + '">删除</button>' +
           "</div>" +
         "</div>" +
+        scheduleHtml +
         legacyNotice +
         '<details class="iptv-card-details">' +
           '<summary><span>配置与导入记录</span><span class="iptv-fold-caret" aria-hidden="true">▾</span></summary>' +

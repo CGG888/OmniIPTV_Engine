@@ -829,7 +829,6 @@
       <section class="panel iptv-overview">
         <div class="iptv-hero">
           <div class="iptv-hero-main">
-            <span class="iptv-eyebrow">官方源接入</span>
             <h2 class="iptv-title">运营商鉴权</h2>
             <p class="iptv-lede">使用运营商 IPTV 账号、密码与机顶盒 MAC 接入，无需查找门户地址；地方台与备用线路可用 M3U 补全。</p>
           </div>
@@ -939,8 +938,8 @@
             <div class="iptv-fold-body">
               <div class="iptv-grid iptv-grid-2">
                 <div class="iptv-field">
-                  <label class="iptv-label" for="iptvInterval">自动抓取周期 <span class="iptv-optional">分钟</span></label>
-                  <input type="number" id="iptvInterval" min="0" max="10080" placeholder="0 表示仅手动抓取">
+                  <label class="iptv-label" for="iptvInterval">自动抓取间隔 <span class="iptv-optional">分钟</span></label>
+                  <input type="number" id="iptvInterval" min="0" max="10080" placeholder="0 = 仅手动；如 1440 = 1 天">
                 </div>
                 <div class="iptv-field">
                   <label class="iptv-label" for="iptvDomain">导入域 <span class="iptv-optional">可选</span></label>
@@ -959,7 +958,7 @@
                 <label class="switch" title="启用后参与定时抓取"><input type="checkbox" id="iptvEnabled" checked><span></span></label>
                 <div><b>启用来源</b><span>启用后参与定时抓取；关闭后保留配置，但不自动更新。</span></div>
               </div>
-              <p class="iptv-hint">周期填 0 表示只手动抓取。修改服务地区会撤下该来源此前导入的旧来源，保存后需重新抓取并导入。</p>
+              <p class="iptv-hint">间隔填 0 表示只手动抓取；例如 1440 分钟 = 1 天（24 小时）。下次自动抓取按上次抓取时间加间隔估算，后台每分钟检查一次到期任务；停用来源不会自动抓取。修改服务地区会撤下该来源此前导入的旧来源，保存后需重新抓取并导入。</p>
             </div>
           </details>
 
