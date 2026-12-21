@@ -14,6 +14,10 @@ UPGRADE_STATE="$TMPDIR/omniiptv-upgrade.state"
 UPGRADE_LOCK="$TMPDIR/omniiptv-upgrade.lock"
 UPGRADE_PKG="$TMPDIR/omniiptv-upgrade.tar.gz"
 UPGRADE_HTTP="$TMPDIR/omniiptv-http.cfg"
+UPGRADE_SCHEMA=2
+# A live worker owns its lock. Give a freshly dispatched worker time to create
+# the pid file before treating an active-looking state as orphaned.
+UPGRADE_START_GRACE=15
 
 # ---------------------------------------------------------------------------
 # config access (read-only here; writes go through the engine's own migration)
@@ -253,11 +257,22 @@ cmd_upgrade_check() {
 # network. Only rpcd's timeout is relevant here, not the HTTP request speed.
 # ---------------------------------------------------------------------------
 
+# State belongs to exactly one dispatched task. The metadata makes terminal
+# results verifiable and lets the view acknowledge them once instead of
+# replaying a cached completion from an earlier install mechanism forever.
 upgrade_state_write() {
-	_up_tmp="$UPGRADE_STATE.new"
-	printf '%s\n' "$@" > "$_up_tmp" 2>/dev/null || true
+	_up_tmp="$UPGRADE_STATE.new.$$"
+	{
+		printf 'schema=%s\n' "$UPGRADE_SCHEMA"
+		printf 'task_id=%s\n' "${UP_TASK_ID:-}"
+		printf 'started_at=%s\n' "${UP_STARTED_AT:-0}"
+		printf 'updated_at=%s\n' "$(date +%s 2>/dev/null || echo 0)"
+		printf 'target_version=%s\n' "${UP_TARGET_VERSION:-}"
+		[ -z "${UP_CHANNEL:-}" ] || printf 'channel=%s\n' "$UP_CHANNEL"
+		printf '%s\n' "$@"
+	} > "$_up_tmp" 2>/dev/null || { rm -f "$_up_tmp"; return 0; }
 	chmod 600 "$_up_tmp" 2>/dev/null || true
-	mv -f "$_up_tmp" "$UPGRADE_STATE" 2>/dev/null || true
+	mv -f "$_up_tmp" "$UPGRADE_STATE" 2>/dev/null || rm -f "$_up_tmp"
 }
 
 upgrade_active() {
@@ -283,6 +298,14 @@ upgrade_fail() {
 cmd_upgrade_worker() {
 	url=$1
 	want=$2
+	UP_TASK_ID=${3:-}
+	UP_STARTED_AT=${4:-}
+	UP_TARGET_VERSION=${5:-}
+	UP_CHANNEL=${6:-direct}
+	if [ -z "$UP_TASK_ID" ]; then
+		UP_TASK_ID="$(date +%s 2>/dev/null || echo 0)-$$"
+		UP_STARTED_AT=${UP_STARTED_AT:-$(date +%s 2>/dev/null || echo 0)}
+	fi
 	echo $$ > "$UPGRADE_LOCK/pid"
 	trap upgrade_cleanup EXIT
 	trap 'exit 130' INT
@@ -304,7 +327,8 @@ cmd_upgrade_worker() {
 			accept=""
 			;;
 		esac
-		[ -z "$prefix" ] || upgrade_state_write state=downloading "channel=$prefix" error=
+		UP_CHANNEL=${prefix:-direct}
+		upgrade_state_write state=downloading error=
 		if http_get "$u" "$UPGRADE_PKG" "$accept"; then
 			ok=1
 			break
@@ -345,13 +369,17 @@ cmd_upgrade_worker() {
 		"$INIT" restart >/dev/null 2>&1 || true
 		upgrade_fail "the new binary does not run; rolled back"
 	fi
-	upgrade_state_write state=done "version=$("$PROG" --version 2>/dev/null | head -n1 | awk '{print $2}')" error=
+	_installed=$("$PROG" --version 2>/dev/null | head -n1 | awk '{print $2}')
+	[ -n "$_installed" ] || upgrade_fail "cannot read the installed engine version"
+	upgrade_state_write state=done "version=$_installed" error=
 }
 
-# cmd_upgrade <tarball-url> <sha256|"">: dispatch only, return immediately.
+# cmd_upgrade <tarball-url> <sha256|""> [tag]: dispatch only, return immediately.
 cmd_upgrade() {
 	url=${1:-}
 	want=${2:-}
+	target=${3:-v}
+	target=${target#v}
 	[ -n "$url" ] || { echo "error=no download url"; return 1; }
 	case $url in
 		https://*) ;;
@@ -363,6 +391,11 @@ cmd_upgrade() {
 		esac
 		[ "${#want}" -eq 64 ] || { echo "error=invalid sha256"; return 1; }
 	fi
+	if [ -n "$target" ]; then
+		case $target in
+			*[!0-9A-Za-z._+-]*) echo "error=invalid target version"; return 1 ;;
+		esac
+	fi
 	if ! mkdir "$UPGRADE_LOCK" 2>/dev/null; then
 		if upgrade_active; then
 			echo "started=0"
@@ -373,24 +406,109 @@ cmd_upgrade() {
 		mkdir "$UPGRADE_LOCK" 2>/dev/null || { echo "started=0"; echo "busy=1"; return 0; }
 	fi
 	rm -f "$UPGRADE_PKG" "$UPGRADE_HTTP"
+	UP_TASK_ID="$(date +%s 2>/dev/null || echo 0)-$$"
+	UP_STARTED_AT=$(date +%s 2>/dev/null || echo 0)
+	UP_TARGET_VERSION=$target
+	UP_CHANNEL=direct
 	upgrade_state_write state=downloading error=
 	# The intermediate subshell closes all inherited descriptors: otherwise
 	# rpcd keeps waiting for the worker to close stdout/stderr and fs.exec
 	# still times out even though the dispatcher itself returned.
-	( "$0" __upgrade-worker "$url" "$want" </dev/null >/dev/null 2>&1 & )
+	( "$0" __upgrade-worker "$url" "$want" "$UP_TASK_ID" "$UP_STARTED_AT" "$UP_TARGET_VERSION" "$UP_CHANNEL" </dev/null >/dev/null 2>&1 & )
 	echo "started=1"
 	echo "state=downloading"
+	echo "task_id=$UP_TASK_ID"
 }
 
 cmd_upgrade_status() {
+	_current=$("$PROG" --version 2>/dev/null | head -n1 | awk '{print $2}')
+	echo "current=$_current"
 	if [ -r "$UPGRADE_STATE" ]; then
-		cat "$UPGRADE_STATE"
+		_schema=$(sed -n 's/^schema=//p' "$UPGRADE_STATE" | head -n1)
+		_task=$(sed -n 's/^task_id=//p' "$UPGRADE_STATE" | head -n1)
+		_state=$(sed -n 's/^state=//p' "$UPGRADE_STATE" | head -n1)
+		_version=$(sed -n 's/^version=//p' "$UPGRADE_STATE" | head -n1)
+		_updated=$(sed -n 's/^updated_at=//p' "$UPGRADE_STATE" | head -n1)
+		_now=$(date +%s 2>/dev/null || echo 0)
+		# Legacy files carried no task identity and replayed a release-old
+		# "done" result. Only the v2 envelope produced by our own worker is
+		# authoritative; everything else is reported as idle.
+		if [ "$_schema" = "$UPGRADE_SCHEMA" ] && [ -n "$_task" ]; then
+			case $_state in
+				done)
+					# A terminal "done" describes the running engine only when
+					# its installed version still matches this process.
+					if [ -n "$_current" ] && [ "$_version" = "$_current" ]; then
+						cat "$UPGRADE_STATE"
+					else
+						echo state=idle
+					fi
+					;;
+				failed)
+					cat "$UPGRADE_STATE"
+					;;
+				downloading|verifying|installing|restarting)
+					if upgrade_active; then
+						cat "$UPGRADE_STATE"
+					else
+						case $_updated in ''|*[!0-9]*) _updated=0 ;; esac
+						if [ $((_now - _updated)) -ge "$UPGRADE_START_GRACE" ]; then
+							echo "schema=$UPGRADE_SCHEMA"
+							echo "task_id=$_task"
+							echo "state=failed"
+							echo "error=upgrade worker stopped unexpectedly"
+						else
+							cat "$UPGRADE_STATE"
+						fi
+					fi
+					;;
+				*) echo state=idle ;;
+			esac
+		else
+			echo state=idle
+		fi
 	else
 		echo "state=idle"
 	fi
 	_bytes=0
 	[ ! -f "$UPGRADE_PKG" ] || _bytes=$(wc -c < "$UPGRADE_PKG" 2>/dev/null | awk '{print $1}')
 	echo "bytes=${_bytes:-0}"
+}
+
+# upgrade-ack <task-id>: consume one terminal result. Busy workers and results
+# belonging to another task are never removed.
+cmd_upgrade_ack() {
+	_want=${1:-}
+	case $_want in
+		''|*[!0-9A-Za-z._-]*) echo "error=invalid upgrade task id"; return 1 ;;
+	esac
+	if [ ! -r "$UPGRADE_STATE" ]; then
+		echo "acked=0"
+		return 0
+	fi
+	_schema=$(sed -n 's/^schema=//p' "$UPGRADE_STATE" | head -n1)
+	_task=$(sed -n 's/^task_id=//p' "$UPGRADE_STATE" | head -n1)
+	_state=$(sed -n 's/^state=//p' "$UPGRADE_STATE" | head -n1)
+	_updated=$(sed -n 's/^updated_at=//p' "$UPGRADE_STATE" | head -n1)
+	_terminal=0
+	if [ "$_schema" = "$UPGRADE_SCHEMA" ] && [ "$_task" = "$_want" ]; then
+		case $_state in
+			done|failed) _terminal=1 ;;
+			downloading|verifying|installing|restarting)
+				if ! upgrade_active; then
+					_now=$(date +%s 2>/dev/null || echo 0)
+					case $_updated in ''|*[!0-9]*) _updated=0 ;; esac
+					[ $((_now - _updated)) -lt "$UPGRADE_START_GRACE" ] || _terminal=1
+				fi
+				;;
+		esac
+	fi
+	if [ "$_terminal" = 1 ]; then
+		rm -f "$UPGRADE_STATE"
+		echo "acked=1"
+	else
+		echo "acked=0"
+	fi
 }
 
 # ---------------------------------------------------------------------------
@@ -410,9 +528,10 @@ case "${1:-status}" in
 	check) "$PROG" --config "$CONF" --config-check ;;
 	migrate) "$PROG" --config "$CONF" --config-migrate ;;
 	upgrade-check) cmd_upgrade_check ;;
-	upgrade) cmd_upgrade "${2:-}" "${3:-}" ;;
+	upgrade) cmd_upgrade "${2:-}" "${3:-}" "${4:-}" ;;
 	upgrade-status) cmd_upgrade_status ;;
-	__upgrade-worker) cmd_upgrade_worker "${2:-}" "${3:-}" ;;
+	upgrade-ack) cmd_upgrade_ack "${2:-}" ;;
+	__upgrade-worker) cmd_upgrade_worker "${2:-}" "${3:-}" "${4:-}" "${5:-}" "${6:-}" "${7:-}" ;;
 	uninstall)
 		opkg remove luci-app-omniiptv >/dev/null 2>&1 || true
 		opkg remove omniiptv-engine 2>&1 | sed 's/^/opkg=/' || true

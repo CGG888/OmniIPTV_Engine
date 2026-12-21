@@ -4,5 +4,8 @@ root="${IPKG_INSTROOT:-}"
 [ -n "$root" ] && exit 0
 # LuCI caches the menu index: drop it so the new page shows up immediately.
 rm -f /tmp/luci-indexcache /tmp/luci-indexcache.* 2>/dev/null
+# Package installs/updates do not use the in-page upgrade worker. Discard a
+# terminal event cached earlier so it cannot be replayed as this install's result.
+rm -f /tmp/omniiptv-upgrade.state /tmp/omniiptv-upgrade.state.new.* 2>/dev/null || true
 [ -x /etc/init.d/uhttpd ] && /etc/init.d/uhttpd reload >/dev/null 2>&1
 exit 0

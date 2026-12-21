@@ -19,6 +19,9 @@ var PACKAGE = 'luci-app-omniiptv';
 var st = {};
 var upgradeState = 'idle';
 var upgradeChecking = false;
+var upgradeStarting = false;
+var upgradeTask = '';
+var upgradeBackend = { state: 'idle' };
 
 function run(args) {
 	return fs.exec(CTL, args).then(function (r) {
@@ -51,59 +54,173 @@ function formatBytes(n) {
 	return n + ' B';
 }
 
+function setUpgradeInfo(kind, text) {
+	var info = document.getElementById('omni-upgrade-info');
+	if (!info)
+		return;
+	info.className = 'omni-upgrade-info' + (kind ? ' is-' + kind : '');
+	info.textContent = text;
+}
+
+function syncUpgradeButtons() {
+	var active = upgradeActive(upgradeBackend);
+	var check = document.getElementById('omni-upgrade-check');
+	var install = document.getElementById('omni-upgrade-install');
+	var busy = upgradeChecking || upgradeStarting;
+	if (check)
+		check.disabled = active || busy;
+	if (install)
+		install.disabled = active || busy || !((window.__omniRelease || {}).url);
+}
+
+function acknowledgeUpgrade(taskId) {
+	if (!taskId)
+		return;
+	// Terminal events are one-shot. If this fails, the in-memory task guard
+	// below still prevents the same result from being painted twice.
+	run([ 'upgrade-ack', taskId ]).catch(function () {});
+}
+
 /*
- * An install runs in a detached worker. Poll its state file through the tiny
- * ctl endpoint instead of keeping one fs.exec XHR alive for the download.
+ * An install runs in a detached worker. Poll its state through ctl instead of
+ * keeping one fs.exec XHR alive for the download.
+ *
+ * A check result and a worker notification are separate messages. Polling an
+ * idle/terminal backend must never repaint a successful check with an older
+ * completion. Only a v2 task envelope can produce a terminal notification.
  */
-function refreshUpgrade(forceTerminal) {
+function refreshUpgrade() {
 	return run([ 'upgrade-status' ]).then(function (out) {
 		var r = kv(out);
 		var state = r.state || 'idle';
 		var active = upgradeActive(r);
-		var previous = upgradeState;
-		var info = document.getElementById('omni-upgrade-info');
-		var check = document.getElementById('omni-upgrade-check');
-		var install = document.getElementById('omni-upgrade-install');
-		if (check)
-			check.disabled = active || upgradeChecking;
-		if (install)
-			install.disabled = active || upgradeChecking || !((window.__omniRelease || {}).url);
-		if (upgradeChecking)
+		upgradeBackend = r;
+		if (r.current && r.current !== st.version) {
+			st.version = r.current;
+			applyState();
+		}
+		if (upgradeChecking) {
+			syncUpgradeButtons();
 			return r;
+		}
 		if (active) {
 			upgradeState = state;
-			if (!info)
-				return r;
-			info.className = 'omni-upgrade-info is-busy';
+			upgradeTask = r.task_id || '';
+			syncUpgradeButtons();
 			if (state === 'downloading') {
 				var text = _('正在下载更新…');
 				var bytes = Number(r.bytes) || 0;
 				if (bytes > 0)
 					text += ' ' + formatBytes(bytes);
-				info.textContent = text;
+				setUpgradeInfo('busy', text);
 			} else if (state === 'verifying') {
-				info.textContent = _('下载完成，正在校验更新包…');
+				setUpgradeInfo('busy', _('下载完成，正在校验更新包…'));
 			} else if (state === 'installing') {
-				info.textContent = _('校验通过，正在安装更新…');
+				setUpgradeInfo('busy', _('校验通过，正在安装更新…'));
 			} else {
-				info.textContent = _('正在重启服务…');
+				setUpgradeInfo('busy', _('正在重启服务…'));
 			}
 			return r;
 		}
-		upgradeState = state;
-		if (!info || (!forceTerminal && previous === state))
+		syncUpgradeButtons();
+		if (upgradeStarting)
+			return r;
+		// Older ctl versions returned a raw file with no task identity. Ignore
+		// it here too so a cached LuCI frontend cannot resurrect the old result.
+		if (r.schema !== '2' || !r.task_id)
 			return r;
 		if (state === 'done') {
-			info.className = 'omni-upgrade-info is-ok';
-			info.textContent = _('升级完成，当前版本 %s').format(r.version || '?');
-			if (previous !== 'idle')
-				setTimeout(function () { location.reload(); }, 800);
+			// Never claim success for a version other than the running engine.
+			if (!r.version || (r.current && r.version !== r.current))
+				return r;
+			if (upgradeTask === r.task_id && upgradeState === 'done')
+				return r;
+			upgradeState = 'done';
+			upgradeTask = r.task_id;
+			window.__omniRelease = null;
+			syncUpgradeButtons();
+			setUpgradeInfo('ok', _('升级完成，当前版本 %s').format(r.version));
+			acknowledgeUpgrade(r.task_id);
 		} else if (state === 'failed') {
-			info.className = 'omni-upgrade-info is-error';
-			info.textContent = r.error || _('升级失败');
+			if (upgradeTask === r.task_id && upgradeState === 'failed')
+				return r;
+			upgradeState = 'failed';
+			upgradeTask = r.task_id;
+			setUpgradeInfo('error', r.error || _('升级失败'));
+			acknowledgeUpgrade(r.task_id);
 		}
 		return r;
 	}).catch(function () { return null; });
+}
+
+function checkForUpgrade() {
+	if (upgradeChecking || upgradeStarting || upgradeActive(upgradeBackend))
+		return Promise.resolve();
+	upgradeChecking = true;
+	window.__omniRelease = null;
+	syncUpgradeButtons();
+	setUpgradeInfo('busy', _('检查中…'));
+	return run([ 'upgrade-check' ]).then(function (out) {
+		var r = kv(out);
+		if (r.error)
+			throw new Error(r.error);
+		var current = r.current || st.version || '';
+		var latest = r.tag && current && r.tag.replace(/^v/, '') === current;
+		if (latest) {
+			window.__omniRelease = null;
+			setUpgradeInfo('ok', _('已是最新版本 %s（渠道 %s）').format(current, r.channel || 'github'));
+		} else {
+			window.__omniRelease = r;
+			var text = _('发现新版本 %s（当前 %s，渠道 %s）').format(r.tag || '?', current || '?', r.channel || 'github');
+			if (r.warn)
+				text += ' · ' + r.warn;
+			setUpgradeInfo('', text);
+		}
+	}).catch(function (e) {
+		window.__omniRelease = null;
+		setUpgradeInfo('error', e.message || String(e));
+	}).finally(function () {
+		upgradeChecking = false;
+		syncUpgradeButtons();
+	});
+}
+
+function startUpgrade() {
+	var r = window.__omniRelease || {};
+	if (!r.url) {
+		setUpgradeInfo('error', _('请先检查更新'));
+		return Promise.resolve();
+	}
+	var current = r.current || st.version || '';
+	if (r.tag && current && r.tag.replace(/^v/, '') === current) {
+		window.__omniRelease = null;
+		syncUpgradeButtons();
+		setUpgradeInfo('ok', _('已是最新版本 %s（渠道 %s）').format(current, r.channel || 'github'));
+		return Promise.resolve();
+	}
+	if (upgradeStarting || upgradeActive(upgradeBackend))
+		return Promise.resolve();
+	upgradeStarting = true;
+	syncUpgradeButtons();
+	setUpgradeInfo('busy', _('正在启动升级任务 %s …').format(r.tag || ''));
+	return run([ 'upgrade', r.url, r.sha || '', r.tag || '' ])
+		.then(function () { return refreshUpgrade(); })
+		.catch(function (e) {
+			// The dispatch XHR can time out even though the worker started.
+			// A live worker owns the state; only report the error if none is active.
+			return refreshUpgrade().then(function (currentState) {
+				if (!upgradeActive(currentState)) {
+					window.__omniRelease = r;
+					setUpgradeInfo('error', e.message || String(e));
+				}
+			});
+		}).finally(function () {
+			upgradeStarting = false;
+			// The first status read may race the detached worker. Read once more
+			// after releasing the dispatch guard so an immediate completion is
+			// consumed and the old release can never enable another install.
+			return refreshUpgrade().then(syncUpgradeButtons);
+		});
 }
 
 function base() {
@@ -197,6 +314,8 @@ function applyState() {
 
 	var port = document.getElementById('omni-port');
 	if (port && document.activeElement !== port) port.value = st.port || '8089';
+	var version = document.getElementById('omni-version');
+	if (version) version.textContent = 'v' + (st.version || '?');
 }
 
 function headerCard() {
@@ -340,57 +459,13 @@ function upgradeCard() {
 			E('button', {
 				id: 'omni-upgrade-check',
 				class: 'omni-btn',
-				click: ui.createHandlerFn(null, function () {
-					var info = document.getElementById('omni-upgrade-info');
-					upgradeChecking = true;
-					info.className = 'omni-upgrade-info is-busy';
-					info.textContent = _('检查中…');
-					return run([ 'upgrade-check' ]).then(function (out) {
-						var r = kv(out);
-						if (r.error) { info.className = 'omni-upgrade-info is-error'; info.textContent = r.error; return; }
-						window.__omniRelease = r;
-						if (r.tag && r.current && r.tag.replace(/^v/, '') === r.current) {
-							info.className = 'omni-upgrade-info is-ok';
-							info.textContent = _('已是最新版本 %s（渠道 %s）').format(r.current, r.channel);
-						} else {
-							info.className = 'omni-upgrade-info';
-							info.textContent = _('发现新版本 %s（当前 %s，渠道 %s）').format(r.tag || '?', r.current || '?', r.channel);
-							if (r.warn) info.textContent += ' · ' + r.warn;
-						}
-					}).catch(function (e) {
-						info.className = 'omni-upgrade-info is-error';
-						info.textContent = e.message;
-					}).finally(function () {
-						upgradeChecking = false;
-						upgradeState = 'checked';
-						refreshUpgrade(false);
-					});
-				})
+				click: ui.createHandlerFn(null, checkForUpgrade)
 			}, [ _('检查更新') ]),
 			E('button', {
 				id: 'omni-upgrade-install',
 				class: 'omni-btn is-primary',
-				click: ui.createHandlerFn(null, function () {
-					var r = window.__omniRelease || {};
-					var info = document.getElementById('omni-upgrade-info');
-					if (!r.url) { info.className = 'omni-upgrade-info is-error'; info.textContent = _('请先检查更新'); return; }
-					info.className = 'omni-upgrade-info is-busy';
-					info.textContent = _('正在启动升级任务 %s …').format(r.tag);
-					refreshUpgrade(false);
-					return run([ 'upgrade', r.url, r.sha || '' ])
-						.then(function () { return refreshUpgrade(false); })
-						.catch(function (e) {
-							// The dispatch XHR can time out even though the worker started.
-							// The state file is authoritative; only report the XHR error
-							// when no worker is active.
-							return refreshUpgrade(true).then(function (current) {
-								if (!upgradeActive(current)) {
-									info.className = 'omni-upgrade-info is-error';
-									info.textContent = e.message;
-								}
-							});
-						});
-				})
+				disabled: true,
+				click: ui.createHandlerFn(null, startUpgrade)
 			}, [ _('安装更新') ])
 		]),
 		E('div', { class: 'omni-danger-zone' }, [
@@ -483,15 +558,15 @@ return view.extend({
 		st = data || {};
 
 		poll.add(function () { return refresh(); }, 5);
-		poll.add(function () { return refreshUpgrade(false); }, 2);
+		poll.add(function () { return refreshUpgrade(); }, 2);
 		setTimeout(applyState, 0);
-		refreshUpgrade(false);
+		refreshUpgrade();
 
 		return E('div', { class: 'omni-shell' }, [
 			E('style', {}, [ shellCss() ]),
 			E('div', { class: 'omni-pagehead' }, [
 				E('h2', [ 'OmniIPTV 引擎' ]),
-				E('span', { class: 'omni-chip' }, 'v' + (st.version || '?')),
+				E('span', { id: 'omni-version', class: 'omni-chip' }, 'v' + (st.version || '?')),
 				E('span', { class: 'omni-sub' }, _('IPTV 组播网关 · 本地服务控制'))
 			]),
 			headerCard(),
