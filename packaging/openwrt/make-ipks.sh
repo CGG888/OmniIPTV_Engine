@@ -116,13 +116,15 @@ pack_ipk() {
 pack_apk() {
     # $1 = package name, $2 = apk arch (OpenWrt arch name or noarch),
     # $3 = data tree, $4 = literal one-line description,
-    # $5 = install/upgrade script, $6 = optional deinstall/upgrade cleanup script
+    # $5 = install/upgrade script, $6 = optional pre-deinstall/upgrade script,
+    # $7 = optional post-deinstall cleanup script
     name=$1
     apk_arch=$2
     data=$3
     desc=$4
     script=${5:-}
     prerm=${6:-}
+    post_deinstall=${7:-}
     [ -n "$APK_BIN" ] || { echo "skip ${name}.apk (no apk-tools: set APK_TOOLS)"; return 0; }
     if [ -n "$script" ]; then
         set -- --info name:"$name" --info version:"$APK_VER" \
@@ -143,6 +145,9 @@ pack_apk() {
     if [ -n "$prerm" ]; then
         set -- "$@" --script pre-deinstall:"$prerm" --script pre-upgrade:"$prerm"
     fi
+    if [ -n "$post_deinstall" ]; then
+        set -- "$@" --script post-deinstall:"$post_deinstall"
+    fi
     "$APK_BIN" mkpkg "$@"
     echo "built $OUT/${name}-${APK_VER}-${apk_arch}.apk"
 }
@@ -160,7 +165,7 @@ normalise_tree "$eng"
 pack_ipk "$HERE/pkg/omniiptv-engine" "$eng"
 pack_apk omniiptv-engine "$APK_ARCH" "$eng" \
     "OmniIPTV Engine - IPTV gateway (static musl build)" \
-    "$HERE/pkg/omniiptv-engine/postinst"
+    "$HERE/pkg/omniiptv-engine/postinst" "$HERE/pkg/omniiptv-engine/prerm"
 
 # ---------------------------------------------------------------------------
 # 2. luci-app-omniiptv: the LuCI shell (menu, ACL, view, helper script).
@@ -183,7 +188,8 @@ if [ "${PACKAGE_LUCI:-1}" = "1" ]; then
     chmod 0755 "$luci/usr/share/omniiptv/register-desktop.sh"
     pack_ipk "$HERE/pkg/luci-app-omniiptv" "$luci"
     pack_apk luci-app-omniiptv noarch "$luci" "LuCI shell for the OmniIPTV Engine" \
-        "$HERE/pkg/luci-app-omniiptv/postinst" "$HERE/pkg/luci-app-omniiptv/prerm"
+        "$HERE/pkg/luci-app-omniiptv/postinst" "$HERE/pkg/luci-app-omniiptv/prerm" \
+        "$HERE/pkg/luci-app-omniiptv/postrm"
 fi
 
 echo "done: $(ls -1 "$OUT" | tr '\n' ' ')"

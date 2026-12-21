@@ -1,8 +1,22 @@
 #!/bin/sh
 root="${IPKG_INSTROOT:-}"
-[ -n "$root" ] && exit 0
-rm -f /tmp/luci-indexcache /tmp/luci-indexcache.* 2>/dev/null
-[ -x /etc/init.d/uhttpd ] && /etc/init.d/uhttpd reload >/dev/null 2>&1
-rm -f /usr/libexec/omniiptvctl /usr/share/luci/menu.d/luci-app-omniiptv.json \
-	/usr/share/rpcd/acl.d/luci-app-omniiptv.json 2>/dev/null
+if [ -z "$root" ]; then
+	rm -f /tmp/luci-indexcache /tmp/luci-indexcache.* 2>/dev/null
+	[ -x /etc/init.d/uhttpd ] && /etc/init.d/uhttpd reload >/dev/null 2>&1
+fi
+rm -f "$root/usr/libexec/omniiptvctl" "$root/usr/share/luci/menu.d/luci-app-omniiptv.json" \
+	"$root/usr/share/rpcd/acl.d/luci-app-omniiptv.json" 2>/dev/null
+# opkg removes files but leaves the directories that held them. Drop only
+# empty directories owned by this package (or created for its links).
+for dir in \
+	"$root/www/luci-static/resources/view/omniiptv" \
+	"$root/usr/share/omniiptv/www" \
+	"$root/usr/share/omniiptv" \
+	"$root/usr/share/linkease/apps.d" \
+	"$root/usr/share/linkease" \
+	"$root/usr/share/linkeasefull/desktop-apps.d" \
+	"$root/usr/share/linkeasefull"
+do
+	rmdir "$dir" 2>/dev/null || true
+done
 exit 0

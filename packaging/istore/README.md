@@ -146,12 +146,21 @@ Windows 源码树支持符号链接。`make-ipks.sh` 在生成 `.ipk` / `.apk` �
   创建指向本包清单的链接；目录已存在时不会删除或覆盖目录中的其他文件。
 - 升级或卸载前，`register-desktop.sh remove` 只删除仍指向本包清单的兼容链接与标准链接；被其他包替换的链接、
   普通文件、目录或悬空链接均保留。兼容目录只有在为空时才尝试删除。
-- `.ipk` 用 `postinst` / `prerm` 触发；`.apk` 将脚本同时挂到
-  `post-install`、`post-upgrade`、`pre-upgrade`、`pre-deinstall`。因此升级不只是替换文件，旧桌面入口也会先清理再注册。
+- `.ipk` 用 `postinst` / `prerm` / `postrm` 触发；`.apk` 将脚本挂到
+  `post-install`、`post-upgrade`、`pre-upgrade`、`pre-deinstall`、`post-deinstall`。因此升级不只是替换文件，
+  旧桌面入口也会先清理再注册；两种格式卸载后都会清理本包专用的空目录。
+- 引擎的 `.apk` 同样挂载 `prerm` 到 `pre-upgrade` / `pre-deinstall`，升级或卸载前停服并处理开机自启；
+  不再出现只挂安装脚本、卸载后进程和 rc.d 链接仍留在设备上的情况。
+- 卸载后只 `rmdir` 已为空的专用目录（`/usr/share/omniiptv`、LuCI 视图目录）以及为本包入口创建的空注册目录；
+  app-meta 所有的图标、其他应用的注册条目和任何非空共享目录都保留。
 - `IPKG_INSTROOT` 指向镜像根时也会注册链接，但不清理宿主 LuCI 缓存或重载宿主 `uhttpd`；正常安装才做缓存刷新。
 
 以上是主仓打包、上游清单格式和安装生命周期职责；它不会在发版时修改桌面插件，也不代表已经在真实
 iStoreOS 的 LinkEaseFull 桌面上完成显示、启动与卸载验收。
+
+已实测的边界：iStoreOS 24.10.8 x86_64（旧 iStore / `opkg`，不含 LinkEaseFull）上，用临时递增版本的 x86_64
+引擎与 LuCI 包验证了注册、升级、卸载与停服；LuCI 卸载后专用空目录清理、引擎卸载后进程/自启链接清理均已修正。
+该机没有 LinkEaseFull，因此真实桌面显示与启动、以及 `.apk` 的 `apk add/upgrade/del` 仍须在对应固件补验。
 
 ## 6. 本地检查、演练与人工提交
 
@@ -219,4 +228,4 @@ python3 tools/istore-sync.py submit --prepared .istore-sync/prepared \
 `pending`。`force:false` 保护已有提交；发现分叉/权限冲突会报错而不是覆盖。整个机制不自动“修复”上游冲突，
 更不保证 PR 会被合并：它保证的是**每个正式新版本都被校验后，以可审核的分支 PR 形式送达正确体系**。
 
-> 最后更新：2026-12-21 22:58
+> 最后更新：2026-12-21 23:21

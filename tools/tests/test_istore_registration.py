@@ -51,6 +51,18 @@ class DesktopRegistrationTest(unittest.TestCase):
             check=False,
         )
 
+    def run_postrm(self, root):
+        env = os.environ.copy()
+        env["IPKG_INSTROOT"] = str(root)
+        return subprocess.run(
+            ["/bin/sh", str(LUCI / "postrm")],
+            env=env,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            check=False,
+        )
+
     def link(self, device_path):
         return self.root / device_path.lstrip("/")
 
@@ -175,6 +187,57 @@ class DesktopRegistrationTest(unittest.TestCase):
         self.assertLess(postinst.index("register-desktop.sh"), postinst.index('[ -n "$root" ] && exit 0'))
         self.assertIn('"$root/usr/share/omniiptv/register-desktop.sh" register', postinst)
         self.assertIn('"$root/usr/share/omniiptv/register-desktop.sh" remove', prerm)
+
+    def test_postrm_removes_the_empty_directories_left_by_opkg(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp) / "root"
+            owned = (
+                "www/luci-static/resources/view/omniiptv",
+                "usr/share/omniiptv/www",
+                "usr/share/linkease/apps.d",
+                "usr/share/linkeasefull/desktop-apps.d",
+            )
+            for rel in owned:
+                (root / rel).mkdir(parents=True)
+            # The shared icon directory belongs to the app-meta package.
+            icon_dir = root / "www/luci-static/resources/app-icons"
+            icon_dir.mkdir(parents=True)
+            result = self.run_postrm(root)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            for rel in owned + (
+                "usr/share/omniiptv",
+                "usr/share/linkease",
+                "usr/share/linkeasefull",
+            ):
+                self.assertFalse((root / rel).exists(), rel)
+            self.assertTrue(icon_dir.is_dir())
+
+    def test_postrm_keeps_other_files_and_nonempty_shared_directories(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp) / "root"
+            other = root / "usr/share/linkease/apps.d/30-other.json"
+            other.parent.mkdir(parents=True)
+            other.write_text("another package", encoding="utf-8")
+            foreign = root / "usr/share/linkeasefull/desktop-apps.d/30-other.json"
+            foreign.parent.mkdir(parents=True)
+            foreign.write_text("another package", encoding="utf-8")
+            custom = root / "usr/share/omniiptv/www/custom.txt"
+            custom.parent.mkdir(parents=True)
+            custom.write_text("kept", encoding="utf-8")
+            icon = root / "www/luci-static/resources/app-icons/omniiptv.png"
+            icon.parent.mkdir(parents=True)
+            icon.write_bytes(b"icon owned by app-meta")
+            result = self.run_postrm(root)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            for path in (other, foreign, custom, icon):
+                self.assertTrue(path.is_file(), path)
+
+    def test_apk_builder_mounts_postrm_for_deinstall_cleanup(self):
+        builder = (ROOT / "packaging/openwrt/make-ipks.sh").read_text(encoding="utf-8")
+        self.assertIn("post_deinstall=${7:-}", builder)
+        self.assertIn('--script post-deinstall:"$post_deinstall"', builder)
+        self.assertIn('"$HERE/pkg/luci-app-omniiptv/postrm"', builder)
+        self.assertIn('"$HERE/pkg/omniiptv-engine/postinst" "$HERE/pkg/omniiptv-engine/prerm"', builder)
 
 
 if __name__ == "__main__":
