@@ -333,6 +333,170 @@ function initSignalDemo() {
   setPlaying(false);
 }
 
+/** Selection shown for each real recording embedded on the homepage. */
+const FOOTAGE_CLIPS = Object.freeze({
+  catchup: {
+    mode: "回放",
+    kicker: "片段 01 / 回放",
+    counter: "01",
+    title: "回看已经播过的节目",
+    desc: "在节目时间轴上选中已播出的内容，拖动进度，补上错过的画面。",
+    poster: "./assets/video/catchup-poster.webp",
+    src: "./assets/video/catchup.mp4",
+  },
+  "fast-zapping": {
+    mode: "快速切台",
+    kicker: "片段 02 / 快速切台",
+    counter: "02",
+    title: "在直播频道之间切换",
+    desc: "在直播中切换到另一路频道，播放画面与右侧频道列表同步呈现。",
+    poster: "./assets/video/fast-zapping-poster.webp",
+    src: "./assets/video/fast-zapping.mp4",
+  },
+  timeshift: {
+    mode: "时移",
+    kicker: "片段 03 / 时移",
+    counter: "03",
+    title: "直播，也能往回看",
+    desc: "沿着时间轴回到直播中刚播过的内容，随时接着看。",
+    poster: "./assets/video/timeshift-poster.webp",
+    src: "./assets/video/timeshift.mp4",
+  },
+});
+
+/** Switch between the real-device recordings without autoplaying them. */
+function initFootagePlayer() {
+  const root = document.querySelector("[data-footage]");
+  if (!root) return;
+  const video = root.querySelector("[data-footage-video]");
+  const choices = [...root.querySelectorAll("[data-footage-choice]")];
+  if (!video || !choices.length) return;
+  const setText = (selector, value) => {
+    const node = root.querySelector(selector);
+    if (node) node.textContent = value;
+  };
+  let activeKey = choices.find((button) => button.getAttribute("aria-pressed") === "true")?.dataset.footageChoice || Object.keys(FOOTAGE_CLIPS)[0];
+
+  function selectClip(key, { initial = false } = {}) {
+    const clip = FOOTAGE_CLIPS[key];
+    if (!clip || (!initial && key === activeKey)) return;
+    if (!video.paused) video.pause();
+    activeKey = key;
+    root.dataset.clip = key;
+    video.setAttribute("poster", clip.poster);
+    video.setAttribute("src", clip.src);
+    video.setAttribute("aria-label", `实机录屏：${clip.mode}`);
+    if (!initial) video.load();
+    setText("[data-footage-mode]", clip.mode);
+    setText("[data-footage-kicker]", clip.kicker);
+    setText("[data-footage-title]", clip.title);
+    setText("[data-footage-desc]", clip.desc);
+    setText("[data-footage-counter]", clip.counter);
+    choices.forEach((button) => {
+      const selected = button.dataset.footageChoice === key;
+      button.classList.toggle("is-active", selected);
+      button.setAttribute("aria-pressed", String(selected));
+    });
+  }
+
+  choices.forEach((button, index) => {
+    button.addEventListener("click", () => selectClip(button.dataset.footageChoice));
+    button.addEventListener("keydown", (event) => {
+      let next = null;
+      if (event.key === "ArrowDown" || event.key === "ArrowRight") next = (index + 1) % choices.length;
+      else if (event.key === "ArrowUp" || event.key === "ArrowLeft") next = (index - 1 + choices.length) % choices.length;
+      else if (event.key === "Home") next = 0;
+      else if (event.key === "End") next = choices.length - 1;
+      if (next === null) return;
+      event.preventDefault();
+      const target = choices[next];
+      target.focus();
+      selectClip(target.dataset.footageChoice);
+    });
+  });
+
+  selectClip(activeKey, { initial: true });
+}
+
+/** Keep the section links in the primary navigation in sync with the page. */
+function initSectionNav() {
+  const nav = document.querySelector(".site-nav");
+  if (!nav) return;
+  const homeLink = nav.querySelector('a[href="./index.html"][aria-current="page"]');
+  const items = [...nav.querySelectorAll('a[href^="#"]')]
+    .map((link) => {
+      const id = decodeURIComponent(link.getAttribute("href").slice(1));
+      return { link, id, section: document.getElementById(id) };
+    })
+    .filter((item) => item.section);
+  if (!items.length) return;
+  const header = document.querySelector("[data-header]");
+  let lockedId = null;
+  let lockTimer = null;
+  let queued = false;
+
+  const paint = (id) => {
+    items.forEach((item) => {
+      if (item.id === id) item.link.setAttribute("aria-current", "location");
+      else item.link.removeAttribute("aria-current");
+    });
+    if (homeLink) {
+      if (id) homeLink.removeAttribute("aria-current");
+      else homeLink.setAttribute("aria-current", "page");
+    }
+  };
+
+  const update = () => {
+    queued = false;
+    if (lockedId !== null) return;
+    if (window.scrollY < 12) {
+      paint(null);
+      return;
+    }
+    const headerHeight = header ? header.getBoundingClientRect().height : 0;
+    const threshold = headerHeight + Math.min(window.innerHeight * 0.3, 240);
+    let current = null;
+    items.forEach((item) => {
+      if (item.section.getBoundingClientRect().top <= threshold) current = item.id;
+    });
+    paint(current);
+  };
+
+  const request = () => {
+    if (queued) return;
+    queued = true;
+    requestAnimationFrame(update);
+  };
+
+  const releaseLock = () => {
+    if (lockedId === null) return;
+    window.clearTimeout(lockTimer);
+    lockTimer = null;
+    lockedId = null;
+    update();
+  };
+
+  items.forEach((item) => {
+    item.link.addEventListener("click", () => {
+      lockedId = item.id;
+      paint(item.id);
+      window.clearTimeout(lockTimer);
+      lockTimer = window.setTimeout(releaseLock, 1100);
+    });
+  });
+  window.addEventListener("scroll", request, { passive: true });
+  window.addEventListener("resize", request);
+  window.addEventListener("scrollend", releaseLock);
+  window.addEventListener("hashchange", () => {
+    lockedId = null;
+    window.clearTimeout(lockTimer);
+    update();
+  });
+  const initialHash = decodeURIComponent(window.location.hash.slice(1));
+  if (initialHash && items.some((item) => item.id === initialHash)) paint(initialHash);
+  else update();
+}
+
 
 function initTocSpy() {
   const main = document.querySelector(".guide-main");
@@ -410,7 +574,9 @@ initNavigation();
 initCopyButtons();
 initReleaseBadge();
 initSignalDemo();
+initFootagePlayer();
 initTocSpy();
 initConfigFilter();
+initSectionNav();
 
-export { DEMO_PHASES, FALLBACK_VERSION };
+export { DEMO_PHASES, FALLBACK_VERSION, FOOTAGE_CLIPS };

@@ -30,6 +30,7 @@
       </a>
       <nav class="site-nav" id="mobile-nav" aria-label="主导航">
         <a href="./index.html" aria-current="page">总览</a>
+        <a href="#footage">实机实录</a>
         <a href="#signal">信号链路</a>
         <a href="#capabilities">能力图谱</a>
         <a href="./toolkit.html">运维工具箱</a>
@@ -126,12 +127,87 @@
       </div>
     </section>
 
+    <!-- Real-device footage -->
+    <section class="section footage-section" id="footage" aria-labelledby="footage-title">
+      <div class="wrap">
+        <div class="demo-head footage-head">
+          <div class="section-head">
+            <span class="eyebrow">Field footage / 01</span>
+            <h2 id="footage-title">真实画面，<span class="gradient-text">比参数更直接。</span></h2>
+            <p>三段实机录屏，均由<strong>源匣（SrcBox）</strong>播放器播放 OmniIPTV Engine 输出的节目。没有概念动画，直接看回放、快速切台与时移的真实效果。</p>
+          </div>
+          <span class="demo-badge footage-badge"><i></i>实机录屏 · 非模拟</span>
+        </div>
+
+        <div class="footage-shell" data-footage>
+          <div class="footage-player">
+            <div class="footage-bar">
+              <span class="footage-bar-title"><svg class="icon" aria-hidden="true"><use href="./assets/icons.svg#i-tv"></use></svg>Real device capture</span>
+              <span class="footage-now"><i aria-hidden="true"></i><span data-footage-mode>回放</span></span>
+            </div>
+            <div class="footage-screen">
+              <video class="footage-video" data-footage-video controls playsinline preload="metadata" width="1280" height="668" poster="./assets/video/catchup-poster.webp" src="./assets/video/catchup.mp4" aria-label="实机录屏：回放">
+                <p>当前浏览器无法播放内嵌视频。请<a href="./assets/video/catchup.mp4">下载回放实机录屏</a>后观看。</p>
+              </video>
+            </div>
+            <div class="footage-caption" aria-live="polite">
+              <div>
+                <span class="footage-kicker" data-footage-kicker>片段 01 / 回放</span>
+                <h3 data-footage-title>回看已经播过的节目</h3>
+                <p data-footage-desc>在节目时间轴上选中已播出的内容，拖动进度，补上错过的画面。</p>
+              </div>
+              <span class="footage-counter" aria-hidden="true"><b data-footage-counter>01</b><span>/ 03</span></span>
+            </div>
+          </div>
+
+          <aside class="footage-side" aria-label="实机录像片段与播放器说明">
+            <div class="footage-picker">
+              <div class="footage-side-head"><span>选择实机片段</span><small>3 段 · 约 3 分钟</small></div>
+              <div class="footage-choices" role="group" aria-label="选择要观看的实机录像">
+                <button class="footage-choice is-active" type="button" data-footage-choice="catchup" aria-pressed="true">
+                  <span class="footage-choice-index" aria-hidden="true">01</span>
+                  <span class="footage-choice-copy"><strong>回放</strong><small>拖回已经播过的节目</small></span>
+                  <span class="footage-choice-time" aria-hidden="true">1:00</span>
+                </button>
+                <button class="footage-choice" type="button" data-footage-choice="fast-zapping" aria-pressed="false">
+                  <span class="footage-choice-index" aria-hidden="true">02</span>
+                  <span class="footage-choice-copy"><strong>快速切台</strong><small>在直播频道间切换画面</small></span>
+                  <span class="footage-choice-time" aria-hidden="true">0:57</span>
+                </button>
+                <button class="footage-choice" type="button" data-footage-choice="timeshift" aria-pressed="false">
+                  <span class="footage-choice-index" aria-hidden="true">03</span>
+                  <span class="footage-choice-copy"><strong>时移</strong><small>回到直播中刚播过的内容</small></span>
+                  <span class="footage-choice-time" aria-hidden="true">1:03</span>
+                </button>
+              </div>
+            </div>
+
+            <div class="footage-credit">
+              <div class="footage-credit-head">
+                <span class="footage-credit-icon" aria-hidden="true"><svg class="icon"><use href="./assets/icons.svg#i-play"></use></svg></span>
+                <div><span class="footage-credit-eyebrow">播放器 · Player</span><h3>源匣 <span>SrcBox</span></h3></div>
+              </div>
+              <p>本页实机视频使用的是<strong>源匣（SrcBox）</strong>播放器。它是一款基于 libmpv 与 WPF 的开源 Windows IPTV 播放器，支持 M3U / EPG、时移回看与 FCC 极速切台。</p>
+              <a class="footage-repo" href="https://github.com/CGG888/SrcBox" target="_blank" rel="noopener noreferrer" aria-label="在 GitHub 查看源匣 SrcBox">
+                <svg class="icon" aria-hidden="true"><use href="./assets/icons.svg#i-github"></use></svg><span>github.com/CGG888/SrcBox</span><svg class="icon icon-ext" aria-hidden="true"><use href="./assets/icons.svg#i-external"></use></svg>
+              </a>
+            </div>
+          </aside>
+        </div>
+
+        <div class="footage-notes">
+          <span>网页版视频经压缩转码，画面与声音均来自上述实机录制。</span>
+          <span>节目内容仅作播放器实机演示，本项目不提供任何频道源。</span>
+        </div>
+      </div>
+    </section>
+
     <!-- Signal chain interactive walkthrough -->
     <section class="section" id="signal" aria-labelledby="signal-title">
       <div class="wrap">
         <div class="demo-head">
           <div class="section-head">
-            <span class="eyebrow eyebrow--amber">Signal walkthrough / 01</span>
+            <span class="eyebrow eyebrow--amber">Signal walkthrough / 02</span>
             <h2 id="signal-title">一次换台，<span class="gradient-text">三种时间尺度。</span></h2>
             <p>为什么 FCC 要先单播、后组播？为什么还要等、还要修复时间戳？用七个步骤，看懂一次更从容的信号交接。</p>
           </div>
@@ -213,7 +289,7 @@
     <section class="section" id="capabilities" aria-labelledby="capabilities-title">
       <div class="wrap">
         <div class="section-head">
-          <span class="eyebrow">Capabilities / 02</span>
+          <span class="eyebrow">Capabilities / 03</span>
           <h2 id="capabilities-title">播放器只管播放，<span class="gradient-text">剩下的交给引擎。</span></h2>
           <p>从接住第一帧到接管整张频道表，每一项能力都围绕同一个目标：让运营商网络里的信号，更容易抵达你的屏幕。</p>
         </div>
@@ -297,7 +373,7 @@
       <div class="wrap quickstart">
         <div>
           <div class="section-head">
-            <span class="eyebrow eyebrow--aqua">Quickstart / 03</span>
+            <span class="eyebrow eyebrow--aqua">Quickstart / 04</span>
             <h2 id="quickstart-title">从一台 OpenWrt，<br>开始接通。</h2>
             <p>在路由器上运行，让局域网内每台设备共享同一个网关。准备好可用的运营商网络与组播接口，只需要三步。</p>
           </div>
@@ -351,6 +427,7 @@
         <div class="footer-col">
           <h3>Explore</h3>
           <ul class="footer-links">
+            <li><a href="#footage">实机实录</a></li>
             <li><a href="#signal">信号链路演示</a></li>
             <li><a href="./toolkit.html">运维工具箱</a></li>
             <li><a href="./guide.html">部署指南</a></li>

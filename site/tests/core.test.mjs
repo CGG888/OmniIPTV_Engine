@@ -318,3 +318,52 @@ test("published files are present: Pages bypass, feed metadata, and release work
   assert.match(workflows, /actions\/upload-pages-artifact@/);
   assert.equal(readdirSync(join(siteRoot, "tests")).some((name) => name.endsWith(".test.mjs")), true);
 });
+
+test("homepage embeds three self-hosted real-device recordings and credits the SrcBox player", () => {
+  const index = readSite("index.html");
+  const app = readSite("assets/app.js");
+  const section = index.match(/<section[^>]*\bid="footage"[\s\S]*?<\/section>/)?.[0];
+  assert.ok(section, "real-device footage section exists");
+  assert.match(index, /<a href="#footage">实机实录<\/a>/);
+  const sectionText = section.replace(/<[^>]+>/g, "");
+  for (const phrase of ["实机录屏", "非模拟", "源匣（SrcBox）播放器", "libmpv", "WPF", "Windows IPTV"]) {
+    assert.ok(sectionText.includes(phrase), `footage section states: ${phrase}`);
+  }
+  const credit = section.match(/<a class="footage-repo"[^>]*>/)?.[0] || "";
+  assert.ok(credit.includes('href="https://github.com/CGG888/SrcBox"'));
+  assert.match(credit, /target="_blank"/);
+  assert.match(credit, /rel="noopener noreferrer"/);
+  assert.ok(section.includes("github.com/CGG888/SrcBox"));
+  const video = section.match(/<video[^>]*>/)?.[0] || "";
+  for (const attr of ["controls", "playsinline", 'preload="metadata"', 'width="1280"', 'height="668"']) {
+    assert.ok(video.includes(attr), `video has ${attr}`);
+  }
+  assert.doesNotMatch(video, /\bautoplay\b/i);
+  const clips = [
+    { key: "catchup", label: "回放", size: [7_000_000, 9_000_000] },
+    { key: "fast-zapping", label: "快速切台", size: [7_500_000, 9_000_000] },
+    { key: "timeshift", label: "时移", size: [7_500_000, 9_000_000] },
+  ];
+  for (const clip of clips) {
+    assert.match(section, new RegExp(`<button[^>]*data-footage-choice="${clip.key}"`));
+    assert.ok(section.includes(clip.label));
+    for (const suffix of [".mp4", "-poster.webp"]) {
+      const relative = `assets/video/${clip.key}${suffix}`;
+      const file = join(siteRoot, relative);
+      assert.equal(existsSync(file), true, relative);
+      assert.ok(app.includes(`./${relative}`), `homepage player references ${relative}`);
+      const bytes = readFileSync(file);
+      assert.ok(bytes.length > 75_000 && bytes.length < 10_000_000, `${relative} web weight`);
+      if (suffix === ".mp4") {
+        assert.equal(bytes.subarray(4, 8).toString("ascii"), "ftyp");
+        const moov = bytes.indexOf("moov");
+        const mdat = bytes.indexOf("mdat");
+        assert.ok(moov > 0 && mdat > moov, `${relative} streams progressively`);
+        assert.ok(bytes.length >= clip.size[0] && bytes.length <= clip.size[1]);
+      } else {
+        assert.equal(bytes.subarray(0, 4).toString("ascii"), "RIFF");
+        assert.equal(bytes.subarray(8, 12).toString("ascii"), "WEBP");
+      }
+    }
+  }
+});
