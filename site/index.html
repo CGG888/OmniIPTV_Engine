@@ -199,6 +199,84 @@
           <span>网页版视频经压缩转码，画面与声音均来自上述实机录制。</span>
           <span>节目内容仅作播放器实机演示，本项目不提供任何频道源。</span>
         </div>
+
+        <!-- Real console screenshots and operations recording -->
+        <div class="ops-tour" id="console-tour" aria-labelledby="console-tour-title">
+          <div class="ops-rule" aria-hidden="true"><i></i></div>
+          <div class="demo-head ops-head">
+            <div class="section-head">
+              <span class="eyebrow">Control room / 实机界面</span>
+              <h3 id="console-tour-title">从观看到掌控，<span class="gradient-text">每一步都有迹可循。</span></h3>
+              <p>四张来自运行中 <strong>OmniIPTV Engine v0.1.10</strong> 的控制台截图，加上一段 2 分 10 秒的实操录屏。看清正在播什么、流量去了哪里，以及频道、EPG 与运营商来源如何管理。</p>
+            </div>
+            <span class="demo-badge ops-badge"><i></i>真实控制台 · v0.1.10</span>
+          </div>
+
+          <div class="ops-layout" data-ops-tour>
+            <div class="ops-reel">
+              <div class="footage-bar ops-reel-bar">
+                <span class="footage-bar-title"><svg class="icon" aria-hidden="true"><use href="./assets/icons.svg#i-monitor"></use></svg>Console operations</span>
+                <span class="ops-reel-meta"><i aria-hidden="true"></i>实录 · 02:10</span>
+              </div>
+              <div class="ops-screen">
+                <video class="ops-video" data-ops-video controls playsinline preload="metadata" width="1080" height="1538" poster="./assets/video/operations-poster.webp" aria-label="OmniIPTV Engine 控制台实际操作录屏">
+                  <source src="./assets/video/operations.mp4" type="video/mp4">
+                  <p>当前浏览器无法播放内嵌视频。请<a href="./assets/video/operations.mp4">下载控制台实操录屏</a>后观看。</p>
+                </video>
+              </div>
+              <div class="ops-reel-caption">
+                <span class="footage-kicker">Operations / 控制台实操</span>
+                <h4>一段真实操作，串起整套控制台。</h4>
+                <p>从运行总览出发，浏览频道管理、EPG / 台标、对外接口与各组设置，最后在状态页观察多路并发会话和实时流量曲线。</p>
+                <div class="ops-facts" aria-label="录屏说明">
+                  <span><i></i>界面实录</span>
+                  <span><i></i>130 秒</span>
+                  <span><i></i>已隐去敏感弹窗</span>
+                </div>
+              </div>
+            </div>
+
+            <div class="ops-gallery" role="group" aria-label="控制台实机截图，点击可放大查看">
+              <a class="ops-shot" href="./assets/screens/overview.webp" target="_blank" rel="noopener noreferrer" data-ops-shot="overview" aria-label="放大查看运行总览截图">
+                <span class="ops-shot-frame"><img src="./assets/screens/overview.webp" width="1475" height="1479" loading="lazy" decoding="async" alt="运行中 OmniIPTV Engine v0.1.10 的控制台总览，展示当前播放、实时流量、设备负载与内容更新进度。"></span>
+                <span class="ops-shot-zoom" aria-hidden="true">＋</span>
+                <span class="ops-shot-copy">
+                  <span class="ops-shot-index" aria-hidden="true">01</span>
+                  <span class="ops-shot-text"><strong class="ops-shot-name">运行总览</strong><small class="ops-shot-note">正在播什么、输出多少、EPG 与台标更新到哪一步，一眼看清。</small></span>
+                </span>
+              </a>
+              <a class="ops-shot" href="./assets/screens/status.webp" target="_blank" rel="noopener noreferrer" data-ops-shot="status" aria-label="放大查看运行状态截图">
+                <span class="ops-shot-frame"><img src="./assets/screens/status.webp" width="1475" height="1320" loading="lazy" decoding="async" alt="OmniIPTV Engine v0.1.10 状态页的实时诊断，包含播放订阅、带宽、资源趋势与客户端会话。"></span>
+                <span class="ops-shot-zoom" aria-hidden="true">＋</span>
+                <span class="ops-shot-copy">
+                  <span class="ops-shot-index" aria-hidden="true">02</span>
+                  <span class="ops-shot-text"><strong class="ops-shot-name">运行状态</strong><small class="ops-shot-note">订阅、带宽、资源趋势与客户端会话，实时诊断一屏掌握。</small></span>
+                </span>
+              </a>
+              <a class="ops-shot" href="./assets/screens/channels.webp" target="_blank" rel="noopener noreferrer" data-ops-shot="channels" aria-label="放大查看频道管理截图">
+                <span class="ops-shot-frame"><img src="./assets/screens/channels.webp" width="1475" height="1840" loading="lazy" decoding="async" alt="OmniIPTV Engine v0.1.10 的频道管理界面，以频道卡片展示分组、EPG、台标、回看状态与源列表。"></span>
+                <span class="ops-shot-zoom" aria-hidden="true">＋</span>
+                <span class="ops-shot-copy">
+                  <span class="ops-shot-index" aria-hidden="true">03</span>
+                  <span class="ops-shot-text"><strong class="ops-shot-name">频道管理</strong><small class="ops-shot-note">分组、EPG、台标与回看状态，在同一条频道记录里管理。</small></span>
+                </span>
+              </a>
+              <a class="ops-shot" href="./assets/screens/settings.webp" target="_blank" rel="noopener noreferrer" data-ops-shot="settings" aria-label="放大查看运营商鉴权设置截图">
+                <span class="ops-shot-frame"><img src="./assets/screens/settings.webp" width="1475" height="1514" loading="lazy" decoding="async" alt="OmniIPTV Engine v0.1.10 设置中的运营商鉴权页面，包含已配置来源与新增来源表单，敏感字段已脱敏。"></span>
+                <span class="ops-shot-zoom" aria-hidden="true">＋</span>
+                <span class="ops-shot-copy">
+                  <span class="ops-shot-index" aria-hidden="true">04</span>
+                  <span class="ops-shot-text"><strong class="ops-shot-name">运营商鉴权</strong><small class="ops-shot-note">用运营商账号、密码与机顶盒 MAC 接入；敏感字段已脱敏。</small></span>
+                </span>
+              </a>
+            </div>
+          </div>
+
+          <div class="footage-notes ops-notes">
+            <span>操作录屏为无声实录，网页版已剪辑、压缩并隐去含敏感配置的弹窗。</span>
+            <span>截图与录屏中的节目、数值和来源均为录制时的实机状态，仅作界面演示。</span>
+          </div>
+        </div>
       </div>
     </section>
 
@@ -427,7 +505,7 @@
         <div class="footer-col">
           <h3>Explore</h3>
           <ul class="footer-links">
-            <li><a href="#footage">实机实录</a></li>
+            <li><a href="#console-tour">控制台实拍</a></li>
             <li><a href="#signal">信号链路演示</a></li>
             <li><a href="./toolkit.html">运维工具箱</a></li>
             <li><a href="./guide.html">部署指南</a></li>
@@ -448,5 +526,28 @@
       <div class="footer-bottom"><span>© <span data-year>2026</span> OmniIPTV Engine · GPLv2</span><span>BUILT FOR THE EDGE · SERVED FROM GITHUB PAGES</span></div>
     </div>
   </footer>
+
+  <dialog class="ops-lightbox" data-ops-lightbox aria-labelledby="ops-lightbox-title">
+    <div class="ops-lightbox-panel">
+      <header class="ops-lightbox-head">
+        <div>
+          <span class="ops-lightbox-kicker" data-lightbox-kicker>控制台截图 · 01 / 04</span>
+          <h2 id="ops-lightbox-title" data-lightbox-title>运行总览</h2>
+        </div>
+        <button class="ops-lightbox-close" type="button" data-lightbox-close aria-label="关闭大图"><svg class="icon" aria-hidden="true"><use href="./assets/icons.svg#i-close"></use></svg></button>
+      </header>
+      <figure class="ops-lightbox-figure">
+        <img src="./assets/screens/overview.webp" width="1475" height="1479" alt="" data-lightbox-image>
+      </figure>
+      <footer class="ops-lightbox-foot">
+        <p data-lightbox-desc>正在播什么、输出多少、EPG 与台标更新到哪一步，一眼看清。</p>
+        <div class="ops-lightbox-actions">
+          <button class="ops-lightbox-nav" type="button" data-lightbox-prev aria-label="上一张截图"><svg class="icon" aria-hidden="true"><use href="./assets/icons.svg#i-arrow"></use></svg><span>上一张</span></button>
+          <button class="ops-lightbox-nav" type="button" data-lightbox-next aria-label="下一张截图"><span>下一张</span><svg class="icon" aria-hidden="true"><use href="./assets/icons.svg#i-arrow"></use></svg></button>
+          <a class="ops-lightbox-original" data-lightbox-original href="./assets/screens/overview.webp" target="_blank" rel="noopener noreferrer">查看原图<svg class="icon" aria-hidden="true"><use href="./assets/icons.svg#i-external"></use></svg></a>
+        </div>
+      </footer>
+    </div>
+  </dialog>
 </body>
 </html>

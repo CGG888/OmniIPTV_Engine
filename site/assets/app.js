@@ -418,6 +418,91 @@ function initFootagePlayer() {
   selectClip(activeKey, { initial: true });
 }
 
+/** Open real console screenshots in an accessible lightbox; links still work without JS. */
+function initConsoleGallery() {
+  const links = [...document.querySelectorAll("[data-ops-shot]")];
+  const dialog = document.querySelector("[data-ops-lightbox]");
+  if (!links.length || !dialog || typeof dialog.showModal !== "function") return;
+  const image = dialog.querySelector("[data-lightbox-image]");
+  const title = dialog.querySelector("[data-lightbox-title]");
+  const kicker = dialog.querySelector("[data-lightbox-kicker]");
+  const description = dialog.querySelector("[data-lightbox-desc]");
+  const original = dialog.querySelector("[data-lightbox-original]");
+  const closeButton = dialog.querySelector("[data-lightbox-close]");
+  const previousButton = dialog.querySelector("[data-lightbox-prev]");
+  const nextButton = dialog.querySelector("[data-lightbox-next]");
+  if (!image || !title || !kicker || !description || !original || !closeButton) return;
+
+  let current = 0;
+  let opener = null;
+  let returnFocus = null;
+  const shots = links.map((link) => {
+    const thumbnail = link.querySelector("img");
+    return {
+      href: link.getAttribute("href"),
+      title: link.querySelector(".ops-shot-name")?.textContent.trim() || "",
+      description: link.querySelector(".ops-shot-note")?.textContent.trim() || "",
+      alt: thumbnail?.getAttribute("alt") || "",
+      width: thumbnail?.getAttribute("width") || "",
+      height: thumbnail?.getAttribute("height") || "",
+    };
+  });
+
+  function render(index) {
+    current = (index + shots.length) % shots.length;
+    const shot = shots[current];
+    image.setAttribute("src", shot.href);
+    image.setAttribute("alt", shot.alt);
+    if (shot.width) image.setAttribute("width", shot.width);
+    if (shot.height) image.setAttribute("height", shot.height);
+    title.textContent = shot.title;
+    kicker.textContent = `控制台截图 · ${String(current + 1).padStart(2, "0")} / ${String(shots.length).padStart(2, "0")}`;
+    description.textContent = shot.description;
+    original.setAttribute("href", shot.href);
+    original.setAttribute("aria-label", `在新标签查看${shot.title}原图`);
+    const figure = image.parentElement;
+    if (figure) figure.scrollTop = 0;
+  }
+
+  function open(index, trigger) {
+    opener = trigger || links[current];
+    render(index);
+    document.querySelector("[data-ops-video]")?.pause();
+    document.documentElement.classList.add("ops-modal-open");
+    dialog.showModal();
+  }
+
+  links.forEach((link, index) => {
+    link.addEventListener("click", (event) => {
+      if (event.button !== 0 || event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return;
+      event.preventDefault();
+      open(index, link);
+    });
+  });
+  closeButton.addEventListener("click", () => dialog.close());
+  previousButton?.addEventListener("click", () => render(current - 1));
+  nextButton?.addEventListener("click", () => render(current + 1));
+  dialog.addEventListener("click", (event) => {
+    if (event.target === dialog) dialog.close();
+  });
+  dialog.addEventListener("keydown", (event) => {
+    if (event.key === "ArrowLeft") {
+      event.preventDefault();
+      render(current - 1);
+    } else if (event.key === "ArrowRight") {
+      event.preventDefault();
+      render(current + 1);
+    }
+  });
+  dialog.addEventListener("close", () => {
+    document.documentElement.classList.remove("ops-modal-open");
+    returnFocus = opener;
+    opener = null;
+    if (returnFocus?.isConnected) returnFocus.focus({ preventScroll: true });
+    returnFocus = null;
+  });
+}
+
 /** Keep the section links in the primary navigation in sync with the page. */
 function initSectionNav() {
   const nav = document.querySelector(".site-nav");
@@ -575,6 +660,7 @@ initCopyButtons();
 initReleaseBadge();
 initSignalDemo();
 initFootagePlayer();
+initConsoleGallery();
 initTocSpy();
 initConfigFilter();
 initSectionNav();

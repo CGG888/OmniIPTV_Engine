@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
 import { existsSync, readFileSync, readdirSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import test from "node:test";
@@ -365,5 +366,63 @@ test("homepage embeds three self-hosted real-device recordings and credits the S
         assert.equal(bytes.subarray(8, 12).toString("ascii"), "WEBP");
       }
     }
+  }
+});
+
+test("homepage console tour embeds four real screenshots and the privacy-cut operations recording", () => {
+  const index = readSite("index.html");
+  const app = readSite("assets/app.js");
+  const section = index.match(/<div class="ops-tour"[\s\S]*?<!-- /)?.[0] || index.slice(index.indexOf('<div class="ops-tour"'), index.indexOf('</dialog>'));
+  assert.ok(section.includes("v0.1.10"));
+  const text = section.replace(/<[^>]+>/g, " ").replace(/\s+/g, " ");
+  for (const phrase of ["从观看到掌控", "四张来自运行中", "2 分 10 秒的实操录屏", "已隐去敏感弹窗", "敏感字段已脱敏", "操作录屏为无声实录", "仅作界面演示"]) {
+    assert.ok(text.includes(phrase), `console tour states: ${phrase}`);
+  }
+  const video = section.match(/<video[^>]*data-ops-video[^>]*>/)?.[0] || "";
+  for (const attr of ["controls", "playsinline", 'preload="metadata"', 'width="1080"', 'height="1538"', 'poster="./assets/video/operations-poster.webp"']) {
+    assert.ok(video.includes(attr), `operations video has ${attr}`);
+  }
+  assert.doesNotMatch(video, /\bautoplay\b/i);
+  assert.match(section, /<source src="\.\/assets\/video\/operations\.mp4" type="video\/mp4">/);
+
+  const expected = {
+    "assets/video/operations.mp4": "7fd2cfa1642b43f565890c0ec70168f5d60ce7061d0c71f03c69693671170e05",
+    "assets/video/operations-poster.webp": "7d69854aa8189a55e9f61ff1bdc2240752cbec4c4bdf52df2092886bc94d17ff",
+    "assets/screens/overview.webp": "355d1d18eda443db447498e72b436e9f372f6b660ed5ad378e4465c552fc863e",
+    "assets/screens/status.webp": "4b9a50ca46dcb593436088d1631779241e96dee5fda835b2210f8a4c309860cf",
+    "assets/screens/channels.webp": "64784c9bc68075cc7a74f6bdd5b1758c15dcd86b617af94e8c7d116060b7977b",
+    "assets/screens/settings.webp": "af212aa9650fb38bf49e629dcca9722e29f868cd0c8ba3b436cb4c0294c363b0",
+  };
+  for (const [relative, digest] of Object.entries(expected)) {
+    const file = join(siteRoot, relative);
+    assert.equal(existsSync(file), true, relative);
+    const bytes = readFileSync(file);
+    assert.equal(createHash("sha256").update(bytes).digest("hex"), digest, `${relative} matches reviewed public cut`);
+    assert.ok(index.includes(`./${relative}`), `homepage references ${relative}`);
+    if (relative.endsWith(".webp")) {
+      assert.equal(bytes.subarray(0, 4).toString("ascii"), "RIFF");
+      assert.equal(bytes.subarray(8, 12).toString("ascii"), "WEBP");
+    } else {
+      assert.equal(bytes.subarray(4, 8).toString("ascii"), "ftyp");
+      const moov = bytes.indexOf("moov");
+      const mdat = bytes.indexOf("mdat");
+      assert.ok(moov > 0 && mdat > moov, "operations recording streams progressively");
+      assert.ok(bytes.length > 3_500_000 && bytes.length < 4_500_000, "operations recording stays lightweight");
+    }
+  }
+  assert.equal(existsSync(join(siteRoot, "assets/video/OmniIPTV.mp4")), false, "raw pre-edit recording is never published");
+  const names = [...section.matchAll(/class="ops-shot-name">([^<]+)</g)].map((m) => m[1]);
+  assert.deepEqual(names, ["运行总览", "运行状态", "频道管理", "运营商鉴权"]);
+  const links = [...section.matchAll(/<a class="ops-shot"[^>]*>/g)].map((m) => m[0]);
+  assert.equal(links.length, 4);
+  for (const link of links) {
+    assert.match(link, /target="_blank"/);
+    assert.match(link, /rel="noopener noreferrer"/);
+    assert.match(link, /aria-label="放大查看/);
+  }
+  assert.match(section, /<img[^>]*loading="lazy"/);
+  assert.match(index, /<dialog class="ops-lightbox" data-ops-lightbox/);
+  for (const marker of ["showModal", "data-ops-shot", "data-lightbox-next", "data-lightbox-prev", "ArrowLeft", "ArrowRight"]) {
+    assert.ok(app.includes(marker), `console lightbox behavior includes ${marker}`);
   }
 });
