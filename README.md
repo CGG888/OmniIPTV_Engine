@@ -143,6 +143,7 @@ systemctl daemon-reload && systemctl enable --now omniiptv-engine
 - 多网卡网关必须设 `unicast_interface`（指向 IPTV 专网口），组播走 `multicast_interface`。
 - 改 `config.toml` 后需**重启进程**；控制台「设置」页里的网络热参数与端口可即时生效（保存后按提示重启）。
 - 管理鉴权在 `[server] admin_token_mode`（`off` / `write` / `all`），控制台「设置 → 服务器 / 网络参数」可切换并一键生成 token。
+- 可选 `[playback]`：开启 `symbolic_enabled = true` 后提供 `/play/<频道key>[/<源key>]` 符号播放地址，`export_style = "play"` 可把 `/iptv.m3u` 导出为短地址（运营商地址/账号参数由引擎注入、不再出现在列表；旧地址与 legacy 导出始终保留；默认关闭）。
 
 回看 / 时移、常见问题、接口一览、架构与鉴权细节见 [使用参考](tasks/docs/使用参考.md)。
 
@@ -166,4 +167,4 @@ systemctl daemon-reload && systemctl enable --now omniiptv-engine
 
 ---
 
-> 最后更新：2026-12-22 06:03
+> 最后更新：2026-12-24 03:12
