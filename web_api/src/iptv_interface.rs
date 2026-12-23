@@ -1571,23 +1571,9 @@ fn fill_sample_window(tpl: &str) -> String {
 /// Is this query parameter name likely to carry a credential?
 fn is_sensitive_query_key(key: &str) -> bool {
     let k = key.trim().to_ascii_lowercase();
-    const NEEDLES: [&str; 14] = [
-        "accountinfo",
-        "token",
-        "password",
-        "passwd",
-        "pwd",
-        "secret",
-        "sign",
-        "auth",
-        "session",
-        "key",
-        "userid",
-        "username",
-        "account",
-        "credential",
-    ];
-    NEEDLES.iter().any(|n| k == *n || k.contains(n))
+    SENSITIVE_QUERY_NEEDLES
+        .iter()
+        .any(|n| k == *n || k.contains(n))
 }
 
 /// Mask credentials in a URL / template before it is returned by a preview
@@ -1624,6 +1610,148 @@ fn mask_url(raw: &str) -> String {
         })
         .collect();
     format!("{}?{}", base, masked.join("&"))
+}
+
+/// Sensitive query / parameter key fragments masked in previews (P1-3).
+const SENSITIVE_QUERY_NEEDLES: [&str; 14] = [
+    "accountinfo",
+    "token",
+    "password",
+    "passwd",
+    "pwd",
+    "secret",
+    "sign",
+    "auth",
+    "session",
+    "key",
+    "userid",
+    "username",
+    "account",
+    "credential",
+];
+
+/// Mask credentials inside arbitrary text (an M3U body, a row string): any
+/// `key=value` pair whose key looks sensitive gets `***` as its value, and
+/// `scheme://user:pass@host` userinfo is masked as `scheme://***@host`.
+///
+/// The capture preview returns operator playlists verbatim, and those URLs
+/// carry the operator session token (`accountinfo=…`, `token=…`). Without this
+/// pass the preview endpoint (and the console's "raw M3U" view built from it)
+/// would hand out live credentials (P1-3 red line).
+fn mask_credentials_in_text(text: &str) -> String {
+    let is_key_char =
+        |b: u8| (b as char).is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.');
+    let is_value_end = |b: u8| {
+        matches!(
+            b,
+            b'&' | b';'
+                | b'"'
+                | b'\''
+                | b'<'
+                | b'>'
+                | b' '
+                | b'\t'
+                | b'\r'
+                | b'\n'
+                | b')'
+                | b'}'
+                | b']'
+                | b'#'
+        )
+    };
+    let bytes = text.as_bytes();
+    let mut out = String::with_capacity(text.len());
+    let mut i = 0usize;
+    let mut last = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'=' {
+            let mut ks = i;
+            while ks > 0 && is_key_char(bytes[ks - 1]) {
+                ks -= 1;
+            }
+            if ks < i {
+                let key = text[ks..i].to_ascii_lowercase();
+                let sensitive = SENSITIVE_QUERY_NEEDLES
+                    .iter()
+                    .any(|n| key == *n || key.contains(n));
+                let boundary = ks == 0 || !is_key_char(bytes[ks - 1]);
+                let mut ve = i + 1;
+                while ve < bytes.len() && !is_value_end(bytes[ve]) {
+                    ve += 1;
+                }
+                if sensitive && boundary && ve > i + 1 {
+                    out.push_str(&text[last..=i]);
+                    out.push_str("***");
+                    last = ve;
+                    i = ve;
+                    continue;
+                }
+            }
+        }
+        i += 1;
+    }
+    out.push_str(&text[last..]);
+    MaskUserinfo::apply(&out)
+}
+
+/// Small namespace so the userinfo pass stays separate/testable.
+struct MaskUserinfo;
+
+impl MaskUserinfo {
+    fn apply(s: &str) -> String {
+        let mut out = String::with_capacity(s.len());
+        let mut rest = s;
+        while let Some(pos) = rest.find("://") {
+            out.push_str(&rest[..pos + 3]);
+            let after = &rest[pos + 3..];
+            let stop = after
+                .find(|c: char| {
+                    c == '/' || c == '?' || c == '#' || c.is_whitespace() || c == '"' || c == '\''
+                })
+                .unwrap_or(after.len());
+            let auth = &after[..stop];
+            match auth.rfind('@') {
+                Some(at) => {
+                    out.push_str("***@");
+                    out.push_str(&auth[at + 1..]);
+                }
+                None => out.push_str(auth),
+            }
+            rest = &after[stop..];
+        }
+        out.push_str(rest);
+        out
+    }
+}
+
+/// Recursively mask credentials in one captured preview row value.
+fn mask_json_value(v: &Value) -> Value {
+    match v {
+        Value::String(s) => {
+            let masked = if s.contains("://") {
+                if s.trim_start().starts_with('?') || s.trim_start().starts_with('&') {
+                    mask_credentials_in_text(s)
+                } else {
+                    mask_url(s)
+                }
+            } else {
+                mask_credentials_in_text(s)
+            };
+            Value::String(masked)
+        }
+        Value::Array(a) => Value::Array(a.iter().map(mask_json_value).collect()),
+        Value::Object(m) => Value::Object(
+            m.iter()
+                .map(|(k, v)| (k.clone(), mask_json_value(v)))
+                .collect(),
+        ),
+        other => other.clone(),
+    }
+}
+
+/// First 200 captured rows with credentials masked — what preview/fetch APIs return.
+fn mask_preview_rows(rows: &[Value]) -> Vec<Value> {
+    rows.iter().take(200).map(mask_json_value).collect()
 }
 
 /// Preview of what a catch-up template produces for players and upstream
@@ -2687,12 +2815,12 @@ pub async fn preview_draft(
     match capture(&state, &draft).await {
         Ok(cap) => ApiResponse::success(json!({
             "codec": cap.codec,
-            "final_url": cap.final_url,
+            "final_url": mask_url(&cap.final_url),
             "fcc_server": cap.fcc_server,
             "fcc_server_source": cap.fcc_source,
             "channels": cap.rows.len(),
-            "preview": cap.rows.iter().take(200).collect::<Vec<_>>(),
-            "m3u_text": cap.m3u,
+            "preview": mask_preview_rows(&cap.rows),
+            "m3u_text": mask_credentials_in_text(&cap.m3u),
             "catchup_preview": catchup_preview(&cap.rows),
         }))
         .into_response(),
@@ -2863,13 +2991,13 @@ pub async fn fetch_one(
         return ApiResponse::success(json!({
             "applied": false,
             "codec": cap.codec,
-            "final_url": cap.final_url,
+            "final_url": mask_url(&cap.final_url),
             "fcc_server": cap.fcc_server,
             "fcc_server_source": cap.fcc_source,
             "fcc_server_stored": stored_fcc,
             "channels": cap.rows.len(),
-            "preview": cap.rows.iter().take(200).collect::<Vec<_>>(),
-            "m3u_text": cap.m3u,
+            "preview": mask_preview_rows(&cap.rows),
+            "m3u_text": mask_credentials_in_text(&cap.m3u),
         }))
         .into_response();
     }
@@ -2904,12 +3032,12 @@ pub async fn fetch_one(
                 "replace": replace,
                 "domain": domain,
                 "codec": cap.codec,
-                "final_url": cap.final_url,
+                "final_url": mask_url(&cap.final_url),
                 "fcc_server": cap.fcc_server,
                 "fcc_server_source": cap.fcc_source,
                 "fcc_server_stored": stored_fcc,
                 "channels": cap.rows.len(),
-                "preview": cap.rows.iter().take(200).collect::<Vec<_>>(),
+                "preview": mask_preview_rows(&cap.rows),
                 "import": import_result,
             }))
             .into_response()
@@ -3120,6 +3248,41 @@ mod tests {
             .unwrap()
             .starts_with("?playseek=20261223080000-20261224080000"));
         assert!(catchup_preview(&[json!({"name": "no-timeshift"})]).is_null());
+    }
+
+    /// P1-3 red line: every preview surface (rows, M3U text, final URL) masks
+    /// operator credentials, not only the catchup_preview object.
+    #[test]
+    fn preview_rows_and_m3u_text_mask_credentials() {
+        let m3u = concat!(
+            "#EXTM3U\n",
+            "#EXTINF:-1 tvg-id=\"CCTV1\" catchup=\"default\" catchup-source=\"http://gw/http/10.0.0.5:8080/live?accountinfo=SECRET123&playseek=${(b)yyyy}\",CCTV-1\n",
+            "http://10.0.0.5:8080/live?accountinfo=SECRET123&mode=1\n",
+            "http://user:pass@10.0.0.6/secret.m3u8?token=ABC\n"
+        );
+        let masked = mask_credentials_in_text(m3u);
+        assert!(!masked.contains("SECRET123"), "{masked}");
+        assert!(!masked.contains("pass@"), "{masked}");
+        assert!(!masked.contains("ABC"), "{masked}");
+        assert!(
+            masked.contains("accountinfo=***&playseek=${(b)yyyy}"),
+            "{masked}"
+        );
+        assert!(
+            masked.contains("http://***@10.0.0.6/secret.m3u8?token=***"),
+            "{masked}"
+        );
+
+        let rows = vec![json!({
+            "name": "CCTV-1",
+            "sources": ["rtp://239.1.1.1:5146", "http://10.0.0.5:8080/live?accountinfo=SECRET123"],
+            "catchup_source": "http://10.0.0.5:8080/live?accountinfo=SECRET123&playseek=${(b)yyyy}",
+            "source_tags": ["组播-HD-50fps"],
+        })];
+        let out = serde_json::to_string(&mask_preview_rows(&rows)).unwrap();
+        assert!(!out.contains("SECRET123"), "{out}");
+        assert!(out.contains("accountinfo=***&playseek=${(b)yyyy}"), "{out}");
+        assert!(out.contains("组播-HD-50fps"), "{out}");
     }
 
     const SAMPLE: &str = concat!(
