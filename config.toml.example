@@ -386,3 +386,18 @@ dir = "/var/log/omniiptv"
 # Log rotation
 max_file_size_mb = 100
 max_files = 5
+
+# ============================================================================
+# [playback] — 符号播放入口 / keyed 导出（默认关闭，旧列表逐字节不变）
+# ============================================================================
+# symbolic_enabled = true 后：
+#   - 开放 `/play/<频道key>[/<源key>][/<子路径>]`（组播仍走前端零拷贝；单播复用现有代理）；
+#   - `/iptv.m3u` / `/iptv.json` 可用 `?style=play` 导出 key 地址（key 持久化在
+#     playback_channel_keys / playback_source_keys，重抓/排序不改变）；
+#   - 运营商地址与 accountinfo/fcc 等参数由引擎注入，不再出现在对外列表。
+# 旧 `/rtp/<ip:port>`、`/rtsp/<host>/<path>`、`/http/<host>/<path>` 始终保留。
+[playback]
+symbolic_enabled = false          # 总开关：/play 路由与 keyed 导出
+export_style = "legacy"           # 默认导出风格：legacy | play（需 symbolic_enabled=true）
+legacy_keyed_prefixes = false     # 可选：/rtp|/rtsp|/http/<key> 兼容别名（默认关闭，避免与主机名歧义）
+include_https = true              # keyed 导出保留 https 直连源（无 TLS 代理，引擎不在链路）

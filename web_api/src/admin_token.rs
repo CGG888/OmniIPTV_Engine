@@ -177,8 +177,9 @@ fn unauthorized(path: &str) -> axum::response::Response {
 /// The shells are public on purpose: the login dialog lives in the page, so a
 /// gated shell could never ask for the token (see the module docs).
 fn is_public(path: &str) -> bool {
-    const PREFIXES: [&str; 12] = [
+    const PREFIXES: [&str; 13] = [
         "/stream/",
+        "/play/",
         "/rtp/",
         "/udp/",
         "/live/",
@@ -403,6 +404,7 @@ mod tests {
         for path in [
             "/iptv.m3u",
             "/stream/1",
+            "/play/CCTV1",
             "/rtp/239.1.1.1:1234",
             "/http/a/b.ts",
         ] {

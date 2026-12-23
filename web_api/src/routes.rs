@@ -199,6 +199,7 @@ pub fn create_router(state: Arc<AppState>) -> Router {
         .route("/assets/*path", get(handlers::get_asset))
         // Streaming endpoint (outside /api to be accessible by video players)
         .route("/stream/:id", get(handlers::stream_channel))
+        .route("/play/*addr", get(handlers::play_entry))
         // Direct RTP proxy without database (fallback for absolute-form requests)
         .route("/rtp/*addr", get(handlers::rtp_proxy_fallback))
         // RTSP proxy
@@ -266,6 +267,7 @@ mod tests {
                 Arc::new(omni_core_network::SourcePolicy::new()),
                 crate::log_filter::DynLevelFilter::new("error"),
                 String::new(),
+                omni_core_network::PlaybackLookup::new(),
             )
             .await,
         );

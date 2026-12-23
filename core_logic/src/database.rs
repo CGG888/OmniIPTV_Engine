@@ -685,6 +685,42 @@ pub async fn run_migrations(pool: &Pool<Sqlite>) -> Result<(), sqlx::Error> {
     .execute(pool)
     .await?;
 
+    // Symbolic playback keys (additive; old binaries ignore these tables).
+    // Keys are assigned once and persisted so re-imports, source reordering and
+    // account-token rotation never change an already-exported URL:
+    // - playback_channel_keys: channel_id -> channel key (`key` is the URL-safe
+    //   unique route identity, see web_api::playback_catalog);
+    // - playback_source_keys: (channel_id, fingerprint) -> source key, where the
+    //   fingerprint covers scheme/host/port/path and non-sensitive identity
+    //   fields but NOT volatile query values (accountinfo/fcc).
+    sqlx::query(
+        r#"
+        CREATE TABLE IF NOT EXISTS playback_channel_keys (
+            channel_id INTEGER PRIMARY KEY,
+            key TEXT NOT NULL UNIQUE,
+            created_at_ms INTEGER NOT NULL DEFAULT 0,
+            updated_at_ms INTEGER NOT NULL DEFAULT 0
+        )
+        "#,
+    )
+    .execute(pool)
+    .await?;
+    sqlx::query(
+        r#"
+        CREATE TABLE IF NOT EXISTS playback_source_keys (
+            channel_id INTEGER NOT NULL,
+            fingerprint TEXT NOT NULL,
+            source_key TEXT NOT NULL,
+            created_at_ms INTEGER NOT NULL DEFAULT 0,
+            updated_at_ms INTEGER NOT NULL DEFAULT 0,
+            PRIMARY KEY (channel_id, fingerprint),
+            UNIQUE (channel_id, source_key)
+        )
+        "#,
+    )
+    .execute(pool)
+    .await?;
+
     // Channel metadata for the console: display group and logo URL.
     // SQLite has no "ADD COLUMN IF NOT EXISTS", so inspect the table first.
     let cols: Vec<String> =

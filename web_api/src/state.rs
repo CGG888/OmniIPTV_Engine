@@ -20,6 +20,8 @@ use tokio::sync::RwLock;
 
 use crate::host_stats::HostStats;
 use crate::log_filter::DynLevelFilter;
+use crate::playback_catalog::PlaybackCatalog;
+use omni_core_network::PlaybackLookup;
 
 /// Runtime-settings keys persisted in the `settings` table.
 pub const KEY_SOURCE_POLICY_ENABLED: &str = "source_policy_enabled";
@@ -185,6 +187,9 @@ pub struct AppState {
     /// [`crate::playback_traffic`]): the numbers `/status` leads with, matched by
     /// multicast `ip:port` / unicast upstream `host:port`.
     pub playback_traffic: Arc<crate::playback_traffic::PlaybackTraffic>,
+    /// Symbolic playback catalog (`/play` keys -> source records). Shared with
+    /// the front server through [`PlaybackCatalog::lookup`].
+    pub playback_catalog: Arc<PlaybackCatalog>,
 }
 
 /// Interface names `[network]` declares as the engine's IPTV line(s).
@@ -215,6 +220,7 @@ impl AppState {
         source_policy: Arc<SourcePolicy>,
         log_filter: DynLevelFilter,
         config_path: String,
+        playback_lookup: PlaybackLookup,
     ) -> Self {
         // Wire [failover] / [epg] / [timeshift] from the loaded settings instead
         // of each subsystem's Default. The EPG/logos values come from the
@@ -295,6 +301,15 @@ impl AppState {
             Arc::clone(&unicast_sessions),
         );
 
+        // Symbolic playback catalog: build the first snapshot before serving
+        // (the front server shares the same lookup so multicast `/play` keys
+        // resolve to IGMP + splice).
+        let playback_catalog = Arc::new(PlaybackCatalog::new(playback_lookup));
+        {
+            let channels = channel_manager.read().await.get_channels().await;
+            playback_catalog.rebuild(&db, &settings, &channels).await;
+        }
+
         let state = Self {
             db,
             settings,
@@ -319,6 +334,7 @@ impl AppState {
             start_time: std::time::Instant::now(),
             host_stats: HostStats::start(iptv_ifaces),
             playback_traffic,
+            playback_catalog,
         };
 
         // Start the no-data watchdog (auto source switch + persistence of the
@@ -332,6 +348,16 @@ impl AppState {
     /// state (call after channel import / active-source switch).
     pub async fn refresh_policy(&self) {
         refresh_policy_from(&self.channel_manager, &self.source_policy).await;
+        // Channel/source mutations funnel through here; keep key/catalog routes
+        // in sync immediately (keys are persistent, so unchanged sources keep
+        // their existing source_key).
+        crate::playback_catalog::refresh_playback_catalog(self).await;
+    }
+
+    /// Rebuild the symbolic playback catalog explicitly (interface profile /
+    /// key changes that do not go through `refresh_policy`).
+    pub async fn refresh_playback_catalog(&self) {
+        crate::playback_catalog::refresh_playback_catalog(self).await;
     }
 
     /// Rebuild the in-memory channel manager from the persisted rows. A

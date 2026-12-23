@@ -21,7 +21,7 @@ use omni_web_api::log_filter::DynLevelFilter;
 
 use omni_core_logic::database::{create_pool, recover_corrupt_file, run_migrations, Recovery};
 use omni_core_logic::settings::Settings;
-use omni_core_network::{start_front_server, FrontServerConfig, SourcePolicy};
+use omni_core_network::{start_front_server, FrontServerConfig, PlaybackLookup, SourcePolicy};
 use omni_web_api::routes::create_router;
 use omni_web_api::state::AppState;
 
@@ -437,6 +437,9 @@ async fn run_server(
         "Admission caps: nofile={} channels={} subscriptions={}",
         nofile, max_channels, max_subscriptions
     );
+    // Shared symbolic playback lookup: the front server resolves multicast
+    // `/play` keys through it; `AppState` publishes the catalog snapshot.
+    let playback_lookup = PlaybackLookup::new();
     let front_cfg = FrontServerConfig {
         public_addr: bind_addr,
         backend_addr: internal_addr,
@@ -463,6 +466,7 @@ async fn run_server(
         .filter(|n| !n.is_empty())
         .map(str::to_string)
         .collect(),
+        playback: playback_lookup.clone(),
     };
     if !net.strict_ts_probe {
         info!("strict_ts_probe disabled: stream mode is decided by the first datagram only");
@@ -491,9 +495,11 @@ async fn run_server(
             source_policy,
             log_filter,
             config_path,
+            playback_lookup,
         )
         .await,
     );
+    omni_web_api::playback_catalog::spawn_reconciler(state.clone());
     // Resident EPG scheduler (dormant while the runtime switch is off; runs
     // rounds at the configured daily times once enabled at runtime).
     omni_web_api::epg_scheduler::start(state.clone());

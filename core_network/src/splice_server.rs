@@ -34,6 +34,7 @@ use crate::channel::{
 };
 use crate::fcc;
 use crate::iface;
+use crate::playback::{PlaybackLookup, PlaybackRoute};
 use crate::policy::{Admission, SourceAddr, SourcePolicy};
 use crate::snapshot::{self, SnapshotCfg};
 
@@ -75,6 +76,11 @@ pub struct FrontServerConfig {
     /// playing live. Kept as a list so the front server shares the unicast
     /// proxy's wording without depending on its settings type.
     pub seek_params: Vec<String>,
+    /// Shared symbolic-playback multicast table (owned/replaced by the web API
+    /// catalog). `/play/<channelKey>[/<sourceKey>]` requests resolving to a
+    /// multicast source are served here with IGMP + splice(); everything else
+    /// is tunneled to axum unchanged.
+    pub playback: PlaybackLookup,
 }
 
 /// Start the front server on a background thread. Blocks forever on accept.
@@ -123,6 +129,7 @@ pub fn start_front_server(
                     let miface = cfg.multicast_interface.clone();
                     let fcc_iface = cfg.fcc_interface.clone();
                     let seek_params = cfg.seek_params.clone();
+                    let playback = cfg.playback.clone();
                     let registry = Arc::clone(&registry);
                     let policy = Arc::clone(&policy);
                     let _ = thread::spawn(move || {
@@ -132,6 +139,7 @@ pub fn start_front_server(
                             miface,
                             fcc_iface,
                             seek_params,
+                            playback,
                             registry,
                             policy,
                         ) {
@@ -250,6 +258,7 @@ fn handle_client(
     miface: Option<String>,
     fcc_iface: Option<String>,
     seek_params: Vec<String>,
+    playback: PlaybackLookup,
     registry: Arc<ChannelRegistry>,
     policy: Arc<SourcePolicy>,
 ) -> io::Result<()> {
@@ -294,66 +303,115 @@ fn handle_client(
     } else {
         debug!(path = %target, raw = %line, "incoming request");
     }
+    // --- 2b. /play/<channelKey>[/<sourceKey>] (symbolic entry) -------------
+    // Resolve multicast targets right here so they keep the zero-copy splice
+    // path; everything else (unicast keys, sub-paths, unknown keys, feature
+    // disabled) is tunneled unchanged to axum, which owns the full catalog and
+    // the HTTP/RTSP proxy handlers.
+    let is_play_target = target.starts_with("/play/");
+    if is_play_target {
+        if let Some((channel, source, has_subpath, play_query)) = parse_play_target(target) {
+            if !has_subpath {
+                match playback.resolve(channel, source) {
+                    PlaybackRoute::NotReady => {
+                        let _ = client.write_all(playback_not_ready_response().as_bytes());
+                        let _ = client.flush();
+                        return Ok(());
+                    }
+                    PlaybackRoute::Multicast(route) => {
+                        let addr = format!("{}:{}", route.ip, route.port);
+                        let method = line.split_whitespace().next().unwrap_or("GET");
+                        if method.eq_ignore_ascii_case("HEAD") {
+                            let _ = client.write_all(rtp_head_response(&registry));
+                            return Ok(());
+                        }
+                        let merged = query_with_fcc(play_query, route.fcc.as_deref());
+                        return handle_rtp_subscribe(
+                            client,
+                            &head,
+                            &addr,
+                            merged.as_deref(),
+                            &seek_params,
+                            miface,
+                            fcc_iface,
+                            registry,
+                            policy,
+                            Some((&playback, channel)),
+                        );
+                    }
+                    PlaybackRoute::NotMulticast => {}
+                }
+            }
+        }
+    }
+
     let hit = stream_markers
         .iter()
         .filter_map(|m| target.find(*m).map(|i| (i, m.len())))
         .min_by_key(|(i, _)| *i);
     if let Some((i, len)) = hit {
-        let addr_path = &target[i + len..];
+        if is_play_target {
+            // A /play path that merely contains a marker-like sub-path (e.g.
+            // an HLS segment under "rtp/") must stay on the axum keyed path.
+        } else {
+            let addr_path = &target[i + len..];
 
-        // Split the query off the address, but **keep** it: `?fcc=<ip>:<port>`
-        // names the operator's FCC server and is what makes fast zapping work
-        // (it used to be dropped here, so `?fcc=` never reached anything).
-        let (addr_path, query) = match addr_path.split_once('?') {
-            Some((a, q)) => (a, Some(q)),
-            None => (addr_path, None),
-        };
+            // Split the query off the address, but **keep** it: `?fcc=<ip>:<port>`
+            // names the operator's FCC server and is what makes fast zapping work
+            // (it used to be dropped here, so `?fcc=` never reached anything).
+            let (addr_path, query) = match addr_path.split_once('?') {
+                Some((a, q)) => (a, Some(q)),
+                None => (addr_path, None),
+            };
 
-        // HEAD requests are channel-list probes: return a static metadata
-        // response WITHOUT joining the multicast group or creating a
-        // subscription (probe storms must never pull real streams).
-        let method = line.split_whitespace().next().unwrap_or("GET");
-        if method.eq_ignore_ascii_case("HEAD") {
-            info!("rtp HEAD probe {} (static metadata, no join)", addr_path);
-            // Advertise snapshot support here too: a player may discover the
-            // feature before it ever asks for a picture.
-            let resp: &[u8] = if registry.snapshot_enabled() {
-                b"HTTP/1.1 200 OK\r\n\
+            // HEAD requests are channel-list probes: return a static metadata
+            // response WITHOUT joining the multicast group or creating a
+            // subscription (probe storms must never pull real streams).
+            let method = line.split_whitespace().next().unwrap_or("GET");
+            if method.eq_ignore_ascii_case("HEAD") {
+                info!("rtp HEAD probe {} (static metadata, no join)", addr_path);
+                // Advertise snapshot support here too: a player may discover the
+                // feature before it ever asks for a picture.
+                let resp: &[u8] = if registry.snapshot_enabled() {
+                    b"HTTP/1.1 200 OK\r\n\
                   Content-Type: video/mp2t\r\n\
                   Cache-Control: no-cache\r\n\
                   Content-Length: 0\r\n\
                   X-Snapshot: supported\r\n\
                   Connection: close\r\n\r\n"
-            } else {
-                b"HTTP/1.1 200 OK\r\n\
+                } else {
+                    b"HTTP/1.1 200 OK\r\n\
                   Content-Type: video/mp2t\r\n\
                   Cache-Control: no-cache\r\n\
                   Content-Length: 0\r\n\
                   Connection: close\r\n\r\n"
-            };
-            let _ = client.write_all(resp);
-            return Ok(());
-        }
+                };
+                let _ = client.write_all(resp);
+                return Ok(());
+            }
 
-        return handle_rtp_subscribe(
-            client,
-            &head,
-            addr_path,
-            query,
-            &seek_params,
-            miface,
-            fcc_iface,
-            registry,
-            policy,
-        );
+            return handle_rtp_subscribe(
+                client,
+                &head,
+                addr_path,
+                query,
+                &seek_params,
+                miface,
+                fcc_iface,
+                registry,
+                policy,
+                None,
+            );
+        }
     }
 
     // --- 3. Everything else ->tunnel to the internal axum backend -----------
     // Any stream-looking request that still did not classify would be answered
     // 404 by axum — log it so exotic request shapes stay visible.
-    if stream_markers
-        .iter()
-        .any(|m| target.to_ascii_lowercase().contains(*m))
+    if !is_play_target
+        && stream_markers
+            .iter()
+            .any(|m| target.to_ascii_lowercase().contains(*m))
     {
         warn!("unclassified /rtp-looking request line: {}", line);
     }
@@ -378,6 +436,95 @@ fn handle_client(
         debug!(path = %target, ws_upgrade = %ws_upgrade, "tunneling request to backend");
     }
     tunnel_to_backend(client, backend, &head, &peer, !ws_upgrade)
+}
+
+/// Parse a `/play/<channelKey>[/<sourceKey>[/<subpath>...]]` target.
+///
+/// Returns `(channel, source, has_subpath, query)`. Quality-tag suffixes
+/// (`$组播-HD-50fps` / `%24…`) are stripped from the path before splitting.
+/// Percent-decoding is left to axum; exported keys are ASCII and never need
+/// encoding.
+fn parse_play_target(target: &str) -> Option<(&str, Option<&str>, bool, Option<&str>)> {
+    let after = target.strip_prefix("/play/")?;
+    let (path, query) = match after.split_once('?') {
+        Some((p, q)) => (p, Some(q)),
+        None => (after, None),
+    };
+    let path = strip_quality_tag(path);
+    let mut segs = path.splitn(3, '/');
+    let channel = segs.next().unwrap_or("");
+    if channel.is_empty() {
+        return None;
+    }
+    let second = segs.next().filter(|s| !s.is_empty());
+    let third = segs.next().filter(|s| !s.is_empty());
+    match (second, third) {
+        (None, None) => Some((channel, None, false, query)),
+        (Some(source), None) => Some((channel, Some(source), false, query)),
+        (Some(source), Some(_)) => Some((channel, Some(source), true, query)),
+        (None, Some(_)) => Some((channel, None, true, query)),
+    }
+}
+
+/// Drop any client-supplied `fcc` pair and append the server-side one. On a
+/// keyed route the FCC server comes from the source record only — a client
+/// must not be able to point the engine's FCC socket at an arbitrary host.
+fn query_with_fcc(query: Option<&str>, fcc: Option<&str>) -> Option<String> {
+    let mut parts: Vec<String> = Vec::new();
+    if let Some(q) = query {
+        let q = q.strip_prefix('?').unwrap_or(q);
+        for pair in q.split('&') {
+            if pair.is_empty() {
+                continue;
+            }
+            let key = pair.split_once('=').map(|(k, _)| k).unwrap_or(pair);
+            if key.eq_ignore_ascii_case("fcc") {
+                continue;
+            }
+            parts.push(pair.to_string());
+        }
+    }
+    if let Some(f) = fcc.map(str::trim).filter(|f| !f.is_empty()) {
+        parts.push(format!("fcc={}", f));
+    }
+    if parts.is_empty() {
+        None
+    } else {
+        Some(parts.join("&"))
+    }
+}
+
+/// Static metadata answer for a HEAD probe (no IGMP join / subscription).
+fn rtp_head_response(registry: &ChannelRegistry) -> &'static [u8] {
+    if registry.snapshot_enabled() {
+        b"HTTP/1.1 200 OK\r\n\
+          Content-Type: video/mp2t\r\n\
+          Cache-Control: no-cache\r\n\
+          Content-Length: 0\r\n\
+          X-Snapshot: supported\r\n\
+          Connection: close\r\n\r\n"
+    } else {
+        b"HTTP/1.1 200 OK\r\n\
+          Content-Type: video/mp2t\r\n\
+          Cache-Control: no-cache\r\n\
+          Content-Length: 0\r\n\
+          Connection: close\r\n\r\n"
+    }
+}
+
+/// 503 while the playback catalog has not published its first snapshot yet.
+fn playback_not_ready_response() -> String {
+    let body = "playback routes are starting; retry shortly\n";
+    format!(
+        "HTTP/1.1 503 Service Unavailable\r\n\
+         Content-Type: text/plain; charset=utf-8\r\n\
+         Retry-After: 1\r\n\
+         Content-Length: {}\r\n\
+         Cache-Control: no-store\r\n\
+         Connection: close\r\n\r\n{}",
+        body.len(),
+        body
+    )
 }
 
 /// Query parameters that mean "this request asks for a replay window".
@@ -485,6 +632,9 @@ fn handle_rtp_subscribe(
     fcc_iface: Option<String>,
     registry: Arc<ChannelRegistry>,
     policy: Arc<SourcePolicy>,
+    // `(lookup, channel_key)` when this join came from a `/play/<key>` route:
+    // follow-mode redirects must stay keyed (never leak the active ip:port).
+    keyed_origin: Option<(&PlaybackLookup, &str)>,
 ) -> io::Result<()> {
     // Parse "<ip>:<port>". The request may still carry the `$quality-tag` tail
     // from `/iptv.m3u` (players that do not know the convention send it as-is),
@@ -562,7 +712,19 @@ fn handle_rtp_subscribe(
                 let redirect = policy
                     .active_of(channel_id)
                     .filter(|a| *a != addr)
-                    .map(|a| format!("/rtp/{}:{}", a.multicast_ip, a.port));
+                    .map(|a| match keyed_origin {
+                        Some((lookup, channel_key)) => {
+                            match lookup.source_key_for_multicast(
+                                channel_key,
+                                a.multicast_ip,
+                                a.port,
+                            ) {
+                                Some(sk) => format!("/play/{}/{}", channel_key, sk),
+                                None => format!("/play/{}", channel_key),
+                            }
+                        }
+                        None => format!("/rtp/{}:{}", a.multicast_ip, a.port),
+                    });
                 match redirect {
                     Some(location) => {
                         policy.inc_redirect();

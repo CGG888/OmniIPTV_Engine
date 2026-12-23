@@ -227,6 +227,36 @@ pub fn validate_default_timezone(spec: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// Does this query parameter name mean "replay window" for the effective
+/// profile? Used by the keyed playback query merger to keep seek values from
+/// the client (and let them override a same-named server parameter), while all
+/// other client parameters are filtered or dropped.
+pub(crate) fn is_seek_param_name(key: &str, cfg: &SeekConfig<'_>) -> bool {
+    let k = key.trim();
+    if DEFAULT_SEEK_NAMES
+        .iter()
+        .chain(CATCHUP_MARKER_NAMES.iter())
+        .any(|n| k.eq_ignore_ascii_case(n))
+    {
+        return true;
+    }
+    cfg.name
+        .map(|n| !n.trim().is_empty() && k.eq_ignore_ascii_case(n.trim()))
+        .unwrap_or(false)
+        || cfg
+            .end_name
+            .map(|n| !n.trim().is_empty() && k.eq_ignore_ascii_case(n.trim()))
+            .unwrap_or(false)
+}
+
+/// Engine-only knobs (`seek_name`, `seek_offset`). Legacy paths honour them
+/// from the query; keyed routes ignore them and take the interface/global
+/// profile instead.
+pub(crate) fn is_engine_param_name(key: &str) -> bool {
+    let k = key.trim();
+    ENGINE_PARAMS.iter().any(|n| k.eq_ignore_ascii_case(n))
+}
+
 /// How a recognised time value has to be written back.
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum TimeShape {

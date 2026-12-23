@@ -36,6 +36,7 @@ pub mod log_tail;
 pub mod logo_download;
 pub mod m3u_exporter;
 pub mod net_ifaces;
+pub mod playback_catalog;
 pub mod playback_traffic;
 pub mod playlist_export;
 pub mod portal_dns;

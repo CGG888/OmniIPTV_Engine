@@ -616,7 +616,53 @@ pub fn is_manifest(path: &str, content_type: Option<&str>) -> bool {
 /// * `/…` (root-relative)      → `/http/<upstream_host_port>/…`
 /// * anything else (relative)  → unchanged: the engine path mirrors upstream,
 ///   so the player resolves it to the same proxy route.
+/// How manifest / redirect URIs must be rewritten.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RewriteBase {
+    /// Legacy `/http/<upstream authority>/<tail>` mapping (unchanged).
+    Legacy { authority: String },
+    /// Symbolic playback mapping: every child URI is rewritten to
+    /// `/play/<channel>/<source>/<subpath>` (with the optional replay marker
+    /// `__r=1` so HLS segment requests keep resolving the replay base even
+    /// when their playlist's URL differs from the live source URL).
+    Keyed {
+        /// `/play/<channelKey>/<sourceKey>` (no trailing slash).
+        prefix: String,
+        /// Effective upstream authority (`host:port`) of the playlist; absolute
+        /// URIs pointing elsewhere are cross-authority (legacy fallback until
+        /// the signed-authority mapping lands).
+        authority: String,
+        /// Directory of the effective playlist path (no trailing slash), e.g.
+        /// `/PLTV/88888888/224/3221229774`.
+        base_dir: String,
+        /// Upstream path of the playlist being rewritten (relative URIs resolve
+        /// against its directory).
+        playlist_path: String,
+        /// This playlist was fetched from the replay base: mark child URIs.
+        replay: bool,
+    },
+}
+
+impl RewriteBase {
+    fn legacy_authority(&self) -> Option<&str> {
+        match self {
+            RewriteBase::Legacy { authority } => Some(authority),
+            _ => None,
+        }
+    }
+}
+
 pub fn rewrite_manifest(text: &str, upstream_host_port: &str) -> String {
+    rewrite_manifest_with_base(
+        text,
+        &RewriteBase::Legacy {
+            authority: upstream_host_port.to_string(),
+        },
+    )
+}
+
+/// Context-aware variant of [`rewrite_manifest`] used by the keyed handler.
+pub fn rewrite_manifest_with_base(text: &str, base: &RewriteBase) -> String {
     let mut out = String::with_capacity(text.len() + 64);
     for line in text.split_inclusive('\n') {
         let (body, newline) = match line.strip_suffix('\n') {
@@ -632,20 +678,20 @@ pub fn rewrite_manifest(text: &str, upstream_host_port: &str) -> String {
                 || trimmed.starts_with("#EXT-X-PART")
                 || trimmed.starts_with("#EXT-X-PRELOAD-HINT")
             {
-                out.push_str(&rewrite_uri_attributes(body, upstream_host_port));
+                out.push_str(&rewrite_uri_attributes_with_base(body, base));
             } else {
                 out.push_str(body);
             }
             out.push_str(newline);
             continue;
         }
-        out.push_str(&rewrite_uri(trimmed, upstream_host_port));
+        out.push_str(&rewrite_uri_with_base(trimmed, base));
         out.push_str(newline);
     }
     out
 }
 
-fn rewrite_uri_attributes(line: &str, upstream_host_port: &str) -> String {
+fn rewrite_uri_attributes_with_base(line: &str, base: &RewriteBase) -> String {
     let mut out = String::with_capacity(line.len() + 32);
     let mut rest = line;
     while let Some(idx) = rest.find("URI=\"") {
@@ -653,7 +699,7 @@ fn rewrite_uri_attributes(line: &str, upstream_host_port: &str) -> String {
         out.push_str(before);
         match after.find('"') {
             Some(end) => {
-                out.push_str(&rewrite_uri(&after[..end], upstream_host_port));
+                out.push_str(&rewrite_uri_with_base(&after[..end], base));
                 out.push('"');
                 rest = &after[end + 1..];
             }
@@ -669,27 +715,249 @@ fn rewrite_uri_attributes(line: &str, upstream_host_port: &str) -> String {
 
 /// Rewrite a single URI reference (see [`rewrite_manifest`]).
 pub fn rewrite_uri(uri: &str, upstream_host_port: &str) -> String {
-    let lower = uri.to_ascii_lowercase();
-    for scheme in ["http://", "https://"] {
-        if let Some(rest) = lower.strip_prefix(scheme) {
-            // Keep the original casing of the path/query; only the authority
-            // is re-used as an engine path segment.
-            let original = &uri[scheme.len()..];
-            let authority_len = rest.find(['/', '?']).unwrap_or(rest.len());
-            let authority = &original[..authority_len];
-            let tail = &original[authority_len..];
-            return format!("/http/{}{}", authority, tail);
+    rewrite_uri_with_base(
+        uri,
+        &RewriteBase::Legacy {
+            authority: upstream_host_port.to_string(),
+        },
+    )
+}
+
+/// Normalise a dot-segment path (`/a/b/../c` → `/a/c`), keeping a leading `/`.
+fn normalize_path(path: &str) -> String {
+    let abs = path.starts_with('/');
+    let mut parts: Vec<&str> = Vec::new();
+    for seg in path.split('/') {
+        match seg {
+            "" | "." => {}
+            ".." => {
+                if matches!(parts.last(), Some(last) if *last != "..") {
+                    parts.pop();
+                } else if !abs {
+                    parts.push("..");
+                }
+            }
+            s => parts.push(s),
         }
     }
-    if uri.starts_with('/') {
-        return format!("/http/{}{}", upstream_host_port, uri);
+    let joined = parts.join("/");
+    if abs {
+        format!("/{}", joined)
+    } else if joined.is_empty() {
+        ".".to_string()
+    } else {
+        joined
     }
-    uri.to_string()
+}
+
+fn dirname_of(path: &str) -> String {
+    match path.rfind('/') {
+        Some(0) => "/".to_string(),
+        Some(i) => path[..i].to_string(),
+        None => "/".to_string(),
+    }
+}
+
+fn resolve_against(dir: &str, relative: &str) -> String {
+    let base = if dir.ends_with('/') {
+        dir.to_string()
+    } else {
+        format!("{}/", dir)
+    };
+    normalize_path(&format!("{}{}", base, relative))
+}
+
+fn strip_leading_slash(p: &str) -> &str {
+    p.strip_prefix('/').unwrap_or(p)
+}
+
+/// Rewrite one URI for the given base. Legacy output is byte-identical to the
+/// historical implementation; keyed output maps same-authority / relative /
+/// root-absolute URIs onto `/play/<channel>/<source>/<subpath>`.
+pub fn rewrite_uri_with_base(uri: &str, base: &RewriteBase) -> String {
+    if let Some(authority) = base.legacy_authority() {
+        let lower = uri.to_ascii_lowercase();
+        for scheme in ["http://", "https://"] {
+            if let Some(rest) = lower.strip_prefix(scheme) {
+                let original = &uri[scheme.len()..];
+                let authority_len = rest.find(['/', '?']).unwrap_or(rest.len());
+                let auth = &original[..authority_len];
+                let tail = &original[authority_len..];
+                return format!("/http/{}{}", auth, tail);
+            }
+        }
+        if uri.starts_with('/') {
+            return format!("/http/{}{}", authority, uri);
+        }
+        return uri.to_string();
+    }
+
+    let RewriteBase::Keyed {
+        prefix,
+        authority,
+        base_dir,
+        playlist_path,
+        replay,
+    } = base
+    else {
+        return uri.to_string();
+    };
+    let t = uri.trim();
+    if t.is_empty() {
+        return String::new();
+    }
+    let lower = t.to_ascii_lowercase();
+    // Schemes with no engine proxy (data:, skd:, https:) stay untouched.
+    if lower.starts_with("https://")
+        || (lower.contains("://") && !lower.starts_with("http://"))
+        || lower.starts_with("data:")
+        || lower.starts_with("skd:")
+    {
+        return t.to_string();
+    }
+
+    // Separate query (and fragment, kept verbatim at the tail).
+    let (before_q, query) = match t.split_once('?') {
+        Some((a, q)) => (a, Some(q)),
+        None => (t, None),
+    };
+    let (path_part, fragment) = match before_q.split_once('#') {
+        Some((a, f)) => (a, Some(f)),
+        None => (before_q, None),
+    };
+
+    let upstream_path = if lower.starts_with("http://") {
+        let rest = &t["http://".len()..];
+        let rest_no_q = rest.split(['?', '#']).next().unwrap_or(rest);
+        let auth_len = rest_no_q.find('/').unwrap_or(rest_no_q.len());
+        let auth_raw = &rest_no_q[..auth_len];
+        // Normalise default port for comparison (`host` == `host:80`).
+        let auth_norm = if auth_raw.ends_with(":80") {
+            &auth_raw[..auth_raw.len() - 3]
+        } else {
+            auth_raw
+        };
+        let base_auth_norm = authority.strip_suffix(":80").unwrap_or(authority);
+        if !auth_norm.eq_ignore_ascii_case(base_auth_norm) {
+            // Cross-authority CDN: keep the legacy path for now (functional
+            // fallback; signed-authority mapping is a follow-up).
+            let tail = &t["http://".len() + auth_raw.len()..];
+            let tail = if tail.is_empty() { "/" } else { tail };
+            return format!("/http/{}{}", auth_raw, tail);
+        }
+        let tail = &rest_no_q[auth_len..];
+        let tail = if tail.is_empty() { "/" } else { tail };
+        normalize_path(tail)
+    } else if path_part.starts_with('/') {
+        normalize_path(path_part)
+    } else {
+        // Relative reference resolves against the playlist's directory.
+        resolve_against(&dirname_of(playlist_path), path_part)
+    };
+
+    let rel = if upstream_path == *base_dir {
+        String::new()
+    } else if let Some(stripped) =
+        upstream_path.strip_prefix(&format!("{}/", base_dir.trim_end_matches('/')))
+    {
+        stripped.to_string()
+    } else {
+        format!("_a/{}", strip_leading_slash(&upstream_path))
+    };
+    let mut out = if rel.is_empty() {
+        prefix.clone()
+    } else {
+        format!("{}/{}", prefix, rel)
+    };
+    let mut q_parts: Vec<String> = Vec::new();
+    if *replay {
+        q_parts.push("__r=1".to_string());
+    }
+    if let Some(q) = query {
+        if !q.is_empty() {
+            q_parts.push(q.to_string());
+        }
+    }
+    if !q_parts.is_empty() {
+        out.push('?');
+        out.push_str(&q_parts.join("&"));
+    }
+    if let Some(f) = fragment {
+        out.push('#');
+        out.push_str(f);
+    }
+    out
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn keyed_base(replay: bool) -> RewriteBase {
+        RewriteBase::Keyed {
+            prefix: "/play/CCTV1/sabc".to_string(),
+            authority: "10.0.0.5:8080".to_string(),
+            base_dir: "/PLTV/xxx".to_string(),
+            playlist_path: "/PLTV/xxx/index.m3u8".to_string(),
+            replay,
+        }
+    }
+
+    #[test]
+    fn keyed_rewrite_maps_playlist_children_onto_key_paths() {
+        let b = keyed_base(false);
+        assert_eq!(
+            rewrite_uri_with_base("seg1.ts", &b),
+            "/play/CCTV1/sabc/seg1.ts"
+        );
+        assert_eq!(
+            rewrite_uri_with_base("a/seg.ts?x=1", &b),
+            "/play/CCTV1/sabc/a/seg.ts?x=1"
+        );
+        assert_eq!(
+            rewrite_uri_with_base("/PLTV/xxx/b.ts?t=2", &b),
+            "/play/CCTV1/sabc/b.ts?t=2"
+        );
+        assert_eq!(
+            rewrite_uri_with_base("http://10.0.0.5:8080/PLTV/xxx/c.ts", &b),
+            "/play/CCTV1/sabc/c.ts"
+        );
+        // Children outside the playlist directory use the reserved `_a/` prefix.
+        assert_eq!(
+            rewrite_uri_with_base("/other/d.ts", &b),
+            "/play/CCTV1/sabc/_a/other/d.ts"
+        );
+        // Cross-authority falls back to the legacy path for now (functional,
+        // documented limitation until the signed-authority mapping lands).
+        assert_eq!(
+            rewrite_uri_with_base("http://cdn.example/e.ts?token=1", &b),
+            "/http/cdn.example/e.ts?token=1"
+        );
+        // Replay playlists mark every child so segments keep the replay base.
+        let r = keyed_base(true);
+        assert_eq!(
+            rewrite_uri_with_base("seg1.ts", &r),
+            "/play/CCTV1/sabc/seg1.ts?__r=1"
+        );
+        assert_eq!(
+            rewrite_uri_with_base("seg2.ts?x=2", &r),
+            "/play/CCTV1/sabc/seg2.ts?__r=1&x=2"
+        );
+        // Key / map tags are rewritten too.
+        let text = "#EXTM3U\n#EXT-X-KEY:METHOD=AES-128,URI=\"key.bin\"\nseg1.ts\n";
+        let out = rewrite_manifest_with_base(text, &b);
+        assert!(out.contains("URI=\"/play/CCTV1/sabc/key.bin\""), "{out}");
+        assert!(out.contains("\n/play/CCTV1/sabc/seg1.ts\n"), "{out}");
+        // Legacy output stays unchanged.
+        let legacy = RewriteBase::Legacy {
+            authority: "10.0.0.5:8080".into(),
+        };
+        assert_eq!(rewrite_uri_with_base("seg1.ts", &legacy), "seg1.ts");
+        assert_eq!(
+            rewrite_uri_with_base("/a.ts", &legacy),
+            "/http/10.0.0.5:8080/a.ts"
+        );
+    }
 
     #[test]
     fn parses_http_head_with_status_and_headers() {

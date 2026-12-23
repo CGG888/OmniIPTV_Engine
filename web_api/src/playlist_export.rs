@@ -33,6 +33,7 @@ use axum::response::Response;
 use serde_json::Value;
 
 use crate::m3u_exporter::M3uEntry;
+use crate::playback_catalog::{CatalogSnapshot, PlaybackSource, SourceKind};
 use crate::state::{
     runtime_bool_setting, AppState, KEY_EXPORT_JSON_ENABLED, KEY_EXPORT_M3U_ENABLED,
 };
@@ -763,10 +764,17 @@ fn catchup_out(src: &OutSource, base: &str) -> Option<(String, String, Option<u3
 ///
 /// The tag word is written by the IPTV-interface capture (`组播-HD-50fps`), so the
 /// tier is read from it; a source without a tag never outranks a tagged one.
-fn source_quality_rank(src: &OutSource) -> u8 {
-    let tag = src.tag.as_deref().unwrap_or("");
+pub(crate) fn quality_rank_tag(tag: Option<&str>) -> u8 {
+    let tag = tag.unwrap_or("");
     let lower = tag.to_ascii_lowercase();
-    if tag.contains("超高清") || lower.contains("uhd") {
+    if tag.contains("超高清")
+        || tag.contains("4K")
+        || tag.contains("4k")
+        || lower.contains("uhd")
+        || lower.contains("4k")
+        || lower.contains("hdr")
+        || lower.contains("超高清")
+    {
         3
     } else if tag.contains("高清") || lower.contains("hd") {
         2
@@ -775,6 +783,10 @@ fn source_quality_rank(src: &OutSource) -> u8 {
     } else {
         0
     }
+}
+
+fn source_quality_rank(src: &OutSource) -> u8 {
+    quality_rank_tag(src.tag.as_deref())
 }
 
 /// Merge a parameter-only catch-up segment (`?playseek=…`, `&starttime=…`, or a
@@ -959,6 +971,152 @@ fn disabled(key: &str) -> Response {
 }
 
 /// Build the M3U body (full with EPG-hint header, or minimal with `?simple=1`).
+/// Symbolic URL for one source record (`/play/<channelKey>[/<sourceKey>]`).
+///
+/// A single-source channel omits the source segment (the channel-only form
+/// resolves to its quality-first default). HLS manifests keep their basename as
+/// a sub-path so relative segment references resolve back under the key prefix.
+fn keyed_url_for_source(
+    base: &str,
+    channel_key: &str,
+    src: &PlaybackSource,
+    single_source: bool,
+) -> Option<String> {
+    let path = match src.kind {
+        SourceKind::Multicast | SourceKind::Rtsp => {
+            if single_source {
+                format!("/play/{}", channel_key)
+            } else {
+                format!("/play/{}/{}", channel_key, src.source_key)
+            }
+        }
+        SourceKind::Http => {
+            let prefix = if single_source {
+                format!("/play/{}", channel_key)
+            } else {
+                format!("/play/{}/{}", channel_key, src.source_key)
+            };
+            // Always keep the source's basename as a sub-path: an HLS playlist
+            // (detected by suffix or upstream Content-Type) resolves its
+            // relative segment references against this URL, and they must stay
+            // under `/play/<channel>/<source>/` (mapped back onto the source
+            // directory by the keyed handler).
+            let name = src.path.rsplit('/').next().unwrap_or("");
+            if name.is_empty() {
+                prefix
+            } else {
+                format!("{}/{}", prefix, name)
+            }
+        }
+        _ => return None,
+    };
+    Some(abs_url(base, &path))
+}
+
+/// Channel-level catch-up tuple for the keyed export.
+///
+/// Same selection rules as the legacy [`channel_catchup`] (best proxied unicast
+/// source, quality-first, `catchup_supported=false` suppresses, fallback may
+/// synthesize), but the template is a short absolute `/play` URL carrying only
+/// the dynamic seek params; operator credentials/query stay server-side.
+fn keyed_channel_catchup(
+    c: &OutChannel,
+    base: &str,
+    snapshot: &CatalogSnapshot,
+    channel_key: &str,
+    cfg: &CatchupCfg<'_>,
+) -> Option<(String, String, Option<u32>)> {
+    let mut best: Option<(u8, (String, String, Option<u32>))> = None;
+    for src in &c.sources {
+        if !engine_proxies_source(&src.url) || src.catchup_supported == Some(false) {
+            continue;
+        }
+        let Some(rec) = snapshot.source_for_url(c.number as u32, &src.url) else {
+            continue;
+        };
+        let dynamic = if let Some(r) = &rec.replay {
+            Some(r.dynamic_template.clone())
+        } else if src
+            .catchup_source
+            .as_deref()
+            .map(str::trim)
+            .filter(|t| !t.is_empty())
+            .is_none()
+            && cfg.fallback
+        {
+            Some(
+                synth_catchup_segment(cfg)
+                    .trim_start_matches('?')
+                    .trim_start_matches('&')
+                    .to_string(),
+            )
+        } else {
+            None
+        };
+        let Some(dynamic) = dynamic.filter(|d| !d.trim().is_empty()) else {
+            continue;
+        };
+        let template = abs_url(
+            base,
+            &format!("/play/{}/{}?{}", channel_key, rec.source_key, dynamic),
+        );
+        let rank = source_quality_rank(src);
+        if best.as_ref().map(|(r, _)| rank > *r).unwrap_or(true) {
+            best = Some((rank, ("default".to_string(), template, src.catchup_days)));
+        }
+    }
+    best.map(|(_, tuple)| tuple)
+}
+
+/// Order the channel's exported sources quality-first for the keyed style.
+/// Ties keep the existing exported order (active-first / stored order).
+fn keyed_ordered_sources<'a>(
+    c: &'a OutChannel,
+    snapshot: &CatalogSnapshot,
+) -> Vec<(usize, &'a OutSource, Option<Arc<PlaybackSource>>)> {
+    let mut rows: Vec<(usize, &OutSource, Option<Arc<PlaybackSource>>)> = c
+        .sources
+        .iter()
+        .enumerate()
+        .map(|(i, src)| {
+            let rec = snapshot.source_for_url(c.number as u32, &src.url);
+            (i, src, rec)
+        })
+        .collect();
+    rows.sort_by(|(ia, a, ra), (ib, b, rb)| {
+        let qa = ra
+            .as_ref()
+            .map(|r| r.quality_rank)
+            .unwrap_or_else(|| source_quality_rank(a));
+        let qb = rb
+            .as_ref()
+            .map(|r| r.quality_rank)
+            .unwrap_or_else(|| source_quality_rank(b));
+        let roa = ra.as_ref().map(|r| r.role_rank).unwrap_or(2);
+        let rob = rb.as_ref().map(|r| r.role_rank).unwrap_or(2);
+        qb.cmp(&qa)
+            .then_with(|| roa.cmp(&rob))
+            .then_with(|| ia.cmp(ib))
+    });
+    rows
+}
+
+/// Resolve the export style for this request: `?style=legacy|play` when the
+/// symbolic feature is on, else the configured default (`legacy` when off).
+fn resolved_export_style(state: &AppState, query: &HashMap<String, String>) -> &'static str {
+    if !state.settings.playback.symbolic_enabled {
+        return "legacy";
+    }
+    if let Some(s) = query.get("style") {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "play" => return "play",
+            "legacy" => return "legacy",
+            _ => {}
+        }
+    }
+    state.settings.playback.effective_export_style()
+}
+
 async fn build_m3u(
     state: &AppState,
     headers: &HeaderMap,
@@ -976,10 +1134,37 @@ async fn build_m3u(
         .filter(|s| !s.is_empty());
     let channels = load_channels(state, region.as_deref()).await;
     let catchup_cfg = CatchupCfg::from_settings(&state.settings.timeshift);
+    let keyed = resolved_export_style(state, query) == "play";
+    let snapshot = state.playback_catalog.snapshot();
 
     if simple {
         let mut out = String::from("#EXTM3U\n");
         for c in &channels {
+            if keyed {
+                if let Some(ch_key) = snapshot.by_channel_id.get(&(c.number as u32)).cloned() {
+                    let ordered = keyed_ordered_sources(c, &snapshot);
+                    let emitted: Vec<_> = ordered
+                        .into_iter()
+                        .filter(|(_, _, rec)| {
+                            !(matches!(rec.as_ref().map(|r| r.kind), Some(SourceKind::HttpsDirect))
+                                && !state.settings.playback.include_https)
+                        })
+                        .collect();
+                    let single = emitted.len() == 1;
+                    for (pos, (_, src, rec)) in emitted.iter().enumerate() {
+                        let Some(r) = rec else { continue };
+                        let Some(url) = keyed_url_for_source(&base, &ch_key, r, single) else {
+                            continue;
+                        };
+                        out.push_str(&format!(
+                            "#EXTINF:-1,{}\n{}\n",
+                            entry_name(&c.name, indexed, pos),
+                            url_with_tag(&url, src.tag.as_deref())
+                        ));
+                    }
+                    continue;
+                }
+            }
             for (i, src) in c.sources.iter().enumerate() {
                 out.push_str(&format!(
                     "#EXTINF:-1,{}\n{}\n",
@@ -997,11 +1182,47 @@ async fn build_m3u(
         epg_hint, epg_hint
     );
     for c in &channels {
-        // Catch-up travels with the channel, not the individual source: the best
-        // unicast source feeds the replay URL of every entry (multicast entries
-        // included), so a player that keeps the first entry of a channel still
-        // sees replay. A parameter-only template becomes an absolute archive URL
-        // on multicast entries — see `ChannelReplay::for_entry`.
+        if keyed {
+            if let Some(ch_key) = snapshot.by_channel_id.get(&(c.number as u32)).cloned() {
+                let ordered = keyed_ordered_sources(c, &snapshot);
+                let emitted: Vec<_> = ordered
+                    .into_iter()
+                    .filter(|(_, _, rec)| {
+                        !(matches!(rec.as_ref().map(|r| r.kind), Some(SourceKind::HttpsDirect))
+                            && !state.settings.playback.include_https)
+                    })
+                    .collect();
+                let single = emitted.len() == 1;
+                let replay = keyed_channel_catchup(c, &base, &snapshot, &ch_key, &catchup_cfg);
+                for (pos, (_, src, rec)) in emitted.iter().enumerate() {
+                    let Some(r) = rec else { continue };
+                    let Some(url) = keyed_url_for_source(&base, &ch_key, r, single) else {
+                        continue;
+                    };
+                    let (catchup, catchup_source, catchup_days) = match &replay {
+                        Some((mode, template, days)) => {
+                            (Some(mode.clone()), Some(template.clone()), *days)
+                        }
+                        None => (None, None, None),
+                    };
+                    let entry = M3uEntry {
+                        name: entry_name(&c.name, indexed, pos),
+                        url: url_with_tag(&url, src.tag.as_deref()),
+                        logo: c.logo.as_deref().map(|l| abs_url(&base, l)),
+                        group: c.group.clone(),
+                        tvg_id: Some(c.tvg.clone().unwrap_or_else(|| c.number.to_string())),
+                        catchup,
+                        catchup_source,
+                        catchup_days,
+                    };
+                    out.push_str(&entry.to_extinf());
+                    out.push('\n');
+                }
+                continue;
+            }
+        }
+        // Legacy (and fallback for a channel missing from the catalog): the
+        // pre-existing behaviour, byte-identical.
         let channel_replay = channel_catchup(c, &base, &catchup_cfg);
         for (i, src) in c.sources.iter().enumerate() {
             let entry = m3u_entry_for_source(c, src, i, indexed, &base, channel_replay.as_ref());
@@ -1047,10 +1268,74 @@ pub async fn export_json(
         .filter(|s| !s.is_empty());
     let channels = load_channels(&state, region.as_deref()).await;
     let catchup_cfg = CatchupCfg::from_settings(&state.settings.timeshift);
+    let keyed = resolved_export_style(&state, &query) == "play";
+    let snapshot = state.playback_catalog.snapshot();
     let mut out = Vec::with_capacity(channels.len());
     for c in &channels {
         let mut m = serde_json::Map::new();
         m.insert("name".into(), Value::String(c.name.clone()));
+        if keyed {
+            if let Some(ch_key) = snapshot.by_channel_id.get(&(c.number as u32)).cloned() {
+                let ordered = keyed_ordered_sources(c, &snapshot);
+                let emitted: Vec<_> = ordered
+                    .into_iter()
+                    .filter(|(_, _, rec)| {
+                        !(matches!(rec.as_ref().map(|r| r.kind), Some(SourceKind::HttpsDirect))
+                            && !state.settings.playback.include_https)
+                    })
+                    .filter_map(|(_, src, rec)| rec.map(|r| (src, r)))
+                    .collect();
+                let single = emitted.len() == 1;
+                let mut mapped: Vec<String> = Vec::new();
+                let mut details: Vec<Value> = Vec::new();
+                for (src, rec) in &emitted {
+                    let Some(url) = keyed_url_for_source(&base, &ch_key, rec, single) else {
+                        continue;
+                    };
+                    let full = url_with_tag(&url, src.tag.as_deref());
+                    mapped.push(url.clone());
+                    details.push(serde_json::json!({
+                        "key": rec.source_key,
+                        "kind": rec.kind.as_str(),
+                        "url": full,
+                    }));
+                }
+                m.insert(
+                    "url".into(),
+                    Value::String(mapped.first().cloned().unwrap_or_default()),
+                );
+                m.insert(
+                    "sources".into(),
+                    Value::Array(mapped.into_iter().map(Value::String).collect()),
+                );
+                m.insert("key".into(), Value::String(ch_key.clone()));
+                m.insert("sources_detail".into(), Value::Array(details));
+                if let Some((mode, template, days)) =
+                    keyed_channel_catchup(c, &base, &snapshot, &ch_key, &catchup_cfg)
+                {
+                    m.insert("catchup".into(), Value::String(mode));
+                    m.insert("catchup_source".into(), Value::String(template));
+                    if let Some(d) = days {
+                        m.insert(
+                            "catchup_days".into(),
+                            Value::Number(serde_json::Number::from(d)),
+                        );
+                    }
+                }
+                if let Some(l) = &c.logo {
+                    m.insert("logo".into(), Value::String(abs_url(&base, l)));
+                }
+                if let Some(g) = &c.group {
+                    m.insert("group".into(), Value::String(g.clone()));
+                }
+                m.insert(
+                    "tvg".into(),
+                    Value::String(c.tvg.clone().unwrap_or_else(|| c.number.to_string())),
+                );
+                out.push(Value::Object(m));
+                continue;
+            }
+        }
         let mapped: Vec<String> = c
             .sources
             .iter()
@@ -2039,6 +2324,7 @@ mod tests {
                 Arc::new(omni_core_network::SourcePolicy::new()),
                 crate::log_filter::DynLevelFilter::new("error"),
                 String::new(),
+                omni_core_network::PlaybackLookup::new(),
             )
             .await,
         );
@@ -2125,6 +2411,190 @@ mod tests {
         assert_eq!(all.iter().map(|c| c.sources.len()).sum::<usize>(), 4);
 
         state.db.close().await;
+        let _ = std::fs::remove_file(path);
+    }
+    /// Keyed export: quality-first order (UHD first), single-source channels
+    /// omit the source segment, HLS keeps a basename sub-path, catch-up
+    /// templates are short `/play` URLs with no operator address/credentials,
+    /// and the legacy style stays byte-identical.
+    #[tokio::test]
+    async fn keyed_export_builds_short_stable_urls_and_keeps_legacy_untouched() {
+        use super::{build_m3u, keyed_channel_catchup, load_channels};
+        use crate::state::AppState;
+        use axum::http::HeaderMap;
+        use omni_core_logic::settings::Settings;
+        use omni_core_network::{ChannelCfg, ChannelRegistry, PlaybackLookup, SourcePolicy};
+        use std::sync::Arc;
+
+        let path = std::env::temp_dir().join(format!(
+            "omni-keyed-export-{}-{}.db",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let cfg = omni_core_logic::database::DatabaseConfig::sqlite(path.to_str().unwrap());
+        let pool = omni_core_logic::database::create_pool(&cfg).await.unwrap();
+        omni_core_logic::database::run_migrations(&pool)
+            .await
+            .unwrap();
+
+        let sources1 = serde_json::json!([
+            {
+                "id": 1,
+                "name": "组播-HD-50fps",
+                "url": "rtp://239.77.0.86:5146?fcc=183.59.168.166:8027",
+                "priority": 1,
+                "role": "official",
+                "extra": {"tag": "组播-HD-50fps"}
+            },
+            {
+                "id": 2,
+                "name": "单播-超高清-50fps",
+                "url": "http://10.0.0.5:8080/hls/index.m3u8?accountinfo=SECRET123",
+                "priority": 2,
+                "role": "official",
+                "catchup": "default",
+                "catchup_source": "http://10.0.0.5:8080/hls/index.m3u8?accountinfo=SECRET123&playseek=${(b)yyyyMMddHHmmss}-${(e)yyyyMMddHHmmss}",
+                "catchup_days": 7,
+                "extra": {"tag": "单播-超高清-50fps"}
+            }
+        ])
+        .to_string();
+        sqlx::query(
+            "INSERT INTO logical_channels (channel_id, name, number, epg_channel_id, sources, active_source)
+             VALUES ('c1', 'CCTV-1综合', 1, 'CCTV1', ?, 0)",
+        )
+        .bind(&sources1)
+        .execute(&pool)
+        .await
+        .unwrap();
+        let sources2 = serde_json::json!([
+            {
+                "id": 1,
+                "name": "组播-HD-50fps",
+                "url": "rtp://239.77.0.90:5146",
+                "priority": 1,
+                "role": "official",
+                "extra": {"tag": "组播-HD-50fps"}
+            }
+        ])
+        .to_string();
+        sqlx::query(
+            "INSERT INTO logical_channels (channel_id, name, number, epg_channel_id, sources, active_source)
+             VALUES ('c2', '广东卫视', 2, 'GDTV', ?, 0)",
+        )
+        .bind(&sources2)
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        let mut settings = Settings::default();
+        settings.playback.symbolic_enabled = true;
+        settings.playback.export_style = "play".to_string();
+        let lookup = PlaybackLookup::new();
+        let state = Arc::new(
+            AppState::new(
+                pool.clone(),
+                Arc::new(settings),
+                "127.0.0.1:0".into(),
+                Arc::new(ChannelRegistry::new(ChannelCfg::new(None, 0, 0, 0))),
+                Arc::new(SourcePolicy::new()),
+                crate::log_filter::DynLevelFilter::new("error"),
+                String::new(),
+                lookup,
+            )
+            .await,
+        );
+        let snap = state.playback_catalog.snapshot();
+        let ch_key = snap.by_channel_id.get(&1).cloned().expect("channel key");
+        assert_eq!(ch_key, "CCTV1");
+        let routes = snap.channels.get(&ch_key).expect("routes");
+        assert_eq!(routes.source_keys.len(), 2);
+        let default = routes.default_source.clone().unwrap();
+        let def_src = snap
+            .sources
+            .get(&(ch_key.clone(), default.clone()))
+            .expect("default source");
+        assert_eq!(
+            def_src.kind,
+            crate::playback_catalog::SourceKind::Http,
+            "UHD first"
+        );
+
+        let mut q = std::collections::HashMap::new();
+        q.insert("style".to_string(), "play".to_string());
+        q.insert("base".to_string(), "http://engine".to_string());
+        let m3u = build_m3u(&state, &HeaderMap::new(), &q).await;
+        assert!(!m3u.contains("SECRET123"), "credential leaked: {m3u}");
+        assert!(!m3u.contains("10.0.0.5"), "operator host leaked: {m3u}");
+        assert!(!m3u.contains("183.59.168.166"), "fcc leaked: {m3u}");
+        // HLS entry first with basename sub-path, multicast second, both under
+        // the channel/source keys; single-source channel omits its source key.
+        let lines: Vec<&str> = m3u.lines().filter(|l| l.starts_with("http")).collect();
+        assert_eq!(lines.len(), 3, "{m3u}");
+        let http_src_key = def_src.source_key.as_str();
+        assert_eq!(
+            lines[0],
+            format!(
+                "http://engine/play/CCTV1/{}/index.m3u8$单播-超高清-50fps",
+                http_src_key
+            )
+        );
+        assert!(lines[1].starts_with("http://engine/play/CCTV1/s"));
+        assert!(lines[1].ends_with("$组播-HD-50fps"));
+        assert_eq!(
+            lines[2], "http://engine/play/GDTV$组播-HD-50fps",
+            "single-source channel omits the source key"
+        );
+        assert!(m3u.contains(&format!(
+            "catchup-source=\"http://engine/play/CCTV1/{}?playseek=${{(b)yyyyMMddHHmmss}}-${{(e)yyyyMMddHHmmss}}\"",
+            http_src_key
+        )), "{m3u}");
+        assert!(m3u.contains("catchup-days=\"7\""), "{m3u}");
+
+        // Legacy style stays unchanged (raw operator-derived paths).
+        let mut ql = std::collections::HashMap::new();
+        ql.insert("style".to_string(), "legacy".to_string());
+        ql.insert("base".to_string(), "http://engine".to_string());
+        let legacy = build_m3u(&state, &HeaderMap::new(), &ql).await;
+        assert!(legacy
+            .contains("http://engine/http/10.0.0.5:8080/hls/index.m3u8?accountinfo=SECRET123"));
+        assert!(legacy.contains("http://engine/rtp/239.77.0.86:5146?fcc=183.59.168.166:8027"));
+
+        // Rebuild after accountinfo rotation: keys stay the same; source list
+        // order in DB flips but quality order/default stays the same.
+        let rotated = sources1.replace("SECRET123", "ROTATED456");
+        sqlx::query("UPDATE logical_channels SET sources = ? WHERE number = 1")
+            .bind(&rotated)
+            .execute(&pool)
+            .await
+            .unwrap();
+        state.reload_channels().await;
+        state.refresh_playback_catalog().await;
+        let snap2 = state.playback_catalog.snapshot();
+        let routes2 = snap2.channels.get(&ch_key).expect("routes after refresh");
+        assert_eq!(
+            routes2.source_keys, routes.source_keys,
+            "source keys stable"
+        );
+        assert_eq!(
+            snap2.by_channel_id.get(&1).map(String::as_str),
+            Some("CCTV1")
+        );
+        let default2 = routes2.default_source.clone().unwrap();
+        let def2 = snap2.sources.get(&(ch_key.clone(), default2)).unwrap();
+        assert_eq!(def2.fixed_query, "accountinfo=ROTATED456");
+        assert!(keyed_channel_catchup(
+            &load_channels(&state, None).await[0],
+            "http://engine",
+            &snap2,
+            &ch_key,
+            &CatchupCfg::off(),
+        )
+        .is_some());
+        pool.close().await;
         let _ = std::fs::remove_file(path);
     }
 }

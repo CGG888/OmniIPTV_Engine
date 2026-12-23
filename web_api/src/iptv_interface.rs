@@ -1618,7 +1618,7 @@ fn fill_sample_window(tpl: &str) -> String {
 }
 
 /// Is this query parameter name likely to carry a credential?
-fn is_sensitive_query_key(key: &str) -> bool {
+pub(crate) fn is_sensitive_query_key(key: &str) -> bool {
     let k = key.trim().to_ascii_lowercase();
     SENSITIVE_QUERY_NEEDLES
         .iter()
@@ -2716,10 +2716,13 @@ pub async fn create(
         return ApiResponse::<Value>::error_with_status(StatusCode::BAD_REQUEST, e).into_response();
     }
     match insert_interface(&state.db, &draft).await {
-        Ok(id) => match interface_api_json(&state.db, id).await {
-            Ok(item) => ApiResponse::success(item).into_response(),
-            Err(e) => ApiResponse::<Value>::error(e).into_response(),
-        },
+        Ok(id) => {
+            state.refresh_playback_catalog().await;
+            match interface_api_json(&state.db, id).await {
+                Ok(item) => ApiResponse::success(item).into_response(),
+                Err(e) => ApiResponse::<Value>::error(e).into_response(),
+            }
+        }
         Err(e) => ApiResponse::<Value>::error(e).into_response(),
     }
 }
@@ -2889,6 +2892,7 @@ pub async fn update(
             .into_response();
         }
     }
+    state.refresh_playback_catalog().await;
     match interface_api_json(&state.db, id).await {
         Ok(item) => ApiResponse::success(item).into_response(),
         Err(e) => ApiResponse::<Value>::error(e).into_response(),
@@ -2928,6 +2932,7 @@ pub async fn delete(State(state): State<Arc<AppState>>, Path(id): Path<i64>) -> 
                 ))
                 .into_response();
             }
+            state.refresh_playback_catalog().await;
             ApiResponse::success(json!({"deleted": id})).into_response()
         }
         Err(e) => ApiResponse::<Value>::error(e.to_string()).into_response(),
@@ -3702,6 +3707,7 @@ mod tests {
                 Arc::new(omni_core_network::SourcePolicy::new()),
                 crate::log_filter::DynLevelFilter::new("error"),
                 String::new(),
+                omni_core_network::PlaybackLookup::new(),
             )
             .await,
         );

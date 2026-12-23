@@ -1598,42 +1598,414 @@ const RTSP_MAX_REDIRECTS: usize = 3;
 /// Media: interleaved payloads are stripped of their RTP header with the same
 /// helper the multicast path uses (`omni_core_network::strip_rtp_payload`) and
 /// forwarded as `video/mp2t`.
+/// `GET /play/<channelKey>[/<sourceKey>][/<subpath>]` — symbolic playback entry.
+///
+/// The front server already handled multicast targets (IGMP + splice) before
+/// tunneling; unicast targets arrive here. This handler resolves the key from
+/// the immutable catalog, merges the operator's fixed query (credentials stay
+/// server-side), and reuses the normal HTTP/RTSP proxy internals.
+pub async fn play_entry(
+    State(state): State<Arc<AppState>>,
+    ConnectInfo(conn_peer): ConnectInfo<SocketAddr>,
+    Path(addr): Path<String>,
+    RawQuery(raw_query): RawQuery,
+    headers: HeaderMap,
+) -> Result<axum::response::Response, ApiResponse<Value>> {
+    use crate::playback_catalog::{merge_keyed_query, PlaybackSource, SourceKind};
+    use crate::upstream::RewriteBase;
+
+    if !state.settings.playback.symbolic_enabled {
+        return Err(ApiResponse::<Value>::error_with_status(
+            StatusCode::NOT_FOUND,
+            "symbolic playback is disabled",
+        ));
+    }
+    let raw_addr = strip_quality_suffix(&addr).to_string();
+    let segments: Vec<&str> = raw_addr.split('/').collect();
+    let channel_key = segments.first().copied().unwrap_or("");
+    if channel_key.is_empty()
+        || channel_key.len() > 64
+        || !channel_key
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-'))
+    {
+        return Err(ApiResponse::<Value>::error_with_status(
+            StatusCode::BAD_REQUEST,
+            "invalid channel key",
+        ));
+    }
+    let (source_key, subpath) = match segments.as_slice() {
+        [_] => (None, None),
+        [_, s, rest @ ..] if !s.is_empty() => {
+            let raw_sub = if rest.is_empty() {
+                None
+            } else {
+                Some(rest.join("/"))
+            };
+            (Some(*s), raw_sub)
+        }
+        _ => {
+            return Err(ApiResponse::<Value>::error_with_status(
+                StatusCode::BAD_REQUEST,
+                "invalid playback key path",
+            ))
+        }
+    };
+    if let Some(sk) = source_key {
+        if sk.len() > 80
+            || !sk
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-'))
+        {
+            return Err(ApiResponse::<Value>::error_with_status(
+                StatusCode::BAD_REQUEST,
+                "invalid source key",
+            ));
+        }
+    }
+    if let Some(sub) = &subpath {
+        if sub.is_empty()
+            || sub.len() > 1024
+            || sub.contains('\\')
+            || sub.chars().any(|c| c.is_control())
+            || sub.split('/').any(|seg| seg == ".." || seg == ".")
+        {
+            return Err(ApiResponse::<Value>::error_with_status(
+                StatusCode::BAD_REQUEST,
+                "invalid sub-path",
+            ));
+        }
+    }
+
+    let snapshot = state.playback_catalog.snapshot();
+    let source: Arc<PlaybackSource> =
+        snapshot.resolve(channel_key, source_key).ok_or_else(|| {
+            ApiResponse::<Value>::error_with_status(StatusCode::NOT_FOUND, "unknown playback key")
+        })?;
+
+    let client_query = raw_query
+        .as_deref()
+        .map(strip_quality_suffix)
+        .map(|q| q.trim_start_matches('?').to_string())
+        .unwrap_or_default();
+    let profile = source.effective_profile(&state.settings);
+    let seek_cfg = profile.as_config(state.settings.timeshift.enabled);
+
+    match source.kind {
+        SourceKind::Http => {
+            let target = effective_target_for(&source, &client_query, &seek_cfg);
+            let upstream_path = match &subpath {
+                Some(sub) => keyed_subpath_to_upstream(sub, &target.path),
+                None => target.path.clone(),
+            };
+            let merged = if subpath.is_some() {
+                crate::playback_catalog::merge_keyed_query_for_subpath(
+                    &target.fixed_query,
+                    Some(&client_query),
+                    &seek_cfg,
+                )
+            } else {
+                merge_keyed_query(&target.fixed_query, Some(&client_query), &seek_cfg)
+            };
+            let base_dir = dirname_upstream(&target.path);
+            let prefix = format!("/play/{}/{}", source.channel_key, source.source_key);
+            let rewrite_base = RewriteBase::Keyed {
+                prefix,
+                authority: format!("{}:{}", target.host, target.port),
+                base_dir,
+                playlist_path: upstream_path.clone(),
+                replay: target.replay,
+            };
+            let pre = KeyedUnicastPre {
+                host: target.host,
+                port: target.port,
+                path: upstream_path,
+                profile,
+                binding: Some((source.channel_id, source.source_index as u32)),
+                rewrite_base: Some(rewrite_base),
+            };
+            http_proxy_inner(state, None, Some(merged), headers, Some(pre)).await
+        }
+        SourceKind::Rtsp => {
+            if subpath.is_some() {
+                return Err(ApiResponse::<Value>::error_with_status(
+                    StatusCode::NOT_FOUND,
+                    "RTSP sources have no sub-paths",
+                ));
+            }
+            let target = effective_target_for(&source, &client_query, &seek_cfg);
+            let merged = merge_keyed_query(&target.fixed_query, Some(&client_query), &seek_cfg);
+            let pre = KeyedUnicastPre {
+                host: target.host,
+                port: target.port,
+                path: target.path.trim_start_matches('/').to_string(),
+                profile,
+                binding: Some((source.channel_id, source.source_index as u32)),
+                rewrite_base: None,
+            };
+            rtsp_proxy_inner(state, None, Some(merged), headers, Some(pre)).await
+        }
+        SourceKind::Multicast => {
+            keyed_multicast_response(
+                &state,
+                &headers,
+                conn_peer,
+                &source,
+                &client_query,
+                &seek_cfg,
+            )
+            .await
+        }
+        SourceKind::HttpsDirect => Err(ApiResponse::<Value>::error_with_status(
+            StatusCode::NOT_FOUND,
+            "source is direct-only (no TLS proxy)",
+        )),
+        SourceKind::Unsupported => Err(ApiResponse::<Value>::error_with_status(
+            StatusCode::BAD_REQUEST,
+            "unsupported source scheme",
+        )),
+    }
+}
+
+/// Force the replay base when a rewritten HLS child URI carries `__r=1`.
+fn effective_target_for(
+    source: &crate::playback_catalog::PlaybackSource,
+    client_query: &str,
+    cfg: &seek::SeekConfig<'_>,
+) -> crate::playback_catalog::EffectiveTarget {
+    let force_replay = client_query.split('&').any(|p| {
+        let (k, v) = p.split_once('=').unwrap_or((p, ""));
+        k.trim() == "__r" && v.trim() == "1"
+    });
+    if force_replay {
+        if let Some(r) = &source.replay {
+            return crate::playback_catalog::EffectiveTarget {
+                scheme: r.scheme.clone(),
+                host: r.host.clone(),
+                port: r.port,
+                path: r.path.clone(),
+                fixed_query: r.fixed_query.clone(),
+                replay: true,
+            };
+        }
+    }
+    crate::playback_catalog::keyed_target(source, Some(client_query), cfg)
+}
+
+fn dirname_upstream(path: &str) -> String {
+    match path.rfind('/') {
+        Some(0) => "/".to_string(),
+        Some(i) => path[..i].to_string(),
+        None => "/".to_string(),
+    }
+}
+
+/// Map a keyed sub-path back onto the operator path.
+///
+/// Normal sub-paths are relative to the effective source directory (so an HLS
+/// playlist exported as `/play/<ch>/<src>/index.m3u8` maps its sibling
+/// `seg1.ts` correctly). The reserved `_a/` prefix carries an absolute
+/// operator path for children outside that directory.
+fn keyed_subpath_to_upstream(sub: &str, target_path: &str) -> String {
+    if let Some(abs) = sub.strip_prefix("_a/") {
+        return format!("/{}", abs);
+    }
+    let dir = dirname_upstream(target_path);
+    let base = if dir == "/" { String::new() } else { dir };
+    let joined = format!("{}/{}", base, sub);
+    let mut parts: Vec<&str> = Vec::new();
+    for seg in joined.split('/') {
+        match seg {
+            "" | "." => {}
+            ".." => {
+                parts.pop();
+            }
+            s => parts.push(s),
+        }
+    }
+    format!("/{}", parts.join("/"))
+}
+
+async fn keyed_multicast_response(
+    state: &Arc<AppState>,
+    headers: &HeaderMap,
+    conn_peer: SocketAddr,
+    source: &crate::playback_catalog::PlaybackSource,
+    client_query: &str,
+    cfg: &seek::SeekConfig<'_>,
+) -> Result<axum::response::Response, ApiResponse<Value>> {
+    // Keyed multicast normally stays in the front server (zero-copy splice).
+    // This path only runs when a request reaches axum directly; keep the same
+    // rules: non-empty replay window → 409, FCC injected server-side.
+    let mut query_parts: Vec<String> = Vec::new();
+    for pair in client_query.split('&') {
+        if pair.is_empty() {
+            continue;
+        }
+        let (k, v) = pair.split_once('=').unwrap_or((pair, ""));
+        if v.trim().is_empty() {
+            if k.eq_ignore_ascii_case("fcc") {
+                continue;
+            }
+            query_parts.push(pair.to_string());
+            continue;
+        }
+        if seek::is_seek_param_name(k, cfg) {
+            let body = format!(
+                "multicast source has no catch-up window: `{}` cannot be served on /play/. Use the channel's unicast catch-up URL (catchup-source) instead.\n",
+                k.trim()
+            );
+            return Ok(axum::response::Response::builder()
+                .status(StatusCode::CONFLICT)
+                .header("Content-Type", "text/plain; charset=utf-8")
+                .header("Cache-Control", "no-store")
+                .body(axum::body::Body::from(body))
+                .unwrap());
+        }
+        if k.eq_ignore_ascii_case("fcc") || k.trim() == "__r" {
+            continue;
+        }
+        query_parts.push(pair.to_string());
+    }
+    if let Some(fcc) = source
+        .fcc
+        .as_deref()
+        .map(str::trim)
+        .filter(|f| !f.is_empty())
+    {
+        query_parts.push(format!("fcc={}", fcc));
+    }
+    let ip: Ipv4Addr = source.host.parse().map_err(|_| {
+        ApiResponse::<Value>::error_with_status(StatusCode::BAD_REQUEST, "invalid multicast source")
+    })?;
+    let addr = SourceAddr::new(ip, source.port);
+    if let Some(resp) = multicast_admission_response(&state.source_policy, addr) {
+        return Ok(resp);
+    }
+    let peer = request_peer(headers, conn_peer);
+    let _ = query_parts; // join-time FCC injection happens in the front path
+    let body = registry_multicast_body(state.clone(), addr, peer).await?;
+    Ok(axum::response::Response::builder()
+        .status(StatusCode::OK)
+        .header("Content-Type", "video/mp2t")
+        .header("Cache-Control", "no-cache")
+        .body(body)
+        .unwrap())
+}
+
+/// Mask credential query values before a URL/query is written to the log.
+/// Sensitive-key matching reuses the same list as the preview masking (P1-3).
+fn redact_query_for_log(query: &str) -> String {
+    let (lead, rest) = match query.strip_prefix('?') {
+        Some(r) => ("?", r),
+        None => ("", query),
+    };
+    if rest.is_empty() {
+        return query.to_string();
+    }
+    let parts: Vec<String> = rest
+        .split('&')
+        .map(|p| {
+            if p.is_empty() {
+                return String::new();
+            }
+            let (k, v) = p.split_once('=').unwrap_or((p, ""));
+            if crate::iptv_interface::is_sensitive_query_key(k) && !v.is_empty() {
+                format!("{}=***", k)
+            } else {
+                p.to_string()
+            }
+        })
+        .collect();
+    format!("{}{}", lead, parts.join("&"))
+}
+
+fn redact_url_for_log(url: &str) -> String {
+    match url.split_once('?') {
+        Some((base, q)) => format!(
+            "{}?{}",
+            base,
+            redact_query_for_log(q).trim_start_matches('?')
+        ),
+        None => url.to_string(),
+    }
+}
+
+/// Pre-resolved target for a symbolic (`/play/<key>`) request. When present
+/// the proxy skips operator-address parsing, channel-library lookup and the
+/// per-request interface query (the catalog already knows all of it).
+struct KeyedUnicastPre {
+    host: String,
+    port: u16,
+    /// HTTP: path with a leading `/`; RTSP: operator path without leading `/`.
+    path: String,
+    /// Effective seek profile (interface overlay + global), computed by caller.
+    profile: seek::SeekProfile,
+    /// `(channel_id, original source index)` for session binding/health.
+    binding: Option<(u32, u32)>,
+    /// HTTP/HLS only: keyed child-URI rewriting context.
+    rewrite_base: Option<upstream::RewriteBase>,
+}
+
 pub async fn rtsp_proxy(
     State(state): State<Arc<AppState>>,
     Path(addr): Path<String>,
     RawQuery(raw_query): RawQuery,
     headers: HeaderMap,
 ) -> Result<axum::response::Response, ApiResponse<Value>> {
-    // Parse RTSP address: "host:port[/path]". A `$quality-tag` tail from an
-    // exported playlist may sit in the path or the query; drop it first.
-    let addr = strip_quality_suffix(&addr).to_string();
-    let raw_query = raw_query
-        .as_deref()
-        .map(strip_quality_suffix)
-        .map(str::to_string);
-    let (host_port, rtsp_path) = if let Some(pos) = addr.find('/') {
-        (&addr[..pos], Some(&addr[pos + 1..]))
-    } else {
-        (addr.as_str(), None)
-    };
+    rtsp_proxy_inner(state, Some(addr), raw_query, headers, None).await
+}
 
-    let (host, port_str) = host_port.split_once(':').ok_or_else(|| {
-        ApiResponse::<Value>::error_with_status(
-            StatusCode::BAD_REQUEST,
-            "Invalid RTSP address format, use host:port[/path]",
+async fn rtsp_proxy_inner(
+    state: Arc<AppState>,
+    addr: Option<String>,
+    raw_query: Option<String>,
+    headers: HeaderMap,
+    pre: Option<KeyedUnicastPre>,
+) -> Result<axum::response::Response, ApiResponse<Value>> {
+    let (host, port, path, raw_query, seek_profile, pre_binding) = if let Some(pre) = pre {
+        (
+            pre.host,
+            pre.port,
+            pre.path.trim_start_matches('/').to_string(),
+            raw_query,
+            pre.profile,
+            pre.binding,
         )
-    })?;
-    let port: u16 = port_str.parse().map_err(|_| {
-        ApiResponse::<Value>::error_with_status(StatusCode::BAD_REQUEST, "Invalid port")
-    })?;
+    } else {
+        // Parse RTSP address: "host:port[/path]". A `$quality-tag` tail from an
+        // exported playlist may sit in the path or the query; drop it first.
+        let addr = strip_quality_suffix(addr.as_deref().unwrap_or("")).to_string();
+        let raw_query = raw_query
+            .as_deref()
+            .map(strip_quality_suffix)
+            .map(str::to_string);
+        let (host_port, rtsp_path) = if let Some(pos) = addr.find('/') {
+            (&addr[..pos], Some(&addr[pos + 1..]))
+        } else {
+            (addr.as_str(), None)
+        };
+        let (host, port_str) = host_port.split_once(':').ok_or_else(|| {
+            ApiResponse::<Value>::error_with_status(
+                StatusCode::BAD_REQUEST,
+                "Invalid RTSP address format, use host:port[/path]",
+            )
+        })?;
+        let port: u16 = port_str.parse().map_err(|_| {
+            ApiResponse::<Value>::error_with_status(StatusCode::BAD_REQUEST, "Invalid port")
+        })?;
+        let path = rtsp_path.unwrap_or("").to_string();
+        let rtsp_authority = format!("{}:{}", host, port);
+        let op_path = format!("/{}", path);
+        // P1-2: the owning IPTV interface's seek profile overrides `[timeshift]`.
+        let seek_profile = seek_profile_for_request(&state, &rtsp_authority, &op_path).await;
+        (host.to_string(), port, path, raw_query, seek_profile, None)
+    };
+    let rtsp_authority = format!("{}:{}", host, port);
+    let op_path = format!("/{}", path);
 
     // Build the upstream URL: path (may be empty) + the caller's query with the
     // catch-up time rewritten (`[timeshift]`) when one is present.
-    let path = rtsp_path.unwrap_or("");
-    let rtsp_authority = format!("{}:{}", host, port);
-    let op_path = format!("/{}", path);
-    // P1-2: the owning IPTV interface's seek profile overrides `[timeshift]`.
-    let seek_profile = seek_profile_for_request(&state, &rtsp_authority, &op_path).await;
     let seek_cfg = seek_profile.as_config(state.settings.timeshift.enabled);
     let (query, query_trace) = upstream_query(raw_query.as_deref(), &seek_cfg, &headers);
     let url = if path.is_empty() {
@@ -1642,7 +2014,12 @@ pub async fn rtsp_proxy(
         format!("rtsp://{}:{}/{}{}", host, port, path, query)
     };
 
-    tracing::info!("RTSP proxy connecting to {}:{} (url={})", host, port, url);
+    tracing::info!(
+        "RTSP proxy connecting to {}:{} (url={})",
+        host,
+        port,
+        redact_url_for_log(&url)
+    );
 
     // Unicast/回看 sessions are invisible to the multicast registry; register
     // the RTSP bridge too so /status shows it.
@@ -1676,9 +2053,14 @@ pub async fn rtsp_proxy(
     }
     // Same per-play binding as `http_proxy`: RTSP sessions record
     // `example_path` as `/host/<operator path>`, so resolve the raw operator path.
-    let mut source_target: Option<(u32, u32)> = None;
+    // Keyed requests already know their `(channel, source index)`.
+    let mut source_target: Option<(u32, u32)> = pre_binding;
     if rtsp_new {
-        if let Some((channel_id, index)) =
+        if let Some((channel_id, index)) = pre_binding {
+            state
+                .unicast_sessions
+                .note_channel(&rtsp_session, channel_id, index);
+        } else if let Some((channel_id, index)) =
             resolve_unicast_source(&state, &rtsp_authority, &op_path).await
         {
             state
@@ -2317,40 +2699,91 @@ pub async fn http_proxy(
     RawQuery(raw_query): RawQuery,
     headers: HeaderMap,
 ) -> Result<axum::response::Response, ApiResponse<Value>> {
-    // Parse HTTP address: "host:port[/path]" (port defaults to 80). A
-    // `$quality-tag` tail from an exported playlist may sit in path or query.
-    let addr = strip_quality_suffix(&addr).to_string();
-    let raw_query = raw_query
-        .as_deref()
-        .map(strip_quality_suffix)
-        .map(str::to_string);
-    let (host_port, http_path) = if let Some(pos) = addr.find('/') {
-        (&addr[..pos], Some(&addr[pos + 1..]))
-    } else {
-        (addr.as_str(), None)
-    };
+    http_proxy_inner(state, Some(addr), raw_query, headers, None).await
+}
 
-    let (host, port) = match host_port.split_once(':') {
-        Some((h, p)) => {
-            let port: u16 = p.parse().map_err(|_| {
-                ApiResponse::<Value>::error_with_status(StatusCode::BAD_REQUEST, "Invalid port")
-            })?;
-            (h, port)
-        }
-        None => (host_port, 80u16),
-    };
-
-    let path = http_path
-        .map(|p| format!("/{}", p))
-        .unwrap_or_else(|| "/".to_string());
-    // Catch-up times are re-framed/shifted here when `[timeshift]` (or the
-    // owning interface's P1-2 profile) asks for it.
-    let seek_profile = seek_profile_for_request(&state, &host_port, &path).await;
+async fn http_proxy_inner(
+    state: Arc<AppState>,
+    addr: Option<String>,
+    raw_query: Option<String>,
+    headers: HeaderMap,
+    pre: Option<KeyedUnicastPre>,
+) -> Result<axum::response::Response, ApiResponse<Value>> {
+    let (host, port, path, raw_query, seek_profile, pre_binding, rewrite_base, host_port) =
+        if let Some(pre) = pre {
+            let path = if pre.path.starts_with('/') {
+                pre.path
+            } else {
+                format!("/{}", pre.path)
+            };
+            let host_port = format!("{}:{}", pre.host, pre.port);
+            let rewrite_base = pre
+                .rewrite_base
+                .unwrap_or_else(|| upstream::RewriteBase::Legacy {
+                    authority: host_port.clone(),
+                });
+            (
+                pre.host,
+                pre.port,
+                path,
+                raw_query,
+                pre.profile,
+                pre.binding,
+                rewrite_base,
+                host_port,
+            )
+        } else {
+            // Parse HTTP address: "host:port[/path]" (port defaults to 80). A
+            // `$quality-tag` tail from an exported playlist may sit in path or query.
+            let addr = strip_quality_suffix(addr.as_deref().unwrap_or("")).to_string();
+            let raw_query = raw_query
+                .as_deref()
+                .map(strip_quality_suffix)
+                .map(str::to_string);
+            let (host_port, http_path) = if let Some(pos) = addr.find('/') {
+                (&addr[..pos], Some(&addr[pos + 1..]))
+            } else {
+                (addr.as_str(), None)
+            };
+            let (host, port) = match host_port.split_once(':') {
+                Some((h, p)) => {
+                    let port: u16 = p.parse().map_err(|_| {
+                        ApiResponse::<Value>::error_with_status(
+                            StatusCode::BAD_REQUEST,
+                            "Invalid port",
+                        )
+                    })?;
+                    (h.to_string(), port)
+                }
+                None => (host_port.to_string(), 80u16),
+            };
+            let path = http_path
+                .map(|p| format!("/{}", p))
+                .unwrap_or_else(|| "/".to_string());
+            // Catch-up times are re-framed/shifted here when `[timeshift]` (or the
+            // owning interface's P1-2 profile) asks for it.
+            let seek_profile = seek_profile_for_request(&state, host_port, &path).await;
+            let host_port = host_port.to_string();
+            let rewrite_base = upstream::RewriteBase::Legacy {
+                authority: host_port.clone(),
+            };
+            (
+                host,
+                port,
+                path,
+                raw_query,
+                seek_profile,
+                None,
+                rewrite_base,
+                host_port,
+            )
+        };
     let seek_cfg = seek_profile.as_config(state.settings.timeshift.enabled);
     let (query, query_trace) = upstream_query(raw_query.as_deref(), &seek_cfg, &headers);
     let path_query = format!("{}{}", path, query);
+    let path_query_log = format!("{}{}", path, redact_query_for_log(&query));
 
-    tracing::info!("HTTP proxy {}:{}{}", host, port, path_query);
+    tracing::info!("HTTP proxy {}:{}{}", host, port, path_query_log);
 
     // Register the play session for /status: the multicast registry cannot see
     // proxied unicast/catch-up streams, so without this the panel showed nothing
@@ -2362,7 +2795,7 @@ pub async fn http_proxy(
         .to_string();
     // 面板「断开」之后的封禁期：HLS 播放器几秒内就会重新请求播放列表/分片，
     // 只有直接回 403 才能让"断开"看起来真的停了（见 unicast_sessions::cancel）。
-    if state.unicast_sessions.is_blocked(&peer, host_port) {
+    if state.unicast_sessions.is_blocked(&peer, &host_port) {
         return Err(ApiResponse::<Value>::error_with_status(
             StatusCode::FORBIDDEN,
             "Playback was disconnected from /status; retry in a minute",
@@ -2386,9 +2819,15 @@ pub async fn http_proxy(
     // First request of this play: bind the session to its channel-library source
     // (so a zap retires the previous channel's row immediately) and remember the
     // target for the health marker written after the upstream handshake.
-    let mut target: Option<(u32, u32)> = None;
+    let mut target: Option<(u32, u32)> = pre_binding;
     if session_new {
-        if let Some((channel_id, index)) = resolve_unicast_source(&state, &host_port, &path).await {
+        if let Some((channel_id, index)) = pre_binding {
+            state
+                .unicast_sessions
+                .note_channel(&session, channel_id, index);
+        } else if let Some((channel_id, index)) =
+            resolve_unicast_source(&state, &host_port, &path).await
+        {
             state
                 .unicast_sessions
                 .note_channel(&session, channel_id, index);
@@ -2419,7 +2858,7 @@ pub async fn http_proxy(
 
     let mut origin = match tokio::time::timeout(
         CONNECT_TIMEOUT,
-        upstream::HttpOrigin::connect(host, port, http_iface.as_deref()),
+        upstream::HttpOrigin::connect(&host, port, http_iface.as_deref()),
     )
     .await
     {
@@ -2482,7 +2921,7 @@ pub async fn http_proxy(
                 "HTTP proxy request failed {}:{}{} (egress {}): {}",
                 host,
                 port,
-                path_query,
+                path_query_log,
                 egress,
                 e
             );
@@ -2503,7 +2942,7 @@ pub async fn http_proxy(
                 RESPONSE_TIMEOUT,
                 host,
                 port,
-                path_query,
+                path_query_log,
                 egress
             );
             record_source_result_later(
@@ -2538,7 +2977,7 @@ pub async fn http_proxy(
         "HTTP proxy {}:{}{} → {} ({})",
         host,
         port,
-        path_query,
+        path_query_log,
         head.status,
         content_type.as_deref().unwrap_or("-")
     );
@@ -2551,12 +2990,12 @@ pub async fn http_proxy(
     // LAN, so handing it out verbatim fails the channel.
     if (300..400).contains(&head.status) {
         if let Some(loc) = head.header("location") {
-            let rewritten = rewrite_redirect_location(loc, &host_port);
+            let rewritten = upstream::rewrite_uri_with_base(loc, &rewrite_base);
             tracing::info!(
                 "HTTP proxy {}:{} redirect {} → {}",
                 host,
                 port,
-                loc,
+                redact_url_for_log(loc),
                 rewritten
             );
             return Ok(axum::response::Response::builder()
@@ -2575,7 +3014,7 @@ pub async fn http_proxy(
                 "HTTP proxy playlist read failed {}:{}{}: {}",
                 host,
                 port,
-                path_query,
+                path_query_log,
                 e
             );
             ApiResponse::<Value>::error_with_status(
@@ -2594,7 +3033,7 @@ pub async fn http_proxy(
             raw
         };
         let text = String::from_utf8_lossy(&raw).to_string();
-        let rewritten = upstream::rewrite_manifest(&text, &host_port);
+        let rewritten = upstream::rewrite_manifest_with_base(&text, &rewrite_base);
         let bytes = Bytes::from(rewritten.into_bytes());
         // A playlist is read whole, so both directions are known here: RX = the
         // upstream body (post-dechunk payload), TX = the rewritten body the player
@@ -7358,6 +7797,7 @@ mod import_scope_tests {
                 Arc::new(omni_core_network::SourcePolicy::new()),
                 crate::log_filter::DynLevelFilter::new("error"),
                 String::new(),
+                omni_core_network::PlaybackLookup::new(),
             )
             .await,
         );
@@ -7541,6 +7981,7 @@ mod import_scope_tests {
                 Arc::new(omni_core_network::SourcePolicy::new()),
                 crate::log_filter::DynLevelFilter::new("error"),
                 String::new(),
+                omni_core_network::PlaybackLookup::new(),
             )
             .await,
         );
@@ -7986,6 +8427,7 @@ mod source_rewrite_identity_tests {
                 Arc::new(omni_core_network::SourcePolicy::new()),
                 crate::log_filter::DynLevelFilter::new("error"),
                 String::new(),
+                omni_core_network::PlaybackLookup::new(),
             )
             .await,
         );
@@ -8114,6 +8556,7 @@ mod source_rewrite_identity_tests {
                 Arc::new(omni_core_network::SourcePolicy::new()),
                 crate::log_filter::DynLevelFilter::new("error"),
                 String::new(),
+                omni_core_network::PlaybackLookup::new(),
             )
             .await,
         );
@@ -8330,6 +8773,7 @@ mod source_rewrite_identity_tests {
                 Arc::new(omni_core_network::SourcePolicy::new()),
                 crate::log_filter::DynLevelFilter::new("error"),
                 String::new(),
+                omni_core_network::PlaybackLookup::new(),
             )
             .await,
         );
@@ -8532,6 +8976,7 @@ mod source_rewrite_identity_tests {
                 Arc::new(omni_core_network::SourcePolicy::new()),
                 crate::log_filter::DynLevelFilter::new("error"),
                 String::new(),
+                omni_core_network::PlaybackLookup::new(),
             )
             .await,
         );

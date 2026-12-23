@@ -63,6 +63,10 @@ pub enum ConfigError {
     #[error("invalid bind address: {0}")]
     InvalidBindAddress(String),
 
+    /// `[playback] export_style` is not `legacy`/`play`.
+    #[error("invalid [playback] export_style: {0} (expected 'legacy' or 'play')")]
+    InvalidPlaybackExportStyle(String),
+
     /// The TOML itself is malformed.
     #[error(transparent)]
     Parse(#[from] toml::de::Error),
@@ -131,6 +135,11 @@ pub struct Settings {
     pub logging: LoggingSettings,
     #[serde(default)]
     pub snapshot: SnapshotSettings,
+    /// Symbolic playback entry (`/play/<channelKey>[/<sourceKey>]`) and keyed
+    /// playlist export. Off / legacy by default so existing lists stay
+    /// byte-identical until the feature is switched on deliberately.
+    #[serde(default)]
+    pub playback: PlaybackSettings,
 }
 
 impl Default for Settings {
@@ -147,6 +156,7 @@ impl Default for Settings {
             epg: EpgSettings::default(),
             logging: LoggingSettings::default(),
             snapshot: SnapshotSettings::default(),
+            playback: PlaybackSettings::default(),
         }
     }
 }
@@ -169,6 +179,7 @@ impl Settings {
         self.timeshift.to_timeshift_config()?;
         self.server_socket_addr()?;
         self.server.admin_token_mode()?;
+        self.playback.validate()?;
         Ok(())
     }
 
@@ -195,6 +206,76 @@ impl Settings {
             }
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok((Self::default(), false)),
             Err(e) => Err(e.into()),
+        }
+    }
+}
+
+// =========================================================================
+// [playback] — symbolic playback entry / keyed export
+// =========================================================================
+
+/// `[playback]` section.
+///
+/// `symbolic_enabled` gates the `/play/<channelKey>[/<sourceKey>]` routes and
+/// the keyed export (`?style=play`). `export_style` picks the default playlist
+/// style served by `/iptv.m3u` / `/iptv.json` (`legacy` keeps the pre-existing
+/// addresses byte-for-byte). All values have defaults so an existing config
+/// boots unchanged.
+#[derive(Debug, Clone, Deserialize, Serialize)]
+pub struct PlaybackSettings {
+    /// Enable `/play/*` symbolic playback routes and keyed export.
+    #[serde(default)]
+    pub symbolic_enabled: bool,
+    /// Default export style: `legacy` (raw operator-derived paths) or `play`
+    /// (`/play/<key>` addresses). `play` still requires `symbolic_enabled`.
+    #[serde(default = "default_export_style")]
+    pub export_style: String,
+    /// Optional keyed forms on the legacy prefixes (`/rtp/<key>`,
+    /// `/rtsp/<key>`, `/http/<key>`). Off by default: `/rtsp/<host>/…` may
+    /// legitimately start with a hostname that looks like a key.
+    #[serde(default)]
+    pub legacy_keyed_prefixes: bool,
+    /// Keep `https://` sources as direct URLs in keyed exports (the engine has
+    /// no TLS proxy, so it cannot hide them). When false, they are skipped.
+    #[serde(default = "default_true")]
+    pub include_https: bool,
+}
+
+fn default_export_style() -> String {
+    "legacy".to_string()
+}
+
+fn default_true() -> bool {
+    true
+}
+
+impl Default for PlaybackSettings {
+    fn default() -> Self {
+        Self {
+            symbolic_enabled: false,
+            export_style: default_export_style(),
+            legacy_keyed_prefixes: false,
+            include_https: true,
+        }
+    }
+}
+
+impl PlaybackSettings {
+    /// Normalised export style (`legacy` when symbolic entry is disabled).
+    pub fn effective_export_style(&self) -> &'static str {
+        if !self.symbolic_enabled {
+            return "legacy";
+        }
+        match self.export_style.trim().to_ascii_lowercase().as_str() {
+            "play" => "play",
+            _ => "legacy",
+        }
+    }
+
+    pub fn validate(&self) -> Result<(), ConfigError> {
+        match self.export_style.trim().to_ascii_lowercase().as_str() {
+            "legacy" | "play" | "" => Ok(()),
+            other => Err(ConfigError::InvalidPlaybackExportStyle(other.to_string())),
         }
     }
 }
