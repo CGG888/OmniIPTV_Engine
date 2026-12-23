@@ -72,6 +72,19 @@ pub fn is_unicast_url(url: &str) -> bool {
     u.starts_with("http://") || u.starts_with("https://") || u.starts_with("rtsp://")
 }
 
+/// Can the engine actually put itself in the path of this live URL?
+///
+/// `http://` and `rtsp://` are proxied (`/http/<host:port>/…`, `/rtsp/…`), so a
+/// catch-up window appended to them reaches the proxy and gets rewritten. An
+/// `https://` source is handed to the player **as-is** (no TLS proxy): the
+/// engine is not in the path, so it cannot rewrite the window, count the play
+/// or show it on `/status` — a catch-up badge on it would be a promise nothing
+/// fulfils (D2). Export and console badge both require this.
+pub fn engine_proxies_source(url: &str) -> bool {
+    let u = url.trim().to_ascii_lowercase();
+    u.starts_with("http://") || u.starts_with("rtsp://")
+}
+
 /// Read each entry of a stored `sources` JSON array (URL + catch-up metadata).
 fn raw_sources(sources_json: &str) -> Vec<OutSource> {
     let arr: Value = serde_json::from_str(sources_json).unwrap_or(Value::Null);
@@ -559,7 +572,7 @@ fn engine_url(raw: &str, base: &str) -> String {
 /// — the engine fetches the gateway, the gateway fetches the operator. Only a
 /// template already pointing at this engine's own authority is left alone, and
 /// `https://` passes through as it does everywhere else (no TLS proxy).
-fn engine_catchup_url(raw: &str, base: &str) -> String {
+pub(crate) fn engine_catchup_url(raw: &str, base: &str) -> String {
     let t = raw.trim();
     let lower = t.to_ascii_lowercase();
     if t.is_empty() || lower.starts_with("https://") {
@@ -587,7 +600,7 @@ fn engine_catchup_url(raw: &str, base: &str) -> String {
 /// A template that carries no host: `?playseek=…` / `&playseek=…`, or a bare
 /// `playseek=…`. Such a value is **appended to the live URL** instead of being
 /// used as a URL (SrcBox's `ArchiveUrlBuilder.IsParameterOnly` / `appendOnly`).
-fn is_parameter_only(template: &str) -> bool {
+pub(crate) fn is_parameter_only(template: &str) -> bool {
     let t = template.trim();
     t.starts_with('?') || t.starts_with('&') || !t.contains("://")
 }
@@ -665,15 +678,16 @@ pub fn synth_catchup_segment(cfg: &CatchupCfg<'_>) -> String {
 /// Would the exported playlist carry catch-up tags for this source?
 ///
 /// The single source of truth for **both** the export and the console badge:
-/// the source has to be unicast (a multicast live stream has no past window),
-/// and it needs a template — either the playlist's `catchup-source` or one
-/// synthesized by `[timeshift] catchup_fallback`.
+/// the engine has to be in the path ([`engine_proxies_source`]: `http://` /
+/// `rtsp://`; an `https://` source bypasses the engine so it never gets a
+/// badge), and it needs a template — either the playlist's `catchup-source` or
+/// one synthesized by `[timeshift] catchup_fallback`.
 pub fn source_exports_catchup(
     url: &str,
     catchup_source: Option<&str>,
     cfg: &CatchupCfg<'_>,
 ) -> bool {
-    is_unicast_url(url)
+    engine_proxies_source(url)
         && (catchup_source
             .map(|s| !s.trim().is_empty())
             .unwrap_or(false)
@@ -682,10 +696,9 @@ pub fn source_exports_catchup(
 
 /// Catch-up metadata to export for one source: `(mode, engine template, days)`.
 ///
-/// `None` when the live URL is not unicast, or when there is neither a playlist
-/// template nor (with `catchup_fallback`) a synthesized one. A multicast source
-/// therefore never gets tags, and a channel that mixes a multicast live source
-/// with a unicast archive source advertises catch-up on the unicast entry only.
+/// `None` when the live URL is not proxied by the engine (multicast has no past
+/// window; `https://` bypasses the engine), or when there is neither a playlist
+/// template nor (with `catchup_fallback`) a synthesized one.
 ///
 /// The mode word follows SrcBox (`github.com/CGG888/SrcBox`,
 /// `Services/ArchiveUrlBuilder.cs`): a parameter-only value is appended to the
@@ -698,7 +711,7 @@ pub fn catchup_out_cfg(
     base: &str,
     cfg: &CatchupCfg<'_>,
 ) -> Option<(String, String, Option<u32>)> {
-    if !is_unicast_url(&src.url) {
+    if !engine_proxies_source(&src.url) {
         return None;
     }
     let stored = src
@@ -802,11 +815,13 @@ impl ChannelReplay {
     }
 
     /// Catch-up trio for one M3U entry. A parameter-only template is kept as
-    /// `append` only when this entry's own live URL is unicast; a multicast
-    /// entry gets the absolute archive URL so the request reaches the unicast
-    /// proxy (`/http/*` or `/rtsp/*`, i.e. `seek.rs`), never `/rtp/*`.
+    /// `append` only when this entry's own live URL is proxied by the engine
+    /// ([`engine_proxies_source`]: `http://` / `rtsp://`). A multicast entry —
+    /// or an `https://` entry the engine cannot rewrite — gets the absolute
+    /// archive URL instead, so the replay request reaches `/http/*` or
+    /// `/rtsp/*` (`seek.rs`), never `/rtp/*` and never the operator directly.
     pub fn for_entry(&self, entry_url: &str) -> (String, String, Option<u32>) {
-        if is_parameter_only(&self.template) && !is_unicast_url(entry_url) {
+        if is_parameter_only(&self.template) && !engine_proxies_source(entry_url) {
             self.absolute()
         } else {
             self.plain()
@@ -815,9 +830,11 @@ impl ChannelReplay {
 
     /// Catch-up trio for the channel-level JSON export, where one tuple applies
     /// to every URL in `sources[]`: a parameter-only template is only safe when
-    /// every source is unicast.
+    /// every listed source is proxied by the engine.
     fn for_channel(&self, sources: &[OutSource]) -> (String, String, Option<u32>) {
-        if is_parameter_only(&self.template) && sources.iter().any(|s| !is_unicast_url(&s.url)) {
+        if is_parameter_only(&self.template)
+            && sources.iter().any(|s| !engine_proxies_source(&s.url))
+        {
             self.absolute()
         } else {
             self.plain()
@@ -845,7 +862,7 @@ impl ChannelReplay {
 pub fn channel_catchup(c: &OutChannel, base: &str, cfg: &CatchupCfg<'_>) -> Option<ChannelReplay> {
     let mut best: Option<(u8, ChannelReplay)> = None;
     for src in &c.sources {
-        if !is_unicast_url(&src.url) {
+        if !engine_proxies_source(&src.url) {
             continue;
         }
         if let Some((mode, template, days)) = catchup_out_cfg(src, base, cfg) {
@@ -1072,10 +1089,10 @@ pub async fn export_json(
 #[cfg(test)]
 mod tests {
     use super::{
-        catchup_out, catchup_out_cfg, cctv_key, channel_catchup, engine_catchup_url, engine_url,
-        epg_hint_url, group_rank, is_unicast_url, m3u_entry_for_source, playlist_sources,
-        raw_sources, sort_channels, source_exports_catchup, synth_catchup_segment, url_with_tag,
-        CatchupCfg, OutChannel, OutSource,
+        catchup_out, catchup_out_cfg, cctv_key, channel_catchup, engine_catchup_url,
+        engine_proxies_source, engine_url, epg_hint_url, group_rank, is_unicast_url,
+        m3u_entry_for_source, playlist_sources, raw_sources, sort_channels, source_exports_catchup,
+        synth_catchup_segment, url_with_tag, CatchupCfg, OutChannel, OutSource,
     };
 
     const BASE: &str = "http://192.168.1.1:8080";
@@ -1370,6 +1387,76 @@ mod tests {
             ..base
         })
         .contains("|UTC"));
+    }
+
+    /// P1-1 (D2): an `https://` source bypasses the engine (no TLS proxy), so it
+    /// must not get a catch-up badge or tags — the badge would promise a replay
+    /// the engine can neither rewrite nor observe. `http://` / `rtsp://` keep
+    /// working, and channels that also have a proxied source still advertise
+    /// replay through that source.
+    #[test]
+    fn https_sources_are_not_advertised_as_catchup() {
+        let https = OutSource {
+            url: "https://cdn.example/live.m3u8".into(),
+            tag: None,
+            catchup: Some("default".into()),
+            catchup_source: Some(
+                "https://cdn.example/play?playseek=${(b)YmdHMS}-${(e)YmdHMS}".into(),
+            ),
+            catchup_days: Some(7),
+        };
+        assert!(is_unicast_url(&https.url), "still a unicast source");
+        assert!(!engine_proxies_source(&https.url));
+        assert!(catchup_out(&https, BASE).is_none());
+        assert!(!source_exports_catchup(
+            &https.url,
+            https.catchup_source.as_deref(),
+            &CatchupCfg::off()
+        ));
+        // Even with catchup_fallback on, https is never synthesized.
+        let fb = CatchupCfg {
+            fallback: true,
+            seek_name: None,
+            seek_end_name: None,
+            default_timezone: None,
+        };
+        assert!(catchup_out_cfg(&https, BASE, &fb).is_none());
+        assert!(!source_exports_catchup(&https.url, None, &fb));
+
+        // https-only channel: nothing to advertise.
+        let c = channel_with(vec![https.clone()]);
+        assert!(channel_catchup(&c, BASE, &fb).is_none());
+
+        // Mixed channel: the proxied source still feeds the channel's replay,
+        // including the absolute template a multicast entry receives.
+        let c = channel_with(vec![
+            tagged("rtp://239.1.1.1:1234", "组播-HD-50fps", None),
+            https,
+            OutSource {
+                url: "http://10.0.0.5:8080/live.smil".into(),
+                tag: Some("单播-HD-50fps".into()),
+                catchup: Some("default".into()),
+                catchup_source: Some("?playseek=${(b)YmdHMS}-${(e)YmdHMS}".into()),
+                catchup_days: Some(7),
+            },
+        ]);
+        let replay = channel_catchup(&c, BASE, &fb).expect("proxied source feeds replay");
+        let m = m3u_entry_for_source(&c, &c.sources[0], 0, false, BASE, Some(&replay));
+        assert_eq!(m.catchup.as_deref(), Some("default"));
+        assert_eq!(
+            m.catchup_source.as_deref(),
+            Some("http://192.168.1.1:8080/http/10.0.0.5:8080/live.smil?playseek=${(b)YmdHMS}-${(e)YmdHMS}")
+        );
+        // The https entry keeps its direct live URL (no TLS proxy), but its
+        // catch-up tags must not append to that URL: it gets the same absolute
+        // archive template so a replay still runs through the engine.
+        let h = m3u_entry_for_source(&c, &c.sources[1], 1, false, BASE, Some(&replay));
+        assert_eq!(h.catchup.as_deref(), Some("default"));
+        assert_eq!(
+            h.catchup_source.as_deref(),
+            Some(m.catchup_source.as_deref().unwrap())
+        );
+        assert_eq!(h.url, "https://cdn.example/live.m3u8");
     }
 
     /// Only unicast sources can replay an operator window, so a multicast source

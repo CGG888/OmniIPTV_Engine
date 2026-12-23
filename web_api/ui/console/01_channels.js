@@ -746,17 +746,22 @@
         }
         var rowCls = (active ? "src-active" : "") +
           (s.play_status && s.play_status.ok === false ? " src-fail" : "");
+        // P1-1 (D2): an https:// source has no engine TLS proxy, so the player
+        // talks to the operator directly and no catch-up tag is exported for it.
+        var httpsSrc = /^https:///////i.test(s.url || "");
         html += '<tr data-src="' + i + '"' + (rowCls ? ' class="' + rowCls.trim() + '"' : "") + ">" +
           "<td>" + (active ? '<span class="badge b-blue">当前源 ' + (i + 1) + "</span>" : '<span class="src-index">源 ' + (i + 1) + "</span>") + watch + uniWatch + "</td>" +
           "<td>" + healthBadge(s.health) + " " + playBadge(s.play_status) +
           liveBadge(akey) + dataHistBadge(s.data_status) + "</td>" +
           '<td class="src-col"><span class="src-url">' + esc(s.url || "") + "</span>" +
-          (s.catchup_source
-            ? ' <button class="ck-src on" data-idx="' + i + '" type="button" title="该源已声明回看：' +
-              esc(s.catchup_source) +
-              (s.catchup_days ? "（可回看 " + s.catchup_days + " 天）" : "") +
-              ' —— 点击可修改">回看✓</button>'
-            : ' <button class="ck-src" data-idx="' + i + '" type="button" title="为该源设置回看模板（catchup-source，仅单播源有意义）">+回看</button>') +
+          (httpsSrc
+            ? ' <span class="badge b-gray" title="https 源没有 TLS 代理：播放器直连运营商，引擎不在链路，不导出回看标签（也不会显示回看徽章/会话）">引擎不在链路</span>'
+            : (s.catchup_source
+              ? ' <button class="ck-src on" data-idx="' + i + '" type="button" title="该源已声明回看：' +
+                esc(s.catchup_source) +
+                (s.catchup_days ? "（可回看 " + s.catchup_days + " 天）" : "") +
+                ' —— 点击可修改">回看✓</button>'
+              : ' <button class="ck-src" data-idx="' + i + '" type="button" title="为该源设置回看模板（catchup-source，仅单播源有意义）">+回看</button>')) +
           (srcs.length > 1
             ? ' <button class="rm-src" data-idx="' + i + '" type="button" title="从该频道移除本源">✕ 删源</button>'
             : "") +

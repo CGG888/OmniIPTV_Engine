@@ -553,6 +553,12 @@
       out.push("FCC " + d.fcc_server + (fccSrc ? "（" + fccSrc + "）" : ""));
     }
     if (d.replace === true) out.push("替换旧源" + (d.domain ? "（域 " + d.domain + "）" : ""));
+    if (d.catchup_preview) {
+      var cp = d.catchup_preview;
+      out.push("回看 → " + (cp.exported || cp.template || "-") +
+        (cp.days ? "（窗口 " + cp.days + " 天）" : "") +
+        (cp.upstream && cp.upstream !== cp.exported ? " · 上游 " + cp.upstream : ""));
+    }
     if (d.import) out.push("导入结果 " + JSON.stringify(d.import));
     else out.push("仅预览，未写入频道库");
     return out.join(" · ");

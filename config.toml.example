@@ -212,10 +212,9 @@ fec_window_ms = 30
 #    之前会把播放器 query 里的回看时间值按下面的 seek_name / seek_offset /
 #    default_timezone 重写。**三者都不配置时是字节级原样透传**（默认即零行为
 #    变化，签名 URL 不受影响）。
-# ② **未接线**：TimeshiftRouter / LocalRollingRecorder（default_mode 与两个子节）
-#    仍未接入任何取流入口，改这些值不改变行为；local_rolling 的 max_storage_gb
-#    不在配置中（硬编码 20GB）；route_local_rolling 忽略 storage_path 硬编码
-#    /mnt/nvme_ssd/timeshift；rtsp_bridge 模式无 rtsp_url 可配（必然不可用）。
+# ② **未接线**：TimeshiftRouter / LocalRollingRecorder（default_mode 与下面子节）
+#    仍未接入任何取流入口，改这些值不改变行为。Router/Recorder 自身已无硬编码
+#    （storage_path / max_storage_gb / rtsp_bridge.rtsp_url 均可配），接线前均不生效。
 # Timeshift/replay settings
 enabled = true
 default_mode = "local_rolling"  # http_template, rtsp_bridge, local_rolling
@@ -273,14 +272,20 @@ default_mode = "local_rolling"  # http_template, rtsp_bridge, local_rolling
 catchup_fallback = false
 
 [timeshift.local_rolling]
+# 未接线；仅描述 LocalRollingRecorder / TimeshiftRouter 的参数（P2-2 起无硬编码）
 storage_path = "/mnt/nvme_ssd/timeshift"
 chunk_size_mb = 128
 retention_hours = 72
 write_buffer_kb = 4096  # 4MB SSD protection buffer
+max_storage_gb = 20
 
 [timeshift.http_template]
-# Operator-provided HTTP replay URL template
+# Operator-provided HTTP replay URL template（未接线）
 template = "http://replay.example.com/channel/{channel}?btime={btime}&etime={etime}"
+
+[timeshift.rtsp_bridge]
+# RTSP bridge replay base URL（未接线）；留空时 TimeshiftRouter 不产生 rtsp_bridge 路由
+rtsp_url = ""
 
 [failover]
 # Multi-source failover settings

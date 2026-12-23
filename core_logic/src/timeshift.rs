@@ -129,9 +129,14 @@ impl TimeshiftRouter {
                 self.route_http_template(channel_id, playseek, template)
             }
             TimeshiftMode::RtspBridge { rtsp_url } => {
-                Some(TimeshiftRoute::RtspBridge(rtsp_url.clone()))
+                // No configured RTSP replay base → nothing to route to. Never
+                // hand back an empty URL as if it were playable (P2-2).
+                let url = rtsp_url.trim();
+                (!url.is_empty()).then(|| TimeshiftRoute::RtspBridge(url.to_string()))
             }
-            TimeshiftMode::LocalRolling { .. } => self.route_local_rolling(channel_id, playseek),
+            TimeshiftMode::LocalRolling { storage_path, .. } => {
+                self.route_local_rolling(channel_id, playseek, storage_path)
+            }
         }
     }
 
@@ -154,20 +159,38 @@ impl TimeshiftRouter {
         Some(TimeshiftRoute::HttpUrl(url))
     }
 
-    /// Route to local rolling mode
-    fn route_local_rolling(&self, channel_id: u32, playseek: &str) -> Option<TimeshiftRoute> {
+    /// Route to local rolling mode.
+    ///
+    /// The segment path is rooted at the configured `[timeshift.local_rolling]
+    /// storage_path` (P2-2: it used to ignore the setting and hard-code
+    /// `/mnt/nvme_ssd/timeshift`). The `{date}` directory keeps the layout the
+    /// recorder writes into; an empty setting falls back to the documented
+    /// default directory.
+    fn route_local_rolling(
+        &self,
+        channel_id: u32,
+        playseek: &str,
+        storage_path: &str,
+    ) -> Option<TimeshiftRoute> {
         let (start, _end) = parse_playseek(playseek)?;
 
         // Generate segment path based on start time
         let date_dir = start.format("%Y%m%d").to_string();
-        let hour_dir = start.format("%H").to_string();
         let filename = format!("{}_{}.ts", channel_id, start.format("%Y%m%d%H%M%S"));
+        let root = storage_path.trim().trim_end_matches('/');
+        let root = if root.is_empty() {
+            "/var/lib/omniiptv/timeshift"
+        } else {
+            root
+        };
 
         // In a full implementation, this would look up the actual segment file
-        Some(TimeshiftRoute::LocalFile(PathBuf::from(format!(
-            "/var/lib/omniiptv/timeshift/{}/{}/{}",
-            channel_id, date_dir, filename
-        ))))
+        Some(TimeshiftRoute::LocalFile(
+            Path::new(root)
+                .join(channel_id.to_string())
+                .join(&date_dir)
+                .join(&filename),
+        ))
     }
 
     /// Get configuration
@@ -469,6 +492,46 @@ mod tests {
 
         let local = TimeshiftRoute::LocalFile(PathBuf::from("/test"));
         assert!(local.is_local());
+    }
+
+    /// P2-2: the local-rolling route honours the configured storage root and
+    /// an unset rtsp_bridge URL is not reported as a playable route.
+    #[test]
+    fn router_honours_storage_path_and_refuses_an_empty_rtsp_bridge() {
+        let router = TimeshiftRouter::new(TimeshiftConfig {
+            enabled: true,
+            default_mode: TimeshiftMode::LocalRolling {
+                storage_path: "/srv/replay/".to_string(),
+                chunk_size_mb: 128,
+                retention_hours: 72,
+                write_buffer_kb: 4096,
+                max_storage_gb: 20,
+            },
+        });
+        let route = router
+            .route(7, "20240101120000-20240101130000")
+            .expect("local route");
+        assert_eq!(route.as_str(), "/srv/replay/7/20240101/7_20240101120000.ts");
+
+        let empty = TimeshiftRouter::new(TimeshiftConfig {
+            enabled: true,
+            default_mode: TimeshiftMode::RtspBridge {
+                rtsp_url: "  ".to_string(),
+            },
+        });
+        assert!(empty.route(7, "20240101120000-20240101130000").is_none());
+        let set = TimeshiftRouter::new(TimeshiftConfig {
+            enabled: true,
+            default_mode: TimeshiftMode::RtspBridge {
+                rtsp_url: "rtsp://replay/ch7".to_string(),
+            },
+        });
+        assert_eq!(
+            set.route(7, "20240101120000-20240101130000")
+                .expect("rtsp route")
+                .as_str(),
+            "rtsp://replay/ch7"
+        );
     }
 
     #[test]

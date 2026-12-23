@@ -637,6 +637,9 @@ pub struct TimeshiftSettings {
     pub local_rolling: LocalRollingSettings,
     #[serde(default)]
     pub http_template: HttpTemplateSettings,
+    /// `[timeshift.rtsp_bridge]` — replay base URL for the RTSP bridge mode.
+    #[serde(default)]
+    pub rtsp_bridge: RtspBridgeSettings,
 }
 
 impl Default for TimeshiftSettings {
@@ -651,6 +654,7 @@ impl Default for TimeshiftSettings {
             catchup_fallback: false,
             local_rolling: LocalRollingSettings::default(),
             http_template: HttpTemplateSettings::default(),
+            rtsp_bridge: RtspBridgeSettings::default(),
         }
     }
 }
@@ -663,18 +667,16 @@ impl TimeshiftSettings {
                 template: self.http_template.template.clone(),
             },
             "rtsp_bridge" => TimeshiftMode::RtspBridge {
-                // No RTSP URL is configurable in config.toml today; rtsp_bridge
-                // is operator-supplied at runtime. Empty until a
-                // [timeshift.rtsp] section is defined.
-                rtsp_url: String::new(),
+                // `[timeshift.rtsp_bridge] rtsp_url` (empty = not configured →
+                // the router refuses to produce a route).
+                rtsp_url: self.rtsp_bridge.rtsp_url.trim().to_string(),
             },
             "local_rolling" => TimeshiftMode::LocalRolling {
                 storage_path: self.local_rolling.storage_path.clone(),
                 chunk_size_mb: self.local_rolling.chunk_size_mb,
                 retention_hours: self.local_rolling.retention_hours,
                 write_buffer_kb: self.local_rolling.write_buffer_kb,
-                // Not configurable in config.toml yet; keep the documented 20GB.
-                max_storage_gb: 20,
+                max_storage_gb: self.local_rolling.max_storage_gb.max(1),
             },
             other => return Err(ConfigError::InvalidTimeshiftMode(other.to_string())),
         };
@@ -692,6 +694,14 @@ pub struct LocalRollingSettings {
     pub chunk_size_mb: u32,
     pub retention_hours: u32,
     pub write_buffer_kb: u32,
+    /// Storage quota in GB for the local rolling recorder (default 20). Was
+    /// hard-coded to 20 before P2-2.
+    #[serde(default = "default_max_storage_gb")]
+    pub max_storage_gb: u32,
+}
+
+fn default_max_storage_gb() -> u32 {
+    20
 }
 
 impl Default for LocalRollingSettings {
@@ -701,6 +711,23 @@ impl Default for LocalRollingSettings {
             chunk_size_mb: 128,
             retention_hours: 72,
             write_buffer_kb: 4096,
+            max_storage_gb: default_max_storage_gb(),
+        }
+    }
+}
+
+/// `[timeshift.rtsp_bridge]` section — replay base URL for the RTSP bridge
+/// mode (`rtsp_bridge` stays unwired like the rest of the Router).
+#[derive(Debug, Clone, Deserialize, Serialize)]
+pub struct RtspBridgeSettings {
+    #[serde(default)]
+    pub rtsp_url: String,
+}
+
+impl Default for RtspBridgeSettings {
+    fn default() -> Self {
+        Self {
+            rtsp_url: String::new(),
         }
     }
 }

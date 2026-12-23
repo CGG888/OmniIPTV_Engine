@@ -71,8 +71,49 @@ pub struct UnicastSession {
     pub tx_bytes: u64,
     /// 最近一次上游状态码。
     pub last_status: u16,
+    /// 最近一次回看窗口解释/改写（P0-2）；`None` = 本会话没有可解析的窗口。
+    /// 随 `/api/diag` 的 `streaming.unicast[]` 一起输出，`/status` 明细行展示。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub rewrite: Option<RewriteInfo>,
     pub age_secs: u64,
     pub idle_secs: u64,
+}
+
+/// One parsed catch-up window of a play, as the engine read it (P0-2).
+///
+/// Built from `seek::QueryTrace` on every request that carries a readable seek
+/// value; the session keeps the **latest** one (HLS segments replay the query,
+/// a segment without a readable window does not erase what the playlist said).
+#[derive(Debug, Clone, serde::Serialize, PartialEq, Eq)]
+pub struct RewriteInfo {
+    /// Parameter name found in the query (`playseek` / `starttime` / …).
+    pub parameter: String,
+    /// Client-supplied (decoded) value.
+    pub from: String,
+    /// Value forwarded upstream; equals `from` when nothing changed.
+    pub to: String,
+    /// Discovery rule: `auto` / `configured seek_name` / `url seek_name`.
+    pub rule: String,
+    /// Timezone source for bare values: `ua` / `config` / `utc`.
+    pub timezone: String,
+    /// Resolved timezone offset, seconds east of UTC.
+    pub tz_offset_secs: i32,
+    /// Whether the forwarded value differs from the client value.
+    pub rewritten: bool,
+}
+
+impl From<crate::seek::QueryTrace> for RewriteInfo {
+    fn from(t: crate::seek::QueryTrace) -> Self {
+        Self {
+            parameter: t.parameter,
+            from: t.from,
+            to: t.to,
+            rule: t.rule.to_string(),
+            timezone: t.tz_source.to_string(),
+            tz_offset_secs: t.tz_offset_secs,
+            rewritten: t.rewritten,
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -92,6 +133,8 @@ struct Entry {
     rx_bytes: u64,
     tx_bytes: u64,
     last_status: u16,
+    /// Latest parsed catch-up window (see [`RewriteInfo`]).
+    rewrite: Option<RewriteInfo>,
     /// Channel this play resolved to (`ctc` channel row id) and the 0-based
     /// source ordinal inside it. Filled by [`Registry::note_channel`] from the
     /// upstream path; `None` until resolved (or when the URL belongs to no
@@ -204,6 +247,7 @@ impl Registry {
                 rx_bytes: 0,
                 tx_bytes: 0,
                 last_status: 0,
+                rewrite: None,
                 channel_id: None,
                 source_index: None,
                 started: now,
@@ -271,6 +315,17 @@ impl Registry {
         }
     }
 
+    /// Remember the latest parsed catch-up window for this play (P0-2).
+    ///
+    /// Called per request; a request without a readable window (a plain live
+    /// segment, or a catch-up segment that only carries ZTE bookkeeping names)
+    /// leaves the playlist's interpretation in place.
+    pub fn note_rewrite(&self, handle: &Handle, info: RewriteInfo) {
+        if let Some(entry) = self.sessions.lock().unwrap().get_mut(&handle.key) {
+            entry.rewrite = Some(info);
+        }
+    }
+
     /// 当前会话快照（按活跃时间倒序）。
     pub fn snapshot(&self) -> Vec<UnicastSession> {
         let now = Instant::now();
@@ -290,6 +345,7 @@ impl Registry {
                 rx_bytes: e.rx_bytes,
                 tx_bytes: e.tx_bytes,
                 last_status: e.last_status,
+                rewrite: e.rewrite.clone(),
                 age_secs: now.duration_since(e.started).as_secs(),
                 idle_secs: now.duration_since(e.last_seen).as_secs(),
             })
@@ -458,6 +514,51 @@ mod tests {
         // A short path is used as-is; an empty one collapses to "/".
         assert_eq!(group_key("/a.ts"), "/a.ts");
         assert_eq!(group_key(""), "/");
+    }
+
+    /// P0-2: the session keeps the latest parsed window and exposes it in the
+    /// snapshot; a later request without a readable window does not erase it.
+    #[test]
+    fn session_records_the_latest_catchup_rewrite() {
+        let reg = Registry::new();
+        let (h, _) = reg.begin(
+            "hls",
+            "catchup",
+            "10.0.0.5:8080",
+            "/p/ch/index.m3u8",
+            "192.168.1.9:5000",
+        );
+        assert!(reg.snapshot()[0].rewrite.is_none());
+        let trace = crate::seek::QueryTrace {
+            parameter: "playseek".into(),
+            from: "20240101120000".into(),
+            to: "20240101040000".into(),
+            rule: "auto",
+            tz_source: "config",
+            tz_offset_secs: 8 * 3600,
+            rewritten: true,
+        };
+        reg.note_rewrite(&h, trace.clone().into());
+        let snap = reg.snapshot();
+        let w = snap[0].rewrite.as_ref().expect("rewrite recorded");
+        assert_eq!(w.parameter, "playseek");
+        assert_eq!(w.to, "20240101040000");
+        assert!(w.rewritten);
+        // The segment refreshes the session without a window: previous info stays.
+        let _ = reg.begin(
+            "http",
+            "catchup",
+            "10.0.0.5:8080",
+            "/p/ch/1/seg.ts",
+            "192.168.1.9:5000",
+        );
+        let snap = reg.snapshot();
+        assert_eq!(snap.len(), 1);
+        assert_eq!(snap[0].rewrite.as_ref().unwrap().from, "20240101120000");
+        // The JSON shape carries the diagnostic fields for /api/diag + /status.
+        let json = serde_json::to_string(&snap[0]).unwrap();
+        assert!(json.contains("\"tz_offset_secs\":28800"), "{json}");
+        assert!(json.contains("\"rewritten\":true"), "{json}");
     }
 
     #[test]

@@ -595,7 +595,7 @@
       + '<div class="ov-tech-notes">'
       + '<div><b>组播 UDP</b><span>IGMP 加入共享上游；Source Policy 负责同频道准入（当前源放行 / 备份源 302 / follow 提升）；RTP 剥离后经 splice 零拷贝扇出，慢客户端丢弃不阻塞，无数据自动续订或切源。</span></div>'
       + '<div><b>单播代理</b><span>HTTP / RTSP 直连透传，不经源准入或熔断；切源在频道管理中操作，或调用 /api/channels/:id/switch。</span></div>'
-      + '<div><b>时移回看</b><span>运营商 catchup-source 模板随源保存，播放器把起止时间展开到 /http/ 或 /rtsp/ 请求，引擎原样代理、不录制；窗口取门户 TimeShiftLength 与 7 天较大值。</span></div>'
+      + '<div><b>时移回看</b><span>运营商 catchup-source 模板随源保存，播放器把起止时间展开到 /http/ 或 /rtsp/ 请求，引擎按 [timeshift] seek_* 重写时间后代理、不录制；窗口取门户 TimeShiftLength 与 7 天较大值。三模 Router（default_mode / local_rolling / http_template / rtsp_bridge）未接线，仅解析配置。</span></div>'
       + "</div>";
   }
   function renderOverview(d) {

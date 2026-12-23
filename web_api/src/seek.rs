@@ -172,6 +172,65 @@ pub struct Rewrite {
     pub from: String,
     /// Forwarded value.
     pub to: String,
+    /// How the parameter was discovered: `auto`, `configured seek_name`,
+    /// `url seek_name` or `strip-only` (only engine-only pairs were removed).
+    pub rule: &'static str,
+    /// Where the timezone used for a bare value came from: `ua`,
+    /// `config` (`[timeshift] default_timezone`) or `utc`.
+    pub tz_source: &'static str,
+    /// Resolved timezone offset, seconds east of UTC.
+    pub tz_offset_secs: i32,
+}
+
+/// Diagnostic view of how a catch-up query is interpreted, even when no byte
+/// has to change (the [`rewrite_query`] fast path returns `None` there).
+///
+/// Feeds the `/status` / `/api/diag` "回看参数" line (P0-2): the panel can show
+/// what the player asked for, how the engine read it (rule + timezone source)
+/// and what it forwarded, so "回放偏几小时" is explainable without log digging.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct QueryTrace {
+    /// Catch-up parameter name found in the query.
+    pub parameter: String,
+    /// Client-supplied value (decoded).
+    pub from: String,
+    /// Value forwarded upstream; equals `from` when nothing changed or when
+    /// `[timeshift] enabled = false`.
+    pub to: String,
+    /// Parameter discovery rule (same labels as [`Rewrite::rule`]).
+    pub rule: &'static str,
+    /// Timezone source (same labels as [`Rewrite::tz_source`]).
+    pub tz_source: &'static str,
+    /// Resolved timezone offset, seconds east of UTC.
+    pub tz_offset_secs: i32,
+    /// Whether the time value really differs from what the client sent.
+    pub rewritten: bool,
+}
+
+/// Timezone used for a bare (zone-less) catch-up value, plus its source label.
+fn resolve_zone(cfg: &SeekConfig<'_>, user_agent: Option<&str>) -> (i32, &'static str) {
+    if let Some(tz) = user_agent.and_then(parse_tz_from_user_agent) {
+        (tz, "ua")
+    } else if let Some(tz) = cfg.default_timezone.and_then(parse_utc_offset) {
+        (tz, "config")
+    } else {
+        (0, "utc")
+    }
+}
+
+/// How the catch-up parameter name is decided: URL `seek_name=` wins over
+/// `[timeshift] seek_name`, otherwise `playseek` then `tvdr` are probed.
+fn effective_name_and_rule<'a>(
+    url_name: Option<&'a str>,
+    cfg: &'a SeekConfig<'_>,
+) -> (Option<&'a str>, &'static str) {
+    let raw = url_name.or(cfg.name);
+    let trimmed = raw.map(str::trim).filter(|n| !n.is_empty());
+    match trimmed {
+        Some(name) if url_name.is_some() => (Some(name), "url seek_name"),
+        Some(name) => (Some(name), "configured seek_name"),
+        None => (None, "auto"),
+    }
 }
 
 /// Rewrite the catch-up time in `query` (leading `?` optional).
@@ -203,21 +262,17 @@ pub fn rewrite_query(
         .any(|p| ENGINE_PARAMS.iter().any(|n| p.key.eq_ignore_ascii_case(n)));
 
     // Zone and offsets are resolved once, for both parameters.
-    let tz = user_agent
-        .and_then(parse_tz_from_user_agent)
-        .or_else(|| cfg.default_timezone.and_then(parse_utc_offset))
-        .unwrap_or(0);
+    let (tz, tz_source) = resolve_zone(cfg, user_agent);
+    let (effective_name, rule) = effective_name_and_rule(url_name.as_deref(), cfg);
     let (begin_offset, end_offset) = parse_seek_offset(url_offset.as_deref().or(cfg.offset));
 
     // `(index, name, client value, value to forward)` — `None` when the query
     // carries no catch-up value we understand.
-    let hit = find_seek_param(&params, url_name.as_deref().or(cfg.name)).and_then(
-        |(idx, name, value)| {
-            let seek = parse_value(&value)?;
-            let converted = convert_value(&seek, tz, begin_offset, end_offset);
-            Some((idx, name, value, converted))
-        },
-    );
+    let hit = find_seek_param(&params, effective_name).and_then(|(idx, name, value)| {
+        let seek = parse_value(&value)?;
+        let converted = convert_value(&seek, tz, begin_offset, end_offset);
+        Some((idx, name, value, converted))
+    });
 
     // Two-parameter form (`starttime` / `endtime`, ZTE/电信 lists): the end
     // parameter is rewritten with the *end* offset, the start one with the
@@ -281,13 +336,60 @@ pub fn rewrite_query(
             parameter: name,
             from,
             to,
+            rule,
+            tz_source,
+            tz_offset_secs: tz,
         },
         None => Rewrite {
             query,
             parameter: String::new(),
             from: String::new(),
             to: String::new(),
+            rule: "strip-only",
+            tz_source,
+            tz_offset_secs: tz,
         },
+    })
+}
+
+/// Interpret the catch-up window of `query` for diagnostics (P0-2).
+///
+/// `None` when the query carries no parseable catch-up value (live play, or a
+/// window the engine cannot read and therefore forwards untouched). Otherwise
+/// returns the discovered parameter, the client value, the value the engine
+/// forwards (or `from` when rewriting is disabled), the discovery rule and the
+/// timezone source. It mirrors [`rewrite_query`]'s parameter discovery and
+/// timezone resolution; the rewrite itself still decides what is forwarded.
+pub fn trace_query(
+    query: &str,
+    cfg: &SeekConfig<'_>,
+    user_agent: Option<&str>,
+) -> Option<QueryTrace> {
+    let query = query.strip_prefix('?').unwrap_or(query);
+    if query.is_empty() {
+        return None;
+    }
+    let params = split_params(query);
+    let url_name = param_value(&params, "seek_name");
+    let (effective_name, rule) = effective_name_and_rule(url_name.as_deref(), cfg);
+    let (_, name, from) = find_seek_param(&params, effective_name)?;
+    let (tz, tz_source) = resolve_zone(cfg, user_agent);
+    let url_offset = param_value(&params, "seek_offset");
+    let (begin_offset, end_offset) = parse_seek_offset(url_offset.as_deref().or(cfg.offset));
+    let seek = parse_value(&from)?;
+    let to = if cfg.enabled {
+        convert_value(&seek, tz, begin_offset, end_offset)
+    } else {
+        from.clone()
+    };
+    Some(QueryTrace {
+        parameter: name,
+        rewritten: cfg.enabled && from != to,
+        from,
+        to,
+        rule,
+        tz_source,
+        tz_offset_secs: tz,
     })
 }
 
@@ -814,6 +916,64 @@ fn check_suffix(suffix: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// P0-2: the diagnostic trace reports how a window was interpreted even
+    /// when nothing had to be rewritten, and names the timezone source.
+    #[test]
+    fn trace_reports_interpretation_even_without_a_rewrite() {
+        let cfg = SeekConfig {
+            enabled: true,
+            name: None,
+            end_name: None,
+            offset: None,
+            default_timezone: None,
+        };
+        // No zone configured: bare value is read as UTC and forwarded as-is.
+        let t = trace_query("playseek=20240101120000", &cfg, None).expect("trace");
+        assert_eq!(t.parameter, "playseek");
+        assert_eq!(t.from, "20240101120000");
+        assert_eq!(t.to, "20240101120000");
+        assert_eq!(t.rule, "auto");
+        assert_eq!(t.tz_source, "utc");
+        assert_eq!(t.tz_offset_secs, 0);
+        assert!(!t.rewritten);
+
+        // `[timeshift] default_timezone = UTC+8` re-frames the bare value.
+        let cfg8 = SeekConfig {
+            default_timezone: Some("UTC+8"),
+            ..cfg
+        };
+        let t = trace_query("playseek=20240101120000", &cfg8, None).expect("trace");
+        assert_eq!(t.tz_source, "config");
+        assert_eq!(t.tz_offset_secs, 8 * 3600);
+        assert_eq!(t.to, "20240101040000");
+        assert!(t.rewritten);
+
+        // User-Agent `TZ/UTC+2` wins over the configured zone.
+        let t =
+            trace_query("playseek=20240101120000", &cfg8, Some("Player TZ/UTC+2")).expect("trace");
+        assert_eq!(t.tz_source, "ua");
+        assert_eq!(t.tz_offset_secs, 2 * 3600);
+        assert_eq!(t.to, "20240101100000");
+
+        // A value carrying its own zone is not re-framed: trace still exists.
+        let t = trace_query("playseek=20240101T120000+08:00", &cfg8, None).expect("trace");
+        assert!(!t.rewritten);
+        assert_eq!(t.from, t.to);
+
+        // Disabled rewriting: trace explains why the value passed through.
+        let off = SeekConfig {
+            enabled: false,
+            ..cfg8
+        };
+        let t = trace_query("playseek=20240101120000", &off, None).expect("trace");
+        assert!(!t.rewritten);
+        assert_eq!(t.to, t.from);
+
+        // No parseable window → no trace (panel keeps just the live/catchup mode).
+        assert!(trace_query("a=1&starttime=", &cfg8, None).is_none());
+        assert!(trace_query("playseek=not-a-time", &cfg8, None).is_none());
+    }
 
     /// The multicast front server refuses the same replay parameter spellings
     /// this module treats as catch-up (`DEFAULT_SEEK_NAMES` +

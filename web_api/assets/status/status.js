@@ -88,6 +88,15 @@
     return Math.round(v) + " B/s";
   }
   function fmtGB(v) { return (v / 1e9).toFixed(2) + " GB"; }
+  // Seconds east of UTC → "UTC+8" / "UTC+5:30" / "UTC-3" / "UTC" (P0-2 detail).
+  function fmtUtcOffset(secs) {
+    secs = Number(secs || 0);
+    if (!secs) return "UTC";
+    var sign = secs < 0 ? "-" : "+";
+    var total = Math.round(Math.abs(secs) / 60);
+    var h = Math.floor(total / 60), m = total % 60;
+    return "UTC" + sign + h + (m ? ":" + (m < 10 ? "0" : "") + m : "");
+  }
 
   // Draw one or two series as a soft line chart on the given canvas: three
   // hairline guides, rounded 2px strokes and an optional translucent area for
@@ -439,6 +448,18 @@
       " · " + streamFormat(s) +
       " · " + esc(s.mode === "live" ? "直播" : s.mode === "timeshift" ? "时移" : "回看") +
       "</div>";
+    // 回看窗口解释/改写（P0-2）：播放器发了什么、引擎按什么规则/时区理解、
+    // 最终转发什么 —— 排障"回放偏几小时"时不用翻 debug 日志。
+    if (s.rewrite) {
+      var w = s.rewrite;
+      var ruleText = { "auto": "自动探测", "configured seek_name": "配置 seek_name",
+        "url seek_name": "URL seek_name" }[w.rule] || w.rule || "-";
+      var tzText = { "ua": "UA TZ/", "config": "配置 default_timezone", "utc": "UTC（未配置时区）" }[w.timezone] || w.timezone || "-";
+      html += '<div class="subs">回看参数: <span class="mono">' + esc(w.parameter || "-") + "</span> " +
+        esc(w.from || "-") + (w.rewritten ? " → " + esc(w.to || "-") : "（原样透传）") +
+        " · 规则 " + esc(ruleText) +
+        " · 时区 " + esc(tzText) + " " + esc(fmtUtcOffset(w.tz_offset_secs)) + "</div>";
+    }
     var path = s.example_path || "";
     if (path) {
       html += '<div class="subs">完整路径: <span class="mono detail-path">' +

@@ -511,6 +511,7 @@ impl Draft {
                 return Err("url must start with http:// or https://".into());
             }
         }
+        validate_catchup_template(&self.catchup_template)?;
         if !self.dns_server.trim().is_empty() {
             super::portal_dns::parse_server(self.dns_server.trim())?;
         }
@@ -1425,6 +1426,244 @@ fn normalize_source_url(raw: &str, fcc_server: &str) -> String {
     }
     url.push_str(&format!("fcc={}", fcc_server.trim()));
     url
+}
+
+/// Placeholders a sample catch-up window is rendered with in previews (P1-3).
+const SAMPLE_WINDOW_FROM: &str = "20261223080000";
+const SAMPLE_WINDOW_TO: &str = "20261224080000";
+
+/// Validate an interface catch-up template before it is saved (P1-3).
+///
+/// Accepted syntax:
+/// - our placeholders: `{url}` (live URL), `{b}` / `{e}` (begin / end time);
+/// - operator placeholders already written by the portal: `${(b)…}` /
+///   `${(e)…}`, which must appear as a pair and are passed to the player
+///   untouched;
+/// - the rendered template must be an absolute `http://` / `https://` /
+///   `rtsp://` URL or a parameter segment (`?key=…` / `&key=…` / bare
+///   `key=…`).
+///
+/// Empty = feature off (valid). Rejecting bad syntax here turns a typo that
+/// would only surface as "回看点了不播" at the player into one save error.
+fn validate_catchup_template(tpl: &str) -> Result<(), String> {
+    let t = tpl.trim();
+    if t.is_empty() {
+        return Ok(());
+    }
+    if t.chars().any(|c| c.is_control() || c.is_whitespace()) {
+        return Err("回看模板不能包含空白或控制字符".into());
+    }
+    // `${(b)…}` / `${(e)…}` spans plus our `{url}` / `{b}` / `{e}`.
+    let mut begin_spans = 0usize;
+    let mut end_spans = 0usize;
+    let bytes = t.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'$' && i + 1 < bytes.len() && bytes[i + 1] == b'{' {
+            let Some(rel_end) = t[i + 2..].find('}') else {
+                return Err("回看模板里的 ${ 占位符没有闭合".into());
+            };
+            let body = &t[i + 2..i + 2 + rel_end];
+            let has_b = body.contains("(b)");
+            let has_e = body.contains("(e)");
+            if has_b == has_e {
+                return Err(format!(
+                    "回看模板占位符 ${{{body}}} 无法识别（只支持 ${{(b)…}} / ${{(e)…}}）"
+                ));
+            }
+            if has_b {
+                begin_spans += 1;
+            } else {
+                end_spans += 1;
+            }
+            i += 2 + rel_end + 1;
+            continue;
+        }
+        if bytes[i] == b'{' {
+            let Some(rel_end) = t[i + 1..].find('}') else {
+                return Err("回看模板里的 { 占位符没有闭合".into());
+            };
+            let name = &t[i + 1..i + 1 + rel_end];
+            if !matches!(name, "url" | "b" | "e") {
+                return Err(format!(
+                    "回看模板占位符 {{{name}}} 不支持（只支持 {{url}} / {{b}} / {{e}}）"
+                ));
+            }
+            i += 1 + rel_end + 1;
+            continue;
+        }
+        if bytes[i] == b'}' {
+            return Err("回看模板里有未配对的 }".into());
+        }
+        i += 1;
+    }
+    if (begin_spans == 0) != (end_spans == 0) {
+        return Err("回看模板的 ${(b)…} 与 ${(e)…} 必须成对出现".into());
+    }
+    // Rendered shape, with a sample live URL / timestamp placeholders.
+    let rendered = t
+        .replace("{url}", "http://10.0.0.5:8080/live.smil")
+        .replace("{b}", "${(b)yyyyMMddHHmmss}")
+        .replace("{e}", "${(e)yyyyMMddHHmmss}");
+    let lower = rendered.to_ascii_lowercase();
+    let is_absolute = lower.starts_with("http://")
+        || lower.starts_with("https://")
+        || lower.starts_with("rtsp://");
+    if is_absolute {
+        let after_scheme = &rendered[rendered.find("://").map(|p| p + 3).unwrap_or(0)..];
+        let auth_end = after_scheme
+            .find(|c| c == '/' || c == '?')
+            .unwrap_or(after_scheme.len());
+        let authority = &after_scheme[..auth_end];
+        if authority.is_empty() || authority.contains('&') || authority.contains('=') {
+            return Err("回看模板渲染后不是有效的绝对 URL（主机名缺失或参数拼接错误）".into());
+        }
+        if let Some(amp) = after_scheme.find('&') {
+            let query_before = after_scheme.find('?').map(|q| q < amp).unwrap_or(false);
+            if !query_before {
+                return Err(
+                    "回看模板里 {url} 后面接参数请用 ? 开头（如 {url}?playseek={b}-{e}），当前渲染出 “&…” 会拼坏直播地址"
+                        .into(),
+                );
+            }
+        }
+        return Ok(());
+    }
+    if rendered.starts_with('?')
+        || rendered.starts_with('&')
+        || (rendered.contains('=') && !rendered.contains("://"))
+    {
+        return Ok(());
+    }
+    Err("回看模板渲染后必须是绝对 URL（http/https/rtsp）或以 ? / & 开头的参数段".into())
+}
+
+/// Fill the player-side `${(b)…}` / `${(e)…}` placeholders with a sample
+/// window so a preview shows concrete values (P1-3).
+fn fill_sample_window(tpl: &str) -> String {
+    fn fill(s: &str, marker: &str, value: &str) -> String {
+        let mut out = String::with_capacity(s.len());
+        let mut rest = s;
+        while let Some(pos) = rest.find(marker) {
+            out.push_str(&rest[..pos]);
+            let after = &rest[pos + marker.len()..];
+            match after.find('}') {
+                Some(end) => {
+                    out.push_str(value);
+                    rest = &after[end + 1..];
+                }
+                None => {
+                    out.push_str(&rest[pos..]);
+                    rest = "";
+                }
+            }
+        }
+        out.push_str(rest);
+        out
+    }
+    let s = fill(tpl, "${(b)", SAMPLE_WINDOW_FROM);
+    let s = fill(&s, "${(e)", SAMPLE_WINDOW_TO);
+    // Single-brace forms should already be expanded by then; handle leftovers.
+    s.replace("{b}", SAMPLE_WINDOW_FROM)
+        .replace("{e}", SAMPLE_WINDOW_TO)
+}
+
+/// Is this query parameter name likely to carry a credential?
+fn is_sensitive_query_key(key: &str) -> bool {
+    let k = key.trim().to_ascii_lowercase();
+    const NEEDLES: [&str; 14] = [
+        "accountinfo",
+        "token",
+        "password",
+        "passwd",
+        "pwd",
+        "secret",
+        "sign",
+        "auth",
+        "session",
+        "key",
+        "userid",
+        "username",
+        "account",
+        "credential",
+    ];
+    NEEDLES.iter().any(|n| k == *n || k.contains(n))
+}
+
+/// Mask credentials in a URL / template before it is returned by a preview
+/// (P1-3 red line: the preview endpoint must not become a credential leak).
+///
+/// Masks the whole value of sensitive query parameters (`accountinfo=***`) and
+/// any `user:pass@` userinfo. Everything else is kept so the operator template
+/// stays readable.
+fn mask_url(raw: &str) -> String {
+    let (base, query) = match raw.split_once('?') {
+        Some((b, q)) => (b, Some(q)),
+        None => (raw, None),
+    };
+    let base = match base.find("://") {
+        Some(pos) => {
+            let (scheme, rest) = base.split_at(pos + 3);
+            match rest.find('@') {
+                Some(at) if !rest[..at].contains('/') => {
+                    format!("{}***@{}", scheme, &rest[at + 1..])
+                }
+                _ => base.to_string(),
+            }
+        }
+        None => base.to_string(),
+    };
+    let Some(q) = query else {
+        return base;
+    };
+    let masked: Vec<String> = q
+        .split('&')
+        .map(|pair| match pair.split_once('=') {
+            Some((k, v)) if !v.is_empty() && is_sensitive_query_key(k) => format!("{}=***", k),
+            _ => pair.to_string(),
+        })
+        .collect();
+    format!("{}?{}", base, masked.join("&"))
+}
+
+/// Preview of what a catch-up template produces for players and upstream
+/// (P1-3): the operator template, the engine-mapped export URL and the
+/// upstream request, all with a sample window and **masked credentials**.
+///
+/// Built from the first captured row that carries a `catchup_source` (the same
+/// value `catchup_source_for` would store on its sources). `null` when the
+/// capture produced no catch-up template.
+fn catchup_preview(rows: &[Value]) -> Value {
+    let Some(row) = rows.iter().find(|r| {
+        r.get("catchup_source")
+            .and_then(|v| v.as_str())
+            .map(|s| !s.trim().is_empty())
+            .unwrap_or(false)
+    }) else {
+        return Value::Null;
+    };
+    let tpl = row
+        .get("catchup_source")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .trim();
+    let parameter_only = crate::playlist_export::is_parameter_only(tpl);
+    let engine_mapped = crate::playlist_export::engine_catchup_url(tpl, "http://<engine>");
+    json!({
+        "channel": row.get("name").cloned().unwrap_or(Value::Null),
+        "days": row.get("catchup_days").and_then(|v| v.as_u64()),
+        "parameter_only": parameter_only,
+        "mode": if parameter_only {
+            "append（单播条目）；组播/https 条目导出为绝对模板"
+        } else {
+            "default"
+        },
+        "template": mask_url(tpl),
+        "exported": mask_url(&fill_sample_window(&engine_mapped)),
+        "upstream": mask_url(&fill_sample_window(tpl)),
+        "sample_window": {"from": SAMPLE_WINDOW_FROM, "to": SAMPLE_WINDOW_TO},
+        "note": "示例时间窗仅用于展示；<engine> 为播放器访问引擎的实际地址；敏感参数已脱敏。",
+    })
 }
 
 /// Build the catch-up template for a channel (only meaningful on unicast).
@@ -2454,6 +2693,7 @@ pub async fn preview_draft(
             "channels": cap.rows.len(),
             "preview": cap.rows.iter().take(200).collect::<Vec<_>>(),
             "m3u_text": cap.m3u,
+            "catchup_preview": catchup_preview(&cap.rows),
         }))
         .into_response(),
         Err(e) => {
@@ -2788,6 +3028,99 @@ async fn run_due(state: &Arc<AppState>) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// P1-3: a bad template must fail on save instead of at playback time.
+    #[test]
+    fn catchup_template_validation_accepts_and_rejects() {
+        for ok in [
+            "",
+            "{url}?playseek={b}-{e}",
+            "{url}",
+            "?playseek={b}-{e}",
+            "&starttime={b}&endtime={e}",
+            "playseek={b}-{e}",
+            "http://gw/play?start={b}&end={e}",
+            "http://gw/http/10.0.0.5:8080/live?accountinfo=abc&playseek=${(b)yyyyMMddHHmmss}-${(e)yyyyMMddHHmmss}",
+            "rtsp://gw/live?playseek=${(b)YYYYMMDDHHmmss}-${(e)YYYYMMDDHHmmss}",
+        ] {
+            assert!(validate_catchup_template(ok).is_ok(), "should accept: {ok}");
+        }
+        // `{url}&…` would render `http://host/live&playseek=…` (no query): the
+        // console hint used to suggest this; it is now rejected with that hint.
+        for bad in [
+            "{url}&playseek={b}-{e}",
+            "{url}?seek={x}",
+            "{url}?playseek=${(b)yyyyMMddHHmmss}",
+            "${(e)yyyyMMddHHmmss}",
+            "{b}",
+            "http://",
+            "http://gw/a x?playseek={b}",
+            "http://gw/a?playseek={\n}",
+            "ftp://gw/play?seek={b}{e}",
+            "{url",
+        ] {
+            assert!(
+                validate_catchup_template(bad).is_err(),
+                "should reject: {bad:?}"
+            );
+        }
+        let msg = validate_catchup_template("{url}&playseek={b}-{e}").unwrap_err();
+        assert!(msg.contains("? 开头"), "{msg}");
+    }
+
+    /// P1-3 red line: previews must never leak credentials from upstream URLs.
+    #[test]
+    fn catchup_preview_masks_credentials_and_fills_the_sample_window() {
+        assert_eq!(
+            mask_url(
+                "http://10.0.0.5:8080/a.m3u8?accountinfo=SECRET&x=1&token=abc&playseek=${(b)yyyy}"
+            ),
+            "http://10.0.0.5:8080/a.m3u8?accountinfo=***&x=1&token=***&playseek=${(b)yyyy}"
+        );
+        assert_eq!(
+            mask_url("http://user:pass@10.0.0.5:8080/a?Password=p&PWD=q&keep=2"),
+            "http://***@10.0.0.5:8080/a?Password=***&PWD=***&keep=2"
+        );
+        assert_eq!(mask_url("http://10.0.0.5:8080/a"), "http://10.0.0.5:8080/a");
+
+        let rows = vec![json!({
+            "name": "CCTV-1",
+            "catchup_source": "http://gw/http/10.0.0.5:8080/live.smil?accountinfo=TOPSECRET&playseek=${(b)yyyyMMddHHmmss}-${(e)yyyyMMddHHmmss}",
+            "catchup_days": 7,
+        })];
+        let p = catchup_preview(&rows);
+        let json_text = p.to_string();
+        assert!(
+            !json_text.contains("TOPSECRET"),
+            "credential leaked: {json_text}"
+        );
+        assert_eq!(p["days"], 7);
+        assert_eq!(p["parameter_only"], false);
+        assert_eq!(
+            p["template"],
+            "http://gw/http/10.0.0.5:8080/live.smil?accountinfo=***&playseek=${(b)yyyyMMddHHmmss}-${(e)yyyyMMddHHmmss}"
+        );
+        assert_eq!(
+            p["exported"],
+            "http://<engine>/http/gw:80/http/10.0.0.5:8080/live.smil?accountinfo=***&playseek=20261223080000-20261224080000"
+        );
+        assert_eq!(
+            p["upstream"],
+            "http://gw/http/10.0.0.5:8080/live.smil?accountinfo=***&playseek=20261223080000-20261224080000"
+        );
+
+        // A parameter-only template reports append mode; no catchup source = null.
+        let rows = vec![
+            json!({"name": "x", "catchup_source": "?playseek=${(b)yyyyMMddHHmmss}-${(e)yyyyMMddHHmmss}"}),
+        ];
+        let p = catchup_preview(&rows);
+        assert_eq!(p["parameter_only"], true);
+        assert!(p["exported"]
+            .as_str()
+            .unwrap()
+            .starts_with("?playseek=20261223080000-20261224080000"));
+        assert!(catchup_preview(&[json!({"name": "no-timeshift"})]).is_null());
+    }
 
     const SAMPLE: &str = concat!(
         "Authentication.CTCSetConfig('Channel','ChannelID=\"1\",ChannelName=\"CCTV-1综合\",",

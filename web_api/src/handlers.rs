@@ -1627,7 +1627,7 @@ pub async fn rtsp_proxy(
     // Build the upstream URL: path (may be empty) + the caller's query with the
     // catch-up time rewritten (`[timeshift]`) when one is present.
     let path = rtsp_path.unwrap_or("");
-    let query = upstream_query(raw_query.as_deref(), &state, &headers);
+    let (query, query_trace) = upstream_query(raw_query.as_deref(), &state, &headers);
     let url = if path.is_empty() {
         format!("rtsp://{}:{}{}", host, port, query)
     } else {
@@ -1662,6 +1662,11 @@ pub async fn rtsp_proxy(
         state
             .unicast_sessions
             .begin("rtsp", rtsp_mode, &rtsp_authority, &rtsp_path, &rtsp_peer);
+    if let Some(trace) = query_trace {
+        state
+            .unicast_sessions
+            .note_rewrite(&rtsp_session, trace.into());
+    }
     // Same per-play binding as `http_proxy`: RTSP sessions record
     // `example_path` as `/host/<operator path>`, so resolve the raw operator path.
     let op_path = format!("/{}", path);
@@ -2099,32 +2104,45 @@ async fn resolve_unicast_source(
 /// value is re-framed for the configured zone and shifted by the configured
 /// offset. When nothing has to change the caller's query is passed through
 /// byte-for-byte (T-09: a signed URL must survive the relay).
-fn upstream_query(raw_query: Option<&str>, state: &AppState, headers: &HeaderMap) -> String {
+fn upstream_query(
+    raw_query: Option<&str>,
+    state: &AppState,
+    headers: &HeaderMap,
+) -> (String, Option<seek::QueryTrace>) {
     let Some(query) = raw_query else {
-        return String::new();
+        return (String::new(), None);
     };
     let user_agent = headers.get("user-agent").and_then(|v| v.to_str().ok());
-    let rewritten = seek::rewrite_query(query, &seek_config(state), user_agent)
+    let cfg = seek_config(state);
+    // P0-2: what the engine read the window as, for /status + /api/diag. The
+    // forwarded bytes are still decided by `rewrite_query` below (and the
+    // trace never replaces that decision).
+    let trace = seek::trace_query(query, &cfg, user_agent);
+    let rewritten = seek::rewrite_query(query, &cfg, user_agent)
         .map(|rewrite| {
             // debug, not info: an HLS catch-up replays the query on every
             // segment request. An empty `parameter` means only the engine-only
             // pairs were stripped.
             if !rewrite.parameter.is_empty() {
                 tracing::debug!(
-                    "catch-up seek rewritten {}={} -> {}",
+                    "catch-up seek rewritten {}={} -> {} (rule {}, tz {} {:+}s)",
                     rewrite.parameter,
                     rewrite.from,
-                    rewrite.to
+                    rewrite.to,
+                    rewrite.rule,
+                    rewrite.tz_source,
+                    rewrite.tz_offset_secs
                 );
             }
             rewrite.query
         })
         .unwrap_or_else(|| query.to_string());
     // The admin token is ours: it must never reach the operator.
-    match crate::admin_token::strip_query_token(&rewritten) {
+    let query = match crate::admin_token::strip_query_token(&rewritten) {
         Some(stripped) => stripped,
         None => format!("?{}", rewritten),
-    }
+    };
+    (query, trace)
 }
 
 /// Header names the `/http/*` relay must never forward upstream.
@@ -2268,7 +2286,7 @@ pub async fn http_proxy(
         .map(|p| format!("/{}", p))
         .unwrap_or_else(|| "/".to_string());
     // Catch-up times are re-framed/shifted here when `[timeshift]` asks for it.
-    let query = upstream_query(raw_query.as_deref(), &state, &headers);
+    let (query, query_trace) = upstream_query(raw_query.as_deref(), &state, &headers);
     let path_query = format!("{}{}", path, query);
 
     tracing::info!("HTTP proxy {}:{}{}", host, port, path_query);
@@ -2301,6 +2319,9 @@ pub async fn http_proxy(
         state
             .unicast_sessions
             .begin(session_kind, session_mode, &host_port, &path, &peer);
+    if let Some(trace) = query_trace {
+        state.unicast_sessions.note_rewrite(&session, trace.into());
+    }
     // First request of this play: bind the session to its channel-library source
     // (so a zap retires the previous channel's row immediately) and remember the
     // target for the health marker written after the upstream handshake.
