@@ -815,6 +815,21 @@ fn check_suffix(suffix: &str) -> bool {
 mod tests {
     use super::*;
 
+    /// The multicast front server refuses the same replay parameter spellings
+    /// this module treats as catch-up (`DEFAULT_SEEK_NAMES` +
+    /// `CATCHUP_MARKER_NAMES`), so the two paths cannot drift apart.
+    #[test]
+    fn multicast_guard_covers_every_catchup_parameter_name() {
+        for name in DEFAULT_SEEK_NAMES.iter().chain(CATCHUP_MARKER_NAMES.iter()) {
+            assert!(
+                omni_core_network::splice_server::BUILTIN_SEEK_PARAMS
+                    .iter()
+                    .any(|n| n.eq_ignore_ascii_case(name)),
+                "front server guard misses catch-up parameter `{name}`"
+            );
+        }
+    }
+
     fn cfg<'a>() -> SeekConfig<'a> {
         SeekConfig {
             enabled: true,

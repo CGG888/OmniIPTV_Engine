@@ -449,6 +449,20 @@ async fn run_server(
         max_subscriptions,
         strict_ts_probe: net.strict_ts_probe,
         snapshot: settings.snapshot.to_snapshot_cfg(),
+        // The unicast proxy's catch-up detection also accepts the configured
+        // `[timeshift] seek_name` / `seek_end_name`; hand the same names to the
+        // front server so a replay request on a multicast URL is refused with
+        // an explicit 409 instead of silently playing live.
+        seek_params: [
+            settings.timeshift.seek_name.as_deref(),
+            settings.timeshift.seek_end_name.as_deref(),
+        ]
+        .into_iter()
+        .flatten()
+        .map(str::trim)
+        .filter(|n| !n.is_empty())
+        .map(str::to_string)
+        .collect(),
     };
     if !net.strict_ts_probe {
         info!("strict_ts_probe disabled: stream mode is decided by the first datagram only");

@@ -749,6 +749,82 @@ fn source_quality_rank(src: &OutSource) -> u8 {
     }
 }
 
+/// Merge a parameter-only catch-up segment (`?playseek=…`, `&starttime=…`, or a
+/// bare `playseek=…`) into an absolute live URL without disturbing its existing
+/// query: a URL that already carries `?token=…` gets `&`, not a second `?`.
+fn append_catchup_segment(live_url: &str, segment: &str) -> String {
+    let t = segment.trim();
+    let rest = t
+        .strip_prefix('?')
+        .or_else(|| t.strip_prefix('&'))
+        .unwrap_or(t);
+    let sep = if live_url.contains('?') { '&' } else { '?' };
+    format!("{}{}{}", live_url, sep, rest)
+}
+
+/// The channel-level catch-up projection: the tuple chosen from the channel's
+/// best replay-capable unicast source, plus what is needed to resolve it for
+/// entries that cannot carry an appended parameter segment.
+///
+/// A parameter-only template (`?playseek=…`) has `append` semantics: the player
+/// appends it to **the entry's own live URL**. That is only valid while that
+/// entry is unicast. Written onto a multicast entry (`/rtp/<ip>:<port>`), the
+/// appended window lands on the multicast front server, which has no past
+/// window at all and used to drop the query and silently play live. For those
+/// entries the replay request is resolved to an absolute template pointing at
+/// the channel's replay-capable unicast archive URL instead.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ChannelReplay {
+    /// Engine-mapped live URL of the replay-capable unicast source (no `$tag`).
+    unicast_url: String,
+    /// Mode word for the unicast entry (`append` when parameter-only).
+    mode: String,
+    /// Engine-mapped template as stored (`?…` stays parameter-only).
+    template: String,
+    /// `catchup-days` of the replay-capable source — the advertised window.
+    days: Option<u32>,
+}
+
+impl ChannelReplay {
+    fn plain(&self) -> (String, String, Option<u32>) {
+        (self.mode.clone(), self.template.clone(), self.days)
+    }
+
+    /// Parameter-only template resolved against the channel's unicast archive
+    /// URL: an absolute URL opened directly by the player (`catchup="default"`),
+    /// independent of the live entry it hangs off.
+    fn absolute(&self) -> (String, String, Option<u32>) {
+        (
+            "default".to_string(),
+            append_catchup_segment(&self.unicast_url, &self.template),
+            self.days,
+        )
+    }
+
+    /// Catch-up trio for one M3U entry. A parameter-only template is kept as
+    /// `append` only when this entry's own live URL is unicast; a multicast
+    /// entry gets the absolute archive URL so the request reaches the unicast
+    /// proxy (`/http/*` or `/rtsp/*`, i.e. `seek.rs`), never `/rtp/*`.
+    pub fn for_entry(&self, entry_url: &str) -> (String, String, Option<u32>) {
+        if is_parameter_only(&self.template) && !is_unicast_url(entry_url) {
+            self.absolute()
+        } else {
+            self.plain()
+        }
+    }
+
+    /// Catch-up trio for the channel-level JSON export, where one tuple applies
+    /// to every URL in `sources[]`: a parameter-only template is only safe when
+    /// every source is unicast.
+    fn for_channel(&self, sources: &[OutSource]) -> (String, String, Option<u32>) {
+        if is_parameter_only(&self.template) && sources.iter().any(|s| !is_unicast_url(&s.url)) {
+            self.absolute()
+        } else {
+            self.plain()
+        }
+    }
+}
+
 /// Catch-up metadata to export for **every entry of one channel**: the channel's
 /// best unicast source supplies the replay URL.
 ///
@@ -756,29 +832,34 @@ fn source_quality_rank(src: &OutSource) -> u8 {
 /// source order, i.e. the operator priority the list was imported with. Players
 /// read `catchup*` per EXTINF entry and keep the first entry of a channel, so a
 /// multicast-first list (our ordering) would otherwise lose replay entirely:
-/// writing the same channel-level trio onto all entries keeps it whichever entry
-/// the player picks. The multicast stream itself cannot be time-shifted — only
-/// the replay request resolves to the unicast archive URL.
+/// every entry of a channel gets the channel-level trio, so replay survives
+/// whichever entry the player picks. The multicast stream itself cannot be
+/// time-shifted — only the replay request resolves to the unicast archive URL
+/// (see [`ChannelReplay::for_entry`] for why a multicast entry must not receive
+/// an `append` template).
 ///
 /// SrcBox is one such client: its parser creates one channel per EXTINF and
 /// stores `catchup-source` on that channel; `ArchiveUrlBuilder.ResolveArchiveUrl`
-/// opens that template directly, independently of the live entry's URL. Keeping
-/// the tags only on a unicast entry leaves the multicast-first channel without
-/// catch-up and timeshift controls.
-pub fn channel_catchup(
-    c: &OutChannel,
-    base: &str,
-    cfg: &CatchupCfg<'_>,
-) -> Option<(String, String, Option<u32>)> {
-    let mut best: Option<(u8, (String, String, Option<u32>))> = None;
+/// opens an absolute template directly, independently of the live entry's URL,
+/// and only falls back to appending when the template is parameter-only.
+pub fn channel_catchup(c: &OutChannel, base: &str, cfg: &CatchupCfg<'_>) -> Option<ChannelReplay> {
+    let mut best: Option<(u8, ChannelReplay)> = None;
     for src in &c.sources {
         if !is_unicast_url(&src.url) {
             continue;
         }
-        if let Some(out) = catchup_out_cfg(src, base, cfg) {
+        if let Some((mode, template, days)) = catchup_out_cfg(src, base, cfg) {
             let rank = source_quality_rank(src);
             if best.as_ref().map(|(r, _)| rank > *r).unwrap_or(true) {
-                best = Some((rank, out));
+                best = Some((
+                    rank,
+                    ChannelReplay {
+                        unicast_url: engine_url(&src.url, base),
+                        mode,
+                        template,
+                        days,
+                    },
+                ));
             }
         }
     }
@@ -786,19 +867,21 @@ pub fn channel_catchup(
 }
 
 /// One full M3U entry. Replay attributes are channel-level metadata chosen once
-/// by [`channel_catchup`], never derived from this entry's live URL: the live
-/// source may be multicast while the archive request goes to the channel's
-/// replay-capable unicast source.
+/// by [`channel_catchup`]; how they are stated depends on this entry's own live
+/// URL (see [`ChannelReplay::for_entry`]).
 fn m3u_entry_for_source(
     c: &OutChannel,
     src: &OutSource,
     pos: usize,
     indexed: bool,
     base: &str,
-    channel_catchup_cfg: Option<&(String, String, Option<u32>)>,
+    channel_replay: Option<&ChannelReplay>,
 ) -> M3uEntry {
-    let (catchup, catchup_source, catchup_days) = match channel_catchup_cfg {
-        Some((mode, template, days)) => (Some(mode.clone()), Some(template.clone()), *days),
+    let (catchup, catchup_source, catchup_days) = match channel_replay {
+        Some(replay) => {
+            let (mode, template, days) = replay.for_entry(&src.url);
+            (Some(mode), Some(template), days)
+        }
         None => (None, None, None),
     };
     M3uEntry {
@@ -883,12 +966,13 @@ async fn build_m3u(
     );
     for c in &channels {
         // Catch-up travels with the channel, not the individual source: the best
-        // unicast source feeds the replay URL of every entry (multicast included),
-        // so a player that keeps the first entry of a channel still sees replay.
-        let channel_catchup_cfg = channel_catchup(c, &base, &catchup_cfg);
+        // unicast source feeds the replay URL of every entry (multicast entries
+        // included), so a player that keeps the first entry of a channel still
+        // sees replay. A parameter-only template becomes an absolute archive URL
+        // on multicast entries — see `ChannelReplay::for_entry`.
+        let channel_replay = channel_catchup(c, &base, &catchup_cfg);
         for (i, src) in c.sources.iter().enumerate() {
-            let entry =
-                m3u_entry_for_source(c, src, i, indexed, &base, channel_catchup_cfg.as_ref());
+            let entry = m3u_entry_for_source(c, src, i, indexed, &base, channel_replay.as_ref());
             out.push_str(&entry.to_extinf());
             out.push('\n');
         }
@@ -949,8 +1033,11 @@ pub async fn export_json(
             Value::Array(mapped.into_iter().map(Value::String).collect()),
         );
         // Catch-up of the channel's best unicast source, under the same rule as
-        // the M3U export (the multicast entries advertise it too).
-        if let Some((mode, template, days)) = channel_catchup(c, &base, &catchup_cfg) {
+        // the M3U export: one tuple covers every URL in `sources[]`, so a
+        // parameter-only template is resolved to an absolute archive URL when
+        // any listed source is multicast (see `ChannelReplay::for_channel`).
+        if let Some(replay) = channel_catchup(c, &base, &catchup_cfg) {
+            let (mode, template, days) = replay.for_channel(&c.sources);
             m.insert("catchup".into(), Value::String(mode));
             m.insert("catchup_source".into(), Value::String(template));
             if let Some(d) = days {
@@ -1409,8 +1496,8 @@ mod tests {
                 Some("rtsp://183.59.168.166/PLTV/x.smil?playseek=${(b)YmdHMS}-${(e)YmdHMS}"),
             ),
         ]);
-        let (mode, template, days) =
-            channel_catchup(&c, BASE, &CatchupCfg::off()).expect("channel has replay");
+        let replay = channel_catchup(&c, BASE, &CatchupCfg::off()).expect("channel has replay");
+        let (mode, template, days) = replay.plain();
         assert_eq!(mode, "default");
         assert!(template.contains("/rtsp/"));
         assert!(template.contains("playseek=${(b)YmdHMS}-${(e)YmdHMS}"));
@@ -1445,9 +1532,12 @@ mod tests {
                 Some("rtsp://h/hd.smil?playseek=${(b)YmdHMS}-${(e)YmdHMS}"),
             ),
         ]);
-        let (_, template, _) =
-            channel_catchup(&c, BASE, &CatchupCfg::off()).expect("channel has replay");
-        assert!(template.contains("uhd.smil"), "UHD wins: {template}");
+        let replay = channel_catchup(&c, BASE, &CatchupCfg::off()).expect("channel has replay");
+        assert!(
+            replay.template.contains("uhd.smil"),
+            "UHD wins: {}",
+            replay.template
+        );
 
         // Two HD sources: the first stored one (operator order) wins.
         let c = channel_with(vec![
@@ -1462,11 +1552,11 @@ mod tests {
                 Some("rtsp://h/hd-b.smil?playseek=${(b)YmdHMS}"),
             ),
         ]);
-        let (_, template, _) =
-            channel_catchup(&c, BASE, &CatchupCfg::off()).expect("channel has replay");
+        let replay = channel_catchup(&c, BASE, &CatchupCfg::off()).expect("channel has replay");
         assert!(
-            template.contains("hd-a.smil"),
-            "stored order decides: {template}"
+            replay.template.contains("hd-a.smil"),
+            "stored order decides: {}",
+            replay.template
         );
     }
 
@@ -1494,13 +1584,18 @@ mod tests {
         let c = channel_with(vec![official_mcast, official_unicast, supplement_unicast]);
         let cfg = CatchupCfg::off();
         let replay = channel_catchup(&c, BASE, &cfg).expect("channel has replay");
-        assert!(replay.1.contains("/rtsp/h:554/official-hd.smil?playseek="));
+        assert!(replay
+            .template
+            .contains("/rtsp/h:554/official-hd.smil?playseek="));
 
         for (i, src) in c.sources.iter().enumerate() {
             let entry = m3u_entry_for_source(&c, src, i, false, BASE, Some(&replay));
             assert_eq!(entry.catchup.as_deref(), Some("default"), "entry {i}");
             assert_eq!(entry.catchup_days, Some(7), "entry {i}");
-            assert_eq!(entry.catchup_source.as_deref(), Some(replay.1.as_str()));
+            assert_eq!(
+                entry.catchup_source.as_deref(),
+                Some(replay.template.as_str())
+            );
             let extinf = entry.to_extinf();
             assert!(extinf.contains("catchup=\"default\""), "{extinf}");
             assert!(extinf.contains("catchup-days=\"7\""), "{extinf}");
@@ -1529,6 +1624,125 @@ mod tests {
         );
         assert!(entry.catchup.is_none() && entry.catchup_source.is_none());
         assert!(!entry.to_extinf().contains("catchup"));
+    }
+
+    /// Regression (D1): a parameter-only catch-up template has `append` semantics
+    /// — the player appends it to **the entry's own** live URL. Written onto a
+    /// multicast entry that produced `/rtp/<ip>:<port>?playseek=…`, which the
+    /// multicast front server used to ignore, silently playing live instead of
+    /// the requested replay. A multicast entry must therefore get an absolute
+    /// archive URL (the channel's replay-capable unicast source) and
+    /// `catchup="default"`, never an `append` parameter segment. The unicast
+    /// entry keeps `append` exactly as before.
+    #[test]
+    fn multicast_entries_never_get_an_appended_parameter_template() {
+        let mut mcast = tagged("rtp://239.1.1.1:1234", "组播-HD-50fps", None);
+        mcast.catchup = None;
+        let mut uni = OutSource {
+            url: "http://10.0.0.5:8080/live.smil".to_string(),
+            tag: Some("单播-HD-50fps".to_string()),
+            catchup: Some("default".to_string()),
+            catchup_source: Some(
+                "?playseek=${(b)yyyyMMddHHmmss|UTC}-${(e)yyyyMMddHHmmss|UTC}".to_string(),
+            ),
+            catchup_days: Some(7),
+        };
+        let c = channel_with(vec![mcast, uni.clone()]);
+        let cfg = CatchupCfg::off();
+        let replay = channel_catchup(&c, BASE, &cfg).expect("channel has replay");
+
+        // Unicast entry: unchanged — parameter-only template + append.
+        let u = m3u_entry_for_source(&c, &c.sources[1], 1, false, BASE, Some(&replay));
+        assert_eq!(u.catchup.as_deref(), Some("append"));
+        assert_eq!(
+            u.catchup_source.as_deref(),
+            Some("?playseek=${(b)yyyyMMddHHmmss|UTC}-${(e)yyyyMMddHHmmss|UTC}")
+        );
+        assert_eq!(u.catchup_days, Some(7));
+
+        // Multicast entry: absolute archive URL through the engine, `default`.
+        let m = m3u_entry_for_source(&c, &c.sources[0], 0, false, BASE, Some(&replay));
+        assert_eq!(m.catchup.as_deref(), Some("default"));
+        assert_eq!(m.catchup_days, Some(7), "window is preserved, not invented");
+        let src = m.catchup_source.as_deref().expect("catch-up source");
+        assert_eq!(
+            src,
+            "http://192.168.1.1:8080/http/10.0.0.5:8080/live.smil?playseek=${(b)yyyyMMddHHmmss|UTC}-${(e)yyyyMMddHHmmss|UTC}"
+        );
+        assert!(!src.starts_with('?') && !src.starts_with('&'));
+        // The live URL of the multicast entry is untouched (still multicast).
+        assert!(m.url.contains("/rtp/239.1.1.1:1234$"));
+        // The EPG/playlist identity of both entries is unchanged.
+        assert_eq!(m.tvg_id, u.tvg_id);
+        let extinf = m.to_extinf();
+        assert!(
+            extinf.contains(
+                "catchup=\"default\" catchup-source=\"http://192.168.1.1:8080/http/10.0.0.5:8080/live.smil?playseek="
+            ),
+            "{extinf}"
+        );
+
+        // A live URL that already carries a query gets `&` — never a second `?`.
+        uni.url = "http://10.0.0.5:8080/live.smil?token=abc".to_string();
+        let c = channel_with(vec![
+            tagged("rtp://239.1.1.1:1234", "组播-HD-50fps", None),
+            uni.clone(),
+        ]);
+        let replay = channel_catchup(&c, BASE, &cfg).expect("channel has replay");
+        let m = m3u_entry_for_source(&c, &c.sources[0], 0, false, BASE, Some(&replay));
+        assert_eq!(
+            m.catchup_source.as_deref(),
+            Some("http://192.168.1.1:8080/http/10.0.0.5:8080/live.smil?token=abc&playseek=${(b)yyyyMMddHHmmss|UTC}-${(e)yyyyMMddHHmmss|UTC}")
+        );
+
+        // Fallback-synthesized segment on a channel with no stored template:
+        // the multicast entry still gets the absolute form, multicast-only gets nothing.
+        let fb = CatchupCfg {
+            fallback: true,
+            seek_name: None,
+            seek_end_name: None,
+            default_timezone: None,
+        };
+        uni.catchup_source = None;
+        uni.catchup_days = None;
+        let mut mcast_live = tagged("rtp://239.1.1.1:1234", "组播-HD-50fps", None);
+        mcast_live.catchup = None;
+        mcast_live.catchup_source = None;
+        let c = channel_with(vec![mcast_live, uni.clone()]);
+        let replay = channel_catchup(&c, BASE, &fb).expect("fallback replay");
+        let m = m3u_entry_for_source(&c, &c.sources[0], 0, false, BASE, Some(&replay));
+        assert_eq!(m.catchup.as_deref(), Some("default"));
+        assert_eq!(
+            m.catchup_source.as_deref(),
+            Some("http://192.168.1.1:8080/http/10.0.0.5:8080/live.smil?token=abc&playseek=${(b)yyyyMMddHHmmss|UTC}-${(e)yyyyMMddHHmmss|UTC}")
+        );
+        let live_only = channel_with(vec![tagged("rtp://239.1.1.9:1234", "组播-HD-50fps", None)]);
+        assert!(channel_catchup(&live_only, BASE, &fb).is_none());
+
+        // Restore the stored parameter-only template for the JSON checks.
+        uni.catchup_source =
+            Some("?playseek=${(b)yyyyMMddHHmmss|UTC}-${(e)yyyyMMddHHmmss|UTC}".to_string());
+
+        // JSON export carries one tuple for the whole `sources[]`: a
+        // parameter-only template must be resolved to absolute when any source
+        // in the list is multicast, while a unicast-only list keeps `append`.
+        let c = channel_with(vec![
+            tagged("rtp://239.1.1.1:1234", "组播-HD-50fps", None),
+            uni.clone(),
+        ]);
+        let replay = channel_catchup(&c, BASE, &cfg).expect("channel has replay");
+        let (mode, template, days) = replay.for_channel(&c.sources);
+        assert_eq!(mode, "default");
+        assert!(template.starts_with("http://192.168.1.1:8080/http/10.0.0.5:8080/live.smil?"));
+        assert_eq!(days, None);
+        let c = channel_with(vec![uni]);
+        let replay = channel_catchup(&c, BASE, &cfg).expect("channel has replay");
+        let (mode, template, _) = replay.for_channel(&c.sources);
+        assert_eq!(mode, "append");
+        assert_eq!(
+            template,
+            "?playseek=${(b)yyyyMMddHHmmss|UTC}-${(e)yyyyMMddHHmmss|UTC}"
+        );
     }
 
     /// The EPG hint must be cache-busted: players key their XMLTV cache by URL and

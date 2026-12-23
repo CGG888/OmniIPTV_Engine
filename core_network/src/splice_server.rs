@@ -68,6 +68,13 @@ pub struct FrontServerConfig {
     /// default; when on, the front server answers `X-Request-Snapshot: 1` /
     /// `Accept: image/jpeg` / `?snapshot=1` on the stream URL with a JPEG.
     pub snapshot: SnapshotCfg,
+    /// Operator seek parameter names configured via `[timeshift] seek_name` /
+    /// `seek_end_name` (empty when unset). A multicast join can never satisfy a
+    /// replay window, so any request carrying one of these (or one of the
+    /// built-in names) is refused with `409 Conflict` instead of silently
+    /// playing live. Kept as a list so the front server shares the unicast
+    /// proxy's wording without depending on its settings type.
+    pub seek_params: Vec<String>,
 }
 
 /// Start the front server on a background thread. Blocks forever on accept.
@@ -115,12 +122,19 @@ pub fn start_front_server(
                     let backend = cfg.backend_addr;
                     let miface = cfg.multicast_interface.clone();
                     let fcc_iface = cfg.fcc_interface.clone();
+                    let seek_params = cfg.seek_params.clone();
                     let registry = Arc::clone(&registry);
                     let policy = Arc::clone(&policy);
                     let _ = thread::spawn(move || {
-                        if let Err(e) =
-                            handle_client(stream, backend, miface, fcc_iface, registry, policy)
-                        {
+                        if let Err(e) = handle_client(
+                            stream,
+                            backend,
+                            miface,
+                            fcc_iface,
+                            seek_params,
+                            registry,
+                            policy,
+                        ) {
                             // ConnectionReset/BrokenPipe are normal client disconnects.
                             if e.kind() != io::ErrorKind::ConnectionReset
                                 && e.kind() != io::ErrorKind::BrokenPipe
@@ -235,6 +249,7 @@ fn handle_client(
     backend: SocketAddr,
     miface: Option<String>,
     fcc_iface: Option<String>,
+    seek_params: Vec<String>,
     registry: Arc<ChannelRegistry>,
     policy: Arc<SourcePolicy>,
 ) -> io::Result<()> {
@@ -321,7 +336,15 @@ fn handle_client(
         }
 
         return handle_rtp_subscribe(
-            client, &head, addr_path, query, miface, fcc_iface, registry, policy,
+            client,
+            &head,
+            addr_path,
+            query,
+            &seek_params,
+            miface,
+            fcc_iface,
+            registry,
+            policy,
         );
     }
 
@@ -355,6 +378,70 @@ fn handle_client(
         debug!(path = %target, ws_upgrade = %ws_upgrade, "tunneling request to backend");
     }
     tunnel_to_backend(client, backend, &head, &peer, !ws_upgrade)
+}
+
+/// Query parameters that mean "this request asks for a replay window".
+///
+/// Must stay in sync with the unicast proxy's catch-up detection (`seek.rs`:
+/// `DEFAULT_SEEK_NAMES` + `CATCHUP_MARKER_NAMES`) so the multicast path refuses
+/// exactly the requests the unicast path handles as catch-up. The operator's
+/// configured `[timeshift] seek_name` / `seek_end_name` arrive through
+/// [`FrontServerConfig::seek_params`]. A parameter present with an **empty**
+/// value means "no seek" (`starttime=` is how live unicast URLs spell it) and
+/// is not a replay request.
+pub const BUILTIN_SEEK_PARAMS: [&str; 7] = [
+    "playseek",
+    "tvdr",
+    "starttime",
+    "endtime",
+    "ztestarttime",
+    "zteendtime",
+    "prog_time",
+];
+
+/// First non-empty replay-window parameter in `query`, if any (case-insensitive
+/// whole-name match, same rule as the unicast path).
+fn find_seek_param(query: Option<&str>, extra: &[String]) -> Option<String> {
+    let query = query?;
+    let query = query.strip_prefix('?').unwrap_or(query);
+    for pair in query.split('&') {
+        let Some((key, value)) = pair.split_once('=') else {
+            continue;
+        };
+        if value.is_empty() {
+            continue;
+        }
+        let key = key.trim();
+        let wanted = BUILTIN_SEEK_PARAMS
+            .iter()
+            .any(|name| key.eq_ignore_ascii_case(name))
+            || extra
+                .iter()
+                .any(|name| key.eq_ignore_ascii_case(name.trim()));
+        if wanted {
+            return Some(key.to_string());
+        }
+    }
+    None
+}
+
+/// `409 Conflict` response for a replay request that reached the multicast
+/// path. The body names the offending parameter and points at the unicast
+/// catch-up URL, so a player/operator log shows why nothing was played.
+fn seek_rejected_response(param: &str) -> String {
+    let body = format!(
+        "multicast source has no catch-up window: `{}` cannot be served on /rtp/. Use the channel's unicast catch-up URL (catchup-source) instead.\n",
+        param
+    );
+    format!(
+        "HTTP/1.1 409 Conflict\r\n\
+         Content-Type: text/plain; charset=utf-8\r\n\
+         Content-Length: {}\r\n\
+         Cache-Control: no-store\r\n\
+         Connection: close\r\n\r\n{}",
+        body.len(),
+        body
+    )
 }
 
 /// Strip the `$quality-tag` tail some playlists append to a media URL
@@ -393,6 +480,7 @@ fn handle_rtp_subscribe(
     head: &[u8],
     addr_path: &str,
     query: Option<&str>,
+    seek_params: &[String],
     miface: Option<String>,
     fcc_iface: Option<String>,
     registry: Arc<ChannelRegistry>,
@@ -433,6 +521,24 @@ fn handle_rtp_subscribe(
         .peer_addr()
         .unwrap_or_else(|_| SocketAddr::from(([0, 0, 0, 0], 0)));
     let peer = peer_addr.to_string();
+
+    // --- Replay window on a multicast join: refuse explicitly ----------------
+    // A multicast source has no past window: it can only play live. The unicast
+    // proxy (`/http/*`, `/rtsp/*`) interprets these very parameters as a
+    // catch-up / timeshift request; if such a request ever reaches `/rtp/`
+    // (e.g. a player appending `catchup-source` to a multicast entry), dropping
+    // the query would silently play live instead of the replay the client asked
+    // for. Refuse with 409 before admission so a doomed request also cannot
+    // promote a backup source under follow mode or create a session.
+    if let Some(param) = find_seek_param(query, seek_params) {
+        warn!(
+            "rtp seek rejected {}:{} requested by {}: `{}` asks for a replay window but a multicast source has no past window",
+            multicast_ip, port, peer, param
+        );
+        let _ = client.write_all(seek_rejected_response(&param).as_bytes());
+        let _ = client.flush();
+        return Ok(());
+    }
 
     // --- Join admission: one active source per logical channel --------------
     // A player may hold several candidate URLs per channel and request them
@@ -2432,6 +2538,63 @@ mod tests {
         // No tag, and a genuine `$` before a slash, are left untouched.
         assert_eq!(strip_quality_tag("239.77.0.86:5146"), "239.77.0.86:5146");
         assert_eq!(strip_quality_tag("a$b/c"), "a$b/c");
+    }
+
+    /// A multicast join can never serve a replay window: the parameter names
+    /// recognised here must match what the unicast proxy treats as catch-up
+    /// (`seek.rs`), and an empty value (`starttime=`, the live unicast spelling)
+    /// is not a seek request.
+    #[test]
+    fn detects_replay_window_parameters_on_the_multicast_path() {
+        assert_eq!(find_seek_param(None, &[]), None);
+        assert_eq!(find_seek_param(Some(""), &[]), None);
+        assert_eq!(find_seek_param(Some("fcc=1.2.3.4:9000"), &[]), None);
+        assert_eq!(find_seek_param(Some("starttime="), &[]), None);
+        assert_eq!(
+            find_seek_param(
+                Some("fcc=1.2.3.4:9000&playseek=20240101120000-20240101130000"),
+                &[],
+            ),
+            Some("playseek".to_string())
+        );
+        // ZTE two-parameter form and the HLS segment bookkeeping names.
+        for q in [
+            "starttime=20240101120000&endtime=20240101130000",
+            "prog_time=20240101120000",
+            "ztestarttime=20240101120100",
+            "zteendtime=20240101130000",
+            "tvdr=20240101120000",
+        ] {
+            assert!(find_seek_param(Some(q), &[]).is_some(), "{q}");
+        }
+        // Configured `[timeshift] seek_name` / `seek_end_name` count too.
+        let extra = vec!["myseek".to_string(), "endseek".to_string()];
+        assert_eq!(
+            find_seek_param(Some("FCC=1.2.3.4:9000&MySeek=20240101120000"), &extra),
+            Some("MySeek".to_string())
+        );
+        assert_eq!(find_seek_param(Some("myseek="), &extra), None);
+    }
+
+    /// The 409 names the offending parameter and points at the catch-up URL.
+    #[test]
+    fn replay_rejection_is_an_explicit_409() {
+        let resp = seek_rejected_response("playseek");
+        assert!(resp.starts_with("HTTP/1.1 409 Conflict\r\n"));
+        assert!(resp.contains("Content-Type: text/plain; charset=utf-8"));
+        assert!(resp.contains("playseek"));
+        assert!(resp.contains("no catch-up window"));
+        let (head, body) = resp.split_once("\r\n\r\n").unwrap();
+        let len_line = head
+            .lines()
+            .find(|l| l.starts_with("Content-Length:"))
+            .unwrap();
+        let len: usize = len_line
+            .trim_start_matches("Content-Length:")
+            .trim()
+            .parse()
+            .unwrap();
+        assert_eq!(len, body.len());
     }
 
     /// Upstream burst loss must be visible: it is the one defect that shows as
