@@ -194,6 +194,16 @@ function ifBuild(cfg, set, logos, epgOn, lgOn) {
   listHtml.push(ifToggleRow("JSON 频道列表", json, "export_json_enabled", "/iptv.json",
     "TVBox / 影视壳订阅：name / url / logo / group / tvg / sources[]",
     "开关即时生效并持久化（缺省开）", ifBtn("view", ifUrl("/iptv.json"), "预览原始 JSON")));
+  // 符号播放入口（需 config.toml 的 [playback] symbolic_enabled = true；未开启时
+  // style=play 自动回落 legacy，不会破坏现有列表）
+  listHtml.push(ifRow("M3U 符号列表", "/iptv.m3u?style=play",
+    "keyed 导出：/play/&lt;频道key&gt;[/&lt;源key&gt;]，媒体地址与账号参数不出现；需在 config.toml 开启 [playback] symbolic_enabled = true（未开启时回落 legacy）",
+    "", ifBtn("copy", ifUrl("/iptv.m3u?style=play")) + ifBtn("open", ifUrl("/iptv.m3u?style=play")) +
+    ifBtn("view", ifUrl("/iptv.m3u?style=play"), "预览 keyed 列表")));
+  listHtml.push(ifRow("JSON 符号列表", "/iptv.json?style=play",
+    "同 /iptv.json，但 url / sources[] / catchup_source 使用 /play key 地址，并附带 key / sources_detail",
+    "", ifBtn("copy", ifUrl("/iptv.json?style=play")) + ifBtn("open", ifUrl("/iptv.json?style=play")) +
+    ifBtn("view", ifUrl("/iptv.json?style=play"), "预览 keyed JSON")));
   listHtml.push("</tbody></table>");
   listHtml.push('<p class="note" style="padding:10px 16px 14px">地址以打开本页的主机为前缀，可用 <code>?base=http://公网域名:端口</code> 覆盖；列表引用本机的 /epg.xml 与 /logos/。</p></div>');
 

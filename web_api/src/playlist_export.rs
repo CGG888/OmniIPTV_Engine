@@ -991,23 +991,27 @@ fn keyed_url_for_source(
             }
         }
         SourceKind::Http => {
-            let prefix = if single_source {
-                format!("/play/{}", channel_key)
-            } else {
-                format!("/play/{}/{}", channel_key, src.source_key)
-            };
-            // Always keep the source's basename as a sub-path: an HLS playlist
+            // Keep the source's basename as a sub-path: an HLS playlist
             // (detected by suffix or upstream Content-Type) resolves its
             // relative segment references against this URL, and they must stay
             // under `/play/<channel>/<source>/` (mapped back onto the source
-            // directory by the keyed handler).
+            // directory by the keyed handler). Because that sub-path adds a
+            // third segment, an HTTP URL always carries the source key —
+            // otherwise `/play/<channel>/index.m3u8` would be ambiguous with
+            // the `<channel>/<sourceKey>` form.
+            let prefix = format!("/play/{}/{}", channel_key, src.source_key);
             let name = src.path.rsplit('/').next().unwrap_or("");
             if name.is_empty() {
-                prefix
+                if single_source {
+                    format!("/play/{}", channel_key)
+                } else {
+                    prefix
+                }
             } else {
                 format!("{}/{}", prefix, name)
             }
         }
+        SourceKind::HttpsDirect => return Some(src.url.clone()),
         _ => return None,
     };
     Some(abs_url(base, &path))

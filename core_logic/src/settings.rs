@@ -230,11 +230,6 @@ pub struct PlaybackSettings {
     /// (`/play/<key>` addresses). `play` still requires `symbolic_enabled`.
     #[serde(default = "default_export_style")]
     pub export_style: String,
-    /// Optional keyed forms on the legacy prefixes (`/rtp/<key>`,
-    /// `/rtsp/<key>`, `/http/<key>`). Off by default: `/rtsp/<host>/…` may
-    /// legitimately start with a hostname that looks like a key.
-    #[serde(default)]
-    pub legacy_keyed_prefixes: bool,
     /// Keep `https://` sources as direct URLs in keyed exports (the engine has
     /// no TLS proxy, so it cannot hide them). When false, they are skipped.
     #[serde(default = "default_true")]
@@ -254,7 +249,6 @@ impl Default for PlaybackSettings {
         Self {
             symbolic_enabled: false,
             export_style: default_export_style(),
-            legacy_keyed_prefixes: false,
             include_https: true,
         }
     }

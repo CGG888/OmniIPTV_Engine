@@ -230,6 +230,9 @@ async fn diag_db_snapshot(db: &sqlx::Pool<sqlx::Sqlite>) -> std::sync::Arc<DiagD
 pub(crate) async fn build_diag(state: &Arc<AppState>) -> Value {
     use std::time::{SystemTime, UNIX_EPOCH};
 
+    // Symbolic playback keys are copied onto the channel/source rows below
+    // (additive diagnostic fields).
+    let playback_snapshot = state.playback_catalog.snapshot();
     let ts_ms = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_millis() as u64)
@@ -507,9 +510,11 @@ pub(crate) async fn build_diag(state: &Arc<AppState>) -> Value {
                 .map(|t| !t.trim().is_empty())
                 .unwrap_or(false))
                 || alias_pks.contains(&(c.id as i64));
+            let play_key = playback_snapshot.by_channel_id.get(&c.id).cloned();
             json!({
                 "id": c.id,
                 "name": c.name.clone(),
+                "play_key": play_key,
                 "active_source": eff_active,
                 "group": meta.and_then(|m| m.0.clone()),
                 "logo": meta.and_then(|m| m.1.clone()),
@@ -540,9 +545,13 @@ pub(crate) async fn build_diag(state: &Arc<AppState>) -> Value {
                         let data = data_by_source
                             .get(&(c.id as i64, i as i64))
                             .map(|(st, at)| json!({ "state": st, "at_ms": at }));
+                        let source_key = playback_snapshot
+                            .source_for_url(c.id, &s.url)
+                            .map(|r| r.source_key.clone());
                         json!({
                             "id": s.id,
                             "name": s.name.clone(),
+                            "source_key": source_key,
                             "url": s.url.clone(),
                             "priority": s.priority,
                             "domain": s.domain.clone(),
@@ -726,6 +735,16 @@ pub(crate) async fn build_diag(state: &Arc<AppState>) -> Value {
                     v
                 })
                 .collect::<Vec<Value>>(),
+        },
+        "playback": {
+            "symbolic_enabled": state.settings.playback.symbolic_enabled,
+            "export_style": state.settings.playback.effective_export_style(),
+            "catalog_version": playback_snapshot.version,
+            "catalog_ready": playback_snapshot.ready,
+            "channels": playback_snapshot.channel_count,
+            "sources": playback_snapshot.source_count,
+            "built_at_ms": playback_snapshot.built_at_ms,
+            "last_error": state.playback_catalog.last_error(),
         },
         "ws_console": {
             "connections": state.ws_connection_count(),
@@ -1049,6 +1068,10 @@ pub async fn list_channels(
         .unwrap_or(false);
 
     let channels = state.channel_manager.read().await.get_channels().await;
+    // Symbolic playback keys (additive fields: existing console/API consumers
+    // ignore them). `play_key` is the channel key; each source row may carry
+    // its own stable `source_key`.
+    let playback_snapshot = state.playback_catalog.snapshot();
 
     // EPG/logos meta maps (only loaded when requested): number -> meta tuple,
     // number -> logo_registry status.
@@ -1099,6 +1122,10 @@ pub async fn list_channels(
             let mut map = HashMap::new();
             map.insert("id".to_string(), json!(c.id));
             map.insert("name".to_string(), json!(c.name));
+            map.insert(
+                "play_key".to_string(),
+                json!(playback_snapshot.by_channel_id.get(&c.id)),
+            );
             map.insert("active_source".to_string(), json!(c.active_source));
             if include_meta {
                 let (group, logo, tvg, fcc, locks) = meta_by_number
@@ -1688,6 +1715,12 @@ pub async fn play_entry(
         .map(strip_quality_suffix)
         .map(|q| q.trim_start_matches('?').to_string())
         .unwrap_or_default();
+    if client_query.len() > 4096 || client_query.chars().any(|c| c.is_control()) {
+        return Err(ApiResponse::<Value>::error_with_status(
+            StatusCode::BAD_REQUEST,
+            "invalid query",
+        ));
+    }
     let profile = source.effective_profile(&state.settings);
     let seek_cfg = profile.as_config(state.settings.timeshift.enabled);
 
@@ -1746,6 +1779,12 @@ pub async fn play_entry(
             rtsp_proxy_inner(state, None, Some(merged), headers, Some(pre)).await
         }
         SourceKind::Multicast => {
+            if subpath.is_some() {
+                return Err(ApiResponse::<Value>::error_with_status(
+                    StatusCode::NOT_FOUND,
+                    "multicast sources have no sub-paths",
+                ));
+            }
             keyed_multicast_response(
                 &state,
                 &headers,
@@ -2161,15 +2200,16 @@ async fn rtsp_proxy_inner(
                     StatusCode::BAD_GATEWAY,
                     format!(
                         "RTSP DESCRIBE still redirected after {} hops (last Location: {})",
-                        RTSP_MAX_REDIRECTS, location
+                        RTSP_MAX_REDIRECTS,
+                        redact_url_for_log(&location)
                     ),
                 ));
             }
             tracing::info!(
                 "RTSP DESCRIBE redirected ({}) {} -> {}",
                 reply.status,
-                target.url(),
-                location
+                redact_url_for_log(&target.url()),
+                redact_url_for_log(&location)
             );
             target = upstream::resolve_rtsp_redirect(&target, &location)
                 .map_err(|e| ApiResponse::<Value>::error_with_status(StatusCode::BAD_GATEWAY, e))?;
@@ -9072,5 +9112,327 @@ mod source_rewrite_identity_tests {
 
         drop(state);
         let _ = std::fs::remove_file(path);
+    }
+}
+
+#[cfg(test)]
+mod keyed_hls_tests {
+    use super::*;
+    use crate::playback_catalog::{keyed_target, merge_keyed_query, merge_keyed_query_for_subpath};
+    use axum::http::HeaderMap;
+    use std::sync::Mutex as StdMutex;
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+    use tokio::net::TcpListener;
+
+    async fn spawn_mock_hls() -> (u16, Arc<StdMutex<Vec<String>>>) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let seen = Arc::new(StdMutex::new(Vec::new()));
+        let seen2 = Arc::clone(&seen);
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                let seen = Arc::clone(&seen2);
+                tokio::spawn(async move {
+                    let mut buf = vec![0u8; 4096];
+                    let n = sock.read(&mut buf).await.unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]).to_string();
+                    let target = req
+                        .lines()
+                        .next()
+                        .and_then(|l| l.split_whitespace().nth(1))
+                        .unwrap_or("/")
+                        .to_string();
+                    seen.lock().unwrap().push(target.clone());
+                    let path = target.split('?').next().unwrap_or("/");
+                    let (status, ctype, body): (&str, &str, Vec<u8>) = match path {
+                        "/hls/index.m3u8" => (
+                            "200 OK",
+                            "application/vnd.apple.mpegurl",
+                            b"#EXTM3U\n#EXT-X-VERSION:3\n#EXTINF:4.0,\nseg1.ts?token=SEGTOKEN\n"
+                                .to_vec(),
+                        ),
+                        "/hls/seg1.ts" => ("200 OK", "video/mp2t", vec![0x47u8; 1880]),
+                        _ => ("404 Not Found", "text/plain", b"not found".to_vec()),
+                    };
+                    let head = format!(
+                        "HTTP/1.1 {}\r\nContent-Type: {}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        status,
+                        ctype,
+                        body.len()
+                    );
+                    let _ = sock.write_all(head.as_bytes()).await;
+                    let _ = sock.write_all(&body).await;
+                    let _ = sock.shutdown().await;
+                });
+            }
+        });
+        (port, seen)
+    }
+
+    async fn build_state_with_hls(port: u16) -> (Arc<AppState>, String, String) {
+        use crate::state::AppState;
+        use omni_core_logic::settings::Settings;
+        use omni_core_network::{ChannelCfg, ChannelRegistry, PlaybackLookup, SourcePolicy};
+        let path = std::env::temp_dir().join(format!(
+            "omni-keyed-hls-{}-{}.db",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let cfg = omni_core_logic::database::DatabaseConfig::sqlite(path.to_str().unwrap());
+        let pool = omni_core_logic::database::create_pool(&cfg).await.unwrap();
+        omni_core_logic::database::run_migrations(&pool)
+            .await
+            .unwrap();
+        let url = format!(
+            "http://127.0.0.1:{}/hls/index.m3u8?accountinfo=UPSTREAMACCOUNT",
+            port
+        );
+        let catchup = format!(
+            "{}&playseek=${{(b)yyyyMMddHHmmss}}-${{(e)yyyyMMddHHmmss}}",
+            url
+        );
+        let sources = serde_json::json!([{
+            "id": 1,
+            "name": "单播-高清-50fps",
+            "url": url,
+            "priority": 1,
+            "role": "official",
+            "catchup": "default",
+            "catchup_source": catchup,
+            "catchup_days": 7,
+            "extra": {"tag": "单播-高清-50fps"}
+        }])
+        .to_string();
+        sqlx::query(
+            "INSERT INTO logical_channels (channel_id, name, number, epg_channel_id, sources, active_source)
+             VALUES ('hls', 'HLS测试', 42, 'HLSTEST', ?, 0)",
+        )
+        .bind(&sources)
+        .execute(&pool)
+        .await
+        .unwrap();
+        let mut settings = Settings::default();
+        settings.playback.symbolic_enabled = true;
+        settings.network.unicast_interface = None;
+        let state = Arc::new(
+            AppState::new(
+                pool,
+                Arc::new(settings),
+                "127.0.0.1:0".into(),
+                Arc::new(ChannelRegistry::new(ChannelCfg::new(None, 0, 0, 0))),
+                Arc::new(SourcePolicy::new()),
+                crate::log_filter::DynLevelFilter::new("error"),
+                String::new(),
+                PlaybackLookup::new(),
+            )
+            .await,
+        );
+        let snap = state.playback_catalog.snapshot();
+        let routes = snap.channels.get("HLSTEST").expect("channel routes");
+        let sk = routes.default_source.clone().expect("source key");
+        (state, url, sk)
+    }
+
+    #[tokio::test]
+    async fn keyed_hls_proxies_playlist_and_segments_with_credentials_and_replay_marker() {
+        let (port, seen) = spawn_mock_hls().await;
+        let (state, url, source_key) = build_state_with_hls(port).await;
+        let snap = state.playback_catalog.snapshot();
+        let src = snap.source_for_url(42, &url).expect("source record");
+        let proof = src.effective_profile(&state.settings);
+        let cfg = proof.as_config(state.settings.timeshift.enabled);
+        let prefix = format!("/play/HLSTEST/{}", source_key);
+
+        // ---- live playlist request ----
+        let target = keyed_target(&src, Some(""), &cfg);
+        assert!(!target.replay);
+        let upstream_path = keyed_subpath_to_upstream("index.m3u8", &target.path);
+        assert_eq!(upstream_path, "/hls/index.m3u8");
+        let merged = merge_keyed_query_for_subpath(&target.fixed_query, Some(""), &cfg);
+        let base = upstream::RewriteBase::Keyed {
+            prefix: prefix.clone(),
+            authority: format!("127.0.0.1:{}", port),
+            base_dir: dirname_upstream(&target.path),
+            playlist_path: upstream_path.clone(),
+            replay: false,
+        };
+        let pre = KeyedUnicastPre {
+            host: target.host.clone(),
+            port: target.port,
+            path: upstream_path.clone(),
+            profile: proof.clone(),
+            binding: Some((42, 0)),
+            rewrite_base: Some(base),
+        };
+        let resp = http_proxy_inner(
+            state.clone(),
+            None,
+            Some(merged),
+            HeaderMap::new(),
+            Some(pre),
+        )
+        .await
+        .unwrap_or_else(|e| panic!("playlist response: {:?}", e.error));
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(resp.into_body(), 1_000_000)
+            .await
+            .unwrap();
+        let text = String::from_utf8_lossy(&body);
+        assert!(
+            text.contains(&format!("{}/seg1.ts?token=SEGTOKEN", prefix)),
+            "segment must stay under the key prefix: {text}"
+        );
+
+        // ---- segment request with per-segment token ----
+        let target = keyed_target(&src, Some(""), &cfg);
+        let upstream_seg = keyed_subpath_to_upstream("seg1.ts", &target.path);
+        assert_eq!(upstream_seg, "/hls/seg1.ts");
+        let merged =
+            merge_keyed_query_for_subpath(&target.fixed_query, Some("token=SEGTOKEN"), &cfg);
+        let base = upstream::RewriteBase::Keyed {
+            prefix: prefix.clone(),
+            authority: format!("127.0.0.1:{}", port),
+            base_dir: dirname_upstream(&target.path),
+            playlist_path: upstream_seg.clone(),
+            replay: false,
+        };
+        let pre = KeyedUnicastPre {
+            host: target.host.clone(),
+            port: target.port,
+            path: upstream_seg,
+            profile: proof.clone(),
+            binding: Some((42, 0)),
+            rewrite_base: Some(base),
+        };
+        let resp = http_proxy_inner(
+            state.clone(),
+            None,
+            Some(merged),
+            HeaderMap::new(),
+            Some(pre),
+        )
+        .await
+        .unwrap_or_else(|e| panic!("segment response: {:?}", e.error));
+        assert_eq!(resp.status(), StatusCode::OK);
+        let seg = axum::body::to_bytes(resp.into_body(), 1_000_000)
+            .await
+            .unwrap();
+        assert_eq!(seg.len(), 1880);
+        {
+            let seen = seen.lock().unwrap();
+            let idx = seen.iter().find(|s| s.starts_with("/hls/index.m3u8"));
+            let idx = idx.expect("playlist upstream request");
+            assert!(idx.contains("accountinfo=UPSTREAMACCOUNT"), "{idx}");
+            let seg_req = seen
+                .iter()
+                .find(|s| s.starts_with("/hls/seg1.ts"))
+                .expect("segment upstream request");
+            assert!(seg_req.contains("accountinfo=UPSTREAMACCOUNT"), "{seg_req}");
+            assert!(seg_req.contains("token=SEGTOKEN"), "{seg_req}");
+        }
+
+        // ---- catch-up playlist request (replay base) ----
+        let client_q = "playseek=20261223200000-20261223200500";
+        let target = keyed_target(&src, Some(client_q), &cfg);
+        assert!(target.replay, "seek query must select the replay base");
+        let merged = merge_keyed_query(&target.fixed_query, Some(client_q), &cfg);
+        let base = upstream::RewriteBase::Keyed {
+            prefix: prefix.clone(),
+            authority: format!("127.0.0.1:{}", port),
+            base_dir: dirname_upstream(&target.path),
+            playlist_path: target.path.clone(),
+            replay: true,
+        };
+        let pre = KeyedUnicastPre {
+            host: target.host.clone(),
+            port: target.port,
+            path: target.path.clone(),
+            profile: proof.clone(),
+            binding: Some((42, 0)),
+            rewrite_base: Some(base),
+        };
+        let resp = http_proxy_inner(
+            state.clone(),
+            None,
+            Some(merged),
+            HeaderMap::new(),
+            Some(pre),
+        )
+        .await
+        .unwrap_or_else(|e| panic!("catch-up playlist response: {:?}", e.error));
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(resp.into_body(), 1_000_000)
+            .await
+            .unwrap();
+        let text = String::from_utf8_lossy(&body);
+        assert!(
+            text.contains(&format!("{}/seg1.ts?__r=1&token=SEGTOKEN", prefix)),
+            "replay playlist children keep the marker: {text}"
+        );
+
+        // ---- catch-up segment request (`__r=1` keeps the replay base) ----
+        let client_q = "__r=1&token=SEGTOKEN";
+        let target = effective_target_for(&src, client_q, &cfg);
+        assert!(target.replay);
+        let merged = merge_keyed_query_for_subpath(&target.fixed_query, Some(client_q), &cfg);
+        assert!(
+            !merged.contains("__r"),
+            "marker must stay internal: {merged}"
+        );
+        let upstream_seg = keyed_subpath_to_upstream("seg1.ts", &target.path);
+        let base = upstream::RewriteBase::Keyed {
+            prefix: prefix.clone(),
+            authority: format!("127.0.0.1:{}", port),
+            base_dir: dirname_upstream(&target.path),
+            playlist_path: upstream_seg.clone(),
+            replay: target.replay,
+        };
+        let pre = KeyedUnicastPre {
+            host: target.host.clone(),
+            port: target.port,
+            path: upstream_seg,
+            profile: proof.clone(),
+            binding: Some((42, 0)),
+            rewrite_base: Some(base),
+        };
+        let resp = http_proxy_inner(
+            state.clone(),
+            None,
+            Some(merged),
+            HeaderMap::new(),
+            Some(pre),
+        )
+        .await
+        .unwrap_or_else(|e| panic!("catch-up segment response: {:?}", e.error));
+        assert_eq!(resp.status(), StatusCode::OK);
+        let _ = axum::body::to_bytes(resp.into_body(), 1_000_000)
+            .await
+            .unwrap();
+    }
+    #[test]
+    fn proxy_log_redaction_masks_operator_credentials() {
+        assert_eq!(
+            redact_query_for_log("?rrsip=1.2.3.4&accountinfo=SECRET&tenantId=8601"),
+            "?rrsip=1.2.3.4&accountinfo=***&tenantId=8601"
+        );
+        assert_eq!(
+            redact_url_for_log("rtsp://gw:554/live.smil?accountinfo=SECRET&playseek=1"),
+            "rtsp://gw:554/live.smil?accountinfo=***&playseek=1"
+        );
+        assert_eq!(
+            redact_url_for_log("http://gw/live.ts?token=abc&sign=xyz&foo=1"),
+            "http://gw/live.ts?token=***&sign=***&foo=1"
+        );
+        assert_eq!(redact_query_for_log(""), "");
+        assert_eq!(
+            redact_url_for_log("http://gw/no-query"),
+            "http://gw/no-query"
+        );
     }
 }

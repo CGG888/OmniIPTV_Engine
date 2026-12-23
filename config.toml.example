@@ -399,5 +399,4 @@ max_files = 5
 [playback]
 symbolic_enabled = false          # 总开关：/play 路由与 keyed 导出
 export_style = "legacy"           # 默认导出风格：legacy | play（需 symbolic_enabled=true）
-legacy_keyed_prefixes = false     # 可选：/rtp|/rtsp|/http/<key> 兼容别名（默认关闭，避免与主机名歧义）
 include_https = true              # keyed 导出保留 https 直连源（无 TLS 代理，引擎不在链路）

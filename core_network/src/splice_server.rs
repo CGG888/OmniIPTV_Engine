@@ -577,7 +577,7 @@ fn find_seek_param(query: Option<&str>, extra: &[String]) -> Option<String> {
 /// catch-up URL, so a player/operator log shows why nothing was played.
 fn seek_rejected_response(param: &str) -> String {
     let body = format!(
-        "multicast source has no catch-up window: `{}` cannot be served on /rtp/. Use the channel's unicast catch-up URL (catchup-source) instead.\n",
+        "multicast source has no catch-up window: `{}` cannot be served on a multicast URL (/rtp/ or the keyed /play/ route). Use the channel's unicast catch-up URL (catchup-source) instead.\n",
         param
     );
     format!(
@@ -2700,6 +2700,51 @@ mod tests {
         // No tag, and a genuine `$` before a slash, are left untouched.
         assert_eq!(strip_quality_tag("239.77.0.86:5146"), "239.77.0.86:5146");
         assert_eq!(strip_quality_tag("a$b/c"), "a$b/c");
+    }
+
+    #[test]
+    fn play_target_parsing_and_fcc_injection() {
+        assert_eq!(
+            parse_play_target("/play/CCTV1"),
+            Some(("CCTV1", None, false, None))
+        );
+        assert_eq!(
+            parse_play_target("/play/CCTV1/sabc"),
+            Some(("CCTV1", Some("sabc"), false, None))
+        );
+        assert_eq!(
+            parse_play_target("/play/CCTV1/sabc/index.m3u8?token=1"),
+            Some(("CCTV1", Some("sabc"), true, Some("token=1")))
+        );
+        // `$quality-tag` (literal or percent-encoded) is a display hint only.
+        assert_eq!(
+            parse_play_target("/play/CCTV1$组播-HD-50fps"),
+            Some(("CCTV1", None, false, None))
+        );
+        assert_eq!(
+            parse_play_target("/play/CCTV1/sabc%24单播-HD-50fps"),
+            Some(("CCTV1", Some("sabc"), false, None))
+        );
+        assert_eq!(parse_play_target("/rtp/239.1.1.1:5146"), None);
+        assert_eq!(parse_play_target("/play/"), None);
+
+        // Server FCC wins; client fcc is dropped; other params survive.
+        assert_eq!(
+            query_with_fcc(None, Some("1.2.3.4:8027")),
+            Some("fcc=1.2.3.4:8027".to_string())
+        );
+        assert_eq!(
+            query_with_fcc(
+                Some("fcc=evil:1&playseek=1&starttime="),
+                Some("1.2.3.4:8027")
+            ),
+            Some("playseek=1&starttime=&fcc=1.2.3.4:8027".to_string())
+        );
+        assert_eq!(query_with_fcc(Some("fcc=evil:1"), None), None);
+        assert_eq!(
+            query_with_fcc(Some("playseek=1"), Some("  ")),
+            Some("playseek=1".to_string())
+        );
     }
 
     /// A multicast join can never serve a replay window: the parameter names
