@@ -127,6 +127,10 @@ pub struct ParsedM3uEntry {
     pub catchup_source: Option<String>,
     /// `catchup-days=`.
     pub catchup_days: Option<u32>,
+    /// `catchup-supported=` (P1-4): explicit capability declaration.
+    pub catchup_supported: Option<bool>,
+    /// `catchup-window-days=` (P1-4): operator's own window before the 7-day floor.
+    pub catchup_window_days: Option<u32>,
     /// Every other `#EXTINF` attribute, lower-cased key → raw value. Kept so an
     /// import cannot silently drop what it does not understand yet (`tv_archive`,
     /// operator-private keys, …); empty for lists that carry none.
@@ -145,6 +149,8 @@ impl ParsedM3uEntry {
             catchup: None,
             catchup_source: None,
             catchup_days: None,
+            catchup_supported: None,
+            catchup_window_days: None,
             extra: BTreeMap::new(),
         }
     }
@@ -352,6 +358,16 @@ fn apply_extinf_attr(entry: &mut ParsedM3uEntry, key: &str, value: &str) {
         "catchup" => entry.catchup = Some(value.to_string()),
         "catchup-source" => entry.catchup_source = Some(value.to_string()),
         "catchup-days" => entry.catchup_days = value.trim().parse::<u32>().ok(),
+        "catchup-supported" => {
+            entry.catchup_supported = match value.trim().to_ascii_lowercase().as_str() {
+                "1" | "true" | "yes" | "on" => Some(true),
+                "0" | "false" | "no" | "off" => Some(false),
+                _ => None,
+            };
+        }
+        "catchup-window-days" => {
+            entry.catchup_window_days = value.trim().parse::<u32>().ok();
+        }
         other => {
             entry.extra.insert(other.to_string(), value.to_string());
         }
@@ -481,7 +497,8 @@ http://example.com/test
             "#EXTINF:-1 tvg-id=\"cctv1\" catchup=\"default\" ",
             "catchup-source=\"http://gw/http/10.0.0.5:8080/ch/index.m3u8",
             "?starttime=${(b)yyyyMMdd|UTC}T${(b)HHmmss|UTC}",
-            "&endtime=${(e)yyyyMMdd|UTC}T${(e)HHmmss|UTC}\" catchup-days=\"7\",CCTV-1\n",
+            "&endtime=${(e)yyyyMMdd|UTC}T${(e)HHmmss|UTC}\" catchup-days=\"7\" ",
+            "catchup-supported=\"1\" catchup-window-days=\"3\",CCTV-1\n",
             "http://gw/http/10.0.0.5:8080/ch/index.m3u8?zte_offset=30\n"
         );
         let entries = parse_m3u(content).unwrap();
@@ -490,6 +507,8 @@ http://example.com/test
         assert_eq!(e.name, "CCTV-1");
         assert_eq!(e.catchup.as_deref(), Some("default"));
         assert_eq!(e.catchup_days, Some(7));
+        assert_eq!(e.catchup_supported, Some(true));
+        assert_eq!(e.catchup_window_days, Some(3));
         assert!(e.has_catchup());
         // Placeholders and query are untouched, byte for byte.
         let src = e.catchup_source.as_deref().unwrap();

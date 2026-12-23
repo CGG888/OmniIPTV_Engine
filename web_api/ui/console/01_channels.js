@@ -756,12 +756,15 @@
           '<td class="src-col"><span class="src-url">' + esc(s.url || "") + "</span>" +
           (httpsSrc
             ? ' <span class="badge b-gray" title="https 源没有 TLS 代理：播放器直连运营商，引擎不在链路，不导出回看标签（也不会显示回看徽章/会话）">引擎不在链路</span>'
-            : (s.catchup_source
-              ? ' <button class="ck-src on" data-idx="' + i + '" type="button" title="该源已声明回看：' +
-                esc(s.catchup_source) +
-                (s.catchup_days ? "（可回看 " + s.catchup_days + " 天）" : "") +
-                ' —— 点击可修改">回看✓</button>'
-              : ' <button class="ck-src" data-idx="' + i + '" type="button" title="为该源设置回看模板（catchup-source，仅单播源有意义）">+回看</button>')) +
+            : (s.catchup_supported === false
+              ? ' <span class="badge b-gray" title="门户/清单显式声明该源不支持回看（catchup-supported=0，如 TimeShift=0）：即便存在回看模板或开启兜底也不会导出回看标签">声明不可回看</span>'
+              : (s.catchup_source
+                ? ' <button class="ck-src on" data-idx="' + i + '" type="button" title="该源已声明回看：' +
+                  esc(s.catchup_source) +
+                  (s.catchup_days ? "（可回看 " + s.catchup_days + " 天）" : "") +
+                  (s.catchup_window_days ? " · 门户声明窗口 " + s.catchup_window_days + " 天" : "") +
+                  ' —— 点击可修改">回看✓</button>'
+                : ' <button class="ck-src" data-idx="' + i + '" type="button" title="为该源设置回看模板（catchup-source，仅单播源有意义）">+回看</button>'))) +
           (srcs.length > 1
             ? ' <button class="rm-src" data-idx="' + i + '" type="button" title="从该频道移除本源">✕ 删源</button>'
             : "") +

@@ -523,6 +523,7 @@ pub(crate) async fn build_diag(state: &Arc<AppState>) -> Value {
                     crate::playlist_export::source_exports_catchup(
                         &s.url,
                         s.catchup_source.as_deref(),
+                        s.catchup_supported,
                         &catchup_cfg,
                     )
                 }),
@@ -550,6 +551,8 @@ pub(crate) async fn build_diag(state: &Arc<AppState>) -> Value {
                             "catchup": s.catchup.clone(),
                             "catchup_source": s.catchup_source.clone(),
                             "catchup_days": s.catchup_days,
+                            "catchup_supported": s.catchup_supported,
+                            "catchup_window_days": s.catchup_window_days,
                             "health": match s.health {
                                 SourceHealth::Healthy => json!("healthy"),
                                 SourceHealth::Failed => json!("failed"),
@@ -1627,7 +1630,12 @@ pub async fn rtsp_proxy(
     // Build the upstream URL: path (may be empty) + the caller's query with the
     // catch-up time rewritten (`[timeshift]`) when one is present.
     let path = rtsp_path.unwrap_or("");
-    let (query, query_trace) = upstream_query(raw_query.as_deref(), &state, &headers);
+    let rtsp_authority = format!("{}:{}", host, port);
+    let op_path = format!("/{}", path);
+    // P1-2: the owning IPTV interface's seek profile overrides `[timeshift]`.
+    let seek_profile = seek_profile_for_request(&state, &rtsp_authority, &op_path).await;
+    let seek_cfg = seek_profile.as_config(state.settings.timeshift.enabled);
+    let (query, query_trace) = upstream_query(raw_query.as_deref(), &seek_cfg, &headers);
     let url = if path.is_empty() {
         format!("rtsp://{}:{}{}", host, port, query)
     } else {
@@ -1646,8 +1654,7 @@ pub async fn rtsp_proxy(
     let rtsp_path = format!("/{}/{}", host, path);
     // RTSP carries catch-up too (`?playseek=…`), so it gets the same
     // 单播直播 / 时移 / 回看 label as the HTTP proxy.
-    let rtsp_mode: &'static str = replay_session_mode(&query, &seek_config(&state));
-    let rtsp_authority = format!("{}:{}", host, port);
+    let rtsp_mode: &'static str = replay_session_mode(&query, &seek_cfg);
     // 与 http_proxy 同样的「断开」封禁期（见 unicast_sessions::cancel）。
     if state
         .unicast_sessions
@@ -1669,7 +1676,6 @@ pub async fn rtsp_proxy(
     }
     // Same per-play binding as `http_proxy`: RTSP sessions record
     // `example_path` as `/host/<operator path>`, so resolve the raw operator path.
-    let op_path = format!("/{}", path);
     let mut source_target: Option<(u32, u32)> = None;
     if rtsp_new {
         if let Some((channel_id, index)) =
@@ -1977,15 +1983,47 @@ fn stream_rtsp_interleaved(
     ))
 }
 
-/// Catch-up (`[timeshift]`) rewrite settings of the running engine.
-fn seek_config(state: &AppState) -> seek::SeekConfig<'_> {
-    let t = &state.settings.timeshift;
-    seek::SeekConfig {
-        enabled: t.enabled,
-        name: t.seek_name.as_deref(),
-        end_name: t.seek_end_name.as_deref(),
-        offset: t.seek_offset.as_deref(),
-        default_timezone: t.default_timezone.as_deref(),
+/// Box-wide catch-up rewrite profile from `[timeshift]`.
+fn global_seek_profile(state: &AppState) -> seek::SeekProfile {
+    seek::SeekProfile::from_settings(&state.settings.timeshift)
+}
+
+/// `interface:<id>` (the importer owner label) → interface id.
+fn interface_id_from_owner(owner: &str) -> Option<i64> {
+    let (kind, id) = owner.trim().split_once(':')?;
+    if !kind.eq_ignore_ascii_case("interface") {
+        return None;
+    }
+    let id = id.trim().parse::<i64>().ok()?;
+    (id > 0).then_some(id)
+}
+
+/// Effective catch-up profile for a proxied request (P1-2).
+///
+/// The IPTV interface owning the matched channel source overrides `[timeshift]`
+/// field by field; manual sources, unknown owners and deleted interfaces fall
+/// back to the global settings. Only interfaces that captured the source via
+/// `apply` (`owner = interface:<id>`) take part, so a manual playlist can never
+/// be rewritten by an unrelated interface.
+async fn seek_profile_for_request(
+    state: &AppState,
+    authority: &str,
+    path: &str,
+) -> seek::SeekProfile {
+    let base = global_seek_profile(state);
+    let owner = {
+        let channels = state.channel_manager.read().await.get_channels().await;
+        match match_unicast_source_in(&channels, authority, path) {
+            Some((_, _, owner)) => owner,
+            None => return base,
+        }
+    };
+    let Some(id) = interface_id_from_owner(&owner) else {
+        return base;
+    };
+    match crate::iptv_interface::seek_profile_for_interface(&state.db, id).await {
+        Some(over) => base.overlay(over),
+        None => base,
     }
 }
 
@@ -2049,12 +2087,19 @@ fn match_unicast_channel(
 ///
 /// Cost: one channel-list read per **new** play (callers check `session_new`);
 /// it must not run per HLS segment.
-async fn resolve_unicast_source(
-    state: &Arc<AppState>,
+/// Match one proxied upstream (`authority` + operator path) against the channel
+/// library, returning `(channel id, 0-based source index, source owner)`.
+///
+/// RTSP sessions record their path as `/<host>/<operator path>` while sources
+/// carry the bare operator URL, so the `/host/` prefix is stripped first. The
+/// longest matching source path wins (an HLS playlist path prefixes its
+/// segments). The owner (`interface:<id>` for captured sources) drives the
+/// per-interface seek profile (P1-2).
+fn match_unicast_source_in(
+    channels: &[omni_core_logic::channel_manager::Channel],
     authority: &str,
     path: &str,
-) -> Option<(u32, u32)> {
-    let channels = state.channel_manager.read().await.get_channels().await;
+) -> Option<(u32, u32, String)> {
     let host = authority.split(':').next().unwrap_or("");
     let rtsp_prefix = format!("/{}/", host);
     let want = match path.strip_prefix(&rtsp_prefix) {
@@ -2062,8 +2107,8 @@ async fn resolve_unicast_source(
         None => path.to_string(),
     };
     let want = want.split('?').next().unwrap_or("/");
-    let mut best: Option<(usize, u32, u32)> = None;
-    for c in &channels {
+    let mut best: Option<(usize, u32, u32, String)> = None;
+    for c in channels {
         for (i, src) in c.sources.iter().enumerate() {
             let Some((scheme, rest)) = src.url.split_once("://") else {
                 continue;
@@ -2089,12 +2134,26 @@ async fn resolve_unicast_source(
             let src_path = src_path.split('?').next().unwrap_or("/");
             let matched =
                 src_path == want || want.starts_with(src_path) || src_path.starts_with(want);
-            if matched && best.map(|(len, _, _)| src_path.len() > len).unwrap_or(true) {
-                best = Some((src_path.len(), c.id, i as u32));
+            if matched
+                && best
+                    .as_ref()
+                    .map(|(len, _, _, _)| src_path.len() > *len)
+                    .unwrap_or(true)
+            {
+                best = Some((src_path.len(), c.id, i as u32, src.owner.clone()));
             }
         }
     }
-    best.map(|(_, id, index)| (id, index))
+    best.map(|(_, id, index, owner)| (id, index, owner))
+}
+
+async fn resolve_unicast_source(
+    state: &Arc<AppState>,
+    authority: &str,
+    path: &str,
+) -> Option<(u32, u32)> {
+    let channels = state.channel_manager.read().await.get_channels().await;
+    match_unicast_source_in(&channels, authority, path).map(|(id, index, _)| (id, index))
 }
 
 /// The query string to put on the upstream URL (leading `?` included, empty
@@ -2106,19 +2165,18 @@ async fn resolve_unicast_source(
 /// byte-for-byte (T-09: a signed URL must survive the relay).
 fn upstream_query(
     raw_query: Option<&str>,
-    state: &AppState,
+    cfg: &seek::SeekConfig<'_>,
     headers: &HeaderMap,
 ) -> (String, Option<seek::QueryTrace>) {
     let Some(query) = raw_query else {
         return (String::new(), None);
     };
     let user_agent = headers.get("user-agent").and_then(|v| v.to_str().ok());
-    let cfg = seek_config(state);
     // P0-2: what the engine read the window as, for /status + /api/diag. The
     // forwarded bytes are still decided by `rewrite_query` below (and the
     // trace never replaces that decision).
-    let trace = seek::trace_query(query, &cfg, user_agent);
-    let rewritten = seek::rewrite_query(query, &cfg, user_agent)
+    let trace = seek::trace_query(query, cfg, user_agent);
+    let rewritten = seek::rewrite_query(query, cfg, user_agent)
         .map(|rewrite| {
             // debug, not info: an HLS catch-up replays the query on every
             // segment request. An empty `parameter` means only the engine-only
@@ -2285,8 +2343,11 @@ pub async fn http_proxy(
     let path = http_path
         .map(|p| format!("/{}", p))
         .unwrap_or_else(|| "/".to_string());
-    // Catch-up times are re-framed/shifted here when `[timeshift]` asks for it.
-    let (query, query_trace) = upstream_query(raw_query.as_deref(), &state, &headers);
+    // Catch-up times are re-framed/shifted here when `[timeshift]` (or the
+    // owning interface's P1-2 profile) asks for it.
+    let seek_profile = seek_profile_for_request(&state, &host_port, &path).await;
+    let seek_cfg = seek_profile.as_config(state.settings.timeshift.enabled);
+    let (query, query_trace) = upstream_query(raw_query.as_deref(), &seek_cfg, &headers);
     let path_query = format!("{}{}", path, query);
 
     tracing::info!("HTTP proxy {}:{}{}", host, port, path_query);
@@ -2314,7 +2375,7 @@ pub async fn http_proxy(
     };
     // 单播直播 vs 回看（时移）：面板必须分得清 —— 判据与 seek 改写同源，见
     // `replay_session_mode`（回看的 query 里带 `playseek`/`starttime` 之类的时间参数）。
-    let session_mode: &'static str = replay_session_mode(&query, &seek_config(&state));
+    let session_mode: &'static str = replay_session_mode(&query, &seek_cfg);
     let (session, session_new) =
         state
             .unicast_sessions
@@ -3405,6 +3466,10 @@ struct SourceMeta {
     catchup_source: Option<String>,
     /// `catchup-days=`.
     catchup_days: Option<u32>,
+    /// Explicit catch-up capability declaration (P1-4) and the operator's own
+    /// window in days (before the 7-day export floor).
+    catchup_supported: Option<bool>,
+    catchup_window_days: Option<u32>,
     /// Attributes this engine does not interpret yet, kept so a round-trip
     /// cannot silently drop them.
     extra: std::collections::BTreeMap<String, String>,
@@ -3417,6 +3482,8 @@ impl SourceMeta {
             catchup: entry.catchup.clone(),
             catchup_source: entry.catchup_source.clone(),
             catchup_days: entry.catchup_days,
+            catchup_supported: entry.catchup_supported,
+            catchup_window_days: entry.catchup_window_days,
             extra: entry.extra.clone(),
         }
     }
@@ -3435,6 +3502,11 @@ impl SourceMeta {
             catchup_source: text("catchup_source"),
             catchup_days: v
                 .get("catchup_days")
+                .and_then(|x| x.as_u64())
+                .map(|d| d.min(u32::MAX as u64) as u32),
+            catchup_supported: v.get("catchup_supported").and_then(|x| x.as_bool()),
+            catchup_window_days: v
+                .get("catchup_window_days")
                 .and_then(|x| x.as_u64())
                 .map(|d| d.min(u32::MAX as u64) as u32),
             extra: v
@@ -3461,6 +3533,12 @@ impl SourceMeta {
         }
         if other.catchup_days.is_some() {
             self.catchup_days = other.catchup_days;
+        }
+        if other.catchup_supported.is_some() {
+            self.catchup_supported = other.catchup_supported;
+        }
+        if other.catchup_window_days.is_some() {
+            self.catchup_window_days = other.catchup_window_days;
         }
         for (k, val) in &other.extra {
             self.extra.insert(k.clone(), val.clone());
@@ -3499,6 +3577,12 @@ impl SourceMeta {
         }
         if let Some(d) = self.catchup_days {
             map.insert("catchup_days".to_string(), json!(d));
+        }
+        if let Some(supported) = self.catchup_supported {
+            map.insert("catchup_supported".to_string(), json!(supported));
+        }
+        if let Some(days) = self.catchup_window_days {
+            map.insert("catchup_window_days".to_string(), json!(days));
         }
         if !self.extra.is_empty() {
             map.insert("extra".to_string(), json!(self.extra));
@@ -4310,6 +4394,7 @@ pub(crate) async fn run_m3u_import(
                 crate::playlist_export::source_exports_catchup(
                     &s.url,
                     s.catchup_source.as_deref(),
+                    s.catchup_supported,
                     &catchup_cfg,
                 )
             })
@@ -5129,6 +5214,8 @@ pub async fn update_channel_meta(
                                         catchup: s.catchup.clone(),
                                         catchup_source: s.catchup_source.clone(),
                                         catchup_days: s.catchup_days,
+                                        catchup_supported: s.catchup_supported,
+                                        catchup_window_days: s.catchup_window_days,
                                         extra: s.extra.clone(),
                                     },
                                     // Identity and provenance belong to the
@@ -5191,6 +5278,11 @@ pub async fn update_channel_meta(
                                         .map(str::to_string),
                                     catchup_days: x
                                         .get("days")
+                                        .and_then(|d| d.as_u64())
+                                        .map(|d| d.min(u32::MAX as u64) as u32),
+                                    catchup_supported: x.get("supported").and_then(|d| d.as_bool()),
+                                    catchup_window_days: x
+                                        .get("window_days")
                                         .and_then(|d| d.as_u64())
                                         .map(|d| d.min(u32::MAX as u64) as u32),
                                     extra: std::collections::BTreeMap::new(),
@@ -5259,6 +5351,7 @@ pub async fn update_channel_meta(
                     meta.catchup_source.clone(),
                     meta.catchup_days,
                 )
+                .with_catchup_decl(meta.catchup_supported, meta.catchup_window_days)
                 .with_extra(meta.extra.clone());
                 if let Some(scope) = provenance {
                     source.role = scope.role;
@@ -6987,6 +7080,23 @@ mod upstream_forward_headers_tests {
 }
 
 #[cfg(test)]
+#[cfg(test)]
+mod seek_profile_tests {
+    use super::interface_id_from_owner;
+
+    /// P1-2: only `interface:<id>` owners map to an interface profile; manual
+    /// and malformed owner labels fall back to the global settings.
+    #[test]
+    fn interface_owner_maps_to_interface_id() {
+        assert_eq!(interface_id_from_owner("interface:3"), Some(3));
+        assert_eq!(interface_id_from_owner(" Interface:12 "), Some(12));
+        assert_eq!(interface_id_from_owner("interface:0"), None);
+        assert_eq!(interface_id_from_owner("interface:abc"), None);
+        assert_eq!(interface_id_from_owner("manual:abc"), None);
+        assert_eq!(interface_id_from_owner(""), None);
+    }
+}
+
 mod import_scope_tests {
     use super::*;
 

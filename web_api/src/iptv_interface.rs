@@ -124,6 +124,12 @@ pub struct IptvInterface {
     /// Optional resolver for the portal hostnames (`ip` / `ip:port`); empty =
     /// the router's own `/etc/resolv.conf`.
     pub dns_server: String,
+    /// Per-interface catch-up rewrite profile (P1-2); empty = inherit the
+    /// global `[timeshift]` value field by field.
+    pub seek_name: String,
+    pub seek_end_name: String,
+    pub seek_offset: String,
+    pub default_timezone: String,
     pub created_at_ms: i64,
     pub updated_at_ms: i64,
     pub last_fetch_at_ms: Option<i64>,
@@ -191,6 +197,14 @@ impl IptvInterface {
                 .try_get::<String, _>("bind_interface")
                 .unwrap_or_default(),
             dns_server: row.try_get::<String, _>("dns_server").unwrap_or_default(),
+            seek_name: row.try_get::<String, _>("seek_name").unwrap_or_default(),
+            seek_end_name: row
+                .try_get::<String, _>("seek_end_name")
+                .unwrap_or_default(),
+            seek_offset: row.try_get::<String, _>("seek_offset").unwrap_or_default(),
+            default_timezone: row
+                .try_get::<String, _>("default_timezone")
+                .unwrap_or_default(),
             created_at_ms: row.try_get("created_at_ms").map_err(|e| e.to_string())?,
             updated_at_ms: row.try_get("updated_at_ms").map_err(|e| e.to_string())?,
             last_fetch_at_ms: row.try_get("last_fetch_at_ms").map_err(|e| e.to_string())?,
@@ -248,6 +262,10 @@ impl IptvInterface {
             "eds_url": self.eds_url,
             "bind_interface": self.bind_interface,
             "dns_server": self.dns_server,
+            "seek_name": self.seek_name,
+            "seek_end_name": self.seek_end_name,
+            "seek_offset": self.seek_offset,
+            "default_timezone": self.default_timezone,
             "created_at_ms": self.created_at_ms,
             "updated_at_ms": self.updated_at_ms,
             "last_fetch_at_ms": self.last_fetch_at_ms,
@@ -313,6 +331,11 @@ pub struct InterfaceInput {
     pub eds_url: Option<String>,
     pub bind_interface: Option<String>,
     pub dns_server: Option<String>,
+    /// Per-interface catch-up rewrite profile (P1-2); empty string = inherit.
+    pub seek_name: Option<String>,
+    pub seek_end_name: Option<String>,
+    pub seek_offset: Option<String>,
+    pub default_timezone: Option<String>,
 }
 
 /// Draft used to build a playlist before (or without) persisting it.
@@ -346,6 +369,10 @@ struct Draft {
     eds_url: String,
     bind_interface: String,
     dns_server: String,
+    seek_name: String,
+    seek_end_name: String,
+    seek_offset: String,
+    default_timezone: String,
 }
 
 impl Draft {
@@ -398,6 +425,10 @@ impl Draft {
             eds_url: input.eds_url.clone().unwrap_or_default(),
             bind_interface: input.bind_interface.clone().unwrap_or_default(),
             dns_server: input.dns_server.clone().unwrap_or_default(),
+            seek_name: input.seek_name.clone().unwrap_or_default(),
+            seek_end_name: input.seek_end_name.clone().unwrap_or_default(),
+            seek_offset: input.seek_offset.clone().unwrap_or_default(),
+            default_timezone: input.default_timezone.clone().unwrap_or_default(),
         }
     }
 
@@ -439,6 +470,10 @@ impl Draft {
             eds_url: m.eds_url.clone(),
             bind_interface: m.bind_interface.clone(),
             dns_server: m.dns_server.clone(),
+            seek_name: m.seek_name.clone(),
+            seek_end_name: m.seek_end_name.clone(),
+            seek_offset: m.seek_offset.clone(),
+            default_timezone: m.default_timezone.clone(),
         }
     }
 
@@ -512,6 +547,10 @@ impl Draft {
             }
         }
         validate_catchup_template(&self.catchup_template)?;
+        super::seek::validate_seek_param_name(&self.seek_name)?;
+        super::seek::validate_seek_param_name(&self.seek_end_name)?;
+        super::seek::validate_seek_offset_spec(&self.seek_offset)?;
+        super::seek::validate_default_timezone(&self.default_timezone)?;
         if !self.dns_server.trim().is_empty() {
             super::portal_dns::parse_server(self.dns_server.trim())?;
         }
@@ -611,9 +650,10 @@ async fn insert_interface(db: &sqlx::SqlitePool, d: &Draft) -> Result<i64, Strin
             import_domain, tvg_id_field, group_rule, group_title, logo_template,
             catchup_template, fcc_server, region, service_region, role, label_template, fps_hd, fps_sd,
             replace_sources, auth_mode, account, password, stb_mac,
-            eds_url, bind_interface, dns_server, created_at_ms, updated_at_ms,
+            eds_url, bind_interface, dns_server, seek_name, seek_end_name, seek_offset,
+            default_timezone, created_at_ms, updated_at_ms,
             last_fetch_error, last_fetch_summary, last_fetch_channels)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '', '', 0)",
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '', '', 0)",
     )
     .bind(d.name.trim())
     .bind(d.url.trim())
@@ -643,6 +683,10 @@ async fn insert_interface(db: &sqlx::SqlitePool, d: &Draft) -> Result<i64, Strin
     .bind(&d.eds_url)
     .bind(&d.bind_interface)
     .bind(&d.dns_server)
+    .bind(&d.seek_name)
+    .bind(&d.seek_end_name)
+    .bind(&d.seek_offset)
+    .bind(&d.default_timezone)
     .bind(ts)
     .bind(ts)
     .execute(db)
@@ -661,7 +705,8 @@ async fn update_interface(db: &sqlx::SqlitePool, id: i64, d: &Draft) -> Result<(
            group_title = ?, logo_template = ?, catchup_template = ?, fcc_server = ?, region = ?, service_region = ?, role = ?,
            label_template = ?, fps_hd = ?, fps_sd = ?, replace_sources = ?,
            auth_mode = ?, account = ?, password = ?, stb_mac = ?, eds_url = ?,
-           bind_interface = ?, dns_server = ?, updated_at_ms = ?
+           bind_interface = ?, dns_server = ?, seek_name = ?, seek_end_name = ?,
+           seek_offset = ?, default_timezone = ?, updated_at_ms = ?
          WHERE id = ?",
     )
     .bind(d.name.trim())
@@ -691,6 +736,10 @@ async fn update_interface(db: &sqlx::SqlitePool, id: i64, d: &Draft) -> Result<(
     .bind(&d.eds_url)
     .bind(&d.bind_interface)
     .bind(&d.dns_server)
+    .bind(&d.seek_name)
+    .bind(&d.seek_end_name)
+    .bind(&d.seek_offset)
+    .bind(&d.default_timezone)
     .bind(now_ms())
     .bind(id)
     .execute(db)
@@ -1794,6 +1843,62 @@ fn catchup_preview(rows: &[Value]) -> Value {
     })
 }
 
+/// Catch-up rewrite profile of one IPTV interface (P1-2).
+///
+/// `None` = no such interface (deleted/stale owner) or lookup failed → callers
+/// fall back to the global `[timeshift]` settings. Empty columns mean "inherit"
+/// and come back as `None` fields (see `seek::SeekProfile::overlay`).
+pub(crate) async fn seek_profile_for_interface(
+    db: &sqlx::SqlitePool,
+    id: i64,
+) -> Option<super::seek::SeekProfile> {
+    use sqlx::Row;
+    let row = sqlx::query(
+        "SELECT seek_name, seek_end_name, seek_offset, default_timezone
+           FROM iptv_interfaces WHERE id = ?",
+    )
+    .bind(id)
+    .fetch_optional(db)
+    .await
+    .ok()
+    .flatten()?;
+    let col = |name: &str| row.try_get::<String, _>(name).unwrap_or_default();
+    Some(super::seek::SeekProfile::from_parts(
+        &col("seek_name"),
+        &col("seek_end_name"),
+        &col("seek_offset"),
+        &col("default_timezone"),
+    ))
+}
+
+/// Explicit catch-up capability declaration of one portal channel (P1-4):
+/// `(supported, portal_window_days)`. `supported` is `Some(false)` only when
+/// the portal states `TimeShift="0"`; it becomes `Some(true)` when TimeShift
+/// is on, a window length is given, or a TimeShiftURL exists; `None` (portal
+/// silent) keeps the legacy template/fallback rule. `portal_window_days` is
+/// the operator's own `TimeShiftLength/86400` (before the 7-day export floor).
+fn catchup_declaration(attrs: &ChannelAttrs) -> (Option<bool>, Option<u32>) {
+    let timeshift = attrs.get("TimeShift").map(|v| v.trim());
+    let portal_days = attrs
+        .get("TimeShiftLength")
+        .and_then(|v| v.trim().parse::<i64>().ok())
+        .map(|secs| secs / 86400)
+        .filter(|d| *d > 0)
+        .map(|d| d as u32);
+    let has_url = attrs
+        .get("TimeShiftURL")
+        .map(|s| !s.trim().is_empty())
+        .unwrap_or(false);
+    let supported = if timeshift == Some("1") || portal_days.is_some() || has_url {
+        Some(true)
+    } else if timeshift == Some("0") {
+        Some(false)
+    } else {
+        None
+    };
+    (supported, portal_days)
+}
+
 /// Build the catch-up template for a channel (only meaningful on unicast).
 fn catchup_source_for(
     attrs: &ChannelAttrs,
@@ -2120,16 +2225,28 @@ fn build_playlist(
         let mut catchup_days: Option<i64> = None;
         let mut catchup_source: Option<String> = None;
         let quality = portal_quality(attrs);
+        let (decl_supported, decl_window) = catchup_declaration(attrs);
         for url in &sources {
             let unicast = !url.to_ascii_lowercase().starts_with("rtp://");
             let mut extra = String::new();
             if unicast {
+                // P1-4: declare capability + the portal's own window on the
+                // source, independently of whether a template exists.
+                if let Some(supported) = decl_supported {
+                    extra.push_str(&format!(
+                        " catchup-supported=\"{}\"",
+                        if supported { "1" } else { "0" }
+                    ));
+                }
+                if let Some(days) = decl_window {
+                    extra.push_str(&format!(" catchup-window-days=\"{}\"", days));
+                }
                 if let Some((tmpl, days)) = catchup_source_for(attrs, draft, url) {
-                    extra = format!(
+                    extra.push_str(&format!(
                         " catchup=\"default\" catchup-days=\"{}\" catchup-source=\"{}\"",
                         days,
                         attr_escape(&tmpl)
-                    );
+                    ));
                     catchup_days = Some(days);
                     catchup_source = Some(tmpl);
                 }
@@ -2163,6 +2280,8 @@ fn build_playlist(
             "source_tags": row_tags,
             "catchup_days": catchup_days,
             "catchup_source": catchup_source,
+            "catchup_supported": decl_supported,
+            "catchup_window_days": decl_window,
         }));
     }
     (out, rows)
@@ -2706,6 +2825,18 @@ pub async fn update(
     if let Some(v) = input.dns_server.as_ref() {
         merged.dns_server = v.clone();
     }
+    if let Some(v) = input.seek_name.as_ref() {
+        merged.seek_name = v.clone();
+    }
+    if let Some(v) = input.seek_end_name.as_ref() {
+        merged.seek_end_name = v.clone();
+    }
+    if let Some(v) = input.seek_offset.as_ref() {
+        merged.seek_offset = v.clone();
+    }
+    if let Some(v) = input.default_timezone.as_ref() {
+        merged.default_timezone = v.clone();
+    }
     // Older URL-only supplements may still have a blank service region. Treat
     // an update the same as creation so they join the account before FCC and
     // export selection are evaluated.
@@ -3157,6 +3288,48 @@ async fn run_due(state: &Arc<AppState>) -> Result<(), String> {
 mod tests {
     use super::*;
 
+    /// P1-4: portal fields map to the explicit catch-up declaration and keep
+    /// the operator's own window (before the 7-day export floor).
+    #[test]
+    fn catchup_declaration_reads_portal_fields() {
+        let attrs = |pairs: &[(&str, &str)]| -> ChannelAttrs {
+            pairs
+                .iter()
+                .map(|(k, v)| (k.to_string(), v.to_string()))
+                .collect()
+        };
+        assert_eq!(catchup_declaration(&attrs(&[])), (None, None));
+        assert_eq!(
+            catchup_declaration(&attrs(&[("TimeShift", "0")])),
+            (Some(false), None)
+        );
+        assert_eq!(
+            catchup_declaration(&attrs(&[("TimeShift", "1")])),
+            (Some(true), None)
+        );
+        assert_eq!(
+            catchup_declaration(&attrs(&[("TimeShift", "1"), ("TimeShiftLength", "259200")])),
+            (Some(true), Some(3))
+        );
+        // A TimeShiftURL or a positive length proves capability even without TimeShift.
+        assert_eq!(
+            catchup_declaration(&attrs(&[(
+                "TimeShiftURL",
+                "rtsp://gw/replay?playseek=${(b)}-${(e)}"
+            )])),
+            (Some(true), None)
+        );
+        assert_eq!(
+            catchup_declaration(&attrs(&[("TimeShiftLength", "604800")])),
+            (Some(true), Some(7))
+        );
+        // Garbage length is ignored, not a capability.
+        assert_eq!(
+            catchup_declaration(&attrs(&[("TimeShiftLength", "abc")])),
+            (None, None)
+        );
+    }
+
     /// P1-3: a bad template must fail on save instead of at playback time.
     #[test]
     fn catchup_template_validation_accepts_and_rejects() {
@@ -3321,6 +3494,10 @@ mod tests {
             eds_url: String::new(),
             bind_interface: String::new(),
             dns_server: String::new(),
+            seek_name: String::new(),
+            seek_end_name: String::new(),
+            seek_offset: String::new(),
+            default_timezone: String::new(),
             label_template: DEFAULT_LABEL_TEMPLATE.into(),
             fps_hd: 50,
             fps_sd: 25,
@@ -3364,6 +3541,81 @@ mod tests {
         assert_eq!(stored.to_json()["service_region"], "");
         assert_eq!(Draft::from_model(&stored).effective_service_region(), "SZ");
         assert_eq!(stored.role, "supplement");
+        pool.close().await;
+        let _ = std::fs::remove_file(path);
+    }
+
+    /// P1-2: interface seek profile columns round-trip through create/update,
+    /// empty values mean inherit (None in SeekProfile), and bad values are
+    /// rejected before anything is stored.
+    #[tokio::test]
+    async fn interface_seek_profile_roundtrips_and_validates() {
+        let path = std::env::temp_dir().join(format!(
+            "omni-seek-profile-{}-{}.db",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let cfg = omni_core_logic::database::DatabaseConfig::sqlite(path.to_str().unwrap());
+        let pool = omni_core_logic::database::create_pool(&cfg).await.unwrap();
+        omni_core_logic::database::run_migrations(&pool)
+            .await
+            .unwrap();
+        let mut d = draft();
+        d.enabled = false;
+        d.seek_name = "starttime".into();
+        d.seek_end_name = "endtime".into();
+        d.seek_offset = "-60".into();
+        d.default_timezone = "UTC+8".into();
+        assert!(d.validate().is_ok(), "{:?}", d.validate());
+        let id = insert_interface(&pool, &d).await.unwrap();
+        let stored = get_interface(&pool, id).await.unwrap();
+        assert_eq!(stored.seek_name, "starttime");
+        assert_eq!(stored.seek_end_name, "endtime");
+        assert_eq!(stored.seek_offset, "-60");
+        assert_eq!(stored.default_timezone, "UTC+8");
+        let j = stored.to_json();
+        assert_eq!(j["seek_name"], "starttime");
+        assert_eq!(j["default_timezone"], "UTC+8");
+        let p = seek_profile_for_interface(&pool, id)
+            .await
+            .expect("profile");
+        assert_eq!(p.name.as_deref(), Some("starttime"));
+        assert_eq!(p.end_name.as_deref(), Some("endtime"));
+        assert_eq!(p.offset.as_deref(), Some("-60"));
+        assert_eq!(p.default_timezone.as_deref(), Some("UTC+8"));
+
+        // Clearing a column = inherit it again.
+        d.seek_name = String::new();
+        d.seek_offset = String::new();
+        update_interface(&pool, id, &d).await.unwrap();
+        let p = seek_profile_for_interface(&pool, id)
+            .await
+            .expect("profile");
+        assert_eq!(p.name, None);
+        assert_eq!(p.offset, None);
+        assert_eq!(p.end_name.as_deref(), Some("endtime"));
+        assert!(seek_profile_for_interface(&pool, 999_999).await.is_none());
+
+        for (name, end, offset, tz) in [
+            ("bad name", "endtime", "", ""),
+            ("starttime", "bad end", "", ""),
+            ("starttime", "", "abc", ""),
+            ("starttime", "", "1,2,3", ""),
+            ("starttime", "", "", "Asia/Shanghai"),
+        ] {
+            let mut bad = draft();
+            bad.seek_name = name.into();
+            bad.seek_end_name = end.into();
+            bad.seek_offset = offset.into();
+            bad.default_timezone = tz.into();
+            assert!(
+                bad.validate().is_err(),
+                "{name}/{end}/{offset}/{tz} accepted"
+            );
+        }
         pool.close().await;
         let _ = std::fs::remove_file(path);
     }

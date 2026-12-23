@@ -208,6 +208,10 @@
       group_title: blank(el("iptvGroupTitle").value),
       logo_template: blank(el("iptvLogoTpl").value),
       catchup_template: blank(el("iptvCatchupTpl").value),
+      seek_name: blank(el("iptvSeekName") ? el("iptvSeekName").value : ""),
+      seek_end_name: blank(el("iptvSeekEndName") ? el("iptvSeekEndName").value : ""),
+      seek_offset: blank(el("iptvSeekOffset") ? el("iptvSeekOffset").value : ""),
+      default_timezone: blank(el("iptvDefaultTz") ? el("iptvDefaultTz").value : ""),
       fcc_server: blank(el("iptvFcc").value),
       label_template: blank(el("iptvLabelTpl").value),
       fps_hd: num("iptvFpsHd", 50),
@@ -326,6 +330,10 @@
     el("iptvGroupTitle").value = it.group_title || "";
     el("iptvLogoTpl").value = it.logo_template || "";
     el("iptvCatchupTpl").value = it.catchup_template || "";
+    if (el("iptvSeekName")) el("iptvSeekName").value = it.seek_name || "";
+    if (el("iptvSeekEndName")) el("iptvSeekEndName").value = it.seek_end_name || "";
+    if (el("iptvSeekOffset")) el("iptvSeekOffset").value = it.seek_offset || "";
+    if (el("iptvDefaultTz")) el("iptvDefaultTz").value = it.default_timezone || "";
     el("iptvFcc").value = it.fcc_server || "";
     el("iptvLabelTpl").value = it.label_template || "";
     el("iptvFpsHd").value = it.fps_hd || 50;

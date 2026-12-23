@@ -116,6 +116,117 @@ pub struct SeekConfig<'a> {
     pub default_timezone: Option<&'a str>,
 }
 
+/// One interface/source's catch-up rewrite knobs (P1-2). Every field is
+/// optional: an empty value inherits the global `[timeshift]` setting, so an
+/// interface only states what differs from the box-wide default.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SeekProfile {
+    pub name: Option<String>,
+    pub end_name: Option<String>,
+    pub offset: Option<String>,
+    pub default_timezone: Option<String>,
+}
+
+impl SeekProfile {
+    fn clean(v: &str) -> Option<String> {
+        let t = v.trim();
+        (!t.is_empty()).then(|| t.to_string())
+    }
+
+    /// The box-wide profile from `[timeshift]`.
+    pub fn from_settings(t: &omni_core_logic::settings::TimeshiftSettings) -> Self {
+        Self {
+            name: t.seek_name.as_deref().and_then(Self::clean),
+            end_name: t.seek_end_name.as_deref().and_then(Self::clean),
+            offset: t.seek_offset.as_deref().and_then(Self::clean),
+            default_timezone: t.default_timezone.as_deref().and_then(Self::clean),
+        }
+    }
+
+    /// Build from stored interface columns (`""` = inherit).
+    pub fn from_parts(name: &str, end_name: &str, offset: &str, default_timezone: &str) -> Self {
+        Self {
+            name: Self::clean(name),
+            end_name: Self::clean(end_name),
+            offset: Self::clean(offset),
+            default_timezone: Self::clean(default_timezone),
+        }
+    }
+
+    /// Field-by-field overlay: a non-empty value in `over` wins, an empty one
+    /// inherits from `self`.
+    pub fn overlay(&self, over: SeekProfile) -> SeekProfile {
+        SeekProfile {
+            name: over.name.or_else(|| self.name.clone()),
+            end_name: over.end_name.or_else(|| self.end_name.clone()),
+            offset: over.offset.or_else(|| self.offset.clone()),
+            default_timezone: over
+                .default_timezone
+                .or_else(|| self.default_timezone.clone()),
+        }
+    }
+
+    /// Rewrite configuration handed to [`rewrite_query`] / [`is_catchup`].
+    pub fn as_config(&self, enabled: bool) -> SeekConfig<'_> {
+        SeekConfig {
+            enabled,
+            name: self.name.as_deref(),
+            end_name: self.end_name.as_deref(),
+            offset: self.offset.as_deref(),
+            default_timezone: self.default_timezone.as_deref(),
+        }
+    }
+}
+
+/// Validate an interface's `seek_name` / `seek_end_name` (empty = inherit).
+pub fn validate_seek_param_name(name: &str) -> Result<(), String> {
+    let n = name.trim();
+    if n.is_empty() {
+        return Ok(());
+    }
+    if n.len() > 64
+        || !n
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.'))
+    {
+        return Err("seek 参数名只能包含字母/数字/_.-，最长 64 个字符".into());
+    }
+    Ok(())
+}
+
+/// Validate an interface `seek_offset` spec: empty, one integer, or `a,b`
+/// (seconds added to the begin and end bounds separately).
+pub fn validate_seek_offset_spec(spec: &str) -> Result<(), String> {
+    let t = spec.trim();
+    if t.is_empty() {
+        return Ok(());
+    }
+    let parts: Vec<&str> = t.split(',').collect();
+    if parts.len() > 2 {
+        return Err("seek_offset 格式应为整数秒，或 a,b（如 -60 或 60,-30）".into());
+    }
+    for part in parts {
+        let p = part.trim();
+        if p.is_empty() || p.parse::<i64>().is_err() {
+            return Err("seek_offset 每项必须是整数秒（如 -60 或 60,-30）".into());
+        }
+    }
+    Ok(())
+}
+
+/// Validate an interface `default_timezone` (empty = inherit; else `UTC` /
+/// `UTC+8` / `UTC-5` / `UTC+5:30`, same syntax the rewriter accepts).
+pub fn validate_default_timezone(spec: &str) -> Result<(), String> {
+    let t = spec.trim();
+    if t.is_empty() {
+        return Ok(());
+    }
+    if parse_utc_offset(t).is_none() {
+        return Err("default_timezone 格式应为 UTC、UTC+8、UTC-5 或 UTC+5:30".into());
+    }
+    Ok(())
+}
+
 /// How a recognised time value has to be written back.
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum TimeShape {
@@ -916,6 +1027,71 @@ fn check_suffix(suffix: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// P1-2: an interface profile overrides `[timeshift]` field by field; an
+    /// empty column inherits the global value.
+    #[test]
+    fn seek_profile_overlays_field_by_field_and_validates() {
+        use omni_core_logic::settings::TimeshiftSettings;
+        let mut global = TimeshiftSettings::default();
+        global.seek_name = Some("playseek".into());
+        global.seek_end_name = None;
+        global.seek_offset = Some("30".into());
+        global.default_timezone = Some("UTC".into());
+        let base = SeekProfile::from_settings(&global);
+        let over = SeekProfile::from_parts("starttime", "", "-60", "");
+        let merged = base.overlay(over);
+        assert_eq!(merged.name.as_deref(), Some("starttime"));
+        assert_eq!(
+            merged.end_name, None,
+            "empty interface value inherits global"
+        );
+        assert_eq!(merged.offset.as_deref(), Some("-60"));
+        assert_eq!(merged.default_timezone.as_deref(), Some("UTC"));
+
+        let off = merged.as_config(false);
+        assert!(!off.enabled);
+        assert_eq!(off.name, Some("starttime"));
+        assert_eq!(off.offset, Some("-60"));
+        // Only the interface's name is matched once overridden; the global
+        // `playseek` no longer triggers a rewrite.
+        assert!(rewrite_query(
+            "playseek=20240101120000",
+            &merged.as_config(true),
+            Some("Player TZ/UTC+2")
+        )
+        .is_none());
+        let hit = rewrite_query(
+            "starttime=20240101120000",
+            &merged.as_config(true),
+            Some("Player TZ/UTC+2"),
+        )
+        .expect("interface seek_name drives the rewrite");
+        assert_eq!(hit.parameter, "starttime");
+        assert_eq!(hit.tz_source, "ua");
+        assert_eq!(hit.rule, "configured seek_name");
+        assert!(!is_catchup(
+            "playseek=20240101120000",
+            &merged.as_config(true)
+        ));
+        assert!(is_catchup(
+            "starttime=20240101120000&endtime=20240101130000",
+            &merged.as_config(true)
+        ));
+
+        assert!(validate_seek_param_name("starttime").is_ok());
+        assert!(validate_seek_param_name("").is_ok());
+        assert!(validate_seek_param_name("bad name").is_err());
+        assert!(validate_seek_param_name(&"a".repeat(65)).is_err());
+        assert!(validate_seek_offset_spec("").is_ok());
+        assert!(validate_seek_offset_spec("-60").is_ok());
+        assert!(validate_seek_offset_spec("60, -30").is_ok());
+        assert!(validate_seek_offset_spec("abc").is_err());
+        assert!(validate_seek_offset_spec("1,2,3").is_err());
+        assert!(validate_default_timezone("UTC+8").is_ok());
+        assert!(validate_default_timezone("UTC+5:30").is_ok());
+        assert!(validate_default_timezone("Asia/Shanghai").is_err());
+    }
 
     /// P0-2: the diagnostic trace reports how a window was interpreted even
     /// when nothing had to be rewritten, and names the timezone source.

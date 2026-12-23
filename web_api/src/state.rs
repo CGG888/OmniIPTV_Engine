@@ -575,6 +575,11 @@ fn parse_sources_from_json(json: &str) -> Vec<ChannelSource> {
                 .get("catchup_days")
                 .and_then(|x| x.as_u64())
                 .map(|d| d.min(u32::MAX as u64) as u32);
+            let catchup_supported = v.get("catchup_supported").and_then(|x| x.as_bool());
+            let catchup_window_days = v
+                .get("catchup_window_days")
+                .and_then(|x| x.as_u64())
+                .map(|d| d.min(u32::MAX as u64) as u32);
             // Attributes this engine does not interpret yet (round-trip safety).
             let extra = v
                 .get("extra")
@@ -615,6 +620,8 @@ fn parse_sources_from_json(json: &str) -> Vec<ChannelSource> {
                 catchup,
                 catchup_source,
                 catchup_days,
+                catchup_supported,
+                catchup_window_days,
                 extra,
                 health: SourceHealth::Healthy,
                 last_check: std::time::Instant::now(),
@@ -676,6 +683,22 @@ mod tests {
         assert_eq!(parsed.len(), 2);
         assert_eq!(parsed[0].id, 1);
         assert_eq!(parsed[1].id, 2);
+    }
+
+    #[test]
+    fn sources_read_the_catchup_declaration() {
+        let parsed = parse_sources_from_json(
+            r#"[{"id":1,"url":"http://10.0.0.5:8080/a","catchup":"default","catchup_source":"?playseek=${(b)}","catchup_days":7,"catchup_supported":false,"catchup_window_days":3},{"id":2,"url":"http://10.0.0.6:8080/b","catchup_supported":true}]"#,
+        );
+        assert_eq!(parsed.len(), 2);
+        assert_eq!(parsed[0].catchup_supported, Some(false));
+        assert_eq!(parsed[0].catchup_window_days, Some(3));
+        assert_eq!(parsed[1].catchup_supported, Some(true));
+        assert_eq!(parsed[1].catchup_window_days, None);
+        // Old rows without the keys stay None.
+        let legacy = parse_sources_from_json(r#"[{"id":1,"url":"http://10.0.0.5:8080/a"}]"#);
+        assert_eq!(legacy[0].catchup_supported, None);
+        assert_eq!(legacy[0].catchup_window_days, None);
     }
 
     #[test]

@@ -1072,6 +1072,22 @@
                   <input type="text" id="iptvCatchupTpl" spellcheck="false" placeholder="如 {url}?playseek={b}-{e}（保存时校验，预览显示脱敏结果）" title="可用 {url}=直播地址、{b}/{e}=起止时间；绝对 URL 或 ? 开头的参数段；${(b)…}/${(e)…} 必须成对">
                 </div>
                 <div class="iptv-field">
+                  <label class="iptv-label" for="iptvSeekName">回看起参名 <span class="iptv-optional">留空继承 [timeshift]</span></label>
+                  <input type="text" id="iptvSeekName" spellcheck="false" placeholder="如 starttime 或 playseek" title="本接口抓取的源走 /http/* 或 /rtsp/* 时优先使用这里的回看参数配置；留空则继承全局 [timeshift]">
+                </div>
+                <div class="iptv-field">
+                  <label class="iptv-label" for="iptvSeekEndName">回看止参名</label>
+                  <input type="text" id="iptvSeekEndName" spellcheck="false" placeholder="两参数制才填，如 endtime">
+                </div>
+                <div class="iptv-field">
+                  <label class="iptv-label" for="iptvSeekOffset">回看偏移(秒)</label>
+                  <input type="text" id="iptvSeekOffset" spellcheck="false" placeholder="如 -60 或 60,-30">
+                </div>
+                <div class="iptv-field">
+                  <label class="iptv-label" for="iptvDefaultTz">回看时区</label>
+                  <input type="text" id="iptvDefaultTz" spellcheck="false" placeholder="UTC / UTC+8 / UTC+5:30">
+                </div>
+                <div class="iptv-field">
                   <label class="iptv-label" for="iptvFcc">FCC 服务器 <span class="iptv-optional">可选</span></label>
                   <input type="text" id="iptvFcc" spellcheck="false" placeholder="ip:port；留空由网关自动探测">
                 </div>

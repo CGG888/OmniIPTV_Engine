@@ -49,6 +49,12 @@ struct OutSource {
     catchup: Option<String>,
     catchup_source: Option<String>,
     catchup_days: Option<u32>,
+    /// Explicit capability declaration (P1-4): `Some(false)` suppresses catch-up
+    /// export/badge even when a template or fallback exists.
+    catchup_supported: Option<bool>,
+    /// Operator's own replay window in days (P1-4 diagnostics; export still
+    /// advertises `catchup_days` with the weekly floor).
+    catchup_window_days: Option<u32>,
 }
 
 /// One channel row resolved for playlist output (all its sources kept).
@@ -123,6 +129,11 @@ fn raw_sources(sources_json: &str) -> Vec<OutSource> {
                 catchup_source: text("catchup_source"),
                 catchup_days: item
                     .get("catchup_days")
+                    .and_then(|v| v.as_u64())
+                    .map(|d| d.min(u32::MAX as u64) as u32),
+                catchup_supported: item.get("catchup_supported").and_then(|v| v.as_bool()),
+                catchup_window_days: item
+                    .get("catchup_window_days")
                     .and_then(|v| v.as_u64())
                     .map(|d| d.min(u32::MAX as u64) as u32),
             });
@@ -685,9 +696,13 @@ pub fn synth_catchup_segment(cfg: &CatchupCfg<'_>) -> String {
 pub fn source_exports_catchup(
     url: &str,
     catchup_source: Option<&str>,
+    supported: Option<bool>,
     cfg: &CatchupCfg<'_>,
 ) -> bool {
     engine_proxies_source(url)
+        // P1-4: an explicit `catchup_supported = false` (portal TimeShift="0")
+        // suppresses catch-up even if a stale template or the fallback exists.
+        && supported != Some(false)
         && (catchup_source
             .map(|s| !s.trim().is_empty())
             .unwrap_or(false)
@@ -711,7 +726,7 @@ pub fn catchup_out_cfg(
     base: &str,
     cfg: &CatchupCfg<'_>,
 ) -> Option<(String, String, Option<u32>)> {
-    if !engine_proxies_source(&src.url) {
+    if !engine_proxies_source(&src.url) || src.catchup_supported == Some(false) {
         return None;
     }
     let stored = src
@@ -1110,6 +1125,8 @@ mod tests {
                 catchup: None,
                 catchup_source: None,
                 catchup_days: None,
+                catchup_supported: None,
+                catchup_window_days: None,
             }],
         }
     }
@@ -1271,6 +1288,8 @@ mod tests {
             catchup: Some("default".into()),
             catchup_source: Some("?playseek=${(b)yyyyMMddHHmmss}-${(e)yyyyMMddHHmmss}".into()),
             catchup_days: None,
+            catchup_supported: None,
+            catchup_window_days: None,
         };
         let (mode, tpl, _) = catchup_out(&src, BASE).expect("parameter-only is still catch-up");
         assert_eq!(mode, "append");
@@ -1306,9 +1325,11 @@ mod tests {
             catchup: None,
             catchup_source: None,
             catchup_days: None,
+            catchup_supported: None,
+            catchup_window_days: None,
         };
         assert!(catchup_out_cfg(&multicast, BASE, &cfg).is_none());
-        assert!(!source_exports_catchup(&multicast.url, None, &cfg));
+        assert!(!source_exports_catchup(&multicast.url, None, None, &cfg));
 
         let unicast = OutSource {
             url: "http://10.0.0.5:8080/ch".into(),
@@ -1316,11 +1337,14 @@ mod tests {
             catchup: None,
             catchup_source: None,
             catchup_days: None,
+            catchup_supported: None,
+            catchup_window_days: None,
         };
         // Off by default: nothing is invented.
         assert!(catchup_out_cfg(&unicast, BASE, &CatchupCfg::off()).is_none());
         assert!(!source_exports_catchup(
             &unicast.url,
+            None,
             None,
             &CatchupCfg::off()
         ));
@@ -1331,7 +1355,7 @@ mod tests {
             tpl,
             "?playseek=${(b)yyyyMMddHHmmss|UTC}-${(e)yyyyMMddHHmmss|UTC}"
         );
-        assert!(source_exports_catchup(&unicast.url, None, &cfg));
+        assert!(source_exports_catchup(&unicast.url, None, None, &cfg));
 
         // A playlist template always wins over the fallback.
         let declared = OutSource {
@@ -1389,6 +1413,59 @@ mod tests {
         .contains("|UTC"));
     }
 
+    /// P1-4: a source or portal channel that explicitly declares "no catch-up"
+    /// must not be advertised even when a template or the fallback exists;
+    /// `Some(true)` / `None` keep the existing template rule, and the operator's
+    /// own window is carried for display without changing the 7-day floor.
+    #[test]
+    fn catchup_supported_false_suppresses_export() {
+        let mut denied = OutSource {
+            url: "http://10.0.0.5:8080/live.smil".into(),
+            tag: None,
+            catchup: Some("default".into()),
+            catchup_source: Some("?playseek=${(b)YmdHMS}-${(e)YmdHMS}".into()),
+            catchup_days: Some(7),
+            catchup_supported: Some(false),
+            catchup_window_days: Some(3),
+        };
+        let fb = CatchupCfg {
+            fallback: true,
+            seek_name: None,
+            seek_end_name: None,
+            default_timezone: None,
+        };
+        assert!(catchup_out(&denied, BASE).is_none());
+        assert!(catchup_out_cfg(&denied, BASE, &fb).is_none());
+        assert!(!source_exports_catchup(
+            &denied.url,
+            denied.catchup_source.as_deref(),
+            denied.catchup_supported,
+            &fb
+        ));
+        // Channel with one denied source and one capable source: only the
+        // capable one feeds the channel replay.
+        let capable = OutSource {
+            url: "http://10.0.0.6:8080/live.smil".into(),
+            catchup_source: Some("http://10.0.0.6:8080/live.smil?playseek=${(b)YmdHMS}".into()),
+            catchup_supported: Some(true),
+            catchup_window_days: Some(7),
+            ..denied.clone()
+        };
+        let c = channel_with(vec![denied.clone(), capable]);
+        let replay = channel_catchup(&c, BASE, &fb).expect("capable source feeds replay");
+        assert!(replay.template.contains("10.0.0.6"));
+        // A channel with only the denied source advertises nothing.
+        let c = channel_with(vec![denied.clone()]);
+        assert!(channel_catchup(&c, BASE, &fb).is_none());
+        // Declaration survives the JSON round-trip in raw_sources.
+        let json = r#"[{"url":"http://10.0.0.5:8080/live.smil","catchup":"default","catchup_source":"?playseek=${(b)}","catchup_supported":false,"catchup_window_days":3}]"#;
+        let parsed = raw_sources(json);
+        assert_eq!(parsed[0].catchup_supported, Some(false));
+        assert_eq!(parsed[0].catchup_window_days, Some(3));
+        denied.catchup_supported = None;
+        assert!(catchup_out_cfg(&denied, BASE, &fb).is_some());
+    }
+
     /// P1-1 (D2): an `https://` source bypasses the engine (no TLS proxy), so it
     /// must not get a catch-up badge or tags — the badge would promise a replay
     /// the engine can neither rewrite nor observe. `http://` / `rtsp://` keep
@@ -1404,6 +1481,8 @@ mod tests {
                 "https://cdn.example/play?playseek=${(b)YmdHMS}-${(e)YmdHMS}".into(),
             ),
             catchup_days: Some(7),
+            catchup_supported: None,
+            catchup_window_days: None,
         };
         assert!(is_unicast_url(&https.url), "still a unicast source");
         assert!(!engine_proxies_source(&https.url));
@@ -1411,6 +1490,7 @@ mod tests {
         assert!(!source_exports_catchup(
             &https.url,
             https.catchup_source.as_deref(),
+            None,
             &CatchupCfg::off()
         ));
         // Even with catchup_fallback on, https is never synthesized.
@@ -1421,7 +1501,7 @@ mod tests {
             default_timezone: None,
         };
         assert!(catchup_out_cfg(&https, BASE, &fb).is_none());
-        assert!(!source_exports_catchup(&https.url, None, &fb));
+        assert!(!source_exports_catchup(&https.url, None, None, &fb));
 
         // https-only channel: nothing to advertise.
         let c = channel_with(vec![https.clone()]);
@@ -1438,6 +1518,8 @@ mod tests {
                 catchup: Some("default".into()),
                 catchup_source: Some("?playseek=${(b)YmdHMS}-${(e)YmdHMS}".into()),
                 catchup_days: Some(7),
+                catchup_supported: None,
+                catchup_window_days: None,
             },
         ]);
         let replay = channel_catchup(&c, BASE, &fb).expect("proxied source feeds replay");
@@ -1469,6 +1551,8 @@ mod tests {
             catchup: Some("default".into()),
             catchup_source: Some("http://10.0.0.5:8080/ch?playseek=${(b)YmdHMS}".into()),
             catchup_days: Some(7),
+            catchup_supported: None,
+            catchup_window_days: None,
         };
         let (mode, tpl, days) =
             catchup_out(&unicast, BASE).expect("unicast source exports catch-up");
@@ -1492,6 +1576,8 @@ mod tests {
             catchup: None,
             catchup_source: None,
             catchup_days: None,
+            catchup_supported: None,
+            catchup_window_days: None,
         };
         assert!(catchup_out(&no_template, BASE).is_none());
     }
@@ -1556,6 +1642,8 @@ mod tests {
             catchup: Some("default".to_string()),
             catchup_source: template.map(str::to_string),
             catchup_days: Some(7),
+            catchup_supported: None,
+            catchup_window_days: None,
         }
     }
 
@@ -1733,6 +1821,8 @@ mod tests {
                 "?playseek=${(b)yyyyMMddHHmmss|UTC}-${(e)yyyyMMddHHmmss|UTC}".to_string(),
             ),
             catchup_days: Some(7),
+            catchup_supported: None,
+            catchup_window_days: None,
         };
         let c = channel_with(vec![mcast, uni.clone()]);
         let cfg = CatchupCfg::off();

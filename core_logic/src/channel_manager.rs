@@ -68,6 +68,15 @@ pub struct ChannelSource {
     /// `catchup-days=` — how far back the operator allows replay.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub catchup_days: Option<u32>,
+    /// Explicit catch-up capability declaration (P1-4): `Some(false)` suppresses
+    /// catch-up export/badge even when a template/fallback exists; `Some(true)`
+    /// or `None` keep the template rule. Written from `catchup-supported=`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub catchup_supported: Option<bool>,
+    /// The operator's own catch-up window in days (portal `TimeShiftLength/86400`)
+    /// before the 7-day export floor — informational (P1-4).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub catchup_window_days: Option<u32>,
     /// `#EXTINF` attributes this engine does not interpret yet, kept so an
     /// import/export round-trip cannot silently drop them. Empty for every list
     /// that carries none (so stored JSON stays byte-identical).
@@ -95,6 +104,8 @@ impl ChannelSource {
             catchup: None,
             catchup_source: None,
             catchup_days: None,
+            catchup_supported: None,
+            catchup_window_days: None,
             extra: std::collections::BTreeMap::new(),
             health: SourceHealth::Healthy,
             last_check: Instant::now(),
@@ -119,6 +130,13 @@ impl ChannelSource {
         self.catchup = mode.filter(|m| !m.trim().is_empty());
         self.catchup_source = source.filter(|s| !s.trim().is_empty());
         self.catchup_days = days;
+        self
+    }
+
+    /// Attach the catch-up capability declaration (P1-4).
+    pub fn with_catchup_decl(mut self, supported: Option<bool>, window_days: Option<u32>) -> Self {
+        self.catchup_supported = supported;
+        self.catchup_window_days = window_days;
         self
     }
 

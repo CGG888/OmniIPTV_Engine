@@ -445,6 +445,10 @@ pub async fn run_migrations(pool: &Pool<Sqlite>) -> Result<(), sqlx::Error> {
             eds_url TEXT NOT NULL DEFAULT '',
             bind_interface TEXT NOT NULL DEFAULT '',
             dns_server TEXT NOT NULL DEFAULT '',
+            seek_name TEXT NOT NULL DEFAULT '',
+            seek_end_name TEXT NOT NULL DEFAULT '',
+            seek_offset TEXT NOT NULL DEFAULT '',
+            default_timezone TEXT NOT NULL DEFAULT '',
             created_at_ms INTEGER NOT NULL DEFAULT 0,
             updated_at_ms INTEGER NOT NULL DEFAULT 0,
             last_fetch_at_ms INTEGER,
@@ -499,6 +503,12 @@ pub async fn run_migrations(pool: &Pool<Sqlite>) -> Result<(), sqlx::Error> {
         ("last_success_at_ms", "INTEGER"),
         ("last_success_summary", "TEXT NOT NULL DEFAULT ''"),
         ("last_success_channels", "INTEGER NOT NULL DEFAULT 0"),
+        // Per-interface catch-up rewrite profile (P1-2): empty = inherit the
+        // global `[timeshift]` value.
+        ("seek_name", "TEXT NOT NULL DEFAULT ''"),
+        ("seek_end_name", "TEXT NOT NULL DEFAULT ''"),
+        ("seek_offset", "TEXT NOT NULL DEFAULT ''"),
+        ("default_timezone", "TEXT NOT NULL DEFAULT ''"),
     ] {
         let exists: i64 = sqlx::query_scalar(
             "SELECT COUNT(*) FROM pragma_table_info('iptv_interfaces') WHERE name = ?",
