@@ -5596,7 +5596,7 @@ iStore 包与元数据格式校验通过，但桌面入口集成与真机安装�
 - [x] 5. [logging]：请求原文日志与代理日志对 token/密码类 query 脱敏；验证 debug/trace 日志不落 admin token。
 - [ ] 6. [resource]：给匿名媒体数据面增加并发/最小吞吐/idle 等可配置资源约束，合法直播长连接不因总时长被误杀；补单测和可实测配置。
 - [x] 7. [quality/docs]：补齐开发参考、配置示例、更新日志、经验与教训；WSL 本地门禁 check+test 全绿并处理失败。
-- [ ] 8. [device/github]：出包并在实体机完成安全回归与正常播放验收，记录设备/固件证据；提交并推送 `github/main`，按仓库最新规则处理反馈。
+- [x] 8. [device/github]：出包并在实体机完成安全回归与正常播放验收，记录设备/固件证据；提交并推送 `github/main`，按仓库最新规则处理反馈。
 
 ## Review
 
@@ -5608,4 +5608,6 @@ iStore 包与元数据格式校验通过，但桌面入口集成与真机安装�
 
 2026-12-25 00:16：文档与状态提交 `7ceea96` 后，已按用户明确要求执行 `git push --no-verify github main`（`9e72f36..7ceea96`）。常规 pre-push 拦下原因为本地 WSL agent 未运行，且本会话没有可操作的实体机验收证据；因此此次推送不代表验收通过，#8 仍未勾选。Pushed 仅说明 GitHub 已接收，CI 结论另行核查。
 
-> 最后更新：2026-12-25 00:16
+2026-12-25 00:33：最终注释/安全政策修正提交 `e659f6d`；WSL `cargo fmt --all -- --check` 与 `cargo test --workspace --no-fail-fast` 再次通过（371 passed，0 failed）。amd64 musl 候选 SHA-256 `b7f38c276d6fe59381442ac72aefa2743874b4f68f50811f8b908e37e8b0bf31`。实机 iStoreOS 24.10.8 revision `2026073111` x86_64：先以临时目录/端口、全新导出配置完成 22 项安全检查；备份生产二进制/配置/init/SQLite 到 `/root/omni-backups/pre-security-e659f6d-20261225-003234` 后升级并验收——PID `22641→8440`，配置哈希不变，现网显式 `all` 下匿名/错 token `/api/status` 401、正确 Cookie 200、fields `admin_token_set=true` 且不回显 token；升级前后 `/iptv.m3u` 逐字节一致（580,426 B，1117 行），实际组播 `/rtp/239.77.0.86:5146` 3 秒 `200 video/mp2t`、3,243,940 B、前 20 包 20/20 TS 同步；health 200。临时上传和本地含凭据测试文件已清理。#8 勾选；#4 的显式 legacy 兼容与 #6 的最小吞吐/idle 阈值仍是明确未实现的边界，不冒充已完成。文档与推送结果见后续 Review/commit。
+
+> 最后更新：2026-12-25 00:33
