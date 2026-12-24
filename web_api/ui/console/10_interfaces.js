@@ -54,8 +54,9 @@ function ifBadge(on, onTxt, offTxt) {
     : '<span class="badge b-gray">' + ifEsc(offTxt) + "</span>";
 }
 function ifBtn(act, url, label) {
+  var fallback = act === "copy" ? "复制" : (act === "open" ? "打开" : "预览");
   return '<button type="button" data-act="' + act + '" data-url="' + ifEsc(url) +
-    '" style="padding:4px 11px;font-size:12.5px">' + ifEsc(label || (act === "copy" ? "复制" : "预览")) + "</button>";
+    '" style="padding:4px 11px;font-size:12.5px">' + ifEsc(label || fallback) + "</button>";
 }
 
 function renderInterfacesUI() {
@@ -244,7 +245,12 @@ function logsDir(logos, lg) {
 }
 
 function ifBindActions(root) {
-  root.addEventListener("click", function (ev) {
+  // #ifBody is re-rendered every time the 对外接口 tab is opened. The element
+  // itself survives innerHTML updates, so an addEventListener() without
+  // removing the previous handler stacked one listener per visit — each click
+  // then ran window.open() N times (3 visits = 3 tabs). Keep exactly one.
+  if (root._ifActionsHandler) root.removeEventListener("click", root._ifActionsHandler);
+  root._ifActionsHandler = function (ev) {
     var el = ev.target;
     while (el && el !== root && !(el.tagName === "BUTTON" && el.getAttribute("data-act"))) {
       el = el.parentNode;
@@ -255,7 +261,8 @@ function ifBindActions(root) {
     if (act === "copy") ifCopyText(url);
     else if (act === "open") window.open(url, "_blank");
     else if (act === "view") ifPreviewRaw(url);
-  });
+  };
+  root.addEventListener("click", root._ifActionsHandler);
 }
 function ifBindToggles(root) {
   var toggles = root.querySelectorAll("input[data-key]");
