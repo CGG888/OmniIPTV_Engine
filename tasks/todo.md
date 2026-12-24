@@ -5542,3 +5542,23 @@ iStore 包与元数据格式校验通过，但桌面入口集成与真机安装�
 2026-12-24 20:40：完成运营商 EPG 优先+第三方补缺链路与 EPG 页面重设计；代码提交 `73368d1`。实机验证官方源抓取联动、运营商/第三方叠加、`/api/epg/overview` 与页面脚本均生效；今日覆盖 175/219（运营商 128、第三方补缺 47、缺 44）。
 
 > 最后更新：2026-12-24 20:40
+# [2026-12-24] [feat]：EPG Provider 定时抓取 / 随源联动链 / 第三方行内编辑
+
+## 背景
+
+用户反馈：第三方源添加后不能编辑地址，也没有定时抓取时间；需要「是否等官方源抓取完再联动第三方源」的附加选项；并确认运营商 EPG 是否经鉴权后自动创建。
+
+## 任务清单
+
+- [x] 1. [core/store]：`epg_providers` 增 `interval_min`/`sync_after_source`/`last_fetch_at_ms`/`last_success_at_ms`（迁移 + CRUD + 校验 0..=10080）；新增 `due_by_interval`、`mark_provider_fetch`，补单测。
+- [x] 2. [scheduler]：轮询先跑 interval 到期 provider 的独立轮次，再跑全局 `fetch_times` 全量轮；轮次范围抽象为 `RoundFilter::{All,One,Ids}`；每轮抓取写 last_fetch/last_success。
+- [x] 3. [chain]：官方源 apply/定时抓取成功后启动有序链（运营商链首 → 启用且 `sync_after_source=1` 的第三方），job 忙则排队；`epg_sync` 返回 `chain`/`followers`；运营商行 `sync_after_source` 归一为 0。
+- [x] 4. [api/ui]：`PATCH` 支持 `interval_min`/`sync_after_source`；status 暴露新字段；控制台表格加「定时抓取」「随源联动」列与上次抓取/成功时间，「编辑」改为行内编辑行（第三方可改地址/类型/优先级/定时/联动，运营商地址类型锁定），新增表单可填定时与联动。
+- [x] 5. [test/device]：WSL `cargo test --workspace` **365 passed**（core_logic 59 / core_network 102 / qos_engine 10 / web_api 193 / 主程序 1）；musl sha256 `c7439a1e…` 部署实机（备份 `pre-epg-schedule2-20261224-210034`）：第三方 URL PATCH 往返成功；官方源抓取返回 `epg_sync.chain=[2,1]`、followers=[本地]，实测运营商先抓（45,518 条）→ 第三方后抓（read 427,084 / kept 92,802），`last_fetch_at_ms` 相差约 10 秒；运营商行 `sync_after_source` 已归一为 false。
+- [x] 6. [docs/release]：更新开发参考/todo/更新日志，提交 `36a6580` 并推送 `github/main`。
+
+## Review
+
+2026-12-24 21:05：完成 Provider 定时、随源联动链与行内编辑；代码提交 `36a6580`。运营商 EPG provider 由引擎在官方接口抓取后/调度器启动时自动创建（`url=interface:<id>`、priority -100），创建不需鉴权，抓取时才用接口账号走 EDS/OAuth 鉴权。
+
+> 最后更新：2026-12-24 21:05
