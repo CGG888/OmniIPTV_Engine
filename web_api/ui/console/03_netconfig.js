@@ -274,7 +274,7 @@
     if (authMode !== authLoadedMode) fields.server.admin_token_mode = authMode;
     if (newTok !== "") fields.server.admin_token = newTok;
     if (authMode !== "off" && newTok === "" && !authTokenSet) {
-      alert("选择「仅写操作」或「全部」时必须先填写或生成 admin_token（否则进程会拒绝启动）");
+      alert("选择「仅写操作」或「全部」时必须先填写或生成 admin_token（否则受保护请求会全部被拒绝）");
       return;
     }
     var turningOn = authLoadedMode === "off" && authMode !== "off";
@@ -419,4 +419,3 @@
       })
       .catch(function (e) { el.className = "result err"; el.textContent = "保存失败：" + e.message; });
   }
-

@@ -167,9 +167,9 @@ prefer = "auto"
 gop_cache_kb = 2048
 
 # 上游请求头（播放转发 /http/* 与 /rtsp/*；需重启生效）
-# HTTP 路径默认**全量透传**播放器自己的请求头（User-Agent / Referer / Cookie /
-# Authorization / Range …），只丢弃会破坏转发的头（Host、逐跳头 Connection/TE、
-# Accept-Encoding、引擎内部 X-Omni-*）；播放器没带 UA 时用引擎默认
+# HTTP 路径只透传非敏感播放器头（User-Agent / Referer / Range …），并无条件剥离
+# Cookie / Authorization / Proxy-Authorization；另丢弃会破坏转发的头（Host、逐跳头
+# Connection/TE、Accept-Encoding、引擎内部 X-Omni-*）。播放器没带 UA 时用引擎默认
 # OmniIPTV-Engine/1.0。上游要求特定 UA 时才需要下面的覆盖项。
 # upstream_user_agent 设置后**覆盖**（而不是追加）播放器的 UA，HTTP 与 RTSP 同时生效；
 # RTSP 不透传播放器 UA，固定使用本项或引擎默认值。

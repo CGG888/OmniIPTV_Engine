@@ -7034,12 +7034,11 @@ const NETWORK_FIELD_KEYS: [&str; 10] = [
 /// Resolve the `[server] admin_token_mode` / `admin_token` pair for the
 /// structured config editor.
 ///
-/// The two keys are validated together on purpose: `Settings::validate` refuses
-/// to start when the mode is not `off` and the token is empty
-/// (`ConfigError::MissingAdminToken`), so a form that switched the gate on
-/// without a token would brick the next boot. A mode-only change is therefore
-/// accepted as long as the file already carries a token, and `None` for the
-/// returned token means "leave the one on disk alone" (a blank box must never
+/// The two keys are validated together so the console cannot save a protected
+/// mode with no usable credential. Boot still succeeds without a token and
+/// fails closed at request time, but the editor should catch the mistake
+/// before restart. A mode-only change is accepted when the file already has a
+/// token; `None` means "leave the one on disk alone" (a blank box must never
 /// clear it).
 ///
 /// `Err` carries the operator-facing reason for a 400.
@@ -7076,7 +7075,7 @@ fn resolve_admin_token(
     let file_has_token = file_token.map(str::trim).is_some_and(|t| !t.is_empty());
     if mode != "off" && presented.is_none() && !file_has_token {
         return Err(format!(
-            "[server] admin_token_mode = \"{}\" 时必须同时填写或生成 admin_token（否则进程会拒绝启动）",
+            "[server] admin_token_mode = \"{}\" 时必须同时填写或生成 admin_token（否则受保护请求会全部被拒绝）",
             mode
         ));
     }

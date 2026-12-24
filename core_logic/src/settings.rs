@@ -54,8 +54,8 @@ pub enum ConfigError {
     #[error("invalid admin_token_mode: {0} (expected 'off', 'write', or 'all')")]
     InvalidAdminTokenMode(String),
 
-    /// `[server] admin_token` is empty while the mode is not `off` — nobody
-    /// could ever authenticate, so refuse to start.
+    /// Legacy validation error retained for API compatibility. Current startup
+    /// allows an empty token and rejects protected requests fail-closed.
     #[error("admin_token must not be empty when admin_token_mode = \"{0}\"")]
     MissingAdminToken(String),
 
