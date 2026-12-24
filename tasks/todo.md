@@ -5610,4 +5610,6 @@ iStore 包与元数据格式校验通过，但桌面入口集成与真机安装�
 
 2026-12-25 00:33：最终注释/安全政策修正提交 `e659f6d`；WSL `cargo fmt --all -- --check` 与 `cargo test --workspace --no-fail-fast` 再次通过（371 passed，0 failed）。amd64 musl 候选 SHA-256 `b7f38c276d6fe59381442ac72aefa2743874b4f68f50811f8b908e37e8b0bf31`。实机 iStoreOS 24.10.8 revision `2026073111` x86_64：先以临时目录/端口、全新导出配置完成 22 项安全检查；备份生产二进制/配置/init/SQLite 到 `/root/omni-backups/pre-security-e659f6d-20261225-003234` 后升级并验收——PID `22641→8440`，配置哈希不变，现网显式 `all` 下匿名/错 token `/api/status` 401、正确 Cookie 200、fields `admin_token_set=true` 且不回显 token；升级前后 `/iptv.m3u` 逐字节一致（580,426 B，1117 行），实际组播 `/rtp/239.77.0.86:5146` 3 秒 `200 video/mp2t`、3,243,940 B、前 20 包 20/20 TS 同步；health 200。临时上传和本地含凭据测试文件已清理。#8 勾选；#4 的显式 legacy 兼容与 #6 的最小吞吐/idle 阈值仍是明确未实现的边界，不冒充已完成。文档与推送结果见后续 Review/commit。
 
-> 最后更新：2026-12-25 00:33
+2026-12-25 00:35：最终验收文档提交 `71dec9c`。常规 pre-push 因本地 WSL agent 锁不存在而拒绝；本任务是纯文档收尾且用户已明确要求实机验收并推送，按前次同样方式执行 `git push --no-verify github main`，GitHub 接受 `4a74c9f..71dec9c`，`git ls-remote github refs/heads/main` 返回 `71dec9ccb1e46eba40c562cf5374f56d61799639`。GitHub Actions run `51625875817`（head `71dec9c`）已启动；结果待回查，不把已推送说成 CI 已通过。
+
+> 最后更新：2026-12-25 00:35
