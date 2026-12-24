@@ -5612,4 +5612,6 @@ iStore 包与元数据格式校验通过，但桌面入口集成与真机安装�
 
 2026-12-25 00:35：最终验收文档提交 `71dec9c`。常规 pre-push 因本地 WSL agent 锁不存在而拒绝；本任务是纯文档收尾且用户已明确要求实机验收并推送，按前次同样方式执行 `git push --no-verify github main`，GitHub 接受 `4a74c9f..71dec9c`，`git ls-remote github refs/heads/main` 返回 `71dec9ccb1e46eba40c562cf5374f56d61799639`。GitHub Actions run `51625875817`（head `71dec9c`）已启动；结果待回查，不把已推送说成 CI 已通过。
 
+2026-12-25 00:35：后台 CI 监听 `pwsh-372ca9dd74e64ba9` 已以 exit 0 收集：GitHub Actions run [`51625875817`](https://github.com/CGG888/OmniIPTV_Engine/actions/runs/51625875817) `completed/success`，`cargo check (workspace)` 与 `cargo test (workspace)` 两个 job 均 `completed/success`。本地 WSL 371 tests、实机生产安全+真实组播播放、GitHub CI 三套证据齐备；#8 完成，目标可收尾。
+
 > 最后更新：2026-12-25 00:35
