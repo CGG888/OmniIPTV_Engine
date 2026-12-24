@@ -3784,6 +3784,21 @@ fn supplement_name_aliases(raw: &str) -> Vec<String> {
     aliases
 }
 
+/// One canonical identity for a channel spelling, shared by official portal
+/// captures, scoped imports and alias matching. It picks the shortest alias of
+/// [`supplement_name_aliases`], so quality/4K/prefix variants converge on the
+/// same key (`广东体育超清` → `广东体育`, `广东4K超高清 窄色域 30` → `广东4k`,
+/// `CCTV-14高清` → `CCTV14`) while `CCTV-5` and `CCTV-5+` never collide.
+pub(crate) fn canonical_channel_key(raw: &str) -> String {
+    let mut aliases = supplement_name_aliases(raw);
+    if aliases.is_empty() {
+        return crate::iptv_interface::channel_match_key(raw);
+    }
+    // The first alias is the canonical key built before display-only aliases
+    // (IPTV prefix / 卫视 stem / CETV punctuation) are appended.
+    aliases.swap_remove(0)
+}
+
 /// Cluster supplementary playlist entries by alias overlap (union-find) and
 /// return one stable aggregation key per entry. This keeps `魅力时尚` and
 /// `IPTV魅力时尚` (or `CETV4` and `CETV-4高清`) in the same aggregate channel
@@ -3810,12 +3825,10 @@ fn supplement_cluster_keys(entries: &[ParsedM3uEntry]) -> Vec<Option<String>> {
     let mut per_entry: Vec<Vec<String>> = Vec::with_capacity(n);
     let mut owner: HashMap<String, usize> = HashMap::new();
     for (i, entry) in entries.iter().enumerate() {
+        // Only the display name drives clustering. The playlist's `tvg-name`
+        // is often a generic parent (`睛彩` for 睛彩篮球/睛彩竞技, `CCTV-16`
+        // for CCTV-16 4K) and would fold genuinely distinct channels into one.
         let mut aliases = supplement_name_aliases(&entry.name);
-        if let Some(tvg) = entry.tvg_name.as_deref() {
-            if !tvg.trim().is_empty() {
-                aliases.extend(supplement_name_aliases(tvg));
-            }
-        }
         aliases.sort();
         aliases.dedup();
         for alias in &aliases {
@@ -4361,7 +4374,15 @@ pub(crate) async fn run_m3u_import(
         line_seq += 1;
 
         let idx = match index.get(&key) {
-            Some(&i) => i,
+            Some(&i) => {
+                // Official portal variants of one identity share a canonical
+                // tvg-id; keep the shortest display name so a verbose spelling
+                // like `广东卫视4k超高清25p` does not rename the merged channel.
+                if official_import && entry.name.trim().chars().count() < names[i].chars().count() {
+                    names[i] = entry.name.trim().to_string();
+                }
+                i
+            }
             None => {
                 index.insert(key.clone(), names.len());
                 names.push(entry.name.clone());
@@ -4459,14 +4480,33 @@ pub(crate) async fn run_m3u_import(
         let mut candidates: Vec<i64> = rows
             .iter()
             .filter(|(_, name, epg, import_key, sources, _)| {
-                if supplement_import {
+                if supplement_import || official_import {
                     let region = scope.map(|s| s.service_region.as_str()).unwrap_or("");
-                    return supplement_row_matches(
-                        name,
-                        epg.as_deref(),
-                        import_key.as_deref(),
-                        key,
-                    ) && supplement_row_region_compatible(sources, region);
+                    let compatible = supplement_row_region_compatible(sources, region);
+                    if supplement_import {
+                        return supplement_row_matches(
+                            name,
+                            epg.as_deref(),
+                            import_key.as_deref(),
+                            key,
+                        ) && compatible;
+                    }
+                    // Official captures reuse the exact import key when it is
+                    // stable (e.g. an explicitly configured tvg-id), and also
+                    // collapse older spelling variants of the same station that
+                    // a previous capture imported as separate rows.
+                    let exact = import_key.as_deref() == Some(key.as_str())
+                        || epg.as_deref().map(|e| e.trim().to_lowercase())
+                            == Some(key.to_lowercase())
+                        || name.trim().to_lowercase() == key.to_lowercase();
+                    return exact
+                        || (compatible
+                            && supplement_row_matches(
+                                name,
+                                epg.as_deref(),
+                                import_key.as_deref(),
+                                key,
+                            ));
                 }
                 // Import key is the strongest signal, but a channel captured by
                 // the IPTV-interface flow keyed on its EPG id must still find the
@@ -8281,7 +8321,19 @@ mod import_scope_tests {
             "#EXTINF:-1,广东卫视 25p 4K\nhttp://i\n",
             "#EXTINF:-1,广东卫视4k超高清25p\nhttp://j\n",
             "#EXTINF:-1,湖南卫视超清\nhttp://k\n",
-            "#EXTINF:-1,湖南卫视\nhttp://l\n"
+            "#EXTINF:-1,湖南卫视\nhttp://l\n",
+            "#EXTINF:-1 tvg-name=\"睛彩\",睛彩篮球高清\nhttp://m\n",
+            "#EXTINF:-1 tvg-name=\"睛彩\",睛彩竞技高清\nhttp://n\n",
+            "#EXTINF:-1 tvg-name=\"CCTV-16\",CCTV-16 4K\nhttp://o\n",
+            "#EXTINF:-1 tvg-name=\"CCTV-16\",CCTV-16高清\nhttp://p\n",
+            "#EXTINF:-1,广东体育\nhttp://q\n",
+            "#EXTINF:-1,广东体育超清\nhttp://r\n",
+            "#EXTINF:-1 tvg-name=\"CCTV-5\",CCTV-5体育\nhttp://s\n",
+            "#EXTINF:-1 tvg-name=\"CCTV-5\",CCTV-5+高清\nhttp://t\n",
+            "#EXTINF:-1,CCTV-14少儿\nhttp://u\n",
+            "#EXTINF:-1,CCTV-14高清\nhttp://v\n",
+            "#EXTINF:-1,CCTV-14少儿频道\nhttp://w\n",
+            "#EXTINF:-1 tvg-name=\"CCTV-5\",CCTV-5＋体育高清-测试\nhttp://x\n"
         );
         let entries = crate::m3u_exporter::parse_m3u(text).unwrap();
         let keys = super::supplement_cluster_keys(&entries);
@@ -8297,6 +8349,187 @@ mod import_scope_tests {
         assert_eq!(keys[2].as_deref(), Some("cetv4"));
         assert_eq!(keys[6].as_deref(), Some("广东4k"));
         assert_eq!(keys[8].as_deref(), Some("广东卫视4k"));
+        // A generic `tvg-name` (睛彩 / CCTV-16) must not fold distinct channels.
+        assert_ne!(keys[12], keys[13], "睛彩篮球 != 睛彩竞技");
+        assert_ne!(keys[14], keys[15], "CCTV-16 4K != CCTV-16");
+        // 广东体育 quality variants fold into one channel.
+        assert_eq!(keys[16], keys[17], "广东体育超清 merges into 广东体育");
+        assert_eq!(keys[16].as_deref(), Some("广东体育"));
+        // CCTV-5 and CCTV-5+ never merge, even when the playlist gives both a
+        // generic `tvg-name="CCTV-5"`; the plus sign stays part of the key.
+        assert_ne!(keys[18], keys[19], "CCTV-5 != CCTV-5+");
+        assert_eq!(keys[18].as_deref(), Some("CCTV5"));
+        assert_eq!(keys[19].as_deref(), Some("CCTV5+"));
+        // All CCTV-14 spellings reduce to one identity.
+        assert_eq!(keys[20], keys[21]);
+        assert_eq!(keys[20], keys[22]);
+        assert_eq!(keys[20].as_deref(), Some("CCTV14"));
+        // The operator portal's full-width plus must stay on the 5+ identity.
+        assert_eq!(keys[23], keys[19]);
+        assert_eq!(keys[23].as_deref(), Some("CCTV5+"));
+        assert_ne!(keys[23], keys[18]);
+    }
+
+    #[test]
+    fn canonical_channel_key_handles_fetch_variants() {
+        assert_eq!(canonical_channel_key("广东体育"), "广东体育");
+        assert_eq!(canonical_channel_key("广东体育超清"), "广东体育");
+        assert_ne!(canonical_channel_key("广东体育（深圳）"), "广东体育");
+        assert_eq!(canonical_channel_key("广东4K"), "广东4k");
+        assert_eq!(canonical_channel_key("广东4K超高清 窄色域 30"), "广东4k");
+        assert_eq!(canonical_channel_key("广东卫视4k"), "广东卫视4k");
+        assert_eq!(canonical_channel_key("广东卫视4k超高清25p"), "广东卫视4k");
+        assert_ne!(
+            canonical_channel_key("广东4K"),
+            canonical_channel_key("广东卫视4k")
+        );
+        assert_eq!(canonical_channel_key("CCTV-5体育"), "CCTV5");
+        assert_eq!(canonical_channel_key("CCTV-5高清"), "CCTV5");
+        assert_eq!(canonical_channel_key("CCTV-5+高清"), "CCTV5+");
+        assert_eq!(canonical_channel_key("CCTV-5+体育高清-测试"), "CCTV5+");
+        assert_eq!(canonical_channel_key("CCTV-5＋体育高清-测试"), "CCTV5+");
+        assert_ne!(
+            canonical_channel_key("CCTV-5体育"),
+            canonical_channel_key("CCTV-5+体育")
+        );
+        assert_eq!(canonical_channel_key("CCTV-14少儿"), "CCTV14");
+        assert_eq!(canonical_channel_key("CCTV-14高清"), "CCTV14");
+        assert_eq!(canonical_channel_key("CCTV-14少儿频道"), "CCTV14");
+    }
+
+    #[tokio::test]
+    async fn official_refresh_normalizes_variants_and_collapses_old_duplicate_rows() {
+        use omni_core_logic::settings::Settings;
+        use std::sync::Arc;
+
+        let path = std::env::temp_dir().join(format!(
+            "omni-import-norm-{}-{}.db",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let cfg = omni_core_logic::database::DatabaseConfig::sqlite(path.to_str().unwrap());
+        let pool = omni_core_logic::database::create_pool(&cfg).await.unwrap();
+        omni_core_logic::database::run_migrations(&pool)
+            .await
+            .unwrap();
+        let state = Arc::new(
+            AppState::new(
+                pool,
+                Arc::new(Settings::default()),
+                "127.0.0.1:0".into(),
+                Arc::new(omni_core_network::ChannelRegistry::new(
+                    omni_core_network::ChannelCfg::new(None, 0, 0, 0),
+                )),
+                Arc::new(omni_core_network::SourcePolicy::new()),
+                crate::log_filter::DynLevelFilter::new("error"),
+                String::new(),
+                omni_core_network::PlaybackLookup::new(),
+            )
+            .await,
+        );
+        let official = interface_import_scope(7, "HZ");
+        run_m3u_import(
+            &state,
+            parse_m3u(concat!(
+                "#EXTM3U\n",
+                "#EXTINF:-1 tvg-id=\"广东体育\" group-title=\"体育频道\",广东体育\n",
+                "rtp://239.8.0.1:5140\n",
+                "#EXTINF:-1 tvg-id=\"CCTV-14少儿\" group-title=\"少儿频道\",CCTV-14少儿\n",
+                "rtp://239.8.0.2:5140\n"
+            ))
+            .unwrap(),
+            Some("iptv-7"),
+            true,
+            true,
+            Some(&official),
+        )
+        .await
+        .unwrap();
+        // Reproduce the duplicate rows a pre-fix official capture left behind:
+        // same station under a variant spelling, with only official sources.
+        for (channel_id, name, number, tvg) in [
+            ("ch_100", "广东体育超清", 100, "广东体育超清"),
+            ("ch_101", "CCTV-14高清", 101, "CCTV-14高清"),
+        ] {
+            let source: String =
+                sqlx::query_scalar("SELECT sources FROM logical_channels WHERE name = ?")
+                    .bind(if name.starts_with("广东") {
+                        "广东体育"
+                    } else {
+                        "CCTV-14少儿"
+                    })
+                    .fetch_one(&state.db)
+                    .await
+                    .unwrap();
+            sqlx::query(
+                "INSERT INTO logical_channels (channel_id, name, number, epg_channel_id, sources, active_source, group_name, import_key)
+                 VALUES (?, ?, ?, ?, ?, 0, '旧分组', ?)",
+            )
+            .bind(channel_id)
+            .bind(name)
+            .bind(number)
+            .bind(tvg)
+            .bind(&source)
+            .bind(tvg)
+            .execute(&state.db)
+            .await
+            .unwrap();
+        }
+
+        // Next official capture: canonical tvg-id for each alias family.
+        run_m3u_import(
+            &state,
+            parse_m3u(concat!(
+                "#EXTM3U\n",
+                "#EXTINF:-1 tvg-id=\"广东体育\" tvg-name=\"广东体育\" group-title=\"体育频道\",广东体育\n",
+                "rtp://239.8.0.3:5140\n",
+                "#EXTINF:-1 tvg-id=\"广东体育\" tvg-name=\"广东体育超清\" group-title=\"体育频道\",广东体育超清\n",
+                "rtp://239.8.0.4:5140\n",
+                "#EXTINF:-1 tvg-id=\"CCTV14\" tvg-name=\"CCTV-14少儿\" group-title=\"央视\",CCTV-14少儿\n",
+                "rtp://239.8.0.5:5140\n",
+                "#EXTINF:-1 tvg-id=\"CCTV14\" tvg-name=\"CCTV-14高清\" group-title=\"央视\",CCTV-14高清\n",
+                "rtp://239.8.0.6:5140\n"
+            ))
+            .unwrap(),
+            Some("iptv-7"),
+            true,
+            true,
+            Some(&official),
+        )
+        .await
+        .unwrap();
+
+        let rows: Vec<(String, String, Option<String>, String, i64)> = sqlx::query_as(
+            "SELECT name, COALESCE(group_name,''), epg_channel_id, sources, active_source
+             FROM logical_channels ORDER BY number",
+        )
+        .fetch_all(&state.db)
+        .await
+        .unwrap();
+        assert_eq!(
+            rows.len(),
+            2,
+            "old variant rows collapse into their base channel"
+        );
+        let gd = rows.iter().find(|r| r.0 == "广东体育").unwrap();
+        let gd_sources: Vec<Value> = serde_json::from_str(&gd.3).unwrap();
+        assert_eq!(gd_sources.len(), 2, "both variant sources stay on 广东体育");
+        assert_eq!(gd.1, "体育频道");
+        assert!(!rows.iter().any(|r| r.0 == "广东体育超清"));
+        let cctv = rows.iter().find(|r| r.0 == "CCTV-14少儿").unwrap();
+        let cctv_sources: Vec<Value> = serde_json::from_str(&cctv.3).unwrap();
+        assert_eq!(cctv_sources.len(), 2);
+        assert_eq!(
+            cctv.1, "央视",
+            "CCTV-14 belongs to 央视 after the official refresh"
+        );
+        assert!(!rows.iter().any(|r| r.0 == "CCTV-14高清"));
+
+        drop(state);
+        let _ = std::fs::remove_file(path);
     }
 
     #[test]

@@ -207,20 +207,32 @@ fn group_rank(group: Option<&str>) -> u8 {
     }
 }
 
-/// `(channel number, sub order)` of a `CCTV-N` name: `CCTV-5` → `(5, 0)`,
-/// `CCTV-5+` → `(5, 1)`, `CCTV-4K` → `(4, 2)`; `None` for non-CCTV names.
-/// The suffix after the digits is ignored, so `CCTV-4中文国际欧洲` sorts as 4.
+/// `(channel number, sub order)` of a CCTV channel name. Accepts both
+/// `CCTV-5`/`CCTV5` spellings and keeps `+` distinct from the base channel:
+/// `CCTV-5` / `CCTV5体育` → `(5, 0)`, `CCTV-5+` / `CCTV5+体育高清-测试` →
+/// `(5, 1)`, `CCTV-4K` / `CCTV4K` → `(4, 2)`; `None` for non-CCTV names.
+/// The suffix after the number is ignored, so `CCTV-4中文国际欧洲` sorts as 4.
 fn cctv_key(name: &str) -> Option<(u32, u8)> {
-    let rest = name.trim().strip_prefix("CCTV-")?;
+    let trimmed = name.trim();
+    if trimmed.len() < 4 || !trimmed.is_char_boundary(4) {
+        return None;
+    }
+    if !trimmed[..4].eq_ignore_ascii_case("CCTV") {
+        return None;
+    }
+    let rest = trimmed[4..].trim_start_matches(['-', ' ', '\t']);
     let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
     if digits.is_empty() {
         return None;
     }
     let num: u32 = digits.parse().ok()?;
-    let tail = rest[digits.len()..].trim();
-    let sub = if tail.starts_with('+') {
+    let tail = rest[digits.len()..].trim_start();
+    let is_uhd = tail
+        .get(..2)
+        .is_some_and(|p| p.eq_ignore_ascii_case("4K") || p.eq_ignore_ascii_case("8K"));
+    let sub = if tail.starts_with(['+', '＋']) {
         1
-    } else if tail.starts_with(['K', 'k']) {
+    } else if tail.starts_with(['K', 'k']) || is_uhd {
         2
     } else {
         0
@@ -1565,7 +1577,7 @@ mod tests {
             ch("CGTN英语", "央视", 12),
             ch("CGTN", "央视", 11),
             ch("卡酷少儿", "少儿频道", 13),
-            ch("CCTV-14少儿", "少儿频道", 14),
+            ch("CCTV-14少儿", "央视", 14),
             ch("百度付费", "付费频道", 15),
             ch("央视精品", "央视网台", 18),
             ch("教育测试", "教育频道", 19),
@@ -1582,6 +1594,7 @@ mod tests {
                 "CCTV-5体育",
                 "CCTV-5+体育",
                 "CCTV-13新闻",
+                "CCTV-14少儿",
                 "CGTN",
                 "CGTN英语",
                 "广东卫视",
@@ -1589,7 +1602,6 @@ mod tests {
                 "4K测试频道",
                 "央视精品",
                 "百度付费",
-                "CCTV-14少儿",
                 "卡酷少儿",
                 "教育测试",
                 "广东体育",
@@ -1617,10 +1629,36 @@ mod tests {
         assert_eq!(cctv_key("CCTV-5+体育"), Some((5, 1)));
         assert_eq!(cctv_key("CCTV-5体育"), Some((5, 0)));
         assert_ne!(cctv_key("CCTV-5+体育"), cctv_key("CCTV-5体育"));
+        // Portal/supplement spellings without a hyphen parse the same way.
+        assert_eq!(cctv_key("CCTV5+体育高清-测试"), Some((5, 1)));
+        assert_eq!(cctv_key("CCTV-5＋体育高清-测试"), Some((5, 1)));
+        assert_eq!(cctv_key("CCTV5体育"), Some((5, 0)));
+        assert_ne!(cctv_key("CCTV5+体育高清-测试"), cctv_key("CCTV-5体育"));
         assert_eq!(cctv_key("CCTV-4K超高清"), Some((4, 2)));
+        assert_eq!(cctv_key("CCTV4K"), Some((4, 2)));
+        assert_eq!(cctv_key("CCTV-16 4K"), Some((16, 2)));
         assert_eq!(cctv_key("CCTV-4中文国际欧洲"), Some((4, 0)));
         assert_eq!(cctv_key("广东卫视"), None);
         assert_eq!(cctv_key("CGTN"), None);
+
+        // `CCTV5+体育高清-测试` must sort adjacent to `CCTV-5体育`.
+        let mut list = vec![
+            ch("CCTV-13新闻", "央视", 3),
+            ch("CCTV5+体育高清-测试", "央视", 9),
+            ch("CCTV-5体育", "央视", 8),
+            ch("CCTV-1综合", "央视", 1),
+        ];
+        sort_channels(&mut list);
+        let names: Vec<&str> = list.iter().map(|c| c.name.as_str()).collect();
+        assert_eq!(
+            names,
+            vec![
+                "CCTV-1综合",
+                "CCTV-5体育",
+                "CCTV5+体育高清-测试",
+                "CCTV-13新闻"
+            ]
+        );
     }
 
     /// The quality tag rides on the URL line only (`$组播-HD-50fps`), never in

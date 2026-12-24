@@ -1347,15 +1347,20 @@ fn is_paid_channel(name: &str) -> bool {
 /// 教育频道, 体育频道, 地方台. Regional buckets (广州频道/深圳频道/地方频道)
 /// are intentionally gone — every local station lands in 地方台.
 ///
-/// Precedence: 4K → 少儿 → 教育 → 央视主频道(CCTV/CGTN) → 体育 → 央视网台
-/// → 付费 → 卫视 → 地方台. CCTV-5 / CCTV-5+ stay in 央视 (never 体育), while
-/// paid CCTV-network channels (央视台球/精品/风云… ) land in 央视网台 (their
-/// sports subset, e.g. 风云足球/高尔夫网球/睛彩篮球, goes to 体育频道).
+/// Precedence: 4K → 央视主频道(CCTV/CGTN，含 CCTV-5/5+ 与 CCTV-14) → 少儿 →
+/// 教育 → 体育 → 央视网台 → 付费 → 卫视 → 地方台。CCTV 之外的少儿频道才归
+/// 少儿频道；付费央视网台频道（央视台球/精品/风云…）中体育类归体育频道，
+/// 其余归央视网台。
 pub fn auto_group(name: &str) -> String {
     let n = name.trim();
     let lower = n.to_ascii_lowercase();
     if lower.contains("4k") || n.contains("超高清") || n.contains("2160") {
         return "4K频道".into();
+    }
+    // CCTV main family (CCTV-5/5+ and CCTV-14少儿 included) always stays in
+    // 央视; only non-CCTV kids channels belong to 少儿频道.
+    if lower.starts_with("cctv") || lower.starts_with("cgtn") || lower.contains("cgtn") {
+        return "央视".into();
     }
     const KIDS: [&str; 8] = [
         "少儿", "卡通", "动漫", "儿童", "亲子", "动画", "青少", "炫动",
@@ -1374,11 +1379,6 @@ pub fn auto_group(name: &str) -> String {
     ];
     if EDU.iter().any(|k| lower.contains(k)) {
         return "教育频道".into();
-    }
-    // CCTV main family (CCTV-5/5+ included) stays 央视. 央视台球/精品 do not
-    // start with CCTV, so they fall through to sports / 央视网台 below.
-    if lower.starts_with("cctv") || lower.starts_with("cgtn") || lower.contains("cgtn") {
-        return "央视".into();
     }
     const SPORTS: [&str; 11] = [
         "体育",
@@ -2010,7 +2010,10 @@ fn catchup_source_for(
 /// normalizing the `CCTV` prefix gives both spellings one identity key, so a
 /// capture merges into the existing channel instead of duplicating it.
 fn normalize_channel_name(raw: &str) -> String {
-    let mut name = raw.trim().to_string();
+    // The operator portal sometimes uses a full-width plus (`CCTV-5＋…`);
+    // fold it to ASCII `+` before identity parsing so CCTV-5+ never collapses
+    // into CCTV-5.
+    let mut name = raw.trim().replace('＋', "+");
     // `CCTV -1…` / `cctv 1…` -> `CCTV-1…` (keep the rest untouched).
     if let Some(prefix) = name.get(..4) {
         if prefix.eq_ignore_ascii_case("cctv") {
@@ -2161,7 +2164,7 @@ async fn existing_identity_index(
             .map_err(|e| format!("Failed to read channels: {}", e))?;
     let mut map: HashMap<String, ExistingChannel> = HashMap::new();
     for (name, import_key, epg, logo) in rows {
-        let key = channel_match_key(&name);
+        let key = crate::handlers::canonical_channel_key(&name);
         if key.is_empty() {
             continue;
         }
@@ -2240,7 +2243,7 @@ fn build_playlist(
         let mut reused_logo = String::new();
         let tvg_id = match draft.tvg_id_field.as_str() {
             "auto" => {
-                let key = channel_match_key(name);
+                let key = crate::handlers::canonical_channel_key(name);
                 match existing.get(&key) {
                     Some(found) => {
                         reused_logo = found.logo.trim().to_string();
@@ -4492,8 +4495,12 @@ mod tests {
         assert_eq!(auto_group("广东卫视4K"), "4K频道");
         assert_eq!(auto_group("CCTV-16 4K"), "4K频道");
         assert_eq!(auto_group("CCTV-4K"), "4K频道");
-        // Kids keywords win over the `CCTV` prefix (CCTV-14少儿 belongs to 少儿).
-        assert_eq!(auto_group("CCTV-14少儿"), "少儿频道");
+        // All CCTV channels (including CCTV-14少儿) belong to 央视; only
+        // non-CCTV kids channels stay in 少儿频道.
+        assert_eq!(auto_group("CCTV-14少儿"), "央视");
+        assert_eq!(auto_group("CCTV-14少儿频道"), "央视");
+        assert_eq!(auto_group("CCTV-5+体育高清-测试"), "央视");
+        assert_eq!(auto_group("CCTV-5＋体育高清-测试"), "央视");
         assert_eq!(auto_group("卡酷少儿"), "少儿频道");
         assert_eq!(auto_group("嘉佳卡通"), "少儿频道");
         assert_eq!(auto_group("优漫卡通"), "少儿频道");
@@ -4596,10 +4603,80 @@ mod tests {
     }
 
     #[test]
+    fn auto_capture_emits_canonical_identities_and_groups_for_variants() {
+        let mut draft = draft();
+        draft.tvg_id_field = "auto".into();
+        let names = [
+            "广东体育",
+            "广东体育超清",
+            "广东4K",
+            "广东4K超高清 窄色域 30",
+            "广东卫视4k",
+            "广东卫视4k超高清25p",
+            "CCTV-5体育",
+            "CCTV-5+高清",
+            "CCTV-14少儿",
+            "CCTV-14高清",
+        ];
+        let channels: Vec<ChannelAttrs> = names
+            .iter()
+            .enumerate()
+            .map(|(i, name)| {
+                let mut ch = ChannelAttrs::new();
+                ch.insert("ChannelName".into(), (*name).into());
+                ch.insert("ChannelURL".into(), format!("rtp://239.9.0.{}:5146", i + 1));
+                ch
+            })
+            .collect();
+        let (_, rows) = build_playlist(&channels, &draft, &HashMap::new());
+        let ids: Vec<&str> = rows.iter().map(|r| r["tvg_id"].as_str().unwrap()).collect();
+        assert_eq!(ids[0], "广东体育");
+        assert_eq!(ids[0], ids[1], "超清 variant reuses the base identity");
+        assert_eq!(ids[2], "广东4k");
+        assert_eq!(ids[2], ids[3], "4K descriptor variant reuses 广东4K");
+        assert_eq!(ids[4], "广东卫视4k");
+        assert_eq!(ids[4], ids[5], "4K variant reuses 广东卫视4k");
+        assert_ne!(ids[2], ids[4], "广东4K and 广东卫视4K stay distinct");
+        assert_eq!(ids[6], "CCTV5");
+        assert_eq!(ids[7], "CCTV5+", "5+ keeps its plus identity");
+        assert_ne!(ids[6], ids[7], "CCTV-5 and CCTV-5+ stay distinct");
+        assert_eq!(ids[8], "CCTV14");
+        assert_eq!(ids[8], ids[9], "CCTV-14 variants share one identity");
+        let groups: Vec<&str> = rows.iter().map(|r| r["group"].as_str().unwrap()).collect();
+        assert_eq!(groups[0], "体育频道");
+        assert_eq!(groups[1], "体育频道");
+        assert_eq!(groups[2], "4K频道");
+        assert_eq!(groups[4], "4K频道");
+        assert_eq!(groups[6], "央视");
+        assert_eq!(groups[7], "央视");
+        assert_eq!(groups[8], "央视", "CCTV-14 belongs to 央视");
+        assert_eq!(groups[9], "央视", "CCTV-14高清 belongs to 央视");
+
+        // The canonical key also finds the stored identity/logo for variants.
+        let mut existing = HashMap::new();
+        existing.insert(
+            "广东体育".to_string(),
+            ExistingChannel {
+                tvg_id: "legacy-gdty".to_string(),
+                logo: "http://logo.example/gdty.png".to_string(),
+            },
+        );
+        let (_, rows) = build_playlist(&channels[..2], &draft, &existing);
+        assert_eq!(rows[0]["tvg_id"], "legacy-gdty");
+        assert_eq!(rows[1]["tvg_id"], "legacy-gdty");
+        assert_eq!(rows[1]["logo"], "http://logo.example/gdty.png");
+    }
+
+    #[test]
     fn match_key_collapses_cctv_variants() {
         assert_eq!(channel_match_key("CCTV1"), "CCTV1");
         assert_eq!(channel_match_key("CCTV -1综合高清"), "CCTV1");
         assert_eq!(channel_match_key("CCTV-5+体育"), "CCTV5+");
+        assert_eq!(channel_match_key("CCTV-5＋体育高清-测试"), "CCTV5+");
+        assert_ne!(
+            channel_match_key("CCTV-5＋体育高清-测试"),
+            channel_match_key("CCTV-5体育")
+        );
         assert_eq!(channel_match_key("CCTV-4K超高清"), "CCTV4K");
         assert_eq!(channel_match_key("CCTV-4欧洲"), "CCTV4欧洲");
         assert_eq!(channel_match_key("CCTV-16奥林匹克4K"), "CCTV164K");
