@@ -51,7 +51,23 @@ pub fn start(state: Arc<AppState>) {
 async fn scheduler_loop(state: Arc<AppState>) {
     loop {
         let cfg = state.epg_runtime_cfg();
-        if !cfg.enabled || cfg.fetch_times_minutes().is_empty() {
+        if !cfg.enabled {
+            sleep(Duration::from_millis(SCHED_POLL_MS)).await;
+            continue;
+        }
+        // Per-provider `interval_min` schedules run independently from the
+        // global daily fetch times (0 = disabled for that provider).
+        match epg_store::due_by_interval(&state.db, now_ms()).await {
+            Ok(due) if !due.is_empty() => {
+                if let Err(e) = execute_round(state.clone(), RoundFilter::Ids(due)).await {
+                    tracing::debug!("epg interval round skipped: {}", e);
+                }
+                continue;
+            }
+            Ok(_) => {}
+            Err(e) => tracing::debug!("epg interval query failed: {}", e),
+        }
+        if cfg.fetch_times_minutes().is_empty() {
             sleep(Duration::from_millis(SCHED_POLL_MS)).await;
             continue;
         }
@@ -80,7 +96,7 @@ async fn run_scheduled_pass(state: &Arc<AppState>) {
     if !state.epg_enabled() {
         return;
     }
-    match execute_round(state.clone(), None).await {
+    match execute_round(state.clone(), RoundFilter::All).await {
         Ok(()) => state.epg_runtime.touch_daily().await,
         Err(e) => tracing::warn!("epg scheduled round skipped: {}", e),
     }
@@ -130,27 +146,65 @@ pub fn next_run_ms(cfg: &EpgRuntimeCfg) -> Option<i64> {
     next_fetch_delay_ms(cfg).map(|d| now_ms() + d as i64)
 }
 
+/// Which providers one round covers.
+#[derive(Debug, Clone)]
+pub enum RoundFilter {
+    /// Every enabled provider in priority order (cooldown aware).
+    All,
+    /// Exactly one provider; cooldown is ignored so a manual retry always runs.
+    One(i64),
+    /// An explicit ordered list (source-sync chain: operator first, then the
+    /// third-party providers that opted into `sync_after_source`).
+    Ids(Vec<i64>),
+}
+
+impl RoundFilter {
+    fn label(&self) -> Option<i64> {
+        match self {
+            RoundFilter::All => None,
+            RoundFilter::One(id) => Some(*id),
+            RoundFilter::Ids(ids) => ids.first().copied(),
+        }
+    }
+}
+
 /// Manual entry for the admin REST layer: claim the single job slot and run
 /// the round in the background (does not block the HTTP request).
 pub async fn request_fetch(state: Arc<AppState>, only: Option<i64>) -> Result<(), String> {
+    let filter = match only {
+        Some(id) => RoundFilter::One(id),
+        None => RoundFilter::All,
+    };
+    request_round(state, filter).await
+}
+
+/// Background round for an explicit provider chain (source-sync linkage).
+pub async fn request_chain(state: Arc<AppState>, ids: Vec<i64>) -> Result<(), String> {
+    if ids.is_empty() {
+        return Err("no providers in chain".to_string());
+    }
+    request_round(state, RoundFilter::Ids(ids)).await
+}
+
+async fn request_round(state: Arc<AppState>, filter: RoundFilter) -> Result<(), String> {
     if !state.epg_enabled() {
         return Err("EPG feature is disabled (runtime switch off)".to_string());
     }
-    state.epg_runtime.begin(only).await?;
+    state.epg_runtime.begin(filter.label()).await?;
     let worker = state.clone();
     tokio::spawn(async move {
-        run_locked(worker, only).await;
+        run_locked(worker, filter).await;
     });
     Ok(())
 }
 
 /// Blocking entry used by the scheduled loop (begin + run + finish).
-pub async fn execute_round(state: Arc<AppState>, only: Option<i64>) -> Result<(), String> {
+pub async fn execute_round(state: Arc<AppState>, filter: RoundFilter) -> Result<(), String> {
     if !state.epg_enabled() {
         return Err("EPG feature is disabled (runtime switch off)".to_string());
     }
-    state.epg_runtime.begin(only).await?;
-    run_locked(state, only).await;
+    state.epg_runtime.begin(filter.label()).await?;
+    run_locked(state, filter).await;
     Ok(())
 }
 
@@ -160,14 +214,29 @@ pub async fn cancel_fetch(state: &Arc<AppState>) -> bool {
 }
 
 /// Run one round under an already-claimed slot; always releases the slot.
-async fn run_locked(state: Arc<AppState>, only: Option<i64>) {
+async fn run_locked(state: Arc<AppState>, filter: RoundFilter) {
     super::epg_operator::ensure_all_providers(&state).await;
-    let providers = match epg_store::list(&state.db).await {
+    let all = match epg_store::list(&state.db).await {
         Ok(list) => list,
         Err(e) => {
             tracing::warn!("epg fetch round aborted: {}", e);
             state.epg_runtime.finish(Vec::new(), false).await;
             return;
+        }
+    };
+    // Ordered selection: an explicit chain keeps its own order (operator pass
+    // first), everything else follows provider priority.
+    let providers: Vec<EpgProvider> = match &filter {
+        RoundFilter::All => all,
+        RoundFilter::One(id) => all.into_iter().filter(|p| p.id == *id).collect(),
+        RoundFilter::Ids(ids) => {
+            let mut picked: Vec<EpgProvider> = Vec::new();
+            for id in ids {
+                if let Some(p) = all.iter().find(|p| p.id == *id) {
+                    picked.push(p.clone());
+                }
+            }
+            picked
         }
     };
 
@@ -199,11 +268,9 @@ async fn run_locked(state: Arc<AppState>, only: Option<i64>) {
         if !p.enabled {
             continue;
         }
-        if let Some(id) = only {
-            if p.id != id {
-                continue;
-            }
-        } else if cooldown_until.get(&p.id).copied().unwrap_or(0) > now {
+        if matches!(filter, RoundFilter::All)
+            && cooldown_until.get(&p.id).copied().unwrap_or(0) > now
+        {
             tracing::info!("epg: provider #{} ({}) in cooldown, skipped", p.id, p.name);
             continue;
         }
@@ -215,6 +282,9 @@ async fn run_locked(state: Arc<AppState>, only: Option<i64>) {
         } else {
             let _ = epg_store::set_provider_cooldown(&state.db, p.id, now + cooldown_ms).await;
         }
+        // Per-provider schedule bookkeeping (`interval_min` due computation and
+        // the console's last-fetch / last-success columns).
+        let _ = epg_store::mark_provider_fetch(&state.db, p.id, r.ok).await;
         results.push(r);
     }
     let cancelled = state.epg_runtime.is_cancelled().await;

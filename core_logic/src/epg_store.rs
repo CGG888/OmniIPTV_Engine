@@ -15,7 +15,7 @@ use std::collections::{HashMap, HashSet};
 pub struct EpgProvider {
     pub id: i64,
     pub name: String,
-    /// `xmltv` (whole-file pull) or `diyp` (per-channel JSON query).
+    /// `xmltv` / `diyp` (third-party feeds) or `operator` (linked official interface).
     pub kind: String,
     pub url: String,
     /// Lower wins when the engine picks the mirror order.
@@ -23,6 +23,21 @@ pub struct EpgProvider {
     pub enabled: bool,
     pub timezone: Option<String>,
     pub updated_at: i64,
+    /// Auto-fetch interval in minutes; 0 = manual / global EPG fetch times only.
+    #[serde(default)]
+    pub interval_min: i64,
+    /// Third-party providers run after the operator EPG pass when an official
+    /// source capture triggers the linked EPG sync.
+    #[serde(default = "default_sync_after_source")]
+    pub sync_after_source: bool,
+    #[serde(default)]
+    pub last_fetch_at_ms: Option<i64>,
+    #[serde(default)]
+    pub last_success_at_ms: Option<i64>,
+}
+
+fn default_sync_after_source() -> bool {
+    true
 }
 
 /// Payload accepted for create/update. New optional keys keep the payload
@@ -39,6 +54,10 @@ pub struct EpgProviderInput {
     pub enabled: bool,
     #[serde(default)]
     pub timezone: Option<String>,
+    #[serde(default)]
+    pub interval_min: Option<i64>,
+    #[serde(default)]
+    pub sync_after_source: Option<bool>,
 }
 
 fn default_kind() -> String {
@@ -53,17 +72,39 @@ fn default_priority() -> i64 {
     0
 }
 
+type ProviderRow = (
+    i64,
+    String,
+    String,
+    String,
+    i64,
+    bool,
+    Option<String>,
+    i64,
+    i64,
+    bool,
+    Option<i64>,
+    Option<i64>,
+);
+
+const PROVIDER_COLS: &str = "id, name, kind, url, priority, enabled, timezone, updated_at, \
+     COALESCE(interval_min, 0), COALESCE(sync_after_source, 1), last_fetch_at_ms, last_success_at_ms";
+
 fn from_row(
-    (id, name, kind, url, priority, enabled, timezone, updated_at): (
-        i64,
-        String,
-        String,
-        String,
-        i64,
-        bool,
-        Option<String>,
-        i64,
-    ),
+    (
+        id,
+        name,
+        kind,
+        url,
+        priority,
+        enabled,
+        timezone,
+        updated_at,
+        interval_min,
+        sync_after_source,
+        last_fetch_at_ms,
+        last_success_at_ms,
+    ): ProviderRow,
 ) -> EpgProvider {
     EpgProvider {
         id,
@@ -74,6 +115,10 @@ fn from_row(
         enabled,
         timezone,
         updated_at,
+        interval_min,
+        sync_after_source,
+        last_fetch_at_ms,
+        last_success_at_ms,
     }
 }
 
@@ -84,6 +129,11 @@ pub fn validate(input: &EpgProviderInput) -> Result<(), String> {
     }
     if input.kind != "xmltv" && input.kind != "diyp" && input.kind != "operator" {
         return Err("provider kind must be 'xmltv', 'diyp' or 'operator'".to_string());
+    }
+    if let Some(v) = input.interval_min {
+        if !(0..=10080).contains(&v) {
+            return Err("provider interval_min must be between 0 and 10080".to_string());
+        }
     }
     let url = input.url.trim();
     if input.kind == "operator" {
@@ -108,24 +158,18 @@ pub fn validate(input: &EpgProviderInput) -> Result<(), String> {
 
 /// All providers, mirror order first (priority asc, then id asc).
 pub async fn list(db: &Pool<Sqlite>) -> Result<Vec<EpgProvider>, sqlx::Error> {
-    let rows = sqlx::query_as::<_, (i64, String, String, String, i64, bool, Option<String>, i64)>(
-        "SELECT id, name, kind, url, priority, enabled, timezone, updated_at
-         FROM epg_providers ORDER BY priority ASC, id ASC",
-    )
-    .fetch_all(db)
-    .await?;
+    let sql = format!("SELECT {PROVIDER_COLS} FROM epg_providers ORDER BY priority ASC, id ASC");
+    let rows = sqlx::query_as::<_, ProviderRow>(&sql).fetch_all(db).await?;
     Ok(rows.into_iter().map(from_row).collect())
 }
 
 /// One provider by id.
 pub async fn get(db: &Pool<Sqlite>, id: i64) -> Result<Option<EpgProvider>, sqlx::Error> {
-    let row = sqlx::query_as::<_, (i64, String, String, String, i64, bool, Option<String>, i64)>(
-        "SELECT id, name, kind, url, priority, enabled, timezone, updated_at
-         FROM epg_providers WHERE id = ?",
-    )
-    .bind(id)
-    .fetch_optional(db)
-    .await?;
+    let sql = format!("SELECT {PROVIDER_COLS} FROM epg_providers WHERE id = ?");
+    let row = sqlx::query_as::<_, ProviderRow>(&sql)
+        .bind(id)
+        .fetch_optional(db)
+        .await?;
     Ok(row.map(from_row))
 }
 
@@ -155,20 +199,26 @@ pub async fn insert(db: &Pool<Sqlite>, input: &EpgProviderInput) -> Result<EpgPr
     if name_taken(db, &name, None).await {
         return Err(format!("provider name already exists: {}", name));
     }
-    let row = sqlx::query_as::<_, (i64, String, String, String, i64, bool, Option<String>, i64)>(
-        "INSERT INTO epg_providers (name, kind, url, priority, enabled, timezone, updated_at)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, strftime('%s','now'))
-         RETURNING id, name, kind, url, priority, enabled, timezone, updated_at",
-    )
-    .bind(&name)
-    .bind(input.kind.trim())
-    .bind(input.url.trim())
-    .bind(input.priority)
-    .bind(input.enabled)
-    .bind(&input.timezone)
-    .fetch_one(db)
-    .await
-    .map_err(|e| format!("failed to insert provider: {}", e))?;
+    let interval = input.interval_min.unwrap_or(0).clamp(0, 10080);
+    let sync = input.sync_after_source.unwrap_or(true);
+    let sql = format!(
+        "INSERT INTO epg_providers
+           (name, kind, url, priority, enabled, timezone, interval_min, sync_after_source, updated_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, strftime('%s','now'))
+         RETURNING {PROVIDER_COLS}"
+    );
+    let row = sqlx::query_as::<_, ProviderRow>(&sql)
+        .bind(&name)
+        .bind(input.kind.trim())
+        .bind(input.url.trim())
+        .bind(input.priority)
+        .bind(input.enabled)
+        .bind(&input.timezone)
+        .bind(interval)
+        .bind(sync)
+        .fetch_one(db)
+        .await
+        .map_err(|e| format!("failed to insert provider: {}", e))?;
     Ok(from_row(row))
 }
 
@@ -183,11 +233,14 @@ pub async fn update(
     if name_taken(db, &name, Some(id)).await {
         return Err(format!("provider name already exists: {}", name));
     }
+    let interval = input.interval_min.unwrap_or(0).clamp(0, 10080);
+    let sync = input.sync_after_source.unwrap_or(true);
     let res = sqlx::query(
         "UPDATE epg_providers
          SET name = ?1, kind = ?2, url = ?3, priority = ?4, enabled = ?5, timezone = ?6,
+             interval_min = ?7, sync_after_source = ?8,
              updated_at = strftime('%s','now')
-         WHERE id = ?7",
+         WHERE id = ?9",
     )
     .bind(&name)
     .bind(input.kind.trim())
@@ -195,6 +248,8 @@ pub async fn update(
     .bind(input.priority)
     .bind(input.enabled)
     .bind(&input.timezone)
+    .bind(interval)
+    .bind(sync)
     .bind(id)
     .execute(db)
     .await
@@ -207,7 +262,7 @@ pub async fn update(
         .map_err(|e| format!("failed to reload provider: {}", e))
 }
 
-/// Flip only the enabled flag (mirror停用/启用 without rewriting the row).
+/// Flip only the enabled flag (mirror disable/enable without rewriting the row).
 pub async fn set_enabled(db: &Pool<Sqlite>, id: i64, on: bool) -> Result<bool, String> {
     let res = sqlx::query(
         "UPDATE epg_providers SET enabled = ?1, updated_at = strftime('%s','now') WHERE id = ?2",
@@ -228,6 +283,40 @@ pub async fn delete(db: &Pool<Sqlite>, id: i64) -> Result<bool, String> {
         .await
         .map_err(|e| format!("failed to delete provider: {}", e))?;
     Ok(res.rows_affected() > 0)
+}
+
+/// Persist the last attempt / success timestamps of one provider fetch.
+pub async fn mark_provider_fetch(db: &Pool<Sqlite>, id: i64, ok: bool) -> Result<(), String> {
+    sqlx::query(
+        "UPDATE epg_providers
+         SET last_fetch_at_ms = strftime('%s','now')*1000,
+             last_success_at_ms = CASE WHEN ?2 THEN strftime('%s','now')*1000 ELSE last_success_at_ms END
+         WHERE id = ?1",
+    )
+    .bind(id)
+    .bind(ok)
+    .execute(db)
+    .await
+    .map_err(|e| format!("failed to mark provider fetch: {}", e))?;
+    Ok(())
+}
+
+/// Providers due for their own `interval_min` auto-fetch (independent from the
+/// global daily fetch times). Falls back to "due immediately" when never fetched.
+pub async fn due_by_interval(db: &Pool<Sqlite>, now_ms: i64) -> Result<Vec<i64>, String> {
+    let rows: Vec<i64> = sqlx::query_scalar(
+        "SELECT id FROM epg_providers
+         WHERE enabled = 1
+           AND COALESCE(interval_min, 0) > 0
+           AND (last_fetch_at_ms IS NULL OR last_fetch_at_ms <= ?1 - COALESCE(interval_min, 0) * 60000)
+           AND (COALESCE(cooldown_until_ms, 0) <= ?1)
+         ORDER BY priority ASC, id ASC",
+    )
+    .bind(now_ms)
+    .fetch_all(db)
+    .await
+    .map_err(|e| format!("failed to query due providers: {}", e))?;
+    Ok(rows)
 }
 
 /// The set of EPG keys this engine owns: every channel's `epg_channel_id`
@@ -585,6 +674,8 @@ mod tests {
             priority: 0,
             enabled: true,
             timezone: None,
+            interval_min: None,
+            sync_after_source: None,
         }
     }
 
@@ -613,6 +704,63 @@ mod tests {
 
         assert!(delete(&pool, p.id).await.expect("delete"));
         assert!(list(&pool).await.expect("list").is_empty());
+    }
+
+    #[tokio::test]
+    async fn provider_schedule_and_sync_roundtrip() {
+        let pool = create_pool(&DatabaseConfig::sqlite(":memory:"))
+            .await
+            .expect("test pool");
+        run_migrations(&pool).await.expect("migrations");
+
+        // Defaults: no own interval, opt-in source sync enabled.
+        let p = insert(&pool, &input("sched")).await.expect("insert");
+        assert_eq!(p.interval_min, 0);
+        assert!(p.sync_after_source);
+        assert!(p.last_fetch_at_ms.is_none());
+
+        let mut changed = input("sched");
+        changed.interval_min = Some(30);
+        changed.sync_after_source = Some(false);
+        let u = update(&pool, p.id, &changed)
+            .await
+            .expect("update")
+            .unwrap();
+        assert_eq!(u.interval_min, 30);
+        assert!(!u.sync_after_source);
+
+        // Never fetched -> due immediately; interval 0 -> never due.
+        let now = 1_800_000_000_000i64;
+        assert_eq!(due_by_interval(&pool, now).await.expect("due"), vec![p.id]);
+        let mut off = input("sched");
+        off.interval_min = Some(0);
+        update(&pool, p.id, &off).await.expect("update").unwrap();
+        assert!(due_by_interval(&pool, now).await.expect("due").is_empty());
+
+        // interval 30 min: due again only after 30 minutes.
+        update(&pool, p.id, &changed)
+            .await
+            .expect("update")
+            .unwrap();
+        mark_provider_fetch(&pool, p.id, true).await.expect("mark");
+        let fetched = get(&pool, p.id).await.expect("get").unwrap();
+        let last = fetched.last_fetch_at_ms.expect("last fetch recorded");
+        assert!(fetched.last_success_at_ms.is_some());
+        assert!(due_by_interval(&pool, last + 29 * 60_000)
+            .await
+            .expect("due")
+            .is_empty());
+        assert_eq!(
+            due_by_interval(&pool, last + 31 * 60_000)
+                .await
+                .expect("due"),
+            vec![p.id]
+        );
+
+        // Out-of-range intervals are rejected.
+        let mut bad = input("bad-interval");
+        bad.interval_min = Some(100_000);
+        assert!(insert(&pool, &bad).await.is_err());
     }
 
     #[tokio::test]

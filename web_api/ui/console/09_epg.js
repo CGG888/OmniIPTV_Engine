@@ -477,17 +477,20 @@ function epgPanes(st, lg) {
   var provs = st.providers || [];
   epgProviders = provs;
   h.push('<div class="panel" id="epgPanelProviders"><h2>数据源与优先级 <span class="count">数字越小越优先 · 运营商 Provider 随官方源自动创建</span></h2><div style="padding:10px 16px">');
-  h.push('<p class="note" style="margin:0 0 8px">运营商 EPG（kind=operator）按官方接口账号抓取，默认优先级 <b>-100</b>；第三方 XMLTV/DIYP 作为补缺源（默认 0），仅填补运营商未覆盖的频道与时段。</p>');
+  h.push('<p class="note" style="margin:0 0 8px">运营商 EPG（kind=operator）由官方接口账号鉴权后自动创建，默认优先级 <b>-100</b>；第三方 XMLTV/DIYP 作为补缺源（默认 0），仅填补运营商未覆盖的频道与时段。第三方源可随时改地址/类型/优先级/定时与「随源联动」。</p>');
   h.push('<div class="row" style="gap:6px;flex-wrap:wrap;padding-bottom:8px">' +
     '<input id="epgNewName" placeholder="第三方名称，如 51zmt" style="max-width:150px">' +
     '<select id="epgNewKind"><option value="xmltv">xmltv（第三方）</option><option value="diyp">diyp（第三方）</option></select>' +
     '<input id="epgNewUrl" placeholder="http(s)://…" style="min-width:240px">' +
     '<input id="epgNewPrio" placeholder="优先级(默认0)" style="max-width:110px" title="数字越小越优先；运营商默认 -100">' +
+    '<input id="epgNewInterval" placeholder="定时(分钟,0=仅全局)" style="max-width:150px" title="每 N 分钟自动抓取一次；0 = 只跟随 EPG 全局定时">' +
+    '<label style="color:var(--ink-2);font-size:12px" title="官方源抓取后，等运营商 EPG 抓完再联动抓这个源">' +
+    '<input type="checkbox" id="epgNewSync" style="vertical-align:middle"> 随源联动</label>' +
     epgAct("添加第三方源", "epgAddProvider()") + "</div>");
   if (!provs.length) {
     h.push('<p class="note">暂无 provider —— 抓取一次官方 IPTV 源后会自动创建运营商 EPG Provider；也可先添加第三方 XMLTV 源。</p>');
   } else {
-    h.push('<table class="tbl epg-provider-table"><thead><tr><th>#</th><th>名称</th><th>类型</th><th>地址 / 联动</th><th>优先级</th><th>启用</th><th>操作</th></tr></thead><tbody>');
+    h.push('<table class="tbl epg-provider-table"><thead><tr><th>#</th><th>名称</th><th>类型</th><th>地址 / 联动</th><th>优先级</th><th>定时抓取</th><th>随源联动</th><th>启用</th><th>操作</th></tr></thead><tbody>');
     provs.slice().sort(function (a, b) { return (a.priority - b.priority) || (a.id - b.id); }).forEach(function (p) {
       var stb = p.enabled ? '<span class="badge b-green">on</span>' : '<span class="badge b-gray">off</span>';
       var cd = p.cooldown_until_ms || 0;
@@ -510,10 +513,42 @@ function epgPanes(st, lg) {
       acts += epgAct("测试", "epgTest(" + p.id + ")");
       acts += epgAct("抓取", "epgFetchOne(" + p.id + ")");
       if (!isOp) acts += epgAct("删除", "epgDel(" + p.id + ")");
+      var iv = Number(p.interval_min || 0);
+      var sched = iv > 0
+        ? ('<span class="badge b-green">每 ' + iv + ' 分钟</span>')
+        : '<span class="badge b-gray">仅全局定时</span>';
+      var lastTxt = '<div class="note">上次抓取 ' + epgEsc(epgFmtMs(p.last_fetch_at_ms)) +
+        ' · 成功 ' + epgEsc(epgFmtMs(p.last_success_at_ms)) + "</div>";
+      var syncTxt = isOp
+        ? '<span class="badge b-green">链首</span>'
+        : (p.sync_after_source
+          ? '<span class="badge b-green">是</span>'
+          : '<span class="badge b-gray">否</span>');
       h.push("<tr><td>" + p.id + "</td><td>" + epgEsc(p.name) + cdb + pst + "</td><td>" + kindTxt +
         "</td><td>" + addr + (isOp && p.interface_last_fetch_at_ms ? '<div class="note">官方源上次抓取 ' + epgEsc(epgFmtMs(p.interface_last_fetch_at_ms)) + '</div>' : '') +
         "</td><td>" + (isOp ? '<span class="badge b-green">优先</span> ' : '') + p.priority +
+        "</td><td>" + sched + lastTxt + "</td><td>" + syncTxt +
         "</td><td>" + stb + "</td><td>" + acts + "</td></tr>");
+      // Inline editor row (hidden until 编辑 is clicked): third-party feeds can
+      // change URL / kind / priority / schedule / source-sync in one place.
+      h.push('<tr id="epgEditRow' + p.id + '" style="display:none"><td colspan="9">' +
+        '<div class="row" style="gap:6px;flex-wrap:wrap;align-items:center">' +
+        '<span class="note">编辑 #' + p.id + "</span>" +
+        '<input id="epgEdName' + p.id + '" value="' + epgEsc(p.name) + '" placeholder="名称" style="max-width:150px">' +
+        (isOp
+          ? '<span class="note">地址/类型：随官方接口联动，不可改</span>'
+          : ('<input id="epgEdUrl' + p.id + '" value="' + epgEsc(p.url) + '" placeholder="http(s)://…" style="min-width:260px">' +
+            '<select id="epgEdKind' + p.id + '">' +
+            '<option value="xmltv"' + (p.kind === "xmltv" ? " selected" : "") + '>xmltv</option>' +
+            '<option value="diyp"' + (p.kind === "diyp" ? " selected" : "") + '>diyp</option>' +
+            "</select>")) +
+        '<input id="epgEdPrio' + p.id + '" value="' + Number(p.priority == null ? 0 : p.priority) + '" placeholder="优先级" style="max-width:90px">' +
+        '<input id="epgEdIv' + p.id + '" value="' + iv + '" placeholder="定时(分钟)" style="max-width:110px" title="每 N 分钟自动抓取；0 = 只跟随 EPG 全局定时">' +
+        (isOp ? "" : ('<label style="color:var(--ink-2);font-size:12px"><input type="checkbox" id="epgEdSync' + p.id + '"' +
+          (p.sync_after_source ? " checked" : "") + ' style="vertical-align:middle"> 随源联动</label>')) +
+        epgAct("保存", "epgSaveProvider(" + p.id + ")") +
+        epgAct("取消", "epgEditProvider(" + p.id + ")") +
+        "</div></td></tr>");
     });
     h.push("</tbody></table>");
   }
@@ -596,52 +631,56 @@ function epgAddProvider() {
   var kind = (document.getElementById("epgNewKind") || {}).value || "xmltv";
   var prio = parseInt((document.getElementById("epgNewPrio") || {}).value || "0", 10);
   if (isNaN(prio)) prio = 0;
+  var iv = parseInt((document.getElementById("epgNewInterval") || {}).value || "0", 10);
+  if (isNaN(iv) || iv < 0) iv = 0;
+  var sync = !!(document.getElementById("epgNewSync") || {}).checked;
   if (!name || !url) { epgToast("请填写 provider 名称与 URL", false); return; }
-  epgCall("/api/epg/admin/providers", "POST", { name: name, kind: kind, url: url, priority: prio, enabled: true }, "已添加第三方 provider");
+  epgCall("/api/epg/admin/providers", "POST", {
+    name: name, kind: kind, url: url, priority: prio, enabled: true,
+    interval_min: iv, sync_after_source: sync,
+  }, "已添加第三方 provider");
 }
 function epgToggle(id, on) {
   epgCall("/api/epg/admin/providers/" + id, "PATCH", { enabled: on });
 }
-// Edit a provider in place (PATCH /api/epg/admin/providers/:id). Collect every
-// field first and send one PATCH, so cancelling at any prompt leaves it untouched.
-async function epgEditProvider(id) {
+// Edit a provider in place (PATCH /api/epg/admin/providers/:id). The editor is
+// an inline row under the provider, so third-party URL / kind / priority /
+// schedule / source-sync can all be changed in one place.
+function epgEditProvider(id) {
+  var row = document.getElementById("epgEditRow" + id);
+  if (!row) { epgToast("provider #" + id + " 不在当前列表里，请刷新", false); return; }
+  row.style.display = row.style.display === "none" ? "" : "none";
+}
+function epgSaveProvider(id) {
   var p = null;
   epgProviders.forEach(function (x) { if (Number(x.id) === Number(id)) p = x; });
   if (!p) { epgToast("provider #" + id + " 不在当前列表里，请刷新", false); return; }
-  var tag = "编辑 Provider #" + id;
-  var name = await window.uiPrompt("名称", { title: tag, value: p.name || "", okText: "下一步" });
-  if (name === null) return;
+  function val(suffix) {
+    var el = document.getElementById("epgEd" + suffix + id);
+    return el ? String(el.value || "").trim() : "";
+  }
+  var name = val("Name");
   if (!name) { epgToast("名称不能为空", false); return; }
+  var prio = parseInt(val("Prio") || "0", 10);
+  if (isNaN(prio)) { epgToast("优先级必须是数字", false); return; }
+  var iv = parseInt(val("Iv") || "0", 10);
+  if (isNaN(iv) || iv < 0) { epgToast("定时必须是 ≥0 的分钟数", false); return; }
+  var payload = { name: name, priority: prio, interval_min: iv };
   if (p.kind === "operator") {
-    var opPrioRaw = await window.uiPrompt("优先级（数字，越小越优先；运营商默认 -100）", {
-      title: tag + " · 运营商 EPG", value: String(p.priority == null ? -100 : p.priority), okText: "保存",
-    });
-    if (opPrioRaw === null) return;
-    var opPrio = parseInt(opPrioRaw, 10);
-    if (isNaN(opPrio)) { epgToast("优先级必须是数字", false); return; }
-    epgCall("/api/epg/admin/providers/" + id, "PATCH", { name: name, priority: opPrio }, "已更新运营商 provider #" + id);
+    // Operator providers are bound to the official interface; URL/kind stay.
+    epgCall("/api/epg/admin/providers/" + id, "PATCH", payload, "已更新运营商 provider #" + id);
     return;
   }
-  var url = await window.uiPrompt("XMLTV / DIYP 地址（http(s)://…）", {
-    title: tag + " · URL", value: p.url || "", okText: "下一步",
-  });
-  if (url === null) return;
+  var url = val("Url");
   if (!/^https?:\/\//i.test(url)) { epgToast("URL 必须以 http:// 或 https:// 开头", false); return; }
-  var kind = await window.uiPrompt("类型：xmltv 或 diyp", {
-    title: tag + " · 类型", value: p.kind || "xmltv", okText: "下一步",
-  });
-  if (kind === null) return;
-  kind = String(kind).toLowerCase();
+  var kindEl = document.getElementById("epgEdKind" + id);
+  var kind = kindEl ? String(kindEl.value || "xmltv") : (p.kind || "xmltv");
   if (kind !== "xmltv" && kind !== "diyp") { epgToast("类型只能是 xmltv 或 diyp", false); return; }
-  var prioRaw = await window.uiPrompt("优先级（数字，越小越优先）", {
-    title: tag + " · 优先级", value: String(p.priority == null ? 0 : p.priority), okText: "保存",
-  });
-  if (prioRaw === null) return;
-  var prio = parseInt(prioRaw, 10);
-  if (isNaN(prio)) { epgToast("优先级必须是数字", false); return; }
-  epgCall("/api/epg/admin/providers/" + id, "PATCH", {
-    name: name, kind: kind, url: url, priority: prio,
-  }, "已更新 provider #" + id);
+  var syncEl = document.getElementById("epgEdSync" + id);
+  payload.url = url;
+  payload.kind = kind;
+  payload.sync_after_source = !!(syncEl && syncEl.checked);
+  epgCall("/api/epg/admin/providers/" + id, "PATCH", payload, "已更新 provider #" + id);
 }
 function epgTest(id) {
   epgCall("/api/epg/admin/providers/" + id + "/test", "POST", {}, "已发起单源测试抓取");

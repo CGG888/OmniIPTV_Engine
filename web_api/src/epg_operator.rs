@@ -118,6 +118,18 @@ pub async fn ensure_provider_for_interface(
         .iter()
         .find(|p| p.kind == "operator" && p.url == url)
     {
+        // The operator pass is the chain head, never a follower; normalize
+        // rows created before the sync flag existed.
+        if p.sync_after_source {
+            let _ = sqlx::query("UPDATE epg_providers SET sync_after_source = 0 WHERE id = ?")
+                .bind(p.id)
+                .execute(&state.db)
+                .await;
+            return epg_store::get(&state.db, p.id)
+                .await
+                .map_err(|e| format!("failed to reload operator provider: {}", e))?
+                .ok_or_else(|| "operator provider disappeared".to_string());
+        }
         return Ok(p.clone());
     }
     let base = format!("运营商 EPG · {}", interface_name.trim());
@@ -134,6 +146,11 @@ pub async fn ensure_provider_for_interface(
         priority: -100,
         enabled: true,
         timezone: Some("+08:00".to_string()),
+        // The operator pass is the trigger of the source-sync chain, so it is
+        // not itself a "sync after source" follower; scheduling stays on the
+        // global EPG fetch times.
+        interval_min: None,
+        sync_after_source: Some(false),
     };
     epg_store::insert(&state.db, &input).await
 }
@@ -167,8 +184,11 @@ pub async fn ensure_all_providers(state: &Arc<AppState>) {
 }
 
 /// Called after an official source capture is applied: ensure the linked
-/// operator EPG provider exists and start a single-provider EPG round in the
-/// background. Returns a JSON status snippet for the capture API response.
+/// operator EPG provider exists and start the source-sync chain in the
+/// background — operator EPG first, then every third-party provider that
+/// opted into `sync_after_source` (off by default in the UI for feeds that
+/// should only run on their own schedule). Returns a JSON status snippet for
+/// the capture API response.
 pub async fn sync_after_source_update(state: &Arc<AppState>, interface_id: i64) -> Value {
     if !state.epg_enabled() {
         return json!({"started": false, "reason": "epg disabled"});
@@ -185,49 +205,79 @@ pub async fn sync_after_source_update(state: &Arc<AppState>, interface_id: i64) 
     let Some(name) = name else {
         return json!({"started": false, "error": "interface not found"});
     };
-    match ensure_provider_for_interface(state, interface_id, &name).await {
-        Ok(p) => match super::epg_scheduler::request_fetch(state.clone(), Some(p.id)).await {
-            Ok(()) => json!({
-                "started": true,
-                "provider_id": p.id,
-                "provider_name": p.name,
-            }),
-            Err(e) if e.contains("already running") => {
-                // A round is in flight (e.g. scheduled third-party pull). Queue
-                // the operator pass so the source/EPG sync still happens after
-                // the current job finishes, without blocking the capture API.
-                let pid = p.id;
-                let pname = p.name.clone();
-                let st = state.clone();
-                tokio::spawn(async move {
-                    for _ in 0..120 {
-                        tokio::time::sleep(std::time::Duration::from_secs(2)).await;
-                        if !st.epg_enabled() {
-                            break;
-                        }
-                        if super::epg_scheduler::request_fetch(st.clone(), Some(pid))
-                            .await
-                            .is_ok()
-                        {
-                            break;
-                        }
+    let operator = match ensure_provider_for_interface(state, interface_id, &name).await {
+        Ok(p) => p,
+        Err(e) => return json!({"started": false, "error": e}),
+    };
+    // Chain order: operator pass first, then third-party followers in priority
+    // order. Followers must be enabled, non-operator and opted in.
+    let followers: Vec<(i64, String)> = match epg_store::list(&state.db).await {
+        Ok(list) => list
+            .into_iter()
+            .filter(|p| p.enabled && p.kind != "operator" && p.sync_after_source)
+            .map(|p| (p.id, p.name))
+            .collect(),
+        Err(e) => {
+            tracing::warn!("source-sync chain follower query failed: {}", e);
+            Vec::new()
+        }
+    };
+    let mut chain: Vec<i64> = Vec::with_capacity(followers.len() + 1);
+    chain.push(operator.id);
+    chain.extend(followers.iter().map(|(id, _)| *id));
+
+    let started = super::epg_scheduler::request_chain(state.clone(), chain.clone()).await;
+    match started {
+        Ok(()) => json!({
+            "started": true,
+            "provider_id": operator.id,
+            "provider_name": operator.name,
+            "chain": chain,
+            "followers": followers
+                .iter()
+                .map(|(id, n)| json!({"id": id, "name": n}))
+                .collect::<Vec<Value>>(),
+        }),
+        Err(e) if e.contains("already running") => {
+            // A round is in flight (e.g. scheduled third-party pull). Queue the
+            // chain so the source/EPG sync still happens after the current job
+            // finishes, without blocking the capture API.
+            let st = state.clone();
+            let queued_chain = chain.clone();
+            let op_id = operator.id;
+            let op_name = operator.name.clone();
+            tokio::spawn(async move {
+                for _ in 0..120 {
+                    tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+                    if !st.epg_enabled() {
+                        break;
                     }
-                });
-                json!({
-                    "started": true,
-                    "queued": true,
-                    "provider_id": pid,
-                    "provider_name": pname,
-                    "reason": "EPG job already running; queued after it finishes",
-                })
-            }
-            Err(e) => json!({
-                "started": false,
-                "provider_id": p.id,
-                "error": e,
-            }),
-        },
-        Err(e) => json!({"started": false, "error": e}),
+                    if super::epg_scheduler::request_chain(st.clone(), queued_chain.clone())
+                        .await
+                        .is_ok()
+                    {
+                        break;
+                    }
+                }
+            });
+            json!({
+                "started": true,
+                "queued": true,
+                "provider_id": op_id,
+                "provider_name": op_name,
+                "chain": chain,
+                "followers": followers
+                    .iter()
+                    .map(|(id, n)| json!({"id": id, "name": n}))
+                    .collect::<Vec<Value>>(),
+                "reason": "EPG job already running; queued after it finishes",
+            })
+        }
+        Err(e) => json!({
+            "started": false,
+            "provider_id": operator.id,
+            "error": e,
+        }),
     }
 }
 

@@ -625,6 +625,15 @@ pub async fn run_migrations(pool: &Pool<Sqlite>) -> Result<(), sqlx::Error> {
         // auto round skips this mirror after a failed fetch (manual retries
         // ignore it). NULL/0 = no cooldown.
         ("cooldown_until_ms", "INTEGER"),
+        // Per-provider schedule + source-sync linkage:
+        // interval_min: 0 = manual/global daily times only; >0 = auto fetch
+        // every N minutes. sync_after_source: third-party providers that
+        // should run right after the operator EPG pass triggered by an
+        // official source capture.
+        ("interval_min", "INTEGER NOT NULL DEFAULT 0"),
+        ("sync_after_source", "INTEGER NOT NULL DEFAULT 1"),
+        ("last_fetch_at_ms", "INTEGER"),
+        ("last_success_at_ms", "INTEGER"),
     ] {
         if !prov_cols.iter().any(|c| c == col) {
             let _ = sqlx::query(&format!(

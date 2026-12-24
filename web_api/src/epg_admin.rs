@@ -109,6 +109,10 @@ pub async fn admin_status(State(state): State<Arc<AppState>>) -> impl IntoRespon
                         "timezone": p.timezone,
                         "updated_at": p.updated_at,
                         "cooldown_until_ms": cooldown.get(&p.id).copied().unwrap_or(0),
+                        "interval_min": p.interval_min,
+                        "sync_after_source": p.sync_after_source,
+                        "last_fetch_at_ms": p.last_fetch_at_ms,
+                        "last_success_at_ms": p.last_success_at_ms,
                         "programs": st.map(|x| x.programs).unwrap_or(0),
                         "channels": st.map(|x| x.channels).unwrap_or(0),
                         "min_date": st.and_then(|x| x.min_date.clone()),
@@ -215,6 +219,14 @@ pub async fn provider_update(
                 .filter(|s| !s.is_empty()),
             None => current.timezone.clone(),
         },
+        interval_min: payload
+            .get("interval_min")
+            .and_then(|v| v.as_i64())
+            .or(Some(current.interval_min)),
+        sync_after_source: payload
+            .get("sync_after_source")
+            .and_then(|v| v.as_bool())
+            .or(Some(current.sync_after_source)),
     };
 
     match epg_store::update(&state.db, id, &input).await {
