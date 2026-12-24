@@ -1397,7 +1397,9 @@ pub fn auto_group(name: &str) -> String {
         return "体育频道".into();
     }
     // CCTV-network pay channels (IPTV-央视网台 lineup + 央视 brand).
-    const CCTV_PAY: [&str; 17] = [
+    // Red-telecom value-added channels (快乐垂钓/求索纪录/天元围棋/国学) are
+    // paid channels, not 央视网台.
+    const CCTV_PAY: [&str; 13] = [
         "央视",
         "风云",
         "第一剧场",
@@ -1409,11 +1411,7 @@ pub fn auto_group(name: &str) -> String {
         "女性时尚",
         "电视指南",
         "发现之旅",
-        "国学",
         "书画",
-        "天元围棋",
-        "求索纪录",
-        "快乐垂钓",
         "中国天气",
     ];
     if CCTV_PAY.iter().any(|k| n.contains(k)) {
@@ -2024,7 +2022,17 @@ fn normalize_channel_name(raw: &str) -> String {
     // Drop quality suffixes twice: `…超高清` -> `…` and `…高清测试` -> `…`.
     for _ in 0..2 {
         let mut hit = false;
-        for sfx in ["超高清", "高清测试", "高清", "标清", "HD", "hd", "SD", "sd"] {
+        for sfx in [
+            "超高清",
+            "超清",
+            "高清测试",
+            "高清",
+            "标清",
+            "HD",
+            "hd",
+            "SD",
+            "sd",
+        ] {
             if let Some(stripped) = name.strip_suffix(sfx) {
                 let stripped = stripped.trim_end().to_string();
                 if !stripped.is_empty() {
@@ -2039,6 +2047,205 @@ fn normalize_channel_name(raw: &str) -> String {
         }
     }
     name.trim().to_string()
+}
+
+/// Canonical human-readable display name shared by official captures and
+/// supplementary lists.  Identity matching keeps its conservative aliases;
+/// this only cleans the label an operator or player sees:
+///
+/// * folds full-width `＋` and lower-case `4k` to `4K`;
+/// * drops quality / frame-rate / colour-gamut / test noise that the portal
+///   appends (`广东4K超高清 窄色域 30`, `CCTV-5+体育高清-测试`,
+///   `深圳卫视 25p 4K`, `CCTV-1高清4M`, `CCTV-1-1M开机`);
+/// * keeps real descriptors (`CCTV-1综合`, `CCTV-5+体育`, `CCTV-14少儿`);
+/// * removes a redundant or noise trailing parenthetical.
+pub(crate) fn normalize_display_name(raw: &str) -> String {
+    let original = raw.trim().replace('＋', "+");
+    if original.is_empty() {
+        return original;
+    }
+    let mut s = original.clone();
+    // Drop a trailing parenthetical that is pure noise or repeats the prefix
+    // (`广东卫视时移专用(广东卫视)`, `CCTV-1高清(CCTV -1综合高清)`), while
+    // keeping meaningful suffixes such as `广东体育（深圳）`.
+    if let Some((outer, inner)) = split_trailing_paren(&s) {
+        let outer_c: String = outer.chars().filter(|c| !c.is_whitespace()).collect();
+        let inner_c: String = inner.chars().filter(|c| !c.is_whitespace()).collect();
+        if contains_display_noise(inner) || (!inner_c.is_empty() && outer_c.starts_with(&inner_c)) {
+            s = outer.trim().to_string();
+        }
+    }
+    // Normalize the CCTV prefix so `CCTV -1` / `cctv 1` share one spelling.
+    if s.get(..4).is_some_and(|p| p.eq_ignore_ascii_case("cctv")) {
+        let rest = s[4..].trim_start();
+        let rest = rest.strip_prefix('-').unwrap_or(rest).trim_start();
+        if !rest.is_empty() {
+            s = format!("CCTV-{}", rest);
+        }
+    }
+    let mut tokens: Vec<String> = Vec::new();
+    for tok in s.split_whitespace() {
+        if !is_pure_4k(tok) && is_noise_only_token(tok) {
+            continue;
+        }
+        let cleaned = strip_display_noise_suffixes(tok.to_string());
+        if cleaned.is_empty() || (!is_pure_4k(&cleaned) && is_noise_only_token(&cleaned)) {
+            continue;
+        }
+        if tokens.last().is_some_and(|prev| ends_with_4k(prev)) && is_pure_4k(&cleaned) {
+            continue;
+        }
+        tokens.push(cleaned);
+    }
+    let mut out = tokens.join(" ").replace("4k", "4K");
+    if !out.to_ascii_uppercase().starts_with("CCTV") {
+        // `深圳卫视 4K` -> `深圳卫视4K`; keep `CCTV-16 4K` spaced.
+        out = out.replace(" 4K", "4K").replace("4K ", "4K");
+    }
+    if out.to_ascii_uppercase().starts_with("CCTV-") {
+        if let Some(stripped) = out.strip_suffix("频道") {
+            if stripped.chars().count() > 7 {
+                out = stripped.to_string();
+            }
+        }
+    }
+    let out = out.trim().to_string();
+    if out.is_empty() {
+        original
+    } else {
+        out
+    }
+}
+
+fn split_trailing_paren(s: &str) -> Option<(&str, &str)> {
+    let trimmed = s.trim_end();
+    let (close, open) = if trimmed.ends_with(')') {
+        (')', '(')
+    } else if trimmed.ends_with('）') {
+        ('）', '（')
+    } else {
+        return None;
+    };
+    let trimmed = &trimmed[..trimmed.len() - close.len_utf8()];
+    let idx = trimmed.rfind(open)?;
+    Some((&trimmed[..idx], &trimmed[idx + open.len_utf8()..]))
+}
+
+fn contains_display_noise(s: &str) -> bool {
+    let lower = s.to_ascii_lowercase();
+    [
+        "超高清",
+        "超清",
+        "高清",
+        "标清",
+        "测试",
+        "窄色域",
+        "宽色域",
+        "avs",
+        "hdr",
+        "25p",
+        "30p",
+        "50p",
+        "60p",
+        "2160",
+        "4k",
+        "4m",
+        "1m",
+        "开机",
+    ]
+    .iter()
+    .any(|k| lower.contains(k))
+}
+
+fn is_pure_4k(tok: &str) -> bool {
+    tok.trim().eq_ignore_ascii_case("4k")
+}
+
+fn ends_with_4k(tok: &str) -> bool {
+    tok.trim().to_ascii_lowercase().ends_with("4k")
+}
+
+fn is_noise_only_token(tok: &str) -> bool {
+    let lower = tok.trim().to_ascii_lowercase();
+    let mut rest = lower.clone();
+    for n in [
+        "超高清",
+        "超清",
+        "高清",
+        "标清",
+        "测试",
+        "窄色域",
+        "宽色域",
+        "avs2+",
+        "avs2",
+        "avs+",
+        "avs",
+        "hdr10",
+        "hdr",
+        "2160p",
+        "2160",
+        "25p",
+        "30p",
+        "50p",
+        "60p",
+        "25帧",
+        "30帧",
+        "50帧",
+        "60帧",
+        "4k",
+        "4m",
+        "1m",
+        "开机",
+    ] {
+        rest = rest.replace(n, "");
+    }
+    let rest: String = rest.chars().filter(|c| c.is_alphanumeric()).collect();
+    rest.is_empty() || rest.chars().all(|c| c.is_ascii_digit())
+}
+
+fn strip_display_noise_suffixes(mut s: String) -> String {
+    loop {
+        let trimmed = s.trim_end().to_string();
+        if trimmed.is_empty() {
+            return trimmed;
+        }
+        let mut changed = false;
+        for sfx in [
+            "超高清",
+            "超清",
+            "高清测试",
+            "高清4M",
+            "高清",
+            "标清",
+            "-测试",
+            "测试",
+            "-1M开机",
+            "1M开机",
+            "4M",
+            "HD",
+            "hd",
+            "SD",
+            "sd",
+            "25p",
+            "30p",
+            "50p",
+            "60p",
+            "25帧",
+            "30帧",
+            "50帧",
+            "60帧",
+            "2160p",
+        ] {
+            if trimmed.len() > sfx.len() && trimmed.ends_with(sfx) {
+                s = trimmed[..trimmed.len() - sfx.len()].trim_end().to_string();
+                changed = true;
+                break;
+            }
+        }
+        if !changed {
+            return trimmed;
+        }
+    }
 }
 
 /// Compact identity key used to match captured channels against the library.
@@ -2230,15 +2437,13 @@ fn build_playlist(
         if sources.is_empty() {
             continue;
         }
-        let display_name = if draft.tvg_id_field == "auto" {
-            let norm = normalize_channel_name(name);
+        let display_name = {
+            let norm = normalize_display_name(name);
             if norm.is_empty() {
                 name.to_string()
             } else {
                 norm
             }
-        } else {
-            name.to_string()
         };
         let mut reused_logo = String::new();
         let tvg_id = match draft.tvg_id_field.as_str() {
@@ -2369,6 +2574,27 @@ struct CaptureResult {
 
 /// Replace only the quoted `group-title` value on an original `#EXTINF` line.
 /// All other bytes (vendor attributes, spacing, title) stay untouched.
+/// Replace the display-name part (after the last comma outside quotes) of an
+/// `#EXTINF` line while preserving every attribute verbatim.
+fn rewrite_extinf_name(line: &str, name: &str) -> String {
+    if !line.starts_with("#EXTINF:") {
+        return line.to_string();
+    }
+    let mut in_quote = false;
+    let mut last_comma = None;
+    for (i, b) in line.bytes().enumerate() {
+        match b {
+            b'"' => in_quote = !in_quote,
+            b',' if !in_quote => last_comma = Some(i),
+            _ => {}
+        }
+    }
+    match last_comma {
+        Some(i) => format!("{}{}", &line[..=i], name),
+        None => format!("{},{}", line, name),
+    }
+}
+
 fn rewrite_group_title(line: &str, group: &str) -> Result<String, String> {
     let needle = "group-title=\"";
     let value_start = line
@@ -2438,8 +2664,15 @@ fn supplement_capture(
                 .as_deref()
                 .is_some_and(|group| !group.trim().is_empty())
             {
-                let group = auto_group(&entry.name);
-                let extinf = rewrite_group_title(block[0], &group)?;
+                let display_name = normalize_display_name(&entry.name);
+                let display_name = if display_name.is_empty() {
+                    entry.name.clone()
+                } else {
+                    display_name
+                };
+                let group = auto_group(&display_name);
+                let extinf =
+                    rewrite_group_title(&rewrite_extinf_name(block[0], &display_name), &group)?;
                 // The raw M3U is usually an ordinary `rtp://` list without an
                 // FCC query. Only fill that missing parameter: an explicit
                 // source-specific server always wins, and unicast URLs are
@@ -2466,7 +2699,7 @@ fn supplement_capture(
                     out.push('\n');
                 }
                 rows.push(json!({
-                    "name": entry.name,
+                    "name": display_name,
                     "raw_name": entry.name,
                     "tvg_id": entry.tvg_id,
                     "group": group,
@@ -3951,7 +4184,7 @@ mod tests {
             "catchup-source=\"http://cdn.example/play?start={b},end={e}\" catchup-days=\"7\" ",
             "vendor-private=\"keep me\",惠州综合\n",
             "rtp://239.1.2.3:5146?fcc=203.0.113.9:8027\n",
-            "#EXTINF:-1 tvg-id=\"dg\" group-title=\"地方台\",东莞新闻综合高清\n",
+            "#EXTINF:-1 tvg-id=\"dg\" group-title=\"地方台\",东莞新闻综合\n",
             "http://cdn.example/live/dg?token=x%20y\n",
             "#EXTINF:-1 tvg-id=\"cctv1\" group-title=\"央视\",CCTV-1综合\n",
             "rtp://239.1.2.4:5146\n"
@@ -3988,7 +4221,7 @@ mod tests {
             "http://cdn.example/play?start={b},end={e}"
         );
         assert_eq!(captured.rows[1]["catchup_days"], 7);
-        assert_eq!(captured.rows[2]["name"], "东莞新闻综合高清");
+        assert_eq!(captured.rows[2]["name"], "东莞新闻综合");
         assert_eq!(captured.rows[2]["group"], "地方台");
         assert_eq!(
             captured.rows[2]["sources"][0],
@@ -4529,8 +4762,11 @@ mod tests {
         assert_eq!(auto_group("睛彩篮球高清"), "体育频道");
         assert_eq!(auto_group("睛彩广场舞高清"), "付费频道");
         assert_eq!(auto_group("兵器科技"), "央视网台");
-        assert_eq!(auto_group("快乐垂钓"), "央视网台");
-        assert_eq!(auto_group("求索纪录"), "央视网台");
+        // Red-telecom value-added channels are paid, not 央视网台.
+        assert_eq!(auto_group("快乐垂钓"), "付费频道");
+        assert_eq!(auto_group("求索纪录"), "付费频道");
+        assert_eq!(auto_group("天元围棋"), "付费频道");
+        assert_eq!(auto_group("国学"), "付费频道");
         assert_eq!(auto_group("世界地理"), "央视网台");
         assert_eq!(auto_group("第一剧场"), "央视网台");
         assert_eq!(auto_group("风云剧场"), "央视网台");
@@ -4665,6 +4901,37 @@ mod tests {
         assert_eq!(rows[0]["tvg_id"], "legacy-gdty");
         assert_eq!(rows[1]["tvg_id"], "legacy-gdty");
         assert_eq!(rows[1]["logo"], "http://logo.example/gdty.png");
+    }
+
+    #[test]
+    fn display_name_normalization_cleans_noise_but_keeps_descriptors() {
+        assert_eq!(normalize_display_name("深圳卫视4k超高清"), "深圳卫视4K");
+        assert_eq!(normalize_display_name("深圳卫视 25p 4K"), "深圳卫视4K");
+        assert_eq!(normalize_display_name("深圳卫视 4K"), "深圳卫视4K");
+        assert_eq!(normalize_display_name("广东4K超高清 窄色域 30"), "广东4K");
+        assert_eq!(normalize_display_name("广东卫视4k超高清25p"), "广东卫视4K");
+        assert_eq!(normalize_display_name("广东4K 宽色域AVS2(4k)"), "广东4K");
+        assert_eq!(normalize_display_name("广东4K 4K"), "广东4K");
+        assert_eq!(normalize_display_name("广东体育超清"), "广东体育");
+        assert_eq!(normalize_display_name("CCTV -1综合高清"), "CCTV-1综合");
+        assert_eq!(normalize_display_name("CCTV-1高清4M"), "CCTV-1");
+        assert_eq!(normalize_display_name("CCTV-1-1M开机"), "CCTV-1");
+        assert_eq!(
+            normalize_display_name("CCTV-5＋体育高清-测试"),
+            "CCTV-5+体育"
+        );
+        assert_eq!(normalize_display_name("CCTV-5+高清"), "CCTV-5+");
+        assert_eq!(normalize_display_name("CCTV-14少儿频道"), "CCTV-14少儿");
+        assert_eq!(normalize_display_name("CCTV-16 4K"), "CCTV-16 4K");
+        assert_eq!(normalize_display_name("CCTV-4K超高清"), "CCTV-4K");
+        assert_eq!(
+            normalize_display_name("广东卫视时移专用(广东卫视)"),
+            "广东卫视时移专用"
+        );
+        assert_eq!(
+            normalize_display_name("广东体育（深圳）"),
+            "广东体育（深圳）"
+        );
     }
 
     #[test]

@@ -3616,6 +3616,35 @@ fn strip_quality_markers(raw: &str) -> String {
     s
 }
 
+/// Number of non-ASCII letters in a display name, excluding a `时移专用`
+/// suffix.  Used to prefer the descriptive portal spelling (`CCTV-1综合`,
+/// `CCTV-5+体育`, `CCTV-14少儿`) over a bare abbreviation (`CCTV-1`).
+fn display_descriptor_len(name: &str) -> usize {
+    let s = name.replace("时移专用", "").replace("时移", "");
+    s.chars()
+        .filter(|c| !c.is_ascii() && c.is_alphanumeric())
+        .count()
+}
+
+/// Order two display candidates: more descriptive first, then shorter, then
+/// lexicographic for deterministic tie-breaking.
+fn compare_display_names(a: &str, b: &str) -> std::cmp::Ordering {
+    use std::cmp::Ordering;
+    let (ca, cb) = (display_descriptor_len(a), display_descriptor_len(b));
+    if ca != cb {
+        return cb.cmp(&ca);
+    }
+    let (la, lb) = (a.chars().count(), b.chars().count());
+    if la != lb {
+        return la.cmp(&lb);
+    }
+    a.cmp(b)
+}
+
+fn display_name_better(candidate: &str, current: &str) -> bool {
+    compare_display_names(candidate, current) == std::cmp::Ordering::Less
+}
+
 /// Canonical identity of a 4K/UHD spelling: folds quality descriptors while
 /// keeping the station stem, so `广东4K超高清 窄色域 30`, `广东4K 宽色域AVS2(4k)`
 /// and `广东4K 4K` share `广东4k`, while `广东4K` and `广东卫视4K` stay distinct.
@@ -4322,6 +4351,24 @@ pub(crate) async fn run_m3u_import(
     let scoped_replace = replace_domain && scope.is_some();
     let official_import = scope.map(|s| s.role == "official").unwrap_or(false);
     let supplement_import = scope.map(|s| s.role == "supplement").unwrap_or(false);
+    // Both portal captures and supplementary lists carry portal spelling
+    // noise (quality suffixes, frame-rate/gamut tokens, lower-case `4k`).
+    // Clean the display label once, before grouping/clustering, so every
+    // import path lands the same human-readable channel name.
+    let entries: Vec<ParsedM3uEntry> = if official_import || supplement_import {
+        entries
+            .into_iter()
+            .map(|mut e| {
+                let n = crate::iptv_interface::normalize_display_name(&e.name);
+                if !n.is_empty() {
+                    e.name = n;
+                }
+                e
+            })
+            .collect()
+    } else {
+        entries
+    };
     use sqlx::Acquire; // for `state.db.begin()`
     use std::collections::{HashMap, HashSet};
 
@@ -4375,10 +4422,13 @@ pub(crate) async fn run_m3u_import(
 
         let idx = match index.get(&key) {
             Some(&i) => {
-                // Official portal variants of one identity share a canonical
-                // tvg-id; keep the shortest display name so a verbose spelling
-                // like `广东卫视4k超高清25p` does not rename the merged channel.
-                if official_import && entry.name.trim().chars().count() < names[i].chars().count() {
+                // Portal and supplement variants of one identity share a
+                // canonical tvg-id. Prefer the cleaned descriptive spelling
+                // (`CCTV-1综合` over bare `CCTV-1`, `CCTV-5+体育` over
+                // `CCTV-5+`) instead of letting the shortest raw spelling win.
+                if (official_import || supplement_import)
+                    && display_name_better(entry.name.trim(), &names[i])
+                {
                     names[i] = entry.name.trim().to_string();
                 }
                 i
@@ -4436,6 +4486,10 @@ pub(crate) async fn run_m3u_import(
     let existing_by_number: HashMap<i64, (String, i64)> = rows
         .iter()
         .map(|(n, _, _, _, src, act)| (*n, (src.clone(), *act)))
+        .collect();
+    let existing_names: HashMap<i64, String> = rows
+        .iter()
+        .map(|(n, name, _, _, _, _)| (*n, name.clone()))
         .collect();
     // Replace-sources mode ('IPTV 接口' capture with replace_sources): every
     // channel this playlist matches gets its previous source list dropped and
@@ -4848,9 +4902,14 @@ pub(crate) async fn run_m3u_import(
             let lock_group = locks.iter().any(|field| field == "group");
             let lock_logo = locks.iter().any(|field| field == "logo");
             let lock_epg = locks.iter().any(|field| field == "tvg_id");
+            let normalized_existing = existing_names
+                .get(&number)
+                .map(|n| crate::iptv_interface::normalize_display_name(n))
+                .filter(|n| !n.is_empty())
+                .unwrap_or_else(|| name.clone());
             sqlx::query(
                 r#"UPDATE logical_channels SET
-                   name = CASE WHEN ? OR (name IS NOT NULL AND trim(name) != '') THEN name ELSE ? END,
+                   name = CASE WHEN ? THEN name WHEN name IS NOT NULL AND trim(name) != '' THEN ? ELSE ? END,
                    epg_channel_id = CASE WHEN ? OR (epg_channel_id IS NOT NULL AND trim(epg_channel_id) != '') THEN epg_channel_id ELSE ? END,
                    sources = ?, active_source = ?,
                    group_name = CASE WHEN ? OR (group_name IS NOT NULL AND trim(group_name) != '') THEN group_name ELSE ? END,
@@ -4860,6 +4919,7 @@ pub(crate) async fn run_m3u_import(
                    WHERE number = ?"#,
             )
             .bind(lock_name)
+            .bind(&normalized_existing)
             .bind(&name)
             .bind(lock_epg)
             .bind(epg)
@@ -5508,7 +5568,7 @@ pub async fn normalize_channels(
             let oa = official_count(&rows[a].5) > 0;
             let ob = official_count(&rows[b].5) > 0;
             ob.cmp(&oa)
-                .then_with(|| rows[a].1.chars().count().cmp(&rows[b].1.chars().count()))
+                .then_with(|| compare_display_names(&rows[a].1, &rows[b].1))
                 .then_with(|| rows[a].0.cmp(&rows[b].0))
         });
         let survivor = members[0];
@@ -8528,6 +8588,92 @@ mod import_scope_tests {
         );
         assert!(!rows.iter().any(|r| r.0 == "CCTV-14高清"));
 
+        // Portal spellings: the clean descriptive name wins over bare
+        // abbreviations (`CCTV-1综合` not `CCTV-1`, `CCTV-5+体育` not
+        // `CCTV-5+`), and supplement display labels are normalized too.
+        run_m3u_import(
+            &state,
+            parse_m3u(concat!(
+                "#EXTM3U\n",
+                "#EXTINF:-1 tvg-id=\"CCTV1\" group-title=\"央视\",CCTV-1\n",
+                "rtp://239.8.0.7:5140\n",
+                "#EXTINF:-1 tvg-id=\"CCTV1\" group-title=\"央视\",CCTV-1综合\n",
+                "rtp://239.8.0.8:5140\n",
+                "#EXTINF:-1 tvg-id=\"CCTV1\" group-title=\"央视\",CCTV-1高清4M\n",
+                "rtp://239.8.0.9:5140\n",
+                "#EXTINF:-1 tvg-id=\"CCTV5+\" group-title=\"央视\",CCTV-5+高清\n",
+                "rtp://239.8.0.10:5140\n",
+                "#EXTINF:-1 tvg-id=\"CCTV5+\" group-title=\"央视\",CCTV-5＋体育高清-测试\n",
+                "rtp://239.8.0.11:5140\n"
+            ))
+            .unwrap(),
+            Some("iptv-7"),
+            true,
+            true,
+            Some(&official),
+        )
+        .await
+        .unwrap();
+        let names: Vec<String> = sqlx::query_scalar("SELECT name FROM logical_channels")
+            .fetch_all(&state.db)
+            .await
+            .unwrap();
+        assert!(names.iter().any(|n| n == "CCTV-1综合"), "{names:?}");
+        assert!(names.iter().any(|n| n == "CCTV-5+体育"), "{names:?}");
+        assert!(!names.iter().any(|n| n == "CCTV-1" || n == "CCTV-5+"));
+        assert!(!names
+            .iter()
+            .any(|n| n.contains("高清") || n.contains("测试")));
+
+        let supp_sz = manual_import_scope(Some("supplement"), Some("sz-list"), Some("sz"))
+            .unwrap()
+            .unwrap();
+        run_m3u_import(
+            &state,
+            parse_m3u(concat!(
+                "#EXTM3U\n",
+                "#EXTINF:-1 group-title=\"4K频道\",深圳卫视4k超高清\n",
+                "rtp://239.8.0.12:5140\n",
+                "#EXTINF:-1 group-title=\"4K频道\",深圳卫视 25p 4K\n",
+                "http://cdn.example/live/sz4k\n",
+                "#EXTINF:-1 group-title=\"4K频道\",深圳卫视 4K\n",
+                "rtsp://cdn.example/live/sz4k-rtsp\n"
+            ))
+            .unwrap(),
+            Some("sz-list"),
+            true,
+            true,
+            Some(&supp_sz),
+        )
+        .await
+        .unwrap();
+        let rows: Vec<(String, String)> = sqlx::query_as(
+            "SELECT name, COALESCE(sources,'[]') FROM logical_channels WHERE name LIKE '深圳卫视%'",
+        )
+        .fetch_all(&state.db)
+        .await
+        .unwrap();
+        assert_eq!(rows.len(), 1, "all three 4K spellings converge: {rows:?}");
+        assert_eq!(rows[0].0, "深圳卫视4K");
+        let sz_sources: Vec<Value> = serde_json::from_str(&rows[0].1).unwrap();
+        assert_eq!(sz_sources.len(), 3);
+        assert!(sz_sources
+            .iter()
+            .any(|s| s["url"] == "http://cdn.example/live/sz4k"));
+        assert!(sz_sources
+            .iter()
+            .any(|s| s["url"] == "rtsp://cdn.example/live/sz4k-rtsp"));
+
+        // Paid CCTV-network channels are 付费频道 after a normalize pass.
+        for (name, group) in [
+            ("快乐垂钓", "付费频道"),
+            ("求索纪录", "付费频道"),
+            ("天元围棋", "付费频道"),
+            ("国学", "付费频道"),
+        ] {
+            assert_eq!(crate::iptv_interface::auto_group(name), group);
+        }
+
         drop(state);
         let _ = std::fs::remove_file(path);
     }
@@ -9076,7 +9222,7 @@ mod import_scope_tests {
         .await
         .unwrap_err();
         assert!(
-            error.contains("Ambiguous supplement channel '惠州教育综合高清'"),
+            error.contains("Ambiguous supplement channel '惠州教育综合'"),
             "{error}"
         );
         assert!(error.contains("resolve the ambiguity"), "{error}");
