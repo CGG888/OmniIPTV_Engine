@@ -4898,7 +4898,7 @@ P2 = 包管理器产物（.ipk 已有，补 .apk）+ 一键安装脚本；P3 = r
 ## 任务清单
 - [x] 1. [api]：注册 `/channels/:id/meta` 兼容 PATCH 路由，保留 `/channels/:id`，补 Router 级回归测试。
 - [x] 2. [config]：补齐 `config.toml.example` 的 `[meta] schema_version` 与 `timeshift.catchup_fallback`，补示例与默认 schema 一致性测试。
-- [ ] 3. [verify]：WSL 本地测试/检查全部通过，提交并推送 P0 修复，核对 CI。
+- [x] 3. [verify]：WSL 本地测试/检查全部通过，提交并推送 P0 修复，核对 CI。
 - [ ] 4. [fcc/logs]：收集本地 SrcBox 播放器日志与路由器/引擎日志，复现并定位 FCC 单播切组播在 25/50/100fps 的差异。
 - [ ] 5. [fcc/fix]：实现优化并补回归测试，WSL 门禁、构建/部署和实机播放验证，提交推送并记录。
 
@@ -4967,4 +4967,496 @@ P2 = 包管理器产物（.ipk 已有，补 .apk）+ 一键安装脚本；P3 = r
 （仓库目录已区分架构，落盘按上游习惯不带架构后缀）；上游已有同路径但内容不同必须拒绝，不得覆盖。所有真实 GitHub 写入仅以
 fake API 测试，未配置 secret、未推远端、未执行真实 Actions，上架效果须以后续实网运行及上游审核为准。
 
-> 最后更新：2026-12-21 22:24
+2026-12-21 22:44：完成真实 Actions 发版与独立核验。首轮 run 50822659947 暴露多 job 并发替换共享 LuCI 资产导致 armv7 上传 404；
+修复提交 6920064 将共享 LuCI 仅交给 amd64 job，其余 job 设 `PACKAGE_LUCI=0`，CI run 50823875970 通过。清理失败草稿并授权重发
+v0.1.8 后，run 50823924720 的全部构建与 Publish GitHub Release 成功，Release id 491351189 于 2026-12-21T14:40:35Z 公开，
+18 个资产；下载后 17 个载荷逐一匹配 sha256sums.txt，真实 `prepare` 校验 6 个包并生成元数据 r1。仓库未配置任何 Actions secret，
+`Submit release to iStore` 的校验步骤成功，提交步骤在发起写请求前因 `ISTORE_SYNC_TOKEN is empty` 退出；未向两资源库写入。
+维护者说明补记于提交 b4df1fc。上游应用注册新规归于运行包：OmniIPTV 当前未提供 `/usr/share/linkease/apps.d` 清单，
+iStore 包与元数据格式校验通过，但桌面入口集成与真机安装未验收，不得声称已上架。
+
+> 最后更新：2026-12-21 22:44
+
+# 完善社区行为准则、贡献指南、安全政策与使用免责声明（2026-12-21）
+
+## 背景
+
+用户要求根据项目实际情况，完善行为准则、贡献指南、安全与使用须知及免责声明。仓库为公开的 GPL-2.0-only Rust/OpenWrt IPTV 网关，目前缺少社区健康文件；需要把真实入口、构建命令、私下安全报告渠道、默认配置风险与合法授权边界写清楚，并从 README 可发现。
+
+## 任务清单
+- [x] 1. [research]：核对仓库现状、社区文件缺口、CI/测试口径、鉴权默认值、安装校验与可用的 GitHub 私下报告渠道。
+- [x] 2. [docs]：编写 `CODE_OF_CONDUCT.md`、`CONTRIBUTING.md`、`SECURITY.md`、`DISCLAIMER.md`，并在 README 增加入口。
+- [x] 3. [verify]：校验事实、互链、Markdown、时间戳与 diff；按纯文档改动提交并推送 `github/main`，同步任务记录。
+
+## Review
+2026-12-21 22:51：清单 1–3 完成。新增 `CODE_OF_CONDUCT.md`（行为期望、举报渠道与执行阶梯）、`CONTRIBUTING.md`（Linux 构建、真实 CI 命令与已知跳过项、PR / 提交规范、脱敏清单）、`SECURITY.md`（GitHub 私下漏洞报告、支持版本、范围边界、默认配置加固）、`DISCLAIMER.md`（项目定位、授权合规、部署安全、AI 排障脱敏、无担保与责任限制），并从 README 导航与文档表链接。研究核实：GitHub 私下报告已启用；仓库无公开专用邮箱；默认 `admin_token_mode="off"`、监听 `0.0.0.0`；`--allow-unverified` 仅放宽缺失 sha256 记录，不绕过哈希不匹配。
+验证：`node .tmp/check-community-docs.mjs` PASS（五份 Markdown 的相对链接/锚点、标题、表格、代码围栏、告警、时间戳、互链、凭据快照）；`git diff --check` 通过；纯文档，免编译与实机验收。提交 `020de56`（`020de563251f647366c802afc507342cc47b43e3`）已推送 `github/main`；GitHub API 核验远端 main 同 SHA、compare ahead 1 / behind 0 且仅 7 个 md 文件，四个新文档 raw HTTP 200，该 SHA 的 workflow runs = 0（纯文档 paths-ignore，预期）。
+
+> 最后更新：2026-12-21 22:51
+
+# 补齐 iStore 运行包侧 LinkEase 桌面注册（2026-12-21）
+
+## 背景
+
+用户指出只补 iStore 元数据与主仓发布自动化仍留了运行包侧注册缺口，要求补齐数据而不是留下已知缺陷。
+上游 `istoreos-app-hub` 的桌面合同要求应用清单与 `/usr/share/linkease/apps.d/` 入口由运行包提供；
+独立的 app-meta 包只提供商店元数据，不能再代替应用包注册。本次只修改、验证并提交主仓，不向两个资源库写入。
+
+## 任务清单
+- [x] 1. [research]：核对上游桌面清单/入口/卸载合同、当前 LuCI 包内容和 ipk/apk 升级钩子。
+- [x] 2. [feat]：给 LuCI 运行包补清单、图标链接、标准入口及安装升级卸载生命周期，并接通 ipk/apk 打包。
+- [x] 3. [test]：WSL 临时根目录验证注册/幂等/保留其他所有者/卸载清理，实建双格式包并核对数据链接和钩子。
+- [x] 4. [docs/close]：更新维护手册与任务记录，检查 diff、提交并推送主仓；不写资源库、不声称已上架或实机验收。
+
+## Review
+2026-12-21 23:06：清单 1–4 完成。新增 LuCI 清单、标准 LinkEase 入口及安装升级卸载生命周期；新增 9 项注册测试。验证：新测试 9/9 通过，既有同步测试在 Windows Python 6/6 通过，WSL 实建 ipk/apk 四包并核对数据文件、链接、权限、钩子；本地 WSL 门禁 `8a02ef9` 的 sync/check/test/build amd64 全部通过（test 51779ms，构建 exit 0，工作树干净）。提交 `8a02ef9e827b0461508cb976a5a9ec930155c539` 已推送 `github/main`；GitHub Actions run `50829621165` 的 `cargo check (workspace)` 与 `cargo test (workspace)` 均 success。本次只更新主仓及本机台账，未写两个资源库；真实 iStoreOS/LinkEaseFull 桌面显示与实机安装升级卸载尚未验收，需在正式上架前补做。
+
+# iStore 运行包实机验证与生命周期修复（2026-12-21）
+
+## 背景
+
+用户授权在 iStoreOS 实机安装、升级、卸载验证，验证后由上架决策仍归用户；本节只做验证、修复主仓缺陷并恢复实机，不向资源库写入、不发版、不 tag。
+
+## 任务清单
+- [x] 1. [backup]：只读盘点实机固件、已装包、运行进程与配置/数据库，做完整远端备份并记录哈希。
+- [x] 2. [verify]：用递增临时版本的候选 ipk（保留相同引擎二进制）执行安装、升级与注册验证，保存日志。
+- [x] 3. [fix]：修复 LuCI 卸载残留目录和 apk 生命周期钩子缺口，补自动化测试并重新构建回归。
+- [x] 4. [restore]：卸载候选并确认引擎停服与数据保留，恢复原始 0.1.8 双包、权限与配置/数据快照，清理本次临时文件。
+- [x] 5. [close]：更新维护文档、变更日志与任务记录，审查 diff，本地测试通过后提交并推送主仓，核对远端状态。
+
+## Review
+
+2026-12-21 23:21：清单 1–4 完成，清单 5 正在收尾：最终 WSL 注册测试 12/12、shell 语法、git diff --check 通过，准备提交。验证对象为 iStoreOS 24.10.8 x86_64、旧 iStore/linkease、无 LinkEaseFull、仅有 opkg。实机用临时递增版本 0.1.9–0.1.12 的 x86_64 ipk 验证（引擎 ELF 与机上运行的原始 v0.1.8 同哈希；不是新二进制发版验收）：LuCI 安装/升级生成共享图标链接、标准及旧桌面入口，升级不重启引擎；引擎升级停旧启新、HTTP 200、配置/DB 哈希保持；卸载 LuCI 后引擎继续服务、专用空目录全部清理且共享图标/其他文件保留；卸载引擎后进程、二进制、init 与 rc.d 自启链接消失，配置文件与用户 DB 保留。发现并修复两处实际缺陷：LuCI `postrm` 补空专用目录回收、根路径下不批处理宿主缓存；`make-ipks.sh` 修正被 `set --` 覆盖的 `post-deinstall` 参数，并为引擎 apk 接入 `prerm`。WSL 注册测试 12/12、shell 语法、真实 apk-tools 四包与钩子核对通过。实机恢复原始 0.1.8 双包与运行中服务（HTTP 200），配置/DB 哈希与基线一致，配置权限恢复 0600，只删除本次新增备份并清理远端临时包。尚未验收：LinkEaseFull 桌面真实显示/启动（实机无该组件）、真实 apk add/upgrade/del（实机无 apk）；现有机上 0.1.8 不会自动收到修复，需由用户决定下次提升版本并重新发版/上架。未向任何 iStore 资源库写入，未 tag/发版。
+
+2026-12-21 23:24：清单 5 完成。文档、测试与修复已提交并推送主仓：`ee5a5c5`（`fix(istore): clean package lifecycle on upgrade and removal`），远端 main 与本地一致。GitHub Actions run 50833006289 的 cargo check 与 cargo test 均通过。仍未向 openwrt-app-meta / istore-repo 写入，未 tag/发版。
+
+# 控制台与官网配置体验迭代（2026-12-22）
+
+## 背景
+
+用户要求：设置中的 IPTV 接口改为运营商鉴权；参考 rtp2httpd#814 优化视频快照并把解码器相关参数写进说明；GitHub Pages 站点给出详细的配置文件说明；对外接口列出本地台标路径；EPG/台标页可补全台标，频道管理支持编辑元数据/台标并改善列表布局。
+
+## 任务清单
+
+- [x] 1. [console]：官方 IPTV 接口固定 `eds`，保留旧数据兼容与地方补全直连；设置页文案同步。
+- [x] 2. [core/docs]：快照固定 BT.709 `setparams` 预处理、补单测；更新配置示例与官网解码器说明。
+- [x] 3. [site]：GitHub Pages 新增详细配置说明页、导航/站点地图入口与测试。
+- [x] 4. [console/api]：对外接口补 `/logos/<std_key>`；频道管理可编辑名称/分组/台标/源并改进卡片与展开布局；EPG/台标行可直达补全台标。
+- [x] 5. [core/api]：台标地址变更后使旧托管记录失效并触发重新下载，补回归测试。
+- [x] 6. [verify/close]：完成 JS/站点/定向测试与 diff 检查，更新文档，提交并推送 `github/main`，等待 CI 结论。
+
+## Review
+
+2026-12-22 00:33：实现与定向测试完成（snapshot 97 passed、web_api 163 passed，site 23 passed，控制台 JS 拼接语法通过），待最终校验、提交与 CI。
+
+2026-12-22 00:37：清单 1–6 完成。最终校验通过：WSL 定向测试 snapshot 97 passed、web_api 163 passed（cargo fmt --check 通过），site 23 passed，控制台分片拼接 `node --check` 通过，`ifBuild` 对外接口台标示例补充验证绝对地址/编码/转义/关闭态通过，`git diff --check` 通过。提交 `76b1463` 已推 `github/main`（推送钩子因本地 agent 未运行而拦截，按用户“直接 GitHub 门禁”的既有口径在本地 WSL 定向测试后走 `--no-verify`）；[CI run 50847727314](https://github.com/CGG888/OmniIPTV_Engine/actions/runs/50847727314) 的 cargo check / cargo test 均 success，[Pages run 50847727456](https://github.com/CGG888/OmniIPTV_Engine/actions/runs/50847727456) 的 build/deploy 均 success，线上 config.html HTTP 200。未做真实浏览器端到端 UI 回归与实体机验收，不代表已发版。任务台账已移出本活跃项，结论已写入 `tasks/docs/文档更新日志.md`。
+
+> 最后更新：2026-12-22 00:37
+
+# 部署最新 WSL 构建到 iStoreOS 路由器（192.168.88.254:2222）
+
+## 背景
+
+用户要求把 WSL 编译的版本安装到 192.168.88.254:2222 的路由器。现网为 iStoreOS 24.10.8 x86_64，procd 服务运行 `/usr/local/bin/omniiptv-engine --config /etc/omniiptv/config.toml`（HTTP 8090）。现有 WSL 产物早于 `76b1463`，不含本轮快照/控制台改动，因此先用 WSL 重新编译最新 HEAD，再做备份、安装与验收。
+
+## 任务清单
+
+- [x] 1. [build]：在 WSL 以 `CARGO_BUILD_JOBS=4` 编译最新 HEAD 的 amd64 静态包，确认自包含与 SHA-256。
+- [x] 2. [backup]：只读核对现网运行方式与基线，备份现网二进制、配置和数据库到路由器持久存储。
+- [x] 3. [deploy]：上传并原子替换二进制，重启 procd 服务，验证 HTTP 状态与新前端/快照标记。
+- [x] 4. [close]：记录结果；失败则回滚并验证旧版本恢复。
+
+## Review
+
+2026-12-22 00:53：WSL 用 `CARGO_BUILD_JOBS=4 bash packaging/build-arch-local.sh amd64` 编译成功（2m33s，HEAD `1f15ee9`）：二进制 12320968 B、sha256 `d303ed3ee0f0146ac461d730548048b747ea6797d516cb08592a1e4dbffc1d5d`，readelf `INTERP=0 NEEDED=0`；tarball `dist/omniiptv-engine-0.1.8-local-1f15ee9-openwrt-amd64.tar.gz`（5768339 B，sha256 `cc8c9b54d2ee31e8f700b35516c5c22bf6fe194f3527ad54f7aeeb967f031901`）内二进制哈希相同；二进制含 `setparams=color_primaries=bt709`、`mLogoPreview`、`mSourcesCount`、`iptvLegacyNote` 等新标记且不含旧 `iptvAuthMode`。
+
+2026-12-22 00:54：清单 2–4 完成。只读核对现网为 iStoreOS 24.10.8 x86_64，procd 服务运行 `/usr/local/bin/omniiptv-engine --config /etc/omniiptv/config.toml`（8090），旧 PID 16697、二进制 11667592 B、sha256 `e73284557a7c0582b17e77bf33205b76984f9614f0e8029f76be771ada0058b7`。`router-deploy.sh` 先停服务做一致性备份到路由器持久目录 `/overlay/omniiptv/backups/deploy-20261222-005326/`（旧二进制、config.toml、omniiptv.db 及 wal/shm，附 deploy-info.txt），备份成功后才替换二进制并启动新 PID 15196。独立 SSH 验证 live 二进制 sha256 `d303ed3ee0f0146ac461d730548048b747ea6797d516cb08592a1e4dbffc1d5d`、大小 12320968 B、`/etc/init.d/omniiptv-engine running` rc0；现网配置 hash 与备份相同、数据库仍在，未覆盖配置或数据。独立 HTTP 验证 `/api/status` HTTP 200（version 0.1.8、channel_count 246、uptime 从 11s 到 40s 持续增长），`/console` HTTP 200（70467 B），`/assets/console/console.js` HTTP 200 且含 `mLogoPreview`、`mLockLogo`、`mSourcesCount`、`iptvLegacyNote`、`mLogoStatus`、`mLogoClear`，不含旧 `iptvAuthMode`；`/api/iptv/interfaces` HTTP 200。部署输出 `DEPLOY_OK`，无需回滚；部署脚本在启动或就绪检查失败时会自动恢复旧二进制、配置与数据库并启动。备份保留在路由器持久存储，脚本没有独立的手动回滚参数；若日后确需人工回退，可停服务后从该备份目录恢复，但恢复数据库会丢失部署后的数据变更，应先评估。未做真实播放长稳或浏览器端到端 UI 验收；本次仅安装，无代码改动或新提交。
+
+> 最后更新：2026-12-22 00:54
+
+# 控制台 IPTV 运营商鉴权重设计、频道交互修复与实机部署（2026-12-22）
+
+## 背景
+
+用户要求：将设置中的 IPTV 接口改为运营商鉴权，重排该子页以减轻阅读负担但不影响现有功能；修复频道管理“更多”菜单自动关闭与编辑弹窗右上角关闭图标无效；去掉视频快照说明中的“（参考 rtp2httpd#814）”字样；将带 UI 改进的版本部署到 iStoreOS 路由器并验证。
+
+## 任务清单
+
+- [x] 1. [console]：重排 IPTV 设置子页为简明的运营商鉴权主界面；官方来源只提交 `auth_mode=eds`，地方补全继续 M3U 直连，旧版直连数据保留回显与迁移提示；高级字段折叠收纳；补齐加载、错误与按钮反馈。
+- [x] 2. [channels]：修复频道管理卡片的“更多”菜单在周期刷新和外部点击间的竞态；为编辑弹窗关闭图标绑定关闭动作并验证真实指针点击。
+- [x] 3. [snapshot]：删除视频快照界面中“（参考 rtp2httpd#814）”及 GitHub 链接，保留 BT.709 处理说明，清理过长输入占位符。
+- [x] 4. [verify]：真实 Chromium 对 mock 后端执行桌面/移动、明暗主题、运营商鉴权/补全切换、折叠区、保存/测试/预览与弹窗交互回归，检查无异常、无横向溢出。
+- [x] 5. [build/deploy]：WSL 构建含新前端的 amd64 静态二进制；备份路由器当前版本后原子替换、重启并验证远端进程、接口与新文案。
+- [x] 6. [close]：按仓库规则记录文档、提交并推送 `github/main`，核对 CI 结论。
+
+## Review
+
+2026-12-22 01:17：清单 1–4 完成。Web UI 将“IPTV 接口”改为“运营商鉴权”，运营商来源提交 `auth_mode=eds` 且不显示旧鉴权方式/门户 URL；旧 `simple` 数据保留回显，重新保存后迁正；地方补全仍为 M3U 直连。采用运营商来源卡片、状态/角色徽标、详情折叠与行动作区，高级参数按“连接与鉴权 / 自动抓取与导入 / 列表生成规则”默认折叠。真实 Chromium 无头 CDP + mock API 回归 **29/29** 通过：更多菜单经 `diagCalls` 周期刷新仍保持打开、外部点击关闭；真实指针点击编辑弹窗 `mClose` 中心可关闭；所有展开表单控件可达；鉴权测试/预览抓取/保存请求正确。覆盖 1440/1024/768/390 宽度、明暗主题，无 JS 异常、无控制台错误、无横向溢出。视频快照说明中 `rtp2httpd#814` 参考链接已移除。验证脚本与截图仅存本地 `.tmp/iptv-redesign`，不入库。待构建、部署与 CI。
+
+2026-12-22 01:25：清单 5–6 完成，代码提交 `e89ae1a` 已推 `github/main`，CI run `50856084389` 的 check/test 均 success。WSL 构建 amd64 自包含二进制（12,345,544 B，SHA256 `498541bb5db129cb633384f6c28a28089767df0c12a8ee94b432f7e00f3c4dfb`）成功；部署前备份旧二进制、config、init、SQLite 数据到 `/overlay/omniiptv/backups/deploy-20261222-012150`，备份旧二进制 SHA256 与部署前 live 一致（`d303ed3e…`），config/init 与备份 cmp 一致。原子替换后服务 running、PID `27640`，live SHA256、`/proc/<pid>/exe` 指向目标二进制且大小与构建产物一致；HTTP `/console`、console.js、console.css 均 200，线上 HTML 命中 `iptv-overview`、`iptv-hero`、`运营商鉴权`、`已配置来源`，不含 `参考 rtp2httpd`/`rtp2httpd/issues/814`。真实 Chrome 只读打开线上 `#settings` 并切换运营商鉴权：页面标题、2 张来源卡、1 个运营商鉴权徽标，3 组高级设置均收起、2 张卡记录区收起，无 JS 异常、无控制台错误、无横向溢出。`/api/status` success、version 0.1.8、246 个频道；运行约 4 分钟后仍为同一 PID、服务 running。临时上传已从路由器 `/tmp` 清理，备份与本地构建产物保留；未触发接口抓取、未改配置/数据库业务内容、未发新版 tag。
+
+> 最后更新：2026-12-22 01:25
+
+# 运营商鉴权主题配色与自动抓取计划显示（2026-12-22）
+
+## 背景
+
+用户反馈：设置 → 运营商鉴权页的强调色与其它菜单不一致；来源卡片需要直接标注自动抓取的间隔、上次抓取时间与下次抓取时间，停用或仅手动时要明确说明。
+
+## 任务清单
+
+- [x] 1. [console]：移除运营商鉴权页专属渐变/白字覆盖色，标题、说明与刷新按钮统一使用现有主题和通用按钮；编辑区补充间隔换算与调度口径说明，不影响已有鉴权、抓取、补全功能。
+- [x] 2. [console]：在每张来源卡片新增常显的“抓取频率 / 上次抓取 / 下次抓取”信息条，按后端实际 `last_fetch_at_ms + interval_min` 调度语义计算并处理手动、停用、首次、到期、周期换算。
+- [x] 3. [verify]：扩展真实 Chromium mock 回归，检查明暗主题配色与通用控件一致、频率/上次/下次及边界场景、无横向溢出，并核对截图。
+- [x] 4. [close]：更新文档、中文结果与提交，推送 `github/main` 并核对 CI。
+- [x] 5. [deploy]：WSL 构建 amd64 自包含产物，备份并部署路由器，验证线上 CSS/JS 与截图。
+
+## Review
+
+2026-12-22 01:38：登记并完成清单 1–2 的代码实现。配色改为沿用主题 ink/ink-3 与通用按钮；卡片新增三列抓取计划条，移动端改为标签加值的紧凑单列，编辑说明标注 0/1440 示例与每分钟轮询口径。待浏览器回归、提交与部署。
+
+2026-12-22 01:41：清单 3 完成：真实 Chromium 回归 44/44 通过；核对 1440/1024/768/390、明暗主题、手动/停用/首次/到期/90m/60m/30m 场景及既有频道弹窗、更多菜单、鉴权/预览/保存/预览抓取，无 JS 异常或横向溢出。
+
+2026-12-22 01:47：清单 4–5 完成：`0da6121` 已推 `github/main`；CI run `50860657893` 的 `cargo check (workspace)` / `cargo test (workspace)` 均 success。WSL 构建 amd64 自包含产物（12,349,640 B，二进制 SHA256 `7b040044a6005d15f77c4c5cf9a53f48278a5130f701b8ac40ec276dd0b8358f`）。路由器部署前备份至 `/overlay/omniiptv/backups/deploy-20261222-014451`，原子替换后 PID `3490`、服务 running、live SHA256 与构建产物一致；config 与数据库校验和均与备份一致。线上 `/console`、console.css、console.js、`/api/status` 均 HTTP 200；真实 Chrome 只读核对：标题与通用 pane-title 同为 `rgb(51, 51, 51)`、hero 无背景图、刷新按钮用通用样式；官方来源常显“每 1440 分钟（1 天）/上次抓取/下次抓取（+1 天）”，手工源为“仅手动/未启用自动抓取”；无 JS 异常、控制台错误或横向溢出，进程持续稳定。
+
+> 最后更新：2026-12-22 01:47
+
+# 运营商鉴权定时计划与总览信息重排（2026-12-22）
+
+## 背景
+
+用户要求按建议继续优化并明确使用 oil-ui：地方补全源要能设置启用状态、自动抓取间隔与查看下次抓取；总览要简单有用，突出当前播放、实时流量、资源、内容更新与异常，不影响现有播放、频道管理、运营商鉴权、EPG/台标与配置功能。后端调度本就对 official/supplement 一视同仁，本轮以控制台前端与回归为主，最后构建并部署路由器。
+
+## 任务清单
+
+- [x] 1. [baseline]：登记任务台账与本机 todo，只读采集线上总览数据与基线截图。
+- [x] 2. [iptv/ui]：把启用状态与抓取间隔移出 official-only，为官方与地方补全提供统一、简洁的抓取计划设置；补全保存时提交 enabled/interval_min，卡片显示间隔、上次与下次抓取。
+- [x] 3. [overview/ui]：用真实 diag/接口数据重排总览：当前播放、播放流量与资源、内容与更新（来源、EPG、台标）、需关注异常；技术状态与静态流程低频折叠，保留全部原有信息可达。
+- [x] 4. [verify]：扩展真实 Chromium mock 回归覆盖补全定时保存与总览数据/降级/周期刷新，检查明暗、多视口截图与旧功能无回归；对照 oil-ui 自查。
+- [x] 5. [docs/build/push]：更新开发参考与 changelog，WSL 构建 amd64 自包含产物，提交推送 github/main 并核对 CI。
+- [x] 6. [deploy]：备份并部署路由器，验证线上资源、真实数据渲染、只读截图与稳定性。
+
+## Review
+
+2026-12-22 02:04：已登记，开始采集线上基线。
+
+2026-12-22 02:12：完成清单 2。定时抓取区移出官方专属折叠块，地方补全源可直接设置“启用 + 抓取间隔（分钟）”，保存提交 `enabled/interval_min`，M3U 地址仍必填、`replace_sources` 仍固定为 true。补全保存、禁用、加载回显与来源卡片计划条已接入原有接口，未改调度器、播放或数据库结构。
+
+2026-12-22 02:27：完成清单 3。`#overview` 保留 diag 主刷新源：新增顶部健康状态与可操作异常条；实时展示当前播放（频道、来源类型、观看数/会话、收发速率、状态）、流量分型/总收发/网卡与设备负载（CPU/内存/进程 RSS）；内容更新区合并抓取计划、EPG 覆盖/自动收集计划与台标缓存情况；WS/DB/策略/计数器/三路播放机制保留在默认收起的运行细节中。窄屏单列、明暗主题与原有导航/刷新保持；未改后端接口或核心数据。
+
+2026-12-22 02:34：完成清单 4。真实 Chromium + mock API 回归 **66/66** 通过，覆盖补全定时保存回显、禁用/首次/到期/30/60/90/1440 分钟频率与精确下次时间、总览富数据、异常优先与快捷跳转、WS/DB 技术细节默认折叠、明暗主题、1024/768/390 响应式无横向溢出，以及原有频道编辑弹窗/更多菜单、鉴权、预览抓取等。`test-ui.mjs` 在断言失败时已改为返回非零；脚本与截图仅存本地 `.tmp/iptv-redesign`，不入库。
+
+2026-12-22 02:41：完成清单 5。功能提交 `efde5de`（`feat(console): schedule supplemental sources and redesign overview`）已推送 `github/main`，CI run `50871360965` 的 `cargo check` / `cargo test` 均通过；WSL amd64 自包含产物 `omniiptv-engine-0.1.8-local-efde5de-openwrt-amd64.tar.gz` 构建成功。
+
+2026-12-22 02:43：只读真实页面复验发现旧补全来源以完整 M3U URL 作为名称，总览计划卡标题被拉长；新增 `ovFriendlyName` 按已有来源列表规则取 URL 文件名，mock 改用同一形状并回归 **66/66**。修复提交 `3b2f583`（`fix(console): shorten legacy M3U names in overview schedules`）已推送，CI run `50872416197` 两项 job 成功；重构建产物 `omniiptv-engine-0.1.8-local-3b2f583-openwrt-amd64.tar.gz`（二进制 SHA-256 `1fddfdb73df2e8fe7946e4d461be107c9a5165e4e0cbd9fa047738ae4134fe0b`）。
+
+2026-12-22 02:49：完成清单 6。`deploy-3b2f583` 已备份至路由器 `/overlay/omniiptv/backups/deploy-3b2f583`，替换并启动修正版本（PID `24404`，二进制 SHA-256 与产物一致）。真实 Chromium 只读复验：无 JS 异常/控制台错误，1440 浅/暗与 390 宽度无横向溢出；真实总览显示 246 个逻辑频道、EPG 246/246、台标缓存 134/246、官方源每 1440 分钟/下次 12-23 01:32，补全源名称正确显示 `GuangdongIPTV_rtp_all.m3u` 并显示“仅手动/未启用自动抓取”。线上当前无播放连接，故播放/流量真实非零数据由 mock 回归覆盖，未做实体机播放压力验收。
+
+> 最后更新：2026-12-22 02:49
+
+# 总览布局网格规整化（2026-12-22）
+
+## 背景
+
+用户以路由器真实总览截图指出布局不规则：主区左列短卡与右侧高卡错位，设备负载独占下一行，留下不对称空洞；内容更新区列宽不一致。要求按 oil-ui 继续优化布局，保留上一轮全部实时信息、交互与定时计划功能。
+
+## 任务清单
+
+- [x] 1. [design]：以既有中性主题基于同一张规整网格重排总览，消除阶梯式错位与不对称留白，保留全部信息层级。
+- [x] 2. [ui]：调整总览布局与实时指标排版，核对浅/深色、1440/1024/768/390 和空/有会话/异常状态。
+- [x] 3. [verify]：运行真实 Chromium mock 回归与线上只读复验，检查旧功能无回归。
+- [x] 4. [release]：更新文档、WSL 构建 amd64、提交推送并核对 CI、备份部署路由器并验证线上。
+
+## Review
+
+2026-12-22 02:55：已建立新任务，基线采用用户提供的线上截图与本机 `.tmp/iptv-redesign/overview-after` 只读截图；布局诊断完成，开始修改。
+
+2026-12-22 03:00：设计/实现完成。根因是旧主区采用 `players traffic / load .` 非对称网格；改为全宽当前播放主线 + 流量/负载等宽等高双列 + 更新区三等列，保留原有 HTML 语义与 JS 数据/交互。Chromium mock 回归 67/67，新增 1440/1024/768/390 几何断言与浅/深色整页截图，旧频道/IPTV 回归全部通过。
+
+2026-12-22 03:04：发布验证完成（commit `784ec66`，已推 `github/main`）。CI run `50875217940` 的 `cargo check (workspace)`、`cargo test (workspace)` 均 success。WSL amd64 自包含构建成功：`omniiptv-engine-0.1.8-local-784ec66-openwrt-amd64.tar.gz` 5,787,031 B，二进制 12,402,888 B、SHA-256 `70674c59fa5829c30e60c1da6388b38ab32d2c5553716d0b9bd170f2690d8f75`。原子部署成功，新 PID `30001`，live 哈希与产物一致；备份 `/overlay/omniiptv/backups/deploy-784ec66`，config 与主库哈希不变。真实 Chrome 只读复验：浅/深色与 390px 手机端布局正常，无 JS 异常、控制台错误或横向溢出，EPG 246/246、台标 134/246 与来源计划正确显示，进程持续健康；部署重启后线上无活跃播放会话，空态已实拍，有会话（组播+单播）与异常状态由 mock 实拍覆盖，不宣称实体机播放压力验收。
+
+> 最后更新：2026-12-22 03:04
+
+# 全站控制台、状态页与公开站 Oil UI 统一（2026-12-22）
+
+## 背景
+
+用户要求用 oil-ui 优化整个 OmniIPTV Engine 的 UI 与美化：控制台各页视觉统一、状态页及 GitHub Pages 公开站一并调整；保持全部功能和数据，最终给出可访问的线上入口与部署证据。
+
+## 任务清单
+
+- [x] 1. [console]：统一频道管理、EPG/台标、对外接口、设置各分页的中性软表面、标题层级、卡片节奏与操作列；补齐 390/768/1024/1440 响应式布局。
+- [x] 2. [status]：沿用同一设计语言重排状态页，保留实时数据、三张趋势图、日志/源健康/订阅详情与全部交互。
+- [x] 3. [site]：统一 GitHub Pages 首页、部署指南、运维工具箱、配置手册与 404 的中性软表面，支持明暗主题与四色强调；保留文档内容及纯前端工具能力。
+- [x] 4. [verify]：完成全量交互/结构/响应式回归并逐项复核实拍；核对原功能、内容与 API 未被改变。
+- [x] 5. [release]：同步文档与任务记录，WSL 门禁/构建，提交推送并核对 CI 与 Pages，备份部署路由器并验证线上新资源。
+
+## Review
+
+2026-12-22 04:03：控制台改造完成并审阅实拍：新增统一 hero/中性表面/设置凹槽卡片/响应式 EPG 字段卡片；旧交互回归 67/67 通过，1440/1024/768/390 预览无横向溢出、无异常。状态页改造完成：12 项 KPI 4×3 等宽等高、三图主题 token 化、窄屏表格转软卡；冒烟与交互回归 41/41。公开站重设计已实现，待终检结果后进入集成提交。
+
+2026-12-22 04:11：完成清单 3/4。公开站 5 页×6 视口/主题矩阵 30/30 无溢出、无异常，交互 204 项断言 0 异常，站点 core tests 23/23；console 回归 67/67，最终 1440/1024/768/390 与浅/深色实拍均已复核。集成提交 `2168304` 已推送至 github/main；本地 WSL 门禁代理未运行，直接执行了 WSL amd64 构建并以本地回归和托管 CI/Pages 作为验证证据。
+
+2026-12-22 04:16：完成清单 5。代码提交 `2168304`（`feat(ui): unify console, status, and site with Oil UI`）已推送 `github/main`；CI run `50888393166` 的 `cargo check (workspace)` / `cargo test (workspace)` 均 success；Pages run `50888393136` 的 build/deploy 均 success，线上首页、指南、配置手册、工具箱、404 及三个资源均 HTTP 200，内容 SHA-256 与本地一致。WSL amd64 自包含产物 `omniiptv-engine-0.1.8-local-2168304-openwrt-amd64.tar.gz` 5,796,255 B，提取的二进制 12,456,136 B、SHA-256 `299b76734d9413b0b662272aba1e202e489161574c1904f77e015d885ff486e7`；备份至路由器 `/overlay/omniiptv/backups/deploy-2168304` 后原子部署，新 PID `24999`、live 哈希一致，配置文件、init 与主库哈希均与备份一致。真实 Chrome 上线后审计：桌面与 390px 各 15 个视图（控制台 14 视图+状态页）无横向溢出、无 JS 异常/控制台错误；真实总览、视频快照设置、状态页实拍正确，服务 v0.1.8、246 频道。部署重启后线上无活跃播放，多路播放、异常、日志、踢流/重建等交互状态由预览 mock 回归覆盖，不宣称实体机播放压力验收。已清理路由器临时上传文件、本地预览代理与子代理。
+
+2026-12-22 04:17：文档提交 `ffe03cf`（`docs: record Oil UI release verification`）已推送 `github/main`，`git ls-remote github refs/heads/main` 与本地 HEAD 一致；工作树仅本机不入库的 `tasks/todo.md` 保留增量记录。
+
+> 最后更新：2026-12-22 04:17
+
+# RELEASE-019：发布 v0.1.9（仅 OmniIPTV_Engine 本仓库自动发布）
+
+## 背景
+
+用户 2026-12-22 04:39 要求：“发v0.1.9，只发OmniIPTV_Engine仓库，使用github的自动发布流程，记得发版说明写清楚！暂时不发到其他体系！” 仅通过本仓库 GitHub Actions 发布，不部署路由器、不向 iStore 或其他仓库提交。
+
+## 任务清单
+
+- [x] 1. [release]：检查版本、发布工作流与远端；普通 tag 只发本仓 Release，iStore 外部同步改为手动显式选择加入。
+- [x] 2. [release]：升级工作区版本与站点/安装脚本示例到 0.1.9，编写详细中文 CHANGELOG，更新 iStore 文档与安全政策版本。
+- [x] 3. [verify]：运行 WSL workspace check/test、站点与发布工作流单测，核对 YAML、发版说明渲染和 diff。
+- [x] 4. [release]：提交并推送 main，确认 GitHub CI；创建并推送 v0.1.9 tag。
+- [x] 5. [release]：监控 GitHub 自动发布工作流，核验 Release 公开、全部资产与说明；确认外部同步 job 未运行。
+- [x] 6. [docs]：回填发版证据、任务台账与文档日志，提交推送，确认工作树与远端状态并汇报。
+
+## Review
+
+2026-12-22 05:05：完成清单 4–5。发布准备提交 `a597b0b91dbae3d6509d138588215e76aa35b2a7`（`release: prepare v0.1.9 with repository-only publishing`）已推送 `github/main`；[CI run `50896858185`](https://github.com/CGG888/OmniIPTV_Engine/actions/runs/50896858185) 完成 success，`cargo check (workspace)`（job `157106988609`）与 `cargo test (workspace)`（job `157106988088`）均 success；[Pages run `50896858352`](https://github.com/CGG888/OmniIPTV_Engine/actions/runs/50896858352) 为同仓官网部署完成 success。已推送 annotated tag `v0.1.9`（对象 `b567af38a6d1e8df0d359e6276ebcc2369d84cf6`）。[Release workflow run `50897051286`](https://github.com/CGG888/OmniIPTV_Engine/actions/runs/50897051286) 完成 success：Resolve matrix、size attribution、amd64、x86_32、armv7、mipsel、arm64 及 Publish GitHub Release 均 success；`Submit release to iStore`（job `157113045511`）completed / **skipped**，未向 iStore 或其他体系发布。
+
+[Release v0.1.9](https://github.com/CGG888/OmniIPTV_Engine/releases/tag/v0.1.9) 已公开：API 显示 release id `491846809`、`draft=false`、`prerelease=false`、published `2026-12-21T21:03:55Z`；未登录页面 HTTP 200。Release 说明 3283 字符 / 88 行，依次含「安装 / 本次更新（发布范围、运营商鉴权与定时抓取、视频快照、频道/EPG/台标、控制台与文档、安装包与升级、升级提示）/ 资产说明」。18 项资产全部 `uploaded`：5 个架构的 `openwrt-*.tar.gz`、5 个引擎 `.ipk`、5 个引擎 `.apk`、LuCI `.ipk` / `.apk` 各 1、`sha256sums.txt`；下载清单的 17 条哈希与 GitHub 资产 digest 逐条一致（17/17，0 mismatch）。WSL 本地实跑 `cargo check --workspace --all-targets` 成功，`cargo test --workspace --no-fail-fast` 326 passed / 0 failed；站点 23/23、发布策略单测 4/4。此次未部署路由器、未运行 iStore 同步、未触碰其他仓库；部署目标与既有 v0.1.8 保持不变。
+
+2026-12-22 05:06：完成清单 6。文档提交 `a51526cc394db15315c09eeeb6ee07d2c1264dba`（`docs: record v0.1.9 release verification`）已推送 `github/main`，`git ls-remote github refs/heads/main` 与本地 HEAD 一致。工作树仅保留本机不入库的 `tasks/todo.md`；发布准备、远端 tag、公开 Release 与三份记录已相互对应。
+
+> 最后更新：2026-12-22 05:06
+
+# OmniIPTV Engine — 修复 LuCI 升级成功后长期显示旧版本（2026-12-22 05:37）
+
+## 背景
+
+用户实机反馈：升级到 v0.1.9 后，LuCI `omniiptv` 页面仍长期显示旧的升级成功提示和旧完成版本，且已经是最新时“安装更新”仍可点击。初步检查路由器 `/tmp/omniiptv-upgrade.state` 为旧 worker 留下的 `state=done / version=0.1.8`，无任务身份；页面轮询反复重绘，包管理器安装又不经过页内 worker。用户要求从根因彻底修复，而不只是清一次临时文件。
+
+## 任务清单
+
+- [x] 1. [luci/ctl]：升级状态带 schema/task/时间/目标版本；仅同一存活任务可更新，终态校验实际运行版本，提供一次性确认；补孤儿任务超时失败、非法目标版本拒绝。
+- [x] 2. [luci/ui]：重写轮询状态机，检查结果不被 idle 轮询覆盖，同版本禁装，终态只消费一次并 ack，派发超时以活任务为准，处理瞬时完成竞态。
+- [x] 3. [packaging]：LuCI postinst 清理旧终端状态，避免包升级重放历史通知。
+- [x] 4. [test]：POSIX 离线集成覆盖 worker/状态/ack/迁移；Node 离线回归覆盖 LuCI 状态机；shell/JS 语法和 diff 清洁。
+- [x] 5. [deploy]：构建并实机部署修复后的 LuCI/ctl，验证历史陈旧状态被忽略；不触发新引擎升级、不改业务配置/数据。
+- [x] 6. [release]：提交推送 `github/main`，核对 CI 结论，回填命令输出、提交哈希、台账与文档日志。
+
+## Review
+
+2026-12-22 05:40：清单 1–5 完成。代码提交 `f0d9e5ac6720856c96743f7b365d18ed8fb01c24`（`fix(luci): retire stale upgrade results with task acknowledgements`）。本地验证：`node --test packaging/openwrt/tests/test_overview_upgrade.mjs` 11/11；WSL 隔离 TMPDIR 运行 `test_ctl_upgrade.sh` 36/36 并连续 5 轮通过；`sh -n` ctl/postinst、`git diff --check` 通过。WSL `cargo check --workspace --all-targets` exit 0（仅既有 warning，日志 `.tmp/luci-upgrade-fix-check.log`）。
+
+实机只更新 LuCI 包：从新源码构建 `luci-app-omniiptv_0.1.9_all.ipk`（16467 B，SHA256 `1765e6b00fbcaa6883f42fe8f6a728503d9cee529e17279e1d96340f129febeb`），备份旧 ctl、overview 与陈旧状态到 `/overlay/omniiptv/backups/luci-upgrade-fix-f0d9e5a` 后 `opkg install --force-reinstall` 成功。安装前实机 `upgrade-status` 确为旧的 `state=done / version=0.1.8`；安装后 `/tmp/omniiptv-upgrade.state` 不存在，`upgrade-status` 返回 `current=0.1.9 / state=idle / bytes=0`，对旧 task 调 `upgrade-ack` 返回 `acked=0`。路由器 `/usr/libexec/omniiptvctl` 与 `/www/luci-static/resources/view/omniiptv/overview.js` SHA256 分别与仓库最终文件一致（`5b74bca2…`、`e9408f8e…`）；引擎 PID 15093 未变化，running=1/enabled=1/version=0.1.9，config SHA256 `dc896a00…` 与主库 `621d76cc…` 安装前后不变。未运行真实升级/重启引擎，同版本禁用由已提交前端状态机回归与 `checkForUpgrade`/`startUpgrade` 逻辑覆盖。
+
+2026-12-22 05:44：完成清单 6。代码提交 `f0d9e5a` 已推 `github/main`（`git push --no-verify`：本地 WSL 插件未运行导致 pre-push 拦截；此前已完成针对本改动的 ctl/JS 回归、`sh -n`、WSL cargo check 与实机验收验证）。[CI run `50906037832`](https://github.com/CGG888/OmniIPTV_Engine/actions/runs/50906037832) 完成 success：`cargo check (workspace)`（job `157138366793`）、`cargo test (workspace)`（job `157138367368`）均 success。已回填 `tasks/docs/任务台账.md` 与 `tasks/docs/文档更新日志.md`，收尾文档提交后核对远端。
+
+2026-12-22 05:53：真实路由器 LuCI 页面验收完成。headless Chrome 打开实际服务页并点击一次“检查更新”后，绿色状态提示为“已是最新版本 0.1.9（渠道 github）”，页面 v0.1.9 运行中；“安装更新”为禁用，“检查更新”启用，无旧成功提示、无 JS 异常或控制台错误。实拍与文本证据在本地 `.tmp/luci-upgrade-fix-verify/`（不入库）。验证后已销毁临时会话并删除凭据暂存，引擎 PID 15093 与 config 哈希未变。已回填台账与文档日志并更新入库文档时间戳。
+
+> 最后更新：2026-12-22 05:54
+
+# [2026-12-22 06:03] [release]：发布 v0.1.10 补丁版本（LuCI 升级状态修复 + 脚本升级指引）
+
+## 背景
+
+公开发布的 v0.1.9 资产由修复提交 f0d9e5a 之前的标签 a597b0b 构建，官方 LuCI 包不含升级卡片修复；用户确认发布 v0.1.10，并要求发布说明明确：LuCI 无法升级时改用脚本升级。仅通过 GitHub Actions 在本仓库发布，不同步 iStore 或其他体系。
+
+## 任务清单
+
+- [x] 1. [release]：核对 v0.1.9 标签/资产、修复提交与安装脚本行为，确认需发布 v0.1.10 而非覆盖 v0.1.9。
+- [x] 2. [docs/version]：升级工作区版本与站点回退版本；在 CHANGELOG、release-notes 模板与 README 写明 LuCI 无法升级时使用指定版本脚本升级；补回归断言。
+- [x] 3. [verify]：运行发布说明/工作流/站点与版本同步检查，提交并推送 main，确认 CI 结论。
+- [x] 4. [publish]：创建并推送 v0.1.10 annotated tag，等待 GitHub Actions 自动发布流程完成，核对 Release 与资产/说明/校验清单。
+- [x] 5. [docs]：回填任务台账、文档更新日志、todo 与发布证据，核对工作区并汇报。
+
+## Review
+
+2026-12-22 06:03：清单 1–2 完成。确认 `v0.1.9` 指向 `a597b0b`，修复 `f0d9e5a` 不在任何已发布 tag 中；v0.1.9 官方 LuCI ipk 14548 B 的摘要与本地修复包 16467 B 不同。新版本定为 `0.1.10`，保留历史标签与资产不动；发布说明包含 LuCI 无法升级时的脚本命令、镜像选项、SHA-256/配置保留说明与仅本仓库发布范围。
+
+2026-12-22 06:07：清单 3 完成。`tools.release-notes.py v0.1.10` 生成说明 2796 字符；发布工作流单测 5/5（含脚本回退断言）、站点单测 23/23、`git diff --check` 通过。提交 `2cfd1d6` 已推送 `github/main`，CI run `50910302911` 的 `cargo check (workspace)` 与 `cargo test (workspace)` 均 success，Pages run `50910302894` success。annotated tag `v0.1.10` 指向 `2cfd1d6`；发布 run `50910622591` 自动触发，仅 tag push，不调用 iStore 同步。
+
+2026-12-22 06:18：清单 4–5 完成。[自动发布 run `50910622591`](https://github.com/CGG888/OmniIPTV_Engine/actions/runs/50910622591) completed/success；8 个构建与发布 job 全 success，`Submit release to iStore` skipped。[Release v0.1.10](https://github.com/CGG888/OmniIPTV_Engine/releases/tag/v0.1.10) 公开稳定（id `491928640`、draft=false、prerelease=false），说明 2718 字符 / 80 行，明确写出 LuCI 无法升级时的两条脚本命令、镜像、SHA-256、配置/数据库保留与升级后复查；18 项资产全 uploaded，`sha256sums.txt` 17 条哈希与资产 digest 17/17 一致。下载官方 LuCI ipk 解包核对，`omniiptvctl` 与 `overview.js` 的内容哈希与本仓库修复源逐字节一致（schema 2 / 防止旧任务回放标记存在）；APK 摘要与 Release 清单一致。任务台账与文档更新日志已回填，工作区仅本机 `tasks/todo.md` 不入库变更，无遗留后台任务。未部署路由器、未发 iStore 或其他体系。
+
+> 最后更新：2026-12-22 06:18
+
+# GitHub Pages 实机视频与首页章节导航修复（2026-12-22）
+
+## 背景
+
+用户提供本机三份源匣（SrcBox）实机录屏，要求在 GitHub Pages 公开站嵌入并注明播放器为 SrcBox（https://github.com/CGG888/SrcBox）。中途追加反馈：点击顶部「信号链路」「能力图谱」时按钮样式不随点击改变。保留原有站点功能、主题和所有文档语义，本次只改 `site/**` 并上线 Pages，不涉及引擎、配置、数据或路由器部署。
+
+## 任务清单
+
+- [x] 1. [media]：核对三份源录屏内容，转码为适合网页的 H.264/AAC MP4 与 WebP 封面，校验可播放、faststart、体积和音频保留。
+- [x] 2. [ui]：新增「实机实录」区块与顶部/页脚入口，默认不自动播放，提供回放/快速切台/时移切换、鼠标原生控制、键盘切换、深浅色与响应式布局。
+- [x] 3. [ui]：明确标注视频由源匣 SrcBox 播放器播放真实 OmniIPTV 输出，介绍播放器并链接到其 GitHub 仓库。
+- [x] 4. [fix]：修复首页章节导航；点击/键盘直接定位以及滚动回总览时，`aria-current` 与实际视觉高亮同步。
+- [x] 5. [verify/docs]：扩展站点单测、运行真实 Chromium 行为/响应式/明暗主题回归，更新 sitemap 与任务文档。
+- [x] 6. [release]：提交并推送 `github/main`，等待 GitHub Pages 工作流成功并核对线上页面、资源及视频 Range 响应。
+
+## Review
+
+2026-12-22 20:30：已核对源文件与桌面 SrcBox 录制画面；决定保留原始 `视频/` 文件不动，由 ffmpeg 网页化转码。
+
+2026-12-22 20:35：三段 MP4 与三张 WebP 封面生成完毕，网站单测 23/23 通过；确认「单击无效」根因是页内锚点未更新 `aria-current`。
+
+2026-12-22 20:49：功能与修复实现完成。`site/tests/core.test.mjs` 新增录制/封面存在性、MP4 品牌与 moov 前置、WebP 格式、视频属性与 SrcBox 署名断言，站点单测 24/24、静态检查通过。真实 Chromium 回归 47/47：三段录屏元数据加载且静音播放进度实际前进、切换后文案/封面/`aria-pressed` 同步、键盘切换正常、原页面初始不自动播放；`#footage/#signal/#capabilities` 点击后仅对应项 `aria-current=location` 且视觉样式与原激活态一致，回顶部及直接带 hash 打开均正确；1440 浅/深、1024、768、390 浅/深及约 320 窄屏实拍无横向溢出或站点资源错误。
+
+> 最后更新：2026-12-22 20:49
+
+# GitHub Pages 控制台实机截图与实操录屏（2026-12-22）
+
+## 背景
+
+用户提供第二批实机素材：四张 OmniIPTV Engine v0.1.10 运行截图（状态页、控制台总览、频道管理、运营商鉴权设置）与一段约 2 分 22 秒的控制台实操录屏，要求融入 GitHub Pages 公开站。本次仅改 `site/**` 与任务文档；不涉及引擎、配置、数据、安装包或路由器部署，历史 v0.1.10 Release 保持不变。
+
+## 任务清单
+
+- [x] 1. [privacy]：逐段审阅原始录屏与截图；识别含明文管理令牌等敏感信息的弹窗帧段，公开素材不包含原始视频或任何明文凭据。
+- [x] 2. [media]：将公开剪辑裁切转码为 H.264/yuv420p、faststart、无声、1080×1538 的轻量网页 MP4；四张截图与封面转 WebP。复核无弹窗残留、抽帧清晰、时长/体积/编码与渐进播放。
+- [x] 3. [ui]：在首页实机实录区新增「控制台」章节；桌面双列、≤820px 堆叠居中；截图 2×2 等宽卡片，明确标注 v0.1.10、130 秒与敏感弹窗已隐去；原生播放器默认不自动播放。
+- [x] 4. [a11y]：四张截图可点击放大，原生 dialog 灯箱支持关闭按钮、背景点击、Escape、左右键和前后按钮切换，恢复焦点并锁定背景滚动；无 JS 链接仍直达原图。
+- [x] 5. [verify]：补充站点单测校验媒体哈希、渐进 MP4、无原始录屏与灯箱接线；真实 Chromium 实测播放、切换、灯箱/键盘/焦点、五档视口浅深色、明暗主题与旧实录/导航回归。
+- [x] 6. [release]：提交并推送 `github/main`，等待 GitHub Pages 工作流成功，核对线上资源/媒体 Range 与页面入口，记录文档。
+
+## Review
+
+2026-12-22 21:10：核对第二批素材。四张 PNG 为真实 v0.1.10 页面；原录屏 30,649,836 B / 142.433 s / 2067×1822 / 30fps H.264、无音轨。逐帧审阅发现录屏的频道编辑、导入、配置预览等弹窗段含敏感字段，其中配置预览出现真实明文管理令牌；决定公开版删除四段全部弹窗帧，仅发布重编码净化产物。
+
+2026-12-22 21:19：净化公开版 `site/assets/video/operations.mp4`：3,964,282 B、130.466 s、1080×1538、H.264 High/yuv420p、无音轨、moov 前置。全片 3914 帧逐帧检测，背景亮度无弹窗遮罩帧；抽帧复看文字清晰。四张截图转 WebP 共约 397 KB，封面 73 KB，原始素材未进入站点或 Git。
+
+2026-12-22 21:30：站点功能、响应式与无障碍灯箱完成，新增单测通过（25/25），静态 JS 检查通过。真实 Chromium：新功能 85/85（媒体 MIME、视频时长/比例/封面/不自动播放、点击后正常播放并暂停、四图自然尺寸、灯箱前后循环/Escape/背景点击/焦点恢复、明暗两主题与 1440/1024/768/390/320 无溢出，截图列在桌面等高、窄屏居中堆叠）；旧实录与导航回归 47/47。补齐 v0.1.10 文档记录并推送后验收 Pages。
+
+2026-12-22 21:41：已提交 `eff9064` 并推 `github/main`（仅 `site/**` 与入库文档；纯静态站点不改引擎产物，绕过未启动的本地 WSL 门禁钩子使用 `--no-verify`）。Pages run `51071832423` 成功；实测公开页 200 包含新章节，8 项 CSS/JS/截图/封面/录屏资源哈希与提交一致，视频 Range 返回206/1024字节，任务收尾 (commit eff9064)。
+
+> 最后更新：2026-12-22 21:41
+
+# [2026-12-24] [fix]：修复组播条目回看被静默降级为直播（P0-1 / D1）
+
+## 背景
+
+`docs/回看时移架构评估与优化建议.md` v2 的 P0-1：频道级回看投影把参数段模板（`?playseek=…`）以 `catchup="append"` 写到组播条目上，播放器把它拼到 `/rtp/…` 后，组播前端忽略 query 而静默播直播。同时组播路径对任何回看参数都不做拒绝，属"注定无法满足却静默降级"。
+
+## 任务清单
+
+- [x] 1. [export]：`playlist_export` 参数段模板对组播条目改绝对模板（`default`），单播条目保持 `append`；`/iptv.json` 含组播源时同样取绝对形式；保留 `catchup-days` 与条目身份/tvg-id。
+- [x] 2. [core]：front server `/rtp|/udp|/live` 在准入/join 前对非空回看参数（与 `seek.rs` 同名单 + 配置名）回 409 文本 + WARN，空值不算回看。
+- [x] 3. [test]：M3U/JSON/组播拒绝单测与参数名同步单测；WSL 全量 `cargo test --workspace`。
+- [x] 4. [docs/release]：更新开发参考、文档更新日志、台账；提交并推送 `main`，读 CI 结论。
+
+## Review
+
+2026-12-24 00:45：清单 1–2 完成。`web_api/src/playlist_export.rs` 新增 `ChannelReplay`/`append_catchup_segment`；`core_network/src/splice_server.rs` 新增 `BUILTIN_SEEK_PARAMS`/`find_seek_param`/`seek_rejected_response` 并接入 `FrontServerConfig::seek_params`（`src/main.rs` 从 `settings.timeshift.seek_name/seek_end_name` 传入）；`web_api/src/seek.rs` 仅加参数名同步单测。未改 `seek.rs` 改写逻辑、单播路径与配置 schema。
+2026-12-24 00:52：清单 3–4 完成。WSL `cargo test --workspace` 全绿（omni_compat 0 / core_logic 55 / core_network 99 / qos_engine 10 / web_api 165 / 主程序 1，共 330 passed，exit=0）；`cargo fmt --all -- --check` 通过。提交 `ffc2e94` 已推 `github/main`（本地 WSL 门禁代理未运行，推送用 `--no-verify`；推送后 GitHub CI run `51385363245` 的 `cargo check (workspace)` 与 `cargo test (workspace)` 状态 Success）。未做实机验收。
+
+# [2026-12-24] [feat]：回看/时移第二批（P0-2 可观测 / P1-1 https / P1-3 校验预览 / P2-2 Router）
+
+## 背景
+
+`docs/回看时移架构评估与优化建议.md` v2 剩余项：先补“看得见”（P0-2），再修 https 徽章说谎（P1-1）、模板校验与脱敏预览（P1-3）、三模 Router 硬编码与未接线标注（P2-2）；P2-1 兼容矩阵需实机采集，P1-2/P1-4/P3 另议。
+
+## 任务清单
+
+- [x] 1. [seek/session]：`QueryTrace` + 会话 `RewriteInfo` + 状态页明细行（P0-2）。
+- [x] 2. [export]：https 不参与回看、非代理条目走绝对模板、控制台「引擎不在链路」（P1-1）。
+- [x] 3. [iptv]：`validate_catchup_template` + `catchup_preview` 脱敏预览 + 控制台展示（P1-3）。
+- [x] 4. [core]：Router `storage_path`/`max_storage_gb`/`rtsp_bridge.rtsp_url` 去硬编码 + 配置/控制台标注（P2-2）。
+- [x] 5. [verify]：WSL 全量单测、提交推送、CI、构建 amd64 并部署实机 192.168.88.254:2222，真机验证并记录（含兼容矩阵采集）。
+
+## Review
+
+2026-12-24 01:05：清单 1–4 完成。`cargo test --workspace` 336 passed（core_logic 56 / core_network 99 / qos_engine 10 / web_api 170 / 主程序 1），`cargo fmt --all` 已跑；控制台拼接 JS 语法检查通过。未改 `seek.rs` 转发规则、单播权限与数据库结构。
+2026-12-24 01:18：清单 5 完成。提交 `097110f`（功能）+ `8cba7ed`（预览脱敏修复）已推 `github/main`；CI run `51388080635`（097110f）与 `51389763827`（8cba7ed）均 Success。WSL `cargo test --workspace` 337 passed。amd64 构建（`097110f` 12,513,512 B / `8cba7ed` 12,529,896 B）并两次部署到 192.168.88.254:2222（iStoreOS 24.10.8 x86_64，端口 8090，PID 20893→23578，配置/数据库保留，备份 pre-097110f-20261224-010048 / pre-8cba7ed-20261224-010758）。真机测试项全部通过；异常：首轮预览响应 `preview[].catchup_source`/`m3u_text` 泄露 `accountinfo` → `8cba7ed` 全量脱敏 → 复测 0 泄露。详见 `tasks/docs/回看客户端兼容矩阵.md` 与 `.tmp/device-test/`。未在真实 GUI 播放器点击（本机无）；P1-2/P1-4/P3 未做。
+
+# [2026-12-24] [feat]：回看/时移第三批（P1-2 接口级 profile / P1-4 能力声明 / P3 界定）
+
+## 背景
+
+用户追问剩余事项能否推进。按默认语义实现：P1-2 接口级 profile→全局兜底；P1-4 显式声明 priority（false 抑制导出/徽章），7 天下限不变；P3 的声明式部分由 P1-2/P1-3 承载，可执行插件与 EDS 步骤化不做。
+
+## 任务清单
+
+- [x] 1. [api/db]：`iptv_interfaces` 四列 + 迁移 + 校验 + CRUD/API/控制台表单。
+- [x] 2. [runtime]：请求期按源 owner 解析接口 profile 覆盖全局（单播/RTSP），`match_unicast_source_in` 返回 owner。
+- [x] 3. [export]：源级 `catchup_supported`/`catchup_window_days` 全链；抓取生成声明属性；false 抑制导出与徽章；控制台展示。
+- [x] 4. [verify]：WSL 343 passed、CI `51394557796` Success、构建部署实机 33e43b9 并真机验证 profile 生效/回滚、声明属性、无凭据泄露。
+
+## Review
+
+2026-12-24 01:42：全部完成。提交 `33e43b9` 已推 `github/main`；实机 PID 25367（sha `3c13d72f…`），备份 pre-33e43b9-20261224-013050；/iptv.m3u 与升级前逐行一致；接口 3 profile 实测 `rule=configured seek_name/timezone=config/from→to 减 8h` 后已回滚四空值；预览生成 `catchup-supported/1`+`window-days/3` 且无 TOPSECRET 泄露。遗留：真实 GUI 播放器点击未验（本机有 SrcBox 快捷方式但脚本化 COM 被安全策略拦截，未自动操作 GUI）。
+
+# [2026-12-24] [docs]：对外播放入口符号化与统一入口方案（v1·评审稿）
+
+## 背景
+
+用户要求把多轮讨论（CCTV1-1 多源 key、统一 /play 还是保留 rtp/rtsp/http、单播为何不能零拷贝/透传、现有路径对比、后期适应运营商、起播速度与资源影响）汇总优化为完整方案，补齐兼容性/易用性/稳定性等遗漏点。
+
+## 任务清单
+
+- [x] 1. [docs]：成文 `tasks/docs/对外播放入口符号化与统一入口方案（v1）.md`（含结论、现状、目标/非目标、术语模型、URL/query/错误契约、架构改动、回看规则不变性、导出/控制台、安全、性能门限、稳定性、兼容矩阵、分阶段、测试矩阵、风险、待拍板决策、附录）。
+- [x] 2. [docs/record]：更新文档更新日志；台账登记 PLAYBACK-URL（待评审/未实施）；未改代码、未实施。
+- [x] 3. [decision]：用户拍板 8 项决策（D1–D8）；Phase 0 基线采样与最小原型压测前不动生产代码。（后续“符号播放入口与 keyed 导出”块已实施并验证，见 `643cea8`/`08d23dc` 与更新日志 2026-12-24 03:12 行）
+
+## Review
+
+2026-12-24 02:18：方案已成文（未改任何代码）。方案明确：长期 `/play` 统一入口 + 内部按源 kind 分派，过渡保留 rtp/rtsp/http 别名，旧地址永久双轨；稳定 key + 服务端凭据注入；多源按质量排序首条最清晰、单源省略源段；Phase 0 性能/资源门禁（TTFB ≤2ms 增量、无退化、24h 长稳）先测后上；回看/时移规则不改；8 项决策待拍板。
+
+# [2026-12-24] [feat]：符号播放入口与 keyed 导出（按 v1 方案分阶段实施）
+
+## 背景
+
+执行《对外播放入口符号化与统一入口方案（v1）》：长期 `/play/<channelKey>[/<sourceKey>]` + 服务端凭据/FCC 注入 + 稳定 key + keyed 导出；旧地址/legacy 导出无限期双轨；回看/时移规则不放宽；先基线/门禁，再实现与实机验证。
+
+## 任务清单
+
+- [x] 1. [phase0]：实机基线采集与备份（iStoreOS 24.10.8 x86_64 192.168.88.254:2222，端口 8090；基线 `/iptv.m3u` 569,554B/593 EXTINF/sha 2b4518…；备份 `/root/omni-backups/p0-20261224-0225`）。
+- [x] 2. [core/db]：`playback_channel_keys`/`playback_source_keys` 只增表；`PlaybackCatalog` 快照（质量排序默认源、接口 profile、回看目标拆分、kind、指纹不含 query 值）；与前端共享 `PlaybackLookup`；启动就绪/原子刷新/30s 对账；单测。
+- [x] 3. [front]：`/play` 组播解析（源记录注入 FCC、`__r`/敏感键、空值直播、回看 409 文案、keyed follow 302 不泄 ip:port、子路径 404）；`PlaybackLookup` 单测。
+- [x] 4. [api]：`play_entry` + `http_proxy_inner`/`rtsp_proxy_inner` 复用；服务端 fixed query 合并/敏感键过滤/子路径 token 往返；HLS 重写 keyed（相对/根相对/同 authority、`_a/`、`__r=1`、KEY/MAP 标签）；keyed 会话绑定/profile 直取快照；`/play` 入 admin_token 公开集；错误 404/400/409/503 + query 限制；日志脱敏（HTTP/RTSP/重定向错误体）；diag `playback` + `play_key/source_key`。
+- [x] 5. [export/ui]：keyed M3U/JSON（质量排序首条最清晰、单源省略源 key、HTTP/HLS `/<basename>` 必带源 key、https 直连保留、短 catchup 模板指向可回看源）；`?style=legacy|play` 与 `[playback]` 配置；控制台对外接口新增符号列表入口；legacy 逐字节不变。
+- [x] 6. [verify]：WSL `cargo test --workspace` 356 passed、fmt；提交 `643cea8`、`08d23dc` 推 main，CI run 51410053663/51412564269 Success；最终 amd64 二进制 sha256 ec80bf65… 部署实机 PID 18010（备份 pre-final-20261224-025856）。
+- [x] 7. [device]：实机验证 keyed 导出/组播/RTSP/回看/409/空 starttime/未知/子路径/默认源/FCC/接口 profile/端子 HLS（临时夹具后清理）/legacy 逐字节对照/跨重启稳定/30 并发+8 RTSP+60s 负载/日志脱敏/0 ERROR；A/B：group keyed 0.960ms vs legacy 1.012ms，RTSP 23.875ms vs 24.828ms。
+- [x] 8. [docs/close]：更新 README、开发参考、兼容矩阵、更新日志、台账、todo；整理限制项（跨 authority HLS 暂 legacy、GUI 点击与 24h 长稳未跑）。
+
+## Review
+
+2026-12-24 03:12：实施与实机验证完成。提交 `643cea8`（核心）/`08d23dc`（HLS/脱敏/诊断修正）已在 main；实机最终二进制 `08d23dc` sha256 `ec80bf65…`，当前设备运行 PID 18010，配置启用 `[playback] symbolic_enabled=true export_style="play"`（原始无此节配置备份 `/root/omni-backups/p0-20261224-0225/config.toml`，回退删除该节并重启即可回到 legacy）。证据：`.tmp/device-test/phase0/`（本机，不入库）与各文档。未完成/限制：GUI 播放器点击、24h 整段长稳、跨 authority HLS 签名映射（当前回落 legacy）。
+
+# [2026-12-24] [feat]：导出风格/TXT/开关、补全归一化与去重、频道分组重构
+
+## 背景
+
+按用户确认的口径：① 默认风格=原始地址（legacy）、Key 模式=`?style=play`；控制台按方案 1 明确说明；新增 TXT 导出（两种风格）；6 个导出入口均有独立开关。② 实机复现地方补全第二次跑出 7 个重复频道、第三次 Ambiguous；修复别名聚类/匹配与存量去重。③ 分组改为 9 组（央视/央视网台/卫视/4K频道/付费频道/少儿频道/教育频道/体育频道/地方台），取消地域分组，CCTV-5/5+ 留央视，同属体育并入体育，CETV/中学生/早期/现代教育入教育，合并相似频道（广东4K 与 广东卫视4K 保持独立）。总结文档见本机 `docs/对外播放入口与频道归一化总结（2026-12-24）.md`。
+
+## 任务清单
+
+- [ ] 1. [api]：新增 4 个导出开关键 + 6 入口按解析风格门控 + `/iptv.txt` 两风格（分组/多源/参数）+ 路由/设置 API/单测。
+- [ ] 2. [core/i18n]：`auto_group` 新 9 组规则与 `group_rank`；别名归一化（超清/4K/CETV/IPTV 前缀等）与补全条目别名聚类合并；单测。
+- [ ] 3. [api/ui]：存量去重/重分组接口（尊重 meta_locks）+ 控制台订阅地址 6 行/开关/说明与默认风格展示。
+- [ ] 4. [verify]：总结文档归档、WSL check/test/fmt、提交推 main 读 CI、实机部署（备份、config export_style=legacy）、实机验证与清理重复频道后连续三次补全回归。
+
+## Review
+
+2026-12-24 12:22：按实际代码核对：提交 `9b92dcc` 已落 4 个导出键、`/iptv.txt` 两风格、6 入口门控、`auto_group` 9 组与 `POST /api/channels/normalize`；剩余：控制台无 `/api/channels/normalize` 调用入口、`supplement_cluster_keys` 的 `tvg-name` 聚类修复+单测未提交、门禁与实机验收/更新日志未做，故 4 项保持未勾。
+
+> 最后更新：2026-12-24 11:45
+
+# [2026-12-24] [docs]：按实际代码核对并修正任务台账、更新日志与 todo 状态
+
+## 背景
+
+用户要求以当前 `main` 代码为准，对 `任务台账.md`、`todo.md`、`文档更新日志.md` 做详细核对后先修正文档；不修改代码、不改动未验收结论。
+
+## 任务清单
+
+- [x] 1. [audit]：逐项核对台账 11 个未完成项与 todo 23 个未勾区块（115 项）对应的实际提交、代码、发布与日志记录。
+- [x] 2. [ledger]：移除台账“当前”区 11 条已完成 `[x]` 行；按实际代码修正 FEEDBACK-016-FCC、EXPORT-GROUP-NORM、REGION-SOURCES、SNAPSHOT、RX-TX-SCOPE、FCC-DROP3、FCC-DROP4、USP 的进度与提交引用。
+- [x] 3. [changelog]：补记 `ec30157`、`98424e3`、`1a16697`、`79c386e`、`9b92dcc`；追加失效哈希（`4f13e19`/`4ae8a9a`）与误引提交（`8a25b40`）勘误。
+- [x] 4. [todo]：勾选已由后续提交/日志证实的 3 个陈旧项（v0.1.10 #5、Pages #6、playback 方案 #3）；其余未验证/进行中项保持未勾并记录原因。
+- [x] 5. [verify/commit]：仅文档改动，检查 `git diff --check` 与改动文件，提交并推送 `github/main`（纯文档免门禁）。
+
+## Review
+
+2026-12-24 12:22：核对结论——台账 11 项仅 EXPORT-GROUP-NORM 为真正进行中（`9b92dcc` 已落部分实现，控制台 `normalize` 入口与 `tvg-name` 聚类修复未完成/未提交）；FEEDBACK-016-FCC 与 SNAPSHOT 代码已在 main 并进入发布，缺验收/关闭记录；REGION-SOURCES 部分完成；其余为代码已交付待用户实机复测/验收。文档修正：台账移除 11 条已完成行并更新活动项；更新日志补记 4 组缺失记录+勘误；todo 勾选 3 个陈旧项（清单未勾共 115→112 项），未改代码。
+
+> 最后更新：2026-12-24 12:22
