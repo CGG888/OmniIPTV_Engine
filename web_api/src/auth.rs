@@ -310,8 +310,44 @@ fn build_authinfo(password: &str, token: &str, account: &str, mac: &str) -> Stri
     ))
 }
 
-/// Run the whole handshake and return the channel inventory page.
-pub async fn fetch_channel_page(cfg: &EdsAuthConfig) -> Result<EdsChannelPage, String> {
+/// Authenticated operator EPG session: EDS redirect resolved to the EPG node
+/// origin, OAuth token exchanged, and the portal cookie header retained for
+/// follow-up requests (`getchannellistHWCTC.jsp`, `_ajax_getPlaybillList.jsp`).
+pub struct OperatorSession {
+    pub base_url: String,
+    client: reqwest::Client,
+    cookie: Option<HeaderValue>,
+    pub notes: Vec<String>,
+}
+
+impl OperatorSession {
+    fn request(&self, method: reqwest::Method, url: &str) -> reqwest::RequestBuilder {
+        let mut req = self.client.request(method, url);
+        if let Some(cookie) = &self.cookie {
+            req = req.header(COOKIE, cookie.clone());
+        }
+        req
+    }
+
+    pub async fn get(&self, url: &str) -> Result<reqwest::Response, String> {
+        self.request(reqwest::Method::GET, url)
+            .send()
+            .await
+            .map_err(|e| format!("请求 {} 失败：{}", url, describe_http_error(&e)))
+    }
+
+    pub async fn post(&self, url: &str) -> Result<reqwest::Response, String> {
+        self.request(reqwest::Method::POST, url)
+            .send()
+            .await
+            .map_err(|e| format!("请求 {} 失败：{}", url, describe_http_error(&e)))
+    }
+}
+
+/// Run EDS redirect + OAuth token exchange and return a reusable session.
+/// Reused by channel capture and operator EPG playbill pulls so both share the
+/// exact same authentication chain.
+pub(crate) async fn open_operator_session(cfg: &EdsAuthConfig) -> Result<OperatorSession, String> {
     if cfg.account.trim().is_empty() {
         return Err("IPTV 账号未填写".into());
     }
@@ -435,16 +471,21 @@ pub async fn fetch_channel_page(cfg: &EdsAuthConfig) -> Result<EdsChannelPage, S
         format!("token 交换成功（{}）", account_name)
     });
 
+    Ok(OperatorSession {
+        base_url,
+        client,
+        cookie: jar.header(),
+        notes,
+    })
+}
+
+/// Run the whole handshake and return the channel inventory page.
+pub async fn fetch_channel_page(cfg: &EdsAuthConfig) -> Result<EdsChannelPage, String> {
+    let session = open_operator_session(cfg).await?;
+    let mut notes = session.notes.clone();
     // 4. Channel inventory page.
-    let page_url = format!("{}/EPG/jsp/getchannellistHWCTC.jsp", base_url);
-    let mut request = client.post(&page_url);
-    if let Some(cookie) = jar.header() {
-        request = request.header(COOKIE, cookie);
-    }
-    let response = request
-        .send()
-        .await
-        .map_err(|e| format!("请求频道列表页失败：{}", describe_http_error(&e)))?;
+    let page_url = format!("{}/EPG/jsp/getchannellistHWCTC.jsp", session.base_url);
+    let response = session.post(&page_url).await?;
     let status = response.status();
     let content_type = response
         .headers()
@@ -470,7 +511,7 @@ pub async fn fetch_channel_page(cfg: &EdsAuthConfig) -> Result<EdsChannelPage, S
         body: body.to_vec(),
         content_type,
         final_url: page_url,
-        base_url,
+        base_url: session.base_url,
         notes,
     })
 }

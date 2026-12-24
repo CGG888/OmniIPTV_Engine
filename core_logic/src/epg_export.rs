@@ -91,8 +91,8 @@ pub async fn collect_export(
     }
 
     // Programme rows in the date window that belong to an owned key.
-    let rows: Vec<(String, String, i64, i64, Option<String>)> = sqlx::query_as(
-        "SELECT channel_id, program_name, start_time, end_time, description
+    let rows: Vec<(String, String, String, i64, i64, Option<String>)> = sqlx::query_as(
+        "SELECT channel_id, provider, program_name, start_time, end_time, description
          FROM epg_cache
          WHERE date >= ?1 AND date <= ?2
            AND (length(trim(channel_id)) > 0)
@@ -104,27 +104,46 @@ pub async fn collect_export(
     .await
     .map_err(|e| format!("load export programmes: {}", e))?;
 
-    let mut programmes: Vec<ExportProgramme> = Vec::new();
-    // Same channel + identical time slot cached by several providers (epg_cache
-    // is unique per (channel_id, provider, start_time)) must only be exported
-    // once — keep the first row of each slot.
-    let mut seen_slots: std::collections::HashSet<(String, i64, i64)> =
-        std::collections::HashSet::new();
-    for (ch_key, title, start, end, desc) in rows {
+    let priorities = crate::epg_store::provider_priorities(db)
+        .await
+        .unwrap_or_default();
+    // Group rows by export channel id, then overlay providers by priority:
+    // operator EPG wins, third-party rows fill uncovered periods. The same
+    // channel may be reached through several owned keys / aliases.
+    let mut by_channel: std::collections::HashMap<String, Vec<crate::epg_store::EpgCacheRow>> =
+        std::collections::HashMap::new();
+    for (ch_key, provider, program_name, start_time, end_time, description) in rows {
         if let Some(ch) = key_to_ch.get(&ch_key) {
-            let slot = (ch.clone(), start, end);
-            if !seen_slots.insert(slot) {
-                continue;
-            }
+            by_channel
+                .entry(ch.clone())
+                .or_default()
+                .push(crate::epg_store::EpgCacheRow {
+                    channel_id: ch.clone(),
+                    provider,
+                    program_name,
+                    start_time,
+                    end_time,
+                    description,
+                });
+        }
+    }
+    let mut programmes: Vec<ExportProgramme> = Vec::new();
+    for (ch, rows) in by_channel {
+        for r in crate::epg_store::overlay_programs(rows, &priorities) {
             programmes.push(ExportProgramme {
                 channel_id: ch.clone(),
-                title,
-                description: desc,
-                start_epoch: start,
-                end_epoch: end,
+                title: r.program_name,
+                description: r.description,
+                start_epoch: r.start_time,
+                end_epoch: r.end_time,
             });
         }
     }
+    programmes.sort_by(|a, b| {
+        a.start_epoch
+            .cmp(&b.start_epoch)
+            .then_with(|| a.channel_id.cmp(&b.channel_id))
+    });
     Ok((channels, programmes))
 }
 

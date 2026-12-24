@@ -124,6 +124,7 @@ pub fn create_router(state: Arc<AppState>) -> Router {
             get(epg_admin::epg_channel_programs),
         )
         .route("/epg/coverage", get(epg_admin::epg_coverage))
+        .route("/epg/overview", get(epg_admin::epg_overview))
         // Top-of-page summary (channels/logos/date window; gated)
         .route("/epg/summary", get(epg_admin::epg_summary))
         .route("/epg/debug/match", get(epg_admin::epg_debug_match))

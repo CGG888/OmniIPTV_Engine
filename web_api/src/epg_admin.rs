@@ -11,7 +11,7 @@ use axum::response::IntoResponse;
 use axum::Json;
 use serde::Serialize;
 use serde_json::{json, Value};
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
 
 use omni_core_logic::epg_store::{self, EpgProvider, EpgProviderInput};
@@ -48,9 +48,57 @@ pub async fn admin_status(State(state): State<Arc<AppState>>) -> impl IntoRespon
                 Ok(rows) => rows.into_iter().collect(),
                 Err(_) => std::collections::HashMap::new(),
             };
+            // Actual cache coverage per provider, plus linked operator
+            // interface metadata, so the redesigned EPG page can show which
+            // source contributes what (operator primary / third-party fill).
+            struct PStats {
+                programs: i64,
+                channels: i64,
+                min_date: Option<String>,
+                max_date: Option<String>,
+            }
+            let mut pstats: HashMap<String, PStats> = HashMap::new();
+            if let Ok(rows) =
+                sqlx::query_as::<_, (String, i64, i64, Option<String>, Option<String>)>(
+                    "SELECT provider, COUNT(*), COUNT(DISTINCT channel_id), MIN(date), MAX(date)
+                 FROM epg_cache GROUP BY provider",
+                )
+                .fetch_all(&state.db)
+                .await
+            {
+                for (p, programs, channels, min_date, max_date) in rows {
+                    pstats.insert(
+                        p,
+                        PStats {
+                            programs,
+                            channels,
+                            min_date,
+                            max_date,
+                        },
+                    );
+                }
+            }
+            let iface_rows: Vec<(i64, String, Option<i64>, Option<i64>, bool)> = sqlx::query_as(
+                "SELECT id, name, last_fetch_at_ms, last_success_at_ms, enabled
+                 FROM iptv_interfaces WHERE role = 'official' ORDER BY id",
+            )
+            .fetch_all(&state.db)
+            .await
+            .unwrap_or_default();
+            let iface_map: HashMap<i64, (String, Option<i64>, Option<i64>, bool)> = iface_rows
+                .into_iter()
+                .map(|(id, name, last, ok, en)| (id, (name, last, ok, en)))
+                .collect();
             let provs: Vec<Value> = providers
                 .into_iter()
                 .map(|p| {
+                    let st = pstats.get(&p.name);
+                    let linked_id = p
+                        .url
+                        .trim()
+                        .strip_prefix("interface:")
+                        .and_then(|v| v.parse::<i64>().ok());
+                    let linked = linked_id.and_then(|id| iface_map.get(&id));
                     json!({
                         "id": p.id,
                         "name": p.name,
@@ -61,6 +109,15 @@ pub async fn admin_status(State(state): State<Arc<AppState>>) -> impl IntoRespon
                         "timezone": p.timezone,
                         "updated_at": p.updated_at,
                         "cooldown_until_ms": cooldown.get(&p.id).copied().unwrap_or(0),
+                        "programs": st.map(|x| x.programs).unwrap_or(0),
+                        "channels": st.map(|x| x.channels).unwrap_or(0),
+                        "min_date": st.and_then(|x| x.min_date.clone()),
+                        "max_date": st.and_then(|x| x.max_date.clone()),
+                        "interface_id": linked_id,
+                        "interface_name": linked.map(|x| x.0.clone()),
+                        "interface_last_fetch_at_ms": linked.and_then(|x| x.1),
+                        "interface_last_success_at_ms": linked.and_then(|x| x.2),
+                        "interface_enabled": linked.map(|x| x.3),
                     })
                 })
                 .collect();
@@ -621,6 +678,260 @@ pub async fn logos_refetch(
         .unwrap_or(false);
     let started = logo_download::request_refetch(state, refresh_all);
     ApiResponse::success(json!({ "started": started, "refresh_all": refresh_all })).into_response()
+}
+
+/// GET /api/epg/overview - redesigned EPG dashboard data:
+/// * actual owned-channel coverage (not just `epg_channel_id` non-empty);
+/// * per-day operator vs third-party coverage and program counts (priority
+///   order is defined by provider priority; operator defaults to -100);
+/// * per-group real coverage (today covered / now playing);
+/// * sync linkage between official IPTV interfaces and their operator EPG
+///   provider (source fetch -> operator EPG trigger).
+pub async fn epg_overview(State(state): State<Arc<AppState>>) -> impl IntoResponse {
+    if !state.epg_enabled() {
+        return disabled::<Value>().into_response();
+    }
+    let channels: Vec<(i64, String, Option<String>, Option<String>)> = match sqlx::query_as(
+        "SELECT number, name, group_name, epg_channel_id FROM logical_channels ORDER BY number",
+    )
+    .fetch_all(&state.db)
+    .await
+    {
+        Ok(rows) => rows,
+        Err(e) => return ApiResponse::<Value>::error(e.to_string()).into_response(),
+    };
+    let providers = epg_store::list(&state.db).await.unwrap_or_default();
+    let kind_by_provider: HashMap<String, String> = providers
+        .iter()
+        .map(|p| (p.name.clone(), p.kind.clone()))
+        .collect();
+    let priority_by_provider: HashMap<String, i64> = providers
+        .iter()
+        .map(|p| (p.name.clone(), p.priority))
+        .collect();
+
+    // key -> channel number (own epg id + every alias).
+    let mut key_owner: HashMap<String, i64> = HashMap::new();
+    let mut group_by_number: HashMap<i64, String> = HashMap::new();
+    for (number, _name, group, tvg) in &channels {
+        group_by_number.insert(
+            *number,
+            group
+                .clone()
+                .filter(|g| !g.trim().is_empty())
+                .unwrap_or_else(|| "未分组".to_string()),
+        );
+        if let Some(t) = tvg.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            key_owner.entry(t.to_string()).or_insert(*number);
+        }
+    }
+    if let Ok(aliases) =
+        sqlx::query_as::<_, (i64, String)>("SELECT channel_pk, epg_key FROM epg_aliases")
+            .fetch_all(&state.db)
+            .await
+    {
+        for (pk, key) in aliases {
+            let key = key.trim();
+            if !key.is_empty() && group_by_number.contains_key(&pk) {
+                key_owner.entry(key.to_string()).or_insert(pk);
+            }
+        }
+    }
+
+    #[derive(Default)]
+    struct DayAgg {
+        op_channels: HashSet<i64>,
+        third_channels: HashSet<i64>,
+        op_programs: i64,
+        third_programs: i64,
+    }
+    let mut days_map: BTreeMap<String, DayAgg> = BTreeMap::new();
+    if let Ok(rows) = sqlx::query_as::<_, (String, String, String, i64)>(
+        "SELECT provider, date, channel_id, COUNT(*) FROM epg_cache
+         GROUP BY provider, date, channel_id",
+    )
+    .fetch_all(&state.db)
+    .await
+    {
+        for (provider, date, cache_key, n) in rows {
+            let Some(ch) = key_owner.get(cache_key.trim()).copied() else {
+                continue;
+            };
+            let is_op = kind_by_provider
+                .get(&provider)
+                .map(|k| k == "operator")
+                .unwrap_or(false);
+            let agg = days_map.entry(date).or_default();
+            if is_op {
+                agg.op_channels.insert(ch);
+                agg.op_programs += n;
+            } else {
+                agg.third_channels.insert(ch);
+                agg.third_programs += n;
+            }
+        }
+    }
+
+    // Now-playing channels (any provider, priority overlay not needed for the
+    // count of channels with at least one active programme).
+    let now_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0);
+    let now_s = now_ms / 1000;
+    let mut active: HashSet<i64> = HashSet::new();
+    if let Ok(rows) = sqlx::query_as::<_, (String, String)>(
+        "SELECT DISTINCT provider, channel_id FROM epg_cache
+         WHERE start_time <= ?1 AND end_time > ?1",
+    )
+    .bind(now_s)
+    .fetch_all(&state.db)
+    .await
+    {
+        for (_provider, cache_key) in rows {
+            if let Some(ch) = key_owner.get(cache_key.trim()).copied() {
+                active.insert(ch);
+            }
+        }
+    }
+
+    let today = omni_core_logic::epg_store::local_date(8 * 3600);
+    let tomorrow = omni_core_logic::epg_export::shift_date(&today, 1);
+    let today_agg = days_map.get(&today);
+    let union_today: HashSet<i64> = today_agg
+        .map(|a| a.op_channels.union(&a.third_channels).copied().collect())
+        .unwrap_or_default();
+    let union_tomorrow: HashSet<i64> = days_map
+        .get(&tomorrow)
+        .map(|a| a.op_channels.union(&a.third_channels).copied().collect())
+        .unwrap_or_default();
+    let op_today = today_agg.map(|a| a.op_channels.clone()).unwrap_or_default();
+    let third_fill_today: HashSet<i64> = today_agg
+        .map(|a| {
+            a.third_channels
+                .difference(&a.op_channels)
+                .copied()
+                .collect()
+        })
+        .unwrap_or_default();
+
+    // Per-group real coverage for today.
+    let mut group_total: HashMap<String, i64> = HashMap::new();
+    let mut group_op: HashMap<String, i64> = HashMap::new();
+    let mut group_third: HashMap<String, i64> = HashMap::new();
+    let mut group_covered: HashMap<String, i64> = HashMap::new();
+    let mut group_current: HashMap<String, i64> = HashMap::new();
+    for (number, _name, _group, _tvg) in &channels {
+        let g = group_by_number
+            .get(number)
+            .cloned()
+            .unwrap_or_else(|| "未分组".to_string());
+        *group_total.entry(g.clone()).or_insert(0) += 1;
+        if op_today.contains(number) {
+            *group_op.entry(g.clone()).or_insert(0) += 1;
+        } else if third_fill_today.contains(number) {
+            *group_third.entry(g.clone()).or_insert(0) += 1;
+        }
+        if union_today.contains(number) {
+            *group_covered.entry(g.clone()).or_insert(0) += 1;
+        }
+        if active.contains(number) {
+            *group_current.entry(g.clone()).or_insert(0) += 1;
+        }
+    }
+    let mut groups: Vec<Value> = group_total
+        .keys()
+        .map(|g| {
+            let total = group_total.get(g).copied().unwrap_or(0);
+            let covered = group_covered.get(g).copied().unwrap_or(0);
+            json!({
+                "group": g,
+                "total": total,
+                "covered": covered,
+                "current": group_current.get(g).copied().unwrap_or(0),
+                "missing": total - covered,
+                "operator_covered": group_op.get(g).copied().unwrap_or(0),
+                "thirdparty_only": group_third.get(g).copied().unwrap_or(0),
+            })
+        })
+        .collect();
+    groups.sort_by(|a, b| {
+        a["group"]
+            .as_str()
+            .unwrap_or("")
+            .cmp(b["group"].as_str().unwrap_or(""))
+    });
+
+    // Daily coverage matrix.
+    let mut days: Vec<Value> = Vec::new();
+    for (date, a) in &days_map {
+        let total: HashSet<i64> = a.op_channels.union(&a.third_channels).copied().collect();
+        days.push(json!({
+            "date": date,
+            "today": date == &today,
+            "operator_channels": a.op_channels.len(),
+            "thirdparty_channels": a.third_channels.len(),
+            "total_channels": total.len(),
+            "operator_programs": a.op_programs,
+            "thirdparty_programs": a.third_programs,
+        }));
+    }
+
+    // Source/EPG sync linkage.
+    let ifaces: Vec<(i64, String, bool, Option<i64>, Option<i64>)> = sqlx::query_as(
+        "SELECT id, name, enabled, last_fetch_at_ms, last_success_at_ms
+         FROM iptv_interfaces WHERE role = 'official' ORDER BY id",
+    )
+    .fetch_all(&state.db)
+    .await
+    .unwrap_or_default();
+    let sync: Vec<Value> = ifaces
+        .into_iter()
+        .map(|(id, name, enabled, last_fetch, last_success)| {
+            let op = providers
+                .iter()
+                .find(|p| p.kind == "operator" && p.url == format!("interface:{}", id));
+            json!({
+                "interface_id": id,
+                "interface_name": name,
+                "interface_enabled": enabled,
+                "interface_last_fetch_at_ms": last_fetch,
+                "interface_last_success_at_ms": last_success,
+                "operator_provider_id": op.map(|p| p.id),
+                "operator_provider_name": op.map(|p| p.name.clone()),
+                "operator_enabled": op.map(|p| p.enabled),
+                "operator_priority": op.map(|p| p.priority),
+            })
+        })
+        .collect();
+
+    let active_op = active.intersection(&op_today).count();
+    let active_third_fill = active
+        .iter()
+        .filter(|ch| !op_today.contains(*ch) && third_fill_today.contains(*ch))
+        .count();
+
+    ApiResponse::success(json!({
+        "today": today,
+        "tomorrow": tomorrow,
+        "now_ms": now_ms,
+        "summary": {
+            "total_channels": channels.len(),
+            "covered_today": union_today.len(),
+            "missing_today": channels.len().saturating_sub(union_today.len()),
+            "operator_today": op_today.len(),
+            "thirdparty_fill_today": third_fill_today.len(),
+            "covered_tomorrow": union_tomorrow.len(),
+            "current_program": active.len(),
+            "current_operator": active_op,
+            "current_thirdparty_fill": active_third_fill,
+        },
+        "days": days,
+        "groups": groups,
+        "sync": sync,
+        "provider_priorities": priority_by_provider,
+    }))
+    .into_response()
 }
 
 /// GET /api/epg/coverage - per-group EPG/logo coverage (channels that carry a

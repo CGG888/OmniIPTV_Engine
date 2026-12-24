@@ -176,54 +176,143 @@ function epgLogoBindPager() {
   epgLogosRender();
 }
 
-// ---- P0 top stats (from /api/epg/summary) ----
-// ---- top stats (from /api/epg/summary) ----
-// The EPG tab shows channel coverage and the data window; the 台标 tab shows
-// the logo registry card. Both are filled from one request.
+// ---- top stats + redesigned overview (operator first, third-party fill) ----
 function epgStatsLoad() {
-  var box = document.getElementById("epgStats");
+  // Logos tab stats only; the EPG tab now uses /api/epg/overview below.
   var logoBox = document.getElementById("epgLogoStats");
-  if (!box && !logoBox) return;
-  if (box) box.innerHTML = '<p class="note">加载中…</p>';
-  if (logoBox) logoBox.innerHTML = '<p class="note">加载中…</p>';
+  if (!logoBox) return;
+  logoBox.innerHTML = '<p class="note">加载中…</p>';
   epgGet("/api/epg/summary").then(function (j) {
-    if (!j || j.success !== true) {
-      if (box) box.innerHTML = "";
-      if (logoBox) logoBox.innerHTML = "";
-      return;
-    }
-    var d = j.data || {};
-    var ch = d.channels || {}, lg = d.logos || {}, ew = d.epg || {};
-    var noWin = !(ew.min_date && ew.max_date);
-    var winMain = noWin ? "—" : (ew.min_date + " ~ " + ew.max_date);
-    var winSub = noWin
-      ? "暂无可统计的节目数据"
-      : "前 " + (ew.days_before || 0) + " 天 / 后 " + (ew.days_after || 0) + " 天 · 覆盖 " + (ew.distinct_days || 0) + " 天";
-    function card(title, main, sub, mainSize) {
-      var fs = mainSize || 24;
-      return '<div class="epg-card">' +
-        '<div class="epg-card-t">' + title + "</div>" +
-        '<div class="epg-card-v" style="font-size:' + fs + 'px">' + main + "</div>" +
-        '<div class="epg-card-s">' + sub + "</div></div>";
-    }
-    var card1 = card("EPG 频道",
-      '<span style="color:var(--ok)">' + (ch.with_epg || 0) + "</span>" +
-      ' <span style="color:var(--ink-3);font-size:14px">/ 共 ' + (ch.total || 0) + "</span>",
-      '<span class="badge b-gray">无EPG ' + (ch.no_epg || 0) + "</span>");
-    var card2 = card("台标（本地）",
-      '<span style="color:var(--ok)">' + (lg.ok || 0) + "</span>" +
-      ' <span style="color:var(--ink-3);font-size:14px">/ 有URL ' + (lg.url_total || 0) + "</span>",
-      '<span class="badge b-amber">待处理 ' + (lg.pending || 0) + "</span> " +
-      '<span class="badge b-gray">无URL ' + (lg.no_url || 0) + "</span>");
-    var card3 = card("EPG 数据窗口", epgEsc(winMain), epgEsc(winSub), noWin ? 22 : 15);
-    if (box) box.innerHTML = '<div class="epg-cards">' + card1 + card3 + "</div>";
-    if (logoBox) logoBox.innerHTML = '<div class="epg-cards">' + card2 + "</div>";
-  }).catch(function () {
-    if (box) box.innerHTML = "";
-    if (logoBox) logoBox.innerHTML = "";
-  });
+    if (!j || j.success !== true) { logoBox.innerHTML = ""; return; }
+    var d = j.data || {}, lg = d.logos || {};
+    var card = '<div class="epg-card"><div class="epg-card-t">台标（本地）</div>' +
+      '<div class="epg-card-v" style="font-size:24px"><span style="color:var(--ok)">' + (lg.ok || 0) + '</span>' +
+      ' <span style="color:var(--ink-3);font-size:14px">/ 有URL ' + (lg.url_total || 0) + '</span></div>' +
+      '<div class="epg-card-s"><span class="badge b-amber">待处理 ' + (lg.pending || 0) + '</span> ' +
+      '<span class="badge b-gray">无URL ' + (lg.no_url || 0) + '</span></div></div>';
+    logoBox.innerHTML = '<div class="epg-cards">' + card + '</div>';
+  }).catch(function () { logoBox.innerHTML = ""; });
 }
 
+function epgFmtMs(ms) {
+  if (!ms) return "—";
+  try { return new Date(ms).toLocaleString(); } catch (e) { return String(ms); }
+}
+function epgOverviewLoad() {
+  var stats = document.getElementById("epgStats");
+  if (!stats) return;
+  epgGet("/api/epg/overview").then(function (j) {
+    if (!j || j.success !== true) {
+      var msg = (j && j.error) || "读取概览失败";
+      ["epgStats", "epgFlow", "epgDaily", "epgCov"].forEach(function (id) {
+        var el = document.getElementById(id);
+        if (el) el.innerHTML = '<p class="note">' + epgEsc(msg) + '</p>';
+      });
+      return;
+    }
+    var d = j.data || {}, su = d.summary || {}, days = d.days || [];
+    var cards = [];
+    function card(title, main, sub) {
+      cards.push('<div class="epg-card"><div class="epg-card-t">' + title + '</div>' +
+        '<div class="epg-card-v">' + main + '</div>' +
+        '<div class="epg-card-s">' + sub + '</div></div>');
+    }
+    card("今日实际覆盖", '<span style="color:var(--ok)">' + (su.covered_today || 0) + '</span>' +
+      ' <span style="color:var(--ink-3);font-size:14px">/ 共 ' + (su.total_channels || 0) + '</span>',
+      '运营商 <b>' + (su.operator_today || 0) + '</b> · 第三方补缺 <b>' + (su.thirdparty_fill_today || 0) +
+      '</b> · 缺失 <b>' + (su.missing_today || 0) + '</b>');
+    card("当前正在播", '<span style="color:var(--ok)">' + (su.current_program || 0) + '</span>' +
+      ' <span style="color:var(--ink-3);font-size:14px">/ ' + (su.total_channels || 0) + '</span>',
+      '运营商 <b>' + (su.current_operator || 0) + '</b> · 第三方补缺 <b>' + (su.current_thirdparty_fill || 0) + '</b>');
+    card("明日覆盖", '<span style="color:var(--ink)">' + (su.covered_tomorrow || 0) + '</span>' +
+      ' <span style="color:var(--ink-3);font-size:14px">/ ' + (su.total_channels || 0) + '</span>',
+      d.tomorrow ? epgEsc(d.tomorrow) + ' 有节目的频道' : "-");
+    var win = days.length ? (days[0].date + " ~ " + days[days.length - 1].date) : "—";
+    card("EPG 数据窗口", epgEsc(win), days.length ? ("覆盖 " + days.length + " 个日历日 · 今日 " + epgEsc(d.today || "")) : "暂无节目数据");
+    stats.innerHTML = '<div class="epg-cards">' + cards.join("") + '</div>' +
+      '<p class="note" style="margin-top:8px">读取策略：<b>运营商 EPG 优先</b>（默认优先级 -100，随官方源抓取联动）→ 第三方 XMLTV/DIYP 补齐运营商未覆盖的频道/时段；同一频道同时存在时运营商节目为准。</p>';
+
+    // Sync / priority flow panel.
+    var flow = document.getElementById("epgFlow");
+    if (flow) {
+      var sync = d.sync || [];
+      var hh = ['<div class="row" style="gap:8px;flex-wrap:wrap;padding-bottom:10px">' +
+        '<span class="badge b-green">1 官方源抓取</span> <span style="color:var(--ink-3)">→</span> ' +
+        '<span class="badge b-green">2 运营商 EPG（优先 -100）</span> <span style="color:var(--ink-3)">→</span> ' +
+        '<span class="badge b-gray">3 第三方 XMLTV 补缺</span></div>'];
+      if (!sync.length) {
+        hh.push('<p class="note">尚未配置官方 IPTV 接口；第三方 XMLTV provider 仍可独立抓取。</p>');
+      } else {
+        hh.push('<table class="tbl epg-sync-table"><thead><tr><th>官方接口</th><th>上次抓取</th><th>上次成功应用</th><th>运营商 EPG Provider</th><th>联动状态</th></tr></thead><tbody>');
+        sync.forEach(function (r) {
+          var linked = r.operator_provider_id
+            ? '<span class="badge ' + (r.operator_enabled ? "b-green" : "b-gray") + '">' +
+              (r.operator_enabled ? "随源联动" : "已停用") + '</span>'
+            : '<span class="badge b-amber">待创建</span>';
+          hh.push("<tr><td>" + epgEsc(r.interface_name || ("#" + r.interface_id)) +
+            (r.interface_enabled ? '' : ' <span class="badge b-gray">接口停用</span>') + "</td><td>" +
+            epgEsc(epgFmtMs(r.interface_last_fetch_at_ms)) + "</td><td>" +
+            epgEsc(epgFmtMs(r.interface_last_success_at_ms)) + "</td><td>" +
+            (r.operator_provider_id ? ("#" + r.operator_provider_id + " " + epgEsc(r.operator_provider_name || "")) : "—") +
+            "</td><td>" + linked + "</td></tr>");
+        });
+        hh.push("</tbody></table>");
+        hh.push('<p class="note" style="margin-top:8px">官方源「抓取并应用」成功后自动排队抓取运营商 EPG；EPG 每日定时轮次也按优先级顺序先抓运营商、再用第三方源补缺失。</p>');
+      }
+      flow.innerHTML = hh.join("");
+    }
+
+    // Daily coverage table.
+    var daily = document.getElementById("epgDaily");
+    if (daily) {
+      if (!days.length) { daily.innerHTML = '<p class="note">暂无节目数据。</p>'; }
+      else {
+        var dh = ['<table class="tbl"><thead><tr><th>日期</th><th>运营商覆盖</th><th>第三方覆盖</th><th>有效覆盖</th><th>运营商节目</th><th>第三方节目</th><th>状态</th></tr></thead><tbody>'];
+        days.slice().reverse().forEach(function (x) {
+          var eff = x.total_channels || 0;
+          var total = su.total_channels || 0;
+          var pct = total ? Math.round(eff * 100 / total) : 0;
+          dh.push('<tr' + (x.today ? ' style="background:var(--bg-sunken)"' : '') + '><td>' + epgEsc(x.date) +
+            (x.today ? ' <span class="badge b-green">今日</span>' : '') + '</td><td>' + (x.operator_channels || 0) +
+            '</td><td>' + (x.thirdparty_channels || 0) + '</td><td><b>' + eff + '</b> / ' + total +
+            ' <span class="note">(' + pct + '%)</span></td><td>' + (x.operator_programs || 0) +
+            '</td><td>' + (x.thirdparty_programs || 0) + '</td><td>' +
+            (x.today ? '<span class="badge b-green">实时</span>' : (eff >= total ? '<span class="badge b-green">完整</span>' : '<span class="badge b-gray">部分</span>')) +
+            '</td></tr>');
+        });
+        dh.push("</tbody></table>");
+        dh.push('<p class="note" style="margin-top:8px">覆盖按本机逻辑频道统计（已应用优先级叠加前的来源明细列）；「有效覆盖」为运营商 ∪ 第三方去重后的频道数。</p>');
+        daily.innerHTML = dh.join("");
+      }
+    }
+
+    // Group coverage table (today, real cache hits).
+    var box = document.getElementById("epgCov");
+    if (box) {
+      var groups = d.groups || [];
+      epgCovGroups = groups;
+      if (!groups.length) { box.innerHTML = '<p class="note">暂无频道分组数据。</p>'; }
+      else {
+        var gh = ['<table class="tbl epg-cov-table"><thead><tr><th>分组</th><th>频道</th><th>运营商覆盖</th><th>第三方补缺</th><th>合计覆盖</th><th>正在播</th><th></th></tr></thead><tbody>'];
+        groups.forEach(function (g, idx) {
+          var jump = g.group ? epgAct("跳转", "epgJumpGroup(" + idx + ")") : "";
+          gh.push("<tr><td>" + epgEsc(g.group || "(未分组)") + "</td><td>" + g.total + "</td><td>" +
+            (g.operator_covered || 0) + "</td><td>" + (g.thirdparty_only || 0) + "</td><td><b>" +
+            (g.covered || 0) + "</b> / " + g.total + "</td><td>" + (g.current || 0) +
+            "</td><td>" + jump + "</td></tr>");
+        });
+        gh.push("</tbody></table>");
+        box.innerHTML = gh.join("");
+        epgLabelTables(box);
+      }
+    }
+  }).catch(function () {
+    ["epgStats", "epgFlow", "epgDaily", "epgCov"].forEach(function (id) {
+      var el = document.getElementById(id);
+      if (el) el.innerHTML = '<p class="note">网络错误</p>';
+    });
+  });
+}
 
 // Copy column headings onto each cell so narrow screens can lay the same
 // table out as labelled cards without changing the data or desktop columns.
@@ -276,7 +365,7 @@ function renderEpgUI() {
       epgJobAutoRefresh((st.data && st.data.job) || {});
       epgStatsLoad();
       epgLogoBindPager();
-      epgCoverageLoad();
+      epgOverviewLoad();
       epgCapacityLoad();
       if (__epgPendingName) {
         var inp = document.getElementById("epgProbeName");
@@ -359,6 +448,7 @@ function epgJobAutoRefresh(job) {
       if ((nb.state || "") !== "running" && epgJobTimer) {
         clearInterval(epgJobTimer);
         epgJobTimer = null;
+        epgOverviewLoad();
       }
     }).catch(function () {});
   }, 3000);
@@ -372,40 +462,57 @@ function epgPanes(st, lg) {
     return '<div class="subpane' + (name === active ? " active" : "") +
       '" data-subpane="' + name + '">' + html + "</div>";
   }
-  // ---- EPG tab: P0 top stats (filled by epgStatsLoad from /api/epg/summary) ----
-  h.push('<div class="panel"><h2>统计概览 <span class="count">频道 EPG / 数据窗口</span></h2>' +
+  // ---- EPG tab: redesigned dashboard (operator first, third-party fill) ----
+  h.push('<div class="panel"><h2>概览 <span class="count">运营商优先 · 第三方补缺 · 随源联动</span></h2>' +
     '<div id="epgStats" style="padding:12px 16px"><p class="note">加载中…</p></div></div>');
+  h.push('<div class="panel" id="epgPanelFlow"><h2>抓取链路与源联动 <span class="count">官方源 → 运营商 EPG → 第三方补缺</span></h2>' +
+    '<div id="epgFlow" style="padding:10px 16px"><p class="note">加载中…</p></div></div>');
+  h.push('<div class="panel" id="epgPanelDaily"><h2>每日 EPG 覆盖 <span class="count">运营商 / 第三方 / 有效合计</span></h2>' +
+    '<div id="epgDaily" style="padding:10px 16px"><p class="note">加载中…</p></div></div>');
   // ---- P1 job state ----
-  h.push('<div class="panel" id="epgPanelJob"><h2>运行状态</h2><div style="padding:10px 16px" id="epgJobBody">' +
+  h.push('<div class="panel" id="epgPanelJob"><h2>抓取任务 <span class="count">最近一轮 Provider 结果</span></h2><div style="padding:10px 16px" id="epgJobBody">' +
     epgJobBodyHtml(st.job || {}) + "</div></div>");
 
   // ---- P2 providers ----
   var provs = st.providers || [];
   epgProviders = provs;
-  h.push('<div class="panel"><h2>数据源 (Provider)</h2><div style="padding:10px 16px">');
+  h.push('<div class="panel" id="epgPanelProviders"><h2>数据源与优先级 <span class="count">数字越小越优先 · 运营商 Provider 随官方源自动创建</span></h2><div style="padding:10px 16px">');
+  h.push('<p class="note" style="margin:0 0 8px">运营商 EPG（kind=operator）按官方接口账号抓取，默认优先级 <b>-100</b>；第三方 XMLTV/DIYP 作为补缺源（默认 0），仅填补运营商未覆盖的频道与时段。</p>');
   h.push('<div class="row" style="gap:6px;flex-wrap:wrap;padding-bottom:8px">' +
-    '<input id="epgNewName" placeholder="名称，如 51zmt" style="max-width:140px">' +
-    '<select id="epgNewKind"><option value="xmltv">xmltv</option><option value="diyp">diyp</option></select>' +
-    '<input id="epgNewUrl" placeholder="http(s)://…" style="min-width:260px">' +
-    epgAct("添加", "epgAddProvider()") + "</div>");
+    '<input id="epgNewName" placeholder="第三方名称，如 51zmt" style="max-width:150px">' +
+    '<select id="epgNewKind"><option value="xmltv">xmltv（第三方）</option><option value="diyp">diyp（第三方）</option></select>' +
+    '<input id="epgNewUrl" placeholder="http(s)://…" style="min-width:240px">' +
+    '<input id="epgNewPrio" placeholder="优先级(默认0)" style="max-width:110px" title="数字越小越优先；运营商默认 -100">' +
+    epgAct("添加第三方源", "epgAddProvider()") + "</div>");
   if (!provs.length) {
-    h.push('<p class="note">暂无 provider —— 添加一个 XMLTV 源后点「立即抓取全部」。</p>');
+    h.push('<p class="note">暂无 provider —— 抓取一次官方 IPTV 源后会自动创建运营商 EPG Provider；也可先添加第三方 XMLTV 源。</p>');
   } else {
-    h.push('<table class="tbl epg-provider-table"><thead><tr><th>#</th><th>名称</th><th>类型</th><th>URL</th><th>优先级</th><th>启用</th><th>操作</th></tr></thead><tbody>');
-    provs.forEach(function (p) {
+    h.push('<table class="tbl epg-provider-table"><thead><tr><th>#</th><th>名称</th><th>类型</th><th>地址 / 联动</th><th>优先级</th><th>启用</th><th>操作</th></tr></thead><tbody>');
+    provs.slice().sort(function (a, b) { return (a.priority - b.priority) || (a.id - b.id); }).forEach(function (p) {
       var stb = p.enabled ? '<span class="badge b-green">on</span>' : '<span class="badge b-gray">off</span>';
       var cd = p.cooldown_until_ms || 0;
       var cdb = (cd > Date.now())
         ? ' <span class="badge b-amber" title="失败冷却至 ' + new Date(cd).toLocaleTimeString() + '，自动抓取轮会跳过">冷却中</span>'
         : "";
-      var acts = "";
-      acts += epgAct("编辑", "epgEditProvider(" + p.id + ")");
+      var isOp = p.kind === "operator";
+      var kindTxt = isOp ? '<span class="badge b-green">运营商 EPG</span>'
+        : ('<span class="badge b-gray">第三方 ' + epgEsc(p.kind) + "</span>");
+      var addr = isOp
+        ? ('随官方接口联动' + (p.interface_name ? ' · ' + epgEsc(p.interface_name) : '') +
+          (p.url ? ' <span class="note">(' + epgEsc(p.url) + ')</span>' : ''))
+        : "<span style='word-break:break-all'>" + epgEsc(p.url) + "</span>";
+      var pst = p.programs
+        ? ('<div class="note">覆盖 ' + (p.channels || 0) + ' 频道 · ' + (p.programs || 0) + ' 节目 · ' +
+          epgEsc((p.min_date || "-") + " ~ " + (p.max_date || "-")) + '</div>')
+        : '<div class="note">尚无节目缓存</div>';
+      var acts = epgAct("编辑", "epgEditProvider(" + p.id + ")");
       acts += epgAct(p.enabled ? "停用" : "启用", "epgToggle(" + p.id + "," + (p.enabled ? "false" : "true") + ")");
       acts += epgAct("测试", "epgTest(" + p.id + ")");
       acts += epgAct("抓取", "epgFetchOne(" + p.id + ")");
-      acts += epgAct("删除", "epgDel(" + p.id + ")");
-      h.push("<tr><td>" + p.id + "</td><td>" + epgEsc(p.name) + cdb + "</td><td>" + epgEsc(p.kind) +
-        "</td><td style='word-break:break-all'>" + epgEsc(p.url) + "</td><td>" + p.priority +
+      if (!isOp) acts += epgAct("删除", "epgDel(" + p.id + ")");
+      h.push("<tr><td>" + p.id + "</td><td>" + epgEsc(p.name) + cdb + pst + "</td><td>" + kindTxt +
+        "</td><td>" + addr + (isOp && p.interface_last_fetch_at_ms ? '<div class="note">官方源上次抓取 ' + epgEsc(epgFmtMs(p.interface_last_fetch_at_ms)) + '</div>' : '') +
+        "</td><td>" + (isOp ? '<span class="badge b-green">优先</span> ' : '') + p.priority +
         "</td><td>" + stb + "</td><td>" + acts + "</td></tr>");
     });
     h.push("</tbody></table>");
@@ -471,9 +578,9 @@ function epgPanes(st, lg) {
     '<div id="epgProbeOut" style="padding:4px 8px"><p class="note">输入频道名点「匹配/查询」：显示候选 → 「查节目」弹窗看节目时间轴，「绑定tvg-id」把候选写入该频道别名（选上方 provider）。</p></div></div>' +
     "</div></div>");
   // ---- P5 coverage summary (read-only; group-jump lands later) ----
-  h.push('<div class="panel"><h2>覆盖统计</h2>' +
-    '<div style="padding:10px 16px 0"><p class="note">按频道分组统计 EPG / 台标覆盖，行「跳转」到频道管理对应分组。</p></div>' +
-    '<div id="epgCov" style="padding:0 16px;height:340px;overflow:auto"><p class="note">加载中…</p></div></div>');
+  h.push('<div class="panel"><h2>分组覆盖 <span class="count">今日实际命中 · 运营商优先 / 第三方补缺</span></h2>' +
+    '<div style="padding:10px 16px 0"><p class="note">按逻辑频道分组统计当前缓存命中（不再以 tvg-id 字段非空充当覆盖）；行「跳转」到频道管理对应分组。</p></div>' +
+    '<div id="epgCov" style="padding:10px 16px;height:340px;overflow:auto"><p class="note">加载中…</p></div></div>');
   // ---- P6 capacity / maintenance ----
   h.push('<div class="panel" id="epgPanelCap"><h2>容量 / 维护</h2>' +
     '<div id="epgCap" style="padding:10px 16px"><p class="note">加载中…</p></div></div>');
@@ -487,8 +594,10 @@ function epgAddProvider() {
   var name = (document.getElementById("epgNewName") || {}).value || "";
   var url = (document.getElementById("epgNewUrl") || {}).value || "";
   var kind = (document.getElementById("epgNewKind") || {}).value || "xmltv";
+  var prio = parseInt((document.getElementById("epgNewPrio") || {}).value || "0", 10);
+  if (isNaN(prio)) prio = 0;
   if (!name || !url) { epgToast("请填写 provider 名称与 URL", false); return; }
-  epgCall("/api/epg/admin/providers", "POST", { name: name, kind: kind, url: url, priority: 0, enabled: true }, "已添加 provider");
+  epgCall("/api/epg/admin/providers", "POST", { name: name, kind: kind, url: url, priority: prio, enabled: true }, "已添加第三方 provider");
 }
 function epgToggle(id, on) {
   epgCall("/api/epg/admin/providers/" + id, "PATCH", { enabled: on });
@@ -503,6 +612,16 @@ async function epgEditProvider(id) {
   var name = await window.uiPrompt("名称", { title: tag, value: p.name || "", okText: "下一步" });
   if (name === null) return;
   if (!name) { epgToast("名称不能为空", false); return; }
+  if (p.kind === "operator") {
+    var opPrioRaw = await window.uiPrompt("优先级（数字，越小越优先；运营商默认 -100）", {
+      title: tag + " · 运营商 EPG", value: String(p.priority == null ? -100 : p.priority), okText: "保存",
+    });
+    if (opPrioRaw === null) return;
+    var opPrio = parseInt(opPrioRaw, 10);
+    if (isNaN(opPrio)) { epgToast("优先级必须是数字", false); return; }
+    epgCall("/api/epg/admin/providers/" + id, "PATCH", { name: name, priority: opPrio }, "已更新运营商 provider #" + id);
+    return;
+  }
   var url = await window.uiPrompt("XMLTV / DIYP 地址（http(s)://…）", {
     title: tag + " · URL", value: p.url || "", okText: "下一步",
   });

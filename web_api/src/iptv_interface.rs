@@ -629,6 +629,44 @@ async fn get_interface(db: &sqlx::SqlitePool, id: i64) -> Result<IptvInterface, 
     IptvInterface::from_row(&row)
 }
 
+/// Resolve an official EDS interface into the auth config used by both portal
+/// capture and the linked operator EPG provider.
+pub(crate) async fn operator_auth_config(
+    db: &sqlx::SqlitePool,
+    interface_id: i64,
+) -> Result<(String, super::auth::EdsAuthConfig, String), String> {
+    let model = get_interface(db, interface_id).await?;
+    if model.role != "official" {
+        return Err(format!(
+            "interface {} is not an official IPTV account",
+            interface_id
+        ));
+    }
+    if model.auth_mode != "eds" {
+        return Err(format!(
+            "interface {} auth_mode is '{}', operator EPG requires 'eds'",
+            interface_id, model.auth_mode
+        ));
+    }
+    let cfg = Draft::from_model(&model).auth_config();
+    Ok((model.name, cfg, model.encoding))
+}
+
+/// Public wrapper around the portal channel parser for the operator EPG
+/// provider (same parser as source capture, so ChannelID/ChannelName agree).
+pub(crate) fn parse_portal_channels_public(body: &str) -> Vec<HashMap<String, String>> {
+    parse_portal_channels(body)
+}
+
+/// Public wrapper around the portal body decoder (encoding-aware).
+pub(crate) fn decode_body_public(
+    bytes: &[u8],
+    content_type: Option<&str>,
+    forced: &str,
+) -> (String, String) {
+    decode_body(bytes, content_type, forced)
+}
+
 /// Serialize one interface after resolving values that follow other rows (the
 /// supplementary FCC policy). Reads and write responses must use the same view.
 async fn interface_api_json(db: &sqlx::SqlitePool, id: i64) -> Result<Value, String> {
@@ -3451,6 +3489,15 @@ pub async fn fetch_one(
                 cap.rows.len() as i64,
             )
             .await;
+            // Source capture and operator EPG are one sync unit: after an
+            // official portal refresh applies, immediately queue the operator
+            // EPG provider in the background (third-party XMLTV stays as the
+            // fallback pass in the same EPG round order).
+            let epg_sync = if draft.role == "official" && draft.auth_mode == "eds" {
+                super::epg_operator::sync_after_source_update(&state, id).await
+            } else {
+                json!({"started": false, "reason": "not an official EDS interface"})
+            };
             ApiResponse::success(json!({
                 "applied": true,
                 "replace": replace,
@@ -3463,6 +3510,7 @@ pub async fn fetch_one(
                 "channels": cap.rows.len(),
                 "preview": mask_preview_rows(&cap.rows),
                 "import": import_result,
+                "epg_sync": epg_sync,
             }))
             .into_response()
         }
@@ -3563,6 +3611,9 @@ async fn run_due(state: &Arc<AppState>) -> Result<(), String> {
                     cap.rows.len() as i64,
                 )
                 .await;
+                if draft.role == "official" && draft.auth_mode == "eds" {
+                    let _ = super::epg_operator::sync_after_source_update(state, item.id).await;
+                }
             }
             Err(e) => {
                 tracing::warn!("iptv interface {} import failed: {}", item.id, e);

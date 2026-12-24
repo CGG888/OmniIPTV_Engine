@@ -1,0 +1,473 @@
+//! Operator EPG provider: pulls programme schedules from the official IPTV
+//! portal (same EDS/OAuth session as source capture) and stores them under the
+//! logical channel's canonical EPG key.
+//!
+//! Priority model: the automatically created operator provider defaults to
+//! priority -100 (fetched before third-party XMLTV providers). `epg_store`'s
+//! overlay lets operator rows win and clips lower-priority rows to uncovered
+//! time gaps, so third-party feeds only fill missing EPG.
+
+use std::collections::HashMap;
+use std::sync::Arc;
+
+use futures::stream::{self, StreamExt};
+use serde_json::{json, Value};
+
+use omni_core_logic::epg_jobs::EpgRunResult;
+use omni_core_logic::epg_store::{self, EpgProvider, EpgProviderInput};
+use omni_core_logic::epg_xmltv::{ingest_programs, XmltvProgram};
+
+use super::state::AppState;
+
+fn now_ms() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0)
+}
+
+fn display_key(name: &str) -> String {
+    let norm = super::iptv_interface::normalize_display_name(name);
+    norm.chars()
+        .filter(|c| !c.is_whitespace())
+        .flat_map(|c| c.to_lowercase())
+        .collect()
+}
+
+struct StoreTarget {
+    epg_key: String,
+}
+
+/// Build a portal name / ChannelID -> store target map from the logical channel
+/// table. Matches on cleaned display name first, then on the conservative
+/// canonical identity key (which also handles CCTV / 4K spelling variants).
+fn build_targets(
+    rows: &[(i64, String, Option<String>)],
+) -> (HashMap<String, StoreTarget>, HashMap<String, StoreTarget>) {
+    let mut by_name: HashMap<String, StoreTarget> = HashMap::new();
+    let mut by_canon: HashMap<String, StoreTarget> = HashMap::new();
+    for (number, name, epg_id) in rows {
+        let Some(tvg) = epg_id.as_deref().map(str::trim).filter(|s| !s.is_empty()) else {
+            continue;
+        };
+        let _ = number;
+        let target = StoreTarget {
+            epg_key: tvg.to_string(),
+        };
+        let dk = display_key(name);
+        if !dk.is_empty() {
+            by_name.entry(dk).or_insert_with(|| StoreTarget {
+                epg_key: target.epg_key.clone(),
+            });
+        }
+        let ck = super::handlers::canonical_channel_key(name).to_lowercase();
+        if !ck.is_empty() {
+            by_canon.entry(ck).or_insert_with(|| StoreTarget {
+                epg_key: target.epg_key.clone(),
+            });
+        }
+        by_canon
+            .entry(tvg.to_lowercase())
+            .or_insert_with(|| StoreTarget {
+                epg_key: target.epg_key.clone(),
+            });
+    }
+    (by_name, by_canon)
+}
+
+fn resolve_target(
+    portal_name: &str,
+    by_name: &HashMap<String, StoreTarget>,
+    by_canon: &HashMap<String, StoreTarget>,
+) -> Option<String> {
+    let dk = display_key(portal_name);
+    if let Some(t) = by_name.get(&dk) {
+        return Some(t.epg_key.clone());
+    }
+    let ck = super::handlers::canonical_channel_key(portal_name).to_lowercase();
+    if let Some(t) = by_canon.get(&ck) {
+        return Some(t.epg_key.clone());
+    }
+    // Some portal entries keep a trailing "频道" / test suffix; retry after
+    // cleaning that form as well.
+    let trimmed = portal_name
+        .trim()
+        .trim_end_matches("频道")
+        .trim_end_matches("-测试")
+        .trim();
+    if trimmed != portal_name.trim() {
+        let dk = display_key(trimmed);
+        if let Some(t) = by_name.get(&dk) {
+            return Some(t.epg_key.clone());
+        }
+    }
+    None
+}
+
+/// Find or create the operator EPG provider linked to an official interface.
+pub async fn ensure_provider_for_interface(
+    state: &Arc<AppState>,
+    interface_id: i64,
+    interface_name: &str,
+) -> Result<EpgProvider, String> {
+    let url = format!("interface:{}", interface_id);
+    let providers = epg_store::list(&state.db)
+        .await
+        .map_err(|e| format!("failed to list EPG providers: {}", e))?;
+    if let Some(p) = providers
+        .iter()
+        .find(|p| p.kind == "operator" && p.url == url)
+    {
+        return Ok(p.clone());
+    }
+    let base = format!("运营商 EPG · {}", interface_name.trim());
+    let mut name = base.clone();
+    let mut n = 2;
+    while providers.iter().any(|p| p.name == name) {
+        name = format!("{} ({})", base, n);
+        n += 1;
+    }
+    let input = EpgProviderInput {
+        name,
+        kind: "operator".to_string(),
+        url,
+        priority: -100,
+        enabled: true,
+        timezone: Some("+08:00".to_string()),
+    };
+    epg_store::insert(&state.db, &input).await
+}
+
+/// Ensure every enabled official EDS interface has its operator EPG provider.
+pub async fn ensure_all_providers(state: &Arc<AppState>) {
+    if !state.epg_enabled() {
+        return;
+    }
+    let rows: Vec<(i64, String)> = match sqlx::query_as(
+        "SELECT id, name FROM iptv_interfaces WHERE role = 'official' AND auth_mode = 'eds' AND enabled = 1",
+    )
+    .fetch_all(&state.db)
+    .await
+    {
+        Ok(rows) => rows,
+        Err(e) => {
+            tracing::warn!("operator EPG ensure skipped: {}", e);
+            return;
+        }
+    };
+    for (id, name) in rows {
+        if let Err(e) = ensure_provider_for_interface(state, id, &name).await {
+            tracing::warn!(
+                "ensure operator EPG provider for interface {} failed: {}",
+                id,
+                e
+            );
+        }
+    }
+}
+
+/// Called after an official source capture is applied: ensure the linked
+/// operator EPG provider exists and start a single-provider EPG round in the
+/// background. Returns a JSON status snippet for the capture API response.
+pub async fn sync_after_source_update(state: &Arc<AppState>, interface_id: i64) -> Value {
+    if !state.epg_enabled() {
+        return json!({"started": false, "reason": "epg disabled"});
+    }
+    let name: Option<String> =
+        match sqlx::query_scalar("SELECT name FROM iptv_interfaces WHERE id = ?")
+            .bind(interface_id)
+            .fetch_optional(&state.db)
+            .await
+        {
+            Ok(v) => v,
+            Err(e) => return json!({"started": false, "error": e.to_string()}),
+        };
+    let Some(name) = name else {
+        return json!({"started": false, "error": "interface not found"});
+    };
+    match ensure_provider_for_interface(state, interface_id, &name).await {
+        Ok(p) => match super::epg_scheduler::request_fetch(state.clone(), Some(p.id)).await {
+            Ok(()) => json!({
+                "started": true,
+                "provider_id": p.id,
+                "provider_name": p.name,
+            }),
+            Err(e) if e.contains("already running") => {
+                // A round is in flight (e.g. scheduled third-party pull). Queue
+                // the operator pass so the source/EPG sync still happens after
+                // the current job finishes, without blocking the capture API.
+                let pid = p.id;
+                let pname = p.name.clone();
+                let st = state.clone();
+                tokio::spawn(async move {
+                    for _ in 0..120 {
+                        tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+                        if !st.epg_enabled() {
+                            break;
+                        }
+                        if super::epg_scheduler::request_fetch(st.clone(), Some(pid))
+                            .await
+                            .is_ok()
+                        {
+                            break;
+                        }
+                    }
+                });
+                json!({
+                    "started": true,
+                    "queued": true,
+                    "provider_id": pid,
+                    "provider_name": pname,
+                    "reason": "EPG job already running; queued after it finishes",
+                })
+            }
+            Err(e) => json!({
+                "started": false,
+                "provider_id": p.id,
+                "error": e,
+            }),
+        },
+        Err(e) => json!({"started": false, "error": e}),
+    }
+}
+
+/// Fetch one operator EPG provider inside the EPG scheduler round.
+pub async fn fetch_provider(state: &Arc<AppState>, p: &EpgProvider) -> EpgRunResult {
+    match fetch_inner(state, p).await {
+        Ok((read, kept, changed)) => EpgRunResult {
+            provider_id: p.id,
+            provider_name: p.name.clone(),
+            kind: p.kind.clone(),
+            ok: true,
+            read,
+            kept,
+            changed,
+            error: None,
+            not_modified: false,
+            at_ms: now_ms(),
+        },
+        Err(e) => EpgRunResult {
+            provider_id: p.id,
+            provider_name: p.name.clone(),
+            kind: p.kind.clone(),
+            ok: false,
+            read: 0,
+            kept: 0,
+            changed: 0,
+            error: Some(e),
+            not_modified: false,
+            at_ms: now_ms(),
+        },
+    }
+}
+
+async fn fetch_inner(
+    state: &Arc<AppState>,
+    p: &EpgProvider,
+) -> Result<(usize, usize, usize), String> {
+    let interface_id = p
+        .url
+        .trim()
+        .strip_prefix("interface:")
+        .and_then(|v| v.parse::<i64>().ok())
+        .filter(|v| *v > 0)
+        .ok_or_else(|| format!("operator provider url is not interface:<id>: {}", p.url))?;
+    let (interface_name, cfg, encoding) =
+        super::iptv_interface::operator_auth_config(&state.db, interface_id).await?;
+    let session = super::auth::open_operator_session(&cfg).await?;
+
+    // Channel inventory page: ChannelID + ChannelName is the bridge between the
+    // operator playbill API and our logical channels.
+    let page_url = format!("{}/EPG/jsp/getchannellistHWCTC.jsp", session.base_url);
+    let resp = session.post(&page_url).await?;
+    let status = resp.status();
+    let content_type = resp
+        .headers()
+        .get(reqwest::header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .map(|s| s.to_string());
+    let body = resp
+        .bytes()
+        .await
+        .map_err(|e| format!("读取运营商频道页失败：{}", e))?;
+    if !status.is_success() || body.is_empty() {
+        return Err(format!(
+            "运营商频道页失败（HTTP {}，{} 字节）",
+            status.as_u16(),
+            body.len()
+        ));
+    }
+    let (text, _) =
+        super::iptv_interface::decode_body_public(&body, content_type.as_deref(), &encoding);
+    let portal_channels = super::iptv_interface::parse_portal_channels_public(&text);
+    if portal_channels.is_empty() {
+        return Err(format!(
+            "运营商频道页解析为空（interface {} / {}）",
+            interface_id, interface_name
+        ));
+    }
+
+    let rows: Vec<(i64, String, Option<String>)> =
+        sqlx::query_as("SELECT number, name, epg_channel_id FROM logical_channels ORDER BY number")
+            .fetch_all(&state.db)
+            .await
+            .map_err(|e| format!("failed to load channels: {}", e))?;
+    let (by_name, by_canon) = build_targets(&rows);
+
+    // (ChannelID, canonical EPG key)
+    let mut tasks: Vec<(String, String)> = Vec::new();
+    for attrs in &portal_channels {
+        let Some(cid) = attrs
+            .get("ChannelID")
+            .map(|s| s.trim())
+            .filter(|s| !s.is_empty() && s.chars().all(|c| c.is_ascii_digit()))
+        else {
+            continue;
+        };
+        let pname = attrs.get("ChannelName").map(|s| s.as_str()).unwrap_or("");
+        if pname.trim().is_empty() {
+            continue;
+        }
+        if let Some(key) = resolve_target(pname, &by_name, &by_canon) {
+            if !tasks.iter().any(|(id, k)| id == cid && k == &key) {
+                tasks.push((cid.to_string(), key));
+            }
+        }
+    }
+    if tasks.is_empty() {
+        return Err("运营商频道未匹配到本机频道（无法写入 EPG）".to_string());
+    }
+
+    let cfg_rt = state.epg_runtime_cfg();
+    let now = now_ms();
+    let past = cfg_rt.past_days.max(7) as i64;
+    let future = cfg_rt.prefetch_days.max(3) as i64;
+    let begin = now - (past + 1) * 86_400_000;
+    let end = now + (future + 1) * 86_400_000;
+
+    let base = session.base_url.clone();
+    let fetched = stream::iter(tasks.into_iter().map(|(cid, key)| {
+        let session = &session;
+        let base = base.clone();
+        async move {
+            let url = format!(
+                "{}/EPG/jsp/iptvsnmv3/en/play/ajax/_ajax_getPlaybillList.jsp?channelId={}&begin={}&end={}",
+                base, cid, begin, end
+            );
+            let resp = match session.get(&url).await {
+                Ok(r) => r,
+                Err(e) => return (cid, key, Err(e)),
+            };
+            if !resp.status().is_success() {
+                return (
+                    cid,
+                    key,
+                    Err(format!("HTTP {}", resp.status().as_u16())),
+                );
+            }
+            let text = match resp.text().await {
+                Ok(t) => t,
+                Err(e) => return (cid, key, Err(format!("读取失败：{}", e))),
+            };
+            let doc: Value = match serde_json::from_str(&text) {
+                Ok(v) => v,
+                Err(e) => return (cid, key, Err(format!("JSON 解析失败：{}", e))),
+            };
+            let mut progs: Vec<XmltvProgram> = Vec::new();
+            if let Some(arr) = doc.get("playbillLites").and_then(|v| v.as_array()) {
+                for item in arr {
+                    let title = item
+                        .get("name")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("")
+                        .trim()
+                        .to_string();
+                    let st = item.get("startTime").and_then(|v| v.as_i64()).unwrap_or(0);
+                    let en = item.get("endTime").and_then(|v| v.as_i64()).unwrap_or(0);
+                    if title.is_empty() || st <= 0 || en <= st {
+                        continue;
+                    }
+                    progs.push(XmltvProgram {
+                        channel: key.clone(),
+                        title,
+                        description: None,
+                        start_epoch: st / 1000,
+                        end_epoch: en / 1000,
+                    });
+                }
+            }
+            (cid, key, Ok(progs))
+        }
+    }))
+    .buffer_unordered(4)
+    .collect::<Vec<_>>()
+    .await;
+
+    let mut read = 0usize;
+    let mut programs: Vec<XmltvProgram> = Vec::new();
+    let mut errors: Vec<String> = Vec::new();
+    for (_cid, _key, res) in fetched {
+        match res {
+            Ok(mut progs) => {
+                read += progs.len();
+                programs.append(&mut progs);
+            }
+            Err(e) => errors.push(e),
+        }
+    }
+    if programs.is_empty() {
+        let hint = errors.first().cloned().unwrap_or_default();
+        return Err(format!(
+            "运营商 EPG 未返回节目（错误 {} 个：{}）",
+            errors.len(),
+            hint
+        ));
+    }
+    if !errors.is_empty() {
+        tracing::warn!(
+            "operator EPG provider #{}: {} channel request(s) failed (first: {})",
+            p.id,
+            errors.len(),
+            errors[0]
+        );
+    }
+    let stats = ingest_programs(&state.db, &p.name, &programs, 8 * 3600).await?;
+    Ok((read, stats.kept, stats.changed))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn portal_names_resolve_to_logical_keys() {
+        let rows = vec![
+            (1, "CCTV-1综合".to_string(), Some("CCTV1".to_string())),
+            (2, "CCTV-5+体育".to_string(), Some("CCTV5+".to_string())),
+            (15, "广东4K".to_string(), Some("广东4k".to_string())),
+            (18, "广东卫视4K".to_string(), Some("广东卫视4k".to_string())),
+            (
+                155,
+                "深圳卫视4K".to_string(),
+                Some("深圳卫视4k".to_string()),
+            ),
+        ];
+        let (by_name, by_canon) = build_targets(&rows);
+        assert_eq!(
+            resolve_target("CCTV -1综合高清", &by_name, &by_canon).as_deref(),
+            Some("CCTV1")
+        );
+        assert_eq!(
+            resolve_target("CCTV-5＋体育高清-测试", &by_name, &by_canon).as_deref(),
+            Some("CCTV5+")
+        );
+        assert_eq!(
+            resolve_target("广东4K超高清 窄色域 30", &by_name, &by_canon).as_deref(),
+            Some("广东4k")
+        );
+        assert_eq!(
+            resolve_target("深圳卫视4k超高清", &by_name, &by_canon).as_deref(),
+            Some("深圳卫视4k")
+        );
+    }
+}

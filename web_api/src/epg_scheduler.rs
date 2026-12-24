@@ -41,6 +41,9 @@ const SCHED_POLL_MS: u64 = 60_000;
 /// rounds at every configured daily time when enabled).
 pub fn start(state: Arc<AppState>) {
     tokio::spawn(async move {
+        // Seed the linked operator EPG provider for existing official
+        // interfaces before the loop begins (source captures also ensure it).
+        super::epg_operator::ensure_all_providers(&state).await;
         scheduler_loop(state).await;
     });
 }
@@ -158,6 +161,7 @@ pub async fn cancel_fetch(state: &Arc<AppState>) -> bool {
 
 /// Run one round under an already-claimed slot; always releases the slot.
 async fn run_locked(state: Arc<AppState>, only: Option<i64>) {
+    super::epg_operator::ensure_all_providers(&state).await;
     let providers = match epg_store::list(&state.db).await {
         Ok(list) => list,
         Err(e) => {
@@ -265,6 +269,9 @@ struct FetchOutcome {
 }
 
 async fn fetch_provider(state: &Arc<AppState>, p: &EpgProvider) -> EpgRunResult {
+    if p.kind == "operator" {
+        return super::epg_operator::fetch_provider(state, p).await;
+    }
     let tz = tz_offset_secs(p.timezone.as_deref());
     let (etag, last_modified) = match epg_store::provider_http_state(&state.db, p.id).await {
         Ok(v) => v,
@@ -291,17 +298,52 @@ async fn fetch_provider(state: &Arc<AppState>, p: &EpgProvider) -> EpgRunResult 
 
     let name = p.name.clone();
     let body = outcome.bytes;
+    let mut canon_map = epg_store::canonical_key_map(&state.db)
+        .await
+        .unwrap_or_default();
+    let canonical_values: std::collections::HashSet<String> = canon_map.values().cloned().collect();
+    let legacy_keys: Vec<String> = canon_map
+        .iter()
+        .filter(|(k, v)| k != v && !canonical_values.contains(*k))
+        .map(|(k, _)| k.clone())
+        .collect();
     let parse = tokio::task::spawn_blocking(move || {
         let feed = epg_xmltv::parse_xmltv_full(&body)?;
         let total = feed.programmes.len();
         let (matches, hits) = epg_xmltv::associate_channels(&own_rows, &feed.channels);
         let mut keys = db_keys;
         keys.extend(hits.iter().cloned());
-        let filtered: Vec<XmltvProgram> = feed
+        // Store matched feed keys under the logical channel's canonical
+        // epg_channel_id, so operator and third-party rows share one key and
+        // the priority overlay can fill gaps across providers.
+        let pk_to_tvg: std::collections::HashMap<i64, String> = own_rows
+            .iter()
+            .filter_map(|(pk, _, tvg)| {
+                tvg.as_deref()
+                    .map(str::trim)
+                    .filter(|t| !t.is_empty())
+                    .map(|t| (*pk, t.to_string()))
+            })
+            .collect();
+        for m in &matches {
+            if let Some(tvg) = pk_to_tvg.get(&m.channel_pk) {
+                canon_map
+                    .entry(m.epg_key.clone())
+                    .or_insert_with(|| tvg.clone());
+            }
+        }
+        let mut filtered: Vec<XmltvProgram> = feed
             .programmes
             .into_iter()
             .filter(|x| keys.contains(&x.channel))
             .collect();
+        for prog in &mut filtered {
+            if let Some(canon) = canon_map.get(&prog.channel) {
+                if canon != &prog.channel {
+                    prog.channel = canon.clone();
+                }
+            }
+        }
         Ok::<(usize, Vec<XmltvProgram>, Vec<OwnChannelMatch>), String>((total, filtered, matches))
     })
     .await
@@ -315,6 +357,15 @@ async fn fetch_provider(state: &Arc<AppState>, p: &EpgProvider) -> EpgRunResult 
 
     match epg_xmltv::ingest_programs(&state.db, &p.name, &filtered, tz).await {
         Ok(stats) => {
+            // Canonical keys replace legacy feed keys for this provider; drop
+            // the old rows so cache size and provider stats stay accurate.
+            for legacy in &legacy_keys {
+                let _ = sqlx::query("DELETE FROM epg_cache WHERE provider = ? AND channel_id = ?")
+                    .bind(&p.name)
+                    .bind(legacy)
+                    .execute(&state.db)
+                    .await;
+            }
             // Keep the fresh validators for the next conditional request.
             let _ = epg_store::save_provider_http_state(
                 &state.db,

@@ -23,6 +23,7 @@ pub mod epg_admin;
 pub mod epg_audit;
 pub mod epg_capacity;
 pub mod epg_cleanup;
+pub mod epg_operator;
 pub mod epg_retention;
 pub mod epg_scheduler;
 pub mod epg_xmltv_export;
