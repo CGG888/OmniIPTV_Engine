@@ -35,9 +35,10 @@ async fn log_requests(req: axum::extract::Request, next: middleware::Next) -> im
     next.run(req).await
 }
 
-/// Admin-token gate middleware (see `admin_token`): no-op while
-/// `[server] admin_token_mode = "off"` (the default), otherwise every request
-/// in scope must present the token.
+/// Admin-token gate middleware (see `admin_token`): no-op only when
+/// `[server] admin_token_mode = "off"` is explicitly selected. The default
+/// `write` mode protects every mutating admin request and fails closed until
+/// a token is configured.
 async fn admin_token_gate(
     State(state): State<Arc<AppState>>,
     req: axum::extract::Request,
