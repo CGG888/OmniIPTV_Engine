@@ -84,14 +84,38 @@ pub const DEFAULT_USER_AGENT: &str = "OmniIPTV-Engine/1.0";
 /// Pinning is `SO_BINDTODEVICE` (needs root / `CAP_NET_RAW` — how the engine
 /// runs on OpenWrt), falling back to binding the interface's own IPv4 address
 /// when that is not permitted. `None` keeps the historical behaviour.
-pub async fn connect_tcp(host: &str, port: u16, iface: Option<&str>) -> io::Result<TcpStream> {
-    let Some(iface) = iface.map(str::trim).filter(|s| !s.is_empty()) else {
-        return TcpStream::connect((host, port)).await;
-    };
+pub async fn connect_tcp(
+    host: &str,
+    port: u16,
+    iface: Option<&str>,
+    policy: &crate::upstream_policy::UpstreamPolicy,
+) -> io::Result<TcpStream> {
     let addrs: Vec<std::net::SocketAddr> = tokio::net::lookup_host((host, port)).await?.collect();
+    if addrs.is_empty() {
+        return Err(io::Error::new(
+            io::ErrorKind::AddrNotAvailable,
+            format!("no usable address for {host}:{port}"),
+        ));
+    }
+    // Validate every answer before connecting. Connecting to the vetted socket
+    // address (never the hostname again) closes the DNS-rebinding window.
+    if let Some(blocked) = addrs.iter().find(|addr| !policy.allows_ip(addr.ip())) {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            format!(
+                "upstream {} is not publicly routable; configure [network] upstream_private_allowlist for trusted LAN sources",
+                blocked.ip()
+            ),
+        ));
+    }
+    let iface = iface.map(str::trim).filter(|s| !s.is_empty());
     let mut last: Option<io::Error> = None;
     for addr in addrs {
-        match connect_bound(addr, iface).await {
+        let result = match iface {
+            Some(iface) => connect_bound(addr, iface).await,
+            None => TcpStream::connect(addr).await,
+        };
+        match result {
             Ok(s) => return Ok(s),
             Err(e) => last = Some(e),
         }
@@ -143,8 +167,13 @@ pub struct HttpOrigin {
 
 impl HttpOrigin {
     /// `iface` = `[network] unicast_interface` (see [`connect_tcp`]).
-    pub async fn connect(host: &str, port: u16, iface: Option<&str>) -> io::Result<Self> {
-        let tcp = connect_tcp(host, port, iface).await?;
+    pub async fn connect(
+        host: &str,
+        port: u16,
+        iface: Option<&str>,
+        policy: &crate::upstream_policy::UpstreamPolicy,
+    ) -> io::Result<Self> {
+        let tcp = connect_tcp(host, port, iface, policy).await?;
         tcp.set_nodelay(true).ok();
         Ok(Self {
             tcp,
@@ -465,8 +494,13 @@ pub struct RtspClient {
 
 impl RtspClient {
     /// `iface` = `[network] unicast_interface` (see [`connect_tcp`]).
-    pub async fn connect(host: &str, port: u16, iface: Option<&str>) -> io::Result<Self> {
-        let tcp = connect_tcp(host, port, iface).await?;
+    pub async fn connect(
+        host: &str,
+        port: u16,
+        iface: Option<&str>,
+        policy: &crate::upstream_policy::UpstreamPolicy,
+    ) -> io::Result<Self> {
+        let tcp = connect_tcp(host, port, iface, policy).await?;
         tcp.set_nodelay(true).ok();
         Ok(Self {
             tcp,

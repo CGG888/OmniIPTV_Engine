@@ -213,6 +213,42 @@ fn request_line(head: &[u8]) -> String {
     String::from_utf8_lossy(&head[..end]).into_owned()
 }
 
+/// Make a request line safe for logs. Query values can carry `admin_token`,
+/// signed-URL credentials, or catch-up account data, so every value (including
+/// parameters without `=`) is replaced. Paths stay visible for routing diagnosis.
+fn sanitize_request_line(line: &str) -> String {
+    let mut parts = line.split_whitespace();
+    let method = parts.next().unwrap_or("");
+    let target = parts.next().unwrap_or("");
+    let version = parts.next().unwrap_or("");
+    if method.is_empty()
+        || method.len() > 16
+        || !method.bytes().all(|b| b.is_ascii_alphabetic())
+        || !(version == "HTTP/1.0" || version == "HTTP/1.1")
+        || parts.next().is_some()
+    {
+        return "<malformed request line>".to_string();
+    }
+    let (path, query) = target.split_once('?').unwrap_or((target, ""));
+    let safe_path = if path.starts_with('/') {
+        path
+    } else {
+        "/<non-origin>"
+    };
+    if query.is_empty() {
+        return format!("{method} {safe_path} {version}");
+    }
+    let redacted = query
+        .split('&')
+        .map(|pair| match pair.split_once('=') {
+            Some((key, _)) if !key.is_empty() => format!("{key}=***"),
+            _ => "***".to_string(),
+        })
+        .collect::<Vec<_>>()
+        .join("&");
+    format!("{method} {safe_path}?{redacted} {version}")
+}
+
 /// Reduce an HTTP request target to its origin-form path. HTTP proxies (and
 /// some browser/extension stacks behind them) send absolute-form request lines
 /// — "GET http://host:port/rtp/239.1.1.1:5146 HTTP/1.1" — instead of a bare
@@ -278,6 +314,8 @@ fn handle_client(
         Err(e) => return Err(e),
     };
     let line = request_line(&head);
+    let log_line = sanitize_request_line(&line);
+    let log_target = origin_form_path(log_line.split_whitespace().nth(1).unwrap_or(""));
 
     // --- 2. /rtp/<ip:port> (and the /udp/ + /live/<ip:port> aliases) --------
     // Accept the stream marker wherever it appears in the (normalized) request
@@ -299,9 +337,9 @@ fn handle_client(
     // flood the DEBUG log on its own cadence, so it is demoted to TRACE;
     // state-changing requests and stream joins stay at DEBUG.
     if is_quiet_poll_get(&line, target) {
-        trace!(path = %target, raw = %line, "incoming request");
+        trace!(path = %log_target, raw = %log_line, "incoming request");
     } else {
-        debug!(path = %target, raw = %line, "incoming request");
+        debug!(path = %log_target, raw = %log_line, "incoming request");
     }
     // --- 2b. /play/<channelKey>[/<sourceKey>] (symbolic entry) -------------
     // Resolve multicast targets right here so they keep the zero-copy splice
@@ -413,7 +451,7 @@ fn handle_client(
             .iter()
             .any(|m| target.to_ascii_lowercase().contains(*m))
     {
-        warn!("unclassified /rtp-looking request line: {}", line);
+        warn!("unclassified /rtp-looking request line: {}", log_line);
     }
     let peer = client
         .peer_addr()
@@ -431,9 +469,9 @@ fn handle_client(
     // no longer slip past the front server into axum, where no ChannelRegistry
     // entry (and thus no /status row with the real client address) would exist.
     if is_quiet_poll_get(&line, target) {
-        trace!(path = %target, ws_upgrade = %ws_upgrade, "tunneling request to backend");
+        trace!(path = %log_target, ws_upgrade = %ws_upgrade, "tunneling request to backend");
     } else {
-        debug!(path = %target, ws_upgrade = %ws_upgrade, "tunneling request to backend");
+        debug!(path = %log_target, ws_upgrade = %ws_upgrade, "tunneling request to backend");
     }
     tunnel_to_backend(client, backend, &head, &peer, !ws_upgrade)
 }
@@ -2843,5 +2881,29 @@ mod tests {
         c.note(5, false);
         assert_eq!(c.gaps, 1);
         assert_eq!(c.missing, 3);
+    }
+
+    #[test]
+    fn request_logs_redact_all_query_values_but_keep_routing_keys() {
+        let line =
+            "GET /http/203.0.113.5/live.ts?token=signed-secret&playseek=account-value HTTP/1.1";
+        let safe = sanitize_request_line(line);
+        assert_eq!(
+            safe,
+            "GET /http/203.0.113.5/live.ts?token=***&playseek=*** HTTP/1.1"
+        );
+        assert!(!safe.contains("signed-secret"));
+        assert!(!safe.contains("account-value"));
+    }
+
+    #[test]
+    fn request_logs_hide_malformed_credentials() {
+        let safe = sanitize_request_line("GET /status?admin_token=top-secret garbage");
+        assert_eq!(safe, "<malformed request line>");
+        assert!(!safe.contains("top-secret"));
+
+        let bare = sanitize_request_line("GET /live?top-secret HTTP/1.1");
+        assert_eq!(bare, "GET /live?*** HTTP/1.1");
+        assert!(!bare.contains("top-secret"));
     }
 }

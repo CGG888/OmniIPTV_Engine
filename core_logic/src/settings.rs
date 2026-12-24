@@ -224,7 +224,7 @@ impl Settings {
 #[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct PlaybackSettings {
     /// Enable `/play/*` symbolic playback routes and keyed export.
-    #[serde(default)]
+    #[serde(default = "default_symbolic_enabled")]
     pub symbolic_enabled: bool,
     /// Default export style: `legacy` (raw operator-derived paths) or `play`
     /// (`/play/<key>` addresses). `play` still requires `symbolic_enabled`.
@@ -232,24 +232,24 @@ pub struct PlaybackSettings {
     pub export_style: String,
     /// Keep `https://` sources as direct URLs in keyed exports (the engine has
     /// no TLS proxy, so it cannot hide them). When false, they are skipped.
-    #[serde(default = "default_true")]
+    #[serde(default)]
     pub include_https: bool,
 }
 
 fn default_export_style() -> String {
-    "legacy".to_string()
+    "play".to_string()
 }
 
-fn default_true() -> bool {
+fn default_symbolic_enabled() -> bool {
     true
 }
 
 impl Default for PlaybackSettings {
     fn default() -> Self {
         Self {
-            symbolic_enabled: false,
+            symbolic_enabled: default_symbolic_enabled(),
             export_style: default_export_style(),
-            include_https: true,
+            include_https: false,
         }
     }
 }
@@ -283,13 +283,13 @@ impl PlaybackSettings {
 pub struct ServerSettings {
     pub bind_address: String,
     pub port: u16,
-    /// Admin gate: `off` (default) / `write` / `all`. The scope of each mode is
+    /// Admin gate: `write` (default) / `off` / `all`. The scope of each mode is
     /// implemented by `web_api::admin_token` (playback and export routes are
     /// never gated, so M3U players keep working).
     #[serde(default = "default_admin_token_mode")]
     pub admin_token_mode: String,
-    /// Shared secret for the mode above. Absent/empty = no token, which is only
-    /// accepted while the mode is `off`.
+    /// Shared secret for the mode above. When the gate is enabled and this is
+    /// absent/empty, protected requests fail closed until an operator sets it.
     #[serde(default)]
     pub admin_token: Option<String>,
     /// How long a unicast / catch-up (HTTP, RTSP) session stays on `/status`
@@ -319,16 +319,17 @@ impl ServerSettings {
             .admin_token
             .as_deref()
             .is_some_and(|t| !t.trim().is_empty());
-        if mode != "off" && !has_token {
-            return Err(ConfigError::MissingAdminToken(mode.to_string()));
-        }
+        // An enabled gate without a secret fails closed in `AdminToken::authorize`.
+        // Do not reject the whole configuration: old configs without the new
+        // defaults must still boot, but they must not expose the admin surface.
+        let _ = has_token;
         Ok(mode)
     }
 }
 
-/// `[server] admin_token_mode` default: the gate is off unless configured.
+/// `[server] admin_token_mode` default: protect sensitive reads and mutations.
 fn default_admin_token_mode() -> String {
-    "off".to_string()
+    "write".to_string()
 }
 
 /// `[server] unicast_session_idle_secs` default — the value the panel used
@@ -419,6 +420,15 @@ pub struct NetworkSettings {
     /// (default) forwards the player's own `Referer` when it sends one.
     #[serde(default)]
     pub upstream_referer: Option<String>,
+    /// Explicit IP/CIDR allowlist for private, loopback, or link-local unicast
+    /// upstreams. Empty by default: the proxy only connects to globally
+    /// routable addresses. Add only the operator's trusted LAN ranges here.
+    #[serde(default)]
+    pub upstream_private_allowlist: Vec<String>,
+    /// Maximum number of concurrently active unicast upstream transfers
+    /// (`/http/*` streams and RTSP sessions). Excess requests receive 429.
+    #[serde(default = "default_max_concurrent_upstreams")]
+    pub max_concurrent_upstreams: usize,
     pub igmp_version: String,
     pub igmp_join_delay_ms: u64,
     pub igmp_leave_delay_ms: u64,
@@ -450,6 +460,8 @@ impl Default for NetworkSettings {
             max_subscriptions: None,
             upstream_user_agent: None,
             upstream_referer: None,
+            upstream_private_allowlist: Vec::new(),
+            max_concurrent_upstreams: default_max_concurrent_upstreams(),
             igmp_version: "v3".to_string(),
             igmp_join_delay_ms: 10000,
             igmp_leave_delay_ms: 10000,
@@ -462,6 +474,10 @@ impl Default for NetworkSettings {
 /// `[network] strict_ts_probe` default (see the field docs).
 fn default_strict_ts_probe() -> bool {
     true
+}
+
+fn default_max_concurrent_upstreams() -> usize {
+    128
 }
 
 // =========================================================================

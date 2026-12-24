@@ -47,6 +47,7 @@ pub mod seek;
 pub mod state;
 pub mod unicast_sessions;
 pub mod upstream;
+pub mod upstream_policy;
 pub mod web_assets;
 pub mod ws_console;
 

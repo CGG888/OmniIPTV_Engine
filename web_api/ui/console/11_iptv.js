@@ -100,6 +100,13 @@
   }
 
   function blank(v) { return (v == null ? "" : String(v)).trim(); }
+  var protectedFields = [];
+  function fillProtected(id, value, it) {
+    var n = el(id);
+    var hidden = protectedFields.indexOf(value) >= 0;
+    n.value = hidden ? "" : (it[value] || "");
+    n.placeholder = hidden ? "已保护 · 留空保持原值，输入新值覆盖" : "";
+  }
   function clipText(s, max) {
     s = blank(s);
     return s.length > max ? s.slice(0, max - 1) + "…" : s;
@@ -172,7 +179,7 @@
     if (role === "supplement") {
       // A supplement only needs its M3U URL plus the shared schedule. Region,
       // auth and list-generation fields stay hidden and keep server defaults.
-      return {
+      var supplementBody = {
         role: "supplement",
         name: name,
         url: blank(el("iptvUrl").value),
@@ -181,8 +188,13 @@
         enabled: !!el("iptvEnabled").checked,
         replace_sources: true,
       };
+      if (editingId) {
+        supplementBody.id = editingId;
+        if (!supplementBody.url && protectedFields.indexOf("url") >= 0) delete supplementBody.url;
+      }
+      return supplementBody;
     }
-    return {
+    var resultBody = {
       name: blank(el("iptvName").value),
       // Official interfaces only support carrier authentication. Portal-page
       // direct fetch stays as a legacy server-side format, not a UI choice.
@@ -218,6 +230,12 @@
       fps_sd: num("iptvFpsSd", 25),
       replace_sources: !!el("iptvReplace").checked,
     };
+    if (editingId) resultBody.id = editingId;
+    ["url", "headers", "account", "stb_mac", "eds_url"].forEach(function (k) {
+      if (resultBody[k] === "" && protectedFields.indexOf(k) >= 0) delete resultBody[k];
+    });
+    if (!resultBody.password) delete resultBody.password;
+    return resultBody;
   }
 
   function syncAuthMode() {
@@ -306,17 +324,18 @@
     if (legacyNote) legacyNote.style.display = legacySimple ? "block" : "none";
     // Server-side legacy simple stays readable; editing official interfaces
     // always submits carrier authentication (see readForm).
-    el("iptvAccount").value = it.account || "";
+    protectedFields = Array.isArray(it.redacted_fields) ? it.redacted_fields : [];
+    fillProtected("iptvAccount", "account", it);
     el("iptvPassword").value = "";
     el("iptvPassword").placeholder = it.id && it.has_password
       ? "IPTV 密码（留空 = 保持已存）"
       : "IPTV 密码";
-    el("iptvStbMac").value = it.stb_mac || "";
-    el("iptvEdsUrl").value = it.eds_url || "";
+    fillProtected("iptvStbMac", "stb_mac", it);
+    fillProtected("iptvEdsUrl", "eds_url", it);
     el("iptvBindInterface").value = it.bind_interface || "";
     el("iptvDnsServer").value = it.dns_server || "";
-    el("iptvUrl").value = it.url || "";
-    el("iptvHeaders").value = it.headers || "";
+    fillProtected("iptvUrl", "url", it);
+    fillProtected("iptvHeaders", "headers", it);
     el("iptvEncoding").value = it.encoding || "auto";
     el("iptvTimeout").value = it.timeout_secs || 30;
     el("iptvInterval").value = it.interval_min || 0;
@@ -578,7 +597,8 @@
       result(false, "运营商来源才需要测试鉴权；地方补全源直接填写 M3U 地址即可");
       return;
     }
-    if (!body.account || !body.stb_mac) {
+    if (!body.account && !(editingId && protectedFields.indexOf("account") >= 0) ||
+        !body.stb_mac && !(editingId && protectedFields.indexOf("stb_mac") >= 0)) {
       result(false, "请先填写 IPTV 账号与机顶盒 MAC");
       return;
     }
@@ -613,8 +633,8 @@
       body.replace_sources = true;
     }
     if (body.auth_mode === "eds") {
-      if (!body.account) { result(false, "运营商鉴权需要填写 IPTV 账号"); return; }
-      if (!body.stb_mac) { result(false, "运营商鉴权需要填写机顶盒 MAC"); return; }
+      if (!body.account && !(editingId && protectedFields.indexOf("account") >= 0)) { result(false, "运营商鉴权需要填写 IPTV 账号"); return; }
+      if (!body.stb_mac && !(editingId && protectedFields.indexOf("stb_mac") >= 0)) { result(false, "运营商鉴权需要填写机顶盒 MAC"); return; }
       if (!editingId && !body.password) {
         result(false, "首次创建需要填写 IPTV 密码（之后留空 = 保持已存）");
         return;

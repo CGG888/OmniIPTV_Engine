@@ -2002,6 +2002,16 @@ async fn rtsp_proxy_inner(
     headers: HeaderMap,
     pre: Option<KeyedUnicastPre>,
 ) -> Result<axum::response::Response, ApiResponse<Value>> {
+    let upstream_permit = state
+        .upstream_slots
+        .clone()
+        .try_acquire_owned()
+        .map_err(|_| {
+            ApiResponse::<Value>::error_with_status(
+                StatusCode::TOO_MANY_REQUESTS,
+                "Too many concurrent upstream streams",
+            )
+        })?;
     let (host, port, path, raw_query, seek_profile, pre_binding) = if let Some(pre) = pre {
         (
             pre.host,
@@ -2126,30 +2136,34 @@ async fn rtsp_proxy_inner(
     let mut client: Option<upstream::RtspClient> = None;
     let mut describe = None;
     for hop in 0..=RTSP_MAX_REDIRECTS {
-        let mut candidate =
-            upstream::RtspClient::connect(&target.host, target.port, rtsp_iface.as_deref())
-                .await
-                .map_err(|e| {
-                    record_source_result_later(
-                        &state,
-                        source_target,
-                        false,
-                        Some(format!(
-                            "connect {}:{} failed: {}",
-                            target.host, target.port, e
-                        )),
-                    );
-                    ApiResponse::<Value>::error_with_status(
-                        StatusCode::BAD_GATEWAY,
-                        format!(
-                            "Failed to connect to RTSP server {}:{} (egress {}): {}",
-                            target.host,
-                            target.port,
-                            rtsp_iface.as_deref().unwrap_or("default route"),
-                            e
-                        ),
-                    )
-                })?;
+        let mut candidate = upstream::RtspClient::connect(
+            &target.host,
+            target.port,
+            rtsp_iface.as_deref(),
+            &state.upstream_policy,
+        )
+        .await
+        .map_err(|e| {
+            record_source_result_later(
+                &state,
+                source_target,
+                false,
+                Some(format!(
+                    "connect {}:{} failed: {}",
+                    target.host, target.port, e
+                )),
+            );
+            ApiResponse::<Value>::error_with_status(
+                StatusCode::BAD_GATEWAY,
+                format!(
+                    "Failed to connect to RTSP server {}:{} (egress {}): {}",
+                    target.host,
+                    target.port,
+                    rtsp_iface.as_deref().unwrap_or("default route"),
+                    e
+                ),
+            )
+        })?;
 
         // RTSP keeps a fixed UA (`OmniIPTV-Engine/1.0`) unless
         // `[network] upstream_user_agent` overrides it: unlike HTTP, the
@@ -2328,7 +2342,7 @@ async fn rtsp_proxy_inner(
     record_source_result_later(&state, source_target, true, None);
 
     let (tcp, leftover) = client.into_parts();
-    let body = stream_rtsp_interleaved(tcp, leftover, rtp_channel, rtsp_session);
+    let body = stream_rtsp_interleaved(tcp, leftover, rtp_channel, rtsp_session, upstream_permit);
 
     Ok(axum::response::Response::builder()
         .status(StatusCode::OK)
@@ -2348,10 +2362,11 @@ fn stream_rtsp_interleaved(
     first: Vec<u8>,
     rtp_channel: u8,
     session: crate::unicast_sessions::Handle,
+    permit: tokio::sync::OwnedSemaphorePermit,
 ) -> axum::body::Body {
     axum::body::Body::from_stream(stream::unfold(
-        (tcp, first, session),
-        move |(mut tcp, buf, session)| async move {
+        (tcp, first, session, permit),
+        move |(mut tcp, buf, session, _permit)| async move {
             let mut buf = buf;
             loop {
                 // 面板「断开」：正在泵的 RTSP 交织流立刻收尾，播放器看到 EOF。
@@ -2372,7 +2387,7 @@ fn stream_rtsp_interleaved(
                     session.add_tx(ts.len() as u64);
                     return Some((
                         Ok::<Bytes, io::Error>(Bytes::copy_from_slice(ts)),
-                        (tcp, buf, session),
+                        (tcp, buf, session, _permit),
                     ));
                 }
                 // Drop non-framed bytes up to the next frame marker, keeping a few
@@ -2398,7 +2413,7 @@ fn stream_rtsp_interleaved(
                         chunk.truncate(n);
                         buf.extend_from_slice(&chunk);
                     }
-                    Err(e) => return Some((Err(e), (tcp, Vec::new(), session))),
+                    Err(e) => return Some((Err(e), (tcp, Vec::new(), session, _permit))),
                 }
             }
         },
@@ -2631,10 +2646,12 @@ fn upstream_query(
 /// the connection between the player and this engine; `content-length` /
 /// `transfer-encoding` belong to a request body this relay does not forward (it
 /// always issues its own `GET`); `accept-encoding` is dropped because the HLS
-/// manifest rewrite path expects an identity body. Everything else —
-/// `User-Agent`, `Referer`, `Cookie`, `Authorization`, `Range`, … — is passed on
-/// verbatim so sources that inspect them keep working.
-const UPSTREAM_DROPPED_HEADERS: [&str; 10] = [
+/// manifest rewrite path expects an identity body. Viewer credentials are also
+/// dropped: `/http/*` is anonymous, so forwarding `Authorization`, `Cookie`, or
+/// `Proxy-Authorization` would hand the caller's secrets (including the console
+/// cookie) to any URL they name. Player fingerprint and media headers such as
+/// `User-Agent`, `Referer`, and `Range` still pass through.
+const UPSTREAM_DROPPED_HEADERS: [&str; 13] = [
     "host",
     "connection",
     "keep-alive",
@@ -2645,6 +2662,9 @@ const UPSTREAM_DROPPED_HEADERS: [&str; 10] = [
     "content-length",
     "accept-encoding",
     "upgrade",
+    "authorization",
+    "proxy-authorization",
+    "cookie",
 ];
 
 /// Strip CR/LF (and surrounding blanks) so a player-supplied header value can
@@ -2655,11 +2675,10 @@ fn sanitize_header_value(value: &str) -> String {
 
 /// Build the header list of an upstream `/http/*` request.
 ///
-/// Default behaviour (both overrides unset) is **full passthrough** of the
-/// player's own headers — the approach rtp2httpd takes — so per-source
-/// `User-Agent` / `Referer` / `Cookie` / `Authorization` / `Range` requirements
-/// keep working without any per-channel configuration. The engine default UA is
-/// only used when the player sent none.
+/// Default behaviour (both overrides unset) passes the player's non-credential
+/// headers (`User-Agent`, `Referer`, `Range`, ...) so per-source fingerprints
+/// keep working. Viewer credentials (`Authorization`, `Proxy-Authorization`, and
+/// `Cookie`) are always stripped because the proxy destination is caller-chosen.
 ///
 /// `user_agent` / `referer` are the `[network] upstream_user_agent` /
 /// `upstream_referer` overrides: when set they **replace** the player's value
@@ -2749,6 +2768,16 @@ async fn http_proxy_inner(
     headers: HeaderMap,
     pre: Option<KeyedUnicastPre>,
 ) -> Result<axum::response::Response, ApiResponse<Value>> {
+    let upstream_permit = state
+        .upstream_slots
+        .clone()
+        .try_acquire_owned()
+        .map_err(|_| {
+            ApiResponse::<Value>::error_with_status(
+                StatusCode::TOO_MANY_REQUESTS,
+                "Too many concurrent upstream streams",
+            )
+        })?;
     let (host, port, path, raw_query, seek_profile, pre_binding, rewrite_base, host_port) =
         if let Some(pre) = pre {
             let path = if pre.path.starts_with('/') {
@@ -2898,7 +2927,7 @@ async fn http_proxy_inner(
 
     let mut origin = match tokio::time::timeout(
         CONNECT_TIMEOUT,
-        upstream::HttpOrigin::connect(&host, port, http_iface.as_deref()),
+        upstream::HttpOrigin::connect(&host, port, http_iface.as_deref(), &state.upstream_policy),
     )
     .await
     {
@@ -3049,19 +3078,27 @@ async fn http_proxy_inner(
 
     // --- HLS playlist: buffer, de-chunk, rewrite ---------------------------
     if upstream::is_manifest(&path, content_type.as_deref()) {
-        let raw = origin.read_body(&head).await.map_err(|e| {
-            tracing::warn!(
-                "HTTP proxy playlist read failed {}:{}{}: {}",
-                host,
-                port,
-                path_query_log,
-                e
-            );
-            ApiResponse::<Value>::error_with_status(
-                StatusCode::BAD_GATEWAY,
-                format!("Failed to read upstream playlist: {}", e),
-            )
-        })?;
+        let raw = tokio::time::timeout(RESPONSE_TIMEOUT, origin.read_body(&head))
+            .await
+            .unwrap_or_else(|_| {
+                Err(std::io::Error::new(
+                    std::io::ErrorKind::TimedOut,
+                    "upstream playlist response timed out",
+                ))
+            })
+            .map_err(|e| {
+                tracing::warn!(
+                    "HTTP proxy playlist read failed {}:{}{}: {}",
+                    host,
+                    port,
+                    path_query_log,
+                    e
+                );
+                ApiResponse::<Value>::error_with_status(
+                    StatusCode::BAD_GATEWAY,
+                    format!("Failed to read upstream playlist: {}", e),
+                )
+            })?;
         let raw = if head.is_chunked() {
             upstream::decode_chunked(&raw).map_err(|e| {
                 ApiResponse::<Value>::error_with_status(
@@ -3125,7 +3162,13 @@ async fn http_proxy_inner(
     }
 
     Ok(builder
-        .body(stream_http_body(tcp, leftover, content_length, session))
+        .body(stream_http_body(
+            tcp,
+            leftover,
+            content_length,
+            session,
+            upstream_permit,
+        ))
         .unwrap())
 }
 
@@ -3155,10 +3198,11 @@ fn stream_http_body(
     first: Vec<u8>,
     content_length: Option<usize>,
     session: crate::unicast_sessions::Handle,
+    permit: tokio::sync::OwnedSemaphorePermit,
 ) -> axum::body::Body {
     axum::body::Body::from_stream(stream::unfold(
-        (tcp, first, content_length, session),
-        |(mut tcp, pending, remaining, session)| async move {
+        (tcp, first, content_length, session, permit),
+        |(mut tcp, pending, remaining, session, _permit)| async move {
             let mut pending = pending;
             let mut remaining = remaining;
             loop {
@@ -3187,7 +3231,7 @@ fn stream_http_body(
                     session.add_tx(chunk.len() as u64);
                     return Some((
                         Ok::<Bytes, io::Error>(Bytes::from(chunk)),
-                        (tcp, rest, remaining, session),
+                        (tcp, rest, remaining, session, _permit),
                     ));
                 }
                 if remaining == Some(0) {
@@ -3204,7 +3248,9 @@ fn stream_http_body(
                         chunk.truncate(n);
                         pending = chunk;
                     }
-                    Err(e) => return Some((Err(e), (tcp, Vec::new(), remaining, session))),
+                    Err(e) => {
+                        return Some((Err(e), (tcp, Vec::new(), remaining, session, _permit)))
+                    }
                 }
             }
         },
@@ -8178,19 +8224,23 @@ mod upstream_forward_headers_tests {
     }
 
     #[test]
-    fn player_headers_are_forwarded_verbatim() {
+    fn session_credentials_are_not_forwarded() {
         let hs = upstream_forward_headers(
             &hm(&[
                 ("referer", "http://portal/"),
                 ("range", "npt=0-"),
                 ("cookie", "token=abc"),
+                ("authorization", "Basic c2VjcmV0"),
+                ("proxy-authorization", "Basic cHJveHk="),
             ]),
             None,
             None,
         );
         assert_eq!(get(&hs, "referer"), Some("http://portal/"));
         assert_eq!(get(&hs, "range"), Some("npt=0-"));
-        assert_eq!(get(&hs, "cookie"), Some("token=abc"));
+        assert_eq!(get(&hs, "cookie"), None);
+        assert_eq!(get(&hs, "authorization"), None);
+        assert_eq!(get(&hs, "proxy-authorization"), None);
         // No UA from the player => engine default, plus a plain Accept.
         assert_eq!(get(&hs, "user-agent"), Some(upstream::DEFAULT_USER_AGENT));
         assert_eq!(get(&hs, "accept"), Some("*/*"));
@@ -10276,6 +10326,8 @@ mod keyed_hls_tests {
         let mut settings = Settings::default();
         settings.playback.symbolic_enabled = true;
         settings.network.unicast_interface = None;
+        // The fixture deliberately uses a loopback HTTP upstream.
+        settings.network.upstream_private_allowlist = vec!["127.0.0.1/32".into()];
         let state = Arc::new(
             AppState::new(
                 pool,

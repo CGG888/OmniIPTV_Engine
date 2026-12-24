@@ -5,7 +5,7 @@
 //! | mode    | what needs the token                                                     |
 //! |---------|--------------------------------------------------------------------------|
 //! | `off`   | nothing (default; exactly the pre-existing behaviour)                     |
-//! | `write` | every mutating method, plus the sensitive reads (`/api/config*`, `/api/logs*`, `/api/diag*`, `/api/status`, `/api/settings`, `/api/plugins*`), plus the two GETs that are not harmless (`/api/import*`, `/ws` — see `is_sensitive_read`) |
+//! | `write` | every mutating method, every `/api` read except the explicit health/metrics allowlist, plus `/ws` and `/api/import*` state-changing GETs — see `is_sensitive_read` |
 //! | `all`   | every route except the public set below, i.e. all API routes and `/ws` (the page shells stay reachable — see below) |
 //!
 //! The two page shells (`/console`, `/status`) are **public in every mode**.
@@ -203,8 +203,8 @@ fn is_mutating(method: &Method) -> bool {
     )
 }
 
-/// Reads that expose configuration, logs or live viewer data, plus the two
-/// endpoints that are dangerous without being method-mutating:
+/// Management reads are deny-by-default, including the state-changing GETs
+/// that would otherwise bypass `is_mutating`:
 ///   * `GET /api/import/m3u/url` writes channels and makes the engine fetch a
 ///     caller-supplied URL (SSRF), so it must be gated even though it is a GET;
 ///   * `/ws` pushes the same diag snapshot and log lines as `/api/diag` and
@@ -212,15 +212,10 @@ fn is_mutating(method: &Method) -> bool {
 ///     protects. A browser sends the cookie on the WebSocket handshake, so the
 ///     console keeps working once the token is stored.
 fn is_sensitive_read(path: &str) -> bool {
-    const PREFIXES: [&str; 6] = [
-        "/api/config",
-        "/api/logs",
-        "/api/diag",
-        "/api/settings",
-        "/api/plugins",
-        "/api/import",
-    ];
-    PREFIXES.iter().any(|p| path.starts_with(p)) || path == "/api/status" || path == "/ws"
+    // Management APIs are private by default. Players consume the dedicated
+    // public media/export routes, not `/api`; only health and low-level metrics
+    // remain readable for monitoring without a token.
+    (path.starts_with("/api/") && !matches!(path, "/api/health" | "/api/metrics")) || path == "/ws"
 }
 
 /// `?admin_token=<token>` (case-insensitive parameter name).
@@ -388,17 +383,14 @@ mod tests {
         assert!(gate.gate(&Method::GET, "/api/config"));
         assert!(gate.gate(&Method::GET, "/api/diag"));
         assert!(gate.gate(&Method::GET, "/api/status"));
+        assert!(gate.gate(&Method::GET, "/api/channels/1"));
+        assert!(gate.gate(&Method::GET, "/api/epg/providers"));
         // Endpoints that are not method-mutating yet still change state or leak
         // the same data as the gated reads above.
         assert!(gate.gate(&Method::GET, "/api/import/m3u/url"));
         assert!(gate.gate(&Method::GET, "/ws"));
         // Reads that a player or a monitor needs stay open.
-        for path in [
-            "/api/health",
-            "/api/channels",
-            "/api/epg/match",
-            "/api/metrics",
-        ] {
+        for path in ["/api/health", "/api/metrics"] {
             assert!(!gate.gate(&Method::GET, path), "{path} must stay open");
         }
         for path in [

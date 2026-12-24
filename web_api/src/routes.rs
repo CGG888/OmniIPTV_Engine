@@ -261,10 +261,13 @@ mod tests {
         .execute(&pool)
         .await
         .unwrap();
+        let mut settings = omni_core_logic::settings::Settings::default();
+        // Route-shape tests predate the secure default; authentication has its own coverage.
+        settings.server.admin_token_mode = "off".into();
         let state = Arc::new(
             AppState::new(
                 pool,
-                Arc::new(omni_core_logic::settings::Settings::default()),
+                Arc::new(settings),
                 "127.0.0.1:0".into(),
                 Arc::new(omni_core_network::ChannelRegistry::new(
                     omni_core_network::ChannelCfg::new(None, 0, 0, 0),

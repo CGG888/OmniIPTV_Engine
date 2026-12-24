@@ -26,10 +26,8 @@ unicast_session_idle_secs = 30
 # ── 管理鉴权（admin_token，M1-18；改后需重启生效）────────────────────────────
 # ⚠️ 本键属于 **[server]**（就是本小节）。放到 [server.security] 会被**静默忽略**
 #    （那边没有这两个字段，且解析不拒绝未知键）——这是曾经踩过的坑。
-# off（默认）= 完全不鉴权，行为与之前一致；write = 所有写操作（POST/PUT/PATCH/DELETE）
-#   + 敏感读（/api/config*、/api/logs*、/api/diag*、/api/status、/api/settings、
-#     /api/plugins*）+ 两个“非写方法但不安全”的入口（GET /api/import*、/ws ——
-#     前者会让引擎抓取并导入任意 URL，后者推送与 /api/diag 相同的诊断数据）；
+# write（默认）= 所有写操作（POST/PUT/PATCH/DELETE）+ 默认全部 /api 管理读取
+#   （仅 /api/health、/api/metrics 显式公开）+ /ws；off = 完全不鉴权。
 # all = 所有接口（含读接口）与 /ws 都要 token（即除“公开集”外的全部路由）。
 # **公开集永不需要 token**（保证播放器/M3U/导出照旧可用，且页面壳必须可打开——登录
 #   弹窗就在页面里，把页面本身拦掉会导致登出后再也进不来）：/console、/status、
@@ -38,7 +36,7 @@ unicast_session_idle_secs = 30
 # token 三来源（任一命中即通过）：query `?admin_token=<token>`、Cookie
 #   `omniiptv_admin_token=<token>`、User-Agent `OMNITOKEN/<token>`；比较为恒定时间。
 # **转发上游前一律剥离**（query 参数与 UA 标记都会被去掉），运营商不会看到本 token。
-# 注意：mode 非 off 时 admin_token 不能为空（否则进程拒绝启动，配置校验兜底）。
+# 注意：mode 非 off 且 admin_token 未配置时仍可启动，但受保护请求一律拒绝（fail-closed）。
 # 控制台 / 状态页已接线：右上角会出现「管理员登录」按钮，输入 token 后写入本机
 #   Cookie（web_api/assets/common/auth.js），之后 fetch 与 /ws 自动携带；页面本身在
 #   任何模式下都能打开，所以登出只会重新弹登录框。也可用
@@ -48,7 +46,7 @@ unicast_session_idle_secs = 30
 #   生成 token（PUT /api/config/file/fields；令牌不回显，只回 admin_token_set）。
 #   开启时会先弹确认，并把新令牌存进当前浏览器 Cookie，避免重启后把自己锁在门外；
 #   保存后仍须**重启进程**才生效。
-admin_token_mode = "off"  # off, write, all
+admin_token_mode = "write"  # off, write, all
 # admin_token = "换成你自己的随机串"
 
 [server.security]
@@ -67,6 +65,10 @@ rate_limit_rpm = 100
 # Multicast settings
 multicast_ttl = 64
 multicast_recv_buffer_mb = 16
+# 匿名上游只允许公网目的地；可信的局域网/回环源必须逐项列出 IP/CIDR。
+upstream_private_allowlist = []
+# 同时进行的 /http 与 RTSP 上游传输上限；超限返回 429。
+max_concurrent_upstreams = 128
 
 # ⚠️ 本节的三个网卡键（multicast_interface / unicast_interface / fcc_interface）除了决定
 # 收发走哪张卡之外，**还决定 /status 上"IPTV 线路"总量的统计范围**：面板顶部卡片的副行
@@ -388,7 +390,7 @@ max_file_size_mb = 100
 max_files = 5
 
 # ============================================================================
-# [playback] — 符号播放入口 / keyed 导出（默认关闭，旧列表逐字节不变）
+# [playback] — 符号播放入口 / keyed 导出（默认开启；需要兼容旧地址时可显式切回 legacy）
 # ============================================================================
 # symbolic_enabled = true 后：
 #   - 开放 `/play/<频道key>[/<源key>][/<子路径>]`（组播仍走前端零拷贝；单播复用现有代理）；
@@ -397,7 +399,7 @@ max_files = 5
 #   - 运营商地址与 accountinfo/fcc 等参数由引擎注入，不再出现在对外列表。
 # 旧 `/rtp/<ip:port>`、`/rtsp/<host>/<path>`、`/http/<host>/<path>` 始终保留。
 [playback]
-symbolic_enabled = false          # 总开关：/play 路由与 keyed 导出
-export_style = "legacy"           # 默认导出风格：legacy=运营商原始地址 | play=key 短地址（需 symbolic_enabled=true）
+symbolic_enabled = true           # 总开关：/play 路由与 keyed 导出
+export_style = "play"             # 默认导出风格：legacy=运营商原始地址 | play=key 短地址（需 symbolic_enabled=true）
                                   # 控制台“对外接口”对 M3U/JSON/TXT 的默认/Key 入口各有独立开关（settings 表）
-include_https = true              # keyed 导出保留 https 直连源（无 TLS 代理，引擎不在链路）
+include_https = false             # keyed 导出默认跳过 https 直连源（无 TLS 代理，引擎不在链路）

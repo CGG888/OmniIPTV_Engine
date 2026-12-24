@@ -285,6 +285,27 @@ impl IptvInterface {
     /// of being frozen into its own row.
     fn to_api_json(&self, items: &[IptvInterface]) -> Value {
         let mut value = self.to_json();
+        let mut redacted: Vec<&str> = Vec::new();
+        // Credentials never leave the server once stored. The edit form shows
+        // an empty protected field; leaving it empty keeps the stored value,
+        // while entering a new value replaces it. This also hides values on
+        // read-only list responses consumed by other browser tabs.
+        if mask_url(&self.url) != self.url {
+            value["url"] = json!(REDACTED_FIELD);
+            redacted.push("url");
+        }
+        for (key, field, present) in [
+            ("headers", "headers", !self.headers.is_empty()),
+            ("account", "account", !self.account.is_empty()),
+            ("stb_mac", "stb_mac", !self.stb_mac.is_empty()),
+            ("eds_url", "eds_url", !self.eds_url.is_empty()),
+        ] {
+            if present {
+                value[field] = json!(REDACTED_FIELD);
+                redacted.push(key);
+            }
+        }
+        value["redacted_fields"] = json!(redacted);
         let (effective, source) = if self.role.eq_ignore_ascii_case("supplement") {
             supplement_fcc(&Draft::from_model(self), items)
         } else {
@@ -336,7 +357,11 @@ pub struct InterfaceInput {
     pub seek_end_name: Option<String>,
     pub seek_offset: Option<String>,
     pub default_timezone: Option<String>,
+    /// Existing row used to supply protected fields during preview/auth-test.
+    pub id: Option<i64>,
 }
+
+const REDACTED_FIELD: &str = "••••••••";
 
 /// Draft used to build a playlist before (or without) persisting it.
 #[derive(Debug, Clone)]
@@ -3266,11 +3291,34 @@ pub async fn delete(State(state): State<Arc<AppState>>, Path(id): Path<i64>) -> 
 }
 
 /// POST /api/iptv/interfaces/preview — capture without saving/binding.
+async fn draft_for_preview(db: &sqlx::SqlitePool, input: &InterfaceInput) -> Result<Draft, String> {
+    let mut draft = Draft::from_input(input);
+    if let Some(id) = input.id.filter(|id| *id > 0) {
+        let saved = Draft::from_model(&get_interface(db, id).await?);
+        for (field, stored) in [
+            (&mut draft.url, saved.url),
+            (&mut draft.account, saved.account),
+            (&mut draft.password, saved.password),
+            (&mut draft.stb_mac, saved.stb_mac),
+            (&mut draft.eds_url, saved.eds_url),
+            (&mut draft.headers, saved.headers),
+        ] {
+            if field.is_empty() {
+                *field = stored;
+            }
+        }
+    }
+    Ok(draft)
+}
+
 pub async fn preview_draft(
     State(state): State<Arc<AppState>>,
     Json(input): Json<InterfaceInput>,
 ) -> impl IntoResponse {
-    let mut draft = Draft::from_input(&input);
+    let mut draft = match draft_for_preview(&state.db, &input).await {
+        Ok(d) => d,
+        Err(e) => return ApiResponse::<Value>::error(e).into_response(),
+    };
     if let Err(e) = inherit_url_only_supplement_region(&state.db, &mut draft).await {
         return ApiResponse::<Value>::error(e).into_response();
     }
@@ -3297,8 +3345,14 @@ pub async fn preview_draft(
 /// The console "测试鉴权" button uses this to verify account/password/MAC, the
 /// EDS address and the egress interface before saving the interface: it returns
 /// the handshake trace, the discovered EPG node and a channel sample.
-pub async fn auth_test(Json(input): Json<InterfaceInput>) -> impl IntoResponse {
-    let draft = Draft::from_input(&input);
+pub async fn auth_test(
+    State(state): State<Arc<AppState>>,
+    Json(input): Json<InterfaceInput>,
+) -> impl IntoResponse {
+    let draft = match draft_for_preview(&state.db, &input).await {
+        Ok(d) => d,
+        Err(e) => return ApiResponse::<Value>::error(e).into_response(),
+    };
     if draft.auth_mode != "eds" {
         return ApiResponse::<Value>::error_with_status(
             StatusCode::BAD_REQUEST,

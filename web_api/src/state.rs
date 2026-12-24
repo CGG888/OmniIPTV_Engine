@@ -196,6 +196,10 @@ pub struct AppState {
     /// Symbolic playback catalog (`/play` keys -> source records). Shared with
     /// the front server through [`PlaybackCatalog::lookup`].
     pub playback_catalog: Arc<PlaybackCatalog>,
+    /// Destination policy for anonymous unicast proxy requests.
+    pub upstream_policy: Arc<crate::upstream_policy::UpstreamPolicy>,
+    /// Bounds simultaneous upstream transfers; held for the response body's lifetime.
+    pub upstream_slots: Arc<tokio::sync::Semaphore>,
 }
 
 /// Interface names `[network]` declares as the engine's IPTV line(s).
@@ -316,6 +320,12 @@ impl AppState {
             playback_catalog.rebuild(&db, &settings, &channels).await;
         }
 
+        let upstream_policy = Arc::new(crate::upstream_policy::UpstreamPolicy::from_allowlist(
+            &settings.network.upstream_private_allowlist,
+        ));
+        let upstream_slots = Arc::new(tokio::sync::Semaphore::new(
+            settings.network.max_concurrent_upstreams.clamp(1, 4096),
+        ));
         let state = Self {
             db,
             settings,
@@ -341,6 +351,8 @@ impl AppState {
             host_stats: HostStats::start(iptv_ifaces),
             playback_traffic,
             playback_catalog,
+            upstream_policy,
+            upstream_slots,
         };
 
         // Start the no-data watchdog (auto source switch + persistence of the
