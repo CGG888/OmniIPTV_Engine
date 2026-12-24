@@ -5520,3 +5520,25 @@ iStore 包与元数据格式校验通过，但桌面入口集成与真机安装�
 2026-12-24 14:08：修复提交 `9542b3a`；根因是重复绑定同一 DOM 节点的 click 监听。实机部署验证控制台脚本已更新。
 
 > 最后更新：2026-12-24 14:08
+# [2026-12-24] [feat]：运营商 EPG 优先 + 第三方补缺 + 随源联动 + EPG 页面重设计
+
+## 背景
+
+分析确认广东电信门户 EPG 可抓取（约 7 天历史 + 最多 3 天未来），需将其作为第一优先级来源，第三方 XMLTV 补缺；需与官方源抓取联动，并重做 EPG 页面。
+
+## 任务清单
+
+- [x] 1. [core/epg]：`epg_store` 新增 provider kind `operator`（`url=interface:<id>`）、`provider_priorities`、`canonical_key_map`、`overlay_programs`（高优先级占先、低优先级裁剪到空档）；`programs_on_date` 与 `epg_export::collect_export` 全链路应用叠加。
+- [x] 2. [auth/session]：`auth.rs` 抽出 `OperatorSession`/`open_operator_session`，频道抓取与运营商 EPG 共用 EDS/OAuth 会话；修正重构后丢失的 `des_impl` 内联模块。
+- [x] 3. [operator]：新增 `web_api/src/epg_operator.rs`：自动创建/复用 operator provider（默认 priority -100）、并行抓取运营商 playbill、门户频道名→逻辑频道 canonical key 映射、写入 `epg_cache`；测试映射单测。
+- [x] 4. [source sync]：官方 EDS 接口 `fetch?apply=1` 与定时抓取成功后自动排队 operator EPG；EPG job 正在运行时轮询排队；返回 `epg_sync`；`ensure_all_providers` 启动即补齐。
+- [x] 5. [xmltv]：XMLTV 抓取将关联 feed key 重写到逻辑频道 canonical key，并清理被取代旧 feed key 行；调度轮次按优先级先运营商后第三方。
+- [x] 6. [api/ui]：新增 `GET /api/epg/overview`（实际覆盖/按天矩阵/分组真实覆盖/源联动/优先级）；state providers 附缓存统计与接口联动；重写 `09_epg.js` EPG Tab（概览→链路→每日覆盖→任务→Provider 优先级→调试→分组→容量），HTML 副标题更新。
+- [x] 7. [test/device]：WSL `cargo test --workspace` 全绿（core_logic 58 / core_network 102 / qos_engine 10 / web_api 193 / 主程序 1 = **364 passed**）；musl sha256 `887fa33c…` 部署实机，官方源刷新自动创建 operator provider #2 并触发 EPG，运营商 45,575 条 / 38,161 条有效（128 频道）、第三方 109,131 条 / 165 频道；今日实际覆盖 175/219（运营商 128 + 第三方补缺 47），`广东4K` 运营商 18 条正常显示，`CCTV-1综合` 节目 provider 为运营商，源抓取响应 `epg_sync.started=true`。
+- [x] 8. [docs/release]：更新开发参考/todo/更新日志，提交 `73368d1` 并推送 `github/main`。
+
+## Review
+
+2026-12-24 20:40：完成运营商 EPG 优先+第三方补缺链路与 EPG 页面重设计；代码提交 `73368d1`。实机验证官方源抓取联动、运营商/第三方叠加、`/api/epg/overview` 与页面脚本均生效；今日覆盖 175/219（运营商 128、第三方补缺 47、缺 44）。
+
+> 最后更新：2026-12-24 20:40
