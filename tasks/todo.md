@@ -5453,7 +5453,7 @@ iStore 包与元数据格式校验通过，但桌面入口集成与真机安装�
 - [x] 2. [ledger]：移除台账“当前”区 11 条已完成 `[x]` 行；按实际代码修正 FEEDBACK-016-FCC、EXPORT-GROUP-NORM、REGION-SOURCES、SNAPSHOT、RX-TX-SCOPE、FCC-DROP3、FCC-DROP4、USP 的进度与提交引用。
 - [x] 3. [changelog]：补记 `ec30157`、`98424e3`、`1a16697`、`79c386e`、`9b92dcc`；追加失效哈希（`4f13e19`/`4ae8a9a`）与误引提交（`8a25b40`）勘误。
 - [x] 4. [todo]：勾选已由后续提交/日志证实的 3 个陈旧项（v0.1.10 #5、Pages #6、playback 方案 #3）；其余未验证/进行中项保持未勾并记录原因。
-- [ ] 5. [verify/commit]：仅文档改动，检查 `git diff --check` 与改动文件，提交并推送 `github/main`（纯文档免门禁）；已本地提交 `20fb660`，推送被凭据存储权限（`unable to write credential store: Permission denied`）与本地门禁 agent `127.0.0.1:18546` 不可达拦下，待恢复后重推。
+- [x] 5. [verify/commit]：仅文档改动，检查 `git diff --check` 与改动文件，提交并推送 `github/main`（纯文档免门禁）；本地提交 `20fb660`/`85e1bf3`，后随 `9b92dcc..154d995` 成功推送。
 
 ## Review
 
@@ -5474,11 +5474,10 @@ iStore 包与元数据格式校验通过，但桌面入口集成与真机安装�
 - [x] 4. [export]：`cctv_key` 兼容 `CCTV-5`/`CCTV5`/`CCTV-5+`/`CCTV5+体育…`/全角加号，`CCTV-5+` 与 `CCTV-5` 同号相邻排序。
 - [x] 5. [test]：WSL `cargo fmt --all`、`cargo test --workspace` 全绿（core_logic 56 / core_network 102 / qos_engine 10 / web_api 191 / 主程序 1 = **360 passed**）；新增别名/全角加号/官方刷新折叠集成用例。
 - [x] 6. [device]：amd64 musl 二进制 sha256 `3456455ebb137a73…` 部署 `192.168.88.254:2222`（备份 `/root/omni-backups/pre-import-norm-20261224-125516`），不恢复 DB 实测：官方抓取更新后 148 频道无重复，`广东体育`/`广东4K`/`广东卫视4k` 各合一，`CCTV-14` 在央视；补全后 219 频道；`CCTV-5` 组播仅 `239.77.0.34/.170/.177`，`CCTV-5+` 为 `239.77.0.87/.31`，无交叉；导出 CCTV-5 与 CCTV-5+ 相邻（第 35–43 条）；补全连续 3 次 `imported=0 / stale_channels_removed=0`。
-- [ ] 7. [docs/release]：更新 todo/台账/文档更新日志/开发参考；提交 `f1cc5c3` 并推送 `github/main`（推送状态见 Review）。
+- [x] 7. [docs/release]：更新 todo/台账/文档更新日志/开发参考；提交 `f1cc5c3`、`154d995` 已推送 `github/main`（`9b92dcc..154d995`）。
 
 ## Review
 
-2026-12-24 13:01：代码修复与实机验证完成，本地提交 `f1cc5c3`。WSL 全量测试 360 passed。设备未恢复 DB：官方抓取按规范 tvg-id 分组并折叠既有重复行（`duplicates_removed=3` → 148 频道，随后补全导入 71 个源使总数 219 且无重复），`CCTV-5` 不再混入 `CCTV-5+` 的 `239.77.0.87`/全角加号通道，`CCTV-14` 分组为央视、导出中 CCTV-5+ 紧随 CCTV-5；补全第 2/3 次及官方刷新后再次补全都为 `imported=0 / duplicates_removed=0 / stale_channels_removed=0 / errors=[]`。待推送（此前推送受本地凭据存储与门禁 agent 影响）。
+2026-12-24 13:01：代码修复与实机验证完成，本地提交 `f1cc5c3`。WSL 全量测试 360 passed。设备未恢复 DB：官方抓取按规范 tvg-id 分组并折叠既有重复行（`duplicates_removed=3` → 148 频道，随后补全导入 71 个源使总数 219 且无重复），`CCTV-5` 不再混入 `CCTV-5+` 的 `239.77.0.87`/全角加号通道，`CCTV-14` 分组为央视、导出中 CCTV-5+ 紧随 CCTV-5；补全第 2/3 次及官方刷新后再次补全都为 `imported=0 / duplicates_removed=0 / stale_channels_removed=0 / errors=[]`。已推 `github/main`（`9b92dcc..154d995`，代码 `f1cc5c3` + 文档 `154d995`）。
 
 > 最后更新：2026-12-24 13:01
-
