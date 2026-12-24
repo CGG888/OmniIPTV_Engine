@@ -133,7 +133,10 @@ systemctl daemon-reload && systemctl enable --now omniiptv-engine
 |------|------|------|
 | **M3U 订阅（推荐）** | `http://<主机>:8080/iptv.m3u` | 多源、质量标签、回看标签齐全；`/iptv.m3u8` 同义 |
 | JSON 列表 | `/iptv.json` | TVBox / 影视壳风格 |
+| TXT 列表 | `/iptv.txt` | 纯文本 `频道名,URL`，默认 `分组,#genre#`；不支持回看/台标/EPG |
 | EPG | `/epg.xml`（或 `/epg.xml.gz`） | XMLTV；M3U 头里已写 `x-tvg-url` |
+
+导出地址支持 `?style=legacy|play`：`legacy`（默认）=引擎代理的运营商原始地址/参数；`play`（需 `[playback] symbolic_enabled=true`）= `/play/<频道key>[/<源key>]` 短地址（隐藏运营商地址/账号参数）。控制台「对外接口」提供 6 个入口（M3U/JSON/TXT × 默认/Key 模式）并各有独立开关。
 
 回看需要播放器支持 `catchup` / `catchup-source` 模板（SrcBox、Televizo 等），细节见 [使用参考](tasks/docs/使用参考.md)。
 
@@ -143,7 +146,7 @@ systemctl daemon-reload && systemctl enable --now omniiptv-engine
 - 多网卡网关必须设 `unicast_interface`（指向 IPTV 专网口），组播走 `multicast_interface`。
 - 改 `config.toml` 后需**重启进程**；控制台「设置」页里的网络热参数与端口可即时生效（保存后按提示重启）。
 - 管理鉴权在 `[server] admin_token_mode`（`off` / `write` / `all`），控制台「设置 → 服务器 / 网络参数」可切换并一键生成 token。
-- 可选 `[playback]`：开启 `symbolic_enabled = true` 后提供 `/play/<频道key>[/<源key>]` 符号播放地址，`export_style = "play"` 可把 `/iptv.m3u` 导出为短地址（运营商地址/账号参数由引擎注入、不再出现在列表；旧地址与 legacy 导出始终保留；默认关闭）。
+- 可选 `[playback]`：开启 `symbolic_enabled = true` 后提供 `/play/<频道key>[/<源key>]` 符号播放地址，`export_style = "play"` 可把 `/iptv.m3u` 导出为短地址（运营商地址/账号参数由引擎注入、不再出现在列表；旧地址与 legacy 导出始终保留；默认关闭）。`export_style` 默认 `legacy`（原始地址风格），控制台「对外接口」可按入口独立开关 6 种导出。
 
 回看 / 时移、常见问题、接口一览、架构与鉴权细节见 [使用参考](tasks/docs/使用参考.md)。
 
@@ -167,4 +170,4 @@ systemctl daemon-reload && systemctl enable --now omniiptv-engine
 
 ---
 
-> 最后更新：2026-12-24 03:12
+> 最后更新：2026-12-24 12:00

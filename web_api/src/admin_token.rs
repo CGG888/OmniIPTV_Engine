@@ -19,7 +19,7 @@
 //! The **public set** is never gated, whatever the mode: the two page shells
 //! (`/console`, `/status`), playback and export routes a player, TV or M3U list
 //! depends on (`/stream/*`, `/rtp/*`, `/udp/*`, `/live/*`, `/rtsp/*`, `/http/*`,
-//! `/iptv.m3u`, `/iptv.m3u8`, `/iptv.json`, `/epg`, `/epg.xml`, `/epg.xml.gz`,
+//! `/iptv.m3u`, `/iptv.m3u8`, `/iptv.json`, `/iptv.txt`, `/epg`, `/epg.xml`, `/epg.xml.gz`,
 //! `/logos/*`), the embedded assets (`/assets/*`, `/favicon.ico`) and
 //! `/api/health` (deployment probes).
 //!
@@ -429,6 +429,7 @@ mod tests {
         for path in [
             "/iptv.m3u8",
             "/iptv.json",
+            "/iptv.txt",
             "/epg",
             "/epg.xml.gz",
             "/logos/cctv1.png",

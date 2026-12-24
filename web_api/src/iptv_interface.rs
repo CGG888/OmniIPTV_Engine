@@ -1342,44 +1342,96 @@ fn is_paid_channel(name: &str) -> bool {
     PAID.iter().any(|keyword| lower.contains(keyword))
 }
 
-/// Heuristic group used when `group_rule = "auto"`. The eight output names are
-/// the console's canonical groups: 央视, 卫视, 4K频道, 地方频道, 付费频道,
-/// 少儿频道, 广州频道, 深圳频道. Unknown local stations fall back to 地方频道
-/// rather than an open-ended "other" bucket.
+/// Heuristic group used when `group_rule = "auto"`. The nine canonical groups
+/// (ordered for export): 央视, 卫视, 4K频道, 央视网台, 付费频道, 少儿频道,
+/// 教育频道, 体育频道, 地方台. Regional buckets (广州频道/深圳频道/地方频道)
+/// are intentionally gone — every local station lands in 地方台.
+///
+/// Precedence: 4K → 少儿 → 教育 → 央视主频道(CCTV/CGTN) → 体育 → 央视网台
+/// → 付费 → 卫视 → 地方台. CCTV-5 / CCTV-5+ stay in 央视 (never 体育), while
+/// paid CCTV-network channels (央视台球/精品/风云… ) land in 央视网台 (their
+/// sports subset, e.g. 风云足球/高尔夫网球/睛彩篮球, goes to 体育频道).
 pub fn auto_group(name: &str) -> String {
     let n = name.trim();
     let lower = n.to_ascii_lowercase();
     if lower.contains("4k") || n.contains("超高清") || n.contains("2160") {
         return "4K频道".into();
     }
-    // Kids first: `CCTV-14少儿` also starts with `CCTV`, but the children's
-    // block stays separate from 央视 (嘉佳卡通/卡酷少儿/优漫卡通/少儿动画…).
     const KIDS: [&str; 8] = [
         "少儿", "卡通", "动漫", "儿童", "亲子", "动画", "青少", "炫动",
     ];
     if KIDS.iter().any(|k| n.contains(k)) {
         return "少儿频道".into();
     }
-    // Digital pay channels such as 央视台球 and 央视精品 are named after the
-    // broadcaster too, so recognize the distinctive paid lineup before the
-    // broad CCTV/央视频道 match.
+    const EDU: [&str; 7] = [
+        "教育",
+        "cetv",
+        "中教",
+        "中学生",
+        "早期教育",
+        "公开课",
+        "学堂",
+    ];
+    if EDU.iter().any(|k| lower.contains(k)) {
+        return "教育频道".into();
+    }
+    // CCTV main family (CCTV-5/5+ included) stays 央视. 央视台球/精品 do not
+    // start with CCTV, so they fall through to sports / 央视网台 below.
+    if lower.starts_with("cctv") || lower.starts_with("cgtn") || lower.contains("cgtn") {
+        return "央视".into();
+    }
+    const SPORTS: [&str; 11] = [
+        "体育",
+        "足球",
+        "篮球",
+        "网球",
+        "台球",
+        "高尔夫",
+        "汽摩",
+        "搏击",
+        "武术",
+        "赛事",
+        "竞技",
+    ];
+    if SPORTS.iter().any(|k| lower.contains(k)) {
+        return "体育频道".into();
+    }
+    // CCTV-network pay channels (IPTV-央视网台 lineup + 央视 brand).
+    const CCTV_PAY: [&str; 17] = [
+        "央视",
+        "风云",
+        "第一剧场",
+        "怀旧剧场",
+        "世界地理",
+        "老故事",
+        "兵器科技",
+        "卫生健康",
+        "女性时尚",
+        "电视指南",
+        "发现之旅",
+        "国学",
+        "书画",
+        "天元围棋",
+        "求索纪录",
+        "快乐垂钓",
+        "中国天气",
+    ];
+    if CCTV_PAY.iter().any(|k| n.contains(k)) {
+        return "央视网台".into();
+    }
+    const CCTV_PAY_MORE: [&str; 2] = ["财富天下", "环球奇观"];
+    if CCTV_PAY_MORE.iter().any(|k| n.contains(k)) {
+        return "央视网台".into();
+    }
+    // Digital pay channels such as 睛彩 / IPTV interactive / 爱系列 / PPTV.
     if is_paid_channel(n) {
         return "付费频道".into();
-    }
-    if lower.starts_with("cctv") || n.contains("央视") || lower.contains("cgtn") {
-        return "央视".into();
     }
     // Satellite stations stay in 卫视 even when their city is 广州/深圳.
     if n.contains("卫视") {
         return "卫视".into();
     }
-    if n.contains("广州") {
-        return "广州频道".into();
-    }
-    if n.contains("深圳") {
-        return "深圳频道".into();
-    }
-    "地方频道".into()
+    "地方台".into()
 }
 
 /// Quality class of one portal channel. The console inventory only carries
@@ -3886,17 +3938,17 @@ mod tests {
         );
         let expected = concat!(
             "#EXTM3U x-tvg-url=\"http://epg.example/e.xml\"\n",
-            "#EXTINF:-1 tvg-id=\"gz\" tvg-name=\"广州综合\" group-title=\"广州频道\" ",
+            "#EXTINF:-1 tvg-id=\"gz\" tvg-name=\"广州综合\" group-title=\"地方台\" ",
             "tvg-logo=\"http://logo.example/gz.png\" catchup=\"append\" ",
             "catchup-source=\"http://cdn.example/play?start={b},end={e}\" catchup-days=\"7\" ",
             "vendor-private=\"keep me\",广州综合\n",
             "http://cdn.example/live/gz?token=a%20b&quality=hd\n",
-            "#EXTINF:-1 tvg-id=\"hz\" tvg-name=\"惠州综合\" group-title=\"地方频道\" ",
+            "#EXTINF:-1 tvg-id=\"hz\" tvg-name=\"惠州综合\" group-title=\"地方台\" ",
             "tvg-logo=\"http://logo.example/hz.png\" catchup=\"append\" ",
             "catchup-source=\"http://cdn.example/play?start={b},end={e}\" catchup-days=\"7\" ",
             "vendor-private=\"keep me\",惠州综合\n",
             "rtp://239.1.2.3:5146?fcc=203.0.113.9:8027\n",
-            "#EXTINF:-1 tvg-id=\"dg\" group-title=\"地方频道\",东莞新闻综合高清\n",
+            "#EXTINF:-1 tvg-id=\"dg\" group-title=\"地方台\",东莞新闻综合高清\n",
             "http://cdn.example/live/dg?token=x%20y\n",
             "#EXTINF:-1 tvg-id=\"cctv1\" group-title=\"央视\",CCTV-1综合\n",
             "rtp://239.1.2.4:5146\n"
@@ -3914,7 +3966,7 @@ mod tests {
         assert_eq!(captured.rows.len(), 4);
         assert_eq!(captured.rows[0]["name"], "广州综合");
         assert_eq!(captured.rows[0]["tvg_id"], "gz");
-        assert_eq!(captured.rows[0]["group"], "广州频道");
+        assert_eq!(captured.rows[0]["group"], "地方台");
         assert_eq!(captured.rows[0]["logo"], "http://logo.example/gz.png");
         assert_eq!(
             captured.rows[0]["sources"][0],
@@ -3922,7 +3974,7 @@ mod tests {
         );
         assert_eq!(captured.rows[1]["name"], "惠州综合");
         assert_eq!(captured.rows[1]["tvg_id"], "hz");
-        assert_eq!(captured.rows[1]["group"], "地方频道");
+        assert_eq!(captured.rows[1]["group"], "地方台");
         assert_eq!(captured.rows[1]["logo"], "http://logo.example/hz.png");
         assert_eq!(
             captured.rows[1]["sources"][0],
@@ -3934,7 +3986,7 @@ mod tests {
         );
         assert_eq!(captured.rows[1]["catchup_days"], 7);
         assert_eq!(captured.rows[2]["name"], "东莞新闻综合高清");
-        assert_eq!(captured.rows[2]["group"], "地方频道");
+        assert_eq!(captured.rows[2]["group"], "地方台");
         assert_eq!(
             captured.rows[2]["sources"][0],
             "http://cdn.example/live/dg?token=x%20y"
@@ -3994,12 +4046,12 @@ mod tests {
         assert_eq!(
             groups,
             [
-                "广州频道",
-                "深圳频道",
+                "地方台",
+                "地方台",
                 "卫视",
                 "央视",
                 "央视",
-                "付费频道",
+                "体育频道",
                 "4K频道"
             ]
         );
@@ -4446,25 +4498,44 @@ mod tests {
         assert_eq!(auto_group("嘉佳卡通"), "少儿频道");
         assert_eq!(auto_group("优漫卡通"), "少儿频道");
         assert_eq!(auto_group("少儿动画"), "少儿频道");
-        assert_eq!(auto_group("广州综合"), "广州频道");
-        assert_eq!(auto_group("深圳都市"), "深圳频道");
+        assert_eq!(auto_group("广州综合"), "地方台");
+        assert_eq!(auto_group("深圳都市"), "地方台");
         assert_eq!(auto_group("深圳卫视"), "卫视");
-        assert_eq!(auto_group("广东珠江"), "地方频道");
-        assert_eq!(auto_group("HZTV-1高清"), "地方频道");
-        assert_eq!(auto_group("东莞新闻综合高清"), "地方频道");
-        assert_eq!(auto_group("CETV-1"), "付费频道");
+        assert_eq!(auto_group("广东珠江"), "地方台");
+        assert_eq!(auto_group("HZTV-1高清"), "地方台");
+        assert_eq!(auto_group("东莞新闻综合高清"), "地方台");
+        assert_eq!(auto_group("CETV-1"), "教育频道");
+        assert_eq!(auto_group("山东教育"), "教育频道");
+        assert_eq!(auto_group("山东教育卫视"), "教育频道");
+        assert_eq!(auto_group("中学生"), "教育频道");
+        assert_eq!(auto_group("早期教育"), "教育频道");
+        assert_eq!(auto_group("现代教育"), "教育频道");
         assert_eq!(auto_group("PPTV-1"), "付费频道");
-        assert_eq!(auto_group("百视通体育直播室1"), "付费频道");
-        assert_eq!(auto_group("兵器科技"), "付费频道");
-        assert_eq!(auto_group("快乐垂钓"), "付费频道");
-        assert_eq!(auto_group("求索纪录"), "付费频道");
-        // Pay channels whose names start with 央视 must not fall into 央视.
-        assert_eq!(auto_group("央视台球"), "付费频道");
-        assert_eq!(auto_group("央视精品"), "付费频道");
-        assert_eq!(auto_group("高尔夫网球"), "付费频道");
-        assert_eq!(auto_group("经济科教"), "地方频道");
-        assert_eq!(auto_group("南方购物"), "地方频道");
+        assert_eq!(auto_group("百视通体育直播室1"), "体育频道");
+        assert_eq!(auto_group("爱体育"), "体育频道");
+        assert_eq!(auto_group("广东体育"), "体育频道");
+        assert_eq!(auto_group("广东体育超清"), "体育频道");
+        assert_eq!(auto_group("深圳体育健康高清"), "体育频道");
+        assert_eq!(auto_group("风云足球"), "体育频道");
+        assert_eq!(auto_group("高尔夫网球"), "体育频道");
+        assert_eq!(auto_group("睛彩竞技高清"), "体育频道");
+        assert_eq!(auto_group("睛彩篮球高清"), "体育频道");
+        assert_eq!(auto_group("睛彩广场舞高清"), "付费频道");
+        assert_eq!(auto_group("兵器科技"), "央视网台");
+        assert_eq!(auto_group("快乐垂钓"), "央视网台");
+        assert_eq!(auto_group("求索纪录"), "央视网台");
+        assert_eq!(auto_group("世界地理"), "央视网台");
+        assert_eq!(auto_group("第一剧场"), "央视网台");
+        assert_eq!(auto_group("风云剧场"), "央视网台");
+        // Paid CCTV-network channels land in 央视网台 / 体育, not 央视 or 付费.
+        assert_eq!(auto_group("央视台球"), "体育频道");
+        assert_eq!(auto_group("央视精品"), "央视网台");
+        assert_eq!(auto_group("央视文化精品高清"), "央视网台");
+        assert_eq!(auto_group("经济科教"), "地方台");
+        assert_eq!(auto_group("南方购物"), "地方台");
         assert_eq!(auto_group("北京卫视4K"), "4K频道");
+        assert_eq!(auto_group("广东4K"), "4K频道");
+        assert_eq!(auto_group("广东卫视4K"), "4K频道");
         // Two distinct channels: the plus sign must never be normalized away.
         assert_eq!(auto_group("CCTV-5体育"), "央视");
         assert_eq!(auto_group("CCTV-5+体育"), "央视");

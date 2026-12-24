@@ -32,6 +32,12 @@ pub const KEY_SOURCE_FOLLOW_ENABLED: &str = "source_follow_enabled";
 /// defaulting to ON when the row is absent.
 pub const KEY_EXPORT_M3U_ENABLED: &str = "export_m3u_enabled";
 pub const KEY_EXPORT_JSON_ENABLED: &str = "export_json_enabled";
+/// Per-entry switches for the keyed (`?style=play`) variants and TXT exports.
+/// Each export endpoint is gated by the switch of the style it resolves to.
+pub const KEY_EXPORT_M3U_PLAY_ENABLED: &str = "export_m3u_play_enabled";
+pub const KEY_EXPORT_JSON_PLAY_ENABLED: &str = "export_json_play_enabled";
+pub const KEY_EXPORT_TXT_ENABLED: &str = "export_txt_enabled";
+pub const KEY_EXPORT_TXT_PLAY_ENABLED: &str = "export_txt_play_enabled";
 /// Runtime EPG/logos configuration (one JSON blob; overrides `[epg]` /
 /// `[epg.logo]` while present — the settings-page "EPG / 台标" panel).
 pub const KEY_EPG_CFG: &str = "epg_cfg";

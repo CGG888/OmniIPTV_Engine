@@ -392,11 +392,12 @@ max_files = 5
 # ============================================================================
 # symbolic_enabled = true 后：
 #   - 开放 `/play/<频道key>[/<源key>][/<子路径>]`（组播仍走前端零拷贝；单播复用现有代理）；
-#   - `/iptv.m3u` / `/iptv.json` 可用 `?style=play` 导出 key 地址（key 持久化在
+#   - `/iptv.m3u` / `/iptv.json` / `/iptv.txt` 可用 `?style=play` 导出 key 地址（key 持久化在
 #     playback_channel_keys / playback_source_keys，重抓/排序不改变）；
 #   - 运营商地址与 accountinfo/fcc 等参数由引擎注入，不再出现在对外列表。
 # 旧 `/rtp/<ip:port>`、`/rtsp/<host>/<path>`、`/http/<host>/<path>` 始终保留。
 [playback]
 symbolic_enabled = false          # 总开关：/play 路由与 keyed 导出
-export_style = "legacy"           # 默认导出风格：legacy | play（需 symbolic_enabled=true）
+export_style = "legacy"           # 默认导出风格：legacy=运营商原始地址 | play=key 短地址（需 symbolic_enabled=true）
+                                  # 控制台“对外接口”对 M3U/JSON/TXT 的默认/Key 入口各有独立开关（settings 表）
 include_https = true              # keyed 导出保留 https 直连源（无 TLS 代理，引擎不在链路）

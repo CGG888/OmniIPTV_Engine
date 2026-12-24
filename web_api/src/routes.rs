@@ -104,6 +104,9 @@ pub fn create_router(state: Arc<AppState>) -> Router {
             "/channels/dedupe-sources",
             post(handlers::dedupe_channel_sources),
         )
+        // Channel maintenance: merge alias-duplicate channels + re-derive the
+        // nine auto groups (respecting meta_locks); `?apply=1` writes.
+        .route("/channels/normalize", post(handlers::normalize_channels))
         // Stream control (console "断开")
         .route("/stream/disconnect", post(handlers::disconnect_group))
         // Unicast / catch-up session control (/status raw rows)
@@ -217,6 +220,7 @@ pub fn create_router(state: Arc<AppState>) -> Router {
         .route("/iptv.m3u", get(playlist_export::export_m3u))
         .route("/iptv.m3u8", get(playlist_export::export_m3u))
         .route("/iptv.json", get(playlist_export::export_json))
+        .route("/iptv.txt", get(playlist_export::export_txt))
         .with_state(state.clone())
         .layer(middleware::from_fn_with_state(state, admin_token_gate))
         .fallback(fallback_handler)

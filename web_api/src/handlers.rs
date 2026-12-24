@@ -3583,12 +3583,88 @@ fn channel_identity(entry: &ParsedM3uEntry) -> String {
     }
 }
 
+/// Strip trailing quality/test markers so variants of the same channel share
+/// one identity (`湖南卫视超清` → `湖南卫视`, `金鹰纪实超清测试` → `金鹰纪实`).
+fn strip_quality_markers(raw: &str) -> String {
+    let mut s = raw.trim().to_string();
+    loop {
+        let mut hit = false;
+        for sfx in [
+            "超清测试",
+            "高清测试",
+            "超清",
+            "高清",
+            "标清",
+            "HD",
+            "hd",
+            "SD",
+            "sd",
+        ] {
+            if let Some(stripped) = s.strip_suffix(sfx) {
+                let t = stripped.trim_end().to_string();
+                if !t.is_empty() {
+                    s = t;
+                    hit = true;
+                    break;
+                }
+            }
+        }
+        if !hit {
+            break;
+        }
+    }
+    s
+}
+
+/// Canonical identity of a 4K/UHD spelling: folds quality descriptors while
+/// keeping the station stem, so `广东4K超高清 窄色域 30`, `广东4K 宽色域AVS2(4k)`
+/// and `广东4K 4K` share `广东4k`, while `广东4K` and `广东卫视4K` stay distinct.
+fn canonical_4k_key(raw: &str) -> String {
+    let mut s = raw.to_lowercase();
+    for token in [
+        "超高清",
+        "超清",
+        "高清",
+        "窄色域",
+        "宽色域",
+        "avs2+",
+        "avs2",
+        "avs+",
+        "avs",
+        "hdr10",
+        "hdr",
+        "2160p",
+        "2160",
+        "60p",
+        "50p",
+        "25p",
+        "30p",
+        "25帧",
+        "30帧",
+        "50帧",
+        "60帧",
+        "4k",
+    ] {
+        s = s.replace(token, " ");
+    }
+    let kept = s
+        .split_whitespace()
+        .filter(|t| !t.chars().all(|c| c.is_ascii_digit()))
+        .collect::<Vec<_>>()
+        .join(" ");
+    let cleaned: String = kept
+        .chars()
+        .filter(|c| c.is_alphanumeric() || *c == '+')
+        .collect();
+    format!("{}4k", cleaned)
+}
+
 /// Conservative aliases used to compare a supplementary playlist with the
 /// official library. They fold display-only spelling noise (spacing, harmless
-/// parentheses, the operator's `IPTV` prefix and CETV punctuation), never
-/// channel-defining markers. CCTV keys keep their established family/episode
-/// identity unchanged, so `CCTV5`, `CCTV5+`, `CCTV4K` and `CCTV16 4K` remain
-/// distinct. No edit-distance or fuzzy guessing is involved.
+/// parentheses, the operator's `IPTV` prefix, CETV punctuation, trailing
+/// quality markers) and 4K descriptor variants, never channel-defining
+/// markers: CCTV keys keep their family/episode identity, and `广东4K` /
+/// `广东卫视4K` remain separate stations. No edit-distance guessing.
 fn supplement_name_aliases(raw: &str) -> Vec<String> {
     let base = crate::iptv_interface::channel_match_key(raw);
     if base.is_empty() {
@@ -3600,9 +3676,28 @@ fn supplement_name_aliases(raw: &str) -> Vec<String> {
     if base.to_ascii_uppercase().starts_with("CCTV") {
         return vec![base];
     }
-    let mut canonical = base.clone();
+    let raw_lower = raw.to_lowercase();
+    let is_4k = raw_lower.contains("4k") || raw.contains("超高清") || raw_lower.contains("2160");
+    if is_4k {
+        let mut aliases = Vec::new();
+        let key = canonical_4k_key(raw);
+        if !key.is_empty() {
+            aliases.push(key);
+        }
+        let compact: String = base
+            .chars()
+            .filter(|c| !c.is_whitespace())
+            .flat_map(char::to_lowercase)
+            .collect();
+        if !compact.is_empty() && !aliases.contains(&compact) {
+            aliases.push(compact);
+        }
+        return aliases;
+    }
+    let stripped_base = strip_quality_markers(&base);
+    let mut canonical = stripped_base.clone();
     for marker in ["广播电视台", "电视台"] {
-        if let Some((city, rest)) = base.split_once(marker) {
+        if let Some((city, rest)) = stripped_base.split_once(marker) {
             if !city.is_empty() && !rest.is_empty() {
                 canonical = format!("{}{}", city, rest);
                 break;
@@ -3631,8 +3726,9 @@ fn supplement_name_aliases(raw: &str) -> Vec<String> {
         }
     };
     push(canonical.clone());
+    push(stripped_base.clone());
     push(base.clone());
-    for value in [canonical, base] {
+    for value in [canonical, stripped_base, base] {
         let compacted: String = value
             .chars()
             .filter(|c| !c.is_whitespace())
@@ -3642,6 +3738,10 @@ fn supplement_name_aliases(raw: &str) -> Vec<String> {
             continue;
         }
         push(compacted.clone());
+        let stripped = strip_quality_markers(&compacted);
+        if stripped != compacted {
+            push(stripped);
+        }
         // The operator appends a redundant station name in parentheses, e.g.
         // `广东卫视时移专用(广东卫视)`. Drop it only when it repeats the
         // prefix, which keeps meaningful qualifiers such as `广东体育（深圳）`.
@@ -3654,15 +3754,6 @@ fn supplement_name_aliases(raw: &str) -> Vec<String> {
                         push(outer.to_string());
                     }
                 }
-            }
-        }
-        // `金鹰纪实超清测试`: the trailing word is a test-line marker, not part
-        // of the channel name. `超清` alone stays significant (it denotes a
-        // real quality variant the official list may not carry).
-        if let Some(stripped) = compacted.strip_suffix("超清测试") {
-            let stripped = stripped.trim_end_matches([' ', '-', '_']);
-            if !stripped.is_empty() {
-                push(stripped.to_string());
             }
         }
         // Community lists brand the operator's IPTV-only channels with an
@@ -3683,8 +3774,7 @@ fn supplement_name_aliases(raw: &str) -> Vec<String> {
             push(cleaned);
         }
         // `山东教育卫视` is the same station the official EPG names
-        // `山东教育`. Other satellite names map to a stem that is not an
-        // official row, so they remain distinct new channels.
+        // `山东教育`.
         if let Some(stem) = compacted.strip_suffix("卫视") {
             if stem.chars().count() >= 2 {
                 push(stem.to_string());
@@ -3692,6 +3782,80 @@ fn supplement_name_aliases(raw: &str) -> Vec<String> {
         }
     }
     aliases
+}
+
+/// Cluster supplementary playlist entries by alias overlap (union-find) and
+/// return one stable aggregation key per entry. This keeps `魅力时尚` and
+/// `IPTV魅力时尚` (or `CETV4` and `CETV-4高清`) in the same aggregate channel
+/// even when their first aliases differ, so a re-run merges instead of
+/// inserting a duplicate.
+fn supplement_cluster_keys(entries: &[ParsedM3uEntry]) -> Vec<Option<String>> {
+    let n = entries.len();
+    let mut parent: Vec<usize> = (0..n).collect();
+    fn find(parent: &mut [usize], mut i: usize) -> usize {
+        while parent[i] != i {
+            parent[i] = parent[parent[i]];
+            i = parent[i];
+        }
+        i
+    }
+    fn union(parent: &mut [usize], a: usize, b: usize) {
+        let ra = find(parent, a);
+        let rb = find(parent, b);
+        if ra != rb {
+            let (lo, hi) = if ra < rb { (ra, rb) } else { (rb, ra) };
+            parent[hi] = lo;
+        }
+    }
+    let mut per_entry: Vec<Vec<String>> = Vec::with_capacity(n);
+    let mut owner: HashMap<String, usize> = HashMap::new();
+    for (i, entry) in entries.iter().enumerate() {
+        let mut aliases = supplement_name_aliases(&entry.name);
+        if let Some(tvg) = entry.tvg_name.as_deref() {
+            if !tvg.trim().is_empty() {
+                aliases.extend(supplement_name_aliases(tvg));
+            }
+        }
+        aliases.sort();
+        aliases.dedup();
+        for alias in &aliases {
+            match owner.get(alias) {
+                Some(&prev) => union(&mut parent, i, prev),
+                None => {
+                    owner.insert(alias.clone(), i);
+                }
+            }
+        }
+        per_entry.push(aliases);
+    }
+    let mut root_aliases: HashMap<usize, Vec<String>> = HashMap::new();
+    for (i, aliases) in per_entry.iter().enumerate() {
+        let root = find(&mut parent, i);
+        let bucket = root_aliases.entry(root).or_default();
+        for alias in aliases {
+            if !bucket.contains(alias) {
+                bucket.push(alias.clone());
+            }
+        }
+    }
+    let mut key_for_root: HashMap<usize, String> = HashMap::new();
+    for (root, mut aliases) in root_aliases {
+        aliases.sort_by(|a, b| {
+            a.chars()
+                .count()
+                .cmp(&b.chars().count())
+                .then_with(|| a.cmp(b))
+        });
+        if let Some(best) = aliases.into_iter().next() {
+            key_for_root.insert(root, best);
+        }
+    }
+    (0..n)
+        .map(|i| {
+            let root = find(&mut parent, i);
+            key_for_root.get(&root).cloned()
+        })
+        .collect()
 }
 
 fn supplement_row_matches(
@@ -4165,7 +4329,15 @@ pub(crate) async fn run_m3u_import(
     // to the caller so the console can tell the user what was collapsed.
     let mut deduped: u32 = 0;
 
-    for entry in entries {
+    // Supplementary imports aggregate spellings of the same station by their
+    // full alias sets (union-find), not by the first alias of each line. That
+    // keeps `魅力时尚` / `IPTV魅力时尚` and `CETV4` / `CETV-4高清` in one
+    // aggregate channel, so a repeated capture merges into the existing row
+    // instead of minting a duplicate.
+    let supplement_keys: Option<Vec<Option<String>>> =
+        (grouping && supplement_import).then(|| supplement_cluster_keys(&entries));
+
+    for (entry_pos, entry) in entries.into_iter().enumerate() {
         let url = entry.url.trim().to_string();
         if url.is_empty() {
             continue;
@@ -4173,7 +4345,10 @@ pub(crate) async fn run_m3u_import(
         // Catch-up metadata of this playlist line travels with its URL.
         let meta = SourceMeta::from_entry(&entry);
         let (key, supplement_tvg) = if grouping && supplement_import {
-            match supplement_name_aliases(&entry.name).into_iter().next() {
+            match supplement_keys
+                .as_ref()
+                .and_then(|ks| ks.get(entry_pos).cloned().flatten())
+            {
                 Some(canonical) => (canonical.clone(), Some(canonical)),
                 None => (channel_identity(&entry), None),
             }
@@ -5151,6 +5326,411 @@ pub async fn dedupe_channel_sources(
     .into_response()
 }
 
+/// Known auto-group labels (old + new). A channel whose current group is one
+/// of these is safe to re-derive from its name; custom manual groups are kept.
+fn is_auto_group_label(group: &str) -> bool {
+    matches!(
+        group.trim(),
+        "" | "央视"
+            | "央视网台"
+            | "卫视"
+            | "4K频道"
+            | "付费频道"
+            | "少儿频道"
+            | "少儿"
+            | "教育频道"
+            | "体育频道"
+            | "地方台"
+            | "地方频道"
+            | "广东本地"
+            | "广州频道"
+            | "深圳频道"
+    )
+}
+
+/// POST /api/channels/normalize?apply=1 — one-shot maintenance pass that
+/// (1) collapses duplicate channels that share a normalized alias family
+/// (IPTV prefix / CETV punctuation / 超清 variants / 4K descriptor variants;
+/// `广东4K` and `广东卫视4K` stay distinct) into one row with merged sources,
+/// and (2) re-derives auto groups with the current nine-group rules while
+/// respecting `meta_locks` group locks and custom manual groups.
+/// Default is a dry run; pass `apply=1` to write. Duplicate rows' playback key
+/// rows are dropped so a future channel reusing the number cannot inherit a
+/// stale key.
+pub async fn normalize_channels(
+    State(state): State<Arc<AppState>>,
+    Query(params): Query<HashMap<String, String>>,
+) -> impl IntoResponse {
+    use sqlx::Acquire;
+    use std::collections::{HashMap, HashSet};
+
+    let apply = matches!(
+        params.get("apply").map(|v| v.trim()),
+        Some("1") | Some("true") | Some("yes")
+    );
+
+    let rows: Vec<(
+        i64,
+        String,
+        Option<String>,
+        Option<String>,
+        Option<String>,
+        String,
+        i64,
+        String,
+    )> = match sqlx::query_as(
+        "SELECT COALESCE(number, 0), name, group_name, epg_channel_id, import_key,
+                    COALESCE(sources, '[]'), COALESCE(active_source, 0), COALESCE(meta_locks, '[]')
+             FROM logical_channels ORDER BY number",
+    )
+    .fetch_all(&state.db)
+    .await
+    {
+        Ok(r) => r,
+        Err(e) => {
+            return ApiResponse::<Value>::error(format!("Failed to read channels: {}", e))
+                .into_response()
+        }
+    };
+    let n = rows.len();
+
+    // Alias family per row (name + epg id + import key).
+    let mut aliases_per_row: Vec<Vec<String>> = Vec::with_capacity(n);
+    for (_, name, _, epg, ik, _, _, _) in &rows {
+        let mut set: Vec<String> = Vec::new();
+        for raw in [Some(name.as_str()), epg.as_deref(), ik.as_deref()]
+            .into_iter()
+            .flatten()
+        {
+            if raw.trim().is_empty() {
+                continue;
+            }
+            for alias in supplement_name_aliases(raw) {
+                if !set.contains(&alias) {
+                    set.push(alias);
+                }
+            }
+        }
+        set.sort();
+        set.dedup();
+        aliases_per_row.push(set);
+    }
+
+    let mut parent: Vec<usize> = (0..n).collect();
+    fn find(parent: &mut [usize], mut i: usize) -> usize {
+        while parent[i] != i {
+            parent[i] = parent[parent[i]];
+            i = parent[i];
+        }
+        i
+    }
+    fn union(parent: &mut [usize], a: usize, b: usize) {
+        let ra = find(parent, a);
+        let rb = find(parent, b);
+        if ra != rb {
+            let (lo, hi) = if ra < rb { (ra, rb) } else { (rb, ra) };
+            parent[hi] = lo;
+        }
+    }
+    let mut owner: HashMap<String, usize> = HashMap::new();
+    for (i, aliases) in aliases_per_row.iter().enumerate() {
+        for alias in aliases {
+            match owner.get(alias) {
+                Some(&prev) => union(&mut parent, i, prev),
+                None => {
+                    owner.insert(alias.clone(), i);
+                }
+            }
+        }
+    }
+    let mut clusters: HashMap<usize, Vec<usize>> = HashMap::new();
+    for i in 0..n {
+        let root = find(&mut parent, i);
+        clusters.entry(root).or_default().push(i);
+    }
+
+    let official_count = |sources_json: &str| -> usize {
+        serde_json::from_str::<Vec<Value>>(sources_json)
+            .unwrap_or_default()
+            .iter()
+            .filter(|v| v.get("role").and_then(Value::as_str) == Some("official"))
+            .count()
+    };
+    // Merge plan: (survivor row index, duplicate row indices).
+    let mut merge_plan: Vec<(usize, Vec<usize>)> = Vec::new();
+    for mut members in clusters.into_values() {
+        if members.len() <= 1 {
+            continue;
+        }
+        // Survivor: official source present first, then shorter display name,
+        // then lower channel number (stable across repeated runs).
+        members.sort_by(|&a, &b| {
+            let oa = official_count(&rows[a].5) > 0;
+            let ob = official_count(&rows[b].5) > 0;
+            ob.cmp(&oa)
+                .then_with(|| rows[a].1.chars().count().cmp(&rows[b].1.chars().count()))
+                .then_with(|| rows[a].0.cmp(&rows[b].0))
+        });
+        let survivor = members[0];
+        let dups = members[1..].to_vec();
+        merge_plan.push((survivor, dups));
+    }
+    let mut merged_away: HashSet<i64> = HashSet::new();
+    for (_, dups) in &merge_plan {
+        for &d in dups {
+            merged_away.insert(rows[d].0);
+        }
+    }
+
+    // Per-row group decision (after merge, survivor keeps its name).
+    let mut group_updates: Vec<(i64, String, String)> = Vec::new(); // number, old, new
+    for (i, (number, name, group, _, _, _, _, locks_json)) in rows.iter().enumerate() {
+        if merged_away.contains(number) {
+            continue;
+        }
+        let old = group.clone().unwrap_or_default();
+        if !is_auto_group_label(&old) {
+            continue;
+        }
+        let locks: Vec<String> = serde_json::from_str(locks_json).unwrap_or_default();
+        if locks.iter().any(|l| l == "group") {
+            continue;
+        }
+        let new_group = crate::iptv_interface::auto_group(name);
+        if new_group != old {
+            group_updates.push((*number, old, new_group));
+        }
+        let _ = i;
+    }
+
+    let merge_report: Vec<Value> = merge_plan
+        .iter()
+        .map(|(s, dups)| {
+            json!({
+                "keep": rows[*s].0,
+                "name": rows[*s].1,
+                "merged": dups.iter().map(|&d| json!({"number": rows[d].0, "name": rows[d].1})).collect::<Vec<_>>(),
+            })
+        })
+        .collect();
+    let group_report: Vec<Value> = group_updates
+        .iter()
+        .map(|(number, old, new)| json!({"number": number, "from": old, "to": new}))
+        .collect();
+
+    if !apply {
+        return ApiResponse::success(json!({
+            "dry_run": true,
+            "channels_before": n,
+            "channels_after": n.saturating_sub(merged_away.len()),
+            "merges": merge_report,
+            "group_changes": group_report,
+            "applied": false,
+        }))
+        .into_response();
+    }
+
+    // Build merged rows plan: (survivor number, sources_json, active, new_group)
+    let mut writes: Vec<(i64, String, i64, String)> = Vec::new();
+    let mut removed_numbers: Vec<i64> = Vec::new();
+    for (s, dups) in &merge_plan {
+        let survivor = &rows[*s];
+        let mut merged: Vec<Value> = serde_json::from_str(&survivor.5).unwrap_or_default();
+        let mut used_ids: HashSet<u64> = merged
+            .iter()
+            .filter_map(|v| v.get("id").and_then(Value::as_u64))
+            .collect();
+        let mut next_id = used_ids.iter().copied().max().unwrap_or(0) + 1;
+        for &d in dups {
+            let dup_sources: Vec<Value> = serde_json::from_str(&rows[d].5).unwrap_or_default();
+            for value in dup_sources {
+                let url = value
+                    .get("url")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .trim();
+                if url.is_empty() {
+                    continue;
+                }
+                let domain = value.get("domain").and_then(Value::as_str).unwrap_or("");
+                let dup_domain = domain.to_ascii_lowercase();
+                let same = merged.iter().any(|k| {
+                    same_source_in(
+                        k.get("url").and_then(Value::as_str).unwrap_or(""),
+                        k.get("domain").and_then(Value::as_str).unwrap_or(""),
+                        url,
+                        &dup_domain,
+                    )
+                });
+                if same {
+                    continue;
+                }
+                let mut v = value;
+                let id = v.get("id").and_then(Value::as_u64).unwrap_or(0);
+                if id == 0 || used_ids.contains(&id) {
+                    if let Some(obj) = v.as_object_mut() {
+                        obj.insert("id".to_string(), json!(next_id));
+                    }
+                    used_ids.insert(next_id);
+                    next_id += 1;
+                } else {
+                    used_ids.insert(id);
+                }
+                merged.push(v);
+            }
+        }
+        let active = survivor.6.max(0) as usize;
+        let active = if active < merged.len() { active } else { 0 } as i64;
+        let new_group = crate::iptv_interface::auto_group(&survivor.1);
+        writes.push((
+            survivor.0,
+            serde_json::to_string(&merged).unwrap_or_else(|_| "[]".to_string()),
+            active,
+            new_group,
+        ));
+        for &d in dups {
+            removed_numbers.push(rows[d].0);
+        }
+    }
+
+    let mut tx = match state.db.begin().await {
+        Ok(t) => t,
+        Err(e) => {
+            return ApiResponse::<Value>::error(format!("Failed to begin normalize: {}", e))
+                .into_response()
+        }
+    };
+    for (number, sources_json, active, new_group) in &writes {
+        let locks_json: String = match sqlx::query_scalar::<_, String>(
+            "SELECT COALESCE(meta_locks, '[]') FROM logical_channels WHERE number = ?",
+        )
+        .bind(number)
+        .fetch_optional(&mut *tx)
+        .await
+        {
+            Ok(v) => v.unwrap_or_else(|| "[]".to_string()),
+            Err(e) => {
+                return ApiResponse::<Value>::error(format!(
+                    "Failed to read locks for {}: {}",
+                    number, e
+                ))
+                .into_response()
+            }
+        };
+        let locks: Vec<String> = serde_json::from_str(&locks_json).unwrap_or_default();
+        let lock_group = locks.iter().any(|l| l == "group");
+        let old_group: String = sqlx::query_scalar::<_, Option<String>>(
+            "SELECT group_name FROM logical_channels WHERE number = ?",
+        )
+        .bind(number)
+        .fetch_optional(&mut *tx)
+        .await
+        .ok()
+        .flatten()
+        .flatten()
+        .unwrap_or_default();
+        let group_sql = if lock_group || !is_auto_group_label(&old_group) {
+            "UPDATE logical_channels SET sources = ?, active_source = ? WHERE number = ?"
+        } else {
+            "UPDATE logical_channels SET sources = ?, active_source = ?, group_name = ? WHERE number = ?"
+        };
+        let result = if group_sql.contains("group_name") {
+            sqlx::query(group_sql)
+                .bind(sources_json)
+                .bind(active)
+                .bind(new_group)
+                .bind(number)
+                .execute(&mut *tx)
+                .await
+        } else {
+            sqlx::query(group_sql)
+                .bind(sources_json)
+                .bind(active)
+                .bind(number)
+                .execute(&mut *tx)
+                .await
+        };
+        if let Err(e) = result {
+            return ApiResponse::<Value>::error(format!(
+                "Normalize update failed for {}: {}",
+                number, e
+            ))
+            .into_response();
+        }
+    }
+    // Group-only updates (no merge) for surviving single rows.
+    let merged_survivors: HashSet<i64> = writes.iter().map(|w| w.0).collect();
+    for (number, _, new_group) in &group_updates {
+        if merged_survivors.contains(number) {
+            continue;
+        }
+        if let Err(e) = sqlx::query("UPDATE logical_channels SET group_name = ? WHERE number = ?")
+            .bind(new_group)
+            .bind(number)
+            .execute(&mut *tx)
+            .await
+        {
+            return ApiResponse::<Value>::error(format!(
+                "Group update failed for {}: {}",
+                number, e
+            ))
+            .into_response();
+        }
+    }
+    for number in &removed_numbers {
+        if let Err(e) = sqlx::query("DELETE FROM logical_channels WHERE number = ?")
+            .bind(number)
+            .execute(&mut *tx)
+            .await
+        {
+            return ApiResponse::<Value>::error(format!(
+                "Normalize delete failed for {}: {}",
+                number, e
+            ))
+            .into_response();
+        }
+        let _ = sqlx::query("DELETE FROM channel_source_status WHERE channel_id = ?")
+            .bind(number)
+            .execute(&mut *tx)
+            .await;
+        let _ = sqlx::query("DELETE FROM playback_channel_keys WHERE channel_id = ?")
+            .bind(number)
+            .execute(&mut *tx)
+            .await;
+        let _ = sqlx::query("DELETE FROM playback_source_keys WHERE channel_id = ?")
+            .bind(number)
+            .execute(&mut *tx)
+            .await;
+    }
+    if let Err(e) = tx.commit().await {
+        return ApiResponse::<Value>::error(format!("Failed to commit normalize: {}", e))
+            .into_response();
+    }
+
+    state.reload_channels().await;
+    state.refresh_policy().await;
+    crate::diag_push::poke();
+    if !removed_numbers.is_empty() {
+        crate::epg_cleanup::purge_channels(&state, &removed_numbers).await;
+    }
+    tracing::info!(
+        "normalize-channels: {} duplicate channel(s) merged away, {} group change(s)",
+        removed_numbers.len(),
+        group_updates.len()
+    );
+
+    ApiResponse::success(json!({
+        "dry_run": false,
+        "channels_before": n,
+        "channels_after": n.saturating_sub(removed_numbers.len()),
+        "merges": merge_report,
+        "merged_removed": removed_numbers,
+        "group_changes": group_report,
+        "applied": true,
+    }))
+    .into_response()
+}
+
 /// Best-effort JSON backup of the channel rows a dedupe run is about to
 /// rewrite, written next to the database file as
 /// `<db>.dedupe-backup-<unix-seconds>.json`. Returns the path, or `None` for
@@ -6073,6 +6653,11 @@ pub async fn get_config(State(state): State<Arc<AppState>>) -> impl IntoResponse
             "path": state.config_path,
             "exists": file_exists,
         },
+        "playback": {
+            "symbolic_enabled": s.playback.symbolic_enabled,
+            "export_style": s.playback.effective_export_style(),
+            "include_https": s.playback.include_https,
+        },
     }))
 }
 
@@ -6959,7 +7544,20 @@ pub async fn update_settings(
     // themselves (not hot-path mirrors). Default = enabled (absent row).
     let export_keys = [
         ("export_m3u_enabled", super::state::KEY_EXPORT_M3U_ENABLED),
+        (
+            "export_m3u_play_enabled",
+            super::state::KEY_EXPORT_M3U_PLAY_ENABLED,
+        ),
         ("export_json_enabled", super::state::KEY_EXPORT_JSON_ENABLED),
+        (
+            "export_json_play_enabled",
+            super::state::KEY_EXPORT_JSON_PLAY_ENABLED,
+        ),
+        ("export_txt_enabled", super::state::KEY_EXPORT_TXT_ENABLED),
+        (
+            "export_txt_play_enabled",
+            super::state::KEY_EXPORT_TXT_PLAY_ENABLED,
+        ),
     ];
     for (json_key, db_key) in export_keys {
         if let Some(v) = payload.get(json_key).and_then(|x| x.as_bool()) {
@@ -7296,7 +7894,7 @@ pub async fn update_settings(
     if !changed {
         return ApiResponse::<Value>::error_with_status(
             StatusCode::BAD_REQUEST,
-            "No supported setting provided (source_policy_enabled / import_group_enabled / source_follow_enabled / export_m3u_enabled / export_json_enabled / epg / watchdog / failover / logging)",
+            "No supported setting provided (source_policy_enabled / import_group_enabled / source_follow_enabled / export_m3u_enabled / export_m3u_play_enabled / export_json_enabled / export_json_play_enabled / export_txt_enabled / export_txt_play_enabled / epg / watchdog / failover / logging)",
         )
         .into_response();
     }
@@ -7330,9 +7928,30 @@ async fn settings_json(state: &Arc<AppState>) -> Value {
     let export_m3u =
         super::state::runtime_bool_setting(&state.db, super::state::KEY_EXPORT_M3U_ENABLED, true)
             .await;
+    let export_m3u_play = super::state::runtime_bool_setting(
+        &state.db,
+        super::state::KEY_EXPORT_M3U_PLAY_ENABLED,
+        true,
+    )
+    .await;
     let export_json =
         super::state::runtime_bool_setting(&state.db, super::state::KEY_EXPORT_JSON_ENABLED, true)
             .await;
+    let export_json_play = super::state::runtime_bool_setting(
+        &state.db,
+        super::state::KEY_EXPORT_JSON_PLAY_ENABLED,
+        true,
+    )
+    .await;
+    let export_txt =
+        super::state::runtime_bool_setting(&state.db, super::state::KEY_EXPORT_TXT_ENABLED, true)
+            .await;
+    let export_txt_play = super::state::runtime_bool_setting(
+        &state.db,
+        super::state::KEY_EXPORT_TXT_PLAY_ENABLED,
+        true,
+    )
+    .await;
     // EPG/logos runtime config + next scheduled fetch preview.
     let epg_cfg = state.epg_runtime_cfg();
     let epg_next_run = crate::epg_scheduler::next_run_ms(&epg_cfg);
@@ -7341,7 +7960,11 @@ async fn settings_json(state: &Arc<AppState>) -> Value {
         "import_group_enabled": state.app_settings.is_import_group_enabled(),
         "source_follow_enabled": state.app_settings.is_source_follow_enabled(),
         "export_m3u_enabled": export_m3u,
+        "export_m3u_play_enabled": export_m3u_play,
         "export_json_enabled": export_json,
+        "export_json_play_enabled": export_json_play,
+        "export_txt_enabled": export_txt,
+        "export_txt_play_enabled": export_txt_play,
         "watchdog": {
             "poll_interval_ms": wd_poll,
             "no_data_polls": wd_polls,
@@ -7616,8 +8239,8 @@ mod import_scope_tests {
         // list, without removing meaningful variant qualifiers.
         assert_eq!(canonical("深圳卫视 4K"), "深圳卫视4k");
         assert_eq!(canonical("深圳卫视4k超高清"), "深圳卫视4k");
+        assert_eq!(canonical("北京卫视 4K"), "北京卫视4k");
         for raw in [
-            "北京卫视 4K",
             "广东卫视时移专用(广东卫视)",
             "IPTV魅力时尚",
             "CETV-4高清",
@@ -7627,11 +8250,53 @@ mod import_scope_tests {
             assert!(supplement_name_aliases(raw).len() > 1, "{raw}");
         }
         assert!(!supplement_name_aliases("IPTV1高清").contains(&"1".to_string()));
-        assert_eq!(canonical("广东4K 宽色域AVS2(4k)"), "广东4k宽色域avs2(4k)");
+        // 4K descriptor variants fold to one 4K family, while 广东4K and
+        // 广东卫视4K stay separate channels.
+        assert_eq!(canonical("广东4K 宽色域AVS2(4k)"), "广东4k");
+        assert_eq!(canonical("广东4K超高清 窄色域 30"), "广东4k");
+        assert_eq!(canonical("广东卫视 25p 4K"), "广东卫视4k");
+        assert_eq!(canonical("广东卫视4k超高清25p"), "广东卫视4k");
+        assert_ne!(canonical("广东4K"), canonical("广东卫视4K"));
+        // Non-4K quality variants share the base station alias.
+        assert_eq!(canonical("湖南卫视超清"), "湖南卫视");
+        assert_eq!(canonical("广东体育超清"), "广东体育");
         assert!(
             supplement_name_aliases("广东体育（深圳）").contains(&"广东体育（深圳）".to_string())
         );
         assert!(!supplement_name_aliases("广东体育（深圳）").contains(&"广东体育".to_string()));
+    }
+
+    #[test]
+    fn supplement_clustering_merges_alias_variants_and_keeps_4k_stations_apart() {
+        let text = concat!(
+            "#EXTM3U\n",
+            "#EXTINF:-1 tvg-name=\"IPTV魅力时尚\",魅力时尚\nhttp://a\n",
+            "#EXTINF:-1 tvg-name=\"IPTV魅力时尚\",IPTV魅力时尚\nhttp://b\n",
+            "#EXTINF:-1 tvg-name=\"CETV-4\",CETV-4高清\nhttp://c\n",
+            "#EXTINF:-1 tvg-name=\"CETV4\",CETV4\nhttp://d\n",
+            "#EXTINF:-1 tvg-name=\"山东教育\",山东教育\nhttp://e\n",
+            "#EXTINF:-1 tvg-name=\"山东教育\",山东教育卫视\nhttp://f\n",
+            "#EXTINF:-1,广东4K\nhttp://g\n",
+            "#EXTINF:-1,广东4K超高清 窄色域 30\nhttp://h\n",
+            "#EXTINF:-1,广东卫视 25p 4K\nhttp://i\n",
+            "#EXTINF:-1,广东卫视4k超高清25p\nhttp://j\n",
+            "#EXTINF:-1,湖南卫视超清\nhttp://k\n",
+            "#EXTINF:-1,湖南卫视\nhttp://l\n"
+        );
+        let entries = crate::m3u_exporter::parse_m3u(text).unwrap();
+        let keys = super::supplement_cluster_keys(&entries);
+        assert_eq!(keys[0], keys[1], "IPTV prefix alias");
+        assert_eq!(keys[2], keys[3], "CETV punctuation/quality variant");
+        assert_eq!(keys[4], keys[5], "山东教育卫视 alias");
+        assert_eq!(keys[6], keys[7], "广东4K descriptor variants");
+        assert_eq!(keys[8], keys[9], "广东卫视4K descriptor variants");
+        assert_eq!(keys[10], keys[11], "超清 merges into base channel");
+        assert_ne!(keys[6], keys[8], "广东4K != 广东卫视4K");
+        // Deterministic shortest alias keys match existing import_key values.
+        assert_eq!(keys[0].as_deref(), Some("魅力时尚"));
+        assert_eq!(keys[2].as_deref(), Some("cetv4"));
+        assert_eq!(keys[6].as_deref(), Some("广东4k"));
+        assert_eq!(keys[8].as_deref(), Some("广东卫视4k"));
     }
 
     #[test]
@@ -7718,11 +8383,23 @@ mod import_scope_tests {
             Some("广东体育"),
             "广东体育（深圳）"
         ));
-        assert!(!supplement_row_matches(
+        assert!(supplement_row_matches(
             "广东4K",
             None,
             Some("广东4k"),
             "广东4K 宽色域AVS2(4k)"
+        ));
+        assert!(!supplement_row_matches(
+            "广东4K",
+            None,
+            Some("广东4k"),
+            "广东卫视4K"
+        ));
+        assert!(supplement_row_matches(
+            "湖南卫视",
+            None,
+            Some("湖南卫视"),
+            "湖南卫视超清"
         ));
     }
 

@@ -11,6 +11,9 @@
 //! - `GET /iptv.m3u8` — alias of `/iptv.m3u` (some players only trust .m3u8).
 //! - `GET /iptv.json` — JSON channel list (`name` / `url` / `logo` / `group`
 //!   / `tvg` / `sources[]`), TVBox-style shells accept this shape.
+//! - `GET /iptv.txt` — plain-text live list (`频道名,URL`; optional
+//!   `分组名,#genre#` headers, `?group=0` disables them). TXT cannot carry
+//!   catch-up/logo/EPG fields, so those are documented as M3U/JSON-only.
 //!
 //! Source URLs are mapped to their engine-equivalent outbound address so every
 //! exported entry works from any client that can reach this gateway:
@@ -35,7 +38,9 @@ use serde_json::Value;
 use crate::m3u_exporter::M3uEntry;
 use crate::playback_catalog::{CatalogSnapshot, PlaybackSource, SourceKind};
 use crate::state::{
-    runtime_bool_setting, AppState, KEY_EXPORT_JSON_ENABLED, KEY_EXPORT_M3U_ENABLED,
+    runtime_bool_setting, AppState, KEY_EXPORT_JSON_ENABLED, KEY_EXPORT_JSON_PLAY_ENABLED,
+    KEY_EXPORT_M3U_ENABLED, KEY_EXPORT_M3U_PLAY_ENABLED, KEY_EXPORT_TXT_ENABLED,
+    KEY_EXPORT_TXT_PLAY_ENABLED,
 };
 
 /// One stored source resolved for playlist output: its URL plus the catch-up
@@ -182,21 +187,23 @@ fn out_logo(
     Some(t.to_string())
 }
 
-/// Group priority of the canonical playlist order requested for the console:
-/// 央视 → 卫视 → 4K频道 → 地方频道 → 付费频道 → 少儿频道 → 广州频道 → 深圳频道.
-/// Legacy labels from earlier auto-group versions are mapped into the nearest
-/// new block so hand-imported channels keep a sensible position.
+/// Group priority of the canonical playlist order (2026-12-24):
+/// 央视 → 卫视 → 4K频道 → 央视网台 → 付费频道 → 少儿频道 → 教育频道 →
+/// 体育频道 → 地方台. Legacy labels from earlier auto-group versions are
+/// mapped into the nearest new block so hand-imported channels keep a sensible
+/// position (the regional buckets 广州频道/深圳频道/地方频道 collapse to 地方台).
 fn group_rank(group: Option<&str>) -> u8 {
     match group.unwrap_or("").trim() {
         "央视" => 0,
         "卫视" => 1,
         "4K频道" => 2,
-        "地方频道" | "广东本地" => 3,
+        "央视网台" => 3,
         "付费频道" => 4,
         "少儿频道" | "少儿" => 5,
-        "广州频道" => 6,
-        "深圳频道" => 7,
-        _ => 8,
+        "教育频道" => 6,
+        "体育频道" => 7,
+        "地方台" | "地方频道" | "广东本地" | "广州频道" | "深圳频道" => 8,
+        _ => 9,
     }
 }
 
@@ -1237,6 +1244,102 @@ async fn build_m3u(
     out
 }
 
+/// Switch key that gates one endpoint+resolved-style pair.
+fn export_gate_key(endpoint: &str, style: &str) -> &'static str {
+    let play = style == "play";
+    match (endpoint, play) {
+        ("m3u", false) => KEY_EXPORT_M3U_ENABLED,
+        ("m3u", true) => KEY_EXPORT_M3U_PLAY_ENABLED,
+        ("json", false) => KEY_EXPORT_JSON_ENABLED,
+        ("json", true) => KEY_EXPORT_JSON_PLAY_ENABLED,
+        ("txt", false) => KEY_EXPORT_TXT_ENABLED,
+        ("txt", true) => KEY_EXPORT_TXT_PLAY_ENABLED,
+        _ => KEY_EXPORT_M3U_ENABLED,
+    }
+}
+
+/// TXT is line/comma based: a channel or group name containing a comma would
+/// shift the fields, so fold commas (and line breaks) into full-width forms.
+fn txt_label(raw: &str) -> String {
+    raw.replace(['\r', '\n'], " ")
+        .replace(',', "，")
+        .trim()
+        .to_string()
+}
+
+/// Build the plain-text export (`频道名,URL`). Both styles are supported:
+/// legacy uses the engine proxy URLs, `play` uses the symbolic `/play` URLs
+/// (quality-first, HLS basename sub-path), never with the M3U-only `$tag`.
+/// Group headers (`组名,#genre#`) are emitted unless `?group=0`.
+async fn build_txt(
+    state: &AppState,
+    headers: &HeaderMap,
+    query: &HashMap<String, String>,
+    style: &str,
+) -> String {
+    let base = base_url(headers, query, state);
+    let indexed = query
+        .get("name")
+        .map(|s| s == "1" || s == "indexed")
+        .unwrap_or(false);
+    let grouped = query
+        .get("group")
+        .map(|s| !matches!(s.trim().to_ascii_lowercase().as_str(), "0" | "false" | "no"))
+        .unwrap_or(true);
+    let region = query
+        .get("region")
+        .map(|s| s.trim().to_ascii_uppercase())
+        .filter(|s| !s.is_empty());
+    let channels = load_channels(state, region.as_deref()).await;
+    let keyed = style == "play";
+    let snapshot = state.playback_catalog.snapshot();
+    let mut out = String::new();
+    let mut last_group: Option<String> = None;
+
+    for c in &channels {
+        let mut lines: Vec<(String, String)> = Vec::new();
+        if keyed {
+            if let Some(ch_key) = snapshot.by_channel_id.get(&(c.number as u32)).cloned() {
+                let ordered = keyed_ordered_sources(c, &snapshot);
+                let emitted: Vec<_> = ordered
+                    .into_iter()
+                    .filter(|(_, _, rec)| {
+                        !(matches!(rec.as_ref().map(|r| r.kind), Some(SourceKind::HttpsDirect))
+                            && !state.settings.playback.include_https)
+                    })
+                    .collect();
+                let single = emitted.len() == 1;
+                for (pos, (_, _src, rec)) in emitted.iter().enumerate() {
+                    let Some(r) = rec else { continue };
+                    let Some(url) = keyed_url_for_source(&base, &ch_key, r, single) else {
+                        continue;
+                    };
+                    lines.push((entry_name(&c.name, indexed, pos), url));
+                }
+            }
+        }
+        if lines.is_empty() {
+            for (i, src) in c.sources.iter().enumerate() {
+                lines.push((entry_name(&c.name, indexed, i), engine_url(&src.url, &base)));
+            }
+        }
+        if lines.is_empty() {
+            continue;
+        }
+        if grouped {
+            let group = c.group.as_deref().map(txt_label).unwrap_or_default();
+            if !group.is_empty() && last_group.as_deref() != Some(group.as_str()) {
+                out.push_str(&format!("{},#genre#\n", group));
+                last_group = Some(group);
+            }
+        }
+        for (name, url) in lines {
+            out.push_str(&format!("{},{}\n", txt_label(&name), url));
+        }
+    }
+    out
+}
+
 /// GET /iptv.m3u — full M3U export (`?simple=1` = minimal). Also mounted at
 /// /iptv.m3u8 as an alias for players that only trust the .m3u8 extension.
 pub async fn export_m3u(
@@ -1244,8 +1347,10 @@ pub async fn export_m3u(
     Query(query): Query<HashMap<String, String>>,
     headers: HeaderMap,
 ) -> Response {
-    if !runtime_bool_setting(&state.db, KEY_EXPORT_M3U_ENABLED, true).await {
-        return disabled("M3U export disabled");
+    let style = resolved_export_style(&state, &query);
+    let gate = export_gate_key("m3u", style);
+    if !runtime_bool_setting(&state.db, gate, true).await {
+        return disabled(gate);
     }
     let body = build_m3u(&state, &headers, &query).await;
     Response::builder()
@@ -1262,8 +1367,10 @@ pub async fn export_json(
     Query(query): Query<HashMap<String, String>>,
     headers: HeaderMap,
 ) -> Response {
-    if !runtime_bool_setting(&state.db, KEY_EXPORT_JSON_ENABLED, true).await {
-        return disabled("JSON export disabled");
+    let style = resolved_export_style(&state, &query);
+    let gate = export_gate_key("json", style);
+    if !runtime_bool_setting(&state.db, gate, true).await {
+        return disabled(gate);
     }
     let base = base_url(&headers, &query, &state);
     let region = query
@@ -1390,6 +1497,27 @@ pub async fn export_json(
         .unwrap()
 }
 
+/// GET /iptv.txt — plain-text live list. Two styles (`?style=legacy|play`),
+/// same channel/source ordering and style rules as the M3U export.
+pub async fn export_txt(
+    State(state): State<Arc<AppState>>,
+    Query(query): Query<HashMap<String, String>>,
+    headers: HeaderMap,
+) -> Response {
+    let style = resolved_export_style(&state, &query);
+    let gate = export_gate_key("txt", style);
+    if !runtime_bool_setting(&state.db, gate, true).await {
+        return disabled(gate);
+    }
+    let body = build_txt(&state, &headers, &query, style).await;
+    Response::builder()
+        .status(StatusCode::OK)
+        .header(header::CONTENT_TYPE, "text/plain; charset=utf-8")
+        .header(header::CACHE_CONTROL, "no-store")
+        .body(axum::body::Body::from(body))
+        .unwrap()
+}
+
 #[cfg(test)]
 mod tests {
     use super::{
@@ -1439,8 +1567,11 @@ mod tests {
             ch("卡酷少儿", "少儿频道", 13),
             ch("CCTV-14少儿", "少儿频道", 14),
             ch("百度付费", "付费频道", 15),
-            ch("广州综合", "广州频道", 16),
-            ch("深圳都市", "深圳频道", 17),
+            ch("央视精品", "央视网台", 18),
+            ch("教育测试", "教育频道", 19),
+            ch("广东体育", "体育频道", 20),
+            ch("广州综合", "地方台", 16),
+            ch("深圳都市", "地方台", 17),
         ];
         sort_channels(&mut list);
         let order: Vec<&str> = list.iter().map(|c| c.name.as_str()).collect();
@@ -1456,10 +1587,13 @@ mod tests {
                 "广东卫视",
                 "湖南卫视",
                 "4K测试频道",
-                "广东珠江",
+                "央视精品",
                 "百度付费",
                 "CCTV-14少儿",
                 "卡酷少儿",
+                "教育测试",
+                "广东体育",
+                "广东珠江",
                 "广州综合",
                 "深圳都市",
             ]
@@ -1467,15 +1601,19 @@ mod tests {
         assert_eq!(group_rank(Some("央视")), 0);
         assert_eq!(group_rank(Some("卫视")), 1);
         assert_eq!(group_rank(Some("4K频道")), 2);
-        assert_eq!(group_rank(Some("地方频道")), 3);
+        assert_eq!(group_rank(Some("央视网台")), 3);
         assert_eq!(group_rank(Some("付费频道")), 4);
         assert_eq!(group_rank(Some("少儿频道")), 5);
-        assert_eq!(group_rank(Some("广州频道")), 6);
-        assert_eq!(group_rank(Some("深圳频道")), 7);
-        assert!(group_rank(Some("深圳频道")) > group_rank(Some("广州频道")));
-        assert_eq!(group_rank(Some("广东本地")), group_rank(Some("地方频道")));
+        assert_eq!(group_rank(Some("教育频道")), 6);
+        assert_eq!(group_rank(Some("体育频道")), 7);
+        assert_eq!(group_rank(Some("地方台")), 8);
+        // Legacy regional labels collapse into 地方台's rank.
+        assert_eq!(group_rank(Some("地方频道")), group_rank(Some("地方台")));
+        assert_eq!(group_rank(Some("广州频道")), group_rank(Some("地方台")));
+        assert_eq!(group_rank(Some("深圳频道")), group_rank(Some("地方台")));
+        assert_eq!(group_rank(Some("广东本地")), group_rank(Some("地方台")));
         assert_eq!(group_rank(Some("少儿")), group_rank(Some("少儿频道")));
-        assert!(group_rank(Some("其他")) > group_rank(Some("深圳频道")));
+        assert!(group_rank(Some("其他")) > group_rank(Some("地方台")));
         assert_eq!(cctv_key("CCTV-5+体育"), Some((5, 1)));
         assert_eq!(cctv_key("CCTV-5体育"), Some((5, 0)));
         assert_ne!(cctv_key("CCTV-5+体育"), cctv_key("CCTV-5体育"));
@@ -2467,8 +2605,8 @@ mod tests {
         ])
         .to_string();
         sqlx::query(
-            "INSERT INTO logical_channels (channel_id, name, number, epg_channel_id, sources, active_source)
-             VALUES ('c1', 'CCTV-1综合', 1, 'CCTV1', ?, 0)",
+            "INSERT INTO logical_channels (channel_id, name, number, epg_channel_id, sources, active_source, group_name)
+             VALUES ('c1', 'CCTV-1综合', 1, 'CCTV1', ?, 0, '央视')",
         )
         .bind(&sources1)
         .execute(&pool)
@@ -2486,8 +2624,8 @@ mod tests {
         ])
         .to_string();
         sqlx::query(
-            "INSERT INTO logical_channels (channel_id, name, number, epg_channel_id, sources, active_source)
-             VALUES ('c2', '广东卫视', 2, 'GDTV', ?, 0)",
+            "INSERT INTO logical_channels (channel_id, name, number, epg_channel_id, sources, active_source, group_name)
+             VALUES ('c2', '广东卫视', 2, 'GDTV', ?, 0, '卫视')",
         )
         .bind(&sources2)
         .execute(&pool)
@@ -2566,6 +2704,37 @@ mod tests {
         assert!(legacy
             .contains("http://engine/http/10.0.0.5:8080/hls/index.m3u8?accountinfo=SECRET123"));
         assert!(legacy.contains("http://engine/rtp/239.77.0.86:5146?fcc=183.59.168.166:8027"));
+
+        // TXT export: both styles, no M3U `$tag`, group headers by default and
+        // optional `?group=0` / `?name=indexed`.
+        use super::build_txt;
+        let txt_play = build_txt(&state, &HeaderMap::new(), &q, "play").await;
+        assert!(txt_play.starts_with("央视,#genre#\n"), "{txt_play}");
+        assert!(
+            txt_play.contains("卫视,#genre#\n广东卫视,http://engine/play/GDTV\n"),
+            "{txt_play}"
+        );
+        assert!(!txt_play.contains('$'), "no M3U tag in TXT: {txt_play}");
+        assert!(!txt_play.contains("SECRET123"));
+        assert!(!txt_play.contains("10.0.0.5"));
+        assert!(
+            txt_play.contains(&format!(
+                "CCTV-1综合,http://engine/play/CCTV1/{}/index.m3u8\n",
+                http_src_key
+            )),
+            "{txt_play}"
+        );
+        let txt_legacy = build_txt(&state, &HeaderMap::new(), &ql, "legacy").await;
+        assert!(txt_legacy.contains(
+            "CCTV-1综合,http://engine/http/10.0.0.5:8080/hls/index.m3u8?accountinfo=SECRET123\n"
+        ));
+        assert!(txt_legacy.contains("广东卫视,http://engine/rtp/239.77.0.90:5146\n"));
+        let mut q_plain = q.clone();
+        q_plain.insert("group".into(), "0".into());
+        q_plain.insert("name".into(), "indexed".into());
+        let txt_plain = build_txt(&state, &HeaderMap::new(), &q_plain, "play").await;
+        assert!(!txt_plain.contains("#genre#"), "{txt_plain}");
+        assert!(txt_plain.contains("CCTV-1综合 2,"), "{txt_plain}");
 
         // Rebuild after accountinfo rotation: keys stay the same; source list
         // order in DB flips but quality order/default stays the same.
