@@ -5453,10 +5453,10 @@ iStore 包与元数据格式校验通过，但桌面入口集成与真机安装�
 - [x] 2. [ledger]：移除台账“当前”区 11 条已完成 `[x]` 行；按实际代码修正 FEEDBACK-016-FCC、EXPORT-GROUP-NORM、REGION-SOURCES、SNAPSHOT、RX-TX-SCOPE、FCC-DROP3、FCC-DROP4、USP 的进度与提交引用。
 - [x] 3. [changelog]：补记 `ec30157`、`98424e3`、`1a16697`、`79c386e`、`9b92dcc`；追加失效哈希（`4f13e19`/`4ae8a9a`）与误引提交（`8a25b40`）勘误。
 - [x] 4. [todo]：勾选已由后续提交/日志证实的 3 个陈旧项（v0.1.10 #5、Pages #6、playback 方案 #3）；其余未验证/进行中项保持未勾并记录原因。
-- [x] 5. [verify/commit]：仅文档改动，检查 `git diff --check` 与改动文件，提交并推送 `github/main`（纯文档免门禁）。
+- [ ] 5. [verify/commit]：仅文档改动，检查 `git diff --check` 与改动文件，提交并推送 `github/main`（纯文档免门禁）；已本地提交 `20fb660`，推送被凭据存储权限（`unable to write credential store: Permission denied`）与本地门禁 agent `127.0.0.1:18546` 不可达拦下，待恢复后重推。
 
 ## Review
 
-2026-12-24 12:22：核对结论——台账 11 项仅 EXPORT-GROUP-NORM 为真正进行中（`9b92dcc` 已落部分实现，控制台 `normalize` 入口与 `tvg-name` 聚类修复未完成/未提交）；FEEDBACK-016-FCC 与 SNAPSHOT 代码已在 main 并进入发布，缺验收/关闭记录；REGION-SOURCES 部分完成；其余为代码已交付待用户实机复测/验收。文档修正：台账移除 11 条已完成行并更新活动项；更新日志补记 4 组缺失记录+勘误；todo 勾选 3 个陈旧项（清单未勾共 115→112 项），未改代码。
+2026-12-24 12:22：核对结论——台账 11 项仅 EXPORT-GROUP-NORM 为真正进行中（`9b92dcc` 已落部分实现，控制台 `normalize` 入口与 `tvg-name` 聚类修复未完成/未提交）；FEEDBACK-016-FCC 与 SNAPSHOT 代码已在 main 并进入发布，缺验收/关闭记录；REGION-SOURCES 部分完成；其余为代码已交付待用户实机复测/验收。文档修正：台账移除 11 条已完成行并更新活动项；更新日志补记 4 组缺失记录+勘误；todo 勾选 3 个陈旧项（清单未勾共 115→112 项），未改代码。本地提交 `20fb660`；推送暂未成功（凭据存储 Permission denied + 本地门禁 agent 不可达），待恢复后重推。
 
 > 最后更新：2026-12-24 12:22
