@@ -5460,3 +5460,25 @@ iStore 包与元数据格式校验通过，但桌面入口集成与真机安装�
 2026-12-24 12:22：核对结论——台账 11 项仅 EXPORT-GROUP-NORM 为真正进行中（`9b92dcc` 已落部分实现，控制台 `normalize` 入口与 `tvg-name` 聚类修复未完成/未提交）；FEEDBACK-016-FCC 与 SNAPSHOT 代码已在 main 并进入发布，缺验收/关闭记录；REGION-SOURCES 部分完成；其余为代码已交付待用户实机复测/验收。文档修正：台账移除 11 条已完成行并更新活动项；更新日志补记 4 组缺失记录+勘误；todo 勾选 3 个陈旧项（清单未勾共 115→112 项），未改代码。本地提交 `20fb660`；推送暂未成功（凭据存储 Permission denied + 本地门禁 agent 不可达），待恢复后重推。
 
 > 最后更新：2026-12-24 12:22
+# [2026-12-24] [fix]：官方导入归一化、CCTV-5/5+ 源隔离与排序、CCTV-14 归央视
+
+## 背景
+
+用户反馈（不恢复 DB）：官方抓取仍把 `广东体育`/`广东体育超清`、`广东4K`/`广东4K超高清 窄色域 30`、`广东卫视4k`/`广东卫视4k超高清25p` 拆成多个频道；`CCTV-14少儿频道` 未归央视；`CCTV-5` 与 `CCTV-5+` 的源未区分（官方门户用全角 `＋` 的 `CCTV-5＋体育高清-测试` 被归一成 CCTV5），且导出中 CCTV-5+ 未紧挨 CCTV-5；这些导致补全报歧义/无法运行。
+
+## 任务清单
+
+- [x] 1. [core/alias]：新增 `canonical_channel_key`（`supplement_name_aliases` 首别名，后续别名不再污染键）；`normalize_channel_name` 折叠全角 `＋`→`+`；`tvg_id_field=auto` 的抓包 tvg-id 与 `existing_identity_index` 改用规范键。
+- [x] 2. [import]：官方抓取导入对既有行增加同地区别名回退匹配并折叠旧重复行，同一规范键内保留最短显示名；补充导入保持去泛化 `tvg_name` 聚类。
+- [x] 3. [group/ui]：`auto_group` 将 CCTV/CGTN（含 CCTV-14 少儿）优先判为 `央视`，其余少儿频道仍归 `少儿频道`。
+- [x] 4. [export]：`cctv_key` 兼容 `CCTV-5`/`CCTV5`/`CCTV-5+`/`CCTV5+体育…`/全角加号，`CCTV-5+` 与 `CCTV-5` 同号相邻排序。
+- [x] 5. [test]：WSL `cargo fmt --all`、`cargo test --workspace` 全绿（core_logic 56 / core_network 102 / qos_engine 10 / web_api 191 / 主程序 1 = **360 passed**）；新增别名/全角加号/官方刷新折叠集成用例。
+- [x] 6. [device]：amd64 musl 二进制 sha256 `3456455ebb137a73…` 部署 `192.168.88.254:2222`（备份 `/root/omni-backups/pre-import-norm-20261224-125516`），不恢复 DB 实测：官方抓取更新后 148 频道无重复，`广东体育`/`广东4K`/`广东卫视4k` 各合一，`CCTV-14` 在央视；补全后 219 频道；`CCTV-5` 组播仅 `239.77.0.34/.170/.177`，`CCTV-5+` 为 `239.77.0.87/.31`，无交叉；导出 CCTV-5 与 CCTV-5+ 相邻（第 35–43 条）；补全连续 3 次 `imported=0 / stale_channels_removed=0`。
+- [ ] 7. [docs/release]：更新 todo/台账/文档更新日志/开发参考；提交 `f1cc5c3` 并推送 `github/main`（推送状态见 Review）。
+
+## Review
+
+2026-12-24 13:01：代码修复与实机验证完成，本地提交 `f1cc5c3`。WSL 全量测试 360 passed。设备未恢复 DB：官方抓取按规范 tvg-id 分组并折叠既有重复行（`duplicates_removed=3` → 148 频道，随后补全导入 71 个源使总数 219 且无重复），`CCTV-5` 不再混入 `CCTV-5+` 的 `239.77.0.87`/全角加号通道，`CCTV-14` 分组为央视、导出中 CCTV-5+ 紧随 CCTV-5；补全第 2/3 次及官方刷新后再次补全都为 `imported=0 / duplicates_removed=0 / stale_channels_removed=0 / errors=[]`。待推送（此前推送受本地凭据存储与门禁 agent 影响）。
+
+> 最后更新：2026-12-24 13:01
+
