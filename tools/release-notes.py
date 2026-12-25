@@ -32,8 +32,8 @@ curl -fsSL https://raw.githubusercontent.com/{repo}/main/packaging/openwrt/insta
 
 国内网络可改用镜像：`sh /tmp/omniiptv-install.sh -m ghfast -v {version}`。
 
-仓库私有或路由器连不上 GitHub 时，按
-[README 的部署一节](https://github.com/{repo}#部署) 用 PAT 取脚本，或把资产放到本地
+路由器连不上 GitHub 时，可按
+[README 的部署一节](https://github.com/{repo}#部署) 把资产放到本地
 HTTP 目录后加 `-b http://<host>:<port>`。手动安装见 Release 里的 `*.ipk` / `*.apk`
 与便携包 `omniiptv-engine-*-openwrt-*.tar.gz`。
 """

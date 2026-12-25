@@ -107,11 +107,10 @@ cmd_set_port() {
 # upgrade: resolve the latest release through GitHub or a public mirror
 # ---------------------------------------------------------------------------
 #
-# Private repos need a token: anonymous `api.github.com` answers 404 and the
-# public mirrors refuse the request as well. Put a PAT with `repo` scope into
-# UPDATE_TOKEN (mode 0600) and every request here is authorised. On a public
-# repo the file is optional and the mirrors are pure fallbacks (they are tried
-# when the direct connection is unreachable; the token is never sent to them).
+# Releases are public and need no token. An optional token in UPDATE_TOKEN
+# (mode 0600) raises GitHub API rate limits or supports forks that require
+# authentication; mirrors are pure fallbacks tried when the direct connection
+# is unreachable, and the token is never sent to a mirror prefix.
 UPDATE_TOKEN=${OMNI_UPDATE_TOKEN:-/etc/omniiptv/update.token}
 GH_REPO=${OMNI_GH_REPO:-CGG888/OmniIPTV_Engine}
 # Ordered fallbacks. `direct` means no prefix; a bare empty word would be
@@ -130,9 +129,16 @@ http_get() { # http_get <url> <out> [<accept>]
 	_cfg="$UPGRADE_HTTP"
 	: > "$_cfg"
 	TOKEN=$(release_token)
-	if [ -n "$TOKEN" ]; then
-		printf 'header = "Authorization: Bearer %s"\n' "$TOKEN" >> "$_cfg"
-	fi
+	_auth=0
+	# Only send the optional token to GitHub itself, never to a mirror prefix.
+	case "$_url" in
+		https://api.github.com/*|https://github.com/*)
+			if [ -n "$TOKEN" ]; then
+				printf 'header = "Authorization: Bearer %s"\n' "$TOKEN" >> "$_cfg"
+				_auth=1
+			fi
+			;;
+	esac
 	if [ -n "$_accept" ]; then
 		printf 'header = "Accept: %s"\n' "$_accept" >> "$_cfg"
 	fi
@@ -144,8 +150,8 @@ http_get() { # http_get <url> <out> [<accept>]
 		curl -fsSL --http1.1 --connect-timeout 10 --retry 3 --retry-delay 2 \
 			--retry-all-errors -K "$_cfg" "$_url" -o "$_out" || _rc=$?
 	elif command -v wget >/dev/null 2>&1; then
-		if [ -n "$TOKEN" ]; then
-			echo "error=private repo needs curl (wget cannot carry the token)" >&2
+		if [ "$_auth" = 1 ]; then
+			echo "error=an API token requires curl (wget cannot carry auth headers)" >&2
 			_rc=1
 		else
 			wget -q -O "$_out" "$_url" || _rc=$?
@@ -214,7 +220,7 @@ gh_latest_json() {
 
 cmd_upgrade_check() {
 	prefix=$(gh_latest_json) || {
-		echo "error=cannot reach the release API (private repo? write a PAT into $UPDATE_TOKEN; ghfast.top / gh-proxy.com fallbacks were tried)"
+		echo "error=cannot reach the release API (check the network, or a token configured in $UPDATE_TOKEN; ghfast.top / gh-proxy.com fallbacks were tried)"
 		return 1
 	}
 	json="$TMPDIR/omniiptv-release.json"
@@ -232,8 +238,8 @@ cmd_upgrade_check() {
 		sha=$(asset_digest "$rec")
 		id=$(asset_id "$rec")
 	fi
-	# With a token, the API asset endpoint is the only reliable private-repo
-	# download (browser_download_url answers 404 there).
+	# With a token, download assets through the API endpoint so authenticated
+	# forks work the same way as public releases.
 	if [ -n "$(release_token)" ] && [ -n "$id" ]; then
 		url="https://api.github.com/repos/$GH_REPO/releases/assets/$id"
 	fi

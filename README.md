@@ -80,7 +80,7 @@ uclient-fetch -q -O - https://raw.githubusercontent.com/CGG888/OmniIPTV_Engine/r
 
 ```sh
 uclient-fetch -q -O /tmp/omniiptv-install.sh https://raw.githubusercontent.com/CGG888/OmniIPTV_Engine/refs/heads/main/packaging/openwrt/install.sh
-sh /tmp/omniiptv-install.sh -y -m ghfast -v 0.1.10   # 免交互、走镜像、锁版本
+sh /tmp/omniiptv-install.sh -y -m ghfast -v 0.1.11   # 免交互、走镜像、锁版本
 sh /tmp/omniiptv-install.sh --check -m ghfast        # 只列出会装哪些资产，不安装
 ```
 
@@ -171,4 +171,4 @@ systemctl daemon-reload && systemctl enable --now omniiptv-engine
 
 ---
 
-> 最后更新：2026-12-25 00:14
+> 最后更新：2026-12-25 16:36

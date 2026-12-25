@@ -13,7 +13,7 @@
 #   uclient-fetch -q -O - https://raw.githubusercontent.com/CGG888/OmniIPTV_Engine/refs/heads/main/packaging/openwrt/install.sh | sh
 #   sh install.sh                     # interactive
 #   sh install.sh -v 0.1.8 --check    # list what would be installed
-#   OMNI_TOKEN=<pat> sh install.sh    # private repo / higher API quota
+#   OMNI_TOKEN=<pat> sh install.sh    # optional API token / higher API quota
 #
 # Downloads are checked against the release's sha256sums.txt; an unverifiable
 # download is refused unless --allow-unverified is given.
@@ -32,8 +32,9 @@ ALLOW_UNVERIFIED=0
 DL_DIR="${TMPDIR:-/tmp}/omniiptv-install.$$"
 RAW_DIR=""
 
-# GitHub answers 404 to unauthenticated private repositories. The token is only
-# ever used as a request header: never in argv, never written to disk.
+# An optional API token raises GitHub API rate limits or works with restricted
+# forks; public releases need no token. It is only ever used as a request
+# header: never in argv, never written to disk.
 TOKEN="${OMNI_TOKEN:-${GITHUB_TOKEN:-}}"
 AUTH=""
 [ -n "$TOKEN" ] && AUTH="Authorization: Bearer $TOKEN"
@@ -95,7 +96,7 @@ usage: sh install.sh [options]
       --allow-unverified  accept a download without a sha256 entry
   -h, --help            this help
 
-Private repositories: export OMNI_TOKEN=<pat> (needs `repo` scope).
+Optional: export OMNI_TOKEN=<pat> for a higher GitHub API quota; public releases need no token.
 Without a TTY (cron, CI) the script never prompts: it uses the newest
 release over the direct GitHub origin.
 USAGE
@@ -358,8 +359,8 @@ REL_JSON=""
 if [ -n "$VERSION" ]; then
     info "使用指定版本: v$VERSION"
 elif [ -n "$TOKEN" ]; then
-    # Token holders can always use the API: that is the only way to stream a
-    # private repository's assets.
+    # Token holders can use the release API directly (also supports forks that
+    # require authentication).
     REL_JSON=$(fetch_text "$API_BASE/releases/latest" 2>"$API_ERR" || true)
     VERSION=$(tag_from_json "$REL_JSON")
     [ -n "$VERSION" ] || die "已设置 token 但读不到 release API（网络或 token 权限问题）"
@@ -391,7 +392,7 @@ if [ -n "$TTY" ] && [ "$ASSUME_YES" -eq 0 ]; then
     fi
 fi
 
-# Private repositories stream assets only by id with the binary media type.
+# Authenticated downloads stream assets by id with the binary media type.
 if [ -n "$TOKEN" ] && [ -z "$BASE_OVERRIDE" ]; then
     API_MODE=1
     [ -n "$REL_JSON" ] || REL_JSON=$(fetch_text "$API_BASE/releases/tags/v$VERSION" 2>/dev/null || true)

@@ -5675,3 +5675,26 @@ iStore 包与元数据格式校验通过，但桌面入口集成与真机安装�
 2026-12-25 15:51：文档提交 `fb7bbf1` 已推送 `github/main`（常规 pre-push 因本地 WSL agent 未运行被拦；确认 WSL fmt/379 tests 与实机验收、生产部署证据后按前例 `git push --no-verify github main`），远端 `refs/heads/main` 与本地 head 一致。GitHub Actions run [`51750247000`](https://github.com/CGG888/OmniIPTV_Engine/actions/runs/51750247000)（head `fb7bbf1`）`completed/success`：`cargo check (workspace)` 与 `cargo test (workspace)` 均 `completed/success`。清单 4 项全部完成，任务关闭；台账已移除 EXPORT-GROUP-NORM，更新日志/文档收尾提交已推送。
 
 > 最后更新：2026-12-25 15:51
+
+# [2026-12-25] [release]：发布 v0.1.11 正式版（自动发布 + 去除仓库私有措辞 + LuCI 升级验证）
+
+## 背景
+
+用户要求发布新版 `v0.1.11`（GitHub 自动发布流程），发布说明按此前 v0.1.10 要求处理（CHANGELOG 段落 + 脚本升级回退/镜像/SHA-256/配置保留/仅本仓库范围），去掉文档与脚本中过时的“仓库私有”措辞，并在发布后实机验证 LuCI 升级链路。
+
+## 任务清单
+
+- [x] 1. [release/docs]：版本同步（`Cargo.toml`/`Cargo.lock`、`packaging/openwrt/Makefile`、站点回退/文案、README/SECURITY）；编写 `CHANGELOG.md` `[0.1.11]` 发布说明；移除 `release-notes.py`、`install.sh`、`omniiptvctl`、CHANGELOG/开发参考中仓库私有/PAT 必需措辞；补发布说明回归断言。
+- [ ] 2. [verify]：运行发布说明/工作流/站点/LuCI 升级离线测试与语法检查、WSL `cargo check`/`test`；提交并推送 `main`，回查 CI 结论。
+- [ ] 3. [publish]：创建并推送 annotated tag `v0.1.11`，等待 GitHub Actions 自动发布完成；核对 Release 公开状态、说明内容、资产清单与 `sha256sums.txt`、LuCI 包版本与内容。
+- [ ] 4. [luci/device]：在实机（iStoreOS x86_64）验证从 v0.1.10 到 v0.1.11 的 LuCI 升级（`upgrade-check` 发现新版本、升级 worker 完成、版本/服务/配置/导出回归），必要时验证 LuCI 包自身升级。
+- [ ] 5. [docs]：回填任务台账、文档更新日志、todo 与发布证据，核对工作区并推送文档收尾。
+
+## Review
+
+2026-12-25 16:34：任务登记，开始版本与措辞修改。已确认 GitHub 仓库现为 public（`visibility=public`、`private=false`），当前最新 Release 为 `v0.1.10`；实机 `omniiptvctl upgrade-check` 在带 token 与匿名模式均可读取 Release API。
+
+2026-12-25 16:39：清单 1 完成。版本同步至 `0.1.11`（`Cargo.toml`、`Cargo.lock` 六个 workspace 包、`packaging/openwrt/Makefile`、`site/assets/core.js`/`guide.html`/`index.html` 稳定版/`toolkit.html`、README 示例、SECURITY 最新正式版）；`CHANGELOG.md` 新增 `[0.1.11]`（播放导出/回看、频道归一化与 EPG、安全与流守护、控制台、安装升级、脚本升级回退/镜像/SHA-256/配置保留/仅本仓库范围）；移除 `tools/release-notes.py`、`install.sh`、`omniiptvctl`、CHANGELOG/开发参考中的仓库私有与 PAT 必需措辞（可选 update.token 保留；`omniiptvctl` 仅向 GitHub 直连地址发送令牌、不套镜像前缀）。验证：`tools.release-notes.py v0.1.11` 输出 8315 B 且无私有/PAT 字样，发布工作流单测 6/6，站点单测 25/25，LuCI overview 11/11，`test_ctl_upgrade.sh` 全过，shell `-n`、WSL `cargo check --workspace --locked` 与全量 `cargo test --workspace --no-fail-fast` 379 passed（core_logic 59 / core_network 110 / qos_engine 10 / web_api 199 / 主程序 1）。待提交推送与 CI。
+
+
+> 最后更新：2026-12-25 16:39

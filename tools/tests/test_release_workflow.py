@@ -75,6 +75,32 @@ class ReleaseWorkflowPolicyTests(unittest.TestCase):
         self.assertIn("v0.1.10 默认", notes)
         self.assertNotIn("v0.1.9 默认", notes)
 
+    def test_v0111_release_notes_follow_public_release_requirements(self):
+        env = dict(os.environ, PYTHONIOENCODING="utf-8")
+        result = subprocess.run(
+            [sys.executable, str(ROOT / "tools/release-notes.py"), "v0.1.11"],
+            cwd=ROOT,
+            env=env,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            check=False,
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        notes = result.stdout
+        self.assertIn("## 本次更新", notes)
+        self.assertIn("符号播放入口", notes)
+        self.assertIn("LuCI 升级状态修复", notes)
+        self.assertIn("LuCI 无法升级时，请使用脚本升级", notes)
+        self.assertIn("sh /tmp/omniiptv-install.sh -v 0.1.11", notes)
+        self.assertIn("sh /tmp/omniiptv-install.sh -m ghfast -v 0.1.11", notes)
+        self.assertIn("校验 SHA-256", notes)
+        self.assertIn("v0.1.11 默认", notes)
+        self.assertNotIn("v0.1.10 默认", notes)
+        self.assertNotIn("仓库私有", notes)
+        self.assertNotIn("私有仓库", notes)
+        self.assertNotIn("PAT", notes)
+
 
 if __name__ == "__main__":
     unittest.main()

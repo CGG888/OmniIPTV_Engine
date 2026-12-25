@@ -3,6 +3,75 @@
 面向使用者的版本说明。发版时 `release.yml` 会取本文对应版本的段落作为 Release 说明，
 所以**每个版本的标题必须写成 `## [<版本号>] - <日期>`**，段落正文用 Markdown 列表即可。
 
+## [0.1.11] - 2026-12-25
+
+### 播放与导出
+
+- **新增符号播放入口 `/play/<频道key>[/<源key>]` 与稳定 key**：频道/源 key 持久化且不随重排、重抓、改名或账号轮换漂移；
+  多源按质量排序、单源省略源段，HLS 子路径经 key 重写；运营商地址与 `accountinfo`/`rrsip`/`fcc` 等参数由引擎服务端注入。
+- **M3U / JSON / TXT 双轨导出**：默认 `[playback] symbolic_enabled=true`、`export_style="play"`、`include_https=false`；
+  支持 `?style=legacy|play` 与 6 个入口独立开关（关闭返回 404），`/iptv.txt` 支持两种风格。默认 `play` 下匿名
+  `?style=legacy` 返回 403；配置显式 `export_style="legacy"` 或 `symbolic_enabled=false` 时匿名 legacy 可用，管理员 token 可预览。
+- 修复组播条目回看参数被静默降级为直播：组播条目的 `catchup-source` 改用绝对回看模板，`/rtp|/udp|/live/*` 携带非空回看参数返回
+  `409` 并记录 WARN；补齐回看改写诊断（`/api/diag` + 状态页明细）、模板校验与脱敏预览、https 不参与回看、接口级 seek profile、
+  源级回看声明（`catchup-supported` / `catchup-window-days`）。
+
+### 频道、导入与 EPG
+
+- **频道归一化与去重**：统一处理全角 `＋`、画质/帧率/色域/测试名称噪声，`CCTV-5` 与 `CCTV-5+` 严格隔离、`CCTV-14` 归入央视；
+  官方抓取与地方补全按别名聚类去重且重复运行幂等。
+- `POST /api/channels/normalize` 支持合并重复频道与重分组，控制台频道管理新增「合并重复频道」入口（dry-run 预览 + 确认写入），
+  尊重元数据锁与手工分组；九组顺序为：央视 → 卫视 → 4K频道 → 央视网台 → 付费频道 → 少儿频道 → 教育频道 → 体育频道 → 地方台。
+- **运营商 EPG**：新增自动关联官方 EDS 接口的运营商 EPG Provider（优先级 `-100` 叠在第三方之前、第三方补缺），支持固定间隔抓取、
+  随官方源联动抓取链、行内编辑；新增 `/api/epg/overview`，EPG 页面重做为状态/数据源/折叠维护区。
+
+### 安全与媒体资源约束
+
+- **管理 API 默认加固**：`admin_token_mode="write"` 默认保护写方法与敏感读取，未配置 token 时 fail-closed；接口列表/详情、
+  抓取预览与导出输出脱敏（`••••••••` 占位，编辑留空保留原值）；请求日志与错误信息中的敏感 query 打码。
+- **匿名上游边界**：匿名 HTTP/RTSP 上游仅允许公网地址（显式 `upstream_private_allowlist` 除外），DNS/重定向后重新校验；
+  上游请求无条件剥离 `Cookie`、`Authorization`、`Proxy-Authorization`；新增 `max_concurrent_upstreams=128` 并发硬上限（超限 429）。
+- **公开媒体数据面资源守护**：新增 `[network] stream_idle_timeout_secs=30`、`stream_slow_min_kbps=32`、`stream_slow_grace_secs=15`，
+  按无进展空闲与宽限期后 5 秒滑动窗口平均吞吐断开慢/死客户端，不限制合法直播总时长；单观众直连与共享管道均按实际客户端发送进度计量。
+
+### 控制台与界面
+
+- 控制台新增频道合并/重分组入口、网络设置中的媒体流资源约束字段，对外接口页同步默认 `play` 与 legacy 门控说明；
+  修复对外接口预览重复打开多个标签页。
+- EPG / 台标页面在局部范围内重新打磨视觉层级、密度、触控与窄屏布局，保留所有行内编辑、筛选与分页操作。
+
+### 安装包与升级
+
+- 仓库已公开：LuCI「检查更新 / 安装更新」与 `install.sh` 可直接匿名访问 Release API 与资产，无需令牌；脚本、LuCI 提示与文档中
+  过时的访问限制说明已清理（仍保留可选的 `/etc/omniiptv/update.token` 以兼容需要认证的 fork 或更高 API 配额）。
+- 包含 `v0.1.10` 的 **LuCI 升级状态修复**（任务身份、防止旧终态回放、孤儿任务判定、同版本禁用安装），并支持从 `v0.1.10`
+  直接升级到本版本。
+- `install.sh` 支持 `-b http://<host>:<port>` 局域网资产镜像、`--check` 预演与 `sha256sums.txt` 校验；`.ipk`（opkg / iStoreOS）
+  与 `.apk`（OpenWrt 25.12+）并行发布，升级保留 `/etc/omniiptv/config.toml` 与数据库。
+
+### 升级提示（重要）
+
+> **如果当前版本的 LuCI「检查更新 / 安装更新」无法完成升级（一直显示旧版本的成功提示、已是最新版本但安装按钮仍可点击、
+> 点击无响应或请求超时），请不要反复点击页面按钮，直接在路由器 SSH 中使用脚本升级。**
+
+在路由器 SSH 中执行（脚本会按设备架构下载引擎与 LuCI 包，校验 SHA-256 后更新，保留 `/etc/omniiptv/config.toml` 与数据库）：
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/CGG888/OmniIPTV_Engine/main/packaging/openwrt/install.sh \
+  -o /tmp/omniiptv-install.sh
+sh /tmp/omniiptv-install.sh -v 0.1.11
+```
+
+国内网络访问 GitHub 较慢时可改用镜像：`sh /tmp/omniiptv-install.sh -m ghfast -v 0.1.11`。
+升级完成后，请重新打开 LuCI 的“服务 → OmniIPTV → 升级”检查版本，再使用页面的一键更新功能。
+
+升级前请注意：新版本默认导出为 `play` 短地址（如需匿名 legacy 请显式配置 `export_style="legacy"` 或 `symbolic_enabled=false`）；
+`[server] admin_token_mode` 默认 `write` 且未配置 token 时管理读写 fail-closed，建议配置 `admin_token` 并按需设为 `all`；
+`[network] stream_*` 默认值为 30 / 32 / 15。建议升级前备份 `/etc/omniiptv` 与 `/var/lib/omniiptv`。
+
+本次仅通过 **CGG888/OmniIPTV_Engine 本仓库的 GitHub Release** 发布，不向 iStore 或其他仓库、其他体系同步；
+不覆盖或移动已有的 `v0.1.10` 及更早标签与资产。
+
 ## [0.1.10] - 2026-12-22
 
 ### 修复
@@ -146,7 +215,7 @@ sh /tmp/omniiptv-install.sh -v 0.1.10
 
 - **LuCI 控制台可一键升级**：`检查更新` 走 GitHub Release API，拿到版本号、资产地址与 sha256 后可直接安装；
   支持 `直连 → ghfast.top → gh-proxy.com → ghproxy.com` 多通道回退，国内线路不再需要一个能直连 GitHub 的机器。
-- **私有仓库令牌**：把带 `repo` 权限的 PAT 写进 `/etc/omniiptv/update.token`（`chmod 600`），
+- **可选 API 令牌**：访问受限 fork 或提高 GitHub API 配额时，可把带 `repo` 权限的 PAT 写进 `/etc/omniiptv/update.token`（`chmod 600`），
   检查更新与下载资产都走带 `Authorization` 的 API 请求；令牌只放进请求头，绝不发给公共镜像。
 - **`.apk` 打包**（apk-tools 3，OpenWrt 25.12+）与 `.ipk` 并列输出，`install.sh` 按设备的包管理器自动选择。
 - **多架构发版**：`amd64 / x86_32 / arm64 / armv7 / armv6 / armv5` 再加上独立的 `mipsel_24kc`，
@@ -178,7 +247,7 @@ curl -fsSL https://raw.githubusercontent.com/CGG888/OmniIPTV_Engine/main/packagi
   -o /tmp/omniiptv-install.sh && sh /tmp/omniiptv-install.sh -v 0.1.6
 ```
 
-详细步骤（镜像、私有仓库、手动安装）见 [README 的部署一节](README.md#部署)。
+详细步骤（镜像、手动安装）见 [README 的部署一节](README.md#部署)。
 
 ## [0.1.5] - 2026-12-12
 
@@ -198,4 +267,4 @@ curl -fsSL https://raw.githubusercontent.com/CGG888/OmniIPTV_Engine/main/packagi
 - 频道编辑对话框丢失元数据、EPG 列缺失。
 - 时移 refetch 后回落、FCC 地址为空导致组播起播慢。
 
-> 最后更新：2026-12-22 06:03
+> 最后更新：2026-12-25 16:36
