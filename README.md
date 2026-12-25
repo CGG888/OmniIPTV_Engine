@@ -32,24 +32,28 @@
 
 | | 能力 | 说明 |
 |---|------|------|
-| 📡 | **组播转 HTTP** | `/rtp/` `/udp/` `/live/`（兼容 udpxy 写法）：用户态收包 → 每订阅者管道 → 出向 `splice()` 半零拷贝，对外只开一个端口 |
-| 🔁 | **单播 / 回看代理** | `/http/*` `/rtsp/*` 转发非敏感播放器请求头并剥离会话认证头；回看参数按配置重写，`/status` 区分直播 / 时移 / 回看 |
-| 🛡️ | **多源容错** | no-data 看门狗自动切源 + 熔断 / 防抖；一个频道可挂多条源（组播在前、单播在后） |
-| ⚡ | **运营商 FCC 快速换台** | `/rtp/…?fcc=<ip>:<port>`（电信 / 中兴制式）：交接窗口缺帧就丢弃等下一个 IDR——宁可一次约 2 秒冻结，也不把坏窗口交给解码器 |
-| 🏢 | **运营商门户抓取** | EDS 鉴权（账号 + 机顶盒 MAC）→ `getchannellistHWCTC` 频道清单 → 标准 M3U；支持**按间隔自动重抓并替换频道库** |
-| 🖥️ | **控制台 / 状态页** | `/console` 管频道、接口与播放源，`/status` 看实时会话与资源占用，二者编译期内嵌 |
-| 📺 | **播放列表与 EPG** | `/iptv.m3u`、`/iptv.json`、`/epg.xml`（XMLTV）、`/epg`（DIYP 兼容）、台标本地托管 `/logos` |
-| 🔒 | **管理鉴权** | `off` / `write` / `all` 三档，`?admin_token=` / Cookie / UA 三种载体；页面本身免 token |
-| 🧩 | **OpenWrt 集成** | LuCI「服务 → OmniIPTV」壳：起停、自启、改端口、看 token、检查更新与升级；`.ipk` / `.apk` 双格式 |
+| 📡 | **组播转 HTTP** | `/rtp/` `/udp/` `/live/`（兼容 udpxy 写法）：共享组播接收 → 每订阅者管道 → 出向 `splice()` 半零拷贝；单观众可走 socket 直连快路径；对外只开一个端口 |
+| 🔁 | **单播 / 回看代理** | `/http/*` `/rtsp/*`（含 RTSP 302 边缘跳转跟随、interleaved 模式）转发非敏感请求头并剥离会话认证头；回看参数按配置重写（`playseek` / `starttime`+`endtime` 等），支持接口级 seek profile、模板校验与源级 `catchup-supported` 声明；`/status` 区分直播 / 时移 / 回看并显示改写明细 |
+| 🔗 | **符号播放与双轨导出** | `/play/<频道key>[/<源key>][/<HLS子路径>]` 稳定 key（不随重排、重抓、改名或账号轮换漂移），运营商地址与 `accountinfo`/`rrsip`/`fcc` 由引擎服务端注入；M3U / JSON / TXT 导出保留 `play` 与 `legacy` 双轨，`?style=legacy\|play` 可切换，6 个入口各有独立开关（关闭=404） |
+| 🛡️ | **多源容错** | no-data 看门狗自动切源 + 熔断 / 防抖；一个频道可挂多条源（组播在前、单播在后），支持质量排序、服务地区筛选与去重 |
+| ⚡ | **运营商 FCC 快速换台** | `/rtp/…?fcc=<ip>:<port>`（电信 / 中兴制式）：单播预热 + 组播预加入无缝交接，交接窗口缺帧就丢弃等下一个 IDR，避免把坏窗口交给解码器 |
+| 🏢 | **运营商门户鉴权抓取** | 电信 / 中兴 EDS/OAuth（账号 + 机顶盒 MAC + 可选 EDS 地址）→ `getchannellistHWCTC` → 标准 M3U；自动识别门户 FCC 与回看模板，支持按 `interval_min` 定时重抓并替换频道库；频道名称归一化、重复频道合并与九组重分组；**广东电信默认 EDS 入口覆盖广州、东莞等广东地市**（其他地市/省份可在接口中改 EDS 地址与 `service_region`） |
+| 🗓️ | **EPG 与台标** | 运营商 EPG Provider（自动关联官方 EDS 接口、优先级最高）叠加第三方 XMLTV 补缺，支持每 Provider 定时抓取与随官方源联动；`/epg.xml(.gz)`、DIYP `/epg`、本地台标托管 `/logos/<key>` 与台标自动补抓 |
+| 📺 | **播放列表** | `/iptv.m3u`（`/iptv.m3u8` 同义）、`/iptv.json`、`/iptv.txt`（`频道名,URL` 纯文本，支持分组头开关）；支持 `?style=legacy\|play`、`?region=<地区码>`、`?base=`，M3U 另有 `?simple=1` / `?name=indexed` |
+| 🎞️ | **视频快照（默认关闭）** | 播放器在播放地址带 `X-Request-Snapshot: 1` / `Accept: image/jpeg` / `?snapshot=1` 返回 JPEG 预览图，失败自动回落播放流；需外置 `ffmpeg`，`[snapshot]` 可调并发、超时、缓存与缩放 |
+| 🖥️ | **控制台 / 状态页** | `/console` 管频道（编辑、编辑锁、合并重复频道）、运营商鉴权与定时抓取、EPG / 台标、播放与网络设置（含流资源约束）、配置备份恢复；`/status` 看实时播放会话、流量、设备负载与回看改写；二者编译期内嵌 |
+| 🔒 | **安全边界** | 管理鉴权 `off` / `write`（默认） / `all`，未配置 token 时受保护请求 fail-closed；接口列表/详情、预览与导出脱敏；匿名上游仅允许公网目标（可配 `upstream_private_allowlist` CIDR 白名单），DNS/重定向后复验，剥离 `Cookie` / `Authorization` / `Proxy-Authorization`，`max_concurrent_upstreams=128`；默认导出 `play` 隐藏原始上游凭据；日志敏感 query 打码 |
+| 🧩 | **OpenWrt 集成** | LuCI「服务 → OmniIPTV」壳：起停、自启、改端口、看 token、检查更新 / 在线升级、卸载；`.ipk`（opkg / iStoreOS）与 `.apk`（OpenWrt 25.12+）双格式；静态 musl 二进制；一键安装脚本与局域网镜像 / 离线目录回退 |
 
-## 🧪 实测环境
+## 🧪 实测与支持环境
 
-| 地区 / 运营商 | 已验证 | 备注 |
+| 地区 / 运营商 | 支持状态 | 说明 |
 |---|---|---|
-| **广东东莞电信** | 运营商鉴权抓取（181 频道）、**频道库自动更新**、组播 + FCC 起播、回看 / 时移、EPG 与台标 | 主测试线路。自动更新按接口的 `interval_min` 到点重抓并应用，`0` 表示只手动；手动「抓取」= 抓取后直接应用 |
-| **湖南常德电信** | 组播播放、FCC 快速起播、回看 / 时移 | 该线路未涉及运营商鉴权抓取与自动更新 |
+| **广东东莞电信** | ✅ 实机验证（主测试线路） | 运营商鉴权抓取（EDS/OAuth）、频道库自动更新、组播 + FCC 起播、回看 / 时移、EPG 与台标；接口「服务地区」填 `DG`，导出可用 `?region=DG` |
+| **广东广州电信** | ✅ 支持（与东莞共用广东电信 EDS/OAuth 通道） | 广东电信 IPTV（天翼高清 / 粤TV）使用统一默认 EDS 入口 `http://eds.iptv.gd.cn:8082/EDS/jsp/AuthenticationURL`；接口填 IPTV 账号、密码、机顶盒 MAC，**服务地区填 `GZ`**（导出可用 `?region=GZ`），需要单独入口时可在「EDS 地址」覆盖；自动更新、FCC、回看、EPG / 台标流程与东莞一致 |
+| **湖南常德电信** | ✅ 实机验证 | 组播播放、FCC 快速起播、回看 / 时移；该线路未涉及运营商鉴权抓取与自动更新 |
 
-> 可用能力随地区、机顶盒制式与运营商策略而异；华为制式 FCC、时移三模路由等尚未接线，见下节。
+> 广东省内各地市（广州、东莞等）同属广东电信 IPTV（南方传媒）EDS/OAuth 体系，默认 EDS 地址与鉴权链相同，不需要为单个地市改代码；按账号选择「服务地区」即可隔离导出。其他省份的中国电信 / 中兴门户可在接口中填写当地 `eds_url`、DNS 与 `service_region`（需按当地线路自测）。可用能力随地区、机顶盒制式与运营商策略而异；华为制式 FCC、时移三模路由等未接线项见下节。
 
 ## ⚠️ 能力边界
 
@@ -57,7 +61,7 @@
 
 | 已接线 | 仅解析 / 库实现，未接线 |
 |---|---|
-| 组播 / 单播 / 回看代理、FCC（电信·中兴制式）、EDS 鉴权抓取与自动刷新、EPG 导出与台标本地托管、多源自动切换、管理鉴权、控制台与状态页、LuCI 壳与安装/升级脚本 | 华为制式 FCC、时移三模 Router（`default_mode` / `local_rolling` / `http_template`）、QoS（FEC / Jitter）、`[splice]` 调参、CORS 与限流、部分 `[logging]` 键、`igmp_version` 等 IGMP 调参 |
+| 组播 / 单播 / 回看代理（含组播回看参数 409 明确拒绝、RTSP 302 跟随、回看诊断）、符号 `/play` 与稳定 key、M3U / JSON / TXT 双轨导出与 6 个入口开关、多源容错与 FCC（电信·中兴制式）、EDS 运营商鉴权抓取与定时更新、运营商 EPG 优先叠加与第三方补缺、频道归一化 / 合并重复频道 / 九组重分、视频快照（需外置 `ffmpeg`，默认关闭）、公开媒体流资源守护（空闲 / 最低吞吐）、管理 API 鉴权 / 脱敏 / SSRF 边界 / 上游并发硬上限、EPG 导出与台标本地托管、控制台与状态页、LuCI 壳与安装 / 升级脚本 | 华为制式 FCC、时移三模 Router（`default_mode` / `local_rolling` / `http_template`）、QoS（FEC / Jitter）、`[splice]` 调参、`[server.security]` 的 CORS 与限流（配置仅回显，不改变行为）、部分 `[logging]` 键、`igmp_version` / `igmp_join_delay_ms` / `auto_fallback` 等 IGMP 调参 |
 
 逐键口径以 `config.toml.example` 的 NOTE 与 [开发参考](tasks/docs/开发参考.md) 为准。
 
@@ -138,14 +142,15 @@ systemctl daemon-reload && systemctl enable --now omniiptv-engine
 
 导出地址保留 `legacy` 与 `play` 两种风格：`?style=legacy|play` 可强制指定；不带时跟随 `[playback] export_style`（默认 `play`=`/play/<频道key>[/<源key>]` 短地址，隐藏运营商地址/账号参数，需 `symbolic_enabled=true`）；`legacy`=引擎代理的运营商原始地址/参数（显式配置 `export_style="legacy"` 或关闭 `symbolic_enabled` 才匿名输出；默认 play 下匿名访问 `?style=legacy` 返回 403，需管理员 token）。控制台「对外接口」提供 6 个入口（M3U/JSON/TXT × 默认/Key 模式）并各有独立开关。
 
-回看需要播放器支持 `catchup` / `catchup-source` 模板（SrcBox、Televizo 等），细节见 [使用参考](tasks/docs/使用参考.md)。
+M3U / JSON / TXT 支持 `?style=legacy|play`、`?region=<地区码>`（按账号服务地区筛选，如 `GZ` / `DG`）与 `?base=`；M3U 另有 `?simple=1` 简版、`?name=indexed`，TXT 支持 `?group=0` 关闭分组头。回看需要播放器支持 `catchup` / `catchup-source` 模板（SrcBox、Televizo 等），细节见 [使用参考](tasks/docs/使用参考.md)。
 
 ## ⚙️ 配置要点
 
 - 配置 `config.toml`（打包版 `/etc/omniiptv/config.toml`），数据目录 `/var/lib/omniiptv`（勿放 NAND），日志 `/var/log/omniiptv`。
 - 多网卡网关必须设 `unicast_interface`（指向 IPTV 专网口），组播走 `multicast_interface`。
 - 改 `config.toml` 后需**重启进程**；控制台「设置」页里的网络热参数与端口可即时生效（保存后按提示重启）。
-- 管理鉴权在 `[server] admin_token_mode`（`off` / `write` / `all`），控制台「设置 → 服务器 / 网络参数」可切换并一键生成 token。
+- 管理鉴权在 `[server] admin_token_mode`（`off` / `write` / `all`），默认 `write` 且未配置 token 时受保护请求 fail-closed；建议在控制台「设置 → 服务器 / 网络参数」生成高强度 `admin_token` 并按需设为 `all`。
+- 运营商官方源在控制台「IPTV 接口」添加：默认走 `eds` 运营商鉴权，只需 IPTV 账号、密码与机顶盒 MAC；广东电信默认 EDS 为 `eds.iptv.gd.cn:8082`，**广州填服务地区 `GZ`、东莞填 `DG`**（来源地区可留空或同值）；其他地区可覆盖 EDS 地址、绑定网卡与运营商 DNS。
 - 可选 `[playback]`（默认 `symbolic_enabled = true`、`export_style = "play"`、`include_https = false`）：提供 `/play/<频道key>[/<源key>]` 符号播放地址，默认导出短地址（运营商地址/账号参数由引擎注入、不再出现在列表）。旧地址与 `legacy` 原始地址导出始终保留：把 `export_style` 设为 `"legacy"` 即可显式启用匿名 legacy（也可由管理员 token 预览 `?style=legacy`）。控制台「对外接口」可按入口独立开关 6 种导出。
 - 公开媒体数据面资源约束：`[network] stream_idle_timeout_secs`（默认 30 秒，0 关闭）、`stream_slow_min_kbps`（默认 32 kbit/s，0 关闭）、`stream_slow_grace_secs`（默认 15 秒）；只按无进展/滑动窗口平均吞吐断开慢或死客户端，合法直播长连接不会因总时长被误杀。
 
@@ -171,4 +176,4 @@ systemctl daemon-reload && systemctl enable --now omniiptv-engine
 
 ---
 
-> 最后更新：2026-12-25 16:36
+> 最后更新：2026-12-25 17:20
