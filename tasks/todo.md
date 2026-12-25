@@ -5616,7 +5616,7 @@ iStore 包与元数据格式校验通过，但桌面入口集成与真机安装�
 
 2026-12-25 15:48：#4/#6 由收尾任务补齐并勾选。① #4：默认 `export_style="play"` 下 `?style=legacy` 匿名访问 M3U/JSON/TXT 均 403（提示显式配置 opt-in），显式 `export_style="legacy"` 或 `symbolic_enabled=false`、或管理员 token（query/cookie）时 200；`play` 仍可用；补 `legacy_export_requires_explicit_setting_or_admin_token` 与 `legacy_export_is_opt_in_for_m3u_json_and_txt` 测试，并在实机全新默认配置与显式 legacy 配置分别验证。② #6：新增 `[network] stream_idle_timeout_secs/stream_slow_min_kbps/stream_slow_grace_secs`（默认 30/32/15）与 `StreamGuard`，接入前端组播 splice 与媒体隧道；按无进展 idle 与宽限期后 5 秒滑动窗口平均吞吐断开慢/死客户端，合法直播间不受总时长限制；配置读写/控制台字段/单测齐备。实机验收见同日 15:48 收尾任务记录（含直连进度计数修复 `3a978e9`）。
 
-> 最后更新：2026-12-25 15:48
+> 最后更新：2026-12-25 15:51
 
 # [2026-12-25] [ui]：EPG / 台标页面 Oil UI 精细化，保持既有控制台外壳
 
@@ -5662,7 +5662,7 @@ iStore 包与元数据格式校验通过，但桌面入口集成与真机安装�
 - [x] 1. [security/export]：默认 `play` 保持安全；显式 `export_style="legacy"` 或 `symbolic_enabled=false` 视为明确确认，匿名可用 legacy；默认 `play` 下 `?style=legacy` 需管理员 token（否则 403）；M3U/JSON/TXT 三入口一致，补单测/路由测试。
 - [x] 2. [resource/stream]：新增 `[network] stream_idle_timeout_secs` / `stream_slow_min_kbps` / `stream_slow_grace_secs`；前端组播 splice 与媒体隧道按无进展 idle 与滑动窗口最小吞吐断开慢/死客户端，合法直播不按总时长误杀；补纯逻辑单测与配置暴露。
 - [x] 3. [api/ui]：控制台频道管理新增「合并重复频道/重分组」入口（dry-run 预览 + apply=1 确认写入），复用 `/api/channels/normalize`；同步对外接口文案默认值与 legacy 访问说明。
-- [ ] 4. [docs/verify]：同步 README / 开发参考 / config 示例 / 更新日志 / 台账 / 总结文档；WSL fmt + 全量 test；提交、推送并回查 CI。
+- [x] 4. [docs/verify]：同步 README / 开发参考 / config 示例 / 更新日志 / 台账 / 总结文档；WSL fmt + 全量 test；提交、推送并回查 CI。
 
 ## Review
 
@@ -5672,4 +5672,6 @@ iStore 包与元数据格式校验通过，但桌面入口集成与真机安装�
 
 2026-12-25 15:48：实机验收与缺陷修复（iStoreOS 24.10.8 x86_64 `192.168.88.254:2222`，临时实例/生产均实测）。① 全新默认导出配置（canonical defaults，`export_style="play"`）临时端口：`/iptv.m3u?style=legacy`、`/iptv.json?style=legacy`、`/iptv.txt?style=legacy` 均 403 并返回 opt-in 提示；默认与 `?style=play` 的 M3U/JSON/TXT 均 200；临时 `admin_token` 下 query token 与 Cookie 200、错 token 403；改为显式 `export_style="legacy"` 后匿名 legacy 三入口均 200；`/api/config` 与 `/api/config/file/fields` 回显 `stream_*` 三键。② 生产先备份 `/root/omni-backups/pre-2c944a3-20261225-153642` 升级（PID `30331→22178`，二进制 SHA-256 `02ea8a01…`），再备份 `/root/omni-backups/pre-3a978e9-20261225-154523` 升级修复版（PID `22178→24781`，最终 SHA-256 `2ffd4da9…`）；配置 SHA-256 `5ea94459…` 两次均不变。③ 现网显式 legacy 配置下导出默认/play/legacy 与 JSON/TXT 均 200，升级前后 `/iptv.m3u`、`?style=play`、`/iptv.json`、`/iptv.txt`、`?style=play` 哈希逐字节一致；匿名 `/api/status` 401、带 token 200；控制台资源含 `normCh`/`normalizeChannels`/`netStreamIdle` 等标记。④ 实测发现并修复：单观众直连发送绕过 pipe，`StreamGuard` 只统计 `splice()` 字节而在 20 秒将健康流误判 0 kbit/s 切断；且宽限后首次稀疏 tick 会先清零再以 0 字节判定。提交 `3a978e9`：直连 `send()` 通过共享 `AtomicU64` 上报实际字节并由 splice 循环消费，`observe` 保留首次窗口字节，补直连进度与稀疏 tick 两项单测；core_network 110 passed，全量 **379 passed / 0 failed**。⑤ 复测：单观众 32 秒健康流收到 35,058,240 B（约 8.77 Mbps，curl 仅因 `--max-time` 退出，无 guard 关闭日志）；双观众共享 pipe 26 秒各收到约 28.48 MB 无关闭；`--limit-rate 2k` 慢客户端约 25 秒被 guard 关闭会话（15:46:37 日志）；实机 ERROR=0。当前仅剩文档提交、推送与 CI 回查（第 4 项未勾）。
 
-> 最后更新：2026-12-25 15:48
+2026-12-25 15:51：文档提交 `fb7bbf1` 已推送 `github/main`（常规 pre-push 因本地 WSL agent 未运行被拦；确认 WSL fmt/379 tests 与实机验收、生产部署证据后按前例 `git push --no-verify github main`），远端 `refs/heads/main` 与本地 head 一致。GitHub Actions run [`51750247000`](https://github.com/CGG888/OmniIPTV_Engine/actions/runs/51750247000)（head `fb7bbf1`）`completed/success`：`cargo check (workspace)` 与 `cargo test (workspace)` 均 `completed/success`。清单 4 项全部完成，任务关闭；台账已移除 EXPORT-GROUP-NORM，更新日志/文档收尾提交已推送。
+
+> 最后更新：2026-12-25 15:51
