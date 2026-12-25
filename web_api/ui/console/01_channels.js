@@ -961,6 +961,61 @@
       .finally(function () { setBusy(btn, false); });
   }
 
+  // 2026-12-25: merge alias-duplicate channels (import variants) and refresh
+  // the nine auto groups through POST /api/channels/normalize. Dry-run first,
+  // then write with ?apply=1; manual groups and `meta_locks` stay untouched.
+  function normalizeChannels() {
+    var btn = $("normCh");
+    if (!btn) return;
+    setBusy(btn, true);
+    fetch("/api/channels/normalize", { method: "POST" })
+      .then(function (r) { return r.json(); })
+      .then(async function (j) {
+        if (!j || j.success !== true) {
+          alert("预览失败: " + (j && j.error ? j.error : "未知错误"));
+          return;
+        }
+        var d = j.data || {};
+        var merges = d.merges || [];
+        var groups = d.group_changes || [];
+        if (!merges.length && !groups.length) {
+          alert("没有需要合并的重复频道或重分组（已扫描 " + (d.channels_before || 0) + " 个频道）。");
+          return;
+        }
+        var lines = [];
+        merges.slice(0, 5).forEach(function (m) {
+          var merged = (m.merged || []).map(function (x) { return x.name || ("#" + x.number); }).join("、");
+          lines.push("  · 合并「" + (m.name || ("#" + m.keep)) + "」← " + merged);
+        });
+        if (merges.length > 5) lines.push("  · …");
+        groups.slice(0, 5).forEach(function (g) {
+          lines.push("  · 分组 #" + g.number + "：" + (g.from || "空") + " → " + g.to);
+        });
+        if (groups.length > 5) lines.push("  · …");
+        var removed = Math.max(0, (d.channels_before || 0) - (d.channels_after || 0));
+        if (!(await window.uiConfirm("将合并 " + merges.length + " 组重复频道（移除 " + removed +
+            " 个重复频道），并调整 " + groups.length + " 个频道分组（手工分组与 group 锁保持不变）：\n" +
+            lines.join("\n") + "\n\n确定继续？",
+            { title: "合并重复频道", okText: "执行" }))) return;
+        setBusy(btn, true);
+        return fetch("/api/channels/normalize?apply=1", { method: "POST" })
+          .then(function (r) { return r.json(); })
+          .then(function (j2) {
+            if (!j2 || j2.success !== true) {
+              alert("合并失败: " + (j2 && j2.error ? j2.error : "未知错误"));
+              return;
+            }
+            var r2 = j2.data || {};
+            alert("已完成：频道 " + r2.channels_before + " → " + r2.channels_after +
+              "，合并 " + ((r2.merges || []).length) + " 组，分组调整 " +
+              ((r2.group_changes || []).length) + " 个。");
+            loadDiag(function () { renderChannels(); });
+          });
+      })
+      .catch(function (e) { alert("请求失败: " + e.message); })
+      .finally(function () { setBusy(btn, false); });
+  }
+
   function switchSource(id, btn) {
     setBusy(btn, true);
     fetch("/api/channels/" + id + "/switch", { method: "POST" })
@@ -1097,6 +1152,7 @@
   });
   $("bulkDel").addEventListener("click", bulkDelete);
   $("dedupeSrc").addEventListener("click", dedupeSources);
+  $("normCh").addEventListener("click", normalizeChannels);
   $("pageSel").addEventListener("change", function () {
     pageSize = parseInt(this.value, 10) || 100;
     curPage = 1;

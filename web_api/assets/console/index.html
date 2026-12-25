@@ -230,6 +230,7 @@
         </label>
         <button id="bulkDel" class="danger" type="button" style="display:none">批量删除</button>
         <button id="dedupeSrc" type="button" title="把指向同一路的等价源写法（/rtp/ 与 /udp/、rtp:// 与 udp://、同址网关代理与直连）合并为一条，保留最优写法；先预览确认再执行">合并等价源</button>
+        <button id="normCh" type="button" title="合并别名重复频道并把自动分组重算为九组（央视/卫视/4K/央视网台/付费/少儿/教育/体育/地方台）；保留手工分组与 group 锁，先预览确认再执行">合并重复频道</button>
         <span class="note" id="selInfo"></span>
         <div class="ch-pager">
           <button id="pgPrev" type="button">上一页</button>
@@ -563,6 +564,17 @@
               style="width:200px;">
             <input type="number" id="netMaxSub" min="1" max="100000" placeholder="max_subscriptions"
               style="width:200px;">
+          </div>
+        </div>
+        <div class="setting" style="border-top:1px solid var(--line)">
+          <div>
+            <div class="s-name">媒体流资源约束（公开数据面）</div>
+            <div class="note">只按“有无进展”断开慢/死客户端：连续无数据发往客户端超过空闲秒数，或起播宽限期结束后 5 秒窗口平均吞吐低于最低值则断开。合法直播长连接不会因总时长被误杀；填 0 关闭对应检查，重启生效。</div>
+          </div>
+          <div class="row" style="gap:8px;flex-wrap:wrap">
+            <input type="number" id="netStreamIdle" min="0" max="86400" placeholder="空闲超时 秒（默认30）" style="width:180px;">
+            <input type="number" id="netStreamMin" min="0" max="1000000" placeholder="最低吞吐 kbit/s（默认32）" style="width:200px;">
+            <input type="number" id="netStreamGrace" min="0" max="3600" placeholder="起播宽限 秒（默认15）" style="width:180px;">
           </div>
         </div>
         <div class="setting" style="border-top:1px solid var(--line)">

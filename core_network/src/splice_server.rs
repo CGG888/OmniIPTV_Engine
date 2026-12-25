@@ -37,6 +37,7 @@ use crate::iface;
 use crate::playback::{PlaybackLookup, PlaybackRoute};
 use crate::policy::{Admission, SourceAddr, SourcePolicy};
 use crate::snapshot::{self, SnapshotCfg};
+use crate::stream_guard::{StreamGuard, StreamGuardCfg};
 
 /// Configuration handed to the front server at startup.
 #[derive(Debug, Clone)]
@@ -81,6 +82,10 @@ pub struct FrontServerConfig {
     /// multicast source are served here with IGMP + splice(); everything else
     /// is tunneled to axum unchanged.
     pub playback: PlaybackLookup,
+    /// Public media data-plane resource guard (idle timeout / minimum average
+    /// throughput for slow or dead clients). Applies to the direct multicast
+    /// splice path and media tunnels; never limits total session duration.
+    pub stream_guard: StreamGuardCfg,
 }
 
 /// Start the front server on a background thread. Blocks forever on accept.
@@ -130,6 +135,7 @@ pub fn start_front_server(
                     let fcc_iface = cfg.fcc_interface.clone();
                     let seek_params = cfg.seek_params.clone();
                     let playback = cfg.playback.clone();
+                    let stream_guard = cfg.stream_guard;
                     let registry = Arc::clone(&registry);
                     let policy = Arc::clone(&policy);
                     let _ = thread::spawn(move || {
@@ -140,6 +146,7 @@ pub fn start_front_server(
                             fcc_iface,
                             seek_params,
                             playback,
+                            stream_guard,
                             registry,
                             policy,
                         ) {
@@ -295,6 +302,7 @@ fn handle_client(
     fcc_iface: Option<String>,
     seek_params: Vec<String>,
     playback: PlaybackLookup,
+    stream_guard: StreamGuardCfg,
     registry: Arc<ChannelRegistry>,
     policy: Arc<SourcePolicy>,
 ) -> io::Result<()> {
@@ -372,6 +380,7 @@ fn handle_client(
                             &seek_params,
                             miface,
                             fcc_iface,
+                            stream_guard,
                             registry,
                             policy,
                             Some((&playback, channel)),
@@ -436,6 +445,7 @@ fn handle_client(
                 &seek_params,
                 miface,
                 fcc_iface,
+                stream_guard,
                 registry,
                 policy,
                 None,
@@ -473,7 +483,21 @@ fn handle_client(
     } else {
         debug!(path = %log_target, ws_upgrade = %ws_upgrade, "tunneling request to backend");
     }
-    tunnel_to_backend(client, backend, &head, &peer, !ws_upgrade)
+    let path_only = target.split('?').next().unwrap_or(target);
+    let guard_cfg = if !ws_upgrade && is_media_tunnel_target(path_only) {
+        Some(stream_guard)
+    } else {
+        None
+    };
+    tunnel_to_backend(
+        client,
+        backend,
+        &head,
+        &peer,
+        !ws_upgrade,
+        guard_cfg,
+        log_target.to_string(),
+    )
 }
 
 /// Parse a `/play/<channelKey>[/<sourceKey>[/<subpath>...]]` target.
@@ -668,6 +692,7 @@ fn handle_rtp_subscribe(
     seek_params: &[String],
     miface: Option<String>,
     fcc_iface: Option<String>,
+    stream_guard: StreamGuardCfg,
     registry: Arc<ChannelRegistry>,
     policy: Arc<SourcePolicy>,
     // `(lookup, channel_key)` when this join came from a `/play/<key>` route:
@@ -1118,7 +1143,12 @@ fn handle_rtp_subscribe(
     );
 
     // Consume the private pipe ->TCP (kernel zero-copy splice).
-    let result = splice_pipe_to_tcp(subscription.rx_pipe_r.as_raw_fd(), client.as_raw_fd());
+    let result = splice_pipe_to_tcp(
+        subscription.rx_pipe_r.as_raw_fd(),
+        client.as_raw_fd(),
+        stream_guard,
+        &format!("{}:{}", multicast_ip, port),
+    );
 
     // subscription drops here ->unsubscribes from the channel.
     info!(
@@ -2447,11 +2477,17 @@ fn write_client(tcp_fd: libc::c_int, data: &[u8]) -> io::Result<bool> {
 /// normal peer close (FIN) surfaces as "readable with EOF", not POLLHUP, so on
 /// a silent channel (multicast not delivering — no pipe data, no direct-path
 /// send EPIPE) an EOF probe is the only way to notice the disconnect promptly.
-fn splice_pipe_to_tcp(pipe_r: libc::c_int, tcp_fd: libc::c_int) -> io::Result<()> {
+fn splice_pipe_to_tcp(
+    pipe_r: libc::c_int,
+    tcp_fd: libc::c_int,
+    guard_cfg: StreamGuardCfg,
+    label: &str,
+) -> io::Result<()> {
     // Read timeout used purely as a keep-alive tick: while the channel is
     // alive but momentarily idle we keep waiting; if the pipe write end is
     // closed (teardown) poll reports POLLHUP which we handle below.
     let tick_ms: libc::c_int = 5000;
+    let mut guard = StreamGuard::new(guard_cfg, Instant::now());
     loop {
         let mut fds = [
             libc::pollfd {
@@ -2474,7 +2510,13 @@ fn splice_pipe_to_tcp(pipe_r: libc::c_int, tcp_fd: libc::c_int) -> io::Result<()
             return Ok(());
         }
         if r == 0 {
-            continue; // idle keep-alive tick
+            // Idle keep-alive tick; enforce the no-progress guard here too so
+            // a stalled client or dead channel is closed on a fixed deadline.
+            if let Err(reason) = guard.observe(0, Instant::now()) {
+                warn!("stream guard closing {}: {}", label, reason);
+                return Ok(());
+            }
+            continue;
         }
         if fds[1].revents & libc::POLLERR != 0 {
             return Ok(()); // socket error
@@ -2531,6 +2573,10 @@ fn splice_pipe_to_tcp(pipe_r: libc::c_int, tcp_fd: libc::c_int) -> io::Result<()
                     // Pipe drained (or TCP full). If TCP is the bottleneck,
                     // back off a moment and re-poll rather than spin.
                     std::thread::sleep(Duration::from_millis(1));
+                    if let Err(reason) = guard.observe(0, Instant::now()) {
+                        warn!("stream guard closing {}: {}", label, reason);
+                        return Ok(());
+                    }
                     // Distinguish "pipe empty" (back to poll) from "TCP full"
                     // (keep waiting on POLLOUT via poll on the tcp fd).
                     let mut p = [libc::pollfd {
@@ -2548,6 +2594,10 @@ fn splice_pipe_to_tcp(pipe_r: libc::c_int, tcp_fd: libc::c_int) -> io::Result<()
             }
             if r == 0 {
                 return Ok(()); // EOF (all writers closed and drained)
+            }
+            if let Err(reason) = guard.observe(r as u64, Instant::now()) {
+                warn!("stream guard closing {}: {}", label, reason);
+                return Ok(());
             }
         }
     }
@@ -2646,6 +2696,8 @@ fn tunnel_to_backend(
     head: &[u8],
     peer: &str,
     close_after: bool,
+    guard_cfg: Option<StreamGuardCfg>,
+    label: String,
 ) -> io::Result<()> {
     let mut upstream = TcpStream::connect(backend)?;
     let _ = upstream.set_nodelay(true);
@@ -2663,8 +2715,25 @@ fn tunnel_to_backend(
     let mut client2 = client.try_clone()?;
     let mut upstream2 = upstream.try_clone()?;
     let b2c = thread::spawn(move || {
-        let _ = io::copy(&mut upstream2, &mut client2);
-        let _ = client2.shutdown(std::net::Shutdown::Write);
+        let mut stopped_by_guard = false;
+        match guard_cfg {
+            Some(cfg) if !cfg.is_disabled() => {
+                match copy_guarded(&mut upstream2, &mut client2, cfg, &label) {
+                    Ok(stopped) => stopped_by_guard = stopped,
+                    Err(e) => warn!("stream copy error {}: {}", label, e),
+                }
+            }
+            _ => {
+                let _ = io::copy(&mut upstream2, &mut client2);
+            }
+        }
+        if stopped_by_guard {
+            // A dead/slow client must not keep the request side alive: close
+            // both directions so the main-thread copy unblocks immediately.
+            let _ = client2.shutdown(std::net::Shutdown::Both);
+        } else {
+            let _ = client2.shutdown(std::net::Shutdown::Write);
+        }
     });
 
     // client ->backend on this thread.
@@ -2676,6 +2745,101 @@ fn tunnel_to_backend(
     // Wait for the reverse direction to finish up.
     let _ = b2c.join();
     Ok(())
+}
+
+/// Public media routes whose responses are long-lived streams and therefore
+/// subject to the slow/dead-client guard once tunneled to axum.
+fn is_media_tunnel_target(path: &str) -> bool {
+    [
+        "/rtp/", "/udp/", "/live/", "/play/", "/http/", "/rtsp/", "/stream/",
+    ]
+    .iter()
+    .any(|prefix| path.starts_with(prefix))
+}
+
+/// Poll interval for the guarded copy loop: frequent enough to notice a slow
+/// client promptly, capped at 5s so the default 30s idle timeout gets several
+/// checks before firing.
+fn guard_tick(cfg: &StreamGuardCfg) -> Duration {
+    let mut tick = Duration::from_secs(5);
+    if !cfg.idle_timeout.is_zero() {
+        tick = tick.min((cfg.idle_timeout / 2).max(Duration::from_millis(200)));
+    }
+    tick
+}
+
+/// Copy bytes from the backend response to the client while enforcing the
+/// media stream guard. Returns `Ok(true)` when the guard closed the stream
+/// (idle or sustained low throughput), `Ok(false)` on clean EOF.
+fn copy_guarded(
+    src: &mut TcpStream,
+    dst: &mut TcpStream,
+    cfg: StreamGuardCfg,
+    label: &str,
+) -> io::Result<bool> {
+    let tick = guard_tick(&cfg);
+    let _ = src.set_read_timeout(Some(tick));
+    let _ = dst.set_write_timeout(Some(tick));
+    let mut guard = StreamGuard::new(cfg, Instant::now());
+    let mut buf = vec![0u8; 64 * 1024];
+    let mut len = 0usize;
+    let mut off = 0usize;
+    loop {
+        if off == len {
+            len = match src.read(&mut buf) {
+                Ok(0) => return Ok(false),
+                Ok(n) => n,
+                Err(e)
+                    if matches!(
+                        e.kind(),
+                        io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+                    ) =>
+                {
+                    if let Err(reason) = guard.observe(0, Instant::now()) {
+                        warn!("stream guard closing {}: {}", label, reason);
+                        return Ok(true);
+                    }
+                    continue;
+                }
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                Err(e) => return Err(e),
+            };
+            off = 0;
+        }
+        match dst.write(&buf[off..len]) {
+            Ok(0) => {
+                return Err(io::Error::new(
+                    io::ErrorKind::WriteZero,
+                    "client socket write returned 0",
+                ))
+            }
+            Ok(n) => {
+                off += n;
+                if let Err(reason) = guard.observe(n as u64, Instant::now()) {
+                    warn!("stream guard closing {}: {}", label, reason);
+                    return Ok(true);
+                }
+                if off == len {
+                    len = 0;
+                    off = 0;
+                }
+            }
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+                ) =>
+            {
+                if let Err(reason) = guard.observe(0, Instant::now()) {
+                    warn!("stream guard closing {}: {}", label, reason);
+                    return Ok(true);
+                }
+                continue;
+            }
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        }
+    }
 }
 
 #[cfg(test)]

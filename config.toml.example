@@ -69,6 +69,11 @@ multicast_recv_buffer_mb = 16
 upstream_private_allowlist = []
 # 同时进行的 /http 与 RTSP 上游传输上限；超限返回 429。
 max_concurrent_upstreams = 128
+# 公开媒体流资源约束（仅按“有无进展”判定，合法直播长连接不会因总时长被断开）：
+# stream_idle_timeout_secs = 0 关闭空闲超时；stream_slow_min_kbps = 0 关闭最低吞吐检查。
+stream_idle_timeout_secs = 30     # 连续无数据发往客户端超过 N 秒断开（0=关闭）
+stream_slow_min_kbps = 32         # 启动宽限期后 5 秒窗口平均吞吐低于 N kbit/s 断开（0=关闭）
+stream_slow_grace_secs = 15       # 起播宽限期，避免播放器初始缓冲阶段被误杀
 
 # ⚠️ 本节的三个网卡键（multicast_interface / unicast_interface / fcc_interface）除了决定
 # 收发走哪张卡之外，**还决定 /status 上"IPTV 线路"总量的统计范围**：面板顶部卡片的副行

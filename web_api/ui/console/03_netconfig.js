@@ -182,6 +182,9 @@
         $("netLeave").value = nw.igmp_leave_delay_ms != null ? nw.igmp_leave_delay_ms : "";
         $("netMaxCh").value = nw.max_channels != null ? nw.max_channels : "";
         $("netMaxSub").value = nw.max_subscriptions != null ? nw.max_subscriptions : "";
+        $("netStreamIdle").value = nw.stream_idle_timeout_secs != null ? nw.stream_idle_timeout_secs : "";
+        $("netStreamMin").value = nw.stream_slow_min_kbps != null ? nw.stream_slow_min_kbps : "";
+        $("netStreamGrace").value = nw.stream_slow_grace_secs != null ? nw.stream_slow_grace_secs : "";
         // Upstream request-header overrides (null = key absent in the file).
         netUpUaLoaded = nw.upstream_user_agent || "";
         netUpRefLoaded = nw.upstream_referer || "";
@@ -256,6 +259,9 @@
     }
     if (!num("netMaxCh", fields.network, "max_channels")) return;
     if (!num("netMaxSub", fields.network, "max_subscriptions")) return;
+    if (!num("netStreamIdle", fields.network, "stream_idle_timeout_secs")) return;
+    if (!num("netStreamMin", fields.network, "stream_slow_min_kbps")) return;
+    if (!num("netStreamGrace", fields.network, "stream_slow_grace_secs")) return;
     // Only an edited box is sent: blank = remove the override (`key = ""` is
     // read back as "no override"), unchanged = leave the file alone.
     var upUa = $("netUpUa").value.trim();

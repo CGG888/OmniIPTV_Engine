@@ -242,6 +242,12 @@ mod tests {
     use tower::Service;
 
     async fn test_state() -> (Arc<AppState>, std::path::PathBuf) {
+        test_state_with(|s| s.server.admin_token_mode = "off".into()).await
+    }
+
+    async fn test_state_with(
+        tweak: impl FnOnce(&mut omni_core_logic::settings::Settings),
+    ) -> (Arc<AppState>, std::path::PathBuf) {
         let path = std::env::temp_dir().join(format!(
             "omni-meta-route-{}-{}.db",
             std::process::id(),
@@ -263,8 +269,7 @@ mod tests {
         .await
         .unwrap();
         let mut settings = omni_core_logic::settings::Settings::default();
-        // Route-shape tests predate the secure default; authentication has its own coverage.
-        settings.server.admin_token_mode = "off".into();
+        tweak(&mut settings);
         let state = Arc::new(
             AppState::new(
                 pool,
@@ -352,6 +357,98 @@ mod tests {
                 .unwrap();
         assert_eq!(name, "New name");
 
+        drop(app);
+        drop(state);
+        let _ = std::fs::remove_file(path);
+    }
+    async fn get_status(app: &Router, uri: &str) -> StatusCode {
+        let request = Request::builder()
+            .method(Method::GET)
+            .uri(uri)
+            .body(Body::empty())
+            .unwrap();
+        let mut app = app.clone();
+        app.call(request).await.unwrap().status()
+    }
+
+    /// Both export styles stay available, but `legacy` (raw operator URLs) is
+    /// opt-in: with the safe default `play`, anonymous `?style=legacy` is
+    /// refused for M3U/JSON/TXT, while `play` works; explicit config
+    /// `export_style="legacy"` or an admin token allow it.
+    #[tokio::test]
+    async fn legacy_export_is_opt_in_for_m3u_json_and_txt() {
+        let (state, path) = test_state().await;
+        let app = create_router(state.clone());
+        for uri in ["/iptv.m3u", "/iptv.json", "/iptv.txt"] {
+            assert_eq!(get_status(&app, uri).await, StatusCode::OK, "{uri}");
+            assert_eq!(
+                get_status(&app, &format!("{uri}?style=play")).await,
+                StatusCode::OK,
+                "{uri}?style=play"
+            );
+            assert_eq!(
+                get_status(&app, &format!("{uri}?style=legacy")).await,
+                StatusCode::FORBIDDEN,
+                "{uri}?style=legacy"
+            );
+        }
+        drop(app);
+        drop(state);
+        let _ = std::fs::remove_file(path);
+
+        // Explicit operator confirmation in config.toml re-enables anonymous
+        // legacy for every export endpoint (and play remains available).
+        let (state, path) = test_state_with(|s| {
+            s.server.admin_token_mode = "off".into();
+            s.playback.export_style = "legacy".into();
+        })
+        .await;
+        let app = create_router(state.clone());
+        for uri in ["/iptv.m3u", "/iptv.json", "/iptv.txt"] {
+            assert_eq!(get_status(&app, uri).await, StatusCode::OK, "{uri}");
+            assert_eq!(
+                get_status(&app, &format!("{uri}?style=legacy")).await,
+                StatusCode::OK,
+                "{uri}?style=legacy"
+            );
+            assert_eq!(
+                get_status(&app, &format!("{uri}?style=play")).await,
+                StatusCode::OK,
+                "{uri}?style=play"
+            );
+        }
+        drop(app);
+        drop(state);
+        let _ = std::fs::remove_file(path);
+
+        // Default play + admin token: anonymous legacy is still 403, an
+        // authenticated preview with the token is allowed.
+        let (state, path) = test_state_with(|s| {
+            s.server.admin_token_mode = "all".into();
+            s.server.admin_token = Some("secret-token".into());
+        })
+        .await;
+        let app = create_router(state.clone());
+        for uri in ["/iptv.m3u", "/iptv.json", "/iptv.txt"] {
+            assert_eq!(
+                get_status(&app, &format!("{uri}?style=legacy")).await,
+                StatusCode::FORBIDDEN
+            );
+            assert_eq!(
+                get_status(
+                    &app,
+                    &format!("{uri}?style=legacy&admin_token=secret-token")
+                )
+                .await,
+                StatusCode::OK,
+                "{uri} authenticated legacy"
+            );
+            assert_eq!(
+                get_status(&app, &format!("{uri}?style=legacy&admin_token=wrong-token")).await,
+                StatusCode::FORBIDDEN,
+                "{uri} wrong token"
+            );
+        }
         drop(app);
         drop(state);
         let _ = std::fs::remove_file(path);

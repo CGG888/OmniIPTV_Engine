@@ -429,6 +429,20 @@ pub struct NetworkSettings {
     /// (`/http/*` streams and RTSP sessions). Excess requests receive 429.
     #[serde(default = "default_max_concurrent_upstreams")]
     pub max_concurrent_upstreams: usize,
+    /// Public media stream idle cutoff (seconds). When no payload byte moves
+    /// to a client for this long (stalled upstream or a client that stopped
+    /// reading), the connection is closed. `0` disables the check. Only
+    /// progress is measured — total session duration is never limited.
+    #[serde(default = "default_stream_idle_timeout_secs")]
+    pub stream_idle_timeout_secs: u64,
+    /// Minimum average client throughput in kbit/s, evaluated over a 5-second
+    /// sliding window after the startup grace period. `0` disables the check.
+    #[serde(default = "default_stream_slow_min_kbps")]
+    pub stream_slow_min_kbps: u32,
+    /// Startup grace (seconds) before the minimum-throughput check applies;
+    /// lets players fill their initial buffer without being cut off.
+    #[serde(default = "default_stream_slow_grace_secs")]
+    pub stream_slow_grace_secs: u64,
     pub igmp_version: String,
     pub igmp_join_delay_ms: u64,
     pub igmp_leave_delay_ms: u64,
@@ -462,6 +476,9 @@ impl Default for NetworkSettings {
             upstream_referer: None,
             upstream_private_allowlist: Vec::new(),
             max_concurrent_upstreams: default_max_concurrent_upstreams(),
+            stream_idle_timeout_secs: default_stream_idle_timeout_secs(),
+            stream_slow_min_kbps: default_stream_slow_min_kbps(),
+            stream_slow_grace_secs: default_stream_slow_grace_secs(),
             igmp_version: "v3".to_string(),
             igmp_join_delay_ms: 10000,
             igmp_leave_delay_ms: 10000,
@@ -478,6 +495,18 @@ fn default_strict_ts_probe() -> bool {
 
 fn default_max_concurrent_upstreams() -> usize {
     128
+}
+
+fn default_stream_idle_timeout_secs() -> u64 {
+    30
+}
+
+fn default_stream_slow_min_kbps() -> u32 {
+    32
+}
+
+fn default_stream_slow_grace_secs() -> u64 {
+    15
 }
 
 // =========================================================================

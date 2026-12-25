@@ -30,11 +30,12 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use axum::extract::{Query, State};
+use axum::extract::{Query, RawQuery, State};
 use axum::http::{header, HeaderMap, StatusCode};
 use axum::response::Response;
 use serde_json::Value;
 
+use crate::admin_token::{self, AdminToken};
 use crate::m3u_exporter::M3uEntry;
 use crate::playback_catalog::{CatalogSnapshot, PlaybackSource, SourceKind};
 use crate::state::{
@@ -1140,6 +1141,35 @@ fn resolved_export_style(state: &AppState, query: &HashMap<String, String>) -> &
     state.settings.playback.effective_export_style()
 }
 
+/// Both export styles are kept forever, but the raw operator-address `legacy`
+/// style is only anonymous when the operator explicitly confirmed it:
+/// `[playback] export_style = "legacy"` (or `symbolic_enabled = false`, which
+/// forces legacy). With the safe default `play`, requesting
+/// `?style=legacy` anonymously is refused; an authenticated admin console or
+/// script can still preview it with the admin token.
+fn legacy_export_permitted(
+    settings: &omni_core_logic::settings::PlaybackSettings,
+    admin: &AdminToken,
+    headers: &HeaderMap,
+    raw_query: Option<&str>,
+) -> bool {
+    if !settings.symbolic_enabled || settings.effective_export_style() == "legacy" {
+        return true;
+    }
+    admin.authorize(headers, raw_query)
+}
+
+/// 403 answer for an anonymous `?style=legacy` request while defaults are safe.
+fn legacy_forbidden() -> Response {
+    let body = r#"{"success":false,"error":"legacy export is opt-in: set [playback] export_style = "legacy" in config.toml, or add the admin token to preview it"}"#;
+    Response::builder()
+        .status(StatusCode::FORBIDDEN)
+        .header(header::CONTENT_TYPE, "application/json; charset=utf-8")
+        .header(header::CACHE_CONTROL, "no-store")
+        .body(axum::body::Body::from(body))
+        .unwrap()
+}
+
 async fn build_m3u(
     state: &AppState,
     headers: &HeaderMap,
@@ -1357,9 +1387,20 @@ async fn build_txt(
 pub async fn export_m3u(
     State(state): State<Arc<AppState>>,
     Query(query): Query<HashMap<String, String>>,
+    RawQuery(raw_query): RawQuery,
     headers: HeaderMap,
 ) -> Response {
     let style = resolved_export_style(&state, &query);
+    if style == "legacy"
+        && !legacy_export_permitted(
+            &state.settings.playback,
+            &admin_token::from_settings(&state),
+            &headers,
+            raw_query.as_deref(),
+        )
+    {
+        return legacy_forbidden();
+    }
     let gate = export_gate_key("m3u", style);
     if !runtime_bool_setting(&state.db, gate, true).await {
         return disabled(gate);
@@ -1377,9 +1418,20 @@ pub async fn export_m3u(
 pub async fn export_json(
     State(state): State<Arc<AppState>>,
     Query(query): Query<HashMap<String, String>>,
+    RawQuery(raw_query): RawQuery,
     headers: HeaderMap,
 ) -> Response {
     let style = resolved_export_style(&state, &query);
+    if style == "legacy"
+        && !legacy_export_permitted(
+            &state.settings.playback,
+            &admin_token::from_settings(&state),
+            &headers,
+            raw_query.as_deref(),
+        )
+    {
+        return legacy_forbidden();
+    }
     let gate = export_gate_key("json", style);
     if !runtime_bool_setting(&state.db, gate, true).await {
         return disabled(gate);
@@ -1514,9 +1566,20 @@ pub async fn export_json(
 pub async fn export_txt(
     State(state): State<Arc<AppState>>,
     Query(query): Query<HashMap<String, String>>,
+    RawQuery(raw_query): RawQuery,
     headers: HeaderMap,
 ) -> Response {
     let style = resolved_export_style(&state, &query);
+    if style == "legacy"
+        && !legacy_export_permitted(
+            &state.settings.playback,
+            &admin_token::from_settings(&state),
+            &headers,
+            raw_query.as_deref(),
+        )
+    {
+        return legacy_forbidden();
+    }
     let gate = export_gate_key("txt", style);
     if !runtime_bool_setting(&state.db, gate, true).await {
         return disabled(gate);
@@ -1535,8 +1598,9 @@ mod tests {
     use super::{
         catchup_out, catchup_out_cfg, cctv_key, channel_catchup, engine_catchup_url,
         engine_proxies_source, engine_url, epg_hint_url, group_rank, is_unicast_url,
-        m3u_entry_for_source, playlist_sources, raw_sources, sort_channels, source_exports_catchup,
-        synth_catchup_segment, url_with_tag, CatchupCfg, OutChannel, OutSource,
+        legacy_export_permitted, m3u_entry_for_source, playlist_sources, raw_sources,
+        sort_channels, source_exports_catchup, synth_catchup_segment, url_with_tag, CatchupCfg,
+        OutChannel, OutSource,
     };
 
     const BASE: &str = "http://192.168.1.1:8080";
@@ -2807,5 +2871,60 @@ mod tests {
         .is_some());
         pool.close().await;
         let _ = std::fs::remove_file(path);
+    }
+    #[test]
+    fn legacy_export_requires_explicit_setting_or_admin_token() {
+        use crate::admin_token::{AdminToken, Mode};
+        use axum::http::HeaderMap;
+        use omni_core_logic::settings::PlaybackSettings;
+
+        let admin = AdminToken::new(Mode::All, "secret-token");
+        let headers = HeaderMap::new();
+
+        // Safe defaults (`play`): anonymous legacy is refused; an admin token
+        // (query/cookie/UA) or an explicit config setting allows it.
+        let defaults = PlaybackSettings::default();
+        assert!(!legacy_export_permitted(&defaults, &admin, &headers, None));
+        assert!(legacy_export_permitted(
+            &defaults,
+            &admin,
+            &headers,
+            Some("style=legacy&admin_token=secret-token")
+        ));
+        let mut cookie_headers = HeaderMap::new();
+        cookie_headers.insert(
+            axum::http::header::COOKIE,
+            "omniiptv_admin_token=secret-token".parse().unwrap(),
+        );
+        assert!(legacy_export_permitted(
+            &defaults,
+            &admin,
+            &cookie_headers,
+            Some("style=legacy")
+        ));
+        assert!(!legacy_export_permitted(
+            &defaults,
+            &admin,
+            &headers,
+            Some("style=legacy&admin_token=wrong")
+        ));
+
+        let mut confirmed = PlaybackSettings::default();
+        confirmed.export_style = "legacy".to_string();
+        assert!(legacy_export_permitted(
+            &confirmed,
+            &AdminToken::new(Mode::All, ""),
+            &headers,
+            None
+        ));
+
+        let mut forced = PlaybackSettings::default();
+        forced.symbolic_enabled = false;
+        assert!(legacy_export_permitted(
+            &forced,
+            &AdminToken::new(Mode::All, ""),
+            &headers,
+            None
+        ));
     }
 }

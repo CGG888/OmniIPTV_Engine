@@ -467,6 +467,11 @@ async fn run_server(
         .map(str::to_string)
         .collect(),
         playback: playback_lookup.clone(),
+        stream_guard: omni_core_network::StreamGuardCfg::from_settings(
+            net.stream_idle_timeout_secs,
+            net.stream_slow_min_kbps,
+            net.stream_slow_grace_secs,
+        ),
     };
     if !net.strict_ts_probe {
         info!("strict_ts_probe disabled: stream mode is decided by the first datagram only");

@@ -20,6 +20,7 @@ pub mod probe;
 pub mod snapshot;
 pub mod splice;
 pub mod splice_server;
+pub mod stream_guard;
 pub mod stream_server;
 
 pub use capacity::{derive_channel_caps, raise_nofile, resolved_channel_caps};
@@ -38,4 +39,5 @@ pub use policy::{
 };
 pub use snapshot::{Prefer, SnapshotCfg, SnapshotHub, SnapshotStats};
 pub use splice_server::{start_front_server, FrontServerConfig};
+pub use stream_guard::{StopReason, StreamGuard, StreamGuardCfg};
 pub use stream_server::{ChannelManager, FccProvider, StreamHealth, StreamServer, StreamStats};

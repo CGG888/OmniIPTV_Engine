@@ -6722,6 +6722,9 @@ pub async fn get_config(State(state): State<Arc<AppState>>) -> impl IntoResponse
             "igmp_leave_delay_ms": state.streaming_registry.leave_delay_ms(),
             "max_channels": s.network.max_channels,
             "max_subscriptions": s.network.max_subscriptions,
+            "stream_idle_timeout_secs": s.network.stream_idle_timeout_secs,
+            "stream_slow_min_kbps": s.network.stream_slow_min_kbps,
+            "stream_slow_grace_secs": s.network.stream_slow_grace_secs,
             "upstream_user_agent": s.network.upstream_user_agent,
             "upstream_referer": s.network.upstream_referer,
             "wired": true,
@@ -7151,6 +7154,9 @@ pub async fn get_config_file_fields(State(state): State<Arc<AppState>>) -> impl 
             "igmp_leave_delay_ms": s.network.igmp_leave_delay_ms,
             "max_channels": s.network.max_channels,
             "max_subscriptions": s.network.max_subscriptions,
+            "stream_idle_timeout_secs": s.network.stream_idle_timeout_secs,
+            "stream_slow_min_kbps": s.network.stream_slow_min_kbps,
+            "stream_slow_grace_secs": s.network.stream_slow_grace_secs,
             "strict_ts_probe": s.network.strict_ts_probe,
             "upstream_user_agent": s.network.upstream_user_agent,
             "upstream_referer": s.network.upstream_referer,
@@ -7412,6 +7418,27 @@ pub async fn put_config_file_fields(
             1,
             100_000
         );
+        push_num!(
+            "network",
+            "stream_idle_timeout_secs",
+            net.get("stream_idle_timeout_secs"),
+            0,
+            86_400
+        );
+        push_num!(
+            "network",
+            "stream_slow_min_kbps",
+            net.get("stream_slow_min_kbps"),
+            0,
+            1_000_000
+        );
+        push_num!(
+            "network",
+            "stream_slow_grace_secs",
+            net.get("stream_slow_grace_secs"),
+            0,
+            3_600
+        );
         // Interface keys share one existence guard: saving is fine only when the
         // device actually has this interface (the engine, the IGMP join, the
         // unicast sockets and the FCC socket all live in the same netns). A
@@ -7530,7 +7557,7 @@ pub async fn put_config_file_fields(
     if patches.is_empty() {
         return ApiResponse::<Value>::error_with_status(
             StatusCode::BAD_REQUEST,
-            "没有可写入的字段（结构化表单只接受：server.bind_address/port/unicast_session_idle_secs/admin_token_mode/admin_token、network.multicast_ttl/multicast_recv_buffer_mb/multicast_interface/unicast_interface/fcc_interface/igmp_leave_delay_ms/max_channels/max_subscriptions/upstream_user_agent/upstream_referer、snapshot.enabled/ffmpeg_path/ffmpeg_args/timeout_ms/cache_ttl_ms/max_concurrent/max_width/prefer/gop_cache_kb）",
+            "没有可写入的字段（结构化表单只接受：server.bind_address/port/unicast_session_idle_secs/admin_token_mode/admin_token、network.multicast_ttl/multicast_recv_buffer_mb/multicast_interface/unicast_interface/fcc_interface/igmp_leave_delay_ms/max_channels/max_subscriptions/stream_idle_timeout_secs/stream_slow_min_kbps/stream_slow_grace_secs/upstream_user_agent/upstream_referer、snapshot.enabled/ffmpeg_path/ffmpeg_args/timeout_ms/cache_ttl_ms/max_concurrent/max_width/prefer/gop_cache_kb）",
         )
         .into_response();
     }
