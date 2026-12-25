@@ -1,0 +1,175 @@
+name: 安装、升级与 OpenWrt / LuCI 问题
+description: 安装脚本、ipk / apk / tar.gz、升级回滚、配置迁移、数据库修复与 LuCI 壳问题
+title: "[安装升级] "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        > [!NOTE]
+        > **适用范围：** OpenWrt 一键安装脚本 `install.sh`、`.ipk`（opkg / iStoreOS）、`.apk`（OpenWrt 25.12+）、`tar.gz` + procd、Linux systemd / 源码构建、LuCI「服务 → OmniIPTV」页面与一键升级、`--config-check` / `--config-migrate`、`--db-repair`、卸载与回滚。
+        > 若服务已启动、问题在播放 / 导出 / 频道管理 / 抓取 / EPG / 控制台功能本身，请改用对应的功能模板。
+
+        > [!CAUTION]
+        > 请勿粘贴宽带 / IPTV 账号密码、机顶盒 MAC、`accountinfo`、`admin_token`、Cookie / token、真实订阅或回看地址、完整 `config.toml`、数据库或整份日志。命令输出中的 URL、token 与设备标识请先脱敏。脱敏方式见 [CONTRIBUTING.md](https://github.com/CGG888/OmniIPTV_Engine/blob/main/CONTRIBUTING.md#提交前脱敏清单)。
+
+        **未修复的安全漏洞请勿公开提交**，请按 [SECURITY.md](https://github.com/CGG888/OmniIPTV_Engine/blob/main/SECURITY.md) 私下报告。第三方修改版、非官方重打包产物不在支持范围，请先在官方 Release 或 `main` 复现。
+
+  - type: checkboxes
+    id: precheck
+    attributes:
+      label: 提交前确认
+      options:
+        - label: 我已搜索已有 Issue / PR，并查阅 README / 使用参考的安装、升级与排障章节
+          required: true
+        - label: 我已阅读 CONTRIBUTING.md，并对下方内容完成脱敏
+          required: true
+        - label: 这不是未修复的安全漏洞（若是，我将按 SECURITY.md 私下报告）
+          required: true
+
+  - type: markdown
+    attributes:
+      value: |
+        ## 功能分类与问题类型
+
+  - type: dropdown
+    id: issue_category
+    attributes:
+      label: 问题分类
+      description: 选择涉及的安装 / 升级 / 打包环节，跨项可选多个。
+      multiple: true
+      options:
+        - 一键安装脚本（install.sh）
+        - .ipk 包（opkg / iStoreOS）
+        - .apk 包（OpenWrt 25.12+）
+        - tar.gz 手动安装 / procd 服务
+        - Linux systemd / 源码构建
+        - LuCI「服务 → OmniIPTV」页面或一键升级
+        - 升级 / 降级与配置迁移（--config-check / --config-migrate）
+        - 数据库损坏 / 修复（--db-repair）
+        - 卸载 / 回滚
+        - 其他 / 不确定
+    validations:
+      required: true
+
+  - type: dropdown
+    id: issue_type
+    attributes:
+      label: 问题类型
+      options:
+        - 下载 / SHA-256 校验失败
+        - 包安装失败（依赖 / 架构 / 权限）
+        - 服务无法启动或崩溃循环
+        - 升级后版本未变 / 升级按钮无响应
+        - 配置丢失 / 迁移异常 / 新键缺失
+        - 数据库损坏或无法启动
+        - LuCI 页面 / 按钮异常
+        - 卸载 / 回滚异常
+        - 其他
+    validations:
+      required: true
+
+  - type: markdown
+    attributes:
+      value: |
+        ## 环境与版本
+
+  - type: input
+    id: version
+    attributes:
+      label: 当前版本与目标版本
+      description: 提供当前 `omniiptv-engine --version`（或已知版本）以及升级目标版本 / commit；全新安装可写“全新安装 → v0.1.11”。
+      placeholder: "例：v0.1.10 → v0.1.11 / 全新安装 → v0.1.11"
+    validations:
+      required: true
+
+  - type: dropdown
+    id: install_method
+    attributes:
+      label: 安装方式
+      options:
+        - 一键安装脚本（install.sh）
+        - OpenWrt .ipk（opkg / iStoreOS）
+        - OpenWrt .apk（OpenWrt 25.12+）
+        - OpenWrt tar.gz + procd
+        - Linux systemd / 源码构建
+        - 其他（请在下方说明）
+        - 不确定
+    validations:
+      required: true
+
+  - type: input
+    id: environment
+    attributes:
+      label: 设备、架构与固件环境
+      description: 设备型号、CPU 架构（amd64 / x86_32 / arm64 / armv7 / mipsel）、OpenWrt / 固件版本（如 official / iStoreOS / Kwrt）、包管理器（opkg / apk）或 Linux 发行版与内核。
+      placeholder: "例：红米 AX6000 / arm64 / OpenWrt 24.10 / iStoreOS / opkg"
+    validations:
+      required: true
+
+  - type: markdown
+    attributes:
+      value: |
+        ## 问题复现信息
+
+  - type: textarea
+    id: reproduce
+    attributes:
+      label: 操作步骤与安装 / 升级命令
+      description: 给出完整复现步骤与实际执行的命令或 LuCI 操作（如 install.sh 参数、opkg / apk 命令、手动解压路径）；不要粘贴真实凭据或含 token 的 URL。
+      placeholder: |
+        1. 执行 sh install.sh -m ghfast -v <VERSION>
+        2. ...
+        3. 期望 ...，实际 ...
+    validations:
+      required: true
+
+  - type: textarea
+    id: error_output
+    attributes:
+      label: 错误输出与日志（脱敏）
+      description: 至少提供首条错误与关键上下文：命令输出、`/etc/init.d/omniiptv-engine status`、`logread` / `journalctl -u omniiptv-engine` 片段、LuCI 页面报错截图；文件系统满、只读 / overlay 或权限报错也请保留。
+      placeholder: |
+        # 错误输出
+        ...
+
+        # 服务状态 / 日志片段
+        ...
+    validations:
+      required: true
+
+  - type: dropdown
+    id: frequency
+    attributes:
+      label: 复现频率
+      options:
+        - 必现
+        - 偶发
+        - 仅从旧版本升级时出现
+        - 仅特定设备 / 固件 / 架构
+        - 仅首次安装或特定安装方式
+        - 尚未能在本地复现
+    validations:
+      required: true
+
+  - type: textarea
+    id: data_state
+    attributes:
+      label: 配置、数据与磁盘状态（选填）
+      description: 升级 / 修复问题请注明原有 `/etc/omniiptv/config.toml`、`omniiptv.db` 与台标是否保留、是否手动改过配置、是否跑过 --config-migrate / --db-repair，以及可用磁盘空间（闪存 / overlay / tmpfs）。
+      placeholder: |
+        配置是否保留：是 / 否 / 不确定
+        数据库是否保留：是 / 否 / 不确定
+        可用空间：...
+    validations:
+      required: false
+
+  - type: checkboxes
+    id: sanitized
+    attributes:
+      label: 脱敏自查
+      options:
+        - label: 以上内容已删除或替换真实账号密码、机顶盒 MAC、`accountinfo`、`admin_token`、Cookie / token、真实订阅与回看地址、公网 IP 及他人隐私
+          required: true
+        - label: 我没有上传完整 `config.toml`、数据库、日志压缩包或订阅文件
+          required: true

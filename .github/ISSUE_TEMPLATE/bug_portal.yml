@@ -1,0 +1,191 @@
+name: 运营商接口与抓取问题
+description: EDS / OAuth 鉴权、门户抓取、定时刷新与 accountinfo 失效问题
+title: "[接口抓取] "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        > [!NOTE]
+        > **适用范围：** 控制台「对外接口 / IPTV 接口」中的运营商鉴权抓取（`auth_mode = "eds"`）、直接抓取（`auth_mode = "simple"`）、鉴权测试、预览、抓取并应用、定时刷新（`interval_min`）、频道 / 回看 / FCC 地址解析，以及单播 `accountinfo` 过期失效。
+        > 若只是想补充某地区的 EDS 入口、认证流程或脱敏样例，请优先到 [EDS 认证与门户资料收集贴](https://github.com/CGG888/OmniIPTV_Engine/issues/4) 协作。
+
+        > [!CAUTION]
+        > 请勿粘贴宽带 / IPTV 账号密码、机顶盒 MAC、`accountinfo`、`admin_token`、Cookie / token、真实订阅或回看地址、完整 `config.toml`、数据库或整份日志。接口字段中的账号、密码、`stb_mac` 请用 `<REDACTED>` 占位。脱敏方式见 [CONTRIBUTING.md](https://github.com/CGG888/OmniIPTV_Engine/blob/main/CONTRIBUTING.md#提交前脱敏清单)。
+
+        **未修复的安全漏洞请勿公开提交**，请按 [SECURITY.md](https://github.com/CGG888/OmniIPTV_Engine/blob/main/SECURITY.md) 私下报告。
+
+  - type: checkboxes
+    id: precheck
+    attributes:
+      label: 提交前确认
+      options:
+        - label: 我已搜索已有 Issue / PR，未发现相同问题
+          required: true
+        - label: 我已阅读 CONTRIBUTING.md，并对下方内容完成脱敏
+          required: true
+        - label: 这不是未修复的安全漏洞（若是，我将按 SECURITY.md 私下报告）
+          required: true
+
+  - type: markdown
+    attributes:
+      value: |
+        ## 功能分类与问题类型
+
+  - type: dropdown
+    id: issue_category
+    attributes:
+      label: 问题分类
+      description: 选择涉及的接口流程或环节，跨项可选多个。
+      multiple: true
+      options:
+        - 运营商鉴权 / EDS / OAuth（auth_mode="eds"）
+        - 直接抓取清单页（auth_mode="simple"）
+        - 鉴权测试 / 预览（auth-test / preview）
+        - 抓取并应用频道库（fetch / apply / replace_sources）
+        - 定时刷新（interval_min）
+        - 频道 / 回看模板 / FCC 地址解析
+        - 单播 / 回看 accountinfo 过期或失效
+        - 其他 / 不确定
+    validations:
+      required: true
+
+  - type: dropdown
+    id: issue_type
+    attributes:
+      label: 问题类型
+      options:
+        - 鉴权失败或 302 / OAuth 握手异常
+        - 抓取超时 / 无法连接门户
+        - DNS 解析或绑定网卡不通
+        - 返回空频道列表或频道缺失
+        - 频道重复、错分或旧源未替换
+        - 定时刷新不执行或未应用
+        - accountinfo 过期导致单播 / 回看失效
+        - 其他
+    validations:
+      required: true
+
+  - type: markdown
+    attributes:
+      value: |
+        ## 环境与线路信息
+
+  - type: input
+    id: version
+    attributes:
+      label: 版本与提交
+      description: 运行 `omniiptv-engine --version`，并尽量提供完整 commit SHA 或 Release 版本（如 v0.1.11）。
+      placeholder: "例：v0.1.11 / main@73f5822"
+    validations:
+      required: true
+
+  - type: dropdown
+    id: install_method
+    attributes:
+      label: 安装方式
+      options:
+        - OpenWrt .ipk（opkg / iStoreOS）
+        - OpenWrt .apk（OpenWrt 25.12+）
+        - OpenWrt tar.gz + procd
+        - Linux systemd / 源码构建
+        - 其他（请在下方说明）
+        - 不确定
+    validations:
+      required: true
+
+  - type: input
+    id: environment
+    attributes:
+      label: 设备与系统环境
+      description: 设备型号、CPU 架构（amd64 / x86_32 / arm64 / armv7 / mipsel）、OpenWrt / 固件版本，或 Linux 发行版与内核。
+      placeholder: "例：红米 AX6000 / arm64 / OpenWrt 24.10 / iStoreOS"
+    validations:
+      required: true
+
+  - type: textarea
+    id: region_line
+    attributes:
+      label: 地区、运营商与门户环境
+      description: 填写省市 / 运营商、接入方式（电信 / 中兴 / 华为等）、门户类型与入口域名（脱敏）、是否需要多次跳转，以及内网 / 双网卡 / DNS 环境。不要填写账号密码、MAC 或完整认证 URL。
+      placeholder: "例：广东东莞电信 / EDS 门户 / 单网卡 / 运营商 DNS"
+    validations:
+      required: true
+
+  - type: markdown
+    attributes:
+      value: |
+        ## 问题复现信息
+
+  - type: textarea
+    id: interface_config
+    attributes:
+      label: 接口配置（脱敏）
+      description: 只列相关接口字段：auth_mode、service_region、eds_url / url、bind_interface、dns_server、interval_min、replace_sources、import_domain、fcc_server 等；account / password / stb_mac 请写 <REDACTED>，不要贴真实值。
+      placeholder: |
+        auth_mode: "eds"
+        service_region: "DG"
+        eds_url: "<EDS_URL 或留空>"
+        bind_interface: "<IFACE>"
+        dns_server: "<DNS 或留空>"
+        interval_min: 0
+    validations:
+      required: true
+
+  - type: textarea
+    id: description
+    attributes:
+      label: 问题现象
+      description: 期望行为与实际行为（如鉴权测试通过 / 失败、抓取频道数、自动刷新是否更新、单播回看是否突然失效）；最近是否升级、改过接口字段、重新抓取或更换网络。
+      placeholder: |
+        期望：...
+        实际：...
+    validations:
+      required: true
+
+  - type: textarea
+    id: reproduce
+    attributes:
+      label: 最小复现步骤
+      description: 给出从新建 / 编辑接口到鉴权测试、预览、抓取（是否 apply / replace）或等待定时刷新的完整操作顺序与观察结果。
+      placeholder: |
+        1. 新建接口并填写 ...
+        2. 点击「鉴权测试 / 预览 / 抓取」
+        3. 期望 ...，实际 ...
+    validations:
+      required: true
+
+  - type: dropdown
+    id: frequency
+    attributes:
+      label: 复现频率
+      options:
+        - 必现
+        - 偶发
+        - 仅定时刷新时出现
+        - 仅首次抓取出现
+        - 仅特定地区 / 账号 / 时段
+        - 尚未能在本地复现
+    validations:
+      required: true
+
+  - type: textarea
+    id: evidence
+    attributes:
+      label: 错误输出与证据（脱敏）
+      description: 鉴权测试 / 抓取的状态码、脱敏后的错误信息、最后抓取状态（last_fetch_ok / last_fetch_channels / updated_at）或日志片段；不要贴 Cookie、token、账号、完整订阅地址。
+      placeholder: |
+        失败步骤：...
+        错误信息 / 状态码：...
+    validations:
+      required: false
+
+  - type: checkboxes
+    id: sanitized
+    attributes:
+      label: 脱敏自查
+      options:
+        - label: 以上内容已删除或替换真实账号密码、机顶盒 MAC、`accountinfo`、`admin_token`、Cookie / token、真实订阅与回看地址、公网 IP 及他人隐私
+          required: true
+        - label: 我没有上传完整 `config.toml`、数据库、日志压缩包或订阅文件
+          required: true

@@ -8,6 +8,7 @@ body:
       value: |
         > [!NOTE]
         > 提交前请先搜索已有 Issue / PR。较大的新功能、跨模块重构、协议 / 配置 / API 行为变更或新增依赖，建议先开 Issue 讨论目标、兼容性与测试方式，确认方向后再投入大量实现。
+        > 本模板用于**功能建议与改进**；具体功能缺陷请返回选择对应功能模块的缺陷模板（播放与转发、播放列表与播放器接入、频道导入与频道管理、运营商接口与抓取、EPG / 台标、控制台 / API / 鉴权、安装升级），归属不明可使用「其他缺陷 / 文档反馈」。
 
         请勿在建议中粘贴真实账号密码、机顶盒 MAC、`accountinfo`、`admin_token`、真实订阅或回看地址、完整 `config.toml`、数据库或整份日志。**未修复的安全漏洞请按 [SECURITY.md](https://github.com/CGG888/OmniIPTV_Engine/blob/main/SECURITY.md) 私下报告。**
 
@@ -36,6 +37,7 @@ body:
         - 符号播放与稳定 key（/play）
         - 多源容错、看门狗与自动切源（[failover]）
         - 播放列表导出（/iptv.m3u|m3u8|json|txt、?style|region|base）
+        - 频道导入与频道管理（M3U 导入、去重合并 / 归一化、元数据锁定与九组重分组）
         - 运营商接口鉴权与抓取（EDS / OAuth / simple、定时刷新）
         - EPG / 节目单（/epg.xml、/epg、覆盖率与容量）
         - 台标补抓与本地托管（/logos）
@@ -45,8 +47,8 @@ body:
         - OpenWrt 打包、安装脚本、LuCI 与升级
         - 文档 / 官网
         - 其他 / 不确定
-      validations:
-        required: true
+    validations:
+      required: true
 
   - type: dropdown
     id: request_type
@@ -108,7 +110,7 @@ body:
     attributes:
       value: |
         > [!NOTE]
-        > 以下能力目前仅解析或库实现、**未接入运行路径**：华为制式 FCC、时移三模与本地滚动录制、QoS（FEC / Jitter）、`[splice]` 调参、`[server.security]` 的 CORS 与限流、部分 `[logging]` / `[network.igmp]` / `[epg]` 键、XTream Codes 兼容。若建议针对这些项，请在场景中注明；逐键口径以 `config.toml.example` 的 NOTE 与开发参考为准。
+        > 以下能力目前仅解析或库实现、**未接入运行路径**：华为制式 FCC、时移三模与本地滚动录制、QoS（FEC / Jitter）、`[splice]` 调参、`[server.security]` 的 CORS 与限流、部分 `[logging]` / `[network.igmp]` / `[epg]` 键、XTream Codes 兼容，以及按域隔离的准入 / 302 / 踢断、导出与 UI 的域维度与 `[iptv.domains]` 配置。若建议针对这些项，请在场景中注明；逐键口径以 `config.toml.example` 的 NOTE 与开发参考为准。
 
         每个地区的认证站点、频道结构和 EPG 格式都可能不同，项目不会承诺支持特定地区或特定线路的时间表。
 

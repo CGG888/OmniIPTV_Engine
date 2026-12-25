@@ -1,0 +1,212 @@
+name: 控制台 / API / 管理鉴权问题
+description: /console、/status、REST API、WebSocket、配置管理与 admin_token 鉴权问题
+title: "[控制台/API] "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        > [!NOTE]
+        > **适用范围：** `/console`、`/status` 页面与交互、REST API（`/api/*`）、`/ws`、管理鉴权 `[server] admin_token_mode`（`off` / `write` / `all`）与登录 Cookie、配置读写 / 备份恢复 / 默认模板、`POST /api/admin/restart`，以及控制台页面缓存问题。
+        > 若问题是实际流播放、列表导出、频道导入与频道管理、运营商抓取、EPG / 台标或安装升级，请改用对应的专项模板。
+
+        > [!CAUTION]
+        > 请勿粘贴宽带 / IPTV 账号密码、机顶盒 MAC、`accountinfo`、`admin_token`、Cookie / token、真实订阅或回看地址、完整 `config.toml`、数据库或整份日志。请求中的 token 请统一写作 `<TOKEN>`，Cookie 与 UA 标记同样脱敏。脱敏方式见 [CONTRIBUTING.md](https://github.com/CGG888/OmniIPTV_Engine/blob/main/CONTRIBUTING.md#提交前脱敏清单)。
+
+        **未修复的安全漏洞请勿公开提交**，请按 [SECURITY.md](https://github.com/CGG888/OmniIPTV_Engine/blob/main/SECURITY.md) 私下报告。
+
+  - type: checkboxes
+    id: precheck
+    attributes:
+      label: 提交前确认
+      options:
+        - label: 我已搜索已有 Issue / PR，未发现相同问题
+          required: true
+        - label: 我已阅读 CONTRIBUTING.md，并对下方内容完成脱敏
+          required: true
+        - label: 这不是未修复的安全漏洞（若是，我将按 SECURITY.md 私下报告）
+          required: true
+
+  - type: markdown
+    attributes:
+      value: |
+        ## 功能分类与问题类型
+
+  - type: dropdown
+    id: issue_category
+    attributes:
+      label: 问题分类
+      description: 选择涉及的控制台 / API / 鉴权环节，跨项可选多个。
+      multiple: true
+      options:
+        - 控制台 /console 页面或交互
+        - 状态页 /status 数据或显示
+        - 管理鉴权（admin_token_mode / 登录 / Cookie / 401 / 403）
+        - REST API 请求或响应（/api/*）
+        - WebSocket /ws 或诊断 /api/diag
+        - 配置读写 / 备份恢复 / 默认模板
+        - 重启 / 服务控制（POST /api/admin/restart）
+        - 日志查看 / 文件清理（/api/logs）
+        - 其他 / 不确定
+    validations:
+      required: true
+
+  - type: dropdown
+    id: issue_type
+    attributes:
+      label: 问题类型
+      options:
+        - 页面无法打开 / 白屏 / 样式或脚本错误
+        - 登录失败 / 401 / 403 / 权限范围不符
+        - 操作保存失败 / 配置未生效 / 备份恢复异常
+        - API 返回错误或响应不符合预期
+        - 状态 / 流量 / 会话数据异常
+        - 重启后未恢复 / 重复重启
+        - 日志查看 / 清理异常
+        - 其他
+    validations:
+      required: true
+
+  - type: markdown
+    attributes:
+      value: |
+        ## 环境与版本
+
+  - type: input
+    id: version
+    attributes:
+      label: 版本与提交
+      description: 运行 `omniiptv-engine --version`，并尽量提供完整 commit SHA 或 Release 版本（如 v0.1.11）。
+      placeholder: "例：v0.1.11 / main@73f5822"
+    validations:
+      required: true
+
+  - type: dropdown
+    id: install_method
+    attributes:
+      label: 安装方式
+      options:
+        - OpenWrt .ipk（opkg / iStoreOS）
+        - OpenWrt .apk（OpenWrt 25.12+）
+        - OpenWrt tar.gz + procd
+        - Linux systemd / 源码构建
+        - 其他（请在下方说明）
+        - 不确定
+    validations:
+      required: true
+
+  - type: dropdown
+    id: auth_mode
+    attributes:
+      label: 当前 admin_token_mode
+      description: 位于 [server] 小节；不确定可在控制台「设置 → 服务器 / 网络参数 → 管理鉴权」或 /api/config 查看。不要在此填写 token。
+      options:
+        - write（默认）
+        - all
+        - off
+        - 不确定
+    validations:
+      required: true
+
+  - type: input
+    id: environment
+    attributes:
+      label: 设备、系统与浏览器环境
+      description: 设备型号、CPU 架构（amd64 / x86_32 / arm64 / armv7 / mipsel）、OpenWrt / 固件版本或 Linux 发行版；页面 / WebSocket 问题请注明浏览器及版本、是否无痕或已清缓存。
+      placeholder: "例：红米 AX6000 / arm64 / OpenWrt 24.10 / Chrome 131"
+    validations:
+      required: true
+
+  - type: markdown
+    attributes:
+      value: |
+        ## 问题复现信息
+
+  - type: textarea
+    id: request_info
+    attributes:
+      label: 页面操作或请求信息
+      description: 页面问题请写页面 / 标签页与操作路径；API / WebSocket 问题请写请求方法、路径、查询参数（token 用 <TOKEN> 替换）、请求体摘要、期望与实际状态码 / 响应摘要。
+      placeholder: |
+        页面 / 请求：GET /api/status?admin_token=<TOKEN>
+        期望：...
+        实际状态码 / 响应摘要：...
+    validations:
+      required: true
+
+  - type: textarea
+    id: description
+    attributes:
+      label: 问题现象与期望结果
+      description: 说明期望行为与实际行为，以及问题开始出现的时间；最近是否升级、改过 config.toml、切换 admin_token_mode、清除 Cookie 或更换浏览器。
+      placeholder: |
+        期望：...
+        实际：...
+    validations:
+      required: true
+
+  - type: textarea
+    id: reproduce
+    attributes:
+      label: 最小复现步骤
+      description: 给出可重复的操作步骤与观察结果；涉及鉴权时请说明是否带 token / Cookie / UA 标记以及 `admin_token_mode`。
+      placeholder: |
+        1. ...
+        2. ...
+        3. 期望 ...，实际 ...
+    validations:
+      required: true
+
+  - type: dropdown
+    id: frequency
+    attributes:
+      label: 复现频率
+      options:
+        - 必现
+        - 偶发
+        - 仅升级 / 重启 / 修改配置后出现
+        - 仅特定浏览器或客户端
+        - 仅特定 token / 权限模式
+        - 尚未能在本地复现
+    validations:
+      required: true
+
+  - type: textarea
+    id: config
+    attributes:
+      label: 相关配置（脱敏）
+      description: 只贴与问题相关的 `[server]`（如 bind_address、port、admin_token_mode、unicast_session_idle_secs）、`[logging]` 等键；**不要填写 admin_token**，不要贴完整 config.toml。
+      placeholder: |
+        [server]
+        bind_address = "0.0.0.0"
+        port = 8080
+        admin_token_mode = "write"
+        admin_token = "<REDACTED>"
+    validations:
+      required: false
+
+  - type: textarea
+    id: logs
+    attributes:
+      label: 日志与截图（脱敏）
+      description: 相关日志片段、浏览器控制台报错、Network 面板状态码、页面截图（先遮住 token / Cookie / 线路信息）。
+      placeholder: |
+        只保留排障必需的最小片段，已脱敏。
+    validations:
+      required: false
+
+  - type: markdown
+    attributes:
+      value: |
+        > [!NOTE]
+        > `[server.security]` 的 CORS 与限流键目前**仅可解析、未接线**，修改 `cors_enabled` / `allowed_origins` / `rate_limit_rpm` 不会改变行为；管理鉴权键位于 `[server]` 而非 `[server.security]`。公开集路由（`/console`、`/status`、播放与导出、`/epg.xml`、`/logos/*` 等）按设计免 token。
+
+  - type: checkboxes
+    id: sanitized
+    attributes:
+      label: 脱敏自查
+      options:
+        - label: 以上内容已删除或替换真实账号密码、机顶盒 MAC、`accountinfo`、`admin_token`、Cookie / token、真实订阅与回看地址、公网 IP 及他人隐私
+          required: true
+        - label: 我没有上传完整 `config.toml`、数据库、日志压缩包或订阅文件
+          required: true

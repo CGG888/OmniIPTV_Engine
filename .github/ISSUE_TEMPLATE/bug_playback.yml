@@ -1,0 +1,244 @@
+name: 播放与转发问题
+description: 组播 / 单播 / 回看 / FCC / 多源切源 / 视频快照的播放异常
+title: "[播放] "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        > [!NOTE]
+        > **适用范围：** `/stream/`、`/rtp/`、`/udp/`、`/live/`、`/http/`、`/rtsp/`、`/play/` 的播放故障，以及 FCC 快速换台、多源容错 / 看门狗切源、回看参数重写与视频快照。
+        > 若问题是列表导出内容、频道导入与频道管理、运营商接口抓取、EPG / 台标、控制台 / API 或安装升级，请改用对应的专项模板。
+
+        > [!CAUTION]
+        > 请勿粘贴宽带 / IPTV 账号密码、机顶盒 MAC、`accountinfo`、`admin_token`、Cookie / token、真实订阅或回看地址、完整 `config.toml`、数据库或整份日志。脱敏方式见 [CONTRIBUTING.md](https://github.com/CGG888/OmniIPTV_Engine/blob/main/CONTRIBUTING.md#提交前脱敏清单)。
+
+        **未修复的安全漏洞请勿公开提交**，请按 [SECURITY.md](https://github.com/CGG888/OmniIPTV_Engine/blob/main/SECURITY.md) 私下报告。提交前请确认问题能在官方 Release 或 `main` 上复现，而不是第三方重打包产物。
+
+  - type: checkboxes
+    id: precheck
+    attributes:
+      label: 提交前确认
+      options:
+        - label: 我已搜索已有 Issue / PR，未发现相同问题
+          required: true
+        - label: 我已阅读 CONTRIBUTING.md，并对下方内容完成脱敏
+          required: true
+        - label: 这不是未修复的安全漏洞（若是，我将按 SECURITY.md 私下报告）
+          required: true
+
+  - type: markdown
+    attributes:
+      value: |
+        ## 功能分类与问题类型
+
+  - type: dropdown
+    id: issue_category
+    attributes:
+      label: 问题分类
+      description: 选择涉及的功能或播放链路，跨链路可选多个。
+      multiple: true
+      options:
+        - 组播转发（/rtp/ /udp/ /live/、IGMP join、splice）
+        - 单播直播代理（/http/ /rtsp/）
+        - 回看 / 时移参数重写（[timeshift] seek_*）
+        - 运营商 FCC 快速换台（?fcc=，电信 / 中兴制式）
+        - 多源容错、看门狗与切源（[failover]）
+        - 视频快照 / 预览图（[snapshot]，需外置 ffmpeg）
+        - 符号播放地址（/play）
+        - 其他 / 不确定
+    validations:
+      required: true
+
+  - type: dropdown
+    id: issue_type
+    attributes:
+      label: 问题类型
+      options:
+        - 完全无法播放 / 连接失败
+        - 起播慢 / 卡顿 / 花屏 / 冻结
+        - 自动或手动切源不生效
+        - FCC 起播或交接异常
+        - 回看 / 时移时间或参数错误
+        - 返回 403 / 404 / 409 / 503 等异常
+        - 快照预览图异常或回落播放流
+        - 其他
+    validations:
+      required: true
+
+  - type: markdown
+    attributes:
+      value: |
+        ## 环境与线路信息
+
+  - type: input
+    id: version
+    attributes:
+      label: 版本与提交
+      description: 运行 `omniiptv-engine --version`，并尽量提供完整 commit SHA 或 Release 版本（如 v0.1.11）。
+      placeholder: "例：v0.1.11 / main@73f5822"
+    validations:
+      required: true
+
+  - type: dropdown
+    id: install_method
+    attributes:
+      label: 安装方式
+      options:
+        - OpenWrt .ipk（opkg / iStoreOS）
+        - OpenWrt .apk（OpenWrt 25.12+）
+        - OpenWrt tar.gz + procd
+        - Linux systemd / 源码构建
+        - 其他（请在下方说明）
+        - 不确定
+    validations:
+      required: true
+
+  - type: input
+    id: environment
+    attributes:
+      label: 设备与系统环境
+      description: 设备型号、CPU 架构（amd64 / x86_32 / arm64 / armv7 / mipsel）、OpenWrt / 固件版本，或 Linux 发行版与内核。
+      placeholder: "例：红米 AX6000 / arm64 / OpenWrt 24.10 / iStoreOS"
+    validations:
+      required: true
+
+  - type: input
+    id: player
+    attributes:
+      label: 播放器与版本
+      description: 实际使用的播放器 / 客户端（如 VLC、TVBox、SrcBox、Televizo、浏览器直链等）；浏览器直链请注明浏览器版本。
+      placeholder: "例：VLC 3.0.21 / Android TVBox 2026-12"
+    validations:
+      required: true
+
+  - type: textarea
+    id: line_env
+    attributes:
+      label: 线路与网络拓扑
+      description: 填写省市 / 运营商、接入方式（如广东电信 EDS/OAuth、中兴、华为）、组播 / 单播 / FCC / 回看类型，以及多网卡、光猫 / 路由 / 反向代理等与问题相关的部分。无需提供账号凭据或真实线路地址；本地测试请注明。
+      placeholder: "例：广东东莞电信 EDS/OAuth；单网卡旁路由；组播正常，单播回看失败"
+    validations:
+      required: true
+
+  - type: markdown
+    attributes:
+      value: |
+        ## 问题复现信息
+
+  - type: textarea
+    id: description
+    attributes:
+      label: 问题现象
+      description: 说明期望行为与实际行为，以及开始出现的时间；最近是否升级、改过 config.toml、重抓接口、更换播放器或固件。
+      placeholder: |
+        期望：...
+        实际：...
+    validations:
+      required: true
+
+  - type: textarea
+    id: reproduce
+    attributes:
+      label: 最小复现步骤
+      description: 给出可重复的操作步骤、播放地址类型或请求命令（敏感值用占位符替换）与观察结果。若只在真实线路出现，请写明相关配置键与触发条件。
+      placeholder: |
+        1. 使用地址类型：/rtp/ 或 /http/ 或 /play/ ...
+        2. ...
+        3. 期望 ...，实际 ...
+    validations:
+      required: true
+
+  - type: dropdown
+    id: frequency
+    attributes:
+      label: 复现频率
+      options:
+        - 必现
+        - 偶发
+        - 仅升级 / 迁移后首次出现
+        - 仅特定频道 / 设备 / 播放器
+        - 仅 FCC 起播阶段或切源瞬间
+        - 尚未能在本地复现
+    validations:
+      required: true
+
+  - type: dropdown
+    id: snapshot_trigger
+    attributes:
+      label: 快照触发方式（仅视频快照问题；非快照问题选「不适用」）
+      description: 按实际请求方式选择；同一播放地址上带以下任一标记会请求预览图，注入成功返回 image/jpeg，失败回落播放流。
+      options:
+        - 不适用（非快照问题）
+        - "请求头 X-Request-Snapshot: 1"
+        - "请求头 Accept: image/jpeg"
+        - 查询参数 ?snapshot=1
+        - 控制台频道墙 / 频道列表预览
+        - 不确定
+    validations:
+      required: true
+
+  - type: textarea
+    id: snapshot_env
+    attributes:
+      label: 快照运行环境与回落表现（仅视频快照问题；非快照问题写「不适用」）
+      description: 快照问题请注明外置 ffmpeg 是否可用、`ffmpeg -version` 版本、`ffmpeg_path` / PATH 路径、是否为静态版或带硬件解码（OpenWrt 官方源 ffmpeg 常缺 h264/hevc），以及请求结果是返回图片、回落为播放流还是超时；并附 `/status` 或日志中的快照统计。
+      placeholder: |
+        外置 ffmpeg：可用 / 不可用 / 不确定
+        ffmpeg -version：...
+        ffmpeg_path / 实际路径：...
+        回落表现：...
+    validations:
+      required: true
+
+  - type: textarea
+    id: config
+    attributes:
+      label: 相关配置（脱敏）
+      description: 只贴与问题相关的键（如 [network] 的 multicast_interface / unicast_interface / fcc_interface、[timeshift]、[failover]、[playback]，快照问题请附 [snapshot] 的 enabled / ffmpeg_path / ffmpeg_args / timeout_ms / max_concurrent / prefer / max_width / gop_cache_kb 生效值），不要贴完整 config.toml；未改相关配置请写“默认 / 未改”。敏感值用 <...> 占位。
+      placeholder: |
+        [network]
+        unicast_interface = "<IFACE>"
+        fcc_interface = "<IFACE>"
+        [snapshot]
+        enabled = true
+        ffmpeg_path = "ffmpeg"
+        prefer = "auto"
+    validations:
+      required: true
+
+  - type: textarea
+    id: logs
+    attributes:
+      label: 日志与证据（脱敏）
+      description: 相关日志片段、/status 中该流的状态与改写明细、浏览器控制台报错、播放器截图等；只保留排障必需的最小片段。
+      placeholder: |
+        只保留排障必需的最小片段，已脱敏。
+    validations:
+      required: false
+
+  - type: textarea
+    id: tried
+    attributes:
+      label: 已尝试的排查（选填）
+      description: 例如直连运营商地址 / 更换播放器 / 检查接口与路由 / 切换源 / 重启后的对比结果。
+      placeholder: |
+        已尝试：...
+    validations:
+      required: false
+
+  - type: markdown
+    attributes:
+      value: |
+        > [!NOTE]
+        > 当前仅解析或库实现、**未接入运行路径**的相关能力：华为制式 FCC、时移三模与本地滚动录制、QoS（FEC / Jitter）、`[splice]` 调参。若问题涉及这些项，请注明；逐键口径以 `config.toml.example` 的 NOTE 与开发参考为准。
+
+  - type: checkboxes
+    id: sanitized
+    attributes:
+      label: 脱敏自查
+      options:
+        - label: 以上内容已删除或替换真实账号密码、机顶盒 MAC、`accountinfo`、`admin_token`、Cookie / token、真实订阅与回看地址、公网 IP 及他人隐私
+          required: true
+        - label: 我没有上传完整 `config.toml`、数据库、日志压缩包或订阅文件
+          required: true

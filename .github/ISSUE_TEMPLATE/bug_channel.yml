@@ -1,0 +1,210 @@
+name: 频道导入与频道管理问题
+description: M3U 导入、频道增删改、切源、元数据锁定、合并去重与分组问题
+title: "[频道管理] "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        > [!NOTE]
+        > **适用范围：** 控制台「频道管理」列表（搜索 / 分组 / 切源 / 编辑 / 删除 / 批量删除 / 源编辑）、粘贴或上传 M3U（`POST /api/import/m3u`）、从 URL 导入（`GET /api/import/m3u/url?url=`）、地区补充导入（`role=supplement&region=`）、元数据刷新锁定（`meta_locks`）、等价源合并（`POST /api/channels/dedupe-sources`）以及频道归一化与九组重分组（`POST /api/channels/normalize`）。
+        > 若问题是实际流播放 / 回看 / FCC / 快照，请改用「播放与转发问题」；列表导出与播放器兼容请用「播放列表与播放器接入问题」；运营商门户抓取请用「运营商接口与抓取问题」。
+
+        > [!CAUTION]
+        > 请勿粘贴宽带 / IPTV 账号密码、机顶盒 MAC、`accountinfo`、`admin_token`、Cookie / token、真实订阅或回看地址、完整 `config.toml`、数据库或整份日志。M3U 内容、导入 URL 与频道源地址中的账号、token、域名请先用 `<REDACTED>` 或占位符替换。脱敏方式见 [CONTRIBUTING.md](https://github.com/CGG888/OmniIPTV_Engine/blob/main/CONTRIBUTING.md#提交前脱敏清单)。
+
+        **未修复的安全漏洞请勿公开提交**，请按 [SECURITY.md](https://github.com/CGG888/OmniIPTV_Engine/blob/main/SECURITY.md) 私下报告。提交前请确认问题能在官方 Release 或 `main` 上复现，而不是第三方重打包产物。
+
+  - type: checkboxes
+    id: precheck
+    attributes:
+      label: 提交前确认
+      options:
+        - label: 我已搜索已有 Issue / PR，未发现相同问题
+          required: true
+        - label: 我已阅读 CONTRIBUTING.md，并对下方内容完成脱敏
+          required: true
+        - label: 这不是未修复的安全漏洞（若是，我将按 SECURITY.md 私下报告）
+          required: true
+
+  - type: markdown
+    attributes:
+      value: |
+        ## 功能分类与问题类型
+
+  - type: dropdown
+    id: issue_category
+    attributes:
+      label: 问题分类
+      description: 选择涉及的频道管理 / 导入环节，跨项可选多个。
+      multiple: true
+      options:
+        - M3U 导入（粘贴 / 上传，POST /api/import/m3u）
+        - 从 URL 导入 M3U（GET /api/import/m3u/url）
+        - 地区补充导入（role=supplement&region=）
+        - 频道列表 / 搜索 / 分组 / 排序
+        - 频道删除 / 批量删除（DELETE /api/channels/:id、batch-delete）
+        - 频道切源 / active_source（POST /api/channels/:id/switch）
+        - 频道编辑 / 源编辑（PATCH /api/channels/:id/meta）
+        - 元数据刷新锁定（meta_locks / lock_meta / unlock_meta）
+        - 等价源合并（POST /api/channels/dedupe-sources）
+        - 频道归一化 / 九组重分组（POST /api/channels/normalize、auto_group）
+        - 其他 / 不确定
+    validations:
+      required: true
+
+  - type: dropdown
+    id: issue_type
+    attributes:
+      label: 问题类型
+      options:
+        - 导入失败 / 报错 / 返回异常
+        - 频道重复、误合并或多余副本未清理
+        - 频道缺失 / 被覆盖 / 被误删 / 源被误替换
+        - 分组错误 / 组名或顺序不符合九组规则
+        - 切源不生效 / 跳错源 / 活动源丢失
+        - 编辑保存失败 / 修改未生效
+        - 元数据锁定无效或被意外改写
+        - 合并等价源异常 / 备份或预览结果不符
+        - 导入 URL、编码或大文件处理异常
+        - 其他
+    validations:
+      required: true
+
+  - type: markdown
+    attributes:
+      value: |
+        ## 环境与版本
+
+  - type: input
+    id: version
+    attributes:
+      label: 版本与提交
+      description: 运行 `omniiptv-engine --version`，并尽量提供完整 commit SHA 或 Release 版本（如 v0.1.11）。
+      placeholder: "例：v0.1.11 / main@73f5822"
+    validations:
+      required: true
+
+  - type: dropdown
+    id: install_method
+    attributes:
+      label: 安装方式
+      options:
+        - OpenWrt .ipk（opkg / iStoreOS）
+        - OpenWrt .apk（OpenWrt 25.12+）
+        - OpenWrt tar.gz + procd
+        - Linux systemd / 源码构建
+        - 其他（请在下方说明）
+        - 不确定
+    validations:
+      required: true
+
+  - type: input
+    id: environment
+    attributes:
+      label: 设备与系统环境
+      description: 设备型号、CPU 架构（amd64 / x86_32 / arm64 / armv7 / mipsel）、OpenWrt / 固件版本，或 Linux 发行版与内核；浏览器操作问题请注明浏览器版本。
+      placeholder: "例：红米 AX6000 / arm64 / OpenWrt 24.10 / Chrome 131"
+    validations:
+      required: true
+
+  - type: markdown
+    attributes:
+      value: |
+        ## 问题复现信息
+
+  - type: textarea
+    id: operation_info
+    attributes:
+      label: 导入 / 操作方式与参数（脱敏）
+      description: 说明是通过控制台页面还是 REST 接口；导入请注明方式（粘贴 / 文件 / URL）、`domain`、`role` / `region`、是否走补充导入，以及接口返回的关键统计（`imported` / `updated` / `duplicates_removed` / `deduped_sources` / `channels_scanned` 等）。URL 中的 token 与敏感 query 用占位符替换，不要粘贴完整订阅内容。
+      placeholder: |
+        操作入口：控制台「频道管理 → 导入」/ POST /api/import/m3u
+        domain / role / region：<DOMAIN> / supplement / <REGION>
+        返回统计或响应摘要：...
+    validations:
+      required: true
+
+  - type: input
+    id: channel_sample
+    attributes:
+      label: 涉及频道样例
+      description: 给出最小样例：频道编号、显示名、分组、`import_key` / `tvg-id` 或源地址形式（脱敏后），以及重复 / 缺失 / 错组的具体表现。
+      placeholder: "例：#12 CCTV-1 综合 / 央视 / rtp://<IP>:<PORT> 与 /rtp/<IP>:<PORT> 重复"
+    validations:
+      required: true
+
+  - type: textarea
+    id: description
+    attributes:
+      label: 问题现象与期望结果
+      description: 说明期望行为与实际行为，以及开始出现的时间；最近是否升级、改过配置、重新导入、抓取接口、切换源或手工编辑过频道。
+      placeholder: |
+        期望：...
+        实际：...
+    validations:
+      required: true
+
+  - type: textarea
+    id: reproduce
+    attributes:
+      label: 最小复现步骤
+      description: 给出可重复的操作步骤（可附最小脱敏 M3U 片段或 curl 命令，token 用 `<TOKEN>` 替换）与观察结果；涉及批量操作或合并去重时写明是否使用 `dry_run` / 预览。
+      placeholder: |
+        1. ...
+        2. ...
+        3. 期望 ...，实际 ...
+    validations:
+      required: true
+
+  - type: dropdown
+    id: frequency
+    attributes:
+      label: 复现频率
+      options:
+        - 必现
+        - 偶发
+        - 仅升级 / 迁移后出现
+        - 仅特定清单 / 来源 / 地区
+        - 仅特定频道 / 操作顺序
+        - 尚未能在本地复现
+    validations:
+      required: true
+
+  - type: textarea
+    id: config
+    attributes:
+      label: 相关配置、锁定与归属（脱敏）
+      description: 只贴与问题相关的配置与状态：导入同名聚合等运行时开关、`meta_locks` 锁定字段、源所属 `domain` / `role` / `region` / `service_region`、`auto_group` 或自定义分组；不要贴完整 `config.toml`、数据库或凭据。
+      placeholder: |
+        导入同名聚合开关：开 / 关 / 不确定
+        meta_locks：["name", "group"]
+        涉及的 role / domain / region：...
+    validations:
+      required: false
+
+  - type: textarea
+    id: evidence
+    attributes:
+      label: 输出、日志与备份（脱敏）
+      description: 可附脱敏后的接口返回、`/status` 或日志片段、频道管理页面截图、合并去重生成的备份文件名（`<db>.dedupe-backup-<unix秒>.json` 的时间戳）等。只保留排障必需的最小片段。
+      placeholder: |
+        接口返回 / 日志片段：...
+    validations:
+      required: false
+
+  - type: markdown
+    attributes:
+      value: |
+        > [!NOTE]
+        > 当前未实现或仅部分接入的相关能力：按域隔离的准入 / 302 / 踢断、导出与 UI 的域维度、`[iptv.domains]` 配置仍属后续事项（`domain` 目前只参与源身份与去重合并）；华为制式 FCC 与时移三模 / 本地滚动录制仍未接入运行路径。若问题涉及这些项，请注明；逐键口径以 `config.toml.example` 的 NOTE 与开发参考为准。
+
+  - type: checkboxes
+    id: sanitized
+    attributes:
+      label: 脱敏自查
+      options:
+        - label: 以上内容已删除或替换真实账号密码、机顶盒 MAC、`accountinfo`、`admin_token`、Cookie / token、真实订阅与回看地址、公网 IP 及他人隐私
+          required: true
+        - label: 我没有上传完整 `config.toml`、数据库、完整订阅文件或日志压缩包
+          required: true

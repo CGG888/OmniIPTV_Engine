@@ -1,0 +1,199 @@
+name: 播放列表与播放器接入问题
+description: M3U / JSON / TXT 导出、符号播放地址、参数与播放器兼容问题
+title: "[列表导出] "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        > [!NOTE]
+        > **适用范围：** `/iptv.m3u`、`/iptv.m3u8`、`/iptv.json`、`/iptv.txt`、`?style=legacy|play`、`?region`、`?base`、`?simple=1`、`?name=indexed`、`?group=0`、`/play/<频道key>`、控制台「对外接口」6 个入口开关，以及播放器导入这些地址时的兼容问题。
+        > 若问题是流本身无法播放（组播 / 单播 / 回看 / FCC），请改用「播放与转发问题」；频道导入与频道管理、运营商抓取、EPG / 台标、控制台 / API 或安装升级也有对应模板。
+
+        > [!CAUTION]
+        > 请勿粘贴宽带 / IPTV 账号密码、机顶盒 MAC、`accountinfo`、`admin_token`、Cookie / token、真实订阅或回看地址、完整 `config.toml`、数据库或整份日志。脱敏方式见 [CONTRIBUTING.md](https://github.com/CGG888/OmniIPTV_Engine/blob/main/CONTRIBUTING.md#提交前脱敏清单)。
+
+        **未修复的安全漏洞请勿公开提交**，请按 [SECURITY.md](https://github.com/CGG888/OmniIPTV_Engine/blob/main/SECURITY.md) 私下报告。
+
+  - type: checkboxes
+    id: precheck
+    attributes:
+      label: 提交前确认
+      options:
+        - label: 我已搜索已有 Issue / PR，未发现相同问题
+          required: true
+        - label: 我已阅读 CONTRIBUTING.md，并对下方内容完成脱敏
+          required: true
+        - label: 这不是未修复的安全漏洞（若是，我将按 SECURITY.md 私下报告）
+          required: true
+
+  - type: markdown
+    attributes:
+      value: |
+        ## 功能分类与问题类型
+
+  - type: dropdown
+    id: issue_category
+    attributes:
+      label: 问题分类
+      description: 选择涉及的导出入口或播放器接入环节，跨项可选多个。
+      multiple: true
+      options:
+        - M3U 导出（/iptv.m3u、/iptv.m3u8）
+        - JSON 导出（/iptv.json）
+        - TXT 导出（/iptv.txt）
+        - 符号播放 / 稳定 key（/play/<频道key>[/<源key>]）
+        - 导出风格切换（?style=legacy|play、export_style、symbolic_enabled）
+        - 地区 / 文件参数（?region、?base、?simple、?name、?group）
+        - 对外接口入口开关（控制台 6 个默认 / Key 入口）
+        - 播放器导入 / 兼容（TVBox、影视壳、SrcBox、Televizo 等）
+        - 其他 / 不确定
+    validations:
+      required: true
+
+  - type: dropdown
+    id: issue_type
+    attributes:
+      label: 问题类型
+      options:
+        - 列表为空或缺少频道
+        - 重复频道 / 分组 / 排序异常
+        - 导出的播放地址无法播放
+        - legacy 地址匿名访问返回 403
+        - 导出开关或查询参数不生效
+        - 回看 / EPG / 台标标签缺失或错误
+        - 播放器不识别 / 缓存旧列表
+        - 其他
+    validations:
+      required: true
+
+  - type: markdown
+    attributes:
+      value: |
+        ## 环境与版本
+
+  - type: input
+    id: version
+    attributes:
+      label: 版本与提交
+      description: 运行 `omniiptv-engine --version`，并尽量提供完整 commit SHA 或 Release 版本（如 v0.1.11）。
+      placeholder: "例：v0.1.11 / main@73f5822"
+    validations:
+      required: true
+
+  - type: dropdown
+    id: install_method
+    attributes:
+      label: 安装方式
+      options:
+        - OpenWrt .ipk（opkg / iStoreOS）
+        - OpenWrt .apk（OpenWrt 25.12+）
+        - OpenWrt tar.gz + procd
+        - Linux systemd / 源码构建
+        - 其他（请在下方说明）
+        - 不确定
+    validations:
+      required: true
+
+  - type: input
+    id: environment
+    attributes:
+      label: 设备与系统环境
+      description: 设备型号、CPU 架构（amd64 / x86_32 / arm64 / armv7 / mipsel）、OpenWrt / 固件版本，或 Linux 发行版与内核。
+      placeholder: "例：红米 AX6000 / arm64 / OpenWrt 24.10 / iStoreOS"
+    validations:
+      required: true
+
+  - type: input
+    id: player
+    attributes:
+      label: 使用播放器 / 客户端（选填）
+      description: 例如 VLC、TVBox、影视壳、SrcBox、Televizo、TiviMate；浏览器或 curl 直取可写具体工具与版本。
+      placeholder: "例：TVBox 2026-12 / curl 8.5"
+    validations:
+      required: false
+
+  - type: markdown
+    attributes:
+      value: |
+        ## 问题复现信息
+
+  - type: textarea
+    id: request_info
+    attributes:
+      label: 具体地址与参数
+      description: 给出实际请求的导出地址（可用 <HOST> 替换主机名）、查询参数、登录 / token 状态，以及状态码；不要粘贴真实 token。
+      placeholder: |
+        GET http://<HOST>:8080/iptv.m3u?style=play&region=<REGION>
+        状态码：...
+        是否带管理员登录 / token：是 / 否 / 不确定
+    validations:
+      required: true
+
+  - type: textarea
+    id: description
+    attributes:
+      label: 问题现象与期望结果
+      description: 期望导出的频道、地址风格、回看 / EPG / 台标标签或开关行为 vs 实际结果；最近是否升级、改过 [playback] / 对外接口开关、重抓接口或更换播放器。
+      placeholder: |
+        期望：...
+        实际：...
+    validations:
+      required: true
+
+  - type: textarea
+    id: reproduce
+    attributes:
+      label: 最小复现步骤
+      description: 给出可重复的操作步骤与观察结果；涉及改配置或控制台开关时写明改动前后值。
+      placeholder: |
+        1. ...
+        2. ...
+        3. 期望 ...，实际 ...
+    validations:
+      required: true
+
+  - type: dropdown
+    id: frequency
+    attributes:
+      label: 复现频率
+      options:
+        - 必现
+        - 偶发
+        - 仅升级 / 迁移后出现
+        - 仅特定播放器 / 参数组合
+        - 尚未能在本地复现
+    validations:
+      required: true
+
+  - type: textarea
+    id: config
+    attributes:
+      label: 相关配置与开关（脱敏）
+      description: 贴出相关的 [playback]（symbolic_enabled / export_style / include_https）、控制台「对外接口」6 个入口开关、[server] admin_token_mode 等生效值；未改请写“默认 / 未改”，不要贴 token 或完整配置。
+      placeholder: |
+        [playback]
+        symbolic_enabled = true
+        export_style = "play"
+    validations:
+      required: true
+
+  - type: textarea
+    id: output
+    attributes:
+      label: 输出 / 响应片段（脱敏）
+      description: 脱敏后的 M3U / JSON / TXT 前几行、响应头或状态码、播放器报错截图。居中频道名或地址中的敏感 query 请用占位符替换。
+      placeholder: |
+        #EXTM3U ...
+    validations:
+      required: false
+
+  - type: checkboxes
+    id: sanitized
+    attributes:
+      label: 脱敏自查
+      options:
+        - label: 以上内容已删除或替换真实账号密码、机顶盒 MAC、`accountinfo`、`admin_token`、Cookie / token、真实订阅与回看地址、公网 IP 及他人隐私
+          required: true
+        - label: 我没有上传完整 `config.toml`、数据库、完整订阅文件或日志压缩包
+          required: true

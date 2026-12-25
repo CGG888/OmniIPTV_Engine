@@ -1,0 +1,198 @@
+name: EPG / 台标问题
+description: EPG 抓取、导出、频道匹配与台标补抓 / 本地托管问题
+title: "[EPG/台标] "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        > [!NOTE]
+        > **适用范围：** `/epg.xml`、`/epg.xml.gz`、`/epg`（DIYP）、运营商 EPG 与第三方 XMLTV Provider、`[epg]` 调度与频道关联、台标补抓与 `/logos/<key>` 托管、`[epg.logo]` 配置，以及 `/api/epg/capacity` 清理 / 压缩。
+        > 若问题是运营商门户鉴权抓取本身失败，请改用「运营商接口与频道抓取问题」。
+
+        > [!CAUTION]
+        > 请勿粘贴宽带 / IPTV 账号密码、机顶盒 MAC、`accountinfo`、`admin_token`、Cookie / token、含签名的订阅 / EPG URL、完整 `config.toml`、数据库或整份日志。脱敏方式见 [CONTRIBUTING.md](https://github.com/CGG888/OmniIPTV_Engine/blob/main/CONTRIBUTING.md#提交前脱敏清单)。
+
+        **未修复的安全漏洞请勿公开提交**，请按 [SECURITY.md](https://github.com/CGG888/OmniIPTV_Engine/blob/main/SECURITY.md) 私下报告。
+
+  - type: checkboxes
+    id: precheck
+    attributes:
+      label: 提交前确认
+      options:
+        - label: 我已搜索已有 Issue / PR，未发现相同问题
+          required: true
+        - label: 我已阅读 CONTRIBUTING.md，并对下方内容完成脱敏
+          required: true
+        - label: 这不是未修复的安全漏洞（若是，我将按 SECURITY.md 私下报告）
+          required: true
+
+  - type: markdown
+    attributes:
+      value: |
+        ## 功能分类与问题类型
+
+  - type: dropdown
+    id: issue_category
+    attributes:
+      label: 问题分类
+      description: 选择涉及的 EPG / 台标环节，跨项可选多个。
+      multiple: true
+      options:
+        - EPG 导出（/epg.xml、/epg.xml.gz、/epg）
+        - EPG 抓取与调度（[epg] enabled / fetch_hour）
+        - 第三方 XMLTV Provider
+        - 频道关联 / 节目匹配 / 别名（tvg-id、display-name、epg_aliases）
+        - 台标补抓与本地托管（/logos/<key>）
+        - 台标模式与命名（mode="local|url"、{key}）
+        - EPG 容量 / 清理 / 压缩（/api/epg/capacity）
+        - 其他 / 不确定
+    validations:
+      required: true
+
+  - type: dropdown
+    id: issue_type
+    attributes:
+      label: 问题类型
+      options:
+        - EPG 为空 / 无节目数据
+        - 节目单缺漏 / 时间错位 / 时区异常
+        - 频道匹配错误或出现重复
+        - 抓取超时 / Provider 不可达
+        - 台标 404 / 缺失 / 不更新
+        - 播放器缓存或显示异常
+        - 容量清理 / vacuum 失败
+        - 其他
+    validations:
+      required: true
+
+  - type: markdown
+    attributes:
+      value: |
+        ## 环境与版本
+
+  - type: input
+    id: version
+    attributes:
+      label: 版本与提交
+      description: 运行 `omniiptv-engine --version`，并尽量提供完整 commit SHA 或 Release 版本（如 v0.1.11）。
+      placeholder: "例：v0.1.11 / main@73f5822"
+    validations:
+      required: true
+
+  - type: dropdown
+    id: install_method
+    attributes:
+      label: 安装方式
+      options:
+        - OpenWrt .ipk（opkg / iStoreOS）
+        - OpenWrt .apk（OpenWrt 25.12+）
+        - OpenWrt tar.gz + procd
+        - Linux systemd / 源码构建
+        - 其他（请在下方说明）
+        - 不确定
+    validations:
+      required: true
+
+  - type: input
+    id: environment
+    attributes:
+      label: 设备与系统环境
+      description: 设备型号、CPU 架构（amd64 / x86_32 / arm64 / armv7 / mipsel）、OpenWrt / 固件版本，或 Linux 发行版与内核；以及使用中的播放器。
+      placeholder: "例：红米 AX6000 / arm64 / OpenWrt 24.10 / SrcBox"
+    validations:
+      required: true
+
+  - type: input
+    id: channel_sample
+    attributes:
+      label: 涉及频道、节目或日期
+      description: 给出一个最小样例，例如频道名 / tvg-id、日期或时段、台标规范化名（key）。
+      placeholder: "例：CCTV-1 综合 / 2026-12-26 19:00–20:00 / CCTV1"
+    validations:
+      required: true
+
+  - type: markdown
+    attributes:
+      value: |
+        ## 问题复现信息
+
+  - type: textarea
+    id: provider_info
+    attributes:
+      label: EPG Provider 与台标配置（脱敏）
+      description: 说明来源属于运营商 EPG 还是第三方 XMLTV，Provider 名称与 URL 域名（脱敏，勿贴含签名完整 URL）；列出相关的 [epg]、[epg.logo] 生效值。未改请写“默认 / 未改”。
+      placeholder: |
+        Provider：第三方 XMLTV / 域名 <EPG_HOST>
+        [epg]
+        enabled = true
+        fetch_hour = 4
+        [epg.logo]
+        enabled = true
+        mode = "local"
+    validations:
+      required: true
+
+  - type: textarea
+    id: description
+    attributes:
+      label: 问题现象与期望结果
+      description: 说明期望的节目 / 台标结果 vs 实际结果，以及问题开始出现的时间；最近是否升级、改过 Provider、重抓 EPG、更换台标模式或播放器。
+      placeholder: |
+        期望：...
+        实际：...
+    validations:
+      required: true
+
+  - type: textarea
+    id: reproduce
+    attributes:
+      label: 最小复现步骤
+      description: 给出可重复的操作步骤（控制台页面操作、抓取 / 清理操作或请求地址）与观察结果；请求地址中的 token 用占位符替换。
+      placeholder: |
+        1. ...
+        2. ...
+        3. 期望 ...，实际 ...
+    validations:
+      required: true
+
+  - type: dropdown
+    id: frequency
+    attributes:
+      label: 复现频率
+      options:
+        - 必现
+        - 偶发
+        - 仅每日定时抓取后出现
+        - 仅特定 Provider / 频道 / 日期
+        - 仅特定播放器（可能为缓存）
+        - 尚未能在本地复现
+    validations:
+      required: true
+
+  - type: textarea
+    id: evidence
+    attributes:
+      label: 证据与输出（脱敏）
+      description: 可附 `/epg.xml` 相关片段、`/epg?ch=&date=` 返回、`/api/epg/coverage` 或 `/api/epg/summary` 摘要、`/api/epg/capacity` 结果、台标 HTTP 状态与日志片段。勿贴完整节目单 / 数据库 / 凭据。
+      placeholder: |
+        请求 / 返回摘要：...
+        日志片段：...
+    validations:
+      required: false
+
+  - type: markdown
+    attributes:
+      value: |
+        > [!NOTE]
+        > 当前仅解析、**未接入完整运行路径**的相关项：`[epg]` 的 `prefetch_days` / `retention_days` 与模糊匹配参数（`/api/epg/match` 目前只做名称归一化）；XTream Codes 兼容尚未实现。台标缺失也请确认是否为图标库本身没有该名称（403 / 404）。
+
+  - type: checkboxes
+    id: sanitized
+    attributes:
+      label: 脱敏自查
+      options:
+        - label: 以上内容已删除或替换真实账号密码、机顶盒 MAC、`accountinfo`、`admin_token`、Cookie / token、含签名的真实 URL、公网 IP 及他人隐私
+          required: true
+        - label: 我没有上传完整 `config.toml`、数据库、完整节目单或日志压缩包
+          required: true
