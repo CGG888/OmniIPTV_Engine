@@ -1,0 +1,174 @@
+name: 缺陷报告
+description: 报告可复现的功能异常、兼容性问题或文档错误（安全漏洞请走私下渠道）
+title: "[Bug] "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        > [!CAUTION]
+        > 请勿粘贴宽带 / IPTV 账号密码、机顶盒 MAC、`accountinfo`、`admin_token`、Cookie / token、真实订阅或回看地址、完整 `config.toml`、数据库或整份日志。脱敏方式见 [CONTRIBUTING.md](https://github.com/CGG888/OmniIPTV_Engine/blob/main/CONTRIBUTING.md#提交前脱敏清单)。
+
+        **未修复的安全漏洞请勿公开提交**，请按 [SECURITY.md](https://github.com/CGG888/OmniIPTV_Engine/blob/main/SECURITY.md) 私下报告。提交前请确认问题能在官方 Release 或 `main` 上复现，而不是第三方重打包产物。
+
+  - type: checkboxes
+    id: precheck
+    attributes:
+      label: 提交前确认
+      options:
+        - label: 我已搜索已有 Issue / PR，未发现相同问题
+          required: true
+        - label: 我已阅读 CONTRIBUTING.md，并对下方内容完成脱敏
+          required: true
+        - label: 这不是未修复的安全漏洞（若是，我将按 SECURITY.md 私下报告）
+          required: true
+
+  - type: markdown
+    attributes:
+      value: |
+        ## 基本信息与功能分类
+
+  - type: dropdown
+    id: feature_area
+    attributes:
+      label: 功能分类
+      description: 选择最接近的功能或链路，跨链路可选多个。
+      multiple: true
+      options:
+        - 组播转发（/rtp/ /udp/ /live/、IGMP join、splice）
+        - 单播 / 回看代理（/http/ /rtsp/、回看参数重写、RTSP 302 跟随）
+        - 运营商 FCC 快速换台（电信 / 中兴制式）
+        - 符号播放与稳定 key（/play）
+        - 多源容错、看门狗与自动切源（[failover]）
+        - 播放列表导出（/iptv.m3u|m3u8|json|txt、?style|region|base）
+        - 运营商接口鉴权与抓取（EDS / OAuth / simple、定时刷新）
+        - EPG / 节目单（/epg.xml、/epg、覆盖率与容量）
+        - 台标补抓与本地托管（/logos）
+        - 视频快照 / 预览图（[snapshot]，需外置 ffmpeg）
+        - 控制台 /console 或状态页 /status
+        - 管理鉴权 / REST API / 安全边界
+        - OpenWrt 打包、安装脚本、LuCI 与升级
+        - 文档 / 官网
+        - 其他 / 不确定
+      validations:
+        required: true
+
+  - type: input
+    id: version
+    attributes:
+      label: 版本与提交
+      description: 运行 `omniiptv-engine --version`，并尽量提供完整 commit SHA 或 Release 版本（如 v0.1.11）。
+      placeholder: "例：v0.1.11 / main@73f5822"
+    validations:
+      required: true
+
+  - type: dropdown
+    id: install_method
+    attributes:
+      label: 安装方式
+      options:
+        - OpenWrt .ipk（opkg / iStoreOS）
+        - OpenWrt .apk（OpenWrt 25.12+）
+        - OpenWrt tar.gz + procd
+        - Linux systemd / 源码构建
+        - 其他（请在下方说明）
+        - 不确定
+    validations:
+      required: true
+
+  - type: input
+    id: environment
+    attributes:
+      label: 设备与系统环境
+      description: 设备型号、CPU 架构（amd64 / x86_32 / arm64 / armv7 / mipsel）、OpenWrt / 固件版本，或 Linux 发行版与内核。
+      placeholder: "例：红米 AX6000 / arm64 / OpenWrt 24.10 / iStoreOS"
+    validations:
+      required: true
+
+  - type: textarea
+    id: line_env
+    attributes:
+      label: 线路与网络拓扑（如涉及）
+      description: 仅填写与问题相关的部分：省市 / 运营商、接入方式（如广东电信 EDS/OAuth、中兴、华为）、组播 / 单播 / FCC / 回看链路；多网卡、光猫 / 路由 / 反向代理拓扑。无需提供账号凭据或真实线路地址。
+      placeholder: "例：广东东莞电信 EDS/OAuth；单网卡旁路由；组播播放正常，单播回看失败"
+    validations:
+      required: false
+
+  - type: markdown
+    attributes:
+      value: |
+        ## 问题复现信息
+
+  - type: textarea
+    id: description
+    attributes:
+      label: 问题现象
+      description: 说明期望行为与实际行为，以及开始出现的时间；最近是否升级、改过 config.toml、重抓接口、更换播放器或固件。
+      placeholder: |
+        期望：...
+        实际：...
+    validations:
+      required: true
+
+  - type: textarea
+    id: reproduce
+    attributes:
+      label: 最小复现步骤
+      description: 给出可重复的操作步骤、请求地址或命令（敏感值用占位符替换）与观察结果。若只在真实线路出现，请写明相关配置键与触发条件。
+      placeholder: |
+        1. ...
+        2. ...
+        3. 期望 ...，实际 ...
+    validations:
+      required: true
+
+  - type: dropdown
+    id: frequency
+    attributes:
+      label: 复现频率
+      options:
+        - 必现
+        - 偶发
+        - 仅升级 / 迁移后首次出现
+        - 仅特定频道 / 设备 / 播放器
+        - 尚未能在本地复现
+    validations:
+      required: true
+
+  - type: textarea
+    id: config
+    attributes:
+      label: 相关配置（脱敏）
+      description: 只贴与问题相关的键，不要贴完整 config.toml。涉及 [server]、[network]、[playback]、[timeshift]、[failover]、[epg]、[snapshot] 等请保留键名与生效值，敏感值用 <...> 占位。
+      placeholder: |
+        # 仅保留相关键，敏感值用 <...> 替代
+        [network]
+        unicast_interface = "<IFACE>"
+    validations:
+      required: false
+
+  - type: textarea
+    id: logs
+    attributes:
+      label: 日志与证据（脱敏）
+      description: 相关日志片段、/status 或 /api/diag 摘要、浏览器控制台报错、播放器截图等。请说明问题发生在哪一环（运营商标识 / 抓取频道 / 列表导出 / 播放 / 回看 / EPG / 台标 / 控制台）。
+      placeholder: |
+        只保留排障必需的最小片段，已脱敏。
+    validations:
+      required: false
+
+  - type: markdown
+    attributes:
+      value: |
+        > [!NOTE]
+        > 当前仅解析或库实现、**未接入运行路径**的能力包括：华为制式 FCC、时移三模与本地滚动录制、QoS（FEC / Jitter）、`[splice]` 调参、`[server.security]` 的 CORS 与限流、部分 `[logging]` / `[network.igmp]` / `[epg]` 键、XTream Codes 兼容。若问题涉及这些项，请注明；逐键口径以 `config.toml.example` 的 NOTE 与开发参考为准。
+
+  - type: checkboxes
+    id: sanitized
+    attributes:
+      label: 脱敏自查
+      options:
+        - label: 以上内容已删除或替换真实账号密码、机顶盒 MAC、`accountinfo`、`admin_token`、Cookie / token、真实订阅与回看地址、公网 IP 及他人隐私
+          required: true
+        - label: 我没有上传完整 `config.toml`、数据库、日志压缩包或订阅文件
+          required: true

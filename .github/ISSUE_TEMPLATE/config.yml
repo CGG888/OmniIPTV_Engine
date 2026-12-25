@@ -1,0 +1,14 @@
+blank_issues_enabled: false
+contact_links:
+  - name: 安全漏洞私下报告
+    url: https://github.com/CGG888/OmniIPTV_Engine/security/advisories/new
+    about: 请勿在公开 Issue 中披露未修复漏洞或真实凭据，按 SECURITY.md 私下提交。
+  - name: EDS 认证与门户资料收集
+    url: https://github.com/CGG888/OmniIPTV_Engine/issues/4
+    about: 补充所在地区的入口、认证流程与脱敏样例，协助完善频道与 EPG 的自动更新。
+  - name: 使用参考与常见问题
+    url: https://github.com/CGG888/OmniIPTV_Engine/blob/main/tasks/docs/使用参考.md
+    about: 先查阅安装升级、配置生效时机、回看/时移、EPG/台标、排障与能力边界。
+  - name: 参与贡献指南
+    url: https://github.com/CGG888/OmniIPTV_Engine/blob/main/CONTRIBUTING.md
+    about: 查看开发环境、构建与测试门禁、分支与 PR 规范、提交前脱敏清单。
