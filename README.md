@@ -136,7 +136,7 @@ systemctl daemon-reload && systemctl enable --now omniiptv-engine
 | TXT 列表 | `/iptv.txt` | 纯文本 `频道名,URL`，默认 `分组,#genre#`；不支持回看/台标/EPG |
 | EPG | `/epg.xml`（或 `/epg.xml.gz`） | XMLTV；M3U 头里已写 `x-tvg-url` |
 
-导出地址支持 `?style=legacy|play`：`legacy`（默认）=引擎代理的运营商原始地址/参数；`play`（需 `[playback] symbolic_enabled=true`）= `/play/<频道key>[/<源key>]` 短地址（隐藏运营商地址/账号参数）。控制台「对外接口」提供 6 个入口（M3U/JSON/TXT × 默认/Key 模式）并各有独立开关。
+导出地址保留 `legacy` 与 `play` 两种风格：`?style=legacy|play` 可强制指定；不带时跟随 `[playback] export_style`（默认 `play`=`/play/<频道key>[/<源key>]` 短地址，隐藏运营商地址/账号参数，需 `symbolic_enabled=true`）；`legacy`=引擎代理的运营商原始地址/参数（显式配置 `export_style="legacy"` 或关闭 `symbolic_enabled` 才匿名输出；默认 play 下匿名访问 `?style=legacy` 返回 403，需管理员 token）。控制台「对外接口」提供 6 个入口（M3U/JSON/TXT × 默认/Key 模式）并各有独立开关。
 
 回看需要播放器支持 `catchup` / `catchup-source` 模板（SrcBox、Televizo 等），细节见 [使用参考](tasks/docs/使用参考.md)。
 
@@ -146,7 +146,8 @@ systemctl daemon-reload && systemctl enable --now omniiptv-engine
 - 多网卡网关必须设 `unicast_interface`（指向 IPTV 专网口），组播走 `multicast_interface`。
 - 改 `config.toml` 后需**重启进程**；控制台「设置」页里的网络热参数与端口可即时生效（保存后按提示重启）。
 - 管理鉴权在 `[server] admin_token_mode`（`off` / `write` / `all`），控制台「设置 → 服务器 / 网络参数」可切换并一键生成 token。
-- 可选 `[playback]`：开启 `symbolic_enabled = true` 后提供 `/play/<频道key>[/<源key>]` 符号播放地址，`export_style = "play"` 可把 `/iptv.m3u` 导出为短地址（运营商地址/账号参数由引擎注入、不再出现在列表；旧地址与 legacy 导出始终保留；默认关闭）。`export_style` 默认 `legacy`（原始地址风格），控制台「对外接口」可按入口独立开关 6 种导出。
+- 可选 `[playback]`（默认 `symbolic_enabled = true`、`export_style = "play"`、`include_https = false`）：提供 `/play/<频道key>[/<源key>]` 符号播放地址，默认导出短地址（运营商地址/账号参数由引擎注入、不再出现在列表）。旧地址与 `legacy` 原始地址导出始终保留：把 `export_style` 设为 `"legacy"` 即可显式启用匿名 legacy（也可由管理员 token 预览 `?style=legacy`）。控制台「对外接口」可按入口独立开关 6 种导出。
+- 公开媒体数据面资源约束：`[network] stream_idle_timeout_secs`（默认 30 秒，0 关闭）、`stream_slow_min_kbps`（默认 32 kbit/s，0 关闭）、`stream_slow_grace_secs`（默认 15 秒）；只按无进展/滑动窗口平均吞吐断开慢或死客户端，合法直播长连接不会因总时长被误杀。
 
 回看 / 时移、常见问题、接口一览、架构与鉴权细节见 [使用参考](tasks/docs/使用参考.md)。
 
