@@ -102,7 +102,6 @@ impl StreamGuard {
     pub fn observe(&mut self, bytes: u64, now: Instant) -> Result<(), StopReason> {
         if bytes > 0 {
             self.last_progress = now;
-            self.window_bytes = self.window_bytes.saturating_add(bytes);
             self.total_bytes = self.total_bytes.saturating_add(bytes);
         }
         if !self.cfg.idle_timeout.is_zero() {
@@ -121,11 +120,14 @@ impl StreamGuard {
                     self.window_start = enforce_from;
                     self.window_bytes = 0;
                 }
-                if now.saturating_duration_since(self.window_start) >= self.cfg.window {
-                    let elapsed_ms = now
-                        .saturating_duration_since(self.window_start)
-                        .as_millis()
-                        .max(1) as u128;
+                // A tick that straddles the grace boundary (or the first tick
+                // arrives more than one window late) must still credit the
+                // bytes it brings to the new window — otherwise the verdict
+                // would be computed from zero bytes and kill a healthy stream.
+                self.window_bytes = self.window_bytes.saturating_add(bytes);
+                let elapsed = now.saturating_duration_since(self.window_start);
+                if elapsed >= self.cfg.window {
+                    let elapsed_ms = elapsed.as_millis().max(1) as u128;
                     // bits / ms == kbit/s
                     let kbps = ((self.window_bytes as u128) * 8 / elapsed_ms) as u64;
                     self.window_start = now;
@@ -187,6 +189,20 @@ mod tests {
         assert!(guard.observe(1, start + Duration::from_secs(10)).is_ok());
         // After grace, a 5s window with only 100 bytes (~0.16 kbit/s) fails.
         assert!(guard.observe(100, start + Duration::from_secs(16)).is_err());
+    }
+
+    #[test]
+    fn first_sparse_tick_after_grace_is_not_zero_throughput() {
+        let start = Instant::now();
+        let mut guard = StreamGuard::new(cfg(60, 64, 10, 5), start);
+        // Pre-grace traffic.
+        assert!(guard.observe(1, start + Duration::from_secs(5)).is_ok());
+        // First call after grace arrives past grace+window (e.g. a 5s poll
+        // tick lands late). With 1 MB over the 6s span the average is well
+        // above 64 kbit/s; the reset must not discard these bytes and report 0.
+        assert!(guard
+            .observe(1_000_000, start + Duration::from_secs(16))
+            .is_ok());
     }
 
     #[test]

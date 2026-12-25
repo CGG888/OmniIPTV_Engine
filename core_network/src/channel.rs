@@ -2150,6 +2150,12 @@ struct Subscriber {
     direct: bool,
     /// Dup'd client TCP fd, used by the rx thread only while `direct`.
     direct_fd: Option<OwnedFd>,
+    /// Bytes accepted by the client's TCP socket on the direct path, shared
+    /// with the connection's stream guard. The splice loop sees no pipe data
+    /// while this subscriber is sole viewer, so without this counter the guard
+    /// would treat a healthy direct stream as zero-throughput and cut it after
+    /// the grace+window period. Ticks swap it to zero; `None` in tests/pipe.
+    direct_progress: Option<Arc<AtomicU64>>,
     /// Latched after the client's HTTP response headers are on the wire; the
     /// rx thread must not send before that or TS bytes would precede the 200.
     direct_ready: bool,
@@ -2350,6 +2356,11 @@ impl Subscriber {
             // outcome: a `Short(sent)` frame put `sent` bytes on the wire and the
             // caller resumes the rest, so those bytes belong in the ledger too.
             self.bytes_sent = self.bytes_sent.saturating_add(sent as u64);
+            if sent > 0 {
+                if let Some(progress) = &self.direct_progress {
+                    progress.fetch_add(sent as u64, Ordering::Relaxed);
+                }
+            }
             if err.is_none() {
                 self.last_success = now;
                 self.frames_sent = self.frames_sent.saturating_add(1);
@@ -3304,7 +3315,7 @@ impl ChannelRegistry {
         key: &ChannelKey,
         peer: SocketAddr,
     ) -> io::Result<Subscription> {
-        self.subscribe_impl(key, peer, None, None)
+        self.subscribe_impl(key, peer, None, None, None)
     }
 
     /// Like [`subscribe`], but the caller hands over a duplicated copy of its
@@ -3312,14 +3323,16 @@ impl ChannelRegistry {
     /// thread (single-viewer fast path). The fd is closed when the subscriber
     /// attaches to a busy channel, on failure, or when the channel drops.
     /// Call [`Subscription::mark_direct_ready`] once the HTTP response headers
-    /// are on the wire to arm the direct path.
+    /// are on the wire to arm the direct path. `direct_progress` lets the
+    /// caller's stream guard observe bytes accepted by that direct socket.
     pub fn subscribe_direct(
         self: &Arc<Self>,
         key: &ChannelKey,
         peer: SocketAddr,
         direct_fd: OwnedFd,
+        direct_progress: Option<Arc<AtomicU64>>,
     ) -> io::Result<Subscription> {
-        self.subscribe_impl(key, peer, Some(direct_fd), None)
+        self.subscribe_impl(key, peer, Some(direct_fd), None, direct_progress)
     }
 
     /// Subscribe **before** an FCC burst plays, joining the group early so the
@@ -3333,12 +3346,14 @@ impl ChannelRegistry {
         peer: SocketAddr,
         direct_fd: Option<OwnedFd>,
         live_jump: bool,
+        direct_progress: Option<Arc<AtomicU64>>,
     ) -> io::Result<Subscription> {
         self.subscribe_impl(
             key,
             peer,
             direct_fd,
             Some(Handover::with_policy(live_jump, true)),
+            direct_progress,
         )
     }
 
@@ -3348,6 +3363,7 @@ impl ChannelRegistry {
         peer: SocketAddr,
         offered_direct_fd: Option<OwnedFd>,
         hold: Option<Arc<Handover>>,
+        direct_progress: Option<Arc<AtomicU64>>,
     ) -> io::Result<Subscription> {
         // Admission control: refuse new subscriptions when at capacity so a
         // player scanning many channels cannot exhaust the process fd limit
@@ -3523,6 +3539,7 @@ impl ChannelRegistry {
                 attached_at: std::time::Instant::now(),
                 direct,
                 direct_fd,
+                direct_progress,
                 direct_ready: false,
                 hold: hold.clone(),
                 hold_queue: VecDeque::new(),
@@ -7389,6 +7406,7 @@ mod tests {
             dead: false,
             direct: direct_fd.is_some(),
             direct_fd,
+            direct_progress: None,
             direct_ready: true,
             hold: None,
             peer: "127.0.0.1:1".parse().unwrap(),
@@ -7697,5 +7715,24 @@ mod tests {
             got, expected,
             "the byte stream must arrive verbatim and in order"
         );
+    }
+
+    #[test]
+    fn direct_write_reports_progress_for_the_stream_guard() {
+        use std::sync::atomic::Ordering;
+
+        let (writer, reader) = small_socketpair(65536);
+        let reader_fd = reader.as_raw_fd();
+        let progress = Arc::new(AtomicU64::new(0));
+        let mut sub = test_subscriber(Some(writer));
+        sub.direct_progress = Some(progress.clone());
+        let frame = vec![0x47u8; 1316];
+        let outcome = sub.write_frame(&frame, Instant::now(), Duration::from_secs(30));
+        assert!(matches!(outcome, WriteOutcome::Written));
+        assert_eq!(progress.load(Ordering::Relaxed), frame.len() as u64);
+        // The bytes really reached the client socket.
+        let mut got = Vec::new();
+        read_available(reader_fd, &mut got);
+        assert_eq!(got.len(), frame.len());
     }
 }

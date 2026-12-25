@@ -19,11 +19,12 @@
 //! axum therefore never listens on the public port; the front server does.
 //! One public port, one process - the same shape as rtp2httpd/udpxy.
 
+use omni_compat::AtomicU64;
 use std::io::{self, Read, Write};
 use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4, TcpListener, TcpStream};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::ptr;
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
@@ -967,15 +968,27 @@ fn handle_rtp_subscribe(
     } else {
         None
     };
+    // Sole-viewer direct streaming bypasses the pipe, so the splice loop's
+    // stream guard cannot see its bytes; the rx thread reports bytes accepted
+    // by the client's socket through this counter instead.
+    let direct_progress = Arc::new(AtomicU64::new(0));
     // With `?fcc=` the join happens **before** the burst plays: the handover
     // rendezvous needs the multicast's live sequence numbers while the burst is
     // still catching up, and the subscriber is created in "hold" mode so not one
     // multicast frame reaches the client before the burst has caught up with it.
     let subscription = if fcc_session.is_some() {
-        registry.subscribe_direct_hold(&key, peer_addr, duped, handover_mode == HandoverMode::Live)
+        registry.subscribe_direct_hold(
+            &key,
+            peer_addr,
+            duped,
+            handover_mode == HandoverMode::Live,
+            Some(direct_progress.clone()),
+        )
     } else {
         match duped {
-            Some(fd) => registry.subscribe_direct(&key, peer_addr, fd),
+            Some(fd) => {
+                registry.subscribe_direct(&key, peer_addr, fd, Some(direct_progress.clone()))
+            }
             None => registry.subscribe(&key, peer_addr),
         }
     };
@@ -1147,6 +1160,7 @@ fn handle_rtp_subscribe(
         subscription.rx_pipe_r.as_raw_fd(),
         client.as_raw_fd(),
         stream_guard,
+        direct_progress,
         &format!("{}:{}", multicast_ip, port),
     );
 
@@ -2481,6 +2495,7 @@ fn splice_pipe_to_tcp(
     pipe_r: libc::c_int,
     tcp_fd: libc::c_int,
     guard_cfg: StreamGuardCfg,
+    direct_progress: Arc<AtomicU64>,
     label: &str,
 ) -> io::Result<()> {
     // Read timeout used purely as a keep-alive tick: while the channel is
@@ -2488,6 +2503,9 @@ fn splice_pipe_to_tcp(
     // closed (teardown) poll reports POLLHUP which we handle below.
     let tick_ms: libc::c_int = 5000;
     let mut guard = StreamGuard::new(guard_cfg, Instant::now());
+    // Bytes delivered directly to the socket before the loop started belong to
+    // pre-guard time; do not let them bias the first window.
+    let _ = direct_progress.swap(0, Ordering::Relaxed);
     loop {
         let mut fds = [
             libc::pollfd {
@@ -2509,14 +2527,18 @@ fn splice_pipe_to_tcp(
             }
             return Ok(());
         }
-        if r == 0 {
-            // Idle keep-alive tick; enforce the no-progress guard here too so
-            // a stalled client or dead channel is closed on a fixed deadline.
-            if let Err(reason) = guard.observe(0, Instant::now()) {
+        // Direct-path progress (sole viewer) never touches the pipe; collect
+        // it on every wake-up and on the keep-alive tick. `observe(0)` still
+        // runs on a timeout so a dead/silent stream hits the idle deadline.
+        let direct = direct_progress.swap(0, Ordering::Relaxed);
+        if direct > 0 || r == 0 {
+            if let Err(reason) = guard.observe(direct, Instant::now()) {
                 warn!("stream guard closing {}: {}", label, reason);
                 return Ok(());
             }
-            continue;
+            if r == 0 {
+                continue;
+            }
         }
         if fds[1].revents & libc::POLLERR != 0 {
             return Ok(()); // socket error
