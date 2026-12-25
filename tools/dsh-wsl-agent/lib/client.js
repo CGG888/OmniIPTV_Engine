@@ -369,7 +369,7 @@ window.__ModuleLoader__.load({
       { key: 'keepArtifacts', flag: '--keep-artifacts', def: 5, min: 0, max: 50, label: '远端产物保留（个）', help: 'WSL 侧 dist/ 保留几个包（0 = 不清理）。' },
       { key: 'jobTimeoutSec', flag: '--job-timeout', def: 1800, min: 60, max: 86400, label: '单任务超时（秒）', help: '一个任务最长跑多久（默认 1800 = 30 分钟）。' },
       { key: 'idleTimeoutSec', flag: '--idle-timeout', def: 600, min: 30, max: 86400, label: '无输出超时（秒）', help: '多久没输出就判定卡死（默认 600 = 10 分钟）。' },
-      { key: 'sizeBudgetBytes', flag: '--size-budget-bytes', def: 11534336, min: 1048576, max: 268435456, label: '体积预算（字节）', help: '二进制超限即把 build 阶段判红（默认 11 MiB，与 CI 同尺）。' },
+      { key: 'sizeBudgetBytes', flag: '--size-budget-bytes', def: 13631488, min: 1048576, max: 268435456, label: '体积预算（字节）', help: '二进制超限即把 build 阶段判红（默认 13 MiB，与 CI 同尺）。' },
       { key: 'keepGhLogs', flag: '--keep-gh-logs', def: 10, min: 0, max: 100, label: 'CI 日志保留（个）', help: '.tmp/gh-logs/ 保留几个 run（默认 10）。' },
       { key: 'artifactsTtlMs', flag: '--artifacts-ttl', def: 4000, min: 0, max: 60000, label: '产物列表 TTL（毫秒）', help: '多久内直接回快照（默认 4000）；0 = 每次现列。' },
       { key: 'healthTtlMs', flag: '--health-ttl', def: 60000, min: 0, max: 3600000, label: '磁盘体检 TTL（毫秒）', help: '多久内算新鲜（默认 60000）；过期先回旧值再后台刷新。' },

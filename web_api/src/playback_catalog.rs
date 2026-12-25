@@ -10,8 +10,9 @@
 
 use std::collections::{HashMap, HashSet};
 use std::net::Ipv4Addr;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::Ordering;
 use std::sync::{Arc, RwLock};
+use omni_compat::AtomicU64;
 
 use omni_core_logic::channel_manager::{Channel, ChannelSource};
 use omni_core_logic::settings::Settings;

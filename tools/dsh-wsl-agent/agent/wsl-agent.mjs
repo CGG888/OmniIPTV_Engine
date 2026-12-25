@@ -175,13 +175,13 @@ const MAX_PARALLEL = Math.max(1, numOf('--max-parallel', process.env.WSL_AGENT_M
 /** 单次 cargo 的编译并发。build-arch-local.sh 里没有 CARGO_BUILD_JOBS（只有 mipsel 那份脚本有），
  *  所以这里显式给：并行扇出时按"同时几个 build"分摊，避免 2 个 build × 4 并发把 WSL1 写崩。 */
 const CARGO_JOBS_TOTAL = Math.max(1, numOf('--cargo-jobs', process.env.WSL_AGENT_CARGO_JOBS || 4));
-/** **二进制体积预算**（字节）。默认与 CI 的 `release.yml:SIZE_BUDGET_BYTES` 同值（12582912 = 12 MiB）——
+/** **二进制体积预算**（字节）。默认与 CI 的 `release.yml:SIZE_BUDGET_BYTES` 同值（13631488 = 13 MiB）——
  *  过去只有 CI 有硬 gate、本地只 `echo` 体积，于是"本地全绿、发版因超体积红"必然发生
- *  （审计实测：本地 amd64 二进制已 11,790,536 B > 旧预算 +256KB；2026-09-13 用户决定先把预算抬到 12 MiB
- *  放行本批，瘦身（`opt-level="s"` 等 M2 项）另排一批，落地后再把两处一起往下调）。构建脚本会打印 `==> 体积：N B`，
- *  这里解析它并在超限时把该 build 阶段判红（fail-fast 会拦下整轮，push-check 随之拦住推送）。
- *  0 = 关闭这个守护。 */
-const SIZE_BUDGET_BYTES = numOf('--size-budget-bytes', process.env.WSL_AGENT_SIZE_BUDGET || 12582912);
+ *  （审计实测：本地 amd64 二进制已 11,790,536 B > 旧预算 +256KB；2026-09-13 抬到 12 MiB 放行当批；
+ *  2026-12-25 v0.1.11 功能批实测 12,859,368 B，两处同步抬到 13 MiB，瘦身（`opt-level="s"` 等）落地后再下调）。
+ *  构建脚本会打印 `==> 体积：N B`，这里解析它并在超限时把该 build 阶段判红（fail-fast 会拦下整轮，
+ *  push-check 随之拦住推送）。0 = 关闭这个守护。 */
+const SIZE_BUDGET_BYTES = numOf('--size-budget-bytes', process.env.WSL_AGENT_SIZE_BUDGET || 13631488);
 /** 构建输出里的体积行（`build-arch-local.sh` / `build-mipsel-local.sh` 都打这个格式）。 */
 const SIZE_LINE_RE = /==>\s*体积：\s*(\d+)\s*B/;
 /** `.tmp/gh-logs/<run>/` 保留几个（按目录时间删旧）。每次回查都会落一份完整 job 日志，

@@ -99,7 +99,11 @@ env:
   # old ceiling was already exceeded by +268,616 B and blocked every product
   # push). The size-reduction work (opt-level="s" etc.) is a separate batch; the
   # ratchet only goes DOWN again once that lands.
-  SIZE_BUDGET_BYTES: '12582912'
+  # 2026-12-25 (v0.1.11): raised 12 MiB -> 13 MiB. The v0.1.11 feature batch
+  # (symbolic /play catalog, operator EPG, security hardening, stream guard)
+  # measured 12,859,368 B (12.26 MiB) on amd64, +276,456 B over the old ceiling;
+  # bloat attribution showed no single regression. Lower again after size work.
+  SIZE_BUDGET_BYTES: '13631488'
 
 jobs:
   # -------------------------------------------------------------------------

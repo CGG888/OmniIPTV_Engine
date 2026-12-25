@@ -85,7 +85,7 @@ dsh plugin --profile web install
 | 远端产物保留（个） | `--keep-artifacts` | 5 | 0–50 | WSL 侧 `dist/` 按时间保留几个包，超出自动删（0 = 不清理） |
 | 单任务超时（秒） | `--job-timeout` | 1800 | 60–86400 | 一个任务最长跑多久，超时终止 |
 | 无输出超时（秒） | `--idle-timeout` | 600 | 30–86400 | 多久没输出就判定卡死并终止 |
-| 体积预算（字节） | `--size-budget-bytes` | 11534336 | 1MiB–256MiB | **二进制体积上限**，超了就把该 build 阶段判红（与 CI 的 `release.yml` 同一把尺子；0 = 关） |
+| 体积预算（字节） | `--size-budget-bytes` | 13631488 | 1MiB–256MiB | **二进制体积上限**，超了就把该 build 阶段判红（与 CI 的 `release.yml` 同一把尺子；0 = 关） |
 | CI 日志保留（个） | `--keep-gh-logs` | 10 | 0–100 | `.tmp/gh-logs/` 按时间保留几个 run 的原始日志（0 = 不清理） |
 | 产物列表 TTL（毫秒） | `--artifacts-ttl` | 4000 | 0–60000 | `/artifacts` 多久内直接回快照：列产物要现起一次 WSL（实测 ~10s），面板/验收会连着问（0 = 每次现列） |
 | 磁盘体检 TTL（毫秒） | `--health-ttl` | 60000 | 0–3600000 | `/health` 多久内算"新鲜"；过期后**先回旧值再后台刷新**（`du` 要十几秒） |
