@@ -5868,3 +5868,71 @@ reqwest 默认读取 `HTTP_PROXY`/`HTTPS_PROXY`/`ALL_PROXY`/`NO_PROXY`，路由�
 - [x] 1. [fix] MAC 格式校验 + 占位符保护 + 单测
 - [x] 2. [verify] 两地部署 + 验证：湖南 mipsel `3b13a35d…7735`（capture 210 频道）、广东 amd64 `90a618f4…f2c2`（capture 180 频道）；PATCH 非法 MAC `13145200` 与脱敏占位符 `••••••••` 后复测仍成功 → 保护生效
 - [x] 3. [docs/commit] 文档与提交
+
+# [2026-12-26] [feat]：频道质量信息探测（多轮迭代 · 第 1 轮 = 原生 SPS 解析）
+
+## 背景与实测结论
+
+引擎当前**没有**任何分辨率探测能力：尾标只来自门户属性（`portal_quality`）或 M3U 的 `tag=` 属性；
+`core_network` 只在拼接时保留 AUD/VPS/SPS/PPS 前缀，**不解析宽高**；路由器无 ffmpeg/ffprobe（overlay 仅剩 49.9 MB）。
+
+实测（湖南 12.12.12.254，引擎 `/rtp` 代理抓流）：
+
+| 事实 | 数据 |
+|---|---|
+| 首包时间（FCC 快速起播） | 86~89 ms |
+| **H.264 SPS 首次出现偏移** | **754 KB**（≈0.69 s @1.09 MB/s），非首包 |
+| **HEVC SPS 首次出现偏移** | **702 KB**（≈0.23 s @3.02 MB/s），非首包 |
+| SPS 之后间隔 | 0.03 ~ 1.0 s（不规则，随 GOP） |
+| 码率 SD / HD / UHD | 0.32 / 1.09 / 3.02 MB/s |
+| 并发开销 | RSS 26.6 MB 持平；load 0.20 → 0.55（4 核，1/4/8 路） |
+| ffprobe 解析出宽高所需 | ≈1 MB |
+
+**结论**：普通 IGMP join 从 GOP 中间接入，首包只有 non-IDR slice，**必须等到首个 IDR 才拿到 SPS**；
+带 `?fcc=` 时引擎前置服务先 join 再等 burst（`splice_server.rs:1001`），burst 从 IDR 起，**SPS 在首包**。
+因此"首包即可"只在 FCC 路径成立；非 FCC 需 0.2~1.0 s 等待窗口 —— 这正是"首包等待时长"参数的意义。
+
+## 流程合理性判断（针对用户提议）
+
+| 提议 | 判断 | 理由 |
+|---|---|---|
+| 频道列表为每个频道分别提供单播/组播输入框 | ✅ 合理 | 当前 `sources` 是无类型的 URL 数组，探测与回看匹配都无法区分源类型；拆成两组后探测可按类型选路径（组播 join / 单播 HTTP），回看可只挂单播 |
+| 抓取/导入完成后弹窗询问是否收集质量信息 | ✅ 合理 | 探测要真实拉流（UHD 24 Mbps/路），必须显式确认；配合引擎级开关做兜底 |
+| 导出时按画质/帧率加尾标 | ✅ 合理且**几乎零成本** | `url_with_tag()` 已支持 `src.tag`，只需探测结果写入 `extra.tag` |
+| 回看标签优先按相同画质与帧率匹配 | ⚠️ 需限定范围 | 现有 `channel_catchup` 取"最高画质单播"（`source_quality_rank`）；改为"同画质同帧率优先"会影响回看可用性，需保留兜底顺序：同画质同帧率 > 同画质 > 最高画质 > 任意单播 |
+
+## 分阶段改造范围
+
+- **第 1 轮（本轮）**：`core_network` 原生 SPS 解析（H.264 + HEVC）→ 质量探测服务（组播 RTP / 单播 HTTP-HLS）→ 可调参数（开关 / 等待时长 / 并发）→ API 落库 `extra.quality/fps/width/height/codec`，`extra.tag` 仅在缺失时补写。
+- **第 2 轮**：频道列表单播/组播分框（模型 + API + 控制台），源类型字段落库。
+- **第 3 轮**：抓取/导入完成后的"是否收集质量信息"弹窗 + 批量探测任务与进度。
+- **第 4 轮**：回看标签按"同画质同帧率优先"匹配（保留兜底顺序）。
+
+## 本轮任务清单
+
+- [x] 1. [sps] 新增 `core_network/src/sps.rs`：H.264 / HEVC SPS 解析 → codec / width / height / fps；纯函数 + 真实码流样本单测。
+- [x] 2. [probe] 新增 `core_network/src/quality_probe.rs`：TS 解复用（PAT/PMT → 视频 PID）→ PES → Annex-B → SPS；组播走 IGMP（可选 FCC），单播走 HTTP（HLS 首片 / 直连 TS）；**找到 SPS 立即返回**，超时由参数控制。
+- [x] 3. [settings] `NetworkSettings` 新增 `quality_probe_enabled` / `quality_probe_timeout_ms` / `quality_probe_concurrency` + 配置白名单 + 单测。
+- [x] 4. [api] `POST /api/channels/:id/quality-probe`（单频道全部源）与 `POST /api/channels/quality-probe`（批量，受并发参数限制）；结果写入源 `extra`，`tag` 仅在缺失时补写。
+- [x] 5. [verify] WSL `cargo fmt` + `cargo test --workspace`；mipsel + amd64 构建；**湖南常德 + 广东东莞两地实机部署与验证**。
+- [ ] 6. [docs/commit] 同步开发参考/更新日志/台账，英文 commit。
+
+## 本轮验收标准
+
+1. 单元测试覆盖：H.264 SPS（真实湖南样本 → 1920x1080）、HEVC SPS（真实样本 → 3840x2160）、畸形/截断 SPS 返回 None、超时返回 None。
+2. 探测在 FCC 路径下首包即可返回；非 FCC 路径在 `quality_probe_timeout_ms` 内返回；超时返回明确原因，不写脏数据。
+3. 开关关闭时 API 直接返回"未启用"，不发起任何拉流。
+4. 落库字段：`extra.quality` ∈ {UHD,HD,SD}、`extra.fps`、`extra.width`、`extra.height`、`extra.codec`；已有 `extra.tag` 不被覆盖。
+5. 并发受 `quality_probe_concurrency` 限制；单路探测不建立持久订阅，探测结束即释放 socket 与 IGMP 成员关系。
+6. 两地实机：湖南（mipsel）与广东（amd64）各跑一次单频道 + 批量探测，结果与 ffprobe 抽样一致；引擎 RSS 与 load 无异常增长。
+
+
+## Review（2026-12-26 23:45）
+
+- 实现：`core_network/src/sps.rs`（H.264/HEVC SPS → codec/宽高/fps，真实湖南样本单测）、`core_network/src/quality_probe.rs`（TS 解复用 PAT/PMT → 视频 PID → PES → Annex-B → SPS；组播 IGMP join；PTS 差值兜底帧率）、`web_api/src/quality_probe.rs`（单播 HLS 多层播放列表跟随、尾标剥离、单播网卡绑定、落库 `extra.quality/fps/width/height/codec`，`tag` 仅在缺失时补写）。
+- 参数：`[network] quality_probe_enabled`（默认 false）/ `quality_probe_timeout_ms`（默认 2000）/ `quality_probe_concurrency`（默认 2），已进配置白名单与结构化表单。
+- 端点：`POST /api/channels/:id/quality-probe`、`POST /api/channels/quality-probe?only_missing=1`。
+- WSL `cargo fmt --check` 通过；`cargo test --workspace` 全绿（新增 sps 6 项 + quality_probe 5 项 + web_api 4 项）。
+- 实机（湖南 mipsel `baf4f47c…`）：默认关闭返回明确提示；开启后频道 1 的 5 个源中 4 个探测成功（1920x1080 h264 25fps，最快 104 ms / 7.9 KB），1 个为上游二层播放列表 404；批量探测 RSS 23~35 MB、load 1.0~1.4（4 核）。
+- 实机（广东 amd64 `0ab1a203…`）：默认关闭验证通过；开启后频道 1 组播源 303 ms / 217 KB → 1920x1080 h264 25fps；RTSP 源按设计返回「不支持的源类型」。
+- 已知边界：RTSP 源未支持（第 1 轮范围外）；HEVC 帧率取 PTS 差值而非 SPS VUI。
