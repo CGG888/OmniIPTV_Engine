@@ -244,6 +244,28 @@ fn quality_label(outcome: &ProbeOutcome) -> Option<&'static str> {
     outcome.info.as_ref().map(|i| i.quality().label())
 }
 
+/// Does this source already carry a quality label?
+///
+/// The capture/import path writes `extra.tag` (`组播-HD` …) from the portal's
+/// own class, so such a source is already answered and must not be probed
+/// again — a probe pulls real traffic. `extra.quality` means an earlier probe
+/// already measured it. Only unlabelled sources (third-party / supplement /
+/// hand-imported lists) are probed by default; `?all=1` forces a re-measure.
+fn already_labelled(item: &Value) -> bool {
+    let extra = item.get("extra");
+    let present = |key: &str| {
+        extra
+            .and_then(|e| e.get(key))
+            .map(|v| match v {
+                Value::String(s) => !s.trim().is_empty(),
+                Value::Null => false,
+                _ => true,
+            })
+            .unwrap_or(false)
+    };
+    present("tag") || present("quality")
+}
+
 /// Write the probe result onto one source item. An existing `extra.tag` is
 /// never overwritten: a portal-captured tag is more authoritative than a probe.
 fn apply_outcome(item: &mut Value, outcome: &ProbeOutcome) -> Option<Value> {
@@ -293,6 +315,7 @@ async fn probe_channel_sources(
     number: i64,
     sources_json: &str,
     cfg: &ProbeCfg,
+    all: bool,
 ) -> Result<(Vec<Value>, Vec<Value>), String> {
     let mut sources: Vec<Value> = serde_json::from_str(sources_json).unwrap_or_default();
     let mut results = Vec::new();
@@ -300,6 +323,16 @@ async fn probe_channel_sources(
         let Some(url) = item.get("url").and_then(|v| v.as_str()).map(str::to_string) else {
             continue;
         };
+        if !all && already_labelled(item) {
+            results.push(json!({
+                "index": idx,
+                "url": url,
+                "ok": false,
+                "skipped": true,
+                "reason": "已有画质标签（抓取/导入），未探测；?all=1 可强制重测",
+            }));
+            continue;
+        }
         let outcome = probe_source(&url, cfg).await;
         let entry = match outcome {
             Ok(o) => {
@@ -337,10 +370,14 @@ async fn persist_sources(
     Ok(())
 }
 
-/// POST /api/channels/:id/quality-probe - probe every source of one channel.
+/// POST /api/channels/:id/quality-probe - probe one channel's sources.
+///
+/// Only sources without a quality label are probed (third-party / supplement /
+/// hand-imported lists); `?all=1` re-measures every source.
 pub async fn probe_channel_handler(
     State(state): State<Arc<AppState>>,
     Path(channel_id): Path<i64>,
+    Query(params): Query<std::collections::HashMap<String, String>>,
 ) -> impl IntoResponse {
     let cfg = ProbeCfg::from_settings(&state.settings);
     if !cfg.enabled {
@@ -366,8 +403,12 @@ pub async fn probe_channel_handler(
         .into_response();
     };
 
+    let all = matches!(
+        params.get("all").map(|v| v.trim()),
+        Some("1") | Some("true") | Some("yes")
+    );
     let (sources, results) =
-        match probe_channel_sources(&state, channel_id, &sources_json, &cfg).await {
+        match probe_channel_sources(&state, channel_id, &sources_json, &cfg, all).await {
             Ok(v) => v,
             Err(e) => return ApiResponse::<Value>::error(e).into_response(),
         };
@@ -385,8 +426,12 @@ pub async fn probe_channel_handler(
 }
 
 /// POST /api/channels/quality-probe - probe every channel, bounded by
-/// `quality_probe_concurrency`. `?only_missing=1` skips sources that already
-/// carry a probed quality.
+/// `quality_probe_concurrency`.
+///
+/// Sources that already carry a quality label (capture/import `extra.tag`, or
+/// an earlier probe's `extra.quality`) are skipped and reported with
+/// `"skipped": true`; `?all=1` re-measures everything. `?only_missing=1` is
+/// still accepted and is now the default behaviour.
 pub async fn probe_all_handler(
     State(state): State<Arc<AppState>>,
     Query(params): Query<std::collections::HashMap<String, String>>,
@@ -399,8 +444,8 @@ pub async fn probe_all_handler(
         )
         .into_response();
     }
-    let only_missing = matches!(
-        params.get("only_missing").map(|v| v.trim()),
+    let all = matches!(
+        params.get("all").map(|v| v.trim()),
         Some("1") | Some("true") | Some("yes")
     );
 
@@ -429,7 +474,12 @@ pub async fn probe_all_handler(
                 let Some(url) = item.get("url").and_then(|v| v.as_str()).map(str::to_string) else {
                     continue;
                 };
-                if only_missing && item.get("extra").and_then(|e| e.get("quality")).is_some() {
+                if !all && already_labelled(item) {
+                    results.push(json!({
+                        "index": idx, "url": url,
+                        "ok": false, "skipped": true,
+                        "reason": "已有画质标签（抓取/导入），未探测；?all=1 可强制重测",
+                    }));
                     continue;
                 }
                 match probe_source(&url, &cfg).await {
@@ -460,9 +510,12 @@ pub async fn probe_all_handler(
     let mut channels = Vec::new();
     let mut probed = 0usize;
     let mut ok = 0usize;
+    let mut skipped = 0usize;
     for h in handles {
         if let Ok((number, name, results, err)) = h.await {
-            probed += results.len();
+            let is_skipped = |r: &Value| r["skipped"] == json!(true);
+            probed += results.iter().filter(|r| !is_skipped(r)).count();
+            skipped += results.iter().filter(|r| is_skipped(r)).count();
             ok += results.iter().filter(|r| r["ok"] == json!(true)).count();
             channels.push(json!({
                 "channel": number, "name": name,
@@ -476,6 +529,7 @@ pub async fn probe_all_handler(
         "probed": probed,
         "ok": ok,
         "failed": probed - ok,
+        "skipped": skipped,
         "channels": channels,
     }))
     .into_response()
@@ -559,6 +613,23 @@ mod tests {
         });
         apply_outcome(&mut tagged, &outcome);
         assert_eq!(tagged["extra"]["tag"], json!("组播-HD-50fps"));
+    }
+
+    #[test]
+    fn skips_sources_that_already_carry_a_label() {
+        assert!(!already_labelled(
+            &json!({"url": "rtp://239.76.253.151:9000"})
+        ));
+        assert!(!already_labelled(&json!({"url": "rtp://x", "extra": {}})));
+        assert!(!already_labelled(
+            &json!({"url": "rtp://x", "extra": {"tag": "  "}})
+        ));
+        assert!(already_labelled(
+            &json!({"url": "rtp://x", "extra": {"tag": "组播-HD"}})
+        ));
+        assert!(already_labelled(
+            &json!({"url": "rtp://x", "extra": {"quality": "HD"}})
+        ));
     }
 
     #[test]

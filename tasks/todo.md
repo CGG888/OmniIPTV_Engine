@@ -5944,3 +5944,14 @@ reqwest 默认读取 `HTTP_PROXY`/`HTTPS_PROXY`/`ALL_PROXY`/`NO_PROXY`，路由�
 - **追加改动（用户指示）**：质量尾标只保留 `<模式>-<画质>`（`组播-UHD` / `单播-UHD`），去掉帧率 → `web_api/src/quality_probe.rs::apply_outcome` 不再拼 fps，`extra.fps` 仍写库但不进尾标；新增单测 `tail_ignores_an_unreliable_pts_frame_rate`，原断言改 `组播-HD`。WSL `cargo fmt --all -- --check` 通过；`cargo test -p omni_web_api quality_probe` **5 passed**；`cargo test --workspace --no-fail-fast` **428 passed / 0 failed**（core_logic 59 / core_network 124 / qos_engine 10 / web_api 234 / 主程序 1）。
 - 复核新发现（未修，待用户决策）：SPS 误解析脏数据 4 例已落库（12×8 / 1×5 / 32×416 / 112×16）；PTS 兜底帧率失真（HEVC 16.67/5/8.33 fps）；组播超时源带宽成本（单源 2000 ms 收 9.5 MB ≈ 38 Mbps）；`tag` 只补不覆盖致尾标与实测矛盾；数值 `extra`（width/height/fps）运行期不可见且会被 `PATCH /api/channels/:id[/meta]` 丢弃（第 4 轮前置）。
 - 未完成项 3（推送）仍阻塞：本地门禁 agent 未运行（`.tmp/wsl-agent.lock` 缺失，pre-push fail-closed）+ 含代码提交需门禁/实体机验收与用户决策；**未 push、未用 `--no-verify`**。
+
+## Review（2026-12-27 00:50，定案：抓取结果优先 + 探测补缺）
+
+- 用户澄清：第三方源没有质量标签，仍要探测。`2477447`（只读抓取结果、删除探测链路）已由 `9da0bf7` 回退。
+- 定案：每源尾标统一 `<模式>-<画质>`（无帧率）。抓取/导入已带标签的源 → 直接用抓取结果（零流量）；
+  没有标签的源（第三方/补充清单/手工导入）→ SPS 探测补缺。`?all=1` 强制全量重测。
+- 代码：`web_api/src/quality_probe.rs` 新增 `already_labelled()`，单频道/批量端点默认只补缺（`skipped: true`）、批量返回 `skipped` 计数、新增单测；
+  `iptv_interface.rs` 默认模板 `{mode}-{quality}` + 旧默认视为未设置 + 新增单测；`database.rs` 两处默认值。探测链路与 3 个参数保留。
+- 依据：广东门户（346 源）vs 实测 154 源一致 102（66.2%）/ 不一致 52（33.8%）；探测 574 源中 408 源无门户条目。
+- 验证：WSL `cargo fmt --all -- --check` 通过；`cargo test --workspace --no-fail-fast` **430 passed / 0 failed**（59/124/10/236/1）。
+- 遗留：两地重新出包部署、探测脏数据 4 例加闸门、组播字节上限、`?all=1` 是否覆盖门户标签、R7 重新定义、推送仍阻塞。

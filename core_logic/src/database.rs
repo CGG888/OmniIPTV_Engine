@@ -435,7 +435,7 @@ pub async fn run_migrations(pool: &Pool<Sqlite>) -> Result<(), sqlx::Error> {
             service_region TEXT NOT NULL DEFAULT '',
             portal_region TEXT NOT NULL DEFAULT 'gd',
             role TEXT NOT NULL DEFAULT 'official',
-            label_template TEXT NOT NULL DEFAULT '{mode}-{quality}-{fps}fps',
+            label_template TEXT NOT NULL DEFAULT '{mode}-{quality}',
             fps_hd INTEGER NOT NULL DEFAULT 50,
             fps_sd INTEGER NOT NULL DEFAULT 25,
             replace_sources INTEGER NOT NULL DEFAULT 1,
@@ -479,10 +479,7 @@ pub async fn run_migrations(pool: &Pool<Sqlite>) -> Result<(), sqlx::Error> {
         // other daemons (dnsmasq / Tailscale / VPN) and a broken one fails the
         // capture with an opaque "error sending request".
         ("dns_server", "TEXT NOT NULL DEFAULT ''"),
-        (
-            "label_template",
-            "TEXT NOT NULL DEFAULT '{mode}-{quality}-{fps}fps'",
-        ),
+        ("label_template", "TEXT NOT NULL DEFAULT '{mode}-{quality}'"),
         ("fps_hd", "INTEGER NOT NULL DEFAULT 50"),
         ("fps_sd", "INTEGER NOT NULL DEFAULT 25"),
         ("replace_sources", "INTEGER NOT NULL DEFAULT 1"),
