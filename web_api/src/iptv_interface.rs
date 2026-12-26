@@ -49,15 +49,10 @@ const SCHED_POLL_MS: u64 = 60_000;
 const DEFAULT_CATCHUP_DAYS: i64 = 7;
 /// Catch-up placeholder understood by the engine (`seek.rs`).
 const SEEK_TEMPLATE: &str = "${(b)yyyyMMddHHmmss}-${(e)yyyyMMddHHmmss}";
-/// Default quality label stamped on every captured source: the source's mode
-/// plus the quality class the portal announced for its channel, e.g.
-/// `组播-UHD` / `单播-HD`. The captured data carries no frame rate, so the
-/// default tail has none; `{fps}` (from the interface's `fps_hd` / `fps_sd`)
-/// and the legacy `{qname}` alias still expand for a custom template.
-const DEFAULT_LABEL_TEMPLATE: &str = "{mode}-{quality}";
-/// The default this engine shipped before 2026-12-27. It is treated as "unset"
-/// so a stored interface picks up the current default without a migration.
-const LEGACY_LABEL_TEMPLATE: &str = "{mode}-{quality}-{fps}fps";
+/// Default quality label stamped on every captured source. The placeholder
+/// `{mode}` expands to 组播/单播, `{quality}` to HD/UHD/SD, `{fps}` to the
+/// configured frame rate; the legacy `{qname}` alias expands to 高清/超高清/标清.
+const DEFAULT_LABEL_TEMPLATE: &str = "{mode}-{quality}-{fps}fps";
 
 // ============================================================================
 // Data model
@@ -1642,20 +1637,14 @@ fn quality_zh(q: Quality) -> &'static str {
     }
 }
 
-/// Render the per-source quality tag (e.g. `组播-UHD`). Placeholders:
+/// Render the per-source quality tag (e.g. `组播-HD-50fps`). Placeholders:
 /// `{mode}` 组播/单播, `{quality}` UHD/HD/SD, `{qname}` 超高清/高清/标清,
 /// `{fps}` the configured frame rate for that quality class.
-///
-/// An empty template — and the pre-2026-12-27 default `{mode}-{quality}-{fps}fps`
-/// — render the current default, so an interface stored before the frame rate
-/// was dropped keeps working without a data migration. Any other template is
-/// honoured verbatim.
 fn render_quality_tag(draft: &Draft, unicast: bool, quality: Quality) -> String {
-    let stored = draft.label_template.trim();
-    let tpl = if stored.is_empty() || stored == LEGACY_LABEL_TEMPLATE {
+    let tpl = if draft.label_template.trim().is_empty() {
         DEFAULT_LABEL_TEMPLATE
     } else {
-        stored
+        draft.label_template.trim()
     };
     let fps = if quality == Quality::Sd {
         draft.fps_sd
@@ -5005,20 +4994,19 @@ mod tests {
         assert_eq!(extinf_with_catchup.count(), 1);
     }
 
-    /// Every generated line carries a quality tag: `组播-HD` for the multicast
-    /// source of an HD channel, `单播-HD` for its unicast twin; 4K names
-    /// classify as UHD. The tail is mode + class only — the captured data has
-    /// no frame rate.
+    /// Every generated line carries a quality tag: `组播-HD-50fps` for the
+    /// multicast source of an HD channel, `单播-HD-50fps` for its unicast twin;
+    /// 4K names classify as UHD and SD as 25 fps.
     #[test]
     fn quality_tags_ride_on_every_generated_line() {
         let channels = parse_portal_channels(SAMPLE);
         let (m3u, rows) = build_playlist(&channels, &draft(), &HashMap::new());
-        // CCTV-1综合: multicast + unicast, both HD.
-        assert!(m3u.contains("tag=\"组播-HD\""), "{m3u}");
-        assert!(m3u.contains("tag=\"单播-HD\""), "{m3u}");
+        // CCTV-1综合: multicast + unicast, both HD/50.
+        assert!(m3u.contains("tag=\"组播-HD-50fps\""), "{m3u}");
+        assert!(m3u.contains("tag=\"单播-HD-50fps\""), "{m3u}");
         assert_eq!(rows[0]["quality"], "HD");
-        assert_eq!(rows[0]["source_tags"][0], "组播-HD");
-        assert_eq!(rows[0]["source_tags"][1], "单播-HD");
+        assert_eq!(rows[0]["source_tags"][0], "组播-HD-50fps");
+        assert_eq!(rows[0]["source_tags"][1], "单播-HD-50fps");
         // Two source rows: every source line is tagged.
         assert_eq!(m3u.matches(" tag=\"").count(), 3);
 
@@ -5041,19 +5029,6 @@ mod tests {
         sd.insert("IsHDChannel".into(), "0".into());
         let (m3u, _) = build_playlist(&[sd], &d, &HashMap::new());
         assert!(m3u.contains("tag=\"标清-30\""), "{m3u}");
-    }
-
-    /// An interface stored before the frame rate was dropped still carries the
-    /// legacy default template; it must render the current default tail.
-    #[test]
-    fn a_legacy_default_template_renders_the_current_default() {
-        let channels = parse_portal_channels(SAMPLE);
-        let mut d = draft();
-        d.label_template = LEGACY_LABEL_TEMPLATE.into();
-        let (m3u, rows) = build_playlist(&channels, &d, &HashMap::new());
-        assert!(m3u.contains("tag=\"组播-HD\""), "{m3u}");
-        assert!(!m3u.contains("fps\""), "{m3u}");
-        assert_eq!(rows[0]["source_tags"][0], "组播-HD");
     }
 
     #[test]
