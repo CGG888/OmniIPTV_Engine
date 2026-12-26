@@ -142,17 +142,40 @@ async fn fetch_one(state: &Arc<AppState>, number: i64, name: String, url: String
     let settings = state.epg_runtime_cfg().logo;
     let timeout = Duration::from_millis(settings.request_timeout_ms.max(1000));
     let max_bytes = settings.max_bytes.max(1024);
-    let client = match reqwest::Client::builder().timeout(timeout).build() {
-        Ok(c) => c,
-        Err(e) => return record_fail(state, number, &fail_key, &url, &e.to_string()).await,
+    // Icon hosts follow the environment proxy; when it is unusable the same
+    // request is retried without a proxy so a broken proxy never loses artwork.
+    let policy = super::fetch_http::FetchPolicy {
+        timeout,
+        connect_timeout: super::fetch_http::env_connect_timeout(),
+        retries: 0,
+        retry_backoff: Duration::from_millis(200),
+        proxy: super::fetch_http::env_proxy_mode(),
+        fallback_direct: true,
+        tls: super::fetch_http::env_tls_policy(),
+        ..super::fetch_http::FetchPolicy::default()
     };
+    let client = match super::fetch_http::build_client(&policy) {
+        Ok(c) => c,
+        Err(e) => return record_fail(state, number, &fail_key, &url, &e).await,
+    };
+    let direct_client =
+        super::fetch_http::build_client(&super::fetch_http::direct_fallback_policy(&policy)).ok();
+    let mut used_direct = false;
 
     let mut last_err = String::from("unknown error");
     for attempt in 0..=(settings.retry_times.max(1)) {
-        match client.get(&url).send().await {
+        let active = if used_direct {
+            direct_client.as_ref().unwrap_or(&client)
+        } else {
+            &client
+        };
+        match active.get(&url).send().await {
             Ok(resp) => {
                 if !resp.status().is_success() {
                     last_err = format!("HTTP {}", resp.status());
+                    if !used_direct && super::fetch_http::is_proxy_auth_status(resp.status()) {
+                        used_direct = true;
+                    }
                 } else {
                     let bytes = match resp.bytes().await {
                         Ok(b) => b,
@@ -180,7 +203,17 @@ async fn fetch_one(state: &Arc<AppState>, number: i64, name: String, url: String
                     return save_file(state, number, &filename, &url, &bytes).await;
                 }
             }
-            Err(e) => last_err = format!("{}", e),
+            Err(e) => {
+                last_err = super::fetch_http::describe_error(&url, &e);
+                if !used_direct
+                    && super::fetch_http::should_fallback_direct(
+                        &policy,
+                        super::fetch_http::classify_error(&e),
+                    )
+                {
+                    used_direct = true;
+                }
+            }
         }
         if attempt < settings.retry_times {
             tokio::time::sleep(Duration::from_millis(200 * (attempt as u64 + 1))).await;

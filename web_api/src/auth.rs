@@ -74,28 +74,6 @@ pub struct EdsChannelPage {
 /// agent. Reused by the Hunan ZTE portal adapter so both regional profiles
 /// apply the same egress rules.
 pub(crate) fn build_client(cfg: &EdsAuthConfig) -> Result<reqwest::Client, String> {
-    let timeout = Duration::from_secs(cfg.timeout_secs.clamp(1, 300));
-    let mut builder = reqwest::Client::builder()
-        .timeout(timeout)
-        // The EDS step is inspected for its `Location` header, so redirects are
-        // followed manually; every later request is expected to answer directly.
-        .redirect(Policy::none())
-        .user_agent(PORTAL_UA);
-    #[cfg(any(target_os = "linux", target_os = "android", target_os = "fuchsia"))]
-    if !cfg.bind_interface.trim().is_empty() {
-        builder = builder.interface(cfg.bind_interface.trim());
-    }
-    // Resolve the portal hostnames through the interface's own resolver when one
-    // is configured: the router's `/etc/resolv.conf` belongs to other daemons
-    // (dnsmasq / Tailscale / VPN) and its breakage must not fail a capture that
-    // has a perfectly good ISP DNS available on the IPTV PVC.
-    if !cfg.dns_server.trim().is_empty() {
-        let resolver = std::sync::Arc::new(super::portal_dns::PortalDns::new(
-            cfg.dns_server.trim(),
-            cfg.bind_interface.trim(),
-        )?);
-        builder = builder.dns_resolver(resolver);
-    }
     let mut headers = HeaderMap::new();
     for line in cfg.headers.lines() {
         let line = line.trim();
@@ -111,12 +89,29 @@ pub(crate) fn build_client(cfg: &EdsAuthConfig) -> Result<reqwest::Client, Strin
             .map_err(|e| format!("请求头 `{}` 的值非法：{}", name, e))?;
         headers.insert(name, value);
     }
-    if !headers.is_empty() {
-        builder = builder.default_headers(headers);
-    }
-    builder
-        .build()
-        .map_err(|e| format!("HTTP 客户端初始化失败：{}", e))
+    let policy = super::fetch_http::FetchPolicy {
+        timeout: Duration::from_secs(cfg.timeout_secs.clamp(1, 300)),
+        connect_timeout: super::fetch_http::env_connect_timeout(),
+        retries: 0,
+        retry_backoff: Duration::from_millis(500),
+        // Operator portals are only reachable on the IPTV PVC: a router-wide
+        // proxy (sing-box / openbox / clash …) must never intercept them.
+        proxy: super::fetch_http::ProxyMode::Direct,
+        fallback_direct: false,
+        tls: super::fetch_http::TlsPolicy::default(),
+        bind_interface: Some(cfg.bind_interface.trim().to_string()).filter(|s| !s.is_empty()),
+        // Resolve the portal hostnames through the interface's own resolver when
+        // one is configured: the router's `/etc/resolv.conf` belongs to other
+        // daemons (dnsmasq / Tailscale / VPN) and its breakage must not fail a
+        // capture that has a perfectly good ISP DNS on the IPTV PVC.
+        dns_server: Some(cfg.dns_server.trim().to_string()).filter(|s| !s.is_empty()),
+        // The EDS step is inspected for its `Location` header, so redirects are
+        // followed manually; every later request is expected to answer directly.
+        redirect: Some(super::fetch_http::RedirectMode::None),
+        user_agent: Some(PORTAL_UA.to_string()),
+        headers,
+    };
+    super::fetch_http::build_client(&policy)
 }
 
 /// Minimal cookie jar: enough for the portal's own session pairs.

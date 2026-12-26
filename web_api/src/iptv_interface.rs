@@ -373,6 +373,29 @@ pub struct InterfaceInput {
 
 const REDACTED_FIELD: &str = "••••••••";
 
+/// `true` for a plausible STB MAC: six two-digit hex groups separated by `:`
+/// or `-` (`50:01:6B:DC:AB:7E`). Anything else — a bare number such as a
+/// password, a masked placeholder, a truncated address — is rejected so a bad
+/// console round-trip can never replace the stored MAC and break every capture
+/// with `invalid_mac`.
+pub(crate) fn is_valid_stb_mac(raw: &str) -> bool {
+    let s = raw.trim();
+    if s.is_empty() || s == REDACTED_FIELD {
+        return false;
+    }
+    let groups: Vec<&str> = if s.contains(':') {
+        s.split(':').collect()
+    } else if s.contains('-') {
+        s.split('-').collect()
+    } else {
+        return false;
+    };
+    groups.len() == 6
+        && groups
+            .iter()
+            .all(|g| g.len() == 2 && g.chars().all(|c| c.is_ascii_hexdigit()))
+}
+
 /// Canonical official portal profile: empty/unknown legacy values fall back to
 /// the historical Guangdong profile so existing rows keep working unchanged.
 fn normalize_portal_region(raw: &str) -> String {
@@ -582,6 +605,11 @@ impl Draft {
                 }
                 if self.stb_mac.trim().is_empty() {
                     return Err("STB MAC 必填（运营商鉴权模式）".into());
+                }
+                if !is_valid_stb_mac(&self.stb_mac) {
+                    return Err(
+                        "STB MAC 格式无效（应为 6 组十六进制，如 50:01:6B:DC:AB:7E）".into(),
+                    );
                 }
             }
             if !self.eds_url.trim().is_empty()
@@ -1261,13 +1289,6 @@ fn derive_fcc_from_media_host(channels: &[ChannelAttrs]) -> Option<String> {
 // ============================================================================
 
 fn build_client(d: &Draft) -> Result<reqwest::Client, String> {
-    let mut builder = reqwest::Client::builder()
-        .timeout(Duration::from_secs(d.timeout_secs.clamp(1, 300) as u64))
-        .redirect(reqwest::redirect::Policy::limited(5))
-        .user_agent(format!(
-            "OmniIPTV/{} (IPTV interface capture)",
-            env!("CARGO_PKG_VERSION")
-        ));
     let mut headers = reqwest::header::HeaderMap::new();
     for line in d.headers.lines() {
         let line = line.trim();
@@ -1286,17 +1307,32 @@ fn build_client(d: &Draft) -> Result<reqwest::Client, String> {
             .map_err(|e| format!("invalid header value for `{}`: {}", name, e))?;
         headers.insert(name, value);
     }
-    if !headers.is_empty() {
-        builder = builder.default_headers(headers);
-    }
-    if !d.dns_server.trim().is_empty() {
-        let resolver = std::sync::Arc::new(super::portal_dns::PortalDns::new(
-            d.dns_server.trim(),
-            d.bind_interface.trim(),
-        )?);
-        builder = builder.dns_resolver(resolver);
-    }
-    builder.build().map_err(|e| e.to_string())
+    // Operator portals (eds) stay proxy-free; remote playlists and other
+    // third-party URLs follow the environment proxy and fall back to a direct
+    // connection when that proxy turns out to be unusable.
+    let operator = d.auth_mode.trim().eq_ignore_ascii_case("eds");
+    let policy = super::fetch_http::FetchPolicy {
+        timeout: Duration::from_secs(d.timeout_secs.clamp(1, 300) as u64),
+        connect_timeout: super::fetch_http::env_connect_timeout(),
+        retries: super::fetch_http::env_retries().unwrap_or(2),
+        retry_backoff: super::fetch_http::env_retry_backoff().unwrap_or(Duration::from_millis(500)),
+        proxy: if operator {
+            super::fetch_http::ProxyMode::Direct
+        } else {
+            super::fetch_http::env_proxy_mode()
+        },
+        fallback_direct: !operator,
+        tls: super::fetch_http::env_tls_policy(),
+        bind_interface: Some(d.bind_interface.trim().to_string()).filter(|s| !s.is_empty()),
+        dns_server: Some(d.dns_server.trim().to_string()).filter(|s| !s.is_empty()),
+        redirect: Some(super::fetch_http::RedirectMode::Limited(5)),
+        user_agent: Some(format!(
+            "OmniIPTV/{} (IPTV interface capture)",
+            env!("CARGO_PKG_VERSION")
+        )),
+        headers,
+    };
+    super::fetch_http::build_client(&policy)
 }
 
 /// Decode the portal body honouring (in order): forced encoding, the
@@ -3207,10 +3243,15 @@ pub async fn update(
         merged.name = v.clone();
     }
     if let Some(v) = input.url.as_ref() {
-        merged.url = v.clone();
+        // Never write a masked placeholder back over the stored value.
+        if v.trim() != REDACTED_FIELD {
+            merged.url = v.clone();
+        }
     }
     if let Some(v) = input.headers.as_ref() {
-        merged.headers = v.clone();
+        if v.trim() != REDACTED_FIELD {
+            merged.headers = v.clone();
+        }
     }
     if let Some(v) = input.encoding.as_ref() {
         merged.encoding = v.clone();
@@ -3270,7 +3311,9 @@ pub async fn update(
         merged.auth_mode = v.clone();
     }
     if let Some(v) = input.account.as_ref() {
-        merged.account = v.clone();
+        if v.trim() != REDACTED_FIELD {
+            merged.account = v.clone();
+        }
     }
     // An empty password means "keep the stored one" so the console never has to
     // echo the secret back to the browser.
@@ -3280,10 +3323,20 @@ pub async fn update(
         }
     }
     if let Some(v) = input.stb_mac.as_ref() {
-        merged.stb_mac = v.clone();
+        // A masked placeholder or a malformed value must never replace the
+        // stored MAC: an older console could echo back `••••••••` or a value
+        // that belongs to another field (a password was observed in the wild),
+        // which then broke every capture with `invalid_mac`. Keep the stored
+        // value instead of writing the bad one.
+        let v = v.trim();
+        if !v.is_empty() && v != REDACTED_FIELD && is_valid_stb_mac(v) {
+            merged.stb_mac = v.to_string();
+        }
     }
     if let Some(v) = input.eds_url.as_ref() {
-        merged.eds_url = v.clone();
+        if v.trim() != REDACTED_FIELD {
+            merged.eds_url = v.clone();
+        }
     }
     if let Some(v) = input.bind_interface.as_ref() {
         merged.bind_interface = v.clone();
@@ -5053,6 +5106,34 @@ mod tests {
         // Two distinct channels: the plus sign must never be normalized away.
         assert_eq!(auto_group("CCTV-5体育"), "央视");
         assert_eq!(auto_group("CCTV-5+体育"), "央视");
+    }
+
+    #[test]
+    fn stb_mac_format_is_validated() {
+        assert!(is_valid_stb_mac("50:01:6B:DC:AB:7E"));
+        assert!(is_valid_stb_mac("50-01-6b-dc-ab-7e"));
+        // A password, a masked placeholder or a truncated address must never be
+        // accepted: writing one broke every capture with `invalid_mac`.
+        assert!(!is_valid_stb_mac("13145200"));
+        assert!(!is_valid_stb_mac(REDACTED_FIELD));
+        assert!(!is_valid_stb_mac("50:01:6B:DC:AB"));
+        assert!(!is_valid_stb_mac("GG:01:6B:DC:AB:7E"));
+        assert!(!is_valid_stb_mac(""));
+    }
+
+    #[test]
+    fn draft_validation_rejects_a_malformed_stb_mac() {
+        let mut d = draft();
+        d.auth_mode = "eds".into();
+        d.portal_region = "gd".into();
+        d.account = "076944638117".into();
+        d.password = "13145200".into();
+        d.stb_mac = "50:01:6B:DC:AB:7E".into();
+        assert!(d.validate().is_ok());
+        d.stb_mac = "13145200".into();
+        assert!(d.validate().is_err());
+        d.stb_mac = REDACTED_FIELD.into();
+        assert!(d.validate().is_err());
     }
 
     #[test]

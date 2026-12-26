@@ -482,21 +482,31 @@ async fn fetch_body(
     etag: Option<&str>,
     last_modified: Option<&str>,
 ) -> Result<FetchOutcome, String> {
-    let client = reqwest::Client::builder()
-        .timeout(FETCH_TIMEOUT)
-        .build()
-        .map_err(|e| format!("http client: {}", e))?;
-    let mut req = client.get(url);
-    if let Some(e) = etag {
-        req = req.header(reqwest::header::IF_NONE_MATCH, e);
-    }
-    if let Some(m) = last_modified {
-        req = req.header(reqwest::header::IF_MODIFIED_SINCE, m);
-    }
-    let resp = req
-        .send()
-        .await
-        .map_err(|e| format!("GET {}: {}", url, e))?;
+    // Third-party feeds follow the environment proxy and fall back to a direct
+    // connection when it is missing, refusing connections or demanding
+    // credentials; retries cover transient 5xx / rate limits.
+    let policy = super::fetch_http::FetchPolicy {
+        timeout: FETCH_TIMEOUT,
+        connect_timeout: super::fetch_http::env_connect_timeout(),
+        retries: super::fetch_http::env_retries().unwrap_or(2),
+        retry_backoff: super::fetch_http::env_retry_backoff()
+            .unwrap_or(std::time::Duration::from_millis(500)),
+        proxy: super::fetch_http::env_proxy_mode(),
+        fallback_direct: true,
+        tls: super::fetch_http::env_tls_policy(),
+        ..super::fetch_http::FetchPolicy::default()
+    };
+    let resp = super::fetch_http::send_with_policy(&policy, url, |client| {
+        let mut req = client.get(url);
+        if let Some(e) = etag {
+            req = req.header(reqwest::header::IF_NONE_MATCH, e);
+        }
+        if let Some(m) = last_modified {
+            req = req.header(reqwest::header::IF_MODIFIED_SINCE, m);
+        }
+        req
+    })
+    .await?;
     if resp.status() == reqwest::StatusCode::NOT_MODIFIED {
         return Ok(FetchOutcome {
             not_modified: true,

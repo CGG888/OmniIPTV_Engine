@@ -5815,3 +5815,56 @@ iStore 包与元数据格式校验通过，但桌面入口集成与真机安装�
 - 根因 1（已修复）：`dns_server=202.96.128.166` + bind_interface → 引擎 PortalDns 绑定接口查询报 `Operation not permitted (os error 1)`；**已 PATCH 清空 dns_server**（改用系统 DNS），auth-test 随即成功（EDS 跳转 + EncryToken + token 交换成功 `076944638117@iptv.gd` + 180 频道）。
 - 根因 2（待用户处理）：正式抓取返回 `errorCode 30007 / invalid_mac`「您的帐号已与其他机顶盒绑定」→ 需账号实际绑定的机顶盒 MAC。
 - 其他程序影响评估（未阻断）：sing-box + openbox-tun 按 fwmark 分流（`ip rule` 9001/8997/32768，表 2022 覆盖 0.0.0.0/5、96/6、128/3、200/5 等，含 EDS 125.88.x 与 183.59.x；**不含 10.173.x 专网**），未标记流量仍走 main 表；nftables 仅端口转发 dnat，无 53 重定向；smartdns/dnsmasq/tailscale/docker 未见对 IPTV 路径的拦截。绑定 pppoe-IPTV 的请求可稳定到达 EDS（curl 302 / authorize 200），失败发生在 EDS 业务层。
+
+# [2026-12-26] [feat]：抓取传输层统一（代理识别 / 代理认证 / 证书 / 超时重试）
+
+## 背景
+
+四个抓取入口各自 `reqwest::Client::builder()`，无代理策略、无统一证书与重试处理：
+`auth.rs::build_client`（官方 EDS/湖南门户）、`iptv_interface.rs::build_client`（接口/远程 M3U）、
+`epg_scheduler.rs::fetch_body`（第三方 XMLTV/DIYP）、`logo_download.rs`（台标）。
+reqwest 默认读取 `HTTP_PROXY`/`HTTPS_PROXY`/`ALL_PROXY`/`NO_PROXY`，路由器启用 sing-box/openbox 等代理时，
+官方 IPTV 抓取可能被代理劫持；代理认证失败、证书校验异常、超时均无统一分类与重试。
+
+## 目标与边界
+
+- 统一客户端工厂：代理识别（显式 > 环境变量 > 直连）、代理认证、证书校验（默认严格；可选 CA；显式 insecure）、连接/总超时、幂等重试与退避。
+- 官方 IPTV 源（EDS/湖南门户）**强制直连**（`no_proxy`），第三方源（XMLTV/DIYP/台标/远程 M3U）按环境代理。
+- 保持抓取字段、输出结构、调用方式不变；仅传输层变化。
+- 不改配置文件结构：覆盖项走 `OMNI_FETCH_*` 环境变量（PROXY / PROXY_USER / PROXY_PASS / NO_PROXY / TLS_INSECURE / CA_BUNDLE / RETRIES / RETRY_BACKOFF_MS / CONNECT_TIMEOUT_MS）。
+
+## 任务清单
+
+- [ ] 1. [module] 新增 `web_api/src/fetch_http.rs`：`ProxyMode`、`TlsPolicy`、`FetchPolicy`、`build_client`、`retry_send`、`describe_error`、`is_retryable_status`；补纯逻辑单测。
+- [ ] 2. [wire] 四个入口接入（官方源 Direct；第三方源 Env），保留各自 headers/redirect/UA/DNS/ETag/gzip/大小校验与返回结构。
+- [ ] 3. [verify] WSL fmt + `cargo test --workspace`；两地部署（湖南 mipsel / 广东 amd64）。
+- [ ] 4. [field] 场景验证：代理开启（第三方走代理、官方仍直连）、代理认证失败（407 明确报错不重试）、证书校验异常（明确报错；CA/insecure 恢复）、超时重试。
+- [ ] 5. [docs/commit] 同步开发参考/更新日志/本文件，英文 commit。
+
+# [2026-12-26] [fix]：0.1.11 凭据保护回归（STB MAC 被覆盖导致 invalid_mac）
+
+## 背景
+
+广东 EDS 抓取在 0.1.10 正常，0.1.11 报 `token 交换失败（HTTP 400）… errorCode 30007 invalid_mac「您的帐号已与其他机顶盒绑定」`。
+实机定位：`iptv_interfaces.stb_mac` 被写成密码值 `13145200`（= password），而 `auth-test`（显式传参）始终成功、capture（读 DB）始终失败。
+
+## 根因
+
+1. 0.1.11 新增凭据脱敏：`to_api_json` 把 `account`/`stb_mac`/`eds_url`/`headers`/`url` 替换为 `••••••••` 并返回 `redacted_fields`；0.1.10 无此机制。
+2. 控制台 `fillProtected` 依赖 `redacted_fields` 判断是否回填；该列表缺失或不同步时（列表接口、缓存、旧前端），输入框会填入 API 返回值并在保存时提交。
+3. 后端 `update_one` 对非空 `stb_mac` 直接覆盖，`Draft::validate()` 只校验「非空」、**不校验 MAC 格式** → 密码值/脱敏占位值得以写入。
+4. 写入后 capture 用错误 MAC → EDS 返回 `invalid_mac`。
+5. 第二层问题：`dns_server=202.96.128.166` + `bind_interface=pppoe-IPTV` → `PortalDns` 报 `Operation not permitted`；清空 `dns_server` 后恢复。
+
+## 修复
+
+- `is_valid_stb_mac()`：6 组两位十六进制（`:` 或 `-` 分隔），拒绝空值、脱敏占位符、纯数字。
+- `Draft::validate()`：gd + eds 模式校验 MAC 格式。
+- `update_one`：`stb_mac` 仅在格式合法且非占位符时覆盖；`url`/`headers`/`account`/`eds_url` 拒绝写入 `••••••••`。
+- 单测：`stb_mac_format_is_validated`、`draft_validation_rejects_a_malformed_stb_mac`；WSL `cargo test --workspace` **412 passed / 0 failed**。
+
+## 任务清单
+
+- [x] 1. [fix] MAC 格式校验 + 占位符保护 + 单测
+- [x] 2. [verify] 两地部署 + 验证：湖南 mipsel `3b13a35d…7735`（capture 210 频道）、广东 amd64 `90a618f4…f2c2`（capture 180 频道）；PATCH 非法 MAC `13145200` 与脱敏占位符 `••••••••` 后复测仍成功 → 保护生效
+- [x] 3. [docs/commit] 文档与提交
