@@ -2412,9 +2412,21 @@ pub(crate) fn channel_match_key(raw: &str) -> String {
 /// the template, so a future icon set with a different naming scheme only needs
 /// a different template.
 fn logo_key(tvg_id: &str, raw_name: &str) -> String {
-    let mut key = tvg_id.trim().to_string();
-    if key.is_empty() {
+    let id = tvg_id.trim();
+    let mut key = id.to_string();
+    if id.is_empty() {
         key = normalize_channel_name(raw_name);
+    } else if id.chars().all(|c| c.is_ascii_digit()) {
+        // Operators that key channels by a numeric importId (Hunan) cannot
+        // drive a name-based icon set: `{key}` would expand to `201500000063`
+        // and 404. Derive the canonical short name from the portal name
+        // instead (`CCTV1`, `湖南卫视`, `CETV1`).
+        let canonical = channel_match_key(raw_name);
+        key = if canonical.is_empty() {
+            raw_name.trim().to_string()
+        } else {
+            canonical
+        };
     }
     if key.is_empty() {
         return key;
@@ -5249,6 +5261,19 @@ mod tests {
         assert_eq!(logo_key("南方购物-精选", "南方购物-精选"), "南方购物精选");
         assert_eq!(logo_key("iptv法治", "IPTV法治"), "IPTV法治");
         assert_eq!(logo_key("IPTV谍战剧场", "IPTV谍战剧场"), "IPTV谍战剧场");
+    }
+
+    #[test]
+    fn logo_key_falls_back_to_the_portal_name_for_numeric_import_ids() {
+        // Hunan keys channels by importId; public icon sets are keyed by name.
+        assert_eq!(logo_key("201500000063", "CCTV1"), "CCTV1");
+        assert_eq!(logo_key("201500000219", "湖南卫视高清"), "湖南卫视");
+        assert_eq!(logo_key("201500000342", "CETV-1高清"), "CETV1");
+        assert_eq!(logo_key("201500000019", "CGTN"), "CGTN");
+        // Name-keyed identities (Guangdong) keep using the id.
+        assert_eq!(logo_key("CCTV1", "CCTV -1综合高清"), "CCTV1");
+        // An empty id keeps the previous normalized-name fallback.
+        assert_eq!(logo_key("", "CCTV -1综合高清"), "CCTV-1综合");
     }
 
     fn hunan_cctv1_channel() -> crate::hunan_portal::HunanChannel {

@@ -5770,3 +5770,38 @@ iStore 包与元数据格式校验通过，但桌面入口集成与真机安装�
 - [x] 实机接口（`hn_test.json`：`portal_region=hn`、`bind_interface=pppoe-IPTV`、`region/service_region=CD`）：`auth-test` 200（2,131,872 B / 210 频道 / EPG 试抓 76 条 2 天 / 官方台标 8408 B）；`/preview` 200（210 频道、FCC `124.232.149.47:15970`、414 EXTINF、414 官方台标、185 catchup、210 组播全带 `fcc=`、204 单播全带 `zte_offset=30`、无 `ChannelFCC` 残留）；创建接口 200（`id=1` 且 `portal_region=hn`）；`/api/iptv/interfaces/1/fetch?apply=0` 200（`applied=false`、210 频道、`fcc_server_source=portal`、`last_fetch_ok=true`）。
 - 边界：`gd` 默认与广东东莞/广州 EDS/OAuth 链未改；第三方 EPG provider 补缺与优先级配置未改；`fetch?apply=0` 为预览，未替换现网 215 频道库；官方 EPG 默认 priority -100，第三方库仍可在官方设置中配置。
 - 提交：代码/UI/文档英文 commit `74ba17c`（main 分支，13 文件），本行与台账/更新日志的 hash 回填为 docs 记录提交。
+
+# [2026-12-26] [fix]：湖南 EPG 未来节目缺失 + tvg-id 优先匹配 + 外部台标 404
+
+## 背景
+
+实机（`12.12.12.254`）检查发现三类问题：
+1. 官方 EPG 完全不含未来节目：`hunan_portal::fetch_playbills` 只传 `beforeDay`；门户 `GetPlaybillsByChannelId` 实测支持 `afterDay`（各 ≤14、合计 ≤15，`14+3`/`3+14` 返回 145 B 错误页）。实机运营商 EPG 仅覆盖 12-19~12-26，12-27 起 operator=0，明天覆盖的 103 频道全部来自第三方（第三方源 192.168.88.101 当前不可达）。
+2. 今天 74/222 频道无 EPG（县级台 28/28、市级台 22/23、湖南 11/11、数字付费 6/7 等）：本机 11 组同名重复频道（湖南卫视/经视/都市/电视剧/电影/爱晚/娱乐、金鹰纪实/卡通、快乐购）只有 `by_name` 第一个命中；门户行自带 `importId`，与本机 `epg_channel_id` 133/133 完全一致，却只按名字匹配。
+3. 外部台标全部 404：模板 `icon/{key}.png` 在湖南展开为 importId（`logo_key` 优先取 tvg_id）；`taksssss/tv` 图标集按台名命名（`CCTV1.png`/`湖南卫视.png` 实测 200，`CCTV-1.png`/`201500000063.png` 404）。
+
+## 口径（已确认）
+
+- EPG 窗口：过去 7 天 + 未来 7 天（`beforeDay + afterDay ≤ 15`，超出时压缩未来侧）。
+- 频道匹配：门户 `importId`（tvg-id）精确匹配优先，未命中再按名字兜底。
+- 台标：`logo_key` 在 tvg_id 为纯数字（importId）时回退门户台名，且不做 CCTV 横线化。
+
+## 任务清单
+
+- [x] 1. [hunan]：`fetch_playbills` 增加 `afterDay`（各 ≤14、合计 ≤15 的 clamp），probe 调用同步；补 URL/窗口单测。
+- [x] 2. [match]：`resolve_target` 先按门户 `importId` 精确匹配本机 `epg_channel_id`，再走 display/canonical 名字兜底；补单测。
+- [x] 3. [logo]：`logo_key` 纯数字 tvg_id 回退门户台名（不做 CCTV 横线化）；补单测。
+- [ ] 4. [verify]：WSL fmt + `cargo test --workspace`（✅ 400 passed）；mipsel 部署 `12.12.12.254`（✅）；**湖南实机验证完成**，**广东东莞实机测试阻塞**（SSH 2222 未授权本机公钥、管理 API 401 需 token）。
+- [ ] 5. [docs/commit]：同步开发参考/更新日志/台账，英文 commit。
+
+## Review
+
+2026-12-26 19:55：任务登记，口径已确认，开始实施。
+
+2026-12-26 20:20：代码完成并验证。
+
+- 实现：`hunan_portal::playbill_url`（`HN_PLAYBILL_MAX_DAY=14` / `HN_PLAYBILL_MAX_SPAN=15`，未来侧让位给合计上限）+ `fetch_playbills(..., before_day, after_day)`；`epg_operator::fetch_hunan` 固定 `HN_AFTER_DAY=7`、过去侧 `past_days.clamp(7,14).min(8)`；`resolve_target` 新增 `portal_id` 优先（命中 `epg_channel_id`），广东传空串保持原行为；`logo_key` 纯数字 tvg-id 改用 `channel_match_key(门户台名)`，空 id 与非数字 id 行为不变。
+- 单测：新增 `playbill_url_clamps_the_window_to_portal_limits`、`operator_id_wins_over_duplicate_display_names`、`logo_key_falls_back_to_the_portal_name_for_numeric_import_ids`；WSL `cargo fmt --check` + `cargo test --workspace --no-fail-fast` **400 passed / 0 failed**。
+- mipsel 产物 12,927,728 B，SHA256 `b36cd00733c1dba6a8026b25e040401f270e5897359ca786735a9ddbe776b7a3`；备份 `/root/omni-backups/pre-epgfix-20261226-201217/` 后部署 `12.12.12.254`，服务 0.1.11 / 222 频道。
+- **湖南常德实机（12.12.12.254）✅ 完成**：运营商 EPG 由「仅 12-19~12-26」扩展到 12-27/12-28/12-29 各 **152 频道**（门户自身仅提供约 3 天未来节目单，12-30 起为空）；今日运营商覆盖 **143 → 157**、明日覆盖 103 → 155；台标模板 URL 抽样 8/8 返回 200，托管文件 `/logos/cctv-1.png`（76 KB）、`/logos/湖南卫视.png`（42 KB）返回 200。
+- **广东东莞实机（192.168.88.254）⛔ 阻塞**：SSH 仅 2222 开放但本机公钥未授权（`Permission denied (publickey,password)`），管理 API 401 需 admin token → 无法部署新二进制。已完成非侵入基线：`/iptv.m3u` 200（219 频道 / 586 EXTINF，9 个标准分组，央视相关 50 条）、`/epg.xml` 200（219 频道 / 61,192 节目，覆盖 12-19~01-01）、托管台标 `/logos/<显示名>.png` 正常。代码级回归：gd 路径单测（`resolve_target` 空 id、`logo_key` 非数字 id）全绿。amd64 产物构建中，待授权后部署复测。

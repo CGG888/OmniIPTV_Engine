@@ -77,9 +77,20 @@ fn build_targets(
 
 fn resolve_target(
     portal_name: &str,
+    portal_id: &str,
     by_name: &HashMap<String, StoreTarget>,
     by_canon: &HashMap<String, StoreTarget>,
 ) -> Option<String> {
+    // 1. Operator id first: portals that key channels by importId (Hunan) or
+    //    ChannelID map straight onto the stored `epg_channel_id`, so duplicate
+    //    display names can never resolve to the wrong stored channel.
+    let id = portal_id.trim();
+    if !id.is_empty() {
+        if let Some(t) = by_canon.get(&id.to_lowercase()) {
+            return Some(t.epg_key.clone());
+        }
+    }
+    // 2. Display name, then canonical key.
     let dk = display_key(portal_name);
     if let Some(t) = by_name.get(&dk) {
         return Some(t.epg_key.clone());
@@ -381,7 +392,9 @@ async fn fetch_inner(
         if pname.trim().is_empty() {
             continue;
         }
-        if let Some(key) = resolve_target(pname, &by_name, &by_canon) {
+        // Guangdong keys channels by name; its ChannelID is not the stored
+        // `epg_channel_id`, so no id lookup is attempted here.
+        if let Some(key) = resolve_target(pname, "", &by_name, &by_canon) {
             if !tasks.iter().any(|(id, k)| id == cid && k == &key) {
                 tasks.push((cid.to_string(), key));
             }
@@ -511,7 +524,7 @@ async fn fetch_hunan(
         if cid.is_empty() || pname.is_empty() {
             continue;
         }
-        if let Some(key) = resolve_target(pname, &by_name, &by_canon) {
+        if let Some(key) = resolve_target(pname, ch.import_id.trim(), &by_name, &by_canon) {
             if !tasks.iter().any(|(id, k)| id == cid && k == &key) {
                 tasks.push((cid.to_string(), key));
             }
@@ -522,9 +535,14 @@ async fn fetch_hunan(
     }
     // The Hunan API accepts beforeDay up to 14 (20+ returns an error page);
     // the EPG runtime past window is 7 by default, so clamp into that range.
-    let before_day = state.epg_runtime_cfg().past_days.clamp(7, 14);
+    const HN_AFTER_DAY: u32 = 7;
+    let before_day = state
+        .epg_runtime_cfg()
+        .past_days
+        .clamp(7, 14)
+        .min(super::hunan_portal::HN_PLAYBILL_MAX_SPAN - HN_AFTER_DAY);
     let (programs, read, errors) =
-        super::hunan_portal::fetch_playbills(&portal.auth, &tasks, before_day).await;
+        super::hunan_portal::fetch_playbills(&portal.auth, &tasks, before_day, HN_AFTER_DAY).await;
     if programs.is_empty() {
         let hint = errors.first().cloned().unwrap_or_default();
         return Err(format!(
@@ -564,19 +582,19 @@ mod tests {
         ];
         let (by_name, by_canon) = build_targets(&rows);
         assert_eq!(
-            resolve_target("CCTV -1综合高清", &by_name, &by_canon).as_deref(),
+            resolve_target("CCTV -1综合高清", "", &by_name, &by_canon).as_deref(),
             Some("CCTV1")
         );
         assert_eq!(
-            resolve_target("CCTV-5＋体育高清-测试", &by_name, &by_canon).as_deref(),
+            resolve_target("CCTV-5＋体育高清-测试", "", &by_name, &by_canon).as_deref(),
             Some("CCTV5+")
         );
         assert_eq!(
-            resolve_target("广东4K超高清 窄色域 30", &by_name, &by_canon).as_deref(),
+            resolve_target("广东4K超高清 窄色域 30", "", &by_name, &by_canon).as_deref(),
             Some("广东4k")
         );
         assert_eq!(
-            resolve_target("深圳卫视4k超高清", &by_name, &by_canon).as_deref(),
+            resolve_target("深圳卫视4k超高清", "", &by_name, &by_canon).as_deref(),
             Some("深圳卫视4k")
         );
     }
@@ -594,16 +612,41 @@ mod tests {
         ];
         let (by_name, by_canon) = build_targets(&rows);
         assert_eq!(
-            resolve_target("CCTV1高清", &by_name, &by_canon).as_deref(),
+            resolve_target("CCTV1高清", "", &by_name, &by_canon).as_deref(),
             Some("CCTV1")
         );
         assert_eq!(
-            resolve_target("常德新闻综合高清", &by_name, &by_canon).as_deref(),
+            resolve_target("常德新闻综合高清", "", &by_name, &by_canon).as_deref(),
             Some("常德新闻综合")
         );
         assert_eq!(
-            resolve_target("湖南卫视高清", &by_name, &by_canon).as_deref(),
+            resolve_target("湖南卫视高清", "", &by_name, &by_canon).as_deref(),
             Some("湖南卫视")
+        );
+    }
+
+    #[test]
+    fn operator_id_wins_over_duplicate_display_names() {
+        // Two stored channels share one display name; the portal id decides.
+        let rows = vec![
+            (1, "湖南经视".to_string(), Some("201500000234".to_string())),
+            (2, "湖南经视".to_string(), Some("201500000068".to_string())),
+        ];
+        let (by_name, by_canon) = build_targets(&rows);
+        // Without an id the first stored row wins (unchanged behaviour).
+        assert_eq!(
+            resolve_target("湖南经视", "", &by_name, &by_canon).as_deref(),
+            Some("201500000234")
+        );
+        // With the portal importId the exact stored channel wins.
+        assert_eq!(
+            resolve_target("湖南经视", "201500000068", &by_name, &by_canon).as_deref(),
+            Some("201500000068")
+        );
+        // An unknown id falls back to the name match.
+        assert_eq!(
+            resolve_target("湖南经视", "999999999999", &by_name, &by_canon).as_deref(),
+            Some("201500000234")
         );
     }
 }

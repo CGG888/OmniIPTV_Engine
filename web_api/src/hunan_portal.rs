@@ -33,6 +33,12 @@ pub const PORTAL_REGION_HN: &str = "hn";
 pub const HN_EPG_BASE: &str = "http://10.255.9.200";
 const HN_CHANNELS_PATH: &str = "/IPTV_EPG/Channel/GetChannelsList";
 const HN_PLAYBILL_PATH: &str = "/IPTV_EPG/Channel/GetPlaybillsByChannelId";
+
+/// Playbill window limits enforced by the portal: `beforeDay` and `afterDay`
+/// are each capped at 14 and their sum at 15. Larger combinations answer with a
+/// 145-byte error page instead of JSON (probed on the Changde line).
+pub const HN_PLAYBILL_MAX_DAY: u32 = 14;
+pub const HN_PLAYBILL_MAX_SPAN: u32 = 15;
 /// Client version string the Changde ZTE/Mango portal accepts for the channel
 /// inventory (a bare request without it returns a 130-byte error page).
 pub const HN_VERSION: &str = "YYS.5.4.1.266.6.HNDXIPTV.0.0_Release_ZTE_4K";
@@ -502,6 +508,19 @@ pub(crate) fn parse_playbill_programs(
     Ok(out)
 }
 
+/// Playbill URL with the portal's window limits applied: each side is capped at
+/// [`HN_PLAYBILL_MAX_DAY`] and the future side is trimmed so the span never
+/// exceeds [`HN_PLAYBILL_MAX_SPAN`].
+pub(crate) fn playbill_url(channel_id: &str, before_day: u32, after_day: u32) -> String {
+    let before = before_day.min(HN_PLAYBILL_MAX_DAY);
+    let after = after_day
+        .min(HN_PLAYBILL_MAX_DAY)
+        .min(HN_PLAYBILL_MAX_SPAN.saturating_sub(before));
+    format!(
+        "{HN_EPG_BASE}{HN_PLAYBILL_PATH}?beforeDay={before}&afterDay={after}&channelId={channel_id}"
+    )
+}
+
 /// Fetch playbills for `(channel_id, epg_key)` pairs with bounded concurrency.
 /// Returns `(programs, read_count, errors)`; individual channel failures are
 /// reported in `errors` and do not abort the whole round.
@@ -509,19 +528,16 @@ pub(crate) async fn fetch_playbills(
     cfg: &super::auth::EdsAuthConfig,
     tasks: &[(String, String)],
     before_day: u32,
+    after_day: u32,
 ) -> (Vec<XmltvProgram>, usize, Vec<String>) {
     let client = match super::auth::build_client(cfg) {
         Ok(c) => c,
         Err(e) => return (Vec::new(), 0, vec![e]),
     };
-    let before_day = before_day.min(14);
     let fetched = stream::iter(tasks.iter().cloned().map(|(cid, key)| {
         let client = &client;
         async move {
-            let url = format!(
-                "{HN_EPG_BASE}{HN_PLAYBILL_PATH}?beforeDay={}&channelId={}",
-                before_day, cid
-            );
+            let url = playbill_url(&cid, before_day, after_day);
             let resp = match client.get(&url).send().await {
                 Ok(r) => r,
                 Err(e) => return (cid, key, Err(describe_req_err(&url, &e))),
@@ -585,7 +601,7 @@ pub async fn probe(cfg: &super::auth::EdsAuthConfig) -> Result<HunanProbe, Strin
         .find(|c| !c.channel_id.trim().is_empty())
     {
         let task = vec![(ch.channel_id.trim().to_string(), ch.channel_name.clone())];
-        let (progs, _, errs) = fetch_playbills(cfg, &task, 1).await;
+        let (progs, _, errs) = fetch_playbills(cfg, &task, 1, 1).await;
         if progs.is_empty() {
             if let Some(e) = errs.first() {
                 notes.push(format!("EPG 试抓失败：{}", e));
@@ -743,6 +759,18 @@ mod tests {
         assert!(!attrs.contains_key("TimeShiftURL"));
         assert_eq!(attrs["IsUHDChannel"], "1");
         assert_eq!(attrs["ChannelURL"], "rtp://239.76.253.100:9000");
+    }
+
+    #[test]
+    fn playbill_url_clamps_the_window_to_portal_limits() {
+        // 7 + 7 is kept as requested (span 14 <= 15).
+        assert!(playbill_url("cid", 7, 7).contains("beforeDay=7&afterDay=7&channelId=cid"));
+        // Each side is capped at 14; the future side then yields to the span.
+        assert!(playbill_url("cid", 20, 20).contains("beforeDay=14&afterDay=1"));
+        assert!(playbill_url("cid", 14, 3).contains("beforeDay=14&afterDay=1"));
+        assert!(playbill_url("cid", 10, 14).contains("beforeDay=10&afterDay=5"));
+        // A zero future window keeps the historical past-only behaviour.
+        assert!(playbill_url("cid", 7, 0).contains("beforeDay=7&afterDay=0"));
     }
 
     #[test]
