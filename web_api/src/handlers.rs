@@ -7021,7 +7021,7 @@ const SNAPSHOT_FIELD_KEYS: [&str; 9] = [
     "prefer",
     "gop_cache_kb",
 ];
-const NETWORK_FIELD_KEYS: [&str; 10] = [
+const NETWORK_FIELD_KEYS: [&str; 13] = [
     "multicast_ttl",
     "multicast_recv_buffer_mb",
     "multicast_interface",
@@ -7030,6 +7030,12 @@ const NETWORK_FIELD_KEYS: [&str; 10] = [
     "igmp_leave_delay_ms",
     "max_channels",
     "max_subscriptions",
+    // Public media stream guard (GET/PUT fields and the console form both
+    // expose these; the whitelist used to omit them, so every console save
+    // failed with `节 [network] 不支持键 "stream_idle_timeout_secs"`).
+    "stream_idle_timeout_secs",
+    "stream_slow_min_kbps",
+    "stream_slow_grace_secs",
     "upstream_user_agent",
     "upstream_referer",
 ];
@@ -10568,5 +10574,30 @@ mod keyed_hls_tests {
             redact_url_for_log("http://gw/no-query"),
             "http://gw/no-query"
         );
+    }
+}
+
+#[cfg(test)]
+mod config_field_keys_tests {
+    use super::*;
+
+    /// The console's network form sends every stream-guard field that
+    /// `GET /api/config/file/fields` exposes; they must be accepted by the
+    /// PUT whitelist or saving settings fails with "不支持键".
+    #[test]
+    fn network_whitelist_accepts_stream_guard_fields() {
+        for key in [
+            "stream_idle_timeout_secs",
+            "stream_slow_min_kbps",
+            "stream_slow_grace_secs",
+            "multicast_ttl",
+            "igmp_leave_delay_ms",
+            "upstream_referer",
+        ] {
+            assert!(
+                NETWORK_FIELD_KEYS.contains(&key),
+                "network field whitelist is missing {key}"
+            );
+        }
     }
 }
