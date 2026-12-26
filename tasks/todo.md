@@ -5791,8 +5791,8 @@ iStore 包与元数据格式校验通过，但桌面入口集成与真机安装�
 - [x] 1. [hunan]：`fetch_playbills` 增加 `afterDay`（各 ≤14、合计 ≤15 的 clamp），probe 调用同步；补 URL/窗口单测。
 - [x] 2. [match]：`resolve_target` 先按门户 `importId` 精确匹配本机 `epg_channel_id`，再走 display/canonical 名字兜底；补单测。
 - [x] 3. [logo]：`logo_key` 纯数字 tvg_id 回退门户台名（不做 CCTV 横线化）；补单测。
-- [ ] 4. [verify]：WSL fmt + `cargo test --workspace`（✅ 400 passed）；mipsel 部署 `12.12.12.254`（✅）；**湖南实机验证完成**，**广东东莞实机测试阻塞**（SSH 2222 未授权本机公钥、管理 API 401 需 token）。
-- [ ] 5. [docs/commit]：同步开发参考/更新日志/台账，英文 commit。
+- [x] 4. [verify]：WSL fmt + `cargo test --workspace`（✅ 400 passed）；mipsel 部署湖南（✅ 实机验证通过）；amd64 部署广东（✅ 回归通过；EDS 抓取受设备网络/DNS 环境阻塞，非代码问题）。
+- [x] 5. [docs/commit]：代码与两份规范文档已提交 `49a1be0`；本轮两地实测结果回填本文件。
 
 ## Review
 
@@ -5804,4 +5804,6 @@ iStore 包与元数据格式校验通过，但桌面入口集成与真机安装�
 - 单测：新增 `playbill_url_clamps_the_window_to_portal_limits`、`operator_id_wins_over_duplicate_display_names`、`logo_key_falls_back_to_the_portal_name_for_numeric_import_ids`；WSL `cargo fmt --check` + `cargo test --workspace --no-fail-fast` **400 passed / 0 failed**。
 - mipsel 产物 12,927,728 B，SHA256 `b36cd00733c1dba6a8026b25e040401f270e5897359ca786735a9ddbe776b7a3`；备份 `/root/omni-backups/pre-epgfix-20261226-201217/` 后部署 `12.12.12.254`，服务 0.1.11 / 222 频道。
 - **湖南常德实机（12.12.12.254）✅ 完成**：运营商 EPG 由「仅 12-19~12-26」扩展到 12-27/12-28/12-29 各 **152 频道**（门户自身仅提供约 3 天未来节目单，12-30 起为空）；今日运营商覆盖 **143 → 157**、明日覆盖 103 → 155；台标模板 URL 抽样 8/8 返回 200，托管文件 `/logos/cctv-1.png`（76 KB）、`/logos/湖南卫视.png`（42 KB）返回 200。
-- **广东东莞实机（192.168.88.254）⛔ 阻塞**：SSH 仅 2222 开放但本机公钥未授权（`Permission denied (publickey,password)`），管理 API 401 需 admin token → 无法部署新二进制。已完成非侵入基线：`/iptv.m3u` 200（219 频道 / 586 EXTINF，9 个标准分组，央视相关 50 条）、`/epg.xml` 200（219 频道 / 61,192 节目，覆盖 12-19~01-01）、托管台标 `/logos/<显示名>.png` 正常。代码级回归：gd 路径单测（`resolve_target` 空 id、`logo_key` 非数字 id）全绿。amd64 产物构建中，待授权后部署复测。
+- **广东东莞实机（192.168.88.254）✅ 部署完成 / ⛔ EDS 抓取受环境阻塞**：新公钥授权后经 SSH 2222 登录（x86_64 / iStoreOS 24.10.8 / 原 0.1.11）；备份 `/root/omni-backups/pre-epgfix-20261226-202240/`（二进制 + config.toml + `/overlay/omniiptv/lib/omniiptv.db`）后部署 amd64 产物 13,624,040 B，SHA256 `4287595308fda0d1715a7633733d492cba1ce59d6540c42096c57887821bbe07`，`--version` 0.1.11，服务 running。
+  - 回归通过：`/iptv.m3u` 仍 586 EXTINF / 219 频道、9 个标准分组与央视相关 50 条不变；`/api/epg/overview` 与基线一致（total 219、operator_today 112、covered_today 160、missing_today 59）；RTSP 播放会话正常；数据无损。
+  - 阻塞（非本次改动）：官方 EDS 抓取与运营商 EPG 抓取失败——系统 `curl http://125.88.46.200:8082/...` 超时、引擎内 `dns 202.96.128.166:53` 报 `Operation not permitted`、同机 sing-box 亦报 DNS exchange failed；上次成功抓取为 12-26 00:27，provider 2 `last_success` 未更新、EPG 数据保持旧值未被破坏。本次改动不涉及网络层；建议排查 sing-box 分流/防火墙与接口 `dns_server`（系统 DNS 为 202.96.128.86 / 202.96.134.133），恢复后复测 gd 抓取链。
