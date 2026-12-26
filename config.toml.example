@@ -75,15 +75,6 @@ stream_idle_timeout_secs = 30     # 连续无数据发往客户端超过 N 秒�
 stream_slow_min_kbps = 32         # 启动宽限期后 5 秒窗口平均吞吐低于 N kbit/s 断开（0=关闭）
 stream_slow_grace_secs = 15       # 起播宽限期，避免播放器初始缓冲阶段被误杀
 
-# SPS 质量探测（从流内 SPS 读真实分辨率/帧率，用于给源补画质尾标）。
-# 探测要真实拉流（4K 源约 24 Mbps），所以默认关闭，必须显式开启。
-quality_probe_enabled = false
-# 单源探测等待上限（毫秒）。普通 IGMP 加入落在 GOP 中间，SPS 要等下一个 IDR 才出现
-# （实测 4K 约 0.23 s、HD 约 0.69 s）；解析到 SPS 立即返回，不会等满。
-quality_probe_timeout_ms = 2000
-# 批量探测并发上限；每路占用一个 socket 与一个 IGMP 成员关系。
-quality_probe_concurrency = 2
-
 # ⚠️ 本节的三个网卡键（multicast_interface / unicast_interface / fcc_interface）除了决定
 # 收发走哪张卡之外，**还决定 /status 上"IPTV 线路"总量的统计范围**：面板顶部卡片的副行
 # 只汇总这里配置的网卡（自动去重），**不会**再把主机上所有网卡（WAN/WiFi/SSH/EPG 抓取/

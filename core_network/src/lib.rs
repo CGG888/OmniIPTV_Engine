@@ -17,11 +17,9 @@ pub mod live_rev;
 pub mod playback;
 pub mod policy;
 pub mod probe;
-pub mod quality_probe;
 pub mod snapshot;
 pub mod splice;
 pub mod splice_server;
-pub mod sps;
 pub mod stream_guard;
 pub mod stream_server;
 

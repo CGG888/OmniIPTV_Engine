@@ -19,7 +19,6 @@ use super::epg_xmltv_export;
 use super::handlers;
 use super::iptv_interface;
 use super::playlist_export;
-use super::quality_probe;
 use super::state::AppState;
 use super::ws_console::ws_handler;
 
@@ -109,15 +108,6 @@ pub fn create_router(state: Arc<AppState>) -> Router {
         // Channel maintenance: merge alias-duplicate channels + re-derive the
         // nine auto groups (respecting meta_locks); `?apply=1` writes.
         .route("/channels/normalize", post(handlers::normalize_channels))
-        // SPS quality probe (opt-in via [network] quality_probe_enabled).
-        .route(
-            "/channels/quality-probe",
-            post(quality_probe::probe_all_handler),
-        )
-        .route(
-            "/channels/:id/quality-probe",
-            post(quality_probe::probe_channel_handler),
-        )
         // Stream control (console "断开")
         .route("/stream/disconnect", post(handlers::disconnect_group))
         // Unicast / catch-up session control (/status raw rows)

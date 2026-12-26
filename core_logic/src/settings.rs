@@ -379,20 +379,6 @@ impl Default for ServerSecuritySettings {
 /// `[network]` section.
 #[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct NetworkSettings {
-    /// Master switch for the SPS quality probe. Off by default: probing pulls
-    /// real traffic (a 4K source is ~24 Mbps), so it must be an explicit opt-in
-    /// rather than something an import triggers silently.
-    #[serde(default)]
-    pub quality_probe_enabled: bool,
-    /// Upper bound for one source probe. A plain IGMP join lands mid-GOP, so
-    /// the SPS only arrives with the next IDR (measured 0.23 s on a 4K source,
-    /// 0.69 s on an HD source); the probe returns as soon as an SPS parses.
-    #[serde(default = "default_quality_probe_timeout_ms")]
-    pub quality_probe_timeout_ms: u32,
-    /// How many sources may be probed at once. Each probe holds a socket and
-    /// an IGMP membership, so this caps the bandwidth a batch can pull.
-    #[serde(default = "default_quality_probe_concurrency")]
-    pub quality_probe_concurrency: u32,
     pub multicast_ttl: u32,
     pub multicast_recv_buffer_mb: u32,
     /// Default multicast interface for channels whose `rtp://` URL has no
@@ -472,20 +458,9 @@ pub struct NetworkSettings {
     pub igmp: IgmpSettings,
 }
 
-fn default_quality_probe_timeout_ms() -> u32 {
-    2000
-}
-
-fn default_quality_probe_concurrency() -> u32 {
-    2
-}
-
 impl Default for NetworkSettings {
     fn default() -> Self {
         Self {
-            quality_probe_enabled: false,
-            quality_probe_timeout_ms: default_quality_probe_timeout_ms(),
-            quality_probe_concurrency: default_quality_probe_concurrency(),
             multicast_ttl: 64,
             multicast_recv_buffer_mb: 16,
             // None => no explicit interface override (OS picks). The example

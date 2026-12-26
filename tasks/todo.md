@@ -5944,3 +5944,18 @@ reqwest 默认读取 `HTTP_PROXY`/`HTTPS_PROXY`/`ALL_PROXY`/`NO_PROXY`，路由�
 - **追加改动（用户指示）**：质量尾标只保留 `<模式>-<画质>`（`组播-UHD` / `单播-UHD`），去掉帧率 → `web_api/src/quality_probe.rs::apply_outcome` 不再拼 fps，`extra.fps` 仍写库但不进尾标；新增单测 `tail_ignores_an_unreliable_pts_frame_rate`，原断言改 `组播-HD`。WSL `cargo fmt --all -- --check` 通过；`cargo test -p omni_web_api quality_probe` **5 passed**；`cargo test --workspace --no-fail-fast` **428 passed / 0 failed**（core_logic 59 / core_network 124 / qos_engine 10 / web_api 234 / 主程序 1）。
 - 复核新发现（未修，待用户决策）：SPS 误解析脏数据 4 例已落库（12×8 / 1×5 / 32×416 / 112×16）；PTS 兜底帧率失真（HEVC 16.67/5/8.33 fps）；组播超时源带宽成本（单源 2000 ms 收 9.5 MB ≈ 38 Mbps）；`tag` 只补不覆盖致尾标与实测矛盾；数值 `extra`（width/height/fps）运行期不可见且会被 `PATCH /api/channels/:id[/meta]` 丢弃（第 4 轮前置）。
 - 未完成项 3（推送）仍阻塞：本地门禁 agent 未运行（`.tmp/wsl-agent.lock` 缺失，pre-push fail-closed）+ 含代码提交需门禁/实体机验收与用户决策；**未 push、未用 `--no-verify`**。
+
+## Review（2026-12-27 00:35，简化定案：读抓取结果 + 组播/单播配对）
+
+- 用户要求重新评估并简化：画质标签**不再探测码流**，直接读抓取结果并与源类型配对。功能目标不变（每源带画质尾标、导出可见）。
+- 匹配规则：画质（频道级）= 门户 `IsUHDChannel`/`IsHDChannel` + 名称启发（广东）、`categoryId` 1000009/1000221 + 名称（湖南）；
+  模式（源级）= `rtp://`/`igmp://` → 组播，其余 → 单播；每源 `tag = <模式>-<画质>`（无帧率）→ `sources[].extra.tag` → 导出 `url_with_tag()` 零改动。
+- 删除：`core_network/src/{sps.rs,quality_probe.rs}`、`web_api/src/quality_probe.rs`（含单测）、模块注册、2 个探测端点、
+  `[network] quality_probe_enabled/timeout_ms/concurrency`（settings / 白名单 / 结构化表单 / 报错文案 / `config.toml.example`）。
+- 修改：`iptv_interface.rs` 默认模板 `{mode}-{quality}` + 旧默认视为未设置（免迁移）+ 新增单测；`database.rs` 两处默认值。
+- 依据：广东门户（`fetch?apply=0`，346 源）与实测交叉 154 源 → 一致 102（66.2%）/ 不一致 52（33.8%）；探测 574 源中 408 源无门户条目；
+  探测有拉流成本与误判（SPS 脏数据 4 例、PTS 帧率失真）。
+- 验证：WSL `cargo fmt --all -- --check` 通过；`cargo test --workspace --no-fail-fast` **413 passed / 0 failed**
+  （core_logic 59 / core_network 113 / qos_engine 10 / web_api 230 / 主程序 1）；全仓 `quality_probe` 代码引用为 0。
+- 遗留：两地现网仍是含探测的旧二进制（需重新出包部署）；DB 里探测写入的 `extra.quality/width/height/codec/fps` 孤儿字段是否清理待定；
+  门户口径与实测 33.8% 不一致是否需要「实测校验」工具待定；R7 需重新定义（帧率已无来源）；推送仍阻塞（门禁 agent 未运行 + 需门禁/实体机验收与用户决策）。

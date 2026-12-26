@@ -7073,7 +7073,7 @@ const SNAPSHOT_FIELD_KEYS: [&str; 9] = [
     "prefer",
     "gop_cache_kb",
 ];
-const NETWORK_FIELD_KEYS: [&str; 16] = [
+const NETWORK_FIELD_KEYS: [&str; 13] = [
     "multicast_ttl",
     "multicast_recv_buffer_mb",
     "multicast_interface",
@@ -7090,10 +7090,6 @@ const NETWORK_FIELD_KEYS: [&str; 16] = [
     "stream_slow_grace_secs",
     "upstream_user_agent",
     "upstream_referer",
-    // SPS quality probe (see core_network::quality_probe).
-    "quality_probe_enabled",
-    "quality_probe_timeout_ms",
-    "quality_probe_concurrency",
 ];
 
 /// Resolve the `[server] admin_token_mode` / `admin_token` pair for the
@@ -7543,40 +7539,6 @@ pub async fn put_config_file_fields(
             net.get("upstream_user_agent")
         );
         push_str!("network", "upstream_referer", net.get("upstream_referer"));
-        // SPS quality probe (core_network::quality_probe). Enabling it lets the
-        // probe endpoints pull real traffic, so it is an explicit opt-in.
-        if let Some(raw) = net.get("quality_probe_enabled") {
-            let on = match raw.as_bool() {
-                Some(b) => b,
-                None => {
-                    return ApiResponse::<Value>::error_with_status(
-                        StatusCode::BAD_REQUEST,
-                        "[network] quality_probe_enabled 必须是 true/false",
-                    )
-                    .into_response()
-                }
-            };
-            patches.push(config_file::FieldPatch {
-                section: "network".into(),
-                key: "quality_probe_enabled".into(),
-                value: if on { "true".into() } else { "false".into() },
-            });
-            updated.push("network.quality_probe_enabled".into());
-        }
-        push_num!(
-            "network",
-            "quality_probe_timeout_ms",
-            net.get("quality_probe_timeout_ms"),
-            200,
-            30_000
-        );
-        push_num!(
-            "network",
-            "quality_probe_concurrency",
-            net.get("quality_probe_concurrency"),
-            1,
-            16
-        );
     }
 
     // Channel snapshot (`[snapshot]`). The switch is applied live right after a
@@ -7653,7 +7615,7 @@ pub async fn put_config_file_fields(
     if patches.is_empty() {
         return ApiResponse::<Value>::error_with_status(
             StatusCode::BAD_REQUEST,
-            "没有可写入的字段（结构化表单只接受：server.bind_address/port/unicast_session_idle_secs/admin_token_mode/admin_token、network.multicast_ttl/multicast_recv_buffer_mb/multicast_interface/unicast_interface/fcc_interface/igmp_leave_delay_ms/max_channels/max_subscriptions/stream_idle_timeout_secs/stream_slow_min_kbps/stream_slow_grace_secs/upstream_user_agent/upstream_referer/quality_probe_enabled/quality_probe_timeout_ms/quality_probe_concurrency、snapshot.enabled/ffmpeg_path/ffmpeg_args/timeout_ms/cache_ttl_ms/max_concurrent/max_width/prefer/gop_cache_kb）",
+            "没有可写入的字段（结构化表单只接受：server.bind_address/port/unicast_session_idle_secs/admin_token_mode/admin_token、network.multicast_ttl/multicast_recv_buffer_mb/multicast_interface/unicast_interface/fcc_interface/igmp_leave_delay_ms/max_channels/max_subscriptions/stream_idle_timeout_secs/stream_slow_min_kbps/stream_slow_grace_secs/upstream_user_agent/upstream_referer、snapshot.enabled/ffmpeg_path/ffmpeg_args/timeout_ms/cache_ttl_ms/max_concurrent/max_width/prefer/gop_cache_kb）",
         )
         .into_response();
     }
