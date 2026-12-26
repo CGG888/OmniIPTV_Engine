@@ -19,6 +19,11 @@ pub struct M3uEntry {
     pub catchup_source: Option<String>,
     /// `catchup-days="…"`.
     pub catchup_days: Option<u32>,
+    /// Other `#EXTINF` attributes carried by the imported source (for example
+    /// `tvg-source="组播"`), kept so an import → export round-trip never drops
+    /// tags this engine does not interpret. `tag` is excluded because it is
+    /// already represented by the `$tag` URL suffix.
+    pub extra: BTreeMap<String, String>,
 }
 
 impl M3uEntry {
@@ -34,6 +39,32 @@ impl M3uEntry {
         }
         if let Some(group) = &self.group {
             attrs.push(format!("group-title=\"{}\"", group));
+        }
+        for (k, v) in &self.extra {
+            let key = k.trim().to_ascii_lowercase();
+            if key.is_empty()
+                || matches!(
+                    key.as_str(),
+                    "tvg-id"
+                        | "tvg-name"
+                        | "tvg-logo"
+                        | "group-title"
+                        | "catchup"
+                        | "catchup-source"
+                        | "catchup-days"
+                        | "catchup-supported"
+                        | "catchup-window-days"
+                        | "tag"
+                )
+            {
+                continue;
+            }
+            let value = v
+                .replace('"', "'")
+                .replace(['\r', '\n'], " ")
+                .trim()
+                .to_string();
+            attrs.push(format!("{}=\"{}\"", key, value));
         }
         // Catch-up tags close the attribute list, so a playlist without them
         // keeps exactly the attribute order it had before they existed.
@@ -424,6 +455,7 @@ pub fn to_m3u_entries(parsed: &[ParsedM3uEntry]) -> Vec<M3uEntry> {
             catchup: p.catchup.clone(),
             catchup_source: p.catchup_source.clone(),
             catchup_days: p.catchup_days,
+            extra: p.extra.clone(),
         })
         .collect()
 }
@@ -553,6 +585,7 @@ http://example.com/test
     #[test]
     fn export_emits_catchup_tags_only_when_a_template_is_set() {
         let plain = M3uEntry {
+            extra: Default::default(),
             name: "CCTV-1".into(),
             url: "http://engine/http/10.0.0.5:8080/a.ts".into(),
             logo: None,
@@ -567,6 +600,7 @@ http://example.com/test
         assert!(no_tag.contains("group-title=\"央视\""), "{no_tag}");
 
         let with_tag = M3uEntry {
+            extra: Default::default(),
             catchup: Some("default".into()),
             catchup_source: Some("http://engine/http/gw/a.ts?starttime=${(b)YmdHMS}".into()),
             catchup_days: Some(7),
@@ -579,6 +613,7 @@ http://example.com/test
 
         // A template without an explicit mode still exports `catchup="default"`.
         let defaulted = M3uEntry {
+            extra: Default::default(),
             catchup: None,
             catchup_source: Some("http://engine/http/gw/a.ts?x=1".into()),
             catchup_days: None,

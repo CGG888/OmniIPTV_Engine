@@ -311,6 +311,97 @@ fn is_local_host(host: &str, local_ips: &HashSet<Ipv4Addr>) -> bool {
         .unwrap_or(false)
 }
 
+/// Rewrite `http://<this host>:<server port>/http/<authority>/<path>[?q]`
+/// (this engine's own HTTP proxy route, used by gateway-style M3U lists) to the
+/// direct operator URL `http://<authority>/<path>[?q]`.
+///
+/// Proxying it through the keyed `/play` handler would connect back to this
+/// engine pinned to the unicast interface (`SO_BINDTODEVICE pppoe-IPTV`), which
+/// cannot reach the LAN address and fails with a timeout; the catch-up template
+/// has the same shape, so replay must be unwrapped too.
+fn unwrap_self_http_proxy(
+    raw: &str,
+    local_ips: &HashSet<Ipv4Addr>,
+    self_port: u16,
+) -> Option<String> {
+    let t = raw.trim();
+    let (scheme, rest) = t.split_once("://")?;
+    if !scheme.eq_ignore_ascii_case("http") {
+        return None;
+    }
+    let (authority, path_query) = match rest.find(['/', '?']) {
+        Some(i) => (&rest[..i], &rest[i..]),
+        None => return None,
+    };
+    let (host, port) = match authority.rsplit_once(':') {
+        Some((h, p)) => (h, p.parse::<u16>().ok()?),
+        None => (authority, 80u16),
+    };
+    if port != self_port || !is_local_host(host, local_ips) {
+        return None;
+    }
+    let (path, query) = match path_query.split_once('?') {
+        Some((p, q)) => (p, Some(q)),
+        None => (path_query, None),
+    };
+    let inner = path.strip_prefix("/http/")?;
+    if inner.is_empty() {
+        return None;
+    }
+    let inner = if inner.contains('/') {
+        inner.to_string()
+    } else {
+        format!("{}/", inner)
+    };
+    Some(match query {
+        Some(q) if !q.is_empty() => format!("http://{}?{}", inner, q),
+        _ => format!("http://{}", inner),
+    })
+}
+
+/// A stored source that points at this engine's own `/http/<authority>/…`
+/// proxy route is a gateway-style spelling of the operator unicast URL. Unwrap
+/// its live target (and its catch-up template) so keyed playback/replay proxies
+/// straight to the operator instead of looping back to ourselves.
+fn unwrap_self_gateway_http(
+    record: &mut PlaybackSource,
+    src: &ChannelSource,
+    local_ips: &HashSet<Ipv4Addr>,
+    self_port: u16,
+) {
+    if record.kind != SourceKind::Http
+        || record.port != self_port
+        || !is_local_host(&record.host, local_ips)
+    {
+        return;
+    }
+    let Some(inner) = unwrap_self_http_proxy(&record.url, local_ips, self_port) else {
+        return;
+    };
+    let Some(parts) = parse_url_parts(&inner) else {
+        return;
+    };
+    record.scheme = parts.scheme;
+    record.host = parts.host;
+    record.port = parts.port;
+    record.path = parts.path;
+    record.fixed_query = parts.query;
+    let catchup = src
+        .catchup_source
+        .as_deref()
+        .map(str::trim)
+        .filter(|t| !t.is_empty())
+        .map(|t| unwrap_self_http_proxy(t, local_ips, self_port).unwrap_or_else(|| t.to_string()));
+    record.replay = parse_replay_target(
+        catchup.as_deref(),
+        &record.scheme,
+        &record.host,
+        record.port,
+        &record.path,
+        &record.fixed_query,
+    );
+}
+
 /// `http://<this host>:<server port>/(rtp|udp|live)/<group>:<port>?fcc=...`
 /// is this engine's own multicast gateway spelled as an HTTP URL. Proxying it
 /// over HTTP to ourselves puts a second TCP hop (and its backpressure) in the
@@ -729,6 +820,7 @@ async fn build_snapshot(
                 interface_profile,
             );
             retarget_self_gateway_multicast(&mut record, &src.url, &local_ips, self_port);
+            unwrap_self_gateway_http(&mut record, src, &local_ips, self_port);
             records.push((idx, record));
         }
 
@@ -1512,5 +1604,44 @@ mod tests {
         );
         retarget_self_gateway_multicast(&mut hls_rec, &hls.url, &ips, 8090);
         assert_eq!(hls_rec.kind, SourceKind::Http);
+    }
+
+    #[test]
+    fn self_gateway_http_proxy_url_is_unwrapped_for_keyed_playback_and_replay() {
+        let mut ips = HashSet::new();
+        ips.insert("12.12.12.254".parse::<Ipv4Addr>().unwrap());
+        let catchup = "http://12.12.12.254:8090/http/124.232.231.172:8089/000000002000/201500000063/index.m3u8?starttime=${(b)yyyyMMdd|UTC}T${(b)HHmmss|UTC}&endtime=${(e)yyyyMMdd|UTC}T${(e)HHmmss|UTC}";
+        let mut s = src(
+            1,
+            "http://12.12.12.254:8090/http/124.232.231.172:8089/000000002000/201500000063/index.m3u8?zte_offset=30&ispcode=2",
+            None,
+        );
+        s.catchup_source = Some(catchup.to_string());
+        let mut rec = build_source_record(
+            1,
+            "hnws",
+            "s1".into(),
+            0,
+            &s,
+            None,
+            0,
+            0,
+            SeekProfile::default(),
+        );
+        assert_eq!(rec.kind, SourceKind::Http);
+        assert_eq!(rec.host, "12.12.12.254");
+        unwrap_self_gateway_http(&mut rec, &s, &ips, 8090);
+        assert_eq!(rec.host, "124.232.231.172");
+        assert_eq!(rec.port, 8089);
+        assert_eq!(rec.path, "/000000002000/201500000063/index.m3u8");
+        assert_eq!(rec.fixed_query, "zte_offset=30&ispcode=2");
+        // `url` stays the stored source URL so catalog lookups by URL still hit.
+        assert_eq!(rec.url, s.url);
+        let replay = rec.replay.as_ref().expect("catch-up target parsed");
+        assert_eq!(replay.host, "124.232.231.172");
+        assert_eq!(replay.port, 8089);
+        assert_eq!(replay.path, "/000000002000/201500000063/index.m3u8");
+        assert!(replay.dynamic_template.contains("starttime=${(b)"));
+        assert!(replay.dynamic_template.contains("endtime=${(e)"));
     }
 }

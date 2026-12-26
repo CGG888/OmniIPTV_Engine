@@ -3623,9 +3623,30 @@ fn channel_identity(entry: &ParsedM3uEntry) -> String {
             }
         });
     match candidate {
-        Some(c) => c.to_lowercase(),
+        Some(c) => normalize_identity_twin(c).to_lowercase(),
         // Anonymous line (no id/name): identity by URL so it is stable.
         None => format!("url:{}", entry.url.trim().to_lowercase()),
+    }
+}
+
+/// Strip the unicast-twin marker from a playlist identity.
+///
+/// Playlists that pair a multicast line with its unicast twin often stamp the
+/// unicast line's `tvg-id` with a `-u` suffix (`201500000063-u`) while the
+/// multicast line keeps the bare id (`201500000063`). They are two sources of
+/// one channel; operator captures emit one shared tvg-id for every source of a
+/// channel, so manual imports must treat them as one identity too (otherwise
+/// the same channel is inserted twice — one multicast row, one unicast row).
+fn normalize_identity_twin(raw: &str) -> String {
+    let t = raw.trim();
+    let bytes = t.as_bytes();
+    if bytes.len() > 2
+        && bytes[bytes.len() - 2] == b'-'
+        && (bytes[bytes.len() - 1] == b'u' || bytes[bytes.len() - 1] == b'U')
+    {
+        t[..t.len() - 2].trim_end().to_string()
+    } else {
+        t.to_string()
     }
 }
 
@@ -4477,6 +4498,24 @@ pub(crate) async fn run_m3u_import(
                 {
                     names[i] = entry.name.trim().to_string();
                 }
+                // A merged multicast/unicast pair must keep the base tvg-id
+                // (without the `-u` twin marker) for EPG matching, even when
+                // the unicast line came first in the playlist.
+                if !official_import && !supplement_import {
+                    let current_is_twin = tvg_ids[i]
+                        .as_deref()
+                        .is_some_and(|t| normalize_identity_twin(t) != t.trim());
+                    if current_is_twin {
+                        if let Some(base) = entry
+                            .tvg_id
+                            .as_deref()
+                            .map(str::trim)
+                            .filter(|t| !t.is_empty() && normalize_identity_twin(t) == *t)
+                        {
+                            tvg_ids[i] = Some(base.to_string());
+                        }
+                    }
+                }
                 i
             }
             None => {
@@ -4612,9 +4651,22 @@ pub(crate) async fn run_m3u_import(
                 // the IPTV-interface flow keyed on its EPG id must still find the
                 // row a manual M3U import created (and vice versa): the same
                 // channel must converge instead of being inserted a second time.
-                import_key.as_deref() == Some(key.as_str())
-                    || epg.as_deref().map(|e| e.trim().to_lowercase()) == Some(key.to_string())
-                    || name.trim().to_lowercase() == *key
+                // Rows created before twin merging carry the `-u` unicast id as
+                // their key/epg; normalise it so a re-import collapses the old
+                // split pair into one channel instead of leaving a duplicate.
+                let key_lower = key.to_lowercase();
+                import_key
+                    .as_deref()
+                    .map(|k| {
+                        k.trim().to_lowercase() == key_lower
+                            || normalize_identity_twin(k).to_lowercase() == key_lower
+                    })
+                    .unwrap_or(false)
+                    || epg
+                        .as_deref()
+                        .map(|e| normalize_identity_twin(e).to_lowercase() == key_lower)
+                        .unwrap_or(false)
+                    || name.trim().to_lowercase() == key_lower
             })
             .map(|(n, _, _, _, _, _)| *n)
             .collect();
@@ -10599,5 +10651,141 @@ mod config_field_keys_tests {
                 "network field whitelist is missing {key}"
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod m3u_twin_merge_tests {
+    use super::*;
+    use omni_core_logic::settings::Settings;
+
+    async fn test_state(tag: &str) -> Arc<AppState> {
+        let path = std::env::temp_dir().join(format!(
+            "omni-twin-{}-{}-{}.db",
+            tag,
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let cfg = omni_core_logic::database::DatabaseConfig::sqlite(path.to_str().unwrap());
+        let pool = omni_core_logic::database::create_pool(&cfg).await.unwrap();
+        omni_core_logic::database::run_migrations(&pool)
+            .await
+            .unwrap();
+        Arc::new(
+            AppState::new(
+                pool,
+                Arc::new(Settings::default()),
+                "127.0.0.1:0".into(),
+                Arc::new(omni_core_network::ChannelRegistry::new(
+                    omni_core_network::ChannelCfg::new(None, 0, 0, 0),
+                )),
+                Arc::new(omni_core_network::SourcePolicy::new()),
+                crate::log_filter::DynLevelFilter::new("error"),
+                String::new(),
+                omni_core_network::PlaybackLookup::new(),
+            )
+            .await,
+        )
+    }
+
+    /// A manual M3U whose unicast twin carries a `-u` tvg-id suffix must group
+    /// into ONE channel with both sources (same as an operator capture whose
+    /// sources share one tvg-id), not two separate multicast/unicast channels.
+    #[tokio::test]
+    async fn manual_m3u_merges_multicast_and_unicast_twin_into_one_channel() {
+        let state = test_state("merge").await;
+        let playlist = concat!(
+            "#EXTM3U\n",
+            "#EXTINF:-1 tvg-id=\"201500000063\" tvg-name=\"CCTV1\" group-title=\"央视\" tvg-source=\"组播\",CCTV1\n",
+            "rtp://239.76.253.151:9000?fcc=124.232.149.47:15970\n",
+            "#EXTINF:-1 tvg-id=\"201500000063-u\" tvg-name=\"CCTV1\" group-title=\"央视\" tvg-source=\"单播\",CCTV1\n",
+            "http://124.232.231.172:8089/000000002000/201500000063/index.m3u8?zte_offset=30&ispcode=2\n"
+        );
+        run_m3u_import(
+            &state,
+            parse_m3u(playlist).unwrap(),
+            None,
+            true,
+            false,
+            None,
+        )
+        .await
+        .unwrap();
+        let rows: Vec<(i64, String, Option<String>, String)> = sqlx::query_as(
+            "SELECT number, name, epg_channel_id, sources FROM logical_channels ORDER BY number",
+        )
+        .fetch_all(&state.db)
+        .await
+        .unwrap();
+        assert_eq!(rows.len(), 1, "multicast and unicast twin must merge");
+        assert_eq!(rows[0].1, "CCTV1");
+        assert_eq!(
+            rows[0].2.as_deref(),
+            Some("201500000063"),
+            "the merged channel keeps the base tvg-id, not the -u twin"
+        );
+        let sources: Vec<Value> = serde_json::from_str(&rows[0].3).unwrap();
+        assert_eq!(sources.len(), 2);
+        assert!(sources[0]["url"].as_str().unwrap().starts_with("rtp://"));
+        assert!(sources[1]["url"].as_str().unwrap().starts_with("http://"));
+
+        // Re-importing the same list is idempotent: still one channel, two sources.
+        run_m3u_import(
+            &state,
+            parse_m3u(playlist).unwrap(),
+            None,
+            true,
+            false,
+            None,
+        )
+        .await
+        .unwrap();
+        let (n, src): (i64, String) =
+            sqlx::query_as("SELECT COUNT(*), COALESCE(MAX(sources), '[]') FROM logical_channels")
+                .fetch_one(&state.db)
+                .await
+                .unwrap();
+        assert_eq!(n, 1);
+        assert_eq!(serde_json::from_str::<Vec<Value>>(&src).unwrap().len(), 2);
+    }
+
+    /// A unicast line listed first still yields the base tvg-id after the
+    /// multicast line joins it.
+    #[tokio::test]
+    async fn unicast_first_still_uses_the_base_tvg_id() {
+        let state = test_state("order").await;
+        let playlist = concat!(
+            "#EXTM3U\n",
+            "#EXTINF:-1 tvg-id=\"201500000063-u\" tvg-name=\"CCTV1\",CCTV1\n",
+            "http://124.232.231.172:8089/000000002000/201500000063/index.m3u8\n",
+            "#EXTINF:-1 tvg-id=\"201500000063\" tvg-name=\"CCTV1\",CCTV1\n",
+            "rtp://239.76.253.151:9000\n"
+        );
+        run_m3u_import(
+            &state,
+            parse_m3u(playlist).unwrap(),
+            None,
+            true,
+            false,
+            None,
+        )
+        .await
+        .unwrap();
+        let rows: Vec<(String, Option<String>, String)> =
+            sqlx::query_as("SELECT name, epg_channel_id, sources FROM logical_channels")
+                .fetch_all(&state.db)
+                .await
+                .unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].1.as_deref(), Some("201500000063"));
+        assert_eq!(
+            serde_json::from_str::<Vec<Value>>(&rows[0].2)
+                .unwrap()
+                .len(),
+            2
+        );
     }
 }

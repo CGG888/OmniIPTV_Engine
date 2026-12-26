@@ -27,7 +27,7 @@
 //! absent row = enabled). Channel data comes straight from SQLite so the list
 //! always reflects what `/api/channels` reports.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 
 use axum::extract::{Query, RawQuery, State};
@@ -62,6 +62,9 @@ struct OutSource {
     /// Operator's own replay window in days (P1-4 diagnostics; export still
     /// advertises `catchup_days` with the weekly floor).
     catchup_window_days: Option<u32>,
+    /// Unrecognised `#EXTINF` attributes preserved from the import (`tvg-source`,
+    /// …); exported back so a round-trip does not drop them.
+    extra: BTreeMap<String, String>,
 }
 
 /// One channel row resolved for playlist output (all its sources kept).
@@ -83,6 +86,20 @@ struct OutChannel {
 pub fn is_unicast_url(url: &str) -> bool {
     let u = url.trim().to_ascii_lowercase();
     u.starts_with("http://") || u.starts_with("https://") || u.starts_with("rtsp://")
+}
+
+/// Is this live URL a multicast endpoint, whatever scheme it is written in?
+///
+/// Covers native `rtp://` / `udp://` and the gateway HTTP spelling
+/// `http://host:port/rtp/<group>:<port>` (also `/udp/`, `/live/`). A replay
+/// request must never be routed to such a source: the multicast front server
+/// has no past window (it answers 409), so channel catch-up must come from the
+/// channel's unicast source.
+pub(crate) fn is_multicast_live_url(url: &str) -> bool {
+    let u = url.trim().to_ascii_lowercase();
+    u.starts_with("rtp://")
+        || u.starts_with("udp://")
+        || omni_core_network::parse_multicast_addr(url.trim()).is_some()
 }
 
 /// Can the engine actually put itself in the path of this live URL?
@@ -143,6 +160,15 @@ fn raw_sources(sources_json: &str) -> Vec<OutSource> {
                     .get("catchup_window_days")
                     .and_then(|v| v.as_u64())
                     .map(|d| d.min(u32::MAX as u64) as u32),
+                extra: item
+                    .get("extra")
+                    .and_then(|e| e.as_object())
+                    .map(|o| {
+                        o.iter()
+                            .filter_map(|(k, v)| v.as_str().map(|s| (k.clone(), s.to_string())))
+                            .collect()
+                    })
+                    .unwrap_or_default(),
             });
         }
     }
@@ -909,7 +935,7 @@ impl ChannelReplay {
 pub fn channel_catchup(c: &OutChannel, base: &str, cfg: &CatchupCfg<'_>) -> Option<ChannelReplay> {
     let mut best: Option<(u8, ChannelReplay)> = None;
     for src in &c.sources {
-        if !engine_proxies_source(&src.url) {
+        if !engine_proxies_source(&src.url) || is_multicast_live_url(&src.url) {
             continue;
         }
         if let Some((mode, template, days)) = catchup_out_cfg(src, base, cfg) {
@@ -957,6 +983,7 @@ fn m3u_entry_for_source(
         catchup,
         catchup_source,
         catchup_days,
+        extra: src.extra.clone(),
     }
 }
 
@@ -1052,12 +1079,20 @@ fn keyed_channel_catchup(
 ) -> Option<(String, String, Option<u32>)> {
     let mut best: Option<(u8, (String, String, Option<u32>))> = None;
     for src in &c.sources {
-        if !engine_proxies_source(&src.url) || src.catchup_supported == Some(false) {
+        if !engine_proxies_source(&src.url)
+            || src.catchup_supported == Some(false)
+            || is_multicast_live_url(&src.url)
+        {
             continue;
         }
         let Some(rec) = snapshot.source_for_url(c.number as u32, &src.url) else {
             continue;
         };
+        if rec.kind == SourceKind::Multicast {
+            // Never build a replay template on the multicast source key: that
+            // route has no past window and answers 409.
+            continue;
+        }
         let dynamic = if let Some(r) = &rec.replay {
             Some(r.dynamic_template.clone())
         } else if src
@@ -1267,6 +1302,7 @@ async fn build_m3u(
                         catchup,
                         catchup_source,
                         catchup_days,
+                        extra: src.extra.clone(),
                     };
                     out.push_str(&entry.to_extinf());
                     out.push('\n');
@@ -1597,11 +1633,13 @@ pub async fn export_txt(
 mod tests {
     use super::{
         catchup_out, catchup_out_cfg, cctv_key, channel_catchup, engine_catchup_url,
-        engine_proxies_source, engine_url, epg_hint_url, group_rank, is_unicast_url,
-        legacy_export_permitted, m3u_entry_for_source, playlist_sources, raw_sources,
-        sort_channels, source_exports_catchup, synth_catchup_segment, url_with_tag, CatchupCfg,
-        OutChannel, OutSource,
+        engine_proxies_source, engine_url, epg_hint_url, group_rank, is_multicast_live_url,
+        is_unicast_url, legacy_export_permitted, m3u_entry_for_source, playlist_sources,
+        raw_sources, sort_channels, source_exports_catchup, synth_catchup_segment, url_with_tag,
+        CatchupCfg, OutChannel, OutSource,
     };
+
+    use std::collections::BTreeMap;
 
     const BASE: &str = "http://192.168.1.1:8080";
 
@@ -1613,6 +1651,7 @@ mod tests {
             logo: None,
             tvg: None,
             sources: vec![OutSource {
+                extra: Default::default(),
                 url: "rtp://239.1.1.1:1234".to_string(),
                 tag: None,
                 catchup: None,
@@ -1812,6 +1851,7 @@ mod tests {
     #[test]
     fn parameter_only_template_is_marked_append() {
         let src = OutSource {
+            extra: Default::default(),
             url: "http://10.0.0.5:8080/ch".into(),
             tag: None,
             catchup: Some("default".into()),
@@ -1828,6 +1868,7 @@ mod tests {
 
         // A full URL keeps the operator's own mode word and gets the engine origin.
         let full = OutSource {
+            extra: Default::default(),
             catchup: Some("shift".into()),
             catchup_source: Some("http://10.0.0.5:8080/ch?playseek=${(b)YmdHMS}".into()),
             ..src
@@ -1849,6 +1890,7 @@ mod tests {
             default_timezone: None,
         };
         let multicast = OutSource {
+            extra: Default::default(),
             url: "rtp://239.76.253.150:9000".into(),
             tag: None,
             catchup: None,
@@ -1861,6 +1903,7 @@ mod tests {
         assert!(!source_exports_catchup(&multicast.url, None, None, &cfg));
 
         let unicast = OutSource {
+            extra: Default::default(),
             url: "http://10.0.0.5:8080/ch".into(),
             tag: None,
             catchup: None,
@@ -1888,6 +1931,7 @@ mod tests {
 
         // A playlist template always wins over the fallback.
         let declared = OutSource {
+            extra: Default::default(),
             catchup_source: Some("http://gw/ch?playseek=${(b)YmdHMS}".into()),
             ..unicast
         };
@@ -1949,6 +1993,7 @@ mod tests {
     #[test]
     fn catchup_supported_false_suppresses_export() {
         let mut denied = OutSource {
+            extra: Default::default(),
             url: "http://10.0.0.5:8080/live.smil".into(),
             tag: None,
             catchup: Some("default".into()),
@@ -1974,6 +2019,7 @@ mod tests {
         // Channel with one denied source and one capable source: only the
         // capable one feeds the channel replay.
         let capable = OutSource {
+            extra: Default::default(),
             url: "http://10.0.0.6:8080/live.smil".into(),
             catchup_source: Some("http://10.0.0.6:8080/live.smil?playseek=${(b)YmdHMS}".into()),
             catchup_supported: Some(true),
@@ -2003,6 +2049,7 @@ mod tests {
     #[test]
     fn https_sources_are_not_advertised_as_catchup() {
         let https = OutSource {
+            extra: Default::default(),
             url: "https://cdn.example/live.m3u8".into(),
             tag: None,
             catchup: Some("default".into()),
@@ -2042,6 +2089,7 @@ mod tests {
             tagged("rtp://239.1.1.1:1234", "组播-HD-50fps", None),
             https,
             OutSource {
+                extra: Default::default(),
                 url: "http://10.0.0.5:8080/live.smil".into(),
                 tag: Some("单播-HD-50fps".into()),
                 catchup: Some("default".into()),
@@ -2075,6 +2123,7 @@ mod tests {
     #[test]
     fn catchup_is_unicast_only() {
         let unicast = OutSource {
+            extra: Default::default(),
             url: "http://10.0.0.5:8080/ch".into(),
             tag: None,
             catchup: Some("default".into()),
@@ -2091,6 +2140,7 @@ mod tests {
 
         // The same metadata on a multicast source produces no tags at all.
         let multicast = OutSource {
+            extra: Default::default(),
             url: "rtp://239.76.253.150:9000".into(),
             ..unicast
         };
@@ -2100,6 +2150,7 @@ mod tests {
 
         // A unicast source without a template stays untagged too.
         let no_template = OutSource {
+            extra: Default::default(),
             url: "http://10.0.0.5:8080/ch".into(),
             tag: None,
             catchup: None,
@@ -2166,6 +2217,7 @@ mod tests {
 
     fn tagged(url: &str, tag: &str, template: Option<&str>) -> OutSource {
         OutSource {
+            extra: Default::default(),
             url: url.to_string(),
             tag: Some(tag.to_string()),
             catchup: Some("default".to_string()),
@@ -2343,6 +2395,7 @@ mod tests {
         let mut mcast = tagged("rtp://239.1.1.1:1234", "组播-HD-50fps", None);
         mcast.catchup = None;
         let mut uni = OutSource {
+            extra: Default::default(),
             url: "http://10.0.0.5:8080/live.smil".to_string(),
             tag: Some("单播-HD-50fps".to_string()),
             catchup: Some("default".to_string()),
@@ -2926,5 +2979,79 @@ mod tests {
             &headers,
             None
         ));
+    }
+
+    /// The Hunan dual-source list attaches the same catch-up template to both
+    /// the multicast and the unicast line. Once the import merges them into one
+    /// channel, every exported entry must carry the channel replay (pointing at
+    /// the unicast source), and the original `tvg-source` tag must survive the
+    /// round-trip.
+    #[test]
+    fn merged_dual_source_channel_exports_catchup_and_extra_tags_on_both_entries() {
+        let mcast_url = "http://12.12.12.254:8090/rtp/239.76.253.151:9000?fcc=124.232.149.47:15970";
+        let uni_url = "http://12.12.12.254:8090/http/124.232.231.172:8089/000000002000/201500000063/index.m3u8?zte_offset=30&ispcode=2";
+        let tpl = "http://12.12.12.254:8090/http/124.232.231.172:8089/000000002000/201500000063/index.m3u8?starttime=${(b)yyyyMMdd|UTC}T${(b)HHmmss|UTC}&endtime=${(e)yyyyMMdd|UTC}T${(e)HHmmss|UTC}";
+        assert!(is_multicast_live_url(mcast_url));
+        assert!(!is_multicast_live_url(uni_url));
+
+        let mut mcast = OutSource {
+            url: mcast_url.into(),
+            tag: None,
+            catchup: Some("default".into()),
+            catchup_source: Some(tpl.into()),
+            catchup_days: None,
+            catchup_supported: None,
+            catchup_window_days: None,
+            extra: BTreeMap::from([("tvg-source".to_string(), "组播".to_string())]),
+        };
+        // Even a multicast line that carries catch-up metadata must never be
+        // chosen as the channel's replay source.
+        mcast.catchup_source = Some(tpl.into());
+        let uni = OutSource {
+            url: uni_url.into(),
+            tag: None,
+            catchup: Some("default".into()),
+            catchup_source: Some(tpl.into()),
+            catchup_days: None,
+            catchup_supported: None,
+            catchup_window_days: None,
+            extra: BTreeMap::from([("tvg-source".to_string(), "单播".to_string())]),
+        };
+        let c = OutChannel {
+            number: 1,
+            name: "CCTV1".into(),
+            group: Some("央视".into()),
+            logo: None,
+            tvg: Some("201500000063".into()),
+            sources: vec![mcast, uni],
+        };
+        let replay = channel_catchup(&c, BASE, &CatchupCfg::off()).expect("unicast feeds replay");
+        assert!(
+            replay.template.contains("124.232.231.172:8089"),
+            "{}",
+            replay.template
+        );
+        assert!(
+            !replay.template.contains("239.76.253.151"),
+            "replay must not point at the multicast source: {}",
+            replay.template
+        );
+        for (i, src) in c.sources.iter().enumerate() {
+            let entry = m3u_entry_for_source(&c, src, i, false, BASE, Some(&replay));
+            let extinf = entry.to_extinf();
+            assert!(
+                extinf.contains("catchup=\"default\""),
+                "entry {i} lost catchup: {extinf}"
+            );
+            assert!(
+                extinf.contains("catchup-source="),
+                "entry {i} lost catchup-source: {extinf}"
+            );
+            let expect_tag = if i == 0 { "组播" } else { "单播" };
+            assert!(
+                extinf.contains(&format!("tvg-source=\"{expect_tag}\"")),
+                "entry {i} lost tvg-source: {extinf}"
+            );
+        }
     }
 }
