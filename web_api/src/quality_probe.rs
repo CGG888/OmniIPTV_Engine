@@ -1,9 +1,14 @@
-//! SPS quality probe API.
+//! SPS quality probe API — the gap filler for sources that carry no label.
 //!
-//! Reads a source's real resolution / frame rate from the stream itself (see
-//! [`omni_core_network::quality_probe`]) and persists it on the source, so an
-//! imported list can carry quality tails without trusting whatever the playlist
-//! claimed.
+//! Reads a source's real resolution from the stream itself (see
+//! [`omni_core_network::quality_probe`]) and persists it on the source, so a
+//! third-party / supplement / hand-imported source can carry a quality tail
+//! like the captured ones do.
+//!
+//! Sources that already carry a label from the capture or the import are
+//! skipped by default (see [`already_labelled`]); `?all=1` re-measures
+//! everything and the measured class then wins, with the captured tail kept as
+//! `extra.portal_tag`.
 //!
 //! The probe pulls real traffic — a 4K source is ~24 Mbps — so it is gated by
 //! `[network] quality_probe_enabled` and bounded by
@@ -266,8 +271,20 @@ fn already_labelled(item: &Value) -> bool {
     present("tag") || present("quality")
 }
 
-/// Write the probe result onto one source item. An existing `extra.tag` is
-/// never overwritten: a portal-captured tag is more authoritative than a probe.
+/// Write the probe result onto one source item.
+///
+/// A measured class wins over the captured label (the capture's own wording is
+/// kept as `extra.portal_tag` so nothing is lost), and the tail is deliberately
+/// `<mode>-<quality>` only: the frame rate is unreliable on this path (HEVC
+/// falls back to PTS deltas, and a probe that returns on the first SPS has only
+/// a handful of samples), so it must never reach an exported tail. It is still
+/// recorded in `extra.fps` for later use.
+///
+/// The default endpoints never reach a labelled source (see
+/// [`already_labelled`]); overwriting therefore only happens on an explicit
+/// `?all=1` re-measure. A tail written by an earlier probe (the source already
+/// carries `extra.quality`) is replaced without a `portal_tag` copy, so
+/// `portal_tag` always means "what the capture/import said".
 fn apply_outcome(item: &mut Value, outcome: &ProbeOutcome) -> Option<Value> {
     let info = outcome.info.as_ref()?;
     let mut extra: Map<String, Value> = item
@@ -275,6 +292,13 @@ fn apply_outcome(item: &mut Value, outcome: &ProbeOutcome) -> Option<Value> {
         .and_then(|v| v.as_object())
         .cloned()
         .unwrap_or_default();
+    let already_probed = extra.contains_key("quality");
+    let previous_tag = extra
+        .get("tag")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|t| !t.is_empty())
+        .map(str::to_string);
     extra.insert("quality".into(), json!(info.quality().label()));
     extra.insert("width".into(), json!(info.width));
     extra.insert("height".into(), json!(info.height));
@@ -282,21 +306,19 @@ fn apply_outcome(item: &mut Value, outcome: &ProbeOutcome) -> Option<Value> {
     if let Some(fps) = outcome.fps() {
         extra.insert("fps".into(), json!((fps * 100.0).round() / 100.0));
     }
-    if !extra.contains_key("tag") {
-        let url = item.get("url").and_then(|v| v.as_str()).unwrap_or("");
-        let mode = if multicast_target(url).is_some() {
-            "组播"
-        } else {
-            "单播"
-        };
-        // The tail is deliberately `<mode>-<quality>` only: the frame rate is
-        // unreliable on this path (HEVC falls back to PTS deltas, and a probe
-        // that returns on the first SPS has only a handful of samples), so it
-        // must never reach an exported tail. It is still recorded in
-        // `extra.fps` for later use.
-        let tag = format!("{}-{}", mode, info.quality().label());
-        extra.insert("tag".into(), json!(tag));
+    let url = item.get("url").and_then(|v| v.as_str()).unwrap_or("");
+    let mode = if multicast_target(url).is_some() {
+        "组播"
+    } else {
+        "单播"
+    };
+    let tag = format!("{}-{}", mode, info.quality().label());
+    if let Some(previous) = previous_tag {
+        if previous != tag && !already_probed && !extra.contains_key("portal_tag") {
+            extra.insert("portal_tag".into(), json!(previous));
+        }
     }
+    extra.insert("tag".into(), json!(tag));
     let summary = json!({
         "quality": info.quality().label(),
         "width": info.width,
@@ -587,7 +609,7 @@ mod tests {
     }
 
     #[test]
-    fn writes_quality_and_keeps_an_existing_tag() {
+    fn writes_quality_and_keeps_the_captured_tail_as_portal_tag() {
         let outcome = ProbeOutcome {
             info: Some(omni_core_network::sps::VideoInfo {
                 codec: "h264",
@@ -607,12 +629,25 @@ mod tests {
         assert_eq!(item["extra"]["tag"], json!("组播-HD"));
         assert_eq!(item["extra"]["fps"], json!(50.0));
 
+        // A forced re-measure wins over the captured label, which is kept as
+        // `portal_tag` so the operator's own wording is never lost.
         let mut tagged = json!({
             "url": "rtp://239.76.253.151:9000",
             "extra": {"tag": "组播-HD-50fps"}
         });
         apply_outcome(&mut tagged, &outcome);
-        assert_eq!(tagged["extra"]["tag"], json!("组播-HD-50fps"));
+        assert_eq!(tagged["extra"]["tag"], json!("组播-HD"));
+        assert_eq!(tagged["extra"]["portal_tag"], json!("组播-HD-50fps"));
+
+        // A tail written by an earlier probe is replaced without a bogus
+        // `portal_tag`, and an existing `portal_tag` is never overwritten.
+        let mut reprobed = json!({
+            "url": "rtp://239.76.253.151:9000",
+            "extra": {"tag": "组播-SD", "quality": "SD", "portal_tag": "组播-SD-25fps"}
+        });
+        apply_outcome(&mut reprobed, &outcome);
+        assert_eq!(reprobed["extra"]["tag"], json!("组播-HD"));
+        assert_eq!(reprobed["extra"]["portal_tag"], json!("组播-SD-25fps"));
     }
 
     #[test]

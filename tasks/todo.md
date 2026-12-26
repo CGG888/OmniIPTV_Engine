@@ -5955,3 +5955,10 @@ reqwest 默认读取 `HTTP_PROXY`/`HTTPS_PROXY`/`ALL_PROXY`/`NO_PROXY`，路由�
 - 依据：广东门户（346 源）vs 实测 154 源一致 102（66.2%）/ 不一致 52（33.8%）；探测 574 源中 408 源无门户条目。
 - 验证：WSL `cargo fmt --all -- --check` 通过；`cargo test --workspace --no-fail-fast` **430 passed / 0 failed**（59/124/10/236/1）。
 - 遗留：两地重新出包部署、探测脏数据 4 例加闸门、组播字节上限、`?all=1` 是否覆盖门户标签、R7 重新定义、推送仍阻塞。
+
+## Review（2026-12-27 01:05，覆盖策略：实测为准）
+
+- 用户决定：`?all=1` 强制重测时**实测画质覆盖 `extra.tag`**，原抓取/导入标签存 `extra.portal_tag`（仅对未探测过的源写一次；已探测过的源直接替换）；默认补缺仍不碰已有标签；导出只用 `extra.tag`。
+- 代码：`web_api/src/quality_probe.rs::apply_outcome` 改为总是写 tag + 条件写 `portal_tag`；单测改名/扩展为 `writes_quality_and_keeps_the_captured_tail_as_portal_tag`；模块说明改为「无标签源的补缺者」。
+- 用户同时决定：探测护栏（宽高闸门 / 组播字节上限）**暂不加**；**只出包不部署**；**门禁已跑、暂不推送**。
+- 验证：WSL `cargo fmt --all -- --check` 通过；`cargo test --workspace --no-fail-fast` **430 passed / 0 failed**（59/124/10/236/1）。
