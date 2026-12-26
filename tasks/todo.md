@@ -5962,3 +5962,13 @@ reqwest 默认读取 `HTTP_PROXY`/`HTTPS_PROXY`/`ALL_PROXY`/`NO_PROXY`，路由�
 - 代码：`web_api/src/quality_probe.rs::apply_outcome` 改为总是写 tag + 条件写 `portal_tag`；单测改名/扩展为 `writes_quality_and_keeps_the_captured_tail_as_portal_tag`；模块说明改为「无标签源的补缺者」。
 - 用户同时决定：探测护栏（宽高闸门 / 组播字节上限）**暂不加**；**只出包不部署**；**门禁已跑、暂不推送**。
 - 验证：WSL `cargo fmt --all -- --check` 通过；`cargo test --workspace --no-fail-fast` **430 passed / 0 failed**（59/124/10/236/1）。
+
+## Review（2026-12-27 00:40，门禁 + 出包，不部署不推送）
+
+- 启动本地门禁 agent（`node tools/dsh-wsl-agent/agent/wsl-agent.mjs --no-auto`，端口 18783），`POST /gate` 于 `0bc6b30`：
+  sync 2.9s → check 17.7s → test 54.5s → build mipsel 129.0s，**全部通过（205.9 s）**。
+- mipsel 产物 ✅ `omniiptv-engine-0.1.11-local-0bc6b30-openwrt-mipsel.tar.gz`（5,714,531 B，sha256 `32c6aadd…d6c536`；二进制 13,058,924 B = 12.45 MiB，ELF32 MIPS32 rel2 静态 stripped，INTERP=0 NEEDED=0）。
+- amd64 产物 ⚠️ `omniiptv-engine-0.1.11-local-0bc6b30-openwrt-amd64.tar.gz`（6,355,910 B，sha256 `494d4e6a…8484cf7`；ELF64 x86-64 stripped，INTERP=0 NEEDED=0），
+  但**二进制 13,788,104 B > 预算 13,631,488 B（+156,616 B）→ 体积门禁判红**。
+- 按用户决定：**未部署、未推送**。附带发现：agent `POST /pull` 拉 amd64 包得到截断 6,291,456 B（改从 WSL `dist/` 直接拷贝后 `gzip -t` 通过），工具侧问题未修。
+- 待决策：amd64 体积（上调预算 / 瘦身 / 只发 mipsel）。
