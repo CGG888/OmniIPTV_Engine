@@ -8,11 +8,11 @@
 //! exported URL. Requests are served from an immutable snapshot; rebuilds swap
 //! it atomically after a DB commit.
 
+use omni_compat::AtomicU64;
 use std::collections::{HashMap, HashSet};
 use std::net::Ipv4Addr;
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, RwLock};
-use omni_compat::AtomicU64;
 
 use omni_core_logic::channel_manager::{Channel, ChannelSource};
 use omni_core_logic::settings::Settings;

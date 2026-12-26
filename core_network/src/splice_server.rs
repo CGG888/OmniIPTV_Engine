@@ -1056,6 +1056,18 @@ fn handle_rtp_subscribe(
         );
         if outcome == FccOutcome::ClientGone {
             registry.clear_fcc_pending(&key);
+            registry.set_fcc_phase(&key, 0);
+            // Stop the operator's unicast feed as well: the client is gone, and
+            // leaving the FCC server pushing a burst at a closed socket keeps
+            // the uplink double-pulled (and the next connection may be refused).
+            if sess.should_terminate() {
+                sess.send_term(0);
+                info!(
+                    "FCC {}:{} termination (FMT5 seqn=0) sent after client {} left during FCC — \
+                     releasing the operator's unicast feed",
+                    multicast_ip, port, peer
+                );
+            }
             info!(
                 "stream {}:{} client {} left during FCC",
                 multicast_ip, port, peer
@@ -1075,6 +1087,16 @@ fn handle_rtp_subscribe(
                 registry.fcc_traffic(&key).as_ref(),
             );
         }
+        // Publish the final FCC phase only now: 3 when the client really is on
+        // multicast (server sync, seamless rendezvous, or a flushed forced
+        // hand-over / re-anchor), 4 only when the operator refused/failed and
+        // the channel falls back to plain multicast.
+        let end_phase = fcc_end_phase(
+            sess.state(),
+            handover.as_ref().is_some_and(|h| h.met()),
+            handover.as_ref().is_some_and(|h| h.released() || h.armed()),
+        );
+        registry.set_fcc_phase(&key, end_phase);
         // Tell the operator's FCC server where we are: the sequence the client's
         // stream **really** continues at — the first frame the hand-off flush
         // handed over (see [`term_stop_seq`]; the reference's "first multicast
@@ -1467,8 +1489,14 @@ fn rate_collapse_step(bps: f64, peak: f64, slow: u32) -> (f64, u32, bool) {
 /// (seamless) rendezvous means the client is actually on the multicast group;
 /// a unicast phase that ended on a deadline / rate collapse must not be
 /// reported as "multicast" while the player is still frozen.
-fn fcc_end_phase(state: fcc::State, rendezvous_met: bool) -> u8 {
-    if state == fcc::State::Multicast || rendezvous_met {
+fn fcc_end_phase(state: fcc::State, rendezvous_met: bool, released: bool) -> u8 {
+    // The client is on the multicast stream once the rx thread has flushed the
+    // hand-over (released), or the server confirmed the sync (Multicast), or
+    // the rendezvous was the arithmetic continuation. A forced arm that the rx
+    // thread already flushed (possibly via re-anchor) is also "on multicast" —
+    // reporting 4 ("refused") there made the panel show a failed FCC forever
+    // after a perfectly working switch.
+    if state == fcc::State::Multicast || rendezvous_met || released {
         3
     } else {
         4
@@ -2177,13 +2205,11 @@ fn fcc_prelude(
     if devnull >= 0 {
         unsafe { libc::close(devnull) };
     }
-    // Final phase for /status: 3 = the client is on multicast now, 4 = the
-    // operator would not serve it (channel plays as plain multicast).
-    // `UnicastActive`/`UnicastPending` are NOT multicast: reporting 3 for a
-    // deadline/rate-collapse exit made the panel claim the switch had happened
-    // while the player was still on the (stopped) unicast feed.
-    let end_phase = fcc_end_phase(sess.state(), handover.as_ref().is_some_and(|h| h.met()));
-    registry.set_fcc_phase(key, end_phase);
+    // The final /status phase is published by the caller **after** the
+    // hand-over wait/flush: at this point the burst may have ended before the
+    // multicast rendezvous, so the switch has not happened yet (reporting here
+    // made a seamless handover that completed during `fcc_handover_wait` stay
+    // "refused" in the panel).
     // What the burst actually delivered to this socket: upstream gaps (the one
     // defect no other counter can see) and whether it started on an I-frame.
     continuity.report(mcast_ip, mcast_port, "burst");
@@ -3158,11 +3184,26 @@ mod tests {
 
     #[test]
     fn fcc_end_phase_reports_multicast_only_after_a_real_handover() {
-        assert_eq!(fcc_end_phase(crate::fcc::State::Requested, false), 4);
-        assert_eq!(fcc_end_phase(crate::fcc::State::UnicastPending, false), 4);
-        assert_eq!(fcc_end_phase(crate::fcc::State::UnicastActive, false), 4);
-        assert_eq!(fcc_end_phase(crate::fcc::State::Failed, false), 4);
-        assert_eq!(fcc_end_phase(crate::fcc::State::Multicast, false), 3);
-        assert_eq!(fcc_end_phase(crate::fcc::State::UnicastActive, true), 3);
+        assert_eq!(fcc_end_phase(crate::fcc::State::Requested, false, false), 4);
+        assert_eq!(
+            fcc_end_phase(crate::fcc::State::UnicastPending, false, false),
+            4
+        );
+        assert_eq!(
+            fcc_end_phase(crate::fcc::State::UnicastActive, false, false),
+            4
+        );
+        assert_eq!(fcc_end_phase(crate::fcc::State::Failed, false, false), 4);
+        assert_eq!(fcc_end_phase(crate::fcc::State::Multicast, false, false), 3);
+        assert_eq!(
+            fcc_end_phase(crate::fcc::State::UnicastActive, true, false),
+            3
+        );
+        // Forced arm / deadline hand-over that the rx thread already flushed:
+        // the client is on multicast (possibly after a re-anchor), not refused.
+        assert_eq!(
+            fcc_end_phase(crate::fcc::State::UnicastActive, false, true),
+            3
+        );
     }
 }

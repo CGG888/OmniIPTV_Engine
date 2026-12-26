@@ -4765,28 +4765,48 @@ fn channel_rx_loop_inner(channel: &Arc<Channel>) {
                                         salvage_handover_window(&queued, needed_start, seam_ok)
                                     })
                                     .flatten()
-                                    .filter(|p| p.tail_start.is_some());
+                                    // A prefix-only plan is still valuable: it keeps
+                                    // the picture alive up to the hole and re-anchors
+                                    // on the next live IDR instead of freezing from
+                                    // now until that IDR arrives.
+                                    .filter(|p| {
+                                        p.prefix_end > needed_start || p.tail_start.is_some()
+                                    });
                                 if let Some(plan) = salvage {
-                                    let tail_start = plan.tail_start.expect("filtered");
+                                    let tail_start = plan.tail_start;
                                     let prefix_out = plan.prefix_end.saturating_sub(needed_start);
-                                    let tail_out = queued.len().saturating_sub(tail_start);
-                                    let clock_shift = salvage_clock_shift(
-                                        &queued,
-                                        needed_start,
-                                        plan.prefix_end,
-                                        tail_start,
-                                        h.delivered_video_pts(),
-                                    );
-                                    info!(
-                                        "handover subscriber #{}: salvaging {} contiguous prefix \
-                                         frame(s) before the first hole + {} cached decodable \
-                                         frames from the IDR suffix after the last hole \
-                                         (seq {:?}), avoiding the re-anchor freeze",
-                                        sub.id,
-                                        prefix_out,
-                                        tail_out,
-                                        queued.get(tail_start).map(|(s, _)| s.seq)
-                                    );
+                                    let tail_out = tail_start
+                                        .map(|t| queued.len().saturating_sub(t))
+                                        .unwrap_or(0);
+                                    let clock_shift = tail_start.and_then(|t| {
+                                        salvage_clock_shift(
+                                            &queued,
+                                            needed_start,
+                                            plan.prefix_end,
+                                            t,
+                                            h.delivered_video_pts(),
+                                        )
+                                    });
+                                    if let Some(t) = tail_start {
+                                        info!(
+                                            "handover subscriber #{}: salvaging {} contiguous prefix \
+                                             frame(s) before the first hole + {} cached decodable \
+                                             frames from the IDR suffix after the last hole \
+                                             (seq {:?}), avoiding the re-anchor freeze",
+                                            sub.id,
+                                            prefix_out,
+                                            tail_out,
+                                            queued.get(t).map(|(s, _)| s.seq)
+                                        );
+                                    } else {
+                                        info!(
+                                            "handover subscriber #{}: salvaging {} contiguous prefix \
+                                             frame(s) before the first hole; no cached decodable \
+                                             suffix — delivering the prefix and re-anchoring on the \
+                                             next live IDR",
+                                            sub.id, prefix_out
+                                        );
+                                    }
                                     sub.hold_queue.clear();
                                     sub.reanchor_probe.clear();
                                     sub.await_restart = None;
@@ -4795,8 +4815,9 @@ fn channel_rx_loop_inner(channel: &Arc<Channel>) {
                                     if !injected_cached {
                                         let mut has_pat = false;
                                         let mut has_pmt = false;
-                                        for idx in (needed_start..plan.prefix_end)
-                                            .chain(tail_start..queued.len())
+                                        let tail_range =
+                                            tail_start.map(|t| t..queued.len()).unwrap_or(0..0);
+                                        for idx in (needed_start..plan.prefix_end).chain(tail_range)
                                         {
                                             for p in queued[idx].1.chunks_exact(TS_PACKET_SIZE) {
                                                 match psi_kind(p, None) {
@@ -4839,33 +4860,56 @@ fn channel_rx_loop_inner(channel: &Arc<Channel>) {
                                     if let Some(continuity) = sub.continuity.as_mut() {
                                         continuity.begin_splice();
                                     }
-                                    // From the IDR onward every frame carries the
-                                    // subscriber's compressed timeline (including
-                                    // audio and PCR, so A/V sync is preserved).
-                                    for idx in tail_start..queued.len() {
-                                        let (entry_stamp, bytes) = &queued[idx];
-                                        if queued_out == 0 {
-                                            h.set_flush_first(*entry_stamp);
+                                    if let Some(t) = tail_start {
+                                        // From the IDR onward every frame carries the
+                                        // subscriber's compressed timeline (including
+                                        // audio and PCR, so A/V sync is preserved).
+                                        for idx in t..queued.len() {
+                                            let (entry_stamp, bytes) = &queued[idx];
+                                            if queued_out == 0 {
+                                                h.set_flush_first(*entry_stamp);
+                                            }
+                                            sub.queue_pending(Some(*entry_stamp), bytes);
+                                            queued_out += 1;
                                         }
-                                        sub.queue_pending(Some(*entry_stamp), bytes);
-                                        queued_out += 1;
-                                    }
-                                    // The frame that triggered this flush is not in
-                                    // the hold snapshot yet. Append it after the
-                                    // rescued suffix unless the client already has
-                                    // it; dropping it would create a fresh seam hole.
-                                    let already_delivered = stamp.is_some_and(|s| {
-                                        target.is_some_and(|t| s.seq.wrapping_sub(t) as i16 <= 0)
-                                    });
-                                    if !matches!(verdict, Some(Observe::Caught))
-                                        && !already_delivered
-                                    {
-                                        if let Some(s) = stamp {
-                                            sub.queue_pending(Some(s), frame);
-                                        } else {
-                                            sub.queue_pending(None, frame);
+                                        // The frame that triggered this flush is not in
+                                        // the hold snapshot yet. Append it after the
+                                        // rescued suffix unless the client already has
+                                        // it; dropping it would create a fresh seam hole.
+                                        let already_delivered = stamp.is_some_and(|s| {
+                                            target
+                                                .is_some_and(|t| s.seq.wrapping_sub(t) as i16 <= 0)
+                                        });
+                                        if !matches!(verdict, Some(Observe::Caught))
+                                            && !already_delivered
+                                        {
+                                            if let Some(s) = stamp {
+                                                sub.queue_pending(Some(s), frame);
+                                            } else {
+                                                sub.queue_pending(None, frame);
+                                            }
+                                            queued_out += 1;
                                         }
-                                        queued_out += 1;
+                                    } else {
+                                        // No decodable suffix in the buffered window:
+                                        // after the clean prefix the decoder needs a
+                                        // fresh random-access frame. Hand the triggering
+                                        // frame to the re-anchor probe (never write it
+                                        // mid-GOP) and let the live stream resume on the
+                                        // next IDR.
+                                        sub.await_restart = Some(now + REANCHOR_WAIT);
+                                        let already_delivered = stamp.is_some_and(|s| {
+                                            target
+                                                .is_some_and(|t| s.seq.wrapping_sub(t) as i16 <= 0)
+                                        });
+                                        if !matches!(verdict, Some(Observe::Caught))
+                                            && !already_delivered
+                                        {
+                                            sub.reanchor_probe.push_back((
+                                                stamp.unwrap_or(RtpStamp { seq: 0, ts: 0 }),
+                                                frame.to_vec(),
+                                            ));
+                                        }
                                     }
                                     sub.pending_since = Some(now);
                                     sub.pending_peak = sub.pending.len();
