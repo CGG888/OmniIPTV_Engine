@@ -5706,3 +5706,29 @@ iStore 包与元数据格式校验通过，但桌面入口集成与真机安装�
 
 
 > 最后更新：2026-12-25 17:21
+
+
+# [2026-12-26] [fix]：FCC 切组播播放不顺畅/异常排查与最小修复
+
+## 背景
+
+用户要求基于现有实现排查并修复 FCC 切组播时播放不顺畅或异常；不得删减现有功能、降低能力或重复新增 FCC 功能规避；需对比 rtp2httpd 在 HTTP 单播下正常、Omni 出现同类异常的实现差异，定位根因，给出最小范围修改方案与必要验证点。现场证据：rtp2httpd 无 FCC 时流畅；Omni /rtp/…?fcc= 出画面即卡住、面板显示已切组播；3 并发带 FCC rxFCC/rxMC 双高、CPU 94.3%。
+
+## 任务清单
+
+- [x] 1. [fcc/handover]：对比 rtp2httpd FCC 切组播实现，读 core_network 切换链路（fcc_prelude / fcc_handover_wait / Handover / subscribe_direct_hold / splice_pipe_to_tcp），定位代码级根因。
+- [x] 2. [core_network]：最小范围修复（不删功能 / 不降能力 / 不重复新增 FCC 能力），补必要单测。
+- [ ] 3. [verify]：WSL cargo fmt + check + test，给出 FCC 切组播的必要验证点与改前/改后证据。
+- [ ] 4. [docs/commit]：同步开发参考 / 更新日志 / 台账，英文 commit 并推送 github/main，回查 CI 结论。
+
+## Review
+
+2026-12-26 15:42：任务登记，开始实施。
+
+> 最后更新：2026-12-26 15:42
+
+2026-12-26 15:50：清单 1 完成。对比 rtp2httpd fcc.c/stream.c：其切换由 FMT4 同步通知或数据空闲超时驱动，单播送到 term_seqn(首个组播序号+2) 才 complete_unicast，单播/组播共用同一 conn/reorder/pending 输出队列；Omni 为 early-join-in-hold + 跨流序号 rendezvous + 两条独立写路径，并用 FMT3 声明的 speed_after_sync_bps 作绝对速率阈值提前结束单播。
+
+2026-12-26 15:55：清单 2 完成。core_network/src/splice_server.rs 最小修复：新增 rate_collapse_step（实测峰值 + 连续 2 个塌陷窗口确认，不再依赖 FMT3 声明速率）、fcc_end_phase（仅 Multicast 或 handover.met() 才报 phase=3），补 2 项纯逻辑单测；未删任何功能/能力，未新增 FCC 能力。rustfmt --check 与 git diff --check 通过。第 3 项 cargo fmt/check/test 受本机 WSL 无 Rust 工具链限制（Windows 原生禁止跑 Linux-only 代码），待 CI/WSL 门禁执行。第 4 项待提交与推送。
+
+> 最后更新：2026-12-26 15:55

@@ -1253,6 +1253,10 @@ fn parse_fcc(query: Option<&str>) -> Option<SocketAddr> {
 /// slow trickle more room to close the gap (the FMT4 sync path exits earlier).
 const HANDOVER_WAIT: Duration = Duration::from_millis(4000);
 
+/// Consecutive collapsed rate windows before the burst is declared over.
+/// A single slow window is a scheduler/reorder hiccup, not the end of the burst.
+const RATE_COLLAPSE_SAMPLES: u32 = 2;
+
 /// How long the session waits for the rx thread to publish the hand-over flush.
 ///
 /// The verdict lines and the FMT5 stop sequence are based on the frame the flush
@@ -1443,6 +1447,34 @@ fn settle_release(handover: &Arc<Handover>) {
     }
 }
 
+/// One delivery-rate sample: update the observed peak, count consecutive
+/// collapsed windows and report whether the burst is confirmed over.
+///
+/// Pure logic so the decision can be unit-tested without sockets: the burst's
+/// real peak is learned from incoming data, and a single slow window (scheduler
+/// hiccup, reorder gap) must not end the unicast phase.
+fn rate_collapse_step(bps: f64, peak: f64, slow: u32) -> (f64, u32, bool) {
+    let peak = peak.max(bps);
+    let slow = if peak > 0.0 && bps < peak * fcc::RATE_MIN_RATIO {
+        slow.saturating_add(1)
+    } else {
+        0
+    };
+    (peak, slow, slow >= RATE_COLLAPSE_SAMPLES)
+}
+
+/// Final `/status` FCC phase. Only a received sync notification or a completed
+/// (seamless) rendezvous means the client is actually on the multicast group;
+/// a unicast phase that ended on a deadline / rate collapse must not be
+/// reported as "multicast" while the player is still frozen.
+fn fcc_end_phase(state: fcc::State, rendezvous_met: bool) -> u8 {
+    if state == fcc::State::Multicast || rendezvous_met {
+        3
+    } else {
+        4
+    }
+}
+
 /// Run the FCC unicast phase, forwarding media to the client until the
 /// multicast feed has caught up with it.
 ///
@@ -1527,6 +1559,13 @@ fn fcc_prelude(
     // Bytes received from the locked node inside the current rate sample.
     let mut sample_start = started;
     let mut sample_bytes = 0u64;
+    // Observed burst peak (bits/s) and consecutive collapsed windows. The FMT 3
+    // `speed_after_sync_bps` is only the operator's declared rate: on ZTE
+    // platforms it does not describe the burst actually delivered, so anchoring
+    // the collapse test on it ended the unicast phase right after the player's
+    // first picture and stranded the handover rendezvous.
+    let mut peak_bps = 0.0f64;
+    let mut slow_samples = 0u32;
     // Why the unicast phase ended (for the summary line).
     let mut end_reason = "phase deadline";
     let mut outcome = FccOutcome::Multicast;
@@ -1596,19 +1635,29 @@ fn fcc_prelude(
             // *trickling* (~3 Mbps against a 9.2 Mbps stream) instead of
             // stopping, so the gap check below never fires and the session sat
             // until the 15 s sync deadline while the player starved.
+            //
+            // Anchor on the **observed** peak and require two consecutive
+            // collapsed windows. rtp2httpd decides this from incoming data and
+            // the FMT 4 sync notification, never from the declared rate in the
+            // server response; using `speed_after_sync()` as an absolute target
+            // made a mislabelled ZTE response end the unicast phase immediately
+            // after the player's first picture, before the rendezvous could arm.
             let sample_elapsed = now.duration_since(sample_start);
             if sample_elapsed >= fcc::RATE_SAMPLE {
                 let bps = sample_bytes as f64 * 8.0 / sample_elapsed.as_secs_f64();
-                let target = sess.speed_after_sync() as f64;
-                if target > 0.0 && bps < target * fcc::RATE_MIN_RATIO {
+                let (peak, slow, collapsed) = rate_collapse_step(bps, peak_bps, slow_samples);
+                peak_bps = peak;
+                slow_samples = slow;
+                if collapsed {
                     end_reason = "burst caught up";
                     info!(
-                        "FCC {}:{} unicast rate fell to {:.2} Mbps (stream {:.2} Mbps) — \
-                         burst caught up, switching to multicast",
+                        "FCC {}:{} unicast rate fell to {:.2} Mbps (observed peak {:.2} Mbps, \
+                         {} consecutive slow windows) — burst caught up, switching to multicast",
                         mcast_ip,
                         mcast_port,
                         bps / 1_000_000.0,
-                        target / 1_000_000.0
+                        peak_bps / 1_000_000.0,
+                        slow_samples
                     );
                     break;
                 }
@@ -2130,14 +2179,10 @@ fn fcc_prelude(
     }
     // Final phase for /status: 3 = the client is on multicast now, 4 = the
     // operator would not serve it (channel plays as plain multicast).
-    let end_phase = if matches!(
-        sess.state(),
-        fcc::State::Multicast | fcc::State::UnicastActive | fcc::State::UnicastPending
-    ) {
-        3
-    } else {
-        4
-    };
+    // `UnicastActive`/`UnicastPending` are NOT multicast: reporting 3 for a
+    // deadline/rate-collapse exit made the panel claim the switch had happened
+    // while the player was still on the (stopped) unicast feed.
+    let end_phase = fcc_end_phase(sess.state(), handover.as_ref().is_some_and(|h| h.met()));
     registry.set_fcc_phase(key, end_phase);
     // What the burst actually delivered to this socket: upstream gaps (the one
     // defect no other counter can see) and whether it started on an I-frame.
@@ -3091,5 +3136,33 @@ mod tests {
         let bare = sanitize_request_line("GET /live?top-secret HTTP/1.1");
         assert_eq!(bare, "GET /live?*** HTTP/1.1");
         assert!(!bare.contains("top-secret"));
+    }
+
+    #[test]
+    fn rate_collapse_needs_an_observed_peak_and_two_slow_windows() {
+        // The peak is learned from the delivered burst, not from the FMT 3
+        // declared rate that a ZTE server may mislabel.
+        let (peak, slow, done) = rate_collapse_step(9_000_000.0, 0.0, 0);
+        assert_eq!((peak, slow, done), (9_000_000.0, 0, false));
+        // One scheduler/reorder hiccup must not end the unicast phase.
+        let (peak, slow, done) = rate_collapse_step(2_000_000.0, peak, slow);
+        assert_eq!((peak, slow, done), (9_000_000.0, 1, false));
+        // A healthy window resets the counter instead of accumulating.
+        let (peak, slow, done) = rate_collapse_step(9_500_000.0, peak, slow);
+        assert_eq!((peak, slow, done), (9_500_000.0, 0, false));
+        let (_, slow, done) = rate_collapse_step(2_000_000.0, peak, slow);
+        assert_eq!((slow, done), (1, false));
+        let (_, slow, done) = rate_collapse_step(2_000_000.0, peak, slow);
+        assert_eq!((slow, done), (2, true));
+    }
+
+    #[test]
+    fn fcc_end_phase_reports_multicast_only_after_a_real_handover() {
+        assert_eq!(fcc_end_phase(crate::fcc::State::Requested, false), 4);
+        assert_eq!(fcc_end_phase(crate::fcc::State::UnicastPending, false), 4);
+        assert_eq!(fcc_end_phase(crate::fcc::State::UnicastActive, false), 4);
+        assert_eq!(fcc_end_phase(crate::fcc::State::Failed, false), 4);
+        assert_eq!(fcc_end_phase(crate::fcc::State::Multicast, false), 3);
+        assert_eq!(fcc_end_phase(crate::fcc::State::UnicastActive, true), 3);
     }
 }
