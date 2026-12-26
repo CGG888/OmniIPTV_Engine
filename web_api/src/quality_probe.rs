@@ -267,15 +267,12 @@ fn apply_outcome(item: &mut Value, outcome: &ProbeOutcome) -> Option<Value> {
         } else {
             "单播"
         };
-        let tag = match outcome.fps() {
-            Some(fps) => format!(
-                "{}-{}-{}fps",
-                mode,
-                info.quality().label(),
-                fps.round() as i64
-            ),
-            None => format!("{}-{}", mode, info.quality().label()),
-        };
+        // The tail is deliberately `<mode>-<quality>` only: the frame rate is
+        // unreliable on this path (HEVC falls back to PTS deltas, and a probe
+        // that returns on the first SPS has only a handful of samples), so it
+        // must never reach an exported tail. It is still recorded in
+        // `extra.fps` for later use.
+        let tag = format!("{}-{}", mode, info.quality().label());
         extra.insert("tag".into(), json!(tag));
     }
     let summary = json!({
@@ -552,7 +549,9 @@ mod tests {
         let mut item = json!({"url": "rtp://239.76.253.151:9000"});
         let summary = apply_outcome(&mut item, &outcome).expect("summary");
         assert_eq!(summary["quality"], json!("HD"));
-        assert_eq!(item["extra"]["tag"], json!("组播-HD-50fps"));
+        // The tail carries mode + quality only — never a frame rate.
+        assert_eq!(item["extra"]["tag"], json!("组播-HD"));
+        assert_eq!(item["extra"]["fps"], json!(50.0));
 
         let mut tagged = json!({
             "url": "rtp://239.76.253.151:9000",
@@ -560,5 +559,24 @@ mod tests {
         });
         apply_outcome(&mut tagged, &outcome);
         assert_eq!(tagged["extra"]["tag"], json!("组播-HD-50fps"));
+    }
+
+    #[test]
+    fn tail_ignores_an_unreliable_pts_frame_rate() {
+        let outcome = ProbeOutcome {
+            info: Some(omni_core_network::sps::VideoInfo {
+                codec: "hevc",
+                width: 3840,
+                height: 2160,
+                fps: None,
+            }),
+            fps_from_pts: Some(0.97),
+            bytes: 4096,
+            elapsed: Duration::from_millis(300),
+            reason: None,
+        };
+        let mut item = json!({"url": "http://h/index.m3u8"});
+        apply_outcome(&mut item, &outcome);
+        assert_eq!(item["extra"]["tag"], json!("单播-UHD"));
     }
 }

@@ -5915,7 +5915,7 @@ reqwest 默认读取 `HTTP_PROXY`/`HTTPS_PROXY`/`ALL_PROXY`/`NO_PROXY`，路由�
 - [x] 3. [settings] `NetworkSettings` 新增 `quality_probe_enabled` / `quality_probe_timeout_ms` / `quality_probe_concurrency` + 配置白名单 + 单测。
 - [x] 4. [api] `POST /api/channels/:id/quality-probe`（单频道全部源）与 `POST /api/channels/quality-probe`（批量，受并发参数限制）；结果写入源 `extra`，`tag` 仅在缺失时补写。
 - [x] 5. [verify] WSL `cargo fmt` + `cargo test --workspace`；mipsel + amd64 构建；**湖南常德 + 广东东莞两地实机部署与验证**。
-- [ ] 6. [docs/commit] 同步开发参考/更新日志/台账，英文 commit。
+- [x] 6. [docs/commit] 同步开发参考/更新日志/台账，英文 commit。
 
 ## 本轮验收标准
 
@@ -5936,3 +5936,11 @@ reqwest 默认读取 `HTTP_PROXY`/`HTTPS_PROXY`/`ALL_PROXY`/`NO_PROXY`，路由�
 - 实机（湖南 mipsel `baf4f47c…`）：默认关闭返回明确提示；开启后频道 1 的 5 个源中 4 个探测成功（1920x1080 h264 25fps，最快 104 ms / 7.9 KB），1 个为上游二层播放列表 404；批量探测 RSS 23~35 MB、load 1.0~1.4（4 核）。
 - 实机（广东 amd64 `0ab1a203…`）：默认关闭验证通过；开启后频道 1 组播源 303 ms / 217 KB → 1920x1080 h264 25fps；RTSP 源按设计返回「不支持的源类型」。
 - 已知边界：RTSP 源未支持（第 1 轮范围外）；HEVC 帧率取 PTS 差值而非 SPS VUI。
+
+## Review（2026-12-27 00:20，第 1 轮收尾复核）
+
+- 补跑广东批量（未完成项 1）：`POST /api/channels/quality-probe`（无 `only_missing`）→ **probed 734 / ok 486 / failed 248**，219 频道，**239.6 s**；失败 = RTSP 不支持 180 + 超时 68（30 条 0 字节、31 条 >1 MB）；剔除 RTSP 后成功率 87.7%；耗时 p50 742 ms、字节 p50 494 KB；RSS 29,072 kB→28,600 kB、load 1.99→1.91；导出 586 URL 带尾标 535（批量前 452）。验收标准 6 两地齐全。
+- 文档同步（未完成项 2）：`tasks/docs/开发参考.md`（频道管理表 +2 端点、新增「频道质量探测」小节、`[network]` 表 +3 键）、`任务台账.md`、`文档更新日志.md`、轮次状态文档全部刷新。
+- **追加改动（用户指示）**：质量尾标只保留 `<模式>-<画质>`（`组播-UHD` / `单播-UHD`），去掉帧率 → `web_api/src/quality_probe.rs::apply_outcome` 不再拼 fps，`extra.fps` 仍写库但不进尾标；新增单测 `tail_ignores_an_unreliable_pts_frame_rate`，原断言改 `组播-HD`。WSL `cargo fmt --all -- --check` 通过；`cargo test -p omni_web_api quality_probe` **5 passed**；`cargo test --workspace --no-fail-fast` **428 passed / 0 failed**（core_logic 59 / core_network 124 / qos_engine 10 / web_api 234 / 主程序 1）。
+- 复核新发现（未修，待用户决策）：SPS 误解析脏数据 4 例已落库（12×8 / 1×5 / 32×416 / 112×16）；PTS 兜底帧率失真（HEVC 16.67/5/8.33 fps）；组播超时源带宽成本（单源 2000 ms 收 9.5 MB ≈ 38 Mbps）；`tag` 只补不覆盖致尾标与实测矛盾；数值 `extra`（width/height/fps）运行期不可见且会被 `PATCH /api/channels/:id[/meta]` 丢弃（第 4 轮前置）。
+- 未完成项 3（推送）仍阻塞：本地门禁 agent 未运行（`.tmp/wsl-agent.lock` 缺失，pre-push fail-closed）+ 含代码提交需门禁/实体机验收与用户决策；**未 push、未用 `--no-verify`**。
