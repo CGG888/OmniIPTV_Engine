@@ -915,6 +915,26 @@ fn handle_rtp_subscribe(
     // With `?fcc=` the response has to go out before the burst starts. Without
     // it the historical order is kept (join first) so a rejected join can still
     // answer 503 instead of a bare disconnect.
+    // One FCC burst per channel at a time. HTTP clients retry and open
+    // parallel connections; each burst is a separate FMT 2 plus an
+    // above-realtime unicast pull that competes with the multicast on the same
+    // uplink (and with other viewers). A second connection joins the plain
+    // multicast instead of firing a duplicate burst.
+    const FCC_CLAIM_TTL: Duration = Duration::from_secs(30);
+    let mut fcc_server = fcc_server;
+    let mut fcc_claimed = false;
+    if fcc_server.is_some() {
+        if registry.try_claim_fcc(&key, FCC_CLAIM_TTL) {
+            fcc_claimed = true;
+        } else {
+            info!(
+                "FCC {}:{} already active for another connection — peer {} joins plain multicast",
+                multicast_ip, port, peer
+            );
+            fcc_server = None;
+        }
+    }
+
     let mut fcc_session: Option<fcc::Session> = None;
     if fcc_server.is_some() {
         client.write_all(&headers)?;
@@ -949,10 +969,16 @@ fn handle_rtp_subscribe(
                 // ever produce a ~0.4 s hole.
                 fcc_session = Some(sess);
             }
-            Err(e) => warn!(
-                "FCC request for {}:{} failed ({}), using plain multicast",
-                multicast_ip, port, e
-            ),
+            Err(e) => {
+                warn!(
+                    "FCC request for {}:{} failed ({}), using plain multicast",
+                    multicast_ip, port, e
+                );
+                if fcc_claimed {
+                    registry.release_fcc_claim(&key);
+                    fcc_claimed = false;
+                }
+            }
         }
     }
 
@@ -1010,7 +1036,18 @@ fn handle_rtp_subscribe(
             );
             if fcc_server.is_some() {
                 // The 200 is already on the wire (the burst needed it), so this
-                // can only be a disconnect; the player will retry.
+                // can only be a disconnect; the player will retry. Stop the
+                // operator's unicast feed and drop the FCC state first.
+                if let Some(sess) = fcc_session.take() {
+                    if sess.should_terminate() {
+                        sess.send_term(0);
+                    }
+                }
+                registry.clear_fcc_pending(&key);
+                registry.set_fcc_phase(&key, 0);
+                if fcc_claimed {
+                    registry.release_fcc_claim(&key);
+                }
                 let _ = client.shutdown(std::net::Shutdown::Both);
                 return Ok(());
             }
@@ -1057,6 +1094,9 @@ fn handle_rtp_subscribe(
         if outcome == FccOutcome::ClientGone {
             registry.clear_fcc_pending(&key);
             registry.set_fcc_phase(&key, 0);
+            if fcc_claimed {
+                registry.release_fcc_claim(&key);
+            }
             // Stop the operator's unicast feed as well: the client is gone, and
             // leaving the FCC server pushing a burst at a closed socket keeps
             // the uplink double-pulled (and the next connection may be refused).
@@ -1097,6 +1137,11 @@ fn handle_rtp_subscribe(
             handover.as_ref().is_some_and(|h| h.released() || h.armed()),
         );
         registry.set_fcc_phase(&key, end_phase);
+        // The burst is over (handed over / refused): let the next connection
+        // use FCC again while this one keeps watching the multicast.
+        if fcc_claimed {
+            registry.release_fcc_claim(&key);
+        }
         // Tell the operator's FCC server where we are: the sequence the client's
         // stream **really** continues at — the first frame the hand-off flush
         // handed over (see [`term_stop_seq`]; the reference's "first multicast

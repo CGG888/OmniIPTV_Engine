@@ -5732,3 +5732,15 @@ iStore 包与元数据格式校验通过，但桌面入口集成与真机安装�
 2026-12-26 15:55：清单 2 完成。core_network/src/splice_server.rs 最小修复：新增 rate_collapse_step（实测峰值 + 连续 2 个塌陷窗口确认，不再依赖 FMT3 声明速率）、fcc_end_phase（仅 Multicast 或 handover.met() 才报 phase=3），补 2 项纯逻辑单测；未删任何功能/能力，未新增 FCC 能力。rustfmt --check 与 git diff --check 通过。第 3 项 cargo fmt/check/test 受本机 WSL 无 Rust 工具链限制（Windows 原生禁止跑 Linux-only 代码），待 CI/WSL 门禁执行。第 4 项待提交与推送。
 
 > 最后更新：2026-12-26 15:55
+
+2026-12-26 16:02：最小修复与文档同步已提交 `278ad14`；推送需门禁（本机 WSL 无 Rust 工具链）+ 实体机验收，待用户决策。
+
+> 最后更新：2026-12-26 16:02
+
+2026-12-26 18:18：HTTP 场景 FCC 处理修复（基于 278ad14 + d89199c）：
+- [x] `web_api/src/playback_catalog.rs`：自指向本机 HTTP 组播网关 URL（`http://<本机IP>:<server.port>/(rtp|udp|live)/<组播>:<端口>?fcc=...`）在目录构建时转为 Multicast 源（带 URL 中的 fcc），`/play/<key>` 直接走组播+FCC 零拷贝路径，不再 HTTP 代理回自己（消除二次 TCP 拷贝/背压链：实测修复前 `/play` 首 4 s 仅 11–21 Mbps、单播/组播各丢 426/568 帧、16385 帧 hold 溢出，修复后 26–36 Mbps 平稳、0 丢帧）。
+- [x] `core_network/src/channel.rs` + `splice_server.rs`：FCC per-channel single-flight（`try_claim_fcc`/`release_fcc_claim`，30 s TTL，FCC 阶段结束/失败/ClientGone/join 失败即释放）；同频道并发 HTTP 连接只允许 1 路 FMT2/burst，其余直接加入纯组播（实测 2 并发仅 1 次 accepted、日志 “already active … joins plain multicast”）。
+- [x] 订阅失败/加入失败清理：发送 FMT5(seqn=0)、清 fcc_pending、phase 归 0、释放 claim；ClientGone 已由 d89199c 发 FMT5。
+- [x] 单测：`self_gateway_http_multicast_url_takes_the_direct_multicast_route`、`fcc_claim_allows_one_burst_per_channel`；WSL `cargo test --workspace` 383 passed / 0 failed。
+- [x] mipsel 交叉编译（OpenWrt SDK，软浮点 0 FPU）12,796,620 B，SHA256 `9a5dd4160fe225872211867367b927f04bb6385a4937a8a0bcc4a581f544dca8`；部署 `12.12.12.254:45665`（备份 `/root/omni-backups/pre-httpfcc-20261226-181449/`），服务运行 0.1.11。
+- [x] 实机验收：`/play/201500000219` 直连组播+FCC（peer 12.12.12.177，0 gaps/0 lost/SEAMLESS，吞吐 24.6–35.7 Mbps）；并发 2 连接单飞生效；FCC 中途断开发 FMT5(seqn=0) 且立即重连 200/22.8 MB；`/iptv.m3u` 397 条、`/api/status`、HLS `/play/...-u` 200 正常。

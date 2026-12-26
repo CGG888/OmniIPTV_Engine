@@ -2603,6 +2603,12 @@ pub struct ChannelRegistry {
     channels: Mutex<HashMap<ChannelKey, Arc<Channel>>>,
     /// Clients in the FCC unicast phase (see [`FccPending`]).
     fcc_pending: Mutex<HashMap<ChannelKey, FccPending>>,
+    /// Per-channel FCC single-flight claim: one operator unicast burst at a
+    /// time. HTTP players retry and open parallel connections; without this
+    /// every connection fired its own FMT 2 and pulled a duplicate ~1.4x burst
+    /// over the same uplink (3 concurrent connections measured 2.6-2.8x
+    /// unicast+multicast pull, and rapid reconnects ended in `refused`).
+    fcc_claims: Mutex<HashMap<ChannelKey, Instant>>,
     cfg: ChannelCfg,
     /// Live IGMP leave delay (ms), seeded from `cfg.leave_delay` and shared
     /// with every channel. Runtime-updatable (`set_leave_delay_ms`) so the
@@ -2890,6 +2896,7 @@ impl ChannelRegistry {
         Self {
             channels: Mutex::new(HashMap::new()),
             fcc_pending: Mutex::new(HashMap::new()),
+            fcc_claims: Mutex::new(HashMap::new()),
             cfg,
             leave_delay_ms,
             next_sub_id: AtomicU64::new(1),
@@ -3008,6 +3015,30 @@ impl ChannelRegistry {
     /// The multicast took over (or the client left): drop the pending row.
     pub fn clear_fcc_pending(&self, key: &ChannelKey) {
         self.fcc_pending.lock().unwrap().remove(key);
+    }
+
+    /// Claim the single FCC fast-zap slot for a channel.
+    ///
+    /// Returns `true` when this connection owns the burst; `false` when another
+    /// connection is already running one for the same multicast group (the
+    /// caller then joins the plain multicast instead of firing a duplicate
+    /// FMT 2 / pulling a second unicast feed). `ttl` bounds a claim whose owner
+    /// never got to release it (crash/abandoned path).
+    pub fn try_claim_fcc(&self, key: &ChannelKey, ttl: Duration) -> bool {
+        let now = Instant::now();
+        let mut claims = self.fcc_claims.lock().unwrap();
+        claims.retain(|_, at| now.duration_since(*at) < ttl);
+        if claims.contains_key(key) {
+            return false;
+        }
+        claims.insert(key.clone(), now);
+        true
+    }
+
+    /// Release the FCC claim once the unicast phase is over (handed over,
+    /// refused, client gone or join failed) so the next zap may use FCC again.
+    pub fn release_fcc_claim(&self, key: &ChannelKey) {
+        self.fcc_claims.lock().unwrap().remove(key);
     }
 
     /// Datagrams forwarded since the channel was created (diagnostics + the FCC
@@ -7778,5 +7809,25 @@ mod tests {
         let mut got = Vec::new();
         read_available(reader_fd, &mut got);
         assert_eq!(got.len(), frame.len());
+    }
+
+    #[test]
+    fn fcc_claim_allows_one_burst_per_channel() {
+        let reg = ChannelRegistry::new(ChannelCfg::new(None, 0, 0, 1000));
+        let key = ChannelKey::new(None, Ipv4Addr::new(239, 76, 253, 100), 9000);
+        let ttl = Duration::from_secs(30);
+        assert!(reg.try_claim_fcc(&key, ttl));
+        // A second connection for the same group must not fire a second FMT 2.
+        assert!(!reg.try_claim_fcc(&key, ttl));
+        // Another group has its own slot.
+        let other = ChannelKey::new(None, Ipv4Addr::new(239, 76, 253, 101), 9000);
+        assert!(reg.try_claim_fcc(&other, ttl));
+        reg.release_fcc_claim(&key);
+        assert!(reg.try_claim_fcc(&key, ttl));
+        // A claim older than the TTL is reclaimed (owner never released it).
+        let mut claims = reg.fcc_claims.lock().unwrap();
+        claims.insert(key.clone(), Instant::now() - Duration::from_secs(31));
+        drop(claims);
+        assert!(reg.try_claim_fcc(&key, ttl));
     }
 }

@@ -287,6 +287,68 @@ fn multicast_route(src: &PlaybackSource) -> Option<omni_core_network::MulticastR
     })
 }
 
+/// Every IPv4 address this host owns, plus loopback. Used to recognise a
+/// gateway URL that points back at this engine (see
+/// [`retarget_self_gateway_multicast`]).
+fn local_ipv4_addrs() -> HashSet<Ipv4Addr> {
+    let mut ips = HashSet::new();
+    ips.insert(Ipv4Addr::LOCALHOST);
+    for iface in crate::net_ifaces::list() {
+        if let Some(ip) = crate::net_ifaces::ipv4_of(&iface.name) {
+            ips.insert(ip);
+        }
+    }
+    ips
+}
+
+fn is_local_host(host: &str, local_ips: &HashSet<Ipv4Addr>) -> bool {
+    let h = host.trim().trim_matches(|c| c == '[' || c == ']');
+    if h.eq_ignore_ascii_case("localhost") {
+        return true;
+    }
+    h.parse::<Ipv4Addr>()
+        .map(|ip| local_ips.contains(&ip))
+        .unwrap_or(false)
+}
+
+/// `http://<this host>:<server port>/(rtp|udp|live)/<group>:<port>?fcc=...`
+/// is this engine's own multicast gateway spelled as an HTTP URL. Proxying it
+/// over HTTP to ourselves puts a second TCP hop (and its backpressure) in the
+/// middle of the FCC burst; classify it as what it really is — a multicast
+/// source — so `/play/<key>` takes the same direct zero-copy multicast/FCC
+/// path as `rtp://...` (fcc parsed from the URL query).
+fn retarget_self_gateway_multicast(
+    record: &mut PlaybackSource,
+    url: &str,
+    local_ips: &HashSet<Ipv4Addr>,
+    self_port: u16,
+) {
+    if record.kind != SourceKind::Http || record.port != self_port {
+        return;
+    }
+    if !is_local_host(&record.host, local_ips) {
+        return;
+    }
+    let Some(addr) = omni_core_network::parse_multicast_addr(url) else {
+        return;
+    };
+    if !addr.multicast_ip.is_multicast() {
+        return;
+    }
+    let query = url
+        .split_once('?')
+        .map(|(_, q)| q.split('#').next().unwrap_or(q))
+        .unwrap_or("");
+    record.kind = SourceKind::Multicast;
+    record.scheme = "rtp".to_string();
+    record.host = addr.multicast_ip.to_string();
+    record.port = addr.port;
+    record.path.clear();
+    record.fixed_query = query.to_string();
+    record.fcc = query_param(query, "fcc");
+    record.replay = None;
+}
+
 /// Rebuild the catalog from `AppState`'s live channel table. Called after
 /// channel/interface mutations and by the periodic reconciler.
 pub async fn refresh_playback_catalog(state: &crate::state::AppState) {
@@ -543,6 +605,14 @@ async fn build_snapshot(
         .collect();
 
     let now = now_ms();
+    // A source URL that points back at this engine's own HTTP multicast gateway
+    // (`http://<this host>:<server port>/rtp/<group>:<port>?fcc=...`) must be
+    // routed straight to the multicast/FCC path instead of being HTTP-proxied
+    // to itself. The self-proxy added a second TCP copy and backpressure chain
+    // on the FCC burst (observed in the field: burst throttled below the live
+    // rate, operator unicast loss, multicast holes, multi-second catch-up).
+    let local_ips = local_ipv4_addrs();
+    let self_port = settings.server.port;
     let mut snapshot = CatalogSnapshot {
         version,
         ready: true,
@@ -647,7 +717,7 @@ async fn build_snapshot(
                 .and_then(|id| interface_profiles.get(&id).cloned())
                 .unwrap_or_default();
 
-            let record = build_source_record(
+            let mut record = build_source_record(
                 channel.id,
                 &channel_key,
                 src_key,
@@ -658,6 +728,7 @@ async fn build_snapshot(
                 role_rank,
                 interface_profile,
             );
+            retarget_self_gateway_multicast(&mut record, &src.url, &local_ips, self_port);
             records.push((idx, record));
         }
 
@@ -1359,5 +1430,87 @@ mod tests {
         assert_eq!(rec.fixed_query, "accountinfo=SECRET");
         assert!(rec.replay.is_none());
         let _ = SourceHealth::Healthy; // keep import used in tests
+    }
+
+    #[test]
+    fn self_gateway_http_multicast_url_takes_the_direct_multicast_route() {
+        let mut ips = HashSet::new();
+        ips.insert("12.12.12.254".parse::<Ipv4Addr>().unwrap());
+        let s = src(
+            1,
+            "http://12.12.12.254:8090/rtp/239.76.253.100:9000?fcc=124.232.149.47:15970",
+            None,
+        );
+        let mut rec = build_source_record(
+            1,
+            "hnws",
+            "s1".into(),
+            0,
+            &s,
+            None,
+            0,
+            0,
+            SeekProfile::default(),
+        );
+        assert_eq!(rec.kind, SourceKind::Http);
+        retarget_self_gateway_multicast(&mut rec, &s.url, &ips, 8090);
+        assert_eq!(rec.kind, SourceKind::Multicast);
+        assert_eq!(rec.host, "239.76.253.100");
+        assert_eq!(rec.port, 9000);
+        assert_eq!(rec.fcc.as_deref(), Some("124.232.149.47:15970"));
+
+        // Same URL but a foreign host or another server port: keep the proxy.
+        let mut other_port = build_source_record(
+            1,
+            "hnws",
+            "s1".into(),
+            0,
+            &s,
+            None,
+            0,
+            0,
+            SeekProfile::default(),
+        );
+        retarget_self_gateway_multicast(&mut other_port, &s.url, &ips, 8091);
+        assert_eq!(other_port.kind, SourceKind::Http);
+
+        let foreign = src(
+            2,
+            "http://10.0.0.9:8090/rtp/239.76.253.100:9000?fcc=124.232.149.47:15970",
+            None,
+        );
+        let mut foreign_rec = build_source_record(
+            1,
+            "hnws",
+            "s2".into(),
+            1,
+            &foreign,
+            None,
+            0,
+            0,
+            SeekProfile::default(),
+        );
+        retarget_self_gateway_multicast(&mut foreign_rec, &foreign.url, &ips, 8090);
+        assert_eq!(foreign_rec.kind, SourceKind::Http);
+
+        // The HLS unicast proxy URL on the same host stays HTTP.
+        let hls = src(
+            3,
+            "http://12.12.12.254:8090/http/124.232.231.172:8089/000000002000/201500000219/index.m3u8?zte_offset=30",
+            None,
+        );
+        let mut hls_rec = build_source_record(
+            1,
+            "hnws",
+            "s3".into(),
+            2,
+            &hls,
+            None,
+            0,
+            0,
+            SeekProfile::default(),
+        );
+        retarget_self_gateway_multicast(&mut hls_rec, &hls.url, &ips, 8090);
+        assert_eq!(hls_rec.kind, SourceKind::Http);
     }
 }
