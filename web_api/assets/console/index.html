@@ -923,18 +923,25 @@
           <div class="iptv-official-core" data-iptv-official-only>
             <div class="iptv-grid iptv-grid-core">
               <div class="iptv-field">
+                <label class="iptv-label" for="iptvPortalRegion">运营商地区</label>
+                <select id="iptvPortalRegion" title="选择运营商官方门户所属地区；不同地区使用不同的官方抓取与资源接口">
+                  <option value="gd">广东电信（东莞 / 广州）</option>
+                  <option value="hn">湖南电信（常德）</option>
+                </select>
+              </div>
+              <div class="iptv-field">
                 <label class="iptv-label" for="iptvName">来源名称 <span class="iptv-optional">用于列表展示</span></label>
                 <input type="text" id="iptvName" spellcheck="false" placeholder="例如：广东电信 IPTV">
               </div>
-              <div class="iptv-field">
+              <div class="iptv-field" data-iptv-gd-only>
                 <label class="iptv-label" for="iptvAccount">IPTV 账号 <span class="iptv-required" title="必填">*</span></label>
                 <input type="text" id="iptvAccount" spellcheck="false" placeholder="运营商提供的宽带账号">
               </div>
-              <div class="iptv-field">
+              <div class="iptv-field" data-iptv-gd-only>
                 <label class="iptv-label" for="iptvPassword">IPTV 密码</label>
                 <input type="password" id="iptvPassword" spellcheck="false" autocomplete="new-password" placeholder="留空表示保持已保存的密码">
               </div>
-              <div class="iptv-field">
+              <div class="iptv-field" data-iptv-gd-only>
                 <label class="iptv-label" for="iptvStbMac">机顶盒 MAC <span class="iptv-required" title="必填">*</span></label>
                 <input type="text" id="iptvStbMac" spellcheck="false" placeholder="六组十六进制，如 00:1A:2B:3C:4D:5E">
               </div>
@@ -985,8 +992,8 @@
             </summary>
             <div class="iptv-fold-body">
               <div class="iptv-grid iptv-grid-3">
-                <div class="iptv-field iptv-span-2">
-                  <label class="iptv-label" for="iptvEdsUrl">EDS 地址 <span class="iptv-optional">留空使用默认值</span></label>
+                <div class="iptv-field iptv-span-2" data-iptv-gd-only>
+                  <label class="iptv-label" for="iptvEdsUrl">EDS 地址 <span class="iptv-optional">留空使用默认值（仅广东电信）</span></label>
                   <input type="text" id="iptvEdsUrl" spellcheck="false" placeholder="默认：eds.iptv.gd.cn:8082">
                 </div>
                 <div class="iptv-field">
@@ -1040,7 +1047,7 @@
               <div class="iptv-rule-notes">
                 <p><b>融合方式 / tvg-id：</b>“智能融合”会归一同名频道（如 CCTV1、CCTV5+），并复用频道库已有的 EPG 频道号与台标。</p>
                 <p><b>质量标签与帧率：</b>4K / 超高清 → UHD、高清 → HD、其余 → SD；模板默认 <code>{mode}-{quality}-{fps}fps</code>（如“组播-HD-50fps”）。</p>
-                <p><b>分组与模板：</b>分组 auto 按频道名归类，fixed 统一使用固定组名。台标模板留空时复用频道库已有台标；回看模板留空时回退门户 TimeShiftURL。</p>
+                <p><b>分组与模板：</b>分组 auto 按频道名归类，fixed 统一使用固定组名。台标模板留空时优先使用运营商官方台标（无官方台标则复用频道库已有台标）；填写第三方图标库模板时以模板为准。回看模板留空时回退官方回看模板。</p>
               </div>
               <div class="iptv-grid iptv-grid-2">
                 <div class="iptv-field">
@@ -1076,8 +1083,8 @@
                   <input type="number" id="iptvFpsSd" min="1" max="240" placeholder="默认 25">
                 </div>
                 <div class="iptv-field iptv-span-2">
-                  <label class="iptv-label" for="iptvLogoTpl">台标模板 <span class="iptv-optional">留空 = 复用频道库已有台标</span></label>
-                  <input type="text" id="iptvLogoTpl" spellcheck="false" placeholder="可用变量：{key}=规范化台标名，{id}=EPG 号，{name}=显示名">
+                  <label class="iptv-label" for="iptvLogoTpl">台标模板（第三方库） <span class="iptv-optional">留空 = 官方台标</span></label>
+                  <input type="text" id="iptvLogoTpl" spellcheck="false" placeholder="留空用官方台标；填第三方模板，变量：{key}=规范化台标名，{id}=EPG 号，{name}=显示名">
                 </div>
                 <div class="iptv-field">
                   <label class="iptv-label" for="iptvCatchupTpl">回看模板 <span class="iptv-optional">可选</span></label>

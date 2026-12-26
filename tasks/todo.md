@@ -5744,3 +5744,28 @@ iStore 包与元数据格式校验通过，但桌面入口集成与真机安装�
 - [x] 单测：`self_gateway_http_multicast_url_takes_the_direct_multicast_route`、`fcc_claim_allows_one_burst_per_channel`；WSL `cargo test --workspace` 383 passed / 0 failed。
 - [x] mipsel 交叉编译（OpenWrt SDK，软浮点 0 FPU）12,796,620 B，SHA256 `9a5dd4160fe225872211867367b927f04bb6385a4937a8a0bcc4a581f544dca8`；部署 `12.12.12.254:45665`（备份 `/root/omni-backups/pre-httpfcc-20261226-181449/`），服务运行 0.1.11。
 - [x] 实机验收：`/play/201500000219` 直连组播+FCC（peer 12.12.12.177，0 gaps/0 lost/SEAMLESS，吞吐 24.6–35.7 Mbps）；并发 2 连接单飞生效；FCC 中途断开发 FMT5(seqn=0) 且立即重连 200/22.8 MB；`/iptv.m3u` 397 条、`/api/status`、HLS `/play/...-u` 200 正常。
+
+# [2026-12-26] [feat]：官方抓取入口地域区分（广东 gd 兼容 + 湖南常德 hn 官方频道/台标/EPG）
+
+## 背景
+
+现有官方抓取入口（`iptv_interfaces.auth_mode=eds`）只实现广东电信华为 CTC EDS/OAuth 链，无法覆盖湖南常德电信中兴/芒果门户（专网免鉴权 JSON 频道清单、`GetPlaybillsByChannelId` EPG、`logoImg` 官方台标）。要求：增加地域区分，保持广东（东莞/广州）已验证行为不变；补齐湖南常德官方频道、台标、EPG 抓取；台标与 EPG 默认官方资源，同时保留官方设置中配置第三方库的能力并明确官方/第三方优先级与兼容性；仅改必要范围。
+
+## 任务清单
+
+- [x] 1. [db/api]：`iptv_interfaces` 新增 `portal_region`（默认 `gd`，兼容旧行），接口模型/校验/CRUD/JSON 贯通；`gd` 仍要求账号/密码/MAC，`hn` 专网免鉴权不要求。
+- [x] 2. [hunan]：新增湖南常德门户适配（`GetChannelsList` 按常德 areaCode 合并、`GetPlaybillsByChannelId`、`logoImg`、`ChannelFCCIP/Port`、unicast `zte_offset=30&ispcode=2`、回看 starttime/endtime UTC 模板）。
+- [x] 3. [resources]：台标优先级（第三方 `logo_template` > 官方台标 > 复用已有）；EPG 运营商 provider 按 `portal_region` 分派，官方 priority -100 默认、第三方补缺与优先级兼容。
+- [x] 4. [ui]：控制台官方来源表单新增「运营商地区」选择并联动字段；列表显示地区；台标模板说明更新。
+- [x] 5. [verify]：补单测（解析/合并/映射/台标优先级/地区校验/EPG 解析）；WSL fmt + test；必要时实机（12.12.12.254 湖南常德专网）验证 auth-test/preview/EPG/台标。
+- [x] 6. [docs/commit]：同步开发参考/文档更新日志/台账/README，英文 commit。
+
+## Review
+
+2026-12-26 19:20：任务登记，开始实施。
+
+2026-12-26 19:40：6 项全部完成，代码/UI/文档/测试/构建/部署/实机链路均已验收。
+- [x] 实现：`core_logic/src/database.rs` 新增 `portal_region TEXT NOT NULL DEFAULT 'gd'` 及 additive migration；`web_api/src/hunan_portal.rs`（`PORTAL_REGION_GD/HN`、`HN_EPG_BASE`、`HN_CHANGDE_AREA_CODES`、`HunanChannel/Page/Probe`、`fetch_channels`/`to_portal_attrs`/`detect_fcc`/`parse_playbill_programs`/`fetch_playbills`/`probe`）；`auth.rs` 暴露 `build_client`；`iptv_interface.rs` 把 `portal_region` 贯通 `IptvInterface`/`InterfaceInput`/`Draft`/SQL/`to_json`，`normalize_portal_region` 与 `OperatorPortalConfig` 让 `capture`/`auth_test` 按地区分派，台标优先级改为 `logo_template` > 官方 `LogoURL/LogoImg/ChannelLogo` > `reused_logo`；`epg_operator.rs` 新增 `fetch_hunan`（`before_day = past_days.clamp(7,14)`，`GetPlaybillsByChannelId` 入库）；UI `index.html` 加 `#iptvPortalRegion`/`data-iptv-gd-only`，`11_iptv.js` 读写/联动/校验/列表显示。
+- [x] 验证：WSL `cargo fmt` + `cargo fmt --check` + `cargo check -p omni_web_api --tests` 通过；`cargo test --workspace --no-fail-fast` **397 passed / 0 failed**（59+113+10+214+1）。mipsel 交叉编译（OpenWrt SDK、MIPS32 rel2 软浮点 0 FPU）12,927,728 B，SHA256 `af22732587c05c2eef1603c86171583900eb60ac9b9c8fadc94b0368f15c2c5e`，产物 `omniiptv-engine-0.1.11-local-dev-openwrt-mipsel.tar.gz`；部署 `12.12.12.254:45665`，服务 0.1.11 / 215 频道，migrations 正常。
+- [x] 实机接口（`hn_test.json`：`portal_region=hn`、`bind_interface=pppoe-IPTV`、`region/service_region=CD`）：`auth-test` 200（2,131,872 B / 210 频道 / EPG 试抓 76 条 2 天 / 官方台标 8408 B）；`/preview` 200（210 频道、FCC `124.232.149.47:15970`、414 EXTINF、414 官方台标、185 catchup、210 组播全带 `fcc=`、204 单播全带 `zte_offset=30`、无 `ChannelFCC` 残留）；创建接口 200（`id=1` 且 `portal_region=hn`）；`/api/iptv/interfaces/1/fetch?apply=0` 200（`applied=false`、210 频道、`fcc_server_source=portal`、`last_fetch_ok=true`）。
+- 边界：`gd` 默认与广东东莞/广州 EDS/OAuth 链未改；第三方 EPG provider 补缺与优先级配置未改；`fetch?apply=0` 为预览，未替换现网 215 频道库；官方 EPG 默认 priority -100，第三方库仍可在官方设置中配置。

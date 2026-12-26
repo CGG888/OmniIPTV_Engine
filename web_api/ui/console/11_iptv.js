@@ -214,6 +214,7 @@
       import_domain: blank(el("iptvDomain").value),
       region: blank(el("iptvRegion").value),
       service_region: blank(el("iptvServiceRegion").value),
+      portal_region: (blank(el("iptvPortalRegion") ? el("iptvPortalRegion").value : "gd") || "gd").toLowerCase(),
       role: role,
       tvg_id_field: el("iptvTvgField").value,
       group_rule: el("iptvGroupRule").value,
@@ -240,12 +241,19 @@
 
   function syncAuthMode() {
     var supplement = el("iptvRole").value === "supplement";
+    var hn = !supplement && el("iptvPortalRegion") && el("iptvPortalRegion").value === "hn";
     if (supplement) el("iptvReplace").checked = true;
     Array.prototype.forEach.call(document.querySelectorAll("[data-iptv-official-only]"), function (n) {
       n.style.display = supplement ? "none" : (n.getAttribute("data-iptv-display") || "");
       // A bare data-iptv-official-only setting has no inline display value;
       // restore CSS-driven display instead of leaving the previous inline style.
       if (!supplement && !n.getAttribute("data-iptv-display")) n.style.display = "";
+    });
+    // Guangdong's EDS/OAuth profile needs the STB account credentials; the
+    // Hunan Changde ZTE/Mango profile uses private-network JSON endpoints with
+    // no account handshake, so those fields are hidden there.
+    Array.prototype.forEach.call(document.querySelectorAll("[data-iptv-gd-only]"), function (n) {
+      n.style.display = hn ? "none" : "";
     });
     Array.prototype.forEach.call(document.querySelectorAll("[data-iptv-simple-only]"), function (n) {
       n.style.display = "none";
@@ -265,7 +273,9 @@
     if (hint) {
       hint.textContent = supplement
         ? "只填写带分组的 M3U 地址；系统按频道名分类，仅补全官方源欠缺的频道与备用线路。"
-        : "使用运营商提供的 IPTV 账号、密码与机顶盒 MAC，无需查找门户地址。";
+        : (hn
+          ? "湖南电信（常德）使用专网官方接口，无需 IPTV 账号；请填写可访问 IPTV 专网的绑定网卡（如 pppoe-IPTV）。"
+          : "使用运营商提供的 IPTV 账号、密码与机顶盒 MAC，无需查找门户地址。");
     }
     var title = el("iptvFormTitle");
     if (title) {
@@ -276,8 +286,12 @@
     if (lede) {
       lede.textContent = supplement
         ? "地方补全源只需要一个 M3U 地址，用于补全地方台与备用线路；也可以启用定时抓取。"
-        : "填写运营商提供的 IPTV 账号、密码与机顶盒 MAC。";
+        : (hn
+          ? "湖南电信（常德）走专网官方频道 / EPG / 台标接口，无需账号；绑定网卡需可访问 IPTV 专网。"
+          : "填写运营商提供的 IPTV 账号、密码与机顶盒 MAC。");
     }
+    var authBtn = el("iptvAuthTest");
+    if (authBtn) authBtn.textContent = hn ? "测试官方接口" : "测试鉴权";
     ["iptvAccount", "iptvPassword", "iptvStbMac", "iptvEdsUrl", "iptvBindInterface", "iptvDnsServer"].forEach(function (id) {
       var n = el(id);
       if (n) n.style.opacity = eds ? "1" : "0.5";
@@ -341,6 +355,7 @@
     el("iptvInterval").value = it.interval_min || 0;
     el("iptvEnabled").checked = it.enabled !== false;
     el("iptvDomain").value = it.import_domain || "";
+    if (el("iptvPortalRegion")) el("iptvPortalRegion").value = it.portal_region === "hn" ? "hn" : "gd";
     el("iptvRegion").value = it.region || "";
     if (el("iptvServiceRegion")) el("iptvServiceRegion").value = it.service_region || "";
     el("iptvRole").value = it.role === "supplement" ? "supplement" : "official";
@@ -410,18 +425,23 @@
       var isSupplement = it.role === "supplement";
       var isEds = !isSupplement && it.auth_mode === "eds";
       var legacyOfficial = !isSupplement && it.auth_mode !== "eds";
+      var isHn = isEds && it.portal_region === "hn";
+      var regionLabel = isHn ? "湖南电信（常德）" : "广东电信（东莞 / 广州）";
       var displayName = friendlyName(it);
       var roleChip = '<span class="iptv-chip is-role">' + (isSupplement ? "地方补全源" : "官方源") + "</span>";
       var authChip = isSupplement
         ? '<span class="iptv-chip is-plain">M3U 补全</span>'
-        : (isEds ? '<span class="iptv-chip is-ok">运营商鉴权</span>'
+        : (isEds ? '<span class="iptv-chip is-ok">' + (isHn ? "官方专网" : "运营商鉴权") + '</span>'
                  : '<span class="iptv-chip is-warn">旧版直连</span>');
       var subline;
       if (isSupplement) {
         var host = hostOf(it.url);
         subline = "M3U 补全 · 仅补充欠缺频道与备用线路" + (host ? " · 来自 " + esc(host) : "");
       } else if (isEds) {
-        subline = "IPTV 账号 " + esc(maskAccount(it.account)) + " · 机顶盒 MAC " + esc(maskMac(it.stb_mac));
+        subline = isHn
+          ? "运营商地区 " + regionLabel + " · 专网官方接口（无需账号）" +
+            (blank(it.bind_interface) ? " · 网卡 " + esc(it.bind_interface) : "")
+          : "IPTV 账号 " + esc(maskAccount(it.account)) + " · 机顶盒 MAC " + esc(maskMac(it.stb_mac));
       } else {
         subline = "当前保存的是旧版直连数据，编辑保存后将切换为运营商鉴权";
       }
@@ -463,10 +483,14 @@
         fact("M3U 地址", it.url, "is-code");
         if (blank(it.service_region) || blank(it.region)) fact("服务地区", it.service_region || it.region);
       } else {
-        fact("接入方式", isEds ? "运营商鉴权（EDS / OAuth）" : "旧版直连（兼容保留）");
-        fact("IPTV 账号", blank(it.account) || "未填写");
-        fact("机顶盒 MAC", blank(it.stb_mac) || "未填写");
-        if (isEds) fact("EDS 地址", blank(it.eds_url) || "默认地址");
+        fact("接入方式", isHn ? "运营商官方（湖南常德 · 专网 JSON 门户）"
+          : (isEds ? "运营商鉴权（EDS / OAuth）" : "旧版直连（兼容保留）"));
+        fact("运营商地区", regionLabel);
+        if (!isHn) {
+          fact("IPTV 账号", blank(it.account) || "未填写");
+          fact("机顶盒 MAC", blank(it.stb_mac) || "未填写");
+        }
+        if (isEds && !isHn) fact("EDS 地址", blank(it.eds_url) || "默认地址");
         if (blank(it.bind_interface)) fact("绑定网卡", it.bind_interface);
         if (blank(it.dns_server)) fact("DNS 服务器", it.dns_server);
         if (blank(it.import_domain)) fact("导入域", it.import_domain);
@@ -573,7 +597,7 @@
     if (d.fcc_server) {
       var fccSrc = {
         manual: "手填",
-        portal: "门户公告",
+        portal: "官方公告/清单",
         derived: "由媒体服务器推导",
         official: "跟随官方源"
       }[d.fcc_server_source] || "";
@@ -593,16 +617,21 @@
 
   function authTest() {
     var body = readForm();
+    var hn = body.portal_region === "hn";
     if (body.auth_mode !== "eds") {
       result(false, "运营商来源才需要测试鉴权；地方补全源直接填写 M3U 地址即可");
       return;
     }
-    if (!body.account && !(editingId && protectedFields.indexOf("account") >= 0) ||
-        !body.stb_mac && !(editingId && protectedFields.indexOf("stb_mac") >= 0)) {
-      result(false, "请先填写 IPTV 账号与机顶盒 MAC");
-      return;
+    if (!hn) {
+      if (!body.account && !(editingId && protectedFields.indexOf("account") >= 0) ||
+          !body.stb_mac && !(editingId && protectedFields.indexOf("stb_mac") >= 0)) {
+        result(false, "请先填写 IPTV 账号与机顶盒 MAC");
+        return;
+      }
     }
-    result(true, "鉴权测试中…（EDS 跳转 → OAuth authorize → EncryToken → getchannellistHWCTC）");
+    result(true, hn
+      ? "官方接口测试中…（常德频道清单 → EPG 试抓 → 官方台标）"
+      : "鉴权测试中…（EDS 跳转 → OAuth authorize → EncryToken → getchannellistHWCTC）");
     fetch(API + "/auth-test", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
@@ -610,20 +639,28 @@
     })
       .then(function (r) { return r.json(); })
       .then(function (j) {
-        if (!j || j.success !== true) throw new Error((j && j.error) || "鉴权失败");
+        if (!j || j.success !== true) throw new Error((j && j.error) || "测试失败");
         var d = j.data || {};
         var parts = [
-          d.ok ? "鉴权成功" : "鉴权失败",
+          d.ok ? "测试成功" : "测试失败",
           "耗时 " + (d.elapsed_ms || 0) + " ms",
           "频道 " + (d.channels || 0) + " 个",
         ];
         if (d.base_url) parts.push("门户 " + d.base_url);
         if (d.codec) parts.push("编码 " + d.codec);
-        if (d.sample && d.sample.length) parts.push("示例 " + d.sample.slice(0, 4).join(" / "));
+        if (hn) {
+          if (d.epg_items != null) parts.push("EPG 试抓 " + d.epg_items + " 条 / " + (d.epg_days || 0) + " 天");
+          parts.push("官方台标 " + (d.logo_ok ? "可达" : "不可达"));
+        }
+        if (d.sample && d.sample.length) {
+          parts.push("示例 " + d.sample.slice(0, 4).map(function (x) {
+            return x && typeof x === "object" ? (x.name || x.channel_id || "") : x;
+          }).join(" / "));
+        }
         if (d.notes && d.notes.length) parts.push("链路 " + d.notes.join(" → "));
         result(!!d.ok, parts.join(" · "));
       })
-      .catch(function (e) { result(false, "鉴权失败：" + e.message); });
+      .catch(function (e) { result(false, (hn ? "官方接口测试失败：" : "鉴权失败：") + e.message); });
   }
 
   function save() {
@@ -633,11 +670,15 @@
       body.replace_sources = true;
     }
     if (body.auth_mode === "eds") {
-      if (!body.account && !(editingId && protectedFields.indexOf("account") >= 0)) { result(false, "运营商鉴权需要填写 IPTV 账号"); return; }
-      if (!body.stb_mac && !(editingId && protectedFields.indexOf("stb_mac") >= 0)) { result(false, "运营商鉴权需要填写机顶盒 MAC"); return; }
-      if (!editingId && !body.password) {
-        result(false, "首次创建需要填写 IPTV 密码（之后留空 = 保持已存）");
-        return;
+      // The Hunan Changde profile needs no account handshake; Guangdong keeps
+      // the existing EDS/OAuth credential requirements unchanged.
+      if (body.portal_region !== "hn") {
+        if (!body.account && !(editingId && protectedFields.indexOf("account") >= 0)) { result(false, "运营商鉴权需要填写 IPTV 账号"); return; }
+        if (!body.stb_mac && !(editingId && protectedFields.indexOf("stb_mac") >= 0)) { result(false, "运营商鉴权需要填写机顶盒 MAC"); return; }
+        if (!editingId && !body.password) {
+          result(false, "首次创建需要填写 IPTV 密码（之后留空 = 保持已存）");
+          return;
+        }
       }
     } else if (!body.url) {
       result(false, body.role === "supplement" ? "请填写地方补全 M3U 地址" : "请填写运营商提供的 IPTV 认证信息");
@@ -750,6 +791,7 @@
     el("iptvList").addEventListener("click", onListClick);
     if (el("iptvAuthTest")) el("iptvAuthTest").addEventListener("click", authTest);
     if (el("iptvRole")) el("iptvRole").addEventListener("change", syncAuthMode);
+    if (el("iptvPortalRegion")) el("iptvPortalRegion").addEventListener("change", syncAuthMode);
     el("iptvGroupRule").addEventListener("change", function () {
       var fixed = el("iptvGroupRule").value === "fixed";
       el("iptvGroupTitle").style.opacity = fixed ? "1" : "0.5";

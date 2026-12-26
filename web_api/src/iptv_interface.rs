@@ -96,6 +96,10 @@ pub struct IptvInterface {
     /// the captured sources, regardless of the lineup's origin region.
     #[serde(default)]
     pub service_region: String,
+    /// Official portal profile: `gd` (Guangdong Telecom Huawei CTC EDS/OAuth,
+    /// the historical default) or `hn` (Hunan Telecom Changde ZTE/Mango
+    /// private-network JSON portal). Unrelated to the export-scoping `region`.
+    pub portal_region: String,
     /// `official` (operator portal account) | `supplement` (regional M3U snapshot).
     pub role: String,
     /// Quality label template stamped on every generated URL line.
@@ -169,6 +173,10 @@ impl IptvInterface {
             service_region: row
                 .try_get::<String, _>("service_region")
                 .unwrap_or_default(),
+            portal_region: normalize_portal_region(
+                &row.try_get::<String, _>("portal_region")
+                    .unwrap_or_default(),
+            ),
             role: {
                 let role = row.try_get::<String, _>("role").unwrap_or_default();
                 if role.eq_ignore_ascii_case("supplement") {
@@ -250,6 +258,7 @@ impl IptvInterface {
             "fcc_server": self.fcc_server,
             "region": self.region,
             "service_region": self.service_region,
+            "portal_region": self.portal_region,
             "role": self.role,
             "label_template": self.label_template,
             "fps_hd": self.fps_hd,
@@ -340,6 +349,7 @@ pub struct InterfaceInput {
     pub fcc_server: Option<String>,
     pub region: Option<String>,
     pub service_region: Option<String>,
+    pub portal_region: Option<String>,
     pub role: Option<String>,
     pub label_template: Option<String>,
     pub fps_hd: Option<i64>,
@@ -363,6 +373,17 @@ pub struct InterfaceInput {
 
 const REDACTED_FIELD: &str = "••••••••";
 
+/// Canonical official portal profile: empty/unknown legacy values fall back to
+/// the historical Guangdong profile so existing rows keep working unchanged.
+fn normalize_portal_region(raw: &str) -> String {
+    let v = raw.trim().to_ascii_lowercase();
+    if v.is_empty() {
+        super::hunan_portal::PORTAL_REGION_GD.to_string()
+    } else {
+        v
+    }
+}
+
 /// Draft used to build a playlist before (or without) persisting it.
 #[derive(Debug, Clone)]
 struct Draft {
@@ -382,6 +403,7 @@ struct Draft {
     fcc_server: String,
     region: String,
     service_region: String,
+    portal_region: String,
     role: String,
     label_template: String,
     fps_hd: i64,
@@ -429,6 +451,7 @@ impl Draft {
                 .unwrap_or_default()
                 .trim()
                 .to_ascii_uppercase(),
+            portal_region: normalize_portal_region(input.portal_region.as_deref().unwrap_or("")),
             role: input
                 .role
                 .as_deref()
@@ -475,6 +498,7 @@ impl Draft {
             fcc_server: m.fcc_server.clone(),
             region: m.region.trim().to_ascii_uppercase(),
             service_region: m.service_region.trim().to_ascii_uppercase(),
+            portal_region: normalize_portal_region(&m.portal_region),
             role: if m.role.eq_ignore_ascii_case("supplement") {
                 "supplement".to_string()
             } else {
@@ -535,18 +559,30 @@ impl Draft {
         if !matches!(self.auth_mode.as_str(), "simple" | "eds") {
             return Err("auth_mode must be simple | eds".into());
         }
+        if !matches!(
+            self.portal_region.as_str(),
+            super::hunan_portal::PORTAL_REGION_GD | super::hunan_portal::PORTAL_REGION_HN
+        ) {
+            return Err("portal_region must be gd | hn".into());
+        }
         if self.role == "supplement" && self.auth_mode != "simple" {
             return Err("supplement interface requires auth_mode = simple and an M3U URL".into());
         }
         if self.auth_mode == "eds" {
-            if self.account.trim().is_empty() {
-                return Err("IPTV 账号必填（运营商鉴权模式）".into());
-            }
-            if self.password.is_empty() {
-                return Err("IPTV 密码必填（运营商鉴权模式）".into());
-            }
-            if self.stb_mac.trim().is_empty() {
-                return Err("STB MAC 必填（运营商鉴权模式）".into());
+            // The Guangdong EDS/OAuth profile binds the session to an STB
+            // account; the Hunan ZTE/Mango profile uses private-network JSON
+            // endpoints without an account handshake, so those credentials are
+            // optional there (kept on the row for a region switch back).
+            if self.portal_region == super::hunan_portal::PORTAL_REGION_GD {
+                if self.account.trim().is_empty() {
+                    return Err("IPTV 账号必填（运营商鉴权模式）".into());
+                }
+                if self.password.is_empty() {
+                    return Err("IPTV 密码必填（运营商鉴权模式）".into());
+                }
+                if self.stb_mac.trim().is_empty() {
+                    return Err("STB MAC 必填（运营商鉴权模式）".into());
+                }
             }
             if !self.eds_url.trim().is_empty()
                 && !(self.eds_url.trim().starts_with("http://")
@@ -654,12 +690,21 @@ async fn get_interface(db: &sqlx::SqlitePool, id: i64) -> Result<IptvInterface, 
     IptvInterface::from_row(&row)
 }
 
-/// Resolve an official EDS interface into the auth config used by both portal
-/// capture and the linked operator EPG provider.
+/// Resolved official interface used by the linked operator EPG provider.
+pub(crate) struct OperatorPortalConfig {
+    pub name: String,
+    /// `gd` (Guangdong EDS/OAuth) or `hn` (Hunan ZTE/Mango JSON portal).
+    pub portal_region: String,
+    pub auth: super::auth::EdsAuthConfig,
+    pub encoding: String,
+}
+
+/// Resolve an official interface into the portal profile + client config used
+/// by both portal capture and the linked operator EPG provider.
 pub(crate) async fn operator_auth_config(
     db: &sqlx::SqlitePool,
     interface_id: i64,
-) -> Result<(String, super::auth::EdsAuthConfig, String), String> {
+) -> Result<OperatorPortalConfig, String> {
     let model = get_interface(db, interface_id).await?;
     if model.role != "official" {
         return Err(format!(
@@ -673,8 +718,13 @@ pub(crate) async fn operator_auth_config(
             interface_id, model.auth_mode
         ));
     }
-    let cfg = Draft::from_model(&model).auth_config();
-    Ok((model.name, cfg, model.encoding))
+    let draft = Draft::from_model(&model);
+    Ok(OperatorPortalConfig {
+        name: model.name.clone(),
+        portal_region: draft.portal_region.clone(),
+        auth: draft.auth_config(),
+        encoding: model.encoding.clone(),
+    })
 }
 
 /// Public wrapper around the portal channel parser for the operator EPG
@@ -711,12 +761,12 @@ async fn insert_interface(db: &sqlx::SqlitePool, d: &Draft) -> Result<i64, Strin
         "INSERT INTO iptv_interfaces
            (name, url, headers, encoding, timeout_secs, interval_min, enabled,
             import_domain, tvg_id_field, group_rule, group_title, logo_template,
-            catchup_template, fcc_server, region, service_region, role, label_template, fps_hd, fps_sd,
+            catchup_template, fcc_server, region, service_region, portal_region, role, label_template, fps_hd, fps_sd,
             replace_sources, auth_mode, account, password, stb_mac,
             eds_url, bind_interface, dns_server, seek_name, seek_end_name, seek_offset,
             default_timezone, created_at_ms, updated_at_ms,
             last_fetch_error, last_fetch_summary, last_fetch_channels)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '', '', 0)",
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '', '', 0)",
     )
     .bind(d.name.trim())
     .bind(d.url.trim())
@@ -734,6 +784,7 @@ async fn insert_interface(db: &sqlx::SqlitePool, d: &Draft) -> Result<i64, Strin
     .bind(&d.fcc_server)
     .bind(&region)
     .bind(&service_region)
+    .bind(&d.portal_region)
     .bind(&d.role)
     .bind(&d.label_template)
     .bind(d.fps_hd)
@@ -765,7 +816,7 @@ async fn update_interface(db: &sqlx::SqlitePool, id: i64, d: &Draft) -> Result<(
         "UPDATE iptv_interfaces SET
            name = ?, url = ?, headers = ?, encoding = ?, timeout_secs = ?,
            interval_min = ?, import_domain = ?, tvg_id_field = ?, group_rule = ?,
-           group_title = ?, logo_template = ?, catchup_template = ?, fcc_server = ?, region = ?, service_region = ?, role = ?,
+           group_title = ?, logo_template = ?, catchup_template = ?, fcc_server = ?, region = ?, service_region = ?, portal_region = ?, role = ?,
            label_template = ?, fps_hd = ?, fps_sd = ?, replace_sources = ?,
            auth_mode = ?, account = ?, password = ?, stb_mac = ?, eds_url = ?,
            bind_interface = ?, dns_server = ?, seek_name = ?, seek_end_name = ?,
@@ -787,6 +838,7 @@ async fn update_interface(db: &sqlx::SqlitePool, id: i64, d: &Draft) -> Result<(
     .bind(&d.fcc_server)
     .bind(&region)
     .bind(&service_region)
+    .bind(&d.portal_region)
     .bind(&d.role)
     .bind(&d.label_template)
     .bind(d.fps_hd)
@@ -2529,9 +2581,22 @@ fn build_playlist(
         } else {
             auto_group(&display_name)
         };
-        let logo = if draft.logo_template.trim().is_empty() {
-            reused_logo
-        } else {
+        // Artwork priority:
+        // 1. an explicitly configured `logo_template` (third-party icon library;
+        //    existing Guangdong setups that point at jsDelivr keep working
+        //    unchanged and override the official artwork);
+        // 2. the official logo announced by the portal (`LogoURL`/`LogoImg`,
+        //    e.g. Hunan's `logoImg`), the default when no template is set;
+        // 3. the logo already stored for this channel (historical fallback for
+        //    portals that publish no artwork, such as Guangdong's CTC page).
+        let official_logo = attrs
+            .get("LogoURL")
+            .or_else(|| attrs.get("LogoImg"))
+            .or_else(|| attrs.get("ChannelLogo"))
+            .map(|s| s.trim())
+            .filter(|s| !s.is_empty())
+            .unwrap_or("");
+        let logo = if !draft.logo_template.trim().is_empty() {
             // `{key}` expands to the canonical icon key (`CCTV1`, `北京卫视4K`, …),
             // `{id}` to the emitted tvg-id (the operator/EPG channel id) and
             // `{name}` to the normalized display name.
@@ -2542,6 +2607,10 @@ fn build_playlist(
                 .replace("{key}", &key)
                 .replace("{id}", &tvg_id)
                 .replace("{name}", &display_name)
+        } else if !official_logo.is_empty() {
+            official_logo.to_string()
+        } else {
+            reused_logo
         };
         let mut row_sources: Vec<String> = Vec::new();
         let mut row_tags: Vec<String> = Vec::new();
@@ -2811,32 +2880,60 @@ async fn capture(state: &Arc<AppState>, draft: &Draft) -> Result<CaptureResult, 
             fcc_source,
         );
     }
-    let (body, codec, final_url) = if draft.auth_mode == "eds" {
-        // Operator mode: replay the EDS/OAuth handshake, then treat the returned
-        // inventory page exactly like a directly fetched portal page.
-        let page = super::auth::fetch_channel_page(&draft.auth_config()).await?;
-        let (text, codec) = decode_body(&page.body, page.content_type.as_deref(), &draft.encoding);
-        (text, codec, page.final_url)
+    // Official capture dispatches by portal profile:
+    // - `hn`: Hunan Telecom Changde ZTE/Mango private-network JSON inventory;
+    // - `gd` (and legacy/simple): Guangdong Huawei CTC portal page / EDS/OAuth.
+    let (channels, body, codec, final_url, portal_fcc) = if draft.auth_mode == "eds"
+        && draft.portal_region == super::hunan_portal::PORTAL_REGION_HN
+    {
+        let page = super::hunan_portal::fetch_channels(&draft.auth_config()).await?;
+        let attrs: Vec<ChannelAttrs> = page
+            .channels
+            .iter()
+            .map(super::hunan_portal::to_portal_attrs)
+            .collect();
+        if attrs.is_empty() {
+            return Err("湖南电信频道清单为空（未解析到任何频道）".into());
+        }
+        let fcc = super::hunan_portal::detect_fcc(&attrs);
+        (
+            attrs,
+            String::new(),
+            "utf-8".to_string(),
+            super::hunan_portal::HN_CHANNELS_URL.to_string(),
+            fcc,
+        )
     } else {
-        fetch_portal(draft).await?
+        let (body, codec, final_url) = if draft.auth_mode == "eds" {
+            // Operator mode: replay the EDS/OAuth handshake, then treat the
+            // returned inventory page exactly like a directly fetched portal page.
+            let page = super::auth::fetch_channel_page(&draft.auth_config()).await?;
+            let (text, codec) =
+                decode_body(&page.body, page.content_type.as_deref(), &draft.encoding);
+            (text, codec, page.final_url)
+        } else {
+            fetch_portal(draft).await?
+        };
+        let channels = parse_portal_channels(&body);
+        if channels.is_empty() {
+            return Err(format!(
+                "no CTCSetConfig('Channel') rows found in the portal page ({} bytes, {}); \
+                 check the URL / request headers / account login",
+                body.len(),
+                codec
+            ));
+        }
+        (channels, body, codec, final_url, None)
     };
-    let channels = parse_portal_channels(&body);
-    if channels.is_empty() {
-        return Err(format!(
-            "no CTCSetConfig('Channel') rows found in the portal page ({} bytes, {}); \
-             check the URL / request headers / account login",
-            body.len(),
-            codec
-        ));
-    }
     let mut effective = draft.clone();
     let mut fcc_server = None;
     let mut fcc_source = "";
     if !effective.fcc_server.trim().is_empty() {
         fcc_server = Some(effective.fcc_server.clone());
         fcc_source = "manual";
-    } else if let Some(f) = parse_portal_fcc_server(&body) {
-        // Announcement beats the media-host guess.
+    } else if let Some(f) = portal_fcc.or_else(|| parse_portal_fcc_server(&body)) {
+        // Announcement (or the per-channel Hunan `ChannelFCCIP/Port` query)
+        // beats the media-host guess.
         effective.fcc_server = f.clone();
         fcc_server = Some(f);
         fcc_source = "portal";
@@ -3139,6 +3236,9 @@ pub async fn update(
     if let Some(v) = input.service_region.as_ref() {
         merged.service_region = v.trim().to_ascii_uppercase();
     }
+    if let Some(v) = input.portal_region.as_ref() {
+        merged.portal_region = normalize_portal_region(v);
+    }
     if let Some(v) = input.role.as_ref() {
         merged.role = v.trim().to_ascii_lowercase();
     }
@@ -3295,6 +3395,11 @@ async fn draft_for_preview(db: &sqlx::SqlitePool, input: &InterfaceInput) -> Res
     let mut draft = Draft::from_input(input);
     if let Some(id) = input.id.filter(|id| *id > 0) {
         let saved = Draft::from_model(&get_interface(db, id).await?);
+        // A preview/auth-test request from an older client may omit the portal
+        // profile; keep the stored region instead of silently reverting to gd.
+        if input.portal_region.is_none() {
+            draft.portal_region = saved.portal_region.clone();
+        }
         for (field, stored) in [
             (&mut draft.url, saved.url),
             (&mut draft.account, saved.account),
@@ -3359,6 +3464,45 @@ pub async fn auth_test(
             "auth-test 只适用于运营商鉴权（auth_mode = eds）",
         )
         .into_response();
+    }
+    if draft.portal_region == super::hunan_portal::PORTAL_REGION_HN {
+        // Hunan's ZTE/Mango profile needs no account handshake: probe the
+        // official channel inventory, one EPG pull and one official logo.
+        if let Err(e) = draft.validate() {
+            return ApiResponse::<Value>::error_with_status(StatusCode::BAD_REQUEST, e)
+                .into_response();
+        }
+        let started = std::time::Instant::now();
+        return match super::hunan_portal::probe(&draft.auth_config()).await {
+            Ok(p) => {
+                let sample: Vec<Value> = p
+                    .sample
+                    .iter()
+                    .map(|(name, channel_id, urls)| {
+                        json!({"name": name, "channel_id": channel_id, "urls": urls})
+                    })
+                    .collect();
+                ApiResponse::success(json!({
+                    "ok": true,
+                    "elapsed_ms": started.elapsed().as_millis() as u64,
+                    "base_url": super::hunan_portal::HN_EPG_BASE,
+                    "final_url": super::hunan_portal::HN_CHANNELS_URL,
+                    "codec": "utf-8",
+                    "bytes": p.bytes,
+                    "channels": p.channels,
+                    "sample": sample,
+                    "notes": p.notes,
+                    "epg_items": p.epg_items,
+                    "epg_days": p.epg_days,
+                    "logo_ok": p.logo_ok,
+                }))
+                .into_response()
+            }
+            Err(e) => {
+                tracing::warn!("iptv interface auth-test failed (hn): {}", e);
+                ApiResponse::<Value>::error_with_status(StatusCode::BAD_REQUEST, e).into_response()
+            }
+        };
     }
     if draft.account.trim().is_empty()
         || draft.password.is_empty()
@@ -3884,6 +4028,7 @@ mod tests {
             fcc_server: String::new(),
             region: String::new(),
             service_region: String::new(),
+            portal_region: "gd".into(),
             role: "official".into(),
             auth_mode: "simple".into(),
             account: String::new(),
@@ -3926,6 +4071,15 @@ mod tests {
         assert_eq!(stored.region, "HZ");
         assert_eq!(stored.service_region, "DG");
         assert_eq!(stored.role, "official");
+        // Default portal profile for an existing/legacy row stays Guangdong.
+        assert_eq!(stored.portal_region, "gd");
+        assert_eq!(stored.to_json()["portal_region"], "gd");
+        d.portal_region = "hn".into();
+        update_interface(&pool, id, &d).await.unwrap();
+        let stored = get_interface(&pool, id).await.unwrap();
+        assert_eq!(stored.portal_region, "hn");
+        assert_eq!(stored.to_json()["portal_region"], "hn");
+        d.portal_region = "gd".into();
         assert_eq!(stored.to_json()["region"], "HZ");
         assert_eq!(stored.to_json()["service_region"], "DG");
         assert_eq!(stored.to_json()["role"], "official");
@@ -5095,5 +5249,128 @@ mod tests {
         assert_eq!(logo_key("南方购物-精选", "南方购物-精选"), "南方购物精选");
         assert_eq!(logo_key("iptv法治", "IPTV法治"), "IPTV法治");
         assert_eq!(logo_key("IPTV谍战剧场", "IPTV谍战剧场"), "IPTV谍战剧场");
+    }
+
+    fn hunan_cctv1_channel() -> crate::hunan_portal::HunanChannel {
+        serde_json::from_str(
+            r#"{"channelId":"cid-cctv1","channelName":"CCTV1","channelNumber":"1",
+                "importId":"201500000063",
+                "playUrl":"rtp://239.76.253.151:9000?ChannelFCCIP=124.232.149.47&ChannelFCCPort=15970",
+                "backupPlayUrl":"http://124.232.231.172:8089/000000002000/201500000063/index.m3u8",
+                "logoImg":"http://10.255.9.207/nn_img/cctv1.jpg",
+                "isHaveRecord":"1","maxShiftTime":"14400",
+                "categoryId":"1000202|1000221|1000003"}"#,
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn hunan_channel_maps_to_dual_source_row_with_fcc_catchup_and_official_logo() {
+        let ch = hunan_cctv1_channel();
+        let attrs = vec![crate::hunan_portal::to_portal_attrs(&ch)];
+        let mut d = draft();
+        d.auth_mode = "eds".into();
+        d.portal_region = "hn".into();
+        d.tvg_id_field = "auto".into();
+        d.fcc_server = "124.232.149.47:15970".into();
+        let (m3u, rows) = build_playlist(&attrs, &d, &HashMap::new());
+        assert_eq!(rows.len(), 1);
+        let srcs = rows[0]["sources"].as_array().unwrap();
+        assert_eq!(srcs.len(), 2);
+        assert_eq!(
+            srcs[0].as_str().unwrap(),
+            "rtp://239.76.253.151:9000?fcc=124.232.149.47:15970"
+        );
+        assert_eq!(
+            srcs[1].as_str().unwrap(),
+            "http://124.232.231.172:8089/000000002000/201500000063/index.m3u8?zte_offset=30&ispcode=2"
+        );
+        // Default logo (no third-party template) is the portal's official logoImg.
+        assert_eq!(rows[0]["logo"], "http://10.255.9.207/nn_img/cctv1.jpg");
+        assert_eq!(rows[0]["tvg_id"], "CCTV1");
+        assert_eq!(rows[0]["catchup_days"], 7);
+        let unicast_line = m3u
+            .lines()
+            .find(|l| l.contains("tvg-id=\"CCTV1\"") && l.contains("catchup-source="))
+            .expect("unicast EXTINF carries catchup");
+        assert!(unicast_line.contains("catchup=\"default\""));
+        assert!(unicast_line.contains("starttime=${(b)yyyyMMdd|UTC}T${(b)HHmmss|UTC}"));
+        assert!(unicast_line.contains("endtime=${(e)yyyyMMdd|UTC}T${(e)HHmmss|UTC}"));
+        // Only the unicast line carries catchup; the multicast line stays plain.
+        let multicast_line = m3u
+            .lines()
+            .find(|l| l.contains("tvg-id=\"CCTV1\"") && !l.contains("catchup-source="))
+            .expect("multicast EXTINF exists");
+        assert!(multicast_line.contains("tvg-source") || multicast_line.contains("tag=\"组播"));
+    }
+
+    #[test]
+    fn third_party_logo_template_overrides_official_logo_and_legacy_falls_back() {
+        let ch = hunan_cctv1_channel();
+        let attrs = vec![crate::hunan_portal::to_portal_attrs(&ch)];
+        let mut d = draft();
+        d.auth_mode = "eds".into();
+        d.portal_region = "hn".into();
+        d.tvg_id_field = "auto".into();
+        d.logo_template = "https://icons.example/{key}.png".into();
+        let (_, rows) = build_playlist(&attrs, &d, &HashMap::new());
+        assert_eq!(rows[0]["logo"], "https://icons.example/CCTV1.png");
+
+        // Portal without official artwork (Guangdong CTC page) keeps reusing the
+        // channel library's stored logo exactly as before.
+        let mut legacy_attrs = attrs.clone();
+        if let Some(a) = legacy_attrs.first_mut() {
+            a.remove("LogoURL");
+        }
+        let mut gd = draft();
+        gd.auth_mode = "eds".into();
+        gd.portal_region = "gd".into();
+        gd.tvg_id_field = "auto".into();
+        let mut existing = HashMap::new();
+        existing.insert(
+            crate::handlers::canonical_channel_key("CCTV1"),
+            ExistingChannel {
+                tvg_id: "CCTV1".into(),
+                logo: "http://old.example/cctv1.png".into(),
+            },
+        );
+        let (_, rows) = build_playlist(&legacy_attrs, &gd, &existing);
+        assert_eq!(rows[0]["logo"], "http://old.example/cctv1.png");
+
+        // Official logo still wins over the reused logo when present.
+        let mut hn_no_template = draft();
+        hn_no_template.auth_mode = "eds".into();
+        hn_no_template.portal_region = "hn".into();
+        hn_no_template.tvg_id_field = "auto".into();
+        let (_, rows) = build_playlist(&attrs, &hn_no_template, &existing);
+        assert_eq!(rows[0]["logo"], "http://10.255.9.207/nn_img/cctv1.jpg");
+    }
+
+    #[test]
+    fn portal_region_defaults_to_gd_and_hn_skips_eds_credentials() {
+        let mut input = InterfaceInput::default();
+        input.auth_mode = Some("eds".into());
+        input.account = Some("076944638117@iptv.gd".into());
+        input.password = Some("secret".into());
+        input.stb_mac = Some("50:01:6B:DC:AB:7E".into());
+        let mut gd = Draft::from_input(&input);
+        assert_eq!(gd.portal_region, "gd");
+        assert!(gd.validate().is_ok());
+
+        // Missing credentials fail on Guangdong (unchanged behaviour).
+        let mut missing = gd.clone();
+        missing.account = String::new();
+        assert!(missing.validate().is_err());
+
+        // Hunan profile needs no account/password/MAC.
+        let mut hn = Draft::from_input(&input);
+        hn.portal_region = "hn".into();
+        hn.account = String::new();
+        hn.password = String::new();
+        hn.stb_mac = String::new();
+        hn.bind_interface = "pppoe-IPTV".into();
+        assert!(hn.validate().is_ok());
+        hn.portal_region = "xx".into();
+        assert!(hn.validate().is_err());
     }
 }

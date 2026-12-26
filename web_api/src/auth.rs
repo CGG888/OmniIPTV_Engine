@@ -69,7 +69,11 @@ pub struct EdsChannelPage {
     pub notes: Vec<String>,
 }
 
-fn build_client(cfg: &EdsAuthConfig) -> Result<reqwest::Client, String> {
+/// Shared HTTP client for portal traffic: honours `bind_interface` (IPTV PVC),
+/// the interface's own `dns_server`, timeout, custom headers and the STB user
+/// agent. Reused by the Hunan ZTE portal adapter so both regional profiles
+/// apply the same egress rules.
+pub(crate) fn build_client(cfg: &EdsAuthConfig) -> Result<reqwest::Client, String> {
     let timeout = Duration::from_secs(cfg.timeout_secs.clamp(1, 300));
     let mut builder = reqwest::Client::builder()
         .timeout(timeout)

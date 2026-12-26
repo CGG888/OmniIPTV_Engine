@@ -30,6 +30,7 @@ pub mod epg_xmltv_export;
 pub mod error;
 pub mod handlers;
 pub mod host_stats;
+pub mod hunan_portal;
 pub mod iptv_interface;
 pub mod log_filter;
 pub mod log_stream;

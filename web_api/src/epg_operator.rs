@@ -322,9 +322,12 @@ async fn fetch_inner(
         .and_then(|v| v.parse::<i64>().ok())
         .filter(|v| *v > 0)
         .ok_or_else(|| format!("operator provider url is not interface:<id>: {}", p.url))?;
-    let (interface_name, cfg, encoding) =
-        super::iptv_interface::operator_auth_config(&state.db, interface_id).await?;
-    let session = super::auth::open_operator_session(&cfg).await?;
+    let portal = super::iptv_interface::operator_auth_config(&state.db, interface_id).await?;
+    if portal.portal_region == super::hunan_portal::PORTAL_REGION_HN {
+        return fetch_hunan(state, p, &portal).await;
+    }
+    let interface_name = portal.name.as_str();
+    let session = super::auth::open_operator_session(&portal.auth).await?;
 
     // Channel inventory page: ChannelID + ChannelName is the bridge between the
     // operator playbill API and our logical channels.
@@ -348,7 +351,7 @@ async fn fetch_inner(
         ));
     }
     let (text, _) =
-        super::iptv_interface::decode_body_public(&body, content_type.as_deref(), &encoding);
+        super::iptv_interface::decode_body_public(&body, content_type.as_deref(), &portal.encoding);
     let portal_channels = super::iptv_interface::parse_portal_channels_public(&text);
     if portal_channels.is_empty() {
         return Err(format!(
@@ -485,6 +488,63 @@ async fn fetch_inner(
     Ok((read, stats.kept, stats.changed))
 }
 
+/// Hunan Telecom (ZTE/Mango) operator EPG: the channel inventory JSON gives
+/// `channelId` + `channelName`; `GetPlaybillsByChannelId` serves today plus up
+/// to 14 past days. Mapping uses the same name/canonical resolver as Guangdong
+/// so rows land under each logical channel's canonical EPG key.
+async fn fetch_hunan(
+    state: &Arc<AppState>,
+    p: &EpgProvider,
+    portal: &super::iptv_interface::OperatorPortalConfig,
+) -> Result<(usize, usize, usize), String> {
+    let page = super::hunan_portal::fetch_channels(&portal.auth).await?;
+    let rows: Vec<(i64, String, Option<String>)> =
+        sqlx::query_as("SELECT number, name, epg_channel_id FROM logical_channels ORDER BY number")
+            .fetch_all(&state.db)
+            .await
+            .map_err(|e| format!("failed to load channels: {}", e))?;
+    let (by_name, by_canon) = build_targets(&rows);
+    let mut tasks: Vec<(String, String)> = Vec::new();
+    for ch in &page.channels {
+        let cid = ch.channel_id.trim();
+        let pname = ch.channel_name.trim();
+        if cid.is_empty() || pname.is_empty() {
+            continue;
+        }
+        if let Some(key) = resolve_target(pname, &by_name, &by_canon) {
+            if !tasks.iter().any(|(id, k)| id == cid && k == &key) {
+                tasks.push((cid.to_string(), key));
+            }
+        }
+    }
+    if tasks.is_empty() {
+        return Err("运营商频道未匹配到本机频道（无法写入 EPG）".to_string());
+    }
+    // The Hunan API accepts beforeDay up to 14 (20+ returns an error page);
+    // the EPG runtime past window is 7 by default, so clamp into that range.
+    let before_day = state.epg_runtime_cfg().past_days.clamp(7, 14);
+    let (programs, read, errors) =
+        super::hunan_portal::fetch_playbills(&portal.auth, &tasks, before_day).await;
+    if programs.is_empty() {
+        let hint = errors.first().cloned().unwrap_or_default();
+        return Err(format!(
+            "运营商 EPG 未返回节目（错误 {} 个：{}）",
+            errors.len(),
+            hint
+        ));
+    }
+    if !errors.is_empty() {
+        tracing::warn!(
+            "operator EPG provider #{}: {} channel request(s) failed (first: {})",
+            p.id,
+            errors.len(),
+            errors[0]
+        );
+    }
+    let stats = ingest_programs(&state.db, &p.name, &programs, 8 * 3600).await?;
+    Ok((read, stats.kept, stats.changed))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -518,6 +578,32 @@ mod tests {
         assert_eq!(
             resolve_target("深圳卫视4k超高清", &by_name, &by_canon).as_deref(),
             Some("深圳卫视4k")
+        );
+    }
+
+    #[test]
+    fn hunan_channel_names_resolve_to_logical_keys() {
+        let rows = vec![
+            (1, "CCTV1".to_string(), Some("CCTV1".to_string())),
+            (
+                153,
+                "常德新闻综合".to_string(),
+                Some("常德新闻综合".to_string()),
+            ),
+            (2, "湖南卫视".to_string(), Some("湖南卫视".to_string())),
+        ];
+        let (by_name, by_canon) = build_targets(&rows);
+        assert_eq!(
+            resolve_target("CCTV1高清", &by_name, &by_canon).as_deref(),
+            Some("CCTV1")
+        );
+        assert_eq!(
+            resolve_target("常德新闻综合高清", &by_name, &by_canon).as_deref(),
+            Some("常德新闻综合")
+        );
+        assert_eq!(
+            resolve_target("湖南卫视高清", &by_name, &by_canon).as_deref(),
+            Some("湖南卫视")
         );
     }
 }

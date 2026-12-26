@@ -433,6 +433,7 @@ pub async fn run_migrations(pool: &Pool<Sqlite>) -> Result<(), sqlx::Error> {
             fcc_server TEXT NOT NULL DEFAULT '',
             region TEXT NOT NULL DEFAULT '',
             service_region TEXT NOT NULL DEFAULT '',
+            portal_region TEXT NOT NULL DEFAULT 'gd',
             role TEXT NOT NULL DEFAULT 'official',
             label_template TEXT NOT NULL DEFAULT '{mode}-{quality}-{fps}fps',
             fps_hd INTEGER NOT NULL DEFAULT 50,
@@ -495,6 +496,10 @@ pub async fn run_migrations(pool: &Pool<Sqlite>) -> Result<(), sqlx::Error> {
         // Service region belongs to the account and selects which playlist
         // exports its sources feed. Existing rows inherit their captured region.
         ("service_region", "TEXT NOT NULL DEFAULT ''"),
+        // Official portal profile: `gd` (Guangdong Telecom Huawei CTC
+        // EDS/OAuth, the historical behaviour) or `hn` (Hunan Telecom Changde
+        // ZTE/Mango private-network JSON portal). Existing rows keep `gd`.
+        ("portal_region", "TEXT NOT NULL DEFAULT 'gd'"),
         // An interface is either an official portal account or a supplementary
         // regional playlist. The role determines source ownership during import.
         ("role", "TEXT NOT NULL DEFAULT 'official'"),
