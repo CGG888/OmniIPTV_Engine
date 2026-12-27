@@ -108,13 +108,52 @@ async fn run_once(state: &Arc<AppState>, refresh_all: bool) -> usize {
 
 /// Artwork spelling variants to try once the stored URL has failed. Icon
 /// libraries disagree on naming — `央视台球` vs `CCTV央视台球`,
-/// `东莞新闻综合` vs `广东东莞新闻综合` — so a miss is retried inside the same
-/// directory with the common spellings. The stored stem is always first, so a
-/// channel whose artwork already resolves never changes.
+/// `东莞新闻综合` vs `广东东莞新闻综合`, `天津卫视4K` vs `天津卫视` — so a miss
+/// is retried inside the same directory with the common spellings, cheapest and
+/// most specific first. The stored stem is always first, so a channel whose
+/// artwork already resolves never changes.
 fn artwork_stem_candidates(stem: &str) -> Vec<String> {
-    /// Regional libraries prefix the province (`广东东莞新闻综合`); the plain
-    /// city name stays the first spelling because most libraries use it.
-    const PROVINCES: [&str; 8] = [
+    /// Regional libraries either prefix the province (`广东东莞新闻综合`) or
+    /// drop it (`延边卫视` for `吉林延边卫视`).
+    const PROVINCES: [&str; 34] = [
+        "北京",
+        "天津",
+        "上海",
+        "重庆",
+        "河北",
+        "山西",
+        "辽宁",
+        "吉林",
+        "黑龙江",
+        "江苏",
+        "浙江",
+        "安徽",
+        "福建",
+        "江西",
+        "山东",
+        "河南",
+        "湖北",
+        "湖南",
+        "广东",
+        "广西",
+        "海南",
+        "四川",
+        "贵州",
+        "云南",
+        "陕西",
+        "甘肃",
+        "青海",
+        "台湾",
+        "内蒙古",
+        "宁夏",
+        "新疆",
+        "西藏",
+        "香港",
+        "澳门",
+    ];
+    /// Province prefixes are the most speculative step, so only the regions the
+    /// operator profiles actually use lead the list.
+    const PREFIX_FIRST: [&str; 8] = [
         "广东", "湖南", "浙江", "江苏", "北京", "上海", "山东", "福建",
     ];
     let mut out: Vec<String> = Vec::new();
@@ -125,14 +164,53 @@ fn artwork_stem_candidates(stem: &str) -> Vec<String> {
     };
     push(stem.to_string());
     let lower = stem.to_lowercase();
+    // L1a — CCTV spellings: prefix case, prefix absence, and the UHD channels
+    // whose key keeps the channel number (`CCTV164K` -> `CCTV4K` / `CCTV16`).
     if lower.starts_with("cctv") {
-        // `cctv央视台球` / `CCTV1` — the prefix case differs between libraries.
-        push(format!("CCTV{}", &stem[4..]));
-        push(stem[4..].to_string());
-    } else if stem.starts_with("央视") {
+        let body = &stem[4..];
+        push(format!("CCTV{}", body));
+        push(body.to_string());
+        // UHD keys keep the channel number in front of the marker
+        // (`CCTV164K`): the icon set spells the UHD feed `CCTV4K` and the
+        // regular feed `CCTV16`, so strip the marker before reading the number.
+        let number_part = body.strip_suffix("4K").unwrap_or(body);
+        let digits: String = number_part
+            .chars()
+            .take_while(|c| c.is_ascii_digit())
+            .collect();
+        if !digits.is_empty() {
+            push(format!("CCTV{}", digits));
+        }
+        if body.ends_with("4K") {
+            push("CCTV4K".to_string());
+        }
+    } else {
         push(format!("CCTV{}", stem));
     }
+    // L1b — 4K spellings: most libraries have no UHD variant of a satellite
+    // channel (`天津卫视4K` -> `天津卫视`) and some name the UHD feed with a
+    // `超高清` suffix (`广东4K` -> `广东4K超高清`).
+    if let Some(base) = stem.strip_suffix("4K") {
+        push(base.to_string());
+    }
+    push(format!("{}超高清", stem));
+    // L1c — a bare city/genre name often needs its category word back.
+    if !stem.ends_with("卫视") {
+        push(format!("{}卫视", stem));
+    }
+    if !stem.ends_with("频道") {
+        push(format!("{}频道", stem));
+    }
+    // L1d — drop a province the library does not spell (`四川康巴卫视` ->
+    // `康巴卫视`).
     for province in PROVINCES {
+        if let Some(rest) = stem.strip_prefix(province) {
+            push(rest.to_string());
+        }
+    }
+    // L2 — add the province for regional channels (`东莞新闻综合` ->
+    // `广东东莞新闻综合`).
+    for province in PREFIX_FIRST {
         if !stem.starts_with(province) {
             push(format!("{}{}", province, stem));
         }
@@ -514,6 +592,29 @@ mod tests {
             !cands.contains(&"广东广东东莞新闻综合".to_string()),
             "{cands:?}"
         );
+    }
+
+    #[test]
+    fn artwork_candidates_cover_uhd_and_province_drop_variants() {
+        // `CCTV164K` keeps the channel number in the key; libraries spell the
+        // UHD feed `CCTV4K` or fall back to `CCTV16`.
+        let cands = artwork_stem_candidates("CCTV164K");
+        assert!(cands.contains(&"CCTV4K".to_string()), "{cands:?}");
+        assert!(cands.contains(&"CCTV16".to_string()), "{cands:?}");
+        // Satellite channels usually have no UHD variant in the icon set.
+        let cands = artwork_stem_candidates("天津卫视4K");
+        assert!(cands.contains(&"天津卫视".to_string()), "{cands:?}");
+        // Some libraries name the UHD feed with a `超高清` suffix.
+        let cands = artwork_stem_candidates("广东4K");
+        assert!(cands.contains(&"广东4K超高清".to_string()), "{cands:?}");
+        // A province the library does not spell is dropped.
+        let cands = artwork_stem_candidates("四川康巴卫视");
+        assert!(cands.contains(&"康巴卫视".to_string()), "{cands:?}");
+        let cands = artwork_stem_candidates("吉林延边卫视");
+        assert!(cands.contains(&"延边卫视".to_string()), "{cands:?}");
+        // A bare name gets its category word back.
+        let cands = artwork_stem_candidates("延边");
+        assert!(cands.contains(&"延边卫视".to_string()), "{cands:?}");
     }
 
     #[test]
