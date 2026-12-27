@@ -5849,7 +5849,7 @@ reqwest 默认读取 `HTTP_PROXY`/`HTTPS_PROXY`/`ALL_PROXY`/`NO_PROXY`，路由�
 - 验证证据（取自 commit message）：`cargo test --workspace` 412 passed；湖南 mipsel / 广东 amd64 两地抓取成功、非法 MAC 与脱敏占位符写入被忽略。单测含 `splits_credentials_out_of_the_proxy_url`、`retryable_statuses_cover_transient_and_rate_limit_only`、`proxy_auth_status_is_recognised`、`direct_mode_builds_a_proxy_free_client`、`explicit_proxy_with_credentials_builds`、`invalid_proxy_url_is_rejected_with_a_clear_message`、`fallback_only_applies_to_proxy_related_failures`、`direct_fallback_policy_drops_proxy_and_flag_but_keeps_the_rest`。
 - 本轮补齐：`tasks/docs/开发参考.md` 新增「抓取传输层统一与凭据保护」章节、`文档更新日志.md` 补记一行、`任务台账.md` 登记 `FETCH-TRANSPORT`。
 - 未完成：第 4 项逐场景实机验证（代理开启分流 / 407 不重试 / 证书异常与 CA·insecure 恢复 / 超时重试）**无实机记录**，保持未勾并登记台账。
-- 推送状态：`89370e4` 在未推送范围内（本地领先 `github/main` 39 提交），范围判定 `NO`（`2697bd9` 脏树 + `eaee139` 未实体机验收）。
+- 推送状态：`89370e4` 在未推送范围内（本地领先 `github/main` 40 提交，随本地提交增长），范围判定 `NO`（`2697bd9` 脏树 + `eaee139` 未实体机验收）。
 
 # [2026-12-26] [fix]：0.1.11 凭据保护回归（STB MAC 被覆盖导致 invalid_mac）
 
