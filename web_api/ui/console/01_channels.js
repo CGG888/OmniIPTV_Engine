@@ -456,15 +456,11 @@
     var mUrls = readLines("mSourcesM");
     var uUrls = readLines("mSourcesU");
     if (!mUrls.length && !uUrls.length) { alert("源地址至少需要一行"); return; }
-    var wanted = {};
-    var duplicate = null;
-    function want(url, type) {
-      if (Object.prototype.hasOwnProperty.call(wanted, url)) { duplicate = url; return; }
-      wanted[url] = type;
-    }
-    mUrls.forEach(function (u) { want(u, "multicast"); });
-    uUrls.forEach(function (u) { want(u, "unicast"); });
-    if (duplicate) { alert("源地址重复：" + duplicate); return; }
+    // Duplicate URLs are legitimate: the backend keeps them as distinct sources
+    // (`plan_rewritten_source_identity` assigns each its own stable id), which
+    // is how one address ends up owned by both an official account and a
+    // supplement. Blocking the save here locked every such channel out of the
+    // editor, so the check is gone.
     // Multicast box first, then unicast; within each box the typed order is
     // the source priority. Surviving URLs keep their stable source id and the
     // active source follows its id on the backend.
