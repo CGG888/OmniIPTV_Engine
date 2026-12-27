@@ -26,6 +26,13 @@ const TS_PACKET: usize = 188;
 const ES_CAP: usize = 1 << 20;
 /// PTS samples kept for the frame-rate fallback.
 const PTS_SAMPLES: usize = 8;
+/// Guardrail: a multicast probe never reads more than this many bytes without
+/// an SPS (a failed source used to pull ~9.5 MB in 2 s; 4 MiB still covers a
+/// UHD IDR gap).
+pub const MULTICAST_MAX_BYTES: u64 = 4 << 20;
+/// Guardrail: give up early when a multicast probe received zero bytes (group
+/// unreachable / no traffic) instead of waiting out the full timeout.
+pub const MULTICAST_EMPTY_TIMEOUT_MS: u64 = 500;
 
 /// What a probe learned about one source.
 #[derive(Debug, Clone, Default)]
@@ -250,6 +257,9 @@ impl SpsFinder {
                 {
                     end += 1;
                 }
+                // `parse_sps` already applies the plausibility gate; an
+                // implausible false-positive SPS falls through and scanning
+                // continues to the next NAL/start-code.
                 if let Some(info) = parse_sps(&self.es[nal_start..end]) {
                     return Some(info);
                 }
@@ -331,7 +341,14 @@ pub async fn probe_multicast(
 
     let mut finder = SpsFinder::new();
     let mut buf = vec![0u8; 65536];
+    let empty_deadline = cfg
+        .timeout
+        .min(Duration::from_millis(MULTICAST_EMPTY_TIMEOUT_MS));
+    let mut hit_byte_cap = false;
     while started.elapsed() < cfg.timeout {
+        if out.bytes == 0 && started.elapsed() >= empty_deadline {
+            break;
+        }
         let remaining = cfg.timeout.saturating_sub(started.elapsed());
         let wait = remaining.min(Duration::from_millis(200));
         match tokio::time::timeout(wait, socket.recv_from(&mut buf)).await {
@@ -344,6 +361,10 @@ pub async fn probe_multicast(
                     out.elapsed = started.elapsed();
                     return Ok(out);
                 }
+                if out.bytes >= MULTICAST_MAX_BYTES {
+                    hit_byte_cap = true;
+                    break;
+                }
             }
             Ok(Err(_)) => break,
             Err(_) => continue,
@@ -353,13 +374,44 @@ pub async fn probe_multicast(
     out.fps_from_pts = finder.fps_from_pts();
     out.elapsed = started.elapsed();
     if out.info.is_none() {
-        out.reason = Some(format!(
-            "{} ms 内未解析到 SPS（已收 {} 字节）",
-            cfg.timeout.as_millis(),
-            out.bytes
+        out.reason = Some(multicast_missing_reason(
+            out.bytes,
+            hit_byte_cap,
+            cfg.timeout,
+            out.elapsed,
         ));
     }
     Ok(out)
+}
+
+/// Stable reason text for a multicast probe that produced no SPS, shared by
+/// the loop above and its unit tests.
+fn multicast_missing_reason(
+    bytes: u64,
+    hit_byte_cap: bool,
+    timeout: Duration,
+    elapsed: Duration,
+) -> String {
+    if bytes == 0 {
+        format!(
+            "{} ms 内未收到组播数据（0 字节，已提前结束；上限 {} ms）",
+            elapsed.as_millis(),
+            timeout.as_millis()
+        )
+    } else if hit_byte_cap {
+        format!(
+            "组播读取达到上限 {} MiB，仍未解析到 SPS（已收 {} 字节，耗时 {} ms）",
+            MULTICAST_MAX_BYTES / (1024 * 1024),
+            bytes,
+            elapsed.as_millis()
+        )
+    } else {
+        format!(
+            "{} ms 内未解析到 SPS（已收 {} 字节）",
+            timeout.as_millis(),
+            bytes
+        )
+    }
 }
 
 #[cfg(test)]
@@ -487,5 +539,39 @@ mod tests {
         f.pts = vec![0, 3600, 7200, 10800];
         let fps = f.fps_from_pts().expect("fps");
         assert!((fps - 25.0).abs() < 0.01, "{fps}");
+    }
+
+    #[test]
+    fn zero_byte_probe_fails_fast_with_a_clear_reason() {
+        let reason = multicast_missing_reason(
+            0,
+            false,
+            Duration::from_millis(2000),
+            Duration::from_millis(500),
+        );
+        assert!(reason.contains("0 字节"), "{reason}");
+        assert!(reason.contains("提前结束"), "{reason}");
+        assert!(reason.contains("500 ms"), "{reason}");
+    }
+
+    #[test]
+    fn multicast_byte_cap_stops_the_probe_with_a_clear_reason() {
+        let reason = multicast_missing_reason(
+            MULTICAST_MAX_BYTES,
+            true,
+            Duration::from_millis(2000),
+            Duration::from_millis(900),
+        );
+        assert!(reason.contains("上限 4 MiB"), "{reason}");
+        assert!(reason.contains("4194304"), "{reason}");
+        // A normal timeout report still names the waited time and byte count.
+        let timeout = multicast_missing_reason(
+            512,
+            false,
+            Duration::from_millis(2000),
+            Duration::from_millis(2000),
+        );
+        assert!(timeout.contains("2000 ms"), "{timeout}");
+        assert!(timeout.contains("512 字节"), "{timeout}");
     }
 }

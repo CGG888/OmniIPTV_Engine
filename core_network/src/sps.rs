@@ -22,6 +22,20 @@ pub struct VideoInfo {
     pub fps: Option<f64>,
 }
 
+/// Smallest/largest dimensions accepted from a parsed SPS. Real IPTV video is
+/// at least 160x120 (usually 352x288 SD and up); mis-parsed garbage such as
+/// 12x8, 1x5, 32x416 or 112x16 is rejected before it can become a label.
+pub const MIN_PLAUSIBLE_WIDTH: u32 = 160;
+pub const MIN_PLAUSIBLE_HEIGHT: u32 = 120;
+pub const MAX_PLAUSIBLE_WIDTH: u32 = 8192;
+pub const MAX_PLAUSIBLE_HEIGHT: u32 = 4320;
+
+/// Plausibility gate for a parsed resolution (quality-probe guardrail).
+pub fn is_plausible_dimensions(width: u32, height: u32) -> bool {
+    (MIN_PLAUSIBLE_WIDTH..=MAX_PLAUSIBLE_WIDTH).contains(&width)
+        && (MIN_PLAUSIBLE_HEIGHT..=MAX_PLAUSIBLE_HEIGHT).contains(&height)
+}
+
 /// Quality class derived from the parsed resolution.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum QualityClass {
@@ -56,6 +70,10 @@ impl QualityClass {
 impl VideoInfo {
     pub fn quality(&self) -> QualityClass {
         QualityClass::from_size(self.width, self.height)
+    }
+
+    pub fn is_plausible(&self) -> bool {
+        is_plausible_dimensions(self.width, self.height)
     }
 }
 
@@ -242,7 +260,7 @@ pub fn parse_h264_sps(nal: &[u8]) -> Option<VideoInfo> {
 
     let width = width_mbs * 16 - crop_unit_w * (crop[0] + crop[1]);
     let height = (2 - frame_mbs_only) * height_map_units * 16 - crop_unit_h * (crop[2] + crop[3]);
-    if width == 0 || height == 0 {
+    if width == 0 || height == 0 || !is_plausible_dimensions(width, height) {
         return None;
     }
 
@@ -368,7 +386,7 @@ pub fn parse_hevc_sps(nal: &[u8]) -> Option<VideoInfo> {
         width = width.saturating_sub((left + right) * sub_w);
         height = height.saturating_sub((top + bottom) * sub_h);
     }
-    if width == 0 || height == 0 {
+    if width == 0 || height == 0 || !is_plausible_dimensions(width, height) {
         return None;
     }
 
@@ -459,5 +477,69 @@ mod tests {
         assert_eq!(QualityClass::from_size(1920, 1080), QualityClass::Hd);
         assert_eq!(QualityClass::from_size(1280, 720), QualityClass::Hd);
         assert_eq!(QualityClass::from_size(720, 576), QualityClass::Sd);
+    }
+
+    #[test]
+    fn plausibility_gate_rejects_dirty_dimensions() {
+        for (w, h) in [(12, 8), (1, 5), (32, 416), (112, 16), (16, 16)] {
+            assert!(!is_plausible_dimensions(w, h), "{w}x{h} must be rejected");
+        }
+        for (w, h) in [
+            (160, 120),
+            (720, 576),
+            (1280, 720),
+            (1920, 1080),
+            (3840, 2160),
+        ] {
+            assert!(is_plausible_dimensions(w, h), "{w}x{h} is plausible");
+        }
+    }
+
+    /// Build a minimal H.264 SPS bitstream for a given macroblock size, proving
+    /// the parser itself rejects an implausible resolution (`32x416`) instead of
+    /// handing it to the tag writer.
+    fn synthetic_h264_sps(width_mbs: u32, height_map_units: u32) -> Vec<u8> {
+        fn ue(v: u32) -> String {
+            let code = format!("{:b}", v + 1);
+            format!("{}{}", "0".repeat(code.len() - 1), code)
+        }
+        let mut bits = String::new();
+        bits.push_str(&format!("{:08b}", 66)); // profile_idc
+        bits.push_str(&format!("{:08b}", 0)); // constraint flags
+        bits.push_str(&format!("{:08b}", 30)); // level_idc
+        bits.push_str(&ue(0)); // seq_parameter_set_id
+        bits.push_str(&ue(0)); // log2_max_frame_num_minus4
+        bits.push_str(&ue(0)); // pic_order_cnt_type
+        bits.push_str(&ue(0)); // log2_max_pic_order_cnt_lsb_minus4
+        bits.push_str(&ue(1)); // max_num_ref_frames
+        bits.push('0'); // gaps_in_frame_num_value_allowed_flag
+        bits.push_str(&ue(width_mbs - 1));
+        bits.push_str(&ue(height_map_units - 1));
+        bits.push('1'); // frame_mbs_only_flag
+        bits.push('1'); // direct_8x8_inference_flag
+        bits.push('0'); // frame_cropping_flag
+        bits.push('0'); // vui_parameters_present_flag
+        bits.push('1'); // rbsp_trailing_bits
+        while bits.len() % 8 != 0 {
+            bits.push('0');
+        }
+        let mut nal = vec![0x67u8];
+        for chunk in bits.as_bytes().chunks(8) {
+            let s = std::str::from_utf8(chunk).unwrap();
+            nal.push(u8::from_str_radix(s, 2).unwrap());
+        }
+        nal
+    }
+
+    #[test]
+    fn parser_rejects_an_implausible_sps() {
+        // 2x26 macroblocks = 32x416 (one of the persisted dirty samples).
+        let dirty = synthetic_h264_sps(2, 26);
+        assert!(parse_h264_sps(&dirty).is_none());
+        // Same builder at a valid 1920x1088 (20x68 macroblocks) parses.
+        let good = synthetic_h264_sps(120, 68);
+        let info = parse_h264_sps(&good).expect("valid synthetic SPS");
+        assert_eq!((info.width, info.height), (1920, 1088));
+        assert!(info.is_plausible());
     }
 }

@@ -613,7 +613,6 @@
       details.push("实测 " + extra.width + "×" + extra.height);
     }
     if (extra.codec) details.push("编码 " + extra.codec);
-    if (extra.fps != null && extra.fps !== "") details.push("帧率 " + extra.fps + " fps");
     if (extra.quality) details.push("画质 " + extra.quality);
     if (extra.portal_tag) details.push("原抓取标签 " + extra.portal_tag);
     var tag = String(extra.tag || "").trim();
@@ -925,7 +924,6 @@
             metaParts.push(String(extra.width) + "×" + String(extra.height));
           }
           if (extra.codec) metaParts.push(String(extra.codec));
-          if (extra.fps != null && extra.fps !== "") metaParts.push(String(extra.fps) + "fps");
           if (extra.portal_tag) metaParts.push("原抓取 " + extra.portal_tag);
           var qTitle = (tag ? "画质尾标：" + tag : "未设置画质尾标") +
             (metaParts.length ? "（" + metaParts.join(" · ") + "）" : "") +

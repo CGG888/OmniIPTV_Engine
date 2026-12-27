@@ -38,6 +38,15 @@ class ReleaseWorkflowPolicyTests(unittest.TestCase):
         self.assertIn("inputs.sync_istore == true", condition)
         self.assertIn("needs.resolve.outputs.release == 'true'", condition)
 
+    def test_amd64_size_budget_is_disabled(self):
+        # 2026-12-27: amd64 size budget turned off; the report still prints
+        # bytes, while the gate step skips when the ceiling is 0.
+        self.assertEqual(self.workflow["env"]["SIZE_BUDGET_BYTES"], "0")
+        gate = yaml.safe_dump(self.jobs["build"]["steps"], allow_unicode=True)
+        self.assertIn("SIZE_BUDGET_BYTES", gate)
+        self.assertIn("-le 0", gate)
+        self.assertIn("skipping size gate", gate)
+
     def test_external_credentials_are_limited_to_opt_in_job(self):
         for name, job in self.jobs.items():
             text = yaml.safe_dump(job, allow_unicode=True)

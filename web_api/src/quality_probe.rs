@@ -276,10 +276,10 @@ fn already_labelled(item: &Value) -> bool {
 ///
 /// A measured class wins over the captured label (the capture's own wording is
 /// kept as `extra.portal_tag` so nothing is lost), and the tail is deliberately
-/// `<mode>-<quality>` only: the frame rate is unreliable on this path (HEVC
-/// falls back to PTS deltas, and a probe that returns on the first SPS has only
-/// a handful of samples), so it must never reach an exported tail. It is still
-/// recorded in `extra.fps` for later use.
+/// `<mode>-<quality>` only. Quality metrics are restricted to resolution class
+/// and dimensions/codec: frame rate is **not** part of the probe's quality
+/// metrics, so no `extra.fps` is written (and a legacy `extra.fps` is removed
+/// when a source is re-probed).
 ///
 /// The default endpoints never reach a labelled source (see
 /// [`already_labelled`]); overwriting therefore only happens on an explicit
@@ -288,6 +288,12 @@ fn already_labelled(item: &Value) -> bool {
 /// `portal_tag` always means "what the capture/import said".
 fn apply_outcome(item: &mut Value, outcome: &ProbeOutcome) -> Option<Value> {
     let info = outcome.info.as_ref()?;
+    // Defence in depth: even if a future parser lets a dirty SPS through, the
+    // persistence layer refuses implausible dimensions (all four dirty samples
+    // observed on device were <160 wide or <120 high).
+    if !info.is_plausible() {
+        return None;
+    }
     let mut extra: Map<String, Value> = item
         .get("extra")
         .and_then(|v| v.as_object())
@@ -304,9 +310,8 @@ fn apply_outcome(item: &mut Value, outcome: &ProbeOutcome) -> Option<Value> {
     extra.insert("width".into(), json!(info.width));
     extra.insert("height".into(), json!(info.height));
     extra.insert("codec".into(), json!(info.codec));
-    if let Some(fps) = outcome.fps() {
-        extra.insert("fps".into(), json!((fps * 100.0).round() / 100.0));
-    }
+    // Frame rate is not a quality metric on this path.
+    extra.remove("fps");
     let url = item.get("url").and_then(|v| v.as_str()).unwrap_or("");
     // Explicit source family wins over URL inference (P1); legacy rows still
     // fall back to the multicast target detector.
@@ -341,7 +346,6 @@ fn apply_outcome(item: &mut Value, outcome: &ProbeOutcome) -> Option<Value> {
         "width": info.width,
         "height": info.height,
         "codec": info.codec,
-        "fps": outcome.fps(),
         "elapsed_ms": outcome.elapsed.as_millis() as u64,
         "bytes": outcome.bytes,
     });
@@ -376,12 +380,17 @@ async fn probe_channel_sources(
         let entry = match outcome {
             Ok(o) => {
                 let summary = apply_outcome(item, &o);
+                let reason = o.reason.clone().or_else(|| {
+                    summary
+                        .is_none()
+                        .then(|| "SPS 宽高不合理，已丢弃（未写入任何字段）".to_string())
+                });
                 json!({
                     "index": idx,
                     "url": url,
                     "ok": summary.is_some(),
                     "result": summary,
-                    "reason": o.reason,
+                    "reason": reason,
                 })
             }
             Err(e) => json!({"index": idx, "url": url, "ok": false, "reason": e}),
@@ -528,9 +537,14 @@ pub async fn probe_all_handler(
                         if summary.is_some() {
                             changed = true;
                         }
+                        let reason = o.reason.clone().or_else(|| {
+                            summary
+                                .is_none()
+                                .then(|| "SPS 宽高不合理，已丢弃（未写入任何字段）".to_string())
+                        });
                         results.push(json!({
                             "index": idx, "url": url,
-                            "ok": summary.is_some(), "result": summary, "reason": o.reason,
+                            "ok": summary.is_some(), "result": summary, "reason": reason,
                         }));
                     }
                     Err(e) => {
@@ -646,7 +660,14 @@ mod tests {
         assert_eq!(summary["quality"], json!("HD"));
         // The tail carries mode + quality only — never a frame rate.
         assert_eq!(item["extra"]["tag"], json!("组播-HD"));
-        assert_eq!(item["extra"]["fps"], json!(50.0));
+        // Quality metrics exclude frame rate entirely (even when the SPS/VUI
+        // reported one).
+        assert!(item["extra"].get("fps").is_none(), "{item}");
+        assert!(summary.get("fps").is_none(), "{summary}");
+        assert_eq!(item["extra"]["quality"], json!("HD"));
+        assert_eq!(item["extra"]["width"], json!(1920));
+        assert_eq!(item["extra"]["height"], json!(1080));
+        assert_eq!(item["extra"]["codec"], json!("h264"));
 
         // A forced re-measure wins over the captured label, which is kept as
         // `portal_tag` so the operator's own wording is never lost.
@@ -729,7 +750,117 @@ mod tests {
             reason: None,
         };
         let mut item = json!({"url": "http://h/index.m3u8"});
-        apply_outcome(&mut item, &outcome);
+        let summary = apply_outcome(&mut item, &outcome).expect("summary");
         assert_eq!(item["extra"]["tag"], json!("单播-UHD"));
+        assert!(item["extra"].get("fps").is_none());
+        assert!(summary.get("fps").is_none());
+    }
+
+    #[test]
+    fn probe_matrix_covers_multicast_and_unicast_uhd_hd_sd_without_fps() {
+        let cases = [
+            (
+                "rtp://239.76.253.151:9000",
+                "multicast",
+                "组播",
+                3840,
+                2160,
+                "UHD",
+            ),
+            (
+                "rtp://239.76.253.152:9000",
+                "multicast",
+                "组播",
+                1920,
+                1080,
+                "HD",
+            ),
+            (
+                "rtp://239.76.253.153:9000",
+                "multicast",
+                "组播",
+                720,
+                576,
+                "SD",
+            ),
+            (
+                "http://10.0.0.5:8080/live.m3u8",
+                "unicast",
+                "单播",
+                3840,
+                2160,
+                "UHD",
+            ),
+            (
+                "http://10.0.0.5:8080/live.m3u8",
+                "unicast",
+                "单播",
+                1920,
+                1080,
+                "HD",
+            ),
+            (
+                "http://10.0.0.5:8080/live.m3u8",
+                "unicast",
+                "单播",
+                720,
+                576,
+                "SD",
+            ),
+        ];
+        for (url, source_type, mode, width, height, quality) in cases {
+            let outcome = ProbeOutcome {
+                info: Some(omni_core_network::sps::VideoInfo {
+                    codec: "h264",
+                    width,
+                    height,
+                    fps: Some(50.0),
+                }),
+                fps_from_pts: Some(25.0),
+                bytes: 2048,
+                elapsed: Duration::from_millis(80),
+                reason: None,
+            };
+            let mut item = json!({"url": url, "source_type": source_type});
+            let summary = apply_outcome(&mut item, &outcome).expect("summary");
+            assert_eq!(
+                item["extra"]["tag"],
+                json!(format!("{mode}-{quality}")),
+                "{url} {width}x{height}"
+            );
+            assert_eq!(item["extra"]["quality"], json!(quality), "{url}");
+            assert_eq!(item["extra"]["width"], json!(width));
+            assert_eq!(item["extra"]["height"], json!(height));
+            assert_eq!(item["source_type"], json!(source_type));
+            assert!(item["extra"].get("fps").is_none(), "{url} kept fps: {item}");
+            assert!(summary.get("fps").is_none(), "{url} kept fps: {summary}");
+        }
+    }
+
+    #[test]
+    fn implausible_dimensions_are_never_persisted() {
+        for (width, height) in [(12, 8), (1, 5), (32, 416), (112, 16)] {
+            let outcome = ProbeOutcome {
+                info: Some(omni_core_network::sps::VideoInfo {
+                    codec: "h264",
+                    width,
+                    height,
+                    fps: None,
+                }),
+                fps_from_pts: None,
+                bytes: 1024,
+                elapsed: Duration::from_millis(50),
+                reason: None,
+            };
+            let mut item = json!({"url": "rtp://239.76.253.151:9000"});
+            assert!(
+                apply_outcome(&mut item, &outcome).is_none(),
+                "{width}x{height} must be rejected"
+            );
+            assert!(
+                item.get("extra").is_none(),
+                "nothing written for {width}x{height}"
+            );
+        }
     }
 }

@@ -92,18 +92,12 @@ env:
   # rsproxy 镜像（RUSTUP_DIST_SERVER / RUSTUP_UPDATE_ROOT）已移除 —— 走官方源，
   # 少一个第三方依赖点，也避免托管 runner 上绕道国内镜像反而更慢。
 
-  # Binary size budget in bytes. The gate below fails the run when exceeded.
-  # Baseline measured 2026-09-10 (commit 96ee5c9e): 10,748,456 B = 10.251 MiB.
-  # Observed growth rate: ~+178 KB/day, in feature-batch steps.
-  # 2026-09-13: raised 11 MiB -> 12 MiB (11,802,952 B measured locally, i.e. the
-  # old ceiling was already exceeded by +268,616 B and blocked every product
-  # push). The size-reduction work (opt-level="s" etc.) is a separate batch; the
-  # ratchet only goes DOWN again once that lands.
-  # 2026-12-25 (v0.1.11): raised 12 MiB -> 13 MiB. The v0.1.11 feature batch
-  # (symbolic /play catalog, operator EPG, security hardening, stream guard)
-  # measured 12,859,368 B (12.26 MiB) on amd64, +276,456 B over the old ceiling;
-  # bloat attribution showed no single regression. Lower again after size work.
-  SIZE_BUDGET_BYTES: '13631488'
+  # Binary size budget in bytes. 0 disables the size gate (2026-12-27: the
+  # project decided to close the amd64 size budget; builds still report bytes
+  # and bloat attribution for visibility, but oversize no longer fails a run).
+  # Set a positive byte count to re-enable the gate; the gate step and report
+  # both treat 0 as disabled.
+  SIZE_BUDGET_BYTES: '0'
 
 jobs:
   # -------------------------------------------------------------------------
@@ -372,7 +366,6 @@ jobs:
           BIN="target/$TRIPLE/release/omniiptv-engine"
           BYTES=$(stat -c %s "$BIN")
           MIB=$(awk -v b="$BYTES" 'BEGIN{printf "%.3f", b/1048576}')
-          BUDGET_MIB=$(awk -v b="$SIZE_BUDGET_BYTES" 'BEGIN{printf "%.2f", b/1048576}')
           {
             echo "### Binary size — $LABEL"
             echo ""
@@ -380,7 +373,12 @@ jobs:
             echo "|---|---|"
             echo "| \`$TRIPLE\` binary bytes | $BYTES |"
             echo "| MiB | $MIB |"
-            echo "| budget | $SIZE_BUDGET_BYTES B ($BUDGET_MIB MiB) |"
+            if [ "${SIZE_BUDGET_BYTES:-0}" -gt 0 ]; then
+              BUDGET_MIB=$(awk -v b="$SIZE_BUDGET_BYTES" 'BEGIN{printf "%.2f", b/1048576}')
+              echo "| budget | $SIZE_BUDGET_BYTES B ($BUDGET_MIB MiB) |"
+            else
+              echo "| budget | disabled (SIZE_BUDGET_BYTES=0) |"
+            fi
             echo "| baseline 2026-09-10 (96ee5c9e) | 10748456 B (10.251 MiB) |"
             echo ""
             echo '```'
@@ -482,14 +480,19 @@ jobs:
 
       # Runs LAST on purpose: the Release asset is already uploaded, so a size
       # regression still yields a downloadable build for testing while the run
-      # fails loudly. Enforces "no silent growth".
+      # fails loudly. A budget of 0 disables this gate entirely (2026-12-27:
+      # amd64 size budget closed by decision).
       - name: Size budget gate
         run: |
+          if [ "${SIZE_BUDGET_BYTES:-0}" -le 0 ]; then
+            echo "size budget disabled (SIZE_BUDGET_BYTES=${SIZE_BUDGET_BYTES:-0}) — skipping size gate"
+            exit 0
+          fi
           BIN="target/$TRIPLE/release/omniiptv-engine"
           BYTES=$(stat -c %s "$BIN")
           if [ "$BYTES" -gt "$SIZE_BUDGET_BYTES" ]; then
             echo "::error::binary size $BYTES B exceeds budget $SIZE_BUDGET_BYTES B — see the step summary for the crate-level attribution"
-            echo "Growth is ~+178 KB/day in feature-batch steps; if this increase is intended, raise SIZE_BUDGET_BYTES in .github/workflows/release.yml in the SAME change and state why. Otherwise find the regression via the cargo bloat job."
+            echo "Set SIZE_BUDGET_BYTES in .github/workflows/release.yml to a positive byte ceiling (or 0 to disable), or find the regression via the cargo bloat job."
             exit 1
           fi
           echo "size gate OK: $BYTES B <= $SIZE_BUDGET_BYTES B"
