@@ -6086,3 +6086,29 @@ reqwest 默认读取 `HTTP_PROXY`/`HTTPS_PROXY`/`ALL_PROXY`/`NO_PROXY`，路由�
 - 出包：amd64 164.5 s / 13,890,536 B `b3933f…`（tar 6,397,208 B `322528c8…`）；mipsel 129.0 s / 13,190,016 B `ae5935…`（tar 5,754,522 B `37f87353…`）。
 - 部署：广东备份 `pre-tagmig-eaee139-20261227-172626`（含 DB 42,926,080 B）→ `b3933f…`；湖南备份 `pre-tagmig-eaee139-20261227-172849`（含 DB 40,198,144 B）→ `ae5935…`；两地 `/api/health` 200。湖南迁移对比：`fps` 尾标 639→0、`portal_tag` 13→652（639/639 原文保留）、频道/源 199/712 不变、M3U fps 尾标 639→0；广东 219 频道、M3U fps 尾标 0。
 - 剩余：仅推送 `github/main` 待授权（本地领先 30+ 提交）。
+
+# [2026-12-27 17:40] [feat]：对外接口频道播放列表增强（格式 Tab / 质量标签规则 / 探测参数热配置）
+
+## 背景
+
+用户要求核对「对外接口频道播放列表」任务并补齐：M3U/JSON/TXT 订阅地址拆独立 tab；导出质量标签支持组合选择与自定义规则；探测参数可自定义且调整后立即生效。
+
+## 任务清单
+
+- [x] 1. [api] 导出质量标签规则：`export_label_enabled` / `export_label_template` 运行时设置（DB 持久化、热生效、默认 `{tag}` 保持兼容）；支持 `{tag}` / `{mode}` / `{quality}` / `{qname}` 组合与自定义文本，校验模板；应用到 M3U 全量/keyed 与 JSON keyed 的标签输出；单测
+- [x] 2. [api] 探测参数热生效：AppState 增加 `ProbeRuntimeCfg` 覆盖（enabled/timeout_ms/concurrency）；`PUT /api/config/file/fields` 保存 `quality_probe_*` 后立即更新并返回热生效；`GET /api/config` 返回运行时值；`ProbeCfg::from_state`；单测
+- [x] 3. [ui] 频道播放列表按格式拆 `M3U列表 / JSON列表 / TXT列表` 三个嵌套子 Tab（扩展 `omniBindSubtabs` 作用域，避免外层 Tab 误切内层）；各 Tab 展示对应格式行
+- [x] 4. [ui] 播放列表页新增「质量标签规则」与「质量探测参数」面板：预设组合 + 自定义模板 + 实时预览 + 启用开关；探测开关/超时/并发保存即时生效；设置页探测提示同步
+- [x] 5. [verify] WSL fmt + 全量测试；JS 语法；headless Chrome 预览核对；门禁与双架构出包；两地部署与 API/页面/导出实测
+- [x] 6. [docs] 更新开发参考、任务台账、更新日志、todo；本地提交（不推送）
+
+## Review
+## Review（2026-12-27 17:57）
+
+- 代码提交 `2697bd9`（10 文件，+670/−49）：`web_api/src/{state,handlers,playlist_export,quality_probe,routes}.rs`、`web_api/ui/console/{00_core,03_netconfig,10_interfaces}.js`、`web_api/assets/console/{index.html,console.css}`。
+- 验证：WSL `cargo fmt --all -- --check`；`cargo test --workspace --no-fail-fast` **449 passed / 0 failed**（60/129/10/249/1）；控制台分片拼接与 agent JS `node --check`；`git diff --check`；`gate(2697bd9)` sync→check→test 通过。
+- 出包：amd64 二进制 `9e46f638…`（tar 6,410,620 B）、mipsel 二进制 `402e23a7…`（13,190,020 B，tar 5,765,537 B），均由 agent 自动拉回 `.tmp/artifacts/`。
+- 部署：广东备份 `pre-playlist-tabs-2697bd9-20261227-174819` → `9e46f638…`；湖南备份 `pre-playlist-tabs-2697bd9-20261227-175330` → `402e23a7…`（`/overlay` 100% 满，清理最早 3 份旧备份；旧进程 `exe(deleted)` 需 kill 后重启，PID `8025`）。两地 `/api/health` 200 `0.1.11`，线上 `console.js` 含 `playlist-tabs`/`subtab-scope`/`ifLabelPreview`。
+- 实机：广东/湖南 headless Chrome CDP 均确认三 Tab、各 pane 行数、标签/探测面板、预设切换与 Tab 切换；标签模板热生效（湖南 691 条尾标 → `$[组播·HD]` 等）并复原（M3U 逐字节一致）；探测超时 2100→2000 保存即时回显并复原；匿名管理 API 401。
+- 边界：标签规则只改导出展示不写回 `extra.tag`；`ProbeRuntimeCfg` 进程内覆盖，重启由 config.toml 装载；湖南 `/overlay` 仅 92.7 MiB，部署前须看 `df -h /`。
+- 剩余：仅推送 `github/main` 待用户授权（本地领先 31+ 提交）；构建时工作树含本 todo 未提交改动，文档提交后在干净树重跑门禁。
