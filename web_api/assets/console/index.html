@@ -326,28 +326,19 @@
           </section>
 
           <section class="meta-section">
-            <h3 class="meta-section-title">FCC 服务器</h3>
-            <div class="meta-field">
-              <label for="mFcc">FCC 地址</label>
-              <input type="text" id="mFcc" spellcheck="false" placeholder="如 183.59.168.166:8027" autocomplete="off">
-              <p class="meta-hint" id="mFccHint">单归属频道修改时重盖组播源；多来源请在各自的源地址里改 <code>?fcc=</code></p>
-            </div>
-          </section>
-
-          <section class="meta-section">
             <div class="meta-section-head">
               <h3 class="meta-section-title">源地址</h3>
               <span class="meta-count" id="mSourcesCount">0 条源</span>
             </div>
-            <div class="meta-grid-2">
+            <div class="meta-source-stack">
               <div class="meta-field">
                 <label for="mSourcesM">组播源</label>
-                <textarea id="mSourcesM" class="meta-sources meta-sources-half" spellcheck="false" placeholder="每行一条组播源，例如：&#10;rtp://239.76.253.151:9000?fcc=124.232.149.47:15970&#10;http://gw:8090/rtp/239.76.253.152:9000" aria-label="组播源地址"></textarea>
+                <textarea id="mSourcesM" class="meta-sources" spellcheck="false" placeholder="每行一条组播源，例如：&#10;rtp://239.76.253.151:9000?fcc=124.232.149.47:15970&#10;http://gw:8090/rtp/239.76.253.152:9000" aria-label="组播源地址"></textarea>
                 <p class="meta-hint">rtp://、udp://、igmp:// 或 /rtp/、/udp/、/live/ 网关写法；每行一条。</p>
               </div>
               <div class="meta-field">
                 <label for="mSourcesU">单播源</label>
-                <textarea id="mSourcesU" class="meta-sources meta-sources-half" spellcheck="false" placeholder="每行一条单播源，例如：&#10;http://124.232.231.172:8089/x/index.m3u8&#10;rtsp://183.59.168.166/PLTV/x.smil" aria-label="单播源地址"></textarea>
+                <textarea id="mSourcesU" class="meta-sources" spellcheck="false" placeholder="每行一条单播源，例如：&#10;http://124.232.231.172:8089/x/index.m3u8&#10;rtsp://183.59.168.166/PLTV/x.smil" aria-label="单播源地址"></textarea>
                 <p class="meta-hint">http://、https://、rtsp://；回看只挂单播源，每行一条。</p>
               </div>
             </div>
@@ -375,6 +366,15 @@
               <button id="mEpgTest" type="button" onclick="epgTestMatchFromModal()">测试匹配</button>
             </div>
             <div id="mEpgAliasList" class="meta-alias-list"></div>
+          </section>
+
+          <section class="meta-section">
+            <h3 class="meta-section-title">FCC 服务器</h3>
+            <div class="meta-field">
+              <label for="mFcc">FCC 地址</label>
+              <input type="text" id="mFcc" spellcheck="false" placeholder="如 183.59.168.166:8027" autocomplete="off">
+              <p class="meta-hint" id="mFccHint">单归属频道修改时重盖组播源；多来源请在各自的源地址里改 <code>?fcc=</code></p>
+            </div>
           </section>
         </div>
       </div>

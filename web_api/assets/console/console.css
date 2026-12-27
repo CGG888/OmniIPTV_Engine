@@ -867,17 +867,20 @@ tr.src-fail td { background: var(--danger-bg); }
 .meta-section select,
 .meta-section textarea { font-size: 13px; }
 .meta-section input[type="text"] { min-width: 0; }
+.meta-source-stack {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  min-width: 0;
+}
 .meta-sources {
-  min-height: 132px;
-  height: 132px;
+  width: 100%;
+  min-height: 104px;
+  height: 104px;
   resize: vertical;
   font-family: var(--mono);
   font-size: 11.5px;
   line-height: 1.65;
-}
-.meta-sources-half {
-  min-height: 104px;
-  height: 104px;
 }
 .meta-hint {
   margin: 0;
