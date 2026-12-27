@@ -6211,3 +6211,35 @@ reqwest 默认读取 `HTTP_PROXY`/`HTTPS_PROXY`/`ALL_PROXY`/`NO_PROXY`，路由�
 - 实测：线上 `console.js` 中 `源地址重复` / `function want(` 均为 0 次；东莞对含 5 组重复 URL 的 CCTV-1综合 发起 PATCH → HTTP 200，源数 18→18、id 37–54 全部保留、名称不变（无损伤）；湖南 PATCH HTTP 200。
 - **事故**：湖南首次部署时 `/tmp`（121 MB tmpfs）被 9 个旧临时文件占满 → scp 失败但脚本继续，用部分写入的文件覆盖现网二进制 → SIGSEGV 崩溃循环。已从备份恢复服务，改为**先校验远端 sha 再替换**后重新部署成功；清理 5 份旧备份，overlay 94% → 56%（可用 38.7M）。
 - 剩余：存量重复源清理（写库，待授权）；导入期跨 owner 去重排查。
+
+# [2026-12-27 21:34] [docs]：按实际源码逐项核验未完成项清单与说明文档
+
+## 背景
+
+对照分享页《按文档计划推进质量探测任务》导出的未完成项清单与当前源码逐项核验；仅以源码为证据，代码无法证明的项标「无法确认」，不修改旧条目文字（AGENTS §5）。
+
+## 任务清单
+
+- [x] 1. [docs] 修正 `tasks/docs/开发参考.md` §CI 结果自查：runner 已改为官方托管 `ubuntu-latest`（2026-10-03），`release.yml` 无 `gate` job，检出改 `actions/checkout@v4`。
+- [x] 2. [docs] 登记「代码已落地但 todo 仍标未勾」的文档滞后清单（见下）。
+- [ ] 3. [pending] 勾选文档滞后条目（L543 PR 模板、L5434–5437 导出风格块、L6002/L6026 推送项）：代码可证明实现存在，但流程验收/推送态需人工确认，故不代勾。
+
+## 核验结论（仅依据源码）
+
+- **已落地但 todo 仍标未勾（文档滞后）**：
+  - `.github/PULL_REQUEST_TEMPLATE.md:8-89`（变更说明 / 影响范围与风险等级 / 测试与验证 / 审查与合并自查）→ L543 P2。
+  - 导出风格块 4 项：`web_api/src/state.rs:34-41` 导出开关常量；`web_api/src/playlist_export.rs:1574-1585`/`1858-1888`/`1405-1417` 门控、`/iptv.txt` 两风格与风格解析；`web_api/src/iptv_interface.rs:1511` `auto_group`；`web_api/src/handlers.rs:3769,3908,5634-5643` 别名归一/聚类/存量重分组；`web_api/ui/console/10_interfaces.js:132-140,219-273` 控制台 6 行 6 开关 → L5434–5437。
+  - 质量探测主线：`core_network/src/quality_probe.rs`、`web_api/src/quality_probe.rs:318,754,813`、`web_api/src/playlist_export.rs:1000-1048,1287-1367`、`tools/dsh-wsl-agent/agent/wsl-agent.mjs:2920-2972`；体积预算关闭 `.github/workflows/release.yml:100`、`wsl-agent.mjs:181`。
+  - 历史台账 11 条主体代码均已落地（`core_network/src/{splice_server,channel,snapshot,iface}.rs`、`web_api/src/{playback_traffic,handlers,routes,epg_admin,iptv_interface,auto_failover,unicast_sessions}.rs`）；USP 的 T-19 验收清单无对应代码证据，T-12/T-14/T-16/T-17 仅部分实现（`database.rs:340-373` 仍按下标存 sources）。
+  - 视频快照 L4140：`core_network/src/snapshot.rs:764,795`、`splice_server.rs:826,853`。
+- **部分实现 / 未落地**：
+  - EPG-2 L1421：出口 C 已落（`routes.rs:226`、`epg_admin.rs:530`、`core_logic/src/epg_store.rs:18,130-131`）；DIYP provider 上游拉取适配器无对应代码证据（`epg_scheduler.rs:341-381` 仅分派 operator）。
+  - 流程优化 P0：`ci.yml:113-114,178-185` 仅 check/test；`cargo fmt --check`/clippy 无对应代码证据（`ci.yml:21` 明示不跑）。
+  - M0–M6 抽查：L2978 控制台设置页已落；L2957 清理未引用依赖、L2966 共享上游会话缓存、L2981 真机验收无对应代码证据；L2969 按域鉴权部分实现。
+  - 地区化来源第二阶段：①稳定身份迁移、③元数据锁已落；②自动下架、④官方/补充独立快照、⑤业务码/人工别名专项、⑥八项验收仅部分或无对应代码证据。
+- **无法确认（代码无法证明）**：实机验收结论、用户决策（时移/别名/补库/重抓补全源/存量重复源清理）、CI 终态（`9f6f35a`）、DB 存量重复源数量、湖南部署脚本加固是否入库。
+
+## Review（2026-12-27 21:34）
+
+- 核验基线：HEAD `9f6f35a`、`ahead=0`；仅依据源码，未运行 cargo。
+- 修正文件：`tasks/docs/开发参考.md`（§CI 结果自查 892–931、末尾时间戳）、本追加块；`tasks/docs/文档更新日志.md` 追加一行。
