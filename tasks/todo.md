@@ -6012,7 +6012,7 @@ reqwest 默认读取 `HTTP_PROXY`/`HTTPS_PROXY`/`ALL_PROXY`/`NO_PROXY`，路由�
 - [x] 5. [deploy] 备份并部署广东 `192.168.88.254`（amd64 `f79ef463…`，备份 `pre-guardrail-cf00aac-20261227-163028`）与湖南 `12.12.12.254`（mipsel `4fa46689…`，备份 `pre-guardrail-cf00aac-20261227-163244`）
 - [x] 6. [device-test] 两地 0 字节护栏实机（603–604 ms，临时频道已删）；广东 `#2/#15` 组播 UHD/HD/SD；湖南 `#2/#39/#70` 实机组播+单播 × UHD/HD/SD 六组合；API/导出无 fps 指标
 - [x] 7. [docs] 更新状态文档 §一/二/四/五/六/七/八/十、开发参考、台账、更新日志、todo
-- [ ] 8. [pending] 推送 `github/main`（待用户授权）；agent `POST /pull` 截断、RTSP 单播探测/FCC 探测握手/HEVC VUI 帧率为可选未做
+- [ ] 8. [pending] 推送 `github/main`（待用户授权）；agent `POST /pull`、RTSP、FCC 已由 `eb94144` 完成；HEVC VUI 帧率不做
 
 ## Review（2026-12-27 16:45）
 
@@ -6021,3 +6021,27 @@ reqwest 默认读取 `HTTP_PROXY`/`HTTPS_PROXY`/`ALL_PROXY`/`NO_PROXY`，路由�
 - 产物：`omniiptv-engine-0.1.11-local-cf00aac-openwrt-amd64.tar.gz` 6,373,000 B sha256 `5fe18152…`（二进制 13,841,352 B `f79ef463…`）；`...-mipsel.tar.gz` 5,735,584 B sha256 `e86a03b0…`（二进制 13,124,464 B `4fa46689…`）。
 - 实机：两地 `/api/health` 200 0.1.11，控制台资源 200；0 字节护栏 603/604 ms；广东 `#2/#15` 组播 UHD/HD/SD + RTSP 不支持；湖南 `#2/#39/#70` 覆盖组播/单播 × UHD/HD/SD 全部六组合；`/iptv.m3u` 200 且无 `fps=/quality=/codec=/portal_tag=` 属性泄漏；临时测试频道清理，频道数 219/199。
 - 待办：未推送（本地领先 26+ 提交，待用户授权）；未修 agent `/pull` 截断；未做 RTSP 探测/FCC 握手/HEVC VUI；旧库未重测的 `-NNfps` 文本与旧 extra.fps 未批量迁移。
+
+# [2026-12-27 17:00] [feat/fix]：剩余项收口（agent 拉包截断 / RTSP 单播探测 / FCC 探测快启 / 旧标签边界）
+
+## 背景
+
+按状态文档 §六/§八 继续完成未实现项：修复 agent `POST /pull` 拉包截断；实现广东等 RTSP 单播源的 SPS 质量探测；为携带 `?fcc=` 的组播源加入 FCC 单播突发快启探测；FPS 质量指标已明确移除，HEVC VUI 帧率不再实现。
+
+## 任务清单
+
+- [x] 1. [tools] agent 产物拉回改走 WSL 直写 Windows 目录 + 严格字节数校验（不符即删并报错），保留非盘符路径回退；实测拉回/截断自动修复
+- [x] 2. [probe] 新增 RTSP 单播探测：DESCRIBE（跟随重定向）/SDP video control/SETUP interleaved/PLAY/交织帧解析，带超时与字节上限；mock RTSP 单测
+- [x] 3. [probe] 组播 `?fcc=` 先走 FCC FMT2/FMT3 单播突发，限时拿 SPS 后发送终止，失败回退普通组播；单测
+- [x] 4. [verify] WSL fmt + 全量测试（445 passed）；agent/控制台 JS 检查；`gate(eb94144)` 通过；amd64/mipsel 出包
+- [x] 5. [deploy/test] 部署两地并实机验证（广东 RTSP 单播 + FCC 组播；湖南 FCC 组播 + HTTP 单播；无 fps 指标）
+- [x] 6. [docs] 更新状态文档、开发参考、台账、更新日志、todo；本地提交（不推送）
+
+## Review（2026-12-27 16:55）
+
+- 代码提交：`eb94144`（4 文件，+669/−24）：`core_network/src/quality_probe.rs`、`web_api/src/quality_probe.rs`、`tools/dsh-wsl-agent/agent/wsl-agent.mjs`、`tools/dsh-wsl-agent/README.md`。
+- 验证：WSL `cargo fmt --all -- --check` 通过；`cargo test --workspace --no-fail-fast` **445 passed / 0 failed**（59/129/10/246/1，新增 3 项）；`node --check` agent JS 通过；控制台分片拼接 `node --check` 通过；WSL `tools/tests/test_release_workflow.py` 7 passed。
+- 门禁/构建：`gate(eb94144)` sync 3.4 s → check 8.5 s → test 35.3 s 全通过；amd64 163.7 s / 13,865,928 B（`de3dc3ef…`，tar `e16d99d5…` 6,388,505 B）；mipsel 137.2 s / 13,124,464 B（`a763e6b6…`，tar `b5b3ba46…` 5,748,754 B）；两个产物由修复后的 agent 自动拉回 `.tmp/artifacts/`。
+- 拉包修复实测：临时 agent `POST /pull` 拉 6,373,000 B amd64 包 sha256 与源一致；人为截断至 6,291,456 B 后再次 `POST /pull` 自动重拉恢复。
+- 实机：广东备份 `pre-rtsp-fcc-eb94144-20261227-165143` 部署 `de3dc3ef…`，`#7` 1.03 s：FCC 组播 8/11 ms HD、RTSP 单播 949 ms HD，回读无 fps、RTSP 原标签 `单播-SD-25fps` 存 `portal_tag`；湖南备份 `pre-rtsp-fcc-eb94144-20261227-165408` 部署 `a763e6b6…`，`#70` 0.71 s（FCC 组播 31/46 ms + HTTP 单播 127/100 ms），`#39` 8/8 源成功（1.37 s；FCC 组播 HD 37/41 ms、UHD 32/33 ms；HTTP 单播 HD 121/122 ms、UHD 221/256 ms），落库均无 fps。
+- 未做/边界：未推送（本地领先 `github/main` 30+ 提交，待授权）；HEVC VUI 帧率因 FPS 指标移除不实现；UDP-only RTSP 与 RTSP 鉴权不支持；旧 `-NNfps` 门户标签不批量迁移。
