@@ -6294,3 +6294,48 @@ reqwest 默认读取 `HTTP_PROXY`/`HTTPS_PROXY`/`ALL_PROXY`/`NO_PROXY`，路由�
 - 前块「[2026-12-27 21:34] 按实际源码逐项核验」中「CI 终态（`9f6f35a`）无法确认」已更新为 **completed/success**；日志落盘 `.tmp/gh-logs/52110361608/`。
 
 > 最后更新：2026-12-27 21:49
+
+# [2026-12-27 22:02] [docs]：按优先级推进收尾处理与遗留项核对
+
+## 背景
+
+依据 21:49 优先级评估清单推进：完成可零风险立即处理项，更新进度记录，核对剩余后续动作；不新增功能、不代用户决策、不臆造。
+
+## 任务清单
+
+- [x] 1. [config] 修复 `~/.dsh/wsl-agent.json` 的 `acceptChecks` 编码损坏（原 `'??????,FCC ????,????,???? 10 ?????'` → 4 项中文），消除宿主重启 agent 后验收 key 全不匹配的隐患。
+- [x] 2. [docs] 同步 `任务台账.md`、`todo.md` 与文档更新日志。
+- [ ] 3. [pending] 其余收尾项需用户决策/设备窗口/写库授权/环境，逐项见「需人工确认事项」，不代执行。
+
+## 已完成项与验证
+
+| 项 | 文件/范围 | 验证 |
+|---|---|---|
+| `acceptChecks` 编码修复 | `~/.dsh/wsl-agent.json`（仅该字段，其余字节不变） | `json.loads` 通过；读回 4 项中文与运行中 agent `GET /status` 的 `accept.checks` 一致；文件大小 1227→1273 B |
+| 台账与进度同步 | `tasks/docs/任务台账.md`、`tasks/todo.md`、`tasks/docs/文档更新日志.md` | 时间戳与内容一致；`git diff --check` 无错 |
+
+## 需人工确认事项（未代执行）
+
+1. `ACCEPT-RECORDS`：是否从 `ACCEPT_CHECKS` 移除「时移正常」；3 个 dirty 提交（`2697bd9`/`eb94144`/`0bc6b30`）干净树重跑门禁。
+2. `TIMESHIFT-UPSTREAM`：手工置 `catchup_supported=false`（写库；`PATCH /api/channels/:id/meta` 按 URL 重写保留旧值，不能改该字段）或另开按需探测 API（属代码开发）。
+3. `DUP-SOURCES`：存量 126 频道重复源是否批量合并（写库删源 + `channel_source_status` 同步迁移）；导入期跨 owner 去重排查属代码开发。
+4. `LOGO-MATCH`：补库/接受无台标、脏 `tvg_id` 修正、显式别名表、`none` 频道重抓补全源（写库授权）；后两项属代码开发。
+5. `FETCH-TRANSPORT`：3 场景实机需假代理/MITM 环境，或接受单测覆盖并关闭台账。
+6. 实机窗口：导出风格块第 4 项（`export_style=legacy` + 三次补全回归）、历史台账 11 条实机复测。
+7. 流程勾选态：`tasks/todo.md` L6006/L6030/L6144 涉及验收/推送态，需人工确认后勾选。
+
+## 缺少上下文 / 无法确认
+
+- 湖南部署脚本「先校验远端 sha 再替换」加固是否入库：设备端脚本无仓库副本，无法从代码确认。
+- 设备 DB 126 频道重复源、`none` 台标实际存量：代码无法证明，需实机导出核对。
+- 宿主传 `--accept-checks` 链路：设置文件编码已修复，但 agent 本次以 `--auto-on manual` 启动，未验证宿主重启后传参结果（待下次重启 agent 复核）。
+
+## 仍存在的后续动作
+
+见上「需人工确认事项」；代码与 CI 均无阻塞（CI `9f6f35a` run `52110361608` completed/success，工作树干净，`HEAD=github/main=92952d2`）。
+
+## Review（2026-12-27 22:02）
+
+- 本轮仅做配置编码修复与文档同步；未改动任何 Rust/JS 代码，未执行写库或门禁重跑。
+
+> 最后更新：2026-12-27 22:02
