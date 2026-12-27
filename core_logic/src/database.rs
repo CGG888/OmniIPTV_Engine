@@ -4,6 +4,7 @@
 //! PostgreSQL/MySQL support can be added later with separate compilation.
 
 use serde::Deserialize;
+use serde_json::{json, Value};
 use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions, SqliteSynchronous};
 use sqlx::{Pool, Sqlite};
 use tracing::{info, warn};
@@ -784,8 +785,100 @@ pub async fn run_migrations(pool: &Pool<Sqlite>) -> Result<(), sqlx::Error> {
     .execute(pool)
     .await?;
 
+    normalize_legacy_quality_tags(pool).await?;
+
     info!("Database migrations completed");
     Ok(())
+}
+
+/// Normalize the pre-2026-12-27 default-source quality tail in stored channel
+/// metadata: `组播-HD-50fps` / `单播-SD-25fps` become `组播-HD` / `单播-SD`.
+///
+/// Only the exact legacy default shape (`<组播|单播>-<UHD|HD|SD>-<digits>fps`)
+/// is touched, so custom templates are left alone. The original text is kept
+/// in `extra.portal_tag` when that key is still empty, and the retired
+/// `extra.fps` metric is removed. Idempotent: a second run changes nothing.
+/// Rows whose `sources` JSON is malformed are left untouched for the API's
+/// normal tolerant parsing to handle.
+async fn normalize_legacy_quality_tags(pool: &Pool<Sqlite>) -> Result<(), sqlx::Error> {
+    let rows: Vec<(i64, String)> = sqlx::query_as(
+        "SELECT id, sources FROM logical_channels
+          WHERE sources LIKE '%fps%'",
+    )
+    .fetch_all(pool)
+    .await?;
+    let mut changed_rows = 0usize;
+    for (id, raw) in rows {
+        let Ok(mut sources) = serde_json::from_str::<Vec<Value>>(&raw) else {
+            continue;
+        };
+        let mut changed = false;
+        for source in &mut sources {
+            let Some(extra) = source.get_mut("extra").and_then(Value::as_object_mut) else {
+                continue;
+            };
+            if extra.remove("fps").is_some() {
+                changed = true;
+            }
+            let Some(tag) = extra.get("tag").and_then(Value::as_str) else {
+                continue;
+            };
+            let Some(normalized) = normalize_legacy_quality_tag(tag) else {
+                continue;
+            };
+            let original = tag.trim();
+            if original == normalized {
+                continue;
+            }
+            let portal_empty = extra
+                .get("portal_tag")
+                .and_then(Value::as_str)
+                .map(|v| v.trim().is_empty())
+                .unwrap_or(true);
+            if portal_empty {
+                extra.insert("portal_tag".to_string(), json!(original));
+            }
+            extra.insert("tag".to_string(), json!(normalized));
+            changed = true;
+        }
+        if !changed {
+            continue;
+        }
+        let Ok(payload) = serde_json::to_string(&sources) else {
+            continue;
+        };
+        sqlx::query("UPDATE logical_channels SET sources = ? WHERE id = ?")
+            .bind(payload)
+            .bind(id)
+            .execute(pool)
+            .await?;
+        changed_rows += 1;
+    }
+    if changed_rows > 0 {
+        info!(
+            "Normalized legacy quality tags on {} channel(s)",
+            changed_rows
+        );
+    }
+    Ok(())
+}
+
+/// Strip the frame-rate suffix from the exact legacy default quality tail.
+fn normalize_legacy_quality_tag(tag: &str) -> Option<String> {
+    let tag = tag.trim();
+    let (prefix, suffix) = tag.rsplit_once('-')?;
+    let digits = suffix.strip_suffix("fps")?;
+    if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let mut parts = prefix.split('-');
+    let mode = parts.next()?;
+    let quality = parts.next()?;
+    if parts.next().is_some() {
+        return None;
+    }
+    (matches!(mode, "组播" | "单播") && matches!(quality, "UHD" | "HD" | "SD"))
+        .then(|| prefix.to_string())
 }
 
 #[cfg(test)]
@@ -961,5 +1054,80 @@ mod tests {
         run_migrations(&pool).await.unwrap();
         pool.close().await;
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn legacy_default_quality_tags_drop_fps_and_keep_portal_tag() {
+        let pool = create_pool(&DatabaseConfig::sqlite(":memory:"))
+            .await
+            .expect("Failed to create test pool");
+        run_migrations(&pool).await.expect("Migration failed");
+        let sources = json!([
+            {
+                "url": "rtp://239.76.253.151:9000",
+                "extra": {"tag": "组播-HD-50fps", "fps": 50.0, "width": 1920, "height": 1080}
+            },
+            {
+                "url": "http://10.0.0.5:8080/live.m3u8",
+                "extra": {"tag": "单播-SD-25fps", "portal_tag": "单播-SD-25fps"}
+            },
+            {
+                "url": "rtsp://h/live.smil",
+                "extra": {"tag": "自定义-HD-30fps"}
+            },
+            {
+                "url": "http://h/custom",
+                "extra": {"tag": "组播-UHD"}
+            }
+        ]);
+        sqlx::query(
+            "INSERT INTO logical_channels (channel_id, name, number, sources) VALUES (?, ?, ?, ?)",
+        )
+        .bind("legacy-tags")
+        .bind("测试频道")
+        .bind(999i64)
+        .bind(sources.to_string())
+        .execute(&pool)
+        .await
+        .unwrap();
+        // A malformed row must not abort the migration.
+        sqlx::query(
+            "INSERT INTO logical_channels (channel_id, name, number, sources) VALUES (?, ?, ?, ?)",
+        )
+        .bind("bad-json")
+        .bind("坏数据")
+        .bind(998i64)
+        .bind("not json fps")
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        run_migrations(&pool).await.expect("second migration");
+        let stored: String =
+            sqlx::query_scalar("SELECT sources FROM logical_channels WHERE number = 999")
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        let parsed: Vec<Value> = serde_json::from_str(&stored).unwrap();
+        // Legacy default tail loses the FPS suffix; the original wording is kept once.
+        assert_eq!(parsed[0]["extra"]["tag"], json!("组播-HD"));
+        assert_eq!(parsed[0]["extra"]["portal_tag"], json!("组播-HD-50fps"));
+        assert!(parsed[0]["extra"].get("fps").is_none());
+        assert_eq!(parsed[0]["extra"]["width"], json!(1920));
+        // An existing portal_tag is never overwritten.
+        assert_eq!(parsed[1]["extra"]["tag"], json!("单播-SD"));
+        assert_eq!(parsed[1]["extra"]["portal_tag"], json!("单播-SD-25fps"));
+        // Non-default wording is untouched.
+        assert_eq!(parsed[2]["extra"]["tag"], json!("自定义-HD-30fps"));
+        assert_eq!(parsed[3]["extra"]["tag"], json!("组播-UHD"));
+        // Idempotent.
+        run_migrations(&pool).await.expect("third migration");
+        let again: String =
+            sqlx::query_scalar("SELECT sources FROM logical_channels WHERE number = 999")
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        let reparsed: Vec<Value> = serde_json::from_str(&again).unwrap();
+        assert_eq!(reparsed, parsed);
     }
 }
