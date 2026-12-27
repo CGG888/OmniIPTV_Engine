@@ -6876,6 +6876,7 @@ pub async fn logo_file(
 /// (the config has no secret keys today).
 pub async fn get_config(State(state): State<Arc<AppState>>) -> impl IntoResponse {
     let s = &state.settings;
+    let probe_rt = state.probe_runtime_cfg();
     let (file_exists, _, _) = config_file::info(&state.config_path);
     ApiResponse::success(json!({
         "server": {
@@ -6907,9 +6908,9 @@ pub async fn get_config(State(state): State<Arc<AppState>>) -> impl IntoResponse
             "stream_idle_timeout_secs": s.network.stream_idle_timeout_secs,
             "stream_slow_min_kbps": s.network.stream_slow_min_kbps,
             "stream_slow_grace_secs": s.network.stream_slow_grace_secs,
-            "quality_probe_enabled": s.network.quality_probe_enabled,
-            "quality_probe_timeout_ms": s.network.quality_probe_timeout_ms,
-            "quality_probe_concurrency": s.network.quality_probe_concurrency,
+            "quality_probe_enabled": probe_rt.enabled,
+            "quality_probe_timeout_ms": probe_rt.timeout_ms,
+            "quality_probe_concurrency": probe_rt.concurrency,
             "upstream_user_agent": s.network.upstream_user_agent,
             "upstream_referer": s.network.upstream_referer,
             "wired": true,
@@ -7810,18 +7811,36 @@ pub async fn put_config_file_fields(
             // and push it into the running front server, so the settings page
             // toggle (and the decoder path/args/timeout) work without a restart.
             let snapshot_touched = updated.iter().any(|f| f.starts_with("snapshot."));
-            if snapshot_touched {
+            let probe_touched = updated
+                .iter()
+                .any(|f| f.starts_with("network.quality_probe_"));
+            if snapshot_touched || probe_touched {
                 if let Ok(text) = config_file::read(&path) {
                     if let Ok(s) = Settings::parse(&text) {
-                        state
-                            .streaming_registry
-                            .set_snapshot_cfg(s.snapshot.to_snapshot_cfg());
+                        if snapshot_touched {
+                            state
+                                .streaming_registry
+                                .set_snapshot_cfg(s.snapshot.to_snapshot_cfg());
+                        }
+                        if probe_touched {
+                            state.set_probe_runtime_cfg(super::state::ProbeRuntimeCfg::clamped(
+                                s.network.quality_probe_enabled,
+                                s.network.quality_probe_timeout_ms,
+                                s.network.quality_probe_concurrency,
+                            ));
+                        }
                     }
                 }
             }
-            let hot =
-                live_leave_ms.is_some() || live_unicast_idle_secs.is_some() || snapshot_touched;
-            let note = if snapshot_touched {
+            let hot = live_leave_ms.is_some()
+                || live_unicast_idle_secs.is_some()
+                || snapshot_touched
+                || probe_touched;
+            let note = if probe_touched && snapshot_touched {
+                "已写入磁盘；[snapshot] 与质量探测参数已即时生效，其余字段请重启进程使其生效"
+            } else if probe_touched {
+                "已写入磁盘；质量探测参数已即时生效（下一次探测即使用新值），其余字段请重启进程使其生效"
+            } else if snapshot_touched {
                 "已写入磁盘；[snapshot] 已即时生效（开关与解码参数立即生效，gop_cache_kb 对已存在的频道需重启），其余字段请重启进程使其生效"
             } else if hot {
                 "已写入磁盘；网络.igmp_leave_delay_ms 与 server.unicast_session_idle_secs 已即时生效，其余字段请重启进程使其生效"
@@ -7967,6 +7986,52 @@ pub async fn update_settings(
         if let Some(v) = payload.get(json_key).and_then(|x| x.as_bool()) {
             super::state::persist_setting(&state.db, db_key, if v { "1" } else { "0" }).await;
             changed = true;
+        }
+    }
+
+    // Export quality-label rule (console 对外接口 → 频道播放列表): persisted
+    // in the settings table and read on every playlist export, so a change
+    // applies to the next request without a restart.
+    if let Some(v) = payload
+        .get("export_label_enabled")
+        .and_then(|x| x.as_bool())
+    {
+        super::state::persist_setting(
+            &state.db,
+            super::state::KEY_EXPORT_LABEL_ENABLED,
+            if v { "1" } else { "0" },
+        )
+        .await;
+        changed = true;
+    }
+    if payload.get("export_label_template").is_some() {
+        let raw = match payload
+            .get("export_label_template")
+            .and_then(|x| x.as_str())
+        {
+            Some(v) => v,
+            None => {
+                return ApiResponse::<Value>::error_with_status(
+                    StatusCode::BAD_REQUEST,
+                    "export_label_template 必须是字符串",
+                )
+                .into_response()
+            }
+        };
+        match super::playlist_export::normalize_export_label_template(raw) {
+            Ok(tpl) => {
+                super::state::persist_setting(
+                    &state.db,
+                    super::state::KEY_EXPORT_LABEL_TEMPLATE,
+                    &tpl,
+                )
+                .await;
+                changed = true;
+            }
+            Err(e) => {
+                return ApiResponse::<Value>::error_with_status(StatusCode::BAD_REQUEST, e)
+                    .into_response()
+            }
         }
     }
 
@@ -8298,7 +8363,7 @@ pub async fn update_settings(
     if !changed {
         return ApiResponse::<Value>::error_with_status(
             StatusCode::BAD_REQUEST,
-            "No supported setting provided (source_policy_enabled / import_group_enabled / source_follow_enabled / export_m3u_enabled / export_m3u_play_enabled / export_json_enabled / export_json_play_enabled / export_txt_enabled / export_txt_play_enabled / epg / watchdog / failover / logging)",
+            "No supported setting provided (source_policy_enabled / import_group_enabled / source_follow_enabled / export_m3u_enabled / export_m3u_play_enabled / export_json_enabled / export_json_play_enabled / export_txt_enabled / export_txt_play_enabled / export_label_enabled / export_label_template / epg / watchdog / failover / logging)",
         )
         .into_response();
     }
@@ -8356,6 +8421,15 @@ async fn settings_json(state: &Arc<AppState>) -> Value {
         true,
     )
     .await;
+    let export_label_enabled =
+        super::state::runtime_bool_setting(&state.db, super::state::KEY_EXPORT_LABEL_ENABLED, true)
+            .await;
+    let export_label_template =
+        super::state::runtime_string_setting(&state.db, super::state::KEY_EXPORT_LABEL_TEMPLATE)
+            .await
+            .map(|v| v.trim().to_string())
+            .filter(|v| !v.is_empty())
+            .unwrap_or_else(|| super::state::DEFAULT_EXPORT_LABEL_TEMPLATE.to_string());
     // EPG/logos runtime config + next scheduled fetch preview.
     let epg_cfg = state.epg_runtime_cfg();
     let epg_next_run = crate::epg_scheduler::next_run_ms(&epg_cfg);
@@ -8369,6 +8443,8 @@ async fn settings_json(state: &Arc<AppState>) -> Value {
         "export_json_play_enabled": export_json_play,
         "export_txt_enabled": export_txt,
         "export_txt_play_enabled": export_txt_play,
+        "export_label_enabled": export_label_enabled,
+        "export_label_template": export_label_template,
         "watchdog": {
             "poll_interval_ms": wd_poll,
             "no_data_polls": wd_polls,

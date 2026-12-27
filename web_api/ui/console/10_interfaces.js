@@ -85,6 +85,8 @@ function renderInterfacesUI() {
     var lgMode = (logos && logos.mode) || (cfg.epg && cfg.epg.logo && cfg.epg.logo.mode) || "";
     var lgOn = epgOn && lgMode === "local";
     body.innerHTML = ifBuild(cfg, set, logos, epgOn, lgOn);
+    if (window.omniBindSubtabs) window.omniBindSubtabs(body);
+    ifBindExportForms(body);
     ifBindActions(body);
     ifBindToggles(body);
   }).catch(function () {
@@ -142,7 +144,7 @@ function ifBuild(cfg, set, logos, epgOn, lgOn) {
     : "原始地址风格（legacy）";
   var symbolicOn = pb.symbolic_enabled === true;
   var epgBadge = ifBadge(epgOn, "已开启", "已关闭（运行时开关 off → 404）");
-  var bar = document.querySelector("#pane-interfaces .subtabs");
+  var bar = document.querySelector("#pane-interfaces > .subtabs");
   var active = (window.omniSubtabName && window.omniSubtabName(bar)) || "epg";
   function pane(name, html) {
     return '<div class="subpane' + (name === active ? " active" : "") +
@@ -196,22 +198,45 @@ function ifBuild(cfg, set, logos, epgOn, lgOn) {
   logoHtml.push("</div>");
 
   var listHtml = [];
-  listHtml.push('<div class="panel"><h2>订阅地址 <span class="count">默认风格当前：' + ifEsc(curStyle) +
-    ' · symbolic_enabled=' + (symbolicOn ? "true" : "false") + '</span></h2>');
-  listHtml.push('<table class="tbl"><tbody>');
-  listHtml.push(ifToggleRow("M3U 播放列表（默认风格）", m3u, "export_m3u_enabled", "/iptv.m3u",
+  var labelEnabled = set.export_label_enabled !== false;
+  var labelTpl = set.export_label_template || "{tag}";
+  var nw = cfg.network || {};
+  var probeOn = nw.quality_probe_enabled === true;
+  var probeTimeout = nw.quality_probe_timeout_ms != null ? nw.quality_probe_timeout_ms : 2000;
+  var probeConc = nw.quality_probe_concurrency != null ? nw.quality_probe_concurrency : 2;
+
+  listHtml.push('<div class="playlist-tabs" data-subtab-scope="playlist">');
+  listHtml.push('<div class="subtabs" role="tablist" aria-label="播放列表格式" data-subtab-key="omniiptv.console.playlistSubtab">');
+  listHtml.push('<button class="subtab" data-subtab="m3u" type="button" role="tab" aria-selected="false">M3U列表</button>');
+  listHtml.push('<button class="subtab" data-subtab="json" type="button" role="tab" aria-selected="false">JSON列表</button>');
+  listHtml.push('<button class="subtab" data-subtab="txt" type="button" role="tab" aria-selected="false">TXT列表</button>');
+  listHtml.push('</div>');
+
+  // ---- M3U rows ----
+  var m3uRows = [];
+  m3uRows.push('<div class="panel"><h2>M3U 订阅地址 <span class="count">全量 · Key 模式</span></h2>');
+  m3uRows.push('<table class="tbl"><tbody>');
+  m3uRows.push(ifToggleRow("M3U 播放列表（默认风格）", m3u, "export_m3u_enabled", "/iptv.m3u",
     "每频道全部源各一条；跟随 config.toml [playback] export_style（默认 play=与下方 Key 模式相同的短地址；显式 legacy=引擎转发的运营商原始地址与参数）。含分组 / tvg-id / 本地台标与回看属性，头部 url-tvg → /epg.xml。强制原始地址：<code>?style=legacy</code>（默认 play 下匿名访问 403，需管理员 token；config 显式 legacy 或关闭 symbolic_enabled 后匿名可用）",
     "开关即时生效并持久化（缺省开）；按地址最终解析到的风格门控（legacy 用本开关、play 用下方符号列表开关）；关闭=404",
     ifBtn("view", ifUrl("/iptv.m3u"), "预览原始列表")));
-  listHtml.push(ifToggleRow("M3U 符号列表（Key 模式）", m3uPlay, "export_m3u_play_enabled", "/iptv.m3u?style=play",
+  m3uRows.push(ifToggleRow("M3U 符号列表（Key 模式）", m3uPlay, "export_m3u_play_enabled", "/iptv.m3u?style=play",
     "keyed 导出：<code>/play/&lt;频道key&gt;[/&lt;源key&gt;]</code>，运营商媒体地址与账号参数不出现；多源按质量优先排序（首条最清晰）；需 config.toml <code>[playback] symbolic_enabled = true</code>（默认 true；关闭时回落 legacy）。固定 Key：<code>?style=play</code>",
     "独立开关（缺省开）；关闭=404",
     ifBtn("view", ifUrl("/iptv.m3u?style=play"), "预览 keyed 列表")));
-  listHtml.push(ifToggleRow("JSON 频道列表（默认风格）", json, "export_json_enabled", "/iptv.json",
+  m3uRows.push("</tbody></table>");
+  m3uRows.push('<p class="note" style="padding:10px 16px 12px">行尾质量标签遵循下方「导出质量标签规则」（即时生效）；原始地址风格保留原始 URL 与参数。</p></div>');
+  listHtml.push('<div class="subpane" data-subpane="m3u">' + m3uRows.join("\n") + "</div>");
+
+  // ---- JSON rows ----
+  var jsonRows = [];
+  jsonRows.push('<div class="panel"><h2>JSON 订阅地址 <span class="count">TVBox / 影视壳</span></h2>');
+  jsonRows.push('<table class="tbl"><tbody>');
+  jsonRows.push(ifToggleRow("JSON 频道列表（默认风格）", json, "export_json_enabled", "/iptv.json",
     "TVBox / 影视壳订阅：name / url / logo / group / tvg / sources[]；风格跟随 <code>export_style</code>（默认 play 短地址；显式 legacy 才输出原始地址）",
     "开关即时生效并持久化（缺省开）；按最终风格门控；关闭=404",
     ifBtn("view", ifUrl("/iptv.json"), "预览原始 JSON")));
-  listHtml.push(ifRow("JSON 符号列表（Key 模式）", "/iptv.json?style=play",
+  jsonRows.push(ifRow("JSON 符号列表（Key 模式）", "/iptv.json?style=play",
     "同 /iptv.json，但 url / sources[] / catchup_source 使用 /play key 地址，并附带 key / sources_detail；需 symbolic_enabled=true（默认 true；关闭回落 legacy）",
     '<label class="switch" title="开/关"><input type="checkbox" data-key="export_json_play_enabled"' +
       (jsonPlay ? " checked" : "") + "><span></span></label>",
@@ -219,11 +244,19 @@ function ifBuild(cfg, set, logos, epgOn, lgOn) {
       ? ifBtn("copy", ifUrl("/iptv.json?style=play")) + ifBtn("open", ifUrl("/iptv.json?style=play")) +
         ifBtn("view", ifUrl("/iptv.json?style=play"), "预览 keyed JSON")
       : '<span class="note">已停用 · 该地址 404</span>'));
-  listHtml.push(ifToggleRow("TXT 播放列表（默认风格）", txt, "export_txt_enabled", "/iptv.txt",
+  jsonRows.push("</tbody></table>");
+  jsonRows.push('<p class="note" style="padding:10px 16px 12px">Key 模式 sources_detail 的行尾质量标签同样遵循下方「导出质量标签规则」。</p></div>');
+  listHtml.push('<div class="subpane" data-subpane="json">' + jsonRows.join("\n") + "</div>");
+
+  // ---- TXT rows ----
+  var txtRows = [];
+  txtRows.push('<div class="panel"><h2>TXT 订阅地址 <span class="count">纯文本直播源</span></h2>');
+  txtRows.push('<table class="tbl"><tbody>');
+  txtRows.push(ifToggleRow("TXT 播放列表（默认风格）", txt, "export_txt_enabled", "/iptv.txt",
     "纯文本直播源：每行 <code>频道名,URL</code>；默认带 <code>分组名,#genre#</code> 分组头（<code>?group=0</code> 关闭）；多源每源一行同名（<code>?name=indexed</code> 追加序号）；风格跟随 <code>export_style</code>（默认 play 短地址；显式 legacy 才输出原始地址）。TXT 不支持回看/台标/EPG（回看请用 M3U/JSON）",
     "开关即时生效并持久化（缺省开）；按最终风格门控；关闭=404",
     ifBtn("view", ifUrl("/iptv.txt"), "预览 TXT")));
-  listHtml.push(ifRow("TXT 符号列表（Key 模式）", "/iptv.txt?style=play",
+  txtRows.push(ifRow("TXT 符号列表（Key 模式）", "/iptv.txt?style=play",
     "同 /iptv.txt，但 URL 使用 <code>/play/&lt;频道key&gt;[/&lt;源key&gt;][/&lt;HLS basename&gt;]</code> 短地址（质量优先、不含运营商参数）；同样支持 <code>?group=0</code> / <code>?name=indexed</code>；需 symbolic_enabled=true（默认 true；关闭回落 legacy）；TXT 不支持回看/台标/EPG",
     '<label class="switch" title="开/关"><input type="checkbox" data-key="export_txt_play_enabled"' +
       (txtPlay ? " checked" : "") + "><span></span></label>",
@@ -231,12 +264,156 @@ function ifBuild(cfg, set, logos, epgOn, lgOn) {
       ? ifBtn("copy", ifUrl("/iptv.txt?style=play")) + ifBtn("open", ifUrl("/iptv.txt?style=play")) +
         ifBtn("view", ifUrl("/iptv.txt?style=play"), "预览 keyed TXT")
       : '<span class="note">已停用 · 该地址 404</span>'));
-  listHtml.push("</tbody></table>");
-  listHtml.push('<p class="note" style="padding:10px 16px 4px">说明：① 6 个入口各有独立开关（持久化、关闭后该地址返回 404）；默认风格行的开关只控制其最终解析到的风格（当前配置 ' +
-    ifEsc(curStyle) + '）。② 默认（play）输出 <code>/play</code> 短地址、隐藏运营商地址/账号参数；原始地址（legacy）风格保留，仅在 config.toml 显式 <code>export_style = "legacy"</code>（或关闭 symbolic_enabled）时匿名可用；默认 play 下匿名访问 <code>?style=legacy</code> 返回 403，管理员 token/已登录控制台可预览。③ Key 模式需 <code>[playback] symbolic_enabled = true</code>（默认 true），否则 <code>?style=play</code> 回落 legacy。④ 地址以打开本页的主机为前缀，可用 <code>?base=http://公网域名:端口</code> 覆盖；列表引用本机的 /epg.xml 与 /logos/。</p></div>');
+  txtRows.push("</tbody></table>");
+  txtRows.push('<p class="note" style="padding:10px 16px 12px">TXT 仅输出 <code>频道名,URL</code>，不支持质量标签、回看、台标与 EPG。</p></div>');
+  listHtml.push('<div class="subpane" data-subpane="txt">' + txtRows.join("\n") + "</div>");
+  listHtml.push('</div>');
+
+  listHtml.push('<p class="note" style="padding:4px 2px 10px">说明：① 6 个入口各有独立开关（持久化、关闭后该地址返回 404）；默认风格行的开关只控制其最终解析到的风格（当前配置 ' +
+    ifEsc(curStyle) + '）。② 默认（play）输出 <code>/play</code> 短地址、隐藏运营商地址/账号参数；原始地址（legacy）风格保留，仅在 config.toml 显式 <code>export_style = "legacy"</code>（或关闭 symbolic_enabled）时匿名可用；默认 play 下匿名访问 <code>?style=legacy</code> 返回 403，管理员 token/已登录控制台可预览。③ Key 模式需 <code>[playback] symbolic_enabled = true</code>（默认 true），否则 <code>?style=play</code> 回落 legacy。④ 地址以打开本页的主机为前缀，可用 <code>?base=http://公网域名:端口</code> 覆盖；列表引用本机的 /epg.xml 与 /logos/。</p>');
+
+  // ---- Export quality label rule ----
+  var labelPresets = [
+    ["{tag}", "沿用已存标签（默认）"],
+    ["{mode}-{quality}", "模式 + 画质（如 组播-HD）"],
+    ["{quality}", "仅画质（如 HD）"],
+    ["{quality}·{mode}", "画质 + 模式（如 HD·组播）"],
+    ["{qname}（{mode}）", "中文画质 + 模式（如 高清（组播））"],
+    ["custom", "自定义模板"]
+  ];
+  var presetHit = "";
+  labelPresets.forEach(function (p) { if (p[0] === labelTpl) presetHit = p[0]; });
+  if (!presetHit) presetHit = "custom";
+  var presetOpts = labelPresets.map(function (p) {
+    return '<option value="' + ifEsc(p[0]) + '"' + (p[0] === presetHit ? " selected" : "") + ">" + ifEsc(p[1]) + "</option>";
+  }).join("");
+  listHtml.push('<div class="panel" id="ifLabelPanel"><h2>导出质量标签规则 <span class="count">M3U / JSON · 保存后即时生效</span></h2>');
+  listHtml.push('<div style="padding:10px 16px 14px;display:flex;flex-direction:column;gap:10px">');
+  listHtml.push('<div class="row" style="gap:10px;flex-wrap:wrap;align-items:center">' +
+    '<label class="switch" title="关闭后导出的 URL 不再带质量标签"><input type="checkbox" id="ifLabelEnabled"' +
+    (labelEnabled ? " checked" : "") + '><span></span></label>' +
+    '<span class="note">启用导出质量标签</span>' +
+    '<label class="note">组合选择 <select id="ifLabelPreset">' + presetOpts + "</select></label>" +
+    '</div>');
+  listHtml.push('<div class="row" style="gap:8px;flex-wrap:wrap;align-items:center">' +
+    '<input type="text" id="ifLabelTpl" maxlength="80" spellcheck="false" value="' + ifEsc(labelTpl) +
+    '" placeholder="如 {mode}-{quality}" style="flex:1 1 320px;min-width:240px;font-family:var(--mono)">' +
+    '<button id="ifLabelSave" class="primary" type="button">保存标签规则</button></div>');
+  listHtml.push('<p class="meta-hint">可用占位符：<code>{tag}</code> 已存标签、<code>{mode}</code> 组播/单播、<code>{quality}</code> UHD/HD/SD、<code>{qname}</code> 超高清/高清/标清。可自由组合文字、顺序与分隔符；模板最多 80 字符且不能含 <code>$</code>。TXT 不支持标签。</p>');
+  listHtml.push('<p class="meta-hint">当前预览：<code id="ifLabelPreview"></code></p></div></div>');
+
+  // ---- Probe parameters (hot-applied) ----
+  listHtml.push('<div class="panel" id="ifProbePanel"><h2>质量探测参数 <span class="count">SPS 探测 · 保存后即时生效</span></h2>');
+  listHtml.push('<div style="padding:10px 16px 14px;display:flex;flex-direction:column;gap:10px">');
+  listHtml.push('<div class="row" style="gap:10px;flex-wrap:wrap;align-items:center">' +
+    '<label class="switch" title="允许质量探测端点真实拉流补写标签"><input type="checkbox" id="ifProbeEnabled"' +
+    (probeOn ? " checked" : "") + '><span></span></label>' +
+    '<span class="note">启用质量探测（需显式开启；4K 单路约 24 Mbps）</span></div>');
+  listHtml.push('<div class="row" style="gap:8px;flex-wrap:wrap;align-items:center">' +
+    '<label class="note">等待上限(ms) <input type="number" id="ifProbeTimeout" min="200" max="30000" step="100" value="' +
+    ifEsc(probeTimeout) + '" style="width:150px"></label>' +
+    '<label class="note">并发 <input type="number" id="ifProbeConcurrency" min="1" max="16" value="' +
+    ifEsc(probeConc) + '" style="width:100px"></label>' +
+    '<button id="ifProbeSave" class="primary" type="button">保存探测参数</button></div>');
+  listHtml.push('<p class="meta-hint">等待上限 200–30000 ms（默认 2000，解析到 SPS 即返回）；并发 1–16（默认 2，每路一个 socket + IGMP 成员）。保存后下一次探测立即使用新值，无需重启；对应设置页「服务器/网络参数 → 质量探测（SPS）」。</p></div></div>');
 
   return pane("epg", out.join("\n")) + pane("logos", logoHtml.join("\n")) + pane("playlist", listHtml.join("\n"));
 }
+
+// Live preview of the export label template using a representative source.
+function ifLabelPreview(tpl, enabled) {
+  if (!enabled) return "已关闭（导出不带质量标签）";
+  var sample = String(tpl || "")
+    .replace(/\{tag\}/g, "组播-HD")
+    .replace(/\{mode\}/g, "组播")
+    .replace(/\{quality\}/g, "HD")
+    .replace(/\{qname\}/g, "高清")
+    .trim()
+    .replace(/^[-_/|·,:\s]+|[-_/|·,:\s]+$/g, "");
+  return sample || "（结果为空，不追加标签）";
+}
+
+function ifBindExportForms(root) {
+  var en = root.querySelector("#ifLabelEnabled");
+  var tpl = root.querySelector("#ifLabelTpl");
+  var preset = root.querySelector("#ifLabelPreset");
+  var preview = root.querySelector("#ifLabelPreview");
+  var saveLabel = root.querySelector("#ifLabelSave");
+  function refreshPreview() {
+    if (preview) preview.textContent = ifLabelPreview(tpl ? tpl.value : "", en ? en.checked : true);
+  }
+  function syncPreset() {
+    if (!preset || !tpl) return;
+    var v = tpl.value.trim();
+    var found = false;
+    Array.prototype.forEach.call(preset.options, function (o) {
+      if (o.value !== "custom" && o.value === v) found = true;
+    });
+    preset.value = found ? v : "custom";
+  }
+  if (preset && tpl) {
+    preset.addEventListener("change", function () {
+      if (preset.value !== "custom") {
+        tpl.value = preset.value;
+        refreshPreview();
+      }
+    });
+    tpl.addEventListener("input", function () { syncPreset(); refreshPreview(); });
+  }
+  if (en) en.addEventListener("change", refreshPreview);
+  refreshPreview();
+  if (saveLabel) {
+    saveLabel.addEventListener("click", function () {
+      var enabled = en ? en.checked : true;
+      var raw = tpl ? tpl.value.trim() : "{tag}";
+      if (!raw && enabled) { alert("标签模板不能为空（默认 {tag}）"); return; }
+      saveLabel.disabled = true;
+      fetch("/api/settings", {
+        method: "PUT",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ export_label_enabled: enabled, export_label_template: raw || "{tag}" }),
+      })
+        .then(function (r) { return r.json(); })
+        .then(function (j) {
+          if (!j || j.success !== true) throw new Error((j && j.error) || "保存失败");
+          ifToast("质量标签规则已保存并即时生效", true);
+          renderInterfacesUI();
+        })
+        .catch(function (e) { saveLabel.disabled = false; ifToast("保存标签规则失败：" + e.message, false); });
+    });
+  }
+
+  var pOn = root.querySelector("#ifProbeEnabled");
+  var pTimeout = root.querySelector("#ifProbeTimeout");
+  var pConc = root.querySelector("#ifProbeConcurrency");
+  var saveProbe = root.querySelector("#ifProbeSave");
+  if (saveProbe) {
+    saveProbe.addEventListener("click", function () {
+      var to = Number(pTimeout ? pTimeout.value : "");
+      var cc = Number(pConc ? pConc.value : "");
+      if (!Number.isInteger(to) || to < 200 || to > 30000) { alert("等待上限需为 200–30000 的整数（ms）"); return; }
+      if (!Number.isInteger(cc) || cc < 1 || cc > 16) { alert("并发需为 1–16 的整数"); return; }
+      saveProbe.disabled = true;
+      fetch("/api/config/file/fields", {
+        method: "PUT",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ fields: { network: {
+          quality_probe_enabled: pOn ? pOn.checked : false,
+          quality_probe_timeout_ms: to,
+          quality_probe_concurrency: cc,
+        } } }),
+      })
+        .then(function (r) { return r.json(); })
+        .then(function (j) {
+          if (!j || j.success !== true) throw new Error((j && j.error) || "保存失败");
+          ifToast("质量探测参数已保存并即时生效（下一次探测使用新值）", true);
+          renderInterfacesUI();
+        })
+        .catch(function (e) { saveProbe.disabled = false; ifToast("保存探测参数失败：" + e.message, false); });
+    });
+  }
+}
+
 function logsOkMode(logos, lg) {
   return logos.mode || lg.mode || "-";
 }

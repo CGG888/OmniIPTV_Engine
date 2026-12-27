@@ -28,6 +28,7 @@
   function isHotNetField(name) {
     return name === "network.igmp_leave_delay_ms" ||
       name === "server.unicast_session_idle_secs" ||
+      name.indexOf("network.quality_probe_") === 0 ||
       name.indexOf("snapshot.") === 0;
   }
 

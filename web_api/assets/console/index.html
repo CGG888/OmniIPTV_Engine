@@ -593,7 +593,7 @@
         <div class="setting" style="border-top:1px solid var(--line)">
           <div>
             <div class="s-name">质量探测（SPS）</div>
-            <div class="note">开启后允许从控制台 / API 对没有画质标签的源真实拉流，解析流内 SPS 补写 <code>组播-HD</code> / <code>单播-UHD</code> 尾标；4K 单路约 24 Mbps，默认关闭。等待上限 200–30000 ms（普通 IGMP 加入需等下一个 IDR）；并发 1–16。保存后重启生效。</div>
+            <div class="note">开启后允许从控制台 / API 对没有画质标签的源真实拉流，解析流内 SPS 补写 <code>组播-HD</code> / <code>单播-UHD</code> 尾标；4K 单路约 24 Mbps，默认关闭。等待上限 200–30000 ms（普通 IGMP 加入需等下一个 IDR）；并发 1–16。保存后即时生效，无需重启。</div>
           </div>
           <div class="row" style="gap:8px;flex-wrap:wrap;align-items:center">
             <label class="switch" title="允许质量探测端点真实拉流"><input type="checkbox" id="netProbeEnabled"><span></span></label>
@@ -617,7 +617,7 @@
         <button id="netRestart" type="button" style="margin-top:12px">重启引擎</button>
         <span id="netEffective" class="note" style="margin-left:10px"></span>
         <div id="netResult" class="result"></div>
-        <p class="note" style="padding:0 2px">只写 [server] / [network] / [snapshot] 节（自动备份留 5 份），其它节不动；igmp_leave_delay_ms、unicast_session_idle_secs 与 [snapshot] 保存后即时生效；其余字段保存后自动重启生效。</p>
+        <p class="note" style="padding:0 2px">只写 [server] / [network] / [snapshot] 节（自动备份留 5 份），其它节不动；igmp_leave_delay_ms、unicast_session_idle_secs、质量探测参数与 [snapshot] 保存后即时生效；其余字段保存后自动重启生效。</p>
       </div>
     </div>
     </div>

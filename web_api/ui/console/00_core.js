@@ -117,7 +117,17 @@
     return bar.getAttribute("data-subtab-key") || SUBTAB_LS_KEY;
   }
   function subtabPane(bar) {
-    return bar.closest(".pane") || bar.parentNode;
+    // An explicitly scoped bar (e.g. nested playlist format tabs) only owns
+    // the subpanes inside its own scope wrapper, never the outer pane's tabs.
+    return bar.closest("[data-subtab-scope]") || bar.closest(".pane") || bar.parentNode;
+  }
+  function ownedSubpanes(bar, pane) {
+    var scope = bar.closest("[data-subtab-scope]");
+    var list = Array.prototype.slice.call(pane.querySelectorAll(".subpane"));
+    if (scope) {
+      return list.filter(function (p) { return p.closest("[data-subtab-scope]") === scope; });
+    }
+    return list.filter(function (p) { return !p.closest("[data-subtab-scope]"); });
   }
   // Name of the sub-tab currently selected in `bar` (or "" when none yet).
   window.omniSubtabName = function (bar) {
@@ -135,7 +145,7 @@
       b.setAttribute("aria-selected", on ? "true" : "false");
     });
     if (!found) return;
-    pane.querySelectorAll(".subpane").forEach(function (p) {
+    ownedSubpanes(bar, pane).forEach(function (p) {
       p.classList.toggle("active", p.dataset.subpane === name);
     });
     if (remember) { try { localStorage.setItem(subtabKey(bar), name); } catch (e) {} }
@@ -146,7 +156,11 @@
       try { hooks[name](); } catch (e) { /* hook failures must not break tabs */ }
     }
   }
-  document.querySelectorAll(".subtabs").forEach(function (bar) {
+  // Bind one sub-tab bar (idempotent; shared by static bars and dynamically
+  // rendered bars such as the playlist M3U/JSON/TXT tabs).
+  function bindSubtabBar(bar) {
+    if (!bar || bar.dataset.subtabBound === "1") return;
+    bar.dataset.subtabBound = "1";
     var saved = "";
     try { saved = localStorage.getItem(subtabKey(bar)) || ""; } catch (e) {}
     bar.querySelectorAll(".subtab").forEach(function (b) {
@@ -154,7 +168,11 @@
     });
     var first = bar.querySelector(".subtab");
     activateSubtab(bar, saved || (first ? first.dataset.subtab : ""), false);
-  });
+  }
+  window.omniBindSubtabs = function (root) {
+    (root || document).querySelectorAll(".subtabs").forEach(bindSubtabBar);
+  };
+  document.querySelectorAll(".subtabs").forEach(bindSubtabBar);
   // Shards load after this file and register their sub-tab loaders on
   // window.omniiptvSubtabHooks. A pane restored from localStorage is already
   // active by then, so it would stay empty until the user re-clicks the tab;

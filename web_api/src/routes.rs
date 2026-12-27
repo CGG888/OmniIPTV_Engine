@@ -526,4 +526,111 @@ mod tests {
         drop(state);
         let _ = std::fs::remove_file(path);
     }
+
+    /// Export quality-label rules are hot runtime settings: a PUT through
+    /// /api/settings changes the next M3U export immediately (and disabling
+    /// removes the `$…` suffix), while invalid templates are rejected.
+    #[tokio::test]
+    async fn export_label_rule_is_hot_and_renders_combination_template() {
+        let (state, path) = test_state_with(|s| {
+            s.server.admin_token_mode = "off".into();
+            s.playback.export_style = "legacy".into();
+        })
+        .await;
+        let app = create_router(state.clone());
+        let (status, body) = patch_json(
+            &app,
+            "/api/channels/67/meta",
+            json!({
+                "sources": [
+                    { "url": "rtp://239.1.1.1:5140", "source_type": "multicast" },
+                    { "url": "http://10.0.0.5:8080/live.smil", "source_type": "unicast" }
+                ],
+                "labels": [
+                    { "url": "rtp://239.1.1.1:5140", "tag": "组播-HD" },
+                    { "url": "http://10.0.0.5:8080/live.smil", "tag": "单播-UHD" }
+                ]
+            }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "body: {body}");
+
+        async fn put_settings(app: &Router, payload: Value) -> (StatusCode, Value) {
+            let request = Request::builder()
+                .method(Method::PUT)
+                .uri("/api/settings")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(payload.to_string()))
+                .unwrap();
+            let mut app = app.clone();
+            let response = app.call(request).await.unwrap();
+            let status = response.status();
+            let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+                .await
+                .unwrap();
+            (
+                status,
+                serde_json::from_slice(&bytes).unwrap_or(Value::Null),
+            )
+        }
+        let (status, body) = put_settings(
+            &app,
+            json!({
+                "export_label_enabled": true,
+                "export_label_template": "[{mode}·{qname}]"
+            }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "body: {body}");
+        assert_eq!(
+            body["data"]["export_label_template"],
+            json!("[{mode}·{qname}]")
+        );
+
+        let request = Request::builder()
+            .uri("/iptv.m3u")
+            .body(Body::empty())
+            .unwrap();
+        let mut app_clone = app.clone();
+        let resp = app_clone.call(request).await.unwrap();
+        let text = String::from_utf8(
+            axum::body::to_bytes(resp.into_body(), usize::MAX)
+                .await
+                .unwrap()
+                .to_vec(),
+        )
+        .unwrap();
+        assert!(text.contains("$[组播·高清]"), "{text}");
+        assert!(text.contains("$[单播·超高清]"), "{text}");
+
+        // Invalid placeholder is rejected and does not disturb the live rule.
+        let (status, _) = put_settings(
+            &app,
+            json!({"export_label_template": "{unknown}-{quality}"}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+
+        // Disabling the label rule drops the suffix on the next request.
+        let (status, body) = put_settings(&app, json!({"export_label_enabled": false})).await;
+        assert_eq!(status, StatusCode::OK, "body: {body}");
+        let request = Request::builder()
+            .uri("/iptv.m3u")
+            .body(Body::empty())
+            .unwrap();
+        let mut app_clone = app.clone();
+        let resp = app_clone.call(request).await.unwrap();
+        let text = String::from_utf8(
+            axum::body::to_bytes(resp.into_body(), usize::MAX)
+                .await
+                .unwrap()
+                .to_vec(),
+        )
+        .unwrap();
+        assert!(!text.contains("$["), "{text}");
+
+        drop(app);
+        drop(state);
+        let _ = std::fs::remove_file(path);
+    }
 }

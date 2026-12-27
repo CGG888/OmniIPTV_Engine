@@ -58,19 +58,19 @@ pub struct ProbeCfg {
 }
 
 impl ProbeCfg {
-    pub fn from_settings(
-        s: &omni_core_logic::settings::Settings,
-        upstream_policy: Arc<UpstreamPolicy>,
-    ) -> Self {
+    /// Snapshot the effective probe settings from the live AppState overlay
+    /// (seeded from `[network]` at boot and updated immediately when the
+    /// config-file fields are saved).
+    pub fn from_state(state: &AppState) -> Self {
+        let s = &state.settings;
+        let rt = state.probe_runtime_cfg();
         Self {
-            enabled: s.network.quality_probe_enabled,
-            timeout: Duration::from_millis(
-                s.network.quality_probe_timeout_ms.clamp(200, 30_000) as u64
-            ),
-            concurrency: s.network.quality_probe_concurrency.clamp(1, 16) as usize,
+            enabled: rt.enabled,
+            timeout: Duration::from_millis(rt.timeout_ms.clamp(200, 30_000) as u64),
+            concurrency: rt.concurrency.clamp(1, 16) as usize,
             multicast_interface: s.network.multicast_interface.clone(),
             unicast_interface: s.network.unicast_interface.clone(),
-            upstream_policy,
+            upstream_policy: Arc::clone(&state.upstream_policy),
             upstream_user_agent: s.network.upstream_user_agent.clone(),
         }
     }
@@ -756,7 +756,7 @@ pub async fn probe_channel_handler(
     Path(channel_id): Path<i64>,
     Query(params): Query<std::collections::HashMap<String, String>>,
 ) -> impl IntoResponse {
-    let cfg = ProbeCfg::from_settings(&state.settings, Arc::clone(&state.upstream_policy));
+    let cfg = ProbeCfg::from_state(&state);
     if !cfg.enabled {
         return ApiResponse::<Value>::error_with_status(
             axum::http::StatusCode::BAD_REQUEST,
@@ -814,7 +814,7 @@ pub async fn probe_all_handler(
     State(state): State<Arc<AppState>>,
     Query(params): Query<std::collections::HashMap<String, String>>,
 ) -> impl IntoResponse {
-    let cfg = ProbeCfg::from_settings(&state.settings, Arc::clone(&state.upstream_policy));
+    let cfg = ProbeCfg::from_state(&state);
     if !cfg.enabled {
         return ApiResponse::<Value>::error_with_status(
             axum::http::StatusCode::BAD_REQUEST,

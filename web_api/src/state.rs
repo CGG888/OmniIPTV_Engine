@@ -39,6 +39,13 @@ pub const KEY_EXPORT_M3U_PLAY_ENABLED: &str = "export_m3u_play_enabled";
 pub const KEY_EXPORT_JSON_PLAY_ENABLED: &str = "export_json_play_enabled";
 pub const KEY_EXPORT_TXT_ENABLED: &str = "export_txt_enabled";
 pub const KEY_EXPORT_TXT_PLAY_ENABLED: &str = "export_txt_play_enabled";
+/// Export quality-label rule (console 对外接口 → 频道播放列表). Persisted in
+/// the `settings` table and read on each export request, so edits apply to the
+/// next playlist download without a restart. Defaults preserve the stored
+/// `extra.tag` byte-for-byte.
+pub const KEY_EXPORT_LABEL_ENABLED: &str = "export_label_enabled";
+pub const KEY_EXPORT_LABEL_TEMPLATE: &str = "export_label_template";
+pub const DEFAULT_EXPORT_LABEL_TEMPLATE: &str = "{tag}";
 /// Runtime EPG/logos configuration (one JSON blob; overrides `[epg]` /
 /// `[epg.logo]` while present — the settings-page "EPG / 台标" panel).
 pub const KEY_EPG_CFG: &str = "epg_cfg";
@@ -125,6 +132,31 @@ pub async fn runtime_bool_setting(pool: &Pool<Sqlite>, key: &str, dflt: bool) ->
         .unwrap_or(dflt)
 }
 
+/// Read a persisted runtime string setting; `None` when the row is absent.
+pub async fn runtime_string_setting(pool: &Pool<Sqlite>, key: &str) -> Option<String> {
+    db_setting(pool, key).await
+}
+
+/// Live quality-probe parameters. Config-file saves overlay these so enabling
+/// the probe or changing its timeout/concurrency takes effect immediately
+/// instead of waiting for a process restart.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ProbeRuntimeCfg {
+    pub enabled: bool,
+    pub timeout_ms: u32,
+    pub concurrency: u32,
+}
+
+impl ProbeRuntimeCfg {
+    pub fn clamped(enabled: bool, timeout_ms: u32, concurrency: u32) -> Self {
+        Self {
+            enabled,
+            timeout_ms: timeout_ms.clamp(200, 30_000),
+            concurrency: concurrency.clamp(1, 16),
+        }
+    }
+}
+
 /// Application shared state
 pub struct AppState {
     /// Database connection pool (SQLite)
@@ -201,6 +233,9 @@ pub struct AppState {
     pub upstream_policy: Arc<crate::upstream_policy::UpstreamPolicy>,
     /// Bounds simultaneous upstream transfers; held for the response body's lifetime.
     pub upstream_slots: Arc<tokio::sync::Semaphore>,
+    /// Live quality-probe parameters (seeded from `[network]` at boot, updated
+    /// immediately by `PUT /api/config/file/fields`).
+    pub probe_runtime: Arc<std::sync::RwLock<ProbeRuntimeCfg>>,
 }
 
 /// Interface names `[network]` declares as the engine's IPTV line(s).
@@ -327,6 +362,11 @@ impl AppState {
         let upstream_slots = Arc::new(tokio::sync::Semaphore::new(
             settings.network.max_concurrent_upstreams.clamp(1, 4096),
         ));
+        let probe_runtime = Arc::new(std::sync::RwLock::new(ProbeRuntimeCfg::clamped(
+            settings.network.quality_probe_enabled,
+            settings.network.quality_probe_timeout_ms,
+            settings.network.quality_probe_concurrency,
+        )));
         let state = Self {
             db,
             settings,
@@ -354,6 +394,7 @@ impl AppState {
             playback_catalog,
             upstream_policy,
             upstream_slots,
+            probe_runtime,
         };
 
         // Start the no-data watchdog (auto source switch + persistence of the
@@ -361,6 +402,21 @@ impl AppState {
         // adjustments take effect immediately.
         crate::auto_failover::spawn(wd_db, wd_cm, wd_reg, wd_pol, watchdog_tunables);
         state
+    }
+
+    /// Current live quality-probe parameters.
+    pub fn probe_runtime_cfg(&self) -> ProbeRuntimeCfg {
+        *self.probe_runtime.read().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Replace live quality-probe parameters (clamped to the same bounds as
+    /// the config-file validator).
+    pub fn set_probe_runtime_cfg(&self, cfg: ProbeRuntimeCfg) {
+        *self
+            .probe_runtime
+            .write()
+            .unwrap_or_else(|e| e.into_inner()) =
+            ProbeRuntimeCfg::clamped(cfg.enabled, cfg.timeout_ms, cfg.concurrency);
     }
 
     /// Rebuild the join-admission policy from the current channel manager

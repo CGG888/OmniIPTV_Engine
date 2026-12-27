@@ -39,9 +39,10 @@ use crate::admin_token::{self, AdminToken};
 use crate::m3u_exporter::M3uEntry;
 use crate::playback_catalog::{CatalogSnapshot, PlaybackSource, SourceKind};
 use crate::state::{
-    runtime_bool_setting, AppState, KEY_EXPORT_JSON_ENABLED, KEY_EXPORT_JSON_PLAY_ENABLED,
-    KEY_EXPORT_M3U_ENABLED, KEY_EXPORT_M3U_PLAY_ENABLED, KEY_EXPORT_TXT_ENABLED,
-    KEY_EXPORT_TXT_PLAY_ENABLED,
+    runtime_bool_setting, runtime_string_setting, AppState, DEFAULT_EXPORT_LABEL_TEMPLATE,
+    KEY_EXPORT_JSON_ENABLED, KEY_EXPORT_JSON_PLAY_ENABLED, KEY_EXPORT_LABEL_ENABLED,
+    KEY_EXPORT_LABEL_TEMPLATE, KEY_EXPORT_M3U_ENABLED, KEY_EXPORT_M3U_PLAY_ENABLED,
+    KEY_EXPORT_TXT_ENABLED, KEY_EXPORT_TXT_PLAY_ENABLED,
 };
 use omni_core_logic::channel_manager::SourceType;
 
@@ -1078,6 +1079,128 @@ fn m3u_entry_for_source(
     }
 }
 
+/// Export-time quality-label rule (console 对外接口 → 频道播放列表).
+///
+/// The stored `extra.tag` remains the source of truth for probing/catch-up
+/// ranking; this only shapes what the exported URL line carries. Default
+/// template `{tag}` preserves legacy output byte-for-byte.
+#[derive(Debug, Clone)]
+struct ExportLabelCfg {
+    enabled: bool,
+    template: String,
+}
+
+impl Default for ExportLabelCfg {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            template: DEFAULT_EXPORT_LABEL_TEMPLATE.to_string(),
+        }
+    }
+}
+
+/// Validate/normalize a user-supplied export label template.
+///
+/// Supported placeholders: `{tag}` (stored label), `{mode}` (组播/单播),
+/// `{quality}` (UHD/HD/SD), `{qname}` (超高清/高清/标清). Literal text,
+/// separators and ordering are free-form; unmatched braces are rejected so a
+/// typo never silently exports a broken suffix.
+pub fn normalize_export_label_template(raw: &str) -> Result<String, String> {
+    let tpl = raw.trim();
+    if tpl.is_empty() {
+        return Err(
+            "导出标签模板不能为空（可用 {tag} / {mode} / {quality} / {qname}）".to_string(),
+        );
+    }
+    if tpl.chars().count() > 80 {
+        return Err("导出标签模板过长（最多 80 字符）".to_string());
+    }
+    if tpl.chars().any(|c| c.is_control()) {
+        return Err("导出标签模板不能包含换行或控制字符".to_string());
+    }
+    if tpl.contains('$') {
+        return Err("导出标签模板不能包含 $（URL 行尾以 $ 分隔标签）".to_string());
+    }
+    let mut rest = tpl.to_string();
+    for p in ["{tag}", "{mode}", "{quality}", "{qname}"] {
+        rest = rest.replace(p, "");
+    }
+    if rest.contains('{') || rest.contains('}') {
+        return Err(
+            "导出标签模板含不支持的占位符（仅支持 {tag} / {mode} / {quality} / {qname}）"
+                .to_string(),
+        );
+    }
+    Ok(tpl.to_string())
+}
+
+fn source_quality_label(src: &OutSource) -> Option<&'static str> {
+    let tag = src.tag.as_deref()?.trim();
+    let upper = tag.to_ascii_uppercase();
+    if upper.contains("UHD") || tag.contains("超高清") || upper.contains("4K") {
+        Some("UHD")
+    } else if upper.contains("HD") || tag.contains("高清") || tag.contains("超清") {
+        Some("HD")
+    } else if upper.contains("SD") || tag.contains("标清") {
+        Some("SD")
+    } else {
+        None
+    }
+}
+
+fn quality_chinese_name(q: &str) -> &'static str {
+    match q {
+        "UHD" => "超高清",
+        "HD" => "高清",
+        "SD" => "标清",
+        _ => "",
+    }
+}
+
+/// Render one source's export tag from the configured template. Returns `None`
+/// when the rendered text is empty (no `$` suffix is appended).
+fn render_export_label(src: &OutSource, template: &str) -> Option<String> {
+    let stored = src.tag.as_deref().map(str::trim).unwrap_or("");
+    let mode = if src.source_type.is_multicast() {
+        "组播"
+    } else {
+        "单播"
+    };
+    let quality = source_quality_label(src).unwrap_or("");
+    let qname = quality_chinese_name(quality);
+    let rendered = template
+        .replace("{tag}", stored)
+        .replace("{mode}", mode)
+        .replace("{quality}", quality)
+        .replace("{qname}", qname);
+    let cleaned = rendered
+        .trim()
+        .trim_matches(|c: char| matches!(c, '-' | '_' | '/' | '|' | '·' | ',' | ':' | ' ' | '　'))
+        .trim();
+    if cleaned.is_empty() {
+        None
+    } else {
+        Some(cleaned.to_string())
+    }
+}
+
+fn output_tag(src: &OutSource, cfg: &ExportLabelCfg) -> Option<String> {
+    if !cfg.enabled {
+        return None;
+    }
+    render_export_label(src, &cfg.template)
+}
+
+async fn export_label_cfg(state: &AppState) -> ExportLabelCfg {
+    let enabled = runtime_bool_setting(&state.db, KEY_EXPORT_LABEL_ENABLED, true).await;
+    let template = runtime_string_setting(&state.db, KEY_EXPORT_LABEL_TEMPLATE)
+        .await
+        .map(|v| v.trim().to_string())
+        .filter(|v| !v.is_empty())
+        .unwrap_or_else(|| DEFAULT_EXPORT_LABEL_TEMPLATE.to_string());
+    ExportLabelCfg { enabled, template }
+}
+
 /// Append the quality tag (`$组播-HD-50fps`) to an exported URL line. The tag is
 /// player-side metadata only — every player strips everything after `$` — so a
 /// bare URL never carries it into the engine's own request path.
@@ -1339,6 +1462,7 @@ async fn build_m3u(
         .filter(|s| !s.is_empty());
     let channels = load_channels(state, region.as_deref()).await;
     let catchup_cfg = CatchupCfg::from_settings(&state.settings.timeshift);
+    let label_cfg = export_label_cfg(state).await;
     let keyed = resolved_export_style(state, query) == "play";
     let snapshot = state.playback_catalog.snapshot();
 
@@ -1364,7 +1488,7 @@ async fn build_m3u(
                         out.push_str(&format!(
                             "#EXTINF:-1,{}\n{}\n",
                             entry_name(&c.name, indexed, pos),
-                            url_with_tag(&url, src.tag.as_deref())
+                            url_with_tag(&url, output_tag(src, &label_cfg).as_deref())
                         ));
                     }
                     continue;
@@ -1414,7 +1538,7 @@ async fn build_m3u(
                     };
                     let entry = M3uEntry {
                         name: entry_name(&c.name, indexed, pos),
-                        url: url_with_tag(&url, src.tag.as_deref()),
+                        url: url_with_tag(&url, output_tag(src, &label_cfg).as_deref()),
                         logo: c.logo.as_deref().map(|l| abs_url(&base, l)),
                         group: c.group.clone(),
                         tvg_id: Some(c.tvg.clone().unwrap_or_else(|| c.number.to_string())),
@@ -1433,7 +1557,12 @@ async fn build_m3u(
         // pre-existing behaviour, with per-entry quality matching.
         for (i, src) in c.sources.iter().enumerate() {
             let channel_replay = entry_channel_catchup(c, src, &base, &catchup_cfg);
-            let entry = m3u_entry_for_source(c, src, i, indexed, &base, channel_replay.as_ref());
+            // Keep the stored tag for catch-up/quality decisions; only the
+            // emitted URL suffix follows the export label rule.
+            let mut emitted = src.clone();
+            emitted.tag = output_tag(src, &label_cfg);
+            let entry =
+                m3u_entry_for_source(c, &emitted, i, indexed, &base, channel_replay.as_ref());
             out.push_str(&entry.to_extinf());
             out.push('\n');
         }
@@ -1598,6 +1727,7 @@ pub async fn export_json(
         .filter(|s| !s.is_empty());
     let channels = load_channels(&state, region.as_deref()).await;
     let catchup_cfg = CatchupCfg::from_settings(&state.settings.timeshift);
+    let label_cfg = export_label_cfg(&state).await;
     let keyed = resolved_export_style(&state, &query) == "play";
     let snapshot = state.playback_catalog.snapshot();
     let mut out = Vec::with_capacity(channels.len());
@@ -1622,7 +1752,7 @@ pub async fn export_json(
                     let Some(url) = keyed_url_for_source(&base, &ch_key, rec, single) else {
                         continue;
                     };
-                    let full = url_with_tag(&url, src.tag.as_deref());
+                    let full = url_with_tag(&url, output_tag(src, &label_cfg).as_deref());
                     mapped.push(url.clone());
                     details.push(serde_json::json!({
                         "key": rec.source_key,
@@ -3270,5 +3400,59 @@ mod tests {
                 "entry {i} lost tvg-source: {extinf}"
             );
         }
+    }
+
+    #[test]
+    fn export_label_template_combines_components_and_custom_text() {
+        let multicast = tagged("rtp://239.1.1.1:1234", "组播-HD", None);
+        let unicast = tagged("http://h/live.smil", "单播-UHD", None);
+        assert_eq!(
+            super::render_export_label(&multicast, "{mode}-{quality}").as_deref(),
+            Some("组播-HD")
+        );
+        assert_eq!(
+            super::render_export_label(&unicast, "[{qname}·{quality}] {mode}").as_deref(),
+            Some("[超高清·UHD] 单播")
+        );
+        assert_eq!(
+            super::render_export_label(&multicast, "{tag}").as_deref(),
+            Some("组播-HD")
+        );
+        // An untagged source renders mode-only combinations cleanly and an
+        // empty template result appends no `$` suffix at all.
+        let mut untagged = tagged("rtp://239.1.1.1:1234", "组播-HD", None);
+        untagged.tag = None;
+        assert_eq!(
+            super::render_export_label(&untagged, "{mode}-{quality}").as_deref(),
+            Some("组播")
+        );
+        assert_eq!(super::render_export_label(&untagged, "{tag}"), None);
+        let cfg = super::ExportLabelCfg {
+            enabled: true,
+            template: "{quality}/{mode}".into(),
+        };
+        assert_eq!(
+            super::output_tag(&multicast, &cfg).as_deref(),
+            Some("HD/组播")
+        );
+        let off = super::ExportLabelCfg {
+            enabled: false,
+            template: "{mode}-{quality}".into(),
+        };
+        assert_eq!(super::output_tag(&multicast, &off), None);
+    }
+
+    #[test]
+    fn export_label_template_validation_rejects_bad_placeholders() {
+        assert_eq!(
+            super::normalize_export_label_template("  {mode}·{quality}  ").unwrap(),
+            "{mode}·{quality}"
+        );
+        assert!(super::normalize_export_label_template("{tag}").is_ok());
+        assert!(super::normalize_export_label_template("").is_err());
+        assert!(super::normalize_export_label_template("{foo}-{quality}").is_err());
+        assert!(super::normalize_export_label_template("{quality").is_err());
+        assert!(super::normalize_export_label_template("bad$tag").is_err());
+        assert!(super::normalize_export_label_template("line\nbreak").is_err());
     }
 }
