@@ -6253,3 +6253,44 @@ reqwest 默认读取 `HTTP_PROXY`/`HTTPS_PROXY`/`ALL_PROXY`/`NO_PROXY`，路由�
 - 按源码核验推荐方案勾选 L543（P2 PR 模板）、L5433–5435（导出风格块 1–3）、L1421 5a（出口 C）、L2978（控制台三档）；拆分 L1421 为 5a/5b；L5436 保持未勾并注明未完成子项；L2957、L2978 标注按源码修正；`tasks/docs/任务台账.md` USP 条目 T-12 表述修正。
 
 > 最后更新：2026-12-27 21:45
+
+# [2026-12-27 21:49] [docs]：CI 终态确认与进度同步
+
+## 背景
+
+启动本地 agent（`127.0.0.1:18783 --auto-on manual`），按 `GET /gh-log` 核对本轮代码提交的 CI 终态，并同步进度记录。
+
+## 任务清单
+
+- [x] 1. [verify] 确认 CI 终态：run `52110361608`（sha `9f6f35a`，含最终代码提交 `8eb72c7`）`completed/success`，`cargo check (workspace)` + `cargo test (workspace)` 两 job 全绿（0+55+129+256+1 passed，0 failed）。
+- [x] 2. [docs] 同步已完成项、未完成项、待处理问题与当前阻塞点。
+
+## 进度
+
+### 已完成项
+
+- 质量探测主线 15 项（TaskList 15/15）；补全源台标继承 + 分层候选重试（`7e282f6`/`60a5adf`/`aa4cb77`）；重复源保存修复（`8eb72c7`）：门禁 pass、两地部署实测、已推 `github/main`。
+- CI 终态：`9f6f35a` run `52110361608` completed/success；`8eb72c7` 无独立 run（CI 在 push tip 执行，覆盖该代码）；`a226d8c`/`02077d6` 纯文档按 `.github/workflows/ci.yml` `paths-ignore` 不触发（预期，`GET /push-check` = `纯文档提交：免门禁、免验收`）。
+- 工作树干净，`HEAD=github/main=02077d6`、`ahead=0`；本地 agent 已就绪（18783）。
+
+### 未完成项（收尾）
+
+- `ACCEPT-RECORDS` 面板验收 pending；`TIMESHIFT-UPSTREAM` 决策落地；`FETCH-TRANSPORT` 剩余 3 场景实机验证；`LOGO-MATCH` 补库/脏 `tvg_id`/显式别名/`none` 重抓；`DUP-SOURCES` 存量 126 频道重复源处置；导出风格块第 4 项实机回归；历史台账 11 条实机复测关闭。
+- 项目级已规划未实现代码开发见 `tasks/docs/任务台账.md` 与 `tasks/todo.md`（DIYP 上游适配器、USP T-12/T-14/T-16/T-17/T-19、M0–M6 L2957/L2966/L2969、地区化第二阶段 ②④⑤ 等）。
+
+### 待处理问题
+
+- `ACCEPT_CHECKS` 是否移除「时移正常」（上游不提供时移窗口）；3 个 dirty 提交需在干净树重跑门禁消除 409。
+- `catchup_supported=false` 手工置位，或另开按需探测 API。
+- 显式别名表、补库、重抓补全源、存量重复源合并的用户授权。
+
+### 当前阻塞点
+
+- **用户决策**（验收清单、时移标签、写库授权）；代码与 CI 均无阻塞。
+- `FETCH-TRANSPORT` 3 场景环境受限（设备无假代理/MITM 条件），行为已由单测覆盖。
+
+## Review（2026-12-27 21:49）
+
+- 前块「[2026-12-27 21:34] 按实际源码逐项核验」中「CI 终态（`9f6f35a`）无法确认」已更新为 **completed/success**；日志落盘 `.tmp/gh-logs/52110361608/`。
+
+> 最后更新：2026-12-27 21:49
