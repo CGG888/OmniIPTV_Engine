@@ -534,13 +534,13 @@ main.rs init_tracing 改动若导致 CI 编译问题可回退该函数；日志�
 > 分析报告并存档于 `omni-iptv-engine/docs/pr-workflow-analysis.md`（注意 docs/ 与
 > tasks/ 均被 .gitignore 忽略 → 该文件与本节均**仅本地**，不入库）。
 
-## 记忆事项（候选优化，均未执行）
+## 记忆事项（P2 已执行，其余候选未执行）
 
 - [ ] P0 测试门禁：ci.yml 增加 `cargo fmt --check`、`cargo clippy --workspace`、
       `cargo test --workspace`；先本地/CI 跑一次记录基线测试数量
 - [ ] P1 分支/PR 化：feature/fix 分支 → PR（标题 `feat/fix(scope): …`）→ CI 绿 →
       squash merge main；需改写 AGENTS.md 当前「直接 push main」约定并统一 hotfix
-- [ ] P2 PR 模板 + Risk：`.github/PULL_REQUEST_TEMPLATE.md`（变更内容/测试情况/
+- [x] P2 PR 模板 + Risk：`.github/PULL_REQUEST_TEMPLATE.md`（变更内容/测试情况/
       验证方式/风险与影响面 四段）
 - [ ] P3 AI 评审制度化：合并前 review subagent 按清单输出结论（等效 Bugbot）
 - [ ] P4 e2e/回归沉淀：多客户端订阅/切换类 e2e；ASan/UBSan 非强制 job
@@ -1418,7 +1418,8 @@ main.rs init_tracing 改动若导致 CI 编译问题可回退该函数；日志�
 - [x] 2. [api] 别名绑定：`PATCH /api/channels/:id/meta` **新增可选参数** epg_aliases/manual（缺省行为与现 payload 不变；manual 覆盖 auto 且 SQLite 持久化）
 - [x] 3. [ui/api] P3 节目调试面板 + `GET /api/epg/debug/match?name=&threshold=` 测试工具 + 「一键绑定」（console 新增分片）
 - [x] 4. [api] 出口 A：`GET /api/epg/program?ch=&date=`（SQLite 索引 <5ms 预算）
-- [ ] 5. [core/api] DIYP 适配器（provider kind=diyp）+ 出口 C `GET /epg?ch=&date=`（字段按当下主流播放器约定核对后实现，不凭记忆）
+- [x] 5a. [core/api] 出口 C `GET /epg?ch=&date=` + `kind=diyp` 存储/界面（字段按当下主流播放器约定核对后实现，不凭记忆）
+- [ ] 5b. [core/api] DIYP provider 上游拉取适配器（无对应代码证据；`epg_scheduler.rs::fetch_provider` 仅分派 operator）
 - [x] 6. [api/ui] `GET /api/epg/coverage`（按分组覆盖率）；console 面板点击跳转频道管理分组
 - [x] 7. [api/ui] /status 联动：`/api/diag` **追加** `epg:{..}` 节（不改既有字段）；`assets/status` 顶部新增 KPI 区块；`/console` 沿用 hash 机制支持 `#epg` 深链
 - [x] 8. [ui] 频道编辑弹窗**追加字段块**：EPG 别名编辑 + 「测试匹配」按钮（复用 P3 工具结果）
@@ -2954,7 +2955,7 @@ P1（Wave 1 —— 合流：统一产出者与状态）
 - [x] 4. [deps] 同步 `Cargo.lock`（现缺 `reqwest`/`flate2`/`quick-xml`）+ CI/release 全链加 `--locked` —— commit `1ab311e`（340→380 包，既有版本零升级）
 - [x] 5. [deps] 新增 `rust-toolchain.toml` 固定 Rust channel（现为 `dtolnay/rust-toolchain@stable`）—— commit `1ab311e`（**1.98.1**，由基线产物内嵌 rustc 哈希反推）
 - [x] 6. [deps] 删除 `src/Cargo.toml` 的 `omni_qos_engine` 依赖声明（**全仓 0 引用**）—— commit `1ab311e`
-- [ ] 7. [deps] 清理未引用声明依赖（**逐项核实已完成，可直接动手**；2026-09-13 复核）：
+- [ ] 7. [deps] 清理未引用声明依赖（**仅 `src/Cargo.toml` 已删 `omni_qos_engine`，其余根/`web_api` 依赖已逐项核实但尚未清理**；2026-09-13 复核）：
        **可删（全库 0 命中）**：`config`（`Cargo.toml:48` + `web_api:23`——所有 `config::` 命中都是本地模块，`config_hot_reload.rs:6` 用的是 `notify::Config`）、`uuid`（`:71`+`web_api:25`）、`levenshtein`（`:92`+`core_logic:24`，距离是手写 DP `core_logic/src/epg_matcher.rs:47`）、`tower`/`tower-http`（`:30-31`+`web_api:12-13`+dev-dep `web_api:44`——中间件全走 `axum::middleware`，`cors_enabled` 从未接线）。**仅删声明冗余**：`core_logic:21` futures、`web_api:24` clap、`web_api:22`+`src:42` toml。**特性收窄**：sqlx 去 `postgres`/`mysql`/`any`（只用 SQLite，`database.rs:7-9`）——这是本清单最大一笔（lock 里 `sqlx-mysql`/`sqlx-postgres` 被整树拉进来）。
        **保留两者**：`futures`（真用点 `web_api/src/logo_download.rs:18`）与 `futures-util`（`handlers.rs:11`/`ws_console.rs:12`）——原条目判断成立。**收益口径已变**：日常门禁是**本地 WSL** 的每轮 check/test（`ci.yml` push main 不跑），不是 CI。**红线**：全链 `--locked` → 删依赖必须**同 commit 在 WSL 内重生 `Cargo.lock`**，否则门禁立刻红。
 - [x] 8. [doc] M0 变更同步：`config.toml.example` 接线 NOTE + `tasks/docs/开发参考.md` —— 随本次 docs commit 落地
@@ -2975,9 +2976,10 @@ P1（Wave 1 —— 合流：统一产出者与状态）
 - [x] 16. [core] 时移④：**offset**（`seek_offset` 全局/URL 参数，`a` 或 `a,b`，总是叠加）—— commit `5972bad`（URL 参数优先并随后从转发 query 中剥离；单值同改起止；**总是叠加**含自带时区的值）
 - [x] 17. [api] 未知协议（`rtmp://` 等）**明确错误**，不挂起 —— commit `a6d144e`（`/stream/:id` 400 回显**实际 scheme**；`rtmp://` 加 "not supported by design" 专项提示；导入阶段不拦，避免破坏含 rtmp 条目的既有清单）
 - [x] 18. [api] `admin_token`：`admin_token_mode = off|write|all`（**默认 off**）+ 三来源（query/Cookie/UA `OMNITOKEN/xxx`）+ **转发上游前剥离 token**。**`write` 档范围（已定）**：所有 `POST/PUT/DELETE` + `/api/config*` + `/api/plugins*` + 日志删除/诊断类；**读类与播放类一律不限**（`/iptv.*`、`/stream/*`、`/rtp|udp|rtsp|http/*`）—— commit `5903e70`（新增 `web_api/src/admin_token.rs` + 顶层中间件 + `[server] admin_token_mode/admin_token`（启动校验：未知档位或非 off 却空 token 直接拒绝启动）+ 公开集豁免（播放/导出/资源/health）+ query 参数与 UA 标记**转发前剥离** + 恒定时间比较；4 组单测。**待下批**：#19 控制台表单（含 Cookie 载体）与 `FIELD_SECTIONS` 白名单加 `server.admin_token*`）
-- [ ] 19. [ui] 控制台设置页补：上游头覆盖、seek 配置、`admin_token` 三档（**1/3 完成**）：
-       ✅ 上游头覆盖已入「服务器 / 网络参数」：`index.html:404-412`（`id="netUpUa"`/`id="netUpRef"`）+ `web_api/ui/console/03_netconfig.js:163,165` + 白名单 `handlers.rs:3468-3469`。
-       ❌ **seek 表单**（`seek_name`/`seek_end_name`/`seek_offset`/`default_timezone`）——**并需修正 `index.html:150/154/170` 那句"时移尚未接入、改了无效"的过时文案**（seek 自 `5972bad` 起已接线：`handlers.rs:1443-1486` → `web_api/src/seek.rs`）；❌ **`admin_token` 三档 + token Cookie 载体**（后端 `admin_token.rs` 已完整，缺的只是 UI）。两处都要扩白名单——现 `handlers.rs:3457-3470` 只有 `server` 2 键 + `network` 10 键。
+- [x] 19. [ui] 控制台设置页补：上游头覆盖、seek 配置、`admin_token` 三档（**三项均已落地；seek 四键位于 IPTV 接口表单而非设置页**）：
+       ✅ 上游头覆盖已入「服务器 / 网络参数」：`index.html:610-612` + `03_netconfig.js:195-198,278-281` + `handlers.rs:7225-7226`。
+       ✅ `admin_token` 三档与令牌输入已入「服务器 / 网络参数」：`index.html:482-497` + `03_netconfig.js:202-205,282-294` + `handlers.rs:7190-7198,7544-7566`。
+       ✅ seek 四键位于 IPTV 接口表单：`index.html:1126-1139` + `11_iptv.js:225-228,373-376` + `iptv_interface.rs:139-142,645-648`（`index.html:150/154/170` 的过时文案待单独修正）。
 - [ ] 20. [test] 真机验收（**未开始；用户 2026-09-12 明确"先不测，继续开发"**）：
        状态依据：`todo.md:3138`（2026-09-12 00:20）「用户决定：真机验收挂起（用户选"先不测，继续开发"）」；全仓 `OPlayer` 0 命中，`docs/` 下只有 3 份 EPG 实机清单，无 M1 播放器清单。
        可据已有实机证据**缩小范围**：`文档更新日志.md` 2026-09-12 06:50（`:191`）已证明单播/回看链路通（`index.m3u8`→302→200→分片 206 连续取流）、05:55（`:187`）证明 FCC 真实工作（`egress pppoe-IPTV`）——**缺的只有"第三方播放器矩阵"与"需特定 UA 的源"两项**。
@@ -5430,16 +5432,18 @@ iStore 包与元数据格式校验通过，但桌面入口集成与真机安装�
 
 ## 任务清单
 
-- [ ] 1. [api]：新增 4 个导出开关键 + 6 入口按解析风格门控 + `/iptv.txt` 两风格（分组/多源/参数）+ 路由/设置 API/单测。
-- [ ] 2. [core/i18n]：`auto_group` 新 9 组规则与 `group_rank`；别名归一化（超清/4K/CETV/IPTV 前缀等）与补全条目别名聚类合并；单测。
-- [ ] 3. [api/ui]：存量去重/重分组接口（尊重 meta_locks）+ 控制台订阅地址 6 行/开关/说明与默认风格展示。
+- [x] 1. [api]：新增 4 个导出开关键 + 6 入口按解析风格门控 + `/iptv.txt` 两风格（分组/多源/参数）+ 路由/设置 API/单测。
+- [x] 2. [core/i18n]：`auto_group` 新 9 组规则与 `group_rank`；别名归一化（超清/4K/CETV/IPTV 前缀等）与补全条目别名聚类合并；单测。
+- [x] 3. [api/ui]：存量去重/重分组接口（尊重 meta_locks）+ 控制台订阅地址 6 行/开关/说明与默认风格展示。
 - [ ] 4. [verify]：总结文档归档、WSL check/test/fmt、提交推 main 读 CI、实机部署（备份、config export_style=legacy）、实机验证与清理重复频道后连续三次补全回归。
 
 ## Review
 
 2026-12-24 12:22：按实际代码核对：提交 `9b92dcc` 已落 4 个导出键、`/iptv.txt` 两风格、6 入口门控、`auto_group` 9 组与 `POST /api/channels/normalize`；剩余：控制台无 `/api/channels/normalize` 调用入口、`supplement_cluster_keys` 的 `tvg-name` 聚类修复+单测未提交、门禁与实机验收/更新日志未做，故 4 项保持未勾。
 
-> 最后更新：2026-12-24 11:45
+2026-12-27 21:45：复核当前源码——控制台入口 `01_channels.js:1152-1186`、`supplement_cluster_keys` 排除 `tvg-name`（`handlers.rs:3908,3929-3932`）与 `normalize_channels`（`handlers.rs:5634-5643`）均已落地，故勾选第 1–3 项；第 4 项中实机部署（`config export_style=legacy`）、实机验证与清理重复频道后连续三次补全回归无代码证据，保持未勾并注明未完成子项。
+
+> 最后更新：2026-12-27 21:45
 
 # [2026-12-24] [docs]：按实际代码核对并修正任务台账、更新日志与 todo 状态
 
@@ -6243,3 +6247,9 @@ reqwest 默认读取 `HTTP_PROXY`/`HTTPS_PROXY`/`ALL_PROXY`/`NO_PROXY`，路由�
 
 - 核验基线：HEAD `9f6f35a`、`ahead=0`；仅依据源码，未运行 cargo。
 - 修正文件：`tasks/docs/开发参考.md`（§CI 结果自查 892–931、末尾时间戳）、本追加块；`tasks/docs/文档更新日志.md` 追加一行。
+
+## 变更记录（2026-12-27 21:45）
+
+- 按源码核验推荐方案勾选 L543（P2 PR 模板）、L5433–5435（导出风格块 1–3）、L1421 5a（出口 C）、L2978（控制台三档）；拆分 L1421 为 5a/5b；L5436 保持未勾并注明未完成子项；L2957、L2978 标注按源码修正；`tasks/docs/任务台账.md` USP 条目 T-12 表述修正。
+
+> 最后更新：2026-12-27 21:45
