@@ -21,6 +21,7 @@ use axum::extract::{Path, Query, State};
 use axum::response::IntoResponse;
 use serde_json::{json, Map, Value};
 
+use omni_core_logic::channel_manager::SourceType;
 use omni_core_network::quality_probe::{
     probe_multicast, MulticastProbeCfg, ProbeOutcome, SpsFinder,
 };
@@ -307,12 +308,28 @@ fn apply_outcome(item: &mut Value, outcome: &ProbeOutcome) -> Option<Value> {
         extra.insert("fps".into(), json!((fps * 100.0).round() / 100.0));
     }
     let url = item.get("url").and_then(|v| v.as_str()).unwrap_or("");
-    let mode = if multicast_target(url).is_some() {
+    // Explicit source family wins over URL inference (P1); legacy rows still
+    // fall back to the multicast target detector.
+    let explicit_type = item
+        .get("source_type")
+        .and_then(|v| v.as_str())
+        .and_then(SourceType::parse);
+    let source_type = explicit_type.unwrap_or_else(|| {
+        if multicast_target(url).is_some() {
+            SourceType::Multicast
+        } else {
+            SourceType::Unicast
+        }
+    });
+    let mode = if source_type.is_multicast() {
         "组播"
     } else {
         "单播"
     };
     let tag = format!("{}-{}", mode, info.quality().label());
+    if explicit_type.is_none() {
+        item["source_type"] = json!(source_type.as_str());
+    }
     if let Some(previous) = previous_tag {
         if previous != tag && !already_probed && !extra.contains_key("portal_tag") {
             extra.insert("portal_tag".into(), json!(previous));
@@ -438,6 +455,7 @@ pub async fn probe_channel_handler(
         return ApiResponse::<Value>::error(e).into_response();
     }
     state.reload_channels().await;
+    state.refresh_playback_catalog().await;
 
     ApiResponse::success(json!({
         "channel": channel_id,
@@ -546,6 +564,7 @@ pub async fn probe_all_handler(
         }
     }
     state.reload_channels().await;
+    state.refresh_playback_catalog().await;
 
     ApiResponse::success(json!({
         "probed": probed,
@@ -665,6 +684,34 @@ mod tests {
         assert!(already_labelled(
             &json!({"url": "rtp://x", "extra": {"quality": "HD"}})
         ));
+    }
+
+    #[test]
+    fn tail_mode_follows_the_explicit_source_type() {
+        let outcome = ProbeOutcome {
+            info: Some(omni_core_network::sps::VideoInfo {
+                codec: "h264",
+                width: 1920,
+                height: 1080,
+                fps: Some(25.0),
+            }),
+            fps_from_pts: None,
+            bytes: 1024,
+            elapsed: Duration::from_millis(100),
+            reason: None,
+        };
+        // A gateway-shaped URL explicitly tagged unicast keeps the unicast tail.
+        let mut item = json!({
+            "url": "http://gw/live/10.0.0.1:8080/index.m3u8",
+            "source_type": "unicast"
+        });
+        apply_outcome(&mut item, &outcome);
+        assert_eq!(item["extra"]["tag"], json!("单播-HD"));
+        // A legacy row without the field gets it backfilled from URL inference.
+        let mut legacy = json!({"url": "rtp://239.76.253.151:9000"});
+        apply_outcome(&mut legacy, &outcome);
+        assert_eq!(legacy["source_type"], json!("multicast"));
+        assert_eq!(legacy["extra"]["tag"], json!("组播-HD"));
     }
 
     #[test]

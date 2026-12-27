@@ -185,6 +185,11 @@
         $("netStreamIdle").value = nw.stream_idle_timeout_secs != null ? nw.stream_idle_timeout_secs : "";
         $("netStreamMin").value = nw.stream_slow_min_kbps != null ? nw.stream_slow_min_kbps : "";
         $("netStreamGrace").value = nw.stream_slow_grace_secs != null ? nw.stream_slow_grace_secs : "";
+        if ($("netProbeEnabled")) $("netProbeEnabled").checked = nw.quality_probe_enabled === true;
+        if ($("netProbeTimeout")) $("netProbeTimeout").value =
+          nw.quality_probe_timeout_ms != null ? nw.quality_probe_timeout_ms : "";
+        if ($("netProbeConcurrency")) $("netProbeConcurrency").value =
+          nw.quality_probe_concurrency != null ? nw.quality_probe_concurrency : "";
         // Upstream request-header overrides (null = key absent in the file).
         netUpUaLoaded = nw.upstream_user_agent || "";
         netUpRefLoaded = nw.upstream_referer || "";
@@ -262,6 +267,11 @@
     if (!num("netStreamIdle", fields.network, "stream_idle_timeout_secs")) return;
     if (!num("netStreamMin", fields.network, "stream_slow_min_kbps")) return;
     if (!num("netStreamGrace", fields.network, "stream_slow_grace_secs")) return;
+    if ($("netProbeEnabled")) {
+      fields.network.quality_probe_enabled = $("netProbeEnabled").checked === true;
+    }
+    if (!num("netProbeTimeout", fields.network, "quality_probe_timeout_ms")) return;
+    if (!num("netProbeConcurrency", fields.network, "quality_probe_concurrency")) return;
     // Only an edited box is sent: blank = remove the override (`key = ""` is
     // read back as "no override"), unchanged = leave the file alone.
     var upUa = $("netUpUa").value.trim();

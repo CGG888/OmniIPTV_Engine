@@ -23,6 +23,61 @@ pub enum SourceHealth {
     Failed,
 }
 
+/// Delivery family of a channel source. Persisted explicitly as
+/// `sources[].source_type`; legacy rows without the field fall back to the URL
+/// shape ([`SourceType::infer`]). The console edits multicast and unicast
+/// sources in separate boxes and catch-up only ever hangs off unicast sources.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum SourceType {
+    Multicast,
+    Unicast,
+}
+
+impl Default for SourceType {
+    fn default() -> Self {
+        Self::Unicast
+    }
+}
+
+impl SourceType {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Multicast => "multicast",
+            Self::Unicast => "unicast",
+        }
+    }
+
+    /// Parse an API/storage value (`multicast` / `unicast`, plus Chinese labels).
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "multicast" | "mcast" | "组播" => Some(Self::Multicast),
+            "unicast" | "单播" => Some(Self::Unicast),
+            _ => None,
+        }
+    }
+
+    /// Legacy URL-based inference: native/HTTP-gateway multicast spellings are
+    /// multicast, everything else is unicast.
+    pub fn infer(url: &str) -> Self {
+        let t = url.trim();
+        let lower = t.to_ascii_lowercase();
+        if lower.starts_with("rtp://")
+            || lower.starts_with("udp://")
+            || lower.starts_with("igmp://")
+            || omni_core_network::parse_multicast_addr(t).is_some()
+        {
+            Self::Multicast
+        } else {
+            Self::Unicast
+        }
+    }
+
+    pub fn is_multicast(self) -> bool {
+        matches!(self, Self::Multicast)
+    }
+}
+
 /// Channel source (primary or backup)
 #[derive(Debug, Clone, Serialize)]
 pub struct ChannelSource {
@@ -30,6 +85,10 @@ pub struct ChannelSource {
     pub name: String,
     pub url: String,
     pub priority: u8,
+    /// Explicit source family (multicast vs unicast). Written on every new
+    /// import/edit; legacy rows without the key infer it from [`Self::url`].
+    #[serde(default)]
+    pub source_type: SourceType,
     /// Operator/domain label (`sources[].domain` in the DB). Empty = the single
     /// default domain — also what every pre-domain row means. It is part of the
     /// source identity, so the same address from two operators stays two
@@ -94,8 +153,9 @@ impl ChannelSource {
         Self {
             id,
             name,
-            url,
+            url: url.clone(),
             priority,
+            source_type: SourceType::infer(&url),
             domain: String::new(),
             role: String::new(),
             owner: String::new(),
@@ -116,6 +176,12 @@ impl ChannelSource {
     /// Attach the operator/domain label (see [`Self::domain`]).
     pub fn with_domain(mut self, domain: impl Into<String>) -> Self {
         self.domain = domain.into();
+        self
+    }
+
+    /// Attach the explicit source family (see [`SourceType`]).
+    pub fn with_source_type(mut self, source_type: SourceType) -> Self {
+        self.source_type = source_type;
         self
     }
 

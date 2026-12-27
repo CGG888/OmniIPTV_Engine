@@ -3,7 +3,8 @@
 //! Uses Arc<RwLock<>> for thread-safe concurrent access.
 
 use omni_core_logic::channel_manager::{
-    Channel, ChannelSource, FailoverConfig, FailoverOrchestrator, SourceHealth, WatchdogTunables,
+    Channel, ChannelSource, FailoverConfig, FailoverOrchestrator, SourceHealth, SourceType,
+    WatchdogTunables,
 };
 use omni_core_logic::epg_cfg::EpgRuntimeCfg;
 use omni_core_logic::epg_jobs::EpgRuntime;
@@ -624,13 +625,27 @@ fn parse_sources_from_json(json: &str) -> Vec<ChannelSource> {
                 .get("catchup_window_days")
                 .and_then(|x| x.as_u64())
                 .map(|d| d.min(u32::MAX as u64) as u32);
+            // Explicit source family (P1). Legacy rows omit it and fall back
+            // to the historical URL-shape inference.
+            let source_type = v
+                .get("source_type")
+                .and_then(|x| x.as_str())
+                .and_then(SourceType::parse)
+                .unwrap_or_else(|| SourceType::infer(url));
             // Attributes this engine does not interpret yet (round-trip safety).
+            // Numeric values from the quality probe (width/height/fps) are kept
+            // as text so the runtime view and PATCH writes do not drop them.
             let extra = v
                 .get("extra")
                 .and_then(|x| x.as_object())
                 .map(|o| {
                     o.iter()
-                        .filter_map(|(k, val)| val.as_str().map(|s| (k.clone(), s.to_string())))
+                        .filter_map(|(k, val)| match val {
+                            serde_json::Value::String(s) => Some((k.clone(), s.to_string())),
+                            serde_json::Value::Number(n) => Some((k.clone(), n.to_string())),
+                            serde_json::Value::Bool(b) => Some((k.clone(), b.to_string())),
+                            _ => None,
+                        })
                         .collect()
                 })
                 .unwrap_or_default();
@@ -640,6 +655,7 @@ fn parse_sources_from_json(json: &str) -> Vec<ChannelSource> {
                 name,
                 url: url.to_string(),
                 priority,
+                source_type,
                 domain,
                 role: v
                     .get("role")
@@ -743,6 +759,23 @@ mod tests {
         let legacy = parse_sources_from_json(r#"[{"id":1,"url":"http://10.0.0.5:8080/a"}]"#);
         assert_eq!(legacy[0].catchup_supported, None);
         assert_eq!(legacy[0].catchup_window_days, None);
+    }
+
+    #[test]
+    fn sources_read_explicit_source_type_and_keep_numeric_extra() {
+        let parsed = parse_sources_from_json(
+            r#"[{"id":1,"url":"http://gateway/udp/239.1.1.1:5140"},{"id":2,"url":"http://h/a.m3u8","source_type":"unicast"},{"id":3,"url":"http://h/b.m3u8","source_type":"multicast","extra":{"width":1920,"height":1080,"fps":50.0,"quality":"HD"}}]"#,
+        );
+        assert_eq!(parsed.len(), 3);
+        // Legacy row without the field still infers the gateway multicast shape.
+        assert_eq!(parsed[0].source_type, SourceType::Multicast);
+        assert_eq!(parsed[1].source_type, SourceType::Unicast);
+        // An explicit value wins over URL inference, and numeric extras survive.
+        assert_eq!(parsed[2].source_type, SourceType::Multicast);
+        assert_eq!(parsed[2].extra.get("width"), Some(&"1920".to_string()));
+        assert_eq!(parsed[2].extra.get("height"), Some(&"1080".to_string()));
+        assert_eq!(parsed[2].extra.get("fps"), Some(&"50.0".to_string()));
+        assert_eq!(parsed[2].extra.get("quality"), Some(&"HD".to_string()));
     }
 
     #[test]

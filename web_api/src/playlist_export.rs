@@ -43,12 +43,16 @@ use crate::state::{
     KEY_EXPORT_M3U_ENABLED, KEY_EXPORT_M3U_PLAY_ENABLED, KEY_EXPORT_TXT_ENABLED,
     KEY_EXPORT_TXT_PLAY_ENABLED,
 };
+use omni_core_logic::channel_manager::SourceType;
 
 /// One stored source resolved for playlist output: its URL plus the catch-up
 /// metadata the playlist declared for it.
 #[derive(Debug, Clone)]
 struct OutSource {
     url: String,
+    /// Explicit source family (P1); legacy JSON without the key infers it from
+    /// the URL in [`raw_sources`].
+    source_type: SourceType,
     /// `$`-suffix the export appends to the URL line (`组播-HD-50fps`,
     /// `单播-UHD-50fps`, …). Written by the IPTV-interface capture; absent on
     /// manually imported sources, which therefore keep a bare URL.
@@ -138,6 +142,11 @@ fn raw_sources(sources_json: &str) -> Vec<OutSource> {
             };
             seen.push(OutSource {
                 url: u.to_string(),
+                source_type: item
+                    .get("source_type")
+                    .and_then(|v| v.as_str())
+                    .and_then(SourceType::parse)
+                    .unwrap_or_else(|| SourceType::infer(u)),
                 // The capture stores the quality tag under `extra.tag` (it
                 // travels as a `tag=` EXTINF attribute through the importer);
                 // accept a flat `tag` too so hand-written sources keep working.
@@ -165,7 +174,23 @@ fn raw_sources(sources_json: &str) -> Vec<OutSource> {
                     .and_then(|e| e.as_object())
                     .map(|o| {
                         o.iter()
-                            .filter_map(|(k, v)| v.as_str().map(|s| (k.clone(), s.to_string())))
+                            .filter_map(|(k, v)| {
+                                // Probe/label fields are engine metadata, not
+                                // EXTINF attributes: never export them inline.
+                                if matches!(
+                                    k.as_str(),
+                                    "tag"
+                                        | "quality"
+                                        | "portal_tag"
+                                        | "width"
+                                        | "height"
+                                        | "codec"
+                                        | "fps"
+                                ) {
+                                    return None;
+                                }
+                                v.as_str().map(|s| (k.clone(), s.to_string()))
+                            })
                             .collect()
                     })
                     .unwrap_or_default(),
@@ -747,6 +772,9 @@ pub fn source_exports_catchup(
     cfg: &CatchupCfg<'_>,
 ) -> bool {
     engine_proxies_source(url)
+        && !is_multicast_live_url(url)
+        // P1: catch-up only ever hangs off unicast sources.
+        && is_unicast_url(url)
         // P1-4: an explicit `catchup_supported = false` (portal TimeShift="0")
         // suppresses catch-up even if a stale template or the fallback exists.
         && supported != Some(false)
@@ -754,6 +782,19 @@ pub fn source_exports_catchup(
             .map(|s| !s.trim().is_empty())
             .unwrap_or(false)
             || cfg.fallback)
+}
+
+/// Same rule as [`source_exports_catchup`] but honouring the explicit
+/// `sources[].source_type` (a source marked multicast never advertises replay).
+pub fn source_exports_catchup_typed(
+    url: &str,
+    source_type: SourceType,
+    catchup_source: Option<&str>,
+    supported: Option<bool>,
+    cfg: &CatchupCfg<'_>,
+) -> bool {
+    source_type == SourceType::Unicast
+        && source_exports_catchup(url, catchup_source, supported, cfg)
 }
 
 /// Catch-up metadata to export for one source: `(mode, engine template, days)`.
@@ -773,7 +814,11 @@ pub fn catchup_out_cfg(
     base: &str,
     cfg: &CatchupCfg<'_>,
 ) -> Option<(String, String, Option<u32>)> {
-    if !engine_proxies_source(&src.url) || src.catchup_supported == Some(false) {
+    if src.source_type != SourceType::Unicast
+        || !engine_proxies_source(&src.url)
+        || is_multicast_live_url(&src.url)
+        || src.catchup_supported == Some(false)
+    {
         return None;
     }
     let stored = src
@@ -848,19 +893,23 @@ fn append_catchup_segment(live_url: &str, segment: &str) -> String {
     format!("{}{}{}", live_url, sep, rest)
 }
 
-/// The channel-level catch-up projection: the tuple chosen from the channel's
-/// best replay-capable unicast source, plus what is needed to resolve it for
-/// entries that cannot carry an appended parameter segment.
+/// The channel-level catch-up projection: one replay-capable unicast source,
+/// plus what is needed to resolve its template for entries that cannot carry
+/// an appended parameter segment.
 ///
 /// A parameter-only template (`?playseek=…`) has `append` semantics: the player
 /// appends it to **the entry's own live URL**. That is only valid while that
-/// entry is unicast. Written onto a multicast entry (`/rtp/<ip>:<port>`), the
-/// appended window lands on the multicast front server, which has no past
-/// window at all and used to drop the query and silently play live. For those
-/// entries the replay request is resolved to an absolute template pointing at
-/// the channel's replay-capable unicast archive URL instead.
+/// entry is the very same unicast source. Written onto a multicast entry
+/// (`/rtp/<ip>:<port>`), the appended window lands on the multicast front
+/// server, which has no past window at all and used to drop the query and
+/// silently play live; written onto a different unicast entry it would point
+/// the archive request at the wrong source. For those entries the replay
+/// request is resolved to an absolute template pointing at the selected
+/// replay-capable unicast archive URL instead.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ChannelReplay {
+    /// Raw source URL this replay was selected from (match an M3U entry).
+    source_url: String,
     /// Engine-mapped live URL of the replay-capable unicast source (no `$tag`).
     unicast_url: String,
     /// Mode word for the unicast entry (`append` when parameter-only).
@@ -888,13 +937,15 @@ impl ChannelReplay {
     }
 
     /// Catch-up trio for one M3U entry. A parameter-only template is kept as
-    /// `append` only when this entry's own live URL is proxied by the engine
-    /// ([`engine_proxies_source`]: `http://` / `rtsp://`). A multicast entry —
-    /// or an `https://` entry the engine cannot rewrite — gets the absolute
-    /// archive URL instead, so the replay request reaches `/http/*` or
-    /// `/rtsp/*` (`seek.rs`), never `/rtp/*` and never the operator directly.
+    /// `append` only when this entry is the same proxied unicast source the
+    /// template came from. A multicast entry, a different unicast source, or
+    /// an `https://` entry the engine cannot rewrite gets the absolute archive
+    /// URL instead, so the replay request reaches `/http/*` or `/rtsp/*`
+    /// (`seek.rs`), never `/rtp/*`, the wrong source, or the operator directly.
     pub fn for_entry(&self, entry_url: &str) -> (String, String, Option<u32>) {
-        if is_parameter_only(&self.template) && !engine_proxies_source(entry_url) {
+        if is_parameter_only(&self.template)
+            && (!engine_proxies_source(entry_url) || entry_url.trim() != self.source_url.as_str())
+        {
             self.absolute()
         } else {
             self.plain()
@@ -903,10 +954,12 @@ impl ChannelReplay {
 
     /// Catch-up trio for the channel-level JSON export, where one tuple applies
     /// to every URL in `sources[]`: a parameter-only template is only safe when
-    /// every listed source is proxied by the engine.
+    /// every listed source is the same proxied unicast source.
     fn for_channel(&self, sources: &[OutSource]) -> (String, String, Option<u32>) {
         if is_parameter_only(&self.template)
-            && sources.iter().any(|s| !engine_proxies_source(&s.url))
+            && sources
+                .iter()
+                .any(|s| !engine_proxies_source(&s.url) || s.url.trim() != self.source_url.as_str())
         {
             self.absolute()
         } else {
@@ -915,45 +968,83 @@ impl ChannelReplay {
     }
 }
 
+/// All replay-capable unicast sources of a channel, each with its quality tier
+/// and replay projection, in stored source order. The single source of truth
+/// for both the legacy and keyed catch-up selection.
+fn replay_candidates(c: &OutChannel, base: &str, cfg: &CatchupCfg<'_>) -> Vec<(u8, ChannelReplay)> {
+    let mut out = Vec::new();
+    for src in &c.sources {
+        if src.source_type != SourceType::Unicast
+            || !engine_proxies_source(&src.url)
+            || is_multicast_live_url(&src.url)
+        {
+            continue;
+        }
+        if let Some((mode, template, days)) = catchup_out_cfg(src, base, cfg) {
+            out.push((
+                source_quality_rank(src),
+                ChannelReplay {
+                    source_url: src.url.trim().to_string(),
+                    unicast_url: engine_url(&src.url, base),
+                    mode,
+                    template,
+                    days,
+                },
+            ));
+        }
+    }
+    out
+}
+
+/// Pick a replay candidate for a target quality tier:
+/// same quality > highest quality > any replay-capable unicast.
+/// `target_rank == 0` (unknown) skips the same-quality step and picks highest
+/// (ties keep stored source order).
+fn pick_ranked<T: Clone>(cands: &[(u8, T)], target_rank: u8) -> Option<T> {
+    if cands.is_empty() {
+        return None;
+    }
+    if target_rank > 0 {
+        if let Some((_, v)) = cands.iter().find(|(rank, _)| *rank == target_rank) {
+            return Some(v.clone());
+        }
+    }
+    let max_rank = cands.iter().map(|(rank, _)| *rank).max().unwrap_or(0);
+    cands
+        .iter()
+        .find(|(rank, _)| *rank == max_rank)
+        .map(|(_, v)| v.clone())
+}
+
 /// Catch-up metadata to export for **every entry of one channel**: the channel's
-/// best unicast source supplies the replay URL.
+/// best replay-capable unicast source (highest quality; ties keep stored order)
+/// supplies the replay URL. This is the channel-level projection used by JSON
+/// export and by callers that do not have an entry to match against.
 ///
-/// "Best" = highest quality tier ([`source_quality_rank`]); ties keep the stored
-/// source order, i.e. the operator priority the list was imported with. Players
-/// read `catchup*` per EXTINF entry and keep the first entry of a channel, so a
-/// multicast-first list (our ordering) would otherwise lose replay entirely:
-/// every entry of a channel gets the channel-level trio, so replay survives
-/// whichever entry the player picks. The multicast stream itself cannot be
-/// time-shifted — only the replay request resolves to the unicast archive URL
-/// (see [`ChannelReplay::for_entry`] for why a multicast entry must not receive
-/// an `append` template).
+/// Players read `catchup*` per EXTINF entry and keep the first entry of a
+/// channel, so a multicast-first list (our ordering) would otherwise lose
+/// replay entirely: every entry of a channel gets a catch-up trio, so replay
+/// survives whichever entry the player picks. The multicast stream itself
+/// cannot be time-shifted — only the replay request resolves to the unicast
+/// archive URL.
 ///
 /// SrcBox is one such client: its parser creates one channel per EXTINF and
 /// stores `catchup-source` on that channel; `ArchiveUrlBuilder.ResolveArchiveUrl`
 /// opens an absolute template directly, independently of the live entry's URL,
 /// and only falls back to appending when the template is parameter-only.
 pub fn channel_catchup(c: &OutChannel, base: &str, cfg: &CatchupCfg<'_>) -> Option<ChannelReplay> {
-    let mut best: Option<(u8, ChannelReplay)> = None;
-    for src in &c.sources {
-        if !engine_proxies_source(&src.url) || is_multicast_live_url(&src.url) {
-            continue;
-        }
-        if let Some((mode, template, days)) = catchup_out_cfg(src, base, cfg) {
-            let rank = source_quality_rank(src);
-            if best.as_ref().map(|(r, _)| rank > *r).unwrap_or(true) {
-                best = Some((
-                    rank,
-                    ChannelReplay {
-                        unicast_url: engine_url(&src.url, base),
-                        mode,
-                        template,
-                        days,
-                    },
-                ));
-            }
-        }
-    }
-    best.map(|(_, out)| out)
+    pick_ranked(&replay_candidates(c, base, cfg), 0)
+}
+
+/// Per-entry catch-up selection (P3): match the entry's own quality tier first;
+/// fall back to the highest-quality replay-capable unicast source, then to any.
+pub fn entry_channel_catchup(
+    c: &OutChannel,
+    entry: &OutSource,
+    base: &str,
+    cfg: &CatchupCfg<'_>,
+) -> Option<ChannelReplay> {
+    pick_ranked(&replay_candidates(c, base, cfg), source_quality_rank(entry))
 }
 
 /// One full M3U entry. Replay attributes are channel-level metadata chosen once
@@ -1066,20 +1157,21 @@ fn keyed_url_for_source(
 
 /// Channel-level catch-up tuple for the keyed export.
 ///
-/// Same selection rules as the legacy [`channel_catchup`] (best proxied unicast
-/// source, quality-first, `catchup_supported=false` suppresses, fallback may
-/// synthesize), but the template is a short absolute `/play` URL carrying only
-/// the dynamic seek params; operator credentials/query stay server-side.
-fn keyed_channel_catchup(
+/// Same selection rules as the legacy [`channel_catchup`] (replay-capable
+/// proxied unicast sources only, `catchup_supported=false` suppresses, fallback
+/// may synthesize), but the template is a short absolute `/play` URL carrying
+/// only the dynamic seek params; operator credentials/query stay server-side.
+fn keyed_replay_candidates(
     c: &OutChannel,
     base: &str,
     snapshot: &CatalogSnapshot,
     channel_key: &str,
     cfg: &CatchupCfg<'_>,
-) -> Option<(String, String, Option<u32>)> {
-    let mut best: Option<(u8, (String, String, Option<u32>))> = None;
+) -> Vec<(u8, (String, String, Option<u32>))> {
+    let mut out = Vec::new();
     for src in &c.sources {
-        if !engine_proxies_source(&src.url)
+        if src.source_type != SourceType::Unicast
+            || !engine_proxies_source(&src.url)
             || src.catchup_supported == Some(false)
             || is_multicast_live_url(&src.url)
         {
@@ -1119,12 +1211,37 @@ fn keyed_channel_catchup(
             base,
             &format!("/play/{}/{}?{}", channel_key, rec.source_key, dynamic),
         );
-        let rank = source_quality_rank(src);
-        if best.as_ref().map(|(r, _)| rank > *r).unwrap_or(true) {
-            best = Some((rank, ("default".to_string(), template, src.catchup_days)));
-        }
+        out.push((
+            source_quality_rank(src),
+            ("default".to_string(), template, src.catchup_days),
+        ));
     }
-    best.map(|(_, tuple)| tuple)
+    out
+}
+
+/// Highest-quality keyed replay candidate (channel-level JSON export and tests).
+fn keyed_channel_catchup(
+    c: &OutChannel,
+    base: &str,
+    snapshot: &CatalogSnapshot,
+    channel_key: &str,
+    cfg: &CatchupCfg<'_>,
+) -> Option<(String, String, Option<u32>)> {
+    let cands = keyed_replay_candidates(c, base, snapshot, channel_key, cfg);
+    pick_ranked(&cands, 0)
+}
+
+/// Per-entry keyed replay candidate (P3): same quality > highest > any unicast.
+fn keyed_channel_catchup_for(
+    c: &OutChannel,
+    target: &OutSource,
+    base: &str,
+    snapshot: &CatalogSnapshot,
+    channel_key: &str,
+    cfg: &CatchupCfg<'_>,
+) -> Option<(String, String, Option<u32>)> {
+    let cands = keyed_replay_candidates(c, base, snapshot, channel_key, cfg);
+    pick_ranked(&cands, source_quality_rank(target))
 }
 
 /// Order the channel's exported sources quality-first for the keyed style.
@@ -1281,12 +1398,14 @@ async fn build_m3u(
                     })
                     .collect();
                 let single = emitted.len() == 1;
-                let replay = keyed_channel_catchup(c, &base, &snapshot, &ch_key, &catchup_cfg);
                 for (pos, (_, src, rec)) in emitted.iter().enumerate() {
                     let Some(r) = rec else { continue };
                     let Some(url) = keyed_url_for_source(&base, &ch_key, r, single) else {
                         continue;
                     };
+                    // Per-entry quality match: same quality > highest > any.
+                    let replay =
+                        keyed_channel_catchup_for(c, src, &base, &snapshot, &ch_key, &catchup_cfg);
                     let (catchup, catchup_source, catchup_days) = match &replay {
                         Some((mode, template, days)) => {
                             (Some(mode.clone()), Some(template.clone()), *days)
@@ -1311,9 +1430,9 @@ async fn build_m3u(
             }
         }
         // Legacy (and fallback for a channel missing from the catalog): the
-        // pre-existing behaviour, byte-identical.
-        let channel_replay = channel_catchup(c, &base, &catchup_cfg);
+        // pre-existing behaviour, with per-entry quality matching.
         for (i, src) in c.sources.iter().enumerate() {
+            let channel_replay = entry_channel_catchup(c, src, &base, &catchup_cfg);
             let entry = m3u_entry_for_source(c, src, i, indexed, &base, channel_replay.as_ref());
             out.push_str(&entry.to_extinf());
             out.push('\n');
@@ -1521,16 +1640,23 @@ pub async fn export_json(
                 );
                 m.insert("key".into(), Value::String(ch_key.clone()));
                 m.insert("sources_detail".into(), Value::Array(details));
-                if let Some((mode, template, days)) =
-                    keyed_channel_catchup(c, &base, &snapshot, &ch_key, &catchup_cfg)
-                {
-                    m.insert("catchup".into(), Value::String(mode));
-                    m.insert("catchup_source".into(), Value::String(template));
-                    if let Some(d) = days {
-                        m.insert(
-                            "catchup_days".into(),
-                            Value::Number(serde_json::Number::from(d)),
-                        );
+                if let Some(target) = emitted.first().map(|(src, _)| *src) {
+                    if let Some((mode, template, days)) = keyed_channel_catchup_for(
+                        c,
+                        target,
+                        &base,
+                        &snapshot,
+                        &ch_key,
+                        &catchup_cfg,
+                    ) {
+                        m.insert("catchup".into(), Value::String(mode));
+                        m.insert("catchup_source".into(), Value::String(template));
+                        if let Some(d) = days {
+                            m.insert(
+                                "catchup_days".into(),
+                                Value::Number(serde_json::Number::from(d)),
+                            );
+                        }
                     }
                 }
                 if let Some(l) = &c.logo {
@@ -1560,19 +1686,21 @@ pub async fn export_json(
             "sources".into(),
             Value::Array(mapped.into_iter().map(Value::String).collect()),
         );
-        // Catch-up of the channel's best unicast source, under the same rule as
-        // the M3U export: one tuple covers every URL in `sources[]`, so a
-        // parameter-only template is resolved to an absolute archive URL when
-        // any listed source is multicast (see `ChannelReplay::for_channel`).
-        if let Some(replay) = channel_catchup(c, &base, &catchup_cfg) {
-            let (mode, template, days) = replay.for_channel(&c.sources);
-            m.insert("catchup".into(), Value::String(mode));
-            m.insert("catchup_source".into(), Value::String(template));
-            if let Some(d) = days {
-                m.insert(
-                    "catchup_days".into(),
-                    Value::Number(serde_json::Number::from(d)),
-                );
+        // Catch-up of the channel's primary entry source under the same
+        // quality-matching rule as the M3U export: one tuple covers every URL
+        // in `sources[]`, so a parameter-only template is resolved to an
+        // absolute archive URL unless every source is that same unicast source.
+        if let Some(target) = c.sources.first() {
+            if let Some(replay) = entry_channel_catchup(c, target, &base, &catchup_cfg) {
+                let (mode, template, days) = replay.for_channel(&c.sources);
+                m.insert("catchup".into(), Value::String(mode));
+                m.insert("catchup_source".into(), Value::String(template));
+                if let Some(d) = days {
+                    m.insert(
+                        "catchup_days".into(),
+                        Value::Number(serde_json::Number::from(d)),
+                    );
+                }
             }
         }
         if let Some(l) = &c.logo {
@@ -1633,10 +1761,10 @@ pub async fn export_txt(
 mod tests {
     use super::{
         catchup_out, catchup_out_cfg, cctv_key, channel_catchup, engine_catchup_url,
-        engine_proxies_source, engine_url, epg_hint_url, group_rank, is_multicast_live_url,
-        is_unicast_url, legacy_export_permitted, m3u_entry_for_source, playlist_sources,
-        raw_sources, sort_channels, source_exports_catchup, synth_catchup_segment, url_with_tag,
-        CatchupCfg, OutChannel, OutSource,
+        engine_proxies_source, engine_url, entry_channel_catchup, epg_hint_url, group_rank,
+        is_multicast_live_url, is_unicast_url, legacy_export_permitted, m3u_entry_for_source,
+        playlist_sources, raw_sources, sort_channels, source_exports_catchup,
+        synth_catchup_segment, url_with_tag, CatchupCfg, OutChannel, OutSource, SourceType,
     };
 
     use std::collections::BTreeMap;
@@ -1653,6 +1781,7 @@ mod tests {
             sources: vec![OutSource {
                 extra: Default::default(),
                 url: "rtp://239.1.1.1:1234".to_string(),
+                source_type: SourceType::Multicast,
                 tag: None,
                 catchup: None,
                 catchup_source: None,
@@ -1853,6 +1982,7 @@ mod tests {
         let src = OutSource {
             extra: Default::default(),
             url: "http://10.0.0.5:8080/ch".into(),
+            source_type: SourceType::Unicast,
             tag: None,
             catchup: Some("default".into()),
             catchup_source: Some("?playseek=${(b)yyyyMMddHHmmss}-${(e)yyyyMMddHHmmss}".into()),
@@ -1892,6 +2022,7 @@ mod tests {
         let multicast = OutSource {
             extra: Default::default(),
             url: "rtp://239.76.253.150:9000".into(),
+            source_type: SourceType::Multicast,
             tag: None,
             catchup: None,
             catchup_source: None,
@@ -1905,6 +2036,7 @@ mod tests {
         let unicast = OutSource {
             extra: Default::default(),
             url: "http://10.0.0.5:8080/ch".into(),
+            source_type: SourceType::Unicast,
             tag: None,
             catchup: None,
             catchup_source: None,
@@ -1995,6 +2127,7 @@ mod tests {
         let mut denied = OutSource {
             extra: Default::default(),
             url: "http://10.0.0.5:8080/live.smil".into(),
+            source_type: SourceType::Unicast,
             tag: None,
             catchup: Some("default".into()),
             catchup_source: Some("?playseek=${(b)YmdHMS}-${(e)YmdHMS}".into()),
@@ -2051,6 +2184,7 @@ mod tests {
         let https = OutSource {
             extra: Default::default(),
             url: "https://cdn.example/live.m3u8".into(),
+            source_type: SourceType::Unicast,
             tag: None,
             catchup: Some("default".into()),
             catchup_source: Some(
@@ -2091,6 +2225,7 @@ mod tests {
             OutSource {
                 extra: Default::default(),
                 url: "http://10.0.0.5:8080/live.smil".into(),
+                source_type: SourceType::Unicast,
                 tag: Some("单播-HD-50fps".into()),
                 catchup: Some("default".into()),
                 catchup_source: Some("?playseek=${(b)YmdHMS}-${(e)YmdHMS}".into()),
@@ -2125,6 +2260,7 @@ mod tests {
         let unicast = OutSource {
             extra: Default::default(),
             url: "http://10.0.0.5:8080/ch".into(),
+            source_type: SourceType::Unicast,
             tag: None,
             catchup: Some("default".into()),
             catchup_source: Some("http://10.0.0.5:8080/ch?playseek=${(b)YmdHMS}".into()),
@@ -2140,7 +2276,7 @@ mod tests {
 
         // The same metadata on a multicast source produces no tags at all.
         let multicast = OutSource {
-            extra: Default::default(),
+            source_type: SourceType::Multicast,
             url: "rtp://239.76.253.150:9000".into(),
             ..unicast
         };
@@ -2152,6 +2288,7 @@ mod tests {
         let no_template = OutSource {
             extra: Default::default(),
             url: "http://10.0.0.5:8080/ch".into(),
+            source_type: SourceType::Unicast,
             tag: None,
             catchup: None,
             catchup_source: None,
@@ -2219,6 +2356,7 @@ mod tests {
         OutSource {
             extra: Default::default(),
             url: url.to_string(),
+            source_type: SourceType::infer(url),
             tag: Some(tag.to_string()),
             catchup: Some("default".to_string()),
             catchup_source: template.map(str::to_string),
@@ -2264,6 +2402,82 @@ mod tests {
             channel_with(vec![tagged("rtp://239.1.1.2:1234", "组播-HD-50fps", None)]);
         live_only.sources[0].catchup = None;
         assert!(channel_catchup(&live_only, BASE, &CatchupCfg::off()).is_none());
+    }
+
+    /// P3: every entry picks a replay unicast source of its own quality first;
+    /// only when none carries that quality does the highest-quality source win,
+    /// and unknown-quality targets also fall back to the highest.
+    #[test]
+    fn entries_prefer_same_quality_replay_then_highest() {
+        let m_uhd = tagged("rtp://239.1.1.1:1234", "组播-UHD-50fps", None);
+        let m_hd = tagged("rtp://239.1.1.2:1234", "组播-HD-50fps", None);
+        let m_sd = tagged("rtp://239.1.1.3:1234", "组播-SD-25fps", None);
+        let m_unknown = tagged("rtp://239.1.1.4:1234", "组播", None);
+        let u_hd = tagged(
+            "rtsp://h/hd.smil",
+            "单播-HD-50fps",
+            Some("rtsp://h/hd.smil?playseek=${(b)YmdHMS}"),
+        );
+        let u_sd = tagged(
+            "rtsp://h/sd.smil",
+            "单播-SD-25fps",
+            Some("rtsp://h/sd.smil?playseek=${(b)YmdHMS}"),
+        );
+        let u_uhd = tagged(
+            "rtsp://h/uhd.smil",
+            "单播-UHD-50fps",
+            Some("rtsp://h/uhd.smil?playseek=${(b)YmdHMS}"),
+        );
+        let c = channel_with(vec![m_uhd, m_hd, m_sd, m_unknown, u_hd, u_sd, u_uhd]);
+        let cfg = CatchupCfg::off();
+        let expected = [
+            "uhd.smil", // UHD entry -> UHD archive
+            "hd.smil",  // HD entry -> HD archive, even though UHD exists
+            "sd.smil",  // SD entry -> SD archive
+            "uhd.smil", // unknown quality -> highest archive
+            "hd.smil", "sd.smil", "uhd.smil",
+        ];
+        for (i, want) in expected.iter().enumerate() {
+            let replay = entry_channel_catchup(&c, &c.sources[i], BASE, &cfg)
+                .unwrap_or_else(|| panic!("entry {i} has replay"));
+            let entry = m3u_entry_for_source(&c, &c.sources[i], i, false, BASE, Some(&replay));
+            assert!(
+                entry.catchup_source.as_deref().unwrap_or("").contains(want),
+                "entry {i}: expected {want}, got {:?}",
+                entry.catchup_source
+            );
+        }
+
+        // No SD archive: an SD entry falls back to the highest quality (UHD),
+        // never to nothing.
+        let c = channel_with(vec![
+            tagged("rtp://239.1.1.5:1234", "组播-SD-25fps", None),
+            tagged(
+                "rtsp://h/uhd.smil",
+                "单播-UHD-50fps",
+                Some("rtsp://h/uhd.smil?playseek=${(b)YmdHMS}"),
+            ),
+        ]);
+        let c2 = channel_with(vec![c.sources[0].clone(), c.sources[1].clone()]);
+        let replay =
+            entry_channel_catchup(&c2, &c2.sources[0], BASE, &cfg).expect("fallback picks highest");
+        assert!(replay.template.contains("uhd.smil"), "{}", replay.template);
+    }
+
+    /// An explicit `source_type=multicast` suppresses catch-up even when the
+    /// URL looks like a plain HTTP address and carries a template.
+    #[test]
+    fn explicit_multicast_source_never_advertises_catchup() {
+        let mut disguised = tagged(
+            "http://gw.example/live/10.0.0.1:8080/index.m3u8",
+            "组播-HD-50fps",
+            Some("http://gw.example/live/10.0.0.1:8080/index.m3u8?playseek=${(b)YmdHMS}"),
+        );
+        disguised.source_type = SourceType::Multicast;
+        assert!(catchup_out_cfg(&disguised, BASE, &CatchupCfg::off()).is_none());
+        let c = channel_with(vec![disguised]);
+        assert!(channel_catchup(&c, BASE, &CatchupCfg::off()).is_none());
+        assert!(entry_channel_catchup(&c, &c.sources[0], BASE, &CatchupCfg::off()).is_none());
     }
 
     /// The replay URL comes from the best-quality unicast source, not merely the
@@ -2397,6 +2611,7 @@ mod tests {
         let mut uni = OutSource {
             extra: Default::default(),
             url: "http://10.0.0.5:8080/live.smil".to_string(),
+            source_type: SourceType::Unicast,
             tag: Some("单播-HD-50fps".to_string()),
             catchup: Some("default".to_string()),
             catchup_source: Some(
@@ -2996,6 +3211,7 @@ mod tests {
 
         let mut mcast = OutSource {
             url: mcast_url.into(),
+            source_type: SourceType::Multicast,
             tag: None,
             catchup: Some("default".into()),
             catchup_source: Some(tpl.into()),
@@ -3009,6 +3225,7 @@ mod tests {
         mcast.catchup_source = Some(tpl.into());
         let uni = OutSource {
             url: uni_url.into(),
+            source_type: SourceType::Unicast,
             tag: None,
             catchup: Some("default".into()),
             catchup_source: Some(tpl.into()),

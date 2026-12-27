@@ -371,6 +371,69 @@ mod tests {
         drop(state);
         let _ = std::fs::remove_file(path);
     }
+
+    #[tokio::test]
+    async fn patch_channel_meta_splits_source_types_and_edits_quality_label() {
+        let (state, path) = test_state().await;
+        let app = create_router(state.clone());
+        let mcast = "rtp://239.1.1.1:5140";
+        let uni = "http://10.0.0.5:8080/live.smil";
+
+        let (status, body) = patch_json(
+            &app,
+            "/api/channels/67/meta",
+            json!({
+                "sources": [
+                    { "url": mcast, "source_type": "multicast" },
+                    { "url": uni, "source_type": "unicast" }
+                ],
+                "labels": [{ "url": uni, "tag": "单播-HD" }]
+            }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "body: {body}");
+        let stored: String =
+            sqlx::query_scalar("SELECT sources FROM logical_channels WHERE number = 67")
+                .fetch_one(&state.db)
+                .await
+                .unwrap();
+        let sources: Vec<Value> = serde_json::from_str(&stored).unwrap();
+        assert_eq!(sources.len(), 2);
+        assert_eq!(sources[0]["source_type"], json!("multicast"));
+        assert_eq!(sources[1]["source_type"], json!("unicast"));
+        assert_eq!(sources[1]["extra"]["tag"], json!("单播-HD"));
+        assert_eq!(sources[1]["extra"]["quality"], json!("HD"));
+
+        // Clearing the tail removes tag + quality so the source is a probe
+        // candidate again; the explicit source type survives the rewrite.
+        let (status, body) = patch_json(
+            &app,
+            "/api/channels/67/meta",
+            json!({
+                "sources": [
+                    { "url": mcast, "source_type": "multicast" },
+                    { "url": uni, "source_type": "unicast" }
+                ],
+                "labels": [{ "url": uni, "tag": "" }]
+            }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "body: {body}");
+        let stored: String =
+            sqlx::query_scalar("SELECT sources FROM logical_channels WHERE number = 67")
+                .fetch_one(&state.db)
+                .await
+                .unwrap();
+        let sources: Vec<Value> = serde_json::from_str(&stored).unwrap();
+        assert!(sources[1]["extra"].get("tag").is_none(), "{stored}");
+        assert!(sources[1]["extra"].get("quality").is_none(), "{stored}");
+        assert_eq!(sources[1]["source_type"], json!("unicast"));
+
+        drop(app);
+        drop(state);
+        let _ = std::fs::remove_file(path);
+    }
+
     async fn get_status(app: &Router, uri: &str) -> StatusCode {
         let request = Request::builder()
             .method(Method::GET)

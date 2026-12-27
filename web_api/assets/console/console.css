@@ -182,11 +182,11 @@ tr.src-fail td { background: var(--danger-bg); }
 /* Per-source catch-up marker (.on = this source declares a replay template).
    Amber matches the 回看 badge on the status page, so the colour means one thing
    across both pages. */
-.ck-src { margin-left: 6px; border: none; border-radius: var(--r-sm); padding: 2px 8px;
+.ck-src, .q-src { margin-left: 6px; border: none; border-radius: var(--r-sm); padding: 2px 8px;
   font-size: 11px; cursor: pointer; vertical-align: middle; box-shadow: var(--up-xs);
   background: var(--bg); color: var(--ink-2); }
-.ck-src:hover { box-shadow: none; }
-.ck-src:active { box-shadow: var(--in-xs); }
+.ck-src:hover, .q-src:hover { box-shadow: none; }
+.ck-src:active, .q-src:active { box-shadow: var(--in-xs); }
 .ck-src.on { background: var(--warn-bg); color: var(--warn); }
 
 /* ---------- pane head: every data page opens the same way ----------
@@ -244,7 +244,7 @@ tr.src-fail td { background: var(--danger-bg); }
 #chBody .badge { font-size: 11px; padding: 1px 7px; }
 #chBody .src-url { font-size: 11px; }
 #chBody td.src-col { min-width: 0; max-width: none; }
-#chBody .ck-src, #chBody .rm-src { margin-left: 4px; padding: 1px 7px; }
+#chBody .ck-src, #chBody .q-src, #chBody .rm-src { margin-left: 4px; padding: 1px 7px; }
 #chBody .counters { padding: 6px 14px 8px; font-size: 11.5px; }
 /* The "展开全部 N 个源" row is a control for the table, not another record. */
 #chBody table tr:last-child td { color: var(--ink-3); padding-top: 4px; padding-bottom: 6px; }
@@ -329,7 +329,7 @@ tr.src-fail td { background: var(--danger-bg); }
 #chBody table { table-layout: fixed; }
 #chBody .src-url, #chBody .src-col .mono { display: inline-block; max-width: 100%;
   overflow: hidden; text-overflow: ellipsis; white-space: nowrap; vertical-align: middle; }
-#chBody .ck-src, #chBody .rm-src { vertical-align: middle; }
+#chBody .ck-src, #chBody .q-src, #chBody .rm-src { vertical-align: middle; }
 /* Reserve room for the two row actions so a long URL cannot push them onto a
    second line at narrow widths. */
 #chBody td.src-col { white-space: nowrap; }
@@ -628,6 +628,30 @@ tr.src-fail td { background: var(--danger-bg); }
   background: var(--bg-sunken);
 }
 .chan-src-wrap[hidden] { display: none; }
+.chan-src-group + .chan-src-group { margin-top: 10px; }
+.chan-src-kind {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 2px 2px 6px;
+  color: var(--ink-2);
+  font-size: 11.5px;
+  font-weight: 600;
+  line-height: 1.5;
+}
+.chan-src-kind .src-count {
+  padding: 1px 7px;
+  font-size: 11px;
+}
+.chan-src-empty {
+  padding: 9px 12px;
+  border-radius: var(--r-sm);
+  background: var(--bg);
+  color: var(--ink-3);
+  font-size: 11.5px;
+  line-height: 1.5;
+  box-shadow: var(--up-xs);
+}
 .chan-src-table {
   width: 100%;
   table-layout: fixed;
@@ -684,10 +708,21 @@ tr.src-fail td { background: var(--danger-bg); }
   vertical-align: middle;
 }
 #chBody .chan-src-table .ck-src,
+#chBody .chan-src-table .q-src,
 #chBody .chan-src-table .rm-src {
   margin-left: 4px;
   padding: 2px 8px;
   font-size: 11px;
+  line-height: 1.5;
+  vertical-align: middle;
+}
+.q-src { color: var(--ink-2); }
+.q-src.on { background: var(--info-bg); color: var(--info); }
+.q-detail {
+  display: inline-block;
+  margin-left: 4px;
+  color: var(--ink-3);
+  font-size: 10.5px;
   line-height: 1.5;
   vertical-align: middle;
 }
@@ -839,6 +874,10 @@ tr.src-fail td { background: var(--danger-bg); }
   font-family: var(--mono);
   font-size: 11.5px;
   line-height: 1.65;
+}
+.meta-sources-half {
+  min-height: 104px;
+  height: 104px;
 }
 .meta-hint {
   margin: 0;

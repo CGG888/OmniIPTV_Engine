@@ -20,7 +20,9 @@ use std::{
 };
 use tokio::io::AsyncReadExt;
 
-use omni_core_logic::channel_manager::{FailoverConfig, SourceHealth, WatchdogTunables};
+use omni_core_logic::channel_manager::{
+    FailoverConfig, SourceHealth, SourceType, WatchdogTunables,
+};
 use omni_core_logic::settings::Settings;
 use omni_core_network::{
     parse_multicast_addr, prefer_source, prefer_source_in, same_source, same_source_in, Admission,
@@ -525,8 +527,9 @@ pub(crate) async fn build_diag(state: &Arc<AppState>) -> Value {
                 // by the playlist, or synthesized when `[timeshift]
                 // catchup_fallback` is on. Multicast-only channels never light up.
                 "catchup": c.sources.iter().any(|s| {
-                    crate::playlist_export::source_exports_catchup(
+                    crate::playlist_export::source_exports_catchup_typed(
                         &s.url,
+                        s.source_type,
                         s.catchup_source.as_deref(),
                         s.catchup_supported,
                         &catchup_cfg,
@@ -554,6 +557,8 @@ pub(crate) async fn build_diag(state: &Arc<AppState>) -> Value {
                             "source_key": source_key,
                             "url": s.url.clone(),
                             "priority": s.priority,
+                            "source_type": s.source_type.as_str(),
+                            "extra": s.extra.clone(),
                             "domain": s.domain.clone(),
                             // Catch-up metadata of this source (absent = null),
                             // so the source editor can show and edit it.
@@ -4179,7 +4184,13 @@ fn source_json(
     meta: Option<&SourceMeta>,
     scope: Option<&ImportScope>,
 ) -> Value {
-    let mut obj = json!({ "id": id, "name": name, "url": url, "priority": priority });
+    let mut obj = json!({
+        "id": id,
+        "name": name,
+        "url": url,
+        "priority": priority,
+        "source_type": SourceType::infer(url).as_str(),
+    });
     let d = domain.trim().to_ascii_lowercase();
     if !d.is_empty() {
         obj["domain"] = json!(d);
@@ -4200,6 +4211,27 @@ fn source_json(
         m.write_into(&mut obj);
     }
     obj
+}
+
+/// Storage form of one `extra` value. The quality probe writes numeric
+/// width/height/fps; the runtime map is string-typed, so restore the numeric
+/// JSON shape on write-back instead of degrading them to quoted numbers.
+fn extra_value_for_storage(key: &str, value: &str) -> Value {
+    match key {
+        "width" | "height" => value
+            .trim()
+            .parse::<u64>()
+            .map(Value::from)
+            .unwrap_or_else(|_| Value::String(value.to_string())),
+        "fps" => value
+            .trim()
+            .parse::<f64>()
+            .ok()
+            .and_then(serde_json::Number::from_f64)
+            .map(Value::Number)
+            .unwrap_or_else(|| Value::String(value.to_string())),
+        _ => Value::String(value.to_string()),
+    }
 }
 
 /// Catch-up (回看) + unknown-attribute metadata of one source, carried from the
@@ -4266,7 +4298,12 @@ impl SourceMeta {
                 .and_then(|x| x.as_object())
                 .map(|o| {
                     o.iter()
-                        .filter_map(|(k, val)| val.as_str().map(|s| (k.clone(), s.to_string())))
+                        .filter_map(|(k, val)| match val {
+                            Value::String(s) => Some((k.clone(), s.to_string())),
+                            Value::Number(n) => Some((k.clone(), n.to_string())),
+                            Value::Bool(b) => Some((k.clone(), b.to_string())),
+                            _ => None,
+                        })
                         .collect()
                 })
                 .unwrap_or_default(),
@@ -4337,7 +4374,11 @@ impl SourceMeta {
             map.insert("catchup_window_days".to_string(), json!(days));
         }
         if !self.extra.is_empty() {
-            map.insert("extra".to_string(), json!(self.extra));
+            let mut extra_map = serde_json::Map::new();
+            for (k, v) in &self.extra {
+                extra_map.insert(k.clone(), extra_value_for_storage(k, v));
+            }
+            map.insert("extra".to_string(), Value::Object(extra_map));
         }
     }
 }
@@ -4393,6 +4434,34 @@ fn decode_meta_locks(raw: &str) -> Vec<String> {
     locks.sort();
     locks.dedup();
     locks
+}
+
+/// Apply a hand-edited quality tail to one source's stored extras. An empty
+/// value clears the label (`tag` + `quality`) so the source becomes a probe
+/// candidate again; a non-empty value restates `quality` when the tail carries
+/// a recognisable class (UHD/HD/SD).
+fn apply_label_override(meta: &mut SourceMeta, raw: &str) {
+    let tag = raw.trim();
+    if tag.is_empty() {
+        meta.extra.remove("tag");
+        meta.extra.remove("quality");
+        return;
+    }
+    meta.extra.insert("tag".to_string(), tag.to_string());
+    let class = match crate::playlist_export::quality_rank_tag(Some(tag)) {
+        3 => Some("UHD"),
+        2 => Some("HD"),
+        1 => Some("SD"),
+        _ => None,
+    };
+    match class {
+        Some(c) => {
+            meta.extra.insert("quality".to_string(), c.to_string());
+        }
+        None => {
+            meta.extra.remove("quality");
+        }
+    }
 }
 
 fn encode_meta_locks(locks: &[String]) -> String {
@@ -4781,6 +4850,14 @@ pub(crate) async fn run_m3u_import(
                     .unwrap_or_else(|| ("[]".to_string(), 0i64))
             };
             let mut merged: Vec<Value> = serde_json::from_str(&old_json).unwrap_or_default();
+            // Backfill the explicit source family for legacy rows on any rewrite.
+            for v in merged.iter_mut() {
+                if v.get("source_type").is_none() {
+                    if let Some(u) = v.get("url").and_then(|x| x.as_str()) {
+                        v["source_type"] = json!(SourceType::infer(u).as_str());
+                    }
+                }
+            }
             let before_merge = merged.clone();
             let old_active_id = before_merge
                 .get(old_active.max(0) as usize)
@@ -5243,8 +5320,9 @@ pub(crate) async fn run_m3u_import(
         .iter()
         .filter(|c| {
             c.sources.iter().any(|s| {
-                crate::playlist_export::source_exports_catchup(
+                crate::playlist_export::source_exports_catchup_typed(
                     &s.url,
+                    s.source_type,
                     s.catchup_source.as_deref(),
                     s.catchup_supported,
                     &catchup_cfg,
@@ -6409,25 +6487,31 @@ pub async fn update_channel_meta(
     let mut ok_sources = true;
     // A payload `sources` array rewrites the list; an fcc-only save rebuilds it
     // from the current channel so the multicast URLs get restamped in place.
-    if payload.get("sources").is_some() || fcc_new.is_some() {
-        // Accept both shapes: a plain URL string (what the console sends today)
-        // and `{ "url": …, "domain": … }` (API callers can set the label).
-        let mut entries: Vec<(String, Option<String>)> = Vec::new();
+    if payload.get("sources").is_some() || fcc_new.is_some() || payload.get("labels").is_some() {
+        // Accept both shapes: a plain URL string (what older callers send) and
+        // `{ "url": …, "domain": …, "source_type": "multicast"|"unicast" }`
+        // (explicit source family from the split console editor / API callers).
+        let mut entries: Vec<(String, Option<String>, Option<SourceType>)> = Vec::new();
         if let Some(arr) = payload.get("sources").and_then(|v| v.as_array()) {
             for x in arr {
                 if let Some(s) = x.as_str() {
                     let u = s.trim();
                     if !u.is_empty() {
-                        entries.push((u.to_string(), None));
+                        entries.push((u.to_string(), None, None));
                     }
                 } else if let Some(u) = x.get("url").and_then(|v| v.as_str()) {
                     let u = u.trim();
                     if !u.is_empty() {
+                        let source_type = x
+                            .get("source_type")
+                            .and_then(|d| d.as_str())
+                            .and_then(SourceType::parse);
                         entries.push((
                             u.to_string(),
                             x.get("domain")
                                 .and_then(|d| d.as_str())
                                 .map(|d| d.trim().to_ascii_lowercase()),
+                            source_type,
                         ));
                     }
                 }
@@ -6436,7 +6520,11 @@ pub async fn update_channel_meta(
             let cm = state.channel_manager.read().await;
             let chans = cm.get_channels().await;
             if let Some(c) = chans.iter().find(|c| c.id == channel_id) {
-                entries = c.sources.iter().map(|s| (s.url.clone(), None)).collect();
+                entries = c
+                    .sources
+                    .iter()
+                    .map(|s| (s.url.clone(), None, Some(s.source_type)))
+                    .collect();
             }
         }
         if entries.is_empty() {
@@ -6481,6 +6569,7 @@ pub async fn update_channel_meta(
                                     s.role.clone(),
                                     s.owner.clone(),
                                     s.region.clone(),
+                                    s.source_type,
                                 ),
                             )
                         })
@@ -6494,7 +6583,7 @@ pub async fn update_channel_meta(
         let provenance_of = |u: &str| -> Option<ImportScope> {
             rewritten_source_scope(old_sources.iter().find(|s| s.url == u))
         };
-        let urls: Vec<String> = entries.iter().map(|(u, _)| u.clone()).collect();
+        let urls: Vec<String> = entries.iter().map(|(u, _, _)| u.clone()).collect();
         let (new_ids, retained_active) =
             plan_rewritten_source_identity(&old_sources, old_active, &urls);
         let domain_of = |u: &str, explicit: &Option<String>| -> String {
@@ -6502,6 +6591,11 @@ pub async fn update_channel_meta(
                 .clone()
                 .or_else(|| old_fields.get(u).map(|f| f.0.clone()))
                 .unwrap_or_default()
+        };
+        let source_type_of = |u: &str, explicit: &Option<SourceType>| -> SourceType {
+            explicit
+                .or_else(|| old_fields.get(u).map(|f| f.6))
+                .unwrap_or_else(|| SourceType::infer(u))
         };
         // Optional per-URL catch-up overrides (the console's per-source editor):
         // `catchup: [{ url, source, days, catchup }]`. A present-but-empty
@@ -6551,20 +6645,46 @@ pub async fn update_channel_meta(
                     .collect()
             })
             .unwrap_or_default();
+        // Optional per-source manual quality-tail correction:
+        // `labels: [{ url, tag }]`. An empty tag clears tag + quality so the
+        // source can be probed again; a non-empty tag also refreshes
+        // `extra.quality` from its quality class when recognisable.
+        let label_overrides: std::collections::HashMap<String, String> = payload
+            .get("labels")
+            .and_then(|v| v.as_array())
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|x| {
+                        let url = x.get("url").and_then(|u| u.as_str())?.trim().to_string();
+                        let tag = x.get("tag")?.as_str()?.trim().to_string();
+                        (!url.is_empty()).then_some((url, tag))
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
         let meta_of = |u: &str| -> SourceMeta {
             let mut m = old_fields.get(u).map(|f| f.1.clone()).unwrap_or_default();
             if let Some((o, clearing)) = overrides.get(u) {
                 if *clearing {
-                    m = SourceMeta::default();
+                    // Clear only the catch-up fields; the quality label and
+                    // measurements stored in `extra` must survive.
+                    m.catchup = None;
+                    m.catchup_source = None;
+                    m.catchup_days = None;
+                    m.catchup_supported = None;
+                    m.catchup_window_days = None;
                 } else {
                     m.absorb(o);
                 }
+            }
+            if let Some(tag) = label_overrides.get(u) {
+                apply_label_override(&mut m, tag);
             }
             m
         };
         let final_urls: Vec<String> = entries
             .iter()
-            .map(|(u, _)| {
+            .map(|(u, _, _)| {
                 if restamp_fcc {
                     super::iptv_interface::stamp_fcc_in_url(u, &fcc_label)
                 } else {
@@ -6576,8 +6696,8 @@ pub async fn update_channel_meta(
         let source_objs: Vec<Value> = entries
             .iter()
             .enumerate()
-            .map(|(j, (u, explicit))| {
-                source_json(
+            .map(|(j, (u, explicit, explicit_type))| {
+                let mut obj = source_json(
                     new_ids[j],
                     format!("源 {}", j + 1),
                     &final_urls[j],
@@ -6585,7 +6705,9 @@ pub async fn update_channel_meta(
                     &domain_of(u, explicit),
                     Some(&meta_of(u)),
                     provenance_of(u).as_ref(),
-                )
+                );
+                obj["source_type"] = json!(source_type_of(u, explicit_type).as_str());
+                obj
             })
             .collect();
         let sources_json = serde_json::to_string(&source_objs).unwrap_or_else(|_| "[]".to_string());
@@ -6593,7 +6715,7 @@ pub async fn update_channel_meta(
         let source_vec: Vec<omni_core_logic::channel_manager::ChannelSource> = entries
             .iter()
             .enumerate()
-            .map(|(j, (u, explicit))| {
+            .map(|(j, (u, explicit, explicit_type))| {
                 let meta = meta_of(u);
                 let provenance = provenance_of(u);
                 let mut source = omni_core_logic::channel_manager::ChannelSource::new(
@@ -6602,6 +6724,7 @@ pub async fn update_channel_meta(
                     final_urls[j].clone(),
                     j as u8 + 1,
                 )
+                .with_source_type(source_type_of(u, explicit_type))
                 .with_domain(domain_of(u, explicit))
                 .with_catchup(
                     meta.catchup.clone(),
@@ -6777,6 +6900,9 @@ pub async fn get_config(State(state): State<Arc<AppState>>) -> impl IntoResponse
             "stream_idle_timeout_secs": s.network.stream_idle_timeout_secs,
             "stream_slow_min_kbps": s.network.stream_slow_min_kbps,
             "stream_slow_grace_secs": s.network.stream_slow_grace_secs,
+            "quality_probe_enabled": s.network.quality_probe_enabled,
+            "quality_probe_timeout_ms": s.network.quality_probe_timeout_ms,
+            "quality_probe_concurrency": s.network.quality_probe_concurrency,
             "upstream_user_agent": s.network.upstream_user_agent,
             "upstream_referer": s.network.upstream_referer,
             "wired": true,
@@ -7219,6 +7345,9 @@ pub async fn get_config_file_fields(State(state): State<Arc<AppState>>) -> impl 
             "stream_idle_timeout_secs": s.network.stream_idle_timeout_secs,
             "stream_slow_min_kbps": s.network.stream_slow_min_kbps,
             "stream_slow_grace_secs": s.network.stream_slow_grace_secs,
+            "quality_probe_enabled": s.network.quality_probe_enabled,
+            "quality_probe_timeout_ms": s.network.quality_probe_timeout_ms,
+            "quality_probe_concurrency": s.network.quality_probe_concurrency,
             "strict_ts_probe": s.network.strict_ts_probe,
             "upstream_user_agent": s.network.upstream_user_agent,
             "upstream_referer": s.network.upstream_referer,
@@ -10825,5 +10954,44 @@ mod m3u_twin_merge_tests {
                 .len(),
             2
         );
+    }
+}
+
+#[cfg(test)]
+mod source_meta_tests {
+    use super::*;
+    use std::collections::BTreeMap;
+
+    #[test]
+    fn manual_label_edits_and_numeric_probe_extras_round_trip() {
+        let mut meta = SourceMeta {
+            extra: BTreeMap::from([
+                ("width".to_string(), "1920".to_string()),
+                ("height".to_string(), "1080".to_string()),
+                ("fps".to_string(), "25.0".to_string()),
+                ("codec".to_string(), "h264".to_string()),
+            ]),
+            ..Default::default()
+        };
+        apply_label_override(&mut meta, "单播-HD-50fps");
+        assert_eq!(
+            meta.extra.get("tag").map(String::as_str),
+            Some("单播-HD-50fps")
+        );
+        assert_eq!(meta.extra.get("quality").map(String::as_str), Some("HD"));
+
+        let mut obj = json!({});
+        meta.write_into(&mut obj);
+        // Known numeric probe fields stay JSON numbers after a PATCH rewrite.
+        assert_eq!(obj["extra"]["width"], json!(1920));
+        assert_eq!(obj["extra"]["height"], json!(1080));
+        assert_eq!(obj["extra"]["fps"], json!(25.0));
+        assert_eq!(obj["extra"]["tag"], json!("单播-HD-50fps"));
+        assert_eq!(obj["extra"]["quality"], json!("HD"));
+
+        apply_label_override(&mut meta, "  ");
+        assert!(!meta.extra.contains_key("tag"));
+        assert!(!meta.extra.contains_key("quality"));
+        assert_eq!(meta.extra.get("width").map(String::as_str), Some("1920"));
     }
 }

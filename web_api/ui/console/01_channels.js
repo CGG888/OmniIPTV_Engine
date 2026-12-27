@@ -131,6 +131,20 @@
     return m ? m[1] + ":" + m[2] : null;
   }
 
+  // Source family: the API's explicit `source_type` wins; legacy rows without
+  // it fall back to the old URL-shape inference.
+  function srcType(s) {
+    var t = String((s && s.source_type) || "").trim().toLowerCase();
+    if (t === "multicast") return "multicast";
+    if (t === "unicast") return "unicast";
+    var u = String((s && s.url) || "");
+    return (/^(?:rtp|udp|igmp):\/\//i.test(u) ||
+      /\/(?:rtp|udp|live)\/\d+\.\d+\.\d+\.\d+:\d+/i.test(u)) ? "multicast" : "unicast";
+  }
+  function srcObject(s) {
+    return { url: s.url, source_type: srcType(s) };
+  }
+
   // ---- group filter, paging and logo helpers ----
   function buildGroupOptions(list) {
     var sel = $("grpSel");
@@ -238,10 +252,13 @@
     box.appendChild(img);
   }
   function updateSourcesCount() {
-    var el = $("mSourcesCount"), ta = $("mSources");
-    if (!el || !ta) return;
-    var n = String(ta.value || "").split(/\r?\n/).filter(function (s) { return s.trim().length > 0; }).length;
-    el.textContent = n + " 条源";
+    var el = $("mSourcesCount"), tm = $("mSourcesM"), tu = $("mSourcesU");
+    if (!el || !tm || !tu) return;
+    function lines(ta) {
+      return String(ta.value || "").split(/\r?\n/).filter(function (s) { return s.trim().length > 0; });
+    }
+    var m = lines(tm).length, u = lines(tu).length;
+    el.textContent = (m + u) + " 条源（组播 " + m + " · 单播 " + u + "）";
   }
   function closeOpenMore() {
     openMoreId = null;
@@ -307,8 +324,13 @@
         })
         .catch(function () {});
     }
-    var urls = (c.sources || []).map(function (s) { return s.url || ""; });
-    $("mSources").value = urls.join("\n");
+    var mcastLines = [], uniLines = [];
+    (c.sources || []).forEach(function (s) {
+      if (srcType(s) === "multicast") mcastLines.push(s.url || "");
+      else uniLines.push(s.url || "");
+    });
+    $("mSourcesM").value = mcastLines.join("\n");
+    $("mSourcesU").value = uniLines.join("\n");
     updateSourcesCount();
     var pa = $("mEpgProvider"), pk = $("mEpgKey");
     if (pa) pa.value = "";
@@ -426,10 +448,31 @@
   function saveMeta() {
     var name = ($("mName").value || "").trim();
     if (!name) { alert("频道名称不能为空"); return; }
-    var sources = $("mSources").value.split(/\r?\n/)
-      .map(function (s) { return s.trim(); })
-      .filter(function (s) { return s.length > 0; });
-    if (!sources.length) { alert("源地址至少需要一行"); return; }
+    function readLines(id) {
+      return $(id).value.split(/\r?\n/)
+        .map(function (s) { return s.trim(); })
+        .filter(function (s) { return s.length > 0; });
+    }
+    var mUrls = readLines("mSourcesM");
+    var uUrls = readLines("mSourcesU");
+    if (!mUrls.length && !uUrls.length) { alert("源地址至少需要一行"); return; }
+    var wanted = {};
+    var duplicate = null;
+    function want(url, type) {
+      if (Object.prototype.hasOwnProperty.call(wanted, url)) { duplicate = url; return; }
+      wanted[url] = type;
+    }
+    mUrls.forEach(function (u) { want(u, "multicast"); });
+    uUrls.forEach(function (u) { want(u, "unicast"); });
+    if (duplicate) { alert("源地址重复：" + duplicate); return; }
+    // Multicast box first, then unicast; within each box the typed order is
+    // the source priority. Surviving URLs keep their stable source id and the
+    // active source follows its id on the backend.
+    var sources = mUrls.map(function (u) {
+      return { url: u, source_type: "multicast" };
+    }).concat(uUrls.map(function (u) {
+      return { url: u, source_type: "unicast" };
+    }));
     var btn = $("mSave");
     btn.disabled = true;
     var oldLogo = ($("mLogo").dataset.initial || "").trim();
@@ -491,8 +534,8 @@
     if (srcs.length <= 1) { alert("频道至少需要一个源"); return; }
     if (!(await window.uiConfirm("从频道「" + c.name + "」移除源 #" + (idx + 1) + "？\n" + srcs[idx].url,
       { title: "移除源", okText: "移除" }))) return;
-    var urls = srcs.map(function (s) { return s.url; });
-    urls.splice(idx, 1);
+    var keep = srcs.map(srcObject);
+    keep.splice(idx, 1);
     fetch("/api/channels/" + c.id + "/meta", {
       method: "PATCH",
       headers: { "Content-Type": "application/json" },
@@ -501,7 +544,7 @@
         group: (c.group != null ? c.group : "") || "",
         logo: (c.logo != null ? c.logo : "") || "",
         tvg_id: (c.tvg_id != null ? c.tvg_id : "") || "",
-        sources: urls,
+        sources: keep,
       }),
     })
       .then(function (r) { return r.json(); })
@@ -520,7 +563,7 @@
     var srcs = (c.sources || []).slice();
     if (idx < 0 || idx >= srcs.length) return;
     var s = srcs[idx];
-    var unicast = /^(https?|rtsp):\/\//i.test(String(s.url || ""));
+    var unicast = srcType(s) === "unicast";
     var tpl = await window.uiPrompt(
       "为源 #" + (idx + 1) + " 设置回看模板（catchup-source）。\n" +
         "留空并保存 = 清除该源的回看标记。\n" +
@@ -545,7 +588,7 @@
         group: (c.group != null ? c.group : "") || "",
         logo: (c.logo != null ? c.logo : "") || "",
         tvg_id: (c.tvg_id != null ? c.tvg_id : "") || "",
-        sources: srcs.map(function (x) { return x.url; }),
+        sources: srcs.map(srcObject),
         // Keyed by URL: the backend keeps every other source's metadata as-is.
         catchup: [{ url: s.url, source: tpl, days: s.catchup_days || undefined }],
       }),
@@ -556,6 +599,105 @@
         loadDiag(function () { renderChannels(); });
       })
       .catch(function (e) { alert("保存回看模板失败: " + e.message); });
+  }
+
+  // Manually correct (or clear) one source's quality tail. Clearing removes
+  // `tag` and `quality` so the source becomes a probe candidate again.
+  async function editSourceLabel(c, idx) {
+    var srcs = (c.sources || []).slice();
+    if (idx < 0 || idx >= srcs.length) return;
+    var s = srcs[idx];
+    var extra = s.extra || {};
+    var details = [];
+    if (extra.width != null && extra.height != null) {
+      details.push("实测 " + extra.width + "×" + extra.height);
+    }
+    if (extra.codec) details.push("编码 " + extra.codec);
+    if (extra.fps != null && extra.fps !== "") details.push("帧率 " + extra.fps + " fps");
+    if (extra.quality) details.push("画质 " + extra.quality);
+    if (extra.portal_tag) details.push("原抓取标签 " + extra.portal_tag);
+    var tag = String(extra.tag || "").trim();
+    var val = await window.uiPrompt(
+      "为源 #" + (idx + 1) + " 设置画质尾标（导出时写在 URL 行尾 $ 之后）。\n" +
+        "格式：<模式>-<画质>，如 组播-HD / 单播-UHD；留空保存 = 清除标签，之后可重新用「补缺探测」。\n" +
+        (details.length ? "当前信息：" + details.join(" · ") + "\n" : "") +
+        s.url,
+      {
+        title: "画质尾标",
+        value: tag,
+        okText: "保存",
+        placeholder: srcType(s) === "multicast" ? "组播-HD" : "单播-HD",
+      }
+    );
+    if (val === null) return;
+    fetch("/api/channels/" + c.id + "/meta", {
+      method: "PATCH",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        sources: srcs.map(srcObject),
+        labels: [{ url: s.url, tag: String(val).trim() }],
+      }),
+    })
+      .then(function (r) { return r.json(); })
+      .then(function (j) {
+        if (!j || j.success !== true) throw new Error((j && j.error) || "保存失败");
+        loadDiag(function () { renderChannels(); });
+      })
+      .catch(function (e) { alert("保存画质尾标失败: " + e.message); });
+  }
+
+  // SPS quality probe: one channel (missing labels only) or the whole library
+  // (missing only by default, all=true re-measures and wins over old tags).
+  async function probeChannelQuality(c, btn) {
+    if (!(await window.uiConfirm(
+      "对频道「" + c.name + "」中没有画质标签的源做 SPS 探测？\n" +
+        "探测会真实拉流（4K 单路约 24 Mbps），已有标签的源会自动跳过。\n" +
+        "若提示未启用，请先到 设置 → 服务器/网络参数 开启「质量探测」并重启引擎。",
+      { title: "补缺探测", okText: "开始探测", danger: false }
+    ))) return;
+    setBusy(btn, true);
+    fetch("/api/channels/" + c.id + "/quality-probe", { method: "POST" })
+      .then(function (r) { return r.json(); })
+      .then(function (j) {
+        if (!j || j.success !== true) throw new Error((j && j.error) || "探测失败");
+        var items = (j.data && j.data.sources) || [];
+        var okN = 0, failN = 0, skipN = 0, reasons = [];
+        items.forEach(function (it) {
+          if (it.skipped) skipN += 1;
+          else if (it.ok) okN += 1;
+          else { failN += 1; if (it.reason) reasons.push("源" + (it.index + 1) + "：" + it.reason); }
+        });
+        alert("频道「" + c.name + "」探测完成：成功 " + okN + " · 失败 " + failN +
+          " · 跳过（已有标签）" + skipN +
+          (reasons.length ? "\n" + reasons.slice(0, 4).join("\n") : ""));
+        loadDiag(function () { renderChannels(); });
+      })
+      .catch(function (e) { alert("探测失败：" + e.message); })
+      .finally(function () { setBusy(btn, false); });
+  }
+
+  async function probeAllChannels(all) {
+    var btn = $(all ? "probeAll" : "probeMissing");
+    var msg = all
+      ? "对全部频道的全部源强制重测？\n会真实拉流并持续一段时间（上次全量约 4 分钟），实测结果会覆盖已有画质标签（原抓取/导入标签保留为 portal_tag）。"
+      : "只对没有画质标签的源做补缺探测？\n会真实拉流并占用 IPTV 专网带宽；已有标签的源自动跳过。\n若提示未启用，请先到 设置 → 服务器/网络参数 开启「质量探测」并重启引擎。";
+    if (!(await window.uiConfirm(msg, {
+      title: all ? "全量重测" : "补缺探测",
+      okText: all ? "开始全量重测" : "开始补缺探测",
+      danger: all,
+    }))) return;
+    setBusy(btn, true);
+    fetch("/api/channels/quality-probe" + (all ? "?all=1" : ""), { method: "POST" })
+      .then(function (r) { return r.json(); })
+      .then(function (j) {
+        if (!j || j.success !== true) throw new Error((j && j.error) || "探测失败");
+        var d = j.data || {};
+        alert("质量探测完成：实际探测 " + (d.probed || 0) + " · 成功 " + (d.ok || 0) +
+          " · 失败 " + (d.failed || 0) + " · 跳过已有标签 " + (d.skipped || 0));
+        loadDiag(function () { renderChannels(); });
+      })
+      .catch(function (e) { alert("探测失败：" + e.message); })
+      .finally(function () { setBusy(btn, false); });
   }
 
   function renderChannels() {
@@ -709,6 +851,7 @@
         '<details class="chan-more"' + (openMoreId != null && String(openMoreId) === String(c.id) ? " open" : "") + '>' +
         '<summary title="更多操作">更多<span class="more-caret" aria-hidden="true">▾</span></summary>' +
         '<div class="chan-more-menu">' +
+        '<button class="btnProbe" type="button" title="只探测该频道没有画质标签的源（会真实拉流，需先在设置启用质量探测）">补缺探测</button>' +
         '<button class="btnEpg" type="button" title="该频道 EPG：探测/绑定">EPG 匹配</button>' +
         '<button class="btnSwitch" type="button">切换当前源</button>' +
         '<button class="btnDelete danger" type="button">删除频道</button>' +
@@ -718,60 +861,128 @@
 
       // Source details stay folded by default so the list scans as compact
       // channel cards. The summary strip always shows the active source health
-      // and address; expanding reveals every source with per-source actions.
-      var tbl = document.createElement("table");
-      tbl.className = "chan-src-table";
-      var html = "<thead><tr><th>源</th><th>健康</th><th>地址</th></tr></thead><tbody>";
+      // and address; expanding reveals multicast and unicast sources in
+      // separate groups with per-source actions.
       var brief = "";
-      srcs.forEach(function (s, i) {
-        var active = i === activeIdx;
-        var akey = srcAddr(s.url);
-        var watch = akey && online[akey]
-          ? ' <span class="badge b-green">观看 ' + online[akey] + "</span>"
-          : "";
-        // 单播 / 回看：这一条源上是否有代理会话正在播（后端按 host:port+path
-        // 匹配回本频道本源序号）。与组播的"观看 N"徽标并排，读法一致。
-        var uni = uniBySource[c.id + "#" + (i + 1)] || [];
-        var uniWatch = "";
-        if (uni.length) {
-          var uniModes = {};
-          uni.forEach(function (u) { uniModes[u.modeTxt] = true; });
-          var uniTip = uni.map(function (u) { return u.peer + " · " + u.modeTxt; }).join("\n");
-          uniWatch = ' <span class="badge b-blue" title="单播 / 回看代理会话&#10;' +
-            esc(uniTip) + '">单播·' + Object.keys(uniModes).join("/") + " " + uni.length + "</span>";
+      var srcWrap = document.createElement("div");
+      srcWrap.className = "chan-src-wrap";
+      srcWrap.hidden = !isExpanded;
+      [
+        { kind: "multicast", label: "组播源" },
+        { kind: "unicast", label: "单播源" }
+      ].forEach(function (def) {
+        var idxs = [];
+        srcs.forEach(function (s, i) {
+          if (srcType(s) === def.kind) idxs.push(i);
+        });
+        var group = document.createElement("div");
+        group.className = "chan-src-group";
+        var ghead = document.createElement("div");
+        ghead.className = "chan-src-kind";
+        ghead.innerHTML = esc(def.label) + ' <span class="src-count">' + idxs.length + "</span>";
+        group.appendChild(ghead);
+        if (!idxs.length) {
+          var empty = document.createElement("div");
+          empty.className = "chan-src-empty";
+          empty.textContent = "暂无" + def.label;
+          group.appendChild(empty);
+          srcWrap.appendChild(group);
+          return;
         }
-        if (active) {
-          brief = watch + uniWatch + " " + healthBadge(s.health) + " " + playBadge(s.play_status) +
-            liveBadge(akey) + dataHistBadge(s.data_status);
-        }
-        var rowCls = (active ? "src-active" : "") +
-          (s.play_status && s.play_status.ok === false ? " src-fail" : "");
-        // P1-1 (D2): an https:// source has no engine TLS proxy, so the player
-        // talks to the operator directly and no catch-up tag is exported for it.
-        var httpsSrc = /^https:///////i.test(s.url || "");
-        html += '<tr data-src="' + i + '"' + (rowCls ? ' class="' + rowCls.trim() + '"' : "") + ">" +
-          "<td>" + (active ? '<span class="badge b-blue">当前源 ' + (i + 1) + "</span>" : '<span class="src-index">源 ' + (i + 1) + "</span>") + watch + uniWatch + "</td>" +
-          "<td>" + healthBadge(s.health) + " " + playBadge(s.play_status) +
-          liveBadge(akey) + dataHistBadge(s.data_status) + "</td>" +
-          '<td class="src-col"><span class="src-url">' + esc(s.url || "") + "</span>" +
-          (httpsSrc
-            ? ' <span class="badge b-gray" title="https 源没有 TLS 代理：播放器直连运营商，引擎不在链路，不导出回看标签（也不会显示回看徽章/会话）">引擎不在链路</span>'
-            : (s.catchup_supported === false
-              ? ' <span class="badge b-gray" title="门户/清单显式声明该源不支持回看（catchup-supported=0，如 TimeShift=0）：即便存在回看模板或开启兜底也不会导出回看标签">声明不可回看</span>'
-              : (s.catchup_source
-                ? ' <button class="ck-src on" data-idx="' + i + '" type="button" title="该源已声明回看：' +
-                  esc(s.catchup_source) +
-                  (s.catchup_days ? "（可回看 " + s.catchup_days + " 天）" : "") +
-                  (s.catchup_window_days ? " · 门户声明窗口 " + s.catchup_window_days + " 天" : "") +
-                  ' —— 点击可修改">回看✓</button>'
-                : ' <button class="ck-src" data-idx="' + i + '" type="button" title="为该源设置回看模板（catchup-source，仅单播源有意义）">+回看</button>'))) +
-          (srcs.length > 1
-            ? ' <button class="rm-src" data-idx="' + i + '" type="button" title="从该频道移除本源">✕ 删源</button>'
-            : "") +
-          "</td></tr>";
+        var tbl = document.createElement("table");
+        tbl.className = "chan-src-table";
+        var html = "<thead><tr><th>源</th><th>健康</th><th>地址</th></tr></thead><tbody>";
+        idxs.forEach(function (i) {
+          var s = srcs[i];
+          var active = i === activeIdx;
+          var akey = srcAddr(s.url);
+          var watch = akey && online[akey]
+            ? ' <span class="badge b-green">观看 ' + online[akey] + "</span>"
+            : "";
+          // 单播 / 回看：这一条源上是否有代理会话正在播（后端按 host:port+path
+          // 匹配回本频道本源序号）。与组播的"观看 N"徽标并排，读法一致。
+          var uni = uniBySource[c.id + "#" + (i + 1)] || [];
+          var uniWatch = "";
+          if (uni.length) {
+            var uniModes = {};
+            uni.forEach(function (u) { uniModes[u.modeTxt] = true; });
+            var uniTip = uni.map(function (u) { return u.peer + " · " + u.modeTxt; }).join("\n");
+            uniWatch = ' <span class="badge b-blue" title="单播 / 回看代理会话&#10;' +
+              esc(uniTip) + '">单播·' + Object.keys(uniModes).join("/") + " " + uni.length + "</span>";
+          }
+          if (active) {
+            brief = watch + uniWatch + " " + healthBadge(s.health) + " " + playBadge(s.play_status) +
+              liveBadge(akey) + dataHistBadge(s.data_status);
+          }
+          var rowCls = (active ? "src-active" : "") +
+            (s.play_status && s.play_status.ok === false ? " src-fail" : "");
+          // Quality label from capture / probe, with probe measurements in the
+          // tooltip; click to edit the tail or clear it.
+          var extra = s.extra || {};
+          var tag = String(extra.tag || "").trim();
+          var metaParts = [];
+          if (extra.width != null && extra.height != null) {
+            metaParts.push(String(extra.width) + "×" + String(extra.height));
+          }
+          if (extra.codec) metaParts.push(String(extra.codec));
+          if (extra.fps != null && extra.fps !== "") metaParts.push(String(extra.fps) + "fps");
+          if (extra.portal_tag) metaParts.push("原抓取 " + extra.portal_tag);
+          var qTitle = (tag ? "画质尾标：" + tag : "未设置画质尾标") +
+            (metaParts.length ? "（" + metaParts.join(" · ") + "）" : "") +
+            " · 点击手工设置/修正（清空可重新补缺探测）";
+          var qHtml = '<button class="q-src' + (tag ? " on" : "") + '" data-idx="' + i +
+            '" type="button" title="' + esc(qTitle) + '">' + (tag ? esc(tag) : "＋标签") + "</button>" +
+            (metaParts.length
+              ? ' <span class="q-detail" title="' + esc(metaParts.join(" · ")) + '">' +
+                esc(metaParts.join(" · ")) + "</span>"
+              : "");
+          // P1-1 (D2): an https:// source has no engine TLS proxy, so the player
+          // talks to the operator directly and no catch-up tag is exported for it.
+          var httpsSrc = /^https:\/\//i.test(s.url || "");
+          html += '<tr data-src="' + i + '"' + (rowCls ? ' class="' + rowCls.trim() + '"' : "") + ">" +
+            "<td>" + (active ? '<span class="badge b-blue">当前源 ' + (i + 1) + "</span>" : '<span class="src-index">源 ' + (i + 1) + "</span>") + watch + uniWatch + "</td>" +
+            "<td>" + healthBadge(s.health) + " " + playBadge(s.play_status) +
+            liveBadge(akey) + dataHistBadge(s.data_status) + "</td>" +
+            '<td class="src-col"><span class="src-url">' + esc(s.url || "") + "</span> " +
+            qHtml +
+            (httpsSrc
+              ? ' <span class="badge b-gray" title="https 源没有 TLS 代理：播放器直连运营商，引擎不在链路，不导出回看标签（也不会显示回看徽章/会话）">引擎不在链路</span>'
+              : (s.catchup_supported === false
+                ? ' <span class="badge b-gray" title="门户/清单显式声明该源不支持回看（catchup-supported=0，如 TimeShift=0）：即便存在回看模板或开启兜底也不会导出回看标签">声明不可回看</span>'
+                : (s.catchup_source
+                  ? ' <button class="ck-src on" data-idx="' + i + '" type="button" title="该源已声明回看：' +
+                    esc(s.catchup_source) +
+                    (s.catchup_days ? "（可回看 " + s.catchup_days + " 天）" : "") +
+                    (s.catchup_window_days ? " · 门户声明窗口 " + s.catchup_window_days + " 天" : "") +
+                    ' —— 点击可修改">回看✓</button>'
+                  : ' <button class="ck-src" data-idx="' + i + '" type="button" title="为该源设置回看模板（catchup-source，仅单播源有意义）">+回看</button>'))) +
+            (srcs.length > 1
+              ? ' <button class="rm-src" data-idx="' + i + '" type="button" title="从该频道移除本源">✕ 删源</button>'
+              : "") +
+            "</td></tr>";
+        });
+        html += "</tbody>";
+        tbl.innerHTML = html;
+        // Per-row source actions: catch-up template / quality label / delete.
+        tbl.addEventListener("click", function (ev) {
+          var t = ev.target;
+          while (t && t !== tbl && !(t.classList && (
+            t.classList.contains("ck-src") ||
+            t.classList.contains("q-src") ||
+            t.classList.contains("rm-src")
+          ))) {
+            t = t.parentNode;
+          }
+          if (!t || t === tbl) return;
+          var idx = parseInt(t.getAttribute("data-idx"), 10);
+          if (isNaN(idx)) return;
+          if (t.classList.contains("ck-src")) editSourceCatchup(c, idx);
+          else if (t.classList.contains("q-src")) editSourceLabel(c, idx);
+          else removeSourceFrom(c, idx);
+        });
+        group.appendChild(tbl);
+        srcWrap.appendChild(group);
       });
-      html += "</tbody>";
-      tbl.innerHTML = html;
 
       var sess = sessionInfo(c.id);
       var bar = document.createElement("div");
@@ -785,11 +996,6 @@
         '<span class="src-brief-url">' + esc((srcs[activeIdx] && srcs[activeIdx].url) || "无地址") + "</span></span>" +
         "</button>" +
         (sess ? '<div class="chan-session">' + sess + "</div>" : "");
-
-      var srcWrap = document.createElement("div");
-      srcWrap.className = "chan-src-wrap";
-      srcWrap.hidden = !isExpanded;
-      srcWrap.appendChild(tbl);
 
       box.appendChild(head);
       box.appendChild(bar);
@@ -807,6 +1013,13 @@
           if (!more.isConnected) return;
           if (more.open) openMoreId = String(c.id);
           else if (String(openMoreId) === String(c.id)) openMoreId = null;
+        });
+      }
+      var probeRowBtn = head.querySelector(".btnProbe");
+      if (probeRowBtn) {
+        probeRowBtn.addEventListener("click", function () {
+          closeOpenMore();
+          probeChannelQuality(c, probeRowBtn);
         });
       }
       var epgRowBtn = head.querySelector(".btnEpg");
@@ -843,28 +1056,6 @@
           expBtn.setAttribute("aria-expanded", open ? "true" : "false");
         });
       }
-
-      // Row-level catch-up template editor (per source, kept next to 删源).
-      tbl.addEventListener("click", function (ev) {
-        var t = ev.target;
-        while (t && t !== tbl && !(t.classList && t.classList.contains("ck-src"))) {
-          t = t.parentNode;
-        }
-        if (!t || t === tbl) return;
-        var idx = parseInt(t.getAttribute("data-idx"), 10);
-        if (!isNaN(idx)) editSourceCatchup(c, idx);
-      });
-
-      // Row-level "删除此源" (keeps the channel, removes one source).
-      tbl.addEventListener("click", function (ev) {
-        var t = ev.target;
-        while (t && t !== tbl && !(t.classList && t.classList.contains("rm-src"))) {
-          t = t.parentNode;
-        }
-        if (!t || t === tbl) return;
-        var idx = parseInt(t.getAttribute("data-idx"), 10);
-        if (!isNaN(idx)) removeSourceFrom(c, idx);
-      });
     });
     if (pendingOpen) {
       window.__channelEditTarget = null;
@@ -1088,7 +1279,9 @@
     input.focus();
   });
   $("mName").addEventListener("input", updateLogoPreview);
-  $("mSources").addEventListener("input", updateSourcesCount);
+  var mSrcM = $("mSourcesM"), mSrcU = $("mSourcesU");
+  if (mSrcM) mSrcM.addEventListener("input", updateSourcesCount);
+  if (mSrcU) mSrcU.addEventListener("input", updateSourcesCount);
   document.addEventListener("click", function (ev) {
     // Close any open "更多" menus after choosing elsewhere on the page.
     var menus = document.querySelectorAll("#chBody .chan-more[open]");
@@ -1151,6 +1344,8 @@
     syncSelUI();
   });
   $("bulkDel").addEventListener("click", bulkDelete);
+  $("probeMissing").addEventListener("click", function () { probeAllChannels(false); });
+  $("probeAll").addEventListener("click", function () { probeAllChannels(true); });
   $("dedupeSrc").addEventListener("click", dedupeSources);
   $("normCh").addEventListener("click", normalizeChannels);
   $("pageSel").addEventListener("change", function () {
