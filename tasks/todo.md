@@ -5835,11 +5835,21 @@ reqwest 默认读取 `HTTP_PROXY`/`HTTPS_PROXY`/`ALL_PROXY`/`NO_PROXY`，路由�
 
 ## 任务清单
 
-- [ ] 1. [module] 新增 `web_api/src/fetch_http.rs`：`ProxyMode`、`TlsPolicy`、`FetchPolicy`、`build_client`、`retry_send`、`describe_error`、`is_retryable_status`；补纯逻辑单测。
-- [ ] 2. [wire] 四个入口接入（官方源 Direct；第三方源 Env），保留各自 headers/redirect/UA/DNS/ETag/gzip/大小校验与返回结构。
-- [ ] 3. [verify] WSL fmt + `cargo test --workspace`；两地部署（湖南 mipsel / 广东 amd64）。
+- [x] 1. [module] 新增 `web_api/src/fetch_http.rs`：`ProxyMode`、`TlsPolicy`、`FetchPolicy`、`build_client`、`retry_send`、`describe_error`、`is_retryable_status`；补纯逻辑单测。
+- [x] 2. [wire] 四个入口接入（官方源 Direct；第三方源 Env），保留各自 headers/redirect/UA/DNS/ETag/gzip/大小校验与返回结构。
+- [x] 3. [verify] WSL fmt + `cargo test --workspace`；两地部署（湖南 mipsel / 广东 amd64）。
 - [ ] 4. [field] 场景验证：代理开启（第三方走代理、官方仍直连）、代理认证失败（407 明确报错不重试）、证书校验异常（明确报错；CA/insecure 恢复）、超时重试。
-- [ ] 5. [docs/commit] 同步开发参考/更新日志/本文件，英文 commit。
+- [x] 5. [docs/commit] 同步开发参考/更新日志/本文件，英文 commit。
+
+
+## Review（2026-12-27 18:12，文档补齐）
+
+- 实现早已落地但文档滞后：`web_api/src/fetch_http.rs`（668 行）+ 四入口接入（`auth.rs` 官方源 `ProxyMode::Direct`；`iptv_interface.rs` / `epg_scheduler.rs` / `logo_download.rs` 第三方源按环境代理），提交 `89370e4 fix(iptv): unify fetch transport and protect stored operator credentials`（7 文件，+911/−70）。
+- 该 commit 同时修 0.1.11 凭据保护回归（STB MAC 被密码值覆盖 → 广东 `invalid_mac`），`is_valid_stb_mac()` + `Draft::validate()` + `update_one` 拒绝非法/占位符写入；对应任务块已全部勾选。
+- 验证证据（取自 commit message）：`cargo test --workspace` 412 passed；湖南 mipsel / 广东 amd64 两地抓取成功、非法 MAC 与脱敏占位符写入被忽略。单测含 `splits_credentials_out_of_the_proxy_url`、`retryable_statuses_cover_transient_and_rate_limit_only`、`proxy_auth_status_is_recognised`、`direct_mode_builds_a_proxy_free_client`、`explicit_proxy_with_credentials_builds`、`invalid_proxy_url_is_rejected_with_a_clear_message`、`fallback_only_applies_to_proxy_related_failures`、`direct_fallback_policy_drops_proxy_and_flag_but_keeps_the_rest`。
+- 本轮补齐：`tasks/docs/开发参考.md` 新增「抓取传输层统一与凭据保护」章节、`文档更新日志.md` 补记一行、`任务台账.md` 登记 `FETCH-TRANSPORT`。
+- 未完成：第 4 项逐场景实机验证（代理开启分流 / 407 不重试 / 证书异常与 CA·insecure 恢复 / 超时重试）**无实机记录**，保持未勾并登记台账。
+- 推送状态：`89370e4` 在未推送范围内（本地领先 `github/main` 39 提交），范围判定 `NO`（`2697bd9` 脏树 + `eaee139` 未实体机验收）。
 
 # [2026-12-26] [fix]：0.1.11 凭据保护回归（STB MAC 被覆盖导致 invalid_mac）
 
