@@ -5996,3 +5996,28 @@ reqwest 默认读取 `HTTP_PROXY`/`HTTPS_PROXY`/`ALL_PROXY`/`NO_PROXY`，路由�
 - 文档提交 `ba8744e`：状态文档 §六/§八/§九与页脚、`开发参考.md` 新增「频道源类型与单播/组播分框」并更新回看/质量探测章节、`任务台账.md`、`文档更新日志.md`。
 - 验证：WSL `cargo fmt --all -- --check` 通过；`cargo test --workspace --no-fail-fast` **436 passed / 0 failed**（core_logic 59 / core_network 124 / qos_engine 10 / web_api 242 / 主程序 1）；控制台分片拼接 `node --check` 通过。
 - 未做：未跑本地 WSL 门禁出包、未部署、未实体机/浏览器验收、未推送（本地领先 `github/main` 24 个提交）。
+
+# [2026-12-27 16:45] [feat]：探测护栏 + 关闭 amd64 体积预算 + 湖南/广东部署验证（不含 FPS 质量指标）
+
+## 背景
+
+按用户要求：关闭 amd64 体积预算；湖南/广东执行部署测试；启用探测护栏；质量探测覆盖组播/单播 × UHD/HD/SD 且不包含 FPS 相关质量指标。
+
+## 任务清单
+
+- [x] 1. [ci/tools] 关闭 amd64 体积预算：`release.yml` `SIZE_BUDGET_BYTES=0`（报告仍打印 bytes，gate 跳过）；agent/插件默认 0（范围 0–256MiB）；本机 `~/.dsh/wsl-agent.json` 0；workflow policy 测试
+- [x] 2. [probe] 启用护栏：SPS 宽高 160×120–8192×4320 解析+落库双层闸门；组播 4 MiB 字节上限；0 字节 500 ms 快失败 + 明确原因
+- [x] 3. [probe] 去掉 FPS 质量指标：探测结果/响应/extra 不写 fps；`state`/`SourceMeta` 丢弃历史 extra.fps；UI/导出过滤；六组合矩阵单测
+- [x] 4. [verify] WSL fmt + 全量测试（442 passed）；`gate(cf00aac)` 通过；构建 amd64（13,841,352 B，`overBudget=None`）与 mipsel（13,124,464 B）产物
+- [x] 5. [deploy] 备份并部署广东 `192.168.88.254`（amd64 `f79ef463…`，备份 `pre-guardrail-cf00aac-20261227-163028`）与湖南 `12.12.12.254`（mipsel `4fa46689…`，备份 `pre-guardrail-cf00aac-20261227-163244`）
+- [x] 6. [device-test] 两地 0 字节护栏实机（603–604 ms，临时频道已删）；广东 `#2/#15` 组播 UHD/HD/SD；湖南 `#2/#39/#70` 实机组播+单播 × UHD/HD/SD 六组合；API/导出无 fps 指标
+- [x] 7. [docs] 更新状态文档 §一/二/四/五/六/七/八/十、开发参考、台账、更新日志、todo
+- [ ] 8. [pending] 推送 `github/main`（待用户授权）；agent `POST /pull` 截断、RTSP 单播探测/FCC 探测握手/HEVC VUI 帧率为可选未做
+
+## Review（2026-12-27 16:45）
+
+- 代码提交：`08f44f5`（护栏/预算/移除 fps/矩阵测试）、`cf00aac`（历史 extra.fps 读取写回丢弃）。
+- 验证：WSL `cargo fmt --all -- --check`；`cargo test --workspace --no-fail-fast` **442 passed / 0 failed**（59/128/10/244/1）；`gate(cf00aac) sync→check→test` 通过（干净树）；`python3 tools/tests/test_release_workflow.py` 7 passed。
+- 产物：`omniiptv-engine-0.1.11-local-cf00aac-openwrt-amd64.tar.gz` 6,373,000 B sha256 `5fe18152…`（二进制 13,841,352 B `f79ef463…`）；`...-mipsel.tar.gz` 5,735,584 B sha256 `e86a03b0…`（二进制 13,124,464 B `4fa46689…`）。
+- 实机：两地 `/api/health` 200 0.1.11，控制台资源 200；0 字节护栏 603/604 ms；广东 `#2/#15` 组播 UHD/HD/SD + RTSP 不支持；湖南 `#2/#39/#70` 覆盖组播/单播 × UHD/HD/SD 全部六组合；`/iptv.m3u` 200 且无 `fps=/quality=/codec=/portal_tag=` 属性泄漏；临时测试频道清理，频道数 219/199。
+- 待办：未推送（本地领先 26+ 提交，待用户授权）；未修 agent `/pull` 截断；未做 RTSP 探测/FCC 握手/HEVC VUI；旧库未重测的 `-NNfps` 文本与旧 extra.fps 未批量迁移。
