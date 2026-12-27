@@ -99,7 +99,7 @@ dsh plugin --profile web install
 |---|---|---|
 | `/status` | **每次现取**（不缓存） | 门禁决策依赖"刚 commit 完立刻看到 HEAD"；省时间靠"不逐行 fork git"，不靠缓存状态 |
 | `/artifacts` | TTL 内回快照；**同一拍**的并发请求共用同一次 WSL 刷新；晚到的 `&force=1` 会在在飞的那次落地后**再补一次**（保证看到"我请求之后"的改动）；`&force=1` 还会等远端保留策略的删包完成 | 回包带 `at`/`ageMs`/`cached`/`refreshing`；远端清理的删包走异步 `wslSpawn`（过去 `execFileSync` 会堵事件循环） |
-| `/pull` | 流式异步（`.part` → rename） | 过去 `execFileSync(cat)` 同步读几 MB，正好发生在"刚出包、面板正在刷"的时刻 |
+| `/pull` | 盘符目录走 WSL 直接 `cp` 到 `/mnt/<drive>/.../.part`，核对字节数后 rename；非盘符路径退回流式 `cat` 同样严格校验 | 修掉 WSL1 `cat` stdout 管道截断到 6 MiB 的问题；历史半截本地文件会被重拉修复，大小不符一律删除并报错 |
 | `/health` | **先回旧值 + 后台刷新**（`&force=1` 才等新鲜的） | 回包带 `ageMs`/`stale`/`refreshing`；build 前的磁盘硬闸另用便宜的 `df` **现测**（不再只看几小时前的缓存） |
 | `/doctor`、`/net` | 显式动作，走 60s 缓存 | 面板按钮/设置页触发，不需要"永远最新" |
 
@@ -368,7 +368,7 @@ git config core.hooksPath .githooks
 | `GET  /gh-log?run=<id>` | **由本地 WSL 侧**拉取该 GitHub run 的日志报告（job/step 结论 + 关键错误行 + 尾部），`&tail=<n>` 调尾部行数、`&save=0` 不落盘 |
 | `GET  /gh-log?sha=<sha>` | 按提交定位：自动挑该提交的 run（**优先失败的**）；没有 run 时返回可读说明（日常 push 不触发 workflow） |
 | `GET  /artifacts` | 产物列表 = **WSL `dist/` ∪ 本地拉回目录**（每行带 `remote`/`local`/`localOnly`/`sizeMatch`/`del{ok,reason}`）：`&force=1` 强制现列；**TTL 内直接回快照**、同一拍的并发请求共用同一次 WSL 刷新；回包带 `at`/`ageMs`/`cached`/`refreshing`。"远端只保留最近 N 个"的删包动作**异步**执行（只看远端行、只删远端那份），且 **`&force=1` 会等它删完**（否则会看到"列表说删了、盘上还在"） |
-| `POST /pull` | `{name?}` 把产物**流式**拉回本地（`cat` → `<名字>.part` → rename，半截文件不会被当成"已拉回"；大小不符就不认）。过去是 `execFileSync(cat, maxBuffer:1GiB)` —— 每个包几 MB 会按住事件循环 |
+| `POST /pull` | `{name?}` 把产物拉回本地：默认经 WSL 直接 `cp` 到 Windows `.part` 再核对字节数并 rename（不走 stdout 管道，避免 WSL1 截断）；非盘符路径才退回流式 `cat`。大小不符会删除 `.part` 并计入 `failures`，已存在的截断文件会自动重拉修复 |
 | `POST /artifact-delete` | `{name\|names, scope:local\|remote\|both}` **先整份校验再动手**（非法名 → 400；**没通过验收 → 403 + `denied[]` 原因**；两种情况都**一个都不删**）。远端删除**一批一次** WSL 调用 |
 | `GET  /health` | **磁盘守护**：WSL 根分区余量 + `target`/`dist`/rustup 占用 + 阈值 + 建议；**先回旧值再后台刷新**（回包带 `ageMs`/`stale`/`refreshing`，`&force=1` 才等新鲜的 `du`）。根分区不足时 **build 会拒绝启动**（判定用**现测的 `df`**，不吃老缓存）；`&plain=1` 纯文本 |
 | `GET  /doctor` | **环境自检**：WSL/rustc/工具链 pin/clippy·rustfmt/交叉 target/zig/cargo-zigbuild/musl 包装/zstd/OpenWrt SDK/并发上限/远端/token/陈旧树 + **GitHub 通道**（`gh-access` 按 mode 判是否必须有可用通道；`gh-proxy`/`gh-mirror` 在对应模式下才作硬判）；失败项带可复制 hint；`&plain=1` 纯文本 |

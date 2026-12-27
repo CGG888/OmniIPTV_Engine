@@ -15,7 +15,7 @@
 //! The probe therefore returns **as soon as an SPS parses** and is bounded by a
 //! caller-supplied timeout instead of a fixed capture window.
 
-use std::net::Ipv4Addr;
+use std::net::{Ipv4Addr, SocketAddr};
 use std::time::{Duration, Instant};
 
 use crate::sps::{parse_sps, VideoInfo};
@@ -33,6 +33,9 @@ pub const MULTICAST_MAX_BYTES: u64 = 4 << 20;
 /// Guardrail: give up early when a multicast probe received zero bytes (group
 /// unreachable / no traffic) instead of waiting out the full timeout.
 pub const MULTICAST_EMPTY_TIMEOUT_MS: u64 = 500;
+/// How much of the probe timeout may be spent on the FCC fast-start burst
+/// before falling back to a plain IGMP join.
+pub const FCC_PROBE_BUDGET_MS: u64 = 800;
 
 /// What a probe learned about one source.
 #[derive(Debug, Clone, Default)]
@@ -301,6 +304,10 @@ pub struct MulticastProbeCfg {
     pub timeout: Duration,
     pub interface_ip: Ipv4Addr,
     pub interface_name: Option<String>,
+    /// Optional `?fcc=ip:port` endpoint; when present the probe first tries the
+    /// operator's FCC unicast burst (starts on an IDR, so the SPS arrives in
+    /// the first datagram) and falls back to a plain IGMP join on refusal.
+    pub fcc_server: Option<SocketAddr>,
 }
 
 impl Default for MulticastProbeCfg {
@@ -309,8 +316,70 @@ impl Default for MulticastProbeCfg {
             timeout: Duration::from_millis(2000),
             interface_ip: Ipv4Addr::UNSPECIFIED,
             interface_name: None,
+            fcc_server: None,
         }
     }
+}
+
+/// One bounded FCC fast-start attempt for a probe.
+///
+/// Reuses the production [`crate::fcc::Session`] state machine (FMT 2 request,
+/// redirect handling, media-port probing) but stops at the first parsable SPS
+/// and always sends the FMT 5 termination when the server was accepted. Any
+/// refusal, timeout or malformed burst returns `None` so the caller falls back
+/// to the plain multicast join.
+async fn probe_fcc_burst(
+    group: Ipv4Addr,
+    port: u16,
+    server: SocketAddr,
+    cfg: &MulticastProbeCfg,
+    budget: Duration,
+) -> Option<(VideoInfo, u64, Option<f64>)> {
+    use std::io::ErrorKind;
+
+    let mut sess =
+        crate::fcc::Session::start(group, port, server, cfg.interface_name.as_deref()).ok()?;
+    let deadline = Instant::now() + budget;
+    let mut finder = SpsFinder::new();
+    let mut buf = vec![0u8; 65536];
+    let mut bytes = 0u64;
+    let result = loop {
+        if Instant::now() >= deadline {
+            break None;
+        }
+        match sess.recv_from(&mut buf) {
+            Ok((n, _)) => {
+                match sess.on_datagram(&buf[..n]) {
+                    crate::fcc::Action::ForwardMedia => {
+                        if let Some(ts) = crate::channel::fcc_media_payload(&buf[..n]) {
+                            bytes += ts.len() as u64;
+                            if let Some(info) = finder.feed(ts) {
+                                break Some((info, bytes, finder.fps_from_pts()));
+                            }
+                            if bytes >= MULTICAST_MAX_BYTES {
+                                break None;
+                            }
+                        }
+                    }
+                    crate::fcc::Action::SwitchToMulticast => break None,
+                    crate::fcc::Action::ResendRequest => {
+                        let _ = sess.resend_request();
+                    }
+                    crate::fcc::Action::Ignore => {}
+                }
+                sess.reprobe();
+            }
+            Err(ref e) if e.kind() == ErrorKind::WouldBlock => {
+                tokio::time::sleep(Duration::from_millis(2)).await;
+                sess.reprobe();
+            }
+            Err(_) => break None,
+        }
+    };
+    if sess.should_terminate() {
+        sess.send_term(0);
+    }
+    result
 }
 
 /// Join one multicast group and read its SPS.
@@ -326,6 +395,22 @@ pub async fn probe_multicast(
     let started = Instant::now();
     let mut out = ProbeOutcome::default();
 
+    // Fast start: the FCC unicast burst begins on an IDR, so the SPS is in its
+    // first datagram instead of waiting for the next multicast IDR.
+    if let Some(server) = cfg.fcc_server {
+        let budget = cfg.timeout.min(Duration::from_millis(FCC_PROBE_BUDGET_MS));
+        if let Some((info, bytes, fps_from_pts)) =
+            probe_fcc_burst(group, port, server, cfg, budget).await
+        {
+            out.info = Some(info);
+            out.fps_from_pts = fps_from_pts;
+            out.bytes = bytes;
+            out.elapsed = started.elapsed();
+            return Ok(out);
+        }
+    }
+
+    let mcast_started = Instant::now();
     let config = crate::config::MulticastConfig {
         multicast_ip: group,
         port,
@@ -346,7 +431,7 @@ pub async fn probe_multicast(
         .min(Duration::from_millis(MULTICAST_EMPTY_TIMEOUT_MS));
     let mut hit_byte_cap = false;
     while started.elapsed() < cfg.timeout {
-        if out.bytes == 0 && started.elapsed() >= empty_deadline {
+        if out.bytes == 0 && mcast_started.elapsed() >= empty_deadline {
             break;
         }
         let remaining = cfg.timeout.saturating_sub(started.elapsed());
@@ -573,5 +658,59 @@ mod tests {
         );
         assert!(timeout.contains("2000 ms"), "{timeout}");
         assert!(timeout.contains("512 字节"), "{timeout}");
+    }
+
+    #[tokio::test]
+    async fn fcc_burst_finds_sps_in_first_unicast_media() {
+        use std::net::SocketAddrV4;
+        use tokio::net::UdpSocket;
+
+        const PK_REQ_LEN: usize = 40;
+        let server = UdpSocket::bind("127.0.0.1:0").await.expect("udp server");
+        let server_addr = server.local_addr().expect("server addr");
+        let server_port = server_addr.port();
+        let mcast = Ipv4Addr::new(239, 76, 253, 151);
+        let ts = ts_with_sps(H264_SPS, 0x1B);
+        let task = tokio::spawn(async move {
+            let mut req = [0u8; 512];
+            let (n, client) = server.recv_from(&mut req).await.expect("request");
+            assert!(n >= PK_REQ_LEN);
+            assert_eq!(req[0] & 0x1F, 2, "FMT 2 request");
+            let client_port = u16::from_be_bytes([req[16], req[17]]);
+            let mut resp = [0u8; 40];
+            resp[0] = 0x83; // FMT 3
+            resp[1] = 205; // RTCP RTPFB
+            resp[13] = 2; // unicast is coming
+            resp[14..16].copy_from_slice(&server_port.to_be_bytes());
+            resp[16..18].copy_from_slice(&client_port.to_be_bytes());
+            resp[20..24].copy_from_slice(&[127, 0, 0, 1]);
+            server.send_to(&resp, client).await.expect("fmt3");
+            // RTP/MPEG-TS burst: 12-byte RTP header + the SPS-bearing TS.
+            let mut rtp = vec![0x80u8, 33, 0, 1, 0, 0, 0, 0, 0, 0, 0, 1];
+            rtp.extend_from_slice(&ts);
+            server.send_to(&rtp, client).await.expect("media");
+        });
+
+        let cfg = MulticastProbeCfg {
+            timeout: Duration::from_millis(600),
+            interface_ip: Ipv4Addr::UNSPECIFIED,
+            interface_name: None,
+            fcc_server: Some(server_addr),
+        };
+        let got = probe_fcc_burst(
+            mcast,
+            9000,
+            SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::new(127, 0, 0, 1), server_port)),
+            &cfg,
+            Duration::from_millis(400),
+        )
+        .await
+        .expect("fcc burst sps");
+        assert_eq!(
+            (got.0.codec, got.0.width, got.0.height),
+            ("h264", 1920, 1080)
+        );
+        assert!(got.1 >= 564, "bytes={}", got.1);
+        task.await.expect("mock fcc task");
     }
 }

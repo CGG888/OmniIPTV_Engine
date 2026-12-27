@@ -2925,14 +2925,53 @@ async function pullArtifacts(announce = true, only = '') {
   }
   mkdirSync(PULL_DIR, { recursive: true });
   let copied = 0, skipped = 0;
+  const failures = [];
   for (const a of want) {
     const wslName = String(a.raw || a.name).replace(/"/g, '');
     if (!/^[A-Za-z0-9._\r-]+\.tar\.gz$/.test(wslName) || wslName.includes('/')) continue;
     const target = join(PULL_DIR, a.name);
-    // 已经拉过就跳过（2026-12-12 用户要求"先放开大小控制"：不再按大小重拉；
-    // 半截文件现在会由 mismatch 告警暴露，而不是无限重拷几 MB 全量）
-    try { if (existsSync(target)) { skipped += 1; continue; } } catch { /* 读不到就当没拉过 */ }
+    const expected = Number(a.size) || 0;
+    // 已存在且大小正确才跳过；历史截断文件（例如旧的 6 MiB 截断）会被重拉修复。
+    try {
+      if (existsSync(target)) {
+        const have = statSync(target).size;
+        if (!expected || have === expected) { skipped += 1; continue; }
+        rmSync(target, { force: true });
+      }
+    } catch { /* 读不到就当没拉过 */ }
     const tmp = `${target}.part`;
+    try { rmSync(tmp, { force: true }); } catch { /* 忽略 */ }
+    const fail = (why) => {
+      try { rmSync(tmp, { force: true }); } catch { /* 忽略 */ }
+      failures.push(`${a.name}：${why}`);
+      push(`拉回失败 ${a.name}：${why}`, 'error');
+    };
+    // WSL1 的 `bash -lc cat` 大包 stdout 管道在本 agent 里曾截断到 6 MiB
+    // （6,291,456 B）。盘符路径优先让 WSL 直接写入 `/mnt/<drive>/.../.part`，
+    // 不再经 stdout 管道；写完后严格校验字节数，大小不符绝不落地。
+    if (/^[A-Za-z]:[\\/]/.test(PULL_DIR)) {
+      const wslTmp = winPathToWsl(tmp);
+      const r = await wslRun(
+        `mkdir -p ${shq(dirname(wslTmp))} && cp -f -- "$HOME/${WSL_HOME_REPO}/dist/${wslName}" ${shq(wslTmp)}`,
+      );
+      if (r.code !== 0) {
+        fail(`WSL 直接复制失败（exit=${r.code}）：${String(r.out).trim().split('\n')[0] || '（无输出）'}`);
+        continue;
+      }
+      let got = 0;
+      try { got = statSync(tmp).size; } catch { /* 下面按 0 处理 */ }
+      if (expected && got !== expected) {
+        fail(`大小不符 ${got} != ${expected}（已删除半截文件）`);
+        continue;
+      }
+      try {
+        renameSync(tmp, target);
+        copied += 1;
+        push(`已拉回：${a.name} → ${target}（${got} B）`, 'ok');
+      } catch (e) { fail(String(e.message)); }
+      continue;
+    }
+    // 非盘符路径（UNC / 相对目录）退回流式 cat，但同样严格校验大小。
     const res = await new Promise((resolve) => {
       // 必须经 shell 读文件：`wsl -e cat $HOME/...` **不会展开 $HOME**（-e 不经过 shell）
       const child = wslSpawn(`cat "$HOME/${WSL_HOME_REPO}/dist/${wslName}"`);
@@ -2946,27 +2985,24 @@ async function pullArtifacts(announce = true, only = '') {
       child.on('error', (e) => { failed = failed || String(e.message); });
       child.on('close', (code) => {
         out.end(() => {
-          if (code !== 0 || failed) { try { rmSync(tmp, { force: true }); } catch { /* 忽略 */ } return resolve({ ok: false, why: failed || `exit=${code}` }); }
+          if (code !== 0 || failed) return resolve({ ok: false, why: failed || `exit=${code}` });
           try {
-            // ★ 2026-12-12 用户要求"先放开大小控制"：大小对不上**照样落地**（面板的
-            //   `sizeMatch=false` 会标出来），不再 rmSync 丢掉——实测 WSL `cat` 管道
-            //   会截短几 MB 的包，原来的"大小不符就删"让自动拉回永远失败。
-            const mismatch = Number(a.size) && bytes !== Number(a.size);
+            const got = statSync(tmp).size;
+            if (expected && got !== expected) return resolve({ ok: false, why: `大小不符 ${got} != ${expected}（已删除半截文件）` });
             renameSync(tmp, target);
-            resolve({ ok: true, bytes, mismatch: mismatch ? `${bytes} != ${a.size}` : '' });
-          } catch (e) { try { rmSync(tmp, { force: true }); } catch { /* 忽略 */ } resolve({ ok: false, why: String(e.message) }); }
+            resolve({ ok: true, bytes: got });
+          } catch (e) { resolve({ ok: false, why: String(e.message) }); }
         });
       });
     });
     if (res.ok) {
       copied += 1;
-      if (res.mismatch) push(`已拉回（大小不符 ${a.name}：${res.mismatch}，按用户要求先放开校验）`, 'warn');
-      else push(`已拉回：${a.name} → ${target}`, 'ok');
-    } else push(`拉回失败 ${a.name}：${res.why}`, 'error');
+      push(`已拉回：${a.name} → ${target}（${res.bytes} B）`, 'ok');
+    } else fail(res.why);
   }
-  if (announce) push(`拉回完成：新拷 ${copied} 个、跳过 ${skipped} 个（已存在且大小一致）`, copied || skipped ? 'ok' : 'warn');
+  if (announce) push(`拉回完成：新拷 ${copied} 个、跳过 ${skipped} 个${failures.length ? `、失败 ${failures.length} 个` : ''}`, failures.length ? 'error' : (copied || skipped ? 'ok' : 'warn'));
   refreshArtifacts();
-  return { ok: true, copied, skipped };
+  return { ok: failures.length === 0, copied, skipped, failed: failures.length, failures };
 }
 
 /** explorer.exe 的绝对路径。**不能依赖 PATH**：agent 由 DSH 拉起，环境里的 PATH 未必含

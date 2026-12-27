@@ -28,10 +28,16 @@ use omni_core_network::quality_probe::{
 
 use super::handlers::ApiResponse;
 use super::state::AppState;
+use crate::upstream;
+use crate::upstream_policy::UpstreamPolicy;
 
 /// Hard cap on bytes read from a unicast source (a probe that never finds an
 /// SPS must not download an endless segment).
 const MAX_HTTP_BYTES: usize = 8 << 20;
+/// Hard cap on transport-stream bytes read from an RTSP interleaved session.
+const MAX_RTSP_BYTES: u64 = 4 << 20;
+/// DESCRIBE redirects followed before giving up (matches the `/rtsp/*` relay).
+const RTSP_PROBE_MAX_REDIRECTS: usize = 3;
 
 /// Effective probe configuration.
 #[derive(Debug, Clone)]
@@ -44,10 +50,18 @@ pub struct ProbeCfg {
     /// requests out the IPTV line, exactly like the engine's own `/http/*`
     /// upstream path — otherwise the operator never answers.
     pub unicast_interface: Option<String>,
+    /// Same destination policy as the `/http/*` / `/rtsp/*` proxy: private
+    /// RTSP/HTTP origins require `[network] upstream_private_allowlist`.
+    pub upstream_policy: Arc<UpstreamPolicy>,
+    /// `[network] upstream_user_agent` override for the RTSP probe UA.
+    pub upstream_user_agent: Option<String>,
 }
 
 impl ProbeCfg {
-    pub fn from_settings(s: &omni_core_logic::settings::Settings) -> Self {
+    pub fn from_settings(
+        s: &omni_core_logic::settings::Settings,
+        upstream_policy: Arc<UpstreamPolicy>,
+    ) -> Self {
         Self {
             enabled: s.network.quality_probe_enabled,
             timeout: Duration::from_millis(
@@ -56,6 +70,8 @@ impl ProbeCfg {
             concurrency: s.network.quality_probe_concurrency.clamp(1, 16) as usize,
             multicast_interface: s.network.multicast_interface.clone(),
             unicast_interface: s.network.unicast_interface.clone(),
+            upstream_policy,
+            upstream_user_agent: s.network.upstream_user_agent.clone(),
         }
     }
 }
@@ -107,22 +123,30 @@ pub async fn probe_source(url: &str, cfg: &ProbeCfg) -> Result<ProbeOutcome, Str
             .as_deref()
             .and_then(omni_core_network::iface::ipv4_of)
             .unwrap_or(std::net::Ipv4Addr::UNSPECIFIED);
+        let fcc_server = crate::iptv_interface::fcc_from_url(strip_tail(url))
+            .and_then(|v| v.parse::<std::net::SocketAddr>().ok());
         let mcfg = MulticastProbeCfg {
             timeout: cfg.timeout,
             interface_ip: iface_ip,
             interface_name: cfg.multicast_interface.clone(),
+            fcc_server,
         };
         return probe_multicast(group, port, &mcfg)
             .await
             .map_err(|e| format!("组播探测失败：{}", e));
     }
-    if url.trim().to_ascii_lowercase().starts_with("http") {
+    let trimmed = url.trim();
+    let lower = trimmed.to_ascii_lowercase();
+    if lower.starts_with("http") {
         return probe_http(
-            strip_tail(url.trim()),
+            strip_tail(trimmed),
             cfg.timeout,
             cfg.unicast_interface.as_deref(),
         )
         .await;
+    }
+    if lower.starts_with("rtsp://") {
+        return probe_rtsp(strip_tail(trimmed), cfg).await;
     }
     Err(format!("不支持的源类型：{}", url))
 }
@@ -223,6 +247,311 @@ async fn probe_http(
         ));
     }
     Ok(out)
+}
+
+/// Resolve an SDP `a=control:` value against the RTSP base URL.
+///
+/// An absolute `rtsp://` URL is used as-is; a root-relative path keeps the
+/// base authority; anything else is resolved relative to the base URL's
+/// directory (the SDP session-level or media-level control attribute).
+fn resolve_sdp_control(base: &str, control: &str) -> String {
+    let control = control.trim();
+    if control.to_ascii_lowercase().starts_with("rtsp://") {
+        return control.to_string();
+    }
+    let scheme_end = base.find("://").map(|i| i + 3).unwrap_or(0);
+    let rest = &base[scheme_end..];
+    let (origin, path) = match rest.find('/') {
+        Some(i) => (&base[..scheme_end + i], &rest[i..]),
+        None => (base, "/"),
+    };
+    if control.starts_with('/') {
+        return format!("{}{}", origin, control);
+    }
+    let path_no_query = path.split('?').next().unwrap_or(path);
+    let dir = if path_no_query.ends_with('/') {
+        path_no_query
+    } else {
+        match path_no_query.rfind('/') {
+            Some(i) => &path_no_query[..=i],
+            None => "/",
+        }
+    };
+    format!("{}{}{}", origin, dir, control)
+}
+
+/// Pick the video track's SETUP URL from an SDP body.
+///
+/// Standard RTSP servers put `a=control:trackID=…` inside the `m=video`
+/// section and expect SETUP on that track URL; servers that omit it (the
+/// operator `.smil` endpoints) fall back to the target URL itself.
+fn sdp_video_control(sdp: &str, base: &str) -> Option<String> {
+    let mut in_video = false;
+    for raw in sdp.lines() {
+        let line = raw.trim_end_matches('\r');
+        if let Some(media) = line.strip_prefix("m=") {
+            in_video = media.starts_with("video");
+            if !in_video {
+                continue;
+            }
+        }
+        if in_video {
+            if let Some(control) = line.strip_prefix("a=control:") {
+                let control = control.trim();
+                if !control.is_empty() && control != "*" {
+                    return Some(resolve_sdp_control(base, control));
+                }
+            }
+        }
+    }
+    None
+}
+
+/// Probe a unicast RTSP source over TCP-interleaved RTP.
+///
+/// Mirrors the `/rtsp/*` relay handshake: DESCRIBE (following 3xx Location,
+/// bounded), optional SDP track control, SETUP `RTP/AVP/TCP;unicast;
+/// interleaved=0-1`, PLAY, then strip the interleaved `$` framing and RTP
+/// headers until the first SPS parses. Bounded by the configured timeout and a
+/// 4 MiB media byte cap; any DESCRIBE/SETUP/PLAY failure returns a clear
+/// reason and writes nothing.
+async fn probe_rtsp(url: &str, cfg: &ProbeCfg) -> Result<ProbeOutcome, String> {
+    use tokio::io::AsyncReadExt;
+
+    let started = Instant::now();
+    let deadline = started + cfg.timeout;
+    let remaining = || deadline.saturating_duration_since(Instant::now());
+
+    let mut target = upstream::parse_rtsp_url(url)
+        .ok_or_else(|| format!("无效的 RTSP 地址：{}", redact_userinfo(url)))?;
+    let iface = cfg.unicast_interface.as_deref();
+    let mut client: Option<upstream::RtspClient> = None;
+    let mut describe = None;
+    for hop in 0..=RTSP_PROBE_MAX_REDIRECTS {
+        let rem = remaining();
+        if rem.is_zero() {
+            return Err(format!(
+                "RTSP 探测超时（{} ms）：DESCRIBE 未完成",
+                cfg.timeout.as_millis()
+            ));
+        }
+        let mut candidate = tokio::time::timeout(
+            rem,
+            upstream::RtspClient::connect(&target.host, target.port, iface, &cfg.upstream_policy),
+        )
+        .await
+        .map_err(|_| format!("RTSP 连接超时：{}:{}", target.host, target.port))?
+        .map_err(|e| format!("RTSP 连接 {}:{} 失败：{}", target.host, target.port, e))?;
+        if let Some(ua) = cfg.upstream_user_agent.as_deref() {
+            candidate.set_user_agent(ua);
+        }
+        let reply = tokio::time::timeout(
+            remaining(),
+            candidate.request(
+                "DESCRIBE",
+                &target.url(),
+                None,
+                &[("Accept", "application/sdp")],
+            ),
+        )
+        .await
+        .map_err(|_| format!("RTSP DESCRIBE 超时（{} ms）", cfg.timeout.as_millis()))?
+        .map_err(|e| format!("RTSP DESCRIBE 失败：{}", e))?;
+        if (300..400).contains(&reply.status) {
+            let location = reply
+                .header("location")
+                .map(str::to_string)
+                .ok_or_else(|| format!("RTSP DESCRIBE 重定向 {} 但缺少 Location", reply.status))?;
+            if hop == RTSP_PROBE_MAX_REDIRECTS {
+                return Err(format!(
+                    "RTSP DESCRIBE 重定向超过 {} 次",
+                    RTSP_PROBE_MAX_REDIRECTS
+                ));
+            }
+            target = upstream::resolve_rtsp_redirect(&target, &location)
+                .map_err(|e| format!("RTSP 重定向无效：{}", e))?;
+            continue;
+        }
+        if !(200..300).contains(&reply.status) {
+            return Err(format!("RTSP DESCRIBE 返回 {}", reply.status));
+        }
+        describe = Some(reply);
+        client = Some(candidate);
+        break;
+    }
+    let describe = describe.ok_or_else(|| "RTSP DESCRIBE 未取得有效响应".to_string())?;
+    let mut client = client.expect("client is set with describe");
+
+    let target_url = target.url();
+    let base = describe
+        .header("content-base")
+        .map(str::to_string)
+        .unwrap_or_else(|| target_url.clone());
+    let sdp = String::from_utf8_lossy(&describe.body);
+    let setup_url = sdp_video_control(&sdp, &base).unwrap_or_else(|| target_url.clone());
+
+    let setup = tokio::time::timeout(
+        remaining(),
+        client.request(
+            "SETUP",
+            &setup_url,
+            None,
+            &[("Transport", "RTP/AVP/TCP;unicast;interleaved=0-1")],
+        ),
+    )
+    .await
+    .map_err(|_| format!("RTSP SETUP 超时（{} ms）", cfg.timeout.as_millis()))?
+    .map_err(|e| format!("RTSP SETUP 失败：{}", e))?;
+    if !(200..300).contains(&setup.status) {
+        return Err(format!(
+            "RTSP SETUP 返回 {}（该源可能只接受 UDP 传输）",
+            setup.status
+        ));
+    }
+    let transport = setup.header("transport").unwrap_or("").to_string();
+    let Some((rtp_channel, _rtcp_channel)) = upstream::interleaved_channels(&transport) else {
+        return Err(format!(
+            "RTSP SETUP 未协商 TCP 交织传输（{}）",
+            if transport.is_empty() {
+                "无 Transport"
+            } else {
+                transport.as_str()
+            }
+        ));
+    };
+    let session = setup
+        .header("session")
+        .map(|s| s.split(';').next().unwrap_or(s).trim().to_string());
+
+    let play = tokio::time::timeout(
+        remaining(),
+        client.request(
+            "PLAY",
+            &target_url,
+            session.as_deref(),
+            &[("Range", "npt=0.000-")],
+        ),
+    )
+    .await
+    .map_err(|_| format!("RTSP PLAY 超时（{} ms）", cfg.timeout.as_millis()))?
+    .map_err(|e| format!("RTSP PLAY 失败：{}", e))?;
+    if !(200..300).contains(&play.status) {
+        return Err(format!("RTSP PLAY 返回 {}", play.status));
+    }
+
+    let (mut tcp, initial) = client.into_parts();
+    let mut buf = initial;
+    let mut finder = SpsFinder::new();
+    let mut bytes: u64 = 0;
+    let mut hit_cap = false;
+    let mut eof = false;
+    let mut read_err: Option<String> = None;
+    let mut found = None;
+    let mut read_buf = [0u8; 64 * 1024];
+    'probe: loop {
+        // Drain every complete interleaved frame currently buffered.
+        loop {
+            if let Some((channel, len, total)) = upstream::parse_interleaved(&buf) {
+                let payload = buf[4..4 + len].to_vec();
+                buf.drain(..total);
+                if channel != rtp_channel {
+                    continue;
+                }
+                let ts = omni_core_network::strip_rtp_payload(&payload);
+                if ts.is_empty() {
+                    continue;
+                }
+                bytes += ts.len() as u64;
+                if let Some(info) = finder.feed(ts) {
+                    found = Some(info);
+                    break 'probe;
+                }
+                if bytes >= MAX_RTSP_BYTES {
+                    hit_cap = true;
+                    break 'probe;
+                }
+                continue;
+            }
+            if buf.first() == Some(&0x24) {
+                break; // incomplete `$` frame: read more bytes
+            }
+            match buf.iter().position(|b| *b == 0x24) {
+                Some(pos) => {
+                    buf.drain(..pos);
+                    continue;
+                }
+                None => {
+                    let keep = buf.len().saturating_sub(3);
+                    buf.drain(..keep);
+                    break;
+                }
+            }
+        }
+        let elapsed = started.elapsed();
+        if elapsed >= cfg.timeout {
+            break;
+        }
+        let wait = cfg.timeout - elapsed;
+        match tokio::time::timeout(wait, tcp.read(&mut read_buf)).await {
+            Ok(Ok(0)) => {
+                eof = true;
+                break;
+            }
+            Ok(Ok(n)) => buf.extend_from_slice(&read_buf[..n]),
+            Ok(Err(e)) => {
+                read_err = Some(e.to_string());
+                break;
+            }
+            Err(_) => break,
+        }
+    }
+
+    let elapsed = started.elapsed();
+    let mut out = ProbeOutcome {
+        info: found,
+        fps_from_pts: finder.fps_from_pts(),
+        bytes,
+        elapsed,
+        reason: None,
+    };
+    if out.info.is_none() {
+        out.reason = Some(if hit_cap {
+            format!(
+                "RTSP 读取达到上限 {} MiB，仍未解析到 SPS（已收 {} 字节，耗时 {} ms）",
+                MAX_RTSP_BYTES / (1024 * 1024),
+                bytes,
+                elapsed.as_millis()
+            )
+        } else if let Some(e) = read_err {
+            format!("RTSP 读取失败：{}（已收 {} 字节）", e, bytes)
+        } else if eof && bytes == 0 {
+            format!(
+                "RTSP 连接提前关闭（{} ms，未收到媒体数据）",
+                elapsed.as_millis()
+            )
+        } else {
+            format!(
+                "RTSP {} ms 内未解析到 SPS（已收 {} 字节）",
+                cfg.timeout.as_millis(),
+                bytes
+            )
+        });
+    }
+    Ok(out)
+}
+
+/// Hide `user:pass@` when reporting a malformed/refused URL.
+fn redact_userinfo(url: &str) -> String {
+    match url.find("://") {
+        Some(i) => {
+            let rest = &url[i + 3..];
+            match rest.split_once('@') {
+                Some((_, host)) => format!("{}://{}", &url[..i], host),
+                None => url.to_string(),
+            }
+        }
+        None => url.to_string(),
+    }
 }
 
 /// Resolve a possibly relative playlist URI against the playlist URL.
@@ -427,7 +756,7 @@ pub async fn probe_channel_handler(
     Path(channel_id): Path<i64>,
     Query(params): Query<std::collections::HashMap<String, String>>,
 ) -> impl IntoResponse {
-    let cfg = ProbeCfg::from_settings(&state.settings);
+    let cfg = ProbeCfg::from_settings(&state.settings, Arc::clone(&state.upstream_policy));
     if !cfg.enabled {
         return ApiResponse::<Value>::error_with_status(
             axum::http::StatusCode::BAD_REQUEST,
@@ -485,7 +814,7 @@ pub async fn probe_all_handler(
     State(state): State<Arc<AppState>>,
     Query(params): Query<std::collections::HashMap<String, String>>,
 ) -> impl IntoResponse {
-    let cfg = ProbeCfg::from_settings(&state.settings);
+    let cfg = ProbeCfg::from_settings(&state.settings, Arc::clone(&state.upstream_policy));
     if !cfg.enabled {
         return ApiResponse::<Value>::error_with_status(
             axum::http::StatusCode::BAD_REQUEST,
@@ -862,5 +1191,146 @@ mod tests {
                 "nothing written for {width}x{height}"
             );
         }
+    }
+
+    fn ts_with_h264_sps() -> Vec<u8> {
+        const TS_PACKET: usize = 188;
+        fn packet(pid: u16, pusi: bool, payload: &[u8]) -> Vec<u8> {
+            let mut p = vec![0u8; TS_PACKET];
+            p[0] = 0x47;
+            p[1] = ((pusi as u8) << 6) | ((pid >> 8) as u8 & 0x1F);
+            p[2] = (pid & 0xFF) as u8;
+            p[3] = 0x10;
+            let n = payload.len().min(TS_PACKET - 4);
+            p[4..4 + n].copy_from_slice(&payload[..n]);
+            p
+        }
+        const H264_SPS: &[u8] = &[
+            0x67, 0x64, 0x00, 0x29, 0xac, 0x2b, 0x40, 0x3c, 0x02, 0x23, 0xef, 0x01, 0x10, 0x00,
+            0x00, 0x3e, 0x80, 0x00, 0x0c, 0x35, 0x0e, 0x00, 0x00, 0x30, 0x1e, 0xe6, 0x20, 0x00,
+            0x02, 0xb4, 0x62, 0x6e, 0xf2, 0xe0, 0xf8, 0xe1, 0x35, 0x00, 0x00,
+        ];
+        let mut out = Vec::new();
+        let pat: Vec<u8> = vec![
+            0x00, 0xB0, 0x0D, 0x00, 0x01, 0xC1, 0x00, 0x00, 0x00, 0x01, 0xF0, 0x00, 0x00, 0x00,
+            0x00, 0x00,
+        ];
+        let mut pat_payload = vec![0x00u8];
+        pat_payload.extend_from_slice(&pat);
+        out.extend(packet(0, true, &pat_payload));
+        let pmt: Vec<u8> = vec![
+            0x02, 0xB0, 0x12, 0x00, 0x01, 0xC1, 0x00, 0x00, 0xE1, 0x00, 0xF0, 0x00, 0x1B, 0xE1,
+            0x00, 0xF0, 0x00, 0x00, 0x00, 0x00,
+        ];
+        let mut pmt_payload = vec![0x00u8];
+        pmt_payload.extend_from_slice(&pmt);
+        out.extend(packet(0x1000, true, &pmt_payload));
+        let mut es = vec![0u8, 0, 0, 1];
+        es.extend_from_slice(H264_SPS);
+        let mut pes = vec![0x00, 0x00, 0x01, 0xE0, 0x00, 0x00, 0x80, 0x80, 0x05];
+        pes.extend_from_slice(&[0x21, 0x00, 0x01, 0x00, 0x01]);
+        pes.extend_from_slice(&es);
+        out.extend(packet(0x0100, true, &pes));
+        out
+    }
+
+    #[test]
+    fn resolves_sdp_video_control_values() {
+        let sdp = "v=0\r\nm=audio 0 RTP/AVP 14\r\na=control:audio\r\nm=video 0 RTP/AVP 33\r\na=control:trackID=1\r\n";
+        assert_eq!(
+            sdp_video_control(sdp, "rtsp://h:554/live/index.smil").as_deref(),
+            Some("rtsp://h:554/live/trackID=1")
+        );
+        assert_eq!(
+            sdp_video_control(
+                "m=video 0 RTP/AVP 33\r\na=control:rtsp://edge/v",
+                "rtsp://h/a"
+            )
+            .as_deref(),
+            Some("rtsp://edge/v")
+        );
+        assert_eq!(
+            sdp_video_control("m=video 0 RTP/AVP 33\r\n", "rtsp://h/a"),
+            None
+        );
+    }
+
+    #[tokio::test]
+    async fn rtsp_probe_reads_interleaved_sps_via_sdp_track_control() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let ts = ts_with_h264_sps();
+        let server = tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut buf = Vec::new();
+            let mut media_sent = false;
+            for _ in 0..3 {
+                let head = loop {
+                    if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                        let head = String::from_utf8_lossy(&buf[..pos]).to_string();
+                        buf.drain(..pos + 4);
+                        break head;
+                    }
+                    let mut tmp = [0u8; 4096];
+                    let n = sock.read(&mut tmp).await.unwrap();
+                    assert!(n > 0, "client closed before handshake finished");
+                    buf.extend_from_slice(&tmp[..n]);
+                };
+                let first = head.lines().next().unwrap_or("");
+                let method = first.split_whitespace().next().unwrap_or("");
+                match method {
+                    "DESCRIBE" => {
+                        let body = "v=0\r\nm=video 0 RTP/AVP 33\r\na=control:trackID=1\r\n";
+                        let resp = format!(
+                            "RTSP/1.0 200 OK\r\nCSeq: 2\r\nContent-Type: application/sdp\r\nContent-Length: {}\r\n\r\n{}",
+                            body.len(),
+                            body
+                        );
+                        sock.write_all(resp.as_bytes()).await.unwrap();
+                    }
+                    "SETUP" => {
+                        assert!(first.contains("/live/trackID=1"), "SETUP {first}");
+                        let resp = "RTSP/1.0 200 OK\r\nCSeq: 3\r\nTransport: RTP/AVP/TCP;unicast;interleaved=0-1\r\nSession: 12345678\r\n\r\n";
+                        sock.write_all(resp.as_bytes()).await.unwrap();
+                    }
+                    "PLAY" => {
+                        assert!(first.contains("/live/index.smil"), "PLAY {first}");
+                        let resp = "RTSP/1.0 200 OK\r\nCSeq: 4\r\nSession: 12345678\r\n\r\n";
+                        sock.write_all(resp.as_bytes()).await.unwrap();
+                        let mut rtp = vec![0x80u8, 33, 0, 1, 0, 0, 0, 0, 0, 0, 0, 1];
+                        rtp.extend_from_slice(&ts);
+                        let len = u16::try_from(rtp.len()).unwrap();
+                        let frame = [
+                            &[0x24, 0, len.to_be_bytes()[0], len.to_be_bytes()[1]][..],
+                            &rtp,
+                        ]
+                        .concat();
+                        sock.write_all(&frame).await.unwrap();
+                        media_sent = true;
+                        break;
+                    }
+                    other => panic!("unexpected RTSP method {other}"),
+                }
+            }
+            assert!(media_sent);
+        });
+        let cfg = ProbeCfg {
+            enabled: true,
+            timeout: Duration::from_secs(2),
+            concurrency: 1,
+            multicast_interface: None,
+            unicast_interface: None,
+            upstream_policy: Arc::new(UpstreamPolicy::from_allowlist(&["127.0.0.0/8".into()])),
+            upstream_user_agent: None,
+        };
+        let outcome = probe_source(&format!("rtsp://{}/live/index.smil$单播-HD", addr), &cfg)
+            .await
+            .expect("rtsp probe");
+        let info = outcome.info.expect("sps");
+        assert_eq!((info.codec, info.width, info.height), ("h264", 1920, 1080));
+        assert!(outcome.reason.is_none(), "{:?}", outcome.reason);
+        assert!(outcome.bytes >= 564);
+        server.await.unwrap();
     }
 }
