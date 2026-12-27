@@ -944,6 +944,14 @@
             <input type="text" id="iptvUrl" spellcheck="false" placeholder="http(s)://… 带分组的 M3U 地址">
           </div>
 
+          <!-- Supplement-only artwork override. Left empty, the capture keeps the
+               playlist's own tvg-logo and falls back to the official account's
+               template of the same service region. -->
+          <div class="iptv-field iptv-span-2" data-iptv-supplement-only style="display:none">
+            <label class="iptv-label" for="iptvSuppLogoTpl">台标模板（第三方库） <span class="iptv-optional">留空 = 沿用列表台标，缺失时继承同地区官方源模板</span></label>
+            <input type="text" id="iptvSuppLogoTpl" spellcheck="false" placeholder="留空则优先用列表自带 tvg-logo，缺失时继承同服务地区官方源的模板；变量：{key}=规范化台标名，{id}=EPG 号，{name}=显示名">
+          </div>
+
           <div class="iptv-official-core" data-iptv-official-only>
             <div class="iptv-grid iptv-grid-core">
               <div class="iptv-field">

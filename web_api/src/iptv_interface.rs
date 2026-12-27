@@ -2820,6 +2820,23 @@ fn supplement_capture(
     fcc_server: &str,
     fcc_source: &'static str,
 ) -> Result<CaptureResult, String> {
+    supplement_capture_with_logos(body, codec, final_url, fcc_server, fcc_source, "", "")
+}
+
+/// Same capture with the supplement artwork policy applied: a `logo_template`
+/// set on the supplement itself wins, then the playlist's own `tvg-logo`, then
+/// the template inherited from the official account of the same service
+/// region. Empty templates keep the previous behaviour (playlist logo only).
+#[allow(clippy::too_many_arguments)]
+fn supplement_capture_with_logos(
+    body: String,
+    codec: String,
+    final_url: String,
+    fcc_server: &str,
+    fcc_source: &'static str,
+    manual_logo_template: &str,
+    inherited_logo_template: &str,
+) -> Result<CaptureResult, String> {
     let fcc_server = normalize_fcc_label(fcc_server)?;
     let m3u = body.trim_start_matches('\u{feff}').to_string();
     if !m3u.trim_start().starts_with("#EXTM3U") {
@@ -2890,12 +2907,34 @@ fn supplement_capture(
                     }
                     out.push('\n');
                 }
+                let logo = {
+                    let tvg_id = entry.tvg_id.clone().unwrap_or_default();
+                    let expand = |template: &str| {
+                        let key = logo_key(&tvg_id, &entry.name);
+                        template
+                            .trim()
+                            .replace("{key}", &key)
+                            .replace("{id}", &tvg_id)
+                            .replace("{name}", &display_name)
+                    };
+                    let manual = manual_logo_template.trim();
+                    let inherited = inherited_logo_template.trim();
+                    if !manual.is_empty() {
+                        Some(expand(manual))
+                    } else if entry.logo.is_some() {
+                        entry.logo.clone()
+                    } else if !inherited.is_empty() {
+                        Some(expand(inherited))
+                    } else {
+                        None
+                    }
+                };
                 rows.push(json!({
                     "name": display_name,
                     "raw_name": entry.name,
                     "tvg_id": entry.tvg_id,
                     "group": group,
-                    "logo": entry.logo,
+                    "logo": logo,
                     "quality": "",
                     "sources": [source_url],
                     "source_tags": [],
@@ -2931,13 +2970,16 @@ async fn capture(state: &Arc<AppState>, draft: &Draft) -> Result<CaptureResult, 
     if draft.role == "supplement" {
         let items = list_interfaces(&state.db).await?;
         let (fcc_server, fcc_source) = supplement_fcc(draft, &items);
+        let (manual_logo, inherited_logo) = supplement_logo_templates(draft, &items);
         let (body, codec, final_url) = fetch_portal(draft).await?;
-        return supplement_capture(
+        return supplement_capture_with_logos(
             body,
             codec,
             final_url,
             fcc_server.as_deref().unwrap_or(""),
             fcc_source,
+            &manual_logo,
+            &inherited_logo,
         );
     }
     // Official capture dispatches by portal profile:
@@ -3141,6 +3183,45 @@ fn supplement_fcc(draft: &Draft, items: &[IptvInterface]) -> (Option<String>, &'
         Some(fcc) => (Some(fcc), "official"),
         None => (None, ""),
     }
+}
+
+/// Supplement artwork policy, mirroring [`supplement_fcc`]: a template set on
+/// the supplement itself is authoritative; otherwise the sole unambiguous
+/// official template of the same service region is inherited. Two officials
+/// with different templates inherit nothing rather than guessing.
+///
+/// Returns `(manual, inherited)` so the caller can rank them differently: the
+/// manual template overrides the playlist's own `tvg-logo`, while the
+/// inherited one only fills a gap.
+fn supplement_logo_templates(draft: &Draft, items: &[IptvInterface]) -> (String, String) {
+    let manual = draft.logo_template.trim();
+    if !manual.is_empty() {
+        return (manual.to_string(), String::new());
+    }
+    let region = draft.effective_service_region();
+    if region.is_empty() {
+        return (String::new(), String::new());
+    }
+    let mut inherited: Option<String> = None;
+    for item in items
+        .iter()
+        .filter(|item| item.enabled && item.role.eq_ignore_ascii_case("official"))
+    {
+        let official = Draft::from_model(item);
+        if official.effective_service_region() != region {
+            continue;
+        }
+        let template = official.logo_template.trim();
+        if template.is_empty() {
+            continue;
+        }
+        match &inherited {
+            Some(existing) if existing != template => return (String::new(), String::new()),
+            Some(_) => {}
+            None => inherited = Some(template.to_string()),
+        }
+    }
+    (String::new(), inherited.unwrap_or_default())
 }
 
 /// URL-only supplements created before or after the role split inherit the
@@ -4749,6 +4830,113 @@ mod tests {
             assert_eq!(fcc, None, "region={region}, manual={manual}");
             assert!(source.is_empty());
         }
+    }
+
+    #[test]
+    fn supplement_logo_templates_follow_manual_then_unambiguous_official() {
+        let official = |enabled: bool, service_region: &str, template: &str| IptvInterface {
+            enabled,
+            role: "official".into(),
+            service_region: service_region.into(),
+            logo_template: template.into(),
+            ..Default::default()
+        };
+        let draft = |template: &str, service_region: &str| Draft {
+            role: "supplement".into(),
+            logo_template: template.into(),
+            service_region: service_region.into(),
+            ..Draft::from_model(&IptvInterface::default())
+        };
+        let dg = official(true, "DG", "https://icons.example/{id}.png");
+        let other_region = official(true, "SZ", "https://other.example/{id}.png");
+        let disabled = official(false, "DG", "https://disabled.example/{id}.png");
+
+        // The sole enabled official template of the same service region is inherited.
+        let (manual, inherited) = supplement_logo_templates(
+            &draft("", "DG"),
+            &[dg.clone(), other_region.clone(), disabled.clone()],
+        );
+        assert!(manual.is_empty());
+        assert_eq!(inherited, "https://icons.example/{id}.png");
+
+        // An explicit template on the supplement wins without consulting others.
+        let (manual, inherited) =
+            supplement_logo_templates(&draft("https://own.example/{id}.png", "DG"), &[dg.clone()]);
+        assert_eq!(manual, "https://own.example/{id}.png");
+        assert!(inherited.is_empty());
+
+        // Missing/global region, no matching official and conflicting templates
+        // never guess an artwork library.
+        for (template, region, items) in [
+            ("", "", vec![dg.clone()]),
+            ("", "HZ", vec![dg.clone(), other_region.clone()]),
+            ("", "DG", vec![disabled, other_region.clone()]),
+            (
+                "",
+                "DG",
+                vec![
+                    dg.clone(),
+                    official(true, "DG", "https://second.example/{id}.png"),
+                ],
+            ),
+        ] {
+            let (manual, inherited) = supplement_logo_templates(&draft(template, region), &items);
+            assert!(manual.is_empty(), "region={region}, template={template}");
+            assert!(inherited.is_empty(), "region={region}, template={template}");
+        }
+    }
+
+    #[test]
+    fn supplement_capture_logos_rank_manual_then_playlist_then_inherited() {
+        let playlist = "#EXTM3U\n\
+#EXTINF:-1 tvg-id=\"CCTV1\" tvg-logo=\"http://playlist/cctv1.png\" group-title=\"央视\",CCTV-1\n\
+rtp://239.1.1.1:9000\n\
+#EXTINF:-1 tvg-id=\"HUNAN1\" group-title=\"地方\",湖南卫视\n\
+rtp://239.1.1.2:9000\n";
+        let logos = |manual: &str, inherited: &str| {
+            let captured = supplement_capture_with_logos(
+                playlist.into(),
+                "utf-8".into(),
+                String::new(),
+                "",
+                "",
+                manual,
+                inherited,
+            )
+            .unwrap();
+            captured
+                .rows
+                .iter()
+                .map(|row| {
+                    row.get("logo")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("")
+                        .to_string()
+                })
+                .collect::<Vec<_>>()
+        };
+
+        // Nothing configured: only the playlist's own tvg-logo survives.
+        assert_eq!(logos("", ""), vec!["http://playlist/cctv1.png", ""]);
+        // An inherited template only fills the entry that carries no tvg-logo.
+        assert_eq!(
+            logos("", "https://icons.example/{id}.png"),
+            vec![
+                "http://playlist/cctv1.png".to_string(),
+                "https://icons.example/HUNAN1.png".to_string(),
+            ]
+        );
+        // An explicit template overrides the playlist artwork as well.
+        assert_eq!(
+            logos(
+                "https://own.example/{id}.png",
+                "https://icons.example/{id}.png"
+            ),
+            vec![
+                "https://own.example/CCTV1.png".to_string(),
+                "https://own.example/HUNAN1.png".to_string(),
+            ]
+        );
     }
 
     #[tokio::test]

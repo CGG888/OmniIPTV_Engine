@@ -187,6 +187,7 @@
         interval_min: interval,
         enabled: !!el("iptvEnabled").checked,
         replace_sources: true,
+        logo_template: blank(el("iptvSuppLogoTpl") ? el("iptvSuppLogoTpl").value : ""),
       };
       if (editingId) {
         supplementBody.id = editingId;
@@ -257,6 +258,10 @@
     });
     Array.prototype.forEach.call(document.querySelectorAll("[data-iptv-simple-only]"), function (n) {
       n.style.display = "none";
+    });
+    // Supplement-only controls (artwork override) exist for exactly one role.
+    Array.prototype.forEach.call(document.querySelectorAll("[data-iptv-supplement-only]"), function (n) {
+      n.style.display = supplement ? "" : "none";
     });
     var eds = !supplement;
     var url = el("iptvUrl");
@@ -363,6 +368,7 @@
     el("iptvGroupRule").value = it.group_rule || "auto";
     el("iptvGroupTitle").value = it.group_title || "";
     el("iptvLogoTpl").value = it.logo_template || "";
+    if (el("iptvSuppLogoTpl")) el("iptvSuppLogoTpl").value = it.logo_template || "";
     el("iptvCatchupTpl").value = it.catchup_template || "";
     if (el("iptvSeekName")) el("iptvSeekName").value = it.seek_name || "";
     if (el("iptvSeekEndName")) el("iptvSeekEndName").value = it.seek_end_name || "";
