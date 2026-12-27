@@ -4298,6 +4298,7 @@ impl SourceMeta {
                 .and_then(|x| x.as_object())
                 .map(|o| {
                     o.iter()
+                        .filter(|(k, _)| k.as_str() != "fps")
                         .filter_map(|(k, val)| match val {
                             Value::String(s) => Some((k.clone(), s.to_string())),
                             Value::Number(n) => Some((k.clone(), n.to_string())),
@@ -4376,9 +4377,15 @@ impl SourceMeta {
         if !self.extra.is_empty() {
             let mut extra_map = serde_json::Map::new();
             for (k, v) in &self.extra {
+                // Frame rate is not a quality metric; never persist it back.
+                if k == "fps" {
+                    continue;
+                }
                 extra_map.insert(k.clone(), extra_value_for_storage(k, v));
             }
-            map.insert("extra".to_string(), Value::Object(extra_map));
+            if !extra_map.is_empty() {
+                map.insert("extra".to_string(), Value::Object(extra_map));
+            }
         }
     }
 }
@@ -10982,10 +10989,11 @@ mod source_meta_tests {
 
         let mut obj = json!({});
         meta.write_into(&mut obj);
-        // Known numeric probe fields stay JSON numbers after a PATCH rewrite.
+        // Known numeric probe fields stay JSON numbers after a PATCH rewrite;
+        // the retired legacy fps metric is never written back.
         assert_eq!(obj["extra"]["width"], json!(1920));
         assert_eq!(obj["extra"]["height"], json!(1080));
-        assert_eq!(obj["extra"]["fps"], json!(25.0));
+        assert!(obj["extra"].get("fps").is_none(), "{obj}");
         assert_eq!(obj["extra"]["tag"], json!("单播-HD-50fps"));
         assert_eq!(obj["extra"]["quality"], json!("HD"));
 

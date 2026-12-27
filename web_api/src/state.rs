@@ -633,13 +633,16 @@ fn parse_sources_from_json(json: &str) -> Vec<ChannelSource> {
                 .and_then(SourceType::parse)
                 .unwrap_or_else(|| SourceType::infer(url));
             // Attributes this engine does not interpret yet (round-trip safety).
-            // Numeric values from the quality probe (width/height/fps) are kept
-            // as text so the runtime view and PATCH writes do not drop them.
+            // Numeric values from the quality probe (width/height) are kept as
+            // text so the runtime view and PATCH writes do not drop them.
+            // `fps` is a retired legacy quality metric: drop it on read so it
+            // is never exposed or written back as part of quality metadata.
             let extra = v
                 .get("extra")
                 .and_then(|x| x.as_object())
                 .map(|o| {
                     o.iter()
+                        .filter(|(k, _)| k.as_str() != "fps")
                         .filter_map(|(k, val)| match val {
                             serde_json::Value::String(s) => Some((k.clone(), s.to_string())),
                             serde_json::Value::Number(n) => Some((k.clone(), n.to_string())),
@@ -770,12 +773,13 @@ mod tests {
         // Legacy row without the field still infers the gateway multicast shape.
         assert_eq!(parsed[0].source_type, SourceType::Multicast);
         assert_eq!(parsed[1].source_type, SourceType::Unicast);
-        // An explicit value wins over URL inference, and numeric extras survive.
+        // An explicit value wins over URL inference, and numeric extras survive;
+        // the retired legacy `fps` metric is dropped on read.
         assert_eq!(parsed[2].source_type, SourceType::Multicast);
         assert_eq!(parsed[2].extra.get("width"), Some(&"1920".to_string()));
         assert_eq!(parsed[2].extra.get("height"), Some(&"1080".to_string()));
-        assert_eq!(parsed[2].extra.get("fps"), Some(&"50.0".to_string()));
         assert_eq!(parsed[2].extra.get("quality"), Some(&"HD".to_string()));
+        assert!(!parsed[2].extra.contains_key("fps"));
     }
 
     #[test]
