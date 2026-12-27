@@ -6146,3 +6146,22 @@ reqwest 默认读取 `HTTP_PROXY`/`HTTPS_PROXY`/`ALL_PROXY`/`NO_PROXY`，路由�
 - `FETCH-TRANSPORT`：官方强制直连 ✅（坏代理下 210 频道 / 1.9 s）、第三方代理失败→直连回退 ✅（EPG provider 1 `ok:true` read 40002）；407 / 证书异常 / 超时重试未实机验证（单测覆盖）。
 - 运维：湖南 overlay 81% → **63%**（可用 33.0M）；`pre-tagmig-eaee139`（含迁移前 DB）已拉回 `.tmp/hn-backups/` 后删除，设备剩 3 份 37.6M。
 - 剩余：时移上游排查、面板验收记录、3 项代理场景实机验证。
+
+# [2026-12-27 19:00] [docs]：时移定性 + FETCH-TRANSPORT 实机限制
+
+## 背景
+
+上一轮实机验收发现「时移正常」未通过（上游忽略时间窗），需定性是引擎缺陷还是上游限制；`FETCH-TRANSPORT` 剩 3 项代理场景待实机验证。
+
+## 任务清单
+
+- [x] 1. [probe] 时移上游协议探测：6 种参数组合 × 3 频道 + 历史分片直取
+- [x] 2. [verify] 407 / 超时假代理实机尝试（设备环境受限，验证后已还原）
+- [x] 3. [docs] 台账（`TIMESHIFT-UPSTREAM` 转已定性、`FETCH-TRANSPORT` / `ACCEPT-RECORDS` 更新）、状态文档 §十五、更新日志、本文件
+
+## Review（2026-12-27 19:05）
+
+- 时移定性：**上游不提供时移窗口，非引擎缺陷**。6 种参数组合（`starttime` UTC / 本地格式 / 无 T 格式 / `playseek` / `ztestarttime` / 加 `timeformat=local`）全部返回 live edge；子列表忽略 `ztestarttime`/`prog_time`；live 列表仅 4 个分片、无 `#EXT-X-PLAYLIST-TYPE`；历史分片（改写为 09:30）**404**；3 个频道一致。引擎侧透传正确（子 m3u8 保留 `starttime`/`endtime`）。
+- 导出侧影响：门户声明 `catchup_supported=true` → 导出仍发 `catchup` 标签，播放器回看会失败。处置选项：手工置 `catchup_supported=false`，或另开按需探测 API（不动抓取主路径）。本轮未改代码。
+- 面板验收：`ACCEPT_CHECKS` 需 4 项全勾，时移在该环境不适用 → 仍未代记 `passed`；待用户决定是否从清单移除「时移正常」。
+- `FETCH-TRANSPORT` 剩 3 项实机受阻：设备 BusyBox `nc` 不支持 `-l`、无 `httpd`/`socat`/`python3`，本地（192.168.88.108）与湖南 `12.12.12.0/24` 不通 → 无法构造假代理 / MITM；单测已覆盖。已尝试注入 `OMNI_FETCH_PROXY=http://127.0.0.1:8888`，因无法起监听而还原；设备 `init` 复原、`/api/health` 200、overlay 63%。
