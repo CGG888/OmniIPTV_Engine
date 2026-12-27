@@ -6064,3 +6064,25 @@ reqwest 默认读取 `HTTP_PROXY`/`HTTPS_PROXY`/`ALL_PROXY`/`NO_PROXY`，路由�
 - 改动：`web_api/assets/console/index.html`、`web_api/assets/console/console.css`（无 JS/接口/校验逻辑改动，元素 id 与保存流程不变）。
 - 验证：Chrome headless 1200px 截图确认左右栏布局、组播源与单播源上下全宽堆叠、FCC 位于 EPG 别名下方；`git diff --check` 通过；WSL `cargo check -p omni_web_api` 通过。
 - 后续出包部署（2026-12-27 17:16）：`gate(111d1b6)` 通过；amd64 13,870,024 B `0eb46263…`（tar 6,388,772 B `96a25520…`）、mipsel 13,190,000 B `96f72c08…`（tar 5,749,423 B `c336028d…`）；广东备份 `pre-modal-layout-111d1b6-20261227-171128`、湖南备份 `pre-modal-layout-111d1b6-20261227-171354` 后部署，`/api/health` 200，线上 `/console`/`console.css` 含 `meta-source-stack` 且无 `meta-sources-half`。
+
+
+# [2026-12-27 17:31] [fix]：旧 `-NNfps` 质量尾标启动迁移（eaee139）
+
+## 背景
+
+收口质量探测规划的最后一项可选遗留：旧库中未重测/未重抓的门户默认尾标仍带 `-NNfps`；在不影响自定义标签与既有接口的前提下做幂等迁移。
+
+## 任务清单
+
+- [x] 1. [db] `database::run_migrations` 增加 `normalize_legacy_quality_tags`：仅精确 `<组播|单播>-<UHD|HD|SD>-<数字>fps` → `<模式>-<画质>`；原文保留到空 `portal_tag`；删除 `extra.fps`；坏 JSON 跳过、重复执行幂等
+- [x] 2. [test] 新增迁移单测（旧默认/已有 portal_tag/自定义/非 fps/坏 JSON/幂等）；WSL 全量测试 446 passed
+- [x] 3. [verify/deploy] `gate(eaee139)` 通过；构建 amd64/mipsel 并部署广东/湖南（含 DB 备份）；湖南实机 639 条旧尾标 → 0、原文 639/639 保留、M3U fps 尾标 639 → 0、频道/源数不变
+- [x] 4. [docs] 更新状态文档 §六/§七/§八/§十三、开发参考、更新日志、台账、todo
+
+## Review（2026-12-27 17:31）
+
+- 改动：`core_logic/src/database.rs`（迁移 + 单测，提交 `eaee139`）。
+- 验证：WSL `cargo fmt --all -- --check`；`cargo test --workspace --no-fail-fast` **446 passed / 0 failed**（60/129/10/246/1）；`gate(eaee139)` 通过。
+- 出包：amd64 164.5 s / 13,890,536 B `b3933f…`（tar 6,397,208 B `322528c8…`）；mipsel 129.0 s / 13,190,016 B `ae5935…`（tar 5,754,522 B `37f87353…`）。
+- 部署：广东备份 `pre-tagmig-eaee139-20261227-172626`（含 DB 42,926,080 B）→ `b3933f…`；湖南备份 `pre-tagmig-eaee139-20261227-172849`（含 DB 40,198,144 B）→ `ae5935…`；两地 `/api/health` 200。湖南迁移对比：`fps` 尾标 639→0、`portal_tag` 13→652（639/639 原文保留）、频道/源 199/712 不变、M3U fps 尾标 639→0；广东 219 频道、M3U fps 尾标 0。
+- 剩余：仅推送 `github/main` 待授权（本地领先 30+ 提交）。
