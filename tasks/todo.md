@@ -6190,3 +6190,24 @@ reqwest 默认读取 `HTTP_PROXY`/`HTTPS_PROXY`/`ALL_PROXY`/`NO_PROXY`，路由�
 - 补全源优先级实机确认：设 `logo_template=https://custom.example/{key}.png` 后抓取 logo 全部变为该模板（自身 > M3U 自带）；补全 M3U 547 条全自带 `tvg-logo`，继承路径实机未触发（单测覆盖）。官方源抓取 210 频道零变化。
 - 零回归：L0 原 stem 永远先试，已解析成功的频道路径不变；`none` 数量不变。
 - 剩余：见清单第 6 项；面板验收记录仍 pending（`ACCEPT_CHECKS` 的「时移正常」在该环境不适用）。
+
+# [2026-12-27 20:33] [fix]：频道编辑保存报「源地址重复」
+
+## 背景
+
+东莞设备所有频道编辑保存都弹「源地址重复」。实测 219 频道中 126 个（57.5%）存在频道内重复 URL，重复对 `owner` 不同（官方 `interface:3` + 补全 `interface:6`），而后端有意支持重复源（`duplicate URLs are distinct sources`），前端精确字符串判重却阻断保存。
+
+## 任务清单
+
+- [x] 1. [fix] 移除前端重复 URL 阻断（保留其它校验，不改后端）
+- [x] 2. [verify] 门禁、双架构出包、两地部署、线上 console.js 校验、实机 PATCH 保存验证
+- [x] 3. [docs] 更新日志 / 台账 / 本文件
+- [ ] 4. [pending] 存量 126 个频道重复源是否批量合并（写库）；导入期 `same_source` 为何未跨 owner 去重
+
+## Review（2026-12-27 20:45）
+
+- 提交 `8eb72c7`（`web_api/ui/console/01_channels.js`，+5/−9）：仅移除 `want()`/`duplicate` 阻断，保留「至少一行」与名称/lock/FCC 校验；后端零改动。
+- 门禁 `gate(8eb72c7)` pass；双架构出包；两地部署（东莞 `8950997f…`、湖南 `18db4e2b…`）。
+- 实测：线上 `console.js` 中 `源地址重复` / `function want(` 均为 0 次；东莞对含 5 组重复 URL 的 CCTV-1综合 发起 PATCH → HTTP 200，源数 18→18、id 37–54 全部保留、名称不变（无损伤）；湖南 PATCH HTTP 200。
+- **事故**：湖南首次部署时 `/tmp`（121 MB tmpfs）被 9 个旧临时文件占满 → scp 失败但脚本继续，用部分写入的文件覆盖现网二进制 → SIGSEGV 崩溃循环。已从备份恢复服务，改为**先校验远端 sha 再替换**后重新部署成功；清理 5 份旧备份，overlay 94% → 56%（可用 38.7M）。
+- 剩余：存量重复源清理（写库，待授权）；导入期跨 owner 去重排查。
