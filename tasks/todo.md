@@ -6063,3 +6063,4 @@ reqwest 默认读取 `HTTP_PROXY`/`HTTPS_PROXY`/`ALL_PROXY`/`NO_PROXY`，路由�
 
 - 改动：`web_api/assets/console/index.html`、`web_api/assets/console/console.css`（无 JS/接口/校验逻辑改动，元素 id 与保存流程不变）。
 - 验证：Chrome headless 1200px 截图确认左右栏布局、组播源与单播源上下全宽堆叠、FCC 位于 EPG 别名下方；`git diff --check` 通过；WSL `cargo check -p omni_web_api` 通过。
+- 后续出包部署（2026-12-27 17:16）：`gate(111d1b6)` 通过；amd64 13,870,024 B `0eb46263…`（tar 6,388,772 B `96a25520…`）、mipsel 13,190,000 B `96f72c08…`（tar 5,749,423 B `c336028d…`）；广东备份 `pre-modal-layout-111d1b6-20261227-171128`、湖南备份 `pre-modal-layout-111d1b6-20261227-171354` 后部署，`/api/health` 200，线上 `/console`/`console.css` 含 `meta-source-stack` 且无 `meta-sources-half`。
