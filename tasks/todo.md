@@ -5972,3 +5972,27 @@ reqwest 默认读取 `HTTP_PROXY`/`HTTPS_PROXY`/`ALL_PROXY`/`NO_PROXY`，路由�
   但**二进制 13,788,104 B > 预算 13,631,488 B（+156,616 B）→ 体积门禁判红**。
 - 按用户决定：**未部署、未推送**。附带发现：agent `POST /pull` 拉 amd64 包得到截断 6,291,456 B（改从 WSL `dist/` 直接拷贝后 `gzip -t` 通过），工具侧问题未修。
 - 待决策：amd64 体积（上调预算 / 瘦身 / 只发 mipsel）。
+
+# [2026-12-27] [feat]：质量探测第 2–4 轮（显式源类型 / 控制台探测与标签编辑 / 回看按画质匹配）
+
+## 背景
+
+按 `tasks/docs/质量探测_第1轮状态与后续计划.md` §八：P0 三项仍待用户决定，从 P1 第 2 轮起按优先级执行 P1→P2→P3。
+
+## 任务清单
+
+- [x] 1. [core/api] `SourceType` 显式源类型（`ChannelSource.source_type`、sources JSON、`GET /api/channels/:id`、`/api/diag`、`PATCH sources[]` 对象、导入/编辑回填），质量模式与回看资格按显式类型判定
+- [x] 2. [console] 频道编辑弹窗拆分「组播源 / 单播源」两框；频道卡片源表按组播/单播分组
+- [x] 3. [console/settings] 设置页「质量探测（SPS）」开关/超时/并发；`GET /api/config/file/fields` 与 `/api/config` 回显三键
+- [x] 4. [console/channels] 工具栏「补缺探测 / 全量重测」、单频道「补缺探测」；源行尾标/实测细节展示与 `＋标签` 手工修正/清空（`PATCH labels`）
+- [x] 5. [api/export] 数值 extra（width/height/fps）运行期保留与写回还原；导出过滤内部 extra 键；清空回看模板不误删 extra；探测后刷新 playback catalog
+- [x] 6. [export] 回看逐条目画质匹配：同画质 > 最高画质 > 任意可回看单播（legacy/keyed/JSON），参数段 append 仅对候选源自身保留
+- [x] 7. [verify/docs] WSL fmt + 全量测试（436 passed）、JS 语法检查；更新状态文档/开发参考/更新日志/台账；本地提交
+- [ ] 8. [pending] 门禁出包、两地部署、实体机/浏览器验收、推送（受用户既有决定/待授权）
+
+## Review（2026-12-27 16:10）
+
+- 代码提交 `63d17ea`（10 文件，+1081/−219）：`core_logic/src/channel_manager.rs`、`web_api/src/{state,handlers,playlist_export,quality_probe,routes}.rs`、`web_api/assets/console/{index.html,console.css}`、`web_api/ui/console/{01_channels,03_netconfig}.js`。
+- 文档提交 `ba8744e`：状态文档 §六/§八/§九与页脚、`开发参考.md` 新增「频道源类型与单播/组播分框」并更新回看/质量探测章节、`任务台账.md`、`文档更新日志.md`。
+- 验证：WSL `cargo fmt --all -- --check` 通过；`cargo test --workspace --no-fail-fast` **436 passed / 0 failed**（core_logic 59 / core_network 124 / qos_engine 10 / web_api 242 / 主程序 1）；控制台分片拼接 `node --check` 通过。
+- 未做：未跑本地 WSL 门禁出包、未部署、未实体机/浏览器验收、未推送（本地领先 `github/main` 24 个提交）。
