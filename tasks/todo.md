@@ -6045,3 +6045,21 @@ reqwest 默认读取 `HTTP_PROXY`/`HTTPS_PROXY`/`ALL_PROXY`/`NO_PROXY`，路由�
 - 拉包修复实测：临时 agent `POST /pull` 拉 6,373,000 B amd64 包 sha256 与源一致；人为截断至 6,291,456 B 后再次 `POST /pull` 自动重拉恢复。
 - 实机：广东备份 `pre-rtsp-fcc-eb94144-20261227-165143` 部署 `de3dc3ef…`，`#7` 1.03 s：FCC 组播 8/11 ms HD、RTSP 单播 949 ms HD，回读无 fps、RTSP 原标签 `单播-SD-25fps` 存 `portal_tag`；湖南备份 `pre-rtsp-fcc-eb94144-20261227-165408` 部署 `a763e6b6…`，`#70` 0.71 s（FCC 组播 31/46 ms + HTTP 单播 127/100 ms），`#39` 8/8 源成功（1.37 s；FCC 组播 HD 37/41 ms、UHD 32/33 ms；HTTP 单播 HD 121/122 ms、UHD 221/256 ms），落库均无 fps。
 - 未做/边界：未推送（本地领先 `github/main` 30+ 提交，待授权）；HEVC VUI 帧率因 FPS 指标移除不实现；UDP-only RTSP 与 RTSP 鉴权不支持；旧 `-NNfps` 门户标签不批量迁移。
+
+# [2026-12-27 17:05] [style]：编辑频道弹窗布局调整（源框上下堆叠 / FCC 移到 EPG 别名下方 / 扩大源框宽度）
+
+## 背景
+
+按用户要求调整频道编辑弹窗布局，不改动其他表单字段、校验规则与保存交互。
+
+## 任务清单
+
+- [x] 1. [console/html] 源地址区改为 `.meta-source-stack` 上下堆叠（组播在上、单播在下），移除半宽类；FCC 服务器整节移入右栏 EPG 别名下方
+- [x] 2. [console/css] 新增 `.meta-source-stack` 纵向布局；`.meta-sources` 全宽、保持原 104px 高度；移除 `.meta-sources-half`
+- [x] 3. [verify] 临时预览钩子 + headless Chrome 截图核对堆叠顺序、FCC 位置、宽度；`git diff --check`；WSL `cargo check`
+- [x] 4. [docs] 更新开发参考、更新日志、todo
+
+## Review（2026-12-27 17:05）
+
+- 改动：`web_api/assets/console/index.html`、`web_api/assets/console/console.css`（无 JS/接口/校验逻辑改动，元素 id 与保存流程不变）。
+- 验证：Chrome headless 1200px 截图确认左右栏布局、组播源与单播源上下全宽堆叠、FCC 位于 EPG 别名下方；`git diff --check` 通过；WSL `cargo check -p omni_web_api` 通过。
