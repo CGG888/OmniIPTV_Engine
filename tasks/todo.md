@@ -6165,3 +6165,28 @@ reqwest 默认读取 `HTTP_PROXY`/`HTTPS_PROXY`/`ALL_PROXY`/`NO_PROXY`，路由�
 - 导出侧影响：门户声明 `catchup_supported=true` → 导出仍发 `catchup` 标签，播放器回看会失败。处置选项：手工置 `catchup_supported=false`，或另开按需探测 API（不动抓取主路径）。本轮未改代码。
 - 面板验收：`ACCEPT_CHECKS` 需 4 项全勾，时移在该环境不适用 → 仍未代记 `passed`；待用户决定是否从清单移除「时移正常」。
 - `FETCH-TRANSPORT` 剩 3 项实机受阻：设备 BusyBox `nc` 不支持 `-l`、无 `httpd`/`socat`/`python3`，本地（192.168.88.108）与湖南 `12.12.12.0/24` 不通 → 无法构造假代理 / MITM；单测已覆盖。已尝试注入 `OMNI_FETCH_PROXY=http://127.0.0.1:8888`，因无法起监听而还原；设备 `init` 复原、`/api/health` 200、overlay 63%。
+
+# [2026-12-27 19:55] [feat]：补全源台标模板继承 + 台标拼写候选重试
+
+## 背景
+
+补全源抓取无法设置台标链接（`supplement_capture` 不读 `logo_template`，控制台隐藏该字段）；广东用 `CGG888/m3u-logos` 库，`logo_key` 只产单一 key 且映射表为 taksssss/tv 设计，`央视台球`/`东莞*` 等匹配失败（广东命中仅 40%）。
+
+## 任务清单
+
+- [x] 1. [api] 补全源台标模板：自身优先 + 继承同 service_region 官方源唯一模板（歧义不继承）；优先级 自身 > M3U tvg-logo > 继承 > 留空
+- [x] 2. [ui] 控制台补全源开放台标模板输入
+- [x] 3. [api] 台标下载失败后按分层候选重试（L0 原 stem 永远第一 → CCTV 族 → 4K 族 → 类别词 → 去省前缀 → 省前缀），命中写回 `logical_channels.logo`
+- [x] 4. [verify] 门禁 ×3 通过、5 个新单测、两地部署 + `refetch refresh_all` 实测
+- [x] 5. [docs] 开发参考 / 更新日志 / 台账 / 本文件
+- [ ] 6. [pending] 库中缺失频道补库或接受无台标；脏 `tvg_id` 抓取侧修正；`央视精品` 等显式别名表（待用户确认）；`none` 频道需重新抓取补全源（写库，待授权）
+
+## Review（2026-12-27 20:25）
+
+- 提交：`7e282f6`（补全源模板继承 + 控制台）、`60a5adf`（候选重试基础）、`aa4cb77`（补齐 4K 族 / 类别词 / 去省前缀 + 修正 `CCTV164K` 数字误判）。
+- 门禁：`gate(7e282f6)` / `gate(60a5adf)` / `gate(aa4cb77)` 全部 pass；`cargo fmt --check` 通过；5 个新单测通过。
+- 部署：广东 amd64 `e2019ed5…`（备份 `pre-logo-aa4cb77-20261227-202016` 含 DB）、湖南 mipsel `7cdbe56d…`（备份 `pre-logo-aa4cb77-20261227-202341`），两地 `/api/health` 200。
+- 实测（`refetch refresh_all`）：**广东 ok 136 → 158（40% → 72%）**，`央视台球`→`CCTV央视台球.png`（直连验证候选 200 / 原 URL 404）、`东莞综合`→`广东东莞新闻综合.png`；**湖南 missing 13 → 6**，`CCTV-16 4K`→`CCTV16.png`、`天津卫视4K`→`天津卫视.png`、`四川康巴卫视`→`康巴卫视.png`；`none` 不变（广东 34 / 湖南 43，无 logo URL）。
+- 补全源优先级实机确认：设 `logo_template=https://custom.example/{key}.png` 后抓取 logo 全部变为该模板（自身 > M3U 自带）；补全 M3U 547 条全自带 `tvg-logo`，继承路径实机未触发（单测覆盖）。官方源抓取 210 频道零变化。
+- 零回归：L0 原 stem 永远先试，已解析成功的频道路径不变；`none` 数量不变。
+- 剩余：见清单第 6 项；面板验收记录仍 pending（`ACCEPT_CHECKS` 的「时移正常」在该环境不适用）。
