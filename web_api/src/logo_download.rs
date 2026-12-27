@@ -106,6 +106,40 @@ async fn run_once(state: &Arc<AppState>, refresh_all: bool) -> usize {
     ok
 }
 
+/// Artwork spelling variants to try once the stored URL has failed. Icon
+/// libraries disagree on naming — `央视台球` vs `CCTV央视台球`,
+/// `东莞新闻综合` vs `广东东莞新闻综合` — so a miss is retried inside the same
+/// directory with the common spellings. The stored stem is always first, so a
+/// channel whose artwork already resolves never changes.
+fn artwork_stem_candidates(stem: &str) -> Vec<String> {
+    /// Regional libraries prefix the province (`广东东莞新闻综合`); the plain
+    /// city name stays the first spelling because most libraries use it.
+    const PROVINCES: [&str; 8] = [
+        "广东", "湖南", "浙江", "江苏", "北京", "上海", "山东", "福建",
+    ];
+    let mut out: Vec<String> = Vec::new();
+    let mut push = |candidate: String| {
+        if !candidate.is_empty() && !out.contains(&candidate) {
+            out.push(candidate);
+        }
+    };
+    push(stem.to_string());
+    let lower = stem.to_lowercase();
+    if lower.starts_with("cctv") {
+        // `cctv央视台球` / `CCTV1` — the prefix case differs between libraries.
+        push(format!("CCTV{}", &stem[4..]));
+        push(stem[4..].to_string());
+    } else if stem.starts_with("央视") {
+        push(format!("CCTV{}", stem));
+    }
+    for province in PROVINCES {
+        if !stem.starts_with(province) {
+            push(format!("{}{}", province, stem));
+        }
+    }
+    out
+}
+
 async fn fetch_one(state: &Arc<AppState>, number: i64, name: String, url: String) -> bool {
     let key = match sanitize_std_key(&name) {
         Some(k) => k,
@@ -217,6 +251,40 @@ async fn fetch_one(state: &Arc<AppState>, number: i64, name: String, url: String
         }
         if attempt < settings.retry_times {
             tokio::time::sleep(Duration::from_millis(200 * (attempt as u64 + 1))).await;
+        }
+    }
+    // The stored URL lost. Retry the common spellings in the same directory
+    // before recording a miss; a hit rewrites the channel's logo column so the
+    // next refetch goes straight to the URL that works.
+    if let Some((dir, file)) = url.rsplit_once('/') {
+        if let Some((stem, ext)) = file.rsplit_once('.') {
+            for candidate in artwork_stem_candidates(stem).into_iter().skip(1) {
+                let alt = format!("{}/{}.{}", dir, candidate, ext);
+                let Ok(resp) = client.get(&alt).send().await else {
+                    continue;
+                };
+                if !resp.status().is_success() {
+                    continue;
+                }
+                let Ok(bytes) = resp.bytes().await else {
+                    continue;
+                };
+                if bytes.len() as u64 > max_bytes || !is_image_magic(&bytes) {
+                    continue;
+                }
+                let Some(alt_ext) = sniff_extension(&bytes) else {
+                    continue;
+                };
+                let filename = format!("{}.{}", key, alt_ext);
+                if save_file(state, number, &filename, &alt, &bytes).await {
+                    let _ = sqlx::query("UPDATE logical_channels SET logo = ? WHERE number = ?")
+                        .bind(&alt)
+                        .bind(number)
+                        .execute(&state.db)
+                        .await;
+                    return true;
+                }
+            }
         }
     }
     record_fail(state, number, &fail_key, &url, &last_err).await
@@ -407,4 +475,54 @@ async fn record_fail(state: &Arc<AppState>, number: i64, key: &str, url: &str, e
     )
     .await;
     false
+}
+
+#[cfg(test)]
+mod tests {
+    use super::artwork_stem_candidates;
+
+    #[test]
+    fn artwork_candidates_keep_the_stored_stem_first() {
+        assert_eq!(artwork_stem_candidates("CCTV1")[0], "CCTV1");
+        assert_eq!(artwork_stem_candidates("湖南卫视")[0], "湖南卫视");
+        assert_eq!(artwork_stem_candidates("东莞新闻综合")[0], "东莞新闻综合");
+    }
+
+    #[test]
+    fn artwork_candidates_cover_cctv_spelling_variants() {
+        // `央视台球` -> the library spells it `CCTV央视台球`.
+        let cands = artwork_stem_candidates("央视台球");
+        assert!(cands.contains(&"CCTV央视台球".to_string()), "{cands:?}");
+        // `cctv央视台球` -> the prefix case differs between libraries.
+        let cands = artwork_stem_candidates("cctv央视台球");
+        assert!(cands.contains(&"CCTV央视台球".to_string()), "{cands:?}");
+        // `CCTV1` also exists without the prefix in some libraries.
+        let cands = artwork_stem_candidates("CCTV1");
+        assert!(cands.contains(&"CCTV1".to_string()), "{cands:?}");
+        assert!(cands.contains(&"1".to_string()), "{cands:?}");
+    }
+
+    #[test]
+    fn artwork_candidates_add_province_prefixes_for_regional_channels() {
+        let cands = artwork_stem_candidates("东莞新闻综合");
+        assert!(cands.contains(&"广东东莞新闻综合".to_string()), "{cands:?}");
+        let cands = artwork_stem_candidates("东莞生活资讯");
+        assert!(cands.contains(&"广东东莞生活资讯".to_string()), "{cands:?}");
+        // A stem that already carries the province is never prefixed twice.
+        let cands = artwork_stem_candidates("广东东莞新闻综合");
+        assert!(
+            !cands.contains(&"广东广东东莞新闻综合".to_string()),
+            "{cands:?}"
+        );
+    }
+
+    #[test]
+    fn artwork_candidates_are_unique_and_never_empty() {
+        let cands = artwork_stem_candidates("东莞生活资讯");
+        let mut sorted = cands.clone();
+        sorted.sort();
+        sorted.dedup();
+        assert_eq!(sorted.len(), cands.len(), "{cands:?}");
+        assert!(cands.iter().all(|c| !c.is_empty()), "{cands:?}");
+    }
 }
