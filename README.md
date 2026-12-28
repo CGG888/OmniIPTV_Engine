@@ -37,9 +37,10 @@
 | 🔗 | **符号播放与双轨导出** | `/play/<频道key>[/<源key>][/<HLS子路径>]` 稳定 key（不随重排、重抓、改名或账号轮换漂移），运营商地址与 `accountinfo`/`rrsip`/`fcc` 由引擎服务端注入；M3U / JSON / TXT 导出保留 `play` 与 `legacy` 双轨，`?style=legacy\|play` 可切换，6 个入口各有独立开关（关闭=404） |
 | 🛡️ | **多源容错** | no-data 看门狗自动切源 + 熔断 / 防抖；一个频道可挂多条源（组播在前、单播在后），支持质量排序、服务地区筛选与去重 |
 | ⚡ | **运营商 FCC 快速换台** | `/rtp/…?fcc=<ip>:<port>`（电信 / 中兴制式）：单播预热 + 组播预加入无缝交接，交接窗口缺帧就丢弃等下一个 IDR，避免把坏窗口交给解码器 |
-| 🏢 | **运营商门户鉴权抓取** | 电信 / 中兴 EDS/OAuth（账号 + 机顶盒 MAC + 可选 EDS 地址）→ `getchannellistHWCTC` → 标准 M3U；自动识别门户 FCC 与回看模板，支持按 `interval_min` 定时重抓并替换频道库；频道名称归一化、重复频道合并与九组重分组；**广东电信默认 EDS 入口覆盖广州、东莞等广东地市**（其他地市/省份可在接口中改 EDS 地址与 `service_region`） |
-| 🗓️ | **EPG 与台标** | 运营商 EPG Provider（自动关联官方 EDS 接口、优先级最高）叠加第三方 XMLTV 补缺，支持每 Provider 定时抓取与随官方源联动；`/epg.xml(.gz)`、DIYP `/epg`、本地台标托管 `/logos/<key>` 与台标自动补抓 |
-| 📺 | **播放列表** | `/iptv.m3u`（`/iptv.m3u8` 同义）、`/iptv.json`、`/iptv.txt`（`频道名,URL` 纯文本，支持分组头开关）；支持 `?style=legacy\|play`、`?region=<地区码>`、`?base=`，M3U 另有 `?simple=1` / `?name=indexed` |
+| 🏢 | **运营商门户鉴权抓取** | 广东电信 / 中兴 EDS/OAuth（账号 + 机顶盒 MAC + 可选 EDS 地址）与**湖南常德电信门户**（`portal_region=hn`，中兴 / 芒果 JSON 门户，专网免账号）→ 标准 M3U；统一抓取传输层（显式代理 > 环境代理 > 直连、代理认证、TLS 策略、超时重试、代理不可用直连回退，`OMNI_FETCH_*` 可覆盖），运营商门户不走代理；自动识别门户 FCC 与回看模板，支持按 `interval_min` 定时重抓并替换频道库；频道名称归一化、重复频道合并与九组重分组；**广东电信默认 EDS 入口覆盖广州、东莞等广东地市**（其他地市/省份可在接口中改 EDS 地址、`service_region` 与「服务地区」） |
+| 🗓️ | **EPG 与台标** | 运营商 EPG Provider（自动关联官方 EDS / 湖南门户接口、优先级最高）叠加第三方 XMLTV 补缺，支持每 Provider 定时抓取与随官方源联动；`/epg.xml(.gz)`、DIYP `/epg`、本地台标托管 `/logos/<key>` 与台标自动补抓（拼写变体重试；补全源可配置或继承同地区官方台标模板） |
+| 📺 | **播放列表** | `/iptv.m3u`（`/iptv.m3u8` 同义）、`/iptv.json`、`/iptv.txt`（`频道名,URL` 纯文本，支持分组头开关）；支持 `?style=legacy\|play`、`?region=<地区码>`、`?base=`，M3U 另有 `?simple=1` / `?name=indexed`；对外接口页按 M3U / JSON / TXT 分子 Tab；导出标签规则可配（`export_label_enabled` / `export_label_template`，占位符 `{tag}` `{mode}` `{quality}` `{qname}`，默认 `{tag}` 与旧版逐字节一致） |
+| 🏷️ | **画质标签与探测（探测默认关闭）** | 每源尾标统一 `<模式>-<画质>`（如 `组播-HD`，不含帧率）：抓取 / 导入已带标签直接使用，无标签源通过流内 SPS 实测补缺（H.264 / HEVC 原生解析，支持组播 / RTSP 单播 / FCC 快启 / HLS）；`POST /api/channels/:id/quality-probe` 与批量端点默认只补缺、`?all=1` 全量重测（原标签保留为 `portal_tag`）；`[network] quality_probe_enabled` / `quality_probe_timeout_ms` / `quality_probe_concurrency` 可在设置页热调；启动时自动把旧 `<模式>-<画质>-<NN>fps` 尾标规范化为新格式 |
 | 🎞️ | **视频快照（默认关闭）** | 播放器在播放地址带 `X-Request-Snapshot: 1` / `Accept: image/jpeg` / `?snapshot=1` 返回 JPEG 预览图，失败自动回落播放流；需外置 `ffmpeg`，`[snapshot]` 可调并发、超时、缓存与缩放 |
 | 🖥️ | **控制台 / 状态页** | `/console` 管频道（编辑、编辑锁、合并重复频道）、运营商鉴权与定时抓取、EPG / 台标、播放与网络设置（含流资源约束）、配置备份恢复；`/status` 看实时播放会话、流量、设备负载与回看改写；二者编译期内嵌 |
 | 🔒 | **安全边界** | 管理鉴权 `off` / `write`（默认） / `all`，未配置 token 时受保护请求 fail-closed；接口列表/详情、预览与导出脱敏；匿名上游仅允许公网目标（可配 `upstream_private_allowlist` CIDR 白名单），DNS/重定向后复验，剥离 `Cookie` / `Authorization` / `Proxy-Authorization`，`max_concurrent_upstreams=128`；默认导出 `play` 隐藏原始上游凭据；日志敏感 query 打码 |
@@ -61,7 +62,7 @@
 
 | 已接线 | 仅解析 / 库实现，未接线 |
 |---|---|
-| 组播 / 单播 / 回看代理（含组播回看参数 409 明确拒绝、RTSP 302 跟随、回看诊断）、符号 `/play` 与稳定 key、M3U / JSON / TXT 双轨导出与 6 个入口开关、多源容错与 FCC（电信·中兴制式）、EDS 运营商鉴权抓取与定时更新、运营商 EPG 优先叠加与第三方补缺、频道归一化 / 合并重复频道 / 九组重分、视频快照（需外置 `ffmpeg`，默认关闭）、公开媒体流资源守护（空闲 / 最低吞吐）、管理 API 鉴权 / 脱敏 / SSRF 边界 / 上游并发硬上限、EPG 导出与台标本地托管、控制台与状态页、LuCI 壳与安装 / 升级脚本 | 华为制式 FCC、时移三模 Router（`default_mode` / `local_rolling` / `http_template`）、QoS（FEC / Jitter）、`[splice]` 调参、`[server.security]` 的 CORS 与限流（配置仅回显，不改变行为）、部分 `[logging]` 键、`igmp_version` / `igmp_join_delay_ms` / `auto_fallback` 等 IGMP 调参 |
+| 组播 / 单播 / 回看代理（含组播回看参数 409 明确拒绝、RTSP 302 跟随、回看诊断）、符号 `/play` 与稳定 key、M3U / JSON / TXT 双轨导出与 6 个入口开关、多源容错与 FCC（电信·中兴制式）、EDS 运营商鉴权抓取与定时更新、运营商 EPG 优先叠加与第三方补缺、频道归一化 / 合并重复频道 / 九组重分、视频快照（需外置 `ffmpeg`，默认关闭）、公开媒体流资源守护（空闲 / 最低吞吐）、管理 API 鉴权 / 脱敏 / SSRF 边界 / 上游并发硬上限、画质标签（抓取优先 + SPS 探测补缺）、EPG 导出与台标本地托管、控制台与状态页、LuCI 壳与安装 / 升级脚本 | 华为制式 FCC、时移三模 Router（`default_mode` / `local_rolling` / `http_template`）、QoS（FEC / Jitter）、`[splice]` 调参、`[server.security]` 的 CORS 与限流（配置仅回显，不改变行为）、部分 `[logging]` 键、`igmp_version` / `igmp_join_delay_ms` / `auto_fallback` 等 IGMP 调参 |
 
 逐键口径以 `config.toml.example` 的 NOTE 与 [开发参考](tasks/docs/开发参考.md) 为准。
 
@@ -84,7 +85,7 @@ uclient-fetch -q -O - https://raw.githubusercontent.com/CGG888/OmniIPTV_Engine/r
 
 ```sh
 uclient-fetch -q -O /tmp/omniiptv-install.sh https://raw.githubusercontent.com/CGG888/OmniIPTV_Engine/refs/heads/main/packaging/openwrt/install.sh
-sh /tmp/omniiptv-install.sh -y -m ghfast -v 0.1.11   # 免交互、走镜像、锁版本
+sh /tmp/omniiptv-install.sh -y -m ghfast -v 0.1.12   # 免交互、走镜像、锁版本
 sh /tmp/omniiptv-install.sh --check -m ghfast        # 只列出会装哪些资产，不安装
 ```
 

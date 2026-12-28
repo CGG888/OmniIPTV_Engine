@@ -3,6 +3,93 @@
 面向使用者的版本说明。发版时 `release.yml` 会取本文对应版本的段落作为 Release 说明，
 所以**每个版本的标题必须写成 `## [<版本号>] - <日期>`**，段落正文用 Markdown 列表即可。
 
+## [0.1.12] - 2026-12-28
+
+### 画质标签与探测
+
+- **每源画质尾标统一为 `<模式>-<画质>`（不含帧率）**：抓取 / 导入已带标签的源直接使用抓取结果（零流量）；没有标签的源
+  （第三方源、补充清单无 `tag=`、手工导入）通过流内 SPS 实测补缺，支持 H.264 / HEVC 原生解析，覆盖组播、RTSP 单播（TCP 交织）、
+  FCC 快启与 HLS 清单跟随。
+- 新增 `POST /api/channels/:id/quality-probe` 与批量 `POST /api/channels/quality-probe`：默认只补缺，`?all=1` 全量重测并以实测
+  覆盖 `extra.tag`（原抓取 / 导入标签保留为 `extra.portal_tag`）。
+- 新增 `[network] quality_probe_enabled`（默认 `false`）/ `quality_probe_timeout_ms`（2000）/ `quality_probe_concurrency`（2），
+  控制台设置页与对外接口页保存即时生效。
+- 探测护栏：SPS 宽高合理区间 160×120–8192×4320（解析与落库双层）、组播探测 4 MiB 字节上限、0 字节 500 ms 快失败；
+  探测结果不再写入或展示帧率。
+- **启动迁移**：旧默认形态 `<模式>-<画质>-<NN>fps` 尾标自动规范化为 `<模式>-<画质>`，原文保留到 `portal_tag` 并清除历史
+  `extra.fps`；自定义标签与坏数据行保持不动，迁移幂等。
+- 源类型显式化：`sources[].source_type`（`multicast` / `unicast`，旧数据自动推断）；回看 / 时移只在单播源上选择，导出按条目
+  匹配画质（同画质 > 最高画质 > 任意可回看单播）。
+
+### 运营商门户与抓取
+
+- **新增湖南常德电信门户抓取**：接口新增「服务地区」（`portal_region`，默认 `gd`，可选 `hn`），湖南为中兴 / 芒果 JSON 门户
+  （专网免账号），支持区域频道合并、门户 FCC 地址、单播偏移、官方台标与 UTC 回看模板；广东 EDS/OAuth 路径不变。
+- **统一抓取传输层**：所有抓取入口共用一个客户端工厂——显式代理 > 环境代理 > 直连，支持代理认证、TLS 策略（默认严格，
+  可选 CA 包或显式跳过校验）、连接与总超时、幂等重试与退避，以及配置代理不可用时的直连回退；运营商门户始终不走代理，
+  第三方源 / 台标 / 远程列表遵循环境代理（可用 `OMNI_FETCH_*` 覆盖）。
+- 修复自 `0.1.11` 起控制台回填可能把已保存的机顶盒 MAC 覆盖成密码掩码、导致广东抓取 `invalid_mac` 的问题：更新时拒绝畸形
+  MAC 与掩码占位符。
+- 湖南运营商 EPG 支持抓取未来日期（`afterDay`，单侧 ≤14 天、跨度 ≤15 天），按门户 `importId` 优先匹配频道，数字 `importId`
+  的台标 key 回退规范频道名。
+
+### 台标
+
+- 补全源可配置或继承同服务地区的官方台标模板（`supplement_logo_templates`）；冲突的官方模板不继承。
+- 台标下载失败按常见拼写变体重试：CCTV 前缀有无 / 大小写、UHD 频道号保留、超高清后缀、类别词补全、省份前缀与去省；
+  已存储地址始终最先尝试，命中变体后回写频道 logo 供后续直接使用。
+
+### 播放、FCC 与导出
+
+- 修复自网关 HTTP 组播地址（`http://<本机>:<端口>/(rtp|udp|live)/...?fcc=`）在播放目录中直接走组播 / FCC 路径，不再绕回
+  自身 HTTP 代理。
+- FCC 改进：单播突发按频道单飞（30 秒 TTL，并发第二连接直接走普通组播）、组播 join 失败发送 FMT5 并复位、客户端中途离开
+  发送 FMT5、交接空洞前先交付干净前缀并在下一个直播 IDR 重锚、结束阶段判定改为实测峰值 + 连续两个慢窗口，`/status` 仅在
+  真正进入组播或完成交接时上报阶段 3。
+- 手工 M3U 导入：单播孪生 `-u` `tvg-id` 归并为同一频道身份（多源合并）；导出保留未识别的 EXTINF 属性，组播源不再被选为
+  回看目标；播放目录解包自网关 `http://` 地址，`/play` 直达运营商。
+
+### 控制台与配置
+
+- 对外接口页把订阅地址拆为 M3U / JSON / TXT 三个独立子 Tab；新增导出标签规则（预设组合 + 自定义模板 + 实时预览，
+  `export_label_enabled` / `export_label_template`，占位符 `{tag}` `{mode}` `{quality}` `{qname}`，最多 80 字符、禁 `$`；
+  默认 `{tag}` 与旧版逐字节一致），作用于 M3U 全量与 JSON keyed 导出。
+- 频道编辑弹窗改为组播 / 单播源分区堆叠，FCC 移到 EPG 别名下方；源行显示尾标与实测宽高 / 编码，支持 `＋标签` 手工设置 /
+  清空与工具栏「补缺探测 / 全量重测」。
+- 修复控制台因重复源 URL 拦截保存（东莞 126/219 个频道无法保存）：保留「至少一个源」校验，移除重复拦截（后端本就把重复
+  URL 视为独立源）。
+- 修复 `PUT /api/config/file/fields` 白名单缺少 `stream_idle_timeout_secs` / `stream_slow_min_kbps` / `stream_slow_grace_secs`
+  导致控制台保存报「节 [network] 不支持键」的问题。
+
+### 安装包与发布
+
+- 发布工作流关闭 amd64 二进制体积预算门禁（`SIZE_BUDGET_BYTES=0`），体积报告与 `cargo bloat` 归因仍保留。
+- 安装脚本、LuCI 一键升级与资产命名与 `v0.1.11` 一致，支持从 `v0.1.11` 直接升级；升级保留 `/etc/omniiptv/config.toml`
+  与数据库。
+
+### 升级提示（重要）
+
+> **如果当前版本的 LuCI「检查更新 / 安装更新」无法完成升级，请不要反复点击页面按钮，直接在路由器 SSH 中使用脚本升级。**
+
+在路由器 SSH 中执行（脚本会按设备架构下载引擎与 LuCI 包，校验 SHA-256 后更新，保留配置与数据库）：
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/CGG888/OmniIPTV_Engine/main/packaging/openwrt/install.sh \
+  -o /tmp/omniiptv-install.sh
+sh /tmp/omniiptv-install.sh -v 0.1.12
+```
+
+国内网络访问 GitHub 较慢时可改用镜像：`sh /tmp/omniiptv-install.sh -m ghfast -v 0.1.12`。
+
+升级前建议备份 `/etc/omniiptv` 与 `/var/lib/omniiptv`。本版本启动时会自动把旧 `<模式>-<画质>-<NN>fps` 尾标迁移为新格式
+（原文保留为 `portal_tag`）；`[network] quality_probe_*` 默认关闭，按需在控制台设置页开启。
+
+已知限制：湖南电信上游不提供时移窗口，导出条目仍按门户声明带 `catchup` 标签时，播放器回看可能失败，可将相关源置为
+`catchup_supported=false`。
+
+本次仅通过 **CGG888/OmniIPTV_Engine 本仓库的 GitHub Release** 发布，不向 iStore 或其他仓库、其他体系同步；
+不覆盖或移动已有的 `v0.1.11` 及更早标签与资产。
+
 ## [0.1.11] - 2026-12-25
 
 ### 播放与导出
