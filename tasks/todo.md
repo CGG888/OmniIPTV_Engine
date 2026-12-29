@@ -6360,3 +6360,24 @@ reqwest 默认读取 `HTTP_PROXY`/`HTTPS_PROXY`/`ALL_PROXY`/`NO_PROXY`，路由�
 
 - 代码：`web_api/src/source_plane.rs`（新）、`web_api/src/qos.rs`（新）、`handlers.rs`/`state.rs`/`auto_failover.rs`/`upstream.rs`/`quality_probe.rs`/`unicast_sessions.rs`/`lib.rs`、`core_network/src/channel.rs`/`splice_server.rs`、`core_logic/src/settings.rs`、`src/main.rs`、`config.toml.example`。
 - 验证：WSL 编译与全量单测通过；未做实机验收，按 AGENTS §6 红线未推送。
+
+
+# [2026-12-29 13:05] [deploy]：192.168.88.254:2222 实机部署测试（统一源平面 + QoS）
+
+## 背景
+
+目标主机 192.168.88.254:2222（iStoreOS 24.10.8 x86_64，IPTV 口 pppoe-IPTV），部署 d74fab5/47a3cb6/36276d2 构建的 amd64 静态二进制并验证统一源平面、弱网 QoS 与 HTTP 单播识别修复。
+
+## 任务清单
+
+- [x] 1. 构建 amd64 musl 发布包并部署（sha256 `89e853f0…`），备份 `/root/omni-backups/pre-d74fab5-20261229-124646`。
+- [x] 2. 组播回归：`/stream/1` 200 / 5.4–6.5 MB / TS 188 对齐 / 日志 ERROR=0。
+- [x] 3. HTTP-TS 共享、HLS 清单 TTL 复用、无端口源识别、空闲释放验证通过。
+- [x] 4. 真实 RTSP 源播放 200/504KB/4s，抖动缓冲 packets_in=out=10635；连接失败自动切源 0→1 验证通过。
+- [x] 5. 测试中发现并修复：共享流空闲不关闭、follower 重复计连接、剥离 admin_token 丢失 `?`（`47a3cb6`/`36276d2`），全量单测 469 passed。
+- [x] 6. 清理临时测试频道/源/白名单并恢复原配置（219 频道，`upstream_private_allowlist=[]`）。
+
+## Review（2026-12-29 13:05）
+
+- 设备现网运行 `36276d2` 构建（sha256 `89e853f058a63c68fab63a3c20a63863464aa466655a34a8d8b4e53d786eb774`），配置恢复原样，回滚备份在 `/root/omni-backups/pre-d74fab5-20261229-124646`。
+- 遗留：设备原配置 `[qos] fec_enabled=true`，活跃组播会额外加入 8002/8004 FEC 组；建议运营商无 SMPTE 2022-1 时关闭。代码提交尚未推送 `github/main`。
