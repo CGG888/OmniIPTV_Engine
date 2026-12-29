@@ -1177,14 +1177,14 @@ mod tests {
     fn active_keys_lists_watched_sources_including_connect_failures() {
         let plane = SourcePlane::new(QosRuntime::default());
         let key = SourceKey::new(2, 1);
-        plane.begin_upstream(key, "CCTV-2", SourceKind::Rtsp, "live", "h:554", "/x");
+        let lease = plane.begin_upstream(key, "CCTV-2", SourceKind::Rtsp, "live", "h:554", "/x");
         let active = plane.active_keys();
         assert_eq!(active.len(), 1);
         assert_eq!(active[0].0, key);
         // A failed connect closes the upstream (sessions back to 0) but the
         // source stays watched briefly so the watchdog can still switch it.
         plane.note_failure(key, "connect", "connection refused");
-        plane.end_upstream(key, "connect failed");
+        drop(lease);
         let active = plane.active_keys();
         assert_eq!(active.len(), 1);
         assert_eq!(active[0].1, "failed");
