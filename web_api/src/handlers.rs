@@ -2165,16 +2165,6 @@ async fn rtsp_proxy_inner(
     }
 
     let source_key = source_target.map(|(c, i)| SourceKey::new(c, i));
-    if let Some(sk) = source_key {
-        state.source_plane.begin_upstream(
-            sk,
-            &target_name,
-            SourceKind::Rtsp,
-            rtsp_mode,
-            &rtsp_authority,
-            &op_path,
-        );
-    }
     // Share one RTSP interleaved session per (source, path, replay position)
     // across viewers; the follower path subscribes to the leader's broadcast.
     let shared_key = shared_key_for(
@@ -2192,7 +2182,6 @@ async fn rtsp_proxy_inner(
             RtspResult::Body(body) => {
                 if let Some(sk) = source_key {
                     state.source_plane.note_reuse(sk);
-                    state.source_plane.note_ready(sk, 0, 0);
                 }
                 drop(upstream_permit);
                 return Ok(shared_rtsp_response(body.rx, rtsp_session, false));
@@ -2207,6 +2196,19 @@ async fn rtsp_proxy_inner(
         },
         RtspJoin::Leader(l) => Some(l),
     };
+    // Only the leader opens the RTSP session; count the upstream here. The
+    // lease releases it on any early return; publishing hands it to the reader.
+    let mut upstream_guard: Option<crate::source_plane::UpstreamLease> = None;
+    if let Some(sk) = source_key {
+        upstream_guard = Some(state.source_plane.begin_upstream(
+            sk,
+            &target_name,
+            SourceKind::Rtsp,
+            rtsp_mode,
+            &rtsp_authority,
+            &op_path,
+        ));
+    }
     let rtsp_started = std::time::Instant::now();
 
     let rtsp_iface = state.settings.network.unicast_interface.clone();
@@ -2535,6 +2537,9 @@ async fn rtsp_proxy_inner(
 
     let (tcp, leftover) = client.into_parts();
     if let Some(l) = rtsp_leader.take() {
+        if let Some(g) = upstream_guard.take() {
+            g.disarm();
+        }
         let body = l.publish_stream(
             tcp,
             leftover,
@@ -3152,16 +3157,6 @@ async fn http_proxy_inner(
     } else {
         SourceKind::HttpTs
     };
-    if let Some(sk) = source_key {
-        state.source_plane.begin_upstream(
-            sk,
-            &target_name,
-            source_kind,
-            session_mode,
-            &host_port,
-            &path,
-        );
-    }
     // Share every proxied request by (source, path, replay position): a second
     // viewer of the same HTTP-TS stream, HLS segment or manifest reuses the
     // upstream connection instead of opening another one. Buffered answers
@@ -3175,7 +3170,6 @@ async fn http_proxy_inner(
             HttpTsResult::Body(body) => {
                 if let Some(sk) = source_key {
                     state.source_plane.note_reuse(sk);
-                    state.source_plane.note_ready(sk, 0, 0);
                 }
                 session.status(body.head.status);
                 drop(upstream_permit);
@@ -3184,7 +3178,6 @@ async fn http_proxy_inner(
             HttpTsResult::Complete(c) => {
                 if let Some(sk) = source_key {
                     state.source_plane.note_reuse(sk);
-                    state.source_plane.note_ready(sk, 0, 0);
                 }
                 session.status(c.status);
                 session.add_tx(c.body.len() as u64);
@@ -3201,6 +3194,21 @@ async fn http_proxy_inner(
         },
         HttpTsJoin::Leader(l) => Some(l),
     };
+    // Only the leader opens an upstream connection: count it on the source
+    // plane here (followers are dedup hits, not new connects). The lease
+    // releases `upstream_sessions` on every early return; a published stream
+    // hands ownership to its reader task.
+    let mut upstream_guard: Option<crate::source_plane::UpstreamLease> = None;
+    if let Some(sk) = source_key {
+        upstream_guard = Some(state.source_plane.begin_upstream(
+            sk,
+            &target_name,
+            source_kind,
+            session_mode,
+            &host_port,
+            &path,
+        ));
+    }
     let started = std::time::Instant::now();
 
     let mut origin = match tokio::time::timeout(
@@ -3425,6 +3433,9 @@ async fn http_proxy_inner(
                 ],
                 body: Bytes::new(),
             };
+            if let Some(g) = upstream_guard.take() {
+                g.disarm();
+            }
             if let Some(sk) = source_key {
                 state.source_plane.end_upstream(sk, "redirect");
             }
@@ -3496,6 +3507,9 @@ async fn http_proxy_inner(
             ],
             body: bytes,
         };
+        if let Some(g) = upstream_guard.take() {
+            g.disarm();
+        }
         if let Some(sk) = source_key {
             state.source_plane.end_upstream(sk, "playlist served");
         }
@@ -3513,6 +3527,9 @@ async fn http_proxy_inner(
     let (tcp, leftover) = origin.into_parts(&head);
 
     if let Some(l) = leader.take() {
+        if let Some(g) = upstream_guard.take() {
+            g.disarm();
+        }
         let body = l.publish_stream(
             shared_head,
             tcp,

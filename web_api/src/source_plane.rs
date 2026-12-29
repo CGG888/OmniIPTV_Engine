@@ -229,6 +229,33 @@ pub struct SourceSnapshot {
     pub path: String,
 }
 
+/// RAII lease for one upstream connection registered with [`SourcePlane::begin_upstream`].
+///
+/// Dropping the lease without [`UpstreamLease::disarm`] records the upstream
+/// close, so every early-return / error path (parse failure, redirect failure,
+/// aborted handshake) releases the source's `upstream_sessions` counter. A
+/// successful shared stream hands ownership to its reader task and disarms.
+pub struct UpstreamLease {
+    plane: Arc<SourcePlane>,
+    key: SourceKey,
+    armed: bool,
+}
+
+impl UpstreamLease {
+    /// The stream reader now owns the upstream close; do not decrement on drop.
+    pub fn disarm(mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for UpstreamLease {
+    fn drop(&mut self) {
+        if self.armed {
+            self.plane.end_upstream(self.key, "upstream aborted");
+        }
+    }
+}
+
 #[derive(Default)]
 struct Inner {
     sources: HashMap<SourceKey, Entry>,
@@ -261,14 +288,14 @@ impl SourcePlane {
     /// connecting). Also seeds the entry metadata on first sight.
     #[allow(clippy::too_many_arguments)]
     pub fn begin_upstream(
-        &self,
+        self: &Arc<Self>,
         key: SourceKey,
         channel_name: &str,
         kind: SourceKind,
         position: &str,
         authority: &str,
         path: &str,
-    ) {
+    ) -> UpstreamLease {
         let mut inner = self.inner.lock().unwrap();
         let e = inner.sources.entry(key).or_insert_with(|| Entry {
             channel_id: key.channel_id,
@@ -303,6 +330,14 @@ impl SourcePlane {
         e.connect_attempts = e.connect_attempts.saturating_add(1);
         e.last_seen_at = Some(Instant::now());
         e.last_reason = None;
+        self.qos
+            .shared_upstreams_total
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        UpstreamLease {
+            plane: Arc::clone(self),
+            key,
+            armed: true,
+        }
     }
 
     /// Record a successful upstream handshake (HTTP response head / RTSP PLAY).
@@ -353,7 +388,11 @@ impl SourcePlane {
         let mut inner = self.inner.lock().unwrap();
         if let Some(e) = inner.sources.get_mut(&key) {
             e.shared_reuse = e.shared_reuse.saturating_add(1);
+            e.last_seen_at = Some(Instant::now());
         }
+        self.qos
+            .shared_dedup_total
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     }
 
     /// The upstream connection for a source closed.
@@ -630,7 +669,10 @@ impl HttpTsLeader {
             let mut tcp = tcp;
             let mut pending = leftover;
             let mut ts = source_key.map(|_| TsContinuity::new(Arc::clone(&counters)));
-            let mut idle_since: Option<Instant> = None;
+            // Only tracks how long the stream has had zero subscribers; it must
+            // NOT be reset by incoming data, otherwise a stream whose last
+            // viewer left keeps reading the upstream forever.
+            let mut empty_since: Option<Instant> = None;
             let mut total: u64 = 0;
             loop {
                 if !pending.is_empty() {
@@ -643,18 +685,17 @@ impl HttpTsLeader {
                         insp.feed(&chunk);
                     }
                     let _ = tx.send(Bytes::from(chunk));
-                    idle_since = None;
                 }
                 if content_length.map(|l| total >= l as u64).unwrap_or(false) {
                     break;
                 }
                 if tx.receiver_count() == 0 {
-                    let since = *idle_since.get_or_insert_with(Instant::now);
+                    let since = *empty_since.get_or_insert_with(Instant::now);
                     if since.elapsed() >= SHARED_LINGER {
                         break;
                     }
                 } else {
-                    idle_since = None;
+                    empty_since = None;
                 }
                 let mut buf = vec![0u8; 64 * 1024];
                 match tokio::time::timeout(Duration::from_millis(250), tcp.read(&mut buf)).await {
@@ -898,7 +939,8 @@ impl RtspLeader {
             let mut tcp = tcp;
             let mut buf = leftover;
             let mut jitter = RtpJitter::new(&qos_cfg, Arc::clone(&counters));
-            let mut idle_since: Option<Instant> = None;
+            // Zero-subscriber timer: never reset by incoming frames (see HTTP reader).
+            let mut empty_since: Option<Instant> = None;
             let watchdog = Duration::from_millis(qos_cfg.jitter_watchdog_ms);
             loop {
                 // Drain every complete interleaved frame currently buffered.
@@ -918,17 +960,16 @@ impl RtspLeader {
                             for chunk in out {
                                 let _ = tx.send(chunk);
                             }
-                            idle_since = None;
                         }
                     }
                 }
                 if tx.receiver_count() == 0 {
-                    let since = *idle_since.get_or_insert_with(Instant::now);
+                    let since = *empty_since.get_or_insert_with(Instant::now);
                     if since.elapsed() >= SHARED_LINGER {
                         break;
                     }
                 } else {
-                    idle_since = None;
+                    empty_since = None;
                 }
                 let mut tmp = vec![0u8; 16 * 1024];
                 match tokio::time::timeout(watchdog, tcp.read(&mut tmp)).await {
