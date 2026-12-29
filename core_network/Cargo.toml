@@ -18,6 +18,7 @@ lazy_static.workspace = true
 serde.workspace = true
 libc = "0.2"
 omni_compat = { path = "../compat" }
+omni_qos_engine = { path = "../qos_engine" }
 
 [dev-dependencies]
 tokio-test = "0.4"

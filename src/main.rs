@@ -472,6 +472,15 @@ async fn run_server(
             net.stream_slow_min_kbps,
             net.stream_slow_grace_secs,
         ),
+        // SMPTE 2022-1 FEC side channel is opt-in (`[qos] fec_enabled`): it
+        // joins two extra multicast groups per active channel.
+        qos_fec: settings.qos.fec_enabled.then(|| omni_core_network::QosFecCfg {
+            rows: (settings.qos.fec_matrix_rows as usize).clamp(1, 32),
+            cols: (settings.qos.fec_matrix_cols as usize).clamp(1, 64),
+            window_ms: settings.qos.fec_window_ms as u64,
+            primary_port: settings.qos.fec_primary_port,
+            secondary_port: settings.qos.fec_secondary_port,
+        }),
     };
     if !net.strict_ts_probe {
         info!("strict_ts_probe disabled: stream mode is decided by the first datagram only");

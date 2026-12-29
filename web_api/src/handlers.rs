@@ -19,6 +19,7 @@ use std::{
     sync::Arc,
 };
 use tokio::io::AsyncReadExt;
+use tokio::sync::broadcast;
 
 use omni_core_logic::channel_manager::{
     FailoverConfig, SourceHealth, SourceType, WatchdogTunables,
@@ -35,6 +36,10 @@ use super::net_ifaces;
 use super::state::AppState;
 use super::web_assets;
 use crate::seek;
+use crate::source_plane::{
+    HttpTsJoin, HttpTsResult, RtspJoin, RtspResult, SharedComplete, SharedError, SharedHttpHead,
+    SharedKey, SourceKey, SourceKind,
+};
 use crate::upstream;
 
 /// API response wrapper
@@ -371,6 +376,10 @@ pub(crate) async fn build_diag(state: &Arc<AppState>) -> Value {
                 // earlier lap): 0 on a healthy feed, rising means the window is
                 // starved by network loss.
                 "reorder_recycled_total": c.reorder_recycled_total,
+                // SMPTE 2022-1 FEC side channel on the multicast rx thread
+                // (0 when `[qos] fec_enabled = false`).
+                "fec_packets_total": c.fec_packets_total,
+                "fec_recovered_total": c.fec_recovered_total,
                 // Receive buffer the kernel actually granted the multicast
                 // socket. Compare with `[network] recv_buffer_size`: when this is
                 // far smaller, one scheduling hiccup on the rx thread is enough
@@ -628,6 +637,19 @@ pub(crate) async fn build_diag(state: &Arc<AppState>) -> Value {
     // with enabled=false so dashboards can render a dormant state).
     let epg_job = state.epg_runtime.snapshot().await;
 
+    // Weak-network QoS snapshot: process-wide proxy/QoS counters plus the
+    // multicast rx thread's FEC totals (which live in the channel snapshots).
+    let qos_snapshot = {
+        let mut q = state.source_plane.qos_snapshot();
+        let fec_media: u64 = streaming.channels.iter().map(|c| c.fec_packets_total).sum();
+        let fec_rec: u64 = streaming.channels.iter().map(|c| c.fec_recovered_total).sum();
+        if let Some(fec) = q.get_mut("fec").and_then(|v| v.as_object_mut()) {
+            fec.insert("multicast_media_packets".to_string(), json!(fec_media));
+            fec.insert("multicast_packets_recovered".to_string(), json!(fec_rec));
+        }
+        q
+    };
+
     json!({
         "ts": ts_ms,
         "server": {
@@ -740,6 +762,14 @@ pub(crate) async fn build_diag(state: &Arc<AppState>) -> Value {
                     v
                 })
                 .collect::<Vec<Value>>(),
+            // Unified source plane: one row per (channel, source index) for the
+            // unicast paths (RTSP / HTTP-TS / HLS, live and catch-up), using the
+            // same verdict vocabulary and stall threshold as the multicast
+            // `channels[]` rows above.
+            "sources": state.source_plane.snapshot(),
+            // Weak-network QoS counters (jitter buffer, TS continuity, upstream
+            // connect/TTFB latency, shared-upstream reuse, SMPTE 2022-1 FEC).
+            "qos": qos_snapshot,
         },
         "playback": {
             "symbolic_enabled": state.settings.playback.symbolic_enabled,
@@ -2049,13 +2079,13 @@ async fn rtsp_proxy_inner(
             ApiResponse::<Value>::error_with_status(StatusCode::BAD_REQUEST, "Invalid port")
         })?;
         let path = rtsp_path.unwrap_or("").to_string();
-        let rtsp_authority = format!("{}:{}", host, port);
+        let rtsp_authority = upstream::normalize_authority(&format!("{}:{}", host, port), 554);
         let op_path = format!("/{}", path);
         // P1-2: the owning IPTV interface's seek profile overrides `[timeshift]`.
         let seek_profile = seek_profile_for_request(&state, &rtsp_authority, &op_path).await;
         (host.to_string(), port, path, raw_query, seek_profile, None)
     };
-    let rtsp_authority = format!("{}:{}", host, port);
+    let rtsp_authority = upstream::normalize_authority(&format!("{}:{}", host, port), 554);
     let op_path = format!("/{}", path);
 
     // Build the upstream URL: path (may be empty) + the caller's query with the
@@ -2107,22 +2137,77 @@ async fn rtsp_proxy_inner(
     }
     // Same per-play binding as `http_proxy`: RTSP sessions record
     // `example_path` as `/host/<operator path>`, so resolve the raw operator path.
-    // Keyed requests already know their `(channel, source index)`.
+    // Keyed requests already know their `(channel, source index)`. Reconnects
+    // reuse the session's stored binding; only an unbound session scans the
+    // channel list.
     let mut source_target: Option<(u32, u32)> = pre_binding;
+    let mut target_name = String::new();
+    if source_target.is_none() {
+        source_target = rtsp_session.bound_source();
+    }
     if rtsp_new {
-        if let Some((channel_id, index)) = pre_binding {
+        if let Some((channel_id, index)) = source_target {
             state
                 .unicast_sessions
                 .note_channel(&rtsp_session, channel_id, index);
-        } else if let Some((channel_id, index)) =
-            resolve_unicast_source(&state, &rtsp_authority, &op_path).await
+        }
+    }
+    if source_target.is_none() {
+        if let Some((channel_id, index, name)) =
+            resolve_unicast_source_info(&state, &rtsp_authority, &op_path).await
         {
             state
                 .unicast_sessions
                 .note_channel(&rtsp_session, channel_id, index);
             source_target = Some((channel_id, index));
+            target_name = name;
         }
     }
+
+    let source_key = source_target.map(|(c, i)| SourceKey::new(c, i));
+    if let Some(sk) = source_key {
+        state.source_plane.begin_upstream(
+            sk,
+            &target_name,
+            SourceKind::Rtsp,
+            rtsp_mode,
+            &rtsp_authority,
+            &op_path,
+        );
+    }
+    // Share one RTSP interleaved session per (source, path, replay position)
+    // across viewers; the follower path subscribes to the leader's broadcast.
+    let shared_key = shared_key_for(
+        source_target,
+        &rtsp_authority,
+        &op_path,
+        rtsp_mode,
+        &url,
+    );
+    let mut rtsp_leader: Option<crate::source_plane::RtspLeader> = match state
+        .source_plane
+        .join_rtsp(shared_key)
+    {
+        RtspJoin::Follower(f) => match f.wait().await {
+            RtspResult::Body(body) => {
+                if let Some(sk) = source_key {
+                    state.source_plane.note_reuse(sk);
+                    state.source_plane.note_ready(sk, 0, 0);
+                }
+                drop(upstream_permit);
+                return Ok(shared_rtsp_response(body.rx, rtsp_session, false));
+            }
+            RtspResult::Failed(e) => {
+                drop(upstream_permit);
+                return Err(ApiResponse::<Value>::error_with_status(
+                    StatusCode::from_u16(e.status).unwrap_or(StatusCode::BAD_GATEWAY),
+                    e.message,
+                ));
+            }
+        },
+        RtspJoin::Leader(l) => Some(l),
+    };
+    let rtsp_started = std::time::Instant::now();
 
     let rtsp_iface = state.settings.network.unicast_interface.clone();
     let upstream_ua = state.settings.network.upstream_user_agent.clone();
@@ -2158,16 +2243,30 @@ async fn rtsp_proxy_inner(
                     target.host, target.port, e
                 )),
             );
-            ApiResponse::<Value>::error_with_status(
-                StatusCode::BAD_GATEWAY,
-                format!(
-                    "Failed to connect to RTSP server {}:{} (egress {}): {}",
-                    target.host,
-                    target.port,
-                    rtsp_iface.as_deref().unwrap_or("default route"),
-                    e
-                ),
-            )
+            let ms = rtsp_started.elapsed().as_millis() as u64;
+            state.source_plane.qos.note_connect(false, ms);
+            if let Some(sk) = source_key {
+                state.source_plane.note_failure(
+                    sk,
+                    "connect",
+                    &format!("{}:{} {}", target.host, target.port, e),
+                );
+                state.source_plane.end_upstream(sk, "connect failed");
+            }
+            let msg = format!(
+                "Failed to connect to RTSP server {}:{} (egress {}): {}",
+                target.host,
+                target.port,
+                rtsp_iface.as_deref().unwrap_or("default route"),
+                e
+            );
+            if let Some(l) = rtsp_leader.take() {
+                l.fail(SharedError {
+                    status: 502,
+                    message: msg.clone(),
+                });
+            }
+            ApiResponse::<Value>::error_with_status(StatusCode::BAD_GATEWAY, msg)
         })?;
 
         // RTSP keeps a fixed UA (`OmniIPTV-Engine/1.0`) unless
@@ -2195,10 +2294,20 @@ async fn rtsp_proxy_inner(
                     false,
                     Some(format!("DESCRIBE failed: {}", e)),
                 );
-                ApiResponse::<Value>::error_with_status(
-                    StatusCode::BAD_GATEWAY,
-                    format!("RTSP DESCRIBE failed: {}", e),
-                )
+                if let Some(sk) = source_key {
+                    state
+                        .source_plane
+                        .note_failure(sk, "request", &format!("DESCRIBE failed: {}", e));
+                    state.source_plane.end_upstream(sk, "DESCRIBE failed");
+                }
+                let msg = format!("RTSP DESCRIBE failed: {}", e);
+                if let Some(l) = rtsp_leader.take() {
+                    l.fail(SharedError {
+                        status: 502,
+                        message: msg.clone(),
+                    });
+                }
+                ApiResponse::<Value>::error_with_status(StatusCode::BAD_GATEWAY, msg)
             })?;
 
         if (300..400).contains(&reply.status) {
@@ -2253,9 +2362,22 @@ async fn rtsp_proxy_inner(
             false,
             Some(format!("DESCRIBE {}", describe.status)),
         );
+        if let Some(sk) = source_key {
+            state
+                .source_plane
+                .note_failure(sk, "status", &format!("DESCRIBE {}", describe.status));
+            state.source_plane.end_upstream(sk, "DESCRIBE rejected");
+        }
+        let msg = format!("RTSP DESCRIBE rejected with status {}", describe.status);
+        if let Some(l) = rtsp_leader.take() {
+            l.fail(SharedError {
+                status: 502,
+                message: msg.clone(),
+            });
+        }
         return Err(ApiResponse::<Value>::error_with_status(
             StatusCode::BAD_GATEWAY,
-            format!("RTSP DESCRIBE rejected with status {}", describe.status),
+            msg,
         ));
     }
     let target_url = target.url();
@@ -2280,10 +2402,20 @@ async fn rtsp_proxy_inner(
         )
         .await
         .map_err(|e| {
-            ApiResponse::<Value>::error_with_status(
-                StatusCode::BAD_GATEWAY,
-                format!("RTSP SETUP failed: {}", e),
-            )
+            if let Some(sk) = source_key {
+                state
+                    .source_plane
+                    .note_failure(sk, "request", &format!("SETUP failed: {}", e));
+                state.source_plane.end_upstream(sk, "SETUP failed");
+            }
+            let msg = format!("RTSP SETUP failed: {}", e);
+            if let Some(l) = rtsp_leader.take() {
+                l.fail(SharedError {
+                    status: 502,
+                    message: msg.clone(),
+                });
+            }
+            ApiResponse::<Value>::error_with_status(StatusCode::BAD_GATEWAY, msg)
         })?;
     if !(200..300).contains(&setup.status) {
         record_source_result_later(
@@ -2292,22 +2424,48 @@ async fn rtsp_proxy_inner(
             false,
             Some(format!("SETUP {}", setup.status)),
         );
+        if let Some(sk) = source_key {
+            state
+                .source_plane
+                .note_failure(sk, "status", &format!("SETUP {}", setup.status));
+            state.source_plane.end_upstream(sk, "SETUP rejected");
+        }
+        let msg = format!(
+            "RTSP SETUP rejected with status {} (the source may require UDP transport)",
+            setup.status
+        );
+        if let Some(l) = rtsp_leader.take() {
+            l.fail(SharedError {
+                status: 502,
+                message: msg.clone(),
+            });
+        }
         return Err(ApiResponse::<Value>::error_with_status(
             StatusCode::BAD_GATEWAY,
-            format!(
-                "RTSP SETUP rejected with status {} (the source may require UDP transport)",
-                setup.status
-            ),
+            msg,
         ));
     }
     let transport = setup.header("transport").unwrap_or("").to_string();
     let Some((rtp_channel, _rtcp_channel)) = upstream::interleaved_channels(&transport) else {
+        if let Some(sk) = source_key {
+            state
+                .source_plane
+                .note_failure(sk, "status", "non-interleaved transport");
+            state.source_plane.end_upstream(sk, "non-interleaved transport");
+        }
+        let msg = format!(
+            "RTSP server negotiated a non-interleaved transport ({}): UDP RTP relay is not supported yet",
+            transport
+        );
+        if let Some(l) = rtsp_leader.take() {
+            l.fail(SharedError {
+                status: 502,
+                message: msg.clone(),
+            });
+        }
         return Err(ApiResponse::<Value>::error_with_status(
             StatusCode::BAD_GATEWAY,
-            format!(
-                "RTSP server negotiated a non-interleaved transport ({}): UDP RTP relay is not supported yet",
-                transport
-            ),
+            msg,
         ));
     };
 
@@ -2324,15 +2482,38 @@ async fn rtsp_proxy_inner(
         )
         .await
         .map_err(|e| {
-            ApiResponse::<Value>::error_with_status(
-                StatusCode::BAD_GATEWAY,
-                format!("RTSP PLAY failed: {}", e),
-            )
+            if let Some(sk) = source_key {
+                state
+                    .source_plane
+                    .note_failure(sk, "request", &format!("PLAY failed: {}", e));
+                state.source_plane.end_upstream(sk, "PLAY failed");
+            }
+            let msg = format!("RTSP PLAY failed: {}", e);
+            if let Some(l) = rtsp_leader.take() {
+                l.fail(SharedError {
+                    status: 502,
+                    message: msg.clone(),
+                });
+            }
+            ApiResponse::<Value>::error_with_status(StatusCode::BAD_GATEWAY, msg)
         })?;
     if !(200..300).contains(&play.status) {
+        if let Some(sk) = source_key {
+            state
+                .source_plane
+                .note_failure(sk, "status", &format!("PLAY {}", play.status));
+            state.source_plane.end_upstream(sk, "PLAY rejected");
+        }
+        let msg = format!("RTSP PLAY rejected with status {}", play.status);
+        if let Some(l) = rtsp_leader.take() {
+            l.fail(SharedError {
+                status: 502,
+                message: msg.clone(),
+            });
+        }
         return Err(ApiResponse::<Value>::error_with_status(
             StatusCode::BAD_GATEWAY,
-            format!("RTSP PLAY rejected with status {}", play.status),
+            msg,
         ));
     }
 
@@ -2345,8 +2526,24 @@ async fn rtsp_proxy_inner(
     // PLAY accepted: the RTSP source plays. Record it before pumping the body so
     // the channel list reflects the play the moment it starts.
     record_source_result_later(&state, source_target, true, None);
+    let connect_ms = rtsp_started.elapsed().as_millis() as u64;
+    state.source_plane.qos.note_connect(true, connect_ms);
+    state.source_plane.qos.note_ttfb(connect_ms);
+    if let Some(sk) = source_key {
+        state.source_plane.note_ready(sk, connect_ms, connect_ms);
+    }
 
     let (tcp, leftover) = client.into_parts();
+    if let Some(l) = rtsp_leader.take() {
+        let body = l.publish_stream(
+            tcp,
+            leftover,
+            rtp_channel,
+            Arc::clone(&state.source_plane),
+            upstream_permit,
+        );
+        return Ok(shared_rtsp_response(body.rx, rtsp_session, true));
+    }
     let body = stream_rtsp_interleaved(tcp, leftover, rtp_channel, rtsp_session, upstream_permit);
 
     Ok(axum::response::Response::builder()
@@ -2362,6 +2559,7 @@ async fn rtsp_proxy_inner(
 /// `$`-framed packets on the negotiated RTP channel are stripped of their RTP
 /// header (`strip_rtp_payload`, shared with the multicast path); the RTCP
 /// channel and any non-framed server chatter are dropped.
+#[allow(dead_code)]
 fn stream_rtsp_interleaved(
     tcp: tokio::net::TcpStream,
     first: Vec<u8>,
@@ -2549,33 +2747,25 @@ fn match_unicast_source_in(
         None => path.to_string(),
     };
     let want = want.split('?').next().unwrap_or("/");
+    // Normalize the request side exactly like the library side: a request for
+    // `/http/host/path` (implicit :80) must match a `http://host/path` source
+    // and vice versa. `authority` is already normalized by the proxy, this is
+    // the belt-and-braces path for direct callers.
+    let default_port = if authority.ends_with(":554") { 554 } else { 80 };
+    let authority = crate::upstream::normalize_authority(authority, default_port);
     let mut best: Option<(usize, u32, u32, String)> = None;
     for c in channels {
         for (i, src) in c.sources.iter().enumerate() {
-            let Some((scheme, rest)) = src.url.split_once("://") else {
+            let Some((_scheme, auth, src_path)) =
+                crate::upstream::parse_source_url(strip_quality_suffix(&src.url))
+            else {
                 continue;
             };
-            let default_port = match scheme {
-                "rtsp" => 554,
-                "http" => 80,
-                "https" => 443,
-                _ => continue,
-            };
-            let (auth, src_path) = match rest.find('/') {
-                Some(pos) => (&rest[..pos], &rest[pos..]),
-                None => (rest, "/"),
-            };
-            let auth = if auth.contains(':') {
-                auth.to_string()
-            } else {
-                format!("{}:{}", auth, default_port)
-            };
-            if !auth.eq_ignore_ascii_case(authority) {
+            if !auth.eq_ignore_ascii_case(&authority) {
                 continue;
             }
-            let src_path = src_path.split('?').next().unwrap_or("/");
             let matched =
-                src_path == want || want.starts_with(src_path) || src_path.starts_with(want);
+                src_path == want || want.starts_with(src_path.as_str()) || src_path.starts_with(want);
             if matched
                 && best
                     .as_ref()
@@ -2589,13 +2779,21 @@ fn match_unicast_source_in(
     best.map(|(_, id, index, owner)| (id, index, owner))
 }
 
-async fn resolve_unicast_source(
+/// Same as [`resolve_unicast_source`] but also returns the channel name so the
+/// unified source plane can label its health row without a second lookup.
+async fn resolve_unicast_source_info(
     state: &Arc<AppState>,
     authority: &str,
     path: &str,
-) -> Option<(u32, u32)> {
+) -> Option<(u32, u32, String)> {
     let channels = state.channel_manager.read().await.get_channels().await;
-    match_unicast_source_in(&channels, authority, path).map(|(id, index, _)| (id, index))
+    let (id, index, _) = match_unicast_source_in(&channels, authority, path)?;
+    let name = channels
+        .iter()
+        .find(|c| c.id == id)
+        .map(|c| c.name.clone())
+        .unwrap_or_default();
+    Some((id, index, name))
 }
 
 /// The query string to put on the upstream URL (leading `?` included, empty
@@ -2790,7 +2988,7 @@ async fn http_proxy_inner(
             } else {
                 format!("/{}", pre.path)
             };
-            let host_port = format!("{}:{}", pre.host, pre.port);
+            let host_port = upstream::normalize_authority(&format!("{}:{}", pre.host, pre.port), 80);
             let rewrite_base = pre
                 .rewrite_base
                 .unwrap_or_else(|| upstream::RewriteBase::Legacy {
@@ -2834,10 +3032,14 @@ async fn http_proxy_inner(
             let path = http_path
                 .map(|p| format!("/{}", p))
                 .unwrap_or_else(|| "/".to_string());
+            // Canonical `host:port` (default :80, userinfo stripped, lower-case
+            // host): the channel-library matcher normalizes source URLs the same
+            // way, so an HTTP source written without an explicit `:80` is still
+            // recognised at connection time.
+            let host_port = upstream::normalize_authority(host_port, 80);
             // Catch-up times are re-framed/shifted here when `[timeshift]` (or the
             // owning interface's P1-2 profile) asks for it.
-            let seek_profile = seek_profile_for_request(&state, host_port, &path).await;
-            let host_port = host_port.to_string();
+            let seek_profile = seek_profile_for_request(&state, &host_port, &path).await;
             let rewrite_base = upstream::RewriteBase::Legacy {
                 authority: host_port.clone(),
             };
@@ -2890,22 +3092,35 @@ async fn http_proxy_inner(
     if let Some(trace) = query_trace {
         state.unicast_sessions.note_rewrite(&session, trace.into());
     }
-    // First request of this play: bind the session to its channel-library source
-    // (so a zap retires the previous channel's row immediately) and remember the
-    // target for the health marker written after the upstream handshake.
+    // Bind the session to its channel-library source (so a zap retires the
+    // previous channel's row immediately) and keep the target for the health
+    // marker written after the upstream handshake. A later request of the same
+    // play (HLS segment, reconnect) reuses the binding stored on the session;
+    // only when nothing is bound yet do we scan the channel list. Previously
+    // only the very first request resolved the source, so a connect failure on
+    // a reconnect was recorded with `target = None` and vanished from the
+    // source's health history.
     let mut target: Option<(u32, u32)> = pre_binding;
+    let mut target_name = String::new();
+    if target.is_none() {
+        target = session.bound_source();
+    }
     if session_new {
-        if let Some((channel_id, index)) = pre_binding {
+        if let Some((channel_id, index)) = target {
             state
                 .unicast_sessions
                 .note_channel(&session, channel_id, index);
-        } else if let Some((channel_id, index)) =
-            resolve_unicast_source(&state, &host_port, &path).await
+        }
+    }
+    if target.is_none() {
+        if let Some((channel_id, index, name)) =
+            resolve_unicast_source_info(&state, &host_port, &path).await
         {
             state
                 .unicast_sessions
                 .note_channel(&session, channel_id, index);
             target = Some((channel_id, index));
+            target_name = name;
         }
     }
 
@@ -2930,6 +3145,64 @@ async fn http_proxy_inner(
     const CONNECT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(8);
     const RESPONSE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(15);
 
+    // ---- Unified source plane: health + shared upstream -------------------
+    let source_key = target.map(|(c, i)| SourceKey::new(c, i));
+    let source_kind = if upstream::is_manifest(&path, None) {
+        SourceKind::Hls
+    } else {
+        SourceKind::HttpTs
+    };
+    if let Some(sk) = source_key {
+        state.source_plane.begin_upstream(
+            sk,
+            &target_name,
+            source_kind,
+            session_mode,
+            &host_port,
+            &path,
+        );
+    }
+    // Share every proxied request by (source, path, replay position): a second
+    // viewer of the same HTTP-TS stream, HLS segment or manifest reuses the
+    // upstream connection instead of opening another one. Buffered answers
+    // (redirects / playlists) stay in the slot for a short TTL.
+    let shared_key = shared_key_for(target, &host_port, &path, session_mode, &path_query);
+    let mut leader: Option<crate::source_plane::HttpTsLeader> = match state
+        .source_plane
+        .join_http_ts(shared_key)
+    {
+        HttpTsJoin::Follower(f) => match f.wait().await {
+            HttpTsResult::Body(body) => {
+                if let Some(sk) = source_key {
+                    state.source_plane.note_reuse(sk);
+                    state.source_plane.note_ready(sk, 0, 0);
+                }
+                session.status(body.head.status);
+                drop(upstream_permit);
+                return Ok(shared_http_response(&body.head, body.rx, session, false));
+            }
+            HttpTsResult::Complete(c) => {
+                if let Some(sk) = source_key {
+                    state.source_plane.note_reuse(sk);
+                    state.source_plane.note_ready(sk, 0, 0);
+                }
+                session.status(c.status);
+                session.add_tx(c.body.len() as u64);
+                drop(upstream_permit);
+                return Ok(shared_complete_response(c));
+            }
+            HttpTsResult::Failed(e) => {
+                drop(upstream_permit);
+                return Err(ApiResponse::<Value>::error_with_status(
+                    StatusCode::from_u16(e.status).unwrap_or(StatusCode::BAD_GATEWAY),
+                    e.message,
+                ));
+            }
+        },
+        HttpTsJoin::Leader(l) => Some(l),
+    };
+    let started = std::time::Instant::now();
+
     let mut origin = match tokio::time::timeout(
         CONNECT_TIMEOUT,
         upstream::HttpOrigin::connect(&host, port, http_iface.as_deref(), &state.upstream_policy),
@@ -2951,12 +3224,27 @@ async fn http_proxy_inner(
                 false,
                 Some(format!("connect {}:{} failed: {}", host, port, e)),
             );
+            let ms = started.elapsed().as_millis() as u64;
+            state.source_plane.qos.note_connect(false, ms);
+            if let Some(sk) = source_key {
+                state
+                    .source_plane
+                    .note_failure(sk, "connect", &format!("{}:{} {}", host, port, e));
+                state.source_plane.end_upstream(sk, "connect failed");
+            }
+            let msg = format!(
+                "Failed to connect to HTTP upstream {}:{} (egress {}): {}",
+                host, port, egress, e
+            );
+            if let Some(l) = leader.take() {
+                l.fail(SharedError {
+                    status: 502,
+                    message: msg.clone(),
+                });
+            }
             return Err(ApiResponse::<Value>::error_with_status(
                 StatusCode::BAD_GATEWAY,
-                format!(
-                    "Failed to connect to HTTP upstream {}:{} (egress {}): {}",
-                    host, port, egress, e
-                ),
+                msg,
             ));
         }
         Err(_) => {
@@ -2973,15 +3261,34 @@ async fn http_proxy_inner(
                 false,
                 Some(format!("connect {}:{} timed out", host, port)),
             );
+            let ms = started.elapsed().as_millis() as u64;
+            state.source_plane.qos.note_connect(false, ms);
+            if let Some(sk) = source_key {
+                state.source_plane.note_failure(
+                    sk,
+                    "connect",
+                    &format!("{}:{} timed out", host, port),
+                );
+                state.source_plane.end_upstream(sk, "connect timeout");
+            }
+            let msg = format!(
+                "HTTP upstream {}:{} did not accept a connection within {:?} (egress {})",
+                host, port, CONNECT_TIMEOUT, egress
+            );
+            if let Some(l) = leader.take() {
+                l.fail(SharedError {
+                    status: 504,
+                    message: msg.clone(),
+                });
+            }
             return Err(ApiResponse::<Value>::error_with_status(
                 StatusCode::GATEWAY_TIMEOUT,
-                format!(
-                    "HTTP upstream {}:{} did not accept a connection within {:?} (egress {})",
-                    host, port, CONNECT_TIMEOUT, egress
-                ),
+                msg,
             ));
         }
     };
+    let connect_ms = started.elapsed().as_millis() as u64;
+    state.source_plane.qos.note_connect(true, connect_ms);
 
     let head = match tokio::time::timeout(
         RESPONSE_TIMEOUT,
@@ -3005,9 +3312,22 @@ async fn http_proxy_inner(
                 false,
                 Some(format!("request failed: {}", e)),
             );
+            if let Some(sk) = source_key {
+                state
+                    .source_plane
+                    .note_failure(sk, "request", &format!("request failed: {}", e));
+                state.source_plane.end_upstream(sk, "request failed");
+            }
+            let msg = format!("Upstream request failed: {}", e);
+            if let Some(l) = leader.take() {
+                l.fail(SharedError {
+                    status: 502,
+                    message: msg.clone(),
+                });
+            }
             return Err(ApiResponse::<Value>::error_with_status(
                 StatusCode::BAD_GATEWAY,
-                format!("Upstream request failed: {}", e),
+                msg,
             ));
         }
         Err(_) => {
@@ -3025,23 +3345,48 @@ async fn http_proxy_inner(
                 false,
                 Some(format!("no response within {:?}", RESPONSE_TIMEOUT)),
             );
+            if let Some(sk) = source_key {
+                state.source_plane.note_failure(
+                    sk,
+                    "request",
+                    &format!("no response within {:?}", RESPONSE_TIMEOUT),
+                );
+                state.source_plane.end_upstream(sk, "response timeout");
+            }
+            let msg = format!(
+                "HTTP upstream {}:{} sent no response within {:?} (egress {})",
+                host, port, RESPONSE_TIMEOUT, egress
+            );
+            if let Some(l) = leader.take() {
+                l.fail(SharedError {
+                    status: 504,
+                    message: msg.clone(),
+                });
+            }
             return Err(ApiResponse::<Value>::error_with_status(
                 StatusCode::GATEWAY_TIMEOUT,
-                format!(
-                    "HTTP upstream {}:{} sent no response within {:?} (egress {})",
-                    host, port, RESPONSE_TIMEOUT, egress
-                ),
+                msg,
             ));
         }
     };
 
     let content_type = head.content_type().map(|s| s.to_string());
     session.status(head.status);
+    let ttfb_ms = started.elapsed().as_millis() as u64;
+    state.source_plane.qos.note_ttfb(ttfb_ms);
+    if let Some(sk) = source_key {
+        state.source_plane.note_ready(sk, connect_ms, ttfb_ms);
+    }
     // Upstream answered: this is the play outcome of that source. A 4xx/5xx is a
     // real failure (and belongs in the channel list, not only in the log); a 2xx
     // or a redirect proves the source responds, which is what the marker means.
     if head.status >= 400 {
         record_source_result_later(&state, target, false, Some(format!("HTTP {}", head.status)));
+        if let Some(sk) = source_key {
+            state
+                .source_plane
+                .note_failure(sk, "status", &format!("HTTP {}", head.status));
+        }
     } else {
         record_source_result_later(&state, target, true, None);
     }
@@ -3072,12 +3417,21 @@ async fn http_proxy_inner(
                 redact_url_for_log(loc),
                 rewritten
             );
-            return Ok(axum::response::Response::builder()
-                .status(StatusCode::from_u16(head.status).unwrap_or(StatusCode::FOUND))
-                .header("Location", rewritten)
-                .header("Cache-Control", "no-cache")
-                .body(axum::body::Body::empty())
-                .unwrap());
+            let resp = SharedComplete {
+                status: head.status,
+                headers: vec![
+                    ("Location".to_string(), rewritten),
+                    ("Cache-Control".to_string(), "no-cache".to_string()),
+                ],
+                body: Bytes::new(),
+            };
+            if let Some(sk) = source_key {
+                state.source_plane.end_upstream(sk, "redirect");
+            }
+            if let Some(l) = leader.take() {
+                l.complete(resp.clone());
+            }
+            return Ok(shared_complete_response(resp));
         }
     }
 
@@ -3129,23 +3483,46 @@ async fn http_proxy_inner(
             raw.len(),
             bytes.len()
         );
-        return Ok(axum::response::Response::builder()
-            .status(StatusCode::from_u16(head.status).unwrap_or(StatusCode::OK))
-            .header(
-                "Content-Type",
-                content_type.unwrap_or_else(|| "application/vnd.apple.mpegurl".to_string()),
-            )
-            .header("Content-Length", bytes.len().to_string())
-            .header("Cache-Control", "no-cache")
-            .body(axum::body::Body::from(bytes))
-            .unwrap());
+        let resp = SharedComplete {
+            status: head.status,
+            headers: vec![
+                (
+                    "Content-Type".to_string(),
+                    content_type
+                        .unwrap_or_else(|| "application/vnd.apple.mpegurl".to_string()),
+                ),
+                ("Content-Length".to_string(), bytes.len().to_string()),
+                ("Cache-Control".to_string(), "no-cache".to_string()),
+            ],
+            body: bytes,
+        };
+        if let Some(sk) = source_key {
+            state.source_plane.end_upstream(sk, "playlist served");
+        }
+        if let Some(l) = leader.take() {
+            l.complete(resp.clone());
+        }
+        return Ok(shared_complete_response(resp));
     }
 
     // --- Everything else: relay status + headers and stream the body -------
     let status = StatusCode::from_u16(head.status).unwrap_or(StatusCode::OK);
     let chunked = head.is_chunked();
     let content_length = head.content_length();
+    let shared_head = shared_head_from_reply(&head);
     let (tcp, leftover) = origin.into_parts(&head);
+
+    if let Some(l) = leader.take() {
+        let body = l.publish_stream(
+            shared_head,
+            tcp,
+            leftover,
+            content_length,
+            Arc::clone(&state.source_plane),
+            upstream_permit,
+        );
+        return Ok(shared_http_response(&body.head, body.rx, session, true));
+    }
 
     let mut builder = axum::response::Response::builder().status(status);
     for (k, v) in &head.headers {
@@ -3173,6 +3550,8 @@ async fn http_proxy_inner(
             content_length,
             session,
             upstream_permit,
+            Arc::clone(&state.source_plane),
+            source_key,
         ))
         .unwrap())
 }
@@ -3196,6 +3575,149 @@ fn rewrite_redirect_location(location: &str, upstream_authority: &str) -> String
     t.to_string()
 }
 
+/// Shared-upstream key for one proxied request: library source when known,
+/// otherwise the raw authority + path. The replay position is part of the key
+/// so live and catch-up (and two different catch-up windows) never share one
+/// upstream; for live the request query is ignored so two viewers with
+/// different session tokens still share the stream.
+fn position_key(mode: &str, query: &str) -> String {
+    if mode == "live" {
+        return "live".to_string();
+    }
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    query.hash(&mut h);
+    format!("{}:{:x}", mode, h.finish())
+}
+
+fn shared_key_for(
+    target: Option<(u32, u32)>,
+    authority: &str,
+    path: &str,
+    mode: &str,
+    query: &str,
+) -> SharedKey {
+    let pos = position_key(mode, query);
+    match target {
+        Some((cid, idx)) => SharedKey::channel(SourceKey::new(cid, idx), path, &pos),
+        None => SharedKey::raw(authority, path, &pos),
+    }
+}
+
+/// Response head of an upstream reply, with the same header filtering the
+/// direct (non-shared) relay applies.
+fn shared_head_from_reply(head: &upstream::HttpReply) -> SharedHttpHead {
+    let mut headers: Vec<(String, String)> = Vec::new();
+    for (k, v) in &head.headers {
+        match k.to_ascii_lowercase().as_str() {
+            "connection" | "keep-alive" | "transfer-encoding" | "content-length" => continue,
+            _ => headers.push((k.clone(), v.clone())),
+        }
+    }
+    if head.is_chunked() {
+        headers.push(("Transfer-Encoding".to_string(), "chunked".to_string()));
+    } else if let Some(len) = head.content_length() {
+        headers.push(("Content-Length".to_string(), len.to_string()));
+    }
+    if head.content_type().is_none() {
+        headers.push(("Content-Type".to_string(), "video/mp2t".to_string()));
+    }
+    SharedHttpHead {
+        status: head.status,
+        headers,
+        chunked: head.is_chunked(),
+        content_length: head.content_length(),
+    }
+}
+
+/// Build the streaming response for a shared HTTP upstream subscriber.
+fn shared_http_response(
+    head: &SharedHttpHead,
+    rx: broadcast::Receiver<Bytes>,
+    session: crate::unicast_sessions::Handle,
+    count_rx: bool,
+) -> axum::response::Response {
+    let mut builder = axum::response::Response::builder()
+        .status(StatusCode::from_u16(head.status).unwrap_or(StatusCode::OK));
+    for (k, v) in &head.headers {
+        builder = builder.header(k.as_str(), v.as_str());
+    }
+    let body = axum::body::Body::from_stream(stream::unfold(
+        (rx, session, count_rx),
+        |(mut rx, session, count_rx)| async move {
+            loop {
+                if session.cancelled() {
+                    return None;
+                }
+                match rx.recv().await {
+                    Ok(chunk) => {
+                        if chunk.is_empty() {
+                            continue;
+                        }
+                        if count_rx {
+                            session.add_rx(chunk.len() as u64);
+                        }
+                        session.add_tx(chunk.len() as u64);
+                        return Some((Ok::<Bytes, io::Error>(chunk), (rx, session, count_rx)));
+                    }
+                    // Slow viewer: skip to the live edge instead of buffering.
+                    Err(broadcast::error::RecvError::Lagged(_)) => continue,
+                    Err(broadcast::error::RecvError::Closed) => return None,
+                }
+            }
+        },
+    ));
+    builder.body(body).unwrap()
+}
+
+/// Build the response for a shared buffered answer (redirect / playlist).
+fn shared_complete_response(resp: SharedComplete) -> axum::response::Response {
+    let mut builder = axum::response::Response::builder()
+        .status(StatusCode::from_u16(resp.status).unwrap_or(StatusCode::OK));
+    for (k, v) in &resp.headers {
+        builder = builder.header(k.as_str(), v.as_str());
+    }
+    builder.body(axum::body::Body::from(resp.body)).unwrap()
+}
+
+/// Build the streaming response for a shared RTSP upstream subscriber.
+fn shared_rtsp_response(
+    rx: broadcast::Receiver<Bytes>,
+    session: crate::unicast_sessions::Handle,
+    count_rx: bool,
+) -> axum::response::Response {
+    let body = axum::body::Body::from_stream(stream::unfold(
+        (rx, session, count_rx),
+        |(mut rx, session, count_rx)| async move {
+            loop {
+                if session.cancelled() {
+                    return None;
+                }
+                match rx.recv().await {
+                    Ok(chunk) => {
+                        if chunk.is_empty() {
+                            continue;
+                        }
+                        if count_rx {
+                            session.add_rx(chunk.len() as u64);
+                        }
+                        session.add_tx(chunk.len() as u64);
+                        return Some((Ok::<Bytes, io::Error>(chunk), (rx, session, count_rx)));
+                    }
+                    Err(broadcast::error::RecvError::Lagged(_)) => continue,
+                    Err(broadcast::error::RecvError::Closed) => return None,
+                }
+            }
+        },
+    ));
+    axum::response::Response::builder()
+        .status(StatusCode::OK)
+        .header("Content-Type", "video/mp2t")
+        .header("Cache-Control", "no-cache")
+        .body(body)
+        .unwrap()
+}
+
 /// Stream an upstream body to the client: already-read bytes first, then the
 /// socket, stopping at `Content-Length` when the upstream declared one.
 fn stream_http_body(
@@ -3204,15 +3726,20 @@ fn stream_http_body(
     content_length: Option<usize>,
     session: crate::unicast_sessions::Handle,
     permit: tokio::sync::OwnedSemaphorePermit,
+    plane: Arc<crate::source_plane::SourcePlane>,
+    source_key: Option<SourceKey>,
 ) -> axum::body::Body {
     axum::body::Body::from_stream(stream::unfold(
-        (tcp, first, content_length, session, permit),
-        |(mut tcp, pending, remaining, session, _permit)| async move {
+        (tcp, first, content_length, session, permit, plane, source_key),
+        |(mut tcp, pending, remaining, session, _permit, plane, source_key)| async move {
             let mut pending = pending;
             let mut remaining = remaining;
             loop {
                 // 面板「断开」：正在转发的主体立刻收尾（连接随流结束关闭）。
                 if session.cancelled() {
+                    if let Some(k) = source_key {
+                        plane.end_upstream(k, "viewer disconnected");
+                    }
                     return None;
                 }
                 if !pending.is_empty() {
@@ -3236,25 +3763,42 @@ fn stream_http_body(
                     session.add_tx(chunk.len() as u64);
                     return Some((
                         Ok::<Bytes, io::Error>(Bytes::from(chunk)),
-                        (tcp, rest, remaining, session, _permit),
+                        (tcp, rest, remaining, session, _permit, plane, source_key),
                     ));
                 }
                 if remaining == Some(0) {
+                    if let Some(k) = source_key {
+                        plane.end_upstream(k, "upstream closed");
+                    }
                     return None;
                 }
                 let mut chunk = vec![0u8; 64 * 1024];
                 match tcp.read(&mut chunk).await {
-                    Ok(0) => return None,
+                    Ok(0) => {
+                        if let Some(k) = source_key {
+                            plane.end_upstream(k, "upstream closed");
+                        }
+                        return None;
+                    }
                     Ok(n) => {
                         // RX: the bytes this segment cost us upstream (the first
                         // `pending` chunk was read during the header phase and is
                         // only counted as TX below — at most one buffer's worth).
                         session.add_rx(n as u64);
+                        if let Some(k) = source_key {
+                            plane.note_data(k, n as u64);
+                        }
                         chunk.truncate(n);
                         pending = chunk;
                     }
                     Err(e) => {
-                        return Some((Err(e), (tcp, Vec::new(), remaining, session, _permit)))
+                        if let Some(k) = source_key {
+                            plane.end_upstream(k, "upstream read error");
+                        }
+                        return Some((
+                            Err(e),
+                            (tcp, Vec::new(), remaining, session, _permit, plane, source_key),
+                        ));
                     }
                 }
             }
@@ -8531,6 +9075,56 @@ mod admin_token_pair_tests {
     #[test]
     fn unknown_mode_is_rejected() {
         assert!(resolve_admin_token("sometimes", None, Some("s3cret-1")).is_err());
+    }
+}
+
+#[cfg(test)]
+mod unicast_source_match_tests {
+    use super::*;
+    use omni_core_logic::channel_manager::Channel;
+
+    fn channel_with(url: &str) -> Channel {
+        let mut c = Channel::new(1, "Test".into());
+        c.add_source("src".into(), url.into(), 0);
+        c
+    }
+
+    #[test]
+    fn http_source_without_explicit_port_matches_normalized_authority() {
+        let c = channel_with("http://Example.COM/live/stream.ts");
+        // The proxy normalizes its authority to `host:80`; the matcher does the
+        // same for the library URL, so the source is recognised at connect time.
+        assert_eq!(
+            match_unicast_source_in(std::slice::from_ref(&c), "example.com:80", "/live/stream.ts")
+                .map(|(a, b, _)| (a, b)),
+            Some((1, 0))
+        );
+        // An un-normalized request authority is accepted as well.
+        assert_eq!(
+            match_unicast_source_in(&[c], "EXAMPLE.com", "/live/stream.ts")
+                .map(|(a, b, _)| (a, b)),
+            Some((1, 0))
+        );
+    }
+
+    #[test]
+    fn userinfo_and_quality_suffix_do_not_break_source_matching() {
+        let c = channel_with("http://user:pass@10.0.0.1:8080/a.ts$单播HD");
+        assert_eq!(
+            match_unicast_source_in(&[c], "10.0.0.1:8080", "/a.ts").map(|(a, b, _)| (a, b)),
+            Some((1, 0))
+        );
+    }
+
+    #[test]
+    fn rtsp_source_matches_implicit_554_and_longest_path_wins() {
+        let mut c = Channel::new(1, "Test".into());
+        c.add_source("short".into(), "rtsp://10.0.0.2/ch".into(), 0);
+        c.add_source("long".into(), "rtsp://10.0.0.2/ch/sub".into(), 1);
+        assert_eq!(
+            match_unicast_source_in(&[c], "10.0.0.2:554", "/ch/sub").map(|(a, b, _)| (a, b)),
+            Some((1, 1))
+        );
     }
 }
 

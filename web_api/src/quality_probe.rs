@@ -138,12 +138,7 @@ pub async fn probe_source(url: &str, cfg: &ProbeCfg) -> Result<ProbeOutcome, Str
     let trimmed = url.trim();
     let lower = trimmed.to_ascii_lowercase();
     if lower.starts_with("http") {
-        return probe_http(
-            strip_tail(trimmed),
-            cfg.timeout,
-            cfg.unicast_interface.as_deref(),
-        )
-        .await;
+        return probe_http(strip_tail(trimmed), cfg).await;
     }
     if lower.starts_with("rtsp://") {
         return probe_rtsp(strip_tail(trimmed), cfg).await;
@@ -153,57 +148,143 @@ pub async fn probe_source(url: &str, cfg: &ProbeCfg) -> Result<ProbeOutcome, Str
 
 /// Probe a unicast source: an HLS playlist is followed to its first segment,
 /// anything else is treated as a transport stream.
-async fn probe_http(
-    url: &str,
-    timeout: Duration,
-    unicast_interface: Option<&str>,
-) -> Result<ProbeOutcome, String> {
-    let started = Instant::now();
-    let mut builder = reqwest::Client::builder().timeout(timeout);
-    #[cfg(any(target_os = "linux", target_os = "android", target_os = "fuchsia"))]
-    if let Some(iface) = unicast_interface.map(str::trim).filter(|i| !i.is_empty()) {
-        builder = builder.interface(iface);
-    }
-    let client = builder
-        .build()
-        .map_err(|e| format!("HTTP 客户端初始化失败：{}", e))?;
+async fn probe_http(url: &str, cfg: &ProbeCfg) -> Result<ProbeOutcome, String> {
+    use tokio::io::AsyncReadExt;
 
+    let started = Instant::now();
+    let deadline = started + cfg.timeout;
+    let remaining = || deadline.saturating_duration_since(Instant::now());
+
+    let mut target = url.trim().to_string();
     let mut out = ProbeOutcome::default();
-    let mut target = url.to_string();
     let mut finder = SpsFinder::new();
 
     // The operator's unicast URL is a *master* playlist pointing at a media
     // playlist that points at segments, so follow playlists until a transport
     // stream answers (bounded, so a playlist loop can never spin).
-    let mut resp = None;
     for _ in 0..4 {
-        let r = client
-            .get(&target)
-            .send()
-            .await
-            .map_err(|e| format!("请求 {} 失败：{}", target, e))?;
-        if !r.status().is_success() {
-            return Err(format!("请求 {} -> HTTP {}", target, r.status()));
+        let (host, port, path_query) = parse_http_target(&target)?;
+        let authority = upstream::normalize_authority(&format!("{host}:{port}"), 80);
+        let rem = remaining();
+        if rem.is_zero() {
+            return Err(format!(
+                "HTTP 探测超时（{} ms）：{}",
+                cfg.timeout.as_millis(),
+                redact_userinfo(&target)
+            ));
         }
-        let looks_playlist = r
-            .headers()
-            .get(reqwest::header::CONTENT_TYPE)
-            .and_then(|v| v.to_str().ok())
-            .map(|c| c.contains("mpegurl") || c.contains("mpegURL"))
+        let mut origin = tokio::time::timeout(
+            rem,
+            upstream::HttpOrigin::connect(
+                &host,
+                port,
+                cfg.unicast_interface.as_deref(),
+                &cfg.upstream_policy,
+            ),
+        )
+        .await
+        .map_err(|_| format!("HTTP 连接超时：{authority}"))?
+        .map_err(|e| format!("HTTP 连接 {authority} 失败：{e}"))?;
+
+        let mut headers: Vec<(String, String)> = vec![
+            (
+                "user-agent".to_string(),
+                cfg.upstream_user_agent
+                    .clone()
+                    .unwrap_or_else(|| upstream::DEFAULT_USER_AGENT.to_string()),
+            ),
+            ("accept".to_string(), "*/*".to_string()),
+        ];
+        headers.retain(|(_, v)| !v.trim().is_empty());
+
+        let head = tokio::time::timeout(
+            remaining(),
+            origin.request("GET", &path_query, &authority, &headers),
+        )
+        .await
+        .map_err(|_| format!("HTTP 请求超时：{authority}"))?
+        .map_err(|e| format!("HTTP 请求 {authority} 失败：{e}"))?;
+
+        if (300..400).contains(&head.status) {
+            if let Some(loc) = head.header("location") {
+                target = resolve_url(&target, loc.trim());
+                continue;
+            }
+            return Err(format!("HTTP {} 重定向缺少 Location", head.status));
+        }
+        if !(200..300).contains(&head.status) {
+            return Err(format!("请求 {} -> HTTP {}", redact_userinfo(&target), head.status));
+        }
+
+        let content_type = head.content_type().map(|c| c.to_ascii_lowercase());
+        let looks_playlist = content_type
+            .as_deref()
+            .map(|c| c.contains("mpegurl"))
             .unwrap_or(false)
-            || target.to_ascii_lowercase().contains(".m3u8");
+            || path_query
+                .split('?')
+                .next()
+                .unwrap_or("")
+                .to_ascii_lowercase()
+                .ends_with(".m3u8");
         if !looks_playlist {
-            resp = Some(r);
-            break;
+            // Media stream: read chunks until an SPS parses, bounded by the
+            // timeout and the byte cap.
+            let (mut tcp, leftover) = origin.into_parts(&head);
+            let mut pending = leftover;
+            loop {
+                if !pending.is_empty() {
+                    out.bytes += pending.len() as u64;
+                    if let Some(info) = finder.feed(&pending) {
+                        out.info = Some(info);
+                        break;
+                    }
+                    pending.clear();
+                }
+                if started.elapsed() >= cfg.timeout || out.bytes >= MAX_HTTP_BYTES as u64 {
+                    break;
+                }
+                let wait = remaining().min(Duration::from_millis(200));
+                if wait.is_zero() {
+                    break;
+                }
+                let mut buf = vec![0u8; 64 * 1024];
+                match tokio::time::timeout(wait, tcp.read(&mut buf)).await {
+                    Ok(Ok(0)) => break,
+                    Ok(Ok(n)) => {
+                        buf.truncate(n);
+                        pending = buf;
+                    }
+                    Ok(Err(e)) => return Err(format!("读取 {authority} 失败：{e}")),
+                    Err(_) => continue,
+                }
+            }
+            out.fps_from_pts = finder.fps_from_pts();
+            out.elapsed = started.elapsed();
+            if out.info.is_none() {
+                out.reason = Some(format!(
+                    "{} ms 内未解析到 SPS（已收 {} 字节）",
+                    cfg.timeout.as_millis(),
+                    out.bytes
+                ));
+            }
+            return Ok(out);
         }
-        let text = r
-            .text()
+
+        let raw = tokio::time::timeout(remaining(), origin.read_body(&head))
             .await
-            .map_err(|e| format!("读取播放列表失败：{}", e))?;
+            .map_err(|_| format!("读取播放列表超时：{authority}"))?
+            .map_err(|e| format!("读取播放列表失败：{e}"))?;
+        let raw = if head.is_chunked() {
+            upstream::decode_chunked(&raw)
+                .map_err(|e| format!("解码 chunked 播放列表失败：{e}"))?
+        } else {
+            raw
+        };
+        let text = String::from_utf8_lossy(&raw).to_string();
         if !text.trim_start().starts_with("#EXTM3U") {
-            // Not a playlist after all: feed what we have as transport stream.
-            out.bytes += text.len() as u64;
-            if let Some(info) = finder.feed(text.as_bytes()) {
+            out.bytes += raw.len() as u64;
+            if let Some(info) = finder.feed(&raw) {
                 out.info = Some(info);
                 out.fps_from_pts = finder.fps_from_pts();
                 out.elapsed = started.elapsed();
@@ -218,35 +299,36 @@ async fn probe_http(
             .ok_or_else(|| "播放列表中没有可用的分片".to_string())?;
         target = resolve_url(&target, first);
     }
-    let Some(mut resp) = resp else {
-        out.elapsed = started.elapsed();
-        out.reason = Some("播放列表层级过深，未取到传输流".into());
-        return Ok(out);
-    };
-
-    while started.elapsed() < timeout && out.bytes < MAX_HTTP_BYTES as u64 {
-        let chunk = match resp.chunk().await {
-            Ok(Some(c)) => c,
-            Ok(None) => break,
-            Err(e) => return Err(format!("读取 {} 失败：{}", target, e)),
-        };
-        out.bytes += chunk.len() as u64;
-        if let Some(info) = finder.feed(&chunk) {
-            out.info = Some(info);
-            break;
-        }
-    }
-
-    out.fps_from_pts = finder.fps_from_pts();
     out.elapsed = started.elapsed();
-    if out.info.is_none() {
-        out.reason = Some(format!(
-            "{} ms 内未解析到 SPS（已收 {} 字节）",
-            timeout.as_millis(),
-            out.bytes
-        ));
+    if out.info.is_none() && out.reason.is_none() {
+        out.reason = Some("播放列表层级过深，未取到传输流".into());
     }
     Ok(out)
+}
+
+/// Split an `http://host[:port]/path?query` URL into `(host, port, path?query)`.
+fn parse_http_target(url: &str) -> Result<(String, u16, String), String> {
+    let rest = url
+        .trim()
+        .strip_prefix("http://")
+        .or_else(|| url.trim().strip_prefix("HTTP://"))
+        .ok_or_else(|| format!("仅支持 http:// 单播探测：{}", redact_userinfo(url)))?;
+    let (auth, path) = match rest.find('/') {
+        Some(pos) => (&rest[..pos], &rest[pos..]),
+        None => (rest, "/"),
+    };
+    let auth = auth.rsplit('@').next().unwrap_or(auth);
+    let (host, port) = match auth.rsplit_once(':') {
+        Some((h, p)) => {
+            let port: u16 = p.parse().map_err(|_| format!("无效端口：{p}"))?;
+            (h.to_string(), port)
+        }
+        None => (auth.to_string(), 80u16),
+    };
+    if host.is_empty() {
+        return Err("缺少主机名".to_string());
+    }
+    Ok((host, port, path.to_string()))
 }
 
 /// Resolve an SDP `a=control:` value against the RTSP base URL.

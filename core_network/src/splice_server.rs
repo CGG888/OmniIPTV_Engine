@@ -87,6 +87,8 @@ pub struct FrontServerConfig {
     /// throughput for slow or dead clients). Applies to the direct multicast
     /// splice path and media tunnels; never limits total session duration.
     pub stream_guard: StreamGuardCfg,
+    /// Optional SMPTE 2022-1 FEC side channel for multicast reception.
+    pub qos_fec: Option<crate::channel::QosFecCfg>,
 }
 
 /// Start the front server on a background thread. Blocks forever on accept.
@@ -111,6 +113,7 @@ pub fn start_front_server(
         strict_ts_probe: cfg.strict_ts_probe,
         snapshot: cfg.snapshot.clone(),
         snapshot_enabled: Arc::new(AtomicBool::new(cfg.snapshot.enabled)),
+        qos_fec: cfg.qos_fec.clone(),
     };
     let registry: Arc<ChannelRegistry> = Arc::new(ChannelRegistry::new(channel_cfg));
     let registry_handle = Arc::clone(&registry);

@@ -236,6 +236,9 @@ pub struct AppState {
     /// Live quality-probe parameters (seeded from `[network]` at boot, updated
     /// immediately by `PUT /api/config/file/fields`).
     pub probe_runtime: Arc<std::sync::RwLock<ProbeRuntimeCfg>>,
+    /// Unified source plane: per-source health for unicast sources, shared
+    /// HTTP-TS / RTSP upstreams, HLS manifest coalescing and QoS counters.
+    pub source_plane: Arc<crate::source_plane::SourcePlane>,
 }
 
 /// Interface names `[network]` declares as the engine's IPTV line(s).
@@ -367,6 +370,9 @@ impl AppState {
             settings.network.quality_probe_timeout_ms,
             settings.network.quality_probe_concurrency,
         )));
+        let source_plane = crate::source_plane::SourcePlane::new(
+            crate::qos::QosRuntime::from_settings(&settings.qos),
+        );
         let state = Self {
             db,
             settings,
@@ -395,12 +401,20 @@ impl AppState {
             upstream_policy,
             upstream_slots,
             probe_runtime,
+            source_plane,
         };
 
         // Start the no-data watchdog (auto source switch + persistence of the
         // verdict); it reads the shared tunables every poll round so runtime
         // adjustments take effect immediately.
-        crate::auto_failover::spawn(wd_db, wd_cm, wd_reg, wd_pol, watchdog_tunables);
+        crate::auto_failover::spawn(
+            wd_db,
+            wd_cm,
+            wd_reg,
+            wd_pol,
+            watchdog_tunables,
+            Arc::clone(&state.source_plane),
+        );
         state
     }
 

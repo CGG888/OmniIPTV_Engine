@@ -37,6 +37,7 @@ encoding_rs.workspace = true
 socket2.workspace = true
 omni_core_logic = { path = "../core_logic" }
 omni_core_network = { path = "../core_network" }
+omni_qos_engine = { path = "../qos_engine" }
 omni_compat = { path = "../compat" }
 
 [dev-dependencies]

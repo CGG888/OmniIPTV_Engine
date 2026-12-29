@@ -113,6 +113,9 @@ pub struct JitterBufferStats {
     pub packets_dropped: u64,
     pub watchdog_triggers: u64,
     pub buffer_max_used: usize,
+    /// Packets that arrived ahead of a missing sequence (out-of-order / gap).
+    /// They are held until the gap fills or the watchdog flushes the buffer.
+    pub packets_reordered: u64,
 }
 
 impl JitterBuffer {
@@ -151,6 +154,14 @@ impl JitterBuffer {
         if self.buffer.contains_key(&seq) {
             debug!("Duplicate packet dropped: seq={}", seq);
             return vec![];
+        }
+
+        // Out-of-order arrival: a packet newer than the expected sequence means
+        // one or more packets before it are missing. Count it so the weak-network
+        // diagnostics can distinguish "network reordered/lost packets" from
+        // "nothing arrived at all".
+        if seq != self.expected_seq && Self::is_newer_than(seq, self.expected_seq) {
+            self.stats.packets_reordered += 1;
         }
 
         // Check if buffer is full - force advance if needed
@@ -218,6 +229,40 @@ impl JitterBuffer {
         }
 
         result
+    }
+
+    /// Flush everything buffered after the watchdog deadline passed.
+    ///
+    /// A missing packet that never arrives would otherwise hold the buffer until
+    /// it fills up (`max_size`). This skips the missing sequence(s), drains the
+    /// buffered packets in sequence order, and counts one watchdog trigger. The
+    /// caller invokes it when no packet arrived for `watchdog_timeout_ms`.
+    pub fn flush_ready(&mut self) -> Vec<RtpPacket> {
+        if self.buffer.is_empty() {
+            return Vec::new();
+        }
+        // Skip the hole: the oldest buffered packet becomes the new expected
+        // sequence, so the delayed packets are released in order.
+        if let Some((oldest, _)) = self.buffer.first_key_value() {
+            let oldest = *oldest;
+            if oldest != self.expected_seq {
+                self.expected_seq = oldest;
+            }
+        }
+        let mut out = Vec::new();
+        while let Some(packet) = self.buffer.remove(&self.expected_seq) {
+            out.push(packet);
+            self.expected_seq = self.expected_seq.wrapping_add(1);
+            self.stats.packets_output += 1;
+        }
+        self.last_output_time = Instant::now();
+        self.stats.watchdog_triggers += 1;
+        out
+    }
+
+    /// Number of packets currently waiting in the buffer.
+    pub fn pending(&self) -> usize {
+        self.buffer.len()
     }
 
     /// Check watchdog timeout and force advance if stuck

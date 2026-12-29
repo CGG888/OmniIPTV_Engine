@@ -31,6 +31,7 @@
 //!   pipe→TCP (kernel zero-copy on the delivery side)
 
 use omni_compat::AtomicU64;
+use bytes::Bytes;
 use std::collections::{HashMap, VecDeque};
 use std::io;
 use std::net::{Ipv4Addr, SocketAddr};
@@ -130,6 +131,26 @@ pub struct ChannelCfg {
     /// pays one relaxed atomic load per frame.
     pub snapshot: crate::snapshot::SnapshotCfg,
     pub snapshot_enabled: Arc<AtomicBool>,
+    /// Optional SMPTE 2022-1 FEC side channel (see [`QosFecCfg`]).
+    pub qos_fec: Option<QosFecCfg>,
+}
+
+/// Optional SMPTE 2022-1 FEC side-channel configuration for multicast
+/// reception (`[qos] fec_enabled = true`).
+///
+/// The rx thread joins `mcast_ip:primary_port` (column FEC) and
+/// `mcast_ip:secondary_port` (row FEC), feeds media packets and FEC packets to
+/// the `qos_engine` matrix decoder, and feeds recovered media packets back into
+/// the reorder window. Off by default because it adds two IGMP joins per active
+/// channel; operators whose network does not carry SMPTE 2022-1 must leave it
+/// disabled.
+#[derive(Debug, Clone)]
+pub struct QosFecCfg {
+    pub rows: usize,
+    pub cols: usize,
+    pub window_ms: u64,
+    pub primary_port: u16,
+    pub secondary_port: u16,
 }
 
 impl ChannelCfg {
@@ -152,6 +173,7 @@ impl ChannelCfg {
             strict_ts_probe: true,
             snapshot: crate::snapshot::SnapshotCfg::default(),
             snapshot_enabled: Arc::new(AtomicBool::new(false)),
+            qos_fec: None,
         }
     }
 }
@@ -2090,6 +2112,10 @@ struct ChannelState {
     /// failure is visible without reading the join-time log line: compare it
     /// with the configured `[network] recv_buffer_size`.
     recv_buffer_effective: u64,
+    /// FEC media packets fed to the SMPTE 2022-1 decoder (diagnostics).
+    fec_packets_total: u64,
+    /// Media packets recovered by FEC and handed to the reorder window.
+    fec_recovered_total: u64,
     /// Frames dropped because a client's backlog hit its ceiling — the live cap
     /// ([`PENDING_FRAMES_MAX`]), or the bigger hand-over cap
     /// ([`HANDOVER_BACKLOG_MAX`]) while a hand-over backlog was draining.
@@ -2843,6 +2869,10 @@ pub struct ChannelSnapshot {
     /// Compare with `[network] recv_buffer_size`: a much smaller value means the
     /// receive buffer cannot absorb a stall and the kernel will drop packets.
     pub recv_buffer_effective: u64,
+    /// FEC media packets fed to the SMPTE 2022-1 decoder (0 when FEC is off).
+    pub fec_packets_total: u64,
+    /// Media packets recovered by FEC and handed to the reorder window.
+    pub fec_recovered_total: u64,
     /// Frames dropped because one client's owed-frame backlog overflowed
     /// (`client too slow to drain`, never the network's fault).
     pub pending_drops_total: u64,
@@ -3234,6 +3264,8 @@ impl ChannelRegistry {
                 reorder_lost_total: st.reorder_lost_total,
                 reorder_recycled_total: st.reorder_recycled_total,
                 recv_buffer_effective: st.recv_buffer_effective,
+                fec_packets_total: st.fec_packets_total,
+                fec_recovered_total: st.fec_recovered_total,
                 pending_drops_total: st.pending_drops_total,
                 pending_stalls_total: st.pending_stalls_total,
                 stream_kbps: st.stream_kbps,
@@ -3309,6 +3341,8 @@ impl ChannelRegistry {
                 reorder_lost_total: 0,
                 reorder_recycled_total: 0,
                 recv_buffer_effective: 0,
+                fec_packets_total: 0,
+                fec_recovered_total: 0,
                 pending_drops_total: 0,
                 pending_stalls_total: 0,
                 stream_kbps: 0,
@@ -3890,6 +3924,56 @@ fn channel_rx_loop_inner(channel: &Arc<Channel>) {
     };
     let mut udp_raw = udp_fd.as_raw_fd();
 
+    // Optional SMPTE 2022-1 FEC side channel (`[qos] fec_enabled`): join the
+    // column/row FEC ports of the same multicast group and feed media + FEC
+    // packets to the qos_engine matrix decoder. Recovered media packets are
+    // pushed back into the reorder window below.
+    let fec_cfg = channel.cfg.qos_fec.clone();
+    let mut fec_col_fd: Option<OwnedFd> = None;
+    let mut fec_row_fd: Option<OwnedFd> = None;
+    let mut fec = fec_cfg
+        .as_ref()
+        .map(|c| omni_qos_engine::fec::FecMatrixDecoder::new(c.rows, c.cols));
+    if let Some(c) = fec_cfg.as_ref() {
+        match join_multicast_raw(
+            key.mcast_ip,
+            c.primary_port,
+            channel.cfg.multicast_interface.clone(),
+            channel.cfg.recv_buffer_size,
+            channel.cfg.multicast_ttl,
+        ) {
+            Ok((fd, _)) => fec_col_fd = Some(fd),
+            Err(e) => warn!(
+                "channel {}:{} FEC column port {} join failed: {}",
+                key.mcast_ip, key.port, c.primary_port, e
+            ),
+        }
+        match join_multicast_raw(
+            key.mcast_ip,
+            c.secondary_port,
+            channel.cfg.multicast_interface.clone(),
+            channel.cfg.recv_buffer_size,
+            channel.cfg.multicast_ttl,
+        ) {
+            Ok((fd, _)) => fec_row_fd = Some(fd),
+            Err(e) => warn!(
+                "channel {}:{} FEC row port {} join failed: {}",
+                key.mcast_ip, key.port, c.secondary_port, e
+            ),
+        }
+        if fec_col_fd.is_none() && fec_row_fd.is_none() {
+            fec = None;
+        } else {
+            info!(
+                "channel {}:{} FEC enabled (column {}, row {}, matrix {}x{})",
+                key.mcast_ip, key.port, c.primary_port, c.secondary_port, c.rows, c.cols
+            );
+        }
+    }
+    let mut fec_packets: u64 = 0;
+    let mut fec_recovered: u64 = 0;
+    let mut fec_pending: Vec<(u16, Bytes)> = Vec::new();
+
     // Batch receive structures. recvmmsg() fills up to RX_BATCH queued
     // datagrams per syscall, so one poll + one recvmmsg per wake replaces the
     // former poll + recvfrom per datagram — the dominant syscall cost while
@@ -3971,13 +4055,43 @@ fn channel_rx_loop_inner(channel: &Arc<Channel>) {
         // so drain deadlines are honored promptly even after a runtime change.
         let tick_ms = 250.min(channel.leave_delay_ms.load(Ordering::Relaxed).max(1)) as libc::c_int;
 
-        // Poll the UDP socket with a short tick so lifecycle changes are seen.
-        let mut fds = [libc::pollfd {
-            fd: udp_raw,
-            events: libc::POLLIN,
-            revents: 0,
-        }];
-        let r = unsafe { libc::poll(fds.as_mut_ptr(), 1, tick_ms) };
+        // Poll the UDP socket (plus the optional FEC ports) with a short tick so
+        // lifecycle changes are seen.
+        let mut fds = [
+            libc::pollfd {
+                fd: udp_raw,
+                events: libc::POLLIN,
+                revents: 0,
+            },
+            libc::pollfd {
+                fd: -1,
+                events: 0,
+                revents: 0,
+            },
+            libc::pollfd {
+                fd: -1,
+                events: 0,
+                revents: 0,
+            },
+        ];
+        let mut nfds = 1usize;
+        if let Some(fd) = fec_col_fd.as_ref() {
+            fds[nfds] = libc::pollfd {
+                fd: fd.as_raw_fd(),
+                events: libc::POLLIN,
+                revents: 0,
+            };
+            nfds += 1;
+        }
+        if let Some(fd) = fec_row_fd.as_ref() {
+            fds[nfds] = libc::pollfd {
+                fd: fd.as_raw_fd(),
+                events: libc::POLLIN,
+                revents: 0,
+            };
+            nfds += 1;
+        }
+        let r = unsafe { libc::poll(fds.as_mut_ptr(), nfds as libc::nfds_t, tick_ms) };
         if r < 0 {
             let e = io::Error::last_os_error();
             if e.kind() == io::ErrorKind::Interrupted {
@@ -4143,6 +4257,47 @@ fn channel_rx_loop_inner(channel: &Arc<Channel>) {
             }
             continue; // tick elapsed, no data
         }
+        // Drain the optional FEC ports first: recovered packets are queued and
+        // pushed into the reorder window with this tick's media batch.
+        if let Some(dec) = fec.as_mut() {
+            for (idx, is_column) in [(1usize, true), (2usize, false)] {
+                if idx >= nfds || fds[idx].revents & libc::POLLIN == 0 {
+                    continue;
+                }
+                let fd = fds[idx].fd;
+                let mut buf = vec![0u8; 4096];
+                loop {
+                    let n = unsafe {
+                        libc::recv(
+                            fd,
+                            buf.as_mut_ptr() as *mut libc::c_void,
+                            buf.len(),
+                            libc::MSG_DONTWAIT,
+                        )
+                    };
+                    if n <= 0 {
+                        break;
+                    }
+                    let data = &buf[..n as usize];
+                    let Some(st) = RtpStamp::parse(data) else {
+                        continue;
+                    };
+                    let payload = strip_rtp_payload(data);
+                    if payload.is_empty() {
+                        continue;
+                    }
+                    fec_packets += 1;
+                    let owned = Bytes::copy_from_slice(payload);
+                    if is_column {
+                        dec.on_column_fec_packet(st.seq, owned);
+                    } else {
+                        dec.on_row_fec_packet(st.seq, owned);
+                    }
+                    fec_pending.extend(dec.try_decode());
+                }
+            }
+        }
+
         if fds[0].revents & libc::POLLIN == 0 {
             continue;
         }
@@ -4276,6 +4431,14 @@ fn channel_rx_loop_inner(channel: &Arc<Channel>) {
                 data
             };
 
+            // Feed the FEC decoder with the media payload so a later FEC packet
+            // can reconstruct a lost datagram.
+            if let (Some(dec), ChannelMode::Rtp, Some(st)) = (fec.as_mut(), mode, stamp) {
+                fec_packets += 1;
+                dec.on_media_packet(st.seq, Bytes::copy_from_slice(frame));
+                fec_pending.extend(dec.try_decode());
+            }
+
             // Reorder before delivering (see [`ReorderWindow`]): an out-of-order
             // datagram is buffered, not dropped, so the multicast path stops
             // losing frames the network merely delivered late. The in-order case
@@ -4304,6 +4467,33 @@ fn channel_rx_loop_inner(channel: &Arc<Channel>) {
                     ReorderFeed::Late => late_drops += 1,
                 },
                 _ => ready.push(ReadyFrame::Borrowed(frame, stamp)),
+            }
+        }
+
+        // Push FEC-recovered packets through the same reorder window: they fill
+        // the gap the network dropped, in sequence order, before fan-out.
+        if !fec_pending.is_empty() {
+            let recovered: Vec<(u16, Bytes)> = fec_pending.drain(..).collect();
+            for (seq, data) in recovered {
+                let st = RtpStamp { seq, ts: 0 };
+                fec_recovered += 1;
+                match mode {
+                    ChannelMode::Rtp => match reorder.feed(st, &data) {
+                        ReorderFeed::Now(follow) => {
+                            ready.push(ReadyFrame::Owned(st, data.to_vec()));
+                            for (fst, f) in follow {
+                                ready.push(ReadyFrame::Owned(fst, f));
+                            }
+                        }
+                        ReorderFeed::Started(frames) | ReorderFeed::Released(frames) => {
+                            for (fst, f) in frames {
+                                ready.push(ReadyFrame::Owned(fst, f));
+                            }
+                        }
+                        ReorderFeed::Buffered | ReorderFeed::Late => {}
+                    },
+                    _ => ready.push(ReadyFrame::Owned(st, data.to_vec())),
+                }
             }
         }
 
@@ -4448,6 +4638,10 @@ fn channel_rx_loop_inner(channel: &Arc<Channel>) {
                     diag_recycled = reorder.recycled;
                     diag_deadline = now + DIAG_INTERVAL;
                 }
+                st.fec_packets_total = st.fec_packets_total.saturating_add(fec_packets);
+                st.fec_recovered_total = st.fec_recovered_total.saturating_add(fec_recovered);
+                fec_packets = 0;
+                fec_recovered = 0;
                 st.reorder_recovered_total =
                     st.reorder_recovered_total.saturating_add(reorder_recovered);
                 st.reorder_lost_total = reorder.lost;
@@ -5596,6 +5790,8 @@ impl Channel {
                 reorder_lost_total: 0,
                 reorder_recycled_total: 0,
                 recv_buffer_effective: 0,
+                fec_packets_total: 0,
+                fec_recovered_total: 0,
                 pending_drops_total: 0,
                 pending_stalls_total: 0,
                 stream_kbps: 0,
@@ -5976,6 +6172,8 @@ mod tests {
             reorder_lost_total: 0,
             reorder_recycled_total: 0,
             recv_buffer_effective: 0,
+            fec_packets_total: 0,
+            fec_recovered_total: 0,
             pending_drops_total: 0,
             pending_stalls_total: 0,
             stream_kbps: 0,

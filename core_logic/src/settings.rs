@@ -698,7 +698,8 @@ impl Default for SpliceSettings {
 }
 
 // =========================================================================
-// [qos] (mirrored; qos_engine consumers stay on Default for now)
+// [qos] — wired into the live playback paths (jitter buffer on RTSP,
+// SMPTE 2022-1 FEC side channel on multicast; see web_api::qos)
 // =========================================================================
 
 /// `[qos]` section.
@@ -719,7 +720,8 @@ impl Default for QosSettings {
         Self {
             jitter_buffer_max: 32,
             jitter_buffer_watchdog_ms: 40,
-            fec_enabled: true,
+            // Opt-in: enables two extra IGMP joins per active multicast channel.
+            fec_enabled: false,
             fec_primary_port: 8002,
             fec_secondary_port: 8004,
             fec_matrix_rows: 4,

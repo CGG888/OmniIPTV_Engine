@@ -28,7 +28,7 @@ pub mod stream_server;
 pub use capacity::{derive_channel_caps, raise_nofile, resolved_channel_caps};
 pub use channel::{
     rtp_payload_range, strip_rtp_payload, ChannelCfg, ChannelKey, ChannelMode, ChannelRegistry,
-    ChannelTraffic, FccTraffic,
+    ChannelTraffic, FccTraffic, QosFecCfg,
 };
 pub use config::{Config, MulticastConfig};
 pub use error::{Error, Result};

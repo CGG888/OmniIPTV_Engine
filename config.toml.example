@@ -208,14 +208,17 @@ pipe_capacity_kb = 1024  # 1MB pipe capacity
 write_buffer_size_kb = 4096  # 4MB write buffer
 
 [qos]
-# NOTE（整节未接线）：qos_engine crate 目前没有任何 crate 依赖/调用它，
-# 不会进入任何拉流路径。修改本节所有键均不改变行为。
+# 已接线（2026-12-29）：
+# - jitter_buffer_max / jitter_buffer_watchdog_ms：RTSP 交织 RTP 播放链路
+#   的抖动缓冲（乱序重排 + 缺口超时释放），见 web_api::qos::RtpJitter；
+# - fec_*：组播接收线程的可选 SMPTE 2022-1 旁路（同组播地址的列/行端口），
+#   每个活跃组播频道会额外加入两个组播组，运营商未使用 SMPTE 2022-1 时请保持关闭。
 # Jitter Buffer configuration (packets 16-64)
 jitter_buffer_max = 32
 jitter_buffer_watchdog_ms = 40
 
 # FEC settings (SMPTE 2022-1)
-fec_enabled = true
+fec_enabled = false
 fec_primary_port = 8002
 fec_secondary_port = 8004
 fec_matrix_rows = 4

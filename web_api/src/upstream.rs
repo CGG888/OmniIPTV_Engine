@@ -72,6 +72,64 @@ impl HttpReply {
 /// `[network] upstream_user_agent` override supplies one.
 pub const DEFAULT_USER_AGENT: &str = "OmniIPTV-Engine/1.0";
 
+/// Canonical `host:port` authority used on **both** sides of a source match:
+/// the proxy request (after defaulting the port) and the channel library's
+/// source URL. Lower-case host, userinfo stripped, default port applied,
+/// IPv6 literals kept bracketed.
+///
+/// Why this matters: the matching code used to normalize the library URL
+/// (`http://host/path` -> `host:80`) but not the proxy request's authority
+/// (`host`), so an HTTP unicast source written without an explicit `:80` could
+/// not be recognised at connection time: the session was never bound to the
+/// channel and every health result was dropped.
+pub fn normalize_authority(raw: &str, default_port: u16) -> String {
+    let raw = raw.trim();
+    // Drop userinfo (`user:pass@host`) — never part of the identity.
+    let raw = raw.rsplit('@').next().unwrap_or(raw);
+    if raw.starts_with('[') {
+        if let Some(end) = raw.find(']') {
+            let host = raw[..=end].to_ascii_lowercase();
+            let port = raw[end + 1..]
+                .strip_prefix(':')
+                .and_then(|p| p.trim().parse::<u16>().ok())
+                .unwrap_or(default_port);
+            return format!("{host}:{port}");
+        }
+    }
+    if let Some((host, port)) = raw.rsplit_once(':') {
+        if !host.is_empty()
+            && !port.is_empty()
+            && port.chars().all(|c| c.is_ascii_digit())
+            && port.parse::<u16>().is_ok()
+        {
+            return format!("{}:{}", host.to_ascii_lowercase(), port);
+        }
+    }
+    format!("{}:{}", raw.to_ascii_lowercase(), default_port)
+}
+
+/// Split a source URL into `(scheme, normalized authority, path)` — the single
+/// parser shared by proxy matching, diagnostics and quality probing. Returns
+/// `None` for URLs without a supported scheme.
+pub fn parse_source_url(url: &str) -> Option<(String, String, String)> {
+    let url = url.trim();
+    let (scheme, rest) = url.split_once("://")?;
+    let scheme = scheme.to_ascii_lowercase();
+    let default_port = match scheme.as_str() {
+        "rtsp" => 554,
+        "http" => 80,
+        "https" => 443,
+        _ => return None,
+    };
+    let (auth, path) = match rest.find('/') {
+        Some(pos) => (&rest[..pos], &rest[pos..]),
+        None => (rest, "/"),
+    };
+    let authority = normalize_authority(auth, default_port);
+    let path = path.split('?').next().unwrap_or("/").to_string();
+    Some((scheme, authority, path))
+}
+
 /// TCP connect with an optional **egress interface** pin.
 ///
 /// `iface` is `[network] unicast_interface`. Without it the kernel picks the
@@ -208,6 +266,19 @@ impl HttpOrigin {
     /// bytes came with it.
     async fn read_head(&mut self) -> io::Result<HttpReply> {
         loop {
+            // Some operator origins send leading blank lines before the status
+            // line; they are not part of any response and used to make the
+            // parser reject the whole connection ("malformed HTTP status
+            // line"). Skip them before looking for the header block.
+            loop {
+                if self.buf.starts_with(b"\r\n") {
+                    self.buf.drain(..2);
+                } else if self.buf.starts_with(b"\n") {
+                    self.buf.drain(..1);
+                } else {
+                    break;
+                }
+            }
             // Reuse bytes left over from an earlier call first.
             if let Some(pos) = find_subslice(&self.buf, b"\r\n\r\n") {
                 let head = String::from_utf8_lossy(&self.buf[..pos]).to_string();
@@ -216,6 +287,12 @@ impl HttpOrigin {
                 let (status, headers) = parse_http_head(&head).ok_or_else(|| {
                     io::Error::new(io::ErrorKind::InvalidData, "malformed HTTP status line")
                 })?;
+                // Interim responses (100 Continue, 102, 103) precede the real
+                // one: drop them and keep reading the same connection.
+                if (100..200).contains(&status) {
+                    self.buf = leftover;
+                    continue;
+                }
                 return Ok(HttpReply {
                     status,
                     headers,
@@ -1117,5 +1194,27 @@ mod tests {
         // Opaque / HTTP locations are refused with a reason.
         assert!(resolve_rtsp_redirect(&base, "http://edge.example/x").is_err());
         assert!(resolve_rtsp_redirect(&base, "   ").is_err());
+    }
+
+    #[test]
+    fn normalize_authority_applies_default_port_and_strips_userinfo() {
+        assert_eq!(normalize_authority("Example.COM", 80), "example.com:80");
+        assert_eq!(normalize_authority("user:pass@10.0.0.1", 80), "10.0.0.1:80");
+        assert_eq!(normalize_authority("10.0.0.1:8080", 80), "10.0.0.1:8080");
+        assert_eq!(normalize_authority("[::1]", 80), "[::1]:80");
+        assert_eq!(normalize_authority("[::1]:8080", 80), "[::1]:8080");
+    }
+
+    #[test]
+    fn parse_source_url_normalizes_both_sides_of_a_match() {
+        let (scheme, auth, path) = parse_source_url("HTTP://Host/live/a.ts?token=1").unwrap();
+        assert_eq!(scheme, "http");
+        assert_eq!(auth, "host:80");
+        assert_eq!(path, "/live/a.ts");
+        let (scheme, auth, path) = parse_source_url("rtsp://10.0.0.2/ch").unwrap();
+        assert_eq!(scheme, "rtsp");
+        assert_eq!(auth, "10.0.0.2:554");
+        assert_eq!(path, "/ch");
+        assert!(parse_source_url("udp://239.0.0.1:1234").is_none());
     }
 }

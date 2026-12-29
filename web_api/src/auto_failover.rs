@@ -29,12 +29,21 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use crate::source_plane::{SourceKey, SourcePlane};
 use omni_core_logic::channel_manager::{FailoverOrchestrator, WatchdogTunables};
 use omni_core_network::{parse_multicast_addr, ChannelRegistry, SourceAddr, SourcePolicy};
 use sqlx::{Pool, Sqlite};
 use tokio::sync::RwLock;
 
 type GroupKey = (String, u16);
+
+/// Per-source streak for the unicast source-plane watchdog.
+#[derive(Default)]
+struct UniPrev {
+    streak: u32,
+    bad_persisted: bool,
+    ok_written: bool,
+}
 
 #[derive(Default)]
 struct Prev {
@@ -49,6 +58,8 @@ struct Prev {
 
 struct WatchdogInner {
     prev: Mutex<HashMap<GroupKey, Prev>>,
+    /// Unicast source-plane streaks, keyed by `(channel, source index)`.
+    uni_prev: Mutex<HashMap<SourceKey, UniPrev>>,
     last_switch: Mutex<HashMap<u32, Instant>>,
     stopped: Arc<AtomicBool>,
 }
@@ -75,6 +86,13 @@ enum Action {
     MarkOk { cid: u32, addr: SourceAddr },
     /// Switch the channel to its next available source and kick old viewers.
     Switch { cid: u32, old: Option<SourceAddr> },
+    /// Persist a bad verdict for a unicast source-plane entry.
+    PersistBadUni { key: SourceKey, kind: &'static str },
+    /// Persist the ok marker for a unicast source-plane entry.
+    MarkOkUni { key: SourceKey },
+    /// Switch a channel whose active unicast source stalled/failed and tear
+    /// down its shared upstream so viewers reconnect to the new active source.
+    SwitchUni { cid: u32, key: SourceKey },
 }
 
 pub fn spawn(
@@ -83,10 +101,12 @@ pub fn spawn(
     registry: Arc<ChannelRegistry>,
     policy: Arc<SourcePolicy>,
     tunables: Arc<RwLock<WatchdogTunables>>,
+    source_plane: Arc<SourcePlane>,
 ) -> Arc<AtomicBool> {
     let stop = Arc::new(AtomicBool::new(false));
     let inner = Arc::new(WatchdogInner {
         prev: Mutex::new(HashMap::new()),
+        uni_prev: Mutex::new(HashMap::new()),
         last_switch: Mutex::new(HashMap::new()),
         stopped: Arc::clone(&stop),
     });
@@ -109,17 +129,28 @@ pub fn spawn(
             if wd.stopped.load(Ordering::Relaxed) {
                 break;
             }
-            tick(&db, &channel_manager, &registry, &policy, &wd, &snapshot).await;
+            tick(
+                &db,
+                &channel_manager,
+                &registry,
+                &policy,
+                &source_plane,
+                &wd,
+                &snapshot,
+            )
+            .await;
         }
     });
     stop
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn tick(
     db: &Pool<Sqlite>,
     cm: &Arc<RwLock<FailoverOrchestrator>>,
     registry: &Arc<ChannelRegistry>,
     policy: &Arc<SourcePolicy>,
+    plane: &Arc<SourcePlane>,
     wd: &Arc<WatchdogInner>,
     tunables: &TunablesSnapshot,
 ) {
@@ -210,6 +241,68 @@ async fn tick(
         prev_map.retain(|k, _| seen.contains(k));
     }
 
+    // ---- Phase 1b: unicast source-plane decisions (sync only) --------------
+    {
+        let active = plane.active_keys();
+        let mut uni = match wd.uni_prev.lock() {
+            Ok(m) => m,
+            Err(_) => return,
+        };
+        let last_switch = match wd.last_switch.lock() {
+            Ok(m) => m,
+            Err(_) => return,
+        };
+        let mut seen_uni: std::collections::HashSet<SourceKey> = Default::default();
+        for (key, verdict) in active {
+            seen_uni.insert(key);
+            let entry = uni.entry(key).or_default();
+            match verdict {
+                "ok" => {
+                    entry.streak = 0;
+                    if entry.bad_persisted || !entry.ok_written {
+                        entry.bad_persisted = false;
+                        entry.ok_written = true;
+                        actions.push(Action::MarkOkUni { key });
+                    }
+                }
+                "stalled" | "failed" => {
+                    entry.ok_written = false;
+                    entry.streak = entry.streak.saturating_add(1);
+                    if entry.streak < tunables.no_data_polls {
+                        continue;
+                    }
+                    if !entry.bad_persisted {
+                        entry.bad_persisted = true;
+                        let kind: &'static str = if verdict == "failed" {
+                            "failed"
+                        } else {
+                            "stalled"
+                        };
+                        actions.push(Action::PersistBadUni { key, kind });
+                    }
+                    if switched_now.contains(&key.channel_id) {
+                        continue;
+                    }
+                    let switch_cooldown = Duration::from_millis(tunables.switch_cooldown_ms);
+                    let cooled = last_switch
+                        .get(&key.channel_id)
+                        .map(|t| t.elapsed() >= switch_cooldown)
+                        .unwrap_or(true);
+                    if !cooled {
+                        continue;
+                    }
+                    actions.push(Action::SwitchUni {
+                        cid: key.channel_id,
+                        key,
+                    });
+                    switched_now.push(key.channel_id);
+                }
+                _ => {}
+            }
+        }
+        uni.retain(|k, _| seen_uni.contains(k));
+    }
+
     // ---- Phase 2: apply decisions (awaits allowed here) --------------------
     for act in actions {
         match act {
@@ -221,6 +314,38 @@ async fn tick(
             Action::MarkOk { cid, addr } => {
                 if let Some(i) = source_index_of(cm, cid, addr).await {
                     mark_ok(db, cid, i).await;
+                }
+            }
+            Action::PersistBadUni { key, kind } => {
+                persist_verdict(db, key.channel_id, key.source_index, kind).await;
+            }
+            Action::MarkOkUni { key } => {
+                mark_ok(db, key.channel_id, key.source_index).await;
+            }
+            Action::SwitchUni { cid, key } => {
+                let switched = cm.write().await.switch_to_next_fallback(cid).await;
+                if switched == Some(true) {
+                    crate::state::refresh_policy_from(cm, policy).await;
+                    // Drop the shared upstream so viewers reconnect through
+                    // `/stream/:id` (or the keyed `/play/` entry) and pick up
+                    // the channel's new active source.
+                    plane.drop_upstreams(key);
+                    tracing::info!(
+                        "auto-failover: channel {} unicast source {} stalled/failed -> switched (shared upstream closed)",
+                        cid,
+                        key.source_index
+                    );
+                    if let Ok(mut ls) = wd.last_switch.lock() {
+                        ls.insert(cid, Instant::now());
+                    }
+                } else {
+                    tracing::warn!(
+                        "auto-failover: channel {} unicast source stalled/failed but switch failed (breaker/no backup)",
+                        cid
+                    );
+                    if let Ok(mut ls) = wd.last_switch.lock() {
+                        ls.insert(cid, Instant::now());
+                    }
                 }
             }
             Action::Switch { cid, old } => {

@@ -6339,3 +6339,24 @@ reqwest 默认读取 `HTTP_PROXY`/`HTTPS_PROXY`/`ALL_PROXY`/`NO_PROXY`，路由�
 - 本轮仅做配置编码修复与文档同步；未改动任何 Rust/JS 代码，未执行写库或门禁重跑。
 
 > 最后更新：2026-12-27 22:02
+
+
+# [2026-12-29 12:20] [core/api]：统一源平面 + 弱网播放 QoS 接线 + HTTP 单播连接阶段识别修复
+
+## 背景
+
+用户要求：① 统一源平面（RTSP / HTTP-TS 等单播源纳入频道级共享取流、统一源健康、直播/回看/自动切源一致）；② 弱网播放增强（QoS 抖动缓冲/FEC 接入实际链路 + 诊断指标口径）；③ 排查 HTTP 单播连接阶段无法正确识别。
+
+## 任务清单
+
+- [x] 1. [web_api] 新增 `source_plane.rs`：统一源健康表 + HTTP-TS/RTSP 共享上游 Hub + HLS 缓冲响应 TTL 复用；`/api/diag` 增 `streaming.sources[]`。
+- [x] 2. [web_api] `/http/*`、`/rtsp/*` 接入共享取流与统一健康写入；会话绑定复用；`auto_failover` 增加单播源巡检与切源后断流。
+- [x] 3. [qos] 新增 `qos.rs`：`RtpJitter` 接入 RTSP 链路、`TsContinuity` 接入 HTTP-TS、FEC 接入组播 rx 旁路端口；`/api/diag` 增 `streaming.qos` 与 `channels[].fec_*`；指标口径写入开发参考。
+- [x] 4. [fix] HTTP 单播连接阶段识别：authority 两侧统一规范化、每请求解析/复用绑定、`read_head` 跳过空行/1xx、`probe_http` 走统一连接与策略。
+- [x] 5. [test] WSL `cargo check --workspace --all-targets` 通过；`cargo test --workspace` 468 passed / 0 failed。
+- [ ] 6. [accept] 实体机验收（组播播放 / 单播直播与回看共享 / 切源 / 弱网指标）后推送 `github/main` 并读 CI 终态。
+
+## Review（2026-12-29 12:20）
+
+- 代码：`web_api/src/source_plane.rs`（新）、`web_api/src/qos.rs`（新）、`handlers.rs`/`state.rs`/`auto_failover.rs`/`upstream.rs`/`quality_probe.rs`/`unicast_sessions.rs`/`lib.rs`、`core_network/src/channel.rs`/`splice_server.rs`、`core_logic/src/settings.rs`、`src/main.rs`、`config.toml.example`。
+- 验证：WSL 编译与全量单测通过；未做实机验收，按 AGENTS §6 红线未推送。

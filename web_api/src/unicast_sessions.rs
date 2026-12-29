@@ -454,6 +454,16 @@ impl Handle {
         }
     }
 
+    /// Channel-library binding of this play (`(channel id, 0-based source
+    /// ordinal)`), once resolved. Lets a later request of the same play (an
+    /// HLS segment, a reconnect) reuse the binding without re-scanning the
+    /// channel list on every request.
+    pub fn bound_source(&self) -> Option<(u32, u32)> {
+        let map = self.registry.sessions.lock().unwrap();
+        let e = map.get(&self.key)?;
+        Some((e.channel_id?, e.source_index?))
+    }
+
     /// 记录上游状态码。
     pub fn status(&self, code: u16) {
         self.with_entry(|e| e.last_status = code);
