@@ -40,6 +40,10 @@ use crate::qos::{QosCounters, QosRuntime, RtpJitter, TsContinuity};
 pub const VERDICT_STALLED_AFTER: Duration = Duration::from_secs(6);
 /// How long a shared upstream is kept alive after its last viewer leaves.
 pub const SHARED_LINGER: Duration = Duration::from_secs(2);
+/// A unicast source is considered "being watched" for this long after its last
+/// request, so the no-data watchdog can act on connect failures (which close
+/// the upstream immediately and would otherwise leave no active session).
+const ACTIVE_WINDOW: Duration = Duration::from_secs(30);
 /// Per-subscriber broadcast backlog (chunks). At 16 KiB per chunk this holds
 /// ~8 MiB before a slow viewer starts skipping to the live edge.
 const BROADCAST_CAPACITY: usize = 512;
@@ -154,6 +158,7 @@ struct Entry {
     last_ttfb_ms: u64,
     last_data_at: Option<Instant>,
     last_ok_at: Option<Instant>,
+    last_seen_at: Option<Instant>,
     last_failure_at: Option<Instant>,
     last_error: Option<String>,
     last_reason: Option<String>,
@@ -282,6 +287,7 @@ impl SourcePlane {
             last_ttfb_ms: 0,
             last_data_at: None,
             last_ok_at: None,
+            last_seen_at: None,
             last_failure_at: None,
             last_error: None,
             last_reason: None,
@@ -295,6 +301,7 @@ impl SourcePlane {
         e.path = path.to_string();
         e.upstream_sessions = e.upstream_sessions.saturating_add(1);
         e.connect_attempts = e.connect_attempts.saturating_add(1);
+        e.last_seen_at = Some(Instant::now());
         e.last_reason = None;
     }
 
@@ -304,6 +311,7 @@ impl SourcePlane {
         if let Some(e) = inner.sources.get_mut(&key) {
             let now = Instant::now();
             e.last_ok_at = Some(now);
+            e.last_seen_at = Some(now);
             e.last_connect_ms = connect_ms;
             e.last_ttfb_ms = ttfb_ms;
             e.last_error = None;
@@ -315,7 +323,9 @@ impl SourcePlane {
     pub fn note_data(&self, key: SourceKey, bytes: u64) {
         let mut inner = self.inner.lock().unwrap();
         if let Some(e) = inner.sources.get_mut(&key) {
-            e.last_data_at = Some(Instant::now());
+            let now = Instant::now();
+            e.last_data_at = Some(now);
+            e.last_seen_at = Some(now);
             e.bytes_total = e.bytes_total.saturating_add(bytes);
             e.last_error = None;
             e.last_reason = None;
@@ -327,7 +337,9 @@ impl SourcePlane {
     pub fn note_failure(&self, key: SourceKey, stage: &str, reason: &str) {
         let mut inner = self.inner.lock().unwrap();
         if let Some(e) = inner.sources.get_mut(&key) {
-            e.last_failure_at = Some(Instant::now());
+            let now = Instant::now();
+            e.last_failure_at = Some(now);
+            e.last_seen_at = Some(now);
             e.last_error = Some(reason.to_string());
             e.last_reason = Some(format!("{stage}: {reason}"));
             if stage == "connect" {
@@ -373,10 +385,20 @@ impl SourcePlane {
             .sources
             .iter()
             .filter(|(_, e)| {
-                e.upstream_sessions > 0
-                    || e.last_data_at
-                        .map(|t| now.duration_since(t) < VERDICT_STALLED_AFTER)
-                        .unwrap_or(false)
+                // A recently requested source is "being watched": an active
+                // upstream, fresh data, or a recent failure (a connect failure
+                // closes the upstream immediately, so `upstream_sessions` is 0
+                // and the failure must still reach the watchdog).
+                let watched = e
+                    .last_seen_at
+                    .map(|t| now.duration_since(t) < ACTIVE_WINDOW)
+                    .unwrap_or(false);
+                watched
+                    && (e.upstream_sessions > 0
+                        || e.last_data_at
+                            .map(|t| now.duration_since(t) < VERDICT_STALLED_AFTER)
+                            .unwrap_or(false)
+                        || e.verdict(now) == "failed")
             })
             .map(|(k, e)| (*k, e.verdict(now)))
             .collect()
@@ -1111,12 +1133,19 @@ mod tests {
     }
 
     #[test]
-    fn active_keys_only_lists_sources_with_an_upstream_or_fresh_data() {
+    fn active_keys_lists_watched_sources_including_connect_failures() {
         let plane = SourcePlane::new(QosRuntime::default());
         let key = SourceKey::new(2, 1);
         plane.begin_upstream(key, "CCTV-2", SourceKind::Rtsp, "live", "h:554", "/x");
         let active = plane.active_keys();
         assert_eq!(active.len(), 1);
         assert_eq!(active[0].0, key);
+        // A failed connect closes the upstream (sessions back to 0) but the
+        // source stays watched briefly so the watchdog can still switch it.
+        plane.note_failure(key, "connect", "connection refused");
+        plane.end_upstream(key, "connect failed");
+        let active = plane.active_keys();
+        assert_eq!(active.len(), 1);
+        assert_eq!(active[0].1, "failed");
     }
 }
