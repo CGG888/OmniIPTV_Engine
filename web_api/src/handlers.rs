@@ -2840,10 +2840,20 @@ fn upstream_query(
             rewrite.query
         })
         .unwrap_or_else(|| query.to_string());
-    // The admin token is ours: it must never reach the operator.
+    // The admin token is ours: it must never reach the operator. `RawQuery`
+    // arrives without the leading `?`, so `strip_query_token` returns the
+    // remaining pairs without it too; re-add the `?` or the upstream URL
+    // becomes `.../path?x=1` -> `.../pathx=1` (a signed RTSP/HTTP URL with
+    // other parameters plus an admin token failed with 400/404).
     let query = match crate::admin_token::strip_query_token(&rewritten) {
-        Some(stripped) => stripped,
+        Some(stripped) if !stripped.is_empty() => stripped,
+        Some(_) => String::new(),
         None => format!("?{}", rewritten),
+    };
+    let query = if !query.is_empty() && !query.starts_with('?') {
+        format!("?{}", query)
+    } else {
+        query
     };
     (query, trace)
 }
@@ -9142,6 +9152,33 @@ mod unicast_source_match_tests {
             match_unicast_source_in(&[c], "10.0.0.2:554", "/ch/sub").map(|(a, b, _)| (a, b)),
             Some((1, 1))
         );
+    }
+}
+
+#[cfg(test)]
+mod upstream_query_token_tests {
+    use super::*;
+
+    fn cfg() -> seek::SeekConfig<'static> {
+        seek::SeekConfig {
+            enabled: false,
+            name: None,
+            end_name: None,
+            offset: None,
+            default_timezone: None,
+        }
+    }
+
+    #[test]
+    fn stripped_admin_token_keeps_the_question_mark() {
+        let (q, _) = upstream_query(Some("foo=1&admin_token=s3cret"), &cfg(), &HeaderMap::new());
+        assert_eq!(q, "?foo=1");
+        let (q, _) = upstream_query(Some("admin_token=s3cret"), &cfg(), &HeaderMap::new());
+        assert_eq!(q, "");
+        let (q, _) = upstream_query(Some("foo=1"), &cfg(), &HeaderMap::new());
+        assert_eq!(q, "?foo=1");
+        let (q, _) = upstream_query(None, &cfg(), &HeaderMap::new());
+        assert_eq!(q, "");
     }
 }
 
