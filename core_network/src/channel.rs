@@ -2652,6 +2652,14 @@ pub struct ChannelRegistry {
     /// Orphan channels whose join the rx thread released itself (diagnostics;
     /// see [`RegistrySnapshot::orphans_reaped_total`]).
     orphans_reaped_total: AtomicU64,
+    /// Aggregate FCC fast-zap diagnostics (see [`RegistrySnapshot`]).
+    fcc_requests_total: AtomicU64,
+    fcc_seamless_total: AtomicU64,
+    fcc_degraded_total: AtomicU64,
+    fcc_refused_total: AtomicU64,
+    fcc_aborted_total: AtomicU64,
+    fcc_handover_ms_total: AtomicU64,
+    fcc_handover_ms_max: AtomicU64,
     /// Live snapshot engine: JPEG cache, decoder concurrency and counters.
     /// Shared with the web API (`/api/diag`, settings page toggle).
     snapshot_hub: Arc<crate::snapshot::SnapshotHub>,
@@ -2916,6 +2924,20 @@ pub struct RegistrySnapshot {
     /// Expected to stay 0; a growing value means a subscriber-removal path is
     /// missing its `Active → Draining` transition.
     pub orphans_reaped_total: u64,
+    /// Aggregate FCC fast-zap outcomes since process start (diagnostics):
+    /// requests = unicast bursts actually started; seamless = sequence
+    /// rendezvous met; degraded = handed over with a residual hole; refused =
+    /// operator server refused/failed and the viewer fell back to multicast;
+    /// aborted = client left before the burst finished.
+    pub fcc_requests_total: u64,
+    pub fcc_seamless_total: u64,
+    pub fcc_degraded_total: u64,
+    pub fcc_refused_total: u64,
+    pub fcc_aborted_total: u64,
+    /// Hand-over duration (burst start -> final phase) across non-aborted FCC
+    /// attempts.
+    pub fcc_handover_ms_total: u64,
+    pub fcc_handover_ms_max: u64,
     pub channels: Vec<ChannelSnapshot>,
 }
 
@@ -2935,6 +2957,13 @@ impl ChannelRegistry {
             join_refreshes_total: AtomicU64::new(0),
             join_refresh_failures: AtomicU64::new(0),
             orphans_reaped_total: AtomicU64::new(0),
+            fcc_requests_total: AtomicU64::new(0),
+            fcc_seamless_total: AtomicU64::new(0),
+            fcc_degraded_total: AtomicU64::new(0),
+            fcc_refused_total: AtomicU64::new(0),
+            fcc_aborted_total: AtomicU64::new(0),
+            fcc_handover_ms_total: AtomicU64::new(0),
+            fcc_handover_ms_max: AtomicU64::new(0),
             snapshot_hub,
         }
     }
@@ -3063,6 +3092,34 @@ impl ChannelRegistry {
         }
         claims.insert(key.clone(), now);
         true
+    }
+
+    /// Count one FCC unicast burst that actually started (diagnostics).
+    pub fn note_fcc_start(&self) {
+        self.fcc_requests_total.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Record the final outcome of an FCC attempt (diagnostics).
+    ///
+    /// Outcomes are mutually exclusive: `aborted` (client left) wins over
+    /// `refused` (operator refused / fell back to multicast), then `seamless`
+    /// (rendezvous met), else `degraded` (handed over with a residual hole).
+    pub fn note_fcc_result(&self, seamless: bool, refused: bool, aborted: bool, elapsed_ms: u64) {
+        if aborted {
+            self.fcc_aborted_total.fetch_add(1, Ordering::Relaxed);
+            return;
+        }
+        if refused {
+            self.fcc_refused_total.fetch_add(1, Ordering::Relaxed);
+        } else if seamless {
+            self.fcc_seamless_total.fetch_add(1, Ordering::Relaxed);
+        } else {
+            self.fcc_degraded_total.fetch_add(1, Ordering::Relaxed);
+        }
+        self.fcc_handover_ms_total
+            .fetch_add(elapsed_ms, Ordering::Relaxed);
+        self.fcc_handover_ms_max
+            .fetch_max(elapsed_ms, Ordering::Relaxed);
     }
 
     /// Release the FCC claim once the unicast phase is over (handed over,
@@ -3367,6 +3424,13 @@ impl ChannelRegistry {
             join_refreshes_total: self.join_refreshes_total.load(Ordering::Relaxed),
             join_refresh_failures: self.join_refresh_failures.load(Ordering::Relaxed),
             orphans_reaped_total: self.orphans_reaped_total.load(Ordering::Relaxed),
+            fcc_requests_total: self.fcc_requests_total.load(Ordering::Relaxed),
+            fcc_seamless_total: self.fcc_seamless_total.load(Ordering::Relaxed),
+            fcc_degraded_total: self.fcc_degraded_total.load(Ordering::Relaxed),
+            fcc_refused_total: self.fcc_refused_total.load(Ordering::Relaxed),
+            fcc_aborted_total: self.fcc_aborted_total.load(Ordering::Relaxed),
+            fcc_handover_ms_total: self.fcc_handover_ms_total.load(Ordering::Relaxed),
+            fcc_handover_ms_max: self.fcc_handover_ms_max.load(Ordering::Relaxed),
             channels: snaps,
         }
     }
@@ -8028,4 +8092,28 @@ mod tests {
         drop(claims);
         assert!(reg.try_claim_fcc(&key, ttl));
     }
+    /// Aggregate FCC diagnostics must classify each started burst exactly once
+    /// (seamless / degraded / refused / aborted) and only average durations of
+    /// bursts that reached a final hand-over state.
+    #[test]
+    fn fcc_stats_classify_outcomes_and_average_handover_ms() {
+        let reg = ChannelRegistry::new(ChannelCfg::new(None, 0, 0, 1000));
+        reg.note_fcc_start();
+        reg.note_fcc_result(true, false, false, 120);
+        reg.note_fcc_start();
+        reg.note_fcc_result(false, false, false, 260);
+        reg.note_fcc_start();
+        reg.note_fcc_result(false, true, false, 40);
+        reg.note_fcc_start();
+        reg.note_fcc_result(false, false, true, 5);
+        let snap = reg.snapshot();
+        assert_eq!(snap.fcc_requests_total, 4);
+        assert_eq!(snap.fcc_seamless_total, 1);
+        assert_eq!(snap.fcc_degraded_total, 1);
+        assert_eq!(snap.fcc_refused_total, 1);
+        assert_eq!(snap.fcc_aborted_total, 1);
+        assert_eq!(snap.fcc_handover_ms_total, 420);
+        assert_eq!(snap.fcc_handover_ms_max, 260);
+    }
+
 }

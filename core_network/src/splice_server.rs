@@ -939,6 +939,7 @@ fn handle_rtp_subscribe(
     }
 
     let mut fcc_session: Option<fcc::Session> = None;
+    let mut fcc_started_at: Option<std::time::Instant> = None;
     if fcc_server.is_some() {
         client.write_all(&headers)?;
         let _ = client.flush();
@@ -971,6 +972,8 @@ fn handle_rtp_subscribe(
                 // `channel::Handover` for why joining after the burst can only
                 // ever produce a ~0.4 s hole.
                 fcc_session = Some(sess);
+                fcc_started_at = Some(std::time::Instant::now());
+                registry.note_fcc_start();
             }
             Err(e) => {
                 warn!(
@@ -1051,6 +1054,14 @@ fn handle_rtp_subscribe(
                 if fcc_claimed {
                     registry.release_fcc_claim(&key);
                 }
+                if let Some(started) = fcc_started_at {
+                    registry.note_fcc_result(
+                        false,
+                        false,
+                        true,
+                        started.elapsed().as_millis() as u64,
+                    );
+                }
                 let _ = client.shutdown(std::net::Shutdown::Both);
                 return Ok(());
             }
@@ -1100,6 +1111,9 @@ fn handle_rtp_subscribe(
             if fcc_claimed {
                 registry.release_fcc_claim(&key);
             }
+            if let Some(started) = fcc_started_at {
+                registry.note_fcc_result(false, false, true, started.elapsed().as_millis() as u64);
+            }
             // Stop the operator's unicast feed as well: the client is gone, and
             // leaving the FCC server pushing a burst at a closed socket keeps
             // the uplink double-pulled (and the next connection may be refused).
@@ -1140,6 +1154,15 @@ fn handle_rtp_subscribe(
             handover.as_ref().is_some_and(|h| h.released() || h.armed()),
         );
         registry.set_fcc_phase(&key, end_phase);
+        // Aggregate FCC diagnostics: one final outcome per started burst.
+        if let Some(started) = fcc_started_at {
+            registry.note_fcc_result(
+                handover.as_ref().is_some_and(|h| h.met()),
+                end_phase == 4,
+                false,
+                started.elapsed().as_millis() as u64,
+            );
+        }
         // The burst is over (handed over / refused): let the next connection
         // use FCC again while this one keeps watching the multicast.
         if fcc_claimed {

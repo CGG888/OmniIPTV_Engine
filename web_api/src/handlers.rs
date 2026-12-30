@@ -712,6 +712,24 @@ pub(crate) async fn build_diag(state: &Arc<AppState>) -> Value {
                 "join_refresh_failures": streaming.join_refresh_failures,
                 "orphans_reaped_total": streaming.orphans_reaped_total,
             },
+            // Aggregate FCC fast-zap outcomes (seamless / degraded / refused /
+            // aborted + hand-over duration). Per-channel phase and traffic stay
+            // in `channels[]` and `traffic.*`; these answer "is FCC helping?"
+            // across all zaps since boot.
+            "fcc": {
+                "requests_total": streaming.fcc_requests_total,
+                "seamless_total": streaming.fcc_seamless_total,
+                "degraded_total": streaming.fcc_degraded_total,
+                "refused_total": streaming.fcc_refused_total,
+                "aborted_total": streaming.fcc_aborted_total,
+                "handover_ms_avg": if streaming.fcc_requests_total > streaming.fcc_aborted_total {
+                    streaming.fcc_handover_ms_total
+                        / (streaming.fcc_requests_total - streaming.fcc_aborted_total)
+                } else {
+                    0
+                },
+                "handover_ms_max": streaming.fcc_handover_ms_max,
+            },
             // Channel snapshots (player preview images). Without these numbers a
             // slow preview cannot be told apart from "ffmpeg is missing", "the
             // concurrency cap refused it" or "the channel I-frame cache missed".
@@ -7523,7 +7541,9 @@ pub async fn get_config(State(state): State<Arc<AppState>>) -> impl IntoResponse
             "fec_matrix_rows": s.qos.fec_matrix_rows,
             "fec_matrix_cols": s.qos.fec_matrix_cols,
             "fec_window_ms": s.qos.fec_window_ms,
-            "wired": false,
+            // Wired: RTSP jitter buffer + HTTP-TS continuity + optional
+            // multicast SMPTE 2022-1 FEC side channel (web_api/src/qos.rs).
+            "wired": true,
         },
         "timeshift": {
             "enabled": s.timeshift.enabled,
