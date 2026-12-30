@@ -6381,3 +6381,22 @@ reqwest 默认读取 `HTTP_PROXY`/`HTTPS_PROXY`/`ALL_PROXY`/`NO_PROXY`，路由�
 
 - 设备现网运行 `36276d2` 构建（sha256 `89e853f058a63c68fab63a3c20a63863464aa466655a34a8d8b4e53d786eb774`），配置恢复原样，回滚备份在 `/root/omni-backups/pre-d74fab5-20261229-124646`。
 - 遗留：设备原配置 `[qos] fec_enabled=true`，活跃组播会额外加入 8002/8004 FEC 组；建议运营商无 SMPTE 2022-1 时关闭。代码提交尚未推送 `github/main`。
+
+# 审计整改批（2026-12-30）
+
+## 背景
+对项目整体审计后按优先级推进整改：文档/注释漂移、未接线配置告警、依赖裁剪、handlers 测试拆分、WSL 门禁与 192.168.88.254:2222 实机验证。
+
+## 任务清单
+- [x] 1. [docs] 修复 README / src/Cargo.toml / admin_token.rs / AGENTS §8 四处漂移
+- [x] 2. [core] Settings::unwired_runtime_warnings() + 启动 WARN（[server.security] 未接线键）+ 单测
+- [x] 3. [deps] sqlx 特性裁剪为仅 sqlite；.gitignore 增加 .workbuddy-ai/
+- [x] 4. [web_api] handlers.rs 测试模块拆到 handlers/tests.rs（-2,672 行）
+- [x] 5. [gate] WSL cargo check --workspace --all-targets + cargo test --workspace（470 passed）
+- [x] 6. [device] amd64 musl 构建并部署 192.168.88.254:2222 实机验证（组播 /play/RTSP 代理/诊断/启动 WARN）
+- [x] 7. [docs] commit `aa7dcd9` + 更新台账/更新日志/记忆
+
+## Review（2026-12-30 17:50）
+- 设备备份：/root/omni-backups/pre-aa7dcd9-20261230-174641（旧二进制 + config.toml）。
+- 实机结果：启动 WARN 命中；/api/health ok；219 频道；/rtp/239.77.0.86:5146 与 /play/CCTV1 均输出 TS（0x47 同步）；RTSP 代理 200 OK 8.2 MB；/api/diag 含 streaming.qos；--config-check 无漂移。
+
