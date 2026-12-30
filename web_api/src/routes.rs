@@ -642,17 +642,21 @@ mod tests {
     async fn m3u_export_negotiates_plain_text_for_browsers_and_playlist_for_players() {
         let (state, path) = test_state().await;
         let app = create_router(state.clone());
-        let cases: [(&str, Option<&str>, &str); 5] = [
-            ("/iptv.m3u", Some("text/html,application/xhtml+xml"), "text/plain"),
-            ("/iptv.m3u", None, "audio/x-mpegurl"),
-            ("/iptv.m3u8", Some("*/*"), "audio/x-mpegurl"),
-            ("/iptv.m3u?raw=1", Some("text/html"), "text/plain"),
-            ("/iptv.m3u", Some("audio/x-mpegurl"), "audio/x-mpegurl"),
+        let cases: [(&str, Option<&str>, Option<&str>, &str); 6] = [
+            ("/iptv.m3u", Some("text/html,application/xhtml+xml"), None, "text/plain"),
+            ("/iptv.m3u", None, None, "audio/x-mpegurl"),
+            ("/iptv.m3u8", Some("*/*"), None, "audio/x-mpegurl"),
+            ("/iptv.m3u?raw=1", Some("text/html"), None, "text/plain"),
+            ("/iptv.m3u", Some("audio/x-mpegurl"), None, "audio/x-mpegurl"),
+            ("/iptv.m3u", Some("text/html"), Some("PotPlayer/1.7"), "audio/x-mpegurl"),
         ];
-        for (uri, accept, expected_ct) in cases {
+        for (uri, accept, ua, expected_ct) in cases {
             let mut builder = Request::builder().uri(uri);
             if let Some(a) = accept {
                 builder = builder.header(header::ACCEPT, a);
+            }
+            if let Some(u) = ua {
+                builder = builder.header(header::USER_AGENT, u);
             }
             let request = builder.body(Body::empty()).unwrap();
             let mut app_clone = app.clone();

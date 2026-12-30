@@ -1698,10 +1698,30 @@ pub async fn export_m3u(
     } else {
         "audio/x-mpegurl; charset=utf-8"
     };
+    // One INFO line per playlist fetch: makes "the player cannot open the
+    // network URL" diagnosable from the device log (did the request arrive,
+    // with which UA/Accept, and which MIME type was returned).
+    let hdr = |name: &str| {
+        headers
+            .get(name)
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("-")
+    };
+    tracing::info!(
+        target: "omni_web_api::playlist_export",
+        user_agent = %hdr("user-agent"),
+        accept = %hdr("accept"),
+        sec_fetch_mode = %hdr("sec-fetch-mode"),
+        host = %hdr("host"),
+        query = ?query,
+        content_type,
+        "m3u export request"
+    );
     Response::builder()
         .status(StatusCode::OK)
         .header(header::CONTENT_TYPE, content_type)
         .header(header::CACHE_CONTROL, "no-store")
+        .header(header::CONTENT_DISPOSITION, "inline; filename=\"iptv.m3u\"")
         .body(axum::body::Body::from(body))
         .unwrap()
 }
@@ -1715,6 +1735,19 @@ pub async fn export_m3u(
 fn wants_raw_playlist_text(headers: &HeaderMap, query: &HashMap<String, String>) -> bool {
     if let Some(raw) = query.get("raw") {
         return matches!(raw.trim(), "1" | "true" | "yes");
+    }
+    // Known media players always get the playlist MIME type, even if their
+    // HTTP stack happens to advertise text/html in `Accept`.
+    const PLAYER_UA_MARKERS: [&str; 8] = [
+        "potplayer", "vlc", "kodi", "ffmpeg", "lavf", "tvbox", "diyp", "mpv",
+    ];
+    let ua = headers
+        .get(header::USER_AGENT)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    if PLAYER_UA_MARKERS.iter().any(|m| ua.contains(m)) {
+        return false;
     }
     if let Some(mode) = headers.get("sec-fetch-mode").and_then(|v| v.to_str().ok()) {
         if mode.eq_ignore_ascii_case("navigate") {
