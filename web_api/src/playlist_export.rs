@@ -1690,16 +1690,42 @@ pub async fn export_m3u(
         return disabled(gate);
     }
     let body = build_m3u(&state, &headers, &query).await;
+    // Content negotiation: browsers get raw text (like raw.githubusercontent.com)
+    // while media players get the playlist MIME type they recognise. A player
+    // such as PotPlayer refuses a playlist served as `text/plain`.
+    let content_type = if wants_raw_playlist_text(&headers, &query) {
+        "text/plain; charset=utf-8"
+    } else {
+        "audio/x-mpegurl; charset=utf-8"
+    };
     Response::builder()
         .status(StatusCode::OK)
-        // Serve the playlist as raw text: browsers then show the M3U source
-        // directly (like raw.githubusercontent.com) instead of opening a media
-        // preview shell. Players still recognise the playlist by extension or
-        // by the `#EXTM3U` body.
-        .header(header::CONTENT_TYPE, "text/plain; charset=utf-8")
+        .header(header::CONTENT_TYPE, content_type)
         .header(header::CACHE_CONTROL, "no-store")
         .body(axum::body::Body::from(body))
         .unwrap()
+}
+
+/// Whether the caller wants the playlist body as plain text.
+///
+/// `?raw=1` forces it. Otherwise a browser navigation (`Sec-Fetch-Mode:
+/// navigate`, or an `Accept` header mentioning `text/html`) is treated as a
+/// request to read the M3U source in the page; media players send `Accept:
+/// */*` (or nothing) and keep the playlist MIME type.
+fn wants_raw_playlist_text(headers: &HeaderMap, query: &HashMap<String, String>) -> bool {
+    if let Some(raw) = query.get("raw") {
+        return matches!(raw.trim(), "1" | "true" | "yes");
+    }
+    if let Some(mode) = headers.get("sec-fetch-mode").and_then(|v| v.to_str().ok()) {
+        if mode.eq_ignore_ascii_case("navigate") {
+            return true;
+        }
+    }
+    headers
+        .get(header::ACCEPT)
+        .and_then(|v| v.to_str().ok())
+        .map(|accept| accept.contains("text/html"))
+        .unwrap_or(false)
 }
 
 /// GET /iptv.json — JSON channel list (active source first in `sources[]`).

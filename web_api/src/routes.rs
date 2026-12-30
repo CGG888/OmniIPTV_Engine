@@ -633,18 +633,28 @@ mod tests {
         drop(state);
         let _ = std::fs::remove_file(path);
     }
-    /// `/iptv.m3u` / `/iptv.m3u8` must be served as raw text (like
-    /// raw.githubusercontent.com): browsers show the playlist source instead of
-    /// wrapping it in a media preview frame.
+    /// `/iptv.m3u` / `/iptv.m3u8` use content negotiation: browsers get raw
+    /// text/plain (so the M3U source is shown, like raw.githubusercontent.com)
+    /// while media players get the playlist MIME type they recognise
+    /// (PotPlayer rejects a playlist served as text/plain). `?raw=1` forces
+    /// plain text for any caller.
     #[tokio::test]
-    async fn m3u_export_is_served_as_raw_text() {
+    async fn m3u_export_negotiates_plain_text_for_browsers_and_playlist_for_players() {
         let (state, path) = test_state().await;
         let app = create_router(state.clone());
-        for uri in ["/iptv.m3u", "/iptv.m3u8"] {
-            let request = Request::builder()
-                .uri(uri)
-                .body(Body::empty())
-                .unwrap();
+        let cases: [(&str, Option<&str>, &str); 5] = [
+            ("/iptv.m3u", Some("text/html,application/xhtml+xml"), "text/plain"),
+            ("/iptv.m3u", None, "audio/x-mpegurl"),
+            ("/iptv.m3u8", Some("*/*"), "audio/x-mpegurl"),
+            ("/iptv.m3u?raw=1", Some("text/html"), "text/plain"),
+            ("/iptv.m3u", Some("audio/x-mpegurl"), "audio/x-mpegurl"),
+        ];
+        for (uri, accept, expected_ct) in cases {
+            let mut builder = Request::builder().uri(uri);
+            if let Some(a) = accept {
+                builder = builder.header(header::ACCEPT, a);
+            }
+            let request = builder.body(Body::empty()).unwrap();
             let mut app_clone = app.clone();
             let resp = app_clone.call(request).await.unwrap();
             assert_eq!(resp.status(), StatusCode::OK, "{uri}");
@@ -653,7 +663,7 @@ mod tests {
                 .get(header::CONTENT_TYPE)
                 .and_then(|v| v.to_str().ok())
                 .unwrap_or("");
-            assert!(ct.starts_with("text/plain"), "{uri} content-type: {ct}");
+            assert!(ct.starts_with(expected_ct), "{uri} accept={accept:?} content-type: {ct}");
             let body = String::from_utf8(
                 axum::body::to_bytes(resp.into_body(), usize::MAX)
                     .await
