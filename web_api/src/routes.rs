@@ -683,4 +683,75 @@ mod tests {
         let _ = std::fs::remove_file(path);
     }
 
+    /// Saving a runtime logo directory that does not exist (or is not a
+    /// directory) must be rejected with 400: `epg_cfg` overrides
+    /// `config.toml [epg.logo].dir`, so accepting it would break every
+    /// `/logos/*` request with 404. An existing writable directory is accepted.
+    #[tokio::test]
+    async fn epg_logo_dir_is_validated_before_persisting_runtime_settings() {
+        async fn put_settings(app: &Router, payload: Value) -> (StatusCode, Value) {
+            let request = Request::builder()
+                .method(Method::PUT)
+                .uri("/api/settings")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(payload.to_string()))
+                .unwrap();
+            let mut app = app.clone();
+            let response = app.call(request).await.unwrap();
+            let status = response.status();
+            let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+                .await
+                .unwrap();
+            (
+                status,
+                serde_json::from_slice(&bytes).unwrap_or(Value::Null),
+            )
+        }
+
+        let (state, path) = test_state().await;
+        let app = create_router(state.clone());
+
+        let missing = std::env::temp_dir().join(format!(
+            "omni-no-such-logo-dir-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let (status, body) = put_settings(
+            &app,
+            json!({"epg": {"logo": {"dir": missing.to_string_lossy()}}}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "body: {body}");
+        let err = body["error"].as_str().unwrap_or("");
+        assert!(err.contains("台标目录"), "error should explain the logo dir: {err}");
+
+        let good = std::env::temp_dir().join(format!(
+            "omni-logo-dir-ok-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&good).unwrap();
+        let (status, body) = put_settings(
+            &app,
+            json!({"epg": {"logo": {"dir": good.to_string_lossy()}}}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "body: {body}");
+        assert_eq!(
+            body["data"]["epg"]["logo"]["dir"],
+            json!(good.to_string_lossy())
+        );
+
+        let _ = std::fs::remove_dir_all(&good);
+        drop(app);
+        drop(state);
+        let _ = std::fs::remove_file(path);
+    }
+
 }

@@ -7417,16 +7417,34 @@ pub async fn logo_file(
     }
     let cfg = state.epg_runtime_cfg();
     if !cfg.logo.enabled || cfg.logo.mode != "local" {
+        tracing::debug!(
+            name = %name,
+            enabled = cfg.logo.enabled,
+            mode = %cfg.logo.mode,
+            "logo request ignored: local logo hosting is disabled or mode is not local"
+        );
         return done(StatusCode::NOT_FOUND);
     }
     match omni_core_logic::logo_store::sanitize_std_key(&name) {
         Some(k) if k == name => {}
-        _ => return done(StatusCode::NOT_FOUND),
+        _ => {
+            tracing::warn!(name = %name, "logo request rejected: key is not a valid sanitized logo key");
+            return done(StatusCode::NOT_FOUND);
+        }
     }
     let path = std::path::Path::new(&cfg.logo.dir).join(&name);
     let bytes = match std::fs::read(&path) {
         Ok(b) => b,
-        Err(_) => return done(StatusCode::NOT_FOUND),
+        Err(e) => {
+            tracing::warn!(
+                name = %name,
+                dir = %cfg.logo.dir,
+                path = %path.display(),
+                error = %e,
+                "logo request returned 404: file could not be read from the configured logo directory"
+            );
+            return done(StatusCode::NOT_FOUND);
+        }
     };
     let ctype =
         super::logo_download::sniff_content_type(&bytes).unwrap_or("application/octet-stream");
@@ -8481,6 +8499,34 @@ pub async fn get_settings(State(state): State<Arc<AppState>>) -> impl IntoRespon
 /// (survive restarts); the `watchdog`, `failover` and `logging` tunables are
 /// **process-local** — they take effect immediately but a restart reverts them
 /// to the config file values.
+/// Validate a console-supplied logo directory before persisting the runtime
+/// `epg_cfg` overlay (which overrides `config.toml` `[epg.logo].dir`). The
+/// directory must already exist, be a directory and be writable — otherwise
+/// every `/logos/*` request would silently return 404.
+fn validate_logo_dir(dir: &str) -> Result<(), String> {
+    let dir = dir.trim();
+    if dir.is_empty() {
+        return Err("epg.logo.dir must not be empty".to_string());
+    }
+    let path = std::path::Path::new(dir);
+    match std::fs::metadata(path) {
+        Ok(meta) if meta.is_dir() => {}
+        Ok(_) => return Err(format!("台标目录不是目录：{dir}")),
+        Err(e) => return Err(format!("台标目录不存在或不可访问：{dir}（{e}）")),
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        let c = std::ffi::CString::new(dir.as_bytes())
+            .map_err(|_| "台标目录路径包含非法字符".to_string())?;
+        let writable = unsafe { libc::access(c.as_ptr(), libc::W_OK) } == 0;
+        if !writable {
+            return Err(format!("台标目录不可写：{dir}"));
+        }
+    }
+    Ok(())
+}
+
 pub async fn update_settings(
     State(state): State<Arc<AppState>>,
     Json(payload): Json<Value>,
@@ -8834,7 +8880,15 @@ pub async fn update_settings(
                 touched = true;
             }
             if let Some(v) = lo.get("dir").and_then(|x| x.as_str()) {
-                next.logo.dir = v.trim().to_string();
+                let dir = v.trim();
+                if let Err(e) = validate_logo_dir(dir) {
+                    return ApiResponse::<Value>::error_with_status(
+                        StatusCode::BAD_REQUEST,
+                        e,
+                    )
+                    .into_response();
+                }
+                next.logo.dir = dir.to_string();
                 touched = true;
             }
             if let Some(v) = lo.get("batch_concurrency").and_then(|x| x.as_u64()) {

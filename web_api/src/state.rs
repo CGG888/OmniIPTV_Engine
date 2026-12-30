@@ -275,10 +275,27 @@ impl AppState {
         // of each subsystem's Default. The EPG/logos values come from the
         // runtime overlay first: a saved `epg_cfg` row overrides [epg]/[epg.logo]
         // (matcher + job gate + every consumer read it at runtime).
-        let epg_cfg_loaded: EpgRuntimeCfg = db_setting(&db, KEY_EPG_CFG)
-            .await
-            .and_then(|raw| serde_json::from_str::<EpgRuntimeCfg>(&raw).ok())
+        let saved_epg_cfg = db_setting(&db, KEY_EPG_CFG).await;
+        let epg_cfg_loaded: EpgRuntimeCfg = saved_epg_cfg
+            .as_deref()
+            .and_then(|raw| serde_json::from_str::<EpgRuntimeCfg>(raw).ok())
             .unwrap_or_else(|| EpgRuntimeCfg::from(&settings.epg));
+        if saved_epg_cfg.is_some() && epg_cfg_loaded.logo.dir != settings.epg.logo.dir {
+            tracing::warn!(
+                runtime_dir = %epg_cfg_loaded.logo.dir,
+                config_dir = %settings.epg.logo.dir,
+                "runtime setting epg_cfg overrides [epg.logo].dir from config.toml; /logos/* serves the runtime directory"
+            );
+        }
+        if epg_cfg_loaded.logo.enabled
+            && epg_cfg_loaded.logo.mode.eq_ignore_ascii_case("local")
+            && !std::path::Path::new(&epg_cfg_loaded.logo.dir).is_dir()
+        {
+            tracing::warn!(
+                dir = %epg_cfg_loaded.logo.dir,
+                "logo directory does not exist; /logos/* requests will return 404 until it is created or epg.logo.dir is corrected"
+            );
+        }
         let channel_manager = Arc::new(RwLock::new(FailoverOrchestrator::new(
             settings.failover.clone(),
         )));

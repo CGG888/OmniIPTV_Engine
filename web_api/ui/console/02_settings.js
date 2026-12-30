@@ -271,7 +271,8 @@
     sel.value = tok;
     $("epgNextRun").textContent = epgNextText(e.next_run_ms);
     $("epgEffective").textContent = (e.enabled ? "自动抓取已启用" : "自动抓取已停用") +
-      " · 台标 " + ((e.logo && e.logo.enabled === false) ? "已关闭" : "已启用");
+      " · 台标 " + ((e.logo && e.logo.enabled === false) ? "已关闭" : "已启用") +
+      " · 实际目录 " + ((e.logo && e.logo.dir) || "-");
   }
   function saveEpgSettings() {
     var num = function (id, dflt) {
