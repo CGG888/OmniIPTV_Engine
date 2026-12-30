@@ -349,6 +349,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     info!("OmniIPTV Engine v{}", env!("CARGO_PKG_VERSION"));
     warn_on_config_drift(&args.config);
+    for warning in settings.unwired_runtime_warnings() {
+        warn!("config: {}（配置仅解析，不改变运行行为）", warning);
+    }
 
     // Resolve bind address: --bind overrides [server] bind_address:port.
     let bind_addr: SocketAddr = match args.bind {

@@ -183,6 +183,17 @@ impl Settings {
         Ok(())
     }
 
+    /// Keys that are parsed and validated but have no runtime effect.
+    ///
+    /// Startup logs these once so an operator who sets `[server.security]`
+    /// knobs does not walk away believing CORS or rate limiting is active.
+    /// Keep this list in sync with the NOTE blocks in `config.toml.example`.
+    pub fn unwired_runtime_warnings(&self) -> Vec<&'static str> {
+        vec![
+            "[server.security] cors_enabled / allowed_origins / rate_limit_rpm 仅解析未生效（CORS / 限流中间件未接线）",
+        ]
+    }
+
     /// Parse a TOML string into `Settings`, then validate.
     pub fn parse(content: &str) -> Result<Self, ConfigError> {
         let settings: Settings = toml::from_str(content)?;
@@ -1133,6 +1144,12 @@ pub const EXAMPLE_CONFIG: &str = include_str!("../../config.toml.example");
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn unwired_runtime_warnings_name_server_security() {
+        let warnings = Settings::default().unwired_runtime_warnings();
+        assert!(warnings.iter().any(|w| w.contains("[server.security]")));
+    }
 
     /// The shipped example is the configuration contract. It must round-trip
     /// cleanly through `Settings::parse`, and the documented key values must

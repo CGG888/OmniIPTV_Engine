@@ -62,7 +62,7 @@
 
 | 已接线 | 仅解析 / 库实现，未接线 |
 |---|---|
-| 组播 / 单播 / 回看代理（含组播回看参数 409 明确拒绝、RTSP 302 跟随、回看诊断）、符号 `/play` 与稳定 key、M3U / JSON / TXT 双轨导出与 6 个入口开关、多源容错与 FCC（电信·中兴制式）、EDS 运营商鉴权抓取与定时更新、运营商 EPG 优先叠加与第三方补缺、频道归一化 / 合并重复频道 / 九组重分、视频快照（需外置 `ffmpeg`，默认关闭）、公开媒体流资源守护（空闲 / 最低吞吐）、管理 API 鉴权 / 脱敏 / SSRF 边界 / 上游并发硬上限、画质标签（抓取优先 + SPS 探测补缺）、EPG 导出与台标本地托管、控制台与状态页、LuCI 壳与安装 / 升级脚本 | 华为制式 FCC、时移三模 Router（`default_mode` / `local_rolling` / `http_template`）、QoS（FEC / Jitter）、`[splice]` 调参、`[server.security]` 的 CORS 与限流（配置仅回显，不改变行为）、部分 `[logging]` 键、`igmp_version` / `igmp_join_delay_ms` / `auto_fallback` 等 IGMP 调参 |
+| 组播 / 单播 / 回看代理（含组播回看参数 409 明确拒绝、RTSP 302 跟随、回看诊断）、符号 `/play` 与稳定 key、M3U / JSON / TXT 双轨导出与 6 个入口开关、多源容错与 FCC（电信·中兴制式）、EDS 运营商鉴权抓取与定时更新、运营商 EPG 优先叠加与第三方补缺、频道归一化 / 合并重复频道 / 九组重分、视频快照（需外置 `ffmpeg`，默认关闭）、公开媒体流资源守护（空闲 / 最低吞吐）、管理 API 鉴权 / 脱敏 / SSRF 边界 / 上游并发硬上限、画质标签（抓取优先 + SPS 探测补缺）、EPG 导出与台标本地托管、弱网 QoS（RTSP 抖动缓冲 / HTTP-TS 连续性 / 可选 SMPTE 2022-1 FEC，`[qos] fec_enabled` 默认关）、控制台与状态页、LuCI 壳与安装 / 升级脚本 | 华为制式 FCC、时移三模 Router（`default_mode` / `local_rolling` / `http_template`）、`[splice]` 调参、`[server.security]` 的 CORS 与限流（配置仅回显，不改变行为；启动时打印 WARN）、部分 `[logging]` 键、`igmp_version` / `igmp_join_delay_ms` / `auto_fallback` 等 IGMP 调参 |
 
 逐键口径以 `config.toml.example` 的 NOTE 与 [开发参考](tasks/docs/开发参考.md) 为准。
 
@@ -177,4 +177,4 @@ M3U / JSON / TXT 支持 `?style=legacy|play`、`?region=<地区码>`（按账号
 
 ---
 
-> 最后更新：2026-12-25 17:20
+> 最后更新：2026-12-30 17:45

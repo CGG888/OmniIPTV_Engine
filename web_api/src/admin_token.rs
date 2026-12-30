@@ -4,8 +4,8 @@
 //!
 //! | mode    | what needs the token                                                     |
 //! |---------|--------------------------------------------------------------------------|
-//! | `off`   | nothing (default; exactly the pre-existing behaviour)                     |
-//! | `write` | every mutating method, every `/api` read except the explicit health/metrics allowlist, plus `/ws` and `/api/import*` state-changing GETs — see `is_sensitive_read` |
+//! | `off`   | nothing (explicit opt-out; the pre-existing behaviour)                    |
+//! | `write` | default — every mutating method, every `/api` read except the explicit health/metrics allowlist, plus `/ws` and `/api/import*` state-changing GETs — see `is_sensitive_read` |
 //! | `all`   | every route except the public set below, i.e. all API routes and `/ws` (the page shells stay reachable — see below) |
 //!
 //! The two page shells (`/console`, `/status`) are **public in every mode**.

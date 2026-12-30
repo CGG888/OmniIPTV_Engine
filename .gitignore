@@ -64,3 +64,6 @@ __pycache__/
 # ===== Local cross-compile leftovers =====
 .link-stubs/
 dist/
+
+# ===== Agent workspace memory (local only) =====
+.workbuddy-ai/

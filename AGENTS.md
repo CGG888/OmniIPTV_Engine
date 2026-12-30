@@ -201,17 +201,18 @@ Rust 编写的 IPTV 智能网关（组播→HTTP，splice 半零拷贝）。现�
 ## 8. 常见陷阱速记（细节以 docs 为准）
 
 - 配置热重载未启动：改 config.toml 需重启进程，勿承诺"自动热加载"。
-- `[splice]`、`[server.security]`（仅指它自己的 `cors_enabled`/`allowed_origins`/`rate_limit_rpm`；**管理鉴权的 `admin_token_mode`/`admin_token` 在 `[server]`，已接线**）、`[qos]` 未接线；`[timeshift]` 的**三模 Router**（`default_mode`/`local_rolling`/`http_template`）、
+- `[splice]`、`[server.security]`（仅指它自己的 `cors_enabled`/`allowed_origins`/`rate_limit_rpm`；**管理鉴权的 `admin_token_mode`/`admin_token` 在 `[server]`，已接线**）、`[timeshift]` 的**三模 Router**（`default_mode`/`local_rolling`/`http_template`）、
   `[epg]`、部分 `[logging]`、`igmp_version / igmp_join_delay_ms / auto_fallback` 仅解析
   （`[timeshift]` 的 **seek 侧已接线**：`seek_name/seek_end_name/seek_offset/default_timezone`，见下条）。
+  **`[qos]` 已接线（2026-12-29）**：RTSP 抖动缓冲 + HTTP-TS 连续性 + 组播 FEC 旁路（`fec_enabled` 默认关），见 `web_api/src/qos.rs`。
 - **运营商 FCC（`/rtp/…?fcc=<ip>:<port>`，电信制式）已接线**（2026-09-12，见 `开发参考.md` §FCC）；
   华为制式 FCC 与 `qos_engine` 的**本地 GOP 快刷**（同名 "FCC"）仍是库实现未接入数据通路。
 - 时移需**拆两半**看：**seek 侧已接线**（`[timeshift] seek_name/seek_end_name/seek_offset/default_timezone` →
   `web_api/src/seek.rs`，作用于 `/http/*` 与 `/rtsp/*`）；**三模 Router（`default_mode`/`local_rolling`/`http_template`）仍未接线**
   （`TimeshiftRouter` 只有构造、无 `.route()` 调用点）。
-- EPG 摄取 / QoS(FEC·Jitter) 为库实现未接入数据通路；IGMP 仅 v2 classic join。
+- EPG 摄取为库实现未接入数据通路；IGMP 仅 v2 classic join；QoS（抖动缓冲 / FEC / TS 连续性）已接线（2026-12-29）。
 - 核心网络仅 Linux（nix/splice）：Windows 下 workspace 编译失败属预期。
 
 ---
 
-> 最后更新：2026-10-11 20:04
+> 最后更新：2026-12-30 17:45
