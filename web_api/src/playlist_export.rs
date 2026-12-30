@@ -1692,7 +1692,11 @@ pub async fn export_m3u(
     let body = build_m3u(&state, &headers, &query).await;
     Response::builder()
         .status(StatusCode::OK)
-        .header(header::CONTENT_TYPE, "audio/x-mpegurl; charset=utf-8")
+        // Serve the playlist as raw text: browsers then show the M3U source
+        // directly (like raw.githubusercontent.com) instead of opening a media
+        // preview shell. Players still recognise the playlist by extension or
+        // by the `#EXTM3U` body.
+        .header(header::CONTENT_TYPE, "text/plain; charset=utf-8")
         .header(header::CACHE_CONTROL, "no-store")
         .body(axum::body::Body::from(body))
         .unwrap()

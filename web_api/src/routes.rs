@@ -633,4 +633,40 @@ mod tests {
         drop(state);
         let _ = std::fs::remove_file(path);
     }
+    /// `/iptv.m3u` / `/iptv.m3u8` must be served as raw text (like
+    /// raw.githubusercontent.com): browsers show the playlist source instead of
+    /// wrapping it in a media preview frame.
+    #[tokio::test]
+    async fn m3u_export_is_served_as_raw_text() {
+        let (state, path) = test_state().await;
+        let app = create_router(state.clone());
+        for uri in ["/iptv.m3u", "/iptv.m3u8"] {
+            let request = Request::builder()
+                .uri(uri)
+                .body(Body::empty())
+                .unwrap();
+            let mut app_clone = app.clone();
+            let resp = app_clone.call(request).await.unwrap();
+            assert_eq!(resp.status(), StatusCode::OK, "{uri}");
+            let ct = resp
+                .headers()
+                .get(header::CONTENT_TYPE)
+                .and_then(|v| v.to_str().ok())
+                .unwrap_or("");
+            assert!(ct.starts_with("text/plain"), "{uri} content-type: {ct}");
+            let body = String::from_utf8(
+                axum::body::to_bytes(resp.into_body(), usize::MAX)
+                    .await
+                    .unwrap()
+                    .to_vec(),
+            )
+            .unwrap();
+            assert!(body.starts_with("#EXTM3U"), "{uri} body: {}", &body[..body.len().min(40)]);
+            assert!(!body.contains("<html"), "{uri} must not be wrapped in HTML");
+        }
+        drop(app);
+        drop(state);
+        let _ = std::fs::remove_file(path);
+    }
+
 }
