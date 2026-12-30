@@ -2879,12 +2879,18 @@ fn tunnel_to_backend(
 
     // client ->backend on this thread.
     let _ = io::copy(&mut client, &mut upstream);
-    // Client side finished; tell the backend the request side is done so it
-    // can close its end (unblocks the b2c thread for non-keep-alive clients).
-    let _ = upstream.shutdown(std::net::Shutdown::Write);
-
-    // Wait for the reverse direction to finish up.
+    // Do NOT forward the client's EOF as a half-close (`shutdown(Write)`) to
+    // the backend: some clients (PotPlayer's playlist downloader) send the
+    // request and immediately `shutdown(SHUT_WR)`. Propagating that FIN makes
+    // hyper drop the pending response, so the client reads zero bytes (while
+    // curl/browsers, which keep their write side open, work fine). The request
+    // framing (Content-Length / chunked / header-terminated GET) tells hyper
+    // where the request ends; the backend still closes after responding.
+    //
+    // Wait for the reverse direction to finish up, then close the backend
+    // request side.
     let _ = b2c.join();
+    let _ = upstream.shutdown(std::net::Shutdown::Write);
     Ok(())
 }
 
@@ -3254,4 +3260,56 @@ mod tests {
             3
         );
     }
+    /// PotPlayer's playlist downloader sends the request and immediately
+    /// half-closes its write side. The front-server tunnel used to propagate
+    /// that EOF as `shutdown(Write)` on the backend socket, which made hyper
+    /// drop the pending response (client read zero bytes). The backend reply
+    /// must still reach the client after a client half-close.
+    #[test]
+    fn tunnel_keeps_backend_response_alive_after_client_half_close() {
+        use std::io::{Read, Write};
+        use std::net::{TcpListener, TcpStream};
+
+        let backend = TcpListener::bind("127.0.0.1:0").unwrap();
+        let backend_addr = backend.local_addr().unwrap();
+        let backend_thread = std::thread::spawn(move || {
+            let (mut conn, _) = backend.accept().unwrap();
+            let mut buf = [0u8; 1024];
+            let _ = conn.read(&mut buf);
+            std::thread::sleep(std::time::Duration::from_millis(50));
+            let _ = conn.write_all(
+                b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\nConnection: close\r\n\r\nhello",
+            );
+            let _ = conn.flush();
+        });
+
+        let front = TcpListener::bind("127.0.0.1:0").unwrap();
+        let front_addr = front.local_addr().unwrap();
+        let server_thread = std::thread::spawn(move || {
+            let (client, _) = front.accept().unwrap();
+            let head = b"GET /iptv.m3u HTTP/1.1\r\nHost: x\r\nConnection: Keep-Alive\r\n\r\n";
+            tunnel_to_backend(
+                client,
+                backend_addr,
+                head,
+                "127.0.0.1:1",
+                true,
+                None,
+                "test".into(),
+            )
+        });
+
+        let mut c = TcpStream::connect(front_addr).unwrap();
+        c.set_read_timeout(Some(std::time::Duration::from_secs(3))).unwrap();
+        c.write_all(b"GET /iptv.m3u HTTP/1.1\r\nHost: x\r\nConnection: Keep-Alive\r\n\r\n")
+            .unwrap();
+        c.shutdown(std::net::Shutdown::Write).unwrap();
+        let mut resp = Vec::new();
+        c.read_to_end(&mut resp).unwrap();
+        let text = String::from_utf8_lossy(&resp).to_string();
+        assert!(text.ends_with("hello"), "client got {:?}", text);
+        server_thread.join().unwrap().unwrap();
+        backend_thread.join().unwrap();
+    }
+
 }
