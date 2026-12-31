@@ -38,7 +38,7 @@
 | 🛡️ | **多源容错与统一源平面** | no-data 看门狗自动切源 + 熔断 / 防抖；一个频道可挂多条源（组播在前、单播在后），支持质量排序、服务地区筛选与去重；**RTSP / HTTP-TS / HLS 单播源纳入频道级共享取流**（多观众复用同一上游、HLS 清单短 TTL 缓存、回放位置隔离），统一健康状态输出到 `/api/diag` 的 `streaming.sources[]`，单播源异常同样触发自动切源并关闭旧共享上游 |
 | ⚡ | **运营商 FCC 快速换台** | `/rtp/…?fcc=<ip>:<port>`（电信 / 中兴制式）：单播预热 + 组播预加入无缝交接，交接窗口缺帧就丢弃等下一个 IDR，避免把坏窗口交给解码器；交接过程与结果可观测：`/api/diag` 的 `streaming.channels[].fcc`（阶段）、`streaming.fcc`（请求/无缝/有缺口/被拒绝/中断次数与交接耗时 avg/max）及 FCC 上下行流量 |
 | 📶 | **弱网播放 QoS（可选）** | RTSP 交织 RTP 抖动缓冲（乱序重排 + 缺口超时释放）、HTTP-TS 连续性检测（丢包/重复统计）、组播 SMPTE 2022-1 FEC 旁路（`[qos] fec_enabled` 默认关，需运营商侧支持）；指标见 `/api/diag` 的 `streaming.qos`（jitter / ts / upstream 连接与 TTFB / sharing / fec）与 `channels[].fec_*` |
-| 🏢 | **运营商门户鉴权抓取** | 广东电信 / 中兴 EDS/OAuth（账号 + 机顶盒 MAC + 可选 EDS 地址）与**湖南常德电信门户**（`portal_region=hn`，中兴 / 芒果 JSON 门户，专网免账号）→ 标准 M3U；统一抓取传输层（显式代理 > 环境代理 > 直连、代理认证、TLS 策略、超时重试、代理不可用直连回退，`OMNI_FETCH_*` 可覆盖），运营商门户不走代理；自动识别门户 FCC 与回看模板，支持按 `interval_min` 定时重抓并替换频道库；频道名称归一化、重复频道合并与九组重分组；**广东电信默认 EDS 入口覆盖广州、东莞等广东地市**（其他地市/省份可在接口中改 EDS 地址、`service_region` 与「服务地区」） |
+| 🏢 | **运营商门户鉴权抓取** | 广东电信 EDS/OAuth（账号 + 机顶盒 MAC + 可选 EDS 地址）、**湖南电信门户**（`portal_region=hn`，中兴 / 芒果 JSON 专网门户，免账号）与四川电信匹配档案（`portal_region=sc`，匹配已开放、HWCTC 认证适配待接入）→ 标准 M3U；统一抓取传输层（显式代理 > 环境代理 > 直连、代理认证、TLS 策略、超时重试、代理不可用直连回退，`OMNI_FETCH_*` 可覆盖），运营商门户不走代理；自动识别门户 FCC 与回看模板，支持按 `interval_min` 定时重抓并替换频道库；频道名称归一化、重复频道合并与九组重分组；**GD / HN / SC 电信匹配范围已开放全省**（实机验证与限制见[地区支持说明](tasks/docs/地区支持说明.md)） |
 | 🗓️ | **EPG 与台标** | 运营商 EPG Provider（自动关联官方 EDS / 湖南门户接口、优先级最高）叠加第三方 XMLTV 补缺，支持每 Provider 定时抓取与随官方源联动；`/epg.xml(.gz)`、DIYP `/epg`、本地台标托管 `/logos/<key>` 与台标自动补抓（拼写变体重试；补全源可配置或继承同地区官方台标模板） |
 | 📺 | **播放列表** | `/iptv.m3u`（`/iptv.m3u8` 同义）、`/iptv.json`、`/iptv.txt`（`频道名,URL` 纯文本，支持分组头开关）；支持 `?style=legacy\|play`、`?region=<地区码>`、`?base=`，M3U 另有 `?simple=1` / `?name=indexed`；对外接口页按 M3U / JSON / TXT 分子 Tab；导出标签规则可配（`export_label_enabled` / `export_label_template`，占位符 `{tag}` `{mode}` `{quality}` `{qname}`，默认 `{tag}` 与旧版逐字节一致） |
 | 🏷️ | **画质标签与探测（探测默认关闭）** | 每源尾标统一 `<模式>-<画质>`（如 `组播-HD`，不含帧率）：抓取 / 导入已带标签直接使用，无标签源通过流内 SPS 实测补缺（H.264 / HEVC 原生解析，支持组播 / RTSP 单播 / FCC 快启 / HLS）；`POST /api/channels/:id/quality-probe` 与批量端点默认只补缺、`?all=1` 全量重测（原标签保留为 `portal_tag`）；`[network] quality_probe_enabled` / `quality_probe_timeout_ms` / `quality_probe_concurrency` 可在设置页热调；启动时自动把旧 `<模式>-<画质>-<NN>fps` 尾标规范化为新格式 |
@@ -51,11 +51,14 @@
 
 | 地区 / 运营商 | 支持状态 | 说明 |
 |---|---|---|
-| **广东东莞电信** | ✅ 实机验证（主测试线路） | 运营商鉴权抓取（EDS/OAuth）、频道库自动更新、组播 + FCC 起播、回看 / 时移、EPG 与台标；接口「服务地区」填 `DG`，导出可用 `?region=DG` |
-| **广东广州电信** | ✅ 支持（与东莞共用广东电信 EDS/OAuth 通道） | 广东电信 IPTV（天翼高清 / 粤TV）使用统一默认 EDS 入口 `http://eds.iptv.gd.cn:8082/EDS/jsp/AuthenticationURL`；接口填 IPTV 账号、密码、机顶盒 MAC，**服务地区填 `GZ`**（导出可用 `?region=GZ`），需要单独入口时可在「EDS 地址」覆盖；自动更新、FCC、回看、EPG / 台标流程与东莞一致 |
-| **湖南常德电信** | ✅ 实机验证 | 组播播放、FCC 快速起播、回看 / 时移；官方抓取入口选择「湖南电信（常德）」（`portal_region=hn`，专网免账号），官方频道清单、EPG 与台标默认官方资源；台标可填第三方模板覆盖 |
+| **广东东莞电信**（主测试线路） | ✅ 实机验证 | 中兴制式 EDS/OAuth（账号 + 密码 + 机顶盒 MAC）：运营商鉴权抓取、频道库自动更新、组播 + FCC 起播、回看 / 时移、EPG 与台标；接口「服务地区」填 `DG`，导出可用 `?region=DG`；实测门户返回 181 个频道 |
+| **广东广州电信** | ✅ 支持（与东莞共用广东电信 EDS 入口） | 华为 HWCTC（EC6108V9，`stbType=EC6108V9_pub_gdydx_toEPG`）：抓包观测链路为 `authLoginHWCTC.jsp` → `ValidAuthenticationHWCTC.jsp` → `getchannellistHWCTC.jsp`，未观测到 `oauth/v2`；最近抓取 182 个频道，库内 222 频道 / 447 条源（组播 265 + 单播 RTSP 182），EPG 180/222、台标 128/222 待补；接口填账号 / 密码 / 机顶盒 MAC，**服务地区填 `GZ`**（导出 `?region=GZ`），需要单独入口时可在「EDS 地址」覆盖；`bind_interface` 指向 IPTV 口（IPoE）；抓包仅含请求方向，EDS 302 / 鉴权响应侧为间接验证 |
+| **湖南常德电信** | ✅ 实机验证 | 中兴 / 芒果专网 JSON 门户（`portal_region=hn`，免账号，需 `bind_interface` 指向 IPTV 专网口 `10.255.9.200`）：官方频道清单 210 个（常德市 + 9 区县 `areaCode` 合并）、EPG 试抓 76 条 / 2 天、官方台标 `logoImg`；组播播放、FCC 快启、回看 / 时移通过；自动刷新待持续观察 |
+| **广东 / 湖南其他地市** | 🟡 已开放匹配，未逐一验证 | 广东 21 地市（`gd`）、湖南 14 市州（`hn`）电信匹配范围已开放全省；湖南其他市州需补当地 `areaCode` / 门户核实，广东其他地市需按当地线路自测 |
+| **四川全省 21 地市州** | 🟡 仅匹配开放，认证适配待接入 | 内置 `sc` 档案并开放全省匹配（默认回退成都 `510100`），沿用现有 `eds_oauth_des3` 端点配置；四川电信实际为 HWCTC/EDS（3DES-ECB 8 位 key、`getTvodData.jsp` EPG），专用适配与实机验证尚未完成，暂不能视为可用抓取通道 |
+| **其他省份 / 地市 / 运营商** | ⛔ 未内置适配 | 电信 / 联通 / 移动 / 广电等平台差异大；可在接口中填当地 `eds_url`、`dns_server`、`service_region` 自测，并按 [Issue #4](https://github.com/CGG888/OmniIPTV_Engine/issues/4) 的 L0–L8 分层方法提交脱敏体检报告 |
 
-> 广东省内各地市（广州、东莞等）同属广东电信 IPTV（南方传媒）EDS/OAuth 体系，默认 EDS 地址与鉴权链相同，不需要为单个地市改代码；按账号选择「服务地区」即可隔离导出。其他省份的中国电信 / 中兴门户可在接口中填写当地 `eds_url`、DNS 与 `service_region`（需按当地线路自测）。可用能力随地区、机顶盒制式与运营商策略而异；华为制式 FCC、时移三模路由等未接线项见下节。
+> 广东电信 IPTV（天翼高清 / 粤TV）各地市共用默认 EDS 入口 `http://eds.iptv.gd.cn:8082/EDS/jsp/AuthenticationURL`，按账号选择「服务地区」即可隔离导出；东莞（中兴）与广州（华为 HWCTC）制式差异及实测细节见 [Issue #4 评论 #1](https://github.com/CGG888/OmniIPTV_Engine/issues/4#issuecomment-7950583360)。未列出的地区不代表技术上不可配置，但未经本项目实机验证；完整状态、限制与未接线项见[地区支持说明](tasks/docs/地区支持说明.md)（同步自 [Issue #5](https://github.com/CGG888/OmniIPTV_Engine/issues/5)）。可用能力随地区、机顶盒制式、IPTV 专网 / VLAN 与运营商策略而异；华为制式 FCC、时移三模路由等未接线项见下节。
 
 ## ⚠️ 能力边界
 
@@ -152,7 +155,7 @@ M3U / JSON / TXT 支持 `?style=legacy|play`、`?region=<地区码>`（按账号
 - 多网卡网关必须设 `unicast_interface`（指向 IPTV 专网口），组播走 `multicast_interface`。
 - 改 `config.toml` 后需**重启进程**；控制台「设置」页里的网络热参数与端口可即时生效（保存后按提示重启）。
 - 管理鉴权在 `[server] admin_token_mode`（`off` / `write` / `all`），默认 `write` 且未配置 token 时受保护请求 fail-closed；建议在控制台「设置 → 服务器 / 网络参数」生成高强度 `admin_token` 并按需设为 `all`。
-- 运营商官方源在控制台「IPTV 接口」添加：默认走 `eds` 运营商鉴权，只需 IPTV 账号、密码与机顶盒 MAC；广东电信默认 EDS 为 `eds.iptv.gd.cn:8082`，**广州填服务地区 `GZ`、东莞填 `DG`**（来源地区可留空或同值）；其他地区可覆盖 EDS 地址、绑定网卡与运营商 DNS。
+- 运营商官方源在控制台「IPTV 接口」添加：默认走 `eds` 运营商鉴权，只需 IPTV 账号、密码与机顶盒 MAC；广东电信默认 EDS 为 `eds.iptv.gd.cn:8082`，**广州填服务地区 `GZ`、东莞填 `DG`**（来源地区可留空或同值）；湖南电信选 `hn`（专网免账号，`bind_interface` 指向 IPTV 口）；GD / HN / SC 电信匹配范围已开放全省（四川仅匹配开放、HWCTC 适配待接入），其他地区可覆盖 EDS 地址、绑定网卡与运营商 DNS，详见[地区支持说明](tasks/docs/地区支持说明.md)。
 - 可选 `[playback]`（默认 `symbolic_enabled = true`、`export_style = "play"`、`include_https = false`）：提供 `/play/<频道key>[/<源key>]` 符号播放地址，默认导出短地址（运营商地址/账号参数由引擎注入、不再出现在列表）。旧地址与 `legacy` 原始地址导出始终保留：把 `export_style` 设为 `"legacy"` 即可显式启用匿名 legacy（也可由管理员 token 预览 `?style=legacy`）。控制台「对外接口」可按入口独立开关 6 种导出。
 - 公开媒体数据面资源约束：`[network] stream_idle_timeout_secs`（默认 30 秒，0 关闭）、`stream_slow_min_kbps`（默认 32 kbit/s，0 关闭）、`stream_slow_grace_secs`（默认 15 秒）；只按无进展/滑动窗口平均吞吐断开慢或死客户端，合法直播长连接不会因总时长被误杀。
 
@@ -167,6 +170,7 @@ M3U / JSON / TXT 支持 `?style=legacy|play`、`?region=<地区码>`（按账号
 | [行为准则](CODE_OF_CONDUCT.md) | 社区期望、不可接受的行为、举报与处理 |
 | [安全政策](SECURITY.md) | 支持版本、私下报告漏洞、研究边界、部署加固建议 |
 | [使用参考](tasks/docs/使用参考.md) | 回看 / 时移、常见问题、接口一览、架构、配置详解 |
+| [地区支持说明](tasks/docs/地区支持说明.md) | 已支持地区 / 运营商、匹配范围、配置对应关系、限制条件与反馈方式（同步 Issue #4 / #5） |
 | [开发参考](tasks/docs/开发参考.md) | API 全清单、config 结构、CLI、代码地图 |
 | [iStore 上架与发版联动](packaging/istore/README.md) | 手动勾选 `sync_istore` 后提交包/元数据 PR、PAT 配置、包名架构与故障处理 |
 | [CHANGELOG](CHANGELOG.md) | 版本变更 |
@@ -178,4 +182,4 @@ M3U / JSON / TXT 支持 `?style=legacy|play`、`?region=<地区码>`（按账号
 
 ---
 
-> 最后更新：2026-12-30 23:40
+> 最后更新：2026-12-31 16:30

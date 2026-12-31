@@ -6680,3 +6680,14 @@ reqwest 默认读取 `HTTP_PROXY`/`HTTPS_PROXY`/`ALL_PROXY`/`NO_PROXY`，路由�
 - 2026-12-31 16:20：步骤1-3完成——`portal_profiles.rs` 三省 56 地区全 supported、新增 `sc` 档案与默认回退；`index.html`/`11_iptv.js` 更新；新增 `seeds_province_wide_telecom_coverage_for_gd_hn_sc` 并扩展解析/旧默认测试；全量 491 passed。
 - 2026-12-31 16:22：步骤4完成——amd64 包二进制 sha256 `de7e9db9…`（15,178,216 B），部署设备（备份 `/root/omni-backups/pre-province-wide-20261231-161826`，PID 22152）；实机 `/api/portal/profiles`：profiles gd/hn/sc，GD/HN/SC 电信 supported 21/14/21（共 56）；auth-test GD 深圳/SC 绵阳通过地区解析进入账号校验，HN 长沙进入专网探测；移动仍提示暂不支持；legacy-3、m3u 581、`/play/CCTV1` 正常。
 - 2026-12-31 16:22：步骤5完成——更新更新日志/台账/记忆并提交推送。
+
+# 地区支持说明文档同步 Issue #4 / #5（2026-12-31）
+
+## 任务清单
+- [x] 1. [docs] 读取 Issue #4（含广州线路体检评论）与 Issue #5，梳理已支持地区、匹配范围、实测数据、限制条件与反馈方式
+- [x] 2. [docs] 新增 `tasks/docs/地区支持说明.md`，更新 README「实测与支持环境 / 能力边界 / 配置要点 / 文档索引」与 `多运营商数据驱动方案.md` 第 5 节、`开发参考.md` portal_region 说明
+- [x] 3. [docs] 区分「匹配开放」与「实机验证」，标注广州 HWCTC 差异、湖南常德限制、四川仅匹配开放、华为 FCC / 时移三模等未接线项
+- [x] 4. [docs] 更新更新日志/台账/记忆并提交推送
+
+## Review
+- 2026-12-31 16:32：步骤1-4完成——新增地区支持说明文档并同步 README/多运营商方案/开发参考；文档区分匹配范围（GD 21/HN 14/SC 21）与实机验证（东莞、广州、常德）；记录 Issue #4 广州华为 HWCTC 链路、抓包局限、EPG/台标覆盖率与 Issue #5 限制项；仅文档改动，免构建。
