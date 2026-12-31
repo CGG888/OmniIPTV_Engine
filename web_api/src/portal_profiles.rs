@@ -19,6 +19,7 @@ use axum::response::IntoResponse;
 use axum::Json;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
+use omni_core_logic::settings::Settings;
 use sqlx::SqlitePool;
 
 use crate::handlers::ApiResponse;
@@ -999,6 +1000,230 @@ pub async fn resolve_portal(
     })
 }
 
+/// Idempotently backfill the new `line_bindings` model from the legacy
+/// single-line configuration:
+/// - official `eds` interfaces carry `portal_region` / `service_region` /
+///   `bind_interface`;
+/// - playback NICs lived in `[network] multicast_interface/unicast_interface/
+///   fcc_interface` (single global set).
+///
+/// One line is created per legacy official interface unless a line for the
+/// same province/city/operator already exists (then the interface is linked to
+/// it). Existing user-created lines and already-migrated interfaces are never
+/// overwritten.
+pub async fn migrate_legacy_line_bindings(
+    db: &SqlitePool,
+    settings: &Settings,
+) -> Result<usize, String> {
+    let rows: Vec<(
+        i64,
+        String,
+        String,
+        String,
+        String,
+        String,
+        String,
+        String,
+        String,
+        i64,
+    )> = sqlx::query_as(
+        "SELECT id, COALESCE(name,''), COALESCE(portal_region,''), COALESCE(region,''),
+                COALESCE(service_region,''), COALESCE(bind_interface,''),
+                COALESCE(province_code,''), COALESCE(city_code,''), COALESCE(operator,''),
+                COALESCE(line_id,0)
+           FROM iptv_interfaces
+          WHERE role = 'official' AND auth_mode = 'eds'",
+    )
+    .fetch_all(db)
+    .await
+    .map_err(|e| e.to_string())?;
+    if rows.is_empty() {
+        return Ok(0);
+    }
+    let g_mcast = settings
+        .network
+        .multicast_interface
+        .as_deref()
+        .unwrap_or("")
+        .trim()
+        .to_string();
+    let g_unicast = settings
+        .network
+        .unicast_interface
+        .as_deref()
+        .unwrap_or("")
+        .trim()
+        .to_string();
+    let g_fcc = settings
+        .network
+        .fcc_interface
+        .as_deref()
+        .unwrap_or("")
+        .trim()
+        .to_string();
+    let now = now_ms();
+    let mut migrated = 0usize;
+    for (
+        id,
+        name,
+        portal_region,
+        region,
+        service_region,
+        bind_interface,
+        province_code,
+        city_code,
+        operator,
+        line_id,
+    ) in rows
+    {
+        if line_id > 0 {
+            if let Some(existing) = get_line(db, line_id).await? {
+                if existing.enabled || !existing.line_key.is_empty() {
+                    continue;
+                }
+            }
+        }
+        let profile_id = {
+            let v = portal_region.trim().to_ascii_lowercase();
+            if v.is_empty() { "gd".to_string() } else { v }
+        };
+        let Some(profile) = get_profile(db, &profile_id).await? else {
+            continue;
+        };
+        let province = {
+            let v = normalize_code(&province_code);
+            if v.is_empty() { normalize_code(&profile.province_code) } else { v }
+        };
+        if province.is_empty() {
+            continue;
+        }
+        let op = {
+            let v = normalize_operator(&operator);
+            if v.is_empty() { profile.operator.clone() } else { v }
+        };
+        let mut city = normalize_code(&city_code);
+        if city.is_empty() {
+            let hint = {
+                let s = normalize_code(&service_region);
+                if s.is_empty() { normalize_code(&region) } else { s }
+            };
+            if !hint.is_empty() {
+                if let Some(found) = find_region_by_city(db, &province, &hint, &op).await? {
+                    city = found.city_code;
+                }
+            }
+            if city.is_empty() {
+                city = match profile.id.as_str() {
+                    "gd" => "441900".to_string(),
+                    "hn" => "430700".to_string(),
+                    _ => String::new(),
+                };
+            }
+        }
+        if city.is_empty() {
+            continue;
+        }
+        // Reuse an existing line for the same location/operator, if any.
+        let lines = list_lines(db).await?;
+        let existing = lines.iter().find(|l| {
+            l.province_code.eq_ignore_ascii_case(&province)
+                && l.city_code.eq_ignore_ascii_case(&city)
+                && l.operator.eq_ignore_ascii_case(&op)
+                && l.level == "city"
+        });
+        let line_id = if let Some(line) = existing {
+            line.id
+        } else {
+            let primary = {
+                let b = bind_interface.trim();
+                if !b.is_empty() {
+                    b.to_string()
+                } else if !g_mcast.is_empty() {
+                    g_mcast.clone()
+                } else if !g_unicast.is_empty() {
+                    g_unicast.clone()
+                } else if !g_fcc.is_empty() {
+                    g_fcc.clone()
+                } else {
+                    String::new()
+                }
+            };
+            if primary.is_empty() {
+                continue;
+            }
+            let portal_iface = {
+                let b = bind_interface.trim();
+                if b.is_empty() { primary.clone() } else { b.to_string() }
+            };
+            let mcast = if g_mcast.is_empty() { primary.clone() } else { g_mcast.clone() };
+            let unicast = if g_unicast.is_empty() { primary.clone() } else { g_unicast.clone() };
+            let fcc = if g_fcc.is_empty() { primary.clone() } else { g_fcc.clone() };
+            let line_name = {
+                let n = name.trim();
+                if n.is_empty() {
+                    format!("{}（旧单线路迁移）", profile.name)
+                } else {
+                    format!("{}（旧单线路迁移）", n)
+                }
+            };
+            match upsert_line(
+                db,
+                LineInput {
+                    line_key: Some(format!("legacy-{}", id)),
+                    name: Some(line_name),
+                    province_code: Some(province.clone()),
+                    city_code: Some(city.clone()),
+                    operator: Some(op.clone()),
+                    level: Some("city".into()),
+                    profile_id: Some(profile.id.clone()),
+                    interface: Some(primary),
+                    portal_interface: Some(portal_iface),
+                    multicast_interface: Some(mcast),
+                    unicast_interface: Some(unicast),
+                    fcc_interface: Some(fcc),
+                    priority: Some(100),
+                    enabled: Some(true),
+                    fallback_policy: Some("global".into()),
+                    notes: Some(format!("由旧单线路接口 #{} 自动迁移", id)),
+                },
+                None,
+            )
+            .await
+            {
+                Ok(line) => line.id,
+                Err(e) => {
+                    tracing::warn!("legacy line migration for interface {} failed: {}", id, e);
+                    continue;
+                }
+            }
+        };
+        sqlx::query(
+            "UPDATE iptv_interfaces SET line_id = ?, province_code = ?, city_code = ?, operator = ?,
+               portal_region = ?, bind_interface = CASE WHEN TRIM(bind_interface) = '' THEN ? ELSE bind_interface END,
+               updated_at_ms = ? WHERE id = ?",
+        )
+        .bind(line_id)
+        .bind(&province)
+        .bind(&city)
+        .bind(&op)
+        .bind(&profile.id)
+        .bind(&bind_interface)
+        .bind(now)
+        .bind(id)
+        .execute(db)
+        .await
+        .map_err(|e| e.to_string())?;
+        migrated += 1;
+    }
+    if migrated > 0 {
+        tracing::info!(
+            "migrated {} legacy official interface(s) into line_bindings",
+            migrated
+        );
+    }
+    Ok(migrated)
+}
+
 /// Per-operator NIC candidates for the line-binding editor.
 ///
 /// The mapping is data-driven: interfaces already bound to this operator's
@@ -1924,6 +2149,48 @@ mod tests {
         // Another operator has no bound NICs yet: candidates fall back to host list.
         let m = operator_interfaces(&db, "mobile").await.unwrap();
         assert_eq!(m["assigned"]["multicast"], json!([]));
+    }
+
+    #[tokio::test]
+    async fn migrates_legacy_single_line_into_line_binding_idempotently() {
+        let db = pool().await;
+        sqlx::query(
+            "INSERT INTO iptv_interfaces (name, role, auth_mode, portal_region, service_region, bind_interface)
+             VALUES ('广东电信IPTV', 'official', 'eds', 'gd', 'DG', 'pppoe-IPTV')",
+        )
+        .execute(&db)
+        .await
+        .unwrap();
+        let mut settings = Settings::default();
+        settings.network.multicast_interface = Some("pppoe-IPTV".into());
+        settings.network.unicast_interface = Some("pppoe-IPTV".into());
+        settings.network.fcc_interface = Some("pppoe-IPTV".into());
+        let n = migrate_legacy_line_bindings(&db, &settings).await.unwrap();
+        assert_eq!(n, 1);
+        let lines = list_lines(&db).await.unwrap();
+        assert_eq!(lines.len(), 1);
+        let line = &lines[0];
+        assert_eq!(line.province_code, "GD");
+        assert_eq!(line.city_code, "441900");
+        assert_eq!(line.operator, "telecom");
+        assert_eq!(line.profile_id, "gd");
+        assert_eq!(line.portal_interface, "pppoe-IPTV");
+        assert_eq!(line.multicast_interface, "pppoe-IPTV");
+        assert_eq!(line.unicast_interface, "pppoe-IPTV");
+        assert_eq!(line.fcc_interface, "pppoe-IPTV");
+        let linked: (i64, String, String, String) = sqlx::query_as(
+            "SELECT line_id, province_code, city_code, operator FROM iptv_interfaces LIMIT 1",
+        )
+        .fetch_one(&db)
+        .await
+        .unwrap();
+        assert_eq!(linked.0, line.id);
+        assert_eq!(linked.1, "GD");
+        assert_eq!(linked.2, "441900");
+        assert_eq!(linked.3, "telecom");
+        // Second run is a no-op.
+        assert_eq!(migrate_legacy_line_bindings(&db, &settings).await.unwrap(), 0);
+        assert_eq!(list_lines(&db).await.unwrap().len(), 1);
     }
 
 }

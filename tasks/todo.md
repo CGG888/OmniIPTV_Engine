@@ -6513,3 +6513,18 @@ reqwest 默认读取 `HTTP_PROXY`/`HTTPS_PROXY`/`ALL_PROXY`/`NO_PROXY`，路由�
 - 2026-12-31 14:35：步骤1-3完成——设置顶级标签收敛为 服务器/网络/视频快照/EPG/配置文件；服务器内二级标签 server-params/runtime/watchdog；网络内二级标签 net-params/net-lines/net-portal/iptv；netUniIdle 移入 net-params；06_refresh 快捷入口支持嵌套作用域激活。
 - 2026-12-31 14:37：步骤4-5完成——控制台脚本语法通过、HTML div 平衡；全量 484 passed；amd64 包部署 192.168.88.254:8091（备份 pre-regroup-20261231-143544），实机确认顶级按钮仅 5 个、server scope 与 iptv/runtime/watchdog 标记齐全、health 与 m3u 正常。
 
+# 旧单线路数据迁移到线路绑定（2026-12-31）
+
+## 背景
+新 line_bindings 为空，旧单线路数据仍在接口 bind_interface 与 [network] 全局三网卡；需幂等回填。
+
+## 任务清单
+- [x] 1. [core/api] 新增 migrate_legacy_line_bindings：官方 eds 接口按 portal_region/service_region/bind_interface + [network] 三网卡生成线路并回填接口 line_id/省市/运营商
+- [x] 2. [test] 新增迁移幂等单测；全量测试通过
+- [x] 3. [device] 构建部署并在 192.168.88.254:8091 验证迁移结果与二次重启幂等
+- [x] 4. [docs] 更新记录并提交推送
+
+## Review
+- 2026-12-31 14:42：步骤1完成——migrate_legacy_line_bindings 在 AppState::new 启动时执行，复用已有同省市运营商线路，否则创建 legacy-{id} 线路（portal/multicast/unicast/fcc 取旧 bind_interface 与全局三网卡，缺失回退主口），回填接口字段；补全源跳过。
+- 2026-12-31 14:44：步骤2-3完成——新增单测通过；全量 485 passed；amd64 包部署（备份 pre-line-migrate-20261231-144207），实机 lines 生成 legacy-3（广东/441900/telecom/pppoe-IPTV 四角色），接口 #3 line_id=4、省市/运营商回填；operator-interfaces assigned 四角色均为 pppoe-IPTV；m3u 581、/play/CCTV1 输出 TS；二次重启仍仅 1 条线路。
+
