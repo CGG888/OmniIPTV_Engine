@@ -1,0 +1,70 @@
+#!/bin/sh
+# pre-commit: refuse to commit local-only files.
+# These paths must never be committed or synced to GitHub (see .gitignore and
+# AGENTS.md "仅本机文档清单"). `.gitignore` blocks plain `git add`; this hook
+# additionally blocks `git add -f` (and `git update-index --add --force`).
+# Bypass only with `git commit --no-verify` when you are absolutely sure.
+set -u
+
+protected_files='
+tasks/todo.md
+tasks/docs/多运营商数据驱动方案.md
+tasks/docs/央视命名规范.md
+tasks/docs/对外播放入口符号化与统一入口方案（v1）.md
+tasks/docs/开发参考.md
+tasks/docs/文档更新日志.md
+tasks/docs/经验与教训.md
+tasks/docs/质量探测_第1轮状态与后续计划.md
+tasks/docs/EPG与台标统一标准.md
+tasks/docs/任务台账.md
+issue4.json
+issue4.md
+'
+
+protected_dirs='
+.workbuddy/
+.tmp/
+'
+
+# core.quotepath=false so non-ASCII paths are emitted verbatim (not octal-escaped).
+staged=$(git -c core.quotepath=false diff --cached --name-only --diff-filter=ACMRD)
+[ -n "$staged" ] || exit 0
+
+bad=''
+while IFS= read -r f; do
+  [ -n "$f" ] || continue
+  hit=0
+  # exact file matches
+  while IFS= read -r p; do
+    [ -n "$p" ] || continue
+    if [ "$f" = "$p" ]; then hit=1; break; fi
+  done <<EOF
+$protected_files
+EOF
+  # directory prefixes
+  if [ "$hit" -eq 0 ]; then
+    while IFS= read -r d; do
+      [ -n "$d" ] || continue
+      case "$f" in
+        "$d"*) hit=1; break ;;
+      esac
+    done <<EOF
+$protected_dirs
+EOF
+  fi
+  if [ "$hit" -eq 1 ]; then
+    bad="${bad}  - ${f}
+"
+  fi
+done <<EOF
+$staged
+EOF
+
+if [ -n "$bad" ]; then
+  echo "pre-commit: 拒绝提交仅本机文件（不会同步到 GitHub）：" >&2
+  printf '%s' "$bad" >&2
+  echo "请先取消暂存：git reset -- <路径>（或 git rm --cached -- <路径>），本地文件会保留。" >&2
+  echo "确需绕过请用：git commit --no-verify（不推荐）。" >&2
+  exit 1
+fi
+exit 0

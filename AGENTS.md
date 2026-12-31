@@ -127,7 +127,7 @@ Rust 编写的 IPTV 智能网关（组播→HTTP，splice 半零拷贝）。现�
 - 涉及行为/API 的事实性改动，同步更新 `tasks/docs/开发参考.md` 或对照报告。
 - 引用一致性：本文件与入库文档的相对路径必须指向**仓库内已跟踪**文件；仅本机文件（`tasks/todo.md`、`docs/*` 等）须标注"仅本机，不入库"。
 - 新增的方案/计划类 md 一律存放于 `docs/`（本机，不入库），不 commit、不 push。
-- **仅本机文档清单（永不入库，禁止 `git add -f`，已在 `.gitignore` 显式列出）**：`tasks/todo.md`、`tasks/docs/开发参考.md`、`tasks/docs/文档更新日志.md`、`tasks/docs/经验与教训.md`、`tasks/docs/任务台账.md`、`tasks/docs/多运营商数据驱动方案.md`、`tasks/docs/央视命名规范.md`、`tasks/docs/对外播放入口符号化与统一入口方案（v1）.md`、`tasks/docs/质量探测_第1轮状态与后续计划.md`、`tasks/docs/EPG与台标统一标准.md`。`tasks/docs/` 下仍入库的只有 `使用参考.md`、`地区支持说明.md`、`回看客户端兼容矩阵.md`。
+- **仅本机文档清单（永不入库，禁止 `git add -f`，已在 `.gitignore` 显式列出）**：`tasks/todo.md`、`tasks/docs/开发参考.md`、`tasks/docs/文档更新日志.md`、`tasks/docs/经验与教训.md`、`tasks/docs/任务台账.md`、`tasks/docs/多运营商数据驱动方案.md`、`tasks/docs/央视命名规范.md`、`tasks/docs/对外播放入口符号化与统一入口方案（v1）.md`、`tasks/docs/质量探测_第1轮状态与后续计划.md`、`tasks/docs/EPG与台标统一标准.md`。`tasks/docs/` 下仍入库的只有 `使用参考.md`、`地区支持说明.md`、`回看客户端兼容矩阵.md`。拦截双保险：普通 `git add` 被 `.gitignore` 拒绝，`git add -f` 被 `.githooks/pre-commit` 拒绝（列出暂存区命中路径并退出 1；仅 `git commit --no-verify` 可绕过，禁止使用）。
 - **md 时间戳规范**：任何 `.md` 内容被修改后，须在文件末尾维护一行 `> 最后更新：YYYY-MM-DD HH:MM`；
   `tasks/*.md` 新条目与 `tasks/docs/文档更新日志.md` 记录同样写全日期+时间。
 - 变更描述从简：描述 / 变更内容 / 测试情况（CI 通过 + 必要验证）。
