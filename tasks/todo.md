@@ -6728,3 +6728,14 @@ reqwest 默认读取 `HTTP_PROXY`/`HTTPS_PROXY`/`ALL_PROXY`/`NO_PROXY`，路由�
 ## Review
 - 2026-12-31 17:22：步骤1-2完成——`00_core.js` `ovRenderPlayers` 使用 `c.channel`/`u.channel` 的 `operator_label/line_key/interface_name` 渲染；`console.css` 增加 `.ov-tag.is-op/is-line/is-iface`。
 - 2026-12-31 17:22：步骤3完成——控制台拼接 JS `node --check` 通过；amd64 构建部署设备，验证 diag 播放行字段与 console 资源标记。
+
+# 补全源线路展示对齐官方源（2026-12-31）
+
+## 任务清单
+- [x] 1. [api] `/api/diag` 源/播放行归属增加 `line_name`；补全源按 `line_id` 对齐同线路 official 接口名/线路，不回显 M3U URL
+- [x] 2. [ui] 频道管理源徽标与频道卡片显示线路（line_name/line_key），隐藏 URL 接口徽标；状态页/总览播放行同步对齐显示
+- [x] 3. [test/device] 全量 495 passed；amd64 构建部署验证 diag/页面资源
+
+## Review
+- 2026-12-31 17:28：步骤1-2完成——handlers diag `source_brief` 支持 supplement 对齐 `line_official`；`01_channels.js` 增加 `chanLineLabel`/线路徽标；`status.js`/`00_core.js` 显示线路名并跳过 URL。
+- 2026-12-31 17:28：步骤3完成——全量 495 passed；amd64 部署设备验证 diag 补全源显示对齐接口与线路、资源标记正常。

@@ -10,25 +10,47 @@
     var k = String(code || "").trim().toLowerCase();
     return ({ telecom: "电信", mobile: "移动", unicast: "联通", unicom: "联通", cable: "广电", other: "其他" })[k] || "";
   }
+  function chanIsUrl(v) {
+    var t = String(v || "").trim().toLowerCase();
+    return t.indexOf("http://") === 0 || t.indexOf("https://") === 0;
+  }
+  function chanLineLabel(s) {
+    var name = String(s.line_name || "").trim();
+    var key = String(s.line_key || "").trim();
+    if (name && key && name !== key) return name + "（" + key + "）";
+    return name || key;
+  }
   function chanSourceMetaBadges(s) {
     var parts = [];
     var op = chanOpLabel(s.operator, s.operator_label);
     if (op) parts.push('<span class="badge b-blue" title="运营商">' + esc(op) + "</span>");
     if (s.role) parts.push('<span class="badge b-gray" title="源角色">' + esc(s.role === "official" ? "官方" : (s.role === "supplement" ? "补全" : s.role)) + "</span>");
-    if (s.interface_name) parts.push('<span class="badge b-gray" title="来源接口 ' + esc(s.owner || "") + '">' + esc(s.interface_name) + "</span>");
-    else if (s.owner) parts.push('<span class="badge b-gray" title="来源归属">' + esc(s.owner) + "</span>");
-    if (s.line_key) parts.push('<span class="badge b-gray" title="线路绑定">' + esc(s.line_key) + "</span>");
+    var line = chanLineLabel(s);
+    if (line) parts.push('<span class="badge b-amber" title="线路绑定 ' + esc(s.line_key || "") + '">线路 ' + esc(line) + "</span>");
+    var iface = String(s.interface_name || "").trim();
+    if (iface && !chanIsUrl(iface)) parts.push('<span class="badge b-gray" title="对齐接口 ' + esc(s.owner || "") + '">' + esc(iface) + "</span>");
+    else if (s.owner && !line) parts.push('<span class="badge b-gray" title="来源归属">' + esc(s.owner) + "</span>");
     return parts.length ? " " + parts.join(" ") : "";
   }
   function chanChannelOpBadges(sources) {
     var seen = {};
+    var lines = {};
     (sources || []).forEach(function (s) {
       var op = chanOpLabel(s.operator, s.operator_label);
       if (op) seen[op] = true;
+      var line = chanLineLabel(s);
+      if (line) lines[line] = true;
     });
-    return Object.keys(seen).map(function (op) {
+    var html = Object.keys(seen).map(function (op) {
       return ' <span class="badge b-blue" title="该频道含此运营商的源">' + esc(op) + "</span>";
     }).join("");
+    var lineKeys = Object.keys(lines);
+    if (lineKeys.length === 1) {
+      html += ' <span class="badge b-amber" title="该频道源关联的线路">线路 ' + esc(lineKeys[0]) + "</span>";
+    } else if (lineKeys.length > 1) {
+      html += ' <span class="badge b-amber" title="该频道含多条线路的源：' + esc(lineKeys.join(" / ")) + '">多线路</span>';
+    }
+    return html;
   }
 
   // Multi-source expansion state per channel (kept across re-renders).

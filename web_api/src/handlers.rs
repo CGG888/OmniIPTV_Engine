@@ -319,34 +319,104 @@ pub(crate) async fn build_diag(state: &Arc<AppState>) -> Value {
     // Interface metadata used to annotate every channel/source/stream row with
     // the operator / interface / line it belongs to (status page + channel
     // management). Legacy rows without an owner keep empty fields.
-    let iface_briefs: HashMap<i64, (String, String, String, String, String, String)> =
-        sqlx::query_as::<_, (i64, String, String, String, String, String)>(
-            "SELECT i.id, COALESCE(i.name,''), COALESCE(i.operator,''), COALESCE(i.portal_region,''),
-                    COALESCE(i.bind_interface,''), COALESCE(l.line_key,'')
-               FROM iptv_interfaces i LEFT JOIN line_bindings l ON l.id = i.line_id",
+    // (name, operator, label, profile, bind, line_key, line_name, line_id, role, enabled)
+    type IfaceBrief = (
+        String,
+        String,
+        String,
+        String,
+        String,
+        String,
+        String,
+        i64,
+        String,
+        i64,
+    );
+    let iface_briefs: HashMap<i64, IfaceBrief> = sqlx::query_as::<_, (i64, String, String, String, String, String, String, i64, String, i64)>(
+        "SELECT i.id, COALESCE(i.name,''), COALESCE(i.operator,''), COALESCE(i.portal_region,''),
+                COALESCE(i.bind_interface,''), COALESCE(l.line_key,''), COALESCE(l.name,''),
+                COALESCE(i.line_id,0), COALESCE(i.role,'official'), COALESCE(i.enabled,1)
+           FROM iptv_interfaces i LEFT JOIN line_bindings l ON l.id = i.line_id",
+    )
+    .fetch_all(&state.db)
+    .await
+    .unwrap_or_default()
+    .into_iter()
+    .map(|(id, name, op, profile, bind, line, line_name, line_id, role, enabled)| {
+        let label = match op.trim().to_ascii_lowercase().as_str() {
+            "telecom" => "电信",
+            "mobile" => "移动",
+            "unicast" | "unicom" => "联通",
+            "cable" => "广电",
+            "other" => "其他",
+            _ => "",
+        };
+        (
+            id,
+            (name, op, label.to_string(), profile, bind, line, line_name, line_id, role, enabled),
         )
-        .fetch_all(&state.db)
-        .await
-        .unwrap_or_default()
-        .into_iter()
-        .map(|(id, name, op, profile, bind, line)| {
-            let label = match op.trim().to_ascii_lowercase().as_str() {
-                "telecom" => "电信",
-                "mobile" => "移动",
-                "unicast" | "unicom" => "联通",
-                "cable" => "广电",
-                "other" => "其他",
-                _ => "",
-            };
-            (id, (name, op, label.to_string(), profile, bind, line))
-        })
-        .collect();
-    let source_brief = |owner: &str| -> Option<(String, String, String, String, String, String)> {
-        owner
+    })
+    .collect();
+    // Supplement sources play through the official interface of the same line:
+    // map line_id -> the enabled official interface brief so channel management
+    // and the status page show the aligned line/official interface instead of
+    // the supplement's raw import M3U URL.
+    let mut line_official: HashMap<i64, IfaceBrief> = HashMap::new();
+    for brief in iface_briefs.values() {
+        if brief.8.eq_ignore_ascii_case("official") && brief.9 != 0 && brief.7 > 0 {
+            line_official.entry(brief.7).or_insert_with(|| brief.clone());
+        }
+    }
+    let source_brief = |owner: &str, role: &str| -> Option<IfaceBrief> {
+        let id = owner
             .trim()
             .strip_prefix("interface:")
-            .and_then(|v| v.parse::<i64>().ok())
-            .and_then(|id| iface_briefs.get(&id).cloned())
+            .and_then(|v| v.parse::<i64>().ok())?;
+        let base = iface_briefs.get(&id)?.clone();
+        if role.eq_ignore_ascii_case("supplement") {
+            if base.7 > 0 {
+                if let Some(official) = line_official.get(&base.7) {
+                    let op = if base.1.trim().is_empty() { official.1.clone() } else { base.1.clone() };
+                    let label = if base.2.trim().is_empty() { official.2.clone() } else { base.2.clone() };
+                    return Some((
+                        official.0.clone(),
+                        op,
+                        label,
+                        official.3.clone(),
+                        official.4.clone(),
+                        official.5.clone(),
+                        official.6.clone(),
+                        base.7,
+                        "supplement".to_string(),
+                        base.9,
+                    ));
+                }
+            }
+            // No official interface bound to the same line yet: never expose the
+            // raw M3U URL as an interface name; fall back to the aligned line.
+            let line_display = if !base.6.trim().is_empty() {
+                base.6.clone()
+            } else if !base.5.trim().is_empty() {
+                base.5.clone()
+            } else {
+                base.0.clone()
+            };
+            let lower = line_display.trim().to_ascii_lowercase();
+            let is_url = lower.starts_with("http://") || lower.starts_with("https://");
+            return Some((
+                if is_url { String::new() } else { line_display },
+                base.1,
+                base.2,
+                base.3,
+                base.4,
+                base.5,
+                base.6,
+                base.7,
+                "supplement".to_string(),
+                base.9,
+            ));
+        }
+        Some(base)
     };
 
     let streaming_channels: Vec<Value> = streaming
@@ -373,7 +443,7 @@ pub(crate) async fn build_diag(state: &Arc<AppState>) -> Value {
                             .iter()
                             .find(|(cc, _)| cc.id == cid)
                             .and_then(|(cc, _)| cc.sources.get(idx as usize - 1))
-                            .and_then(|src| source_brief(&src.owner))
+                            .and_then(|src| source_brief(&src.owner, &src.role))
                     });
                     json!({
                         "id": cid,
@@ -384,6 +454,7 @@ pub(crate) async fn build_diag(state: &Arc<AppState>) -> Value {
                         "operator_label": brief.as_ref().map(|b| b.2.clone()).unwrap_or_default(),
                         "interface_name": brief.as_ref().map(|b| b.0.clone()).unwrap_or_default(),
                         "line_key": brief.as_ref().map(|b| b.5.clone()).unwrap_or_default(),
+                        "line_name": brief.as_ref().map(|b| b.6.clone()).unwrap_or_default(),
                     })
                 });
             json!({
@@ -604,7 +675,7 @@ pub(crate) async fn build_diag(state: &Arc<AppState>) -> Value {
                         let source_key = playback_snapshot
                             .source_for_url(c.id, &s.url)
                             .map(|r| r.source_key.clone());
-                        let brief = source_brief(&s.owner);
+                        let brief = source_brief(&s.owner, &s.role);
                         let op_code = brief.as_ref().map(|b| b.1.clone()).unwrap_or_default();
                         let op_label = brief.as_ref().map(|b| b.2.clone()).unwrap_or_default();
                         json!({
@@ -622,10 +693,11 @@ pub(crate) async fn build_diag(state: &Arc<AppState>) -> Value {
                             "service_region": s.service_region.clone(),
                             "operator": op_code,
                             "operator_label": op_label,
-                            "interface_id": source_brief(&s.owner).and_then(|_| s.owner.strip_prefix("interface:").and_then(|v| v.parse::<i64>().ok())),
+                            "interface_id": brief.as_ref().map(|b| b.7).filter(|id| *id > 0),
                             "interface_name": brief.as_ref().map(|b| b.0.clone()).unwrap_or_default(),
                             "profile_id": brief.as_ref().map(|b| b.3.clone()).unwrap_or_default(),
                             "line_key": brief.as_ref().map(|b| b.5.clone()).unwrap_or_default(),
+                            "line_name": brief.as_ref().map(|b| b.6.clone()).unwrap_or_default(),
                             // Catch-up metadata of this source (absent = null),
                             // so the source editor can show and edit it.
                             "catchup": s.catchup.clone(),
@@ -835,7 +907,7 @@ pub(crate) async fn build_diag(state: &Arc<AppState>) -> Value {
                                         .iter()
                                         .find(|(cc, _)| cc.id == id)
                                         .and_then(|(cc, _)| cc.sources.get(index as usize - 1))
-                                        .and_then(|src| source_brief(&src.owner));
+                                        .and_then(|src| source_brief(&src.owner, &src.role));
                                     json!({
                                         "id": id,
                                         "name": name,
@@ -844,6 +916,7 @@ pub(crate) async fn build_diag(state: &Arc<AppState>) -> Value {
                                         "operator_label": brief.as_ref().map(|b| b.2.clone()).unwrap_or_default(),
                                         "interface_name": brief.as_ref().map(|b| b.0.clone()).unwrap_or_default(),
                                         "line_key": brief.as_ref().map(|b| b.5.clone()).unwrap_or_default(),
+                                        "line_name": brief.as_ref().map(|b| b.6.clone()).unwrap_or_default(),
                                     })
                                 })
                                 .unwrap_or(Value::Null),

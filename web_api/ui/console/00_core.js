@@ -325,13 +325,21 @@
     }
     return t.length > 48 ? t.slice(0, 48) + "…" : t;
   }
+  function ovLineLabel(ch) {
+    var name = String((ch && ch.line_name) || "").trim();
+    var key = String((ch && ch.line_key) || "").trim();
+    if (name && key && name !== key) return name + "（" + key + "）";
+    return name || key;
+  }
   function ovScopeTags(ch) {
     if (!ch) return "";
     var op = ovOpLabel(ch.operator, ch.operator_label);
     var html = "";
     if (op) html += '<span class="ov-tag is-op" title="运营商">' + esc(op) + "</span>";
-    if (ch.line_key) html += '<span class="ov-tag is-line" title="线路绑定">线路 ' + esc(ch.line_key) + "</span>";
-    if (ch.interface_name) html += '<span class="ov-tag is-iface" title="来源接口：' + esc(ch.interface_name) + '">接口 ' + esc(ovIfaceShort(ch.interface_name)) + "</span>";
+    var line = ovLineLabel(ch);
+    if (line) html += '<span class="ov-tag is-line" title="线路绑定">线路 ' + esc(line) + "</span>";
+    var iface = String(ch.interface_name || "").trim();
+    if (iface && !/^https?:\/\//i.test(iface)) html += '<span class="ov-tag is-iface" title="对齐接口：' + esc(iface) + '">接口 ' + esc(ovIfaceShort(iface)) + "</span>";
     return html;
   }
   function ovScopeMeta(ch) {
@@ -339,8 +347,10 @@
     var parts = [];
     var op = ovOpLabel(ch.operator, ch.operator_label);
     if (op) parts.push("运营商 " + op);
-    if (ch.line_key) parts.push("线路 " + ch.line_key);
-    if (ch.interface_name) parts.push("接口 " + ch.interface_name);
+    var line = ovLineLabel(ch);
+    if (line) parts.push("线路 " + line);
+    var iface = String(ch.interface_name || "").trim();
+    if (iface && !/^https?:\/\//i.test(iface)) parts.push("接口 " + iface);
     return parts.length ? " · " + parts.join(" · ") : "";
   }
 

@@ -585,9 +585,16 @@
     if (!ch) return "";
     var parts = [];
     var op = stOpLabel(ch.operator, ch.operator_label);
-    if (op) parts.push('<span class="badge b-blue">' + esc(op) + "</span>");
-    if (ch.interface_name) parts.push('<span class="badge b-gray">' + esc(ch.interface_name) + "</span>");
-    if (ch.line_key) parts.push('<span class="badge b-gray">' + esc(ch.line_key) + "</span>");
+    if (op) parts.push('<span class="badge b-blue" title="运营商">' + esc(op) + "</span>");
+    var lname = String(ch.line_name || "").trim();
+    var lkey = String(ch.line_key || "").trim();
+    var line = (lname && lkey && lname !== lkey) ? (lname + "（" + lkey + "）") : (lname || lkey);
+    if (line) parts.push('<span class="badge b-amber" title="线路绑定 ' + esc(lkey) + '">线路 ' + esc(line) + "</span>");
+    var iface = String(ch.interface_name || "").trim();
+    var low = iface.toLowerCase();
+    if (iface && low.indexOf("http://") !== 0 && low.indexOf("https://") !== 0) {
+      parts.push('<span class="badge b-gray" title="对齐接口">' + esc(iface) + "</span>");
+    }
     return parts.length ? " " + parts.join(" ") : "";
   }
 
