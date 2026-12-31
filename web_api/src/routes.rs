@@ -19,6 +19,7 @@ use super::epg_xmltv_export;
 use super::handlers;
 use super::iptv_interface;
 use super::playlist_export;
+use super::portal_profiles;
 use super::quality_probe;
 use super::state::AppState;
 use super::ws_console::ws_handler;
@@ -191,6 +192,41 @@ pub fn create_router(state: Arc<AppState>) -> Router {
         .route(
             "/iptv/interfaces/:id/fetch",
             post(iptv_interface::fetch_one),
+        )
+        // Data-driven portal profiles + province/city/operator catalog.
+        .route(
+            "/portal/profiles",
+            get(portal_profiles::api_list).post(portal_profiles::api_upsert_profile),
+        )
+        .route(
+            "/portal/profiles/:id",
+            axum::routing::put(portal_profiles::api_update_profile)
+                .delete(portal_profiles::api_delete_profile),
+        )
+        .route(
+            "/portal/profiles/:id/revisions",
+            get(portal_profiles::api_profile_revisions),
+        )
+        .route(
+            "/portal/profiles/:id/rollback",
+            post(portal_profiles::api_profile_rollback),
+        )
+        .route(
+            "/portal/regions",
+            post(portal_profiles::api_upsert_region),
+        )
+        .route(
+            "/portal/regions/:province/:city/:operator",
+            axum::routing::delete(portal_profiles::api_delete_region),
+        )
+        .route(
+            "/portal/lines",
+            get(portal_profiles::api_list_lines).post(portal_profiles::api_upsert_line),
+        )
+        .route(
+            "/portal/lines/:id",
+            axum::routing::put(portal_profiles::api_update_line)
+                .delete(portal_profiles::api_delete_line),
         )
         // Runtime settings
         .route(

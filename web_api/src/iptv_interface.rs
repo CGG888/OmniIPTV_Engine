@@ -106,6 +106,13 @@ pub struct IptvInterface {
     /// the historical default) or `hn` (Hunan Telecom Changde ZTE/Mango
     /// private-network JSON portal). Unrelated to the export-scoping `region`.
     pub portal_region: String,
+    /// Province / city / operator resolved from the data-driven region catalog.
+    /// Empty on legacy rows; derived from `portal_region` at capture time.
+    pub province_code: String,
+    pub city_code: String,
+    pub operator: String,
+    /// Optional explicit line binding id; 0 = resolve by province/city/operator.
+    pub line_id: i64,
     /// `official` (operator portal account) | `supplement` (regional M3U snapshot).
     pub role: String,
     /// Quality label template stamped on every generated URL line.
@@ -183,6 +190,10 @@ impl IptvInterface {
                 &row.try_get::<String, _>("portal_region")
                     .unwrap_or_default(),
             ),
+            province_code: row.try_get::<String, _>("province_code").unwrap_or_default(),
+            city_code: row.try_get::<String, _>("city_code").unwrap_or_default(),
+            operator: row.try_get::<String, _>("operator").unwrap_or_default(),
+            line_id: row.try_get::<i64, _>("line_id").unwrap_or(0),
             role: {
                 let role = row.try_get::<String, _>("role").unwrap_or_default();
                 if role.eq_ignore_ascii_case("supplement") {
@@ -265,6 +276,10 @@ impl IptvInterface {
             "region": self.region,
             "service_region": self.service_region,
             "portal_region": self.portal_region,
+            "province_code": self.province_code,
+            "city_code": self.city_code,
+            "operator": self.operator,
+            "line_id": self.line_id,
             "role": self.role,
             "label_template": self.label_template,
             "fps_hd": self.fps_hd,
@@ -356,6 +371,10 @@ pub struct InterfaceInput {
     pub region: Option<String>,
     pub service_region: Option<String>,
     pub portal_region: Option<String>,
+    pub province_code: Option<String>,
+    pub city_code: Option<String>,
+    pub operator: Option<String>,
+    pub line_id: Option<i64>,
     pub role: Option<String>,
     pub label_template: Option<String>,
     pub fps_hd: Option<i64>,
@@ -413,6 +432,83 @@ fn normalize_portal_region(raw: &str) -> String {
     }
 }
 
+/// Resolve the data-driven portal profile + province/city/operator for one
+/// official interface draft. Fills the resolved fields back into the draft so
+/// validation and capture use the catalog's canonical profile id, location and
+/// generic auth primitive (`auth_kind`).
+async fn resolve_draft_portal(
+    db: &sqlx::sqlite::SqlitePool,
+    draft: &mut Draft,
+) -> Result<super::portal_profiles::ResolvedPortal, String> {
+    let service_hint = draft.effective_service_region();
+    let resolved = super::portal_profiles::resolve_portal(
+        db,
+        &draft.portal_region,
+        &draft.province_code,
+        &draft.city_code,
+        &draft.operator,
+        &service_hint,
+    )
+    .await?;
+    draft.portal_region = resolved.profile.id.clone();
+    draft.province_code = resolved.province_code.clone();
+    draft.city_code = resolved.city_code.clone();
+    draft.operator = resolved.operator.clone();
+    draft.auth_kind = resolved.profile.auth_kind.clone();
+    draft.profile_config = resolved.profile.config.clone();
+    if let Some(line) = super::portal_profiles::resolve_line_for_location(
+        db,
+        &draft.province_code,
+        &draft.city_code,
+        &draft.operator,
+        draft.line_id,
+    )
+    .await?
+    {
+        draft.line_id = line.id;
+        let egress = if !line.portal_interface.trim().is_empty() {
+            line.portal_interface.trim().to_string()
+        } else {
+            line.interface.trim().to_string()
+        };
+        if !egress.is_empty() {
+            draft.bind_interface = egress;
+        }
+    }
+    if draft.region.trim().is_empty() {
+        draft.region = resolved.city_alias.clone();
+    }
+    if draft.service_region.trim().is_empty() {
+        draft.service_region = resolved.city_alias.clone();
+    }
+    Ok(resolved)
+}
+
+/// Persist the resolved location/profile/line metadata back to the interface
+/// row so exports and diagnostics see it without waiting for a full re-save.
+async fn persist_resolved_location(
+    db: &sqlx::sqlite::SqlitePool,
+    id: i64,
+    draft: &Draft,
+) -> Result<(), String> {
+    sqlx::query(
+        "UPDATE iptv_interfaces SET portal_region = ?, province_code = ?, city_code = ?,
+           operator = ?, line_id = ?, bind_interface = ?, updated_at_ms = ? WHERE id = ?",
+    )
+    .bind(&draft.portal_region)
+    .bind(draft.province_code.trim().to_ascii_uppercase())
+    .bind(draft.city_code.trim().to_ascii_uppercase())
+    .bind(draft.operator.trim().to_ascii_lowercase())
+    .bind(draft.line_id)
+    .bind(&draft.bind_interface)
+    .bind(now_ms())
+    .bind(id)
+    .execute(db)
+    .await
+    .map_err(|e| e.to_string())?;
+    Ok(())
+}
+
 /// Draft used to build a playlist before (or without) persisting it.
 #[derive(Debug, Clone)]
 struct Draft {
@@ -433,6 +529,14 @@ struct Draft {
     region: String,
     service_region: String,
     portal_region: String,
+    province_code: String,
+    city_code: String,
+    operator: String,
+    line_id: i64,
+    /// Generic auth primitive selected by the resolved portal profile.
+    auth_kind: String,
+    /// Resolved profile config (endpoints/parameters); not persisted here.
+    profile_config: Value,
     role: String,
     label_template: String,
     fps_hd: i64,
@@ -481,6 +585,14 @@ impl Draft {
                 .trim()
                 .to_ascii_uppercase(),
             portal_region: normalize_portal_region(input.portal_region.as_deref().unwrap_or("")),
+            province_code: input.province_code.clone().unwrap_or_default().trim().to_ascii_uppercase(),
+            city_code: input.city_code.clone().unwrap_or_default().trim().to_ascii_uppercase(),
+            operator: input.operator.clone().unwrap_or_default().trim().to_ascii_lowercase(),
+            line_id: input.line_id.unwrap_or(0),
+            // Left empty until the data-driven profile is resolved; legacy
+            // direct callers fall back to the portal_region heuristic in validate().
+            auth_kind: String::new(),
+            profile_config: json!({}),
             role: input
                 .role
                 .as_deref()
@@ -528,6 +640,12 @@ impl Draft {
             region: m.region.trim().to_ascii_uppercase(),
             service_region: m.service_region.trim().to_ascii_uppercase(),
             portal_region: normalize_portal_region(&m.portal_region),
+            province_code: m.province_code.trim().to_ascii_uppercase(),
+            city_code: m.city_code.trim().to_ascii_uppercase(),
+            operator: m.operator.trim().to_ascii_lowercase(),
+            line_id: m.line_id,
+            auth_kind: String::new(),
+            profile_config: json!({}),
             role: if m.role.eq_ignore_ascii_case("supplement") {
                 "supplement".to_string()
             } else {
@@ -569,8 +687,24 @@ impl Draft {
     /// Handshake configuration for the EDS auth chain (`capture` uses this when
     /// `auth_mode = "eds"`).
     fn auth_config(&self) -> super::auth::EdsAuthConfig {
+        let cfg_str = |key: &str| -> String {
+            self.profile_config
+                .get(key)
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .trim()
+                .to_string()
+        };
+        let eds_url = {
+            let own = self.eds_url.trim().to_string();
+            if own.is_empty() {
+                cfg_str("eds_url")
+            } else {
+                own
+            }
+        };
         super::auth::EdsAuthConfig {
-            eds_url: self.eds_url.trim().to_string(),
+            eds_url,
             account: self.account.trim().to_string(),
             password: self.password.clone(),
             stb_mac: self.stb_mac.trim().to_string(),
@@ -578,6 +712,9 @@ impl Draft {
             dns_server: self.dns_server.trim().to_string(),
             headers: self.headers.clone(),
             timeout_secs: self.timeout_secs.clamp(1, 300) as u64,
+            authorize_path: cfg_str("authorize_path"),
+            token_path: cfg_str("token_path"),
+            channel_path: cfg_str("channel_list_path"),
         }
     }
 
@@ -588,11 +725,32 @@ impl Draft {
         if !matches!(self.auth_mode.as_str(), "simple" | "eds") {
             return Err("auth_mode must be simple | eds".into());
         }
+        if self.portal_region.is_empty()
+            || self.portal_region.len() > 48
+            || !self
+                .portal_region
+                .chars()
+                .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_' || c == '-')
+        {
+            return Err("portal_region 必须是合法的门户档案 id（小写字母/数字/_/-）".into());
+        }
+        let effective_auth_kind = if self.auth_kind.trim().is_empty() {
+            // Legacy direct callers that have not gone through the async
+            // profile resolver: keep the historical `hn` -> JSON mapping.
+            if self.portal_region == "hn" {
+                super::portal_profiles::AUTH_KIND_JSON_INVENTORY
+            } else {
+                super::portal_profiles::AUTH_KIND_EDS_OAUTH_DES3
+            }
+        } else {
+            self.auth_kind.trim()
+        };
         if !matches!(
-            self.portal_region.as_str(),
-            super::hunan_portal::PORTAL_REGION_GD | super::hunan_portal::PORTAL_REGION_HN
+            effective_auth_kind,
+            super::portal_profiles::AUTH_KIND_EDS_OAUTH_DES3
+                | super::portal_profiles::AUTH_KIND_JSON_INVENTORY
         ) {
-            return Err("portal_region must be gd | hn".into());
+            return Err(format!("不支持的鉴权类型：{}", effective_auth_kind));
         }
         if self.role == "supplement" && self.auth_mode != "simple" {
             return Err("supplement interface requires auth_mode = simple and an M3U URL".into());
@@ -602,7 +760,7 @@ impl Draft {
             // account; the Hunan ZTE/Mango profile uses private-network JSON
             // endpoints without an account handshake, so those credentials are
             // optional there (kept on the row for a region switch back).
-            if self.portal_region == super::hunan_portal::PORTAL_REGION_GD {
+            if effective_auth_kind == super::portal_profiles::AUTH_KIND_EDS_OAUTH_DES3 {
                 if self.account.trim().is_empty() {
                     return Err("IPTV 账号必填（运营商鉴权模式）".into());
                 }
@@ -727,8 +885,12 @@ async fn get_interface(db: &sqlx::SqlitePool, id: i64) -> Result<IptvInterface, 
 /// Resolved official interface used by the linked operator EPG provider.
 pub(crate) struct OperatorPortalConfig {
     pub name: String,
-    /// `gd` (Guangdong EDS/OAuth) or `hn` (Hunan ZTE/Mango JSON portal).
+    /// Resolved portal profile id (legacy `gd` / `hn` or a console profile).
     pub portal_region: String,
+    /// Generic auth primitive selected by the profile.
+    pub auth_kind: String,
+    /// Profile endpoint/parameter config (JSON object).
+    pub profile_config: Value,
     pub auth: super::auth::EdsAuthConfig,
     pub encoding: String,
 }
@@ -752,10 +914,13 @@ pub(crate) async fn operator_auth_config(
             interface_id, model.auth_mode
         ));
     }
-    let draft = Draft::from_model(&model);
+    let mut draft = Draft::from_model(&model);
+    resolve_draft_portal(db, &mut draft).await?;
     Ok(OperatorPortalConfig {
         name: model.name.clone(),
         portal_region: draft.portal_region.clone(),
+        auth_kind: draft.auth_kind.clone(),
+        profile_config: draft.profile_config.clone(),
         auth: draft.auth_config(),
         encoding: model.encoding.clone(),
     })
@@ -795,12 +960,12 @@ async fn insert_interface(db: &sqlx::SqlitePool, d: &Draft) -> Result<i64, Strin
         "INSERT INTO iptv_interfaces
            (name, url, headers, encoding, timeout_secs, interval_min, enabled,
             import_domain, tvg_id_field, group_rule, group_title, logo_template,
-            catchup_template, fcc_server, region, service_region, portal_region, role, label_template, fps_hd, fps_sd,
+            catchup_template, fcc_server, region, service_region, portal_region, province_code, city_code, operator, line_id, role, label_template, fps_hd, fps_sd,
             replace_sources, auth_mode, account, password, stb_mac,
             eds_url, bind_interface, dns_server, seek_name, seek_end_name, seek_offset,
             default_timezone, created_at_ms, updated_at_ms,
             last_fetch_error, last_fetch_summary, last_fetch_channels)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '', '', 0)",
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '', '', 0)",
     )
     .bind(d.name.trim())
     .bind(d.url.trim())
@@ -819,6 +984,10 @@ async fn insert_interface(db: &sqlx::SqlitePool, d: &Draft) -> Result<i64, Strin
     .bind(&region)
     .bind(&service_region)
     .bind(&d.portal_region)
+    .bind(d.province_code.trim().to_ascii_uppercase())
+    .bind(d.city_code.trim().to_ascii_uppercase())
+    .bind(d.operator.trim().to_ascii_lowercase())
+    .bind(d.line_id)
     .bind(&d.role)
     .bind(&d.label_template)
     .bind(d.fps_hd)
@@ -850,7 +1019,7 @@ async fn update_interface(db: &sqlx::SqlitePool, id: i64, d: &Draft) -> Result<(
         "UPDATE iptv_interfaces SET
            name = ?, url = ?, headers = ?, encoding = ?, timeout_secs = ?,
            interval_min = ?, import_domain = ?, tvg_id_field = ?, group_rule = ?,
-           group_title = ?, logo_template = ?, catchup_template = ?, fcc_server = ?, region = ?, service_region = ?, portal_region = ?, role = ?,
+           group_title = ?, logo_template = ?, catchup_template = ?, fcc_server = ?, region = ?, service_region = ?, portal_region = ?, province_code = ?, city_code = ?, operator = ?, line_id = ?, role = ?,
            label_template = ?, fps_hd = ?, fps_sd = ?, replace_sources = ?,
            auth_mode = ?, account = ?, password = ?, stb_mac = ?, eds_url = ?,
            bind_interface = ?, dns_server = ?, seek_name = ?, seek_end_name = ?,
@@ -873,6 +1042,10 @@ async fn update_interface(db: &sqlx::SqlitePool, id: i64, d: &Draft) -> Result<(
     .bind(&region)
     .bind(&service_region)
     .bind(&d.portal_region)
+    .bind(d.province_code.trim().to_ascii_uppercase())
+    .bind(d.city_code.trim().to_ascii_uppercase())
+    .bind(d.operator.trim().to_ascii_lowercase())
+    .bind(d.line_id)
     .bind(&d.role)
     .bind(&d.label_template)
     .bind(d.fps_hd)
@@ -1663,10 +1836,34 @@ fn render_quality_tag(draft: &Draft, unicast: bool, quality: Quality) -> String 
     } else {
         draft.fps_hd
     };
-    tpl.replace("{mode}", if unicast { "单播" } else { "组播" })
+    let operator_label = match draft.operator.trim().to_ascii_lowercase().as_str() {
+        "telecom" => "电信",
+        "unicast" => "联通",
+        "mobile" => "移动",
+        "cable" => "广电",
+        "other" => "其他",
+        _ => "",
+    };
+    let rendered = tpl
+        .replace("{operator}", operator_label)
+        .replace("{mode}", if unicast { "单播" } else { "组播" })
         .replace("{quality}", quality_label(quality))
         .replace("{qname}", quality_zh(quality))
-        .replace("{fps}", &fps.to_string())
+        .replace("{fps}", &fps.to_string());
+    // Empty placeholders (e.g. no operator on legacy/manual sources) must not
+    // leave dangling separators such as "-组播-HD" or "组播--HD".
+    let cleaned = rendered
+        .split('-')
+        .filter(|seg| !seg.trim().is_empty())
+        .collect::<Vec<_>>()
+        .join("-");
+    if cleaned.is_empty() {
+        DEFAULT_LABEL_TEMPLATE
+            .replace("{mode}", if unicast { "单播" } else { "组播" })
+            .replace("{quality}", quality_label(quality))
+    } else {
+        cleaned
+    }
 }
 
 /// Normalise one portal URL for the engine export path:
@@ -2730,6 +2927,10 @@ fn build_playlist(
             "quality": quality_label(quality),
             "sources": row_sources,
             "source_tags": row_tags,
+            "operator": draft.operator,
+            "profile_id": draft.portal_region,
+            "province_code": draft.province_code,
+            "city_code": draft.city_code,
             "catchup_days": catchup_days,
             "catchup_source": catchup_source,
             "catchup_supported": decl_supported,
@@ -2986,23 +3187,25 @@ async fn capture(state: &Arc<AppState>, draft: &Draft) -> Result<CaptureResult, 
     // - `hn`: Hunan Telecom Changde ZTE/Mango private-network JSON inventory;
     // - `gd` (and legacy/simple): Guangdong Huawei CTC portal page / EDS/OAuth.
     let (channels, body, codec, final_url, portal_fcc) = if draft.auth_mode == "eds"
-        && draft.portal_region == super::hunan_portal::PORTAL_REGION_HN
+        && draft.auth_kind == super::portal_profiles::AUTH_KIND_JSON_INVENTORY
     {
-        let page = super::hunan_portal::fetch_channels(&draft.auth_config()).await?;
+        let portal_cfg = super::hunan_portal::HunanPortalConfig::from_value(&draft.profile_config);
+        let page =
+            super::hunan_portal::fetch_channels_with(&draft.auth_config(), &portal_cfg).await?;
         let attrs: Vec<ChannelAttrs> = page
             .channels
             .iter()
-            .map(super::hunan_portal::to_portal_attrs)
+            .map(|ch| super::hunan_portal::to_portal_attrs_with(ch, &portal_cfg))
             .collect();
         if attrs.is_empty() {
-            return Err("湖南电信频道清单为空（未解析到任何频道）".into());
+            return Err("运营商 JSON 频道清单为空（未解析到任何频道）".into());
         }
         let fcc = super::hunan_portal::detect_fcc(&attrs);
         (
             attrs,
             String::new(),
             "utf-8".to_string(),
-            super::hunan_portal::HN_CHANNELS_URL.to_string(),
+            portal_cfg.channels_url(),
             fcc,
         )
     } else {
@@ -3301,6 +3504,12 @@ pub async fn create(
     if let Err(e) = inherit_url_only_supplement_region(&state.db, &mut draft).await {
         return ApiResponse::<Value>::error(e).into_response();
     }
+    if draft.role != "supplement" {
+        if let Err(e) = resolve_draft_portal(&state.db, &mut draft).await {
+            return ApiResponse::<Value>::error_with_status(StatusCode::BAD_REQUEST, e)
+                .into_response();
+        }
+    }
     if let Err(e) = draft.validate() {
         return ApiResponse::<Value>::error_with_status(StatusCode::BAD_REQUEST, e).into_response();
     }
@@ -3385,6 +3594,18 @@ pub async fn update(
     if let Some(v) = input.portal_region.as_ref() {
         merged.portal_region = normalize_portal_region(v);
     }
+    if let Some(v) = input.province_code.as_ref() {
+        merged.province_code = v.trim().to_ascii_uppercase();
+    }
+    if let Some(v) = input.city_code.as_ref() {
+        merged.city_code = v.trim().to_ascii_uppercase();
+    }
+    if let Some(v) = input.operator.as_ref() {
+        merged.operator = v.trim().to_ascii_lowercase();
+    }
+    if let Some(v) = input.line_id {
+        merged.line_id = v;
+    }
     if let Some(v) = input.role.as_ref() {
         merged.role = v.trim().to_ascii_lowercase();
     }
@@ -3454,6 +3675,12 @@ pub async fn update(
     // export selection are evaluated.
     if let Err(e) = inherit_url_only_supplement_region(&state.db, &mut merged).await {
         return ApiResponse::<Value>::error(e).into_response();
+    }
+    if merged.role != "supplement" {
+        if let Err(e) = resolve_draft_portal(&state.db, &mut merged).await {
+            return ApiResponse::<Value>::error_with_status(StatusCode::BAD_REQUEST, e)
+                .into_response();
+        }
     }
     if let Err(e) = merged.validate() {
         return ApiResponse::<Value>::error_with_status(StatusCode::BAD_REQUEST, e).into_response();
@@ -3558,6 +3785,18 @@ async fn draft_for_preview(db: &sqlx::SqlitePool, input: &InterfaceInput) -> Res
         if input.portal_region.is_none() {
             draft.portal_region = saved.portal_region.clone();
         }
+        if input.province_code.is_none() {
+            draft.province_code = saved.province_code.clone();
+        }
+        if input.city_code.is_none() {
+            draft.city_code = saved.city_code.clone();
+        }
+        if input.operator.is_none() {
+            draft.operator = saved.operator.clone();
+        }
+        if input.line_id.is_none() {
+            draft.line_id = saved.line_id;
+        }
         for (field, stored) in [
             (&mut draft.url, saved.url),
             (&mut draft.account, saved.account),
@@ -3584,6 +3823,12 @@ pub async fn preview_draft(
     };
     if let Err(e) = inherit_url_only_supplement_region(&state.db, &mut draft).await {
         return ApiResponse::<Value>::error(e).into_response();
+    }
+    if draft.role != "supplement" {
+        if let Err(e) = resolve_draft_portal(&state.db, &mut draft).await {
+            return ApiResponse::<Value>::error_with_status(StatusCode::BAD_REQUEST, e)
+                .into_response();
+        }
     }
     match capture(&state, &draft).await {
         Ok(cap) => ApiResponse::success(json!({
@@ -3612,7 +3857,7 @@ pub async fn auth_test(
     State(state): State<Arc<AppState>>,
     Json(input): Json<InterfaceInput>,
 ) -> impl IntoResponse {
-    let draft = match draft_for_preview(&state.db, &input).await {
+    let mut draft = match draft_for_preview(&state.db, &input).await {
         Ok(d) => d,
         Err(e) => return ApiResponse::<Value>::error(e).into_response(),
     };
@@ -3623,15 +3868,22 @@ pub async fn auth_test(
         )
         .into_response();
     }
-    if draft.portal_region == super::hunan_portal::PORTAL_REGION_HN {
-        // Hunan's ZTE/Mango profile needs no account handshake: probe the
+    if draft.role != "supplement" {
+        if let Err(e) = resolve_draft_portal(&state.db, &mut draft).await {
+            return ApiResponse::<Value>::error_with_status(StatusCode::BAD_REQUEST, e)
+                .into_response();
+        }
+    }
+    if draft.auth_kind == super::portal_profiles::AUTH_KIND_JSON_INVENTORY {
+        // Generic JSON inventory adapter: no account handshake; probe the
         // official channel inventory, one EPG pull and one official logo.
         if let Err(e) = draft.validate() {
             return ApiResponse::<Value>::error_with_status(StatusCode::BAD_REQUEST, e)
                 .into_response();
         }
+        let portal_cfg = super::hunan_portal::HunanPortalConfig::from_value(&draft.profile_config);
         let started = std::time::Instant::now();
-        return match super::hunan_portal::probe(&draft.auth_config()).await {
+        return match super::hunan_portal::probe_with(&draft.auth_config(), &portal_cfg).await {
             Ok(p) => {
                 let sample: Vec<Value> = p
                     .sample
@@ -3643,8 +3895,8 @@ pub async fn auth_test(
                 ApiResponse::success(json!({
                     "ok": true,
                     "elapsed_ms": started.elapsed().as_millis() as u64,
-                    "base_url": super::hunan_portal::HN_EPG_BASE,
-                    "final_url": super::hunan_portal::HN_CHANNELS_URL,
+                    "base_url": portal_cfg.base_url,
+                    "final_url": portal_cfg.channels_url(),
                     "codec": "utf-8",
                     "bytes": p.bytes,
                     "channels": p.channels,
@@ -3657,7 +3909,7 @@ pub async fn auth_test(
                 .into_response()
             }
             Err(e) => {
-                tracing::warn!("iptv interface auth-test failed (hn): {}", e);
+                tracing::warn!("iptv interface auth-test failed (json inventory): {}", e);
                 ApiResponse::<Value>::error_with_status(StatusCode::BAD_REQUEST, e).into_response()
             }
         };
@@ -3771,7 +4023,15 @@ pub async fn fetch_one(
         Some("0") | Some("false") => false,
         _ => model.replace_sources,
     };
-    let draft = Draft::from_model(&model);
+    let mut draft = Draft::from_model(&model);
+    if draft.role != "supplement" {
+        if let Err(e) = resolve_draft_portal(&state.db, &mut draft).await {
+            let _ = update_fetch_result(&state.db, id, false, false, &e, "", 0).await;
+            return ApiResponse::<Value>::error_with_status(StatusCode::BAD_REQUEST, e)
+                .into_response();
+        }
+        let _ = persist_resolved_location(&state.db, id, &draft).await;
+    }
     // A supplementary snapshot is always replaced as a unit on apply; the
     // debugging `replace=0` override belongs to generated official playlists.
     let replace = replace || draft.role == "supplement";
@@ -3930,7 +4190,15 @@ async fn run_due(state: &Arc<AppState>) -> Result<(), String> {
             );
             continue;
         };
-        let draft = Draft::from_model(&item);
+        let mut draft = Draft::from_model(&item);
+        if draft.role != "supplement" {
+            if let Err(e) = resolve_draft_portal(&state.db, &mut draft).await {
+                tracing::warn!("iptv interface {} portal profile unavailable: {}", item.id, e);
+                let _ = update_fetch_result(&state.db, item.id, false, false, &e, "", 0).await;
+                continue;
+            }
+            let _ = persist_resolved_location(&state.db, item.id, &draft).await;
+        }
         tracing::info!("iptv interface {} ({}) auto-refresh", item.id, item.name);
         let cap = match capture(&state, &draft).await {
             Ok(c) => c,
@@ -4187,6 +4455,12 @@ mod tests {
             region: String::new(),
             service_region: String::new(),
             portal_region: "gd".into(),
+            province_code: String::new(),
+            city_code: String::new(),
+            operator: String::new(),
+            line_id: 0,
+            auth_kind: "eds_oauth_des3".into(),
+            profile_config: json!({}),
             role: "official".into(),
             auth_mode: "simple".into(),
             account: String::new(),
@@ -5693,4 +5967,17 @@ rtp://239.1.1.2:9000\n";
         hn.portal_region = "xx".into();
         assert!(hn.validate().is_err());
     }
+    #[test]
+    fn quality_tag_supports_operator_placeholder_and_omits_empty_segment() {
+        let mut d = draft();
+        d.operator = "telecom".into();
+        d.label_template = "{operator}-{mode}-{quality}".into();
+        assert_eq!(
+            render_quality_tag(&d, false, Quality::Hd),
+            "电信-组播-HD"
+        );
+        d.operator = String::new();
+        assert_eq!(render_quality_tag(&d, true, Quality::Sd), "单播-SD");
+    }
+
 }

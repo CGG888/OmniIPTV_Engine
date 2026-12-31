@@ -334,7 +334,7 @@ async fn fetch_inner(
         .filter(|v| *v > 0)
         .ok_or_else(|| format!("operator provider url is not interface:<id>: {}", p.url))?;
     let portal = super::iptv_interface::operator_auth_config(&state.db, interface_id).await?;
-    if portal.portal_region == super::hunan_portal::PORTAL_REGION_HN {
+    if portal.auth_kind == super::portal_profiles::AUTH_KIND_JSON_INVENTORY {
         return fetch_hunan(state, p, &portal).await;
     }
     let interface_name = portal.name.as_str();
@@ -510,7 +510,8 @@ async fn fetch_hunan(
     p: &EpgProvider,
     portal: &super::iptv_interface::OperatorPortalConfig,
 ) -> Result<(usize, usize, usize), String> {
-    let page = super::hunan_portal::fetch_channels(&portal.auth).await?;
+    let portal_cfg = super::hunan_portal::HunanPortalConfig::from_value(&portal.profile_config);
+    let page = super::hunan_portal::fetch_channels_with(&portal.auth, &portal_cfg).await?;
     let rows: Vec<(i64, String, Option<String>)> =
         sqlx::query_as("SELECT number, name, epg_channel_id FROM logical_channels ORDER BY number")
             .fetch_all(&state.db)
@@ -536,13 +537,21 @@ async fn fetch_hunan(
     // The Hunan API accepts beforeDay up to 14 (20+ returns an error page);
     // the EPG runtime past window is 7 by default, so clamp into that range.
     const HN_AFTER_DAY: u32 = 7;
+    let max_day = portal_cfg.playbill_max_day.max(7);
+    let max_span = portal_cfg.playbill_max_span.max(max_day.saturating_add(HN_AFTER_DAY));
     let before_day = state
         .epg_runtime_cfg()
         .past_days
-        .clamp(7, 14)
-        .min(super::hunan_portal::HN_PLAYBILL_MAX_SPAN - HN_AFTER_DAY);
-    let (programs, read, errors) =
-        super::hunan_portal::fetch_playbills(&portal.auth, &tasks, before_day, HN_AFTER_DAY).await;
+        .clamp(7, max_day)
+        .min(max_span.saturating_sub(HN_AFTER_DAY));
+    let (programs, read, errors) = super::hunan_portal::fetch_playbills_with(
+        &portal.auth,
+        &tasks,
+        before_day,
+        HN_AFTER_DAY,
+        &portal_cfg,
+    )
+    .await;
     if programs.is_empty() {
         let hint = errors.first().cloned().unwrap_or_default();
         return Err(format!(

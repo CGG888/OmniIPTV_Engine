@@ -2229,7 +2229,13 @@ async fn rtsp_proxy_inner(
     }
     let rtsp_started = std::time::Instant::now();
 
-    let rtsp_iface = state.settings.network.unicast_interface.clone();
+    let line_iface = match source_target {
+        Some((cid, idx)) => {
+            crate::portal_profiles::egress_for_channel_source(&state.db, cid as i64, idx as usize).await
+        }
+        None => None,
+    };
+    let rtsp_iface = line_iface.or_else(|| state.settings.network.unicast_interface.clone());
     let upstream_ua = state.settings.network.upstream_user_agent.clone();
 
     // Follow the operator's DESCRIBE redirects: the address the playlist hands
@@ -3165,9 +3171,15 @@ async fn http_proxy_inner(
         state.settings.network.upstream_referer.as_deref(),
     );
 
-    // `[network] unicast_interface` pins the egress NIC; without it the kernel
-    // routes the request by table (wrong on a multi-homed IPTV gateway).
-    let http_iface = state.settings.network.unicast_interface.clone();
+    // Line binding (province/city/operator -> IPTV port) wins over the global
+    // `[network] unicast_interface`; the global value remains the fallback.
+    let line_iface = match target {
+        Some((cid, idx)) => {
+            crate::portal_profiles::egress_for_channel_source(&state.db, cid as i64, idx as usize).await
+        }
+        None => None,
+    };
+    let http_iface = line_iface.or_else(|| state.settings.network.unicast_interface.clone());
     let egress = http_iface.as_deref().unwrap_or("default route");
     if http_iface.is_some() {
         tracing::info!("HTTP proxy egress interface: {}", egress);

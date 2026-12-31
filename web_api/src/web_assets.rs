@@ -44,6 +44,8 @@ pub const CONSOLE_JS: &str = concat!(
     include_str!("../ui/console/10_interfaces.js"),
     // IPTV interface capture (settings sub-tab) - same top-level scope, after 10.
     include_str!("../ui/console/11_iptv.js"),
+    // Multi-operator data model management (settings sub-tab), after 11.
+    include_str!("../ui/console/12_portal.js"),
 );
 
 /// Serve one embedded asset (or the assembled console script), or 404 when the

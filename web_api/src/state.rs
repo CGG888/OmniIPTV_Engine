@@ -271,6 +271,11 @@ impl AppState {
         config_path: String,
         playback_lookup: PlaybackLookup,
     ) -> Self {
+        // Seed the data-driven portal profile / region catalog once. Existing
+        // rows (including console edits) are preserved by INSERT OR IGNORE.
+        if let Err(e) = crate::portal_profiles::seed_builtins(&db).await {
+            tracing::warn!("portal profile seed failed: {}", e);
+        }
         // Wire [failover] / [epg] / [timeshift] from the loaded settings instead
         // of each subsystem's Default. The EPG/logos values come from the
         // runtime overlay first: a saved `epg_cfg` row overrides [epg]/[epg.logo]

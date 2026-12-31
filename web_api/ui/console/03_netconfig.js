@@ -38,7 +38,9 @@
   // is listening.
   function restartEngine(message) {
     var el = $("netResult");
+    var sel = $("serverResult");
     if (el) { el.className = "result ok"; el.textContent = message || "正在重启引擎…控制台会在几秒内自动重连。"; }
+    if (sel) { sel.className = "result ok"; sel.textContent = message || "正在重启引擎…控制台会在几秒内自动重连。"; }
     fetch("/api/admin/restart", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
@@ -221,6 +223,11 @@
 
   function saveNetFields() {
     var el = $("netResult");
+    var sel = $("serverResult");
+    function mirror(cls, text) {
+      if (el) { el.className = cls; el.textContent = text; }
+      if (sel) { sel.className = cls; sel.textContent = text; }
+    }
     var fields = { server: {}, network: {} };
     function num(id, dst, key) {
       var v = $(id).value.trim();
@@ -336,7 +343,7 @@
             : "没有字段变化。");
           loadNetFields(el.textContent);
         })
-        .catch(function (e) { el.className = "result err"; el.textContent = "保存失败：" + e.message; });
+        .catch(function (e) { mirror("result err", "保存失败：" + e.message); });
     }
     if (!turningOn) { doSave(); return; }
     var msg = "开启管理鉴权后，写操作与配置 / 日志 / 诊断 / WS 都需要 admin_token。" +

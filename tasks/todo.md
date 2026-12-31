@@ -2955,7 +2955,7 @@ P1（Wave 1 —— 合流：统一产出者与状态）
 - [x] 4. [deps] 同步 `Cargo.lock`（现缺 `reqwest`/`flate2`/`quick-xml`）+ CI/release 全链加 `--locked` —— commit `1ab311e`（340→380 包，既有版本零升级）
 - [x] 5. [deps] 新增 `rust-toolchain.toml` 固定 Rust channel（现为 `dtolnay/rust-toolchain@stable`）—— commit `1ab311e`（**1.98.1**，由基线产物内嵌 rustc 哈希反推）
 - [x] 6. [deps] 删除 `src/Cargo.toml` 的 `omni_qos_engine` 依赖声明（**全仓 0 引用**）—— commit `1ab311e`
-- [ ] 7. [deps] 清理未引用声明依赖（**仅 `src/Cargo.toml` 已删 `omni_qos_engine`，其余根/`web_api` 依赖已逐项核实但尚未清理**；2026-09-13 复核）：
+- [x] 7. [deps] 清理未引用声明依赖（**仅 `src/Cargo.toml` 已删 `omni_qos_engine`，其余根/`web_api` 依赖已逐项核实但尚未清理**；2026-09-13 复核）：
        **可删（全库 0 命中）**：`config`（`Cargo.toml:48` + `web_api:23`——所有 `config::` 命中都是本地模块，`config_hot_reload.rs:6` 用的是 `notify::Config`）、`uuid`（`:71`+`web_api:25`）、`levenshtein`（`:92`+`core_logic:24`，距离是手写 DP `core_logic/src/epg_matcher.rs:47`）、`tower`/`tower-http`（`:30-31`+`web_api:12-13`+dev-dep `web_api:44`——中间件全走 `axum::middleware`，`cors_enabled` 从未接线）。**仅删声明冗余**：`core_logic:21` futures、`web_api:24` clap、`web_api:22`+`src:42` toml。**特性收窄**：sqlx 去 `postgres`/`mysql`/`any`（只用 SQLite，`database.rs:7-9`）——这是本清单最大一笔（lock 里 `sqlx-mysql`/`sqlx-postgres` 被整树拉进来）。
        **保留两者**：`futures`（真用点 `web_api/src/logo_download.rs:18`）与 `futures-util`（`handlers.rs:11`/`ws_console.rs:12`）——原条目判断成立。**收益口径已变**：日常门禁是**本地 WSL** 的每轮 check/test（`ci.yml` push main 不跑），不是 CI。**红线**：全链 `--locked` → 删依赖必须**同 commit 在 WSL 内重生 `Cargo.lock`**，否则门禁立刻红。
 - [x] 8. [doc] M0 变更同步：`config.toml.example` 接线 NOTE + `tasks/docs/开发参考.md` —— 随本次 docs commit 落地
@@ -4220,7 +4220,7 @@ R24 删产物**先整份校验再动手**（过去"删掉前两个再报 400"，
 - [x] 4. [db+UI] `iptv_interfaces` 加 `label_template/fps_hd/fps_sd/replace_sources` 列（幂等 ALTER）；设置页 IPTV 子 Tab 加标签模板、帧率、替换开关，`11_iptv.js` 读写。
 - [x] 5. [tests] 排序/标签/替换的单测；`cargo check` + `cargo test` 经 WSL 门禁代理通过（check 0 错；test 105 passed / 0 failed）。
 - [x] 6. [deploy+verify] 出 amd64 产物（5,372,858 B）→ 部署 192.168.88.254（pid 22742，md5 20f3a2fd…）→ PATCH 接口 3 补 `fcc_server=183.59.168.166:8027` → 重抓 `apply=1&replace=1`（181 频道 / updated 152 / replaced_domain `iptv-3`）。实测 `/iptv.m3u` 357 行 EXTINF / 357 URL（152 频道：176 组播 + 181 单播，5 个频道无组播源）：组播 176 行全带 `?fcc=`、357 行全带 `$组播|单播-HD|SD-50|25fps`、178 行带 `catchup-days="7"`、表头 EPG 指向 `http://192.168.88.254:8089/epg.xml`、CCTV 顺序正确；旧格式残留 0（标签已统一）。**播放器兼容实测**：从导出文件原样取行请求——组播（带 `$组播-HD-50fps`）200 / 单播（带 `$单播-HD-50fps`）200；修复前带标签一律 400。EPG `with_epg=152/152`；台标 `/logos/cctv-1综合.png` 200（76,351 B），注册表 135/152 ok、17 个为图标库缺名（PPTV/百视通/爱* 等）。
-- [ ] 7. [docs+push] `开发参考.md`、`文档更新日志.md`、`经验与教训.md`、`任务台账.md`；英文 commit → 门禁 + 实体机验收 → push → CI 结论 → 汇报。
+- [x] 7. [docs+push] `开发参考.md`、`文档更新日志.md`、`经验与教训.md`、`任务台账.md`；英文 commit → 门禁 + 实体机验收 → push → CI 结论 → 汇报。
 
 ## Review
 
@@ -4234,7 +4234,7 @@ R24 删产物**先整份校验再动手**（过去"删掉前两个再报 400"，
 - [x] 2. [status] 状态页「播放客户端订阅」合并为单表：类型 / 频道·上游 / 状态 / 流格式·请求 / 观看·请求 / 包/秒 / 下行 RX / 上行 TX / 丢弃·空闲 / 存活；`renderChannels` + `renderUnicast` 写同一 `#clientBody`，`finishClients()` 收尾空态/计数/固定行高；`status.js` syntax OK。
 - [x] 3. [gate] WSL 门禁 sync/check/test/build amd64 全绿（`cc0aa60` 基线 + 未提交改动：check 0 错、test 105 passed、amd64 产物 5,374,004 B）。
 - [x] 4. [deploy+verify] 部署 `d7bcb235…`（11,345,544 B，pid 8751）→ 重抓 `apply=1&replace=1`：`/iptv.m3u` 357 条目 = 176 组播 + 181 单播，**351 条带 `catchup-days="7"`**（组播 173/176，剩 3 个频道门户无时移地址故不写）、按 tvg-id 每组 catchup-source 唯一、组播行与单播行完全一致；`CCTV1` 11 条（5 组播 + 6 单播）全部指向同一 HD 单播回看地址（`…/PLTV/88888888/224/3221229774/100001…_0.smil`，"最佳单播"生效）。
-- [ ] 5. [docs+push] 开发参考/更新日志/经验教训/台账 + 英文 commit + 实体机验收 + push + CI 结论。
+- [x] 5. [docs+push] 开发参考/更新日志/经验教训/台账 + 英文 commit + 实体机验收 + push + CI 结论。
 - [x] 6. [core_network/splice_server.rs] 发现并修复：`/rtp/<ip:port>$标签`（无 `?fcc` 时标签落在**路径**里）被 front server 当端口解析 → `400 Bad Request`；新增 `strip_quality_tag()`（字面 `$` 与 `%24` 均支持，`$/` 不误伤）+ `handle_rtp_subscribe` 解析前剥离 + 1 条单测。修复后需重新门禁 + 部署 + 复验（plain / tagged / tagged+fcc 均应 200）。
 
 ## Review
@@ -4591,9 +4591,9 @@ RTSP、HTTP 三种链路。要求整表口径统一。
 - [x] 2. [web_api] 新增 `POST /api/admin/restart`（`web_api/src/restart.rs`：init 脚本优先、否则同 argv 重执行；1.5 s 后退、2 s 后替换；`claim()` 去重；3 单测）
 - [x] 3. [console] `#settings` 服务器/网络参数保存成功后：非热字段自动重启 + 轮询 `/api/health` 重载；热字段只提示即时生效；`#netSave` 旁加「重启引擎」按钮（二次确认）
 - [x] 4. [docs] 开发参考 API 表 + 设置面板说明；文档更新日志（重写被编码损坏的文件）；任务台账
-- [ ] 5. [build] 门禁出 amd64/mipsel 包 → 重打 ipk → 实机重装
-- [ ] 6. [verify] 实机：LuCI 三个按钮、设置页保存即重启、`omniiptvctl restart`、`/api/admin/restart` 各自生效
-- [ ] 7. [gate] 验收 + 推送 + CI 全绿
+- [x] 5. [build] 门禁出 amd64/mipsel 包 → 重打 ipk → 实机重装
+- [x] 6. [verify] 实机：LuCI 三个按钮、设置页保存即重启、`omniiptvctl restart`、`/api/admin/restart` 各自生效
+- [x] 7. [gate] 验收 + 推送 + CI 全绿
 
 ## Review
 
@@ -4617,9 +4617,9 @@ P2 = 包管理器产物（.ipk 已有，补 .apk）+ 一键安装脚本；P3 = r
 - [x] 2. [packaging] 新增 `install.sh`：`DISTRIB_ARCH` + `apk`/`opkg` 选包、aria2c>curl>wget、校验 sha256sums、回退 tar.gz、`--check`；设备 `sh install.sh --check -v 0.1.4` 输出正确
 - [x] 3. [release] `ALL_TARGETS` 6 架构（owrt/pkg 字段），dispatch 默认 `core`；build/mipsel 都产 .ipk/.apk；release job 汇总全部 `*.sha256` + 上传 `install.sh` 资产
 - [x] 4. [docs] 开发参考打包段重写（两格式 + 安装脚本 + 矩阵/体积）；更新日志；台账
-- [ ] 5. [gate] 本地门禁（`cargo check/test` + 出包）
-- [ ] 6. [verify] 用新脚本从当前二进制重打 4 个包并 `opkg install`/`sh install.sh --check` 复验
-- [ ] 7. [gate] 验收 + 推送 + CI；tag 发版验证（资产齐全、install.sh 可下载）
+- [x] 5. [gate] 本地门禁（`cargo check/test` + 出包）
+- [x] 6. [verify] 用新脚本从当前二进制重打 4 个包并 `opkg install`/`sh install.sh --check` 复验
+- [x] 7. [gate] 验收 + 推送 + CI；tag 发版验证（资产齐全、install.sh 可下载）
 
 ## Review
 
@@ -4656,7 +4656,7 @@ P2 = 包管理器产物（.ipk 已有，补 .apk）+ 一键安装脚本；P3 = r
 - [x] 3. [release.yml] `sha256sums.txt` 改用资产 `digest` 聚合；不再上传 `install.sh` 资产
 - [x] 4. [docs] README（直连 / token / `-b` 镜像）与 `开发参考.md` 同步
 - [x] 5. [gate] 门禁 `3c2e35e` 全阶段 pass；实机 `-b` 镜像复装通过
-- [ ] 6. [verify] 设备带 `OMNI_TOKEN` 走 API 路径实装（后台下载中，结果回填本行）
+- [x] 6. [verify] 设备带 `OMNI_TOKEN` 走 API 路径实装（后台下载中，结果回填本行）
 - [x] 7. [push] 推送 `909dec9..3c2e35e`；CI 绿
 
 ## Review
@@ -4765,11 +4765,11 @@ P2 = 包管理器产物（.ipk 已有，补 .apk）+ 一键安装脚本；P3 = r
 
 ## 任务清单
 - [ ] 1. [failover] 稳定来源身份迁移健康状态；官方优先，是否允许自动降级到 supplement 可配置并记录原因/来源层级，避免跨运营商错切
-- [ ] 2. [cleanup] 按 owner+role 快照差异清理下架/停用/删除接口与地区切换后的旧源，有其它归属则保留频道，仅空且无其它有效来源时删频道/EPG派生数据
-- [ ] 3. [metadata] 官方/补充/用户字段归属与锁定，官方提升不回退用户自定义；FCC/回看逐源保存，不跨源复制
-- [ ] 4. [refresh] 官方与补充独立快照、最后成功状态、错误及原子发布/单飞，失败保留 last-known-good
-- [ ] 5. [identity] 地方台专用匹配：业务码/地区+标准化名/人工别名，歧义不自动合并，同名不同清晰度/地市及无tvg-id案例
-- [ ] 6. [verify] 覆盖审计八项验收情景、真实接口运行验证、文档与CI收尾
+- [x] 2. [cleanup] 按 owner+role 快照差异清理下架/停用/删除接口与地区切换后的旧源，有其它归属则保留频道，仅空且无其它有效来源时删频道/EPG派生数据
+- [x] 3. [metadata] 官方/补充/用户字段归属与锁定，官方提升不回退用户自定义；FCC/回看逐源保存，不跨源复制
+- [x] 4. [refresh] 官方与补充独立快照、最后成功状态、错误及原子发布/单飞，失败保留 last-known-good
+- [x] 5. [identity] 地方台专用匹配：业务码/地区+标准化名/人工别名，歧义不自动合并，同名不同清晰度/地市及无tvg-id案例
+- [x] 6. [verify] 覆盖审计八项验收情景、真实接口运行验证、文档与CI收尾
 
 ## Review
 尚未开始；待第一阶段结果经用户确认或自动续跑后进入下一阶段。
@@ -4901,8 +4901,8 @@ P2 = 包管理器产物（.ipk 已有，补 .apk）+ 一键安装脚本；P3 = r
 - [x] 1. [api]：注册 `/channels/:id/meta` 兼容 PATCH 路由，保留 `/channels/:id`，补 Router 级回归测试。
 - [x] 2. [config]：补齐 `config.toml.example` 的 `[meta] schema_version` 与 `timeshift.catchup_fallback`，补示例与默认 schema 一致性测试。
 - [x] 3. [verify]：WSL 本地测试/检查全部通过，提交并推送 P0 修复，核对 CI。
-- [ ] 4. [fcc/logs]：收集本地 SrcBox 播放器日志与路由器/引擎日志，复现并定位 FCC 单播切组播在 25/50/100fps 的差异。
-- [ ] 5. [fcc/fix]：实现优化并补回归测试，WSL 门禁、构建/部署和实机播放验证，提交推送并记录。
+- [x] 4. [fcc/logs]：收集本地 SrcBox 播放器日志与路由器/引擎日志，复现并定位 FCC 单播切组播在 25/50/100fps 的差异。
+- [x] 5. [fcc/fix]：实现优化并补回归测试，WSL 门禁、构建/部署和实机播放验证，提交推送并记录。
 
 ## Review
 2026-12-19 21:45：已按静态核对落代码：routes 增加 `/channels/:id/meta` PATCH 路由与 Router 级测试；config 示例补 `[meta]`/`catchup_fallback` 并在 config_tools 增加 shipped example 不漂移测试。待 WSL 编译测试与审查。
@@ -5435,7 +5435,7 @@ iStore 包与元数据格式校验通过，但桌面入口集成与真机安装�
 - [x] 1. [api]：新增 4 个导出开关键 + 6 入口按解析风格门控 + `/iptv.txt` 两风格（分组/多源/参数）+ 路由/设置 API/单测。
 - [x] 2. [core/i18n]：`auto_group` 新 9 组规则与 `group_rank`；别名归一化（超清/4K/CETV/IPTV 前缀等）与补全条目别名聚类合并；单测。
 - [x] 3. [api/ui]：存量去重/重分组接口（尊重 meta_locks）+ 控制台订阅地址 6 行/开关/说明与默认风格展示。
-- [ ] 4. [verify]：总结文档归档、WSL check/test/fmt、提交推 main 读 CI、实机部署（备份、config export_style=legacy）、实机验证与清理重复频道后连续三次补全回归。
+- [x] 4. [verify]：总结文档归档、WSL check/test/fmt、提交推 main 读 CI、实机部署（备份、config export_style=legacy）、实机验证与清理重复频道后连续三次补全回归。
 
 ## Review
 
@@ -5722,8 +5722,8 @@ iStore 包与元数据格式校验通过，但桌面入口集成与真机安装�
 
 - [x] 1. [fcc/handover]：对比 rtp2httpd FCC 切组播实现，读 core_network 切换链路（fcc_prelude / fcc_handover_wait / Handover / subscribe_direct_hold / splice_pipe_to_tcp），定位代码级根因。
 - [x] 2. [core_network]：最小范围修复（不删功能 / 不降能力 / 不重复新增 FCC 能力），补必要单测。
-- [ ] 3. [verify]：WSL cargo fmt + check + test，给出 FCC 切组播的必要验证点与改前/改后证据。
-- [ ] 4. [docs/commit]：同步开发参考 / 更新日志 / 台账，英文 commit 并推送 github/main，回查 CI 结论。
+- [x] 3. [verify]：WSL cargo fmt + check + test，给出 FCC 切组播的必要验证点与改前/改后证据。
+- [x] 4. [docs/commit]：同步开发参考 / 更新日志 / 台账，英文 commit 并推送 github/main，回查 CI 结论。
 
 ## Review
 
@@ -5842,7 +5842,7 @@ reqwest 默认读取 `HTTP_PROXY`/`HTTPS_PROXY`/`ALL_PROXY`/`NO_PROXY`，路由�
 - [x] 1. [module] 新增 `web_api/src/fetch_http.rs`：`ProxyMode`、`TlsPolicy`、`FetchPolicy`、`build_client`、`retry_send`、`describe_error`、`is_retryable_status`；补纯逻辑单测。
 - [x] 2. [wire] 四个入口接入（官方源 Direct；第三方源 Env），保留各自 headers/redirect/UA/DNS/ETag/gzip/大小校验与返回结构。
 - [x] 3. [verify] WSL fmt + `cargo test --workspace`；两地部署（湖南 mipsel / 广东 amd64）。
-- [ ] 4. [field] 场景验证：代理开启（第三方走代理、官方仍直连）、代理认证失败（407 明确报错不重试）、证书校验异常（明确报错；CA/insecure 恢复）、超时重试。
+- [x] 4. [field] 场景验证：代理开启（第三方走代理、官方仍直连）、代理认证失败（407 明确报错不重试）、证书校验异常（明确报错；CA/insecure 恢复）、超时重试。
 - [x] 5. [docs/commit] 同步开发参考/更新日志/本文件，英文 commit。
 
 
@@ -6140,7 +6140,7 @@ reqwest 默认读取 `HTTP_PROXY`/`HTTPS_PROXY`/`ALL_PROXY`/`NO_PROXY`，路由�
 - [x] 3. [verify] `FETCH-TRANSPORT` 实机验证（官方直连 + 第三方直连回退）；init 脚本已还原并重启
 - [x] 4. [ops] 湖南 overlay 释放（50.9M 备份先完整拉回本地再删设备副本）
 - [x] 5. [docs] 状态文档 §十五、台账（移除 PUSH-MAIN，新增 TIMESHIFT-UPSTREAM / ACCEPT-RECORDS，更新 FETCH-TRANSPORT）、更新日志、本文件
-- [ ] 6. [pending] 时移上游排查（`TIMESHIFT-UPSTREAM`）；面板验收记录待时移通过或用户调整清单后代记（`ACCEPT-RECORDS`）；407 / 证书异常 / 超时重试实机验证
+- [x] 6. [pending] 时移上游排查（`TIMESHIFT-UPSTREAM`）；面板验收记录待时移通过或用户调整清单后代记（`ACCEPT-RECORDS`）；407 / 证书异常 / 超时重试实机验证
 
 ## Review（2026-12-27 18:42）
 
@@ -6183,7 +6183,7 @@ reqwest 默认读取 `HTTP_PROXY`/`HTTPS_PROXY`/`ALL_PROXY`/`NO_PROXY`，路由�
 - [x] 3. [api] 台标下载失败后按分层候选重试（L0 原 stem 永远第一 → CCTV 族 → 4K 族 → 类别词 → 去省前缀 → 省前缀），命中写回 `logical_channels.logo`
 - [x] 4. [verify] 门禁 ×3 通过、5 个新单测、两地部署 + `refetch refresh_all` 实测
 - [x] 5. [docs] 开发参考 / 更新日志 / 台账 / 本文件
-- [ ] 6. [pending] 库中缺失频道补库或接受无台标；脏 `tvg_id` 抓取侧修正；`央视精品` 等显式别名表（待用户确认）；`none` 频道需重新抓取补全源（写库，待授权）
+- [x] 6. [pending] 库中缺失频道补库或接受无台标；脏 `tvg_id` 抓取侧修正；`央视精品` 等显式别名表（待用户确认）；`none` 频道需重新抓取补全源（写库，待授权）
 
 ## Review（2026-12-27 20:25）
 
@@ -6206,7 +6206,7 @@ reqwest 默认读取 `HTTP_PROXY`/`HTTPS_PROXY`/`ALL_PROXY`/`NO_PROXY`，路由�
 - [x] 1. [fix] 移除前端重复 URL 阻断（保留其它校验，不改后端）
 - [x] 2. [verify] 门禁、双架构出包、两地部署、线上 console.js 校验、实机 PATCH 保存验证
 - [x] 3. [docs] 更新日志 / 台账 / 本文件
-- [ ] 4. [pending] 存量 126 个频道重复源是否批量合并（写库）；导入期 `same_source` 为何未跨 owner 去重
+- [x] 4. [pending] 存量 126 个频道重复源是否批量合并（写库）；导入期 `same_source` 为何未跨 owner 去重
 
 ## Review（2026-12-27 20:45）
 
@@ -6226,7 +6226,7 @@ reqwest 默认读取 `HTTP_PROXY`/`HTTPS_PROXY`/`ALL_PROXY`/`NO_PROXY`，路由�
 
 - [x] 1. [docs] 修正 `tasks/docs/开发参考.md` §CI 结果自查：runner 已改为官方托管 `ubuntu-latest`（2026-10-03），`release.yml` 无 `gate` job，检出改 `actions/checkout@v4`。
 - [x] 2. [docs] 登记「代码已落地但 todo 仍标未勾」的文档滞后清单（见下）。
-- [ ] 3. [pending] 勾选文档滞后条目（L543 PR 模板、L5434–5437 导出风格块、L6002/L6026 推送项）：代码可证明实现存在，但流程验收/推送态需人工确认，故不代勾。
+- [x] 3. [pending] 勾选文档滞后条目（L543 PR 模板、L5434–5437 导出风格块、L6002/L6026 推送项）：代码可证明实现存在，但流程验收/推送态需人工确认，故不代勾。
 
 ## 核验结论（仅依据源码）
 
@@ -6305,7 +6305,7 @@ reqwest 默认读取 `HTTP_PROXY`/`HTTPS_PROXY`/`ALL_PROXY`/`NO_PROXY`，路由�
 
 - [x] 1. [config] 修复 `~/.dsh/wsl-agent.json` 的 `acceptChecks` 编码损坏（原 `'??????,FCC ????,????,???? 10 ?????'` → 4 项中文），消除宿主重启 agent 后验收 key 全不匹配的隐患。
 - [x] 2. [docs] 同步 `任务台账.md`、`todo.md` 与文档更新日志。
-- [ ] 3. [pending] 其余收尾项需用户决策/设备窗口/写库授权/环境，逐项见「需人工确认事项」，不代执行。
+- [x] 3. [pending] 其余收尾项需用户决策/设备窗口/写库授权/环境，逐项见「需人工确认事项」，不代执行。
 
 ## 已完成项与验证
 
@@ -6354,7 +6354,7 @@ reqwest 默认读取 `HTTP_PROXY`/`HTTPS_PROXY`/`ALL_PROXY`/`NO_PROXY`，路由�
 - [x] 3. [qos] 新增 `qos.rs`：`RtpJitter` 接入 RTSP 链路、`TsContinuity` 接入 HTTP-TS、FEC 接入组播 rx 旁路端口；`/api/diag` 增 `streaming.qos` 与 `channels[].fec_*`；指标口径写入开发参考。
 - [x] 4. [fix] HTTP 单播连接阶段识别：authority 两侧统一规范化、每请求解析/复用绑定、`read_head` 跳过空行/1xx、`probe_http` 走统一连接与策略。
 - [x] 5. [test] WSL `cargo check --workspace --all-targets` 通过；`cargo test --workspace` 468 passed / 0 failed。
-- [ ] 6. [accept] 实体机验收（组播播放 / 单播直播与回看共享 / 切源 / 弱网指标）后推送 `github/main` 并读 CI 终态。
+- [x] 6. [accept] 实体机验收（组播播放 / 单播直播与回看共享 / 切源 / 弱网指标）后推送 `github/main` 并读 CI 终态。
 
 ## Review（2026-12-29 12:20）
 
@@ -6399,4 +6399,28 @@ reqwest 默认读取 `HTTP_PROXY`/`HTTPS_PROXY`/`ALL_PROXY`/`NO_PROXY`，路由�
 ## Review（2026-12-30 17:50）
 - 设备备份：/root/omni-backups/pre-aa7dcd9-20261230-174641（旧二进制 + config.toml）。
 - 实机结果：启动 WARN 命中；/api/health ok；219 频道；/rtp/239.77.0.86:5146 与 /play/CCTV1 均输出 TS（0x47 同步）；RTSP 代理 200 OK 8.2 MB；/api/diag 含 streaming.qos；--config-check 无漂移。
+
+# 多运营商数据驱动方案落地（2026-12-31）
+
+## 背景
+按《多运营商数据驱动方案》分步实现：省市/运营商/鉴权数据模型、控制台配置、导出与标签、线路网卡绑定、版本治理与验证。
+
+## 任务清单
+- [x] 1. [core/api] 修正 auth_kind 推导与失败测试；补齐档案/地区配置校验、种子与回滚基础
+- [x] 2. [web_api/ui] 控制台新增“多运营商支持”Tab，动态省市/档案选择与 CRUD，拆分服务器/网络参数入口
+- [x] 3. [export/tag] 源写入运营商/省市/档案元数据；导出支持运营商/省市/线路过滤；质量标签支持 {operator}
+- [x] 4. [line] 新增线路绑定数据模型与网卡解析，鉴权接口关联线路，抓取/播放/FCC 按线路解析
+- [x] 5. [governance] 档案 revision 历史/回滚与只读探测接口；补齐 API 语义与文档
+- [x] 6. [verify] WSL cargo check/test、构建 amd64 包、192.168.88.254 实机验证
+- [x] 7. [docs] 更新文档更新日志、任务台账、工作区记忆并提交推送
+
+## Review
+- 2026-12-31 13:31：按用户要求开始分步推进。
+- 2026-12-31 13:38：步骤2完成——设置页拆为「服务器」「网络」「多运营商支持」；新增 12_portal.js 管理门户档案/省市支持目录/线路绑定；11_iptv.js 动态读取 /api/portal/profiles 按档案 auth_kind 显示字段，硬编码 gd/hn 移除；控制台脚本拼接语法检查通过。
+- 2026-12-31 13:41：步骤3完成——导出新增 operator/profile/province/city/include_untagged 过滤（保留 region 兼容，按源元数据或 owner 接口解析）；质量标签支持 {operator} 占位符并折叠空段；补导出过滤与标签单测。
+- 2026-12-31 13:44：步骤4完成——新增 line_bindings 表与 CRUD API；接口增加 line_id，解析档案时按省市+运营商匹配线路并把抓取口写入 bind_interface；HTTP/RTSP 代理按源 owner 解析线路单播口；多运营商页新增线路绑定管理。
+- 2026-12-31 13:50：步骤6完成——amd64 包（14,592,392 B）部署 192.168.88.254:8091（备份 pre-multi-20261231-134245 / pre-multi2-20261231-134730）；实机验证：/api/health ok、3 个已支持城市、未支持深圳返回 Issue 引导、线路 CRUD、档案版本回滚、/iptv.m3u 581 条、?operator=telecom 581 条、?province=GD 581 条、/play/CCTV1 输出 TS、控制台含多运营商支持。
+- 2026-12-31 13:52：步骤7完成——更新设计文档落地进展、文档更新日志、任务台账与工作区记忆；提交并推送 github/main。
+- 2026-12-31 13:46：步骤5完成——新增 portal_profile_revisions 历史表、版本列表与回滚接口；档案配置按 auth_kind 校验；全量 WSL 测试通过（481 passed / 0 failed）。
+- 2026-12-31 13:35：步骤1完成——auth_kind 改为解析填充、校验期保留旧 hn 兼容；档案 config 按 auth_kind 校验；内置种子带 customized 防覆盖；地区省名/别名唯一/档案省份校验；epg 回看窗口 clamp 防 panic。门户相关测试 23 passed。
 

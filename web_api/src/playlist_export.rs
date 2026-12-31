@@ -321,7 +321,96 @@ fn sort_channels(channels: &mut [OutChannel]) {
 /// official one, given importer ordering) becomes active; another region's
 /// source is never leaked as a fallback.
 fn playlist_sources(sources_json: &str, active: i64, region: Option<&str>) -> Vec<OutSource> {
-    let Some(region) = region.map(str::trim).filter(|r| !r.is_empty()) else {
+    let filter = ExportFilter {
+        region: region.map(str::trim).filter(|r| !r.is_empty()).map(str::to_string),
+        ..Default::default()
+    };
+    playlist_sources_filtered(sources_json, active, &filter, &HashMap::new())
+}
+
+/// Optional export filter. Empty fields mean "no restriction"; the legacy
+/// `region` keeps its historical semantics (untagged sources stay visible),
+/// while the newer operator/profile/province/city filters exclude sources that
+/// carry no matching metadata unless `include_untagged` is set.
+#[derive(Debug, Clone, Default)]
+struct ExportFilter {
+    region: Option<String>,
+    operator: Option<String>,
+    profile: Option<String>,
+    province: Option<String>,
+    city: Option<String>,
+    include_untagged: bool,
+}
+
+impl ExportFilter {
+    fn from_query(query: &HashMap<String, String>) -> Self {
+        let get_upper = |key: &str| {
+            query
+                .get(key)
+                .map(|s| s.trim().to_ascii_uppercase())
+                .filter(|s| !s.is_empty())
+        };
+        let get_lower = |key: &str| {
+            query
+                .get(key)
+                .map(|s| s.trim().to_ascii_lowercase())
+                .filter(|s| !s.is_empty())
+        };
+        Self {
+            region: get_upper("region"),
+            operator: get_lower("operator"),
+            profile: get_lower("profile").or_else(|| get_lower("portal")),
+            province: get_upper("province"),
+            city: get_upper("city"),
+            include_untagged: query
+                .get("include_untagged")
+                .map(|s| matches!(s.trim(), "1" | "true" | "yes"))
+                .unwrap_or(false),
+        }
+    }
+
+    fn is_full(&self) -> bool {
+        self.region.is_none()
+            && self.operator.is_none()
+            && self.profile.is_none()
+            && self.province.is_none()
+            && self.city.is_none()
+    }
+}
+
+#[derive(Debug, Clone, Default)]
+struct IfaceMeta {
+    profile: String,
+    operator: String,
+    province: String,
+    city: String,
+    service_region: String,
+}
+
+fn iface_meta_from_item(item: &Value) -> IfaceMeta {
+    let text = |key: &str| {
+        item.get(key)
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .unwrap_or("")
+            .to_string()
+    };
+    IfaceMeta {
+        profile: text("profile_id"),
+        operator: text("operator"),
+        province: text("province_code"),
+        city: text("city_code"),
+        service_region: text("service_region"),
+    }
+}
+
+fn playlist_sources_filtered(
+    sources_json: &str,
+    active: i64,
+    filter: &ExportFilter,
+    ifaces: &HashMap<i64, IfaceMeta>,
+) -> Vec<OutSource> {
+    if filter.is_full() {
         let mut urls = raw_sources(sources_json);
         if urls.is_empty() {
             return urls;
@@ -336,14 +425,33 @@ fn playlist_sources(sources_json: &str, active: i64, region: Option<&str>) -> Ve
             urls.insert(0, first);
         }
         return urls;
-    };
+    }
     let arr: Vec<Value> = serde_json::from_str(sources_json).unwrap_or_default();
     let active_id = arr
         .get(active.max(0) as usize)
         .and_then(|v| v.get("id"))
         .and_then(|v| v.as_u64());
+    let region_req = filter.region.as_deref();
     let mut filtered: Vec<Value> = Vec::new();
     for item in &arr {
+        let meta = iface_meta_from_item(item);
+        // Resolve interface metadata through the durable owner (`interface:<id>`)
+        // so sources imported before the new columns existed keep working.
+        let owner_iface = item
+            .get("owner")
+            .and_then(|v| v.as_str())
+            .and_then(|s| s.strip_prefix("interface:"))
+            .and_then(|s| s.parse::<i64>().ok())
+            .and_then(|id| ifaces.get(&id));
+        let resolved = |direct: &str, fallback: fn(&IfaceMeta) -> &str| -> String {
+            if !direct.is_empty() {
+                direct.to_string()
+            } else if let Some(m) = owner_iface {
+                fallback(m).to_string()
+            } else {
+                String::new()
+            }
+        };
         let service_region = item
             .get("service_region")
             .and_then(|v| v.as_str())
@@ -351,9 +459,59 @@ fn playlist_sources(sources_json: &str, active: i64, region: Option<&str>) -> Ve
             .filter(|v| !v.is_empty())
             .or_else(|| item.get("region").and_then(|v| v.as_str()).map(str::trim))
             .unwrap_or("");
-        if service_region.is_empty() || service_region.eq_ignore_ascii_case(region) {
-            filtered.push(item.clone());
+        let effective_region = if !service_region.is_empty() {
+            service_region.to_string()
+        } else {
+            resolved(&meta.service_region, |m| &m.service_region)
+        };
+        let src_operator = resolved(&meta.operator, |m| &m.operator);
+        let src_profile = resolved(&meta.profile, |m| &m.profile);
+        let src_province = resolved(&meta.province, |m| &m.province);
+        let src_city = resolved(&meta.city, |m| &m.city);
+
+        if let Some(region) = region_req {
+            // Historical region filter: untagged sources remain visible.
+            if !effective_region.is_empty() && !effective_region.eq_ignore_ascii_case(region) {
+                continue;
+            }
         }
+        let mut ok = true;
+        let mut has_requested_meta = true;
+        if let Some(op) = filter.operator.as_deref() {
+            if src_operator.is_empty() {
+                has_requested_meta = false;
+            } else if !src_operator.eq_ignore_ascii_case(op) {
+                ok = false;
+            }
+        }
+        if let Some(profile) = filter.profile.as_deref() {
+            if src_profile.is_empty() {
+                has_requested_meta = false;
+            } else if !src_profile.eq_ignore_ascii_case(profile) {
+                ok = false;
+            }
+        }
+        if let Some(province) = filter.province.as_deref() {
+            if src_province.is_empty() {
+                has_requested_meta = false;
+            } else if !src_province.eq_ignore_ascii_case(province) {
+                ok = false;
+            }
+        }
+        if let Some(city) = filter.city.as_deref() {
+            if src_city.is_empty() {
+                has_requested_meta = false;
+            } else if !src_city.eq_ignore_ascii_case(city) {
+                ok = false;
+            }
+        }
+        if !ok {
+            continue;
+        }
+        if !has_requested_meta && !filter.include_untagged {
+            continue;
+        }
+        filtered.push(item.clone());
     }
     let role_rank = |v: &Value| match v
         .get("role")
@@ -391,6 +549,69 @@ fn playlist_sources(sources_json: &str, active: i64, region: Option<&str>) -> Ve
 /// `region = None` is the unfiltered full export; otherwise only untagged or
 /// matching service-region sources are effective.
 async fn load_channels(state: &AppState, region: Option<&str>) -> Vec<OutChannel> {
+    let filter = ExportFilter {
+        region: region.map(str::trim).filter(|r| !r.is_empty()).map(str::to_string),
+        ..Default::default()
+    };
+    load_channels_filtered(state, &filter).await
+}
+
+async fn load_channels_filtered(state: &AppState, filter: &ExportFilter) -> Vec<OutChannel> {
+    let mut ifaces: HashMap<i64, IfaceMeta> = HashMap::new();
+    if let Ok(rows) = sqlx::query_as::<_, (i64, String, String, String, String, String)>(
+        "SELECT id, COALESCE(portal_region,''), COALESCE(operator,''), COALESCE(province_code,''), COALESCE(city_code,''), COALESCE(service_region,'') FROM iptv_interfaces",
+    )
+    .fetch_all(&state.db)
+    .await
+    {
+        // Legacy interface rows created before province/city/operator existed
+        // have blank columns: derive the operator/province from the portal
+        // profile and the city from service_region when possible.
+        let profiles: Vec<(String, String, String)> = sqlx::query_as(
+            "SELECT id, operator, province_code FROM portal_profiles",
+        )
+        .fetch_all(&state.db)
+        .await
+        .unwrap_or_default();
+        let regions: Vec<(String, String, String, String)> = sqlx::query_as(
+            "SELECT profile_id, city_code, city_alias, province_code FROM portal_regions",
+        )
+        .fetch_all(&state.db)
+        .await
+        .unwrap_or_default();
+        for (id, profile, operator, province, city, service_region) in rows {
+            let mut operator = operator;
+            let mut province = province;
+            let mut city = city;
+            if let Some((_, pop, pprov)) = profiles.iter().find(|(pid, _, _)| pid.eq_ignore_ascii_case(&profile)) {
+                if operator.trim().is_empty() {
+                    operator = pop.clone();
+                }
+                if province.trim().is_empty() {
+                    province = pprov.clone();
+                }
+            }
+            if city.trim().is_empty() && !service_region.trim().is_empty() {
+                if let Some((_, ccode, _, _)) = regions.iter().find(|(pid, _, alias, pprov)| {
+                    pid.eq_ignore_ascii_case(&profile)
+                        && pprov.eq_ignore_ascii_case(&province)
+                        && alias.eq_ignore_ascii_case(service_region.trim())
+                }) {
+                    city = ccode.clone();
+                }
+            }
+            ifaces.insert(
+                id,
+                IfaceMeta {
+                    profile,
+                    operator,
+                    province,
+                    city,
+                    service_region,
+                },
+            );
+        }
+    }
     // Local hosting is only advertised while the logo pipeline is switched on:
     // with the logo master switch off `/logos/*` returns 404, so playlists fall
     // back to the upstream logo URL kept in the registry instead of a dead link.
@@ -428,7 +649,7 @@ async fn load_channels(state: &AppState, region: Option<&str>) -> Vec<OutChannel
         .into_iter()
         .filter_map(
             |(number, name, group, logo, tvg, sources, active, reg_status, reg_key, reg_src)| {
-                let urls = playlist_sources(&sources, active, region);
+                let urls = playlist_sources_filtered(&sources, active, filter, &ifaces);
                 if urls.is_empty() {
                     return None;
                 }
@@ -1456,11 +1677,8 @@ async fn build_m3u(
         .get("name")
         .map(|s| s == "1" || s == "indexed")
         .unwrap_or(false);
-    let region = query
-        .get("region")
-        .map(|s| s.trim().to_ascii_uppercase())
-        .filter(|s| !s.is_empty());
-    let channels = load_channels(state, region.as_deref()).await;
+    let filter = ExportFilter::from_query(query);
+    let channels = load_channels_filtered(state, &filter).await;
     let catchup_cfg = CatchupCfg::from_settings(&state.settings.timeshift);
     let label_cfg = export_label_cfg(state).await;
     let keyed = resolved_export_style(state, query) == "play";
@@ -1612,11 +1830,8 @@ async fn build_txt(
         .get("group")
         .map(|s| !matches!(s.trim().to_ascii_lowercase().as_str(), "0" | "false" | "no"))
         .unwrap_or(true);
-    let region = query
-        .get("region")
-        .map(|s| s.trim().to_ascii_uppercase())
-        .filter(|s| !s.is_empty());
-    let channels = load_channels(state, region.as_deref()).await;
+    let filter = ExportFilter::from_query(query);
+    let channels = load_channels_filtered(state, &filter).await;
     let keyed = style == "play";
     let snapshot = state.playback_catalog.snapshot();
     let mut out = String::new();
@@ -1784,11 +1999,8 @@ pub async fn export_json(
         return disabled(gate);
     }
     let base = base_url(&headers, &query, &state);
-    let region = query
-        .get("region")
-        .map(|s| s.trim().to_ascii_uppercase())
-        .filter(|s| !s.is_empty());
-    let channels = load_channels(&state, region.as_deref()).await;
+    let filter = ExportFilter::from_query(&query);
+    let channels = load_channels_filtered(&state, &filter).await;
     let catchup_cfg = CatchupCfg::from_settings(&state.settings.timeshift);
     let label_cfg = export_label_cfg(&state).await;
     let keyed = resolved_export_style(&state, &query) == "play";
@@ -3518,4 +3730,28 @@ mod tests {
         assert!(super::normalize_export_label_template("bad$tag").is_err());
         assert!(super::normalize_export_label_template("line\nbreak").is_err());
     }
+    #[test]
+    fn operator_filter_uses_source_metadata_or_interface_owner_and_excludes_untagged() {
+        use super::{playlist_sources_filtered, ExportFilter, IfaceMeta};
+        use std::collections::HashMap;
+        let stored = r#"[
+            {"id":1,"url":"rtp://239.1.1.1:5140","role":"official","owner":"interface:7"},
+            {"id":2,"url":"rtp://239.1.1.2:5140","role":"official","owner":"interface:8"},
+            {"id":3,"url":"rtp://239.1.1.3:5140","role":"manual"}
+        ]"#;
+        let mut ifaces = HashMap::new();
+        ifaces.insert(7, IfaceMeta { profile: "gd".into(), operator: "telecom".into(), province: "GD".into(), city: "441900".into(), service_region: "DG".into() });
+        ifaces.insert(8, IfaceMeta { profile: "hn".into(), operator: "unicast".into(), province: "HN".into(), city: "430700".into(), service_region: "CD".into() });
+        let f = ExportFilter { operator: Some("telecom".into()), ..Default::default() };
+        let urls = playlist_sources_filtered(stored, 0, &f, &ifaces);
+        assert_eq!(urls.len(), 1);
+        assert_eq!(urls[0].url, "rtp://239.1.1.1:5140");
+        let f2 = ExportFilter { operator: Some("telecom".into()), include_untagged: true, ..Default::default() };
+        assert_eq!(playlist_sources_filtered(stored, 0, &f2, &ifaces).len(), 2);
+        let f3 = ExportFilter { province: Some("HN".into()), city: Some("430700".into()), ..Default::default() };
+        let urls3 = playlist_sources_filtered(stored, 0, &f3, &ifaces);
+        assert_eq!(urls3.len(), 1);
+        assert_eq!(urls3[0].url, "rtp://239.1.1.2:5140");
+    }
+
 }

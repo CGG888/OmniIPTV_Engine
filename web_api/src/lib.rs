@@ -43,6 +43,7 @@ pub mod playback_catalog;
 pub mod playback_traffic;
 pub mod playlist_export;
 pub mod portal_dns;
+pub mod portal_profiles;
 pub mod quality_probe;
 pub mod qos;
 pub mod restart;

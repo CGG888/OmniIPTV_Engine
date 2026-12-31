@@ -1,0 +1,1656 @@
+//! Data-driven portal profiles and the province/city/operator support catalog.
+//!
+//! The engine only implements generic portal transport/auth primitives
+//! (`auth_kind`); every concrete operator lives in `portal_profiles` and its
+//! supported cities in `portal_regions`. Both tables are seeded with the
+//! built-in Guangdong (DG/GZ) and Hunan (Changde) entries on first boot and can
+//! be extended or edited from the console without rebuilding the binary.
+//!
+//! Unsupported cities deliberately return an actionable message asking the
+//! user to test the suggested existing city template and report the result on
+//! the GitHub tracking issue.
+
+use std::sync::Arc;
+
+use axum::extract::{Path, State};
+use axum::http::StatusCode;
+use axum::response::IntoResponse;
+use axum::Json;
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use sqlx::SqlitePool;
+
+use crate::handlers::ApiResponse;
+use crate::state::AppState;
+
+/// Where users are asked to report a tested city template.
+pub const ISSUE_FEEDBACK_URL: &str = "https://github.com/CGG888/OmniIPTV_Engine/issues/4";
+
+/// Auth implementations compiled into this binary. Profiles select one and
+/// supply the endpoint/parameter data; the code never branches on operator
+/// names.
+pub const AUTH_KIND_EDS_OAUTH_DES3: &str = "eds_oauth_des3";
+pub const AUTH_KIND_JSON_INVENTORY: &str = "json_inventory_v1";
+pub const AUTH_KINDS: [&str; 2] = [AUTH_KIND_EDS_OAUTH_DES3, AUTH_KIND_JSON_INVENTORY];
+pub const OPERATORS: [&str; 5] = ["telecom", "unicast", "mobile", "cable", "other"];
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PortalProfile {
+    pub id: String,
+    pub name: String,
+    pub operator: String,
+    pub platform: String,
+    pub auth_kind: String,
+    pub province_code: String,
+    pub config: Value,
+    pub enabled: bool,
+    pub builtin: bool,
+    /// True once a console edit changed a built-in row; future seed updates
+    /// then leave the user's version untouched.
+    pub customized: bool,
+    pub notes: String,
+    pub revision: i64,
+    pub updated_at_ms: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PortalRegion {
+    pub province_code: String,
+    pub province_name: String,
+    pub city_code: String,
+    pub city_alias: String,
+    pub city_name: String,
+    pub operator: String,
+    pub profile_id: String,
+    pub supported: bool,
+    pub notes: String,
+    pub updated_at_ms: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LineBinding {
+    pub id: i64,
+    pub province_code: String,
+    pub city_code: String,
+    pub operator: String,
+    pub level: String,
+    pub profile_id: String,
+    pub interface: String,
+    pub portal_interface: String,
+    pub multicast_interface: String,
+    pub unicast_interface: String,
+    pub fcc_interface: String,
+    pub priority: i64,
+    pub enabled: bool,
+    pub notes: String,
+    pub created_at_ms: i64,
+    pub updated_at_ms: i64,
+}
+
+/// Resolved location + profile for one official interface capture.
+#[derive(Debug, Clone)]
+pub struct ResolvedPortal {
+    pub profile: PortalProfile,
+    pub province_code: String,
+    pub province_name: String,
+    pub city_code: String,
+    pub city_alias: String,
+    pub city_name: String,
+    pub operator: String,
+}
+
+fn now_ms() -> i64 {
+    chrono::Utc::now().timestamp_millis()
+}
+
+fn normalize_code(raw: &str) -> String {
+    raw.trim().to_ascii_uppercase()
+}
+
+fn normalize_operator(raw: &str) -> String {
+    raw.trim().to_ascii_lowercase()
+}
+
+fn row_to_profile(row: &sqlx::sqlite::SqliteRow) -> Result<PortalProfile, String> {
+    use sqlx::Row;
+    let config_raw: String = row.try_get("config").map_err(|e| e.to_string())?;
+    let config: Value = serde_json::from_str(&config_raw).unwrap_or_else(|_| json!({}));
+    Ok(PortalProfile {
+        id: row.try_get("id").map_err(|e| e.to_string())?,
+        name: row.try_get("name").map_err(|e| e.to_string())?,
+        operator: row.try_get("operator").map_err(|e| e.to_string())?,
+        platform: row.try_get("platform").map_err(|e| e.to_string())?,
+        auth_kind: row.try_get("auth_kind").map_err(|e| e.to_string())?,
+        province_code: row.try_get("province_code").map_err(|e| e.to_string())?,
+        config,
+        enabled: row.try_get::<i64, _>("enabled").map_err(|e| e.to_string())? != 0,
+        builtin: row.try_get::<i64, _>("builtin").map_err(|e| e.to_string())? != 0,
+        customized: row.try_get::<i64, _>("customized").unwrap_or(0) != 0,
+        notes: row.try_get("notes").map_err(|e| e.to_string())?,
+        revision: row.try_get("revision").map_err(|e| e.to_string())?,
+        updated_at_ms: row.try_get("updated_at_ms").map_err(|e| e.to_string())?,
+    })
+}
+
+fn row_to_region(row: &sqlx::sqlite::SqliteRow) -> Result<PortalRegion, String> {
+    use sqlx::Row;
+    Ok(PortalRegion {
+        province_code: row.try_get("province_code").map_err(|e| e.to_string())?,
+        province_name: row.try_get("province_name").map_err(|e| e.to_string())?,
+        city_code: row.try_get("city_code").map_err(|e| e.to_string())?,
+        city_alias: row.try_get("city_alias").map_err(|e| e.to_string())?,
+        city_name: row.try_get("city_name").map_err(|e| e.to_string())?,
+        operator: row.try_get("operator").map_err(|e| e.to_string())?,
+        profile_id: row.try_get("profile_id").map_err(|e| e.to_string())?,
+        supported: row.try_get::<i64, _>("supported").map_err(|e| e.to_string())? != 0,
+        notes: row.try_get("notes").map_err(|e| e.to_string())?,
+        updated_at_ms: row.try_get("updated_at_ms").map_err(|e| e.to_string())?,
+    })
+}
+
+pub async fn list_profiles(db: &SqlitePool) -> Result<Vec<PortalProfile>, String> {
+    let rows = sqlx::query("SELECT * FROM portal_profiles ORDER BY builtin DESC, id ASC")
+        .fetch_all(db)
+        .await
+        .map_err(|e| e.to_string())?;
+    rows.iter().map(row_to_profile).collect()
+}
+
+pub async fn get_profile(db: &SqlitePool, id: &str) -> Result<Option<PortalProfile>, String> {
+    let row = sqlx::query("SELECT * FROM portal_profiles WHERE id = ?")
+        .bind(id.trim().to_ascii_lowercase())
+        .fetch_optional(db)
+        .await
+        .map_err(|e| e.to_string())?;
+    row.as_ref().map(row_to_profile).transpose()
+}
+
+pub async fn list_regions(db: &SqlitePool) -> Result<Vec<PortalRegion>, String> {
+    let rows = sqlx::query(
+        "SELECT * FROM portal_regions ORDER BY province_code ASC, city_code ASC, operator ASC",
+    )
+    .fetch_all(db)
+    .await
+    .map_err(|e| e.to_string())?;
+    rows.iter().map(row_to_region).collect()
+}
+
+pub async fn get_region(
+    db: &SqlitePool,
+    province_code: &str,
+    city_code: &str,
+    operator: &str,
+) -> Result<Option<PortalRegion>, String> {
+    let row = sqlx::query(
+        "SELECT * FROM portal_regions WHERE province_code = ? AND city_code = ? AND operator = ?",
+    )
+    .bind(normalize_code(province_code))
+    .bind(normalize_code(city_code))
+    .bind(normalize_operator(operator))
+    .fetch_optional(db)
+    .await
+    .map_err(|e| e.to_string())?;
+    row.as_ref().map(row_to_region).transpose()
+}
+
+fn row_to_line(row: &sqlx::sqlite::SqliteRow) -> Result<LineBinding, String> {
+    use sqlx::Row;
+    Ok(LineBinding {
+        id: row.try_get("id").map_err(|e| e.to_string())?,
+        province_code: row.try_get("province_code").map_err(|e| e.to_string())?,
+        city_code: row.try_get("city_code").map_err(|e| e.to_string())?,
+        operator: row.try_get("operator").map_err(|e| e.to_string())?,
+        level: row.try_get("level").map_err(|e| e.to_string())?,
+        profile_id: row.try_get("profile_id").map_err(|e| e.to_string())?,
+        interface: row.try_get("interface").map_err(|e| e.to_string())?,
+        portal_interface: row.try_get("portal_interface").map_err(|e| e.to_string())?,
+        multicast_interface: row.try_get("multicast_interface").map_err(|e| e.to_string())?,
+        unicast_interface: row.try_get("unicast_interface").map_err(|e| e.to_string())?,
+        fcc_interface: row.try_get("fcc_interface").map_err(|e| e.to_string())?,
+        priority: row.try_get("priority").map_err(|e| e.to_string())?,
+        enabled: row.try_get::<i64, _>("enabled").map_err(|e| e.to_string())? != 0,
+        notes: row.try_get("notes").map_err(|e| e.to_string())?,
+        created_at_ms: row.try_get("created_at_ms").map_err(|e| e.to_string())?,
+        updated_at_ms: row.try_get("updated_at_ms").map_err(|e| e.to_string())?,
+    })
+}
+
+pub async fn list_lines(db: &SqlitePool) -> Result<Vec<LineBinding>, String> {
+    let rows = sqlx::query(
+        "SELECT * FROM line_bindings ORDER BY priority ASC, province_code ASC, city_code ASC, operator ASC",
+    )
+    .fetch_all(db)
+    .await
+    .map_err(|e| e.to_string())?;
+    rows.iter().map(row_to_line).collect()
+}
+
+pub async fn get_line(db: &SqlitePool, id: i64) -> Result<Option<LineBinding>, String> {
+    let row = sqlx::query("SELECT * FROM line_bindings WHERE id = ?")
+        .bind(id)
+        .fetch_optional(db)
+        .await
+        .map_err(|e| e.to_string())?;
+    row.as_ref().map(row_to_line).transpose()
+}
+
+/// Resolve the active line binding for an interface location. Explicit
+/// `line_id` wins; otherwise city-level exact match, then province default.
+pub async fn resolve_line_for_location(
+    db: &SqlitePool,
+    province_code: &str,
+    city_code: &str,
+    operator: &str,
+    line_id: i64,
+) -> Result<Option<LineBinding>, String> {
+    if line_id > 0 {
+        if let Some(line) = get_line(db, line_id).await? {
+            if line.enabled {
+                return Ok(Some(line));
+            }
+        }
+    }
+    let province = normalize_code(province_code);
+    let city = normalize_code(city_code);
+    let op = normalize_operator(operator);
+    if province.is_empty() {
+        return Ok(None);
+    }
+    // Exact city match first.
+    if !city.is_empty() {
+        let row = sqlx::query(
+            "SELECT * FROM line_bindings
+             WHERE enabled = 1 AND province_code = ? AND operator = ? AND level = 'city'
+               AND (city_code = ? OR city_code IN (SELECT city_code FROM portal_regions WHERE province_code = ? AND operator = ? AND (city_code = ? OR city_alias = ?)))
+             ORDER BY priority ASC, id ASC LIMIT 1",
+        )
+        .bind(&province)
+        .bind(&op)
+        .bind(&city)
+        .bind(&province)
+        .bind(&op)
+        .bind(&city)
+        .bind(&city)
+        .fetch_optional(db)
+        .await
+        .map_err(|e| e.to_string())?;
+        if let Some(row) = row {
+            return Ok(Some(row_to_line(&row)?));
+        }
+    }
+    let row = sqlx::query(
+        "SELECT * FROM line_bindings
+         WHERE enabled = 1 AND province_code = ? AND operator = ? AND level = 'province'
+         ORDER BY priority ASC, id ASC LIMIT 1",
+    )
+    .bind(&province)
+    .bind(&op)
+    .fetch_optional(db)
+    .await
+    .map_err(|e| e.to_string())?;
+    row.as_ref().map(row_to_line).transpose()
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(default)]
+pub struct LineInput {
+    pub province_code: Option<String>,
+    pub city_code: Option<String>,
+    pub operator: Option<String>,
+    pub level: Option<String>,
+    pub profile_id: Option<String>,
+    pub interface: Option<String>,
+    pub portal_interface: Option<String>,
+    pub multicast_interface: Option<String>,
+    pub unicast_interface: Option<String>,
+    pub fcc_interface: Option<String>,
+    pub priority: Option<i64>,
+    pub enabled: Option<bool>,
+    pub notes: Option<String>,
+}
+
+fn validate_iface_name(name: &str, label: &str) -> Result<(), String> {
+    let name = name.trim();
+    if name.is_empty() {
+        return Ok(());
+    }
+    if name.len() > 32
+        || !name
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-' | '@' | ':'))
+    {
+        return Err(format!("{label} 网卡名称非法：{name}"));
+    }
+    Ok(())
+}
+
+pub async fn upsert_line(db: &SqlitePool, input: LineInput, forced_id: Option<i64>) -> Result<LineBinding, String> {
+    let existing = match forced_id {
+        Some(id) if id > 0 => get_line(db, id).await?,
+        _ => None,
+    };
+    let province_code = normalize_code(
+        input
+            .province_code
+            .as_deref()
+            .or_else(|| existing.as_ref().map(|l| l.province_code.as_str()))
+            .unwrap_or(""),
+    );
+    let level = input
+        .level
+        .as_deref()
+        .or_else(|| existing.as_ref().map(|l| l.level.as_str()))
+        .unwrap_or("city")
+        .trim()
+        .to_ascii_lowercase();
+    if !matches!(level.as_str(), "city" | "province") {
+        return Err("level 必须是 city 或 province".into());
+    }
+    let city_code = normalize_code(
+        input
+            .city_code
+            .as_deref()
+            .or_else(|| existing.as_ref().map(|l| l.city_code.as_str()))
+            .unwrap_or(""),
+    );
+    if province_code.is_empty() {
+        return Err("省份代码必填".into());
+    }
+    if level == "city" && city_code.is_empty() {
+        return Err("市级线路必须填写城市代码".into());
+    }
+    let operator = normalize_operator(
+        input
+            .operator
+            .as_deref()
+            .or_else(|| existing.as_ref().map(|l| l.operator.as_str()))
+            .unwrap_or("telecom"),
+    );
+    if !OPERATORS.contains(&operator.as_str()) {
+        return Err(format!("不支持的运营商类型：{operator}"));
+    }
+    let profile_id = input
+        .profile_id
+        .as_deref()
+        .or_else(|| existing.as_ref().map(|l| l.profile_id.as_str()))
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase();
+    if !profile_id.is_empty() && get_profile(db, &profile_id).await?.is_none() {
+        return Err(format!("门户档案 `{profile_id}` 不存在"));
+    }
+    let pick = |input: Option<&str>, old: Option<&str>, label: &str| -> Result<String, String> {
+        let v = input.or(old).unwrap_or("").trim().to_string();
+        validate_iface_name(&v, label)?;
+        Ok(v)
+    };
+    let interface = pick(input.interface.as_deref(), existing.as_ref().map(|l| l.interface.as_str()), "主")?;
+    let portal_interface = pick(input.portal_interface.as_deref(), existing.as_ref().map(|l| l.portal_interface.as_str()), "抓取")?;
+    let multicast_interface = pick(input.multicast_interface.as_deref(), existing.as_ref().map(|l| l.multicast_interface.as_str()), "组播")?;
+    let unicast_interface = pick(input.unicast_interface.as_deref(), existing.as_ref().map(|l| l.unicast_interface.as_str()), "单播")?;
+    let fcc_interface = pick(input.fcc_interface.as_deref(), existing.as_ref().map(|l| l.fcc_interface.as_str()), "FCC")?;
+    if interface.is_empty()
+        && portal_interface.is_empty()
+        && multicast_interface.is_empty()
+        && unicast_interface.is_empty()
+        && fcc_interface.is_empty()
+    {
+        return Err("至少填写主网卡或一个分角色网卡".into());
+    }
+    let priority = input
+        .priority
+        .or_else(|| existing.as_ref().map(|l| l.priority))
+        .unwrap_or(100);
+    let enabled = input
+        .enabled
+        .or_else(|| existing.as_ref().map(|l| l.enabled))
+        .unwrap_or(true);
+    let notes = input
+        .notes
+        .or_else(|| existing.as_ref().map(|l| l.notes.clone()))
+        .unwrap_or_default();
+    let now = now_ms();
+    let dup: Option<i64> = sqlx::query_scalar(
+        "SELECT id FROM line_bindings WHERE province_code = ? AND city_code = ? AND operator = ? AND level = ? AND id != ?",
+    )
+    .bind(&province_code)
+    .bind(&city_code)
+    .bind(&operator)
+    .bind(&level)
+    .bind(forced_id.unwrap_or(0))
+    .fetch_optional(db)
+    .await
+    .map_err(|e| e.to_string())?;
+    if let Some(other) = dup {
+        return Err(format!("同省市/运营商的线路绑定已存在（#{other}）"));
+    }
+    let id = if let Some(id) = forced_id.filter(|id| *id > 0) {
+        sqlx::query(
+            "UPDATE line_bindings SET province_code=?, city_code=?, operator=?, level=?, profile_id=?,
+               interface=?, portal_interface=?, multicast_interface=?, unicast_interface=?, fcc_interface=?,
+               priority=?, enabled=?, notes=?, updated_at_ms=? WHERE id=?",
+        )
+        .bind(&province_code)
+        .bind(&city_code)
+        .bind(&operator)
+        .bind(&level)
+        .bind(&profile_id)
+        .bind(&interface)
+        .bind(&portal_interface)
+        .bind(&multicast_interface)
+        .bind(&unicast_interface)
+        .bind(&fcc_interface)
+        .bind(priority)
+        .bind(if enabled { 1 } else { 0 })
+        .bind(&notes)
+        .bind(now)
+        .bind(id)
+        .execute(db)
+        .await
+        .map_err(|e| e.to_string())?;
+        id
+    } else {
+        sqlx::query(
+            "INSERT INTO line_bindings
+             (province_code, city_code, operator, level, profile_id, interface, portal_interface,
+              multicast_interface, unicast_interface, fcc_interface, priority, enabled, notes, created_at_ms, updated_at_ms)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        )
+        .bind(&province_code)
+        .bind(&city_code)
+        .bind(&operator)
+        .bind(&level)
+        .bind(&profile_id)
+        .bind(&interface)
+        .bind(&portal_interface)
+        .bind(&multicast_interface)
+        .bind(&unicast_interface)
+        .bind(&fcc_interface)
+        .bind(priority)
+        .bind(if enabled { 1 } else { 0 })
+        .bind(&notes)
+        .bind(now)
+        .bind(now)
+        .execute(db)
+        .await
+        .map_err(|e| e.to_string())?
+        .last_insert_rowid()
+    };
+    get_line(db, id)
+        .await?
+        .ok_or_else(|| "保存线路后读取失败".to_string())
+}
+
+pub async fn delete_line(db: &SqlitePool, id: i64) -> Result<(), String> {
+    let n = sqlx::query("DELETE FROM line_bindings WHERE id = ?")
+        .bind(id)
+        .execute(db)
+        .await
+        .map_err(|e| e.to_string())?
+        .rows_affected();
+    if n == 0 {
+        return Err("线路绑定不存在".into());
+    }
+    Ok(())
+}
+
+/// Effective portal egress interface for one resolved location.
+pub async fn portal_egress_for(
+    db: &SqlitePool,
+    province_code: &str,
+    city_code: &str,
+    operator: &str,
+    line_id: i64,
+) -> Result<Option<String>, String> {
+    let Some(line) = resolve_line_for_location(db, province_code, city_code, operator, line_id).await? else {
+        return Ok(None);
+    };
+    let pick = if !line.portal_interface.trim().is_empty() {
+        line.portal_interface.trim().to_string()
+    } else {
+        line.interface.trim().to_string()
+    };
+    Ok((!pick.is_empty()).then_some(pick))
+}
+
+/// Effective unicast egress interface for a channel source. Resolves the
+/// source's owning interface -> line binding; `None` means use the global
+/// `[network] unicast_interface`.
+pub async fn egress_for_channel_source(
+    db: &SqlitePool,
+    channel_number: i64,
+    source_index: usize,
+) -> Option<String> {
+    let row: Option<(String,)> = sqlx::query_as("SELECT COALESCE(sources,'[]') FROM logical_channels WHERE number = ?")
+        .bind(channel_number)
+        .fetch_optional(db)
+        .await
+        .ok()?;
+    let (sources,) = row?;
+    let arr: Vec<Value> = serde_json::from_str(&sources).unwrap_or_default();
+    let item = arr.get(source_index)?;
+    let owner = item.get("owner").and_then(|v| v.as_str()).unwrap_or("");
+    let iface_id = owner.strip_prefix("interface:").and_then(|s| s.parse::<i64>().ok());
+    let (province, city, operator, line_id) = if let Some(id) = iface_id {
+        let r: Option<(String, String, String, i64)> = sqlx::query_as(
+            "SELECT COALESCE(province_code,''), COALESCE(city_code,''), COALESCE(operator,''), COALESCE(line_id,0) FROM iptv_interfaces WHERE id = ?",
+        )
+        .bind(id)
+        .fetch_optional(db)
+        .await
+        .ok()?;
+        r?
+    } else {
+        (
+            item.get("province_code").and_then(|v| v.as_str()).unwrap_or("").to_string(),
+            item.get("city_code").and_then(|v| v.as_str()).unwrap_or("").to_string(),
+            item.get("operator").and_then(|v| v.as_str()).unwrap_or("").to_string(),
+            0,
+        )
+    };
+    let line = resolve_line_for_location(db, &province, &city, &operator, line_id)
+        .await
+        .ok()??;
+    let pick = if !line.unicast_interface.trim().is_empty() {
+        line.unicast_interface.trim().to_string()
+    } else {
+        line.interface.trim().to_string()
+    };
+    (!pick.is_empty()).then_some(pick)
+}
+
+/// Find a region row by city code or its short alias (e.g. `DG` / `441900`).
+async fn find_region_by_city(
+    db: &SqlitePool,
+    province_code: &str,
+    city_code: &str,
+    operator: &str,
+) -> Result<Option<PortalRegion>, String> {
+    let province = normalize_code(province_code);
+    let city = normalize_code(city_code);
+    let op = normalize_operator(operator);
+    let rows = sqlx::query(
+        "SELECT * FROM portal_regions WHERE province_code = ? AND operator = ?",
+    )
+    .bind(&province)
+    .bind(&op)
+    .fetch_all(db)
+    .await
+    .map_err(|e| e.to_string())?;
+    for row in rows {
+        let region = row_to_region(&row)?;
+        if region.city_code.eq_ignore_ascii_case(&city)
+            || (!region.city_alias.is_empty() && region.city_alias.eq_ignore_ascii_case(&city))
+        {
+            return Ok(Some(region));
+        }
+    }
+    Ok(None)
+}
+
+/// Seed built-in profiles and the Guangdong/Hunan city catalog once. Existing
+/// rows (including console edits) are never overwritten.
+pub async fn seed_builtins(db: &SqlitePool) -> Result<(), String> {
+    let now = now_ms();
+    let gd_config = json!({
+        "eds_url": "http://eds.iptv.gd.cn:8082/EDS/jsp/AuthenticationURL",
+        "authorize_path": "/EPG/oauth/v2/authorize",
+        "token_path": "/EPG/oauth/v2/token",
+        "channel_list_path": "/EPG/jsp/getchannellistHWCTC.jsp"
+    });
+    let hn_config = json!({
+        "base_url": "http://10.255.9.200",
+        "channels_path": "/IPTV_EPG/Channel/GetChannelsList",
+        "playbill_path": "/IPTV_EPG/Channel/GetPlaybillsByChannelId",
+        "version": "YYS.5.4.1.266.6.HNDXIPTV.0.0_Release_ZTE_4K",
+        "area_codes": [
+            "430700000000", "430702000000", "430703000000", "430721000000",
+            "430722000000", "430723000000", "430724000000", "430725000000",
+            "430726000000", "430781000000"
+        ],
+        "live_query": "zte_offset=30&ispcode=2",
+        "catchup_query": "starttime=${(b)yyyyMMdd|UTC}T${(b)HHmmss|UTC}&endtime=${(e)yyyyMMdd|UTC}T${(e)HHmmss|UTC}",
+        "playbill_max_day": 14,
+        "playbill_max_span": 15
+    });
+    let builtins: [(&str, &str, &str, &str, &str, &str, &Value, &str); 2] = [
+        (
+            "gd",
+            "广东电信（中兴 EDS/OAuth）",
+            "telecom",
+            "中兴",
+            AUTH_KIND_EDS_OAUTH_DES3,
+            "GD",
+            &gd_config,
+            "东莞、广州已开放市级支持；其他广东城市需实测反馈后再升级。",
+        ),
+        (
+            "hn",
+            "湖南电信（常德 中兴/芒果 JSON 门户）",
+            "telecom",
+            "中兴/芒果",
+            AUTH_KIND_JSON_INVENTORY,
+            "HN",
+            &hn_config,
+            "当前仅开放常德；其他湖南城市需实测反馈后再升级。",
+        ),
+    ];
+    for (id, name, operator, platform, auth_kind, province, config, notes) in builtins {
+        sqlx::query(
+            "INSERT INTO portal_profiles
+             (id, name, operator, platform, auth_kind, province_code, config, enabled, builtin, customized, notes, revision, updated_at_ms)
+             VALUES (?, ?, ?, ?, ?, ?, ?, 1, 1, 0, ?, 1, ?)
+             ON CONFLICT(id) DO UPDATE SET
+               name=excluded.name, operator=excluded.operator, platform=excluded.platform,
+               auth_kind=excluded.auth_kind, province_code=excluded.province_code,
+               config=excluded.config, notes=excluded.notes, updated_at_ms=excluded.updated_at_ms
+             WHERE portal_profiles.builtin = 1 AND portal_profiles.customized = 0",
+        )
+        .bind(id)
+        .bind(name)
+        .bind(operator)
+        .bind(platform)
+        .bind(auth_kind)
+        .bind(province)
+        .bind(config.to_string())
+        .bind(notes)
+        .bind(now)
+        .execute(db)
+        .await
+        .map_err(|e| e.to_string())?;
+    }
+
+    // (province_code, province_name, city_code, city_alias, city_name, profile, supported)
+    let gd_cities: [(&str, &str, bool); 21] = [
+        ("440100", "GZ", true),
+        ("440200", "SG", false),
+        ("440300", "SZ", false),
+        ("440400", "ZH", false),
+        ("440500", "ST", false),
+        ("440600", "FS", false),
+        ("440700", "JM", false),
+        ("440800", "ZJ", false),
+        ("440900", "MM", false),
+        ("441200", "ZQ", false),
+        ("441300", "HZ", false),
+        ("441400", "MZ", false),
+        ("441500", "SW", false),
+        ("441600", "HY", false),
+        ("441700", "YJ", false),
+        ("441800", "QY", false),
+        ("441900", "DG", true),
+        ("442000", "ZS", false),
+        ("445100", "CZ", false),
+        ("445200", "JY", false),
+        ("445300", "YF", false),
+    ];
+    let gd_names = [
+        "广州", "韶关", "深圳", "珠海", "汕头", "佛山", "江门", "湛江", "茂名", "肇庆", "惠州",
+        "梅州", "汕尾", "河源", "阳江", "清远", "东莞", "中山", "潮州", "揭阳", "云浮",
+    ];
+    for (i, (code, alias, supported)) in gd_cities.iter().enumerate() {
+        seed_region(db, "GD", "广东", code, alias, gd_names[i], "telecom", "gd", *supported, now)
+            .await?;
+    }
+    let hn_cities: [(&str, &str, bool); 14] = [
+        ("430100", "CS", false),
+        ("430200", "ZZ", false),
+        ("430300", "XT", false),
+        ("430400", "HY", false),
+        ("430500", "SY", false),
+        ("430600", "YY", false),
+        ("430700", "CD", true),
+        ("430800", "ZJJ", false),
+        ("430900", "YYI", false),
+        ("431000", "CZ", false),
+        ("431100", "YZ", false),
+        ("431200", "HH", false),
+        ("431300", "LD", false),
+        ("433100", "XX", false),
+    ];
+    let hn_names = [
+        "长沙", "株洲", "湘潭", "衡阳", "邵阳", "岳阳", "常德", "张家界", "益阳", "郴州",
+        "永州", "怀化", "娄底", "湘西土家族苗族自治州",
+    ];
+    for (i, (code, alias, supported)) in hn_cities.iter().enumerate() {
+        seed_region(db, "HN", "湖南", code, alias, hn_names[i], "telecom", "hn", *supported, now)
+            .await?;
+    }
+    Ok(())
+}
+
+async fn seed_region(
+    db: &SqlitePool,
+    province_code: &str,
+    province_name: &str,
+    city_code: &str,
+    city_alias: &str,
+    city_name: &str,
+    operator: &str,
+    profile_id: &str,
+    supported: bool,
+    now: i64,
+) -> Result<(), String> {
+    let notes = if supported {
+        ""
+    } else {
+        "暂不支持：可先参考现有城市模板自行测试，并将结果反馈到 GitHub Issue #4"
+    };
+    sqlx::query(
+        "INSERT OR IGNORE INTO portal_regions
+         (province_code, province_name, city_code, city_alias, city_name, operator, profile_id, supported, notes, updated_at_ms)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+    )
+    .bind(province_code)
+    .bind(province_name)
+    .bind(city_code)
+    .bind(city_alias)
+    .bind(city_name)
+    .bind(operator)
+    .bind(profile_id)
+    .bind(if supported { 1 } else { 0 })
+    .bind(notes)
+    .bind(now)
+    .execute(db)
+    .await
+    .map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+fn unsupported_message(province: &str, city: &str, operator: &str, suggested: &str) -> String {
+    let label = if city.is_empty() {
+        format!("{}（{}）", province, operator)
+    } else {
+        format!("{}{}（{}）", province, city, operator)
+    };
+    let template = if suggested.is_empty() {
+        "现有城市模板".to_string()
+    } else {
+        format!("现有城市模板 `{}` ", suggested)
+    };
+    format!(
+        "暂不支持 {label}。建议先参考{template}自行测试线路是否可用，并将测试结果提交到 {}，验证后再升级支持。",
+        ISSUE_FEEDBACK_URL
+    )
+}
+
+/// Resolve the effective portal profile and location for an official interface.
+///
+/// Legacy rows without province/city inherit them from the profile: `gd` keeps
+/// the historical Dongguan default (or uses `service_region` when it names a
+/// supported city), `hn` resolves to Changde. A city whose catalog row is
+/// missing or not yet supported returns an actionable message.
+pub async fn resolve_portal(
+    db: &SqlitePool,
+    profile_id: &str,
+    province_code: &str,
+    city_code: &str,
+    operator: &str,
+    service_region: &str,
+) -> Result<ResolvedPortal, String> {
+    let profile_id = {
+        let v = profile_id.trim().to_ascii_lowercase();
+        if v.is_empty() {
+            "gd".to_string()
+        } else {
+            v
+        }
+    };
+    let profile = get_profile(db, &profile_id)
+        .await?
+        .ok_or_else(|| {
+            format!(
+                "未找到门户档案 `{}`；请先在「设置 → 多运营商支持」中配置该档案，或参考现有城市模板测试后反馈到 {}",
+                profile_id, ISSUE_FEEDBACK_URL
+            )
+        })?;
+    if !profile.enabled {
+        return Err(format!("门户档案 `{}` 已停用", profile.id));
+    }
+
+    let mut province = normalize_code(province_code);
+    if province.is_empty() {
+        province = profile.province_code.trim().to_ascii_uppercase();
+    }
+    let mut city = normalize_code(city_code);
+    let op = {
+        let v = normalize_operator(operator);
+        if v.is_empty() {
+            profile.operator.clone()
+        } else {
+            v
+        }
+    };
+
+    // Legacy rows: derive the city from service_region (DG/GZ/CD/...) or the
+    // historical default when the profile covers a single/known city.
+    if city.is_empty() {
+        let hint = normalize_code(service_region);
+        if !hint.is_empty() {
+            if let Some(found) = find_region_by_city(db, &province, &hint, &op).await? {
+                city = found.city_code;
+            }
+        }
+        if city.is_empty() {
+            city = match profile.id.as_str() {
+                "gd" => "441900".to_string(), // historical Dongguan default
+                "hn" => "430700".to_string(), // Changde
+                _ => {
+                    let rows = list_regions(db).await?;
+                    let supported: Vec<_> = rows
+                        .into_iter()
+                        .filter(|r| r.profile_id == profile.id && r.supported)
+                        .collect();
+                    if supported.len() == 1 {
+                        supported[0].city_code.clone()
+                    } else {
+                        return Err(format!(
+                            "档案 `{}` 覆盖多个城市，请选择省份与城市",
+                            profile.id
+                        ));
+                    }
+                }
+            };
+        }
+    }
+
+    let region = find_region_by_city(db, &province, &city, &op)
+        .await?
+        .ok_or_else(|| unsupported_message(&province, &city, &op, &profile.id))?;
+    if !region.supported {
+        let suggested = if region.profile_id.is_empty() {
+            profile.id.clone()
+        } else {
+            region.profile_id.clone()
+        };
+        return Err(unsupported_message(
+            &region.province_name,
+            &region.city_name,
+            &region.operator,
+            &suggested,
+        ));
+    }
+    let effective_profile_id = if region.profile_id.is_empty() {
+        profile.id.clone()
+    } else {
+        region.profile_id.clone()
+    };
+    let effective_profile = get_profile(db, &effective_profile_id)
+        .await?
+        .ok_or_else(|| format!("地区绑定的门户档案 `{}` 不存在", effective_profile_id))?;
+    if !effective_profile.enabled {
+        return Err(format!("门户档案 `{}` 已停用", effective_profile.id));
+    }
+    Ok(ResolvedPortal {
+        profile: effective_profile,
+        province_code: region.province_code.clone(),
+        province_name: region.province_name.clone(),
+        city_code: region.city_code.clone(),
+        city_alias: region.city_alias.clone(),
+        city_name: region.city_name.clone(),
+        operator: region.operator.clone(),
+    })
+}
+
+// ============================================================================
+// Console CRUD API
+// ============================================================================
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(default)]
+pub struct ProfileInput {
+    pub id: Option<String>,
+    pub name: Option<String>,
+    pub operator: Option<String>,
+    pub platform: Option<String>,
+    pub auth_kind: Option<String>,
+    pub province_code: Option<String>,
+    pub config: Option<Value>,
+    pub enabled: Option<bool>,
+    pub notes: Option<String>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(default)]
+pub struct RegionInput {
+    pub province_code: Option<String>,
+    pub province_name: Option<String>,
+    pub city_code: Option<String>,
+    pub city_alias: Option<String>,
+    pub city_name: Option<String>,
+    pub operator: Option<String>,
+    pub profile_id: Option<String>,
+    pub supported: Option<bool>,
+    pub notes: Option<String>,
+}
+
+fn validate_profile_id(id: &str) -> Result<(), String> {
+    if !(2..=48).contains(&id.len())
+        || !id
+            .chars()
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_' || c == '-')
+    {
+        return Err("档案 id 必须为 2-48 位小写字母、数字、下划线或连字符".into());
+    }
+    Ok(())
+}
+
+/// Validate the subset of profile config that the compiled auth primitive
+/// requires. Invalid rows must never be persisted: a broken profile would make
+/// every interface bound to it fail on its next capture.
+fn validate_profile_config(auth_kind: &str, config: &Value) -> Result<(), String> {
+    let Some(obj) = config.as_object() else {
+        return Err("config 必须是 JSON 对象".into());
+    };
+    let check_url = |key: &str, required: bool| -> Result<(), String> {
+        match obj.get(key).and_then(|v| v.as_str()) {
+            Some(v) => {
+                let v = v.trim();
+                if !(v.starts_with("http://") || v.starts_with("https://")) {
+                    return Err(format!("config.{key} 必须以 http:// 或 https:// 开头"));
+                }
+                Ok(())
+            }
+            None if required => Err(format!("config.{key} 必填")),
+            None => Ok(()),
+        }
+    };
+    let check_path = |key: &str, required: bool| -> Result<(), String> {
+        match obj.get(key).and_then(|v| v.as_str()) {
+            Some(v) => {
+                if !v.trim().starts_with('/') {
+                    return Err(format!("config.{key} 必须以 / 开头"));
+                }
+                Ok(())
+            }
+            None if required => Err(format!("config.{key} 必填")),
+            None => Ok(()),
+        }
+    };
+    match auth_kind {
+        AUTH_KIND_EDS_OAUTH_DES3 => {
+            check_url("eds_url", false)?;
+            check_path("authorize_path", false)?;
+            check_path("token_path", false)?;
+            check_path("channel_list_path", false)?;
+        }
+        AUTH_KIND_JSON_INVENTORY => {
+            check_url("base_url", true)?;
+            check_path("channels_path", true)?;
+            check_path("playbill_path", true)?;
+            match obj.get("area_codes") {
+                Some(Value::Array(a)) if !a.is_empty() => {
+                    if a.iter().any(|x| !x.is_string()) {
+                        return Err("config.area_codes 必须是字符串数组".into());
+                    }
+                }
+                _ => return Err("config.area_codes 必须是非空字符串数组".into()),
+            }
+            if let Some(v) = obj.get("playbill_max_day").and_then(|v| v.as_u64()) {
+                if v < 7 {
+                    return Err("config.playbill_max_day 不能小于 7".into());
+                }
+            }
+            if let Some(v) = obj.get("playbill_max_span").and_then(|v| v.as_u64()) {
+                if v < 8 {
+                    return Err("config.playbill_max_span 不能小于 8".into());
+                }
+            }
+        }
+        _ => return Err(format!("不支持的鉴权类型 `{auth_kind}`")),
+    }
+    Ok(())
+}
+
+pub async fn upsert_profile(db: &SqlitePool, input: ProfileInput, forced_id: Option<&str>) -> Result<PortalProfile, String> {
+    let id = forced_id
+        .or(input.id.as_deref())
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase();
+    validate_profile_id(&id)?;
+    let existing = get_profile(db, &id).await?;
+    let name = input
+        .name
+        .or_else(|| existing.as_ref().map(|p| p.name.clone()))
+        .unwrap_or_default()
+        .trim()
+        .to_string();
+    if name.is_empty() {
+        return Err("档案名称不能为空".into());
+    }
+    let operator = normalize_operator(
+        input
+            .operator
+            .as_deref()
+            .or_else(|| existing.as_ref().map(|p| p.operator.as_str()))
+            .unwrap_or("telecom"),
+    );
+    if !OPERATORS.contains(&operator.as_str()) {
+        return Err(format!("不支持的运营商类型：{operator}"));
+    }
+    let auth_kind = input
+        .auth_kind
+        .as_deref()
+        .or_else(|| existing.as_ref().map(|p| p.auth_kind.as_str()))
+        .unwrap_or(AUTH_KIND_EDS_OAUTH_DES3)
+        .trim()
+        .to_ascii_lowercase();
+    if !AUTH_KINDS.contains(&auth_kind.as_str()) {
+        return Err(format!(
+            "不支持的鉴权类型 `{auth_kind}`（可用：{}）",
+            AUTH_KINDS.join(" | ")
+        ));
+    }
+    let province_code = normalize_code(
+        input
+            .province_code
+            .as_deref()
+            .or_else(|| existing.as_ref().map(|p| p.province_code.as_str()))
+            .unwrap_or(""),
+    );
+    let config = input
+        .config
+        .or_else(|| existing.as_ref().map(|p| p.config.clone()))
+        .unwrap_or_else(|| json!({}));
+    validate_profile_config(&auth_kind, &config)?;
+    let platform = input
+        .platform
+        .or_else(|| existing.as_ref().map(|p| p.platform.clone()))
+        .unwrap_or_default();
+    let notes = input
+        .notes
+        .or_else(|| existing.as_ref().map(|p| p.notes.clone()))
+        .unwrap_or_default();
+    let enabled = input
+        .enabled
+        .or_else(|| existing.as_ref().map(|p| p.enabled))
+        .unwrap_or(true);
+    let builtin = existing.as_ref().map(|p| p.builtin).unwrap_or(false);
+    let customized = if builtin { true } else { false };
+    let revision = existing.as_ref().map(|p| p.revision + 1).unwrap_or(1);
+    let now = now_ms();
+    sqlx::query(
+        "INSERT INTO portal_profiles
+         (id, name, operator, platform, auth_kind, province_code, config, enabled, builtin, customized, notes, revision, updated_at_ms)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+         ON CONFLICT(id) DO UPDATE SET
+           name=excluded.name, operator=excluded.operator, platform=excluded.platform,
+           auth_kind=excluded.auth_kind, province_code=excluded.province_code,
+           config=excluded.config, enabled=excluded.enabled, customized=excluded.customized,
+           notes=excluded.notes, revision=excluded.revision, updated_at_ms=excluded.updated_at_ms",
+    )
+    .bind(&id)
+    .bind(&name)
+    .bind(&operator)
+    .bind(&platform)
+    .bind(&auth_kind)
+    .bind(&province_code)
+    .bind(config.to_string())
+    .bind(if enabled { 1 } else { 0 })
+    .bind(if builtin { 1 } else { 0 })
+    .bind(if customized { 1 } else { 0 })
+    .bind(&notes)
+    .bind(revision)
+    .bind(now)
+    .execute(db)
+    .await
+    .map_err(|e| e.to_string())?;
+    let saved = get_profile(db, &id)
+        .await?
+        .ok_or_else(|| "保存档案后读取失败".to_string())?;
+    let _ = sqlx::query(
+        "INSERT INTO portal_profile_revisions (profile_id, revision, snapshot, created_at_ms)
+         VALUES (?, ?, ?, ?)",
+    )
+    .bind(&saved.id)
+    .bind(saved.revision)
+    .bind(serde_json::to_string(&saved).unwrap_or_else(|_| "{}".into()))
+    .bind(now)
+    .execute(db)
+    .await;
+    Ok(saved)
+}
+
+/// List saved revisions of one profile (newest first).
+pub async fn list_profile_revisions(
+    db: &SqlitePool,
+    id: &str,
+) -> Result<Vec<Value>, String> {
+    let rows: Vec<(i64, String, i64)> = sqlx::query_as(
+        "SELECT revision, snapshot, created_at_ms FROM portal_profile_revisions
+         WHERE profile_id = ? ORDER BY revision DESC, id DESC LIMIT 50",
+    )
+    .bind(id.trim().to_ascii_lowercase())
+    .fetch_all(db)
+    .await
+    .map_err(|e| e.to_string())?;
+    Ok(rows
+        .into_iter()
+        .map(|(revision, snapshot, created_at_ms)| {
+            let profile: Value = serde_json::from_str(&snapshot).unwrap_or(Value::Null);
+            json!({"revision": revision, "created_at_ms": created_at_ms, "profile": profile})
+        })
+        .collect())
+}
+
+/// Restore a saved revision by creating a new revision with the old content.
+pub async fn rollback_profile(
+    db: &SqlitePool,
+    id: &str,
+    revision: i64,
+) -> Result<PortalProfile, String> {
+    let id = id.trim().to_ascii_lowercase();
+    let snapshot: Option<String> = sqlx::query_scalar(
+        "SELECT snapshot FROM portal_profile_revisions WHERE profile_id = ? AND revision = ? ORDER BY id DESC LIMIT 1",
+    )
+    .bind(&id)
+    .bind(revision)
+    .fetch_optional(db)
+    .await
+    .map_err(|e| e.to_string())?;
+    let Some(snapshot) = snapshot else {
+        return Err(format!("档案 `{id}` 不存在版本 r{revision}"));
+    };
+    let old: PortalProfile = serde_json::from_str(&snapshot)
+        .map_err(|e| format!("版本快照损坏：{e}"))?;
+    upsert_profile(
+        db,
+        ProfileInput {
+            id: Some(old.id),
+            name: Some(old.name),
+            operator: Some(old.operator),
+            platform: Some(old.platform),
+            auth_kind: Some(old.auth_kind),
+            province_code: Some(old.province_code),
+            config: Some(old.config),
+            enabled: Some(old.enabled),
+            notes: Some(old.notes),
+        },
+        None,
+    )
+    .await
+}
+
+pub async fn delete_profile(db: &SqlitePool, id: &str) -> Result<(), String> {
+    let id = id.trim().to_ascii_lowercase();
+    let Some(profile) = get_profile(db, &id).await? else {
+        return Err("档案不存在".into());
+    };
+    if profile.builtin {
+        return Err("内置档案不可删除，可停用或编辑其配置".into());
+    }
+    let refs: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM portal_regions WHERE profile_id = ?")
+        .bind(&id)
+        .fetch_one(db)
+        .await
+        .map_err(|e| e.to_string())?;
+    if refs > 0 {
+        return Err(format!("仍有 {refs} 个城市引用该档案，请先改绑后再删除"));
+    }
+    sqlx::query("DELETE FROM portal_profiles WHERE id = ?")
+        .bind(&id)
+        .execute(db)
+        .await
+        .map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+pub async fn upsert_region(db: &SqlitePool, input: RegionInput) -> Result<PortalRegion, String> {
+    let province_code = normalize_code(input.province_code.as_deref().unwrap_or(""));
+    let province_name = input.province_name.unwrap_or_default().trim().to_string();
+    let city_code = normalize_code(input.city_code.as_deref().unwrap_or(""));
+    let city_alias = normalize_code(input.city_alias.as_deref().unwrap_or(""));
+    let city_name = input.city_name.unwrap_or_default().trim().to_string();
+    let operator = normalize_operator(input.operator.as_deref().unwrap_or("telecom"));
+    let profile_id = input.profile_id.unwrap_or_default().trim().to_ascii_lowercase();
+    let supported = input.supported.unwrap_or(false);
+    let notes = input.notes.unwrap_or_default().trim().to_string();
+    if province_code.is_empty()
+        || province_name.is_empty()
+        || city_code.is_empty()
+        || city_name.is_empty()
+    {
+        return Err("省份代码、省份名称、城市代码与城市名称必填".into());
+    }
+    if !OPERATORS.contains(&operator.as_str()) {
+        return Err(format!("不支持的运营商类型：{operator}"));
+    }
+    if supported && profile_id.is_empty() {
+        return Err("标记为已支持时必须指定门户档案".into());
+    }
+    if !profile_id.is_empty() {
+        let Some(profile) = get_profile(db, &profile_id).await? else {
+            return Err(format!("门户档案 `{profile_id}` 不存在"));
+        };
+        if !profile.province_code.is_empty()
+            && !profile.province_code.eq_ignore_ascii_case(&province_code)
+        {
+            return Err(format!(
+                "门户档案 `{profile_id}` 归属 {}，不能绑定到 {}",
+                profile.province_code, province_code
+            ));
+        }
+        if supported && !profile.enabled {
+            return Err(format!("门户档案 `{profile_id}` 已停用，不能标记为已支持"));
+        }
+    }
+    // City aliases must be unique within one province + operator.
+    if !city_alias.is_empty() {
+        let rows = sqlx::query(
+            "SELECT city_code, city_alias FROM portal_regions WHERE province_code = ? AND operator = ?",
+        )
+        .bind(&province_code)
+        .bind(&operator)
+        .fetch_all(db)
+        .await
+        .map_err(|e| e.to_string())?;
+        use sqlx::Row;
+        for row in rows {
+            let code: String = row.try_get("city_code").map_err(|e| e.to_string())?;
+            let alias: String = row.try_get("city_alias").unwrap_or_default();
+            if code != city_code && alias.eq_ignore_ascii_case(&city_alias) {
+                return Err(format!("城市别名 `{city_alias}` 已被 {code} 使用"));
+            }
+        }
+    }
+    let now = now_ms();
+    sqlx::query(
+        "INSERT INTO portal_regions
+         (province_code, province_name, city_code, city_alias, city_name, operator, profile_id, supported, notes, updated_at_ms)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+         ON CONFLICT(province_code, city_code, operator) DO UPDATE SET
+           province_name=excluded.province_name, city_alias=excluded.city_alias,
+           city_name=excluded.city_name, profile_id=excluded.profile_id,
+           supported=excluded.supported, notes=excluded.notes, updated_at_ms=excluded.updated_at_ms",
+    )
+    .bind(&province_code)
+    .bind(&province_name)
+    .bind(&city_code)
+    .bind(&city_alias)
+    .bind(&city_name)
+    .bind(&operator)
+    .bind(&profile_id)
+    .bind(if supported { 1 } else { 0 })
+    .bind(&notes)
+    .bind(now)
+    .execute(db)
+    .await
+    .map_err(|e| e.to_string())?;
+    get_region(db, &province_code, &city_code, &operator)
+        .await?
+        .ok_or_else(|| "保存地区后读取失败".to_string())
+}
+
+pub async fn delete_region(
+    db: &SqlitePool,
+    province_code: &str,
+    city_code: &str,
+    operator: &str,
+) -> Result<(), String> {
+    let n = sqlx::query(
+        "DELETE FROM portal_regions WHERE province_code = ? AND city_code = ? AND operator = ?",
+    )
+    .bind(normalize_code(province_code))
+    .bind(normalize_code(city_code))
+    .bind(normalize_operator(operator))
+    .execute(db)
+    .await
+    .map_err(|e| e.to_string())?
+    .rows_affected();
+    if n == 0 {
+        return Err("地区条目不存在".into());
+    }
+    Ok(())
+}
+
+/// GET /api/portal/profiles — profiles + region catalog for the console.
+pub async fn api_list(State(state): State<Arc<AppState>>) -> impl IntoResponse {
+    match (
+        list_profiles(&state.db).await,
+        list_regions(&state.db).await,
+        list_lines(&state.db).await,
+    ) {
+        (Ok(profiles), Ok(regions), Ok(lines)) => ApiResponse::success(json!({
+            "profiles": profiles,
+            "regions": regions,
+            "lines": lines,
+            "auth_kinds": AUTH_KINDS,
+            "operators": OPERATORS,
+            "feedback_url": ISSUE_FEEDBACK_URL,
+        }))
+        .into_response(),
+        (Err(e), _, _) | (_, Err(e), _) | (_, _, Err(e)) => {
+            ApiResponse::<Value>::error(e).into_response()
+        }
+    }
+}
+
+/// GET /api/portal/profiles/:id/revisions
+pub async fn api_profile_revisions(
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<String>,
+) -> impl IntoResponse {
+    if get_profile(&state.db, &id).await.ok().flatten().is_none() {
+        return ApiResponse::<Value>::error_with_status(StatusCode::NOT_FOUND, "档案不存在")
+            .into_response();
+    }
+    match list_profile_revisions(&state.db, &id).await {
+        Ok(revisions) => ApiResponse::success(json!({"revisions": revisions})).into_response(),
+        Err(e) => ApiResponse::<Value>::error(e).into_response(),
+    }
+}
+
+/// POST /api/portal/profiles/:id/rollback — body `{"revision": N}`
+pub async fn api_profile_rollback(
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<String>,
+    Json(body): Json<Value>,
+) -> impl IntoResponse {
+    let revision = body.get("revision").and_then(|v| v.as_i64()).unwrap_or(0);
+    if revision <= 0 {
+        return ApiResponse::<Value>::error_with_status(StatusCode::BAD_REQUEST, "revision 必填")
+            .into_response();
+    }
+    match rollback_profile(&state.db, &id, revision).await {
+        Ok(profile) => ApiResponse::success(json!({"profile": profile})).into_response(),
+        Err(e) => ApiResponse::<Value>::error_with_status(StatusCode::BAD_REQUEST, e).into_response(),
+    }
+}
+
+/// GET /api/portal/lines — list line bindings.
+pub async fn api_list_lines(State(state): State<Arc<AppState>>) -> impl IntoResponse {
+    match list_lines(&state.db).await {
+        Ok(lines) => ApiResponse::success(json!({"lines": lines})).into_response(),
+        Err(e) => ApiResponse::<Value>::error(e).into_response(),
+    }
+}
+
+/// POST /api/portal/lines — create or update one line binding.
+pub async fn api_upsert_line(
+    State(state): State<Arc<AppState>>,
+    Json(input): Json<LineInput>,
+) -> impl IntoResponse {
+    match upsert_line(&state.db, input, None).await {
+        Ok(line) => ApiResponse::success(json!({"line": line})).into_response(),
+        Err(e) => ApiResponse::<Value>::error_with_status(StatusCode::BAD_REQUEST, e).into_response(),
+    }
+}
+
+/// PUT /api/portal/lines/:id
+pub async fn api_update_line(
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<i64>,
+    Json(input): Json<LineInput>,
+) -> impl IntoResponse {
+    match upsert_line(&state.db, input, Some(id)).await {
+        Ok(line) => ApiResponse::success(json!({"line": line})).into_response(),
+        Err(e) => ApiResponse::<Value>::error_with_status(StatusCode::BAD_REQUEST, e).into_response(),
+    }
+}
+
+/// DELETE /api/portal/lines/:id
+pub async fn api_delete_line(
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<i64>,
+) -> impl IntoResponse {
+    match delete_line(&state.db, id).await {
+        Ok(()) => ApiResponse::success(json!({"deleted": id})).into_response(),
+        Err(e) => ApiResponse::<Value>::error_with_status(StatusCode::BAD_REQUEST, e).into_response(),
+    }
+}
+
+/// POST /api/portal/profiles — create or update one profile.
+pub async fn api_upsert_profile(
+    State(state): State<Arc<AppState>>,
+    Json(input): Json<ProfileInput>,
+) -> impl IntoResponse {
+    match upsert_profile(&state.db, input, None).await {
+        Ok(p) => ApiResponse::success(json!({"profile": p})).into_response(),
+        Err(e) => ApiResponse::<Value>::error_with_status(StatusCode::BAD_REQUEST, e).into_response(),
+    }
+}
+
+/// PUT /api/portal/profiles/:id — update one profile by path id.
+pub async fn api_update_profile(
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<String>,
+    Json(input): Json<ProfileInput>,
+) -> impl IntoResponse {
+    match upsert_profile(&state.db, input, Some(&id)).await {
+        Ok(p) => ApiResponse::success(json!({"profile": p})).into_response(),
+        Err(e) => ApiResponse::<Value>::error_with_status(StatusCode::BAD_REQUEST, e).into_response(),
+    }
+}
+
+/// DELETE /api/portal/profiles/:id
+pub async fn api_delete_profile(
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<String>,
+) -> impl IntoResponse {
+    match delete_profile(&state.db, &id).await {
+        Ok(()) => ApiResponse::success(json!({"deleted": id})).into_response(),
+        Err(e) => ApiResponse::<Value>::error_with_status(StatusCode::BAD_REQUEST, e).into_response(),
+    }
+}
+
+/// POST /api/portal/regions — create or update one province/city/operator row.
+pub async fn api_upsert_region(
+    State(state): State<Arc<AppState>>,
+    Json(input): Json<RegionInput>,
+) -> impl IntoResponse {
+    match upsert_region(&state.db, input).await {
+        Ok(r) => ApiResponse::success(json!({"region": r})).into_response(),
+        Err(e) => ApiResponse::<Value>::error_with_status(StatusCode::BAD_REQUEST, e).into_response(),
+    }
+}
+
+/// DELETE /api/portal/regions/:province/:city/:operator
+pub async fn api_delete_region(
+    State(state): State<Arc<AppState>>,
+    Path((province, city, operator)): Path<(String, String, String)>,
+) -> impl IntoResponse {
+    match delete_region(&state.db, &province, &city, &operator).await {
+        Ok(()) => ApiResponse::success(json!({"deleted": true})).into_response(),
+        Err(e) => ApiResponse::<Value>::error_with_status(StatusCode::BAD_REQUEST, e).into_response(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use sqlx::sqlite::SqlitePoolOptions;
+
+    async fn pool() -> SqlitePool {
+        let p = SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect("sqlite::memory:")
+            .await
+            .unwrap();
+        omni_core_logic::database::run_migrations(&p).await.unwrap();
+        seed_builtins(&p).await.unwrap();
+        p
+    }
+
+    #[tokio::test]
+    async fn seeds_supported_cities_and_rejects_unsupported_ones() {
+        let db = pool().await;
+        let dg = resolve_portal(&db, "gd", "GD", "DG", "", "").await.unwrap();
+        assert_eq!(dg.city_name, "东莞");
+        assert_eq!(dg.profile.id, "gd");
+        let gz = resolve_portal(&db, "gd", "GD", "GZ", "telecom", "").await.unwrap();
+        assert_eq!(gz.city_name, "广州");
+        let cd = resolve_portal(&db, "hn", "HN", "CD", "telecom", "").await.unwrap();
+        assert_eq!(cd.city_name, "常德");
+
+        let err = resolve_portal(&db, "gd", "GD", "SZ", "telecom", "").await.unwrap_err();
+        assert!(err.contains("暂不支持"), "{err}");
+        assert!(err.contains("issues/4"), "{err}");
+        assert!(err.contains("自行测试"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn legacy_empty_city_resolves_from_service_region_or_default() {
+        let db = pool().await;
+        let gd = resolve_portal(&db, "gd", "", "", "", "GZ").await.unwrap();
+        assert_eq!(gd.city_alias, "GZ");
+        let legacy = resolve_portal(&db, "gd", "", "", "", "").await.unwrap();
+        assert_eq!(legacy.city_alias, "DG");
+        let hn = resolve_portal(&db, "hn", "", "", "", "").await.unwrap();
+        assert_eq!(hn.city_alias, "CD");
+    }
+
+    #[tokio::test]
+    async fn console_can_add_profile_and_enable_city() {
+        let db = pool().await;
+        let p = upsert_profile(
+            &db,
+            ProfileInput {
+                id: Some("gd_test".into()),
+                name: Some("测试档案".into()),
+                auth_kind: Some(AUTH_KIND_JSON_INVENTORY.into()),
+                province_code: Some("GD".into()),
+                config: Some(json!({
+                    "base_url": "http://127.0.0.1:1",
+                    "channels_path": "/channels",
+                    "playbill_path": "/playbill",
+                    "area_codes": ["430700000000"]
+                })),
+                ..Default::default()
+            },
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(p.revision, 1);
+        upsert_region(
+            &db,
+            RegionInput {
+                province_code: Some("GD".into()),
+                province_name: Some("广东".into()),
+                city_code: Some("440300".into()),
+                city_alias: Some("SZ".into()),
+                city_name: Some("深圳".into()),
+                operator: Some("telecom".into()),
+                profile_id: Some("gd_test".into()),
+                supported: Some(true),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        let sz = resolve_portal(&db, "gd", "GD", "SZ", "telecom", "").await.unwrap();
+        assert_eq!(sz.profile.id, "gd_test");
+        assert!(delete_profile(&db, "gd").await.is_err());
+    }
+    #[tokio::test]
+    async fn line_binding_resolves_city_then_province_and_rejects_duplicates() {
+        let db = pool().await;
+        let city = upsert_line(
+            &db,
+            LineInput {
+                province_code: Some("GD".into()),
+                city_code: Some("441900".into()),
+                operator: Some("telecom".into()),
+                level: Some("city".into()),
+                profile_id: Some("gd".into()),
+                interface: Some("ppp0".into()),
+                unicast_interface: Some("ppp1".into()),
+                ..Default::default()
+            },
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(city.interface, "ppp0");
+        let resolved = resolve_line_for_location(&db, "GD", "DG", "telecom", 0)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(resolved.id, city.id);
+        assert_eq!(
+            portal_egress_for(&db, "GD", "DG", "telecom", 0).await.unwrap().as_deref(),
+            Some("ppp0")
+        );
+        // Unsupported city falls back to the province default when present.
+        let prov = upsert_line(
+            &db,
+            LineInput {
+                province_code: Some("GD".into()),
+                city_code: Some(String::new()),
+                operator: Some("telecom".into()),
+                level: Some("province".into()),
+                interface: Some("ppp9".into()),
+                ..Default::default()
+            },
+            None,
+        )
+        .await
+        .unwrap();
+        let sz = resolve_line_for_location(&db, "GD", "SZ", "telecom", 0)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(sz.id, prov.id);
+        assert_eq!(sz.interface, "ppp9");
+        // Duplicate city key is rejected.
+        let dup = upsert_line(
+            &db,
+            LineInput {
+                province_code: Some("GD".into()),
+                city_code: Some("441900".into()),
+                operator: Some("telecom".into()),
+                level: Some("city".into()),
+                interface: Some("ppp2".into()),
+                ..Default::default()
+            },
+            None,
+        )
+        .await;
+        assert!(dup.is_err());
+        delete_line(&db, city.id).await.unwrap();
+        assert!(get_line(&db, city.id).await.unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn profile_revisions_can_be_listed_and_rolled_back() {
+        let db = pool().await;
+        let make = |base: &str| ProfileInput {
+            id: Some("rev_test".into()),
+            name: Some("版本测试".into()),
+            auth_kind: Some(AUTH_KIND_JSON_INVENTORY.into()),
+            province_code: Some("GD".into()),
+            config: Some(json!({
+                "base_url": base,
+                "channels_path": "/c",
+                "playbill_path": "/p",
+                "area_codes": ["440000000000"]
+            })),
+            ..Default::default()
+        };
+        upsert_profile(&db, make("http://127.0.0.1:1"), None).await.unwrap();
+        upsert_profile(&db, make("http://127.0.0.1:2"), None).await.unwrap();
+        let revs = list_profile_revisions(&db, "rev_test").await.unwrap();
+        assert!(revs.len() >= 2);
+        assert_eq!(revs[0]["revision"], 2);
+        let restored = rollback_profile(&db, "rev_test", 1).await.unwrap();
+        assert_eq!(restored.revision, 3);
+        assert_eq!(restored.config["base_url"], "http://127.0.0.1:1");
+        // Invalid configs are rejected before persistence.
+        let bad = upsert_profile(
+            &db,
+            ProfileInput {
+                id: Some("bad_profile".into()),
+                name: Some("坏档案".into()),
+                auth_kind: Some(AUTH_KIND_JSON_INVENTORY.into()),
+                province_code: Some("GD".into()),
+                config: Some(json!({"base_url": "ftp://x"})),
+                ..Default::default()
+            },
+            None,
+        )
+        .await;
+        assert!(bad.is_err());
+    }
+
+}

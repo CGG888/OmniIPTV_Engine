@@ -467,6 +467,115 @@ pub async fn run_migrations(pool: &Pool<Sqlite>) -> Result<(), sqlx::Error> {
     .execute(pool)
     .await?;
 
+    // Data-driven operator portal profiles and the province/city/operator
+    // support catalog. The engine code only implements generic auth/transport
+    // primitives (`auth_kind`); concrete operators live in these rows and can
+    // be edited from the console without rebuilding the binary.
+    sqlx::query(
+        r#"
+        CREATE TABLE IF NOT EXISTS portal_profiles (
+            id TEXT PRIMARY KEY,
+            name TEXT NOT NULL,
+            operator TEXT NOT NULL DEFAULT 'telecom',
+            platform TEXT NOT NULL DEFAULT '',
+            auth_kind TEXT NOT NULL DEFAULT 'eds_oauth_des3',
+            province_code TEXT NOT NULL DEFAULT '',
+            config TEXT NOT NULL DEFAULT '{}',
+            enabled INTEGER NOT NULL DEFAULT 1,
+            builtin INTEGER NOT NULL DEFAULT 0,
+            customized INTEGER NOT NULL DEFAULT 0,
+            notes TEXT NOT NULL DEFAULT '',
+            revision INTEGER NOT NULL DEFAULT 1,
+            updated_at_ms INTEGER NOT NULL DEFAULT 0
+        )
+        "#,
+    )
+    .execute(pool)
+    .await?;
+    let pcols: Vec<String> =
+        sqlx::query_scalar("SELECT name FROM pragma_table_info('portal_profiles')")
+            .fetch_all(pool)
+            .await
+            .unwrap_or_default();
+    if !pcols.iter().any(|c| c == "customized") {
+        let _ = sqlx::query(
+            "ALTER TABLE portal_profiles ADD COLUMN customized INTEGER NOT NULL DEFAULT 0",
+        )
+        .execute(pool)
+        .await;
+    }
+    sqlx::query(
+        r#"
+        CREATE TABLE IF NOT EXISTS portal_regions (
+            province_code TEXT NOT NULL,
+            province_name TEXT NOT NULL,
+            city_code TEXT NOT NULL,
+            city_alias TEXT NOT NULL DEFAULT '',
+            city_name TEXT NOT NULL,
+            operator TEXT NOT NULL DEFAULT 'telecom',
+            profile_id TEXT NOT NULL DEFAULT '',
+            supported INTEGER NOT NULL DEFAULT 0,
+            notes TEXT NOT NULL DEFAULT '',
+            updated_at_ms INTEGER NOT NULL DEFAULT 0,
+            PRIMARY KEY (province_code, city_code, operator)
+        )
+        "#,
+    )
+    .execute(pool)
+    .await?;
+    // Data-driven line -> network interface bindings (province + city + operator).
+    // `interface` is the primary egress; the optional per-role columns override
+    // it for portal capture, multicast, unicast and FCC respectively.
+    sqlx::query(
+        r#"
+        CREATE TABLE IF NOT EXISTS line_bindings (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            province_code TEXT NOT NULL,
+            city_code TEXT NOT NULL,
+            operator TEXT NOT NULL DEFAULT 'telecom',
+            level TEXT NOT NULL DEFAULT 'city',
+            profile_id TEXT NOT NULL DEFAULT '',
+            interface TEXT NOT NULL DEFAULT '',
+            portal_interface TEXT NOT NULL DEFAULT '',
+            multicast_interface TEXT NOT NULL DEFAULT '',
+            unicast_interface TEXT NOT NULL DEFAULT '',
+            fcc_interface TEXT NOT NULL DEFAULT '',
+            priority INTEGER NOT NULL DEFAULT 100,
+            enabled INTEGER NOT NULL DEFAULT 1,
+            notes TEXT NOT NULL DEFAULT '',
+            created_at_ms INTEGER NOT NULL DEFAULT 0,
+            updated_at_ms INTEGER NOT NULL DEFAULT 0
+        )
+        "#,
+    )
+    .execute(pool)
+    .await?;
+    sqlx::query(
+        r#"
+        CREATE TABLE IF NOT EXISTS portal_profile_revisions (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            profile_id TEXT NOT NULL,
+            revision INTEGER NOT NULL,
+            snapshot TEXT NOT NULL,
+            created_at_ms INTEGER NOT NULL DEFAULT 0
+        )
+        "#,
+    )
+    .execute(pool)
+    .await?;
+    sqlx::query(
+        "CREATE INDEX IF NOT EXISTS idx_portal_profile_revisions_pid
+         ON portal_profile_revisions(profile_id, revision DESC)",
+    )
+    .execute(pool)
+    .await?;
+    sqlx::query(
+        "CREATE UNIQUE INDEX IF NOT EXISTS idx_line_bindings_key
+         ON line_bindings(province_code, city_code, operator, level)",
+    )
+    .execute(pool)
+    .await?;
+
     // Older builds created `iptv_interfaces` without the operator-auth columns;
     // SQLite has no `ADD COLUMN IF NOT EXISTS`, so migrate them in place.
     for (column, ddl) in [
@@ -506,6 +615,12 @@ pub async fn run_migrations(pool: &Pool<Sqlite>) -> Result<(), sqlx::Error> {
         ("last_success_at_ms", "INTEGER"),
         ("last_success_summary", "TEXT NOT NULL DEFAULT ''"),
         ("last_success_channels", "INTEGER NOT NULL DEFAULT 0"),
+        // Province / city / operator binding for the official portal profile.
+        // Empty on legacy rows: resolved from `portal_region` at runtime.
+        ("province_code", "TEXT NOT NULL DEFAULT ''"),
+        ("city_code", "TEXT NOT NULL DEFAULT ''"),
+        ("operator", "TEXT NOT NULL DEFAULT ''"),
+        ("line_id", "INTEGER NOT NULL DEFAULT 0"),
         // Per-interface catch-up rewrite profile (P1-2): empty = inherit the
         // global `[timeshift]` value.
         ("seek_name", "TEXT NOT NULL DEFAULT ''"),

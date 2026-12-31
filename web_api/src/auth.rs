@@ -56,6 +56,39 @@ pub struct EdsAuthConfig {
     /// Extra request headers, one `Name: value` per line.
     pub headers: String,
     pub timeout_secs: u64,
+    /// Data-driven endpoint paths from the portal profile (empty = built-in
+    /// default). These let a profile describe a different portal layout without
+    /// touching the compiled OAuth primitive.
+    pub authorize_path: String,
+    pub token_path: String,
+    pub channel_path: String,
+}
+
+impl EdsAuthConfig {
+    fn authorize_url(&self, base: &str) -> String {
+        let path = if self.authorize_path.trim().is_empty() {
+            "/EPG/oauth/v2/authorize"
+        } else {
+            self.authorize_path.trim()
+        };
+        format!("{}{}", base.trim_end_matches('/'), path)
+    }
+    fn token_url(&self, base: &str) -> String {
+        let path = if self.token_path.trim().is_empty() {
+            "/EPG/oauth/v2/token"
+        } else {
+            self.token_path.trim()
+        };
+        format!("{}{}", base.trim_end_matches('/'), path)
+    }
+    fn channel_url(&self, base: &str) -> String {
+        let path = if self.channel_path.trim().is_empty() {
+            "/EPG/jsp/getchannellistHWCTC.jsp"
+        } else {
+            self.channel_path.trim()
+        };
+        format!("{}{}", base.trim_end_matches('/'), path)
+    }
 }
 
 /// Successfully downloaded channel inventory page.
@@ -393,7 +426,7 @@ pub(crate) async fn open_operator_session(cfg: &EdsAuthConfig) -> Result<Operato
     notes.push(format!("EDS 跳转成功，EPG 节点 {}", base_url));
 
     // 2. One-time token.
-    let authorize_url = format!("{}/EPG/oauth/v2/authorize", base_url);
+    let authorize_url = cfg.authorize_url(&base_url);
     let response = jar_get(
         &client,
         &jar,
@@ -429,7 +462,7 @@ pub(crate) async fn open_operator_session(cfg: &EdsAuthConfig) -> Result<Operato
         cfg.account.trim(),
         cfg.stb_mac.trim(),
     );
-    let token_url = format!("{}/EPG/oauth/v2/token", base_url);
+    let token_url = cfg.token_url(&base_url);
     let response = jar_get(
         &client,
         &jar,
@@ -483,7 +516,7 @@ pub async fn fetch_channel_page(cfg: &EdsAuthConfig) -> Result<EdsChannelPage, S
     let session = open_operator_session(cfg).await?;
     let mut notes = session.notes.clone();
     // 4. Channel inventory page.
-    let page_url = format!("{}/EPG/jsp/getchannellistHWCTC.jsp", session.base_url);
+    let page_url = cfg.channel_url(&session.base_url);
     let response = session.post(&page_url).await?;
     let status = response.status();
     let content_type = response

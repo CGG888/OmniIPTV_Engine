@@ -71,6 +71,87 @@ pub const HN_UNICAST_LIVE_QUERY: &str = "zte_offset=30&ispcode=2";
 pub const HN_CATCHUP_QUERY: &str =
     "starttime=${(b)yyyyMMdd|UTC}T${(b)HHmmss|UTC}&endtime=${(e)yyyyMMdd|UTC}T${(e)HHmmss|UTC}";
 
+/// Endpoint/parameter set for the generic JSON inventory adapter
+/// (`auth_kind = json_inventory_v1`). Built-in defaults mirror the Changde
+/// portal; a `portal_profiles.config` row overrides any subset of fields.
+#[derive(Debug, Clone)]
+pub struct HunanPortalConfig {
+    pub base_url: String,
+    pub channels_path: String,
+    pub playbill_path: String,
+    pub version: String,
+    pub area_codes: Vec<String>,
+    pub live_query: String,
+    pub catchup_query: String,
+    pub playbill_max_day: u32,
+    pub playbill_max_span: u32,
+}
+
+impl Default for HunanPortalConfig {
+    fn default() -> Self {
+        Self {
+            base_url: HN_EPG_BASE.to_string(),
+            channels_path: HN_CHANNELS_PATH.to_string(),
+            playbill_path: HN_PLAYBILL_PATH.to_string(),
+            version: HN_VERSION.to_string(),
+            area_codes: HN_CHANGDE_AREA_CODES.iter().map(|s| s.to_string()).collect(),
+            live_query: HN_UNICAST_LIVE_QUERY.to_string(),
+            catchup_query: HN_CATCHUP_QUERY.to_string(),
+            playbill_max_day: HN_PLAYBILL_MAX_DAY,
+            playbill_max_span: HN_PLAYBILL_MAX_SPAN,
+        }
+    }
+}
+
+impl HunanPortalConfig {
+    pub fn from_value(v: &Value) -> Self {
+        let mut cfg = Self::default();
+        let Some(obj) = v.as_object() else { return cfg };
+        let str_of = |key: &str| obj.get(key).and_then(|x| x.as_str()).map(str::trim).filter(|s| !s.is_empty());
+        if let Some(s) = str_of("base_url") {
+            cfg.base_url = s.trim_end_matches('/').to_string();
+        }
+        if let Some(s) = str_of("channels_path") {
+            cfg.channels_path = s.to_string();
+        }
+        if let Some(s) = str_of("playbill_path") {
+            cfg.playbill_path = s.to_string();
+        }
+        if let Some(s) = str_of("version") {
+            cfg.version = s.to_string();
+        }
+        if let Some(s) = str_of("live_query") {
+            cfg.live_query = s.to_string();
+        }
+        if let Some(s) = str_of("catchup_query") {
+            cfg.catchup_query = s.to_string();
+        }
+        if let Some(arr) = obj.get("area_codes").and_then(|x| x.as_array()) {
+            let codes: Vec<String> = arr
+                .iter()
+                .filter_map(|x| x.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+                .collect();
+            if !codes.is_empty() {
+                cfg.area_codes = codes;
+            }
+        }
+        if let Some(n) = obj.get("playbill_max_day").and_then(|x| x.as_u64()) {
+            cfg.playbill_max_day = n.clamp(1, 60) as u32;
+        }
+        if let Some(n) = obj.get("playbill_max_span").and_then(|x| x.as_u64()) {
+            cfg.playbill_max_span = n.clamp(1, 90) as u32;
+        }
+        cfg
+    }
+
+    pub fn channels_url(&self) -> String {
+        format!("{}{}", self.base_url, self.channels_path)
+    }
+}
+
 fn de_string<'de, D>(deserializer: D) -> Result<String, D::Error>
 where
     D: Deserializer<'de>,
@@ -155,9 +236,10 @@ fn describe_req_err(url: &str, e: &reqwest::Error) -> String {
     format!("请求 {} 失败：{}", url, super::auth::describe_http_error(e))
 }
 
-fn channel_list_url(area_code: &str) -> String {
+fn channel_list_url(portal: &HunanPortalConfig, area_code: &str) -> String {
     format!(
-        "{HN_EPG_BASE}{HN_CHANNELS_PATH}?platform=IPTV%2B&includePlaybill=0&operator=1&videoType=1&version={HN_VERSION}&includeSubData=0&sortType=weight&rootCategoryId=&areaCode={area_code}"
+        "{}{}?platform=IPTV%2B&includePlaybill=0&operator=1&videoType=1&version={}&includeSubData=0&sortType=weight&rootCategoryId=&areaCode={area_code}",
+        portal.base_url, portal.channels_path, portal.version
     )
 }
 
@@ -230,14 +312,21 @@ fn has_fcc(play_url: &str) -> bool {
 /// variants. Individual area failures are recorded in `notes`; the merge still
 /// succeeds as long as at least one area answered.
 pub async fn fetch_channels(cfg: &super::auth::EdsAuthConfig) -> Result<HunanChannelPage, String> {
+    fetch_channels_with(cfg, &HunanPortalConfig::default()).await
+}
+
+pub async fn fetch_channels_with(
+    cfg: &super::auth::EdsAuthConfig,
+    portal: &HunanPortalConfig,
+) -> Result<HunanChannelPage, String> {
     let client = super::auth::build_client(cfg)?;
     let mut merged: Vec<HunanChannel> = Vec::new();
     let mut index: HashMap<String, usize> = HashMap::new();
     let mut bytes = 0usize;
     let mut ok_areas = 0usize;
     let mut errors: Vec<String> = Vec::new();
-    for area in HN_CHANGDE_AREA_CODES {
-        let url = channel_list_url(area);
+    for area in &portal.area_codes {
+        let url = channel_list_url(portal, area);
         let resp = client
             .get(&url)
             .send()
@@ -285,8 +374,8 @@ pub async fn fetch_channels(cfg: &super::auth::EdsAuthConfig) -> Result<HunanCha
     }
     if merged.is_empty() {
         return Err(format!(
-            "湖南电信频道清单抓取失败（{} 个区域均无有效数据）：{}",
-            HN_CHANGDE_AREA_CODES.len(),
+            "运营商 JSON 频道清单抓取失败（{} 个区域均无有效数据）：{}",
+            portal.area_codes.len(),
             errors.first().cloned().unwrap_or_default()
         ));
     }
@@ -353,6 +442,13 @@ fn split_play_url(raw: &str) -> (String, Option<(String, String)>) {
 /// `iptv_interface::build_playlist` (same shape as the Guangdong
 /// `CTCSetConfig('Channel', …)` attributes).
 pub(crate) fn to_portal_attrs(ch: &HunanChannel) -> HashMap<String, String> {
+    to_portal_attrs_with(ch, &HunanPortalConfig::default())
+}
+
+pub(crate) fn to_portal_attrs_with(
+    ch: &HunanChannel,
+    portal: &HunanPortalConfig,
+) -> HashMap<String, String> {
     let mut attrs = HashMap::new();
     let name = ch.channel_name.trim();
     let backup = ch.backup_play_url.trim();
@@ -368,7 +464,7 @@ pub(crate) fn to_portal_attrs(ch: &HunanChannel) -> HashMap<String, String> {
         urls.push(play_base);
     }
     if !backup.is_empty() {
-        urls.push(append_query(backup, HN_UNICAST_LIVE_QUERY));
+        urls.push(append_query(backup, &portal.live_query));
     }
     attrs.insert("ChannelURL".to_string(), urls.join("|"));
     if let Some((ip, port)) = fcc {
@@ -389,7 +485,7 @@ pub(crate) fn to_portal_attrs(ch: &HunanChannel) -> HashMap<String, String> {
     if record {
         attrs.insert(
             "TimeShiftURL".to_string(),
-            append_query(backup, HN_CATCHUP_QUERY),
+            append_query(backup, &portal.catchup_query),
         );
     }
     let categories: Vec<&str> = ch.category_id.split('|').map(str::trim).collect();
@@ -512,12 +608,22 @@ pub(crate) fn parse_playbill_programs(
 /// [`HN_PLAYBILL_MAX_DAY`] and the future side is trimmed so the span never
 /// exceeds [`HN_PLAYBILL_MAX_SPAN`].
 pub(crate) fn playbill_url(channel_id: &str, before_day: u32, after_day: u32) -> String {
-    let before = before_day.min(HN_PLAYBILL_MAX_DAY);
+    playbill_url_with(channel_id, before_day, after_day, &HunanPortalConfig::default())
+}
+
+pub(crate) fn playbill_url_with(
+    channel_id: &str,
+    before_day: u32,
+    after_day: u32,
+    portal: &HunanPortalConfig,
+) -> String {
+    let before = before_day.min(portal.playbill_max_day);
     let after = after_day
-        .min(HN_PLAYBILL_MAX_DAY)
-        .min(HN_PLAYBILL_MAX_SPAN.saturating_sub(before));
+        .min(portal.playbill_max_day)
+        .min(portal.playbill_max_span.saturating_sub(before));
     format!(
-        "{HN_EPG_BASE}{HN_PLAYBILL_PATH}?beforeDay={before}&afterDay={after}&channelId={channel_id}"
+        "{}{}?beforeDay={before}&afterDay={after}&channelId={channel_id}",
+        portal.base_url, portal.playbill_path
     )
 }
 
@@ -530,14 +636,25 @@ pub(crate) async fn fetch_playbills(
     before_day: u32,
     after_day: u32,
 ) -> (Vec<XmltvProgram>, usize, Vec<String>) {
+    fetch_playbills_with(cfg, tasks, before_day, after_day, &HunanPortalConfig::default()).await
+}
+
+pub(crate) async fn fetch_playbills_with(
+    cfg: &super::auth::EdsAuthConfig,
+    tasks: &[(String, String)],
+    before_day: u32,
+    after_day: u32,
+    portal: &HunanPortalConfig,
+) -> (Vec<XmltvProgram>, usize, Vec<String>) {
     let client = match super::auth::build_client(cfg) {
         Ok(c) => c,
         Err(e) => return (Vec::new(), 0, vec![e]),
     };
     let fetched = stream::iter(tasks.iter().cloned().map(|(cid, key)| {
         let client = &client;
+        let portal = portal.clone();
         async move {
-            let url = playbill_url(&cid, before_day, after_day);
+            let url = playbill_url_with(&cid, before_day, after_day, &portal);
             let resp = match client.get(&url).send().await {
                 Ok(r) => r,
                 Err(e) => return (cid, key, Err(describe_req_err(&url, &e))),
@@ -576,14 +693,21 @@ pub(crate) async fn fetch_playbills(
 /// Connectivity + resource probe for `auth-test` on the Hunan profile:
 /// channel inventory, one EPG pull and one official logo fetch.
 pub async fn probe(cfg: &super::auth::EdsAuthConfig) -> Result<HunanProbe, String> {
-    let page = fetch_channels(cfg).await?;
+    probe_with(cfg, &HunanPortalConfig::default()).await
+}
+
+pub async fn probe_with(
+    cfg: &super::auth::EdsAuthConfig,
+    portal: &HunanPortalConfig,
+) -> Result<HunanProbe, String> {
+    let page = fetch_channels_with(cfg, portal).await?;
     let mut notes = page.notes.clone();
     let sample: Vec<(String, String, usize)> = page
         .channels
         .iter()
         .take(10)
         .map(|c| {
-            let attrs = to_portal_attrs(c);
+            let attrs = to_portal_attrs_with(c, portal);
             let urls = attrs
                 .get("ChannelURL")
                 .map(|u| u.split('|').filter(|s| !s.trim().is_empty()).count())
@@ -601,7 +725,7 @@ pub async fn probe(cfg: &super::auth::EdsAuthConfig) -> Result<HunanProbe, Strin
         .find(|c| !c.channel_id.trim().is_empty())
     {
         let task = vec![(ch.channel_id.trim().to_string(), ch.channel_name.clone())];
-        let (progs, _, errs) = fetch_playbills(cfg, &task, 1, 1).await;
+        let (progs, _, errs) = fetch_playbills_with(cfg, &task, 1, 1, portal).await;
         if progs.is_empty() {
             if let Some(e) = errs.first() {
                 notes.push(format!("EPG 试抓失败：{}", e));

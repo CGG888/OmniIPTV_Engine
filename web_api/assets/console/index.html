@@ -453,7 +453,9 @@
       </div>
     </div>
     <div class="subtabs" role="tablist" aria-label="设置分区">
-      <button class="subtab active" data-subtab="net" type="button" role="tab" aria-selected="true">服务器 / 网络</button>
+      <button class="subtab active" data-subtab="server" type="button" role="tab" aria-selected="true">服务器</button>
+      <button class="subtab" data-subtab="net" type="button" role="tab" aria-selected="false">网络</button>
+      <button class="subtab" data-subtab="portal" type="button" role="tab" aria-selected="false">多运营商支持</button>
       <button class="subtab" data-subtab="snapshot" type="button" role="tab" aria-selected="false">视频快照</button>
       <button class="subtab" data-subtab="epg" type="button" role="tab" aria-selected="false">EPG / 台标</button>
       <button class="subtab" data-subtab="iptv" type="button" role="tab" aria-selected="false">运营商鉴权</button>
@@ -461,9 +463,9 @@
       <button class="subtab" data-subtab="watchdog" type="button" role="tab" aria-selected="false">看门狗 / 熔断</button>
       <button class="subtab" data-subtab="config" type="button" role="tab" aria-selected="false">配置文件</button>
     </div>
-    <div class="subpane active" data-subpane="net">
+    <div class="subpane active" data-subpane="server">
     <div class="panel">
-      <h2>服务器 / 网络参数 <span class="count">写 config.toml · 重启后生效</span></h2>
+      <h2>服务器参数 <span class="count">写 config.toml [server] · 重启后生效</span></h2>
       <div style="padding:4px 16px 12px">
         <div class="setting">
           <div>
@@ -504,6 +506,18 @@
           <input type="number" id="netUniIdle" min="5" max="3600" placeholder="30"
             style="width:120px;">
         </div>
+        <button class="primary" id="netSaveS" type="button" style="margin-top:12px">保存服务器参数</button>
+        <button id="netRestartS" type="button" style="margin-top:12px">重启引擎</button>
+        <span id="serverEffective" class="note" style="margin-left:10px"></span>
+        <div id="serverResult" class="result"></div>
+        <p class="note" style="padding:0 2px">只写 [server] 节（自动备份留 5 份），其它节不动；unicast_session_idle_secs 保存后即时生效，其余字段重启生效。</p>
+      </div>
+    </div>
+    </div>
+    <div class="subpane" data-subpane="net">
+    <div class="panel">
+      <h2>网络参数 <span class="count">写 config.toml [network] · 重启后生效</span></h2>
+      <div style="padding:4px 16px 12px">
         <div class="setting" style="border-top:1px solid var(--line)">
           <div>
             <div class="s-name">组播 TTL</div>
@@ -613,11 +627,97 @@
               style="width:300px;">
           </div>
         </div>
-        <button class="primary" id="netSave" type="button" style="margin-top:12px">保存服务器/网络参数</button>
+        <button class="primary" id="netSave" type="button" style="margin-top:12px">保存网络参数</button>
         <button id="netRestart" type="button" style="margin-top:12px">重启引擎</button>
         <span id="netEffective" class="note" style="margin-left:10px"></span>
         <div id="netResult" class="result"></div>
-        <p class="note" style="padding:0 2px">只写 [server] / [network] / [snapshot] 节（自动备份留 5 份），其它节不动；igmp_leave_delay_ms、unicast_session_idle_secs、质量探测参数与 [snapshot] 保存后即时生效；其余字段保存后自动重启生效。</p>
+        <p class="note" style="padding:0 2px">只写 [network] / [snapshot] 节（自动备份留 5 份），其它节不动；igmp_leave_delay_ms、质量探测参数与 [snapshot] 保存后即时生效；其余字段保存后自动重启生效。</p>
+      </div>
+    </div>
+    </div>
+    <div class="subpane" data-subpane="portal">
+    <div class="panel">
+      <h2>多运营商支持 <span class="count">数据模型 · 控制台即时生效</span></h2>
+      <div style="padding:4px 16px 12px">
+        <p class="note">引擎只保留通用协议原语；省市、运营商、鉴权端点与映射均存于数据表。当前仅开放已验证城市：广东·东莞、广东·广州、湖南·常德；其他城市会提示暂不支持，请先参考现有模板自测并反馈到 GitHub Issue #4。</p>
+        <div class="row" style="gap:8px;flex-wrap:wrap;align-items:center">
+          <button class="primary" id="portalReload" type="button">重新载入</button>
+          <button id="portalProfileNew" type="button">新建门户档案</button>
+          <span id="portalResult" class="note"></span>
+        </div>
+        <h3 style="margin:14px 0 6px">门户档案</h3>
+        <div style="overflow:auto"><table class="tbl" id="portalProfilesTable">
+          <thead><tr><th>ID</th><th>名称</th><th>运营商</th><th>鉴权类型</th><th>省份</th><th>状态</th><th>版本</th><th>操作</th></tr></thead>
+          <tbody id="portalProfilesBody"><tr><td colspan="8" class="note">加载中…</td></tr></tbody>
+        </table></div>
+        <div id="portalProfileEditor" style="display:none;border-top:1px solid var(--line);margin-top:12px;padding-top:10px">
+          <h3 style="margin:0 0 8px">编辑档案</h3>
+          <div class="row" style="gap:8px;flex-wrap:wrap">
+            <input type="text" id="portalProfileId" placeholder="档案 ID（小写字母/数字/_/-）" style="width:180px">
+            <input type="text" id="portalProfileName" placeholder="展示名称" style="width:220px">
+            <select id="portalProfileOperator" title="运营商"></select>
+            <input type="text" id="portalProfilePlatform" placeholder="平台/制式" style="width:140px">
+            <select id="portalProfileAuthKind" title="鉴权原语"></select>
+            <input type="text" id="portalProfileProvince" placeholder="归属省份代码，如 GD" style="width:160px">
+            <label class="switch" title="启用档案"><input type="checkbox" id="portalProfileEnabled" checked><span></span></label>
+          </div>
+          <div style="margin-top:8px">
+            <label class="iptv-label" for="portalProfileConfig">配置 JSON（端点/路径/区县码/查询模板/窗口上限）</label>
+            <textarea id="portalProfileConfig" rows="8" spellcheck="false" style="width:100%;font-family:monospace"></textarea>
+          </div>
+          <div class="row" style="gap:8px;margin-top:8px">
+            <input type="text" id="portalProfileNotes" placeholder="备注/支持范围说明" style="flex:1;min-width:260px">
+            <button class="primary" id="portalProfileSave" type="button">保存档案</button>
+            <button id="portalProfileCancel" type="button">取消</button>
+          </div>
+        </div>
+        <h3 style="margin:16px 0 6px">省市支持目录</h3>
+        <div style="overflow:auto"><table class="tbl" id="portalRegionsTable">
+          <thead><tr><th>省</th><th>市</th><th>别名</th><th>运营商</th><th>档案</th><th>支持</th><th>说明</th><th>操作</th></tr></thead>
+          <tbody id="portalRegionsBody"><tr><td colspan="8" class="note">加载中…</td></tr></tbody>
+        </table></div>
+        <div id="portalRegionEditor" style="display:none;border-top:1px solid var(--line);margin-top:12px;padding-top:10px">
+          <h3 style="margin:0 0 8px">编辑省市条目</h3>
+          <div class="row" style="gap:8px;flex-wrap:wrap">
+            <input type="text" id="portalRegionProvince" placeholder="省代码 如 GD" style="width:120px">
+            <input type="text" id="portalRegionProvinceName" placeholder="省名称 如 广东" style="width:140px">
+            <input type="text" id="portalRegionCity" placeholder="市代码 如 441900" style="width:140px">
+            <input type="text" id="portalRegionAlias" placeholder="别名 如 DG" style="width:100px">
+            <input type="text" id="portalRegionCityName" placeholder="市名称 如 东莞" style="width:140px">
+            <select id="portalRegionOperator" title="运营商"></select>
+            <select id="portalRegionProfile" title="门户档案"></select>
+            <label class="switch" title="标记为已支持"><input type="checkbox" id="portalRegionSupported"><span></span></label>
+            <input type="text" id="portalRegionNotes" placeholder="说明/提示" style="flex:1;min-width:220px">
+            <button class="primary" id="portalRegionSave" type="button">保存条目</button>
+            <button id="portalRegionCancel" type="button">取消</button>
+          </div>
+        </div>
+        <h3 style="margin:16px 0 6px">线路与网卡绑定 <button id="portalLineNew" type="button" style="margin-left:8px">新建线路绑定</button></h3>
+        <p class="note">按省市 + 运营商绑定 IPTV 口；鉴权抓取使用「抓取口」（留空用主口），单播/回看使用「单播口」，组播/FCC 预留对应覆盖口。未匹配时回退全局 [network] 网卡。</p>
+        <div style="overflow:auto"><table class="tbl" id="portalLinesTable">
+          <thead><tr><th>ID</th><th>省</th><th>市</th><th>运营商</th><th>层级</th><th>主口</th><th>抓取口</th><th>单播口</th><th>组播口</th><th>FCC 口</th><th>优先级</th><th>状态</th><th>操作</th></tr></thead>
+          <tbody id="portalLinesBody"><tr><td colspan="13" class="note">加载中…</td></tr></tbody>
+        </table></div>
+        <div id="portalLineEditor" style="display:none;border-top:1px solid var(--line);margin-top:12px;padding-top:10px">
+          <h3 style="margin:0 0 8px">编辑线路绑定</h3>
+          <div class="row" style="gap:8px;flex-wrap:wrap">
+            <input type="text" id="portalLineProvince" placeholder="省代码 如 GD" style="width:110px">
+            <input type="text" id="portalLineCity" placeholder="市代码（省级默认可空）" style="width:170px">
+            <select id="portalLineOperator" title="运营商"></select>
+            <select id="portalLineLevel" title="层级"><option value="city">市级</option><option value="province">全省默认</option></select>
+            <input type="text" id="portalLineProfile" placeholder="档案 id（可空）" style="width:130px">
+            <input type="text" id="portalLineIface" placeholder="主网卡 如 pppoe-IPTV" style="width:170px">
+            <input type="text" id="portalLinePortal" placeholder="抓取口（可选）" style="width:150px">
+            <input type="text" id="portalLineUnicast" placeholder="单播口（可选）" style="width:150px">
+            <input type="text" id="portalLineMulticast" placeholder="组播口（可选）" style="width:150px">
+            <input type="text" id="portalLineFcc" placeholder="FCC 口（可选）" style="width:150px">
+            <input type="number" id="portalLinePriority" placeholder="优先级 100" style="width:110px">
+            <label class="switch" title="启用线路"><input type="checkbox" id="portalLineEnabled" checked><span></span></label>
+            <input type="text" id="portalLineNotes" placeholder="备注" style="flex:1;min-width:180px">
+            <button class="primary" id="portalLineSave" type="button">保存线路</button>
+            <button id="portalLineCancel" type="button">取消</button>
+          </div>
+        </div>
       </div>
     </div>
     </div>
