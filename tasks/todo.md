@@ -6805,7 +6805,7 @@ Issue #4 / #5 与 README、地区支持说明缺少海南/上海适配器与 5 �
 - [x] 3. [web_api/core_network] 播放目录按 `line_bindings` 解析组播/FCC 网卡；`/play` 与裸 `/rtp` 使用元数据网卡并兼容旧前缀
 - [x] 4. [web_api] 启动时幂等清理存量源地址并回填元数据
 - [x] 5. [test] 新增单测并通过 WSL 全量测试
-- [ ] 6. [docs] 更新文档、提交推送
+- [x] 6. [docs] 更新文档、提交推送
 
 ## Review
 - 2026-12-31 22:20：步骤1-5完成，`cargo check --workspace --all-targets --locked` 通过，全量测试通过（omni_web_api 302 passed）。
