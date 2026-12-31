@@ -118,6 +118,51 @@
     }).join("");
   }
 
+  function renderRelations() {
+    var body = el("portalRelationsBody");
+    if (!body) return;
+    if (!lines.length) {
+      body.innerHTML = '<tr><td colspan="11" class="note">暂无线路绑定；请到「网络 → 线路绑定」新建，建立省市/运营商/档案与网卡的绑定关系</td></tr>';
+      return;
+    }
+    function profileName(id) {
+      var p = profiles.find(function (x) { return x.id === id; });
+      return p ? (p.id + " · " + p.name) : (id || "自动匹配");
+    }
+    function regionName(l) {
+      var r = regions.find(function (x) {
+        return x.province_code === l.province_code && x.city_code === l.city_code && x.operator === l.operator;
+      });
+      return r ? ((r.province_name || r.province_code) + " / " + r.city_name) : (l.province_code + " / " + (l.city_code || "全省"));
+    }
+    body.innerHTML = lines.map(function (l) {
+      return '<tr>' +
+        '<td><code>' + esc(l.line_key || '-') + '</code>' + (l.name ? ' · ' + esc(l.name) : '') + '</td>' +
+        '<td>' + esc(regionName(l)) + '</td>' +
+        '<td>' + esc(opLabel(l.operator)) + '</td>' +
+        '<td>' + esc(profileName(l.profile_id)) + '</td>' +
+        '<td>' + esc(l.portal_interface || l.interface || '继承') + '</td>' +
+        '<td>' + esc(l.multicast_interface || l.interface || '继承') + '</td>' +
+        '<td>' + esc(l.unicast_interface || l.interface || '继承') + '</td>' +
+        '<td>' + esc(l.fcc_interface || l.interface || '继承') + '</td>' +
+        '<td>' + (l.fallback_policy === "strict" ? "严格" : "回退全局") + '</td>' +
+        '<td>' + (l.enabled ? "启用" : "停用") + '</td>' +
+        '<td><button type="button" data-portal-act="goto-line" data-id="' + esc(l.id) + '">编辑线路</button></td>' +
+        '</tr>';
+    }).join("");
+  }
+
+  function gotoNetworkLines(lineId) {
+    var netBtn = document.querySelector('#pane-settings > .subtabs .subtab[data-subtab="net"]');
+    if (netBtn) netBtn.click();
+    var inner = document.querySelector('[data-subtab-scope="network"] .subtabs .subtab[data-subtab="net-lines"]');
+    if (inner) inner.click();
+    if (lineId) {
+      var line = lines.find(function (x) { return x.id === lineId; });
+      if (line) fillLineEditor(line);
+    }
+  }
+
   function fillLineEditor(l) {
     editingLineId = l ? l.id : 0;
     el("portalLineEditor").style.display = "block";
@@ -192,6 +237,7 @@
         renderProfiles();
         renderRegions();
         renderLines();
+        renderRelations();
         note(true, "已载入 " + profiles.length + " 个档案 / " + regions.length + " 个地区条目 / " + lines.length + " 条线路绑定");
       })
       .catch(function (e) { note(false, "读取多运营商数据失败：" + e.message); });
@@ -350,6 +396,8 @@
           return loadPortal();
         })
         .catch(function (e) { note(false, "删除线路失败：" + e.message); });
+    } else if (act === "goto-line") {
+      gotoNetworkLines(parseInt(btn.getAttribute("data-id"), 10) || 0);
     }
   }
 
@@ -364,12 +412,21 @@
     el("portalProfilesTable").addEventListener("click", onPortalClick);
     el("portalRegionsTable").addEventListener("click", onPortalClick);
     if (el("portalLinesTable")) el("portalLinesTable").addEventListener("click", onPortalClick);
+    if (el("portalRelationsTable")) el("portalRelationsTable").addEventListener("click", onPortalClick);
     if (el("portalLineSave")) el("portalLineSave").addEventListener("click", saveLine);
     if (el("portalLineCancel")) el("portalLineCancel").addEventListener("click", function () { el("portalLineEditor").style.display = "none"; });
     if (el("portalLineNew")) el("portalLineNew").addEventListener("click", function () { fillLineEditor(null); });
+    if (el("portalGotoLines")) el("portalGotoLines").addEventListener("click", function () { gotoNetworkLines(0); });
+    // Keep both views in sync whenever the user switches into the network or
+    // portal tabs; the underlying state is shared (loadPortal).
+    document.querySelectorAll('#pane-settings .subtab[data-subtab="net"], #pane-settings .subtab[data-subtab="portal"], [data-subtab-scope="network"] .subtab[data-subtab="net-lines"]').forEach(function (b) {
+      b.addEventListener("click", function () { loadPortal(); });
+    });
     window.omniiptvSubtabHooks = window.omniiptvSubtabHooks || {};
     window.omniiptvSubtabHooks.portal = loadPortal;
+    window.omniiptvSubtabHooks["net-lines"] = loadPortal;
     if (window.omniSubtabHooksReady) window.omniSubtabHooksReady();
+    loadPortal();
   }
 
   wirePortal();
