@@ -45,7 +45,7 @@ pub const KEY_EXPORT_TXT_PLAY_ENABLED: &str = "export_txt_play_enabled";
 /// `extra.tag` byte-for-byte.
 pub const KEY_EXPORT_LABEL_ENABLED: &str = "export_label_enabled";
 pub const KEY_EXPORT_LABEL_TEMPLATE: &str = "export_label_template";
-pub const DEFAULT_EXPORT_LABEL_TEMPLATE: &str = "{tag}";
+pub const DEFAULT_EXPORT_LABEL_TEMPLATE: &str = "{operator}-{mode}-{quality}";
 /// Runtime EPG/logos configuration (one JSON blob; overrides `[epg]` /
 /// `[epg.logo]` while present — the settings-page "EPG / 台标" panel).
 pub const KEY_EPG_CFG: &str = "epg_cfg";

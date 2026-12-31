@@ -6691,3 +6691,16 @@ reqwest 默认读取 `HTTP_PROXY`/`HTTPS_PROXY`/`ALL_PROXY`/`NO_PROXY`，路由�
 
 ## Review
 - 2026-12-31 16:32：步骤1-4完成——新增地区支持说明文档并同步 README/多运营商方案/开发参考；文档区分匹配范围（GD 21/HN 14/SC 21）与实机验证（东莞、广州、常德）；记录 Issue #4 广州华为 HWCTC 链路、抓包局限、EPG/台标覆盖率与 Issue #5 限制项；仅文档改动，免构建。
+
+# 运营商归属落库与统一质量标签（2026-12-31）
+
+## 任务清单
+- [x] 1. [web_api] 抓取/导入源持久化 operator/profile/province/city/line/interface 元数据，旧源 owner 回退，编辑源保留归属
+- [x] 2. [web_api] 导出支持 line 筛选；质量标签默认 `{operator}-{mode}-{quality}`（`$电信-组播-HD`），旧 `{tag}` 迁移、缺失段省略
+- [x] 3. [ui] 对外接口运营商/线路选择自动改写订阅 URL；频道管理源展示运营商/角色/接口/线路徽标
+- [x] 4. [api/ui] `/api/diag` 增加 `operator_details`/`interfaces`，总览展示运营商与接口；状态页组播/单播展示运营商/接口/线路
+- [x] 5. [test/device] 全量 493 passed；amd64 构建部署 192.168.88.254:8091 验证标签/筛选/diag/播放；更新文档并提交推送
+
+## Review
+- 2026-12-31 17:05：步骤1-4完成——`ImportScope`/`source_json` 扩展归属字段；导出 `line` 筛选与统一标签渲染；前端 01_channels/10_interfaces/00_core/status 更新；`operator_mode` 增加明细。
+- 2026-12-31 17:05：步骤5完成——全量 493 passed；amd64 二进制 sha256 `6cceb1c5…` 部署设备（备份 `pre-operator-meta-20261231-165959`）；实测 `$电信-组播-HD`/`$电信-单播-HD`、operator/line 筛选、diag 源归属、`/play/CCTV1` 正常。

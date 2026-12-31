@@ -199,12 +199,27 @@ function ifBuild(cfg, set, logos, epgOn, lgOn) {
 
   var listHtml = [];
   var labelEnabled = set.export_label_enabled !== false;
-  var labelTpl = set.export_label_template || "{tag}";
+  var labelTpl = set.export_label_template || "{operator}-{mode}-{quality}";
   var nw = cfg.network || {};
   var probeOn = nw.quality_probe_enabled === true;
   var probeTimeout = nw.quality_probe_timeout_ms != null ? nw.quality_probe_timeout_ms : 2000;
   var probeConc = nw.quality_probe_concurrency != null ? nw.quality_probe_concurrency : 2;
 
+  listHtml.push('<div class="panel" id="ifExportScopePanel"><h2>导出范围 <span class="count">全量 / 指定运营商 / 线路</span></h2>');
+  listHtml.push('<div style="padding:10px 16px 14px;display:flex;flex-direction:column;gap:10px">');
+  listHtml.push('<div class="row" style="gap:10px;flex-wrap:wrap;align-items:center">' +
+    '<label class="note">运营商 <select id="ifExportOperator">' +
+    '<option value="">全量（不筛选）</option>' +
+    '<option value="telecom">电信</option>' +
+    '<option value="mobile">移动</option>' +
+    '<option value="unicast">联通</option>' +
+    '<option value="cable">广电</option>' +
+    '<option value="other">其他</option>' +
+    '</select></label>' +
+    '<label class="note">线路 key / ID <input type="text" id="ifExportLine" placeholder="如 GD-441900-telecom-city（可选）" style="width:240px"></label>' +
+    '</div>' +
+    '<p class="meta-hint">选择后下方所有订阅地址的复制 / 打开 / 预览按钮自动附加 <code>?operator=</code> / <code>&amp;line=</code> 参数；留空保持全量导出（不检查源归属）。未标注运营商/线路的手工源默认被过滤，需显式加 <code>include_untagged=1</code>。</p>' +
+    '<p class="meta-hint">当前示例：<code id="ifExportUrlPreview"></code></p></div></div>');
   listHtml.push('<div class="playlist-tabs" data-subtab-scope="playlist">');
   listHtml.push('<div class="subtabs" role="tablist" aria-label="播放列表格式" data-subtab-key="omniiptv.console.playlistSubtab">');
   listHtml.push('<button class="subtab" data-subtab="m3u" type="button" role="tab" aria-selected="false">M3U列表</button>');
@@ -274,7 +289,8 @@ function ifBuild(cfg, set, logos, epgOn, lgOn) {
 
   // ---- Export quality label rule ----
   var labelPresets = [
-    ["{tag}", "沿用已存标签（默认）"],
+    ["{operator}-{mode}-{quality}", "运营商 + 模式 + 画质（默认，如 电信-组播-HD）"],
+    ["{tag}", "沿用已存标签（旧格式）"],
     ["{mode}-{quality}", "模式 + 画质（如 组播-HD）"],
     ["{quality}", "仅画质（如 HD）"],
     ["{quality}·{mode}", "画质 + 模式（如 HD·组播）"],
@@ -297,9 +313,9 @@ function ifBuild(cfg, set, logos, epgOn, lgOn) {
     '</div>');
   listHtml.push('<div class="row" style="gap:8px;flex-wrap:wrap;align-items:center">' +
     '<input type="text" id="ifLabelTpl" maxlength="80" spellcheck="false" value="' + ifEsc(labelTpl) +
-    '" placeholder="如 {mode}-{quality}" style="flex:1 1 320px;min-width:240px;font-family:var(--mono)">' +
+    '" placeholder="默认 {operator}-{mode}-{quality}，如 电信-组播-HD" style="flex:1 1 320px;min-width:240px;font-family:var(--mono)">' +
     '<button id="ifLabelSave" class="primary" type="button">保存标签规则</button></div>');
-  listHtml.push('<p class="meta-hint">可用占位符：<code>{tag}</code> 已存标签、<code>{mode}</code> 组播/单播、<code>{quality}</code> UHD/HD/SD、<code>{qname}</code> 超高清/高清/标清。可自由组合文字、顺序与分隔符；模板最多 80 字符且不能含 <code>$</code>。TXT 不支持标签。</p>');
+  listHtml.push('<p class="meta-hint">可用占位符：<code>{operator}</code> 运营商（电信/移动/联通/广电/其他）、<code>{tag}</code> 已存标签、<code>{mode}</code> 组播/单播、<code>{quality}</code> UHD/HD/SD、<code>{qname}</code> 超高清/高清/标清；缺失段自动省略（如无运营商时输出 组播-HD）。可自由组合文字、顺序与分隔符；模板最多 80 字符且不能含 <code>$</code>。TXT 不支持标签。</p>');
   listHtml.push('<p class="meta-hint">当前预览：<code id="ifLabelPreview"></code></p></div></div>');
 
   // ---- Probe parameters (hot-applied) ----
@@ -328,12 +344,51 @@ function ifLabelPreview(tpl, enabled) {
     .replace(/\{mode\}/g, "组播")
     .replace(/\{quality\}/g, "HD")
     .replace(/\{qname\}/g, "高清")
+    .replace(/\{operator\}/g, "电信")
     .trim()
     .replace(/^[-_/|·,:\s]+|[-_/|·,:\s]+$/g, "");
   return sample || "（结果为空，不追加标签）";
 }
 
+function ifApplyExportFilter(root) {
+  var opEl = root.querySelector("#ifExportOperator");
+  var lineEl = root.querySelector("#ifExportLine");
+  var prev = root.querySelector("#ifExportUrlPreview");
+  if (!opEl) return;
+  var op = (opEl.value || "").trim();
+  var line = (lineEl ? lineEl.value : "").trim();
+  var scope = root.querySelector('[data-subpane="playlist"]') || root;
+  var btns = scope.querySelectorAll("[data-url]");
+  Array.prototype.forEach.call(btns, function (b) {
+    var raw = b.getAttribute("data-url") || "";
+    if (!raw) return;
+    if (!b.getAttribute("data-base-url")) b.setAttribute("data-base-url", raw);
+    var base = b.getAttribute("data-base-url");
+    try {
+      var u = new URL(base);
+      u.searchParams.delete("operator");
+      u.searchParams.delete("line");
+      if (op) u.searchParams.set("operator", op);
+      if (line) u.searchParams.set("line", line);
+      b.setAttribute("data-url", u.toString());
+    } catch (e) {}
+  });
+  if (prev) {
+    var u2 = new URL(ifUrl("/iptv.m3u"));
+    if (op) u2.searchParams.set("operator", op);
+    if (line) u2.searchParams.set("line", line);
+    prev.textContent = u2.toString();
+  }
+}
+
 function ifBindExportForms(root) {
+  var opEl = root.querySelector("#ifExportOperator");
+  var lineEl = root.querySelector("#ifExportLine");
+  if (opEl) {
+    opEl.addEventListener("change", function () { ifApplyExportFilter(root); });
+    if (lineEl) lineEl.addEventListener("input", function () { ifApplyExportFilter(root); });
+    ifApplyExportFilter(root);
+  }
   var en = root.querySelector("#ifLabelEnabled");
   var tpl = root.querySelector("#ifLabelTpl");
   var preset = root.querySelector("#ifLabelPreset");
@@ -365,13 +420,13 @@ function ifBindExportForms(root) {
   if (saveLabel) {
     saveLabel.addEventListener("click", function () {
       var enabled = en ? en.checked : true;
-      var raw = tpl ? tpl.value.trim() : "{tag}";
-      if (!raw && enabled) { alert("标签模板不能为空（默认 {tag}）"); return; }
+      var raw = tpl ? tpl.value.trim() : "{operator}-{mode}-{quality}";
+      if (!raw && enabled) { alert("标签模板不能为空（默认 {operator}-{mode}-{quality}）"); return; }
       saveLabel.disabled = true;
       fetch("/api/settings", {
         method: "PUT",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ export_label_enabled: enabled, export_label_template: raw || "{tag}" }),
+        body: JSON.stringify({ export_label_enabled: enabled, export_label_template: raw || "{operator}-{mode}-{quality}" }),
       })
         .then(function (r) { return r.json(); })
         .then(function (j) {

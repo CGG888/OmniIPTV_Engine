@@ -51,6 +51,10 @@ use omni_core_logic::channel_manager::SourceType;
 #[derive(Debug, Clone)]
 struct OutSource {
     url: String,
+    /// Resolved operator code (`telecom`/`mobile`/`unicast`/`cable`/`other`)
+    /// used by the export quality label `{operator}` placeholder. Empty for
+    /// manual/untagged sources.
+    operator: String,
     /// Explicit source family (P1); legacy JSON without the key infers it from
     /// the URL in [`raw_sources`].
     source_type: SourceType,
@@ -142,6 +146,7 @@ fn raw_sources(sources_json: &str) -> Vec<OutSource> {
                     .map(str::to_string)
             };
             seen.push(OutSource {
+                operator: text("operator").unwrap_or_default(),
                 url: u.to_string(),
                 source_type: item
                     .get("source_type")
@@ -339,6 +344,7 @@ struct ExportFilter {
     profile: Option<String>,
     province: Option<String>,
     city: Option<String>,
+    line: Option<String>,
     include_untagged: bool,
 }
 
@@ -362,6 +368,10 @@ impl ExportFilter {
             profile: get_lower("profile").or_else(|| get_lower("portal")),
             province: get_upper("province"),
             city: get_upper("city"),
+            line: query
+                .get("line")
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty()),
             include_untagged: query
                 .get("include_untagged")
                 .map(|s| matches!(s.trim(), "1" | "true" | "yes"))
@@ -375,6 +385,7 @@ impl ExportFilter {
             && self.profile.is_none()
             && self.province.is_none()
             && self.city.is_none()
+            && self.line.is_none()
     }
 }
 
@@ -385,6 +396,8 @@ struct IfaceMeta {
     province: String,
     city: String,
     service_region: String,
+    line_id: i64,
+    line_key: String,
 }
 
 fn iface_meta_from_item(item: &Value) -> IfaceMeta {
@@ -401,6 +414,8 @@ fn iface_meta_from_item(item: &Value) -> IfaceMeta {
         province: text("province_code"),
         city: text("city_code"),
         service_region: text("service_region"),
+        line_id: item.get("line_id").and_then(|v| v.as_i64()).unwrap_or(0),
+        line_key: text("line_key"),
     }
 }
 
@@ -411,7 +426,32 @@ fn playlist_sources_filtered(
     ifaces: &HashMap<i64, IfaceMeta>,
 ) -> Vec<OutSource> {
     if filter.is_full() {
-        let mut urls = raw_sources(sources_json);
+        // Full export keeps every source (no metadata requirement), but still
+        // resolves the owner interface's operator so the unified quality tag
+        // can render `$电信-组播-HD` even for legacy sources without direct
+        // operator metadata.
+        let mut arr: Vec<Value> = serde_json::from_str(sources_json).unwrap_or_default();
+        for item in &mut arr {
+            let meta = iface_meta_from_item(item);
+            let owner_iface = item
+                .get("owner")
+                .and_then(|v| v.as_str())
+                .and_then(|s| s.strip_prefix("interface:"))
+                .and_then(|s| s.parse::<i64>().ok())
+                .and_then(|id| ifaces.get(&id));
+            let direct = meta.operator.trim();
+            let op = if !direct.is_empty() {
+                direct.to_string()
+            } else if let Some(m) = owner_iface {
+                m.operator.clone()
+            } else {
+                String::new()
+            };
+            if !op.is_empty() {
+                item["operator"] = serde_json::Value::String(op);
+            }
+        }
+        let mut urls = raw_sources(&serde_json::to_string(&arr).unwrap_or_else(|_| "[]".into()));
         if urls.is_empty() {
             return urls;
         }
@@ -468,6 +508,19 @@ fn playlist_sources_filtered(
         let src_profile = resolved(&meta.profile, |m| &m.profile);
         let src_province = resolved(&meta.province, |m| &m.province);
         let src_city = resolved(&meta.city, |m| &m.city);
+        let src_line_key = resolved(&meta.line_key, |m| &m.line_key);
+        let src_line_id = if meta.line_id > 0 {
+            meta.line_id.to_string()
+        } else if let Some(m) = owner_iface {
+            if m.line_id > 0 { m.line_id.to_string() } else { String::new() }
+        } else {
+            String::new()
+        };
+        let src_line = if !src_line_key.is_empty() {
+            src_line_key.clone()
+        } else {
+            src_line_id.clone()
+        };
 
         if let Some(region) = region_req {
             // Historical region filter: untagged sources remain visible.
@@ -505,13 +558,29 @@ fn playlist_sources_filtered(
                 ok = false;
             }
         }
+        if let Some(line) = filter.line.as_deref() {
+            if src_line.is_empty() {
+                has_requested_meta = false;
+            } else if !src_line_key.eq_ignore_ascii_case(line)
+                && !src_line_id.eq_ignore_ascii_case(line)
+            {
+                ok = false;
+            }
+        }
         if !ok {
             continue;
         }
         if !has_requested_meta && !filter.include_untagged {
             continue;
         }
-        filtered.push(item.clone());
+        let mut item = item.clone();
+        if !src_operator.is_empty() {
+            item["operator"] = serde_json::Value::String(src_operator);
+        }
+        if !src_line.is_empty() {
+            item["line_key"] = serde_json::Value::String(src_line);
+        }
+        filtered.push(item);
     }
     let role_rank = |v: &Value| match v
         .get("role")
@@ -558,8 +627,8 @@ async fn load_channels(state: &AppState, region: Option<&str>) -> Vec<OutChannel
 
 async fn load_channels_filtered(state: &AppState, filter: &ExportFilter) -> Vec<OutChannel> {
     let mut ifaces: HashMap<i64, IfaceMeta> = HashMap::new();
-    if let Ok(rows) = sqlx::query_as::<_, (i64, String, String, String, String, String)>(
-        "SELECT id, COALESCE(portal_region,''), COALESCE(operator,''), COALESCE(province_code,''), COALESCE(city_code,''), COALESCE(service_region,'') FROM iptv_interfaces",
+    if let Ok(rows) = sqlx::query_as::<_, (i64, String, String, String, String, String, i64)>(
+        "SELECT id, COALESCE(portal_region,''), COALESCE(operator,''), COALESCE(province_code,''), COALESCE(city_code,''), COALESCE(service_region,''), COALESCE(line_id,0) FROM iptv_interfaces",
     )
     .fetch_all(&state.db)
     .await
@@ -579,7 +648,15 @@ async fn load_channels_filtered(state: &AppState, filter: &ExportFilter) -> Vec<
         .fetch_all(&state.db)
         .await
         .unwrap_or_default();
-        for (id, profile, operator, province, city, service_region) in rows {
+        let line_keys: HashMap<i64, String> = sqlx::query_as::<_, (i64, String)>(
+            "SELECT id, COALESCE(line_key,'') FROM line_bindings",
+        )
+        .fetch_all(&state.db)
+        .await
+        .unwrap_or_default()
+        .into_iter()
+        .collect();
+        for (id, profile, operator, province, city, service_region, line_id) in rows {
             let mut operator = operator;
             let mut province = province;
             let mut city = city;
@@ -608,6 +685,8 @@ async fn load_channels_filtered(state: &AppState, filter: &ExportFilter) -> Vec<
                     province,
                     city,
                     service_region,
+                    line_id,
+                    line_key: line_keys.get(&line_id).cloned().unwrap_or_default(),
                 },
             );
         }
@@ -1331,7 +1410,7 @@ pub fn normalize_export_label_template(raw: &str) -> Result<String, String> {
     let tpl = raw.trim();
     if tpl.is_empty() {
         return Err(
-            "导出标签模板不能为空（可用 {tag} / {mode} / {quality} / {qname}）".to_string(),
+            "导出标签模板不能为空（可用 {tag} / {operator} / {mode} / {quality} / {qname}）".to_string(),
         );
     }
     if tpl.chars().count() > 80 {
@@ -1344,12 +1423,12 @@ pub fn normalize_export_label_template(raw: &str) -> Result<String, String> {
         return Err("导出标签模板不能包含 $（URL 行尾以 $ 分隔标签）".to_string());
     }
     let mut rest = tpl.to_string();
-    for p in ["{tag}", "{mode}", "{quality}", "{qname}"] {
+    for p in ["{tag}", "{operator}", "{mode}", "{quality}", "{qname}"] {
         rest = rest.replace(p, "");
     }
     if rest.contains('{') || rest.contains('}') {
         return Err(
-            "导出标签模板含不支持的占位符（仅支持 {tag} / {mode} / {quality} / {qname}）"
+            "导出标签模板含不支持的占位符（仅支持 {tag} / {operator} / {mode} / {quality} / {qname}）"
                 .to_string(),
         );
     }
@@ -1379,6 +1458,18 @@ fn quality_chinese_name(q: &str) -> &'static str {
     }
 }
 
+/// Map canonical operator codes to the Chinese label shown in quality tags.
+fn operator_label(code: &str) -> &'static str {
+    match code.trim().to_ascii_lowercase().as_str() {
+        "telecom" => "电信",
+        "mobile" => "移动",
+        "unicast" | "unicom" => "联通",
+        "cable" => "广电",
+        "other" => "其他",
+        _ => "",
+    }
+}
+
 /// Render one source's export tag from the configured template. Returns `None`
 /// when the rendered text is empty (no `$` suffix is appended).
 fn render_export_label(src: &OutSource, template: &str) -> Option<String> {
@@ -1390,12 +1481,22 @@ fn render_export_label(src: &OutSource, template: &str) -> Option<String> {
     };
     let quality = source_quality_label(src).unwrap_or("");
     let qname = quality_chinese_name(quality);
+    let operator = operator_label(&src.operator);
     let rendered = template
         .replace("{tag}", stored)
+        .replace("{operator}", operator)
         .replace("{mode}", mode)
         .replace("{quality}", quality)
         .replace("{qname}", qname);
-    let cleaned = rendered
+    // Collapse empty segments (missing operator/quality) so the canonical
+    // `{operator}-{mode}-{quality}` never emits leading/trailing/double `-`.
+    let collapsed = rendered
+        .split('-')
+        .map(str::trim)
+        .filter(|seg| !seg.is_empty())
+        .collect::<Vec<_>>()
+        .join("-");
+    let cleaned = collapsed
         .trim()
         .trim_matches(|c: char| matches!(c, '-' | '_' | '/' | '|' | '·' | ',' | ':' | ' ' | '　'))
         .trim();
@@ -1415,11 +1516,17 @@ fn output_tag(src: &OutSource, cfg: &ExportLabelCfg) -> Option<String> {
 
 async fn export_label_cfg(state: &AppState) -> ExportLabelCfg {
     let enabled = runtime_bool_setting(&state.db, KEY_EXPORT_LABEL_ENABLED, true).await;
-    let template = runtime_string_setting(&state.db, KEY_EXPORT_LABEL_TEMPLATE)
+    let stored = runtime_string_setting(&state.db, KEY_EXPORT_LABEL_TEMPLATE)
         .await
         .map(|v| v.trim().to_string())
-        .filter(|v| !v.is_empty())
-        .unwrap_or_else(|| DEFAULT_EXPORT_LABEL_TEMPLATE.to_string());
+        .filter(|v| !v.is_empty());
+    // Legacy default `{tag}` carried the old capture-side label (no operator,
+    // sometimes with fps). Normalize it to the unified canonical template while
+    // preserving any explicit custom template.
+    let template = match stored.as_deref() {
+        None | Some("") | Some("{tag}") => DEFAULT_EXPORT_LABEL_TEMPLATE.to_string(),
+        Some(other) => other.to_string(),
+    };
     ExportLabelCfg { enabled, template }
 }
 
@@ -2185,6 +2292,7 @@ mod tests {
             logo: None,
             tvg: None,
             sources: vec![OutSource {
+                operator: String::new(),
                 extra: Default::default(),
                 url: "rtp://239.1.1.1:1234".to_string(),
                 source_type: SourceType::Multicast,
@@ -2386,6 +2494,7 @@ mod tests {
     #[test]
     fn parameter_only_template_is_marked_append() {
         let src = OutSource {
+            operator: String::new(),
             extra: Default::default(),
             url: "http://10.0.0.5:8080/ch".into(),
             source_type: SourceType::Unicast,
@@ -2404,6 +2513,7 @@ mod tests {
 
         // A full URL keeps the operator's own mode word and gets the engine origin.
         let full = OutSource {
+            operator: String::new(),
             extra: Default::default(),
             catchup: Some("shift".into()),
             catchup_source: Some("http://10.0.0.5:8080/ch?playseek=${(b)YmdHMS}".into()),
@@ -2426,6 +2536,7 @@ mod tests {
             default_timezone: None,
         };
         let multicast = OutSource {
+            operator: String::new(),
             extra: Default::default(),
             url: "rtp://239.76.253.150:9000".into(),
             source_type: SourceType::Multicast,
@@ -2440,6 +2551,7 @@ mod tests {
         assert!(!source_exports_catchup(&multicast.url, None, None, &cfg));
 
         let unicast = OutSource {
+            operator: String::new(),
             extra: Default::default(),
             url: "http://10.0.0.5:8080/ch".into(),
             source_type: SourceType::Unicast,
@@ -2469,6 +2581,7 @@ mod tests {
 
         // A playlist template always wins over the fallback.
         let declared = OutSource {
+            operator: String::new(),
             extra: Default::default(),
             catchup_source: Some("http://gw/ch?playseek=${(b)YmdHMS}".into()),
             ..unicast
@@ -2531,6 +2644,7 @@ mod tests {
     #[test]
     fn catchup_supported_false_suppresses_export() {
         let mut denied = OutSource {
+            operator: String::new(),
             extra: Default::default(),
             url: "http://10.0.0.5:8080/live.smil".into(),
             source_type: SourceType::Unicast,
@@ -2558,6 +2672,7 @@ mod tests {
         // Channel with one denied source and one capable source: only the
         // capable one feeds the channel replay.
         let capable = OutSource {
+            operator: String::new(),
             extra: Default::default(),
             url: "http://10.0.0.6:8080/live.smil".into(),
             catchup_source: Some("http://10.0.0.6:8080/live.smil?playseek=${(b)YmdHMS}".into()),
@@ -2588,6 +2703,7 @@ mod tests {
     #[test]
     fn https_sources_are_not_advertised_as_catchup() {
         let https = OutSource {
+            operator: String::new(),
             extra: Default::default(),
             url: "https://cdn.example/live.m3u8".into(),
             source_type: SourceType::Unicast,
@@ -2629,6 +2745,7 @@ mod tests {
             tagged("rtp://239.1.1.1:1234", "组播-HD-50fps", None),
             https,
             OutSource {
+                operator: String::new(),
                 extra: Default::default(),
                 url: "http://10.0.0.5:8080/live.smil".into(),
                 source_type: SourceType::Unicast,
@@ -2664,6 +2781,7 @@ mod tests {
     #[test]
     fn catchup_is_unicast_only() {
         let unicast = OutSource {
+            operator: String::new(),
             extra: Default::default(),
             url: "http://10.0.0.5:8080/ch".into(),
             source_type: SourceType::Unicast,
@@ -2682,6 +2800,7 @@ mod tests {
 
         // The same metadata on a multicast source produces no tags at all.
         let multicast = OutSource {
+            operator: String::new(),
             source_type: SourceType::Multicast,
             url: "rtp://239.76.253.150:9000".into(),
             ..unicast
@@ -2692,6 +2811,7 @@ mod tests {
 
         // A unicast source without a template stays untagged too.
         let no_template = OutSource {
+            operator: String::new(),
             extra: Default::default(),
             url: "http://10.0.0.5:8080/ch".into(),
             source_type: SourceType::Unicast,
@@ -2760,6 +2880,7 @@ mod tests {
 
     fn tagged(url: &str, tag: &str, template: Option<&str>) -> OutSource {
         OutSource {
+            operator: String::new(),
             extra: Default::default(),
             url: url.to_string(),
             source_type: SourceType::infer(url),
@@ -3015,6 +3136,7 @@ mod tests {
         let mut mcast = tagged("rtp://239.1.1.1:1234", "组播-HD-50fps", None);
         mcast.catchup = None;
         let mut uni = OutSource {
+            operator: String::new(),
             extra: Default::default(),
             url: "http://10.0.0.5:8080/live.smil".to_string(),
             source_type: SourceType::Unicast,
@@ -3456,14 +3578,14 @@ mod tests {
         assert_eq!(
             lines[0],
             format!(
-                "http://engine/play/CCTV1/{}/index.m3u8$单播-超高清-50fps",
+                "http://engine/play/CCTV1/{}/index.m3u8$单播-UHD",
                 http_src_key
             )
         );
         assert!(lines[1].starts_with("http://engine/play/CCTV1/s"));
-        assert!(lines[1].ends_with("$组播-HD-50fps"));
+        assert!(lines[1].ends_with("$组播-HD"));
         assert_eq!(
-            lines[2], "http://engine/play/GDTV$组播-HD-50fps",
+            lines[2], "http://engine/play/GDTV$组播-HD",
             "single-source channel omits the source key"
         );
         assert!(m3u.contains(&format!(
@@ -3616,6 +3738,7 @@ mod tests {
         assert!(!is_multicast_live_url(uni_url));
 
         let mut mcast = OutSource {
+            operator: String::new(),
             url: mcast_url.into(),
             source_type: SourceType::Multicast,
             tag: None,
@@ -3630,6 +3753,7 @@ mod tests {
         // chosen as the channel's replay source.
         mcast.catchup_source = Some(tpl.into());
         let uni = OutSource {
+            operator: String::new(),
             url: uni_url.into(),
             source_type: SourceType::Unicast,
             tag: None,
@@ -3676,6 +3800,59 @@ mod tests {
                 "entry {i} lost tvg-source: {extinf}"
             );
         }
+    }
+
+    #[test]
+    fn unified_quality_label_uses_operator_and_omits_empty_segments() {
+        let mut s = tagged("rtp://239.1.1.1:1234", "组播-HD-50fps", None);
+        s.operator = "telecom".into();
+        assert_eq!(
+            super::render_export_label(&s, "{operator}-{mode}-{quality}").as_deref(),
+            Some("电信-组播-HD")
+        );
+        s.operator = "mobile".into();
+        s.tag = Some("单播-UHD".into());
+        assert_eq!(
+            super::render_export_label(&s, "{operator}-{mode}-{quality}").as_deref(),
+            Some("移动-组播-UHD")
+        );
+        s.operator = String::new();
+        assert_eq!(
+            super::render_export_label(&s, "{operator}-{mode}-{quality}").as_deref(),
+            Some("组播-UHD")
+        );
+        s.tag = None;
+        assert_eq!(
+            super::render_export_label(&s, "{operator}-{mode}-{quality}").as_deref(),
+            Some("组播")
+        );
+    }
+
+    #[test]
+    fn line_filter_matches_direct_metadata_and_owner_interface() {
+        use super::{playlist_sources_filtered, ExportFilter, IfaceMeta};
+        use std::collections::HashMap;
+        let stored = r#"[
+            {"id":1,"url":"rtp://239.1.1.1:5140","role":"official","owner":"interface:7"},
+            {"id":2,"url":"rtp://239.1.1.2:5140","role":"official","owner":"interface:8"},
+            {"id":3,"url":"rtp://239.1.1.3:5140","role":"manual"}
+        ]"#;
+        let mut ifaces = HashMap::new();
+        ifaces.insert(7, IfaceMeta { profile: "gd".into(), operator: "telecom".into(), province: "GD".into(), city: "441900".into(), service_region: "DG".into(), line_id: 11, line_key: "GD-441900-telecom-city".into() });
+        ifaces.insert(8, IfaceMeta { profile: "hn".into(), operator: "telecom".into(), province: "HN".into(), city: "430700".into(), service_region: "CD".into(), line_id: 12, line_key: "HN-430700-telecom-city".into() });
+        let f = ExportFilter { line: Some("GD-441900-telecom-city".into()), ..Default::default() };
+        let urls = playlist_sources_filtered(stored, 0, &f, &ifaces);
+        assert_eq!(urls.len(), 1);
+        assert_eq!(urls[0].url, "rtp://239.1.1.1:5140");
+        assert_eq!(urls[0].operator, "telecom");
+        // numeric line id also works
+        let f2 = ExportFilter { line: Some("12".into()), ..Default::default() };
+        let urls2 = playlist_sources_filtered(stored, 0, &f2, &ifaces);
+        assert_eq!(urls2.len(), 1);
+        assert_eq!(urls2[0].url, "rtp://239.1.1.2:5140");
+        // missing metadata excluded unless include_untagged
+        let f3 = ExportFilter { line: Some("missing".into()), include_untagged: true, ..Default::default() };
+        assert_eq!(playlist_sources_filtered(stored, 0, &f3, &ifaces).len(), 1);
     }
 
     #[test]
@@ -3741,8 +3918,8 @@ mod tests {
             {"id":3,"url":"rtp://239.1.1.3:5140","role":"manual"}
         ]"#;
         let mut ifaces = HashMap::new();
-        ifaces.insert(7, IfaceMeta { profile: "gd".into(), operator: "telecom".into(), province: "GD".into(), city: "441900".into(), service_region: "DG".into() });
-        ifaces.insert(8, IfaceMeta { profile: "hn".into(), operator: "unicast".into(), province: "HN".into(), city: "430700".into(), service_region: "CD".into() });
+        ifaces.insert(7, IfaceMeta { profile: "gd".into(), operator: "telecom".into(), province: "GD".into(), city: "441900".into(), service_region: "DG".into(), line_id: 0, line_key: String::new() });
+        ifaces.insert(8, IfaceMeta { profile: "hn".into(), operator: "unicast".into(), province: "HN".into(), city: "430700".into(), service_region: "CD".into(), line_id: 0, line_key: String::new() });
         let f = ExportFilter { operator: Some("telecom".into()), ..Default::default() };
         let urls = playlist_sources_filtered(stored, 0, &f, &ifaces);
         assert_eq!(urls.len(), 1);

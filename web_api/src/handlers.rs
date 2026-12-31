@@ -316,6 +316,39 @@ pub(crate) async fn build_diag(state: &Arc<AppState>) -> Value {
         })
         .collect();
 
+    // Interface metadata used to annotate every channel/source/stream row with
+    // the operator / interface / line it belongs to (status page + channel
+    // management). Legacy rows without an owner keep empty fields.
+    let iface_briefs: HashMap<i64, (String, String, String, String, String, String)> =
+        sqlx::query_as::<_, (i64, String, String, String, String, String)>(
+            "SELECT i.id, COALESCE(i.name,''), COALESCE(i.operator,''), COALESCE(i.portal_region,''),
+                    COALESCE(i.bind_interface,''), COALESCE(l.line_key,'')
+               FROM iptv_interfaces i LEFT JOIN line_bindings l ON l.id = i.line_id",
+        )
+        .fetch_all(&state.db)
+        .await
+        .unwrap_or_default()
+        .into_iter()
+        .map(|(id, name, op, profile, bind, line)| {
+            let label = match op.trim().to_ascii_lowercase().as_str() {
+                "telecom" => "电信",
+                "mobile" => "移动",
+                "unicast" | "unicom" => "联通",
+                "cable" => "广电",
+                "other" => "其他",
+                _ => "",
+            };
+            (id, (name, op, label.to_string(), profile, bind, line))
+        })
+        .collect();
+    let source_brief = |owner: &str| -> Option<(String, String, String, String, String, String)> {
+        owner
+            .trim()
+            .strip_prefix("interface:")
+            .and_then(|v| v.parse::<i64>().ok())
+            .and_then(|id| iface_briefs.get(&id).cloned())
+    };
+
     let streaming_channels: Vec<Value> = streaming
         .channels
         .iter()
@@ -335,11 +368,22 @@ pub(crate) async fn build_diag(state: &Arc<AppState>) -> Value {
                             })
                         })
                         .map(|i| i as u32 + 1);
+                    let brief = index.and_then(|idx| {
+                        channel_status
+                            .iter()
+                            .find(|(cc, _)| cc.id == cid)
+                            .and_then(|(cc, _)| cc.sources.get(idx as usize - 1))
+                            .and_then(|src| source_brief(&src.owner))
+                    });
                     json!({
                         "id": cid,
                         "name": name_by_id.get(&cid).cloned().unwrap_or_default(),
                         "role": if is_active { "active" } else { "backup" },
                         "index": index,
+                        "operator": brief.as_ref().map(|b| b.1.clone()).unwrap_or_default(),
+                        "operator_label": brief.as_ref().map(|b| b.2.clone()).unwrap_or_default(),
+                        "interface_name": brief.as_ref().map(|b| b.0.clone()).unwrap_or_default(),
+                        "line_key": brief.as_ref().map(|b| b.5.clone()).unwrap_or_default(),
                     })
                 });
             json!({
@@ -560,6 +604,9 @@ pub(crate) async fn build_diag(state: &Arc<AppState>) -> Value {
                         let source_key = playback_snapshot
                             .source_for_url(c.id, &s.url)
                             .map(|r| r.source_key.clone());
+                        let brief = source_brief(&s.owner);
+                        let op_code = brief.as_ref().map(|b| b.1.clone()).unwrap_or_default();
+                        let op_label = brief.as_ref().map(|b| b.2.clone()).unwrap_or_default();
                         json!({
                             "id": s.id,
                             "name": s.name.clone(),
@@ -569,6 +616,16 @@ pub(crate) async fn build_diag(state: &Arc<AppState>) -> Value {
                             "source_type": s.source_type.as_str(),
                             "extra": s.extra.clone(),
                             "domain": s.domain.clone(),
+                            "role": s.role.clone(),
+                            "owner": s.owner.clone(),
+                            "region": s.region.clone(),
+                            "service_region": s.service_region.clone(),
+                            "operator": op_code,
+                            "operator_label": op_label,
+                            "interface_id": source_brief(&s.owner).and_then(|_| s.owner.strip_prefix("interface:").and_then(|v| v.parse::<i64>().ok())),
+                            "interface_name": brief.as_ref().map(|b| b.0.clone()).unwrap_or_default(),
+                            "profile_id": brief.as_ref().map(|b| b.3.clone()).unwrap_or_default(),
+                            "line_key": brief.as_ref().map(|b| b.5.clone()).unwrap_or_default(),
                             // Catch-up metadata of this source (absent = null),
                             // so the source editor can show and edit it.
                             "catchup": s.catchup.clone(),
@@ -774,7 +831,20 @@ pub(crate) async fn build_diag(state: &Arc<AppState>) -> Value {
                             "channel".to_string(),
                             match_unicast_channel(&s, &unicast_index)
                                 .map(|(id, name, index)| {
-                                    json!({ "id": id, "name": name, "index": index })
+                                    let brief = channel_status
+                                        .iter()
+                                        .find(|(cc, _)| cc.id == id)
+                                        .and_then(|(cc, _)| cc.sources.get(index as usize - 1))
+                                        .and_then(|src| source_brief(&src.owner));
+                                    json!({
+                                        "id": id,
+                                        "name": name,
+                                        "index": index,
+                                        "operator": brief.as_ref().map(|b| b.1.clone()).unwrap_or_default(),
+                                        "operator_label": brief.as_ref().map(|b| b.2.clone()).unwrap_or_default(),
+                                        "interface_name": brief.as_ref().map(|b| b.0.clone()).unwrap_or_default(),
+                                        "line_key": brief.as_ref().map(|b| b.5.clone()).unwrap_or_default(),
+                                    })
                                 })
                                 .unwrap_or(Value::Null),
                         );
@@ -4652,6 +4722,13 @@ pub(crate) struct ImportScope {
     pub owner: String,
     pub region: String,
     pub service_region: String,
+    pub operator: String,
+    pub profile_id: String,
+    pub province_code: String,
+    pub city_code: String,
+    pub line_id: i64,
+    pub line_key: String,
+    pub interface_id: i64,
 }
 
 impl ImportScope {
@@ -4662,6 +4739,7 @@ impl ImportScope {
             owner: owner.trim().to_ascii_lowercase(),
             service_region: region.clone(),
             region,
+            ..Self::default()
         }
     }
 }
@@ -4689,6 +4767,37 @@ pub(crate) fn interface_import_scope_for_service(
     region: &str,
     service_region: &str,
 ) -> ImportScope {
+    interface_import_scope_with_meta(
+        interface_id,
+        role,
+        region,
+        service_region,
+        "",
+        "",
+        "",
+        "",
+        0,
+        "",
+    )
+}
+
+/// Like [`interface_import_scope_for_service`], plus the resolved operator /
+/// profile / province / city / line metadata recorded on every imported source
+/// so channel management, exports and diagnostics can identify the source's
+/// operator without always joining through the owning interface row.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn interface_import_scope_with_meta(
+    interface_id: i64,
+    role: &str,
+    region: &str,
+    service_region: &str,
+    operator: &str,
+    profile_id: &str,
+    province_code: &str,
+    city_code: &str,
+    line_id: i64,
+    line_key: &str,
+) -> ImportScope {
     let role = if role.eq_ignore_ascii_case("supplement") {
         "supplement"
     } else {
@@ -4699,6 +4808,13 @@ pub(crate) fn interface_import_scope_for_service(
     if !service_region.is_empty() {
         scope.service_region = service_region;
     }
+    scope.operator = operator.trim().to_ascii_lowercase();
+    scope.profile_id = profile_id.trim().to_ascii_lowercase();
+    scope.province_code = province_code.trim().to_ascii_uppercase();
+    scope.city_code = city_code.trim().to_ascii_uppercase();
+    scope.line_id = line_id;
+    scope.line_key = line_key.trim().to_string();
+    scope.interface_id = interface_id;
     scope
 }
 
@@ -4812,10 +4928,21 @@ fn source_json(
             ("owner", &scope.owner),
             ("region", &scope.region),
             ("service_region", &scope.service_region),
+            ("operator", &scope.operator),
+            ("profile_id", &scope.profile_id),
+            ("province_code", &scope.province_code),
+            ("city_code", &scope.city_code),
+            ("line_key", &scope.line_key),
         ] {
             if !value.is_empty() {
                 obj[key] = json!(value);
             }
+        }
+        if scope.line_id > 0 {
+            obj["line_id"] = json!(scope.line_id);
+        }
+        if scope.interface_id > 0 {
+            obj["interface_id"] = json!(scope.interface_id);
         }
     }
     if let Some(m) = meta {
@@ -6850,6 +6977,7 @@ fn rewritten_source_scope(
                 owner: s.owner.clone(),
                 region: s.region.clone(),
                 service_region: s.service_region.clone(),
+                ..Default::default()
             })
         }
         Some(_) => None,
@@ -6858,6 +6986,7 @@ fn rewritten_source_scope(
             owner: "manual".into(),
             region: String::new(),
             service_region: String::new(),
+            ..Default::default()
         }),
     }
 }
@@ -7198,8 +7327,55 @@ pub async fn update_channel_meta(
                 None => (0, std::collections::HashMap::new(), Vec::new(), Vec::new()),
             }
         };
+        // Owner interface metadata fills the operator/profile/province/city/
+        // line fields when a source is rewritten from the console, so editing
+        // a URL or catch-up template never strips the operator provenance.
+        let owner_scopes: std::collections::HashMap<String, (String, String, String, String, i64, String, i64)> =
+            sqlx::query_as::<_, (i64, String, String, String, String, i64, String)>(
+                "SELECT i.id, COALESCE(i.operator,''), COALESCE(i.portal_region,''),
+                        COALESCE(i.province_code,''), COALESCE(i.city_code,''),
+                        COALESCE(i.line_id,0), COALESCE(l.line_key,'')
+                   FROM iptv_interfaces i LEFT JOIN line_bindings l ON l.id = i.line_id",
+            )
+            .fetch_all(&state.db)
+            .await
+            .unwrap_or_default()
+            .into_iter()
+            .map(|(id, op, profile, prov, city, line_id, line_key)| {
+                (
+                    format!("interface:{}", id),
+                    (op, profile, prov, city, line_id, line_key, id),
+                )
+            })
+            .collect();
         let provenance_of = |u: &str| -> Option<ImportScope> {
-            rewritten_source_scope(old_sources.iter().find(|s| s.url == u))
+            let mut scope = rewritten_source_scope(old_sources.iter().find(|s| s.url == u))?;
+            if let Some((op, profile, prov, city, line_id, line_key, iid)) =
+                owner_scopes.get(&scope.owner)
+            {
+                if scope.operator.is_empty() {
+                    scope.operator = op.clone();
+                }
+                if scope.profile_id.is_empty() {
+                    scope.profile_id = profile.clone();
+                }
+                if scope.province_code.is_empty() {
+                    scope.province_code = prov.clone();
+                }
+                if scope.city_code.is_empty() {
+                    scope.city_code = city.clone();
+                }
+                if scope.line_id <= 0 {
+                    scope.line_id = *line_id;
+                }
+                if scope.line_key.is_empty() {
+                    scope.line_key = line_key.clone();
+                }
+                if scope.interface_id <= 0 {
+                    scope.interface_id = *iid;
+                }
+            }
+            Some(scope)
         };
         let urls: Vec<String> = entries.iter().map(|(u, _, _)| u.clone()).collect();
         let (new_ids, retained_active) =

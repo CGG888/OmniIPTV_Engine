@@ -576,6 +576,21 @@
     });
   }
 
+  function stOpLabel(code, label) {
+    if (label) return label;
+    var k = String(code || "").trim().toLowerCase();
+    return ({ telecom: "电信", mobile: "移动", unicast: "联通", unicom: "联通", cable: "广电", other: "其他" })[k] || "";
+  }
+  function stSourceMeta(ch) {
+    if (!ch) return "";
+    var parts = [];
+    var op = stOpLabel(ch.operator, ch.operator_label);
+    if (op) parts.push('<span class="badge b-blue">' + esc(op) + "</span>");
+    if (ch.interface_name) parts.push('<span class="badge b-gray">' + esc(ch.interface_name) + "</span>");
+    if (ch.line_key) parts.push('<span class="badge b-gray">' + esc(ch.line_key) + "</span>");
+    return parts.length ? " " + parts.join(" ") : "";
+  }
+
   function renderChannels(list) {
     var body = $("clientBody");
     body.innerHTML = "";
@@ -611,7 +626,7 @@
       var isOpen = !!openKeys[key];
       row.innerHTML =
         '<td data-label="类型">' + kindBadge(true) + " " + protoBadge({ kind: "rtp" }) + "</td>" +
-        '<td data-label="频道 / 上游">' + chanNameCell(ch.channel) +
+        '<td data-label="频道 / 上游">' + chanNameCell(ch.channel) + stSourceMeta(ch.channel) +
         '<div class="up-main"><b class="mono">' + esc(ch.multicast_ip) + ":" + ch.port + "</b>" +
         (ch.interface ? " · iface " + esc(ch.interface) : "") + "</div></td>" +
         '<td data-label="状态">' + playState("live") + "</td>" +
@@ -806,7 +821,7 @@
       row.tabIndex = 0;
       row.innerHTML =
         '<td data-label="类型">' + kindBadge(false) + " " + protoBadge(s) + "</td>" +
-        '<td data-label="频道 / 上游">' + unicastChannelCell(s) + "</td>" +
+        '<td data-label="频道 / 上游">' + unicastChannelCell(s) + stSourceMeta(s.channel) + "</td>" +
         '<td data-label="状态">' + playState(s.mode) + "</td>" +
         '<td data-label="流格式">' + formatShort(s) + statusLine + "</td>" +
         '<td data-label="观看 / 请求" class="num">1</td>' +

@@ -598,9 +598,24 @@
     var drops = (Array.isArray(st.channels) ? st.channels : []).reduce(function (a, c) { return a + ovNum(c && c.dropped_subs_total); }, 0);
     var snap = st.snapshot || {};
     var om = d.operator_mode || {};
+    var opLabelMap = { telecom: "电信", mobile: "移动", unicast: "联通", unicom: "联通", cable: "广电", other: "其他" };
     var omLabel = (om.mode === "multi" ? "多运营商" : "单运营商") +
-      "（" + (Array.isArray(om.operators) && om.operators.length ? om.operators.join(" / ") : "未配置") + "）";
+      "（" + (Array.isArray(om.operators) && om.operators.length ? om.operators.map(function (x) { return opLabelMap[x] || x; }).join(" / ") : "未配置") + "）";
     var stat = function (label, value) { return "<div><span>" + esc(label) + "</span><b>" + esc(value) + "</b></div>"; };
+    var opCards = (Array.isArray(om.operator_details) ? om.operator_details : []).map(function (o) {
+      return '<span class="badge b-blue" title="运营商配置汇总">' + esc(o.label || opLabelMap[o.code] || o.code) +
+        " · 接口 " + ovNum(o.enabled_interfaces) + " · 线路 " + ovNum(o.enabled_lines) + "</span>";
+    }).join(" ");
+    var ifaceRows = (Array.isArray(om.interfaces) ? om.interfaces : []).map(function (it) {
+      var state = it.last_fetch_ok ? '<span class="badge b-green">抓取正常</span>'
+        : (it.last_fetch_error ? '<span class="badge b-red" title="' + esc(it.last_fetch_error) + '">抓取失败</span>'
+          : '<span class="badge b-gray">未抓取</span>');
+      var meta = [it.operator_label || opLabelMap[it.operator] || it.operator, it.profile_id,
+        [it.province_code, it.city_code].filter(Boolean).join("/"), it.line_key || (it.line_id ? "#" + it.line_id : ""),
+        it.enabled ? "" : "已停用"].filter(Boolean).join(" · ");
+      return '<div><b>' + esc(it.name || ("接口 #" + it.id)) + '</b> <span class="note">' + esc(meta) + '</span> ' + state +
+        (it.last_fetch_channels ? ' <span class="note">' + ovNum(it.last_fetch_channels) + ' 频道</span>' : '') + '</div>';
+    }).join("");
     box.innerHTML = '<div class="ov-tech-grid">'
       + stat("运营商运行模式", omLabel)
       + stat("逻辑频道", chans.length)
@@ -614,6 +629,7 @@
       + stat("上游组播 / 播放订阅", (st.channel_count != null ? st.channel_count : "—") + " / " + (st.subscription_count != null ? st.subscription_count : "—"))
       + stat("快照生成", "成功 " + ovNum(snap.ok) + " / 忙 " + ovNum(snap.busy) + " / 失败 " + ovNum(snap.failed) + " / 合并 " + ovNum(snap.coalesced))
       + "</div>"
+      + (opCards || ifaceRows ? '<div class="ov-tech-notes"><div><b>运营商 / 接口</b><span>' + (opCards || "未配置运营商") + '</span></div>' + (ifaceRows ? '<div><b>接口明细</b><span>' + ifaceRows + '</span></div>' : '') + '</div>' : '')
       + '<div class="ov-tech-notes">'
       + '<div><b>组播 UDP</b><span>IGMP 加入共享上游；Source Policy 负责同频道准入（当前源放行 / 备份源 302 / follow 提升）；RTP 剥离后经 splice 零拷贝扇出，慢客户端丢弃不阻塞，无数据自动续订或切源。</span></div>'
       + '<div><b>单播代理</b><span>HTTP / RTSP 直连透传，不经源准入或熔断；切源在频道管理中操作，或调用 /api/channels/:id/switch。</span></div>'

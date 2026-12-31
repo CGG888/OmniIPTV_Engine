@@ -1423,10 +1423,74 @@ pub async fn operator_mode(db: &SqlitePool) -> Value {
     }
     ops.sort();
     let mode = if ops.len() >= 2 { "multi" } else { "single" };
+    let op_label = |code: &str| match code.trim().to_ascii_lowercase().as_str() {
+        "telecom" => "电信",
+        "mobile" => "移动",
+        "unicast" | "unicom" => "联通",
+        "cable" => "广电",
+        "other" => "其他",
+        _ => "",
+    };
+    // Per-operator summary: enabled interfaces / lines so the overview page can
+    // show exactly which operator and interface is configured (without secrets).
+    let iface_rows: Vec<(i64, String, String, String, String, String, String, i64, String, i64, i64, i64, i64, String)> = sqlx::query_as(
+        "SELECT i.id, COALESCE(i.name,''), COALESCE(i.role,'official'), COALESCE(i.operator,''),
+                COALESCE(i.portal_region,''), COALESCE(i.province_code,''), COALESCE(i.city_code,''),
+                COALESCE(i.line_id,0), COALESCE(l.line_key,''), COALESCE(i.enabled,1),
+                COALESCE(i.last_fetch_ok,0), COALESCE(i.last_fetch_channels,0),
+                COALESCE(i.last_fetch_at_ms,0), COALESCE(i.last_fetch_error,'')
+           FROM iptv_interfaces i LEFT JOIN line_bindings l ON l.id = i.line_id
+          ORDER BY i.enabled DESC, i.id ASC",
+    )
+    .fetch_all(db)
+    .await
+    .unwrap_or_default();
+    let mut op_details: Vec<Value> = Vec::new();
+    for code in &ops {
+        let label = op_label(code);
+        let iface_count = iface_rows
+            .iter()
+            .filter(|r| r.3.trim().eq_ignore_ascii_case(code) && r.9 != 0)
+            .count();
+        let line_count = lines
+            .iter()
+            .filter(|l| l.enabled && l.operator.trim().eq_ignore_ascii_case(code))
+            .count();
+        op_details.push(json!({
+            "code": code,
+            "label": label,
+            "enabled_interfaces": iface_count,
+            "enabled_lines": line_count,
+        }));
+    }
+    let interfaces: Vec<Value> = iface_rows
+        .iter()
+        .map(|(id, name, role, op, profile, province, city, line_id, line_key, enabled, ok, channels, at, err)| {
+            json!({
+                "id": id,
+                "name": name,
+                "role": role,
+                "operator": op,
+                "operator_label": op_label(op),
+                "profile_id": profile,
+                "province_code": province,
+                "city_code": city,
+                "line_id": line_id,
+                "line_key": line_key,
+                "enabled": *enabled != 0,
+                "last_fetch_ok": *ok != 0,
+                "last_fetch_channels": channels,
+                "last_fetch_at_ms": at,
+                "last_fetch_error": err,
+            })
+        })
+        .collect();
     json!({
         "mode": mode,
         "operator_count": ops.len(),
         "operators": ops,
+        "operator_details": op_details,
+        "interfaces": interfaces,
         "line_count": lines.len(),
         "enabled_line_count": enabled_lines,
     })

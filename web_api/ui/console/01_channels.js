@@ -5,6 +5,32 @@
 // 01_channels.js - Channel management view: search/group/paging, multi-source rows, meta editor, bulk ops, delegated row events.
 
   // ---------- channel management ----------
+  function chanOpLabel(code, label) {
+    if (label) return label;
+    var k = String(code || "").trim().toLowerCase();
+    return ({ telecom: "电信", mobile: "移动", unicast: "联通", unicom: "联通", cable: "广电", other: "其他" })[k] || "";
+  }
+  function chanSourceMetaBadges(s) {
+    var parts = [];
+    var op = chanOpLabel(s.operator, s.operator_label);
+    if (op) parts.push('<span class="badge b-blue" title="运营商">' + esc(op) + "</span>");
+    if (s.role) parts.push('<span class="badge b-gray" title="源角色">' + esc(s.role === "official" ? "官方" : (s.role === "supplement" ? "补全" : s.role)) + "</span>");
+    if (s.interface_name) parts.push('<span class="badge b-gray" title="来源接口 ' + esc(s.owner || "") + '">' + esc(s.interface_name) + "</span>");
+    else if (s.owner) parts.push('<span class="badge b-gray" title="来源归属">' + esc(s.owner) + "</span>");
+    if (s.line_key) parts.push('<span class="badge b-gray" title="线路绑定">' + esc(s.line_key) + "</span>");
+    return parts.length ? " " + parts.join(" ") : "";
+  }
+  function chanChannelOpBadges(sources) {
+    var seen = {};
+    (sources || []).forEach(function (s) {
+      var op = chanOpLabel(s.operator, s.operator_label);
+      if (op) seen[op] = true;
+    });
+    return Object.keys(seen).map(function (op) {
+      return ' <span class="badge b-blue" title="该频道含此运营商的源">' + esc(op) + "</span>";
+    }).join("");
+  }
+
   // Multi-source expansion state per channel (kept across re-renders).
   var expandedIds = {};
 
@@ -838,7 +864,7 @@
         (c.group ? '<span class="grp-badge chan-group">' + esc(c.group) + "</span>" : "") +
         '<span class="chan-id">#' + (c.id != null ? c.id : "-") + "</span>" +
         "</div>" +
-        '<div class="chan-badges">' + epgBadges + logoBadge + cbBadge + catchupBadge + fccBadge + uniPlayBadge + "</div>" +
+        '<div class="chan-badges">' + epgBadges + logoBadge + cbBadge + catchupBadge + fccBadge + uniPlayBadge + chanChannelOpBadges(srcs) + "</div>" +
         "</div>" +
         '<div class="chan-actions">' +
         '<button class="btn-play primary" type="button" data-id="' + c.id + '">▶ 播放</button>' +
@@ -937,7 +963,7 @@
             "<td>" + (active ? '<span class="badge b-blue">当前源 ' + (i + 1) + "</span>" : '<span class="src-index">源 ' + (i + 1) + "</span>") + watch + uniWatch + "</td>" +
             "<td>" + healthBadge(s.health) + " " + playBadge(s.play_status) +
             liveBadge(akey) + dataHistBadge(s.data_status) + "</td>" +
-            '<td class="src-col"><span class="src-url">' + esc(s.url || "") + "</span> " +
+            '<td class="src-col">' + chanSourceMetaBadges(s) + ' <span class="src-url">' + esc(s.url || "") + "</span> " +
             qHtml +
             (httpsSrc
               ? ' <span class="badge b-gray" title="https 源没有 TLS 代理：播放器直连运营商，引擎不在链路，不导出回看标签（也不会显示回看徽章/会话）">引擎不在链路</span>'

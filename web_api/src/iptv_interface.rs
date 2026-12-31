@@ -3520,19 +3520,35 @@ async fn apply_playlist(
     interface_id: i64,
     domain: &str,
     replace: bool,
-    region: &str,
-    service_region: &str,
-    role: &str,
+    draft: &Draft,
 ) -> Result<Value, String> {
     let parsed = parse_m3u(m3u)?;
     if parsed.is_empty() {
         return Err("generated playlist has no playable entries".into());
     }
-    let scope = super::handlers::interface_import_scope_for_service(
+    let service_region = draft.effective_service_region();
+    let line_key: String = if draft.line_id > 0 {
+        sqlx::query_scalar("SELECT COALESCE(line_key,'') FROM line_bindings WHERE id = ?")
+            .bind(draft.line_id)
+            .fetch_optional(&state.db)
+            .await
+            .ok()
+            .flatten()
+            .unwrap_or_default()
+    } else {
+        String::new()
+    };
+    let scope = super::handlers::interface_import_scope_with_meta(
         interface_id,
-        role,
-        region,
-        service_region,
+        &draft.role,
+        &draft.region,
+        &service_region,
+        &draft.operator,
+        &draft.portal_region,
+        &draft.province_code,
+        &draft.city_code,
+        draft.line_id,
+        &line_key,
     );
     super::handlers::run_m3u_import(state, parsed, Some(domain), true, replace, Some(&scope)).await
 }
@@ -4147,18 +4163,7 @@ pub async fn fetch_one(
         .into_response();
     }
     let domain = effective_domain(&draft, id);
-    let service_region = draft.effective_service_region();
-    match apply_playlist(
-        &state,
-        &cap.m3u,
-        id,
-        &domain,
-        replace,
-        &draft.region,
-        &service_region,
-        &draft.role,
-    )
-    .await
+    match apply_playlist(&state, &cap.m3u, id, &domain, replace, &draft).await
     {
         Ok(import_result) => {
             let summary = truncate(&format!("import: {}", import_result), 2000);
@@ -4276,19 +4281,8 @@ async fn run_due(state: &Arc<AppState>) -> Result<(), String> {
             }
         };
         let domain = effective_domain(&draft, item.id);
-        let service_region = draft.effective_service_region();
         let _ = persist_detected_fcc(&state.db, item.id, &cap.fcc_server, cap.fcc_source).await;
-        match apply_playlist(
-            state,
-            &cap.m3u,
-            item.id,
-            &domain,
-            draft.replace_sources,
-            &draft.region,
-            &service_region,
-            &draft.role,
-        )
-        .await
+        match apply_playlist(state, &cap.m3u, item.id, &domain, draft.replace_sources, &draft).await
         {
             Ok(import_result) => {
                 let summary = truncate(&format!("auto: {}", import_result), 2000);
@@ -4763,6 +4757,10 @@ mod tests {
         account.role = "supplement".into();
         account.region = "hz".into();
         account.service_region = "dg".into();
+        account.operator = "telecom".into();
+        account.portal_region = "gd".into();
+        account.province_code = "GD".into();
+        account.city_code = "441900".into();
         let id = insert_interface(&state.db, &account).await.unwrap();
         let playlist =
             "#EXTM3U\n#EXTINF:-1 tvg-id=\"cctv1\" tvg-name=\"CCTV1\",CCTV1\nrtp://239.1.1.1:5140\n";
@@ -4772,9 +4770,7 @@ mod tests {
             id,
             &effective_domain(&account, id),
             true,
-            &account.region,
-            &account.effective_service_region(),
-            &account.role,
+            &account,
         )
         .await
         .unwrap();
@@ -4786,6 +4782,11 @@ mod tests {
         assert_eq!(saved[0]["owner"], format!("interface:{id}"));
         assert_eq!(saved[0]["region"], "HZ");
         assert_eq!(saved[0]["service_region"], "DG");
+        assert_eq!(saved[0]["operator"], "telecom");
+        assert_eq!(saved[0]["profile_id"], "gd");
+        assert_eq!(saved[0]["province_code"], "GD");
+        assert_eq!(saved[0]["city_code"], "441900");
+        assert_eq!(saved[0]["interface_id"], id);
 
         let response = update(
             State(state.clone()),
@@ -4819,9 +4820,7 @@ mod tests {
             id,
             &effective_domain(&updated, id),
             true,
-            &updated.region,
-            &updated.effective_service_region(),
-            &updated.role,
+            &updated,
         )
         .await
         .unwrap();
