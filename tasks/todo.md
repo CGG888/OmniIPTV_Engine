@@ -6777,3 +6777,18 @@ Issue #4 / #5 与 README、地区支持说明缺少海南/上海适配器与 5 �
 
 ## Review
 - 2026-12-31 18:05：Issue #5 / #4 PATCH 成功（HTTP 200，正文 8282 / 20125 字符）；README、地区支持说明同步完成；纯文档改动免门禁。
+
+# 发版 v0.1.13（2026-12-31）
+
+## 背景
+按自动发版流程发布 0.1.13，补充发版说明与感谢名单（@ 对应仓库）。
+
+## 任务清单
+- [x] 1. [release] 版本号升级至 0.1.13（Cargo.toml/Cargo.lock/Makefile/site/README/SECURITY/Issue 模板）
+- [x] 2. [release] CHANGELOG 新增 0.1.13 段落（发版内容 + 升级提示 + 感谢名单）
+- [x] 3. [release] 新增 v0.1.13 发版说明测试并通过
+- [x] 4. [release] 提交推送 main，打 v0.1.13 tag 触发 release.yml
+- [ ] 5. [release] 等待 release workflow 完成并核对 Release 与资产
+
+## Review
+- 2026-12-31 18:25：步骤1-3完成。

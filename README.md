@@ -93,7 +93,7 @@ uclient-fetch -q -O - https://raw.githubusercontent.com/CGG888/OmniIPTV_Engine/r
 
 ```sh
 uclient-fetch -q -O /tmp/omniiptv-install.sh https://raw.githubusercontent.com/CGG888/OmniIPTV_Engine/refs/heads/main/packaging/openwrt/install.sh
-sh /tmp/omniiptv-install.sh -y -m ghfast -v 0.1.12   # 免交互、走镜像、锁版本
+sh /tmp/omniiptv-install.sh -y -m ghfast -v 0.1.13   # 免交互、走镜像、锁版本
 sh /tmp/omniiptv-install.sh --check -m ghfast        # 只列出会装哪些资产，不安装
 ```
 

@@ -1611,11 +1611,11 @@ dependencies = [
 
 [[package]]
 name = "omni_compat"
-version = "0.1.12"
+version = "0.1.13"
 
 [[package]]
 name = "omni_core_logic"
-version = "0.1.12"
+version = "0.1.13"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -1641,7 +1641,7 @@ dependencies = [
 
 [[package]]
 name = "omni_core_network"
-version = "0.1.12"
+version = "0.1.13"
 dependencies = [
  "anyhow",
  "bytes",
@@ -1660,7 +1660,7 @@ dependencies = [
 
 [[package]]
 name = "omni_qos_engine"
-version = "0.1.12"
+version = "0.1.13"
 dependencies = [
  "anyhow",
  "bytes",
@@ -1674,7 +1674,7 @@ dependencies = [
 
 [[package]]
 name = "omni_web_api"
-version = "0.1.12"
+version = "0.1.13"
 dependencies = [
  "anyhow",
  "axum",
@@ -1716,7 +1716,7 @@ dependencies = [
 
 [[package]]
 name = "omniiptv-engine"
-version = "0.1.12"
+version = "0.1.13"
 dependencies = [
  "anyhow",
  "axum",

@@ -134,5 +134,29 @@ class ReleaseWorkflowPolicyTests(unittest.TestCase):
         self.assertNotIn("v0.1.11 默认", notes)
 
 
+    def test_v0113_release_notes_cover_multi_operator_and_thanks(self):
+        env = dict(os.environ, PYTHONIOENCODING="utf-8")
+        result = subprocess.run(
+            [sys.executable, str(ROOT / "tools/release-notes.py"), "v0.1.13"],
+            cwd=ROOT,
+            env=env,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            check=False,
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        notes = result.stdout
+        self.assertIn("## 本次更新", notes)
+        self.assertIn("多运营商与多线路", notes)
+        self.assertIn("感谢名单", notes)
+        self.assertIn("stackia/hainan-telecom-iptv-updater", notes)
+        self.assertIn("denymz/sh-tel-iptv-spider", notes)
+        self.assertIn("guitarzsr", notes)
+        self.assertIn("sh /tmp/omniiptv-install.sh -v 0.1.13", notes)
+        self.assertIn("sh /tmp/omniiptv-install.sh -m ghfast -v 0.1.13", notes)
+        self.assertIn("v0.1.13 默认", notes)
+        self.assertNotIn("v0.1.12 默认", notes)
+
 if __name__ == "__main__":
     unittest.main()

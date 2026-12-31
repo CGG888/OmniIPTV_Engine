@@ -3,6 +3,115 @@
 面向使用者的版本说明。发版时 `release.yml` 会取本文对应版本的段落作为 Release 说明，
 所以**每个版本的标题必须写成 `## [<版本号>] - <日期>`**，段落正文用 Markdown 列表即可。
 
+## [0.1.13] - 2026-12-31
+
+### 多运营商与多线路（重点）
+
+- **数据驱动的多运营商架构**：新增门户档案 `portal_profiles`（内置 `gd` 广东、`hn` 湖南、`sc` 四川、`hi` 海南、`sh` 上海）、
+  地区目录 `portal_regions`（含全国省市目录 `region_catalog`）与线路绑定 `line_bindings`；支持 4 种认证类型
+  `eds_oauth_des3` / `json_inventory_v1` / `zte_iptvepg_des` / `zte_sh_smg`。控制台「多运营商支持」可增改档案 / 地区 / 线路、
+  测试鉴权、发布与回滚，并支持数据包导出 / 导入。
+- **单台设备多网口、多运营商线路同时接入与并行处理**：每条线路（`line_key` / `name` / `fallback_policy`）独立绑定抓取 / 组播 /
+  单播 / FCC 网卡；抓取生成的源 URL 写入 `rtp://<网卡>@<ip>:<port>` 与 `fcc_iface=`，导出保留前缀，前置服务器与 axum
+  组播入口按线路网卡 join / FCC，`/play` 播放目录路由携带 `iface` / `fcc_iface`。`strict` 严格线路要求各角色网卡齐全且档案
+  一致，未绑定线路的请求回退全局 `[network]` 配置（全局网卡仅作兜底）。
+- **旧配置自动迁移**：启动时将旧单线路官方接口与全局网卡幂等迁移为 `line_bindings`（必要时创建 `legacy-{id}`），回填接口的
+  线路 / 地区 / 运营商；`[portal].legacy_migration` 可关闭迁移，配置 schema 升至 v2。
+- **运营商数据独立更新**：`POST /api/portal/data/update` 支持内置刷新、URL 拉取与内联数据包，带校验、快照回滚与并发锁；
+  自定义地区不被内置刷新覆盖，禁止停用仍被线路绑定的档案；`/api/diag` 增加 `operator_mode`（单 / 多运营商、运营商与线路）。
+- **控制台**：设置页重组为「服务器」「网络」「多运营商支持」；新增运营商数据页（筛选、卡片式线路绑定、运营商透明 Logo、
+  网卡下拉、同步关系编辑、完整字段帮助）；鉴权表单动态读取已支持城市并按档案渲染，支持选择线路绑定自动回填地区与网卡。
+
+### 源归属、线路对齐与导出
+
+- 抓取源落库运营商 / 档案 / 省市 / 线路 / 接口 / 角色等归属字段（旧源按 `owner=interface:<id>` 回退）；补全源可显式指定或
+  继承同服务地区唯一官方源的运营商与线路，导入合并与 FCC / 台标继承按运营商 + 线路门控。
+- **质量标签统一**：默认改为 `{operator}-{mode}-{quality}`（如 `$电信-组播-HD`，无运营商时省略为 `组播-HD`）；旧 `{tag}`
+  模板自动迁移；导出新增 `?operator=` / `?line=` / `?profile=` / `?province=` / `?city=` / `?include_untagged=1` 筛选，
+  默认全量导出并回填运营商。
+- `/api/diag` 源与播放行补充运营商 / 线路 / 接口名：补全源对齐到同线路启用官方接口的接口名与线路信息（不再把导入 M3U URL
+  当作接口名）；总览播放行、频道管理源徽标、状态页与对外接口页同步显示运营商与线路。
+
+### 地区支持
+
+- 广东 21 地市、湖南 14 市州、四川 21 地市州电信匹配范围统一开放全省；新增 `sc` 内置档案（默认回退成都 `510100`，沿用现有
+  `eds_oauth_des3` 端点配置，HWCTC 专用认证与 EPG 适配待接入）。
+- **新增海南、上海电信认证适配器**：
+  - 海南 `zte_iptvepg_des`：DES-ECB Authenticator（密码补 0 至 8 字节）→ `getencrypttoken.jsp → auth.jsp → funcportalauth.jsp`
+    （`X-Frame-UserToken`）→ `frameset_builder.jsp`（`jsSetConfig('Channel')`）→ `prevueList.jsp` EPG。
+  - 上海 `zte_sh_smg`：`4kLogAuth.do → ottauth`（AES-128-ECB / MD5(`123456`) JSON Authenticator）→ `epgform/index.jsp`
+    → 负载均衡 → `funcportalauth.jsp`（Token 插 `37AE` + RSA PKCS1v15 签名）→ `channelArray` / `epg7getChannelByAjax.jsp`。
+  - 接口表新增 `stb_sn` / `stb_ip` / `stb_type` / `stb_authenticator` 字段与控制台输入；`HI`（海口 / 三亚 / 三沙 / 儋州）与
+    `SH/310100` 预置为 `supported=0`，待当地 IPTV 专网实机验证后开放，当前不可视为可用抓取通道。
+- 同步更新 README、地区支持说明与 Issue #4 / #5，明确 5 个内置档案、4 种认证类型与各省开放 / 验证状态。
+
+### 播放、源平面与弱网 QoS
+
+- **单播源健康与共享上游统一**：新增 `source_plane` 模块，HTTP-TS / HLS / RTSP 统一共享上游、回放位置键有界、看门狗检查最近
+  观看的单播失败并自动切源，空闲 / 出错释放共享上游；修复 HTTP 单播连接识别（authority 归一化、会话绑定复用、1xx / 空行
+  容忍解析、统一探测传输）。
+- **弱网 QoS 接线**：`qos_engine` 的 RTSP 抖动缓冲、HTTP-TS 连续性检测与 SMPTE 2022-1 FEC 接入直播播放（`[qos] fec_enabled`
+  仍默认关闭）；指标见 `/api/diag` 的 `streaming.sources` / `streaming.qos`，`/api/config` 标记 `qos.wired=true`。
+- **FCC 诊断聚合**：`/api/diag` 的 `streaming.fcc` 统计无缝 / 降级 / 拒绝 / 中止结果与交接时长均值 / 最大值。
+- 修复：前端服务器不再把客户端半关闭（如 PotPlayer 请求后 `shutdown(SHUT_WR)`）传给后端导致零字节响应；代理剥离管理
+  token 时保留 query 分隔符。
+
+### 导出、台标与配置修复
+
+- `/iptv.m3u` MIME 协商：浏览器与 `?raw=1` 返回 `text/plain` 便于直接查看，PotPlayer / VLC / Kodi / ffmpeg / TVBox / DIYP /
+  mpv 等已知播放器固定返回 `audio/x-mpegurl`，附 `Content-Disposition: inline; filename=iptv.m3u`，并记录每次抓取的
+  UA / Accept / 查询便于排查远程打开失败。
+- 台标目录：运行时设置 `epg.logo.dir` 保存时校验存在且可写，启动时对覆盖 / 缺失目录打印 WARN，`/logos/*` 404 记录原因；
+  控制台提示运行时设置优先于 `config.toml` 并显示生效目录。
+- `[server.security]` 未接线的 CORS / 限流键启动时打印 WARN；精简 sqlx 特性（仅保留 SQLite）。
+
+### 安装包与发布
+
+- 安装脚本、LuCI 一键升级与资产命名与 `v0.1.12` 一致，支持从 `v0.1.12` 直接升级；升级保留 `/etc/omniiptv/config.toml`
+  与数据库；配置 schema 升至 v2，旧单线路网卡自动迁移（`[portal].legacy_migration=true`）。
+- 已知限制：华为制式 FCC、时移三模 Router 未接线；`[server.security]` 的 CORS 与限流仍仅解析；四川 HWCTC 专用适配未接入；
+  海南 / 上海适配器已实现但地区 `supported=0` 待专网实测；联通 / 移动暂无内置认证。
+
+### 升级提示（重要）
+
+> **如果当前版本的 LuCI「检查更新 / 安装更新」无法完成升级，请不要反复点击页面按钮，直接在路由器 SSH 中使用脚本升级。**
+
+在路由器 SSH 中执行（脚本会按设备架构下载引擎与 LuCI 包，校验 SHA-256 后更新，保留配置与数据库）：
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/CGG888/OmniIPTV_Engine/main/packaging/openwrt/install.sh \
+  -o /tmp/omniiptv-install.sh
+sh /tmp/omniiptv-install.sh -v 0.1.13
+```
+
+国内网络访问 GitHub 较慢时可改用镜像：`sh /tmp/omniiptv-install.sh -m ghfast -v 0.1.13`。
+
+升级前建议备份 `/etc/omniiptv` 与 `/var/lib/omniiptv`。本版本首次启动会把旧单线路官方接口与全局网卡迁移为线路绑定
+（`[portal].legacy_migration` 默认开启），并自动把旧导出标签模板 `{tag}` 迁移为新默认 `{operator}-{mode}-{quality}`；
+海南 / 上海地区默认未开放，不影响现有广东 / 湖南 / 四川配置。
+
+本次仅通过 **CGG888/OmniIPTV_Engine 本仓库的 GitHub Release** 发布，不向 iStore 或其他仓库、其他体系同步；
+不覆盖或移动已有的 `v0.1.12` 及更早标签与资产。
+
+### 感谢名单
+
+本次发版参考、适配或受益于以下公开仓库与贡献者（排名不分先后）：
+
+- [@stackia/hainan-telecom-iptv-updater](https://github.com/stackia/hainan-telecom-iptv-updater) — 海南电信 `iptvepg` 认证、频道与 EPG 流程参考（`zte_iptvepg_des` 适配）
+- [@denymz/sh-tel-iptv-spider](https://github.com/denymz/sh-tel-iptv-spider) — 上海电信 SMG/4K 两段认证与 EPG 接口参考（`zte_sh_smg` 适配）
+- [@mytv-android/IPTV-channels](https://github.com/mytv-android/IPTV-channels) — 四川电信 HWCTC/EDS 认证与 EPG 调研参考
+- [@jiang7177/sciptv-channels](https://github.com/jiang7177/sciptv-channels) — 四川电信 HWCTC/EDS 与 EDS 探测参考
+- [@suzukua/iptv-cd-telecom](https://github.com/suzukua/iptv-cd-telecom) — 成都电信播放列表与地址形态参考
+- [@zzzz0317/beijing-unicom-iptv-playlist](https://github.com/zzzz0317/beijing-unicom-iptv-playlist) — 北京联通频道 / EPG 与认证线索参考
+- [@zzzz0317/beijing-unicom-iptv-playlist-sniffer](https://github.com/zzzz0317/beijing-unicom-iptv-playlist-sniffer) — 北京联通 UserToken 嗅探参考（辅助）
+- [@plsy1/iptv](https://github.com/plsy1/iptv) — 山东联通频道与 EPG 参考
+- [@plsy1/shandong-unicom-iptv](https://github.com/plsy1/shandong-unicom-iptv) — 山东联通认证模拟参考（辅助）
+- [@plsy1/epg](https://github.com/plsy1/epg) — 山东联通 EPG 来源参考（辅助）
+- [@sggc/SDU-IPTV-PRO](https://github.com/sggc/SDU-IPTV-PRO) — 山东联通 / 移动 / 电信播放列表整理参考
+- [@sggc/SD-EPG](https://github.com/sggc/SD-EPG) — 山东 EPG 来源参考（辅助）
+- [@ihipop/Shanghai-IPTV](https://github.com/ihipop/Shanghai-IPTV) — 上海电信播放列表与 FCC 地址形态参考
+- [@guitarzsr](https://github.com/guitarzsr) — 广州电信线路实测报告（Issue #4 评论 #1）
+
 ## [0.1.12] - 2026-12-28
 
 ### 画质标签与探测
