@@ -554,6 +554,46 @@ pub async fn fetch_channel_page(cfg: &EdsAuthConfig) -> Result<EdsChannelPage, S
 /// the key from `md5(password)`. Both primitives are small and only ever run
 /// once per fetch, so keeping them here avoids pulling extra crates into the
 /// musl build (which noticeably slows down WSL1 gate runs).
+/// DES-ECB/PKCS#5 encrypt with an 8-byte key (single DES, used by Hainan ZTE).
+pub(crate) fn des_ecb_pkcs5_encrypt(key: &[u8; 8], data: &[u8]) -> Vec<u8> {
+    let schedule = des_impl::key_schedule(key);
+    let mut padded = data.to_vec();
+    let pad = 8 - (padded.len() % 8);
+    padded.extend(std::iter::repeat(pad as u8).take(pad));
+    let mut out = Vec::with_capacity(padded.len());
+    for chunk in padded.chunks(8) {
+        let mut block = [0u8; 8];
+        block.copy_from_slice(chunk);
+        out.extend_from_slice(&des_impl::block_op(&schedule, &block, false));
+    }
+    out
+}
+
+/// DES-ECB/PKCS#5 decrypt with an 8-byte key (single DES, used by Hainan ZTE).
+pub(crate) fn des_ecb_pkcs5_decrypt(key: &[u8; 8], data: &[u8]) -> Result<Vec<u8>, String> {
+    if data.is_empty() || data.len() % 8 != 0 {
+        return Err("DES 密文长度不是 8 的倍数".to_string());
+    }
+    let schedule = des_impl::key_schedule(key);
+    let mut out = Vec::with_capacity(data.len());
+    for chunk in data.chunks(8) {
+        let mut block = [0u8; 8];
+        block.copy_from_slice(chunk);
+        out.extend_from_slice(&des_impl::block_op(&schedule, &block, true));
+    }
+    let pad = *out.last().ok_or_else(|| "DES 明文为空".to_string())? as usize;
+    if pad == 0 || pad > 8 || pad > out.len() {
+        return Err("DES 填充无效（密码或 Authenticator 可能错误）".to_string());
+    }
+    out.truncate(out.len() - pad);
+    Ok(out)
+}
+
+/// MD5 digest exposed for profile crypto (Shanghai AES key derivation).
+pub(crate) fn md5_digest(data: &[u8]) -> [u8; 16] {
+    des_impl::md5(data)
+}
+
 mod des_impl {
     const MD5_S: [u32; 64] = [
         7, 12, 17, 22, 7, 12, 17, 22, 7, 12, 17, 22, 7, 12, 17, 22, 5, 9, 14, 20, 5, 9, 14, 20, 5,

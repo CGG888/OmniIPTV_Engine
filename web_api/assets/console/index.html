@@ -957,6 +957,8 @@
                   <option value="gd">广东电信（全省）</option>
                   <option value="hn">湖南电信（全省）</option>
                   <option value="sc">四川电信（全省）</option>
+                  <option value="hi">海南电信（待验证）</option>
+                  <option value="sh">上海电信（待验证）</option>
                 </select>
               </div>
               <div class="iptv-field">
@@ -974,6 +976,22 @@
               <div class="iptv-field" data-iptv-gd-only>
                 <label class="iptv-label" for="iptvStbMac">机顶盒 MAC <span class="iptv-required" title="必填">*</span></label>
                 <input type="text" id="iptvStbMac" spellcheck="false" placeholder="六组十六进制，如 00:1A:2B:3C:4D:5E">
+              </div>
+              <div class="iptv-field" data-iptv-gd-only>
+                <label class="iptv-label" for="iptvStbSn">机顶盒 SN <span class="iptv-optional">上海电信必填</span></label>
+                <input type="text" id="iptvStbSn" spellcheck="false" placeholder="上海：0003/0004 开头 24 位">
+              </div>
+              <div class="iptv-field" data-iptv-gd-only>
+                <label class="iptv-label" for="iptvStbIp">机顶盒专网 IP <span class="iptv-optional">上海电信必填</span></label>
+                <input type="text" id="iptvStbIp" spellcheck="false" placeholder="如 22.77.x.x">
+              </div>
+              <div class="iptv-field" data-iptv-gd-only>
+                <label class="iptv-label" for="iptvStbType">机顶盒型号 <span class="iptv-optional">留空取档案默认</span></label>
+                <input type="text" id="iptvStbType" spellcheck="false" placeholder="上海 B860A / 海南 Z86">
+              </div>
+              <div class="iptv-field iptv-span-2" data-iptv-gd-only>
+                <label class="iptv-label" for="iptvStbAuthenticator">Authenticator（海南） <span class="iptv-optional">抓包得到的十六进制串</span></label>
+                <input type="password" id="iptvStbAuthenticator" spellcheck="false" autocomplete="new-password" placeholder="海南电信必填；留空保持已存值">
               </div>
             </div>
             <p id="iptvLegacyNote" class="iptv-notice is-warn" style="display:none">该来源是旧版“直接抓取门户页”数据。官方源已统一为运营商鉴权：请填写 IPTV 账号、密码与机顶盒 MAC 后保存，系统会切换到运营商鉴权。</p>

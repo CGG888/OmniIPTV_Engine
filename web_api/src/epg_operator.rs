@@ -337,6 +337,12 @@ async fn fetch_inner(
     if portal.auth_kind == super::portal_profiles::AUTH_KIND_JSON_INVENTORY {
         return fetch_hunan(state, p, &portal).await;
     }
+    if portal.auth_kind == super::portal_profiles::AUTH_KIND_ZTE_IPTVEPG_DES {
+        return fetch_hainan(state, p, &portal).await;
+    }
+    if portal.auth_kind == super::portal_profiles::AUTH_KIND_ZTE_SH_SMG {
+        return fetch_shanghai(state, p, &portal).await;
+    }
     let interface_name = portal.name.as_str();
     let session = super::auth::open_operator_session(&portal.auth).await?;
 
@@ -497,6 +503,124 @@ async fn fetch_inner(
             errors[0]
         );
     }
+    let stats = ingest_programs(&state.db, &p.name, &programs, 8 * 3600).await?;
+    Ok((read, stats.kept, stats.changed))
+}
+
+fn hainan_input(portal: &super::iptv_interface::OperatorPortalConfig) -> super::hainan_portal::HainanInput {
+    super::hainan_portal::HainanInput {
+        account: portal.auth.account.clone(),
+        password: portal.auth.password.clone(),
+        stb_mac: portal.auth.stb_mac.clone(),
+        stb_authenticator: portal.stb_authenticator.clone(),
+        stb_type: portal.stb_type.clone(),
+        bind_interface: portal.auth.bind_interface.clone(),
+        dns_server: portal.auth.dns_server.clone(),
+        headers: portal.auth.headers.clone(),
+        timeout_secs: portal.auth.timeout_secs,
+        config: super::hainan_portal::HainanPortalConfig::from_value(&portal.profile_config),
+    }
+}
+
+fn shanghai_input(portal: &super::iptv_interface::OperatorPortalConfig) -> super::shanghai_portal::ShanghaiInput {
+    super::shanghai_portal::ShanghaiInput {
+        account: portal.auth.account.clone(),
+        stb_mac: portal.auth.stb_mac.clone(),
+        stb_sn: portal.stb_sn.clone(),
+        stb_ip: portal.stb_ip.clone(),
+        stb_type: portal.stb_type.clone(),
+        bind_interface: portal.auth.bind_interface.clone(),
+        dns_server: portal.auth.dns_server.clone(),
+        headers: portal.auth.headers.clone(),
+        timeout_secs: portal.auth.timeout_secs,
+        config: super::shanghai_portal::ShanghaiPortalConfig::from_value(&portal.profile_config),
+    }
+}
+
+/// Hainan Telecom ZTE iptvepg operator EPG (`prevueList.jsp`).
+async fn fetch_hainan(
+    state: &Arc<AppState>,
+    p: &EpgProvider,
+    portal: &super::iptv_interface::OperatorPortalConfig,
+) -> Result<(usize, usize, usize), String> {
+    let input = hainan_input(portal);
+    let mut session = super::hainan_portal::HainanSession::open(&input).await?;
+    let channels = session.fetch_channels(&input).await?;
+    let rows: Vec<(i64, String, Option<String>)> =
+        sqlx::query_as("SELECT number, name, epg_channel_id FROM logical_channels ORDER BY number")
+            .fetch_all(&state.db)
+            .await
+            .map_err(|e| format!("failed to load channels: {}", e))?;
+    let (by_name, by_canon) = build_targets(&rows);
+    let mut tasks: Vec<(String, String)> = Vec::new();
+    for ch in &channels {
+        let cid = ch.get("ChannelID").cloned().unwrap_or_default();
+        let name = ch.get("ChannelName").cloned().unwrap_or_default();
+        if cid.is_empty() || name.trim().is_empty() {
+            continue;
+        }
+        if let Some(key) = resolve_target(&name, &cid, &by_name, &by_canon) {
+            if !tasks.iter().any(|(id, k)| id == &cid && k == &key) {
+                tasks.push((cid, key));
+            }
+        }
+    }
+    if tasks.is_empty() {
+        return Err("运营商频道未匹配到本机频道（无法写入 EPG）".to_string());
+    }
+    let cfg_rt = state.epg_runtime_cfg();
+    let past = cfg_rt.past_days.clamp(1, 7) as u32;
+    let future = cfg_rt.prefetch_days.clamp(0, 3) as u32;
+    let programs = session.fetch_programs(&input, &tasks, past, future).await?;
+    let xml: Vec<XmltvProgram> = programs
+        .into_iter()
+        .map(|(key, title, start, end)| XmltvProgram {
+            channel: key,
+            title,
+            description: None,
+            start_epoch: start,
+            end_epoch: end,
+        })
+        .collect();
+    let read = xml.len();
+    let stats = ingest_programs(&state.db, &p.name, &xml, 8 * 3600).await?;
+    Ok((read, stats.kept, stats.changed))
+}
+
+/// Shanghai Telecom SMG operator EPG (`epg7getChannelByAjax.jsp getChannelProg`).
+async fn fetch_shanghai(
+    state: &Arc<AppState>,
+    p: &EpgProvider,
+    portal: &super::iptv_interface::OperatorPortalConfig,
+) -> Result<(usize, usize, usize), String> {
+    let input = shanghai_input(portal);
+    let mut session = super::shanghai_portal::ShanghaiSession::open(&input).await?;
+    let groups = session.fetch_programs(&input).await?;
+    let rows: Vec<(i64, String, Option<String>)> =
+        sqlx::query_as("SELECT number, name, epg_channel_id FROM logical_channels ORDER BY number")
+            .fetch_all(&state.db)
+            .await
+            .map_err(|e| format!("failed to load channels: {}", e))?;
+    let (by_name, by_canon) = build_targets(&rows);
+    let mut programs: Vec<XmltvProgram> = Vec::new();
+    for (name, progs) in groups {
+        let Some(key) = resolve_target(&name, "", &by_name, &by_canon) else {
+            continue;
+        };
+        for (title, start, end) in progs {
+            programs.push(XmltvProgram {
+                channel: key.clone(),
+                title,
+                description: None,
+                start_epoch: start,
+                end_epoch: end,
+            });
+        }
+    }
+    if programs.is_empty() {
+        return Err("运营商频道未匹配到本机频道（无法写入 EPG）".to_string());
+    }
+    let read = programs.len();
     let stats = ingest_programs(&state.db, &p.name, &programs, 8 * 3600).await?;
     Ok((read, stats.kept, stats.changed))
 }

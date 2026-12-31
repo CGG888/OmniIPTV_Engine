@@ -134,6 +134,15 @@ pub struct IptvInterface {
     pub password: String,
     /// STB MAC the portal binds the session to (`50:01:6B:DC:AB:7E`).
     pub stb_mac: String,
+    /// STB serial number (Shanghai SMG portal binds the session to it).
+    pub stb_sn: String,
+    /// STB private-network IP (Shanghai SMG portal).
+    pub stb_ip: String,
+    /// STB model/type (`B860A` Shanghai / `Z86` Hainan; profile default when empty).
+    pub stb_type: String,
+    /// Captured hexadecimal Authenticator (Hainan ZTE iptvepg; sensitive).
+    #[serde(skip)]
+    pub stb_authenticator: String,
     /// EDS entry URL (empty = the Guangdong Telecom default in `auth.rs`).
     pub eds_url: String,
     /// Optional egress interface for portal traffic (`pppoe-IPTV`, …).
@@ -217,6 +226,12 @@ impl IptvInterface {
             account: row.try_get::<String, _>("account").unwrap_or_default(),
             password: row.try_get::<String, _>("password").unwrap_or_default(),
             stb_mac: row.try_get::<String, _>("stb_mac").unwrap_or_default(),
+            stb_sn: row.try_get::<String, _>("stb_sn").unwrap_or_default(),
+            stb_ip: row.try_get::<String, _>("stb_ip").unwrap_or_default(),
+            stb_type: row.try_get::<String, _>("stb_type").unwrap_or_default(),
+            stb_authenticator: row
+                .try_get::<String, _>("stb_authenticator")
+                .unwrap_or_default(),
             eds_url: row.try_get::<String, _>("eds_url").unwrap_or_default(),
             bind_interface: row
                 .try_get::<String, _>("bind_interface")
@@ -289,6 +304,10 @@ impl IptvInterface {
             "account": self.account,
             "has_password": !self.password.is_empty(),
             "stb_mac": self.stb_mac,
+            "stb_sn": self.stb_sn,
+            "stb_ip": self.stb_ip,
+            "stb_type": self.stb_type,
+            "has_stb_authenticator": !self.stb_authenticator.is_empty(),
             "eds_url": self.eds_url,
             "bind_interface": self.bind_interface,
             "dns_server": self.dns_server,
@@ -328,6 +347,8 @@ impl IptvInterface {
             ("headers", "headers", !self.headers.is_empty()),
             ("account", "account", !self.account.is_empty()),
             ("stb_mac", "stb_mac", !self.stb_mac.is_empty()),
+            ("stb_sn", "stb_sn", !self.stb_sn.is_empty()),
+            ("stb_authenticator", "stb_authenticator", !self.stb_authenticator.is_empty()),
             ("eds_url", "eds_url", !self.eds_url.is_empty()),
         ] {
             if present {
@@ -384,6 +405,10 @@ pub struct InterfaceInput {
     pub account: Option<String>,
     pub password: Option<String>,
     pub stb_mac: Option<String>,
+    pub stb_sn: Option<String>,
+    pub stb_ip: Option<String>,
+    pub stb_type: Option<String>,
+    pub stb_authenticator: Option<String>,
     pub eds_url: Option<String>,
     pub bind_interface: Option<String>,
     pub dns_server: Option<String>,
@@ -578,6 +603,10 @@ struct Draft {
     account: String,
     password: String,
     stb_mac: String,
+    stb_sn: String,
+    stb_ip: String,
+    stb_type: String,
+    stb_authenticator: String,
     eds_url: String,
     bind_interface: String,
     dns_server: String,
@@ -645,6 +674,10 @@ impl Draft {
             account: input.account.clone().unwrap_or_default(),
             password: input.password.clone().unwrap_or_default(),
             stb_mac: input.stb_mac.clone().unwrap_or_default(),
+            stb_sn: input.stb_sn.clone().unwrap_or_default(),
+            stb_ip: input.stb_ip.clone().unwrap_or_default(),
+            stb_type: input.stb_type.clone().unwrap_or_default(),
+            stb_authenticator: input.stb_authenticator.clone().unwrap_or_default(),
             eds_url: input.eds_url.clone().unwrap_or_default(),
             bind_interface: input.bind_interface.clone().unwrap_or_default(),
             dns_server: input.dns_server.clone().unwrap_or_default(),
@@ -699,6 +732,10 @@ impl Draft {
             account: m.account.clone(),
             password: m.password.clone(),
             stb_mac: m.stb_mac.clone(),
+            stb_sn: m.stb_sn.clone(),
+            stb_ip: m.stb_ip.clone(),
+            stb_type: m.stb_type.clone(),
+            stb_authenticator: m.stb_authenticator.clone(),
             eds_url: m.eds_url.clone(),
             bind_interface: m.bind_interface.clone(),
             dns_server: m.dns_server.clone(),
@@ -785,6 +822,8 @@ impl Draft {
             effective_auth_kind,
             super::portal_profiles::AUTH_KIND_EDS_OAUTH_DES3
                 | super::portal_profiles::AUTH_KIND_JSON_INVENTORY
+                | super::portal_profiles::AUTH_KIND_ZTE_IPTVEPG_DES
+                | super::portal_profiles::AUTH_KIND_ZTE_SH_SMG
         ) {
             return Err(format!("不支持的鉴权类型：{}", effective_auth_kind));
         }
@@ -810,6 +849,40 @@ impl Draft {
                     return Err(
                         "STB MAC 格式无效（应为 6 组十六进制，如 50:01:6B:DC:AB:7E）".into(),
                     );
+                }
+            }
+            if effective_auth_kind == super::portal_profiles::AUTH_KIND_ZTE_IPTVEPG_DES {
+                if self.account.trim().is_empty() {
+                    return Err("海南 IPTV 账号（UserID）必填".into());
+                }
+                if self.password.is_empty() {
+                    return Err("海南 IPTV 密码（6 位）必填".into());
+                }
+                if self.stb_mac.trim().is_empty() {
+                    return Err("海南 STB MAC 必填".into());
+                }
+                let auth = self.stb_authenticator.trim();
+                if auth.is_empty()
+                    || auth.len() < 16
+                    || auth.len() > 4096
+                    || auth.len() % 16 != 0
+                    || !auth.chars().all(|c| c.is_ascii_hexdigit())
+                {
+                    return Err("海南 Authenticator 必填且须为十六进制（长度为 16 的倍数）".into());
+                }
+            }
+            if effective_auth_kind == super::portal_profiles::AUTH_KIND_ZTE_SH_SMG {
+                if self.account.trim().is_empty() {
+                    return Err("上海 IPTV UID 必填（如 12345678@etv1）".into());
+                }
+                if self.stb_mac.trim().is_empty() || !is_valid_stb_mac(&self.stb_mac) {
+                    return Err("上海 STB MAC 必填且格式无效".into());
+                }
+                if self.stb_sn.trim().is_empty() {
+                    return Err("上海 STB SN 必填".into());
+                }
+                if self.stb_ip.trim().parse::<std::net::Ipv4Addr>().is_err() {
+                    return Err("上海专网 IP 必填且须为合法 IPv4".into());
                 }
             }
             if !self.eds_url.trim().is_empty()
@@ -929,6 +1002,10 @@ pub(crate) struct OperatorPortalConfig {
     pub profile_config: Value,
     pub auth: super::auth::EdsAuthConfig,
     pub encoding: String,
+    pub stb_sn: String,
+    pub stb_ip: String,
+    pub stb_type: String,
+    pub stb_authenticator: String,
 }
 
 /// Resolve an official interface into the portal profile + client config used
@@ -959,6 +1036,10 @@ pub(crate) async fn operator_auth_config(
         profile_config: draft.profile_config.clone(),
         auth: draft.auth_config(),
         encoding: model.encoding.clone(),
+        stb_sn: draft.stb_sn.clone(),
+        stb_ip: draft.stb_ip.clone(),
+        stb_type: draft.stb_type.clone(),
+        stb_authenticator: draft.stb_authenticator.clone(),
     })
 }
 
@@ -998,10 +1079,11 @@ async fn insert_interface(db: &sqlx::SqlitePool, d: &Draft) -> Result<i64, Strin
             import_domain, tvg_id_field, group_rule, group_title, logo_template,
             catchup_template, fcc_server, region, service_region, portal_region, province_code, city_code, operator, line_id, role, label_template, fps_hd, fps_sd,
             replace_sources, auth_mode, account, password, stb_mac,
+            stb_sn, stb_ip, stb_type, stb_authenticator,
             eds_url, bind_interface, dns_server, seek_name, seek_end_name, seek_offset,
             default_timezone, created_at_ms, updated_at_ms,
             last_fetch_error, last_fetch_summary, last_fetch_channels)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '', '', 0)",
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '', '', 0)",
     )
     .bind(d.name.trim())
     .bind(d.url.trim())
@@ -1033,6 +1115,10 @@ async fn insert_interface(db: &sqlx::SqlitePool, d: &Draft) -> Result<i64, Strin
     .bind(&d.account)
     .bind(&d.password)
     .bind(&d.stb_mac)
+    .bind(&d.stb_sn)
+    .bind(&d.stb_ip)
+    .bind(&d.stb_type)
+    .bind(&d.stb_authenticator)
     .bind(&d.eds_url)
     .bind(&d.bind_interface)
     .bind(&d.dns_server)
@@ -1057,7 +1143,8 @@ async fn update_interface(db: &sqlx::SqlitePool, id: i64, d: &Draft) -> Result<(
            interval_min = ?, import_domain = ?, tvg_id_field = ?, group_rule = ?,
            group_title = ?, logo_template = ?, catchup_template = ?, fcc_server = ?, region = ?, service_region = ?, portal_region = ?, province_code = ?, city_code = ?, operator = ?, line_id = ?, role = ?,
            label_template = ?, fps_hd = ?, fps_sd = ?, replace_sources = ?,
-           auth_mode = ?, account = ?, password = ?, stb_mac = ?, eds_url = ?,
+           auth_mode = ?, account = ?, password = ?, stb_mac = ?,
+           stb_sn = ?, stb_ip = ?, stb_type = ?, stb_authenticator = ?, eds_url = ?,
            bind_interface = ?, dns_server = ?, seek_name = ?, seek_end_name = ?,
            seek_offset = ?, default_timezone = ?, updated_at_ms = ?
          WHERE id = ?",
@@ -1091,6 +1178,10 @@ async fn update_interface(db: &sqlx::SqlitePool, id: i64, d: &Draft) -> Result<(
     .bind(&d.account)
     .bind(&d.password)
     .bind(&d.stb_mac)
+    .bind(&d.stb_sn)
+    .bind(&d.stb_ip)
+    .bind(&d.stb_type)
+    .bind(&d.stb_authenticator)
     .bind(&d.eds_url)
     .bind(&d.bind_interface)
     .bind(&d.dns_server)
@@ -3232,6 +3323,36 @@ fn supplement_capture_with_logos(
     })
 }
 
+fn hainan_input(d: &Draft) -> super::hainan_portal::HainanInput {
+    super::hainan_portal::HainanInput {
+        account: d.account.trim().to_string(),
+        password: d.password.clone(),
+        stb_mac: d.stb_mac.trim().to_string(),
+        stb_authenticator: d.stb_authenticator.trim().to_string(),
+        stb_type: d.stb_type.trim().to_string(),
+        bind_interface: d.bind_interface.trim().to_string(),
+        dns_server: d.dns_server.trim().to_string(),
+        headers: d.headers.clone(),
+        timeout_secs: d.timeout_secs.clamp(1, 300) as u64,
+        config: super::hainan_portal::HainanPortalConfig::from_value(&d.profile_config),
+    }
+}
+
+fn shanghai_input(d: &Draft) -> super::shanghai_portal::ShanghaiInput {
+    super::shanghai_portal::ShanghaiInput {
+        account: d.account.trim().to_string(),
+        stb_mac: d.stb_mac.trim().to_string(),
+        stb_sn: d.stb_sn.trim().to_string(),
+        stb_ip: d.stb_ip.trim().to_string(),
+        stb_type: d.stb_type.trim().to_string(),
+        bind_interface: d.bind_interface.trim().to_string(),
+        dns_server: d.dns_server.trim().to_string(),
+        headers: d.headers.clone(),
+        timeout_secs: d.timeout_secs.clamp(1, 300) as u64,
+        config: super::shanghai_portal::ShanghaiPortalConfig::from_value(&d.profile_config),
+    }
+}
+
 /// Fetch + parse + generate: no database writes, no channel mutation.
 async fn capture(state: &Arc<AppState>, draft: &Draft) -> Result<CaptureResult, String> {
     draft.validate()?;
@@ -3275,6 +3396,20 @@ async fn capture(state: &Arc<AppState>, draft: &Draft) -> Result<CaptureResult, 
             portal_cfg.channels_url(),
             fcc,
         )
+    } else if draft.auth_mode == "eds"
+        && draft.auth_kind == super::portal_profiles::AUTH_KIND_ZTE_IPTVEPG_DES
+    {
+        let input = hainan_input(draft);
+        let mut session = super::hainan_portal::HainanSession::open(&input).await?;
+        let channels = session.fetch_channels(&input).await?;
+        (channels, String::new(), "utf-8".to_string(), input.config.epg_url.clone(), None)
+    } else if draft.auth_mode == "eds"
+        && draft.auth_kind == super::portal_profiles::AUTH_KIND_ZTE_SH_SMG
+    {
+        let input = shanghai_input(draft);
+        let mut session = super::shanghai_portal::ShanghaiSession::open(&input).await?;
+        let channels = session.fetch_channels(&input).await?;
+        (channels, String::new(), "utf-8".to_string(), session.epg_base.clone(), None)
     } else {
         let (body, codec, final_url) = if draft.auth_mode == "eds" {
             // Operator mode: replay the EDS/OAuth handshake, then treat the
@@ -3971,6 +4106,26 @@ pub async fn update(
             merged.stb_mac = v.to_string();
         }
     }
+    if let Some(v) = input.stb_sn.as_ref() {
+        if v.trim() != REDACTED_FIELD {
+            merged.stb_sn = v.trim().to_string();
+        }
+    }
+    if let Some(v) = input.stb_ip.as_ref() {
+        if v.trim() != REDACTED_FIELD {
+            merged.stb_ip = v.trim().to_string();
+        }
+    }
+    if let Some(v) = input.stb_type.as_ref() {
+        if v.trim() != REDACTED_FIELD {
+            merged.stb_type = v.trim().to_string();
+        }
+    }
+    if let Some(v) = input.stb_authenticator.as_ref() {
+        if !v.trim().is_empty() && v.trim() != REDACTED_FIELD {
+            merged.stb_authenticator = v.trim().to_string();
+        }
+    }
     if let Some(v) = input.eds_url.as_ref() {
         if v.trim() != REDACTED_FIELD {
             merged.eds_url = v.clone();
@@ -4126,6 +4281,10 @@ async fn draft_for_preview(db: &sqlx::SqlitePool, input: &InterfaceInput) -> Res
             (&mut draft.account, saved.account),
             (&mut draft.password, saved.password),
             (&mut draft.stb_mac, saved.stb_mac),
+            (&mut draft.stb_sn, saved.stb_sn),
+            (&mut draft.stb_ip, saved.stb_ip),
+            (&mut draft.stb_type, saved.stb_type),
+            (&mut draft.stb_authenticator, saved.stb_authenticator),
             (&mut draft.eds_url, saved.eds_url),
             (&mut draft.headers, saved.headers),
         ] {
@@ -4236,6 +4395,72 @@ pub async fn auth_test(
                 tracing::warn!("iptv interface auth-test failed (json inventory): {}", e);
                 ApiResponse::<Value>::error_with_status(StatusCode::BAD_REQUEST, e).into_response()
             }
+        };
+    }
+    if draft.auth_kind == super::portal_profiles::AUTH_KIND_ZTE_IPTVEPG_DES {
+        if let Err(e) = draft.validate() {
+            return ApiResponse::<Value>::error_with_status(StatusCode::BAD_REQUEST, e)
+                .into_response();
+        }
+        let started = std::time::Instant::now();
+        let input = hainan_input(&draft);
+        return match super::hainan_portal::HainanSession::open(&input).await {
+            Ok(mut session) => match session.fetch_channels(&input).await {
+                Ok(channels) => {
+                    let sample: Vec<Value> = channels
+                        .iter()
+                        .take(10)
+                        .map(|a| json!({"name": a.get("ChannelName"), "channel_id": a.get("ChannelID"), "urls": 1}))
+                        .collect();
+                    ApiResponse::success(json!({
+                        "ok": true,
+                        "elapsed_ms": started.elapsed().as_millis() as u64,
+                        "base_url": input.config.epg_url,
+                        "final_url": input.config.epg_url,
+                        "codec": "utf-8",
+                        "bytes": 0,
+                        "channels": channels.len(),
+                        "sample": sample,
+                        "notes": ["海南 iptvepg 认证成功"],
+                    }))
+                    .into_response()
+                }
+                Err(e) => ApiResponse::<Value>::error_with_status(StatusCode::BAD_REQUEST, e).into_response(),
+            },
+            Err(e) => ApiResponse::<Value>::error_with_status(StatusCode::BAD_REQUEST, e).into_response(),
+        };
+    }
+    if draft.auth_kind == super::portal_profiles::AUTH_KIND_ZTE_SH_SMG {
+        if let Err(e) = draft.validate() {
+            return ApiResponse::<Value>::error_with_status(StatusCode::BAD_REQUEST, e)
+                .into_response();
+        }
+        let started = std::time::Instant::now();
+        let input = shanghai_input(&draft);
+        return match super::shanghai_portal::ShanghaiSession::open(&input).await {
+            Ok(mut session) => match session.fetch_channels(&input).await {
+                Ok(channels) => {
+                    let sample: Vec<Value> = channels
+                        .iter()
+                        .take(10)
+                        .map(|a| json!({"name": a.get("ChannelName"), "channel_id": a.get("ChannelID"), "urls": 1}))
+                        .collect();
+                    ApiResponse::success(json!({
+                        "ok": true,
+                        "elapsed_ms": started.elapsed().as_millis() as u64,
+                        "base_url": session.epg_base,
+                        "final_url": session.epg_base,
+                        "codec": "utf-8",
+                        "bytes": 0,
+                        "channels": channels.len(),
+                        "sample": sample,
+                        "notes": ["上海 SMG 两段认证成功"],
+                    }))
+                    .into_response()
+                }
+                Err(e) => ApiResponse::<Value>::error_with_status(StatusCode::BAD_REQUEST, e).into_response(),
+            },
+            Err(e) => ApiResponse::<Value>::error_with_status(StatusCode::BAD_REQUEST, e).into_response(),
         };
     }
     if draft.account.trim().is_empty()
@@ -4782,6 +5007,10 @@ mod tests {
             account: String::new(),
             password: String::new(),
             stb_mac: String::new(),
+            stb_sn: String::new(),
+            stb_ip: String::new(),
+            stb_type: String::new(),
+            stb_authenticator: String::new(),
             eds_url: String::new(),
             bind_interface: String::new(),
             dns_server: String::new(),

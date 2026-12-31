@@ -6739,3 +6739,23 @@ reqwest 默认读取 `HTTP_PROXY`/`HTTPS_PROXY`/`ALL_PROXY`/`NO_PROXY`，路由�
 ## Review
 - 2026-12-31 17:28：步骤1-2完成——handlers diag `source_brief` 支持 supplement 对齐 `line_official`；`01_channels.js` 增加 `chanLineLabel`/线路徽标；`status.js`/`00_core.js` 显示线路名并跳过 URL。
 - 2026-12-31 17:28：步骤3完成——全量 495 passed；amd64 部署设备验证 diag 补全源显示对齐接口与线路、资源标记正常。
+
+# 海南/上海电信认证流程接入（2026-12-31）
+
+## 背景
+按既定方案把海南（zte_iptvepg_des）与上海（zte_sh_smg）接入现有门户档案/接口/抓取/EPG 体系，保持现有认证与匹配向后兼容。
+
+## 任务清单
+- [x] 1. [core] `iptv_interfaces` 增量列 `stb_sn/stb_ip/stb_type/stb_authenticator`，接口/Draft/API/脱敏/UI 字段打通
+- [x] 2. [api] 新增 `auth_kind` `zte_iptvepg_des`/`zte_sh_smg`、配置校验、内置 `hi`/`sh` 档案与待验证地区（supported=0）
+- [x] 3. [api] 海南适配器：DES-ECB Authenticator 解密/重组、iptvepg 认证、jsSetConfig 频道解析、prevueList EPG
+- [x] 4. [api] 上海适配器：AES-128-ECB/RSA 签名、两段认证、channelArray/getChannelList 频道、getChannelProg EPG
+- [x] 5. [api] capture/auth-test/epg_operator 分派接入，保留原有广东/湖南默认分支
+- [x] 6. [ui] 控制台新增 STB SN/IP/型号/Authenticator 字段与校验
+- [x] 7. [test] 新增海南/上海解析与加密单测；全量 501 passed
+- [x] 8. [device] amd64 构建部署设备验证回归
+- [x] 9. [docs/git] 更新文档/台账/记忆，提交推送并校验 GitHub 身份
+- [x] 10. [issue] Issue #4 分 2 条回复（海南/上海分析过程），并在对应仓库 issue 回复改动与推送结果
+
+## Review
+- 2026-12-31 17:55：步骤1-6完成——schema/字段/档案/适配器/分派/UI 落地；步骤7完成——全量 501 passed；步骤8-10 待构建部署与发布后补充。

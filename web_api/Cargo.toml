@@ -33,6 +33,8 @@ bytes.workspace = true
 reqwest.workspace = true
 libc.workspace = true
 flate2.workspace = true
+rsa = "0.9"
+md-5 = "0.10"
 encoding_rs.workspace = true
 socket2.workspace = true
 omni_core_logic = { path = "../core_logic" }

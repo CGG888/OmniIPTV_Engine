@@ -33,7 +33,14 @@ pub const ISSUE_FEEDBACK_URL: &str = "https://github.com/CGG888/OmniIPTV_Engine/
 /// names.
 pub const AUTH_KIND_EDS_OAUTH_DES3: &str = "eds_oauth_des3";
 pub const AUTH_KIND_JSON_INVENTORY: &str = "json_inventory_v1";
-pub const AUTH_KINDS: [&str; 2] = [AUTH_KIND_EDS_OAUTH_DES3, AUTH_KIND_JSON_INVENTORY];
+pub const AUTH_KIND_ZTE_IPTVEPG_DES: &str = "zte_iptvepg_des";
+pub const AUTH_KIND_ZTE_SH_SMG: &str = "zte_sh_smg";
+pub const AUTH_KINDS: [&str; 4] = [
+    AUTH_KIND_EDS_OAUTH_DES3,
+    AUTH_KIND_JSON_INVENTORY,
+    AUTH_KIND_ZTE_IPTVEPG_DES,
+    AUTH_KIND_ZTE_SH_SMG,
+];
 pub const OPERATORS: [&str; 5] = ["telecom", "unicast", "mobile", "cable", "other"];
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -681,6 +688,48 @@ pub async fn seed_builtins(db: &SqlitePool) -> Result<(), String> {
         "token_path": "/EPG/oauth/v2/token",
         "channel_list_path": "/EPG/jsp/getchannellistHWCTC.jsp"
     });
+    let hi_config = json!({
+        "eas_url": "http://zteepg.iptv.hk.hi.cn:8080/iptvepg/",
+        "epg_url": "http://10.255.79.11:8080/iptvepg/",
+        "eas_ip": "10.255.75.70",
+        "ua": "Mozilla/5.0 (X11; Linux x86_64; ChromiumBrowser) AppleWebKit/534.24 (KHTML, like Gecko) Safari/534.24 SkWebKit-HA-CU",
+        "stbtype": "Z86",
+        "challenge_path": "platform/getencrypttoken.jsp",
+        "auth_path": "platform/auth.jsp",
+        "portal_auth_path": "function/funcportalauth.jsp",
+        "channel_path": "function/frameset_builder.jsp",
+        "epg_prevue_path": "frame80/channel/ztedatajsp/prevueList.jsp",
+        "cipher": "des-ecb-pkcs5",
+        "password_pad": "0",
+        "epg_window_past_days": 7,
+        "epg_window_future_days": 2,
+        "epg_request_delay_ms": 250,
+        "epg_concurrency": 2
+    });
+    let sh_config = json!({
+        "auth_host": "222.68.208.73:7001",
+        "log_auth_path": "/iptv3a/4kLogAuth.do",
+        "ott_auth_path": "/iptv3a/ottauth",
+        "epg_index_path": "/iptvepg/function/index.jsp",
+        "epg_portal_auth_path": "/iptvepg/function/funcportalauth.jsp",
+        "channel_ajax_path": "/function/ajax/epg7getChannelByAjax.jsp",
+        "channel_cate_id": "000406",
+        "stb_type": "B860A",
+        "ua": "webkit;Resolution(PAL,720P,1080P,2106P,4K)",
+        "aes_key_plain": "123456",
+        "magic_code": "CTC",
+        "update_time": "20230301175307",
+        "token_insert_index": 7,
+        "token_insert_str": "37AE",
+        "rsa_private_key_pem": "",
+        "epg_window_past_days": 7,
+        "epg_window_future_days": 3,
+        "epg_page_limit": 2000,
+        "epg_request_delay_ms": 500,
+        "epg_concurrency": 1,
+        "uid_pattern": "^[0-9]{8}@etv[0-9]$",
+        "sn_pattern": "^000[34][0-9A-Za-z]{20}$"
+    });
     let sc_config = json!({
         "eds_url": "http://182.138.3.142:8082/EDS/jsp/AuthenticationURL",
         "authorize_path": "/EPG/oauth/v2/authorize",
@@ -702,7 +751,7 @@ pub async fn seed_builtins(db: &SqlitePool) -> Result<(), String> {
         "playbill_max_day": 14,
         "playbill_max_span": 15
     });
-    let builtins: [(&str, &str, &str, &str, &str, &str, &Value, &str); 3] = [
+    let builtins: [(&str, &str, &str, &str, &str, &str, &Value, &str); 5] = [
         (
             "gd",
             "广东电信（中兴 EDS/OAuth）",
@@ -732,6 +781,26 @@ pub async fn seed_builtins(db: &SqlitePool) -> Result<(), String> {
             "SC",
             &sc_config,
             "四川全省（21 个地市州）已开放电信支持；HWCTC 专用认证适配待后续接入。",
+        ),
+        (
+            "hi",
+            "海南电信（中兴 iptvepg）",
+            "telecom",
+            "中兴",
+            AUTH_KIND_ZTE_IPTVEPG_DES,
+            "HI",
+            &hi_config,
+            "待海南电信专网实测验证后开放城市。",
+        ),
+        (
+            "sh",
+            "上海电信（SMG/4K 两段认证）",
+            "telecom",
+            "中兴/SMG",
+            AUTH_KIND_ZTE_SH_SMG,
+            "SH",
+            &sh_config,
+            "待上海电信专网实测验证后开放城市；平台常量/页面脚本可能随版本变化。",
         ),
     ];
     for (id, name, operator, platform, auth_kind, province, config, notes) in builtins {
@@ -846,6 +915,17 @@ pub async fn seed_builtins(db: &SqlitePool) -> Result<(), String> {
         seed_region(db, "SC", "四川", code, alias, sc_names[i], "telecom", "sc", *supported, now)
             .await?;
     }
+    for (code, alias, name) in [
+        ("460100", "HK", "海口"),
+        ("460200", "SY", "三亚"),
+        ("460300", "SS", "三沙"),
+        ("460400", "DZ", "儋州"),
+    ] {
+        seed_region(db, "HI", "海南", code, alias, name, "telecom", "hi", false, now)
+            .await?;
+    }
+    seed_region(db, "SH", "上海", "310100", "SH", "上海", "telecom", "sh", false, now)
+        .await?;
     crate::region_catalog::seed(db).await?;
     // The three-line home setup also needs rows for the other operators. They
     // start unsupported until a real line is tested and its profile is added;
@@ -1005,6 +1085,8 @@ pub async fn resolve_portal(
                 "gd" => "441900".to_string(), // historical Dongguan default
                 "hn" => "430700".to_string(), // Changde
                 "sc" => "510100".to_string(), // Chengdu
+                "hi" => "460100".to_string(), // Haikou
+                "sh" => "310100".to_string(), // Shanghai
                 _ => {
                     let rows = list_regions(db).await?;
                     let supported: Vec<_> = rows
@@ -1179,6 +1261,8 @@ pub async fn migrate_legacy_line_bindings(
                     "gd" => "441900".to_string(),
                     "hn" => "430700".to_string(),
                     "sc" => "510100".to_string(),
+                    "hi" => "460100".to_string(),
+                    "sh" => "310100".to_string(),
                     _ => String::new(),
                 };
             }
@@ -1951,6 +2035,63 @@ fn validate_profile_config(auth_kind: &str, config: &Value) -> Result<(), String
             if let Some(v) = obj.get("playbill_max_span").and_then(|v| v.as_u64()) {
                 if v < 8 {
                     return Err("config.playbill_max_span 不能小于 8".into());
+                }
+            }
+        }
+        AUTH_KIND_ZTE_IPTVEPG_DES => {
+            check_url("eas_url", true)?;
+            check_url("epg_url", true)?;
+            if let Some(ip) = obj.get("eas_ip").and_then(|v| v.as_str()) {
+                if ip.trim().parse::<std::net::Ipv4Addr>().is_err() {
+                    return Err("config.eas_ip 必须是合法 IPv4".into());
+                }
+            }
+            for key in ["channel_path", "epg_prevue_path"] {
+                if let Some(v) = obj.get(key).and_then(|v| v.as_str()) {
+                    if v.trim().is_empty() || v.contains("://") {
+                        return Err(format!("config.{key} 必须是相对路径"));
+                    }
+                }
+            }
+        }
+        AUTH_KIND_ZTE_SH_SMG => {
+            if obj
+                .get("auth_host")
+                .and_then(|v| v.as_str())
+                .map(|v| v.trim().is_empty())
+                .unwrap_or(true)
+            {
+                return Err("config.auth_host 必填".into());
+            }
+            if obj
+                .get("aes_key_plain")
+                .and_then(|v| v.as_str())
+                .map(|v| v.trim().is_empty())
+                .unwrap_or(true)
+            {
+                return Err("config.aes_key_plain 必填".into());
+            }
+            if let Some(pem) = obj.get("rsa_private_key_pem").and_then(|v| v.as_str()) {
+                if !pem.trim().is_empty() && !pem.contains("BEGIN PRIVATE KEY") {
+                    return Err("config.rsa_private_key_pem 不是 PEM 私钥".into());
+                }
+            }
+            if let Some(v) = obj.get("update_time").and_then(|v| v.as_str()) {
+                if !v.is_empty() && (v.len() != 14 || !v.chars().all(|c| c.is_ascii_digit())) {
+                    return Err("config.update_time 必须是 14 位时间串".into());
+                }
+            }
+            if let Some(v) = obj.get("token_insert_index").and_then(|v| v.as_u64()) {
+                if v > 64 {
+                    return Err("config.token_insert_index 超出范围".into());
+                }
+            }
+            for key in ["uid_pattern", "sn_pattern"] {
+                if let Some(v) = obj.get(key).and_then(|v| v.as_str()) {
+                    let t = v.trim();
+                    if !t.is_empty() && (t.len() > 200 || !t.starts_with('^') || !t.ends_with('$')) {
+                        return Err(format!("config.{key} 必须是以 ^ 开头 $ 结尾的正则"));
+                    }
                 }
             }
         }
