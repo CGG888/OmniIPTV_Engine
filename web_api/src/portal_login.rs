@@ -332,10 +332,15 @@ fn parse_attrs(block: &str) -> HashMap<String, String> {
             }
         } else {
             while i < chars.len() && chars[i] != ',' {
+                if chars[i] == '\\' && i + 1 < chars.len() {
+                    value.push(chars[i + 1]);
+                    i += 2;
+                    continue;
+                }
                 value.push(chars[i]);
                 i += 1;
             }
-            value = value.trim().to_string();
+            value = value.trim().trim_matches('\'').trim().to_string();
         }
         if !key.is_empty() {
             map.insert(key, value);
