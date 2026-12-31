@@ -2879,3 +2879,6 @@ tr.src-fail td { background: var(--danger-bg); }
   .op-head-actions { width: 100%; }
   .op-head-actions input[type="text"] { flex: 1 1 100%; width: 100%; }
 }
+
+
+.op-data-meta { margin: 10px 0 0; padding: 8px 10px; border-radius: var(--r-sm); background: var(--bg-sunken); box-shadow: var(--in-xs); font-size: 12px; line-height: 1.6; overflow-wrap: anywhere; }

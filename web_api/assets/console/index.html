@@ -796,10 +796,15 @@
         <div class="op-head-actions">
           <input type="text" id="portalDataUrl" placeholder="数据源 URL（留空 = 内置数据）" spellcheck="false" title="可选：填入运营商数据包 JSON 地址；留空则刷新内置数据">
           <button class="primary" id="portalDataUpdate" type="button" title="仅更新运营商数据，立即生效，无需重启主程序">更新数据</button>
+          <button id="portalDataExport" type="button" title="导出当前档案、地区与全国目录为 JSON 数据包">导出数据包</button>
+          <button id="portalDataImport" type="button" title="从本地 JSON 数据包导入并校验更新">导入数据包</button>
+          <input type="file" id="portalDataFile" accept=".json,application/json" style="display:none">
+          <button id="portalFeedback" type="button" title="复制脱敏反馈模板并打开 Issue #4">反馈到 Issue #4</button>
           <button id="portalReload" type="button">刷新</button>
           <button id="portalRegionNew" type="button">＋ 新增地区</button>
           <button id="portalProfileNew" type="button">＋ 新建档案</button>
         </div>
+        <div id="portalDataMeta" class="op-data-meta note">数据来源读取中…</div>
       </div>
       <div class="op-filter-bar">
         <label class="field"><span>省份</span><select id="opProvince"><option value="">请选择省份</option></select></label>

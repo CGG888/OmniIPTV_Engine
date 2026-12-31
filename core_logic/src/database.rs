@@ -504,6 +504,18 @@ pub async fn run_migrations(pool: &Pool<Sqlite>) -> Result<(), sqlx::Error> {
         .execute(pool)
         .await;
     }
+    let rcols: Vec<String> =
+        sqlx::query_scalar("SELECT name FROM pragma_table_info('portal_regions')")
+            .fetch_all(pool)
+            .await
+            .unwrap_or_default();
+    if !rcols.iter().any(|c| c == "customized") {
+        let _ = sqlx::query(
+            "ALTER TABLE portal_regions ADD COLUMN customized INTEGER NOT NULL DEFAULT 0",
+        )
+        .execute(pool)
+        .await;
+    }
     sqlx::query(
         r#"
         CREATE TABLE IF NOT EXISTS portal_regions (
@@ -515,6 +527,7 @@ pub async fn run_migrations(pool: &Pool<Sqlite>) -> Result<(), sqlx::Error> {
             operator TEXT NOT NULL DEFAULT 'telecom',
             profile_id TEXT NOT NULL DEFAULT '',
             supported INTEGER NOT NULL DEFAULT 0,
+            customized INTEGER NOT NULL DEFAULT 0,
             notes TEXT NOT NULL DEFAULT '',
             updated_at_ms INTEGER NOT NULL DEFAULT 0,
             PRIMARY KEY (province_code, city_code, operator)

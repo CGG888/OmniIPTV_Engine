@@ -65,6 +65,8 @@ pub struct PortalRegion {
     pub operator: String,
     pub profile_id: String,
     pub supported: bool,
+    /// True once edited from the console; built-in seed refreshes leave it alone.
+    pub customized: bool,
     pub notes: String,
     pub updated_at_ms: i64,
 }
@@ -148,6 +150,7 @@ fn row_to_region(row: &sqlx::sqlite::SqliteRow) -> Result<PortalRegion, String> 
         operator: row.try_get("operator").map_err(|e| e.to_string())?,
         profile_id: row.try_get("profile_id").map_err(|e| e.to_string())?,
         supported: row.try_get::<i64, _>("supported").map_err(|e| e.to_string())? != 0,
+        customized: row.try_get::<i64, _>("customized").unwrap_or(0) != 0,
         notes: row.try_get("notes").map_err(|e| e.to_string())?,
         updated_at_ms: row.try_get("updated_at_ms").map_err(|e| e.to_string())?,
     })
@@ -807,9 +810,14 @@ pub async fn seed_builtins(db: &SqlitePool) -> Result<(), String> {
     ] {
         for op in ["mobile", "unicast"] {
             sqlx::query(
-                "INSERT OR IGNORE INTO portal_regions
-                 (province_code, province_name, city_code, city_alias, city_name, operator, profile_id, supported, notes, updated_at_ms)
-                 VALUES (?, ?, ?, ?, ?, ?, ?, 0, ?, ?)",
+                "INSERT INTO portal_regions
+                 (province_code, province_name, city_code, city_alias, city_name, operator, profile_id, supported, customized, notes, updated_at_ms)
+                 VALUES (?, ?, ?, ?, ?, ?, ?, 0, 0, ?, ?)
+                 ON CONFLICT(province_code, city_code, operator) DO UPDATE SET
+                   province_name=excluded.province_name, city_alias=excluded.city_alias,
+                   city_name=excluded.city_name, profile_id=excluded.profile_id,
+                   supported=excluded.supported, notes=excluded.notes, updated_at_ms=excluded.updated_at_ms
+                 WHERE portal_regions.customized = 0",
             )
             .bind(province)
             .bind(pname)
@@ -846,9 +854,14 @@ async fn seed_region(
         "暂不支持：可先参考现有城市模板自行测试，并将结果反馈到 GitHub Issue #4"
     };
     sqlx::query(
-        "INSERT OR IGNORE INTO portal_regions
-         (province_code, province_name, city_code, city_alias, city_name, operator, profile_id, supported, notes, updated_at_ms)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        "INSERT INTO portal_regions
+         (province_code, province_name, city_code, city_alias, city_name, operator, profile_id, supported, customized, notes, updated_at_ms)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?)
+         ON CONFLICT(province_code, city_code, operator) DO UPDATE SET
+           province_name=excluded.province_name, city_alias=excluded.city_alias,
+           city_name=excluded.city_name, profile_id=excluded.profile_id,
+           supported=excluded.supported, notes=excluded.notes, updated_at_ms=excluded.updated_at_ms
+         WHERE portal_regions.customized = 0",
     )
     .bind(province_code)
     .bind(province_name)
@@ -1370,11 +1383,27 @@ pub async fn operator_mode(db: &SqlitePool) -> Value {
     })
 }
 
-fn snapshot_portal_data_sync(
+async fn snapshot_portal_data(
+    db: &SqlitePool,
     profiles: &[PortalProfile],
     regions: &[PortalRegion],
-) -> Value {
-    json!({"profiles": profiles, "regions": regions})
+) -> Result<Value, String> {
+    let catalog: Vec<(String, String, String, String, i64)> = sqlx::query_as(
+        "SELECT province_code, province_name, city_code, city_name, sort_order FROM region_catalog ORDER BY sort_order ASC",
+    )
+    .fetch_all(db)
+    .await
+    .map_err(|e| e.to_string())?;
+    let max_rev: i64 = sqlx::query_scalar("SELECT COALESCE(MAX(id),0) FROM portal_profile_revisions")
+        .fetch_one(db)
+        .await
+        .unwrap_or(0);
+    Ok(json!({
+        "profiles": profiles,
+        "regions": regions,
+        "catalog": catalog,
+        "max_revision_id": max_rev,
+    }))
 }
 
 async fn restore_portal_snapshot(db: &SqlitePool, snapshot: &Value) -> Result<(), String> {
@@ -1388,12 +1417,30 @@ async fn restore_portal_snapshot(db: &SqlitePool, snapshot: &Value) -> Result<()
         .cloned()
         .and_then(|v| serde_json::from_value(v).ok())
         .unwrap_or_default();
+    let catalog: Vec<(String, String, String, String, i64)> = snapshot
+        .get("catalog")
+        .cloned()
+        .and_then(|v| serde_json::from_value(v).ok())
+        .unwrap_or_default();
+    let max_rev = snapshot
+        .get("max_revision_id")
+        .and_then(|v| v.as_i64())
+        .unwrap_or(i64::MAX);
     let mut tx = db.begin().await.map_err(|e| e.to_string())?;
     sqlx::query("DELETE FROM portal_profiles")
         .execute(&mut *tx)
         .await
         .map_err(|e| e.to_string())?;
     sqlx::query("DELETE FROM portal_regions")
+        .execute(&mut *tx)
+        .await
+        .map_err(|e| e.to_string())?;
+    sqlx::query("DELETE FROM region_catalog")
+        .execute(&mut *tx)
+        .await
+        .map_err(|e| e.to_string())?;
+    sqlx::query("DELETE FROM portal_profile_revisions WHERE id > ?")
+        .bind(max_rev)
         .execute(&mut *tx)
         .await
         .map_err(|e| e.to_string())?;
@@ -1423,8 +1470,8 @@ async fn restore_portal_snapshot(db: &SqlitePool, snapshot: &Value) -> Result<()
     for r in &regions {
         sqlx::query(
             "INSERT INTO portal_regions
-             (province_code, province_name, city_code, city_alias, city_name, operator, profile_id, supported, notes, updated_at_ms)
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+             (province_code, province_name, city_code, city_alias, city_name, operator, profile_id, supported, customized, notes, updated_at_ms)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
         )
         .bind(&r.province_code)
         .bind(&r.province_name)
@@ -1434,8 +1481,23 @@ async fn restore_portal_snapshot(db: &SqlitePool, snapshot: &Value) -> Result<()
         .bind(&r.operator)
         .bind(&r.profile_id)
         .bind(if r.supported { 1 } else { 0 })
+        .bind(if r.customized { 1 } else { 0 })
         .bind(&r.notes)
         .bind(r.updated_at_ms)
+        .execute(&mut *tx)
+        .await
+        .map_err(|e| e.to_string())?;
+    }
+    for (pc, pn, cc, cn, order) in &catalog {
+        sqlx::query(
+            "INSERT INTO region_catalog (province_code, province_name, city_code, city_name, sort_order)
+             VALUES (?, ?, ?, ?, ?)",
+        )
+        .bind(pc)
+        .bind(pn)
+        .bind(cc)
+        .bind(cn)
+        .bind(order)
         .execute(&mut *tx)
         .await
         .map_err(|e| e.to_string())?;
@@ -1443,6 +1505,39 @@ async fn restore_portal_snapshot(db: &SqlitePool, snapshot: &Value) -> Result<()
     tx.commit().await.map_err(|e| e.to_string())?;
     Ok(())
 }
+
+const KEY_PORTAL_DATA_META: &str = "portal_data_meta";
+
+/// Metadata of the last operator-data update (source, timestamp, counts).
+pub async fn portal_data_meta(db: &SqlitePool) -> Value {
+    let raw: Option<String> = sqlx::query_scalar("SELECT value FROM settings WHERE key = ?")
+        .bind(KEY_PORTAL_DATA_META)
+        .fetch_optional(db)
+        .await
+        .ok()
+        .flatten();
+    raw.and_then(|v| serde_json::from_str::<Value>(&v).ok())
+        .unwrap_or_else(|| json!({"source": "builtin", "note": "内置种子数据"}))
+}
+
+async fn save_portal_data_meta(db: &SqlitePool, meta: &Value) {
+    let _ = sqlx::query(
+        "INSERT INTO settings (key, value) VALUES (?, ?)
+         ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+    )
+    .bind(KEY_PORTAL_DATA_META)
+    .bind(meta.to_string())
+    .execute(db)
+    .await;
+}
+
+struct UpdateBusyGuard;
+impl Drop for UpdateBusyGuard {
+    fn drop(&mut self) {
+        UPDATE_BUSY.store(false, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+static UPDATE_BUSY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// Update operator data independently of the main program binary.
 ///
@@ -1460,11 +1555,13 @@ pub async fn update_portal_data(
     payload: Option<Value>,
 ) -> Result<Value, String> {
     let mut source = "builtin".to_string();
+    let mut source_url: Option<String> = None;
     let package: Option<Value> = if let Some(p) = payload {
         source = "payload".into();
         Some(p)
     } else if let Some(u) = url.map(str::trim).filter(|u| !u.is_empty()) {
         source = "url".into();
+        source_url = Some(u.to_string());
         if !(u.starts_with("http://") || u.starts_with("https://")) {
             return Err("数据源 URL 必须以 http:// 或 https:// 开头".into());
         }
@@ -1493,12 +1590,23 @@ pub async fn update_portal_data(
         let profiles = list_profiles(db).await?;
         let regions = list_regions(db).await?;
         let catalog = list_region_catalog(db).await?;
+        let meta = json!({
+            "source": source,
+            "url": "",
+            "schema_version": 1,
+            "updated_at_ms": now_ms(),
+            "profiles": profiles.len(),
+            "regions": regions.len(),
+            "provinces": catalog.len(),
+        });
+        save_portal_data_meta(db, &meta).await;
         return Ok(json!({
             "source": source,
             "applied": true,
             "profiles": profiles.len(),
             "regions": regions.len(),
             "provinces": catalog.len(),
+            "data_meta": meta,
             "note": "已刷新内置运营商数据与全国省市目录；自定义档案/地区保留",
         }));
     };
@@ -1539,7 +1647,7 @@ pub async fn update_portal_data(
     }
     let before_profiles = list_profiles(db).await?;
     let before_regions = list_regions(db).await?;
-    let snapshot = snapshot_portal_data_sync(&before_profiles, &before_regions);
+    let snapshot = snapshot_portal_data(db, &before_profiles, &before_regions).await?;
 
     let mut applied_profiles = 0usize;
     let mut applied_regions = 0usize;
@@ -1547,7 +1655,7 @@ pub async fn update_portal_data(
         for item in &profiles_in {
             let input: ProfileInput = serde_json::from_value(item.clone())
                 .map_err(|e| format!("档案字段无效：{e}"))?;
-            upsert_profile(db, input, None).await?;
+            upsert_profile_internal(db, input, None, false).await?;
             applied_profiles += 1;
         }
         for item in &regions_in {
@@ -1583,6 +1691,17 @@ pub async fn update_portal_data(
     }
     let profiles = list_profiles(db).await?;
     let regions = list_regions(db).await?;
+    let catalog = list_region_catalog(db).await?;
+    let meta = json!({
+        "source": source,
+        "url": source_url.clone().unwrap_or_default(),
+        "schema_version": 1,
+        "updated_at_ms": now_ms(),
+        "profiles": profiles.len(),
+        "regions": regions.len(),
+        "provinces": catalog.len(),
+    });
+    save_portal_data_meta(db, &meta).await;
     Ok(json!({
         "source": source,
         "applied": true,
@@ -1590,6 +1709,8 @@ pub async fn update_portal_data(
         "applied_regions": applied_regions,
         "profiles": profiles.len(),
         "regions": regions.len(),
+        "provinces": catalog.len(),
+        "data_meta": meta,
         "note": "运营商数据已更新并立即生效，无需重启主程序",
     }))
 }
@@ -1599,6 +1720,14 @@ pub async fn api_update_portal_data(
     State(state): State<Arc<AppState>>,
     Json(body): Json<Value>,
 ) -> impl IntoResponse {
+    if UPDATE_BUSY.swap(true, std::sync::atomic::Ordering::SeqCst) {
+        return ApiResponse::<Value>::error_with_status(
+            StatusCode::CONFLICT,
+            "已有运营商数据更新任务正在进行，请稍后再试",
+        )
+        .into_response();
+    }
+    let _guard = UpdateBusyGuard;
     let url = body.get("url").and_then(|v| v.as_str());
     let payload = body.get("data").cloned().filter(|v| !v.is_null());
     match update_portal_data(&state.db, url, payload).await {
@@ -1718,6 +1847,15 @@ fn validate_profile_config(auth_kind: &str, config: &Value) -> Result<(), String
 }
 
 pub async fn upsert_profile(db: &SqlitePool, input: ProfileInput, forced_id: Option<&str>) -> Result<PortalProfile, String> {
+    upsert_profile_internal(db, input, forced_id, true).await
+}
+
+async fn upsert_profile_internal(
+    db: &SqlitePool,
+    input: ProfileInput,
+    forced_id: Option<&str>,
+    mark_customized: bool,
+) -> Result<PortalProfile, String> {
     let id = forced_id
         .or(input.id.as_deref())
         .unwrap_or("")
@@ -1782,7 +1920,30 @@ pub async fn upsert_profile(db: &SqlitePool, input: ProfileInput, forced_id: Opt
         .or_else(|| existing.as_ref().map(|p| p.enabled))
         .unwrap_or(true);
     let builtin = existing.as_ref().map(|p| p.builtin).unwrap_or(false);
-    let customized = if builtin { true } else { false };
+    // Console edits mark builtin rows customized; official data-package updates
+    // keep the existing flag so future builtin refreshes can still apply.
+    let customized = if builtin {
+        if mark_customized {
+            true
+        } else {
+            existing.as_ref().map(|p| p.customized).unwrap_or(false)
+        }
+    } else {
+        false
+    };
+    // Never disable a profile that an enabled line binding still references.
+    if !enabled {
+        let refs: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM line_bindings WHERE enabled = 1 AND profile_id = ?",
+        )
+        .bind(&id)
+        .fetch_one(db)
+        .await
+        .map_err(|e| e.to_string())?;
+        if refs > 0 {
+            return Err(format!("档案 `{id}` 仍被 {refs} 条启用的线路绑定引用，不能停用"));
+        }
+    }
     let revision = existing.as_ref().map(|p| p.revision + 1).unwrap_or(1);
     let now = now_ms();
     sqlx::query(
@@ -1972,12 +2133,12 @@ pub async fn upsert_region(db: &SqlitePool, input: RegionInput) -> Result<Portal
     let now = now_ms();
     sqlx::query(
         "INSERT INTO portal_regions
-         (province_code, province_name, city_code, city_alias, city_name, operator, profile_id, supported, notes, updated_at_ms)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+         (province_code, province_name, city_code, city_alias, city_name, operator, profile_id, supported, customized, notes, updated_at_ms)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?)
          ON CONFLICT(province_code, city_code, operator) DO UPDATE SET
            province_name=excluded.province_name, city_alias=excluded.city_alias,
            city_name=excluded.city_name, profile_id=excluded.profile_id,
-           supported=excluded.supported, notes=excluded.notes, updated_at_ms=excluded.updated_at_ms",
+           supported=excluded.supported, customized=1, notes=excluded.notes, updated_at_ms=excluded.updated_at_ms",
     )
     .bind(&province_code)
     .bind(&province_name)
@@ -2058,16 +2219,20 @@ pub async fn api_list(State(state): State<Arc<AppState>>) -> impl IntoResponse {
         list_lines(&state.db).await,
         list_region_catalog(&state.db).await,
     ) {
-        (Ok(profiles), Ok(regions), Ok(lines), Ok(catalog)) => ApiResponse::success(json!({
+        (Ok(profiles), Ok(regions), Ok(lines), Ok(catalog)) => {
+            let data_meta = portal_data_meta(&state.db).await;
+            ApiResponse::success(json!({
             "profiles": profiles,
             "regions": regions,
             "lines": lines,
             "catalog": catalog,
+            "data_meta": data_meta,
             "auth_kinds": AUTH_KINDS,
             "operators": OPERATORS,
             "feedback_url": ISSUE_FEEDBACK_URL,
-        }))
-        .into_response(),
+            }))
+            .into_response()
+        }
         (Err(e), _, _, _) | (_, Err(e), _, _) | (_, _, Err(e), _) | (_, _, _, Err(e)) => {
             ApiResponse::<Value>::error(e).into_response()
         }
@@ -2616,6 +2781,58 @@ mod tests {
         let refreshed = update_portal_data(&db, None, None).await.unwrap();
         assert_eq!(refreshed["source"], "builtin");
         assert!(get_profile(&db, "test_pkg").await.unwrap().is_some());
+    }
+
+    #[tokio::test]
+    async fn builtin_refresh_keeps_custom_region_and_rejects_disabling_bound_profile() {
+        let db = pool().await;
+        // Customize a built-in region (DG telecom) via console upsert.
+        upsert_region(
+            &db,
+            RegionInput {
+                province_code: Some("GD".into()),
+                province_name: Some("广东".into()),
+                city_code: Some("441900".into()),
+                city_alias: Some("DG".into()),
+                city_name: Some("东莞".into()),
+                operator: Some("telecom".into()),
+                profile_id: Some("gd".into()),
+                supported: Some(false),
+                notes: Some("自定义说明".into()),
+            },
+        )
+        .await
+        .unwrap();
+        update_portal_data(&db, None, None).await.unwrap();
+        let reg = get_region(&db, "GD", "441900", "telecom").await.unwrap().unwrap();
+        assert!(!reg.supported);
+        assert_eq!(reg.notes, "自定义说明");
+        assert!(reg.customized);
+        // Bind a line to gd, then try to disable gd: must be rejected.
+        upsert_line(
+            &db,
+            LineInput {
+                line_key: Some("dg-tel".into()),
+                province_code: Some("GD".into()),
+                city_code: Some("441900".into()),
+                operator: Some("telecom".into()),
+                level: Some("city".into()),
+                profile_id: Some("gd".into()),
+                interface: Some("ppp0".into()),
+                ..Default::default()
+            },
+            None,
+        )
+        .await
+        .unwrap();
+        let err = upsert_profile(
+            &db,
+            ProfileInput { enabled: Some(false), ..Default::default() },
+            Some("gd"),
+        )
+        .await
+        .unwrap_err();
+        assert!(err.contains("线路绑定"), "{err}");
     }
 
 }

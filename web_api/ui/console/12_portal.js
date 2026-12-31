@@ -515,6 +515,107 @@
   }
 
   // ---------- load / save ----------
+  function dataMetaText(meta) {
+    if (!meta || !meta.source) return "当前数据来源：内置种子数据";
+    var src = { builtin: "内置种子数据", url: "远程数据包", payload: "手动数据包" }[meta.source] || meta.source;
+    var when = meta.updated_at_ms ? new Date(Number(meta.updated_at_ms)).toLocaleString() : "";
+    return "当前数据来源：" + src + (meta.url ? "（" + meta.url + "）" : "") +
+      (when ? " · 最近更新 " + when : "") +
+      (meta.profiles != null ? " · 档案 " + meta.profiles : "") +
+      (meta.regions != null ? " / 地区 " + meta.regions : "") +
+      (meta.provinces != null ? " / 省份 " + meta.provinces : "");
+  }
+  function exportOperatorData() {
+    fetch("/api/portal/profiles", { cache: "no-store" })
+      .then(function (r) { return r.json(); })
+      .then(function (j) {
+        if (!j || j.success !== true) throw new Error((j && j.error) || "读取失败");
+        var d = j.data || {};
+        var pkg = {
+          schema_version: 1,
+          profiles: d.profiles || [],
+          regions: d.regions || [],
+          catalog: (d.catalog || []).flatMap(function (p) {
+            return (p.cities || []).map(function (c) {
+              return { province_code: p.province_code, province_name: p.province_name, city_code: c.city_code, city_name: c.city_name };
+            });
+          }),
+        };
+        var blob = new Blob([JSON.stringify(pkg, null, 2)], { type: "application/json" });
+        var a = document.createElement("a");
+        a.href = URL.createObjectURL(blob);
+        a.download = "operator-data.json";
+        document.body.appendChild(a);
+        a.click();
+        setTimeout(function () { URL.revokeObjectURL(a.href); a.remove(); }, 500);
+        note(true, "已导出数据包 operator-data.json（档案 " + pkg.profiles.length + " / 地区 " + pkg.regions.length + " / 城市 " + pkg.catalog.length + "）");
+      })
+      .catch(function (e) { note(false, "导出数据包失败：" + e.message); });
+  }
+  function importOperatorData(file) {
+    if (!file) return;
+    var reader = new FileReader();
+    reader.onload = function () {
+      var pkg;
+      try { pkg = JSON.parse(String(reader.result || "")); } catch (e) {
+        note(false, "数据包 JSON 解析失败：" + e.message);
+        return;
+      }
+      note(true, "正在校验并导入数据包…");
+      fetch("/api/portal/data/update", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ data: pkg }),
+      })
+        .then(function (r) { return r.json(); })
+        .then(function (j) {
+          if (!j || j.success !== true) throw new Error((j && j.error) || "导入失败");
+          var d = j.data || {};
+          note(true, "数据包导入成功：" + (d.note || "已更新"));
+          return loadPortal(true);
+        })
+        .catch(function (e) { note(false, "导入数据包失败：" + e.message); });
+    };
+    reader.readAsText(file);
+  }
+  function feedbackToIssue() {
+    var r = selectedRegion();
+    var p = r ? profiles.find(function (x) { return x.id === r.profile_id; }) : null;
+    var lines = [
+      "### 📍 基本信息",
+      "- 地区：" + (r ? ((r.province_name || r.province_code) + " · " + r.city_name) : "<请填写>"),
+      "- 运营商：" + (r ? opLabel(r.operator) : "<请填写>"),
+      "- 平台制式：" + (p && p.platform ? p.platform : "<请填写>"),
+      "- OmniIPTV Engine 版本：v" + ((window.diag && window.diag.server && window.diag.server.version) || "-"),
+      "",
+      "### 🔐 认证与清单",
+      "- 门户档案：" + (p ? p.id + "（" + p.auth_kind + "）" : "<请填写>"),
+      "- 当前支持状态：" + (r ? (r.supported ? "已支持" : "暂不支持") : "未选择地区"),
+      "- 端点/路径摘要：" + (p && p.config ? Object.keys(p.config).filter(function (k) { return k !== "area_codes"; }).join(" / ") : "-"),
+      "- 区县/区域码数量：" + (p && p.config && Array.isArray(p.config.area_codes) ? p.config.area_codes.length : "-"),
+      "- 说明：" + (r && r.notes ? r.notes : "-"),
+      "",
+      "### 🤖 线路体检",
+      "- L1 出口与 DNS：<✅/❌/⚠️/⛔/⚪>",
+      "- L2 EDS 入口：<✅/❌/⚠️/⛔/⚪>",
+      "- L3 OAuth 鉴权：<✅/❌/⚠️/⛔/⚪>",
+      "- L4 频道清单：<✅/❌/⚠️/⛔/⚪>",
+      "- L5 实际出流：<✅/❌/⚠️/⛔/⚪>",
+      "- L6 EPG 与对齐：<✅/❌/⚠️/⛔/⚪>",
+      "- L7 自动刷新：<✅/❌/⚠️/⛔/⚪>",
+      "",
+      "> 已脱敏：不含账号、密码、MAC、Cookie、Token；请补充实际测试结果后提交到 Issue #4。",
+    ].join("\n");
+    var done = function () { note(true, "已复制脱敏反馈模板，请在 Issue #4 中粘贴并补充体检结果"); };
+    if (navigator.clipboard && navigator.clipboard.writeText) {
+      navigator.clipboard.writeText(lines).then(done).catch(function () {
+        window.prompt("复制以下反馈模板：", lines);
+      });
+    } else {
+      window.prompt("复制以下反馈模板：", lines);
+    }
+    window.open(feedbackUrl, "_blank", "noopener");
+  }
   function updateOperatorData() {
     var btn = el("portalDataUpdate");
     var url = el("portalDataUrl") ? el("portalDataUrl").value.trim() : "";
@@ -567,6 +668,8 @@
         fillRelationSelects();
         renderLines();
         syncFilterOptions(preserveFilters ? prev.province : "", preserveFilters ? prev.city : "", preserveFilters ? prev.operator : "");
+        var metaEl = el("portalDataMeta");
+        if (metaEl) metaEl.textContent = dataMetaText(d.data_meta);
         note(true, "已载入 " + profiles.length + " 个档案 / " + regions.length + " 个地区条目 / " + lines.length + " 条线路绑定");
       })
       .catch(function (e) { note(false, "读取运营商数据失败：" + e.message); });
@@ -737,6 +840,14 @@
     if (!el("portalReload")) return;
     el("portalReload").addEventListener("click", function () { loadPortal(true); });
     if (el("portalDataUpdate")) el("portalDataUpdate").addEventListener("click", updateOperatorData);
+    if (el("portalDataExport")) el("portalDataExport").addEventListener("click", exportOperatorData);
+    if (el("portalDataImport")) el("portalDataImport").addEventListener("click", function () {
+      if (el("portalDataFile")) { el("portalDataFile").value = ""; el("portalDataFile").click(); }
+    });
+    if (el("portalDataFile")) el("portalDataFile").addEventListener("change", function () {
+      if (this.files && this.files[0]) importOperatorData(this.files[0]);
+    });
+    if (el("portalFeedback")) el("portalFeedback").addEventListener("click", feedbackToIssue);
     el("portalProfileNew").addEventListener("click", function () { fillProfileEditor(null); });
     el("portalProfileSave").addEventListener("click", saveProfile);
     el("portalProfileCancel").addEventListener("click", function () { el("portalProfileEditor").style.display = "none"; });

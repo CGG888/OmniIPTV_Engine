@@ -6621,3 +6621,16 @@ reqwest 默认读取 `HTTP_PROXY`/`HTTPS_PROXY`/`ALL_PROXY`/`NO_PROXY`，路由�
 - 2026-12-31 15:21：步骤1-3完成——官方透明 logo 落盘（telecom.svg 43KB、mobile.svg 18KB、unicast.png 46KB、cable.png 75KB、other.svg 透明文字）；CSS 去掉底色/边框/圆角/阴影；web_assets 支持 image/png。
 - 2026-12-31 15:22：步骤4-5完成——全量 487 passed；amd64 包部署 192.168.88.254:8091（备份 pre-official-logo-20261231-152139），5 个资源均 200 且 MIME 正确。
 
+# 更新数据流程补漏与整体优化（2026-12-31）
+
+## 任务清单
+- [x] 1. [api] 地区表增加 customized 保护，内置刷新 upsert 未定制地区；数据包更新内置档案保留 customized 语义
+- [x] 2. [api] 回滚快照扩展到 profiles/regions/catalog/revisions；新增并发锁、数据元信息 portal_data_meta；停用被线路引用的档案拒绝
+- [x] 3. [ui] 运营商数据页新增数据来源展示、导出数据包、导入数据包、反馈到 Issue #4（脱敏模板）
+- [x] 4. [test] 新增地区保护/档案引用测试；全量测试、构建部署实机验证
+- [x] 5. [docs] 更新记录并提交推送
+
+## Review
+- 2026-12-31 15:36：步骤1-2完成——portal_regions 增加 customized 列与迁移；seed upsert 仅更新未定制；数据包更新 builtin 不再标 customized；快照含 catalog/revision；API 并发锁 409；portal_data_meta 写入并在 /api/portal/profiles 返回；停用被启用线路引用的档案返回错误。
+- 2026-12-31 15:38：步骤3-5完成——前端新增 portalDataMeta/Export/Import/Feedback；全量 488 passed；amd64 包部署 192.168.88.254:8091（备份 pre-update-opt-20261231-153656），实机验证 data_meta 与按钮标记正常、legacy-3 保留。
+
