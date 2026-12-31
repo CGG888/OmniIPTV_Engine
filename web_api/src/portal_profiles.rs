@@ -272,11 +272,13 @@ pub async fn resolve_line_for_location(
     line_id: i64,
 ) -> Result<Option<LineBinding>, String> {
     if line_id > 0 {
-        if let Some(line) = get_line(db, line_id).await? {
-            if line.enabled {
-                return Ok(Some(line));
-            }
-        }
+        // An explicit line binding is authoritative: a missing or disabled line
+        // must fail closed instead of silently falling back to another line by
+        // location (which could cross operators in a multi-line deployment).
+        return match get_line(db, line_id).await? {
+            Some(line) if line.enabled => Ok(Some(line)),
+            _ => Ok(None),
+        };
     }
     let province = normalize_code(province_code);
     let city = normalize_code(city_code);
@@ -646,9 +648,16 @@ pub async fn egress_for_channel_source(
             0,
         )
     };
-    let line = resolve_line_for_location(db, &province, &city, &operator, line_id)
-        .await
-        .ok()??;
+    let line = if line_id > 0 {
+        match get_line(db, line_id).await.ok().flatten() {
+            Some(line) if line.enabled => line,
+            _ => return None,
+        }
+    } else {
+        resolve_line_for_location(db, &province, &city, &operator, 0)
+            .await
+            .ok()??
+    };
     let pick = if !line.unicast_interface.trim().is_empty() {
         line.unicast_interface.trim().to_string()
     } else {

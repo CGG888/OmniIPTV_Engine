@@ -707,6 +707,19 @@ pub async fn run_migrations(pool: &Pool<Sqlite>) -> Result<(), sqlx::Error> {
             .await?;
         }
     }
+    // Supplement sources are external playlists: the capture egress is always
+    // the public/default route. Earlier builds inherited the line's private
+    // portal NIC (and portal DNS) into these rows, which made every fetch time
+    // out. Clear those stale values; the line_id binding stays intact so
+    // playback still uses the operator's private multicast/unicast/FCC NICs.
+    sqlx::query(
+        "UPDATE iptv_interfaces
+            SET bind_interface = '', dns_server = ''
+          WHERE LOWER(TRIM(role)) = 'supplement'
+            AND (TRIM(bind_interface) <> '' OR TRIM(dns_server) <> '')",
+    )
+    .execute(pool)
+    .await?;
     // Earlier builds recorded both previews and applied imports as a successful
     // fetch. Only the summaries below prove that an import was committed.
     sqlx::query(
@@ -1078,6 +1091,41 @@ mod tests {
             .await
             .expect("Failed to create test pool");
         run_migrations(&pool).await.expect("Migration failed");
+    }
+
+    #[tokio::test]
+    async fn supplement_rows_clear_private_fetch_egress_but_keep_line_binding() {
+        let pool = create_pool(&DatabaseConfig::sqlite(":memory:"))
+            .await
+            .expect("Failed to create test pool");
+        run_migrations(&pool).await.expect("Migration failed");
+        for (name, role) in [("supp", "supplement"), ("off", "official")] {
+            sqlx::query(
+                "INSERT INTO iptv_interfaces
+                    (name, role, bind_interface, dns_server, line_id, updated_at_ms)
+                 VALUES (?, ?, 'pppoe-IPTV', '10.0.0.1', 7, 1)",
+            )
+            .bind(name)
+            .bind(role)
+            .execute(&pool)
+            .await
+            .unwrap();
+        }
+        run_migrations(&pool).await.expect("Second migration failed");
+        let rows = sqlx::query_as::<_, (String, String, String, i64)>(
+            "SELECT name, bind_interface, dns_server, line_id
+               FROM iptv_interfaces ORDER BY name",
+        )
+        .fetch_all(&pool)
+        .await
+        .unwrap();
+        assert_eq!(
+            rows,
+            vec![
+                ("off".to_string(), "pppoe-IPTV".to_string(), "10.0.0.1".to_string(), 7),
+                ("supp".to_string(), String::new(), String::new(), 7),
+            ]
+        );
     }
 
     #[tokio::test]

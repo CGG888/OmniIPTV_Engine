@@ -834,6 +834,23 @@ impl Draft {
         if self.role == "supplement" && self.auth_mode != "simple" {
             return Err("supplement interface requires auth_mode = simple and an M3U URL".into());
         }
+        if self.role == "supplement" {
+            if !self.bind_interface.trim().is_empty() {
+                return Err(
+                    "补全源清单必须走外部公网拉取，不能绑定抓取网卡（bind_interface 必须为空）"
+                        .into(),
+                );
+            }
+            if !self.dns_server.trim().is_empty() {
+                return Err(
+                    "补全源清单必须走外部公网拉取，不能绑定门户 DNS（dns_server 必须为空）"
+                        .into(),
+                );
+            }
+            if self.line_id <= 0 {
+                return Err("补全源必须绑定运营商线路（line_id）".into());
+            }
+        }
         if self.auth_mode == "eds" {
             // The Guangdong EDS/OAuth profile binds the session to an STB
             // account; the Hunan ZTE/Mango profile uses private-network JSON
@@ -1647,9 +1664,10 @@ fn build_client(d: &Draft) -> Result<reqwest::Client, String> {
             .map_err(|e| format!("invalid header value for `{}`: {}", name, e))?;
         headers.insert(name, value);
     }
-    // Operator portals (eds) stay proxy-free; remote playlists and other
-    // third-party URLs follow the environment proxy and fall back to a direct
-    // connection when that proxy turns out to be unusable.
+    // Operator portals (eds) stay proxy-free and bind the private operator
+    // NIC; supplement playlists are external sources and must always leave via
+    // the public/default route, never a private portal NIC or portal DNS.
+    let supplement = d.role.trim().eq_ignore_ascii_case("supplement");
     let operator = d.auth_mode.trim().eq_ignore_ascii_case("eds");
     let policy = super::fetch_http::FetchPolicy {
         timeout: Duration::from_secs(d.timeout_secs.clamp(1, 300) as u64),
@@ -1663,8 +1681,16 @@ fn build_client(d: &Draft) -> Result<reqwest::Client, String> {
         },
         fallback_direct: !operator,
         tls: super::fetch_http::env_tls_policy(),
-        bind_interface: Some(d.bind_interface.trim().to_string()).filter(|s| !s.is_empty()),
-        dns_server: Some(d.dns_server.trim().to_string()).filter(|s| !s.is_empty()),
+        bind_interface: if supplement {
+            None
+        } else {
+            Some(d.bind_interface.trim().to_string()).filter(|s| !s.is_empty())
+        },
+        dns_server: if supplement {
+            None
+        } else {
+            Some(d.dns_server.trim().to_string()).filter(|s| !s.is_empty())
+        },
         redirect: Some(super::fetch_http::RedirectMode::Limited(5)),
         user_agent: Some(format!(
             "OmniIPTV/{} (IPTV interface capture)",
@@ -3185,6 +3211,47 @@ fn rewrite_group_title(line: &str, group: &str) -> Result<String, String> {
 /// available (explicitly configured or inherited from an operator interface),
 /// only multicast URLs without an FCC parameter receive `fcc=<server>`.
 /// Provenance is added by the importer at apply time.
+/// Strip legacy egress hints from a supplement playlist URL. Playback egress
+/// for supplement sources comes from the bound operator line (multicast /
+/// unicast / FCC NICs), so an `iface@` host prefix or `fcc_iface=` query from
+/// an old playlist must never override the binding.
+fn normalize_supplement_source_url(raw: &str) -> String {
+    let url = raw.trim();
+    let lower = url.to_ascii_lowercase();
+    if !(lower.starts_with("rtp://") || lower.starts_with("udp://")) {
+        return url.to_string();
+    }
+    let Some(scheme_end) = url.find("://") else {
+        return url.to_string();
+    };
+    let head = &url[..scheme_end + 3];
+    let rest = &url[scheme_end + 3..];
+    let (authority, query) = match rest.split_once('?') {
+        Some((a, q)) => (a, Some(q)),
+        None => (rest, None),
+    };
+    let authority = match authority.rsplit_once('@') {
+        Some((iface, tail)) if !iface.trim().is_empty() => tail,
+        _ => authority,
+    };
+    let kept: Vec<&str> = query
+        .map(|q| {
+            q.split('&')
+                .filter(|pair| !pair.is_empty())
+                .filter(|pair| {
+                    let key = pair.split('=').next().unwrap_or("");
+                    !key.eq_ignore_ascii_case("fcc_iface")
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    if kept.is_empty() {
+        format!("{}{}", head, authority)
+    } else {
+        format!("{}{}?{}", head, authority, kept.join("&"))
+    }
+}
+
 fn supplement_capture(
     body: String,
     codec: String,
@@ -3258,10 +3325,11 @@ fn supplement_capture_with_logos(
                 // FCC query. Only fill that missing parameter: an explicit
                 // source-specific server always wins, and unicast URLs are
                 // never modified by `stamp_fcc_in_url`.
-                let source_url = if fcc_server.is_empty() || fcc_from_url(&entry.url).is_some() {
-                    entry.url.clone()
+                let normalized_url = normalize_supplement_source_url(&entry.url);
+                let source_url = if fcc_server.is_empty() || fcc_from_url(&normalized_url).is_some() {
+                    normalized_url
                 } else {
-                    stamp_fcc_in_url(&entry.url, &fcc_server)
+                    stamp_fcc_in_url(&normalized_url, &fcc_server)
                 };
                 out.push_str(&extinf);
                 out.push('\n');
@@ -3756,68 +3824,76 @@ async fn resolve_supplement_scope(
     if draft.role != "supplement" {
         return Ok(());
     }
-    let line_row = |line_id: i64| async move {
-        sqlx::query_as::<_, (String, String, String, String, i64, String)>(
-            "SELECT COALESCE(line_key,''), COALESCE(operator,''), COALESCE(province_code,''),
-                    COALESCE(city_code,''), COALESCE(enabled,1), COALESCE(profile_id,'')
-               FROM line_bindings WHERE id = ?",
-        )
-        .bind(line_id)
-        .fetch_optional(db)
-        .await
-        .map_err(|e| e.to_string())
-    };
-    if draft.line_id > 0 {
-        let Some((line_key, lop, prov, city, enabled, profile)) = line_row(draft.line_id).await?
-        else {
-            return Err(format!("线路绑定 #{} 不存在", draft.line_id));
-        };
-        if enabled == 0 {
-            return Err(format!("线路绑定 #{} 已停用", draft.line_id));
-        }
-        let explicit_op = draft.operator.trim().to_ascii_lowercase();
-        if !explicit_op.is_empty()
-            && !lop.trim().is_empty()
-            && !lop.eq_ignore_ascii_case(&explicit_op)
-        {
-            return Err(format!(
-                "补全源运营商 `{}` 与线路 `{}` 的运营商 `{}` 不一致",
-                draft.operator, line_key, lop
-            ));
-        }
-        if draft.operator.trim().is_empty() {
-            draft.operator = lop.trim().to_ascii_lowercase();
-        }
-        if draft.province_code.trim().is_empty() {
-            draft.province_code = prov.trim().to_ascii_uppercase();
-        }
-        if draft.city_code.trim().is_empty() {
-            draft.city_code = city.trim().to_ascii_uppercase();
-        }
-        if !profile.trim().is_empty()
-            && (draft.portal_region.trim().is_empty() || draft.portal_region == "gd")
-        {
-            draft.portal_region = profile.trim().to_ascii_lowercase();
-        }
-        if draft.bind_interface.trim().is_empty() {
-            // Fill the capture egress from the line's portal/primary NIC.
-            let iface: Option<(String, String)> = sqlx::query_as(
-                "SELECT COALESCE(portal_interface,''), COALESCE(interface,'') FROM line_bindings WHERE id = ?",
-            )
-            .bind(draft.line_id)
-            .fetch_optional(db)
-            .await
-            .map_err(|e| e.to_string())?;
-            if let Some((portal, primary)) = iface {
-                let pick = if !portal.trim().is_empty() { portal } else { primary };
-                if !pick.trim().is_empty() {
-                    draft.bind_interface = pick.trim().to_string();
-                }
-            }
-        }
-    }
+    // A supplement is always an external source: its playlist is fetched over
+    // the public/default route. It never carries a private capture NIC or a
+    // portal DNS override; only the operator line binding below is retained
+    // for playback egress.
+    draft.bind_interface.clear();
+    draft.dns_server.clear();
 
     let items = list_interfaces(db).await?;
+
+    let apply_line =
+        |draft: &mut Draft, line: super::portal_profiles::LineBinding| -> Result<(), String> {
+            if !line.enabled {
+                return Err(format!("线路绑定 `{}` 已停用", line.line_key));
+            }
+            let explicit_op = draft.operator.trim().to_ascii_lowercase();
+            if !explicit_op.is_empty()
+                && !line.operator.trim().is_empty()
+                && !line.operator.trim().eq_ignore_ascii_case(&explicit_op)
+            {
+                return Err(format!(
+                    "补全源运营商 `{}` 与线路 `{}` 的运营商 `{}` 不一致",
+                    draft.operator, line.line_key, line.operator
+                ));
+            }
+            draft.line_id = line.id;
+            if draft.operator.trim().is_empty() {
+                draft.operator = line.operator.trim().to_ascii_lowercase();
+            }
+            if draft.province_code.trim().is_empty() {
+                draft.province_code = line.province_code.trim().to_ascii_uppercase();
+            }
+            if draft.city_code.trim().is_empty() {
+                draft.city_code = line.city_code.trim().to_ascii_uppercase();
+            }
+            if !line.profile_id.trim().is_empty()
+                && (draft.portal_region.trim().is_empty() || draft.portal_region == "gd")
+            {
+                draft.portal_region = line.profile_id.trim().to_ascii_lowercase();
+            }
+            if draft.operator.trim().is_empty() && draft.line_id > 0 {
+                return Err("补全源缺少运营商归属，请指定运营商或线路绑定".to_string());
+            }
+            // Playback resolves per-line multicast / unicast / FCC NICs; a line
+            // without any playback egress would silently fall back to the global
+            // NIC and could cross operators in a multi-line deployment.
+            let base = line.interface.trim();
+            let pick = |role: &str| {
+                let r = role.trim();
+                if r.is_empty() {
+                    base.to_string()
+                } else {
+                    r.to_string()
+                }
+            };
+            let mcast = pick(&line.multicast_interface);
+            let unicast = pick(&line.unicast_interface);
+            let fcc = pick(&line.fcc_interface);
+            for (label, value) in [("组播", &mcast), ("单播", &unicast), ("FCC", &fcc)] {
+                if value.is_empty() {
+                    return Err(format!(
+                        "线路绑定 `{}` 缺少播放用{label}网卡配置，无法用于补全源播放",
+                        line.line_key
+                    ));
+                }
+            }
+            draft.bind_interface.clear();
+            draft.dns_server.clear();
+            Ok(())
+        };
+
     if draft.region.trim().is_empty() && draft.service_region.trim().is_empty() {
         if let Some(region) = inherited_official_service_region(&items) {
             draft.service_region = region;
@@ -3836,46 +3912,53 @@ async fn resolve_supplement_scope(
         .filter(|o| draft.line_id <= 0 || o.line_id == draft.line_id)
         .collect();
 
-    if draft.operator.trim().is_empty() {
-        let mut ops: Vec<String> = cands
-            .iter()
-            .map(|o| o.operator.trim().to_ascii_lowercase())
-            .filter(|v| !v.is_empty())
-            .collect();
-        ops.sort();
-        ops.dedup();
-        if ops.len() > 1 {
-            return Err(format!(
-                "补全源匹配到多个运营商（{}），请指定运营商或线路绑定",
-                ops.join(" / ")
-            ));
-        }
-        if ops.len() == 1 {
-            draft.operator = ops[0].clone();
-        }
-    }
-    if !draft.operator.trim().is_empty() {
-        cands.retain(|o| o.operator.eq_ignore_ascii_case(draft.operator.trim()));
-    }
-
     if draft.line_id <= 0 {
-        let mut lines: Vec<i64> = cands.iter().map(|o| o.line_id).filter(|id| *id > 0).collect();
+        if draft.operator.trim().is_empty() {
+            let mut ops: Vec<String> = cands
+                .iter()
+                .map(|o| o.operator.trim().to_ascii_lowercase())
+                .filter(|v| !v.is_empty())
+                .collect();
+            ops.sort();
+            ops.dedup();
+            if ops.len() > 1 {
+                return Err(format!(
+                    "补全源匹配到多个运营商（{}），请指定运营商或线路绑定",
+                    ops.join(" / ")
+                ));
+            }
+            if ops.len() == 1 {
+                draft.operator = ops[0].clone();
+            }
+        }
+        if !draft.operator.trim().is_empty() {
+            cands.retain(|o| o.operator.eq_ignore_ascii_case(draft.operator.trim()));
+        }
+        let mut lines: Vec<i64> = cands
+            .iter()
+            .map(|o| o.line_id)
+            .filter(|id| *id > 0)
+            .collect();
         lines.sort_unstable();
         lines.dedup();
         if lines.len() > 1 {
-            // Prefer an exact location match for the chosen operator; if the
-            // candidates are still ambiguous, require an explicit line.
             let prov = if !draft.province_code.trim().is_empty() {
                 draft.province_code.clone()
             } else {
-                cands.first().map(|o| o.province_code.clone()).unwrap_or_default()
+                cands
+                    .first()
+                    .map(|o| o.province_code.clone())
+                    .unwrap_or_default()
             };
             let city = if !draft.city_code.trim().is_empty() {
                 draft.city_code.clone()
             } else {
-                cands.first().map(|o| o.city_code.clone()).unwrap_or_default()
+                cands
+                    .first()
+                    .map(|o| o.city_code.clone())
+                    .unwrap_or_default()
             };
-            if let Some(line) = super::portal_profiles::resolve_line_for_location(
+            let picked = super::portal_profiles::resolve_line_for_location(
                 db,
                 &prov,
                 &city,
@@ -3883,7 +3966,8 @@ async fn resolve_supplement_scope(
                 0,
             )
             .await?
-            {
+            .filter(|line| lines.contains(&line.id));
+            if let Some(line) = picked {
                 draft.line_id = line.id;
             } else {
                 return Err(format!(
@@ -3899,83 +3983,14 @@ async fn resolve_supplement_scope(
             draft.line_id = lines[0];
         }
     }
-    if draft.line_id <= 0 && !draft.operator.trim().is_empty() {
-        let prov = if !draft.province_code.trim().is_empty() {
-            draft.province_code.clone()
-        } else {
-            cands.first().map(|o| o.province_code.clone()).unwrap_or_default()
-        };
-        let city = if !draft.city_code.trim().is_empty() {
-            draft.city_code.clone()
-        } else {
-            cands.first().map(|o| o.city_code.clone()).unwrap_or_default()
-        };
-        if !prov.trim().is_empty() {
-            if let Some(line) = super::portal_profiles::resolve_line_for_location(
-                db,
-                &prov,
-                &city,
-                &draft.operator,
-                0,
-            )
-            .await?
-            {
-                draft.line_id = line.id;
-            }
-        }
+
+    if draft.line_id <= 0 {
+        return Err("补全源必须绑定运营商线路：请选择线路绑定（line_id）".to_string());
     }
-    if draft.line_id > 0 {
-        if let Some((_key, lop, prov, city, _enabled, profile)) = line_row(draft.line_id).await? {
-            if draft.operator.trim().is_empty() {
-                draft.operator = lop.trim().to_ascii_lowercase();
-            }
-            if draft.province_code.trim().is_empty() {
-                draft.province_code = prov.trim().to_ascii_uppercase();
-            }
-            if draft.city_code.trim().is_empty() {
-                draft.city_code = city.trim().to_ascii_uppercase();
-            }
-            if !profile.trim().is_empty()
-                && (draft.portal_region.trim().is_empty() || draft.portal_region == "gd")
-            {
-                draft.portal_region = profile.trim().to_ascii_lowercase();
-            }
-        }
-    }
-    if draft.bind_interface.trim().is_empty() && draft.line_id > 0 {
-        let iface: Option<(String, String)> = sqlx::query_as(
-            "SELECT COALESCE(portal_interface,''), COALESCE(interface,'') FROM line_bindings WHERE id = ?",
-        )
-        .bind(draft.line_id)
-        .fetch_optional(db)
-        .await
-        .map_err(|e| e.to_string())?;
-        if let Some((portal, primary)) = iface {
-            let pick = if !portal.trim().is_empty() { portal } else { primary };
-            if !pick.trim().is_empty() {
-                draft.bind_interface = pick.trim().to_string();
-            }
-        }
-    }
-    if let Some(first) = cands.first() {
-        if draft.province_code.trim().is_empty() {
-            draft.province_code = first.province_code.clone();
-        }
-        if draft.city_code.trim().is_empty() {
-            draft.city_code = first.city_code.clone();
-        }
-        if !first.portal_region.trim().is_empty()
-            && (draft.portal_region.trim().is_empty() || draft.portal_region == "gd")
-        {
-            draft.portal_region = first.portal_region.clone();
-        }
-        if !first.operator.trim().is_empty() && draft.operator.trim().is_empty() {
-            draft.operator = first.operator.clone();
-        }
-    }
-    if draft.operator.trim().is_empty() && draft.line_id > 0 {
-        return Err("补全源缺少运营商归属，请指定运营商或线路绑定".to_string());
-    }
+    let line = super::portal_profiles::get_line(db, draft.line_id)
+        .await?
+        .ok_or_else(|| format!("线路绑定 #{} 不存在", draft.line_id))?;
+    apply_line(draft, line)?;
     Ok(())
 }
 
@@ -4050,6 +4065,23 @@ pub async fn create(
     // A supplement URL no longer asks for a region: inherit the sole official
     // account's service region so its sources stay inside that account's
     // exports. Explicit region/service_region values remain supported by the API.
+    if draft.role == "supplement" {
+        if !draft.bind_interface.trim().is_empty() {
+            return ApiResponse::<Value>::error_with_status(
+                StatusCode::BAD_REQUEST,
+                "补全源清单必须走外部公网拉取，不能绑定抓取网卡（bind_interface 必须为空）"
+                    .to_string(),
+            )
+            .into_response();
+        }
+        if !draft.dns_server.trim().is_empty() {
+            return ApiResponse::<Value>::error_with_status(
+                StatusCode::BAD_REQUEST,
+                "补全源清单必须走外部公网拉取，不能绑定门户 DNS（dns_server 必须为空）".to_string(),
+            )
+            .into_response();
+        }
+    }
     if let Err(e) = resolve_supplement_scope(&state.db, &mut draft).await {
         return ApiResponse::<Value>::error(e).into_response();
     }
@@ -4242,6 +4274,35 @@ pub async fn update(
     // Older URL-only supplements may still have a blank service region. Treat
     // an update the same as creation so they join the account before FCC and
     // export selection are evaluated.
+    if merged.role == "supplement" {
+        if input
+            .bind_interface
+            .as_deref()
+            .is_some_and(|v| !v.trim().is_empty())
+        {
+            return ApiResponse::<Value>::error_with_status(
+                StatusCode::BAD_REQUEST,
+                "补全源清单必须走外部公网拉取，不能绑定抓取网卡（bind_interface 必须为空）"
+                    .to_string(),
+            )
+            .into_response();
+        }
+        if input
+            .dns_server
+            .as_deref()
+            .is_some_and(|v| !v.trim().is_empty())
+        {
+            return ApiResponse::<Value>::error_with_status(
+                StatusCode::BAD_REQUEST,
+                "补全源清单必须走外部公网拉取，不能绑定门户 DNS（dns_server 必须为空）".to_string(),
+            )
+            .into_response();
+        }
+        // Legacy rows may still carry an inherited private NIC; never write it
+        // back on save and let scope resolution refill only the line binding.
+        merged.bind_interface.clear();
+        merged.dns_server.clear();
+    }
     if let Err(e) = resolve_supplement_scope(&state.db, &mut merged).await {
         return ApiResponse::<Value>::error(e).into_response();
     }
@@ -5378,6 +5439,9 @@ mod tests {
         supplement.role = "supplement".into();
         supplement.url = "http://lists.example/guangdong-local.m3u".into();
         insert_interface(&pool, &supplement).await.unwrap();
+        // A supplement must bind a line; validate() rejects an unbound one.
+        assert!(supplement.validate().is_err());
+        supplement.line_id = 1;
         assert!(supplement.validate().is_ok());
         assert_eq!(supplement.effective_service_region(), "");
 
@@ -5439,6 +5503,24 @@ mod tests {
             )
             .await,
         );
+        crate::portal_profiles::seed_builtins(&state.db).await.unwrap();
+        let line = crate::portal_profiles::upsert_line(
+            &state.db,
+            crate::portal_profiles::LineInput {
+                line_key: Some("GD-441900-telecom-city".into()),
+                name: Some("东莞电信".into()),
+                province_code: Some("GD".into()),
+                city_code: Some("441900".into()),
+                operator: Some("telecom".into()),
+                level: Some("city".into()),
+                profile_id: Some("gd".into()),
+                interface: Some("pppoe-IPTV".into()),
+                ..Default::default()
+            },
+            None,
+        )
+        .await
+        .unwrap();
         let mut account = draft();
         account.role = "supplement".into();
         account.region = "hz".into();
@@ -5447,6 +5529,7 @@ mod tests {
         account.portal_region = "gd".into();
         account.province_code = "GD".into();
         account.city_code = "441900".into();
+        account.line_id = line.id;
         let id = insert_interface(&state.db, &account).await.unwrap();
         let playlist =
             "#EXTM3U\n#EXTINF:-1 tvg-id=\"cctv1\" tvg-name=\"CCTV1\",CCTV1\nrtp://239.1.1.1:5140\n";
@@ -5601,7 +5684,9 @@ mod tests {
         assert_eq!(supp.province_code, "GD");
         assert_eq!(supp.city_code, "441900");
         assert_eq!(supp.portal_region, "gd");
-        assert_eq!(supp.bind_interface, "pppoe-IPTV");
+        // External fetch: never inherit the line's private portal NIC/DNS.
+        assert!(supp.bind_interface.is_empty());
+        assert!(supp.dns_server.is_empty());
 
         // Explicit line works even without an official account.
         let mut explicit = draft();
@@ -5611,6 +5696,46 @@ mod tests {
         resolve_supplement_scope(&pool, &mut explicit).await.unwrap();
         assert_eq!(explicit.operator, "telecom");
         assert_eq!(explicit.line_id, line.id);
+        assert!(explicit.bind_interface.is_empty());
+        assert!(explicit.dns_server.is_empty());
+
+        // No resolvable line -> the supplement is rejected instead of becoming
+        // an unbound source that could fall back to the global NIC.
+        let mut unbound = draft();
+        unbound.role = "supplement".into();
+        unbound.url = "http://lists.example/unbound.m3u".into();
+        unbound.service_region = "ZZ".into();
+        assert!(resolve_supplement_scope(&pool, &mut unbound)
+            .await
+            .unwrap_err()
+            .contains("必须绑定运营商线路"));
+
+        // A bound line without any playback egress NIC is rejected too.
+        let empty_line = crate::portal_profiles::upsert_line(
+            &pool,
+            crate::portal_profiles::LineInput {
+                line_key: Some("GD-441900-mobile-city".into()),
+                name: Some("东莞移动".into()),
+                province_code: Some("GD".into()),
+                city_code: Some("441900".into()),
+                operator: Some("mobile".into()),
+                level: Some("city".into()),
+                profile_id: Some("gd".into()),
+                portal_interface: Some("pppoe-IPTV".into()),
+                ..Default::default()
+            },
+            None,
+        )
+        .await
+        .unwrap();
+        let mut no_nic = draft();
+        no_nic.role = "supplement".into();
+        no_nic.url = "http://lists.example/nonic.m3u".into();
+        no_nic.line_id = empty_line.id;
+        assert!(resolve_supplement_scope(&pool, &mut no_nic)
+            .await
+            .unwrap_err()
+            .contains("缺少播放用"));
 
         // Explicit operator conflicting with the line is rejected.
         let mut bad = draft();
@@ -5655,7 +5780,8 @@ mod tests {
             "service_region": "dg",
             "url": "http://lists.example/huizhou.m3u",
             "auth_mode": "simple",
-            "replace_sources": true
+            "replace_sources": true,
+            "line_id": 1
         }))
         .unwrap();
         let draft = Draft::from_input(&input);
@@ -5692,6 +5818,27 @@ mod tests {
             ..InterfaceInput::default()
         });
         assert!(unknown.validate().unwrap_err().contains("role"));
+    }
+
+    #[test]
+    fn supplement_source_urls_drop_legacy_egress_hints() {
+        assert_eq!(
+            normalize_supplement_source_url("rtp://pppoe-IPTV@239.1.2.3:5146?fcc=203.0.113.1:8027&fcc_iface=pppoe-IPTV"),
+            "rtp://239.1.2.3:5146?fcc=203.0.113.1:8027"
+        );
+        assert_eq!(
+            normalize_supplement_source_url("udp://eth9@239.1.2.3:5146?fcc_iface=eth9"),
+            "udp://239.1.2.3:5146"
+        );
+        assert_eq!(
+            normalize_supplement_source_url("rtp://239.1.2.3:5146?fcc=203.0.113.1:8027"),
+            "rtp://239.1.2.3:5146?fcc=203.0.113.1:8027"
+        );
+        // Non-multicast URLs are untouched.
+        assert_eq!(
+            normalize_supplement_source_url("http://user@example/live.m3u8"),
+            "http://user@example/live.m3u8"
+        );
     }
 
     #[test]
