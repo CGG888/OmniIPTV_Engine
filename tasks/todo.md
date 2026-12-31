@@ -6758,4 +6758,22 @@ reqwest 默认读取 `HTTP_PROXY`/`HTTPS_PROXY`/`ALL_PROXY`/`NO_PROXY`，路由�
 - [x] 10. [issue] Issue #4 分 2 条回复（海南/上海分析过程），并在对应仓库 issue 回复改动与推送结果
 
 ## Review
-- 2026-12-31 17:55：步骤1-6完成——schema/字段/档案/适配器/分派/UI 落地；步骤7完成——全量 501 passed；步骤8-10 待构建部署与发布后补充。
+- 2026-12-31 17:55：步骤1-6完成——schema/字段/档案/适配器/分派/UI 落地；步骤7完成——全量 501 passed。
+- 2026-12-31 17:48：步骤8完成——amd64 二进制 sha256 `90e7bced…` 部署设备（备份 `pre-hi-sh-auth-20261231-174729`），profiles 含 hi/sh、现有 56 支持地区与播放/导出无回归。
+- 2026-12-31 17:48：步骤9完成——文档/台账/记忆更新，提交 `58403fd` 推送 `github/main`；GitHub 身份/权限校验通过（CGG888，push/admin=true）。
+- 2026-12-31 17:50：步骤10完成——Issue #4 发布 2 条回复（海南：https://github.com/CGG888/OmniIPTV_Engine/issues/4#issuecomment-8250541152 ；上海：https://github.com/CGG888/OmniIPTV_Engine/issues/4#issuecomment-8250541767 ），并在 stackia/hainan-telecom-iptv-updater#2 与 denymz/sh-tel-iptv-spider#10 创建/回复关联 issue。
+
+# Issue #4 / #5 与 README、地区支持说明同步（2026-12-31）
+
+## 背景
+Issue #4 / #5 与 README、地区支持说明缺少海南/上海适配器与 5 档案/4 认证类型口径，需三处一致。
+
+## 任务清单
+- [x] 1. [docs] 更新 GitHub Issue #5 正文（新增海南/上海行、档案/认证类型说明、配置与限制）
+- [x] 2. [docs] 更新 GitHub Issue #4 正文（新增海南/上海参考实现与收录进度行）
+- [x] 3. [docs] 更新 README「实测与支持环境」与档案/认证类型说明
+- [x] 4. [docs] 同步 tasks/docs/地区支持说明.md 总览/配置/支持范围/限制
+- [x] 5. [docs] 追加文档更新日志并提交推送
+
+## Review
+- 2026-12-31 18:05：Issue #5 / #4 PATCH 成功（HTTP 200，正文 8282 / 20125 字符）；README、地区支持说明同步完成；纯文档改动免门禁。
