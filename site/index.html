@@ -36,6 +36,7 @@
         <a href="./toolkit.html">运维工具箱</a>
         <a href="./guide.html">部署指南</a>
         <a href="./config.html">配置文件</a>
+        <a href="./regions.html">支持地区</a>
       </nav>
       <div class="nav-actions">
         <button class="nav-tool" type="button" data-theme-toggle aria-label="切换到深色主题" title="切换到深色主题"><svg class="icon-when-dark" viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M20.5 14.2A8.5 8.5 0 1 1 9.8 3.5a6.8 6.8 0 0 0 10.7 10.7Z"/></svg><svg class="icon-when-light" viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="4"/><path d="M12 2.5v2.2M12 19.3v2.2M4.6 4.6l1.6 1.6M17.8 17.8l1.6 1.6M2.5 12h2.2M19.3 12h2.2M4.6 19.4l1.6-1.6M17.8 6.2l1.6-1.6"/></svg><span data-theme-label>深色</span></button>
@@ -58,7 +59,7 @@
         <div class="hero-copy">
           <div class="hero-pill"><span class="pulse"></span>开源 IPTV 网关 <b>·</b> GPLv2 <b>·</b> Rust</div>
           <h1 id="hero-title"><span class="line">让组播信号，</span><span class="line gradient-text">抵达每一块屏幕。</span></h1>
-          <p class="hero-lead">OmniIPTV Engine 站在机顶盒的位置，接住运营商的<strong>组播、单播与回看</strong>，再把它们变成 VLC、电视、手机与影视壳都能直接打开的 HTTP 流。</p>
+          <p class="hero-lead">OmniIPTV Engine 站在机顶盒的位置，接住运营商的<strong>组播、单播与回看</strong>，再把它们变成 VLC、电视、手机与影视壳都能直接打开的 HTTP 流。支持<strong>单台设备多网口、多运营商线路同时接入与并行处理</strong>，每条线路独立绑定网卡、各自鉴权与抓取。</p>
           <div class="hero-actions">
             <a class="btn btn--primary" href="./guide.html">开始部署 <svg class="icon" aria-hidden="true"><use href="./assets/icons.svg#i-arrow"></use></svg></a>
             <a class="btn btn--ghost" href="./toolkit.html"><svg class="icon" aria-hidden="true"><use href="./assets/icons.svg#i-terminal"></use></svg>打开运维工具箱</a>
@@ -67,6 +68,7 @@
             <li><svg class="icon" aria-hidden="true"><use href="./assets/icons.svg#i-check"></use></svg>单个静态二进制</li>
             <li><svg class="icon" aria-hidden="true"><use href="./assets/icons.svg#i-check"></use></svg>一个端口对外</li>
             <li><svg class="icon" aria-hidden="true"><use href="./assets/icons.svg#i-check"></use></svg>OpenWrt 与 Linux</li>
+            <li><svg class="icon" aria-hidden="true"><use href="./assets/icons.svg#i-check"></use></svg>多网口 · 多运营商</li>
           </ul>
         </div>
 
@@ -375,50 +377,74 @@
           <article class="feature-card feature-card--violet">
             <div class="feature-icon"><svg class="icon" aria-hidden="true"><use href="./assets/icons.svg#i-broadcast"></use></svg></div>
             <h3>组播转 HTTP</h3>
-            <p>用户态加入组播，每订阅者独立管道，出向用 Linux <code>splice()</code> 做半零拷贝搬运。客户端拿到的只是一条普通 HTTP 流。</p>
-            <span class="feature-tag">/rtp/ · /udp/ · /live/</span>
+            <p>用户态加入组播，每订阅者独立管道，出向用 Linux <code>splice()</code> 做半零拷贝搬运；<code>/rtp/</code> <code>/udp/</code> <code>/live/</code> 兼容 udpxy 写法，对外只开一个端口。</p>
+            <span class="feature-tag">/rtp/ · /udp/ · /live/ · splice</span>
           </article>
           <article class="feature-card feature-card--aqua">
             <div class="feature-icon"><svg class="icon" aria-hidden="true"><use href="./assets/icons.svg#i-clock"></use></svg></div>
             <h3>单播与回看代理</h3>
-            <p>透传播放器的 HTTP / RTSP 请求头，按配置重写回看与时移的 seek 参数；状态页一眼区分直播、时移与回看。</p>
-            <span class="feature-tag">/http/* · /rtsp/*</span>
+            <p>HTTP / RTSP 单播与回看代理，支持 RTSP 302 跟随、interleaved 模式、seek 参数重写与接口级 profile；状态页区分直播、时移与回看并显示改写明细。</p>
+            <span class="feature-tag">/http/* · /rtsp/* · /play/&lt;key&gt;</span>
           </article>
           <article class="feature-card feature-card--amber">
             <div class="feature-icon"><svg class="icon" aria-hidden="true"><use href="./assets/icons.svg#i-bolt"></use></svg></div>
-            <h3>FCC 快速换台 · 稳定交接</h3>
-            <p>电信 / 中兴制式下先借 FCC 单播快速出画，健康观察后对齐切点。有缺口时保留可用帧并修复时间戳，而不是把坏数据交给解码器。</p>
-            <span class="feature-tag">?fcc=&lt;ip&gt;:&lt;port&gt; · 0.1.7+</span>
+            <h3>FCC 快速换台 · 可观测交接</h3>
+            <p>电信 / 中兴制式下先单播预热 + 组播预加入，交接窗口缺帧就丢弃等下一个 IDR；<code>/api/diag</code> 汇总无缝 / 降级 / 拒绝 / 中止与交接耗时。</p>
+            <span class="feature-tag">?fcc=&lt;ip&gt;:&lt;port&gt; · streaming.fcc</span>
           </article>
           <article class="feature-card feature-card--aqua">
             <div class="feature-icon"><svg class="icon" aria-hidden="true"><use href="./assets/icons.svg#i-shield"></use></svg></div>
-            <h3>多源容错</h3>
-            <p>一个频道可以挂多条来源。no-data 看门狗、熔断与防抖在异常时自动选择下一路，不必每次都手动换源。</p>
-            <span class="feature-tag">WATCHDOG · FAILOVER</span>
+            <h3>多源容错与统一源平面</h3>
+            <p>no-data 看门狗自动切源 + 熔断 / 防抖；RTSP / HTTP-TS / HLS 单播源纳入频道级共享取流（多观众复用上游、HLS 短 TTL 缓存、回放位置隔离），统一健康状态输出到 <code>/api/diag</code>。</p>
+            <span class="feature-tag">WATCHDOG · SOURCE PLANE</span>
           </article>
           <article class="feature-card feature-card--blue">
             <div class="feature-icon"><svg class="icon" aria-hidden="true"><use href="./assets/icons.svg#i-spark"></use></svg></div>
-            <h3>运营商门户抓取</h3>
-            <p>用账号与机顶盒 MAC 完成 EDS 鉴权，从 <code>getchannellistHWCTC</code> 整理出标准 M3U，并可按设定间隔自动重抓。</p>
-            <span class="feature-tag">EDS · AUTO REFRESH</span>
+            <h3>多网口 · 多运营商线路</h3>
+            <p>数据驱动的门户档案、地区目录与线路绑定：每条线路独立绑定抓取 / 组播 / 单播 / FCC 网卡，源归属运营商与线路，导出可按 <code>?operator=</code> / <code>?line=</code> 筛选。</p>
+            <span class="feature-tag">line_bindings · 5 档案 · 4 认证</span>
+          </article>
+          <article class="feature-card feature-card--blue">
+            <div class="feature-icon"><svg class="icon" aria-hidden="true"><use href="./assets/icons.svg#i-book"></use></svg></div>
+            <h3>运营商门户鉴权抓取</h3>
+            <p>内置广东（EDS/OAuth）、湖南（JSON 专网）、四川（匹配开放）、海南（<code>iptvepg</code>）、上海（SMG/4K）档案；自动识别门户 FCC 与回看模板，支持定时重抓与数据包导入导出 / 回滚。</p>
+            <span class="feature-tag">GD · HN · SC · HI · SH</span>
           </article>
           <article class="feature-card feature-card--violet">
             <div class="feature-icon"><svg class="icon" aria-hidden="true"><use href="./assets/icons.svg#i-book"></use></svg></div>
             <h3>播放列表、EPG 与台标</h3>
-            <p>同时提供 M3U、JSON、XMLTV 与 DIYP 兼容节目单；台标由网关本地托管，节目单地址可直接写进播放列表。</p>
+            <p>M3U / JSON / TXT 与 XMLTV / DIYP 节目单；导出标签默认 <code>$运营商-模式-画质</code>（如 <code>$电信-组播-HD</code>）可配置；台标官方 / 模板 / 本地托管与自动补抓。</p>
             <span class="feature-tag">/iptv.m3u · /epg.xml · /logos</span>
+          </article>
+          <article class="feature-card feature-card--amber">
+            <div class="feature-icon"><svg class="icon" aria-hidden="true"><use href="./assets/icons.svg#i-spark"></use></svg></div>
+            <h3>画质标签与探测（默认关闭）</h3>
+            <p>无标签源通过流内 SPS 实测补缺，支持 H.264 / HEVC、组播 / RTSP / FCC 快启 / HLS；补缺探测只补缺，已有标签与实测数据不会被覆盖，<code>?all=1</code> 全量重测仅补缺失字段。</p>
+            <span class="feature-tag">SPS PROBE · 只补缺不覆盖</span>
+          </article>
+          <article class="feature-card feature-card--aqua">
+            <div class="feature-icon"><svg class="icon" aria-hidden="true"><use href="./assets/icons.svg#i-broadcast"></use></svg></div>
+            <h3>弱网播放 QoS（可选）</h3>
+            <p>RTSP 交织 RTP 抖动缓冲、HTTP-TS 连续性检测与组播 SMPTE 2022-1 FEC 已接入直播播放（<code>[qos] fec_enabled</code> 默认关闭），指标见 <code>streaming.qos</code>。</p>
+            <span class="feature-tag">JITTER · TS · FEC</span>
           </article>
           <article class="feature-card feature-card--violet">
             <div class="feature-icon"><svg class="icon" aria-hidden="true"><use href="./assets/icons.svg#i-monitor"></use></svg></div>
             <h3>控制台与状态页</h3>
-            <p>浏览器内管理频道、接口与设置，实时查看每条流的码率、资源占用与最近错误。管理鉴权提供三档模式。</p>
-            <span class="feature-tag">/console · /status · /api/metrics</span>
+            <p>浏览器内管理频道、运营商数据、线路绑定、EPG / 台标与设置；总览与状态页展示当前播放的运营商 / 线路 / 接口，区分播放流量与线路网卡吞吐。</p>
+            <span class="feature-tag">/console · /status · /api/diag</span>
+          </article>
+          <article class="feature-card feature-card--amber">
+            <div class="feature-icon"><svg class="icon" aria-hidden="true"><use href="./assets/icons.svg#i-shield"></use></svg></div>
+            <h3>安全边界与视频快照</h3>
+            <p>管理鉴权 <code>off</code> / <code>write</code> / <code>all</code>，未配置 token 时 fail-closed；接口与导出脱敏、上游 SSRF 白名单与并发上限；视频快照需外置 <code>ffmpeg</code>（默认关闭）。</p>
+            <span class="feature-tag">AUTH · SSRF · SNAPSHOT</span>
           </article>
           <article class="feature-card feature-card--amber">
             <div class="feature-icon"><svg class="icon" aria-hidden="true"><use href="./assets/icons.svg#i-package"></use></svg></div>
             <h3>为 OpenWrt 而生的集成</h3>
-            <p>提供 <code>.ipk</code> 与 <code>.apk</code>，LuCI 里起停、看端口与令牌、检查更新。0.1.8 起升级任务移到后台，页面持续显示下载、校验与安装进度。</p>
-            <span class="feature-tag">LuCI · OPKG / APK · 0.1.8</span>
+            <p>静态 musl 二进制，提供 <code>.ipk</code>（opkg / iStoreOS）与 <code>.apk</code>（OpenWrt 25.12+）；LuCI 里起停、自启、改端口、看令牌与后台升级，安装脚本支持镜像与离线目录回退。</p>
+            <span class="feature-tag">LuCI · OPKG / APK · STATIC MUSL</span>
           </article>
         </div>
 
@@ -500,7 +526,7 @@
           <a class="brand footer-brand" href="./index.html" aria-label="返回 OmniIPTV Engine 首页">
             <img src="./assets/logo-icon.svg" width="38" height="38" alt=""><span class="brand-copy"><span class="brand-name">Omni<em>IPTV</em></span><span class="brand-sub">ENGINE</span></span>
           </a>
-          <p class="footer-about">把运营商 IPTV 的组播和单播，变成任何播放器都能直接打开的 HTTP 流。本站是项目官网，不托管任何直播源、订阅列表或运营商凭据。</p>
+          <p class="footer-about">把运营商 IPTV 的组播和单播，变成任何播放器都能直接打开的 HTTP 流；单台设备可多网口、多运营商线路同时接入与并行处理。本站是项目官网，不托管任何直播源、订阅列表或运营商凭据。</p>
         </div>
         <div class="footer-col">
           <h3>Explore</h3>
@@ -510,6 +536,7 @@
             <li><a href="./toolkit.html">运维工具箱</a></li>
             <li><a href="./guide.html">部署指南</a></li>
             <li><a href="./config.html">配置文件</a></li>
+            <li><a href="./regions.html">支持地区</a></li>
             <li><a href="./guide.html#boundaries">能力边界</a></li>
           </ul>
         </div>

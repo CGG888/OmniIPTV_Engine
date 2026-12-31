@@ -1,0 +1,207 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="theme-color" content="#e0e5ec">
+  <title>支持地区 — OmniIPTV Engine</title>
+  <meta name="description" content="OmniIPTV Engine 已开放匹配的地区与运营商：广东、湖南、四川、海南、上海电信的覆盖范围、当前验证状态、配置对应关系与限制说明。">
+  <meta property="og:type" content="article">
+  <meta property="og:title" content="支持地区 — OmniIPTV Engine">
+  <meta property="og:description" content="已支持地区、门户档案、认证类型与限制条件。">
+  <meta property="og:url" content="https://cgg888.github.io/OmniIPTV_Engine/regions.html">
+  <meta property="og:image" content="https://cgg888.github.io/OmniIPTV_Engine/assets/icon.png">
+  <meta name="twitter:card" content="summary">
+  <link rel="canonical" href="https://cgg888.github.io/OmniIPTV_Engine/regions.html">
+  <link rel="icon" href="./assets/favicon.ico" sizes="any">
+  <link rel="icon" href="./assets/icon.png" type="image/png">
+  <script>(()=>{try{const m=localStorage.getItem("omniiptv_ui_mode");const a=localStorage.getItem("omniiptv_ui_accent");const d=document.documentElement;d.dataset.mode=m==="light"||m==="dark"?m:(matchMedia("(prefers-color-scheme: dark)").matches?"dark":"light");d.dataset.accent=["indigo","teal","magenta","amber"].includes(a)?a:"indigo";const t=document.querySelector('meta[name="theme-color"]');if(t)t.content=d.dataset.mode==="dark"?"#2e333b":"#e0e5ec";}catch(e){document.documentElement.dataset.mode="light";document.documentElement.dataset.accent="indigo";}})();</script>
+
+  <link rel="stylesheet" href="./assets/site.css">
+  <script type="module" src="./assets/app.js"></script>
+</head>
+<body id="top">
+  <a class="skip-link" href="#main">跳到主要内容</a>
+  <header class="site-header" data-header>
+    <div class="nav-shell">
+      <a class="brand" href="./index.html" aria-label="OmniIPTV Engine 首页">
+        <img src="./assets/logo-icon.svg" width="38" height="38" alt="">
+        <span class="brand-copy"><span class="brand-name">Omni<em>IPTV</em></span><span class="brand-sub">ENGINE</span></span>
+      </a>
+      <nav class="site-nav" id="mobile-nav" aria-label="主导航">
+        <a href="./index.html">总览</a>
+        <a href="./index.html#signal">信号链路</a>
+        <a href="./index.html#capabilities">能力图谱</a>
+        <a href="./toolkit.html">运维工具箱</a>
+        <a href="./guide.html">部署指南</a>
+        <a href="./config.html">配置文件</a>
+        <a href="./regions.html" aria-current="page">支持地区</a>
+      </nav>
+      <div class="nav-actions">
+        <button class="nav-tool" type="button" data-theme-toggle aria-label="切换到深色主题" title="切换到深色主题"><svg class="icon-when-dark" viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M20.5 14.2A8.5 8.5 0 1 1 9.8 3.5a6.8 6.8 0 0 0 10.7 10.7Z"/></svg><svg class="icon-when-light" viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="4"/><path d="M12 2.5v2.2M12 19.3v2.2M4.6 4.6l1.6 1.6M17.8 17.8l1.6 1.6M2.5 12h2.2M19.3 12h2.2M4.6 19.4l1.6-1.6M17.8 6.2l1.6-1.6"/></svg><span data-theme-label>深色</span></button>
+        <button class="nav-tool" type="button" data-accent-toggle aria-label="切换配色，当前靛蓝" title="切换配色：靛蓝 / 青蓝 / 品红 / 琥珀"><span class="accent-dot" aria-hidden="true"></span><span data-accent-label>靛蓝</span></button>
+        <a class="nav-github" href="https://github.com/CGG888/OmniIPTV_Engine" target="_blank" rel="noopener noreferrer" aria-label="在 GitHub 查看 OmniIPTV Engine">
+          <svg class="icon" aria-hidden="true"><use href="./assets/icons.svg#i-github"></use></svg><span>GitHub</span>
+        </a>
+        <button class="nav-toggle" type="button" data-nav-toggle aria-expanded="false" aria-controls="mobile-nav" aria-label="打开导航菜单">
+          <svg class="icon when-closed" aria-hidden="true"><use href="./assets/icons.svg#i-menu"></use></svg>
+          <svg class="icon when-open" aria-hidden="true"><use href="./assets/icons.svg#i-close"></use></svg>
+        </button>
+      </div>
+    </div>
+  </header>
+
+  <main id="main">
+    <section class="page-hero">
+      <div class="wrap">
+        <nav class="crumbs" aria-label="面包屑"><a href="./index.html">首页</a><span aria-hidden="true">/</span><span>支持地区</span></nav>
+        <span class="eyebrow">REGIONS · 支持地区</span>
+        <h1>哪些地区，<span class="gradient-text">今天就能用。</span></h1>
+        <p>这里汇总代码已内置的门户档案、已开放匹配的地区与当前验证状态。匹配开放不等于实机验证；未列出的地区不代表技术上不可配置，但未经本项目实机验证。</p>
+        <div class="guide-meta">
+          <span><svg class="icon" aria-hidden="true"><use href="./assets/icons.svg#i-broadcast"></use></svg>5 个内置门户档案</span>
+          <span><svg class="icon" aria-hidden="true"><use href="./assets/icons.svg#i-shield"></use></svg>4 种认证类型</span>
+          <span><svg class="icon" aria-hidden="true"><use href="./assets/icons.svg#i-package"></use></svg>更新至 2026-12-31</span>
+        </div>
+      </div>
+    </section>
+
+    <div class="wrap guide-layout">
+      <aside class="guide-aside">
+        <nav class="guide-toc" aria-label="本页目录">
+          <p>本页目录</p>
+          <a href="#overview"><span>支持状态总览</span></a>
+          <a href="#profiles"><span>门户档案与认证类型</span></a>
+          <a href="#mapping"><span>配置对应关系</span></a>
+          <a href="#scope"><span>支持范围</span></a>
+          <a href="#limits"><span>限制条件</span></a>
+          <a href="#feedback"><span>反馈新地区</span></a>
+        </nav>
+        <a class="aside-card" href="./guide.html#multi">
+          <span class="aside-card-icon"><svg class="icon" aria-hidden="true"><use href="./assets/icons.svg#i-terminal"></use></svg></span>
+          <b>多网口 · 多运营商？</b>
+          <small>查看线路绑定、网卡分工与鉴权配置说明。</small>
+          <span class="aside-card-link">查看部署指南 <svg class="icon" aria-hidden="true"><use href="./assets/icons.svg#i-arrow"></use></svg></span>
+        </a>
+      </aside>
+
+      <article class="guide-main">
+        <section class="guide-section" id="overview">
+          <h2>支持状态总览</h2>
+          <p>截至 2026-12-31，代码内置 5 个门户档案（<code>gd</code> / <code>hn</code> / <code>sc</code> / <code>hi</code> / <code>sh</code>）与 4 种认证类型（<code>eds_oauth_des3</code> / <code>json_inventory_v1</code> / <code>zte_iptvepg_des</code> / <code>zte_sh_smg</code>）。下列地区匹配均已开放（<code>supported=1</code>），但验证程度不同：</p>
+          <div class="table-wrap">
+            <table class="capability-table">
+              <thead><tr><th scope="col">地区</th><th scope="col">运营商</th><th scope="col">平台 / 制式</th><th scope="col">匹配范围</th><th scope="col">当前状态</th></tr></thead>
+              <tbody>
+                <tr><td>广东</td><td>中国电信</td><td>中兴 EDS/OAuth；广州为华为 HWCTC</td><td><code>gd</code> 全省 21 地市</td><td><span class="state state--ok">已实机验证</span> 东莞（中兴）全链路验证；广州（华为 HWCTC）已登记并抓取成功，部分为间接验证；其他 19 地市已开放匹配，待逐一自测</td></tr>
+                <tr><td>湖南</td><td>中国电信</td><td>中兴 / 芒果 JSON 专网门户（免账号）</td><td><code>hn</code> 全省 14 市州</td><td><span class="state state--ok">已实机验证</span> 常德全链路验证（210 频道、EPG、台标）；其他 13 市州已开放匹配，需补当地 <code>areaCode</code> 与线路自测</td></tr>
+                <tr><td>四川</td><td>中国电信</td><td>华为 HWCTC/EDS</td><td><code>sc</code> 全省 21 市州</td><td><span class="state state--partial">已开放匹配</span> 沿用现有 <code>eds_oauth_des3</code> 配置；HWCTC 专用认证与 <code>getTvodData.jsp</code> EPG 适配待接入，尚无实机验证</td></tr>
+                <tr><td>海南</td><td>中国电信</td><td>中兴 <code>iptvepg</code>；DES-ECB Authenticator</td><td><code>hi</code> 全省 19 个市县</td><td><span class="state state--ok">已专网实测</span> 贡献者 @stackia 在海南电信专网实测（PR #6）：172 频道、修复 GBK 后入库 170、170 个频道带回看、自动识别 FCC；全省 19 市县统一引用 <code>hi</code> 档案</td></tr>
+                <tr><td>上海</td><td>中国电信</td><td>SMG / 4K 两段认证（AES + RSA）</td><td><code>sh</code> 上海 1 市（<code>310100</code>）</td><td><span class="state state--partial">已开放匹配</span> 适配器与档案已实现；RSA 私钥需在档案配置填入，待上海电信专网实机验证</td></tr>
+                <tr><td>其他省份 / 运营商</td><td>电信 / 联通 / 移动 / 广电</td><td>平台差异大</td><td>无内置档案</td><td><span class="state state--muted">未内置适配</span> 可在接口中填写当地 <code>eds_url</code>、<code>dns_server</code>、<code>service_region</code> 自测，并按 Issue #4 模板反馈</td></tr>
+              </tbody>
+            </table>
+          </div>
+          <div class="callout callout--amber">
+            <svg class="icon" aria-hidden="true"><use href="./assets/icons.svg#i-shield"></use></svg>
+            <div><b>“已开放匹配”不等于“保证可用”。</b><p>实际能力受账号权益、机顶盒制式、IPTV 专网 / VLAN 与运营商策略影响；组播播放需在 IPTV 专网内完成 IGMP 加入。完整逐项限制见下方及仓库 <code>tasks/docs/地区支持说明.md</code>。</p></div>
+          </div>
+        </section>
+
+        <section class="guide-section" id="profiles">
+          <h2>门户档案与认证类型</h2>
+          <div class="table-wrap">
+            <table class="capability-table">
+              <thead><tr><th scope="col">档案</th><th scope="col">地区</th><th scope="col">认证类型</th><th scope="col">说明</th></tr></thead>
+              <tbody>
+                <tr><td><code>gd</code></td><td>广东</td><td><code>eds_oauth_des3</code></td><td>EDS 入口 → 302 EPG 节点 → OAuth（<code>authorize</code> 取 <code>EncryToken</code> → <code>token</code>）→ <code>getchannellistHWCTC.jsp</code>；广州华为 HWCTC 链路见 Issue #4 评论 #1</td></tr>
+                <tr><td><code>hn</code></td><td>湖南</td><td><code>json_inventory_v1</code></td><td>专网 JSON 门户（<code>http://10.255.9.200</code>，免账号）：<code>GetChannelsList</code> / <code>GetPlaybillsByChannelId</code> / <code>logoImg</code></td></tr>
+                <tr><td><code>sc</code></td><td>四川</td><td><code>eds_oauth_des3</code>（占位）</td><td>已开放全省匹配，默认回退成都；HWCTC 专用适配待接入</td></tr>
+                <tr><td><code>hi</code></td><td>海南</td><td><code>zte_iptvepg_des</code></td><td>DES-ECB Authenticator：<code>getencrypttoken.jsp → auth.jsp → funcportalauth.jsp</code> → <code>frameset_builder.jsp</code>（<code>jsSetConfig('Channel')</code>）→ <code>prevueList.jsp</code> EPG；<code>ChannelSDP</code> 的 RTSP 地址作为单播回看源</td></tr>
+                <tr><td><code>sh</code></td><td>上海</td><td><code>zte_sh_smg</code></td><td><code>4kLogAuth.do → ottauth</code>（AES-128-ECB / MD5）→ <code>funcportalauth.jsp</code>（Token 插 <code>37AE</code> + RSA PKCS1v15 签名）→ <code>channelArray</code> / <code>epg7getChannelByAjax.jsp</code></td></tr>
+              </tbody>
+            </table>
+          </div>
+        </section>
+
+        <section class="guide-section" id="mapping">
+          <h2>配置对应关系</h2>
+          <p>在控制台「设置 → 网络 → 运营商数据」可查看与编辑档案、地区与线路绑定；「IPTV 接口」中添加运营商官方源并选择服务地区 / 线路即可自动匹配档案。</p>
+          <ul>
+            <li><strong>广东电信（<code>gd</code>）</strong>：填账号、密码、机顶盒 MAC；默认 EDS <code>http://eds.iptv.gd.cn:8082/EDS/jsp/AuthenticationURL</code>。服务地区填 <code>DG</code> / <code>GZ</code> 等用于导出隔离。</li>
+            <li><strong>湖南电信（<code>hn</code>）</strong>：专网免账号；<code>bind_interface</code> 指向 IPTV 专网口；内置 <code>areaCode</code> 仅常德 10 个区县码，其他市州需核实后补充。</li>
+            <li><strong>四川电信（<code>sc</code>）</strong>：全省匹配已开放，默认回退成都（<code>510100</code>）；HWCTC 专用认证与 EPG 适配待接入。</li>
+            <li><strong>海南电信（<code>hi</code>）</strong>：填账号、6 位 IPTV 密码、机顶盒 MAC、抓包十六进制 Authenticator；回看需放行专网地址：<code>[network] upstream_private_allowlist = ["10.255.0.0/16"]</code>；升级后需重抓频道与 EPG。</li>
+            <li><strong>上海电信（<code>sh</code>）</strong>：填 UID（<code>@etvN</code>）、机顶盒 MAC、SN、专网 IP、型号（默认 <code>B860A</code>）；<code>rsa_private_key_pem</code> 等平台常量由档案 <code>config</code> 配置。</li>
+          </ul>
+        </section>
+
+        <section class="guide-section" id="scope">
+          <h2>支持范围</h2>
+          <div class="endpoint-grid">
+            <div class="endpoint-card"><span class="endpoint-tag">门户抓取</span><code>5 档案 · 4 认证</code><b>频道与 EPG</b><p>运营商鉴权、频道清单、回看模板、门户 FCC 地址与官方台标；支持按 <code>interval_min</code> 定时重抓。</p></div>
+            <div class="endpoint-card"><span class="endpoint-tag">播放与转发</span><code>/rtp/ · /udp/ · /live/ · /play/</code><b>统一源平面</b><p>组播 / RTSP / HTTP-TS / HLS 共享上游；单播异常自动切源；FCC 快速换台与弱网 QoS。</p></div>
+            <div class="endpoint-card"><span class="endpoint-tag">EPG 与台标</span><code>/epg.xml · /epg · /logos</code><b>节目单与台标</b><p>运营商 EPG 优先叠加第三方 XMLTV 补缺；台标官方 / 模板 / 本地托管与自动补抓。</p></div>
+            <div class="endpoint-card"><span class="endpoint-tag">对外导出</span><code>/iptv.m3u · /iptv.json · /iptv.txt</code><b>按地区 / 线路筛选</b><p>支持 <code>?operator=</code>、<code>?line=</code>、<code>?profile=</code>、<code>?province=</code>、<code>?city=</code> 与 <code>?region=</code>。</p></div>
+          </div>
+        </section>
+
+        <section class="guide-section" id="limits">
+          <h2>限制条件</h2>
+          <ul>
+            <li><strong>华为制式 FCC</strong>：未接线；已接线的是电信 / 中兴制式 FCC。</li>
+            <li><strong>时移三模 Router</strong>：<code>default_mode</code> / <code>local_rolling</code> / <code>http_template</code> 为库实现，未接入主数据通路；回看参数改写已接线。</li>
+            <li><strong>安全项</strong>：<code>[server.security]</code> 的 CORS 与限流仅解析，不改变行为。</li>
+            <li><strong>四川</strong>：仅开放匹配与档案配置，HWCTC 专用认证 / EPG 适配未接入。</li>
+            <li><strong>上海</strong>：适配器与档案已实现并开放匹配，尚无实机验证；平台常量与页面脚本可能随版本变化。</li>
+            <li><strong>海南</strong>：回看需放行 <code>10.255.0.0/16</code>；部分 4K 频道回看返回 <code>562 Wait MLSS TimeOut</code>；CCTV-5 与 CCTV-5+ 平台同名会被合并；13 个卫视高清频道无节目单；EPG 任务取消不够及时。</li>
+            <li><strong>联通 / 移动 / 广电</strong>：暂无内置认证适配；目录中相应运营商行默认为暂不支持，可按 Issue #4 模板自测反馈。</li>
+          </ul>
+        </section>
+
+        <section class="guide-section" id="feedback">
+          <h2>反馈新地区</h2>
+          <p>Issue #4 长期征集各地运营商信息，最少只需提供：地区与运营商、平台制式、EDS 入口与 302 落地节点、鉴权接口与参数、频道清单接口 / 格式 / 数量、EPG 地址与频道 ID 规则、网络条件（专网 / VLAN / DNS）、回看 / FCC 线索。建议先按 Issue #4 的 L0–L8 分层方法完成线路体检，回帖时只附脱敏信息。</p>
+          <div class="cta-actions">
+            <a class="btn btn--primary" href="https://github.com/CGG888/OmniIPTV_Engine/issues/4" target="_blank" rel="noopener noreferrer">Issue #4 · 地区与认证信息征集 <svg class="icon" aria-hidden="true"><use href="./assets/icons.svg#i-external"></use></svg></a>
+            <a class="btn btn--ghost" href="https://github.com/CGG888/OmniIPTV_Engine/issues/5" target="_blank" rel="noopener noreferrer">Issue #5 · 支持范围说明 <svg class="icon" aria-hidden="true"><use href="./assets/icons.svg#i-external"></use></svg></a>
+          </div>
+        </section>
+      </article>
+    </div>
+  </main>
+  <footer class="site-footer">
+    <div class="wrap">
+      <div class="footer-grid">
+        <div>
+          <a class="brand footer-brand" href="./index.html" aria-label="返回 OmniIPTV Engine 首页">
+            <img src="./assets/logo-icon.svg" width="38" height="38" alt=""><span class="brand-copy"><span class="brand-name">Omni<em>IPTV</em></span><span class="brand-sub">ENGINE</span></span>
+          </a>
+          <p class="footer-about">把运营商 IPTV 的组播和单播，变成任何播放器都能直接打开的 HTTP 流。本站是项目官网，不托管任何直播源、订阅列表或运营商凭据。</p>
+        </div>
+        <div class="footer-col">
+          <h3>Explore</h3>
+          <ul class="footer-links">
+            <li><a href="./index.html#signal">信号链路演示</a></li>
+            <li><a href="./toolkit.html">运维工具箱</a></li>
+            <li><a href="./guide.html">部署指南</a></li>
+            <li><a href="./config.html">配置文件</a></li>
+            <li><a href="./regions.html">支持地区</a></li>
+            <li><a href="./guide.html#boundaries">能力边界</a></li>
+          </ul>
+        </div>
+        <div class="footer-col">
+          <h3>Project</h3>
+          <ul class="footer-links">
+            <li><a href="https://github.com/CGG888/OmniIPTV_Engine" target="_blank" rel="noopener noreferrer">GitHub 源码</a></li>
+            <li><a href="https://github.com/CGG888/OmniIPTV_Engine/releases" target="_blank" rel="noopener noreferrer">全部版本与校验和</a></li>
+            <li><a href="https://github.com/CGG888/OmniIPTV_Engine/blob/main/tasks/docs/使用参考.md" target="_blank" rel="noopener noreferrer">使用参考</a></li>
+            <li><a href="https://github.com/CGG888/OmniIPTV_Engine/blob/main/LICENSE" target="_blank" rel="noopener noreferrer">GPLv2 许可证</a></li>
+          </ul>
+        </div>
+      </div>
+      <div class="footer-bottom"><span>© <span data-year>2026</span> OmniIPTV Engine · GPLv2</span><span>BUILT FOR THE EDGE · SERVED FROM GITHUB PAGES</span></div>
+    </div>
+  </footer>
+</body>
+</html>

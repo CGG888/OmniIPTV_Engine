@@ -35,6 +35,7 @@
         <a href="./toolkit.html">运维工具箱</a>
         <a href="./guide.html" aria-current="page">部署指南</a>
         <a href="./config.html">配置文件</a>
+        <a href="./regions.html">支持地区</a>
       </nav>
       <div class="nav-actions">
         <button class="nav-tool" type="button" data-theme-toggle aria-label="切换到深色主题" title="切换到深色主题"><svg class="icon-when-dark" viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M20.5 14.2A8.5 8.5 0 1 1 9.8 3.5a6.8 6.8 0 0 0 10.7 10.7Z"/></svg><svg class="icon-when-light" viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="4"/><path d="M12 2.5v2.2M12 19.3v2.2M4.6 4.6l1.6 1.6M17.8 17.8l1.6 1.6M2.5 12h2.2M19.3 12h2.2M4.6 19.4l1.6-1.6M17.8 6.2l1.6-1.6"/></svg><span data-theme-label>深色</span></button>
@@ -72,8 +73,10 @@
           <a href="#before"><span>先确认三个前提</span></a>
           <a href="#install"><span>安装与升级</span></a>
           <a href="#configure"><span>配置网络接口</span></a>
+          <a href="#multi"><span>多网口 · 多运营商</span></a>
           <a href="#play"><span>打开播放地址</span></a>
           <a href="#admin"><span>控制台与观测</span></a>
+          <a href="#verify"><span>部署验证与升级</span></a>
           <a href="#boundaries"><span>能力边界</span></a>
           <a href="#faq"><span>常见问题</span></a>
         </nav>
@@ -119,6 +122,14 @@
             <div><b>从 0.1.6 / 0.1.7 升级？请用脚本或手动更新。</b><p>旧版 LuCI 的“检查更新”在大包体上会触发 XHR 超时，下载可能只留下半截文件。这是已修复的旧版前端问题：0.1.8 改为后台执行并轮询进度，也可以通过脚本一步升级到当前稳定版。</p></div>
           </div>
           <p class="guide-small">安装脚本会读取目标版本、选择对应包并校验哈希；升级前建议先备份配置。需要按版本、通道生成命令，可到<a href="./toolkit.html#installer">运维工具箱</a>。</p>
+          <h3>手动安装、升级与回退</h3>
+          <ol>
+            <li><strong>选择资产</strong>：在 <a href="https://github.com/CGG888/OmniIPTV_Engine/releases/latest" target="_blank" rel="noopener noreferrer">Releases <svg class="icon" aria-hidden="true"><use href="./assets/icons.svg#i-external"></use></svg></a> 按设备架构下载 <code>.ipk</code> / <code>.apk</code>（OpenWrt）或 <code>omniiptv-engine-&lt;版本&gt;-openwrt-&lt;arch&gt;.tar.gz</code>（便携包，含静态二进制、init 脚本与示例配置）。</li>
+            <li><strong>备份</strong>：升级前备份 <code>/etc/omniiptv/config.toml</code>、<code>/var/lib/omniiptv/omniiptv.db</code>（含 <code>-wal</code> / <code>-shm</code>）与当前二进制；保留备份目录便于回退。</li>
+            <li><strong>安装 / 替换</strong>：<code>opkg install ./omniiptv-engine_*.ipk</code>（或 <code>apk add --allow-untrusted ./omniiptv-engine-*.apk</code>）；便携包用 <code>tar -C / -xzf …</code> 解压后执行 <code>/etc/init.d/omniiptv-engine restart</code>。手工替换二进制时先停服务，替换 <code>/usr/local/bin/omniiptv-engine</code> 后启动，避免正在运行的进程被覆盖。</li>
+            <li><strong>升级后检查</strong>：<code>omniiptv-engine --version</code>、<code>/api/health</code>、<code>/console</code> 与 <code>/status</code> 是否正常；升级保留配置与数据库，但首次启动可能执行数据迁移（如旧线路绑定、旧源地址清理），请查看日志确认。</li>
+            <li><strong>回退</strong>：停服务后用备份的二进制、配置与数据库恢复，再启动并确认版本与频道列表；不要用旧数据库覆盖新版本已迁移的数据后继续写入，除非确认回退到对应旧版本。</li>
+          </ol>
         </section>
 
         <section class="guide-section" id="configure">
@@ -141,6 +152,48 @@
             <div><b>改完文件要重启进程。</b><p>配置文件不会自动热加载：<code>/etc/init.d/omniiptv-engine restart</code> 后再检查日志。控制台中的网络热参数按其保存提示生效；不要用“保存并应用”去期待手改 config.toml 自动生效。</p></div>
           </div>
           <p>启动后检查服务状态与日志目录 <code>/var/log/omniiptv</code>。如果访问不到播放地址，先确认引擎已启动、端口未被防火墙拦截，再确认播放器与网关在同一可达网段。</p>
+          <div class="callout callout--aqua">
+            <svg class="icon" aria-hidden="true"><use href="./assets/icons.svg#i-terminal"></use></svg>
+            <div><b>多网口 / 多运营商不要只配全局网卡。</b><p>上面的 <code>[network]</code> 三项是全局默认与兜底。单台设备接入多条运营商线路时，在控制台「设置 → 网络 → 运营商数据 / 线路绑定」为每条线路分别绑定抓取、组播、单播与 FCC 网卡，详见下一节。</p></div>
+          </div>
+        </section>
+
+        <section class="guide-section" id="multi">
+          <h2>多网口 · 多运营商：让每条线路走对口</h2>
+          <p>家里同时有电信、移动、联通等多条宽带，或同一运营商有多个账号 / 多个地市线路时，引擎用<strong>门户档案 + 地区目录 + 线路绑定</strong>三层数据管理：档案描述“怎么鉴权”，地区目录描述“哪些城市可用”，线路绑定描述“这条线路的各个角色走哪块网卡”。</p>
+          <h3>数据模型</h3>
+          <div class="table-wrap">
+            <table class="capability-table">
+              <thead><tr><th scope="col">对象</th><th scope="col">作用</th><th scope="col">关键字段</th></tr></thead>
+              <tbody>
+                <tr><td>门户档案 <code>portal_profiles</code></td><td>一套运营商的鉴权 / 频道 / EPG 流程</td><td><code>id</code>、<code>operator</code>、<code>province_code</code>、<code>auth_kind</code>、<code>config</code>、<code>enabled</code></td></tr>
+                <tr><td>地区条目 <code>portal_regions</code></td><td>省份 / 城市 / 运营商是否开放匹配，绑定哪份档案</td><td><code>province_code</code>、<code>city_code</code>、<code>operator</code>、<code>profile_id</code>、<code>supported</code></td></tr>
+                <tr><td>线路绑定 <code>line_bindings</code></td><td>一条实际运营商线路及其网卡分工与回退策略</td><td><code>line_key</code>、<code>operator</code>、<code>province_code</code> / <code>city_code</code>、<code>profile_id</code>、<code>portal_interface</code>、<code>multicast_interface</code>、<code>unicast_interface</code>、<code>fcc_interface</code>、<code>fallback_policy</code></td></tr>
+                <tr><td>源归属元数据</td><td>抓取 / 补全源记录所属运营商、档案、线路、接口，用于导出筛选与播放选网卡</td><td><code>operator</code>、<code>profile_id</code>、<code>line_id</code>、<code>line_key</code>、<code>interface_id</code>、<code>role</code></td></tr>
+              </tbody>
+            </table>
+          </div>
+          <h3>配置方式</h3>
+          <ol>
+            <li><strong>确认网卡</strong>：在路由器上确认每张 IPTV 专网网卡的名称（如 <code>pppoe-IPTV</code>、<code>eth2</code>、<code>eth3</code>），确保能加入组播并能访问对应运营商的单播 / FCC 服务。</li>
+            <li><strong>查看或新建线路绑定</strong>：控制台「设置 → 网络 → 运营商数据 / 线路绑定」为每条线路填写 <code>line_key</code>、名称、运营商、省市、门户档案，并分别选择<strong>抓取</strong>（portal）、<strong>组播</strong>（multicast）、<strong>单播</strong>（unicast）、<strong>FCC</strong>（fcc）网卡；留空可按主口 / 全局兜底（<code>fallback_policy=global</code>），<code>strict</code> 模式要求各角色网卡齐全且与档案一致。</li>
+            <li><strong>添加运营商接口</strong>：在「IPTV 接口」新建官方源，选择服务地区（或直接选择线路绑定），引擎会按省市 + 运营商自动匹配档案与线路；抓取入口网卡取自线路的 portal 网卡。</li>
+            <li><strong>抓取与归属</strong>：抓取成功后源自动写入运营商 / 档案 / 线路 / 接口元数据，补全源可按服务地区继承同线路官方源或显式指定线路；不同运营商 / 线路的频道在合并与 FCC / 台标继承时互不串用。</li>
+            <li><strong>播放选网卡</strong>：每条线路的组播 / FCC 网卡由源元数据解析，<code>/play/&lt;key&gt;</code> 与干净地址 <code>/rtp/&lt;ip&gt;:&lt;port&gt;?fcc=…</code> 都按线路网卡取流；旧数据里带 <code>iface@</code> / <code>fcc_iface=</code> 的 URL 仍兼容且显式优先。</li>
+            <li><strong>按线路导出</strong>：<code>/iptv.m3u?line=&lt;line_key&gt;</code>、<code>?operator=telecom</code>、<code>?profile=gd</code> 等筛选；导出标签默认 <code>$运营商-模式-画质</code>（如 <code>$电信-组播-HD</code>）。</li>
+          </ol>
+          <h3>适用场景</h3>
+          <div class="endpoint-grid">
+            <div class="endpoint-card"><span class="endpoint-tag">场景 A</span><code>单线路 · 双臂</code><b>一根 IPTV 线 + 一张 LAN</b><p>抓取 / 组播 / FCC 走 IPTV 网卡，单播按线路选择；全局 <code>[network]</code> 即可兜底，也可建一条线路绑定。</p></div>
+            <div class="endpoint-card"><span class="endpoint-tag">场景 B</span><code>单机多运营商</code><b>电信 + 移动 + 联通同时接入</b><p>每条线路一份绑定、各自网卡与档案；当前内置认证覆盖电信（GD / HN / SC / HI / SH），移动 / 联通 / 广电需按 Issue #4 模板自测适配。</p></div>
+            <div class="endpoint-card"><span class="endpoint-tag">场景 C</span><code>同运营商多账号 / 多城市</code><b>例如广东电信 + 湖南电信</b><p>分别建线路绑定与接口，源归属到各自 <code>line_key</code>；导出用 <code>?line=</code> 或 <code>?operator=</code> 隔离，避免频道互相覆盖。</p></div>
+            <div class="endpoint-card"><span class="endpoint-tag">场景 D</span><code>单线路 · 单网卡</code><b>资源有限的小主机</b><p>四个角色填同一张网卡即可；组播与单播 / 回看争用同一出口时更容易受带宽影响，建议在低峰或高带宽线路使用。</p></div>
+          </div>
+          <div class="callout callout--amber">
+            <svg class="icon" aria-hidden="true"><use href="./assets/icons.svg#i-shield"></use></svg>
+            <div><b>注意事项</b><p>① 网卡名称必须真实存在，<code>strict</code> 模式缺少任一角色网卡会拒绝保存 / 抓取；② 线路的 <code>profile_id</code> 必须与所解析档案一致；③ 每条线路的省市 + 运营商不要重复绑定；④ 海南回看需在 <code>[network] upstream_private_allowlist</code> 放行 <code>10.255.0.0/16</code>；⑤ 删除或停用仍被线路引用的档案会被拒绝；⑥ 同一条组播地址被多条线路使用时，裸 <code>/rtp/&lt;ip&gt;:&lt;port&gt;</code> 无法区分线路，请使用 <code>/play/&lt;key&gt;</code> 符号入口；⑦ 多线路并发会共享设备上行与 CPU，注意带宽与流数量上限。</p></div>
+          </div>
+          <p>已开放的地区、档案与限制见 <a href="./regions.html">支持地区 <svg class="icon" aria-hidden="true"><use href="./assets/icons.svg#i-arrow"></use></svg></a>；线路与档案的逐键说明见 <a href="./config.html">配置文件</a> 与仓库 <code>tasks/docs/开发参考.md</code>。</p>
         </section>
 
         <section class="guide-section" id="play">
@@ -174,6 +227,19 @@
           <p>控制台支持 <code>off</code>、<code>write</code>、<code>all</code> 三档鉴权（示例配置默认为 <code>off</code>，内网也建议切到 <code>all</code>）。令牌保存在本机，不需要也不应该写进公开网页。为降低暴露面，不要把控制台或管理 API 直接映射到公网；需要远程访问时请走可信内网、VPN 或反向代理，并限制来源。</p>
         </section>
 
+        <section class="guide-section" id="verify">
+          <h2>部署验证与升级</h2>
+          <p>安装与配置完成后，按下面的清单确认链路真正可用，再交给播放器长期使用：</p>
+          <ol>
+            <li><strong>服务与版本</strong>：<code>curl http://&lt;网关&gt;:&lt;端口&gt;/api/health</code> 返回 <code>ok</code>；<code>/console</code> 与 <code>/status</code> 可打开。</li>
+            <li><strong>配置与地区</strong>：控制台「运营商数据」确认档案已启用、地区条目已支持且引用正确档案；「线路绑定」确认每条线路的网卡分工。</li>
+            <li><strong>抓取与导出</strong>：添加 / 刷新官方接口后频道数正常；打开 <code>/iptv.m3u</code> 检查条目、标签与 <code>?fcc=</code>；按 <code>?line=</code> / <code>?operator=</code> 验证筛选。</li>
+            <li><strong>实际播放</strong>：用 <code>/play/&lt;频道key&gt;</code> 或导出的地址播放 5–10 秒，确认返回 <code>200 video/mp2t</code> 且持续出流；再测试一条回看地址与 FCC 起播。</li>
+            <li><strong>诊断与日志</strong>：查看 <code>/api/diag</code> 的 <code>playback</code>、<code>streaming.sources</code>、<code>streaming.fcc</code> 与 <code>sys</code>；日志目录 <code>/var/log/omniiptv</code> 不应出现与迁移、抓取或网卡绑定相关的错误。</li>
+            <li><strong>升级</strong>：优先使用脚本或 LuCI 后台升级；升级前备份配置与数据库，升级后重复以上检查。旧版 LuCI 升级超时请直接用安装脚本。</li>
+          </ol>
+        </section>
+
         <section class="guide-section" id="boundaries">
           <h2>能力边界：哪些今天能用，哪些还没接线</h2>
           <p>项目把“有库代码”和“已经接入数据通路”分开记录。下表是使用前最值得知道的边界；判断一个功能是否可用，以这一条为准，而不是以配置项是否存在为准。</p>
@@ -184,13 +250,15 @@
                 <tr><td>组播转 HTTP</td><td><span class="state state--ok">已接线</span></td><td>rtp/udp 接收，splice 零拷贝发送，/rtp /udp /live 别名。</td></tr>
                 <tr><td>单播与回看代理</td><td><span class="state state--ok">已接线</span></td><td>HTTP、RTSP 单播流；seek 侧时间参数参与请求重写。</td></tr>
                 <tr><td>FCC 单播快启与切组播</td><td><span class="state state--ok">已接线</span></td><td>支持电信制式（含中兴）。0.1.7 起带预读对齐、缺包修复、PES/时钟连续性处理与健康观察窗口。</td></tr>
-                <tr><td>EDS 频道自动抓取</td><td><span class="state state--ok">已接线</span></td><td>仅适用于部署了 EDS 接口的运营商，通过登录获取频道清单。</td></tr>
-                <tr><td>M3U / JSON / EPG / 台标</td><td><span class="state state--ok">已接线</span></td><td>提供订阅、节目单与台标资源；EPG 深度能力见下方说明。</td></tr>
-                <tr><td>控制台、状态页、指标</td><td><span class="state state--ok">已接线</span></td><td>编译期内嵌页面，管理鉴权与基础排障可用。</td></tr>
-                <tr><td>OpenWrt LuCI 集成</td><td><span class="state state--ok">已接线</span></td><td>0.1.8 支持后台升级与进度回传；升级旧版推荐走脚本或手动安装。</td></tr>
+                <tr><td>运营商门户抓取</td><td><span class="state state--ok">已接线</span></td><td>5 个内置档案（GD / HN / SC / HI / SH）与 4 种认证类型；已开放地区与验证状态见<a href="./regions.html">支持地区</a>。</td></tr>
+                <tr><td>多网口 / 多运营商线路</td><td><span class="state state--ok">已接线</span></td><td>线路绑定独立配置抓取 / 组播 / 单播 / FCC 网卡；源元数据驱动播放选网卡与导出筛选，旧 URL 前缀兼容。</td></tr>
+                <tr><td>画质标签与探测（默认关闭）</td><td><span class="state state--ok">已接线</span></td><td>SPS 实测补缺，只补缺不覆盖已有标签；视频快照需外置 <code>ffmpeg</code>（默认关闭）。</td></tr>
+                <tr><td>M3U / JSON / TXT / EPG / 台标</td><td><span class="state state--ok">已接线</span></td><td>订阅、节目单与台标；导出标签默认 <code>$运营商-模式-画质</code>，支持按运营商 / 线路筛选。</td></tr>
+                <tr><td>控制台、状态页、诊断</td><td><span class="state state--ok">已接线</span></td><td>编译期内嵌页面，管理鉴权与基础排障可用；总览 / 状态展示运营商、线路与接口，区分播放流量与线路网卡吞吐。</td></tr>
+                <tr><td>OpenWrt LuCI 集成</td><td><span class="state state--ok">已接线</span></td><td>0.1.8 起支持后台升级与进度回传；起停、自启、改端口、看 token；<code>.ipk</code> 与 <code>.apk</code> 双格式，静态 musl 二进制。</td></tr>
                 <tr><td>华为制式 FCC</td><td><span class="state state--partial">未接入</span></td><td>协议适配尚未接入数据通路；不要把它当成可用能力。</td></tr>
                 <tr><td>时移三模 Router</td><td><span class="state state--partial">未接入</span></td><td><code>default_mode</code>、<code>local_rolling</code>、<code>http_template</code> 仍为库实现；seek 参数已接线不等于三模 Router 可用。</td></tr>
-                <tr><td>QoS FEC / Jitter</td><td><span class="state state--partial">未接入</span></td><td><code>qos_engine</code> 为库实现，尚未进入数据转发路径。</td></tr>
+                <tr><td>QoS FEC / Jitter（弱网播放）</td><td><span class="state state--ok">已接线</span></td><td>RTSP 抖动缓冲、HTTP-TS 连续性检测与 SMPTE 2022-1 FEC 已接入直播播放（<code>[qos] fec_enabled</code> 默认关闭）。</td></tr>
                 <tr><td>部分高级调参项</td><td><span class="state state--muted">仅解析</span></td><td><code>[splice]</code>、部分 <code>[logging]</code>、IGMP 版本/加入间隔/自动回退、部分 <code>[server.security]</code> 限流项未全部接线；以仓库配置对照文档为准。</td></tr>
               </tbody>
             </table>
@@ -236,6 +304,7 @@
             <li><a href="./toolkit.html">运维工具箱</a></li>
             <li><a href="./guide.html">部署指南</a></li>
             <li><a href="./config.html">配置文件</a></li>
+            <li><a href="./regions.html">支持地区</a></li>
             <li><a href="#boundaries">能力边界</a></li>
           </ul>
         </div>

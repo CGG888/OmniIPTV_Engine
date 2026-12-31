@@ -35,6 +35,7 @@
         <a href="./toolkit.html">运维工具箱</a>
         <a href="./guide.html">部署指南</a>
         <a href="./config.html" aria-current="page">配置文件</a>
+        <a href="./regions.html">支持地区</a>
       </nav>
       <div class="nav-actions">
         <button class="nav-tool" type="button" data-theme-toggle aria-label="切换到深色主题" title="切换到深色主题"><svg class="icon-when-dark" viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M20.5 14.2A8.5 8.5 0 1 1 9.8 3.5a6.8 6.8 0 0 0 10.7 10.7Z"/></svg><svg class="icon-when-light" viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="4"/><path d="M12 2.5v2.2M12 19.3v2.2M4.6 4.6l1.6 1.6M17.8 17.8l1.6 1.6M2.5 12h2.2M19.3 12h2.2M4.6 19.4l1.6-1.6M17.8 6.2l1.6-1.6"/></svg><span data-theme-label>深色</span></button>
@@ -161,7 +162,7 @@ omniiptv-engine --config /etc/omniiptv/config.toml
           </ol>
 
           <h3><code>schema_version</code> 与迁移工具</h3>
-          <p><code>[meta].schema_version</code> 是引擎写给你的配置文件做版本记账用的，当前值为 <strong>1</strong>；缺省或 0 相当于版本化之前的旧文件，引擎不会因为你手改这个数字而开启任何功能。</p>
+          <p><code>[meta].schema_version</code> 是引擎写给你的配置文件做版本记账用的，当前值为 <strong>2</strong>；缺省或 0 相当于版本化之前的旧文件，引擎不会因为你手改这个数字而开启任何功能。</p>
           <pre class="snippet"><code><span class="comment"># 只检查漂移，不启动服务、不改文件</span>
 omniiptv-engine --config /etc/omniiptv/config.toml --config-check
 <span class="comment"># 原地升级到当前 schema：先在文件同目录留 &lt;file&gt;.bak-&lt;unix秒&gt;，再写回</span>
@@ -170,7 +171,7 @@ omniiptv-engine --config /etc/omniiptv/config.toml --config-migrate
           <p><code>--config-migrate</code> 会把当前 schema 深度合并进你的文件：缺少的键补上默认值，你已经写的值原样保留，认不出的未知键也原样保留，最后更新 <code>meta.schema_version</code>。升级后旧二进制忽略它不认识的键、降级后 <code>--config-check</code> 报 <code>unknown</code> 都属正常，再升级时用 <code>--config-migrate</code> 补齐即可。</p>
           <div class="callout callout--violet">
             <svg class="icon" aria-hidden="true"><use href="./assets/icons.svg#i-spark"></use></svg>
-            <div><b>节缺失与键缺失不是一回事。</b><p>整个节不写，该节走内置默认值；但只要你写了这个节，就要把该节里<strong>没有默认值的键</strong>写全，否则反序列化失败、启动报错。例：只写 <code>[server]</code> 而只给 <code>port</code> 会缺 <code>bind_address</code>；只想调 <code>[qos]</code> 的某个键，也得把 8 个键都写齐（虽然它整节都不接线）。每节表格的「接线与生效时机」已标出默认值情况，最稳妥的做法是从 <code>config.toml.example</code> 或 <code>--config-export</code> 的完整节复制后再改。</p></div>
+            <div><b>节缺失与键缺失不是一回事。</b><p>整个节不写，该节走内置默认值；但只要你写了这个节，就要把该节里<strong>没有默认值的键</strong>写全，否则反序列化失败、启动报错。例：只写 <code>[server]</code> 而只给 <code>port</code> 会缺 <code>bind_address</code>；只想调 <code>[qos]</code> 的某个键，也得把 8 个键都写齐（QoS 已接线，但整节缺键仍会导致启动报错）。每节表格的「接线与生效时机」已标出默认值情况，最稳妥的做法是从 <code>config.toml.example</code> 或 <code>--config-export</code> 的完整节复制后再改。</p></div>
           </div>
         </section>
 
@@ -209,12 +210,12 @@ omniiptv-engine --config /etc/omniiptv/config.toml --config-migrate
             <table class="capability-table config-table">
               <thead><tr><th>键</th><th>示例 / 默认值</th><th>说明</th><th>接线与生效时机</th></tr></thead>
               <tbody>
-                <tr><td><code>schema_version</code></td><td>示例 <code>1</code>；内置默认 <code>1</code></td><td>配置文件 schema 版本。当前 <code>SCHEMA_VERSION = 1</code>；缺省或 <code>0</code> 视为版本化之前的旧文件。由 <code>--config-migrate</code> / <code>--config-export</code> 维护，<strong>不要手改成一个你以为存在的版本号</strong>。</td><td><span class="state state--muted">仅工具</span> 被 <code>--config-check</code>（报旧 schema）、<code>--config-migrate</code>（升级并写回）和 <code>--config-export</code> 使用；不改变任何转发行为。手改后需重启才被重新读取，但重启本身不会触发迁移。</td></tr>
+                <tr><td><code>schema_version</code></td><td>示例 <code>2</code>；内置默认 <code>2</code></td><td>配置文件 schema 版本。当前 <code>SCHEMA_VERSION = 2</code>；缺省或 <code>0</code> 视为版本化之前的旧文件。由 <code>--config-migrate</code> / <code>--config-export</code> 维护，<strong>不要手改成一个你以为存在的版本号</strong>。</td><td><span class="state state--muted">仅工具</span> 被 <code>--config-check</code>（报旧 schema）、<code>--config-migrate</code>（升级并写回）和 <code>--config-export</code> 使用；不改变任何转发行为。手改后需重启才被重新读取，但重启本身不会触发迁移。</td></tr>
               </tbody>
             </table>
           </div>
           <pre class="snippet"><code>[meta]
-schema_version = 1</code></pre>
+schema_version = 2</code></pre>
           <p>升级引擎后若怀疑配置漂移，先跑 <code>--config-check</code>，再按需 <code>--config-migrate</code>。普通使用中你不需要为了改网卡、开 EPG 而去动这一节。</p>
         </section>
 
@@ -701,7 +702,7 @@ max_files = 5                       <span class="comment"># 仅解析未消费�
           <p>下面是一份按实际 schema 写的、完整的双臂 OpenWrt 起点：<strong>每个出现的节都带齐了无默认值的必填键</strong>，未写的节整节省略走默认值。它不能直接复制到任何设备就上线——网卡名、目录、是否启用 EPG/快照、鉴权方式都要按你的环境改。完整全量参考仍是仓库的 <code>config.toml.example</code>。</p>
           <pre class="snippet"><code><span class="comment"># config.toml —— 示例起点：x86/ARM Linux 或 OpenWrt 双臂网关（请按环境修改）</span>
 [meta]
-schema_version = 1
+schema_version = 2
 
 [server]
 bind_address = "0.0.0.0"            <span class="comment"># 仅本机访问可改 "127.0.0.1"</span>
@@ -865,6 +866,7 @@ max_files = 5                       <span class="comment"># 仅解析未消费�
             <li><a href="./toolkit.html">运维工具箱</a></li>
             <li><a href="./guide.html">部署指南</a></li>
             <li><a href="./config.html">配置文件</a></li>
+            <li><a href="./regions.html">支持地区</a></li>
             <li><a href="./guide.html#boundaries">能力边界</a></li>
           </ul>
         </div>
