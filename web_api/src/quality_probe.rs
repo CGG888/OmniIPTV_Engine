@@ -7,8 +7,8 @@
 //!
 //! Sources that already carry a label from the capture or the import are
 //! skipped by default (see [`already_labelled`]); `?all=1` re-measures
-//! everything and the measured class then wins, with the captured tail kept as
-//! `extra.portal_tag`.
+//! everything but still only fills missing fields — existing labels and
+//! measured data on the same address are never overwritten.
 //!
 //! The probe pulls real traffic — a 4K source is ~24 Mbps — so it is gated by
 //! `[network] quality_probe_enabled` and bounded by
@@ -685,18 +685,15 @@ fn already_labelled(item: &Value) -> bool {
 
 /// Write the probe result onto one source item.
 ///
-/// A measured class wins over the captured label (the capture's own wording is
-/// kept as `extra.portal_tag` so nothing is lost), and the tail is deliberately
-/// `<mode>-<quality>` only. Quality metrics are restricted to resolution class
-/// and dimensions/codec: frame rate is **not** part of the probe's quality
-/// metrics, so no `extra.fps` is written (and a legacy `extra.fps` is removed
-/// when a source is re-probed).
+/// Update policy (2026-12-31): a probe only **fills missing** quality data.
+/// A source that already carries a quality label (`extra.tag` or
+/// `extra.quality`) is never overwritten — the same address normally keeps the
+/// same class, and a forced `?all=1` re-measure must not clobber captured
+/// labels, dimensions, codec or `portal_tag`. Existing non-empty fields are
+/// preserved; only absent keys are filled from the measurement.
 ///
-/// The default endpoints never reach a labelled source (see
-/// [`already_labelled`]); overwriting therefore only happens on an explicit
-/// `?all=1` re-measure. A tail written by an earlier probe (the source already
-/// carries `extra.quality`) is replaced without a `portal_tag` copy, so
-/// `portal_tag` always means "what the capture/import said".
+/// The tail is deliberately `<mode>-<quality>` only; frame rate is not part of
+/// the probe's quality metrics (an existing legacy `extra.fps` is left alone).
 fn apply_outcome(item: &mut Value, outcome: &ProbeOutcome) -> Option<Value> {
     let info = outcome.info.as_ref()?;
     // Defence in depth: even if a future parser lets a dirty SPS through, the
@@ -705,24 +702,19 @@ fn apply_outcome(item: &mut Value, outcome: &ProbeOutcome) -> Option<Value> {
     if !info.is_plausible() {
         return None;
     }
-    let mut extra: Map<String, Value> = item
-        .get("extra")
-        .and_then(|v| v.as_object())
-        .cloned()
-        .unwrap_or_default();
-    let already_probed = extra.contains_key("quality");
-    let previous_tag = extra
-        .get("tag")
-        .and_then(|v| v.as_str())
-        .map(str::trim)
-        .filter(|t| !t.is_empty())
-        .map(str::to_string);
-    extra.insert("quality".into(), json!(info.quality().label()));
-    extra.insert("width".into(), json!(info.width));
-    extra.insert("height".into(), json!(info.height));
-    extra.insert("codec".into(), json!(info.codec));
-    // Frame rate is not a quality metric on this path.
-    extra.remove("fps");
+    let extra_before = item.get("extra").and_then(|v| v.as_object()).cloned();
+    let has_value = |extra: &Option<Map<String, Value>>, key: &str| {
+        extra
+            .as_ref()
+            .and_then(|e| e.get(key))
+            .map(|v| match v {
+                Value::String(s) => !s.trim().is_empty(),
+                Value::Null => false,
+                _ => true,
+            })
+            .unwrap_or(false)
+    };
+    let already_labelled = has_value(&extra_before, "tag") || has_value(&extra_before, "quality");
     let url = item.get("url").and_then(|v| v.as_str()).unwrap_or("");
     // Explicit source family wins over URL inference (P1); legacy rows still
     // fall back to the multicast target detector.
@@ -743,23 +735,39 @@ fn apply_outcome(item: &mut Value, outcome: &ProbeOutcome) -> Option<Value> {
         "单播"
     };
     let tag = format!("{}-{}", mode, info.quality().label());
-    if explicit_type.is_none() {
-        item["source_type"] = json!(source_type.as_str());
-    }
-    if let Some(previous) = previous_tag {
-        if previous != tag && !already_probed && !extra.contains_key("portal_tag") {
-            extra.insert("portal_tag".into(), json!(previous));
-        }
-    }
-    extra.insert("tag".into(), json!(tag));
-    let summary = json!({
+    let mut summary = json!({
         "quality": info.quality().label(),
         "width": info.width,
         "height": info.height,
         "codec": info.codec,
         "elapsed_ms": outcome.elapsed.as_millis() as u64,
         "bytes": outcome.bytes,
+        "applied": !already_labelled,
     });
+    if already_labelled {
+        // Keep the existing source data untouched; report what was measured.
+        summary["preserved"] = json!(true);
+        return Some(summary);
+    }
+    let mut extra = extra_before.unwrap_or_default();
+    if !has_value(&Some(extra.clone()), "quality") {
+        extra.insert("quality".into(), json!(info.quality().label()));
+    }
+    if !has_value(&Some(extra.clone()), "width") {
+        extra.insert("width".into(), json!(info.width));
+    }
+    if !has_value(&Some(extra.clone()), "height") {
+        extra.insert("height".into(), json!(info.height));
+    }
+    if !has_value(&Some(extra.clone()), "codec") {
+        extra.insert("codec".into(), json!(info.codec));
+    }
+    if !has_value(&Some(extra.clone()), "tag") {
+        extra.insert("tag".into(), json!(tag));
+    }
+    if explicit_type.is_none() && !item.get("source_type").is_some() {
+        item["source_type"] = json!(source_type.as_str());
+    }
     item["extra"] = Value::Object(extra);
     Some(summary)
 }
@@ -773,6 +781,10 @@ async fn probe_channel_sources(
 ) -> Result<(Vec<Value>, Vec<Value>), String> {
     let mut sources: Vec<Value> = serde_json::from_str(sources_json).unwrap_or_default();
     let mut results = Vec::new();
+    // One pull per distinct address: duplicate URLs in the same channel reuse
+    // the first measurement instead of pulling the stream again.
+    let mut cache: std::collections::HashMap<String, Result<ProbeOutcome, String>> =
+        std::collections::HashMap::new();
     for (idx, item) in sources.iter_mut().enumerate() {
         let Some(url) = item.get("url").and_then(|v| v.as_str()).map(str::to_string) else {
             continue;
@@ -787,7 +799,12 @@ async fn probe_channel_sources(
             }));
             continue;
         }
-        let outcome = probe_source(&url, cfg).await;
+        if !cache.contains_key(&url) {
+            cache.insert(url.clone(), probe_source(&url, cfg).await);
+        }
+        let outcome = cache.get(&url).cloned().unwrap_or_else(|| {
+            Err("探测结果缺失".to_string())
+        });
         let entry = match outcome {
             Ok(o) => {
                 let summary = apply_outcome(item, &o);
@@ -871,11 +888,14 @@ pub async fn probe_channel_handler(
             Ok(v) => v,
             Err(e) => return ApiResponse::<Value>::error(e).into_response(),
         };
-    if let Err(e) = persist_sources(&state, channel_id, &sources).await {
-        return ApiResponse::<Value>::error(e).into_response();
+    let before: Vec<Value> = serde_json::from_str(&sources_json).unwrap_or_default();
+    if before != sources {
+        if let Err(e) = persist_sources(&state, channel_id, &sources).await {
+            return ApiResponse::<Value>::error(e).into_response();
+        }
+        state.reload_channels().await;
+        state.refresh_playback_catalog().await;
     }
-    state.reload_channels().await;
-    state.refresh_playback_catalog().await;
 
     ApiResponse::success(json!({
         "channel": channel_id,
@@ -930,6 +950,8 @@ pub async fn probe_all_handler(
             let mut sources: Vec<Value> = serde_json::from_str(&sources_json).unwrap_or_default();
             let mut results = Vec::new();
             let mut changed = false;
+            let mut cache: std::collections::HashMap<String, Result<ProbeOutcome, String>> =
+                std::collections::HashMap::new();
             for (idx, item) in sources.iter_mut().enumerate() {
                 let Some(url) = item.get("url").and_then(|v| v.as_str()).map(str::to_string) else {
                     continue;
@@ -942,10 +964,20 @@ pub async fn probe_all_handler(
                     }));
                     continue;
                 }
-                match probe_source(&url, &cfg).await {
+                if !cache.contains_key(&url) {
+                    cache.insert(url.clone(), probe_source(&url, &cfg).await);
+                }
+                let outcome = cache.get(&url).cloned().unwrap_or_else(|| {
+                    Err("探测结果缺失".to_string())
+                });
+                match outcome {
                     Ok(o) => {
                         let summary = apply_outcome(item, &o);
-                        if summary.is_some() {
+                        if summary
+                            .as_ref()
+                            .map(|s| s["applied"] == json!(true))
+                            .unwrap_or(false)
+                        {
                             changed = true;
                         }
                         let reason = o.reason.clone().or_else(|| {
@@ -1080,25 +1112,42 @@ mod tests {
         assert_eq!(item["extra"]["height"], json!(1080));
         assert_eq!(item["extra"]["codec"], json!("h264"));
 
-        // A forced re-measure wins over the captured label, which is kept as
-        // `portal_tag` so the operator's own wording is never lost.
+        // A re-measure never overwrites an already-labelled source: the same
+        // address keeps its captured/probed label and extra fields.
         let mut tagged = json!({
             "url": "rtp://239.76.253.151:9000",
-            "extra": {"tag": "组播-HD-50fps"}
+            "extra": {"tag": "组播-HD-50fps", "fps": 50.0}
         });
-        apply_outcome(&mut tagged, &outcome);
-        assert_eq!(tagged["extra"]["tag"], json!("组播-HD"));
-        assert_eq!(tagged["extra"]["portal_tag"], json!("组播-HD-50fps"));
+        let summary = apply_outcome(&mut tagged, &outcome).expect("summary");
+        assert_eq!(summary["applied"], json!(false));
+        assert_eq!(summary["preserved"], json!(true));
+        assert_eq!(tagged["extra"]["tag"], json!("组播-HD-50fps"));
+        assert!(tagged["extra"].get("portal_tag").is_none(), "{tagged}");
+        assert_eq!(tagged["extra"]["fps"], json!(50.0));
 
-        // A tail written by an earlier probe is replaced without a bogus
-        // `portal_tag`, and an existing `portal_tag` is never overwritten.
+        // An earlier probe result (`quality` present) is preserved too, and an
+        // existing `portal_tag` is never overwritten.
         let mut reprobed = json!({
             "url": "rtp://239.76.253.151:9000",
             "extra": {"tag": "组播-SD", "quality": "SD", "portal_tag": "组播-SD-25fps"}
         });
-        apply_outcome(&mut reprobed, &outcome);
-        assert_eq!(reprobed["extra"]["tag"], json!("组播-HD"));
+        let summary = apply_outcome(&mut reprobed, &outcome).expect("summary");
+        assert_eq!(summary["applied"], json!(false));
+        assert_eq!(reprobed["extra"]["tag"], json!("组播-SD"));
+        assert_eq!(reprobed["extra"]["quality"], json!("SD"));
         assert_eq!(reprobed["extra"]["portal_tag"], json!("组播-SD-25fps"));
+
+        // An unlabelled source with partial data only gets its missing fields
+        // filled; existing non-empty values stay as they were.
+        let mut partial = json!({
+            "url": "rtp://239.76.253.151:9000",
+            "extra": {"width": 1280, "tag": ""}
+        });
+        let summary = apply_outcome(&mut partial, &outcome).expect("summary");
+        assert_eq!(summary["applied"], json!(true));
+        assert_eq!(partial["extra"]["width"], json!(1280));
+        assert_eq!(partial["extra"]["height"], json!(1080));
+        assert_eq!(partial["extra"]["tag"], json!("组播-HD"));
     }
 
     #[test]

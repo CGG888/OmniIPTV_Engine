@@ -722,7 +722,7 @@
   async function probeAllChannels(all) {
     var btn = $(all ? "probeAll" : "probeMissing");
     var msg = all
-      ? "对全部频道的全部源强制重测？\n会真实拉流并持续一段时间（上次全量约 4 分钟），实测结果会覆盖已有画质标签（原抓取/导入标签保留为 portal_tag）。"
+      ? "对全部频道的全部源强制重测？\n会真实拉流并持续一段时间（上次全量约 4 分钟）；已有标签与实测数据不会被覆盖，仅补全缺失字段。"
       : "只对没有画质标签的源做补缺探测？\n会真实拉流并占用 IPTV 专网带宽；已有标签的源自动跳过。\n若提示未启用，请先到 设置 → 服务器/网络参数 开启「质量探测」并重启引擎。";
     if (!(await window.uiConfirm(msg, {
       title: all ? "全量重测" : "补缺探测",

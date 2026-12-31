@@ -230,8 +230,8 @@
           <input type="checkbox" id="selAll">全选本页
         </label>
         <button id="bulkDel" class="danger" type="button" style="display:none">批量删除</button>
-        <button id="probeMissing" type="button" title="只探测没有画质标签的源（已有标签跳过），真实拉流补写尾标；需在设置启用质量探测">补缺探测</button>
-        <button id="probeAll" type="button" title="强制重测全部源并用实测覆盖标签（原标签保留为 portal_tag）；耗时且占用带宽">全量重测</button>
+        <button id="probeMissing" type="button" title="只探测没有画质标签的源（已有标签跳过），真实拉流补写缺失标签；需在设置启用质量探测">补缺探测</button>
+        <button id="probeAll" type="button" title="强制重测全部源；已有标签与实测数据不会被覆盖，仅补全缺失字段；耗时且占用带宽">全量重测</button>
         <button id="dedupeSrc" type="button" title="把指向同一路的等价源写法（/rtp/ 与 /udp/、rtp:// 与 udp://、同址网关代理与直连）合并为一条，保留最优写法；先预览确认再执行">合并等价源</button>
         <button id="normCh" type="button" title="合并别名重复频道并把自动分组重算为九组（央视/卫视/4K/央视网台/付费/少儿/教育/体育/地方台）；保留手工分组与 group 锁，先预览确认再执行">合并重复频道</button>
         <span class="note" id="selInfo"></span>

@@ -376,7 +376,27 @@ impl AppState {
         // ② The playback-scoped traffic ledger (the numbers /status leads with):
         //    it samples the channel registry + the unicast-session registry, so it
         //    can only ever see traffic that belongs to a play.
-        let iptv_ifaces = iptv_ifaces(&settings);
+        // Line-bound NICs may differ from the global [network] defaults; include
+        // every enabled line's portal/multicast/unicast/FCC interface so the
+        // host line total covers all IPTV lines instead of only the defaults.
+        let mut iptv_ifaces = iptv_ifaces(&settings);
+        if let Ok(rows) = sqlx::query_as::<_, (String, String, String, String)>(
+            "SELECT COALESCE(portal_interface,''), COALESCE(multicast_interface,''),
+                    COALESCE(unicast_interface,''), COALESCE(fcc_interface,'')
+               FROM line_bindings WHERE COALESCE(enabled,1)=1",
+        )
+        .fetch_all(&db)
+        .await
+        {
+            for (portal, mcast, unicast, fcc) in rows {
+                for name in [portal, mcast, unicast, fcc] {
+                    let name = name.trim();
+                    if !name.is_empty() && !iptv_ifaces.iter().any(|n| n == name) {
+                        iptv_ifaces.push(name.to_string());
+                    }
+                }
+            }
+        }
         let playback_traffic = crate::playback_traffic::PlaybackTraffic::start(
             Arc::clone(&streaming_registry),
             Arc::clone(&unicast_sessions),

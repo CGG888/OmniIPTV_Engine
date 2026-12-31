@@ -433,7 +433,7 @@
     var nets = (Array.isArray(sys.net_ifaces) ? sys.net_ifaces : []).map(function (n) {
       return typeof n === "string" ? n : (n && (n.name || n.ifname || n.dev)) || "";
     }).filter(Boolean);
-    var scope = sys.net_scoped === false ? "全部网卡" : (nets.length ? ((nets.length > 2 ? nets.slice(0, 2).join("、") + " 等 " + nets.length + " 个" : nets.join("、")) + "网卡") : "网卡统计");
+    var scope = sys.net_scoped === false ? "全部网卡" : (nets.length ? ((nets.length > 2 ? nets.slice(0, 2).join("、") + " 等 " + nets.length + " 个" : nets.join("、")) + " IPTV 线路网卡") : "网卡统计");
     var html = '<div class="ov-traffic-top">'
       + '<div class="ov-traffic-metric"><span>接收 <small>RX</small></span><strong>' + esc(ovRate(rx)) + "</strong></div>"
       + '<div class="ov-traffic-metric"><span>发送 <small>TX</small></span><strong>' + esc(ovRate(tx)) + "</strong></div></div>"
@@ -444,8 +444,8 @@
     rows.forEach(function (r) {
       html += '<div class="ov-break-row"><span class="ov-break-name"><i style="background:' + r.color + '"></i>' + esc(r.label) + "</span><span>" + esc(ovRate(r.rx)) + "</span><span>" + esc(ovRate(r.tx)) + "</span></div>";
     });
-    html += '</div><div class="ov-net"><div class="ov-net-head"><span>网卡吞吐</span><b>' + esc(scope) + '</b></div><div class="ov-net-values"><span>接收 ↓ ' + esc(ovRate(ovOpt(sys.net_rx_bps))) + "</span><span>发送 ↑ " + esc(ovRate(ovOpt(sys.net_tx_bps))) + "</span></div></div>"
-      + '<div class="ov-footnote">播放流量按当前播放会话采样；网卡吞吐为 ' + esc(scope) + "当前速率。</div>";
+    html += '</div><div class="ov-net"><div class="ov-net-head"><span>线路网卡吞吐</span><b>' + esc(scope) + '</b></div><div class="ov-net-values"><span>线路接收 ↓ ' + esc(ovRate(ovOpt(sys.net_rx_bps))) + "</span><span>线路上行 ↑ " + esc(ovRate(ovOpt(sys.net_tx_bps))) + "</span></div></div>"
+      + '<div class="ov-footnote">播放流量按当前播放会话采样（发送 = 向播放器交付）；线路网卡吞吐为 ' + esc(scope) + ' 的 /proc/net/dev 总量（含协议头；接收 = 线路下行，上行 = 线路上行，不含经 LAN 发往播放器的流量）。</div>';
     box.innerHTML = html;
   }
   function ovMeter(label, value, pct, sub, color) {
