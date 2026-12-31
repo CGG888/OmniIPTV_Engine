@@ -75,8 +75,8 @@ body:
     id: version
     attributes:
       label: 版本与提交
-      description: 运行 `omniiptv-engine --version`，并尽量提供完整 commit SHA 或 Release 版本（如 v0.1.13）。
-      placeholder: "例：v0.1.13 / main@73f5822"
+      description: 运行 `omniiptv-engine --version`，并尽量提供完整 commit SHA 或 Release 版本（如 v0.1.14）。
+      placeholder: "例：v0.1.14 / main@73f5822"
     validations:
       required: true
 

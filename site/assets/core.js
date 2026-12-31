@@ -3,7 +3,7 @@
  * Nothing here performs a network request or persists user input.
  */
 
-export const FALLBACK_VERSION = "0.1.13";
+export const FALLBACK_VERSION = "0.1.14";
 export const REPO_URL = "https://github.com/CGG888/OmniIPTV_Engine";
 export const SITE_URL = "https://cgg888.github.io/OmniIPTV_Engine/";
 export const INSTALLER_URL =
@@ -141,7 +141,7 @@ export function buildInstallCommand(options = {}) {
   const rawVersion = String(options.version ?? FALLBACK_VERSION).trim();
   const version = rawVersion.replace(/^v/i, "");
   if ((rawVersion && !version) || (version && !VERSION_PATTERN.test(version))) {
-    return { ok: false, error: "版本号格式应类似 0.1.13；留空则跟随最新正式版。" };
+    return { ok: false, error: "版本号格式应类似 0.1.14；留空则跟随最新正式版。" };
   }
   const mirror = options.mirror ?? "ghfast";
   if (!MIRRORS.has(mirror)) return { ok: false, error: "未知的下载通道。" };

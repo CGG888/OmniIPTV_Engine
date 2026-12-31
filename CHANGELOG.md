@@ -3,6 +3,124 @@
 面向使用者的版本说明。发版时 `release.yml` 会取本文对应版本的段落作为 Release 说明，
 所以**每个版本的标题必须写成 `## [<版本号>] - <日期>`**，段落正文用 Markdown 列表即可。
 
+## [0.1.14] - 2027-01-01
+
+### 运营商数据与门户适配器（重点）
+
+- **门户档案扩至 17 个、认证类型扩至 8 种**：在原有 `gd` / `hn` / `sc` / `hi` / `sh` 基础上新增
+  `gdcm`（广东移动）、`bj-unicom`（北京联通）、`sd-unicom`（山东联通）、`sd-epg`（山东广电 EPG-only）、
+  `he-telecom`（河北电信）、`hb-telecom`（湖北电信）、`js-telecom`（江苏电信）、`js-mobile`（江苏移动）、
+  `cq-telecom`（重庆电信）、`gz-telecom`（贵州电信）、`jx-telecom`（江西电信）、`jl-telecom`（吉林电信）；
+  新增认证类型 `hwctc_3des`（华为 HWCTC/HWCU 3DES-EDE3-ECB / DES-ECB）、`noauth_json`（免认证 JSON 清单）、
+  `portal_login`（配置驱动登录 → 会话 / 令牌 → 频道 JSON / SetConfig）、`epg_only`（EPG-only XMLTV）。
+- **地区覆盖**：共 14 个省级行政区、218 条地区条目，其中 **214 条 `supported=1`**（电信 12 省 147 城、
+  移动 2 省 34 城、联通 2 省 17 城、广电 1 省 16 城），4 条占位 `supported=0`（广东东莞 / 广州联通、
+  湖南常德移动 / 联通，可在控制台「运营商数据」编辑地区条目打开「已支持」开关）。新增档案与地区默认启用，
+  适配器已实现；除已有实机记录的广东 / 湖南 / 海南外，其余档案仍需按当地线路补充配置并实测（如
+  `portal_login` 登录路径 / 字段、`noauth_json` 的 `channels_url`、`hwctc_3des` 的 EDS / key、`epg_only` 的 `epg_xmltv_url`）。
+- **海南电信（`hi`）**：贡献者 PR #6 的修复随本版本发布（GBK 频道名、`ChannelSDP` 单播回看源、FCC 识别、
+  EPG 并发与过期重登录）；全省 19 个市县统一引用 `hi` 档案并开放匹配；回看需配置
+  `[network] upstream_private_allowlist = ["10.255.0.0/16"]`，升级后需重抓频道与 EPG。
+- **上海 / 四川**：`SH/310100` 已开放匹配（`sh` / `zte_sh_smg`，需配置 `rsa_private_key_pem`，待专网实测）；
+  四川 21 个地市州已开放匹配（`sc` 仍为 `eds_oauth_des3` 占位，四川 HWCTC 专用档案与 EPG 适配待接入）。
+- **控制台「运营商数据」**：新增使用说明（数据源 URL 更新 / 导出 / 导入数据包、地区支持开关与新增条目指引）；
+  新增运营商来源的省份 / 城市 / 运营商改为三级联动并自动匹配门户档案（新建 / 编辑每次变更都联动），
+  命中暂不支持或无地区条目时弹窗引导到「运营商数据」编辑地区条目打开「已支持」开关。
+
+### 补全源网络路径与线路绑定
+
+- **补全源抓取恒走外部公网**：抓取客户端强制不绑定专网抓取网卡与门户 DNS；历史补全源行中的
+  `bind_interface` / `dns_server` 由启动迁移清空，保留线路绑定；创建 / 更新时传入非空抓取网卡或 DNS 返回 400。
+- **补全源必须绑定唯一运营商线路**：线路绑定只用于播放出口、频道合并与 FCC / 台标继承；无法解析或存在多线路
+  歧义时直接报错，并校验线路具备可用的组播 / 单播 / FCC 播放网卡。播放侧显式 `line_id` 对应线路缺失 / 停用时
+  fail-closed，不再按位置回退其他线路；补全源抓取时剥离旧 URL 的 `iface@` 前缀与 `fcc_iface=`。
+- **控制台补全源表单**：线路绑定必选（未选时保存拦截），卡片展示关联线路、拉取网络（外部公网）与播放网络
+  （线路专网网卡）；播放出口按源元数据与线路绑定解析（`line_bindings`），兼容旧 URL 前缀。
+
+### 导出、FCC 与控制台
+
+- **M3U 默认导出风格改为 `legacy`**：默认 `/iptv.m3u` 输出引擎代理地址（组播 `/rtp/`、HTTP 单播 `/http/`、
+  RTSP 单播 `/rtsp/`），并补充 HTTP / RTSP 单播导出测试；Key 模式改为显式 `?style=play` 或
+  `[playback] export_style = "play"` 启用（显式 play 下匿名 `?style=legacy` 仍返回 403，可用管理员 token 预览）。
+- **官方接口 FCC 自动更新**：官方接口抓取时门户公告的 FCC 地址 / 端口优先于已存值并自动写回（`portal` 来源
+  覆盖旧值，`derived` 仅在空时填充，补全源手填值仍优先）；湖南常德实测人为改错后抓取自动恢复门户公告值。
+- **运营商鉴权页**：「＋ 新增运营商来源」按钮移到「刷新列表」右侧；输入表单默认隐藏，新增 / 编辑显示、
+  取消 / 保存后隐藏（与线路绑定编辑器一致）；启用开关默认关闭；抓取 / 导入 / 预览结果移到来源列表与编辑表单
+  之间的公共区域，表单隐藏时也能看到结果信息。
+- **修复与兼容**：`portal_login` 的 `jsSetConfig` 单引号值转义、海南地区补全、上海 / 四川匹配开放、
+  质量探测与网卡吞吐统计口径修正、播放出口元数据重构、站点支持地区页与文档同步（README 实测与支持环境改为
+  官网链接优先，能力边界迁移至官网部署指南）。
+
+### 安装包与发布
+
+- 安装脚本、LuCI 一键升级与资产命名与 `v0.1.13` 一致，支持从 `v0.1.13` 直接升级；升级保留
+  `/etc/omniiptv/config.toml` 与数据库。
+- 升级提示：本版本默认导出风格为 `legacy`；如现有配置已显式写 `export_style = "play"` 则保持不变。
+  启动迁移会清空补全源行遗留的抓取网卡 / 门户 DNS，但保留线路绑定；海南 / 上海 / 四川与新增档案的验证状态
+  与配置要求见支持地区页与地区支持说明。
+- 已知限制：华为制式 FCC、时移三模 Router 未接线；`[server.security]` 的 CORS 与限流仅解析；四川 HWCTC
+  专用适配未接入；新增档案适配器已实现但尚未逐地实机验证。
+
+在路由器 SSH 中执行（脚本会按设备架构下载引擎与 LuCI 包，校验 SHA-256 后更新，保留配置与数据库）：
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/CGG888/OmniIPTV_Engine/main/packaging/openwrt/install.sh \
+  -o /tmp/omniiptv-install.sh
+sh /tmp/omniiptv-install.sh -v 0.1.14
+```
+
+国内网络访问 GitHub 较慢时可改用镜像：`sh /tmp/omniiptv-install.sh -m ghfast -v 0.1.14`。
+
+本次仅通过 **CGG888/OmniIPTV_Engine 本仓库的 GitHub Release** 发布，不向 iStore 或其他仓库、其他体系同步；
+不覆盖或移动已有的 `v0.1.13` 及更早标签与资产。
+
+### 感谢名单
+
+本次版本参考、适配或受益于以下公开仓库与贡献者（排名不分先后）：
+
+**海南电信专网实测与修复**
+
+- [stackia/hainan-telecom-iptv-updater](https://github.com/stackia/hainan-telecom-iptv-updater) — 海南电信专网实测与 [PR #6](https://github.com/CGG888/OmniIPTV_Engine/pull/6) 修复随本版发布：GBK 频道名、`ChannelSDP` 单播回看源、FCC 识别、EPG 并发与过期重登录
+
+**广东 / 湖南 / 上海 / 四川既有地区参考**
+
+- [guitarzsr](https://github.com/guitarzsr) — 广州电信线路实测报告（Issue #4 评论 #1，华为 HWCTC 链路参考）
+- [denymz/sh-tel-iptv-spider](https://github.com/denymz/sh-tel-iptv-spider) — 上海电信 SMG/4K 两段认证与 EPG 接口参考（`sh` / `zte_sh_smg` 适配与地区开放）
+- [zongki/sh-telecom-iptv-openwrt](https://github.com/zongki/sh-telecom-iptv-openwrt) — 上海电信档案配置、凭据字段与 EPG 补齐参考
+- [zongki/sh-telecom-iptv](https://github.com/zongki/sh-telecom-iptv) — 上海电信认证流程与接口参考
+- [pcg562240/pcg-iptv](https://github.com/pcg562240/pcg-iptv) — 上海电信与广东移动子能力参考（`sh` / `gdcm` 档案补齐）
+- [ihipop/Shanghai-IPTV](https://github.com/ihipop/Shanghai-IPTV) — 上海电信播放列表与 FCC 地址形态参考
+- [mytv-android/IPTV-channels](https://github.com/mytv-android/IPTV-channels) — 四川电信 HWCTC/EDS 认证与 EPG 调研参考（`sc` 匹配开放）
+- [jiang7177/sciptv-channels](https://github.com/jiang7177/sciptv-channels) — 四川电信 HWCTC/EDS 与 EDS 探测参考
+- [suzukua/iptv-cd-telecom](https://github.com/suzukua/iptv-cd-telecom) — 成都电信播放列表与地址形态参考
+
+**2027-01-01 新增门户档案参考（按地区 / 运营商）**
+
+- [melody0709/cmcc_iptv_auto_py](https://github.com/melody0709/cmcc_iptv_auto_py) — 广东移动免认证 JSON 频道清单与 EPG 参考（`gdcm` / `noauth_json`）
+- [FishBossTca/CMCC-IPTV](https://github.com/FishBossTca/CMCC-IPTV) — 广东移动免认证 JSON 清单参考（`gdcm`）
+- [terryz89/iptv-gateway](https://github.com/terryz89/iptv-gateway) — 北京联通登录、`channelAcquire` 频道与节目单参考（`bj-unicom` / `portal_login`）
+- [plsy1/shandong-unicom-iptv](https://github.com/plsy1/shandong-unicom-iptv) — 山东联通认证与 HWCU 流程参考（`sd-unicom` / `hwctc_3des`）
+- [sggc/SDU-IPTV-Mock](https://github.com/sggc/SDU-IPTV-Mock) — 山东联通认证模拟与 HWCU 参数参考
+- [plsy1/epg](https://github.com/plsy1/epg) — 山东联通 EPG 来源参考
+- [sggc/SD-EPG](https://github.com/sggc/SD-EPG) — 山东多源 EPG 聚合与 XMLTV 输出参考（`sd-epg` / `epg_only`）
+- [sggc/SDU-IPTV-PRO](https://github.com/sggc/SDU-IPTV-PRO) — 山东联通 / 移动 / 电信播放列表整理参考
+- [plsy1/iptv](https://github.com/plsy1/iptv) — 山东联通频道与 EPG 参考
+- [xinjiawei/iptv](https://github.com/xinjiawei/iptv) — 河北电信 HWCTC 3DES 与固定 key 参考（`he-telecom`）
+- [czmayue2008/IPTV-channels-hebei-allinone](https://github.com/czmayue2008/IPTV-channels-hebei-allinone) — 河北电信频道 / EPG 与认证流程参考
+- [liuyi888-beep/hubei-telecom-iptv-gateway-opensource](https://github.com/liuyi888-beep/hubei-telecom-iptv-gateway-opensource) — 湖北电信 Portal 登录、会话与频道接口参考（`hb-telecom` / `portal_login`）
+- [dahounet/hubeitelecom-iptv-collector-m3u-tool](https://github.com/dahounet/hubeitelecom-iptv-collector-m3u-tool) — 湖北电信多令牌鉴权与采集流程参考
+- [Primovist/CTJSIPTV-Release](https://github.com/Primovist/CTJSIPTV-Release) — 江苏电信动态 Portal / Session 与频道接口参考（`js-telecom`）
+- [justinguo7777/jsydiptv](https://github.com/justinguo7777/jsydiptv) — 江苏移动免认证数据与播放列表参考（`js-mobile` / `noauth_json`）
+- [gy520187/cqiptv](https://github.com/gy520187/cqiptv) — 重庆电信 HWCTC 3DES 与频道 / EPG 参考（`cq-telecom`）
+- [JazzyZhao/GuiZhouTelecom_iptv](https://github.com/JazzyZhao/GuiZhouTelecom_iptv) — 贵州电信 frameset 门户与 `jsSetConfig` 解析参考（`gz-telecom`）
+- [kunxiang1/ctc-iptv](https://github.com/kunxiang1/ctc-iptv) — 江西电信 HWCTC 3DES（key=密码）与 EPG 接口参考（`jx-telecom`）
+- [VergilGao/Telecom-IPTV-Mock](https://github.com/VergilGao/Telecom-IPTV-Mock) — 吉林电信认证流程参考（`jl-telecom`，接口参数待补）
+- [cc201008/spider-tv](https://github.com/cc201008/spider-tv) — 未标注地区电信 DES-ECB / 移动 JSON 研究参考（尚未落地为独立档案）
+- [zzzz0317/beijing-unicom-iptv-playlist](https://github.com/zzzz0317/beijing-unicom-iptv-playlist) — 北京联通频道 / EPG 与认证线索参考
+- [zzzz0317/beijing-unicom-iptv-playlist-sniffer](https://github.com/zzzz0317/beijing-unicom-iptv-playlist-sniffer) — 北京联通 UserToken 嗅探参考（辅助）
+
+也特别感谢所有在 Issue #4 / #5 反馈线路信息、提交 PR 与实测报告的朋友：这些来自一线环境的观察，帮助我们把更多地区的数据与适配器整理进本版本。
+
 ## [0.1.13] - 2026-12-31
 
 ### 多运营商与多线路（重点）

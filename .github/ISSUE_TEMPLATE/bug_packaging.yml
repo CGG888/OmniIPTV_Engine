@@ -78,8 +78,8 @@ body:
     id: version
     attributes:
       label: 当前版本与目标版本
-      description: 提供当前 `omniiptv-engine --version`（或已知版本）以及升级目标版本 / commit；全新安装可写“全新安装 → v0.1.13”。
-      placeholder: "例：v0.1.13 → v0.1.13 / 全新安装 → v0.1.13"
+      description: 提供当前 `omniiptv-engine --version`（或已知版本）以及升级目标版本 / commit；全新安装可写“全新安装 → v0.1.14”。
+      placeholder: "例：v0.1.14 → v0.1.14 / 全新安装 → v0.1.14"
     validations:
       required: true
 

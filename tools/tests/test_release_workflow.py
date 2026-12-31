@@ -158,5 +158,34 @@ class ReleaseWorkflowPolicyTests(unittest.TestCase):
         self.assertIn("v0.1.13 默认", notes)
         self.assertNotIn("v0.1.12 默认", notes)
 
+    def test_v0114_release_notes_cover_profiles_fcc_export_and_thanks(self):
+        env = dict(os.environ, PYTHONIOENCODING="utf-8")
+        result = subprocess.run(
+            [sys.executable, str(ROOT / "tools/release-notes.py"), "v0.1.14"],
+            cwd=ROOT,
+            env=env,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            check=False,
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        notes = result.stdout
+        self.assertIn("## 本次更新", notes)
+        self.assertIn("17 个", notes)
+        self.assertIn("8 种", notes)
+        self.assertIn("补全源", notes)
+        self.assertIn("export_style", notes)
+        self.assertIn("FCC", notes)
+        self.assertIn("感谢名单", notes)
+        self.assertIn("stackia/hainan-telecom-iptv-updater", notes)
+        self.assertIn("terryz89/iptv-gateway", notes)
+        self.assertIn("kunxiang1/ctc-iptv", notes)
+        self.assertIn("sh /tmp/omniiptv-install.sh -v 0.1.14", notes)
+        self.assertIn("sh /tmp/omniiptv-install.sh -m ghfast -v 0.1.14", notes)
+        self.assertIn("v0.1.14 默认", notes)
+        self.assertNotIn("v0.1.13 默认", notes)
+
+
 if __name__ == "__main__":
     unittest.main()

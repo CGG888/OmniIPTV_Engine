@@ -6997,3 +6997,17 @@ README 删除实测支持明细表改为官网/文档链接，精简功能一览
 
 ## Review
 - 2027-01-01 04:56：完成并推送，Pages 部署验证中。
+
+
+# 发版 v0.1.14（2027-01-01）
+
+## 背景
+发布 0.1.14：汇总多运营商 17 档案/8 认证、补全源网络路径拆分、M3U 默认 legacy、FCC 自动更新、控制台联动与结果区、地区文档同步等；版本说明明确感谢仓库名称/链接与贡献。
+
+## 任务清单
+- [x] 1. [release]：版本号升级至 0.1.14（Cargo.toml/Cargo.lock/Makefile/site/README/SECURITY/Issue 模板）
+- [x] 2. [release]：CHANGELOG 新增 0.1.14 段落（更新内容、升级提示、仓库感谢名单）
+- [x] 3. [release]：新增 v0.1.14 发版说明测试并通过；WSL check/test 与站点测试通过
+- [ ] 4. [release]：提交推送 main，打 v0.1.14 tag 触发 release.yml 并确认 Release 发布
+
+## Review
