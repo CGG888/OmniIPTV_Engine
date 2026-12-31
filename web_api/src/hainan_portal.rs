@@ -11,6 +11,7 @@ use std::collections::HashMap;
 use std::time::Duration;
 
 use chrono::{FixedOffset, NaiveDate, TimeZone};
+use futures::StreamExt;
 use reqwest::header::{HeaderMap, HeaderValue, CONTENT_TYPE, COOKIE, SET_COOKIE};
 use serde_json::Value;
 
@@ -289,7 +290,7 @@ impl HainanSession {
         if !resp.status().is_success() {
             return Err(format!("海南认证入口返回 HTTP {}", resp.status().as_u16()));
         }
-        let text = resp.text().await.map_err(|e| e.to_string())?;
+        let text = read_text(resp).await?;
         let challenge = extract_between(&text, "GetAuthInfo('", "')")
             .ok_or_else(|| "海南认证响应缺少 GetAuthInfo 挑战值".to_string())?;
         let authenticator = build_authenticator(&fields, &challenge, &input.password)?;
@@ -312,7 +313,7 @@ impl HainanSession {
         if !resp.status().is_success() {
             return Err(format!("海南 auth.jsp 返回 HTTP {}", resp.status().as_u16()));
         }
-        let text = resp.text().await.map_err(|e| e.to_string())?;
+        let text = read_text(resp).await?;
         let redirect = extract_location_js(&text)
             .ok_or_else(|| "海南 auth.jsp 响应缺少跳转地址".to_string())?;
         self.check_allowed(&redirect)?;
@@ -371,62 +372,44 @@ impl HainanSession {
         if !resp.status().is_success() {
             return Err(format!("{} 返回 HTTP {}", url, resp.status().as_u16()));
         }
-        resp.text().await.map_err(|e| e.to_string())
+        read_text(resp).await
     }
 
-    async fn get_text(&mut self, url: &str) -> Result<String, String> {
+    async fn get_text(&self, url: &str) -> Result<String, String> {
         let resp = self
             .request(reqwest::Method::GET, url)
             .send()
             .await
             .map_err(|e| format!("请求 {} 失败：{}", url, e))?;
-        absorb_cookies(&mut self.cookies, resp.headers());
         if !resp.status().is_success() {
             return Err(format!("{} 返回 HTTP {}", url, resp.status().as_u16()));
         }
-        resp.text().await.map_err(|e| e.to_string())
+        read_text(resp).await
     }
 
     pub async fn fetch_channels(&mut self, input: &HainanInput) -> Result<Vec<HashMap<String, String>>, String> {
         let url = HainanPortalConfig::join(&self.config.epg_url, &self.config.channel_path);
-        let body = self
-            .post_form(
-                &url,
-                &[
-                    ("MAIN_WIN_SRC", "/iptvepg/frame1442/portal.jsp?tempno=-1"),
-                    ("NEED_UPDATE_STB", "1"),
-                    ("BUILD_ACTION", "FRAMESET_BUILDER"),
-                    ("hdmistatus", "undefined"),
-                ],
-            )
-            .await?;
-        let mut rows = parse_channels(&body)?;
-        for row in &mut rows {
-            if let Some(url) = row.get("ChannelURL").cloned() {
-                row.insert("ChannelURL".into(), normalize_igmp_url(&url));
+        for attempt in 0..2 {
+            let body = self
+                .post_form(
+                    &url,
+                    &[
+                        ("MAIN_WIN_SRC", "/iptvepg/frame1442/portal.jsp?tempno=-1"),
+                        ("NEED_UPDATE_STB", "1"),
+                        ("BUILD_ACTION", "FRAMESET_BUILDER"),
+                        ("hdmistatus", "undefined"),
+                    ],
+                )
+                .await?;
+            if attempt == 0 && session_expired(&body) {
+                self.login(input).await?;
+                continue;
             }
-            if let Some(sdp) = row.get("ChannelSDP").cloned() {
-                let (igmp, rtsp) = sdp.split_once('|').unwrap_or((sdp.as_str(), ""));
-                if row.get("TimeShiftURL").map(|v| v.trim().is_empty()).unwrap_or(true)
-                    && !rtsp.trim().is_empty()
-                {
-                    row.insert("TimeShiftURL".into(), rtsp.trim().to_string());
-                    row.entry("TimeShift".into()).or_insert_with(|| "1".into());
-                }
-                if let Some(addr) = igmp.trim().strip_prefix("igmp://") {
-                    row.entry("ChannelSDP".into()).or_insert_with(|| sdp.clone());
-                    if row.get("ChannelURL").map(|v| v.is_empty()).unwrap_or(false) {
-                        row.insert("ChannelURL".into(), format!("rtp://{}", addr));
-                    }
-                }
-            }
+            let mut rows = parse_channels(&body)?;
+            rows.iter_mut().for_each(apply_sdp);
+            return Ok(rows);
         }
-        // Re-login once on an expired session response.
-        if rows.is_empty() && body.to_ascii_lowercase().contains("qrcodeerror") {
-            self.login(input).await?;
-            return Err("海南会话失效，已重新登录，请重试".into());
-        }
-        Ok(rows)
+        Err("海南会话失效，重新登录后仍不可用".into())
     }
 
     pub async fn fetch_programs(
@@ -438,49 +421,120 @@ impl HainanSession {
     ) -> Result<Vec<(String, String, i64, i64)>, String> {
         let today = chrono::Utc::now() + chrono::Duration::hours(8);
         let today = today.date_naive();
+        let mut pending: Vec<(String, String, NaiveDate)> = tasks
+            .iter()
+            .flat_map(|(cid, key)| {
+                (-(before_days as i64)..=(after_days as i64)).map(move |o| {
+                    (cid.clone(), key.clone(), today + chrono::Duration::days(o))
+                })
+            })
+            .collect();
         let mut out = Vec::new();
-        let mut errors = 0usize;
-        for (channel_id, epg_key) in tasks {
-            let mut ok = false;
-            for offset in -(before_days as i64)..=(after_days as i64) {
-                let day = today + chrono::Duration::days(offset);
-                let url = format!(
-                    "{}?pageIndex=1&pageSize=999&isAjax=1&isJson=-1&curdate={}&channelID={}",
-                    HainanPortalConfig::join(&self.config.epg_url, &self.config.epg_prevue_path),
-                    day.format("%Y%m%d"),
-                    urlencode(channel_id)
-                );
-                match self.get_text(&url).await {
-                    Ok(body) => {
-                        let rows = parse_prevue(&body, channel_id, day);
-                        if !rows.is_empty() {
-                            ok = true;
-                            for (title, start, end) in rows {
-                                out.push((epg_key.clone(), title, start, end));
-                            }
-                        }
+        for attempt in 0..2 {
+            let this = &*self;
+            let results: Vec<_> = futures::stream::iter(std::mem::take(&mut pending))
+                .map(|(cid, key, day)| async move {
+                    let url = format!(
+                        "{}?pageIndex=1&pageSize=999&isAjax=1&isJson=-1&curdate={}&channelID={}",
+                        HainanPortalConfig::join(&this.config.epg_url, &this.config.epg_prevue_path),
+                        day.format("%Y%m%d"),
+                        urlencode(&cid)
+                    );
+                    let body = this.get_text(&url).await;
+                    if this.config.epg_request_delay_ms > 0 {
+                        tokio::time::sleep(Duration::from_millis(this.config.epg_request_delay_ms)).await;
                     }
-                    Err(_) => {
-                        errors += 1;
-                    }
-                }
-                if self.config.epg_request_delay_ms > 0 {
-                    tokio::time::sleep(Duration::from_millis(self.config.epg_request_delay_ms)).await;
+                    (cid, key, day, body)
+                })
+                .buffer_unordered(this.config.epg_concurrency.max(1))
+                .collect()
+                .await;
+            for (cid, key, day, body) in results {
+                match body {
+                    Ok(b) if !session_expired(&b) => out.extend(
+                        parse_prevue(&b, &cid, day)
+                            .into_iter()
+                            .map(|(title, start, end)| (key.clone(), title, start, end)),
+                    ),
+                    // An expired session answers 302 here, so every failure is
+                    // retried once behind a fresh login.
+                    _ => pending.push((cid, key, day)),
                 }
             }
-            if !ok {
-                errors += 1;
+            if pending.is_empty() || attempt == 1 {
+                break;
             }
+            // Keep what was already fetched when the portal refuses a re-login.
+            if let Err(e) = self.login(input).await {
+                tracing::warn!("海南运营商 EPG 重新登录失败：{}", e);
+                break;
+            }
+        }
+        if !pending.is_empty() {
+            tracing::warn!("海南运营商 EPG：{} 个频道日请求失败", pending.len());
         }
         if out.is_empty() {
-            return Err(format!(
-                "海南运营商 EPG 未返回节目（失败 {} 次）",
-                errors
-            ));
+            return Err(format!("海南运营商 EPG 未返回节目（失败 {} 次）", pending.len()));
         }
-        let _ = input;
         Ok(out)
     }
+}
+
+/// The portal pages are `text/html;charset=GBK` while `prevueList.jsp` is UTF-8.
+/// `reqwest` is built without its `charset` feature, so `Response::text()` would
+/// lossily read every page as UTF-8 and destroy the Chinese channel names.
+async fn read_text(resp: reqwest::Response) -> Result<String, String> {
+    let content_type = resp
+        .headers()
+        .get(CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_string);
+    let bytes = resp.bytes().await.map_err(|e| e.to_string())?;
+    Ok(crate::iptv_interface::decode_body_public(&bytes, content_type.as_deref(), "auto").0)
+}
+
+fn session_expired(body: &str) -> bool {
+    let lower = body.to_ascii_lowercase();
+    lower.contains("qrcodeerror.jsp") || lower.contains("rebuildsession")
+}
+
+/// Portal-announced FCC server: `ChannelFCCServerAddr` (`ip:port`) or the
+/// `ChannelFCCIP` / `ChannelFCCPort` pair, depending on the channel row.
+pub fn detect_fcc(rows: &[HashMap<String, String>]) -> Option<String> {
+    let get = |r: &HashMap<String, String>, k: &str| {
+        r.get(k).map(|v| v.trim().to_string()).filter(|v| !v.is_empty())
+    };
+    rows.iter().find_map(|r| {
+        let label = get(r, "ChannelFCCServerAddr").or_else(|| {
+            Some(format!("{}:{}", get(r, "ChannelFCCIP")?, get(r, "ChannelFCCPort")?))
+        })?;
+        crate::iptv_interface::normalize_fcc_label(&label)
+            .ok()
+            .filter(|v| !v.is_empty())
+    })
+}
+
+/// Merge `ChannelSDP` (`igmp|rtsp`) into the attributes `build_playlist` reads.
+/// Catch-up is only declared on a unicast source, so the RTSP leg must become a
+/// source of its own; the replay server reads `playseek` as UTC.
+fn apply_sdp(row: &mut HashMap<String, String>) {
+    let live = normalize_igmp_url(row.get("ChannelURL").map(String::as_str).unwrap_or(""));
+    let sdp = row.get("ChannelSDP").cloned().unwrap_or_default();
+    let (igmp, rtsp) = sdp.split_once('|').unwrap_or((sdp.as_str(), ""));
+    let live = if live.is_empty() { normalize_igmp_url(igmp) } else { live };
+    let rtsp = rtsp.trim();
+    if !rtsp.starts_with("rtsp://") {
+        row.insert("ChannelURL".into(), live);
+        return;
+    }
+    row.insert("ChannelURL".into(), format!("{live}|{rtsp}"));
+    let sep = if rtsp.contains('?') { '&' } else { '?' };
+    row.insert(
+        "TimeShiftURL".into(),
+        format!("{rtsp}{sep}playseek=${{(b)yyyyMMddHHmmss|UTC}}-${{(e)yyyyMMddHHmmss|UTC}}"),
+    );
+    // Most TimeShift="0" rows replay through their RTSP leg as well.
+    row.insert("TimeShift".into(), "1".into());
 }
 
 fn normalize_igmp_url(url: &str) -> String {
@@ -734,5 +788,136 @@ mod tests {
         assert_eq!(rows.len(), 2);
         assert_eq!(rows[1].0, "剧场");
         assert_eq!(rows[1].2 - rows[1].1, 15 * 3600);
+    }
+
+    #[test]
+    fn sdp_yields_multicast_and_replay_sources() {
+        let row = |fcc: &str| {
+            HashMap::from([
+                ("ChannelURL".to_string(), "igmp://239.253.64.120:5140".to_string()),
+                (
+                    "ChannelSDP".to_string(),
+                    "igmp://239.253.64.120:5140|rtsp://10.0.0.1/ch1?a=1".to_string(),
+                ),
+                ("TimeShift".to_string(), "0".to_string()),
+                ("ChannelFCCServerAddr".to_string(), fcc.to_string()),
+            ])
+        };
+        let mut rows = vec![row(""), row("10.255.75.73:15970")];
+        rows.iter_mut().for_each(apply_sdp);
+        assert_eq!(
+            rows[0]["ChannelURL"],
+            "rtp://239.253.64.120:5140|rtsp://10.0.0.1/ch1?a=1"
+        );
+        assert_eq!(
+            rows[0]["TimeShiftURL"],
+            "rtsp://10.0.0.1/ch1?a=1&playseek=${(b)yyyyMMddHHmmss|UTC}-${(e)yyyyMMddHHmmss|UTC}"
+        );
+        assert_eq!(detect_fcc(&rows).as_deref(), Some("10.255.75.73:15970"));
+    }
+
+    #[tokio::test]
+    async fn gbk_pages_are_decoded_by_content_type() {
+        let (body, _, _) = encoding_rs::GBK.encode("海南卫视高清");
+        let resp = axum::http::Response::builder()
+            .header("content-type", "text/html;charset=GBK")
+            .body(body.into_owned())
+            .unwrap();
+        assert_eq!(read_text(resp.into()).await.unwrap(), "海南卫视高清");
+    }
+
+    /// Local stand-in for the portal: GBK pages, UTF-8 EPG, and a first session
+    /// that has already expired when the EPG is requested (302, empty body).
+    #[tokio::test]
+    async fn epg_logs_in_again_when_the_session_expired() {
+        use axum::extract::{Query, State};
+        use axum::http::{HeaderMap as Headers, StatusCode};
+        use axum::response::{IntoResponse, Response};
+        use axum::routing::{get, post};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Arc;
+
+        type Logins = Arc<AtomicUsize>;
+        async fn auth(State((n, base)): State<(Logins, String)>) -> Response {
+            let sid = n.fetch_add(1, Ordering::SeqCst) + 1;
+            (
+                [("set-cookie", format!("JSESSIONID=s{sid}; Path=/"))],
+                format!(
+                    "window.location = '{base}platform/next.jsp?UserToken=tok&UserID=u&STBID=s&easip=e&networkid=1';"
+                ),
+            )
+                .into_response()
+        }
+        async fn prevue(headers: Headers, Query(q): Query<HashMap<String, String>>) -> Response {
+            if headers.get("cookie").and_then(|v| v.to_str().ok()) != Some("JSESSIONID=s2") {
+                return (
+                    StatusCode::FOUND,
+                    [("location", "/iptvepg/function/rebuildsessionrequest.jsp")],
+                )
+                    .into_response();
+            }
+            let day = NaiveDate::parse_from_str(&q["curdate"], "%Y%m%d").unwrap();
+            axum::Json(serde_json::json!({"channelPrevueList": [{
+                "channelID": q["channelID"], "currDate": day.format("%Y.%m.%d").to_string(),
+                "startTime": "08:00:00", "endTime": "09:00:00", "prevueName": "新闻"
+            }]}))
+            .into_response()
+        }
+        async fn frameset() -> Response {
+            let html = r#"jsSetConfig('Channel', 'ChannelID="ch1",ChannelName="海南卫视高清",UserChannelID="1",ChannelURL="igmp://239.0.0.1:5140"');"#;
+            let (body, _, _) = encoding_rs::GBK.encode(html);
+            ([("content-type", "text/html;charset=GBK")], body.into_owned()).into_response()
+        }
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}/iptvepg/", listener.local_addr().unwrap());
+        let logins: Logins = Arc::default();
+        let app = axum::Router::new()
+            .route(
+                "/iptvepg/platform/getencrypttoken.jsp",
+                get(|| async { "GetAuthInfo('challenge')" }),
+            )
+            .route("/iptvepg/platform/auth.jsp", post(auth))
+            .route("/iptvepg/platform/next.jsp", get(|| async { "" }))
+            .route(
+                "/iptvepg/function/funcportalauth.jsp",
+                post(|| async { [("X-Frame-UserToken", "tok")] }),
+            )
+            .route("/iptvepg/function/frameset_builder.jsp", post(frameset))
+            .route(
+                "/iptvepg/frame80/channel/ztedatajsp/prevueList.jsp",
+                get(prevue),
+            )
+            .with_state((logins.clone(), base.clone()));
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+        let plain = "12345678$token$user$stbid$10.0.0.1$00:00:00:00:00:00$$CTC";
+        let input = HainanInput {
+            account: "user".into(),
+            password: "123456".into(),
+            stb_mac: String::new(),
+            stb_authenticator: hex_encode(&des_ecb_pkcs5_encrypt(
+                &key8("123456").unwrap(),
+                plain.as_bytes(),
+            )),
+            stb_type: String::new(),
+            bind_interface: String::new(),
+            dns_server: String::new(),
+            headers: String::new(),
+            timeout_secs: 5,
+            config: HainanPortalConfig {
+                eas_url: base.clone(),
+                epg_url: base,
+                epg_request_delay_ms: 0,
+                ..Default::default()
+            },
+        };
+        let mut session = HainanSession::open(&input).await.unwrap();
+        let channels = session.fetch_channels(&input).await.unwrap();
+        assert_eq!(channels[0]["ChannelName"], "海南卫视高清");
+        let tasks = [("ch1".to_string(), "海南卫视".to_string())];
+        let rows = session.fetch_programs(&input, &tasks, 1, 1).await.unwrap();
+        assert_eq!(rows.len(), 3);
+        assert_eq!(logins.load(Ordering::SeqCst), 2);
     }
 }
