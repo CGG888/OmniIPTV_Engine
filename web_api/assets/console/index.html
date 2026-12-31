@@ -695,12 +695,14 @@
         <h3 style="margin:16px 0 6px">线路与网卡绑定 <button id="portalLineNew" type="button" style="margin-left:8px">新建线路绑定</button></h3>
         <p class="note">按省市 + 运营商绑定 IPTV 口；鉴权抓取使用「抓取口」（留空用主口），单播/回看使用「单播口」，组播/FCC 预留对应覆盖口。未匹配时回退全局 [network] 网卡。</p>
         <div style="overflow:auto"><table class="tbl" id="portalLinesTable">
-          <thead><tr><th>ID</th><th>省</th><th>市</th><th>运营商</th><th>层级</th><th>主口</th><th>抓取口</th><th>单播口</th><th>组播口</th><th>FCC 口</th><th>优先级</th><th>状态</th><th>操作</th></tr></thead>
-          <tbody id="portalLinesBody"><tr><td colspan="13" class="note">加载中…</td></tr></tbody>
+          <thead><tr><th>ID</th><th>线路标识/名称</th><th>省</th><th>市</th><th>运营商</th><th>层级</th><th>主口</th><th>抓取口</th><th>单播口</th><th>组播口</th><th>FCC 口</th><th>优先级</th><th>回退</th><th>状态</th><th>操作</th></tr></thead>
+          <tbody id="portalLinesBody"><tr><td colspan="15" class="note">加载中…</td></tr></tbody>
         </table></div>
         <div id="portalLineEditor" style="display:none;border-top:1px solid var(--line);margin-top:12px;padding-top:10px">
           <h3 style="margin:0 0 8px">编辑线路绑定</h3>
           <div class="row" style="gap:8px;flex-wrap:wrap">
+            <input type="text" id="portalLineKey" placeholder="线路标识 如 dg-telecom" style="width:150px">
+            <input type="text" id="portalLineName" placeholder="线路名称 如 电信宽带" style="width:150px">
             <input type="text" id="portalLineProvince" placeholder="省代码 如 GD" style="width:110px">
             <input type="text" id="portalLineCity" placeholder="市代码（省级默认可空）" style="width:170px">
             <select id="portalLineOperator" title="运营商"></select>
@@ -712,6 +714,7 @@
             <input type="text" id="portalLineMulticast" placeholder="组播口（可选）" style="width:150px">
             <input type="text" id="portalLineFcc" placeholder="FCC 口（可选）" style="width:150px">
             <input type="number" id="portalLinePriority" placeholder="优先级 100" style="width:110px">
+            <select id="portalLineFallback" title="缺失网卡回退策略"><option value="global">回退全局</option><option value="strict">严格（不回退）</option></select>
             <label class="switch" title="启用线路"><input type="checkbox" id="portalLineEnabled" checked><span></span></label>
             <input type="text" id="portalLineNotes" placeholder="备注" style="flex:1;min-width:180px">
             <button class="primary" id="portalLineSave" type="button">保存线路</button>
@@ -1054,6 +1057,12 @@
 
           <div class="iptv-official-core" data-iptv-official-only>
             <div class="iptv-grid iptv-grid-core">
+              <div class="iptv-field">
+                <label class="iptv-label" for="iptvLine">线路绑定 <span class="iptv-optional">按省市+运营商</span></label>
+                <select id="iptvLine" title="选择已配置的线路绑定（决定抓取/组播/单播/FCC 网卡）；留空按地区自动匹配">
+                  <option value="0">自动按省市+运营商匹配</option>
+                </select>
+              </div>
               <div class="iptv-field">
                 <label class="iptv-label" for="iptvPortalRegion">运营商地区</label>
                 <select id="iptvPortalRegion" title="选择运营商官方门户所属地区；不同地区使用不同的官方抓取与资源接口">

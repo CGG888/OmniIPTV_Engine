@@ -93,12 +93,13 @@
     var body = el("portalLinesBody");
     if (!body) return;
     if (!lines.length) {
-      body.innerHTML = '<tr><td colspan="13" class="note">暂无线路绑定（将回退全局 [network] 网卡）</td></tr>';
+      body.innerHTML = '<tr><td colspan="15" class="note">暂无线路绑定（将回退全局 [network] 网卡）</td></tr>';
       return;
     }
     body.innerHTML = lines.map(function (l) {
       return '<tr>' +
         '<td>#' + esc(l.id) + '</td>' +
+        '<td><code>' + esc(l.line_key || '-') + '</code>' + (l.name ? ' · ' + esc(l.name) : '') + '</td>' +
         '<td>' + esc(l.province_code) + '</td>' +
         '<td>' + esc(l.city_code || '-') + '</td>' +
         '<td>' + esc(opLabel(l.operator)) + '</td>' +
@@ -109,6 +110,7 @@
         '<td>' + esc(l.multicast_interface || '-') + '</td>' +
         '<td>' + esc(l.fcc_interface || '-') + '</td>' +
         '<td>' + esc(l.priority) + '</td>' +
+        '<td>' + (l.fallback_policy === "strict" ? "严格" : "回退全局") + '</td>' +
         '<td>' + (l.enabled ? "启用" : "停用") + '</td>' +
         '<td><button type="button" data-portal-act="edit-line" data-id="' + esc(l.id) + '">编辑</button> ' +
         '<button type="button" data-portal-act="del-line" data-id="' + esc(l.id) + '">删除</button></td>' +
@@ -119,6 +121,9 @@
   function fillLineEditor(l) {
     editingLineId = l ? l.id : 0;
     el("portalLineEditor").style.display = "block";
+    el("portalLineKey").value = l ? (l.line_key || "") : "";
+    el("portalLineName").value = l ? (l.name || "") : "";
+    el("portalLineFallback").value = l ? (l.fallback_policy || "global") : "global";
     el("portalLineProvince").value = l ? l.province_code : "";
     el("portalLineCity").value = l ? (l.city_code || "") : "";
     el("portalLineLevel").value = l ? l.level : "city";
@@ -263,6 +268,9 @@
 
   function saveLine() {
     var body = {
+      line_key: el("portalLineKey").value.trim().toLowerCase(),
+      name: el("portalLineName").value.trim(),
+      fallback_policy: el("portalLineFallback").value,
       province_code: el("portalLineProvince").value.trim().toUpperCase(),
       city_code: el("portalLineCity").value.trim().toUpperCase(),
       operator: el("portalLineOperator").value,

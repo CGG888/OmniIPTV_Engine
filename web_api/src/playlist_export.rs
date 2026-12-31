@@ -803,8 +803,9 @@ fn engine_url(raw: &str, base: &str) -> String {
         // dropping it here silently disabled FCC for every exported playlist.
         // A trailing `$name` (some Chinese playlist styles append the channel
         // name after a `$`) is not part of the URL and is cut off.
+        // Preserve an explicit `iface@` prefix: the front server uses it to
+        // join on that line's multicast NIC.
         let rest = &t[6..];
-        let rest = rest.rsplit('@').next().unwrap_or(rest);
         let (rest, query) = match rest.split_once('?') {
             Some((a, q)) => (a, format!("?{}", q.split('$').next().unwrap_or("").trim())),
             None => (rest.split('$').next().unwrap_or(rest), String::new()),
@@ -2725,14 +2726,14 @@ mod tests {
             engine_url("rtp://239.76.253.150:9000?fcc=124.232.149.47:15970", BASE),
             "http://192.168.1.1:8080/rtp/239.76.253.150:9000?fcc=124.232.149.47:15970"
         );
-        // The interface prefix is engine-side configuration, so it is dropped —
-        // but the query still travels with the address.
+        // The explicit interface prefix is preserved so the front server can
+        // join on that line's multicast NIC; the query still travels with it.
         assert_eq!(
             engine_url(
                 "rtp://eth2@239.76.253.150:9000?fcc=124.232.149.47:15970",
                 BASE
             ),
-            "http://192.168.1.1:8080/rtp/239.76.253.150:9000?fcc=124.232.149.47:15970"
+            "http://192.168.1.1:8080/rtp/eth2@239.76.253.150:9000?fcc=124.232.149.47:15970"
         );
         // A `$name` suffix is playlist decoration, not part of the URL.
         assert_eq!(

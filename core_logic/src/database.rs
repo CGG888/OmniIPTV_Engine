@@ -530,6 +530,8 @@ pub async fn run_migrations(pool: &Pool<Sqlite>) -> Result<(), sqlx::Error> {
         r#"
         CREATE TABLE IF NOT EXISTS line_bindings (
             id INTEGER PRIMARY KEY AUTOINCREMENT,
+            line_key TEXT NOT NULL DEFAULT '',
+            name TEXT NOT NULL DEFAULT '',
             province_code TEXT NOT NULL,
             city_code TEXT NOT NULL,
             operator TEXT NOT NULL DEFAULT 'telecom',
@@ -542,11 +544,43 @@ pub async fn run_migrations(pool: &Pool<Sqlite>) -> Result<(), sqlx::Error> {
             fcc_interface TEXT NOT NULL DEFAULT '',
             priority INTEGER NOT NULL DEFAULT 100,
             enabled INTEGER NOT NULL DEFAULT 1,
+            fallback_policy TEXT NOT NULL DEFAULT 'global',
             notes TEXT NOT NULL DEFAULT '',
             created_at_ms INTEGER NOT NULL DEFAULT 0,
             updated_at_ms INTEGER NOT NULL DEFAULT 0
         )
         "#,
+    )
+    .execute(pool)
+    .await?;
+    // Additive columns for databases created by the first line-binding draft.
+    let lcols: Vec<String> =
+        sqlx::query_scalar("SELECT name FROM pragma_table_info('line_bindings')")
+            .fetch_all(pool)
+            .await
+            .unwrap_or_default();
+    for (col, ddl) in [
+        ("line_key", "TEXT NOT NULL DEFAULT ''"),
+        ("name", "TEXT NOT NULL DEFAULT ''"),
+        ("fallback_policy", "TEXT NOT NULL DEFAULT 'global'"),
+    ] {
+        if !lcols.iter().any(|c| c == col) {
+            let _ = sqlx::query(&format!("ALTER TABLE line_bindings ADD COLUMN {} {}", col, ddl))
+                .execute(pool)
+                .await;
+        }
+    }
+    let _ = sqlx::query(
+        "UPDATE line_bindings SET line_key = province_code || '-' || city_code || '-' || operator || '-' || level WHERE line_key = ''",
+    )
+    .execute(pool)
+    .await;
+    let _ = sqlx::query("DROP INDEX IF EXISTS idx_line_bindings_key")
+        .execute(pool)
+        .await;
+    sqlx::query(
+        "CREATE UNIQUE INDEX IF NOT EXISTS idx_line_bindings_key2
+         ON line_bindings(line_key, level)",
     )
     .execute(pool)
     .await?;
@@ -569,13 +603,6 @@ pub async fn run_migrations(pool: &Pool<Sqlite>) -> Result<(), sqlx::Error> {
     )
     .execute(pool)
     .await?;
-    sqlx::query(
-        "CREATE UNIQUE INDEX IF NOT EXISTS idx_line_bindings_key
-         ON line_bindings(province_code, city_code, operator, level)",
-    )
-    .execute(pool)
-    .await?;
-
     // Older builds created `iptv_interfaces` without the operator-auth columns;
     // SQLite has no `ADD COLUMN IF NOT EXISTS`, so migrate them in place.
     for (column, ddl) in [

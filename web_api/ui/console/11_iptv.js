@@ -12,6 +12,7 @@
   var editingId = 0;
   var portalProfiles = [];
   var portalRegions = [];
+  var portalLines = [];
   var portalCatalogReady = false;
 
   function portalOpLabel(v) {
@@ -45,7 +46,20 @@
         var d = j.data || {};
         portalProfiles = d.profiles || [];
         portalRegions = d.regions || [];
+        portalLines = d.lines || [];
         portalCatalogReady = true;
+        var lineSel = el("iptvLine");
+        if (lineSel) {
+          var curLine = lineSel.value || "0";
+          var lineHtml = '<option value="0">自动按省市+运营商匹配</option>';
+          portalLines.forEach(function (l) {
+            lineHtml += '<option value="' + l.id + '">' + esc((l.name || l.line_key || ("线路 #" + l.id)) +
+              " · " + l.province_code + "/" + (l.city_code || "全省") + " · " + portalOpLabel(l.operator)) + '</option>';
+          });
+          lineSel.innerHTML = lineHtml;
+          lineSel.value = curLine;
+          if (lineSel.value !== curLine) lineSel.value = "0";
+        }
         var sel = el("iptvPortalRegion");
         if (!sel) return;
         var current = sel.value;
@@ -287,6 +301,7 @@
       import_domain: blank(el("iptvDomain").value),
       region: blank(el("iptvRegion").value),
       service_region: blank(el("iptvServiceRegion").value),
+      line_id: Number(blank(el("iptvLine") ? el("iptvLine").value : 0)) || 0,
       portal_region: portalSelection().profile_id.toLowerCase(),
       province_code: portalSelection().province_code,
       city_code: portalSelection().city_code,
@@ -439,6 +454,7 @@
     el("iptvEnabled").checked = it.enabled !== false;
     el("iptvDomain").value = it.import_domain || "";
     if (el("iptvPortalRegion")) selectPortalFor(it);
+    if (el("iptvLine")) el("iptvLine").value = String(it.line_id || 0);
     el("iptvRegion").value = it.region || "";
     if (el("iptvServiceRegion")) el("iptvServiceRegion").value = it.service_region || "";
     el("iptvRole").value = it.role === "supplement" ? "supplement" : "official";
@@ -879,6 +895,14 @@
     if (el("iptvAuthTest")) el("iptvAuthTest").addEventListener("click", authTest);
     if (el("iptvRole")) el("iptvRole").addEventListener("change", syncAuthMode);
     if (el("iptvPortalRegion")) el("iptvPortalRegion").addEventListener("change", syncAuthMode);
+    if (el("iptvLine")) el("iptvLine").addEventListener("change", function () {
+      var id = Number(this.value) || 0;
+      var line = portalLines.find(function (l) { return l.id === id; });
+      if (line && el("iptvPortalRegion")) {
+        selectPortalFor({ portal_region: line.profile_id || "gd", city_code: line.city_code, service_region: "" });
+      }
+      syncAuthMode();
+    });
     el("iptvGroupRule").addEventListener("change", function () {
       var fixed = el("iptvGroupRule").value === "fixed";
       el("iptvGroupTitle").style.opacity = fixed ? "1" : "0.5";

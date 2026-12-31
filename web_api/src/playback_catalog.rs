@@ -95,6 +95,10 @@ pub struct PlaybackSource {
     pub fixed_query: String,
     /// Multicast FCC server parsed from `fixed_query` (`fcc=`).
     pub fcc: Option<String>,
+    /// Explicit multicast egress NIC parsed from `rtp://iface@…`.
+    pub iface: Option<String>,
+    /// Explicit FCC egress NIC parsed from `fcc_iface=…`.
+    pub fcc_iface: Option<String>,
     /// Replay base parsed from the operator catch-up template, when absolute
     /// or parameter-only with extra fixed params.
     pub replay: Option<ReplayTarget>,
@@ -284,6 +288,8 @@ fn multicast_route(src: &PlaybackSource) -> Option<omni_core_network::MulticastR
         ip,
         port: src.port,
         fcc: src.fcc.clone(),
+        iface: src.iface.clone(),
+        fcc_iface: src.fcc_iface.clone(),
     })
 }
 
@@ -885,6 +891,8 @@ fn build_source_record(
 ) -> PlaybackSource {
     let url = src.url.trim().to_string();
     let lower = url.to_ascii_lowercase();
+    let mut parsed_iface: Option<String> = None;
+    let mut parsed_fcc_iface: Option<String> = None;
     let (kind, scheme, host, port, path, fixed_query, fcc) =
         if lower.starts_with("rtp://") || lower.starts_with("udp://") {
             let scheme = if lower.starts_with("udp://") {
@@ -893,11 +901,18 @@ fn build_source_record(
                 "rtp"
             };
             let rest = &url[scheme.len() + 3..];
-            let rest = rest.rsplit('@').next().unwrap_or(rest);
+            let rest = match rest.rsplit_once('@') {
+                Some((iface, tail)) if !iface.trim().is_empty() => {
+                    parsed_iface = Some(iface.trim().to_string());
+                    tail
+                }
+                _ => rest,
+            };
             let (authority, query) = match rest.split_once('?') {
                 Some((a, q)) => (a, q),
                 None => (rest, ""),
             };
+            parsed_fcc_iface = query_param(query, "fcc_iface").filter(|s| !s.trim().is_empty());
             let (ip, port_s) = authority.split_once(':').unwrap_or((authority, "0"));
             let port: u16 = port_s
                 .split('/')
@@ -968,6 +983,8 @@ fn build_source_record(
         path,
         fixed_query,
         fcc,
+        iface: parsed_iface,
+        fcc_iface: parsed_fcc_iface,
         replay,
         owner: src.owner.clone(),
         interface_profile,

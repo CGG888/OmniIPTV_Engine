@@ -1379,7 +1379,14 @@ pub async fn stream_channel(
                 return Ok(resp);
             }
             let peer = request_peer(&headers, conn_peer);
-            let body = registry_multicast_body(state.clone(), addr, peer).await?;
+            // Optional per-line multicast NIC from `rtp://iface@ip:port`.
+            let line_iface = active_url
+                .trim()
+                .get(6..)
+                .and_then(|rest| rest.rsplit_once('@'))
+                .map(|(iface, _)| iface.trim().to_string())
+                .filter(|s| !s.is_empty());
+            let body = registry_multicast_body(state.clone(), addr, peer, line_iface).await?;
             Ok(axum::response::Response::builder()
                 .status(StatusCode::OK)
                 .header("Content-Type", "video/mp2t")
@@ -1489,7 +1496,7 @@ pub async fn rtp_proxy_fallback(
     }
 
     let peer = request_peer(&headers, conn_peer);
-    let body = registry_multicast_body(state.clone(), source, peer).await?;
+    let body = registry_multicast_body(state.clone(), source, peer, None).await?;
 
     Ok(axum::response::Response::builder()
         .status(StatusCode::OK)
@@ -1976,7 +1983,7 @@ async fn keyed_multicast_response(
     }
     let peer = request_peer(headers, conn_peer);
     let _ = query_parts; // join-time FCC injection happens in the front path
-    let body = registry_multicast_body(state.clone(), addr, peer).await?;
+    let body = registry_multicast_body(state.clone(), addr, peer, None).await?;
     Ok(axum::response::Response::builder()
         .status(StatusCode::OK)
         .header("Content-Type", "video/mp2t")
@@ -3939,8 +3946,9 @@ async fn registry_multicast_body(
     state: Arc<AppState>,
     addr: SourceAddr,
     peer: SocketAddr,
+    line_iface: Option<String>,
 ) -> Result<axum::body::Body, ApiResponse<Value>> {
-    let iface = state.settings.network.multicast_interface.clone();
+    let iface = line_iface.or_else(|| state.settings.network.multicast_interface.clone());
     let key = ChannelKey::new(iface, addr.multicast_ip, addr.port);
     let registry = Arc::clone(&state.streaming_registry);
 

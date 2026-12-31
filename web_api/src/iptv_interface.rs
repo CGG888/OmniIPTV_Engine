@@ -465,15 +465,44 @@ async fn resolve_draft_portal(
     )
     .await?
     {
-        draft.line_id = line.id;
-        let egress = if !line.portal_interface.trim().is_empty() {
-            line.portal_interface.trim().to_string()
-        } else {
-            line.interface.trim().to_string()
-        };
-        if !egress.is_empty() {
-            draft.bind_interface = egress;
+        if !line.profile_id.trim().is_empty()
+            && !line.profile_id.eq_ignore_ascii_case(&resolved.profile.id)
+        {
+            return Err(format!(
+                "线路绑定 `{}` 指向档案 `{}`，与当前解析的档案 `{}` 不一致，请修正线路或接口档案",
+                line.line_key, line.profile_id, resolved.profile.id
+            ));
         }
+        draft.line_id = line.id;
+        let base = line.interface.trim().to_string();
+        let pick = |role: &str| {
+            let r = role.trim();
+            if r.is_empty() { base.clone() } else { r.to_string() }
+        };
+        let portal = pick(&line.portal_interface);
+        let multicast = pick(&line.multicast_interface);
+        let unicast = pick(&line.unicast_interface);
+        let fcc = pick(&line.fcc_interface);
+        if line.fallback_policy == "strict" {
+            for (label, value) in [
+                ("抓取", &portal),
+                ("组播", &multicast),
+                ("单播", &unicast),
+                ("FCC", &fcc),
+            ] {
+                if value.is_empty() {
+                    return Err(format!(
+                        "线路 `{}` 为 strict 模式，但缺少 {label} 网卡配置",
+                        line.line_key
+                    ));
+                }
+            }
+        }
+        if !portal.is_empty() {
+            draft.bind_interface = portal;
+        }
+        draft.multicast_interface = multicast;
+        draft.fcc_interface = fcc;
     }
     if draft.region.trim().is_empty() {
         draft.region = resolved.city_alias.clone();
@@ -533,6 +562,9 @@ struct Draft {
     city_code: String,
     operator: String,
     line_id: i64,
+    /// Resolved per-line egress overrides (empty = global `[network]` fallback).
+    multicast_interface: String,
+    fcc_interface: String,
     /// Generic auth primitive selected by the resolved portal profile.
     auth_kind: String,
     /// Resolved profile config (endpoints/parameters); not persisted here.
@@ -589,6 +621,8 @@ impl Draft {
             city_code: input.city_code.clone().unwrap_or_default().trim().to_ascii_uppercase(),
             operator: input.operator.clone().unwrap_or_default().trim().to_ascii_lowercase(),
             line_id: input.line_id.unwrap_or(0),
+            multicast_interface: String::new(),
+            fcc_interface: String::new(),
             // Left empty until the data-driven profile is resolved; legacy
             // direct callers fall back to the portal_region heuristic in validate().
             auth_kind: String::new(),
@@ -644,6 +678,8 @@ impl Draft {
             city_code: m.city_code.trim().to_ascii_uppercase(),
             operator: m.operator.trim().to_ascii_lowercase(),
             line_id: m.line_id,
+            multicast_interface: String::new(),
+            fcc_interface: String::new(),
             auth_kind: String::new(),
             profile_config: json!({}),
             role: if m.role.eq_ignore_ascii_case("supplement") {
@@ -1870,20 +1906,44 @@ fn render_quality_tag(draft: &Draft, unicast: bool, quality: Quality) -> String 
 /// `igmp://ip:port` → `rtp://ip:port`, and append the operator FCC server when
 /// the interface configures one (the engine keeps that query parameter when it
 /// rewrites `rtp://` to `/rtp/…`, which is what enables FCC fast start).
-fn normalize_source_url(raw: &str, fcc_server: &str) -> String {
+fn normalize_source_url(
+    raw: &str,
+    fcc_server: &str,
+    multicast_iface: &str,
+    fcc_iface: &str,
+) -> String {
     let mut url = raw.trim().to_string();
     if url.to_ascii_lowercase().starts_with("igmp://") {
         url = format!("rtp://{}", &url[7..]);
     }
-    if fcc_server.trim().is_empty() || !url.starts_with("rtp://") || url.contains("fcc=") {
+    if !url.to_ascii_lowercase().starts_with("rtp://") {
         return url;
     }
-    if url.contains('?') {
-        url.push('&');
-    } else {
-        url.push('?');
+    // Per-line multicast interface: keep it in the URL prefix so the front
+    // server (and playback catalog) can join on the line's own NIC. Existing
+    // explicit prefixes win.
+    let rest = &url[6..];
+    if !rest.contains('@') && !multicast_iface.trim().is_empty() {
+        url = format!("rtp://{}@{}", multicast_iface.trim(), rest);
     }
-    url.push_str(&format!("fcc={}", fcc_server.trim()));
+    if !fcc_server.trim().is_empty() && !url.contains("fcc=") {
+        if url.contains('?') {
+            url.push('&');
+        } else {
+            url.push('?');
+        }
+        url.push_str(&format!("fcc={}", fcc_server.trim()));
+    }
+    // Per-line FCC interface (may differ from the multicast NIC). The front
+    // server reads `fcc_iface` and uses it for the FCC session.
+    if !fcc_iface.trim().is_empty() && !url.contains("fcc_iface=") {
+        if url.contains('?') {
+            url.push('&');
+        } else {
+            url.push('?');
+        }
+        url.push_str(&format!("fcc_iface={}", fcc_iface.trim()));
+    }
     url
 }
 
@@ -2804,7 +2864,14 @@ fn build_playlist(
             .split('|')
             .map(|u| u.trim())
             .filter(|u| !u.is_empty())
-            .map(|u| normalize_source_url(u, &fcc))
+            .map(|u| {
+                normalize_source_url(
+                    u,
+                    &fcc,
+                    &draft.multicast_interface,
+                    &draft.fcc_interface,
+                )
+            })
             .collect();
         if sources.is_empty() {
             continue;
@@ -4459,6 +4526,8 @@ mod tests {
             city_code: String::new(),
             operator: String::new(),
             line_id: 0,
+            multicast_interface: String::new(),
+            fcc_interface: String::new(),
             auth_kind: "eds_oauth_des3".into(),
             profile_config: json!({}),
             role: "official".into(),
@@ -5978,6 +6047,23 @@ rtp://239.1.1.2:9000\n";
         );
         d.operator = String::new();
         assert_eq!(render_quality_tag(&d, true, Quality::Sd), "单播-SD");
+    }
+
+    #[test]
+    fn multicast_source_url_carries_line_interfaces() {
+        let u = normalize_source_url(
+            "rtp://239.1.1.1:5146",
+            "10.0.0.1:8027",
+            "ppp-mobile",
+            "ppp-fcc",
+        );
+        assert_eq!(
+            u,
+            "rtp://ppp-mobile@239.1.1.1:5146?fcc=10.0.0.1:8027&fcc_iface=ppp-fcc"
+        );
+        // An existing explicit prefix is not duplicated.
+        let u2 = normalize_source_url("rtp://eth9@239.1.1.1:5146", "", "ppp-mobile", "");
+        assert_eq!(u2, "rtp://eth9@239.1.1.1:5146");
     }
 
 }

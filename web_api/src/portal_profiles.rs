@@ -70,6 +70,8 @@ pub struct PortalRegion {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct LineBinding {
     pub id: i64,
+    pub line_key: String,
+    pub name: String,
     pub province_code: String,
     pub city_code: String,
     pub operator: String,
@@ -82,6 +84,7 @@ pub struct LineBinding {
     pub fcc_interface: String,
     pub priority: i64,
     pub enabled: bool,
+    pub fallback_policy: String,
     pub notes: String,
     pub created_at_ms: i64,
     pub updated_at_ms: i64,
@@ -197,6 +200,8 @@ fn row_to_line(row: &sqlx::sqlite::SqliteRow) -> Result<LineBinding, String> {
     use sqlx::Row;
     Ok(LineBinding {
         id: row.try_get("id").map_err(|e| e.to_string())?,
+        line_key: row.try_get("line_key").unwrap_or_default(),
+        name: row.try_get("name").unwrap_or_default(),
         province_code: row.try_get("province_code").map_err(|e| e.to_string())?,
         city_code: row.try_get("city_code").map_err(|e| e.to_string())?,
         operator: row.try_get("operator").map_err(|e| e.to_string())?,
@@ -209,6 +214,9 @@ fn row_to_line(row: &sqlx::sqlite::SqliteRow) -> Result<LineBinding, String> {
         fcc_interface: row.try_get("fcc_interface").map_err(|e| e.to_string())?,
         priority: row.try_get("priority").map_err(|e| e.to_string())?,
         enabled: row.try_get::<i64, _>("enabled").map_err(|e| e.to_string())? != 0,
+        fallback_policy: row
+            .try_get::<String, _>("fallback_policy")
+            .unwrap_or_else(|_| "global".to_string()),
         notes: row.try_get("notes").map_err(|e| e.to_string())?,
         created_at_ms: row.try_get("created_at_ms").map_err(|e| e.to_string())?,
         updated_at_ms: row.try_get("updated_at_ms").map_err(|e| e.to_string())?,
@@ -294,6 +302,8 @@ pub async fn resolve_line_for_location(
 #[derive(Debug, Default, Deserialize)]
 #[serde(default)]
 pub struct LineInput {
+    pub line_key: Option<String>,
+    pub name: Option<String>,
     pub province_code: Option<String>,
     pub city_code: Option<String>,
     pub operator: Option<String>,
@@ -306,6 +316,7 @@ pub struct LineInput {
     pub fcc_interface: Option<String>,
     pub priority: Option<i64>,
     pub enabled: Option<bool>,
+    pub fallback_policy: Option<String>,
     pub notes: Option<String>,
 }
 
@@ -369,6 +380,43 @@ pub async fn upsert_line(db: &SqlitePool, input: LineInput, forced_id: Option<i6
     if !OPERATORS.contains(&operator.as_str()) {
         return Err(format!("不支持的运营商类型：{operator}"));
     }
+    let line_key = input
+        .line_key
+        .as_deref()
+        .or_else(|| existing.as_ref().map(|l| l.line_key.as_str()))
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase();
+    let line_key = if line_key.is_empty() {
+        let city_part = if city_code.is_empty() {
+            "prov".to_string()
+        } else {
+            city_code.to_ascii_lowercase()
+        };
+        format!(
+            "{}-{}-{}-{}",
+            province_code.to_ascii_lowercase(),
+            city_part,
+            operator,
+            level
+        )
+    } else {
+        line_key
+    };
+    if line_key.len() > 64
+        || !line_key
+            .chars()
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_' || c == '-')
+    {
+        return Err("line_key 只能包含小写字母、数字、_ 或 -（最长 64）".into());
+    }
+    let name = input
+        .name
+        .as_deref()
+        .or_else(|| existing.as_ref().map(|l| l.name.as_str()))
+        .unwrap_or("")
+        .trim()
+        .to_string();
     let profile_id = input
         .profile_id
         .as_deref()
@@ -397,6 +445,32 @@ pub async fn upsert_line(db: &SqlitePool, input: LineInput, forced_id: Option<i6
     {
         return Err("至少填写主网卡或一个分角色网卡".into());
     }
+    let fallback_policy = input
+        .fallback_policy
+        .as_deref()
+        .or_else(|| existing.as_ref().map(|l| l.fallback_policy.as_str()))
+        .unwrap_or("global")
+        .trim()
+        .to_ascii_lowercase();
+    if !matches!(fallback_policy.as_str(), "global" | "strict") {
+        return Err("fallback_policy 必须是 global 或 strict".into());
+    }
+    if fallback_policy == "strict" {
+        // Strict multi-line mode: each role must resolve to an explicit port
+        // (per-role override or the primary `interface`), never the global one.
+        let has = |role: &str| !role.trim().is_empty();
+        let base = interface.trim();
+        for (label, role) in [
+            ("抓取", portal_interface.as_str()),
+            ("组播", multicast_interface.as_str()),
+            ("单播", unicast_interface.as_str()),
+            ("FCC", fcc_interface.as_str()),
+        ] {
+            if !has(role) && !has(base) {
+                return Err(format!("strict 模式要求线路配置 {label} 网卡或主网卡"));
+            }
+        }
+    }
     let priority = input
         .priority
         .or_else(|| existing.as_ref().map(|l| l.priority))
@@ -411,11 +485,9 @@ pub async fn upsert_line(db: &SqlitePool, input: LineInput, forced_id: Option<i6
         .unwrap_or_default();
     let now = now_ms();
     let dup: Option<i64> = sqlx::query_scalar(
-        "SELECT id FROM line_bindings WHERE province_code = ? AND city_code = ? AND operator = ? AND level = ? AND id != ?",
+        "SELECT id FROM line_bindings WHERE line_key = ? AND level = ? AND id != ?",
     )
-    .bind(&province_code)
-    .bind(&city_code)
-    .bind(&operator)
+    .bind(&line_key)
     .bind(&level)
     .bind(forced_id.unwrap_or(0))
     .fetch_optional(db)
@@ -426,10 +498,12 @@ pub async fn upsert_line(db: &SqlitePool, input: LineInput, forced_id: Option<i6
     }
     let id = if let Some(id) = forced_id.filter(|id| *id > 0) {
         sqlx::query(
-            "UPDATE line_bindings SET province_code=?, city_code=?, operator=?, level=?, profile_id=?,
+            "UPDATE line_bindings SET line_key=?, name=?, province_code=?, city_code=?, operator=?, level=?, profile_id=?,
                interface=?, portal_interface=?, multicast_interface=?, unicast_interface=?, fcc_interface=?,
-               priority=?, enabled=?, notes=?, updated_at_ms=? WHERE id=?",
+               priority=?, enabled=?, fallback_policy=?, notes=?, updated_at_ms=? WHERE id=?",
         )
+        .bind(&line_key)
+        .bind(&name)
         .bind(&province_code)
         .bind(&city_code)
         .bind(&operator)
@@ -442,6 +516,7 @@ pub async fn upsert_line(db: &SqlitePool, input: LineInput, forced_id: Option<i6
         .bind(&fcc_interface)
         .bind(priority)
         .bind(if enabled { 1 } else { 0 })
+        .bind(&fallback_policy)
         .bind(&notes)
         .bind(now)
         .bind(id)
@@ -452,10 +527,12 @@ pub async fn upsert_line(db: &SqlitePool, input: LineInput, forced_id: Option<i6
     } else {
         sqlx::query(
             "INSERT INTO line_bindings
-             (province_code, city_code, operator, level, profile_id, interface, portal_interface,
-              multicast_interface, unicast_interface, fcc_interface, priority, enabled, notes, created_at_ms, updated_at_ms)
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+             (line_key, name, province_code, city_code, operator, level, profile_id, interface, portal_interface,
+              multicast_interface, unicast_interface, fcc_interface, priority, enabled, fallback_policy, notes, created_at_ms, updated_at_ms)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
         )
+        .bind(&line_key)
+        .bind(&name)
         .bind(&province_code)
         .bind(&city_code)
         .bind(&operator)
@@ -468,6 +545,7 @@ pub async fn upsert_line(db: &SqlitePool, input: LineInput, forced_id: Option<i6
         .bind(&fcc_interface)
         .bind(priority)
         .bind(if enabled { 1 } else { 0 })
+        .bind(&fallback_policy)
         .bind(&notes)
         .bind(now)
         .bind(now)
@@ -715,6 +793,34 @@ pub async fn seed_builtins(db: &SqlitePool) -> Result<(), String> {
     for (i, (code, alias, supported)) in hn_cities.iter().enumerate() {
         seed_region(db, "HN", "湖南", code, alias, hn_names[i], "telecom", "hn", *supported, now)
             .await?;
+    }
+    // The three-line home setup also needs rows for the other operators. They
+    // start unsupported until a real line is tested and its profile is added;
+    // the console can flip them to supported without rebuilding.
+    for (province, pname, code, alias, cname, profile) in [
+        ("GD", "广东", "441900", "DG", "东莞", "gd"),
+        ("GD", "广东", "440100", "GZ", "广州", "gd"),
+        ("HN", "湖南", "430700", "CD", "常德", "hn"),
+    ] {
+        for op in ["mobile", "unicast"] {
+            sqlx::query(
+                "INSERT OR IGNORE INTO portal_regions
+                 (province_code, province_name, city_code, city_alias, city_name, operator, profile_id, supported, notes, updated_at_ms)
+                 VALUES (?, ?, ?, ?, ?, ?, ?, 0, ?, ?)",
+            )
+            .bind(province)
+            .bind(pname)
+            .bind(code)
+            .bind(alias)
+            .bind(cname)
+            .bind(op)
+            .bind(profile)
+            .bind("该运营商暂不支持：请先参考现有城市模板自测线路，并将结果反馈到 GitHub Issue #4，验证后再在控制台升级支持。")
+            .bind(now)
+            .execute(db)
+            .await
+            .map_err(|e| e.to_string())?;
+        }
     }
     Ok(())
 }
@@ -1651,6 +1757,45 @@ mod tests {
         )
         .await;
         assert!(bad.is_err());
+    }
+
+    #[tokio::test]
+    async fn strict_line_requires_explicit_role_ports() {
+        let db = pool().await;
+        let err = upsert_line(
+            &db,
+            LineInput {
+                line_key: Some("strict-test".into()),
+                province_code: Some("GD".into()),
+                city_code: Some("441900".into()),
+                operator: Some("mobile".into()),
+                level: Some("city".into()),
+                fallback_policy: Some("strict".into()),
+                ..Default::default()
+            },
+            None,
+        )
+        .await;
+        assert!(err.is_err());
+        let ok = upsert_line(
+            &db,
+            LineInput {
+                line_key: Some("strict-test".into()),
+                name: Some("移动线路".into()),
+                province_code: Some("GD".into()),
+                city_code: Some("441900".into()),
+                operator: Some("mobile".into()),
+                level: Some("city".into()),
+                interface: Some("ppp-mobile".into()),
+                fallback_policy: Some("strict".into()),
+                ..Default::default()
+            },
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(ok.line_key, "strict-test");
+        assert_eq!(ok.fallback_policy, "strict");
     }
 
 }

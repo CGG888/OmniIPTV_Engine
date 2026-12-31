@@ -6420,7 +6420,28 @@ reqwest 默认读取 `HTTP_PROXY`/`HTTPS_PROXY`/`ALL_PROXY`/`NO_PROXY`，路由�
 - 2026-12-31 13:41：步骤3完成——导出新增 operator/profile/province/city/include_untagged 过滤（保留 region 兼容，按源元数据或 owner 接口解析）；质量标签支持 {operator} 占位符并折叠空段；补导出过滤与标签单测。
 - 2026-12-31 13:44：步骤4完成——新增 line_bindings 表与 CRUD API；接口增加 line_id，解析档案时按省市+运营商匹配线路并把抓取口写入 bind_interface；HTTP/RTSP 代理按源 owner 解析线路单播口；多运营商页新增线路绑定管理。
 - 2026-12-31 13:50：步骤6完成——amd64 包（14,592,392 B）部署 192.168.88.254:8091（备份 pre-multi-20261231-134245 / pre-multi2-20261231-134730）；实机验证：/api/health ok、3 个已支持城市、未支持深圳返回 Issue 引导、线路 CRUD、档案版本回滚、/iptv.m3u 581 条、?operator=telecom 581 条、?province=GD 581 条、/play/CCTV1 输出 TS、控制台含多运营商支持。
-- 2026-12-31 13:52：步骤7完成——更新设计文档落地进展、文档更新日志、任务台账与工作区记忆；提交并推送 github/main。
+- 2026-12-31 13:52：步骤7完成——更新设计文档落地进展、文档更新日志、任务台账与工作区记忆；提交并推送 github/main（commit `9f299d5`）。
 - 2026-12-31 13:46：步骤5完成——新增 portal_profile_revisions 历史表、版本列表与回滚接口；档案配置按 auth_kind 校验；全量 WSL 测试通过（481 passed / 0 failed）。
 - 2026-12-31 13:35：步骤1完成——auth_kind 改为解析填充、校验期保留旧 hn 兼容；档案 config 按 auth_kind 校验；内置种子带 customized 防覆盖；地区省名/别名唯一/档案省份校验；epg 回看窗口 clamp 防 panic。门户相关测试 23 passed。
+
+# 多线路（电信/移动/联通）独立接口补齐（2026-12-31）
+
+## 背景
+按用户澄清：3 条线路各自需要独立的组播/单播/FCC 网卡与独立鉴权/抓取数据源；补齐线路标识、strict 回退、组播/FCC 按线路解析、鉴权表单线路选择。
+
+## 任务清单
+- [x] 1. [core/api] 线路模型增加 line_key/name/fallback_policy，strict 校验；线路档案一致性校验；移动/联通地区目录行（暂不支持提示）
+- [x] 2. [playback] 组播/FCC 按线路解析：源 URL 写入 `iface@`/`fcc_iface`，导出保留前缀，前置服务器按请求网卡解析，播放目录路由携带网卡
+- [x] 3. [ui] 鉴权表单增加线路绑定选择；线路编辑增加标识/名称/回退策略；表格展示
+- [x] 4. [test] 新增 strict 线路与组播 URL 单测；全量 WSL 测试通过
+- [x] 5. [device] 构建并部署 192.168.88.254:8091 实机验证（线路 strict、移动/联通暂不支持提示、旧接口迁移）
+- [x] 6. [docs] 更新设计文档、更新日志、任务台账并提交推送
+
+## Review
+- 2026-12-31 14:05：步骤1完成——line_bindings 增加 line_key/name/fallback_policy 与迁移；strict 模式要求各角色网卡或主口；线路 profile 与解析档案不一致报错；GD/HN 的东莞/广州/常德补充移动/联通暂不支持目录行。
+- 2026-12-31 14:10：步骤2完成——normalize_source_url 写入 `rtp://iface@` 与 `fcc_iface=`；engine_url 保留前缀；front splice_server 解析 `/rtp/<iface>@` 与 `fcc_iface`；/play 路由携带 iface/fcc_iface；axum 组播入口使用线路 iface。
+- 2026-12-31 14:12：步骤3完成——鉴权表单增加线路绑定下拉并按线路回填地区；线路编辑增加 line_key/name/fallback_policy；控制台脚本语法检查通过。
+- 2026-12-31 14:15：步骤4完成——新增 multicast_source_url_carries_line_interfaces、strict_line_requires_explicit_role_ports 单测；全量测试 483 passed。
+- 2026-12-31 14:12：步骤5完成——amd64 包（14,616,968 B）部署 192.168.88.254:8091（备份 pre-multi3-20261231-140645）；实机验证 health ok、3 个已支持城市、43 条目录记录、移动暂不支持提示、strict 缺网卡/正常/重复拦截、m3u 581 条、/play/CCTV1 输出 TS。
+- 2026-12-31 14:15：步骤6完成——更新设计文档/更新日志/任务台账/工作区记忆并推送。
 
