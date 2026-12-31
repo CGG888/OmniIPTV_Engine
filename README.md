@@ -123,31 +123,6 @@ systemctl daemon-reload && systemctl enable --now omniiptv-engine
 
 源码构建依赖 Linux（`splice()`、IGMP）与 `rust-toolchain.toml` 固定的 Rust 版本：`cargo build --release`，再把 `config.toml.example` 复制为 `config.toml` 并改网卡。
 
-## 📺 播放器接入
-
-| 接法 | 地址 | 说明 |
-|------|------|------|
-| **M3U 订阅（推荐）** | `http://<主机>:8080/iptv.m3u` | 多源、质量标签、回看标签齐全；`/iptv.m3u8` 同义 |
-| JSON 列表 | `/iptv.json` | TVBox / 影视壳风格 |
-| TXT 列表 | `/iptv.txt` | 纯文本 `频道名,URL`，默认 `分组,#genre#`；不支持回看/台标/EPG |
-| EPG | `/epg.xml`（或 `/epg.xml.gz`） | XMLTV；M3U 头里已写 `x-tvg-url` |
-
-导出地址保留 `legacy` 与 `play` 两种风格：`?style=legacy|play` 可强制指定；不带时跟随 `[playback] export_style`（默认 `legacy`=引擎代理的运营商原始地址/参数：组播 `/rtp/`、HTTP 单播 `/http/`、RTSP 单播 `/rtsp/`）；`play`=`/play/<频道key>[/<源key>]` 短地址（隐藏运营商地址/账号参数，需 `symbolic_enabled=true`，用 `?style=play` 或显式 `export_style="play"` 启用；显式 play 下匿名访问 `?style=legacy` 返回 403，需管理员 token）。控制台「对外接口」提供 6 个入口（M3U/JSON/TXT × 默认/Key 模式）并各有独立开关。
-
-M3U / JSON / TXT 支持 `?style=legacy|play`、`?region=<地区码>`（旧账号服务地区筛选）、`?operator=` / `?line=` / `?profile=` / `?province=` / `?city=` / `?include_untagged=1` 与 `?base=`；M3U 另有 `?simple=1` 简版、`?name=indexed`，TXT 支持 `?group=0` 关闭分组头。回看需要播放器支持 `catchup` / `catchup-source` 模板（SrcBox、Televizo 等），细节见 [使用参考](tasks/docs/使用参考.md)。
-
-## ⚙️ 配置要点
-
-- 配置 `config.toml`（打包版 `/etc/omniiptv/config.toml`），数据目录 `/var/lib/omniiptv`（勿放 NAND），日志 `/var/log/omniiptv`。
-- 多网卡网关必须设 `unicast_interface`（指向 IPTV 专网口），组播走 `multicast_interface`。
-- 改 `config.toml` 后需**重启进程**；控制台「设置」页里的网络热参数与端口可即时生效（保存后按提示重启）。
-- 管理鉴权在 `[server] admin_token_mode`（`off` / `write` / `all`），默认 `write` 且未配置 token 时受保护请求 fail-closed；建议在控制台「设置 → 服务器 / 网络参数」生成高强度 `admin_token` 并按需设为 `all`。
-- 地方补全源必须绑定运营商线路（清单从外部公网拉取，播放按线路走专网网卡；抓取源落库 `operator/line_id/line_key`，仅补全对应运营商+线路的频道）；运营商官方源在控制台「IPTV 接口」添加：选择省份 / 城市 / 运营商三级联动自动匹配门户档案，按档案鉴权类型填写账号 / 密码 / 机顶盒 MAC / STBID / Authenticator 等；广东电信默认 EDS 为 `eds.iptv.gd.cn:8082`，**广州填服务地区 `GZ`、东莞填 `DG`**；湖南电信选 `hn`（专网免账号，`bind_interface` 指向 IPTV 口）；当前内置 17 个门户档案、8 种认证类型，214 个地区条目默认开放匹配，其他地区可在控制台「运营商数据」查看支持状态、编辑地区条目打开支持开关或配置档案，详见[地区支持说明](tasks/docs/地区支持说明.md)。
-- 可选 `[playback]`（默认 `symbolic_enabled = true`、`export_style = "legacy"`、`include_https = false`）：默认导出引擎代理的原始地址（HTTP/RTSP 单播分别走 `/http/`、`/rtsp/`）；`play` 模式提供 `/play/<频道key>[/<源key>]` 符号播放地址并隐藏运营商地址/账号参数，用 `?style=play` 或显式 `export_style = "play"` 启用。控制台「对外接口」可按入口独立开关 6 种导出。
-- 公开媒体数据面资源约束：`[network] stream_idle_timeout_secs`（默认 30 秒，0 关闭）、`stream_slow_min_kbps`（默认 32 kbit/s，0 关闭）、`stream_slow_grace_secs`（默认 15 秒）；只按无进展/滑动窗口平均吞吐断开慢或死客户端，合法直播长连接不会因总时长被误杀。
-
-回看 / 时移、常见问题、接口一览、架构与鉴权细节见 [使用参考](tasks/docs/使用参考.md)。
-
 ## 📖 文档
 
 | 文档 | 内容 |
