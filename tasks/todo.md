@@ -6634,3 +6634,15 @@ reqwest 默认读取 `HTTP_PROXY`/`HTTPS_PROXY`/`ALL_PROXY`/`NO_PROXY`，路由�
 - 2026-12-31 15:36：步骤1-2完成——portal_regions 增加 customized 列与迁移；seed upsert 仅更新未定制；数据包更新 builtin 不再标 customized；快照含 catalog/revision；API 并发锁 409；portal_data_meta 写入并在 /api/portal/profiles 返回；停用被启用线路引用的档案返回错误。
 - 2026-12-31 15:38：步骤3-5完成——前端新增 portalDataMeta/Export/Import/Feedback；全量 488 passed；amd64 包部署 192.168.88.254:8091（备份 pre-update-opt-20261231-153656），实机验证 data_meta 与按钮标记正常、legacy-3 保留。
 
+# 门户档案卡片接口路径溢出修复（2026-12-31）
+
+## 任务清单
+- [x] 1. [ui] 接口路径改为逐条路径块展示，长路径强制换行
+- [x] 2. [css] 门户卡片 overflow hidden、kv 行改 flex 自适应换行、路径块 word-break 换行、响应式适配
+- [x] 3. [test] 全量测试、构建部署实机验证
+- [x] 4. [docs] 更新记录并提交推送
+
+## Review
+- 2026-12-31 15:41：步骤1-2完成——renderOperatorData 使用 op-path-list/op-path-item 渲染接口路径；op-card 加 overflow hidden/max-width；op-kv-row 改 flex 换行，dd/code 强制 anywhere/break-all 换行。
+- 2026-12-31 15:42：步骤3-4完成——全量 488 passed；amd64 包部署 192.168.88.254:8091（备份 pre-card-fix-20261231-154125），CSS/JS 标记正常、health 与 m3u 正常。
+

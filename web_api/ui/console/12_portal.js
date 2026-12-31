@@ -275,6 +275,12 @@
       if (cfg.channels_path) paths.push(cfg.channels_path);
       if (cfg.playbill_path) paths.push(cfg.playbill_path);
       var areaCodes = Array.isArray(cfg.area_codes) ? cfg.area_codes.length : 0;
+      var pathsHtml = paths.length
+        ? '<div class="op-kv-row op-kv-row-paths"><dt>接口路径</dt><dd>' +
+          '<div class="op-path-list">' + paths.map(function (p) {
+            return '<code class="op-path-item">' + esc(p) + '</code>';
+          }).join("") + '</div></dd></div>'
+        : "";
       profileCard.innerHTML =
         '<div class="op-card-head">' +
           '<div><div class="op-card-eyebrow">门户档案</div><h3>' + esc(profile.name) + '</h3></div>' +
@@ -288,7 +294,7 @@
           kvRow("运营商 / 平台", opLabel(profile.operator) + (profile.platform ? " · " + profile.platform : "")) +
           kvRow("鉴权类型", profile.auth_kind, true) +
           kvRow("门户端点", endpoint, true) +
-          kvRow("接口路径", paths.join("  ·  "), true) +
+          pathsHtml +
           (areaCodes ? kvRow("区县/区域码", areaCodes + " 个") : "") +
           kvRow("版本", "r" + profile.revision) +
           kvRow("备注", profile.notes) +
