@@ -6970,3 +6970,17 @@ Issue #4 / #5 与 README、地区支持说明缺少海南/上海适配器与 5 �
 
 ## Review
 - 2027-01-01 04:33：完成。双机部署（湖南 sha a8d3db6c… 备份 pre-iptv-result-20270101-043019；广东 sha 9df8614f… 备份 pre-iptv-result-20270101-043044）；CDP 实测 #iptvResult 位于 overview 与 form 之间、不在 form 内；列表预览 #2 返回“编码 utf-8 · 频道 423 个…”且 display:block；编辑 #2 时结果区仍同一位置显示。
+
+
+# 地区支持信息同步（2027-01-01）
+
+## 背景
+代码已新增 12 个门户档案（合计 17 档案/8 认证/218 地区条目 214 已支持），同步 README、Issue #4/#5 与站点 regions 页面。
+
+## 任务清单
+- [x] 1. [docs]：README 地区支持说明更新为 17 档案/8 认证/14 省级行政区/214 已支持条目
+- [x] 2. [site]：site/regions.html 概览/档案/配置/范围/限制与 index/guide 计数同步，站点测试断言更新并通过（26 passed）
+- [x] 3. [github]：Issue #4/#5 正文更新（17 档案、214 支持条目、4 占位、验证状态与限制）
+
+## Review
+- 2027-01-01 04:48：完成。提交 68fb23d（文档与站点）+ 测试断言修正；Issue #4/#5 已通过 API 更新；站点 npm check/test 26 passed，等待 Pages 部署验证。

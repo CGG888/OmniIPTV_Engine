@@ -313,7 +313,7 @@ test("config reference keeps wiring, EPG windows, reload, and recovery claims ho
 
 test("supported regions page stays in sync with the open region list", () => {
   const regions = readSite("regions.html");
-  for (const phrase of ["5 个内置门户档案", "4 种认证类型", "广东", "湖南", "四川", "海南", "上海", "19 个市县", "21 市州"]) {
+  for (const phrase of ["17 个内置门户档案", "8 种认证类型", "广东", "湖南", "四川", "海南", "上海", "北京", "山东", "河北", "湖北", "江苏", "重庆", "贵州", "江西", "吉林", "19 个市县", "21 地市州", "214 条"]) {
     assert.ok(regions.includes(phrase), `regions page mentions ${phrase}`);
   }
   assert.match(regions, /<a href="\.\/regions\.html" aria-current="page">支持地区<\/a>/);
