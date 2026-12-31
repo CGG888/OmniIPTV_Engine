@@ -382,8 +382,8 @@ fn handle_client(
                             &addr,
                             merged.as_deref(),
                             &seek_params,
-                            miface,
-                            fcc_iface,
+                            route.iface.clone().or(miface),
+                            route.fcc_iface.clone().or(fcc_iface),
                             stream_guard,
                             registry,
                             policy,
@@ -682,6 +682,25 @@ fn strip_quality_tag(value: &str) -> &str {
     }
 }
 
+/// Split the optional per-line multicast NIC prefix off a request path
+/// (`<iface>@<ip>:<port>`). Only interface-name characters are accepted; an
+/// invalid prefix is returned untouched so the address parse rejects it with
+/// 400 instead of silently joining on the wrong NIC.
+fn split_iface_prefix(addr_path: &str) -> (Option<String>, &str) {
+    match addr_path.rsplit_once('@') {
+        Some((iface, tail))
+            if !iface.trim().is_empty()
+                && iface
+                    .trim()
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-' | ':')) =>
+        {
+            (Some(iface.trim().to_string()), tail)
+        }
+        _ => (None, addr_path),
+    }
+}
+
 /// Stream `/rtp/<ip:port>` via the per-channel registry: subscribe (reusing
 /// the channel's single IGMP join when others watch it too), write the HTTP
 /// response, then splice the private pipe ->TCP until the client leaves.
@@ -707,6 +726,11 @@ fn handle_rtp_subscribe(
     // from `/iptv.m3u` (players that do not know the convention send it as-is),
     // so strip it before the port is parsed — otherwise it fails and we 400.
     let addr_path = strip_quality_tag(addr_path);
+    // Optional per-line multicast NIC prefix: `/rtp/<iface>@<ip>:<port>`.
+    // It overrides the global default for this request only.
+    let (explicit_iface, addr_path) = split_iface_prefix(addr_path);
+    let miface = explicit_iface.or(miface);
+    let fcc_iface = parse_query_value(query, "fcc_iface").or(fcc_iface);
     let (ip_str, port_str) = match addr_path.split_once(':') {
         Some((ip, p)) => (ip, p.split_whitespace().next().unwrap_or(p)),
         None => {
@@ -1310,6 +1334,23 @@ fn parse_handover_mode(query: Option<&str>) -> HandoverMode {
 /// Accepts the raw colon and the percent-encoded `%3A` spelling (playlists and
 /// players differ), ignores every other query parameter, and never fails hard:
 /// an unparseable value simply means "no FCC, plain multicast".
+/// Read one percent-tolerant query value (e.g. `fcc_iface=eth1`).
+fn parse_query_value(query: Option<&str>, key: &str) -> Option<String> {
+    let query = query?;
+    for pair in query.split('&') {
+        let Some((k, value)) = pair.split_once('=') else {
+            continue;
+        };
+        if k.trim().eq_ignore_ascii_case(key) {
+            let value = value.trim();
+            if !value.is_empty() {
+                return Some(value.to_string());
+            }
+        }
+    }
+    None
+}
+
 fn parse_fcc(query: Option<&str>) -> Option<SocketAddr> {
     let query = query?;
     for pair in query.split('&') {
@@ -3072,6 +3113,42 @@ mod tests {
         // No tag, and a genuine `$` before a slash, are left untouched.
         assert_eq!(strip_quality_tag("239.77.0.86:5146"), "239.77.0.86:5146");
         assert_eq!(strip_quality_tag("a$b/c"), "a$b/c");
+    }
+
+    /// Per-line multicast NIC prefixes (`/rtp/eth1@239.x.x.x:5146`) and the
+    /// `fcc_iface=` query pair are what line bindings write into source URLs.
+    #[test]
+    fn parses_the_per_line_multicast_nic_prefix_and_fcc_iface() {
+        assert_eq!(
+            split_iface_prefix("eth1@239.77.0.86:5146"),
+            (Some("eth1".to_string()), "239.77.0.86:5146")
+        );
+        assert_eq!(
+            split_iface_prefix("pppoe-IPTV.2@239.77.0.86:5146"),
+            (Some("pppoe-IPTV.2".to_string()), "239.77.0.86:5146")
+        );
+        assert_eq!(
+            split_iface_prefix("239.77.0.86:5146"),
+            (None, "239.77.0.86:5146")
+        );
+        // Invalid interface characters stay in the address so it fails 400.
+        assert_eq!(
+            split_iface_prefix("eth 1@239.77.0.86:5146"),
+            (None, "eth 1@239.77.0.86:5146")
+        );
+        assert_eq!(
+            parse_query_value(Some("fcc=1.2.3.4:8027&fcc_iface=ppp-fcc"), "fcc_iface"),
+            Some("ppp-fcc".to_string())
+        );
+        assert_eq!(
+            parse_query_value(Some("FCC_IFACE=eth2"), "fcc_iface"),
+            Some("eth2".to_string())
+        );
+        assert_eq!(
+            parse_query_value(Some("fcc_iface=&fcc=1.2.3.4:8027"), "fcc_iface"),
+            None
+        );
+        assert_eq!(parse_query_value(None, "fcc_iface"), None);
     }
 
     #[test]

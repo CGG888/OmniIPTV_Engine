@@ -24,6 +24,10 @@ pub struct MulticastRoute {
     /// Operator FCC fast-start server, injected by the engine (source URL
     /// `?fcc=`). Never taken from the client on keyed routes.
     pub fcc: Option<String>,
+    /// Per-line multicast egress NIC (`rtp://iface@…`), None = global default.
+    pub iface: Option<String>,
+    /// Per-line FCC egress NIC (`fcc_iface=`), None = fallback to iface/global.
+    pub fcc_iface: Option<String>,
 }
 
 /// Result of resolving a `/play/...` key at the front server.
@@ -142,6 +146,8 @@ mod tests {
             ip: "239.77.0.86".parse().unwrap(),
             port,
             fcc: fcc.map(str::to_string),
+            iface: None,
+            fcc_iface: None,
         }
     }
 

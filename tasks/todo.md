@@ -6646,3 +6646,20 @@ reqwest 默认读取 `HTTP_PROXY`/`HTTPS_PROXY`/`ALL_PROXY`/`NO_PROXY`，路由�
 - 2026-12-31 15:41：步骤1-2完成——renderOperatorData 使用 op-path-list/op-path-item 渲染接口路径；op-card 加 overflow hidden/max-width；op-kv-row 改 flex 换行，dd/code 强制 anywhere/break-all 换行。
 - 2026-12-31 15:42：步骤3-4完成——全量 488 passed；amd64 包部署 192.168.88.254:8091（备份 pre-card-fix-20261231-154125），CSS/JS 标记正常、health 与 m3u 正常。
 
+
+# 按线路组播/FCC 网卡前端接线收尾（2026-12-31）
+
+## 背景
+`3f23eb3` 提交了按线路组播/FCC 网卡前缀（`rtp://iface@ip:port` / `fcc_iface=`）与播放目录字段，但前端 `splice_server` 的解析与 `MulticastRoute` 字段未随提交入库（留在工作区），导致 HEAD 单独检出无法编译，且 `/play/<key>` 的线路网卡覆盖无单测覆盖。
+
+## 任务清单
+- [x] 1. [core_network] `MulticastRoute` 增加 `iface`/`fcc_iface` 字段，`/play/<key>` 路由优先使用线路网卡覆盖全局网卡
+- [x] 2. [core_network] `/rtp|/udp|/live` 路径解析 `<iface>@<ip>:<port>` 前缀与 `fcc_iface=` 查询参数（非法接口名保持原样交由地址校验返回 400）
+- [x] 3. [test] 新增前缀/查询解析单测；WSL `cargo check --workspace --all-targets` 与 `cargo test --workspace` 490 passed / 0 failed
+- [x] 4. [device] amd64 musl 构建并部署 192.168.88.254:8091，实机验证按线路 iface 路由、FCC 查询与非法前缀 400
+- [x] 5. [docs] 更新记录并提交推送
+
+## Review
+- 2026-12-31 15:55：步骤1-3完成——`split_iface_prefix` 抽取并补单测 `parses_the_per_line_multicast_nic_prefix_and_fcc_iface`；WSL 全量测试 490 passed（61/132/10/286/1）。
+- 2026-12-31 16:00：步骤4完成——amd64 包 `omniiptv-engine-0.1.12-local-8af4ef7-openwrt-amd64.tar.gz`（6,981,328 B，二进制 sha256 `e9843cff…`），部署设备 192.168.88.254:8091（备份 `/root/omni-backups/pre-perline-iface-20261231-155705`，PID 3728→3907）；实机 `/rtp/pppoe-IPTV@239.77.0.86:5146` 200 / 6.5 MB TS、带 `fcc`+`fcc_iface` 200 / 6.5 MB TS、`/play/CCTV1` 200 / 7.9 MB TS、非法接口前缀 `eth%201@` 返回 400；`/api/health` ok、m3u 581 条。
+- 2026-12-31 16:00：步骤5完成——更新更新日志/台账/记忆并提交推送。
