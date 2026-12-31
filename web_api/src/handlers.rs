@@ -4668,6 +4668,49 @@ fn supplement_row_matches(
         .any(|alias| incoming_aliases.contains(&alias))
 }
 
+/// A supplement is scoped to its operator + line: do not merge it into a row
+/// whose existing sources explicitly belong to another operator or line.
+/// Legacy/untagged sources (no operator/line metadata) stay eligible so old
+/// rows keep working; service-region gating is checked separately.
+fn supplement_row_scope_compatible(sources_json: &str, scope: &ImportScope) -> bool {
+    let Ok(sources) = serde_json::from_str::<Vec<Value>>(sources_json) else {
+        return false;
+    };
+    let scope_op = scope.operator.trim().to_ascii_lowercase();
+    let scope_line_id = scope.line_id;
+    let scope_line_key = scope.line_key.trim().to_ascii_lowercase();
+    for source in &sources {
+        let src_op = source
+            .get("operator")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .trim()
+            .to_ascii_lowercase();
+        if !scope_op.is_empty() && !src_op.is_empty() && src_op != scope_op {
+            return false;
+        }
+        if scope_line_id > 0 || !scope_line_key.is_empty() {
+            let src_line_id = source.get("line_id").and_then(Value::as_i64).unwrap_or(0);
+            let src_line_key = source
+                .get("line_key")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .trim()
+                .to_ascii_lowercase();
+            if scope_line_id > 0 && src_line_id > 0 && src_line_id != scope_line_id {
+                return false;
+            }
+            if !scope_line_key.is_empty()
+                && !src_line_key.is_empty()
+                && src_line_key != scope_line_key
+            {
+                return false;
+            }
+        }
+    }
+    true
+}
+
 /// A row already carrying sources for another account service region must not
 /// receive this account's supplement just because a generic local name happens
 /// to match. Compare the effective service region, not the lineup's origin;
@@ -5435,7 +5478,14 @@ pub(crate) async fn run_m3u_import(
             .filter(|(_, name, epg, import_key, sources, _)| {
                 if supplement_import || official_import {
                     let region = scope.map(|s| s.service_region.as_str()).unwrap_or("");
-                    let compatible = supplement_row_region_compatible(sources, region);
+                    let compatible = supplement_row_region_compatible(sources, region)
+                        && if supplement_import {
+                            scope
+                                .map(|s| supplement_row_scope_compatible(sources, s))
+                                .unwrap_or(true)
+                        } else {
+                            true
+                        };
                     if supplement_import {
                         return supplement_row_matches(
                             name,

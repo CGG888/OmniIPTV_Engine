@@ -6704,3 +6704,16 @@ reqwest 默认读取 `HTTP_PROXY`/`HTTPS_PROXY`/`ALL_PROXY`/`NO_PROXY`，路由�
 ## Review
 - 2026-12-31 17:05：步骤1-4完成——`ImportScope`/`source_json` 扩展归属字段；导出 `line` 筛选与统一标签渲染；前端 01_channels/10_interfaces/00_core/status 更新；`operator_mode` 增加明细。
 - 2026-12-31 17:05：步骤5完成——全量 493 passed；amd64 二进制 sha256 `6cceb1c5…` 部署设备（备份 `pre-operator-meta-20261231-165959`）；实测 `$电信-组播-HD`/`$电信-单播-HD`、operator/line 筛选、diag 源归属、`/play/CCTV1` 正常。
+
+# 补全源关联运营商与线路（2026-12-31）
+
+## 任务清单
+- [x] 1. [web_api] 新增 `resolve_supplement_scope`：显式线路校验/继承唯一官方源/冲突报错/回填 operator/line/location/bind_interface；创建、更新、预览、抓取、定时抓取统一调用
+- [x] 2. [web_api] 补全抓取源落库 operator/profile/province/city/line_id/line_key/interface_id；导入合并增加 operator/line 兼容门控；FCC/台标继承要求同 operator + line
+- [x] 3. [ui] 补全表单新增运营商归属、线路绑定、服务地区字段并回填
+- [x] 4. [test/device] 新增补全归属解析与合并门控单测；全量 495 passed；amd64 部署 192.168.88.254:8091 验证接口 #6 解析 telecom/line 4/pppoe-IPTV
+- [x] 5. [docs] 更新记录并提交推送
+
+## Review
+- 2026-12-31 17:15：步骤1-4完成——`resolve_supplement_scope` 接入 create/update/preview/fetch/run_due；补全源落库归属并参与合并/FCC/台标门控；UI 增加补全归属字段；全量 495 passed；amd64 二进制 sha256 `476c9d9a…` 部署设备（备份 `pre-supp-scope-20261231-170959`），接口 #6 `fetch?apply=0` 返回 382 频道且解析 operator=telecom/line_id=4/bind=pppoe-IPTV，FCC 继承来源 official。
+- 2026-12-31 17:15：步骤5完成——文档/台账/记忆已更新并提交推送。

@@ -155,7 +155,7 @@ M3U / JSON / TXT 支持 `?style=legacy|play`、`?region=<地区码>`（旧账号
 - 多网卡网关必须设 `unicast_interface`（指向 IPTV 专网口），组播走 `multicast_interface`。
 - 改 `config.toml` 后需**重启进程**；控制台「设置」页里的网络热参数与端口可即时生效（保存后按提示重启）。
 - 管理鉴权在 `[server] admin_token_mode`（`off` / `write` / `all`），默认 `write` 且未配置 token 时受保护请求 fail-closed；建议在控制台「设置 → 服务器 / 网络参数」生成高强度 `admin_token` 并按需设为 `all`。
-- 运营商官方源在控制台「IPTV 接口」添加：默认走 `eds` 运营商鉴权，只需 IPTV 账号、密码与机顶盒 MAC；广东电信默认 EDS 为 `eds.iptv.gd.cn:8082`，**广州填服务地区 `GZ`、东莞填 `DG`**（来源地区可留空或同值）；湖南电信选 `hn`（专网免账号，`bind_interface` 指向 IPTV 口）；GD / HN / SC 电信匹配范围已开放全省（四川仅匹配开放、HWCTC 适配待接入），其他地区可覆盖 EDS 地址、绑定网卡与运营商 DNS，详见[地区支持说明](tasks/docs/地区支持说明.md)。
+- 地方补全源同样关联运营商与线路（表单可选，留空自动继承同服务地区唯一官方源；抓取源落库 `operator/line_id/line_key`，仅补全对应运营商+线路的频道）；运营商官方源在控制台「IPTV 接口」添加：默认走 `eds` 运营商鉴权，只需 IPTV 账号、密码与机顶盒 MAC；广东电信默认 EDS 为 `eds.iptv.gd.cn:8082`，**广州填服务地区 `GZ`、东莞填 `DG`**（来源地区可留空或同值）；湖南电信选 `hn`（专网免账号，`bind_interface` 指向 IPTV 口）；GD / HN / SC 电信匹配范围已开放全省（四川仅匹配开放、HWCTC 适配待接入），其他地区可覆盖 EDS 地址、绑定网卡与运营商 DNS，详见[地区支持说明](tasks/docs/地区支持说明.md)。
 - 可选 `[playback]`（默认 `symbolic_enabled = true`、`export_style = "play"`、`include_https = false`）：提供 `/play/<频道key>[/<源key>]` 符号播放地址，默认导出短地址（运营商地址/账号参数由引擎注入、不再出现在列表）。旧地址与 `legacy` 原始地址导出始终保留：把 `export_style` 设为 `"legacy"` 即可显式启用匿名 legacy（也可由管理员 token 预览 `?style=legacy`）。控制台「对外接口」可按入口独立开关 6 种导出。
 - 公开媒体数据面资源约束：`[network] stream_idle_timeout_secs`（默认 30 秒，0 关闭）、`stream_slow_min_kbps`（默认 32 kbit/s，0 关闭）、`stream_slow_grace_secs`（默认 15 秒）；只按无进展/滑动窗口平均吞吐断开慢或死客户端，合法直播长连接不会因总时长被误杀。
 

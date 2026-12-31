@@ -51,10 +51,11 @@
         portalRegions = d.regions || [];
         portalLines = d.lines || [];
         portalCatalogReady = true;
-        var lineSel = el("iptvLine");
-        if (lineSel) {
+        ["iptvLine", "iptvSuppLine"].forEach(function (sid) {
+          var lineSel = el(sid);
+          if (!lineSel) return;
           var curLine = lineSel.value || "0";
-          var lineHtml = '<option value="0">自动按省市+运营商匹配</option>';
+          var lineHtml = '<option value="0">' + (sid === "iptvSuppLine" ? "自动按运营商/地区匹配" : "自动按省市+运营商匹配") + '</option>';
           portalLines.forEach(function (l) {
             lineHtml += '<option value="' + l.id + '">' + esc((l.name || l.line_key || ("线路 #" + l.id)) +
               " · " + l.province_code + "/" + (l.city_code || "全省") + " · " + portalOpLabel(l.operator)) + '</option>';
@@ -62,7 +63,7 @@
           lineSel.innerHTML = lineHtml;
           lineSel.value = curLine;
           if (lineSel.value !== curLine) lineSel.value = "0";
-        }
+        });
         var sel = el("iptvPortalRegion");
         if (!sel) return;
         var current = sel.value;
@@ -277,6 +278,9 @@
         enabled: !!el("iptvEnabled").checked,
         replace_sources: true,
         logo_template: blank(el("iptvSuppLogoTpl") ? el("iptvSuppLogoTpl").value : ""),
+        operator: blank(el("iptvSuppOperator") ? el("iptvSuppOperator").value : ""),
+        line_id: Number(blank(el("iptvSuppLine") ? el("iptvSuppLine").value : 0)) || 0,
+        service_region: blank(el("iptvSuppServiceRegion") ? el("iptvSuppServiceRegion").value : ""),
       };
       if (editingId) {
         supplementBody.id = editingId;
@@ -373,7 +377,7 @@
     var hint = el("iptvAddressHint");
     if (hint) {
       hint.textContent = supplement
-        ? "只填写带分组的 M3U 地址；系统按频道名分类，仅补全官方源欠缺的频道与备用线路。"
+        ? "填写带分组的 M3U 地址；补全源按运营商 + 线路归属，仅补全对应官方源欠缺的频道与备用线路（运营商/线路留空时自动继承同地区官方源）。"
         : (needsCreds
           ? "使用运营商提供的 IPTV 账号、密码与机顶盒 MAC，无需查找门户地址。"
           : (regionLabel + " 使用专网官方接口，无需 IPTV 账号；请填写可访问 IPTV 专网的绑定网卡（如 pppoe-IPTV）。未列出的城市暂不支持，请先自测并反馈到 Issue #4。"));
@@ -386,7 +390,7 @@
     var lede = el("iptvFormLede");
     if (lede) {
       lede.textContent = supplement
-        ? "地方补全源只需要一个 M3U 地址，用于补全地方台与备用线路；也可以启用定时抓取。"
+        ? "地方补全源需要 M3U 地址并关联运营商与线路，用于补全对应官方源欠缺的地方台与备用线路；运营商/线路可留空自动继承。"
         : (needsCreds
           ? "填写运营商提供的 IPTV 账号、密码与机顶盒 MAC。"
           : (regionLabel + " 走专网官方频道 / EPG / 台标接口，无需账号；绑定网卡需可访问 IPTV 专网。"));
@@ -460,6 +464,9 @@
     if (el("iptvLine")) el("iptvLine").value = String(it.line_id || 0);
     el("iptvRegion").value = it.region || "";
     if (el("iptvServiceRegion")) el("iptvServiceRegion").value = it.service_region || "";
+    if (el("iptvSuppOperator")) el("iptvSuppOperator").value = it.operator || "";
+    if (el("iptvSuppLine")) el("iptvSuppLine").value = String(it.line_id || 0);
+    if (el("iptvSuppServiceRegion")) el("iptvSuppServiceRegion").value = it.service_region || "";
     el("iptvRole").value = it.role === "supplement" ? "supplement" : "official";
     el("iptvTvgField").value = it.tvg_id_field || "auto";
     el("iptvGroupRule").value = it.group_rule || "auto";

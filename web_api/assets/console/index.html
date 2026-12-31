@@ -907,6 +907,34 @@
             <input type="text" id="iptvUrl" spellcheck="false" placeholder="http(s)://… 带分组的 M3U 地址">
           </div>
 
+          <!-- Supplement operator / line association: the supplement fills only
+               the channels and backup lines of its operator+line. Left on auto,
+               it inherits the unambiguous official interface of the same service
+               region; conflicting candidates require an explicit choice. -->
+          <div class="iptv-grid iptv-grid-2" data-iptv-supplement-only style="display:none">
+            <div class="iptv-field">
+              <label class="iptv-label" for="iptvSuppOperator">运营商归属 <span class="iptv-optional">补全源按运营商 + 线路匹配</span></label>
+              <select id="iptvSuppOperator" title="补全源所属运营商；留空自动继承同服务地区的官方源">
+                <option value="">自动（继承官方源）</option>
+                <option value="telecom">电信</option>
+                <option value="mobile">移动</option>
+                <option value="unicast">联通</option>
+                <option value="cable">广电</option>
+                <option value="other">其他</option>
+              </select>
+            </div>
+            <div class="iptv-field">
+              <label class="iptv-label" for="iptvSuppLine">线路绑定 <span class="iptv-optional">可选</span></label>
+              <select id="iptvSuppLine" title="补全源关联的线路绑定；留空自动按运营商/地区匹配">
+                <option value="0">自动匹配</option>
+              </select>
+            </div>
+            <div class="iptv-field">
+              <label class="iptv-label" for="iptvSuppServiceRegion">服务地区 <span class="iptv-optional">可选</span></label>
+              <input type="text" id="iptvSuppServiceRegion" spellcheck="false" placeholder="如 DG；留空继承官方源" title="补全源账号级导出归属；留空自动继承同服务地区的官方源">
+            </div>
+          </div>
+
           <!-- Supplement-only artwork override. Left empty, the capture keeps the
                playlist's own tvg-logo and falls back to the official account's
                template of the same service region. -->

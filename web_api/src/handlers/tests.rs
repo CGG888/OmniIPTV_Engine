@@ -776,6 +776,36 @@ mod import_scope_tests {
     }
 
     #[test]
+    fn supplement_scope_gate_requires_same_operator_and_line() {
+        let json = |items: Vec<Value>| serde_json::to_string(&items).unwrap();
+        let scope = ImportScope {
+            role: "supplement".into(),
+            owner: "interface:9".into(),
+            region: "DG".into(),
+            service_region: "DG".into(),
+            operator: "telecom".into(),
+            line_id: 11,
+            line_key: "GD-441900-telecom-city".into(),
+            ..Default::default()
+        };
+        assert!(supplement_row_scope_compatible(
+            &json(vec![json!({"operator":"telecom","line_id":11,"line_key":"GD-441900-telecom-city"})]),
+            &scope
+        ));
+        // Legacy untagged sources stay eligible for compatibility.
+        assert!(supplement_row_scope_compatible(&json(vec![json!({})]), &scope));
+        assert!(!supplement_row_scope_compatible(
+            &json(vec![json!({"operator":"mobile","line_id":11})]),
+            &scope
+        ));
+        assert!(!supplement_row_scope_compatible(
+            &json(vec![json!({"operator":"telecom","line_id":12})]),
+            &scope
+        ));
+        assert!(!supplement_row_scope_compatible("not-json", &scope));
+    }
+
+    #[test]
     fn only_the_owning_snapshot_may_refresh_a_source() {
         let official = ImportScope::normalized("Official", "Interface:One", "sz");
         let source = |domain: &str, role: &str, owner: &str| json!({"id": 1, "url": "rtp://239.253.43.71:5146", "domain": domain, "role": role, "owner": owner});

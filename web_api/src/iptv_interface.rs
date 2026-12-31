@@ -3437,6 +3437,14 @@ fn supplement_fcc(draft: &Draft, items: &[IptvInterface]) -> (Option<String>, &'
         if official.effective_service_region() != region {
             continue;
         }
+        if !draft.operator.trim().is_empty()
+            && !official.operator.eq_ignore_ascii_case(draft.operator.trim())
+        {
+            continue;
+        }
+        if draft.line_id > 0 && official.line_id != draft.line_id {
+            continue;
+        }
         let Ok(fcc) = normalize_fcc_label(&official.fcc_server) else {
             continue;
         };
@@ -3481,6 +3489,14 @@ fn supplement_logo_templates(draft: &Draft, items: &[IptvInterface]) -> (String,
         if official.effective_service_region() != region {
             continue;
         }
+        if !draft.operator.trim().is_empty()
+            && !official.operator.eq_ignore_ascii_case(draft.operator.trim())
+        {
+            continue;
+        }
+        if draft.line_id > 0 && official.line_id != draft.line_id {
+            continue;
+        }
         let template = official.logo_template.trim();
         if template.is_empty() {
             continue;
@@ -3494,21 +3510,246 @@ fn supplement_logo_templates(draft: &Draft, items: &[IptvInterface]) -> (String,
     (String::new(), inherited.unwrap_or_default())
 }
 
-/// URL-only supplements created before or after the role split inherit the
-/// sole official account's service region. Preview follows the same rule as
-/// create so an unsaved address preview also resolves its inherited FCC.
-async fn inherit_url_only_supplement_region(
+/// Resolve a supplementary interface's operator / line / location association.
+///
+/// A supplement is always scoped to one operator line (the same operator and
+/// line whose official channels it fills). Resolution order:
+/// 1. explicit `line_id` → fill operator/province/city/profile from the line;
+/// 2. otherwise inherit from the enabled official interface(s) in the same
+///    effective service region (filtered by explicit operator/line); a single
+///    unambiguous operator/line wins, conflicting candidates require an
+///    explicit choice instead of guessing;
+/// 3. fall back to `resolve_line_for_location` for the resolved operator/city.
+///
+/// URL-only legacy supplements created before this association existed keep
+/// working: when no official account is configured yet they remain global
+/// (untagged), matching the previous inheritance behaviour.
+async fn resolve_supplement_scope(
     db: &sqlx::SqlitePool,
     draft: &mut Draft,
 ) -> Result<(), String> {
-    if draft.role == "supplement"
-        && draft.region.trim().is_empty()
-        && draft.service_region.trim().is_empty()
-    {
-        let items = list_interfaces(db).await?;
+    if draft.role != "supplement" {
+        return Ok(());
+    }
+    let line_row = |line_id: i64| async move {
+        sqlx::query_as::<_, (String, String, String, String, i64, String)>(
+            "SELECT COALESCE(line_key,''), COALESCE(operator,''), COALESCE(province_code,''),
+                    COALESCE(city_code,''), COALESCE(enabled,1), COALESCE(profile_id,'')
+               FROM line_bindings WHERE id = ?",
+        )
+        .bind(line_id)
+        .fetch_optional(db)
+        .await
+        .map_err(|e| e.to_string())
+    };
+    if draft.line_id > 0 {
+        let Some((line_key, lop, prov, city, enabled, profile)) = line_row(draft.line_id).await?
+        else {
+            return Err(format!("线路绑定 #{} 不存在", draft.line_id));
+        };
+        if enabled == 0 {
+            return Err(format!("线路绑定 #{} 已停用", draft.line_id));
+        }
+        let explicit_op = draft.operator.trim().to_ascii_lowercase();
+        if !explicit_op.is_empty()
+            && !lop.trim().is_empty()
+            && !lop.eq_ignore_ascii_case(&explicit_op)
+        {
+            return Err(format!(
+                "补全源运营商 `{}` 与线路 `{}` 的运营商 `{}` 不一致",
+                draft.operator, line_key, lop
+            ));
+        }
+        if draft.operator.trim().is_empty() {
+            draft.operator = lop.trim().to_ascii_lowercase();
+        }
+        if draft.province_code.trim().is_empty() {
+            draft.province_code = prov.trim().to_ascii_uppercase();
+        }
+        if draft.city_code.trim().is_empty() {
+            draft.city_code = city.trim().to_ascii_uppercase();
+        }
+        if !profile.trim().is_empty()
+            && (draft.portal_region.trim().is_empty() || draft.portal_region == "gd")
+        {
+            draft.portal_region = profile.trim().to_ascii_lowercase();
+        }
+        if draft.bind_interface.trim().is_empty() {
+            // Fill the capture egress from the line's portal/primary NIC.
+            let iface: Option<(String, String)> = sqlx::query_as(
+                "SELECT COALESCE(portal_interface,''), COALESCE(interface,'') FROM line_bindings WHERE id = ?",
+            )
+            .bind(draft.line_id)
+            .fetch_optional(db)
+            .await
+            .map_err(|e| e.to_string())?;
+            if let Some((portal, primary)) = iface {
+                let pick = if !portal.trim().is_empty() { portal } else { primary };
+                if !pick.trim().is_empty() {
+                    draft.bind_interface = pick.trim().to_string();
+                }
+            }
+        }
+    }
+
+    let items = list_interfaces(db).await?;
+    if draft.region.trim().is_empty() && draft.service_region.trim().is_empty() {
         if let Some(region) = inherited_official_service_region(&items) {
             draft.service_region = region;
         }
+    }
+    let region = draft.effective_service_region();
+    let mut cands: Vec<Draft> = items
+        .iter()
+        .filter(|it| it.enabled && it.role.eq_ignore_ascii_case("official"))
+        .map(Draft::from_model)
+        .filter(|o| region.is_empty() || o.effective_service_region() == region)
+        .filter(|o| {
+            draft.operator.trim().is_empty()
+                || o.operator.eq_ignore_ascii_case(draft.operator.trim())
+        })
+        .filter(|o| draft.line_id <= 0 || o.line_id == draft.line_id)
+        .collect();
+
+    if draft.operator.trim().is_empty() {
+        let mut ops: Vec<String> = cands
+            .iter()
+            .map(|o| o.operator.trim().to_ascii_lowercase())
+            .filter(|v| !v.is_empty())
+            .collect();
+        ops.sort();
+        ops.dedup();
+        if ops.len() > 1 {
+            return Err(format!(
+                "补全源匹配到多个运营商（{}），请指定运营商或线路绑定",
+                ops.join(" / ")
+            ));
+        }
+        if ops.len() == 1 {
+            draft.operator = ops[0].clone();
+        }
+    }
+    if !draft.operator.trim().is_empty() {
+        cands.retain(|o| o.operator.eq_ignore_ascii_case(draft.operator.trim()));
+    }
+
+    if draft.line_id <= 0 {
+        let mut lines: Vec<i64> = cands.iter().map(|o| o.line_id).filter(|id| *id > 0).collect();
+        lines.sort_unstable();
+        lines.dedup();
+        if lines.len() > 1 {
+            // Prefer an exact location match for the chosen operator; if the
+            // candidates are still ambiguous, require an explicit line.
+            let prov = if !draft.province_code.trim().is_empty() {
+                draft.province_code.clone()
+            } else {
+                cands.first().map(|o| o.province_code.clone()).unwrap_or_default()
+            };
+            let city = if !draft.city_code.trim().is_empty() {
+                draft.city_code.clone()
+            } else {
+                cands.first().map(|o| o.city_code.clone()).unwrap_or_default()
+            };
+            if let Some(line) = super::portal_profiles::resolve_line_for_location(
+                db,
+                &prov,
+                &city,
+                &draft.operator,
+                0,
+            )
+            .await?
+            {
+                draft.line_id = line.id;
+            } else {
+                return Err(format!(
+                    "补全源匹配到多个线路（{}），请指定线路绑定",
+                    lines
+                        .iter()
+                        .map(|id| format!("#{}", id))
+                        .collect::<Vec<_>>()
+                        .join(" / ")
+                ));
+            }
+        } else if lines.len() == 1 {
+            draft.line_id = lines[0];
+        }
+    }
+    if draft.line_id <= 0 && !draft.operator.trim().is_empty() {
+        let prov = if !draft.province_code.trim().is_empty() {
+            draft.province_code.clone()
+        } else {
+            cands.first().map(|o| o.province_code.clone()).unwrap_or_default()
+        };
+        let city = if !draft.city_code.trim().is_empty() {
+            draft.city_code.clone()
+        } else {
+            cands.first().map(|o| o.city_code.clone()).unwrap_or_default()
+        };
+        if !prov.trim().is_empty() {
+            if let Some(line) = super::portal_profiles::resolve_line_for_location(
+                db,
+                &prov,
+                &city,
+                &draft.operator,
+                0,
+            )
+            .await?
+            {
+                draft.line_id = line.id;
+            }
+        }
+    }
+    if draft.line_id > 0 {
+        if let Some((_key, lop, prov, city, _enabled, profile)) = line_row(draft.line_id).await? {
+            if draft.operator.trim().is_empty() {
+                draft.operator = lop.trim().to_ascii_lowercase();
+            }
+            if draft.province_code.trim().is_empty() {
+                draft.province_code = prov.trim().to_ascii_uppercase();
+            }
+            if draft.city_code.trim().is_empty() {
+                draft.city_code = city.trim().to_ascii_uppercase();
+            }
+            if !profile.trim().is_empty()
+                && (draft.portal_region.trim().is_empty() || draft.portal_region == "gd")
+            {
+                draft.portal_region = profile.trim().to_ascii_lowercase();
+            }
+        }
+    }
+    if draft.bind_interface.trim().is_empty() && draft.line_id > 0 {
+        let iface: Option<(String, String)> = sqlx::query_as(
+            "SELECT COALESCE(portal_interface,''), COALESCE(interface,'') FROM line_bindings WHERE id = ?",
+        )
+        .bind(draft.line_id)
+        .fetch_optional(db)
+        .await
+        .map_err(|e| e.to_string())?;
+        if let Some((portal, primary)) = iface {
+            let pick = if !portal.trim().is_empty() { portal } else { primary };
+            if !pick.trim().is_empty() {
+                draft.bind_interface = pick.trim().to_string();
+            }
+        }
+    }
+    if let Some(first) = cands.first() {
+        if draft.province_code.trim().is_empty() {
+            draft.province_code = first.province_code.clone();
+        }
+        if draft.city_code.trim().is_empty() {
+            draft.city_code = first.city_code.clone();
+        }
+        if !first.portal_region.trim().is_empty()
+            && (draft.portal_region.trim().is_empty() || draft.portal_region == "gd")
+        {
+            draft.portal_region = first.portal_region.clone();
+        }
+        if !first.operator.trim().is_empty() && draft.operator.trim().is_empty() {
+            draft.operator = first.operator.clone();
+        }
+    }
+    if draft.operator.trim().is_empty() && draft.line_id > 0 {
+        return Err("补全源缺少运营商归属，请指定运营商或线路绑定".to_string());
     }
     Ok(())
 }
@@ -3584,7 +3825,7 @@ pub async fn create(
     // A supplement URL no longer asks for a region: inherit the sole official
     // account's service region so its sources stay inside that account's
     // exports. Explicit region/service_region values remain supported by the API.
-    if let Err(e) = inherit_url_only_supplement_region(&state.db, &mut draft).await {
+    if let Err(e) = resolve_supplement_scope(&state.db, &mut draft).await {
         return ApiResponse::<Value>::error(e).into_response();
     }
     if draft.role != "supplement" {
@@ -3756,7 +3997,7 @@ pub async fn update(
     // Older URL-only supplements may still have a blank service region. Treat
     // an update the same as creation so they join the account before FCC and
     // export selection are evaluated.
-    if let Err(e) = inherit_url_only_supplement_region(&state.db, &mut merged).await {
+    if let Err(e) = resolve_supplement_scope(&state.db, &mut merged).await {
         return ApiResponse::<Value>::error(e).into_response();
     }
     if merged.role != "supplement" {
@@ -3904,7 +4145,7 @@ pub async fn preview_draft(
         Ok(d) => d,
         Err(e) => return ApiResponse::<Value>::error(e).into_response(),
     };
-    if let Err(e) = inherit_url_only_supplement_region(&state.db, &mut draft).await {
+    if let Err(e) = resolve_supplement_scope(&state.db, &mut draft).await {
         return ApiResponse::<Value>::error(e).into_response();
     }
     if draft.role != "supplement" {
@@ -4114,6 +4355,12 @@ pub async fn fetch_one(
                 .into_response();
         }
         let _ = persist_resolved_location(&state.db, id, &draft).await;
+    } else if let Err(e) = resolve_supplement_scope(&state.db, &mut draft).await {
+        let _ = update_fetch_result(&state.db, id, false, false, &e, "", 0).await;
+        return ApiResponse::<Value>::error_with_status(StatusCode::BAD_REQUEST, e)
+            .into_response();
+    } else {
+        let _ = persist_resolved_location(&state.db, id, &draft).await;
     }
     // A supplementary snapshot is always replaced as a unit on apply; the
     // debugging `replace=0` override belongs to generated official playlists.
@@ -4269,6 +4516,12 @@ async fn run_due(state: &Arc<AppState>) -> Result<(), String> {
                 let _ = update_fetch_result(&state.db, item.id, false, false, &e, "", 0).await;
                 continue;
             }
+            let _ = persist_resolved_location(&state.db, item.id, &draft).await;
+        } else if let Err(e) = resolve_supplement_scope(&state.db, &mut draft).await {
+            tracing::warn!("iptv interface {} supplement scope unavailable: {}", item.id, e);
+            let _ = update_fetch_result(&state.db, item.id, false, false, &e, "", 0).await;
+            continue;
+        } else {
             let _ = persist_resolved_location(&state.db, item.id, &draft).await;
         }
         tracing::info!("iptv interface {} ({}) auto-refresh", item.id, item.name);
@@ -4859,6 +5112,102 @@ mod tests {
         );
 
         state.db.close().await;
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[tokio::test]
+    async fn supplement_resolves_operator_and_line_from_official_or_explicit_line() {
+        let path = std::env::temp_dir().join(format!(
+            "omni-supp-scope-{}-{}.db",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let cfg = omni_core_logic::database::DatabaseConfig::sqlite(path.to_str().unwrap());
+        let pool = omni_core_logic::database::create_pool(&cfg).await.unwrap();
+        omni_core_logic::database::run_migrations(&pool)
+            .await
+            .unwrap();
+        crate::portal_profiles::seed_builtins(&pool).await.unwrap();
+        let line = crate::portal_profiles::upsert_line(
+            &pool,
+            crate::portal_profiles::LineInput {
+                line_key: Some("GD-441900-telecom-city".into()),
+                name: Some("东莞电信".into()),
+                province_code: Some("GD".into()),
+                city_code: Some("441900".into()),
+                operator: Some("telecom".into()),
+                level: Some("city".into()),
+                profile_id: Some("gd".into()),
+                interface: Some("pppoe-IPTV".into()),
+                ..Default::default()
+            },
+            None,
+        )
+        .await
+        .unwrap();
+        let mut official = draft();
+        official.operator = "telecom".into();
+        official.portal_region = "gd".into();
+        official.province_code = "GD".into();
+        official.city_code = "441900".into();
+        official.service_region = "DG".into();
+        official.line_id = line.id;
+        insert_interface(&pool, &official).await.unwrap();
+
+        // URL-only supplement inherits operator/line/location from the sole official.
+        let mut supp = draft();
+        supp.role = "supplement".into();
+        supp.url = "http://lists.example/local.m3u".into();
+        supp.service_region = "DG".into();
+        resolve_supplement_scope(&pool, &mut supp).await.unwrap();
+        assert_eq!(supp.operator, "telecom");
+        assert_eq!(supp.line_id, line.id);
+        assert_eq!(supp.province_code, "GD");
+        assert_eq!(supp.city_code, "441900");
+        assert_eq!(supp.portal_region, "gd");
+        assert_eq!(supp.bind_interface, "pppoe-IPTV");
+
+        // Explicit line works even without an official account.
+        let mut explicit = draft();
+        explicit.role = "supplement".into();
+        explicit.url = "http://lists.example/local2.m3u".into();
+        explicit.line_id = line.id;
+        resolve_supplement_scope(&pool, &mut explicit).await.unwrap();
+        assert_eq!(explicit.operator, "telecom");
+        assert_eq!(explicit.line_id, line.id);
+
+        // Explicit operator conflicting with the line is rejected.
+        let mut bad = draft();
+        bad.role = "supplement".into();
+        bad.url = "http://lists.example/local3.m3u".into();
+        bad.operator = "mobile".into();
+        bad.line_id = line.id;
+        assert!(resolve_supplement_scope(&pool, &mut bad)
+            .await
+            .unwrap_err()
+            .contains("不一致"));
+
+        // Two operators in the same service region require an explicit choice.
+        let mut mobile_official = draft();
+        mobile_official.operator = "mobile".into();
+        mobile_official.portal_region = "gd".into();
+        mobile_official.province_code = "GD".into();
+        mobile_official.city_code = "441900".into();
+        mobile_official.service_region = "DG".into();
+        insert_interface(&pool, &mobile_official).await.unwrap();
+        let mut ambiguous = draft();
+        ambiguous.role = "supplement".into();
+        ambiguous.url = "http://lists.example/local4.m3u".into();
+        ambiguous.service_region = "DG".into();
+        assert!(resolve_supplement_scope(&pool, &mut ambiguous)
+            .await
+            .unwrap_err()
+            .contains("多个运营商"));
+
+        pool.close().await;
         let _ = std::fs::remove_file(path);
     }
 
