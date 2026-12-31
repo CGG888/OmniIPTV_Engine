@@ -6788,7 +6788,8 @@ Issue #4 / #5 与 README、地区支持说明缺少海南/上海适配器与 5 �
 - [x] 2. [release] CHANGELOG 新增 0.1.13 段落（发版内容 + 升级提示 + 感谢名单）
 - [x] 3. [release] 新增 v0.1.13 发版说明测试并通过
 - [x] 4. [release] 提交推送 main，打 v0.1.13 tag 触发 release.yml
-- [ ] 5. [release] 等待 release workflow 完成并核对 Release 与资产
+- [x] 5. [release] 等待 release workflow 完成并核对 Release 与资产
 
 ## Review
 - 2026-12-31 18:25：步骤1-3完成。
+- 2026-12-31 19:15：步骤5完成——修复 SDK 下载卡死后重打 tag，run 52952860874 全部 job 成功；Release v0.1.13 已发布（18 个资产含 sha256sums.txt），说明含发版内容与感谢名单。
