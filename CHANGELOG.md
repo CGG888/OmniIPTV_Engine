@@ -113,6 +113,8 @@ sh /tmp/omniiptv-install.sh -v 0.1.13
 - [@guitarzsr](https://github.com/guitarzsr) — 广州电信线路实测报告（Issue #4 评论 #1）
 - [@stackia](https://github.com/stackia) — 海南电信专网实测与适配器修复（[PR #6](https://github.com/CGG888/OmniIPTV_Engine/pull/6)：GBK 频道名、`ChannelSDP` 回看源、FCC 识别、EPG 并发与过期重登录；合并于 v0.1.13 发布后，将随下一版本提供）
 
+也特别感谢 @stackia：在真实的海南电信 IPTV 专网环境里完成实测，并提交 PR #6 修复频道名解码、回看源、FCC 识别与 EPG 重登录等问题。这些来自一线环境的观察和如实记录的遗留问题，帮我们补上了自己难以覆盖的一环。
+
 ## [0.1.12] - 2026-12-28
 
 ### 画质标签与探测
