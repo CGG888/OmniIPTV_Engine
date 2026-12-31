@@ -913,9 +913,9 @@
                region; conflicting candidates require an explicit choice. -->
           <div class="iptv-grid iptv-grid-2" data-iptv-supplement-only style="display:none">
             <div class="iptv-field">
-              <label class="iptv-label" for="iptvSuppOperator">运营商归属 <span class="iptv-optional">补全源按运营商 + 线路匹配</span></label>
-              <select id="iptvSuppOperator" title="补全源所属运营商；留空自动继承同服务地区的官方源">
-                <option value="">自动（继承官方源）</option>
+              <label class="iptv-label" for="iptvSuppOperator">运营商归属 <span class="iptv-optional">留空由所选线路回填</span></label>
+              <select id="iptvSuppOperator" title="补全源所属运营商；留空由所选线路回填">
+                <option value="">自动（由线路回填）</option>
                 <option value="telecom">电信</option>
                 <option value="mobile">移动</option>
                 <option value="unicast">联通</option>
@@ -924,9 +924,9 @@
               </select>
             </div>
             <div class="iptv-field">
-              <label class="iptv-label" for="iptvSuppLine">线路绑定 <span class="iptv-optional">可选</span></label>
-              <select id="iptvSuppLine" title="补全源关联的线路绑定；留空自动按运营商/地区匹配">
-                <option value="0">自动匹配</option>
+              <label class="iptv-label" for="iptvSuppLine">线路绑定 <span class="iptv-required" title="必填">*</span></label>
+              <select id="iptvSuppLine" title="补全源必须绑定运营商专网线路：清单从外部公网拉取，播放按此线路走专网网卡">
+                <option value="0">请选择线路（必选）</option>
               </select>
             </div>
             <div class="iptv-field">
@@ -934,6 +934,7 @@
               <input type="text" id="iptvSuppServiceRegion" spellcheck="false" placeholder="如 DG；留空继承官方源" title="补全源账号级导出归属；留空自动继承同服务地区的官方源">
             </div>
           </div>
+          <p class="iptv-hint" data-iptv-supplement-only style="display:none">补全源清单固定走外部公网拉取；本地播放按所选线路的专网网卡（组播/单播/FCC）出网，请选择与频道归属一致的运营商线路。</p>
 
           <!-- Supplement-only artwork override. Left empty, the capture keeps the
                playlist's own tvg-logo and falls back to the official account's
@@ -952,14 +953,16 @@
                 </select>
               </div>
               <div class="iptv-field">
-                <label class="iptv-label" for="iptvPortalRegion">运营商地区</label>
-                <select id="iptvPortalRegion" title="选择运营商官方门户所属地区；不同地区使用不同的官方抓取与资源接口">
-                  <option value="gd">广东电信（全省）</option>
-                  <option value="hn">湖南电信（全省）</option>
-                  <option value="sc">四川电信（全省）</option>
-                  <option value="hi">海南电信（待验证）</option>
-                  <option value="sh">上海电信（待验证）</option>
-                </select>
+                <label class="iptv-label" for="iptvProvince">省份</label>
+                <select id="iptvProvince" title="选择运营商官方门户所属省份"></select>
+              </div>
+              <div class="iptv-field">
+                <label class="iptv-label" for="iptvCity">城市</label>
+                <select id="iptvCity" title="选择该省份下的城市"></select>
+              </div>
+              <div class="iptv-field">
+                <label class="iptv-label" for="iptvOperator">运营商</label>
+                <select id="iptvOperator" title="选择该城市的运营商"></select>
               </div>
               <div class="iptv-field">
                 <label class="iptv-label" for="iptvName">来源名称 <span class="iptv-optional">用于列表展示</span></label>

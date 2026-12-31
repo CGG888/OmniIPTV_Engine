@@ -14,6 +14,7 @@
   var portalRegions = [];
   var portalLines = [];
   var portalCatalogReady = false;
+  var pendingPortalSelection = null;
 
   function portalOpLabel(v) {
     return { telecom: "电信", unicast: "联通", mobile: "移动", cable: "广电", other: "其他" }[v] || v || "";
@@ -32,18 +33,122 @@
   function authKindNeedsCreds(kind) {
     return kind !== "json_inventory_v1" && kind !== "noauth_json";
   }
-  function portalSelection() {
-    var sel = el("iptvPortalRegion");
-    var raw = sel ? sel.value : "";
-    var parts = String(raw || "").split("|");
-    if (parts.length >= 4) {
-      return { profile_id: parts[0], province_code: parts[1], city_code: parts[2], operator: parts[3] };
+  function portalRegionKey(r) {
+    return r.profile_id + "|" + r.province_code + "|" + r.city_code + "|" + r.operator;
+  }
+  function portalProvinceList() {
+    var seen = {}, out = [];
+    portalRegions.forEach(function (r) {
+      if (!r.province_code || seen[r.province_code]) return;
+      seen[r.province_code] = 1;
+      out.push({ code: r.province_code, name: r.province_name || r.province_code });
+    });
+    return out;
+  }
+  function portalCitiesFor(prov) {
+    var seen = {}, out = [];
+    portalRegions.forEach(function (r) {
+      if (r.province_code !== prov || seen[r.city_code]) return;
+      seen[r.city_code] = 1;
+      out.push({ code: r.city_code, name: r.city_name || r.city_code, alias: r.city_alias || "" });
+    });
+    return out;
+  }
+  function portalOperatorsFor(prov, city) {
+    var seen = {}, out = [];
+    portalRegions.forEach(function (r) {
+      if (r.province_code !== prov || r.city_code !== city || seen[r.operator]) return;
+      seen[r.operator] = 1;
+      out.push({
+        code: r.operator,
+        label: portalOpLabel(r.operator) + (r.supported ? "" : "（暂不支持）"),
+        supported: !!r.supported,
+      });
+    });
+    return out;
+  }
+  function refreshPortalSelectors(prov, city, op) {
+    var provSel = el("iptvProvince");
+    if (!provSel) return null;
+    var provinces = portalProvinceList();
+    if (!provinces.length) return null;
+    var curProv = prov || provSel.value || "";
+    if (!provinces.some(function (p) { return p.code === curProv; })) {
+      var def = null;
+      portalRegions.forEach(function (r) {
+        if (!def && r.profile_id === "gd" && r.operator === "telecom") def = r;
+      });
+      if (!def) portalRegions.forEach(function (r) { if (!def && r.supported) def = r; });
+      curProv = def ? def.province_code : provinces[0].code;
     }
-    // Legacy fallback when the catalog has not loaded yet.
-    var fallbackProfile = raw || "gd";
-    var fallbackProvince = fallbackProfile === "hn" ? "HN" : (fallbackProfile === "sc" ? "SC" : "GD");
-    var fallbackCity = fallbackProfile === "hn" ? "430700" : (fallbackProfile === "sc" ? "510100" : "441900");
-    return { profile_id: fallbackProfile, province_code: fallbackProvince, city_code: fallbackCity, operator: "telecom" };
+    var provHtml = "";
+    provinces.forEach(function (p) {
+      provHtml += '<option value="' + esc(p.code) + '">' + esc(p.name) + "</option>";
+    });
+    provSel.innerHTML = provHtml;
+    provSel.value = curProv;
+
+    var cities = portalCitiesFor(curProv);
+    var curCity = city || (el("iptvCity") ? el("iptvCity").value : "") || "";
+    if (!cities.some(function (c) { return c.code === curCity; })) {
+      var preferredCity = curProv === "GD" ? "441900" : "";
+      var cityMatch = null;
+      if (preferredCity) {
+        cities.forEach(function (c) { if (!cityMatch && c.code === preferredCity) cityMatch = c; });
+      }
+      curCity = cityMatch ? cityMatch.code : (cities.length ? cities[0].code : "");
+    }
+    var citySel = el("iptvCity");
+    if (citySel) {
+      var cityHtml = "";
+      cities.forEach(function (c) {
+        cityHtml += '<option value="' + esc(c.code) + '">' + esc(c.name) + "</option>";
+      });
+      citySel.innerHTML = cityHtml;
+      citySel.value = curCity;
+    }
+
+    var ops = portalOperatorsFor(curProv, curCity);
+    var curOp = op || (el("iptvOperator") ? el("iptvOperator").value : "") || "";
+    if (!ops.some(function (o) { return o.code === curOp; })) {
+      var preferredOp = null;
+      ops.forEach(function (o) { if (!preferredOp && o.code === "telecom" && o.supported) preferredOp = o; });
+      if (!preferredOp) ops.forEach(function (o) { if (!preferredOp && o.supported) preferredOp = o; });
+      curOp = preferredOp ? preferredOp.code : (ops.length ? ops[0].code : "");
+    }
+    var opSel = el("iptvOperator");
+    if (opSel) {
+      var opHtml = "";
+      ops.forEach(function (o) {
+        opHtml += '<option value="' + esc(o.code) + '">' + esc(o.label) + "</option>";
+      });
+      opSel.innerHTML = opHtml;
+      opSel.value = curOp;
+    }
+    return portalSelection();
+  }
+  function portalSelection() {
+    var prov = el("iptvProvince") ? el("iptvProvince").value : "";
+    var city = el("iptvCity") ? el("iptvCity").value : "";
+    var op = el("iptvOperator") ? el("iptvOperator").value : "";
+    for (var i = 0; i < portalRegions.length; i++) {
+      var r = portalRegions[i];
+      if (r.province_code === prov && r.city_code === city && r.operator === op) {
+        return { profile_id: r.profile_id, province_code: r.province_code, city_code: r.city_code, operator: r.operator };
+      }
+    }
+    // Fallback before the catalog has loaded or for legacy saved values.
+    var fallbackProfile = "gd";
+    if (prov === "HN") fallbackProfile = "hn";
+    else if (prov === "SC") fallbackProfile = "sc";
+    else if (prov === "HI") fallbackProfile = "hi";
+    else if (prov === "SH") fallbackProfile = "sh";
+    return {
+      profile_id: fallbackProfile,
+      province_code: prov || "GD",
+      city_code: city || "441900",
+      operator: op || "telecom",
+    };
   }
   function loadPortalCatalog() {
     return fetch("/api/portal/profiles", { cache: "no-store" })
@@ -59,7 +164,7 @@
           var lineSel = el(sid);
           if (!lineSel) return;
           var curLine = lineSel.value || "0";
-          var lineHtml = '<option value="0">' + (sid === "iptvSuppLine" ? "自动按运营商/地区匹配" : "自动按省市+运营商匹配") + '</option>';
+          var lineHtml = '<option value="0">' + (sid === "iptvSuppLine" ? "请选择线路（必选）" : "自动按省市+运营商匹配") + '</option>';
           portalLines.forEach(function (l) {
             lineHtml += '<option value="' + l.id + '">' + esc((l.name || l.line_key || ("线路 #" + l.id)) +
               " · " + l.province_code + "/" + (l.city_code || "全省") + " · " + portalOpLabel(l.operator)) + '</option>';
@@ -68,41 +173,44 @@
           lineSel.value = curLine;
           if (lineSel.value !== curLine) lineSel.value = "0";
         });
-        var sel = el("iptvPortalRegion");
-        if (!sel) return;
-        var current = sel.value;
-        var html = "";
-        var supported = portalRegions.filter(function (r) { return r.supported; });
-        supported.forEach(function (r) {
-          var val = r.profile_id + "|" + r.province_code + "|" + r.city_code + "|" + r.operator;
-          html += '<option value="' + val + '">' + (r.province_name || r.province_code) + " · " + r.city_name + "（" + portalOpLabel(r.operator) + "）</option>";
-        });
-        portalRegions.filter(function (r) { return !r.supported; }).forEach(function (r) {
-          var val = r.profile_id + "|" + r.province_code + "|" + r.city_code + "|" + r.operator;
-          html += '<option value="' + val + '" disabled>' + (r.province_name || r.province_code) + " · " + r.city_name + "（暂不支持）</option>";
-        });
-        sel.innerHTML = html || '<option value="gd|GD|441900|telecom">广东 · 东莞（电信）</option>';
-        if (current && sel.querySelector('option[value="' + current.replace(/"/g, '\"') + '"]')) sel.value = current;
+        if (pendingPortalSelection) {
+          var pending = pendingPortalSelection;
+          pendingPortalSelection = null;
+          selectPortalFor(pending);
+        } else {
+          refreshPortalSelectors();
+        }
         syncAuthMode();
       })
       .catch(function () { /* keep legacy options when catalog is unavailable */ });
   }
   function selectPortalFor(it) {
-    var sel = el("iptvPortalRegion");
-    if (!sel) return;
-    var profile = it.portal_region || "gd";
-    var city = it.city_code || "";
-    var alias = it.service_region || it.region || "";
-    var opts = Array.prototype.slice.call(sel.options);
-    var found = null;
-    for (var i = 0; i < opts.length; i++) {
-      var p = String(opts[i].value).split("|");
-      if (p[0] !== profile) continue;
-      if (city && (p[2] === city || (portalRegions.some(function (r) { return r.profile_id === profile && r.city_code === p[2] && r.city_alias === city; })))) { found = opts[i]; break; }
-      if (!city && alias && (p[2] === alias || portalRegions.some(function (r) { return r.profile_id === profile && r.city_code === p[2] && r.city_alias === alias; }))) { found = opts[i]; break; }
-      if (!found) found = opts[i];
+    if (!el("iptvProvince")) return;
+    if (!portalRegions.length) {
+      pendingPortalSelection = it || {};
+      return;
     }
-    if (found) sel.value = found.value;
+    var profile = (it && it.portal_region) || "gd";
+    var city = (it && it.city_code) || "";
+    var alias = (it && (it.service_region || it.region)) || "";
+    var wantOp = (it && it.operator) || "";
+    var row = null;
+    for (var i = 0; i < portalRegions.length; i++) {
+      var r = portalRegions[i];
+      if (r.profile_id !== profile) continue;
+      if (wantOp && r.operator !== wantOp) continue;
+      if (city && (r.city_code === city || r.city_alias === city)) { row = r; break; }
+      if (!city && alias && (r.city_code === alias || r.city_alias === alias)) { row = r; break; }
+      if (!row) row = r;
+    }
+    if (!row && wantOp) {
+      for (var j = 0; j < portalRegions.length; j++) {
+        var r2 = portalRegions[j];
+        if (r2.profile_id === profile && r2.operator === wantOp) { row = r2; break; }
+      }
+    }
+    if (!row) row = portalRegions[0];
+    refreshPortalSelectors(row.province_code, row.city_code, row.operator);
   }
 
   function el(id) { return document.getElementById(id); }
@@ -386,7 +494,7 @@
     var hint = el("iptvAddressHint");
     if (hint) {
       hint.textContent = supplement
-        ? "填写带分组的 M3U 地址；补全源按运营商 + 线路归属，仅补全对应官方源欠缺的频道与备用线路（运营商/线路留空时自动继承同地区官方源）。"
+        ? "填写带分组的 M3U 地址；补全源清单固定走外部公网拉取，必须选择关联的运营商专网线路，播放时按该线路的专网网卡出网。"
         : (needsCreds
           ? "使用运营商提供的 IPTV 账号、密码与机顶盒 MAC，无需查找门户地址。"
           : (regionLabel + " 使用专网官方接口，无需 IPTV 账号；请填写可访问 IPTV 专网的绑定网卡（如 pppoe-IPTV）。未列出的城市暂不支持，请先自测并反馈到 Issue #4。"));
@@ -399,7 +507,7 @@
     var lede = el("iptvFormLede");
     if (lede) {
       lede.textContent = supplement
-        ? "地方补全源需要 M3U 地址并关联运营商与线路，用于补全对应官方源欠缺的地方台与备用线路；运营商/线路可留空自动继承。"
+        ? "地方补全源清单从外部公网拉取，并必须绑定运营商专网线路：播放时按该线路的组播/单播/FCC 网卡走专网。"
         : (needsCreds
           ? "填写运营商提供的 IPTV 账号、密码与机顶盒 MAC。"
           : (regionLabel + " 走专网官方频道 / EPG / 台标接口，无需账号；绑定网卡需可访问 IPTV 专网。"));
@@ -473,7 +581,7 @@
     el("iptvInterval").value = it.interval_min || 0;
     el("iptvEnabled").checked = it.enabled !== false;
     el("iptvDomain").value = it.import_domain || "";
-    if (el("iptvPortalRegion")) selectPortalFor(it);
+    if (el("iptvProvince")) selectPortalFor(it);
     if (el("iptvLine")) el("iptvLine").value = String(it.line_id || 0);
     el("iptvRegion").value = it.region || "";
     if (el("iptvServiceRegion")) el("iptvServiceRegion").value = it.service_region || "";
@@ -558,10 +666,19 @@
         ? '<span class="iptv-chip is-plain">M3U 补全</span>'
         : (isEds ? '<span class="iptv-chip is-ok">' + (needsCreds ? "运营商鉴权" : "官方专网") + '</span>'
                  : '<span class="iptv-chip is-warn">旧版直连</span>');
+      var boundLine = null;
+      if (isSupplement) {
+        for (var li = 0; li < portalLines.length; li++) {
+          if (portalLines[li].id === it.line_id) { boundLine = portalLines[li]; break; }
+        }
+      }
       var subline;
       if (isSupplement) {
         var host = hostOf(it.url);
-        subline = "M3U 补全 · 仅补充欠缺频道与备用线路" + (host ? " · 来自 " + esc(host) : "");
+        var lineShort = boundLine ? (boundLine.name || boundLine.line_key || ("线路 #" + boundLine.id)) : "";
+        subline = "M3U 补全 · 外部公网拉取" +
+          (lineShort ? " · 播放走 " + esc(lineShort) + " 专网" : " · 未绑定线路") +
+          (host ? " · 来自 " + esc(host) : "");
       } else if (isEds) {
         subline = !needsCreds
           ? "运营商地区 " + regionLabel + " · 专网官方接口（无需账号）" +
@@ -605,6 +722,20 @@
       }
       if (isSupplement) {
         fact("接入方式", "M3U 地方补全");
+        if (boundLine) {
+          fact("关联线路", (boundLine.name || boundLine.line_key || ("线路 #" + boundLine.id)) +
+            " · " + portalOpLabel(boundLine.operator));
+          var playNics = [];
+          [boundLine.multicast_interface || boundLine.interface,
+           boundLine.unicast_interface || boundLine.interface,
+           boundLine.fcc_interface || boundLine.interface].forEach(function (n) {
+            if (blank(n) && playNics.indexOf(n) < 0) playNics.push(n);
+          });
+          fact("播放网络", playNics.length ? playNics.join(" / ") + "（专网）" : "未配置播放网卡");
+        } else {
+          fact("关联线路", "未绑定线路（请编辑选择线路）", "is-warn");
+        }
+        fact("拉取网络", "外部公网（默认路由）");
         fact("M3U 地址", it.url, "is-code");
         if (blank(it.service_region) || blank(it.region)) fact("服务地区", it.service_region || it.region);
       } else {
@@ -799,6 +930,7 @@
     var body = readForm();
     if (body.role === "supplement") {
       if (body.auth_mode !== "simple") { result(false, "地方补全源只支持直接抓取 M3U"); return; }
+      if (!body.line_id) { result(false, "请选择关联线路：补全源必须绑定运营商专网线路"); return; }
       body.replace_sources = true;
     }
     if (body.auth_mode === "eds") {
@@ -934,14 +1066,27 @@
     el("iptvList").addEventListener("click", onListClick);
     if (el("iptvAuthTest")) el("iptvAuthTest").addEventListener("click", authTest);
     if (el("iptvRole")) el("iptvRole").addEventListener("change", syncAuthMode);
-    if (el("iptvPortalRegion")) el("iptvPortalRegion").addEventListener("change", syncAuthMode);
+    if (el("iptvProvince")) el("iptvProvince").addEventListener("change", function () {
+      refreshPortalSelectors(this.value, "", "");
+      syncAuthMode();
+    });
+    if (el("iptvCity")) el("iptvCity").addEventListener("change", function () {
+      refreshPortalSelectors(el("iptvProvince").value, this.value, "");
+      syncAuthMode();
+    });
+    if (el("iptvOperator")) el("iptvOperator").addEventListener("change", syncAuthMode);
     if (el("iptvLine")) el("iptvLine").addEventListener("change", function () {
       var id = Number(this.value) || 0;
       var line = portalLines.find(function (l) { return l.id === id; });
-      if (line && el("iptvPortalRegion")) {
+      if (line && el("iptvProvince")) {
         selectPortalFor({ portal_region: line.profile_id || "gd", city_code: line.city_code, service_region: "" });
       }
       syncAuthMode();
+    });
+    if (el("iptvSuppLine")) el("iptvSuppLine").addEventListener("change", function () {
+      var id = Number(this.value) || 0;
+      var line = portalLines.find(function (l) { return l.id === id; });
+      if (line && el("iptvSuppOperator")) el("iptvSuppOperator").value = line.operator || "";
     });
     el("iptvGroupRule").addEventListener("change", function () {
       var fixed = el("iptvGroupRule").value === "fixed";
