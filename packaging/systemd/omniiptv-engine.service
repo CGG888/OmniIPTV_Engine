@@ -1,5 +1,5 @@
 [Unit]
-Description=OmniIPTV Engine - Next Generation IPTV Gateway
+Description=OmniIPTV Engine - IPTV gateway turning operator multicast and unicast into HTTP streams
 Documentation=https://github.com/CGG888/OmniIPTV_Engine
 After=network-online.target
 Wants=network-online.target

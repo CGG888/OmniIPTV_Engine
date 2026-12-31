@@ -31,7 +31,7 @@ mod log_local;
 /// CLI arguments
 #[derive(Parser, Debug)]
 #[command(name = "omniiptv-engine", version)]
-#[command(about = "OmniIPTV Engine - Next Generation IPTV Gateway", long_about = None)]
+#[command(about = "OmniIPTV Engine - IPTV gateway turning operator multicast and unicast into HTTP streams", long_about = None)]
 struct Args {
     /// Configuration file path
     #[arg(short, long, default_value = "config.toml")]

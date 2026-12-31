@@ -6,7 +6,7 @@
   <b>把运营商 IPTV 的组播和单播，变成任何播放器都能直接打开的 HTTP 流</b><br>
   <sub>一个静态二进制 · 一个端口 · OpenWrt 与 Linux 通用</sub><br>
   <sub>单台设备多网口、多运营商线路同时接入与并行处理：每条线路独立绑定抓取 / 组播 / 单播 / FCC 网卡，各自鉴权、抓取、生成源并同时播放</sub><br>
-  <sub>适用条件：各线路已接入对应运营商 IPTV 专网且网卡可达、账号与机顶盒鉴权有效；内置认证覆盖广东 / 湖南电信（四川仅开放匹配，海南 / 上海适配器待实机验证），联通 / 移动等需自行适配并按 Issue #4 反馈；FCC 仅电信中兴制式已接线；未绑定线路的请求回退全局网络配置</sub>
+  <sub>适用条件：各线路已接入对应运营商 IPTV 专网且网卡可达、账号与机顶盒鉴权有效；内置 5 个门户档案（广东 / 湖南 / 四川 / 海南 / 上海电信），广东 / 湖南 / 海南已实机验证、上海待专网实测、四川仅开放匹配，联通 / 移动等需自行适配并按 Issue #4 反馈；FCC 仅电信中兴制式已接线；未绑定线路的请求回退全局网络配置</sub>
 </p>
 
 <p align="center">
@@ -40,7 +40,7 @@
 | 🛡️ | **多源容错与统一源平面** | no-data 看门狗自动切源 + 熔断 / 防抖；一个频道可挂多条源（组播在前、单播在后），支持质量排序、服务地区筛选与去重；**RTSP / HTTP-TS / HLS 单播源纳入频道级共享取流**（多观众复用同一上游、HLS 清单短 TTL 缓存、回放位置隔离），统一健康状态输出到 `/api/diag` 的 `streaming.sources[]`，单播源异常同样触发自动切源并关闭旧共享上游 |
 | ⚡ | **运营商 FCC 快速换台** | `/rtp/…?fcc=<ip>:<port>`（电信 / 中兴制式）：单播预热 + 组播预加入无缝交接，交接窗口缺帧就丢弃等下一个 IDR，避免把坏窗口交给解码器；交接过程与结果可观测：`/api/diag` 的 `streaming.channels[].fcc`（阶段）、`streaming.fcc`（请求/无缝/有缺口/被拒绝/中断次数与交接耗时 avg/max）及 FCC 上下行流量 |
 | 📶 | **弱网播放 QoS（可选）** | RTSP 交织 RTP 抖动缓冲（乱序重排 + 缺口超时释放）、HTTP-TS 连续性检测（丢包/重复统计）、组播 SMPTE 2022-1 FEC 旁路（`[qos] fec_enabled` 默认关，需运营商侧支持）；指标见 `/api/diag` 的 `streaming.qos`（jitter / ts / upstream 连接与 TTFB / sharing / fec）与 `channels[].fec_*` |
-| 🏢 | **运营商门户鉴权抓取** | 广东电信 EDS/OAuth（账号 + 机顶盒 MAC + 可选 EDS 地址）、**湖南电信门户**（`portal_region=hn`，中兴 / 芒果 JSON 专网门户，免账号）与四川电信匹配档案（`portal_region=sc`，匹配已开放、HWCTC 认证适配待接入）→ 标准 M3U；统一抓取传输层（显式代理 > 环境代理 > 直连、代理认证、TLS 策略、超时重试、代理不可用直连回退，`OMNI_FETCH_*` 可覆盖），运营商门户不走代理；自动识别门户 FCC 与回看模板，支持按 `interval_min` 定时重抓并替换频道库；频道名称归一化、重复频道合并与九组重分组；**GD / HN / SC 电信匹配范围已开放全省**（实机验证与限制见[地区支持说明](tasks/docs/地区支持说明.md)） |
+| 🏢 | **运营商门户鉴权抓取** | 内置 5 个门户档案：广东电信 EDS/OAuth（账号 + 机顶盒 MAC + 可选 EDS 地址）、**湖南电信门户**（`portal_region=hn`，中兴 / 芒果 JSON 专网门户，免账号）、四川电信（`portal_region=sc`，匹配已开放、HWCTC 认证适配待接入）、海南电信（`portal_region=hi`，全省 19 市县统一 `hi` 档案，已专网实测）、上海电信（`portal_region=sh`，SMG/4K 两段认证，已开放匹配待专网实测）→ 标准 M3U；统一抓取传输层（显式代理 > 环境代理 > 直连、代理认证、TLS 策略、超时重试、代理不可用直连回退，`OMNI_FETCH_*` 可覆盖），运营商门户不走代理；自动识别门户 FCC 与回看模板，支持按 `interval_min` 定时重抓并替换频道库；频道名称归一化、重复频道合并与九组重分组；**GD / HN / SC / HI / SH 电信匹配范围均已开放**（广东 21 市、湖南 14 市州、四川 21 市州、海南 19 市县、上海 1 市；实机验证与限制见[地区支持说明](tasks/docs/地区支持说明.md)） |
 | 🗓️ | **EPG 与台标** | 运营商 EPG Provider（自动关联官方 EDS / 湖南门户接口、优先级最高）叠加第三方 XMLTV 补缺，支持每 Provider 定时抓取与随官方源联动；`/epg.xml(.gz)`、DIYP `/epg`、本地台标托管 `/logos/<key>` 与台标自动补抓（拼写变体重试；补全源可配置或继承同地区官方台标模板） |
 | 📺 | **播放列表** | `/iptv.m3u`（`/iptv.m3u8` 同义）、`/iptv.json`、`/iptv.txt`（`频道名,URL` 纯文本，支持分组头开关）；支持 `?style=legacy\|play`、`?region=<地区码>`、`?base=`，M3U 另有 `?simple=1` / `?name=indexed`；对外接口页按 M3U / JSON / TXT 分子 Tab；导出标签默认 `$运营商-模式-画质`（如 `$电信-组播-HD`），规则可配（`export_label_enabled` / `export_label_template`，占位符 `{operator}` `{tag}` `{mode}` `{quality}` `{qname}`）；导出支持 `?operator=` / `?line=` 按运营商或线路筛选（缺元数据的源默认剔除，`include_untagged=1` 保留） |
 | 🏷️ | **画质标签与探测（探测默认关闭）** | 每源尾标统一 `<运营商>-<模式>-<画质>`（如 `电信-组播-HD`；无运营商时省略为 `组播-HD`，不含帧率）：抓取 / 导入已带标签直接使用，无标签源通过流内 SPS 实测补缺（H.264 / HEVC 原生解析，支持组播 / RTSP 单播 / FCC 快启 / HLS）；`POST /api/channels/:id/quality-probe` 与批量端点默认只补缺、`?all=1` 全量重测（原标签保留为 `portal_tag`）；`[network] quality_probe_enabled` / `quality_probe_timeout_ms` / `quality_probe_concurrency` 可在设置页热调；启动时自动把旧 `<模式>-<画质>-<NN>fps` 尾标规范化为新格式 |
@@ -70,7 +70,7 @@
 
 | 已接线 | 仅解析 / 库实现，未接线 |
 |---|---|
-| 组播 / 单播 / 回看代理（含组播回看参数 409 明确拒绝、RTSP 302 跟随、回看诊断）、符号 `/play` 与稳定 key、M3U / JSON / TXT 双轨导出与 6 个入口开关、多源容错与统一源平面（RTSP / HTTP-TS / HLS 共享上游、统一健康 `streaming.sources[]`、单播源自动切源）、FCC（电信·中兴制式，含 `streaming.fcc` 聚合诊断）、EDS 运营商鉴权抓取与定时更新、运营商 EPG 优先叠加与第三方补缺、频道归一化 / 合并重复频道 / 九组重分、视频快照（需外置 `ffmpeg`，默认关闭）、公开媒体流资源守护（空闲 / 最低吞吐）、管理 API 鉴权 / 脱敏 / SSRF 边界 / 上游并发硬上限、画质标签（抓取优先 + SPS 探测补缺）、EPG 导出与台标本地托管（运行时设置优先于 `config.toml`，保存时校验目录）、弱网 QoS（RTSP 抖动缓冲 / HTTP-TS 连续性 / 可选 SMPTE 2022-1 FEC，`[qos] fec_enabled` 默认关）、控制台与状态页、LuCI 壳与安装 / 升级脚本 | 华为制式 FCC、时移三模 Router（`default_mode` / `local_rolling` / `http_template`）、`[splice]` 调参、`[server.security]` 的 CORS 与限流（配置仅回显，不改变行为；启动时打印 WARN）、部分 `[logging]` 键、`igmp_version` / `igmp_join_delay_ms` / `auto_fallback` 等 IGMP 调参 |
+| 组播 / 单播 / 回看代理（含组播回看参数 409 明确拒绝、RTSP 302 跟随、回看诊断）、符号 `/play` 与稳定 key、M3U / JSON / TXT 双轨导出与 6 个入口开关、多源容错与统一源平面（RTSP / HTTP-TS / HLS 共享上游、统一健康 `streaming.sources[]`、单播源自动切源）、FCC（电信·中兴制式，含 `streaming.fcc` 聚合诊断）、运营商门户鉴权抓取（5 档案 / 4 认证类型）与定时更新、运营商 EPG 优先叠加与第三方补缺、频道归一化 / 合并重复频道 / 九组重分、视频快照（需外置 `ffmpeg`，默认关闭）、公开媒体流资源守护（空闲 / 最低吞吐）、管理 API 鉴权 / 脱敏 / SSRF 边界 / 上游并发硬上限、画质标签（抓取优先 + SPS 探测补缺）、EPG 导出与台标本地托管（运行时设置优先于 `config.toml`，保存时校验目录）、弱网 QoS（RTSP 抖动缓冲 / HTTP-TS 连续性 / 可选 SMPTE 2022-1 FEC，`[qos] fec_enabled` 默认关）、控制台与状态页、LuCI 壳与安装 / 升级脚本 | 华为制式 FCC、时移三模 Router（`default_mode` / `local_rolling` / `http_template`）、`[splice]` 调参、`[server.security]` 的 CORS 与限流（配置仅回显，不改变行为；启动时打印 WARN）、部分 `[logging]` 键、`igmp_version` / `igmp_join_delay_ms` / `auto_fallback` 等 IGMP 调参 |
 
 逐键口径以 `config.toml.example` 的 NOTE 与 [开发参考](tasks/docs/开发参考.md) 为准。
 
