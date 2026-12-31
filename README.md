@@ -22,7 +22,6 @@
   <a href="DISCLAIMER.md">使用须知</a> ·
   <a href="CONTRIBUTING.md">参与贡献</a> ·
   <a href="tasks/docs/使用参考.md">使用参考</a> ·
-  <a href="tasks/docs/开发参考.md">开发参考</a> ·
   <a href="CHANGELOG.md">更新日志</a> ·
   <a href="https://github.com/CGG888/OmniIPTV_Engine/issues">问题反馈</a>
 </p>
@@ -159,10 +158,11 @@ M3U / JSON / TXT 支持 `?style=legacy|play`、`?region=<地区码>`（旧账号
 | [安全政策](SECURITY.md) | 支持版本、私下报告漏洞、研究边界、部署加固建议 |
 | [使用参考](tasks/docs/使用参考.md) | 回看 / 时移、常见问题、接口一览、架构、配置详解 |
 | [地区支持说明](tasks/docs/地区支持说明.md) | 已支持地区 / 运营商、匹配范围、配置对应关系、限制条件与反馈方式（同步 Issue #4 / #5） |
-| [开发参考](tasks/docs/开发参考.md) | API 全清单、config 结构、CLI、代码地图 |
 | [iStore 上架与发版联动](packaging/istore/README.md) | 手动勾选 `sync_istore` 后提交包/元数据 PR、PAT 配置、包名架构与故障处理 |
 | [CHANGELOG](CHANGELOG.md) | 版本变更 |
 | [Releases](https://github.com/CGG888/OmniIPTV_Engine/releases) | 各架构产物与 sha256 清单 |
+
+> 开发参考、文档更新日志、经验与教训、任务台账、todo 等开发过程文档仅本机维护，不随仓库发布。
 
 ## 📄 开源许可
 

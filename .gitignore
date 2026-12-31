@@ -43,6 +43,23 @@ OmniIPTV_Engine_执行计划.md
 OmniIPTV_Engine_TODO_执行计划.md
 tasks/
 
+# ===== Local-only working docs (NEVER commit, never sync) =====
+# These 10 process/planning docs are maintained on the local machine only.
+# They were untracked with `git rm --cached` (local copies kept) and must not
+# be re-added with `git add -f`. Tracked exceptions under tasks/ that DO stay
+# in the repo: tasks/docs/使用参考.md, tasks/docs/地区支持说明.md,
+# tasks/docs/回看客户端兼容矩阵.md
+tasks/todo.md
+tasks/docs/多运营商数据驱动方案.md
+tasks/docs/央视命名规范.md
+tasks/docs/对外播放入口符号化与统一入口方案（v1）.md
+tasks/docs/开发参考.md
+tasks/docs/文档更新日志.md
+tasks/docs/经验与教训.md
+tasks/docs/质量探测_第1轮状态与后续计划.md
+tasks/docs/EPG与台标统一标准.md
+tasks/docs/任务台账.md
+
 # ===== TypeScript / build tooling artifacts =====
 # tsc/vue-tsc incremental build cache
 *.tsbuildinfo
