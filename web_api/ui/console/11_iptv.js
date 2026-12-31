@@ -226,6 +226,15 @@
     if (!r) return;
     r.className = "result " + (ok ? "ok" : "err");
     r.textContent = msg;
+    // Keep the shared status banner visible whether the list or the editor is
+    // active (it now lives between the two panels, outside the hidden form).
+    if (msg && r.offsetParent !== null && typeof r.scrollIntoView === "function") {
+      var rect = r.getBoundingClientRect();
+      var vh = window.innerHeight || document.documentElement.clientHeight || 0;
+      if (vh && (rect.top < 0 || rect.bottom > vh)) {
+        r.scrollIntoView({ block: "nearest" });
+      }
+    }
   }
 
   function fmtTime(ms) {

@@ -6957,3 +6957,16 @@ Issue #4 / #5 与 README、地区支持说明缺少海南/上海适配器与 5 �
 
 ## Review
 - 2027-01-01 04:19：完成。提交后双机部署验证通过（备份 pre-iptv-newbtn-20270101-041743 / 041752）；CDP 实测初始 panel display:none、点新增显示“新增运营商来源”（启用默认关）、取消隐藏、编辑 #1/#2 显示对应标题与数据、取消隐藏；按钮位于刷新列表右侧（hero-actions flex）。
+
+
+# 运营商鉴权抓取/预览信息公共展示区（2027-01-01）
+
+## 背景
+抓取并导入、预览结果原本在隐藏的新增来源表单内，列表操作时看不到；移到列表与表单之间的公共结果区。
+
+## 任务清单
+- [x] 1. [ui]：index.html 将 #iptvResult 移到概览列表与表单面板之间；console.css 增加间距；11_iptv.js result() 自动滚动保证可见
+- [x] 2. [verify]：WSL check/test 522 passed；双机构建部署并 CDP 验证结果区在公共位置且抓取预览信息可见
+
+## Review
+- 2027-01-01 04:33：完成。双机部署（湖南 sha a8d3db6c… 备份 pre-iptv-result-20270101-043019；广东 sha 9df8614f… 备份 pre-iptv-result-20270101-043044）；CDP 实测 #iptvResult 位于 overview 与 form 之间、不在 form 内；列表预览 #2 返回“编码 utf-8 · 频道 423 个…”且 display:block；编辑 #2 时结果区仍同一位置显示。

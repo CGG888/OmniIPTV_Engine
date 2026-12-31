@@ -1467,6 +1467,7 @@ tr.src-fail td { background: var(--danger-bg); }
 .iptv-form-buttons button { padding: 8px 16px; }
 .iptv-form-actions > .iptv-hint { flex: 1 1 260px; text-align: right; }
 .iptv-editor #iptvResult { margin-top: 12px; }
+.iptv-page > #iptvResult { margin: 12px 0; }
 
 @media (max-width: 1080px) {
   .iptv-grid-core { grid-template-columns: repeat(2, minmax(0, 1fr)); }
