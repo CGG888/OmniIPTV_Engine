@@ -242,26 +242,29 @@
 
         <section class="guide-section" id="boundaries">
           <h2>能力边界：哪些今天能用，哪些还没接线</h2>
-          <p>项目把“有库代码”和“已经接入数据通路”分开记录。下表是使用前最值得知道的边界；判断一个功能是否可用，以这一条为准，而不是以配置项是否存在为准。</p>
+          <p>不说“支持一切”，这里写清楚哪些是真正接进数据通路的。项目把“有库代码”和“已经接入数据通路”分开记录；判断一个功能是否可用，以这一条为准，而不是以配置项是否存在为准。</p>
           <div class="table-wrap">
             <table class="capability-table">
               <thead><tr><th scope="col">能力</th><th scope="col">状态</th><th scope="col">说明</th></tr></thead>
               <tbody>
-                <tr><td>组播转 HTTP</td><td><span class="state state--ok">已接线</span></td><td>rtp/udp 接收，splice 零拷贝发送，/rtp /udp /live 别名。</td></tr>
-                <tr><td>单播与回看代理</td><td><span class="state state--ok">已接线</span></td><td>HTTP、RTSP 单播流；seek 侧时间参数参与请求重写。</td></tr>
-                <tr><td>FCC 单播快启与切组播</td><td><span class="state state--ok">已接线</span></td><td>支持电信制式（含中兴）。0.1.7 起带预读对齐、缺包修复、PES/时钟连续性处理与健康观察窗口。</td></tr>
-                <tr><td>运营商门户抓取</td><td><span class="state state--ok">已接线</span></td><td>17 个内置档案与 8 种认证类型（覆盖 14 个省级行政区 214 个已支持地区条目）；已开放地区与验证状态见<a href="./regions.html">支持地区</a>。</td></tr>
-                <tr><td>多网口 / 多运营商线路</td><td><span class="state state--ok">已接线</span></td><td>线路绑定独立配置抓取 / 组播 / 单播 / FCC 网卡；源元数据驱动播放选网卡与导出筛选，旧 URL 前缀兼容。</td></tr>
-                <tr><td>画质标签与探测（默认关闭）</td><td><span class="state state--ok">已接线</span></td><td>SPS 实测补缺，只补缺不覆盖已有标签；视频快照需外置 <code>ffmpeg</code>（默认关闭）。</td></tr>
-                <tr><td>M3U / JSON / TXT / EPG / 台标</td><td><span class="state state--ok">已接线</span></td><td>订阅、节目单与台标；导出标签默认 <code>$运营商-模式-画质</code>，支持按运营商 / 线路筛选。</td></tr>
+                <tr><td>组播转 HTTP</td><td><span class="state state--ok">已接线</span></td><td><code>/rtp/</code> <code>/udp/</code> <code>/live/</code> 兼容 udpxy；共享接收 + <code>splice()</code> 半零拷贝，单观众直连快路径。</td></tr>
+                <tr><td>单播与回看代理</td><td><span class="state state--ok">已接线</span></td><td>HTTP / RTSP 单播与回看代理（RTSP 302 跟随、interleaved、剥离会话认证头）；回看参数重写（<code>playseek</code> / <code>starttime</code>+<code>endtime</code> 等）；组播回看参数明确返回 409；<code>/status</code> 区分直播 / 时移 / 回看。</td></tr>
+                <tr><td>符号播放与双轨导出</td><td><span class="state state--ok">已接线</span></td><td><code>/play/&lt;频道key&gt;[/&lt;源key&gt;]</code> 稳定 key；M3U / JSON / TXT 默认 <code>legacy</code>（<code>/http/</code>、<code>/rtsp/</code>、<code>/rtp/</code>），<code>?style=play</code> 切 Key 模式；6 个入口独立开关（关闭=404）。</td></tr>
+                <tr><td>多源容错与统一源平面</td><td><span class="state state--ok">已接线</span></td><td>无数据看门狗、熔断 / 防抖与自动切源；RTSP / HTTP-TS / HLS 单播共享上游；统一健康状态见 <code>/api/diag</code> 的 <code>streaming.sources[]</code>。</td></tr>
+                <tr><td>FCC 单播快启与切组播</td><td><span class="state state--ok">已接线</span></td><td>支持电信制式（含中兴）：预读对齐、缺包修复、PES / 时钟连续性、无缝交接与健康观察；诊断见 <code>streaming.fcc</code>；官方接口 FCC 跟随门户公告自动更新。</td></tr>
+                <tr><td>运营商门户抓取</td><td><span class="state state--ok">已接线</span></td><td>17 个内置档案与 8 种认证类型（覆盖 14 个省级行政区 214 个已支持地区条目），省份 / 城市 / 运营商三级联动匹配；已开放地区与验证状态见<a href="./regions.html">支持地区</a>。</td></tr>
+                <tr><td>多网口 / 多运营商线路</td><td><span class="state state--ok">已接线</span></td><td>线路绑定独立配置抓取 / 组播 / 单播 / FCC 网卡；源元数据驱动播放选网卡与导出筛选，旧 URL 前缀兼容；补全源清单走外部公网、播放按线路走专网。</td></tr>
+                <tr><td>EPG 与台标</td><td><span class="state state--ok">已接线</span></td><td>运营商 EPG 优先叠加第三方 XMLTV / DIYP 补缺；<code>/epg.xml(.gz)</code>、<code>/epg</code>；台标官方 / 模板 / 本地 <code>/logos/&lt;key&gt;</code> 托管与自动补抓（运行时设置优先，保存校验目录）。</td></tr>
+                <tr><td>画质标签与探测（默认关闭）</td><td><span class="state state--ok">已接线</span></td><td>抓取标签优先，无标签源按流内 SPS 实测补缺（只补缺不覆盖，原标签保留为 <code>portal_tag</code>）；探测参数可热调。</td></tr>
+                <tr><td>视频快照（默认关闭）</td><td><span class="state state--ok">已接线</span></td><td>播放地址带 <code>X-Request-Snapshot: 1</code> / <code>?snapshot=1</code> 返回 JPEG 预览，失败自动回落播放流；需外置 <code>ffmpeg</code>。</td></tr>
+                <tr><td>公开媒体流资源守护</td><td><span class="state state--ok">已接线</span></td><td>空闲与最低吞吐守护，慢客户端 / 无数据流会被清理。</td></tr>
+                <tr><td>管理 API 安全边界</td><td><span class="state state--ok">已接线</span></td><td>管理鉴权 <code>off</code> / <code>write</code> / <code>all</code>（未配置 token 时受保护请求 fail-closed）；接口 / 导出脱敏；匿名上游仅允许公网目标（可配 <code>upstream_private_allowlist</code> CIDR 白名单）、DNS / 重定向后复验、剥离 <code>Cookie</code> / <code>Authorization</code> / <code>Proxy-Authorization</code>、<code>max_concurrent_upstreams=128</code>；Key 模式隐藏原始上游凭据；日志敏感 query 打码。</td></tr>
+                <tr><td>弱网 QoS FEC / Jitter（可选）</td><td><span class="state state--ok">已接线</span></td><td>RTSP 抖动缓冲、HTTP-TS 连续性检测与 SMPTE 2022-1 FEC 已接入直播播放（<code>[qos] fec_enabled</code> 默认关闭）；指标见 <code>streaming.qos</code>。</td></tr>
                 <tr><td>控制台、状态页、诊断</td><td><span class="state state--ok">已接线</span></td><td>编译期内嵌页面，管理鉴权与基础排障可用；总览 / 状态展示运营商、线路与接口，区分播放流量与线路网卡吞吐。</td></tr>
-                <tr><td>OpenWrt LuCI 集成</td><td><span class="state state--ok">已接线</span></td><td>0.1.8 起支持后台升级与进度回传；起停、自启、改端口、看 token；<code>.ipk</code> 与 <code>.apk</code> 双格式，静态 musl 二进制。</td></tr>
-                <tr><td>画质标签与探测 / 视频快照</td><td><span class="state state--ok">已接线</span></td><td>抓取标签优先，无标签源 SPS 实测补缺（只补缺不覆盖）；视频快照默认关闭，需外置 <code>ffmpeg</code>。</td></tr>
-                <tr><td>安全边界</td><td><span class="state state--ok">已接线</span></td><td>管理鉴权 <code>off</code> / <code>write</code> / <code>all</code>；接口与导出脱敏、上游 SSRF 白名单与并发上限。</td></tr>
+                <tr><td>OpenWrt LuCI 集成</td><td><span class="state state--ok">已接线</span></td><td>支持后台升级与进度回传；起停、自启、改端口、看 token；<code>.ipk</code> 与 <code>.apk</code> 双格式，静态 musl 二进制；安装 / 升级脚本。</td></tr>
                 <tr><td>华为制式 FCC</td><td><span class="state state--partial">未接入</span></td><td>协议适配尚未接入数据通路；不要把它当成可用能力。</td></tr>
                 <tr><td>时移三模 Router</td><td><span class="state state--partial">未接入</span></td><td><code>default_mode</code>、<code>local_rolling</code>、<code>http_template</code> 仍为库实现；seek 参数已接线不等于三模 Router 可用。</td></tr>
-                <tr><td>QoS FEC / Jitter（弱网播放）</td><td><span class="state state--ok">已接线</span></td><td>RTSP 抖动缓冲、HTTP-TS 连续性检测与 SMPTE 2022-1 FEC 已接入直播播放（<code>[qos] fec_enabled</code> 默认关闭）。</td></tr>
-                <tr><td>部分高级调参项</td><td><span class="state state--muted">仅解析</span></td><td><code>[splice]</code>、部分 <code>[logging]</code>、IGMP 版本/加入间隔/自动回退、部分 <code>[server.security]</code> 限流项未全部接线；以仓库配置对照文档为准。</td></tr>
+                <tr><td>部分高级调参项</td><td><span class="state state--muted">仅解析 / 库实现</span></td><td><code>[splice]</code> 调参、<code>[server.security]</code> 的 CORS 与限流（配置仅回显，启动打印 WARN）、部分 <code>[logging]</code> 键、<code>igmp_version</code> / <code>igmp_join_delay_ms</code> / <code>auto_fallback</code> 等 IGMP 调参未全部接线；逐键口径以 <code>config.toml.example</code> 的 NOTE 与仓库 <a href="https://github.com/CGG888/OmniIPTV_Engine/blob/main/tasks/docs/%E5%BC%80%E5%8F%91%E5%8F%82%E8%80%83.md" target="_blank" rel="noopener noreferrer">开发参考</a> 为准。</td></tr>
               </tbody>
             </table>
           </div>

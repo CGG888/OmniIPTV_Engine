@@ -35,59 +35,28 @@
 | | 能力 | 说明 |
 |---|------|------|
 | 📡 | **组播转 HTTP** | `/rtp/` `/udp/` `/live/`（兼容 udpxy 写法）：共享组播接收 → 每订阅者管道 → 出向 `splice()` 半零拷贝；单观众可走 socket 直连快路径；对外只开一个端口 |
-| 🔁 | **单播 / 回看代理** | `/http/*` `/rtsp/*`（含 RTSP 302 边缘跳转跟随、interleaved 模式）转发非敏感请求头并剥离会话认证头；回看参数按配置重写（`playseek` / `starttime`+`endtime` 等），支持接口级 seek profile、模板校验与源级 `catchup-supported` 声明；`/status` 区分直播 / 时移 / 回看并显示改写明细 |
-| 🔗 | **符号播放与双轨导出** | `/play/<频道key>[/<源key>][/<HLS子路径>]` 稳定 key（不随重排、重抓、改名或账号轮换漂移），运营商地址与 `accountinfo`/`rrsip`/`fcc` 由引擎服务端注入；M3U / JSON / TXT 导出保留 `play` 与 `legacy` 双轨，`?style=legacy\|play` 可切换，6 个入口各有独立开关（关闭=404） |
-| 🛡️ | **多源容错与统一源平面** | no-data 看门狗自动切源 + 熔断 / 防抖；一个频道可挂多条源（组播在前、单播在后），支持质量排序、服务地区筛选与去重；**RTSP / HTTP-TS / HLS 单播源纳入频道级共享取流**（多观众复用同一上游、HLS 清单短 TTL 缓存、回放位置隔离），统一健康状态输出到 `/api/diag` 的 `streaming.sources[]`，单播源异常同样触发自动切源并关闭旧共享上游 |
-| ⚡ | **运营商 FCC 快速换台** | `/rtp/…?fcc=<ip>:<port>`（电信 / 中兴制式）：单播预热 + 组播预加入无缝交接，交接窗口缺帧就丢弃等下一个 IDR，避免把坏窗口交给解码器；交接过程与结果可观测：`/api/diag` 的 `streaming.channels[].fcc`（阶段）、`streaming.fcc`（请求/无缝/有缺口/被拒绝/中断次数与交接耗时 avg/max）及 FCC 上下行流量 |
-| 📶 | **弱网播放 QoS（可选）** | RTSP 交织 RTP 抖动缓冲（乱序重排 + 缺口超时释放）、HTTP-TS 连续性检测（丢包/重复统计）、组播 SMPTE 2022-1 FEC 旁路（`[qos] fec_enabled` 默认关，需运营商侧支持）；指标见 `/api/diag` 的 `streaming.qos`（jitter / ts / upstream 连接与 TTFB / sharing / fec）与 `channels[].fec_*` |
-| 🏢 | **运营商门户鉴权抓取** | 内置 **17 个门户档案 / 8 种认证类型**（`eds_oauth_des3` / `json_inventory_v1` / `zte_iptvepg_des` / `zte_sh_smg` / `hwctc_3des` / `noauth_json` / `portal_login` / `epg_only`）：广东电信 EDS/OAuth（`gd`，全省 21 地市）、湖南电信 JSON 专网门户（`hn`，免账号，全省 14 市州）、四川电信（`sc`，21 地市州匹配）、海南电信（`hi`，19 市县统一 `hi` 档案，已专网实测）、上海电信（`sh`，SMG/4K 两段认证）、广东移动（`gdcm`，免认证 JSON，21 地市）、北京联通（`bj-unicom`，Portal 登录，1 市）、山东联通（`sd-unicom`，HWCTC/HWCU，16 市）、山东广电 EPG-only（`sd-epg`，16 市）、河北电信（`he-telecom`，HWCTC，11 市）、湖北电信（`hb-telecom`，Portal 登录，17 市州）、江苏电信（`js-telecom`，动态 Portal，13 市）、江苏移动（`js-mobile`，免认证 JSON，13 市）、重庆电信（`cq-telecom`，HWCTC，1 市）、贵州电信（`gz-telecom`，Portal/frameset，9 市州）、江西电信（`jx-telecom`，HWCTC，11 市）、吉林电信（`jl-telecom`，HWCTC，9 市州）→ 标准 M3U；控制台新增运营商来源改为省份 / 城市 / 运营商三级联动自动匹配档案；统一抓取传输层（显式代理 > 环境代理 > 直连、代理认证、TLS 策略、超时重试、代理不可用直连回退，`OMNI_FETCH_*` 可覆盖），运营商门户不走代理；自动识别门户 FCC（官方接口跟随门户公告自动更新）与回看模板，支持按 `interval_min` 定时重抓并替换频道库；频道名称归一化、重复频道合并与九组重分组；实机验证与限制见[地区支持说明](tasks/docs/地区支持说明.md) |
-| 🗓️ | **EPG 与台标** | 运营商 EPG Provider（自动关联官方 EDS / 湖南门户接口、优先级最高）叠加第三方 XMLTV 补缺，支持每 Provider 定时抓取与随官方源联动；`/epg.xml(.gz)`、DIYP `/epg`、本地台标托管 `/logos/<key>` 与台标自动补抓（拼写变体重试；补全源可配置或继承同地区官方台标模板） |
-| 📺 | **播放列表** | `/iptv.m3u`（`/iptv.m3u8` 同义）、`/iptv.json`、`/iptv.txt`（`频道名,URL` 纯文本，支持分组头开关）；支持 `?style=legacy\|play`、`?region=<地区码>`、`?base=`，M3U 另有 `?simple=1` / `?name=indexed`；对外接口页按 M3U / JSON / TXT 分子 Tab；导出标签默认 `$运营商-模式-画质`（如 `$电信-组播-HD`），规则可配（`export_label_enabled` / `export_label_template`，占位符 `{operator}` `{tag}` `{mode}` `{quality}` `{qname}`）；导出支持 `?operator=` / `?line=` 按运营商或线路筛选（缺元数据的源默认剔除，`include_untagged=1` 保留） |
-| 🏷️ | **画质标签与探测（探测默认关闭）** | 每源尾标统一 `<运营商>-<模式>-<画质>`（如 `电信-组播-HD`；无运营商时省略为 `组播-HD`，不含帧率）：抓取 / 导入已带标签直接使用，无标签源通过流内 SPS 实测补缺（H.264 / HEVC 原生解析，支持组播 / RTSP 单播 / FCC 快启 / HLS）；`POST /api/channels/:id/quality-probe` 与批量端点默认只补缺、`?all=1` 全量重测（原标签保留为 `portal_tag`）；`[network] quality_probe_enabled` / `quality_probe_timeout_ms` / `quality_probe_concurrency` 可在设置页热调；启动时自动把旧 `<模式>-<画质>-<NN>fps` 尾标规范化为新格式 |
-| 🎞️ | **视频快照（默认关闭）** | 播放器在播放地址带 `X-Request-Snapshot: 1` / `Accept: image/jpeg` / `?snapshot=1` 返回 JPEG 预览图，失败自动回落播放流；需外置 `ffmpeg`，`[snapshot]` 可调并发、超时、缓存与缩放 |
-| 🖥️ | **控制台 / 状态页** | `/console` 管频道（编辑、编辑锁、合并重复频道）、运营商鉴权与定时抓取、EPG / 台标、播放与网络设置（含流资源约束）、配置备份恢复；`/status` 看实时播放会话、流量、设备负载与回看改写；二者编译期内嵌 |
-| 🔒 | **安全边界** | 管理鉴权 `off` / `write`（默认） / `all`，未配置 token 时受保护请求 fail-closed；接口列表/详情、预览与导出脱敏；匿名上游仅允许公网目标（可配 `upstream_private_allowlist` CIDR 白名单），DNS/重定向后复验，剥离 `Cookie` / `Authorization` / `Proxy-Authorization`，`max_concurrent_upstreams=128`；Key 模式（`play`）可隐藏原始上游凭据；日志敏感 query 打码 |
-| 🧩 | **OpenWrt 集成** | LuCI「服务 → OmniIPTV」壳：起停、自启、改端口、看 token、检查更新 / 在线升级、卸载；`.ipk`（opkg / iStoreOS）与 `.apk`（OpenWrt 25.12+）双格式；静态 musl 二进制；一键安装脚本与局域网镜像 / 离线目录回退 |
+| 🔁 | **单播 / 回看代理** | `/http/*` `/rtsp/*` 转发（RTSP 302 跟随、interleaved、剥离会话认证头）；回看参数按配置重写，支持接口级 seek profile 与源级 `catchup-supported` 声明；`/status` 区分直播 / 时移 / 回看 |
+| 🔗 | **符号播放与双轨导出** | `/play/<频道key>[/<源key>]` 稳定 key，上游地址与凭据由服务端注入；M3U / JSON / TXT 默认 `legacy`（`/http/`、`/rtsp/`、`/rtp/`），`?style=play` 切换 Key 模式；6 个入口独立开关 |
+| 🛡️ | **多源容错与统一源平面** | 无数据看门狗、熔断与自动切源；组播 / RTSP / HTTP-TS / HLS 共享上游；统一健康状态输出到 `/api/diag` 的 `streaming.sources[]` |
+| ⚡ | **运营商 FCC 快速换台** | 电信 / 中兴制式：单播预热 + 组播预加入无缝交接，缺帧等下一个 IDR；交接诊断见 `streaming.fcc`；官方接口 FCC 跟随门户公告自动更新 |
+| 📶 | **弱网播放 QoS（可选）** | RTSP 抖动缓冲、HTTP-TS 连续性检测、组播 SMPTE 2022-1 FEC（`[qos] fec_enabled` 默认关）；指标见 `streaming.qos` |
+| 🏢 | **运营商门户鉴权抓取** | 内置 **17 个门户档案 / 8 种认证类型**（电信 / 移动 / 联通 / 广电），控制台按省份 / 城市 / 运营商三级联动匹配；支持定时抓取、FCC 与回看模板识别、频道归一化与九组重分组；详见[支持地区](https://cgg888.github.io/OmniIPTV_Engine/regions.html) |
+| 🗓️ | **EPG 与台标** | 运营商 EPG 优先叠加第三方 XMLTV 补缺；`/epg.xml(.gz)`、DIYP `/epg`、本地台标托管 `/logos/<key>` 与自动补抓 |
+| 📺 | **播放列表** | `/iptv.m3u`、`/iptv.json`、`/iptv.txt`；支持 `?style=legacy\|play`、`?region=`、`?operator=`、`?line=`、`?base=` 等；导出标签默认 `$运营商-模式-画质`，规则可配 |
+| 🏷️ | **画质标签与探测（默认关闭）** | 每源标签统一 `<运营商>-<模式>-<画质>`；无标签源按流内 SPS 实测补缺（只补缺不覆盖），探测参数可在设置页热调 |
+| 🎞️ | **视频快照（默认关闭）** | 播放地址带 `X-Request-Snapshot: 1` / `?snapshot=1` 返回 JPEG 预览；需外置 `ffmpeg`，失败自动回落播放流 |
+| 🖥️ | **控制台 / 状态页** | `/console` 管理频道、运营商鉴权、EPG / 台标与网络设置；`/status` 查看实时会话、流量与设备负载；二者编译期内嵌 |
+| 🔒 | **安全边界** | 管理鉴权 `off` / `write` / `all`；接口与导出脱敏、上游 SSRF 白名单与并发上限；Key 模式隐藏原始上游凭据；日志敏感 query 打码 |
+| 🧩 | **OpenWrt 集成** | LuCI「服务 → OmniIPTV」壳：起停、自启、改端口、看 token、在线升级、卸载；`.ipk` 与 `.apk` 双格式静态 musl 二进制；一键安装脚本 |
 
 ## 🧪 实测与支持环境
 
-| 地区 / 运营商 | 支持状态 | 说明 |
-|---|---|---|
-| **广东东莞电信**（主测试线路） | ✅ 实机验证 | 中兴制式 EDS/OAuth（账号 + 密码 + 机顶盒 MAC）：运营商鉴权抓取、频道库自动更新、组播 + FCC 起播、回看 / 时移、EPG 与台标；接口「服务地区」填 `DG`，导出可用 `?region=DG`；实测门户返回 181 个频道 |
-| **广东广州电信** | ✅ 支持（与东莞共用广东电信 EDS 入口） | 华为 HWCTC（EC6108V9，`stbType=EC6108V9_pub_gdydx_toEPG`）：抓包观测链路为 `authLoginHWCTC.jsp` → `ValidAuthenticationHWCTC.jsp` → `getchannellistHWCTC.jsp`，未观测到 `oauth/v2`；最近抓取 182 个频道，库内 222 频道 / 447 条源（组播 265 + 单播 RTSP 182），EPG 180/222、台标 128/222 待补；接口填账号 / 密码 / 机顶盒 MAC，**服务地区填 `GZ`**（导出 `?region=GZ`），需要单独入口时可在「EDS 地址」覆盖；`bind_interface` 指向 IPTV 口（IPoE）；抓包仅含请求方向，EDS 302 / 鉴权响应侧为间接验证 |
-| **广东其他 19 地市电信** | 🟡 已开放匹配 | `gd` 全省 21 地市已开放电信匹配；其他地市需按当地线路自测 |
-| **广东移动（全省 21 地市）** | 🟡 已开放匹配，适配器已实现 | 档案 `gdcm`（`noauth_json` 免认证 JSON：`getAllChannel2.json` + 备用 `getAllChannel.json`；EPG `/epg/api/channel/<code>` 走第三方 XMLTV/DIYP）；21 地市默认启用（`supported=1`），待当地实机验证 |
-| **湖南常德电信** | ✅ 实机验证 | 中兴 / 芒果专网 JSON 门户（`portal_region=hn`，免账号，需 `bind_interface` 指向 IPTV 专网口 `10.255.9.200`）：官方频道清单 210 个（常德市 + 9 区县 `areaCode` 合并）、EPG 试抓 76 条 / 2 天、官方台标 `logoImg`；组播播放、FCC 快启、回看 / 时移通过；自动刷新待持续观察 |
-| **湖南其他 13 市州电信** | 🟡 已开放匹配 | `hn` 全省 14 市州已开放电信匹配；其他市州需补当地 `areaCode` / 门户核实与线路自测 |
-| **湖南常德移动 / 联通** | ⛔ 占位未开放 | 目录占位条目（`supported=0`），可在控制台「运营商数据」编辑对应条目打开「已支持」并配置档案后自测 |
-| **四川全省 21 地市州电信** | 🟡 仅匹配开放，认证适配待接入 | 内置 `sc` 档案并开放全省匹配（默认回退成都 `510100`），沿用现有 `eds_oauth_des3` 端点配置；四川电信实际为 HWCTC/EDS（3DES-ECB 8 位 key、`getTvodData.jsp` EPG），专用档案与实机验证尚未完成，暂不能视为可用抓取通道 |
-| **海南 · 全省 19 个市县电信** | ✅ 已专网实测（贡献者 PR #6） | 内置 `hi` 档案与 `zte_iptvepg_des` 适配器（DES-ECB Authenticator：`getencrypttoken.jsp → auth.jsp → funcportalauth.jsp`、`jsSetConfig('Channel')`、`prevueList.jsp` EPG）；全省 19 个市县（海口 / 三亚 / 三沙 / 儋州及 15 个县级市县）已开放并统一引用 `hi` 档案；贡献者 @stackia 在海南电信专网实测并通过 PR #6 修复 GBK 频道名、`ChannelSDP` 单播回看源、FCC 识别与 EPG 并发 / 过期重登录；回看需放行 `10.255.0.0/16`，升级后需重抓频道 / EPG |
-| **上海 · 上海（`SH/310100`）** | 🟡 已开放匹配，适配器待实机验证 | 内置 `sh` 档案与 `zte_sh_smg` 适配器（`4kLogAuth.do → ottauth` AES-128-ECB/MD5 + RSA PKCS1v15 签名 → `funcportalauth.jsp`、`channelArray` / `epg7getChannelByAjax.jsp`）；`SH/310100` 电信地区已启用匹配，`rsa_private_key_pem` 需在档案配置填入，仍需上海电信专网实测确认；当前不可视为已实机验证的抓取通道 |
-| **北京 · 北京联通（1 市）** | 🟡 已开放匹配，适配器已实现 | 档案 `bj-unicom`（`portal_login` 配置驱动：登录 → `channelAcquire` JSON 频道 → `getPlayURL4UIOS` / `schedules`）；默认启用（`supported=1`），登录路径 / 字段需按当地抓包校准，待实机验证 |
-| **山东 · 山东联通（16 市）** | 🟡 已开放匹配，适配器已实现 | 档案 `sd-unicom`（`hwctc_3des`，HWCTC/HWCU 路径：`authLoginHWCU.jsp → getchannellistHWCU.jsp`）；`key_source=fixed`、`key_mode=des8` 需填 `fixed_key`；16 市默认启用，待实机验证 |
-| **山东 · 山东广电（16 市，EPG-only）** | 🟡 已开放匹配，EPG-only | 档案 `sd-epg`（`epg_only`）：频道抓取不适用，配置 `epg_xmltv_url` 后由 EPG 算子拉取 XMLTV 入库，也可作外部 XMLTV / DIYP provider；16 市默认启用，待实机验证 |
-| **河北 · 河北电信（11 市）** | 🟡 已开放匹配，适配器已实现 | 档案 `he-telecom`（`hwctc_3des`，固定 key `000000` / `999999`）；11 市默认启用，待实机验证 |
-| **湖北 · 湖北电信（17 市州）** | 🟡 已开放匹配，适配器已实现 | 档案 `hb-telecom`（`portal_login` 配置驱动，`platform_base=121.60.255.6:8080`：登录 → 频道 JSON）；17 市州默认启用，路径 / 字段需按当地抓包校准，待实机验证 |
-| **江苏 · 江苏电信（13 市）** | 🟡 已开放匹配，适配器已实现 | 档案 `js-telecom`（`portal_login` 动态 Portal / Session：登录 → 频道 JSON）；13 市默认启用，路径 / 字段需按当地抓包校准，待实机验证 |
-| **江苏 · 江苏移动（13 市）** | 🟡 已开放匹配，适配器已实现 | 档案 `js-mobile`（`noauth_json` 免认证 JSON）；需补 `channels_url`，13 市默认启用，待实机验证 |
-| **重庆 · 重庆电信（1 市）** | 🟡 已开放匹配，适配器已实现 | 档案 `cq-telecom`（`hwctc_3des`，STB `EC6108V9U`）；默认启用，待实机验证 |
-| **贵州 · 贵州电信（9 市州）** | 🟡 已开放匹配，适配器已实现 | 档案 `gz-telecom`（`portal_login` frameset 门户：抓包参数直取 `frameset_builder.jsp` 并解析 `jsSetConfig` / `CTCSetConfig`）；9 市州默认启用，路径 / 字段需按当地抓包校准，待实机验证 |
-| **江西 · 江西电信（11 市）** | 🟡 已开放匹配，适配器已实现 | 档案 `jx-telecom`（`hwctc_3des`，`key_source=password`，ITV 密码补 0 到 24 字节）；11 市默认启用，待实机验证 |
-| **吉林 · 吉林电信（9 市州）** | 🟡 已开放匹配，适配器已实现 | 档案 `jl-telecom`（`hwctc_3des`，STB `EC6108V9`，接口 / 参数待按地市补充）；9 市州默认启用，待实机验证 |
-| **广东东莞 / 广州联通** | ⛔ 占位未开放 | 目录占位条目（`supported=0`），可在控制台「运营商数据」编辑对应条目打开「已支持」并配置档案后自测 |
-| **其他省份 / 地市 / 运营商** | ⛔ 未内置适配 | 电信 / 联通 / 移动 / 广电等平台差异大；可在接口中填当地 `eds_url`、`dns_server`、`service_region` 自测，并按 [Issue #4](https://github.com/CGG888/OmniIPTV_Engine/issues/4) 的 L0–L8 分层方法提交脱敏体检报告 |
+各运营商与地区的门户档案、覆盖范围、验证状态与配置差异统一维护在：
 
-> 截至 2027-01-01，代码已内置 **17 个门户档案**（`gd` / `hn` / `sc` / `hi` / `sh` / `gdcm` / `bj-unicom` / `sd-unicom` / `sd-epg` / `he-telecom` / `hb-telecom` / `js-telecom` / `js-mobile` / `cq-telecom` / `gz-telecom` / `jx-telecom` / `jl-telecom`）与 **8 种认证类型**（`eds_oauth_des3` / `json_inventory_v1` / `zte_iptvepg_des` / `zte_sh_smg` / `hwctc_3des` / `noauth_json` / `portal_login` / `epg_only`）；全国省市目录共 14 个省级行政区 218 条地区条目，其中 **214 条 `supported=1`**（电信 12 省 147 城、移动 2 省 34 城、联通 2 省 17 城、广电 1 省 16 城），4 条占位 `supported=0`（广东东莞 / 广州联通、湖南常德移动 / 联通，可在控制台「运营商数据」编辑地区条目打开「已支持」开关启用）。新增档案与地区条目默认启用，适配器已实现但除广东 / 湖南 / 海南已有实机验证记录外，其余地区仍待当地线路实测与档案配置校准（`portal_login` 路径 / 字段、`noauth_json` 的 `channels_url`、`hwctc_3des` 的 EDS / key、`epg_only` 的 `epg_xmltv_url` 等）。广东电信 IPTV（天翼高清 / 粤TV）各地市共用默认 EDS 入口 `http://eds.iptv.gd.cn:8082/EDS/jsp/AuthenticationURL`，按账号选择「服务地区」即可隔离导出；东莞（中兴）与广州（华为 HWCTC）制式差异及实测细节见 [Issue #4 评论 #1](https://github.com/CGG888/OmniIPTV_Engine/issues/4#issuecomment-7950583360)。未列出的地区不代表技术上不可配置，但未经本项目实机验证；完整状态、限制与未接线项见[地区支持说明](tasks/docs/地区支持说明.md)（同步自 [Issue #5](https://github.com/CGG888/OmniIPTV_Engine/issues/5)）。可用能力随地区、机顶盒制式、IPTV 专网 / VLAN 与运营商策略而异；华为制式 FCC、时移三模路由等未接线项见下节。
+- 🌐 **官网支持地区页（推荐）**：[cgg888.github.io/OmniIPTV_Engine/regions.html](https://cgg888.github.io/OmniIPTV_Engine/regions.html)
+- 📄 **地区支持说明（仓库文档）**：[tasks/docs/地区支持说明.md](https://github.com/CGG888/OmniIPTV_Engine/blob/main/tasks/docs/%E5%9C%B0%E5%8C%BA%E6%94%AF%E6%8C%81%E8%AF%B4%E6%98%8E.md)
 
-## ⚠️ 能力边界
-
-不说"支持一切"，这里写清楚哪些是真正接进数据通路的：
-
-| 已接线 | 仅解析 / 库实现，未接线 |
-|---|---|
-| 组播 / 单播 / 回看代理（含组播回看参数 409 明确拒绝、RTSP 302 跟随、回看诊断）、符号 `/play` 与稳定 key、M3U / JSON / TXT 双轨导出与 6 个入口开关、多源容错与统一源平面（RTSP / HTTP-TS / HLS 共享上游、统一健康 `streaming.sources[]`、单播源自动切源）、FCC（电信·中兴制式，含 `streaming.fcc` 聚合诊断）、运营商门户鉴权抓取（17 档案 / 8 认证类型）与定时更新、运营商 EPG 优先叠加与第三方补缺、频道归一化 / 合并重复频道 / 九组重分、视频快照（需外置 `ffmpeg`，默认关闭）、公开媒体流资源守护（空闲 / 最低吞吐）、管理 API 鉴权 / 脱敏 / SSRF 边界 / 上游并发硬上限、画质标签（抓取优先 + SPS 探测补缺）、EPG 导出与台标本地托管（运行时设置优先于 `config.toml`，保存时校验目录）、弱网 QoS（RTSP 抖动缓冲 / HTTP-TS 连续性 / 可选 SMPTE 2022-1 FEC，`[qos] fec_enabled` 默认关）、控制台与状态页、LuCI 壳与安装 / 升级脚本 | 华为制式 FCC、时移三模 Router（`default_mode` / `local_rolling` / `http_template`）、`[splice]` 调参、`[server.security]` 的 CORS 与限流（配置仅回显，不改变行为；启动时打印 WARN）、部分 `[logging]` 键、`igmp_version` / `igmp_join_delay_ms` / `auto_fallback` 等 IGMP 调参 |
-
-逐键口径以 `config.toml.example` 的 NOTE 与 [开发参考](tasks/docs/开发参考.md) 为准。
+> 内置 17 个门户档案 / 8 种认证类型，覆盖 14 个省级行政区 214 个已支持地区条目；未列出的地区不代表不可配置，欢迎按 [Issue #4](https://github.com/CGG888/OmniIPTV_Engine/issues/4) 反馈。
 
 ## 🚀 快速开始
 
