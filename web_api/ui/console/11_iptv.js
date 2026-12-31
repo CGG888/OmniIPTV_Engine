@@ -36,7 +36,10 @@
       return { profile_id: parts[0], province_code: parts[1], city_code: parts[2], operator: parts[3] };
     }
     // Legacy fallback when the catalog has not loaded yet.
-    return { profile_id: raw || "gd", province_code: "GD", city_code: raw === "hn" ? "430700" : "441900", operator: "telecom" };
+    var fallbackProfile = raw || "gd";
+    var fallbackProvince = fallbackProfile === "hn" ? "HN" : (fallbackProfile === "sc" ? "SC" : "GD");
+    var fallbackCity = fallbackProfile === "hn" ? "430700" : (fallbackProfile === "sc" ? "510100" : "441900");
+    return { profile_id: fallbackProfile, province_code: fallbackProvince, city_code: fallbackCity, operator: "telecom" };
   }
   function loadPortalCatalog() {
     return fetch("/api/portal/profiles", { cache: "no-store" })
@@ -335,7 +338,7 @@
     var selPortal = portalSelection();
     var profile = portalProfile(selPortal.profile_id);
     var needsCreds = !supplement && portalAuthKind(selPortal.profile_id) === "eds_oauth_des3";
-    var regionLabel = profile ? profile.name : (selPortal.profile_id === "hn" ? "湖南电信（常德）" : "广东电信（东莞 / 广州）");
+    var regionLabel = profile ? profile.name : (selPortal.profile_id === "hn" ? "湖南电信（全省）" : (selPortal.profile_id === "sc" ? "四川电信（全省）" : "广东电信（全省）"));
     if (supplement) el("iptvReplace").checked = true;
     Array.prototype.forEach.call(document.querySelectorAll("[data-iptv-official-only]"), function (n) {
       n.style.display = supplement ? "none" : (n.getAttribute("data-iptv-display") || "");
@@ -527,7 +530,7 @@
       var legacyOfficial = !isSupplement && it.auth_mode !== "eds";
       var itProfile = portalProfile(it.portal_region);
       var needsCreds = isEds && portalAuthKind(it.portal_region) === "eds_oauth_des3";
-      var regionLabel = itProfile ? itProfile.name : (it.portal_region === "hn" ? "湖南电信（常德）" : "广东电信（东莞 / 广州）");
+      var regionLabel = itProfile ? itProfile.name : (it.portal_region === "hn" ? "湖南电信（全省）" : (it.portal_region === "sc" ? "四川电信（全省）" : "广东电信（全省）"));
       if (itProfile && it.city_code) regionLabel += " · 城市 " + (it.city_code);
       var displayName = friendlyName(it);
       var roleChip = '<span class="iptv-chip is-role">' + (isSupplement ? "地方补全源" : "官方源") + "</span>";

@@ -6663,3 +6663,20 @@ reqwest 默认读取 `HTTP_PROXY`/`HTTPS_PROXY`/`ALL_PROXY`/`NO_PROXY`，路由�
 - 2026-12-31 15:55：步骤1-3完成——`split_iface_prefix` 抽取并补单测 `parses_the_per_line_multicast_nic_prefix_and_fcc_iface`；WSL 全量测试 490 passed（61/132/10/286/1）。
 - 2026-12-31 16:00：步骤4完成——amd64 包 `omniiptv-engine-0.1.12-local-8af4ef7-openwrt-amd64.tar.gz`（6,981,328 B，二进制 sha256 `e9843cff…`），部署设备 192.168.88.254:8091（备份 `/root/omni-backups/pre-perline-iface-20261231-155705`，PID 3728→3907）；实机 `/rtp/pppoe-IPTV@239.77.0.86:5146` 200 / 6.5 MB TS、带 `fcc`+`fcc_iface` 200 / 6.5 MB TS、`/play/CCTV1` 200 / 7.9 MB TS、非法接口前缀 `eth%201@` 返回 400；`/api/health` ok、m3u 581 条。
 - 2026-12-31 16:00：步骤5完成——更新更新日志/台账/记忆并提交推送。
+
+# 三省电信全省匹配范围开放（2026-12-31）
+
+## 背景
+将四川电信、广东电信、湖南电信的匹配范围统一调整为支持全省，严格沿用 `portal_profiles` + `portal_regions(supported)` 现有匹配逻辑，不新增匹配分支。
+
+## 任务清单
+- [x] 1. [web_api] `gd` 21 地市、`hn` 14 市州全部 supported=true；新增 `sc` 内置档案与 21 地市州（全部 supported），沿用现有 `eds_oauth_des3` 端点配置；默认回退增加成都
+- [x] 2. [ui] 控制台运营商地区下拉与标签更新为全省并增加四川
+- [x] 3. [test] 新增全省覆盖与旧默认兼容单测；WSL 全量 491 passed
+- [x] 4. [device] amd64 musl 构建部署 192.168.88.254:8091，验证 56 个电信地区生效、GD/SC/HN 解析与不支持提示、legacy 回归
+- [x] 5. [docs] 更新记录并提交推送
+
+## Review
+- 2026-12-31 16:20：步骤1-3完成——`portal_profiles.rs` 三省 56 地区全 supported、新增 `sc` 档案与默认回退；`index.html`/`11_iptv.js` 更新；新增 `seeds_province_wide_telecom_coverage_for_gd_hn_sc` 并扩展解析/旧默认测试；全量 491 passed。
+- 2026-12-31 16:22：步骤4完成——amd64 包二进制 sha256 `de7e9db9…`（15,178,216 B），部署设备（备份 `/root/omni-backups/pre-province-wide-20261231-161826`，PID 22152）；实机 `/api/portal/profiles`：profiles gd/hn/sc，GD/HN/SC 电信 supported 21/14/21（共 56）；auth-test GD 深圳/SC 绵阳通过地区解析进入账号校验，HN 长沙进入专网探测；移动仍提示暂不支持；legacy-3、m3u 581、`/play/CCTV1` 正常。
+- 2026-12-31 16:22：步骤5完成——更新更新日志/台账/记忆并提交推送。

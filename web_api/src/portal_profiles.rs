@@ -3,7 +3,7 @@
 //! The engine only implements generic portal transport/auth primitives
 //! (`auth_kind`); every concrete operator lives in `portal_profiles` and its
 //! supported cities in `portal_regions`. Both tables are seeded with the
-//! built-in Guangdong (DG/GZ) and Hunan (Changde) entries on first boot and can
+//! built-in Guangdong, Hunan and Sichuan telecom entries on first boot and can
 //! be extended or edited from the console without rebuilding the binary.
 //!
 //! Unsupported cities deliberately return an actionable message asking the
@@ -671,12 +671,18 @@ async fn find_region_by_city(
     Ok(None)
 }
 
-/// Seed built-in profiles and the Guangdong/Hunan city catalog once. Existing
-/// rows (including console edits) are never overwritten.
+/// Seed built-in profiles and the Guangdong/Hunan/Sichuan city catalog once.
+/// Existing rows (including console edits) are never overwritten.
 pub async fn seed_builtins(db: &SqlitePool) -> Result<(), String> {
     let now = now_ms();
     let gd_config = json!({
         "eds_url": "http://eds.iptv.gd.cn:8082/EDS/jsp/AuthenticationURL",
+        "authorize_path": "/EPG/oauth/v2/authorize",
+        "token_path": "/EPG/oauth/v2/token",
+        "channel_list_path": "/EPG/jsp/getchannellistHWCTC.jsp"
+    });
+    let sc_config = json!({
+        "eds_url": "http://182.138.3.142:8082/EDS/jsp/AuthenticationURL",
         "authorize_path": "/EPG/oauth/v2/authorize",
         "token_path": "/EPG/oauth/v2/token",
         "channel_list_path": "/EPG/jsp/getchannellistHWCTC.jsp"
@@ -696,7 +702,7 @@ pub async fn seed_builtins(db: &SqlitePool) -> Result<(), String> {
         "playbill_max_day": 14,
         "playbill_max_span": 15
     });
-    let builtins: [(&str, &str, &str, &str, &str, &str, &Value, &str); 2] = [
+    let builtins: [(&str, &str, &str, &str, &str, &str, &Value, &str); 3] = [
         (
             "gd",
             "广东电信（中兴 EDS/OAuth）",
@@ -705,17 +711,27 @@ pub async fn seed_builtins(db: &SqlitePool) -> Result<(), String> {
             AUTH_KIND_EDS_OAUTH_DES3,
             "GD",
             &gd_config,
-            "东莞、广州已开放市级支持；其他广东城市需实测反馈后再升级。",
+            "广东全省（21 个地市）已开放电信支持。",
         ),
         (
             "hn",
-            "湖南电信（常德 中兴/芒果 JSON 门户）",
+            "湖南电信（中兴/芒果 JSON 门户）",
             "telecom",
             "中兴/芒果",
             AUTH_KIND_JSON_INVENTORY,
             "HN",
             &hn_config,
-            "当前仅开放常德；其他湖南城市需实测反馈后再升级。",
+            "湖南全省（14 个市州）已开放电信支持。",
+        ),
+        (
+            "sc",
+            "四川电信（华为 HWCTC/EDS）",
+            "telecom",
+            "华为",
+            AUTH_KIND_EDS_OAUTH_DES3,
+            "SC",
+            &sc_config,
+            "四川全省（21 个地市州）已开放电信支持；HWCTC 专用认证适配待后续接入。",
         ),
     ];
     for (id, name, operator, platform, auth_kind, province, config, notes) in builtins {
@@ -746,26 +762,26 @@ pub async fn seed_builtins(db: &SqlitePool) -> Result<(), String> {
     // (province_code, province_name, city_code, city_alias, city_name, profile, supported)
     let gd_cities: [(&str, &str, bool); 21] = [
         ("440100", "GZ", true),
-        ("440200", "SG", false),
-        ("440300", "SZ", false),
-        ("440400", "ZH", false),
-        ("440500", "ST", false),
-        ("440600", "FS", false),
-        ("440700", "JM", false),
-        ("440800", "ZJ", false),
-        ("440900", "MM", false),
-        ("441200", "ZQ", false),
-        ("441300", "HZ", false),
-        ("441400", "MZ", false),
-        ("441500", "SW", false),
-        ("441600", "HY", false),
-        ("441700", "YJ", false),
-        ("441800", "QY", false),
+        ("440200", "SG", true),
+        ("440300", "SZ", true),
+        ("440400", "ZH", true),
+        ("440500", "ST", true),
+        ("440600", "FS", true),
+        ("440700", "JM", true),
+        ("440800", "ZJ", true),
+        ("440900", "MM", true),
+        ("441200", "ZQ", true),
+        ("441300", "HZ", true),
+        ("441400", "MZ", true),
+        ("441500", "SW", true),
+        ("441600", "HY", true),
+        ("441700", "YJ", true),
+        ("441800", "QY", true),
         ("441900", "DG", true),
-        ("442000", "ZS", false),
-        ("445100", "CZ", false),
-        ("445200", "JY", false),
-        ("445300", "YF", false),
+        ("442000", "ZS", true),
+        ("445100", "CZ", true),
+        ("445200", "JY", true),
+        ("445300", "YF", true),
     ];
     let gd_names = [
         "广州", "韶关", "深圳", "珠海", "汕头", "佛山", "江门", "湛江", "茂名", "肇庆", "惠州",
@@ -776,20 +792,20 @@ pub async fn seed_builtins(db: &SqlitePool) -> Result<(), String> {
             .await?;
     }
     let hn_cities: [(&str, &str, bool); 14] = [
-        ("430100", "CS", false),
-        ("430200", "ZZ", false),
-        ("430300", "XT", false),
-        ("430400", "HY", false),
-        ("430500", "SY", false),
-        ("430600", "YY", false),
+        ("430100", "CS", true),
+        ("430200", "ZZ", true),
+        ("430300", "XT", true),
+        ("430400", "HY", true),
+        ("430500", "SY", true),
+        ("430600", "YY", true),
         ("430700", "CD", true),
-        ("430800", "ZJJ", false),
-        ("430900", "YYI", false),
-        ("431000", "CZ", false),
-        ("431100", "YZ", false),
-        ("431200", "HH", false),
-        ("431300", "LD", false),
-        ("433100", "XX", false),
+        ("430800", "ZJJ", true),
+        ("430900", "YYI", true),
+        ("431000", "CZ", true),
+        ("431100", "YZ", true),
+        ("431200", "HH", true),
+        ("431300", "LD", true),
+        ("433100", "XX", true),
     ];
     let hn_names = [
         "长沙", "株洲", "湘潭", "衡阳", "邵阳", "岳阳", "常德", "张家界", "益阳", "郴州",
@@ -797,6 +813,37 @@ pub async fn seed_builtins(db: &SqlitePool) -> Result<(), String> {
     ];
     for (i, (code, alias, supported)) in hn_cities.iter().enumerate() {
         seed_region(db, "HN", "湖南", code, alias, hn_names[i], "telecom", "hn", *supported, now)
+            .await?;
+    }
+    let sc_cities: [(&str, &str, bool); 21] = [
+        ("510100", "CD", true),
+        ("510300", "ZG", true),
+        ("510400", "PZH", true),
+        ("510500", "LZ", true),
+        ("510600", "DY", true),
+        ("510700", "MY", true),
+        ("510800", "GY", true),
+        ("510900", "SN", true),
+        ("511000", "NJ", true),
+        ("511100", "LS", true),
+        ("511300", "NC", true),
+        ("511400", "MS", true),
+        ("511500", "YB", true),
+        ("511600", "GA", true),
+        ("511700", "DZ", true),
+        ("511800", "YA", true),
+        ("511900", "BZ", true),
+        ("512000", "ZY", true),
+        ("513200", "AB", true),
+        ("513300", "GZ", true),
+        ("513400", "LSH", true),
+    ];
+    let sc_names = [
+        "成都", "自贡", "攀枝花", "泸州", "德阳", "绵阳", "广元", "遂宁", "内江", "乐山",
+        "南充", "眉山", "宜宾", "广安", "达州", "雅安", "巴中", "资阳", "阿坝", "甘孜", "凉山",
+    ];
+    for (i, (code, alias, supported)) in sc_cities.iter().enumerate() {
+        seed_region(db, "SC", "四川", code, alias, sc_names[i], "telecom", "sc", *supported, now)
             .await?;
     }
     crate::region_catalog::seed(db).await?;
@@ -957,6 +1004,7 @@ pub async fn resolve_portal(
             city = match profile.id.as_str() {
                 "gd" => "441900".to_string(), // historical Dongguan default
                 "hn" => "430700".to_string(), // Changde
+                "sc" => "510100".to_string(), // Chengdu
                 _ => {
                     let rows = list_regions(db).await?;
                     let supported: Vec<_> = rows
@@ -1130,6 +1178,7 @@ pub async fn migrate_legacy_line_bindings(
                 city = match profile.id.as_str() {
                     "gd" => "441900".to_string(),
                     "hn" => "430700".to_string(),
+                    "sc" => "510100".to_string(),
                     _ => String::new(),
                 };
             }
@@ -2395,11 +2444,62 @@ mod tests {
         assert_eq!(gz.city_name, "广州");
         let cd = resolve_portal(&db, "hn", "HN", "CD", "telecom", "").await.unwrap();
         assert_eq!(cd.city_name, "常德");
+        // Province-wide: any city in GD/HN/SC telecom resolves to its profile.
+        let sz = resolve_portal(&db, "gd", "GD", "SZ", "telecom", "").await.unwrap();
+        assert_eq!(sz.city_name, "深圳");
+        let cs = resolve_portal(&db, "hn", "HN", "CS", "telecom", "").await.unwrap();
+        assert_eq!(cs.city_name, "长沙");
+        let my = resolve_portal(&db, "sc", "SC", "510700", "telecom", "").await.unwrap();
+        assert_eq!(my.city_name, "绵阳");
+        assert_eq!(my.profile.id, "sc");
+        let cd_sc = resolve_portal(&db, "sc", "SC", "CD", "telecom", "").await.unwrap();
+        assert_eq!(cd_sc.city_name, "成都");
+        let ls_sc = resolve_portal(&db, "sc", "SC", "LS", "telecom", "").await.unwrap();
+        assert_eq!(ls_sc.city_name, "乐山");
+        let lsh = resolve_portal(&db, "sc", "SC", "LSH", "telecom", "").await.unwrap();
+        assert_eq!(lsh.city_name, "凉山");
 
-        let err = resolve_portal(&db, "gd", "GD", "SZ", "telecom", "").await.unwrap_err();
+        // Other operators remain unsupported outside their tested rows.
+        let err = resolve_portal(&db, "gd", "GD", "SZ", "mobile", "").await.unwrap_err();
         assert!(err.contains("暂不支持"), "{err}");
         assert!(err.contains("issues/4"), "{err}");
         assert!(err.contains("自行测试"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn seeds_province_wide_telecom_coverage_for_gd_hn_sc() {
+        let db = pool().await;
+        let rows: Vec<(String, String, i64)> = sqlx::query_as(
+            "SELECT province_code, city_code, supported FROM portal_regions
+             WHERE operator = 'telecom' AND province_code IN ('GD', 'HN', 'SC')",
+        )
+        .fetch_all(&db)
+        .await
+        .unwrap();
+        let gd = rows.iter().filter(|r| r.0 == "GD").count();
+        let hn = rows.iter().filter(|r| r.0 == "HN").count();
+        let sc = rows.iter().filter(|r| r.0 == "SC").count();
+        assert_eq!((gd, hn, sc), (21, 14, 21));
+        assert!(rows.iter().all(|r| r.2 == 1), "all seeded telecom cities must be supported");
+
+        // Every catalog city in the three provinces resolves under its province profile.
+        for (province, profile) in [("GD", "gd"), ("HN", "hn"), ("SC", "sc")] {
+            let cities: Vec<String> = sqlx::query_scalar(
+                "SELECT city_code FROM portal_regions WHERE province_code = ? AND operator = 'telecom'",
+            )
+            .bind(province)
+            .fetch_all(&db)
+            .await
+            .unwrap();
+            assert!(!cities.is_empty());
+            for city in cities {
+                let r = resolve_portal(&db, profile, province, &city, "telecom", "")
+                    .await
+                    .unwrap_or_else(|e| panic!("{province}/{city} failed: {e}"));
+                assert_eq!(r.profile.id, profile);
+                assert_eq!(r.city_code, city);
+            }
+        }
     }
 
     #[tokio::test]
@@ -2411,6 +2511,11 @@ mod tests {
         assert_eq!(legacy.city_alias, "DG");
         let hn = resolve_portal(&db, "hn", "", "", "", "").await.unwrap();
         assert_eq!(hn.city_alias, "CD");
+        let sc = resolve_portal(&db, "sc", "", "", "", "").await.unwrap();
+        assert_eq!(sc.city_alias, "CD");
+        assert_eq!(sc.city_name, "成都");
+        let sc_legacy = resolve_portal(&db, "sc", "", "", "", "MY").await.unwrap();
+        assert_eq!(sc_legacy.city_name, "绵阳");
     }
 
     #[tokio::test]
