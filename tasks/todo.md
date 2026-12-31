@@ -6497,3 +6497,19 @@ reqwest 默认读取 `HTTP_PROXY`/`HTTPS_PROXY`/`ALL_PROXY`/`NO_PROXY`，路由�
 - 2026-12-31 14:29：步骤3完成——net-params 删除 netIface/netIfaceU/netIfaceF 设置块并加迁移说明；03_netconfig.js 对缺失控件做空值保护。
 - 2026-12-31 14:30：步骤4-5完成——多运营商支持改为网络内三级标签 net-portal；全量测试 484 passed；amd64 包部署 192.168.88.254:8091（备份 pre-netportal-20261231-142705），确认无外层 portal tab、无 netIface、新 select 与 js 标记存在，health/m3u 正常。
 
+# 配置项分类归属调整（2026-12-31）
+
+## 背景
+单播会话空闲保留移入网络-网络参数；运行开关/看门狗熔断移入服务器；运营商鉴权移入网络并新建 tab。
+
+## 任务清单
+- [x] 1. [ui] 服务器改为二级标签（服务器参数/运行开关/看门狗熔断），运行开关与看门狗熔断移入
+- [x] 2. [ui] 单播/回看会话空闲保留（netUniIdle）移入网络-网络参数
+- [x] 3. [ui] 运营商鉴权移入网络下级标签并新增 tab；修正总览快捷入口嵌套激活
+- [x] 4. [test] 脚本语法/HTML 平衡检查、全量测试、构建部署实机验证
+- [x] 5. [docs] 更新记录并提交推送
+
+## Review
+- 2026-12-31 14:35：步骤1-3完成——设置顶级标签收敛为 服务器/网络/视频快照/EPG/配置文件；服务器内二级标签 server-params/runtime/watchdog；网络内二级标签 net-params/net-lines/net-portal/iptv；netUniIdle 移入 net-params；06_refresh 快捷入口支持嵌套作用域激活。
+- 2026-12-31 14:37：步骤4-5完成——控制台脚本语法通过、HTML div 平衡；全量 484 passed；amd64 包部署 192.168.88.254:8091（备份 pre-regroup-20261231-143544），实机确认顶级按钮仅 5 个、server scope 与 iptv/runtime/watchdog 标记齐全、health 与 m3u 正常。
+

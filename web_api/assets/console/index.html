@@ -457,12 +457,16 @@
       <button class="subtab" data-subtab="net" type="button" role="tab" aria-selected="false">网络</button>
       <button class="subtab" data-subtab="snapshot" type="button" role="tab" aria-selected="false">视频快照</button>
       <button class="subtab" data-subtab="epg" type="button" role="tab" aria-selected="false">EPG / 台标</button>
-      <button class="subtab" data-subtab="iptv" type="button" role="tab" aria-selected="false">运营商鉴权</button>
-      <button class="subtab" data-subtab="runtime" type="button" role="tab" aria-selected="false">运行开关</button>
-      <button class="subtab" data-subtab="watchdog" type="button" role="tab" aria-selected="false">看门狗 / 熔断</button>
       <button class="subtab" data-subtab="config" type="button" role="tab" aria-selected="false">配置文件</button>
     </div>
     <div class="subpane active" data-subpane="server">
+    <div data-subtab-scope="server">
+    <div class="subtabs" role="tablist" aria-label="服务器分区" data-subtab-key="omniiptv.console.serverSubtab">
+      <button class="subtab active" data-subtab="server-params" type="button" role="tab" aria-selected="true">服务器参数</button>
+      <button class="subtab" data-subtab="runtime" type="button" role="tab" aria-selected="false">运行开关</button>
+      <button class="subtab" data-subtab="watchdog" type="button" role="tab" aria-selected="false">看门狗 / 熔断</button>
+    </div>
+    <div class="subpane active" data-subpane="server-params">
     <div class="panel">
       <h2>服务器参数 <span class="count">写 config.toml [server] · 重启后生效</span></h2>
       <div style="padding:4px 16px 12px">
@@ -497,14 +501,6 @@
           </div>
           <div id="authHint" class="note" style="margin-top:6px"></div>
         </div>
-        <div class="setting" style="border-top:1px solid var(--line)">
-          <div>
-            <div class="s-name">单播 / 回看会话空闲保留（秒）</div>
-            <div class="note">最后一次请求之后，单播与回看会话在状态页保留多久（5–3600，默认 30）。HLS 分片间隔通常 2–10 秒；播放器取片较慢或会长时间停顿时可调大。保存后<strong>立即生效</strong>，无需重启。</div>
-          </div>
-          <input type="number" id="netUniIdle" min="5" max="3600" placeholder="30"
-            style="width:120px;">
-        </div>
         <button class="primary" id="netSaveS" type="button" style="margin-top:12px">保存服务器参数</button>
         <button id="netRestartS" type="button" style="margin-top:12px">重启引擎</button>
         <span id="serverEffective" class="note" style="margin-left:10px"></span>
@@ -513,17 +509,149 @@
       </div>
     </div>
     </div>
+    <div class="subpane" data-subpane="runtime">
+    <div class="panel">
+      <h2>运行开关 <span class="count" id="setHint"></span></h2>
+      <div style="padding:6px 16px 14px">
+        <div class="setting">
+          <div>
+            <div class="s-name">同频道源准入</div>
+            <div class="note">开 = 同频道只加入当前源，备份源请求自动 302 到它；关 = 全部放行（排查用，不建议长期关）。</div>
+          </div>
+          <label class="switch"><input type="checkbox" id="setPolicy"><span></span></label>
+        </div>
+        <div class="setting" style="border-top:1px solid var(--line)">
+          <div>
+            <div class="s-name">M3U 导入同名聚合</div>
+            <div class="note">开 = 同名（tvg-id / tvg-name / 名称）URL 合成一个频道多源；关 = 每行独立成频道。</div>
+          </div>
+          <label class="switch"><input type="checkbox" id="setGroup"><span></span></label>
+        </div>
+        <div class="setting" style="border-top:1px solid var(--line)">
+          <div>
+            <div class="s-name">播放器切源自动跟随</div>
+            <div class="note">开 = 播放器连备份源直接放行并提升为新“当前源”，不再弹回第一个源。</div>
+          </div>
+          <label class="switch"><input type="checkbox" id="setFollow"><span></span></label>
+        </div>
+        <div class="setting" style="border-top:1px solid var(--line)">
+          <div>
+            <div class="s-name">日志级别</div>
+            <div class="note">即时生效；重启后恢复 config.toml / RUST_LOG。</div>
+          </div>
+          <select id="logLevel" style="">
+            <option value="trace">trace</option>
+            <option value="debug">debug</option>
+            <option value="info">info</option>
+            <option value="warn">warn</option>
+            <option value="error">error</option>
+          </select>
+        </div>
+      </div>
+    </div>
+    <div id="setResult" class="result"></div>
+    <p class="note" style="padding:0 4px">开关即时保存并保留；其余配置来自 config.toml，改后需重启；部分键仅解析不生效（见总览说明）。</p>
+    </div>
+    <div class="subpane" data-subpane="watchdog">
+    <div class="panel">
+      <h2>自动切源看门狗 <span class="count">在线调整 · 重启后以 config.toml 为准</span></h2>
+      <div style="padding:4px 16px 12px">
+        <div class="setting">
+          <div>
+            <div class="s-name">轮询间隔 (ms)</div>
+            <div class="note">检查无数据的最小间隔（≥100ms，越小发现越快）。</div>
+          </div>
+          <input type="number" id="wdPoll" min="100" step="100" value="2000"
+            style="width:120px;">
+        </div>
+        <div class="setting" style="border-top:1px solid var(--line)">
+          <div>
+            <div class="s-name">无数据判定轮数</div>
+            <div class="note">连续几轮无流量即判无数据（1–100，默认 3）。</div>
+          </div>
+          <input type="number" id="wdPolls" min="1" max="100" value="3"
+            style="width:120px;">
+        </div>
+        <div class="setting" style="border-top:1px solid var(--line)">
+          <div>
+            <div class="s-name">自动切源冷却 (ms)</div>
+            <div class="note">自动切源的最小间隔（≥1000ms，默认 30000），防频繁切换。</div>
+          </div>
+          <input type="number" id="wdCool" min="1000" step="1000" value="30000"
+            style="width:120px;">
+        </div>
+        <button class="primary" id="wdSave" type="button" style="margin-top:12px">保存看门狗参数</button>
+        <div id="wdResult" class="result"></div>
+      </div>
+    </div>
+    <div class="panel">
+      <h2>熔断与切源防抖 <span class="count">在线调整 · 重启后以 config.toml 为准</span></h2>
+      <div style="padding:4px 16px 12px">
+        <div class="setting">
+          <div>
+            <div class="s-name">切源防抖 (ms)</div>
+            <div class="note">两次切源的最小间隔（默认 200ms），防抖动。</div>
+          </div>
+          <input type="number" id="fbSwitch" min="100" max="3600000" step="100" value="200"
+            style="width:120px;">
+        </div>
+        <div class="setting" style="border-top:1px solid var(--line)">
+          <div>
+            <div class="s-name">熔断最大失败次数</div>
+            <div class="note">连续失败多少次后触发熔断（默认 3）。</div>
+          </div>
+          <input type="number" id="fbMaxFail" min="1" max="100" value="3"
+            style="width:120px;">
+        </div>
+        <div class="setting" style="border-top:1px solid var(--line)">
+          <div>
+            <div class="s-name">熔断冷却 (秒)</div>
+            <div class="note">熔断后等多久才允许重试（秒，默认 300）。</div>
+          </div>
+          <input type="number" id="fbCoolSec" min="1" max="86400" step="10" value="300"
+            style="width:120px;">
+        </div>
+        <div class="setting" style="border-top:1px solid var(--line)">
+          <div>
+            <div class="s-name">允许自动回退到地方补全源</div>
+            <div class="note">默认关闭。地方补全源仅填补官方清单缺漏，不默认顶替官方线路。</div>
+          </div>
+          <label class="switch"><input type="checkbox" id="fbAllowSupplement"><span></span></label>
+        </div>
+        <div class="setting" style="border-top:1px solid var(--line)">
+          <div>
+            <div class="s-name">允许自动跨运营商接口切源</div>
+            <div class="note">默认关闭。开启后才允许自动切到其他接口/运营商的官方源；手动切源不受此限制。</div>
+          </div>
+          <label class="switch"><input type="checkbox" id="fbAllowCrossOperator"><span></span></label>
+        </div>
+        <button class="primary" id="fbSave" type="button" style="margin-top:12px">保存熔断参数</button>
+        <div id="fbResult" class="result"></div>
+      </div>
+    </div>
+    </div>
+    </div>
+    </div>
     <div class="subpane" data-subpane="net">
     <div data-subtab-scope="network">
     <div class="subtabs" role="tablist" aria-label="网络分区" data-subtab-key="omniiptv.console.networkSubtab">
       <button class="subtab active" data-subtab="net-params" type="button" role="tab" aria-selected="true">网络参数</button>
       <button class="subtab" data-subtab="net-lines" type="button" role="tab" aria-selected="false">线路绑定</button>
       <button class="subtab" data-subtab="net-portal" type="button" role="tab" aria-selected="false">多运营商支持</button>
+      <button class="subtab" data-subtab="iptv" type="button" role="tab" aria-selected="false">运营商鉴权</button>
     </div>
     <div class="subpane active" data-subpane="net-params">
     <div class="panel">
       <h2>网络参数 <span class="count">写 config.toml [network] · 重启后生效</span></h2>
       <div style="padding:4px 16px 12px">
+        <div class="setting" style="border-top:1px solid var(--line)">
+          <div>
+            <div class="s-name">单播 / 回看会话空闲保留（秒）</div>
+            <div class="note">最后一次请求之后，单播与回看会话在状态页保留多久（5–3600，默认 30）。HLS 分片间隔通常 2–10 秒；播放器取片较慢或会长时间停顿时可调大。保存后<strong>立即生效</strong>，无需重启。</div>
+          </div>
+          <input type="number" id="netUniIdle" min="5" max="3600" placeholder="30"
+            style="width:120px;">
+        </div>
         <div class="setting" style="border-top:1px solid var(--line)">
           <div>
             <div class="s-name">组播 TTL</div>
@@ -704,290 +832,6 @@
           <thead><tr><th>线路标识/名称</th><th>省 / 市</th><th>运营商</th><th>门户档案</th><th>抓取网卡</th><th>组播网卡</th><th>单播网卡</th><th>FCC 网卡</th><th>回退</th><th>状态</th><th>操作</th></tr></thead>
           <tbody id="portalRelationsBody"><tr><td colspan="11" class="note">加载中…</td></tr></tbody>
         </table></div>
-      </div>
-    </div>
-    </div>
-    </div>
-    </div>
-    <div class="subpane" data-subpane="snapshot">
-    <div class="panel">
-      <h2>视频快照（播放器预览图） <span class="count">写 config.toml [snapshot] · 默认关闭</span></h2>
-      <div style="padding:4px 16px 12px">
-        <div class="setting">
-          <div>
-            <div class="s-name">启用视频快照</div>
-            <div class="note">开启后，播放器在<b>同一个播放地址</b>上带 <code>X-Request-Snapshot: 1</code>（或 <code>Accept: image/jpeg</code>，或 <code>?snapshot=1</code>）请求时，引擎直接回答一张 <code>Content-Type: image/jpeg</code> 预览图；<b>任何失败都回落到正常播放流</b>，不会影响观看（播放器就是靠 Content-Type 判断该不该自己截帧）。默认关闭。保存后<b>立即生效</b>，无需重启。</div>
-          </div>
-          <label class="switch"><input type="checkbox" id="snapEnabled"><span></span></label>
-        </div>
-        <div class="setting setting-stack" style="border-top:1px solid var(--line)">
-          <div>
-            <div class="s-name">解码器（外部 ffmpeg）</div>
-            <div class="note">快照由<b>外部 ffmpeg</b>解码出图（引擎不内置解码器）。注意 OpenWrt 官方源的 ffmpeg <b>被剥掉了 h264/hevc</b>，请指向静态版或带硬解的版本；<code>ffmpeg_args</code> 插在 <code>-i</code> 之前（输入侧全局参数），常用 <code>-hwaccel none|auto|vaapi|qsv|v4l2m2m</code>。速度由设备决定：x86 / 带硬解最快；低性能小机器上软解 1080p 会明显偏慢，属预期。<br><b>内置色彩修正（针对部分 4K 10-bit HDR 频道截图失败）</b>：滤镜链固定为 <code class="code-wrap">-vf "setparams=color_primaries=bt709:color_trc=bt709:colorspace=bt709[,scale=宽度:-2]"</code>，<code>setparams</code> <b>始终在 <code>scale</code> 之前</b>。部分 4K 源是 p010le、VUI 把 transfer_characteristics 标成保留值，较新的 FFmpeg（7.x/8.x）swscale 会拒绝转成 JPEG 的 yuv420p；先把颜色标签重标为 BT.709 再缩放即可正常出图。这组参数由引擎自动加入，<b>不要</b>在 <code>ffmpeg_args</code> 里再写 <code>-vf</code> / <code>-filter_complex</code>，以免与内置滤镜冲突。</div>
-          </div>
-          <div class="row setting-fields" style="gap:10px;flex-wrap:wrap">
-            <label class="field"><span>解码器路径</span>
-              <input type="text" id="snapFfmpegPath" spellcheck="false" placeholder="ffmpeg 路径（默认 ffmpeg）">
-            </label>
-            <label class="field"><span>附加参数 ffmpeg_args</span>
-              <input type="text" id="snapFfmpegArgs" spellcheck="false" placeholder="ffmpeg 附加参数（默认 -hwaccel none）">
-            </label>
-          </div>
-        </div>
-        <div class="setting setting-stack" style="border-top:1px solid var(--line)">
-          <div>
-            <div class="s-name">取帧优先级 · 缓存 · 并发</div>
-            <div class="note"><b>auto</b>（推荐）= <b>正在播放的频道直接复用</b>（零额外上行、最快）→ 否则走运营商 FCC 单播突发（从 I 帧起，约 0.3s）→ 都没有才 join 组播等下一个 I 帧（≤1s）。<code>channel</code> 只复用活跃频道（不新增任何拉流），<code>fcc</code> 只用运营商单播。<br><b>频道列表预览（一次要一整屏图）请这样调</b>：并发解码数别低于 <b>4–6</b>（默认 6），失败结果会被负缓存 5 秒、成功结果按 TTL 缓存（默认 30s），所以翻第二遍是秒出；解码慢的机器建议把"缩放宽度"设为 <b>480</b>（图更小、编码更快）。超时到点即杀 ffmpeg 并回落。</div>
-          </div>
-          <div class="row setting-fields" style="gap:10px;flex-wrap:wrap">
-            <label class="field field-wide"><span>取帧优先级</span>
-              <select id="snapPrefer" style="">
-                <option value="">（保持文件现状）</option>
-                <option value="auto">auto（活跃频道 → FCC → 组播）</option>
-                <option value="channel">channel（只复用活跃频道）</option>
-                <option value="fcc">fcc（只用运营商单播）</option>
-              </select>
-            </label>
-            <label class="field"><span>单张超时（ms）</span>
-              <input type="number" id="snapTimeout" min="200" max="30000" step="100" placeholder="3500">
-            </label>
-            <label class="field"><span>缓存 TTL（ms）</span>
-              <input type="number" id="snapTtl" min="0" max="600000" step="1000" placeholder="30000">
-            </label>
-            <label class="field"><span>并发解码数</span>
-              <input type="number" id="snapMaxConcurrent" min="1" max="16" placeholder="6">
-            </label>
-            <label class="field"><span>缩放宽度（0 = 原图）</span>
-              <input type="number" id="snapMaxWidth" min="0" max="4096" placeholder="0">
-            </label>
-            <label class="field"><span>I 帧缓存（KB / 频道）</span>
-              <input type="number" id="snapGopKb" min="0" max="65536" step="256" placeholder="2048">
-            </label>
-          </div>
-        </div>
-        <button class="primary" id="snapSave" type="button" style="margin-top:12px">保存视频快照设置</button>
-        <div id="snapResult" class="result"></div>
-        <p class="note" style="padding:0 2px">协议与 rtp2httpd 一致（三种触发方式 + <code>image/jpeg</code> 响应）；功能开启时普通媒体响应会带上 <code>X-Snapshot: supported</code> 供播放器探测。运行时计数见 <code>/api/diag</code> 的 <code>streaming.snapshot</code>（请求 / 命中缓存 / 出图 / 并发拒绝 / 失败 / 耗时）。</p>
-      </div>
-    </div>
-    </div>
-    <div class="subpane" data-subpane="epg">
-    <div class="panel">
-      <h2>EPG / 台标 <span class="count">运行时即时生效 · 保存到 settings 表，重启保留</span></h2>
-      <div style="padding:4px 16px 12px">
-        <div class="setting">
-          <div>
-            <div class="s-name">自动抓取总开关</div>
-            <div class="note">开 = 启用 EPG/台标全链路并按下方时刻自动抓取（含抓取后自动清理）；关 = 停用（运行中的抓取会被取消）。</div>
-          </div>
-          <label class="switch"><input type="checkbox" id="epgEnabled"><span></span></label>
-        </div>
-        <div class="setting">
-          <div>
-            <div class="s-name">台标总开关</div>
-            <div class="note">与上面的 EPG 开关相互独立：开 = 下载/迁移台标并托管 <code>/logos/</code>；关 = 停止台标抓取与自托管（频道列表/播放列表里改用上游台标地址或不带台标），EPG 节目单不受影响。</div>
-          </div>
-          <label class="switch"><input type="checkbox" id="epgLogosEnabled"><span></span></label>
-        </div>
-        <div class="setting" style="border-top:1px solid var(--line)">
-          <div>
-            <div class="s-name">每日自动抓取时刻（引擎本地时间）</div>
-            <div class="note">支持一天多次；每次到点抓取全部已启用 provider（ETag/304 未变更自动跳过）。下次定时：<span id="epgNextRun" style="color:var(--accent-ink)">-</span></div>
-          </div>
-          <div id="epgTimesList" style="margin:4px 0 8px;display:flex;flex-direction:column;gap:6px;max-width:520px"></div>
-          <button id="epgTimeAdd" type="button" style="padding:4px 12px">＋ 增加时刻</button>
-        </div>
-        <div class="setting" style="border-top:1px solid var(--line)">
-          <div>
-            <div class="s-name">数据窗口 / 冷却</div>
-            <div class="note">预取（前瞻）= /epg.xml 覆盖到今天+N天（未来日期跟随源 EPG 本身的节目单）；回看（过去）= /epg.xml 覆盖到今天-N天，下限 7 天（播放器从这份节目单列出回看/时移节目，少于 7 天就只能看到昨天）；保留 = epg_cache 清理窗口（抓取后自动清理）；冷却 = 失败后自动轮跳过该源的分钟数（手动单源重试不受限）。</div>
-          </div>
-          <div class="row" style="gap:8px;flex-wrap:wrap">
-            <label class="note">预取(天) <input type="number" id="epgPrefetchDays" min="0" max="30" style="width:72px;"></label>
-            <label class="note">回看(天) <input type="number" id="epgPastDays" min="7" max="180" title="已过日期导出窗口，最少 7 天（满足回看/时移一周），必须小于保留天数" style="width:78px;"></label>
-            <label class="note">保留(天) <input type="number" id="epgRetentionDays" min="1" max="365" style="width:78px;"></label>
-            <label class="note">冷却(分) <input type="number" id="epgCoolMin" min="1" max="120" style="width:72px;"></label>
-          </div>
-        </div>
-        <div class="setting" style="border-top:1px solid var(--line)">
-          <div>
-            <div class="s-name">台标</div>
-            <div class="note">本地 = 下载到目录并自托管 /logos/；仅 URL = 不透传不落盘（合规）。目录/并发等改动对下次台标补抓生效。<b>目录必须已存在且可写</b>；本页保存的是运行时设置，会覆盖 config.toml 的 [epg.logo]（以本页实际生效值为准）。</div>
-          </div>
-          <div class="row" style="gap:8px;flex-wrap:wrap">
-            <select id="epgLogoMode" style="">
-              <option value="local">本地下载托管</option>
-              <option value="url">仅 URL 透传</option>
-            </select>
-            <input type="text" id="epgLogoDir" placeholder="/var/lib/omniiptv/logos" spellcheck="false" style="width:280px;">
-          </div>
-        </div>
-        <div class="setting" style="border-top:1px solid var(--line)">
-          <div>
-            <div class="s-name">EPG 频道匹配</div>
-            <div class="note">最大编辑距离（0–20，默认 5）与 FTS5 分词；改动即时重建匹配器，只影响之后的抓取/匹配。</div>
-          </div>
-          <div class="row" style="gap:8px;flex-wrap:wrap">
-            <input type="number" id="epgLev" min="0" max="20" style="width:72px;">
-            <select id="epgTok" style="">
-              <option value="trigram">trigram</option>
-              <option value="porter">porter</option>
-              <option value="unicode61">unicode61</option>
-              <option value="off">off（仅模糊匹配）</option>
-            </select>
-          </div>
-        </div>
-        <div class="row" style="margin-top:12px;gap:8px;flex-wrap:wrap">
-          <button class="primary" id="epgSave" type="button">保存EPG/台标参数</button>
-          <button id="epgRunNow" type="button" title="复用 EPG/台标 Tab 的抓取接口，抓取全部 provider">立即抓取全部</button>
-          <button id="epgLogoFetch" type="button" title="补抓缺失台标（本地模式）">补抓台标</button>
-          <span class="note" id="epgEffective"></span>
-        </div>
-        <div id="epgResult" class="result"></div>
-        <p class="note" style="padding:0 2px;margin-top:6px">Provider 增删/停用、节目调试、容量清理与 VACUUM 仍在「EPG / 台标」Tab；台标并发/超时/大小上限等高级参数见底部「配置文件管理」。</p>
-      </div>
-    </div>
-    </div>
-    <div class="subpane" data-subpane="runtime">
-    <div class="panel">
-      <h2>运行开关 <span class="count" id="setHint"></span></h2>
-      <div style="padding:6px 16px 14px">
-        <div class="setting">
-          <div>
-            <div class="s-name">同频道源准入</div>
-            <div class="note">开 = 同频道只加入当前源，备份源请求自动 302 到它；关 = 全部放行（排查用，不建议长期关）。</div>
-          </div>
-          <label class="switch"><input type="checkbox" id="setPolicy"><span></span></label>
-        </div>
-        <div class="setting" style="border-top:1px solid var(--line)">
-          <div>
-            <div class="s-name">M3U 导入同名聚合</div>
-            <div class="note">开 = 同名（tvg-id / tvg-name / 名称）URL 合成一个频道多源；关 = 每行独立成频道。</div>
-          </div>
-          <label class="switch"><input type="checkbox" id="setGroup"><span></span></label>
-        </div>
-        <div class="setting" style="border-top:1px solid var(--line)">
-          <div>
-            <div class="s-name">播放器切源自动跟随</div>
-            <div class="note">开 = 播放器连备份源直接放行并提升为新“当前源”，不再弹回第一个源。</div>
-          </div>
-          <label class="switch"><input type="checkbox" id="setFollow"><span></span></label>
-        </div>
-        <div class="setting" style="border-top:1px solid var(--line)">
-          <div>
-            <div class="s-name">日志级别</div>
-            <div class="note">即时生效；重启后恢复 config.toml / RUST_LOG。</div>
-          </div>
-          <select id="logLevel" style="">
-            <option value="trace">trace</option>
-            <option value="debug">debug</option>
-            <option value="info">info</option>
-            <option value="warn">warn</option>
-            <option value="error">error</option>
-          </select>
-        </div>
-      </div>
-    </div>
-    <div id="setResult" class="result"></div>
-    <p class="note" style="padding:0 4px">开关即时保存并保留；其余配置来自 config.toml，改后需重启；部分键仅解析不生效（见总览说明）。</p>
-    </div>
-    <div class="subpane" data-subpane="watchdog">
-    <div class="panel">
-      <h2>自动切源看门狗 <span class="count">在线调整 · 重启后以 config.toml 为准</span></h2>
-      <div style="padding:4px 16px 12px">
-        <div class="setting">
-          <div>
-            <div class="s-name">轮询间隔 (ms)</div>
-            <div class="note">检查无数据的最小间隔（≥100ms，越小发现越快）。</div>
-          </div>
-          <input type="number" id="wdPoll" min="100" step="100" value="2000"
-            style="width:120px;">
-        </div>
-        <div class="setting" style="border-top:1px solid var(--line)">
-          <div>
-            <div class="s-name">无数据判定轮数</div>
-            <div class="note">连续几轮无流量即判无数据（1–100，默认 3）。</div>
-          </div>
-          <input type="number" id="wdPolls" min="1" max="100" value="3"
-            style="width:120px;">
-        </div>
-        <div class="setting" style="border-top:1px solid var(--line)">
-          <div>
-            <div class="s-name">自动切源冷却 (ms)</div>
-            <div class="note">自动切源的最小间隔（≥1000ms，默认 30000），防频繁切换。</div>
-          </div>
-          <input type="number" id="wdCool" min="1000" step="1000" value="30000"
-            style="width:120px;">
-        </div>
-        <button class="primary" id="wdSave" type="button" style="margin-top:12px">保存看门狗参数</button>
-        <div id="wdResult" class="result"></div>
-      </div>
-    </div>
-    <div class="panel">
-      <h2>熔断与切源防抖 <span class="count">在线调整 · 重启后以 config.toml 为准</span></h2>
-      <div style="padding:4px 16px 12px">
-        <div class="setting">
-          <div>
-            <div class="s-name">切源防抖 (ms)</div>
-            <div class="note">两次切源的最小间隔（默认 200ms），防抖动。</div>
-          </div>
-          <input type="number" id="fbSwitch" min="100" max="3600000" step="100" value="200"
-            style="width:120px;">
-        </div>
-        <div class="setting" style="border-top:1px solid var(--line)">
-          <div>
-            <div class="s-name">熔断最大失败次数</div>
-            <div class="note">连续失败多少次后触发熔断（默认 3）。</div>
-          </div>
-          <input type="number" id="fbMaxFail" min="1" max="100" value="3"
-            style="width:120px;">
-        </div>
-        <div class="setting" style="border-top:1px solid var(--line)">
-          <div>
-            <div class="s-name">熔断冷却 (秒)</div>
-            <div class="note">熔断后等多久才允许重试（秒，默认 300）。</div>
-          </div>
-          <input type="number" id="fbCoolSec" min="1" max="86400" step="10" value="300"
-            style="width:120px;">
-        </div>
-        <div class="setting" style="border-top:1px solid var(--line)">
-          <div>
-            <div class="s-name">允许自动回退到地方补全源</div>
-            <div class="note">默认关闭。地方补全源仅填补官方清单缺漏，不默认顶替官方线路。</div>
-          </div>
-          <label class="switch"><input type="checkbox" id="fbAllowSupplement"><span></span></label>
-        </div>
-        <div class="setting" style="border-top:1px solid var(--line)">
-          <div>
-            <div class="s-name">允许自动跨运营商接口切源</div>
-            <div class="note">默认关闭。开启后才允许自动切到其他接口/运营商的官方源；手动切源不受此限制。</div>
-          </div>
-          <label class="switch"><input type="checkbox" id="fbAllowCrossOperator"><span></span></label>
-        </div>
-        <button class="primary" id="fbSave" type="button" style="margin-top:12px">保存熔断参数</button>
-        <div id="fbResult" class="result"></div>
-      </div>
-    </div>
-    </div>
-    <div class="subpane" data-subpane="config">
-    <div class="panel">
-      <h2>配置文件管理 <span class="count">config.toml · igmp_leave_delay_ms 保存后即时生效，其余字段重启生效</span>
-        <button id="cfgPreview" type="button" title="预览 config.toml 最新内容（只读，实时读取磁盘文件）">预览配置</button></h2>
-      <div style="padding:6px 16px 12px">
-        <div id="cfMeta" class="note" style="padding:0;margin-bottom:8px"></div>
-        <textarea id="cfContent" spellcheck="false"
-          style="width:100%;min-height:220px;;padding:10px;
-                 font-family:ui-monospace,Menlo,Consolas,monospace;font-size:12px;line-height:1.6;white-space:pre;resize:vertical"></textarea>
-        <div class="row" style="margin-top:10px;gap:8px;flex-wrap:wrap">
-          <button class="primary" id="cfSave" type="button">保存并校验</button>
-          <button id="cfDownload" type="button">下载</button>
-          <span class="note">备份：</span>
-          <select id="cfBakSel" style="max-width:260px;"></select>
-          <button id="cfRestore" type="button">恢复所选备份</button>
-          <button id="cfDefault" class="danger" type="button">恢复默认模板</button>
-        </div>
-        <div id="cfResult" class="result"></div>
-        <p class="note" style="padding:0 2px;margin-top:8px">保存写盘并自动备份（留 5 份），重启后生效；运行时调整请用上方表单。</p>
       </div>
     </div>
     </div>
@@ -1257,7 +1101,170 @@
         </div>
       </section>
     </div>
+    </div>    </div>
     </div>
+    <div class="subpane" data-subpane="snapshot">
+    <div class="panel">
+      <h2>视频快照（播放器预览图） <span class="count">写 config.toml [snapshot] · 默认关闭</span></h2>
+      <div style="padding:4px 16px 12px">
+        <div class="setting">
+          <div>
+            <div class="s-name">启用视频快照</div>
+            <div class="note">开启后，播放器在<b>同一个播放地址</b>上带 <code>X-Request-Snapshot: 1</code>（或 <code>Accept: image/jpeg</code>，或 <code>?snapshot=1</code>）请求时，引擎直接回答一张 <code>Content-Type: image/jpeg</code> 预览图；<b>任何失败都回落到正常播放流</b>，不会影响观看（播放器就是靠 Content-Type 判断该不该自己截帧）。默认关闭。保存后<b>立即生效</b>，无需重启。</div>
+          </div>
+          <label class="switch"><input type="checkbox" id="snapEnabled"><span></span></label>
+        </div>
+        <div class="setting setting-stack" style="border-top:1px solid var(--line)">
+          <div>
+            <div class="s-name">解码器（外部 ffmpeg）</div>
+            <div class="note">快照由<b>外部 ffmpeg</b>解码出图（引擎不内置解码器）。注意 OpenWrt 官方源的 ffmpeg <b>被剥掉了 h264/hevc</b>，请指向静态版或带硬解的版本；<code>ffmpeg_args</code> 插在 <code>-i</code> 之前（输入侧全局参数），常用 <code>-hwaccel none|auto|vaapi|qsv|v4l2m2m</code>。速度由设备决定：x86 / 带硬解最快；低性能小机器上软解 1080p 会明显偏慢，属预期。<br><b>内置色彩修正（针对部分 4K 10-bit HDR 频道截图失败）</b>：滤镜链固定为 <code class="code-wrap">-vf "setparams=color_primaries=bt709:color_trc=bt709:colorspace=bt709[,scale=宽度:-2]"</code>，<code>setparams</code> <b>始终在 <code>scale</code> 之前</b>。部分 4K 源是 p010le、VUI 把 transfer_characteristics 标成保留值，较新的 FFmpeg（7.x/8.x）swscale 会拒绝转成 JPEG 的 yuv420p；先把颜色标签重标为 BT.709 再缩放即可正常出图。这组参数由引擎自动加入，<b>不要</b>在 <code>ffmpeg_args</code> 里再写 <code>-vf</code> / <code>-filter_complex</code>，以免与内置滤镜冲突。</div>
+          </div>
+          <div class="row setting-fields" style="gap:10px;flex-wrap:wrap">
+            <label class="field"><span>解码器路径</span>
+              <input type="text" id="snapFfmpegPath" spellcheck="false" placeholder="ffmpeg 路径（默认 ffmpeg）">
+            </label>
+            <label class="field"><span>附加参数 ffmpeg_args</span>
+              <input type="text" id="snapFfmpegArgs" spellcheck="false" placeholder="ffmpeg 附加参数（默认 -hwaccel none）">
+            </label>
+          </div>
+        </div>
+        <div class="setting setting-stack" style="border-top:1px solid var(--line)">
+          <div>
+            <div class="s-name">取帧优先级 · 缓存 · 并发</div>
+            <div class="note"><b>auto</b>（推荐）= <b>正在播放的频道直接复用</b>（零额外上行、最快）→ 否则走运营商 FCC 单播突发（从 I 帧起，约 0.3s）→ 都没有才 join 组播等下一个 I 帧（≤1s）。<code>channel</code> 只复用活跃频道（不新增任何拉流），<code>fcc</code> 只用运营商单播。<br><b>频道列表预览（一次要一整屏图）请这样调</b>：并发解码数别低于 <b>4–6</b>（默认 6），失败结果会被负缓存 5 秒、成功结果按 TTL 缓存（默认 30s），所以翻第二遍是秒出；解码慢的机器建议把"缩放宽度"设为 <b>480</b>（图更小、编码更快）。超时到点即杀 ffmpeg 并回落。</div>
+          </div>
+          <div class="row setting-fields" style="gap:10px;flex-wrap:wrap">
+            <label class="field field-wide"><span>取帧优先级</span>
+              <select id="snapPrefer" style="">
+                <option value="">（保持文件现状）</option>
+                <option value="auto">auto（活跃频道 → FCC → 组播）</option>
+                <option value="channel">channel（只复用活跃频道）</option>
+                <option value="fcc">fcc（只用运营商单播）</option>
+              </select>
+            </label>
+            <label class="field"><span>单张超时（ms）</span>
+              <input type="number" id="snapTimeout" min="200" max="30000" step="100" placeholder="3500">
+            </label>
+            <label class="field"><span>缓存 TTL（ms）</span>
+              <input type="number" id="snapTtl" min="0" max="600000" step="1000" placeholder="30000">
+            </label>
+            <label class="field"><span>并发解码数</span>
+              <input type="number" id="snapMaxConcurrent" min="1" max="16" placeholder="6">
+            </label>
+            <label class="field"><span>缩放宽度（0 = 原图）</span>
+              <input type="number" id="snapMaxWidth" min="0" max="4096" placeholder="0">
+            </label>
+            <label class="field"><span>I 帧缓存（KB / 频道）</span>
+              <input type="number" id="snapGopKb" min="0" max="65536" step="256" placeholder="2048">
+            </label>
+          </div>
+        </div>
+        <button class="primary" id="snapSave" type="button" style="margin-top:12px">保存视频快照设置</button>
+        <div id="snapResult" class="result"></div>
+        <p class="note" style="padding:0 2px">协议与 rtp2httpd 一致（三种触发方式 + <code>image/jpeg</code> 响应）；功能开启时普通媒体响应会带上 <code>X-Snapshot: supported</code> 供播放器探测。运行时计数见 <code>/api/diag</code> 的 <code>streaming.snapshot</code>（请求 / 命中缓存 / 出图 / 并发拒绝 / 失败 / 耗时）。</p>
+      </div>
+    </div>
+    </div>
+    <div class="subpane" data-subpane="epg">
+    <div class="panel">
+      <h2>EPG / 台标 <span class="count">运行时即时生效 · 保存到 settings 表，重启保留</span></h2>
+      <div style="padding:4px 16px 12px">
+        <div class="setting">
+          <div>
+            <div class="s-name">自动抓取总开关</div>
+            <div class="note">开 = 启用 EPG/台标全链路并按下方时刻自动抓取（含抓取后自动清理）；关 = 停用（运行中的抓取会被取消）。</div>
+          </div>
+          <label class="switch"><input type="checkbox" id="epgEnabled"><span></span></label>
+        </div>
+        <div class="setting">
+          <div>
+            <div class="s-name">台标总开关</div>
+            <div class="note">与上面的 EPG 开关相互独立：开 = 下载/迁移台标并托管 <code>/logos/</code>；关 = 停止台标抓取与自托管（频道列表/播放列表里改用上游台标地址或不带台标），EPG 节目单不受影响。</div>
+          </div>
+          <label class="switch"><input type="checkbox" id="epgLogosEnabled"><span></span></label>
+        </div>
+        <div class="setting" style="border-top:1px solid var(--line)">
+          <div>
+            <div class="s-name">每日自动抓取时刻（引擎本地时间）</div>
+            <div class="note">支持一天多次；每次到点抓取全部已启用 provider（ETag/304 未变更自动跳过）。下次定时：<span id="epgNextRun" style="color:var(--accent-ink)">-</span></div>
+          </div>
+          <div id="epgTimesList" style="margin:4px 0 8px;display:flex;flex-direction:column;gap:6px;max-width:520px"></div>
+          <button id="epgTimeAdd" type="button" style="padding:4px 12px">＋ 增加时刻</button>
+        </div>
+        <div class="setting" style="border-top:1px solid var(--line)">
+          <div>
+            <div class="s-name">数据窗口 / 冷却</div>
+            <div class="note">预取（前瞻）= /epg.xml 覆盖到今天+N天（未来日期跟随源 EPG 本身的节目单）；回看（过去）= /epg.xml 覆盖到今天-N天，下限 7 天（播放器从这份节目单列出回看/时移节目，少于 7 天就只能看到昨天）；保留 = epg_cache 清理窗口（抓取后自动清理）；冷却 = 失败后自动轮跳过该源的分钟数（手动单源重试不受限）。</div>
+          </div>
+          <div class="row" style="gap:8px;flex-wrap:wrap">
+            <label class="note">预取(天) <input type="number" id="epgPrefetchDays" min="0" max="30" style="width:72px;"></label>
+            <label class="note">回看(天) <input type="number" id="epgPastDays" min="7" max="180" title="已过日期导出窗口，最少 7 天（满足回看/时移一周），必须小于保留天数" style="width:78px;"></label>
+            <label class="note">保留(天) <input type="number" id="epgRetentionDays" min="1" max="365" style="width:78px;"></label>
+            <label class="note">冷却(分) <input type="number" id="epgCoolMin" min="1" max="120" style="width:72px;"></label>
+          </div>
+        </div>
+        <div class="setting" style="border-top:1px solid var(--line)">
+          <div>
+            <div class="s-name">台标</div>
+            <div class="note">本地 = 下载到目录并自托管 /logos/；仅 URL = 不透传不落盘（合规）。目录/并发等改动对下次台标补抓生效。<b>目录必须已存在且可写</b>；本页保存的是运行时设置，会覆盖 config.toml 的 [epg.logo]（以本页实际生效值为准）。</div>
+          </div>
+          <div class="row" style="gap:8px;flex-wrap:wrap">
+            <select id="epgLogoMode" style="">
+              <option value="local">本地下载托管</option>
+              <option value="url">仅 URL 透传</option>
+            </select>
+            <input type="text" id="epgLogoDir" placeholder="/var/lib/omniiptv/logos" spellcheck="false" style="width:280px;">
+          </div>
+        </div>
+        <div class="setting" style="border-top:1px solid var(--line)">
+          <div>
+            <div class="s-name">EPG 频道匹配</div>
+            <div class="note">最大编辑距离（0–20，默认 5）与 FTS5 分词；改动即时重建匹配器，只影响之后的抓取/匹配。</div>
+          </div>
+          <div class="row" style="gap:8px;flex-wrap:wrap">
+            <input type="number" id="epgLev" min="0" max="20" style="width:72px;">
+            <select id="epgTok" style="">
+              <option value="trigram">trigram</option>
+              <option value="porter">porter</option>
+              <option value="unicode61">unicode61</option>
+              <option value="off">off（仅模糊匹配）</option>
+            </select>
+          </div>
+        </div>
+        <div class="row" style="margin-top:12px;gap:8px;flex-wrap:wrap">
+          <button class="primary" id="epgSave" type="button">保存EPG/台标参数</button>
+          <button id="epgRunNow" type="button" title="复用 EPG/台标 Tab 的抓取接口，抓取全部 provider">立即抓取全部</button>
+          <button id="epgLogoFetch" type="button" title="补抓缺失台标（本地模式）">补抓台标</button>
+          <span class="note" id="epgEffective"></span>
+        </div>
+        <div id="epgResult" class="result"></div>
+        <p class="note" style="padding:0 2px;margin-top:6px">Provider 增删/停用、节目调试、容量清理与 VACUUM 仍在「EPG / 台标」Tab；台标并发/超时/大小上限等高级参数见底部「配置文件管理」。</p>
+      </div>
+    </div>
+    </div>
+    <div class="subpane" data-subpane="config">
+    <div class="panel">
+      <h2>配置文件管理 <span class="count">config.toml · igmp_leave_delay_ms 保存后即时生效，其余字段重启生效</span>
+        <button id="cfgPreview" type="button" title="预览 config.toml 最新内容（只读，实时读取磁盘文件）">预览配置</button></h2>
+      <div style="padding:6px 16px 12px">
+        <div id="cfMeta" class="note" style="padding:0;margin-bottom:8px"></div>
+        <textarea id="cfContent" spellcheck="false"
+          style="width:100%;min-height:220px;;padding:10px;
+                 font-family:ui-monospace,Menlo,Consolas,monospace;font-size:12px;line-height:1.6;white-space:pre;resize:vertical"></textarea>
+        <div class="row" style="margin-top:10px;gap:8px;flex-wrap:wrap">
+          <button class="primary" id="cfSave" type="button">保存并校验</button>
+          <button id="cfDownload" type="button">下载</button>
+          <span class="note">备份：</span>
+          <select id="cfBakSel" style="max-width:260px;"></select>
+          <button id="cfRestore" type="button">恢复所选备份</button>
+          <button id="cfDefault" class="danger" type="button">恢复默认模板</button>
+        </div>
+        <div id="cfResult" class="result"></div>
+        <p class="note" style="padding:0 2px;margin-top:8px">保存写盘并自动备份（留 5 份），重启后生效；运行时调整请用上方表单。</p>
+      </div>
+    </div>
+    </div>
+
   </section>
 
   <!-- Config-file content preview modal (opened from 配置文件管理 → 预览配置) -->

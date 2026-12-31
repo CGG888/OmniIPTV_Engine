@@ -22,7 +22,17 @@
       var sub = btn.getAttribute("data-ov-sub");
       if (sub) {
         var subTab = document.querySelector('#pane-settings .subtab[data-subtab="' + sub + '"]');
-        if (subTab) subTab.click();
+        if (subTab) {
+          // Nested sub-tabs (e.g. 运营商鉴权 under 网络, 运行开关 under 服务器):
+          // activate the owning top-level tab first so the target is visible.
+          var scope = subTab.closest ? subTab.closest("[data-subtab-scope]") : null;
+          if (scope) {
+            var owner = scope.getAttribute("data-subtab-scope");
+            var ownerBtn = document.querySelector('#pane-settings > .subtabs .subtab[data-subtab="' + owner + '"]');
+            if (ownerBtn) ownerBtn.click();
+          }
+          subTab.click();
+        }
       }
       window.scrollTo({ top: 0, behavior: "auto" });
     });
