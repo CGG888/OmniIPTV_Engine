@@ -637,7 +637,7 @@
     <div class="subtabs" role="tablist" aria-label="网络分区" data-subtab-key="omniiptv.console.networkSubtab">
       <button class="subtab active" data-subtab="net-params" type="button" role="tab" aria-selected="true">网络参数</button>
       <button class="subtab" data-subtab="net-lines" type="button" role="tab" aria-selected="false">线路绑定</button>
-      <button class="subtab" data-subtab="net-portal" type="button" role="tab" aria-selected="false">多运营商支持</button>
+      <button class="subtab" data-subtab="net-portal" type="button" role="tab" aria-selected="false">运营商数据</button>
       <button class="subtab" data-subtab="iptv" type="button" role="tab" aria-selected="false">运营商鉴权</button>
     </div>
     <div class="subpane active" data-subpane="net-params">
@@ -732,106 +732,121 @@
     </div>
     </div>
     <div class="subpane" data-subpane="net-lines">
-    <div class="panel">
-      <h2>线路绑定 <span class="count">按省市+运营商绑定 IPTV 口 · 与多运营商支持联动</span></h2>
-      <div style="padding:4px 16px 12px">
-        <h3 style="margin:16px 0 6px">线路与网卡绑定 <button id="portalLineNew" type="button" style="margin-left:8px">新建线路绑定</button></h3>
-        <p class="note">按省市 + 运营商绑定 IPTV 口；鉴权抓取使用「抓取口」（留空用主口），单播/回看使用「单播口」，组播/FCC 预留对应覆盖口。未匹配时回退全局 [network] 网卡。</p>
-        <div style="overflow:auto"><table class="tbl" id="portalLinesTable">
-          <thead><tr><th>ID</th><th>线路标识/名称</th><th>省</th><th>市</th><th>运营商</th><th>层级</th><th>主口</th><th>抓取口</th><th>单播口</th><th>组播口</th><th>FCC 口</th><th>优先级</th><th>回退</th><th>状态</th><th>操作</th></tr></thead>
-          <tbody id="portalLinesBody"><tr><td colspan="15" class="note">加载中…</td></tr></tbody>
-        </table></div>
-        <div id="portalLineEditor" style="display:none;border-top:1px solid var(--line);margin-top:12px;padding-top:10px">
-          <h3 style="margin:0 0 8px">编辑线路绑定</h3>
-          <div class="row" style="gap:8px;flex-wrap:wrap">
-            <input type="text" id="portalLineKey" placeholder="线路标识 如 dg-telecom" style="width:150px">
-            <input type="text" id="portalLineName" placeholder="线路名称 如 电信宽带" style="width:150px">
-            <select id="portalLineProvince" title="选择省份（数据来自省市支持目录）" style="min-width:130px"><option value="">（选择省份）</option></select>
-            <select id="portalLineCity" title="选择城市（随省份与运营商联动）" style="min-width:170px"><option value="">（全省默认）</option></select>
-            <select id="portalLineOperator" title="运营商"></select>
-            <select id="portalLineLevel" title="层级"><option value="city">市级</option><option value="province">全省默认</option></select>
-            <select id="portalLineProfile" title="选择门户档案（可空=按地区自动匹配）" style="min-width:170px"><option value="">（自动匹配档案）</option></select>
-            <select id="portalLineIface" title="主网卡（未单独配置角色时继承）" style="min-width:160px"><option value="">（不配置主口）</option></select>
-            <select id="portalLinePortal" title="抓取口" style="min-width:150px"><option value="">（继承主口）</option></select>
-            <select id="portalLineMulticast" title="组播口（仅当前运营商可用）" style="min-width:150px"><option value="">（继承主口）</option></select>
-            <select id="portalLineUnicast" title="单播口（仅当前运营商可用）" style="min-width:150px"><option value="">（继承主口）</option></select>
-            <select id="portalLineFcc" title="FCC 口（仅当前运营商可用）" style="min-width:150px"><option value="">（继承主口）</option></select>
-            <input type="number" id="portalLinePriority" placeholder="优先级 100" style="width:110px">
-            <select id="portalLineFallback" title="缺失网卡回退策略"><option value="global">回退全局</option><option value="strict">严格（不回退）</option></select>
-            <label class="switch" title="启用线路"><input type="checkbox" id="portalLineEnabled" checked><span></span></label>
-            <input type="text" id="portalLineNotes" placeholder="备注" style="flex:1;min-width:180px">
-            <button class="primary" id="portalLineSave" type="button">保存线路</button>
-            <button id="portalLineCancel" type="button">取消</button>
-          </div>
-          <p id="portalLineIfaceHint" class="note" style="margin-top:6px">选择运营商后，网卡下拉只显示该运营商可用的组播/单播/FCC 网卡。</p>
+    <div class="panel op-panel">
+      <div class="op-head">
+        <div>
+          <h2>线路绑定 <span class="count">按省市 + 运营商绑定 IPTV 网卡</span></h2>
+          <p class="note">一条线路对应一组独立的抓取、组播、单播与 FCC 网卡；留空的角色继承主网卡，未匹配线路时回退全局 [network] 配置。</p>
         </div>
-
+        <button class="primary" id="portalLineNew" type="button">＋ 新建线路绑定</button>
+      </div>
+      <div class="line-summary" id="portalLinesSummary"></div>
+      <div id="portalLinesList" class="line-grid"><div class="op-empty">加载中…</div></div>
+      <div id="portalLineEditor" class="editor-card" style="display:none">
+        <div class="editor-head">
+          <h3 id="portalLineEditorTitle">新建线路绑定</h3>
+          <span class="editor-sub">先选运营商，再为四类角色选择该运营商可用的网卡</span>
+        </div>
+        <div class="form-section-title">基础信息</div>
+        <div class="form-grid">
+          <label class="field"><span>线路标识</span><input type="text" id="portalLineKey" placeholder="如 dg-telecom" spellcheck="false"></label>
+          <label class="field"><span>线路名称</span><input type="text" id="portalLineName" placeholder="如 电信宽带" spellcheck="false"></label>
+          <label class="field"><span>省份</span><select id="portalLineProvince" title="选择省份"><option value="">（选择省份）</option></select></label>
+          <label class="field"><span>城市</span><select id="portalLineCity" title="选择城市"><option value="">（全省默认）</option></select></label>
+          <label class="field"><span>运营商</span><select id="portalLineOperator" title="运营商"></select></label>
+          <label class="field"><span>层级</span><select id="portalLineLevel" title="层级"><option value="city">市级</option><option value="province">全省默认</option></select></label>
+          <label class="field"><span>门户档案</span><select id="portalLineProfile" title="门户档案"><option value="">（自动匹配档案）</option></select></label>
+          <label class="field"><span>优先级</span><input type="number" id="portalLinePriority" placeholder="100"></label>
+          <label class="field"><span>回退策略</span><select id="portalLineFallback" title="缺失网卡回退策略"><option value="global">回退全局</option><option value="strict">严格（不回退）</option></select></label>
+          <label class="field field-check"><span>启用线路</span><span class="field-switch"><label class="switch" title="启用线路"><input type="checkbox" id="portalLineEnabled" checked><span></span></label></span></label>
+          <label class="field field-wide"><span>备注</span><input type="text" id="portalLineNotes" placeholder="可选：线路用途说明"></label>
+        </div>
+        <div class="form-section-title">网卡绑定 <span class="section-hint">下拉只显示当前运营商可用网卡</span></div>
+        <div class="form-grid role-grid">
+          <label class="field"><span>主网卡 <em>兜底</em></span><select id="portalLineIface" title="主网卡"><option value="">（不配置主口）</option></select></label>
+          <label class="field"><span>抓取网卡 <em>鉴权/EPG</em></span><select id="portalLinePortal" title="抓取口"><option value="">（继承主口）</option></select></label>
+          <label class="field"><span>组播网卡 <em>IGMP</em></span><select id="portalLineMulticast" title="组播口"><option value="">（继承主口）</option></select></label>
+          <label class="field"><span>单播网卡 <em>HTTP/RTSP</em></span><select id="portalLineUnicast" title="单播口"><option value="">（继承主口）</option></select></label>
+          <label class="field"><span>FCC 网卡 <em>快启</em></span><select id="portalLineFcc" title="FCC 口"><option value="">（继承主口）</option></select></label>
+        </div>
+        <p id="portalLineIfaceHint" class="op-hint">选择运营商后，网卡下拉只显示该运营商可用的组播 / 单播 / FCC 网卡。</p>
+        <div class="editor-actions">
+          <button class="primary" id="portalLineSave" type="button">保存线路</button>
+          <button id="portalLineCancel" type="button">取消</button>
+        </div>
       </div>
     </div>
     </div>
     <div class="subpane" data-subpane="net-portal">
-    <div class="panel">
-      <h2>多运营商支持 <span class="count">数据模型 · 控制台即时生效</span></h2>
-      <div style="padding:4px 16px 12px">
-        <p class="note">引擎只保留通用协议原语；省市、运营商、鉴权端点与映射均存于数据表。当前仅开放已验证城市：广东·东莞、广东·广州、湖南·常德；其他城市会提示暂不支持，请先参考现有模板自测并反馈到 GitHub Issue #4。</p>
-        <div class="row" style="gap:8px;flex-wrap:wrap;align-items:center">
-          <button class="primary" id="portalReload" type="button">重新载入</button>
-          <button id="portalProfileNew" type="button">新建门户档案</button>
-          <span id="portalResult" class="note"></span>
+    <div class="panel op-panel">
+      <div class="op-head">
+        <div>
+          <h2>运营商数据 <span class="count">省市 · 运营商 · 门户档案</span></h2>
+          <p class="note">先选择省份、城市与运营商，再查看对应的支持状态与门户档案；线路网卡绑定请在「线路绑定」中查看。</p>
         </div>
-        <h3 style="margin:14px 0 6px">门户档案</h3>
-        <div style="overflow:auto"><table class="tbl" id="portalProfilesTable">
-          <thead><tr><th>ID</th><th>名称</th><th>运营商</th><th>鉴权类型</th><th>省份</th><th>状态</th><th>版本</th><th>操作</th></tr></thead>
-          <tbody id="portalProfilesBody"><tr><td colspan="8" class="note">加载中…</td></tr></tbody>
-        </table></div>
-        <div id="portalProfileEditor" style="display:none;border-top:1px solid var(--line);margin-top:12px;padding-top:10px">
-          <h3 style="margin:0 0 8px">编辑档案</h3>
-          <div class="row" style="gap:8px;flex-wrap:wrap">
-            <input type="text" id="portalProfileId" placeholder="档案 ID（小写字母/数字/_/-）" style="width:180px">
-            <input type="text" id="portalProfileName" placeholder="展示名称" style="width:220px">
-            <select id="portalProfileOperator" title="运营商"></select>
-            <input type="text" id="portalProfilePlatform" placeholder="平台/制式" style="width:140px">
-            <select id="portalProfileAuthKind" title="鉴权原语"></select>
-            <select id="portalProfileProvince" title="归属省份（来自省市支持目录）" style="min-width:150px"><option value="">（选择归属省份）</option></select>
-            <label class="switch" title="启用档案"><input type="checkbox" id="portalProfileEnabled" checked><span></span></label>
-          </div>
-          <div style="margin-top:8px">
-            <label class="iptv-label" for="portalProfileConfig">配置 JSON（端点/路径/区县码/查询模板/窗口上限）</label>
-            <textarea id="portalProfileConfig" rows="8" spellcheck="false" style="width:100%;font-family:monospace"></textarea>
-          </div>
-          <div class="row" style="gap:8px;margin-top:8px">
-            <input type="text" id="portalProfileNotes" placeholder="备注/支持范围说明" style="flex:1;min-width:260px">
-            <button class="primary" id="portalProfileSave" type="button">保存档案</button>
-            <button id="portalProfileCancel" type="button">取消</button>
-          </div>
+        <div class="op-head-actions">
+          <button id="portalReload" type="button">刷新</button>
+          <button id="portalRegionNew" type="button">＋ 新增地区</button>
+          <button id="portalProfileNew" type="button">＋ 新建档案</button>
         </div>
-        <h3 style="margin:16px 0 6px">省市支持目录</h3>
-        <div style="overflow:auto"><table class="tbl" id="portalRegionsTable">
-          <thead><tr><th>省</th><th>市</th><th>别名</th><th>运营商</th><th>档案</th><th>支持</th><th>说明</th><th>操作</th></tr></thead>
-          <tbody id="portalRegionsBody"><tr><td colspan="8" class="note">加载中…</td></tr></tbody>
-        </table></div>
-        <div id="portalRegionEditor" style="display:none;border-top:1px solid var(--line);margin-top:12px;padding-top:10px">
-          <h3 style="margin:0 0 8px">编辑省市条目</h3>
-          <div class="row" style="gap:8px;flex-wrap:wrap">
-            <select id="portalRegionProvince" title="选择已有省份，或新增城市时沿用所选省份" style="min-width:140px"><option value="">（选择省份）</option></select>
-            <input type="text" id="portalRegionProvinceName" placeholder="省名称 如 广东" style="width:140px">
-            <input type="text" id="portalRegionCity" placeholder="市代码 如 441900" style="width:140px">
-            <input type="text" id="portalRegionAlias" placeholder="别名 如 DG" style="width:100px">
-            <input type="text" id="portalRegionCityName" placeholder="市名称 如 东莞" style="width:140px">
-            <select id="portalRegionOperator" title="运营商"></select>
-            <select id="portalRegionProfile" title="门户档案"></select>
-            <label class="switch" title="标记为已支持"><input type="checkbox" id="portalRegionSupported"><span></span></label>
-            <input type="text" id="portalRegionNotes" placeholder="说明/提示" style="flex:1;min-width:220px">
-            <button class="primary" id="portalRegionSave" type="button">保存条目</button>
-            <button id="portalRegionCancel" type="button">取消</button>
-          </div>
+      </div>
+      <div class="op-filter-bar">
+        <label class="field"><span>省份</span><select id="opProvince"><option value="">请选择省份</option></select></label>
+        <label class="field"><span>城市</span><select id="opCity" disabled><option value="">请先选择省份</option></select></label>
+        <label class="field"><span>运营商</span><select id="opOperator" disabled><option value="">请先选择城市</option></select></label>
+        <button id="opReset" type="button">重置筛选</button>
+        <span id="portalResult" class="note"></span>
+      </div>
+      <div id="opEmpty" class="op-empty">
+        <div class="op-empty-title">选择省份、城市与运营商后查看运营商数据</div>
+        <div class="op-empty-sub">数据来自省市支持目录与门户档案；支持状态、鉴权类型与端点信息会在这里汇总展示。</div>
+      </div>
+      <div id="opData" style="display:none">
+        <div class="op-data-grid">
+          <section class="op-card" id="opRegionCard"></section>
+          <section class="op-card" id="opProfileCard"></section>
         </div>
-        <h3 style="margin:16px 0 6px">绑定关系 <button id="portalGotoLines" type="button" style="margin-left:8px">前往 网络 → 线路绑定</button></h3>
-        <p class="note">展示门户档案、省市与线路网卡的绑定关系；新增/编辑/删除统一在「设置 → 网络 → 线路绑定」中完成，两处共享同一份数据并实时同步。</p>
-        <div style="overflow:auto"><table class="tbl" id="portalRelationsTable">
-          <thead><tr><th>线路标识/名称</th><th>省 / 市</th><th>运营商</th><th>门户档案</th><th>抓取网卡</th><th>组播网卡</th><th>单播网卡</th><th>FCC 网卡</th><th>回退</th><th>状态</th><th>操作</th></tr></thead>
-          <tbody id="portalRelationsBody"><tr><td colspan="11" class="note">加载中…</td></tr></tbody>
-        </table></div>
+        <div class="op-actions">
+          <button id="opEditRegion" type="button">编辑地区条目</button>
+          <button id="opEditProfile" type="button">编辑门户档案</button>
+        </div>
+      </div>
+      <div id="portalProfileEditor" class="editor-card" style="display:none">
+        <div class="editor-head"><h3 id="portalProfileEditorTitle">编辑门户档案</h3><span class="editor-sub">保存后立即生效；配置 JSON 需符合对应鉴权类型</span></div>
+        <div class="form-grid">
+          <label class="field"><span>档案 ID</span><input type="text" id="portalProfileId" placeholder="小写字母/数字/_/-" spellcheck="false"></label>
+          <label class="field"><span>展示名称</span><input type="text" id="portalProfileName" placeholder="如 广东电信"></label>
+          <label class="field"><span>运营商</span><select id="portalProfileOperator"></select></label>
+          <label class="field"><span>平台 / 制式</span><input type="text" id="portalProfilePlatform" placeholder="如 中兴 / 华为"></label>
+          <label class="field"><span>鉴权类型</span><select id="portalProfileAuthKind"></select></label>
+          <label class="field"><span>归属省份</span><select id="portalProfileProvince"><option value="">（选择归属省份）</option></select></label>
+          <label class="field field-check"><span>启用档案</span><span class="field-switch"><label class="switch"><input type="checkbox" id="portalProfileEnabled" checked><span></span></label></span></label>
+          <label class="field field-wide"><span>备注</span><input type="text" id="portalProfileNotes" placeholder="支持范围说明"></label>
+        </div>
+        <div class="form-section-title">端点与参数配置（JSON）</div>
+        <textarea id="portalProfileConfig" rows="8" spellcheck="false" class="code-area" placeholder='{"eds_url":"...","authorize_path":"..."}'></textarea>
+        <div class="editor-actions">
+          <button class="primary" id="portalProfileSave" type="button">保存档案</button>
+          <button id="portalProfileCancel" type="button">取消</button>
+        </div>
+      </div>
+      <div id="portalRegionEditor" class="editor-card" style="display:none">
+        <div class="editor-head"><h3 id="portalRegionEditorTitle">编辑省市条目</h3><span class="editor-sub">城市代码使用行政区代码（如 441900），别名用于导出/兼容旧代码</span></div>
+        <div class="form-grid">
+          <label class="field"><span>省份</span><select id="portalRegionProvince"><option value="">（选择省份）</option></select></label>
+          <label class="field"><span>省份名称</span><input type="text" id="portalRegionProvinceName" placeholder="如 广东"></label>
+          <label class="field"><span>城市代码</span><input type="text" id="portalRegionCity" placeholder="如 441900"></label>
+          <label class="field"><span>城市别名</span><input type="text" id="portalRegionAlias" placeholder="如 DG"></label>
+          <label class="field"><span>城市名称</span><input type="text" id="portalRegionCityName" placeholder="如 东莞"></label>
+          <label class="field"><span>运营商</span><select id="portalRegionOperator"></select></label>
+          <label class="field"><span>门户档案</span><select id="portalRegionProfile"></select></label>
+          <label class="field field-check"><span>已支持</span><span class="field-switch"><label class="switch" title="标记为已支持"><input type="checkbox" id="portalRegionSupported"><span></span></label></span></label>
+          <label class="field field-wide"><span>说明 / 提示</span><input type="text" id="portalRegionNotes" placeholder="暂不支持原因或验证备注"></label>
+        </div>
+        <div class="editor-actions">
+          <button class="primary" id="portalRegionSave" type="button">保存条目</button>
+          <button id="portalRegionCancel" type="button">取消</button>
+        </div>
       </div>
     </div>
     </div>
