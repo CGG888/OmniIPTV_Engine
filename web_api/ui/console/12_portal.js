@@ -35,7 +35,8 @@
   }
   function opLogo(v) {
     var key = ["telecom", "unicast", "mobile", "cable"].indexOf(v) >= 0 ? v : "other";
-    return '<img class="op-logo" src="/assets/console/operator/' + key + '.svg" alt="' + esc(opLabel(v)) + '" width="24" height="24">';
+    var files = { telecom: "telecom.svg", mobile: "mobile.svg", unicast: "unicast.png", cable: "cable.png", other: "other.svg" };
+    return '<img class="op-logo" src="/assets/console/operator/' + files[key] + '" alt="' + esc(opLabel(v)) + '">';
   }
   function fillSelect(id, values, labelFn, current) {
     var sel = el(id);

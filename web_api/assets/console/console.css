@@ -2849,14 +2849,21 @@ tr.src-fail td { background: var(--danger-bg); }
   .op-kv-row { grid-template-columns: 88px minmax(0, 1fr); }
 }
 
-/* Operator logos + title wrappers */
-.op-logo { width: 24px; height: 24px; flex: 0 0 auto; border-radius: 7px; display: block; object-fit: contain; }
-.line-logo { width: 32px; height: 32px; flex: 0 0 auto; display: inline-flex; align-items: center; justify-content: center; border-radius: 9px; background: var(--bg-sunken); box-shadow: var(--in-xs); }
-.line-logo .op-logo { width: 26px; height: 26px; }
+/* Operator logos: official transparent artwork, no background / border / shadow */
+.op-logo {
+  height: 26px; width: auto; max-width: 112px; flex: 0 0 auto; display: block;
+  object-fit: contain; background: transparent; border: 0; border-radius: 0; box-shadow: none; padding: 0;
+}
+.line-logo {
+  flex: 0 0 auto; display: inline-flex; align-items: center; justify-content: center;
+  height: 28px; max-width: 112px; background: transparent; border: 0; box-shadow: none; border-radius: 0;
+}
+.line-logo .op-logo { height: 28px; max-width: 112px; }
 .editor-title-wrap, .op-card-title-wrap { display: flex; align-items: center; gap: 9px; min-width: 0; }
-.editor-logo { display: inline-flex; align-items: center; justify-content: center; width: 26px; height: 26px; flex: 0 0 auto; }
+.editor-logo { display: inline-flex; align-items: center; justify-content: center; height: 24px; max-width: 110px; flex: 0 0 auto; background: transparent; border: 0; box-shadow: none; }
 .editor-logo:empty { display: none; }
-.op-card-title-wrap .op-logo { width: 30px; height: 30px; }
+.editor-logo .op-logo { height: 24px; max-width: 110px; }
+.op-card-title-wrap .op-logo { height: 26px; max-width: 112px; }
 
 
 /* Overview operator mode badge + operator data update controls */

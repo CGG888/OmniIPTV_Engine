@@ -80,6 +80,10 @@ fn content_type(path: &str) -> &'static str {
         "text/javascript; charset=utf-8"
     } else if path.ends_with(".svg") {
         "image/svg+xml"
+    } else if path.ends_with(".png") {
+        "image/png"
+    } else if path.ends_with(".jpg") || path.ends_with(".jpeg") {
+        "image/jpeg"
     } else if path.ends_with(".ico") {
         "image/x-icon"
     } else {

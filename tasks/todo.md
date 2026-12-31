@@ -6605,3 +6605,19 @@ reqwest 默认读取 `HTTP_PROXY`/`HTTPS_PROXY`/`ALL_PROXY`/`NO_PROXY`，路由�
 - 2026-12-31 15:14：步骤1-3完成——数据更新支持内置刷新（保留自定义）、URL 拉取、内联 payload；校验失败/写入失败恢复更新前 profiles/regions 并返回错误；operator_mode 接入 /api/diag、总览徽标与 ovTech。
 - 2026-12-31 15:16：步骤4-5完成——全量 487 passed；amd64 包部署 192.168.88.254:8091（备份 pre-data-update-20261231-151458），实机验证 operator_mode=single(telecom)、内置更新成功、非法包回退且 legacy-3 保留、console 标记正常。
 
+# 运营商官方 logo 替换（2026-12-31）
+
+## 背景
+将线路绑定/运营商数据中的示意 logo 替换为对应运营商官方 logo，透明背景、无底色无边框。
+
+## 任务清单
+- [x] 1. [assets] 替换 telecom/mobile 为官方 SVG，unicast/cable 为透明裁剪 PNG，other 为透明文字 SVG
+- [x] 2. [ui] 更新 logo 映射与尺寸样式，移除背景色/边框/阴影/圆角底色
+- [x] 3. [assets] 补充 PNG MIME 类型
+- [x] 4. [test] 全量测试、构建部署实机验证
+- [x] 5. [docs] 更新记录并提交推送
+
+## Review
+- 2026-12-31 15:21：步骤1-3完成——官方透明 logo 落盘（telecom.svg 43KB、mobile.svg 18KB、unicast.png 46KB、cable.png 75KB、other.svg 透明文字）；CSS 去掉底色/边框/圆角/阴影；web_assets 支持 image/png。
+- 2026-12-31 15:22：步骤4-5完成——全量 487 passed；amd64 包部署 192.168.88.254:8091（备份 pre-official-logo-20261231-152139），5 个资源均 200 且 MIME 正确。
+
