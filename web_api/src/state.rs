@@ -276,8 +276,12 @@ impl AppState {
         if let Err(e) = crate::portal_profiles::seed_builtins(&db).await {
             tracing::warn!("portal profile seed failed: {}", e);
         }
-        if let Err(e) = crate::portal_profiles::migrate_legacy_line_bindings(&db, &settings).await {
-            tracing::warn!("legacy line binding migration failed: {}", e);
+        if settings.portal.legacy_migration {
+            if let Err(e) =
+                crate::portal_profiles::migrate_legacy_line_bindings(&db, &settings).await
+            {
+                tracing::warn!("legacy line binding migration failed: {}", e);
+            }
         }
         // Wire [failover] / [epg] / [timeshift] from the loaded settings instead
         // of each subsystem's Default. The EPG/logos values come from the

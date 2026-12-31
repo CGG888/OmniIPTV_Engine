@@ -10,7 +10,7 @@
 # Configuration schema metadata. `--config-check` / `--config-migrate` use it
 # to detect missing or unknown keys.
 [meta]
-schema_version = 1
+schema_version = 2
 
 [server]
 # Server binding
@@ -61,6 +61,18 @@ rate_limit_rpm = 100
 # ⚠️ 管理鉴权（admin_token_mode / admin_token）**不在本小节**，在 [server]（见上文）。
 #    写在这里会被静默忽略（本结构体没有这两个字段，解析也不拒绝未知键）。
 
+# ============================================================================
+# [portal] — 多运营商 / 线路绑定数据开关
+# ============================================================================
+# 多运营商档案（portal_profiles）、省市支持目录（portal_regions）与线路网卡绑定
+# （line_bindings）保存在 SQLite，通过控制台「设置 → 网络 → 多运营商支持 / 线路绑定」
+# 维护，不在本文件里逐条配置。这里只保留启动时的旧数据迁移开关。
+[portal]
+# 启动时把旧单线路数据（官方 eds 接口的 portal_region/service_region/bind_interface
+# 与下方 [network] 的三个全局网卡）幂等回填到 line_bindings，并回填接口的
+# line_id / 省市 / 运营商。已存在的线路或用户手工配置不会被覆盖；补全源不迁移。
+legacy_migration = true
+
 [network]
 # Multicast settings
 multicast_ttl = 64
@@ -84,31 +96,29 @@ quality_probe_timeout_ms = 2000
 # 批量探测并发上限；每路占用一个 socket 与一个 IGMP 成员关系。
 quality_probe_concurrency = 2
 
+# ⚠️ 多运营商/多线路场景请使用控制台「设置 → 网络 → 线路绑定」按省市+运营商配置
+# 抓取/组播/单播/FCC 网卡（存 line_bindings）。本节的三个全局网卡键仅作为**兜底默认值**：
+# 当频道源所属线路未配置对应角色网卡（或旧源没有线路前缀）时才回退到这里；控制台
+# 「网络参数」已不再提供这三个输入框，以免与线路绑定产生歧义。
+# 兼容旧配置：仍可在此填写全局默认值；已迁移的旧单线路会在 line_bindings 中保存一份。
+#
 # ⚠️ 本节的三个网卡键（multicast_interface / unicast_interface / fcc_interface）除了决定
-# 收发走哪张卡之外，**还决定 /status 上"IPTV 线路"总量的统计范围**：面板顶部卡片的副行
+# 兜底收发走哪张卡之外，**还决定 /status 上"IPTV 线路"总量的统计范围**：面板顶部卡片的副行
 # 只汇总这里配置的网卡（自动去重），**不会**再把主机上所有网卡（WAN/WiFi/SSH/EPG 抓取/
 # 控制台轮询/其它进程）加在一起。三个键都不配时，副行显示"未配置 [network] 网卡"而不给数字。
 # 注意：卡片的主数字（播放 RX/TX）不依赖本项 —— 它按正在播放的组播 ip:port 与单播上游
 # host:port 从引擎自己的账本统计，只在播放时才有量。
 
-# Network interface for multicast join (default when a channel URL has no "rtp://eth2@..." prefix).
-# Per-channel "rtp://<iface>@<ip>:<port>" URLs override this.
+# 全局兜底：组播 join 默认网卡（频道源无线路组播口、也无 "rtp://eth2@..." 前缀时使用）。
+# 线路绑定里的 multicast_interface 优先于本项。
 multicast_interface = "eth2"
 
-# 【单播 / 回看必须设置】单播上游（HTTP、RTSP）出网用的网卡——多网卡 IPTV 网关上
-# 一定要选 IPTV 专网口，否则内核按路由表把请求从默认路由（WAN）发出去，运营商的
-# 单播服务器只应答专网内的源 IP，表现为：**单播直播与回看（时移）都连不上**。
-# 回看走的是同一条 /http/* 通路（只是 query 带 playseek/starttime），所以一个键
-# 同时决定两者。留空/注释掉 = 按内核路由表（单网卡、或已有策略路由时可用）。
-# 生效时机：进程启动时读取；经控制台「服务器/网络参数」保存后须重启进程。
+# 全局兜底：单播 / 回看（HTTP、RTSP 上游）出网网卡。多网卡 IPTV 网关上应选 IPTV 专网口；
+# 线路绑定里的 unicast_interface 优先于本项。留空 = 按内核路由表。进程启动时读取，修改后重启生效。
 unicast_interface = "eth3"
 
-# FCC（快速换台）信令与单播快刷走的网卡。M3U 里的组播地址只要带 `?fcc=<ip>:<port>`
-# （如湖南电信 `http://<engine>:<port>/rtp/239.76.253.150:9000?fcc=124.232.149.47:15970`），
-# 引擎就会先向该 FCC 服务器请求一路单播流（从 I 帧开始，立刻出画），等服务器发来
-# 同步通知（组播已追平）再切到组播。留空/注释掉 = 回落到 multicast_interface
-# （单 IPTV 场景两者通常是同一张卡），再不行才按内核路由表。
-# 生效时机：进程启动时读取；保存后须重启进程。
+# 全局兜底：FCC（快速换台）信令与单播快刷网卡。线路绑定里的 fcc_interface 优先于本项；
+# 留空 = 回落到 multicast_interface，再不行按内核路由表。进程启动时读取，修改后重启生效。
 fcc_interface = "eth2"
 
 # NOTE（部分未接线）：igmp_version 仅做“v2/v3 合法性”校验，代码中没有

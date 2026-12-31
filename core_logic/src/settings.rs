@@ -84,7 +84,7 @@ pub enum ConfigError {
 ///
 /// Bump this when a key is added, removed or re-typed, and add the matching
 /// upgrade step to `config_tools::migrate` so that old files keep working.
-pub const SCHEMA_VERSION: u32 = 1;
+pub const SCHEMA_VERSION: u32 = 2;
 
 /// `[meta]` section: engine-owned bookkeeping (written, never edited by hand).
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -109,6 +109,32 @@ impl Default for MetaSettings {
 // =========================================================================
 // Root settings
 // =========================================================================
+
+/// `[portal]` section: data-driven multi-operator / line-binding switches.
+///
+/// Portal profiles, province/city support rows and line bindings live in the
+/// SQLite tables (`portal_profiles`, `portal_regions`, `line_bindings`) and are
+/// edited from the console. The config file only controls the one-time legacy
+/// single-line migration performed at startup.
+#[derive(Debug, Clone, Deserialize, Serialize)]
+pub struct PortalSettings {
+    /// Backfill `line_bindings` from legacy official interfaces + `[network]`
+    /// NIC keys at startup (idempotent; existing lines are never overwritten).
+    #[serde(default = "default_portal_legacy_migration")]
+    pub legacy_migration: bool,
+}
+
+fn default_portal_legacy_migration() -> bool {
+    true
+}
+
+impl Default for PortalSettings {
+    fn default() -> Self {
+        Self {
+            legacy_migration: true,
+        }
+    }
+}
 
 /// Root configuration, mirroring `config.toml`.
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -140,6 +166,9 @@ pub struct Settings {
     /// byte-identical until the feature is switched on deliberately.
     #[serde(default)]
     pub playback: PlaybackSettings,
+    /// Data-driven multi-operator / line binding switches.
+    #[serde(default)]
+    pub portal: PortalSettings,
 }
 
 impl Default for Settings {
@@ -157,6 +186,7 @@ impl Default for Settings {
             logging: LoggingSettings::default(),
             snapshot: SnapshotSettings::default(),
             playback: PlaybackSettings::default(),
+            portal: PortalSettings::default(),
         }
     }
 }
@@ -1202,6 +1232,8 @@ mod tests {
 
         // [timeshift]
         assert_eq!(settings.timeshift.default_mode, "local_rolling");
+        // [portal]
+        assert!(settings.portal.legacy_migration);
     }
 
     #[test]

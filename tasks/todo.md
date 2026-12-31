@@ -6528,3 +6528,19 @@ reqwest 默认读取 `HTTP_PROXY`/`HTTPS_PROXY`/`ALL_PROXY`/`NO_PROXY`，路由�
 - 2026-12-31 14:42：步骤1完成——migrate_legacy_line_bindings 在 AppState::new 启动时执行，复用已有同省市运营商线路，否则创建 legacy-{id} 线路（portal/multicast/unicast/fcc 取旧 bind_interface 与全局三网卡，缺失回退主口），回填接口字段；补全源跳过。
 - 2026-12-31 14:44：步骤2-3完成——新增单测通过；全量 485 passed；amd64 包部署（备份 pre-line-migrate-20261231-144207），实机 lines 生成 legacy-3（广东/441900/telecom/pppoe-IPTV 四角色），接口 #3 line_id=4、省市/运营商回填；operator-interfaces assigned 四角色均为 pppoe-IPTV；m3u 581、/play/CCTV1 输出 TS；二次重启仍仅 1 条线路。
 
+# 配置示例与新增功能一致性（2026-12-31）
+
+## 背景
+新增多运营商/线路绑定/旧数据迁移后，config.toml.example 缺少对应配置说明与迁移开关。
+
+## 任务清单
+- [x] 1. [core] Settings 增加 [portal] legacy_migration（默认 true），启动迁移受其控制；SCHEMA_VERSION 1→2
+- [x] 2. [config] config.toml.example 增加 [portal] 段与说明，更新 [network] 三网卡为全局兜底注释，schema_version=2
+- [x] 3. [api] /api/config 暴露 portal 段；测试更新
+- [x] 4. [device] 构建部署、更新设备 config.toml（schema v2 + [portal]）并验证 config-check 无漂移
+- [x] 5. [docs] 更新记录并提交推送
+
+## Review
+- 2026-12-31 14:48：步骤1-3完成——PortalSettings + schema v2；示例 [portal] legacy_migration=true；[network] 三网卡注释明确为线路绑定未配置时的全局兜底；/api/config 返回 portal；全量 485 passed。
+- 2026-12-31 14:50：步骤4-5完成——amd64 包部署 192.168.88.254:8091（备份 pre-config-portal-20261231-144837），设备配置升级 schema v2 并追加 [portal]，--config-check 输出 schema v2 无漂移；legacy-3 线路保留、m3u 581。
+

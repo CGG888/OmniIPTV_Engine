@@ -7547,6 +7547,10 @@ pub async fn get_config(State(state): State<Arc<AppState>>) -> impl IntoResponse
             "auto_fallback": s.network.igmp.auto_fallback,
             "wired": false,
         },
+        "portal": {
+            "legacy_migration": s.portal.legacy_migration,
+            "wired": true,
+        },
         "splice": {
             "pipe_capacity_kb": s.splice.pipe_capacity_kb,
             "write_buffer_size_kb": s.splice.write_buffer_size_kb,
