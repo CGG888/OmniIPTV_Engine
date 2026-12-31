@@ -3402,7 +3402,8 @@ async fn capture(state: &Arc<AppState>, draft: &Draft) -> Result<CaptureResult, 
         let input = hainan_input(draft);
         let mut session = super::hainan_portal::HainanSession::open(&input).await?;
         let channels = session.fetch_channels(&input).await?;
-        (channels, String::new(), "utf-8".to_string(), input.config.epg_url.clone(), None)
+        let fcc = super::hainan_portal::detect_fcc(&channels);
+        (channels, String::new(), "gbk".to_string(), input.config.epg_url.clone(), fcc)
     } else if draft.auth_mode == "eds"
         && draft.auth_kind == super::portal_profiles::AUTH_KIND_ZTE_SH_SMG
     {
