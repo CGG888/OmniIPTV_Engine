@@ -796,6 +796,7 @@ pub async fn seed_builtins(db: &SqlitePool) -> Result<(), String> {
         seed_region(db, "HN", "湖南", code, alias, hn_names[i], "telecom", "hn", *supported, now)
             .await?;
     }
+    crate::region_catalog::seed(db).await?;
     // The three-line home setup also needs rows for the other operators. They
     // start unsupported until a real line is tested and its profile is added;
     // the console can flip them to supported without rebuilding.
@@ -1731,23 +1732,56 @@ pub async fn delete_region(
     Ok(())
 }
 
+/// Read the national province/city catalog grouped by province.
+pub async fn list_region_catalog(db: &SqlitePool) -> Result<Vec<Value>, String> {
+    let rows: Vec<(String, String, String, String)> = sqlx::query_as(
+        "SELECT province_code, province_name, city_code, city_name
+           FROM region_catalog ORDER BY sort_order ASC, province_code ASC, city_code ASC",
+    )
+    .fetch_all(db)
+    .await
+    .map_err(|e| e.to_string())?;
+    let mut out: Vec<Value> = Vec::new();
+    let mut index: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
+    for (pcode, pname, ccode, cname) in rows {
+        let idx = match index.get(&pcode) {
+            Some(i) => *i,
+            None => {
+                index.insert(pcode.clone(), out.len());
+                out.push(json!({
+                    "province_code": pcode,
+                    "province_name": pname,
+                    "cities": [],
+                }));
+                out.len() - 1
+            }
+        };
+        if let Some(cities) = out[idx].get_mut("cities").and_then(|v| v.as_array_mut()) {
+            cities.push(json!({"city_code": ccode, "city_name": cname}));
+        }
+    }
+    Ok(out)
+}
+
 /// GET /api/portal/profiles — profiles + region catalog for the console.
 pub async fn api_list(State(state): State<Arc<AppState>>) -> impl IntoResponse {
     match (
         list_profiles(&state.db).await,
         list_regions(&state.db).await,
         list_lines(&state.db).await,
+        list_region_catalog(&state.db).await,
     ) {
-        (Ok(profiles), Ok(regions), Ok(lines)) => ApiResponse::success(json!({
+        (Ok(profiles), Ok(regions), Ok(lines), Ok(catalog)) => ApiResponse::success(json!({
             "profiles": profiles,
             "regions": regions,
             "lines": lines,
+            "catalog": catalog,
             "auth_kinds": AUTH_KINDS,
             "operators": OPERATORS,
             "feedback_url": ISSUE_FEEDBACK_URL,
         }))
         .into_response(),
-        (Err(e), _, _) | (_, Err(e), _) | (_, _, Err(e)) => {
+        (Err(e), _, _, _) | (_, Err(e), _, _) | (_, _, Err(e), _) | (_, _, _, Err(e)) => {
             ApiResponse::<Value>::error(e).into_response()
         }
     }
@@ -2195,6 +2229,21 @@ mod tests {
         // Second run is a no-op.
         assert_eq!(migrate_legacy_line_bindings(&db, &settings).await.unwrap(), 0);
         assert_eq!(list_lines(&db).await.unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn national_catalog_covers_all_provinces_with_linked_cities() {
+        let db = pool().await;
+        let catalog = list_region_catalog(&db).await.unwrap();
+        assert!(catalog.len() >= 34, "provinces: {}", catalog.len());
+        let gd = catalog.iter().find(|p| p["province_code"] == "GD").unwrap();
+        assert_eq!(gd["cities"].as_array().unwrap().len(), 21);
+        let hn = catalog.iter().find(|p| p["province_code"] == "HN").unwrap();
+        assert_eq!(hn["cities"].as_array().unwrap().len(), 14);
+        for p in &catalog {
+            assert!(p["province_name"].as_str().is_some_and(|s| !s.is_empty()));
+            assert!(!p["cities"].as_array().unwrap().is_empty());
+        }
     }
 
 }

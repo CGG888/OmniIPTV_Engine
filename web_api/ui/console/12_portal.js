@@ -7,6 +7,7 @@
   var profiles = [];
   var regions = [];
   var lines = [];
+  var catalog = [];
   var operators = ["telecom", "unicast", "mobile", "cable", "other"];
   var authKinds = ["eds_oauth_des3", "json_inventory_v1"];
   var feedbackUrl = "https://github.com/CGG888/OmniIPTV_Engine/issues/4";
@@ -32,6 +33,10 @@
   function opClass(v) {
     return { telecom: "is-telecom", unicast: "is-unicast", mobile: "is-mobile", cable: "is-cable" }[v] || "is-other";
   }
+  function opLogo(v) {
+    var key = ["telecom", "unicast", "mobile", "cable"].indexOf(v) >= 0 ? v : "other";
+    return '<img class="op-logo" src="/assets/console/operator/' + key + '.svg" alt="' + esc(opLabel(v)) + '" width="24" height="24">';
+  }
   function fillSelect(id, values, labelFn, current) {
     var sel = el(id);
     if (!sel) return;
@@ -48,6 +53,14 @@
   function provinceList() {
     var seen = {};
     var out = [];
+    if (catalog && catalog.length) {
+      catalog.forEach(function (p) {
+        if (!p.province_code || seen[p.province_code]) return;
+        seen[p.province_code] = true;
+        out.push({ code: p.province_code, name: p.province_name || p.province_code });
+      });
+      return out;
+    }
     regions.forEach(function (r) {
       if (!r.province_code || seen[r.province_code]) return;
       seen[r.province_code] = true;
@@ -75,13 +88,17 @@
     var cur = current != null ? String(current) : (sel.value || "");
     var html = '<option value="">' + (level === "province" ? "（全省默认）" : "（选择城市）") + '</option>';
     var seen = {};
-    regions.forEach(function (r) {
-      if (r.province_code !== province || r.operator !== operator) return;
-      if (seen[r.city_code]) return;
-      seen[r.city_code] = true;
-      html += '<option value="' + esc(r.city_code) + '">' + esc(r.city_name) +
-        (r.city_alias ? '（' + esc(r.city_alias) + '）' : '') +
-        (r.supported ? '' : ' · 暂不支持') + '</option>';
+    var list = cityOptions(province);
+    list.forEach(function (c) {
+      if (!c.code || seen[c.code]) return;
+      seen[c.code] = true;
+      var reg = regions.find(function (r) {
+        return r.province_code === province && r.city_code === c.code && r.operator === operator;
+      });
+      var alias = c.alias || (reg ? (reg.city_alias || "") : "");
+      html += '<option value="' + esc(c.code) + '">' + esc(c.name) +
+        (alias ? '（' + esc(alias) + '）' : '') +
+        (reg && reg.supported ? '' : ' · 暂不支持') + '</option>';
     });
     if (cur && !seen[cur]) html += '<option value="' + esc(cur) + '">' + esc(cur) + '</option>';
     sel.innerHTML = html;
@@ -112,6 +129,20 @@
   function cityOptions(province) {
     var seen = {};
     var out = [];
+    if (catalog && catalog.length) {
+      var p = catalog.find(function (x) { return x.province_code === province; });
+      if (p && Array.isArray(p.cities)) {
+        p.cities.forEach(function (c) {
+          if (!c.city_code || seen[c.city_code]) return;
+          seen[c.city_code] = true;
+          var reg = regions.find(function (r) {
+            return r.province_code === province && r.city_code === c.city_code;
+          });
+          out.push({ code: c.city_code, name: c.city_name, alias: reg ? (reg.city_alias || "") : "" });
+        });
+        return out;
+      }
+    }
     regions.forEach(function (r) {
       if (r.province_code !== province || seen[r.city_code]) return;
       seen[r.city_code] = true;
@@ -164,7 +195,9 @@
       renderOperatorData();
       return;
     }
-    var ops = operatorOptions(chosenProv, chosenCity);
+    // Keep all operators selectable so the filter is complete nationwide;
+    // combinations without a region row show the empty state with guidance.
+    var ops = operators.slice();
     var oh = '<option value="">请选择运营商</option>';
     ops.forEach(function (o) {
       oh += '<option value="' + esc(o) + '">' + esc(opLabel(o)) + '</option>';
@@ -213,8 +246,9 @@
       : '<span class="op-badge is-warn">暂不支持</span>';
     el("opRegionCard").innerHTML =
       '<div class="op-card-head">' +
-        '<div><div class="op-card-eyebrow">地区条目</div><h3>' + esc(region.province_name || region.province_code) +
-        ' · ' + esc(region.city_name) + '</h3></div>' +
+        '<div class="op-card-title-wrap"><span class="op-logo-wrap">' + opLogo(region.operator) + '</span><div>' +
+        '<div class="op-card-eyebrow">地区条目</div><h3>' + esc(region.province_name || region.province_code) +
+        ' · ' + esc(region.city_name) + '</h3></div></div>' +
         '<div class="op-card-badges">' + supportBadge +
           '<span class="op-badge ' + opClass(region.operator) + '">' + esc(opLabel(region.operator)) + '</span></div>' +
       '</div>' +
@@ -315,13 +349,14 @@
       return '<article class="line-card' + (l.enabled ? "" : " is-disabled") + '">' +
         '<div class="line-card-head">' +
           '<div class="line-card-title">' +
-            '<span class="op-badge ' + opClass(l.operator) + '">' + esc(opLabel(l.operator)) + '</span>' +
+            '<span class="line-logo">' + opLogo(l.operator) + '</span>' +
             '<div><h3>' + esc(l.name || l.line_key || ("线路 #" + l.id)) + '</h3>' +
             '<div class="line-card-sub"><code>' + esc(l.line_key || "-") + '</code> · ' +
               esc(regionLabel(l.province_code, l.city_code, l.operator)) + ' · ' +
               (l.level === "province" ? "全省默认" : "市级") + '</div></div>' +
           '</div>' +
           '<div class="line-card-badges">' +
+            '<span class="op-badge ' + opClass(l.operator) + '">' + esc(opLabel(l.operator)) + '</span>' +
             '<span class="op-badge ' + (l.enabled ? "is-ok" : "is-muted") + '">' + (l.enabled ? "启用" : "停用") + '</span>' +
             '<span class="op-badge ' + (l.fallback_policy === "strict" ? "is-warn" : "is-muted") + '">' +
               (l.fallback_policy === "strict" ? "严格回退" : "回退全局") + '</span>' +
@@ -467,6 +502,7 @@
     el("portalLineLevel").value = l ? l.level : "city";
     var op = l ? l.operator : "telecom";
     fillSelect("portalLineOperator", operators, opLabel, op);
+    if (el("portalLineEditorLogo")) el("portalLineEditorLogo").innerHTML = opLogo(op);
     fillProvinceSelect("portalLineProvince", l ? l.province_code : "", "（选择省份）");
     fillLineCitySelect(l ? l.province_code : "", op, l ? (l.city_code || "") : "", l ? l.level : "city");
     fillLineProfileSelect(l ? (l.profile_id || "") : "");
@@ -492,6 +528,7 @@
         profiles = d.profiles || [];
         regions = d.regions || [];
         lines = d.lines || [];
+        catalog = d.catalog || [];
         if (Array.isArray(d.operators) && d.operators.length) operators = d.operators;
         if (Array.isArray(d.auth_kinds) && d.auth_kinds.length) authKinds = d.auth_kinds;
         if (d.feedback_url) feedbackUrl = d.feedback_url;
@@ -702,6 +739,7 @@
       });
     });
     if (el("portalLineOperator")) el("portalLineOperator").addEventListener("change", function () {
+      if (el("portalLineEditorLogo")) el("portalLineEditorLogo").innerHTML = opLogo(this.value);
       fillLineCitySelect(el("portalLineProvince").value, this.value, "", el("portalLineLevel").value);
       refreshLineInterfaceSelects(this.value, {});
     });

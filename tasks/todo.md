@@ -6576,3 +6576,19 @@ reqwest 默认读取 `HTTP_PROXY`/`HTTPS_PROXY`/`ALL_PROXY`/`NO_PROXY`，路由�
 - 2026-12-31 15:00：步骤1-3完成——后端 candidates 合并全部 host 网卡+已绑定网卡；下拉显示接口详情；HTML 增加 5 段 field-help 说明；CSS form-grid 改 flex + field-help 样式。
 - 2026-12-31 15:02：步骤4-5完成——全量 485 passed；amd64 包部署 192.168.88.254:8091（备份 pre-line-ui-20261231-150038），实机确认 candidates 含全部本机网卡、页面含 field-help 与 flex 样式、legacy-3 线路保留。
 
+# 运营商 logo 与全国省市二级联动（2026-12-31）
+
+## 背景
+线路绑定页面缺少运营商 logo；运营商数据仅覆盖 GD/HN 省市，需补全全国省市二级联动。
+
+## 任务清单
+- [x] 1. [assets/ui] 新增电信/移动/联通/广电/其他 SVG logo，线路卡片与编辑标题展示
+- [x] 2. [api/db] 新增 region_catalog 全国省市目录（34 省 / 390 市）并随 /api/portal/profiles 返回
+- [x] 3. [ui] 运营商数据筛选改用全国目录实现省→市→运营商三级联动，未适配地区显示空态引导；线路城市选择同步支持全国目录
+- [x] 4. [test] 新增目录完整性单测；全量测试、构建部署实机验证
+- [x] 5. [docs] 更新记录并提交推送
+
+## Review
+- 2026-12-31 15:08：步骤1-3完成——新增 5 个运营商 SVG（200 image/svg+xml）；region_catalog 表与 34 省 390 市种子；前端 catalog 驱动省市联动、opLogo 展示于线路卡片与编辑标题。
+- 2026-12-31 15:10：步骤4-5完成——全量 486 passed；amd64 包部署 192.168.88.254:8091（备份 pre-logo-catalog-20261231-150828），实机确认 catalog 34/390、logo 全部 200、console 标记与 m3u 正常。
+

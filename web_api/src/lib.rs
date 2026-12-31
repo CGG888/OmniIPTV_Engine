@@ -45,6 +45,7 @@ pub mod playlist_export;
 pub mod portal_dns;
 pub mod portal_profiles;
 pub mod quality_probe;
+pub mod region_catalog;
 pub mod qos;
 pub mod restart;
 pub mod routes;

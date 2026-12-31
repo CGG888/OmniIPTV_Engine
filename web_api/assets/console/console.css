@@ -2848,3 +2848,12 @@ tr.src-fail td { background: var(--danger-bg); }
   .field-wide { flex-basis: 100%; min-width: 100%; }
   .op-kv-row { grid-template-columns: 88px minmax(0, 1fr); }
 }
+
+/* Operator logos + title wrappers */
+.op-logo { width: 24px; height: 24px; flex: 0 0 auto; border-radius: 7px; display: block; object-fit: contain; }
+.line-logo { width: 32px; height: 32px; flex: 0 0 auto; display: inline-flex; align-items: center; justify-content: center; border-radius: 9px; background: var(--bg-sunken); box-shadow: var(--in-xs); }
+.line-logo .op-logo { width: 26px; height: 26px; }
+.editor-title-wrap, .op-card-title-wrap { display: flex; align-items: center; gap: 9px; min-width: 0; }
+.editor-logo { display: inline-flex; align-items: center; justify-content: center; width: 26px; height: 26px; flex: 0 0 auto; }
+.editor-logo:empty { display: none; }
+.op-card-title-wrap .op-logo { width: 30px; height: 30px; }

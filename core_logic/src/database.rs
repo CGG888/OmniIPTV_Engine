@@ -584,6 +584,22 @@ pub async fn run_migrations(pool: &Pool<Sqlite>) -> Result<(), sqlx::Error> {
     )
     .execute(pool)
     .await?;
+    // Read-only national province/city catalog for the console's two-level
+    // selectors (independent of which operators are currently supported).
+    sqlx::query(
+        r#"
+        CREATE TABLE IF NOT EXISTS region_catalog (
+            province_code TEXT NOT NULL,
+            province_name TEXT NOT NULL,
+            city_code TEXT NOT NULL,
+            city_name TEXT NOT NULL,
+            sort_order INTEGER NOT NULL DEFAULT 0,
+            PRIMARY KEY (province_code, city_code)
+        )
+        "#,
+    )
+    .execute(pool)
+    .await?;
     sqlx::query(
         r#"
         CREATE TABLE IF NOT EXISTS portal_profile_revisions (
