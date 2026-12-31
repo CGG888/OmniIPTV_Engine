@@ -58,7 +58,7 @@
 | **湖南常德电信** | ✅ 实机验证 | 中兴 / 芒果专网 JSON 门户（`portal_region=hn`，免账号，需 `bind_interface` 指向 IPTV 专网口 `10.255.9.200`）：官方频道清单 210 个（常德市 + 9 区县 `areaCode` 合并）、EPG 试抓 76 条 / 2 天、官方台标 `logoImg`；组播播放、FCC 快启、回看 / 时移通过；自动刷新待持续观察 |
 | **广东 / 湖南其他地市** | 🟡 已开放匹配，未逐一验证 | 广东 21 地市（`gd`）、湖南 14 市州（`hn`）电信匹配范围已开放全省；湖南其他市州需补当地 `areaCode` / 门户核实，广东其他地市需按当地线路自测 |
 | **四川全省 21 地市州** | 🟡 仅匹配开放，认证适配待接入 | 内置 `sc` 档案并开放全省匹配（默认回退成都 `510100`），沿用现有 `eds_oauth_des3` 端点配置；四川电信实际为 HWCTC/EDS（3DES-ECB 8 位 key、`getTvodData.jsp` EPG），专用适配与实机验证尚未完成，暂不能视为可用抓取通道 |
-| **海南 · 海口 / 三亚 / 三沙 / 儋州** | 🟡 适配器已实现，地区待验证 | 内置 `hi` 档案与 `zte_iptvepg_des` 适配器（DES-ECB Authenticator：`getencrypttoken.jsp → auth.jsp → funcportalauth.jsp`、`jsSetConfig('Channel')`、`prevueList.jsp` EPG）；`HI` 4 市预置但 `supported=0` 未开放匹配，需海南电信专网实测（账号、6 位密码、机顶盒 MAC、抓包 Authenticator）后开放；当前不可视为可用抓取通道 |
+| **海南 · 海口 / 三亚 / 三沙 / 儋州** | 🟡 适配器已实现并经专网实测，地区待开放 | 内置 `hi` 档案与 `zte_iptvepg_des` 适配器（DES-ECB Authenticator：`getencrypttoken.jsp → auth.jsp → funcportalauth.jsp`、`jsSetConfig('Channel')`、`prevueList.jsp` EPG）；贡献者 @stackia 在海南电信专网实测并通过 PR #6 修复 GBK 频道名、`ChannelSDP` 单播回看源、FCC 识别与 EPG 并发 / 过期重登录；`HI` 4 市仍为 `supported=0`，回看需放行 `10.255.0.0/16`，升级后需重抓频道 / EPG |
 | **上海 · 上海（`SH/310100`）** | 🟡 适配器已实现，地区待验证 | 内置 `sh` 档案与 `zte_sh_smg` 适配器（`4kLogAuth.do → ottauth` AES-128-ECB/MD5 + RSA PKCS1v15 签名 → `funcportalauth.jsp`、`channelArray` / `epg7getChannelByAjax.jsp`）；`SH` 地区 `supported=0` 未开放匹配，`rsa_private_key_pem` 需在档案配置填入，需上海电信专网实测后开放；当前不可视为可用抓取通道 |
 | **其他省份 / 地市 / 运营商** | ⛔ 未内置适配 | 电信 / 联通 / 移动 / 广电等平台差异大；可在接口中填当地 `eds_url`、`dns_server`、`service_region` 自测，并按 [Issue #4](https://github.com/CGG888/OmniIPTV_Engine/issues/4) 的 L0–L8 分层方法提交脱敏体检报告 |
 

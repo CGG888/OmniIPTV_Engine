@@ -111,6 +111,7 @@ sh /tmp/omniiptv-install.sh -v 0.1.13
 - [@sggc/SD-EPG](https://github.com/sggc/SD-EPG) — 山东 EPG 来源参考（辅助）
 - [@ihipop/Shanghai-IPTV](https://github.com/ihipop/Shanghai-IPTV) — 上海电信播放列表与 FCC 地址形态参考
 - [@guitarzsr](https://github.com/guitarzsr) — 广州电信线路实测报告（Issue #4 评论 #1）
+- [@stackia](https://github.com/stackia) — 海南电信专网实测与适配器修复（[PR #6](https://github.com/CGG888/OmniIPTV_Engine/pull/6)：GBK 频道名、`ChannelSDP` 回看源、FCC 识别、EPG 并发与过期重登录；合并于 v0.1.13 发布后，将随下一版本提供）
 
 ## [0.1.12] - 2026-12-28
 
