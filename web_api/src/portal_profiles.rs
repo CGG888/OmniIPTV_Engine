@@ -3030,7 +3030,7 @@ mod tests {
         let db = pool().await;
         // Every upgraded profile is enabled and resolves by its province/operator.
         for (profile, province, city, operator, expect_profile) in [
-            ("gdcm", "GD", "SZ", "mobile", "gdcm"),
+            ("gdcm", "GD", "440300", "mobile", "gdcm"),
             ("bj-unicom", "BJ", "110100", "unicast", "bj-unicom"),
             ("sd-unicom", "SD", "370100", "unicast", "sd-unicom"),
             ("sd-epg", "SD", "370100", "cable", "sd-epg"),
