@@ -141,10 +141,10 @@
         '<td>' + esc(regionName(l)) + '</td>' +
         '<td>' + esc(opLabel(l.operator)) + '</td>' +
         '<td>' + esc(profileName(l.profile_id)) + '</td>' +
-        '<td>' + esc(l.portal_interface || l.interface || '继承') + '</td>' +
-        '<td>' + esc(l.multicast_interface || l.interface || '继承') + '</td>' +
-        '<td>' + esc(l.unicast_interface || l.interface || '继承') + '</td>' +
-        '<td>' + esc(l.fcc_interface || l.interface || '继承') + '</td>' +
+        '<td>' + esc(l.portal_interface || l.interface || '全局回退') + '</td>' +
+        '<td>' + esc(l.multicast_interface || l.interface || '全局回退') + '</td>' +
+        '<td>' + esc(l.unicast_interface || l.interface || '全局回退') + '</td>' +
+        '<td>' + esc(l.fcc_interface || l.interface || '全局回退') + '</td>' +
         '<td>' + (l.fallback_policy === "strict" ? "严格" : "回退全局") + '</td>' +
         '<td>' + (l.enabled ? "启用" : "停用") + '</td>' +
         '<td><button type="button" data-portal-act="goto-line" data-id="' + esc(l.id) + '">编辑线路</button></td>' +
@@ -163,6 +163,71 @@
     }
   }
 
+  function setSelectOptions(id, values, emptyLabel, current) {
+    var sel = el(id);
+    if (!sel) return;
+    var cur = current != null ? String(current) : (sel.value || "");
+    var html = '<option value="">' + esc(emptyLabel) + '</option>';
+    var seen = {};
+    values.forEach(function (v) {
+      if (!v || seen[v]) return;
+      seen[v] = true;
+      html += '<option value="' + esc(v) + '">' + esc(v) + '</option>';
+    });
+    if (cur && !seen[cur]) {
+      html += '<option value="' + esc(cur) + '">' + esc(cur) + '（当前已存）</option>';
+    }
+    sel.innerHTML = html;
+    sel.value = cur && (seen[cur] || html.indexOf('value="' + esc(cur) + '"') >= 0) ? cur : "";
+  }
+
+  function refreshLineInterfaceSelects(operator, cur) {
+    cur = cur || {};
+    var hint = el("portalLineIfaceHint");
+    return fetch("/api/portal/operator-interfaces?operator=" + encodeURIComponent(operator || "telecom"), { cache: "no-store" })
+      .then(function (r) { return r.json(); })
+      .then(function (j) {
+        if (!j || j.success !== true) throw new Error((j && j.error) || "读取运营商网卡失败");
+        var d = j.data || {};
+        var cand = d.candidates || {};
+        var assigned = d.assigned || {};
+        var host = d.host_names || [];
+        // Main port: host interfaces plus any assigned role interfaces.
+        var mainVals = host.slice();
+        Object.keys(assigned).forEach(function (k) {
+          (assigned[k] || []).forEach(function (v) { if (mainVals.indexOf(v) < 0) mainVals.push(v); });
+        });
+        setSelectOptions("portalLineIface", mainVals, "（不配置主口）", cur.interface || "");
+        setSelectOptions("portalLinePortal", cand.portal || [], "（继承主口）", cur.portal_interface || "");
+        setSelectOptions("portalLineMulticast", cand.multicast || [], "（继承主口）", cur.multicast_interface || "");
+        setSelectOptions("portalLineUnicast", cand.unicast || [], "（继承主口）", cur.unicast_interface || "");
+        setSelectOptions("portalLineFcc", cand.fcc || [], "（继承主口）", cur.fcc_interface || "");
+        // Auto-pick the operator's sole assigned port when the field is empty.
+        [["portalLinePortal", "portal"], ["portalLineMulticast", "multicast"], ["portalLineUnicast", "unicast"], ["portalLineFcc", "fcc"]].forEach(function (pair) {
+          var sel = el(pair[0]);
+          if (sel && !sel.value) {
+            var list = assigned[pair[1]] || [];
+            if (list.length === 1) sel.value = list[0];
+          }
+        });
+        var opLabelText = opLabel(d.operator || operator);
+        var parts = [];
+        ["portal", "multicast", "unicast", "fcc"].forEach(function (k) {
+          var list = assigned[k] || [];
+          if (list.length) parts.push({ portal: "抓取", multicast: "组播", unicast: "单播", fcc: "FCC" }[k] + " " + list.join("/"));
+        });
+        if (hint) {
+          hint.textContent = parts.length
+            ? "运营商「" + opLabelText + "」已绑定网卡：" + parts.join(" · ") + "（下拉仅显示该运营商可用网卡）"
+            : "运营商「" + opLabelText + "」尚未绑定专用网卡，已列出本机可用网卡；保存后该运营商的下拉将只显示已绑定网卡。";
+        }
+        return d;
+      })
+      .catch(function (e) {
+        if (hint) hint.textContent = "读取运营商网卡失败：" + e.message;
+      });
+  }
+
   function fillLineEditor(l) {
     editingLineId = l ? l.id : 0;
     el("portalLineEditor").style.display = "block";
@@ -173,15 +238,11 @@
     el("portalLineCity").value = l ? (l.city_code || "") : "";
     el("portalLineLevel").value = l ? l.level : "city";
     el("portalLineProfile").value = l ? (l.profile_id || "") : "";
-    el("portalLineIface").value = l ? (l.interface || "") : "";
-    el("portalLinePortal").value = l ? (l.portal_interface || "") : "";
-    el("portalLineUnicast").value = l ? (l.unicast_interface || "") : "";
-    el("portalLineMulticast").value = l ? (l.multicast_interface || "") : "";
-    el("portalLineFcc").value = l ? (l.fcc_interface || "") : "";
     el("portalLinePriority").value = l ? l.priority : 100;
     el("portalLineEnabled").checked = l ? !!l.enabled : true;
     el("portalLineNotes").value = l ? (l.notes || "") : "";
     fillSelect("portalLineOperator", operators, opLabel, l ? l.operator : "telecom");
+    refreshLineInterfaceSelects(l ? l.operator : "telecom", l || {});
   }
 
   function fillProfileEditor(p) {
@@ -413,6 +474,13 @@
     el("portalRegionsTable").addEventListener("click", onPortalClick);
     if (el("portalLinesTable")) el("portalLinesTable").addEventListener("click", onPortalClick);
     if (el("portalRelationsTable")) el("portalRelationsTable").addEventListener("click", onPortalClick);
+    if (el("portalLineOperator")) el("portalLineOperator").addEventListener("change", function () {
+      // Operator switch: repopulate each role dropdown with that operator's
+      // available NICs; keep a value only when it is still valid.
+      // Switching operator must not keep the previous operator's NICs: rebuild
+      // each dropdown from the new operator's assigned/available list.
+      refreshLineInterfaceSelects(this.value, {});
+    });
     if (el("portalLineSave")) el("portalLineSave").addEventListener("click", saveLine);
     if (el("portalLineCancel")) el("portalLineCancel").addEventListener("click", function () { el("portalLineEditor").style.display = "none"; });
     if (el("portalLineNew")) el("portalLineNew").addEventListener("click", function () { fillLineEditor(null); });

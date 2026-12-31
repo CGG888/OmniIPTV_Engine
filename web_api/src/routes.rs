@@ -220,6 +220,10 @@ pub fn create_router(state: Arc<AppState>) -> Router {
             axum::routing::delete(portal_profiles::api_delete_region),
         )
         .route(
+            "/portal/operator-interfaces",
+            get(portal_profiles::api_operator_interfaces),
+        )
+        .route(
             "/portal/lines",
             get(portal_profiles::api_list_lines).post(portal_profiles::api_upsert_line),
         )

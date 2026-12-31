@@ -661,11 +661,11 @@
             <select id="portalLineOperator" title="运营商"></select>
             <select id="portalLineLevel" title="层级"><option value="city">市级</option><option value="province">全省默认</option></select>
             <input type="text" id="portalLineProfile" placeholder="档案 id（可空）" style="width:130px">
-            <input type="text" id="portalLineIface" placeholder="主网卡 如 pppoe-IPTV" style="width:170px">
-            <input type="text" id="portalLinePortal" placeholder="抓取口（可选）" style="width:150px">
-            <input type="text" id="portalLineUnicast" placeholder="单播口（可选）" style="width:150px">
-            <input type="text" id="portalLineMulticast" placeholder="组播口（可选）" style="width:150px">
-            <input type="text" id="portalLineFcc" placeholder="FCC 口（可选）" style="width:150px">
+            <select id="portalLineIface" title="主网卡（未单独配置角色时继承）" style="min-width:160px"><option value="">（不配置主口）</option></select>
+            <select id="portalLinePortal" title="抓取口" style="min-width:150px"><option value="">（继承主口）</option></select>
+            <select id="portalLineMulticast" title="组播口（仅当前运营商可用）" style="min-width:150px"><option value="">（继承主口）</option></select>
+            <select id="portalLineUnicast" title="单播口（仅当前运营商可用）" style="min-width:150px"><option value="">（继承主口）</option></select>
+            <select id="portalLineFcc" title="FCC 口（仅当前运营商可用）" style="min-width:150px"><option value="">（继承主口）</option></select>
             <input type="number" id="portalLinePriority" placeholder="优先级 100" style="width:110px">
             <select id="portalLineFallback" title="缺失网卡回退策略"><option value="global">回退全局</option><option value="strict">严格（不回退）</option></select>
             <label class="switch" title="启用线路"><input type="checkbox" id="portalLineEnabled" checked><span></span></label>
@@ -673,6 +673,7 @@
             <button class="primary" id="portalLineSave" type="button">保存线路</button>
             <button id="portalLineCancel" type="button">取消</button>
           </div>
+          <p id="portalLineIfaceHint" class="note" style="margin-top:6px">选择运营商后，网卡下拉只显示该运营商可用的组播/单播/FCC 网卡。</p>
         </div>
 
       </div>
@@ -740,7 +741,7 @@
         <h3 style="margin:16px 0 6px">绑定关系 <button id="portalGotoLines" type="button" style="margin-left:8px">前往 网络 → 线路绑定</button></h3>
         <p class="note">展示门户档案、省市与线路网卡的绑定关系；新增/编辑/删除统一在「设置 → 网络 → 线路绑定」中完成，两处共享同一份数据并实时同步。</p>
         <div style="overflow:auto"><table class="tbl" id="portalRelationsTable">
-          <thead><tr><th>线路标识/名称</th><th>省 / 市</th><th>运营商</th><th>门户档案</th><th>抓取口</th><th>组播口</th><th>单播口</th><th>FCC 口</th><th>回退</th><th>状态</th><th>操作</th></tr></thead>
+          <thead><tr><th>线路标识/名称</th><th>省 / 市</th><th>运营商</th><th>门户档案</th><th>抓取网卡</th><th>组播网卡</th><th>单播网卡</th><th>FCC 网卡</th><th>回退</th><th>状态</th><th>操作</th></tr></thead>
           <tbody id="portalRelationsBody"><tr><td colspan="11" class="note">加载中…</td></tr></tbody>
         </table></div>
       </div>

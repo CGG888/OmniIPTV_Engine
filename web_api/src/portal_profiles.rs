@@ -10,6 +10,7 @@
 //! user to test the suggested existing city template and report the result on
 //! the GitHub tracking issue.
 
+use std::collections::HashMap;
 use std::sync::Arc;
 
 use axum::extract::{Path, State};
@@ -998,6 +999,100 @@ pub async fn resolve_portal(
     })
 }
 
+/// Per-operator NIC candidates for the line-binding editor.
+///
+/// The mapping is data-driven: interfaces already bound to this operator's
+/// lines are the operator's available NICs (so the editor only offers those).
+/// Before a role has ever been bound for the operator, compatible host NICs
+/// are returned as candidates so the first line can be configured; the UI
+/// labels this fallback explicitly.
+pub async fn operator_interfaces(
+    db: &SqlitePool,
+    operator: &str,
+) -> Result<Value, String> {
+    let op = normalize_operator(operator);
+    if !OPERATORS.contains(&op.as_str()) {
+        return Err(format!("不支持的运营商类型：{op}"));
+    }
+    let lines = list_lines(db).await?;
+    let mut assigned = serde_json::Map::new();
+    for role in ["portal", "multicast", "unicast", "fcc"] {
+        let mut vals: Vec<String> = Vec::new();
+        for line in &lines {
+            if !line.operator.eq_ignore_ascii_case(&op) {
+                continue;
+            }
+            let specific = match role {
+                "portal" => &line.portal_interface,
+                "multicast" => &line.multicast_interface,
+                "unicast" => &line.unicast_interface,
+                _ => &line.fcc_interface,
+            };
+            // A role with no explicit override inherits the line's primary
+            // interface; expose that effective NIC as the operator's bound NIC.
+            let v = if specific.trim().is_empty() {
+                &line.interface
+            } else {
+                specific
+            };
+            let v = v.trim();
+            if !v.is_empty() && !vals.iter().any(|x| x == v) {
+                vals.push(v.to_string());
+            }
+        }
+        assigned.insert(role.to_string(), json!(vals));
+    }
+    let host = crate::net_ifaces::list();
+    let host_names: Vec<String> = host.iter().map(|i| i.name.clone()).collect();
+    let multicast_host: Vec<String> = host
+        .iter()
+        .filter(|i| !i.loopback && i.multicast)
+        .map(|i| i.name.clone())
+        .collect();
+    let unicast_host: Vec<String> = host
+        .iter()
+        .filter(|i| !i.loopback)
+        .map(|i| i.name.clone())
+        .collect();
+    let candidates_for = |role: &str, fallback: &[String]| -> Vec<String> {
+        let bound: Vec<String> = assigned
+            .get(role)
+            .and_then(|v| v.as_array())
+            .map(|a| a.iter().filter_map(|x| x.as_str()).map(str::to_string).collect())
+            .unwrap_or_default();
+        if !bound.is_empty() {
+            bound
+        } else {
+            fallback.to_vec()
+        }
+    };
+    let candidates = json!({
+        "portal": candidates_for("portal", &unicast_host),
+        "multicast": candidates_for("multicast", &multicast_host),
+        "unicast": candidates_for("unicast", &unicast_host),
+        "fcc": candidates_for("fcc", &unicast_host),
+    });
+    Ok(json!({
+        "operator": op,
+        "assigned": Value::Object(assigned),
+        "candidates": candidates,
+        "host": host,
+        "host_names": host_names,
+    }))
+}
+
+/// GET /api/portal/operator-interfaces?operator=telecom
+pub async fn api_operator_interfaces(
+    State(state): State<Arc<AppState>>,
+    axum::extract::Query(q): axum::extract::Query<HashMap<String, String>>,
+) -> impl IntoResponse {
+    let operator = q.get("operator").map(String::as_str).unwrap_or("telecom");
+    match operator_interfaces(&state.db, operator).await {
+        Ok(v) => ApiResponse::success(v).into_response(),
+        Err(e) => ApiResponse::<Value>::error_with_status(StatusCode::BAD_REQUEST, e).into_response(),
+    }
+}
+
 // ============================================================================
 // Console CRUD API
 // ============================================================================
@@ -1796,6 +1891,39 @@ mod tests {
         .unwrap();
         assert_eq!(ok.line_key, "strict-test");
         assert_eq!(ok.fallback_policy, "strict");
+    }
+
+    #[tokio::test]
+    async fn operator_interfaces_maps_roles_and_restricts_to_bound_nics() {
+        let db = pool().await;
+        upsert_line(
+            &db,
+            LineInput {
+                line_key: Some("dg-telecom".into()),
+                province_code: Some("GD".into()),
+                city_code: Some("441900".into()),
+                operator: Some("telecom".into()),
+                level: Some("city".into()),
+                interface: Some("ppp0".into()),
+                multicast_interface: Some("eth1".into()),
+                unicast_interface: Some("eth2".into()),
+                fcc_interface: Some("eth3".into()),
+                ..Default::default()
+            },
+            None,
+        )
+        .await
+        .unwrap();
+        let v = operator_interfaces(&db, "telecom").await.unwrap();
+        assert_eq!(v["assigned"]["multicast"], json!(["eth1"]));
+        assert_eq!(v["assigned"]["unicast"], json!(["eth2"]));
+        assert_eq!(v["assigned"]["fcc"], json!(["eth3"]));
+        assert_eq!(v["candidates"]["multicast"], json!(["eth1"]));
+        assert_eq!(v["candidates"]["unicast"], json!(["eth2"]));
+        assert_eq!(v["candidates"]["fcc"], json!(["eth3"]));
+        // Another operator has no bound NICs yet: candidates fall back to host list.
+        let m = operator_interfaces(&db, "mobile").await.unwrap();
+        assert_eq!(m["assigned"]["multicast"], json!([]));
     }
 
 }
