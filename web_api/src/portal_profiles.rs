@@ -924,7 +924,7 @@ pub async fn seed_builtins(db: &SqlitePool) -> Result<(), String> {
         seed_region(db, "HI", "海南", code, alias, name, "telecom", "hi", false, now)
             .await?;
     }
-    seed_region(db, "SH", "上海", "310100", "SH", "上海", "telecom", "sh", false, now)
+    seed_region(db, "SH", "上海", "310100", "SH", "上海", "telecom", "sh", true, now)
         .await?;
     crate::region_catalog::seed(db).await?;
     // The three-line home setup also needs rows for the other operators. They
@@ -2663,6 +2663,10 @@ mod tests {
         assert_eq!(ls_sc.city_name, "乐山");
         let lsh = resolve_portal(&db, "sc", "SC", "LSH", "telecom", "").await.unwrap();
         assert_eq!(lsh.city_name, "凉山");
+        // Shanghai (municipality, 1 city) resolves under the sh profile.
+        let sh = resolve_portal(&db, "sh", "SH", "310100", "telecom", "").await.unwrap();
+        assert_eq!(sh.city_name, "上海");
+        assert_eq!(sh.profile.id, "sh");
 
         // Other operators remain unsupported outside their tested rows.
         let err = resolve_portal(&db, "gd", "GD", "SZ", "mobile", "").await.unwrap_err();
@@ -2676,7 +2680,7 @@ mod tests {
         let db = pool().await;
         let rows: Vec<(String, String, i64)> = sqlx::query_as(
             "SELECT province_code, city_code, supported FROM portal_regions
-             WHERE operator = 'telecom' AND province_code IN ('GD', 'HN', 'SC')",
+             WHERE operator = 'telecom' AND province_code IN ('GD', 'HN', 'SC', 'SH')",
         )
         .fetch_all(&db)
         .await
@@ -2684,11 +2688,12 @@ mod tests {
         let gd = rows.iter().filter(|r| r.0 == "GD").count();
         let hn = rows.iter().filter(|r| r.0 == "HN").count();
         let sc = rows.iter().filter(|r| r.0 == "SC").count();
-        assert_eq!((gd, hn, sc), (21, 14, 21));
+        let sh = rows.iter().filter(|r| r.0 == "SH").count();
+        assert_eq!((gd, hn, sc, sh), (21, 14, 21, 1));
         assert!(rows.iter().all(|r| r.2 == 1), "all seeded telecom cities must be supported");
 
         // Every catalog city in the three provinces resolves under its province profile.
-        for (province, profile) in [("GD", "gd"), ("HN", "hn"), ("SC", "sc")] {
+        for (province, profile) in [("GD", "gd"), ("HN", "hn"), ("SC", "sc"), ("SH", "sh")] {
             let cities: Vec<String> = sqlx::query_scalar(
                 "SELECT city_code FROM portal_regions WHERE province_code = ? AND operator = 'telecom'",
             )
