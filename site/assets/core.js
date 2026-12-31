@@ -141,7 +141,7 @@ export function buildInstallCommand(options = {}) {
   const rawVersion = String(options.version ?? FALLBACK_VERSION).trim();
   const version = rawVersion.replace(/^v/i, "");
   if ((rawVersion && !version) || (version && !VERSION_PATTERN.test(version))) {
-    return { ok: false, error: "版本号格式应类似 0.1.8；留空则跟随最新正式版。" };
+    return { ok: false, error: "版本号格式应类似 0.1.13；留空则跟随最新正式版。" };
   }
   const mirror = options.mirror ?? "ghfast";
   if (!MIRRORS.has(mirror)) return { ok: false, error: "未知的下载通道。" };

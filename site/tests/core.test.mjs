@@ -149,7 +149,7 @@ test("displayVersion strips a leading v and rejects unrelated tags", () => {
   assert.match(FALLBACK_VERSION, /^\d+\.\d+\.\d+$/);
 });
 
-const pages = ["index.html", "toolkit.html", "guide.html", "config.html"];
+const pages = ["index.html", "toolkit.html", "guide.html", "config.html", "regions.html"];
 const documentedPages = [...pages, "404.html"];
 
 test("all pages are Chinese, responsive, self-canonical, and load local assets", () => {
@@ -219,13 +219,13 @@ test("toolkit exposes the promised controls and the homepage has a non-automatic
 
 test("guide covers install, playback, admin caution, honest gaps, and the old LuCI issue", () => {
   const guide = readSite("guide.html");
-  for (const phrase of ["管理鉴权", "示例配置默认为 <code>off</code>", "华为制式 FCC", "时移三模 Router", "QoS FEC / Jitter", "0.1.6", "0.1.8", "不会自动热加载", "/iptv.m3u", "?fcc="]) {
+  for (const phrase of ["管理鉴权", "示例配置与内置默认均为 <code>write</code>", "华为制式 FCC", "时移三模 Router", "QoS FEC / Jitter", "0.1.6", "0.1.8", "不会自动热加载", "/iptv.m3u", "?fcc="]) {
     assert.equal(guide.includes(phrase), true, `guide must explain: ${phrase}`);
   }
 });
 
 test("config page is wired into every primary navigation, footer, and the sitemap", () => {
-  const currentTargets = { "index.html": "./index.html", "toolkit.html": "./toolkit.html", "guide.html": "./guide.html", "config.html": "./config.html" };
+  const currentTargets = { "index.html": "./index.html", "toolkit.html": "./toolkit.html", "guide.html": "./guide.html", "config.html": "./config.html", "regions.html": "./regions.html" };
   for (const page of pages) {
     const html = readSite(page);
     const nav = html.match(/<nav class="site-nav"[^>]*>([\s\S]*?)<\/nav>/);
@@ -234,7 +234,10 @@ test("config page is wired into every primary navigation, footer, and the sitema
     assert.equal(current.length, 1, `${page}: exactly one current navigation item`);
     assert.equal(current[0][1], currentTargets[page], `${page}: current item preserved`);
     if (page === "config.html") assert.equal(current[0][2], "配置文件");
-    else assert.ok(nav[1].includes('<a href="./config.html">配置文件</a>'), `${page}: links to the config page`);
+    else if (page === "regions.html") assert.equal(current[0][2], "支持地区");
+    if (page !== "config.html") {
+      assert.ok(nav[1].includes('<a href="./config.html">配置文件</a>'), `${page}: links to the config page`);
+    }
     if (page === "config.html") {
       assert.match(nav[1], /<a href="\.\/config\.html" aria-current="page">配置文件<\/a>/);
       assert.match(html, /<link rel="canonical" href="https:\/\/cgg888\.github\.io\/OmniIPTV_Engine\/config\.html">/);
@@ -247,24 +250,25 @@ test("config page is wired into every primary navigation, footer, and the sitema
     assert.match(footer[1], /data-year>2026<\/span>/);
   }
   const sitemap = readSite("sitemap.xml");
-  assert.match(sitemap, /<loc>https:\/\/cgg888\.github\.io\/OmniIPTV_Engine\/config\.html<\/loc>\s*<lastmod>2026-12-22<\/lastmod>/);
+  assert.match(sitemap, /<loc>https:\/\/cgg888\.github\.io\/OmniIPTV_Engine\/config\.html<\/loc>\s*<lastmod>2026-12-31<\/lastmod>/);
 });
 
 test("config reference has a table of contents for every section and lists the real TOML keys", () => {
   const config = readSite("config.html");
   const toc = config.match(/<nav class="guide-toc[^"]*"[^>]*>([\s\S]*?)<\/nav>/);
   assert.ok(toc, "table of contents exists");
-  const expectedIds = ["overview", "wiring", "meta", "server", "network", "splice", "qos", "timeshift", "failover", "database", "epg", "epg-logo", "snapshot", "logging", "example", "security", "related"];
+  const expectedIds = ["overview", "wiring", "meta", "server", "portal", "network", "playback", "splice", "qos", "timeshift", "failover", "database", "epg", "epg-logo", "snapshot", "logging", "example", "security", "related"];
   assert.deepEqual([...toc[1].matchAll(/<a href="#([^"]+)">/g)].map((match) => match[1]), expectedIds);
   const sectionIds = [...config.matchAll(/<section class="guide-section" id="([^"]+)">/g)].map((match) => match[1]);
   assert.deepEqual(sectionIds, expectedIds);
   for (const id of expectedIds) assert.ok(toc[1].includes(`<a href="#${id}">`), `toc link #${id}`);
-  for (const section of ["meta", "server", "network", "splice", "qos", "timeshift", "failover", "database", "epg", "epg.logo", "snapshot", "logging"]) {
+  for (const section of ["meta", "server", "portal", "network", "playback", "splice", "qos", "timeshift", "failover", "database", "epg", "epg.logo", "snapshot", "logging"]) {
     assert.ok(config.includes(`<span>[${section}]</span>`), `toc names [${section}]`);
   }
   for (const key of [
     "schema_version", "bind_address", "port", "admin_token_mode", "admin_token", "unicast_session_idle_secs", "cors_enabled", "allowed_origins", "rate_limit_rpm",
     "multicast_ttl", "multicast_recv_buffer_mb", "unicast_interface", "fcc_interface", "igmp_leave_delay_ms", "igmp_join_delay_ms", "strict_ts_probe", "upstream_user_agent", "upstream_referer", "auto_fallback",
+    "legacy_migration", "symbolic_enabled", "export_style", "include_https", "upstream_private_allowlist", "max_concurrent_upstreams", "stream_idle_timeout_secs", "stream_slow_min_kbps", "stream_slow_grace_secs", "quality_probe_enabled", "quality_probe_timeout_ms", "quality_probe_concurrency", "max_storage_gb", "rtsp_url",
     "pipe_capacity_kb", "write_buffer_size_kb", "jitter_buffer_max", "jitter_buffer_watchdog_ms", "fec_enabled", "fec_primary_port", "fec_secondary_port", "fec_matrix_rows", "fec_matrix_cols", "fec_window_ms",
     "enabled", "default_mode", "seek_name", "seek_end_name", "seek_offset", "default_timezone", "catchup_fallback", "local_rolling", "storage_path", "chunk_size_mb", "retention_hours", "write_buffer_kb", "template",
     "watchdog_interval_ms", "switch_cooldown_ms", "circuit_breaker_max_failures", "circuit_breaker_cooldown_secs", "allow_supplement_failover", "allow_cross_operator_failover", "poll_interval_ms", "no_data_polls",
@@ -305,6 +309,15 @@ test("config reference keeps wiring, EPG windows, reload, and recovery claims ho
   ]) {
     assert.ok(config.includes(phrase), `config reference must state: ${phrase}`);
   }
+});
+
+test("supported regions page stays in sync with the open region list", () => {
+  const regions = readSite("regions.html");
+  for (const phrase of ["5 个内置门户档案", "4 种认证类型", "广东", "湖南", "四川", "海南", "上海", "19 个市县", "21 市州"]) {
+    assert.ok(regions.includes(phrase), `regions page mentions ${phrase}`);
+  }
+  assert.match(regions, /<a href="\.\/regions\.html" aria-current="page">支持地区<\/a>/);
+  assert.ok(readSite("sitemap.xml").includes("OmniIPTV_Engine/regions.html"));
 });
 
 test("published files are present: Pages bypass, feed metadata, and release workflow", () => {

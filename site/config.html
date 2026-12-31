@@ -5,7 +5,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta name="theme-color" content="#e0e5ec">
   <title>配置文件 — OmniIPTV Engine</title>
-  <meta name="description" content="OmniIPTV Engine 配置文件详解：TOML 键名、示例值、接线状态与生效时机，覆盖 server、network、timeshift、failover、database、EPG、台标、视频快照与日志，并列出仅解析未接线的键。">
+  <meta name="description" content="OmniIPTV Engine 配置文件详解：TOML 键名、示例值、接线状态与生效时机，覆盖 server、portal、network、playback、qos、timeshift、failover、database、EPG、台标、视频快照与日志，并列出仅解析未接线的键。">
   <meta property="og:type" content="article">
   <meta property="og:title" content="配置文件 — OmniIPTV Engine">
   <meta property="og:description" content="逐键读懂 config.toml：哪些真的生效、什么时候生效、哪里仍是仅解析。">
@@ -57,7 +57,7 @@
         <nav class="crumbs" aria-label="面包屑"><a href="./index.html">首页</a><span aria-hidden="true">/</span><span>配置文件</span></nav>
         <span class="eyebrow">FIELD MANUAL · 配置手册</span>
         <h1>配置写得对，<span class="gradient-text">还要真的生效。</span></h1>
-        <p>一份 <code>config.toml</code> 管住绑定地址、网卡、回看改写、数据库、EPG、台标、视频快照与日志。这一页逐键说明用途、示例值与接线状态；<strong>仅解析、未接线</strong>的部分会明确标出，不让你改了半天却什么都没变。</p>
+        <p>一份 <code>config.toml</code> 管住绑定地址、全局兜底网卡、回看改写、数据库、EPG、台标、视频快照与日志；多运营商门户档案、地区目录与线路绑定由控制台写入 SQLite（见 <a href="#portal">[portal]</a>）。这一页逐键说明用途、示例值与接线状态；<strong>仅解析、未接线</strong>的部分会明确标出，不让你改了半天却什么都没变。</p>
         <div class="guide-meta">
           <span><svg class="icon" aria-hidden="true"><use href="./assets/icons.svg#i-package"></use></svg>TOML · schema v1</span>
           <span><svg class="icon" aria-hidden="true"><use href="./assets/icons.svg#i-shield"></use></svg>启动时读取 · 无热重载</span>
@@ -78,7 +78,9 @@
           <a href="#wiring"><span>未接线键总览</span></a>
           <a href="#meta"><span>[meta]</span></a>
           <a href="#server"><span>[server]</span></a>
+          <a href="#portal"><span>[portal]</span></a>
           <a href="#network"><span>[network]</span></a>
+          <a href="#playback"><span>[playback]</span></a>
           <a href="#splice"><span>[splice]</span></a>
           <a href="#qos"><span>[qos]</span></a>
           <a href="#timeshift"><span>[timeshift]</span></a>
@@ -184,10 +186,12 @@ omniiptv-engine --config /etc/omniiptv/config.toml --config-migrate
               <tbody>
                 <tr><td><code>[meta]</code></td><td><span class="state state--muted">仅工具</span></td><td><code>schema_version</code> 只用于漂移检查与迁移记账，不影响运行行为。</td></tr>
                 <tr><td><code>[server]</code></td><td><span class="state state--ok">已接线</span> + <span class="state state--muted">子节未接线</span></td><td>绑定地址、端口、管理员鉴权、单播会话保留时长已接线；<code>[server.security]</code> 整节（CORS、来源白名单、限流）<strong>仅解析，未接线</strong>。</td></tr>
-                <tr><td><code>[network]</code></td><td><span class="state state--partial">部分接线</span></td><td>TTL、接收缓冲、三张网卡、<code>igmp_leave_delay_ms</code>、<code>strict_ts_probe</code>、上游 UA / Referer 等已接线；<code>igmp_version</code> <strong>仅校验合法性</strong>，<code>igmp_join_delay_ms</code> 与 <code>[network.igmp].auto_fallback</code> <strong>未接线</strong>。</td></tr>
+                <tr><td><code>[portal]</code></td><td><span class="state state--ok">已接线</span></td><td><code>legacy_migration</code> 控制启动时把旧单线路配置迁移到 <code>line_bindings</code>；门户档案、地区目录、线路绑定本身由控制台管理并存入 SQLite。</td></tr>
+                <tr><td><code>[network]</code></td><td><span class="state state--partial">部分接线</span></td><td>TTL、接收缓冲、全局兜底网卡、上游白名单与并发上限、流资源约束、画质探测、<code>igmp_leave_delay_ms</code>、<code>strict_ts_probe</code>、上游 UA / Referer 等已接线；<code>igmp_version</code> <strong>仅校验合法性</strong>，<code>igmp_join_delay_ms</code> 与 <code>[network.igmp].auto_fallback</code> <strong>未接线</strong>。线路绑定中的角色网卡优先于这里的全局默认值。</td></tr>
+                <tr><td><code>[playback]</code></td><td><span class="state state--ok">已接线</span></td><td><code>symbolic_enabled</code>（<code>/play</code> 总开关）、<code>export_style</code>（默认导出风格）、<code>include_https</code>（keyed 导出是否包含 https 直连源）。</td></tr>
                 <tr><td><code>[splice]</code></td><td><span class="state state--muted">整节未接线</span></td><td>两个键只解析；实际半零拷贝管道的缓冲固定，不受这里控制。</td></tr>
-                <tr><td><code>[qos]</code></td><td><span class="state state--muted">整节未接线</span></td><td>抖动缓冲与 FEC 均为库实现，未进入拉流数据通路。</td></tr>
-                <tr><td><code>[timeshift]</code></td><td><span class="state state--partial">部分接线</span></td><td><code>enabled</code>（回看参数改写门控）、<code>seek_name</code> / <code>seek_end_name</code> / <code>seek_offset</code> / <code>default_timezone</code>、导出徽章的 <code>catchup_fallback</code> 已接线；三模 Router 的 <code>default_mode</code>、<code>[timeshift.local_rolling]</code>、<code>[timeshift.http_template]</code> <strong>未接线</strong>。</td></tr>
+                <tr><td><code>[qos]</code></td><td><span class="state state--ok">已接线</span></td><td>RTSP 抖动缓冲、HTTP-TS 连续性检测与 SMPTE 2022-1 FEC 已接入直播播放（<code>fec_enabled</code> 默认关闭）；指标见 <code>/api/diag</code> 的 <code>streaming.qos</code>。</td></tr>
+                <tr><td><code>[timeshift]</code></td><td><span class="state state--partial">部分接线</span></td><td><code>enabled</code>（回看参数改写门控）、<code>seek_name</code> / <code>seek_end_name</code> / <code>seek_offset</code> / <code>default_timezone</code>、导出徽章的 <code>catchup_fallback</code> 已接线；三模 Router 的 <code>default_mode</code>、<code>[timeshift.local_rolling]</code>（含 <code>max_storage_gb</code>）、<code>[timeshift.http_template]</code>、<code>[timeshift.rtsp_bridge]</code>（含 <code>rtsp_url</code>）<strong>未接线</strong>（配置可写、启动校验，不改变行为）。</td></tr>
                 <tr><td><code>[failover]</code></td><td><span class="state state--ok">已接线</span> <span class="state state--muted">含已弃用键</span></td><td>冷却、熔断、两类自动切源策略、<code>[failover.watchdog]</code> 三个键已接线；<code>watchdog_interval_ms</code> 是旧键，已弃用、不要依赖。</td></tr>
                 <tr><td><code>[database]</code></td><td><span class="state state--ok">已接线</span></td><td>只支持 <code>sqlite</code>；日志模式、同步级别已接线；损坏时用 <code>--db-repair</code> 抢救。</td></tr>
                 <tr><td><code>[epg]</code></td><td><span class="state state--partial">部分接线</span></td><td><code>enabled</code>、<code>fetch_hour</code>、<code>prefetch_days</code>、<code>past_days</code>、<code>retention_days</code> 已接线；<code>max_levenshtein_distance</code> 只进入匹配器配置/显示，实时频道关联仍用归一化精确匹配；<code>fts5_tokenizer</code> 仅决定 FTS5 开关；<code>failure_cooldown_min</code> 是控制台运行期字段，不在 TOML 里。</td></tr>
@@ -275,16 +279,33 @@ admin_token = "在此填入你自己的长随机串，不要照抄"
 unicast_session_idle_secs = 30</code></pre>
         </section>
 
+        <section class="guide-section" id="portal">
+          <h2>[portal] 多运营商数据与旧线路迁移</h2>
+          <p><span class="state state--ok">已接线</span> 现行多运营商能力采用“数据驱动”模型：门户档案（<code>portal_profiles</code>）、地区目录（<code>portal_regions</code>）与线路绑定（<code>line_bindings</code>）保存在 SQLite，由控制台「设置 → 网络 → 运营商数据 / 线路绑定」管理，不再写进 <code>config.toml</code>。本节只保留启动迁移开关。</p>
+          <div class="table-wrap">
+            <table class="capability-table config-table">
+              <thead><tr><th>键</th><th>示例 / 默认值</th><th>说明</th><th>接线与生效时机</th></tr></thead>
+              <tbody>
+                <tr><td><code>legacy_migration</code></td><td>示例 <code>true</code>；可省略（默认 <code>true</code>）</td><td>启动时把旧单线路数据（官方 EDS 接口的 <code>portal_region</code> / <code>service_region</code> / <code>bind_interface</code> 与 <code>[network]</code> 的三个全局网卡）幂等回填到 <code>line_bindings</code>，并回填接口的 <code>line_id</code> / 省市 / 运营商；已存在的线路或用户手工配置不会被覆盖，补全源不迁移。关闭后不再执行该迁移，但已存在的线路绑定照常使用。</td><td><span class="state state--ok">已接线</span> 重启生效。默认 <code>true</code>；手改文件后需重启进程。</td></tr>
+              </tbody>
+            </table>
+          </div>
+          <div class="callout callout--aqua">
+            <svg class="icon" aria-hidden="true"><use href="./assets/icons.svg#i-broadcast"></use></svg>
+            <div><b>多网口 / 多运营商怎么配？</b><p>每条线路在控制台绑定自己的抓取 / 组播 / 单播 / FCC 网卡与门户档案；播放时由源归属元数据解析线路网卡，<code>[network]</code> 的三张网卡只作全局兜底。配置步骤、适用场景与注意事项见<a href="./guide.html#multi">部署指南 · 多网口 · 多运营商</a>，已开放地区见<a href="./regions.html">支持地区</a>。</p></div>
+          </div>
+        </section>
+
         <section class="guide-section" id="network">
-          <h2>[network] 组播、单播、FCC 与上游请求头</h2>
-          <p><span class="state state--partial">部分接线</span> 这是部署时最常改的一节，也是接线状态最需要拆开看的一节。网卡选择、TTL、接收缓冲、离组延迟、严格 TS 探测和上游请求头覆盖都已接线；<code>igmp_version</code> 只做合法性校验，<code>igmp_join_delay_ms</code> 与自动回退没有消费点。</p>
+          <h2>[network] 组播、单播、FCC、上游请求与画质探测</h2>
+          <p><span class="state state--partial">部分接线</span> 这是部署时最常改的一节，也是接线状态最需要拆开看的一节。全局网卡（仅作线路绑定的兜底）、TTL、接收缓冲、上游白名单与并发上限、公开流资源约束、画质探测、离组延迟、严格 TS 探测和上游请求头覆盖都已接线；<code>igmp_version</code> 只做合法性校验，<code>igmp_join_delay_ms</code> 与自动回退没有消费点。多线路场景请优先在控制台配置线路绑定，详见 <a href="./guide.html#multi">多网口 · 多运营商</a>。</p>
           <div class="table-wrap">
             <table class="capability-table config-table">
               <thead><tr><th>键</th><th>示例 / 默认值</th><th>说明</th><th>接线与生效时机</th></tr></thead>
               <tbody>
                 <tr><td><code>multicast_ttl</code></td><td>示例 <code>64</code></td><td>组播转发 TTL（<code>IP_MULTICAST_TTL</code>）。在运营商专网网卡上发组播时使用。</td><td><span class="state state--ok">已接线</span> 重启生效。写了 <code>[network]</code> 就必须给出。</td></tr>
                 <tr><td><code>multicast_recv_buffer_mb</code></td><td>示例 <code>16</code></td><td>组播接收缓冲区大小，单位 MiB（内部换算为字节设置 <code>SO_RCVBUF</code>）。</td><td><span class="state state--ok">已接线</span> 重启生效。写了 <code>[network]</code> 就必须给出。</td></tr>
-                <tr><td><code>multicast_interface</code></td><td>示例 <code>"eth2"</code>；可省略（None）</td><td>组播 join 的默认网卡。不写时由操作系统按路由选择；频道 URL 写成 <code>rtp://&lt;iface&gt;@&lt;ip&gt;:&lt;port&gt;</code> 时，该条 URL 的接口覆盖这个默认值。</td><td><span class="state state--ok">已接线</span> 重启生效。不写时为 None。</td></tr>
+                <tr><td><code>multicast_interface</code></td><td>示例 <code>"eth2"</code>；可省略（None）</td><td>组播 join 的<strong>全局兜底网卡</strong>。源所属线路在 <code>line_bindings</code> 配置了组播网卡时优先使用线路网卡；未绑定线路或旧数据没有线路元数据时回退到本项；旧 URL 里显式写出的 <code>rtp://&lt;iface&gt;@&lt;ip&gt;:&lt;port&gt;</code> 前缀仍兼容且显式优先。不写时由操作系统按路由选择。</td><td><span class="state state--ok">已接线</span> 重启生效。不写时为 None。</td></tr>
                 <tr><td><code>unicast_interface</code></td><td>示例 <code>"eth3"</code>；可省略（None）</td><td><strong>单播与回看出网网卡</strong>：引擎发起的单播 HTTP、RTSP 连接都从这里走（包括单播直播与 <code>/http/*</code>、<code>/rtsp/*</code> 回看上游）。多网卡环境必填 IPTV 专网口：不填就按内核路由表走，可能从 WAN 出去，而运营商只应答专网源 IP，表现为单播直播打不开、回看连不上。留空或不写则按内核路由。</td><td><span class="state state--ok">已接线</span> 重启生效。控制台「服务器 / 网络参数」可改，保存时会校验接口在当前系统 <code>/sys/class/net</code> 中存在。</td></tr>
                 <tr><td><code>fcc_interface</code></td><td>示例 <code>"eth2"</code>；可省略（None）</td><td><strong>FCC 快速换台信令与单播快刷的出网网卡</strong>。当组播 M3U 地址带 <code>?fcc=&lt;ip&gt;:&lt;port&gt;</code> 时，引擎先向 FCC 服务器请求单播流，从 I 帧起播；同步通知追平后切到组播。留空或不写时先回落 <code>multicast_interface</code>，再按内核路由。这里说的是已接线的运营商 FCC（电信制式）；华为制式 FCC 仍未接线。</td><td><span class="state state--ok">已接线</span> 重启生效。控制台可改。</td></tr>
                 <tr><td><code>max_channels</code></td><td>示例中注释掉；可省略（None）</td><td>组播频道总上限。<strong>留空时按进程可打开的 fd 上限自动推导</strong>（引擎会尽量提升 fd 上限）。每个频道占 1 个 UDP fd + 1 个 rx 线程；每个订阅占 1 个 TCP fd + 2 个 pipe fd。写死一个偏小的值会让全频道列表扫描同时建管道时饱和，之后直播 zap 可能被拒成静默 503，所以建议保持注释、交给自动推导。</td><td><span class="state state--ok">已接线</span> 重启生效。控制台可改；不写为 None。</td></tr>
@@ -292,6 +313,14 @@ unicast_session_idle_secs = 30</code></pre>
                 <tr><td><code>strict_ts_probe</code></td><td>示例与内置默认均为 <code>true</code></td><td>严格 TS 探测。开启时，前 16 个数据报内允许按内容重新判定源是 RTP 还是裸 TS，内容不是 MPEG-TS 的数据报会被丢弃，而不是拼进客户端导致 188 字节对齐被破坏。关闭则退回旧行为：首包定终身，之后所有数据全部转发；遇到异常源可尝试关掉排查。</td><td><span class="state state--ok">已接线</span> 重启生效（示例行内注明 restart 生效）。不写默认 <code>true</code>。</td></tr>
                 <tr><td><code>upstream_user_agent</code></td><td>示例注释（如 <code>"Mozilla/5.0 (Linux; Android 11) AppleWebKit/537.36 (KHTML, like Gecko)"</code>）；不写（None）</td><td>上游 User-Agent 覆盖值。设置后是<strong>覆盖而不是追加</strong>；HTTP 与 RTSP 上游同时生效。HTTP 只透传非敏感播放器头（UA、Referer、Range 等），并<strong>无条件剥离 Cookie、Authorization、Proxy-Authorization</strong>；另丢弃 <code>Host</code>、逐跳头、<code>Accept-Encoding</code> 与内部 <code>X-Omni-*</code>。播放器没带 UA 时用引擎默认 <code>OmniIPTV-Engine/1.0</code>。RTSP 不传播放器 UA，固定用本项或默认 UA。</td><td><span class="state state--ok">已接线</span> 重启生效。控制台可填写，清空即取消覆盖。不写为 None。</td></tr>
                 <tr><td><code>upstream_referer</code></td><td>示例注释（如 <code>"http://10.0.0.1/"</code>）；不写（None）</td><td>上游 HTTP Referer 覆盖值，覆盖播放器带来的 Referer；只作用于 HTTP 上游，不影响 RTSP。</td><td><span class="state state--ok">已接线</span> 重启生效。控制台可填写，清空即取消覆盖。不写为 None。</td></tr>
+                <tr><td><code>upstream_private_allowlist</code></td><td>示例 <code>[]</code>；可省略（默认空）</td><td>允许匿名上游访问的私有 / 回环目标 CIDR 白名单（如海南回看需放行 <code>["10.255.0.0/16"]</code>）。不在白名单内的私有地址会被 SSRF 策略拒绝；公网目标不受此限制。</td><td><span class="state state--ok">已接线</span> 重启生效；控制台可配置。</td></tr>
+                <tr><td><code>max_concurrent_upstreams</code></td><td>示例 <code>128</code>；可省略（默认 <code>128</code>）</td><td>同时进行的 <code>/http</code> 与 RTSP 上游传输上限；超限返回 429，避免单机被大量上游连接拖垮。</td><td><span class="state state--ok">已接线</span> 重启生效。</td></tr>
+                <tr><td><code>stream_idle_timeout_secs</code></td><td>示例 <code>30</code>；<code>0</code> 关闭</td><td>公开媒体流连续无数据发往客户端超过 N 秒时断开，释放连接与上游资源；合法直播长连接不会因总时长被断开。</td><td><span class="state state--ok">已接线</span> 重启生效。</td></tr>
+                <tr><td><code>stream_slow_min_kbps</code></td><td>示例 <code>32</code>；<code>0</code> 关闭</td><td>启动宽限期后，5 秒窗口平均吞吐低于 N kbit/s 时断开慢客户端。</td><td><span class="state state--ok">已接线</span> 重启生效。</td></tr>
+                <tr><td><code>stream_slow_grace_secs</code></td><td>示例 <code>15</code></td><td>起播宽限期，避免播放器初始缓冲阶段被慢流判定误杀。</td><td><span class="state state--ok">已接线</span> 重启生效。</td></tr>
+                <tr><td><code>quality_probe_enabled</code></td><td>示例 <code>false</code>；默认关闭</td><td>是否允许 SPS 画质探测（真实拉流读分辨率 / 宽高补画质尾标）；默认关闭，可在控制台设置页热调。</td><td><span class="state state--ok">已接线</span> 控制台保存即时生效；重启也读取。</td></tr>
+                <tr><td><code>quality_probe_timeout_ms</code></td><td>示例 <code>2000</code></td><td>单源探测等待上限（毫秒），解析到 SPS 立即返回。</td><td><span class="state state--ok">已接线</span> 控制台保存即时生效。</td></tr>
+                <tr><td><code>quality_probe_concurrency</code></td><td>示例 <code>2</code></td><td>批量探测并发上限；每路占用一个 socket 与一个 IGMP 成员关系。</td><td><span class="state state--ok">已接线</span> 控制台保存即时生效。</td></tr>
                 <tr><td><code>igmp_version</code></td><td>示例 <code>"v3"</code></td><td>只校验取值是否为 <code>v2</code> / <code>v3</code>（<code>2</code> / <code>3</code> 也可）；非法值启动报 <code>invalid igmp_version</code>。当前只有 IGMPv2 classic join，<strong>没有 IGMPv3 专属 join 实现</strong>，实际使用的 IGMP 版本由宿主机内核默认值与系统参数决定，也不存在“v3 失败自动回退 v2”的引擎逻辑——示例里 “v3 first, fallback to v2” 是旧说明。</td><td><span class="state state--muted">仅校验</span> 不改变加入行为，改值不会升级或降级 IGMP；重启生效但无实际效果。写了 <code>[network]</code> 就必须给出。</td></tr>
                 <tr><td><code>igmp_join_delay_ms</code></td><td>示例 <code>10000</code></td><td>加入延迟的预留项。</td><td><span class="state state--muted">未接线（仅解析）</span> 没有消费点，改值不产生等待或延迟加入。写了 <code>[network]</code> 就必须给出。不在控制台表单中。</td></tr>
                 <tr><td><code>igmp_leave_delay_ms</code></td><td>示例 <code>10000</code></td><td>最后一个观看者离开后，频道保留组播 join 的 drain（排空）窗口，单位毫秒；避免刚切走又立刻切回时重新 join 和等待关键帧。它只影响离组时机，不是加入延迟。</td><td><span class="state state--ok">已接线（可热生效）</span> 经控制台「服务器 / 网络参数」保存或写盘接口更新后即时热应用（<code>ChannelRegistry::set_leave_delay_ms</code>）；<strong>手改文件仍需重启</strong>。写了 <code>[network]</code> 就必须给出。</td></tr>
@@ -330,7 +359,22 @@ strict_ts_probe = true
             <svg class="icon" aria-hidden="true"><use href="./assets/icons.svg#i-shield"></use></svg>
             <div><b>这一节里只有两个键能“保存即生效”。</b><p><code>igmp_leave_delay_ms</code> 已在写盘后热更新；同样地，<code>[server].unicast_session_idle_secs</code> 也可以热更新。其余 <code>[network]</code> 字段——网卡、TTL、缓冲、严格探测、上游头、<code>max_channels</code>/<code>max_subscriptions</code>——都必须重启进程。控制台没开放 <code>igmp_version</code>、<code>igmp_join_delay_ms</code>、<code>auto_fallback</code>，请直接编辑文件后重启；它们也不会产生预期效果。</p></div>
           </div>
-          <p><strong>网卡配置还影响 /status 的统计口径。</strong>「IPTV 线路」总览只汇总你在 <code>[network]</code> 配置的这些网卡的收发字节并去重，不会把 WAN、WiFi、SSH、EPG 抓取、控制台轮询或其它进程的流量算进来；三个网卡键都未配置时该卡片副行显示“未配置 [network] 网卡”、不给数字。主数字的播放 RX/TX 不依赖网卡统计，它按正在播放的组播 <code>ip:port</code> 与单播上游 <code>host:port</code> 的引擎账本计算，只有播放时才有量。</p>
+          <p><strong>网卡配置还影响总览 / 状态页的统计口径。</strong>「线路网卡吞吐」汇总 <code>[network]</code> 全局网卡与所有启用线路绑定（<code>line_bindings</code> 的 portal / multicast / unicast / fcc）网卡的收发字节并去重，不会把 WAN、WiFi、SSH、EPG 抓取、控制台轮询或其它进程的流量算进来；全部未配置时显示“未配置网卡”、不给数字。网卡计数来自 <code>/proc/net/dev</code>，含协议头，其中「线路接收」是 IPTV 线路下行、「线路上行」是线路上行（不含经 LAN 发往播放器的流量）；向播放器的发送速率以顶部播放会话账本（<code>play_tx_bps</code>）为准。</p>
+        </section>
+
+        <section class="guide-section" id="playback">
+          <h2>[playback] 符号播放与默认导出风格</h2>
+          <p><span class="state state--ok">已接线</span> 控制对外播放入口与导出默认风格；控制台「对外接口」页对 M3U / JSON / TXT 的默认入口与 Key 入口各有独立开关，优先级高于这里的默认风格。</p>
+          <div class="table-wrap">
+            <table class="capability-table config-table">
+              <thead><tr><th>键</th><th>示例 / 默认值</th><th>说明</th><th>接线与生效时机</th></tr></thead>
+              <tbody>
+                <tr><td><code>symbolic_enabled</code></td><td>示例 <code>true</code></td><td>符号播放入口总开关：控制 <code>/play/&lt;频道key&gt;[/&lt;源key&gt;]</code> 与 keyed 导出；关闭时相关入口返回 404。</td><td><span class="state state--ok">已接线</span> 重启生效；控制台可调。</td></tr>
+                <tr><td><code>export_style</code></td><td>示例 <code>"play"</code>；可选 <code>legacy</code> / <code>play</code></td><td>默认导出风格：<code>legacy</code> 输出运营商原始地址（经引擎改写），<code>play</code> 输出稳定 key 短地址（需 <code>symbolic_enabled=true</code>）；导出仍可用 <code>?style=</code> 临时切换。</td><td><span class="state state--ok">已接线</span> 重启生效。</td></tr>
+                <tr><td><code>include_https</code></td><td>示例 <code>false</code></td><td>keyed 导出是否包含 <code>https://</code> 直连源；引擎无 TLS 代理，默认跳过。</td><td><span class="state state--ok">已接线</span> 重启生效。</td></tr>
+              </tbody>
+            </table>
+          </div>
         </section>
 
         <section class="guide-section" id="splice">
@@ -349,15 +393,15 @@ strict_ts_probe = true
         </section>
 
         <section class="guide-section" id="qos">
-          <h2>[qos] 抖动缓冲与 FEC（库实现）</h2>
-          <p><span class="state state--muted">整节未接线（库实现，仅解析）</span> <code>qos_engine</code> 目前没有任何依赖或调用点，不进入拉流数据通路。这里的抖动缓冲、SMPTE 2022-1 FEC 参数都只是库代码的能力，对正在直播、回看或快照的流没有作用。</p>
+          <h2>[qos] 抖动缓冲、TS 连续性与 FEC</h2>
+          <p><span class="state state--ok">已接线</span> 弱网播放 QoS 已进入直播播放路径：RTSP 交织 RTP 抖动缓冲、HTTP-TS 连续性检测与组播 SMPTE 2022-1 FEC 旁路按本配置生效；<code>/api/diag</code> 的 <code>streaming.qos</code> 输出 jitter / ts / upstream / sharing / fec 指标，<code>/api/config</code> 标记 <code>qos.wired=true</code>。FEC 仍默认关闭（<code>fec_enabled = false</code>），且需要运营商侧支持。</p>
           <div class="table-wrap">
             <table class="capability-table config-table">
-              <thead><tr><th>键</th><th>示例值</th><th>含义（库侧）</th><th>接线与生效时机</th></tr></thead>
+              <thead><tr><th>键</th><th>示例值</th><th>含义</th><th>接线与生效时机</th></tr></thead>
               <tbody>
-                <tr><td><code>jitter_buffer_max</code></td><td><code>32</code></td><td>抖动缓冲包数上限；示例注释建议 packets 16–64。</td><td rowspan="8"><span class="state state--muted">未接线（仅解析）</span> 整节 8 个键仅用于反序列化；任何改动都不会开启抖动缓冲、FEC 或改变转发行为。节只要出现，8 个键必须全部写出（都没有默认值）。</td></tr>
+                <tr><td><code>jitter_buffer_max</code></td><td><code>32</code></td><td>RTSP 交织 RTP 抖动缓冲包数上限（建议 16–64）。</td><td rowspan="8"><span class="state state--ok">已接线</span> 重启生效。节只要出现，8 个键必须全部写出（都没有默认值）；<code>fec_enabled</code> 默认示例为 <code>true</code>，生产如需关闭请显式改为 <code>false</code>。</td></tr>
                 <tr><td><code>jitter_buffer_watchdog_ms</code></td><td><code>40</code></td><td>抖动缓冲 watchdog 周期，毫秒。</td></tr>
-                <tr><td><code>fec_enabled</code></td><td><code>true</code></td><td>是否启用 FEC（前向纠错）的库配置。</td></tr>
+                <tr><td><code>fec_enabled</code></td><td><code>true</code>（示例）</td><td>是否启用组播 SMPTE 2022-1 FEC 旁路；需要运营商侧支持，建议按需开启。</td></tr>
                 <tr><td><code>fec_primary_port</code></td><td><code>8002</code></td><td>FEC 主端口。</td></tr>
                 <tr><td><code>fec_secondary_port</code></td><td><code>8004</code></td><td>FEC 备端口。</td></tr>
                 <tr><td><code>fec_matrix_rows</code></td><td><code>4</code></td><td>FEC 矩阵行数。</td></tr>
@@ -368,7 +412,7 @@ strict_ts_probe = true
           </div>
           <div class="callout callout--aqua">
             <svg class="icon" aria-hidden="true"><use href="./assets/icons.svg#i-broadcast"></use></svg>
-            <div><b>看到 FEC 端口在监听，不代表 FEC 已启用。</b><p>这一节不是网络端口的开关，改它不会开放或关闭任何 UDP 端口，也不能用来抵抗运营商侧的丢包。同样的提醒也适用于 <code>[splice]</code>：两者都只是把示例结构保留下来，当前能力边界以部署指南的「能力边界」为准。</p></div>
+            <div><b>QoS 是弱网缓解，不是万能药。</b><p>抖动缓冲与 FEC 只能缓解一定程度的乱序 / 丢包；上游本身断流、带宽不足或运营商不支持 FEC 时仍会失败。先看 <code>/api/diag</code> 的 <code>streaming.qos</code> 与日志定位原因，再决定是否调整本节的参数。</p></div>
           </div>
         </section>
 
@@ -390,7 +434,7 @@ strict_ts_probe = true
             </table>
           </div>
 
-          <h3>[timeshift.local_rolling] 与 [timeshift.http_template]：均未接线</h3>
+          <h3>[timeshift.local_rolling]、[timeshift.http_template] 与 [timeshift.rtsp_bridge]：均未接线</h3>
           <div class="table-wrap">
             <table class="capability-table config-table">
               <thead><tr><th>键</th><th>示例值</th><th>说明</th><th>接线与生效时机</th></tr></thead>
@@ -399,11 +443,20 @@ strict_ts_probe = true
                 <tr><td><code>[timeshift.local_rolling].chunk_size_mb</code></td><td><code>128</code></td><td>滚动录制分片大小，MiB。</td></tr>
                 <tr><td><code>[timeshift.local_rolling].retention_hours</code></td><td><code>72</code></td><td>本地录制保留小时数。</td></tr>
                 <tr><td><code>[timeshift.local_rolling].write_buffer_kb</code></td><td><code>4096</code></td><td>示例注释为 4MB SSD protection buffer，写缓冲。</td></tr>
+                <tr><td><code>[timeshift.local_rolling].max_storage_gb</code></td><td>示例 <code>20</code>（内置默认 <code>20</code>）</td><td>本地滚动录制存储上限（GiB）。与 <code>storage_path</code> 等键一样已进入配置结构并通过启动校验，但 Router 未接入取流入口，当前不产生录制。</td></tr>
                 <tr><td><code>[timeshift.http_template].template</code></td><td><code>"http://replay.example.com/channel/{channel}?btime={btime}&amp;etime={etime}"</code></td><td>HTTP 模板回源 URL 模板，占位符如 <code>{channel}</code>、<code>{btime}</code>、<code>{etime}</code>。路由未接线；子节出现时这个键必须写。</td><td><span class="state state--muted">未接线（仅解析）</span> 不会向模板地址请求回看。</td></tr>
               </tbody>
             </table>
           </div>
-          <p><code>rtsp_bridge</code> 只是 <code>default_mode</code> 接受的一个模式名，既未接线，也没有 <code>rtsp_url</code> 之类的配置项可填。另请注意：本地滚动录制示例提到的 <code>max_storage_gb</code> 并不存在于配置文件中，库侧是硬编码上限（20 GB），不要把它写进 TOML 指望生效。时移相关目前可调的是 <code>seek_*</code> 与 <code>default_timezone</code>（代理改写）和 <code>catchup_fallback</code>（导出徽章）。</p>
+          <p><code>rtsp_bridge</code> 是 <code>default_mode</code> 接受的一个模式名，配置结构包含 <code>[timeshift.rtsp_bridge].rtsp_url</code>（回看 RTSP 基地址，可为空）；<code>[timeshift.local_rolling].max_storage_gb</code>（默认 20 GiB）同样存在并参与校验。但三模 Router 与本地录制均<strong>未接入取流入口</strong>，这些键当前不会产生录制或桥接行为。时移相关目前真正可调的是 <code>seek_*</code> 与 <code>default_timezone</code>（代理改写）和 <code>catchup_fallback</code>（导出徽章）。</p>
+          <div class="table-wrap">
+            <table class="capability-table config-table">
+              <thead><tr><th>键</th><th>示例 / 默认值</th><th>说明</th><th>接线与生效时机</th></tr></thead>
+              <tbody>
+                <tr><td><code>[timeshift.rtsp_bridge].rtsp_url</code></td><td>示例为空字符串；默认空</td><td>RTSP 桥接模式的回看基地址。</td><td><span class="state state--muted">未接线（仅解析）</span> 仅保存与校验，当前不会发起 RTSP 桥接。</td></tr>
+              </tbody>
+            </table>
+          </div>
 
           <h3>最小可用示例与模板对照</h3>
           <p>下面是一个运营商回看可用的起点。注意：因为写了 <code>[timeshift]</code>，<code>enabled</code> 与未接线的 <code>default_mode</code> 也都要写出来，否则启动缺字段；真正干活的是 <code>seek_name</code> / <code>seek_end_name</code>。</p>
@@ -707,7 +760,7 @@ schema_version = 2
 [server]
 bind_address = "0.0.0.0"            <span class="comment"># 仅本机访问可改 "127.0.0.1"</span>
 port = 8080
-admin_token_mode = "off"            <span class="comment"># 内网也建议改 "all" 并补 admin_token，见下</span>
+admin_token_mode = "write"          <span class="comment"># 默认 write；内网也建议改 "all" 并补 admin_token，见下</span>
 unicast_session_idle_secs = 30
 <span class="comment"># admin_token_mode = "all" 时必须同时配置非空 admin_token（否则受保护请求全部拒绝），例如：</span>
 <span class="comment"># admin_token_mode = "all"</span>
@@ -725,6 +778,22 @@ igmp_leave_delay_ms = 10000         <span class="comment"># 已接线：离组�
 strict_ts_probe = true
 <span class="comment"># max_channels / max_subscriptions 留空：按 fd 自动推导</span>
 <span class="comment"># upstream_user_agent / upstream_referer 不改则保持注释</span>
+upstream_private_allowlist = []     <span class="comment"># 私有/回环上游白名单（海南回看需放行 10.255.0.0/16）</span>
+max_concurrent_upstreams = 128      <span class="comment"># 上游并发上限，超限 429</span>
+stream_idle_timeout_secs = 30       <span class="comment"># 0 关闭空闲超时</span>
+stream_slow_min_kbps = 32           <span class="comment"># 0 关闭慢流检查</span>
+stream_slow_grace_secs = 15
+quality_probe_enabled = false       <span class="comment"># 画质探测默认关闭</span>
+quality_probe_timeout_ms = 2000
+quality_probe_concurrency = 2
+
+[portal]
+legacy_migration = true             <span class="comment"># 启动时把旧单线路配置迁入 line_bindings</span>
+
+[playback]
+symbolic_enabled = true             <span class="comment"># /play 与 keyed 导出总开关</span>
+export_style = "play"               <span class="comment"># legacy | play</span>
+include_https = false               <span class="comment"># keyed 导出默认跳过 https 直连源</span>
 
 [timeshift]                         <span class="comment"># 只启用回看参数改写；不启用未接线的时移 Router</span>
 enabled = true
@@ -776,7 +845,7 @@ format = "json"
 dir = "/var/log/omniiptv"
 max_file_size_mb = 100              <span class="comment"># 仅解析未消费：不会按大小切</span>
 max_files = 5                       <span class="comment"># 仅解析未消费：不会自动清理旧日志</span></code></pre>
-          <p>这份示例故意<strong>没有写</strong> <code>[server.security]</code>、<code>[splice]</code>、<code>[qos]</code>、<code>[failover]</code>、<code>[network.igmp]</code>、<code>[timeshift.local_rolling]</code>、<code>[timeshift.http_template]</code>：它们要么未接线，要么不写时取安全的默认值。想显式保留它们，请直接从 <code>config.toml.example</code> 复制整节（含必填键）再改，不要只写其中一行。</p>
+          <p>这份示例故意<strong>没有写</strong> <code>[server.security]</code>、<code>[splice]</code>、<code>[qos]</code>、<code>[failover]</code>、<code>[network.igmp]</code>、<code>[timeshift.local_rolling]</code>、<code>[timeshift.http_template]</code>、<code>[timeshift.rtsp_bridge]</code>：它们要么未接线，要么不写时取安全的默认值（<code>[qos]</code> 已接线但 <code>fec_enabled</code> 建议保持关闭，需要时按示例整节复制）。想显式保留它们，请直接从 <code>config.toml.example</code> 复制整节（含必填键）再改，不要只写其中一行。</p>
         </section>
 
         <section class="guide-section" id="security">

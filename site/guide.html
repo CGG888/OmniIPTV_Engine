@@ -8,7 +8,7 @@
   <meta name="description" content="从安装、双网卡配置到播放与排查：OmniIPTV Engine 部署指南，说明组播转 HTTP、FCC 单播切组播、回看与 OpenWrt 集成。">
   <meta property="og:type" content="article">
   <meta property="og:title" content="部署指南 — OmniIPTV Engine">
-  <meta property="og:description" content="从网关到屏幕，四步接通。附能力边界与常见问题。">
+  <meta property="og:description" content="从网关到屏幕，一步步接通：安装、配置、多网口多运营商、播放、验证与能力边界。">
   <meta property="og:url" content="https://cgg888.github.io/OmniIPTV_Engine/guide.html">
   <meta property="og:image" content="https://cgg888.github.io/OmniIPTV_Engine/assets/icon.png">
   <meta name="twitter:card" content="summary">
@@ -56,8 +56,8 @@
       <div class="wrap">
         <nav class="crumbs" aria-label="面包屑"><a href="./index.html">首页</a><span aria-hidden="true">/</span><span>部署指南</span></nav>
         <span class="eyebrow">FIELD MANUAL · 部署手册</span>
-        <h1>从网关到屏幕，<span class="gradient-text">四步接通。</span></h1>
-        <p>先把引擎装进网络，再把信号交给播放器。这一页只讲已经接线的能力，也会诚实标出还不能用的部分。</p>
+        <h1>从网关到屏幕，<span class="gradient-text">一步步接通。</span></h1>
+        <p>先把引擎装进网络，再把信号交给播放器。这一页覆盖安装、配置、多网口多运营商、播放、验证与能力边界，也会诚实标出还不能用的部分。</p>
         <div class="guide-meta">
           <span><svg class="icon" aria-hidden="true"><use href="./assets/icons.svg#i-package"></use></svg>当前稳定版 <b data-latest-version>0.1.13</b></span>
           <span><svg class="icon" aria-hidden="true"><use href="./assets/icons.svg#i-shield"></use></svg>GPLv2 · 开源</span>
@@ -133,8 +133,8 @@
         </section>
 
         <section class="guide-section" id="configure">
-          <h2>配置：把三张网卡的角色分清</h2>
-          <p>典型 IPTV 家庭里有两张网卡：一张连接路由器和局域网，另一张接入运营商 IPTV 口（常见为桥接或独立 ONU LAN）。在 OpenWrt 中先确认 WAN 口 tag 与 IPTV 口 tag，再在 <code>/etc/omniiptv/config.toml</code> 配置监听、组播接收与单播回看出口。</p>
+          <h2>配置：全局兜底网卡与线路绑定</h2>
+          <p>典型 IPTV 家庭里有两张网卡：一张连接路由器和局域网，另一张接入运营商 IPTV 口（常见为桥接或独立 ONU LAN）。在 OpenWrt 中先确认 WAN 口 tag 与 IPTV 口 tag；全局默认值写在 <code>/etc/omniiptv/config.toml</code> 的 <code>[network]</code>，单机多线路时再在控制台为每条线路绑定各自网卡（见下一节）。</p>
           <pre class="snippet" aria-label="配置片段示意"><code><span class="comment"># /etc/omniiptv/config.toml · 关键字段示意，不是完整配置</span>
 <span class="key">[server]</span>
 <span class="key">port</span> = <span class="val">8080</span>
@@ -224,7 +224,7 @@
             <div class="endpoint-card"><code>/api/health</code><b>健康检查</b><p>适合脚本或监控探活。</p></div>
             <div class="endpoint-card"><code>/api/metrics</code><b>运行指标</b><p>用于排障与趋势观察。</p></div>
           </div>
-          <p>控制台支持 <code>off</code>、<code>write</code>、<code>all</code> 三档鉴权（示例配置默认为 <code>off</code>，内网也建议切到 <code>all</code>）。令牌保存在本机，不需要也不应该写进公开网页。为降低暴露面，不要把控制台或管理 API 直接映射到公网；需要远程访问时请走可信内网、VPN 或反向代理，并限制来源。</p>
+          <p>控制台支持 <code>off</code>、<code>write</code>、<code>all</code> 三档鉴权（示例配置与内置默认均为 <code>write</code>，内网也建议切到 <code>all</code> 并配置 token）。令牌保存在本机，不需要也不应该写进公开网页。为降低暴露面，不要把控制台或管理 API 直接映射到公网；需要远程访问时请走可信内网、VPN 或反向代理，并限制来源。</p>
         </section>
 
         <section class="guide-section" id="verify">
@@ -256,6 +256,8 @@
                 <tr><td>M3U / JSON / TXT / EPG / 台标</td><td><span class="state state--ok">已接线</span></td><td>订阅、节目单与台标；导出标签默认 <code>$运营商-模式-画质</code>，支持按运营商 / 线路筛选。</td></tr>
                 <tr><td>控制台、状态页、诊断</td><td><span class="state state--ok">已接线</span></td><td>编译期内嵌页面，管理鉴权与基础排障可用；总览 / 状态展示运营商、线路与接口，区分播放流量与线路网卡吞吐。</td></tr>
                 <tr><td>OpenWrt LuCI 集成</td><td><span class="state state--ok">已接线</span></td><td>0.1.8 起支持后台升级与进度回传；起停、自启、改端口、看 token；<code>.ipk</code> 与 <code>.apk</code> 双格式，静态 musl 二进制。</td></tr>
+                <tr><td>画质标签与探测 / 视频快照</td><td><span class="state state--ok">已接线</span></td><td>抓取标签优先，无标签源 SPS 实测补缺（只补缺不覆盖）；视频快照默认关闭，需外置 <code>ffmpeg</code>。</td></tr>
+                <tr><td>安全边界</td><td><span class="state state--ok">已接线</span></td><td>管理鉴权 <code>off</code> / <code>write</code> / <code>all</code>；接口与导出脱敏、上游 SSRF 白名单与并发上限。</td></tr>
                 <tr><td>华为制式 FCC</td><td><span class="state state--partial">未接入</span></td><td>协议适配尚未接入数据通路；不要把它当成可用能力。</td></tr>
                 <tr><td>时移三模 Router</td><td><span class="state state--partial">未接入</span></td><td><code>default_mode</code>、<code>local_rolling</code>、<code>http_template</code> 仍为库实现；seek 参数已接线不等于三模 Router 可用。</td></tr>
                 <tr><td>QoS FEC / Jitter（弱网播放）</td><td><span class="state state--ok">已接线</span></td><td>RTSP 抖动缓冲、HTTP-TS 连续性检测与 SMPTE 2022-1 FEC 已接入直播播放（<code>[qos] fec_enabled</code> 默认关闭）。</td></tr>
