@@ -65,14 +65,9 @@
 uclient-fetch -q -O - https://raw.githubusercontent.com/CGG888/OmniIPTV_Engine/refs/heads/main/packaging/openwrt/install.sh | sh
 ```
 
-脚本是交互式的，依次会问：
+交互式引导：选择 GitHub 访问方式（1 直连 / 2 `gh-proxy.com` / 3 `ghfast.top`，国内选 2 或 3）→ 自动识别 `opkg`/`apk` 与设备架构 → 下载、校验 `sha256`、安装并重启服务；已有安装按更新处理，保留配置与数据库。
 
-1. **GitHub 访问方式**：1) 直连 2) `gh-proxy.com` 3) `ghfast.top`（国内通常选 2 或 3）；
-2. 自动检查 `opkg` / `apk`、设备架构与下载工具；
-3. 已安装过时提示当前版本，确认后按**更新**处理（配置与数据库保留）；
-4. 取最新版本（也可指定版本号）→ 列资产 → 下载 → 校验 `sha256` → 装包 → 迁移配置 → 重启服务。
-
-非交互（脚本 / 自动化）与预演：
+非交互 / 预演：
 
 ```sh
 uclient-fetch -q -O /tmp/omniiptv-install.sh https://raw.githubusercontent.com/CGG888/OmniIPTV_Engine/refs/heads/main/packaging/openwrt/install.sh
@@ -80,14 +75,11 @@ sh /tmp/omniiptv-install.sh -y -m ghfast -v 0.1.14   # 免交互、走镜像、�
 sh /tmp/omniiptv-install.sh --check -m ghfast        # 只列出会装哪些资产，不安装
 ```
 
-参数：`-m direct|ghproxy|ghfast`、`-v <版本>`、`--check`、`--no-luci`、`-y`、`--allow-unverified`、`-b <url>`（局域网镜像，路由器完全连不上 GitHub 时用）。
-无终端（cron / CI）时脚本不会提问，直接走 GitHub 官方源装最新版。装好后 LuCI 的「服务 → OmniIPTV」也能检查更新并升级（API 依次尝试直连 → ghfast.top → gh-proxy.com → ghproxy.com）。
-
-如果当前版本的 LuCI「检查更新 / 安装更新」无法完成升级（仍显示旧版本的升级成功提示、最新版下安装按钮仍可点击、点击无响应或请求超时），请直接运行本脚本并用 `-v <版本>` 指定目标版本。脚本会按设备架构下载引擎与 LuCI 包、校验 SHA-256 后更新，保留配置与数据库；升级到 `v0.1.10` 或更高版本后再使用 LuCI 页面的一键升级。
+参数：`-m direct|ghproxy|ghfast`、`-v <版本>`、`--check`、`--no-luci`、`-y`、`--allow-unverified`、`-b <url>`（局域网镜像）。无终端（cron / CI）时默认直连官方源装最新版。LuCI 内升级异常时，用本脚本 `-v <版本>` 升到 `v0.1.10` 或更高版本即可恢复一键升级。
 
 ### 手动安装
 
-产物是 musl 静态二进制与标准包，版本号与 [Releases](https://github.com/CGG888/OmniIPTV_Engine/releases) 一致：
+产物为 musl 静态二进制与标准包，版本号与 [Releases](https://github.com/CGG888/OmniIPTV_Engine/releases) 一致：
 
 ```sh
 # tar.gz（配置在 /etc/omniiptv/config.toml）
@@ -102,14 +94,7 @@ opkg install omniiptv-engine_<版本>_<架构>.ipk luci-app-omniiptv_<版本>_al
 apk add --allow-untrusted ./omniiptv-engine-<版本>-r0-<架构>.apk ./luci-app-omniiptv-<版本>-r0-noarch.apk
 ```
 
-发版矩阵默认 `core`（amd64 / x86_32 / arm64 / armv7 出 tar.gz + ipk/apk）与独立 MIPS job；MIPS 用 OpenWrt SDK 自行编译（`packaging/openwrt/`）。
-
-普通 tag 发版只发布本仓库的 GitHub Release，不再自动向 iStore 或其他仓库提交。iStore 同步保留为
-**手动、显式选择加入**：由维护者在 Actions 手动触发工作流并勾选 `sync_istore` 后，才校验 x86_64、aarch64 的
-ipk/apk 与图标、元数据，再以独立分支 PR 分别提交到 `istoreos/istore-repo`（软件包，目标 `pending`）和
-`istoreos/openwrt-app-meta`（应用元数据，目标 `main`）。自动化只写 fork 分支、不直推上游也不自动合并；
-上游审核合并后才在 iStore 上架。历史上已发布的旧资产不改名。维护者配置、产物映射和手动提交说明见
-[iStore 上架与发版联动](packaging/istore/README.md)。
+发版矩阵默认 `core`（amd64 / x86_32 / arm64 / armv7 出 tar.gz + ipk/apk）与独立 MIPS job（MIPS 用 OpenWrt SDK 自行编译，见 `packaging/openwrt/`）。iStore 同步为手动、显式选择加入（Actions 勾选 `sync_istore`），说明见 [iStore 上架与发版联动](packaging/istore/README.md)。
 
 ### Linux（systemd）与源码构建
 
