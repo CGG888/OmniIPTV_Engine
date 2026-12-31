@@ -224,6 +224,10 @@ pub fn create_router(state: Arc<AppState>) -> Router {
             get(portal_profiles::api_operator_interfaces),
         )
         .route(
+            "/portal/data/update",
+            post(portal_profiles::api_update_portal_data),
+        )
+        .route(
             "/portal/lines",
             get(portal_profiles::api_list_lines).post(portal_profiles::api_upsert_line),
         )

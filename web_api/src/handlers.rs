@@ -650,8 +650,10 @@ pub(crate) async fn build_diag(state: &Arc<AppState>) -> Value {
         q
     };
 
+    let operator_mode = crate::portal_profiles::operator_mode(&state.db).await;
     json!({
         "ts": ts_ms,
+        "operator_mode": operator_mode,
         "server": {
             "version": env!("CARGO_PKG_VERSION"),
             "uptime_seconds": state.uptime_secs(),

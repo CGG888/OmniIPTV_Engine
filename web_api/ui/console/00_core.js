@@ -597,8 +597,12 @@
     if (!box) return;
     var drops = (Array.isArray(st.channels) ? st.channels : []).reduce(function (a, c) { return a + ovNum(c && c.dropped_subs_total); }, 0);
     var snap = st.snapshot || {};
+    var om = d.operator_mode || {};
+    var omLabel = (om.mode === "multi" ? "多运营商" : "单运营商") +
+      "（" + (Array.isArray(om.operators) && om.operators.length ? om.operators.join(" / ") : "未配置") + "）";
     var stat = function (label, value) { return "<div><span>" + esc(label) + "</span><b>" + esc(value) + "</b></div>"; };
     box.innerHTML = '<div class="ov-tech-grid">'
+      + stat("运营商运行模式", omLabel)
       + stat("逻辑频道", chans.length)
       + stat("控制台 WebSocket", (ws.connections != null ? ws.connections : "—") + " 个连接")
       + stat("数据库连接池", "使用 " + (db.open != null ? db.open : "—") + " / 空闲 " + (db.idle != null ? db.idle : "—"))
@@ -626,6 +630,19 @@
     var ftVer = $("ftVer");
     if (ftVer) ftVer.textContent = ver;
     ovSet("ovGreeting", "已运行 " + fmtDur(srv.uptime_seconds || 0) + " · " + ver + (srv.public_addr ? " · " + srv.public_addr : ""));
+    var om = d.operator_mode || {};
+    var modeEl = $("ovOperatorMode");
+    if (modeEl) {
+      var opNames = Array.isArray(om.operators) ? om.operators.map(function (x) {
+        return ({ telecom: "电信", unicast: "联通", mobile: "移动", cable: "广电", other: "其他" })[x] || x;
+      }) : [];
+      var isMulti = om.mode === "multi";
+      modeEl.className = "ov-mode " + (isMulti ? "is-multi" : "is-single");
+      modeEl.textContent = isMulti
+        ? "多运营商运行 · " + om.operator_count + " 个运营商（" + opNames.join(" / ") + "）· " + (om.enabled_line_count != null ? om.enabled_line_count : 0) + " 条启用线路"
+        : "单运营商运行" + (opNames.length ? " · " + opNames.join(" / ") : " · 未配置线路") +
+          (om.enabled_line_count != null ? " · " + om.enabled_line_count + " 条启用线路" : "");
+    }
     var chans = Array.isArray(d.channels) ? d.channels : [];
     var streamCh = Array.isArray(st.channels) ? st.channels : [];
     var mc = streamCh.filter(ovIsActiveMc);

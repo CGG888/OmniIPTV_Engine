@@ -6592,3 +6592,16 @@ reqwest 默认读取 `HTTP_PROXY`/`HTTPS_PROXY`/`ALL_PROXY`/`NO_PROXY`，路由�
 - 2026-12-31 15:08：步骤1-3完成——新增 5 个运营商 SVG（200 image/svg+xml）；region_catalog 表与 34 省 390 市种子；前端 catalog 驱动省市联动、opLogo 展示于线路卡片与编辑标题。
 - 2026-12-31 15:10：步骤4-5完成——全量 486 passed；amd64 包部署 192.168.88.254:8091（备份 pre-logo-catalog-20261231-150828），实机确认 catalog 34/390、logo 全部 200、console 标记与 m3u 正常。
 
+# Issue #4 梳理、运营商数据更新与运行模式展示（2026-12-31）
+
+## 任务清单
+- [x] 1. [api] 新增 POST /api/portal/data/update（支持内置刷新 / URL / 内联数据包；校验+快照回滚）
+- [x] 2. [api] 新增 operator_mode 统计并输出到 /api/diag（single/multi、运营商列表、线路数）
+- [x] 3. [ui] 运营商数据页新增“数据源 URL + 更新数据”按钮；总览与实施诊断展示单/多运营商运行状态
+- [x] 4. [test] 新增运行模式与数据更新/回滚单测；全量测试、构建部署实机验证
+- [x] 5. [docs] 更新记录并提交推送
+
+## Review
+- 2026-12-31 15:14：步骤1-3完成——数据更新支持内置刷新（保留自定义）、URL 拉取、内联 payload；校验失败/写入失败恢复更新前 profiles/regions 并返回错误；operator_mode 接入 /api/diag、总览徽标与 ovTech。
+- 2026-12-31 15:16：步骤4-5完成——全量 487 passed；amd64 包部署 192.168.88.254:8091（备份 pre-data-update-20261231-151458），实机验证 operator_mode=single(telecom)、内置更新成功、非法包回退且 legacy-3 保留、console 标记正常。
+

@@ -1320,6 +1320,293 @@ pub async fn api_operator_interfaces(
     }
 }
 
+/// Runtime operator mode: single-operator vs multi-operator.
+///
+/// Derived from enabled line bindings first (distinct operators), then falls
+/// back to enabled official interfaces (legacy/migrated rows). Zero or one
+/// distinct operator = single; two or more = multi.
+pub async fn operator_mode(db: &SqlitePool) -> Value {
+    let lines = list_lines(db).await.unwrap_or_default();
+    let mut ops: Vec<String> = Vec::new();
+    let mut enabled_lines = 0usize;
+    for l in &lines {
+        if !l.enabled {
+            continue;
+        }
+        enabled_lines += 1;
+        let op = l.operator.trim().to_ascii_lowercase();
+        if !op.is_empty() && !ops.contains(&op) {
+            ops.push(op);
+        }
+    }
+    if ops.is_empty() {
+        let rows: Vec<(String, String)> = sqlx::query_as(
+            "SELECT COALESCE(operator,''), COALESCE(portal_region,'') FROM iptv_interfaces
+             WHERE enabled = 1 AND role = 'official'",
+        )
+        .fetch_all(db)
+        .await
+        .unwrap_or_default();
+        for (op, profile_id) in rows {
+            let mut op = op.trim().to_ascii_lowercase();
+            if op.is_empty() {
+                if let Ok(Some(p)) = get_profile(db, &profile_id).await {
+                    op = p.operator;
+                }
+            }
+            if !op.is_empty() && !ops.contains(&op) {
+                ops.push(op);
+            }
+        }
+    }
+    ops.sort();
+    let mode = if ops.len() >= 2 { "multi" } else { "single" };
+    json!({
+        "mode": mode,
+        "operator_count": ops.len(),
+        "operators": ops,
+        "line_count": lines.len(),
+        "enabled_line_count": enabled_lines,
+    })
+}
+
+fn snapshot_portal_data_sync(
+    profiles: &[PortalProfile],
+    regions: &[PortalRegion],
+) -> Value {
+    json!({"profiles": profiles, "regions": regions})
+}
+
+async fn restore_portal_snapshot(db: &SqlitePool, snapshot: &Value) -> Result<(), String> {
+    let profiles: Vec<PortalProfile> = snapshot
+        .get("profiles")
+        .cloned()
+        .and_then(|v| serde_json::from_value(v).ok())
+        .unwrap_or_default();
+    let regions: Vec<PortalRegion> = snapshot
+        .get("regions")
+        .cloned()
+        .and_then(|v| serde_json::from_value(v).ok())
+        .unwrap_or_default();
+    let mut tx = db.begin().await.map_err(|e| e.to_string())?;
+    sqlx::query("DELETE FROM portal_profiles")
+        .execute(&mut *tx)
+        .await
+        .map_err(|e| e.to_string())?;
+    sqlx::query("DELETE FROM portal_regions")
+        .execute(&mut *tx)
+        .await
+        .map_err(|e| e.to_string())?;
+    for p in &profiles {
+        sqlx::query(
+            "INSERT INTO portal_profiles
+             (id, name, operator, platform, auth_kind, province_code, config, enabled, builtin, customized, notes, revision, updated_at_ms)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        )
+        .bind(&p.id)
+        .bind(&p.name)
+        .bind(&p.operator)
+        .bind(&p.platform)
+        .bind(&p.auth_kind)
+        .bind(&p.province_code)
+        .bind(p.config.to_string())
+        .bind(if p.enabled { 1 } else { 0 })
+        .bind(if p.builtin { 1 } else { 0 })
+        .bind(if p.customized { 1 } else { 0 })
+        .bind(&p.notes)
+        .bind(p.revision)
+        .bind(p.updated_at_ms)
+        .execute(&mut *tx)
+        .await
+        .map_err(|e| e.to_string())?;
+    }
+    for r in &regions {
+        sqlx::query(
+            "INSERT INTO portal_regions
+             (province_code, province_name, city_code, city_alias, city_name, operator, profile_id, supported, notes, updated_at_ms)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        )
+        .bind(&r.province_code)
+        .bind(&r.province_name)
+        .bind(&r.city_code)
+        .bind(&r.city_alias)
+        .bind(&r.city_name)
+        .bind(&r.operator)
+        .bind(&r.profile_id)
+        .bind(if r.supported { 1 } else { 0 })
+        .bind(&r.notes)
+        .bind(r.updated_at_ms)
+        .execute(&mut *tx)
+        .await
+        .map_err(|e| e.to_string())?;
+    }
+    tx.commit().await.map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+/// Update operator data independently of the main program binary.
+///
+/// Sources (in order):
+/// 1. `payload` — an inline data package (console/API/offline);
+/// 2. `url` — an HTTP(S) JSON data package;
+/// 3. neither — re-seed the bundled built-in data (profiles/regions/catalog)
+///    and keep existing custom rows.
+///
+/// The package is validated and applied with a full snapshot; any validation or
+/// write failure restores the previous profiles/regions and returns an error.
+pub async fn update_portal_data(
+    db: &SqlitePool,
+    url: Option<&str>,
+    payload: Option<Value>,
+) -> Result<Value, String> {
+    let mut source = "builtin".to_string();
+    let package: Option<Value> = if let Some(p) = payload {
+        source = "payload".into();
+        Some(p)
+    } else if let Some(u) = url.map(str::trim).filter(|u| !u.is_empty()) {
+        source = "url".into();
+        if !(u.starts_with("http://") || u.starts_with("https://")) {
+            return Err("数据源 URL 必须以 http:// 或 https:// 开头".into());
+        }
+        let client = reqwest::Client::builder()
+            .timeout(std::time::Duration::from_secs(15))
+            .build()
+            .map_err(|e| e.to_string())?;
+        let resp = client.get(u).send().await.map_err(|e| format!("拉取数据失败：{e}"))?;
+        if !resp.status().is_success() {
+            return Err(format!("拉取数据失败：HTTP {}", resp.status().as_u16()));
+        }
+        let bytes = resp.bytes().await.map_err(|e| format!("读取数据失败：{e}"))?;
+        if bytes.len() > 4 * 1024 * 1024 {
+            return Err("数据包过大（上限 4 MB）".into());
+        }
+        let val: Value = serde_json::from_slice(&bytes)
+            .map_err(|e| format!("数据包 JSON 解析失败：{e}"))?;
+        Some(val)
+    } else {
+        None
+    };
+
+    let Some(pkg) = package else {
+        // Bundled refresh: seed updates uncustomized builtins + catalog, keeps user data.
+        seed_builtins(db).await?;
+        let profiles = list_profiles(db).await?;
+        let regions = list_regions(db).await?;
+        let catalog = list_region_catalog(db).await?;
+        return Ok(json!({
+            "source": source,
+            "applied": true,
+            "profiles": profiles.len(),
+            "regions": regions.len(),
+            "provinces": catalog.len(),
+            "note": "已刷新内置运营商数据与全国省市目录；自定义档案/地区保留",
+        }));
+    };
+
+    if let Some(v) = pkg.get("schema_version").and_then(|v| v.as_u64()) {
+        if v != 1 {
+            return Err(format!("不支持的数据包版本 schema_version={v}（当前支持 1）"));
+        }
+    }
+    let profiles_in = pkg
+        .get("profiles")
+        .and_then(|v| v.as_array())
+        .cloned()
+        .unwrap_or_default();
+    let regions_in = pkg
+        .get("regions")
+        .and_then(|v| v.as_array())
+        .cloned()
+        .unwrap_or_default();
+    if profiles_in.is_empty() && regions_in.is_empty() {
+        return Err("数据包必须包含 profiles 或 regions".into());
+    }
+
+    // Pre-validate catalog entries before any write so a bad catalog can never
+    // leave partially applied profiles/regions.
+    let mut catalog_in: Vec<(String, String, String, String)> = Vec::new();
+    if let Some(cats) = pkg.get("catalog").and_then(|v| v.as_array()) {
+        for c in cats {
+            let pc = c.get("province_code").and_then(|v| v.as_str()).unwrap_or("").trim().to_ascii_uppercase();
+            let pn = c.get("province_name").and_then(|v| v.as_str()).unwrap_or("").trim().to_string();
+            let cc = c.get("city_code").and_then(|v| v.as_str()).unwrap_or("").trim().to_ascii_uppercase();
+            let cn = c.get("city_name").and_then(|v| v.as_str()).unwrap_or("").trim().to_string();
+            if pc.is_empty() || cc.is_empty() || cn.is_empty() {
+                return Err("catalog 条目缺少 province_code/city_code/city_name".into());
+            }
+            catalog_in.push((pc, pn, cc, cn));
+        }
+    }
+    let before_profiles = list_profiles(db).await?;
+    let before_regions = list_regions(db).await?;
+    let snapshot = snapshot_portal_data_sync(&before_profiles, &before_regions);
+
+    let mut applied_profiles = 0usize;
+    let mut applied_regions = 0usize;
+    let result: Result<(), String> = async {
+        for item in &profiles_in {
+            let input: ProfileInput = serde_json::from_value(item.clone())
+                .map_err(|e| format!("档案字段无效：{e}"))?;
+            upsert_profile(db, input, None).await?;
+            applied_profiles += 1;
+        }
+        for item in &regions_in {
+            let input: RegionInput = serde_json::from_value(item.clone())
+                .map_err(|e| format!("地区字段无效：{e}"))?;
+            upsert_region(db, input).await?;
+            applied_regions += 1;
+        }
+        // Optional catalog update (validated before any write).
+        for (idx, (pc, pn, cc, cn)) in catalog_in.iter().enumerate() {
+            sqlx::query(
+                "INSERT INTO region_catalog (province_code, province_name, city_code, city_name, sort_order)
+                 VALUES (?, ?, ?, ?, ?)
+                 ON CONFLICT(province_code, city_code) DO UPDATE SET
+                   province_name=excluded.province_name, city_name=excluded.city_name",
+            )
+            .bind(pc)
+            .bind(pn)
+            .bind(cc)
+            .bind(cn)
+            .bind(idx as i64 + 1)
+            .execute(db)
+            .await
+            .map_err(|e| e.to_string())?;
+        }
+        Ok(())
+    }
+    .await;
+
+    if let Err(e) = result {
+        let _ = restore_portal_snapshot(db, &snapshot).await;
+        return Err(format!("数据更新失败，已回退到更新前数据：{e}"));
+    }
+    let profiles = list_profiles(db).await?;
+    let regions = list_regions(db).await?;
+    Ok(json!({
+        "source": source,
+        "applied": true,
+        "applied_profiles": applied_profiles,
+        "applied_regions": applied_regions,
+        "profiles": profiles.len(),
+        "regions": regions.len(),
+        "note": "运营商数据已更新并立即生效，无需重启主程序",
+    }))
+}
+
+/// POST /api/portal/data/update — body `{ "url"?: "...", "data"?: {...} }`
+pub async fn api_update_portal_data(
+    State(state): State<Arc<AppState>>,
+    Json(body): Json<Value>,
+) -> impl IntoResponse {
+    let url = body.get("url").and_then(|v| v.as_str());
+    let payload = body.get("data").cloned().filter(|v| !v.is_null());
+    match update_portal_data(&state.db, url, payload).await {
+        Ok(v) => ApiResponse::success(v).into_response(),
+        Err(e) => ApiResponse::<Value>::error_with_status(StatusCode::BAD_REQUEST, e).into_response(),
+    }
+}
+
 // ============================================================================
 // Console CRUD API
 // ============================================================================
@@ -2244,6 +2531,91 @@ mod tests {
             assert!(p["province_name"].as_str().is_some_and(|s| !s.is_empty()));
             assert!(!p["cities"].as_array().unwrap().is_empty());
         }
+    }
+
+    #[tokio::test]
+    async fn operator_mode_switches_between_single_and_multi() {
+        let db = pool().await;
+        let single = operator_mode(&db).await;
+        assert_eq!(single["mode"], "single");
+        upsert_line(
+            &db,
+            LineInput {
+                line_key: Some("dg-telecom".into()),
+                province_code: Some("GD".into()),
+                city_code: Some("441900".into()),
+                operator: Some("telecom".into()),
+                level: Some("city".into()),
+                interface: Some("ppp0".into()),
+                ..Default::default()
+            },
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(operator_mode(&db).await["mode"], "single");
+        upsert_line(
+            &db,
+            LineInput {
+                line_key: Some("dg-mobile".into()),
+                province_code: Some("GD".into()),
+                city_code: Some("441900".into()),
+                operator: Some("mobile".into()),
+                level: Some("city".into()),
+                interface: Some("ppp1".into()),
+                ..Default::default()
+            },
+            None,
+        )
+        .await
+        .unwrap();
+        let multi = operator_mode(&db).await;
+        assert_eq!(multi["mode"], "multi");
+        assert_eq!(multi["operator_count"], 2);
+    }
+
+    #[tokio::test]
+    async fn portal_data_update_applies_package_and_rolls_back_on_error() {
+        let db = pool().await;
+        let good = json!({
+            "schema_version": 1,
+            "profiles": [{
+                "id": "test_pkg",
+                "name": "数据包档案",
+                "operator": "mobile",
+                "auth_kind": "json_inventory_v1",
+                "province_code": "GD",
+                "config": {"base_url": "http://127.0.0.1:9", "channels_path": "/c", "playbill_path": "/p", "area_codes": ["440000000000"]}
+            }],
+            "regions": [{
+                "province_code": "GD", "province_name": "广东",
+                "city_code": "441900", "city_alias": "DG", "city_name": "东莞",
+                "operator": "mobile", "profile_id": "test_pkg", "supported": true
+            }]
+        });
+        let res = update_portal_data(&db, None, Some(good)).await.unwrap();
+        assert_eq!(res["applied_profiles"], 1);
+        assert_eq!(res["applied_regions"], 1);
+        let p = get_profile(&db, "test_pkg").await.unwrap().unwrap();
+        assert_eq!(p.operator, "mobile");
+        // Invalid package: second profile fails validation -> previous data restored.
+        let bad = json!({
+            "schema_version": 1,
+            "profiles": [
+                {"id": "test_pkg2", "name": "ok", "operator": "mobile", "auth_kind": "json_inventory_v1", "province_code": "GD",
+                 "config": {"base_url": "http://127.0.0.1:9", "channels_path": "/c", "playbill_path": "/p", "area_codes": ["1"]}},
+                {"id": "bad_pkg", "name": "bad", "operator": "mobile", "auth_kind": "json_inventory_v1", "province_code": "GD",
+                 "config": {"base_url": "ftp://bad"}}
+            ]
+        });
+        let err = update_portal_data(&db, None, Some(bad)).await.unwrap_err();
+        assert!(err.contains("回退"), "{err}");
+        assert!(get_profile(&db, "test_pkg2").await.unwrap().is_none());
+        assert!(get_profile(&db, "test_pkg").await.unwrap().is_some());
+        // Builtin refresh keeps custom profile.
+        let refreshed = update_portal_data(&db, None, None).await.unwrap();
+        assert_eq!(refreshed["source"], "builtin");
+        assert!(get_profile(&db, "test_pkg").await.unwrap().is_some());
     }
 
 }

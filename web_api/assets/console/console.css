@@ -2857,3 +2857,18 @@ tr.src-fail td { background: var(--danger-bg); }
 .editor-logo { display: inline-flex; align-items: center; justify-content: center; width: 26px; height: 26px; flex: 0 0 auto; }
 .editor-logo:empty { display: none; }
 .op-card-title-wrap .op-logo { width: 30px; height: 30px; }
+
+
+/* Overview operator mode badge + operator data update controls */
+.ov-mode {
+  display: inline-flex; align-items: center; gap: 6px; margin: 4px 0 0;
+  padding: 4px 10px; border-radius: var(--r-pill); font-size: 12px; font-weight: 600;
+  background: var(--bg-sunken); color: var(--ink-2); box-shadow: var(--in-xs);
+}
+.ov-mode.is-multi { color: var(--accent-ink); background: var(--info-bg); }
+.ov-mode.is-single { color: var(--ok); background: var(--ok-bg); }
+.op-head-actions input[type="text"] { min-height: 36px; width: 230px; max-width: 100%; }
+@media (max-width: 700px) {
+  .op-head-actions { width: 100%; }
+  .op-head-actions input[type="text"] { flex: 1 1 100%; width: 100%; }
+}

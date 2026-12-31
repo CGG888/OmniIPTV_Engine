@@ -90,6 +90,7 @@
         <div class="ov-heading">
           <div class="ov-eyebrow">实时态势</div>
           <h2 class="ov-title">运行总览</h2>
+          <p class="ov-mode" id="ovOperatorMode">运行模式读取中…</p>
           <p class="ov-lede" id="ovGreeting">正在读取运行状态…</p>
         </div>
         <div class="ov-health is-loading" id="ovHealth" role="status"><i></i><span id="ovHealthText">状态同步中</span></div>
@@ -793,6 +794,8 @@
           <p class="note">先选择省份、城市与运营商，再查看对应的支持状态与门户档案；线路网卡绑定请在「线路绑定」中查看。</p>
         </div>
         <div class="op-head-actions">
+          <input type="text" id="portalDataUrl" placeholder="数据源 URL（留空 = 内置数据）" spellcheck="false" title="可选：填入运营商数据包 JSON 地址；留空则刷新内置数据">
+          <button class="primary" id="portalDataUpdate" type="button" title="仅更新运营商数据，立即生效，无需重启主程序">更新数据</button>
           <button id="portalReload" type="button">刷新</button>
           <button id="portalRegionNew" type="button">＋ 新增地区</button>
           <button id="portalProfileNew" type="button">＋ 新建档案</button>

@@ -514,6 +514,32 @@
   }
 
   // ---------- load / save ----------
+  function updateOperatorData() {
+    var btn = el("portalDataUpdate");
+    var url = el("portalDataUrl") ? el("portalDataUrl").value.trim() : "";
+    if (btn) { btn.disabled = true; btn.textContent = "更新中…"; }
+    note(true, url ? "正在从数据源更新运营商数据…" : "正在刷新内置运营商数据…");
+    fetch("/api/portal/data/update", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(url ? { url: url } : {}),
+    })
+      .then(function (r) { return r.json(); })
+      .then(function (j) {
+        if (!j || j.success !== true) throw new Error((j && j.error) || "更新失败");
+        var d = j.data || {};
+        note(true, (d.note || "运营商数据已更新") + "（档案 " + (d.profiles != null ? d.profiles : "-") +
+          " / 地区 " + (d.regions != null ? d.regions : "-") + "）");
+        return loadPortal(true);
+      })
+      .catch(function (e) {
+        note(false, "更新数据失败：" + e.message + "（已保留更新前数据）");
+      })
+      .finally(function () {
+        if (btn) { btn.disabled = false; btn.textContent = "更新数据"; }
+      });
+  }
+
   function loadPortal(preserveFilters) {
     var prev = {
       province: el("opProvince") ? el("opProvince").value : "",
@@ -709,6 +735,7 @@
   function wirePortal() {
     if (!el("portalReload")) return;
     el("portalReload").addEventListener("click", function () { loadPortal(true); });
+    if (el("portalDataUpdate")) el("portalDataUpdate").addEventListener("click", updateOperatorData);
     el("portalProfileNew").addEventListener("click", function () { fillProfileEditor(null); });
     el("portalProfileSave").addEventListener("click", saveProfile);
     el("portalProfileCancel").addEventListener("click", function () { el("portalProfileEditor").style.display = "none"; });
