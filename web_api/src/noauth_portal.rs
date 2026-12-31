@@ -116,7 +116,7 @@ pub fn json_path<'a>(v: &'a Value, path: &str) -> Option<&'a Value> {
     Some(cur)
 }
 
-fn json_string(v: &Value, path: &str) -> String {
+pub(crate) fn json_string(v: &Value, path: &str) -> String {
     match json_path(v, path) {
         Some(Value::String(s)) => s.trim().to_string(),
         Some(Value::Number(n)) => n.to_string(),

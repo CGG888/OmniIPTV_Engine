@@ -44,6 +44,7 @@ pub mod net_ifaces;
 pub mod noauth_portal;
 pub mod playback_catalog;
 pub mod playback_traffic;
+pub mod portal_login;
 pub mod playlist_export;
 pub mod portal_dns;
 pub mod portal_profiles;

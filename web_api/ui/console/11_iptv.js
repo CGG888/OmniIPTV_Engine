@@ -760,7 +760,9 @@
       ? "官方接口测试中…（频道清单 → EPG 试抓 → 官方台标）"
       : (authKindNow === "hwctc_3des"
         ? "鉴权测试中…（HWCTC authLogin → EncryptToken → Authenticator → 频道清单）"
-        : "鉴权测试中…（EDS 跳转 → OAuth authorize → EncryToken → getchannellistHWCTC）");
+        : (authKindNow === "portal_login"
+          ? "鉴权测试中…（门户登录 → 会话/令牌 → 频道清单）"
+          : "鉴权测试中…（EDS 跳转 → OAuth authorize → EncryToken → getchannellistHWCTC）"));
     result(true, testHint);
     fetch(API + "/auth-test", {
       method: "POST",

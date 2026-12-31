@@ -3393,6 +3393,23 @@ fn noauth_input(d: &Draft) -> super::noauth_portal::NoauthInput {
     }
 }
 
+fn portal_login_input(d: &Draft) -> super::portal_login::PortalLoginInput {
+    super::portal_login::PortalLoginInput {
+        account: d.account.trim().to_string(),
+        password: d.password.clone(),
+        stb_mac: d.stb_mac.trim().to_string(),
+        stb_id: d.stb_sn.trim().to_string(),
+        stb_ip: d.stb_ip.trim().to_string(),
+        stb_type: d.stb_type.trim().to_string(),
+        stb_authenticator: d.stb_authenticator.trim().to_string(),
+        bind_interface: d.bind_interface.trim().to_string(),
+        dns_server: d.dns_server.trim().to_string(),
+        headers: d.headers.clone(),
+        timeout_secs: d.timeout_secs.clamp(1, 300) as u64,
+        config: super::portal_login::PortalLoginConfig::from_value(&d.profile_config),
+    }
+}
+
 /// Fetch + parse + generate: no database writes, no channel mutation.
 async fn capture(state: &Arc<AppState>, draft: &Draft) -> Result<CaptureResult, String> {
     draft.validate()?;
@@ -3465,16 +3482,24 @@ async fn capture(state: &Arc<AppState>, draft: &Draft) -> Result<CaptureResult, 
         let result = super::noauth_portal::fetch_channels(&input).await?;
         (result.rows, String::new(), "utf-8".to_string(), result.final_url.clone(), None)
     } else if draft.auth_mode == "eds"
-        && matches!(
-            draft.auth_kind.as_str(),
-            super::portal_profiles::AUTH_KIND_PORTAL_LOGIN
-                | super::portal_profiles::AUTH_KIND_EPG_ONLY
-        )
+        && draft.auth_kind == super::portal_profiles::AUTH_KIND_PORTAL_LOGIN
     {
-        return Err(format!(
-            "认证类型 `{}` 已建模（档案与城市默认启用），但抓取适配器待接入；EPG-only 档案请使用第三方 XMLTV/DIYP provider",
-            draft.auth_kind
-        ));
+        let input = portal_login_input(draft);
+        let mut session = super::portal_login::PortalLoginSession::open(&input).await?;
+        let channels = session.fetch_channels(&input).await?;
+        let base = if session.base_url.is_empty() {
+            input.config.base_url.clone()
+        } else {
+            session.base_url.clone()
+        };
+        (channels, String::new(), "utf-8".to_string(), base, None)
+    } else if draft.auth_mode == "eds"
+        && draft.auth_kind == super::portal_profiles::AUTH_KIND_EPG_ONLY
+    {
+        return Err(
+            "EPG-only 档案不支持频道抓取；请在 EPG provider 中配置该源的 XMLTV 地址（或作为外部 XMLTV/DIYP provider 接入）"
+                .into(),
+        );
     } else {
         let (body, codec, final_url) = if draft.auth_mode == "eds" {
             // Operator mode: replay the EDS/OAuth handshake, then treat the
@@ -4600,17 +4625,45 @@ pub async fn auth_test(
             Err(e) => ApiResponse::<Value>::error_with_status(StatusCode::BAD_REQUEST, e).into_response(),
         };
     }
-    if matches!(
-        draft.auth_kind.as_str(),
-        super::portal_profiles::AUTH_KIND_PORTAL_LOGIN
-            | super::portal_profiles::AUTH_KIND_EPG_ONLY
-    ) {
+    if draft.auth_kind == super::portal_profiles::AUTH_KIND_PORTAL_LOGIN {
+        let started = std::time::Instant::now();
+        let input = portal_login_input(&draft);
+        return match super::portal_login::PortalLoginSession::open(&input).await {
+            Ok(mut session) => match session.fetch_channels(&input).await {
+                Ok(channels) => {
+                    let sample: Vec<Value> = channels
+                        .iter()
+                        .take(10)
+                        .map(|a| {
+                            json!({
+                                "name": a.get("ChannelName"),
+                                "channel_id": a.get("ChannelID"),
+                                "urls": a.get("ChannelURL").map(|u| u.split('|').count()).unwrap_or(0)
+                            })
+                        })
+                        .collect();
+                    ApiResponse::success(json!({
+                        "ok": true,
+                        "elapsed_ms": started.elapsed().as_millis() as u64,
+                        "base_url": session.base_url,
+                        "final_url": session.base_url,
+                        "codec": "utf-8",
+                        "bytes": 0,
+                        "channels": channels.len(),
+                        "sample": sample,
+                        "notes": session.notes,
+                    }))
+                    .into_response()
+                }
+                Err(e) => ApiResponse::<Value>::error_with_status(StatusCode::BAD_REQUEST, e).into_response(),
+            },
+            Err(e) => ApiResponse::<Value>::error_with_status(StatusCode::BAD_REQUEST, e).into_response(),
+        };
+    }
+    if draft.auth_kind == super::portal_profiles::AUTH_KIND_EPG_ONLY {
         return ApiResponse::<Value>::error_with_status(
             StatusCode::BAD_REQUEST,
-            format!(
-                "认证类型 `{}` 已建模（档案与城市默认启用），但适配器待接入",
-                draft.auth_kind
-            ),
+            "EPG-only 档案不支持频道抓取/鉴权测试；请在 EPG provider 中配置 XMLTV 地址",
         )
         .into_response();
     }

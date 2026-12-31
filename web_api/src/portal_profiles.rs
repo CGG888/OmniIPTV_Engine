@@ -775,9 +775,19 @@ pub async fn seed_builtins(db: &SqlitePool) -> Result<(), String> {
     });
     let bj_config = json!({
         "base_url": "",
-        "login_url": "",
-        "channels_url": "",
-        "note": "北京联通 channelAcquire：portal_login 适配器待接入"
+        "login_path": "/login",
+        "login_content_type": "form",
+        "login_fields": {"account": "{account}", "password": "{password}", "stbid": "{stb_id}", "mac": "{stb_mac}"},
+        "channels_path": "/channelAcquire",
+        "channels_method": "POST",
+        "channels_content_type": "form",
+        "channels_fields": {"UserID": "{account}", "stbid": "{stb_id}", "UserToken": "{token}"},
+        "channels_format": "json",
+        "channels_key": "channels",
+        "name_field": "name",
+        "id_field": "id",
+        "url_field": "url",
+        "note": "北京联通 channelAcquire：路径/字段名需按当地抓包校准"
     });
     let sd_config = json!({
         "eds_url": "http://27.223.126.136:8082/EDS/jsp/AuthenticationURL",
@@ -802,17 +812,33 @@ pub async fn seed_builtins(db: &SqlitePool) -> Result<(), String> {
     });
     let hb_config = json!({
         "base_url": "http://121.60.255.6:8080",
-        "login_url": "",
-        "channels_url": "",
+        "login_path": "/login",
+        "login_content_type": "form",
+        "login_fields": {"user_id": "{account}", "password": "{password}", "stbid": "{stb_id}", "mac": "{stb_mac}"},
+        "channels_path": "/channels",
+        "channels_method": "GET",
+        "channels_format": "json",
+        "channels_key": "channels",
+        "name_field": "name",
+        "id_field": "id",
+        "url_field": "url",
         "session_ttl_seconds": 3600,
-        "note": "湖北电信 Portal 登录（6 步鉴权）：portal_login 适配器待接入"
+        "note": "湖北电信 Portal 登录：platform_base 已按仓库给出，login/channels 路径与字段名按当地抓包校准"
     });
     let js_config = json!({
         "base_url": "",
-        "login_url": "",
-        "channels_url": "",
+        "login_path": "/login",
+        "login_content_type": "form",
+        "login_fields": {"user_id": "{account}", "password": "{password}", "stbid": "{stb_id}", "mac": "{stb_mac}"},
+        "channels_path": "/channels",
+        "channels_method": "GET",
+        "channels_format": "json",
+        "channels_key": "channels",
+        "name_field": "name",
+        "id_field": "id",
+        "url_field": "url",
         "dynamic_portal": true,
-        "note": "江苏电信动态 Portal/Session：portal_login 适配器待接入"
+        "note": "江苏电信动态 Portal/Session：base_url 由认证后动态发现，路径/字段名按当地抓包校准"
     });
     let jsm_config = json!({
         "channels_url": "",
@@ -830,10 +856,13 @@ pub async fn seed_builtins(db: &SqlitePool) -> Result<(), String> {
     });
     let gz_config = json!({
         "base_url": "",
-        "login_url": "",
-        "channels_url": "",
+        "login_path": "",
+        "channels_path": "/frameset_builder.jsp",
+        "channels_method": "GET",
+        "channels_fields": {"user_id": "{account}", "authenticator": "{stb_authenticator}", "stbinfo": "{stb_id}", "stbtype": "{stb_type}", "stbmac": "{stb_mac}"},
+        "channels_format": "ctc_setconfig",
         "frameset_variant": true,
-        "note": "贵州电信 frameset 门户：portal_login 适配器待接入"
+        "note": "贵州电信 frameset 门户：直接用抓包参数请求 frameset_builder.jsp 并解析 jsSetConfig/CTCSetConfig"
     });
     let jx_config = json!({
         "eds_url": "",

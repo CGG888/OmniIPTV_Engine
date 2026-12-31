@@ -15,7 +15,7 @@ use serde_json::{json, Value};
 
 use omni_core_logic::epg_jobs::EpgRunResult;
 use omni_core_logic::epg_store::{self, EpgProvider, EpgProviderInput};
-use omni_core_logic::epg_xmltv::{ingest_programs, XmltvProgram};
+use omni_core_logic::epg_xmltv::{self, ingest_programs, XmltvProgram};
 
 use super::state::AppState;
 
@@ -343,12 +343,14 @@ async fn fetch_inner(
     if portal.auth_kind == super::portal_profiles::AUTH_KIND_ZTE_SH_SMG {
         return fetch_shanghai(state, p, &portal).await;
     }
+    if portal.auth_kind == super::portal_profiles::AUTH_KIND_EPG_ONLY {
+        return fetch_epg_only(state, p, &portal).await;
+    }
     if matches!(
         portal.auth_kind.as_str(),
         super::portal_profiles::AUTH_KIND_HWCTC_3DES
             | super::portal_profiles::AUTH_KIND_NOAUTH_JSON
             | super::portal_profiles::AUTH_KIND_PORTAL_LOGIN
-            | super::portal_profiles::AUTH_KIND_EPG_ONLY
     ) {
         return Err(format!(
             "认证类型 `{}` 的运营商 EPG 适配待接入，请改用第三方 XMLTV/DIYP provider",
@@ -517,6 +519,70 @@ async fn fetch_inner(
     }
     let stats = ingest_programs(&state.db, &p.name, &programs, 8 * 3600).await?;
     Ok((read, stats.kept, stats.changed))
+}
+
+/// EPG-only operator source: pull a configured XMLTV feed and ingest programmes
+/// for the engine's own channels (no channel capture / no portal login).
+async fn fetch_epg_only(
+    state: &Arc<AppState>,
+    p: &EpgProvider,
+    portal: &super::iptv_interface::OperatorPortalConfig,
+) -> Result<(usize, usize, usize), String> {
+    let url = portal
+        .profile_config
+        .get("epg_xmltv_url")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .unwrap_or("")
+        .to_string();
+    if url.is_empty() {
+        return Err("EPG-only 档案未配置 epg_xmltv_url".into());
+    }
+    let policy = crate::fetch_http::FetchPolicy {
+        timeout: std::time::Duration::from_secs(portal.auth.timeout_secs.clamp(1, 300)),
+        connect_timeout: None,
+        retries: 0,
+        retry_backoff: std::time::Duration::from_millis(500),
+        proxy: crate::fetch_http::ProxyMode::Direct,
+        fallback_direct: false,
+        tls: Default::default(),
+        bind_interface: Some(portal.auth.bind_interface.clone()).filter(|s| !s.is_empty()),
+        dns_server: Some(portal.auth.dns_server.clone()).filter(|s| !s.is_empty()),
+        redirect: Some(crate::fetch_http::RedirectMode::None),
+        user_agent: None,
+        headers: reqwest::header::HeaderMap::new(),
+    };
+    let client = crate::fetch_http::build_client(&policy)?;
+    let resp = client
+        .get(&url)
+        .send()
+        .await
+        .map_err(|e| format!("EPG-only 拉取 {} 失败：{}", url, crate::auth::describe_http_error(&e)))?;
+    let status = resp.status();
+    let body = resp
+        .bytes()
+        .await
+        .map_err(|e| format!("读取 {} 响应失败：{}", url, e))?;
+    if !status.is_success() {
+        return Err(format!("EPG-only 源返回 HTTP {}", status.as_u16()));
+    }
+    let own_rows = epg_store::own_channels(&state.db).await?;
+    let db_keys = epg_store::own_epg_keys(&state.db, &p.name).await?;
+    let feed = epg_xmltv::parse_xmltv_full(&body)?;
+    let total = feed.programmes.len();
+    let (_matches, hits) = epg_xmltv::associate_channels(&own_rows, &feed.channels);
+    let mut keys = db_keys;
+    keys.extend(hits.iter().cloned());
+    let filtered: Vec<XmltvProgram> = feed
+        .programmes
+        .into_iter()
+        .filter(|x| keys.contains(&x.channel))
+        .collect();
+    if filtered.is_empty() {
+        return Err("EPG-only 源未匹配到本机任何频道（请检查 XMLTV channel id 与 tvg-id）".into());
+    }
+    let stats = ingest_programs(&state.db, &p.name, &filtered, 8 * 3600).await?;
+    Ok((total, stats.kept, stats.changed))
 }
 
 fn hainan_input(portal: &super::iptv_interface::OperatorPortalConfig) -> super::hainan_portal::HainanInput {
