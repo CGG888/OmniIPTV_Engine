@@ -570,12 +570,13 @@ impl HwctcSession {
             input.stb_type.trim()
         };
         let pppoe = input.account.trim();
+        let token = self.token.clone();
         let (status, body) = self
             .post_form(
                 &url,
                 &[
                     ("conntype", cfg.conntype.as_str()),
-                    ("UserToken", self.token.as_str()),
+                    ("UserToken", token.as_str()),
                     ("tempKey", ""),
                     ("stbid", input.stb_id.trim()),
                     ("stbType", stb_type),
