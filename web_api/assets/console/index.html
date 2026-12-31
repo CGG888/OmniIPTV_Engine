@@ -762,7 +762,7 @@
           <label class="field"><span>门户档案</span><select id="portalLineProfile" title="门户档案"><option value="">（自动匹配档案）</option></select></label>
           <label class="field"><span>优先级</span><input type="number" id="portalLinePriority" placeholder="100"></label>
           <label class="field"><span>回退策略</span><select id="portalLineFallback" title="缺失网卡回退策略"><option value="global">回退全局</option><option value="strict">严格（不回退）</option></select></label>
-          <label class="field field-check"><span>启用线路</span><span class="field-switch"><label class="switch" title="启用线路"><input type="checkbox" id="portalLineEnabled" checked><span></span></label></span></label>
+          <div class="field field-check"><span>启用线路</span><span class="field-switch"><label class="switch" title="启用线路"><input type="checkbox" id="portalLineEnabled" checked><span></span></label></span></div>
           <label class="field field-wide"><span>备注</span><input type="text" id="portalLineNotes" placeholder="可选：线路用途说明"></label>
         </div>
         <div class="form-section-title">网卡绑定 <span class="section-hint">下拉只显示当前运营商可用网卡</span></div>
@@ -836,7 +836,7 @@
           <label class="field"><span>平台 / 制式</span><input type="text" id="portalProfilePlatform" placeholder="如 中兴 / 华为"></label>
           <label class="field"><span>鉴权类型</span><select id="portalProfileAuthKind"></select></label>
           <label class="field"><span>归属省份</span><select id="portalProfileProvince"><option value="">（选择归属省份）</option></select></label>
-          <label class="field field-check"><span>启用档案</span><span class="field-switch"><label class="switch"><input type="checkbox" id="portalProfileEnabled" checked><span></span></label></span></label>
+          <div class="field field-check"><span>启用档案</span><span class="field-switch"><label class="switch"><input type="checkbox" id="portalProfileEnabled" checked><span></span></label></span></div>
           <label class="field field-wide"><span>备注</span><input type="text" id="portalProfileNotes" placeholder="支持范围说明"></label>
         </div>
         <div class="form-section-title">端点与参数配置（JSON）</div>
@@ -856,7 +856,7 @@
           <label class="field"><span>城市名称</span><input type="text" id="portalRegionCityName" placeholder="如 东莞"></label>
           <label class="field"><span>运营商</span><select id="portalRegionOperator"></select></label>
           <label class="field"><span>门户档案</span><select id="portalRegionProfile"></select></label>
-          <label class="field field-check"><span>已支持</span><span class="field-switch"><label class="switch" title="标记为已支持"><input type="checkbox" id="portalRegionSupported"><span></span></label></span></label>
+          <div class="field field-check"><span>已支持</span><span class="field-switch"><label class="switch" title="标记为已支持"><input type="checkbox" id="portalRegionSupported"><span></span></label></span></div>
           <label class="field field-wide"><span>说明 / 提示</span><input type="text" id="portalRegionNotes" placeholder="暂不支持原因或验证备注"></label>
         </div>
         <div class="editor-actions">

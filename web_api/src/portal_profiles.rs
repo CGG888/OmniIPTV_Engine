@@ -790,7 +790,7 @@ pub async fn seed_builtins(db: &SqlitePool) -> Result<(), String> {
             AUTH_KIND_ZTE_IPTVEPG_DES,
             "HI",
             &hi_config,
-            "待海南电信专网实测验证后开放城市。",
+            "海南全省 19 个市县已开放电信支持并统一使用本档案；适配器已由贡献者在海南电信专网实机验证。",
         ),
         (
             "sh",
@@ -915,15 +915,45 @@ pub async fn seed_builtins(db: &SqlitePool) -> Result<(), String> {
         seed_region(db, "SC", "四川", code, alias, sc_names[i], "telecom", "sc", *supported, now)
             .await?;
     }
+    // Hainan: all 19 catalog cities/counties use the single current `hi`
+    // portal profile (the 4 prefecture cities plus 15 county-level cities /
+    // counties). Aliases are unique within HI + telecom and match the short
+    // names used by the region rows.
     for (code, alias, name) in [
         ("460100", "HK", "海口"),
         ("460200", "SY", "三亚"),
         ("460300", "SS", "三沙"),
         ("460400", "DZ", "儋州"),
+        ("469001", "WZS", "五指山"),
+        ("469002", "QH", "琼海"),
+        ("469005", "WC", "文昌"),
+        ("469006", "WN", "万宁"),
+        ("469007", "DF", "东方"),
+        ("469021", "DA", "定安"),
+        ("469022", "TC", "屯昌"),
+        ("469023", "CM", "澄迈"),
+        ("469024", "LG", "临高"),
+        ("469025", "BS", "白沙"),
+        ("469026", "CJ", "昌江"),
+        ("469027", "LD", "乐东"),
+        ("469028", "LS", "陵水"),
+        ("469029", "BT", "保亭"),
+        ("469030", "QZ", "琼中"),
     ] {
-        seed_region(db, "HI", "海南", code, alias, name, "telecom", "hi", false, now)
+        seed_region(db, "HI", "海南", code, alias, name, "telecom", "hi", true, now)
             .await?;
     }
+    // Any legacy/custom Hainan telecom row bound to an old profile is moved
+    // onto the current `hi` profile so the whole province references one
+    // consistent portal definition.
+    sqlx::query(
+        "UPDATE portal_regions SET profile_id = 'hi', updated_at_ms = ?
+          WHERE province_code = 'HI' AND operator = 'telecom' AND profile_id != 'hi'",
+    )
+    .bind(now)
+    .execute(db)
+    .await
+    .map_err(|e| e.to_string())?;
     seed_region(db, "SH", "上海", "310100", "SH", "上海", "telecom", "sh", true, now)
         .await?;
     crate::region_catalog::seed(db).await?;
@@ -2667,6 +2697,10 @@ mod tests {
         let sh = resolve_portal(&db, "sh", "SH", "310100", "telecom", "").await.unwrap();
         assert_eq!(sh.city_name, "上海");
         assert_eq!(sh.profile.id, "sh");
+        // Hainan (4 cities) resolves under the hi profile as well.
+        let hk = resolve_portal(&db, "hi", "HI", "460100", "telecom", "").await.unwrap();
+        assert_eq!(hk.city_name, "海口");
+        assert_eq!(hk.profile.id, "hi");
 
         // Other operators remain unsupported outside their tested rows.
         let err = resolve_portal(&db, "gd", "GD", "SZ", "mobile", "").await.unwrap_err();
@@ -2680,7 +2714,7 @@ mod tests {
         let db = pool().await;
         let rows: Vec<(String, String, i64)> = sqlx::query_as(
             "SELECT province_code, city_code, supported FROM portal_regions
-             WHERE operator = 'telecom' AND province_code IN ('GD', 'HN', 'SC', 'SH')",
+             WHERE operator = 'telecom' AND province_code IN ('GD', 'HN', 'SC', 'SH', 'HI')",
         )
         .fetch_all(&db)
         .await
@@ -2689,11 +2723,12 @@ mod tests {
         let hn = rows.iter().filter(|r| r.0 == "HN").count();
         let sc = rows.iter().filter(|r| r.0 == "SC").count();
         let sh = rows.iter().filter(|r| r.0 == "SH").count();
-        assert_eq!((gd, hn, sc, sh), (21, 14, 21, 1));
+        let hi = rows.iter().filter(|r| r.0 == "HI").count();
+        assert_eq!((gd, hn, sc, sh, hi), (21, 14, 21, 1, 19));
         assert!(rows.iter().all(|r| r.2 == 1), "all seeded telecom cities must be supported");
 
         // Every catalog city in the three provinces resolves under its province profile.
-        for (province, profile) in [("GD", "gd"), ("HN", "hn"), ("SC", "sc"), ("SH", "sh")] {
+        for (province, profile) in [("GD", "gd"), ("HN", "hn"), ("SC", "sc"), ("SH", "sh"), ("HI", "hi")] {
             let cities: Vec<String> = sqlx::query_scalar(
                 "SELECT city_code FROM portal_regions WHERE province_code = ? AND operator = 'telecom'",
             )
@@ -2710,6 +2745,15 @@ mod tests {
                 assert_eq!(r.city_code, city);
             }
         }
+        // Every Hainan telecom row must reference the one current `hi` profile.
+        let wrong: Vec<(String, String)> = sqlx::query_as(
+            "SELECT city_code, profile_id FROM portal_regions
+              WHERE province_code = 'HI' AND operator = 'telecom' AND profile_id != 'hi'",
+        )
+        .fetch_all(&db)
+        .await
+        .unwrap();
+        assert!(wrong.is_empty(), "HI rows with stale profile: {wrong:?}");
     }
 
     #[tokio::test]
