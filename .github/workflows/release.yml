@@ -601,8 +601,13 @@ jobs:
             rm -rf "$S"; mkdir -p "$S"
             for b in $BASES; do
               echo "downloading $SDK from $b ..."
-              if curl -fSL --retry 5 --retry-delay 3 --retry-all-errors \
-                   --connect-timeout 20 --max-time 1800 -o "$S/sdk.tar.zst" "$b/$REL/$SDK"; then
+              # Bound each mirror attempt so a stalled CDN cannot burn the job
+              # timeout (observed 2026-12-31: downloads.openwrt.org hung >30 min
+              # on a GitHub-hosted runner); abort slow transfers and move on.
+              if curl -fSL --retry 1 --retry-delay 2 --retry-all-errors \
+                   --connect-timeout 15 --max-time 240 \
+                   --speed-limit 100000 --speed-time 30 \
+                   -o "$S/sdk.tar.zst" "$b/$REL/$SDK"; then
                 tar --zstd -xf "$S/sdk.tar.zst" -C "$S" --strip-components=1
                 rm -f "$S/sdk.tar.zst"
                 echo "SDK extracted: $(du -sh "$S" | cut -f1)"
