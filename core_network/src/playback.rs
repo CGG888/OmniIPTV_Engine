@@ -24,9 +24,11 @@ pub struct MulticastRoute {
     /// Operator FCC fast-start server, injected by the engine (source URL
     /// `?fcc=`). Never taken from the client on keyed routes.
     pub fcc: Option<String>,
-    /// Per-line multicast egress NIC (`rtp://iface@…`), None = global default.
+    /// Per-line multicast egress NIC (resolved from source metadata /
+    /// `line_bindings`, or a legacy `rtp://iface@…` prefix), None = global default.
     pub iface: Option<String>,
-    /// Per-line FCC egress NIC (`fcc_iface=`), None = fallback to iface/global.
+    /// Per-line FCC egress NIC (`line_bindings.fcc_interface`, or a legacy
+    /// `fcc_iface=` query), None = fallback to iface/global.
     pub fcc_iface: Option<String>,
 }
 
@@ -51,6 +53,10 @@ struct LookupInner {
     defaults: HashMap<String, MulticastRoute>,
     /// `(channelKey, sourceKey) -> MulticastRoute` for pinned entries.
     pinned: HashMap<(String, String), MulticastRoute>,
+    /// `(multicast ip, port) -> (iface, fcc_iface)` resolved from source
+    /// metadata, used for raw `/rtp/<ip>:<port>` requests that carry no
+    /// channel/source key (exported playlists, old links).
+    by_addr: HashMap<(Ipv4Addr, u16), (Option<String>, Option<String>)>,
 }
 
 /// Cheap-to-clone shared snapshot handle handed to the front server and to
@@ -76,6 +82,7 @@ impl PlaybackLookup {
         version: u64,
         defaults: HashMap<String, MulticastRoute>,
         pinned: HashMap<(String, String), MulticastRoute>,
+        by_addr: HashMap<(Ipv4Addr, u16), (Option<String>, Option<String>)>,
     ) {
         let mut inner = self.inner.write().unwrap_or_else(|e| e.into_inner());
         inner.enabled = enabled;
@@ -83,6 +90,23 @@ impl PlaybackLookup {
         inner.version = version;
         inner.defaults = defaults;
         inner.pinned = pinned;
+        inner.by_addr = by_addr;
+    }
+
+    /// Egress NICs for a raw multicast address (`/rtp/<ip>:<port>`), resolved
+    /// from the catalog's per-line metadata. Explicit URL prefixes still win
+    /// in the caller; this is only the fallback.
+    pub fn resolve_egress(
+        &self,
+        ip: Ipv4Addr,
+        port: u16,
+    ) -> (Option<String>, Option<String>) {
+        let inner = self.inner.read().unwrap_or_else(|e| e.into_inner());
+        inner
+            .by_addr
+            .get(&(ip, port))
+            .cloned()
+            .unwrap_or((None, None))
     }
 
     /// Catalog snapshot version (diagnostics/tests).
@@ -162,7 +186,7 @@ mod tests {
             ("CCTV1".to_string(), "s1".to_string()),
             route(5148, Some("1.2.3.4:8027")),
         );
-        l.update(true, true, 7, defaults, pinned);
+        l.update(true, true, 7, defaults, pinned, HashMap::new());
         assert_eq!(
             l.resolve("CCTV1", None),
             PlaybackRoute::Multicast(route(5146, Some("1.2.3.4:8027")))
@@ -181,11 +205,28 @@ mod tests {
     }
 
     #[test]
+    fn resolves_raw_multicast_egress_from_metadata_map() {
+        let l = PlaybackLookup::new();
+        let ip: Ipv4Addr = "239.77.0.86".parse().unwrap();
+        let mut by_addr = HashMap::new();
+        by_addr.insert(
+            (ip, 5146),
+            (Some("pppoe-IPTV".to_string()), Some("pppoe-FCC".to_string())),
+        );
+        l.update(true, true, 1, HashMap::new(), HashMap::new(), by_addr);
+        assert_eq!(
+            l.resolve_egress(ip, 5146),
+            (Some("pppoe-IPTV".to_string()), Some("pppoe-FCC".to_string()))
+        );
+        assert_eq!(l.resolve_egress(ip, 9999), (None, None));
+    }
+
+    #[test]
     fn disabled_or_unready_states_are_explicit() {
         let l = PlaybackLookup::new();
-        l.update(false, true, 1, HashMap::new(), HashMap::new());
+        l.update(false, true, 1, HashMap::new(), HashMap::new(), HashMap::new());
         assert_eq!(l.resolve("CCTV1", None), PlaybackRoute::NotMulticast);
-        l.update(true, false, 2, HashMap::new(), HashMap::new());
+        l.update(true, false, 2, HashMap::new(), HashMap::new(), HashMap::new());
         assert_eq!(l.resolve("CCTV1", None), PlaybackRoute::NotReady);
         assert!(!l.is_ready());
     }

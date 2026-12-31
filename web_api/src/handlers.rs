@@ -2128,7 +2128,8 @@ async fn keyed_multicast_response(
     }
     let peer = request_peer(headers, conn_peer);
     let _ = query_parts; // join-time FCC injection happens in the front path
-    let body = registry_multicast_body(state.clone(), addr, peer, None).await?;
+    let body =
+        registry_multicast_body(state.clone(), addr, peer, source.iface.clone()).await?;
     Ok(axum::response::Response::builder()
         .status(StatusCode::OK)
         .header("Content-Type", "video/mp2t")
@@ -7100,6 +7101,8 @@ fn rewritten_source_scope(
                 owner: s.owner.clone(),
                 region: s.region.clone(),
                 service_region: s.service_region.clone(),
+                line_id: s.line_id,
+                interface_id: s.interface_id,
                 ..Default::default()
             })
         }
@@ -7112,6 +7115,128 @@ fn rewritten_source_scope(
             ..Default::default()
         }),
     }
+}
+
+/// Strip a legacy per-line egress encoding from a stored multicast URL:
+/// `rtp://<iface>@<ip>:<port>?fcc=…&fcc_iface=<iface>` → `rtp://<ip>:<port>?fcc=…`.
+/// Returns `None` when the URL carries neither an `iface@` prefix nor an
+/// `fcc_iface=` query parameter. Non-multicast URLs are returned unchanged.
+pub(crate) fn strip_legacy_egress_from_url(url: &str) -> Option<String> {
+    let lower = url.to_ascii_lowercase();
+    if !(lower.starts_with("rtp://") || lower.starts_with("udp://")) {
+        return None;
+    }
+    let scheme = &url[..6];
+    let rest = &url[6..];
+    let (body, query) = match rest.split_once('?') {
+        Some((b, q)) => (b, Some(q)),
+        None => (rest, None),
+    };
+    let valid_iface = |i: &str| {
+        !i.trim().is_empty()
+            && i.trim()
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
+    };
+    let (iface, host) = match body.rsplit_once('@') {
+        Some((i, h)) if valid_iface(i) => (Some(i.trim()), h),
+        _ => (None, body),
+    };
+    let mut dropped_fcc_iface = false;
+    let kept: Vec<&str> = query
+        .map(|q| {
+            q.split('&')
+                .filter(|p| {
+                    let is_fcc_iface = p
+                        .split_once('=')
+                        .map(|(k, _)| k.trim().eq_ignore_ascii_case("fcc_iface"))
+                        .unwrap_or(false);
+                    if is_fcc_iface {
+                        dropped_fcc_iface = true;
+                    }
+                    !is_fcc_iface
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    if iface.is_none() && !dropped_fcc_iface {
+        return None;
+    }
+    let mut out = format!("{}{}", scheme, host);
+    if !kept.is_empty() {
+        out.push('?');
+        out.push_str(&kept.join("&"));
+    }
+    Some(out)
+}
+
+/// One-time idempotent cleanup of legacy source URLs that still embed the
+/// per-line egress NIC. Only sources whose line can be resolved are rewritten,
+/// so playback can resolve the NIC from metadata (`line_id`/`interface_id` →
+/// `line_bindings`); sources without metadata keep their legacy URL and the
+/// front server still honours the explicit prefix.
+pub(crate) async fn migrate_legacy_source_url_egress(db: &sqlx::SqlitePool) -> Result<usize, String> {
+    let iface_lines: std::collections::HashMap<i64, i64> =
+        sqlx::query_as::<_, (i64, i64)>("SELECT id, COALESCE(line_id,0) FROM iptv_interfaces")
+            .fetch_all(db)
+            .await
+            .unwrap_or_default()
+            .into_iter()
+            .collect();
+    let rows: Vec<(i64, String)> =
+        sqlx::query_as("SELECT id, COALESCE(sources,'[]') FROM logical_channels")
+            .fetch_all(db)
+            .await
+            .map_err(|e| format!("read channels for source URL cleanup: {}", e))?;
+    let mut changed_rows = 0usize;
+    for (id, sources_json) in rows {
+        let Ok(mut arr) = serde_json::from_str::<Vec<Value>>(&sources_json) else {
+            continue;
+        };
+        let mut changed = false;
+        for obj in arr.iter_mut() {
+            let Some(url) = obj.get("url").and_then(|v| v.as_str()) else {
+                continue;
+            };
+            let Some(clean) = strip_legacy_egress_from_url(url) else {
+                continue;
+            };
+            let owner_iface = obj
+                .get("owner")
+                .and_then(|v| v.as_str())
+                .and_then(interface_id_from_owner);
+            let mut iface_id = obj.get("interface_id").and_then(|v| v.as_i64()).unwrap_or(0);
+            if iface_id <= 0 {
+                iface_id = owner_iface.unwrap_or(0);
+            }
+            let mut line_id = obj.get("line_id").and_then(|v| v.as_i64()).unwrap_or(0);
+            if line_id <= 0 && iface_id > 0 {
+                line_id = iface_lines.get(&iface_id).copied().unwrap_or(0);
+            }
+            if line_id <= 0 {
+                // No metadata to resolve the egress from: keep the legacy URL.
+                continue;
+            }
+            if let Some(m) = obj.as_object_mut() {
+                m.insert("url".into(), json!(clean));
+                m.insert("line_id".into(), json!(line_id));
+                if iface_id > 0 {
+                    m.insert("interface_id".into(), json!(iface_id));
+                }
+            }
+            changed = true;
+        }
+        if changed {
+            sqlx::query("UPDATE logical_channels SET sources = ? WHERE id = ?")
+                .bind(serde_json::to_string(&arr).unwrap_or(sources_json))
+                .bind(id)
+                .execute(db)
+                .await
+                .map_err(|e| format!("update cleaned source URLs: {}", e))?;
+            changed_rows += 1;
+        }
+    }
+    Ok(changed_rows)
 }
 
 /// PATCH /api/channels/:id/meta - edit channel display metadata

@@ -1997,25 +1997,19 @@ fn render_quality_tag(draft: &Draft, unicast: bool, quality: Quality) -> String 
 /// `igmp://ip:port` → `rtp://ip:port`, and append the operator FCC server when
 /// the interface configures one (the engine keeps that query parameter when it
 /// rewrites `rtp://` to `/rtp/…`, which is what enables FCC fast start).
-fn normalize_source_url(
-    raw: &str,
-    fcc_server: &str,
-    multicast_iface: &str,
-    fcc_iface: &str,
-) -> String {
+///
+/// Per-line egress NICs are **not** embedded here any more: the source's
+/// `line_id` / `interface_id` metadata is persisted alongside it and the
+/// playback catalog resolves the multicast/FCC NIC from `line_bindings`.
+/// Legacy URLs that already carry `iface@` / `fcc_iface=` are still accepted
+/// (the explicit prefix wins over metadata).
+fn normalize_source_url(raw: &str, fcc_server: &str) -> String {
     let mut url = raw.trim().to_string();
     if url.to_ascii_lowercase().starts_with("igmp://") {
         url = format!("rtp://{}", &url[7..]);
     }
     if !url.to_ascii_lowercase().starts_with("rtp://") {
         return url;
-    }
-    // Per-line multicast interface: keep it in the URL prefix so the front
-    // server (and playback catalog) can join on the line's own NIC. Existing
-    // explicit prefixes win.
-    let rest = &url[6..];
-    if !rest.contains('@') && !multicast_iface.trim().is_empty() {
-        url = format!("rtp://{}@{}", multicast_iface.trim(), rest);
     }
     if !fcc_server.trim().is_empty() && !url.contains("fcc=") {
         if url.contains('?') {
@@ -2024,16 +2018,6 @@ fn normalize_source_url(
             url.push('?');
         }
         url.push_str(&format!("fcc={}", fcc_server.trim()));
-    }
-    // Per-line FCC interface (may differ from the multicast NIC). The front
-    // server reads `fcc_iface` and uses it for the FCC session.
-    if !fcc_iface.trim().is_empty() && !url.contains("fcc_iface=") {
-        if url.contains('?') {
-            url.push('&');
-        } else {
-            url.push('?');
-        }
-        url.push_str(&format!("fcc_iface={}", fcc_iface.trim()));
     }
     url
 }
@@ -2956,12 +2940,7 @@ fn build_playlist(
             .map(|u| u.trim())
             .filter(|u| !u.is_empty())
             .map(|u| {
-                normalize_source_url(
-                    u,
-                    &fcc,
-                    &draft.multicast_interface,
-                    &draft.fcc_interface,
-                )
+                normalize_source_url(u, &fcc)
             })
             .collect();
         if sources.is_empty() {
@@ -6628,20 +6607,16 @@ rtp://239.1.1.2:9000\n";
     }
 
     #[test]
-    fn multicast_source_url_carries_line_interfaces() {
-        let u = normalize_source_url(
-            "rtp://239.1.1.1:5146",
-            "10.0.0.1:8027",
-            "ppp-mobile",
-            "ppp-fcc",
-        );
-        assert_eq!(
-            u,
-            "rtp://ppp-mobile@239.1.1.1:5146?fcc=10.0.0.1:8027&fcc_iface=ppp-fcc"
-        );
-        // An existing explicit prefix is not duplicated.
-        let u2 = normalize_source_url("rtp://eth9@239.1.1.1:5146", "", "ppp-mobile", "");
-        assert_eq!(u2, "rtp://eth9@239.1.1.1:5146");
+    fn multicast_source_url_keeps_only_the_fcc_server() {
+        // Per-line egress NICs live in source metadata / line_bindings now;
+        // the URL stays a plain multicast address plus the operator FCC server.
+        let u = normalize_source_url("rtp://239.1.1.1:5146", "10.0.0.1:8027");
+        assert_eq!(u, "rtp://239.1.1.1:5146?fcc=10.0.0.1:8027");
+        let igmp = normalize_source_url("igmp://239.1.1.1:5146", "");
+        assert_eq!(igmp, "rtp://239.1.1.1:5146");
+        // Legacy explicit prefixes in an already-stored URL are left alone.
+        let legacy = normalize_source_url("rtp://eth9@239.1.1.1:5146", "");
+        assert_eq!(legacy, "rtp://eth9@239.1.1.1:5146");
     }
 
 }

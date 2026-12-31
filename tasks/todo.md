@@ -6793,3 +6793,19 @@ Issue #4 / #5 与 README、地区支持说明缺少海南/上海适配器与 5 �
 ## Review
 - 2026-12-31 18:25：步骤1-3完成。
 - 2026-12-31 19:15：步骤5完成——修复 SDK 下载卡死后重打 tag，run 52952860874 全部 job 成功；Release v0.1.13 已发布（18 个资产含 sha256sums.txt），说明含发版内容与感谢名单。
+
+# 源地址去网卡前缀、改由线路元数据解析（2026-12-31）
+
+## 背景
+频道列表官方源地址出现 `rtp://pppoe-IPTV@ip:port?fcc=...&fcc_iface=pppoe-IPTV`，归属元数据已落库但播放链路仍依赖 URL 前缀。
+
+## 任务清单
+- [x] 1. [web_api] 抓取/补全地址不再写入 `iface@` 与 `fcc_iface=`（保留 `?fcc=`）
+- [x] 2. [core_logic/web_api] 源结构保留 `line_id`/`interface_id` 元数据（含运行时解析与编辑保留）
+- [x] 3. [web_api/core_network] 播放目录按 `line_bindings` 解析组播/FCC 网卡；`/play` 与裸 `/rtp` 使用元数据网卡并兼容旧前缀
+- [x] 4. [web_api] 启动时幂等清理存量源地址并回填元数据
+- [x] 5. [test] 新增单测并通过 WSL 全量测试
+- [ ] 6. [docs] 更新文档、提交推送
+
+## Review
+- 2026-12-31 22:20：步骤1-5完成，`cargo check --workspace --all-targets --locked` 通过，全量测试通过（omni_web_api 302 passed）。

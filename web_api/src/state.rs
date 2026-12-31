@@ -283,6 +283,9 @@ impl AppState {
                 tracing::warn!("legacy line binding migration failed: {}", e);
             }
         }
+        if let Err(e) = crate::handlers::migrate_legacy_source_url_egress(&db).await {
+            tracing::warn!("legacy source URL egress cleanup failed: {}", e);
+        }
         // Wire [failover] / [epg] / [timeshift] from the loaded settings instead
         // of each subsystem's Default. The EPG/logos values come from the
         // runtime overlay first: a saved `epg_cfg` row overrides [epg]/[epg.logo]
@@ -779,6 +782,8 @@ fn parse_sources_from_json(json: &str) -> Vec<ChannelSource> {
                     .and_then(|x| x.as_str())
                     .unwrap_or_default()
                     .to_string(),
+                line_id: v.get("line_id").and_then(|x| x.as_i64()).unwrap_or(0),
+                interface_id: v.get("interface_id").and_then(|x| x.as_i64()).unwrap_or(0),
                 catchup,
                 catchup_source,
                 catchup_days,

@@ -79,6 +79,8 @@ impl SourceType {
 }
 
 /// Channel source (primary or backup)
+fn is_zero_i64(v: &i64) -> bool { *v == 0 }
+
 #[derive(Debug, Clone, Serialize)]
 pub struct ChannelSource {
     pub id: u32,
@@ -112,6 +114,15 @@ pub struct ChannelSource {
     /// to `region`.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub service_region: String,
+    /// Line binding id this source belongs to (0 = unbound). Playback resolves
+    /// the per-line multicast/FCC egress NIC from `line_bindings` via this id
+    /// instead of embedding it in the source URL.
+    #[serde(default, skip_serializing_if = "is_zero_i64")]
+    pub line_id: i64,
+    /// IPTV interface that captured/owns this source (0 = none). Used as a
+    /// fallback to find the line when `line_id` is absent.
+    #[serde(default, skip_serializing_if = "is_zero_i64")]
+    pub interface_id: i64,
     /// Catch-up (回看) capability of **this source**, from the playlist's
     /// `catchup=` attribute (`default` / `append` / `shift`). It lives on the
     /// source, not on the channel, because only unicast (HTTP/RTSP) sources can
@@ -161,6 +172,8 @@ impl ChannelSource {
             owner: String::new(),
             region: String::new(),
             service_region: String::new(),
+            line_id: 0,
+            interface_id: 0,
             catchup: None,
             catchup_source: None,
             catchup_days: None,

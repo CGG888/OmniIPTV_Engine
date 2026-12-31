@@ -2700,3 +2700,36 @@ mod source_meta_tests {
         assert_eq!(meta.extra.get("width").map(String::as_str), Some("1920"));
     }
 }
+
+#[cfg(test)]
+mod legacy_egress_url_tests {
+    use super::super::strip_legacy_egress_from_url;
+
+    #[test]
+    fn strips_iface_prefix_and_fcc_iface_but_keeps_fcc_server() {
+        assert_eq!(
+            strip_legacy_egress_from_url(
+                "rtp://pppoe-IPTV@239.77.0.86:5146?fcc=183.59.168.166:8027&fcc_iface=pppoe-IPTV"
+            )
+            .as_deref(),
+            Some("rtp://239.77.0.86:5146?fcc=183.59.168.166:8027")
+        );
+        assert_eq!(
+            strip_legacy_egress_from_url("rtp://eth1@239.1.1.1:5146").as_deref(),
+            Some("rtp://239.1.1.1:5146")
+        );
+        assert_eq!(
+            strip_legacy_egress_from_url("rtp://239.1.1.1:5146?fcc_iface=eth2").as_deref(),
+            Some("rtp://239.1.1.1:5146")
+        );
+        // Clean URLs and non-multicast URLs are left alone.
+        assert_eq!(
+            strip_legacy_egress_from_url("rtp://239.1.1.1:5146?fcc=1.2.3.4:8027"),
+            None
+        );
+        assert_eq!(
+            strip_legacy_egress_from_url("rtsp://user@10.0.0.1/live"),
+            None
+        );
+    }
+}

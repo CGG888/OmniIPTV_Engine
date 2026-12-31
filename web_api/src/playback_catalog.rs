@@ -95,9 +95,11 @@ pub struct PlaybackSource {
     pub fixed_query: String,
     /// Multicast FCC server parsed from `fixed_query` (`fcc=`).
     pub fcc: Option<String>,
-    /// Explicit multicast egress NIC parsed from `rtp://iface@…`.
+    /// Multicast egress NIC: resolved from source metadata (`line_id` /
+    /// `interface_id` → `line_bindings`) or a legacy `rtp://iface@…` prefix.
     pub iface: Option<String>,
-    /// Explicit FCC egress NIC parsed from `fcc_iface=…`.
+    /// FCC egress NIC: resolved from source metadata / `line_bindings`, or a
+    /// legacy `fcc_iface=…` query.
     pub fcc_iface: Option<String>,
     /// Replay base parsed from the operator catch-up template, when absolute
     /// or parameter-only with extra fixed params.
@@ -266,8 +268,23 @@ impl PlaybackCatalog {
                         }
                     }
                 }
+                let mut by_addr: HashMap<(Ipv4Addr, u16), (Option<String>, Option<String>)> =
+                    HashMap::new();
+                for src in snapshot.sources.values() {
+                    if src.kind != SourceKind::Multicast {
+                        continue;
+                    }
+                    let Ok(ip) = src.host.parse::<Ipv4Addr>() else { continue };
+                    let entry = by_addr.entry((ip, src.port)).or_insert((None, None));
+                    if entry.0.is_none() {
+                        entry.0 = src.iface.clone();
+                    }
+                    if entry.1.is_none() {
+                        entry.1 = src.fcc_iface.clone();
+                    }
+                }
                 self.lookup
-                    .update(enabled, true, snapshot.version, defaults, pinned);
+                    .update(enabled, true, snapshot.version, defaults, pinned, by_addr);
                 *self.snapshot.write().unwrap_or_else(|e| e.into_inner()) = Arc::new(snapshot);
                 *self.last_error.write().unwrap_or_else(|e| e.into_inner()) = None;
             }
@@ -701,6 +718,25 @@ async fn build_snapshot(
         .map(|(id, n, e, o, tz)| (id, SeekProfile::from_parts(&n, &e, &o, &tz)))
         .collect();
 
+    // Per-line egress NICs and interface → line mapping. Playback resolves
+    // multicast/FCC NICs from these instead of URL prefixes; legacy URLs that
+    // still carry `iface@` / `fcc_iface=` keep working (explicit wins).
+    let line_rows: Vec<(i64, String, String)> = sqlx::query_as(
+        "SELECT id, COALESCE(multicast_interface,''), COALESCE(fcc_interface,'') FROM line_bindings",
+    )
+    .fetch_all(db)
+    .await
+    .unwrap_or_default();
+    let iface_line_rows: Vec<(i64, i64)> =
+        sqlx::query_as("SELECT id, COALESCE(line_id,0) FROM iptv_interfaces")
+            .fetch_all(db)
+            .await
+            .unwrap_or_default();
+    let egress = EgressMaps {
+        line_nics: line_rows.into_iter().map(|(id, m, f)| (id, (m, f))).collect(),
+        iface_lines: iface_line_rows.into_iter().collect(),
+    };
+
     let now = now_ms();
     // A source URL that points back at this engine's own HTTP multicast gateway
     // (`http://<this host>:<server port>/rtp/<group>:<port>?fcc=...`) must be
@@ -824,6 +860,7 @@ async fn build_snapshot(
                 quality_rank,
                 role_rank,
                 interface_profile,
+                &egress,
             );
             retarget_self_gateway_multicast(&mut record, &src.url, &local_ips, self_port);
             unwrap_self_gateway_http(&mut record, src, &local_ips, self_port);
@@ -877,6 +914,33 @@ fn owner_interface_id(owner: &str) -> Option<i64> {
     (id > 0).then_some(id)
 }
 
+/// Per-line egress lookup used at playback time: source metadata
+/// (`line_id` / `interface_id`) → `line_bindings` multicast/FCC NICs.
+#[derive(Debug, Default, Clone)]
+struct EgressMaps {
+    line_nics: HashMap<i64, (String, String)>,
+    iface_lines: HashMap<i64, i64>,
+}
+
+impl EgressMaps {
+    fn resolve(&self, src: &ChannelSource) -> (Option<String>, Option<String>) {
+        let mut line_id = src.line_id;
+        if line_id <= 0 && src.interface_id > 0 {
+            line_id = self.iface_lines.get(&src.interface_id).copied().unwrap_or(0);
+        }
+        if line_id <= 0 {
+            return (None, None);
+        }
+        match self.line_nics.get(&line_id) {
+            Some((mcast, fcc)) => (
+                (!mcast.trim().is_empty()).then(|| mcast.trim().to_string()),
+                (!fcc.trim().is_empty()).then(|| fcc.trim().to_string()),
+            ),
+            None => (None, None),
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn build_source_record(
     channel_id: u32,
@@ -888,6 +952,7 @@ fn build_source_record(
     quality_rank: u8,
     role_rank: u8,
     interface_profile: SeekProfile,
+    egress: &EgressMaps,
 ) -> PlaybackSource {
     let url = src.url.trim().to_string();
     let lower = url.to_ascii_lowercase();
@@ -983,8 +1048,8 @@ fn build_source_record(
         path,
         fixed_query,
         fcc,
-        iface: parsed_iface,
-        fcc_iface: parsed_fcc_iface,
+        iface: parsed_iface.or_else(|| egress.resolve(src).0),
+        fcc_iface: parsed_fcc_iface.or_else(|| egress.resolve(src).1),
         replay,
         owner: src.owner.clone(),
         interface_profile,
@@ -1498,6 +1563,68 @@ mod tests {
     }
 
     #[test]
+    fn line_binding_resolves_multicast_and_fcc_egress_from_metadata() {
+        let mut s = src(1, "rtp://239.77.0.86:5146?fcc=183.59.168.166:8027", None);
+        s.line_id = 7;
+        let egress = EgressMaps {
+            line_nics: HashMap::from([(7, ("pppoe-IPTV".to_string(), "pppoe-FCC".to_string()))]),
+            iface_lines: HashMap::new(),
+        };
+        let rec = build_source_record(
+            9,
+            "CCTV1",
+            "sabc".into(),
+            0,
+            &s,
+            None,
+            2,
+            0,
+            SeekProfile::default(),
+            &egress,
+        );
+        assert_eq!(rec.iface.as_deref(), Some("pppoe-IPTV"));
+        assert_eq!(rec.fcc_iface.as_deref(), Some("pppoe-FCC"));
+        // Interface id resolves to its line when line_id is absent.
+        let mut via_iface = src(1, "rtp://239.77.0.86:5146", None);
+        via_iface.interface_id = 42;
+        let egress2 = EgressMaps {
+            line_nics: HashMap::from([(7, ("pppoe-IPTV".to_string(), String::new()))]),
+            iface_lines: HashMap::from([(42, 7)]),
+        };
+        let rec3 = build_source_record(
+            9,
+            "CCTV1",
+            "sabc".into(),
+            0,
+            &via_iface,
+            None,
+            2,
+            0,
+            SeekProfile::default(),
+            &egress2,
+        );
+        assert_eq!(rec3.iface.as_deref(), Some("pppoe-IPTV"));
+        assert_eq!(rec3.fcc_iface, None);
+        // Legacy URL prefix still wins over metadata.
+        let mut legacy = src(1, "rtp://eth9@239.77.0.86:5146?fcc=1.2.3.4:8027&fcc_iface=eth9", None);
+        legacy.line_id = 7;
+        let rec2 = build_source_record(
+            9,
+            "CCTV1",
+            "sabc".into(),
+            0,
+            &legacy,
+            None,
+            2,
+            0,
+            SeekProfile::default(),
+            &egress,
+        );
+        assert_eq!(rec2.iface.as_deref(), Some("eth9"));
+        assert_eq!(rec2.fcc_iface.as_deref(), Some("eth9"));
+    }
+
+    #[test]
     fn build_source_record_maps_kinds_and_fcc() {
         let mut s = src(
             1,
@@ -1515,6 +1642,7 @@ mod tests {
             2,
             0,
             SeekProfile::default(),
+            &EgressMaps::default(),
         );
         assert_eq!(rec.kind, SourceKind::Multicast);
         assert_eq!(rec.host, "239.77.0.86");
@@ -1533,6 +1661,7 @@ mod tests {
             0,
             2,
             SeekProfile::default(),
+            &EgressMaps::default(),
         );
         assert_eq!(rec.kind, SourceKind::Http);
         assert_eq!(rec.path, "/live.m3u8");
@@ -1560,6 +1689,7 @@ mod tests {
             0,
             0,
             SeekProfile::default(),
+            &EgressMaps::default(),
         );
         assert_eq!(rec.kind, SourceKind::Http);
         retarget_self_gateway_multicast(&mut rec, &s.url, &ips, 8090);
@@ -1579,6 +1709,7 @@ mod tests {
             0,
             0,
             SeekProfile::default(),
+            &EgressMaps::default(),
         );
         retarget_self_gateway_multicast(&mut other_port, &s.url, &ips, 8091);
         assert_eq!(other_port.kind, SourceKind::Http);
@@ -1598,6 +1729,7 @@ mod tests {
             0,
             0,
             SeekProfile::default(),
+            &EgressMaps::default(),
         );
         retarget_self_gateway_multicast(&mut foreign_rec, &foreign.url, &ips, 8090);
         assert_eq!(foreign_rec.kind, SourceKind::Http);
@@ -1618,6 +1750,7 @@ mod tests {
             0,
             0,
             SeekProfile::default(),
+            &EgressMaps::default(),
         );
         retarget_self_gateway_multicast(&mut hls_rec, &hls.url, &ips, 8090);
         assert_eq!(hls_rec.kind, SourceKind::Http);
@@ -1644,6 +1777,7 @@ mod tests {
             0,
             0,
             SeekProfile::default(),
+            &EgressMaps::default(),
         );
         assert_eq!(rec.kind, SourceKind::Http);
         assert_eq!(rec.host, "12.12.12.254");

@@ -441,14 +441,33 @@ fn handle_client(
                 return Ok(());
             }
 
+            // Raw `/rtp/<ip>:<port>` requests carry no source key, so when the
+            // URL has no legacy `iface@` prefix look the egress NICs up from the
+            // catalog's metadata-derived address map (per-line bindings).
+            let (explicit_iface, bare_addr) = split_iface_prefix(addr_path);
+            let (meta_iface, meta_fcc) = if explicit_iface.is_some() {
+                (None, None)
+            } else {
+                bare_addr
+                    .split_once(':')
+                    .and_then(|(ip, port)| {
+                        let ip: std::net::Ipv4Addr = ip.trim().parse().ok()?;
+                        let port: u16 = port
+                            .split(|c: char| !c.is_ascii_digit())
+                            .next()
+                            .and_then(|p| p.parse().ok())?;
+                        Some(playback.resolve_egress(ip, port))
+                    })
+                    .unwrap_or((None, None))
+            };
             return handle_rtp_subscribe(
                 client,
                 &head,
                 addr_path,
                 query,
                 &seek_params,
-                miface,
-                fcc_iface,
+                miface.or(meta_iface),
+                fcc_iface.or(meta_fcc),
                 stream_guard,
                 registry,
                 policy,
