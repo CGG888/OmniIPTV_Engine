@@ -824,6 +824,10 @@ impl Draft {
                 | super::portal_profiles::AUTH_KIND_JSON_INVENTORY
                 | super::portal_profiles::AUTH_KIND_ZTE_IPTVEPG_DES
                 | super::portal_profiles::AUTH_KIND_ZTE_SH_SMG
+                | super::portal_profiles::AUTH_KIND_HWCTC_3DES
+                | super::portal_profiles::AUTH_KIND_NOAUTH_JSON
+                | super::portal_profiles::AUTH_KIND_PORTAL_LOGIN
+                | super::portal_profiles::AUTH_KIND_EPG_ONLY
         ) {
             return Err(format!("不支持的鉴权类型：{}", effective_auth_kind));
         }
@@ -883,6 +887,36 @@ impl Draft {
                 }
                 if self.stb_ip.trim().parse::<std::net::Ipv4Addr>().is_err() {
                     return Err("上海专网 IP 必填且须为合法 IPv4".into());
+                }
+            }
+            if effective_auth_kind == super::portal_profiles::AUTH_KIND_HWCTC_3DES {
+                if self.account.trim().is_empty() {
+                    return Err("HWCTC IPTV 账号必填".into());
+                }
+                if self.stb_mac.trim().is_empty() || !is_valid_stb_mac(&self.stb_mac) {
+                    return Err("HWCTC STB MAC 必填且格式无效".into());
+                }
+                if self.stb_sn.trim().is_empty() {
+                    return Err("HWCTC STBID（机顶盒序列号）必填".into());
+                }
+                let key_source = self
+                    .profile_config
+                    .get("key_source")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("password");
+                if key_source == "password" && self.password.is_empty() {
+                    return Err("HWCTC 密钥来自 IPTV 密码，密码必填".into());
+                }
+                if key_source == "fixed" {
+                    let fixed = self
+                        .profile_config
+                        .get("fixed_key")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("")
+                        .trim();
+                    if fixed.is_empty() {
+                        return Err("HWCTC 档案 key_source=fixed 但未配置 fixed_key".into());
+                    }
                 }
             }
             if !self.eds_url.trim().is_empty()
@@ -3332,6 +3366,33 @@ fn shanghai_input(d: &Draft) -> super::shanghai_portal::ShanghaiInput {
     }
 }
 
+fn hwctc_input(d: &Draft) -> super::hwctc_portal::HwctcInput {
+    super::hwctc_portal::HwctcInput {
+        account: d.account.trim().to_string(),
+        password: d.password.clone(),
+        stb_mac: d.stb_mac.trim().to_string(),
+        stb_id: d.stb_sn.trim().to_string(),
+        stb_ip: d.stb_ip.trim().to_string(),
+        stb_authenticator: d.stb_authenticator.trim().to_string(),
+        stb_type: d.stb_type.trim().to_string(),
+        bind_interface: d.bind_interface.trim().to_string(),
+        dns_server: d.dns_server.trim().to_string(),
+        headers: d.headers.clone(),
+        timeout_secs: d.timeout_secs.clamp(1, 300) as u64,
+        config: super::hwctc_portal::HwctcConfig::from_value(&d.profile_config),
+    }
+}
+
+fn noauth_input(d: &Draft) -> super::noauth_portal::NoauthInput {
+    super::noauth_portal::NoauthInput {
+        bind_interface: d.bind_interface.trim().to_string(),
+        dns_server: d.dns_server.trim().to_string(),
+        headers: d.headers.clone(),
+        timeout_secs: d.timeout_secs.clamp(1, 300) as u64,
+        config: super::noauth_portal::NoauthConfig::from_value(&d.profile_config),
+    }
+}
+
 /// Fetch + parse + generate: no database writes, no channel mutation.
 async fn capture(state: &Arc<AppState>, draft: &Draft) -> Result<CaptureResult, String> {
     draft.validate()?;
@@ -3390,6 +3451,30 @@ async fn capture(state: &Arc<AppState>, draft: &Draft) -> Result<CaptureResult, 
         let mut session = super::shanghai_portal::ShanghaiSession::open(&input).await?;
         let channels = session.fetch_channels(&input).await?;
         (channels, String::new(), "utf-8".to_string(), session.epg_base.clone(), None)
+    } else if draft.auth_mode == "eds"
+        && draft.auth_kind == super::portal_profiles::AUTH_KIND_HWCTC_3DES
+    {
+        let input = hwctc_input(draft);
+        let mut session = super::hwctc_portal::HwctcSession::open(&input).await?;
+        let channels = session.fetch_channels(&input).await?;
+        (channels, String::new(), "utf-8".to_string(), session.base_url.clone(), None)
+    } else if draft.auth_mode == "eds"
+        && draft.auth_kind == super::portal_profiles::AUTH_KIND_NOAUTH_JSON
+    {
+        let input = noauth_input(draft);
+        let result = super::noauth_portal::fetch_channels(&input).await?;
+        (result.rows, String::new(), "utf-8".to_string(), result.final_url.clone(), None)
+    } else if draft.auth_mode == "eds"
+        && matches!(
+            draft.auth_kind.as_str(),
+            super::portal_profiles::AUTH_KIND_PORTAL_LOGIN
+                | super::portal_profiles::AUTH_KIND_EPG_ONLY
+        )
+    {
+        return Err(format!(
+            "认证类型 `{}` 已建模（档案与城市默认启用），但抓取适配器待接入；EPG-only 档案请使用第三方 XMLTV/DIYP provider",
+            draft.auth_kind
+        ));
     } else {
         let (body, codec, final_url) = if draft.auth_mode == "eds" {
             // Operator mode: replay the EDS/OAuth handshake, then treat the
@@ -4442,6 +4527,92 @@ pub async fn auth_test(
             },
             Err(e) => ApiResponse::<Value>::error_with_status(StatusCode::BAD_REQUEST, e).into_response(),
         };
+    }
+    if draft.auth_kind == super::portal_profiles::AUTH_KIND_HWCTC_3DES {
+        if let Err(e) = draft.validate() {
+            return ApiResponse::<Value>::error_with_status(StatusCode::BAD_REQUEST, e)
+                .into_response();
+        }
+        let started = std::time::Instant::now();
+        let input = hwctc_input(&draft);
+        return match super::hwctc_portal::HwctcSession::open(&input).await {
+            Ok(mut session) => match session.fetch_channels(&input).await {
+                Ok(channels) => {
+                    let sample: Vec<Value> = channels
+                        .iter()
+                        .take(10)
+                        .map(|a| {
+                            json!({
+                                "name": a.get("ChannelName"),
+                                "channel_id": a.get("ChannelID"),
+                                "urls": a.get("ChannelURL").map(|u| u.split('|').count()).unwrap_or(0)
+                            })
+                        })
+                        .collect();
+                    ApiResponse::success(json!({
+                        "ok": true,
+                        "elapsed_ms": started.elapsed().as_millis() as u64,
+                        "base_url": session.base_url,
+                        "final_url": session.base_url,
+                        "codec": "utf-8",
+                        "bytes": 0,
+                        "channels": channels.len(),
+                        "sample": sample,
+                        "notes": session.notes,
+                    }))
+                    .into_response()
+                }
+                Err(e) => ApiResponse::<Value>::error_with_status(StatusCode::BAD_REQUEST, e).into_response(),
+            },
+            Err(e) => ApiResponse::<Value>::error_with_status(StatusCode::BAD_REQUEST, e).into_response(),
+        };
+    }
+    if draft.auth_kind == super::portal_profiles::AUTH_KIND_NOAUTH_JSON {
+        let started = std::time::Instant::now();
+        let input = noauth_input(&draft);
+        return match super::noauth_portal::fetch_channels(&input).await {
+            Ok(result) => {
+                let sample: Vec<Value> = result
+                    .rows
+                    .iter()
+                    .take(10)
+                    .map(|a| {
+                        json!({
+                            "name": a.get("ChannelName"),
+                            "channel_id": a.get("ChannelID"),
+                            "urls": a.get("ChannelURL").map(|u| u.split('|').count()).unwrap_or(0)
+                        })
+                    })
+                    .collect();
+                ApiResponse::success(json!({
+                    "ok": true,
+                    "elapsed_ms": started.elapsed().as_millis() as u64,
+                    "base_url": result.final_url,
+                    "final_url": result.final_url,
+                    "codec": "utf-8",
+                    "bytes": result.bytes,
+                    "channels": result.rows.len(),
+                    "sample": sample,
+                    "notes": result.notes,
+                }))
+                .into_response()
+            }
+            Err(e) => ApiResponse::<Value>::error_with_status(StatusCode::BAD_REQUEST, e).into_response(),
+        };
+    }
+    if matches!(
+        draft.auth_kind.as_str(),
+        super::portal_profiles::AUTH_KIND_PORTAL_LOGIN
+            | super::portal_profiles::AUTH_KIND_EPG_ONLY
+    ) {
+        return ApiResponse::<Value>::error_with_status(
+            StatusCode::BAD_REQUEST,
+            format!(
+                "认证类型 `{}` 已建模（档案与城市默认启用），但适配器待接入",
+                draft.auth_kind
+            ),
+        )
+        .into_response();
     }
     if draft.account.trim().is_empty()
         || draft.password.is_empty()

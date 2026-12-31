@@ -35,11 +35,19 @@ pub const AUTH_KIND_EDS_OAUTH_DES3: &str = "eds_oauth_des3";
 pub const AUTH_KIND_JSON_INVENTORY: &str = "json_inventory_v1";
 pub const AUTH_KIND_ZTE_IPTVEPG_DES: &str = "zte_iptvepg_des";
 pub const AUTH_KIND_ZTE_SH_SMG: &str = "zte_sh_smg";
-pub const AUTH_KINDS: [&str; 4] = [
+pub const AUTH_KIND_HWCTC_3DES: &str = "hwctc_3des";
+pub const AUTH_KIND_NOAUTH_JSON: &str = "noauth_json";
+pub const AUTH_KIND_PORTAL_LOGIN: &str = "portal_login";
+pub const AUTH_KIND_EPG_ONLY: &str = "epg_only";
+pub const AUTH_KINDS: [&str; 8] = [
     AUTH_KIND_EDS_OAUTH_DES3,
     AUTH_KIND_JSON_INVENTORY,
     AUTH_KIND_ZTE_IPTVEPG_DES,
     AUTH_KIND_ZTE_SH_SMG,
+    AUTH_KIND_HWCTC_3DES,
+    AUTH_KIND_NOAUTH_JSON,
+    AUTH_KIND_PORTAL_LOGIN,
+    AUTH_KIND_EPG_ONLY,
 ];
 pub const OPERATORS: [&str; 5] = ["telecom", "unicast", "mobile", "cable", "other"];
 
@@ -751,7 +759,95 @@ pub async fn seed_builtins(db: &SqlitePool) -> Result<(), String> {
         "playbill_max_day": 14,
         "playbill_max_span": 15
     });
-    let builtins: [(&str, &str, &str, &str, &str, &str, &Value, &str); 5] = [
+    let gdcm_config = json!({
+        "channels_url": "http://183.235.16.92:8082/epg/api/custom/getAllChannel2.json",
+        "fallback_urls": [
+            "http://183.235.16.92:8082/epg/api/custom/getAllChannel.json",
+            "http://183.235.11.39:8082/epg/api/custom/getAllChannel2.json",
+            "http://183.235.11.39:8082/epg/api/custom/getAllChannel.json"
+        ],
+        "channels_key": "channels",
+        "name_field": "title",
+        "id_field": "code",
+        "logo_field": "icon",
+        "url_fields": ["params.zteurl", "params.hwurl"],
+        "epg_url_template": "http://183.235.16.92:8082/epg/api/channel/{code}"
+    });
+    let bj_config = json!({
+        "base_url": "",
+        "login_url": "",
+        "channels_url": "",
+        "note": "北京联通 channelAcquire：portal_login 适配器待接入"
+    });
+    let sd_config = json!({
+        "eds_url": "http://27.223.126.136:8082/EDS/jsp/AuthenticationURL",
+        "auth_login_path": "/EPG/jsp/authLoginHWCU.jsp",
+        "valid_auth_path": "/EPG/jsp/ValidAuthenticationHWCU.jsp",
+        "channel_list_path": "/EPG/jsp/getchannellistHWCU.jsp",
+        "key_source": "fixed",
+        "key_mode": "des8",
+        "fixed_key": "",
+        "stb_type": "B862AV3.2-U"
+    });
+    let sdepg_config = json!({
+        "epg_xmltv_url": "",
+        "note": "山东多源 EPG 聚合（移动/广电/联通/海南移动）；可先作为外部 XMLTV provider 接入"
+    });
+    let he_config = json!({
+        "eds_url": "",
+        "key_source": "fixed",
+        "key_mode": "3des24",
+        "fixed_key": "000000",
+        "stb_type": "EC6108V9"
+    });
+    let hb_config = json!({
+        "base_url": "http://121.60.255.6:8080",
+        "login_url": "",
+        "channels_url": "",
+        "session_ttl_seconds": 3600,
+        "note": "湖北电信 Portal 登录（6 步鉴权）：portal_login 适配器待接入"
+    });
+    let js_config = json!({
+        "base_url": "",
+        "login_url": "",
+        "channels_url": "",
+        "dynamic_portal": true,
+        "note": "江苏电信动态 Portal/Session：portal_login 适配器待接入"
+    });
+    let jsm_config = json!({
+        "channels_url": "",
+        "channels_key": "channels",
+        "name_field": "title",
+        "id_field": "code",
+        "url_fields": ["url", "params.url"]
+    });
+    let cq_config = json!({
+        "eds_url": "",
+        "key_source": "fixed",
+        "key_mode": "3des24",
+        "fixed_key": "",
+        "stb_type": "EC6108V9U"
+    });
+    let gz_config = json!({
+        "base_url": "",
+        "login_url": "",
+        "channels_url": "",
+        "frameset_variant": true,
+        "note": "贵州电信 frameset 门户：portal_login 适配器待接入"
+    });
+    let jx_config = json!({
+        "eds_url": "",
+        "key_source": "password",
+        "key_mode": "3des24",
+        "stb_type": "EC6108V9"
+    });
+    let jl_config = json!({
+        "eds_url": "",
+        "key_source": "password",
+        "key_mode": "3des24",
+        "stb_type": "EC6108V9"
+    });
+    let builtins: &[(&str, &str, &str, &str, &str, &str, &Value, &str)] = &[
         (
             "gd",
             "广东电信（中兴 EDS/OAuth）",
@@ -802,8 +898,128 @@ pub async fn seed_builtins(db: &SqlitePool) -> Result<(), String> {
             &sh_config,
             "待上海电信专网实测验证后开放城市；平台常量/页面脚本可能随版本变化。",
         ),
+        (
+            "gdcm",
+            "广东移动（免认证 JSON）",
+            "mobile",
+            "移动/JSON",
+            AUTH_KIND_NOAUTH_JSON,
+            "GD",
+            &gdcm_config,
+            "广东移动 21 地市默认启用（免认证 JSON）；EPG 走 /epg/api/channel/<code>。",
+        ),
+        (
+            "bj-unicom",
+            "北京联通（Portal 登录）",
+            "unicast",
+            "联通",
+            AUTH_KIND_PORTAL_LOGIN,
+            "BJ",
+            &bj_config,
+            "北京 1 市默认启用；portal_login 适配器待接入。",
+        ),
+        (
+            "sd-unicom",
+            "山东联通（华为 HWCTC/HWCU）",
+            "unicast",
+            "华为",
+            AUTH_KIND_HWCTC_3DES,
+            "SD",
+            &sd_config,
+            "山东 16 市默认启用；HWCTC 适配器已实现，按地市填 EDS 地址与 key。",
+        ),
+        (
+            "sd-epg",
+            "山东多源 EPG（EPG-only）",
+            "cable",
+            "聚合",
+            AUTH_KIND_EPG_ONLY,
+            "SD",
+            &sdepg_config,
+            "山东 EPG-only 聚合默认启用；频道抓取不适用。",
+        ),
+        (
+            "he-telecom",
+            "河北电信（华为 HWCTC）",
+            "telecom",
+            "华为",
+            AUTH_KIND_HWCTC_3DES,
+            "HE",
+            &he_config,
+            "河北 11 市默认启用；HWCTC 3DES（固定 key 000000/999999）。",
+        ),
+        (
+            "hb-telecom",
+            "湖北电信（Portal 登录）",
+            "telecom",
+            "Portal",
+            AUTH_KIND_PORTAL_LOGIN,
+            "HB",
+            &hb_config,
+            "湖北 13 市州默认启用；portal_login 适配器待接入。",
+        ),
+        (
+            "js-telecom",
+            "江苏电信（动态 Portal）",
+            "telecom",
+            "动态 Portal",
+            AUTH_KIND_PORTAL_LOGIN,
+            "JS",
+            &js_config,
+            "江苏 13 市默认启用；portal_login 适配器待接入。",
+        ),
+        (
+            "js-mobile",
+            "江苏移动（免认证 JSON）",
+            "mobile",
+            "移动/JSON",
+            AUTH_KIND_NOAUTH_JSON,
+            "JS",
+            &jsm_config,
+            "江苏 13 市默认启用；需补 channels_url。",
+        ),
+        (
+            "cq-telecom",
+            "重庆电信（华为 HWCTC）",
+            "telecom",
+            "华为",
+            AUTH_KIND_HWCTC_3DES,
+            "CQ",
+            &cq_config,
+            "重庆 1 市默认启用；HWCTC 3DES。",
+        ),
+        (
+            "gz-telecom",
+            "贵州电信（Portal/frameset）",
+            "telecom",
+            "Portal",
+            AUTH_KIND_PORTAL_LOGIN,
+            "GZ",
+            &gz_config,
+            "贵州 9 市州默认启用；portal_login 适配器待接入。",
+        ),
+        (
+            "jx-telecom",
+            "江西电信（华为 HWCTC）",
+            "telecom",
+            "华为",
+            AUTH_KIND_HWCTC_3DES,
+            "JX",
+            &jx_config,
+            "江西 11 市默认启用；HWCTC 3DES（key=ITV 密码）。",
+        ),
+        (
+            "jl-telecom",
+            "吉林电信（华为 HWCTC）",
+            "telecom",
+            "华为",
+            AUTH_KIND_HWCTC_3DES,
+            "JL",
+            &jl_config,
+            "吉林 9 市州默认启用；接口待补。",
+        ),
     ];
-    for (id, name, operator, platform, auth_kind, province, config, notes) in builtins {
+    for &(id, name, operator, platform, auth_kind, province, config, notes) in builtins {
         sqlx::query(
             "INSERT INTO portal_profiles
              (id, name, operator, platform, auth_kind, province_code, config, enabled, builtin, customized, notes, revision, updated_at_ms)
@@ -956,6 +1172,24 @@ pub async fn seed_builtins(db: &SqlitePool) -> Result<(), String> {
     .map_err(|e| e.to_string())?;
     seed_region(db, "SH", "上海", "310100", "SH", "上海", "telecom", "sh", true, now)
         .await?;
+    // Upgraded profiles: every catalog city of the province defaults to open
+    // (`supported = 1`) so the operator data loads visible/selected by default.
+    for (province, operator, profile) in [
+        ("GD", "mobile", "gdcm"),
+        ("BJ", "unicast", "bj-unicom"),
+        ("SD", "unicast", "sd-unicom"),
+        ("SD", "cable", "sd-epg"),
+        ("HE", "telecom", "he-telecom"),
+        ("HB", "telecom", "hb-telecom"),
+        ("JS", "telecom", "js-telecom"),
+        ("JS", "mobile", "js-mobile"),
+        ("CQ", "telecom", "cq-telecom"),
+        ("GZ", "telecom", "gz-telecom"),
+        ("JX", "telecom", "jx-telecom"),
+        ("JL", "telecom", "jl-telecom"),
+    ] {
+        seed_province_regions(db, province, operator, profile, true, now).await?;
+    }
     crate::region_catalog::seed(db).await?;
     // The three-line home setup also needs rows for the other operators. They
     // start unsupported until a real line is tested and its profile is added;
@@ -974,7 +1208,7 @@ pub async fn seed_builtins(db: &SqlitePool) -> Result<(), String> {
                    province_name=excluded.province_name, city_alias=excluded.city_alias,
                    city_name=excluded.city_name, profile_id=excluded.profile_id,
                    supported=excluded.supported, notes=excluded.notes, updated_at_ms=excluded.updated_at_ms
-                 WHERE portal_regions.customized = 0",
+                 WHERE portal_regions.customized = 0 AND portal_regions.supported = 0",
             )
             .bind(province)
             .bind(pname)
@@ -1033,6 +1267,39 @@ async fn seed_region(
     .execute(db)
     .await
     .map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+/// Seed every catalog city of one province for `(operator, profile_id)`.
+async fn seed_province_regions(
+    db: &SqlitePool,
+    province_code: &str,
+    operator: &str,
+    profile_id: &str,
+    supported: bool,
+    now: i64,
+) -> Result<(), String> {
+    let Some((_, province_name, cities)) = crate::region_catalog::PROVINCES
+        .iter()
+        .find(|entry| entry.0 == province_code)
+    else {
+        return Ok(());
+    };
+    for &(city_code, city_name) in cities.iter() {
+        seed_region(
+            db,
+            province_code,
+            province_name,
+            city_code,
+            "",
+            city_name,
+            operator,
+            profile_id,
+            supported,
+            now,
+        )
+        .await?;
+    }
     Ok(())
 }
 
@@ -2014,28 +2281,27 @@ fn validate_profile_config(auth_kind: &str, config: &Value) -> Result<(), String
         return Err("config 必须是 JSON 对象".into());
     };
     let check_url = |key: &str, required: bool| -> Result<(), String> {
-        match obj.get(key).and_then(|v| v.as_str()) {
+        match obj.get(key).and_then(|v| v.as_str()).map(str::trim) {
+            Some("") | None if required => Err(format!("config.{key} 必填")),
+            Some("") | None => Ok(()),
             Some(v) => {
-                let v = v.trim();
                 if !(v.starts_with("http://") || v.starts_with("https://")) {
                     return Err(format!("config.{key} 必须以 http:// 或 https:// 开头"));
                 }
                 Ok(())
             }
-            None if required => Err(format!("config.{key} 必填")),
-            None => Ok(()),
         }
     };
     let check_path = |key: &str, required: bool| -> Result<(), String> {
-        match obj.get(key).and_then(|v| v.as_str()) {
+        match obj.get(key).and_then(|v| v.as_str()).map(str::trim) {
+            Some("") | None if required => Err(format!("config.{key} 必填")),
+            Some("") | None => Ok(()),
             Some(v) => {
-                if !v.trim().starts_with('/') {
+                if !v.starts_with('/') {
                     return Err(format!("config.{key} 必须以 / 开头"));
                 }
                 Ok(())
             }
-            None if required => Err(format!("config.{key} 必填")),
-            None => Ok(()),
         }
     };
     match auth_kind {
@@ -2124,6 +2390,56 @@ fn validate_profile_config(auth_kind: &str, config: &Value) -> Result<(), String
                     }
                 }
             }
+        }
+        AUTH_KIND_HWCTC_3DES => {
+            check_url("eds_url", false)?;
+            check_url("base_url", false)?;
+            for key in ["auth_login_path", "valid_auth_path", "channel_list_path"] {
+                check_path(key, false)?;
+            }
+            if let Some(v) = obj.get("key_source").and_then(|v| v.as_str()) {
+                if !matches!(v.trim(), "password" | "fixed" | "manual") {
+                    return Err("config.key_source 必须是 password | fixed | manual".into());
+                }
+            }
+            if let Some(v) = obj.get("key_mode").and_then(|v| v.as_str()) {
+                if !matches!(v.trim(), "3des24" | "des8") {
+                    return Err("config.key_mode 必须是 3des24 | des8".into());
+                }
+            }
+        }
+        AUTH_KIND_NOAUTH_JSON => {
+            check_url("channels_url", false)?;
+            if let Some(arr) = obj.get("fallback_urls").and_then(|v| v.as_array()) {
+                for item in arr {
+                    let Some(u) = item.as_str() else {
+                        return Err("config.fallback_urls 必须是字符串数组".into());
+                    };
+                    let u = u.trim();
+                    if !(u.starts_with("http://") || u.starts_with("https://")) {
+                        return Err("config.fallback_urls 元素必须以 http:// 或 https:// 开头".into());
+                    }
+                }
+            }
+            if let Some(arr) = obj.get("url_fields").and_then(|v| v.as_array()) {
+                if arr.iter().any(|x| !x.is_string()) {
+                    return Err("config.url_fields 必须是字符串数组".into());
+                }
+            }
+            if let Some(tpl) = obj.get("epg_url_template").and_then(|v| v.as_str()) {
+                let tpl = tpl.trim();
+                if !tpl.is_empty() && !(tpl.starts_with("http://") || tpl.starts_with("https://")) {
+                    return Err("config.epg_url_template 必须以 http:// 或 https:// 开头".into());
+                }
+            }
+        }
+        AUTH_KIND_PORTAL_LOGIN => {
+            check_url("base_url", false)?;
+            check_url("login_url", false)?;
+            check_url("channels_url", false)?;
+        }
+        AUTH_KIND_EPG_ONLY => {
+            check_url("epg_xmltv_url", false)?;
         }
         _ => return Err(format!("不支持的鉴权类型 `{auth_kind}`")),
     }
@@ -2702,11 +3018,50 @@ mod tests {
         assert_eq!(hk.city_name, "海口");
         assert_eq!(hk.profile.id, "hi");
 
-        // Other operators remain unsupported outside their tested rows.
-        let err = resolve_portal(&db, "gd", "GD", "SZ", "mobile", "").await.unwrap_err();
+        // Operators without a seeded profile remain unsupported.
+        let err = resolve_portal(&db, "gd", "GD", "SZ", "cable", "").await.unwrap_err();
         assert!(err.contains("暂不支持"), "{err}");
         assert!(err.contains("issues/4"), "{err}");
         assert!(err.contains("自行测试"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn upgraded_profiles_and_cities_default_open() {
+        let db = pool().await;
+        // Every upgraded profile is enabled and resolves by its province/operator.
+        for (profile, province, city, operator, expect_profile) in [
+            ("gdcm", "GD", "SZ", "mobile", "gdcm"),
+            ("bj-unicom", "BJ", "110100", "unicast", "bj-unicom"),
+            ("sd-unicom", "SD", "370100", "unicast", "sd-unicom"),
+            ("sd-epg", "SD", "370100", "cable", "sd-epg"),
+            ("he-telecom", "HE", "130700", "telecom", "he-telecom"),
+            ("hb-telecom", "HB", "420100", "telecom", "hb-telecom"),
+            ("js-telecom", "JS", "320100", "telecom", "js-telecom"),
+            ("js-mobile", "JS", "320100", "mobile", "js-mobile"),
+            ("cq-telecom", "CQ", "500100", "telecom", "cq-telecom"),
+            ("gz-telecom", "GZ", "520100", "telecom", "gz-telecom"),
+            ("jx-telecom", "JX", "360100", "telecom", "jx-telecom"),
+            ("jl-telecom", "JL", "220100", "telecom", "jl-telecom"),
+        ] {
+            let p = get_profile(&db, profile).await.unwrap().unwrap();
+            assert!(p.enabled, "{profile} must be enabled by default");
+            let r = resolve_portal(&db, profile, province, city, operator, "")
+                .await
+                .unwrap_or_else(|e| panic!("{profile} {province}/{city} {operator}: {e}"));
+            assert_eq!(r.profile.id, expect_profile);
+            assert!(r.profile.enabled);
+        }
+        // Every city of a seeded upgraded province is open (supported = 1).
+        let closed: Vec<(String, String, String)> = sqlx::query_as(
+            "SELECT province_code, city_code, operator FROM portal_regions
+              WHERE supported = 0 AND profile_id IN
+                ('gdcm','bj-unicom','sd-unicom','sd-epg','he-telecom','hb-telecom',
+                 'js-telecom','js-mobile','cq-telecom','gz-telecom','jx-telecom','jl-telecom')",
+        )
+        .fetch_all(&db)
+        .await
+        .unwrap();
+        assert!(closed.is_empty(), "upgraded cities must default open: {closed:?}");
     }
 
     #[tokio::test]

@@ -6824,3 +6824,72 @@ Issue #4 / #5 与 README、地区支持说明缺少海南/上海适配器与 5 �
 
 ## Review
 - 2026-12-31 22:40：完成并通过测试。
+
+
+# 适用仓库运营商数据匹配（2027-01-01）
+
+## 背景
+按《Omni认证匹配兼容方案.md》与统计 v2 的 29 个适用仓库，逐仓执行运营商数据匹配（地区/运营商/类型/档案/auth_kind/验证级/缺失项/下一步）；仅只读匹配与记录，不改代码、不写库、不动线上服务。
+
+## 任务清单
+- [x] 1. [准备]：口径冻结（T1/T2/T3/T0、三级验证 matched/adapted/verified）与 Omni 健康基线（GET /api/health=200）
+- [x] 2. [匹配]：oyz6/gd-iptv-panel（广东·电信·T1）→ gd/eds_oauth_des3/verified
+- [x] 3. [匹配]：pcg562240/pcg-iptv（广东电信/上海电信 T1 + 广东移动 T3）→ 部分匹配
+- [x] 4. [匹配]：CoxxA/macos-iptv-pppoe-bridge（广东·电信·T1）→ gd/eds_oauth_des3/verified
+- [x] 5. [匹配]：yujincheng08/rust-iptv-proxy（广东·未细分·T1）→ gd/eds_oauth_des3/verified
+- [x] 6. [匹配]：melody0709/cmcc_iptv_auto_py（广东·移动·T3）→ 未适配(需 noauth_json)
+- [x] 7. [匹配]：FishBossTca/CMCC-IPTV（广东·移动·T3）→ 未适配(需 noauth_json)
+- [x] 8. [匹配]：denymz/sh-tel-iptv-spider（上海·电信·T1）→ sh/zte_sh_smg/adapted
+- [x] 9. [匹配]：zongki/sh-telecom-iptv-openwrt（上海·电信·T1）→ sh/zte_sh_smg/adapted
+- [x] 10. [匹配]：zongki/sh-telecom-iptv（上海·电信·T1）→ sh/zte_sh_smg/adapted
+- [x] 11. [匹配]：terryz89/iptv-gateway（北京·联通·T1）→ 未适配
+- [x] 12. [匹配]：plsy1/shandong-unicom-iptv（山东·联通·T1）→ 未适配
+- [x] 13. [匹配]：sggc/SDU-IPTV-Mock（山东·联通·T1）→ 未适配
+- [x] 14. [匹配]：plsy1/epg（山东·联通·T2）→ 未适配(EPG-only)
+- [x] 15. [匹配]：jiang7177/sciptv-channels（四川·电信·T1）→ sc/matched-only
+- [x] 16. [匹配]：mytv-android/IPTV-channels（成都·电信·T1）→ sc/matched-only
+- [x] 17. [匹配]：supzhang/get_iptv_channels（成都·电信·T1）→ sc/matched-only
+- [x] 18. [匹配]：xinjiawei/iptv（河北/四川·电信·T1）→ 未适配
+- [x] 19. [匹配]：cc201008/spider-tv（未标注·电信+移动·T1/T3）→ 未适配
+- [x] 20. [匹配]：czmayue2008/IPTV-channels-hebei-allinone（河北·电信·T1）→ 未适配
+- [x] 21. [匹配]：liuyi888-beep/hubei-telecom-iptv-gateway-opensource（湖北·电信·T1）→ 未适配
+- [x] 22. [匹配]：dahounet/hubeitelecom-iptv-collector-m3u-tool（湖北·电信·T1）→ 未适配
+- [x] 23. [匹配]：Primovist/CTJSIPTV-Release（江苏·电信·T1）→ 未适配
+- [x] 24. [匹配]：gy520187/cqiptv（重庆·电信·T1）→ 未适配
+- [x] 25. [匹配]：JazzyZhao/GuiZhouTelecom_iptv（贵州·电信·T1）→ 未适配
+- [x] 26. [匹配]：kunxiang1/ctc-iptv（江西·电信·T1）→ 未适配
+- [x] 27. [匹配]：VergilGao/Telecom-IPTV-Mock（长春·电信·T1）→ 未适配
+- [x] 28. [匹配]：stackia/hainan-telecom-iptv-updater（海南·电信·T1）→ hi/zte_iptvepg_des/verified
+- [x] 29. [匹配]：sggc/SD-EPG（山东多源·T2）→ 未适配(可临时外部 XMLTV)
+- [x] 30. [匹配]：justinguo7777/jsydiptv（江苏·移动·T3）→ 未适配
+- [x] 31. [汇总]：匹配结果汇总、统计与 Omni 稳定性复核（只读）
+
+## Review
+- 2027-01-01 00:24：29 仓匹配全部完成（S01–S31 已勾选）：verified 4 / adapted 3 / matched-only 3 / 部分 1 / 未适配 18；只读执行，Omni 健康 200，git 代码未变。结果 `.tmp/iptv-research/运营商数据匹配结果.md`，日志 `.tmp/iptv-research/匹配任务执行日志.md`。
+
+
+# 运营商数据升级（2027-01-01）
+
+## 背景
+按《Omni认证匹配兼容方案.md》对适用仓库中**除 广东/湖南/海南/四川 电信** 外的地区·运营商组做运营商数据升级（档案/auth_kind/地区/接口/凭据/EPG 定义）；四省电信既有数据冻结不动；仅产出升级数据包，不写运行库、不改代码、不动线上服务。
+
+## 任务清单
+- [x] 1. [准备]：冻结清单（广东/湖南/海南/四川 电信数据不动）+ Omni 健康基线
+- [x] 2. [升级]：G01 上海·中国电信（denymz、zongki×2、pcg 上海子能力）
+- [x] 3. [升级]：G02 广东·中国移动（melody0709、FishBossTca、pcg 广东移动子能力）
+- [x] 4. [升级]：G03 北京·中国联通（terryz89）
+- [x] 5. [升级]：G04 山东·中国联通（plsy1/shandong、SDU-IPTV-Mock、plsy1/epg）
+- [x] 6. [升级]：G05 山东·中国移动/广电（SD-EPG）
+- [x] 7. [升级]：G06 河北·中国电信（xinjiawei、czmayue2008）
+- [x] 8. [升级]：G07 湖北·中国电信（liuyi888、dahounet）
+- [x] 9. [升级]：G08 江苏·中国电信（Primovist）
+- [x] 10. [升级]：G09 江苏·中国移动（jsydiptv）
+- [x] 11. [升级]：G10 重庆·中国电信（cqiptv）
+- [x] 12. [升级]：G11 贵州·中国电信（GuiZhouTelecom_iptv）
+- [x] 13. [升级]：G12 江西·中国电信（ctc-iptv）
+- [x] 14. [升级]：G13 吉林·中国电信（Telecom-IPTV-Mock）
+- [x] 15. [升级]：G14 未标注·电信+移动（spider-tv）
+- [x] 16. [汇总]：升级包校验、冻结校验、统计与 Omni 稳定性复核
+
+## Review
+- 2027-01-01 00:33：14 组运营商数据升级全部完成（U01–U16 已勾选）：上海电信 1、广东移动 1、北京联通 1、山东联通 1、山东移动/广电 1、河北电信 1、湖北电信 1、江苏电信 1、江苏移动 1、重庆电信 1、贵州电信 1、江西电信 1、吉林电信 1、未标注 1；覆盖 22 个适用仓库；四省电信（gd/hn/hi/sc）冻结零改动；只产出升级包（md+json），未写库/未改代码；Omni health 200。

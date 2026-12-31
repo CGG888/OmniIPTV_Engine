@@ -343,6 +343,18 @@ async fn fetch_inner(
     if portal.auth_kind == super::portal_profiles::AUTH_KIND_ZTE_SH_SMG {
         return fetch_shanghai(state, p, &portal).await;
     }
+    if matches!(
+        portal.auth_kind.as_str(),
+        super::portal_profiles::AUTH_KIND_HWCTC_3DES
+            | super::portal_profiles::AUTH_KIND_NOAUTH_JSON
+            | super::portal_profiles::AUTH_KIND_PORTAL_LOGIN
+            | super::portal_profiles::AUTH_KIND_EPG_ONLY
+    ) {
+        return Err(format!(
+            "认证类型 `{}` 的运营商 EPG 适配待接入，请改用第三方 XMLTV/DIYP provider",
+            portal.auth_kind
+        ));
+    }
     let interface_name = portal.name.as_str();
     let session = super::auth::open_operator_session(&portal.auth).await?;
 

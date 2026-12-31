@@ -594,6 +594,11 @@ pub(crate) fn md5_digest(data: &[u8]) -> [u8; 16] {
     des_impl::md5(data)
 }
 
+/// DES-3-EDE/ECB/PKCS#7 encrypt with a 24-byte key (HWCTC/HWCU Authenticator).
+pub(crate) fn des3_ecb_pkcs7_encrypt(key: &[u8; 24], data: &[u8]) -> Vec<u8> {
+    des_impl::des3_ecb_pkcs7_encrypt(key, data)
+}
+
 mod des_impl {
     const MD5_S: [u32; 64] = [
         7, 12, 17, 22, 7, 12, 17, 22, 7, 12, 17, 22, 7, 12, 17, 22, 5, 9, 14, 20, 5, 9, 14, 20, 5,

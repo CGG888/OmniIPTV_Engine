@@ -28,6 +28,10 @@
     var p = portalProfile(id);
     return p ? p.auth_kind : (id === "hn" ? "json_inventory_v1" : "eds_oauth_des3");
   }
+  // No-account auth kinds: JSON inventory portals (Hunan Changde / mobile no-auth JSON).
+  function authKindNeedsCreds(kind) {
+    return kind !== "json_inventory_v1" && kind !== "noauth_json";
+  }
   function portalSelection() {
     var sel = el("iptvPortalRegion");
     var raw = sel ? sel.value : "";
@@ -346,7 +350,7 @@
     var selPortal = portalSelection();
     var profile = portalProfile(selPortal.profile_id);
     var authKindNow = portalAuthKind(selPortal.profile_id);
-    var needsCreds = !supplement && authKindNow !== "json_inventory_v1";
+    var needsCreds = !supplement && authKindNeedsCreds(authKindNow);
     var regionLabel = profile ? profile.name : (selPortal.profile_id === "hn" ? "湖南电信（全省）" : (selPortal.profile_id === "sc" ? "四川电信（全省）" : "广东电信（全省）"));
     if (supplement) el("iptvReplace").checked = true;
     Array.prototype.forEach.call(document.querySelectorAll("[data-iptv-official-only]"), function (n) {
@@ -740,7 +744,7 @@
   function authTest() {
     var body = readForm();
     var authKindNow = portalAuthKind(body.portal_region);
-    var needsCreds = authKindNow !== "json_inventory_v1";
+    var needsCreds = authKindNeedsCreds(authKindNow);
     if (body.auth_mode !== "eds") {
       result(false, "运营商来源才需要测试鉴权；地方补全源直接填写 M3U 地址即可");
       return;
@@ -752,9 +756,12 @@
         return;
       }
     }
-    result(true, needsCreds
-      ? "鉴权测试中…（EDS 跳转 → OAuth authorize → EncryToken → getchannellistHWCTC）"
-      : "官方接口测试中…（频道清单 → EPG 试抓 → 官方台标）");
+    var testHint = !needsCreds
+      ? "官方接口测试中…（频道清单 → EPG 试抓 → 官方台标）"
+      : (authKindNow === "hwctc_3des"
+        ? "鉴权测试中…（HWCTC authLogin → EncryptToken → Authenticator → 频道清单）"
+        : "鉴权测试中…（EDS 跳转 → OAuth authorize → EncryToken → getchannellistHWCTC）");
+    result(true, testHint);
     fetch(API + "/auth-test", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
@@ -796,7 +803,7 @@
       // The Hunan Changde profile needs no account handshake; Guangdong keeps
       // the existing EDS/OAuth credential requirements unchanged.
       var kind = portalAuthKind(body.portal_region);
-      if (kind !== "json_inventory_v1") {
+      if (authKindNeedsCreds(kind)) {
         if (!body.account && !(editingId && protectedFields.indexOf("account") >= 0)) { result(false, "运营商鉴权需要填写 IPTV 账号"); return; }
         if (!body.stb_mac && !(editingId && protectedFields.indexOf("stb_mac") >= 0)) { result(false, "运营商鉴权需要填写机顶盒 MAC"); return; }
       }
@@ -811,6 +818,8 @@
       } else if (kind === "zte_sh_smg") {
         if (!body.stb_sn && !(editingId && protectedFields.indexOf("stb_sn") >= 0)) { result(false, "上海电信需要填写机顶盒 SN"); return; }
         if (!body.stb_ip) { result(false, "上海电信需要填写机顶盒专网 IP"); return; }
+      } else if (kind === "hwctc_3des") {
+        if (!body.stb_sn && !(editingId && protectedFields.indexOf("stb_sn") >= 0)) { result(false, "HWCTC 需要填写机顶盒 STBID（SN）"); return; }
       }
     } else if (!body.url) {
       result(false, body.role === "supplement" ? "请填写地方补全 M3U 地址" : "请填写运营商提供的 IPTV 认证信息");
