@@ -81,6 +81,12 @@ __pycache__/
 # ===== Local cross-compile leftovers =====
 .link-stubs/
 dist/
+.tmp/
 
 # ===== Agent workspace memory (local only) =====
 .workbuddy-ai/
+.workbuddy/
+
+# ===== Local issue scratch files (never commit) =====
+issue4.json
+issue4.md
