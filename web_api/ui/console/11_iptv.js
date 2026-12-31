@@ -630,12 +630,27 @@
     if (mac) mac.placeholder = "示例 " + randomMacExample();
   }
 
+  function showFormPanel() {
+    var panel = el("iptvFormPanel");
+    if (panel) panel.style.display = "";
+    if (panel) panel.scrollIntoView({ block: "start" });
+  }
+  function hideFormPanel() {
+    var panel = el("iptvFormPanel");
+    if (panel) panel.style.display = "none";
+    editingId = 0;
+  }
   function resetForm() {
     fillForm({});
     // New sources start disabled; operators enable them explicitly after saving.
     el("iptvEnabled").checked = false;
     refreshPlaceholders();
-    if (el("iptvList")) el("iptvList").scrollIntoView({ block: "nearest" });
+  }
+  function openNewForm() {
+    editingId = 0;
+    resetForm();
+    if (el("iptvResult")) { el("iptvResult").className = "result"; el("iptvResult").textContent = ""; }
+    showFormPanel();
   }
 
   function renderList() {
@@ -975,9 +990,7 @@
       .then(function (r) { return r.json(); })
       .then(function (j) {
         if (!j || j.success !== true) throw new Error((j && j.error) || "保存失败");
-        result(true, editing ? "已保存来源 #" + editing + "（点“抓取并导入”执行）"
-          : "已保存新来源（点“抓取并导入”执行）");
-        editingId = (j.data && j.data.id) || editingId;
+        hideFormPanel();
         load();
       })
       .catch(function (e) { result(false, "保存失败：" + e.message); });
@@ -1033,7 +1046,7 @@
       .then(function (j) {
         if (!j || j.success !== true) throw new Error((j && j.error) || "删除失败");
         result(true, "已删除来源 #" + id);
-        if (editingId === id) resetForm();
+        if (editingId === id) hideFormPanel();
         load();
       })
       .catch(function (e) { result(false, "删除失败：" + e.message); });
@@ -1044,7 +1057,7 @@
     items.forEach(function (x) { if (x.id === id) it = x; });
     if (!it) return;
     fillForm(it);
-    if (el("iptvFormPanel")) el("iptvFormPanel").scrollIntoView({ block: "start" });
+    showFormPanel();
     result(true, "已载入来源 #" + id + "：点“保存来源”写回修改，或点“预览抓取”按当前表单预览。");
   }
 
@@ -1063,7 +1076,8 @@
     if (!el("iptvSave")) return; // pane absent (older asset bundle)
     el("iptvSave").addEventListener("click", save);
     el("iptvPreview").addEventListener("click", function () { previewDraft(null); });
-    el("iptvCancelEdit").addEventListener("click", resetForm);
+    el("iptvCancelEdit").addEventListener("click", hideFormPanel);
+    if (el("iptvNew")) el("iptvNew").addEventListener("click", openNewForm);
     el("iptvReload").addEventListener("click", load);
     el("iptvList").addEventListener("click", onListClick);
     if (el("iptvAuthTest")) el("iptvAuthTest").addEventListener("click", authTest);

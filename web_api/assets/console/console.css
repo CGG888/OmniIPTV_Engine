@@ -1112,6 +1112,7 @@ tr.src-fail td { background: var(--danger-bg); }
   color: var(--ink-3);
 }
 .iptv-hero button { flex: 0 0 auto; }
+.iptv-hero-actions { display: flex; align-items: center; gap: 8px; flex: 0 0 auto; flex-wrap: wrap; justify-content: flex-end; }
 
 .iptv-section-head {
   display: flex;

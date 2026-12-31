@@ -880,17 +880,20 @@
             <h2 class="iptv-title">运营商鉴权</h2>
             <p class="iptv-lede">使用运营商 IPTV 账号、密码与机顶盒 MAC 接入，无需查找门户地址；地方台与备用线路可用 M3U 补全。</p>
           </div>
-          <button id="iptvReload" type="button" title="重新读取来源列表与抓取状态">刷新列表</button>
+          <div class="iptv-hero-actions">
+            <button id="iptvReload" type="button" title="重新读取来源列表与抓取状态">刷新列表</button>
+            <button class="primary" id="iptvNew" type="button" title="新增运营商来源（官方源或地方补全源）">＋ 新增运营商来源</button>
+          </div>
         </div>
         <div class="iptv-section-head">
           <h3 class="iptv-section-title">已配置来源 <span class="iptv-count" id="iptvCount"></span></h3>
           <span class="iptv-section-meta">抓取结果只写入频道库，不写入来源表</span>
         </div>
         <div id="iptvList" class="iptv-list"></div>
-        <div id="iptvEmpty" class="iptv-empty" style="display:none">还没有配置来源：请在下方新增运营商来源，或选择“地方补全源”填写 M3U 地址。</div>
+        <div id="iptvEmpty" class="iptv-empty" style="display:none">还没有配置来源：点击右上角「＋ 新增运营商来源」添加，或选择“地方补全源”填写 M3U 地址。</div>
       </section>
 
-      <section class="panel iptv-editor" id="iptvFormPanel">
+      <section class="panel iptv-editor" id="iptvFormPanel" style="display:none">
         <div class="iptv-editor-head">
           <div class="iptv-editor-heading">
             <h2 class="iptv-editor-title" id="iptvFormTitle">新增运营商来源</h2>
