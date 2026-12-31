@@ -5,7 +5,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta name="theme-color" content="#e0e5ec">
   <title>支持地区 — OmniIPTV Engine</title>
-  <meta name="description" content="OmniIPTV Engine 已开放匹配的地区与运营商：广东、湖南、四川、海南、上海电信的覆盖范围、当前验证状态、配置对应关系与限制说明。">
+  <meta name="description" content="OmniIPTV Engine 已内置 17 个门户档案、8 种认证类型，覆盖 14 个省级行政区 214 个已支持地区条目（电信 12 省、移动 2 省、联通 2 省、广电 1 省）的覆盖范围、验证状态与配置说明。">
   <meta property="og:type" content="article">
   <meta property="og:title" content="支持地区 — OmniIPTV Engine">
   <meta property="og:description" content="已支持地区、门户档案、认证类型与限制条件。">
@@ -59,9 +59,9 @@
         <h1>哪些地区，<span class="gradient-text">今天就能用。</span></h1>
         <p>这里汇总代码已内置的门户档案、已开放匹配的地区与当前验证状态。匹配开放不等于实机验证；未列出的地区不代表技术上不可配置，但未经本项目实机验证。</p>
         <div class="guide-meta">
-          <span><svg class="icon" aria-hidden="true"><use href="./assets/icons.svg#i-broadcast"></use></svg>5 个内置门户档案</span>
-          <span><svg class="icon" aria-hidden="true"><use href="./assets/icons.svg#i-shield"></use></svg>4 种认证类型</span>
-          <span><svg class="icon" aria-hidden="true"><use href="./assets/icons.svg#i-package"></use></svg>更新至 2026-12-31</span>
+          <span><svg class="icon" aria-hidden="true"><use href="./assets/icons.svg#i-broadcast"></use></svg>17 个内置门户档案</span>
+          <span><svg class="icon" aria-hidden="true"><use href="./assets/icons.svg#i-shield"></use></svg>8 种认证类型</span>
+          <span><svg class="icon" aria-hidden="true"><use href="./assets/icons.svg#i-package"></use></svg>更新至 2027-01-01</span>
         </div>
       </div>
     </section>
@@ -88,23 +88,35 @@
       <article class="guide-main">
         <section class="guide-section" id="overview">
           <h2>支持状态总览</h2>
-          <p>截至 2026-12-31，代码内置 5 个门户档案（<code>gd</code> / <code>hn</code> / <code>sc</code> / <code>hi</code> / <code>sh</code>）与 4 种认证类型（<code>eds_oauth_des3</code> / <code>json_inventory_v1</code> / <code>zte_iptvepg_des</code> / <code>zte_sh_smg</code>）。下列地区匹配均已开放（<code>supported=1</code>），但验证程度不同：</p>
+          <p>截至 2027-01-01，代码内置 <strong>17 个门户档案</strong>与 <strong>8 种认证类型</strong>（<code>eds_oauth_des3</code> / <code>json_inventory_v1</code> / <code>zte_iptvepg_des</code> / <code>zte_sh_smg</code> / <code>hwctc_3des</code> / <code>noauth_json</code> / <code>portal_login</code> / <code>epg_only</code>），覆盖 <strong>14 个省级行政区、218 条地区条目</strong>，其中 <strong>214 条 <code>supported=1</code></strong>（电信 12 省 147 城、移动 2 省 34 城、联通 2 省 17 城、广电 1 省 16 城）；4 条为占位 <code>supported=0</code>（广东东莞 / 广州联通、湖南常德移动 / 联通，可在控制台「运营商数据」编辑对应条目打开「已支持」开关）。新增档案与地区条目默认启用，但“已开放匹配 / 适配器已实现”不等于实机验证：</p>
           <div class="table-wrap">
             <table class="capability-table">
-              <thead><tr><th scope="col">地区</th><th scope="col">运营商</th><th scope="col">平台 / 制式</th><th scope="col">匹配范围</th><th scope="col">当前状态</th></tr></thead>
+              <thead><tr><th scope="col">地区</th><th scope="col">运营商</th><th scope="col">档案 / 认证类型</th><th scope="col">匹配范围</th><th scope="col">当前状态</th></tr></thead>
               <tbody>
-                <tr><td>广东</td><td>中国电信</td><td>中兴 EDS/OAuth；广州为华为 HWCTC</td><td><code>gd</code> 全省 21 地市</td><td><span class="state state--ok">已实机验证</span> 东莞（中兴）全链路验证；广州（华为 HWCTC）已登记并抓取成功，部分为间接验证；其他 19 地市已开放匹配，待逐一自测</td></tr>
-                <tr><td>湖南</td><td>中国电信</td><td>中兴 / 芒果 JSON 专网门户（免账号）</td><td><code>hn</code> 全省 14 市州</td><td><span class="state state--ok">已实机验证</span> 常德全链路验证（210 频道、EPG、台标）；其他 13 市州已开放匹配，需补当地 <code>areaCode</code> 与线路自测</td></tr>
-                <tr><td>四川</td><td>中国电信</td><td>华为 HWCTC/EDS</td><td><code>sc</code> 全省 21 市州</td><td><span class="state state--partial">已开放匹配</span> 沿用现有 <code>eds_oauth_des3</code> 配置；HWCTC 专用认证与 <code>getTvodData.jsp</code> EPG 适配待接入，尚无实机验证</td></tr>
-                <tr><td>海南</td><td>中国电信</td><td>中兴 <code>iptvepg</code>；DES-ECB Authenticator</td><td><code>hi</code> 全省 19 个市县</td><td><span class="state state--ok">已专网实测</span> 贡献者 @stackia 在海南电信专网实测（PR #6）：172 频道、修复 GBK 后入库 170、170 个频道带回看、自动识别 FCC；全省 19 市县统一引用 <code>hi</code> 档案</td></tr>
-                <tr><td>上海</td><td>中国电信</td><td>SMG / 4K 两段认证（AES + RSA）</td><td><code>sh</code> 上海 1 市（<code>310100</code>）</td><td><span class="state state--partial">已开放匹配</span> 适配器与档案已实现；RSA 私钥需在档案配置填入，待上海电信专网实机验证</td></tr>
-                <tr><td>其他省份 / 运营商</td><td>电信 / 联通 / 移动 / 广电</td><td>平台差异大</td><td>无内置档案</td><td><span class="state state--muted">未内置适配</span> 可在接口中填写当地 <code>eds_url</code>、<code>dns_server</code>、<code>service_region</code> 自测，并按 Issue #4 模板反馈</td></tr>
+                <tr><td>广东</td><td>中国电信</td><td><code>gd</code> · <code>eds_oauth_des3</code>（中兴 EDS/OAuth；广州为华为 HWCTC）</td><td>21 地市</td><td><span class="state state--ok">已实机验证</span> 东莞（中兴）全链路验证；广州（华为 HWCTC）已登记并抓取成功，部分为间接验证；其他 19 地市已开放匹配，待逐一自测</td></tr>
+                <tr><td>湖南</td><td>中国电信</td><td><code>hn</code> · <code>json_inventory_v1</code>（中兴 / 芒果 JSON 专网门户，免账号）</td><td>14 市州</td><td><span class="state state--ok">已实机验证</span> 常德全链路验证（210 频道、EPG、台标、FCC、回看）；其他 13 市州已开放匹配，需补当地 <code>areaCode</code> 与线路自测</td></tr>
+                <tr><td>四川</td><td>中国电信</td><td><code>sc</code> · <code>eds_oauth_des3</code>（占位，华为 HWCTC/EDS）</td><td>21 地市州</td><td><span class="state state--partial">已开放匹配</span> 沿用现有 <code>eds_oauth_des3</code> 配置；四川 HWCTC 专用档案与 <code>getTvodData.jsp</code> EPG 适配待接入，尚无实机验证</td></tr>
+                <tr><td>海南</td><td>中国电信</td><td><code>hi</code> · <code>zte_iptvepg_des</code>（中兴 iptvepg；DES-ECB Authenticator）</td><td>19 个市县</td><td><span class="state state--ok">已专网实测</span> 贡献者 @stackia 在海南电信专网实测（PR #6）：172 频道、修复 GBK 后入库 170、170 个频道带回看、自动识别 FCC；全省 19 市县统一引用 <code>hi</code> 档案</td></tr>
+                <tr><td>上海</td><td>中国电信</td><td><code>sh</code> · <code>zte_sh_smg</code>（SMG / 4K 两段认证）</td><td>1 市（<code>310100</code>）</td><td><span class="state state--partial">已开放匹配</span> 适配器与档案已实现；RSA 私钥需在档案配置填入，待上海电信专网实机验证</td></tr>
+                <tr><td>广东</td><td>中国移动</td><td><code>gdcm</code> · <code>noauth_json</code>（免认证 JSON）</td><td>21 地市</td><td><span class="state state--partial">已开放匹配</span> 适配器已实现并默认启用；EPG 走 <code>/epg/api/channel/&lt;code&gt;</code> 第三方 XMLTV / DIYP，待当地实机验证</td></tr>
+                <tr><td>北京</td><td>中国联通</td><td><code>bj-unicom</code> · <code>portal_login</code></td><td>1 市</td><td><span class="state state--partial">已开放匹配</span> 配置驱动登录 → <code>channelAcquire</code> JSON → 播放地址 / 节目单；登录路径与字段需按当地抓包校准，待实机验证</td></tr>
+                <tr><td>山东</td><td>中国联通</td><td><code>sd-unicom</code> · <code>hwctc_3des</code></td><td>16 市</td><td><span class="state state--partial">已开放匹配</span> HWCTC/HWCU 路径已实现；<code>key_source=fixed</code> / <code>key_mode=des8</code> 需填 <code>fixed_key</code>，待实机验证</td></tr>
+                <tr><td>山东</td><td>中国广电</td><td><code>sd-epg</code> · <code>epg_only</code></td><td>16 市</td><td><span class="state state--partial">已开放匹配</span> EPG-only 聚合：频道抓取不适用，配置 <code>epg_xmltv_url</code> 后由 EPG 算子入库，待实机验证</td></tr>
+                <tr><td>河北</td><td>中国电信</td><td><code>he-telecom</code> · <code>hwctc_3des</code></td><td>11 市</td><td><span class="state state--partial">已开放匹配</span> 固定 key <code>000000</code> / <code>999999</code>，适配器已实现，待实机验证</td></tr>
+                <tr><td>湖北</td><td>中国电信</td><td><code>hb-telecom</code> · <code>portal_login</code></td><td>17 市州</td><td><span class="state state--partial">已开放匹配</span> <code>platform_base=121.60.255.6:8080</code>，登录 → 频道 JSON；路径 / 字段需按抓包校准，待实机验证</td></tr>
+                <tr><td>江苏</td><td>中国电信</td><td><code>js-telecom</code> · <code>portal_login</code></td><td>13 市</td><td><span class="state state--partial">已开放匹配</span> 动态 Portal / Session：登录 → 频道 JSON；路径 / 字段需按抓包校准，待实机验证</td></tr>
+                <tr><td>江苏</td><td>中国移动</td><td><code>js-mobile</code> · <code>noauth_json</code></td><td>13 市</td><td><span class="state state--partial">已开放匹配</span> 免认证 JSON；需补 <code>channels_url</code>，待实机验证</td></tr>
+                <tr><td>重庆</td><td>中国电信</td><td><code>cq-telecom</code> · <code>hwctc_3des</code></td><td>1 市</td><td><span class="state state--partial">已开放匹配</span> STB <code>EC6108V9U</code>，适配器已实现，待实机验证</td></tr>
+                <tr><td>贵州</td><td>中国电信</td><td><code>gz-telecom</code> · <code>portal_login</code></td><td>9 市州</td><td><span class="state state--partial">已开放匹配</span> frameset 门户：抓包参数直取 <code>frameset_builder.jsp</code> 并解析 <code>jsSetConfig</code> / <code>CTCSetConfig</code>；路径 / 字段需校准，待实机验证</td></tr>
+                <tr><td>江西</td><td>中国电信</td><td><code>jx-telecom</code> · <code>hwctc_3des</code></td><td>11 市</td><td><span class="state state--partial">已开放匹配</span> <code>key_source=password</code>（ITV 密码补 0 到 24 字节），适配器已实现，待实机验证</td></tr>
+                <tr><td>吉林</td><td>中国电信</td><td><code>jl-telecom</code> · <code>hwctc_3des</code></td><td>9 市州</td><td><span class="state state--partial">已开放匹配</span> STB <code>EC6108V9</code>，接口 / 参数待按地市补充，待实机验证</td></tr>
+                <tr><td>其他省份 / 运营商</td><td>电信 / 联通 / 移动 / 广电</td><td>无内置档案（占位条目 <code>supported=0</code>）</td><td>广东东莞 / 广州联通、湖南常德移动 / 联通等</td><td><span class="state state--muted">未内置适配</span> 可在控制台「运营商数据」编辑对应地区条目打开「已支持」并配置档案后自测，并按 Issue #4 模板反馈</td></tr>
               </tbody>
             </table>
           </div>
           <div class="callout callout--amber">
             <svg class="icon" aria-hidden="true"><use href="./assets/icons.svg#i-shield"></use></svg>
-            <div><b>“已开放匹配”不等于“保证可用”。</b><p>实际能力受账号权益、机顶盒制式、IPTV 专网 / VLAN 与运营商策略影响；组播播放需在 IPTV 专网内完成 IGMP 加入。完整逐项限制见下方及仓库 <code>tasks/docs/地区支持说明.md</code>。</p></div>
+            <div><b>“已开放匹配 / 适配器已实现”不等于“保证可用”。</b><p>实际能力受账号权益、机顶盒制式、IPTV 专网 / VLAN 与运营商策略影响；新增档案的配置（登录路径 / 字段、<code>channels_url</code>、EDS / key、<code>epg_xmltv_url</code> 等）可能需按当地抓包校准。组播播放需在 IPTV 专网内完成 IGMP 加入。完整逐项限制见下方及仓库 <code>tasks/docs/地区支持说明.md</code>。</p></div>
           </div>
         </section>
 
@@ -112,13 +124,25 @@
           <h2>门户档案与认证类型</h2>
           <div class="table-wrap">
             <table class="capability-table">
-              <thead><tr><th scope="col">档案</th><th scope="col">地区</th><th scope="col">认证类型</th><th scope="col">说明</th></tr></thead>
+              <thead><tr><th scope="col">档案</th><th scope="col">地区 / 运营商</th><th scope="col">认证类型</th><th scope="col">说明</th></tr></thead>
               <tbody>
-                <tr><td><code>gd</code></td><td>广东</td><td><code>eds_oauth_des3</code></td><td>EDS 入口 → 302 EPG 节点 → OAuth（<code>authorize</code> 取 <code>EncryToken</code> → <code>token</code>）→ <code>getchannellistHWCTC.jsp</code>；广州华为 HWCTC 链路见 Issue #4 评论 #1</td></tr>
-                <tr><td><code>hn</code></td><td>湖南</td><td><code>json_inventory_v1</code></td><td>专网 JSON 门户（<code>http://10.255.9.200</code>，免账号）：<code>GetChannelsList</code> / <code>GetPlaybillsByChannelId</code> / <code>logoImg</code></td></tr>
-                <tr><td><code>sc</code></td><td>四川</td><td><code>eds_oauth_des3</code>（占位）</td><td>已开放全省匹配，默认回退成都；HWCTC 专用适配待接入</td></tr>
-                <tr><td><code>hi</code></td><td>海南</td><td><code>zte_iptvepg_des</code></td><td>DES-ECB Authenticator：<code>getencrypttoken.jsp → auth.jsp → funcportalauth.jsp</code> → <code>frameset_builder.jsp</code>（<code>jsSetConfig('Channel')</code>）→ <code>prevueList.jsp</code> EPG；<code>ChannelSDP</code> 的 RTSP 地址作为单播回看源</td></tr>
-                <tr><td><code>sh</code></td><td>上海</td><td><code>zte_sh_smg</code></td><td><code>4kLogAuth.do → ottauth</code>（AES-128-ECB / MD5）→ <code>funcportalauth.jsp</code>（Token 插 <code>37AE</code> + RSA PKCS1v15 签名）→ <code>channelArray</code> / <code>epg7getChannelByAjax.jsp</code></td></tr>
+                <tr><td><code>gd</code></td><td>广东 · 电信</td><td><code>eds_oauth_des3</code></td><td>EDS 入口 → 302 EPG 节点 → OAuth（<code>authorize</code> 取 <code>EncryToken</code> → <code>token</code>）→ <code>getchannellistHWCTC.jsp</code>；广州华为 HWCTC 链路见 Issue #4 评论 #1</td></tr>
+                <tr><td><code>hn</code></td><td>湖南 · 电信</td><td><code>json_inventory_v1</code></td><td>专网 JSON 门户（<code>http://10.255.9.200</code>，免账号）：<code>GetChannelsList</code> / <code>GetPlaybillsByChannelId</code> / <code>logoImg</code></td></tr>
+                <tr><td><code>sc</code></td><td>四川 · 电信</td><td><code>eds_oauth_des3</code>（占位）</td><td>已开放全省匹配，默认回退成都；四川 HWCTC 专用档案 / EPG 适配待接入</td></tr>
+                <tr><td><code>hi</code></td><td>海南 · 电信</td><td><code>zte_iptvepg_des</code></td><td>DES-ECB Authenticator：<code>getencrypttoken.jsp → auth.jsp → funcportalauth.jsp</code> → <code>frameset_builder.jsp</code>（<code>jsSetConfig('Channel')</code>）→ <code>prevueList.jsp</code> EPG；<code>ChannelSDP</code> 的 RTSP 地址作为单播回看源</td></tr>
+                <tr><td><code>sh</code></td><td>上海 · 电信</td><td><code>zte_sh_smg</code></td><td><code>4kLogAuth.do → ottauth</code>（AES-128-ECB / MD5）→ <code>funcportalauth.jsp</code>（Token 插 <code>37AE</code> + RSA PKCS1v15 签名）→ <code>channelArray</code> / <code>epg7getChannelByAjax.jsp</code></td></tr>
+                <tr><td><code>gdcm</code></td><td>广东 · 移动</td><td><code>noauth_json</code></td><td>免认证 JSON：<code>getAllChannel2.json</code> + 备用 <code>getAllChannel.json</code>；EPG <code>/epg/api/channel/&lt;code&gt;</code> 走第三方 XMLTV / DIYP</td></tr>
+                <tr><td><code>bj-unicom</code></td><td>北京 · 联通</td><td><code>portal_login</code></td><td>配置驱动登录：登录 → <code>channelAcquire</code> JSON 频道 → <code>getPlayURL4UIOS</code> / <code>schedules</code>；路径 / 字段需按抓包校准</td></tr>
+                <tr><td><code>sd-unicom</code></td><td>山东 · 联通</td><td><code>hwctc_3des</code></td><td>HWCU 路径：<code>authLoginHWCU.jsp → getchannellistHWCU.jsp</code>；<code>key_source=fixed</code>、<code>key_mode=des8</code> 需填 <code>fixed_key</code></td></tr>
+                <tr><td><code>sd-epg</code></td><td>山东 · 广电</td><td><code>epg_only</code></td><td>EPG-only 聚合：配置 <code>epg_xmltv_url</code> 后由 EPG 算子拉取入库；频道抓取不适用</td></tr>
+                <tr><td><code>he-telecom</code></td><td>河北 · 电信</td><td><code>hwctc_3des</code></td><td>固定 key <code>000000</code> / <code>999999</code>（<code>key_source=fixed</code>）</td></tr>
+                <tr><td><code>hb-telecom</code></td><td>湖北 · 电信</td><td><code>portal_login</code></td><td><code>platform_base=121.60.255.6:8080</code>；登录 → 频道 JSON；路径 / 字段需按抓包校准</td></tr>
+                <tr><td><code>js-telecom</code></td><td>江苏 · 电信</td><td><code>portal_login</code></td><td>动态 Portal / Session：<code>base_url</code> 认证后动态发现；登录 → 频道 JSON；路径 / 字段需按抓包校准</td></tr>
+                <tr><td><code>js-mobile</code></td><td>江苏 · 移动</td><td><code>noauth_json</code></td><td>免认证 JSON；需补 <code>channels_url</code></td></tr>
+                <tr><td><code>cq-telecom</code></td><td>重庆 · 电信</td><td><code>hwctc_3des</code></td><td>HWCTC 3DES；STB <code>EC6108V9U</code></td></tr>
+                <tr><td><code>gz-telecom</code></td><td>贵州 · 电信</td><td><code>portal_login</code></td><td>frameset 门户：抓包参数直取 <code>frameset_builder.jsp</code> 并解析 <code>jsSetConfig</code> / <code>CTCSetConfig</code></td></tr>
+                <tr><td><code>jx-telecom</code></td><td>江西 · 电信</td><td><code>hwctc_3des</code></td><td><code>key_source=password</code>（ITV 密码补 0 到 24 字节）；STB <code>EC6108V9</code></td></tr>
+                <tr><td><code>jl-telecom</code></td><td>吉林 · 电信</td><td><code>hwctc_3des</code></td><td>STB <code>EC6108V9</code>，接口 / 参数待按地市补充</td></tr>
               </tbody>
             </table>
           </div>
@@ -126,20 +150,24 @@
 
         <section class="guide-section" id="mapping">
           <h2>配置对应关系</h2>
-          <p>在控制台「设置 → 网络 → 运营商数据」可查看与编辑档案、地区与线路绑定；「IPTV 接口」中添加运营商官方源并选择服务地区 / 线路即可自动匹配档案。</p>
+          <p>在控制台「设置 → 网络 → 运营商数据」可查看与编辑档案、地区与线路绑定；「运营商鉴权」中添加来源时通过<strong>省份 / 城市 / 运营商三级联动</strong>自动匹配门户档案与地区支持状态，不支持的条目会弹窗引导到「运营商数据」编辑地区条目打开「已支持」开关。地方补全源必须绑定运营商线路（清单走外部公网拉取，播放按线路走专网网卡）。</p>
           <ul>
             <li><strong>广东电信（<code>gd</code>）</strong>：填账号、密码、机顶盒 MAC；默认 EDS <code>http://eds.iptv.gd.cn:8082/EDS/jsp/AuthenticationURL</code>。服务地区填 <code>DG</code> / <code>GZ</code> 等用于导出隔离。</li>
             <li><strong>湖南电信（<code>hn</code>）</strong>：专网免账号；<code>bind_interface</code> 指向 IPTV 专网口；内置 <code>areaCode</code> 仅常德 10 个区县码，其他市州需核实后补充。</li>
-            <li><strong>四川电信（<code>sc</code>）</strong>：全省匹配已开放，默认回退成都（<code>510100</code>）；HWCTC 专用认证与 EPG 适配待接入。</li>
+            <li><strong>四川电信（<code>sc</code>）</strong>：全省匹配已开放，默认回退成都（<code>510100</code>）；档案仍为 <code>eds_oauth_des3</code> 占位，四川 HWCTC 专用档案与 EPG 适配待接入。</li>
             <li><strong>海南电信（<code>hi</code>）</strong>：填账号、6 位 IPTV 密码、机顶盒 MAC、抓包十六进制 Authenticator；回看需放行专网地址：<code>[network] upstream_private_allowlist = ["10.255.0.0/16"]</code>；升级后需重抓频道与 EPG。</li>
             <li><strong>上海电信（<code>sh</code>）</strong>：填 UID（<code>@etvN</code>）、机顶盒 MAC、SN、专网 IP、型号（默认 <code>B860A</code>）；<code>rsa_private_key_pem</code> 等平台常量由档案 <code>config</code> 配置。</li>
+            <li><strong>免认证 JSON（<code>gdcm</code> / <code>js-mobile</code>）</strong>：无需账号凭据；<code>js-mobile</code> 需补 <code>channels_url</code>；EPG 走第三方 XMLTV / DIYP。</li>
+            <li><strong>Portal 登录类（<code>bj-unicom</code> / <code>hb-telecom</code> / <code>js-telecom</code> / <code>gz-telecom</code>）</strong>：配置驱动登录 → 会话 / 令牌 → 频道 JSON 或 SetConfig；按档案 <code>config</code> 的登录路径、表单字段、频道接口与字段映射配置，需按当地抓包校准。</li>
+            <li><strong>HWCTC 3DES 类（<code>sd-unicom</code> / <code>he-telecom</code> / <code>cq-telecom</code> / <code>jx-telecom</code> / <code>jl-telecom</code>）</strong>：填账号、机顶盒 MAC、STBID（SN），按档案配置 EDS 地址、<code>stb_type</code> 与 <code>key_source</code> / <code>key_mode</code> / <code>fixed_key</code>（如河北固定 key、江西 key=密码）；<code>jl-telecom</code> 接口参数待补。</li>
+            <li><strong>EPG-only（<code>sd-epg</code>）</strong>：频道抓取不适用；配置 <code>epg_xmltv_url</code> 作为 EPG provider，或改用外部 XMLTV / DIYP provider。</li>
           </ul>
         </section>
 
         <section class="guide-section" id="scope">
           <h2>支持范围</h2>
           <div class="endpoint-grid">
-            <div class="endpoint-card"><span class="endpoint-tag">门户抓取</span><code>5 档案 · 4 认证</code><b>频道与 EPG</b><p>运营商鉴权、频道清单、回看模板、门户 FCC 地址与官方台标；支持按 <code>interval_min</code> 定时重抓。</p></div>
+            <div class="endpoint-card"><span class="endpoint-tag">门户抓取</span><code>17 档案 · 8 认证</code><b>频道与 EPG</b><p>运营商鉴权、频道清单、回看模板、门户 FCC 地址与官方台标；支持按 <code>interval_min</code> 定时重抓。</p></div>
             <div class="endpoint-card"><span class="endpoint-tag">播放与转发</span><code>/rtp/ · /udp/ · /live/ · /play/</code><b>统一源平面</b><p>组播 / RTSP / HTTP-TS / HLS 共享上游；单播异常自动切源；FCC 快速换台与弱网 QoS。</p></div>
             <div class="endpoint-card"><span class="endpoint-tag">EPG 与台标</span><code>/epg.xml · /epg · /logos</code><b>节目单与台标</b><p>运营商 EPG 优先叠加第三方 XMLTV 补缺；台标官方 / 模板 / 本地托管与自动补抓。</p></div>
             <div class="endpoint-card"><span class="endpoint-tag">对外导出</span><code>/iptv.m3u · /iptv.json · /iptv.txt</code><b>按地区 / 线路筛选</b><p>支持 <code>?operator=</code>、<code>?line=</code>、<code>?profile=</code>、<code>?province=</code>、<code>?city=</code> 与 <code>?region=</code>。</p></div>
@@ -149,13 +177,15 @@
         <section class="guide-section" id="limits">
           <h2>限制条件</h2>
           <ul>
-            <li><strong>华为制式 FCC</strong>：未接线；已接线的是电信 / 中兴制式 FCC。</li>
+            <li><strong>华为制式 FCC</strong>：未接线；已接线的是电信 / 中兴制式 FCC。官方接口的 FCC 地址 / 端口跟随门户公告自动更新；补全源手填值优先。</li>
             <li><strong>时移三模 Router</strong>：<code>default_mode</code> / <code>local_rolling</code> / <code>http_template</code> 为库实现，未接入主数据通路；回看参数改写已接线。</li>
             <li><strong>安全项</strong>：<code>[server.security]</code> 的 CORS 与限流仅解析，不改变行为。</li>
-            <li><strong>四川</strong>：仅开放匹配与档案配置，HWCTC 专用认证 / EPG 适配未接入。</li>
+            <li><strong>四川</strong>：仅开放匹配与档案配置（<code>eds_oauth_des3</code> 占位），四川 HWCTC 专用档案 / EPG 适配未接入。</li>
             <li><strong>上海</strong>：适配器与档案已实现并开放匹配，尚无实机验证；平台常量与页面脚本可能随版本变化。</li>
             <li><strong>海南</strong>：回看需放行 <code>10.255.0.0/16</code>；部分 4K 频道回看返回 <code>562 Wait MLSS TimeOut</code>；CCTV-5 与 CCTV-5+ 平台同名会被合并；13 个卫视高清频道无节目单；EPG 任务取消不够及时。</li>
-            <li><strong>联通 / 移动 / 广电</strong>：暂无内置认证适配；目录中相应运营商行默认为暂不支持，可按 Issue #4 模板自测反馈。</li>
+            <li><strong>新增档案（默认启用）</strong>：<code>gdcm</code> / <code>bj-unicom</code> / <code>sd-unicom</code> / <code>sd-epg</code> / <code>he-telecom</code> / <code>hb-telecom</code> / <code>js-telecom</code> / <code>js-mobile</code> / <code>cq-telecom</code> / <code>gz-telecom</code> / <code>jx-telecom</code> / <code>jl-telecom</code> 的适配器已实现，但尚未逐地实机验证；部分档案的登录路径 / 字段、<code>channels_url</code>、EDS 地址 / key、<code>epg_xmltv_url</code> 需按当地抓包或接口补充后再验证。</li>
+            <li><strong>未开放占位条目</strong>：广东东莞 / 广州联通、湖南常德移动 / 联通 4 条地区条目默认 <code>supported=0</code>；可在控制台「运营商数据」编辑对应地区条目打开「已支持」并配置匹配档案后自测。</li>
+            <li><strong>其他省份 / 运营商</strong>：未内置适配；可在控制台「运营商数据」新增地区条目与档案后自测，并按 Issue #4 模板反馈。</li>
           </ul>
         </section>
 

@@ -250,7 +250,7 @@
                 <tr><td>组播转 HTTP</td><td><span class="state state--ok">已接线</span></td><td>rtp/udp 接收，splice 零拷贝发送，/rtp /udp /live 别名。</td></tr>
                 <tr><td>单播与回看代理</td><td><span class="state state--ok">已接线</span></td><td>HTTP、RTSP 单播流；seek 侧时间参数参与请求重写。</td></tr>
                 <tr><td>FCC 单播快启与切组播</td><td><span class="state state--ok">已接线</span></td><td>支持电信制式（含中兴）。0.1.7 起带预读对齐、缺包修复、PES/时钟连续性处理与健康观察窗口。</td></tr>
-                <tr><td>运营商门户抓取</td><td><span class="state state--ok">已接线</span></td><td>5 个内置档案（GD / HN / SC / HI / SH）与 4 种认证类型；已开放地区与验证状态见<a href="./regions.html">支持地区</a>。</td></tr>
+                <tr><td>运营商门户抓取</td><td><span class="state state--ok">已接线</span></td><td>17 个内置档案与 8 种认证类型（覆盖 14 个省级行政区 214 个已支持地区条目）；已开放地区与验证状态见<a href="./regions.html">支持地区</a>。</td></tr>
                 <tr><td>多网口 / 多运营商线路</td><td><span class="state state--ok">已接线</span></td><td>线路绑定独立配置抓取 / 组播 / 单播 / FCC 网卡；源元数据驱动播放选网卡与导出筛选，旧 URL 前缀兼容。</td></tr>
                 <tr><td>画质标签与探测（默认关闭）</td><td><span class="state state--ok">已接线</span></td><td>SPS 实测补缺，只补缺不覆盖已有标签；视频快照需外置 <code>ffmpeg</code>（默认关闭）。</td></tr>
                 <tr><td>M3U / JSON / TXT / EPG / 台标</td><td><span class="state state--ok">已接线</span></td><td>订阅、节目单与台标；导出标签默认 <code>$运营商-模式-画质</code>，支持按运营商 / 线路筛选。</td></tr>
