@@ -1268,34 +1268,35 @@ pub async fn operator_interfaces(
         assigned.insert(role.to_string(), json!(vals));
     }
     let host = crate::net_ifaces::list();
-    let host_names: Vec<String> = host.iter().map(|i| i.name.clone()).collect();
-    let multicast_host: Vec<String> = host
-        .iter()
-        .filter(|i| !i.loopback && i.multicast)
-        .map(|i| i.name.clone())
-        .collect();
-    let unicast_host: Vec<String> = host
+    // Free selection: every non-loopback host interface is offered for every
+    // role; interfaces already bound to this operator are listed first and
+    // remain discoverable through `assigned`.
+    let host_names: Vec<String> = host
         .iter()
         .filter(|i| !i.loopback)
         .map(|i| i.name.clone())
         .collect();
-    let candidates_for = |role: &str, fallback: &[String]| -> Vec<String> {
-        let bound: Vec<String> = assigned
-            .get(role)
-            .and_then(|v| v.as_array())
-            .map(|a| a.iter().filter_map(|x| x.as_str()).map(str::to_string).collect())
-            .unwrap_or_default();
-        if !bound.is_empty() {
-            bound
-        } else {
-            fallback.to_vec()
+    let candidates_for = |role: &str| -> Vec<String> {
+        let mut vals: Vec<String> = Vec::new();
+        if let Some(arr) = assigned.get(role).and_then(|v| v.as_array()) {
+            for v in arr.iter().filter_map(|x| x.as_str()) {
+                if !vals.iter().any(|x| x == v) {
+                    vals.push(v.to_string());
+                }
+            }
         }
+        for name in &host_names {
+            if !vals.iter().any(|x| x == name) {
+                vals.push(name.clone());
+            }
+        }
+        vals
     };
     let candidates = json!({
-        "portal": candidates_for("portal", &unicast_host),
-        "multicast": candidates_for("multicast", &multicast_host),
-        "unicast": candidates_for("unicast", &unicast_host),
-        "fcc": candidates_for("fcc", &unicast_host),
+        "portal": candidates_for("portal"),
+        "multicast": candidates_for("multicast"),
+        "unicast": candidates_for("unicast"),
+        "fcc": candidates_for("fcc"),
     });
     Ok(json!({
         "operator": op,
@@ -2143,9 +2144,12 @@ mod tests {
         assert_eq!(v["assigned"]["multicast"], json!(["eth1"]));
         assert_eq!(v["assigned"]["unicast"], json!(["eth2"]));
         assert_eq!(v["assigned"]["fcc"], json!(["eth3"]));
-        assert_eq!(v["candidates"]["multicast"], json!(["eth1"]));
-        assert_eq!(v["candidates"]["unicast"], json!(["eth2"]));
-        assert_eq!(v["candidates"]["fcc"], json!(["eth3"]));
+        // Assigned NICs are listed first, but other host interfaces remain
+        // selectable (free choice is no longer restricted to bound NICs).
+        assert_eq!(v["candidates"]["multicast"][0], json!("eth1"));
+        assert_eq!(v["candidates"]["unicast"][0], json!("eth2"));
+        assert_eq!(v["candidates"]["fcc"][0], json!("eth3"));
+        assert!(v["candidates"]["multicast"].as_array().unwrap().len() >= 1);
         // Another operator has no bound NICs yet: candidates fall back to host list.
         let m = operator_interfaces(&db, "mobile").await.unwrap();
         assert_eq!(m["assigned"]["multicast"], json!([]));

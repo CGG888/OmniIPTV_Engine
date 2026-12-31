@@ -386,7 +386,7 @@
     }, r ? r.profile_id : (pids[0] || ""));
     el("portalRegionEditor").scrollIntoView({ block: "nearest" });
   }
-  function setSelectOptions(id, values, emptyLabel, current) {
+  function setSelectOptions(id, values, emptyLabel, current, details) {
     var sel = el(id);
     if (!sel) return;
     var cur = current != null ? String(current) : (sel.value || "");
@@ -395,11 +395,13 @@
     values.forEach(function (v) {
       if (!v || seen[v]) return;
       seen[v] = true;
-      html += '<option value="' + esc(v) + '">' + esc(v) + '</option>';
+      var extra = details && details[v] ? ' — ' + details[v] : '';
+      html += '<option value="' + esc(v) + '">' + esc(v + extra) + '</option>';
     });
     if (cur && !seen[cur]) html += '<option value="' + esc(cur) + '">' + esc(cur) + '（当前已存）</option>';
     sel.innerHTML = html;
     sel.value = cur || "";
+    if (sel.options[sel.selectedIndex]) sel.title = sel.options[sel.selectedIndex].textContent;
   }
   function refreshLineInterfaceSelects(operator, cur) {
     cur = cur || {};
@@ -412,15 +414,24 @@
         var cand = d.candidates || {};
         var assigned = d.assigned || {};
         var host = d.host_names || [];
+        var details = {};
+        (d.host || []).forEach(function (h) {
+          if (!h || !h.name) return;
+          var bits = [];
+          if (h.up === false) bits.push("down");
+          if (h.multicast) bits.push("mcast");
+          if (h.kind) bits.push(h.kind);
+          if (bits.length) details[h.name] = bits.join(" · ");
+        });
         var mainVals = host.slice();
         Object.keys(assigned).forEach(function (k) {
           (assigned[k] || []).forEach(function (v) { if (mainVals.indexOf(v) < 0) mainVals.push(v); });
         });
-        setSelectOptions("portalLineIface", mainVals, "（不配置主口）", cur.interface || "");
-        setSelectOptions("portalLinePortal", cand.portal || [], "（继承主口）", cur.portal_interface || "");
-        setSelectOptions("portalLineMulticast", cand.multicast || [], "（继承主口）", cur.multicast_interface || "");
-        setSelectOptions("portalLineUnicast", cand.unicast || [], "（继承主口）", cur.unicast_interface || "");
-        setSelectOptions("portalLineFcc", cand.fcc || [], "（继承主口）", cur.fcc_interface || "");
+        setSelectOptions("portalLineIface", mainVals, "（不配置主口）", cur.interface || "", details);
+        setSelectOptions("portalLinePortal", cand.portal || [], "（继承主口）", cur.portal_interface || "", details);
+        setSelectOptions("portalLineMulticast", cand.multicast || [], "（继承主口）", cur.multicast_interface || "", details);
+        setSelectOptions("portalLineUnicast", cand.unicast || [], "（继承主口）", cur.unicast_interface || "", details);
+        setSelectOptions("portalLineFcc", cand.fcc || [], "（继承主口）", cur.fcc_interface || "", details);
         [["portalLinePortal", "portal"], ["portalLineMulticast", "multicast"], ["portalLineUnicast", "unicast"], ["portalLineFcc", "fcc"]].forEach(function (pair) {
           var sel = el(pair[0]);
           if (sel && !sel.value) {
@@ -436,8 +447,8 @@
         });
         if (hint) {
           hint.textContent = parts.length
-            ? "运营商「" + opLabelText + "」已绑定网卡：" + parts.join(" · ") + "（下拉仅显示该运营商可用网卡）"
-            : "运营商「" + opLabelText + "」尚未绑定专用网卡，已列出本机可用网卡；保存后该运营商的下拉将只显示已绑定网卡。";
+            ? "运营商「" + opLabelText + "」已绑定网卡：" + parts.join(" · ") + "；已绑定网卡优先排列，也可从下拉中选择本机其他可用网卡。"
+            : "运营商「" + opLabelText + "」尚未绑定专用网卡；下拉已列出本机全部可用网卡，可按需自由选择。";
         }
         return d;
       })

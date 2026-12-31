@@ -763,11 +763,16 @@
         </div>
         <div class="form-section-title">网卡绑定 <span class="section-hint">下拉只显示当前运营商可用网卡</span></div>
         <div class="form-grid role-grid">
-          <label class="field"><span>主网卡 <em>兜底</em></span><select id="portalLineIface" title="主网卡"><option value="">（不配置主口）</option></select></label>
-          <label class="field"><span>抓取网卡 <em>鉴权/EPG</em></span><select id="portalLinePortal" title="抓取口"><option value="">（继承主口）</option></select></label>
-          <label class="field"><span>组播网卡 <em>IGMP</em></span><select id="portalLineMulticast" title="组播口"><option value="">（继承主口）</option></select></label>
-          <label class="field"><span>单播网卡 <em>HTTP/RTSP</em></span><select id="portalLineUnicast" title="单播口"><option value="">（继承主口）</option></select></label>
-          <label class="field"><span>FCC 网卡 <em>快启</em></span><select id="portalLineFcc" title="FCC 口"><option value="">（继承主口）</option></select></label>
+          <label class="field"><span>主网卡 <em>兜底</em></span><select id="portalLineIface" title="主网卡"><option value="">（不配置主口）</option></select>
+            <small class="field-help">该线路的默认出口：其他角色网卡留空时继承它；不影响全局 [network] 配置。</small></label>
+          <label class="field"><span>抓取网卡 <em>鉴权 / EPG</em></span><select id="portalLinePortal" title="抓取口"><option value="">（继承主口）</option></select>
+            <small class="field-help">运营商门户鉴权、频道清单、EPG 与台标抓取使用的出网网卡；留空继承主网卡。</small></label>
+          <label class="field"><span>组播网卡 <em>IGMP 接收</em></span><select id="portalLineMulticast" title="组播口"><option value="">（继承主口）</option></select>
+            <small class="field-help">该线路组播 IGMP 加入与收流使用的网卡；写入源地址的 rtp://&lt;网卡&gt;@ 前缀；留空继承主网卡。</small></label>
+          <label class="field"><span>单播网卡 <em>HTTP / RTSP</em></span><select id="portalLineUnicast" title="单播口"><option value="">（继承主口）</option></select>
+            <small class="field-help">该线路单播直播与回看（HTTP / RTSP 上游）的出网网卡；留空继承主网卡。</small></label>
+          <label class="field"><span>FCC 网卡 <em>快速起播</em></span><select id="portalLineFcc" title="FCC 口"><option value="">（继承主口）</option></select>
+            <small class="field-help">该线路 FCC 快速换台信令与单播突发使用的网卡；留空继承主网卡，再回退全局配置。</small></label>
         </div>
         <p id="portalLineIfaceHint" class="op-hint">选择运营商后，网卡下拉只显示该运营商可用的组播 / 单播 / FCC 网卡。</p>
         <div class="editor-actions">
