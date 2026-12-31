@@ -455,7 +455,6 @@
     <div class="subtabs" role="tablist" aria-label="设置分区">
       <button class="subtab active" data-subtab="server" type="button" role="tab" aria-selected="true">服务器</button>
       <button class="subtab" data-subtab="net" type="button" role="tab" aria-selected="false">网络</button>
-      <button class="subtab" data-subtab="portal" type="button" role="tab" aria-selected="false">多运营商支持</button>
       <button class="subtab" data-subtab="snapshot" type="button" role="tab" aria-selected="false">视频快照</button>
       <button class="subtab" data-subtab="epg" type="button" role="tab" aria-selected="false">EPG / 台标</button>
       <button class="subtab" data-subtab="iptv" type="button" role="tab" aria-selected="false">运营商鉴权</button>
@@ -519,6 +518,7 @@
     <div class="subtabs" role="tablist" aria-label="网络分区" data-subtab-key="omniiptv.console.networkSubtab">
       <button class="subtab active" data-subtab="net-params" type="button" role="tab" aria-selected="true">网络参数</button>
       <button class="subtab" data-subtab="net-lines" type="button" role="tab" aria-selected="false">线路绑定</button>
+      <button class="subtab" data-subtab="net-portal" type="button" role="tab" aria-selected="false">多运营商支持</button>
     </div>
     <div class="subpane active" data-subpane="net-params">
     <div class="panel">
@@ -540,45 +540,7 @@
           <input type="number" id="netRcv" min="1" max="512" placeholder="16"
             style="width:120px;">
         </div>
-        <div class="setting" style="border-top:1px solid var(--line)">
-          <div>
-            <div class="s-name">组播接口</div>
-            <div class="note">接收组播的网卡（一般选 WAN 上行口）；留空 = 不修改，频道地址 rtp://iface@ 前缀优先。</div>
-          </div>
-          <div class="row" style="gap:8px;flex-wrap:wrap">
-            <select id="netIface" title="选择本机组播入接口；留空 = 保持文件现状"
-              style="max-width:320px;">
-              <option value="">（默认 / 不修改）</option>
-            </select>
-            <span id="netIfaceHint" class="note">接口列表加载中…</span>
-          </div>
-        </div>
-        <div class="setting" style="border-top:1px solid var(--line)">
-          <div>
-            <div class="s-name">单播接口</div>
-            <div class="note">单播 / 回看（HTTP、RTSP 上游）出网用的网卡——一般选 IPTV 专网口。留空 = 按内核路由表走：多网卡环境下请求会从默认路由（WAN）出去，运营商的单播服务器不应答，单播与回看都会连不上。重启生效。</div>
-          </div>
-          <div class="row" style="gap:8px;flex-wrap:wrap">
-            <select id="netIfaceU" title="选择本机单播出网接口；留空 = 保持文件现状"
-              style="max-width:320px;">
-              <option value="">（默认 / 不修改）</option>
-            </select>
-            <span id="netIfaceUHint" class="note">接口列表加载中…</span>
-          </div>
-        </div>
-        <div class="setting" style="border-top:1px solid var(--line)">
-          <div>
-            <div class="s-name">FCC 接口</div>
-            <div class="note">快速换台（FCC）信令与单播快刷走的网卡。频道地址带 <code>?fcc=&lt;ip&gt;:&lt;端口&gt;</code> 时，引擎先向该服务器请求单播流（从 I 帧起播，立刻出画），收到同步通知后切回组播。留空 = 用「组播接口」。重启生效。</div>
-          </div>
-          <div class="row" style="gap:8px;flex-wrap:wrap">
-            <select id="netIfaceF" title="选择本机 FCC 出网接口；留空 = 保持文件现状"
-              style="max-width:320px;">
-              <option value="">（默认 / 不修改）</option>
-            </select>
-            <span id="netIfaceFHint" class="note">接口列表加载中…</span>
-          </div>
-        </div>
+        <p class="note" style="padding:6px 2px;border-top:1px solid var(--line)">组播接口 / 单播接口 / FCC 接口已移至「线路绑定」按省市+运营商分别配置；此处不再提供全局输入，避免多运营商场景下产生歧义。</p>
         <div class="setting" style="border-top:1px solid var(--line)">
           <div>
             <div class="s-name">IGMP leave 延迟 (ms)</div>
@@ -656,11 +618,11 @@
           <div class="row" style="gap:8px;flex-wrap:wrap">
             <input type="text" id="portalLineKey" placeholder="线路标识 如 dg-telecom" style="width:150px">
             <input type="text" id="portalLineName" placeholder="线路名称 如 电信宽带" style="width:150px">
-            <input type="text" id="portalLineProvince" placeholder="省代码 如 GD" style="width:110px">
-            <input type="text" id="portalLineCity" placeholder="市代码（省级默认可空）" style="width:170px">
+            <select id="portalLineProvince" title="选择省份（数据来自省市支持目录）" style="min-width:130px"><option value="">（选择省份）</option></select>
+            <select id="portalLineCity" title="选择城市（随省份与运营商联动）" style="min-width:170px"><option value="">（全省默认）</option></select>
             <select id="portalLineOperator" title="运营商"></select>
             <select id="portalLineLevel" title="层级"><option value="city">市级</option><option value="province">全省默认</option></select>
-            <input type="text" id="portalLineProfile" placeholder="档案 id（可空）" style="width:130px">
+            <select id="portalLineProfile" title="选择门户档案（可空=按地区自动匹配）" style="min-width:170px"><option value="">（自动匹配档案）</option></select>
             <select id="portalLineIface" title="主网卡（未单独配置角色时继承）" style="min-width:160px"><option value="">（不配置主口）</option></select>
             <select id="portalLinePortal" title="抓取口" style="min-width:150px"><option value="">（继承主口）</option></select>
             <select id="portalLineMulticast" title="组播口（仅当前运营商可用）" style="min-width:150px"><option value="">（继承主口）</option></select>
@@ -679,9 +641,7 @@
       </div>
     </div>
     </div>
-    </div>
-    </div>
-    <div class="subpane" data-subpane="portal">
+    <div class="subpane" data-subpane="net-portal">
     <div class="panel">
       <h2>多运营商支持 <span class="count">数据模型 · 控制台即时生效</span></h2>
       <div style="padding:4px 16px 12px">
@@ -704,7 +664,7 @@
             <select id="portalProfileOperator" title="运营商"></select>
             <input type="text" id="portalProfilePlatform" placeholder="平台/制式" style="width:140px">
             <select id="portalProfileAuthKind" title="鉴权原语"></select>
-            <input type="text" id="portalProfileProvince" placeholder="归属省份代码，如 GD" style="width:160px">
+            <select id="portalProfileProvince" title="归属省份（来自省市支持目录）" style="min-width:150px"><option value="">（选择归属省份）</option></select>
             <label class="switch" title="启用档案"><input type="checkbox" id="portalProfileEnabled" checked><span></span></label>
           </div>
           <div style="margin-top:8px">
@@ -725,7 +685,7 @@
         <div id="portalRegionEditor" style="display:none;border-top:1px solid var(--line);margin-top:12px;padding-top:10px">
           <h3 style="margin:0 0 8px">编辑省市条目</h3>
           <div class="row" style="gap:8px;flex-wrap:wrap">
-            <input type="text" id="portalRegionProvince" placeholder="省代码 如 GD" style="width:120px">
+            <select id="portalRegionProvince" title="选择已有省份，或新增城市时沿用所选省份" style="min-width:140px"><option value="">（选择省份）</option></select>
             <input type="text" id="portalRegionProvinceName" placeholder="省名称 如 广东" style="width:140px">
             <input type="text" id="portalRegionCity" placeholder="市代码 如 441900" style="width:140px">
             <input type="text" id="portalRegionAlias" placeholder="别名 如 DG" style="width:100px">
@@ -745,6 +705,8 @@
           <tbody id="portalRelationsBody"><tr><td colspan="11" class="note">加载中…</td></tr></tbody>
         </table></div>
       </div>
+    </div>
+    </div>
     </div>
     </div>
     <div class="subpane" data-subpane="snapshot">

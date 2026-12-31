@@ -83,12 +83,16 @@
   }
 
   function netIfaceSet(selId, v) {
+    if (!$(selId)) return;
     netIfaceVals[selId] = v || "";
     ensureNetIfaceOption(selId, netIfaceVals[selId]);
     $(selId).value = netIfaceVals[selId];
   }
 
   function loadNetIfaces() {
+    // The three global NIC pickers moved to 设置 → 网络 → 线路绑定; keep this
+    // loader dormant when the legacy controls are absent.
+    if (!$("netIface")) return;
     fetch("/api/network/interfaces", { cache: "no-store" })
       .then(function (r) { return r.json(); })
       .then(function (j) {
@@ -249,23 +253,26 @@
     // file as-is). An option carrying the "不在当前列表" marker is a value kept
     // from the file for round-tripping — the backend re-validates existence.
     function warnUnknownIface(selId, iface) {
-      var opt = $(selId).querySelector('option[value="' + iface + '"]');
+      var node = $(selId);
+      if (!node) return;
+      var opt = node.querySelector('option[value="' + iface + '"]');
       if (opt && opt.textContent.indexOf("不在当前列表") >= 0) {
         el.className = "result ok";
         el.textContent = "接口 \"" + iface + "\" 不在本机接口列表里，保存时后端会再次校验存在性…";
       }
     }
-    var mcIface = $("netIface").value.trim();
+    var mcEl = $("netIface"), ucEl = $("netIfaceU"), fcEl = $("netIfaceF");
+    var mcIface = mcEl ? mcEl.value.trim() : "";
     if (mcIface !== "") {
       warnUnknownIface("netIface", mcIface);
       fields.network.multicast_interface = mcIface;
     }
-    var ucIface = $("netIfaceU").value.trim();
+    var ucIface = ucEl ? ucEl.value.trim() : "";
     if (ucIface !== "") {
       warnUnknownIface("netIfaceU", ucIface);
       fields.network.unicast_interface = ucIface;
     }
-    var fcIface = $("netIfaceF").value.trim();
+    var fcIface = fcEl ? fcEl.value.trim() : "";
     if (fcIface !== "") {
       warnUnknownIface("netIfaceF", fcIface);
       fields.network.fcc_interface = fcIface;

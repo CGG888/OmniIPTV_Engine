@@ -43,6 +43,73 @@
     if (current != null && values.indexOf(current) >= 0) sel.value = current;
   }
 
+  function provinceList() {
+    var seen = {};
+    var out = [];
+    regions.forEach(function (r) {
+      if (!r.province_code || seen[r.province_code]) return;
+      seen[r.province_code] = true;
+      out.push({ code: r.province_code, name: r.province_name || r.province_code });
+    });
+    return out;
+  }
+
+  function fillProvinceSelect(id, current, emptyLabel) {
+    var sel = el(id);
+    if (!sel) return;
+    var cur = current != null ? String(current) : (sel.value || "");
+    var html = '<option value="">' + esc(emptyLabel || "（选择省份）") + '</option>';
+    var seen = {};
+    provinceList().forEach(function (p) {
+      seen[p.code] = true;
+      html += '<option value="' + esc(p.code) + '">' + esc(p.name) + '（' + esc(p.code) + '）</option>';
+    });
+    if (cur && !seen[cur]) html += '<option value="' + esc(cur) + '">' + esc(cur) + '</option>';
+    sel.innerHTML = html;
+    sel.value = cur || "";
+  }
+
+  function fillLineCitySelect(province, operator, current, level) {
+    var sel = el("portalLineCity");
+    if (!sel) return;
+    var cur = current != null ? String(current) : (sel.value || "");
+    var html = '<option value="">' + (level === "province" ? "（全省默认）" : "（选择城市）") + '</option>';
+    var seen = {};
+    regions.forEach(function (r) {
+      if (r.province_code !== province || r.operator !== operator) return;
+      if (seen[r.city_code]) return;
+      seen[r.city_code] = true;
+      html += '<option value="' + esc(r.city_code) + '">' + esc(r.city_name) +
+        (r.city_alias ? '（' + esc(r.city_alias) + '）' : '') +
+        (r.supported ? '' : ' · 暂不支持') + '</option>';
+    });
+    if (cur && !seen[cur]) html += '<option value="' + esc(cur) + '">' + esc(cur) + '</option>';
+    sel.innerHTML = html;
+    sel.value = cur || "";
+  }
+
+  function fillLineProfileSelect(current) {
+    var sel = el("portalLineProfile");
+    if (!sel) return;
+    var cur = current != null ? String(current) : (sel.value || "");
+    var html = '<option value="">（自动匹配档案）</option>';
+    var seen = {};
+    profiles.forEach(function (p) {
+      seen[p.id] = true;
+      html += '<option value="' + esc(p.id) + '">' + esc(p.id + " · " + p.name) + '</option>';
+    });
+    if (cur && !seen[cur]) html += '<option value="' + esc(cur) + '">' + esc(cur) + '</option>';
+    sel.innerHTML = html;
+    sel.value = cur || "";
+  }
+
+  function fillRelationSelects() {
+    fillProvinceSelect("portalProfileProvince", el("portalProfileProvince") ? el("portalProfileProvince").value : "", "（选择归属省份）");
+    fillProvinceSelect("portalRegionProvince", el("portalRegionProvince") ? el("portalRegionProvince").value : "", "（选择省份）");
+    fillLineProfileSelect(el("portalLineProfile") ? el("portalLineProfile").value : "");
+    fillProvinceSelect("portalLineProvince", el("portalLineProvince") ? el("portalLineProvince").value : "", "（选择省份）");
+  }
+
   function renderProfiles() {
     var body = el("portalProfilesBody");
     if (!body) return;
@@ -234,15 +301,16 @@
     el("portalLineKey").value = l ? (l.line_key || "") : "";
     el("portalLineName").value = l ? (l.name || "") : "";
     el("portalLineFallback").value = l ? (l.fallback_policy || "global") : "global";
-    el("portalLineProvince").value = l ? l.province_code : "";
-    el("portalLineCity").value = l ? (l.city_code || "") : "";
     el("portalLineLevel").value = l ? l.level : "city";
-    el("portalLineProfile").value = l ? (l.profile_id || "") : "";
+    var op = l ? l.operator : "telecom";
+    fillSelect("portalLineOperator", operators, opLabel, op);
+    fillProvinceSelect("portalLineProvince", l ? l.province_code : "", "（选择省份）");
+    fillLineCitySelect(l ? l.province_code : "", op, l ? (l.city_code || "") : "", l ? l.level : "city");
+    fillLineProfileSelect(l ? (l.profile_id || "") : "");
     el("portalLinePriority").value = l ? l.priority : 100;
     el("portalLineEnabled").checked = l ? !!l.enabled : true;
     el("portalLineNotes").value = l ? (l.notes || "") : "";
-    fillSelect("portalLineOperator", operators, opLabel, l ? l.operator : "telecom");
-    refreshLineInterfaceSelects(l ? l.operator : "telecom", l || {});
+    refreshLineInterfaceSelects(op, l || {});
   }
 
   function fillProfileEditor(p) {
@@ -253,7 +321,7 @@
     el("portalProfileName").value = p ? p.name : "";
     el("portalProfilePlatform").value = p ? p.platform : "";
     el("portalProfileAuthKind").value = p ? p.auth_kind : "eds_oauth_des3";
-    el("portalProfileProvince").value = p ? p.province_code : "";
+    fillProvinceSelect("portalProfileProvince", p ? p.province_code : "", "（选择归属省份）");
     el("portalProfileEnabled").checked = p ? !!p.enabled : true;
     el("portalProfileNotes").value = p ? p.notes : "";
     el("portalProfileConfig").value = p ? JSON.stringify(p.config || {}, null, 2) : "{\n  \"eds_url\": \"http://eds.iptv.gd.cn:8082/EDS/jsp/AuthenticationURL\"\n}";
@@ -263,8 +331,12 @@
   function fillRegionEditor(r) {
     editingRegionKey = r ? (r.province_code + "|" + r.city_code + "|" + r.operator) : "";
     el("portalRegionEditor").style.display = "block";
-    el("portalRegionProvince").value = r ? r.province_code : "";
+    fillProvinceSelect("portalRegionProvince", r ? r.province_code : "", "（选择省份）");
     el("portalRegionProvinceName").value = r ? r.province_name : "";
+    if (r && !el("portalRegionProvinceName").value) {
+      var pr = provinceList().find(function (x) { return x.code === r.province_code; });
+      if (pr) el("portalRegionProvinceName").value = pr.name;
+    }
     el("portalRegionCity").value = r ? r.city_code : "";
     el("portalRegionAlias").value = r ? (r.city_alias || "") : "";
     el("portalRegionCityName").value = r ? r.city_name : "";
@@ -294,6 +366,7 @@
         fillSelect("portalProfileOperator", operators, opLabel, null);
         fillSelect("portalRegionOperator", operators, opLabel, null);
         fillSelect("portalRegionProfile", profiles.map(function (p) { return p.id; }), function (id) { return id; }, null);
+        fillRelationSelects();
         fillSelect("portalLineOperator", operators, opLabel, null);
         renderProfiles();
         renderRegions();
@@ -475,11 +548,31 @@
     if (el("portalLinesTable")) el("portalLinesTable").addEventListener("click", onPortalClick);
     if (el("portalRelationsTable")) el("portalRelationsTable").addEventListener("click", onPortalClick);
     if (el("portalLineOperator")) el("portalLineOperator").addEventListener("change", function () {
-      // Operator switch: repopulate each role dropdown with that operator's
-      // available NICs; keep a value only when it is still valid.
-      // Switching operator must not keep the previous operator's NICs: rebuild
-      // each dropdown from the new operator's assigned/available list.
+      // Operator switch refreshes the city list (province+operator relation)
+      // and the role NIC lists; never keep the previous operator's NICs.
+      fillLineCitySelect(el("portalLineProvince").value, this.value, "", el("portalLineLevel").value);
       refreshLineInterfaceSelects(this.value, {});
+    });
+    if (el("portalLineProvince")) el("portalLineProvince").addEventListener("change", function () {
+      fillLineCitySelect(this.value, el("portalLineOperator").value, "", el("portalLineLevel").value);
+    });
+    if (el("portalLineLevel")) el("portalLineLevel").addEventListener("change", function () {
+      fillLineCitySelect(el("portalLineProvince").value, el("portalLineOperator").value, el("portalLineCity").value, this.value);
+      if (this.value === "province") el("portalLineCity").value = "";
+    });
+    if (el("portalLineCity")) el("portalLineCity").addEventListener("change", function () {
+      if (el("portalLineProfile").value) return;
+      var r = regions.find(function (x) {
+        return x.province_code === el("portalLineProvince").value &&
+          x.city_code === el("portalLineCity").value &&
+          x.operator === el("portalLineOperator").value;
+      });
+      if (r && r.profile_id) fillLineProfileSelect(r.profile_id);
+    });
+    if (el("portalRegionProvince")) el("portalRegionProvince").addEventListener("change", function () {
+      var code = this.value;
+      var pr = provinceList().find(function (x) { return x.code === code; });
+      if (pr && !el("portalRegionProvinceName").value) el("portalRegionProvinceName").value = pr.name;
     });
     if (el("portalLineSave")) el("portalLineSave").addEventListener("click", saveLine);
     if (el("portalLineCancel")) el("portalLineCancel").addEventListener("click", function () { el("portalLineEditor").style.display = "none"; });
@@ -487,11 +580,11 @@
     if (el("portalGotoLines")) el("portalGotoLines").addEventListener("click", function () { gotoNetworkLines(0); });
     // Keep both views in sync whenever the user switches into the network or
     // portal tabs; the underlying state is shared (loadPortal).
-    document.querySelectorAll('#pane-settings .subtab[data-subtab="net"], #pane-settings .subtab[data-subtab="portal"], [data-subtab-scope="network"] .subtab[data-subtab="net-lines"]').forEach(function (b) {
+    document.querySelectorAll('#pane-settings .subtab[data-subtab="net"], [data-subtab-scope="network"] .subtab[data-subtab="net-lines"], [data-subtab-scope="network"] .subtab[data-subtab="net-portal"]').forEach(function (b) {
       b.addEventListener("click", function () { loadPortal(); });
     });
     window.omniiptvSubtabHooks = window.omniiptvSubtabHooks || {};
-    window.omniiptvSubtabHooks.portal = loadPortal;
+    window.omniiptvSubtabHooks["net-portal"] = loadPortal;
     window.omniiptvSubtabHooks["net-lines"] = loadPortal;
     if (window.omniSubtabHooksReady) window.omniSubtabHooksReady();
     loadPortal();
