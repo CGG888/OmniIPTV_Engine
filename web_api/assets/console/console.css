@@ -1604,6 +1604,9 @@ tr.src-fail td { background: var(--danger-bg); }
 .ov-tag.is-uc { color: var(--chart-tx); }
 .ov-tag.is-fcc { color: var(--chart-cpu); }
 .ov-tag.is-supp { color: var(--chart-proc); }
+.ov-tag.is-op { color: var(--chart-proc); }
+.ov-tag.is-line { color: var(--chart-cpu); }
+.ov-tag.is-iface { color: var(--ink-2); }
 .ov-player-meta { margin-top: 3px; color: var(--ink-3); font-size: 11px; line-height: 1.5; overflow-wrap: anywhere; font-variant-numeric: tabular-nums; }
 .ov-player-viewers { display: flex; flex-direction: column; align-items: flex-end; gap: 1px; line-height: 1.2; white-space: nowrap; }
 .ov-player-viewers b { color: var(--ink); font-size: 17px; font-weight: 700; font-variant-numeric: tabular-nums; }

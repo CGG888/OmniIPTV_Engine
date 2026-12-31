@@ -312,6 +312,38 @@
   function ovStateHtml(v) {
     return '<span class="ov-state ' + v.cls + '"><i></i>' + esc(v.text) + "</span>";
   }
+  function ovOpLabel(code, label) {
+    if (label) return label;
+    var k = String(code || "").trim().toLowerCase();
+    return ({ telecom: "电信", mobile: "移动", unicast: "联通", unicom: "联通", cable: "广电", other: "其他" })[k] || "";
+  }
+  function ovIfaceShort(name) {
+    var t = String(name || "").trim();
+    if (!t) return "";
+    if (/^https?:\/\//i.test(t)) {
+      try { return new URL(t).hostname; } catch (e) { return t.slice(0, 48) + (t.length > 48 ? "…" : ""); }
+    }
+    return t.length > 48 ? t.slice(0, 48) + "…" : t;
+  }
+  function ovScopeTags(ch) {
+    if (!ch) return "";
+    var op = ovOpLabel(ch.operator, ch.operator_label);
+    var html = "";
+    if (op) html += '<span class="ov-tag is-op" title="运营商">' + esc(op) + "</span>";
+    if (ch.line_key) html += '<span class="ov-tag is-line" title="线路绑定">线路 ' + esc(ch.line_key) + "</span>";
+    if (ch.interface_name) html += '<span class="ov-tag is-iface" title="来源接口：' + esc(ch.interface_name) + '">接口 ' + esc(ovIfaceShort(ch.interface_name)) + "</span>";
+    return html;
+  }
+  function ovScopeMeta(ch) {
+    if (!ch) return "";
+    var parts = [];
+    var op = ovOpLabel(ch.operator, ch.operator_label);
+    if (op) parts.push("运营商 " + op);
+    if (ch.line_key) parts.push("线路 " + ch.line_key);
+    if (ch.interface_name) parts.push("接口 " + ch.interface_name);
+    return parts.length ? " · " + parts.join(" · ") : "";
+  }
+
   function ovRenderPlayers(d, mc, uc) {
     var box = ovEl("ovPlayers");
     var foot = ovEl("ovPlayersFoot");
@@ -330,8 +362,8 @@
       if (c.fcc && c.fcc !== "none" && c.fcc !== "off") tags += '<span class="ov-tag is-fcc">FCC · ' + esc(ovFccText(c.fcc)) + "</span>";
       var where = (c.multicast_ip ? c.multicast_ip + (c.port ? ":" + c.port : "") : (c.source_kind || "multicast"));
       rows.push('<div class="ov-player-row">'
-        + '<div class="ov-player-main"><div class="ov-player-name-row"><span class="ov-player-name">' + esc(ovStreamName(d, c)) + "</span>" + tags + "</div>"
-        + '<div class="ov-player-meta">' + esc(where) + "</div></div>"
+        + '<div class="ov-player-main"><div class="ov-player-name-row"><span class="ov-player-name">' + esc(ovStreamName(d, c)) + "</span>" + tags + ovScopeTags(c.channel) + "</div>"
+        + '<div class="ov-player-meta">' + esc(where) + esc(ovScopeMeta(c.channel)) + "</div></div>"
         + '<div class="ov-player-viewers"><b>' + viewers + "</b><span>人观看</span></div>"
         + '<div class="ov-player-rate"><span>↓ ' + esc(ovRate(ovOpt(c.rx_bps))) + "</span><span>↑ " + esc(ovRate(ovOpt(c.tx_bps))) + "</span></div>"
         + ovStateHtml(ovVerdict(c.verdict)) + "</div>");
@@ -343,8 +375,8 @@
       var code = Number(u.last_status) || 0;
       var state = code >= 400 ? { text: "HTTP " + code, cls: "is-danger" } : (code >= 200 ? { text: "正常", cls: "is-ok" } : { text: "活跃", cls: "is-muted" });
       rows.push('<div class="ov-player-row">'
-        + '<div class="ov-player-main"><div class="ov-player-name-row"><span class="ov-player-name">' + esc(ovStreamName(d, u)) + '</span><span class="ov-tag is-uc">单播</span></div>'
-        + '<div class="ov-player-meta">' + esc(meta) + "</div></div>"
+        + '<div class="ov-player-main"><div class="ov-player-name-row"><span class="ov-player-name">' + esc(ovStreamName(d, u)) + '</span><span class="ov-tag is-uc">单播</span>' + ovScopeTags(u.channel) + "</div>"
+        + '<div class="ov-player-meta">' + esc(meta) + esc(ovScopeMeta(u.channel)) + "</div></div>"
         + '<div class="ov-player-viewers"><b>1</b><span>路会话</span></div>'
         + '<div class="ov-player-rate"><span>↓ ' + esc(ovRate(ovOpt(u.rx_bps))) + "</span><span>↑ " + esc(ovRate(ovOpt(u.tx_bps))) + "</span></div>"
         + ovStateHtml(state) + "</div>");

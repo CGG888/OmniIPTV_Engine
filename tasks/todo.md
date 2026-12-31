@@ -6717,3 +6717,14 @@ reqwest 默认读取 `HTTP_PROXY`/`HTTPS_PROXY`/`ALL_PROXY`/`NO_PROXY`，路由�
 ## Review
 - 2026-12-31 17:15：步骤1-4完成——`resolve_supplement_scope` 接入 create/update/preview/fetch/run_due；补全源落库归属并参与合并/FCC/台标门控；UI 增加补全归属字段；全量 495 passed；amd64 二进制 sha256 `476c9d9a…` 部署设备（备份 `pre-supp-scope-20261231-170959`），接口 #6 `fetch?apply=0` 返回 382 频道且解析 operator=telecom/line_id=4/bind=pppoe-IPTV，FCC 继承来源 official。
 - 2026-12-31 17:15：步骤5完成——文档/台账/记忆已更新并提交推送。
+
+# 总览播放中频道显示运营商与线路（2026-12-31）
+
+## 任务清单
+- [x] 1. [ui] 总览播放列表（组播/单播）增加运营商徽标、线路与接口标签，副行显示运营商/线路/接口详情
+- [x] 2. [css] 新增运营商/线路/接口标签样式
+- [x] 3. [test/device] 控制台拼接脚本语法检查；amd64 构建部署 192.168.88.254:8091 实机验证总览数据与页面资源
+
+## Review
+- 2026-12-31 17:22：步骤1-2完成——`00_core.js` `ovRenderPlayers` 使用 `c.channel`/`u.channel` 的 `operator_label/line_key/interface_name` 渲染；`console.css` 增加 `.ov-tag.is-op/is-line/is-iface`。
+- 2026-12-31 17:22：步骤3完成——控制台拼接 JS `node --check` 通过；amd64 构建部署设备，验证 diag 播放行字段与 console 资源标记。
