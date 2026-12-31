@@ -232,7 +232,7 @@ function ifBuild(cfg, set, logos, epgOn, lgOn) {
   m3uRows.push('<div class="panel"><h2>M3U 订阅地址 <span class="count">全量 · Key 模式</span></h2>');
   m3uRows.push('<table class="tbl"><tbody>');
   m3uRows.push(ifToggleRow("M3U 播放列表（默认风格）", m3u, "export_m3u_enabled", "/iptv.m3u",
-    "每频道全部源各一条；跟随 config.toml [playback] export_style（默认 play=与下方 Key 模式相同的短地址；显式 legacy=引擎转发的运营商原始地址与参数）。含分组 / tvg-id / 本地台标与回看属性，头部 url-tvg → /epg.xml。强制原始地址：<code>?style=legacy</code>（默认 play 下匿名访问 403，需管理员 token；config 显式 legacy 或关闭 symbolic_enabled 后匿名可用）",
+    "每频道全部源各一条；跟随 config.toml [playback] export_style（默认 legacy=引擎转发的运营商原始地址与参数，HTTP 单播走 <code>/http/</code>、RTSP 单播走 <code>/rtsp/</code>；显式 play 或 <code>?style=play</code> 才输出下方 Key 模式短地址）。含分组 / tvg-id / 本地台标与回看属性，头部 url-tvg → /epg.xml。配置显式 play 时匿名 <code>?style=legacy</code> 返回 403（需管理员 token 或把 export_style 改回 legacy）",
     "开关即时生效并持久化（缺省开）；按地址最终解析到的风格门控（legacy 用本开关、play 用下方符号列表开关）；关闭=404",
     ifBtn("view", ifUrl("/iptv.m3u"), "预览原始列表")));
   m3uRows.push(ifToggleRow("M3U 符号列表（Key 模式）", m3uPlay, "export_m3u_play_enabled", "/iptv.m3u?style=play",
@@ -248,7 +248,7 @@ function ifBuild(cfg, set, logos, epgOn, lgOn) {
   jsonRows.push('<div class="panel"><h2>JSON 订阅地址 <span class="count">TVBox / 影视壳</span></h2>');
   jsonRows.push('<table class="tbl"><tbody>');
   jsonRows.push(ifToggleRow("JSON 频道列表（默认风格）", json, "export_json_enabled", "/iptv.json",
-    "TVBox / 影视壳订阅：name / url / logo / group / tvg / sources[]；风格跟随 <code>export_style</code>（默认 play 短地址；显式 legacy 才输出原始地址）",
+    "TVBox / 影视壳订阅：name / url / logo / group / tvg / sources[]；风格跟随 <code>export_style</code>（默认 legacy 原始代理地址；显式 play 才输出 /play 短地址）",
     "开关即时生效并持久化（缺省开）；按最终风格门控；关闭=404",
     ifBtn("view", ifUrl("/iptv.json"), "预览原始 JSON")));
   jsonRows.push(ifRow("JSON 符号列表（Key 模式）", "/iptv.json?style=play",
@@ -268,7 +268,7 @@ function ifBuild(cfg, set, logos, epgOn, lgOn) {
   txtRows.push('<div class="panel"><h2>TXT 订阅地址 <span class="count">纯文本直播源</span></h2>');
   txtRows.push('<table class="tbl"><tbody>');
   txtRows.push(ifToggleRow("TXT 播放列表（默认风格）", txt, "export_txt_enabled", "/iptv.txt",
-    "纯文本直播源：每行 <code>频道名,URL</code>；默认带 <code>分组名,#genre#</code> 分组头（<code>?group=0</code> 关闭）；多源每源一行同名（<code>?name=indexed</code> 追加序号）；风格跟随 <code>export_style</code>（默认 play 短地址；显式 legacy 才输出原始地址）。TXT 不支持回看/台标/EPG（回看请用 M3U/JSON）",
+    "纯文本直播源：每行 <code>频道名,URL</code>；默认带 <code>分组名,#genre#</code> 分组头（<code>?group=0</code> 关闭）；多源每源一行同名（<code>?name=indexed</code> 追加序号）；风格跟随 <code>export_style</code>（默认 legacy 原始代理地址；显式 play 才输出 /play 短地址）。TXT 不支持回看/台标/EPG（回看请用 M3U/JSON）",
     "开关即时生效并持久化（缺省开）；按最终风格门控；关闭=404",
     ifBtn("view", ifUrl("/iptv.txt"), "预览 TXT")));
   txtRows.push(ifRow("TXT 符号列表（Key 模式）", "/iptv.txt?style=play",
@@ -285,7 +285,7 @@ function ifBuild(cfg, set, logos, epgOn, lgOn) {
   listHtml.push('</div>');
 
   listHtml.push('<p class="note" style="padding:4px 2px 10px">说明：① 6 个入口各有独立开关（持久化、关闭后该地址返回 404）；默认风格行的开关只控制其最终解析到的风格（当前配置 ' +
-    ifEsc(curStyle) + '）。② 默认（play）输出 <code>/play</code> 短地址、隐藏运营商地址/账号参数；原始地址（legacy）风格保留，仅在 config.toml 显式 <code>export_style = "legacy"</code>（或关闭 symbolic_enabled）时匿名可用；默认 play 下匿名访问 <code>?style=legacy</code> 返回 403，管理员 token/已登录控制台可预览。③ Key 模式需 <code>[playback] symbolic_enabled = true</code>（默认 true），否则 <code>?style=play</code> 回落 legacy。④ 地址以打开本页的主机为前缀，可用 <code>?base=http://公网域名:端口</code> 覆盖；列表引用本机的 /epg.xml 与 /logos/。</p>');
+    ifEsc(curStyle) + '）。② 默认（legacy）输出引擎代理地址（HTTP 单播 <code>/http/</code>、RTSP 单播 <code>/rtsp/</code>、组播 <code>/rtp/</code>）；Key 模式（play）输出 <code>/play</code> 短地址并隐藏运营商地址/账号参数，可用 <code>?style=play</code> 或 config.toml 显式 <code>export_style = "play"</code> 启用；配置显式 play 时匿名访问 <code>?style=legacy</code> 返回 403，管理员 token/已登录控制台可预览。③ Key 模式需 <code>[playback] symbolic_enabled = true</code>（默认 true），否则 <code>?style=play</code> 回落 legacy。④ 地址以打开本页的主机为前缀，可用 <code>?base=http://公网域名:端口</code> 覆盖；列表引用本机的 /epg.xml 与 /logos/。</p>');
 
   // ---- Export quality label rule ----
   var labelPresets = [

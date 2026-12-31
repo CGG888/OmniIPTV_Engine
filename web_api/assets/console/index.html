@@ -806,6 +806,12 @@
         </div>
         <div id="portalDataMeta" class="op-data-meta note">数据来源读取中…</div>
       </div>
+      <div class="op-hint" id="portalDataHelp" style="margin:10px 0 0;line-height:1.7">
+          <b>使用说明</b><br>
+          ① <b>更新数据</b>：在输入框填写运营商数据包 JSON 的 URL（留空 = 使用内置数据），点击「更新数据」即可拉取并立即生效，无需重启主程序；拉取/校验失败会保留更新前的数据。也可用「导出数据包」备份当前档案、地区条目与全国目录，或用「导入数据包」从本地 JSON 文件校验后导入。<br>
+          ② <b>地区支持开关</b>：地区条目中的「已支持」决定该省市运营商能否被线路绑定与新增来源使用。若查询结果显示「暂不支持」，点击「编辑地区条目」，在弹窗中打开「已支持」开关并保存，即可自行启用该城市运营商；线路绑定选择到不支持的省市运营商时会弹窗提示并引导到这里开启。<br>
+          ③ 若某个省市运营商没有地区条目，可点击右上角「＋ 新增地区」补充省份/城市/运营商/门户档案后再开启支持；门户档案决定该地区的抓取协议与端点，需与当地运营商匹配。
+        </div>
       <div class="op-filter-bar">
         <label class="field"><span>省份</span><select id="opProvince"><option value="">请选择省份</option></select></label>
         <label class="field"><span>城市</span><select id="opCity" disabled><option value="">请先选择省份</option></select></label>
@@ -815,7 +821,7 @@
       </div>
       <div id="opEmpty" class="op-empty">
         <div class="op-empty-title">选择省份、城市与运营商后查看运营商数据</div>
-        <div class="op-empty-sub">数据来自省市支持目录与门户档案；支持状态、鉴权类型与端点信息会在这里汇总展示。</div>
+        <div class="op-empty-sub">数据来自省市支持目录与门户档案；若条目显示「暂不支持」，点击「编辑地区条目」打开「已支持」开关并保存即可启用。</div>
       </div>
       <div id="opData" style="display:none">
         <div class="op-data-grid">
@@ -1023,7 +1029,7 @@
             </div>
             <div class="iptv-auto-controls">
               <label class="iptv-auto-switch" title="启用后参与定时抓取；关闭后保留配置，但不再自动抓取">
-                <span class="switch"><input type="checkbox" id="iptvEnabled" checked><span></span></span>
+                <span class="switch"><input type="checkbox" id="iptvEnabled"><span></span></span>
                 <span>启用</span>
               </label>
               <label class="iptv-auto-interval" for="iptvInterval">
@@ -1158,8 +1164,8 @@
                   <input type="text" id="iptvDefaultTz" spellcheck="false" placeholder="UTC / UTC+8 / UTC+5:30">
                 </div>
                 <div class="iptv-field">
-                  <label class="iptv-label" for="iptvFcc">FCC 服务器 <span class="iptv-optional">可选</span></label>
-                  <input type="text" id="iptvFcc" spellcheck="false" placeholder="ip:port；留空由网关自动探测">
+                  <label class="iptv-label" for="iptvFcc">FCC 服务器 <span class="iptv-optional">官方源以门户公告为准，自动更新</span></label>
+                  <input type="text" id="iptvFcc" spellcheck="false" placeholder="ip:port；留空由网关自动探测（门户公告会覆盖并自动保存）">
                 </div>
               </div>
               <div class="iptv-switch-row">

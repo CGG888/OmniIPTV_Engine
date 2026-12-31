@@ -69,6 +69,7 @@
 - [x] 5. 提交推送 main → GitHub Actions 编译验证
 
 ## Review
+- 2027-01-01 03:57：本轮完成。WSL check 通过、test 522 passed / 0 failed；mipsel 构建 sha256 e638be19…；部署 12.12.12.254（配置备份 pre-fcc-m3u-20270101-035226，export_style=legacy）；验证：M3U 默认 legacy（/http/ 368、/rtp/ 344、/play/ 0）、?style=play 全 key；FCC 人为改错后抓取自动更新回门户值 124.232.149.47:15970（source=portal，stored=true）；CDP 验证线路绑定每次联动、不支持弹窗、默认启用关闭、运营商数据说明展示。
 - 2027-01-01 03:22：阶段3 文档同步完成（开发参考/文档更新日志/经验与教训/任务台账/todo）；最终回归：设备 /api/health 200，接口 #1 官方源抓取 210 频道、#2 补全源抓取 423 频道且绑定为空，/rtp FCC 与 /play 200，控制台三级联动与补全源校验 CDP 实测通过；提交 1eeb881、734d899 已推 github/main。
 - 2027-01-01 03:19：阶段2 控制台完成。运营商地区改为省/市/运营商三级联动（默认广东/东莞/电信，支持编辑回填含运营商匹配，修复首轮回填 mobile 误选）；补全源线路必选、未选线路保存前端拦截、卡片展示关联线路/拉取网络（外部公网）/播放网络（专网网卡）；WSL check/test 520 passed；mipsel 构建（sha256 cd47e8718a679a384e11df34bd3b3eaffcdee8ffe2f90151a7dc0950ffb9e8a2）；部署 12.12.12.254 后无头 Chrome CDP 实测：默认 GD/441900/telecom、切 HN 联动城市与运营商、编辑 #1 回填 HN/430700/telecom、编辑 #2 回填 supplement/line=1/telecom、未选线路保存提示“请选择关联线路：补全源必须绑定运营商专网线路”。回滚备份沿用 /root/omni-backups/pre-supp-egress-20270101-025005。
 - 2027-01-01 02:55：阶段1 后端网络路径拆分完成。WSL cargo check --workspace --all-targets --locked 通过、cargo test --workspace --locked 520 passed / 0 failed（62+133+10+314+1）；mipsel 交叉编译成功（15,156,552 B，sha256 64fb6eac1b6156ce97426cfecf86f3140011ec392070a5ba2f369c67efc2c417，Soft float / 0 FPU）；部署 12.12.12.254（备份 /root/omni-backups/pre-supp-egress-20270101-025005），迁移后补全源 #2 bind_interface/dns_server 清空、line_id=1 保留；实机验证补全源抓取 apply=0 成功 423 频道约 3.0s（走默认公网）、官方源 #1 apply=0 成功 210 频道 2.8s、/rtp FCC 流 200、/play/201500000063 200、PATCH 补全源绑定网卡返回 400；未改 UI（阶段2）。
@@ -6928,5 +6929,18 @@ Issue #4 / #5 与 README、地区支持说明缺少海南/上海适配器与 5 �
 - [x] 3. [ui]：阶段2 控制台——新增运营商来源改省市运营商三级联动；补全源线路绑定必选并展示“拉取外部公网/播放线路专网”；列表卡片与提示同步
 - [x] 4. [verify]：阶段2 WSL 校验 + 构建 + 部署 12.12.12.254，验证联动选择、保存回读、补全源绑定与抓取
 - [x] 5. [docs]：阶段3 文档同步（开发参考/文档更新日志/任务台账/todo）并做最终回归验证
+
+## Review
+
+
+# 控制台联动/运营商数据说明/M3U默认风格/FCC自动更新（2027-01-01）
+
+## 背景
+线路绑定选省市运营商时门户档案需每次联动并在不支持时弹窗；运营商数据页补充支持开启与数据更新说明；新增运营商来源默认不启用；官方接口 FCC 应随门户公告自动更新；M3U 默认风格不应与 Key 模式相同，需覆盖 HTTP/RTSP 单播。
+
+## 任务清单
+- [x] 1. [ui]：线路绑定省市运营商每次变更联动门户档案（新建/编辑），不支持弹窗引导；运营商数据页使用说明与支持开启指引；新增运营商来源默认不启用
+- [x] 2. [core]：官方接口 FCC 门户公告优先并自动更新持久化；M3U 默认风格改 legacy 并补充 HTTP/RTSP 单播导出测试与说明
+- [x] 3. [verify]：WSL check/test + mipsel 构建 + 部署 12.12.12.254，CDP/接口/日志验证并同步文档
 
 ## Review

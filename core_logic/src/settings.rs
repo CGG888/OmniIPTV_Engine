@@ -278,7 +278,10 @@ pub struct PlaybackSettings {
 }
 
 fn default_export_style() -> String {
-    "play".to_string()
+    // Default export keeps the classic engine-proxied operator URLs (HTTP and
+    // RTSP unicast stay distinct under /http/ and /rtsp/). The /play key mode
+    // is an explicit opt-in (`?style=play` or export_style = "play").
+    "legacy".to_string()
 }
 
 fn default_symbolic_enabled() -> bool {

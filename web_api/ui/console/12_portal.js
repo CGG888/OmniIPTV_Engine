@@ -119,6 +119,54 @@
     sel.innerHTML = html;
     sel.value = cur || "";
   }
+  // Keep the portal-profile select in sync with the chosen province / city /
+  // operator on every change (both new and edit). When the region entry is
+  // missing or marked unsupported, tell the operator how to enable it in
+  // 「运营商数据」 instead of silently keeping a stale profile.
+  function syncLineProfileFromRegion(showAlert) {
+    var prov = el("portalLineProvince") ? el("portalLineProvince").value : "";
+    var city = el("portalLineCity") ? el("portalLineCity").value : "";
+    var op = el("portalLineOperator") ? el("portalLineOperator").value : "";
+    var level = el("portalLineLevel") ? el("portalLineLevel").value : "city";
+    if (!prov || !op) return;
+    if (level === "city" && !city) return;
+    var r = null;
+    if (city) {
+      r = regions.find(function (x) {
+        return x.province_code === prov && x.city_code === city && x.operator === op;
+      });
+    }
+    if (!r) {
+      r = regions.find(function (x) {
+        return x.province_code === prov && !x.city_code && x.operator === op;
+      });
+    }
+    if (!r) {
+      r = regions.find(function (x) {
+        return x.province_code === prov && x.operator === op;
+      });
+    }
+    if (!r) {
+      fillLineProfileSelect("");
+      if (showAlert) {
+        window.alert(
+          "未找到对应的省市运营商地区条目，无法联动门户档案。\n\n" +
+          "请前往「运营商数据」选择相同省份/城市/运营商，点击「编辑地区条目」新增或编辑条目并选择门户档案，然后打开「已支持」开关并保存。"
+        );
+      }
+      return;
+    }
+    fillLineProfileSelect(r.profile_id || "");
+    if (!r.supported && showAlert) {
+      window.alert(
+        "该省市运营商暂不支持：" + (r.province_name || prov) + " · " +
+        (r.city_name || city || "全省默认") + " · " + opLabel(op) + "。\n\n" +
+        "请前往「运营商数据」选择相同省份/城市/运营商，点击「编辑地区条目」，打开「已支持」开关并保存后再使用；" +
+        "也可参考现有模板自测后反馈到 Issue #4。"
+      );
+    }
+  }
+
   function fillRelationSelects() {
     fillProvinceSelect("portalProfileProvince", el("portalProfileProvince") ? el("portalProfileProvince").value : "", "（选择归属省份）");
     fillProvinceSelect("portalRegionProvince", el("portalRegionProvince") ? el("portalRegionProvince").value : "", "（选择省份）");
@@ -885,24 +933,22 @@
     });
     if (el("portalLineOperator")) el("portalLineOperator").addEventListener("change", function () {
       if (el("portalLineEditorLogo")) el("portalLineEditorLogo").innerHTML = opLogo(this.value);
-      fillLineCitySelect(el("portalLineProvince").value, this.value, "", el("portalLineLevel").value);
+      fillLineCitySelect(el("portalLineProvince").value, this.value, el("portalLineCity").value, el("portalLineLevel").value);
       refreshLineInterfaceSelects(this.value, {});
+      syncLineProfileFromRegion(true);
     });
     if (el("portalLineProvince")) el("portalLineProvince").addEventListener("change", function () {
       fillLineCitySelect(this.value, el("portalLineOperator").value, "", el("portalLineLevel").value);
+      if (!el("portalLineCity").value) fillLineProfileSelect("");
+      syncLineProfileFromRegion(true);
     });
     if (el("portalLineLevel")) el("portalLineLevel").addEventListener("change", function () {
       fillLineCitySelect(el("portalLineProvince").value, el("portalLineOperator").value, el("portalLineCity").value, this.value);
       if (this.value === "province") el("portalLineCity").value = "";
+      syncLineProfileFromRegion(true);
     });
     if (el("portalLineCity")) el("portalLineCity").addEventListener("change", function () {
-      if (el("portalLineProfile").value) return;
-      var r = regions.find(function (x) {
-        return x.province_code === el("portalLineProvince").value &&
-          x.city_code === el("portalLineCity").value &&
-          x.operator === el("portalLineOperator").value;
-      });
-      if (r && r.profile_id) fillLineProfileSelect(r.profile_id);
+      syncLineProfileFromRegion(true);
     });
     if (el("portalRegionProvince")) el("portalRegionProvince").addEventListener("change", function () {
       var code = this.value;

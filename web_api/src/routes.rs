@@ -488,13 +488,39 @@ mod tests {
         app.call(request).await.unwrap().status()
     }
 
-    /// Both export styles stay available, but `legacy` (raw operator URLs) is
-    /// opt-in: with the safe default `play`, anonymous `?style=legacy` is
-    /// refused for M3U/JSON/TXT, while `play` works; explicit config
-    /// `export_style="legacy"` or an admin token allow it.
+    /// Default export style is `legacy` (engine-proxied operator URLs, with
+    /// HTTP and RTSP unicast kept on their own /http/ and /rtsp/ paths); the
+    /// keyed `play` style is opt-in via `?style=play` or config
+    /// `export_style="play"`. When config explicitly selects `play`, anonymous
+    /// `?style=legacy` is refused while an admin token can still preview it.
     #[tokio::test]
-    async fn legacy_export_is_opt_in_for_m3u_json_and_txt() {
+    async fn default_export_is_legacy_and_play_is_opt_in() {
         let (state, path) = test_state().await;
+        let app = create_router(state.clone());
+        for uri in ["/iptv.m3u", "/iptv.json", "/iptv.txt"] {
+            assert_eq!(get_status(&app, uri).await, StatusCode::OK, "{uri}");
+            assert_eq!(
+                get_status(&app, &format!("{uri}?style=legacy")).await,
+                StatusCode::OK,
+                "{uri}?style=legacy"
+            );
+            assert_eq!(
+                get_status(&app, &format!("{uri}?style=play")).await,
+                StatusCode::OK,
+                "{uri}?style=play"
+            );
+        }
+        drop(app);
+        drop(state);
+        let _ = std::fs::remove_file(path);
+
+        // Explicit `play` config: default endpoint uses play, anonymous legacy
+        // is refused.
+        let (state, path) = test_state_with(|s| {
+            s.server.admin_token_mode = "off".into();
+            s.playback.export_style = "play".into();
+        })
+        .await;
         let app = create_router(state.clone());
         for uri in ["/iptv.m3u", "/iptv.json", "/iptv.txt"] {
             assert_eq!(get_status(&app, uri).await, StatusCode::OK, "{uri}");
@@ -513,36 +539,12 @@ mod tests {
         drop(state);
         let _ = std::fs::remove_file(path);
 
-        // Explicit operator confirmation in config.toml re-enables anonymous
-        // legacy for every export endpoint (and play remains available).
-        let (state, path) = test_state_with(|s| {
-            s.server.admin_token_mode = "off".into();
-            s.playback.export_style = "legacy".into();
-        })
-        .await;
-        let app = create_router(state.clone());
-        for uri in ["/iptv.m3u", "/iptv.json", "/iptv.txt"] {
-            assert_eq!(get_status(&app, uri).await, StatusCode::OK, "{uri}");
-            assert_eq!(
-                get_status(&app, &format!("{uri}?style=legacy")).await,
-                StatusCode::OK,
-                "{uri}?style=legacy"
-            );
-            assert_eq!(
-                get_status(&app, &format!("{uri}?style=play")).await,
-                StatusCode::OK,
-                "{uri}?style=play"
-            );
-        }
-        drop(app);
-        drop(state);
-        let _ = std::fs::remove_file(path);
-
-        // Default play + admin token: anonymous legacy is still 403, an
+        // Play config + admin token: anonymous legacy is still 403, an
         // authenticated preview with the token is allowed.
         let (state, path) = test_state_with(|s| {
             s.server.admin_token_mode = "all".into();
             s.server.admin_token = Some("secret-token".into());
+            s.playback.export_style = "play".into();
         })
         .await;
         let app = create_router(state.clone());

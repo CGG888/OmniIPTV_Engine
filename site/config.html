@@ -370,7 +370,7 @@ strict_ts_probe = true
               <thead><tr><th>键</th><th>示例 / 默认值</th><th>说明</th><th>接线与生效时机</th></tr></thead>
               <tbody>
                 <tr><td><code>symbolic_enabled</code></td><td>示例 <code>true</code></td><td>符号播放入口总开关：控制 <code>/play/&lt;频道key&gt;[/&lt;源key&gt;]</code> 与 keyed 导出；关闭时相关入口返回 404。</td><td><span class="state state--ok">已接线</span> 重启生效；控制台可调。</td></tr>
-                <tr><td><code>export_style</code></td><td>示例 <code>"play"</code>；可选 <code>legacy</code> / <code>play</code></td><td>默认导出风格：<code>legacy</code> 输出运营商原始地址（经引擎改写），<code>play</code> 输出稳定 key 短地址（需 <code>symbolic_enabled=true</code>）；导出仍可用 <code>?style=</code> 临时切换。</td><td><span class="state state--ok">已接线</span> 重启生效。</td></tr>
+                <tr><td><code>export_style</code></td><td>默认 <code>"legacy"</code>；可选 <code>legacy</code> / <code>play</code></td><td>默认导出风格：<code>legacy</code> 输出运营商原始地址（经引擎改写），<code>play</code> 输出稳定 key 短地址（需 <code>symbolic_enabled=true</code>）；导出仍可用 <code>?style=</code> 临时切换。</td><td><span class="state state--ok">已接线</span> 重启生效。</td></tr>
                 <tr><td><code>include_https</code></td><td>示例 <code>false</code></td><td>keyed 导出是否包含 <code>https://</code> 直连源；引擎无 TLS 代理，默认跳过。</td><td><span class="state state--ok">已接线</span> 重启生效。</td></tr>
               </tbody>
             </table>
@@ -792,7 +792,7 @@ legacy_migration = true             <span class="comment"># 启动时把旧单�
 
 [playback]
 symbolic_enabled = true             <span class="comment"># /play 与 keyed 导出总开关</span>
-export_style = "play"               <span class="comment"># legacy | play</span>
+export_style = "legacy"             <span class="comment"># legacy | play</span>
 include_https = false               <span class="comment"># keyed 导出默认跳过 https 直连源</span>
 
 [timeshift]                         <span class="comment"># 只启用回看参数改写；不启用未接线的时移 Router</span>

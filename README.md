@@ -46,7 +46,7 @@
 | 🏷️ | **画质标签与探测（探测默认关闭）** | 每源尾标统一 `<运营商>-<模式>-<画质>`（如 `电信-组播-HD`；无运营商时省略为 `组播-HD`，不含帧率）：抓取 / 导入已带标签直接使用，无标签源通过流内 SPS 实测补缺（H.264 / HEVC 原生解析，支持组播 / RTSP 单播 / FCC 快启 / HLS）；`POST /api/channels/:id/quality-probe` 与批量端点默认只补缺、`?all=1` 全量重测（原标签保留为 `portal_tag`）；`[network] quality_probe_enabled` / `quality_probe_timeout_ms` / `quality_probe_concurrency` 可在设置页热调；启动时自动把旧 `<模式>-<画质>-<NN>fps` 尾标规范化为新格式 |
 | 🎞️ | **视频快照（默认关闭）** | 播放器在播放地址带 `X-Request-Snapshot: 1` / `Accept: image/jpeg` / `?snapshot=1` 返回 JPEG 预览图，失败自动回落播放流；需外置 `ffmpeg`，`[snapshot]` 可调并发、超时、缓存与缩放 |
 | 🖥️ | **控制台 / 状态页** | `/console` 管频道（编辑、编辑锁、合并重复频道）、运营商鉴权与定时抓取、EPG / 台标、播放与网络设置（含流资源约束）、配置备份恢复；`/status` 看实时播放会话、流量、设备负载与回看改写；二者编译期内嵌 |
-| 🔒 | **安全边界** | 管理鉴权 `off` / `write`（默认） / `all`，未配置 token 时受保护请求 fail-closed；接口列表/详情、预览与导出脱敏；匿名上游仅允许公网目标（可配 `upstream_private_allowlist` CIDR 白名单），DNS/重定向后复验，剥离 `Cookie` / `Authorization` / `Proxy-Authorization`，`max_concurrent_upstreams=128`；默认导出 `play` 隐藏原始上游凭据；日志敏感 query 打码 |
+| 🔒 | **安全边界** | 管理鉴权 `off` / `write`（默认） / `all`，未配置 token 时受保护请求 fail-closed；接口列表/详情、预览与导出脱敏；匿名上游仅允许公网目标（可配 `upstream_private_allowlist` CIDR 白名单），DNS/重定向后复验，剥离 `Cookie` / `Authorization` / `Proxy-Authorization`，`max_concurrent_upstreams=128`；Key 模式（`play`）可隐藏原始上游凭据；日志敏感 query 打码 |
 | 🧩 | **OpenWrt 集成** | LuCI「服务 → OmniIPTV」壳：起停、自启、改端口、看 token、检查更新 / 在线升级、卸载；`.ipk`（opkg / iStoreOS）与 `.apk`（OpenWrt 25.12+）双格式；静态 musl 二进制；一键安装脚本与局域网镜像 / 离线目录回退 |
 
 ## 🧪 实测与支持环境
@@ -149,7 +149,7 @@ systemctl daemon-reload && systemctl enable --now omniiptv-engine
 | TXT 列表 | `/iptv.txt` | 纯文本 `频道名,URL`，默认 `分组,#genre#`；不支持回看/台标/EPG |
 | EPG | `/epg.xml`（或 `/epg.xml.gz`） | XMLTV；M3U 头里已写 `x-tvg-url` |
 
-导出地址保留 `legacy` 与 `play` 两种风格：`?style=legacy|play` 可强制指定；不带时跟随 `[playback] export_style`（默认 `play`=`/play/<频道key>[/<源key>]` 短地址，隐藏运营商地址/账号参数，需 `symbolic_enabled=true`）；`legacy`=引擎代理的运营商原始地址/参数（显式配置 `export_style="legacy"` 或关闭 `symbolic_enabled` 才匿名输出；默认 play 下匿名访问 `?style=legacy` 返回 403，需管理员 token）。控制台「对外接口」提供 6 个入口（M3U/JSON/TXT × 默认/Key 模式）并各有独立开关。
+导出地址保留 `legacy` 与 `play` 两种风格：`?style=legacy|play` 可强制指定；不带时跟随 `[playback] export_style`（默认 `legacy`=引擎代理的运营商原始地址/参数：组播 `/rtp/`、HTTP 单播 `/http/`、RTSP 单播 `/rtsp/`）；`play`=`/play/<频道key>[/<源key>]` 短地址（隐藏运营商地址/账号参数，需 `symbolic_enabled=true`，用 `?style=play` 或显式 `export_style="play"` 启用；显式 play 下匿名访问 `?style=legacy` 返回 403，需管理员 token）。控制台「对外接口」提供 6 个入口（M3U/JSON/TXT × 默认/Key 模式）并各有独立开关。
 
 M3U / JSON / TXT 支持 `?style=legacy|play`、`?region=<地区码>`（旧账号服务地区筛选）、`?operator=` / `?line=` / `?profile=` / `?province=` / `?city=` / `?include_untagged=1` 与 `?base=`；M3U 另有 `?simple=1` 简版、`?name=indexed`，TXT 支持 `?group=0` 关闭分组头。回看需要播放器支持 `catchup` / `catchup-source` 模板（SrcBox、Televizo 等），细节见 [使用参考](tasks/docs/使用参考.md)。
 
@@ -160,7 +160,7 @@ M3U / JSON / TXT 支持 `?style=legacy|play`、`?region=<地区码>`（旧账号
 - 改 `config.toml` 后需**重启进程**；控制台「设置」页里的网络热参数与端口可即时生效（保存后按提示重启）。
 - 管理鉴权在 `[server] admin_token_mode`（`off` / `write` / `all`），默认 `write` 且未配置 token 时受保护请求 fail-closed；建议在控制台「设置 → 服务器 / 网络参数」生成高强度 `admin_token` 并按需设为 `all`。
 - 地方补全源同样关联运营商与线路（表单可选，留空自动继承同服务地区唯一官方源；抓取源落库 `operator/line_id/line_key`，仅补全对应运营商+线路的频道）；运营商官方源在控制台「IPTV 接口」添加：默认走 `eds` 运营商鉴权，只需 IPTV 账号、密码与机顶盒 MAC；广东电信默认 EDS 为 `eds.iptv.gd.cn:8082`，**广州填服务地区 `GZ`、东莞填 `DG`**（来源地区可留空或同值）；湖南电信选 `hn`（专网免账号，`bind_interface` 指向 IPTV 口）；GD / HN / SC 电信匹配范围已开放全省（四川仅匹配开放、HWCTC 适配待接入），其他地区可覆盖 EDS 地址、绑定网卡与运营商 DNS，详见[地区支持说明](tasks/docs/地区支持说明.md)。
-- 可选 `[playback]`（默认 `symbolic_enabled = true`、`export_style = "play"`、`include_https = false`）：提供 `/play/<频道key>[/<源key>]` 符号播放地址，默认导出短地址（运营商地址/账号参数由引擎注入、不再出现在列表）。旧地址与 `legacy` 原始地址导出始终保留：把 `export_style` 设为 `"legacy"` 即可显式启用匿名 legacy（也可由管理员 token 预览 `?style=legacy`）。控制台「对外接口」可按入口独立开关 6 种导出。
+- 可选 `[playback]`（默认 `symbolic_enabled = true`、`export_style = "legacy"`、`include_https = false`）：默认导出引擎代理的原始地址（HTTP/RTSP 单播分别走 `/http/`、`/rtsp/`）；`play` 模式提供 `/play/<频道key>[/<源key>]` 符号播放地址并隐藏运营商地址/账号参数，用 `?style=play` 或显式 `export_style = "play"` 启用。控制台「对外接口」可按入口独立开关 6 种导出。
 - 公开媒体数据面资源约束：`[network] stream_idle_timeout_secs`（默认 30 秒，0 关闭）、`stream_slow_min_kbps`（默认 32 kbit/s，0 关闭）、`stream_slow_grace_secs`（默认 15 秒）；只按无进展/滑动窗口平均吞吐断开慢或死客户端，合法直播长连接不会因总时长被误杀。
 
 回看 / 时移、常见问题、接口一览、架构与鉴权细节见 [使用参考](tasks/docs/使用参考.md)。

@@ -427,6 +427,6 @@ max_files = 5
 # 旧 `/rtp/<ip:port>`、`/rtsp/<host>/<path>`、`/http/<host>/<path>` 始终保留。
 [playback]
 symbolic_enabled = true           # 总开关：/play 路由与 keyed 导出
-export_style = "play"             # 默认导出风格：legacy=运营商原始地址 | play=key 短地址（需 symbolic_enabled=true）
+export_style = "legacy"           # 默认导出风格：legacy=引擎代理原始地址（HTTP/RTSP 单播分路径） | play=key 短地址（需 symbolic_enabled=true）
                                   # 控制台“对外接口”对 M3U/JSON/TXT 的默认/Key 入口各有独立开关（settings 表）
 include_https = false             # keyed 导出默认跳过 https 直连源（无 TLS 代理，引擎不在链路）

@@ -632,7 +632,8 @@
 
   function resetForm() {
     fillForm({});
-    el("iptvEnabled").checked = true;
+    // New sources start disabled; operators enable them explicitly after saving.
+    el("iptvEnabled").checked = false;
     refreshPlaceholders();
     if (el("iptvList")) el("iptvList").scrollIntoView({ block: "nearest" });
   }
@@ -759,7 +760,8 @@
           ? "固定分组：" + (it.group_title || "未填写") : "按频道名自动归类");
         if (it.effective_fcc_server) {
           fact("FCC 服务器", it.effective_fcc_server +
-            (it.fcc_server_source === "official" ? "（跟随官方源）" : ""));
+            (it.fcc_server_source === "official" ? "（跟随官方源）"
+              : (it.fcc_server_source === "portal" ? "（门户公告自动更新）" : "")));
         }
       }
       fact("最近尝试", fmtTime(it.last_fetch_at_ms));
@@ -854,7 +856,7 @@
     if (d.fcc_server) {
       var fccSrc = {
         manual: "手填",
-        portal: "官方公告/清单",
+        portal: "官方公告/清单（自动更新）",
         derived: "由媒体服务器推导",
         official: "跟随官方源"
       }[d.fcc_server_source] || "";

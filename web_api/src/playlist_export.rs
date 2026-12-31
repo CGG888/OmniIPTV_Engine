@@ -2868,6 +2868,16 @@ mod tests {
             engine_url("http://10.0.0.5:8080/a.ts?playseek=1", BASE),
             "http://192.168.1.1:8080/http/10.0.0.5:8080/a.ts?playseek=1"
         );
+        // RTSP unicast stays distinct from HTTP on the engine's /rtsp/ route
+        // (default port 554 when omitted) and keeps its query/catch-up params.
+        assert_eq!(
+            engine_url("rtsp://10.0.0.6/PLTV/x.smil?playseek=1", BASE),
+            "http://192.168.1.1:8080/rtsp/10.0.0.6:554/PLTV/x.smil?playseek=1"
+        );
+        assert_eq!(
+            engine_url("rtsp://10.0.0.6:554/PLTV/x.smil", BASE),
+            "http://192.168.1.1:8080/rtsp/10.0.0.6:554/PLTV/x.smil"
+        );
     }
 
     #[test]
@@ -3669,7 +3679,7 @@ mod tests {
         let _ = std::fs::remove_file(path);
     }
     #[test]
-    fn legacy_export_requires_explicit_setting_or_admin_token() {
+    fn legacy_export_is_default_and_play_config_requires_admin_for_legacy() {
         use crate::admin_token::{AdminToken, Mode};
         use axum::http::HeaderMap;
         use omni_core_logic::settings::PlaybackSettings;
@@ -3677,12 +3687,18 @@ mod tests {
         let admin = AdminToken::new(Mode::All, "secret-token");
         let headers = HeaderMap::new();
 
-        // Safe defaults (`play`): anonymous legacy is refused; an admin token
-        // (query/cookie/UA) or an explicit config setting allows it.
+        // Default config is legacy: anonymous legacy is allowed out of the box.
         let defaults = PlaybackSettings::default();
-        assert!(!legacy_export_permitted(&defaults, &admin, &headers, None));
+        assert_eq!(defaults.effective_export_style(), "legacy");
+        assert!(legacy_export_permitted(&defaults, &admin, &headers, None));
+
+        // Explicit play config: anonymous legacy is refused; an admin token
+        // (query/cookie) allows it.
+        let mut play = PlaybackSettings::default();
+        play.export_style = "play".to_string();
+        assert!(!legacy_export_permitted(&play, &admin, &headers, None));
         assert!(legacy_export_permitted(
-            &defaults,
+            &play,
             &admin,
             &headers,
             Some("style=legacy&admin_token=secret-token")
@@ -3693,25 +3709,16 @@ mod tests {
             "omniiptv_admin_token=secret-token".parse().unwrap(),
         );
         assert!(legacy_export_permitted(
-            &defaults,
+            &play,
             &admin,
             &cookie_headers,
             Some("style=legacy")
         ));
         assert!(!legacy_export_permitted(
-            &defaults,
+            &play,
             &admin,
             &headers,
             Some("style=legacy&admin_token=wrong")
-        ));
-
-        let mut confirmed = PlaybackSettings::default();
-        confirmed.export_style = "legacy".to_string();
-        assert!(legacy_export_permitted(
-            &confirmed,
-            &AdminToken::new(Mode::All, ""),
-            &headers,
-            None
         ));
 
         let mut forced = PlaybackSettings::default();

@@ -3591,24 +3591,17 @@ async fn capture(state: &Arc<AppState>, draft: &Draft) -> Result<CaptureResult, 
         (channels, body, codec, final_url, None)
     };
     let mut effective = draft.clone();
+    let stored_fcc = effective.fcc_server.clone();
+    let announced_fcc = portal_fcc.or_else(|| parse_portal_fcc_server(&body));
+    let derived_fcc = derive_fcc_from_media_host(&channels);
+    let (picked_fcc, picked_source) =
+        pick_capture_fcc(&effective.role, &stored_fcc, announced_fcc, derived_fcc);
     let mut fcc_server = None;
     let mut fcc_source = "";
-    if !effective.fcc_server.trim().is_empty() {
-        fcc_server = Some(effective.fcc_server.clone());
-        fcc_source = "manual";
-    } else if let Some(f) = portal_fcc.or_else(|| parse_portal_fcc_server(&body)) {
-        // Announcement (or the per-channel Hunan `ChannelFCCIP/Port` query)
-        // beats the media-host guess.
+    if let Some(f) = picked_fcc {
         effective.fcc_server = f.clone();
         fcc_server = Some(f);
-        fcc_source = "portal";
-    } else if let Some(f) = derive_fcc_from_media_host(&channels) {
-        // Guangdong Telecom publishes no FCC server at all; the FCC service is
-        // the unicast media host on :8027, which is what the community setup
-        // guides use for this province.
-        effective.fcc_server = f.clone();
-        fcc_server = Some(f);
-        fcc_source = "derived";
+        fcc_source = picked_source;
     }
     if fcc_source == "derived" {
         tracing::info!(
@@ -3628,36 +3621,75 @@ async fn capture(state: &Arc<AppState>, draft: &Draft) -> Result<CaptureResult, 
     })
 }
 
-/// Persist a captured FCC server when the interface has none configured yet.
-/// The `WHERE trim(fcc_server) = ''` guard keeps a value the operator typed in
-/// while the capture was running (`manual` never reaches here). Detections that
-/// came from the announcement or the media-host derivation are both stored —
-/// the response/`fcc_source` tells the console where the value came from.
+/// Choose the FCC server for one capture.
+///
+/// * A supplement keeps its explicit `fcc_server` as a manual override;
+/// * An official interface always follows the portal announcement (and
+///   persists it on fetch), so a rotated FCC address/port updates itself;
+/// * Stored values are only fallbacks when the portal announces nothing, and
+///   the media-host derivation only fills an otherwise empty value.
+fn pick_capture_fcc(
+    role: &str,
+    stored: &str,
+    announced: Option<String>,
+    derived: Option<String>,
+) -> (Option<String>, &'static str) {
+    let stored = stored.trim();
+    let supplement = role.trim().eq_ignore_ascii_case("supplement");
+    if supplement && !stored.is_empty() {
+        return (Some(stored.to_string()), "manual");
+    }
+    if let Some(f) = announced {
+        return (Some(f), "portal");
+    }
+    if !stored.is_empty() {
+        return (Some(stored.to_string()), "manual");
+    }
+    if let Some(f) = derived {
+        return (Some(f), "derived");
+    }
+    (None, "")
+}
+
+/// Persist a captured FCC server. Portal announcements are authoritative for
+/// official interfaces (even when a previous value is stored, so a changed FCC
+/// address/port auto-updates); derived values only fill an empty field, and
+/// manual/official-inherited values are never written.
 async fn persist_detected_fcc(
     db: &sqlx::SqlitePool,
     id: i64,
     fcc: &Option<String>,
     source: &str,
 ) -> bool {
-    // `official` means "follow the operator interface at playback/refresh time".
-    // Copying that value into this row would freeze the inheritance and turn it
-    // into a manual-looking override when the official account later changes.
     if source == "manual" || source == "official" {
         return false;
     }
     let Some(fcc) = fcc.as_deref().map(str::trim).filter(|s| !s.is_empty()) else {
         return false;
     };
-    match sqlx::query(
-        "UPDATE iptv_interfaces SET fcc_server = ?, updated_at_ms = ? \
-         WHERE id = ? AND trim(fcc_server) = ''",
-    )
-    .bind(fcc)
-    .bind(now_ms())
-    .bind(id)
-    .execute(db)
-    .await
-    {
+    let result = if source == "portal" {
+        sqlx::query(
+            "UPDATE iptv_interfaces SET fcc_server = ?, updated_at_ms = ? \
+             WHERE id = ? AND TRIM(fcc_server) <> ?",
+        )
+        .bind(fcc)
+        .bind(now_ms())
+        .bind(id)
+        .bind(fcc)
+        .execute(db)
+        .await
+    } else {
+        sqlx::query(
+            "UPDATE iptv_interfaces SET fcc_server = ?, updated_at_ms = ? \
+             WHERE id = ? AND trim(fcc_server) = ''",
+        )
+        .bind(fcc)
+        .bind(now_ms())
+        .bind(id)
+        .execute(db)
+        .await
+    };
+    match result {
         Ok(r) if r.rows_affected() > 0 => {
             tracing::info!("iptv interface {} stored detected FCC server {}", id, fcc);
             true
@@ -6052,6 +6084,85 @@ mod tests {
             manual.rows[0]["sources"][0],
             "rtp://239.1.2.3:5146?fcc=203.0.113.1:8027"
         );
+    }
+
+    #[test]
+    fn capture_fcc_policy_lets_official_follow_portal_announcements() {
+        // Official: portal announcement wins over a stale stored value.
+        let (fcc, src) = pick_capture_fcc(
+            "official",
+            "124.232.149.47:15970",
+            Some("203.0.113.9:8027".into()),
+            Some("198.51.100.1:8027".into()),
+        );
+        assert_eq!(fcc.as_deref(), Some("203.0.113.9:8027"));
+        assert_eq!(src, "portal");
+        // Official without an announcement keeps the stored value, then derived.
+        let (fcc, src) = pick_capture_fcc(
+            "official",
+            "124.232.149.47:15970",
+            None,
+            Some("198.51.100.1:8027".into()),
+        );
+        assert_eq!(fcc.as_deref(), Some("124.232.149.47:15970"));
+        assert_eq!(src, "manual");
+        let (fcc, src) = pick_capture_fcc("official", "", None, Some("198.51.100.1:8027".into()));
+        assert_eq!(fcc.as_deref(), Some("198.51.100.1:8027"));
+        assert_eq!(src, "derived");
+        // Supplement: explicit manual value still wins over an announcement.
+        let (fcc, src) = pick_capture_fcc(
+            "supplement",
+            "203.0.113.1:8027",
+            Some("203.0.113.9:8027".into()),
+            None,
+        );
+        assert_eq!(fcc.as_deref(), Some("203.0.113.1:8027"));
+        assert_eq!(src, "manual");
+    }
+
+    #[tokio::test]
+    async fn portal_fcc_update_overwrites_stored_value_but_derived_only_fills_empty() {
+        let pool = omni_core_logic::database::create_pool(
+            &omni_core_logic::database::DatabaseConfig::sqlite(":memory:"),
+        )
+        .await
+        .unwrap();
+        omni_core_logic::database::run_migrations(&pool)
+            .await
+            .unwrap();
+        sqlx::query(
+            "INSERT INTO iptv_interfaces (name, role, fcc_server, updated_at_ms)
+             VALUES ('off', 'official', '124.232.149.47:15970', 1)",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        let id = 1i64;
+        // A portal announcement replaces the stored value (auto-update).
+        assert!(
+            persist_detected_fcc(&pool, id, &Some("203.0.113.9:8027".into()), "portal").await
+        );
+        let stored: String = sqlx::query_scalar("SELECT fcc_server FROM iptv_interfaces WHERE id = ?")
+            .bind(id)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(stored, "203.0.113.9:8027");
+        // Same value again is a no-op; derived never overwrites a stored value.
+        assert!(
+            !persist_detected_fcc(&pool, id, &Some("203.0.113.9:8027".into()), "portal").await
+        );
+        assert!(
+            !persist_detected_fcc(&pool, id, &Some("198.51.100.1:8027".into()), "derived").await
+        );
+        assert!(!persist_detected_fcc(&pool, id, &Some("198.51.100.1:8027".into()), "manual").await);
+        let stored: String = sqlx::query_scalar("SELECT fcc_server FROM iptv_interfaces WHERE id = ?")
+            .bind(id)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(stored, "203.0.113.9:8027");
+        pool.close().await;
     }
 
     #[test]
