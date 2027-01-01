@@ -88,6 +88,7 @@ async fn rebuild_if_needed(state: &AppState) -> Result<Arc<ExportArtifact>, Stri
     let cfg = state.epg_runtime_cfg();
     let (from, to) = window_dates(cfg.prefetch_days, cfg.past_days);
     let (channels, programmes) = collect_export(&state.db, &from, &to).await?;
+    let (channels, programmes) = canonicalize_export(channels, programmes);
 
     let xml = render_xmltv(&channels, &programmes).into_bytes();
     // gzip (flate2 already a workspace dep, used by the scheduler decoder).
@@ -106,6 +107,44 @@ async fn rebuild_if_needed(state: &AppState) -> Result<Arc<ExportArtifact>, Stri
     *cache_cell().lock().unwrap() = Some(Arc::clone(&art));
     EXPORT_DIRTY.store(false, Ordering::SeqCst);
     Ok(art)
+}
+
+/// Rewrite XMLTV channel ids from stored operator/feed keys to the canonical
+/// channel key so they match the exported M3U `tvg-id` (`epg_channel_id` stays
+/// the internal provider key).
+fn canonicalize_export(
+    channels: Vec<omni_core_logic::epg_export::ExportChannel>,
+    mut programmes: Vec<omni_core_logic::epg_export::ExportProgramme>,
+) -> (
+    Vec<omni_core_logic::epg_export::ExportChannel>,
+    Vec<omni_core_logic::epg_export::ExportProgramme>,
+) {
+    use omni_core_logic::epg_export::ExportChannel;
+    use std::collections::{HashMap, HashSet};
+    let mut remap: HashMap<String, String> = HashMap::new();
+    let mut out: Vec<ExportChannel> = Vec::new();
+    let mut seen: HashSet<String> = HashSet::new();
+    for ch in channels {
+        let canonical = super::handlers::canonical_channel_key(&ch.name);
+        let new_id = if canonical.trim().is_empty() {
+            ch.id.clone()
+        } else {
+            canonical
+        };
+        remap.insert(ch.id.clone(), new_id.clone());
+        if seen.insert(new_id.clone()) {
+            out.push(ExportChannel {
+                id: new_id,
+                name: ch.name,
+            });
+        }
+    }
+    for p in &mut programmes {
+        if let Some(id) = remap.get(&p.channel_id) {
+            p.channel_id = id.clone();
+        }
+    }
+    (out, programmes)
 }
 
 fn gzip_body(xml: &[u8]) -> Result<Vec<u8>, String> {
@@ -198,6 +237,25 @@ pub async fn epg_xml_gz(
 mod window_tests {
     use super::window_dates_for;
     use omni_core_logic::epg_export::{render_xmltv, ExportChannel, ExportProgramme};
+
+    #[test]
+    fn canonicalize_export_rewrites_operator_ids_to_canonical_keys() {
+        use super::canonicalize_export;
+        use omni_core_logic::epg_export::{ExportChannel, ExportProgramme};
+        let channels = vec![
+            ExportChannel { id: "201500000063".into(), name: "CCTV-1综合".into() },
+            ExportChannel { id: "import-2".into(), name: "广州综合".into() },
+        ];
+        let programmes = vec![
+            ExportProgramme { channel_id: "201500000063".into(), title: "a".into(), description: None, start_epoch: 1, end_epoch: 2 },
+            ExportProgramme { channel_id: "import-2".into(), title: "b".into(), description: None, start_epoch: 3, end_epoch: 4 },
+        ];
+        let (ch, pr) = canonicalize_export(channels, programmes);
+        let ids: Vec<&str> = ch.iter().map(|c| c.id.as_str()).collect();
+        assert_eq!(ids, vec!["CCTV1", "广州综合"]);
+        assert_eq!(pr[0].channel_id, "CCTV1");
+        assert_eq!(pr[1].channel_id, "广州综合");
+    }
 
     #[test]
     fn past_window_covers_a_full_catchup_week() {

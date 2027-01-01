@@ -750,12 +750,21 @@ async fn load_channels_filtered(state: &AppState, filter: &ExportFilter) -> Vec<
                     reg_key.as_deref(),
                     reg_src.as_deref(),
                 );
+                // Public export `tvg-id` is always the canonical channel key;
+                // stored `epg_channel_id` keeps the operator/feed id for EPG
+                // matching and is never emitted as tvg-id.
+                let canonical = crate::handlers::canonical_channel_key(&name);
+                let out_tvg = if canonical.trim().is_empty() {
+                    tvg.filter(|t| !t.trim().is_empty())
+                } else {
+                    Some(canonical)
+                };
                 Some(OutChannel {
                     number,
                     name,
                     group: group.filter(|g| !g.trim().is_empty()),
                     logo: logo_abs.filter(|l| !l.trim().is_empty()),
-                    tvg: tvg.filter(|t| !t.trim().is_empty()),
+                    tvg: out_tvg,
                     sources: urls,
                 })
             },
