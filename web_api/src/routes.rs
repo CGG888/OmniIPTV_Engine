@@ -158,6 +158,8 @@ pub fn create_router(state: Arc<AppState>) -> Router {
         .route("/epg/admin/fetch/cancel", post(epg_admin::fetch_cancel))
         .route("/epg/logos/status", get(epg_admin::logos_status))
         .route("/epg/logos/refetch", post(epg_admin::logos_refetch))
+        .route("/epg/logos/index/status", get(logo_index_status))
+        .route("/epg/logos/index/update", post(logo_index_update))
         // P6 capacity/cleanup (gated by [epg].enabled)
         .route("/epg/capacity", get(epg_capacity::epg_capacity))
         .route(
@@ -816,4 +818,14 @@ mod tests {
         let _ = std::fs::remove_file(path);
     }
 
+}
+
+async fn logo_index_status() -> axum::Json<serde_json::Value> {
+    axum::Json(serde_json::json!({"success": true, "data": crate::logo_index::stats()}))
+}
+async fn logo_index_update() -> axum::Json<serde_json::Value> {
+    match crate::logo_index::upgrade().await {
+        Ok(v) => axum::Json(serde_json::json!({"success": true, "data": v})),
+        Err(e) => axum::Json(serde_json::json!({"success": false, "error": e})),
+    }
 }

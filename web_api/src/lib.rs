@@ -36,6 +36,7 @@ pub mod hwctc_portal;
 pub mod hunan_portal;
 pub mod iptv_interface;
 pub mod log_filter;
+pub mod logo_index;
 pub mod log_stream;
 pub mod log_tail;
 pub mod logo_download;
