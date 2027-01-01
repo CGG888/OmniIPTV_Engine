@@ -37,7 +37,9 @@ async fn persist_operator_aliases(
         if key.is_empty() {
             continue;
         }
-        let _ = epg_store::upsert_alias(&state.db, *pk, provider, key, "auto", *conf).await;
+        if let Err(e) = epg_store::upsert_alias(&state.db, *pk, provider, key, "auto", *conf).await {
+            tracing::warn!(provider = %provider, channel = *pk, alias_key = %key, error = %e, "operator EPG alias upsert failed");
+        }
     }
 }
 
@@ -350,8 +352,22 @@ async fn fetch_inner(
         }
     }
     if tasks.is_empty() {
+        tracing::warn!(
+            provider = %p.name,
+            provider_id = p.id,
+            portal_channels = portal_channels.len(),
+            "operator EPG match found no engine channel"
+        );
         return Err("运营商频道未匹配到本机频道（无法写入 EPG）".to_string());
     }
+    tracing::info!(
+        provider = %p.name,
+        provider_id = p.id,
+        portal_channels = portal_channels.len(),
+        matched = tasks.len(),
+        aliases = aliases.len(),
+        "operator EPG channels matched"
+    );
 
     let cfg_rt = state.epg_runtime_cfg();
     let now = now_ms();
@@ -517,6 +533,15 @@ async fn fetch_epg_only(
         .map(|m| (m.channel_pk, m.epg_key.clone(), m.confidence))
         .collect();
     persist_operator_aliases(state, &p.name, &aliases).await;
+    tracing::info!(
+        provider = %p.name,
+        provider_id = p.id,
+        feed_programmes = total,
+        matched = matches.len(),
+        kept = stats.kept,
+        changed = stats.changed,
+        "operator EPG-only ingest completed"
+    );
     Ok((total, stats.kept, stats.changed))
 }
 
@@ -581,8 +606,22 @@ async fn fetch_hainan(
         }
     }
     if tasks.is_empty() {
+        tracing::warn!(
+            provider = %p.name,
+            provider_id = p.id,
+            portal_channels = channels.len(),
+            "operator EPG match found no engine channel"
+        );
         return Err("运营商频道未匹配到本机频道（无法写入 EPG）".to_string());
     }
+    tracing::info!(
+        provider = %p.name,
+        provider_id = p.id,
+        portal_channels = channels.len(),
+        matched = tasks.len(),
+        aliases = aliases.len(),
+        "operator EPG channels matched"
+    );
     let cfg_rt = state.epg_runtime_cfg();
     let past = cfg_rt.past_days.clamp(1, 7) as u32;
     let future = cfg_rt.prefetch_days.clamp(0, 3) as u32;
@@ -638,8 +677,16 @@ async fn fetch_shanghai(
         }
     }
     if programs.is_empty() {
+        tracing::warn!(provider = %p.name, provider_id = p.id, portal_groups = 0, "operator EPG match found no engine channel");
         return Err("运营商频道未匹配到本机频道（无法写入 EPG）".to_string());
     }
+    tracing::info!(
+        provider = %p.name,
+        provider_id = p.id,
+        matched = aliases.len(),
+        programmes = programs.len(),
+        "operator EPG channels matched"
+    );
     let read = programs.len();
     let stats = ingest_programs(&state.db, &p.name, &programs, 8 * 3600).await?;
     persist_operator_aliases(state, &p.name, &aliases).await;
@@ -686,8 +733,22 @@ async fn fetch_hunan(
         }
     }
     if tasks.is_empty() {
+        tracing::warn!(
+            provider = %p.name,
+            provider_id = p.id,
+            portal_channels = page.channels.len(),
+            "operator EPG match found no engine channel"
+        );
         return Err("运营商频道未匹配到本机频道（无法写入 EPG）".to_string());
     }
+    tracing::info!(
+        provider = %p.name,
+        provider_id = p.id,
+        portal_channels = page.channels.len(),
+        matched = tasks.len(),
+        aliases = aliases.len(),
+        "operator EPG channels matched"
+    );
     // The Hunan API accepts beforeDay up to 14 (20+ returns an error page);
     // the EPG runtime past window is 7 by default, so clamp into that range.
     const HN_AFTER_DAY: u32 = 7;

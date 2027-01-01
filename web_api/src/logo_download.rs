@@ -91,6 +91,7 @@ struct DownloadJob {
 /// Run one logo pass over [`logo_store::download_candidates`] with bounded
 /// concurrency; returns the number of successful downloads.
 async fn run_once(state: &Arc<AppState>, refresh_all: bool) -> usize {
+    let started = std::time::Instant::now();
     // Migrate legacy rows first (extension-less files / rewritten logo column)
     // so candidates and file writes use the new naming consistently.
     migrate_legacy_files(state).await;
@@ -127,10 +128,12 @@ async fn run_once(state: &Arc<AppState>, refresh_all: bool) -> usize {
     .fetch_all(&state.db)
     .await
     {
+        let mut resolved = 0usize;
         for (number, name) in extra {
             if let Some(path) = crate::logo_index::resolve(&name) {
                 let urls = crate::logo_index::cdn_urls(&path);
                 if !urls.is_empty() {
+                    resolved += 1;
                     candidates.push(DownloadJob {
                         number,
                         name,
@@ -140,7 +143,27 @@ async fn run_once(state: &Arc<AppState>, refresh_all: bool) -> usize {
                 }
             }
         }
+        if resolved > 0 {
+            tracing::info!(
+                resolved,
+                "logo pass index fallback matched {} channel(s) without logo URL",
+                resolved
+            );
+        }
     }
+    if candidates.is_empty() {
+        tracing::info!(
+            refresh_all,
+            elapsed_ms = started.elapsed().as_millis() as u64,
+            "logo pass skipped: no candidates"
+        );
+        return 0;
+    }
+    tracing::info!(
+        refresh_all,
+        candidates = candidates.len(),
+        "logo pass start"
+    );
     let concurrency = (state.epg_runtime_cfg().logo.batch_concurrency as usize).max(1);
     let results: Vec<bool> = stream::iter(candidates)
         .map(|c| {
@@ -151,7 +174,13 @@ async fn run_once(state: &Arc<AppState>, refresh_all: bool) -> usize {
         .collect()
         .await;
     let ok = results.iter().filter(|x| **x).count();
-    tracing::info!("logo pass finished: {}/{} ok", ok, results.len());
+    tracing::info!(
+        ok,
+        total = results.len(),
+        failed = results.len().saturating_sub(ok),
+        elapsed_ms = started.elapsed().as_millis() as u64,
+        "logo pass finished"
+    );
     ok
 }
 
@@ -191,7 +220,7 @@ async fn adopt_registry_intent(state: &Arc<AppState>) -> u64 {
 /// Persist the winning index URL as the channel intent (only when the channel
 /// still has no http intent and the logo field is not manually locked).
 async fn adopt_index_intent(state: &Arc<AppState>, number: i64, url: &str) {
-    let _ = sqlx::query(
+    match sqlx::query(
         "UPDATE logical_channels SET logo = ?1
           WHERE number = ?2
             AND (logo IS NULL OR logo = '' OR logo NOT LIKE 'http%')
@@ -200,13 +229,20 @@ async fn adopt_index_intent(state: &Arc<AppState>, number: i64, url: &str) {
     .bind(url)
     .bind(number)
     .execute(&state.db)
-    .await;
+    .await
+    {
+        Ok(r) if r.rows_affected() > 0 => {
+            tracing::debug!(channel = number, url = %url, "logo intent adopted from index match");
+        }
+        Ok(_) => {}
+        Err(e) => tracing::warn!(channel = number, error = %e, "logo intent adopt failed"),
+    }
 }
 
 /// Replace a broken stored logo URL with the URL that actually downloaded
 /// (used when the index fallback rescues a channel whose intent URL failed).
 async fn rewrite_logo_intent(state: &Arc<AppState>, number: i64, url: &str) {
-    let _ = sqlx::query(
+    match sqlx::query(
         "UPDATE logical_channels SET logo = ?1
           WHERE number = ?2
             AND COALESCE(meta_locks, '[]') NOT LIKE '%\"logo\"%'",
@@ -214,7 +250,14 @@ async fn rewrite_logo_intent(state: &Arc<AppState>, number: i64, url: &str) {
     .bind(url)
     .bind(number)
     .execute(&state.db)
-    .await;
+    .await
+    {
+        Ok(r) if r.rows_affected() > 0 => {
+            tracing::info!(channel = number, url = %url, "logo intent rewritten to working URL");
+        }
+        Ok(_) => {}
+        Err(e) => tracing::warn!(channel = number, error = %e, "logo intent rewrite failed"),
+    }
 }
 
 /// Artwork spelling variants to try once the stored URL has failed. Icon
@@ -471,9 +514,27 @@ async fn fetch_one(
                         let saved = save_file(state, number, &filename, url, &bytes).await;
                         if saved {
                             if from_index {
+                                tracing::info!(
+                                    channel = number,
+                                    name = %name,
+                                    key = %filename,
+                                    url = %url,
+                                    bytes = bytes.len(),
+                                    "logo downloaded via index fallback"
+                                );
                                 adopt_index_intent(state, number, url).await;
-                            } else if url_idx >= original_len {
-                                rewrite_logo_intent(state, number, url).await;
+                            } else {
+                                tracing::debug!(
+                                    channel = number,
+                                    name = %name,
+                                    key = %filename,
+                                    url = %url,
+                                    bytes = bytes.len(),
+                                    "logo downloaded"
+                                );
+                                if url_idx >= original_len {
+                                    rewrite_logo_intent(state, number, url).await;
+                                }
                             }
                         }
                         return saved;
@@ -535,6 +596,14 @@ async fn fetch_one(
             }
         }
     }
+    tracing::warn!(
+        channel = number,
+        name = %name,
+        key = %fail_key,
+        urls = all_urls.len(),
+        error = %last_err,
+        "logo download failed for all candidate URLs"
+    );
     record_fail(
         state,
         number,
@@ -826,7 +895,7 @@ async fn save_file(state: &Arc<AppState>, number: i64, key: &str, url: &str, byt
 }
 
 async fn record_fail(state: &Arc<AppState>, number: i64, key: &str, url: &str, err: &str) -> bool {
-    let _ = logo_store::upsert_registry(
+    if let Err(e) = logo_store::upsert_registry(
         &state.db,
         number,
         Some(key),
@@ -835,7 +904,10 @@ async fn record_fail(state: &Arc<AppState>, number: i64, key: &str, url: &str, e
         None,
         Some(err),
     )
-    .await;
+    .await
+    {
+        tracing::warn!(channel = number, key = %key, error = %e, "logo registry failure record failed");
+    }
     false
 }
 

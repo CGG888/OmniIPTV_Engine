@@ -8,6 +8,7 @@ use std::collections::HashMap;
 use std::time::Duration;
 
 use serde_json::Value;
+use tracing::{debug, info, warn};
 
 pub struct FlowInput {
     pub bind_interface: String,
@@ -146,6 +147,13 @@ fn url_encode(input: &str) -> String {
     out
 }
 
+/// URL without query/fragment for safe log context.
+fn url_for_log(input: &str) -> String {
+    let no_frag = input.split('#').next().unwrap_or(input);
+    let no_query = no_frag.split('?').next().unwrap_or(no_frag);
+    no_query.to_string()
+}
+
 fn url_origin(input: &str) -> String {
     let t = input.trim();
     if let Some(i) = t.find("://") {
@@ -217,22 +225,37 @@ fn extract_value(spec: &Value, json: Option<&Value>, headers: &reqwest::header::
 }
 
 pub async fn fetch_channels(input: &FlowInput) -> Result<FlowResult, String> {
+    let started = std::time::Instant::now();
     let mut flow = input.config.get("flow").cloned().unwrap_or(Value::Null);
-    if let Some(id) = flow.as_str() {
-        let id = id.trim();
+    let mut flow_source = "inline".to_string();
+    if let Some(id) = flow.as_str().map(|s| s.trim().to_string()) {
+        let id = id.as_str();
         if !id.is_empty() && id.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_') {
             let mut candidates = Vec::new();
             if let Ok(dir) = std::env::var("OMNI_PORTAL_DATA_DIR") {
                 candidates.push(std::path::PathBuf::from(dir).join("flows").join(format!("{id}.json")));
             }
             candidates.push(std::path::PathBuf::from("/etc/omni-iptv/flows").join(format!("{id}.json")));
-            for path in candidates {
-                if let Ok(raw) = std::fs::read_to_string(&path) {
-                    if let Ok(v) = serde_json::from_str::<Value>(&raw) {
-                        flow = v;
-                        break;
+            let mut loaded = false;
+            for path in &candidates {
+                if let Ok(raw) = std::fs::read_to_string(path) {
+                    match serde_json::from_str::<Value>(&raw) {
+                        Ok(v) => {
+                            flow = v;
+                            flow_source = path.display().to_string();
+                            loaded = true;
+                            debug!(flow_id = %id, path = %path.display(), "declarative flow loaded from file");
+                            break;
+                        }
+                        Err(e) => {
+                            warn!(flow_id = %id, path = %path.display(), error = %e, "declarative flow file JSON invalid");
+                        }
                     }
                 }
+            }
+            if !loaded {
+                let looked: Vec<String> = candidates.iter().map(|p| p.display().to_string()).collect();
+                warn!(flow_id = %id, candidates = %looked.join(", "), "declarative flow file not found");
             }
         }
     }
@@ -242,6 +265,7 @@ pub async fn fetch_channels(input: &FlowInput) -> Result<FlowResult, String> {
         .and_then(|v| v.as_array())
         .ok_or_else(|| "declarative_flow 需要 config.flow.steps 数组".to_string())?;
     if steps.is_empty() || steps.len() > 64 {
+        warn!(steps = steps.len(), "declarative flow step count out of range (1..=64)");
         return Err("declarative_flow steps 数量必须在 1..=64".into());
     }
     let client = reqwest::Client::builder()
@@ -300,22 +324,39 @@ pub async fn fetch_channels(input: &FlowInput) -> Result<FlowResult, String> {
         }
     }
     let mut cookies: HashMap<String, String> = HashMap::new();
+    info!(
+        flow_source = %flow_source,
+        steps = steps.len(),
+        vars = vars.len(),
+        timeout_secs = input.timeout_secs,
+        "declarative flow start"
+    );
     let mut last_url = String::new();
     let mut last_bytes = 0usize;
     let mut last_json: Option<Value> = None;
     let mut last_text = String::new();
     for (idx, step) in steps.iter().enumerate() {
+        let step_id = step.get("id").and_then(|v| v.as_str()).unwrap_or("-");
+        let step_started = std::time::Instant::now();
         let method = step.get("method").and_then(|v| v.as_str()).unwrap_or("GET").to_uppercase();
         let url_tpl = step
             .get("url")
             .and_then(|v| v.as_str())
-            .ok_or_else(|| format!("flow step {idx} 缺少 url"))?;
+            .ok_or_else(|| {
+                warn!(step = idx, step_id = %step_id, "declarative flow step missing url");
+                format!("flow step {idx} 缺少 url")
+            })?;
         let url = substitute(url_tpl, &vars);
         if !(url.starts_with("http://") || url.starts_with("https://")) {
+            warn!(step = idx, step_id = %step_id, url = %url_for_log(&url), "declarative flow step url is not http(s)");
             return Err(format!("flow step {idx} url 必须以 http:// 或 https:// 开头"));
         }
         let m = reqwest::Method::from_bytes(method.as_bytes())
-            .map_err(|_| format!("flow step {idx} method 无效：{method}"))?;
+            .map_err(|_| {
+                warn!(step = idx, step_id = %step_id, method = %method, "declarative flow step method invalid");
+                format!("flow step {idx} method 无效：{method}")
+            })?;
+        debug!(step = idx, step_id = %step_id, method = %method, url = %url_for_log(&url), "declarative flow step request");
         let mut req = client.request(m, &url);
         if let Some(h) = step.get("headers").and_then(|v| v.as_object()) {
             for (k, v) in h {
@@ -342,17 +383,19 @@ pub async fn fetch_channels(input: &FlowInput) -> Result<FlowResult, String> {
         let resp = req
             .send()
             .await
-            .map_err(|e| format!("flow step {idx} 请求失败：{e}"))?;
+            .map_err(|e| {
+                warn!(step = idx, step_id = %step_id, url = %url_for_log(&url), error = %e, "declarative flow step request failed");
+                format!("flow step {idx} 请求失败：{e}")
+            })?;
+        let status = resp.status().as_u16();
         if let Some(want) = step
             .get("assert")
             .and_then(|a| a.get("status"))
             .and_then(|v| v.as_u64())
         {
-            if resp.status().as_u16() as u64 != want {
-                return Err(format!(
-                    "flow step {idx} 状态码 {} != 断言 {want}",
-                    resp.status().as_u16()
-                ));
+            if status as u64 != want {
+                warn!(step = idx, step_id = %step_id, url = %url_for_log(&url), status, expected = want, "declarative flow status assertion failed");
+                return Err(format!("flow step {idx} 状态码 {status} != 断言 {want}"));
             }
         }
         let resp_headers = resp.headers().clone();
@@ -380,6 +423,7 @@ pub async fn fetch_channels(input: &FlowInput) -> Result<FlowResult, String> {
             for (var, spec) in ext {
                 if spec.get("from").and_then(|v| v.as_str()) == Some("url") {
                     vars.insert(var.clone(), last_url.clone());
+                    debug!(step = idx, step_id = %step_id, var = %var, "declarative flow extracted url var");
                     continue;
                 }
                 let mut spec = spec.clone();
@@ -390,12 +434,26 @@ pub async fn fetch_channels(input: &FlowInput) -> Result<FlowResult, String> {
                 }
                 if let Some(v) = extract_value(&spec, json.as_ref(), &resp_headers) {
                     vars.insert(var.clone(), v);
+                    debug!(step = idx, step_id = %step_id, var = %var, "declarative flow extracted var");
+                } else {
+                    warn!(step = idx, step_id = %step_id, var = %var, "declarative flow extract failed (var left unset)");
                 }
             }
         }
         if let Some(set) = step.get("set").and_then(|v| v.as_object()) {
             apply_sets(&mut vars, set);
+            let keys: Vec<&str> = set.keys().map(String::as_str).collect();
+            debug!(step = idx, step_id = %step_id, vars = %keys.join(","), "declarative flow set vars evaluated");
         }
+        debug!(
+            step = idx,
+            step_id = %step_id,
+            status,
+            bytes = last_bytes,
+            cookies = cookies.len(),
+            elapsed_ms = step_started.elapsed().as_millis() as u64,
+            "declarative flow step ok"
+        );
         last_json = json;
     }
 
@@ -406,6 +464,17 @@ pub async fn fetch_channels(input: &FlowInput) -> Result<FlowResult, String> {
         .unwrap_or_else(|| serde_json::json!({}));
     if parse.get("format").and_then(|v| v.as_str()) == Some("ctc_setconfig") {
         let rows = super::iptv_interface::parse_portal_channels_public(&last_text);
+        if rows.is_empty() {
+            warn!(flow_source = %flow_source, bytes = last_bytes, "declarative flow ctc_setconfig parsed 0 channels");
+        }
+        info!(
+            flow_source = %flow_source,
+            rows = rows.len(),
+            final_url = %url_for_log(&last_url),
+            bytes = last_bytes,
+            elapsed_ms = started.elapsed().as_millis() as u64,
+            "declarative flow finished"
+        );
         return Ok(FlowResult { rows, final_url: last_url, bytes: last_bytes, notes: vec![] });
     }
     let channels_key = parse.get("channels_key").and_then(|v| v.as_str()).unwrap_or("channels");
@@ -446,6 +515,17 @@ pub async fn fetch_channels(input: &FlowInput) -> Result<FlowResult, String> {
         }
         rows.push(row);
     }
+    if rows.is_empty() {
+        warn!(flow_source = %flow_source, channels_key = %channels_key, bytes = last_bytes, "declarative flow parsed 0 channels");
+    }
+    info!(
+        flow_source = %flow_source,
+        rows = rows.len(),
+        final_url = %url_for_log(&last_url),
+        bytes = last_bytes,
+        elapsed_ms = started.elapsed().as_millis() as u64,
+        "declarative flow finished"
+    );
     Ok(FlowResult { rows, final_url: last_url, bytes: last_bytes, notes: vec![] })
 }
 
@@ -466,6 +546,7 @@ mod tests {
         vars.insert("u".to_string(), "http://10.0.0.1:8080/EPG/x".to_string());
         assert_eq!(substitute("{origin:u}", &vars), "http://10.0.0.1:8080");
         assert_eq!(substitute("{urlencode:u}", &vars), "http%3A%2F%2F10.0.0.1%3A8080%2FEPG%2Fx");
+        assert_eq!(url_for_log("http://h:8080/a?UserID=secret#f"), "http://h:8080/a");
         let d3 = substitute("{des3:pwd:data}", &vars);
         assert_eq!(d3.len(), 16, "4-byte plaintext -> one 8-byte block -> 16 hex chars");
         assert!(d3.chars().all(|c| c.is_ascii_hexdigit()));

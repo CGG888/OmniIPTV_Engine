@@ -4575,10 +4575,18 @@ pub async fn auth_test(
     }
     if draft.role != "supplement" {
         if let Err(e) = resolve_draft_portal(&state.db, &mut draft).await {
+            tracing::warn!(interface = %draft.name, error = %e, "iptv interface auth-test portal resolve failed");
             return ApiResponse::<Value>::error_with_status(StatusCode::BAD_REQUEST, e)
                 .into_response();
         }
     }
+    tracing::info!(
+        interface = %draft.name,
+        role = %draft.role,
+        auth_kind = %draft.auth_kind,
+        portal_region = %draft.portal_region,
+        "iptv interface auth-test start"
+    );
     if draft.auth_kind == super::portal_profiles::AUTH_KIND_JSON_INVENTORY {
         // Generic JSON inventory adapter: no account handshake; probe the
         // official channel inventory, one EPG pull and one official logo.
@@ -4741,6 +4749,13 @@ pub async fn auth_test(
                         })
                     })
                     .collect();
+                tracing::info!(
+                    interface = %draft.name,
+                    channels = result.rows.len(),
+                    bytes = result.bytes,
+                    elapsed_ms = started.elapsed().as_millis() as u64,
+                    "iptv interface auth-test succeeded (declarative_flow)"
+                );
                 ApiResponse::success(json!({
                     "ok": true,
                     "elapsed_ms": started.elapsed().as_millis() as u64,
@@ -4754,7 +4769,10 @@ pub async fn auth_test(
                 }))
                 .into_response()
             }
-            Err(e) => ApiResponse::<Value>::error_with_status(StatusCode::BAD_REQUEST, e).into_response(),
+            Err(e) => {
+                tracing::warn!(interface = %draft.name, error = %e, "iptv interface auth-test failed (declarative_flow)");
+                ApiResponse::<Value>::error_with_status(StatusCode::BAD_REQUEST, e).into_response()
+            }
         };
     }
     if draft.auth_kind == super::portal_profiles::AUTH_KIND_NOAUTH_JSON {
@@ -4862,6 +4880,14 @@ pub async fn auth_test(
                     })
                 })
                 .collect();
+            tracing::info!(
+                interface = %draft.name,
+                auth_kind = %draft.auth_kind,
+                channels = channels.len(),
+                bytes = page.body.len(),
+                elapsed_ms = started.elapsed().as_millis() as u64,
+                "iptv interface auth-test succeeded"
+            );
             ApiResponse::success(json!({
                 "ok": true,
                 "elapsed_ms": started.elapsed().as_millis() as u64,
@@ -4876,7 +4902,7 @@ pub async fn auth_test(
             .into_response()
         }
         Err(e) => {
-            tracing::warn!("iptv interface auth-test failed: {}", e);
+            tracing::warn!(interface = %draft.name, auth_kind = %draft.auth_kind, error = %e, "iptv interface auth-test failed");
             ApiResponse::<Value>::error_with_status(StatusCode::BAD_REQUEST, e).into_response()
         }
     }

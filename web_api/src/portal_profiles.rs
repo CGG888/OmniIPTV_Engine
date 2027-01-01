@@ -2514,6 +2514,7 @@ pub async fn load_portal_data_dir(db: &SqlitePool) -> Result<Option<Value>, Stri
     }
     .await;
     if let Err(e) = &result {
+        tracing::warn!(dir = %dir.display(), error = %e, "external portal data directory load failed");
         let _ = sqlx::query(
             "INSERT INTO portal_load_errors (source_path, message, created_at_ms) VALUES (?, ?, ?)",
         )
@@ -2522,6 +2523,8 @@ pub async fn load_portal_data_dir(db: &SqlitePool) -> Result<Option<Value>, Stri
         .bind(now_ms())
         .execute(db)
         .await;
+    } else {
+        tracing::info!(dir = %dir.display(), "external portal data directory loaded");
     }
     result.map(Some)
 }
@@ -2926,6 +2929,7 @@ pub async fn api_update_portal_data(
     Json(body): Json<Value>,
 ) -> impl IntoResponse {
     if UPDATE_BUSY.swap(true, std::sync::atomic::Ordering::SeqCst) {
+        tracing::warn!("portal data reload rejected: update already in progress");
         return ApiResponse::<Value>::error_with_status(
             StatusCode::CONFLICT,
             "已有运营商数据更新任务正在进行，请稍后再试",
@@ -2952,13 +2956,26 @@ pub async fn api_reload_portal_data(State(state): State<Arc<AppState>>) -> impl 
     }
     let _guard = UpdateBusyGuard;
     match load_portal_data_dir(&state.db).await {
-        Ok(Some(v)) => ApiResponse::success(v).into_response(),
-        Ok(None) => ApiResponse::<Value>::error_with_status(
-            StatusCode::BAD_REQUEST,
-            "未配置外部数据目录（OMNI_PORTAL_DATA_DIR 或 /etc/omni-iptv/portals）",
-        )
-        .into_response(),
-        Err(e) => ApiResponse::<Value>::error_with_status(StatusCode::BAD_REQUEST, e).into_response(),
+        Ok(Some(v)) => {
+            tracing::info!(
+                profiles = v.get("profiles").and_then(|x| x.as_u64()).unwrap_or(0),
+                regions = v.get("regions").and_then(|x| x.as_u64()).unwrap_or(0),
+                "portal data reload applied"
+            );
+            ApiResponse::success(v).into_response()
+        }
+        Ok(None) => {
+            tracing::warn!("portal data reload skipped: no external data directory configured");
+            ApiResponse::<Value>::error_with_status(
+                StatusCode::BAD_REQUEST,
+                "未配置外部数据目录（OMNI_PORTAL_DATA_DIR 或 /etc/omni-iptv/portals）",
+            )
+            .into_response()
+        }
+        Err(e) => {
+            tracing::warn!(error = %e, "portal data reload failed");
+            ApiResponse::<Value>::error_with_status(StatusCode::BAD_REQUEST, e).into_response()
+        }
     }
 }
 

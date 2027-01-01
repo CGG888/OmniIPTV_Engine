@@ -10,6 +10,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{OnceLock, RwLock};
 
 use serde_json::{json, Value};
+use tracing::{debug, info, warn};
 
 const LOGOS_JSON: &str = include_str!("../assets/logos/index/logos.json");
 const ALIASES_JSON: &str = include_str!("../assets/logos/index/aliases.json");
@@ -169,23 +170,25 @@ pub fn load_from_dir(dir: &Path) -> Result<bool, String> {
         if let Ok(mut guard) = index().write() {
             *guard = embedded();
         }
+        debug!(dir = %dir.display(), "logo index directory has no runtime files; using embedded baseline");
         return Ok(false);
     }
     match read_dir_index(dir) {
         Some(parsed) => {
+            let entries = parsed.paths.len();
+            let built_at = parsed.built_at.clone();
             if let Ok(mut guard) = index().write() {
                 *guard = parsed;
             }
+            info!(dir = %dir.display(), entries, built_at = %built_at, "logo index loaded from runtime directory");
             Ok(true)
         }
         None => {
             if let Ok(mut guard) = index().write() {
                 *guard = embedded();
             }
-            Err(format!(
-                "{} 索引文件不完整或校验失败，已回退内置索引",
-                dir.display()
-            ))
+            warn!(dir = %dir.display(), "logo index files incomplete or invalid; falling back to embedded baseline");
+            Err(format!("{} 索引文件不完整或校验失败，已回退内置索引", dir.display()))
         }
     }
 }
@@ -321,18 +324,21 @@ pub fn resolve(name: &str) -> Option<String> {
     if keep4k.contains("4k") {
         if let Some(id) = idx.by_name_4k.get(&keep4k) {
             if let Some(p) = idx.paths.get(id) {
+                debug!(name = %name, path = %p, tier = "4k_exact", "logo index match");
                 return Some(p.clone());
             }
         }
     }
     let raw = norm(name);
     if let Some(p) = lookup_path(&idx, &raw) {
+        debug!(name = %name, path = %p, tier = "exact", "logo index match");
         return Some(p);
     }
     let base = strip_name_suffix(name);
     let sb = norm(&base);
     if sb != raw {
         if let Some(p) = lookup_path(&idx, &sb) {
+            debug!(name = %name, path = %p, tier = "suffix", "logo index match");
             return Some(p);
         }
     }
@@ -340,6 +346,7 @@ pub fn resolve(name: &str) -> Option<String> {
         let spn = norm(&sp);
         if spn != raw && spn != sb {
             if let Some(p) = lookup_path(&idx, &spn) {
+                debug!(name = %name, path = %p, tier = "paren", "logo index match");
                 return Some(p);
             }
         }
@@ -355,12 +362,16 @@ pub fn resolve(name: &str) -> Option<String> {
             }
         }
         if hits.len() > 1 {
+            debug!(name = %name, hits = hits.len(), "logo index ambiguous (multiple candidate paths)");
             return None;
         }
     }
     if hits.len() == 1 {
-        Some(hits.remove(0))
+        let p = hits.remove(0);
+        debug!(name = %name, path = %p, tier = "candidate", "logo index match");
+        Some(p)
     } else {
+        debug!(name = %name, "logo index no match");
         None
     }
 }
@@ -391,6 +402,8 @@ pub fn cdn_urls(path: &str) -> Vec<String> {
 /// Refresh the index from upstream (gcore -> gh-proxy), persist it to `dir`
 /// and swap the in-memory index. Returns stats.
 pub async fn upgrade(dir: &Path) -> Result<Value, String> {
+    let started = std::time::Instant::now();
+    info!(dir = %dir.display(), "logo index upgrade start");
     let client = reqwest::Client::builder()
         .timeout(std::time::Duration::from_secs(20))
         .build()
@@ -403,9 +416,14 @@ pub async fn upgrade(dir: &Path) -> Result<Value, String> {
             match client.get(format!("{base}/data/{f}")).send().await {
                 Ok(r) if r.status().is_success() => match r.text().await {
                     Ok(t) if t.len() <= 8 * 1024 * 1024 => bodies.push(t),
-                    _ => {
+                    Ok(t) => {
                         ok = false;
-                        last = format!("{f} 响应异常");
+                        last = format!("{f} 响应过大（{} 字节）", t.len());
+                        break;
+                    }
+                    Err(e) => {
+                        ok = false;
+                        last = format!("{f} 读取失败：{e}");
                         break;
                     }
                 },
@@ -416,27 +434,43 @@ pub async fn upgrade(dir: &Path) -> Result<Value, String> {
                 }
                 Err(e) => {
                     ok = false;
-                    last = e.to_string();
+                    last = format!("{f} 请求失败：{e}");
                     break;
                 }
             }
         }
         if !ok {
+            warn!(source = %base, error = %last, "logo index upgrade source failed; trying next mirror");
             continue;
         }
         let parsed = parse(&bodies[1], &bodies[2], &bodies[0], "upgraded");
         if parsed.paths.is_empty() {
             last = "索引为空或校验失败".into();
+            warn!(source = %base, "logo index upgrade payload invalid");
             continue;
         }
         // Persist before swapping so the runtime index and disk cache never
         // diverge and a restart keeps the upgraded snapshot.
-        write_dir(dir, &bodies[0], &bodies[1], &bodies[2])?;
+        write_dir(dir, &bodies[0], &bodies[1], &bodies[2]).map_err(|e| {
+            warn!(dir = %dir.display(), error = %e, "logo index upgrade persist failed");
+            e
+        })?;
+        let entries = parsed.paths.len();
+        let built_at = parsed.built_at.clone();
         if let Ok(mut guard) = index().write() {
             *guard = parsed;
         }
+        info!(
+            source = %base,
+            dir = %dir.display(),
+            entries,
+            built_at = %built_at,
+            elapsed_ms = started.elapsed().as_millis() as u64,
+            "logo index upgraded and persisted"
+        );
         return Ok(stats(dir));
     }
+    warn!(dir = %dir.display(), error = %last, elapsed_ms = started.elapsed().as_millis() as u64, "logo index upgrade failed");
     Err(format!("台标索引升级失败：{last}"))
 }
 

@@ -421,9 +421,32 @@ async fn fetch_provider(state: &Arc<AppState>, p: &EpgProvider) -> EpgRunResult 
 
     let (total, filtered, matches) = match parse {
         Ok(Ok(v)) => v,
-        Ok(Err(e)) => return fail_result(p, e),
-        Err(e) => return fail_result(p, e),
+        Ok(Err(e)) => {
+            tracing::warn!(provider = %p.name, provider_id = p.id, error = %e, "epg xmltv parse/match failed");
+            return fail_result(p, e);
+        }
+        Err(e) => {
+            tracing::warn!(provider = %p.name, provider_id = p.id, error = %e, "epg xmltv parse task join failed");
+            return fail_result(p, e);
+        }
     };
+    if matches.is_empty() {
+        tracing::warn!(
+            provider = %p.name,
+            provider_id = p.id,
+            feed_channels = total,
+            "epg xmltv match found no engine channel"
+        );
+    } else {
+        tracing::info!(
+            provider = %p.name,
+            provider_id = p.id,
+            feed_programmes = total,
+            matched_channels = matches.len(),
+            kept_programmes = filtered.len(),
+            "epg xmltv match completed"
+        );
+    }
 
     match epg_xmltv::ingest_programs(&state.db, &p.name, &filtered, tz).await {
         Ok(stats) => {
@@ -457,6 +480,15 @@ async fn fetch_provider(state: &Arc<AppState>, p: &EpgProvider) -> EpgRunResult 
                 )
                 .await;
             }
+            tracing::info!(
+                provider = %p.name,
+                provider_id = p.id,
+                read = total,
+                kept = stats.kept,
+                changed = stats.changed,
+                aliases = matches.len(),
+                "epg xmltv ingest completed"
+            );
             EpgRunResult {
                 provider_id: p.id,
                 provider_name: p.name.clone(),
