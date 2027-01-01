@@ -7,6 +7,13 @@
 (function () {
   "use strict";
   var $ = function (id) { return document.getElementById(id); };
+  // Single source of operator labels (legacy + v3 codes) shared by all console fragments.
+  var OPERATOR_LABELS = { telecom: "电信", ctcc: "电信", mobile: "移动", cmcc: "移动", unicast: "联通", unicom: "联通", cucc: "联通", cable: "广电", cbn: "广电", other: "其他" };
+  function operatorLabel(code, label) {
+    if (label) return label;
+    var k = String(code || "").trim().toLowerCase();
+    return OPERATOR_LABELS[k] || "";
+  }
   var diag = null;
   var timer = null;
   var diagBusy = false; // in-flight guard: never stack a /api/diag poll
@@ -313,9 +320,7 @@
     return '<span class="ov-state ' + v.cls + '"><i></i>' + esc(v.text) + "</span>";
   }
   function ovOpLabel(code, label) {
-    if (label) return label;
-    var k = String(code || "").trim().toLowerCase();
-    return ({ telecom: "电信", ctcc: "电信", mobile: "移动", cmcc: "移动", unicast: "联通", unicom: "联通", cucc: "联通", cable: "广电", cbn: "广电", other: "其他" })[k] || "";
+    return operatorLabel(code, label);
   }
   function ovIfaceShort(name) {
     var t = String(name || "").trim();
@@ -640,12 +645,11 @@
     var drops = (Array.isArray(st.channels) ? st.channels : []).reduce(function (a, c) { return a + ovNum(c && c.dropped_subs_total); }, 0);
     var snap = st.snapshot || {};
     var om = d.operator_mode || {};
-    var opLabelMap = { telecom: "电信", ctcc: "电信", mobile: "移动", cmcc: "移动", unicast: "联通", unicom: "联通", cucc: "联通", cable: "广电", cbn: "广电", other: "其他" };
     var omLabel = (om.mode === "multi" ? "多运营商" : "单运营商") +
-      "（" + (Array.isArray(om.operators) && om.operators.length ? om.operators.map(function (x) { return opLabelMap[x] || x; }).join(" / ") : "未配置") + "）";
+      "（" + (Array.isArray(om.operators) && om.operators.length ? om.operators.map(function (x) { return operatorLabel(x) || x; }).join(" / ") : "未配置") + "）";
     var stat = function (label, value) { return "<div><span>" + esc(label) + "</span><b>" + esc(value) + "</b></div>"; };
     var opCards = (Array.isArray(om.operator_details) ? om.operator_details : []).map(function (o) {
-      return '<span class="badge b-blue" title="运营商配置汇总">' + esc(o.label || opLabelMap[o.code] || o.code) +
+      return '<span class="badge b-blue" title="运营商配置汇总">' + esc(o.label || operatorLabel(o.code) || o.code) +
         " · 接口 " + ovNum(o.enabled_interfaces) + " · 线路 " + ovNum(o.enabled_lines) + "</span>";
     }).join(" ");
     var ifaceRows = (Array.isArray(om.interfaces) ? om.interfaces : []).map(function (it) {
@@ -692,7 +696,7 @@
     var modeEl = $("ovOperatorMode");
     if (modeEl) {
       var opNames = Array.isArray(om.operators) ? om.operators.map(function (x) {
-        return ({ telecom: "电信", ctcc: "电信", unicast: "联通", unicom: "联通", cucc: "联通", mobile: "移动", cmcc: "移动", cable: "广电", cbn: "广电", other: "其他" })[x] || x;
+        return operatorLabel(x) || x;
       }) : [];
       var isMulti = om.mode === "multi";
       modeEl.className = "ov-mode " + (isMulti ? "is-multi" : "is-single");

@@ -6,9 +6,7 @@
 
   // ---------- channel management ----------
   function chanOpLabel(code, label) {
-    if (label) return label;
-    var k = String(code || "").trim().toLowerCase();
-    return ({ telecom: "电信", ctcc: "电信", mobile: "移动", cmcc: "移动", unicast: "联通", unicom: "联通", cucc: "联通", cable: "广电", cbn: "广电", other: "其他" })[k] || "";
+    return operatorLabel(code, label);
   }
   function chanIsUrl(v) {
     var t = String(v || "").trim().toLowerCase();

@@ -17,7 +17,7 @@
   var pendingPortalSelection = null;
 
   function portalOpLabel(v) {
-    return { telecom: "电信", ctcc: "电信", unicast: "联通", unicom: "联通", cucc: "联通", mobile: "移动", cmcc: "移动", cable: "广电", cbn: "广电", other: "其他" }[v] || v || "";
+    return operatorLabel(v) || v || "";
   }
   function portalProfile(id) {
     for (var i = 0; i < portalProfiles.length; i++) {
