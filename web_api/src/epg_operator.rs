@@ -351,6 +351,7 @@ async fn fetch_inner(
         super::portal_profiles::AUTH_KIND_HWCTC_3DES
             | super::portal_profiles::AUTH_KIND_NOAUTH_JSON
             | super::portal_profiles::AUTH_KIND_PORTAL_LOGIN
+            | super::portal_profiles::AUTH_KIND_DECLARATIVE_FLOW
     ) {
         return Err(format!(
             "认证类型 `{}` 的运营商 EPG 适配待接入，请改用第三方 XMLTV/DIYP provider",

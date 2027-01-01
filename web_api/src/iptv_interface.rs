@@ -3461,6 +3461,16 @@ fn noauth_input(d: &Draft) -> super::noauth_portal::NoauthInput {
     }
 }
 
+fn flow_input(d: &Draft) -> super::declarative_flow::FlowInput {
+    super::declarative_flow::FlowInput {
+        bind_interface: d.bind_interface.trim().to_string(),
+        dns_server: d.dns_server.trim().to_string(),
+        headers: d.headers.clone(),
+        timeout_secs: d.timeout_secs.clamp(1, 300) as u64,
+        config: d.profile_config.clone(),
+    }
+}
+
 fn portal_login_input(d: &Draft) -> super::portal_login::PortalLoginInput {
     super::portal_login::PortalLoginInput {
         account: d.account.trim().to_string(),
@@ -3548,6 +3558,12 @@ async fn capture(state: &Arc<AppState>, draft: &Draft) -> Result<CaptureResult, 
     {
         let input = noauth_input(draft);
         let result = super::noauth_portal::fetch_channels(&input).await?;
+        (result.rows, String::new(), "utf-8".to_string(), result.final_url.clone(), None)
+    } else if draft.auth_mode == "eds"
+        && draft.auth_kind == super::portal_profiles::AUTH_KIND_DECLARATIVE_FLOW
+    {
+        let input = flow_input(draft);
+        let result = super::declarative_flow::fetch_channels(&input).await?;
         (result.rows, String::new(), "utf-8".to_string(), result.final_url.clone(), None)
     } else if draft.auth_mode == "eds"
         && draft.auth_kind == super::portal_profiles::AUTH_KIND_PORTAL_LOGIN
@@ -4682,6 +4698,39 @@ pub async fn auth_test(
                 }
                 Err(e) => ApiResponse::<Value>::error_with_status(StatusCode::BAD_REQUEST, e).into_response(),
             },
+            Err(e) => ApiResponse::<Value>::error_with_status(StatusCode::BAD_REQUEST, e).into_response(),
+        };
+    }
+    if draft.auth_kind == super::portal_profiles::AUTH_KIND_DECLARATIVE_FLOW {
+        let started = std::time::Instant::now();
+        let input = flow_input(&draft);
+        return match super::declarative_flow::fetch_channels(&input).await {
+            Ok(result) => {
+                let sample: Vec<Value> = result
+                    .rows
+                    .iter()
+                    .take(10)
+                    .map(|a| {
+                        json!({
+                            "name": a.get("ChannelName"),
+                            "channel_id": a.get("ChannelID"),
+                            "urls": a.get("ChannelURL").map(|u| u.split('|').count()).unwrap_or(0)
+                        })
+                    })
+                    .collect();
+                ApiResponse::success(json!({
+                    "ok": true,
+                    "elapsed_ms": started.elapsed().as_millis() as u64,
+                    "base_url": result.final_url,
+                    "final_url": result.final_url,
+                    "codec": "utf-8",
+                    "bytes": result.bytes,
+                    "channels": result.rows.len(),
+                    "sample": sample,
+                    "notes": result.notes,
+                }))
+                .into_response()
+            }
             Err(e) => ApiResponse::<Value>::error_with_status(StatusCode::BAD_REQUEST, e).into_response(),
         };
     }

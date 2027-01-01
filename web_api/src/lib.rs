@@ -41,6 +41,7 @@ pub mod log_tail;
 pub mod logo_download;
 pub mod m3u_exporter;
 pub mod net_ifaces;
+pub mod declarative_flow;
 pub mod noauth_portal;
 pub mod playback_catalog;
 pub mod playback_traffic;

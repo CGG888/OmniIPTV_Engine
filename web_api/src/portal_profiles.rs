@@ -39,7 +39,8 @@ pub const AUTH_KIND_HWCTC_3DES: &str = "hwctc_3des";
 pub const AUTH_KIND_NOAUTH_JSON: &str = "noauth_json";
 pub const AUTH_KIND_PORTAL_LOGIN: &str = "portal_login";
 pub const AUTH_KIND_EPG_ONLY: &str = "epg_only";
-pub const AUTH_KINDS: [&str; 8] = [
+pub const AUTH_KIND_DECLARATIVE_FLOW: &str = "declarative_flow";
+pub const AUTH_KINDS: [&str; 9] = [
     AUTH_KIND_EDS_OAUTH_DES3,
     AUTH_KIND_JSON_INVENTORY,
     AUTH_KIND_ZTE_IPTVEPG_DES,
@@ -48,6 +49,7 @@ pub const AUTH_KINDS: [&str; 8] = [
     AUTH_KIND_NOAUTH_JSON,
     AUTH_KIND_PORTAL_LOGIN,
     AUTH_KIND_EPG_ONLY,
+    AUTH_KIND_DECLARATIVE_FLOW,
 ];
 pub const OPERATORS: [&str; 5] = ["telecom", "unicast", "mobile", "cable", "other"];
 
@@ -2168,6 +2170,7 @@ async fn restore_portal_snapshot(db: &SqlitePool, snapshot: &Value) -> Result<()
         .map_err(|e| e.to_string())?;
     }
     tx.commit().await.map_err(|e| e.to_string())?;
+    invalidate_portal_snapshot();
     Ok(())
 }
 
@@ -3013,6 +3016,28 @@ fn validate_profile_config(auth_kind: &str, config: &Value) -> Result<(), String
         }
         AUTH_KIND_EPG_ONLY => {
             check_url("epg_xmltv_url", false)?;
+        }
+        AUTH_KIND_DECLARATIVE_FLOW => {
+            let steps = obj
+                .get("flow")
+                .and_then(|f| f.get("steps"))
+                .or_else(|| obj.get("steps"))
+                .and_then(|v| v.as_array());
+            let Some(steps) = steps else {
+                return Err("declarative_flow 需要 config.flow.steps 数组".into());
+            };
+            if steps.is_empty() || steps.len() > 64 {
+                return Err("declarative_flow steps 数量必须在 1..=64".into());
+            }
+            for (i, st) in steps.iter().enumerate() {
+                let url = st.get("url").and_then(|v| v.as_str()).unwrap_or("").trim();
+                if url.is_empty() {
+                    return Err(format!("flow step {i} 缺少 url"));
+                }
+                if !url.starts_with("http://") && !url.starts_with("https://") && !url.starts_with('{') {
+                    return Err(format!("flow step {i} url 必须以 http:// 或 https:// 开头"));
+                }
+            }
         }
         _ => return Err(format!("不支持的鉴权类型 `{auth_kind}`")),
     }
