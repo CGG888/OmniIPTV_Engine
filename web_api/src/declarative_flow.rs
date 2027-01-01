@@ -53,30 +53,75 @@ pub fn substitute(template: &str, vars: &HashMap<String, String>) -> String {
             return out;
         };
         let token = &after[..end];
-        let value = if let Some((head, _)) = token.split_once('|').map(|(h, t)| (h, t)) {
-            let mut v = if let Some((fname, arg)) = head.split_once(':') {
+        let (head, tail) = match token.split_once('|') {
+            Some((h, t)) => (h, Some(t)),
+            None => (token, None),
+        };
+        let mut v = if let Some((fname, arg)) = head.split_once(':') {
+            if matches!(fname.trim(), "des3" | "des" | "aes") {
+                if let Some((k, d)) = arg.split_once(':') {
+                    let key = vars.get(k).cloned().unwrap_or_else(|| k.to_string());
+                    let data = vars.get(d).cloned().unwrap_or_else(|| d.to_string());
+                    crypto_hex(fname.trim(), &key, &data)
+                } else {
+                    format!("{{{token}}}")
+                }
+            } else {
                 let base = vars.get(arg).cloned().unwrap_or_else(|| arg.to_string());
                 apply_fn(fname, &base)
-            } else {
-                vars.get(head).cloned().unwrap_or_else(|| head.to_string())
-            };
-            if let Some((_, tail)) = token.split_once('|') {
-                for f in tail.split('|') {
-                    v = apply_fn(f.trim(), &v);
-                }
             }
-            v
-        } else if let Some((fname, arg)) = token.split_once(':') {
-            let base = vars.get(arg).cloned().unwrap_or_else(|| arg.to_string());
-            apply_fn(fname, &base)
         } else {
-            vars.get(token).cloned().unwrap_or_else(|| format!("{{{token}}}"))
+            vars.get(head).cloned().unwrap_or_else(|| format!("{{{head}}}"))
         };
-        out.push_str(&value);
+        if let Some(tail) = tail {
+            for f in tail.split('|') {
+                v = apply_fn(f.trim(), &v);
+            }
+        }
+        out.push_str(&v);
         rest = &after[end + 1..];
     }
     out.push_str(rest);
     out
+}
+
+fn key_bytes(key: &str, len: usize) -> Vec<u8> {
+    let hex_ok = key.len() == len * 2 && key.chars().all(|c| c.is_ascii_hexdigit());
+    if hex_ok {
+        let mut out = Vec::with_capacity(len);
+        let bytes = key.as_bytes();
+        for i in 0..len {
+            let h = (bytes[i * 2] as char).to_digit(16).unwrap_or(0) as u8;
+            let l = (bytes[i * 2 + 1] as char).to_digit(16).unwrap_or(0) as u8;
+            out.push((h << 4) | l);
+        }
+        return out;
+    }
+    let mut out = key.as_bytes().to_vec();
+    out.resize(len, b'0');
+    out.truncate(len);
+    out
+}
+
+fn crypto_hex(fname: &str, key: &str, data: &str) -> String {
+    match fname {
+        "des3" => {
+            let k = key_bytes(key, 24);
+            let k: [u8; 24] = k.try_into().unwrap_or([0u8; 24]);
+            hex_lower(&super::auth::des3_ecb_pkcs7_encrypt(&k, data.as_bytes()))
+        }
+        "des" => {
+            let k = key_bytes(key, 8);
+            let k: [u8; 8] = k.try_into().unwrap_or([0u8; 8]);
+            hex_lower(&super::auth::des_ecb_pkcs5_encrypt(&k, data.as_bytes()))
+        }
+        "aes" => {
+            let k = key_bytes(key, 16);
+            let k: [u8; 16] = k.try_into().unwrap_or([0u8; 16]);
+            hex_lower(&super::shanghai_portal::aes128_ecb_pkcs5_encrypt(&k, data.as_bytes()))
+        }
+        _ => String::new(),
+    }
 }
 
 fn apply_fn(fname: &str, input: &str) -> String {
@@ -280,5 +325,10 @@ mod tests {
         assert_eq!(substitute("{base64:pwd}", &vars), "YWJj");
         assert_eq!(substitute("{upper:pwd}", &vars), "ABC");
         assert_eq!(substitute("{md5:pwd|upper}", &vars), "900150983CD24FB0D6963F7D28E17F72");
+        let d3 = substitute("{des3:pwd:data}", &vars);
+        assert_eq!(d3.len(), 16 * 2, "3DES ECB output should be 16-byte hex");
+        assert!(d3.chars().all(|c| c.is_ascii_hexdigit()));
+        assert_eq!(substitute("{aes:pwd:data}", &vars).len(), 16 * 2);
+        assert_eq!(substitute("{des:pwd:data}", &vars).len(), 8 * 2);
     }
 }
