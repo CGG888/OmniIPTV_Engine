@@ -1,7 +1,7 @@
 #!/bin/sh
 # pre-commit: enforce the explicit upload whitelist (fail-closed).
 # 判定标准：仅下列 3 份 tasks/docs 顶层公开文档（精确文件名、区分大小写）允许提交；
-# 其余 tasks/ 路径（含 tasks/docs 下新建文档与子目录）一律拒绝。
+# 其余 tasks/ 路径（含 tasks/docs 下新建文档与子目录、tasks/{todo,ledger,changelog,lessons}/ 每日文档）一律拒绝。
 # 匹配方式：先判 tasks/ 前缀，命中后只接受白名单精确匹配；非 tasks/ 路径继续
 # 检查本地保护清单（issue4.* / .workbuddy/ / .tmp/）。
 # 未命中处理：拒绝提交并列出违规路径；本地文件保留，可 git reset -- 取消暂存。

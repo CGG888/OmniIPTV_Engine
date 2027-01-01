@@ -55,6 +55,11 @@ tasks/docs/*
 !tasks/docs/使用参考.md
 !tasks/docs/地区支持说明.md
 !tasks/docs/回看客户端兼容矩阵.md
+# 每日过程文档目录（仅本机，按日期 YYYY-MM-DD.md，整目录不入库）
+tasks/todo/
+tasks/ledger/
+tasks/changelog/
+tasks/lessons/
 
 # ===== TypeScript / build tooling artifacts =====
 # tsc/vue-tsc incremental build cache
