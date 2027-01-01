@@ -79,14 +79,35 @@ pub fn backfill_after_import(state: Arc<AppState>) {
     }
 }
 
+/// One channel's pending download: all candidate URLs are tried in order
+/// (`from_index` marks rows resolved through the built-in/upgraded index).
+struct DownloadJob {
+    number: i64,
+    name: String,
+    urls: Vec<String>,
+    from_index: bool,
+}
+
 /// Run one logo pass over [`logo_store::download_candidates`] with bounded
 /// concurrency; returns the number of successful downloads.
 async fn run_once(state: &Arc<AppState>, refresh_all: bool) -> usize {
     // Migrate legacy rows first (extension-less files / rewritten logo column)
     // so candidates and file writes use the new naming consistently.
     migrate_legacy_files(state).await;
-    let mut candidates = match logo_store::download_candidates(&state.db, refresh_all).await {
-        Ok(c) => c,
+    // Rows downloaded through the index fallback used to keep the winning URL
+    // only in `logo_registry`; adopt it into the channel intent column so every
+    // consumer (export, status badges, channel editor) sees the same source.
+    adopt_registry_intent(state).await;
+    let mut candidates: Vec<DownloadJob> = match logo_store::download_candidates(&state.db, refresh_all).await {
+        Ok(c) => c
+            .into_iter()
+            .map(|(number, name, url)| DownloadJob {
+                number,
+                name,
+                urls: vec![url],
+                from_index: false,
+            })
+            .collect(),
         Err(e) => {
             tracing::warn!("logo pass aborted: {}", e);
             return 0;
@@ -94,11 +115,13 @@ async fn run_once(state: &Arc<AppState>, refresh_all: bool) -> usize {
     };
     // On-demand fallback: channels without a logo URL are resolved through the
     // built-in/upgraded logo index (name/alias/normalized) and fetched from the
-    // preferred CDN (gcore.jsdelivr.net -> gh-proxy.com).
+    // preferred CDN (gcore.jsdelivr.net -> gh-proxy.com). Manually locked logo
+    // fields are never touched.
     if let Ok(extra) = sqlx::query_as::<_, (i64, String)>(
         "SELECT c.number, c.name FROM logical_channels c
          LEFT JOIN logo_registry r ON r.channel_pk = c.number
          WHERE (c.logo IS NULL OR c.logo = '' OR c.logo NOT LIKE 'http%')
+           AND COALESCE(c.meta_locks, '[]') NOT LIKE '%\"logo\"%'
            AND (r.status IS NULL OR r.status != 'ok')",
     )
     .fetch_all(&state.db)
@@ -106,8 +129,14 @@ async fn run_once(state: &Arc<AppState>, refresh_all: bool) -> usize {
     {
         for (number, name) in extra {
             if let Some(path) = crate::logo_index::resolve(&name) {
-                if let Some(url) = crate::logo_index::cdn_urls(&path).into_iter().next() {
-                    candidates.push((number, name, url));
+                let urls = crate::logo_index::cdn_urls(&path);
+                if !urls.is_empty() {
+                    candidates.push(DownloadJob {
+                        number,
+                        name,
+                        urls,
+                        from_index: true,
+                    });
                 }
             }
         }
@@ -116,7 +145,7 @@ async fn run_once(state: &Arc<AppState>, refresh_all: bool) -> usize {
     let results: Vec<bool> = stream::iter(candidates)
         .map(|c| {
             let state = state.clone();
-            async move { fetch_one(&state, c.0, c.1, c.2).await }
+            async move { fetch_one(&state, c.number, c.name, &c.urls, c.from_index).await }
         })
         .buffer_unordered(concurrency)
         .collect()
@@ -124,6 +153,54 @@ async fn run_once(state: &Arc<AppState>, refresh_all: bool) -> usize {
     let ok = results.iter().filter(|x| **x).count();
     tracing::info!("logo pass finished: {}/{} ok", ok, results.len());
     ok
+}
+
+/// Copy a healthy registry `src_url` into an empty/non-http channel intent so
+/// index-matched channels become normal exportable channels (idempotent).
+async fn adopt_registry_intent(state: &Arc<AppState>) -> u64 {
+    let res = sqlx::query(
+        "UPDATE logical_channels
+            SET logo = (SELECT r.src_url FROM logo_registry r
+                         WHERE r.channel_pk = logical_channels.number)
+          WHERE (logo IS NULL OR logo = '' OR logo NOT LIKE 'http%')
+            AND COALESCE(meta_locks, '[]') NOT LIKE '%\"logo\"%'
+            AND EXISTS (SELECT 1 FROM logo_registry r
+                         WHERE r.channel_pk = logical_channels.number
+                           AND r.status = 'ok'
+                           AND r.src_url LIKE 'http%'
+                           AND r.std_key IS NOT NULL AND r.std_key <> '')",
+    )
+    .execute(&state.db)
+    .await;
+    match res {
+        Ok(r) if r.rows_affected() > 0 => {
+            tracing::info!(
+                "logo pass adopted {} registry URLs into channel intent",
+                r.rows_affected()
+            );
+            r.rows_affected()
+        }
+        Ok(r) => r.rows_affected(),
+        Err(e) => {
+            tracing::warn!("logo intent backfill failed: {}", e);
+            0
+        }
+    }
+}
+
+/// Persist the winning index URL as the channel intent (only when the channel
+/// still has no http intent and the logo field is not manually locked).
+async fn adopt_index_intent(state: &Arc<AppState>, number: i64, url: &str) {
+    let _ = sqlx::query(
+        "UPDATE logical_channels SET logo = ?1
+          WHERE number = ?2
+            AND (logo IS NULL OR logo = '' OR logo NOT LIKE 'http%')
+            AND COALESCE(meta_locks, '[]') NOT LIKE '%\"logo\"%'",
+    )
+    .bind(url)
+    .bind(number)
+    .execute(&state.db)
+    .await;
 }
 
 /// Artwork spelling variants to try once the stored URL has failed. Icon
@@ -238,7 +315,13 @@ fn artwork_stem_candidates(stem: &str) -> Vec<String> {
     out
 }
 
-async fn fetch_one(state: &Arc<AppState>, number: i64, name: String, url: String) -> bool {
+async fn fetch_one(
+    state: &Arc<AppState>,
+    number: i64,
+    name: String,
+    urls: &[String],
+    from_index: bool,
+) -> bool {
     let key = match sanitize_std_key(&name) {
         Some(k) => k,
         None => {
@@ -247,7 +330,7 @@ async fn fetch_one(state: &Arc<AppState>, number: i64, name: String, url: String
                 number,
                 None,
                 "missing",
-                Some(&url),
+                urls.first().map(String::as_str),
                 None,
                 Some("name not usable as file key"),
             )
@@ -288,104 +371,131 @@ async fn fetch_one(state: &Arc<AppState>, number: i64, name: String, url: String
     };
     let client = match super::fetch_http::build_client(&policy) {
         Ok(c) => c,
-        Err(e) => return record_fail(state, number, &fail_key, &url, &e).await,
+        Err(e) => {
+            return record_fail(
+                state,
+                number,
+                &fail_key,
+                urls.first().map(String::as_str).unwrap_or(""),
+                &e,
+            )
+            .await
+        }
     };
     let direct_client =
         super::fetch_http::build_client(&super::fetch_http::direct_fallback_policy(&policy)).ok();
-    let mut used_direct = false;
 
     let mut last_err = String::from("unknown error");
-    for attempt in 0..=(settings.retry_times.max(1)) {
-        let active = if used_direct {
-            direct_client.as_ref().unwrap_or(&client)
-        } else {
-            &client
-        };
-        match active.get(&url).send().await {
-            Ok(resp) => {
-                if !resp.status().is_success() {
-                    last_err = format!("HTTP {}", resp.status());
-                    if !used_direct && super::fetch_http::is_proxy_auth_status(resp.status()) {
-                        used_direct = true;
-                    }
-                } else {
-                    let bytes = match resp.bytes().await {
-                        Ok(b) => b,
-                        Err(e) => {
-                            last_err = format!("read: {}", e);
+    for url in urls {
+        let mut used_direct = false;
+        for attempt in 0..=(settings.retry_times.max(1)) {
+            let active = if used_direct {
+                direct_client.as_ref().unwrap_or(&client)
+            } else {
+                &client
+            };
+            match active.get(url).send().await {
+                Ok(resp) => {
+                    if !resp.status().is_success() {
+                        last_err = format!("HTTP {}", resp.status());
+                        if !used_direct && super::fetch_http::is_proxy_auth_status(resp.status()) {
+                            used_direct = true;
+                        }
+                    } else {
+                        let bytes = match resp.bytes().await {
+                            Ok(b) => b,
+                            Err(e) => {
+                                last_err = format!("read: {}", e);
+                                continue;
+                            }
+                        };
+                        if bytes.len() as u64 > max_bytes {
+                            last_err = format!("too large ({} bytes)", bytes.len());
                             continue;
                         }
-                    };
-                    if bytes.len() as u64 > max_bytes {
-                        last_err = format!("too large ({} bytes)", bytes.len());
-                        continue;
-                    }
-                    if !is_image_magic(&bytes) {
-                        last_err = "not a PNG/JPEG/WebP image".to_string();
-                        continue;
-                    }
-                    let ext = match sniff_extension(&bytes) {
-                        Some(e) => e,
-                        None => {
+                        if !is_image_magic(&bytes) {
                             last_err = "not a PNG/JPEG/WebP image".to_string();
                             continue;
                         }
+                        let ext = match sniff_extension(&bytes) {
+                            Some(e) => e,
+                            None => {
+                                last_err = "not a PNG/JPEG/WebP image".to_string();
+                                continue;
+                            }
+                        };
+                        let filename = format!("{}.{}", key, ext);
+                        let saved = save_file(state, number, &filename, url, &bytes).await;
+                        if saved && from_index {
+                            adopt_index_intent(state, number, url).await;
+                        }
+                        return saved;
+                    }
+                }
+                Err(e) => {
+                    last_err = super::fetch_http::describe_error(url, &e);
+                    if !used_direct
+                        && super::fetch_http::should_fallback_direct(
+                            &policy,
+                            super::fetch_http::classify_error(&e),
+                        )
+                    {
+                        used_direct = true;
+                    }
+                }
+            }
+            if attempt < settings.retry_times {
+                tokio::time::sleep(Duration::from_millis(200 * (attempt as u64 + 1))).await;
+            }
+        }
+        // The stored URL lost. Retry the common spellings in the same directory
+        // before moving to the next mirror / recording a miss; a hit rewrites
+        // the channel's logo column so the next refetch goes straight to the
+        // URL that works.
+        if let Some((dir, file)) = url.rsplit_once('/') {
+            if let Some((stem, ext)) = file.rsplit_once('.') {
+                for candidate in artwork_stem_candidates(stem).into_iter().skip(1) {
+                    let alt = format!("{}/{}.{}", dir, candidate, ext);
+                    let Ok(resp) = client.get(&alt).send().await else {
+                        continue;
                     };
-                    let filename = format!("{}.{}", key, ext);
-                    return save_file(state, number, &filename, &url, &bytes).await;
-                }
-            }
-            Err(e) => {
-                last_err = super::fetch_http::describe_error(&url, &e);
-                if !used_direct
-                    && super::fetch_http::should_fallback_direct(
-                        &policy,
-                        super::fetch_http::classify_error(&e),
-                    )
-                {
-                    used_direct = true;
-                }
-            }
-        }
-        if attempt < settings.retry_times {
-            tokio::time::sleep(Duration::from_millis(200 * (attempt as u64 + 1))).await;
-        }
-    }
-    // The stored URL lost. Retry the common spellings in the same directory
-    // before recording a miss; a hit rewrites the channel's logo column so the
-    // next refetch goes straight to the URL that works.
-    if let Some((dir, file)) = url.rsplit_once('/') {
-        if let Some((stem, ext)) = file.rsplit_once('.') {
-            for candidate in artwork_stem_candidates(stem).into_iter().skip(1) {
-                let alt = format!("{}/{}.{}", dir, candidate, ext);
-                let Ok(resp) = client.get(&alt).send().await else {
-                    continue;
-                };
-                if !resp.status().is_success() {
-                    continue;
-                }
-                let Ok(bytes) = resp.bytes().await else {
-                    continue;
-                };
-                if bytes.len() as u64 > max_bytes || !is_image_magic(&bytes) {
-                    continue;
-                }
-                let Some(alt_ext) = sniff_extension(&bytes) else {
-                    continue;
-                };
-                let filename = format!("{}.{}", key, alt_ext);
-                if save_file(state, number, &filename, &alt, &bytes).await {
-                    let _ = sqlx::query("UPDATE logical_channels SET logo = ? WHERE number = ?")
+                    if !resp.status().is_success() {
+                        continue;
+                    }
+                    let Ok(bytes) = resp.bytes().await else {
+                        continue;
+                    };
+                    if bytes.len() as u64 > max_bytes || !is_image_magic(&bytes) {
+                        continue;
+                    }
+                    let Some(alt_ext) = sniff_extension(&bytes) else {
+                        continue;
+                    };
+                    let filename = format!("{}.{}", key, alt_ext);
+                    if save_file(state, number, &filename, &alt, &bytes).await {
+                        let _ = sqlx::query(
+                            "UPDATE logical_channels SET logo = ?1
+                              WHERE number = ?2
+                                AND COALESCE(meta_locks, '[]') NOT LIKE '%\"logo\"%'",
+                        )
                         .bind(&alt)
                         .bind(number)
                         .execute(&state.db)
                         .await;
-                    return true;
+                        return true;
+                    }
                 }
             }
         }
     }
-    record_fail(state, number, &fail_key, &url, &last_err).await
+    record_fail(
+        state,
+        number,
+        &fail_key,
+        urls.first().map(String::as_str).unwrap_or(""),
+        &last_err,
+    )
+    .await
 }
 
 /// Content type by magic bytes: PNG / JPEG / WebP.

@@ -9419,7 +9419,15 @@ pub async fn update_settings(
             &serde_json::to_string(&next).unwrap_or_default(),
         )
         .await;
+        let logo_index_dir = crate::logo_index::data_dir(&next.logo.dir);
         state.set_epg_runtime_cfg(next);
+        if let Err(e) = crate::logo_index::load_from_dir(&logo_index_dir) {
+            tracing::warn!(
+                dir = %logo_index_dir.display(),
+                error = %e,
+                "runtime logo index reload failed; embedded baseline kept"
+            );
+        }
         changed = true;
     }
 

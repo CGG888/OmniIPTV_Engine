@@ -303,6 +303,22 @@ impl AppState {
             .as_deref()
             .and_then(|raw| serde_json::from_str::<EpgRuntimeCfg>(raw).ok())
             .unwrap_or_else(|| EpgRuntimeCfg::from(&settings.epg));
+        let logo_index_dir = crate::logo_index::data_dir(&epg_cfg_loaded.logo.dir);
+        match crate::logo_index::load_from_dir(&logo_index_dir) {
+            Ok(true) => tracing::info!(
+                dir = %logo_index_dir.display(),
+                "logo index loaded from runtime data directory"
+            ),
+            Ok(false) => tracing::info!(
+                dir = %logo_index_dir.display(),
+                "logo index uses embedded baseline (no runtime index on disk)"
+            ),
+            Err(e) => tracing::warn!(
+                dir = %logo_index_dir.display(),
+                error = %e,
+                "runtime logo index invalid; embedded baseline kept"
+            ),
+        }
         if saved_epg_cfg.is_some() && epg_cfg_loaded.logo.dir != settings.epg.logo.dir {
             tracing::warn!(
                 runtime_dir = %epg_cfg_loaded.logo.dir,

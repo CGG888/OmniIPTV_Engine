@@ -397,6 +397,8 @@ retention_days = 10         # epg_cache 保留/清理窗口（天，1-365，已�
 enabled = true
 mode = "local"
 dir = "/var/lib/omniiptv/logos"   # 数据目录，勿落 NAND flash
+# 台标索引运行期目录固定为 dir 的同级 logo-index/（默认 /var/lib/omniiptv/logo-index；
+# 可用环境变量 OMNI_LOGO_INDEX_DIR 覆盖），升级索引时落盘、重启后仍生效。
 batch_concurrency = 4
 request_timeout_ms = 8000
 retry_times = 2

@@ -820,11 +820,13 @@ mod tests {
 
 }
 
-async fn logo_index_status() -> axum::Json<serde_json::Value> {
-    axum::Json(serde_json::json!({"success": true, "data": crate::logo_index::stats()}))
+async fn logo_index_status(State(state): State<Arc<AppState>>) -> axum::Json<serde_json::Value> {
+    let dir = crate::logo_index::data_dir(&state.epg_runtime_cfg().logo.dir);
+    axum::Json(serde_json::json!({"success": true, "data": crate::logo_index::stats(&dir)}))
 }
-async fn logo_index_update() -> axum::Json<serde_json::Value> {
-    match crate::logo_index::upgrade().await {
+async fn logo_index_update(State(state): State<Arc<AppState>>) -> axum::Json<serde_json::Value> {
+    let dir = crate::logo_index::data_dir(&state.epg_runtime_cfg().logo.dir);
+    match crate::logo_index::upgrade(&dir).await {
         Ok(v) => axum::Json(serde_json::json!({"success": true, "data": v})),
         Err(e) => axum::Json(serde_json::json!({"success": false, "error": e})),
     }

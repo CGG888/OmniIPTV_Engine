@@ -103,7 +103,8 @@ pub async fn registry_rows(db: &Pool<Sqlite>) -> Result<Vec<LogoRow>, String> {
     >(
         "SELECT c.number, c.name, r.std_key,
                 COALESCE(r.status, 'pending'),
-                (c.logo IS NOT NULL AND length(trim(c.logo)) > 0),
+                (c.logo IS NOT NULL AND length(trim(c.logo)) > 0)
+                    OR (r.src_url IS NOT NULL AND length(trim(r.src_url)) > 0),
                 r.src_url, r.bytes, r.err, r.at_ms
          FROM logical_channels c
          LEFT JOIN logo_registry r ON r.channel_pk = c.number
@@ -220,5 +221,30 @@ mod tests {
         let all = download_candidates(&pool, true).await.expect("all");
         assert_eq!(all.len(), 1);
         assert_eq!(all[0].1, "CCTV-1 高清");
+
+        // Index-matched channel: empty intent column but a healthy registry URL
+        // still counts as having a logo URL (and is listed as downloaded).
+        sqlx::query(
+            "INSERT INTO logical_channels (channel_id, name, number, logo)
+             VALUES ('ch_2', '测试频道', 2, '')",
+        )
+        .execute(&pool)
+        .await
+        .expect("seed2");
+        upsert_registry(
+            &pool,
+            2,
+            Some("测试频道.png"),
+            "ok",
+            Some("https://cdn.example/tv/test.png"),
+            Some(10),
+            None,
+        )
+        .await
+        .expect("upsert2");
+        let rows = registry_rows(&pool).await.expect("rows2");
+        let row2 = rows.iter().find(|r| r.number == 2).expect("row2");
+        assert!(row2.has_url);
+        assert_eq!(row2.status, "ok");
     }
 }

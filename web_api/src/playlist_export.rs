@@ -208,12 +208,16 @@ fn raw_sources(sources_json: &str) -> Vec<OutSource> {
 
 /// Resolve the logo address to export for one channel.
 ///
-/// `logical_channels.logo` always holds the *intent* URL (a remote http(s)
-/// logo or a user custom reference such as `/logos/mine.png`) — downloads
-/// never rewrite it. The exported value is decided here by mode:
+/// `logical_channels.logo` holds the *intent* URL (a remote http(s) logo or a
+/// user custom reference such as `/logos/mine.png`) — downloads never rewrite
+/// it. Index-matched channels store their winning upstream URL there as well
+/// (adopted by the download pass); legacy rows that only have a healthy
+/// registry row still export their downloaded logo. The exported value is:
 /// - user custom reference (starts with `/`): exported as-is (their file);
 /// - remote intent in `local` mode with a matching healthy registry row →
 ///   the locally hosted `/logos/<file>` address;
+/// - no/empty intent but a registry row → `/logos/<file>` in local mode when
+///   the download succeeded, otherwise the registry `src_url`;
 /// - anything else (透传 mode, not downloaded yet, registry no longer matches
 ///   the current intent) → the original remote/intent address.
 fn out_logo(
@@ -223,26 +227,33 @@ fn out_logo(
     reg_key: Option<&str>,
     reg_src: Option<&str>,
 ) -> Option<String> {
-    let intent = intent?;
-    let t = intent.trim();
-    if t.is_empty() {
-        return None;
+    let t = intent.as_deref().unwrap_or("").trim();
+    if !t.is_empty() {
+        if t.starts_with('/') {
+            return Some(t.to_string()); // user custom local reference: passthrough
+        }
+        let is_http = t.starts_with("http://") || t.starts_with("https://");
+        if is_http
+            && mode_local
+            && reg_status == Some("ok")
+            && reg_key.map(|k| !k.is_empty()).unwrap_or(false)
+            && reg_src.map(|s| s == t).unwrap_or(false)
+        {
+            if let Some(k) = reg_key {
+                return Some(format!("/logos/{}", k));
+            }
+        }
+        return Some(t.to_string());
     }
-    if t.starts_with('/') {
-        return Some(t.to_string()); // user custom local reference: passthrough
-    }
-    let is_http = t.starts_with("http://") || t.starts_with("https://");
-    if is_http
-        && mode_local
-        && reg_status == Some("ok")
-        && reg_key.map(|k| !k.is_empty()).unwrap_or(false)
-        && reg_src.map(|s| s == t).unwrap_or(false)
-    {
-        if let Some(k) = reg_key {
+    let key = reg_key.filter(|k| !k.is_empty());
+    if mode_local && reg_status == Some("ok") {
+        if let Some(k) = key {
             return Some(format!("/logos/{}", k));
         }
     }
-    Some(t.to_string())
+    reg_src
+        .filter(|s| s.starts_with("http://") || s.starts_with("https://"))
+        .map(str::to_string)
 }
 
 /// Group priority of the canonical playlist order (2026-12-24):
@@ -3937,6 +3948,41 @@ mod tests {
         let urls3 = playlist_sources_filtered(stored, 0, &f3, &ifaces);
         assert_eq!(urls3.len(), 1);
         assert_eq!(urls3[0].url, "rtp://239.1.1.2:5140");
+    }
+
+    #[test]
+    fn out_logo_uses_registry_for_index_matched_channels() {
+        use super::out_logo;
+        let src = "https://gcore.jsdelivr.net/gh/CGG888/m3u-logos@main/tv/CCTV1.png";
+        // Legacy index-matched row: channel intent is empty, registry is healthy.
+        assert_eq!(
+            out_logo(true, None, Some("ok"), Some("cctv-1.png"), Some(src)).as_deref(),
+            Some("/logos/cctv-1.png")
+        );
+        assert_eq!(
+            out_logo(false, None, Some("ok"), Some("cctv-1.png"), Some(src)).as_deref(),
+            Some(src)
+        );
+        // Adopted intent behaves exactly like a normal remote logo.
+        assert_eq!(
+            out_logo(true, Some(src.into()), Some("ok"), Some("cctv-1.png"), Some(src)).as_deref(),
+            Some("/logos/cctv-1.png")
+        );
+        // Stale registry keeps the original intent; failed download still
+        // exposes the matched upstream URL instead of dropping the logo.
+        assert_eq!(
+            out_logo(true, Some(src.into()), Some("missing"), Some("cctv-1.png"), Some(src)).as_deref(),
+            Some(src)
+        );
+        assert_eq!(
+            out_logo(true, None, Some("missing"), None, Some(src)).as_deref(),
+            Some(src)
+        );
+        assert_eq!(out_logo(true, None, Some("missing"), None, None), None);
+        assert_eq!(
+            out_logo(true, Some("/logos/mine.png".into()), None, None, None).as_deref(),
+            Some("/logos/mine.png")
+        );
     }
 
 }
