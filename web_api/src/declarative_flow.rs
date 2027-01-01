@@ -328,7 +328,7 @@ mod tests {
         let d3 = substitute("{des3:pwd:data}", &vars);
         assert_eq!(d3.len(), 16, "4-byte plaintext -> one 8-byte block -> 16 hex chars");
         assert!(d3.chars().all(|c| c.is_ascii_hexdigit()));
-        assert_eq!(substitute("{aes:pwd:data}", &vars).len(), 16);
+        assert_eq!(substitute("{aes:pwd:data}", &vars).len(), 32); // AES block = 16 bytes
         assert_eq!(substitute("{des:pwd:data}", &vars).len(), 16);
     }
 }
