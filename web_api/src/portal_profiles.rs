@@ -3018,25 +3018,26 @@ fn validate_profile_config(auth_kind: &str, config: &Value) -> Result<(), String
             check_url("epg_xmltv_url", false)?;
         }
         AUTH_KIND_DECLARATIVE_FLOW => {
-            let steps = obj
-                .get("flow")
-                .and_then(|f| f.get("steps"))
-                .or_else(|| obj.get("steps"))
-                .and_then(|v| v.as_array());
-            let Some(steps) = steps else {
-                return Err("declarative_flow 需要 config.flow.steps 数组".into());
-            };
-            if steps.is_empty() || steps.len() > 64 {
-                return Err("declarative_flow steps 数量必须在 1..=64".into());
-            }
-            for (i, st) in steps.iter().enumerate() {
-                let url = st.get("url").and_then(|v| v.as_str()).unwrap_or("").trim();
-                if url.is_empty() {
-                    return Err(format!("flow step {i} 缺少 url"));
+            if let Some(id) = obj.get("flow").and_then(|v| v.as_str()) {
+                let id = id.trim();
+                if id.is_empty() || !id.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_') {
+                    return Err("config.flow 标识必须为字母/数字/-/_".into());
                 }
-                if !url.starts_with("http://") && !url.starts_with("https://") && !url.starts_with('{') {
-                    return Err(format!("flow step {i} url 必须以 http:// 或 https:// 开头"));
+            } else if let Some(steps) = obj.get("flow").and_then(|f| f.get("steps")).or_else(|| obj.get("steps")).and_then(|v| v.as_array()) {
+                if steps.is_empty() || steps.len() > 64 {
+                    return Err("declarative_flow steps 数量必须在 1..=64".into());
                 }
+                for (i, st) in steps.iter().enumerate() {
+                    let url = st.get("url").and_then(|v| v.as_str()).unwrap_or("").trim();
+                    if url.is_empty() {
+                        return Err(format!("flow step {i} 缺少 url"));
+                    }
+                    if !url.starts_with("http://") && !url.starts_with("https://") && !url.starts_with('{') {
+                        return Err(format!("flow step {i} url 必须以 http:// 或 https:// 开头"));
+                    }
+                }
+            } else {
+                return Err("declarative_flow 需要 config.flow 标识或 config.flow.steps 数组".into());
             }
         }
         _ => return Err(format!("不支持的鉴权类型 `{auth_kind}`")),

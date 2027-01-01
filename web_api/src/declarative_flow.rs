@@ -24,12 +24,70 @@ pub struct FlowResult {
     pub notes: Vec<String>,
 }
 
-pub fn substitute(template: &str, vars: &HashMap<String, String>) -> String {
-    let mut out = template.to_string();
-    for (k, v) in vars {
-        out = out.replace(&format!("{{{k}}}"), v);
+fn b64_encode(data: &[u8]) -> String {
+    const T: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::new();
+    for chunk in data.chunks(3) {
+        let b = [chunk[0], *chunk.get(1).unwrap_or(&0), *chunk.get(2).unwrap_or(&0)];
+        out.push(T[(b[0] >> 2) as usize] as char);
+        out.push(T[(((b[0] & 0x03) << 4) | (b[1] >> 4)) as usize] as char);
+        out.push(if chunk.len() > 1 { T[(((b[1] & 0x0f) << 2) | (b[2] >> 6)) as usize] as char } else { '=' });
+        out.push(if chunk.len() > 2 { T[(b[2] & 0x3f) as usize] as char } else { '=' });
     }
     out
+}
+
+fn hex_lower(data: &[u8]) -> String {
+    data.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// Resolve `{var}` and `{fn:arg}` (md5/hex/base64/upper/lower, pipeline with `|`).
+pub fn substitute(template: &str, vars: &HashMap<String, String>) -> String {
+    let mut out = String::new();
+    let mut rest = template;
+    while let Some(start) = rest.find('{') {
+        out.push_str(&rest[..start]);
+        let after = &rest[start + 1..];
+        let Some(end) = after.find('}') else {
+            out.push_str(&rest[start..]);
+            return out;
+        };
+        let token = &after[..end];
+        let value = if let Some((head, _)) = token.split_once('|').map(|(h, t)| (h, t)) {
+            let mut v = if let Some((fname, arg)) = head.split_once(':') {
+                let base = vars.get(arg).cloned().unwrap_or_else(|| arg.to_string());
+                apply_fn(fname, &base)
+            } else {
+                vars.get(head).cloned().unwrap_or_else(|| head.to_string())
+            };
+            if let Some((_, tail)) = token.split_once('|') {
+                for f in tail.split('|') {
+                    v = apply_fn(f.trim(), &v);
+                }
+            }
+            v
+        } else if let Some((fname, arg)) = token.split_once(':') {
+            let base = vars.get(arg).cloned().unwrap_or_else(|| arg.to_string());
+            apply_fn(fname, &base)
+        } else {
+            vars.get(token).cloned().unwrap_or_else(|| format!("{{{token}}}"))
+        };
+        out.push_str(&value);
+        rest = &after[end + 1..];
+    }
+    out.push_str(rest);
+    out
+}
+
+fn apply_fn(fname: &str, input: &str) -> String {
+    match fname.trim() {
+        "md5" => hex_lower(&super::auth::md5_digest(input.as_bytes())),
+        "hex" => hex_lower(input.as_bytes()),
+        "base64" => b64_encode(input.as_bytes()),
+        "upper" => input.to_uppercase(),
+        "lower" => input.to_lowercase(),
+        other => format!("{{{other}:{input}}}"),
+    }
 }
 
 fn extract_value(spec: &Value, json: Option<&Value>, headers: &reqwest::header::HeaderMap) -> Option<String> {
@@ -46,12 +104,39 @@ fn extract_value(spec: &Value, json: Option<&Value>, headers: &reqwest::header::
                 .and_then(|v| v.to_str().ok())
                 .map(str::to_string)
         }
+        "between" | "html" | "js" => {
+            let start = spec.get("start").and_then(|v| v.as_str())?;
+            let body = spec.get("_body").and_then(|v| v.as_str())?;
+            let after = body.split_once(start)?.1;
+            match spec.get("end").and_then(|v| v.as_str()) {
+                Some(end) => Some(after.split_once(end)?.0.to_string()),
+                None => Some(after.to_string()),
+            }
+        }
         _ => None,
     }
 }
 
 pub async fn fetch_channels(input: &FlowInput) -> Result<FlowResult, String> {
-    let flow = input.config.get("flow").cloned().unwrap_or(Value::Null);
+    let mut flow = input.config.get("flow").cloned().unwrap_or(Value::Null);
+    if let Some(id) = flow.as_str() {
+        let id = id.trim();
+        if !id.is_empty() && id.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_') {
+            let mut candidates = Vec::new();
+            if let Ok(dir) = std::env::var("OMNI_PORTAL_DATA_DIR") {
+                candidates.push(std::path::PathBuf::from(dir).join("flows").join(format!("{id}.json")));
+            }
+            candidates.push(std::path::PathBuf::from("/etc/omni-iptv/flows").join(format!("{id}.json")));
+            for path in candidates {
+                if let Ok(raw) = std::fs::read_to_string(&path) {
+                    if let Ok(v) = serde_json::from_str::<Value>(&raw) {
+                        flow = v;
+                        break;
+                    }
+                }
+            }
+        }
+    }
     let steps = flow
         .get("steps")
         .or_else(|| input.config.get("steps"))
@@ -121,7 +206,13 @@ pub async fn fetch_channels(input: &FlowInput) -> Result<FlowResult, String> {
         let json: Option<Value> = serde_json::from_str(&text).ok();
         if let Some(ext) = step.get("extract").and_then(|v| v.as_object()) {
             for (var, spec) in ext {
-                if let Some(v) = extract_value(spec, json.as_ref(), &resp_headers) {
+                let mut spec = spec.clone();
+                if spec.get("from").and_then(|v| v.as_str()).map(|f| matches!(f, "between" | "html" | "js")).unwrap_or(false) {
+                    if let Some(obj) = spec.as_object_mut() {
+                        obj.insert("_body".to_string(), Value::String(text.clone()));
+                    }
+                }
+                if let Some(v) = extract_value(&spec, json.as_ref(), &resp_headers) {
                     vars.insert(var.clone(), v);
                 }
             }
@@ -180,9 +271,14 @@ mod tests {
     use super::*;
 
     #[test]
-    fn substitute_replaces_vars() {
+    fn substitute_replaces_vars_and_functions() {
         let mut vars = HashMap::new();
         vars.insert("base".to_string(), "http://10.0.0.1".to_string());
+        vars.insert("pwd".to_string(), "abc".to_string());
         assert_eq!(substitute("{base}/api?u={u}", &vars), "http://10.0.0.1/api?u={u}");
+        assert_eq!(substitute("{md5:pwd}", &vars), "900150983cd24fb0d6963f7d28e17f72");
+        assert_eq!(substitute("{base64:pwd}", &vars), "YWJj");
+        assert_eq!(substitute("{upper:pwd}", &vars), "ABC");
+        assert_eq!(substitute("{md5:pwd|upper}", &vars), "900150983CD24FB0D6963F7D28E17F72");
     }
 }
