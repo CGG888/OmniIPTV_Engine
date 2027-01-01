@@ -236,6 +236,10 @@ pub fn create_router(state: Arc<AppState>) -> Router {
             get(portal_profiles::api_portal_load_errors),
         )
         .route(
+            "/portal/data/export",
+            get(portal_profiles::api_portal_data_export),
+        )
+        .route(
             "/portal/lines",
             get(portal_profiles::api_list_lines).post(portal_profiles::api_upsert_line),
         )

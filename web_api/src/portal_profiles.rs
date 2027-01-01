@@ -2526,6 +2526,114 @@ pub async fn load_portal_data_dir(db: &SqlitePool) -> Result<Option<Value>, Stri
     result.map(Some)
 }
 
+/// Export the current portal data as a v3 data package (round-trips with
+/// `POST /api/portal/data/update`).
+pub async fn export_v3_package(db: &SqlitePool) -> Result<Value, String> {
+    let op_new = |legacy: &str| -> &'static str {
+        match legacy.trim().to_ascii_lowercase().as_str() {
+            "telecom" => "ctcc",
+            "unicast" | "unicom" => "cucc",
+            "mobile" => "cmcc",
+            "cable" => "cbn",
+            _ => "other",
+        }
+    };
+    let prov_num = |code: &str| -> String {
+        let c = code.trim().to_ascii_uppercase();
+        PROVINCE_ABBR.iter().find(|(_, a, _)| *a == c).map(|(n, _, _)| n.to_string()).unwrap_or(c)
+    };
+    let profiles = list_profiles(db).await?;
+    let regions = list_regions(db).await?;
+    let mut profiles_out = Vec::new();
+    let mut canonical_to_id = serde_json::Map::new();
+    for p in &profiles {
+        let hw: Vec<String> = sqlx::query_scalar("SELECT hardware_code FROM profile_hardware WHERE profile_id = ?")
+            .bind(&p.id)
+            .fetch_all(db)
+            .await
+            .unwrap_or_default();
+        let hardware_codes = if hw.is_empty() { vec!["generic-generic".to_string()] } else { hw };
+        let canonical = if p.canonical_id.is_empty() {
+            format!("{}-{}-{}-{}", op_new(&p.operator), p.province_code, if p.brand.is_empty() { "generic" } else { &p.brand }, if p.protocol_code.is_empty() { "pending" } else { &p.protocol_code })
+        } else { p.canonical_id.clone() };
+        canonical_to_id.insert(canonical.clone(), Value::String(p.id.clone()));
+        profiles_out.push(json!({
+            "id": p.id,
+            "canonical_id": canonical,
+            "name": p.name,
+            "operator": op_new(&p.operator),
+            "brand": p.brand,
+            "protocol_code": p.protocol_code,
+            "variant": p.variant,
+            "auth_kind": p.auth_kind,
+            "province_code": prov_num(&p.province_code),
+            "status": if p.status.is_empty() { "configured" } else { &p.status },
+            "config_ready": p.config_ready,
+            "auth_kind_override": p.auth_kind_override,
+            "override_reason": p.override_reason,
+            "default_city_code": p.default_city_code,
+            "hardware_codes": hardware_codes,
+            "legacy_hardware": p.legacy_hardware_or(&p.protocol_code),
+            "deprecated": false,
+            "revision": p.revision,
+            "notes": p.notes,
+        }));
+    }
+    let regions_out: Vec<Value> = regions
+        .iter()
+        .map(|r| json!({
+            "province_code": prov_num(&r.province_code),
+            "city_code": r.city_code,
+            "city_name": r.city_name,
+            "operator": op_new(&r.operator),
+            "brand": r.brand,
+            "protocol_code": r.protocol_code,
+            "variant": r.variant,
+            "profile_id": r.profile_id,
+            "supported": r.supported,
+            "placeholder": r.placeholder,
+            "suggested_profile_id": r.suggested_profile_id,
+            "legacy_hardware": r.legacy_hardware,
+            "notes": r.notes,
+        }))
+        .collect();
+    Ok(json!({
+        "schema_version": 3,
+        "dataset": "omni-iptv-operator-data-standard",
+        "profiles": profiles_out,
+        "regions": regions_out,
+        "aliases": { "canonical_to_id": Value::Object(canonical_to_id) },
+    }))
+}
+
+impl PortalProfile {
+    fn legacy_hardware_or(&self, protocol: &str) -> String {
+        if !self.legacy_hardware.is_empty() {
+            return self.legacy_hardware.clone();
+        }
+        match protocol {
+            "eds-oauth" => "zte-eds-oauth".into(),
+            "json-inventory" => "zte-json".into(),
+            "hwctc" => "huawei-hwctc".into(),
+            "hwcu" => "huawei-hwcu".into(),
+            "iptvepg" => "zte-iptvepg".into(),
+            "smg-4k" => "smg-4k".into(),
+            "noauth-json" => "generic-json".into(),
+            "portal-login" => "generic-portal".into(),
+            "portal-frameset" => "generic-frameset".into(),
+            "epg-only" => "generic-epg-only".into(),
+            _ => "generic-pending".into(),
+        }
+    }
+}
+
+pub async fn api_portal_data_export(State(state): State<Arc<AppState>>) -> impl IntoResponse {
+    match export_v3_package(&state.db).await {
+        Ok(v) => ApiResponse::success(v).into_response(),
+        Err(e) => ApiResponse::<Value>::error_with_status(StatusCode::INTERNAL_SERVER_ERROR, e).into_response(),
+    }
+}
+
 /// Recent external-data load errors (newest first) for the console error panel.
 pub async fn list_load_errors(db: &SqlitePool) -> Result<Vec<Value>, String> {
     let rows = sqlx::query(
