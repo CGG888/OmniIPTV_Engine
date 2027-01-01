@@ -2842,7 +2842,7 @@ pub async fn update_portal_data(
         for item in &regions_in {
             let input: RegionInput = serde_json::from_value(item.clone())
                 .map_err(|e| format!("地区字段无效：{e}"))?;
-            upsert_region(db, input).await?;
+            upsert_region_internal(db, input, false).await?;
             applied_regions += 1;
         }
         // Optional catalog update (validated before any write).
@@ -3461,6 +3461,10 @@ pub async fn delete_profile(db: &SqlitePool, id: &str) -> Result<(), String> {
 }
 
 pub async fn upsert_region(db: &SqlitePool, input: RegionInput) -> Result<PortalRegion, String> {
+    upsert_region_internal(db, input, true).await
+}
+
+async fn upsert_region_internal(db: &SqlitePool, input: RegionInput, mark_customized: bool) -> Result<PortalRegion, String> {
     let province_code = normalize_code(input.province_code.as_deref().unwrap_or(""));
     let province_name = input.province_name.unwrap_or_default().trim().to_string();
     let city_code = normalize_code(input.city_code.as_deref().unwrap_or(""));
@@ -3547,12 +3551,13 @@ pub async fn upsert_region(db: &SqlitePool, input: RegionInput) -> Result<Portal
         "INSERT INTO portal_regions
          (province_code, province_name, city_code, city_alias, city_name, operator, profile_id, supported, customized, notes, updated_at_ms,
           brand, protocol_code, variant, placeholder, suggested_profile_id)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?, ?, ?, ?, ?)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
          ON CONFLICT(province_code, city_code, operator, brand, protocol_code, variant) DO UPDATE SET
            province_name=excluded.province_name, city_alias=excluded.city_alias,
            city_name=excluded.city_name, profile_id=excluded.profile_id,
-           supported=excluded.supported, customized=1, notes=excluded.notes, updated_at_ms=excluded.updated_at_ms,
-           placeholder=excluded.placeholder, suggested_profile_id=excluded.suggested_profile_id",
+           supported=excluded.supported, notes=excluded.notes, updated_at_ms=excluded.updated_at_ms,
+           placeholder=excluded.placeholder, suggested_profile_id=excluded.suggested_profile_id,
+           customized=CASE WHEN ? THEN 1 ELSE portal_regions.customized END",
     )
     .bind(&province_code)
     .bind(&province_name)
@@ -3562,6 +3567,7 @@ pub async fn upsert_region(db: &SqlitePool, input: RegionInput) -> Result<Portal
     .bind(&operator)
     .bind(&profile_id)
     .bind(if supported { 1 } else { 0 })
+    .bind(if mark_customized { 1 } else { 0 })
     .bind(&notes)
     .bind(now)
     .bind(&brand)
@@ -3569,6 +3575,7 @@ pub async fn upsert_region(db: &SqlitePool, input: RegionInput) -> Result<Portal
     .bind(&variant)
     .bind(if placeholder { 1 } else { 0 })
     .bind(&suggested_profile_id)
+    .bind(if mark_customized { 1 } else { 0 })
     .execute(db)
     .await
     .map_err(|e| e.to_string())?;
