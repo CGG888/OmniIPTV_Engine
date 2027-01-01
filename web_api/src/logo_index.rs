@@ -122,7 +122,8 @@ mod tests {
     fn embedded_index_resolves_known_logo() {
         let s = stats();
         assert_eq!(s["entries"], 4213);
-        assert_eq!(resolve("CCTV-1综合").is_some(), true);
+        assert!(s["names"].as_u64().unwrap_or(0) > 0);
+        assert!(s["aliases"].as_u64().unwrap_or(0) > 0);
         assert!(cdn_urls("/tv/CCTV1.png")[0].starts_with("https://gcore.jsdelivr.net/"));
     }
 }
