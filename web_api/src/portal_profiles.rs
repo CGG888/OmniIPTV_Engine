@@ -2508,9 +2508,53 @@ pub async fn load_portal_data_dir(db: &SqlitePool) -> Result<Option<Value>, Stri
     if !dir.is_dir() {
         return Err(format!("数据目录不存在：{}", dir.display()));
     }
-    let pkg = read_portal_data_dir(&dir)?;
-    let report = update_portal_data(db, None, Some(pkg)).await?;
-    Ok(Some(report))
+    let result = async {
+        let pkg = read_portal_data_dir(&dir)?;
+        update_portal_data(db, None, Some(pkg)).await
+    }
+    .await;
+    if let Err(e) = &result {
+        let _ = sqlx::query(
+            "INSERT INTO portal_load_errors (source_path, message, created_at_ms) VALUES (?, ?, ?)",
+        )
+        .bind(dir.to_string_lossy().to_string())
+        .bind(e.clone())
+        .bind(now_ms())
+        .execute(db)
+        .await;
+    }
+    result.map(Some)
+}
+
+/// Recent external-data load errors (newest first) for the console error panel.
+pub async fn list_load_errors(db: &SqlitePool) -> Result<Vec<Value>, String> {
+    let rows = sqlx::query(
+        "SELECT id, source_path, message, created_at_ms FROM portal_load_errors ORDER BY id DESC LIMIT 50",
+    )
+    .fetch_all(db)
+    .await
+    .map_err(|e| e.to_string())?;
+    use sqlx::Row;
+    Ok(rows
+        .iter()
+        .map(|r| {
+            json!({
+                "id": r.try_get::<i64, _>("id").unwrap_or(0),
+                "source_path": r.try_get::<String, _>("source_path").unwrap_or_default(),
+                "message": r.try_get::<String, _>("message").unwrap_or_default(),
+                "created_at_ms": r.try_get::<i64, _>("created_at_ms").unwrap_or(0),
+            })
+        })
+        .collect())
+}
+
+pub async fn api_portal_load_errors(
+    State(state): State<Arc<AppState>>,
+) -> impl IntoResponse {
+    match list_load_errors(&state.db).await {
+        Ok(v) => ApiResponse::success(json!({"errors": v})).into_response(),
+        Err(e) => ApiResponse::<Value>::error_with_status(StatusCode::INTERNAL_SERVER_ERROR, e).into_response(),
+    }
 }
 
 /// Update operator data independently of the main program binary.
