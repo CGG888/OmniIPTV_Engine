@@ -297,6 +297,7 @@ impl AppState {
         if let Err(e) = crate::handlers::migrate_legacy_source_url_egress(&db).await {
             tracing::warn!("legacy source URL egress cleanup failed: {}", e);
         }
+        let _ = crate::handlers::migrate_legacy_groups(&db).await;
         // Wire [failover] / [epg] / [timeshift] from the loaded settings instead
         // of each subsystem's Default. The EPG/logos values come from the
         // runtime overlay first: a saved `epg_cfg` row overrides [epg]/[epg.logo]

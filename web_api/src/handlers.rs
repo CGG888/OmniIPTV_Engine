@@ -6490,7 +6490,74 @@ fn is_auto_group_label(group: &str) -> bool {
             | "广东本地"
             | "广州频道"
             | "深圳频道"
+            // Legacy imported group names (Hunan M3U) that are safe to re-derive.
+            | "4K/超高清"
+            | "湖南"
+            | "市级台"
+            | "县级台"
+            | "数字付费"
+            | "港台"
     )
+}
+
+/// Legacy auto-group labels migrated at startup (idempotent, respects group locks).
+const LEGACY_GROUP_LABELS: [&str; 7] = [
+    "4K/超高清",
+    "湖南",
+    "市级台",
+    "县级台",
+    "数字付费",
+    "港台",
+    "少儿",
+];
+
+/// Normalize historical imported group names to the nine canonical auto groups.
+/// Runs at startup; only touches known legacy labels and never overrides
+/// `meta_locks` containing `group` or custom manual groups. Returns rows changed.
+pub async fn migrate_legacy_groups(db: &sqlx::SqlitePool) -> u64 {
+    let rows: Vec<(i64, String, Option<String>, String)> = match sqlx::query_as(
+        "SELECT number, name, group_name, COALESCE(meta_locks, '[]')
+         FROM logical_channels ORDER BY number",
+    )
+    .fetch_all(db)
+    .await
+    {
+        Ok(r) => r,
+        Err(e) => {
+            tracing::warn!("legacy group migration query failed: {}", e);
+            return 0;
+        }
+    };
+    let mut changed = 0u64;
+    for (number, name, group, locks_raw) in rows {
+        let old = group.unwrap_or_default();
+        let trimmed = old.trim();
+        if !LEGACY_GROUP_LABELS.contains(&trimmed) {
+            continue;
+        }
+        let locks: Vec<String> = serde_json::from_str(&locks_raw).unwrap_or_default();
+        if locks.iter().any(|l| l == "group") {
+            continue;
+        }
+        let new_group = crate::iptv_interface::auto_group(&name);
+        if new_group == trimmed {
+            continue;
+        }
+        match sqlx::query("UPDATE logical_channels SET group_name = ?1 WHERE number = ?2")
+            .bind(&new_group)
+            .bind(number)
+            .execute(db)
+            .await
+        {
+            Ok(r) if r.rows_affected() > 0 => changed += 1,
+            Ok(_) => {}
+            Err(e) => tracing::warn!("legacy group migration update #{} failed: {}", number, e),
+        }
+    }
+    if changed > 0 {
+        tracing::info!("legacy groups normalized: {} channel(s)", changed);
+    }
+    changed
 }
 
 /// POST /api/channels/normalize?apply=1 — one-shot maintenance pass that

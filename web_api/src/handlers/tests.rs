@@ -2733,3 +2733,61 @@ mod legacy_egress_url_tests {
         );
     }
 }
+
+#[cfg(test)]
+mod legacy_group_tests {
+    use super::super::migrate_legacy_groups;
+    use omni_core_logic::database::{create_pool, run_migrations, DatabaseConfig};
+
+    #[tokio::test]
+    async fn migrates_legacy_hunan_groups_and_respects_locks() {
+        let pool = create_pool(&DatabaseConfig::sqlite(":memory:"))
+            .await
+            .expect("pool");
+        run_migrations(&pool).await.expect("migrations");
+        for (id, name, group, locks) in [
+            ("a", "湖南卫视", "湖南", "[]"),
+            ("b", "湖南都市", "湖南", "[]"),
+            ("c", "常德新闻综合", "市级台", "[]"),
+            ("d", "宁乡综合", "县级台", "[]"),
+            ("e", "央视台球", "数字付费", "[]"),
+            ("f", "广东4K", "4K/超高清", "[]"),
+            ("g", "翡翠台", "港台", "[]"),
+            ("h", "卡酷少儿", "少儿", "[]"),
+            ("i", "自定义台", "我的分组", "[]"),
+            ("j", "锁定台", "县级台", "[\"group\"]"),
+        ] {
+            sqlx::query(
+                "INSERT INTO logical_channels (channel_id, name, number, group_name, meta_locks)
+                 VALUES (?1, ?2, (SELECT COALESCE(MAX(number), 0) + 1 FROM logical_channels), ?3, ?4)",
+            )
+            .bind(id)
+            .bind(name)
+            .bind(group)
+            .bind(locks)
+            .execute(&pool)
+            .await
+            .expect("seed");
+        }
+        let changed = migrate_legacy_groups(&pool).await;
+        assert_eq!(changed, 8);
+        let rows: Vec<(String, String)> =
+            sqlx::query_as("SELECT name, group_name FROM logical_channels ORDER BY number")
+                .fetch_all(&pool)
+                .await
+                .expect("rows");
+        let map: std::collections::HashMap<_, _> = rows.into_iter().collect();
+        assert_eq!(map["湖南卫视"], "卫视");
+        assert_eq!(map["湖南都市"], "地方台");
+        assert_eq!(map["常德新闻综合"], "地方台");
+        assert_eq!(map["宁乡综合"], "地方台");
+        assert_eq!(map["央视台球"], "体育频道");
+        assert_eq!(map["广东4K"], "4K频道");
+        assert_eq!(map["翡翠台"], "地方台");
+        assert_eq!(map["卡酷少儿"], "少儿频道");
+        assert_eq!(map["自定义台"], "我的分组");
+        assert_eq!(map["锁定台"], "县级台");
+        // Idempotent on the second run.
+        assert_eq!(migrate_legacy_groups(&pool).await, 0);
+    }
+}
