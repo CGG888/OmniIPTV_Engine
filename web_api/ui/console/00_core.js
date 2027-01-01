@@ -315,7 +315,7 @@
   function ovOpLabel(code, label) {
     if (label) return label;
     var k = String(code || "").trim().toLowerCase();
-    return ({ telecom: "电信", mobile: "移动", unicast: "联通", unicom: "联通", cable: "广电", other: "其他" })[k] || "";
+    return ({ telecom: "电信", ctcc: "电信", mobile: "移动", cmcc: "移动", unicast: "联通", unicom: "联通", cucc: "联通", cable: "广电", cbn: "广电", other: "其他" })[k] || "";
   }
   function ovIfaceShort(name) {
     var t = String(name || "").trim();
@@ -640,7 +640,7 @@
     var drops = (Array.isArray(st.channels) ? st.channels : []).reduce(function (a, c) { return a + ovNum(c && c.dropped_subs_total); }, 0);
     var snap = st.snapshot || {};
     var om = d.operator_mode || {};
-    var opLabelMap = { telecom: "电信", mobile: "移动", unicast: "联通", unicom: "联通", cable: "广电", other: "其他" };
+    var opLabelMap = { telecom: "电信", ctcc: "电信", mobile: "移动", cmcc: "移动", unicast: "联通", unicom: "联通", cucc: "联通", cable: "广电", cbn: "广电", other: "其他" };
     var omLabel = (om.mode === "multi" ? "多运营商" : "单运营商") +
       "（" + (Array.isArray(om.operators) && om.operators.length ? om.operators.map(function (x) { return opLabelMap[x] || x; }).join(" / ") : "未配置") + "）";
     var stat = function (label, value) { return "<div><span>" + esc(label) + "</span><b>" + esc(value) + "</b></div>"; };
@@ -692,7 +692,7 @@
     var modeEl = $("ovOperatorMode");
     if (modeEl) {
       var opNames = Array.isArray(om.operators) ? om.operators.map(function (x) {
-        return ({ telecom: "电信", unicast: "联通", mobile: "移动", cable: "广电", other: "其他" })[x] || x;
+        return ({ telecom: "电信", ctcc: "电信", unicast: "联通", unicom: "联通", cucc: "联通", mobile: "移动", cmcc: "移动", cable: "广电", cbn: "广电", other: "其他" })[x] || x;
       }) : [];
       var isMulti = om.mode === "multi";
       modeEl.className = "ov-mode " + (isMulti ? "is-multi" : "is-single");

@@ -1317,6 +1317,7 @@ pub async fn seed_builtins(db: &SqlitePool) -> Result<(), String> {
             .map_err(|e| e.to_string())?;
         }
     }
+    invalidate_portal_snapshot();
     Ok(())
 }
 
@@ -1419,6 +1420,75 @@ fn unsupported_message(province: &str, city: &str, operator: &str, suggested: &s
 /// the historical Dongguan default (or uses `service_region` when it names a
 /// supported city), `hn` resolves to Changde. A city whose catalog row is
 /// missing or not yet supported returns an actionable message.
+/// Immutable in-memory snapshot of profiles + regions for hot-path resolution
+/// (M3 / P0-2). Rebuilt lazily and invalidated on every write/reload.
+struct PortalSnapshot {
+    profiles: HashMap<String, PortalProfile>,
+    regions: Vec<PortalRegion>,
+}
+
+static PORTAL_SNAPSHOT: std::sync::OnceLock<
+    std::sync::Mutex<Option<(usize, u64, std::sync::Arc<PortalSnapshot>)>>,
+> = std::sync::OnceLock::new();
+static PORTAL_SNAPSHOT_GEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+pub fn invalidate_portal_snapshot() {
+    PORTAL_SNAPSHOT_GEN.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    if let Some(lock) = PORTAL_SNAPSHOT.get() {
+        if let Ok(mut guard) = lock.lock() {
+            *guard = None;
+        }
+    }
+}
+
+async fn portal_snapshot(db: &SqlitePool) -> Result<std::sync::Arc<PortalSnapshot>, String> {
+    let key = db as *const SqlitePool as usize;
+    let gen = PORTAL_SNAPSHOT_GEN.load(std::sync::atomic::Ordering::SeqCst);
+    let lock = PORTAL_SNAPSHOT.get_or_init(|| std::sync::Mutex::new(None));
+    if let Ok(guard) = lock.lock() {
+        if let Some((k, g, snap)) = guard.as_ref() {
+            if *k == key && *g == gen {
+                return Ok(snap.clone());
+            }
+        }
+    }
+    let profiles = list_profiles(db).await?;
+    let regions = list_regions(db).await?;
+    let snap = std::sync::Arc::new(PortalSnapshot {
+        profiles: profiles.into_iter().map(|p| (p.id.clone(), p)).collect(),
+        regions,
+    });
+    if let Ok(mut guard) = lock.lock() {
+        *guard = Some((key, gen, snap.clone()));
+    }
+    Ok(snap)
+}
+
+fn snapshot_profile(snap: &PortalSnapshot, id: &str) -> Option<PortalProfile> {
+    snap.profiles.get(&id.trim().to_ascii_lowercase()).cloned()
+}
+
+fn snapshot_region(
+    snap: &PortalSnapshot,
+    province_code: &str,
+    city_code: &str,
+    operator: &str,
+) -> Option<PortalRegion> {
+    let province = normalize_code(province_code);
+    let city = normalize_code(city_code);
+    let op = normalize_operator(operator);
+    snap.regions
+        .iter()
+        .filter(|r| {
+            r.province_code.eq_ignore_ascii_case(&province)
+                && r.operator.eq_ignore_ascii_case(&op)
+                && (r.city_code.eq_ignore_ascii_case(&city)
+                    || (!r.city_alias.is_empty() && r.city_alias.eq_ignore_ascii_case(&city)))
+        })
+        .min_by_key(|r| if r.variant.is_empty() { 0 } else { 1 })
+        .cloned()
+}
+
 pub async fn resolve_portal(
     db: &SqlitePool,
     profile_id: &str,
@@ -1435,8 +1505,8 @@ pub async fn resolve_portal(
             v
         }
     };
-    let profile = get_profile(db, &profile_id)
-        .await?
+    let snap = portal_snapshot(db).await?;
+    let profile = snapshot_profile(&snap, &profile_id)
         .ok_or_else(|| {
             format!(
                 "未找到门户档案 `{}`；请先在「设置 → 多运营商支持」中配置该档案，或参考现有城市模板测试后反馈到 {}",
@@ -1466,7 +1536,7 @@ pub async fn resolve_portal(
     if city.is_empty() {
         let hint = normalize_code(service_region);
         if !hint.is_empty() {
-            match find_region_by_city(db, &province, &hint, &op).await? {
+            match snapshot_region(&snap, &province, &hint, &op) {
                 Some(found) => city = found.city_code,
                 None => {
                     return Err(format!(
@@ -1487,10 +1557,11 @@ pub async fn resolve_portal(
                 "hi" => "460100".to_string(), // Haikou
                 "sh" => "310100".to_string(), // Shanghai
                 _ => {
-                    let rows = list_regions(db).await?;
-                    let supported: Vec<_> = rows
-                        .into_iter()
+                    let supported: Vec<_> = snap
+                        .regions
+                        .iter()
                         .filter(|r| r.profile_id == profile.id && r.supported)
+                        .cloned()
                         .collect();
                     if supported.len() == 1 {
                         supported[0].city_code.clone()
@@ -1505,8 +1576,7 @@ pub async fn resolve_portal(
         }
     }
 
-    let region = find_region_by_city(db, &province, &city, &op)
-        .await?
+    let region = snapshot_region(&snap, &province, &city, &op)
         .ok_or_else(|| unsupported_message(&province, &city, &op, &profile.id))?;
     if !region.supported {
         let suggested = if region.profile_id.is_empty() {
@@ -1526,8 +1596,7 @@ pub async fn resolve_portal(
     } else {
         region.profile_id.clone()
     };
-    let effective_profile = get_profile(db, &effective_profile_id)
-        .await?
+    let effective_profile = snapshot_profile(&snap, &effective_profile_id)
         .ok_or_else(|| format!("地区绑定的门户档案 `{}` 不存在", effective_profile_id))?;
     if !effective_profile.enabled {
         return Err(format!("门户档案 `{}` 已停用", effective_profile.id));
@@ -2664,6 +2733,7 @@ pub async fn update_portal_data(
         "provinces": catalog.len(),
     });
     save_portal_data_meta(db, &meta).await;
+    invalidate_portal_snapshot();
     Ok(json!({
         "source": source,
         "applied": true,
@@ -3106,6 +3176,7 @@ async fn upsert_profile_internal(
     .execute(db)
     .await
     .map_err(|e| e.to_string())?;
+    invalidate_portal_snapshot();
     let saved = get_profile(db, &id)
         .await?
         .ok_or_else(|| "保存档案后读取失败".to_string())?;
@@ -3207,6 +3278,7 @@ pub async fn delete_profile(db: &SqlitePool, id: &str) -> Result<(), String> {
     if refs > 0 {
         return Err(format!("仍有 {refs} 个城市引用该档案，请先改绑后再删除"));
     }
+    invalidate_portal_snapshot();
     sqlx::query("DELETE FROM portal_profiles WHERE id = ?")
         .bind(&id)
         .execute(db)
@@ -3327,6 +3399,7 @@ pub async fn upsert_region(db: &SqlitePool, input: RegionInput) -> Result<Portal
     .execute(db)
     .await
     .map_err(|e| e.to_string())?;
+    invalidate_portal_snapshot();
     get_region(db, &province_code, &city_code, &operator)
         .await?
         .ok_or_else(|| "保存地区后读取失败".to_string())

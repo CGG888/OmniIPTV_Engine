@@ -17,7 +17,7 @@
   var pendingPortalSelection = null;
 
   function portalOpLabel(v) {
-    return { telecom: "电信", unicast: "联通", mobile: "移动", cable: "广电", other: "其他" }[v] || v || "";
+    return { telecom: "电信", ctcc: "电信", unicast: "联通", unicom: "联通", cucc: "联通", mobile: "移动", cmcc: "移动", cable: "广电", cbn: "广电", other: "其他" }[v] || v || "";
   }
   function portalProfile(id) {
     for (var i = 0; i < portalProfiles.length; i++) {
@@ -27,7 +27,7 @@
   }
   function portalAuthKind(id) {
     var p = portalProfile(id);
-    return p ? p.auth_kind : (id === "hn" ? "json_inventory_v1" : "eds_oauth_des3");
+    return p ? p.auth_kind : "eds_oauth_des3";
   }
   // No-account auth kinds: JSON inventory portals (Hunan Changde / mobile no-auth JSON).
   function authKindNeedsCreds(kind) {
@@ -75,10 +75,7 @@
     var curProv = prov || provSel.value || "";
     if (!provinces.some(function (p) { return p.code === curProv; })) {
       var def = null;
-      portalRegions.forEach(function (r) {
-        if (!def && r.profile_id === "gd" && r.operator === "telecom") def = r;
-      });
-      if (!def) portalRegions.forEach(function (r) { if (!def && r.supported) def = r; });
+      portalRegions.forEach(function (r) { if (!def && r.supported) def = r; });
       curProv = def ? def.province_code : provinces[0].code;
     }
     var provHtml = "";
@@ -468,7 +465,7 @@
     var profile = portalProfile(selPortal.profile_id);
     var authKindNow = portalAuthKind(selPortal.profile_id);
     var needsCreds = !supplement && authKindNeedsCreds(authKindNow);
-    var regionLabel = profile ? profile.name : (selPortal.profile_id === "hn" ? "湖南电信（全省）" : (selPortal.profile_id === "sc" ? "四川电信（全省）" : "广东电信（全省）"));
+    var regionLabel = profile ? profile.name : "运营商（全省）";
     if (supplement) el("iptvReplace").checked = true;
     Array.prototype.forEach.call(document.querySelectorAll("[data-iptv-official-only]"), function (n) {
       n.style.display = supplement ? "none" : (n.getAttribute("data-iptv-display") || "");
@@ -683,7 +680,7 @@
       var legacyOfficial = !isSupplement && it.auth_mode !== "eds";
       var itProfile = portalProfile(it.portal_region);
       var needsCreds = isEds && portalAuthKind(it.portal_region) === "eds_oauth_des3";
-      var regionLabel = itProfile ? itProfile.name : (it.portal_region === "hn" ? "湖南电信（全省）" : (it.portal_region === "sc" ? "四川电信（全省）" : "广东电信（全省）"));
+      var regionLabel = itProfile ? itProfile.name : "运营商（全省）";
       if (itProfile && it.city_code) regionLabel += " · 城市 " + (it.city_code);
       var displayName = friendlyName(it);
       var roleChip = '<span class="iptv-chip is-role">' + (isSupplement ? "地方补全源" : "官方源") + "</span>";
