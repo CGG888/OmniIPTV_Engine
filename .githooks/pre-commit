@@ -1,6 +1,6 @@
 #!/bin/sh
 # pre-commit: enforce the explicit upload whitelist (fail-closed).
-# 判定标准：仅下列 3 份 tasks/docs 顶层公开文档（精确文件名、区分大小写）允许提交；
+# 判定标准：仅下列 2 份 tasks/docs 顶层公开文档（精确文件名、区分大小写）允许提交；
 # 其余 tasks/ 路径（含 tasks/docs 下新建文档与子目录、tasks/{todo,ledger,changelog,lessons}/ 每日文档）一律拒绝。
 # 匹配方式：先判 tasks/ 前缀，命中后只接受白名单精确匹配；非 tasks/ 路径继续
 # 检查本地保护清单（issue4.* / .workbuddy/ / .tmp/）。
@@ -12,7 +12,6 @@ set -u
 allowed_tasks_files='
 tasks/docs/使用参考.md
 tasks/docs/地区支持说明.md
-tasks/docs/回看客户端兼容矩阵.md
 '
 
 protected_files='
@@ -80,10 +79,9 @@ EOF
 if [ -n "$bad" ]; then
   echo "pre-commit: 拒绝提交未命中上传白名单的文件（不会同步到 GitHub）：" >&2
   printf '%s' "$bad" >&2
-  echo "tasks/ 下仅允许以下 3 份公开文档（精确文件名）：" >&2
+  echo "tasks/ 下仅允许以下 2 份公开文档（精确文件名）：" >&2
   echo "  - tasks/docs/使用参考.md" >&2
   echo "  - tasks/docs/地区支持说明.md" >&2
-  echo "  - tasks/docs/回看客户端兼容矩阵.md" >&2
   echo "请先取消暂存：git reset -- <路径>（或 git rm --cached -- <路径>），本地文件会保留。" >&2
   echo "确需绕过请用：git commit --no-verify（不推荐）。" >&2
   exit 1
