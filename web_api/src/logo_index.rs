@@ -85,7 +85,7 @@ pub fn candidates(name: &str) -> Vec<String> {
     // CCTV-1综合 -> cctv1 ; keep '+' (CCTV-5+)
     let low = base.to_lowercase().replace(' ', "");
     if low.starts_with("cctv") {
-        let rest = &low[4..];
+        let rest = low[4..].trim_start_matches(['-', ' ', '_']);
         let num: String = rest.chars().take_while(|c| c.is_ascii_digit() || *c == '+').collect();
         if !num.is_empty() { push(format!("cctv{num}")); }
     }
@@ -160,6 +160,9 @@ mod tests {
     fn embedded_index_resolves_known_logo() {
         let s = stats();
         assert_eq!(s["entries"], 4213);
+        assert_eq!(resolve("CCTV-1综合"), Some("/tv/CCTV1.png".to_string()));
+        assert_eq!(resolve("CCTV-5+体育"), Some("/tv/CCTV5+.png".to_string()));
+        assert_eq!(resolve("南方购物-精选"), Some("/tv/南方购物.png".to_string()));
         assert!(s["names"].as_u64().unwrap_or(0) > 0);
         assert!(s["aliases"].as_u64().unwrap_or(0) > 0);
         assert!(cdn_urls("/tv/CCTV1.png")[0].starts_with("https://gcore.jsdelivr.net/"));

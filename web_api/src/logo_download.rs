@@ -98,7 +98,7 @@ async fn run_once(state: &Arc<AppState>, refresh_all: bool) -> usize {
     if let Ok(extra) = sqlx::query_as::<_, (i64, String)>(
         "SELECT c.number, c.name FROM logical_channels c
          LEFT JOIN logo_registry r ON r.channel_pk = c.number
-         WHERE (c.logo IS NULL OR c.logo = '')
+         WHERE (c.logo IS NULL OR c.logo = '' OR c.logo NOT LIKE 'http%')
            AND (r.status IS NULL OR r.status != 'ok')",
     )
     .fetch_all(&state.db)
