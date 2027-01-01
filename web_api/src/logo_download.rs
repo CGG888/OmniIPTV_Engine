@@ -203,6 +203,20 @@ async fn adopt_index_intent(state: &Arc<AppState>, number: i64, url: &str) {
     .await;
 }
 
+/// Replace a broken stored logo URL with the URL that actually downloaded
+/// (used when the index fallback rescues a channel whose intent URL failed).
+async fn rewrite_logo_intent(state: &Arc<AppState>, number: i64, url: &str) {
+    let _ = sqlx::query(
+        "UPDATE logical_channels SET logo = ?1
+          WHERE number = ?2
+            AND COALESCE(meta_locks, '[]') NOT LIKE '%\"logo\"%'",
+    )
+    .bind(url)
+    .bind(number)
+    .execute(&state.db)
+    .await;
+}
+
 /// Artwork spelling variants to try once the stored URL has failed. Icon
 /// libraries disagree on naming — `央视台球` vs `CCTV央视台球`,
 /// `东莞新闻综合` vs `广东东莞新闻综合`, `天津卫视4K` vs `天津卫视` — so a miss
@@ -386,7 +400,21 @@ async fn fetch_one(
         super::fetch_http::build_client(&super::fetch_http::direct_fallback_policy(&policy)).ok();
 
     let mut last_err = String::from("unknown error");
-    for url in urls {
+    // A stored URL that keeps failing (404 / moved) gets one more chance
+    // through the built-in/upgraded index; appended after the explicit URLs so
+    // a working stored URL always wins.
+    let original_len = urls.len();
+    let mut all_urls: Vec<String> = urls.to_vec();
+    if !from_index {
+        if let Some(path) = crate::logo_index::resolve(&name) {
+            for u in crate::logo_index::cdn_urls(&path) {
+                if !all_urls.contains(&u) {
+                    all_urls.push(u);
+                }
+            }
+        }
+    }
+    for (url_idx, url) in all_urls.iter().enumerate() {
         let mut used_direct = false;
         for attempt in 0..=(settings.retry_times.max(1)) {
             let active = if used_direct {
@@ -426,8 +454,12 @@ async fn fetch_one(
                         };
                         let filename = format!("{}.{}", key, ext);
                         let saved = save_file(state, number, &filename, url, &bytes).await;
-                        if saved && from_index {
-                            adopt_index_intent(state, number, url).await;
+                        if saved {
+                            if from_index {
+                                adopt_index_intent(state, number, url).await;
+                            } else if url_idx >= original_len {
+                                rewrite_logo_intent(state, number, url).await;
+                            }
                         }
                         return saved;
                     }

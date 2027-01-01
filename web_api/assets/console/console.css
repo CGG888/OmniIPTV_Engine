@@ -2619,6 +2619,7 @@ tr.src-fail td { background: var(--danger-bg); }
 #epgBody .epg-logo-registry-foot { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 8px 12px; padding: 14px 0 18px; color: var(--ui-ink-soft); font-size: 11.5px; line-height: 1.6; }
 #epgBody .epg-logo-location code { display: inline-block; padding: 1px 6px; border: 1px solid var(--ui-border); border-radius: 5px; background: var(--ui-surface-soft); color: var(--ui-ink-soft); font-family: ui-monospace, "Cascadia Mono", Consolas, monospace; font-size: 11px; }
 #epgBody .epg-logo-location b { color: var(--ui-ink-soft); font-weight: 650; }
+#epgBody #epgIndexInfo { flex: 1 1 280px; min-width: 0; overflow-wrap: anywhere; }
 #epgBody .epg-logo-switch { display: inline-flex; align-items: center; gap: 6px; color: var(--ui-ink-soft); font-weight: 600; }
 #epgBody .epg-logo-switch i { flex: none; width: 6px; height: 6px; border-radius: 50%; background: #10b981; box-shadow: 0 0 0 3px color-mix(in srgb, #10b981 15%, transparent); }
 #epgBody .epg-logo-switch.is-off { color: var(--ui-ink-faint); }

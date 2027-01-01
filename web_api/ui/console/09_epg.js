@@ -425,6 +425,7 @@ function renderEpgUI() {
       epgWatchTables(body);
       epgJobAutoRefresh((st.data && st.data.job) || {});
       epgStatsLoad();
+      epgIndexLoad();
       epgLogoBindPager();
       epgOverviewLoad();
       epgCapacityLoad();
@@ -649,11 +650,12 @@ function epgPanes(st, lg) {
     "</select></label></div>" +
     '<div class="epg-logo-refetch">' +
     (lg.enabled === false ? "" : (epgAct("补抓缺失", "epgRefetch(false)", "epg-btn is-accent") + epgAct("全部重抓", "epgRefetch(true)", "epg-btn is-ghost"))) +
+    '<button type="button" class="epg-btn is-ghost" id="epgIndexUpdateBtn" onclick="epgIndexUpdate()" title="从上游重新拉取台标索引并落盘">更新台标索引</button>' +
     "</div></div>");
   h.push('<div class="epg-logo-table-wrap"><div id="epgLogoBox"></div></div>');
   h.push('<div id="epgLogoPager" class="epg-logo-pager"></div>');
   h.push('<div class="epg-logo-registry-foot"><span class="epg-logo-location">本地目录 <code>' + epgEsc(lg.dir || "-") +
-    '</code> · 模式 <b>' + epgEsc(lg.mode || "local") + '</b></span><span class="epg-logo-switch' + (lg.enabled === false ? " is-off" : "") + '"><i></i>' +
+    '</code> · 模式 <b>' + epgEsc(lg.mode || "local") + '</b></span><span class="epg-logo-location" id="epgIndexInfo">台标索引读取中…</span><span class="epg-logo-switch' + (lg.enabled === false ? " is-off" : "") + '"><i></i>' +
     (lg.enabled === false ? "台标总开关已关闭" : "台标总开关已开启") + "</span></div>");
   h.push("</div></section>");
   var logoHtml = h.splice(logoStart).join("");
@@ -768,6 +770,53 @@ function epgCancel() {
 function epgRefetch(refreshAll) {
   epgCall("/api/epg/logos/refetch", "POST", { refresh_all: !!refreshAll },
     refreshAll ? "已请求全部重抓台标" : "已请求补抓缺失台标");
+}
+// ---- logo index status / update (built-in baseline + persisted runtime dir) ----
+var epgIndexBusy = false;
+function epgIndexHtml(d) {
+  var src = { embedded: "内置基线", disk: "本地缓存", upgraded: "已更新" }[d.source] || d.source || "-";
+  return '台标索引 <b>' + epgEsc(src) + '</b> · ' + epgEsc(d.entries || 0) + ' 条' +
+    (d.built_at ? ' · 构建 <code>' + epgEsc(d.built_at) + '</code>' : '') +
+    (d.dir ? ' · <code>' + epgEsc(d.dir) + '</code>' : '');
+}
+function epgIndexRender(d) {
+  var el = document.getElementById("epgIndexInfo");
+  if (el) el.innerHTML = epgIndexHtml(d || {});
+}
+function epgIndexLoad() {
+  var el = document.getElementById("epgIndexInfo");
+  if (!el) return;
+  epgGet("/api/epg/logos/index/status").then(function (j) {
+    if (!j || j.success !== true) {
+      el.textContent = "台标索引状态不可用" + ((j && j.error) ? "：" + j.error : "");
+      return;
+    }
+    epgIndexRender(j.data || {});
+  }).catch(function () { el.textContent = "台标索引状态读取失败"; });
+}
+function epgIndexUpdate() {
+  if (epgIndexBusy) return;
+  epgIndexBusy = true;
+  var btn = document.getElementById("epgIndexUpdateBtn");
+  var el = document.getElementById("epgIndexInfo");
+  if (btn) { btn.disabled = true; btn.textContent = "更新中…"; }
+  if (el) el.textContent = "正在从上游更新台标索引…";
+  fetch("/api/epg/logos/index/update", { method: "POST" })
+    .then(function (r) { return r.json(); })
+    .then(function (j) {
+      if (!j || j.success !== true) throw new Error((j && j.error) || "台标索引更新失败");
+      var d = j.data || {};
+      epgIndexRender(d);
+      epgToast("台标索引已更新：" + (d.entries || 0) + " 条（" + (d.source || "-") + "）", true);
+    })
+    .catch(function (e) {
+      epgToast(e && e.message ? e.message : "台标索引更新失败", false);
+      epgIndexLoad();
+    })
+    .then(function () {
+      epgIndexBusy = false;
+      if (btn) { btn.disabled = false; btn.textContent = "更新台标索引"; }
+    });
 }
 
 // ---- P5 coverage summary ----
