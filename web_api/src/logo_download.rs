@@ -85,13 +85,33 @@ async fn run_once(state: &Arc<AppState>, refresh_all: bool) -> usize {
     // Migrate legacy rows first (extension-less files / rewritten logo column)
     // so candidates and file writes use the new naming consistently.
     migrate_legacy_files(state).await;
-    let candidates = match logo_store::download_candidates(&state.db, refresh_all).await {
+    let mut candidates = match logo_store::download_candidates(&state.db, refresh_all).await {
         Ok(c) => c,
         Err(e) => {
             tracing::warn!("logo pass aborted: {}", e);
             return 0;
         }
     };
+    // On-demand fallback: channels without a logo URL are resolved through the
+    // built-in/upgraded logo index (name/alias/normalized) and fetched from the
+    // preferred CDN (gcore.jsdelivr.net -> gh-proxy.com).
+    if let Ok(extra) = sqlx::query_as::<_, (i64, String)>(
+        "SELECT c.number, c.name FROM logical_channels c
+         LEFT JOIN logo_registry r ON r.channel_pk = c.number
+         WHERE (c.logo IS NULL OR c.logo = '')
+           AND (r.status IS NULL OR r.status != 'ok')",
+    )
+    .fetch_all(&state.db)
+    .await
+    {
+        for (number, name) in extra {
+            if let Some(path) = crate::logo_index::resolve(&name) {
+                if let Some(url) = crate::logo_index::cdn_urls(&path).into_iter().next() {
+                    candidates.push((number, name, url));
+                }
+            }
+        }
+    }
     let concurrency = (state.epg_runtime_cfg().logo.batch_concurrency as usize).max(1);
     let results: Vec<bool> = stream::iter(candidates)
         .map(|c| {
