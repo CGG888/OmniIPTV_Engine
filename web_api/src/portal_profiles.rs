@@ -130,7 +130,13 @@ fn normalize_code(raw: &str) -> String {
 }
 
 fn normalize_operator(raw: &str) -> String {
-    raw.trim().to_ascii_lowercase()
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "ctcc" => "telecom".to_string(),
+        "cucc" | "unicom" => "unicast".to_string(),
+        "cmcc" => "mobile".to_string(),
+        "cbn" => "cable".to_string(),
+        other => other.to_string(),
+    }
 }
 
 fn row_to_profile(row: &sqlx::sqlite::SqliteRow) -> Result<PortalProfile, String> {
@@ -1411,8 +1417,17 @@ pub async fn resolve_portal(
     if city.is_empty() {
         let hint = normalize_code(service_region);
         if !hint.is_empty() {
-            if let Some(found) = find_region_by_city(db, &province, &hint, &op).await? {
-                city = found.city_code;
+            match find_region_by_city(db, &province, &hint, &op).await? {
+                Some(found) => city = found.city_code,
+                None => {
+                    return Err(format!(
+                        "无法解析地区短名 `{}`（省 {} / 运营商 {}）；请填写完整 city_code，或参考 {} 核对地区",
+                        service_region.trim(),
+                        province,
+                        op,
+                        ISSUE_FEEDBACK_URL
+                    ))
+                }
             }
         }
         if city.is_empty() {
@@ -2071,6 +2086,298 @@ impl Drop for UpdateBusyGuard {
 }
 static UPDATE_BUSY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
+/// Province code (GB/T 2260 2-digit) -> (legacy abbr, display name).
+const PROVINCE_ABBR: &[(&str, &str, &str)] = &[
+    ("11", "BJ", "北京"), ("12", "TJ", "天津"), ("13", "HE", "河北"), ("14", "SX", "山西"),
+    ("15", "NM", "内蒙古"), ("21", "LN", "辽宁"), ("22", "JL", "吉林"), ("23", "HL", "黑龙江"),
+    ("31", "SH", "上海"), ("32", "JS", "江苏"), ("33", "ZJ", "浙江"), ("34", "AH", "安徽"),
+    ("35", "FJ", "福建"), ("36", "JX", "江西"), ("37", "SD", "山东"), ("41", "HA", "河南"),
+    ("42", "HB", "湖北"), ("43", "HN", "湖南"), ("44", "GD", "广东"), ("45", "GX", "广西"),
+    ("46", "HI", "海南"), ("50", "CQ", "重庆"), ("51", "SC", "四川"), ("52", "GZ", "贵州"),
+    ("53", "YN", "云南"), ("54", "XZ", "西藏"), ("61", "SN", "陕西"), ("62", "GS", "甘肃"),
+    ("63", "QH", "青海"), ("64", "NX", "宁夏"), ("65", "XJ", "新疆"), ("71", "TW", "台湾"),
+    ("81", "HK", "香港"), ("82", "MO", "澳门"),
+];
+
+fn province_lookup(code: &str) -> Option<(&'static str, &'static str)> {
+    PROVINCE_ABBR.iter().find(|(c, _, _)| *c == code).map(|(_, a, n)| (*a, *n))
+}
+
+/// Convert a standardized v3 data package into the legacy v1 package shape
+/// accepted by `update_portal_data` (numeric province codes -> legacy abbr,
+/// new operator codes -> legacy storage codes, canonical profile ids ->
+/// stable profile ids). Unknown/unsupported values are rejected, never guessed.
+pub fn convert_v3_package(pkg: &Value) -> Result<Value, String> {
+    let empty: Vec<Value> = Vec::new();
+    let mut code_to_abbr: HashMap<String, String> = HashMap::new();
+    let mut code_to_name: HashMap<String, String> = HashMap::new();
+    for (c, a, n) in PROVINCE_ABBR {
+        code_to_abbr.insert((*c).to_string(), (*a).to_string());
+        code_to_name.insert((*c).to_string(), (*n).to_string());
+    }
+    if let Some(arr) = pkg.get("provinces").and_then(|v| v.as_array()) {
+        for p in arr {
+            if let (Some(c), Some(a)) = (
+                p.get("code").and_then(|v| v.as_str()),
+                p.get("abbr").and_then(|v| v.as_str()),
+            ) {
+                code_to_abbr.insert(c.to_ascii_uppercase(), a.to_ascii_uppercase());
+                if let Some(n) = p.get("name").and_then(|v| v.as_str()) {
+                    code_to_name.insert(c.to_ascii_uppercase(), n.to_string());
+                }
+            }
+        }
+    }
+    let mut city_alias: HashMap<String, String> = HashMap::new();
+    let mut city_name: HashMap<String, String> = HashMap::new();
+    if let Some(arr) = pkg.get("cities").and_then(|v| v.as_array()) {
+        for c in arr {
+            if let Some(code) = c.get("code").and_then(|v| v.as_str()) {
+                if let Some(a) = c.get("short_name").and_then(|v| v.as_str()) {
+                    if !a.trim().is_empty() {
+                        city_alias.insert(code.to_ascii_uppercase(), a.trim().to_ascii_uppercase());
+                    }
+                }
+                if let Some(n) = c.get("name").and_then(|v| v.as_str()) {
+                    city_name.insert(code.to_ascii_uppercase(), n.to_string());
+                }
+            }
+        }
+    }
+    let mut canonical_to_id: HashMap<String, String> = HashMap::new();
+    if let Some(map) = pkg.pointer("/aliases/canonical_to_id").and_then(|v| v.as_object()) {
+        for (k, v) in map {
+            if let Some(id) = v.as_str() {
+                canonical_to_id.insert(k.to_ascii_lowercase(), id.to_ascii_lowercase());
+            }
+        }
+    }
+
+    let mut profiles_out: Vec<Value> = Vec::new();
+    for p in pkg.get("profiles").and_then(|v| v.as_array()).unwrap_or(&empty) {
+        let id = p
+            .get("id")
+            .or_else(|| p.get("legacy_id"))
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|v| !v.is_empty())
+            .ok_or_else(|| "v3 profile 缺少 id".to_string())?
+            .to_ascii_lowercase();
+        let name = p
+            .get("name")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|v| !v.is_empty())
+            .ok_or_else(|| format!("v3 profile `{id}` 缺少 name"))?;
+        let op_raw = p.get("operator").and_then(|v| v.as_str()).unwrap_or("telecom");
+        let operator = normalize_operator(op_raw);
+        if !OPERATORS.contains(&operator.as_str()) {
+            return Err(format!("v3 profile `{id}` 的运营商 `{op_raw}` 不受支持"));
+        }
+        let prov_raw = p.get("province_code").and_then(|v| v.as_str()).unwrap_or("").trim().to_ascii_uppercase();
+        let province_code = if prov_raw.chars().all(|c| c.is_ascii_digit()) && prov_raw.len() == 2 {
+            code_to_abbr
+                .get(&prov_raw)
+                .cloned()
+                .ok_or_else(|| format!("v3 profile `{id}` 的省份代码 `{prov_raw}` 无效"))?
+        } else {
+            prov_raw
+        };
+        let auth_kind = p
+            .get("auth_kind")
+            .and_then(|v| v.as_str())
+            .map(|v| v.trim().to_ascii_lowercase())
+            .filter(|v| !v.is_empty())
+            .ok_or_else(|| format!("v3 profile `{id}` 缺少 auth_kind"))?;
+        let platform = p
+            .get("platform")
+            .and_then(|v| v.as_str())
+            .map(|v| v.to_string())
+            .unwrap_or_else(|| {
+                let vendor = p.get("vendor").and_then(|v| v.as_str()).unwrap_or("");
+                let hw = p.get("hardware").and_then(|v| v.as_str()).unwrap_or("");
+                match (vendor.is_empty(), hw.is_empty()) {
+                    (false, false) => format!("{vendor}/{hw}"),
+                    (false, true) => vendor.to_string(),
+                    (true, false) => hw.to_string(),
+                    (true, true) => String::new(),
+                }
+            });
+        let mut item = json!({
+            "id": id,
+            "name": name,
+            "operator": operator,
+            "platform": platform,
+            "auth_kind": auth_kind,
+            "province_code": province_code,
+            "enabled": p.get("enabled").and_then(|v| v.as_bool()).unwrap_or(true),
+            "notes": p.get("notes").and_then(|v| v.as_str()).unwrap_or(""),
+        });
+        if let Some(cfg) = p.get("config").filter(|v| v.is_object()) {
+            item["config"] = cfg.clone();
+        }
+        profiles_out.push(item);
+    }
+
+    let mut regions_out: Vec<Value> = Vec::new();
+    let mut region_rows: Vec<&Value> = Vec::new();
+    match pkg.get("regions") {
+        Some(Value::Array(arr)) => region_rows.extend(arr.iter()),
+        Some(Value::Object(map)) => {
+            for v in map.values() {
+                if let Some(arr) = v.as_array() {
+                    region_rows.extend(arr.iter());
+                }
+            }
+        }
+        _ => {}
+    }
+    for r in region_rows {
+        let prov_raw = r.get("province_code").and_then(|v| v.as_str()).unwrap_or("").trim().to_ascii_uppercase();
+        let province_code = if prov_raw.chars().all(|c| c.is_ascii_digit()) && prov_raw.len() == 2 {
+            code_to_abbr
+                .get(&prov_raw)
+                .cloned()
+                .ok_or_else(|| format!("v3 region 省份代码 `{prov_raw}` 无效"))?
+        } else {
+            prov_raw.clone()
+        };
+        let province_name = r
+            .get("province_name")
+            .and_then(|v| v.as_str())
+            .map(|v| v.to_string())
+            .or_else(|| code_to_name.get(&prov_raw).cloned())
+            .unwrap_or_else(|| province_code.clone());
+        let city_code = r
+            .get("city_code")
+            .and_then(|v| v.as_str())
+            .map(|v| v.trim().to_ascii_uppercase())
+            .filter(|v| !v.is_empty())
+            .ok_or_else(|| "v3 region 缺少 city_code".to_string())?;
+        let cname = r
+            .get("city_name")
+            .and_then(|v| v.as_str())
+            .map(|v| v.to_string())
+            .or_else(|| city_name.get(&city_code).cloned())
+            .unwrap_or_default();
+        let alias = r
+            .get("city_alias")
+            .and_then(|v| v.as_str())
+            .map(|v| v.to_string())
+            .or_else(|| city_alias.get(&city_code).cloned())
+            .unwrap_or_default();
+        let op_raw = r.get("operator").and_then(|v| v.as_str()).unwrap_or("telecom");
+        let operator = normalize_operator(op_raw);
+        let pid_raw = r
+            .get("profile_id")
+            .and_then(|v| v.as_str())
+            .map(|v| v.trim().to_ascii_lowercase())
+            .unwrap_or_default();
+        let profile_id = if pid_raw.is_empty() {
+            String::new()
+        } else {
+            canonical_to_id.get(&pid_raw).cloned().unwrap_or(pid_raw)
+        };
+        regions_out.push(json!({
+            "province_code": province_code,
+            "province_name": province_name,
+            "city_code": city_code,
+            "city_alias": alias,
+            "city_name": cname,
+            "operator": operator,
+            "profile_id": profile_id,
+            "supported": r.get("supported").and_then(|v| v.as_bool()).unwrap_or(false),
+            "notes": r.get("notes").and_then(|v| v.as_str()).unwrap_or(""),
+        }));
+    }
+    Ok(json!({"schema_version": 1, "profiles": profiles_out, "regions": regions_out}))
+}
+
+/// Default external portal data directory: `OMNI_PORTAL_DATA_DIR` env var, or
+/// `/etc/omni-iptv/portals` when present. Returns None when unset/missing.
+pub fn default_portal_data_dir() -> Option<std::path::PathBuf> {
+    if let Ok(v) = std::env::var("OMNI_PORTAL_DATA_DIR") {
+        let v = v.trim();
+        if !v.is_empty() {
+            return Some(std::path::PathBuf::from(v));
+        }
+    }
+    let p = std::path::PathBuf::from("/etc/omni-iptv/portals");
+    if p.is_dir() { Some(p) } else { None }
+}
+
+fn read_json_value(path: &std::path::Path) -> Result<Value, String> {
+    let raw = std::fs::read_to_string(path)
+        .map_err(|e| format!("读取 {} 失败：{e}", path.display()))?;
+    serde_json::from_str(&raw).map_err(|e| format!("解析 {} 失败：{e}", path.display()))
+}
+
+/// Read a v3 data directory (profiles.json or profiles/*.json, regions shards
+/// or regions.json, optional aliases/provinces/cities) into one v3 package.
+pub fn read_portal_data_dir(dir: &std::path::Path) -> Result<Value, String> {
+    let profiles: Value = if dir.join("profiles.json").is_file() {
+        read_json_value(&dir.join("profiles.json"))?
+    } else if dir.join("profiles").is_dir() {
+        let mut arr: Vec<Value> = Vec::new();
+        let mut files: Vec<std::path::PathBuf> = std::fs::read_dir(dir.join("profiles"))
+            .map_err(|e| e.to_string())?
+            .filter_map(|e| e.ok().map(|e| e.path()))
+            .filter(|p| p.extension().and_then(|s| s.to_str()) == Some("json"))
+            .collect();
+        files.sort();
+        for f in files {
+            let v = read_json_value(&f)?;
+            match v {
+                Value::Array(items) => arr.extend(items),
+                Value::Object(_) => arr.push(v),
+                _ => return Err(format!("{} 内容必须是对象或数组", f.display())),
+            }
+        }
+        Value::Array(arr)
+    } else {
+        return Err("数据目录缺少 profiles.json 或 profiles/".into());
+    };
+    let regions: Value = if dir.join("regions").is_dir() {
+        let mut rows: Vec<Value> = Vec::new();
+        let mut files: Vec<std::path::PathBuf> = std::fs::read_dir(dir.join("regions"))
+            .map_err(|e| e.to_string())?
+            .filter_map(|e| e.ok().map(|e| e.path()))
+            .filter(|p| p.extension().and_then(|s| s.to_str()) == Some("json"))
+            .collect();
+        files.sort();
+        for f in files {
+            match read_json_value(&f)? {
+                Value::Array(items) => rows.extend(items),
+                _ => return Err(format!("{} 内容必须是数组", f.display())),
+            }
+        }
+        Value::Array(rows)
+    } else if dir.join("regions.json").is_file() {
+        read_json_value(&dir.join("regions.json"))?
+    } else {
+        return Err("数据目录缺少 regions/ 或 regions.json".into());
+    };
+    let mut pkg = json!({"schema_version": 3, "profiles": profiles, "regions": regions});
+    for (file, key) in [("aliases.json", "aliases"), ("provinces.json", "provinces"), ("cities.json", "cities")] {
+        if dir.join(file).is_file() {
+            pkg[key] = read_json_value(&dir.join(file))?;
+        }
+    }
+    Ok(pkg)
+}
+
+/// Load the external portal data directory (if configured) into the database.
+/// Returns Ok(None) when no directory is configured.
+pub async fn load_portal_data_dir(db: &SqlitePool) -> Result<Option<Value>, String> {
+    let Some(dir) = default_portal_data_dir() else { return Ok(None) };
+    if !dir.is_dir() {
+        return Err(format!("数据目录不存在：{}", dir.display()));
+    }
+    let pkg = read_portal_data_dir(&dir)?;
+    let report = update_portal_data(db, None, Some(pkg)).await?;
+    Ok(Some(report))
+}
+
 /// Update operator data independently of the main program binary.
 ///
 /// Sources (in order):
@@ -2143,11 +2450,11 @@ pub async fn update_portal_data(
         }));
     };
 
-    if let Some(v) = pkg.get("schema_version").and_then(|v| v.as_u64()) {
-        if v != 1 {
-            return Err(format!("不支持的数据包版本 schema_version={v}（当前支持 1）"));
-        }
-    }
+    let pkg = match pkg.get("schema_version").and_then(|v| v.as_u64()) {
+        Some(3) => convert_v3_package(&pkg)?,
+        Some(1) | None => pkg,
+        Some(v) => return Err(format!("不支持的数据包版本 schema_version={v}（当前支持 1 / 3）")),
+    };
     let profiles_in = pkg
         .get("profiles")
         .and_then(|v| v.as_array())
@@ -2264,6 +2571,27 @@ pub async fn api_update_portal_data(
     let payload = body.get("data").cloned().filter(|v| !v.is_null());
     match update_portal_data(&state.db, url, payload).await {
         Ok(v) => ApiResponse::success(v).into_response(),
+        Err(e) => ApiResponse::<Value>::error_with_status(StatusCode::BAD_REQUEST, e).into_response(),
+    }
+}
+
+/// POST /api/portal/data/reload — reload the external data directory.
+pub async fn api_reload_portal_data(State(state): State<Arc<AppState>>) -> impl IntoResponse {
+    if UPDATE_BUSY.swap(true, std::sync::atomic::Ordering::SeqCst) {
+        return ApiResponse::<Value>::error_with_status(
+            StatusCode::CONFLICT,
+            "已有运营商数据更新任务正在进行，请稍后再试",
+        )
+        .into_response();
+    }
+    let _guard = UpdateBusyGuard;
+    match load_portal_data_dir(&state.db).await {
+        Ok(Some(v)) => ApiResponse::success(v).into_response(),
+        Ok(None) => ApiResponse::<Value>::error_with_status(
+            StatusCode::BAD_REQUEST,
+            "未配置外部数据目录（OMNI_PORTAL_DATA_DIR 或 /etc/omni-iptv/portals）",
+        )
+        .into_response(),
         Err(e) => ApiResponse::<Value>::error_with_status(StatusCode::BAD_REQUEST, e).into_response(),
     }
 }
@@ -3587,4 +3915,114 @@ mod tests {
         assert!(err.contains("线路绑定"), "{err}");
     }
 
+}
+
+#[cfg(test)]
+mod portal_data_v3_tests {
+    use super::*;
+    use sqlx::sqlite::SqlitePoolOptions;
+
+    async fn pool() -> SqlitePool {
+        let p = SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect("sqlite::memory:")
+            .await
+            .unwrap();
+        omni_core_logic::database::run_migrations(&p).await.unwrap();
+        seed_builtins(&p).await.unwrap();
+        p
+    }
+
+    #[test]
+    fn convert_v3_maps_codes_and_canonical_profile() {
+        let pkg = json!({
+            "schema_version": 3,
+            "profiles": [{
+                "id": "gd", "name": "广东电信", "operator": "ctcc",
+                "province_code": "44", "auth_kind": "eds_oauth_des3",
+                "notes": "v3"
+            }],
+            "regions": [{
+                "province_code": "44", "city_code": "441900", "city_name": "东莞市",
+                "operator": "ctcc", "profile_id": "ctcc-44-esurfing-eds-oauth",
+                "supported": true
+            }],
+            "aliases": {"canonical_to_id": {"ctcc-44-esurfing-eds-oauth": "gd"}},
+            "provinces": [{"code": "44", "abbr": "GD", "name": "广东"}]
+        });
+        let out = convert_v3_package(&pkg).unwrap();
+        let p = &out["profiles"][0];
+        assert_eq!(p["id"], "gd");
+        assert_eq!(p["operator"], "telecom");
+        assert_eq!(p["province_code"], "GD");
+        let r = &out["regions"][0];
+        assert_eq!(r["operator"], "telecom");
+        assert_eq!(r["province_code"], "GD");
+        assert_eq!(r["province_name"], "广东");
+        assert_eq!(r["profile_id"], "gd");
+    }
+
+    #[tokio::test]
+    async fn update_portal_data_accepts_v3_metadata_package() {
+        let db = pool().await;
+        let before = get_profile(&db, "gd").await.unwrap().unwrap();
+        assert!(before.config.get("eds_url").is_some());
+        let pkg = json!({
+            "schema_version": 3,
+            "profiles": [{
+                "id": "gd", "name": "广东电信（v3 更新）", "operator": "ctcc",
+                "province_code": "44", "auth_kind": "eds_oauth_des3",
+                "notes": "from v3 package"
+            }],
+            "regions": [{
+                "province_code": "44", "city_code": "441900", "city_name": "东莞市",
+                "operator": "ctcc", "profile_id": "ctcc-44-esurfing-eds-oauth",
+                "supported": true
+            }],
+            "aliases": {"canonical_to_id": {"ctcc-44-esurfing-eds-oauth": "gd"}},
+            "provinces": [{"code": "44", "abbr": "GD", "name": "广东"}]
+        });
+        let report = update_portal_data(&db, None, Some(pkg)).await.unwrap();
+        assert_eq!(report["applied"], true);
+        let after = get_profile(&db, "gd").await.unwrap().unwrap();
+        assert_eq!(after.name, "广东电信（v3 更新）");
+        assert!(after.config.get("eds_url").is_some(), "existing config must be preserved");
+        let region = get_region(&db, "GD", "441900", "telecom").await.unwrap().unwrap();
+        assert_eq!(region.profile_id, "gd");
+    }
+
+    #[tokio::test]
+    async fn resolve_portal_rejects_unresolved_service_region() {
+        let db = pool().await;
+        let err = resolve_portal(&db, "gd", "GD", "", "telecom", "NOTACITY")
+            .await
+            .unwrap_err();
+        assert!(err.contains("无法解析地区短名"), "unexpected error: {err}");
+        let ok = resolve_portal(&db, "gd", "GD", "", "telecom", "").await.unwrap();
+        assert_eq!(ok.city_code, "441900");
+    }
+
+    #[test]
+    fn read_portal_data_dir_supports_region_shards() {
+        let dir = std::env::temp_dir().join(format!("omni-portal-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("regions")).unwrap();
+        std::fs::write(
+            dir.join("profiles.json"),
+            r#"[{"id":"gd","name":"广东电信","operator":"ctcc","province_code":"44","auth_kind":"eds_oauth_des3"}]"#,
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("regions/44.json"),
+            r#"[{"province_code":"44","city_code":"441900","city_name":"东莞市","operator":"ctcc","profile_id":"gd","supported":true}]"#,
+        )
+        .unwrap();
+        let pkg = read_portal_data_dir(&dir).unwrap();
+        assert_eq!(pkg["schema_version"], 3);
+        assert_eq!(pkg["profiles"].as_array().unwrap().len(), 1);
+        assert_eq!(pkg["regions"].as_array().unwrap().len(), 1);
+        let out = convert_v3_package(&pkg).unwrap();
+        assert_eq!(out["regions"][0]["profile_id"], "gd");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

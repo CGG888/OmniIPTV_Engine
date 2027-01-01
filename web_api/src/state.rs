@@ -276,6 +276,14 @@ impl AppState {
         if let Err(e) = crate::portal_profiles::seed_builtins(&db).await {
             tracing::warn!("portal profile seed failed: {}", e);
         }
+        // Optional external operator data directory (OMNI_PORTAL_DATA_DIR or
+        // /etc/omni-iptv/portals): applied on top of builtin seeds; failures
+        // keep the builtin data and never block startup.
+        match crate::portal_profiles::load_portal_data_dir(&db).await {
+            Ok(Some(_)) => tracing::info!("external portal data directory loaded"),
+            Ok(None) => {}
+            Err(e) => tracing::warn!("external portal data load failed (builtin data kept): {}", e),
+        }
         if settings.portal.legacy_migration {
             if let Err(e) =
                 crate::portal_profiles::migrate_legacy_line_bindings(&db, &settings).await
