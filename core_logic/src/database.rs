@@ -636,6 +636,147 @@ pub async fn run_migrations(pool: &Pool<Sqlite>) -> Result<(), sqlx::Error> {
     )
     .execute(pool)
     .await?;
+    // ── Operator data standard v3.2 schema (additive; six-tuple region key) ──
+    // Dictionary tables + relation tables + profile metadata columns. Existing
+    // rows keep working with empty defaults; old 3-key queries resolve the
+    // default row (variant = '').
+    let col_specs: Vec<(&str, Vec<(&str, &str)>)> = vec![
+        ("portal_profiles", vec![
+            ("canonical_id", "TEXT NOT NULL DEFAULT ''"),
+            ("variant", "TEXT NOT NULL DEFAULT ''"),
+            ("protocol_code", "TEXT NOT NULL DEFAULT ''"),
+            ("brand", "TEXT NOT NULL DEFAULT ''"),
+            ("status", "TEXT NOT NULL DEFAULT 'configured'"),
+            ("config_ready", "INTEGER NOT NULL DEFAULT 1"),
+            ("auth_kind_override", "INTEGER NOT NULL DEFAULT 0"),
+            ("override_reason", "TEXT NOT NULL DEFAULT ''"),
+            ("default_city_code", "TEXT NOT NULL DEFAULT ''"),
+            ("seed_version", "INTEGER NOT NULL DEFAULT 0"),
+            ("source_hash", "TEXT NOT NULL DEFAULT ''"),
+        ]),
+        ("portal_regions", vec![
+            ("brand", "TEXT NOT NULL DEFAULT ''"),
+            ("protocol_code", "TEXT NOT NULL DEFAULT ''"),
+            ("variant", "TEXT NOT NULL DEFAULT ''"),
+            ("placeholder", "INTEGER NOT NULL DEFAULT 0"),
+            ("suggested_profile_id", "TEXT NOT NULL DEFAULT ''"),
+        ]),
+    ];
+    for (table, cols) in col_specs {
+        let cols_now: Vec<String> = sqlx::query_scalar(&format!(
+            "SELECT name FROM pragma_table_info('{table}')"
+        ))
+        .fetch_all(pool)
+        .await
+        .unwrap_or_default();
+        for (col, ddl) in cols {
+            if !cols_now.iter().any(|c| c == col) {
+                let _ = sqlx::query(&format!("ALTER TABLE {table} ADD COLUMN {col} {ddl}"))
+                    .execute(pool)
+                    .await;
+            }
+        }
+    }
+    for ddl in [
+        "CREATE TABLE IF NOT EXISTS protocols (
+            code TEXT PRIMARY KEY,
+            name TEXT NOT NULL DEFAULT '',
+            auth_kind TEXT NOT NULL DEFAULT '',
+            capabilities TEXT NOT NULL DEFAULT '[]',
+            description TEXT NOT NULL DEFAULT '',
+            deprecated INTEGER NOT NULL DEFAULT 0
+        )",
+        "CREATE TABLE IF NOT EXISTS hardware (
+            code TEXT PRIMARY KEY,
+            vendor TEXT NOT NULL DEFAULT '',
+            model TEXT NOT NULL DEFAULT '',
+            stb_type TEXT NOT NULL DEFAULT '',
+            scope TEXT NOT NULL DEFAULT 'listed',
+            description TEXT NOT NULL DEFAULT '',
+            source TEXT NOT NULL DEFAULT ''
+        )",
+        "CREATE TABLE IF NOT EXISTS profile_protocols (
+            profile_id TEXT NOT NULL,
+            protocol_code TEXT NOT NULL,
+            is_primary INTEGER NOT NULL DEFAULT 0,
+            PRIMARY KEY (profile_id, protocol_code)
+        )",
+        "CREATE TABLE IF NOT EXISTS profile_hardware (
+            profile_id TEXT NOT NULL,
+            hardware_code TEXT NOT NULL,
+            PRIMARY KEY (profile_id, hardware_code)
+        )",
+        "CREATE TABLE IF NOT EXISTS profile_aliases (
+            old_id TEXT PRIMARY KEY,
+            new_id TEXT NOT NULL
+        )",
+        "CREATE TABLE IF NOT EXISTS portal_load_errors (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            source_path TEXT NOT NULL DEFAULT '',
+            message TEXT NOT NULL DEFAULT '',
+            created_at_ms INTEGER NOT NULL DEFAULT 0
+        )",
+    ] {
+        let _ = sqlx::query(ddl).execute(pool).await;
+    }
+    // Upgrade portal_regions primary key from 3-tuple to 6-tuple when needed.
+    {
+    let mut conn = pool.acquire().await?;
+    let region_sql: String = sqlx::query_scalar(
+        "SELECT COALESCE(sql, '') FROM sqlite_master WHERE type='table' AND name='portal_regions'",
+    )
+    .fetch_optional(&mut *conn)
+    .await
+    .ok()
+    .flatten()
+    .unwrap_or_default();
+    if region_sql.contains("CREATE TABLE")
+        && !region_sql.contains("PRIMARY KEY (province_code, city_code, operator, brand, protocol_code, variant)")
+    {
+        sqlx::query("DROP TABLE IF EXISTS portal_regions_new").execute(&mut *conn).await?;
+        sqlx::query("DROP TABLE IF EXISTS portal_regions_old").execute(&mut *conn).await?;
+        sqlx::query(
+            "CREATE TABLE portal_regions_new (
+                province_code TEXT NOT NULL,
+                province_name TEXT NOT NULL,
+                city_code TEXT NOT NULL,
+                city_alias TEXT NOT NULL DEFAULT '',
+                city_name TEXT NOT NULL,
+                operator TEXT NOT NULL DEFAULT 'telecom',
+                profile_id TEXT NOT NULL DEFAULT '',
+                supported INTEGER NOT NULL DEFAULT 0,
+                customized INTEGER NOT NULL DEFAULT 0,
+                notes TEXT NOT NULL DEFAULT '',
+                updated_at_ms INTEGER NOT NULL DEFAULT 0,
+                brand TEXT NOT NULL DEFAULT '',
+                protocol_code TEXT NOT NULL DEFAULT '',
+                variant TEXT NOT NULL DEFAULT '',
+                placeholder INTEGER NOT NULL DEFAULT 0,
+                suggested_profile_id TEXT NOT NULL DEFAULT '',
+                PRIMARY KEY (province_code, city_code, operator, brand, protocol_code, variant)
+            )",
+        )
+        .execute(&mut *conn)
+        .await?;
+        sqlx::query(
+            "INSERT OR IGNORE INTO portal_regions_new
+             (province_code, province_name, city_code, city_alias, city_name, operator, profile_id,
+              supported, customized, notes, updated_at_ms, brand, protocol_code, variant, placeholder, suggested_profile_id)
+             SELECT province_code, province_name, city_code, city_alias, city_name, operator, profile_id,
+                    supported, customized, notes, updated_at_ms, brand, protocol_code, variant, placeholder, suggested_profile_id
+             FROM portal_regions",
+        )
+        .execute(&mut *conn)
+        .await?;
+        sqlx::query("ALTER TABLE portal_regions RENAME TO portal_regions_old")
+            .execute(&mut *conn)
+            .await?;
+        sqlx::query("ALTER TABLE portal_regions_new RENAME TO portal_regions")
+            .execute(&mut *conn)
+            .await?;
+        sqlx::query("DROP TABLE portal_regions_old").execute(&mut *conn).await?;
+    }
+    }
     // Older builds created `iptv_interfaces` without the operator-auth columns;
     // SQLite has no `ADD COLUMN IF NOT EXISTS`, so migrate them in place.
     for (column, ddl) in [

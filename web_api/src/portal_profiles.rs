@@ -68,6 +68,28 @@ pub struct PortalProfile {
     pub notes: String,
     pub revision: i64,
     pub updated_at_ms: i64,
+    #[serde(default)]
+    pub canonical_id: String,
+    #[serde(default)]
+    pub variant: String,
+    #[serde(default)]
+    pub protocol_code: String,
+    #[serde(default)]
+    pub brand: String,
+    #[serde(default)]
+    pub status: String,
+    #[serde(default)]
+    pub config_ready: bool,
+    #[serde(default)]
+    pub auth_kind_override: bool,
+    #[serde(default)]
+    pub override_reason: String,
+    #[serde(default)]
+    pub default_city_code: String,
+    #[serde(default)]
+    pub seed_version: i64,
+    #[serde(default)]
+    pub source_hash: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -84,6 +106,16 @@ pub struct PortalRegion {
     pub customized: bool,
     pub notes: String,
     pub updated_at_ms: i64,
+    #[serde(default)]
+    pub brand: String,
+    #[serde(default)]
+    pub protocol_code: String,
+    #[serde(default)]
+    pub variant: String,
+    #[serde(default)]
+    pub placeholder: bool,
+    #[serde(default)]
+    pub suggested_profile_id: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -157,6 +189,17 @@ fn row_to_profile(row: &sqlx::sqlite::SqliteRow) -> Result<PortalProfile, String
         notes: row.try_get("notes").map_err(|e| e.to_string())?,
         revision: row.try_get("revision").map_err(|e| e.to_string())?,
         updated_at_ms: row.try_get("updated_at_ms").map_err(|e| e.to_string())?,
+        canonical_id: row.try_get("canonical_id").unwrap_or_default(),
+        variant: row.try_get("variant").unwrap_or_default(),
+        protocol_code: row.try_get("protocol_code").unwrap_or_default(),
+        brand: row.try_get("brand").unwrap_or_default(),
+        status: row.try_get("status").unwrap_or_default(),
+        config_ready: row.try_get::<i64, _>("config_ready").unwrap_or(1) != 0,
+        auth_kind_override: row.try_get::<i64, _>("auth_kind_override").unwrap_or(0) != 0,
+        override_reason: row.try_get("override_reason").unwrap_or_default(),
+        default_city_code: row.try_get("default_city_code").unwrap_or_default(),
+        seed_version: row.try_get("seed_version").unwrap_or(0),
+        source_hash: row.try_get("source_hash").unwrap_or_default(),
     })
 }
 
@@ -174,6 +217,11 @@ fn row_to_region(row: &sqlx::sqlite::SqliteRow) -> Result<PortalRegion, String> 
         customized: row.try_get::<i64, _>("customized").unwrap_or(0) != 0,
         notes: row.try_get("notes").map_err(|e| e.to_string())?,
         updated_at_ms: row.try_get("updated_at_ms").map_err(|e| e.to_string())?,
+        brand: row.try_get("brand").unwrap_or_default(),
+        protocol_code: row.try_get("protocol_code").unwrap_or_default(),
+        variant: row.try_get("variant").unwrap_or_default(),
+        placeholder: row.try_get::<i64, _>("placeholder").unwrap_or(0) != 0,
+        suggested_profile_id: row.try_get("suggested_profile_id").unwrap_or_default(),
     })
 }
 
@@ -211,7 +259,8 @@ pub async fn get_region(
     operator: &str,
 ) -> Result<Option<PortalRegion>, String> {
     let row = sqlx::query(
-        "SELECT * FROM portal_regions WHERE province_code = ? AND city_code = ? AND operator = ?",
+        "SELECT * FROM portal_regions WHERE province_code = ? AND city_code = ? AND operator = ?
+         ORDER BY CASE WHEN variant = '' THEN 0 ELSE 1 END, protocol_code ASC, brand ASC LIMIT 1",
     )
     .bind(normalize_code(province_code))
     .bind(normalize_code(city_code))
@@ -1248,7 +1297,7 @@ pub async fn seed_builtins(db: &SqlitePool) -> Result<(), String> {
                 "INSERT INTO portal_regions
                  (province_code, province_name, city_code, city_alias, city_name, operator, profile_id, supported, customized, notes, updated_at_ms)
                  VALUES (?, ?, ?, ?, ?, ?, ?, 0, 0, ?, ?)
-                 ON CONFLICT(province_code, city_code, operator) DO UPDATE SET
+                 ON CONFLICT(province_code, city_code, operator, brand, protocol_code, variant) DO UPDATE SET
                    province_name=excluded.province_name, city_alias=excluded.city_alias,
                    city_name=excluded.city_name, profile_id=excluded.profile_id,
                    supported=excluded.supported, notes=excluded.notes, updated_at_ms=excluded.updated_at_ms
@@ -1292,7 +1341,7 @@ async fn seed_region(
         "INSERT INTO portal_regions
          (province_code, province_name, city_code, city_alias, city_name, operator, profile_id, supported, customized, notes, updated_at_ms)
          VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?)
-         ON CONFLICT(province_code, city_code, operator) DO UPDATE SET
+         ON CONFLICT(province_code, city_code, operator, brand, protocol_code, variant) DO UPDATE SET
            province_name=excluded.province_name, city_alias=excluded.city_alias,
            city_name=excluded.city_name, profile_id=excluded.profile_id,
            supported=excluded.supported, notes=excluded.notes, updated_at_ms=excluded.updated_at_ms
@@ -2212,6 +2261,15 @@ pub fn convert_v3_package(pkg: &Value) -> Result<Value, String> {
             "province_code": province_code,
             "enabled": p.get("enabled").and_then(|v| v.as_bool()).unwrap_or(true),
             "notes": p.get("notes").and_then(|v| v.as_str()).unwrap_or(""),
+            "canonical_id": p.get("canonical_id").and_then(|v| v.as_str()).unwrap_or(""),
+            "variant": p.get("variant").and_then(|v| v.as_str()).unwrap_or(""),
+            "protocol_code": p.get("protocol_code").and_then(|v| v.as_str()).unwrap_or(""),
+            "brand": p.get("brand").and_then(|v| v.as_str()).unwrap_or(""),
+            "status": p.get("status").and_then(|v| v.as_str()).unwrap_or("configured"),
+            "config_ready": p.get("config_ready").and_then(|v| v.as_bool()).unwrap_or(true),
+            "auth_kind_override": p.get("auth_kind_override").and_then(|v| v.as_bool()).unwrap_or(false),
+            "override_reason": p.get("override_reason").and_then(|v| v.as_str()).unwrap_or(""),
+            "default_city_code": p.get("default_city_code").and_then(|v| v.as_str()).unwrap_or(""),
         });
         if let Some(cfg) = p.get("config").filter(|v| v.is_object()) {
             item["config"] = cfg.clone();
@@ -2288,6 +2346,11 @@ pub fn convert_v3_package(pkg: &Value) -> Result<Value, String> {
             "profile_id": profile_id,
             "supported": r.get("supported").and_then(|v| v.as_bool()).unwrap_or(false),
             "notes": r.get("notes").and_then(|v| v.as_str()).unwrap_or(""),
+            "brand": r.get("brand").and_then(|v| v.as_str()).unwrap_or(""),
+            "protocol_code": r.get("protocol_code").and_then(|v| v.as_str()).unwrap_or(""),
+            "variant": r.get("variant").and_then(|v| v.as_str()).unwrap_or(""),
+            "placeholder": r.get("placeholder").and_then(|v| v.as_bool()).unwrap_or(false),
+            "suggested_profile_id": r.get("suggested_profile_id").and_then(|v| v.as_str()).unwrap_or(""),
         }));
     }
     Ok(json!({"schema_version": 1, "profiles": profiles_out, "regions": regions_out}))
@@ -2450,6 +2513,7 @@ pub async fn update_portal_data(
         }));
     };
 
+    let raw_pkg = pkg.clone();
     let pkg = match pkg.get("schema_version").and_then(|v| v.as_u64()) {
         Some(3) => convert_v3_package(&pkg)?,
         Some(1) | None => pkg,
@@ -2491,6 +2555,65 @@ pub async fn update_portal_data(
     let mut applied_profiles = 0usize;
     let mut applied_regions = 0usize;
     let result: Result<(), String> = async {
+        // v3 dictionary/relation tables (best-effort, validated shapes only).
+        if raw_pkg.get("schema_version").and_then(|v| v.as_u64()) == Some(3) {
+            for p in raw_pkg.get("protocols").and_then(|v| v.as_array()).unwrap_or(&Vec::new()) {
+                let code = p.get("code").and_then(|v| v.as_str()).unwrap_or("").trim().to_ascii_lowercase();
+                if code.is_empty() { continue; }
+                let caps = p.get("capabilities").cloned().unwrap_or_else(|| json!([]));
+                let _ = sqlx::query(
+                    "INSERT INTO protocols (code, name, auth_kind, capabilities, description, deprecated)
+                     VALUES (?, ?, ?, ?, ?, ?)
+                     ON CONFLICT(code) DO UPDATE SET name=excluded.name, auth_kind=excluded.auth_kind,
+                       capabilities=excluded.capabilities, description=excluded.description, deprecated=excluded.deprecated",
+                )
+                .bind(&code)
+                .bind(p.get("name").and_then(|v| v.as_str()).unwrap_or(""))
+                .bind(p.get("auth_kind").and_then(|v| v.as_str()).unwrap_or(""))
+                .bind(caps.to_string())
+                .bind(p.get("description").and_then(|v| v.as_str()).unwrap_or(""))
+                .bind(if p.get("deprecated").and_then(|v| v.as_bool()).unwrap_or(false) { 1 } else { 0 })
+                .execute(db)
+                .await;
+            }
+            for h in raw_pkg.get("hardware").and_then(|v| v.as_array()).unwrap_or(&Vec::new()) {
+                let code = h.get("code").and_then(|v| v.as_str()).unwrap_or("").trim().to_ascii_lowercase();
+                if code.is_empty() { continue; }
+                let _ = sqlx::query(
+                    "INSERT INTO hardware (code, vendor, model, stb_type, scope, description, source)
+                     VALUES (?, ?, ?, ?, ?, ?, ?)
+                     ON CONFLICT(code) DO UPDATE SET vendor=excluded.vendor, model=excluded.model,
+                       stb_type=excluded.stb_type, scope=excluded.scope,
+                       description=excluded.description, source=excluded.source",
+                )
+                .bind(&code)
+                .bind(h.get("vendor").and_then(|v| v.as_str()).unwrap_or(""))
+                .bind(h.get("model").and_then(|v| v.as_str()).unwrap_or(""))
+                .bind(h.get("stb_type").and_then(|v| v.as_str()).unwrap_or(""))
+                .bind(h.get("scope").and_then(|v| v.as_str()).unwrap_or("listed"))
+                .bind(h.get("description").and_then(|v| v.as_str()).unwrap_or(""))
+                .bind(h.get("source").and_then(|v| v.as_str()).unwrap_or(""))
+                .execute(db)
+                .await;
+            }
+            for p in raw_pkg.get("profiles").and_then(|v| v.as_array()).unwrap_or(&Vec::new()) {
+                let pid = p.get("id").or_else(|| p.get("legacy_id")).and_then(|v| v.as_str())
+                    .unwrap_or("").trim().to_ascii_lowercase();
+                if pid.is_empty() { continue; }
+                if let Some(hws) = p.get("hardware_codes").and_then(|v| v.as_array()) {
+                    let _ = sqlx::query("DELETE FROM profile_hardware WHERE profile_id = ?")
+                        .bind(&pid).execute(db).await;
+                    for hc in hws.iter().filter_map(|v| v.as_str()) {
+                        let _ = sqlx::query("INSERT OR IGNORE INTO profile_hardware (profile_id, hardware_code) VALUES (?, ?)")
+                            .bind(&pid).bind(hc).execute(db).await;
+                    }
+                }
+                if let Some(proto) = p.get("protocol_code").and_then(|v| v.as_str()) {
+                    let _ = sqlx::query("INSERT OR IGNORE INTO profile_protocols (profile_id, protocol_code, is_primary) VALUES (?, ?, 1)")
+                        .bind(&pid).bind(proto).execute(db).await;
+                }
+            }
+        }
         for item in &profiles_in {
             let input: ProfileInput = serde_json::from_value(item.clone())
                 .map_err(|e| format!("档案字段无效：{e}"))?;
@@ -2612,6 +2735,15 @@ pub struct ProfileInput {
     pub config: Option<Value>,
     pub enabled: Option<bool>,
     pub notes: Option<String>,
+    pub canonical_id: Option<String>,
+    pub variant: Option<String>,
+    pub protocol_code: Option<String>,
+    pub brand: Option<String>,
+    pub status: Option<String>,
+    pub config_ready: Option<bool>,
+    pub auth_kind_override: Option<bool>,
+    pub override_reason: Option<String>,
+    pub default_city_code: Option<String>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -2626,6 +2758,11 @@ pub struct RegionInput {
     pub profile_id: Option<String>,
     pub supported: Option<bool>,
     pub notes: Option<String>,
+    pub brand: Option<String>,
+    pub protocol_code: Option<String>,
+    pub variant: Option<String>,
+    pub placeholder: Option<bool>,
+    pub suggested_profile_id: Option<String>,
 }
 
 fn validate_profile_id(id: &str) -> Result<(), String> {
@@ -2911,16 +3048,38 @@ async fn upsert_profile_internal(
         }
     }
     let revision = existing.as_ref().map(|p| p.revision + 1).unwrap_or(1);
+    let pick_str = |inp: Option<&str>, old: Option<&str>| -> String {
+        inp.map(str::to_string)
+            .or_else(|| old.map(str::to_string))
+            .unwrap_or_default()
+    };
+    let canonical_id = pick_str(input.canonical_id.as_deref(), existing.as_ref().map(|p| p.canonical_id.as_str()));
+    let variant = pick_str(input.variant.as_deref(), existing.as_ref().map(|p| p.variant.as_str()));
+    let protocol_code = pick_str(input.protocol_code.as_deref(), existing.as_ref().map(|p| p.protocol_code.as_str()));
+    let brand = pick_str(input.brand.as_deref(), existing.as_ref().map(|p| p.brand.as_str()));
+    let status = {
+        let v = pick_str(input.status.as_deref(), existing.as_ref().map(|p| p.status.as_str()));
+        if v.is_empty() { "configured".to_string() } else { v }
+    };
+    let config_ready = input.config_ready.unwrap_or_else(|| existing.as_ref().map(|p| p.config_ready).unwrap_or(true));
+    let auth_kind_override = input.auth_kind_override.unwrap_or_else(|| existing.as_ref().map(|p| p.auth_kind_override).unwrap_or(false));
+    let override_reason = pick_str(input.override_reason.as_deref(), existing.as_ref().map(|p| p.override_reason.as_str()));
+    let default_city_code = pick_str(input.default_city_code.as_deref(), existing.as_ref().map(|p| p.default_city_code.as_str()));
     let now = now_ms();
     sqlx::query(
         "INSERT INTO portal_profiles
-         (id, name, operator, platform, auth_kind, province_code, config, enabled, builtin, customized, notes, revision, updated_at_ms)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+         (id, name, operator, platform, auth_kind, province_code, config, enabled, builtin, customized, notes, revision, updated_at_ms,
+          canonical_id, variant, protocol_code, brand, status, config_ready, auth_kind_override, override_reason, default_city_code)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
          ON CONFLICT(id) DO UPDATE SET
            name=excluded.name, operator=excluded.operator, platform=excluded.platform,
            auth_kind=excluded.auth_kind, province_code=excluded.province_code,
            config=excluded.config, enabled=excluded.enabled, customized=excluded.customized,
-           notes=excluded.notes, revision=excluded.revision, updated_at_ms=excluded.updated_at_ms",
+           notes=excluded.notes, revision=excluded.revision, updated_at_ms=excluded.updated_at_ms,
+           canonical_id=excluded.canonical_id, variant=excluded.variant,
+           protocol_code=excluded.protocol_code, brand=excluded.brand, status=excluded.status,
+           config_ready=excluded.config_ready, auth_kind_override=excluded.auth_kind_override,
+           override_reason=excluded.override_reason, default_city_code=excluded.default_city_code",
     )
     .bind(&id)
     .bind(&name)
@@ -2935,6 +3094,15 @@ async fn upsert_profile_internal(
     .bind(&notes)
     .bind(revision)
     .bind(now)
+    .bind(&canonical_id)
+    .bind(&variant)
+    .bind(&protocol_code)
+    .bind(&brand)
+    .bind(&status)
+    .bind(if config_ready { 1 } else { 0 })
+    .bind(if auth_kind_override { 1 } else { 0 })
+    .bind(&override_reason)
+    .bind(&default_city_code)
     .execute(db)
     .await
     .map_err(|e| e.to_string())?;
@@ -3008,6 +3176,15 @@ pub async fn rollback_profile(
             config: Some(old.config),
             enabled: Some(old.enabled),
             notes: Some(old.notes),
+            canonical_id: Some(old.canonical_id),
+            variant: Some(old.variant),
+            protocol_code: Some(old.protocol_code),
+            brand: Some(old.brand),
+            status: Some(old.status),
+            config_ready: Some(old.config_ready),
+            auth_kind_override: Some(old.auth_kind_override),
+            override_reason: Some(old.override_reason),
+            default_city_code: Some(old.default_city_code),
         },
         None,
     )
@@ -3048,6 +3225,11 @@ pub async fn upsert_region(db: &SqlitePool, input: RegionInput) -> Result<Portal
     let profile_id = input.profile_id.unwrap_or_default().trim().to_ascii_lowercase();
     let supported = input.supported.unwrap_or(false);
     let notes = input.notes.unwrap_or_default().trim().to_string();
+    let brand = input.brand.unwrap_or_default().trim().to_ascii_lowercase();
+    let protocol_code = input.protocol_code.unwrap_or_default().trim().to_ascii_lowercase();
+    let variant = input.variant.unwrap_or_default().trim().to_ascii_lowercase();
+    let placeholder = input.placeholder.unwrap_or(false);
+    let suggested_profile_id = input.suggested_profile_id.unwrap_or_default().trim().to_ascii_lowercase();
     if province_code.is_empty()
         || province_name.is_empty()
         || city_code.is_empty()
@@ -3096,15 +3278,36 @@ pub async fn upsert_region(db: &SqlitePool, input: RegionInput) -> Result<Portal
             }
         }
     }
+    // Merge a legacy row (empty brand/protocol/variant) into the v3 key so a
+    // data-package update never leaves a duplicate region behind.
+    if !brand.is_empty() || !protocol_code.is_empty() {
+        let _ = sqlx::query(
+            "UPDATE portal_regions SET brand = ?, protocol_code = ?, variant = ?, placeholder = ?, suggested_profile_id = ?
+             WHERE province_code = ? AND city_code = ? AND operator = ?
+               AND brand = '' AND protocol_code = '' AND variant = ''",
+        )
+        .bind(&brand)
+        .bind(&protocol_code)
+        .bind(&variant)
+        .bind(if placeholder { 1 } else { 0 })
+        .bind(&suggested_profile_id)
+        .bind(&province_code)
+        .bind(&city_code)
+        .bind(&operator)
+        .execute(db)
+        .await;
+    }
     let now = now_ms();
     sqlx::query(
         "INSERT INTO portal_regions
-         (province_code, province_name, city_code, city_alias, city_name, operator, profile_id, supported, customized, notes, updated_at_ms)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?)
-         ON CONFLICT(province_code, city_code, operator) DO UPDATE SET
+         (province_code, province_name, city_code, city_alias, city_name, operator, profile_id, supported, customized, notes, updated_at_ms,
+          brand, protocol_code, variant, placeholder, suggested_profile_id)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?, ?, ?, ?, ?)
+         ON CONFLICT(province_code, city_code, operator, brand, protocol_code, variant) DO UPDATE SET
            province_name=excluded.province_name, city_alias=excluded.city_alias,
            city_name=excluded.city_name, profile_id=excluded.profile_id,
-           supported=excluded.supported, customized=1, notes=excluded.notes, updated_at_ms=excluded.updated_at_ms",
+           supported=excluded.supported, customized=1, notes=excluded.notes, updated_at_ms=excluded.updated_at_ms,
+           placeholder=excluded.placeholder, suggested_profile_id=excluded.suggested_profile_id",
     )
     .bind(&province_code)
     .bind(&province_name)
@@ -3116,6 +3319,11 @@ pub async fn upsert_region(db: &SqlitePool, input: RegionInput) -> Result<Portal
     .bind(if supported { 1 } else { 0 })
     .bind(&notes)
     .bind(now)
+    .bind(&brand)
+    .bind(&protocol_code)
+    .bind(&variant)
+    .bind(if placeholder { 1 } else { 0 })
+    .bind(&suggested_profile_id)
     .execute(db)
     .await
     .map_err(|e| e.to_string())?;
@@ -3879,6 +4087,7 @@ mod tests {
                 profile_id: Some("gd".into()),
                 supported: Some(false),
                 notes: Some("自定义说明".into()),
+                ..Default::default()
             },
         )
         .await
@@ -3972,11 +4181,14 @@ mod portal_data_v3_tests {
             "profiles": [{
                 "id": "gd", "name": "广东电信（v3 更新）", "operator": "ctcc",
                 "province_code": "44", "auth_kind": "eds_oauth_des3",
+                "canonical_id": "ctcc-44-esurfing-eds-oauth", "protocol_code": "eds-oauth",
+                "brand": "esurfing", "status": "verified", "config_ready": true,
                 "notes": "from v3 package"
             }],
             "regions": [{
                 "province_code": "44", "city_code": "441900", "city_name": "东莞市",
                 "operator": "ctcc", "profile_id": "ctcc-44-esurfing-eds-oauth",
+                "brand": "esurfing", "protocol_code": "eds-oauth", "variant": "",
                 "supported": true
             }],
             "aliases": {"canonical_to_id": {"ctcc-44-esurfing-eds-oauth": "gd"}},
@@ -3987,8 +4199,13 @@ mod portal_data_v3_tests {
         let after = get_profile(&db, "gd").await.unwrap().unwrap();
         assert_eq!(after.name, "广东电信（v3 更新）");
         assert!(after.config.get("eds_url").is_some(), "existing config must be preserved");
+        assert_eq!(after.canonical_id, "ctcc-44-esurfing-eds-oauth");
+        assert_eq!(after.protocol_code, "eds-oauth");
+        assert_eq!(after.brand, "esurfing");
         let region = get_region(&db, "GD", "441900", "telecom").await.unwrap().unwrap();
         assert_eq!(region.profile_id, "gd");
+        assert_eq!(region.protocol_code, "eds-oauth");
+        assert_eq!(region.brand, "esurfing");
     }
 
     #[tokio::test]
