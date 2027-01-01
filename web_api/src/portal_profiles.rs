@@ -2526,6 +2526,29 @@ pub async fn load_portal_data_dir(db: &SqlitePool) -> Result<Option<Value>, Stri
     result.map(Some)
 }
 
+/// POST /api/portal/regions/reset-customized — clear the `customized` flag of
+/// one region row (maintenance; e.g. after an erroneous data-package update).
+pub async fn api_reset_region_customized(
+    State(state): State<Arc<AppState>>,
+    Json(body): Json<Value>,
+) -> impl IntoResponse {
+    let prov = body.get("province_code").and_then(|v| v.as_str()).unwrap_or("").trim().to_ascii_uppercase();
+    let city = body.get("city_code").and_then(|v| v.as_str()).unwrap_or("").trim().to_string();
+    let op = normalize_operator(body.get("operator").and_then(|v| v.as_str()).unwrap_or(""));
+    if prov.is_empty() || city.is_empty() || op.is_empty() {
+        return ApiResponse::<Value>::error_with_status(StatusCode::BAD_REQUEST, "province_code / city_code / operator 必填").into_response();
+    }
+    match sqlx::query("UPDATE portal_regions SET customized = 0 WHERE province_code = ? AND city_code = ? AND operator = ?")
+        .bind(&prov).bind(&city).bind(&op).execute(&state.db).await
+    {
+        Ok(r) => {
+            invalidate_portal_snapshot();
+            ApiResponse::success(json!({"updated": r.rows_affected()})).into_response()
+        }
+        Err(e) => ApiResponse::<Value>::error_with_status(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
+    }
+}
+
 /// Export the current portal data as a v3 data package (round-trips with
 /// `POST /api/portal/data/update`).
 pub async fn export_v3_package(db: &SqlitePool) -> Result<Value, String> {

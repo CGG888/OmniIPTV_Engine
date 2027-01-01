@@ -236,6 +236,10 @@ pub fn create_router(state: Arc<AppState>) -> Router {
             get(portal_profiles::api_portal_load_errors),
         )
         .route(
+            "/portal/regions/reset-customized",
+            post(portal_profiles::api_reset_region_customized),
+        )
+        .route(
             "/portal/data/export",
             get(portal_profiles::api_portal_data_export),
         )
