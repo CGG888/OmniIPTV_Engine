@@ -14,6 +14,9 @@
     var k = String(code || "").trim().toLowerCase();
     return OPERATOR_LABELS[k] || "";
   }
+  // 09+ fragments are concatenated after 08_boot closes this IIFE, so expose
+  // the helper on window for those fragments (e.g. 11_iptv.js).
+  window.operatorLabel = operatorLabel;
   var diag = null;
   var timer = null;
   var diagBusy = false; // in-flight guard: never stack a /api/diag poll
