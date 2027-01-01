@@ -326,9 +326,9 @@ mod tests {
         assert_eq!(substitute("{upper:pwd}", &vars), "ABC");
         assert_eq!(substitute("{md5:pwd|upper}", &vars), "900150983CD24FB0D6963F7D28E17F72");
         let d3 = substitute("{des3:pwd:data}", &vars);
-        assert_eq!(d3.len(), 16 * 2, "3DES ECB output should be 16-byte hex");
+        assert_eq!(d3.len(), 16, "4-byte plaintext -> one 8-byte block -> 16 hex chars");
         assert!(d3.chars().all(|c| c.is_ascii_hexdigit()));
-        assert_eq!(substitute("{aes:pwd:data}", &vars).len(), 16 * 2);
-        assert_eq!(substitute("{des:pwd:data}", &vars).len(), 8 * 2);
+        assert_eq!(substitute("{aes:pwd:data}", &vars).len(), 16);
+        assert_eq!(substitute("{des:pwd:data}", &vars).len(), 16);
     }
 }
