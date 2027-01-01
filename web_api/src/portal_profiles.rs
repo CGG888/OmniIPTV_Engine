@@ -1428,9 +1428,9 @@ struct PortalSnapshot {
 }
 
 static PORTAL_SNAPSHOT: std::sync::OnceLock<
-    std::sync::Mutex<Option<(usize, u64, std::sync::Arc<PortalSnapshot>)>>,
+    std::sync::Mutex<Option<(usize, u32, std::sync::Arc<PortalSnapshot>)>>,
 > = std::sync::OnceLock::new();
-static PORTAL_SNAPSHOT_GEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static PORTAL_SNAPSHOT_GEN: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 
 pub fn invalidate_portal_snapshot() {
     PORTAL_SNAPSHOT_GEN.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
