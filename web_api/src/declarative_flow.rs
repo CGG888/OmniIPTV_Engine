@@ -195,9 +195,20 @@ pub async fn fetch_channels(input: &FlowInput) -> Result<FlowResult, String> {
         .build()
         .map_err(|e| e.to_string())?;
     let mut vars: HashMap<String, String> = HashMap::new();
+    if let Some(m) = input.config.get("vars").and_then(|v| v.as_object()) {
+        for (k, v) in m {
+            if let Some(s) = v.as_str() { vars.insert(k.clone(), s.to_string()); }
+        }
+    }
+    for key in ["eds_url", "stb_type", "base_url", "service_region"] {
+        if let Some(s) = input.config.get(key).and_then(|v| v.as_str()) {
+            vars.entry(key.to_string()).or_insert_with(|| s.to_string());
+        }
+    }
     let mut last_url = String::new();
     let mut last_bytes = 0usize;
     let mut last_json: Option<Value> = None;
+    let mut last_text = String::new();
     for (idx, step) in steps.iter().enumerate() {
         let method = step.get("method").and_then(|v| v.as_str()).unwrap_or("GET").to_uppercase();
         let url_tpl = step
@@ -247,6 +258,7 @@ pub async fn fetch_channels(input: &FlowInput) -> Result<FlowResult, String> {
             .await
             .map_err(|e| format!("flow step {idx} 读取响应失败：{e}"))?;
         last_bytes = text.len();
+        last_text = text.clone();
         last_url = url;
         let json: Option<Value> = serde_json::from_str(&text).ok();
         if let Some(ext) = step.get("extract").and_then(|v| v.as_object()) {
@@ -270,6 +282,10 @@ pub async fn fetch_channels(input: &FlowInput) -> Result<FlowResult, String> {
         .and_then(|s| s.get("parse"))
         .cloned()
         .unwrap_or_else(|| serde_json::json!({}));
+    if parse.get("format").and_then(|v| v.as_str()) == Some("ctc_setconfig") {
+        let rows = super::iptv_interface::parse_portal_channels_public(&last_text);
+        return Ok(FlowResult { rows, final_url: last_url, bytes: last_bytes, notes: vec![] });
+    }
     let channels_key = parse.get("channels_key").and_then(|v| v.as_str()).unwrap_or("channels");
     let arr = last_json
         .as_ref()
