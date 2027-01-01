@@ -1,22 +1,21 @@
 #!/bin/sh
-# pre-commit: refuse to commit local-only files.
-# These paths must never be committed or synced to GitHub (see .gitignore and
-# AGENTS.md "仅本机文档清单"). `.gitignore` blocks plain `git add`; this hook
-# additionally blocks `git add -f` (and `git update-index --add --force`).
-# Bypass only with `git commit --no-verify` when you are absolutely sure.
+# pre-commit: enforce the explicit upload whitelist (fail-closed).
+# 判定标准：仅下列 3 份 tasks/docs 顶层公开文档（精确文件名、区分大小写）允许提交；
+# 其余 tasks/ 路径（含 tasks/docs 下新建文档与子目录）一律拒绝。
+# 匹配方式：先判 tasks/ 前缀，命中后只接受白名单精确匹配；非 tasks/ 路径继续
+# 检查本地保护清单（issue4.* / .workbuddy/ / .tmp/）。
+# 未命中处理：拒绝提交并列出违规路径；本地文件保留，可 git reset -- 取消暂存。
+# `.gitignore` 负责普通 `git add`，本钩子额外拦截 `git add -f` /
+# `git update-index --add --force`；确需绕过仅 `git commit --no-verify`。
 set -u
 
+allowed_tasks_files='
+tasks/docs/使用参考.md
+tasks/docs/地区支持说明.md
+tasks/docs/回看客户端兼容矩阵.md
+'
+
 protected_files='
-tasks/todo.md
-tasks/docs/多运营商数据驱动方案.md
-tasks/docs/央视命名规范.md
-tasks/docs/对外播放入口符号化与统一入口方案（v1）.md
-tasks/docs/开发参考.md
-tasks/docs/文档更新日志.md
-tasks/docs/经验与教训.md
-tasks/docs/质量探测_第1轮状态与后续计划.md
-tasks/docs/EPG与台标统一标准.md
-tasks/docs/任务台账.md
 issue4.json
 issue4.md
 '
@@ -30,28 +29,46 @@ protected_dirs='
 staged=$(git -c core.quotepath=false diff --cached --name-only --diff-filter=ACMRD)
 [ -n "$staged" ] || exit 0
 
+is_allowed_tasks_file() {
+  while IFS= read -r p; do
+    [ -n "$p" ] || continue
+    if [ "$1" = "$p" ]; then return 0; fi
+  done <<EOF
+$allowed_tasks_files
+EOF
+  return 1
+}
+
 bad=''
 while IFS= read -r f; do
   [ -n "$f" ] || continue
   hit=0
-  # exact file matches
-  while IFS= read -r p; do
-    [ -n "$p" ] || continue
-    if [ "$f" = "$p" ]; then hit=1; break; fi
-  done <<EOF
+  case "$f" in
+    tasks/*)
+      # Whitelist-only: exact top-level public docs pass; anything else fails.
+      if is_allowed_tasks_file "$f"; then hit=0; else hit=1; fi
+      ;;
+    *)
+      # exact protected local files
+      while IFS= read -r p; do
+        [ -n "$p" ] || continue
+        if [ "$f" = "$p" ]; then hit=1; break; fi
+      done <<EOF
 $protected_files
 EOF
-  # directory prefixes
-  if [ "$hit" -eq 0 ]; then
-    while IFS= read -r d; do
-      [ -n "$d" ] || continue
-      case "$f" in
-        "$d"*) hit=1; break ;;
-      esac
-    done <<EOF
+      # protected directory prefixes
+      if [ "$hit" -eq 0 ]; then
+        while IFS= read -r d; do
+          [ -n "$d" ] || continue
+          case "$f" in
+            "$d"*) hit=1; break ;;
+          esac
+        done <<EOF
 $protected_dirs
 EOF
-  fi
+      fi
+      ;;
+  esac
   if [ "$hit" -eq 1 ]; then
     bad="${bad}  - ${f}
 "
@@ -61,8 +78,12 @@ $staged
 EOF
 
 if [ -n "$bad" ]; then
-  echo "pre-commit: 拒绝提交仅本机文件（不会同步到 GitHub）：" >&2
+  echo "pre-commit: 拒绝提交未命中上传白名单的文件（不会同步到 GitHub）：" >&2
   printf '%s' "$bad" >&2
+  echo "tasks/ 下仅允许以下 3 份公开文档（精确文件名）：" >&2
+  echo "  - tasks/docs/使用参考.md" >&2
+  echo "  - tasks/docs/地区支持说明.md" >&2
+  echo "  - tasks/docs/回看客户端兼容矩阵.md" >&2
   echo "请先取消暂存：git reset -- <路径>（或 git rm --cached -- <路径>），本地文件会保留。" >&2
   echo "确需绕过请用：git commit --no-verify（不推荐）。" >&2
   exit 1

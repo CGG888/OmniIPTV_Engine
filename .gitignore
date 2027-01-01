@@ -41,24 +41,20 @@ Thumbs.db
 docs/
 OmniIPTV_Engine_执行计划.md
 OmniIPTV_Engine_TODO_执行计划.md
-tasks/
 
-# ===== Local-only working docs (NEVER commit, never sync) =====
-# These 10 process/planning docs are maintained on the local machine only.
-# They were untracked with `git rm --cached` (local copies kept) and must not
-# be re-added with `git add -f`. Tracked exceptions under tasks/ that DO stay
-# in the repo: tasks/docs/使用参考.md, tasks/docs/地区支持说明.md,
-# tasks/docs/回看客户端兼容矩阵.md
-tasks/todo.md
-tasks/docs/多运营商数据驱动方案.md
-tasks/docs/央视命名规范.md
-tasks/docs/对外播放入口符号化与统一入口方案（v1）.md
-tasks/docs/开发参考.md
-tasks/docs/文档更新日志.md
-tasks/docs/经验与教训.md
-tasks/docs/质量探测_第1轮状态与后续计划.md
-tasks/docs/EPG与台标统一标准.md
-tasks/docs/任务台账.md
+# ===== tasks 文档显式白名单（只允许 3 份公开文档）=====
+# 判定标准：仅仓库根下 tasks/docs/ 顶层、文件名精确匹配（区分大小写、含扩展名）
+# 的下列 3 份公开文档允许入库；tasks/ 下其它一切文件与子目录默认忽略。
+# 匹配方式：gitignore 按顺序取最后命中规则；先放行目录本身，再忽略目录内容，
+# 最后用 ! 逐条重新包含白名单文件（父目录未放行时 ! 不会生效）。
+# 未命中处理：git add 默认跳过（不进入暂存区/提交/推送），仅 `git status --ignored`
+# 可见；`.githooks/pre-commit` 额外拦截 `git add -f` 等强制加入行为。
+tasks/*
+!tasks/docs/
+tasks/docs/*
+!tasks/docs/使用参考.md
+!tasks/docs/地区支持说明.md
+!tasks/docs/回看客户端兼容矩阵.md
 
 # ===== TypeScript / build tooling artifacts =====
 # tsc/vue-tsc incremental build cache
