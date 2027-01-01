@@ -25,7 +25,8 @@ protected_dirs='
 '
 
 # core.quotepath=false so non-ASCII paths are emitted verbatim (not octal-escaped).
-staged=$(git -c core.quotepath=false diff --cached --name-only --diff-filter=ACMRD)
+# 仅检查新增/修改/重命名（删除始终允许，便于取消跟踪仅本机文档）
+staged=$(git -c core.quotepath=false diff --cached --name-only --diff-filter=ACMR)
 [ -n "$staged" ] || exit 0
 
 is_allowed_tasks_file() {
