@@ -329,6 +329,21 @@ fn artwork_stem_candidates(stem: &str) -> Vec<String> {
     out
 }
 
+/// Canonical file-key stem for a channel: `canonical_channel_key` sanitized
+/// (lowercase, CJK kept), with `+` mapped to `plus` so `CCTV5` and `CCTV5+`
+/// never collide. Falls back to the display name when the canonical key is empty.
+fn logo_std_key(name: &str) -> String {
+    let canonical = crate::handlers::canonical_channel_key(name);
+    let canonical = if canonical.trim().is_empty() {
+        String::new()
+    } else {
+        canonical.replace('+', "plus")
+    };
+    sanitize_std_key(&canonical)
+        .or_else(|| sanitize_std_key(name))
+        .unwrap_or_default()
+}
+
 async fn fetch_one(
     state: &Arc<AppState>,
     number: i64,
@@ -336,7 +351,7 @@ async fn fetch_one(
     urls: &[String],
     from_index: bool,
 ) -> bool {
-    let key = match sanitize_std_key(&name) {
+    let key = match sanitize_std_key(&logo_std_key(&name)) {
         Some(k) => k,
         None => {
             let _ = logo_store::upsert_registry(
@@ -662,6 +677,87 @@ pub async fn migrate_legacy_files(state: &Arc<AppState>) -> u64 {
     if changed > 0 {
         tracing::info!("logo migration: extended {} logo files", changed);
     }
+
+    // 3) Canonicalize std_key stems to canonical_channel_key while keeping old
+    // `/logos/<old-key>` URLs working through a legacy alias map.
+    let mut canon_changed = 0u64;
+    let pairs: Vec<(i64, String, String)> = match sqlx::query_as(
+        "SELECT r.channel_pk, r.std_key, c.name
+         FROM logo_registry r JOIN logical_channels c ON c.number = r.channel_pk
+         WHERE r.status = 'ok' AND r.std_key IS NOT NULL AND length(r.std_key) > 0",
+    )
+    .fetch_all(&state.db)
+    .await
+    {
+        Ok(rows) => rows,
+        Err(e) => {
+            tracing::warn!("logo migration: canonical query failed: {}", e);
+            Vec::new()
+        }
+    };
+    let mut legacy: serde_json::Map<String, serde_json::Value> = sqlx::query_scalar::<_, String>(
+        "SELECT value FROM settings WHERE key = ?",
+    )
+    .bind(super::state::KEY_LOGO_LEGACY_KEYS)
+    .fetch_optional(&state.db)
+    .await
+    .ok()
+    .flatten()
+    .and_then(|raw| serde_json::from_str::<serde_json::Value>(&raw).ok())
+    .and_then(|v| v.as_object().cloned())
+    .unwrap_or_default();
+    for (number, old_key, name) in pairs {
+        let desired = logo_std_key(&name);
+        if desired.is_empty() {
+            continue;
+        }
+        let ext = old_key
+            .rsplit_once('.')
+            .filter(|(_, e)| has_image_ext(&format!("x.{e}")))
+            .map(|(_, e)| e.to_string());
+        let new_key = match ext {
+            Some(e) => format!("{}.{}", desired, e),
+            None => desired,
+        };
+        if new_key == old_key {
+            continue;
+        }
+        let src = std::path::Path::new(&dir).join(&old_key);
+        let dst = std::path::Path::new(&dir).join(&new_key);
+        if !src.exists() {
+            continue;
+        }
+        if dst.exists() {
+            let _ = std::fs::remove_file(&src);
+        } else if std::fs::rename(&src, &dst).is_err() {
+            continue;
+        }
+        let up = sqlx::query(
+            "UPDATE logo_registry SET std_key = ?1, err = NULL
+             WHERE channel_pk = ?2 AND std_key = ?3",
+        )
+        .bind(&new_key)
+        .bind(number)
+        .bind(&old_key)
+        .execute(&state.db)
+        .await
+        .map(|r| r.rows_affected() > 0)
+        .unwrap_or(false);
+        if up {
+            canon_changed += 1;
+            legacy.insert(old_key, serde_json::Value::String(new_key));
+        }
+    }
+    if canon_changed > 0 {
+        super::state::persist_setting(
+            &state.db,
+            super::state::KEY_LOGO_LEGACY_KEYS,
+            &serde_json::Value::Object(legacy).to_string(),
+        )
+        .await;
+        tracing::info!("logo migration: canonicalized {} logo keys", canon_changed);
+    }
+    changed += canon_changed;
     changed
 }
 
@@ -720,6 +816,16 @@ async fn record_fail(state: &Arc<AppState>, number: i64, key: &str, url: &str, e
 #[cfg(test)]
 mod tests {
     use super::artwork_stem_candidates;
+
+    #[test]
+    fn logo_std_key_uses_canonical_identity_and_keeps_plus_distinct() {
+        use super::logo_std_key;
+        assert_eq!(logo_std_key("CCTV-1综合"), "cctv1");
+        assert_eq!(logo_std_key("CCTV-5体育"), "cctv5");
+        assert_eq!(logo_std_key("CCTV-5+体育高清"), "cctv5plus");
+        assert_eq!(logo_std_key("广东4K超高清 窄色域 30"), "广东4k");
+        assert_eq!(logo_std_key("广州综合"), "广州综合");
+    }
 
     #[test]
     fn artwork_candidates_keep_the_stored_stem_first() {

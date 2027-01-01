@@ -7897,7 +7897,28 @@ pub async fn logo_file(
         }
     }
     let path = std::path::Path::new(&cfg.logo.dir).join(&name);
-    let bytes = match std::fs::read(&path) {
+    let mut bytes = std::fs::read(&path);
+    // Legacy `/logos/<old-key>` compatibility after std_key canonicalization.
+    if bytes.is_err() {
+        if let Some(raw) = super::state::runtime_string_setting(
+            &state.db,
+            super::state::KEY_LOGO_LEGACY_KEYS,
+        )
+        .await
+        {
+            if let Ok(serde_json::Value::Object(map)) = serde_json::from_str::<serde_json::Value>(&raw)
+            {
+                if let Some(target) = map.get(&name).and_then(|v| v.as_str()) {
+                    if omni_core_logic::logo_store::sanitize_std_key(target).as_deref()
+                        == Some(target)
+                    {
+                        bytes = std::fs::read(std::path::Path::new(&cfg.logo.dir).join(target));
+                    }
+                }
+            }
+        }
+    }
+    let bytes = match bytes {
         Ok(b) => b,
         Err(e) => {
             tracing::warn!(

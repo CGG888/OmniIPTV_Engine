@@ -49,6 +49,9 @@ pub const DEFAULT_EXPORT_LABEL_TEMPLATE: &str = "{operator}-{mode}-{quality}";
 /// Runtime EPG/logos configuration (one JSON blob; overrides `[epg]` /
 /// `[epg.logo]` while present — the settings-page "EPG / 台标" panel).
 pub const KEY_EPG_CFG: &str = "epg_cfg";
+/// Legacy `/logos/<old-key>` -> canonical `<new-key>` map maintained by logo
+/// migration so old external URLs keep resolving after the `std_key` switch.
+pub const KEY_LOGO_LEGACY_KEYS: &str = "logo_legacy_keys";
 
 /// Runtime toggles exposed by the console settings page.
 ///
