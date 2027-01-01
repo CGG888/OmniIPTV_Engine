@@ -2573,7 +2573,7 @@ pub async fn export_v3_package(db: &SqlitePool) -> Result<Value, String> {
             "override_reason": p.override_reason,
             "default_city_code": p.default_city_code,
             "hardware_codes": hardware_codes,
-            "legacy_hardware": p.legacy_hardware_or(&p.protocol_code),
+            "legacy_hardware": legacy_hw_for_protocol(&p.protocol_code),
             "deprecated": false,
             "revision": p.revision,
             "notes": p.notes,
@@ -2593,7 +2593,7 @@ pub async fn export_v3_package(db: &SqlitePool) -> Result<Value, String> {
             "supported": r.supported,
             "placeholder": r.placeholder,
             "suggested_profile_id": r.suggested_profile_id,
-            "legacy_hardware": r.legacy_hardware,
+            "legacy_hardware": legacy_hw_for_protocol(&r.protocol_code),
             "notes": r.notes,
         }))
         .collect();
@@ -2606,24 +2606,19 @@ pub async fn export_v3_package(db: &SqlitePool) -> Result<Value, String> {
     }))
 }
 
-impl PortalProfile {
-    fn legacy_hardware_or(&self, protocol: &str) -> String {
-        if !self.legacy_hardware.is_empty() {
-            return self.legacy_hardware.clone();
-        }
-        match protocol {
-            "eds-oauth" => "zte-eds-oauth".into(),
-            "json-inventory" => "zte-json".into(),
-            "hwctc" => "huawei-hwctc".into(),
-            "hwcu" => "huawei-hwcu".into(),
-            "iptvepg" => "zte-iptvepg".into(),
-            "smg-4k" => "smg-4k".into(),
-            "noauth-json" => "generic-json".into(),
-            "portal-login" => "generic-portal".into(),
-            "portal-frameset" => "generic-frameset".into(),
-            "epg-only" => "generic-epg-only".into(),
-            _ => "generic-pending".into(),
-        }
+fn legacy_hw_for_protocol(protocol: &str) -> String {
+    match protocol {
+        "eds-oauth" => "zte-eds-oauth".into(),
+        "json-inventory" => "zte-json".into(),
+        "hwctc" => "huawei-hwctc".into(),
+        "hwcu" => "huawei-hwcu".into(),
+        "iptvepg" => "zte-iptvepg".into(),
+        "smg-4k" => "smg-4k".into(),
+        "noauth-json" => "generic-json".into(),
+        "portal-login" => "generic-portal".into(),
+        "portal-frameset" => "generic-frameset".into(),
+        "epg-only" => "generic-epg-only".into(),
+        _ => "generic-pending".into(),
     }
 }
 
