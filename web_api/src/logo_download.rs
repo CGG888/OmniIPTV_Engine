@@ -724,12 +724,36 @@ pub async fn migrate_legacy_files(state: &Arc<AppState>) -> u64 {
         }
         let src = std::path::Path::new(&dir).join(&old_key);
         let dst = std::path::Path::new(&dir).join(&new_key);
-        if !src.exists() {
-            continue;
-        }
-        if dst.exists() {
-            let _ = std::fs::remove_file(&src);
-        } else if std::fs::rename(&src, &dst).is_err() {
+        let src_exists = src.exists();
+        let dst_exists = dst.exists();
+        if src_exists {
+            if dst_exists {
+                let _ = std::fs::remove_file(&src);
+            } else if std::fs::rename(&src, &dst).is_err() {
+                continue;
+            }
+        } else if !dst_exists {
+            // Registry points at a missing file (often a legacy key collision
+            // like CCTV-5 / CCTV-5+): canonicalize the key and mark missing so
+            // the next pass re-downloads it under the canonical name.
+            let up = sqlx::query(
+                "UPDATE logo_registry SET std_key = ?1, status = 'missing',
+                        err = COALESCE(err, 'logo file missing')
+                 WHERE channel_pk = ?2 AND std_key = ?3",
+            )
+            .bind(&new_key)
+            .bind(number)
+            .bind(&old_key)
+            .execute(&state.db)
+            .await
+            .map(|r| r.rows_affected() > 0)
+            .unwrap_or(false);
+            if up {
+                canon_changed += 1;
+                legacy
+                    .entry(old_key)
+                    .or_insert(serde_json::Value::String(new_key));
+            }
             continue;
         }
         let up = sqlx::query(
@@ -745,7 +769,9 @@ pub async fn migrate_legacy_files(state: &Arc<AppState>) -> u64 {
         .unwrap_or(false);
         if up {
             canon_changed += 1;
-            legacy.insert(old_key, serde_json::Value::String(new_key));
+            legacy
+                .entry(old_key)
+                .or_insert(serde_json::Value::String(new_key));
         }
     }
     if canon_changed > 0 {
