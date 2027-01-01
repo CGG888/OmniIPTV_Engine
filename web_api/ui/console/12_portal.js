@@ -580,21 +580,11 @@
       (meta.provinces != null ? " / 省份 " + meta.provinces : "");
   }
   function exportOperatorData() {
-    fetch("/api/portal/profiles", { cache: "no-store" })
+    fetch("/api/portal/data/export", { cache: "no-store" })
       .then(function (r) { return r.json(); })
       .then(function (j) {
-        if (!j || j.success !== true) throw new Error((j && j.error) || "读取失败");
-        var d = j.data || {};
-        var pkg = {
-          schema_version: 1,
-          profiles: d.profiles || [],
-          regions: d.regions || [],
-          catalog: (d.catalog || []).flatMap(function (p) {
-            return (p.cities || []).map(function (c) {
-              return { province_code: p.province_code, province_name: p.province_name, city_code: c.city_code, city_name: c.city_name };
-            });
-          }),
-        };
+        if (!j || j.success !== true) throw new Error((j && j.error) || "导出失败");
+        var pkg = j.data || {};
         var blob = new Blob([JSON.stringify(pkg, null, 2)], { type: "application/json" });
         var a = document.createElement("a");
         a.href = URL.createObjectURL(blob);
@@ -724,6 +714,15 @@
         syncFilterOptions(preserveFilters ? prev.province : "", preserveFilters ? prev.city : "", preserveFilters ? prev.operator : "");
         var metaEl = el("portalDataMeta");
         if (metaEl) metaEl.textContent = dataMetaText(d.data_meta);
+        fetch("/api/portal/load-errors", { cache: "no-store" })
+          .then(function (r) { return r.json(); })
+          .then(function (e) {
+            var errs = (e && e.success && e.data && e.data.errors) || [];
+            if (metaEl && errs.length) {
+              metaEl.textContent += " · 最近加载错误 " + errs.length + " 条：" + errs[0].message;
+            }
+          })
+          .catch(function () {});
         note(true, "已载入 " + profiles.length + " 个档案 / " + regions.length + " 个地区条目 / " + lines.length + " 条线路绑定");
       })
       .catch(function (e) { note(false, "读取运营商数据失败：" + e.message); });
