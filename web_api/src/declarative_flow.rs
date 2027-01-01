@@ -15,6 +15,16 @@ pub struct FlowInput {
     pub headers: String,
     pub timeout_secs: u64,
     pub config: Value,
+    // Credential/portal fields injected into flow variables (`{account}` etc.).
+    pub account: String,
+    pub password: String,
+    pub stb_mac: String,
+    pub stb_id: String,
+    pub stb_ip: String,
+    pub stb_authenticator: String,
+    pub stb_type: String,
+    pub eds_url: String,
+    pub base_url: String,
 }
 
 pub struct FlowResult {
@@ -124,14 +134,58 @@ fn crypto_hex(fname: &str, key: &str, data: &str) -> String {
     }
 }
 
+fn url_encode(input: &str) -> String {
+    let mut out = String::new();
+    for b in input.bytes() {
+        if b.is_ascii_alphanumeric() || b"-_.~".contains(&b) {
+            out.push(b as char);
+        } else {
+            out.push_str(&format!("%{:02X}", b));
+        }
+    }
+    out
+}
+
+fn url_origin(input: &str) -> String {
+    let t = input.trim();
+    if let Some(i) = t.find("://") {
+        let rest = &t[i + 3..];
+        let end = rest.find('/').unwrap_or(rest.len());
+        return format!("{}://{}", &t[..i], &rest[..end]);
+    }
+    t.to_string()
+}
+
 fn apply_fn(fname: &str, input: &str) -> String {
     match fname.trim() {
         "md5" => hex_lower(&super::auth::md5_digest(input.as_bytes())),
         "hex" => hex_lower(input.as_bytes()),
         "base64" => b64_encode(input.as_bytes()),
+        "urlencode" => url_encode(input),
+        "origin" => url_origin(input),
         "upper" => input.to_uppercase(),
         "lower" => input.to_lowercase(),
         other => format!("{{{other}:{input}}}"),
+    }
+}
+
+/// Evaluate `step.set` templates into variables (up to 3 passes so entries can
+/// reference earlier computed variables regardless of JSON key order).
+fn apply_sets(vars: &mut HashMap<String, String>, set: &serde_json::Map<String, Value>) {
+    for _ in 0..3 {
+        let mut changed = false;
+        for (k, tpl) in set {
+            if let Some(t) = tpl.as_str() {
+                let val = substitute(t, vars);
+                if !val.contains('{') && vars.get(k) != Some(&val) {
+                    vars.insert(k.clone(), val);
+                    changed = true;
+                }
+            }
+        }
+        if !changed {
+            break;
+        }
     }
 }
 
@@ -205,6 +259,47 @@ pub async fn fetch_channels(input: &FlowInput) -> Result<FlowResult, String> {
             vars.entry(key.to_string()).or_insert_with(|| s.to_string());
         }
     }
+    // Credential/portal fields from the interface draft (config values win).
+    let direct = [
+        ("account", input.account.as_str()),
+        ("password", input.password.as_str()),
+        ("stb_mac", input.stb_mac.as_str()),
+        ("stb_id", input.stb_id.as_str()),
+        ("stb_ip", input.stb_ip.as_str()),
+        ("stb_authenticator", input.stb_authenticator.as_str()),
+        ("stb_type", input.stb_type.as_str()),
+        ("eds_url", input.eds_url.as_str()),
+        ("base_url", input.base_url.as_str()),
+    ];
+    for (k, v) in direct {
+        let v = v.trim();
+        if !v.is_empty() {
+            vars.entry(k.to_string()).or_insert_with(|| v.to_string());
+        }
+    }
+    if let Some(v) = vars.get("stb_id").cloned() {
+        vars.entry("stb_sn".to_string()).or_insert(v);
+    }
+    if !vars.contains_key("rnd") {
+        let seed = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.subsec_nanos() as u64)
+            .unwrap_or(0);
+        vars.insert("rnd".to_string(), (seed % 10_000_000).to_string());
+    }
+    if !vars.contains_key("key") {
+        let fallback = input
+            .config
+            .get("fixed_key")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(input.password.trim());
+        if !fallback.is_empty() {
+            vars.insert("key".to_string(), fallback.to_string());
+        }
+    }
+    let mut cookies: HashMap<String, String> = HashMap::new();
     let mut last_url = String::new();
     let mut last_bytes = 0usize;
     let mut last_json: Option<Value> = None;
@@ -228,6 +323,14 @@ pub async fn fetch_channels(input: &FlowInput) -> Result<FlowResult, String> {
                     req = req.header(k, substitute(s, &vars));
                 }
             }
+        }
+        if !cookies.is_empty() {
+            let jar = cookies
+                .iter()
+                .map(|(k, v)| format!("{k}={v}"))
+                .collect::<Vec<_>>()
+                .join("; ");
+            req = req.header(reqwest::header::COOKIE, jar);
         }
         if let Some(body) = step.get("body") {
             let s = match body {
@@ -253,6 +356,18 @@ pub async fn fetch_channels(input: &FlowInput) -> Result<FlowResult, String> {
             }
         }
         let resp_headers = resp.headers().clone();
+        for v in resp_headers.get_all(reqwest::header::SET_COOKIE).iter() {
+            if let Ok(s) = v.to_str() {
+                if let Some(kv) = s.split(';').next() {
+                    if let Some((k, val)) = kv.split_once('=') {
+                        let k = k.trim();
+                        if !k.is_empty() {
+                            cookies.insert(k.to_string(), val.trim().to_string());
+                        }
+                    }
+                }
+            }
+        }
         let text = resp
             .text()
             .await
@@ -263,6 +378,10 @@ pub async fn fetch_channels(input: &FlowInput) -> Result<FlowResult, String> {
         let json: Option<Value> = serde_json::from_str(&text).ok();
         if let Some(ext) = step.get("extract").and_then(|v| v.as_object()) {
             for (var, spec) in ext {
+                if spec.get("from").and_then(|v| v.as_str()) == Some("url") {
+                    vars.insert(var.clone(), last_url.clone());
+                    continue;
+                }
                 let mut spec = spec.clone();
                 if spec.get("from").and_then(|v| v.as_str()).map(|f| matches!(f, "between" | "html" | "js")).unwrap_or(false) {
                     if let Some(obj) = spec.as_object_mut() {
@@ -273,6 +392,9 @@ pub async fn fetch_channels(input: &FlowInput) -> Result<FlowResult, String> {
                     vars.insert(var.clone(), v);
                 }
             }
+        }
+        if let Some(set) = step.get("set").and_then(|v| v.as_object()) {
+            apply_sets(&mut vars, set);
         }
         last_json = json;
     }
@@ -341,10 +463,31 @@ mod tests {
         assert_eq!(substitute("{base64:pwd}", &vars), "YWJj");
         assert_eq!(substitute("{upper:pwd}", &vars), "ABC");
         assert_eq!(substitute("{md5:pwd|upper}", &vars), "900150983CD24FB0D6963F7D28E17F72");
+        vars.insert("u".to_string(), "http://10.0.0.1:8080/EPG/x".to_string());
+        assert_eq!(substitute("{origin:u}", &vars), "http://10.0.0.1:8080");
+        assert_eq!(substitute("{urlencode:u}", &vars), "http%3A%2F%2F10.0.0.1%3A8080%2FEPG%2Fx");
         let d3 = substitute("{des3:pwd:data}", &vars);
         assert_eq!(d3.len(), 16, "4-byte plaintext -> one 8-byte block -> 16 hex chars");
         assert!(d3.chars().all(|c| c.is_ascii_hexdigit()));
         assert_eq!(substitute("{aes:pwd:data}", &vars).len(), 32); // AES block = 16 bytes
         assert_eq!(substitute("{des:pwd:data}", &vars).len(), 16);
+    }
+
+    #[test]
+    fn apply_sets_resolves_dependent_vars_in_any_order() {
+        let mut vars: HashMap<String, String> = HashMap::new();
+        vars.insert("rnd".into(), "123".into());
+        vars.insert("token".into(), "tok".into());
+        vars.insert("account".into(), "user".into());
+        vars.insert("key".into(), "pwd".into());
+        let set = serde_json::json!({
+            "authenticator": "{des3:key:plain|upper}",
+            "plain": "{rnd}${token}${account}$$CTC"
+        });
+        apply_sets(&mut vars, set.as_object().unwrap());
+        assert_eq!(vars.get("plain").map(String::as_str), Some("123$tok$user$$CTC"));
+        let auth = vars.get("authenticator").cloned().unwrap();
+        assert_eq!(auth.len() % 16, 0);
+        assert!(auth.chars().all(|c| c.is_ascii_hexdigit()));
     }
 }

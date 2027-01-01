@@ -3462,12 +3462,35 @@ fn noauth_input(d: &Draft) -> super::noauth_portal::NoauthInput {
 }
 
 fn flow_input(d: &Draft) -> super::declarative_flow::FlowInput {
+    let cfg_str = |key: &str| {
+        d.profile_config
+            .get(key)
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .unwrap_or("")
+            .to_string()
+    };
+    let eds_url = if !d.eds_url.trim().is_empty() {
+        d.eds_url.trim().to_string()
+    } else {
+        cfg_str("eds_url")
+    };
+    let base_url = cfg_str("base_url");
     super::declarative_flow::FlowInput {
         bind_interface: d.bind_interface.trim().to_string(),
         dns_server: d.dns_server.trim().to_string(),
         headers: d.headers.clone(),
         timeout_secs: d.timeout_secs.clamp(1, 300) as u64,
         config: d.profile_config.clone(),
+        account: d.account.trim().to_string(),
+        password: d.password.clone(),
+        stb_mac: d.stb_mac.trim().to_string(),
+        stb_id: d.stb_sn.trim().to_string(),
+        stb_ip: d.stb_ip.trim().to_string(),
+        stb_authenticator: d.stb_authenticator.trim().to_string(),
+        stb_type: d.stb_type.trim().to_string(),
+        eds_url,
+        base_url,
     }
 }
 
