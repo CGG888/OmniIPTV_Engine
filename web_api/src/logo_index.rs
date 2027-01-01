@@ -70,12 +70,50 @@ pub fn stats() -> Value {
     json!({"built_at": idx.built_at, "entries": idx.paths.len(), "names": idx.by_name.len(), "aliases": idx.by_alias.len(), "cdn": CDN, "proxy": PROXY})
 }
 
-/// Resolve a channel name to an index path (`/tv/...png`), exact then normalized.
+/// Candidate spellings for a channel name: structured rules (CCTV code,
+/// business/quality suffixes, region prefixes, type aliases). Only a unique
+/// hit is accepted, so ambiguous names never get a wrong logo.
+pub fn candidates(name: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut push = |s: String| { if !s.is_empty() && !out.contains(&s) { out.push(s); } };
+    push(norm(name));
+    let mut base = name.trim().to_string();
+    for suf in ["时移专用", "时移", "回看", "备播", "测试", "精选", "专场", "轮播", "同播", "频道"] {
+        if let Some(v) = base.strip_suffix(suf) { base = v.trim().to_string(); }
+    }
+    push(norm(&base));
+    // CCTV-1综合 -> cctv1 ; keep '+' (CCTV-5+)
+    let low = base.to_lowercase().replace(' ', "");
+    if low.starts_with("cctv") {
+        let rest = &low[4..];
+        let num: String = rest.chars().take_while(|c| c.is_ascii_digit() || *c == '+').collect();
+        if !num.is_empty() { push(format!("cctv{num}")); }
+    }
+    // 综合 -> 新闻综合 / 省前缀
+    if base.ends_with("综合") && !base.ends_with("新闻综合") {
+        push(norm(&format!("{}新闻综合", &base[..base.len() - 6])));
+    }
+    for p in ["广东", "广州", "深圳", "中山", "梅州", "阳江", "珠海", "东莞", "佛山", "惠州"] {
+        if !base.starts_with(p) { push(norm(&format!("{p}{base}"))); }
+    }
+    for p in ["广东", "广州", "深圳", "中山", "梅州", "阳江", "珠海", "东莞"] {
+        if let Some(v) = base.strip_prefix(p) { if !v.is_empty() { push(norm(v)); } }
+    }
+    if let Some(v) = base.strip_suffix("频道") { push(norm(v)); }
+    out
+}
+
+/// Resolve a channel name to an index path (`/tv/...png`); unique hit only.
 pub fn resolve(name: &str) -> Option<String> {
     let idx = index().read().unwrap();
-    let n = norm(name);
-    let id = idx.by_alias.get(&n).or_else(|| idx.by_name.get(&n))?;
-    idx.paths.get(id).cloned()
+    let mut hits: Vec<String> = Vec::new();
+    for c in candidates(name) {
+        if let Some(id) = idx.by_alias.get(&c).or_else(|| idx.by_name.get(&c)) {
+            if let Some(path) = idx.paths.get(id) { if !hits.contains(path) { hits.push(path.clone()); } }
+        }
+        if hits.len() > 1 { return None; }
+    }
+    if hits.len() == 1 { Some(hits.remove(0)) } else { None }
 }
 
 pub fn encode_path(path: &str) -> String {
