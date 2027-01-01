@@ -4465,6 +4465,21 @@ mod portal_data_v3_tests {
         assert_eq!(ok.city_code, "441900");
     }
 
+    #[tokio::test]
+    async fn export_v3_round_trips_through_update() {
+        let db = pool().await;
+        let pkg = export_v3_package(&db).await.unwrap();
+        assert_eq!(pkg["schema_version"], 3);
+        assert_eq!(pkg["profiles"].as_array().unwrap().len(), 17);
+        assert_eq!(pkg["regions"].as_array().unwrap().len(), 218);
+        let report = update_portal_data(&db, None, Some(pkg)).await.unwrap();
+        assert_eq!(report["applied"], true);
+        let profiles = list_profiles(&db).await.unwrap();
+        let regions = list_regions(&db).await.unwrap();
+        assert_eq!(profiles.len(), 17);
+        assert_eq!(regions.len(), 218);
+    }
+
     #[test]
     fn read_portal_data_dir_supports_region_shards() {
         let dir = std::env::temp_dir().join(format!("omni-portal-test-{}", std::process::id()));
