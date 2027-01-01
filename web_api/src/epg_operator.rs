@@ -7,7 +7,6 @@
 //! overlay lets operator rows win and clips lower-priority rows to uncovered
 //! time gaps, so third-party feeds only fill missing EPG.
 
-use std::collections::HashMap;
 use std::sync::Arc;
 
 use futures::stream::{self, StreamExt};
@@ -26,93 +25,20 @@ fn now_ms() -> i64 {
         .unwrap_or(0)
 }
 
-fn display_key(name: &str) -> String {
-    let norm = super::iptv_interface::normalize_display_name(name);
-    norm.chars()
-        .filter(|c| !c.is_whitespace())
-        .flat_map(|c| c.to_lowercase())
-        .collect()
-}
-
-struct StoreTarget {
-    epg_key: String,
-}
-
-/// Build a portal name / ChannelID -> store target map from the logical channel
-/// table. Matches on cleaned display name first, then on the conservative
-/// canonical identity key (which also handles CCTV / 4K spelling variants).
-fn build_targets(
-    rows: &[(i64, String, Option<String>)],
-) -> (HashMap<String, StoreTarget>, HashMap<String, StoreTarget>) {
-    let mut by_name: HashMap<String, StoreTarget> = HashMap::new();
-    let mut by_canon: HashMap<String, StoreTarget> = HashMap::new();
-    for (number, name, epg_id) in rows {
-        let Some(tvg) = epg_id.as_deref().map(str::trim).filter(|s| !s.is_empty()) else {
+/// Persist operator auto-alias rows (channel, provider, portal key, confidence)
+/// so later rounds and the channel UI can resolve the provider key per channel.
+async fn persist_operator_aliases(
+    state: &Arc<AppState>,
+    provider: &str,
+    matches: &[(i64, String, f32)],
+) {
+    for (pk, key, conf) in matches {
+        let key = key.trim();
+        if key.is_empty() {
             continue;
-        };
-        let _ = number;
-        let target = StoreTarget {
-            epg_key: tvg.to_string(),
-        };
-        let dk = display_key(name);
-        if !dk.is_empty() {
-            by_name.entry(dk).or_insert_with(|| StoreTarget {
-                epg_key: target.epg_key.clone(),
-            });
         }
-        let ck = super::handlers::canonical_channel_key(name).to_lowercase();
-        if !ck.is_empty() {
-            by_canon.entry(ck).or_insert_with(|| StoreTarget {
-                epg_key: target.epg_key.clone(),
-            });
-        }
-        by_canon
-            .entry(tvg.to_lowercase())
-            .or_insert_with(|| StoreTarget {
-                epg_key: target.epg_key.clone(),
-            });
+        let _ = epg_store::upsert_alias(&state.db, *pk, provider, key, "auto", *conf).await;
     }
-    (by_name, by_canon)
-}
-
-fn resolve_target(
-    portal_name: &str,
-    portal_id: &str,
-    by_name: &HashMap<String, StoreTarget>,
-    by_canon: &HashMap<String, StoreTarget>,
-) -> Option<String> {
-    // 1. Operator id first: portals that key channels by importId (Hunan) or
-    //    ChannelID map straight onto the stored `epg_channel_id`, so duplicate
-    //    display names can never resolve to the wrong stored channel.
-    let id = portal_id.trim();
-    if !id.is_empty() {
-        if let Some(t) = by_canon.get(&id.to_lowercase()) {
-            return Some(t.epg_key.clone());
-        }
-    }
-    // 2. Display name, then canonical key.
-    let dk = display_key(portal_name);
-    if let Some(t) = by_name.get(&dk) {
-        return Some(t.epg_key.clone());
-    }
-    let ck = super::handlers::canonical_channel_key(portal_name).to_lowercase();
-    if let Some(t) = by_canon.get(&ck) {
-        return Some(t.epg_key.clone());
-    }
-    // Some portal entries keep a trailing "频道" / test suffix; retry after
-    // cleaning that form as well.
-    let trimmed = portal_name
-        .trim()
-        .trim_end_matches("频道")
-        .trim_end_matches("-测试")
-        .trim();
-    if trimmed != portal_name.trim() {
-        let dk = display_key(trimmed);
-        if let Some(t) = by_name.get(&dk) {
-            return Some(t.epg_key.clone());
-        }
-    }
-    None
 }
 
 /// Find or create the operator EPG provider linked to an official interface.
@@ -397,10 +323,11 @@ async fn fetch_inner(
             .fetch_all(&state.db)
             .await
             .map_err(|e| format!("failed to load channels: {}", e))?;
-    let (by_name, by_canon) = build_targets(&rows);
+    let matcher = super::epg_match::OperatorMatcher::new(&rows);
 
     // (ChannelID, canonical EPG key)
     let mut tasks: Vec<(String, String)> = Vec::new();
+    let mut aliases: Vec<(i64, String, f32)> = Vec::new();
     for attrs in &portal_channels {
         let Some(cid) = attrs
             .get("ChannelID")
@@ -415,9 +342,10 @@ async fn fetch_inner(
         }
         // Guangdong keys channels by name; its ChannelID is not the stored
         // `epg_channel_id`, so no id lookup is attempted here.
-        if let Some(key) = resolve_target(pname, "", &by_name, &by_canon) {
-            if !tasks.iter().any(|(id, k)| id == cid && k == &key) {
-                tasks.push((cid.to_string(), key));
+        if let Some(m) = matcher.resolve(pname, "") {
+            if !tasks.iter().any(|(id, k)| id == cid && k == &m.epg_key) {
+                tasks.push((cid.to_string(), m.epg_key.clone()));
+                aliases.push((m.channel_pk, cid.to_string(), m.confidence));
             }
         }
     }
@@ -519,6 +447,7 @@ async fn fetch_inner(
         );
     }
     let stats = ingest_programs(&state.db, &p.name, &programs, 8 * 3600).await?;
+    persist_operator_aliases(state, &p.name, &aliases).await;
     Ok((read, stats.kept, stats.changed))
 }
 
@@ -571,7 +500,7 @@ async fn fetch_epg_only(
     let db_keys = epg_store::own_epg_keys(&state.db, &p.name).await?;
     let feed = epg_xmltv::parse_xmltv_full(&body)?;
     let total = feed.programmes.len();
-    let (_matches, hits) = epg_xmltv::associate_channels(&own_rows, &feed.channels);
+    let (matches, hits) = super::epg_match::associate_channels(&own_rows, &feed.channels);
     let mut keys = db_keys;
     keys.extend(hits.iter().cloned());
     let filtered: Vec<XmltvProgram> = feed
@@ -583,6 +512,11 @@ async fn fetch_epg_only(
         return Err("EPG-only 源未匹配到本机任何频道（请检查 XMLTV channel id 与 tvg-id）".into());
     }
     let stats = ingest_programs(&state.db, &p.name, &filtered, 8 * 3600).await?;
+    let aliases: Vec<(i64, String, f32)> = matches
+        .iter()
+        .map(|m| (m.channel_pk, m.epg_key.clone(), m.confidence))
+        .collect();
+    persist_operator_aliases(state, &p.name, &aliases).await;
     Ok((total, stats.kept, stats.changed))
 }
 
@@ -630,17 +564,19 @@ async fn fetch_hainan(
             .fetch_all(&state.db)
             .await
             .map_err(|e| format!("failed to load channels: {}", e))?;
-    let (by_name, by_canon) = build_targets(&rows);
+    let matcher = super::epg_match::OperatorMatcher::new(&rows);
     let mut tasks: Vec<(String, String)> = Vec::new();
+    let mut aliases: Vec<(i64, String, f32)> = Vec::new();
     for ch in &channels {
         let cid = ch.get("ChannelID").cloned().unwrap_or_default();
         let name = ch.get("ChannelName").cloned().unwrap_or_default();
         if cid.is_empty() || name.trim().is_empty() {
             continue;
         }
-        if let Some(key) = resolve_target(&name, &cid, &by_name, &by_canon) {
-            if !tasks.iter().any(|(id, k)| id == &cid && k == &key) {
-                tasks.push((cid, key));
+        if let Some(m) = matcher.resolve(&name, &cid) {
+            if !tasks.iter().any(|(id, k)| id == &cid && k == &m.epg_key) {
+                tasks.push((cid.clone(), m.epg_key.clone()));
+                aliases.push((m.channel_pk, cid, m.confidence));
             }
         }
     }
@@ -663,6 +599,7 @@ async fn fetch_hainan(
         .collect();
     let read = xml.len();
     let stats = ingest_programs(&state.db, &p.name, &xml, 8 * 3600).await?;
+    persist_operator_aliases(state, &p.name, &aliases).await;
     Ok((read, stats.kept, stats.changed))
 }
 
@@ -680,15 +617,19 @@ async fn fetch_shanghai(
             .fetch_all(&state.db)
             .await
             .map_err(|e| format!("failed to load channels: {}", e))?;
-    let (by_name, by_canon) = build_targets(&rows);
+    let matcher = super::epg_match::OperatorMatcher::new(&rows);
     let mut programs: Vec<XmltvProgram> = Vec::new();
+    let mut aliases: Vec<(i64, String, f32)> = Vec::new();
     for (name, progs) in groups {
-        let Some(key) = resolve_target(&name, "", &by_name, &by_canon) else {
+        let Some(m) = matcher.resolve(&name, "") else {
             continue;
         };
+        if !aliases.iter().any(|(pk, _, _)| *pk == m.channel_pk) {
+            aliases.push((m.channel_pk, name.clone(), m.confidence));
+        }
         for (title, start, end) in progs {
             programs.push(XmltvProgram {
-                channel: key.clone(),
+                channel: m.epg_key.clone(),
                 title,
                 description: None,
                 start_epoch: start,
@@ -701,6 +642,7 @@ async fn fetch_shanghai(
     }
     let read = programs.len();
     let stats = ingest_programs(&state.db, &p.name, &programs, 8 * 3600).await?;
+    persist_operator_aliases(state, &p.name, &aliases).await;
     Ok((read, stats.kept, stats.changed))
 }
 
@@ -720,17 +662,26 @@ async fn fetch_hunan(
             .fetch_all(&state.db)
             .await
             .map_err(|e| format!("failed to load channels: {}", e))?;
-    let (by_name, by_canon) = build_targets(&rows);
+    let matcher = super::epg_match::OperatorMatcher::new(&rows);
     let mut tasks: Vec<(String, String)> = Vec::new();
+    let mut aliases: Vec<(i64, String, f32)> = Vec::new();
     for ch in &page.channels {
         let cid = ch.channel_id.trim();
         let pname = ch.channel_name.trim();
         if cid.is_empty() || pname.is_empty() {
             continue;
         }
-        if let Some(key) = resolve_target(pname, ch.import_id.trim(), &by_name, &by_canon) {
-            if !tasks.iter().any(|(id, k)| id == cid && k == &key) {
-                tasks.push((cid.to_string(), key));
+        if let Some(m) = matcher.resolve(pname, ch.import_id.trim()) {
+            if !tasks.iter().any(|(id, k)| id == cid && k == &m.epg_key) {
+                tasks.push((cid.to_string(), m.epg_key.clone()));
+                let alias_key = if !ch.import_id.trim().is_empty() {
+                    ch.import_id.trim().to_string()
+                } else if !cid.is_empty() {
+                    cid.to_string()
+                } else {
+                    pname.to_string()
+                };
+                aliases.push((m.channel_pk, alias_key, m.confidence));
             }
         }
     }
@@ -772,6 +723,7 @@ async fn fetch_hunan(
         );
     }
     let stats = ingest_programs(&state.db, &p.name, &programs, 8 * 3600).await?;
+    persist_operator_aliases(state, &p.name, &aliases).await;
     Ok((read, stats.kept, stats.changed))
 }
 
@@ -780,85 +732,19 @@ mod tests {
     use super::*;
 
     #[test]
-    fn portal_names_resolve_to_logical_keys() {
+    fn operator_matcher_uses_shared_unified_rules() {
         let rows = vec![
             (1, "CCTV-1综合".to_string(), Some("CCTV1".to_string())),
-            (2, "CCTV-5+体育".to_string(), Some("CCTV5+".to_string())),
-            (15, "广东4K".to_string(), Some("广东4k".to_string())),
-            (18, "广东卫视4K".to_string(), Some("广东卫视4k".to_string())),
-            (
-                155,
-                "深圳卫视4K".to_string(),
-                Some("深圳卫视4k".to_string()),
-            ),
-        ];
-        let (by_name, by_canon) = build_targets(&rows);
-        assert_eq!(
-            resolve_target("CCTV -1综合高清", "", &by_name, &by_canon).as_deref(),
-            Some("CCTV1")
-        );
-        assert_eq!(
-            resolve_target("CCTV-5＋体育高清-测试", "", &by_name, &by_canon).as_deref(),
-            Some("CCTV5+")
-        );
-        assert_eq!(
-            resolve_target("广东4K超高清 窄色域 30", "", &by_name, &by_canon).as_deref(),
-            Some("广东4k")
-        );
-        assert_eq!(
-            resolve_target("深圳卫视4k超高清", "", &by_name, &by_canon).as_deref(),
-            Some("深圳卫视4k")
-        );
-    }
-
-    #[test]
-    fn hunan_channel_names_resolve_to_logical_keys() {
-        let rows = vec![
-            (1, "CCTV1".to_string(), Some("CCTV1".to_string())),
-            (
-                153,
-                "常德新闻综合".to_string(),
-                Some("常德新闻综合".to_string()),
-            ),
             (2, "湖南卫视".to_string(), Some("湖南卫视".to_string())),
         ];
-        let (by_name, by_canon) = build_targets(&rows);
+        let matcher = super::super::epg_match::OperatorMatcher::new(&rows);
+        let m = matcher.resolve("CCTV -1综合高清", "").expect("match");
+        assert_eq!(m.epg_key, "CCTV1");
+        assert_eq!(m.channel_pk, 1);
+        assert!(m.confidence > 0.9);
         assert_eq!(
-            resolve_target("CCTV1高清", "", &by_name, &by_canon).as_deref(),
-            Some("CCTV1")
-        );
-        assert_eq!(
-            resolve_target("常德新闻综合高清", "", &by_name, &by_canon).as_deref(),
-            Some("常德新闻综合")
-        );
-        assert_eq!(
-            resolve_target("湖南卫视高清", "", &by_name, &by_canon).as_deref(),
+            matcher.resolve("湖南卫视高清", "").map(|m| m.epg_key).as_deref(),
             Some("湖南卫视")
-        );
-    }
-
-    #[test]
-    fn operator_id_wins_over_duplicate_display_names() {
-        // Two stored channels share one display name; the portal id decides.
-        let rows = vec![
-            (1, "湖南经视".to_string(), Some("201500000234".to_string())),
-            (2, "湖南经视".to_string(), Some("201500000068".to_string())),
-        ];
-        let (by_name, by_canon) = build_targets(&rows);
-        // Without an id the first stored row wins (unchanged behaviour).
-        assert_eq!(
-            resolve_target("湖南经视", "", &by_name, &by_canon).as_deref(),
-            Some("201500000234")
-        );
-        // With the portal importId the exact stored channel wins.
-        assert_eq!(
-            resolve_target("湖南经视", "201500000068", &by_name, &by_canon).as_deref(),
-            Some("201500000068")
-        );
-        // An unknown id falls back to the name match.
-        assert_eq!(
-            resolve_target("湖南经视", "999999999999", &by_name, &by_canon).as_deref(),
-            Some("201500000234")
         );
     }
 }

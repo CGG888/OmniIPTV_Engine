@@ -22,7 +22,7 @@ use flate2::read::GzDecoder;
 use omni_core_logic::epg_cfg::EpgRuntimeCfg;
 use omni_core_logic::epg_jobs::EpgRunResult;
 use omni_core_logic::epg_store::{self, EpgProvider};
-use omni_core_logic::epg_xmltv::{self, OwnChannelMatch, XmltvProgram};
+use omni_core_logic::epg_xmltv::{self, XmltvProgram};
 use tokio::time::sleep;
 
 use super::state::AppState;
@@ -380,7 +380,7 @@ async fn fetch_provider(state: &Arc<AppState>, p: &EpgProvider) -> EpgRunResult 
     let parse = tokio::task::spawn_blocking(move || {
         let feed = epg_xmltv::parse_xmltv_full(&body)?;
         let total = feed.programmes.len();
-        let (matches, hits) = epg_xmltv::associate_channels(&own_rows, &feed.channels);
+        let (matches, hits) = super::epg_match::associate_channels(&own_rows, &feed.channels);
         let mut keys = db_keys;
         keys.extend(hits.iter().cloned());
         // Store matched feed keys under the logical channel's canonical
@@ -414,7 +414,7 @@ async fn fetch_provider(state: &Arc<AppState>, p: &EpgProvider) -> EpgRunResult 
                 }
             }
         }
-        Ok::<(usize, Vec<XmltvProgram>, Vec<OwnChannelMatch>), String>((total, filtered, matches))
+        Ok::<(usize, Vec<XmltvProgram>, Vec<super::epg_match::ChannelMatch>), String>((total, filtered, matches))
     })
     .await
     .map_err(|e| format!("parse task join: {}", e));
@@ -447,14 +447,13 @@ async fn fetch_provider(state: &Arc<AppState>, p: &EpgProvider) -> EpgRunResult 
             // Persist the auto associations so later rounds & the channel UI
             // can resolve this provider's key per channel (manual wins).
             for m in &matches {
-                let conf = if m.by_tvg { 1.0 } else { 0.95 };
                 let _ = epg_store::upsert_alias(
                     &state.db,
                     m.channel_pk,
                     &p.name,
                     &m.epg_key,
                     "auto",
-                    conf,
+                    m.confidence,
                 )
                 .await;
             }
