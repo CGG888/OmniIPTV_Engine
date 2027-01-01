@@ -490,4 +490,80 @@ mod tests {
         assert_eq!(auth.len() % 16, 0);
         assert!(auth.chars().all(|c| c.is_ascii_hexdigit()));
     }
+
+    #[tokio::test]
+    async fn executes_hwctc_style_flow_with_cookies_and_sets() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let mut saw_cookie = false;
+            let mut saw_auth = false;
+            for i in 0..4 {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let mut buf = vec![0u8; 16384];
+                let n = socket.read(&mut buf).await.unwrap();
+                let req = String::from_utf8_lossy(&buf[..n]).to_lowercase();
+                if i >= 2 && req.contains("cookie: jsessionid=abc") {
+                    saw_cookie = true;
+                }
+                if i == 2 && req.contains("authenticator=") {
+                    saw_auth = true;
+                }
+                let (extra, body) = match i {
+                    0 => ("", "ok"),
+                    1 => (
+                        "Set-Cookie: JSESSIONID=abc; Path=/\r\n",
+                        "var EncryptToken = \"TOK\";",
+                    ),
+                    2 => ("", "ok"),
+                    _ => (
+                        "",
+                        "<script>Authentication.CTCSetConfig('Channel','ChannelID=\"1\",ChannelName=\"CCTV1\",ChannelURL=\"rtp://239.1.1.1:5140\"');</script>",
+                    ),
+                };
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n{}\r\n{}",
+                    body.len(),
+                    extra,
+                    body
+                );
+                let _ = socket.write_all(resp.as_bytes()).await;
+            }
+            (saw_cookie, saw_auth)
+        });
+        let config = serde_json::json!({
+            "eds_url": format!("http://{}/EDS", addr),
+            "flow": {
+                "steps": [
+                    {"id": "eds_login", "method": "POST", "url": "{eds_url}?UserID={account}&Action=Login", "assert": {"status": 200}, "extract": {"final_url": {"from": "url"}}, "set": {"base_url": "{origin:final_url}"}},
+                    {"id": "auth_login", "method": "POST", "url": "{base_url}/EPG/jsp/authLoginHWCTC.jsp", "body": "UserID={account}&VIP=", "extract": {"encrypt_token": {"from": "between", "start": "EncryptToken = \"", "end": "\""}}, "set": {"plain": "{rnd}${encrypt_token}${account}${stb_id}${stb_ip}${stb_mac}$$CTC", "authenticator": "{des3:key:plain|upper}"}, "assert": {"status": 200}},
+                    {"id": "valid_auth", "method": "POST", "url": "{base_url}/EPG/jsp/ValidAuthenticationHWCTC.jsp", "body": "UserID={account}&Authenticator={authenticator}", "assert": {"status": 200}},
+                    {"id": "channels", "method": "POST", "url": "{base_url}/EPG/jsp/getchannellistHWCTC.jsp", "body": "UserID={account}&stbType={stb_type}", "parse": {"format": "ctc_setconfig"}}
+                ]
+            }
+        });
+        let input = FlowInput {
+            bind_interface: String::new(),
+            dns_server: String::new(),
+            headers: String::new(),
+            timeout_secs: 10,
+            config,
+            account: "user".into(),
+            password: "pwd".into(),
+            stb_mac: "50:01:6B:DC:AB:7E".into(),
+            stb_id: "STBID".into(),
+            stb_ip: "10.0.0.2".into(),
+            stb_authenticator: String::new(),
+            stb_type: "EC6108V9".into(),
+            eds_url: String::new(),
+            base_url: String::new(),
+        };
+        let res = fetch_channels(&input).await.expect("flow");
+        assert_eq!(res.rows.len(), 1);
+        assert_eq!(res.rows[0].get("ChannelName").map(String::as_str), Some("CCTV1"));
+        let (cookie, auth) = server.await.unwrap();
+        assert!(cookie, "JSESSIONID cookie must be sent to later steps");
+        assert!(auth, "authenticator must be computed before valid_auth");
+    }
 }
