@@ -384,7 +384,7 @@ pub async fn fetch_channels(input: &FlowInput) -> Result<FlowResult, String> {
             .send()
             .await
             .map_err(|e| {
-                warn!(step = idx, step_id = %step_id, url = %url_for_log(&url), error = %e, "declarative flow step request failed");
+                warn!(step = idx, step_id = %step_id, url = %url_for_log(&url), error = %super::fetch_http::redact_query_in_text(&e.to_string()), "declarative flow step request failed");
                 format!("flow step {idx} 请求失败：{e}")
             })?;
         let status = resp.status().as_u16();

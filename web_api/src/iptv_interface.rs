@@ -4575,7 +4575,7 @@ pub async fn auth_test(
     }
     if draft.role != "supplement" {
         if let Err(e) = resolve_draft_portal(&state.db, &mut draft).await {
-            tracing::warn!(interface = %draft.name, error = %e, "iptv interface auth-test portal resolve failed");
+            tracing::warn!(interface = %draft.name, error = %super::fetch_http::redact_query_in_text(&e), "iptv interface auth-test portal resolve failed");
             return ApiResponse::<Value>::error_with_status(StatusCode::BAD_REQUEST, e)
                 .into_response();
         }
@@ -4770,7 +4770,7 @@ pub async fn auth_test(
                 .into_response()
             }
             Err(e) => {
-                tracing::warn!(interface = %draft.name, error = %e, "iptv interface auth-test failed (declarative_flow)");
+                tracing::warn!(interface = %draft.name, error = %super::fetch_http::redact_query_in_text(&e), "iptv interface auth-test failed (declarative_flow)");
                 ApiResponse::<Value>::error_with_status(StatusCode::BAD_REQUEST, e).into_response()
             }
         };
@@ -4902,7 +4902,7 @@ pub async fn auth_test(
             .into_response()
         }
         Err(e) => {
-            tracing::warn!(interface = %draft.name, auth_kind = %draft.auth_kind, error = %e, "iptv interface auth-test failed");
+            tracing::warn!(interface = %draft.name, auth_kind = %draft.auth_kind, error = %super::fetch_http::redact_query_in_text(&e), "iptv interface auth-test failed");
             ApiResponse::<Value>::error_with_status(StatusCode::BAD_REQUEST, e).into_response()
         }
     }

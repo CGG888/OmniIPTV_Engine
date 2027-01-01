@@ -501,6 +501,31 @@ where
     }
 }
 
+
+/// Redact URL query strings in a free-form error/log message so credentials
+/// such as `UserID=...` or tokens never reach the log file.
+pub fn redact_query_in_text(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut chars = input.chars().peekable();
+    while let Some(c) = chars.next() {
+        out.push(c);
+        if c == '?' {
+            let mut skipped = false;
+            while let Some(&n) = chars.peek() {
+                if n.is_whitespace() || matches!(n, '"' | '\'' | ')' | '}' | ']' | '>') {
+                    break;
+                }
+                chars.next();
+                skipped = true;
+            }
+            if skipped {
+                out.push_str("***");
+            }
+        }
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
